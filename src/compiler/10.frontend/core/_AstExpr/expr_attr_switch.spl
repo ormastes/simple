@@ -130,6 +130,28 @@ pub fn expr_attr_i64_slot_is(store: AttributeStoreV1<i64>, node: i64, expected: 
         case Ok(v): v == expected
         case Err(_): false
 
+# How many of `nodes` the store answers with the value at the same position.
+pub fn expr_attr_i64_slots_held(store: AttributeStoreV1<i64>, nodes: [i64], values: [i64]) -> i64:
+    var held = 0
+    var i = 0
+    while i < nodes.len():
+        if expr_attr_i64_slot_is(store, nodes[i], values[i]):
+            held = held + 1
+        i = i + 1
+    held
+
+# The self-check verdict: every probe value read back, the count matched, and
+# the retired entry is gone.
+pub fn expr_attr_round_trip_ok(held: i64, wanted: i64, counted: i64, retired: bool, gone: bool) -> bool:
+    held == wanted and counted == wanted and retired and gone
+
+# True when the store holds exactly `count` entries and answers `expected` for `node`.
+pub fn expr_attr_text_slot_is(store: AttributeStoreV1<text>, node: i64, expected: text, count: i64) -> bool:
+    val got: Result<text, text> = store.get(node)
+    match got:
+        case Ok(v): v == expected and store.len() == count
+        case Err(_): false
+
 # Fail-closed gate: a pre-fix native build can corrupt generic store payloads
 # (doc/08_tracking/bug/native_erased_generic_optional_return_2026-11-15.md),
 # so a non-direct placement is used only after a fresh store round-trips
@@ -144,16 +166,10 @@ pub fn expr_attr_i64_round_trips(placement: AttrPlacementV1) -> bool:
             while i < nodes.len():
                 val _set = store.set(nodes[i], values[i])
                 i = i + 1
-            var held = 0
-            i = 0
-            while i < nodes.len():
-                if expr_attr_i64_slot_is(store, nodes[i], values[i]):
-                    held = held + 1
-                i = i + 1
+            val held = expr_attr_i64_slots_held(store, nodes, values)
             val counted = store.len()
             val retired = store.retire(9)
-            val gone = not store.has(9)
-            held == 5 and counted == 5 and retired and gone
+            expr_attr_round_trip_ok(held, nodes.len(), counted, retired, not store.has(9))
         case Err(_): false
 
 pub fn expr_attr_text_round_trips(placement: AttrPlacementV1) -> bool:
@@ -161,10 +177,7 @@ pub fn expr_attr_text_round_trips(placement: AttrPlacementV1) -> bool:
         case Ok(s):
             var store = s
             val _a = store.set(3, "round-trip")
-            val g: Result<text, text> = store.get(3)
-            match g:
-                case Ok(v): return v == "round-trip" and store.len() == 1
-                case Err(_): return false
+            expr_attr_text_slot_is(store, 3, "round-trip", 1)
         case Err(_): false
 
 # The requested mode when its store passes the self-check, else 0 (direct) with
