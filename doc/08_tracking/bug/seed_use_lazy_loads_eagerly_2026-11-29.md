@@ -40,15 +40,38 @@ The pure-Simple interpreter already defers loading
 2. Module-scope `use lazy` in the entry (`interpreter_eval.rs`) and in
    imported modules (`process_use_stmt`) now calls
    `interpreter_module::register_lazy_import` and returns. Nothing else runs.
-3. First-use hook `force_lazy_import_for(name, functions, classes)`. It runs
-   only after every ordinary lookup has failed:
-   - `evaluate_identifier_user_call` (`interpreter_call/mod.rs`), just before
-     "function not found". This covers calls and constructors.
-   - `eval_literal_expr` `Expr::Identifier` (`interpreter/expr/literals.rs`),
-     just before the unit lookup and "variable not found". This covers
-     constants, `Type.new()`, `Enum.Variant` and `ns.f()`.
+3. Two first-use triggers:
+   - **Binding-first**, `force_lazy_import_bound_here`. It runs before the
+     ordinary lookup, when the module that is EXECUTING has a pending lazy
+     import binding the name. The executing module is identified by the same
+     owner key as `lexical_caller_owner`. Hook sites:
+     - `evaluate_identifier_user_call` (top);
+     - `eval_literal_expr` `Expr::Identifier` (before the env lookup);
+     - `evaluate_method_call` and `evaluate_method_call_with_self_update`
+       (identifier receiver);
+     - `handle_method_call_with_self_update`, the statement path for
+       `items.push(x)`.
 
-   The hook loads the module through the ordinary `load_and_merge_module`
+     This trigger is required. Without it, a name that already resolves
+     somewhere else never loads the importer's own binding. Two cases
+     measured wrong without it:
+     - `use lazy a.{make}` in X and `use lazy b.{make}` in Y: Y got `a.make`.
+     - A second importer's `items.push(3)` missed the owner. Results were 11
+       and 1, against 21 and 2 on base.
+   - **Miss-triggered**, `force_lazy_import_for`. It runs after every
+     ordinary lookup has failed, just before "function not found" and before
+     the unit lookup / "variable not found". It accepts any pending import
+     that binds the name.
+
+   A load goes through the ordinary `load_and_merge_module` path. The cache
+   hit for an already-loaded module does not re-run its initializers. The
+   load then publishes the module's enums to `GLOBAL_ENUMS` and binds names
+   with the eager unpack rules (Group, Glob without `main`, namespace dict).
+   Globals are published with their LIVE owner value
+   (`interpreter::owned_global`), never the export-table snapshot. Publishing
+   the snapshot rolled back a list that another importer had already mutated
+   (`[10]` reset to `[]`). It then records the same owner bindings the
+   flattened markers would have. Owner bindings are the module through the ordinary `load_and_merge_module`
    path, publishes its enums to `GLOBAL_ENUMS`, binds names with the eager
    unpack rules (Group, Glob without `main`, namespace dict), and records the
    same owner bindings the flattened markers would have. Owner bindings are
@@ -62,8 +85,9 @@ The pure-Simple interpreter already defers loading
    before the load happened, so without this a same-frame write such as
    `items.push(7)` landed in a frame-local copy.
 4. An entry is marked loaded before its module loads, so a circular or
-   recursive first use cannot re-enter it. When nothing is pending, the hook
-   is a single `Cell` read.
+   recursive first use cannot re-enter it. When nothing is pending, both
+   hooks are a single `Cell` read. While something is pending, the
+   binding-first hook costs one hash lookup per call or identifier.
 
 Semantics are documented in
 `doc/07_guide/quick_reference/syntax_quick_reference.md` (Lazy Imports):
@@ -75,8 +99,10 @@ Semantics are documented in
 
 ## Evidence
 
-Peak working set and peak commit, Windows (`GetProcessMemoryInfo`), three runs
-each. The fixture differs from the reported +18 MB chain: it imports
+Peak working set and peak commit, Windows (`GetProcessMemoryInfo`). Two or
+three runs per cell, on a shared and loaded host. The fixed rows cover the
+builds made during this change; the final seed was re-measured as the last
+row. The fixture differs from the reported +18 MB chain: it imports
 `compiler.semantics.perf.collection_policy_adapter.{collection_policy_decide_v1}`
 and never calls it. `main` prints and returns 0.
 
@@ -86,9 +112,17 @@ and never calls it. `main` prints and returns 0.
 | `SIMPLE_EXECUTION_MODE=interpret` | fixed | 18.4-19.5 MB / 45.3-45.4 MB | 195.7-196.5 MB / 230.2 MB | **18.5-21.1 MB / 45.3-45.5 MB** |
 | default (JIT first) | base | 21.2 MB / 46.8 MB | ~236 MB / ~318 MB | ~238 MB / ~319 MB |
 | default (JIT first) | fixed | 21.1 MB / 46.8 MB | ~234 MB / ~318 MB | ~237 MB / ~322 MB |
+| `SIMPLE_EXECUTION_MODE=interpret` | final seed | 18.5 MB / 45.3-45.4 MB | 196.0-197.0 MB / 230.2 MB | **18.5 MB / 45.3-45.5 MB** |
 
 On the interpreter lane, an unused `use lazy` now costs the same as no import
 at all.
+
+`simple lint src/lib/common/base_encoding.spl` (the lint entry is
+interpreter-forced and `cli_lint_commands.spl` has a `use lazy`) gives the same
+result on both seeds: `Lint completed with 0 error(s) and 12 warning(s)`, rc 0
+(690 s on base, 718 s on the fixed seed, on a loaded host). Three existing
+`use lazy` specs (`test/01_unit/compiler/driver/`) give identical verdicts on
+both seeds: 9/9, 3/3, and 4/7 (the 3 failures are pre-existing).
 
 Behaviour, base seed against fixed seed (interpreter lane):
 
@@ -99,11 +133,15 @@ Behaviour, base seed against fixed seed (interpreter lane):
 | first use of that broken module | parse error at start | `before` printed, then the parse error |
 | `before`, call, `after` with an init side effect | `lazy-init lazy-init before after` | `before lazy-init after` |
 | const + class + enum, namespace `ns.f()`, glob | init before `start` | init after `start`, results equal |
-| entry frame calls `add_item` (first use), then `items.push(7)`; owner sees 3 items | 33 | 33 (32 before the frame binding was added) |
+| entry frame calls `add_item` (first use), then `items.push(7)`; owner sees 3 items | 33 | 33 |
+| X `use lazy a.{make}`, Y `use lazy b.{make}`: `y_make()*10 + x_make()` | 21 | 21 |
+| eager importer pushes 10, then a lazy importer pushes 1 and 2 (no rollback) | 33 | 33 |
+| a second module's `use lazy g.{items}` then `items.push(3)` | 2 | 2 |
+| `Box.new(7).get()` through `use lazy m.{Box}` | 7 | 7 |
 
 Tests:
 
-- `src/compiler_rust/driver/tests/interpreter_use_lazy_tests.rs`: 7 tests.
+- `src/compiler_rust/driver/tests/interpreter_use_lazy_tests.rs`: 9 tests.
 - `pipeline::module_loader::tests::use_lazy_target_is_not_parsed_on_the_interpreter_lane`.
 - `test/01_unit/compiler/95.interp/use_lazy_first_use_spec.spl` (SSpec), with
   fixtures in `test/fixtures/compiler/use_lazy/`. It passes 5/5 on the fixed
@@ -122,8 +160,12 @@ Tests:
     entries such as lint/fix/fmt, and specs).
   - The default `simple run` lane needs either a JIT-side deferral design or
     for the policy chain to live behind a separate entry.
-- **Trigger limits.** The load is triggered by a failed lookup:
-  - A same-named local or eager definition wins.
+- **Trigger limits.**
+  - A frame-local definition with the same name wins.
+  - The hooks cover calls, identifier reads and method receivers only.
+  - Inside a context-object block, the miss-triggered fallback runs after
+    `CONTEXT_OBJECT` dispatch. A name pending only for ANOTHER module is
+    therefore not forced there; the binding-first trigger still runs first.
   - A lazy name used first only as an assignment target or in a pattern does
     not trigger the load.
   - A method found only through an impl block of the lazy module needs an
@@ -131,9 +173,16 @@ Tests:
     trigger the load.
   - A pending `use lazy m.*` is forced by **any** unresolved name, so prefer
     named groups when zero cost matters.
-- **Flat registry.** Pending lazy imports are matched against a missing name
-  thread-wide, not per importing file as in the pure-Simple implementation.
+- **Fallback scope.** Binding-first matching is per importing module, as in
+  the pure-Simple implementation. The miss-triggered fallback is thread-wide.
   Lazily imported names are not part of the importer's transitive export
   surface.
 - A failed load stays marked loaded, so a second use reports a plain
   not-found error instead of the load error.
+- Two existing `simple-compiler` lib tests fail in this worktree, and neither
+  was run on base:
+  - `module_tests`: 6 in-memory tests fail with "Cannot resolve module: core".
+  - `interpreter_module::module_loader::tests::loads_real_exports_from_nogc_sync_mut_io_package`.
+
+  There is no `use lazy` in that stdlib package, so the pending count stays 0
+  and both new hooks are a no-op there.

@@ -1306,6 +1306,9 @@ fn evaluate_identifier_user_call(
 ) -> Result<Value, CompileError> {
     use crate::perf_counters::{self as pc, phase_end, phase_start};
     let t = phase_start();
+    // A pending `use lazy` of the calling module that binds `name` loads
+    // before lookup, so a same-named function cannot answer for it.
+    crate::interpreter::interpreter_module::force_lazy_import_bound_here(name, env, functions, classes)?;
 
     // Priority 3.9: a LEXICAL local bound to a callable (`val resolve =
     // loader.resolve_fn`, a fn-typed parameter) shadows every module-level

@@ -162,3 +162,40 @@ add_item(6)\n    items.push(7)\n    items.len() * 10 + item_count()\n",
     let nested = write(dir.path(), "nested.spl", "use g_reader.{reader_run}\n\nfn main() -> i64:\n    reader_run()\n");
     assert_eq!(run_interpreted(&nested), Ok(2));
 }
+
+/// Each importer's own `use lazy` decides what a name means for it: two
+/// modules lazily importing a same-named function from different modules
+/// each call their own.
+#[test]
+fn lazy_names_bind_per_importer() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "mk_a.spl", "pub fn make() -> i64:\n    1\n");
+    write(dir.path(), "mk_b.spl", "pub fn make() -> i64:\n    2\n");
+    write(dir.path(), "mk_x.spl", "use lazy mk_a.{make}\n\npub fn x_make() -> i64:\n    make()\n");
+    write(dir.path(), "mk_y.spl", "use lazy mk_b.{make}\n\npub fn y_make() -> i64:\n    make()\n");
+    let same_name = write(
+        dir.path(),
+        "same_name.spl",
+        "use mk_x.{x_make}\nuse mk_y.{y_make}\n\nfn main() -> i64:\n    x_make()\n    y_make() * 10 + x_make()\n",
+    );
+    assert_eq!(run_interpreted(&same_name), Ok(21));
+}
+
+#[test]
+fn second_lazy_importer_writes_reach_the_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "g_writer.spl",
+        "pub var items: [i64] = []\n\npub fn add_item(x: i64):\n    items.push(x)\n\n\
+pub fn item_count() -> i64:\n    items.len()\n",
+    );
+    write(dir.path(), "g_second.spl", "use lazy g_writer.{items}\n\npub fn second_push():\n    items.push(3)\n");
+    let second = write(
+        dir.path(),
+        "second.spl",
+        "use g_writer.{add_item, item_count}\nuse g_second.{second_push}\n\n\
+fn main() -> i64:\n    add_item(1)\n    second_push()\n    item_count()\n",
+    );
+    assert_eq!(run_interpreted(&second), Ok(2), "the second importer's push reaches the owner");
+}

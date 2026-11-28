@@ -2,12 +2,18 @@
 //!
 //! A module-scope `use lazy a.b.{f}` registers the import here instead of
 //! loading `a.b`. Nothing about the target module is read, parsed or
-//! evaluated until the first time one of the names the import binds is
-//! resolved and found missing:
+//! evaluated until the first time one of the names the import binds is used:
 //!
 //! - a call `f(...)` / constructor `Klass(...)` (`evaluate_identifier_user_call`)
 //! - an identifier read `CONST`, `Klass.new()`, `Enum.Variant`, `ns.f()`
 //!   (`eval_literal_expr`, `Expr::Identifier`)
+//! - a method receiver `items.push(x)` (`evaluate_method_call*`,
+//!   `handle_method_call_with_self_update`)
+//!
+//! Two triggers: binding-first (`force_lazy_import_bound_here`, before the
+//! ordinary lookup, when the EXECUTING module has a pending import binding the
+//! name) and miss-triggered (`force_lazy_import_for`, after every lookup
+//! failed, any pending import binding the name).
 //!
 //! At that point the module is loaded through the ordinary
 //! `load_and_merge_module` path, its definitions are merged into the caller's
@@ -24,11 +30,12 @@
 //! - A module that fails to load (missing file, parse error, unprovided
 //!   name) reports that error at first use; an unused lazy import never
 //!   fails, because the file is never opened.
-//! - The registry is per interpreter thread and not scoped to the importing
-//!   file: a missing name is resolved against every pending lazy import, the
-//!   same flat visibility the flattened seed lane already gives eager imports.
-//!   Local and already-loaded definitions always win, because the hook only
-//!   runs after every ordinary lookup failed.
+//! - Each importer binds its own names at its own first use (binding-first),
+//!   so `use lazy a.{make}` in X and `use lazy b.{make}` in Y stay distinct.
+//!   A name no ordinary lookup resolves falls back to any pending import
+//!   (flat, like the flattened seed lane). A frame-local definition wins.
+//! - Loading a module another importer already loaded publishes its LIVE
+//!   globals, never the export snapshot, so it cannot roll back state.
 //! - Native/JIT/compile lanes still flatten (load) `use lazy` eagerly; only the
 //!   interpreter lane defers. See pipeline::module_loader::load_module_with_imports_deferring_lazy.
 //!
@@ -61,6 +68,8 @@ thread_local! {
     static LAZY_IMPORTS: RefCell<Vec<LazyImport>> = const { RefCell::new(Vec::new()) };
     /// Fast exit for the hot not-found paths: no pending entry, no work.
     static LAZY_PENDING: Cell<usize> = const { Cell::new(0) };
+    /// Pending (non-glob) lazy imports per bound local name.
+    static PENDING_NAMES: RefCell<HashMap<String, usize>> = RefCell::new(HashMap::new());
 }
 
 fn namespace_binding_name(use_stmt: &UseStmt) -> String {
@@ -113,6 +122,14 @@ pub(crate) fn register_lazy_import(use_stmt: &UseStmt, importer: Option<&Path>, 
             loaded: false,
         });
         LAZY_PENDING.with(|pending| pending.set(pending.get() + 1));
+        if !matches!(use_stmt.target, ImportTarget::Glob) {
+            PENDING_NAMES.with(|names| {
+                let mut names = names.borrow_mut();
+                for provided in provided_names(use_stmt) {
+                    *names.entry(provided).or_insert(0) += 1;
+                }
+            });
+        }
     });
 }
 
@@ -125,6 +142,7 @@ pub(crate) fn pending_lazy_import_count() -> usize {
 pub(crate) fn clear_lazy_imports() {
     LAZY_IMPORTS.with(|cell| cell.borrow_mut().clear());
     LAZY_PENDING.with(|pending| pending.set(0));
+    PENDING_NAMES.with(|names| names.borrow_mut().clear());
 }
 
 /// Take the next pending entry that can bind `name`, marking it loaded first
@@ -132,7 +150,7 @@ pub(crate) fn clear_lazy_imports() {
 type Claimed = (UseStmt, Option<PathBuf>, Option<Arc<str>>);
 
 fn claim_pending(name: &str, glob_only: bool) -> Option<Claimed> {
-    LAZY_IMPORTS.with(|cell| {
+    let claimed = LAZY_IMPORTS.with(|cell| {
         let mut entries = cell.borrow_mut();
         let entry = entries.iter_mut().find(|entry| {
             !entry.loaded
@@ -145,7 +163,22 @@ fn claim_pending(name: &str, glob_only: bool) -> Option<Claimed> {
         entry.loaded = true;
         LAZY_PENDING.with(|pending| pending.set(pending.get().saturating_sub(1)));
         Some((entry.use_stmt.clone(), entry.importer.clone(), entry.importer_owner.clone()))
-    })
+    })?;
+    unpend_names(&claimed.0);
+    Some(claimed)
+}
+
+/// The owning module's CURRENT value of a global. The export table holds the
+/// value captured when the module finished loading; a module another importer
+/// already loaded (and has since mutated) must not be published as that stale
+/// snapshot, or the flat global map is rolled back under its live users.
+fn live_value(source_owner: Option<&str>, name: &str, exported: Value) -> Value {
+    if matches!(exported, Value::Function { .. }) {
+        return exported;
+    }
+    source_owner
+        .and_then(|owner| crate::interpreter::owned_global(owner, name))
+        .unwrap_or(exported)
 }
 
 fn publish_global(name: &str, value: &Value, functions: &mut HashMap<String, Arc<FunctionDef>>) {
@@ -197,6 +230,7 @@ fn load_claimed(
                         _ => continue,
                     };
                     if let Some(export_value) = crate::interpreter::module_dict_get(exports, name) {
+                        let export_value = live_value(source_owner.as_deref(), name, export_value);
                         publish_global(local, &export_value, functions);
                         record_binding(local, name);
                         bound_locals.push(local.clone());
@@ -216,7 +250,8 @@ fn load_claimed(
                     if name == "main" && matches!(export_value, Value::Function { .. }) {
                         continue;
                     }
-                    publish_global(name, export_value, functions);
+                    let export_value = live_value(source_owner.as_deref(), name, export_value.clone());
+                    publish_global(name, &export_value, functions);
                 }
             }
             ImportTarget::Single(_) | ImportTarget::Aliased { .. } => {}
@@ -301,4 +336,86 @@ fn bind_forced_name(env: &mut crate::value::Env, name: &str) {
     if let Some((source_owner, source_name)) = binding {
         env.bind_global(name.to_string(), source_owner, source_name);
     }
+}
+
+/// Owner key of the code currently executing, in the form lazy entries record
+/// as `importer_owner` (`"<entry>"` for the entry script). Mirrors
+/// `interpreter_call::lexical_caller_owner`.
+fn current_importer_owner() -> Arc<str> {
+    let caller = super::private_call_caller();
+    let caller_is_entry = crate::interpreter::CURRENT_FILE.with(|c| {
+        c.borrow()
+            .as_deref()
+            .is_some_and(|entry| *crate::interpreter::normalize_path_key(entry).to_string_lossy() == *caller)
+    });
+    if caller_is_entry {
+        Arc::from("<entry>")
+    } else {
+        caller
+    }
+}
+
+/// Binding-first trigger: when the CURRENTLY EXECUTING module has a pending
+/// `use lazy` that binds `name`, load it before the ordinary lookup runs.
+///
+/// The miss-triggered hook alone is not enough once a same-named definition
+/// is already reachable: another importer's lazy load of the same module (its
+/// globals then resolve through the flat map, and a write misses the owner),
+/// or a different module's same-named function (`use lazy a.{make}` in X,
+/// `use lazy b.{make}` in Y). Loading at the importer's own first use gives it
+/// its own bindings, as an eager import would have.
+///
+/// Off-path cost: one `Cell` read while nothing is pending; otherwise one
+/// hash lookup of `name` (only names some pending lazy import binds match).
+pub(crate) fn force_lazy_import_bound_here(
+    name: &str,
+    env: &mut crate::value::Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+) -> Result<(), CompileError> {
+    if pending_lazy_import_count() == 0 || env.is_local(name) {
+        return Ok(());
+    }
+    if !PENDING_NAMES.with(|names| names.borrow().get(name).is_some_and(|n| *n > 0)) {
+        return Ok(());
+    }
+    let owner = current_importer_owner();
+    while let Some((use_stmt, importer, importer_owner)) = claim_pending_for_owner(name, &owner) {
+        let bound = load_claimed(&use_stmt, importer.as_deref(), importer_owner.as_deref(), functions, classes)?;
+        for local in &bound {
+            bind_forced_name(env, local);
+        }
+    }
+    Ok(())
+}
+
+fn claim_pending_for_owner(name: &str, owner: &Arc<str>) -> Option<Claimed> {
+    let claimed = LAZY_IMPORTS.with(|cell| {
+        let mut entries = cell.borrow_mut();
+        let entry = entries.iter_mut().find(|entry| {
+            !entry.loaded
+                && !entry.glob
+                && entry.importer_owner.as_ref() == Some(owner)
+                && entry.provides.iter().any(|provided| provided == name)
+        })?;
+        entry.loaded = true;
+        LAZY_PENDING.with(|pending| pending.set(pending.get().saturating_sub(1)));
+        Some((entry.use_stmt.clone(), entry.importer.clone(), entry.importer_owner.clone()))
+    })?;
+    unpend_names(&claimed.0);
+    Some(claimed)
+}
+
+fn unpend_names(use_stmt: &UseStmt) {
+    if matches!(use_stmt.target, ImportTarget::Glob) {
+        return;
+    }
+    PENDING_NAMES.with(|names| {
+        let mut names = names.borrow_mut();
+        for provided in provided_names(use_stmt) {
+            if let Some(count) = names.get_mut(&provided) {
+                *count = count.saturating_sub(1);
+            }
+        }
+    });
 }
