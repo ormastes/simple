@@ -1,0 +1,86 @@
+"""
+## Purpose and audience
+Purpose: Verify the async compile-stage node of design section 19 step S1-1:
+parse_async returns the frontend parse as a Future, the sync FileReader read
+awaits it, and future_fiber_step_v1 turns a Future into the FiberSchedV1 step
+of the fiber that waits on it.
+Audience: compiler-driver and build-runner engineers.
+## Compatibility and limitations
+The frontend parse is synchronous today, so parse_async is always resolved; the
+park/wake path is driven with a Future the spec completes itself.
+Design: doc/05_design/compiler/cache/pseudo_immutable_cache_async_build_design.md section 19.
+"""
+use std.spec
+use std.async.future.{Future}
+use std.common.task_runner.fiber_scheduler.{FiberSchedV1, FiberStepV1, FIBER_STEP_YIELD, FIBER_STEP_PARK, fiber_sched_new, fiber_sched_submit, fiber_sched_admit, fiber_sched_pick, fiber_sched_complete, fiber_sched_wake, fiber_sched_all_done, fiber_sched_runnable_count, fiber_sched_parked_count, fiber_step_done}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.driver.cache.stage_async_v1.{parse_async, future_fiber_step_v1}
+use compiler.driver.cache.source_reader_v1.{file_source_reader_v1, await_now}
+
+extern fn rt_file_write_text(path: text, content: text) -> bool
+extern fn rt_dir_create_all(path: text) -> bool
+
+val DIR: text = "build/test_tmp/stage_async_v1"
+val SRC: text = "pub struct P:\n    x: i64\n\nfn one() -> i64:\n    1\n\nfn two() -> i64:\n    2\n"
+
+describe "parse_async (S1-1)":
+    it "is resolved at once and awaits to the sync frontend parse":
+        val f = parse_async(SRC, "virtual/stage_async_a.spl", "stage_async_a")
+        expect(f.is_ready()).to_equal(true)
+        val got: ParserModule = await_now(f)
+        val want = parse_full_frontend(SRC, "virtual/stage_async_a.spl", "stage_async_a", Logger(level: 0))
+        expect(got.name).to_equal(want.name)
+        expect(got.function_order.len()).to_equal(2)
+        expect(got.function_order[0]).to_equal(want.function_order[0])
+        expect(got.function_order[1]).to_equal(want.function_order[1])
+        expect(got.structs.has("P")).to_equal(true)
+        expect(want.structs.has("P")).to_equal(true)
+
+    it "the sync FileReader read awaits the async parse":
+        expect(rt_dir_create_all(DIR)).to_equal(true)
+        val src = DIR + "/m.spl"
+        expect(rt_file_write_text(src, SRC)).to_equal(true)
+        val reader = file_source_reader_v1(DIR + "/tldr")
+        val parsed = reader.read_src(src)
+        expect(parsed.is_some()).to_equal(true)
+        expect(parsed.unwrap().function_order.len()).to_equal(2)
+        expect(reader.read_src(DIR + "/missing.spl").is_none()).to_equal(true)
+
+describe "future_fiber_step_v1 (S1-1)":
+    it "yields for a ready future and parks on the token for a pending one":
+        val ready: Future<i64> = Future.from_value(7)
+        val pending: Future<i64> = Future.pending()
+        expect(future_fiber_step_v1(ready, 41).kind).to_equal(FIBER_STEP_YIELD)
+        val parked = future_fiber_step_v1(pending, 41)
+        expect(parked.kind).to_equal(FIBER_STEP_PARK)
+        expect(parked.token).to_equal(41)
+
+    it "never parks without a positive token":
+        val pending: Future<i64> = Future.pending()
+        expect(future_fiber_step_v1(pending, 0).kind).to_equal(FIBER_STEP_YIELD)
+        expect(future_fiber_step_v1(pending, -3).kind).to_equal(FIBER_STEP_YIELD)
+        val ready: Future<i64> = Future.from_value(1)
+        expect(future_fiber_step_v1(ready, 0).kind).to_equal(FIBER_STEP_YIELD)
+
+    it "a fiber parked on a pending future resumes after completion and wake":
+        var sched = fiber_sched_new([0], 100)
+        sched = fiber_sched_submit(sched, 10)
+        sched = fiber_sched_admit(sched)
+        var fut: Future<i64> = Future.pending()
+        val first = fiber_sched_pick(sched, 0)
+        expect(first.fiber).to_equal(0)
+        sched = fiber_sched_complete(first.sched, 0, 0, future_fiber_step_v1(fut, 9))
+        expect(fiber_sched_parked_count(sched)).to_equal(1)
+        expect(fiber_sched_runnable_count(sched)).to_equal(0)
+        expect(fut.complete(5)).to_equal(true)
+        sched = fiber_sched_wake(sched, 9)
+        expect(fiber_sched_runnable_count(sched)).to_equal(1)
+        val second = fiber_sched_pick(sched, 0)
+        expect(second.fiber).to_equal(0)
+        expect(future_fiber_step_v1(fut, 9).kind).to_equal(FIBER_STEP_YIELD)
+        expect(await_now(fut)).to_equal(5)
+        sched = fiber_sched_complete(second.sched, 0, 0, fiber_step_done())
+        expect(fiber_sched_all_done(sched)).to_equal(true)
+        expect(sched.error).to_equal("")
