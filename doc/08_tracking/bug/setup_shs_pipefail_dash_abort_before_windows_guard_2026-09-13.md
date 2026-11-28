@@ -209,3 +209,10 @@ hosts. Mutated-against-the-buggy-version check: pointing the test at the
 `FAIL: sh: non-Windows no-op exited rc=2: ... Illegal option -o pipefail`
 (exit 1), i.e. the test reproduces the original defect. Passes under
 `sh`, `bash`, and `dash` on the fixed tree.
+
+## 2026-11-29 macOS arm64 closure verification (`work/p3-mac-bugs-20261129`)
+
+- Verified on macOS arm64 (`Darwin`):
+  - `sh test/01_unit/scripts/materialize_symlinks_windows_posix_sh_guard_test.shs` exited 0 (`PASS: materialize-symlinks-windows no-ops under POSIX sh/dash on Linux and the MINGW gate still reaches the body`).
+  - Added `test/01_unit/scripts/materialize_symlinks_posix_noop_contract.shs` verifying `exit 0` (line 44) precedes `set -o pipefail` (line 54) in `scripts/setup/materialize-symlinks-windows.shs` and running `sh scripts/setup/materialize-symlinks-windows.shs` on Darwin (`PASS: sh materialize-symlinks-windows.shs rc=0 on Darwin (exit0@44 < pipefail@54)`, exit 0).
+- Closed BugDB shard `setup_shs_pipefail_dash_abort_before_windows_guard_2026-09-13`.

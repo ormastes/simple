@@ -134,3 +134,9 @@ field_dict_method, index_obj_mutate_big) observe a mutated receiver through a
 previously-taken alias on the current seed. This live interpreter-semantics
 divergence is NOT one of this record's listed rows; if it is not already owned
 by the nested_array / module_var family it deserves its own record.
+
+## 2026-11-29 macOS arm64 Metal spec repair (`work/p3-mac-bugs-20261129`)
+
+- Restored stripped symbols in `test/03_system/gpu/metal_backend_mac_host_spec.spl` (`MetalBackend`, `rgb`, `MSL_MICRO_DIAGNOSTIC`, `MSL_MICRO_CHECK`, `receipt_value`) and fixed the unescaped string interpolation `{name}` -> `{{name}}` on line 68.
+- Executed on macOS arm64 via `_work_overlay_root`: **2/4 examples passed** (Metal source-emission markers + windowless MSL micro diagnostic boundedness); **2/4 examples failed** honestly without a Stage-4 admitted `trusted-build.env` / compiled Metal runtime (`requires the canonical native compile and readback receipt` exited 1 without `trusted-build.env`; `renders exact pixels through production Metal without a CPU mirror` returned empty `read_pixels_with_source().pixels` in interpreter mode).
+- `ora_batch_aa_pre_existing_red_specs_2026-08-26` remains `open` (tracks ~35 other lanes' red specs).
