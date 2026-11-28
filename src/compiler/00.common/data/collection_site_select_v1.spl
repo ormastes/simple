@@ -23,6 +23,11 @@
 
 use std.nogc_sync_mut.src.collections.adaptive_map.AdaptiveMap
 
+# Site ids of the converted compiler collections (the field each one names).
+pub val COLLECTION_SITE_DRIVER_PARSED_CLASSIFICATIONS: text = "ast://compiler/80.driver/driver_types.spl/label/native_parsed_classifications"
+pub val COLLECTION_SITE_DRIVER_PARSED_OBJECTLESS_PROOFS: text = "ast://compiler/80.driver/driver_types.spl/label/native_parsed_objectless_proofs"
+pub val COLLECTION_SITE_MIR_EXTERN_FN_SYMBOLS: text = "ast://compiler/50.mir/mir_lowering_types.spl/label/extern_fn_symbols"
+
 # Parallel arrays: site id and its selected algorithm token.
 var collection_site_names: [text] = []
 var collection_site_tokens: [text] = []
@@ -67,6 +72,8 @@ pub fn collection_site_token_v1(site: text) -> text:
 
 class SiteMapV1<K, V>:
     site: text
+    # Algorithm fixed at construction; "" while the site is off.
+    token: text
     dict: Dict<K, V>
     # Empty when the site is off; one pinned map when it is selected.
     adaptive: [AdaptiveMap<K, V>]
@@ -76,7 +83,7 @@ impl SiteMapV1<K, V>:
     fn storage() -> text:
         if self.adaptive.len() == 0:
             return "dict"
-        collection_site_token_v1(self.site)
+        self.token
 
     fn has(key: K) -> bool:
         if self.adaptive.len() == 0:
@@ -118,4 +125,19 @@ pub fn site_map_new_v1<K, V>(site: text) -> SiteMapV1<K, V>:
         # Statically selected: no live promotion bookkeeping is wanted.
         map.set_profiling(false)
         adaptive.push(map)
-    SiteMapV1(site: site, dict: dict, adaptive: adaptive)
+    SiteMapV1(site: site, token: token, dict: dict, adaptive: adaptive)
+
+# Independent copy holding the same entries on the same storage as `source`.
+pub fn site_map_copy_v1<K, V>(source: SiteMapV1<K, V>) -> SiteMapV1<K, V>:
+    var dict: Dict<K, V> = {}
+    var adaptive: [AdaptiveMap<K, V>] = []
+    if source.adaptive.len() == 0:
+        for key in source.dict.keys():
+            dict[key] = source.dict[key]
+    else:
+        var map: AdaptiveMap<K, V> = AdaptiveMap.attributed(AdaptiveMap.new(), source.token)
+        map.set_profiling(false)
+        for entry in source.adaptive[0].snapshot_entries_unmeasured():
+            map.put(entry.key, entry.value)
+        adaptive.push(map)
+    SiteMapV1(site: source.site, token: source.token, dict: dict, adaptive: adaptive)
