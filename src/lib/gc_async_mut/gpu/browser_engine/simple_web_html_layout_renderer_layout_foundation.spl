@@ -1817,6 +1817,27 @@ pub fn inline_button_k1_snap_px(x: i32, err_milli: i64, bw: i32, delta_milli: i6
     val extra = (right - (x as i64) - (bw as i64)) as i32
     if extra < 0: extra else: 0
 
+# `inline_button_k1_snap_px` for any inline `<button>` or `<input
+# type=submit|button|reset>`. An auto-width `<button>` only narrows (its box
+# holds the label rounded up); an input button, or a button sized by `width`,
+# is laid out at its floored width and may paint 1 px wider: Chrome 159 paints
+# `<input type=button value="CSS Paint">` (79.5 px) at 120 to column 199, and
+# a `width:30%` button in a 333 px line (99.9 px) to column 99.
+# reason: layout pen and width scalars (whole px, milli-px) in, whole px out.
+# @allow(primitive_api)
+# @tag(x=pen_x_px, err_milli=pen_err_milli, bw=box_w_px, delta_milli=box_w_err_milli)
+pub fn inline_control_k1_snap_px(node: HNode, st: Style, x: i32, err_milli: i64, bw: i32, delta_milli: i64) -> i32:
+    val auto_button = node.tag == "button" and st.width_px == 0
+    if node.tag != "button" and not (node.tag == "input" and input_button_label_text(node) != ""):
+        return 0
+    val start_lu = ((((x as i64) * 1000 + err_milli) * 64) + 500) / 1000
+    val w_lu = ((((bw as i64) * 1000 + delta_milli) * 64) + 500) / 1000
+    if start_lu < 0 or w_lu <= 0:
+        return 0
+    val right = (start_lu + w_lu + 32) / 64
+    val extra = (right - (x as i64) - (bw as i64)) as i32
+    if auto_button and extra > 0: 0 else: extra
+
 # Exact-minus-integer width (milli-px) of an auto-width `<button>` on a line:
 # its box holds each label rounded UP to a whole pixel, Chrome keeps the
 # label's real width (`Submit` 41.484 px in a 42 px slot, so the box after it
@@ -1930,6 +1951,64 @@ pub fn lead_space_exact_milli(st: Style) -> i64:
             return (q * 1000 + 1048575) / 1048576
     if kerned: st.resolved_lead_space_milli else: st.resolved_space_milli
 
+# Exact outer width (milli-px) of a `<button>` or `<input type=submit|button|
+# reset>` sized by a `width` alone: a px / em length with its LayoutUnit
+# remainder, or a percentage of its block parent's content width. -1 for an
+# auto width, a min-/max-width, or a percentage whose base is not that parent.
+# reason: node index and widths are layout-array scalars.
+# @allow(primitive_api)
+fn sized_button_outer_milli(nodes: [HNode], styles: [Style], c: i32, bw: [i32]) -> i64:
+    val node = nodes[c]
+    val st = styles[c]
+    if st.min_width_px != 0 or st.min_width_milli > 0 or st.max_width_px != 0:
+        return -1
+    if node.tag != "button" and not (node.tag == "input" and input_button_label_text(node) != ""):
+        return -1
+    val frame_milli = (css_outer_width(node, st, 0) as i64) * 1000
+    if st.width_px > 0 and st.width_milli >= 0:
+        return frame_milli + (st.width_px as i64) * 1000 + (st.width_milli as i64)
+    if st.width_px >= 0 or node.parent < 0:
+        return -1
+    val p = node.parent as i32
+    val pst = styles[p]
+    if pst.display != "block":
+        return -1
+    val pw = bw[p] - pst.pad_l - pst.pad_r - pst.border_l - pst.border_r
+    if pw <= 0:
+        return -1
+    frame_milli + (pw as i64) * 10 * ((0 - st.width_px) as i64)
+
+# True when control `c` keeps its auto width: no px min-/max-width, and a
+# percentage min-/max-width of its block parent's content width that does not
+# clamp it (Chrome 159 keeps the label fraction of `<button style="max-width:
+# 50%">Go</button>`: the next button starts at 35.785, not 35). A percentage
+# whose base is not a block parent counts as not clamping.
+# reason: node index and widths are layout-array scalars.
+# @allow(primitive_api)
+pub fn auto_width_min_max_unclamped(nodes: [HNode], styles: [Style], c: i32, bw: [i32]) -> bool:
+    val node = nodes[c]
+    val st = styles[c]
+    if st.min_width_px > 0 or st.min_width_milli > 0 or st.max_width_px > 0:
+        return false
+    if st.min_width_px == 0 and st.max_width_px == 0:
+        return true
+    if node.parent < 0:
+        return true
+    val p = node.parent as i32
+    val pst = styles[p]
+    if pst.display != "block":
+        return true
+    val pw = bw[p] - pst.pad_l - pst.pad_r - pst.border_l - pst.border_r
+    if pw <= 0:
+        return true
+    val frame_milli = (css_outer_width(node, st, 0) as i64) * 1000
+    val own_milli = (bw[c] as i64) * 1000
+    if st.max_width_px < 0 and own_milli >= frame_milli + (pw as i64) * 10 * ((0 - st.max_width_px) as i64) - 999:
+        return false
+    if st.min_width_px < 0 and own_milli <= frame_milli + (pw as i64) * 10 * ((0 - st.min_width_px) as i64) + 999:
+        return false
+    true
+
 # Exact-minus-integer width (milli-px) of inline item `c` as the inline loop
 # advanced past it, or INLINE_PEN_ERR_UNKNOWN. Exact only for what this
 # layout measures from the face: a one-line `#text` run, and a plain inline
@@ -1959,13 +2038,21 @@ pub fn inline_item_width_err_milli_with_lead(nodes: [HNode], styles: [Style], ch
         val st = styles[c]
         # An auto-width `<button>` is as wide as its label rounded UP; Chrome
         # keeps the fraction (`Go` 33.785 px in a 34 px box).
-        if nodes[c].tag == "button" and st.width_px <= 0 and st.min_width_px <= 0 and st.max_width_px <= 0:
+        if nodes[c].tag == "button" and st.width_px == 0 and not st.width_zero and auto_width_min_max_unclamped(nodes, styles, c, bw):
             return inline_button_width_err_milli(nodes, styles, child_index, c)
+        # A button / input button with a definite `width` is exactly that
+        # wide, so the pen error carries past it: Chrome 159 ends an auto
+        # `<input type=button value="CSS Paint">` after a `width:30%` button
+        # in a 400 px line at 199.5, not 198.5 (the label remainder of an
+        # auto button no longer applies to a sized one).
+        val sized_control_milli = sized_button_outer_milli(nodes, styles, c, bw)
+        if sized_control_milli >= 0:
+            return sized_control_milli - (bw[c] as i64) * 1000
         # An auto-width `<input type=submit|button|reset>` keeps its label's
         # LayoutUnit width the same way, shaped at the device font size at
         # k > 1: Chrome 159 starts the box after `<input type=submit
         # value="Forms & Media">` at 108.359 (k = 1) and 108.383 (k = 4).
-        if nodes[c].tag == "input" and st.width_px == 0 and not st.width_zero and st.min_width_px <= 0 and st.max_width_px <= 0:
+        if nodes[c].tag == "input" and st.width_px == 0 and not st.width_zero and auto_width_min_max_unclamped(nodes, styles, c, bw):
             val input_label = input_button_label_text(nodes[c])
             if input_label != "":
                 val label_milli: i64 = if g_layout_device_scale > 1: input_button_label_width_milli_px(st, input_label) as i64 else: layout_unit_ceil_milli(input_button_label_exact_milli(st, input_label))
@@ -4068,10 +4155,16 @@ pub fn button_device_extra_w(nodes: [HNode], styles: [Style], child_index: HtmlC
 # spans 434..867 device px at k = 4, not 434..868.
 # reason: node index and widths are layout-array scalars.
 # @allow(primitive_api)
-pub fn inline_control_device_delta_milli(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, c: i32, bw: i32) -> i64:
+pub fn inline_control_device_delta_milli(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, c: i32, all_bw: [i32]) -> i64:
     val k = g_layout_device_scale
     val st = styles[c]
-    if k <= 1 or st.width_px != 0 or st.width_zero or st.min_width_px > 0 or st.min_width_milli > 0 or st.max_width_px > 0:
+    val bw = all_bw[c]
+    # A sized one spans k x its exact width too (Chrome 159 at k = 4: a
+    # `width:30%` button in a 333 px line, 99.9 px, is 400 device px).
+    val sized_milli = if k > 1: sized_button_outer_milli(nodes, styles, c, all_bw) else: -1
+    if sized_milli >= 0:
+        return (sized_milli - (bw as i64) * 1000) * (k as i64)
+    if k <= 1 or st.width_px != 0 or st.width_zero or not auto_width_min_max_unclamped(nodes, styles, c, all_bw):
         return INLINE_PEN_ERR_UNKNOWN
     if nodes[c].tag == "button":
         return (form_control_button_frac_delta_milli_px(nodes, styles, child_index, c) as i64) * (k as i64)
