@@ -5,13 +5,16 @@
 # Per set (config/check/module_decision_coverage.sdn):
 #   1. every TOUCHED module: >= unit_pct (95) % of decisions AND of conditions,
 #      merged over the set's unit specs only;
-#   2. every TOUCHED module: each exported fn (`pub fn`/`export fn`) appears in
-#      the report's `functions` table with call_count > 0 (unit specs; matched
-#      by name -- the table carries no file);
+#   2. every TOUCHED module: each exported fn (`pub fn`/`export fn`, methods
+#      included) is ENTERED: at least one hit line of the report's `lines` table
+#      (which is per file, so no name ambiguity) falls inside the fn's source
+#      range (fn line .. last line before the next line of <= indent);
 #   3. the whole module set: >= set_pct (70) % of decisions AND of conditions,
 #      merged over unit + integration + system specs;
-#   4. optional spec-as-document step: `sspec-maintain scan` per spec with the
-#      configured --min-score / --deny-severity.
+#   4. spec-as-document step (REQUIRED per set): `sspec-maintain scan` per spec
+#      with the set's `sspec |set, min_score, deny_severity|` policy. A set with
+#      no sspec row is ERROR; --no-sspec downgrades an otherwise green verdict
+#      to FAIL, so the step can never be switched off silently.
 # Decision/condition semantics: doc/07_guide/infra/testing/coverage.md.
 # Report paths are normalised (`\\?\C:\...`, backslashes, drive case) to
 # repo-relative before matching the config.
@@ -31,6 +34,8 @@
 # A failing/crashing spec, a missing report, 0 modules, an empty denominator or
 # a scanner operational failure is ERROR, never a pass. The selftest runs first
 # on every invocation and is fatal. Not wired into any push tier.
+# Runtime: the selftest alone takes about 6 minutes on the Windows dev host
+# (process spawn cost, not work); a full run adds the spec runs. Kept as is.
 
 SELF="check-module-decision-coverage"
 
@@ -78,7 +83,7 @@ cat >"$WORK/stats.awk" <<'AWK_END'
 # Output:  S <mod> dt dc ct cc   (a site is covered when it was both true and
 #                                 false somewhere across the merged files)
 #          L <mod>               (module appears in the report at all)
-#          FN <name> <calls>
+#          H <mod> <line>        (source line with a hit count > 0)
 function norm(p,   lp, lt) {
     if (substr(p, 1, 4) == "\\\\?\\") p = substr(p, 5)
     gsub(/\\/, "/", p)
@@ -88,15 +93,17 @@ function norm(p,   lp, lt) {
 }
 BEGIN { n = split(mods, ml, " "); for (i = 1; i <= n; i++) want[ml[i]] = 1 }
 FNR == 1 { section = "" }
-/^functions \|/ { section = "f"; next }
+/^lines \|/ { section = "l"; next }
 /^decisions \|/ { section = "d"; next }
 /^conditions \|/ { section = "c"; next }
 /^sources \|/ { section = "s"; next }
 /^[^ ]/ { section = ""; next }
 /^$/ { section = ""; next }
-section == "f" {
-    k = split($0, p, ", "); if (k < 2) next
-    gsub(/^ +/, "", p[1]); fc[p[1]] += p[2]; next
+section == "l" {
+    k = split($0, p, ", "); if (k < 3) next
+    gsub(/^ +/, "", p[1]); f = norm(p[1])
+    if (f in want) { loaded[f] = 1; if (p[3] + 0 > 0) hit[f SUBSEP p[2]] = 1 }
+    next
 }
 section == "s" {
     k = split($0, p, ", "); gsub(/^ +/, "", p[1]); f = norm(p[1])
@@ -128,7 +135,7 @@ END {
         print "L", f
         printf "S %s %d %d %d %d\n", f, DT[f] + 0, DC[f] + 0, CT[f] + 0, CC[f] + 0
     }
-    for (nm in fc) print "FN", nm, fc[nm]
+    for (key in hit) { split(key, hp, SUBSEP); print "H", hp[1], hp[2] }
 }
 AWK_END
 
@@ -157,6 +164,7 @@ cat >"$WORK/cfg.awk" <<'AWK_END'
 t != "" && NF {
     s = $0; gsub(/^[ \t]+/, "", s); gsub(/[ \t]+$/, "", s); gsub(/,[ \t]*/, " ", s)
     if (t == "thresholds") print "T " s
+    else if (t == "sspec") print "S " s
     else if (t == "modules") print "M " s
     else if (t == "specs") print "P " s
 }
@@ -168,12 +176,20 @@ AWK_END
 cat >"$WORK/judge.awk" <<'AWK_END'
 function ge(c, t, m) { return c * 100 >= m * t }
 function pct(c, t) { return t == 0 ? "n/a" : sprintf("%.1f", c * 100 / t) }
-function entered(n,   k) {
-    for (k in fn) if ((k == n || substr(k, length(k) - length(n)) == "." n || substr(k, length(k) - length(n)) == ":" n) && fn[k] > 0) return 1
+function entered(m, s, e,   l) {
+    for (l = s; l <= e; l++) if ((m SUBSEP l) in hl) return 1
     return 0
 }
+function indent(s) { match(s, /^[ \t]*/); return RLENGTH }
+# Close every open fn whose indent is >= the given one; last = last source line of the range.
+function close_fns(m, ind, last,   i) {
+    for (i = 1; i <= nopen; i++) if (!done[i] && oind[i] >= ind) {
+        done[i] = 1
+        if (!entered(m, ostart[i], last)) print "F " m ":" oname[i] "(fn-not-entered)"
+    }
+}
 FILENAME == modf { nm++; mod[nm] = $1; touched[$1] = $2; next }
-FILENAME == suf { if ($1 == "S") u[$2] = $3 " " $4 " " $5 " " $6; else if ($1 == "FN") fn[$2] += $3; next }
+FILENAME == suf { if ($1 == "S") u[$2] = $3 " " $4 " " $5 " " $6; else if ($1 == "H") hl[$2, $3] = 1; next }
 FILENAME == saf { if ($1 == "S") a[$2] = $3 " " $4 " " $5 " " $6; next }
 END {
     sdt = sdc = sct = scc = 0
@@ -191,13 +207,18 @@ END {
         if (!(m in u)) { print "F " m "(not-loaded-by-unit-specs)"; continue }
         if (!ge(y[2], y[1], unit_pct)) print "F " m "(decisions<" unit_pct "%)"
         if (!ge(y[4], y[3], unit_pct)) print "F " m "(conditions<" unit_pct "%)"
+        ln = 0; nopen = 0; delete done
         while ((getline line < path) > 0) {
+            ln++
+            if (line ~ /^[ \t]*$/ || line ~ /^[ \t]*#/) continue
+            close_fns(m, indent(line), ln - 1)
             if (match(line, /^[ \t]*(pub|export)[ \t]+((me|static)[ \t]+)?fn[ \t]+[A-Za-z_0-9]+/)) {
                 nm2 = substr(line, RSTART, RLENGTH); sub(/^.*fn[ \t]+/, "", nm2)
-                if (!entered(nm2)) print "F " m ":" nm2 "(fn-not-entered)"
+                nopen++; ostart[nopen] = ln; oind[nopen] = indent(line); oname[nopen] = nm2
             }
         }
         close(path)
+        close_fns(m, 0, ln)
     }
     print "N " nm " " (sdt + sct)
     if (sdt + sct == 0) exit
@@ -211,19 +232,19 @@ AWK_END
 gate_set() {
     set_name="$1"
     SET_RC=0; SET_MSG=""; SET_NMOD=0
-    unit_pct=""; set_pct=""; SSPEC_MIN=""; SSPEC_DENY=""; mods=""; : >"$WORK/$set_name.mods"; : >"$WORK/$set_name.specs"
+    unit_pct=""; set_pct=""; SSPEC_MIN=""; SSPEC_DENY=""; have_sspec=0; mods=""; : >"$WORK/$set_name.mods"; : >"$WORK/$set_name.specs"
     while read -r tag a b c; do
         case "$tag $a" in
             "T unit_pct") unit_pct="$b" ;;
             "T set_pct") set_pct="$b" ;;
-            "T sspec_min_score") SSPEC_MIN="$b" ;;
-            "T sspec_deny_severity") SSPEC_DENY="$b" ;;
+            "S $set_name") SSPEC_MIN="$b"; SSPEC_DENY="$c"; have_sspec=1 ;;
             "M $set_name") mods="$mods $b"; echo "$b $c" >>"$WORK/$set_name.mods" ;;
             "P $set_name") echo "$b $c" >>"$WORK/$set_name.specs" ;;
         esac
     done <"$WORK/cfg.rows"
     [ -n "$unit_pct" ] && [ -n "$set_pct" ] || { SET_RC=2; SET_MSG="$set_name: unit_pct/set_pct missing in config"; return; }
     [ -n "$mods" ] || { SET_RC=2; SET_MSG="$set_name: set has 0 modules"; return; }
+    [ "$have_sspec" -eq 1 ] && [ -n "$SSPEC_MIN" ] && [ -n "$SSPEC_DENY" ] || { SET_RC=2; SET_MSG="$set_name: no sspec policy row (min_score and deny_severity required)"; return; }
     have_unit=0; unit_list=""; all_list=""; n=0; red=""
     while read -r kind spec; do
         [ -f "$ROOT/$spec" ] || { SET_RC=2; SET_MSG="$set_name: spec missing: $spec"; return; }
@@ -260,8 +281,10 @@ gate_set() {
         SET_RC=2; SET_MSG="$set_name: empty denominator (0 decisions and conditions across $nmod module(s))"; return
     fi
 
-    # Optional spec-as-document step.
-    if [ "$NO_SSPEC" -eq 0 ] && { [ -n "$SSPEC_MIN" ] || [ -n "$SSPEC_DENY" ]; }; then
+    # Spec-as-document step: required, never silently off.
+    if [ "$NO_SSPEC" -eq 1 ]; then
+        fails="$fails sspec-step-skipped(--no-sspec)"
+    else
         while read -r kind spec; do
             sspec_scan "$ROOT/$spec"; src=$?
             case "$src" in
@@ -311,7 +334,7 @@ mkreport() {
     MR_F="$2" MR_G="$5" awk -v c="$3" -v b="$4" 'BEGIN {
         f = ENVIRON["MR_F"]; g = ENVIRON["MR_G"]
         print "# Coverage Report"; print "version: 1.0"; print ""
-        print "functions |name, call_count|"; print "    a, 3"; print "    b, " b; print "    priv, 0"; print ""
+        print "lines |file, line, hit_count|"; print "    " f ", 2, 3"; if (b + 0 > 0) print "    " f ", 4, " b; print ""
         print "decisions |id, file, line, column, true_count, false_count|"
         for (i = 1; i <= 100; i++) printf "    %d, %s, %d, 1, %d, %d\n", i, f, i, (i <= c ? 1 : 0), (i <= c ? 1 : 0)
         if (g != "") for (i = 1; i <= 100; i++) printf "    %d, %s, %d, 1, 0, 0\n", 1000 + i, g, i
@@ -355,9 +378,25 @@ specs |set, kind, spec|
     fx, integration, t/i_spec.spl
     fx, system, t/s_spec.spl
 '
-    printf '%s\nmodules |set, module, touched|\n    fx, src/m.spl, true\n%s' "$head5" "$specs5" >"$st/ok.sdn"
-    printf '%s\nmodules |set, module, touched|\n    fx, src/m.spl, true\n    fx, src/n.spl, false\n%s' "$head5" "$specs5" >"$st/two.sdn"
-    printf '%s    sspec_min_score, 80\n    sspec_deny_severity, blocker\n\nmodules |set, module, touched|\n    fx, src/m.spl, true\n%s' "$head5" "$specs5" >"$st/doc.sdn"
+    sspec5='
+sspec |set, min_score, deny_severity|
+    fx, 80, warning
+'
+    printf '%s
+modules |set, module, touched|
+    fx, src/m.spl, true
+%s%s' "$head5" "$specs5" "$sspec5" >"$st/ok.sdn"
+    cp "$st/ok.sdn" "$st/doc.sdn"
+    printf '%s
+modules |set, module, touched|
+    fx, src/m.spl, true
+%s' "$head5" "$specs5" >"$st/nopol.sdn"
+    echo 0 >"$FAKE_DIR/scan.rc"
+    printf '%s
+modules |set, module, touched|
+    fx, src/m.spl, true
+    fx, src/n.spl, false
+%s%s' "$head5" "$specs5" "$sspec5" >"$st/two.sdn"
     W='\\?\C:\fix\root\src\m.spl'      # Windows extended-length spelling, mixed drive case vs NORM_TOP
 
     mkall "$W" 95 3
@@ -389,7 +428,8 @@ specs |set, kind, spec|
     echo 0 >"$st/rep/scan.rc"; expect "sspec clean" 0 PASS "$st/doc.sdn" || return 1
     echo 1 >"$st/rep/scan.rc"; expect "sspec quality failure" 1 FAIL "$st/doc.sdn" || return 1
     echo 3 >"$st/rep/scan.rc"; expect "sspec scanner crash" 2 ERROR "$st/doc.sdn" || return 1
-    expect "sspec step off without thresholds" 0 PASS "$st/ok.sdn" || return 1
+    expect "set without sspec policy row" 2 ERROR "$st/nopol.sdn" || return 1
+    echo 0 >"$st/rep/scan.rc"; NO_SSPEC=1; expect "--no-sspec cannot pass" 1 FAIL "$st/ok.sdn" || return 1; NO_SSPEC=0
     ROOT="$SAVE_ROOT"; BIN="$SAVE_BIN"; NORM_TOP="$SAVE_TOP"; SSPEC_SCANNER="$SAVE_SCAN"; ONLY_SET="$SAVE_ONLY"
     return 0
 }
@@ -399,7 +439,7 @@ specs |set, kind, spec|
     exit 1
 }
 if [ "$SELFTEST_ONLY" -eq 1 ]; then
-    echo "PASS - selftest: 16 fixture checks passed"
+    echo "PASS - selftest: 17 fixture checks passed"
     exit 0
 fi
 
