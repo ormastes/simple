@@ -8,7 +8,8 @@
 #
 # WHAT IT DOES NOT FLAG:
 #   * a sort outside any loop;
-#   * a sort whose receiver is declared (`val` / `var`) inside the loop body,
+#   * a sort whose receiver is the loop's own bound name (`for row in rows:`)
+#     or is declared (`val` / `var`) inside the loop body,
 #     i.e. fresh per-iteration data such as `val row = ...; row.sort()`;
 #   * a sort that appears only inside a string literal or a comment.
 #
@@ -27,7 +28,8 @@
 use compiler.semantics.lint.perf_loop_lines.{
     PerfLineFinding, perf_line_snapshot, perf_line_indent, perf_line_code,
     perf_line_is_fn_header, perf_line_opens_loop, perf_pop_closed_loops,
-    perf_ident_before, perf_first_segment, perf_declared_name, perf_find
+    perf_ident_before, perf_first_segment, perf_declared_name, perf_find,
+    perf_ident_end
 }
 
 pub fn sort_in_loop_method_names() -> [text]:
@@ -40,6 +42,24 @@ fn sort_in_loop_receiver(code: text) -> text:
         if at >= 0:
             return perf_ident_before(code, at)
     ""
+
+# Names bound by a `for` header: `x` in `for x in xs:`, `k` and `v` in
+# `for (k, v) in pairs:`. A `while` header binds nothing.
+fn sort_in_loop_for_names(code: text) -> [text]:
+    var names: [text] = []
+    val t = code.trim()
+    val in_at = perf_find(t, " in ", 0)
+    if not t.starts_with("for ") or in_at < 0:
+        return names
+    var i = 4
+    while i < in_at:
+        val end = perf_ident_end(t, i)
+        if end > i:
+            names.push(t.substring(i, end))
+            i = end
+        else:
+            i = i + 1
+    names
 
 fn sort_in_loop_finding(receiver: text, line_num: i64) -> PerfLineFinding:
     PerfLineFinding(
@@ -75,6 +95,10 @@ pub fn check_sort_in_loop(source: text, file_path: text) -> [PerfLineFinding]:
         local_owner = local_owner[0:keep]
         if perf_line_opens_loop(code):
             loop_indents.push(indent)
+            # The loop's own bound names are fresh data every iteration.
+            for bound in sort_in_loop_for_names(code):
+                local_names.push(bound)
+                local_owner.push(indent)
             continue
         if loop_indents.len() == 0:
             continue

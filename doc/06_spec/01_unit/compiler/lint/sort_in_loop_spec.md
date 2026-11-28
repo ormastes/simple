@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 6 | 6 | 0 | 0 |
+| 7 | 7 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -182,6 +182,37 @@ expect(found.len()).to_equal(0)  # oracle: fresh per-iteration data must be sort
 </details>
 
 <details>
+<summary>Advanced: stays silent on a sort of the loop's own bound names</summary>
+
+#### stays silent on a sort of the loop's own bound names
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Feed loops that sort the element they bind, including a tuple binding
+   - Expected: found.len() equals `1)  # oracle: each bound element is fresh per iteration; only the outer `rows... (full value in folded executable source)`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 4 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-010
+step("Feed loops that sort the element they bind, including a tuple binding")
+val found = check_sort_in_loop(src(["fn f(rows: [[i64]], pairs: [([i64], [i64])]):", "    for row in rows:", "        row.sort()", "    for (k, v) in pairs:", "        v.sort()", "        k.sort()", "    for ever:", "        rows.sort()"]), "f.spl")
+expect(found.len()).to_equal(1)  # oracle: each bound element is fresh per iteration; only the outer `rows` sort repeats
+```
+
+</details>
+
+
+</details>
+
+<details>
 <summary>Advanced: forgets loop-local names once their loop closes</summary>
 
 #### forgets loop-local names once their loop closes
@@ -241,8 +272,8 @@ expect(found.len()).to_equal(0)  # oracle: no code sort inside a loop, and g's s
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 6 |
-| Active scenarios | 6 |
+| Total scenarios | 7 |
+| Active scenarios | 7 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -261,15 +292,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `a04a4a26e07fb672069f69100d2f6e45fcf2c012108c117ece7dc8a49b427e09`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `dcb8a5bb4232cea159042806ce4386a98397252ef1bacc2d6ba9bf8c0be0d0d5`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `a04a4a26e07fb672069f69100d2f6e45fcf2c012108c117ece7dc8a49b427e09`.
+Source SHA-256: `dcb8a5bb4232cea159042806ce4386a98397252ef1bacc2d6ba9bf8c0be0d0d5`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `a04a4a26e07fb672069f69100d2f6e45fcf2c012108c117ece7dc8a49b427e09`  
+Source SHA-256: `dcb8a5bb4232cea159042806ce4386a98397252ef1bacc2d6ba9bf8c0be0d0d5`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **95/100**; effective score: **95/100**; blockers: **0**.
 

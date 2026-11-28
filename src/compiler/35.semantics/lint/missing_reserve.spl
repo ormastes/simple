@@ -14,8 +14,11 @@
 # WHAT IT DOES NOT FLAG:
 #   * `while` loops and `for` loops over a call result (`for x in f():`): the
 #     trip count is not visible;
-#   * a push under an `if` / `match` in the body (the final size is unknown);
-#   * a loop with `break`, `continue` or `return` anywhere in its body;
+#   * a push under an `if` / `match` in the body, including the one-line
+#     `if c: out.push(x)` form, or a push nested in an expression (the final
+#     size is unknown);
+#   * a loop with `break`, `continue` or `return` anywhere in its body,
+#     including one-line `if c: break` / `else: return out`;
 #   * an array that did not start empty in this function (a parameter, a
 #     field, or one already allocated with a capacity).
 #
@@ -41,17 +44,17 @@ pub fn missing_reserve_empty_decl(code: text) -> text:
     val t = code.trim()
     if not t.starts_with("var ") or not t.ends_with("= []"):
         return ""
-    t[4:perf_ident_end(t, 4)]
+    t.substring(4, perf_ident_end(t, 4))
 
 # True when a `for` header iterates a range or a named collection.
-pub fn missing_reserve_known_trip(code: text) -> bool:
+fn missing_reserve_known_trip(code: text) -> bool:
     val t = code.trim()
     if not t.starts_with("for ") or not t.ends_with(":"):
         return false
     val in_at = perf_find(t, " in ", 0)
     if in_at < 0:
         return false
-    val iterable = t[in_at + 4:t.byte_len() - 1].trim()
+    val iterable = t.substring(in_at + 4, t.byte_len() - 1).trim()
     if perf_find(iterable, "..", 0) >= 0:
         return true
     if iterable == "":
@@ -64,18 +67,29 @@ pub fn missing_reserve_known_trip(code: text) -> bool:
         i = i + 1
     true
 
-# Receiver of the first `.push(` on the line, or "" when there is none.
+# Receiver of a `NAME.push(` that starts the statement, else "". A push that
+# does not start the line is conditional or nested (`if c: out.push(x)`,
+# `val n = f(out.push(x))`) and is not an unconditional growth.
 fn missing_reserve_push_target(code: text) -> text:
-    val at = perf_find(code, ".push(", 0)
+    val t = code.trim()
+    val at = perf_find(t, ".push(", 0)
     if at < 0:
         return ""
-    perf_ident_before(code, at)
+    val target = perf_ident_before(t, at)
+    if target.byte_len() != at:
+        return ""
+    target
 
-# break / continue / return as a statement. Labels do not exist, so only the
-# bare keyword and `return value` need matching.
-fn missing_reserve_is_exit(code: text) -> bool:
+# "return" when the line can return, "loop" when it can break or continue,
+# else "". One-line compound statements count (`if c: break`,
+# `else: return out`); labels do not exist, so the bare keywords suffice.
+fn missing_reserve_exit_kind(code: text) -> text:
     val t = code.trim()
-    t == "break" or t == "continue" or t == "return" or t.starts_with("return ")
+    if t == "return" or t.starts_with("return ") or t.ends_with(": return") or perf_find(t, ": return ", 0) >= 0:
+        return "return"
+    if t == "break" or t == "continue" or t.ends_with(": break") or t.ends_with(": continue"):
+        return "loop"
+    ""
 
 fn missing_reserve_finding(name: text, line_num: i64) -> PerfLineFinding:
     PerfLineFinding(
@@ -136,15 +150,15 @@ pub fn check_missing_reserve(source: text, file_path: text) -> [PerfLineFinding]
         if depth > 0:
             if frame_body[depth - 1] < 0:
                 frame_body[depth - 1] = indent
-            if missing_reserve_is_exit(code):
-                # `return` leaves every open loop; break/continue the innermost.
-                if code.trim().starts_with("return"):
-                    var j = 0
-                    while j < depth:
-                        frame_exit[j] = true
-                        j = j + 1
-                else:
-                    frame_exit[depth - 1] = true
+            # `return` leaves every open loop; break/continue the innermost.
+            val exit_kind = missing_reserve_exit_kind(code)
+            if exit_kind == "return":
+                var j = 0
+                while j < depth:
+                    frame_exit[j] = true
+                    j = j + 1
+            elif exit_kind == "loop":
+                frame_exit[depth - 1] = true
             if indent == frame_body[depth - 1]:
                 val pushed = missing_reserve_push_target(code)
                 if pushed != "" and not cand_name.contains(pushed):

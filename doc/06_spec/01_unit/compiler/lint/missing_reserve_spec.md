@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 6 | 6 | 0 | 0 |
+| 7 | 7 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -223,6 +223,35 @@ expect(n).to_equal(0)  # oracle: an early exit makes the final size unknown
 
 </details>
 
+#### stays silent on one-line conditional pushes and one-line exits
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Feed pushes behind a one-line if or inside an expression, and loops left by one-line break, continue and return
+   - Expected: n equals `0)  # oracle: either the push is conditional or the loop can end early`
+- Check a later unconditional push in the same function is still reported
+   - Expected: found_in(["fn f(xs: [i64]):", "    var a = []", "    for x in xs:", "        if x > 0: print x", "        a.push(x)"]) equals `1)  # oracle: a one-line if without an exit does not hide the push`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 6 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-010
+step("Feed pushes behind a one-line if or inside an expression, and loops left by one-line break, continue and return")
+val n = found_in(["fn f(xs: [i64]) -> [i64]:", "    var a = []", "    var b = []", "    var c = []", "    var d = []", "    var e = []", "    var g = []", "    for x in xs:", "        if x > 0: a.push(x)", "        val k = keep(b.push(x))", "    for x in xs:", "        c.push(x)", "        if x > 9: break", "    for x in xs:", "        d.push(x)", "        if x < 0: continue", "    for x in xs:", "        e.push(x)", "        if x == 3: return", "    for x in xs:", "        g.push(x)", "        if x == 4:", "            print x", "        else: return g", "    g"])
+expect(n).to_equal(0)  # oracle: either the push is conditional or the loop can end early
+step("Check a later unconditional push in the same function is still reported")
+expect(found_in(["fn f(xs: [i64]):", "    var a = []", "    for x in xs:", "        if x > 0: print x", "        a.push(x)"])).to_equal(1)  # oracle: a one-line if without an exit does not hide the push
+```
+
+</details>
+
 #### stays silent on arrays that did not start empty in this function
 
 **Manual warnings:**
@@ -252,8 +281,8 @@ expect(n).to_equal(0)  # oracle: no pushed array was declared empty at this func
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 6 |
-| Active scenarios | 6 |
+| Total scenarios | 7 |
+| Active scenarios | 7 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -272,15 +301,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `8e2bd8dc685b5bb38f1fc7eadb67c0cbce0e17094ab39d695f6e2bbb0c9880ce`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `3d897c66c1c1b5b3ea6c9d20c9a8f9be4a9fcd32b530031934f45681d2c18351`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `8e2bd8dc685b5bb38f1fc7eadb67c0cbce0e17094ab39d695f6e2bbb0c9880ce`.
+Source SHA-256: `3d897c66c1c1b5b3ea6c9d20c9a8f9be4a9fcd32b530031934f45681d2c18351`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `8e2bd8dc685b5bb38f1fc7eadb67c0cbce0e17094ab39d695f6e2bbb0c9880ce`  
+Source SHA-256: `3d897c66c1c1b5b3ea6c9d20c9a8f9be4a9fcd32b530031934f45681d2c18351`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **95/100**; effective score: **95/100**; blockers: **0**.
 
