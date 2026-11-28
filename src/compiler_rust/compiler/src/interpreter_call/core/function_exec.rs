@@ -1981,12 +1981,41 @@ fn capture_argument_places(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Vec<Option<crate::interpreter::place::Place>> {
+    // `resolve_place` evaluates index expressions. The argument itself is
+    // evaluated separately (by binding), so a place whose index could have a
+    // side effect (`f(xs[c.next()])`) is not captured: capturing it would run
+    // `c.next()` a second time. Such an argument simply gets no write-back.
+    // Bug: seed_call_arg_double_eval_after_overload_probe_2026-11-28.
     args.iter()
         .map(|arg| {
+            if !place_indices_side_effect_free(&arg.value) {
+                return None;
+            }
             crate::interpreter::place::resolve_place(&arg.value, outer_env, functions, classes, enums, impl_methods)
                 .unwrap_or(None)
         })
         .collect()
+}
+
+/// True when every index expression on the place path of `expr` is built
+/// only from literals, bound names, field reads and operators, so evaluating
+/// it again cannot run user code a second time.
+fn place_indices_side_effect_free(expr: &Expr) -> bool {
+    fn pure(expr: &Expr) -> bool {
+        match expr {
+            Expr::Integer(_) | Expr::TypedInteger(..) | Expr::Bool(_) | Expr::String(_) | Expr::Nil => true,
+            Expr::Identifier(_) => true,
+            Expr::FieldAccess { receiver, .. } => pure(receiver),
+            Expr::Unary { operand, .. } => pure(operand),
+            Expr::Binary { left, right, .. } => pure(left) && pure(right),
+            _ => false,
+        }
+    }
+    match expr {
+        Expr::Index { receiver, index } => pure(index) && place_indices_side_effect_free(receiver),
+        Expr::FieldAccess { receiver, .. } | Expr::ForceUnwrap(receiver) => place_indices_side_effect_free(receiver),
+        _ => true,
+    }
 }
 
 fn write_back_mutable_arguments(

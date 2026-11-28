@@ -46,3 +46,10 @@ fn option_returning_imported_fn_sees_the_first_value() {
     assert_eq!(run_program(main), Ok(11));
 }
 
+
+#[test]
+fn side_effecting_index_inside_an_argument_runs_once() {
+    // Write-back place capture used to evaluate the index expression again.
+    let main = "use arg_once_lib.{Ctr, take_tag}\n\nfn main() -> i64:\n    val c = Ctr(calls: 0)\n    val xs: [i64] = [5, 6, 7]\n    val got = take_tag(xs[c.next_byte() - 6])\n    c.calls * 100 + got\n";
+    assert_eq!(run_program(main), Ok(106));
+}
