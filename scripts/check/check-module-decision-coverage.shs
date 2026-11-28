@@ -1,0 +1,410 @@
+#!/bin/sh
+# Shared decision + condition coverage gate (generic-instance plan S3-F10 and
+# aspect plan AW-0). One script, one config, any number of module sets.
+#
+# Per set (config/check/module_decision_coverage.sdn):
+#   1. every TOUCHED module: >= unit_pct (95) % of decisions AND of conditions,
+#      merged over the set's unit specs only;
+#   2. every TOUCHED module: each exported fn (`pub fn`/`export fn`) appears in
+#      the report's `functions` table with call_count > 0 (unit specs; matched
+#      by name -- the table carries no file);
+#   3. the whole module set: >= set_pct (70) % of decisions AND of conditions,
+#      merged over unit + integration + system specs;
+#   4. optional spec-as-document step: `sspec-maintain scan` per spec with the
+#      configured --min-score / --deny-severity.
+# Decision/condition semantics: doc/07_guide/infra/testing/coverage.md.
+# Report paths are normalised (`\\?\C:\...`, backslashes, drive case) to
+# repo-relative before matching the config.
+#
+# Usage:
+#   sh scripts/check/check-module-decision-coverage.shs [--config <sdn>] [--set <name>]
+#        [--bin <simple>] [--no-sspec]
+#   sh scripts/check/check-module-decision-coverage.shs --selftest
+#   --bin  interpreter (default $SIMPLE_COV_BIN, else bin/simple)
+#   SSPEC_SCANNER=<cmd>  scanner command prefix
+#                        (default: <bin> src/app/sspec_maintain/main.spl scan)
+#
+# Verdict is the LAST stdout line:
+#   PASS - <n> set(s), <m> module(s) checked ...        exit 0
+#   FAIL - <reasons>                                    exit 1
+#   ERROR - nothing was checked (<why>)                 exit 2
+# A failing/crashing spec, a missing report, 0 modules, an empty denominator or
+# a scanner operational failure is ERROR, never a pass. The selftest runs first
+# on every invocation and is fatal. Not wired into any push tier.
+
+SELF="check-module-decision-coverage"
+
+err() {
+    echo "$SELF: ERROR - $*" >&2
+    echo "ERROR - nothing was checked ($*)"
+    exit 2
+}
+
+toplevel=$(git rev-parse --show-toplevel 2>/dev/null) || err "not inside a git working tree"
+cd "$toplevel" || err "cannot cd to $toplevel"
+
+BIN="${SIMPLE_COV_BIN:-$toplevel/bin/simple}"
+CONFIG="config/check/module_decision_coverage.sdn"
+ONLY_SET=""
+SELFTEST_ONLY=0
+NO_SSPEC=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --bin) shift; BIN="$1" ;;
+        --bin=*) BIN="${1#--bin=}" ;;
+        --config) shift; CONFIG="$1" ;;
+        --set) shift; ONLY_SET="$1" ;;
+        --no-sspec) NO_SSPEC=1 ;;
+        --selftest) SELFTEST_ONLY=1 ;;
+        *) err "unknown argument: $1" ;;
+    esac
+    shift
+done
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/$SELF.XXXXXX") || err "mktemp failed"
+trap 'rm -rf "$WORK"' EXIT INT TERM
+
+ROOT="$toplevel"
+NORM_TOP=""
+
+# Forward slashes, no `\\?\` prefix, `/c/` -> `c:/`, lower-case drive.
+normpath() {
+    printf '%s' "$1" | sed -e 's#\\#/#g' -e 's#^//?/##' -e 's#^/\([a-zA-Z]\)/#\1:/#' -e 's#^\([a-zA-Z]\):#\L\1:#'
+}
+
+cat >"$WORK/stats.awk" <<'AWK_END'
+# Merge decision/condition/function rows of the given report files.
+# -v top=<normalised root> -v mods="<repo-relative module paths>"
+# Output:  S <mod> dt dc ct cc   (a site is covered when it was both true and
+#                                 false somewhere across the merged files)
+#          L <mod>               (module appears in the report at all)
+#          FN <name> <calls>
+function norm(p,   lp, lt) {
+    if (substr(p, 1, 4) == "\\\\?\\") p = substr(p, 5)
+    gsub(/\\/, "/", p)
+    lp = tolower(p); lt = tolower(top) "/"
+    if (index(lp, lt) == 1) p = substr(p, length(lt) + 1)
+    return p
+}
+BEGIN { n = split(mods, ml, " "); for (i = 1; i <= n; i++) want[ml[i]] = 1 }
+FNR == 1 { section = "" }
+/^functions \|/ { section = "f"; next }
+/^decisions \|/ { section = "d"; next }
+/^conditions \|/ { section = "c"; next }
+/^sources \|/ { section = "s"; next }
+/^[^ ]/ { section = ""; next }
+/^$/ { section = ""; next }
+section == "f" {
+    k = split($0, p, ", "); if (k < 2) next
+    gsub(/^ +/, "", p[1]); fc[p[1]] += p[2]; next
+}
+section == "s" {
+    k = split($0, p, ", "); gsub(/^ +/, "", p[1]); f = norm(p[1])
+    if (f in want) loaded[f] = 1
+    next
+}
+section == "d" {
+    k = split($0, p, ", "); if (k < 6) next
+    gsub(/^ +/, "", p[1]); f = norm(p[2])
+    if (!(f in want)) next
+    loaded[f] = 1
+    key = p[1] SUBSEP f SUBSEP p[3] SUBSEP p[4]
+    dt[key] += p[5]; df[key] += p[6]; dfile[key] = f
+    next
+}
+section == "c" {
+    k = split($0, p, ", "); if (k < 7) next
+    gsub(/^ +/, "", p[1]); f = norm(p[3])
+    if (!(f in want)) next
+    loaded[f] = 1
+    key = p[1] SUBSEP p[2] SUBSEP f SUBSEP p[4] SUBSEP p[5]
+    ct[key] += p[6]; cf[key] += p[7]; cfile[key] = f
+    next
+}
+END {
+    for (key in dt) { f = dfile[key]; DT[f]++; if (dt[key] > 0 && df[key] > 0) DC[f]++ }
+    for (key in ct) { f = cfile[key]; CT[f]++; if (ct[key] > 0 && cf[key] > 0) CC[f]++ }
+    for (f in loaded) {
+        print "L", f
+        printf "S %s %d %d %d %d\n", f, DT[f] + 0, DC[f] + 0, CT[f] + 0, CC[f] + 0
+    }
+    for (nm in fc) print "FN", nm, fc[nm]
+}
+AWK_END
+
+cov_run() { # $1 = report path, $2 = spec
+    SIMPLE_EXECUTION_MODE=interpreter SIMPLE_COVERAGE=1 SIMPLE_COVERAGE_OUTPUT="$1" \
+        timeout "${COV_TIMEOUT:-1200}" "$BIN" run "$2" >"$1.log" 2>&1
+}
+
+sspec_scan() { # $1 = spec; rc 0 ok, 1 quality policy failed, anything else operational
+    set -- "$1"
+    [ -n "$SSPEC_MIN" ] && set -- "$@" --min-score "$SSPEC_MIN"
+    [ -n "$SSPEC_DENY" ] && set -- "$@" --deny-severity "$SSPEC_DENY"
+    if [ -n "$SSPEC_SCANNER" ]; then
+        # shellcheck disable=SC2086
+        $SSPEC_SCANNER "$@" >/dev/null 2>&1
+    else
+        "$BIN" src/app/sspec_maintain/main.spl scan "$@" >/dev/null 2>&1
+    fi
+}
+
+# Config -> "T key value" / "M set module touched" / "P set kind spec" rows.
+cat >"$WORK/cfg.awk" <<'AWK_END'
+/^[ \t]*#/ { next }
+/^[A-Za-z_]+ \|/ { t = $1; next }
+/^[^ \t]/ { t = ""; next }
+t != "" && NF {
+    s = $0; gsub(/^[ \t]+/, "", s); gsub(/[ \t]+$/, "", s); gsub(/,[ \t]*/, " ", s)
+    if (t == "thresholds") print "T " s
+    else if (t == "modules") print "M " s
+    else if (t == "specs") print "P " s
+}
+AWK_END
+
+# Verdict for one set from the merged stats (unit: su, all: sa).
+# -v unit_pct -v set_pct -v root; files: modules list, su, sa.
+# Output: T <table line> | F <failure> | E <operational error> | N <modules> <decisions+conditions>
+cat >"$WORK/judge.awk" <<'AWK_END'
+function ge(c, t, m) { return c * 100 >= m * t }
+function pct(c, t) { return t == 0 ? "n/a" : sprintf("%.1f", c * 100 / t) }
+function entered(n,   k) {
+    for (k in fn) if ((k == n || substr(k, length(k) - length(n)) == "." n || substr(k, length(k) - length(n)) == ":" n) && fn[k] > 0) return 1
+    return 0
+}
+FILENAME == modf { nm++; mod[nm] = $1; touched[$1] = $2; next }
+FILENAME == suf { if ($1 == "S") u[$2] = $3 " " $4 " " $5 " " $6; else if ($1 == "FN") fn[$2] += $3; next }
+FILENAME == saf { if ($1 == "S") a[$2] = $3 " " $4 " " $5 " " $6; next }
+END {
+    sdt = sdc = sct = scc = 0
+    printf "T %-58s %-19s %-19s\n", "[" setn "] module (unit specs)", "decisions", "conditions"
+    for (i = 1; i <= nm; i++) {
+        m = mod[i]
+        path = root "/" m
+        if ((getline probe < path) < 0) { print "E module file missing: " m; exit }
+        close(path)
+        if (!(m in a)) { print "F " m "(not-loaded)"; printf "T %-58s not loaded\n", m; continue }
+        split(a[m], x, " "); sdt += x[1]; sdc += x[2]; sct += x[3]; scc += x[4]
+        if (m in u) split(u[m], y, " "); else { y[1] = y[2] = y[3] = y[4] = 0 }
+        printf "T %-58s %6s%% %5d/%-5d %6s%% %5d/%-5d\n", m, pct(y[2], y[1]), y[2], y[1], pct(y[4], y[3]), y[4], y[3]
+        if (touched[m] != "true") continue
+        if (!(m in u)) { print "F " m "(not-loaded-by-unit-specs)"; continue }
+        if (!ge(y[2], y[1], unit_pct)) print "F " m "(decisions<" unit_pct "%)"
+        if (!ge(y[4], y[3], unit_pct)) print "F " m "(conditions<" unit_pct "%)"
+        while ((getline line < path) > 0) {
+            if (match(line, /^[ \t]*(pub|export)[ \t]+((me|static)[ \t]+)?fn[ \t]+[A-Za-z_0-9]+/)) {
+                nm2 = substr(line, RSTART, RLENGTH); sub(/^.*fn[ \t]+/, "", nm2)
+                if (!entered(nm2)) print "F " m ":" nm2 "(fn-not-entered)"
+            }
+        }
+        close(path)
+    }
+    print "N " nm " " (sdt + sct)
+    if (sdt + sct == 0) exit
+    printf "T %-58s %6s%% %5d/%-5d %6s%% %5d/%-5d\n", "[" setn "] module set (unit+integration+system)", pct(sdc, sdt), sdc, sdt, pct(scc, sct), scc, sct
+    if (!ge(sdc, sdt, set_pct)) print "F set-decisions<" set_pct "%"
+    if (!ge(scc, sct, set_pct)) print "F set-conditions<" set_pct "%"
+}
+AWK_END
+
+# gate_set <set>: reads $WORK/cfg.rows; prints a table; sets SET_RC (0 pass / 1 fail / 2 error), SET_MSG, SET_NMOD.
+gate_set() {
+    set_name="$1"
+    SET_RC=0; SET_MSG=""; SET_NMOD=0
+    unit_pct=""; set_pct=""; SSPEC_MIN=""; SSPEC_DENY=""; mods=""; : >"$WORK/$set_name.mods"; : >"$WORK/$set_name.specs"
+    while read -r tag a b c; do
+        case "$tag $a" in
+            "T unit_pct") unit_pct="$b" ;;
+            "T set_pct") set_pct="$b" ;;
+            "T sspec_min_score") SSPEC_MIN="$b" ;;
+            "T sspec_deny_severity") SSPEC_DENY="$b" ;;
+            "M $set_name") mods="$mods $b"; echo "$b $c" >>"$WORK/$set_name.mods" ;;
+            "P $set_name") echo "$b $c" >>"$WORK/$set_name.specs" ;;
+        esac
+    done <"$WORK/cfg.rows"
+    [ -n "$unit_pct" ] && [ -n "$set_pct" ] || { SET_RC=2; SET_MSG="$set_name: unit_pct/set_pct missing in config"; return; }
+    [ -n "$mods" ] || { SET_RC=2; SET_MSG="$set_name: set has 0 modules"; return; }
+    have_unit=0; unit_list=""; all_list=""; n=0; red=""
+    while read -r kind spec; do
+        [ -f "$ROOT/$spec" ] || { SET_RC=2; SET_MSG="$set_name: spec missing: $spec"; return; }
+        case "$kind" in unit|integration|system) ;; *) SET_RC=2; SET_MSG="$set_name: bad spec kind '$kind'"; return ;; esac
+        n=$((n + 1)); out="$WORK/$set_name.run$n.sdn"
+        cov_run "$out" "$ROOT/$spec"; rc=$?
+        if [ "$rc" -ne 0 ]; then red="$red $spec(rc=$rc)"; continue; fi
+        [ -s "$out" ] || { SET_RC=2; SET_MSG="$set_name: no coverage report written for $spec"; return; }
+        all_list="$all_list $out"
+        [ "$kind" = unit ] && { unit_list="$unit_list $out"; have_unit=1; }
+    done <"$WORK/$set_name.specs"
+    [ "$n" -gt 0 ] || { SET_RC=2; SET_MSG="$set_name: set has 0 specs"; return; }
+    [ -z "$red" ] || { SET_RC=2; SET_MSG="$set_name: red spec(s), coverage cannot be trusted:$red"; return; }
+    [ "$have_unit" -eq 1 ] || { SET_RC=2; SET_MSG="$set_name: no unit spec configured"; return; }
+
+    # shellcheck disable=SC2086
+    awk -v top="$NORM_TOP" -v mods="$mods" -f "$WORK/stats.awk" $unit_list >"$WORK/$set_name.su"
+    # shellcheck disable=SC2086
+    awk -v top="$NORM_TOP" -v mods="$mods" -f "$WORK/stats.awk" $all_list >"$WORK/$set_name.sa"
+    awk -v setn="$set_name" -v unit_pct="$unit_pct" -v set_pct="$set_pct" -v root="$ROOT" \
+        -v modf="$WORK/$set_name.mods" -v suf="$WORK/$set_name.su" -v saf="$WORK/$set_name.sa" \
+        -f "$WORK/judge.awk" "$WORK/$set_name.mods" "$WORK/$set_name.su" "$WORK/$set_name.sa" >"$WORK/$set_name.verdict"
+    fails=""; nmod=0; denom=-1; nl=0
+    while IFS= read -r line; do
+        case "$line" in
+            "T "*) echo "${line#T }" ;;
+            "F "*) fails="$fails ${line#F }"; case "$line" in *"(not-loaded"*) nl=1 ;; esac ;;
+            "E "*) SET_RC=2; SET_MSG="$set_name: ${line#E }"; return ;;
+            "N "*) set -- $line; nmod=$2; denom=$3 ;;
+        esac
+    done <"$WORK/$set_name.verdict"
+    SET_NMOD=$nmod
+    if [ "$denom" -le 0 ] && [ "$nl" -eq 0 ]; then
+        SET_RC=2; SET_MSG="$set_name: empty denominator (0 decisions and conditions across $nmod module(s))"; return
+    fi
+
+    # Optional spec-as-document step.
+    if [ "$NO_SSPEC" -eq 0 ] && { [ -n "$SSPEC_MIN" ] || [ -n "$SSPEC_DENY" ]; }; then
+        while read -r kind spec; do
+            sspec_scan "$ROOT/$spec"; src=$?
+            case "$src" in
+                0) ;;
+                1) fails="$fails $spec(sspec-quality)" ;;
+                *) SET_RC=2; SET_MSG="$set_name: sspec scanner operational failure rc=$src on $spec"; return ;;
+            esac
+        done <"$WORK/$set_name.specs"
+    fi
+    if [ -n "$fails" ]; then SET_RC=1; SET_MSG="$set_name:$fails"; else SET_MSG="$set_name: $nmod module(s) ok"; fi
+}
+
+# gate_all <config>: prints; the last line is the verdict; returns its exit code.
+gate_all() {
+    cfg="$1"
+    [ -f "$cfg" ] || { echo "ERROR - nothing was checked (config missing: $cfg)"; return 2; }
+    awk -f "$WORK/cfg.awk" "$cfg" >"$WORK/cfg.rows"
+    sets=""
+    while read -r tag s _; do
+        [ "$tag" = M ] || continue
+        case " $sets " in *" $s "*) ;; *) sets="$sets $s" ;; esac
+    done <"$WORK/cfg.rows"
+    [ -z "$ONLY_SET" ] || sets="$ONLY_SET"
+    [ -n "$sets" ] || { echo "ERROR - nothing was checked (config lists 0 module sets)"; return 2; }
+    worst=0; msgs=""; nsets=0; nmods=0
+    for s in $sets; do
+        nsets=$((nsets + 1))
+        gate_set "$s"
+        echo "set $s: rc=$SET_RC $SET_MSG"
+        [ "$SET_RC" -gt "$worst" ] && worst=$SET_RC
+        msgs="$msgs $SET_MSG;"
+        nmods=$((nmods + SET_NMOD))
+    done
+    case "$worst" in
+        0) echo "PASS - $nsets set(s), $nmods module(s) checked:$msgs"; return 0 ;;
+        1) echo "FAIL -$msgs"; return 1 ;;
+        *) echo "ERROR - nothing was checked ($msgs )"; return 2 ;;
+    esac
+}
+
+# ---------------------------------------------------------------- selftest --
+# Hermetic: a fake interpreter replays hand-written reports, so the numbers are
+# exact (95/100 passes, 94/100 fails) and the whole run takes about a second.
+
+# mkreport <file> <path-spelling> <decisions covered of 100> <calls of fn b> [<second module path, 100 decisions uncovered>]
+mkreport() {
+    MR_F="$2" MR_G="$5" awk -v c="$3" -v b="$4" 'BEGIN {
+        f = ENVIRON["MR_F"]; g = ENVIRON["MR_G"]
+        print "# Coverage Report"; print "version: 1.0"; print ""
+        print "functions |name, call_count|"; print "    a, 3"; print "    b, " b; print "    priv, 0"; print ""
+        print "decisions |id, file, line, column, true_count, false_count|"
+        for (i = 1; i <= 100; i++) printf "    %d, %s, %d, 1, %d, %d\n", i, f, i, (i <= c ? 1 : 0), (i <= c ? 1 : 0)
+        if (g != "") for (i = 1; i <= 100; i++) printf "    %d, %s, %d, 1, 0, 0\n", 1000 + i, g, i
+        print ""; print "conditions |decision_id, condition_id, file, line, column, true_count, false_count|"
+        for (i = 1; i <= 20; i++) printf "    1, %d, %s, 1, 1, 1, 1\n", i, f
+        print ""; print "sources |file, crc32|"; print "    " f ", 00000000"
+        if (g != "") print "    " g ", 00000000" }' >"$1"
+}
+
+# mkall <path-spelling> <covered> <b calls> [<second module>]: same report for the three specs
+mkall() { mkreport "$st/rep/u_spec.sdn" "$@"; cp "$st/rep/u_spec.sdn" "$st/rep/i_spec.sdn"; cp "$st/rep/u_spec.sdn" "$st/rep/s_spec.sdn"; }
+
+expect() { # <name> <rc> <verdict prefix> <config>
+    gate_all "$4" >"$st/out" 2>/dev/null; rc=$?
+    last=""; while IFS= read -r l; do last=$l; done <"$st/out"
+    case "$last" in
+        "$3"*) [ "$rc" -eq "$2" ] || { echo "$SELF: selftest '$1': rc $rc, expected $2 ($last)" >&2; return 1; } ;;
+        *) echo "$SELF: selftest '$1': expected '$3...', got '$last'" >&2; return 1 ;;
+    esac
+}
+
+selftest() {
+    st="$WORK/st"; mkdir -p "$st/root/src" "$st/root/t" "$st/rep" || return 1
+    SAVE_ROOT="$ROOT"; SAVE_BIN="$BIN"; SAVE_TOP="$NORM_TOP"; SAVE_SCAN="$SSPEC_SCANNER"; SAVE_ONLY="$ONLY_SET"
+    ROOT="$st/root"; BIN="$st/fakebin"; NORM_TOP="c:/fix/root"; ONLY_SET=""
+    printf 'pub fn a() -> i64:\n    return 1\npub fn b() -> i64:\n    return 2\nfn priv() -> i64:\n    return 3\n' >"$ROOT/src/m.spl"
+    printf 'pub fn z() -> i64:\n    return 1\n' >"$ROOT/src/n.spl"
+    for s in u i s; do echo "# spec" >"$ROOT/t/${s}_spec.spl"; done
+    FAKE_DIR="$st/rep"
+    # Replay hand-written reports instead of running an interpreter (no process spawns).
+    cov_run() { b=${2##*/}; b=${b%.spl}; if [ -f "$FAKE_DIR/$b.rc" ]; then read -r rc <"$FAKE_DIR/$b.rc"; return "$rc"; fi; while IFS= read -r l; do printf "%s
+" "$l"; done <"$FAKE_DIR/$b.sdn" >"$1"; }
+    sspec_scan() { read -r rc <"$FAKE_DIR/scan.rc"; return "$rc"; }
+    head5='thresholds |key, value|
+    unit_pct, 95
+    set_pct, 70
+'
+    specs5='
+specs |set, kind, spec|
+    fx, unit, t/u_spec.spl
+    fx, integration, t/i_spec.spl
+    fx, system, t/s_spec.spl
+'
+    printf '%s\nmodules |set, module, touched|\n    fx, src/m.spl, true\n%s' "$head5" "$specs5" >"$st/ok.sdn"
+    printf '%s\nmodules |set, module, touched|\n    fx, src/m.spl, true\n    fx, src/n.spl, false\n%s' "$head5" "$specs5" >"$st/two.sdn"
+    printf '%s    sspec_min_score, 80\n    sspec_deny_severity, blocker\n\nmodules |set, module, touched|\n    fx, src/m.spl, true\n%s' "$head5" "$specs5" >"$st/doc.sdn"
+    W='\\?\C:\fix\root\src\m.spl'      # Windows extended-length spelling, mixed drive case vs NORM_TOP
+
+    mkall "$W" 95 3
+    expect "pass at 95% (and \\\\?\\C:\\ path normalised)" 0 PASS "$st/ok.sdn" || return 1
+    mkall "C:/FIX/root/src/m.spl" 95 3
+    expect "forward-slash upper-case spelling" 0 PASS "$st/ok.sdn" || return 1
+    mkall "$W" 94 3
+    expect "94% decisions fails" 1 FAIL "$st/ok.sdn" || return 1
+    mkall "$W" 100 0
+    expect "exported fn never entered fails at 100%" 1 FAIL "$st/ok.sdn" || return 1
+    mkall '\\?\C:\fix\root\src\other.spl' 100 3
+    expect "module absent from report is not a pass" 1 FAIL "$st/ok.sdn" || return 1
+    mkall "$W" 100 3 '\\?\C:\fix\root\src\n.spl'
+    expect "set-level 50% < 70% (untouched module)" 1 FAIL "$st/two.sdn" || return 1
+    printf '%s' "$head5" >"$st/empty.sdn"
+    expect "empty config" 2 ERROR "$st/empty.sdn" || return 1
+    printf '%s\nmodules |set, module, touched|\n    fx, src/m.spl, true\n' "$head5" >"$st/nospec.sdn"
+    expect "set without specs" 2 ERROR "$st/nospec.sdn" || return 1
+    mkall "$W" 100 3
+    echo 1 >"$st/rep/s_spec.rc"
+    expect "red spec" 2 ERROR "$st/ok.sdn" || return 1
+    rm -f "$st/rep/s_spec.rc"
+    : >"$st/rep/u_spec.sdn"
+    expect "empty report" 2 ERROR "$st/ok.sdn" || return 1
+    printf '# Coverage Report\nsources |file, crc32|\n    %s, 0\n' "$W" >"$st/rep/u_spec.sdn"
+    cp "$st/rep/u_spec.sdn" "$st/rep/i_spec.sdn"; cp "$st/rep/u_spec.sdn" "$st/rep/s_spec.sdn"
+    expect "empty denominator" 2 ERROR "$st/ok.sdn" || return 1
+    mkall "$W" 100 3
+    echo 0 >"$st/rep/scan.rc"; expect "sspec clean" 0 PASS "$st/doc.sdn" || return 1
+    echo 1 >"$st/rep/scan.rc"; expect "sspec quality failure" 1 FAIL "$st/doc.sdn" || return 1
+    echo 3 >"$st/rep/scan.rc"; expect "sspec scanner crash" 2 ERROR "$st/doc.sdn" || return 1
+    expect "sspec step off without thresholds" 0 PASS "$st/ok.sdn" || return 1
+    ROOT="$SAVE_ROOT"; BIN="$SAVE_BIN"; NORM_TOP="$SAVE_TOP"; SSPEC_SCANNER="$SAVE_SCAN"; ONLY_SET="$SAVE_ONLY"
+    return 0
+}
+
+( selftest ) || {
+    echo "FAIL - selftest failed; coverage verdicts from this gate cannot be trusted"
+    exit 1
+}
+if [ "$SELFTEST_ONLY" -eq 1 ]; then
+    echo "PASS - selftest: 16 fixture checks passed"
+    exit 0
+fi
+
+# -------------------------------------------------------------------- scan --
+NORM_TOP=$(normpath "$toplevel")
+[ -x "$BIN" ] || err "interpreter binary not executable: $BIN"
+gate_all "$CONFIG"
+exit $?
