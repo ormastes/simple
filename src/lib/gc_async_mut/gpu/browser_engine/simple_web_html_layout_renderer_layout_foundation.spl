@@ -377,7 +377,7 @@ fn rtl_row_flex_item_offset(
     # reflect each occupied margin box around the content box, then translate
     # the complete item subtree. Physical left/right margins remain physical;
     # DOM/order sorting is deliberately unchanged.
-    val relative_x = if st.position_relative: st.left_px else: 0
+    val relative_x = if st.position_relative: relative_offset_x(st) else: 0
     val normal_x = bx[node_index] - relative_x
     val mirrored_x = (
         content_x + content_w - (normal_x - content_x) - bw[node_index] +
@@ -1006,8 +1006,10 @@ fn node_tag_is_document(node: HNode) -> bool:
     node.tag == "body" or node.tag == "html" or node.tag == "#root"
 
 fn relative_layout_result(child_index: HtmlChildIndex, node_index: i32, st: Style, bx: [i32], by: [i32], bw: [i32], bh: [i32], wrap_starts: [[i32]], wrap_ends: [[i32]], intrinsic_widths: [i32], height: i32) -> LayoutResult:
-    if st.position_relative and (st.left_px != 0 or st.top_px != 0):
-        val shifted = offset_layout_subtree(child_index, node_index, st.left_px, st.top_px, bx, by)
+    val rel_dx = if st.position_relative: relative_offset_x(st) else: 0
+    val rel_dy = if st.position_relative: relative_offset_y(st) else: 0
+    if rel_dx != 0 or rel_dy != 0:
+        val shifted = offset_layout_subtree(child_index, node_index, rel_dx, rel_dy, bx, by)
         return LayoutResult(bx: shifted.bx, by: shifted.by, bw: bw, bh: bh, wrap_starts: wrap_starts, wrap_ends: wrap_ends, intrinsic_widths: intrinsic_widths, height: height)
     LayoutResult(bx: bx, by: by, bw: bw, bh: bh, wrap_starts: wrap_starts, wrap_ends: wrap_ends, intrinsic_widths: intrinsic_widths, height: height)
 
@@ -3708,6 +3710,50 @@ fn style_with_resolved_percent_insets(st: Style, cb_w: i32, cb_h: i32) -> Style:
     out.right_pct = 0
     out.bottom_pct = 0
     out
+
+# A relative box's insets resolved against its containing block, the parent
+# content box (CSS 2.2 9.4.3, 10.1): a `%` `left` / `right` of `cb_w`, `top` /
+# `bottom` of `cb_h`. `cb_h` <= 0 is an auto height: a `%` top / bottom then
+# computes to `auto` (CSS 2.2 9.3.2) and the opposite side applies. When
+# `left` and `right` are both set, `right` wins under an rtl containing block
+# (`cb_rtl`); `left` is dropped only when no translation is folded into it.
+# Chrome 159: `top:10%` under an auto-height block is 0, `bottom:10%` of a
+# 50 px block is -5, `left:10px;right:30px` in an rtl block moves -30.
+fn relative_percent_inset_style(st: Style, cb_w: i32, cb_h: i32, cb_rtl: bool) -> Style:
+    if not st.position_relative:
+        return st
+    val has_pct = st.left_pct != 0 or st.top_pct != 0 or st.right_pct != 0 or st.bottom_pct != 0
+    val rtl_right_wins = cb_rtl and not st.left_auto and st.right_inset_set() and st.transform_raw == "none" and st.translate_raw == "none"
+    if not has_pct and not rtl_right_wins:
+        return st
+    val top_to_auto = st.top_pct != 0 and cb_h <= 0
+    val bottom_to_auto = st.bottom_pct != 0 and cb_h <= 0
+    val out = if has_pct: style_with_resolved_percent_insets(st, cb_w, if cb_h > 0: cb_h else: 0) else: style_with_width(st, st.width_px)
+    if top_to_auto:
+        out.top_auto = true
+    if bottom_to_auto:
+        out.bottom_auto = true
+        out.bottom_px = -1
+        out.bottom_milli = 0
+    if rtl_right_wins:
+        out.left_px = 0
+        out.left_milli = 0
+        out.left_auto = true
+    out
+
+# The relative offset (CSS 2.2 9.4.3) of a resolved style: `left` beats
+# `right` and `top` beats `bottom` unless it is auto. `left_px` / `top_px`
+# also carry a translation decl_apply folded in, so they are added even when
+# the side is auto.
+fn relative_offset_x(st: Style) -> i32:
+    if st.left_auto and st.right_inset_set():
+        return st.left_px - st.right_px
+    st.left_px
+
+fn relative_offset_y(st: Style) -> i32:
+    if st.top_auto and st.bottom_inset_set():
+        return st.top_px - st.bottom_px
+    st.top_px
 
 # px * 1000 + milli + basis x pct / 100, in milli-px.
 fn _percent_inset_exact_milli(px: i32, milli: i32, pct_x1000: i32, basis: i32) -> i64:
