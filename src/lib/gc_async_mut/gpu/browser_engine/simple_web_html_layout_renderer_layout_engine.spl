@@ -25,6 +25,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_f
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{grid_fr_track_floor, grid_fr_track_factor, button_device_extra_w, button_has_inline_follower, box_device_extra_w_at, inline_button_k1_snap_px, inline_control_k1_snap_px, auto_width_min_max_unclamped, GridTrackLayout, grid_track_layout}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{input_auto_content_w, input_button_label_text}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{input_button_label_width_milli_px, inline_control_device_delta_milli, css_flex_row_shrink_frozen, css_style_constraint_space, css_style_min_max_bounds}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{absolute_percent_inset_style, percent_inset_part_px}
 
 
 # --- Float context (CSS 2.2 section 9.5) -----------------------------------
@@ -2130,7 +2131,7 @@ fn _adjust_abs_bottom_auto_height(
 ) -> PositionOffsetResult:
     if (
         not static_y and
-        cst.bottom_px >= 0 and
+        cst.bottom_inset_set() and
         cst.top_auto and
         resolve_percent_height_px(cst.height_px, absolute_containing_h) <= 0
     ):
@@ -2166,8 +2167,19 @@ fn _adjust_positioned_container_abs_bottom_children(
             var ch = child_index.first_child[parent_idx]
             while ch >= 0:
                 val ch_st = styles[ch]
-                if ch_st.position_absolute and not ch_st.position_fixed and ch_st.bottom_px >= 0 and ch_st.top_auto:
-                    val moved = offset_layout_subtree(child_index, ch, 0, dy, bx, by)
+                # A `%` top / bottom was resolved against the padding box
+                # before its height was known (just the padding); Chrome 159
+                # resolves it against the final one (`top:10%` of a 60 px
+                # auto-height block is 6 px).
+                val placed_h = st.pad_t + st.pad_b
+                val final_pb_h = final_h - st.border_t - st.border_b
+                var ch_dy = 0
+                if ch_st.position_absolute and not ch_st.position_fixed and ch_st.bottom_inset_set() and ch_st.top_auto:
+                    ch_dy = dy - (percent_inset_part_px(ch_st.bottom_pct, final_pb_h) - percent_inset_part_px(ch_st.bottom_pct, placed_h))
+                elif ch_st.position_absolute and not ch_st.position_fixed and not ch_st.top_auto and ch_st.top_pct != 0:
+                    ch_dy = percent_inset_part_px(ch_st.top_pct, final_pb_h) - percent_inset_part_px(ch_st.top_pct, placed_h)
+                if ch_dy != 0:
+                    val moved = offset_layout_subtree(child_index, ch, 0, ch_dy, bx, by)
                     bx = moved.bx
                     by = moved.by
                 ch = child_index.next_sibling[ch]
@@ -3533,7 +3545,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             var fc_wrap_i = 0
             while fc_wrap_i < ordered_row_child_count:
                 val fc_wrap = ordered_row_children[fc_wrap_i]
-                val cst = flex_item_percent_style(styles[fc_wrap], iw, content_height_limit)
+                val cst = absolute_percent_inset_style(nodes, styles, fc_wrap, st, flex_item_percent_style(styles[fc_wrap], iw, content_height_limit), iw, content_height_limit, viewport_w, viewport_h)
                 if cst.position_absolute:
                     # A fixed box is sized against the viewport, its containing block.
                     val absolute_containing_h = if cst.position_fixed and viewport_h > 0: viewport_h else: content_height_limit + st.pad_t + st.pad_b
@@ -4073,7 +4085,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         var fc_i = 0
         while fc_i < ordered_flex_child_count:
             val fc = ordered_flex_children[fc_i]
-            val cst = flex_item_percent_style(styles[fc], iw, content_height_limit)
+            val cst = absolute_percent_inset_style(nodes, styles, fc, st, flex_item_percent_style(styles[fc], iw, content_height_limit), iw, content_height_limit, viewport_w, viewport_h)
             if cst.position_absolute:
                 # A fixed box is sized against the viewport, its containing block.
                 val absolute_containing_h = if cst.position_fixed and viewport_h > 0: viewport_h else: content_height_limit + st.pad_t + st.pad_b
@@ -4560,7 +4572,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         var flex_child_count_col = 0
         while flex_c >= 0:
             # ponytail: a column percent basis needs a definite height; it stays auto.
-            val cst = if styles[flex_c].position_absolute: styles[flex_c] else: style_with_resolved_percent_min_max(style_with_resolved_percent_margins(style_with_resolved_percent_padding(styles[flex_c], iw), iw, 0), iw, content_height_limit)
+            val cst = if styles[flex_c].position_absolute: absolute_percent_inset_style(nodes, styles, flex_c, st, styles[flex_c], iw, content_height_limit, viewport_w, viewport_h) else: style_with_resolved_percent_min_max(style_with_resolved_percent_margins(style_with_resolved_percent_padding(styles[flex_c], iw), iw, 0), iw, content_height_limit)
             if simple_web_style_hot_is_display_none(computed_style_hot_from(cst)):
                 # No flex item (whitespace-only text included): no gap either.
                 out_bw[flex_c] = 0
@@ -4809,7 +4821,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
     while c >= 0:
         # Percent padding is of this content box; an abspos child resolves its
         # own against the padding box in absolute_child_style.
-        val cst = if styles[c].position_absolute: styles[c] else: style_with_resolved_percent_padding(styles[c], iw)
+        val cst = if styles[c].position_absolute: absolute_percent_inset_style(nodes, styles, c, st, styles[c], iw, content_height_limit, viewport_w, viewport_h) else: style_with_resolved_percent_padding(styles[c], iw)
         if simple_web_style_hot_is_display_none(computed_style_hot_from(cst)):
             out_bx[c] = ix + inline_x
             out_by[c] = cy
@@ -4874,7 +4886,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             # i.e. the flow cursor after the pending sibling margin. ponytail:
             # block flow only; an inline run and position:fixed keep the old y.
             # `top_px` of an auto top is the box's translation (decl_apply).
-            val static_y = cst.top_auto and cst.bottom_px < 0 and not cst.position_fixed and not in_inline_run
+            val static_y = cst.top_auto and not cst.bottom_inset_set() and not cst.position_fixed and not in_inline_run
             val ay = if static_y: cy + cursor_advance_px(cy_frac, prev_margin_b) + absolute_margin_t(style_with_resolved_percent_margins(cst, iw + st.pad_l + st.pad_r, 0)) + cst.top_px else: absolute_child_y(nodes, styles, c, y, st, nodes[c], style_with_resolved_percent_margins(cst, iw + st.pad_l + st.pad_r, 0), absolute_containing_h, viewport_h)
             var absolute_w = absolute_outer_width(nodes, styles, child_index, c, st, nodes[c], cst, absolute_containing_w)
             var resolved_cst = absolute_child_style(st, cst, absolute_containing_w, absolute_containing_h, nodes[c].tag)
@@ -4889,7 +4901,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 val abs_cb_x = abs_cb[0]
                 val abs_cb_w = abs_cb[1]
                 var abs_containing_w = abs_cb_w
-                if cst.left_auto and cst.right_px < 0:
+                if cst.left_auto and not cst.right_inset_set():
                     if in_inline_run:
                         ax = inline_x
                     abs_containing_w = abs_cb_x + abs_cb_w - ax
@@ -4905,7 +4917,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 absolute_w = absolute_outer_width(
                     nodes, styles, child_index, c, st, nodes[c], cst, abs_containing_w
                 )
-                if cst.left_auto and cst.right_px >= 0:
+                if cst.left_auto and cst.right_inset_set():
                     ax = abs_cb_x + abs_cb_w - cst.right_px - absolute_w
             val abs_xy = absolute_box_snap(nodes, styles, child_index, c, cst, ax, ay, absolute_w, st, absolute_containing_w, box_line_start_err_at(i) as i32, absolute_parent_y_frac(nodes, i, origin_frac), static_y)
             val child = layout_with_style(nodes, styles, child_index, c, abs_xy[0], abs_xy[1], absolute_w, viewport_w, viewport_h, out_bx, out_by, out_bw, out_bh, out_wrap_starts, out_wrap_ends, out_intrinsic_widths, resolved_cst)

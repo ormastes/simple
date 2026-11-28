@@ -1474,6 +1474,12 @@ fn style_with_height(st: Style, height_px: i32) -> Style:
     out.height_auto = false
     out.left_auto = st.left_auto
     out.top_auto = st.top_auto
+    out.right_auto = st.right_auto
+    out.bottom_auto = st.bottom_auto
+    out.left_pct = st.left_pct
+    out.top_pct = st.top_pct
+    out.right_pct = st.right_pct
+    out.bottom_pct = st.bottom_pct
     out.left_milli = st.left_milli
     out.text_indent_milli = st.text_indent_milli
     out.text_indent_pct_x1000 = st.text_indent_pct_x1000
@@ -1516,6 +1522,12 @@ fn style_with_width(st: Style, width_px: i32) -> Style:
     out.height_auto = st.height_auto
     out.left_auto = st.left_auto
     out.top_auto = st.top_auto
+    out.right_auto = st.right_auto
+    out.bottom_auto = st.bottom_auto
+    out.left_pct = st.left_pct
+    out.top_pct = st.top_pct
+    out.right_pct = st.right_pct
+    out.bottom_pct = st.bottom_pct
     out.left_milli = st.left_milli
     out.text_indent_milli = st.text_indent_milli
     out.text_indent_pct_x1000 = st.text_indent_pct_x1000
@@ -3436,7 +3448,7 @@ fn absolute_outer_width(nodes: [HNode], styles: [Style], child_index: HtmlChildI
     # `left` is SET (`left:0` / `inset:0` count), not merely positive; a
     # replaced box keeps its intrinsic width (Chrome 159: `<canvas>` with
     # `inset:0` stays 300 wide, a `<div>` or `<input>` stretches).
-    if st.width_px == 0 and not st.width_zero and not authored_st.left_auto and st.right_px >= 0 and not absolute_replaced_tag(node.tag):
+    if st.width_px == 0 and not st.width_zero and not authored_st.left_auto and st.right_inset_set() and not absolute_replaced_tag(node.tag):
         val padding_box_w = containing_w + parent.pad_l + parent.pad_r
         var stretched = padding_box_w - st.left_px - st.right_px - absolute_margin_x(st, padding_box_w)
         if stretched < 1:
@@ -3469,7 +3481,7 @@ fn absolute_outer_width(nodes: [HNode], styles: [Style], child_index: HtmlChildI
     # see this, which is why it is taken from a measurement rather than assumed.
     val padding_box_w = containing_w + parent.pad_l + parent.pad_r
     var available = padding_box_w
-    if st.right_px >= 0:
+    if st.right_inset_set():
         available = available - st.right_px
     if st.left_px > 0:
         available = available - st.left_px
@@ -3505,7 +3517,7 @@ pub fn absolute_width_frac_milli(nodes: [HNode], styles: [Style], child_index: H
         return cst.width_milli
     val padding_box_w = containing_w + parent.pad_l + parent.pad_r
     val left_set = not cst.left_auto
-    val right_set = cst.right_px >= 0
+    val right_set = cst.right_inset_set()
     if left_set and right_set:
         val stretched = padding_box_w - cst.left_px - cst.right_px - absolute_margin_x(cst, padding_box_w)
         if stretched < 1 or absolute_w != stretched:
@@ -3664,6 +3676,80 @@ fn style_with_resolved_percent_padding(st: Style, containing_w: i32) -> Style:
     out.pad_b_pct = 0
     out
 
+# `%` insets (`Style.*_pct`, percent x 1000, signed) resolve against the
+# containing block (CSS Positioned Layout 3 3.1): `left` / `right` against
+# `cb_w`, `top` / `bottom` against `cb_h`. The percent part is floored to the
+# 1/64 px LayoutUnit (magnitude, so `-10%` mirrors `10%`) and ADDED to the
+# px / milli the inset already carries (a translation decl_apply folded in);
+# the slots are cleared so no reader resolves twice. Chrome 159: `right:10%`
+# in a 200 px wide block is 20 px, `bottom:-10%` of a 50 px block is -5 px.
+fn style_with_resolved_percent_insets(st: Style, cb_w: i32, cb_h: i32) -> Style:
+    if st.left_pct == 0 and st.top_pct == 0 and st.right_pct == 0 and st.bottom_pct == 0:
+        return st
+    val out = style_with_width(st, st.width_px)
+    if st.left_pct != 0:
+        val l_exact = _percent_inset_exact_milli(st.left_px, st.left_milli, st.left_pct, cb_w)
+        out.left_px = _percent_inset_round_px(l_exact)
+        out.left_milli = (l_exact - (out.left_px as i64) * 1000) as i32
+    if st.top_pct != 0:
+        val t_exact = _percent_inset_exact_milli(st.top_px, st.top_milli, st.top_pct, cb_h)
+        out.top_px = _percent_inset_round_px(t_exact)
+        out.top_milli = (t_exact - (out.top_px as i64) * 1000) as i32
+    if st.right_pct != 0:
+        val r_exact = _percent_inset_exact_milli(st.right_px, st.right_milli, st.right_pct, cb_w)
+        out.right_px = _percent_inset_round_px(r_exact)
+        out.right_milli = (r_exact - (out.right_px as i64) * 1000) as i32
+    if st.bottom_pct != 0:
+        val b_exact = _percent_inset_exact_milli(st.bottom_px, st.bottom_milli, st.bottom_pct, cb_h)
+        out.bottom_px = _percent_inset_round_px(b_exact)
+        out.bottom_milli = (b_exact - (out.bottom_px as i64) * 1000) as i32
+    out.left_pct = 0
+    out.top_pct = 0
+    out.right_pct = 0
+    out.bottom_pct = 0
+    out
+
+# px * 1000 + milli + basis x pct / 100, in milli-px.
+fn _percent_inset_exact_milli(px: i32, milli: i32, pct_x1000: i32, basis: i32) -> i64:
+    val b = if basis > 0: basis as i64 else: 0
+    val raw = b * (pct_x1000 as i64) / 100
+    val mag = if raw < 0: 0 - raw else: raw
+    val floored = (mag * 64 / 1000) * 1000 / 64
+    val part = if raw < 0: 0 - floored else: floored
+    (px as i64) * 1000 + (milli as i64) + part
+
+# Whole px of an exact milli-px inset, rounded half up like decl_apply's
+# `_inset_round_px`.
+fn _percent_inset_round_px(exact_milli: i64) -> i32:
+    val shifted = exact_milli + 500
+    var q = shifted / 1000
+    if shifted < 0 and q * 1000 != shifted:
+        q = q - 1
+    q as i32
+
+# Whole px of a `%` inset alone against `basis` (0 when there is none).
+fn percent_inset_part_px(pct_x1000: i32, basis: i32) -> i32:
+    if pct_x1000 == 0:
+        return 0
+    _percent_inset_round_px(_percent_inset_exact_milli(0, 0, pct_x1000, basis))
+
+# The abspos child `raw` of `parent` with its `%` insets resolved, given the
+# values every abs placement site in layout_engine already uses: the parent
+# content width `content_w` and `content_height_limit`. The containing block
+# is the parent's padding box (the same block `absolute_child_x` / `_y`
+# measure from), the viewport for `position:fixed` and for a box with no
+# positioned ancestor (the initial containing block). Anything else is
+# returned unchanged.
+fn absolute_percent_inset_style(nodes: [HNode], styles: [Style], child_i: i32, parent: Style, raw: Style, content_w: i32, content_height_limit: i32, viewport_w: i32, viewport_h: i32) -> Style:
+    if not raw.position_absolute:
+        return raw
+    if raw.left_pct == 0 and raw.top_pct == 0 and raw.right_pct == 0 and raw.bottom_pct == 0:
+        return raw
+    if raw.position_fixed or not absolute_has_positioned_ancestor(nodes, styles, child_i):
+        return style_with_resolved_percent_insets(raw, viewport_w, viewport_h)
+    val cb_w = absolute_containing_width(parent, raw, content_w, viewport_w) + parent.pad_l + parent.pad_r
+    style_with_resolved_percent_insets(raw, cb_w, content_height_limit + parent.pad_t + parent.pad_b)
+
 # Horizontal px a percent padding adds once resolved. Intrinsic (max-content)
 # walks read the authored style, where a percent padding is still 0, so a
 # shrink-to-fit width adds this to the measured content.
@@ -3676,7 +3762,7 @@ fn absolute_child_x(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex
     # block). The right branch must be checked with the viewport width before
     # the ancestor-anchored absolute formula below can fire.
     if child.position_fixed:
-        if child.right_px >= 0 and child.left_auto:
+        if child.right_inset_set() and child.left_auto:
             return viewport_w - absolute_outer_width(nodes, styles, child_index, child_i, parent, child_node, child, containing_w) - child.right_px - absolute_margin_r(child, viewport_w) + absolute_auto_inset_shift(child.left_auto, child.left_px)
         return child.left_px + absolute_margin_l(child, viewport_w)
     # CSS 2.2 10.1: with no positioned ancestor the containing block is the
@@ -3690,7 +3776,7 @@ fn absolute_child_x(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex
     # (CSS 2.2 10.3.7). With `width:auto` the box stretches instead and
     # `left` places it in either direction.
     val definite_w = child.width_px != 0 or child.width_zero
-    if child.right_px >= 0 and (child.left_auto or (definite_w and absolute_containing_block_rtl(nodes, styles, child_i))):
+    if child.right_inset_set() and (child.left_auto or (definite_w and absolute_containing_block_rtl(nodes, styles, child_i))):
         val padding_box_w = containing_w + parent.pad_l + parent.pad_r
         return parent_x + parent.border_l + padding_box_w - absolute_outer_width(nodes, styles, child_index, child_i, parent, child_node, child, containing_w) - child.right_px - absolute_margin_r(child, padding_box_w) + absolute_auto_inset_shift(child.left_auto, child.left_px)
     parent_x + parent.border_l + child.left_px + absolute_margin_l(child, containing_w + parent.pad_l + parent.pad_r)
@@ -3742,7 +3828,7 @@ fn absolute_child_y(nodes: [HNode], styles: [Style], child_i: i32, parent_y: i32
     # the viewport height, not the nearest ancestor's content height.
     # With both `top` and `bottom` set, `top` wins (CSS 2.2 10.6.4).
     if child.position_fixed:
-        if child.bottom_px >= 0 and child.top_auto:
+        if child.bottom_inset_set() and child.top_auto:
             return viewport_h - absolute_outer_height(child_node, child, containing_h) - child.bottom_px - absolute_margin_b(child) + absolute_auto_inset_shift(child.top_auto, child.top_px)
         return child.top_px + absolute_margin_t(child)
     # Same initial-containing-block rule as absolute_child_x: with no
@@ -3752,11 +3838,11 @@ fn absolute_child_y(nodes: [HNode], styles: [Style], child_i: i32, parent_y: i32
     if not absolute_has_positioned_ancestor(nodes, styles, child_i):
         if not child.top_auto:
             return child.top_px + absolute_margin_t(child)
-        if child.bottom_px >= 0 and viewport_h > 0:
+        if child.bottom_inset_set() and viewport_h > 0:
             return viewport_h - absolute_outer_height(child_node, child, viewport_h) - child.bottom_px - absolute_margin_b(child) + absolute_auto_inset_shift(child.top_auto, child.top_px)
     # Both insets with a definite height over-constrain the box; `bottom`
     # is ignored (CSS 2.2 10.6.4).
-    if child.bottom_px >= 0 and child.top_auto:
+    if child.bottom_inset_set() and child.top_auto:
         return parent_y + parent.border_t + containing_h - absolute_outer_height(child_node, child, containing_h) - child.bottom_px - absolute_margin_b(child) + absolute_auto_inset_shift(child.top_auto, child.top_px)
     parent_y + parent.border_t + child.top_px + absolute_margin_t(child)
 
@@ -3770,13 +3856,13 @@ fn absolute_child_y(nodes: [HNode], styles: [Style], child_i: i32, parent_y: i32
 # @allow(primitive_api)
 pub fn absolute_child_x_frac_milli(nodes: [HNode], styles: [Style], child_i: i32, child: Style, auto_w_frac_milli: i32, parent_err_milli: i32) -> i32:
     if child.position_fixed:
-        if child.right_px >= 0 and child.left_auto:
+        if child.right_inset_set() and child.left_auto:
             return 0 - child.right_milli - auto_w_frac_milli + absolute_auto_inset_shift(child.left_auto, child.left_milli)
         return child.left_milli
     if not child.left_auto and not absolute_has_positioned_ancestor(nodes, styles, child_i):
         return child.left_milli
     val definite_w = child.width_px != 0 or child.width_zero
-    if child.right_px >= 0 and (child.left_auto or (definite_w and absolute_containing_block_rtl(nodes, styles, child_i))):
+    if child.right_inset_set() and (child.left_auto or (definite_w and absolute_containing_block_rtl(nodes, styles, child_i))):
         return parent_err_milli - child.right_milli - auto_w_frac_milli + absolute_auto_inset_shift(child.left_auto, child.left_milli)
     parent_err_milli + child.left_milli
 
@@ -3785,15 +3871,15 @@ pub fn absolute_child_x_frac_milli(nodes: [HNode], styles: [Style], child_i: i32
 # @allow(primitive_api)
 pub fn absolute_child_y_frac_milli(nodes: [HNode], styles: [Style], child_i: i32, child: Style, parent_frac_milli: i32) -> i32:
     if child.position_fixed:
-        if child.bottom_px >= 0 and child.top_auto:
+        if child.bottom_inset_set() and child.top_auto:
             return 0 - child.bottom_milli + absolute_auto_inset_shift(child.top_auto, child.top_milli)
         return child.top_milli
     if not absolute_has_positioned_ancestor(nodes, styles, child_i):
         if not child.top_auto:
             return child.top_milli
-        if child.bottom_px >= 0:
+        if child.bottom_inset_set():
             return 0 - child.bottom_milli + absolute_auto_inset_shift(child.top_auto, child.top_milli)
-    if child.bottom_px >= 0 and child.top_auto:
+    if child.bottom_inset_set() and child.top_auto:
         return parent_frac_milli - child.bottom_milli + absolute_auto_inset_shift(child.top_auto, child.top_milli)
     parent_frac_milli + child.top_milli
 
@@ -3810,7 +3896,7 @@ fn absolute_child_style(parent: Style, child: Style, containing_w: i32, containi
     # `top` and `bottom` with an auto height stretch the box over the
     # containing padding box (CSS 2.2 10.6.4); a replaced element keeps its
     # intrinsic height, as it keeps its width in absolute_outer_width.
-    if child.height_auto and child.height_px == 0 and not child.top_auto and child.bottom_px >= 0 and not absolute_replaced_tag(tag):
+    if child.height_auto and child.height_px == 0 and not child.top_auto and child.bottom_inset_set() and not absolute_replaced_tag(tag):
         val outer_h = containing_h - child.top_px - child.bottom_px - absolute_margin_t(child) - absolute_margin_b(child)
         val frame_h = child.pad_t + child.pad_b + child.border_t + child.border_b
         var stretched_h = if child.border_box: outer_h else: outer_h - frame_h
