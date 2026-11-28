@@ -1539,14 +1539,20 @@ class FontRenderer:
     # Engine2D `_draw_text_atlas_tiles`) instead of dropping it.
     # bug=web_render_glyph_run_over_512_device_px_not_painted_2026-11-28
     staged_atlas_overflow: bool = false
-    # Atlas tile mode: stage only glyph `tile_glyph` of the run (-1 = every
-    # glyph), cropped to the window (tile_x, tile_y, tile_w, tile_h) of its
-    # plain coverage bitmap and placed at that offset.
-    tile_glyph: i64 = -1
-    tile_x: i32 = 0
-    tile_y: i32 = 0
-    tile_w: i32 = 0
-    tile_h: i32 = 0
+    # Atlas tile plan (`stage_atlas_tile_plan`): the run staged ONCE with no
+    # atlas pixels, so each glyph quad sits at its final pen; every tile pass
+    # (`stage_atlas_tile`) then crops one window of one plan glyph. Indexed by
+    # the staged quad, never by codepoint, so a layout entry that is not one
+    # codepoint (ligature, cluster) tiles its own glyph.
+    # bug=web_render_huge_font_caps_not_unified_and_tile_cost_2026-11-29
+    tile_plan_mode: bool = false
+    tile_plan_quads: [FontRenderQuad] = []
+    tile_plan_cps: [i32] = []
+    tile_plan_size: i32 = 0
+    tile_plan_config_list: [FontRenderConfig] = []
+    # The full glyph of plan entry `tile_full_entry`, kept across its tiles.
+    tile_full_entry: i64 = -1
+    tile_full_glyphs: [CachedGlyph] = []
     # Boolean-only native diagnostic receipts for the array-bearing batch
     # boundary. They distinguish local quad production, inbound aggregate
     # transport, and final staged-field storage without returning an aggregate
@@ -1933,7 +1939,7 @@ class FontRenderer:
         val gray = self._gray_applies(font_size)
         if not gray and not self._lcd_applies(font_size):
             return
-        val frac = size_milli > 0 and size_milli < 512000 and size_milli % 1000 != 0
+        val frac = size_milli > 0 and size_milli <= (FONT_RENDER_MAX_SIZE_PX as i64) * 1000 and size_milli % 1000 != 0
         # More than ~2 px off means the producer's model disagrees with this
         # layout, not a sub-pixel phase; keep the integer pens.
         val origin = if pen_origin_milli > -2000 and pen_origin_milli < 2000: pen_origin_milli else: 0
@@ -2303,19 +2309,74 @@ class FontRenderer:
     me staged_reject_reason_text() -> text: self.staged_reject_reason
     me staged_is_drawable() -> bool: self.staged_reject_reason == ""
 
-    # Atlas tile pass: the next staging emits only the (x, y, w, h) window of
-    # glyph `glyph` of its run, on a fresh atlas, so a glyph or a run larger
-    # than one atlas is drawn as several batches instead of being dropped.
-    me set_atlas_tile(glyph: i64, x: i32, y: i32, w: i32, h: i32):
-        self.tile_glyph = glyph
-        self.tile_x = x
-        self.tile_y = y
-        self.tile_w = w
-        self.tile_h = h
+    # Atlas tile plan of a run that does not fit one atlas: stage it once,
+    # exactly as `stage_text_with_advances_configured` would (same pens and
+    # advance shifts, phase-0 cells: a quarter-phase cell is a whole glyph),
+    # but keep every glyph quad without atlas pixels. Answers the number of
+    # plan entries; `stage_atlas_tile` then draws them window by window, so
+    # a run costs one staging plus one crop per tile instead of one whole-run
+    # staging per tile.
+    me stage_atlas_tile_plan(content: text, advance_widths: [i32], color: u32, config: FontRenderConfig, pen_origin_milli: i64 = 0, size_milli: i64 = 0, letter_milli: i64 = 0, word_milli: i64 = 0) -> i64:
+        self.tile_plan_mode = true
+        self.tile_plan_cps = []
+        self.stage_text_with_advances_configured(content, advance_widths, color, config, pen_origin_milli, size_milli, letter_milli, word_milli)
+        self.tile_plan_mode = false
+        self.tile_full_entry = -1
+        self.tile_full_glyphs = []
+        self.tile_plan_size = config.size
+        self.tile_plan_config_list = [config]
+        if not self.staged_valid or self.tile_plan_cps.len() != self.staged_quads.len():
+            self.tile_plan_quads = []
+            self.tile_plan_cps = []
+            return 0
+        self.tile_plan_quads = self.staged_quads
+        self.tile_plan_quads.len()
+
+    # Full-glyph width / height of plan entry `entry` (0 when out of range).
+    me atlas_tile_plan_width(entry: i64) -> i32:
+        if entry < 0 or entry >= self.tile_plan_quads.len(): 0 else: self.tile_plan_quads[entry].width
+    me atlas_tile_plan_height(entry: i64) -> i32:
+        if entry < 0 or entry >= self.tile_plan_quads.len(): 0 else: self.tile_plan_quads[entry].height
+
+    # Stage the (tx, ty, tw, th) window of plan entry `entry` alone on a fresh
+    # atlas, at the entry's pen plus the window offset. False when the window
+    # misses the glyph or the cell cannot be staged.
+    me stage_atlas_tile(entry: i64, tx: i32, ty: i32, tw: i32, th: i32) -> bool:
+        if entry < 0 or entry >= self.tile_plan_quads.len() or self.tile_plan_config_list.len() != 1:
+            return false
+        val q = self.tile_plan_quads[entry]
+        if self.tile_full_entry != entry:
+            self.tile_full_glyphs = [self.get_glyph(self.tile_plan_cps[entry], self.tile_plan_size)]
+            self.tile_full_entry = entry
+        val cell = _font_glyph_tile(self.tile_full_glyphs[0], tx, ty, tw, th)
+        if cell.width <= 0 or cell.height <= 0:
+            return false
         self._reset_font_atlas(self.atlas_face_generation, self.atlas_font_identity)
+        val atlas_index = self._insert_font_atlas_glyph(cell)
+        if atlas_index < 0:
+            return false
+        val generation = _next_font_atlas_dependency_generation()
+        if generation == 0:
+            self._reset_font_atlas(self.atlas_face_generation, self.atlas_font_identity)
+            return false
+        self.atlas_generation = generation
+        self.atlas_owner_sequence = self.atlas_owner_sequence + 1
+        self.atlas_unpublished_mutation = false
+        val quad = FontRenderQuad(
+            codepoint: q.codepoint, byte_offset: q.byte_offset,
+            dst_x: q.dst_x + tx, dst_y: q.dst_y + ty,
+            width: self.atlas_widths[atlas_index], height: self.atlas_heights[atlas_index],
+            atlas_x: self.atlas_xs[atlas_index], atlas_y: self.atlas_ys[atlas_index],
+            color: q.color)
+        self._stage_batch_with_config(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: self.atlas_font_identity, face_generation: self.atlas_face_generation, valid: true, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_pixels, quads: [quad], atlas_generation: self.atlas_generation, dirty_rects: [quad]), self.tile_plan_config_list[0])
+        self.staged_quads.len() == 1
 
     me clear_atlas_tile():
-        self.tile_glyph = -1
+        self.tile_plan_quads = []
+        self.tile_plan_cps = []
+        self.tile_plan_config_list = []
+        self.tile_full_entry = -1
+        self.tile_full_glyphs = []
         self._reset_font_atlas(self.atlas_face_generation, self.atlas_font_identity)
 
     me staged_overflowed_atlas() -> bool: self.staged_atlas_overflow
@@ -4061,19 +4122,25 @@ class FontRenderer:
                 if i < fallback_cps.len():
                     quad_dst_x = quad_dst_x + full_glyph.bearing_x.to_i64()
                     quad_dst_y = fallback_baseline.to_i64() - full_glyph.bearing_y.to_i64() - full_glyph.height.to_i64()
-                # Atlas tile pass: only the tile of glyph `tile_glyph`, at its
-                # offset inside the glyph (see `set_atlas_tile`).
-                var glyph = full_glyph
-                if self.tile_glyph >= 0:
-                    glyph = if self.tile_glyph == i: _font_glyph_tile(full_glyph, self.tile_x, self.tile_y, self.tile_w, self.tile_h) else: CachedGlyph.empty(requad_cp, font_size)
-                    quad_dst_x = quad_dst_x + self.tile_x.to_i64()
-                    quad_dst_y = quad_dst_y + self.tile_y.to_i64()
+                val glyph = full_glyph
+                # Atlas tile plan (`stage_atlas_tile_plan`): the quad at its
+                # pen, full glyph size, no atlas cell.
+                if self.tile_plan_mode:
+                    if glyph.width > 0 and glyph.height > 0:
+                        quads = quads.push(FontRenderQuad(
+                            codepoint: glyph.codepoint, byte_offset: quad_byte_offset,
+                            dst_x: quad_dst_x.to_i32(), dst_y: quad_dst_y.to_i32(),
+                            width: glyph.width, height: glyph.height,
+                            atlas_x: -1, atlas_y: -1, color: color))
+                        self.tile_plan_cps = self.tile_plan_cps.push(requad_cp)
+                    i = i + 1
+                    continue
                 if _VEC_ATLAS_PROBE and _vec_glyph_probe_count < 8:
                     _vec_glyph_probe_count = _vec_glyph_probe_count + 1
                     print("[vec-glyph-probe] quadloop-after-reget i={i} cp={positioned.codepoint} w={glyph.width} h={glyph.height} face_id={glyph.face_id} face_gen={glyph.face_generation} glyph_index={glyph.glyph_index}")
                 if glyph.width > 0 and glyph.height > 0:
                     self.text_phase_glyph_positive = true
-                    var atlas_index = if self.tile_glyph >= 0: -1 else: self._font_atlas_entry_index(glyph.face_id, glyph.face_generation, glyph.glyph_index, glyph.codepoint, font_size)
+                    var atlas_index = self._font_atlas_entry_index(glyph.face_id, glyph.face_generation, glyph.glyph_index, glyph.codepoint, font_size)
                     if _VEC_ATLAS_PROBE and _vec_glyph_probe_count < 8:
                         _vec_glyph_probe_count = _vec_glyph_probe_count + 1
                         print("[vec-glyph-probe] quadloop-after-entry_index i={i} atlas_index={atlas_index}")
@@ -4206,8 +4273,8 @@ class FontRenderer:
         # run are drawn from a quarter-phase cell, and the phase-0 cell the
         # staging pass rastered for each of them first (about 13 ms per cold
         # glyph on the interpreter lane) was never drawn.
-        # A tile pass (`set_atlas_tile`) needs real pixels for its one glyph.
-        self.lcd_defer_cells = self.tile_glyph < 0 and (self._lcd_applies(config.size) or self._gray_applies(config.size))
+        # A tile plan (`stage_atlas_tile_plan`) defers nothing: it stages no cells.
+        self.lcd_defer_cells = not self.tile_plan_mode and (self._lcd_applies(config.size) or self._gray_applies(config.size))
         self._stage_text_with_advances_active(content, advance_widths, color, config, pen_origin_milli, size_milli, letter_milli, word_milli)
         if self.lcd_defer_cells:
             self.lcd_defer_cells = false
@@ -4242,8 +4309,8 @@ class FontRenderer:
         if not font_batch_apply_advances(content, natural_advances, advance_widths, quads):
             self.staged_valid = false
         self.staged_quads = quads
-        # A tile pass draws the phase-0 cell: a phase cell is a whole glyph.
-        if self.staged_valid and self.tile_glyph < 0:
+        # A tile plan draws the phase-0 cell: a phase cell is a whole glyph.
+        if self.staged_valid and not self.tile_plan_mode:
             self._lcd_apply_pen_phases(content, advance_widths, config.size, pen_origin_milli, size_milli, letter_milli, word_milli)
 
     # Single-aggregate return (was `(CachedGlyph, GlyphCache)`); the cache half
@@ -5426,7 +5493,7 @@ fn resolve_font_metrics(family: text, content: text, font_size: i32) -> Resolved
 # @allow(primitive_api)
 pub fn resolve_font_metrics_with_language_milli(family: text, content: text, font_size_milli: i32, language: text) -> ResolvedFontMetrics:
     val px = (font_size_milli + 500) / 1000
-    if font_size_milli % 1000 == 0 or font_size_milli <= 0 or font_size_milli > 512000:
+    if font_size_milli % 1000 == 0 or font_size_milli <= 0 or font_size_milli > FONT_RENDER_MAX_SIZE_PX * 1000:
         return resolve_font_metrics_with_language(family, content, px, language)
     var ref_px = px * 8
     if ref_px > 512:
