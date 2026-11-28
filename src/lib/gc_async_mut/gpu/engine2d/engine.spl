@@ -100,6 +100,7 @@ use std.gc_async_mut.gpu.engine2d.vulkan_context_admission.{
     vulkan_context_admission_without_backend
 }
 use std.common.encoding.sfnt.{OtFont, OtTable}
+use std.common.encoding.sfnt_kern.{sfnt_blob_line_metric_units, sfnt_line_metric_units_ascent_descent_px}
 use std.common.encoding.sfnt_glyf.{
     SFNT_GLYF_MOVE, SFNT_GLYF_LINE, SFNT_GLYF_QUAD, SFNT_GLYF_CLOSE,
     SfntGlyfCommand, SfntGlyfOutline,
@@ -3564,30 +3565,36 @@ class Engine2D with DrawIrRenderTarget:
 
     # A run whose glyphs do not fit one glyph atlas (a glyph above ~1000
     # device px, or a long run of large glyphs) is drawn in atlas tiles
-    # instead of being dropped: each pass stages the whole run, so every pen
-    # is the one the run would get, but emits one window of at most
-    # _E2D_ATLAS_TILE_PX square of one glyph on a fresh atlas. The glyphs are
-    # their phase-0 cells (a quarter-phase cell is a whole glyph).
+    # instead of being dropped: the run is staged ONCE as a tile plan (every
+    # glyph quad at the pen the run would get, no atlas cells), then each
+    # pass emits one window of at most _E2D_ATLAS_TILE_PX square of one plan
+    # glyph on a fresh atlas. The glyphs are their phase-0 cells (a
+    # quarter-phase cell is a whole glyph). Plan entries are the staged
+    # quads, so a ligature or non-ASCII run tiles the glyph it laid out.
     # bug=web_render_glyph_run_over_512_device_px_not_painted_2026-11-28
+    # bug=web_render_huge_font_caps_not_unified_and_tile_cost_2026-11-29
     me _draw_text_atlas_tiles(x: i32, y: i32, text_val: text, advance_widths: [i32], color: u32, config: FontRenderConfig, plan: [text], pen_origin_milli: i64, size_milli: i64, letter_milli: i64, word_milli: i64) -> bool:
-        val cps = text_codepoints(text_val)
+        var plan_fonts: FontRenderer = self.font_owner.active[0]
+        val entries = plan_fonts.stage_atlas_tile_plan(text_val, advance_widths, color, config, pen_origin_milli, size_milli, letter_milli, word_milli)
+        self._install_active_fonts(plan_fonts)
         var drawn_any = false
         var gi: i64 = 0
-        while gi < cps.len():
+        while gi < entries:
             var fonts: FontRenderer = self.font_owner.active[0]
-            val glyph = fonts.get_glyph(cps[gi] as i32, config.size)
+            val glyph_w = fonts.atlas_tile_plan_width(gi)
+            val glyph_h = fonts.atlas_tile_plan_height(gi)
             self._install_active_fonts(fonts)
             var ty: i32 = 0
-            while ty < glyph.height:
+            while ty < glyph_h:
                 var tx: i32 = 0
-                while tx < glyph.width:
+                while tx < glyph_w:
                     var tile_fonts: FontRenderer = self.font_owner.active[0]
-                    tile_fonts.set_atlas_tile(gi, tx, ty, _E2D_ATLAS_TILE_PX, _E2D_ATLAS_TILE_PX)
-                    tile_fonts.stage_text_with_advances_configured(text_val, advance_widths, color, config, pen_origin_milli, size_milli, letter_milli, word_milli)
+                    val staged = tile_fonts.stage_atlas_tile(gi, tx, ty, _E2D_ATLAS_TILE_PX, _E2D_ATLAS_TILE_PX)
                     self._install_active_fonts(tile_fonts)
-                    self._font_batch_receipt("text-atlas-tile", text_val.len())
-                    if self._draw_font_batch_staged(x, y, plan):
-                        drawn_any = true
+                    if staged:
+                        self._font_batch_receipt("text-atlas-tile", text_val.len())
+                        if self._draw_font_batch_staged(x, y, plan):
+                            drawn_any = true
                     tx = tx + _E2D_ATLAS_TILE_PX
                 ty = ty + _E2D_ATLAS_TILE_PX
             gi = gi + 1
@@ -3995,9 +4002,19 @@ class Engine2D with DrawIrRenderTarget:
         """
         if self.font_owner.active.len() > 0:
             val fonts: FontRenderer = self.font_owner.active[0]
-            if fonts.has_sffi_ttf() and font_size > 0 and font_size <= 512:
+            if fonts.has_sffi_ttf() and font_size > 0 and font_size <= FONT_RENDER_MAX_SIZE_PX:
                     val text_width = fonts.measure_text_width(text_val, font_size)
                     var line_height = fonts.horizontal_line_metric(font_size, 3)
+                    if line_height <= 0:
+                        # The rasterizer reports no line metric (it answers
+                        # 0 for the selected outline face): take the content
+                        # area from that face, ascent + descent each rounded,
+                        # which is Chrome 159's inline background height at
+                        # every size (Liberation Sans 16/40/64/160/600 px:
+                        # 17/44/72/179/670; huge_font_caps_unified spec).
+                        val ad = sfnt_line_metric_units_ascent_descent_px(sfnt_blob_line_metric_units(fonts.selected_outline_blob), font_size as i64)
+                        if ad.len() == 2:
+                            line_height = (ad[0] + ad[1]) as i32
                     self._install_active_fonts(fonts)
                     if line_height <= 0:
                         line_height = font_size
