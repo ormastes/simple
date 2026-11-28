@@ -9,6 +9,16 @@
 #      included) is ENTERED: at least one hit line of the report's `lines` table
 #      (which is per file, so no name ambiguity) falls inside the fn's source
 #      range (fn line .. last line before the next line of <= indent);
+#      Entered = a hit line inside the fn's source range, OR (a single tail-expression
+#      body records no line hit) the report's `functions` table shows calls > 0 for
+#      the name AND the name is defined in exactly one module of the set (that table
+#      has no file column). A name defined in >= 2 modules of the set is ambiguous:
+#      only the line range counts, and the failure says so.
+#   --changed <git range>: for touched modules the 95% unit gate applies to the
+#      decisions/conditions inside CHANGED functions only (diff hunk -> enclosing
+#      fn; those fns' exported members must also be entered); a module that is NEW
+#      in the range is gated whole; an unchanged module skips the unit gate. The
+#      set gate (70%) is unchanged.
 #   3. the whole module set: >= set_pct (70) % of decisions AND of conditions,
 #      merged over unit + integration + system specs;
 #   4. spec-as-document step (REQUIRED per set): `sspec-maintain scan` per spec
@@ -21,7 +31,7 @@
 #
 # Usage:
 #   sh scripts/check/check-module-decision-coverage.shs [--config <sdn>] [--set <name>]
-#        [--bin <simple>] [--no-sspec]
+#        [--bin <simple>] [--no-sspec] [--changed <git range>]
 #   sh scripts/check/check-module-decision-coverage.shs --selftest
 #   --bin  interpreter (default $SIMPLE_COV_BIN, else bin/simple)
 #   SSPEC_SCANNER=<cmd>  scanner command prefix
@@ -53,6 +63,7 @@ CONFIG="config/check/module_decision_coverage.sdn"
 ONLY_SET=""
 SELFTEST_ONLY=0
 NO_SSPEC=0
+CHANGED_RANGE=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --bin) shift; BIN="$1" ;;
@@ -60,6 +71,8 @@ while [ $# -gt 0 ]; do
         --config) shift; CONFIG="$1" ;;
         --set) shift; ONLY_SET="$1" ;;
         --no-sspec) NO_SSPEC=1 ;;
+        --changed) shift; CHANGED_RANGE="$1" ;;
+        --changed=*) CHANGED_RANGE="${1#--changed=}" ;;
         --selftest) SELFTEST_ONLY=1 ;;
         *) err "unknown argument: $1" ;;
     esac
@@ -84,6 +97,8 @@ cat >"$WORK/stats.awk" <<'AWK_END'
 #                                 false somewhere across the merged files)
 #          L <mod>               (module appears in the report at all)
 #          H <mod> <line>        (source line with a hit count > 0)
+#          D|C <mod> <line> <0|1> (one row per decision / condition site, 1 = covered)
+#          FN <name> <calls>     (functions table; no file, so judged with an ambiguity rule)
 function norm(p,   lp, lt) {
     if (substr(p, 1, 4) == "\\\\?\\") p = substr(p, 5)
     gsub(/\\/, "/", p)
@@ -94,11 +109,16 @@ function norm(p,   lp, lt) {
 BEGIN { n = split(mods, ml, " "); for (i = 1; i <= n; i++) want[ml[i]] = 1 }
 FNR == 1 { section = "" }
 /^lines \|/ { section = "l"; next }
+/^functions |/ { section = "f"; next }
 /^decisions \|/ { section = "d"; next }
 /^conditions \|/ { section = "c"; next }
 /^sources \|/ { section = "s"; next }
 /^[^ ]/ { section = ""; next }
 /^$/ { section = ""; next }
+section == "f" {
+    k = split($0, p, ", "); if (k < 2) next
+    gsub(/^ +/, "", p[1]); fc[p[1]] += p[2]; next
+}
 section == "l" {
     k = split($0, p, ", "); if (k < 3) next
     gsub(/^ +/, "", p[1]); f = norm(p[1])
@@ -116,7 +136,7 @@ section == "d" {
     if (!(f in want)) next
     loaded[f] = 1
     key = p[1] SUBSEP f SUBSEP p[3] SUBSEP p[4]
-    dt[key] += p[5]; df[key] += p[6]; dfile[key] = f
+    dt[key] += p[5]; df[key] += p[6]; dfile[key] = f; dline[key] = p[3]
     next
 }
 section == "c" {
@@ -125,17 +145,18 @@ section == "c" {
     if (!(f in want)) next
     loaded[f] = 1
     key = p[1] SUBSEP p[2] SUBSEP f SUBSEP p[4] SUBSEP p[5]
-    ct[key] += p[6]; cf[key] += p[7]; cfile[key] = f
+    ct[key] += p[6]; cf[key] += p[7]; cfile[key] = f; cline[key] = p[4]
     next
 }
 END {
-    for (key in dt) { f = dfile[key]; DT[f]++; if (dt[key] > 0 && df[key] > 0) DC[f]++ }
-    for (key in ct) { f = cfile[key]; CT[f]++; if (ct[key] > 0 && cf[key] > 0) CC[f]++ }
+    for (key in dt) { f = dfile[key]; DT[f]++; cv = (dt[key] > 0 && df[key] > 0); DC[f] += cv; print "D", f, dline[key], cv }
+    for (key in ct) { f = cfile[key]; CT[f]++; cv = (ct[key] > 0 && cf[key] > 0); CC[f] += cv; print "C", f, cline[key], cv }
     for (f in loaded) {
         print "L", f
         printf "S %s %d %d %d %d\n", f, DT[f] + 0, DC[f] + 0, CT[f] + 0, CC[f] + 0
     }
     for (key in hit) { split(key, hp, SUBSEP); print "H", hp[1], hp[2] }
+    for (nm in fc) print "FN", nm, fc[nm]
 }
 AWK_END
 
@@ -176,49 +197,94 @@ AWK_END
 cat >"$WORK/judge.awk" <<'AWK_END'
 function ge(c, t, m) { return c * 100 >= m * t }
 function pct(c, t) { return t == 0 ? "n/a" : sprintf("%.1f", c * 100 / t) }
-function entered(m, s, e,   l) {
-    for (l = s; l <= e; l++) if ((m SUBSEP l) in hl) return 1
-    return 0
-}
 function indent(s) { match(s, /^[ \t]*/); return RLENGTH }
-# Close every open fn whose indent is >= the given one; last = last source line of the range.
-function close_fns(m, ind, last,   i) {
-    for (i = 1; i <= nopen; i++) if (!done[i] && oind[i] >= ind) {
-        done[i] = 1
-        if (!entered(m, ostart[i], last)) print "F " m ":" oname[i] "(fn-not-entered)"
+# Fill fs/fe/fnm/fexp (start line, end line, name, exported) for every fn of module m.
+function scan_fns(m,   path, ln, line, j, ind, s) {
+    delete fs; delete fe; delete fnm; delete fexp; delete find; delete fdone
+    nf = 0; ln = 0; path = root "/" m
+    while ((getline line < path) > 0) {
+        ln++
+        if (line ~ /^[ \t]*$/ || line ~ /^[ \t]*#/) continue
+        ind = indent(line)
+        for (j = 1; j <= nf; j++) if (!fdone[j] && find[j] >= ind) { fdone[j] = 1; fe[j] = ln - 1 }
+        if (match(line, /^[ \t]*((pub|export)[ \t]+)?((me|static)[ \t]+)?fn[ \t]+[A-Za-z_0-9]+/)) {
+            s = substr(line, RSTART, RLENGTH)
+            nf++; fs[nf] = ln; find[nf] = ind; fexp[nf] = (s ~ /^[ \t]*(pub|export)[ \t]/) ? 1 : 0
+            sub(/^.*fn[ \t]+/, "", s); fnm[nf] = s; fdone[nf] = 0
+        }
     }
+    close(path)
+    for (j = 1; j <= nf; j++) if (!fdone[j]) fe[j] = ln
+}
+# Entered: a hit line inside the fn range (a single tail-expression body records
+# none), else the functions table shows calls for the name AND the name is defined
+# in exactly one module of the set (the table carries no file).
+function entered_fn(m, j,   l) {
+    for (l = fs[j]; l <= fe[j]; l++) if ((m SUBSEP l) in hl) return 1
+    return (fnm[j] in fcall && fcall[fnm[j]] > 0 && nfiles[fnm[j]] == 1) ? 1 : 0
 }
 FILENAME == modf { nm++; mod[nm] = $1; touched[$1] = $2; next }
-FILENAME == suf { if ($1 == "S") u[$2] = $3 " " $4 " " $5 " " $6; else if ($1 == "H") hl[$2, $3] = 1; next }
+FILENAME == suf {
+    if ($1 == "S") u[$2] = $3 " " $4 " " $5 " " $6
+    else if ($1 == "H") hl[$2, $3] = 1
+    else if ($1 == "FN") fcall[$2] += $3
+    else if ($1 == "D") { dtot[$2, $3]++; dcov[$2, $3] += $4 }
+    else if ($1 == "C") { ctot[$2, $3]++; ccov[$2, $3] += $4 }
+    next
+}
 FILENAME == saf { if ($1 == "S") a[$2] = $3 " " $4 " " $5 " " $6; next }
+FILENAME == chgf {
+    if ($2 == "W") cmode[$1] = "W"
+    else if ($2 == "R" && cmode[$1] != "W") { cmode[$1] = "R"; nr[$1]++; rs[$1, nr[$1]] = $3; re[$1, nr[$1]] = $4 }
+    next
+}
 END {
+    # Pre-pass: module files exist; in how many modules of the set is each fn name defined?
+    for (i = 1; i <= nm; i++) {
+        m = mod[i]; path = root "/" m
+        if ((getline probe < path) < 0) { print "E module file missing: " m; exit }
+        close(path)
+        scan_fns(m)
+        for (j = 1; j <= nf; j++) if (!((m SUBSEP fnm[j]) in seen)) { seen[m, fnm[j]] = 1; nfiles[fnm[j]]++ }
+    }
     sdt = sdc = sct = scc = 0
     printf "T %-58s %-19s %-19s\n", "[" setn "] module (unit specs)", "decisions", "conditions"
     for (i = 1; i <= nm; i++) {
         m = mod[i]
-        path = root "/" m
-        if ((getline probe < path) < 0) { print "E module file missing: " m; exit }
-        close(path)
         if (!(m in a)) { print "F " m "(not-loaded)"; printf "T %-58s not loaded\n", m; continue }
         split(a[m], x, " "); sdt += x[1]; sdc += x[2]; sct += x[3]; scc += x[4]
         if (m in u) split(u[m], y, " "); else { y[1] = y[2] = y[3] = y[4] = 0 }
         printf "T %-58s %6s%% %5d/%-5d %6s%% %5d/%-5d\n", m, pct(y[2], y[1]), y[2], y[1], pct(y[4], y[3]), y[4], y[3]
         if (touched[m] != "true") continue
+        mode = "W"
+        if (changed_mode) mode = (m in cmode) ? cmode[m] : "N"
+        if (mode == "N") { printf "T %-58s unchanged in %s: unit gate skipped\n", "", changed_mode; continue }
         if (!(m in u)) { print "F " m "(not-loaded-by-unit-specs)"; continue }
-        if (!ge(y[2], y[1], unit_pct)) print "F " m "(decisions<" unit_pct "%)"
-        if (!ge(y[4], y[3], unit_pct)) print "F " m "(conditions<" unit_pct "%)"
-        ln = 0; nopen = 0; delete done
-        while ((getline line < path) > 0) {
-            ln++
-            if (line ~ /^[ \t]*$/ || line ~ /^[ \t]*#/) continue
-            close_fns(m, indent(line), ln - 1)
-            if (match(line, /^[ \t]*(pub|export)[ \t]+((me|static)[ \t]+)?fn[ \t]+[A-Za-z_0-9]+/)) {
-                nm2 = substr(line, RSTART, RLENGTH); sub(/^.*fn[ \t]+/, "", nm2)
-                nopen++; ostart[nopen] = ln; oind[nopen] = indent(line); oname[nopen] = nm2
+        scan_fns(m)
+        if (mode == "W") {
+            if (!ge(y[2], y[1], unit_pct)) print "F " m "(decisions<" unit_pct "%)"
+            if (!ge(y[4], y[3], unit_pct)) print "F " m "(conditions<" unit_pct "%)"
+        } else {
+            # Changed functions: any fn whose range overlaps a changed hunk.
+            for (j = 1; j <= nf; j++) {
+                chg[j] = 0
+                for (r = 1; r <= nr[m]; r++) if (rs[m, r] <= fe[j] && re[m, r] >= fs[j]) chg[j] = 1
+            }
+            cdt = cdc = cct = ccc = 0
+            for (j = 1; j <= nf; j++) if (chg[j]) for (l = fs[j]; l <= fe[j]; l++) {
+                cdt += dtot[m, l]; cdc += dcov[m, l]; cct += ctot[m, l]; ccc += ccov[m, l]
+            }
+            printf "T %-58s %6s%% %5d/%-5d %6s%% %5d/%-5d\n", "  changed fns only", pct(cdc, cdt), cdc, cdt, pct(ccc, cct), ccc, cct
+            if (!ge(cdc, cdt, unit_pct)) print "F " m "(changed-decisions<" unit_pct "%)"
+            if (!ge(ccc, cct, unit_pct)) print "F " m "(changed-conditions<" unit_pct "%)"
+        }
+        for (j = 1; j <= nf; j++) {
+            if (!fexp[j] || (mode == "R" && !chg[j])) continue
+            if (!entered_fn(m, j)) {
+                amb = (nfiles[fnm[j]] > 1 && (fnm[j] in fcall) && fcall[fnm[j]] > 0) ? ",ambiguous-name:line-range-only" : ""
+                print "F " m ":" fnm[j] "(fn-not-entered" amb ")"
             }
         }
-        close(path)
-        close_fns(m, 0, ln)
     }
     print "N " nm " " (sdt + sct)
     if (sdt + sct == 0) exit
@@ -227,6 +293,18 @@ END {
     if (!ge(scc, sct, set_pct)) print "F set-conditions<" set_pct "%"
 }
 AWK_END
+
+# changed_rows <module>: "<module> W" when the module is NEW in $CHANGED_RANGE
+# (whole-file gate), else one "<module> R <first> <last>" per changed hunk (new-side
+# lines of `git diff -U0`); nothing when the module is unchanged.
+changed_rows() {
+    if [ -n "$(git diff --diff-filter=A --name-only "$CHANGED_RANGE" -- "$1")" ]; then
+        echo "$1 W"; return
+    fi
+    git diff -U0 --no-color "$CHANGED_RANGE" -- "$1" | awk -v m="$1" '
+        /^@@/ { s = $3; sub(/^\+/, "", s); n = split(s, q, ","); first = q[1] + 0; cnt = (n > 1 ? q[2] + 0 : 1)
+                if (cnt == 0) cnt = 1; print m, "R", first, first + cnt - 1 }'
+}
 
 # gate_set <set>: reads $WORK/cfg.rows; prints a table; sets SET_RC (0 pass / 1 fail / 2 error), SET_MSG, SET_NMOD.
 gate_set() {
@@ -264,9 +342,15 @@ gate_set() {
     awk -v top="$NORM_TOP" -v mods="$mods" -f "$WORK/stats.awk" $unit_list >"$WORK/$set_name.su"
     # shellcheck disable=SC2086
     awk -v top="$NORM_TOP" -v mods="$mods" -f "$WORK/stats.awk" $all_list >"$WORK/$set_name.sa"
+    : >"$WORK/$set_name.chg"
+    if [ -n "$CHANGED_RANGE" ]; then
+        while read -r cmod ctouched; do changed_rows "$cmod" >>"$WORK/$set_name.chg"; done <"$WORK/$set_name.mods"
+    fi
     awk -v setn="$set_name" -v unit_pct="$unit_pct" -v set_pct="$set_pct" -v root="$ROOT" \
+        -v changed_mode="$CHANGED_RANGE" -v chgf="$WORK/$set_name.chg" \
         -v modf="$WORK/$set_name.mods" -v suf="$WORK/$set_name.su" -v saf="$WORK/$set_name.sa" \
-        -f "$WORK/judge.awk" "$WORK/$set_name.mods" "$WORK/$set_name.su" "$WORK/$set_name.sa" >"$WORK/$set_name.verdict"
+        -f "$WORK/judge.awk" "$WORK/$set_name.mods" "$WORK/$set_name.su" "$WORK/$set_name.sa" \
+        "$WORK/$set_name.chg" >"$WORK/$set_name.verdict"
     fails=""; nmod=0; denom=-1; nl=0
     while IFS= read -r line; do
         case "$line" in
@@ -329,15 +413,17 @@ gate_all() {
 # Hermetic: a fake interpreter replays hand-written reports, so the numbers are
 # exact (95/100 passes, 94/100 fails) and the whole run takes about a second.
 
-# mkreport <file> <path-spelling> <decisions covered of 100> <calls of fn b> [<second module path, 100 decisions uncovered>]
+# mkreport <file> <path> <decisions covered of 100> <calls of fn b> [<second module path> [<its decisions covered of 100, default 0>]]
+# Functions table lists a, b and tail; line hits cover a's body, b's body when b>0, never tail's single-expression body.
 mkreport() {
-    MR_F="$2" MR_G="$5" awk -v c="$3" -v b="$4" 'BEGIN {
+    MR_F="$2" MR_G="$5" awk -v c="$3" -v b="$4" -v gc="${6:-0}" 'BEGIN {
         f = ENVIRON["MR_F"]; g = ENVIRON["MR_G"]
         print "# Coverage Report"; print "version: 1.0"; print ""
+        print "functions |name, call_count|"; print "    a, 3"; print "    b, " b; print "    tail, 5"; print ""
         print "lines |file, line, hit_count|"; print "    " f ", 2, 3"; if (b + 0 > 0) print "    " f ", 4, " b; print ""
         print "decisions |id, file, line, column, true_count, false_count|"
         for (i = 1; i <= 100; i++) printf "    %d, %s, %d, 1, %d, %d\n", i, f, i, (i <= c ? 1 : 0), (i <= c ? 1 : 0)
-        if (g != "") for (i = 1; i <= 100; i++) printf "    %d, %s, %d, 1, 0, 0\n", 1000 + i, g, i
+        if (g != "") for (i = 1; i <= 100; i++) printf "    %d, %s, %d, 1, %d, %d\n", 1000 + i, g, i, (i <= gc ? 1 : 0), (i <= gc ? 1 : 0)
         print ""; print "conditions |decision_id, condition_id, file, line, column, true_count, false_count|"
         for (i = 1; i <= 20; i++) printf "    1, %d, %s, 1, 1, 1, 1\n", i, f
         print ""; print "sources |file, crc32|"; print "    " f ", 00000000"
@@ -430,6 +516,26 @@ modules |set, module, touched|
     echo 3 >"$st/rep/scan.rc"; expect "sspec scanner crash" 2 ERROR "$st/doc.sdn" || return 1
     expect "set without sspec policy row" 2 ERROR "$st/nopol.sdn" || return 1
     echo 0 >"$st/rep/scan.rc"; NO_SSPEC=1; expect "--no-sspec cannot pass" 1 FAIL "$st/ok.sdn" || return 1; NO_SSPEC=0
+    # Tail-expression body: no line hit, but the functions table says it ran -> entered.
+    mkall "$W" 100 3
+    expect "tail-expression fn entered via functions table" 0 PASS "$st/ok.sdn" || return 1
+    # Same name defined in two modules of the set: the table is ambiguous, line range only -> FAIL.
+    printf 'pub fn tail() -> i64:\n    8\n' >"$ROOT/src/n.spl"
+    mkall "$W" 100 3 '\?\C:\fix\root\src\n.spl' 100
+    expect "ambiguous fn name falls back to line range" 1 FAIL "$st/two.sdn" || return 1
+    printf 'pub fn z() -> i64:\n    return 1\n' >"$ROOT/src/n.spl"
+    expect "unambiguous control passes" 0 PASS "$st/two.sdn" || return 1
+    # --changed: unit gate on changed functions only (fn a = lines 1-2), new modules whole.
+    CHANGED_RANGE="fake..range"
+    changed_rows() { [ "$1" = src/m.spl ] && [ -n "$CHG_ROWS" ] && printf '%s\n' "$CHG_ROWS"; return 0; }
+    mkall "$W" 94 3
+    CHG_ROWS="src/m.spl R 2 2"; expect "changed fn at 100% passes though the file is at 94%" 0 PASS "$st/ok.sdn" || return 1
+    mkall "$W" 0 3
+    CHG_ROWS="src/m.spl R 2 2"; expect "changed fn at 0% fails" 1 FAIL "$st/ok.sdn" || return 1
+    mkall "$W" 94 3
+    CHG_ROWS=""; expect "unchanged module skips the unit gate" 0 PASS "$st/ok.sdn" || return 1
+    CHG_ROWS="src/m.spl W"; expect "new module is gated whole" 1 FAIL "$st/ok.sdn" || return 1
+    CHANGED_RANGE=""
     ROOT="$SAVE_ROOT"; BIN="$SAVE_BIN"; NORM_TOP="$SAVE_TOP"; SSPEC_SCANNER="$SAVE_SCAN"; ONLY_SET="$SAVE_ONLY"
     return 0
 }
@@ -439,7 +545,7 @@ modules |set, module, touched|
     exit 1
 }
 if [ "$SELFTEST_ONLY" -eq 1 ]; then
-    echo "PASS - selftest: 17 fixture checks passed"
+    echo "PASS - selftest: 24 fixture checks passed"
     exit 0
 fi
 
