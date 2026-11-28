@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Repro for mail_pop3_credentials slowness: external process spawns are ~1-2 s each on
+# Windows/MSYS, so library loading must not exec dirname. Counts dirname execs during
+# a full `bin/mail --help` startup via a PATH shim that logs then delegates.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../../../../.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+real=$(command -v dirname)
+mkdir -p "$work/bin"
+cat > "$work/bin/dirname" <<SHIM
+#!/bin/bash
+echo x >> "$work/dirname.log"
+exec "$real" "\$@"
+SHIM
+chmod 755 "$work/bin/dirname"
+: > "$work/dirname.log"
+HOME="$work/home" MAIL_NONINTERACTIVE=1 PATH="$work/bin:$PATH" bash "$root/tools/mail-cli/bin/mail" --help >/dev/null 2>&1
+n=$(wc -l < "$work/dirname.log" | tr -d ' ')
+[ "$n" -le 2 ] || { echo "startup_dirname_execs: FAIL ($n execs, want <= 2)" >&2; exit 1; }
+echo "startup_dirname_execs: PASS ($n)"
