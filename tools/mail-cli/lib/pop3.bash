@@ -48,9 +48,11 @@ cmd_pop3_inbox() {
   if [ -n "$(printf '%s\n' "$ids" | uniq -d)" ]; then
     echo "error: duplicate POP3 message number" >&3; return 1
   fi
-  ids=$(printf '%s\n' "$ids" | sed -n "1,${limit}p")
+  local taken=0
   while IFS= read -r id; do
     [ -n "$id" ] || continue
+    taken=$((taken + 1))
+    [ "$taken" -le "$limit" ] || break
     raw=$(_mail_pop3_fetch "$id") || return $?
     item=$(mail_format_parse_headers "$raw") || return 1
     item=$(printf '%s' "$item" | jq --arg uid "$id" '. + {uid: $uid, folder: "INBOX", protocol: "pop3"}') || return 1

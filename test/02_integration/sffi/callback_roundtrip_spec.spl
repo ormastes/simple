@@ -45,7 +45,7 @@ use compiler.mir.mir_data.*
 use compiler.hir.hir_types.{SymbolId}
 use compiler.common.diagnostics.span.{Span}
 
-use std.platform.{temp_dir}
+use std.platform.{temp_dir, is_windows, lib_ext, exe_ext}
 use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv}
 
 val NL = "\n"
@@ -68,6 +68,18 @@ fn cleanup_test_dir():
 fn shell_run(cmd: text) -> (text, text, i64):
     val (sh, args) = resolve_shell_argv(cmd)
     rt_process_run(sh, args)
+
+fn rpath_flag() -> text:
+    if is_windows():
+        "-L" + TEST_DIR
+    else:
+        "-Wl,-rpath," + TEST_DIR
+
+fn lib_path_env() -> text:
+    if is_windows():
+        "PATH=\"$(cygpath -u " + TEST_DIR + "):$PATH\" "
+    else:
+        "LD_LIBRARY_PATH=" + TEST_DIR + " "
 
 fn assert_ok(condition: bool, message: text):
     if not condition:
@@ -251,7 +263,7 @@ describe "SFFI Callback Round-Trip":
             if not rt_file_exists(spl_source):
                 return "skip: source not created"
 
-            val output_path = TEST_DIR + "/libcallback.so"
+            val output_path = TEST_DIR + "/libcallback" + lib_ext()
             val result = aot_shared_library(spl_source, output_path)
             assert_ok(result.is_success(), "callback library build failed")
             assert_ok(rt_file_exists(output_path), "callback library output missing")
@@ -319,21 +331,21 @@ describe "SFFI Callback Round-Trip":
             if not has_c_compiler():
                 return "skip: no C compiler available (clang)"
 
-            val so_path = TEST_DIR + "/libcallback.so"
+            val so_path = TEST_DIR + "/libcallback" + lib_ext()
             val header_path = TEST_DIR + "/callback_lib.h"
             if not rt_file_exists(so_path) or not rt_file_exists(header_path):
                 return "skip: shared library or header not built"
 
             val cc = c_compiler()
             val c_source = TEST_DIR + "/test_callback.c"
-            val output_bin = TEST_DIR + "/test_callback"
+            val output_bin = TEST_DIR + "/test_callback" + exe_ext()
 
             val (cout, cerr, ccode) = rt_process_run(cc, [
                 "-o", output_bin,
                 "-I" + TEST_DIR,
                 "-L" + TEST_DIR,
                 "-lcallback",
-                "-Wl,-rpath," + TEST_DIR,
+                rpath_flag(),
                 c_source
             ])
 
@@ -345,7 +357,7 @@ describe "SFFI Callback Round-Trip":
             if not rt_file_exists(output_bin):
                 return "skip: test binary not built"
 
-            val env_cmd = "LD_LIBRARY_PATH=" + TEST_DIR + " " + output_bin
+            val env_cmd = lib_path_env() + output_bin
             val (out, err, code) = shell_run(env_cmd)
 
             if code != 0:

@@ -90,7 +90,7 @@ When a spec starts passing, remove its tag in the same commit as the fix and del
 
 Each file name ends in `_spec.spl`.
 
-#1830 (20):
+#1830 (still tagged; the three promoted on 2026-11-28 are in the update below):
 - `test/01_unit/app/cli/native_build_warm_collection_profile`
 - `test/01_unit/app/io/_CliCompile/native_collection_profile_snapshot`
 - `test/01_unit/app/optimize/{collection_plan_cli,sprof_collection_profile}`
@@ -98,14 +98,23 @@ Each file name ends in `_spec.spl`.
 - `test/01_unit/lib/nogc_sync_mut/src/collections/`:
   - `adaptive_float_key_equivalence`
   - `adaptive_generic_collections`
-  - `adaptive_generic_profile`
-  - `adaptive_text_map`
   - `adaptive_text_set`
   - `hash_lookup_observation`
   - `ordered_map`
 - `test/02_integration/compiler/profile_switchable_{attribute,cli_feedback,native_feedback}_it`
 - `test/03_system/app/compiler/feature/profile_switchable_container_algorithms`
-- `test/05_perf/collections/profile_switchable_{hash_probe,linear_operation_count,ordered_operation_count}`
+- `test/05_perf/collections/profile_switchable_{linear_operation_count,ordered_operation_count}`
+
+Update 2026-11-28: `adaptive_text_map`, `adaptive_generic_profile` and
+`test/05_perf/collections/profile_switchable_hash_probe` pass on the 28f seed
+and are promoted (tag and tracking line removed). Causes:
+`AdaptiveTextMap` used `.?` (empty text counts as absent; returns `text?`) for
+presence in `get`/`contains_key`/`remove`; the generic spec's `rt_dict_new`
+opaque-key fixture is natively ordered on the interpreter lane.
+Open note: `test/fixtures/profile_switchable/unsupported_ordered_key_probe.spl:7`
+(used by `profile_switchable_container_algorithms_spec`) uses the same
+`rt_dict_new(8)` key. On the interpreter that key is a plain Int, so it is
+natively ordered and the probe does not exercise an unsupported key there.
 
 These specs from the two PRs pass and are **not** tagged:
 - `engine2d_bridge`

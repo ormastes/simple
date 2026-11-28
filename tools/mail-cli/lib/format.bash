@@ -171,14 +171,32 @@ EOF
 # Parse headers from raw email → JSON
 mail_format_parse_headers() {
   local raw="$1"
-  raw=$(printf "%s" "$raw" | tr -d '\r')
+  raw=${raw//$'\r'/}
 
-  # Extract headers (everything before first blank line)
-  local headers
-  headers=$(echo "$raw" | sed '/^$/q' | sed '/^$/d')
-
-  # Unfold multi-line headers (lines starting with whitespace are continuations)
-  headers=$(echo "$headers" | sed -E -e ':a' -e 'N' -e '$!ba' -e 's/\n[[:space:]]+/ /g')
+  # Extract headers (everything before first blank line) and unfold
+  # multi-line headers (continuation lines start with whitespace), all in
+  # bash: three external sed launches cost seconds on Windows/MSYS.
+  local headers="" _l _stripped
+  case "$raw" in
+    $'\n'*) ;;
+    *) headers=${raw%%$'\n\n'*} ;;
+  esac
+  while [ "${headers%$'\n'}" != "$headers" ]; do headers=${headers%$'\n'}; done
+  if [ -n "$headers" ]; then
+    local _out="" _first=1
+    while IFS= read -r _l; do
+      case "$_l" in
+        [[:space:]]*)
+          if [ "$_first" = 1 ]; then _out="$_l"; else
+            _stripped=${_l#"${_l%%[![:space:]]*}"}
+            _out="${_out} ${_stripped}"
+          fi ;;
+        *) if [ "$_first" = 1 ]; then _out="$_l"; else _out="${_out}"$'\n'"${_l}"; fi ;;
+      esac
+      _first=0
+    done <<< "$headers"
+    headers=$_out
+  fi
 
   # Single in-shell pass: first occurrence of each header, no subprocesses.
   local from="" to="" subject="" date="" msg_id="" reply_to="" references=""
