@@ -1,0 +1,130 @@
+"""
+## Purpose and audience
+Purpose: Pin that a text run whose DEVICE font size is above 512 px is painted
+at its size, as Chrome 159 paints it, at device scale 1 and 4. The limit is the
+device font size, not the run width: a 636 device px wide run at 512 device px
+paints, a 544 device px font used to paint nothing.
+Audience: maintainers of the web text paint path (Draw IR text command,
+FontRenderer staging, the glyph atlas).
+"""
+
+"""
+Traceability: bug web_render_glyph_run_over_512_device_px_not_painted_2026-11-28.
+Chrome boxes come from headless Chromium 1255 (Linux arm64,
+`--headless=new --hide-scrollbars --force-device-scale-factor=<k>`), page
+`body{margin:0;background:#fff;color:#000;font-family:'Liberation Sans'}` and
+`<span style="font-size:<s>px;line-height:1">Go</span>`. Ink = any pixel that
+is not #ffffff in the screenshot; box = first..last inked column and row.
+Measured (device px):
+- k=4 128px (512 device), 400x300: x 25..661, y 75..437, ink 76017.
+- k=4 136px (544 device), 400x300: x 27..702, y 79..464, ink 85817.
+- k=1 500px, 800x600: x 25..645, y 74..427, ink 72474.
+- k=1 530px, 800x600: x 26..684, y 79..454, ink 81378.
+- k=1 800px, 1200x900: x 40..1033, y 118..684, ink 183979.
+- k=4 `<button>` 200px (800 device, border:0, background #fff), 400x300:
+  x 56..1049, y 194..760, ink 184040.
+  At k=1: x 14..262, y 48..189, ink 12037 (box 274.797 x 238 at k=1 and 4).
+- k=1 1500px `G` alone (a glyph taller than the 1024 px glyph atlas),
+  1300x1300: x 75..1054, y 222..1284, ink 383083.
+- k=4 136px `Hamburg on` (ten 544 device px glyphs and a space: more than
+  one atlas holds, so the run is drawn in atlas tiles), 800x300:
+  x 44..2958, y 64..571, ink 344905.
+Tolerance: box edges within 1 device px and ink count within 1 % of Chrome
+(glyph-edge antialiasing; the 512-device-px cases sit at 0..1 px and < 0.1 %
+on the base renderer).
+"""
+# @tag: unit, browser_engine, text, paint, device_scale, chrome159
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{simple_web_layout_render_html_pixels_engine2d_at_device_scale}
+use std.nogc_sync_mut.text_layout.font_renderer.{FontRenderer, font_render_config_default_for_size}
+
+fn g5_span_page(size: i32, content: text) -> text:
+    "<!doctype html><html><head><style>body{{margin:0;background:#fff;color:#000;font-family:'Liberation Sans'}}</style></head><body><span style=\"font-size:{size}px;line-height:1\">{content}</span></body></html>"
+
+fn g5_button_page() -> text:
+    "<!doctype html><html><head><style>body{{margin:0;background:#fff;font:16px/1.5 'Liberation Sans'}}button{{font-size:200px;padding:4px;border:0;background:#fff;color:#000}}</style></head><body><button>Go</button></body></html>"
+
+# [x0, x1, y0, y1, ink] of the non-white pixels, in device px.
+fn g5_ink_box(html: text, w: i32, h: i32, k: i32) -> [i64]:
+    val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(html, w, h, k, "cpu_simd")
+    val dw = w * k
+    val dh = h * k
+    var x0 = dw
+    var x1 = -1
+    var y0 = dh
+    var y1 = -1
+    var ink: i64 = 0
+    var y = 0
+    while y < dh:
+        var x = 0
+        while x < dw:
+            if (px[y * dw + x] & 0xFFFFFFu32) != 0xFFFFFFu32:
+                if x < x0: x0 = x
+                if x > x1: x1 = x
+                if y < y0: y0 = y
+                if y > y1: y1 = y
+                ink = ink + 1
+            x = x + 1
+        y = y + 1
+    [x0 as i64, x1 as i64, y0 as i64, y1 as i64, ink]
+
+fn g5_abs(v: i64) -> i64:
+    if v < 0: 0 - v else: v
+
+# "ok" when every edge is within 1 px and the ink count within 1 % of Chrome;
+# otherwise the measured box, so a failure names the numbers.
+fn g5_match(got: [i64], x0: i64, x1: i64, y0: i64, y1: i64, ink: i64) -> text:
+    val edges_ok = g5_abs(got[0] - x0) <= 1 and g5_abs(got[1] - x1) <= 1 and g5_abs(got[2] - y0) <= 1 and g5_abs(got[3] - y1) <= 1
+    val ink_ok = g5_abs(got[4] - ink) * 100 <= ink
+    if edges_ok and ink_ok:
+        return "ok"
+    "x {got[0]}..{got[1]} y {got[2]}..{got[3]} ink {got[4]}"
+
+# Like g5_match, but the box is compared by its size (x edges, ink height) and
+# not its rows: the button label sits 5 CSS px low at every k, also at k=1
+# where no glyph is above 512 px (Chrome y 48..189, Simple 53..194; bug
+# web_render_button_huge_font_label_5px_low_2026-11-28, a layout cause).
+fn g5_match_size(got: [i64], x0: i64, x1: i64, y0: i64, y1: i64, ink: i64) -> text:
+    val edges_ok = g5_abs(got[0] - x0) <= 1 and g5_abs(got[1] - x1) <= 1 and g5_abs((got[3] - got[2]) - (y1 - y0)) <= 1
+    val ink_ok = g5_abs(got[4] - ink) * 100 <= ink
+    if edges_ok and ink_ok:
+        return "ok"
+    "x {got[0]}..{got[1]} y {got[2]}..{got[3]} ink {got[4]}"
+
+describe "glyph run above 512 device px (Chrome 159)":
+    it "paints a 512 device px run at k=4 (128px, just under the old limit)":
+        expect(g5_match(g5_ink_box(g5_span_page(128, "Go"), 400, 300, 4), 25, 661, 75, 437, 76017)).to_equal("ok")
+
+    it "paints a 544 device px run at k=4 (136px, just over the old limit)":
+        expect(g5_match(g5_ink_box(g5_span_page(136, "Go"), 400, 300, 4), 27, 702, 79, 464, 85817)).to_equal("ok")
+
+    it "paints a 500px run at k=1 (just under the old limit)":
+        expect(g5_match(g5_ink_box(g5_span_page(500, "Go"), 800, 600, 1), 25, 645, 74, 427, 72474)).to_equal("ok")
+
+    it "paints a 530px run at k=1 (just over the old limit)":
+        expect(g5_match(g5_ink_box(g5_span_page(530, "Go"), 800, 600, 1), 26, 684, 79, 454, 81378)).to_equal("ok")
+
+    it "paints the bug's 800px span at k=1":
+        expect(g5_match(g5_ink_box(g5_span_page(800, "Go"), 1200, 900, 1), 40, 1033, 118, 684, 183979)).to_equal("ok")
+
+    it "paints the bug's 200px button label at k=4 (800 device px) at full size":
+        expect(g5_match_size(g5_ink_box(g5_button_page(), 400, 300, 4), 56, 1049, 194, 760, 184040)).to_equal("ok")
+
+    it "paints a run of more large glyphs than one atlas holds (136px Hamburg on at k=4)":
+        expect(g5_match(g5_ink_box(g5_span_page(136, "Hamburg on"), 800, 300, 4), 44, 2958, 64, 571, 344905)).to_equal("ok")
+
+    it "paints a glyph taller than the glyph atlas (1500px G at k=1)":
+        expect(g5_match(g5_ink_box(g5_span_page(1500, "G"), 1300, 1300, 1), 75, 1054, 222, 1284, 383083)).to_equal("ok")
+
+    # Not a Chrome case: the Engine2D tile fallback trusts this flag, so a
+    # stage that returns early must not leave a previous overflow set.
+    it "clears the atlas-overflow flag on an invalid-config stage without resetting the atlas":
+        var r = FontRenderer.new()
+        assert_true(r.try_load_runtime_ttf("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"))
+        val big = font_render_config_default_for_size(1500)
+        r.stage_text_with_advances_configured("G", r.measure_text_advances("G", 1500), 0xff000000u32, big)
+        expect(r.staged_overflowed_atlas()).to_equal(true)
+        val gen = r.atlas_generation
+        r.stage_text_with_advances_configured("G", [0], 0xff000000u32, font_render_config_default_for_size(4096))
+        expect(r.staged_overflowed_atlas()).to_equal(false)
+        expect(r.atlas_generation).to_equal(gen)
