@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 61 | 61 | 0 | 0 |
+| 64 | 64 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -1082,10 +1082,11 @@ expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i] b
 
 </details>
 
-#### does not fire when the break sits on its own line, because a bare break makes the body unsafe
+#### fires when the break sits on its own line and the rest of the body is safe
 
-- break on the following line
-   - Expected: stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]:\n        break\n", "t.spl")) equals `[]`
+- break on the following line, with and without a trailing safe statement
+   - Expected: stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]:\n        break\n", "t.spl")) equals `["L-SIMD-007@1"]`
+   - Expected: stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]:\n        break\n    x = 1\n", "t.spl")) equals `["L-SIMD-007@1"]`
 
 
 <details>
@@ -1096,9 +1097,33 @@ Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-SIMD-001
-# oracle: _loop_body_is_safe rejects any line that starts with break, so the next-line form never reports
-step("break on the following line")
-expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]:\n        break\n", "t.spl"))).to_equal([])
+step("break on the following line, with and without a trailing safe statement")
+expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]:\n        break\n", "t.spl"))).to_equal(["L-SIMD-007@1"])
+expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]:\n        break\n    x = 1\n", "t.spl"))).to_equal(["L-SIMD-007@1"])
+```
+
+</details>
+
+#### stays quiet on a next-line break when the if line or the rest of the body is unsafe
+
+- call in the if line, print after the break, no break on the next line
+   - Expected: stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != f(b[i]):\n        break\n", "t.spl")) equals `[]`
+   - Expected: stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]:\n        break\n    print(i)\n", "t.spl")) equals `[]`
+   - Expected: stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]:\n        x = 1\n", "t.spl")) equals `[]`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 5 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SIMD-001
+step("call in the if line, print after the break, no break on the next line")
+expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != f(b[i]):\n        break\n", "t.spl"))).to_equal([])
+expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]:\n        break\n    print(i)\n", "t.spl"))).to_equal([])
+expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]:\n        x = 1\n", "t.spl"))).to_equal([])
 ```
 
 </details>
@@ -1785,12 +1810,62 @@ expect(stamp(lint_simd_byte_count("var c = 5\nfor i in 0..n:\n    if b[i] == 1: 
 
 </details>
 
+### result ordering and the ReLU ternary
+
+#### does not fire on a line that merely ends in else 0.0
+
+- zero-float else without a comparison against the index, and with a negative comparison
+   - Expected: stamp(lint_simd_relu("for i in 0..n:\n    out[i] = if flag: 1.5 else: 0.0\n", "t.spl")) equals `[]`
+   - Expected: stamp(lint_simd_relu("for i in 0..n:\n    out[i] = if a[i] < 0: 1 else: 0.0\n", "t.spl")) equals `[]`
+   - Expected: stamp(lint_simd_relu("for i in 0..n:\n    out[i] = if a[i] >= 0: a[i] else: 5\n", "t.spl")) equals `[]`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 5 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SIMD-001
+step("zero-float else without a comparison against the index, and with a negative comparison")
+expect(stamp(lint_simd_relu("for i in 0..n:\n    out[i] = if flag: 1.5 else: 0.0\n", "t.spl"))).to_equal([])
+expect(stamp(lint_simd_relu("for i in 0..n:\n    out[i] = if a[i] < 0: 1 else: 0.0\n", "t.spl"))).to_equal([])
+expect(stamp(lint_simd_relu("for i in 0..n:\n    out[i] = if a[i] >= 0: a[i] else: 5\n", "t.spl"))).to_equal([])
+```
+
+</details>
+
+#### sorts the composite result by line number and keeps rule order on ties
+
+- a copy loop (rule 6) above an add loop (rule 1), then three rules on one line
+   - Expected: stamp(lint_simd_opportunities(src, "t.spl")) equals `["L-SIMD-006@1", "L-SIMD-001@3"]`
+   - Expected: stamp(lint_simd_opportunities(tie, "t.spl")) equals `["L-SIMD-004@1", "L-SIMD-006@1", "L-SIMD-009@1"]`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 6 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SIMD-001
+step("a copy loop (rule 6) above an add loop (rule 1), then three rules on one line")
+val src = "for i in 0..n:\n    dst[i] = src[i]\nfor i in 0..n:\n    out[i] = a[i] + b[i]\n"
+expect(stamp(lint_simd_opportunities(src, "t.spl"))).to_equal(["L-SIMD-006@1", "L-SIMD-001@3"])
+val tie = "for i in 0..n:\n    out[i] = max(a[i], 0)\n"
+expect(stamp(lint_simd_opportunities(tie, "t.spl"))).to_equal(["L-SIMD-004@1", "L-SIMD-006@1", "L-SIMD-009@1"])
+```
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 61 |
-| Active scenarios | 61 |
+| Total scenarios | 64 |
+| Active scenarios | 64 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -1816,15 +1891,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `361ca617a34ecbe4b69490840b696f55d5c2bff1094841b37d6cddbff722c320`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `f2af30a14bc8f893680d21b44d559fa37084fa7a9fb8c58d1292fbc200b0804e`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `361ca617a34ecbe4b69490840b696f55d5c2bff1094841b37d6cddbff722c320`.
+Source SHA-256: `f2af30a14bc8f893680d21b44d559fa37084fa7a9fb8c58d1292fbc200b0804e`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `361ca617a34ecbe4b69490840b696f55d5c2bff1094841b37d6cddbff722c320`  
+Source SHA-256: `f2af30a14bc8f893680d21b44d559fa37084fa7a9fb8c58d1292fbc200b0804e`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **84/100**; effective score: **84/100**; blockers: **0**.
 

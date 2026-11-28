@@ -392,11 +392,18 @@ describe "L-SIMD-007 byte mismatch scan":
         expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]: break\n", "t.spl"))).to_equal(["L-SIMD-007@1"])
         expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i] break\n", "t.spl"))).to_equal(["L-SIMD-007@1"])
 
-    it "does not fire when the break sits on its own line, because a bare break makes the body unsafe":
+    it "fires when the break sits on its own line and the rest of the body is safe":
         # @req REQ-SIMD-001
-        # oracle: _loop_body_is_safe rejects any line that starts with break, so the next-line form never reports
-        step("break on the following line")
-        expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]:\n        break\n", "t.spl"))).to_equal([])
+        step("break on the following line, with and without a trailing safe statement")
+        expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]:\n        break\n", "t.spl"))).to_equal(["L-SIMD-007@1"])
+        expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]:\n        break\n    x = 1\n", "t.spl"))).to_equal(["L-SIMD-007@1"])
+
+    it "stays quiet on a next-line break when the if line or the rest of the body is unsafe":
+        # @req REQ-SIMD-001
+        step("call in the if line, print after the break, no break on the next line")
+        expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != f(b[i]):\n        break\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]:\n        break\n    print(i)\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]:\n        x = 1\n", "t.spl"))).to_equal([])
 
     it "stays quiet on near-misses":
         # @req REQ-SIMD-001
@@ -616,3 +623,19 @@ describe "loop-header boundaries shared by every rule":
         expect(stamp(lint_simd_byte_count("var c = 0\nfor i in 0..n:\n    if x == 1: c = c + 1\n", "t.spl"))).to_equal([])
         expect(stamp(lint_simd_delimiter_scan("for i in 0..n:\n    if x == d: out.push(5)\n", "t.spl"))).to_equal([])
         expect(stamp(lint_simd_byte_count("var c = 5\nfor i in 0..n:\n    if b[i] == 1: c = c + 1\n", "t.spl"))).to_equal([])
+
+describe "result ordering and the ReLU ternary":
+    it "does not fire on a line that merely ends in else 0.0":
+        # @req REQ-SIMD-001
+        step("zero-float else without a comparison against the index, and with a negative comparison")
+        expect(stamp(lint_simd_relu("for i in 0..n:\n    out[i] = if flag: 1.5 else: 0.0\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_relu("for i in 0..n:\n    out[i] = if a[i] < 0: 1 else: 0.0\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_relu("for i in 0..n:\n    out[i] = if a[i] >= 0: a[i] else: 5\n", "t.spl"))).to_equal([])
+
+    it "sorts the composite result by line number and keeps rule order on ties":
+        # @req REQ-SIMD-001
+        step("a copy loop (rule 6) above an add loop (rule 1), then three rules on one line")
+        val src = "for i in 0..n:\n    dst[i] = src[i]\nfor i in 0..n:\n    out[i] = a[i] + b[i]\n"
+        expect(stamp(lint_simd_opportunities(src, "t.spl"))).to_equal(["L-SIMD-006@1", "L-SIMD-001@3"])
+        val tie = "for i in 0..n:\n    out[i] = max(a[i], 0)\n"
+        expect(stamp(lint_simd_opportunities(tie, "t.spl"))).to_equal(["L-SIMD-004@1", "L-SIMD-006@1", "L-SIMD-009@1"])
