@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 6 | 6 | 0 | 0 |
+| 4 | 4 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -38,7 +38,8 @@ Audience: compiler-driver and build-runner engineers.
 - `lower_mir_async()` carries the MIR stage's stop result, or none to continue;
   `emit_object_async()` carries the final compile result.
 - `stage_mir_object_chain_async_v1()` requests object emission only after the
-  MIR stage resolved without a stop result. `aot_compile()` awaits that chain.
+  MIR stage resolved without a stop result. It returns what `aot_compile()`
+  returns; `aot_compile()` itself still composes the stages directly.
 - Oracle for "unchanged": the same stages called directly, in the same order,
   on a second driver built the same way, give the same result kind and the
   same diagnostics.
@@ -52,9 +53,9 @@ Every stage is synchronous today, so each Future is resolved when returned.
 The MIR and object scenarios use a driver whose object stage is refused by
 the ownership policy, because the interpreter that runs this manual has no
 code-generation backend; a real object is not emitted here.
-Not exercised here: the MIR-shard export route of `aot_compile()`, because it
-ends the process; and the driver's main phase-3 entry `stage_lower_hir`, which
-still calls the stage directly.
+Not covered here: `aot_compile()` and the driver main phase-3 entry
+`stage_lower_hir` still call their stages directly; only the check-mode HIR
+stage awaits its Future.
 
 ## Scenarios
 
@@ -134,32 +135,36 @@ expect(result_kind(awaited_stop.unwrap())).to_equal(result_kind(direct_stop.unwr
 
 #### when no MIR-shard route is selected
 
-#### aot_compile awaits the chain and returns what the direct stage calls return
+#### the chain returns what aot_compile and the direct stage calls return
 
 - Clear every MIR-shard switch
-- Run aot_compile on one fixture driver and the direct MIR-then-object calls on another
+- Run the chain on one fixture driver, aot_compile on a second, the direct calls on a third
 - Observe the same result kind and diagnostics
    - Expected: result_kind(awaited_result) equals `borrow`
    - Expected: result_text(awaited_result) equals `result_text(direct_result)`
+   - Expected: result_text(awaited_result) equals `result_text(composed_result)`
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 10 lines folded for reproduction.
+Runnable source: 13 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 step("Clear every MIR-shard switch")
 clear_shard_routes()
-step("Run aot_compile on one fixture driver and the direct MIR-then-object calls on another")
+step("Run the chain on one fixture driver, aot_compile on a second, the direct calls on a third")
 var awaited = refused_aot_driver()
-val awaited_result = awaited.aot_compile()
+val awaited_result = await_now(awaited.stage_mir_object_chain_async_v1())
+var composed = refused_aot_driver()
+val composed_result = composed.aot_compile()
 val direct_result = direct_mir_then_object(refused_aot_driver())
 step("Observe the same result kind and diagnostics")
 expect(result_kind(awaited_result)).to_equal("borrow")
 expect(awaited_result.get_errors().join("\n")).to_contain(OWNERSHIP_POLICY_CODE)
 expect(result_text(awaited_result)).to_equal(result_text(direct_result))
+expect(result_text(awaited_result)).to_equal(result_text(composed_result))
 ```
 
 </details>
@@ -197,65 +202,12 @@ expect(result_text(await_now(chain))).to_equal(result_text(object_result))
 
 </details>
 
-#### when the MIR-shard worker route is selected without a ledger
-
-#### fails with the worker diagnostic and never reaches the stage chain
-
-- Select the shard worker route but leave its queue unset
-   - Expected: result_kind(result) equals `codegen`
-
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 8 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-step("Select the shard worker route but leave its queue unset")
-clear_shard_routes()
-env_set(SHARD_WORKER_ENV, "0/1")
-var driver = refused_aot_driver()
-val result = driver.aot_compile()
-clear_shard_routes()
-expect(result_kind(result)).to_equal("codegen")
-expect(result.get_errors().join("\n")).to_contain("MIR shard worker has no ledger")
-```
-
-</details>
-
-#### when the MIR-shard link route is selected with a ledger that does not exist
-
-#### fails with a codegen error from the link route
-
-- Select the shard link route with a missing ledger path
-   - Expected: result_kind(result) equals `codegen`
-
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 7 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-step("Select the shard link route with a missing ledger path")
-clear_shard_routes()
-env_set(SHARD_LINK_ENV, FIXTURE_DIR + "/no_such_ledger")
-var driver = refused_aot_driver()
-val result = driver.aot_compile()
-clear_shard_routes()
-expect(result_kind(result)).to_equal("codegen")
-```
-
-</details>
-
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 6 |
-| Active scenarios | 6 |
+| Total scenarios | 4 |
+| Active scenarios | 4 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -266,15 +218,15 @@ expect(result_kind(result)).to_equal("codegen")
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `2bcd9ce916e3ae0b85dc2e4817d31624c6086ff420b95289e16819722b3c2c1b`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `31b54baf05b424f1dd2987b5717955907f9e517d7df7f5de715ba605649aaa4d`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `2bcd9ce916e3ae0b85dc2e4817d31624c6086ff420b95289e16819722b3c2c1b`.
+Source SHA-256: `31b54baf05b424f1dd2987b5717955907f9e517d7df7f5de715ba605649aaa4d`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `2bcd9ce916e3ae0b85dc2e4817d31624c6086ff420b95289e16819722b3c2c1b`  
+Source SHA-256: `31b54baf05b424f1dd2987b5717955907f9e517d7df7f5de715ba605649aaa4d`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **88/100**; effective score: **88/100**; blockers: **0**.
 
@@ -292,13 +244,13 @@ findings: 7 blockers: 0
 01_unit/compiler/driver/driver_stage_async_v1_spec.spl:1:1: warning SSDOC-TRC-001 [traceability] (-20): no implemented requirement identity
   why: Stable requirement identity connects intent, implementation, and evidence.
   improve: Bind scenarios to stable selected REQ identities.
-01_unit/compiler/driver/driver_stage_async_v1_spec.spl:127:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'the Future carries an admitted verdict and the check stage continues' has no retained capture or evidence
+01_unit/compiler/driver/driver_stage_async_v1_spec.spl:128:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'the Future carries an admitted verdict and the check stage continues' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/compiler/driver/driver_stage_async_v1_spec.spl:142:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'rejects it: the Future carries a rejected verdict and the check stage stops' has no retained capture or evidence
+01_unit/compiler/driver/driver_stage_async_v1_spec.spl:143:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'rejects it: the Future carries a rejected verdict and the check stage stops' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/compiler/driver/driver_stage_async_v1_spec.spl:158:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'aot_compile awaits the chain and returns what the direct stage calls return' has no retained capture or evidence
+01_unit/compiler/driver/driver_stage_async_v1_spec.spl:159:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'the chain returns what aot_compile and the direct stage calls return' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
 doc/06_spec/01_unit/compiler/driver/driver_stage_async_v1_spec.md:1:1: advice SSDOC-MNT-005 [maintainability] (-10): generated manual lacks verification or troubleshooting guidance
