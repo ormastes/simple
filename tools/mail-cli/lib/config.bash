@@ -12,10 +12,21 @@ mail_expand_path() {
   esac
 }
 
+# dirname without an exec: each external process costs 1-2 s on Windows/MSYS.
+_mail_dirname() { # _mail_dirname <outvar> <path>
+  local p="$2"
+  while [ "${#p}" -gt 1 ] && [ "${p%/}" != "$p" ]; do p="${p%/}"; done
+  case "$p" in
+    */*) p="${p%/*}"; while [ "${#p}" -gt 1 ] && [ "${p%/}" != "$p" ]; do p="${p%/}"; done; [ -n "$p" ] || p=/ ;;
+    *) p=. ;;
+  esac
+  printf -v "$1" "%s" "$p"
+}
+
 _mail_default_config='{home}/.config/devhub'
 MAIL_CONFIG_DIR=$(mail_expand_path "${MAIL_CONFIG_DIR:-$_mail_default_config}")
 MAIL_CONFIG_FILE=$(mail_expand_path "${MAIL_CONFIG_FILE:-${MAIL_CONFIG_DIR}/email.sdn}")
-MAIL_CONFIG_DIR=$(dirname -- "$MAIL_CONFIG_FILE")
+_mail_dirname MAIL_CONFIG_DIR "$MAIL_CONFIG_FILE"
 MAIL_LEGACY_CONFIG_FILE="${MAIL_LEGACY_CONFIG_FILE:-${MAIL_CONFIG_DIR}/email.json}"
 if [ ! -f "$MAIL_LEGACY_CONFIG_FILE" ]; then
   MAIL_LEGACY_CONFIG_FILE=$(mail_expand_path '{home}/.config/mail-cli/config.json')
@@ -138,7 +149,11 @@ _mail_curl_host_from_args() {
   local a
   for a in "$@"; do
     if [ "$prev" = "--url" ]; then
-      printf '%s' "$a" | sed -E 's#^[A-Za-z][A-Za-z0-9+.-]*://##; s#[/;].*##; s#^[^@]*@##; s#:[0-9]+$##'
+      local h="$a"
+      [[ "$h" =~ ^[A-Za-z][A-Za-z0-9+.-]*:// ]] && h="${h#*://}"
+      h="${h%%[/;]*}"; h="${h#*@}"
+      [[ "$h" =~ :[0-9]+$ ]] && h="${h%:*}"
+      printf '%s' "$h"
       return 0
     fi
     prev="$a"
@@ -542,43 +557,96 @@ mail_config_delete_account() {
   fi
 }
 
-# Resolve account — uses --account flag or default
-mail_resolve_account() {
-  local name="${MAIL_ACCOUNT:-}"
-  if [ -z "$name" ]; then
-    name=$(mail_config_get_default) || return $?
-  fi
+# JSON-config fast path for mail_resolve_account: ONE jq process resolves the
+# account name, existence, every account field and the password sources.
+# Each external process costs 1-10 s on Windows/MSYS, so the old per-field jq
+# calls (default, account, provider, fields, password_cmd, password) dominated
+# a client call. Values are read in this shell, not through $(...) per field.
+# Newlines inside password fields travel as \x1e so `read` keeps one line.
+_mail_load_account_json() {
+  local want="$1" found="" _end=""
+  [ -z "$want" ] || _mail_config_valid_name "$want" || return 2
+  IFS=$'\x1f' read -r found name provider MAIL_ACCT_EMAIL MAIL_ACCT_USERNAME MAIL_ACCT_DISPLAY \
+    MAIL_ACCT_IMAP_SERVER MAIL_ACCT_IMAP_PORT MAIL_ACCT_SMTP_SERVER MAIL_ACCT_SMTP_PORT \
+    MAIL_ACCT_TLS MAIL_ACCT_PROTOCOL MAIL_ACCT_POP3_SERVER MAIL_ACCT_POP3_PORT \
+    pw_cmd pw_stored _end < <(
+    jq -r --arg n "$want" '
+      (if $n == "" then (.default_account // "") else $n end) as $a
+      | (.accounts[$a] // null) as $c
+      | ($c // {}) as $d
+      | [($c != null | tostring), $a, ($d.provider // ""),
+         ($d.email // "null"), ($d.username // $d.email // "null"), ($d.display_name // $d.email // "null"),
+         ($d.imap_server // ""), ($d.imap_port // ""), ($d.smtp_server // ""), ($d.smtp_port // ""),
+         ($d.tls // "implicit"), ($d.protocol // "imap"), ($d.pop3_server // ""), ($d.pop3_port // ""),
+         ($d.password_cmd // ""), ($d.password // ""), "."]
+      | map(tostring | gsub("\n"; "\u001e")) | join("\u001f")' < "$MAIL_CONFIG_FILE" 2>/dev/null) || return 1
+  pw_cmd=${pw_cmd//$'\x1e'/$'\n'}
+  pw_stored=${pw_stored//$'\x1e'/$'\n'}
   if [ -z "$name" ]; then
     echo "${C_RED}error:${C_RESET} no account specified and no default set. Use --account NAME or run 'mail auth login'." >&2
     return 2
   fi
-
-  local acc
-  acc=$(mail_config_get_account "$name") || return $?
-  if [ -z "$acc" ]; then
+  _mail_config_valid_name "$name" || return 2
+  if [ "$found" != true ]; then
     echo "${C_RED}error:${C_RESET} account '${name}' not found" >&2
     return 2
   fi
+}
 
-  # Export account fields for use by other modules
-  local provider
-  provider=$(printf '%s' "$acc" | jq -r '.provider // empty')
-  if [ "$provider" = outlook ] && ! _mail_config_json; then
-    echo "${C_RED}error:${C_RESET} account '${name}' uses Outlook Graph; use 'devhub email' for this account" >&2
-    return 2
+# Protocol of the selected (or default) account. JSON config: one jq process
+# instead of default + account + protocol (three launches).
+mail_config_get_protocol() {
+  local want="$1" protocol
+  if _mail_config_json; then
+    protocol=$(jq -r --arg n "$want" '(if $n == "" then (.default_account // "") else $n end) as $a | .accounts[$a].protocol // "imap"' < "$MAIL_CONFIG_FILE" 2>/dev/null) || return $?
+    printf '%s\n' "${protocol%$'\r'}"
+    return 0
   fi
-  [ "$provider" = outlook_imap ] && provider=outlook
-  MAIL_ACCT_NAME="$name"
-  # One jq process for every account field (process spawns dominate on hosts
-  # where fork is slow). Unit separator keeps empty fields positional.
-  IFS=$'\x1f' read -r MAIL_ACCT_EMAIL MAIL_ACCT_USERNAME MAIL_ACCT_DISPLAY \
-    MAIL_ACCT_IMAP_SERVER MAIL_ACCT_IMAP_PORT MAIL_ACCT_SMTP_SERVER MAIL_ACCT_SMTP_PORT \
-    MAIL_ACCT_TLS MAIL_ACCT_PROTOCOL MAIL_ACCT_POP3_SERVER MAIL_ACCT_POP3_PORT < <(
-    printf '%s' "$acc" | jq -r '[(.email // "null"), (.username // .email // "null"), (.display_name // .email // "null"),
-      (.imap_server // ""), (.imap_port // ""), (.smtp_server // ""), (.smtp_port // ""),
-      (.tls // "implicit"), (.protocol // "imap"), (.pop3_server // ""), (.pop3_port // "")
-      | tostring] | join("\u001f")')
-  MAIL_ACCT_POP3_PORT=${MAIL_ACCT_POP3_PORT%$'\r'}  # jq on Windows ends lines with CRLF
+  [ -n "$want" ] || want=$(mail_config_get_default) || return $?
+  mail_config_get_account "$want" | jq -r '.protocol // "imap"'
+}
+
+# Resolve account — uses --account flag or default
+mail_resolve_account() {
+  local name="${MAIL_ACCOUNT:-}" provider="" pw_cmd="" pw_stored="" acc=""
+  if _mail_config_json; then
+    _mail_load_account_json "$name" || return $?
+    [ "$provider" = outlook_imap ] && provider=outlook
+    MAIL_ACCT_NAME="$name"
+  else
+    if [ -z "$name" ]; then
+      name=$(mail_config_get_default) || return $?
+    fi
+    if [ -z "$name" ]; then
+      echo "${C_RED}error:${C_RESET} no account specified and no default set. Use --account NAME or run 'mail auth login'." >&2
+      return 2
+    fi
+
+    acc=$(mail_config_get_account "$name") || return $?
+    if [ -z "$acc" ]; then
+      echo "${C_RED}error:${C_RESET} account '${name}' not found" >&2
+      return 2
+    fi
+
+    # Export account fields for use by other modules
+    provider=$(printf '%s' "$acc" | jq -r '.provider // empty')
+    if [ "$provider" = outlook ]; then
+      echo "${C_RED}error:${C_RESET} account '${name}' uses Outlook Graph; use 'devhub email' for this account" >&2
+      return 2
+    fi
+    [ "$provider" = outlook_imap ] && provider=outlook
+    MAIL_ACCT_NAME="$name"
+    # One jq process for every account field (process spawns dominate on hosts
+    # where fork is slow). Unit separator keeps empty fields positional.
+    IFS=$'\x1f' read -r MAIL_ACCT_EMAIL MAIL_ACCT_USERNAME MAIL_ACCT_DISPLAY \
+      MAIL_ACCT_IMAP_SERVER MAIL_ACCT_IMAP_PORT MAIL_ACCT_SMTP_SERVER MAIL_ACCT_SMTP_PORT \
+      MAIL_ACCT_TLS MAIL_ACCT_PROTOCOL MAIL_ACCT_POP3_SERVER MAIL_ACCT_POP3_PORT < <(
+      printf '%s' "$acc" | jq -r '[(.email // "null"), (.username // .email // "null"), (.display_name // .email // "null"),
+        (.imap_server // ""), (.imap_port // ""), (.smtp_server // ""), (.smtp_port // ""),
+        (.tls // "implicit"), (.protocol // "imap"), (.pop3_server // ""), (.pop3_port // "")
+        | tostring] | join("\u001f")')
+    MAIL_ACCT_POP3_PORT=${MAIL_ACCT_POP3_PORT%$'\r'}  # jq on Windows ends lines with CRLF
+  fi
   [ -n "$MAIL_ACCT_IMAP_SERVER" ] || MAIL_ACCT_IMAP_SERVER=$(mail_preset "$provider" imap)
   [ -n "$MAIL_ACCT_IMAP_PORT" ] || MAIL_ACCT_IMAP_PORT=$(mail_preset "$provider" imap_port)
   [ -n "$MAIL_ACCT_SMTP_SERVER" ] || MAIL_ACCT_SMTP_SERVER=$(mail_preset "$provider" smtp)
@@ -591,7 +659,8 @@ mail_resolve_account() {
   # stored plaintext password. This keeps the secret out of email.sdn —
   # e.g. a password manager CLI or `pass show mail/gmail`.
   if [ "${MAIL_SKIP_PASSWORD_RESOLVE:-0}" = 1 ]; then return 0; fi
-  _mail_resolve_password "$acc"
+  _mail_resolve_password "$acc" "$pw_cmd" "$pw_stored"
 }
 
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/credentials.shs"
+_mail_cfg_src="${BASH_SOURCE[0]}"
+. "${_mail_cfg_src%/*}/credentials.shs"
