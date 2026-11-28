@@ -1,0 +1,82 @@
+# @tag:compiler
+# @tag:interpreter
+"""
+# Call arguments are evaluated exactly once
+
+A call `f(a, b)` evaluates each argument expression once, left to right, and
+hands those values to `f`. That is what makes it safe to pass a side-effecting
+expression straight through, as cache decoders do with a byte reader:
+
+    val coverage = semantic_coverage_from_tag_v1(reader.read_u8())
+
+## The defect this pins
+
+An imported function is registered more than once in the seed interpreter's
+overload table, so a bare call to it first runs an overload probe that
+evaluates the arguments to score each candidate. `read_u8` returns a `u8`
+value through its `i64` return type, and a `u8` value does not score against an
+`i64` parameter, so the probe selected nothing and the call fell through to the
+plain function lookup -- which evaluated the argument expressions a second
+time. The reader advanced two bytes, the decoder saw the byte AFTER the tag,
+and `reverse_reference_shard_decode_v1` rejected a freshly encoded shard with
+`unknown_rr_coverage`.
+
+Each example below reads bytes `[1, 2, 3]` through a cursor that counts its
+calls. The oracle is the cursor itself: after one call site that mentions
+`read_u8()` once, `calls` is 1 and `offset` is 1, and the callee saw byte 1.
+
+Bug: doc/08_tracking/bug/seed_call_arg_double_eval_after_overload_probe_2026-11-28.md
+"""
+use std.spec.step
+use std.spec.*
+use test.fixtures.compiler.call_arg_single_evaluation_lib.{ByteCursor,
+    identity_tag, coverage_from_tag, tag_sum}
+
+fn fresh_cursor() -> ByteCursor:
+    ByteCursor(data: [1, 2, 3], offset: 0, calls: 0)
+
+describe "a side-effecting method call used directly as an argument":
+    it "runs once when passed to an imported fn":
+        step("Pass cursor.read_u8() straight to an imported fn taking i64")
+        val cursor = fresh_cursor()
+        val tag = identity_tag(cursor.read_u8())
+        expect(tag).to_equal(1)
+        expect(cursor.calls).to_equal(1)
+        expect(cursor.offset).to_equal(1)
+
+    it "runs once when the imported fn returns an Option of an enum":
+        step("Decode a coverage tag the way the RR shard decoder does")
+        val cursor = fresh_cursor()
+        val coverage = coverage_from_tag(cursor.read_u8())
+        expect(coverage.is_some()).to_equal(true)
+        expect(cursor.offset).to_equal(1)
+        val next = coverage_from_tag(cursor.read_u8())
+        expect(next.is_some()).to_equal(true)
+        expect(cursor.offset).to_equal(2)
+
+    it "runs once inside a match arm":
+        step("Make the call the value of a match arm")
+        val cursor = fresh_cursor()
+        val tag = match cursor.offset:
+            case 0: identity_tag(cursor.read_u8())
+            case _: -1
+        expect(tag).to_equal(1)
+        expect(cursor.calls).to_equal(1)
+
+    it "evaluates several such arguments once each, left to right":
+        step("Two reads in one argument list see bytes 1 then 2")
+        val cursor = fresh_cursor()
+        val sum = tag_sum(cursor.read_u8(), cursor.read_u8())
+        expect(sum).to_equal(12)
+        expect(cursor.calls).to_equal(2)
+        expect(cursor.offset).to_equal(2)
+
+    it "matches binding the value first":
+        step("The inline call and the val-bound call agree")
+        val inline_cursor = fresh_cursor()
+        val inline_tag = identity_tag(inline_cursor.read_u8())
+        val bound_cursor = fresh_cursor()
+        val byte = bound_cursor.read_u8()
+        val bound_tag = identity_tag(byte)
+        expect(inline_tag).to_equal(bound_tag)
+        expect(inline_cursor.offset).to_equal(bound_cursor.offset)
