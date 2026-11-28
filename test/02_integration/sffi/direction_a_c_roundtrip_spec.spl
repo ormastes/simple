@@ -30,7 +30,7 @@ use std.spec
 use compiler.driver.driver_public_api.{generate_headers}
 use compiler.driver.driver_public_shared.{aot_shared_library}
 
-use std.platform.{temp_dir}
+use std.platform.{temp_dir, is_windows, lib_ext}
 use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv}
 
 val NL = "\n"
@@ -54,6 +54,24 @@ fn shell_run(cmd: text) -> (text, text, i64):
     val (sh, args) = resolve_shell_argv(cmd)
     rt_process_run(sh, args)
 
+fn pic_flag() -> text:
+    if is_windows():
+        "-fvisibility=default"
+    else:
+        "-fPIC"
+
+fn rpath_flag() -> text:
+    if is_windows():
+        "-L" + TEST_DIR
+    else:
+        "-Wl,-rpath," + TEST_DIR
+
+fn lib_path_env() -> text:
+    if is_windows():
+        "PATH=" + TEST_DIR + ":$PATH "
+    else:
+        "LD_LIBRARY_PATH=" + TEST_DIR + " "
+
 fn assert_ok(condition: bool, message: text):
     if not condition:
         expect(message).to_equal("")
@@ -74,12 +92,12 @@ describe "Direction A: Simple -> C round-trip":
             step("compiles a Simple library to shared object")
             setup_test_dir()
             val source_path = FIXTURE_DIR + "/calculator.spl"
-            val output_path = TEST_DIR + "/libcalculator.so"
+            val output_path = TEST_DIR + "/libcalculator" + lib_ext()
 
             val result = aot_shared_library(source_path, output_path)
             assert_ok(result.is_success(), "shared library build failed")
             assert_ok(rt_file_exists(output_path), "shared library output missing")
-            expect(output_path).to_end_with(".so")
+            expect(output_path).to_end_with(lib_ext())
 
         it "generates C header for exported types":
             # @req REQ-SSPEC-INTEGRATION
@@ -122,7 +140,7 @@ describe "Direction A: Simple -> C round-trip":
                 c_source,
                 "-L" + TEST_DIR,
                 "-lcalculator",
-                "-Wl,-rpath," + TEST_DIR
+                rpath_flag()
             ])
 
             if code != 0:
@@ -141,7 +159,7 @@ describe "Direction A: Simple -> C round-trip":
             if not rt_file_exists(output_bin):
                 return "skip: test binary not built"
 
-            val env_cmd = "LD_LIBRARY_PATH=" + TEST_DIR + " " + output_bin
+            val env_cmd = lib_path_env() + "" + output_bin
             val (out, err, code) = shell_run(env_cmd)
 
             if code != 0:
