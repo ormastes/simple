@@ -1,6 +1,42 @@
+"""# Persistent .sprof loader contract
+
+## Purpose and audience
+Executable contract of the persistent `.sprof` profile loader for the optimizer
+maintainers who own `src/app/optimize/sprof_loader.spl`. It pins how persisted
+function, block and edge counters are validated against the module and
+workload identity, serialized, merged and reloaded, and how native counter
+section metadata becomes persistent records. This is the persisted-feedback
+requirement REQ-PSC-004: loading must reject incompatible schema or module
+data and ignore stale workloads.
+
+## Operator workflow
+Run `bin/simple test test/03_system/app/optimize/feature/sprof_loader_spec.spl`.
+The scenarios call the loader functions directly on literal profile text. Two
+scenarios write a reloadable profile under `/tmp` and read it back, so they need
+a writable temporary directory.
+
+## Compatibility and limitations
+The spec covers schema `sprof-v1` only. A different schema is reported as
+incompatible, never silently upgraded. Counters saturate at the signed 64-bit
+maximum and negative counters are diagnostic-only. Hot paths must never open
+files, shell out or scan the repository, so only an already loaded summary may
+be used there.
+
+## Verification guidance and troubleshooting
+A failure in the validation group means a corrupt, stale or mismatched profile
+was admitted or a compatible one was refused. A failure in the persistence
+group means serialization no longer round-trips or native counter metadata was
+mapped to the wrong record kind or slot. A failure in the merge or diagnostics
+groups means counter arithmetic, saturation or the bounded diagnostics list
+changed. Each scenario name states the contract that broke.
+"""
+
+# Lifecycle: doc/01_research/local/profile_switchable_container_algorithms_2026-10-03.md ;
+# doc/03_plan/sys_test/profile_switchable_container_algorithms.md ;
+# doc/04_architecture/compiler/profile_switchable_container_algorithms.md ;
+# doc/05_design/compiler/profile_switchable_container_algorithms.md
+# @manual_section: sprof-loader
 # @cover src/app/optimize/sprof_loader.spl 0%
-# codex-system-test
-# Contract tests for persistent .sprof loader planning.
 
 use std.spec.{describe, it, expect}
 use app.optimize.sprof_loader.{
@@ -30,6 +66,7 @@ use app.optimize.sprof_loader.{
 describe "Persistent .sprof Loader Contract":
     describe "profile validation":
         it "should load exact compatible profile records":
+            # REQ-PSC-004: exact module and workload identity is loaded
             expect(sprof_profile_record_status("exact", true, true)).to_equal("loaded")
 
         it "should reject corrupt profile records":
@@ -48,8 +85,8 @@ describe "Persistent .sprof Loader Contract":
                 "boot"
             )
             expect(profile.status).to_equal("loaded")
-            expect(profile.function_count).to_equal(2)
-            expect(profile.merged_count).to_equal(12)
+            expect(profile.function_count).to_equal(2)  # oracle: the profile text holds two function records, main and draw
+            expect(profile.merged_count).to_equal(12)  # oracle: the two function counts 7 + 5 in the profile text
 
         it "should load function, block, and edge records separately":
             val profile = sprof_load_profile_text(
@@ -59,13 +96,13 @@ describe "Persistent .sprof Loader Contract":
             )
             expect(profile.status).to_equal("loaded")
             expect(profile.schema_version).to_equal("sprof-v1")
-            expect(profile.function_count).to_equal(1)
-            expect(profile.block_count).to_equal(1)
-            expect(profile.edge_count).to_equal(1)
-            expect(profile.function_merged_count).to_equal(7)
-            expect(profile.block_merged_count).to_equal(3)
-            expect(profile.edge_merged_count).to_equal(2)
-            expect(profile.merged_count).to_equal(12)
+            expect(profile.function_count).to_equal(1)  # oracle: the profile text holds exactly one record of this kind
+            expect(profile.block_count).to_equal(1)  # oracle: the profile text holds exactly one record of this kind
+            expect(profile.edge_count).to_equal(1)  # oracle: the profile text holds exactly one record of this kind
+            expect(profile.function_merged_count).to_equal(7)  # oracle: the function counter in the profile text is 7
+            expect(profile.block_merged_count).to_equal(3)  # oracle: the block counter in the profile text is 3
+            expect(profile.edge_merged_count).to_equal(2)  # oracle: the edge counter in the profile text is 2
+            expect(profile.merged_count).to_equal(12)  # oracle: 7 + 3 + 2 of the function, block and edge counters
 
         it "should ignore persisted profile text for mismatched workload":
             val profile = sprof_load_profile_text(
@@ -83,7 +120,7 @@ describe "Persistent .sprof Loader Contract":
                 "boot"
             )
             expect(profile.status).to_equal("incompatible")
-            expect(profile.diagnostic_count).to_equal(2)
+            expect(profile.diagnostic_count).to_equal(2)  # oracle: the input has two faults, schema and module mismatch
             expect(profile.diagnostics).to_contain("schema_mismatch:sprof-v9")
             expect(profile.diagnostics).to_contain("module_mismatch:mod-b")
 
@@ -111,9 +148,9 @@ describe "Persistent .sprof Loader Contract":
             val profile = sprof_load_profile_text(body, "mod-a", "boot")
             expect(body).to_contain("header;schema=sprof-v1;module=mod-a;workload=boot")
             expect(profile.status).to_equal("loaded")
-            expect(profile.function_merged_count).to_equal(7)
-            expect(profile.block_merged_count).to_equal(3)
-            expect(profile.edge_merged_count).to_equal(2)
+            expect(profile.function_merged_count).to_equal(7)  # oracle: the function counter in the profile text is 7
+            expect(profile.block_merged_count).to_equal(3)  # oracle: the block counter in the profile text is 3
+            expect(profile.edge_merged_count).to_equal(2)  # oracle: the edge counter in the profile text is 2
 
         it "should reject unsafe profile writer tokens and invalid records":
             val diagnostics = sprof_profile_write_diagnostics(
@@ -137,11 +174,11 @@ describe "Persistent .sprof Loader Contract":
             )
             val profile = sprof_load_profile_file(path, "mod-a", "boot")
             expect(write.wrote).to_equal(true)
-            expect(write.record_count).to_equal(2)
-            expect(write.diagnostic_count).to_equal(0)
+            expect(write.record_count).to_equal(2)  # oracle: two counter records were supplied
+            expect(write.diagnostic_count).to_equal(0)  # oracle: valid input raises no diagnostic
             expect(profile.status).to_equal("loaded")
-            expect(profile.function_merged_count).to_equal(11)
-            expect(profile.edge_merged_count).to_equal(5)
+            expect(profile.function_merged_count).to_equal(11)  # oracle: the function counter written to the file is 11
+            expect(profile.edge_merged_count).to_equal(5)  # oracle: the edge counter written to the file is 5
 
         it "should convert native counter metadata lines into persistent profile records":
             val function_record = sprof_counter_record_from_native_counter_line(
@@ -154,7 +191,7 @@ describe "Persistent .sprof Loader Contract":
                 "counter|section=simple_profile_counter_section__simple_profile_counters|slot=2|kind=edge|key=main:entry->main:exit|initial=3|symbol=__simple_profile_counter_2_edge"
             )
             expect(function_record.record_kind).to_equal("function")
-            expect(function_record.count).to_equal(9)
+            expect(function_record.count).to_equal(9)  # oracle: initial=9 in the native counter line
             expect(block_record.record_kind).to_equal("block")
             expect(block_record.secondary_key).to_equal("main")
             expect(edge_record.record_kind).to_equal("edge")
@@ -171,13 +208,13 @@ describe "Persistent .sprof Loader Contract":
             val imported = sprof_records_from_native_counter_values(metadata, [17, 5])
 
             expect(direct.record_kind).to_equal("function")
-            expect(direct.count).to_equal(17)
-            expect(imported.record_count).to_equal(2)
-            expect(imported.diagnostic_count).to_equal(0)
+            expect(direct.count).to_equal(17)  # oracle: the supplied final counter value is 17
+            expect(imported.record_count).to_equal(2)  # oracle: two counter records were supplied
+            expect(imported.diagnostic_count).to_equal(0)  # oracle: valid input raises no diagnostic
             expect(imported.records[0].key).to_equal("c:main:entry")
-            expect(imported.records[0].count).to_equal(17)
+            expect(imported.records[0].count).to_equal(17)  # oracle: the supplied final counter value is 17
             expect(imported.records[1].record_kind).to_equal("block")
-            expect(imported.records[1].count).to_equal(5)
+            expect(imported.records[1].count).to_equal(5)  # oracle: the supplied final counter value is 5
 
         it "should diagnose native count snapshots that do not match metadata slots":
             val metadata = [
@@ -186,7 +223,7 @@ describe "Persistent .sprof Loader Contract":
             ]
             val imported = sprof_records_from_native_counter_values(metadata, [9, 99])
 
-            expect(imported.record_count).to_equal(1)
+            expect(imported.record_count).to_equal(1)  # oracle: the profile text holds exactly one record of this kind
             expect(imported.diagnostics).to_contain("missing_count:2")
             expect(imported.diagnostics).to_contain("count_without_metadata:1")
 
@@ -200,12 +237,12 @@ describe "Persistent .sprof Loader Contract":
             val loaded = sprof_load_profile_file(path, "native-mod", "run-a")
 
             expect(write.wrote).to_equal(true)
-            expect(write.record_count).to_equal(2)
-            expect(write.diagnostic_count).to_equal(0)
+            expect(write.record_count).to_equal(2)  # oracle: two counter records were supplied
+            expect(write.diagnostic_count).to_equal(0)  # oracle: valid input raises no diagnostic
             expect(loaded.status).to_equal("loaded")
-            expect(loaded.record_count).to_equal(2)
-            expect(loaded.function_merged_count).to_equal(13)
-            expect(loaded.edge_merged_count).to_equal(4)
+            expect(loaded.record_count).to_equal(2)  # oracle: two counter records were supplied
+            expect(loaded.function_merged_count).to_equal(13)  # oracle: the native function counter snapshot value is 13
+            expect(loaded.edge_merged_count).to_equal(4)  # oracle: the native edge counter snapshot value is 4
 
         it "should build reloadable sprof text from native counter section lines":
             val records = sprof_counter_records_from_native_section_lines([
@@ -215,10 +252,10 @@ describe "Persistent .sprof Loader Contract":
             ])
             val body = sprof_serialize_profile("native-mod", "smoke", records)
             val profile = sprof_load_profile_text(body, "native-mod", "smoke")
-            expect(records.len()).to_equal(2)
+            expect(records.len()).to_equal(2)  # oracle: the section holds two counter lines
             expect(profile.status).to_equal("loaded")
-            expect(profile.function_merged_count).to_equal(9)
-            expect(profile.block_merged_count).to_equal(4)
+            expect(profile.function_merged_count).to_equal(9)  # oracle: the native function counter initial value is 9
+            expect(profile.block_merged_count).to_equal(4)  # oracle: the native block counter initial value is 4
 
     describe "hot path policy":
         it "should forbid profile file operations in hot paths":
@@ -235,27 +272,27 @@ describe "Persistent .sprof Loader Contract":
 
     describe "profile merge":
         it "should merge valid counters with saturating-safe contract":
-            expect(sprof_merge_count(10, 7)).to_equal(17)
+            expect(sprof_merge_count(10, 7)).to_equal(17)  # oracle: valid counters add, 10 + 7
 
         it "should treat invalid negative counters as diagnostic-only":
-            expect(sprof_merge_count(-1, 7)).to_equal(0)
+            expect(sprof_merge_count(-1, 7)).to_equal(0)  # oracle: a negative counter is diagnostic-only and contributes nothing
 
         it "should report merge diagnostic and saturation state":
             val invalid = sprof_merge_summary(-1, 7)
-            expect(invalid.merged_count).to_equal(0)
-            expect(invalid.diagnostic_count).to_equal(1)
-            expect(invalid.function_count).to_equal(0)
-            expect(invalid.block_count).to_equal(0)
-            expect(invalid.edge_count).to_equal(0)
+            expect(invalid.merged_count).to_equal(0)  # oracle: nothing valid was merged
+            expect(invalid.diagnostic_count).to_equal(1)  # oracle: the negative counter raises one diagnostic
+            expect(invalid.function_count).to_equal(0)  # oracle: a rejected merge reports no function, block or edge records
+            expect(invalid.block_count).to_equal(0)  # oracle: a rejected merge reports no function, block or edge records
+            expect(invalid.edge_count).to_equal(0)  # oracle: a rejected merge reports no function, block or edge records
 
             val saturated = sprof_merge_summary(9223372036854775806, 7)
-            expect(saturated.merged_count).to_equal(9223372036854775807)
+            expect(saturated.merged_count).to_equal(9223372036854775807)  # oracle: 9223372036854775807 is the signed 64-bit maximum the sum saturates at
             expect(saturated.saturated).to_equal(true)
 
     describe "diagnostics":
         it "should bound diagnostics and report truncation":
             val diagnostics = sprof_bounded_diagnostics(["bad_header", "bad_record", "bad_edge"], 2)
-            expect(diagnostics.len()).to_equal(3)
+            expect(diagnostics.len()).to_equal(3)  # oracle: two bounded diagnostics plus the truncation marker
             expect(diagnostics).to_contain("bad_header")
             expect(diagnostics).to_contain("bad_record")
             expect(diagnostics).to_contain("diagnostics_truncated:1")
