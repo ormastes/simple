@@ -1,12 +1,37 @@
-describe "Collection Patterns Lint":
-    it "skipped":
-        val pending_reason = "pre-existing test failures - functions/imports not available"
-        expect(pending_reason.len()).to_be_greater_than(0)
+"""
+## Purpose and audience
+Executable specification of the collection-efficiency lint
+(`src/compiler/35.semantics/lint/collection_patterns.spl`, codes COLL001-COLL008
+and COLL019) for compiler-tooling maintainers. Scope: which source shapes each
+code reports, which look-alike shapes it must stay silent on, and that a
+statement nested below the loop header in an if / elif / else branch is still
+treated as loop work. Out of scope: how the CLI maps a finding to a line and a
+level (that is `entry_and_fixes.spl`), and the typed collection planner that
+will replace this AST fallback.
+## Operator workflow
+Run: `<seed> test test/01_unit/compiler/semantics/collection_patterns_lint_spec.spl`.
+Each scenario parses a short fixture with the real parser, runs
+`check_collection_patterns` over the module declarations, and asserts the
+number of findings for one code. Exact counts are used, not presence, so a
+statement reported twice is a failure.
+## Compatibility and limitations
+The lint runs on the parsed arena AST before type inference. Receiver type,
+effects and aliasing are unresolved; the CLI attaches that uncertainty to
+every COLL finding and caps it at warning level. Text evidence for COLL006 is
+syntactic only (a `: text` annotation or a text-valued initializer).
+## Verification guidance and troubleshooting
+A failure names one contract: the loop walker missed a statement (count 0 on a
+positive fixture), reported it twice (count 2), or a look-alike shape fired
+(count above 0 on a negative fixture).
+"""
+# Lifecycle: research doc/01_research/local/simple_compiler_linter_performance_memory_bug_detection.md ;
+# requirements doc/02_requirements/feature/simple_compiler_performance_memory_efficiency.md ;
+# plan doc/03_plan/compiler/performance_analysis_and_collection_refactoring_2026-11-18.md ;
+# architecture doc/04_architecture/compiler/00_compiler_architecture.md ;
+# design doc/05_design/compiler/lint_suppression_profile.md
+# @manual_section: collection-patterns-lint
 
-# Collection Patterns Lint Specification
-#
-# Tests for COLL001-COLL005 collection efficiency anti-pattern detection.
-
+use std.spec.*
 use compiler.core.ast.{ast_reset, module_get_decls}
 use compiler.core.parser.{parse_module}
 use compiler.semantics.lint.collection_patterns.{check_collection_patterns, CollectionLintWarning}
@@ -14,71 +39,124 @@ use compiler.semantics.lint.collection_patterns.{check_collection_patterns, Coll
 fn analyze(code: text) -> [CollectionLintWarning]:
     ast_reset()
     parse_module(code, "test.spl")
-    val decls = module_get_decls()
-    check_collection_patterns(decls)
+    check_collection_patterns(module_get_decls())
 
-fn has_code(warnings: [CollectionLintWarning], code: text) -> bool:
+fn count_code(warnings: [CollectionLintWarning], code: text) -> i64:
+    var n = 0
     for w in warnings:
         if w.code == code:
-            return true
-    false
+            n = n + 1
+    n
 
-describe "COLL001 - Array concat in loop":
-    it "warns on arr = arr + [x] in while loop":
-        val code = "fn process():\n    var items = []\n    var i = 0\n    while i < 10:\n        items = items + [i]\n        i = i + 1\n"
-        val warnings = analyze(code)
-        expect(has_code(warnings, "COLL001")).to_equal(true)
+describe "Collection patterns lint":
 
-    it "warns on arr = arr + [x] in for loop":
-        val code = "fn build():\n    var result = []\n    for x in 0..10:\n        result = result + [x]\n"
-        val warnings = analyze(code)
-        expect(has_code(warnings, "COLL001")).to_equal(true)
+    context "COLL001 array concat in a loop":
+        it "reports arr = arr + [x] in a while loop":
+            # @req REQ-008
+            step("Parse a while loop that rebuilds the array on every step")
+            val code = "fn process():\n    var items = []\n    var i = 0\n    while i < 10:\n        items = items + [i]\n        i = i + 1\n"
+            expect(count_code(analyze(code), "COLL001")).to_equal(1)  # oracle: one concat statement in the loop
 
-    it "does not warn outside loop":
-        val code = "fn once():\n    var items = []\n    items = items + [1]\n"
-        val warnings = analyze(code)
-        expect(has_code(warnings, "COLL001")).to_equal(false)
+        it "reports arr = arr + [x] in a for loop":
+            # @req REQ-008
+            step("Parse a for loop that rebuilds the array on every item")
+            val code = "fn build():\n    var result = []\n    for x in 0..10:\n        result = result + [x]\n"
+            expect(count_code(analyze(code), "COLL001")).to_equal(1)  # oracle: one concat statement in the loop
 
-describe "COLL002 - .contains() on array in loop":
-    it "warns on .contains() inside while loop":
-        val code = "fn search(data: [i64]):\n    var i = 0\n    while i < 100:\n        data.contains(i)\n        i = i + 1\n"
-        val warnings = analyze(code)
-        expect(has_code(warnings, "COLL002")).to_equal(true)
+        it "stays silent on the same concat outside any loop":
+            # @req REQ-008
+            step("Parse a single concat with no enclosing loop")
+            val code = "fn once():\n    var items = []\n    items = items + [1]\n"
+            expect(count_code(analyze(code), "COLL001")).to_equal(0)  # oracle: a one-off concat is not O(n^2)
 
-    it "does not warn on .contains() outside loop":
-        val code = "fn check(data: [i64]):\n    data.contains(5)\n"
-        val warnings = analyze(code)
-        expect(has_code(warnings, "COLL002")).to_equal(false)
+    context "Statements nested in a branch below the loop header":
+        it "reports a concat and a string append inside an if in the loop body":
+            # @req REQ-008
+            step("Parse the audit fixture: both appends sit one block below the loop")
+            val code = "fn build(items: [i64]) -> [i64]:\n    var out: [i64] = []\n    var s = \"\"\n    for x in items:\n        if x > 0:\n            out = out + [x]\n            s = s + \"a\"\n    out\n"
+            val warnings = analyze(code)
+            step("Expect each append reported exactly once")
+            expect(count_code(warnings, "COLL001")).to_equal(1)  # oracle: one array concat in the then-branch
+            expect(count_code(warnings, "COLL006")).to_equal(1)  # oracle: one text append in the then-branch
 
-describe "COLL003 - .remove(0) queue drain":
-    it "warns on .remove(0) in while loop":
-        val code = "fn drain(queue: [i64]):\n    while queue.len() > 0:\n        queue.remove(0)\n"
-        val warnings = analyze(code)
-        expect(has_code(warnings, "COLL003")).to_equal(true)
+        it "reports a concat that sits in the else branch":
+            # @req REQ-008
+            step("Parse a loop whose only concat is in the else branch")
+            val code = "fn split(items: [i64]) -> [i64]:\n    var out: [i64] = []\n    for x in items:\n        if x > 0:\n            pass\n        else:\n            out = out + [x]\n    out\n"
+            expect(count_code(analyze(code), "COLL001")).to_equal(1)  # oracle: the else-branch concat runs per iteration
 
-    it "does not warn on .remove(1)":
-        val code = "fn drain(queue: [i64]):\n    while queue.len() > 0:\n        queue.remove(1)\n"
-        val warnings = analyze(code)
-        expect(has_code(warnings, "COLL003")).to_equal(false)
+        it "reports a string append that sits in an elif branch":
+            # @req REQ-008
+            step("Parse a loop whose only text append is in the elif branch")
+            val code = "fn label(items: [i64]) -> text:\n    var s = \"\"\n    for x in items:\n        if x > 10:\n            pass\n        elif x > 0:\n            s = s + \"p\"\n    s\n"
+            expect(count_code(analyze(code), "COLL006")).to_equal(1)  # oracle: the elif-branch append runs per iteration
 
-describe "COLL004 - Loop-invariant method call":
-    it "warns on external .len() call in for loop":
-        val code = "fn process(data: [i64]):\n    for x in 0..100:\n        data.len()\n"
-        val warnings = analyze(code)
-        expect(has_code(warnings, "COLL004")).to_equal(true)
+        it "reports a concat two branches deep exactly once":
+            # @req REQ-008
+            step("Parse a loop with an if nested inside an if")
+            val code = "fn deep(items: [i64]) -> [i64]:\n    var out: [i64] = []\n    for x in items:\n        if x > 0:\n            if x < 9:\n                out = out + [x]\n    out\n"
+            expect(count_code(analyze(code), "COLL001")).to_equal(1)  # oracle: one statement, reported once
 
-    it "does not warn when receiver is loop variable":
-        val code = "fn process(items: [[i64]]):\n    for item in items:\n        item.len()\n"
-        val warnings = analyze(code)
-        expect(has_code(warnings, "COLL004")).to_equal(false)
+        it "reports a concat inside an inner loop once, not once per enclosing loop":
+            # @req REQ-008
+            step("Parse an if that holds a nested loop with a concat")
+            val code = "fn grid(rows: [[i64]]) -> [i64]:\n    var out: [i64] = []\n    for row in rows:\n        if row.len() > 0:\n            for x in row:\n                out = out + [x]\n    out\n"
+            expect(count_code(analyze(code), "COLL001")).to_equal(1)  # oracle: the inner loop owns the finding
 
-describe "COLL005 - Chained .filter().filter()":
-    it "warns on .filter().filter() chain":
-        val code = "fn process(data: [i64]):\n    val result = data.filter(\\x: x > 0).filter(\\x: x < 100)\n"
-        val warnings = analyze(code)
-        expect(has_code(warnings, "COLL005")).to_equal(true)
+        it "stays silent on a branch concat when no loop encloses the if":
+            # @req REQ-008
+            step("Parse an if with a concat and no loop")
+            val code = "fn maybe(flag: bool) -> [i64]:\n    var out: [i64] = []\n    if flag:\n        out = out + [1]\n    out\n"
+            expect(count_code(analyze(code), "COLL001")).to_equal(0)  # oracle: one conditional concat is not O(n^2)
 
-    it "does not warn on single .filter()":
-        val code = "fn process(data: [i64]):\n    val result = data.filter(\\x: x > 0)\n"
-        val warnings = analyze(code)
-        expect(has_code(warnings, "COLL005")).to_equal(false)
+    context "COLL002 array membership test in a loop":
+        it "reports .contains() as a statement inside a while loop":
+            # @req REQ-008
+            step("Parse a while loop that probes an array each step")
+            val code = "fn search(data: [i64]):\n    var i = 0\n    while i < 100:\n        data.contains(i)\n        i = i + 1\n"
+            expect(count_code(analyze(code), "COLL002")).to_equal(1)  # oracle: one probe per iteration
+
+        it "stays silent on .contains() outside any loop":
+            # @req REQ-008
+            step("Parse a single membership test")
+            val code = "fn check(data: [i64]):\n    data.contains(5)\n"
+            expect(count_code(analyze(code), "COLL002")).to_equal(0)  # oracle: a single probe is O(n) once
+
+    context "COLL003 queue drain with remove(0)":
+        it "reports .remove(0) inside a while loop":
+            # @req REQ-008
+            step("Parse a drain loop that shifts the array every step")
+            val code = "fn drain(queue: [i64]):\n    while queue.len() > 0:\n        queue.remove(0)\n"
+            expect(count_code(analyze(code), "COLL003")).to_equal(1)  # oracle: one front removal per iteration
+
+        it "stays silent on .remove(1)":
+            # @req REQ-008
+            step("Parse a loop that removes a non-front index")
+            val code = "fn drain(queue: [i64]):\n    while queue.len() > 0:\n        queue.remove(1)\n"
+            expect(count_code(analyze(code), "COLL003")).to_equal(0)  # oracle: only index 0 is the drain shape
+
+    context "COLL004 loop-invariant accessor":
+        it "reports an external .len() statement in a for loop":
+            # @req REQ-008
+            step("Parse a loop that re-reads another array's length")
+            val code = "fn process(data: [i64]):\n    for x in 0..100:\n        data.len()\n"
+            expect(count_code(analyze(code), "COLL004")).to_equal(1)  # oracle: the receiver does not change per iteration
+
+        it "stays silent when the receiver is the loop variable":
+            # @req REQ-008
+            step("Parse a loop that reads each item's own length")
+            val code = "fn process(items: [[i64]]):\n    for item in items:\n        item.len()\n"
+            expect(count_code(analyze(code), "COLL004")).to_equal(0)  # oracle: the receiver changes per iteration
+
+    context "COLL005 chained filters":
+        it "reports .filter().filter()":
+            # @req REQ-008
+            step("Parse two filters chained on one receiver")
+            val code = "fn process(data: [i64]):\n    val result = data.filter(\\x: x > 0).filter(\\x: x < 100)\n"
+            expect(count_code(analyze(code), "COLL005")).to_equal(1)  # oracle: two passes where one suffices
+
+        it "stays silent on a single .filter()":
+            # @req REQ-008
+            step("Parse one filter")
+            val code = "fn process(data: [i64]):\n    val result = data.filter(\\x: x > 0)\n"
+            expect(count_code(analyze(code), "COLL005")).to_equal(0)  # oracle: one pass is the target shape
