@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 12 | 12 | 0 | 0 |
+| 14 | 14 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -260,6 +260,31 @@ expect(only_linear.ordered_rejection).to_equal("not-allowed-by-policy")
 
 </details>
 
+#### explains a rejected linear candidate when another representation is pinned
+
+- Pin hash while the policy allows only hash
+- Verify the linear rejection is the policy reason, not the pin note
+   - Expected: only_hash.linear_rejection equals `not-allowed-by-policy`
+   - Expected: only_hash.ordered_rejection equals `not-allowed-by-policy`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 6 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PSC-005
+step("Pin hash while the policy allows only hash")
+val only_hash = collection_policy_decide_v1(policy("hash", "next_instance", [CollectionPlanAlgorithm.Hash], []), roomy()).unwrap()
+step("Verify the linear rejection is the policy reason, not the pin note")
+expect(only_hash.linear_rejection).to_equal("not-allowed-by-policy")
+expect(only_hash.ordered_rejection).to_equal("not-allowed-by-policy")
+```
+
+</details>
+
 ### Applying a decision to a container
 
 #### leaves a container unchanged when the decision was not applied
@@ -410,12 +435,38 @@ expect(collection_policy_apply_map_v1(map, decision).unwrap_err()).to_contain("k
 
 </details>
 
+#### leaves the attribute on auto for an applied decision that selects the original
+
+- Apply a hand-built decision that is marked applied but selects the original
+- Verify the container is on auto
+   - Expected: out.algorithm_attribute() equals `AdaptiveSetAttribute.Auto`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 8 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PSC-005
+step("Apply a hand-built decision that is marked applied but selects the original")
+val decision = CollectionPolicyAdapterDecisionV1(policy_digest: "d", switch_policy: "exclusive_live",
+    recommended: CollectionPlanAlgorithm.Original, selected: CollectionPlanAlgorithm.Original, applied: true,
+    reason: "hand-built", linear_rejection: "", hash_rejection: "", ordered_rejection: "")
+val out = collection_policy_apply_text_set_v1(AdaptiveTextSet.new(), decision).unwrap()
+step("Verify the container is on auto")
+expect(out.algorithm_attribute()).to_equal(AdaptiveSetAttribute.Auto)
+```
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 12 |
-| Active scenarios | 12 |
+| Total scenarios | 14 |
+| Active scenarios | 14 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -434,15 +485,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `d9b1457662a80210779b6176de7266adbe8555a7c8789bf857532425c5520794`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `1a27eafb43b09c9a16684607ebb2fc970dcf569e9beb8f06cdac61ff5e285b34`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `d9b1457662a80210779b6176de7266adbe8555a7c8789bf857532425c5520794`.
+Source SHA-256: `1a27eafb43b09c9a16684607ebb2fc970dcf569e9beb8f06cdac61ff5e285b34`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `d9b1457662a80210779b6176de7266adbe8555a7c8789bf857532425c5520794`  
+Source SHA-256: `1a27eafb43b09c9a16684607ebb2fc970dcf569e9beb8f06cdac61ff5e285b34`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **95/100**; effective score: **95/100**; blockers: **0**.
 

@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 7 | 7 | 0 | 0 |
+| 8 | 8 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -143,6 +143,33 @@ expect(a.provenance_receipt_digest.len()).to_equal(64)  # oracle: SHA-256 lower 
 
 </details>
 
+#### sorts provenance entries that arrive in descending order
+
+- Build a receipt from three provenances given from the highest path to the lowest
+- Verify the receipt does not depend on the order
+   - Expected: resolved_provenance_receipt_v1(descending) equals `resolved_provenance_receipt_v1(ascending))  # oracle: entries are sorted befo... (full value in folded executable source)`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 9 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-ATTR-05
+step("Build a receipt from three provenances given from the highest path to the lowest")
+val base = layout_choice("soa")
+var descending = base
+descending.provenances = [prov("c.sdn", 3), prov("b.sdn", 2), prov("a.sdn", 1)]
+var ascending = base
+ascending.provenances = [prov("a.sdn", 1), prov("b.sdn", 2), prov("c.sdn", 3)]
+step("Verify the receipt does not depend on the order")
+expect(resolved_provenance_receipt_v1(descending)).to_equal(resolved_provenance_receipt_v1(ascending))  # oracle: entries are sorted before hashing
+```
+
+</details>
+
 ### Collection envelope
 
 #### refuses a missing subject, a bad digest, a layout choice and a contradicting decision
@@ -270,8 +297,8 @@ for policy in [no_layout, layout_with_collection, no_collection, collection_with
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 7 |
-| Active scenarios | 7 |
+| Total scenarios | 8 |
+| Active scenarios | 8 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -290,15 +317,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `9bfbe6ff2838e0442ed6f7f8dd2c888c56065096ae51faee916bce08616522cd`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `f474c315f219a6a6e0351187ce749e2c15ee785c3a10305e94b13988872c7b79`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `9bfbe6ff2838e0442ed6f7f8dd2c888c56065096ae51faee916bce08616522cd`.
+Source SHA-256: `f474c315f219a6a6e0351187ce749e2c15ee785c3a10305e94b13988872c7b79`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `9bfbe6ff2838e0442ed6f7f8dd2c888c56065096ae51faee916bce08616522cd`  
+Source SHA-256: `f474c315f219a6a6e0351187ce749e2c15ee785c3a10305e94b13988872c7b79`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **94/100**; effective score: **94/100**; blockers: **0**.
 

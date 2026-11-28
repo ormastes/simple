@@ -169,7 +169,7 @@ expect(measured).to_be(true)
 
 #### installs a valid catalogue and answers by site and target
 
-- Install one prior and ask for it and for another target (an unknown site is not asserted: see the lane report, bug at adaptive_text_set.spl:110)
+- Install one prior and ask for it and for another target and for an unknown site
 - Verify the lookups and the cleared state
    - Exec capture: after_step
    - Evidence: execution result verified by 3 expected checks
@@ -181,14 +181,15 @@ expect(measured).to_be(true)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 15 lines folded for reproduction.
+Runnable source: 17 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-PSC-004
-step("Install one prior and ask for it and for another target (an unknown site is not asserted: see the lane report, bug at adaptive_text_set.spl:110)")
+step("Install one prior and ask for it and for another target and for an unknown site")
 val installed = adaptive_set_install_feedback("t", [good()])
 val hit = adaptive_set_feedback_for_site("ast://ts#1", "t")
+val miss_site = adaptive_set_feedback_for_site("ast://ts#2", "t")
 val miss_target = adaptive_set_feedback_for_site("ast://ts#1", "x")
 val target = adaptive_set_feedback_target()
 adaptive_set_clear_feedback()
@@ -196,6 +197,7 @@ val cleared = adaptive_set_feedback_for_site("ast://ts#1", "t")
 step("Verify the lookups and the cleared state")
 expect(installed).to_be(true)
 expect(hit.unwrap().lookup_count_p95).to_equal(10)
+expect(miss_site.is_none()).to_be(true)  # oracle: an unknown site has no profile, not the first one
 expect(miss_target.is_none()).to_be(true)
 expect(target).to_equal("t")
 expect(cleared.is_none()).to_be(true)
@@ -779,15 +781,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `010f04aabc1fe34f4a1c855bec9ae9898bc3c42f337e76e70340beaf07daaf46`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `475cb95314356e4d615eb5ae2d82ae243b156cb3d002cb9ba5ca70df197b0e38`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `010f04aabc1fe34f4a1c855bec9ae9898bc3c42f337e76e70340beaf07daaf46`.
+Source SHA-256: `475cb95314356e4d615eb5ae2d82ae243b156cb3d002cb9ba5ca70df197b0e38`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `010f04aabc1fe34f4a1c855bec9ae9898bc3c42f337e76e70340beaf07daaf46`  
+Source SHA-256: `475cb95314356e4d615eb5ae2d82ae243b156cb3d002cb9ba5ca70df197b0e38`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **91/100**; effective score: **91/100**; blockers: **0**.
 

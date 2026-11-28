@@ -33,9 +33,7 @@ Category: Infrastructure.
 ## Operator workflow
 bin/simple test test/01_unit/compiler/frontend/coverage/collection_feedback_mcdc_spec.spl
 ## Compatibility and limitations
-An unknown site with an installed catalogue is not asserted: on the interpreter seed
-an empty position text converts to 0, so the first profile answers for any site
-(collection_feedback.spl, parser_collection_feedback_for_site); see the lane report.
+Unknown sites answer nothing (see doc/08_tracking/bug/text_to_i64_empty_returns_zero_unknown_site_matches_first_profile_2026-11-29.md).
 ## Verification guidance and troubleshooting
 A RED rewrite scenario names the constructor shape it feeds; a RED identity scenario
 means normalisation changed what counts as the same declaration.
@@ -262,7 +260,7 @@ expect(key).to_equal("a_b_c_d.spl")
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 16 lines folded for reproduction.
+Runnable source: 18 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -273,6 +271,7 @@ val inactive = parser_collection_feedback_active()
 val before = parser_collection_feedback_for_site("ast://m.spl/local/xs#n1.aa")
 val installed = parser_collection_feedback_install("t", [prior("ast://m.spl/local/xs#n1.aa", "t")])
 val hit = parser_collection_feedback_for_site("ast://m.spl/local/xs#n1.aa")
+val unknown = parser_collection_feedback_for_site("ast://m.spl/local/other#n1.zz")
 val active = parser_collection_feedback_active()
 parser_collection_feedback_clear()
 step("Verify the lifecycle")
@@ -280,6 +279,7 @@ expect(inactive).to_be(false)
 expect(before.is_none()).to_be(true)
 expect(installed).to_be(true)
 expect(hit.unwrap().lookup_count_p95).to_equal(40)
+expect(unknown.is_none()).to_be(true)  # oracle: an unknown site has no profile, not the first one
 expect(active).to_be(true)
 expect(parser_collection_feedback_active()).to_be(false)
 ```
@@ -297,7 +297,7 @@ expect(parser_collection_feedback_active()).to_be(false)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 28 lines folded for reproduction.
+Runnable source: 32 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -327,6 +327,10 @@ expect(parser_collection_feedback_install("t", [measured(-1, -2)])).to_be(false)
 expect(parser_collection_feedback_install("t", [measured(3, -1)])).to_be(false)
 expect(parser_collection_feedback_install("t", [measured(3, 5)])).to_be(false)
 expect(parser_collection_feedback_install("t", [prior(ok_site, "t"), prior(ok_site, "t")])).to_be(false)
+var crowd: [AdaptiveSetWorkloadProfile] = []
+for i in 0..100001:
+    crowd.push(prior("ast://crowd/{i}", "t"))
+expect(parser_collection_feedback_install("t", crowd)).to_be(false)  # oracle: more than 100000 profiles are refused
 expect(parser_collection_feedback_install("t", [measured(5, 3)])).to_be(true)
 parser_collection_feedback_clear()
 ```
@@ -580,15 +584,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `8eba943f832a2f56c5e99c1d5980adbac99e59c7ad0c0fab79f786b4ccad0d1a`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `717c1de44cbc3cce5ad429066979facf01039d3f981938f19eafa1e2e0631ee0`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `8eba943f832a2f56c5e99c1d5980adbac99e59c7ad0c0fab79f786b4ccad0d1a`.
+Source SHA-256: `717c1de44cbc3cce5ad429066979facf01039d3f981938f19eafa1e2e0631ee0`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `8eba943f832a2f56c5e99c1d5980adbac99e59c7ad0c0fab79f786b4ccad0d1a`  
+Source SHA-256: `717c1de44cbc3cce5ad429066979facf01039d3f981938f19eafa1e2e0631ee0`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **88/100**; effective score: **88/100**; blockers: **0**.
 
