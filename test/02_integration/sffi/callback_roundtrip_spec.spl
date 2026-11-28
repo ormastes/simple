@@ -23,7 +23,7 @@ Tests callback (function pointer) passing across the SFFI boundary:
    A C test program calls it with a C function pointer. The callback is
    invoked and its result is verified.
 
-Requires: gcc (or cc) on the host system. Tests skip gracefully if unavailable.
+Requires: clang on the host system. Tests skip gracefully if unavailable.
 """
 
 use std.spec
@@ -43,11 +43,14 @@ use compiler.tools.header_gen.c_header.{emit_c_header}
 use compiler.driver.{generate_headers, aot_shared_library}
 use compiler.mir.mir_data.*
 use compiler.hir.hir_types.{SymbolId}
-use compiler.frontend.core.lexer.{Span}
+use compiler.common.diagnostics.span.{Span}
+
+use std.platform.{temp_dir}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv}
 
 val NL = "\n"
-val TEST_DIR = "/tmp/sffi_test_callback_roundtrip"
-val FIXTURE_DIR = "test/integration/sffi/fixtures"
+val TEST_DIR = temp_dir().replace("\\", "/") + "/sffi_test_callback_roundtrip"
+val FIXTURE_DIR = "test/02_integration/sffi/fixtures"
 
 extern fn rt_file_write_text(path: text, content: text) -> bool
 extern fn rt_file_read_text(path: text) -> text?
@@ -60,36 +63,30 @@ fn setup_test_dir():
     rt_dir_create(TEST_DIR, true)
 
 fn cleanup_test_dir():
-    val (_out, _err, _code) = rt_process_run("/bin/sh", ["-c", "rm -rf " + TEST_DIR])
+    val (_out, _err, _code) = shell_run("rm -rf " + TEST_DIR)
+
+fn shell_run(cmd: text) -> (text, text, i64):
+    val (sh, args) = resolve_shell_argv(cmd)
+    rt_process_run(sh, args)
 
 fn assert_ok(condition: bool, message: text):
     if not condition:
         expect(message).to_equal("")
 
-fn gcc_available() -> bool:
-    val (_out, _err, code) = rt_process_run("which", ["gcc"])
-    code == 0
-
-fn cc_available() -> bool:
-    val (_out, _err, code) = rt_process_run("which", ["cc"])
-    code == 0
-
 fn has_c_compiler() -> bool:
-    gcc_available() or cc_available()
+    val (_out, _err, code) = rt_process_run("clang", ["--version"])
+    code == 0
 
 fn c_compiler() -> text:
-    if gcc_available():
-        "gcc"
-    else:
-        "cc"
+    "clang"
 
 fn write_source(path: text, content: text) -> bool:
     val cmd = "cat > " + path + " << 'SIMPLE_WRITE_EOF'" + NL + content + NL + "SIMPLE_WRITE_EOF"
-    val (_out, _err, code) = rt_process_run("/bin/sh", ["-c", cmd])
+    val (_out, _err, code) = shell_run(cmd)
     code == 0
 
 fn empty_span() -> Span:
-    Span(start: 0, end_pos: 0, line: 1, col: 1)
+    Span.new(0, 0, 1, 1)
 
 fn make_mir_i64() -> MirType:
     MirType(kind: MirTypeKind.I64)
@@ -320,7 +317,7 @@ describe "SFFI Callback Round-Trip":
 
         it "compiles and executes C callback test program":
             if not has_c_compiler():
-                return "skip: no C compiler available (gcc/cc)"
+                return "skip: no C compiler available (clang)"
 
             val so_path = TEST_DIR + "/libcallback.so"
             val header_path = TEST_DIR + "/callback_lib.h"
@@ -349,7 +346,7 @@ describe "SFFI Callback Round-Trip":
                 return "skip: test binary not built"
 
             val env_cmd = "LD_LIBRARY_PATH=" + TEST_DIR + " " + output_bin
-            val (out, err, code) = rt_process_run("/bin/sh", ["-c", env_cmd])
+            val (out, err, code) = shell_run(env_cmd)
 
             if code != 0:
                 print("test stdout: " + out)

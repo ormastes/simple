@@ -16,13 +16,16 @@ Full pipeline verification for Direction B (C -> Simple):
 4. Simple code uses `extern fn` to call the C functions via SFFI
 5. Verify correct results through the interpreter / compiled path
 
-Requires: gcc (or cc) on the host system. Tests skip gracefully if unavailable.
+Requires: clang on the host system. Tests skip gracefully if unavailable.
 """
 
 use std.spec
 
+use std.platform.{temp_dir}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv}
+
 val NL = "\n"
-val TEST_DIR = "/tmp/sffi_test_b_roundtrip"
+val TEST_DIR = temp_dir().replace("\\", "/") + "/sffi_test_b_roundtrip"
 
 extern fn rt_file_write_text(path: text, content: text) -> bool
 extern fn rt_file_read_text(path: text) -> text?
@@ -35,32 +38,26 @@ fn setup_test_dir():
     rt_dir_create(TEST_DIR, true)
 
 fn cleanup_test_dir():
-    val (_out, _err, _code) = rt_process_run("/bin/sh", ["-c", "rm -rf " + TEST_DIR])
+    val (_out, _err, _code) = shell_run("rm -rf " + TEST_DIR)
+
+fn shell_run(cmd: text) -> (text, text, i64):
+    val (sh, args) = resolve_shell_argv(cmd)
+    rt_process_run(sh, args)
 
 fn assert_ok(condition: bool, message: text):
     if not condition:
         expect(message).to_equal("")
 
-fn gcc_available() -> bool:
-    val (_out, _err, code) = rt_process_run("which", ["gcc"])
-    code == 0
-
-fn cc_available() -> bool:
-    val (_out, _err, code) = rt_process_run("which", ["cc"])
-    code == 0
-
 fn has_c_compiler() -> bool:
-    gcc_available() or cc_available()
+    val (_out, _err, code) = rt_process_run("clang", ["--version"])
+    code == 0
 
 fn c_compiler() -> text:
-    if gcc_available():
-        "gcc"
-    else:
-        "cc"
+    "clang"
 
 fn write_source(path: text, content: text) -> bool:
     val cmd = "cat > " + path + " << 'SIMPLE_WRITE_EOF'" + NL + content + NL + "SIMPLE_WRITE_EOF"
-    val (_out, _err, code) = rt_process_run("/bin/sh", ["-c", cmd])
+    val (_out, _err, code) = shell_run(cmd)
     code == 0
 
 
@@ -145,7 +142,7 @@ describe "Direction B: C -> Simple import round-trip":
 
             val spl_source = TEST_DIR + "/test_import.spl"
             val env_cmd = "LD_LIBRARY_PATH=" + TEST_DIR + " bin/simple run " + spl_source + " --link " + so_path
-            val (out, err, code) = rt_process_run("/bin/sh", ["-c", env_cmd])
+            val (out, err, code) = shell_run(env_cmd)
 
             if code != 0:
                 print("simple stdout: " + out)
@@ -217,7 +214,7 @@ describe "Direction B: C -> Simple import round-trip":
 
             # Attempting to link against library missing the symbol should fail
             val env_cmd = "LD_LIBRARY_PATH=" + TEST_DIR + " bin/simple run " + spl_source + " --link " + so_path + " 2>&1"
-            val (out, _err, code) = rt_process_run("/bin/sh", ["-c", env_cmd])
+            val (out, _err, code) = shell_run(env_cmd)
 
             # Should fail -- symbol not found
             if code == 0:
