@@ -49,6 +49,11 @@
 
 SELF="check-module-decision-coverage"
 
+# MSYS rewrites path-looking arguments and environment values handed to native
+# programs (it mangled `\\?\C:\...` spellings nondeterministically between runs);
+# switch that off, and never pass report paths through argv/env of awk anyway.
+MSYS_NO_PATHCONV=1; MSYS2_ARG_CONV_EXCL="*"; export MSYS_NO_PATHCONV MSYS2_ARG_CONV_EXCL
+
 err() {
     echo "$SELF: ERROR - $*" >&2
     echo "ERROR - nothing was checked ($*)"
@@ -109,7 +114,7 @@ function norm(p,   lp, lt) {
 BEGIN { n = split(mods, ml, " "); for (i = 1; i <= n; i++) want[ml[i]] = 1 }
 FNR == 1 { section = "" }
 /^lines \|/ { section = "l"; next }
-/^functions |/ { section = "f"; next }
+/^functions \|/ { section = "f"; next }
 /^decisions \|/ { section = "d"; next }
 /^conditions \|/ { section = "c"; next }
 /^sources \|/ { section = "s"; next }
@@ -413,17 +418,20 @@ gate_all() {
 # Hermetic: a fake interpreter replays hand-written reports, so the numbers are
 # exact (95/100 passes, 94/100 fails) and the whole run takes about a second.
 
-# mkreport <file> <path> <decisions covered of 100> <calls of fn b> [<second module path> [<its decisions covered of 100, default 0>]]
+# mkreport <file> <path> <decisions covered of 100> <calls of fn b> [<second module path> [<its decisions covered of 100, default 0; -1 = module loaded but has no decision sites>]]
 # Functions table lists a, b and tail; line hits cover a's body, b's body when b>0, never tail's single-expression body.
 mkreport() {
-    MR_F="$2" MR_G="$5" awk -v c="$3" -v b="$4" -v gc="${6:-0}" 'BEGIN {
-        f = ENVIRON["MR_F"]; g = ENVIRON["MR_G"]
+    printf '%s
+%s
+' "$2" "$5" >"$1.paths"
+    awk -v pf="$1.paths" -v c="$3" -v b="$4" -v gc="${6:-0}" 'BEGIN {
+        getline f < pf; getline g < pf
         print "# Coverage Report"; print "version: 1.0"; print ""
-        print "functions |name, call_count|"; print "    a, 3"; print "    b, " b; print "    tail, 5"; print ""
+        print "functions |name, call_count|"; print "    a, 3"; print "    b, " b; print "    tail, 5"; print "    zfn, 4"; print ""
         print "lines |file, line, hit_count|"; print "    " f ", 2, 3"; if (b + 0 > 0) print "    " f ", 4, " b; print ""
         print "decisions |id, file, line, column, true_count, false_count|"
         for (i = 1; i <= 100; i++) printf "    %d, %s, %d, 1, %d, %d\n", i, f, i, (i <= c ? 1 : 0), (i <= c ? 1 : 0)
-        if (g != "") for (i = 1; i <= 100; i++) printf "    %d, %s, %d, 1, %d, %d\n", 1000 + i, g, i, (i <= gc ? 1 : 0), (i <= gc ? 1 : 0)
+        if (g != "" && gc >= 0) for (i = 1; i <= 100; i++) printf "    %d, %s, %d, 1, %d, %d\n", 1000 + i, g, i, (i <= gc ? 1 : 0), (i <= gc ? 1 : 0)
         print ""; print "conditions |decision_id, condition_id, file, line, column, true_count, false_count|"
         for (i = 1; i <= 20; i++) printf "    1, %d, %s, 1, 1, 1, 1\n", i, f
         print ""; print "sources |file, crc32|"; print "    " f ", 00000000"
@@ -446,7 +454,7 @@ selftest() {
     st="$WORK/st"; mkdir -p "$st/root/src" "$st/root/t" "$st/rep" || return 1
     SAVE_ROOT="$ROOT"; SAVE_BIN="$BIN"; SAVE_TOP="$NORM_TOP"; SAVE_SCAN="$SSPEC_SCANNER"; SAVE_ONLY="$ONLY_SET"
     ROOT="$st/root"; BIN="$st/fakebin"; NORM_TOP="c:/fix/root"; ONLY_SET=""; NO_SSPEC=0
-    printf 'pub fn a() -> i64:\n    return 1\npub fn b() -> i64:\n    return 2\nfn priv() -> i64:\n    return 3\n' >"$ROOT/src/m.spl"
+    printf 'pub fn a() -> i64:\n    return 1\npub fn b() -> i64:\n    return 2\nfn priv() -> i64:\n    return 3\npub fn tail() -> i64:\n    7\n' >"$ROOT/src/m.spl"
     printf 'pub fn z() -> i64:\n    return 1\n' >"$ROOT/src/n.spl"
     for s in u i s; do echo "# spec" >"$ROOT/t/${s}_spec.spl"; done
     FAKE_DIR="$st/rep"
@@ -484,6 +492,7 @@ modules |set, module, touched|
     fx, src/n.spl, false
 %s%s' "$head5" "$specs5" "$sspec5" >"$st/two.sdn"
     W='\\?\C:\fix\root\src\m.spl'      # Windows extended-length spelling, mixed drive case vs NORM_TOP
+    WN=$(printf '%s' "$W" | sed 's/m.spl$/n.spl/'); WZ=$(printf '%s' "$W" | sed 's/m.spl$/z0.spl/')
 
     mkall "$W" 95 3
     expect "pass at 95% (and \\\\?\\C:\\ path normalised)" 0 PASS "$st/ok.sdn" || return 1
@@ -521,7 +530,7 @@ modules |set, module, touched|
     expect "tail-expression fn entered via functions table" 0 PASS "$st/ok.sdn" || return 1
     # Same name defined in two modules of the set: the table is ambiguous, line range only -> FAIL.
     printf 'pub fn tail() -> i64:\n    8\n' >"$ROOT/src/n.spl"
-    mkall "$W" 100 3 '\?\C:\fix\root\src\n.spl' 100
+    mkall "$W" 100 3 "$WN" 100
     expect "ambiguous fn name falls back to line range" 1 FAIL "$st/two.sdn" || return 1
     printf 'pub fn z() -> i64:\n    return 1\n' >"$ROOT/src/n.spl"
     expect "unambiguous control passes" 0 PASS "$st/two.sdn" || return 1
@@ -536,6 +545,23 @@ modules |set, module, touched|
     CHG_ROWS=""; expect "unchanged module skips the unit gate" 0 PASS "$st/ok.sdn" || return 1
     CHG_ROWS="src/m.spl W"; expect "new module is gated whole" 1 FAIL "$st/ok.sdn" || return 1
     CHANGED_RANGE=""
+    # A module with zero decision sites is vacuously satisfied when it is loaded and its
+    # exported fns are entered, as long as the SET still has a denominator.
+    printf 'pub fn zfn() -> i64:\n    5\n' >"$ROOT/src/z0.spl"
+    printf '%s\nmodules |set, module, touched|\n    fx, src/m.spl, true\n    fx, src/z0.spl, true\n%s%s' "$head5" "$specs5" "$sspec5" >"$st/zero.sdn"
+    mkall "$W" 100 3 "$WZ" -1
+    expect "zero-decision module passes vacuously" 0 PASS "$st/zero.sdn" || return 1
+    # ...but a set whose every module has zero sites has no denominator at all: ERROR.
+    printf '%s\nmodules |set, module, touched|\n    fx, src/z0.spl, true\n%s%s' "$head5" "$specs5" "$sspec5" >"$st/zeroset.sdn"
+    for r in u i s; do printf '# Coverage Report
+functions |name, call_count|
+    zfn, 4
+
+sources |file, crc32|
+    %s, 0
+' "$WZ" >"$st/rep/${r}_spec.sdn"; done
+    expect "set with no denominator is ERROR" 2 ERROR "$st/zeroset.sdn" || return 1
+    mkall "$W" 100 3
     ROOT="$SAVE_ROOT"; BIN="$SAVE_BIN"; NORM_TOP="$SAVE_TOP"; SSPEC_SCANNER="$SAVE_SCAN"; ONLY_SET="$SAVE_ONLY"
     return 0
 }
@@ -545,7 +571,7 @@ modules |set, module, touched|
     exit 1
 }
 if [ "$SELFTEST_ONLY" -eq 1 ]; then
-    echo "PASS - selftest: 24 fixture checks passed"
+    echo "PASS - selftest: 26 fixture checks passed"
     exit 0
 fi
 
