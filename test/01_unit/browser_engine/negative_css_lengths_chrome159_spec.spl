@@ -1,0 +1,173 @@
+"""
+## Purpose and audience
+Purpose: A negative `text-indent`, `outline-offset` or logical inset
+(`inset-inline-start`, `inset-block-start`, the `inset`, `inset-inline`
+and `inset-block` shorthands) keeps its sign. These were read with
+`parse_int`, which skips every non-digit before the first digit, the minus
+sign included, so `text-indent:-20px` indented by +20px, `outline-offset:-8px`
+drew the ring outside the box and `inset-inline-start:-20px` moved the box
+right instead of left. Follow-up of the negative z-index lane (PR #12437).
+Audience: style parsing (`simple_web_html_layout_renderer_decl_apply.spl`).
+
+Chrome oracle: Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --force-device-scale-factor=K`, window
+400x300 CSS px, PNG read back through a canvas. Same font both sides
+('Liberation Sans' 16px; only the text-indent case paints text). Each case is a 50px band.
+R `#aa0000`, G `#00aa00`, B `#0000aa`, W the white page. A cell lists the
+colour runs along one CSS row or column, in device px (k=1 shown; k=4 is
+the same times 4, also pinned below).
+
+| case (band top) | probe | Chrome k=1 | base k=1 |
+|------|--------|-----------|----------|
+| `padding-left:40px;text-indent:-20px`, text `HHHH` (0) | ink x, CSS rows 0..23 | 20..65 (k=4 85..259) | 60..105 (k=4 245..419) |
+| 100x30 G box at x 50, `outline:4px solid B;outline-offset:-8px` (50) | row 75 | G 50..53, B 54..57, G 58..141, B 142..145, G 146..149 | B 38..41, G 50..149, B 158..161 |
+| same | column 100 | G 60..63, B 64..67, G 68..81, B 82..85, G 86..89 | B 50..51, G 60..89, B 98..99 |
+| abs 40x20 R, `inset-inline-start:-20px;inset-block-start:-10px` in a relative box at (50, 120) (100) | row 120 / column 50 | R x 30..69, y 110..129 | W only on both probes |
+| abs 40x20 B, `inset:-10px auto auto -20px` (150) | row 170 / column 50 | B x 30..69, y 160..179 | W only on both probes |
+| abs 40x20 R, `inset-inline:-20px auto;inset-block:-10px auto` (200) | row 220 / column 50 | R x 30..69, y 210..229 | W only on both probes |
+"""
+
+"""
+Traceability: REQ-WEB-001 — negative text-indent, outline-offset and logical insets keep their sign (CSS Text 3 text-indent, CSS UI 4 outline-offset, CSS Logical 1 inset-*).
+"""
+# @tag: unit, browser_engine, device_scale, layout, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_decl_apply.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_render_html_to_pixels_with_engine2d_backend
+}
+
+val CSS_W: i32 = 400
+val CSS_H: i32 = 250
+
+val PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:16px/1.5 'Liberation Sans';color:#172033}}.b{{height:50px}}.p{{padding-top:20px;box-sizing:border-box}}.c{{position:relative;margin-left:50px;height:30px}}.a{{position:absolute;width:40px;height:20px}}</style></head><body><div class=\"b\" style=\"padding-left:40px;text-indent:-20px;box-sizing:border-box\">HHHH</div><div class=\"b\" style=\"padding-top:10px;box-sizing:border-box\"><div style=\"margin-left:50px;width:100px;height:30px;background:#00aa00;outline:4px solid #0000aa;outline-offset:-8px\"></div></div><div class=\"b p\"><div class=\"c\"><div class=\"a\" style=\"inset-inline-start:-20px;inset-block-start:-10px;background:#aa0000\"></div></div></div><div class=\"b p\"><div class=\"c\"><div class=\"a\" style=\"inset:-10px auto auto -20px;background:#0000aa\"></div></div></div><div class=\"b p\"><div class=\"c\"><div class=\"a\" style=\"inset-inline:-20px auto;inset-block:-10px auto;background:#aa0000\"></div></div></div></body></html>"
+
+var g_px4: [u32] = []
+var g_px1: [u32] = []
+var g_px1_catalog: [u32] = []
+
+# k = 0 is the 1x catalog entry (`web_render_page_ppm.spl` at K=1 renders
+# through `simple_web_render_html_to_pixels_with_engine2d_backend`).
+fn _px(k: i32) -> [u32]:
+    if k == 4:
+        if g_px4.len() == 0:
+            g_px4 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 4, "cpu_simd")
+        return g_px4
+    if k == 0:
+        if g_px1_catalog.len() == 0:
+            g_px1_catalog = simple_web_render_html_to_pixels_with_engine2d_backend(PAGE, CSS_W, CSS_H, "cpu_simd")
+        return g_px1_catalog
+    if g_px1.len() == 0:
+        g_px1 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 1, "cpu_simd")
+    g_px1
+
+fn _name(c: u32) -> text:
+    val v = c & 0xFFFFFFu32
+    if v == 0xFFFFFFu32: return "W"
+    if v == 0xAA0000u32: return "R"
+    if v == 0x00AA00u32: return "G"
+    if v == 0x0000AAu32: return "B"
+    "?"
+
+fn _scale(k: i32) -> i32:
+    if k == 0: 1 else: k
+
+# Colour runs along CSS row css_y for CSS x x0..x1-1, as device px.
+fn _row(k: i32, css_y: i32, x0: i32, x1: i32) -> text:
+    val s = _scale(k)
+    val px = _px(k)
+    val w = CSS_W * s
+    val y = css_y * s
+    var x = x0 * s
+    var start = x
+    var cur = _name(px[y * w + x])
+    var out = ""
+    x = x + 1
+    while x < x1 * s:
+        val n = _name(px[y * w + x])
+        if n != cur:
+            out = out + "{cur}:{start}..{x - 1} "
+            cur = n
+            start = x
+        x = x + 1
+    out + "{cur}:{start}..{x - 1}"
+
+# Colour runs down CSS column css_x for CSS y y0..y1-1, as device px.
+fn _col(k: i32, css_x: i32, y0: i32, y1: i32) -> text:
+    val s = _scale(k)
+    val px = _px(k)
+    val w = CSS_W * s
+    val x = css_x * s
+    var y = y0 * s
+    var start = y
+    var cur = _name(px[y * w + x])
+    var out = ""
+    y = y + 1
+    while y < y1 * s:
+        val n = _name(px[y * w + x])
+        if n != cur:
+            out = out + "{cur}:{start}..{y - 1} "
+            cur = n
+            start = y
+        y = y + 1
+    out + "{cur}:{start}..{y - 1}"
+
+# "first..last" device x of any non-white pixel in the first line box (CSS
+# rows 0..23, x 0..199): the ink extent of `HHHH`.
+fn _ink(k: i32) -> text:
+    val s = _scale(k)
+    val px = _px(k)
+    val w = CSS_W * s
+    var first = 1000000
+    var last = -1
+    var y = 0
+    while y < 24 * s:
+        var x = 0
+        while x < 200 * s:
+            if _name(px[y * w + x]) != "W":
+                if x < first:
+                    first = x
+                if x > last:
+                    last = x
+            x = x + 1
+        y = y + 1
+    "{first}..{last}"
+
+describe "A negative text-indent pulls the first line toward the start edge (Chrome 159)":
+    it "AC-1: k=4":
+        expect(_px(4).len()).to_equal((CSS_W * 4 * CSS_H * 4) as i64)
+        expect(_ink(4)).to_equal("85..259")
+    it "AC-2: k=1 and the 1x catalog entry":
+        expect(_ink(1)).to_equal("20..65")
+        expect(_ink(0)).to_equal("20..65")
+
+describe "A negative outline-offset draws the outline inside the border box (Chrome 159)":
+    it "AC-3: k=4":
+        expect(_row(4, 75, 0, 200)).to_equal("W:0..199 G:200..215 B:216..231 G:232..567 B:568..583 G:584..599 W:600..799")
+        expect(_col(4, 100, 50, 100)).to_equal("W:200..239 G:240..255 B:256..271 G:272..327 B:328..343 G:344..359 W:360..399")
+    it "AC-4: k=1 and the 1x catalog entry":
+        expect(_row(1, 75, 0, 200)).to_equal("W:0..49 G:50..53 B:54..57 G:58..141 B:142..145 G:146..149 W:150..199")
+        expect(_col(1, 100, 50, 100)).to_equal("W:50..59 G:60..63 B:64..67 G:68..81 B:82..85 G:86..89 W:90..99")
+        expect(_row(0, 75, 0, 200)).to_equal("W:0..49 G:50..53 B:54..57 G:58..141 B:142..145 G:146..149 W:150..199")
+
+describe "A negative logical inset moves the box toward the start edges (Chrome 159)":
+    it "AC-5: k=4, inset-inline-start / inset-block-start":
+        expect(_row(4, 120, 0, 200)).to_equal("W:0..119 R:120..279 W:280..799")
+        expect(_col(4, 50, 100, 150)).to_equal("W:400..439 R:440..519 W:520..599")
+    it "AC-6: k=4, the inset shorthand":
+        expect(_row(4, 170, 0, 200)).to_equal("W:0..119 B:120..279 W:280..799")
+        expect(_col(4, 50, 150, 200)).to_equal("W:600..639 B:640..719 W:720..799")
+    it "AC-7: k=4, the inset-inline / inset-block shorthands":
+        expect(_row(4, 220, 0, 200)).to_equal("W:0..119 R:120..279 W:280..799")
+        expect(_col(4, 50, 200, 250)).to_equal("W:800..839 R:840..919 W:920..999")
+    it "AC-8: k=1 and the 1x catalog entry, all three":
+        for k in [1, 0]:
+            expect(_row(k, 120, 0, 200)).to_equal("W:0..29 R:30..69 W:70..199")
+            expect(_col(k, 50, 100, 150)).to_equal("W:100..109 R:110..129 W:130..149")
+            expect(_row(k, 170, 0, 200)).to_equal("W:0..29 B:30..69 W:70..199")
+            expect(_col(k, 50, 150, 200)).to_equal("W:150..159 B:160..179 W:180..199")
+            expect(_row(k, 220, 0, 200)).to_equal("W:0..29 R:30..69 W:70..199")
+            expect(_col(k, 50, 200, 250)).to_equal("W:200..209 R:210..229 W:230..249")
