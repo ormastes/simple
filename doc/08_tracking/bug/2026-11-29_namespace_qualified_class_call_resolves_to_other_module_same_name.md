@@ -1,7 +1,7 @@
 # `ns.Class(...)` through a whole-module import constructs another module's same-named class
 
 - **Date:** 2026-11-29
-- **Status:** OPEN (fix on branch work/compm-4-20261129; becomes verification-pending only once it lands)
+- **Status:** verification-pending (fix lands with this PR; native verification still outstanding)
 - **Severity:** Medium - wrong class silently chosen, surfaces as "class `X` has no field named `f`"
 - **Area:** seed interpreter, `src/compiler_rust/compiler/src/interpreter_method/mod.rs` (module-style call, `Expr::FieldAccess` callee)
 
