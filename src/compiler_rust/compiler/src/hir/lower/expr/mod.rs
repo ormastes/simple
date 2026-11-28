@@ -1922,12 +1922,16 @@ impl Lowerer {
         if !matches!(self.module.types.get(recv_ty), Some(HirType::Enum { name, .. }) if name == "Result") {
             return Ok(());
         }
-        if RESULT_MEMBERS.contains(&method) {
+        if RESULT_MEMBERS.contains(&method) || self.suffix_guessed_return_types.contains(&recv_ty) {
             return Ok(());
         }
         let suffix = format!(".{method}");
-        let declared = self.method_return_types.keys().any(|k| k.ends_with(&suffix))
-            || self.module.functions.iter().any(|f| f.name.ends_with(&suffix))
+        // Free functions are registered under their BARE name and reach a
+        // receiver through UFCS (`fn describe(r: Result<..>)` as `r.describe()`).
+        let declared = self.method_return_types.keys().any(|k| k == method || k.ends_with(&suffix))
+            || self.module.functions.iter().any(|f| f.name == method || f.name.ends_with(&suffix))
+            || self.imported_fn_owners.contains_key(method)
+            || self.fn_param_defaults.contains_key(method)
             || self.module.trait_infos.values().any(|ti| ti.methods.contains_key(method));
         if declared {
             return Ok(());
@@ -1942,6 +1946,17 @@ impl Lowerer {
     /// that shares the declared id.
     pub(in crate::hir::lower) fn method_return_type_marking_guess(&mut self, recv_ty: TypeId, method: &str) -> TypeId {
         let ty = self.lookup_method_return_type(recv_ty, method);
+        // A suffix-GUESSED `Result` return is tagged too, so the unknown-method
+        // check never rejects code typed only by a guess.
+        if self.last_method_return_guessed.get()
+            && matches!(self.module.types.get(ty), Some(HirType::Enum { name, .. }) if name == "Result")
+        {
+            if let Some(result_enum) = self.module.types.get(ty).cloned() {
+                let fresh = self.module.types.register(result_enum);
+                self.suffix_guessed_return_types.insert(fresh);
+                return fresh;
+            }
+        }
         if !self.last_method_return_guessed.get() || !self.is_option_type(ty) {
             return ty;
         }

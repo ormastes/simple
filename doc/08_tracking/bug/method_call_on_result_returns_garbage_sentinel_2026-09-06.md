@@ -124,3 +124,9 @@ mirrored in the self-hosted compiler; no seed rebuild was performed in this lane
 ## Fix 2026-11-29 (p3, work/p3-result-sentinel-20261129)
 
 Seed: `reject_unknown_result_method` in `hir/lower/expr/mod.rs` raises `LowerError::ResultMethodNotFound` (strict marker, not demotable to the interpreter) for a method that is not a Result member and is declared by no impl/trait/function. Self-hosted: `result_builtin_method_name` guard in `30.types/type_infer/inference_expr_calls.spl`. Pin: `unknown_method_on_result_is_rejected`. Status fix-implemented-verification-pending; the pure-Simple edit is unrun (no self-hosted binary here).
+
+### Review follow-up 2026-11-29
+
+- UFCS free functions (`fn describe(r: Result<..>)` called as `r.describe()`) are admitted: the seed check now also matches BARE names (`k == method`, `f.name == method`, `imported_fn_owners`, `fn_param_defaults`). Pin: `ufcs_free_function_on_result_is_not_rejected`. The pure-Simple guard sits behind `not has_resolved_method`, and UFCS free functions resolve as `FreeFunction`, so they already escape it.
+- A Result type that came from a suffix-GUESSED method return is now tagged in `suffix_guessed_return_types` and never rejected.
+- **Known limit:** the "declared anywhere" escape is loose. Any loaded module declaring a same-named method (e.g. `X.len`) re-admits `r.len()`, so the fix mostly fires in import-free programs and does not yet cover the full stdlib-loaded case. Tightening needs receiver-typed resolution (follow-up).

@@ -2452,3 +2452,11 @@ fn unknown_method_on_result_is_rejected() {
             .unwrap_or_else(|e| panic!("`{body}` must lower: {e}"));
     }
 }
+
+// A free function taking a Result as its first parameter is reachable through
+// UFCS (`r.describe()`); the unknown-method check must admit its bare name.
+#[test]
+fn ufcs_free_function_on_result_is_not_rejected() {
+    let src = "fn mk(ok: bool) -> Result<i64, text>:\n    if ok:\n        Ok(42)\n    else:\n        Err(\"nope\")\n\nfn describe(r: Result<i64, text>) -> text:\n    \"result\"\n\nfn use_it() -> text:\n    val r = mk(true)\n    return r.describe()\n";
+    parse_and_lower(src).unwrap_or_else(|e| panic!("UFCS free function on a Result must lower: {e}"));
+}
