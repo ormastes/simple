@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 14 | 14 | 0 | 0 |
+| 15 | 15 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -708,12 +708,54 @@ expect(split).to_start_with("tok-v1-fnv64:")
 
 </details>
 
+### token fingerprints and block structure
+
+#### separates block structure and leading indentation from spacing and line breaks
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Fingerprint two statements on separate lines and on one line
+   - Expected: two_lines equals `one_line)  # oracle: Newline tokens are not recorded, so the line break betwe... (full value in folded executable source)`
+- Fingerprint a block-bodied declaration and an inline one
+   - Expected: block == inline is false
+- Fingerprint the same block at two indent depths and with leading indentation
+   - Expected: block equals `deeper)  # oracle: indent depth does not count, only the structure`
+   - Expected: leading == collection_declaration_token_fingerprint("val a = 1") is false
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 14 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-012
+step("Fingerprint two statements on separate lines and on one line")
+val two_lines = collection_declaration_token_fingerprint("val a = 1\nval b = 2")
+val one_line = collection_declaration_token_fingerprint("val a = 1 val b = 2")
+expect(two_lines).to_equal(one_line)  # oracle: Newline tokens are not recorded, so the line break between statements is not part of identity
+step("Fingerprint a block-bodied declaration and an inline one")
+val block = collection_declaration_token_fingerprint("fn f():\n    1")
+val inline = collection_declaration_token_fingerprint("fn f(): 1")
+expect(block == inline).to_equal(false)  # oracle: the block form emits Indent and Dedent tokens that the inline form lacks
+step("Fingerprint the same block at two indent depths and with leading indentation")
+val deeper = collection_declaration_token_fingerprint("fn f():\n        1")
+expect(block).to_equal(deeper)  # oracle: indent depth does not count, only the structure
+val leading = collection_declaration_token_fingerprint("    val a = 1")
+expect(leading == collection_declaration_token_fingerprint("val a = 1")).to_equal(false)  # oracle: leading indentation counts
+```
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 14 |
-| Active scenarios | 14 |
+| Total scenarios | 15 |
+| Active scenarios | 15 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -732,15 +774,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `9006b52cf832499d434797715cc3691694b543e23f5b1bd08f115c64bcb9f157`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `476f5dc8eabfa60923e03cadd1444daa9e794aec9c2a84483cccc40033e7ccae`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `9006b52cf832499d434797715cc3691694b543e23f5b1bd08f115c64bcb9f157`.
+Source SHA-256: `476f5dc8eabfa60923e03cadd1444daa9e794aec9c2a84483cccc40033e7ccae`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `9006b52cf832499d434797715cc3691694b543e23f5b1bd08f115c64bcb9f157`  
+Source SHA-256: `476f5dc8eabfa60923e03cadd1444daa9e794aec9c2a84483cccc40033e7ccae`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **95/100**; effective score: **95/100**; blockers: **0**.
 

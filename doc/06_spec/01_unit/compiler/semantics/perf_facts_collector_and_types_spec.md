@@ -459,13 +459,13 @@ expect(registry.lookup(31).?).to_equal(false)  # oracle: only id 30 was register
 
 
 - Corrupt one identity or evidence field at a time
-   - Expected: cs_registry_errors(cs_summary(-1)) equals `1)  # oracle: negative symbol ids are invalid`
-   - Expected: cs_registry_errors(arity) equals `1)  # oracle: negative arity is invalid`
-   - Expected: cs_registry_errors(version) equals `1)  # oracle: the row version must equal the registry version`
-   - Expected: cs_registry_errors(name) equals `1)  # oracle: a nameless row has no verification evidence`
-   - Expected: cs_registry_errors(provenance) equals `1)  # oracle: provenance is required`
-   - Expected: cs_registry_errors(signature) equals `1)  # oracle: a signature fingerprint is required`
-   - Expected: cs_registry_errors(receipt) equals `1)  # oracle: an evidence receipt is required`
+   - Expected: cs_registry_error(cs_summary(-1)) equals `"operation metadata has invalid symbol id: Array.contains")  # oracle: negati... (full value in folded executable source)`
+   - Expected: cs_registry_error(arity) equals `"operation metadata has invalid argument count: Array.contains")  # oracle: n... (full value in folded executable source)`
+   - Expected: cs_registry_error(version) equals `"operation metadata version mismatch: Array.contains")  # oracle: the row ver... (full value in folded executable source)`
+   - Expected: cs_registry_error(name) equals `"operation metadata lacks verification evidence: ")  # oracle: a nameless row... (full value in folded executable source)`
+   - Expected: cs_registry_error(provenance) equals `"operation metadata lacks verification evidence: Array.contains")  # oracle: ... (full value in folded executable source)`
+   - Expected: cs_registry_error(signature) equals `"operation metadata lacks verification evidence: Array.contains")  # oracle: ... (full value in folded executable source)`
+   - Expected: cs_registry_error(receipt) equals `"operation metadata lacks verification evidence: Array.contains")  # oracle: ... (full value in folded executable source)`
 
 
 <details>
@@ -477,25 +477,25 @@ Reproduction: this block contains the complete executable scenario source.
 ```simple
 # @req REQ-010 REQ-023
 step("Corrupt one identity or evidence field at a time")
-expect(cs_registry_errors(cs_summary(-1))).to_equal(1)  # oracle: negative symbol ids are invalid
+expect(cs_registry_error(cs_summary(-1))).to_equal("operation metadata has invalid symbol id: Array.contains")  # oracle: negative symbol ids are invalid
 var arity = cs_summary(30)
 arity.explicit_argument_count = -1
-expect(cs_registry_errors(arity)).to_equal(1)  # oracle: negative arity is invalid
+expect(cs_registry_error(arity)).to_equal("operation metadata has invalid argument count: Array.contains")  # oracle: negative arity is invalid
 var version = cs_summary(30)
 version.metadata_version = "v0"
-expect(cs_registry_errors(version)).to_equal(1)  # oracle: the row version must equal the registry version
+expect(cs_registry_error(version)).to_equal("operation metadata version mismatch: Array.contains")  # oracle: the row version must equal the registry version
 var name = cs_summary(30)
 name.stable_name = ""
-expect(cs_registry_errors(name)).to_equal(1)  # oracle: a nameless row has no verification evidence
+expect(cs_registry_error(name)).to_equal("operation metadata lacks verification evidence: ")  # oracle: a nameless row has no verification evidence
 var provenance = cs_summary(30)
 provenance.provenance = ""
-expect(cs_registry_errors(provenance)).to_equal(1)  # oracle: provenance is required
+expect(cs_registry_error(provenance)).to_equal("operation metadata lacks verification evidence: Array.contains")  # oracle: provenance is required
 var signature = cs_summary(30)
 signature.signature_fingerprint = ""
-expect(cs_registry_errors(signature)).to_equal(1)  # oracle: a signature fingerprint is required
+expect(cs_registry_error(signature)).to_equal("operation metadata lacks verification evidence: Array.contains")  # oracle: a signature fingerprint is required
 var receipt = cs_summary(30)
 receipt.evidence_receipt = ""
-expect(cs_registry_errors(receipt)).to_equal(1)  # oracle: an evidence receipt is required
+expect(cs_registry_error(receipt)).to_equal("operation metadata lacks verification evidence: Array.contains")  # oracle: an evidence receipt is required
 ```
 
 </details>
@@ -507,19 +507,19 @@ expect(cs_registry_errors(receipt)).to_equal(1)  # oracle: an evidence receipt i
 
 
 - Mark each classification field unknown or out of range
-   - Expected: cs_registry_errors(unknown_effects) equals `1)  # oracle: unknown effects are incomplete`
-   - Expected: cs_registry_errors(receiver) equals `1)  # oracle: an unknown receiver is incomplete`
-   - Expected: cs_registry_errors(operation) equals `1)  # oracle: an unknown operation is incomplete`
-   - Expected: cs_registry_errors(cost) equals `1)  # oracle: an unknown cost is incomplete`
-   - Expected: cs_registry_errors(exact) equals `1)  # oracle: a negative exact cardinality is impossible`
-   - Expected: cs_registry_errors(card_unknown) equals `1)  # oracle: an unknown cardinality is incomplete`
-   - Expected: cs_registry_errors(repeated) equals `1)  # oracle: a negative repeat count is impossible`
-   - Expected: cs_registry_errors(enum_unknown) equals `1)  # oracle: an unknown enumeration class is incomplete`
-   - Expected: cs_registry_errors(alloc_unknown) equals `1)  # oracle: an unknown allocation class is incomplete`
+   - Expected: cs_registry_error(unknown_effects) equals `"operation metadata is incomplete or contradictory: Array.contains")  # oracl... (full value in folded executable source)`
+   - Expected: cs_registry_error(receiver) equals `"operation metadata is incomplete or contradictory: Array.contains")  # oracl... (full value in folded executable source)`
+   - Expected: cs_registry_error(operation) equals `"operation metadata is incomplete or contradictory: Array.contains")  # oracl... (full value in folded executable source)`
+   - Expected: cs_registry_error(cost) equals `"operation metadata is incomplete or contradictory: Array.contains")  # oracl... (full value in folded executable source)`
+   - Expected: cs_registry_error(exact) equals `"operation metadata is incomplete or contradictory: Array.contains")  # oracl... (full value in folded executable source)`
+   - Expected: cs_registry_error(card_unknown) equals `"operation metadata is incomplete or contradictory: Array.contains")  # oracl... (full value in folded executable source)`
+   - Expected: cs_registry_error(repeated) equals `"operation metadata is incomplete or contradictory: Array.contains")  # oracl... (full value in folded executable source)`
+   - Expected: cs_registry_error(enum_unknown) equals `"operation metadata is incomplete or contradictory: Array.contains")  # oracl... (full value in folded executable source)`
+   - Expected: cs_registry_error(alloc_unknown) equals `"operation metadata is incomplete or contradictory: Array.contains")  # oracl... (full value in folded executable source)`
 - Declare allocation class and allocates flag in contradiction, then in agreement
-   - Expected: cs_registry_errors(none_allocating) equals `1)  # oracle: allocation none contradicts allocates=true`
-   - Expected: cs_registry_errors(quiet) equals `1)  # oracle: an allocating class without allocates=true contradicts itself`
-   - Expected: cs_registry_errors(quiet) equals `0)  # oracle: agreement makes the same row valid`
+   - Expected: cs_registry_error(none_allocating) equals `"operation metadata is incomplete or contradictory: Array.contains")  # oracl... (full value in folded executable source)`
+   - Expected: cs_registry_error(quiet) equals `"operation metadata is incomplete or contradictory: Array.contains")  # oracl... (full value in folded executable source)`
+   - Expected: cs_registry_error(quiet) equals `"")  # oracle: agreement makes the same row valid`
 
 
 <details>
@@ -533,41 +533,41 @@ Reproduction: this block contains the complete executable scenario source.
 step("Mark each classification field unknown or out of range")
 var unknown_effects = cs_summary(30)
 unknown_effects.effects.unknown = true
-expect(cs_registry_errors(unknown_effects)).to_equal(1)  # oracle: unknown effects are incomplete
+expect(cs_registry_error(unknown_effects)).to_equal("operation metadata is incomplete or contradictory: Array.contains")  # oracle: unknown effects are incomplete
 var receiver = cs_summary(30)
 receiver.expected_receiver = HirPerfReceiverKind.Unknown("r")
-expect(cs_registry_errors(receiver)).to_equal(1)  # oracle: an unknown receiver is incomplete
+expect(cs_registry_error(receiver)).to_equal("operation metadata is incomplete or contradictory: Array.contains")  # oracle: an unknown receiver is incomplete
 var operation = cs_summary(30)
 operation.operation = HirPerfOperationKind.Unknown("o")
-expect(cs_registry_errors(operation)).to_equal(1)  # oracle: an unknown operation is incomplete
+expect(cs_registry_error(operation)).to_equal("operation metadata is incomplete or contradictory: Array.contains")  # oracle: an unknown operation is incomplete
 var cost = cs_summary(30)
 cost.cost = HirPerfCostClass.Unknown("c")
-expect(cs_registry_errors(cost)).to_equal(1)  # oracle: an unknown cost is incomplete
+expect(cs_registry_error(cost)).to_equal("operation metadata is incomplete or contradictory: Array.contains")  # oracle: an unknown cost is incomplete
 var exact = cs_summary(30)
 exact.output_cardinality = HirPerfCardinality.Exact(-1)
-expect(cs_registry_errors(exact)).to_equal(1)  # oracle: a negative exact cardinality is impossible
+expect(cs_registry_error(exact)).to_equal("operation metadata is incomplete or contradictory: Array.contains")  # oracle: a negative exact cardinality is impossible
 var card_unknown = cs_summary(30)
 card_unknown.output_cardinality = HirPerfCardinality.Unknown("c")
-expect(cs_registry_errors(card_unknown)).to_equal(1)  # oracle: an unknown cardinality is incomplete
+expect(cs_registry_error(card_unknown)).to_equal("operation metadata is incomplete or contradictory: Array.contains")  # oracle: an unknown cardinality is incomplete
 var repeated = cs_summary(30)
 repeated.enumeration = HirPerfEnumerationClass.Repeated(-2)
-expect(cs_registry_errors(repeated)).to_equal(1)  # oracle: a negative repeat count is impossible
+expect(cs_registry_error(repeated)).to_equal("operation metadata is incomplete or contradictory: Array.contains")  # oracle: a negative repeat count is impossible
 var enum_unknown = cs_summary(30)
 enum_unknown.enumeration = HirPerfEnumerationClass.Unknown
-expect(cs_registry_errors(enum_unknown)).to_equal(1)  # oracle: an unknown enumeration class is incomplete
+expect(cs_registry_error(enum_unknown)).to_equal("operation metadata is incomplete or contradictory: Array.contains")  # oracle: an unknown enumeration class is incomplete
 var alloc_unknown = cs_summary(30)
 alloc_unknown.allocation = HirPerfAllocationClass.Unknown
-expect(cs_registry_errors(alloc_unknown)).to_equal(1)  # oracle: an unknown allocation class is incomplete
+expect(cs_registry_error(alloc_unknown)).to_equal("operation metadata is incomplete or contradictory: Array.contains")  # oracle: an unknown allocation class is incomplete
 step("Declare allocation class and allocates flag in contradiction, then in agreement")
 var none_allocating = cs_summary(30)
 none_allocating.effects.allocates = true
-expect(cs_registry_errors(none_allocating)).to_equal(1)  # oracle: allocation none contradicts allocates=true
+expect(cs_registry_error(none_allocating)).to_equal("operation metadata is incomplete or contradictory: Array.contains")  # oracle: allocation none contradicts allocates=true
 for klass in [HirPerfAllocationClass.InitOnly, HirPerfAllocationClass.BoundedPool, HirPerfAllocationClass.Unbounded]:
     var quiet = cs_summary(30)
     quiet.allocation = klass
-    expect(cs_registry_errors(quiet)).to_equal(1)  # oracle: an allocating class without allocates=true contradicts itself
+    expect(cs_registry_error(quiet)).to_equal("operation metadata is incomplete or contradictory: Array.contains")  # oracle: an allocating class without allocates=true contradicts itself
     quiet.effects.allocates = true
-    expect(cs_registry_errors(quiet)).to_equal(0)  # oracle: agreement makes the same row valid
+    expect(cs_registry_error(quiet)).to_equal("")  # oracle: agreement makes the same row valid
 ```
 
 </details>
@@ -579,11 +579,11 @@ for klass in [HirPerfAllocationClass.InitOnly, HirPerfAllocationClass.BoundedPoo
 
 
 - Register one row per remaining operation, receiver, cost, cardinality and enumeration variant
-   - Expected: cs_registry_errors(row) equals `0)  # oracle: every named operation kind is admissible`
-   - Expected: cs_registry_errors(row) equals `0)  # oracle: every named receiver kind is admissible`
-   - Expected: cs_registry_errors(row) equals `0)  # oracle: every named cost class is admissible`
-   - Expected: cs_registry_errors(row) equals `0)  # oracle: every relational cardinality is admissible`
-   - Expected: cs_registry_errors(row) equals `0)  # oracle: every known enumeration class is admissible`
+   - Expected: cs_registry_error(row) equals `"")  # oracle: every named operation kind is admissible`
+   - Expected: cs_registry_error(row) equals `"")  # oracle: every named receiver kind is admissible`
+   - Expected: cs_registry_error(row) equals `"")  # oracle: every named cost class is admissible`
+   - Expected: cs_registry_error(row) equals `"")  # oracle: every relational cardinality is admissible`
+   - Expected: cs_registry_error(row) equals `"")  # oracle: every known enumeration class is admissible`
 
 
 <details>
@@ -601,25 +601,25 @@ for op in [HirPerfOperationKind.Map, HirPerfOperationKind.Filter, HirPerfOperati
         HirPerfOperationKind.Append, HirPerfOperationKind.Enumerate]:
     var row = cs_summary(30)
     row.operation = op
-    expect(cs_registry_errors(row)).to_equal(0)  # oracle: every named operation kind is admissible
+    expect(cs_registry_error(row)).to_equal("")  # oracle: every named operation kind is admissible
 for rk in [HirPerfReceiverKind.Slice, HirPerfReceiverKind.Dict, HirPerfReceiverKind.Text,
         HirPerfReceiverKind.Tuple, HirPerfReceiverKind.Named(4)]:
     var row = cs_summary(30)
     row.expected_receiver = rk
-    expect(cs_registry_errors(row)).to_equal(0)  # oracle: every named receiver kind is admissible
+    expect(cs_registry_error(row)).to_equal("")  # oracle: every named receiver kind is admissible
 for ck in [HirPerfCostClass.Constant, HirPerfCostClass.AmortizedConstant,
         HirPerfCostClass.ExpectedConstant, HirPerfCostClass.NLogNReceiver]:
     var row = cs_summary(30)
     row.cost = ck
-    expect(cs_registry_errors(row)).to_equal(0)  # oracle: every named cost class is admissible
+    expect(cs_registry_error(row)).to_equal("")  # oracle: every named cost class is admissible
 for card in [HirPerfCardinality.SameAsReceiver, HirPerfCardinality.AtMostReceiver, HirPerfCardinality.Product]:
     var row = cs_summary(30)
     row.output_cardinality = card
-    expect(cs_registry_errors(row)).to_equal(0)  # oracle: every relational cardinality is admissible
+    expect(cs_registry_error(row)).to_equal("")  # oracle: every relational cardinality is admissible
 for en in [HirPerfEnumerationClass.None, HirPerfEnumerationClass.Repeated(2), HirPerfEnumerationClass.InputDependent]:
     var row = cs_summary(30)
     row.enumeration = en
-    expect(cs_registry_errors(row)).to_equal(0)  # oracle: every known enumeration class is admissible
+    expect(cs_registry_error(row)).to_equal("")  # oracle: every known enumeration class is admissible
 ```
 
 </details>
@@ -685,15 +685,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `7d79ae20f88db5b768d3a40aa66c505f9e7223bf6e67467bdce2f826effa2378`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `06db6bf974c6d381ed010071873afb5552c77fd2c7f88aa89a0dfc9e73555fe5`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `7d79ae20f88db5b768d3a40aa66c505f9e7223bf6e67467bdce2f826effa2378`.
+Source SHA-256: `06db6bf974c6d381ed010071873afb5552c77fd2c7f88aa89a0dfc9e73555fe5`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `7d79ae20f88db5b768d3a40aa66c505f9e7223bf6e67467bdce2f826effa2378`  
+Source SHA-256: `06db6bf974c6d381ed010071873afb5552c77fd2c7f88aa89a0dfc9e73555fe5`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **98/100**; effective score: **98/100**; blockers: **0**.
 

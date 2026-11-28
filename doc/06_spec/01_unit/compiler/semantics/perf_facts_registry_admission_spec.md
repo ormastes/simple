@@ -399,44 +399,82 @@ expect(ra_error(quiet.replace("materializes: true", "materializes: false"))).to_
 - invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
 
 
-- Decode all twelve operation names
-   - Expected: _registry_operation(name).is_ok() is true
+- Decode all twelve operation names to their variants
+   - Expected: _registry_operation("map").unwrap() equals `HirPerfOperationKind.Map`
+   - Expected: _registry_operation("filter").unwrap() equals `HirPerfOperationKind.Filter`
    - Expected: _registry_operation("flat-map").unwrap() equals `HirPerfOperationKind.FlatMap`
-- Decode the five receivers and five costs
-   - Expected: _registry_receiver(name).is_ok() is true
-   - Expected: _registry_cost(name).is_ok() is true
-   - Expected: _registry_cost("n-log-n").unwrap() equals `HirPerfCostClass.NLogNReceiver`
-- Decode the four allocation classes
-   - Expected: _registry_allocation(name).is_ok() is true
+   - Expected: _registry_operation("distinct-by").unwrap() equals `HirPerfOperationKind.DistinctBy`
+   - Expected: _registry_operation("collect-array").unwrap() equals `HirPerfOperationKind.CollectArray`
+   - Expected: _registry_operation("contains-lookup").unwrap() equals `HirPerfOperationKind.ContainsLookup`
+   - Expected: _registry_operation("linear-lookup").unwrap() equals `HirPerfOperationKind.LinearLookup`
+   - Expected: _registry_operation("indexed-lookup").unwrap() equals `HirPerfOperationKind.IndexedLookup`
+   - Expected: _registry_operation("materialize").unwrap() equals `HirPerfOperationKind.Materialize`
+   - Expected: _registry_operation("sort").unwrap() equals `HirPerfOperationKind.Sort`
+   - Expected: _registry_operation("append").unwrap() equals `HirPerfOperationKind.Append`
+   - Expected: _registry_operation("enumerate").unwrap() equals `HirPerfOperationKind.Enumerate)  # oracle: each of the twelve spellings maps ... (full value in folded executable source)`
+- Decode the five receivers and five costs to their variants
+   - Expected: _registry_receiver("array").unwrap() equals `HirPerfReceiverKind.Array`
+   - Expected: _registry_receiver("slice").unwrap() equals `HirPerfReceiverKind.Slice`
+   - Expected: _registry_receiver("dict").unwrap() equals `HirPerfReceiverKind.Dict`
+   - Expected: _registry_receiver("text").unwrap() equals `HirPerfReceiverKind.Text`
+   - Expected: _registry_receiver("tuple").unwrap() equals `HirPerfReceiverKind.Tuple)  # oracle: five receiver spellings, five variants`
+   - Expected: _registry_cost("constant").unwrap() equals `HirPerfCostClass.Constant`
+   - Expected: _registry_cost("amortized-constant").unwrap() equals `HirPerfCostClass.AmortizedConstant`
+   - Expected: _registry_cost("expected-constant").unwrap() equals `HirPerfCostClass.ExpectedConstant`
+   - Expected: _registry_cost("linear").unwrap() equals `HirPerfCostClass.LinearReceiver`
+   - Expected: _registry_cost("n-log-n").unwrap() equals `HirPerfCostClass.NLogNReceiver)  # oracle: five cost spellings, five variants`
+- Decode the four allocation classes to their variants
+   - Expected: _registry_allocation("none").unwrap() equals `HirPerfAllocationClass.None`
    - Expected: _registry_allocation("init-only").unwrap() equals `HirPerfAllocationClass.InitOnly`
-   - Expected: _registry_allocation("heap").is_err() is true
+   - Expected: _registry_allocation("bounded-pool").unwrap() equals `HirPerfAllocationClass.BoundedPool`
+   - Expected: _registry_allocation("unbounded").unwrap() equals `HirPerfAllocationClass.Unbounded)  # oracle: four allocation spellings, four ... (full value in folded executable source)`
+   - Expected: _registry_operation("zip").unwrap_err() equals `collection-registry-operation-unsupported`
+   - Expected: _registry_receiver("set").unwrap_err() equals `collection-registry-receiver-unsupported`
+   - Expected: _registry_cost("cubic").unwrap_err() equals `collection-registry-cost-unsupported`
+   - Expected: _registry_allocation("heap").unwrap_err() equals `collection-registry-allocation-unsupported`
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 18 lines folded for reproduction.
+Runnable source: 34 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-012
-step("Decode all twelve operation names")
-val operations = ["map", "filter", "flat-map", "distinct-by", "collect-array",
-    "contains-lookup", "linear-lookup", "indexed-lookup", "materialize", "sort", "append", "enumerate"]
-for name in operations:
-    expect(_registry_operation(name).is_ok()).to_equal(true)  # oracle: all twelve names in the schema table decode
+step("Decode all twelve operation names to their variants")
+expect(_registry_operation("map").unwrap()).to_equal(HirPerfOperationKind.Map)
+expect(_registry_operation("filter").unwrap()).to_equal(HirPerfOperationKind.Filter)
 expect(_registry_operation("flat-map").unwrap()).to_equal(HirPerfOperationKind.FlatMap)
-step("Decode the five receivers and five costs")
-for name in ["array", "slice", "dict", "text", "tuple"]:
-    expect(_registry_receiver(name).is_ok()).to_equal(true)  # oracle: five receiver spellings exist
-for name in ["constant", "amortized-constant", "expected-constant", "linear", "n-log-n"]:
-    expect(_registry_cost(name).is_ok()).to_equal(true)  # oracle: five cost spellings exist
-expect(_registry_cost("n-log-n").unwrap()).to_equal(HirPerfCostClass.NLogNReceiver)
-step("Decode the four allocation classes")
-for name in ["none", "init-only", "bounded-pool", "unbounded"]:
-    expect(_registry_allocation(name).is_ok()).to_equal(true)  # oracle: four allocation spellings exist
+expect(_registry_operation("distinct-by").unwrap()).to_equal(HirPerfOperationKind.DistinctBy)
+expect(_registry_operation("collect-array").unwrap()).to_equal(HirPerfOperationKind.CollectArray)
+expect(_registry_operation("contains-lookup").unwrap()).to_equal(HirPerfOperationKind.ContainsLookup)
+expect(_registry_operation("linear-lookup").unwrap()).to_equal(HirPerfOperationKind.LinearLookup)
+expect(_registry_operation("indexed-lookup").unwrap()).to_equal(HirPerfOperationKind.IndexedLookup)
+expect(_registry_operation("materialize").unwrap()).to_equal(HirPerfOperationKind.Materialize)
+expect(_registry_operation("sort").unwrap()).to_equal(HirPerfOperationKind.Sort)
+expect(_registry_operation("append").unwrap()).to_equal(HirPerfOperationKind.Append)
+expect(_registry_operation("enumerate").unwrap()).to_equal(HirPerfOperationKind.Enumerate)  # oracle: each of the twelve spellings maps to its own variant
+step("Decode the five receivers and five costs to their variants")
+expect(_registry_receiver("array").unwrap()).to_equal(HirPerfReceiverKind.Array)
+expect(_registry_receiver("slice").unwrap()).to_equal(HirPerfReceiverKind.Slice)
+expect(_registry_receiver("dict").unwrap()).to_equal(HirPerfReceiverKind.Dict)
+expect(_registry_receiver("text").unwrap()).to_equal(HirPerfReceiverKind.Text)
+expect(_registry_receiver("tuple").unwrap()).to_equal(HirPerfReceiverKind.Tuple)  # oracle: five receiver spellings, five variants
+expect(_registry_cost("constant").unwrap()).to_equal(HirPerfCostClass.Constant)
+expect(_registry_cost("amortized-constant").unwrap()).to_equal(HirPerfCostClass.AmortizedConstant)
+expect(_registry_cost("expected-constant").unwrap()).to_equal(HirPerfCostClass.ExpectedConstant)
+expect(_registry_cost("linear").unwrap()).to_equal(HirPerfCostClass.LinearReceiver)
+expect(_registry_cost("n-log-n").unwrap()).to_equal(HirPerfCostClass.NLogNReceiver)  # oracle: five cost spellings, five variants
+step("Decode the four allocation classes to their variants")
+expect(_registry_allocation("none").unwrap()).to_equal(HirPerfAllocationClass.None)
 expect(_registry_allocation("init-only").unwrap()).to_equal(HirPerfAllocationClass.InitOnly)
-expect(_registry_allocation("heap").is_err()).to_equal(true)
+expect(_registry_allocation("bounded-pool").unwrap()).to_equal(HirPerfAllocationClass.BoundedPool)
+expect(_registry_allocation("unbounded").unwrap()).to_equal(HirPerfAllocationClass.Unbounded)  # oracle: four allocation spellings, four variants
+expect(_registry_operation("zip").unwrap_err()).to_equal("collection-registry-operation-unsupported")
+expect(_registry_receiver("set").unwrap_err()).to_equal("collection-registry-receiver-unsupported")
+expect(_registry_cost("cubic").unwrap_err()).to_equal("collection-registry-cost-unsupported")
+expect(_registry_allocation("heap").unwrap_err()).to_equal("collection-registry-allocation-unsupported")
 ```
 
 </details>
@@ -449,19 +487,19 @@ expect(_registry_allocation("heap").is_err()).to_equal(true)
 
 - Decode exact cardinality with a payload
    - Expected: _registry_cardinality("exact", 3).unwrap() equals `HirPerfCardinality.Exact(3))  # oracle: exact carries its own count`
-   - Expected: _registry_cardinality("exact", -4).is_err() is true
+   - Expected: _registry_cardinality("exact", -4).unwrap_err() equals `"collection-registry-cardinality-invalid")  # oracle: an exact cardinality ca... (full value in folded executable source)`
 - Decode relational cardinalities, which must carry the -1 sentinel
    - Expected: _registry_cardinality("same-as-receiver", -1).unwrap() equals `HirPerfCardinality.SameAsReceiver`
    - Expected: _registry_cardinality("at-most-receiver", -1).unwrap() equals `HirPerfCardinality.AtMostReceiver`
    - Expected: _registry_cardinality("product", -1).unwrap() equals `HirPerfCardinality.Product`
-   - Expected: _registry_cardinality("product", 2).is_err() is true
+   - Expected: _registry_cardinality("product", 2).unwrap_err() equals `"collection-registry-cardinality-invalid")  # oracle: a payload on a relation... (full value in folded executable source)`
 - Decode enumeration classes
    - Expected: _registry_enumeration("repeated", 5).unwrap() equals `HirPerfEnumerationClass.Repeated(5))  # oracle: repeated carries its count`
-   - Expected: _registry_enumeration("repeated", -3).is_err() is true
+   - Expected: _registry_enumeration("repeated", -3).unwrap_err() equals `"collection-registry-enumeration-invalid")  # oracle: a repeat count cannot b... (full value in folded executable source)`
    - Expected: _registry_enumeration("none", -1).unwrap() equals `HirPerfEnumerationClass.None`
    - Expected: _registry_enumeration("once", -1).unwrap() equals `HirPerfEnumerationClass.Once`
    - Expected: _registry_enumeration("input-dependent", -1).unwrap() equals `HirPerfEnumerationClass.InputDependent`
-   - Expected: _registry_enumeration("once", 2).is_err() is true
+   - Expected: _registry_enumeration("once", 2).unwrap_err() equals `"collection-registry-enumeration-invalid")  # oracle: a payload on a non-repe... (full value in folded executable source)`
 
 
 <details>
@@ -474,19 +512,19 @@ Reproduction: this block contains the complete executable scenario source.
 # @req REQ-012
 step("Decode exact cardinality with a payload")
 expect(_registry_cardinality("exact", 3).unwrap()).to_equal(HirPerfCardinality.Exact(3))  # oracle: exact carries its own count
-expect(_registry_cardinality("exact", -4).is_err()).to_equal(true)  # oracle: an exact cardinality cannot be negative
+expect(_registry_cardinality("exact", -4).unwrap_err()).to_equal("collection-registry-cardinality-invalid")  # oracle: an exact cardinality cannot be negative
 step("Decode relational cardinalities, which must carry the -1 sentinel")
 expect(_registry_cardinality("same-as-receiver", -1).unwrap()).to_equal(HirPerfCardinality.SameAsReceiver)
 expect(_registry_cardinality("at-most-receiver", -1).unwrap()).to_equal(HirPerfCardinality.AtMostReceiver)
 expect(_registry_cardinality("product", -1).unwrap()).to_equal(HirPerfCardinality.Product)
-expect(_registry_cardinality("product", 2).is_err()).to_equal(true)  # oracle: a payload on a relational cardinality is invalid
+expect(_registry_cardinality("product", 2).unwrap_err()).to_equal("collection-registry-cardinality-invalid")  # oracle: a payload on a relational cardinality is invalid
 step("Decode enumeration classes")
 expect(_registry_enumeration("repeated", 5).unwrap()).to_equal(HirPerfEnumerationClass.Repeated(5))  # oracle: repeated carries its count
-expect(_registry_enumeration("repeated", -3).is_err()).to_equal(true)  # oracle: a repeat count cannot be negative
+expect(_registry_enumeration("repeated", -3).unwrap_err()).to_equal("collection-registry-enumeration-invalid")  # oracle: a repeat count cannot be negative
 expect(_registry_enumeration("none", -1).unwrap()).to_equal(HirPerfEnumerationClass.None)
 expect(_registry_enumeration("once", -1).unwrap()).to_equal(HirPerfEnumerationClass.Once)
 expect(_registry_enumeration("input-dependent", -1).unwrap()).to_equal(HirPerfEnumerationClass.InputDependent)
-expect(_registry_enumeration("once", 2).is_err()).to_equal(true)  # oracle: a payload on a non-repeated class is invalid
+expect(_registry_enumeration("once", 2).unwrap_err()).to_equal("collection-registry-enumeration-invalid")  # oracle: a payload on a non-repeated class is invalid
 ```
 
 </details>
@@ -498,7 +536,7 @@ expect(_registry_enumeration("once", 2).is_err()).to_equal(true)  # oracle: a pa
 
 
 - Read fields from a non-object value
-   - Expected: _registry_fields(SdnValue.Null, ["a"]).is_err() is true
+   - Expected: _registry_fields(SdnValue.Null, ["a"]).unwrap_err() equals `"collection-registry-object-required")  # oracle: only objects have fields`
 - Compare two rows whose joined text would collide without length prefixes
    - Expected: _registry_row_identity(left) == _registry_row_identity(right) is false
 
@@ -512,7 +550,7 @@ Reproduction: this block contains the complete executable scenario source.
 ```simple
 # @req REQ-012
 step("Read fields from a non-object value")
-expect(_registry_fields(SdnValue.Null, ["a"]).is_err()).to_equal(true)  # oracle: only objects have fields
+expect(_registry_fields(SdnValue.Null, ["a"]).unwrap_err()).to_equal("collection-registry-object-required")  # oracle: only objects have fields
 step("Compare two rows whose joined text would collide without length prefixes")
 val snapshot = collection_registry_parse(ra_source()).unwrap()
 var left = snapshot.rows[0]
@@ -863,15 +901,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `732b97e942703f33277c2debb4f8f7bfc9f12ba9a0691ed1d7390c58fe6f6f10`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `0c7e97a1357c9379c5bc2adac1987190dbc1aecfc0fbeae6784628e900d0ea66`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `732b97e942703f33277c2debb4f8f7bfc9f12ba9a0691ed1d7390c58fe6f6f10`.
+Source SHA-256: `0c7e97a1357c9379c5bc2adac1987190dbc1aecfc0fbeae6784628e900d0ea66`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `732b97e942703f33277c2debb4f8f7bfc9f12ba9a0691ed1d7390c58fe6f6f10`  
+Source SHA-256: `0c7e97a1357c9379c5bc2adac1987190dbc1aecfc0fbeae6784628e900d0ea66`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **98/100**; effective score: **98/100**; blockers: **0**.
 

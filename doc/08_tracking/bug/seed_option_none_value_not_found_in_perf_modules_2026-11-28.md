@@ -8,13 +8,12 @@ entry) raises `semantic: class `Option` not found in this scope`. The same
 expression works in a spec file, and `Option.Some(...)` and `case Option.None:`
 patterns work in these modules.
 
-Workaround applied (behaviour preserving): the five value sites now use `None`
-(`resource_contract_verifier_v1.spl` constant folding, `complexity_baseline_diff_v1.spl`
-`_cbd_find_entry`). Root cause (module scope resolution of `Option` for the bare
+Workaround applied (behaviour preserving): the six value sites now use `None`
+(`resource_contract_verifier_v1.spl` lines 163, 169, 176, 189, 193 in constant folding; `complexity_baseline_diff_v1.spl`
+`_cbd_find_entry` line 795). Root cause (module scope resolution of `Option` for the bare
 variant value) is a seed defect, not fixed here.
 
-Unreachable guards found while specifying these modules (no change made):
-- `complexity_baseline_diff_v1.spl` `parse_baseline_json_v1`: `tokens.len() == 0`
-  after a non-blank input cannot occur (the tokenizer emits INVALID tokens).
-- `_cbd_json_read_entries_array`: `out.len() > 16384` cannot be reached because
-  16385 entries exceed the 1 MiB size limit that is checked first.
+Unreachable guard resolved: `parse_baseline_json_v1` `tokens.len() == 0` was
+removed (the first token read already reports unexpected-eof). The
+`out.len() > 16384` bound in `_cbd_json_read_entries_array` is kept as an
+independent bound; 13-key entries make more than 16384 exceed 1 MiB first.
