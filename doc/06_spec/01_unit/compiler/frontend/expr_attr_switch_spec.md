@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 21 | 21 | 0 | 0 |
+| 22 | 22 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -246,13 +246,22 @@ expect(expr_attr_text_round_trips(AttrPlacementV1.Embedded)).to_equal(false)
    - Expected: expr_attr_i64_slot_is(store, 4, 12) is true
    - Expected: expr_attr_i64_slot_is(store, 4, 13) is false
    - Expected: expr_attr_i64_slot_is(store, 5, 0) is false
+- The held count is how many probe nodes read back their own value
+   - Expected: expr_attr_i64_slots_held(store, [4, 5], [12, 0]) equals `1)  # oracle: node 4 matches, node 5 was never stored`
+   - Expected: expr_attr_i64_slots_held(store, [4], [13]) equals `0)  # oracle: the one probe holds 12, not 13`
    - Expected: e equals `a column store builds`
+- A text slot must hold the value and the store must hold the expected number of entries
+   - Expected: expr_attr_text_slot_is(store, 3, "kept", 1) is true
+   - Expected: expr_attr_text_slot_is(store, 3, "lost", 1) is false
+   - Expected: expr_attr_text_slot_is(store, 3, "kept", 2) is false
+   - Expected: expr_attr_text_slot_is(store, 9, "kept", 1) is false
+   - Expected: e equals `a sparse hash store builds`
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 11 lines folded for reproduction.
+Runnable source: 25 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -265,8 +274,52 @@ match attr_store_detached_v1<i64>("spec_probe", AttrPlacementV1.Column):
         expect(expr_attr_i64_slot_is(store, 4, 12)).to_equal(true)
         expect(expr_attr_i64_slot_is(store, 4, 13)).to_equal(false)
         expect(expr_attr_i64_slot_is(store, 5, 0)).to_equal(false)
+        step("The held count is how many probe nodes read back their own value")
+        expect(expr_attr_i64_slots_held(store, [4, 5], [12, 0])).to_equal(1)  # oracle: node 4 matches, node 5 was never stored
+        expect(expr_attr_i64_slots_held(store, [4], [13])).to_equal(0)  # oracle: the one probe holds 12, not 13
     case Err(e):
         expect(e).to_equal("a column store builds")
+match attr_store_detached_v1<text>("spec_probe", AttrPlacementV1.SparseHash):
+    case Ok(s):
+        var store = s
+        val _set = store.set(3, "kept")
+        step("A text slot must hold the value and the store must hold the expected number of entries")
+        expect(expr_attr_text_slot_is(store, 3, "kept", 1)).to_equal(true)
+        expect(expr_attr_text_slot_is(store, 3, "lost", 1)).to_equal(false)
+        expect(expr_attr_text_slot_is(store, 3, "kept", 2)).to_equal(false)
+        expect(expr_attr_text_slot_is(store, 9, "kept", 1)).to_equal(false)
+    case Err(e):
+        expect(e).to_equal("a sparse hash store builds")
+```
+
+</details>
+
+#### fails the self-check when any one observation is wrong
+
+- All five probe values read back, five entries counted, the retire worked and the entry is gone
+   - Expected: expr_attr_round_trip_ok(5, 5, 5, true, true) is true
+- A lost value, a wrong count, a refused retire or a surviving entry each fail it
+   - Expected: expr_attr_round_trip_ok(4, 5, 5, true, true) is false
+   - Expected: expr_attr_round_trip_ok(5, 5, 6, true, true) is false
+   - Expected: expr_attr_round_trip_ok(5, 5, 5, false, true) is false
+   - Expected: expr_attr_round_trip_ok(5, 5, 5, true, false) is false
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 8 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req NODEATTR-SWITCH-04 REQ-NODEATTR-SWITCH-04
+step("All five probe values read back, five entries counted, the retire worked and the entry is gone")
+expect(expr_attr_round_trip_ok(5, 5, 5, true, true)).to_equal(true)
+step("A lost value, a wrong count, a refused retire or a surviving entry each fail it")
+expect(expr_attr_round_trip_ok(4, 5, 5, true, true)).to_equal(false)
+expect(expr_attr_round_trip_ok(5, 5, 6, true, true)).to_equal(false)
+expect(expr_attr_round_trip_ok(5, 5, 5, false, true)).to_equal(false)
+expect(expr_attr_round_trip_ok(5, 5, 5, true, false)).to_equal(false)
 ```
 
 </details>
@@ -984,9 +1037,10 @@ quiet()
 #### keeps stored values across a state take and install and a flat pool dump and restore
 
 - Snapshot round trip with {placement}
-- take hands over the dense values and leaves fresh empty extra and s_val stores behind
+- take hands over the dense values and leaves fresh empty extra, s_val and op stores behind
    - Expected: expr_attr_extra_present() equals `0)  # oracle: nodes populated so far, see build_pool`
    - Expected: expr_attr_s_val_present() equals `0)  # oracle: nodes populated so far, see build_pool`
+   - Expected: expr_attr_op_present() equals `0)  # oracle: the fresh owner holds no op node yet`
    - Expected: expr_attr_extra_present() equals `1)  # oracle: nodes populated so far, see build_pool`
    - Expected: expr_attr_s_val_present() equals `1)  # oracle: nodes populated so far, see build_pool`
    - Expected: expr_attr_op_present() equals `3)  # oracle: nodes populated so far, see build_pool`
@@ -1002,7 +1056,7 @@ quiet()
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 28 lines folded for reproduction.
+Runnable source: 29 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -1012,10 +1066,11 @@ for placement in ["direct", "column", "sparse_hash"]:
     begin("extra=" + placement + ",s_val=" + placement + ",op=" + placement)
     val ids = build_pool()
     val state = expr_store_state_take()
-    step("take hands over the dense values and leaves fresh empty extra and s_val stores behind")
+    step("take hands over the dense values and leaves fresh empty extra, s_val and op stores behind")
     if placement != "direct":
         expect(expr_attr_extra_present()).to_equal(0)  # oracle: nodes populated so far, see build_pool
         expect(expr_attr_s_val_present()).to_equal(0)  # oracle: nodes populated so far, see build_pool
+        expect(expr_attr_op_present()).to_equal(0)  # oracle: the fresh owner holds no op node yet
     expr_store_state_install(state)
     expect_pool_values(ids)
     if placement != "direct":
@@ -1083,8 +1138,8 @@ quiet()
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 21 |
-| Active scenarios | 21 |
+| Total scenarios | 22 |
+| Active scenarios | 22 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -1117,15 +1172,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `3b82f198cfcce1ac25bbfc88a981ff3416d2c5fdced6f7693dfeb66c4545c9f7`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `37e4a7a2f0bc84d30cd2d18d9194d79f54e7dfa95572625c15782d8d5047341f`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `3b82f198cfcce1ac25bbfc88a981ff3416d2c5fdced6f7693dfeb66c4545c9f7`.
+Source SHA-256: `37e4a7a2f0bc84d30cd2d18d9194d79f54e7dfa95572625c15782d8d5047341f`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `3b82f198cfcce1ac25bbfc88a981ff3416d2c5fdced6f7693dfeb66c4545c9f7`  
+Source SHA-256: `37e4a7a2f0bc84d30cd2d18d9194d79f54e7dfa95572625c15782d8d5047341f`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **93/100**; effective score: **93/100**; blockers: **0**.
 
