@@ -18,6 +18,7 @@
 # No locks: a Future is completed once by its single producer and re-polled by
 # its consumer.
 use std.async.future.{Future}
+use std.async.poll.{Poll}
 use std.common.task_runner.fiber_scheduler.{FiberStepV1, fiber_step_yield}
 use compiler.common.config.{Logger}
 use compiler.frontend.frontend.{parse_full_frontend}
@@ -36,4 +37,24 @@ pub fn future_fiber_step_v1<T>(f: Future<T>, when_pending: FiberStepV1) -> Fiber
         return fiber_step_yield()
     when_pending
 
-export parse_async, future_fiber_step_v1
+
+val AWAIT_NOW_MAX_POLLS: i64 = 1000000
+
+fn await_polls<T>(f: Future<T>, max_polls: i64) -> Poll<T>:
+    """Poll `f` at most `max_polls` times; Pending when it has not resolved."""
+    var n = 0
+    while n < max_polls:
+        val p: Poll<T> = f.poll()
+        match p:
+            case Poll.Ready(v): return Poll.Ready(v)
+            case Poll.Pending: n = n + 1
+    Poll.Pending
+
+fn await_now<T>(f: Future<T>) -> T:
+    """Sync-caller bridge: poll `f` until Ready. A future nobody completes is a
+    bug, so the spin is bounded and panics instead of hanging."""
+    match await_polls(f, AWAIT_NOW_MAX_POLLS):
+        case Poll.Ready(v): v
+        case Poll.Pending: panic("await_now: future still pending after {AWAIT_NOW_MAX_POLLS} polls")
+
+export parse_async, future_fiber_step_v1, await_now, await_polls
