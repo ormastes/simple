@@ -29,6 +29,9 @@ val OLD: text = "for k in keys: out.push(count_matches(records, k))"
 val NEW: text = "val out = keys.map(k -> count_matches(records, k))"
 val SRC: text = "fn count_for_all(keys, records):\n    for k in keys: out.push(count_matches(records, k))\n"
 val SEM: text = "sem-v1"
+# Knobs for the scenarios that need a batch with no fingerprint or a fix aimed at another file.
+var BATCH_FP: text = "sem-v1"
+var REP_FILE: text = "src/orders.spl"
 
 fn lb() -> text:
     lsp_json_lb_v1()
@@ -54,11 +57,11 @@ fn ob(kind: text, discharged: bool, reason: text) -> text:
 # One fix. span_end < 0 means "no span": apply must fall back to expected_text.
 fn fix(id: text, rule: text, kind: text, applicability: text, disabled: text, expected: text,
         span_start: i64, span_end: i64) -> text:
-    fix_x(id, rule, kind, applicability, disabled, expected, span_start, span_end, SEM, NEW)
+    fix_x(id, rule, kind, applicability, disabled, expected, span_start, span_end, BATCH_FP, NEW)
 
 fn fix_x(id: text, rule: text, kind: text, applicability: text, disabled: text, expected: text,
         span_start: i64, span_end: i64, sem: text, new_text: text) -> text:
-    var rep: [text] = [pair("file", s(FILE)), pair("new_text", s(new_text)), pair("expected_text", s(expected))]
+    var rep: [text] = [pair("file", s(REP_FILE)), pair("new_text", s(new_text)), pair("expected_text", s(expected))]
     if span_end >= 0:
         rep.push(pair("span", obj([pair("start", span_start.to_text()), pair("end", span_end.to_text()),
             pair("line", "2"), pair("col", "5")])))
@@ -82,7 +85,9 @@ fn diag(id: text, symbol: text, code: text, severity: text, with_cost: bool, fix
 fn diag_x(id: text, symbol: text, code: text, severity: text, cost_mode: i64, fixes: [text]) -> text:
     var fields: [text] = [pair("id", s(id)), pair("severity", s(severity)), pair("code", s(code)),
         pair("category", s("cat")), pair("message", s("msg " + id)), pair("file", s(FILE)),
-        pair("line", "2"), pair("col", "5"), pair("semantic_fingerprint", s(SEM))]
+        pair("line", "2"), pair("col", "5")]
+    if BATCH_FP != "":
+        fields.push(pair("semantic_fingerprint", s(BATCH_FP)))
     if symbol != "":
         fields.push(pair("symbol", s(symbol)))
     if cost_mode == 1 or cost_mode == 2:
@@ -107,7 +112,7 @@ fn batch_for(file: text, snap: text, diags: [text]) -> text:
     val policy = lsp_policy_digest_from_text_v1("PERF-COST-001: warn\n")
     obj([pair("schema_version", "1"), pair("producer", s("t")), pair("file_id", s(file)),
         pair("uri", s("file:///" + file)), pair("document_version", "1"), pair("source_hash", s(snap)),
-        pair("semantic_fingerprint", s(SEM)), pair("status", s("complete")), pair("incomplete_reason", "null"),
+        pair("semantic_fingerprint", s(BATCH_FP)), pair("status", s("complete")), pair("incomplete_reason", "null"),
         pair("diagnostics", arr(diags)), pair("related_files", arr([])),
         pair("target_profile", obj([pair("target", s(file)), pair("profile", s("perf")),
             pair("scope", s("document")), pair("policy_digest", s(policy))]))])
@@ -528,3 +533,79 @@ describe "listing for an unregistered target":
     it "lists nothing for an empty key":
         lsp_perf_agent_reset_v1()
         expect(list_fix_candidates("")).to_contain("\"candidates\":[]")
+
+describe "snapshots made without any fingerprint":
+    it "accepts any revision for a cost when no fingerprint exists anywhere":
+        BATCH_FP = ""
+        lsp_perf_agent_reset_v1()
+        val snap = lsp_snapshot_hash_for_text_v1(SRC)
+        val bare = batch(snap, [diag_x("D-NOFP", "nofp_fn", "PERF-COST-001", "warning", 1, [])])
+        expect(lsp_perf_agent_register_snapshot_v1(FILE, 1, SRC, snap, "", bare)).to_equal(true)
+        BATCH_FP = "sem-v1"
+        step("with nothing to compare against, a revision cannot be stale")
+        expect(status_of(get_cost_summary("nofp_fn", "any-revision"))).to_equal("Complete")
+        expect(status_of(get_cost_contributions("nofp_fn", "any-revision"))).to_equal("ok")
+
+    it "uses the fingerprint given at registration when the batch carries none":
+        BATCH_FP = ""
+        lsp_perf_agent_reset_v1()
+        val snap = lsp_snapshot_hash_for_text_v1(SRC)
+        val bare = batch(snap, [diag("D-REG", "", "PERF-STYLE-001", "hint", false,
+            [fix("A-REG", "PERF-STYLE-001", "Refactor", "VerifiedSafe", "", OLD, 37, 37 + OLD.byte_len())])])
+        expect(lsp_perf_agent_register_snapshot_v1(FILE, 1, SRC, snap, "registered-v1", bare)).to_equal(true)
+        BATCH_FP = "sem-v1"
+        expect(status_of(resolve_fix("A-REG", ""))).to_equal("resolved")
+        expect(resolve_fix("A-REG", "")).to_contain("\"semantic_fingerprint\":\"registered-v1\"")
+        lsp_perf_agent_set_semantic_fingerprint_v1(FILE, "moved")
+        expect(status_of(apply_fix("A-REG", "", false))).to_equal("stale_semantic_fingerprint")
+
+describe "fixes aimed at another file":
+    it "lists a fix by the file it edits when that file is not a registered snapshot":
+        lsp_perf_agent_reset_v1()
+        REP_FILE = "src/records.spl"
+        val snap = lsp_snapshot_hash_for_text_v1(SRC)
+        val cross = batch(snap, [diag("D-CROSS", "", "PERF-STYLE-001", "hint", false,
+            [fix("A-CROSS", "PERF-STYLE-001", "Refactor", "VerifiedSafe", "", OLD, 37, 37 + OLD.byte_len())])])
+        REP_FILE = FILE
+        expect(lsp_perf_agent_register_snapshot_v1(FILE, 1, SRC, snap, SEM, cross)).to_equal(true)
+        expect(list_fix_candidates("src/records.spl")).to_contain("A-CROSS")
+
+describe "listing for a real file that was never registered":
+    it "runs the diagnostics collector for an existing file and answers ok":
+        lsp_perf_agent_reset_v1()
+        step("src/os/realtime/spy_hook.spl exists in the repository; the collector lints it on demand")
+        expect(status_of(list_fix_candidates("src/os/realtime/spy_hook.spl"))).to_equal("ok")
+
+describe "remaining revision and span guards":
+    it "accepts the version number as the expected revision and refuses an apply once the snapshot moved":
+        val snap = fresh()
+        expect(status_of(apply_fix("A-SAFE", "1", false))).to_equal("applied")
+        step("the fix still names the old hash, so even without an expected revision it is stale")
+        expect(status_of(apply_fix("A-SAFE", "", false))).to_equal("stale_revision")
+        expect(status_of(resolve_fix("A-SAFE", ""))).to_equal("stale_revision")
+        expect(snap != "").to_equal(true)
+
+    it "reads the snapshot hash as a valid revision for cause chains":
+        val snap = fresh()
+        expect(status_of(get_cost_contributions("count_for_all", snap))).to_equal("ok")
+        expect(status_of(get_cost_contributions("count_for_all", "wrong"))).to_equal("stale_revision")
+
+    it "applies a fix whose span is inverted through its expected text":
+        lsp_perf_agent_reset_v1()
+        val snap = lsp_snapshot_hash_for_text_v1(SRC)
+        val inv = batch(snap, [diag("D-INV", "", "PERF-STYLE-001", "hint", false, [
+            fix("A-INV", "PERF-STYLE-001", "Refactor", "VerifiedSafe", "", OLD, 50, 40)])])
+        expect(lsp_perf_agent_register_snapshot_v1(FILE, 1, SRC, snap, SEM, inv)).to_equal(true)
+        expect(status_of(apply_fix("A-INV", "", false))).to_equal("applied")
+
+    it "resolves, applies and validates with no fingerprint anywhere":
+        BATCH_FP = ""
+        lsp_perf_agent_reset_v1()
+        val snap = lsp_snapshot_hash_for_text_v1(SRC)
+        val bare = batch(snap, [diag("D-N", "", "PERF-STYLE-001", "hint", false,
+            [fix("A-N", "PERF-STYLE-001", "Refactor", "VerifiedSafe", "", OLD, 37, 37 + OLD.byte_len())])])
+        expect(lsp_perf_agent_register_snapshot_v1(FILE, 1, SRC, snap, "", bare)).to_equal(true)
+        BATCH_FP = "sem-v1"
+        expect(status_of(resolve_fix("A-N", ""))).to_equal("resolved")
+        val change = lsp_fast_extract_field_v1(apply_fix("A-N", "", false), "change_id")
+        expect(status_of(validate_fix(change))).to_equal("validated")
