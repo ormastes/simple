@@ -3735,11 +3735,13 @@ fn percent_inset_part_px(pct_x1000: i32, basis: i32) -> i32:
 
 # The abspos child `raw` of `parent` with its `%` insets resolved, given the
 # values every abs placement site in layout_engine already uses: the parent
-# content width `content_w` and `content_height_limit`. The containing block
-# is the parent's padding box (the same block `absolute_child_x` / `_y`
-# measure from), the viewport for `position:fixed` and for a box with no
-# positioned ancestor (the initial containing block). Anything else is
-# returned unchanged.
+# content width `content_w` and `content_height_limit`. This is exact when
+# the parent IS the containing block (CSS 2.2 10.1: the nearest positioned
+# ancestor's padding box), the viewport for `position:fixed` and for a box
+# with no positioned ancestor (the initial containing block). With static boxes in between, the placement is
+# provisional: layout_engine's `abspos_containing_block_pass` re-resolves the
+# insets against the real containing block's final padding box and moves the
+# box there. Anything else is returned unchanged.
 fn absolute_percent_inset_style(nodes: [HNode], styles: [Style], child_i: i32, parent: Style, raw: Style, content_w: i32, content_height_limit: i32, viewport_w: i32, viewport_h: i32) -> Style:
     if not raw.position_absolute:
         return raw
@@ -3806,19 +3808,33 @@ fn absolute_containing_block_rtl(nodes: [HNode], styles: [Style], node_i: i32) -
     var root_rtl = false
     while a >= 0:
         val ast = styles[a]
-        if ast.position_relative or ast.position_absolute or ast.position_sticky or ast.position_fixed:
+        if style_establishes_abs_containing_block(ast):
             return ast.direction_rtl
         root_rtl = ast.direction_rtl
         a = nodes[a].parent
     root_rtl
 
+# True when `st` establishes the containing block of its absolutely
+# positioned descendants (CSS 2.2 10.1, CSS Transforms 1 sec. 2): any
+# non-static position, or a transform (Chrome 159: a static
+# `transform:translateX(0)` box is one). Containment is not modelled.
+# reason: one Style predicate shared by layout_engine's placement and pass.
+# @allow(primitive_api)
+pub fn style_establishes_abs_containing_block(st: Style) -> bool:
+    if st.position_relative or st.position_absolute or st.position_sticky or st.position_fixed:
+        return true
+    _transform_raw_set(st.transform_raw) or _transform_raw_set(st.translate_raw) or _transform_raw_set(st.scale_raw) or _transform_raw_set(st.rotate_raw)
+
+fn _transform_raw_set(raw: text) -> bool:
+    raw != "" and raw != "none"
+
 # True when some ancestor of `node_i` establishes an absolute containing block
-# (any non-static position). Transforms/containment are not modelled here.
+# (style_establishes_abs_containing_block).
 fn absolute_has_positioned_ancestor(nodes: [HNode], styles: [Style], node_i: i32) -> bool:
     var a = nodes[node_i].parent
     while a >= 0:
         val ast = styles[a]
-        if ast.position_relative or ast.position_absolute or ast.position_sticky or ast.position_fixed:
+        if style_establishes_abs_containing_block(ast):
             return true
         a = nodes[a].parent
     false

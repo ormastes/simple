@@ -21,7 +21,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_f
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{box_device_inline_dy_record, text_line_rest_record, form_control_label_device_dy, form_control_line_frac_milli, absolute_margin_t, absolute_containing_width, inline_sole_text_run, box_frac_w_reset, item_frac_w_hand_over, box_frac_w_take, box_frac_w_at, BOX_FRAC_W_UNSET, flex_item_text_frac_delta_milli_px, text_run_exact_width_milli_px, box_device_extra_h_reset, box_device_top_px, box_device_extra_h_record, box_device_extra_w_record, select_device_extra_w, input_type_is_column_sized, form_control_device_extra_h, block_margin_milli, style_with_resolved_percent_margins, style_with_resolved_percent_padding, percent_padding_extra_w, vertical_margin_px_in, cursor_advance_px, cursor_advance_frac, text_device_dy_reset, text_device_dy_first_table, text_device_dy_rest_table, text_device_dy_restore, box_device_top_reset, box_device_top_record, box_device_top_record_milli, box_device_top_table, box_device_top_restore, box_device_top_shift, layout_device_scale, summary_marker_inline_milli, textarea_value_device_lines_record}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{authored_height_frac_milli, layout_root_font_px, svg_exact_content_size_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{line_h_frac_milli, inline_element_union_text_line_h, text_line_frac_record, text_line_steps_table, text_line_steps_restore}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{box_line_start_err_reset, box_line_start_err_record, box_line_start_err_at, box_right_edge_err_record, absolute_child_x_frac_milli, absolute_child_y_frac_milli, box_device_top_inherited_milli}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{box_line_start_err_reset, box_line_start_err_record, box_line_start_err_at, box_right_edge_err_record, absolute_child_x_frac_milli, absolute_child_y_frac_milli, style_establishes_abs_containing_block, style_with_resolved_percent_insets, absolute_margin_l, absolute_margin_r, absolute_margin_b, absolute_auto_inset_shift, absolute_containing_block_rtl, box_device_top_inherited_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{grid_fr_track_floor, grid_fr_track_factor, button_device_extra_w, button_has_inline_follower, box_device_extra_w_at, inline_button_k1_snap_px, inline_control_k1_snap_px, auto_width_min_max_unclamped, GridTrackLayout, grid_track_layout}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{input_auto_content_w, input_button_label_text}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{input_button_label_width_milli_px, inline_control_device_delta_milli, css_flex_row_shrink_frozen, css_style_constraint_space, css_style_min_max_bounds}
@@ -58,6 +58,17 @@ var g_origin_frac_milli: i32 = 0
 var g_inline_enter_after_space: bool = false
 var g_inline_enter_at_line_start: bool = true
 var g_inline_enter_err_milli: i64 = 0
+# Containing block of the abspos boxes laid out right now (CSS 2.2 10.1): the
+# node of the nearest box that establishes one (-1: the initial containing
+# block). layout_with_style saves, sets and restores it around each such box,
+# so a lookup is O(1) instead of an ancestor walk.
+var g_abs_cb_node: i32 = -1
+# Box (x, y) each `position:fixed` box was placed at (unset: UNSET_XY), so
+# `abspos_containing_block_pass` can undo the shift a later ancestor move
+# (a relative offset, a flex rtl reflection) dragged it by.
+val ABS_FIXED_UNSET_XY: i32 = -2147483648
+var g_abs_fixed_x: [i32] = []
+var g_abs_fixed_y: [i32] = []
 var g_inline_exit_after_space: bool = false
 var g_inline_exit_nowrap_collapsed: bool = false
 
@@ -983,6 +994,17 @@ fn layout_with_style(nodes: [HNode], styles: [Style], child_index: HtmlChildInde
             if html_h > 0:
                 html_st = style_with_height(html_st, html_h)
         st = style_with_resolved_percent_min_max(html_st, viewport_w, viewport_h)
+    if style_establishes_abs_containing_block(st):
+        val outer_cb_node = g_abs_cb_node
+        g_abs_cb_node = i
+        val placed = layout_with_style_scoped(nodes, styles, child_index, i, x, y, w, viewport_w, viewport_h, bx, by, bw, bh, wrap_starts, wrap_ends, intrinsic_widths, st)
+        g_abs_cb_node = outer_cb_node
+        return placed
+    layout_with_style_scoped(nodes, styles, child_index, i, x, y, w, viewport_w, viewport_h, bx, by, bw, bh, wrap_starts, wrap_ends, intrinsic_widths, st)
+
+# layout_with_style once `st` is final: a box that establishes a block
+# formatting context scopes the float context to its subtree.
+fn layout_with_style_scoped(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32, x: i32, y: i32, w: i32, viewport_w: i32, viewport_h: i32, bx: [i32], by: [i32], bw: [i32], bh: [i32], wrap_starts: [[i32]], wrap_ends: [[i32]], intrinsic_widths: [i32], st: Style) -> LayoutResult:
     if not float_ctx_establishes_bfc(nodes, styles, i, st):
         return layout_with_style_flow(nodes, styles, child_index, i, x, y, w, viewport_w, viewport_h, bx, by, bw, bh, wrap_starts, wrap_ends, intrinsic_widths, st)
     val outer_base = g_float_base
@@ -1052,6 +1074,8 @@ pub fn web_html_layout_tree(nodes: [HNode], styles: [Style], child_index: HtmlCh
     box_device_extra_h_reset()
     box_frac_w_reset()
     nowrap_collapsed_lead_reset()
+    abs_fixed_placed_reset()
+    g_abs_cb_node = -1
     val flow = layout_with_style(nodes, styles, child_index, i, x, y, w, viewport_w, viewport_h, bx, by, bw, bh, wrap_starts, wrap_ends, intrinsic_widths, styles[i])
     # ::marker box post-pass (bug browser_engine_no_list_marker_boxes_
     # 2026-08-19). list-style-position outside default: the marker box sits
@@ -1079,6 +1103,9 @@ pub fn web_html_layout_tree(nodes: [HNode], styles: [Style], child_index: HtmlCh
     val centred = button_content_centre_pass(nodes, styles, child_index, out_bx, out_by, out_bh)
     out_bx = centred.bx
     out_by = centred.by
+    val cb_moved = abspos_containing_block_pass(nodes, styles, child_index, out_bx, out_by, out_bw, out_bh, viewport_w, viewport_h)
+    out_bx = cb_moved.bx
+    out_by = cb_moved.by
     LayoutResult(bx: out_bx, by: out_by, bw: out_bw, bh: out_bh, wrap_starts: flow.wrap_starts, wrap_ends: flow.wrap_ends, intrinsic_widths: flow.intrinsic_widths, height: flow.height, first_line_dx: g_text_first_line_dx, line_boxes: g_text_line_boxes, pen_origin_milli: g_text_pen_origin_milli, rest_pen_origin_milli: g_text_rest_pen_origin_milli, device_dy: text_device_dy_first_table(), device_dy_rest: text_device_dy_rest_table(), line_y_steps: text_line_steps_table(), device_top: box_device_top_table(), nowrap_collapsed_lead_milli: nowrap_collapsed_lead_table_milli(), nowrap_collapsed_lead_px: nowrap_collapsed_lead_table_px())
 
 # =========================================================================
@@ -1202,6 +1229,10 @@ pub fn layout_selected(
             text_line_steps_restore(retained.line_y_steps)
             box_device_top_restore(retained.device_top)
             nowrap_collapsed_lead_restore(retained.nowrap_collapsed_lead_milli, retained.nowrap_collapsed_lead_px)
+            g_abs_cb_node = abs_cb_ancestor_of(nodes, styles, boundary)
+            # Only fixed boxes re-placed by this relayout are restored; the
+            # retained ones are already where the full pass left them.
+            abs_fixed_placed_reset()
             val sub = layout_with_style(
                 nodes, styles, child_index, boundary,
                 retained.bx[boundary], retained.by[boundary], retained.bw[boundary],
@@ -1212,9 +1243,10 @@ pub fn layout_selected(
                 # Same post-layout pass as `web_html_layout_tree`; it is
                 # idempotent, so retained (already centred) buttons stay put.
                 val centred = button_content_centre_pass(nodes, styles, child_index, sub.bx, sub.by, sub.bh)
+                val cb_moved = abspos_containing_block_pass(nodes, styles, child_index, centred.bx, centred.by, sub.bw, sub.bh, width, viewport_h)
                 return LayoutSelectedResult(
                     layout: LayoutResult(
-                        bx: centred.bx, by: centred.by, bw: sub.bw, bh: sub.bh,
+                        bx: cb_moved.bx, by: cb_moved.by, bw: sub.bw, bh: sub.bh,
                         wrap_starts: sub.wrap_starts, wrap_ends: sub.wrap_ends,
                         intrinsic_widths: sub.intrinsic_widths, height: sub.height,
                         trailing_margin_b: sub.trailing_margin_b,
@@ -2037,6 +2069,109 @@ fn absolute_box_snap(nodes: [HNode], styles: [Style], child_index: HtmlChildInde
     g_origin_frac_milli = fy - sy * 1000
     box_device_top_record(n, c, g_origin_frac_milli)
     [ax + sx, ay + sy]
+
+# Content width the abspos child `cst` of box `i` sizes against: the width of
+# its containing block's padding box less `st`'s (the parent's) horizontal
+# padding, which `absolute_outer_width` / `absolute_child_style` add back.
+# The parent's own content width when it is the containing block; the
+# viewport for `position:fixed` and for the initial containing block.
+fn abs_cb_containing_width(styles: [Style], i: i32, st: Style, cst: Style, iw: i32, viewport_w: i32, bw: [i32]) -> i32:
+    if cst.position_fixed or g_abs_cb_node == i:
+        return absolute_containing_width(st, cst, iw, viewport_w)
+    if g_abs_cb_node >= 0 and g_abs_cb_node < bw.len() as i32 and bw[g_abs_cb_node] > 0:
+        val a = g_abs_cb_node
+        return bw[a] - styles[a].border_l - styles[a].border_r - st.pad_l - st.pad_r
+    if viewport_w > 0:
+        return viewport_w - st.pad_l - st.pad_r
+    iw
+
+# Whole px of the sub-pixel y `fy` (milli-px) of abspos box `c`, recording
+# the remainder as its device top, as `absolute_box_snap` does.
+fn _abs_cb_y_snap(n: i32, c: i32, fy: i32) -> i32:
+    val sy = snap_milli_px(fy)
+    box_device_top_record(n, c, fy - sy * 1000)
+    sy
+
+# Nearest ancestor of `i` that establishes an abspos containing block (-1:
+# none) -- the `g_abs_cb_node` a subtree relayout rooted at `i` starts with.
+fn abs_cb_ancestor_of(nodes: [HNode], styles: [Style], i: i32) -> i32:
+    var a = nodes[i].parent as i32
+    while a >= 0:
+        if style_establishes_abs_containing_block(styles[a]):
+            return a
+        a = nodes[a].parent as i32
+    -1
+
+fn abs_fixed_placed_reset():
+    g_abs_fixed_x = []
+    g_abs_fixed_y = []
+
+fn abs_fixed_placed_record(n: i32, c: i32, cst: Style, bx: [i32], by: [i32]):
+    if not cst.position_fixed:
+        return
+    if g_abs_fixed_x.len() as i32 != n:
+        g_abs_fixed_x = [ABS_FIXED_UNSET_XY; n]
+        g_abs_fixed_y = [ABS_FIXED_UNSET_XY; n]
+    g_abs_fixed_x[c] = bx[c]
+    g_abs_fixed_y[c] = by[c]
+
+# CSS 2.2 10.1 after layout: an abspos box whose containing block is NOT its
+# parent (static boxes in between) was placed against the parent; move it to
+# the padding box of its nearest containing-block ancestor (or the initial
+# containing block: the viewport rect at the origin), axis by axis. An axis
+# with both insets auto keeps its static position. `%` insets resolve against
+# that padding box's final size. A fixed box goes back to where it was placed
+# against the viewport. One preorder pass with a per-node ancestor table:
+# O(nodes), plus the subtree each moved box carries. Idempotent.
+fn abspos_containing_block_pass(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, bx: [i32], by: [i32], bw: [i32], bh: [i32], viewport_w: i32, viewport_h: i32) -> PositionOffsetResult:
+    var out_bx = bx
+    var out_by = by
+    val n = nodes.len() as i32
+    if n == 0 or bx.len() as i32 != n:
+        return PositionOffsetResult(bx: out_bx, by: out_by)
+    var cb = neg_one_i32_list(n)
+    var hidden: [bool] = [false; n]
+    var i = 0
+    while i < n:  # cpu-lane-loop-ok: one pass per full layout over the node list
+        val p = nodes[i].parent as i32
+        if p >= 0 and p < i:
+            cb[i] = if style_establishes_abs_containing_block(styles[p]): p else: cb[p]
+            hidden[i] = hidden[p] or styles[p].display == "none"
+        val st = styles[i]
+        if p >= 0 and p < i and st.position_absolute and not hidden[i] and st.display != "none" and (st.position_fixed or cb[i] != p):
+            var tx = out_bx[i]
+            var ty = out_by[i]
+            if st.position_fixed:
+                if g_abs_fixed_x.len() as i32 == n and g_abs_fixed_x[i] != ABS_FIXED_UNSET_XY:
+                    if not st.left_auto or st.right_inset_set():
+                        tx = g_abs_fixed_x[i]
+                    if not st.top_auto or st.bottom_inset_set():
+                        ty = g_abs_fixed_y[i]
+            elif cb[i] >= 0 or viewport_w > 0:
+                val a = cb[i]
+                val sa = if a >= 0: styles[a] else: st
+                val cx = if a >= 0: out_bx[a] + sa.border_l else: 0
+                val cy = if a >= 0: out_by[a] + sa.border_t else: 0
+                val cw = if a >= 0: bw[a] - sa.border_l - sa.border_r else: viewport_w
+                val ch = if a >= 0: bh[a] - sa.border_t - sa.border_b else: viewport_h
+                val rs = style_with_resolved_percent_insets(st, cw, ch)
+                val ms = style_with_resolved_percent_margins(rs, cw, 0)
+                val definite_w = st.width_px != 0 or st.width_zero
+                val rtl = if a >= 0: sa.direction_rtl else: absolute_containing_block_rtl(nodes, styles, i)
+                if not rs.left_auto and not (rs.right_inset_set() and definite_w and rtl):
+                    tx = cx + rs.left_px + box_x_snap(n, i, rs.left_milli) + absolute_margin_l(ms, cw)
+                elif rs.right_inset_set():
+                    tx = cx + cw - bw[i] - rs.right_px - absolute_margin_r(ms, cw) + absolute_auto_inset_shift(rs.left_auto, rs.left_px) + box_x_snap(n, i, absolute_auto_inset_shift(rs.left_auto, rs.left_milli) - rs.right_milli)
+                if not rs.top_auto:
+                    ty = cy + rs.top_px + _abs_cb_y_snap(n, i, rs.top_milli) + absolute_margin_t(ms)
+                elif rs.bottom_inset_set() and ch > 0:
+                    ty = cy + ch - bh[i] - rs.bottom_px - absolute_margin_b(ms) + absolute_auto_inset_shift(rs.top_auto, rs.top_px) + _abs_cb_y_snap(n, i, absolute_auto_inset_shift(rs.top_auto, rs.top_milli) - rs.bottom_milli)
+            if tx != out_bx[i] or ty != out_by[i]:
+                val moved = offset_layout_subtree(child_index, i, tx - out_bx[i], ty - out_by[i], out_bx, out_by)
+                out_bx = moved.bx
+                out_by = moved.by
+        i = i + 1
+    PositionOffsetResult(bx: out_bx, by: out_by)
 
 # Wrap ranges of a run whose white-space keeps newlines AND wraps
 # (`pre-wrap`, `pre-line`, a `<textarea>` value): every "\n" ends a line,
@@ -3549,7 +3684,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 if cst.position_absolute:
                     # A fixed box is sized against the viewport, its containing block.
                     val absolute_containing_h = if cst.position_fixed and viewport_h > 0: viewport_h else: content_height_limit + st.pad_t + st.pad_b
-                    val absolute_containing_w = absolute_containing_width(st, cst, iw, viewport_w)
+                    val absolute_containing_w = abs_cb_containing_width(styles, i, st, cst, iw, viewport_w, out_bw)
                     val ax = absolute_child_x(nodes, styles, child_index, fc_wrap, x, st, nodes[fc_wrap], cst, absolute_containing_w, viewport_w)
                     val ay = absolute_child_y(nodes, styles, fc_wrap, y, st, nodes[fc_wrap], style_with_resolved_percent_margins(cst, iw + st.pad_l + st.pad_r, 0), absolute_containing_h, viewport_h)
                     val absolute_w = absolute_outer_width(nodes, styles, child_index, fc_wrap, st, nodes[fc_wrap], cst, absolute_containing_w)
@@ -3566,6 +3701,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     val abs_bottom_moved = _adjust_abs_bottom_auto_height(nodes, styles, child_index, fc_wrap, cst, st, iw, viewport_h, absolute_containing_h, false, out_bx, out_by, out_bh)
                     out_bx = abs_bottom_moved.bx
                     out_by = abs_bottom_moved.by
+                    abs_fixed_placed_record(nodes.len() as i32, fc_wrap, cst, out_bx, out_by)
                 else:
                     val child_height_px = resolve_percent_height_px(cst.height_px, content_height_limit)
                     val resolved_cst = if child_height_px > 0 and child_height_px != cst.height_px:
@@ -4089,7 +4225,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             if cst.position_absolute:
                 # A fixed box is sized against the viewport, its containing block.
                 val absolute_containing_h = if cst.position_fixed and viewport_h > 0: viewport_h else: content_height_limit + st.pad_t + st.pad_b
-                val absolute_containing_w = absolute_containing_width(st, cst, iw, viewport_w)
+                val absolute_containing_w = abs_cb_containing_width(styles, i, st, cst, iw, viewport_w, out_bw)
                 val ax = absolute_child_x(nodes, styles, child_index, fc, x, st, nodes[fc], cst, absolute_containing_w, viewport_w)
                 val ay = absolute_child_y(nodes, styles, fc, y, st, nodes[fc], style_with_resolved_percent_margins(cst, iw + st.pad_l + st.pad_r, 0), absolute_containing_h, viewport_h)
                 val absolute_w = absolute_outer_width(nodes, styles, child_index, fc, st, nodes[fc], cst, absolute_containing_w)
@@ -4106,6 +4242,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 val abs_bottom_moved = _adjust_abs_bottom_auto_height(nodes, styles, child_index, fc, cst, st, iw, viewport_h, absolute_containing_h, false, out_bx, out_by, out_bh)
                 out_bx = abs_bottom_moved.bx
                 out_by = abs_bottom_moved.by
+                abs_fixed_placed_record(nodes.len() as i32, fc, cst, out_bx, out_by)
             else:
                 val cml = resolve_horizontal_margin(cst.margin_l, cst.margin_l_pct, iw)
                 val cmr = resolve_horizontal_margin(cst.margin_r, cst.margin_r_pct, iw)
@@ -4580,7 +4717,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             elif cst.position_absolute:
                 # A fixed box is sized against the viewport, its containing block.
                 val absolute_containing_h = if cst.position_fixed and viewport_h > 0: viewport_h else: content_height_limit + st.pad_t + st.pad_b
-                val absolute_containing_w = absolute_containing_width(st, cst, iw, viewport_w)
+                val absolute_containing_w = abs_cb_containing_width(styles, i, st, cst, iw, viewport_w, out_bw)
                 val ax = absolute_child_x(nodes, styles, child_index, flex_c, x, st, nodes[flex_c], cst, absolute_containing_w, viewport_w)
                 val ay = absolute_child_y(nodes, styles, flex_c, y, st, nodes[flex_c], style_with_resolved_percent_margins(cst, iw + st.pad_l + st.pad_r, 0), absolute_containing_h, viewport_h)
                 val absolute_w = absolute_outer_width(nodes, styles, child_index, flex_c, st, nodes[flex_c], cst, absolute_containing_w)
@@ -4597,6 +4734,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 val abs_bottom_moved = _adjust_abs_bottom_auto_height(nodes, styles, child_index, flex_c, cst, st, iw, viewport_h, absolute_containing_h, false, out_bx, out_by, out_bh)
                 out_bx = abs_bottom_moved.bx
                 out_by = abs_bottom_moved.by
+                abs_fixed_placed_record(nodes.len() as i32, flex_c, cst, out_bx, out_by)
             else:
                 val child_height_px = resolve_percent_height_px(cst.height_px, content_height_limit)
                 val resolved_cst = if child_height_px > 0 and child_height_px != cst.height_px:
@@ -4880,7 +5018,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         if cst.position_absolute:
             # A fixed box is sized against the viewport, its containing block.
             val absolute_containing_h = if cst.position_fixed and viewport_h > 0: viewport_h else: content_height_limit + st.pad_t + st.pad_b
-            val absolute_containing_w = absolute_containing_width(st, cst, iw, viewport_w)
+            val absolute_containing_w = abs_cb_containing_width(styles, i, st, cst, iw, viewport_w, out_bw)
             var ax = absolute_child_x(nodes, styles, child_index, c, x, st, nodes[c], cst, absolute_containing_w, viewport_w)
             # `top` and `bottom` both auto: the static position (CSS 2.2 10.6.4),
             # i.e. the flow cursor after the pending sibling margin. ponytail:
@@ -4931,6 +5069,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             val abs_bottom_moved = _adjust_abs_bottom_auto_height(nodes, styles, child_index, c, cst, st, iw, viewport_h, absolute_containing_h, static_y, out_bx, out_by, out_bh)
             out_bx = abs_bottom_moved.bx
             out_by = abs_bottom_moved.by
+            abs_fixed_placed_record(nodes.len() as i32, c, cst, out_bx, out_by)
         else:
             if cst.float_mode != 0:
                 # A float is out of normal flow (CSS 2.2 9.5.1): it goes as
