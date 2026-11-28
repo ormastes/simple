@@ -171,7 +171,9 @@ a few seconds with two modules and `native-build --threads 1`.
 Record: `doc/08_tracking/bug/hir_lambda_param_hint_outlives_module_scope_2026-11-14.md`.
 
 ### Frontend node attribute layouts (2026-11-16)
-In `10.frontend/core/_AstExpr/nodes.spl`, `expr_attr_apply_config` accepts
+In `10.frontend/core/_AstExpr/expr_attr_switch.spl` (the switch owner since 2026-11-28;
+`nodes.spl` keeps the owner arrays and calls it through functions only),
+`expr_attr_apply_config` accepts
 `extra|s_val|op=<direct|column|array_index|sparse_hash>` and `layout=<aos|soa>`.
 Mode ints are fixed: 0 direct, 1 column, 2 sparse_hash, 3 array_index.
 `array_ptr` / `hash_ptr` are rejected, which resets everything to off.
