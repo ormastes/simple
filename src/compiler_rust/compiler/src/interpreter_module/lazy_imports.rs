@@ -48,6 +48,9 @@ use crate::value::Value;
 struct LazyImport {
     use_stmt: UseStmt,
     importer: Option<PathBuf>,
+    /// Binding-table owner of the importer (`"<entry>"` for the entry script),
+    /// so writes through a lazily imported global reach the owning module.
+    importer_owner: Option<Arc<str>>,
     /// Local names this import binds (group items / alias / namespace name).
     provides: Vec<String>,
     glob: bool,
@@ -89,7 +92,7 @@ fn provided_names(use_stmt: &UseStmt) -> Vec<String> {
 }
 
 /// Record a `use lazy` import without touching the target module.
-pub(crate) fn register_lazy_import(use_stmt: &UseStmt, importer: Option<&Path>) {
+pub(crate) fn register_lazy_import(use_stmt: &UseStmt, importer: Option<&Path>, importer_owner: Option<Arc<str>>) {
     let importer = importer.map(Path::to_path_buf);
     LAZY_IMPORTS.with(|cell| {
         let mut entries = cell.borrow_mut();
@@ -104,6 +107,7 @@ pub(crate) fn register_lazy_import(use_stmt: &UseStmt, importer: Option<&Path>) 
         entries.push(LazyImport {
             use_stmt: use_stmt.clone(),
             importer,
+            importer_owner,
             provides: provided_names(use_stmt),
             glob: matches!(use_stmt.target, ImportTarget::Glob),
             loaded: false,
@@ -125,7 +129,9 @@ pub(crate) fn clear_lazy_imports() {
 
 /// Take the next pending entry that can bind `name`, marking it loaded first
 /// so a circular lazy import (or a recursive first use) cannot re-enter it.
-fn claim_pending(name: &str, glob_only: bool) -> Option<(UseStmt, Option<PathBuf>)> {
+type Claimed = (UseStmt, Option<PathBuf>, Option<Arc<str>>);
+
+fn claim_pending(name: &str, glob_only: bool) -> Option<Claimed> {
     LAZY_IMPORTS.with(|cell| {
         let mut entries = cell.borrow_mut();
         let entry = entries.iter_mut().find(|entry| {
@@ -138,7 +144,7 @@ fn claim_pending(name: &str, glob_only: bool) -> Option<(UseStmt, Option<PathBuf
         })?;
         entry.loaded = true;
         LAZY_PENDING.with(|pending| pending.set(pending.get().saturating_sub(1)));
-        Some((entry.use_stmt.clone(), entry.importer.clone()))
+        Some((entry.use_stmt.clone(), entry.importer.clone(), entry.importer_owner.clone()))
     })
 }
 
@@ -156,9 +162,10 @@ fn publish_global(name: &str, value: &Value, functions: &mut HashMap<String, Arc
 fn load_claimed(
     use_stmt: &UseStmt,
     importer: Option<&Path>,
+    importer_owner: Option<&str>,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
     classes: &mut HashMap<String, Arc<ClassDef>>,
-) -> Result<(), CompileError> {
+) -> Result<Vec<String>, CompileError> {
     tracing::trace!("Loading lazy import on first use: {:?}", use_stmt.path);
     let mut loaded_enums = Enums::new();
     let value = super::load_and_merge_module(use_stmt, importer, functions, classes, &mut loaded_enums)?;
@@ -168,8 +175,18 @@ fn load_claimed(
             registry.entry(enum_name.clone()).or_insert_with(|| Arc::clone(enum_def));
         }
     });
+    // The binding records the pipeline would have emitted as flattened import
+    // markers for an eager import: without them a write through the imported
+    // name (`items.push(x)`) updates only the importer's copy.
+    let source_owner = crate::interpreter::module_cache::module_exports_owner(&value);
+    let record_binding = |local: &str, source_name: &str| {
+        if let (Some(importer_owner), Some(source_owner)) = (importer_owner, source_owner.as_deref()) {
+            crate::interpreter::record_resolved_import_binding(importer_owner, local, source_owner, source_name);
+        }
+    };
     let binding_name = namespace_binding_name(use_stmt);
     let mut selected_claims_namespace = false;
+    let mut bound_locals: Vec<String> = Vec::new();
     if let Value::Dict(exports) = &value {
         match &use_stmt.target {
             ImportTarget::Group(items) => {
@@ -181,11 +198,14 @@ fn load_claimed(
                     };
                     if let Some(export_value) = crate::interpreter::module_dict_get(exports, name) {
                         publish_global(local, &export_value, functions);
+                        record_binding(local, name);
+                        bound_locals.push(local.clone());
                         selected_claims_namespace |= local == &binding_name;
                     }
                 }
             }
             ImportTarget::Glob => {
+                record_binding("*", "*");
                 let mut visible: Vec<(String, Value)> = Vec::new();
                 crate::interpreter::module_dict_for_each_visible(exports, |name, export_value| {
                     visible.push((name.clone(), export_value.clone()));
@@ -209,7 +229,7 @@ fn load_claimed(
             cell.borrow_mut().insert(binding_name, value);
         });
     }
-    Ok(())
+    Ok(bound_locals)
 }
 
 fn name_now_resolvable(
@@ -231,6 +251,7 @@ fn name_now_resolvable(
 /// is returned as the error of this first use.
 pub(crate) fn force_lazy_import_for(
     name: &str,
+    env: &mut crate::value::Env,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
     classes: &mut HashMap<String, Arc<ClassDef>>,
 ) -> Result<bool, CompileError> {
@@ -238,20 +259,46 @@ pub(crate) fn force_lazy_import_for(
         return Ok(false);
     }
     let mut forced = false;
-    while let Some((use_stmt, importer)) = claim_pending(name, false) {
-        load_claimed(&use_stmt, importer.as_deref(), functions, classes)?;
+    while let Some((use_stmt, importer, importer_owner)) = claim_pending(name, false) {
+        let bound = load_claimed(&use_stmt, importer.as_deref(), importer_owner.as_deref(), functions, classes)?;
+        for local in &bound {
+            bind_forced_name(env, local);
+        }
         forced = true;
         if name_now_resolvable(name, functions, classes) {
             return Ok(true);
         }
     }
     // `use lazy m.*` can bind any name: load pending globs until one does.
-    while let Some((use_stmt, importer)) = claim_pending(name, true) {
-        load_claimed(&use_stmt, importer.as_deref(), functions, classes)?;
+    while let Some((use_stmt, importer, importer_owner)) = claim_pending(name, true) {
+        let bound = load_claimed(&use_stmt, importer.as_deref(), importer_owner.as_deref(), functions, classes)?;
+        for local in &bound {
+            bind_forced_name(env, local);
+        }
         forced = true;
         if name_now_resolvable(name, functions, classes) {
             return Ok(true);
         }
     }
     Ok(forced)
+}
+
+/// After a first-use load, alias `name` in the CURRENT frame (the frame whose
+/// lookup triggered the load) to the owning
+/// module's storage. The frame's scope snapshotted its importer's binding
+/// table on entry, before the lazy load recorded the binding, so without this
+/// a write (`items.push(x)`) in the same frame would land in a frame-local
+/// copy instead of the owner's store.
+fn bind_forced_name(env: &mut crate::value::Env, name: &str) {
+    if env.is_local(name) || env.global_binding(name).is_some() {
+        return;
+    }
+    let Some(owner) = env.scope().map(|scope| Arc::clone(scope.owner())) else {
+        return;
+    };
+    let binding = crate::interpreter::owner_bindings(&owner)
+        .and_then(|bindings| bindings.get(name).map(std::borrow::Cow::into_owned));
+    if let Some((source_owner, source_name)) = binding {
+        env.bind_global(name.to_string(), source_owner, source_name);
+    }
 }

@@ -234,6 +234,7 @@ pub use interpreter_eval::PRELUDE_UNSHADOWABLE;
 // applying runtime function decorators.
 pub(crate) use interpreter_eval::call_value_with_args;
 pub(crate) use interpreter_eval::initialize_extern_functions;
+pub(crate) use interpreter_eval::record_resolved_import_binding;
 
 #[path = "../interpreter_method/mod.rs"]
 mod interpreter_method;

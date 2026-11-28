@@ -740,7 +740,7 @@ fn process_use_stmt(
     // pure-Simple interpreter's register_deferred_module (eval_decls.spl).
     if use_stmt.is_lazy {
         trace!("Deferring lazy import: {:?}", use_stmt.path);
-        crate::interpreter::interpreter_module::register_lazy_import(use_stmt, module_path);
+        crate::interpreter::interpreter_module::register_lazy_import(use_stmt, module_path, module_owner(module_path));
         return Ok(());
     }
 

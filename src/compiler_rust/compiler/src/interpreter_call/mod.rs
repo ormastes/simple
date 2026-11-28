@@ -1611,7 +1611,7 @@ fn evaluate_identifier_user_call(
 
     // First use of a name bound by a pending `use lazy`: load that module now
     // and dispatch again (interpreter_module/lazy_imports.rs).
-    if crate::interpreter::interpreter_module::force_lazy_import_for(name, functions, classes)? {
+    if crate::interpreter::interpreter_module::force_lazy_import_for(name, env, functions, classes)? {
         return evaluate_identifier_user_call(name, args, env, functions, classes, enums, impl_methods);
     }
 

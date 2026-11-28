@@ -131,3 +131,34 @@ bump()\n    get_counter() * 10 + counter\n",
     );
     assert_eq!(run_interpreted(&entry), Ok(22));
 }
+
+/// A write through a lazily imported global must reach the owning module's
+/// storage, not an importer-side copy (the d312b8e4253 failure class, see
+/// doc/08_tracking/bug/seed_interp_defer_lazy_imports_module_globals_2026-07-24.md).
+#[test]
+fn write_through_lazy_imported_global_reaches_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "g_writer.spl",
+        "pub var items: [i64] = []\n\npub fn add_item(x: i64):\n    items.push(x)\n\n\
+pub fn item_count() -> i64:\n    items.len()\n",
+    );
+    write(
+        dir.path(),
+        "g_reader.spl",
+        "use lazy g_writer.{items, add_item}\n\npub fn reader_run() -> i64:\n    add_item(1)\n    \
+add_item(2)\n    items.len()\n",
+    );
+    let entry = write(
+        dir.path(),
+        "entry.spl",
+        "use lazy g_writer.{items, add_item, item_count}\n\nfn main() -> i64:\n    add_item(5)\n    \
+add_item(6)\n    items.push(7)\n    items.len() * 10 + item_count()\n",
+    );
+    // The entry frame first used `add_item` (a call), then wrote `items` in
+    // the same frame: the owner must see all 3 items (33, not 32).
+    assert_eq!(run_interpreted(&entry), Ok(33));
+    let nested = write(dir.path(), "nested.spl", "use g_reader.{reader_run}\n\nfn main() -> i64:\n    reader_run()\n");
+    assert_eq!(run_interpreted(&nested), Ok(2));
+}
