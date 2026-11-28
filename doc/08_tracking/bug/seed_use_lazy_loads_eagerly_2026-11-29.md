@@ -51,6 +51,9 @@ The pure-Simple interpreter already defers loading
        (identifier receiver);
      - `handle_method_call_with_self_update`, the statement path for
        `items.push(x)`.
+     - assignment targets (`counter = 5`, `counter += 1`, `items[0] = 9`):
+       `lazy_assign_target` in `exec_assignment`, `exec_augmented_assignment`
+       and the two `block_execution.rs` assignment arms.
 
      This trigger is required. Without it, a name that already resolves
      somewhere else never loads the importer's own binding. Two cases
@@ -83,7 +86,11 @@ The pure-Simple interpreter already defers loading
    The frame whose lookup triggered the load also gets `Env::bind_global` for
    every group name it bound. That frame's scope captured its binding table
    before the load happened, so without this a same-frame write such as
-   `items.push(7)` landed in a frame-local copy.
+   `items.push(7)` landed in a frame-local copy. The frame also gets the live
+   value in its overlay. Without it, `counter = 5` on a name the frame does
+   not hold fell to `sync_flat_global`, which writes the EXECUTING module's
+   store and not the owner's. Base gave 51, 21 and 19 for `=`, `+=` and
+   `[i] =`; before this fix the result was 11 or "variable not found".
 4. An entry is marked loaded before its module loads, so a circular or
    recursive first use cannot re-enter it. When nothing is pending, both
    hooks are a single `Cell` read. While something is pending, the
@@ -112,7 +119,7 @@ and never calls it. `main` prints and returns 0.
 | `SIMPLE_EXECUTION_MODE=interpret` | fixed | 18.4-19.5 MB / 45.3-45.4 MB | 195.7-196.5 MB / 230.2 MB | **18.5-21.1 MB / 45.3-45.5 MB** |
 | default (JIT first) | base | 21.2 MB / 46.8 MB | ~236 MB / ~318 MB | ~238 MB / ~319 MB |
 | default (JIT first) | fixed | 21.1 MB / 46.8 MB | ~234 MB / ~318 MB | ~237 MB / ~322 MB |
-| `SIMPLE_EXECUTION_MODE=interpret` | final seed | 18.5 MB / 45.3-45.4 MB | 196.0-197.0 MB / 230.2 MB | **18.5 MB / 45.3-45.5 MB** |
+| `SIMPLE_EXECUTION_MODE=interpret` | final seed | 18.4-18.5 MB / 45.3-45.4 MB | 195.7-196.1 MB / 230.2 MB | **18.5 MB / 45.3-45.4 MB** |
 
 On the interpreter lane, an unused `use lazy` now costs the same as no import
 at all.
@@ -120,9 +127,19 @@ at all.
 `simple lint src/lib/common/base_encoding.spl` (the lint entry is
 interpreter-forced and `cli_lint_commands.spl` has a `use lazy`) gives the same
 result on both seeds: `Lint completed with 0 error(s) and 12 warning(s)`, rc 0
-(690 s on base, 718 s on the fixed seed, on a loaded host). Three existing
+(690 s on base, 554 s on the final seed, on a loaded host). Three existing
 `use lazy` specs (`test/01_unit/compiler/driver/`) give identical verdicts on
 both seeds: 9/9, 3/3, and 4/7 (the 3 failures are pre-existing).
+
+Other checks, base against final seed:
+- `compile` of a hello world: rc 0 on both.
+- `native-build` of a hello world: the same pre-existing failure on both.
+  `native_build_main.spl` fails HIR lowering with E1003 (`[u8]` into
+  `[i64]`, `ResolvedObject.code`). The lane `d312b8e4253` broke therefore
+  cannot be exercised end to end on this host.
+- `compiler/tests/interpreter_flattened_module_globals.rs`: 32 pass, 4 fail
+  on both, with identical values (1111 vs 1122, 10 vs 12, and two panics at
+  line 35).
 
 Behaviour, base seed against fixed seed (interpreter lane):
 
@@ -138,10 +155,11 @@ Behaviour, base seed against fixed seed (interpreter lane):
 | eager importer pushes 10, then a lazy importer pushes 1 and 2 (no rollback) | 33 | 33 |
 | a second module's `use lazy g.{items}` then `items.push(3)` | 2 | 2 |
 | `Box.new(7).get()` through `use lazy m.{Box}` | 7 | 7 |
+| second importer's first use is `counter = 5` / `counter += 1` / `items[0] = 9` | 51 / 21 / 19 | 51 / 21 / 19 |
 
 Tests:
 
-- `src/compiler_rust/driver/tests/interpreter_use_lazy_tests.rs`: 9 tests.
+- `src/compiler_rust/driver/tests/interpreter_use_lazy_tests.rs`: 10 tests.
 - `pipeline::module_loader::tests::use_lazy_target_is_not_parsed_on_the_interpreter_lane`.
 - `test/01_unit/compiler/95.interp/use_lazy_first_use_spec.spl` (SSpec), with
   fixtures in `test/fixtures/compiler/use_lazy/`. It passes 5/5 on the fixed
@@ -162,12 +180,11 @@ Tests:
     for the policy chain to live behind a separate entry.
 - **Trigger limits.**
   - A frame-local definition with the same name wins.
-  - The hooks cover calls, identifier reads and method receivers only.
+  - The hooks cover calls, identifier reads, method receivers and assignment
+    targets. Pattern positions are not hooked.
   - Inside a context-object block, the miss-triggered fallback runs after
     `CONTEXT_OBJECT` dispatch. A name pending only for ANOTHER module is
     therefore not forced there; the binding-first trigger still runs first.
-  - A lazy name used first only as an assignment target or in a pattern does
-    not trigger the load.
   - A method found only through an impl block of the lazy module needs an
     instance, and an instance can only come from a constructor, which does
     trigger the load.
@@ -177,12 +194,15 @@ Tests:
   the pure-Simple implementation. The miss-triggered fallback is thread-wide.
   Lazily imported names are not part of the importer's transitive export
   surface.
+- Test harness: running a second entry through `Runner::run_file_interpreted`
+  on the same thread fails with "Cannot resolve module: X" when module `X` was
+  written to disk AFTER the first run. The driver tests write every module
+  first. This looks like a per-thread resolution cache. It is not caused by
+  `use lazy`, but it was not checked on base.
 - A failed load stays marked loaded, so a second use reports a plain
   not-found error instead of the load error.
-- Two existing `simple-compiler` lib tests fail in this worktree, and neither
-  was run on base:
+- Two groups of existing `simple-compiler` lib tests fail in this worktree:
   - `module_tests`: 6 in-memory tests fail with "Cannot resolve module: core".
+    Not checked on base.
   - `interpreter_module::module_loader::tests::loads_real_exports_from_nogc_sync_mut_io_package`.
-
-  There is no `use lazy` in that stdlib package, so the pending count stays 0
-  and both new hooks are a no-op there.
+    It fails on base too, so it predates this change.

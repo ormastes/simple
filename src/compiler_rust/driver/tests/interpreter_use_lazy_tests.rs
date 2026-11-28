@@ -199,3 +199,43 @@ fn main() -> i64:\n    add_item(1)\n    second_push()\n    item_count()\n",
     );
     assert_eq!(run_interpreted(&second), Ok(2), "the second importer's push reaches the owner");
 }
+
+/// A first use that is an assignment target (`=`, `+=`, indexed) writes the
+/// owner's storage, not an importer-local copy.
+#[test]
+fn lazy_assignment_targets_write_the_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "a_owner.spl",
+        "pub var counter: i64 = 0\npub var items: [i64] = []\n\npub fn add_item(x: i64):\n    items.push(x)\n\n\
+pub fn bump():\n    counter = counter + 1\n\npub fn probe() -> i64:\n    counter * 10 + items[0]\n",
+    );
+    let cases = [
+        ("a_set", "counter = 5", 51),
+        ("a_inc", "counter += 1", 21),
+        ("a_idx", "items[0] = 9", 19),
+    ];
+    // Write every module before the first run: a module created after a run
+    // in the same thread does not resolve (filed under Still open).
+    let mut entries = Vec::new();
+    for (module, body, expected) in cases {
+        write(
+            dir.path(),
+            &format!("{module}.spl"),
+            &format!("use lazy a_owner.{{counter, items}}\n\npub fn sec():\n    {body}\n"),
+        );
+        let entry = write(
+            dir.path(),
+            &format!("entry_{module}.spl"),
+            &format!(
+                "use a_owner.{{add_item, bump, probe}}\nuse {module}.{{sec}}\n\n\
+fn main() -> i64:\n    add_item(1)\n    bump()\n    sec()\n    probe()\n"
+            ),
+        );
+        entries.push((entry, body, expected));
+    }
+    for (entry, body, expected) in entries {
+        assert_eq!(run_interpreted(&entry), Ok(expected), "{body}");
+    }
+}

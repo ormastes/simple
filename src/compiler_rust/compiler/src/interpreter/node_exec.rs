@@ -1389,6 +1389,21 @@ fn write_rebound_place(
     Err(CompileError::semantic_with_context("invalid assignment: invalid index assignment", ctx))
 }
 
+/// A target rooted at a name of a pending `use lazy` of this module
+/// (`counter = 5`, `counter += 1`, `items[0] = 9`) loads it first, so the
+/// write reaches the owner instead of creating an importer-local copy.
+pub(crate) fn lazy_assign_target(
+    target: &Expr,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+) -> Result<(), CompileError> {
+    match crate::interpreter::expr::receiver_root_identifier(target) {
+        Some(name) => crate::interpreter::interpreter_module::force_lazy_import_bound_here(name, env, functions, classes),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn exec_assignment(
     assign: &simple_parser::ast::AssignmentStmt,
     env: &mut Env,
@@ -1397,6 +1412,7 @@ pub(crate) fn exec_assignment(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Control, CompileError> {
+    lazy_assign_target(&assign.target, env, functions, classes)?;
     if let Expr::Identifier(name) = &assign.target {
         // Check if this is a first-time assignment (implicit declaration)
         let is_first_assignment = !env.contains_key(name);
@@ -3097,6 +3113,7 @@ pub(crate) fn exec_augmented_assignment(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Control, CompileError> {
+    lazy_assign_target(&assign.target, env, functions, classes)?;
     // Check if this is a suspension assignment that needs await
     let is_suspend = matches!(
         assign.op,

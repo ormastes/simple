@@ -9,6 +9,8 @@
 //!   (`eval_literal_expr`, `Expr::Identifier`)
 //! - a method receiver `items.push(x)` (`evaluate_method_call*`,
 //!   `handle_method_call_with_self_update`)
+//! - an assignment target `counter = 5`, `counter += 1`, `items[0] = 9`
+//!   (`node_exec::lazy_assign_target`)
 //!
 //! Two triggers: binding-first (`force_lazy_import_bound_here`, before the
 //! ordinary lookup, when the EXECUTING module has a pending import binding the
@@ -334,7 +336,16 @@ fn bind_forced_name(env: &mut crate::value::Env, name: &str) {
     let binding = crate::interpreter::owner_bindings(&owner)
         .and_then(|bindings| bindings.get(name).map(std::borrow::Cow::into_owned));
     if let Some((source_owner, source_name)) = binding {
+        // Also hold the live value in the frame, as a binding present at frame
+        // creation would: a plain `counter = 5` on a name the frame does not
+        // hold falls to `sync_flat_global`, which writes the EXECUTING
+        // module's store, not the owner's. A frame-held bound name is written
+        // back through the binding on frame exit.
+        let live = crate::interpreter::owned_global(&source_owner, &source_name);
         env.bind_global(name.to_string(), source_owner, source_name);
+        if let Some(value) = live {
+            env.insert(name.to_string(), value);
+        }
     }
 }
 
