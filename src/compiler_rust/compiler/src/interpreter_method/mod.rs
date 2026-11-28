@@ -799,6 +799,16 @@ pub(crate) fn evaluate_method_call(
         let receiver_is_enum = enums.contains_key(module_name)
             || GLOBAL_ENUMS.with(|cell| cell.borrow().contains_key(module_name))
             || BLOCK_SCOPED_ENUMS.with(|cell| cell.borrow().contains_key(module_name));
+        // `ns.Class(...)` through a whole-module import constructs the
+        // owner-exact class of THAT module. The bare-name fallback below
+        // re-resolves `Class` from the caller's scope and picks another
+        // module's same-named class (the value form `ns.Class` already
+        // resolves this way, see `interpreter/expr/calls.rs`).
+        if crate::interpreter::owner_qualified_classes_enabled() && !env.is_local(module_name) {
+            if let Some(class_name) = crate::interpreter::owner_qualified_namespace_class_symbol(module_name, method) {
+                return instantiate_class(&class_name, args, env, functions, classes, enums, impl_methods);
+            }
+        }
         if use_bare_module_fallback(
             env.get(module_name).is_some(),
             classes.contains_key(module_name),
