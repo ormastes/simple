@@ -24,7 +24,8 @@
 # Wake-on-publish (design pseudo_immutable_cache_async_build_design.md section
 # 19, S1-5): a parked requester never polls, so a reply the loop cannot write
 # is kept on the host and written again on every later pass until it succeeds
-# or the flight timeout has elapsed since it was first owed. A join that
+# or the flight timeout has elapsed since it was first owed; a waiter whose
+# bytes never became writable is then told `blob-write-failed`. A join that
 # reuses the id of a still-parked waiter is refused (`duplicate-id`): parking
 # it would replace the first waiter's reply path and leave that waiter unwoken.
 # Hash agility: every digest is algorithm-tagged `<algo>:<hex>` and the algo
@@ -83,13 +84,27 @@ fn _send_or_keep_reply_v1(host: CacheDaemonHost, reply: CacheDaemonReplyV1):
     if not _deliver_reply_v1(reply):
         host.undelivered_replies.push(reply)
 
+# Last word for a reply that is being given up. When it was the bytes that
+# could not be written, the requester may still be reachable through its
+# response file: tell it once that the bytes failed, so it produces them itself
+# instead of waiting. A reply with no bytes has nothing else to try.
+fn _give_up_reply_v1(reply: CacheDaemonReplyV1):
+    match reply.blob:
+        case Some(_):
+            val _told = _publish_v1(reply.reply_to + ".resp", _error_v1("blob-write-failed"))
+        case None:
+            pass_do_nothing
+
 # Retry every kept reply; one that has stayed unwritable for `timeout_ms`
 # since it was first owed is given up (its requester is gone).
 fn _retry_undelivered_replies_v1(host: CacheDaemonHost, now_ms: i64, timeout_ms: i64):
     var kept: [CacheDaemonReplyV1] = []
     for reply in host.undelivered_replies:
-        if not _deliver_reply_v1(reply) and now_ms - reply.queued_ms < timeout_ms:
-            kept.push(reply)
+        if not _deliver_reply_v1(reply):
+            if now_ms - reply.queued_ms < timeout_ms:
+                kept.push(reply)
+            else:
+                _give_up_reply_v1(reply)
     host.undelivered_replies = kept
 
 # Answer every parked waiter of a completed flight exactly once.

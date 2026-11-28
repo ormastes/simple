@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 7 | 7 | 0 | 0 |
+| 13 | 13 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -327,6 +327,202 @@ expect(host.parked_waiters.len()).to_equal(0)  # oracle: no waiter is still park
 
 </details>
 
+#### when a waiter's bytes cannot be written
+
+#### fails to deliver the bytes at first, keeps the reply, and delivers both once they can be written
+
+- A leader joins, and a waiter whose bytes file is blocked
+   - Expected: join(host, "sha256:g1", "waiter", dir + "/waiter", T_WAITER_JOIN) equals ``
+   - Expected: dir_create_all(dir + "/waiter.blob") is true
+- The leader completes with its two-byte artifact
+   - Expected: rt_file_write_text(dir + "/artifact.bin", LEADER_BLOB_TEXT) is true
+   - Expected: reply_written(dir + "/waiter") is false
+   - Expected: host.undelivered_replies.len() equals `1)  # oracle: the one waiter's reply is kept`
+- The block is removed and the next pass delivers reply and bytes
+   - Expected: dir_remove(dir + "/waiter.blob", false) is true
+   - Expected: reply_status(dir + "/waiter") equals `ready`
+   - Expected: file_read_bytes(dir + "/waiter.blob").len() equals `LEADER_BLOB_BYTES`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 16 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("A leader joins, and a waiter whose bytes file is blocked")
+val dir = scenario_dir("bytes_blocked")
+val host = admitted_host()
+val _lead = join(host, "sha256:g1", "lead", dir + "/lead", T_LEADER_JOIN)
+expect(join(host, "sha256:g1", "waiter", dir + "/waiter", T_WAITER_JOIN)).to_equal("")
+expect(dir_create_all(dir + "/waiter.blob")).to_equal(true)
+step("The leader completes with its two-byte artifact")
+expect(rt_file_write_text(dir + "/artifact.bin", LEADER_BLOB_TEXT)).to_equal(true)
+val _done = complete(host, "sha256:g1", "lead", dir + "/artifact.bin", dir + "/done", T_COMPLETE)
+expect(reply_written(dir + "/waiter")).to_equal(false)
+expect(host.undelivered_replies.len()).to_equal(1)  # oracle: the one waiter's reply is kept
+step("The block is removed and the next pass delivers reply and bytes")
+expect(dir_remove(dir + "/waiter.blob", false)).to_equal(true)
+val _served = cache_daemon_serve_queue_once_v1(host, dir, T_NEXT_PASS)
+expect(reply_status(dir + "/waiter")).to_equal("ready")
+expect(file_read_bytes(dir + "/waiter.blob").len()).to_equal(LEADER_BLOB_BYTES)
+```
+
+</details>
+
+### Request files served by one loop pass
+
+#### when a leader and then a waiter leave request files in the queue
+
+#### the leader is answered at once and the waiter is parked without a reply
+
+- A leader's join request file is served
+   - Expected: cache_daemon_serve_queue_once_v1(host, dir, T_LEADER_JOIN) equals `1)  # oracle: one request file served`
+   - Expected: reply_field(dir + "/lead", "role") equals `"1")  # oracle: role 1 is the leader`
+   - Expected: request_pending(dir, "lead") is false
+- A waiter's join request file is served: consumed, parked, no reply yet
+   - Expected: cache_daemon_serve_queue_once_v1(host, dir, T_WAITER_JOIN) equals `1)  # oracle: one request file served`
+   - Expected: request_pending(dir, "wait") is false
+   - Expected: reply_written(dir + "/wait") is false
+   - Expected: host.parked_waiters.len() equals `1)  # oracle: the waiter is parked`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 15 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("A leader's join request file is served")
+val dir = scenario_dir("files")
+val host = admitted_host()
+expect(rt_file_write_text(dir + "/lead.req",
+    request(["op: join", "kind: tldr", "digest: sha256:h1", "id: lead"]))).to_equal(true)
+expect(cache_daemon_serve_queue_once_v1(host, dir, T_LEADER_JOIN)).to_equal(1)  # oracle: one request file served
+expect(reply_field(dir + "/lead", "role")).to_equal("1")  # oracle: role 1 is the leader
+expect(request_pending(dir, "lead")).to_equal(false)
+step("A waiter's join request file is served: consumed, parked, no reply yet")
+expect(rt_file_write_text(dir + "/wait.req",
+    request(["op: join", "kind: tldr", "digest: sha256:h1", "id: wait"]))).to_equal(true)
+expect(cache_daemon_serve_queue_once_v1(host, dir, T_WAITER_JOIN)).to_equal(1)  # oracle: one request file served
+expect(request_pending(dir, "wait")).to_equal(false)
+expect(reply_written(dir + "/wait")).to_equal(false)
+expect(host.parked_waiters.len()).to_equal(1)  # oracle: the waiter is parked
+```
+
+</details>
+
+#### when the answer to a request file cannot be written
+
+#### fails to consume the request, so the next pass serves it again
+
+- An unknown operation arrives as a request file whose reply file is blocked
+   - Expected: rt_file_write_text(dir + "/odd.req", request(["op: no-such-operation"])) is true
+   - Expected: block_reply(dir + "/odd") is true
+   - Expected: cache_daemon_serve_queue_once_v1(host, dir, T_LEADER_JOIN) equals `0)  # oracle: nothing counted as served`
+   - Expected: request_pending(dir, "odd") is true
+- The block is removed and the next pass answers and consumes it
+   - Expected: unblock_reply(dir + "/odd") is true
+   - Expected: cache_daemon_serve_queue_once_v1(host, dir, T_WAITER_JOIN) equals `1)  # oracle: one request file served`
+   - Expected: reply_field(dir + "/odd", "reason") equals `unknown-op`
+   - Expected: request_pending(dir, "odd") is false
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 12 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("An unknown operation arrives as a request file whose reply file is blocked")
+val dir = scenario_dir("files_blocked")
+val host = admitted_host()
+expect(rt_file_write_text(dir + "/odd.req", request(["op: no-such-operation"]))).to_equal(true)
+expect(block_reply(dir + "/odd")).to_equal(true)
+expect(cache_daemon_serve_queue_once_v1(host, dir, T_LEADER_JOIN)).to_equal(0)  # oracle: nothing counted as served
+expect(request_pending(dir, "odd")).to_equal(true)
+step("The block is removed and the next pass answers and consumes it")
+expect(unblock_reply(dir + "/odd")).to_equal(true)
+expect(cache_daemon_serve_queue_once_v1(host, dir, T_WAITER_JOIN)).to_equal(1)  # oracle: one request file served
+expect(reply_field(dir + "/odd", "reason")).to_equal("unknown-op")
+expect(request_pending(dir, "odd")).to_equal(false)
+```
+
+</details>
+
+### Requests the daemon refuses
+
+#### when a request cannot be honoured
+
+#### rejects a request without the protocol header
+
+- Send text that does not start with the request header
+   - Expected: cache_queue_field_v1(reply, "reason") equals `bad-header`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 4 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Send text that does not start with the request header")
+val host = admitted_host()
+val reply = cache_daemon_handle_request_v1(host, "op: join\n", "", T_LEADER_JOIN)
+expect(cache_queue_field_v1(reply, "reason")).to_equal("bad-header")
+```
+
+</details>
+
+#### rejects a completion from a request that is not the leader
+
+- A leader joins; another request id tries to complete its flight
+   - Expected: cache_queue_field_v1(reply, "reason") equals `not-leader`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 6 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("A leader joins; another request id tries to complete its flight")
+val dir = scenario_dir("not_leader")
+val host = admitted_host()
+val _lead = join(host, "sha256:i1", "lead", dir + "/lead", T_LEADER_JOIN)
+val reply = complete(host, "sha256:i1", "intruder", "", dir + "/intruder", T_COMPLETE)
+expect(cache_queue_field_v1(reply, "reason")).to_equal("not-leader")
+```
+
+</details>
+
+#### rejects opening a view of an entry the daemon has no record of
+
+- Ask to pin a view of a version nobody published
+   - Expected: cache_queue_field_v1(reply, "reason") equals `unknown-entry`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 5 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Ask to pin a view of a version nobody published")
+val host = admitted_host()
+val reply = cache_daemon_handle_request_v1(host,
+    request(["op: open", "branch: main", "source: a.spl", "digest: sha256:j1"]), "", T_LEADER_JOIN)
+expect(cache_queue_field_v1(reply, "reason")).to_equal("unknown-entry")
+```
+
+</details>
+
 ### Daemon loop shutdown with a reply still to deliver
 
 #### when the idle window has elapsed but a reply is still kept
@@ -376,8 +572,8 @@ expect(host.undelivered_replies.len()).to_equal(0)  # oracle: nothing kept at sh
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 7 |
-| Active scenarios | 7 |
+| Total scenarios | 13 |
+| Active scenarios | 13 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -388,15 +584,15 @@ expect(host.undelivered_replies.len()).to_equal(0)  # oracle: nothing kept at sh
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `f5248a1e5ed83ab051cbe6d485cc0954dc5f228a26da4e0028520a23dffcace6`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `09156ba1967de2cabb0d7ef68f602fd6aa62cc2a84ca9b6191475389ea9a70d0`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `f5248a1e5ed83ab051cbe6d485cc0954dc5f228a26da4e0028520a23dffcace6`.
+Source SHA-256: `09156ba1967de2cabb0d7ef68f602fd6aa62cc2a84ca9b6191475389ea9a70d0`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `f5248a1e5ed83ab051cbe6d485cc0954dc5f228a26da4e0028520a23dffcace6`  
+Source SHA-256: `09156ba1967de2cabb0d7ef68f602fd6aa62cc2a84ca9b6191475389ea9a70d0`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **88/100**; effective score: **88/100**; blockers: **0**.
 
@@ -414,13 +610,13 @@ findings: 7 blockers: 0
 01_unit/compiler/driver/cache_daemon_wake_on_publish_spec.spl:1:1: warning SSDOC-TRC-001 [traceability] (-20): no implemented requirement identity
   why: Stable requirement identity connects intent, implementation, and evidence.
   improve: Bind scenarios to stable selected REQ identities.
-01_unit/compiler/driver/cache_daemon_wake_on_publish_spec.spl:117:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'each waiter gets one ready reply carrying the leader's bytes' has no retained capture or evidence
+01_unit/compiler/driver/cache_daemon_wake_on_publish_spec.spl:120:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'each waiter gets one ready reply carrying the leader's bytes' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/compiler/driver/cache_daemon_wake_on_publish_spec.spl:139:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'the reply is kept, the leader is acknowledged, and the next loop pass delivers it' has no retained capture or evidence
+01_unit/compiler/driver/cache_daemon_wake_on_publish_spec.spl:142:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'the reply is kept, the leader is acknowledged, and the next loop pass delivers it' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/compiler/driver/cache_daemon_wake_on_publish_spec.spl:160:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'a kept ready reply is delivered with the leader's bytes once it can be written' has no retained capture or evidence
+01_unit/compiler/driver/cache_daemon_wake_on_publish_spec.spl:163:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'a kept ready reply is delivered with the leader's bytes once it can be written' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
 doc/06_spec/01_unit/compiler/driver/cache_daemon_wake_on_publish_spec.md:1:1: advice SSDOC-MNT-005 [maintainability] (-10): generated manual lacks verification or troubleshooting guidance
