@@ -39,7 +39,20 @@ The probe's values are kept (`pre_evaluated`) and every later priority consumes
 them: Priority 5 runs `exec_function_with_values_and_writeback`, and the
 env-callable priorities go through `call_value_as_callable_once`, which runs
 function values via the new `exec_function_with_values_and_captured_env` and
-lambdas via `exec_lambda_with_values`. Write-back and AOP behave as before.
+lambdas via `exec_lambda_with_values`. AOP before/after still wraps the call;
+mut-container write-back next to a u8 argument was probed green on the fixed seed.
+
+Second source, fixed too: `capture_argument_places` (function_exec.rs) resolves
+each argument as a write-back place, and `resolve_place` evaluates index
+expressions, so `f(xs[c.next()])` ran `c.next()` twice on EVERY call path.
+Places whose index is not built from literals, names, field reads and
+operators are no longer captured (that argument gets no write-back).
+
+Residual arms, argued unreachable rather than fixed: after a failed probe the
+mock, bitfield, class-constructor, context and aliased-extern arms of
+`evaluate_identifier_user_call`, and the `Value::Constructor` arm of
+`call_value_as_callable_once`, still receive unevaluated `args`. They only take
+names that are never module fns, so `pre_evaluated` cannot be set there.
 
 ## Tests
 
@@ -50,9 +63,10 @@ lambdas via `exec_lambda_with_values`. Write-back and AOP behave as before.
 
 - Rust test `call_arg_single_evaluation`: RED on base `4a0811e50b3` (207 / 21),
   GREEN with the fix (107 / 11).
-- `call_arg_single_evaluation_spec.spl`: 0/5 on `simple-local-20261128f.exe`
+- `call_arg_single_evaluation_spec.spl` (5 original examples): 0/5 on `simple-local-20261128f.exe`
   ("expected 2 to equal 1"), 5/5 on `simple-local-20261128h.exe`.
-- generic_rr_edit_rebuild_spec 10/10 and generic_rr_hir_variant_obj_spec 9/9 on `-h`.
+- Final `-h` (sha256 5d86c441...): call_arg_single_evaluation_spec 6/6 (incl. the index case),
+  generic_rr_edit_rebuild_spec 10/10, generic_rr_hir_variant_obj_spec 9/9.
 
 ## Self-hosted interpreter
 
