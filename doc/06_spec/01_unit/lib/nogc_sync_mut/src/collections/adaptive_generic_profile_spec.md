@@ -490,15 +490,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `dcfd3e102c618e05029bfd026150d1be047281f1d06859c1f5e40c6b1b07a6ba`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `bee8d70814acaa4e7feb154c2bdf06fa06a95484b12e2c4853b7b249fca59d34`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `dcfd3e102c618e05029bfd026150d1be047281f1d06859c1f5e40c6b1b07a6ba`.
+Source SHA-256: `bee8d70814acaa4e7feb154c2bdf06fa06a95484b12e2c4853b7b249fca59d34`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `dcfd3e102c618e05029bfd026150d1be047281f1d06859c1f5e40c6b1b07a6ba`  
+Source SHA-256: `bee8d70814acaa4e7feb154c2bdf06fa06a95484b12e2c4853b7b249fca59d34`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **93/100**; effective score: **93/100**; blockers: **0**.
 
@@ -513,13 +513,13 @@ findings: 4 blockers: 0
 src/collections/adaptive_generic_profile_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: scope, assumptions/preconditions, evidence
   why: A test dump is not a complete professional specification manual.
   improve: Author the missing facts in SSpec and regenerate through canonical SPipe docgen.
-src/collections/adaptive_generic_profile_spec.spl:55:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'keeps auto storage sound when a key has no native order' has no retained capture or evidence
+src/collections/adaptive_generic_profile_spec.spl:57:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'keeps auto storage sound when a key has no native order' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-src/collections/adaptive_generic_profile_spec.spl:195:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'moves auto integer-key map and set after live hash collisions' has no retained capture or evidence
+src/collections/adaptive_generic_profile_spec.spl:197:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'moves auto integer-key map and set after live hash collisions' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-src/collections/adaptive_generic_profile_spec.spl:219:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'counts a present nil payload as a lookup hit in every storage' has no retained capture or evidence
+src/collections/adaptive_generic_profile_spec.spl:221:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'counts a present nil payload as a lookup hit in every storage' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
 <!-- sspec-maintain:scorecard:end -->

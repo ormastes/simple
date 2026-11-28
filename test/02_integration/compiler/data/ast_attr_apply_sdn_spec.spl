@@ -1,0 +1,128 @@
+"""
+## Purpose and audience
+Applies the `s_val` node attribute (expression text) to the REAL compiler AST
+pool and selects node-attribute placement from SDN `data_policy.rules`, either
+passed directly or read from the file named by SIMPLE_NODE_ATTR_SDN at
+`expr_reset`. Every placement must leave the parse identical to the off parse.
+Readers are compiler authors and storage owners.
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/02_integration/compiler/data/ast_attr_apply_sdn_spec.spl
+Companion spec (extra placement, layouts): ast_attr_apply_spec.spl.
+## Compatibility and limitations
+Interpreter lane. Default off builds no store. The rule file is written under
+`build/`.
+## Verification guidance and troubleshooting
+A parse fingerprint mismatch between off and on means a store or rule changed
+a parse result.
+## Lifecycle links
+Research: doc/01_research/local/node_attributes.md
+Plan: doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md
+Architecture: doc/04_architecture/compiler/node_attributes.md
+Design: doc/05_design/compiler/node_attributes.md
+Requirements: doc/02_requirements/feature/node_attributes.md (REQ-006, REQ-010, REQ-012)
+"""
+# @req NODEATTR-APPLY-04 NODEATTR-SDN-01 NODEATTR-SDN-02 NODEATTR-SDN-03 REQ-006 REQ-010 REQ-012
+# @manual_section: Node attribute s_val and SDN-selected placement
+
+use std.spec.*
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io_runtime.{env_set}
+use compiler.core.ast.{expr_attr_apply_sdn, expr_attr_extra_placement, expr_attr_extra_present, expr_attr_s_val_placement, expr_attr_s_val_present, expr_count, expr_get_extra, expr_get_str}
+use test.helpers.ast_attr_parse_fixture.{parse_fingerprint, parse_fixed_input, parse_fixed_with}
+
+fn extras() -> [i64]:
+    var out: [i64] = []
+    var i = 0
+    while i < expr_count():
+        out.push(expr_get_extra(i))
+        i = i + 1
+    out
+
+fn strs() -> [text]:
+    var out: [text] = []
+    var i = 0
+    while i < expr_count():
+        out.push(expr_get_str(i))
+        i = i + 1
+    out
+
+fn nonempty(values: [text]) -> i64:
+    var n = 0
+    for v in values:
+        if v != "":
+            n = n + 1
+    n
+
+describe "s_val applied to the real AST":
+    it "answers identical text and presence on column and sparse hash and switches back":
+        # @req NODEATTR-APPLY-04 REQ-006
+        step("Parse with s_val on each placement in turn and compare with the off parse")
+        val off_fp = parse_fixed_with("")
+        val off_strs = strs()
+        expect(expr_attr_s_val_present()).to_equal(-1)  # oracle: -1 means no store was built (switch off)
+        for cfg in ["s_val=column", "s_val=sparse_hash", "s_val=direct", "s_val=sparse_hash", "s_val=column"]:
+            expect(parse_fixed_with(cfg)).to_equal(off_fp)
+            expect(strs()).to_equal(off_strs)
+            if cfg != "s_val=direct":
+                expect(expr_attr_s_val_present()).to_equal(nonempty(off_strs))
+    it "applies extra and s_val together with the same fingerprint":
+        # @req REQ-006
+        step("Parse with extra and s_val both switched")
+        val off_fp = parse_fixed_with("")
+        expect(parse_fixed_with("extra=sparse_hash,s_val=column")).to_equal(off_fp)
+        expect(expr_attr_extra_placement()).to_equal("sparse_hash")
+        expect(expr_attr_s_val_placement()).to_equal("column")
+
+val RULE_PATH = "build/nodeattr_sdn_rule_probe.sdn"
+val SDN_EXTRA_HASH = "data_policy:\n    rules:\n        extra_hash:\n            site: \"compiler.ast.Expr.extra\"\n            layout: \"sparse_hash\"\n            pin: false\n"
+val SDN_SVAL_COLUMN = "data_policy:\n    rules:\n        sval_col:\n            site: \"compiler.ast.Expr.s_val\"\n            layout: \"column\"\n            pin: false\n"
+val SDN_EXTRA_BOGUS = "data_policy:\n    rules:\n        extra_bad:\n            site: \"compiler.ast.Expr.extra\"\n            layout: \"bogus\"\n            pin: false\n"
+
+describe "node attribute placement selected by an SDN rule":
+    it "places extra and s_val from site rules with the same parse as off":
+        # @req NODEATTR-SDN-01 REQ-010
+        val off_fp = parse_fixed_with("")
+        val off_extras = extras()
+        val off_strs = strs()
+        step("Apply a sparse_hash rule for extra and a column rule for s_val")
+        expect(expr_attr_apply_sdn(SDN_EXTRA_HASH + "        sval_col:\n            site: \"compiler.ast.Expr.s_val\"\n            layout: \"column\"\n            pin: false\n", "cfg.sdn", "").is_ok()).to_equal(true)
+        expect(expr_attr_extra_placement()).to_equal("sparse_hash")
+        expect(expr_attr_s_val_placement()).to_equal("column")
+        env_set("SIMPLE_NODE_ATTR", "")
+        parse_fixed_input()
+        expect(parse_fingerprint()).to_equal(off_fp)
+        expect(extras()).to_equal(off_extras)
+        expect(strs()).to_equal(off_strs)
+
+    it "keeps the switch off for no rules and an empty override, and lets the env override a rule":
+        # @req NODEATTR-SDN-02 REQ-010 REQ-012
+        step("Apply an empty rule set, then a rule overridden from the environment")
+        expect(expr_attr_apply_sdn("", "cfg.sdn", "").is_ok()).to_equal(true)
+        expect(expr_attr_extra_placement()).to_equal("direct")
+        expect(expr_attr_extra_present()).to_equal(-1)  # oracle: -1 means no store was built (switch off)
+        expect(expr_attr_apply_sdn(SDN_EXTRA_HASH, "cfg.sdn", "extra=column").is_ok()).to_equal(true)
+        expect(expr_attr_extra_placement()).to_equal("column")
+        expect(expr_attr_apply_sdn(SDN_EXTRA_HASH, "cfg.sdn", "extra=direct").is_ok()).to_equal(true)
+        expect(expr_attr_extra_placement()).to_equal("direct")
+
+    it "rejects a rule naming an unknown layout and keeps the switch off":
+        # @req NODEATTR-SDN-03 REQ-010
+        step("Apply a rule that names an unknown layout")
+        expect(expr_attr_apply_sdn(SDN_EXTRA_BOGUS, "cfg.sdn", "").is_err()).to_equal(true)
+        expect(expr_attr_extra_placement()).to_equal("direct")
+        expect(expr_attr_extra_present()).to_equal(-1)  # oracle: -1 means no store was built (switch off)
+
+    it "reads the rule file named by SIMPLE_NODE_ATTR_SDN at expr_reset":
+        # @req NODEATTR-SDN-01 REQ-010
+        step("Write a rule file, name it in SIMPLE_NODE_ATTR_SDN and parse")
+        val off_fp = parse_fixed_with("")
+        expect(file_write(RULE_PATH, SDN_SVAL_COLUMN)).to_equal(true)
+        env_set("SIMPLE_NODE_ATTR_SDN", RULE_PATH)
+        env_set("SIMPLE_NODE_ATTR", "")
+        parse_fixed_input()
+        expect(expr_attr_s_val_placement()).to_equal("column")
+        expect(parse_fingerprint()).to_equal(off_fp)
+        env_set("SIMPLE_NODE_ATTR_SDN", "")
+        parse_fixed_input()
+        expect(expr_attr_s_val_placement()).to_equal("direct")
