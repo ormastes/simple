@@ -18,7 +18,7 @@ use std.common.encoding.sfnt_kern.{sfnt_line_metric_units_ascent_descent_px}
 use std.common.encoding.utf8.{text_codepoint_len, text_codepoints}
 use common.string_builder.{StringBuilder}
 use common.ui.draw_ir.{DrawIrCommand, DrawIrRect, DrawIrStyleProp, draw_ir_box_with_style, draw_ir_rect_bounds, draw_ir_rect_clipped, draw_ir_style_prop, draw_ir_text_styled_clipped}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{text_pen_origin_at, layout_device_scale, box_device_dx_total, inline_sole_text_run, inline_content_area_height, centred_line_device_dy, input_value_line_device_dy, box_device_extra_h_at, box_device_extra_w_at, svg_exact_content_size_milli, layout_root_font_px, text_line_frac_dy, text_device_content_area}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{text_pen_origin_at, layout_unit_ceil_milli, layout_device_scale, box_device_dx_total, inline_sole_text_run, inline_content_area_height, centred_line_device_dy, input_value_line_device_dy, box_device_extra_h_at, box_device_extra_w_at, svg_exact_content_size_milli, layout_root_font_px, text_line_frac_dy, text_device_content_area}
 use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_for_style}
 use std.gc_async_mut.gpu.browser_engine.form_control_chrome.{ChromeSpans, chrome_checkable_spans, chrome_select_arrow_spans, chrome_resizer_spans, chrome_frame_spans}
 use std.gc_async_mut.gpu.browser_engine.media_control_chrome.{chrome_audio_control_spans, chrome_video_control_spans}
@@ -999,13 +999,27 @@ fn _html_draw_ir_command(
             # `_line{n}` commands below start at the line box's left edge
             # (LayoutResult.first_line_dx), as in the CPU raster loop.
             val first_dx = text_line_box_dx(boxes.first_line_dx, boxes.line_boxes, i, 0)
+            # text-indent insets the line's START edge: the left of an ltr
+            # line, the right of an rtl line (Chrome 159: rtl `ABC` with
+            # `text-indent:3.5px` in 96 px ends at 92.5).
+            val first_box_w = text_line_box_w(boxes.first_line_dx, boxes.line_boxes, i, 0, content_w) - indent_px
             val first_x = _html_draw_ir_aligned_line_x(
                 st, visual_text_rtl, wrap_line_starts[0], wrap_line_ends[0],
-                content_x + indent_px + first_dx,
-                text_line_box_w(boxes.first_line_dx, boxes.line_boxes, i, 0, content_w) - indent_px,
+                content_x + _html_draw_ir_indent_lead_px(st, indent_px) + first_dx,
+                first_box_w,
                 0, wrap_line_starts.len()
             )
-            return _html_draw_ir_text_indent_device_dx(nodes, i, indent_exact, indent_px, _html_draw_ir_text_with_device_dy(_html_draw_ir_resolved_text_command(
+            # An rtl indent sits at the line end the alignment measures from,
+            # so its sub-px rest is carried only by the pen, never by a
+            # left-to-right device offset.
+            var first_indent_exact = if st.direction_rtl: (indent_px as i64) * 1000 else: indent_exact
+            if run_pen_origin == 0:
+                val align_pen = _html_draw_ir_aligned_pen_milli(nodes, styles, i, st, visual_text_rtl, wrap_line_starts[0], wrap_line_ends[0], first_box_w, indent_px, indent_exact, 0, wrap_line_starts.len())
+                if align_pen != 0:
+                    computed_style.push(draw_ir_style_prop("pen-origin-milli", "{align_pen}"))
+                    # The pen already holds the indent's sub-px rest.
+                    first_indent_exact = (indent_px as i64) * 1000
+            return _html_draw_ir_text_indent_device_dx(nodes, i, first_indent_exact, indent_px, _html_draw_ir_text_with_device_dy(_html_draw_ir_resolved_text_command(
                 nodes, i, node, st, _html_draw_ir_component_id(node, i),
                 first_x, content_y, visual_text, computed_style, clip_rect,
                 vector_fonts
@@ -1020,10 +1034,18 @@ fn _html_draw_ir_command(
         else:
             _html_draw_ir_aligned_line_x(
                 st, visual_text, 0, visual_text.byte_len(),
-                content_x + indent_px, content_w - indent_px,
+                content_x + _html_draw_ir_indent_lead_px(st, indent_px), content_w - indent_px,
                 0, 1
             )
-        return _html_draw_ir_text_indent_device_dx(nodes, i, indent_exact, indent_px, _html_draw_ir_text_with_device_dy(_html_draw_ir_resolved_text_command(
+        var single_indent_exact = indent_exact
+        if run_pen_origin == 0 and not st.text_overflow_ellipsis and not text_rtl_run_starts_box(node, st, content_w, visual_text == transformed_text):
+            if st.direction_rtl:
+                single_indent_exact = (indent_px as i64) * 1000
+            val align_pen = _html_draw_ir_aligned_pen_milli(nodes, styles, i, st, visual_text, 0, visual_text.byte_len(), content_w - indent_px, indent_px, indent_exact, 0, 1)
+            if align_pen != 0:
+                computed_style.push(draw_ir_style_prop("pen-origin-milli", "{align_pen}"))
+                single_indent_exact = (indent_px as i64) * 1000
+        return _html_draw_ir_text_indent_device_dx(nodes, i, single_indent_exact, indent_px, _html_draw_ir_text_with_device_dy(_html_draw_ir_resolved_text_command(
             nodes, i, node, st, _html_draw_ir_component_id(node, i),
             single_x, content_y, visual_text, computed_style, clip_rect,
             vector_fonts
@@ -1061,6 +1083,94 @@ fn _html_draw_ir_aligned_line_x(
         style_text_advance(st), style_space_advance(st)
     )
     text_line_aligned_x(base_x, box_w, line_w, st, line_i, line_count)
+
+# Whole px text-indent insets on the LEFT of a line: the indent for ltr, 0
+# for rtl (an rtl indent insets the right end; the aligned box is still
+# `box - indent`).
+fn _html_draw_ir_indent_lead_px(st: Style, indent_px: i32) -> i32:
+    if st.direction_rtl: 0 else: indent_px
+
+# True when text run `i`'s box was sized from the text itself: its owner is a
+# shrink-to-fit box (auto-width button, inline-block, float, abspos) and the
+# run box is within a px of the run's exact width. Chrome makes that box the
+# exact width, so there is no slack to align in, and the engine's whole-px
+# surplus must not move the pen (forms-media buttons: 1x 0.04 -> 0.11).
+fn _html_draw_ir_box_sized_to_text(nodes: [HNode], styles: [Style], i: i32, box_w: i32, exact_ceil_milli: i64) -> bool:
+    if (box_w as i64) * 1000 - exact_ceil_milli >= 1000:
+        return false
+    val owner = nodes[i].parent as i32
+    if owner < 0 or owner >= styles.len():
+        return false
+    val ost = styles[owner]
+    if ost.width_px > 0 or ost.width_milli > 0:
+        return false
+    nodes[owner].tag == "button" or ost.display == "inline-block" or ost.float_mode != 0 or ost.position_absolute or ost.position_fixed
+
+# Signed milli-px from a right- or center-aligned line's whole-px x
+# (`_html_draw_ir_aligned_line_x`, which aligns the whole-px width in the
+# whole-px box) to where Chrome 159 really starts its pen: it aligns the
+# exact width rounded up to a LayoutUnit (1/64 px) in the exact line box
+# (the content box minus the LayoutUnit text-indent, line 0 only), and a
+# centred line takes half the LayoutUnit slack, floored. `ABC` at 8 px is
+# 16.453125 px: in a 96 px box right-aligned Chrome starts at 79.546875
+# (whole-px anchor 80), centred at 39.765625 (40); in a 95 px box centred at
+# 39.265625 (39); centred with `text-indent:3.5px` at 41.515625 (42). Same
+# for ltr `right`/`end` and rtl `start`/`right` (bug
+# web_render_rtl_run_pen_phase_residual). A left-aligned line starts at its
+# box edge and is 0. The delta includes the indent's own sub-px rest, so the
+# caller drops `_html_draw_ir_text_indent_device_dx` when it is non-zero.
+# 0 when the line carries letter/word spacing, the face cannot measure it
+# exactly, the box was sized to the text (`_html_draw_ir_box_sized_to_text`),
+# or the box is not wider than the line's whole-px width: a run whose box is
+# its own width (an inline span, a run sharing its line) or an overflowing
+# line is placed by layout, and is not moved here run by run.
+fn _html_draw_ir_aligned_pen_milli(
+    nodes: [HNode], styles: [Style], i: i32,
+    st: Style, txt: text, start: i32, endv: i32, box_w: i32,
+    indent_px: i32, indent_exact: i64, line_i: i32, line_count: i32
+) -> i64:
+    if endv <= start or st.resolved_font_identity == "" or indent_exact < 0:
+        return 0
+    if st.letter_spacing_milli != 0 or st.word_spacing_milli != 0 or st.letter_spacing_px != 0 or st.word_spacing_px != 0:
+        return 0
+    var align = st.text_align
+    if line_i == line_count - 1 and st.text_align_last != "auto":
+        align = st.text_align_last
+    if align == "start":
+        align = if st.direction_rtl: "right" else: "left"
+    elif align == "end":
+        align = if st.direction_rtl: "left" else: "right"
+    if align != "right" and align != "center":
+        return 0
+    val line_w = style_text_line_advance_width_with(
+        style_run_byte_advances(st, txt), txt, start, endv,
+        style_text_advance(st), style_space_advance(st)
+    )
+    if box_w <= line_w:
+        return 0
+    val family = browser_font_family_for_style(st.font_family, st.bold, st.font_style_italic)
+    val m = resolve_font_metrics_with_language_milli(family, txt.slice(start, endv), font_milli_of(st.font_size, st.font_size_milli), "")
+    if not m.valid or m.identity != st.resolved_font_identity or m.width_milli <= 0:
+        return 0
+    if _html_draw_ir_box_sized_to_text(nodes, styles, i, box_w, layout_unit_ceil_milli(m.width_milli)):
+        return 0
+    val w64 = (m.width_milli * 64 + 961) / 1000
+    val ind64 = if line_i == 0: (indent_exact * 64 + 500) / 1000 else: 0
+    val ind_px = if line_i == 0: indent_px else: 0
+    val box64 = ((box_w + ind_px) as i64) * 64 - ind64
+    if box64 < w64:
+        return 0
+    val slack64 = if align == "right": box64 - w64 else: (box64 - w64) / 2
+    val slack_px = if align == "right": box_w - line_w else: (box_w - line_w) / 2
+    var chrome_m = slack64 * 1000 / 64
+    var engine_m = (slack_px as i64) * 1000
+    if not st.direction_rtl and line_i == 0:
+        chrome_m = chrome_m + ind64 * 1000 / 64
+        engine_m = engine_m + (ind_px as i64) * 1000
+    val d = chrome_m - engine_m
+    if d <= -1000 or d >= 1000:
+        return 0
+    d
 
 # Companion to `_html_draw_ir_command`'s `wrap_active` branch: that function
 # returns only the first wrapped line (to keep its single-`DrawIrCommand`
@@ -1110,14 +1220,17 @@ fn _html_draw_ir_wrap_extra_line_commands(
     # 2..n start at the line box edge's own sub-pixel pen
     # (LayoutResult.rest_pen_origin_milli).
     val owner = node.parent as i32
+    var has_pen_origin = false
     if owner >= 0 and nodes[owner].tag == "textarea":
         val owner_pen_origin = text_pen_origin_at(boxes.pen_origin_milli, owner)
         if owner_pen_origin != 0:
             computed_style.push(draw_ir_style_prop("pen-origin-milli", "{owner_pen_origin}"))
+            has_pen_origin = true
     else:
         val rest_pen_origin = text_pen_origin_at(boxes.rest_pen_origin_milli, i)
         if rest_pen_origin != 0:
             computed_style.push(draw_ir_style_prop("pen-origin-milli", "{rest_pen_origin}"))
+            has_pen_origin = true
     val lh = style_line_h(st)
     var line_i = 1
     # cpu-lane-loop-ok: emits the wrapped lines beyond the first for one
@@ -1135,10 +1248,15 @@ fn _html_draw_ir_wrap_extra_line_commands(
             st, visual_text_rtl, wrap_line_starts[line_i], wrap_line_ends[line_i],
             content_x + line_dx, text_line_box_w(boxes.first_line_dx, boxes.line_boxes, i, line_i, content_w), line_i, wrap_line_count
         )
+        var line_style = computed_style
+        if not has_pen_origin:
+            val align_pen = _html_draw_ir_aligned_pen_milli(nodes, styles, i, st, visual_text_rtl, wrap_line_starts[line_i], wrap_line_ends[line_i], text_line_box_w(boxes.first_line_dx, boxes.line_boxes, i, line_i, content_w), 0, 0, line_i, wrap_line_count)
+            if align_pen != 0:
+                line_style.push(draw_ir_style_prop("pen-origin-milli", "{align_pen}"))
         out.push(_html_draw_ir_text_with_device_dy(_html_draw_ir_resolved_text_command(
             nodes, i, node, st,
             _html_draw_ir_component_id(node, i) + "_line{line_i}",
-            line_x, line_y, line_text, computed_style, clip_rect,
+            line_x, line_y, line_text, line_style, clip_rect,
             vector_fonts
         ), boxes, i, line_i))
         line_i = line_i + 1
