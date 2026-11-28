@@ -37,10 +37,11 @@ stages on the fiber scheduler.
   Future is already resolved when it is returned.
 - The synchronous reader (`FileReader.read_src`) awaits that Future; its result
   is unchanged.
-- `future_fiber_step_v1(future, park_token)` is the scheduler step of a fiber
-  that waits on `future`: run again when the value is there, otherwise park on
-  `park_token` until the producer wakes that token. It never parks on a token
-  that cannot be woken.
+- `future_fiber_step_v1(future, when_pending)` is the scheduler step of a fiber
+  that waits on `future`: run again when the value is there, otherwise the
+  caller-supplied pending step, normally a park on the token the producer
+  wakes. A park without a positive token cannot strand the fiber: the
+  scheduler keeps it runnable, so it re-polls.
 - `await_polls(future, max_polls)` is the bounded wait under `await_now`: a
   Future nobody completes ends the wait still pending instead of hanging.
 
@@ -170,7 +171,7 @@ expect(reader.read_src(FIXTURE_DIR + "/missing.spl").is_none()).to_equal(true)
    - Expected: fiber_sched_runnable_count(sched) equals `1)  # oracle: the woken fiber is runnable again`
 - Run the fiber again: the Future is ready, so it takes the value and finishes
    - Expected: second.fiber equals `FIBER`
-   - Expected: future_fiber_step_v1(future, PARSE_TOKEN).kind equals `FIBER_STEP_YIELD`
+   - Expected: future_fiber_step_v1(future, fiber_step_park(PARSE_TOKEN)).kind equals `FIBER_STEP_YIELD`
    - Expected: await_now(future) equals `PUBLISHED_VALUE`
    - Expected: fiber_sched_all_done(sched) is true
    - Expected: sched.error equals ``
@@ -191,7 +192,7 @@ var future: Future<i64> = Future.pending()
 step("Run the fiber: its stage Future is pending, so it parks on the parse token")
 val first = fiber_sched_pick(sched, WORKER)
 expect(first.fiber).to_equal(FIBER)
-val parked_step = future_fiber_step_v1(future, PARSE_TOKEN)
+val parked_step = future_fiber_step_v1(future, fiber_step_park(PARSE_TOKEN))
 expect(parked_step.kind).to_equal(FIBER_STEP_PARK)
 expect(parked_step.token).to_equal(PARSE_TOKEN)
 sched = fiber_sched_complete(first.sched, WORKER, FIBER, parked_step)
@@ -204,7 +205,7 @@ expect(fiber_sched_runnable_count(sched)).to_equal(1)  # oracle: the woken fiber
 step("Run the fiber again: the Future is ready, so it takes the value and finishes")
 val second = fiber_sched_pick(sched, WORKER)
 expect(second.fiber).to_equal(FIBER)
-expect(future_fiber_step_v1(future, PARSE_TOKEN).kind).to_equal(FIBER_STEP_YIELD)
+expect(future_fiber_step_v1(future, fiber_step_park(PARSE_TOKEN)).kind).to_equal(FIBER_STEP_YIELD)
 expect(await_now(future)).to_equal(PUBLISHED_VALUE)
 sched = fiber_sched_complete(second.sched, WORKER, FIBER, fiber_step_done())
 expect(fiber_sched_all_done(sched)).to_equal(true)
@@ -218,7 +219,7 @@ expect(sched.error).to_equal("")
 #### the fiber does not park and runs again to take the value
 
 - Ask for the step of a fiber whose stage Future is resolved
-   - Expected: future_fiber_step_v1(ready, PARSE_TOKEN).kind equals `FIBER_STEP_YIELD`
+   - Expected: future_fiber_step_v1(ready, fiber_step_park(PARSE_TOKEN)).kind equals `FIBER_STEP_YIELD`
 
 
 <details>
@@ -230,38 +231,42 @@ Reproduction: this block contains the complete executable scenario source.
 ```simple
 step("Ask for the step of a fiber whose stage Future is resolved")
 val ready: Future<i64> = Future.from_value(PUBLISHED_VALUE)
-expect(future_fiber_step_v1(ready, PARSE_TOKEN).kind).to_equal(FIBER_STEP_YIELD)
+expect(future_fiber_step_v1(ready, fiber_step_park(PARSE_TOKEN)).kind).to_equal(FIBER_STEP_YIELD)
 ```
 
 </details>
 
 #### when the fiber has no token a producer could wake
 
-#### rejects parking on a zero or negative token and re-polls instead
+#### rejects a park without a positive token: the fiber stays runnable and re-polls
 
-- Ask for the step of a pending Future with a zero token, then a negative one
-   - Expected: future_fiber_step_v1(pending, no_token).kind equals `FIBER_STEP_YIELD`
-   - Expected: future_fiber_step_v1(pending, invalid_token).kind equals `FIBER_STEP_YIELD`
-- A resolved Future yields with no token as well
-   - Expected: future_fiber_step_v1(ready, no_token).kind equals `FIBER_STEP_YIELD`
+- Admit one fiber and run it on a pending Future with a park step that carries no token
+- Observe that the scheduler did not park it
+   - Expected: fiber_sched_parked_count(sched) equals `0)  # oracle: no fiber is parked`
+   - Expected: fiber_sched_runnable_count(sched) equals `1)  # oracle: the fiber is queued to run again`
+   - Expected: sched.error equals ``
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 9 lines folded for reproduction.
+Runnable source: 13 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-step("Ask for the step of a pending Future with a zero token, then a negative one")
+step("Admit one fiber and run it on a pending Future with a park step that carries no token")
+var sched = fiber_sched_new(ONE_WORKER, BUDGET_BYTES)
+sched = fiber_sched_submit(sched, FIBER_EST_BYTES)
+sched = fiber_sched_admit(sched)
 val pending: Future<i64> = Future.pending()
+val picked = fiber_sched_pick(sched, WORKER)
 val no_token: i64 = 0
-val invalid_token: i64 = -3
-expect(future_fiber_step_v1(pending, no_token).kind).to_equal(FIBER_STEP_YIELD)
-expect(future_fiber_step_v1(pending, invalid_token).kind).to_equal(FIBER_STEP_YIELD)
-step("A resolved Future yields with no token as well")
-val ready: Future<i64> = Future.from_value(PUBLISHED_VALUE)
-expect(future_fiber_step_v1(ready, no_token).kind).to_equal(FIBER_STEP_YIELD)
+val tokenless = future_fiber_step_v1(pending, fiber_step_park(no_token))
+sched = fiber_sched_complete(picked.sched, WORKER, FIBER, tokenless)
+step("Observe that the scheduler did not park it")
+expect(fiber_sched_parked_count(sched)).to_equal(0)  # oracle: no fiber is parked
+expect(fiber_sched_runnable_count(sched)).to_equal(1)  # oracle: the fiber is queued to run again
+expect(sched.error).to_equal("")
 ```
 
 </details>
@@ -335,15 +340,15 @@ expect(ready_value_or(got, NO_VALUE)).to_equal(PUBLISHED_VALUE)
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `3b8f62edc08bd90d094986f632483c71ee9ee5cea590782143520e680d5ef51e`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `08412e38e89d1d06d6cfbd68c90325b6444a9b9cd49337d9058ce0cd54348310`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `3b8f62edc08bd90d094986f632483c71ee9ee5cea590782143520e680d5ef51e`.
+Source SHA-256: `08412e38e89d1d06d6cfbd68c90325b6444a9b9cd49337d9058ce0cd54348310`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `3b8f62edc08bd90d094986f632483c71ee9ee5cea590782143520e680d5ef51e`  
+Source SHA-256: `08412e38e89d1d06d6cfbd68c90325b6444a9b9cd49337d9058ce0cd54348310`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **88/100**; effective score: **88/100**; blockers: **0**.
 
@@ -361,13 +366,13 @@ findings: 7 blockers: 0
 01_unit/compiler/driver/stage_async_v1_spec.spl:1:1: warning SSDOC-TRC-001 [traceability] (-20): no implemented requirement identity
   why: Stable requirement identity connects intent, implementation, and evidence.
   improve: Bind scenarios to stable selected REQ identities.
-01_unit/compiler/driver/stage_async_v1_spec.spl:81:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'parse_async returns the module the synchronous parse returns' has no retained capture or evidence
+01_unit/compiler/driver/stage_async_v1_spec.spl:82:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'parse_async returns the module the synchronous parse returns' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/compiler/driver/stage_async_v1_spec.spl:95:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'the synchronous reader awaits the async parse and returns the same module' has no retained capture or evidence
+01_unit/compiler/driver/stage_async_v1_spec.spl:96:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'the synchronous reader awaits the async parse and returns the same module' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/compiler/driver/stage_async_v1_spec.spl:110:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'the synchronous reader reports no module instead of parsing' has no retained capture or evidence
+01_unit/compiler/driver/stage_async_v1_spec.spl:111:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'the synchronous reader reports no module instead of parsing' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
 doc/06_spec/01_unit/compiler/driver/stage_async_v1_spec.md:1:1: advice SSDOC-MNT-005 [maintainability] (-10): generated manual lacks verification or troubleshooting guidance
