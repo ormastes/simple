@@ -72,6 +72,7 @@ function resolveSimpleRunner(capturesDir, workspaceDir) {
   const explicitBin = argValue("--simple-bin", process.env.SIMPLE_BIN || "");
   const explicitLib = argValue("--simple-lib", process.env.SIMPLE_LIB || "");
   const explicitRoot = argValue("--overlay-root", "");
+  const explicitDaemon = argValue("--daemon-spl", "");
 
   let bin = explicitBin;
   if (!bin) {
@@ -92,14 +93,34 @@ function resolveSimpleRunner(capturesDir, workspaceDir) {
 
   let simpleLib = explicitLib;
   if (!simpleLib) {
-    const candLib = path.resolve(capturesDir, "../_overlay_src");
-    if (fs.existsSync(candLib)) simpleLib = candLib;
-    else if (fs.existsSync(path.join(workspaceDir, "src"))) simpleLib = path.join(workspaceDir, "src");
+    const libCandidates = [
+      path.join(capturesDir, "../_work_overlay_root/src"),
+      path.join(capturesDir, "_work_overlay_root/src"),
+      path.resolve(capturesDir, "../_overlay_src"),
+      path.join(workspaceDir, "src"),
+    ];
+    for (const cand of libCandidates) {
+      if (fs.existsSync(cand)) {
+        simpleLib = cand;
+        break;
+      }
+    }
   }
 
-  const daemonSpl = fs.existsSync(path.join(overlayRoot, "ide_frame_daemon.spl"))
-    ? path.join(overlayRoot, "ide_frame_daemon.spl")
-    : (fs.existsSync(path.join(capturesDir, "ide_frame_daemon.spl")) ? path.join(capturesDir, "ide_frame_daemon.spl") : "");
+  let daemonSpl = explicitDaemon ? path.resolve(explicitDaemon) : "";
+  if (!daemonSpl) {
+    const daemonCandidates = [
+      path.join(__dirname, "ide_frame_daemon.spl"),
+      path.join(overlayRoot, "ide_frame_daemon.spl"),
+      path.join(capturesDir, "ide_frame_daemon.spl"),
+    ];
+    for (const cand of daemonCandidates) {
+      if (fs.existsSync(cand)) {
+        daemonSpl = cand;
+        break;
+      }
+    }
+  }
 
   return { bin, simpleLib, overlayRoot, daemonSpl };
 }
@@ -128,9 +149,29 @@ function startIdeDaemon() {
   try { fs.unlinkSync(READY_PATH); } catch (_) {}
   try { fs.unlinkSync(RESP_PATH); } catch (_) {}
   try { fs.unlinkSync(REQ_PATH); } catch (_) {}
-  const env = Object.assign({}, process.env);
-  if (RUNNER.simpleLib) env.SIMPLE_LIB = RUNNER.simpleLib;
-  ideDaemonProc = spawn(RUNNER.bin, [RUNNER.daemonSpl, "--mode=interpreter", "--memory-limit=2G"], {
+  const env = Object.assign({}, process.env, {
+    SIMPLE_IDE_CAPTURES_DIR: CAPTURES_DIR,
+    SIMPLE_IDE_IPC_DIR: IPC_DIR,
+  });
+  let launchDaemonSpl = RUNNER.daemonSpl;
+  if (RUNNER.simpleLib) {
+    env.SIMPLE_LIB = RUNNER.simpleLib;
+    const repoSrc = path.join(WORKSPACE_DIR, "src");
+    if (path.resolve(RUNNER.simpleLib) !== path.resolve(repoSrc)) {
+      const stagedSrc = path.join(IPC_DIR, "src");
+      try {
+        const st = fs.lstatSync(stagedSrc);
+        if (st.isSymbolicLink() || st.isFile()) fs.unlinkSync(stagedSrc);
+      } catch (_) {}
+      if (!fs.existsSync(stagedSrc)) {
+        fs.symlinkSync(path.resolve(RUNNER.simpleLib), stagedSrc, "dir");
+      }
+      const stagedDaemon = path.join(IPC_DIR, "ide_frame_daemon.spl");
+      fs.copyFileSync(RUNNER.daemonSpl, stagedDaemon);
+      launchDaemonSpl = stagedDaemon;
+    }
+  }
+  ideDaemonProc = spawn(RUNNER.bin, [launchDaemonSpl, "--mode=interpreter", "--memory-limit=2G"], {
     cwd: RUNNER.overlayRoot,
     env,
     stdio: ["ignore", "pipe", "pipe"],
@@ -180,7 +221,7 @@ function waitIdeDaemonReady(timeoutMs = 90000) {
   });
 }
 
-function sendIdeDaemonCmd(payload, timeoutMs = 45000) {
+function sendIdeDaemonCmd(payload, timeoutMs = 120000) {
   ideQueueChain = ideQueueChain.then(async () => {
     await waitIdeDaemonReady(90000);
     ideReqSeq += 1;
