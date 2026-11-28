@@ -1734,6 +1734,8 @@ impl Lowerer {
             return Ok(result);
         }
 
+        self.reject_unknown_result_method(receiver_hir.ty, method)?;
+
         // Lower arguments for generic method call
         // A lambda passed positionally to a `fn(...)`-typed METHOD parameter
         // takes that parameter's declared callback parameter types, exactly
@@ -1905,6 +1907,32 @@ impl Lowerer {
             },
             ty: return_ty,
         })
+    }
+
+    /// A method call on a statically typed `Result<T, E>` must name a member
+    /// of `Result` (or a user `impl`/trait method of that name). Anything else
+    /// used to compile and return the `<value:0xffffffffffffffff>` sentinel.
+    fn reject_unknown_result_method(&self, recv_ty: TypeId, method: &str) -> LowerResult<()> {
+        const RESULT_MEMBERS: &[&str] = &[
+            "is_ok", "is_err", "unwrap", "expect", "unwrap_or", "unwrap_or_else", "unwrap_err",
+            "expect_err", "ok", "err", "or", "map", "map_err", "and_then", "or_else", "flatten",
+            "to_string", "to_text", "clone", "eq", "ne", "hash", "cmp", "partial_cmp", "lt", "le",
+            "gt", "ge", "fmt", "type_name", "class_name",
+        ];
+        if !matches!(self.module.types.get(recv_ty), Some(HirType::Enum { name, .. }) if name == "Result") {
+            return Ok(());
+        }
+        if RESULT_MEMBERS.contains(&method) {
+            return Ok(());
+        }
+        let suffix = format!(".{method}");
+        let declared = self.method_return_types.keys().any(|k| k.ends_with(&suffix))
+            || self.module.functions.iter().any(|f| f.name.ends_with(&suffix))
+            || self.module.trait_infos.values().any(|ti| ti.methods.contains_key(method));
+        if declared {
+            return Ok(());
+        }
+        Err(LowerError::ResultMethodNotFound { method: method.to_string() })
     }
 
     /// `lookup_method_return_type`, except that a suffix-search guess which

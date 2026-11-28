@@ -117,7 +117,10 @@ as the default lane. The unblock condition (fatal compile-time error naming the
 needed match/unwrap) is still unmet. Guard belongs in the seed semantic phase,
 mirrored in the self-hosted compiler; no seed rebuild was performed in this lane.
 
-
 ## Addendum 2026-11-28 (lane p3-wb, work/p3-sweep1b-20261128)
 
 **Still OPEN, LIVE.** Verbatim repro on seed `simple-local-20261127l.exe`: `ok_case_len=<value:0xffffffffffffffff>`, rc=0. Blocked: fix is a Rust-seed semantic guard plus seed rebuild (no cargo target dir in this lane; cold build exceeds the time box).
+
+## Fix 2026-11-29 (p3, work/p3-result-sentinel-20261129)
+
+Seed: `reject_unknown_result_method` in `hir/lower/expr/mod.rs` raises `LowerError::ResultMethodNotFound` (strict marker, not demotable to the interpreter) for a method that is not a Result member and is declared by no impl/trait/function. Self-hosted: `result_builtin_method_name` guard in `30.types/type_infer/inference_expr_calls.spl`. Pin: `unknown_method_on_result_is_rejected`. Status fix-implemented-verification-pending; the pure-Simple edit is unrun (no self-hosted binary here).
