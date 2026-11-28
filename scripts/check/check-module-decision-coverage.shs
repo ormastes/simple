@@ -165,9 +165,14 @@ END {
 }
 AWK_END
 
+# The seed is a native Windows program; with MSYS path conversion off it must be
+# handed native (cygpath -m) paths for the report and the spec.
+native_path() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
+
 cov_run() { # $1 = report path, $2 = spec
-    SIMPLE_EXECUTION_MODE=interpreter SIMPLE_COVERAGE=1 SIMPLE_COVERAGE_OUTPUT="$1" \
-        timeout "${COV_TIMEOUT:-1200}" "$BIN" run "$2" >"$1.log" 2>&1
+    np_out=$(native_path "$1"); np_spec=$(native_path "$2"); np_bin=$(native_path "$BIN")
+    SIMPLE_EXECUTION_MODE=interpreter SIMPLE_COVERAGE=1 SIMPLE_COVERAGE_OUTPUT="$np_out" \
+        timeout "${COV_TIMEOUT:-1200}" "$np_bin" run "$np_spec" >"$1.log" 2>&1
 }
 
 sspec_scan() { # $1 = spec; rc 0 ok, 1 quality policy failed, anything else operational
@@ -330,7 +335,11 @@ gate_set() {
     [ "$have_sspec" -eq 1 ] && [ -n "$SSPEC_MIN" ] && [ -n "$SSPEC_DENY" ] || { SET_RC=2; SET_MSG="$set_name: no sspec policy row (min_score and deny_severity required)"; return; }
     have_unit=0; unit_list=""; all_list=""; n=0; red=""
     while read -r kind spec; do
-        [ -f "$ROOT/$spec" ] || { SET_RC=2; SET_MSG="$set_name: spec missing: $spec"; return; }
+        if [ ! -f "$ROOT/$spec" ]; then
+            gone=""
+            while read -r _k s2; do [ -f "$ROOT/$s2" ] || gone="$gone $s2"; done <"$WORK/$set_name.specs"
+            SET_RC=2; SET_MSG="$set_name: spec not on this tree (merge the lane that adds it, or drop its row):$gone"; return
+        fi
         case "$kind" in unit|integration|system) ;; *) SET_RC=2; SET_MSG="$set_name: bad spec kind '$kind'"; return ;; esac
         n=$((n + 1)); out="$WORK/$set_name.run$n.sdn"
         cov_run "$out" "$ROOT/$spec"; rc=$?
@@ -452,7 +461,8 @@ expect() { # <name> <rc> <verdict prefix> <config>
 
 selftest() {
     st="$WORK/st"; mkdir -p "$st/root/src" "$st/root/t" "$st/rep" || return 1
-    SAVE_ROOT="$ROOT"; SAVE_BIN="$BIN"; SAVE_TOP="$NORM_TOP"; SAVE_SCAN="$SSPEC_SCANNER"; SAVE_ONLY="$ONLY_SET"
+    SAVE_NS="$NO_SSPEC";     SAVE_ROOT="$ROOT"; SAVE_BIN="$BIN"; SAVE_TOP="$NORM_TOP"; SAVE_SCAN="$SSPEC_SCANNER"; SAVE_ONLY="$ONLY_SET"
+    SAVE_CHG="$CHANGED_RANGE"; CHANGED_RANGE=""
     ROOT="$st/root"; BIN="$st/fakebin"; NORM_TOP="c:/fix/root"; ONLY_SET=""; NO_SSPEC=0
     printf 'pub fn a() -> i64:\n    return 1\npub fn b() -> i64:\n    return 2\nfn priv() -> i64:\n    return 3\npub fn tail() -> i64:\n    7\n' >"$ROOT/src/m.spl"
     printf 'pub fn z() -> i64:\n    return 1\n' >"$ROOT/src/n.spl"
@@ -524,6 +534,7 @@ modules |set, module, touched|
     echo 1 >"$st/rep/scan.rc"; expect "sspec quality failure" 1 FAIL "$st/doc.sdn" || return 1
     echo 3 >"$st/rep/scan.rc"; expect "sspec scanner crash" 2 ERROR "$st/doc.sdn" || return 1
     expect "set without sspec policy row" 2 ERROR "$st/nopol.sdn" || return 1
+    sed 's|t/s_spec.spl|t/absent_spec.spl|' "$st/ok.sdn" >"$st/gone.sdn"; expect "missing spec is a clear ERROR" 2 ERROR "$st/gone.sdn" || return 1
     echo 0 >"$st/rep/scan.rc"; NO_SSPEC=1; expect "--no-sspec cannot pass" 1 FAIL "$st/ok.sdn" || return 1; NO_SSPEC=0
     # Tail-expression body: no line hit, but the functions table says it ran -> entered.
     mkall "$W" 100 3
@@ -562,6 +573,7 @@ sources |file, crc32|
 ' "$WZ" >"$st/rep/${r}_spec.sdn"; done
     expect "set with no denominator is ERROR" 2 ERROR "$st/zeroset.sdn" || return 1
     mkall "$W" 100 3
+    CHANGED_RANGE="$SAVE_CHG"; NO_SSPEC=$SAVE_NS
     ROOT="$SAVE_ROOT"; BIN="$SAVE_BIN"; NORM_TOP="$SAVE_TOP"; SSPEC_SCANNER="$SAVE_SCAN"; ONLY_SET="$SAVE_ONLY"
     return 0
 }
@@ -571,7 +583,7 @@ sources |file, crc32|
     exit 1
 }
 if [ "$SELFTEST_ONLY" -eq 1 ]; then
-    echo "PASS - selftest: 26 fixture checks passed"
+    echo "PASS - selftest: 27 fixture checks passed"
     exit 0
 fi
 
