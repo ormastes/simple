@@ -20,7 +20,7 @@ stages on the fiber scheduler.
   `park_token` until the producer wakes that token. It never parks on a token
   that cannot be woken.
 - `await_polls(future, max_polls)` is the bounded wait under `await_now`: a
-  Future nobody completes ends the wait with no value instead of hanging.
+  Future nobody completes ends the wait still pending instead of hanging.
 
 ## Compatibility and limitations
 Design step: section 19, row S1-1, of
@@ -36,6 +36,7 @@ parse producer resolves late yet.
 """
 use std.spec
 use std.async.future.{Future}
+use std.async.poll.{Poll, poll_is_ready}
 use std.common.task_runner.fiber_scheduler.{FIBER_STEP_YIELD, FIBER_STEP_PARK, fiber_sched_new, fiber_sched_submit, fiber_sched_admit, fiber_sched_pick, fiber_sched_complete, fiber_sched_wake, fiber_sched_all_done, fiber_sched_runnable_count, fiber_sched_parked_count, fiber_step_done}
 use compiler.common.config.{Logger}
 use compiler.frontend.frontend.{parse_full_frontend}
@@ -62,6 +63,14 @@ val FIBER_EST_BYTES: i64 = 10
 val PARSE_TOKEN: i64 = 41
 # The value the late producer publishes.
 val PUBLISHED_VALUE: i64 = 5
+
+# Stand-in reported when a poll result carries no value; differs from PUBLISHED_VALUE.
+val NO_VALUE: i64 = -1
+
+fn ready_value_or(polled: Poll<i64>, absent: i64) -> i64:
+    match polled:
+        case Poll.Ready(value): value
+        case Poll.Pending: absent
 
 fn sync_parse(path: text, module_name: text) -> ParserModule:
     parse_full_frontend(FIXTURE_SOURCE, path, module_name, Logger(level: 0))
@@ -158,11 +167,11 @@ describe "Bounded synchronous wait":
     # @manual_section("Edge cases")
     # @manual: folded
     context "when nobody completes the Future":
-        it "fails to produce a value after the poll budget instead of hanging":
+        it "fails to resolve: the wait ends pending after the poll budget instead of hanging":
             step("Wait on a Future that stays pending, with a small poll budget")
             val never: Future<i64> = Future.pending()
             val poll_budget: i64 = 3
-            expect(await_polls(never, poll_budget).is_none()).to_equal(true)
+            expect(poll_is_ready(await_polls(never, poll_budget))).to_equal(false)
 
     context "when the Future is completed before the budget runs out":
         it "returns the published value":
@@ -170,6 +179,6 @@ describe "Bounded synchronous wait":
             var late: Future<i64> = Future.pending()
             expect(late.complete(PUBLISHED_VALUE)).to_equal(true)
             val poll_budget: i64 = 3
-            val got = await_polls(late, poll_budget)
-            expect(got.is_some()).to_equal(true)
-            expect(got.unwrap()).to_equal(PUBLISHED_VALUE)
+            val got: Poll<i64> = await_polls(late, poll_budget)
+            expect(poll_is_ready(got)).to_equal(true)
+            expect(ready_value_or(got, NO_VALUE)).to_equal(PUBLISHED_VALUE)

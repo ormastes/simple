@@ -42,7 +42,7 @@ stages on the fiber scheduler.
   `park_token` until the producer wakes that token. It never parks on a token
   that cannot be woken.
 - `await_polls(future, max_polls)` is the bounded wait under `await_now`: a
-  Future nobody completes ends the wait with no value instead of hanging.
+  Future nobody completes ends the wait still pending instead of hanging.
 
 ## Compatibility and limitations
 Design step: section 19, row S1-1, of
@@ -270,10 +270,10 @@ expect(future_fiber_step_v1(ready, no_token).kind).to_equal(FIBER_STEP_YIELD)
 
 #### when nobody completes the Future
 
-#### fails to produce a value after the poll budget instead of hanging
+#### fails to resolve: the wait ends pending after the poll budget instead of hanging
 
 - Wait on a Future that stays pending, with a small poll budget
-   - Expected: await_polls(never, poll_budget).is_none() is true
+   - Expected: poll_is_ready(await_polls(never, poll_budget)) is false
 
 
 <details>
@@ -286,7 +286,7 @@ Reproduction: this block contains the complete executable scenario source.
 step("Wait on a Future that stays pending, with a small poll budget")
 val never: Future<i64> = Future.pending()
 val poll_budget: i64 = 3
-expect(await_polls(never, poll_budget).is_none()).to_equal(true)
+expect(poll_is_ready(await_polls(never, poll_budget))).to_equal(false)
 ```
 
 </details>
@@ -297,8 +297,8 @@ expect(await_polls(never, poll_budget).is_none()).to_equal(true)
 
 - Complete a pending Future, then wait on it
    - Expected: late.complete(PUBLISHED_VALUE) is true
-   - Expected: got.is_some() is true
-   - Expected: got.unwrap() equals `PUBLISHED_VALUE`
+   - Expected: poll_is_ready(got) is true
+   - Expected: ready_value_or(got, NO_VALUE) equals `PUBLISHED_VALUE`
 
 
 <details>
@@ -312,9 +312,9 @@ step("Complete a pending Future, then wait on it")
 var late: Future<i64> = Future.pending()
 expect(late.complete(PUBLISHED_VALUE)).to_equal(true)
 val poll_budget: i64 = 3
-val got = await_polls(late, poll_budget)
-expect(got.is_some()).to_equal(true)
-expect(got.unwrap()).to_equal(PUBLISHED_VALUE)
+val got: Poll<i64> = await_polls(late, poll_budget)
+expect(poll_is_ready(got)).to_equal(true)
+expect(ready_value_or(got, NO_VALUE)).to_equal(PUBLISHED_VALUE)
 ```
 
 </details>
@@ -335,15 +335,15 @@ expect(got.unwrap()).to_equal(PUBLISHED_VALUE)
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `cdde66d5c4f2022f866b123f34893532d0b69b563e2e1f532a33a18745576a3f`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `3b8f62edc08bd90d094986f632483c71ee9ee5cea590782143520e680d5ef51e`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `cdde66d5c4f2022f866b123f34893532d0b69b563e2e1f532a33a18745576a3f`.
+Source SHA-256: `3b8f62edc08bd90d094986f632483c71ee9ee5cea590782143520e680d5ef51e`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `cdde66d5c4f2022f866b123f34893532d0b69b563e2e1f532a33a18745576a3f`  
+Source SHA-256: `3b8f62edc08bd90d094986f632483c71ee9ee5cea590782143520e680d5ef51e`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **88/100**; effective score: **88/100**; blockers: **0**.
 
@@ -361,13 +361,13 @@ findings: 7 blockers: 0
 01_unit/compiler/driver/stage_async_v1_spec.spl:1:1: warning SSDOC-TRC-001 [traceability] (-20): no implemented requirement identity
   why: Stable requirement identity connects intent, implementation, and evidence.
   improve: Bind scenarios to stable selected REQ identities.
-01_unit/compiler/driver/stage_async_v1_spec.spl:72:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'parse_async returns the module the synchronous parse returns' has no retained capture or evidence
+01_unit/compiler/driver/stage_async_v1_spec.spl:81:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'parse_async returns the module the synchronous parse returns' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/compiler/driver/stage_async_v1_spec.spl:86:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'the synchronous reader awaits the async parse and returns the same module' has no retained capture or evidence
+01_unit/compiler/driver/stage_async_v1_spec.spl:95:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'the synchronous reader awaits the async parse and returns the same module' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/compiler/driver/stage_async_v1_spec.spl:101:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'the synchronous reader reports no module instead of parsing' has no retained capture or evidence
+01_unit/compiler/driver/stage_async_v1_spec.spl:110:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'the synchronous reader reports no module instead of parsing' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
 doc/06_spec/01_unit/compiler/driver/stage_async_v1_spec.md:1:1: advice SSDOC-MNT-005 [maintainability] (-10): generated manual lacks verification or troubleshooting guidance
