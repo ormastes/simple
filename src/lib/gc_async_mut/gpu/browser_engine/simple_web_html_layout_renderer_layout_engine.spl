@@ -25,7 +25,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_f
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{grid_fr_track_floor, grid_fr_track_factor, button_device_extra_w, button_has_inline_follower, box_device_extra_w_at, inline_button_k1_snap_px, inline_control_k1_snap_px, auto_width_min_max_unclamped, GridTrackLayout, grid_track_layout}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{input_auto_content_w, input_button_label_text}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{input_button_label_width_milli_px, inline_control_device_delta_milli, css_flex_row_shrink_frozen, css_style_constraint_space, css_style_min_max_bounds}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{absolute_percent_inset_style, percent_inset_part_px}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{absolute_percent_inset_style, percent_inset_part_px, relative_percent_inset_style, relative_offset_y}
 
 
 # --- Float context (CSS 2.2 section 9.5) -----------------------------------
@@ -761,11 +761,12 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
     target
 
 # A flex item's percentage min-/max- sizes are of the flex container's
-# content box; an abspos child resolves its own in absolute_child_style.
+# content box, as are a relative item's `%` insets; an abspos child
+# resolves its own in absolute_child_style.
 fn flex_item_percent_style(cst: Style, container_w: i32, container_h: i32) -> Style:
     if cst.position_absolute:
         return cst
-    val out = style_with_resolved_percent_min_max(style_with_resolved_percent_margins(style_with_resolved_percent_padding(cst, container_w), container_w, 0), container_w, container_h)
+    val out = relative_percent_inset_style(style_with_resolved_percent_min_max(style_with_resolved_percent_margins(style_with_resolved_percent_padding(cst, container_w), container_w, 0), container_w, container_h), container_w, container_h, false)
     if cst.flex_basis_permille < 0 or container_w <= 0:
         return out
     # A percentage flex-basis is of the container content width (Flexbox 7.2.3).
@@ -3279,8 +3280,12 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 ) and
                 grid_child_style.height_px == 0
             )
+            # A relative item's `%` left / right is of its grid area. With no sized
+            # track for it (a template-less grid) the area is the content box:
+            # its single auto column stretches to it (Chrome 159).
+            val grid_rel_cb_w = if grid_child_width > 0: grid_child_width else: iw
             # Percentage min-/max- sizes are of the grid area.
-            var resolved_grid_child_style = style_with_resolved_percent_min_max(style_with_resolved_percent_margins(style_with_resolved_percent_padding(grid_child_style, grid_child_width), grid_child_width, viewport_h), grid_child_width, 0)
+            var resolved_grid_child_style = relative_percent_inset_style(style_with_resolved_percent_min_max(style_with_resolved_percent_margins(style_with_resolved_percent_padding(grid_child_style, grid_child_width), grid_child_width, viewport_h), grid_child_width, 0), grid_rel_cb_w, 0, false)
             # An auto-width item's margin box fills the area; a specified
             # (px or percent) width still resolves against the whole area.
             val grid_auto_w = grid_child_style.width_px == 0 and not grid_child_style.width_zero
@@ -4709,7 +4714,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         var flex_child_count_col = 0
         while flex_c >= 0:
             # ponytail: a column percent basis needs a definite height; it stays auto.
-            val cst = if styles[flex_c].position_absolute: absolute_percent_inset_style(nodes, styles, flex_c, st, styles[flex_c], iw, content_height_limit, viewport_w, viewport_h) else: style_with_resolved_percent_min_max(style_with_resolved_percent_margins(style_with_resolved_percent_padding(styles[flex_c], iw), iw, 0), iw, content_height_limit)
+            val cst = if styles[flex_c].position_absolute: absolute_percent_inset_style(nodes, styles, flex_c, st, styles[flex_c], iw, content_height_limit, viewport_w, viewport_h) else: relative_percent_inset_style(style_with_resolved_percent_min_max(style_with_resolved_percent_margins(style_with_resolved_percent_padding(styles[flex_c], iw), iw, 0), iw, content_height_limit), iw, content_height_limit, false)
             if simple_web_style_hot_is_display_none(computed_style_hot_from(cst)):
                 # No flex item (whitespace-only text included): no gap either.
                 out_bw[flex_c] = 0
@@ -4892,7 +4897,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     if placed > 0:
                         cursor = cursor - st.row_gap_px - gap_extra_rev
                     val new_y = cursor - rst.margin_b - out_bh[rc]
-                    val flow_y = out_by[rc] - (if rst.position_relative: rst.top_px else: 0)
+                    val flow_y = out_by[rc] - (if rst.position_relative: relative_offset_y(relative_percent_inset_style(rst, iw, content_height_limit, false)) else: 0)
                     val moved = offset_layout_subtree(child_index, rc, 0, new_y - flow_y, out_bx, out_by)
                     out_bx = moved.bx
                     out_by = moved.by
@@ -4959,7 +4964,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
     while c >= 0:
         # Percent padding is of this content box; an abspos child resolves its
         # own against the padding box in absolute_child_style.
-        val cst = if styles[c].position_absolute: absolute_percent_inset_style(nodes, styles, c, st, styles[c], iw, content_height_limit, viewport_w, viewport_h) else: style_with_resolved_percent_padding(styles[c], iw)
+        val cst = if styles[c].position_absolute: absolute_percent_inset_style(nodes, styles, c, st, styles[c], iw, content_height_limit, viewport_w, viewport_h) else: relative_percent_inset_style(style_with_resolved_percent_padding(styles[c], iw), iw, if st.height_px > 0: content_height_limit else: 0, st.direction_rtl)
         if simple_web_style_hot_is_display_none(computed_style_hot_from(cst)):
             out_bx[c] = ix + inline_x
             out_by[c] = cy
