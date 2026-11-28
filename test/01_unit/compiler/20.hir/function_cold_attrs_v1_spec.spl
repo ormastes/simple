@@ -202,3 +202,35 @@ describe "FunctionColdAttrsV1":
                 expect(f.is_export_c).to_equal(true)
                 expect(f.export_name).to_equal("p8_named")
         expect(seen).to_equal(4)
+
+    it "carries a driver manifest through HIR blob encode/decode and HIR -> MIR":
+        step("Source @driver does not attach on this frontend path (same on base), so attach it to a lowered function")
+        val filename = "p8_cold_driver_fixture.spl"
+        val module = parse_full_frontend("fn p8_drv(a: i64) -> i64:\n    a\n", filename, filename, Logger(level: 0))
+        var lowering = HirLowering.with_filename(filename)
+        var hir = lowering.lower_module(module)
+        for key in hir.functions.keys():
+            var f = hir.functions[key]
+            f.cold = cold_with_driver_manifest_attr_v1(f.cold, Some(driver("7.1")))
+            hir.functions[key] = f
+        step("Encode and decode: the driver manifest keeps presence and every value")
+        val back = hir_module_decode(hir_module_encode(hir))
+        expect(back.is_some()).to_equal(true)
+        if val decoded = back:
+            for f in decoded.functions.values():
+                expect(cold_has_driver_manifest_attr_v1(f.cold)).to_equal(true)
+                val got = cold_driver_manifest_attr_v1(f.cold)
+                expect(got.version).to_equal("7.1")
+                expect(got.vendor).to_equal(4660)
+                expect(got.driver_class).to_equal(3)
+                expect(got.device_ids).to_equal([22136])
+                expect(cold_has_export_attr_v1(f.cold)).to_equal(false)
+        step("Lower to MIR: the manifest survives the MIR projection")
+        var mir_lowering = MirLowering.new(hir.symbols)
+        val mir = mir_lowering.lower_module(hir)
+        var drivers = 0
+        for f in mir.functions.values():
+            if cold_has_driver_manifest_attr_v1(f.cold):
+                drivers = drivers + 1
+                expect(cold_driver_manifest_attr_v1(f.cold).version).to_equal("7.1")
+        expect(drivers >= 1).to_equal(true)
