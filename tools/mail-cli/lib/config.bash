@@ -579,7 +579,7 @@ _mail_load_account_json() {
          ($d.imap_server // ""), ($d.imap_port // ""), ($d.smtp_server // ""), ($d.smtp_port // ""),
          ($d.tls // "implicit"), ($d.protocol // "imap"), ($d.pop3_server // ""), ($d.pop3_port // ""),
          ($d.password_cmd // ""), ($d.password // ""), "."]
-      | map(tostring | gsub("\n"; "\u001e")) | join("\u001f")' < "$MAIL_CONFIG_FILE" 2>/dev/null) || return 1
+      | map(tostring | gsub("\n"; "\u001e")) | join("\u001f")' 2>/dev/null < "$MAIL_CONFIG_FILE") || return 1
   pw_cmd=${pw_cmd//$'\x1e'/$'\n'}
   pw_stored=${pw_stored//$'\x1e'/$'\n'}
   if [ -z "$name" ]; then
@@ -598,7 +598,7 @@ _mail_load_account_json() {
 mail_config_get_protocol() {
   local want="$1" protocol
   if _mail_config_json; then
-    protocol=$(jq -r --arg n "$want" '(if $n == "" then (.default_account // "") else $n end) as $a | .accounts[$a].protocol // "imap"' < "$MAIL_CONFIG_FILE" 2>/dev/null) || return $?
+    protocol=$(jq -r --arg n "$want" '(if $n == "" then (.default_account // "") else $n end) as $a | .accounts[$a].protocol // "imap"' 2>/dev/null < "$MAIL_CONFIG_FILE") || return $?
     printf '%s\n' "${protocol%$'\r'}"
     return 0
   fi
@@ -663,4 +663,5 @@ mail_resolve_account() {
 }
 
 _mail_cfg_src="${BASH_SOURCE[0]}"
-. "${_mail_cfg_src%/*}/credentials.shs"
+case "$_mail_cfg_src" in */*) _mail_cfg_src="${_mail_cfg_src%/*}" ;; *) _mail_cfg_src=. ;; esac
+. "${_mail_cfg_src}/credentials.shs"
