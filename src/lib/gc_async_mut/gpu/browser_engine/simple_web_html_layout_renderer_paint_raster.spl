@@ -8,7 +8,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundati
     WEB_BUDGET_SITE_PAINT_SCROLLBARS, WEB_BUDGET_SITE_PAINT_TEXT
 }
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style, split_top_level_commas, shadow_length_prefix, shadow_layer_alpha, text_indent_exact_milli, text_indent_round_px}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{style_establishes_abs_containing_block}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{style_establishes_abs_containing_block, style_establishes_fixed_containing_block}
 use std.gc_async_mut.gpu.browser_engine.form_control_chrome.{chrome_checkable_spans, chrome_disc_spans, chrome_frame_spans}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_primitives.{
     fb_border_sides_styled_clip, fb_select_chevron_clip, fb_textarea_grip_clip, fb_chrome_spans_clip, fb_rounded_rect_corners_opacity_clip,
@@ -406,10 +406,11 @@ fn _has_child_clip(nodes: [HNode], styles: [Style]) -> bool:
 # chain (CSS 2.2 11.1.1): an overflow clip applies to descendants whose
 # containing block is the clipping box or one of its descendants. An abspos
 # box inherits the clip of its nearest positioned (or transformed) ancestor,
-# skipping any static clipping box in between. A `position:fixed` box takes
-# only the viewport clip: layout places it against the viewport even inside a
-# transformed ancestor (bug web_render_fixed_in_transformed_box_layout_uses_viewport_2026-11-29),
-# so paint must agree or the box is clipped away.
+# skipping any static clipping box in between. A `position:fixed` box
+# inherits the clip of its nearest transformed ancestor, its containing block
+# (CSS Transforms 1 sec. 2), else only the viewport clip; layout's
+# `abspos_containing_block_pass` places it against the same box, so paint and
+# layout agree (bug web_render_fixed_in_transformed_box_layout_uses_viewport_2026-11-29).
 fn build_ancestor_clip_cache(nodes: [HNode], styles: [Style], bx: [i32], by: [i32], bw: [i32], bh: [i32], fbw: i32, fbh: i32) -> PaintClipCache:
     val default_clip = ClipRect(x0: 0, y0: 0, x1: fbw, y1: fbh)
     if not _has_child_clip(nodes, styles):
@@ -419,6 +420,8 @@ fn build_ancestor_clip_cache(nodes: [HNode], styles: [Style], bx: [i32], by: [i3
     var sources: [i32] = [-1; node_count]
     # Nearest box (self included) that contains abspos descendants.
     var abs_cb: [i32] = [-1; node_count]
+    # The same for fixed descendants: the nearest transformed box.
+    var fixed_cb: [i32] = [-1; node_count]
     var i = 0
     # cpu-lane-loop-ok: single forward pass over the node list building each node's clip from its already-computed clip source (parent or containing block); this loop IS the bulk idiom that replaces a per-node ancestor walk, bound is node_count
     while i < node_count:
@@ -428,12 +431,15 @@ fn build_ancestor_clip_cache(nodes: [HNode], styles: [Style], bx: [i32], by: [i3
         if p >= 0:
             src = p as i32
             if st.position_fixed:
-                src = -1
+                src = fixed_cb[p]
             elif st.position_absolute:
                 src = abs_cb[p]
             abs_cb[i] = abs_cb[p]
+            fixed_cb[i] = fixed_cb[p]
         if style_establishes_abs_containing_block(st):
             abs_cb[i] = i
+        if style_establishes_fixed_containing_block(st):
+            fixed_cb[i] = i
         sources[i] = src
         # The source's own clip, narrowed to its padding box when it clips.
         if src >= 0:
