@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 13 | 13 | 0 | 0 |
+| 14 | 14 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -164,6 +164,30 @@ Reproduction: this block contains the complete executable scenario source.
 ```simple
 step("Submit the read of a path that was never written and drive it")
 expect(read_whole_file(FIXTURE_DIR + "/never_written.spl")).to_start_with("err:open failed")
+```
+
+</details>
+
+#### when the file is empty
+
+#### carries empty text, as the synchronous read does
+
+- Write an empty file and drive its read
+   - Expected: read_whole_file(path) equals `"ok:" + file_read(path)`
+   - Expected: read_whole_file(path) equals `ok:`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 4 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Write an empty file and drive its read")
+val path = write_fixture("empty", "")
+expect(read_whole_file(path)).to_equal("ok:" + file_read(path))
+expect(read_whole_file(path)).to_equal("ok:")
 ```
 
 </details>
@@ -463,8 +487,8 @@ expect(reactor_read_tldr_fiber_step_v1(both_done).kind).to_equal(FIBER_STEP_YIEL
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 13 |
-| Active scenarios | 13 |
+| Total scenarios | 14 |
+| Active scenarios | 14 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -475,15 +499,15 @@ expect(reactor_read_tldr_fiber_step_v1(both_done).kind).to_equal(FIBER_STEP_YIEL
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `ef2228d2e1059ffb3745120f9f5f0f7f6618bbcde28e132af83add0c7333aa1f`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `bc0911efc79793d93b757a283eb02ac6602e2a60fecf1ff04658095046293e31`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `ef2228d2e1059ffb3745120f9f5f0f7f6618bbcde28e132af83add0c7333aa1f`.
+Source SHA-256: `bc0911efc79793d93b757a283eb02ac6602e2a60fecf1ff04658095046293e31`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `ef2228d2e1059ffb3745120f9f5f0f7f6618bbcde28e132af83add0c7333aa1f`  
+Source SHA-256: `bc0911efc79793d93b757a283eb02ac6602e2a60fecf1ff04658095046293e31`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **88/100**; effective score: **88/100**; blockers: **0**.
 

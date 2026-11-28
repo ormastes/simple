@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 13 | 13 | 0 | 0 |
+| 16 | 16 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -40,7 +40,9 @@ Audience: build-runner and cache-daemon engineers.
   still acknowledged at once.
 - A reply that stays unwritable for the whole flight timeout
   (`SIMPLE_CACHE_FLIGHT_TIMEOUT_MS`) is given up, so the daemon does not keep
-  wake work for a requester that is gone.
+  wake work for a requester that is gone. If it was the bytes that could not be
+  written, the waiter is told `blob-write-failed` once, so it produces them
+  itself.
 - A waiter promoted to leader after its leader fell silent is told so the same
   way; that reply is also kept until it can be written.
 - A request that reuses the id of a waiter that is still parked is refused
@@ -56,8 +58,8 @@ Concurrency rule: doc/04_architecture/language/concurrency/concurrency_architect
 (one loop owns the daemon host; replies are published by temp file and rename).
 A reply is made unwritable here by putting a directory where its reply file
 must go; the scenario then removes that directory. A waiter whose own reply
-bytes cannot be written is no longer sent a `blob-write-failed` reply: that
-reply is kept and retried like any other. Waiters inside one process
+bytes cannot be written is sent `blob-write-failed` only when its reply is
+given up; until then the reply is retried. Waiters inside one process
 that hold a single-flight Future are outside this manual.
 
 ## Scenarios
@@ -371,6 +373,75 @@ expect(file_read_bytes(dir + "/waiter.blob").len()).to_equal(LEADER_BLOB_BYTES)
 
 </details>
 
+#### fails for good after the flight timeout and tells the waiter its bytes failed
+
+- A waiter's bytes file stays blocked while the leader completes with an artifact
+   - Expected: join(host, "sha256:g2", "waiter", dir + "/waiter", T_WAITER_JOIN) equals ``
+   - Expected: dir_create_all(dir + "/waiter.blob") is true
+   - Expected: rt_file_write_text(dir + "/artifact.bin", LEADER_BLOB_TEXT) is true
+   - Expected: host.undelivered_replies.len() equals `1)  # oracle: kept while the timeout runs`
+- A loop pass after the flight timeout gives the reply up
+- Observe that the waiter was told to produce the bytes itself
+   - Expected: host.undelivered_replies.len() equals `0)  # oracle: given up, nothing kept`
+   - Expected: reply_status(dir + "/waiter") equals `error`
+   - Expected: reply_field(dir + "/waiter", "reason") equals `blob-write-failed`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 15 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("A waiter's bytes file stays blocked while the leader completes with an artifact")
+val dir = scenario_dir("bytes_given_up")
+val host = admitted_host()
+val _lead = join(host, "sha256:g2", "lead", dir + "/lead", T_LEADER_JOIN)
+expect(join(host, "sha256:g2", "waiter", dir + "/waiter", T_WAITER_JOIN)).to_equal("")
+expect(dir_create_all(dir + "/waiter.blob")).to_equal(true)
+expect(rt_file_write_text(dir + "/artifact.bin", LEADER_BLOB_TEXT)).to_equal(true)
+val _done = complete(host, "sha256:g2", "lead", dir + "/artifact.bin", dir + "/done", T_COMPLETE)
+expect(host.undelivered_replies.len()).to_equal(1)  # oracle: kept while the timeout runs
+step("A loop pass after the flight timeout gives the reply up")
+val _served = cache_daemon_serve_queue_once_v1(host, dir, T_AFTER_TIMEOUT)
+step("Observe that the waiter was told to produce the bytes itself")
+expect(host.undelivered_replies.len()).to_equal(0)  # oracle: given up, nothing kept
+expect(reply_status(dir + "/waiter")).to_equal("error")
+expect(reply_field(dir + "/waiter", "reason")).to_equal("blob-write-failed")
+```
+
+</details>
+
+#### when the leader names an artifact file that does not exist
+
+#### fails the production: the waiter gets a failed reply, not missing bytes
+
+- A leader completes naming a bytes file nobody wrote
+   - Expected: join(host, "sha256:g3", "waiter", dir + "/waiter", T_WAITER_JOIN) equals ``
+   - Expected: cache_queue_field_v1(done, "status") equals `ok`
+   - Expected: reply_status(dir + "/waiter") equals `failed`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 8 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("A leader completes naming a bytes file nobody wrote")
+val dir = scenario_dir("missing_artifact")
+val host = admitted_host()
+val _lead = join(host, "sha256:g3", "lead", dir + "/lead", T_LEADER_JOIN)
+expect(join(host, "sha256:g3", "waiter", dir + "/waiter", T_WAITER_JOIN)).to_equal("")
+val done = complete(host, "sha256:g3", "lead", dir + "/no_such_artifact.bin", dir + "/done", T_COMPLETE)
+expect(cache_queue_field_v1(done, "status")).to_equal("ok")
+expect(reply_status(dir + "/waiter")).to_equal("failed")
+```
+
+</details>
+
 ### Request files served by one loop pass
 
 #### when a leader and then a waiter leave request files in the queue
@@ -523,6 +594,29 @@ expect(cache_queue_field_v1(reply, "reason")).to_equal("unknown-entry")
 
 </details>
 
+#### rejects a budgeted join while the daemon is not admitting work
+
+- Send a join that names its budget row to a daemon that has not opened admission
+   - Expected: cache_queue_field_v1(reply, "reason") equals `not-admitted`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 6 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Send a join that names its budget row to a daemon that has not opened admission")
+val closed = CacheDaemonHost.create(daemon_config_new("w.pid", "w.sock", 1000), 0)
+val reply = cache_daemon_handle_request_v1(closed,
+    request(["op: join", "kind: tldr", "digest: sha256:k1", "id: lead", "branch: main", "source: a.spl"]),
+    "", T_LEADER_JOIN)
+expect(cache_queue_field_v1(reply, "reason")).to_equal("not-admitted")
+```
+
+</details>
+
 ### Daemon loop shutdown with a reply still to deliver
 
 #### when the idle window has elapsed but a reply is still kept
@@ -572,8 +666,8 @@ expect(host.undelivered_replies.len()).to_equal(0)  # oracle: nothing kept at sh
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 13 |
-| Active scenarios | 13 |
+| Total scenarios | 16 |
+| Active scenarios | 16 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -584,15 +678,15 @@ expect(host.undelivered_replies.len()).to_equal(0)  # oracle: nothing kept at sh
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `09156ba1967de2cabb0d7ef68f602fd6aa62cc2a84ca9b6191475389ea9a70d0`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `ba86f9d832853659930b228a0a0e8ead6bfe7b63a286cc0f716588a81813db34`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `09156ba1967de2cabb0d7ef68f602fd6aa62cc2a84ca9b6191475389ea9a70d0`.
+Source SHA-256: `ba86f9d832853659930b228a0a0e8ead6bfe7b63a286cc0f716588a81813db34`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `09156ba1967de2cabb0d7ef68f602fd6aa62cc2a84ca9b6191475389ea9a70d0`  
+Source SHA-256: `ba86f9d832853659930b228a0a0e8ead6bfe7b63a286cc0f716588a81813db34`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **88/100**; effective score: **88/100**; blockers: **0**.
 
@@ -610,13 +704,13 @@ findings: 7 blockers: 0
 01_unit/compiler/driver/cache_daemon_wake_on_publish_spec.spl:1:1: warning SSDOC-TRC-001 [traceability] (-20): no implemented requirement identity
   why: Stable requirement identity connects intent, implementation, and evidence.
   improve: Bind scenarios to stable selected REQ identities.
-01_unit/compiler/driver/cache_daemon_wake_on_publish_spec.spl:120:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'each waiter gets one ready reply carrying the leader's bytes' has no retained capture or evidence
+01_unit/compiler/driver/cache_daemon_wake_on_publish_spec.spl:122:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'each waiter gets one ready reply carrying the leader's bytes' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/compiler/driver/cache_daemon_wake_on_publish_spec.spl:142:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'the reply is kept, the leader is acknowledged, and the next loop pass delivers it' has no retained capture or evidence
+01_unit/compiler/driver/cache_daemon_wake_on_publish_spec.spl:144:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'the reply is kept, the leader is acknowledged, and the next loop pass delivers it' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/compiler/driver/cache_daemon_wake_on_publish_spec.spl:163:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'a kept ready reply is delivered with the leader's bytes once it can be written' has no retained capture or evidence
+01_unit/compiler/driver/cache_daemon_wake_on_publish_spec.spl:165:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'a kept ready reply is delivered with the leader's bytes once it can be written' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
 doc/06_spec/01_unit/compiler/driver/cache_daemon_wake_on_publish_spec.md:1:1: advice SSDOC-MNT-005 [maintainability] (-10): generated manual lacks verification or troubleshooting guidance
