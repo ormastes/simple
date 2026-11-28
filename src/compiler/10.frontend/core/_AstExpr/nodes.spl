@@ -13,7 +13,7 @@ use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.nogc_sync_mut.io_runtime.{env_get_nullable, env_set, env_remove_process}
 use compiler.core.types.{int_to_str}
 use compiler.frontend.core.flat_pool_codec.*
-use compiler.frontend.core._AstExpr.expr_attr_switch.{expr_attr_apply_env, expr_attr_int_routed, expr_attr_extra_on, expr_attr_extra_read_routed, expr_attr_extra_write_routed, expr_attr_extra_read, expr_attr_extra_write, expr_attr_extra_rebuild, expr_attr_s_val_on, expr_attr_s_val_read_routed, expr_attr_s_val_write_routed, expr_attr_s_val_read, expr_attr_s_val_write, expr_attr_s_val_rebuild, expr_attr_op_on, expr_attr_op_note_read, expr_attr_op_note_write, expr_attr_op_read, expr_attr_op_write, expr_attr_op_retire, expr_attr_op_rebuild_begin}
+use compiler.frontend.core._AstExpr.expr_attr_switch.{expr_attr_switch_apply_env, expr_attr_switch_apply_config, expr_attr_switch_apply_sdn, expr_attr_switch_driver_latch, expr_attr_any_active, expr_attr_int_routed, expr_attr_extra_on, expr_attr_extra_read_routed, expr_attr_extra_write_routed, expr_attr_extra_read, expr_attr_extra_write, expr_attr_extra_rebuild, expr_attr_s_val_on, expr_attr_s_val_read_routed, expr_attr_s_val_write_routed, expr_attr_s_val_read, expr_attr_s_val_write, expr_attr_s_val_rebuild, expr_attr_op_on, expr_attr_op_note_read, expr_attr_op_note_write, expr_attr_op_read, expr_attr_op_write, expr_attr_op_retire, expr_attr_op_rebuild_begin}
 use compiler.frontend.core.flat_pool_codec.{FlatPoolReader}  # explicit: a glob is not an import-origin for surface projection
 
 # ===== Expression Kind Tags =====
@@ -395,24 +395,65 @@ fn expr_owner_span_set(idx: i64, value: i64):
     expr_span[idx] = value
     expr_i64_set(idx, "SPAN", value)
 pub fn expr_owner_int(idx: i64) -> i64:
-    if not expr_attr_int_routed():
+    if expr_attr_active[0] == 0 or not expr_attr_int_routed():
         return expr_i_val[idx]
     expr_op_or_int_get(idx)
 pub fn expr_owner_float(idx: i64) -> text: expr_f_val[idx]
 pub fn expr_owner_str(idx: i64) -> text: expr_s_val_get(idx)
 pub fn expr_owner_left(idx: i64) -> i64: expr_left[idx]
 pub fn expr_owner_right(idx: i64) -> i64: expr_right[idx]
+# 0 while every attribute is direct and counting is off: the accessors below then
+# read the owner arrays without calling the switch module. Refreshed after every
+# config change, all of which go through the wrappers in this file.
+var expr_attr_active: [i64] = [0]
+
+fn expr_attr_active_refresh():
+    var active = 0
+    if expr_attr_any_active():
+        active = 1
+    expr_attr_active = [active]
+
+# Config entry points. They live here, not in the switch module, so the cached
+# flag can never be stale: apply, then refresh.
+# reason: the Ok value only says the config was applied
+# @allow(primitive_api)
+pub fn expr_attr_apply_config(spec: text) -> Result<bool, text>:
+    val applied = expr_attr_switch_apply_config(spec)
+    expr_attr_active_refresh()
+    applied
+
+# reason: the Ok value only says the config was applied
+# @allow(primitive_api)
+pub fn expr_attr_apply_sdn(source: text, path: text, override_spec: text) -> Result<bool, text>:
+    val applied = expr_attr_switch_apply_sdn(source, path, override_spec)
+    expr_attr_active_refresh()
+    applied
+
+# reason: the Ok value only says the config was applied
+# @allow(primitive_api)
+pub fn expr_attr_apply_env() -> Result<bool, text>:
+    val applied = expr_attr_switch_apply_env()
+    expr_attr_active_refresh()
+    applied
+
+# reason: the Ok value only says the config was applied
+# @allow(primitive_api)
+pub fn expr_attr_driver_latch() -> Result<bool, text>:
+    val applied = expr_attr_switch_driver_latch()
+    expr_attr_active_refresh()
+    applied
+
 # Node attributes `extra`, `s_val` and `op` may live off the owner arrays, in a
 # store held by expr_attr_switch.spl (default OFF: every accessor below takes the
 # array path). This file owns the arrays; the switch module owns the modes, the
 # stores, the counters and the config, and is reached through functions only.
 fn expr_extra_get(idx: i64) -> i64:
-    if expr_attr_extra_read_routed():
+    if expr_attr_active[0] != 0 and expr_attr_extra_read_routed():
         return expr_attr_extra_read(idx)
     expr_extra[idx]
 
 fn expr_extra_put(idx: i64, value: i64):
-    if expr_attr_extra_write_routed():
+    if expr_attr_active[0] != 0 and expr_attr_extra_write_routed():
         expr_attr_extra_write(idx, value)
         return
     expr_extra[idx] = value
@@ -432,14 +473,15 @@ fn expr_extra_dense() -> [i64]:
 fn expr_extra_load(values: [i64]):
     if not expr_attr_extra_rebuild(values):
         expr_extra = values
+    expr_attr_active_refresh()
 
 fn expr_s_val_get(idx: i64) -> text:
-    if expr_attr_s_val_read_routed():
+    if expr_attr_active[0] != 0 and expr_attr_s_val_read_routed():
         return expr_attr_s_val_read(idx)
     expr_s_val[idx]
 
 fn expr_s_val_put(idx: i64, value: text):
-    if expr_attr_s_val_write_routed():
+    if expr_attr_active[0] != 0 and expr_attr_s_val_write_routed():
         expr_attr_s_val_write(idx, value)
         return
     expr_s_val[idx] = value
@@ -458,6 +500,7 @@ fn expr_s_val_dense() -> [text]:
 fn expr_s_val_load(values: [text]):
     if not expr_attr_s_val_rebuild(values):
         expr_s_val = values
+    expr_attr_active_refresh()
 
 # `op` is the `i_val` slot of BINARY (7), UNARY (8) and COMPOUND_ASSIGN (24) nodes.
 fn expr_is_op_tag(idx: i64) -> bool:
@@ -501,7 +544,9 @@ fn expr_i_val_dense() -> [i64]:
 fn expr_i_val_load(values: [i64]):
     expr_i_val = values
     # values is dense (op included), so staying direct is lossless.
-    if not expr_attr_op_rebuild_begin():
+    val op_stored = expr_attr_op_rebuild_begin()
+    expr_attr_active_refresh()
+    if not op_stored:
         return
     var i = 0
     while i < values.len():
@@ -526,7 +571,7 @@ fn expr_owner_asm_locations(idx: i64) -> [text]:
     expr_empty_text
 pub fn expr_owner_stmts(idx: i64) -> [i64]: expr_stmts[idx]
 fn expr_owner_tag_set(idx: i64, value: i64):
-    if not expr_attr_op_on():
+    if expr_attr_active[0] == 0 or not expr_attr_op_on():
         expr_tag[idx] = value
         return
     # op placed off the array: move the i_val between store and array with the tag.
@@ -538,7 +583,7 @@ fn expr_owner_tag_set(idx: i64, value: i64):
 fn expr_owner_args_set(idx: i64, value: [i64]):
     expr_args[idx] = value
 pub fn expr_owner_int_set(idx: i64, value: i64):
-    if not expr_attr_int_routed():
+    if expr_attr_active[0] == 0 or not expr_attr_int_routed():
         expr_i_val[idx] = value
         return
     if expr_is_op_tag(idx):
@@ -745,11 +790,11 @@ fn expr_alloc(tag: i64, span_id: i64) -> i64:
     expr_span.push(span_id)
     expr_i_val.push(0)
     expr_f_val.push("")
-    if not expr_attr_s_val_on():
+    if expr_attr_active[0] == 0 or not expr_attr_s_val_on():
         expr_s_val.push("")
     expr_left.push(-1)
     expr_right.push(-1)
-    if not expr_attr_extra_on():
+    if expr_attr_active[0] == 0 or not expr_attr_extra_on():
         expr_extra.push(-1)
     expr_args.push(expr_empty_i64)
     expr_call_type_args.push(expr_empty_i64)

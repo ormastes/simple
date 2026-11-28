@@ -1,27 +1,18 @@
-#![allow(primitive_api)]
-# primitive_api: `len` and `selected_count` are plain element counts, and `has`
-# answers a membership question, exactly as the builtin Dict they stand in for.
-# Config-selected container for one named compiler collection site (plan P7).
+# Registry of config-selected compiler collection sites (plan P7).
 #
 # A site is one Dict-typed field of the compiler, named by a parser-style site id
-# (`ast://<source path>/label/<field>`). A `SiteMapV1<K, V>` stands where that
-# Dict stood. With no selection for the site it holds the builtin Dict and every
-# operation goes to it: that is the off identity, and it is the default. With a
-# selection (`linear`, `hash` or `ordered`) it holds an `AdaptiveMap` pinned to
-# that algorithm instead.
+# (`ast://<source path>/label/<field>`). By default no site is selected and every
+# site IS its builtin Dict: the field keeps its Dict type and its use sites run
+# the same Dict code as before. When the driver latch
+# (80.driver/driver_collection_policy_latch.spl) selects a site from SDN
+# `data_policy.rules`, the site opens a pinned alternative map in
+# `collection_site_alt_v1` once, at construction, and holds its handle.
 #
-# The selections are process state, installed once by the driver latch
-# (80.driver/driver_collection_policy_latch.spl) from SDN `data_policy.rules`.
-# This module sits at layer 00 so that sites in any layer can read them; it knows
-# nothing about SDN or the policy chain. The state is reached through functions
-# only: a module that imports another module's array gets a private copy in
-# self-hosted native builds.
-#
-# Only point operations are offered (has, get, set, remove, len). A site that
-# iterates its Dict depends on insertion order, which the selected algorithms do
-# not all keep, so such a site must not be converted.
-
-use std.nogc_sync_mut.src.collections.adaptive_map.AdaptiveMap
+# This module holds only the selection (site id -> algorithm token) and imports
+# no container code, so loading it costs nothing that matters. It sits at layer
+# 00 so that sites in any layer can read it. The state is reached through
+# functions only: a module that imports another module's array gets a private
+# copy in self-hosted native builds.
 
 # Site ids of the converted compiler collections (the field each one names).
 pub val COLLECTION_SITE_DRIVER_PARSED_CLASSIFICATIONS: text = "ast://compiler/80.driver/driver_types.spl/label/native_parsed_classifications"
@@ -32,10 +23,14 @@ pub val COLLECTION_SITE_MIR_EXTERN_FN_SYMBOLS: text = "ast://compiler/50.mir/mir
 var collection_site_names: [text] = []
 var collection_site_tokens: [text] = []
 
+# reason: a yes/no answer about one config token, used only as a guard
+# @allow(primitive_api)
 pub fn collection_site_token_valid_v1(token: text) -> bool:
     token == "linear" or token == "hash" or token == "ordered"
 
 # Replace every selection. Nothing is installed unless all rows are valid.
+# reason: the Ok value is the plain number of sites installed, for the explain line
+# @allow(primitive_api)
 pub fn collection_site_select_install_v1(sites: [text], tokens: [text]) -> Result<i64, text>:
     if sites.len() != tokens.len():
         return Err("collection site selection: {sites.len()} site(s) but {tokens.len()} algorithm(s)")
@@ -53,11 +48,13 @@ pub fn collection_site_select_install_v1(sites: [text], tokens: [text]) -> Resul
     collection_site_tokens = tokens
     Ok(sites.len())
 
-# Back to the off identity: every site holds its builtin Dict again.
+# Back to the off identity: no site is selected.
 pub fn collection_site_select_clear_v1():
     collection_site_names = []
     collection_site_tokens = []
 
+# reason: a plain count of selected sites; 0 is the off identity
+# @allow(primitive_api)
 pub fn collection_site_selected_count_v1() -> i64:
     collection_site_names.len()
 
@@ -69,75 +66,3 @@ pub fn collection_site_token_v1(site: text) -> text:
             return collection_site_tokens[i]
         i = i + 1
     ""
-
-class SiteMapV1<K, V>:
-    site: text
-    # Algorithm fixed at construction; "" while the site is off.
-    token: text
-    dict: Dict<K, V>
-    # Empty when the site is off; one pinned map when it is selected.
-    adaptive: [AdaptiveMap<K, V>]
-
-impl SiteMapV1<K, V>:
-    # "dict" when off, else the selected algorithm token.
-    fn storage() -> text:
-        if self.adaptive.len() == 0:
-            return "dict"
-        self.token
-
-    fn has(key: K) -> bool:
-        if self.adaptive.len() == 0:
-            return self.dict.has(key)
-        var map = self.adaptive[0]
-        map.contains_key(key)
-
-    fn get(key: K) -> V?:
-        if self.adaptive.len() == 0:
-            return self.dict.get(key)
-        var map = self.adaptive[0]
-        map.get(key)
-
-    me set(key: K, value: V):
-        if self.adaptive.len() == 0:
-            self.dict[key] = value
-            return
-        self.adaptive[0].put(key, value)
-
-    me remove(key: K):
-        if self.adaptive.len() == 0:
-            self.dict.remove(key)
-            return
-        self.adaptive[0].remove(key)
-
-    fn len() -> i64:
-        if self.adaptive.len() == 0:
-            return self.dict.len()
-        self.adaptive[0].len()
-
-# New empty map for `site`, built on what the latch selected for it. The choice
-# is fixed for the life of the map: a later install does not move live entries.
-pub fn site_map_new_v1<K, V>(site: text) -> SiteMapV1<K, V>:
-    val dict: Dict<K, V> = {}
-    var adaptive: [AdaptiveMap<K, V>] = []
-    val token = collection_site_token_v1(site)
-    if token != "":
-        var map: AdaptiveMap<K, V> = AdaptiveMap.attributed(AdaptiveMap.new(), token)
-        # Statically selected: no live promotion bookkeeping is wanted.
-        map.set_profiling(false)
-        adaptive.push(map)
-    SiteMapV1(site: site, token: token, dict: dict, adaptive: adaptive)
-
-# Independent copy holding the same entries on the same storage as `source`.
-pub fn site_map_copy_v1<K, V>(source: SiteMapV1<K, V>) -> SiteMapV1<K, V>:
-    var dict: Dict<K, V> = {}
-    var adaptive: [AdaptiveMap<K, V>] = []
-    if source.adaptive.len() == 0:
-        for key in source.dict.keys():
-            dict[key] = source.dict[key]
-    else:
-        var map: AdaptiveMap<K, V> = AdaptiveMap.attributed(AdaptiveMap.new(), source.token)
-        map.set_profiling(false)
-        for entry in source.adaptive[0].snapshot_entries_unmeasured():
-            map.put(entry.key, entry.value)
-        adaptive.push(map)
-    SiteMapV1(site: source.site, token: source.token, dict: dict, adaptive: adaptive)

@@ -1,5 +1,3 @@
-#![allow(primitive_api)]
-# primitive_api: the latch result is a plain count of selected sites.
 # Driver latch for config-selected compiler collections (plan P7).
 #
 # One place decides, once per process, which named compiler collection sites
@@ -13,6 +11,8 @@
 # Default OFF: with the env unset, or a file that selects nothing, no site is
 # installed and every site keeps its builtin Dict.
 # SIMPLE_COLLECTION_POLICY_EXPLAIN=1 prints one decision line per site.
+# An SDN rule selects a site whether or not it says `pin: true`: `pin` only
+# decides which rule wins when two disagree (see data_policy_resolve_rules_v1).
 # Shipped example rules: config/data_policy/compiler_collections_v1.sdn.
 
 use std.nogc_sync_mut.io.process_ops.{eprint}
@@ -87,6 +87,8 @@ pub fn collection_policy_choices_v1(decls: [CollectionSiteDeclV1], sdn_source: t
     Ok(choices)
 
 # Install the selected sites; returns how many left the builtin Dict.
+# reason: the Ok value is the plain number of sites selected; explain is a print switch
+# @allow(primitive_api)
 pub fn collection_policy_install_v1(choices: [CollectionSiteChoiceV1], explain: bool) -> Result<i64, text>:
     var sites: [text] = []
     var tokens: [text] = []
@@ -99,19 +101,26 @@ pub fn collection_policy_install_v1(choices: [CollectionSiteChoiceV1], explain: 
     collection_site_select_install_v1(sites, tokens)
 
 # Resolve and install from an SDN source. On any error nothing stays selected.
+# reason: the Ok value is the plain number of sites selected; explain is a print switch
+# @allow(primitive_api)
 pub fn collection_policy_apply_v1(sdn_source: text, sdn_path: text, explain: bool) -> Result<i64, text>:
     collection_site_select_clear_v1()
     val choices = collection_policy_choices_v1(collection_policy_known_sites_v1(), sdn_source, sdn_path)?
     collection_policy_install_v1(choices, explain)
 
-# Driver entry, called once from CompilerDriver.create. A rejected config is
-# reported once and leaves every site on its builtin Dict.
-pub fn driver_collection_policy_latch_v1() -> Result<i64, text>:
-    val sdn_path = env_get_nullable("SIMPLE_COLLECTION_POLICY_SDN") ?? ""
+# Driver entry: `sdn_path` is the value of SIMPLE_COLLECTION_POLICY_SDN.
+# CompilerDriver.create calls this only when that variable is set, so an unset
+# policy never reaches this module. A rejected config is reported once and
+# leaves every site on its builtin Dict.
+# reason: the Ok value is the plain number of sites selected
+# @allow(primitive_api)
+pub fn driver_collection_policy_latch_v1(sdn_path: text) -> Result<i64, text>:
     if sdn_path == "":
         collection_site_select_clear_v1()
         return Ok(0)
-    val explain = (env_get_nullable("SIMPLE_COLLECTION_POLICY_EXPLAIN") ?? "") == "1"
+    val explain = match env_get_nullable("SIMPLE_COLLECTION_POLICY_EXPLAIN"):
+        case Some(flag): flag == "1"
+        case None: false
     val applied = match file_read_nullable(sdn_path):
         case Some(source): collection_policy_apply_v1(source, sdn_path, explain)
         case None: Err("SIMPLE_COLLECTION_POLICY_SDN file not readable: {sdn_path}")
