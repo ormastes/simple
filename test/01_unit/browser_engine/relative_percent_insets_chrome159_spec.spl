@@ -1,0 +1,95 @@
+"""
+## Purpose and audience
+Purpose: Red hand-off spec (in development). A `%` inset of a
+`position:relative` box resolves against its containing block in Chrome 159:
+`left` / `right` against its width, `top` / `bottom` against its height,
+and a `%` top of an auto-height block computes to `auto` (0). Simple still
+reads a relative `%` as that many px and ignores relative `right` /
+`bottom`: the relative offset (`relative_layout_result`,
+`simple_web_html_layout_renderer_layout_foundation.spl`) has no
+containing-block size. The abs / fixed half of the same bug is fixed
+(`abspos_percent_insets_containing_block_chrome159_spec.spl`).
+Audience: layout (`simple_web_html_layout_renderer_layout_foundation.spl`,
+`relative_layout_result`; the `Style.*_pct` carrier).
+
+Chrome oracle: Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu`, the page in a 400x250 `srcdoc` iframe,
+`getBoundingClientRect` of each 40x20 relative box, measured 2026-11-29.
+
+| case | Chrome CSS rect (x, y) |
+|------|------------------------|
+| R `left:10%;top:10%` in a 100x50 block at (280, 5) | 290, 10 |
+| B `left:10%;top:10%` in a 100 wide auto-height block at (280, 65) | 290, 65 |
+| R `right:10%;bottom:10%` in a 100x50 block at (280, 125) | 270, 120 |
+"""
+
+"""
+Traceability: REQ-WEB-001 — percentage insets of relatively positioned boxes (CSS Positioned Layout 3 3.4).
+"""
+# @tag: unit, browser_engine, device_scale, layout, chrome159
+# @tag:in-development
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_foundation.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 400
+val CSS_H: i32 = 250
+
+val PAGE_R: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:16px/24px 'Liberation Sans'}}.r{{position:relative;width:40px;height:20px}}</style></head><body><div style=\"position:absolute;left:280px;top:5px;width:100px;height:50px\"><div class=\"r\" style=\"left:10%;top:10%;background:#aa0000\"></div></div><div style=\"position:absolute;left:280px;top:65px;width:100px\"><div class=\"r\" style=\"left:10%;top:10%;background:#0000aa\"></div><div style=\"height:30px\"></div></div><div style=\"position:absolute;left:280px;top:125px;width:100px;height:50px\"><div class=\"r\" style=\"right:10%;bottom:10%;background:#aa0000\"></div></div></body></html>"
+
+var g_r4: [u32] = []
+var g_r1: [u32] = []
+
+fn _pr(k: i32) -> [u32]:
+    if k == 4:
+        if g_r4.len() == 0:
+            g_r4 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_R, CSS_W, CSS_H, 4, "cpu_simd")
+        return g_r4
+    if g_r1.len() == 0:
+        g_r1 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_R, CSS_W, CSS_H, 1, "cpu_simd")
+    g_r1
+
+fn _name(c: u32) -> text:
+    val v = c & 0xFFFFFFu32
+    if v == 0xAA0000u32: return "R"
+    if v == 0x0000AAu32: return "B"
+    "W"
+
+# "x0..x1 y0..y1" device bounding box of colour want in a CSS rect.
+fn _bbox(k: i32, x0: i32, y0: i32, x1: i32, y1: i32, want: text) -> text:
+    val px = _pr(k)
+    val w = CSS_W * k
+    var a = 1000000
+    var b = -1
+    var e = 1000000
+    var f = -1
+    var y = y0 * k
+    while y < y1 * k:
+        var x = x0 * k
+        while x < x1 * k:
+            if _name(px[y * w + x]) == want:
+                if x < a:
+                    a = x
+                if x > b:
+                    b = x
+                if y < e:
+                    e = y
+                if y > f:
+                    f = y
+            x = x + 1
+        y = y + 1
+    "{a}..{b} {e}..{f}"
+
+fn _rel(k: i32) -> text:
+    val definite = _bbox(k, 280, 0, 400, 60, "R")
+    val auto_height = _bbox(k, 280, 60, 400, 120, "B")
+    val end_sides = _bbox(k, 250, 115, 400, 190, "R")
+    "{definite} | {auto_height} | {end_sides}"
+
+describe "A percentage inset of a relative box resolves against its containing block (Chrome 159)":
+    it "AC-1: k=4":
+        expect(_rel(4)).to_equal("1160..1319 40..119 | 1160..1319 260..339 | 1080..1239 480..559")
+    it "AC-2: k=1":
+        expect(_rel(1)).to_equal("290..329 10..29 | 290..329 65..84 | 270..309 120..139")
