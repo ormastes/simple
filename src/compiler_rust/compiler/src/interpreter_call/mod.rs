@@ -1019,17 +1019,43 @@ pub(crate) fn call_value_as_callable(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Option<Value>, CompileError> {
+    call_value_as_callable_once(val, args, &mut None, env, functions, classes, enums, impl_methods)
+}
+
+/// `call_value_as_callable` that evaluates each argument expression AT MOST
+/// ONCE across a whole resolution chain. `pre` holds the argument values when
+/// an earlier stage already evaluated them (one per `args` entry); they are
+/// used instead of re-evaluating `args`, which then only supply names and
+/// write-back places. When this call evaluates the arguments itself and then
+/// declines (`Ok(None)`, e.g. an object without `__call__`), the values are
+/// left in `pre` so the caller's next stage reuses them.
+/// Bug: seed_call_arg_double_eval_after_overload_probe_2026-11-28.
+#[allow(clippy::too_many_arguments)] // reason: call_value_as_callable plus the shared pre-evaluated slot
+pub(crate) fn call_value_as_callable_once(
+    val: Value,
+    args: &[Argument],
+    pre: &mut Option<Vec<Value>>,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Option<Value>, CompileError> {
     // Callable objects use the `__call__` protocol and need `val` by reference,
     // so they are handled before the by-value match below takes ownership.
     if matches!(val, Value::Object { .. } | Value::ClassInstance(_)) {
-        let evaluated_args: Vec<Value> = args
-            .iter()
-            .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
-            .collect::<Result<Vec<_>, _>>()?;
+        if pre.is_none() {
+            *pre = Some(
+                args.iter()
+                    .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
+        }
+        let evaluated_args = pre.as_deref().unwrap_or(&[]);
         return super::interpreter_control::call_method_if_exists(
             &val,
             "__call__",
-            &evaluated_args,
+            evaluated_args,
             env,
             functions,
             classes,
@@ -1067,16 +1093,29 @@ pub(crate) fn call_value_as_callable(
             if intercept {
                 core::aop_runtime::run_before(&def, env, functions, classes, enums, impl_methods)?;
             }
-            let result = core::exec_function_with_captured_env(
-                &def,
-                args,
-                env,
-                &mut captured_env_clone,
-                functions,
-                classes,
-                enums,
-                impl_methods,
-            )?;
+            let result = match pre.take() {
+                Some(values) => core::exec_function_with_values_and_captured_env(
+                    &def,
+                    values,
+                    args,
+                    env,
+                    &captured_env_clone,
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )?,
+                None => core::exec_function_with_captured_env(
+                    &def,
+                    args,
+                    env,
+                    &mut captured_env_clone,
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )?,
+            };
             if intercept {
                 core::aop_runtime::run_after(&def, &result, env, functions, classes, enums, impl_methods)?;
             }
@@ -1088,18 +1127,36 @@ pub(crate) fn call_value_as_callable(
             env: captured,
         } => {
             let mut captured_clone = Env::clone(&captured);
-            Ok(Some(core::exec_lambda(
-                &params,
-                &body,
-                args,
-                env,
-                &mut captured_clone,
-                functions,
-                classes,
-                enums,
-                impl_methods,
-            )?))
+            let result = match pre.take() {
+                Some(values) => core::exec_lambda_with_values(
+                    &params,
+                    &body,
+                    args,
+                    &values,
+                    env,
+                    &mut captured_clone,
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )?,
+                None => core::exec_lambda(
+                    &params,
+                    &body,
+                    args,
+                    env,
+                    &mut captured_clone,
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )?,
+            };
+            Ok(Some(result))
         }
+        // `instantiate_class` has no pre-evaluated-values entry; a constructor
+        // bound under a name that ALSO has module-fn overloads (the only way
+        // `pre` is set here) is not a shape the loader produces.
         Value::Constructor { class_name } => Ok(Some(core::instantiate_class(
             &class_name,
             args,
@@ -1112,21 +1169,22 @@ pub(crate) fn call_value_as_callable(
         // Calling a generator returns the next yielded value (or Nil if exhausted)
         Value::Generator(gen) => Ok(Some(gen.next().unwrap_or(Value::Nil))),
         Value::NativeFunction(native) => {
-            let evaluated: Vec<Value> = args
-                .iter()
-                .map(|a| {
-                    if a.name.is_some() {
-                        let ctx = ErrorContext::new()
-                            .with_code(codes::ARGUMENT_COUNT_MISMATCH)
-                            .with_help("native functions do not support named arguments");
-                        return Err(CompileError::semantic_with_context(
-                            "native function does not support named arguments".to_string(),
-                            ctx,
-                        ));
-                    }
-                    evaluate_expr(&a.value, env, functions, classes, enums, impl_methods)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            if args.iter().any(|a| a.name.is_some()) {
+                let ctx = ErrorContext::new()
+                    .with_code(codes::ARGUMENT_COUNT_MISMATCH)
+                    .with_help("native functions do not support named arguments");
+                return Err(CompileError::semantic_with_context(
+                    "native function does not support named arguments".to_string(),
+                    ctx,
+                ));
+            }
+            let evaluated: Vec<Value> = match pre.take() {
+                Some(values) => values,
+                None => args
+                    .iter()
+                    .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
+                    .collect::<Result<Vec<_>, _>>()?,
+            };
             Ok(Some((native.func)(&evaluated)?))
         }
         _ => Ok(None),
@@ -1255,6 +1313,15 @@ fn evaluate_identifier_user_call(
     phase_end(&pc::EVALCALL_NS_P39_LOCAL, t);
     let t = phase_start();
     // Priority 4: Check overloaded regular functions before the flat map fallback.
+    //
+    // Every argument expression is evaluated AT MOST ONCE for this call. The
+    // overload probe below has to evaluate the arguments to score candidates;
+    // when it selects nothing (e.g. a `u8` value offered to an `i64` param
+    // fails `value_matches_type`), the values are kept in `pre_evaluated` and
+    // every later priority consumes them instead of evaluating `args` again.
+    // Re-evaluating ran a side-effecting argument such as `reader.read_u8()`
+    // twice. Bug: seed_call_arg_double_eval_after_overload_probe_2026-11-28.
+    let mut pre_evaluated: Option<Vec<Value>> = None;
     let overloads = FUNCTION_OVERLOADS.with(|cell| cell.borrow().get(name).cloned());
     if let Some(overloads) = overloads {
         if overloads.len() > 1 {
@@ -1342,6 +1409,7 @@ fn evaluate_identifier_user_call(
                 );
                 return bdd::finish_spec_dsl_def(args, dsl, call_res);
             }
+            pre_evaluated = Some(evaluated_args);
         }
     }
 
@@ -1359,7 +1427,7 @@ fn evaluate_identifier_user_call(
         && env.get(&crate::decorator_apply::decorated_fn_key(name)).is_some()
     {
         if let Some(val) = env.get(name).cloned() {
-            if let Some(result) = call_value_as_callable(val, args, env, functions, classes, enums, impl_methods)? {
+            if let Some(result) = call_value_as_callable_once(val, args, &mut pre_evaluated, env, functions, classes, enums, impl_methods)? {
                 return Ok(result);
             }
         }
@@ -1418,7 +1486,7 @@ fn evaluate_identifier_user_call(
                     dsl = bdd::begin_spec_dsl_def(def);
                 }
             }
-            match call_value_as_callable(val, args, env, functions, classes, enums, impl_methods) {
+            match call_value_as_callable_once(val, args, &mut pre_evaluated, env, functions, classes, enums, impl_methods) {
                 Ok(Some(result)) => return bdd::finish_spec_dsl_def(args, dsl, Ok(result)),
                 Ok(None) => {}
                 Err(err) => return bdd::finish_spec_dsl_def(args, dsl, Err(err)),
@@ -1442,16 +1510,30 @@ fn evaluate_identifier_user_call(
         let dsl = (!env.is_local(name)).then(|| bdd::begin_spec_dsl_def(&func)).flatten();
         // AOP join point. `has_advice()` is a thread-local emptiness check,
         // so a program with no `on pc{...}` declaration pays nothing.
+        // Arguments the Priority-4 overload probe already evaluated are reused,
+        // never evaluated a second time (see `pre_evaluated`).
+        let pre = pre_evaluated.take();
+        let run = |env: &mut Env, functions: &mut HashMap<String, Arc<FunctionDef>>, classes: &mut HashMap<String, Arc<ClassDef>>| match pre {
+            Some(values) => core::exec_function_with_values_and_writeback(
+                &func, values, args, env, functions, classes, enums, impl_methods,
+            ),
+            None => core::exec_function(&func, args, env, functions, classes, enums, impl_methods, None),
+        };
         let call_res = if core::aop_runtime::has_advice() {
             core::aop_runtime::run_before(&func, env, functions, classes, enums, impl_methods)?;
-            let result = core::exec_function(&func, args, env, functions, classes, enums, impl_methods, None)?;
+            let result = run(env, functions, classes)?;
             core::aop_runtime::run_after(&func, &result, env, functions, classes, enums, impl_methods)?;
             Ok(result)
         } else {
-            core::exec_function(&func, args, env, functions, classes, enums, impl_methods, None)
+            run(env, functions, classes)
         };
         return bdd::finish_spec_dsl_def(args, dsl, call_res);
     }
+
+    // `pre_evaluated` can still be set below only when `name` has module-fn
+    // overloads but no flat-map entry; Priority 6 consumes it. The bitfield /
+    // class-constructor / context / aliased-extern arms take names that are
+    // never module fns, so they cannot be reached with it set.
 
     // Try mock library
     if let Some(result) = mock::eval_mock_builtin(name, args, env, functions, classes, enums, impl_methods)? {
@@ -1467,7 +1549,7 @@ fn evaluate_identifier_user_call(
                 CURRENT_EXEC_MODULE.with(|c| c.borrow().clone())
             );
         }
-        if let Some(result) = call_value_as_callable(val, args, env, functions, classes, enums, impl_methods)? {
+        if let Some(result) = call_value_as_callable_once(val, args, &mut pre_evaluated, env, functions, classes, enums, impl_methods)? {
             return Ok(result);
         }
     }

@@ -41,11 +41,12 @@ pub(crate) use arg_eval::{eval_arg, eval_arg_int};
 pub(crate) use class_instantiation::{instantiate_class, noinit_named_type_default};
 pub(crate) use function_exec::{
     captured_env_with_live_globals, exec_function, exec_function_with_bound_args, exec_function_with_captured_env,
-    exec_function_with_values, exec_function_with_values_and_self, exec_function_with_values_and_writeback,
+    exec_function_with_values, exec_function_with_values_and_captured_env, exec_function_with_values_and_self,
+    exec_function_with_values_and_writeback,
     execute_function_body, write_back_borrow_arguments, publish_and_repoint, publish_before_block_clone, publish_live_bound_globals, refresh_live_bound_globals,
     sync_live_bound_globals, sync_owned_captured_globals,
 };
-pub(crate) use lambda::exec_lambda;
+pub(crate) use lambda::{exec_lambda, exec_lambda_with_values};
 
 // Re-export types that are part of the public interface
 pub(crate) use aop_advice::ProceedContext;

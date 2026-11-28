@@ -1153,6 +1153,40 @@ pub(crate) fn exec_function_with_values_and_writeback(
             args,
             original_args,
             outer_env,
+            None,
+            functions,
+            classes,
+            enums,
+            impl_methods,
+        )
+    })
+}
+
+/// `exec_function_with_captured_env` for arguments the caller has ALREADY
+/// evaluated: the closure body runs over `captured_env`, while `original_args`
+/// only map parameters back to caller places for write-back (never evaluated
+/// again). Used when the unqualified-call overload probe evaluated the
+/// arguments and then fell through to an env-bound function value.
+/// Bug: seed_call_arg_double_eval_after_overload_probe_2026-11-28.
+#[allow(clippy::too_many_arguments)] // reason: mirrors exec_function_with_captured_env with pre-evaluated values
+pub(crate) fn exec_function_with_values_and_captured_env(
+    func: &FunctionDef,
+    args: Vec<Value>,
+    original_args: &[Argument],
+    outer_env: &mut Env,
+    captured_env: &Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Value, CompileError> {
+    with_effect_check!(func, {
+        exec_function_with_values_and_writeback_inner(
+            func,
+            args,
+            original_args,
+            outer_env,
+            Some(captured_env),
             functions,
             classes,
             enums,
@@ -2609,6 +2643,7 @@ fn exec_function_with_values_and_writeback_inner(
     args: Vec<Value>,
     original_args: &[Argument],
     outer_env: &mut Env,
+    captured_env: Option<&Env>,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
     classes: &mut HashMap<String, Arc<ClassDef>>,
     enums: &Enums,
@@ -2632,7 +2667,7 @@ fn exec_function_with_values_and_writeback_inner(
     publish_and_repoint(outer_env);
     phase_end(&pc::OWNED_NS_PUBLISH_REPOINT, t);
     let t = phase_start();
-    let mut local_env = captured_env_with_live_globals(func, &Env::new());
+    let mut local_env = captured_env_with_live_globals(func, captured_env.unwrap_or(&Env::new()));
     phase_end(&pc::OWNED_NS_SCOPE, t);
     let self_mode = SelfMode::IncludeSelf;
     let t = phase_start();
@@ -2675,7 +2710,9 @@ fn exec_function_with_values_and_writeback_inner(
         classes,
         enums,
         impl_methods,
-        true,
+        // A captured-env (closure) call does not wrap async, matching
+        // `exec_function_with_captured_env`.
+        captured_env.is_none(),
     );
     phase_end(&pc::OWNED_NS_BODY, t);
     // The callee is done executing: drop its snapshot so the sync below
