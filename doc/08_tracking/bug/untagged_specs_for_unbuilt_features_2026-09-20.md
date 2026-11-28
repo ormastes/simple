@@ -83,3 +83,10 @@ is why this is a record rather than a patch.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 fix is a tagging/roadmap decision, not a code change. Owner: test-infra decision.
+
+## 2026-11-29 p3we lane — unbuilt-API rows are now built (closed)
+
+`struct TreeSitter` (src/compiler/10.frontend/treesitter/outline_lexer.spl:42), `before_all`/
+`after_all` (spec/dsl.spl:369,376) and `class Mock` (spec/mock.spl:529) exist. Seed
+simple-local-20261127l.exe: `treesitter_parser_spec` 13/13, `treesitter_tree_spec` 14/14 pass.
+Residual: a dedicated red-by-contract marker for `error_path_100` is a roadmap decision.
