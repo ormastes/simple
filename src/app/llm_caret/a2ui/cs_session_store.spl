@@ -61,6 +61,12 @@ pub class CaretA2uiSessionStore:
             return ""
         self.sessions[idx].first_opaque_key()
 
+    pub fn session_selected_agent_id(self, session_name: text) -> text:
+        val idx = self._find_index(session_name)
+        if idx < 0:
+            return ""
+        self.sessions[idx].selected_agent_id()
+
     # Execute an interactive `/a2ui ...` command while persisting host state across turns.
     me handle_slash(
         d: CsDashboard,
@@ -82,6 +88,12 @@ pub class CaretA2uiSessionStore:
             val msgs = host.export_live_wire_messages()?
             self.sessions[idx] = host
             return Ok(msgs.join("\n"))
+
+        if trimmed == "/a2ui html":
+            val _tree = host.sync_dashboard(d, views, d.selected >= 0, now_ms)?
+            val html = host.render_live_html()?
+            self.sessions[idx] = host
+            return Ok(html)
 
         if trimmed.starts_with("/a2ui hotswap "):
             val variant = trimmed.substring(14, trimmed.byte_len()).trim()
@@ -110,15 +122,47 @@ pub class CaretA2uiSessionStore:
             self.sessions[idx] = host
             return Ok("cs-a2ui draft_seq=" + edit_seq.to_string() + " bytes=" + body_text.byte_len().to_string())
 
-        if trimmed == "/a2ui select":
+        if trimmed == "/a2ui refresh" or trimmed.starts_with("/a2ui refresh "):
+            val search_arg = if trimmed == "/a2ui refresh": "" else: trimmed.substring(14, trimmed.byte_len()).trim()
+            val out = host.dispatch_action(
+                "caret.refresh",
+                [A2uiObjectEntry(key: "search", value: A2uiValue.Text(value: search_arg))],
+                true,
+                None,
+                CaretTransportDelivery.Sent,
+                "slash_refresh_" + now_ms.to_string(),
+                now_ms
+            )?
+            val tree = host.sync_dashboard(d, views, d.selected >= 0, now_ms)?
+            self.sessions[idx] = host
+            return Ok(out.summary + " | " + host.render_summary_line(tree))
+
+        if trimmed == "/a2ui select" or trimmed.starts_with("/a2ui select "):
             val _tree = host.sync_dashboard(d, views, d.selected >= 0, now_ms)?
-            val first_key = host.first_opaque_key()
-            if first_key == "":
+            var target_key = ""
+            if trimmed == "/a2ui select":
+                target_key = host.first_opaque_key()
+            else:
+                val wanted = trimmed.substring(13, trimmed.byte_len()).trim()
+                if wanted == "":
+                    target_key = host.first_opaque_key()
+                else:
+                    var bi = 0
+                    while bi < host.key_bindings.len():
+                        val kb = host.key_bindings[bi]
+                        if kb.opaque_key == wanted or kb.session.value == wanted:
+                            target_key = kb.opaque_key
+                            break
+                        bi = bi + 1
+                    if target_key == "":
+                        self.sessions[idx] = host
+                        return Err("unknown_select_target:" + wanted)
+            if target_key == "":
                 self.sessions[idx] = host
                 return Err("no_roster_key_to_select")
             val out = host.dispatch_action(
                 "caret.select",
-                [A2uiObjectEntry(key: "key", value: A2uiValue.Text(value: first_key))],
+                [A2uiObjectEntry(key: "key", value: A2uiValue.Text(value: target_key))],
                 true,
                 None,
                 CaretTransportDelivery.Sent,
