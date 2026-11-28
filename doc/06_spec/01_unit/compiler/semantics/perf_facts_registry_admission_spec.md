@@ -37,11 +37,9 @@ exactly one contract, and observes the exact refusal code, so a failure names
 the guard that stopped working.
 
 ## Compatibility and limitations
-The fixture is unit-test evidence only, never production metadata. One guard in
-`registry.spl` (the post-`register` structural check inside the bind loop) cannot
-be reached through parse then bind, because the row parser already rejects every
-shape `register` would refuse; that is stated in the last scenario instead of
-being faked.
+The fixture is unit-test evidence only, never production metadata. The bind loop
+needs no post-`register` validity check: the row parser already rejects every
+shape `register` would refuse, and the last scenario pins that.
 
 ## Verification guidance and troubleshooting
 A size-guard failure means the 64 KiB, 256-row, or 4096-binding bound moved. A
@@ -781,7 +779,7 @@ expect(ra_modules_error(forged, [first])).to_equal("collection-registry-snapshot
 
 </details>
 
-#### documents the one guard that no parse-then-bind sequence can reach
+#### keeps every parser-admitted row registerable without a post-register check
 
 **Manual warnings:**
 - invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
@@ -803,7 +801,7 @@ Reproduction: this block contains the complete executable scenario source.
 step("Bind a row of every operation kind and confirm the registry never self-reports an error")
 val snapshot = collection_registry_parse(ra_source() + ra_second_row()).unwrap()
 val registry = collection_registry_bind(snapshot, [ra_binding(snapshot)]).unwrap()
-expect(registry.is_structurally_valid()).to_equal(true)  # oracle: any row the parser admits satisfies register, so the post-register error branch in registry.spl is unreachable through public entry points
+expect(registry.is_structurally_valid()).to_equal(true)  # oracle: any row the parser admits satisfies register, so bind needs no post-register validity check
 expect(registry.errors.len()).to_equal(0)  # oracle: a valid registry has recorded no error
 ```
 
@@ -865,15 +863,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `0c40bcc5115aae162437eb56f3e6ff54b7baff92b36519903d6f02324e84f230`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `732b97e942703f33277c2debb4f8f7bfc9f12ba9a0691ed1d7390c58fe6f6f10`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `0c40bcc5115aae162437eb56f3e6ff54b7baff92b36519903d6f02324e84f230`.
+Source SHA-256: `732b97e942703f33277c2debb4f8f7bfc9f12ba9a0691ed1d7390c58fe6f6f10`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `0c40bcc5115aae162437eb56f3e6ff54b7baff92b36519903d6f02324e84f230`  
+Source SHA-256: `732b97e942703f33277c2debb4f8f7bfc9f12ba9a0691ed1d7390c58fe6f6f10`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **98/100**; effective score: **98/100**; blockers: **0**.
 
