@@ -16,7 +16,8 @@ use compiler.hir.hir_lowering.async.*
 use compiler.hir.hir_lowering.expressions.*
 use compiler.hir.hir_lowering._Items.lowering_helpers.{platform_attr_fields_for, function_params, bootstrap_hir_symbol_for_name}
 use compiler.common.attributes.{parse_layout_attrs, parse_function_attrs, is_valid_asm_symbol_name, parse_export_attrs, parse_driver_manifest_attrs, parse_platform_attrs, parse_vhdl_hardware_attrs, vhdl_hardware_metadata_default, FunctionAttr, ExportAttr, DriverManifestAttr, DriverManifestAttrKind, VhdlHardwareMetadata}
-use compiler.common._Attributes.decl_attrs.{driver_manifest_attr_absent_shared_v1, vhdl_hardware_metadata_absent_shared_v1, function_attr_absent_shared_v1, function_attr_with_gpu_kernel_v1}
+use compiler.common._Attributes.decl_attrs.{function_attr_absent_shared_v1, function_attr_with_gpu_kernel_v1}
+use compiler.hir.function_cold_attrs_v1.{cold_hir_vhdl_metadata_v1}
 use compiler.common.cache.reverse_reference_facts.{
     reverse_reference_owner_mark_known_v1,
     reverse_reference_register_annotation_v1
@@ -59,23 +60,6 @@ fn hir_module_owns_core_string_aliases(module_filename: text) -> bool:
     val owner = "src/runtime/simple_core/core_string.spl"
     val path = module_filename.replace("\\", "/")
     path == owner or path.ends_with("/" + owner)
-
-# Native-safe presence checks for the desugared `has_*` / value field pairs on
-# HirFunction. `opt.?` MUST NOT be used for these: it is the TryOperator, it has
-# no native lowering, and under SIMPLE_BOOTSTRAP=1 it silently yields the nil
-# sentinel (3) rather than a bool -- see the comment at the lower_function
-# construction site. `if val` lowers to a genuine bool on the native path.
-fn hir_optional_export_attr_exists(opt: ExportAttr?) -> bool:
-    if val present = opt:
-        true
-    else:
-        false
-
-fn hir_optional_driver_manifest_exists(opt: DriverManifestAttr?) -> bool:
-    if val present = opt:
-        true
-    else:
-        false
 
 fn hir_lower_diag_enabled() -> bool:
     val trace = hir_lower_env_get("SIMPLE_COMPILER_TRACE") ?? ""
@@ -170,20 +154,13 @@ impl HirLowering:
             is_const: false,
             is_extern: false,
             func_attr: func_attr,
-            has_export_attr: false,
-            export_attr: nil,
-            has_driver_manifest_attr: false,
-            driver_manifest_attr: driver_manifest_attr_absent_shared_v1(),
             has_suspension: false,
-            has_vhdl_metadata: false,
-            vhdl_metadata: vhdl_hardware_metadata_absent_shared_v1(),
             has_doc_comment: false,
             doc_comment: "",
             span: span,
             is_gpu_kernel: func_attr.is_gpu_kernel,
             gpu_target: func_attr.gpu_target,
             gpu_backend_order: func_attr.gpu_backends,
-            verification_contract: None,
             # Flat bootstrap functions carry no type params (type_params: []
             # above), so this tier is never a template. Named explicitly so
             # the construction stays fully named.
@@ -599,22 +576,12 @@ impl HirLowering:
         val parsed_export_attr: ExportAttr? = parse_export_attrs(fn_.attributes)
         val driver_manifest: DriverManifestAttr? = parse_driver_manifest_attrs(fn_.attributes)
         val vhdl_metadata: VhdlHardwareMetadata = parse_vhdl_hardware_attrs(fn_.attributes)
-        # NEVER compute a desugared `has_*` bool with `.?` here. `.?` is the
-        # TryOperator and has NO native lowering: on the normal path the seed
-        # rejects it outright ("constructs that require the interpreter:
-        # [TryOperator]"), and under SIMPLE_BOOTSTRAP=1 -- which is exactly how
-        # this compiler is built -- that hard error is downgraded to a warning
-        # and `opt.?` yields the NIL SENTINEL (3) instead of a bool. Storing 3
-        # into a `bool` slot reads back TRUE, so every function looked like it
-        # carried an @export/@driver manifest while the paired value field was
-        # nil -- and `fn_.driver_manifest_attr.kind` then trapped on a nil
-        # receiver (SIGILL, exit 132) for EVERY function of EVERY program,
-        # which is why the deployed pure-Simple compiler could not compile
-        # anything at all. Verified 2026-08-01 by gdb on the deployed stage3:
-        # the has_driver_manifest_attr byte at [fn_+0x90] held 0x03.
-        # `if val` lowers to a real bool on the native path (measured).
-        val has_parsed_export_attr = hir_optional_export_attr_exists(parsed_export_attr)
-        val has_parsed_driver_manifest = hir_optional_driver_manifest_exists(driver_manifest)
+        # Presence is carried by the Option itself (FunctionColdAttrsV1); never
+        # derive a bool with `.?` -- it is the TryOperator, has no native lowering,
+        # and under SIMPLE_BOOTSTRAP=1 yields the nil sentinel (3), which once made
+        # every function look like it carried @export/@driver (2026-08-01).
+        val cold_attrs = function_cold_attrs_v1(parsed_export_attr, driver_manifest,
+            cold_hir_vhdl_metadata_v1(vhdl_metadata), verification_contract)
 
         # Seed effects from is_async annotation. This is the FINAL value, not a
         # seed to be refined: effect_pass.spl was deleted on 2026-08-02 as
@@ -676,29 +643,22 @@ impl HirLowering:
             is_const: fn_.is_const,
             is_extern: fn_.is_extern,
             func_attr: fa,
-            # ALL desugared has_* flags passed explicitly, in declaration
-            # order: the seed fills partial named constructions POSITIONALLY,
-            # shifting every later field one slot (same bug class as
-            # HirCallArg.value — bug doc iteration 18).
-            has_export_attr: has_parsed_export_attr,
-            export_attr: parsed_export_attr,
-            has_driver_manifest_attr: has_parsed_driver_manifest,
-            driver_manifest_attr: driver_manifest,
             has_suspension: false,
-            has_vhdl_metadata: vhdl_metadata.is_hardware,
-            vhdl_metadata: vhdl_metadata,
             has_doc_comment: fn_.has_doc_comment,
             doc_comment: fn_.doc_comment,
             span: fn_.span,
             is_gpu_kernel: fa.is_gpu_kernel,
             gpu_target: fa.gpu_target,
             gpu_backend_order: fa.gpu_backends,
-            verification_contract: verification_contract,
             is_generic_template: hir_generic_fn_is_template(fn_.name, type_params.len()),
             extern_runtime_value_abi: 0,
             unsafe_reason: unsafe_attr_reason,
             unsafe_caps: unsafe_attr_caps
         )
+        # Assigned, not named in the construction: effect_region (defaulted)
+        # sits between, and the seed fills partial named constructions
+        # positionally.
+        hir_func.cold = cold_attrs
         for region_attr in fn_.attributes:
             if region_attr.name == "pure" or region_attr.name == "nogc" or region_attr.name == "nonblocking":
                 hir_func.effect_region = region_attr.name
