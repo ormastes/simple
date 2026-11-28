@@ -45,3 +45,24 @@ lambdas via `exec_lambda_with_values`. Write-back and AOP behave as before.
 
 - src/compiler_rust/compiler/tests/call_arg_single_evaluation.rs
 - test/01_unit/compiler/95.interp/call_arg_single_evaluation_spec.spl
+
+## Evidence (2026-11-28, Windows)
+
+- Rust test `call_arg_single_evaluation`: RED on base `4a0811e50b3` (207 / 21),
+  GREEN with the fix (107 / 11).
+- `call_arg_single_evaluation_spec.spl`: 0/5 on `simple-local-20261128f.exe`
+  ("expected 2 to equal 1"), 5/5 on `simple-local-20261128h.exe`.
+- generic_rr_edit_rebuild_spec 10/10 and generic_rr_hir_variant_obj_spec 9/9 on `-h`.
+
+## Self-hosted interpreter
+
+`compiler.frontend.core.interpreter` (eval_calls.spl `eval_call`) resolves the
+callee from declaration tables first; `_own_import_score` evaluates only
+literal / identifier arguments, and `eval_function_call` evaluates each
+argument once. `core_call_arg_single_evaluation_spec.spl` passes 2/2 on
+`simple-local-20261128f.exe`. On seeds built from `4a0811e50b3` (with or
+without this fix) every spec importing `compiler.frontend.core.interpreter.mod`
+fails to load with `circular import: module compiler.core.interpreter.eval ...
+cannot provide eval_had_error (imported from eval_units.spl)` -- a separate,
+pre-existing loader regression (also reproduced on
+`core_bdd_nil_matcher_spec.spl`), not caused by this fix.
