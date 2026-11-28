@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 17 | 17 | 0 | 0 |
+| 23 | 23 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -392,12 +392,126 @@ expect(linear_scan_in_loop_lint_rule().rule_id).to_equal("linear_scan_in_loop")
 
 </details>
 
+### line edges and character classes
+
+#### recognizes upper-case, underscore and other bytes around a receiver
+
+- identifier bytes before the bracket decide whether it indexes something
+   - Expected: slice_compared_for_equality("if Buf_1[i:j] == x:") is true
+   - Expected: slice_compared_for_equality("if }[i:j] == x:") is false
+   - Expected: slice_compared_for_equality("if s[I:J] == x:") is true
+   - Expected: slice_compared_for_equality("if s[_a:b] == x:") is true
+   - Expected: slice_compared_for_equality("if s[a:|] == x:") is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 6 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("identifier bytes before the bracket decide whether it indexes something")
+expect(slice_compared_for_equality("if Buf_1[i:j] == x:")).to_equal(true)
+expect(slice_compared_for_equality("if }[i:j] == x:")).to_equal(false)
+expect(slice_compared_for_equality("if s[I:J] == x:")).to_equal(true)
+expect(slice_compared_for_equality("if s[_a:b] == x:")).to_equal(true)
+expect(slice_compared_for_equality("if s[a:|] == x:")).to_equal(true)
+```
+
+</details>
+
+#### handles a slice that starts or ends the line
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 6 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+expect(slice_compared_for_equality("s[i:j] + z")).to_equal(false)
+expect(slice_compared_for_equality("abc[i:j] + z")).to_equal(false)
+expect(slice_compared_for_equality("== s[i:j]")).to_equal(true)
+expect(slice_compared_for_equality("s[i:j] == ")).to_equal(true)
+expect(slice_compared_for_equality("[i:j] == x")).to_equal(false)
+expect(slice_compared_for_equality("x == obj.s[i:j]")).to_equal(true)
+```
+
+</details>
+
+#### handles truncated literals next to a one-wide slice
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 3 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+expect(slice_compared_for_equality("if s[i:i + 1] == \"a")).to_equal(true)
+expect(slice_compared_for_equality("if s[i:i + 1] == \"\n")).to_equal(true)
+expect(slice_compared_for_equality("\"\" == s[i:i + 1]")).to_equal(true)
+```
+
+</details>
+
+#### handles nested brackets, extra colons and an open lower bound
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 5 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+expect(slice_compared_for_equality("if s[a[0]:j] == t:")).to_equal(true)
+expect(slice_compared_for_equality("if s[(a:b)] == t:")).to_equal(false)
+expect(slice_compared_for_equality("if s[a:b:c] == t:")).to_equal(true)
+expect(slice_compared_for_equality("if s[:j] == t:")).to_equal(true)
+expect(slice_compared_for_equality("if s[:j + 1] == \"a\":")).to_equal(true)
+```
+
+</details>
+
+### receiver and literal endings
+
+#### accepts an upper-case or underscore byte right before the bracket
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 2 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+expect(slice_compared_for_equality("if BUF[i:j] == x:")).to_equal(true)
+expect(slice_compared_for_equality("if buf_[i:j] == x:")).to_equal(true)
+```
+
+</details>
+
+#### flags a slice compared with a longer literal on the left, and an empty-string prefix
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 2 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+expect(slice_compared_for_equality("\"abc\" == s[i:i + 1]")).to_equal(true)
+expect(slice_compared_for_equality("x\"\" == s[i:i + 1]")).to_equal(true)
+```
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 17 |
-| Active scenarios | 17 |
+| Total scenarios | 23 |
+| Active scenarios | 23 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -416,15 +530,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `1b960476ecfa4581d93d7c88ed3a366a6930004deac43eafd8419d1697a1028c`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `fe9cd196f8ffe427e923ef37e62a1b073e16d7005b2058632c16c42404caf758`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `1b960476ecfa4581d93d7c88ed3a366a6930004deac43eafd8419d1697a1028c`.
+Source SHA-256: `fe9cd196f8ffe427e923ef37e62a1b073e16d7005b2058632c16c42404caf758`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `1b960476ecfa4581d93d7c88ed3a366a6930004deac43eafd8419d1697a1028c`  
+Source SHA-256: `fe9cd196f8ffe427e923ef37e62a1b073e16d7005b2058632c16c42404caf758`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **78/100**; effective score: **78/100**; blockers: **0**.
 

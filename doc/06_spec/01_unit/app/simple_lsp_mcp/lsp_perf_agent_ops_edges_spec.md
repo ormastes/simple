@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 48 | 48 | 0 | 0 |
+| 56 | 56 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -1009,12 +1009,195 @@ expect(list_fix_candidates("")).to_contain("\"candidates\":[]")
 
 </details>
 
+### snapshots made without any fingerprint
+
+#### accepts any revision for a cost when no fingerprint exists anywhere
+
+- with nothing to compare against, a revision cannot be stale
+   - Expected: status_of(get_cost_summary("nofp_fn", "any-revision")) equals `Complete`
+   - Expected: status_of(get_cost_contributions("nofp_fn", "any-revision")) equals `ok`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 9 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+BATCH_FP = ""
+lsp_perf_agent_reset_v1()
+val snap = lsp_snapshot_hash_for_text_v1(SRC)
+val bare = batch(snap, [diag_x("D-NOFP", "nofp_fn", "PERF-COST-001", "warning", 1, [])])
+expect(lsp_perf_agent_register_snapshot_v1(FILE, 1, SRC, snap, "", bare)).to_equal(true)
+BATCH_FP = "sem-v1"
+step("with nothing to compare against, a revision cannot be stale")
+expect(status_of(get_cost_summary("nofp_fn", "any-revision"))).to_equal("Complete")
+expect(status_of(get_cost_contributions("nofp_fn", "any-revision"))).to_equal("ok")
+```
+
+</details>
+
+#### uses the fingerprint given at registration when the batch carries none
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 11 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+BATCH_FP = ""
+lsp_perf_agent_reset_v1()
+val snap = lsp_snapshot_hash_for_text_v1(SRC)
+val bare = batch(snap, [diag("D-REG", "", "PERF-STYLE-001", "hint", false,
+    [fix("A-REG", "PERF-STYLE-001", "Refactor", "VerifiedSafe", "", OLD, 37, 37 + OLD.byte_len())])])
+expect(lsp_perf_agent_register_snapshot_v1(FILE, 1, SRC, snap, "registered-v1", bare)).to_equal(true)
+BATCH_FP = "sem-v1"
+expect(status_of(resolve_fix("A-REG", ""))).to_equal("resolved")
+expect(resolve_fix("A-REG", "")).to_contain("\"semantic_fingerprint\":\"registered-v1\"")
+lsp_perf_agent_set_semantic_fingerprint_v1(FILE, "moved")
+expect(status_of(apply_fix("A-REG", "", false))).to_equal("stale_semantic_fingerprint")
+```
+
+</details>
+
+### fixes aimed at another file
+
+#### lists a fix by the file it edits when that file is not a registered snapshot
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 8 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+lsp_perf_agent_reset_v1()
+REP_FILE = "src/records.spl"
+val snap = lsp_snapshot_hash_for_text_v1(SRC)
+val cross = batch(snap, [diag("D-CROSS", "", "PERF-STYLE-001", "hint", false,
+    [fix("A-CROSS", "PERF-STYLE-001", "Refactor", "VerifiedSafe", "", OLD, 37, 37 + OLD.byte_len())])])
+REP_FILE = FILE
+expect(lsp_perf_agent_register_snapshot_v1(FILE, 1, SRC, snap, SEM, cross)).to_equal(true)
+expect(list_fix_candidates("src/records.spl")).to_contain("A-CROSS")
+```
+
+</details>
+
+### listing for a real file that was never registered
+
+#### runs the diagnostics collector for an existing file and answers ok
+
+- src/os/realtime/spy_hook.spl exists in the repository; the collector lints it on demand
+   - Expected: status_of(list_fix_candidates("src/os/realtime/spy_hook.spl")) equals `ok`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 3 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+lsp_perf_agent_reset_v1()
+step("src/os/realtime/spy_hook.spl exists in the repository; the collector lints it on demand")
+expect(status_of(list_fix_candidates("src/os/realtime/spy_hook.spl"))).to_equal("ok")
+```
+
+</details>
+
+### remaining revision and span guards
+
+#### accepts the version number as the expected revision and refuses an apply once the snapshot moved
+
+- the fix still names the old hash, so even without an expected revision it is stale
+   - Expected: status_of(apply_fix("A-SAFE", "", false)) equals `stale_revision`
+   - Expected: status_of(resolve_fix("A-SAFE", "")) equals `stale_revision`
+   - Expected: snap != "" is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 6 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val snap = fresh()
+expect(status_of(apply_fix("A-SAFE", "1", false))).to_equal("applied")
+step("the fix still names the old hash, so even without an expected revision it is stale")
+expect(status_of(apply_fix("A-SAFE", "", false))).to_equal("stale_revision")
+expect(status_of(resolve_fix("A-SAFE", ""))).to_equal("stale_revision")
+expect(snap != "").to_equal(true)
+```
+
+</details>
+
+#### reads the snapshot hash as a valid revision for cause chains
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 3 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val snap = fresh()
+expect(status_of(get_cost_contributions("count_for_all", snap))).to_equal("ok")
+expect(status_of(get_cost_contributions("count_for_all", "wrong"))).to_equal("stale_revision")
+```
+
+</details>
+
+#### applies a fix whose span is inverted through its expected text
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 6 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+lsp_perf_agent_reset_v1()
+val snap = lsp_snapshot_hash_for_text_v1(SRC)
+val inv = batch(snap, [diag("D-INV", "", "PERF-STYLE-001", "hint", false, [
+    fix("A-INV", "PERF-STYLE-001", "Refactor", "VerifiedSafe", "", OLD, 50, 40)])])
+expect(lsp_perf_agent_register_snapshot_v1(FILE, 1, SRC, snap, SEM, inv)).to_equal(true)
+expect(status_of(apply_fix("A-INV", "", false))).to_equal("applied")
+```
+
+</details>
+
+#### resolves, applies and validates with no fingerprint anywhere
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 10 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+BATCH_FP = ""
+lsp_perf_agent_reset_v1()
+val snap = lsp_snapshot_hash_for_text_v1(SRC)
+val bare = batch(snap, [diag("D-N", "", "PERF-STYLE-001", "hint", false,
+    [fix("A-N", "PERF-STYLE-001", "Refactor", "VerifiedSafe", "", OLD, 37, 37 + OLD.byte_len())])])
+expect(lsp_perf_agent_register_snapshot_v1(FILE, 1, SRC, snap, "", bare)).to_equal(true)
+BATCH_FP = "sem-v1"
+expect(status_of(resolve_fix("A-N", ""))).to_equal("resolved")
+val change = lsp_fast_extract_field_v1(apply_fix("A-N", "", false), "change_id")
+expect(status_of(validate_fix(change))).to_equal("validated")
+```
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 48 |
-| Active scenarios | 48 |
+| Total scenarios | 56 |
+| Active scenarios | 56 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -1033,15 +1216,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `ff591abe398edc00632a03c7d7866c15454a9958d779186767556ae489342453`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `293b2b70ae077158ac522c81506319fef57559c73e60b171ea257ccf08242650`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `ff591abe398edc00632a03c7d7866c15454a9958d779186767556ae489342453`.
+Source SHA-256: `293b2b70ae077158ac522c81506319fef57559c73e60b171ea257ccf08242650`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `ff591abe398edc00632a03c7d7866c15454a9958d779186767556ae489342453`  
+Source SHA-256: `293b2b70ae077158ac522c81506319fef57559c73e60b171ea257ccf08242650`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **78/100**; effective score: **78/100**; blockers: **0**.
 
@@ -1062,25 +1245,25 @@ findings: 12 blockers: 0
 01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:1:1: advice SSDOC-ORA-003 [oracle] (-30): 3 unexplained numeric expected value(s)
   why: Reviewers need to know why a magic expected value is authoritative.
   improve: Name the authoritative expected value or add a '# oracle:' explanation.
-01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:135:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'refuses a body that is not an admitted batch and stores nothing' has no retained capture or evidence
+01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:140:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'refuses a body that is not an admitted batch and stores nothing' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:142:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'derives the snapshot hash from the source when none is given and replaces the same file' has no visible step flow
+01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:147:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'derives the snapshot hash from the source when none is given and replaces the same file' has no visible step flow
   why: Ordered visible actions make the manual operable.
   improve: Add ordered step("...") calls for meaningful actions.
-01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:150:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'keeps only the 64 most recent files' has no visible step flow
+01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:155:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'keeps only the 64 most recent files' has no visible step flow
   why: Ordered visible actions make the manual operable.
   improve: Add ordered step("...") calls for meaningful actions.
-01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:160:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'projects rule, normalized severity and applicability for each diagnostic' has no visible step flow
+01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:165:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'projects rule, normalized severity and applicability for each diagnostic' has no visible step flow
   why: Ordered visible actions make the manual operable.
   improve: Add ordered step("...") calls for meaningful actions.
-01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:175:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'returns no rows when the diagnostics field is missing or not an array' has no visible step flow
+01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:180:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'returns no rows when the diagnostics field is missing or not an array' has no visible step flow
   why: Ordered visible actions make the manual operable.
   improve: Add ordered step("...") calls for meaningful actions.
-01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:303:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'refuses a stale revision and a changed semantic fingerprint without editing' has no retained capture or evidence
+01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:308:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'refuses a stale revision and a changed semantic fingerprint without editing' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:312:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'applies a span edit, bumps the version and invalidates the old revision' has no retained capture or evidence
+01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:317:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'applies a span edit, bumps the version and invalidates the old revision' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
 doc/06_spec/01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.md:1:1: advice SSDOC-MNT-005 [maintainability] (-10): generated manual lacks verification or troubleshooting guidance

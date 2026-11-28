@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 21 | 21 | 0 | 0 |
+| 25 | 25 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -431,12 +431,82 @@ expect(out[0].code).to_equal("PERF-COW-002")
 
 </details>
 
+### remaining parser edges
+
+#### reads an indexed local that is not assigned as a read
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 2 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val src = "fn f(self):\n    val t = self.items\n    val a = t[0] + 1\n    self.items = t\n"
+expect(codes(src)).to_equal([])
+```
+
+</details>
+
+<details>
+<summary>Advanced: accepts a tab-indented loop body and a field name next to a symbol</summary>
+
+#### accepts a tab-indented loop body and a field name next to a symbol
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 3 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val src = "fn f(self):\n\tfor a in xs:\n\t\tuse(self.t.keys())\n"
+expect(codes(src)).to_equal(["PERF-COW-003@3"])
+expect(codes("fn f(self):\n    val t = self.items{\n    t.push(1)\n    self.items = t\n")).to_equal([])
+```
+
+</details>
+
+
+</details>
+
+#### handles for headers that bind nothing usable
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 3 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+expect(codes("fn f(self):\n    for x:\n        use(self.t.keys())\n")).to_equal(["PERF-COW-003@3"])
+expect(codes("fn f(self):\n    for (a, ) in xs:\n        use(self.t.keys())\n")).to_equal(["PERF-COW-003@3"])
+expect(codes("fn f(self):\n    for a.b in xs:\n        use(a.keys())\n")).to_equal(["PERF-COW-003@3"])
+```
+
+</details>
+
+#### picks the first call on the line and a receiver that starts the line
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 2 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+expect(codes("fn f(self):\n    for a in xs:\n        use(t.keys(), t.values())\n")).to_equal(["PERF-COW-003@3"])
+expect(codes("fn f(self):\n    for a in xs:\n        tbl.keys()\n")).to_equal(["PERF-COW-003@3"])
+```
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 21 |
-| Active scenarios | 21 |
+| Total scenarios | 25 |
+| Active scenarios | 25 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -455,15 +525,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `22fbc96ce77a6f99d5b9f997f1f210f7c0afb03a0d1dfa657dad425931bf0b48`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `9ec2f5149164333567638a1426c7ad7e144e37dc91b522c043ea87ae8ab99729`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `22fbc96ce77a6f99d5b9f997f1f210f7c0afb03a0d1dfa657dad425931bf0b48`.
+Source SHA-256: `9ec2f5149164333567638a1426c7ad7e144e37dc91b522c043ea87ae8ab99729`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `22fbc96ce77a6f99d5b9f997f1f210f7c0afb03a0d1dfa657dad425931bf0b48`  
+Source SHA-256: `9ec2f5149164333567638a1426c7ad7e144e37dc91b522c043ea87ae8ab99729`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **86/100**; effective score: **86/100**; blockers: **0**.
 
