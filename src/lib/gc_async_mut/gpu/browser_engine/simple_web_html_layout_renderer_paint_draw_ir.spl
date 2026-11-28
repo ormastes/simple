@@ -9,7 +9,7 @@
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_text_control.{html_image_fit_size, input_uses_accent_color, input_is_checked, input_paints_text, input_text_for_paint, InputTextPaintPlan, input_value_vector_x, input_text_glyph_advance}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout.{LayoutResult, style_text_advance, style_space_advance, style_line_h, style_text_line_advance_width_with, text_line_aligned_x, text_line_needs_paint_width, text_rtl_run_starts_box, text_line_box_dx, text_line_box_w, style_run_byte_advances, compute_style_wrap_ranges, compute_wrap_ranges, ellipsize_text_for_width}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{font_milli_round_px, spaced_advances_milli, spaced_glyph_xs_milli, backdrop_blur_milli, HNode, font_milli_of, web_argb, attr_value, parse_color, parse_color_any, parse_int, decl_get, svg_number_milli, svg_view_box_milli, simple_web_backdrop_admission, _wsc_on, _wsc_now_us, _wlay_add, attr_present, web_font_style_trace_enabled}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style, SIMPLE_WEB_STICKY_TOP_AUTO, _html_text_language, split_top_level_commas}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style, SIMPLE_WEB_STICKY_TOP_AUTO, _html_text_language, split_top_level_commas, text_indent_exact_milli, text_indent_round_px}
 use std.gc_async_mut.gpu.browser_engine.simple_web_css_box_effects.{parse_box_shadow_layers}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_primitives.{radial_gradient_box_paintable, radial_gradient_box_geometry, BackgroundGradientLayer, background_gradient_layers_paintable, background_gradient_layers, background_gradient_box_rects, linear_gradient_line_q10_at_angle, background_gradient_clip_shape, border_dash_runs, border_dash_aa_runs, border_color_at_coverage, border_dot_row_spans, border_rounded_dash_spans, _rounded_dash_style, _rounded_solid_sides, ClipRect, clip_intersect, clamp_corner_radius}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_gradients_text.{apply_text_transform_for_paint, bidi_visual_text_for_rtl}
@@ -18,7 +18,7 @@ use std.common.encoding.sfnt_kern.{sfnt_line_metric_units_ascent_descent_px}
 use std.common.encoding.utf8.{text_codepoint_len, text_codepoints}
 use common.string_builder.{StringBuilder}
 use common.ui.draw_ir.{DrawIrCommand, DrawIrRect, DrawIrStyleProp, draw_ir_box_with_style, draw_ir_rect_bounds, draw_ir_rect_clipped, draw_ir_style_prop, draw_ir_text_styled_clipped}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{text_pen_origin_at, layout_device_scale, inline_sole_text_run, inline_content_area_height, centred_line_device_dy, input_value_line_device_dy, box_device_extra_h_at, box_device_extra_w_at, svg_exact_content_size_milli, layout_root_font_px, text_line_frac_dy, text_device_content_area}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{text_pen_origin_at, layout_device_scale, box_device_dx_total, inline_sole_text_run, inline_content_area_height, centred_line_device_dy, input_value_line_device_dy, box_device_extra_h_at, box_device_extra_w_at, svg_exact_content_size_milli, layout_root_font_px, text_line_frac_dy, text_device_content_area}
 use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_for_style}
 use std.gc_async_mut.gpu.browser_engine.form_control_chrome.{ChromeSpans, chrome_checkable_spans, chrome_select_arrow_spans, chrome_resizer_spans, chrome_frame_spans}
 use std.gc_async_mut.gpu.browser_engine.media_control_chrome.{chrome_audio_control_spans, chrome_video_control_spans}
@@ -441,6 +441,10 @@ fn _html_draw_ir_style_props(node: HNode, st: Style) -> [DrawIrStyleProp]:
                 "background-image-composite-mode",
                 "surface-then-alpha-gradient"
             ))
+    # A fractional outline-offset: the exact milli-px, which the device-scale
+    # pass truncates to whole device px (`outline-offset:2.5px` is 10 at k=4).
+    if st.outline_offset_milli != 0:
+        props.push(draw_ir_style_prop("outline-offset-milli", "{(st.outline_offset_px as i64) * 1000 + (st.outline_offset_milli as i64)}"))
     props
 
 # Validate that `cp_advances` describes `txt` in per-CODEPOINT arity and hand
@@ -481,6 +485,29 @@ fn _html_draw_ir_codepoint_advances(txt: text, cp_advances: [i32]) -> [i32]:
 # scaled y and strips. At k == 1 both tables are empty: the command is untouched.
 fn _html_draw_ir_text_with_device_dy(command: DrawIrCommand, boxes: LayoutResult, i: i32, line_i: i32) -> DrawIrCommand:
     _html_draw_ir_add_device_dy(command, _html_draw_ir_text_device_dy(boxes, i, line_i))
+
+# k > 1: a fractional text-indent (`10.5px` is 42 device px at k=4, where the
+# whole-px command x gives 44) moves the first line by the device px between
+# k x its exact indent and k x the whole px already in the command x. Carried
+# as `device-x-offset` with the subtree shift folded in: the scaler reads the
+# FIRST one, so `_html_draw_ir_device_dx`'s later one would be ignored.
+fn _html_draw_ir_text_indent_device_dx(nodes: [HNode], i: i32, indent_exact: i64, indent_px: i32, command: DrawIrCommand) -> DrawIrCommand:
+    val k = layout_device_scale()
+    if k <= 1:
+        return command
+    val device_exact = indent_exact * (k as i64)
+    val shifted = device_exact + 500
+    var device_px = shifted / 1000
+    if shifted < 0 and device_px * 1000 != shifted:
+        device_px = device_px - 1
+    val dx = (device_px - (indent_px as i64) * (k as i64)) as i32
+    if dx == 0:
+        return command
+    var out = command
+    var style = command.computed_style
+    style.push(draw_ir_style_prop("device-x-offset", (dx + box_device_dx_total(nodes, i)).to_text()))
+    out.computed_style = style
+    out
 
 # The device-y-offset text run `i`'s line `line_i` is painted with.
 fn _html_draw_ir_text_device_dy(boxes: LayoutResult, i: i32, line_i: i32) -> i32:
@@ -952,6 +979,11 @@ fn _html_draw_ir_command(
             visual_text_rtl.substring(wrap_line_starts[0], wrap_line_ends[0])
         else:
             visual_text_rtl
+        # text-indent with its `%` part resolved against the block
+        # (`text_indent_exact_milli`); its sub-pixel rest moves the first line
+        # on the device grid at k > 1 (`_html_draw_ir_text_indent_device_dx`).
+        val indent_exact = text_indent_exact_milli(nodes, styles, boxes.bw, i)
+        val indent_px = text_indent_round_px(indent_exact)
         if wrap_active:
             # Round 5: a wrapped run no longer falls back to the flat
             # fixed-advance model. LAYOUT sized every one of these lines with
@@ -969,33 +1001,33 @@ fn _html_draw_ir_command(
             val first_dx = text_line_box_dx(boxes.first_line_dx, boxes.line_boxes, i, 0)
             val first_x = _html_draw_ir_aligned_line_x(
                 st, visual_text_rtl, wrap_line_starts[0], wrap_line_ends[0],
-                content_x + st.text_indent_px + first_dx,
-                text_line_box_w(boxes.first_line_dx, boxes.line_boxes, i, 0, content_w) - st.text_indent_px,
+                content_x + indent_px + first_dx,
+                text_line_box_w(boxes.first_line_dx, boxes.line_boxes, i, 0, content_w) - indent_px,
                 0, wrap_line_starts.len()
             )
-            return _html_draw_ir_text_with_device_dy(_html_draw_ir_resolved_text_command(
+            return _html_draw_ir_text_indent_device_dx(nodes, i, indent_exact, indent_px, _html_draw_ir_text_with_device_dy(_html_draw_ir_resolved_text_command(
                 nodes, i, node, st, _html_draw_ir_component_id(node, i),
                 first_x, content_y, visual_text, computed_style, clip_rect,
                 vector_fonts
-            ), boxes, i, 0)
+            ), boxes, i, 0))
         # text-indent shifts the first line, as in the CPU raster loop
-        # (`line_base_x = text_x + st.text_indent_px` for line 0); a large
+        # (`line_base_x` adds the indent for line 0); a large
         # negative indent moves the run off the box (image-replacement idiom).
         val single_x = if st.text_overflow_ellipsis:
-            content_x + st.text_indent_px
+            content_x + indent_px
         elif text_rtl_run_starts_box(node, st, content_w, visual_text == transformed_text):
-            content_x + st.text_indent_px
+            content_x + indent_px
         else:
             _html_draw_ir_aligned_line_x(
                 st, visual_text, 0, visual_text.byte_len(),
-                content_x + st.text_indent_px, content_w - st.text_indent_px,
+                content_x + indent_px, content_w - indent_px,
                 0, 1
             )
-        return _html_draw_ir_text_with_device_dy(_html_draw_ir_resolved_text_command(
+        return _html_draw_ir_text_indent_device_dx(nodes, i, indent_exact, indent_px, _html_draw_ir_text_with_device_dy(_html_draw_ir_resolved_text_command(
             nodes, i, node, st, _html_draw_ir_component_id(node, i),
             single_x, content_y, visual_text, computed_style, clip_rect,
             vector_fonts
-        ), boxes, i, 0)
+        ), boxes, i, 0))
     val command = draw_ir_box_with_style(
         _html_draw_ir_component_id(node, i),
         x,
