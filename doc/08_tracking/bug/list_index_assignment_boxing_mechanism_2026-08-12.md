@@ -291,3 +291,9 @@ still returns the correct digest. No fix attempted here: the locus is the seed's
 JIT parameter binding/tagging for untyped-`list` slots (`src/compiler_rust`),
 which is deep JIT codegen work outside this lane's per-bug timebox; the record's
 stated grant (cargo lane + seed rebuild + paired A/B spec on both lanes) stands.
+
+---
+
+## Disposition 2026-11-29 (p3-wd) — STAYS OPEN, blocked
+
+Re-measured at tip: `sha3_256_bytes([97,98,99])` correct on bin/simple.exe, simple-release.exe and the keep seed. Probe (d) still fails on the default run lane (`bare=<enum@...>`, `eq=false`) on bin/simple.exe and simple-release.exe. Locus is seed JIT param binding (src/compiler_rust); needs seed rebuild.

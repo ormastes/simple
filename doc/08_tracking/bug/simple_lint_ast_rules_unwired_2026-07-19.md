@@ -22,3 +22,8 @@
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 partially fixed / stage-4 qualification pending per in-file status; owner: lint lane.
+
+## 2026-11-29 p3we lane — BLOCKED
+
+Remaining work (route wildcard-import/export leaves through the parsed adapter) requires a fresh
+Stage 4 binary qualification, which is unavailable on this host. Status unchanged: open.
