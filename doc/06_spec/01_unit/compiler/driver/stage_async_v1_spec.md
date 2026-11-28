@@ -340,15 +340,15 @@ expect(ready_value_or(got, NO_VALUE)).to_equal(PUBLISHED_VALUE)
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `08412e38e89d1d06d6cfbd68c90325b6444a9b9cd49337d9058ce0cd54348310`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `0e9bae0a03432303a76f90b5f0061ffb7ac88d734379e68aa0c58624f08ebfa2`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `08412e38e89d1d06d6cfbd68c90325b6444a9b9cd49337d9058ce0cd54348310`.
+Source SHA-256: `0e9bae0a03432303a76f90b5f0061ffb7ac88d734379e68aa0c58624f08ebfa2`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `08412e38e89d1d06d6cfbd68c90325b6444a9b9cd49337d9058ce0cd54348310`  
+Source SHA-256: `0e9bae0a03432303a76f90b5f0061ffb7ac88d734379e68aa0c58624f08ebfa2`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **88/100**; effective score: **88/100**; blockers: **0**.
 

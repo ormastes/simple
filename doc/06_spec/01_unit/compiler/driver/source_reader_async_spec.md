@@ -235,15 +235,15 @@ expect(max_reserved <= TIGHT_BUDGET_BYTES).to_be(true)
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `cf006aef10c192928f2802aa1bce682bbf633c3fc1be6e7a954608f91aa4cb17`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `7889883ae30d2e7fe4dc55bfe0c2e0a8ff012107a5ef5fd068d36140462513c9`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `cf006aef10c192928f2802aa1bce682bbf633c3fc1be6e7a954608f91aa4cb17`.
+Source SHA-256: `7889883ae30d2e7fe4dc55bfe0c2e0a8ff012107a5ef5fd068d36140462513c9`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `cf006aef10c192928f2802aa1bce682bbf633c3fc1be6e7a954608f91aa4cb17`  
+Source SHA-256: `7889883ae30d2e7fe4dc55bfe0c2e0a8ff012107a5ef5fd068d36140462513c9`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **88/100**; effective score: **88/100**; blockers: **0**.
 
@@ -261,13 +261,13 @@ findings: 7 blockers: 0
 01_unit/compiler/driver/source_reader_async_spec.spl:1:1: warning SSDOC-TRC-001 [traceability] (-20): no implemented requirement identity
   why: Stable requirement identity connects intent, implementation, and evidence.
   improve: Bind scenarios to stable selected REQ identities.
-01_unit/compiler/driver/source_reader_async_spec.spl:97:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'the async reads await to the synchronous results' has no retained capture or evidence
+01_unit/compiler/driver/source_reader_async_spec.spl:98:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'the async reads await to the synchronous results' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/compiler/driver/source_reader_async_spec.spl:110:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'each fiber parks once and the run finishes with the synchronous TLDR' has no retained capture or evidence
+01_unit/compiler/driver/source_reader_async_spec.spl:111:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'each fiber parks once and the run finishes with the synchronous TLDR' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/compiler/driver/source_reader_async_spec.spl:143:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'no fiber parks and the run matches the synchronous order and TLDR' has no retained capture or evidence
+01_unit/compiler/driver/source_reader_async_spec.spl:144:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'no fiber parks and the run matches the synchronous order and TLDR' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
 doc/06_spec/01_unit/compiler/driver/source_reader_async_spec.md:1:1: advice SSDOC-MNT-005 [maintainability] (-10): generated manual lacks verification or troubleshooting guidance
