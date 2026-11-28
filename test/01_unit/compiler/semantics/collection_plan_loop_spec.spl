@@ -1,4 +1,41 @@
-"""Partial REQ-007 canonical loop analysis; authored, not executed."""
+"""
+## Purpose and audience
+Executable spec of canonical typed loop provenance for the compiler engineers
+who own collection-plan analysis in `src/compiler/35.semantics/perf` (REQ-007,
+the logical CollectionPlan). The accepted region is a fresh empty array local,
+one unlabelled for-loop over an independently typed array, one resolved admitted
+append of the induction binding, and the final accumulator. The spec pins that
+such a region becomes a Source -> Map plan that keeps its loop origin (original
+loop, mapped operand, append symbol) without a fabricated callback or operation
+symbol, and that stale, forged, or unsupported variations are refused.
+
+## Operator workflow
+Run `simple test test/01_unit/compiler/semantics/collection_plan_loop_spec.spl`.
+Every fixture is hand-built HIR (the cl_* helpers), so no parser state, runtime
+capture, or profile file is needed. The generated manual lists each scenario in
+order with its step flow.
+
+## Compatibility and limitations
+HIR is constructed by hand, so the spec pins extraction and validation, not
+frontend resolution. Complete chain/loop equivalence, filters, general
+expressions, physical rewrites, engine parity, and measured performance remain
+outside this increment; these unit scenarios do not certify a MIR rewrite.
+
+## Verification guidance and troubleshooting
+A failing extraction scenario means an unsupported dependency (accumulator
+read, captured binding, unknown append symbol, label, extra statement, or a
+different final accumulator) was admitted. A failing validation scenario means
+stale evidence (altered append symbol, untyped mapped operand, replaced
+mapping, mutated source output type, duplicated or source-node origin) was
+accepted. A failing acceptance scenario means structurally equal array types at
+different source spans were treated as different, or the shared collector
+rediscovered the append shell.
+"""
+# Lifecycle: doc/01_research/compiler/collection_planner/collection_plan_ir_2026-07-31.md ;
+# doc/03_plan/sys_test/collection_planner.md ;
+# doc/04_architecture/collection_planner.md ;
+# doc/05_design/collection_planner_loop_origin.md
+# @manual_section: collection-plan-loop-origin
 use std.spec.*
 use compiler.common.diagnostics.span.{Span}
 use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, MethodResolution}
@@ -52,6 +89,9 @@ fn cl_block(mapped_id: i64, append_id: i64, label: text?) -> HirBlock:
 
 describe "canonical typed loop origin":
     it "rejects stale source node type even when loop provenance is unchanged":
+        # @req REQ-007
+        # @capture(statistics): validation verdict after the source output type is changed to Bool
+        step("Extract the canonical loop plan and give its source node a Bool output type")
         var plan = extract_canonical_collection_loop(cl_block(13, 40, nil), 20, cl_registry()).unwrap()
         var source = plan.nodes[0]
         source.output_type = Some(HirType(kind: HirTypeKind.Bool, span: Span.default()))
@@ -59,24 +99,33 @@ describe "canonical typed loop origin":
         expect(validate_collection_plan(plan).is_err()).to_equal(true)
 
     it "retains a typed identity mapping without inventing a callback or map symbol":
+        # @req REQ-007
+        # @capture(statistics): node count, node kinds, missing operation symbol, call-argument count, recorded append symbol, and effect flags
+        step("Extract the canonical loop and read back its Source and Map nodes")
         val plan = extract_canonical_collection_loop(cl_block(13, 40, nil), 20, cl_registry()).unwrap()
-        expect(plan.nodes.len()).to_equal(2)
+        expect(plan.nodes.len()).to_equal(2)  # oracle: the loop collapses to a Source node plus one Map node
         expect(plan.nodes[1].kind).to_equal(CollectionPlanKind.Map)
         expect(plan.nodes[1].operation_symbol_id.?).to_equal(false)
-        expect(plan.nodes[1].call_arguments.len()).to_equal(0)
-        expect(plan.nodes[1].loop_origin.unwrap().append_symbol.id).to_equal(40)
+        expect(plan.nodes[1].call_arguments.len()).to_equal(0)  # oracle: the loop body supplies no callback, so no call argument may be invented
+        expect(plan.nodes[1].loop_origin.unwrap().append_symbol.id).to_equal(40)  # oracle: 40 is the symbol id that cl_registry registers for fixture.append
         expect(plan.nodes[1].loop_origin.unwrap().mapped_expr).to_equal(cl_var(13, false))
         expect(plan.nodes[1].facts.effects.unknown).to_equal(true)
         expect(plan.nodes[1].facts.callback_pure).to_equal(false)
         expect(validate_collection_plan(plan).is_ok()).to_equal(true)
 
     it "rejects accumulator reads captured bindings unknown append and labels":
+        # @req REQ-007
+        # @capture(statistics): extraction verdict for each of four unsupported append bodies
+        step("Extract loops whose append reads the accumulator, a captured binding, an unknown append symbol, or carries a label")
         expect(extract_canonical_collection_loop(cl_block(12, 40, nil), 20, cl_registry()).is_err()).to_equal(true)
         expect(extract_canonical_collection_loop(cl_block(99, 40, nil), 20, cl_registry()).is_err()).to_equal(true)
         expect(extract_canonical_collection_loop(cl_block(13, 99, nil), 20, cl_registry()).is_err()).to_equal(true)
         expect(extract_canonical_collection_loop(cl_block(13, 40, Some("label")), 20, cl_registry()).is_err()).to_equal(true)
 
     it "rejects extra statements and a different final accumulator":
+        # @req REQ-007
+        # @capture(statistics): extraction verdict for an extra statement and for a different final accumulator
+        step("Add an extra statement, then change the final accumulator, and extract each region")
         var block = cl_block(13, 40, nil)
         block.stmts.push(block.stmts[1])
         expect(extract_canonical_collection_loop(block, 20, cl_registry()).is_err()).to_equal(true)
@@ -85,6 +134,9 @@ describe "canonical typed loop origin":
         expect(extract_canonical_collection_loop(block, 20, cl_registry()).is_err()).to_equal(true)
 
     it "rejects duplicate origins and source origins":
+        # @req REQ-007
+        # @capture(statistics): validation verdict for a map node with an operation symbol and a source node with a loop origin
+        step("Set an operation symbol on the map node, then give the source node a loop origin, and validate each plan")
         var plan = extract_canonical_collection_loop(cl_block(13, 40, nil), 20, cl_registry()).unwrap()
         var node = plan.nodes[1]
         node.operation_symbol_id = Some(40)
@@ -97,6 +149,9 @@ describe "canonical typed loop origin":
         expect(validate_collection_plan(plan).is_err()).to_equal(true)
 
     it "rejects stale origin operands and append identity":
+        # @req REQ-007
+        # @capture(statistics): validation verdict for an altered append symbol and for an untyped mapped operand
+        step("Alter the origin append symbol, then remove the typing of the mapped operand, and validate each plan")
         var plan = extract_canonical_collection_loop(cl_block(13, 40, nil), 20, cl_registry()).unwrap()
         var node = plan.nodes[1]
         var origin = node.loop_origin.unwrap()
@@ -115,6 +170,9 @@ describe "canonical typed loop origin":
         expect(validate_collection_plan(plan).is_err()).to_equal(true)
 
     it "rejects a forged induction type that disagrees with the source element":
+        # @req REQ-007
+        # @capture(statistics): extraction verdict for a Bool array source driving an integer induction binding
+        step("Replace the loop source type with a Bool array while the induction binding stays an integer, then extract")
         var block = cl_block(13, 40, nil)
         var checked = false
         match block.stmts[1].kind:
@@ -134,6 +192,9 @@ describe "canonical typed loop origin":
         expect(checked).to_equal(true)
 
     it "rejects origin mappings that differ from the original append body":
+        # @req REQ-007
+        # @capture(statistics): validation verdict after the origin mapping is replaced by an integer literal
+        step("Replace the origin mapping with an integer literal and validate the plan")
         var plan = extract_canonical_collection_loop(cl_block(13, 40, nil), 20, cl_registry()).unwrap()
         var node = plan.nodes[1]
         var origin = node.loop_origin.unwrap()
@@ -144,6 +205,9 @@ describe "canonical typed loop origin":
         expect(validate_collection_plan(plan).is_err()).to_equal(true)
 
     it "accepts equivalent array types declared at different source spans":
+        # @req REQ-007
+        # @capture(statistics): extraction verdict for an equivalent array type declared at different source spans
+        step("Retype the result array with different source spans and extract the loop")
         var block = cl_block(13, 40, nil)
         var result = block.value
         val scalar = HirType(kind: HirTypeKind.Int(64, true), span: Span.at(8, 8, 3))
@@ -152,9 +216,12 @@ describe "canonical typed loop origin":
         expect(extract_canonical_collection_loop(block, 20, cl_registry()).is_ok()).to_equal(true)
 
     it "discovers one loop region at the block boundary":
+        # @req REQ-007
+        # @capture(statistics): plan count and blocker count from the shared collector
+        step("Collect collection plans from a block expression that holds the canonical loop")
         val block = cl_block(13, 40, nil)
         val expr = HirExpr(kind: HirExprKind.Block(block), has_type_: true,
             type_: cl_type(true), span: Span.default())
         val result = collect_collection_expr_plans_v1(expr, 20, cl_registry())
-        expect(result.plans.len()).to_equal(1)
-        expect(result.blockers.len()).to_equal(0)
+        expect(result.plans.len()).to_equal(1)  # oracle: one canonical loop region yields exactly one plan
+        expect(result.blockers.len()).to_equal(0)  # oracle: a fully admitted region leaves no blocker
