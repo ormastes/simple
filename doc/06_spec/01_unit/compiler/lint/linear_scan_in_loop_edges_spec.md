@@ -244,15 +244,20 @@ for header in ["fn g():", "me g():", "pub fn g():"]:
 
 #### ignores blank and comment lines inside a loop body
 
+- a scan after the blank line and the comment is still inside the loop, and the comment itself is not reported
+   - Expected: codes(src) equals `["PERF-SCAN-001@5"]`
+
+
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 3 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val src = "fn f(xs, ys):\n    for x in xs:\n\n        # ys.contains(x)\n        pass\n"
-expect(codes(src)).to_equal([])
+step("a scan after the blank line and the comment is still inside the loop, and the comment itself is not reported")
+val src = "fn f(xs, ys):\n    for x in xs:\n\n        # ys.contains(x)\n        ys.contains(x)\n"
+expect(codes(src)).to_equal(["PERF-SCAN-001@5"])
 ```
 
 </details>
@@ -530,15 +535,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `fe9cd196f8ffe427e923ef37e62a1b073e16d7005b2058632c16c42404caf758`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `e7ef7ff4b39bfa46d7be579db202b2272102ce889e16c49330e3a90eb3898034`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `fe9cd196f8ffe427e923ef37e62a1b073e16d7005b2058632c16c42404caf758`.
+Source SHA-256: `e7ef7ff4b39bfa46d7be579db202b2272102ce889e16c49330e3a90eb3898034`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `fe9cd196f8ffe427e923ef37e62a1b073e16d7005b2058632c16c42404caf758`  
+Source SHA-256: `e7ef7ff4b39bfa46d7be579db202b2272102ce889e16c49330e3a90eb3898034`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **78/100**; effective score: **78/100**; blockers: **0**.
 

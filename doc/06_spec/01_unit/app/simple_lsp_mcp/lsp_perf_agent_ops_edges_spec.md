@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 56 | 56 | 0 | 0 |
+| 57 | 57 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -127,6 +127,29 @@ expect(rows[1]).to_equal("R2|warning|Unavailable")
 expect(rows[2]).to_equal("R3|info|Unavailable")
 expect(rows[3]).to_equal("R4|hint|Unavailable")
 expect(rows[4]).to_equal("R5|error|Unavailable")
+```
+
+</details>
+
+#### keeps an escaped quote and a brace inside a string from ending the object
+
+- the message holds an escaped quote followed by a closing brace; the code after it must still be read
+   - Expected: rows.len() equals `1`
+   - Expected: rows[0] equals `R9|warning|Unavailable`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 5 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("the message holds an escaped quote followed by a closing brace; the code after it must still be read")
+val json = "\{\"diagnostics\":[\{\"message\":\"x\\\"\}y\\\\\",\"code\":\"R9\",\"severity\":\"warn\"\}]\}"
+val rows = lsp_perf_cli_batch_parity_rows_v1(json)
+expect(rows.len()).to_equal(1)
+expect(rows[0]).to_equal("R9|warning|Unavailable")
 ```
 
 </details>
@@ -887,7 +910,7 @@ expect(status_of(apply_fix("A-REASON", "", true))).to_equal("disabled_candidate"
 
 ### applying at the edges of a span
 
-#### ignores a span that is out of range or inverted and uses the expected text instead
+#### ignores a span that extends past the source and uses the expected text instead
 
 <details>
 <summary>Executable SSpec</summary>
@@ -1196,8 +1219,8 @@ expect(status_of(validate_fix(change))).to_equal("validated")
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 56 |
-| Active scenarios | 56 |
+| Total scenarios | 57 |
+| Active scenarios | 57 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -1216,15 +1239,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `293b2b70ae077158ac522c81506319fef57559c73e60b171ea257ccf08242650`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `0b54ac7425e59acd3b3d39fe59152c50ea101ecad2dbc3e76b777d7d337760bd`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `293b2b70ae077158ac522c81506319fef57559c73e60b171ea257ccf08242650`.
+Source SHA-256: `0b54ac7425e59acd3b3d39fe59152c50ea101ecad2dbc3e76b777d7d337760bd`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `293b2b70ae077158ac522c81506319fef57559c73e60b171ea257ccf08242650`  
+Source SHA-256: `0b54ac7425e59acd3b3d39fe59152c50ea101ecad2dbc3e76b777d7d337760bd`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **78/100**; effective score: **78/100**; blockers: **0**.
 
@@ -1242,7 +1265,7 @@ findings: 12 blockers: 0
 01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:1:1: advice SSDOC-MNT-007 [maintainability] (-10): research, plan, architecture, or design metadata links are incomplete
   why: Reviewers need selected lifecycle evidence, not inferred project state.
   improve: Link the selected lifecycle artifacts or configure a reasoned scope suppression.
-01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:1:1: advice SSDOC-ORA-003 [oracle] (-30): 3 unexplained numeric expected value(s)
+01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:1:1: advice SSDOC-ORA-003 [oracle] (-30): 4 unexplained numeric expected value(s)
   why: Reviewers need to know why a magic expected value is authoritative.
   improve: Name the authoritative expected value or add a '# oracle:' explanation.
 01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:140:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'refuses a body that is not an admitted batch and stores nothing' has no retained capture or evidence
@@ -1257,13 +1280,13 @@ findings: 12 blockers: 0
 01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:165:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'projects rule, normalized severity and applicability for each diagnostic' has no visible step flow
   why: Ordered visible actions make the manual operable.
   improve: Add ordered step("...") calls for meaningful actions.
-01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:180:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'returns no rows when the diagnostics field is missing or not an array' has no visible step flow
-  why: Ordered visible actions make the manual operable.
-  improve: Add ordered step("...") calls for meaningful actions.
-01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:308:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'refuses a stale revision and a changed semantic fingerprint without editing' has no retained capture or evidence
+01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:180:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'keeps an escaped quote and a brace inside a string from ending the object' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:317:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'applies a span edit, bumps the version and invalidates the old revision' has no retained capture or evidence
+01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:187:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'returns no rows when the diagnostics field is missing or not an array' has no visible step flow
+  why: Ordered visible actions make the manual operable.
+  improve: Add ordered step("...") calls for meaningful actions.
+01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.spl:315:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'refuses a stale revision and a changed semantic fingerprint without editing' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
 doc/06_spec/01_unit/app/simple_lsp_mcp/lsp_perf_agent_ops_edges_spec.md:1:1: advice SSDOC-MNT-005 [maintainability] (-10): generated manual lacks verification or troubleshooting guidance
