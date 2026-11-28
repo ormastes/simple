@@ -107,3 +107,7 @@ measurement over 737 scripts). If that matters, file a follow-up on the scan's
 Windows cost — the fixes themselves are in-tree and tracked.
 
 No code change this lane; status header corrected to reflect the RESOLVED body.
+
+
+## Addendum 2026-11-28 — lane p3-we
+Stale-closed (record already RESOLVED). Static check present: scripts/check/check-guard-selftests-isolated.shs exists; HEAD-snapshot protection is in pre-push-conflict-tree-guard.shs run_guard; check-unbacked-extern-ratchet.shs exists. UNVERIFIED this lane: the guard's --selftest did not finish on this Windows host within a 120s timeout (fork-heavy), so no fresh PASS line.
