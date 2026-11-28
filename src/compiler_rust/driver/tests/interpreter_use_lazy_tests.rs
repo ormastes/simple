@@ -1,0 +1,133 @@
+//! `use lazy` defers module loading on the seed interpreter lane.
+//!
+//! A lazily imported module is not opened, parsed or evaluated until a name it
+//! binds is first used; its top-level initializers then run at that first use.
+//! Bug: doc/08_tracking/bug/seed_use_lazy_loads_eagerly_2026-11-29.md
+
+use simple_driver::runner::Runner;
+use simple_runtime::value::{rt_capture_stdout_start, rt_capture_stdout_stop};
+use std::fs;
+use std::path::Path;
+
+/// Does not parse: any attempt to open+parse it fails the run.
+const BROKEN: &str = "fn broken(:\n    this is not ( valid simple\n";
+
+/// Top-level initializer with an observable side effect.
+const HEAVY: &str = "fn note_init() -> i64:\n    print(\"lazy-init\")\n    7\n\n\
+val HEAVY_INIT: i64 = note_init()\npub val HEAVY_CONST: i64 = 35\n\n\
+pub class Heavy:\n    v: i64\n\n\
+pub enum Shade:\n    Light\n    Dark\n\n\
+pub fn heavy_value() -> i64:\n    HEAVY_INIT + HEAVY_CONST\n";
+
+fn write(dir: &Path, name: &str, src: &str) -> std::path::PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, src).unwrap();
+    path
+}
+
+fn run_interpreted(entry: &Path) -> Result<i32, String> {
+    Runner::new().run_file_interpreted(entry)
+}
+
+#[test]
+fn unused_lazy_import_never_parses_its_module() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "lazy_broken.spl", BROKEN);
+    let entry = write(
+        dir.path(),
+        "entry.spl",
+        "use lazy lazy_broken.{broken}\n\nfn main() -> i64:\n    3\n",
+    );
+    assert_eq!(run_interpreted(&entry), Ok(3), "an unused lazy import must not open its module");
+
+    // Control: the same import WITHOUT `lazy` parses the module and fails.
+    let eager = write(
+        dir.path(),
+        "eager.spl",
+        "use lazy_broken.{broken}\n\nfn main() -> i64:\n    3\n",
+    );
+    assert!(run_interpreted(&eager).is_err(), "eager import of a broken module must fail");
+}
+
+#[test]
+fn unused_nested_lazy_import_never_parses_its_module() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "lazy_broken.spl", BROKEN);
+    write(
+        dir.path(),
+        "mid.spl",
+        "use lazy lazy_broken.{broken}\n\npub fn mid_ok() -> i64:\n    5\n",
+    );
+    let entry = write(dir.path(), "entry.spl", "use mid.{mid_ok}\n\nfn main() -> i64:\n    mid_ok()\n");
+    assert_eq!(run_interpreted(&entry), Ok(5));
+}
+
+#[test]
+fn first_use_of_broken_lazy_module_reports_its_error() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "lazy_broken.spl", BROKEN);
+    let entry = write(
+        dir.path(),
+        "entry.spl",
+        "use lazy lazy_broken.{broken}\n\nfn main() -> i64:\n    broken()\n",
+    );
+    assert!(run_interpreted(&entry).is_err(), "first use must surface the module's load failure");
+}
+
+#[test]
+fn lazy_module_initializes_at_first_use() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "lazy_heavy.spl", HEAVY);
+    let entry = write(
+        dir.path(),
+        "entry.spl",
+        "use lazy lazy_heavy.{heavy_value}\n\nfn main() -> i64:\n    print(\"before\")\n    \
+val v = heavy_value()\n    print(\"after\")\n    v\n",
+    );
+    rt_capture_stdout_start();
+    let result = run_interpreted(&entry);
+    let out = rt_capture_stdout_stop();
+    assert_eq!(result, Ok(42));
+    let lines: Vec<&str> = out.lines().filter(|l| ["before", "lazy-init", "after"].contains(l)).collect();
+    assert_eq!(lines, vec!["before", "lazy-init", "after"], "init runs once, at first use; got {out:?}");
+}
+
+#[test]
+fn lazy_import_binds_values_types_enums_namespaces_and_globs() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "lazy_heavy.spl", HEAVY);
+    let kinds = write(
+        dir.path(),
+        "kinds.spl",
+        "use lazy lazy_heavy.{HEAVY_CONST, Heavy, Shade}\n\nfn main() -> i64:\n    \
+val h = Heavy(v: 5)\n    var r = HEAVY_CONST + h.v\n    match Shade.Dark:\n        \
+Shade.Dark: r = r + 2\n        Shade.Light: r = r + 100\n    r\n",
+    );
+    assert_eq!(run_interpreted(&kinds), Ok(42));
+    let ns = write(
+        dir.path(),
+        "ns.spl",
+        "use lazy lazy_heavy\n\nfn main() -> i64:\n    lazy_heavy.heavy_value()\n",
+    );
+    assert_eq!(run_interpreted(&ns), Ok(42));
+    let glob = write(dir.path(), "glob.spl", "use lazy lazy_heavy.*\n\nfn main() -> i64:\n    heavy_value()\n");
+    assert_eq!(run_interpreted(&glob), Ok(42));
+}
+
+#[test]
+fn lazy_module_globals_keep_one_identity_after_load() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "lazy_counter.spl",
+        "pub var counter: i64 = 0\n\npub fn bump():\n    counter = counter + 1\n\n\
+pub fn get_counter() -> i64:\n    counter\n",
+    );
+    let entry = write(
+        dir.path(),
+        "entry.spl",
+        "use lazy lazy_counter.{counter, bump, get_counter}\n\nfn main() -> i64:\n    bump()\n    \
+bump()\n    get_counter() * 10 + counter\n",
+    );
+    assert_eq!(run_interpreted(&entry), Ok(22));
+}

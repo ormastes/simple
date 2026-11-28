@@ -1460,6 +1460,7 @@ pub fn clear_interpreter_state() {
     // (`state`, `bridge`, ...) leak into the next test that reuses the same
     // module names on the same thread (bug: reentrant test order-dependence).
     MODULE_GLOBALS.with(|cell| cell.borrow_mut().clear());
+    crate::interpreter::interpreter_module::clear_lazy_imports();
     MODULE_GLOBALS_BY_OWNER.with(|cell| *cell.borrow_mut() = Arc::new(HashMap::new()));
     MODULE_GLOBALS_INITIAL_BY_OWNER.with(|cell| cell.borrow_mut().clear());
     MODULE_ENV_BY_OWNER.with(|cell| cell.borrow_mut().clear());

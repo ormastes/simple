@@ -1609,6 +1609,12 @@ fn evaluate_identifier_user_call(
         return call_extern_function(&target, args, env, functions, classes, enums, impl_methods);
     }
 
+    // First use of a name bound by a pending `use lazy`: load that module now
+    // and dispatch again (interpreter_module/lazy_imports.rs).
+    if crate::interpreter::interpreter_module::force_lazy_import_for(name, functions, classes)? {
+        return evaluate_identifier_user_call(name, args, env, functions, classes, enums, impl_methods);
+    }
+
     // If we reach here with an identifier name, the function is not found
     // E1002 - Undefined Function
     let known_names: Vec<&str> = functions.keys().map(|s| s.as_str()).collect();

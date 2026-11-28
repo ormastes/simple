@@ -735,11 +735,13 @@ fn process_use_stmt(
         return Ok(());
     }
 
-    // Note: `use lazy` is parsed but loaded eagerly in the Rust bootstrap interpreter.
-    // Actual lazy/deferred loading is implemented in the Simple interpreter
-    // (src/compiler/10.frontend/core/interpreter/eval_stmts.spl).
+    // `use lazy`: register only; the module is loaded on first use of a name
+    // it binds (interpreter_module/lazy_imports.rs). Parity with the
+    // pure-Simple interpreter's register_deferred_module (eval_decls.spl).
     if use_stmt.is_lazy {
-        trace!("Loading lazy import eagerly (Rust bootstrap): {:?}", use_stmt.path);
+        trace!("Deferring lazy import: {:?}", use_stmt.path);
+        crate::interpreter::interpreter_module::register_lazy_import(use_stmt, module_path);
+        return Ok(());
     }
 
     // Recursively load imported modules

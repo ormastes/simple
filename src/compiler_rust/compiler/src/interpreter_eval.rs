@@ -1706,6 +1706,13 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
             // Module system nodes
             Node::UseStmt(use_stmt) => {
                 crate::units::scope::unit_scope_record_use(use_stmt);
+                // `use lazy`: register only; loaded on first use of a bound
+                // name (interpreter_module/lazy_imports.rs).
+                if use_stmt.is_lazy {
+                    let current_file = super::get_current_file();
+                    crate::interpreter::interpreter_module::register_lazy_import(use_stmt, current_file.as_deref());
+                    continue;
+                }
                 // Handle runtime module loading
                 // Determine the binding name (alias or imported item name)
                 let binding_name = match &use_stmt.target {

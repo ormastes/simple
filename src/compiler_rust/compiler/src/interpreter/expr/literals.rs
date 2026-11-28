@@ -456,6 +456,11 @@ pub(super) fn eval_literal_expr(
             if let Some(val) = global_val {
                 return Ok(Some(val));
             }
+            // First use of a name bound by a pending `use lazy`: load that
+            // module now and resolve again (interpreter_module/lazy_imports.rs).
+            if crate::interpreter::interpreter_module::force_lazy_import_for(name, functions, classes)? {
+                return eval_literal_expr(expr, env, functions, classes, enums, impl_methods);
+            }
             // Last-chance unit lookup: a bare lowercase identifier like
             // `kmph` may refer to a registered unit symbol used as a type
             // annotation. If the catalog entry exists and a matching

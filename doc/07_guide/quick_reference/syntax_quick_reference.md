@@ -14,6 +14,7 @@ A concise reference for the canonical public Simple syntax. Legacy or parser-com
 - [Ownership Capabilities (`iso`/`mut`)](#ownership-capabilities-isomut)
 - [Short Grammar](#short-grammar)
 - [Type & Function Aliases](#type--function-aliases)
+- [Lazy Imports (`use lazy`)](#lazy-imports-use-lazy)
 - [Strings](#strings)
 - [Numbers](#numbers)
 - [Collections](#collections)
@@ -245,6 +246,33 @@ fn new_func = old_func  # Non-deprecated alias
 ```
 
 **Note:** Aliases are resolved at compile-time to their targets. No runtime overhead.
+
+---
+
+## Lazy Imports (`use lazy`)
+
+```simple
+use lazy app.tools.heavy.{heavy_fn, HeavyType}
+use lazy app.tools.heavy            # namespace: heavy.f()
+use lazy app.tools.heavy.*          # glob
+```
+
+- Interpreted lanes (the seed with `SIMPLE_EXECUTION_MODE=interpret`, and the
+  pure-Simple interpreter): the module is **not opened, parsed or evaluated**
+  at import time. It loads on the first use of a name the import binds: a
+  call, a constructor, `Type.new()`, `Enum.Variant`, a constant read, or
+  `ns.f()`.
+- Its top-level initializers run once, at that first use. Before first use it
+  costs nothing (no parse, no RSS), and an unused lazy import of a broken
+  module never fails.
+- A load failure (missing file, parse error, unprovided name) is reported at
+  first use.
+- Once loaded it behaves like an eager `use` (same bindings, same globals).
+- Native, JIT and compile lanes need the whole closure up front and still load
+  `use lazy` eagerly.
+- Seed limits: the load is triggered by a failed name lookup, so a local or
+  eager definition with the same name wins. A lazy name first used only as an
+  assignment target or in a pattern does not trigger the load.
 
 ---
 
