@@ -29,7 +29,7 @@
 use compiler.semantics.lint.perf_loop_lines.{
     PerfLineFinding, perf_line_snapshot, perf_line_indent, perf_line_code,
     perf_line_is_fn_header, perf_ident_before, perf_call_args_at,
-    perf_assigned_name, perf_declared_name, perf_find
+    perf_assigned_name, perf_declared_name, perf_find, perf_chain_starts_at
 }
 
 pub fn duplicate_lookup_probe_names() -> [text]:
@@ -50,28 +50,21 @@ struct DuplicateLookupEntry:
 fn duplicate_lookup_calls(code: text, names: [text]) -> [(text, text)]:
     var out: [(text, text)] = []
     for name in names:
-        var from = 0
-        while from < code.byte_len():
-            val at = perf_find(code, name, from)
-            if at < 0:
-                break
+        var at = perf_find(code, name, 0)
+        while at >= 0:
             val receiver = perf_ident_before(code, at)
             val key = perf_call_args_at(code, at + name.byte_len() - 1)
             if receiver != "" and key != "":
                 out.push((receiver, key))
-            from = at + 1
+            at = perf_find(code, name, at + 1)
     out
 
-# True when the line READS `R[K]` (not `R[K] = ...`).
+# True when the line reads `R[K]` as a whole receiver chain. A write
+# `R[K] = v` never reaches here: `duplicate_lookup_mutates` drops the entry
+# for that line first.
 fn duplicate_lookup_index_read(code: text, receiver: text, key: text) -> bool:
-    val needle = receiver + "[" + key + "]"
-    val at = perf_find(code, needle, 0)
-    if at < 0:
-        return false
-    if at > 0 and (code.byte_at(at - 1) == 46):
-        return false
-    val after = code[at + needle.byte_len():code.byte_len()].trim()
-    not (after.starts_with("=") and not after.starts_with("=="))
+    val at = perf_find(code, receiver + "[" + key + "]", 0)
+    at >= 0 and perf_chain_starts_at(code, at)
 
 # True when the line may change what `receiver` holds.
 fn duplicate_lookup_mutates(code: text, receiver: text) -> bool:

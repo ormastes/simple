@@ -33,7 +33,7 @@
 use compiler.semantics.lint.perf_loop_lines.{
     PerfLineFinding, perf_line_snapshot, perf_line_indent, perf_line_code,
     perf_line_is_fn_header, perf_line_opens_loop, perf_ident_before,
-    perf_is_ident_byte, perf_find
+    perf_is_ident_byte, perf_find, perf_ident_end
 }
 
 # Name declared empty by `var NAME = []` / `var NAME: [T] = []`, else "".
@@ -41,10 +41,7 @@ pub fn missing_reserve_empty_decl(code: text) -> text:
     val t = code.trim()
     if not t.starts_with("var ") or not t.ends_with("= []"):
         return ""
-    var end = 4
-    while end < t.byte_len() and perf_is_ident_byte(t.byte_at(end)):
-        end = end + 1
-    t[4:end]
+    t[4:perf_ident_end(t, 4)]
 
 # True when a `for` header iterates a range or a named collection.
 pub fn missing_reserve_known_trip(code: text) -> bool:
@@ -67,20 +64,18 @@ pub fn missing_reserve_known_trip(code: text) -> bool:
         i = i + 1
     true
 
-# Name pushed by a `NAME.push(` statement line, else "".
+# Receiver of the first `.push(` on the line, or "" when there is none.
 fn missing_reserve_push_target(code: text) -> text:
-    val t = code.trim()
-    val at = perf_find(t, ".push(", 0)
-    if at <= 0:
+    val at = perf_find(code, ".push(", 0)
+    if at < 0:
         return ""
-    val target = perf_ident_before(t, at)
-    if target.byte_len() != at:
-        return ""
-    target
+    perf_ident_before(code, at)
 
+# break / continue / return as a statement. Labels do not exist, so only the
+# bare keyword and `return value` need matching.
 fn missing_reserve_is_exit(code: text) -> bool:
     val t = code.trim()
-    t == "break" or t == "continue" or t == "return" or t.starts_with("return ") or t.starts_with("break ") or t.starts_with("continue ")
+    t == "break" or t == "continue" or t == "return" or t.starts_with("return ")
 
 fn missing_reserve_finding(name: text, line_num: i64) -> PerfLineFinding:
     PerfLineFinding(
@@ -104,7 +99,9 @@ pub fn check_missing_reserve(source: text, file_path: text) -> [PerfLineFinding]
     # Unconditional pushes, tagged with the depth of the frame that owns them.
     var cand_name: [text] = []
     var cand_depth: [i64] = []
-    for cl in perf_line_snapshot(source).lines:
+    # A trailing function header closes every loop still open at end of file,
+    # so the end of the file is decided by the same path as any other dedent.
+    for cl in perf_line_snapshot(source + "\nfn missing_reserve_end_of_file():\n").lines:
         val code = perf_line_code(cl.raw)
         if code.trim() == "":
             continue
@@ -164,13 +161,4 @@ pub fn check_missing_reserve(source: text, file_path: text) -> [PerfLineFinding]
             val declared = missing_reserve_empty_decl(code)
             if declared != "":
                 empty_arrays.push(declared)
-    # End of file closes every open loop.
-    var depth = frame_indent.len() - 1
-    while depth >= 0:
-        var i = 0
-        while i < cand_name.len():
-            if cand_depth[i] == depth and frame_known[depth] and not frame_exit[depth] and empty_arrays.contains(cand_name[i]):
-                findings.push(missing_reserve_finding(cand_name[i], frame_line[depth]))
-            i = i + 1
-        depth = depth - 1
     findings
