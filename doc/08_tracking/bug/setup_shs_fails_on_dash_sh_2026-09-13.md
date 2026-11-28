@@ -71,3 +71,7 @@ change was needed:
 
 Status: FIXED in tree (verified by source inspection; the dash-host repro
 itself cannot run on this Windows/MSYS lane's `/bin/sh`, which is bash).
+
+
+## Addendum 2026-11-28 — lane p3-we
+Stale-closed. `dash -n` passes on setup.shs and the helper. setup.shs invokes the helper via explicit `bash`; the helper's host gate precedes `set -o pipefail`. With a fake `uname` printing Linux: `PATH=/tmp/fk:$PATH dash scripts/setup/materialize-symlinks-windows.shs x` -> 'Windows-only ... nothing to do on Linux', rc=0. Host: Windows with /usr/bin/dash available (no busybox).
