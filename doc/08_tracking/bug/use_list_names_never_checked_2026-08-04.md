@@ -267,3 +267,7 @@ startup warnings — which reads exactly like a clean corpus.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 reporting landed, narrowing deliberately deferred per in-file status. Owner: frontend diagnostics lane.
+
+## Addendum 2026-11-28 (lane p3-wb, work/p3-sweep1b-20261128)
+
+**Update.** Tip `module_loader.rs` now has `check_unprovided_use_names` with an opt-in hard error: `SIMPLE_STRICT_USE=1` makes an unprovided braced name fatal (verified rc=1 on seed `simple-local-20261127l.exe`). Default stays warn-only until the tree-wide census is empty. Registered-surface narrowing and pure-Simple loader parity remain OPEN.

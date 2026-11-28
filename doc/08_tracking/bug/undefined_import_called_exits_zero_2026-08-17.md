@@ -140,3 +140,8 @@ Concur with the most recent in-record triage; no fresh reproduction attempted
 and owner unchanged.
 The fail-open downgrade remains seed-Rust (`warn_unprovided_use_names`); the
 guard stays deliberately RED. Routed to the seed-policy lane.
+
+
+## Addendum 2026-11-28 (lane p3-wb, work/p3-sweep1b-20261128)
+
+**Update.** Off-path repro still exits 0 by default with a `[use-warning]`. With `SIMPLE_STRICT_USE=1` it now fails `semantic: ... does not provide it`, rc=1 (seed `simple-local-20261127l.exe`). Flipping the default is a policy change exposing up to ~380 files and needs a seed rebuild; the guard stays RED by design. OPEN.
