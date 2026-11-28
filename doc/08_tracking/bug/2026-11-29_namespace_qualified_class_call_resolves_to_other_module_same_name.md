@@ -3,7 +3,7 @@
 - **Date:** 2026-11-29
 - **Status:** OPEN (fix on branch work/compm-4-20261129; becomes verification-pending only once it lands)
 - **Severity:** Medium - wrong class silently chosen, surfaces as "class `X` has no field named `f`"
-- **Area:** seed interpreter, `src/compiler_rust/compiler/src/interpreter_call/mod.rs` (module-style call, `Expr::FieldAccess` callee)
+- **Area:** seed interpreter, `src/compiler_rust/compiler/src/interpreter_method/mod.rs` (module-style call, `Expr::FieldAccess` callee)
 
 ## Summary
 
