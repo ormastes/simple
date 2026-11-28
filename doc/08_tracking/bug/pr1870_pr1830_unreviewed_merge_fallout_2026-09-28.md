@@ -107,6 +107,12 @@ Each file name ends in `_spec.spl`.
 - `test/03_system/app/compiler/feature/profile_switchable_container_algorithms`
 - `test/05_perf/collections/profile_switchable_{hash_probe,linear_operation_count,ordered_operation_count}`
 
+Update 2026-11-28: `adaptive_text_map` and `adaptive_generic_profile` pass on
+the 28f seed and are promoted (tag and tracking line removed). Causes:
+`AdaptiveTextMap` used `.?` (empty text counts as absent; returns `text?`) for
+presence in `get`/`contains_key`/`remove`; the generic spec's `rt_dict_new`
+opaque-key fixture is natively ordered on the interpreter lane.
+
 These specs from the two PRs pass and are **not** tagged:
 - `engine2d_bridge`
 - `html_css_corpus_integrity`
