@@ -2,7 +2,7 @@
 # capacity
 #
 # WHAT IT FLAGS: an array declared empty in the function (`var out = []` or
-# `var out: [T] = []`) that a `for` loop with a known trip count grows with an
+# `var out: [T] = []`) that an outermost `for` loop with a known trip count grows with an
 # UNCONDITIONAL `out.push(...)` (a statement directly in the loop body, not
 # under an `if`), when the loop body contains no `break`, `continue` or
 # `return`. The final size is then known before the loop starts (the range
@@ -19,6 +19,11 @@
 #     size is unknown);
 #   * a loop with `break`, `continue` or `return` anywhere in its body,
 #     including one-line `if c: break` / `else: return out`;
+#   * an array that has already grown when the loop starts (an earlier
+#     push, extend, reassignment or loop): its final size is no longer one
+#     loop's trip count;
+#   * a push inside a nested loop: the outer loop repeats it, so the final
+#     size is a product of trip counts the rule does not track;
 #   * an array that did not start empty in this function (a parameter, a
 #     field, or one already allocated with a capacity).
 #
@@ -36,7 +41,7 @@
 use compiler.semantics.lint.perf_loop_lines.{
     PerfLineFinding, perf_line_snapshot, perf_line_indent, perf_line_code,
     perf_line_is_fn_header, perf_line_opens_loop, perf_ident_before,
-    perf_is_ident_byte, perf_find, perf_ident_end
+    perf_is_ident_byte, perf_find, perf_ident_end, perf_assigned_name
 }
 
 # Name declared empty by `var NAME = []` / `var NAME: [T] = []`, else "".
@@ -79,6 +84,22 @@ fn missing_reserve_push_target(code: text) -> text:
     if target.byte_len() != at:
         return ""
     target
+
+# Name this line grows or rebinds anywhere on it, else "".
+fn missing_reserve_grown_name(code: text) -> text:
+    for method in [".push(", ".extend(", ".append(", ".insert("]:
+        val at = perf_find(code, method, 0)
+        if at >= 0:
+            return perf_ident_before(code, at)
+    perf_assigned_name(code)
+
+# `names` without `name`.
+fn missing_reserve_without(names: [text], name: text) -> [text]:
+    var kept: [text] = []
+    for n in names:
+        if n != name:
+            kept.push(n)
+    kept
 
 # "return" when the line can return, "loop" when it can break or continue,
 # else "". One-line compound statements count (`if c: break`,
@@ -130,8 +151,10 @@ pub fn check_missing_reserve(source: text, file_path: text) -> [PerfLineFinding]
             var i = 0
             while i < cand_name.len():
                 if cand_depth[i] == depth:
-                    if frame_known[depth] and not frame_exit[depth] and empty_arrays.contains(cand_name[i]):
+                    if depth == 0 and frame_known[depth] and not frame_exit[depth] and empty_arrays.contains(cand_name[i]):
                         findings.push(missing_reserve_finding(cand_name[i], frame_line[depth]))
+                    # It has grown now, so a later loop no longer starts it from empty.
+                    empty_arrays = missing_reserve_without(empty_arrays, cand_name[i])
                 else:
                     kept_name.push(cand_name[i])
                     kept_depth.push(cand_depth[i])
@@ -147,6 +170,7 @@ pub fn check_missing_reserve(source: text, file_path: text) -> [PerfLineFinding]
             empty_arrays = []
             continue
         val depth = frame_indent.len()
+        var candidate = ""
         if depth > 0:
             if frame_body[depth - 1] < 0:
                 frame_body[depth - 1] = indent
@@ -160,10 +184,16 @@ pub fn check_missing_reserve(source: text, file_path: text) -> [PerfLineFinding]
             elif exit_kind == "loop":
                 frame_exit[depth - 1] = true
             if indent == frame_body[depth - 1]:
-                val pushed = missing_reserve_push_target(code)
-                if pushed != "" and not cand_name.contains(pushed):
-                    cand_name.push(pushed)
+                candidate = missing_reserve_push_target(code)
+                if candidate != "" and not cand_name.contains(candidate):
+                    cand_name.push(candidate)
                     cand_depth.push(depth - 1)
+        # Any other growth (a conditional or nested push, extend, append,
+        # reassignment) means the final size is no longer one loop's trip
+        # count, so the array stops being a candidate.
+        val grown = missing_reserve_grown_name(code)
+        if grown != "" and grown != candidate:
+            empty_arrays = missing_reserve_without(empty_arrays, grown)
         if perf_line_opens_loop(code):
             frame_indent.push(indent)
             frame_body.push(-1)

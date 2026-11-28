@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 7 | 7 | 0 | 0 |
+| 8 | 8 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -85,16 +85,16 @@ expect(found[0].hint.contains("ArrayBuilder.with_capacity")).to_equal(true)  # o
 </details>
 
 <details>
-<summary>Advanced: reports collection loops, nested loops and a loop still open at end of file</summary>
+<summary>Advanced: reports collection loops and a loop still open at end of file, not nested-loop growth</summary>
 
-#### reports collection loops, nested loops and a loop still open at end of file
+#### reports collection loops and a loop still open at end of file, not nested-loop growth
 
 **Manual warnings:**
 - invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
 
 
-- Feed a collection loop, an inner range loop, and a final loop that runs to end of file
-   - Expected: n equals `3)  # oracle: a, b and c each grow inside a known-trip loop`
+- Feed a collection loop holding an inner range loop, and a final loop that runs to end of file
+   - Expected: n equals `2)  # oracle: a and c grow once per outermost iteration; b grows in a nested ... (full value in folded executable source)`
 
 
 <details>
@@ -105,9 +105,9 @@ Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-010
-step("Feed a collection loop, an inner range loop, and a final loop that runs to end of file")
+step("Feed a collection loop holding an inner range loop, and a final loop that runs to end of file")
 val n = found_in(["fn f(self, xs: [i64]):", "    var a = []", "    var b = []", "    var c = []", "    for x in self.items:", "        a.push(x)", "        a.push(x + 1)", "        for j in 0..=3:", "            b.push(j)", "    for x in xs:", "        c.push(x)", "        for y in xs:", "            print y"])
-expect(n).to_equal(3)  # oracle: a, b and c each grow inside a known-trip loop
+expect(n).to_equal(2)  # oracle: a and c grow once per outermost iteration; b grows in a nested loop whose total the rule does not track
 ```
 
 </details>
@@ -252,6 +252,37 @@ expect(found_in(["fn f(xs: [i64]):", "    var a = []", "    for x in xs:", "    
 
 </details>
 
+<details>
+<summary>Advanced: reports only a loop that starts its array from empty</summary>
+
+#### reports only a loop that starts its array from empty
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Feed an array pushed before its loop, one fed by two loops in a row, and one extended first
+   - Expected: n equals `1)  # oracle: only v's first loop starts from empty; w, u and v's second loop... (full value in folded executable source)`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 4 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-010
+step("Feed an array pushed before its loop, one fed by two loops in a row, and one extended first")
+val n = found_in(["fn f(xs: [i64], ys: [i64]):", "    var w = []", "    w.push(0)", "    for x in xs:", "        w.push(x)", "    var v = []", "    for x in xs:", "        v.push(x)", "    for y in ys:", "        v.push(y)", "    var u = []", "    u.extend(ys)", "    for x in xs:", "        u.push(x)"])
+expect(n).to_equal(1)  # oracle: only v's first loop starts from empty; w, u and v's second loop do not
+```
+
+</details>
+
+
+</details>
+
 #### stays silent on arrays that did not start empty in this function
 
 **Manual warnings:**
@@ -281,8 +312,8 @@ expect(n).to_equal(0)  # oracle: no pushed array was declared empty at this func
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 7 |
-| Active scenarios | 7 |
+| Total scenarios | 8 |
+| Active scenarios | 8 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -301,15 +332,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `3d897c66c1c1b5b3ea6c9d20c9a8f9be4a9fcd32b530031934f45681d2c18351`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `ade84edd5059ad435c17eac05230b8f747a1cbb1281e97e088597ad6178b56e5`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `3d897c66c1c1b5b3ea6c9d20c9a8f9be4a9fcd32b530031934f45681d2c18351`.
+Source SHA-256: `ade84edd5059ad435c17eac05230b8f747a1cbb1281e97e088597ad6178b56e5`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `3d897c66c1c1b5b3ea6c9d20c9a8f9be4a9fcd32b530031934f45681d2c18351`  
+Source SHA-256: `ade84edd5059ad435c17eac05230b8f747a1cbb1281e97e088597ad6178b56e5`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **95/100**; effective score: **95/100**; blockers: **0**.
 
