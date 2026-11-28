@@ -221,3 +221,8 @@ pure-frontend change and the negative coverage this record already demands
 ## Addendum 2026-11-13 — lane p3-comp1 (worktree p3comp1-wt, branch work/p3-compiler-p1-20261113)
 
 Concurs with lane compiler6: OPEN/BLOCKED. Same-indent +/- continuation still fails on this lane binary (by seed design, binary.rs indent_required, citing this record cross_query.spl:137 hazard); the record itself demands a disambiguation rule, which is a grammar-owner decision, plus a seed rebuild. No in-lane change.
+
+
+## Addendum 2026-11-28 (lane p3-wb, work/p3-sweep1b-20261128)
+
+**Still OPEN, BLOCKED on a grammar-owner decision.** Repro still fails (`found Plus`). The seed rejects same-indent +/-/* deliberately because of the `-1` implicit-return hazard (cross_query.spl:137). No semantics invented here.
