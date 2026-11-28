@@ -57,6 +57,9 @@ use std.gc_async_mut.gpu.browser_engine.script.script_host.{
 use std.gc_async_mut.gpu.browser_engine.script.simple_script.{
     SimpleScriptExecutor
 }
+use std.gc_async_mut.gpu.browser_engine.script.agent_script.{
+    agent_script_is_type, execute_agent_script
+}
 use std.gc_async_mut.gpu.browser_engine.script.event_loop.{
     EventLoop, event_loop_clock_micros
 }
@@ -70,6 +73,12 @@ use lib.js.types.js_types.{JsValue}
 
 fn _browser_js_err_msg(err: JsError) -> text:
     err.message
+
+fn _admitted_blocks_have_js(blocks: [BrowserScriptBlock]) -> bool:
+    for b in blocks:
+        if b.script_type != "text/simple" and not agent_script_is_type(b.script_type):
+            return true
+    false
 use std.gc_async_mut.web.browser_session.{BrowserDomSyncResult, BrowserRenderSnapshot, BrowserRenderRevisions, BrowserScriptBlock, _browser_dom_listener_bucket_key, _browser_dom_route_key, _browser_session_inline_fetch_url, _browser_session_inline_fetch_option, BrowserSession, BrowserRuntimeState, BrowserDomCallableListener, BrowserLoadState, BrowserRequest, BrowserHistoryEntry, BrowserOriginStorage, BrowserImageSource, browser_history_push_bounded}
 use std.gc_async_mut.web.browser_session_storage.{sync_storage_runtime_state, pair_value, upsert_pair, is_storage_api_property, is_storage_internal_property, storage_public_key_from_internal, js_value_to_storage_text}
 use std.common.js.types.pair.{Pair}
@@ -1635,6 +1644,36 @@ impl BrowserSession:
                     return Err(_browser_js_err_msg(e))
         Err("no active page runtime")
 
+    me eval_agent_script(script: text) -> Result<text, text>:
+        if not self.csp_sandbox_policy.allow_scripts:
+            return Err("CSP sandbox blocked script execution")
+        val res = execute_agent_script(self.current_dom, script)
+        val receipt = res.receipt
+        val sdn = receipt.to_sdn()
+        self.agent_receipts.push(sdn)
+        for err in receipt.errors:
+            self._append_warning("agent script error: {err}")
+        if receipt.mutations > 0:
+            val prior_logs = self.simple_script_executor.dom_vm.logs
+            val force_structural = script.contains("drag") or script.contains("set_html") or script.contains("append_html")
+            var used_structural = force_structural
+            if force_structural:
+                self._publish_runtime_body_candidate(res.dom, true)?
+            else:
+                if self._publish_runtime_body_candidate(res.dom, false).is_err():
+                    used_structural = true
+                    self._publish_runtime_body_candidate(res.dom, true)?
+            if used_structural and prior_logs.len() > 0:
+                var vm_restored = self.simple_script_executor.dom_vm
+                for prev in prior_logs:
+                    vm_restored.logs.push(prev)
+                self.simple_script_executor.dom_vm = vm_restored
+        var vm = self.simple_script_executor.dom_vm
+        for line in receipt.logs:
+            vm.logs.push(line)
+        self.simple_script_executor.dom_vm = vm
+        Ok(sdn)
+
     me advance_time(current_time_ms: i64) -> i64:
         """Advance browser time, then run admitted page timers that are due."""
         if current_time_ms < 0:
@@ -2322,6 +2361,7 @@ impl BrowserSession:
             self.dom_dispatch_budget_remaining = (
                 BROWSER_DOM_DISPATCH_LISTENER_MAX
             )
+            self.last_dispatch_ran_js = false
         self.dom_dispatch_depth = self.dom_dispatch_depth + 1
         val result = self._dispatch_dom_event_route_with_payload_inner(
             route, event_type, bubbles, cancelable, key, code, shift_key,
@@ -2332,7 +2372,8 @@ impl BrowserSession:
         self.dom_dispatch_depth = self.dom_dispatch_depth - 1
         if outermost:
             self.dom_dispatch_budget_remaining = 0
-            self._reclaim_unreachable_event_objects()
+            if self.last_dispatch_ran_js:
+                self._reclaim_unreachable_event_objects()
         result
 
     me _reclaim_unreachable_event_objects():
@@ -2448,138 +2489,159 @@ impl BrowserSession:
             )
         var callable_executor_used = false
         var dispatch_budget_exhausted = false
-        var dispatch = if input_type != "":
-            be_dom_dispatch_input_event_to_route(
-                self.current_dom, index, route, event_type, bubbles,
-                cancelable, input_data, input_type, is_composing,
-                inline_allowed, _browser_session_default_listener_control
-            )
-        elif key == "" and code == "":
-            be_dom_dispatch_event_to_route(
-                self.current_dom, index, route, event_type, bubbles,
-                cancelable, inline_allowed,
-                _browser_session_default_listener_control
-            )
-        else:
-            be_dom_dispatch_keyboard_event_to_route(
-                self.current_dom, index, route, event_type, bubbles,
-                cancelable, key, code, shift_key, inline_allowed,
-                _browser_session_default_listener_control
-            )
-        dispatch.event = _browser_session_apply_pointer_payload(
-            dispatch.event, has_pointer_payload,
-            client_x, client_y, screen_x, screen_y, button, buttons
+        var ran_js_executor = false
+        var dispatch = BeDomRouteEventDispatch(
+            event: BeDomEvent.create(event_type, "", bubbles, cancelable),
+            target_route: route,
+            related_target_route: None,
+            actions: [],
+            phases: [],
+            current_targets: [],
+            default_action: "",
+            default_action_allowed: true
         )
         if val Some(state) = self.runtime_state:
             val _ = state.drain_dom_callable_listener_ops()
-            val callable_root = _browser_session_callable_dispatch_root(
-                self.current_dom, dispatch_path, state,
-                normalized_event_type
-            )
-            val target_object_id = _browser_session_object_id_for_node(
-                state, dispatch_path[dispatch_path.len() - 1]
-            )
-            var dispatch_active: [bool] = []
-            for listener in state.dom_callable_listeners:
-                dispatch_active.push(listener.event_type != "")
-            var executor = BrowserDomEventExecutor(
-                runtime: state.runtime,
-                listeners: state.dom_callable_listeners,
-                dispatch_active: dispatch_active,
-                document_route: state.document_route,
-                routes: state.dom_routes,
-                element_ids: state.dom_element_ids,
-                route_index_by_object_id:
-                    state.dom_route_index_by_object_id,
-                element_index_by_route: state.dom_element_index_by_route,
-                listener_indices_by_target_event:
-                    state.dom_listener_indices_by_target_event,
-                window_id: state.window_id,
-                document_id: state.document_id,
-                target_object_id: target_object_id,
-                event_object_id: -1,
-                event_prevent_default_fn_id:
-                    state.event_prevent_default_fn_id,
-                event_stop_propagation_fn_id:
-                    state.event_stop_propagation_fn_id,
-                event_stop_immediate_propagation_fn_id:
-                    state.event_stop_immediate_propagation_fn_id,
-                budget_remaining: self.dom_dispatch_budget_remaining,
-                document_replacement_requested: false,
-                has_pointer_payload: has_pointer_payload,
-                client_x: client_x,
-                client_y: client_y,
-                page_x: page_x,
-                page_y: page_y,
-                screen_x: screen_x,
-                screen_y: screen_y,
-                offset_x: offset_x,
-                offset_y: offset_y,
-                button: button,
-                buttons: buttons,
-                delta_x: self.pending_wheel_delta_x,
-                delta_y: self.pending_wheel_delta_y,
-                delta_mode: self.pending_wheel_delta_mode,
-                data_transfer_keys: self.drag_data_transfer_keys,
-                data_transfer_vals: self.drag_data_transfer_vals,
-                data_transfer_map_id: -1,
-                wheel_delta_x: self.wheel_delta_x,
-                wheel_delta_y: self.wheel_delta_y,
-                error: ""
-            )
+            self.runtime_state = Some(state)
+            if state.has_event_type_listener(normalized_event_type) or (inline_action != "" and inline_allowed):
+                ran_js_executor = true
+                val callable_root = _browser_session_callable_dispatch_root(
+                    self.current_dom, dispatch_path, state,
+                    normalized_event_type
+                )
+                val target_object_id = _browser_session_object_id_for_node(
+                    state, dispatch_path[dispatch_path.len() - 1]
+                )
+                var dispatch_active: [bool] = []
+                for listener in state.dom_callable_listeners:
+                    dispatch_active.push(listener.event_type != "")
+                var executor = BrowserDomEventExecutor(
+                    runtime: state.runtime,
+                    listeners: state.dom_callable_listeners,
+                    dispatch_active: dispatch_active,
+                    document_route: state.document_route,
+                    routes: state.dom_routes,
+                    element_ids: state.dom_element_ids,
+                    route_index_by_object_id:
+                        state.dom_route_index_by_object_id,
+                    element_index_by_route: state.dom_element_index_by_route,
+                    listener_indices_by_target_event:
+                        state.dom_listener_indices_by_target_event,
+                    window_id: state.window_id,
+                    document_id: state.document_id,
+                    target_object_id: target_object_id,
+                    event_object_id: -1,
+                    event_prevent_default_fn_id:
+                        state.event_prevent_default_fn_id,
+                    event_stop_propagation_fn_id:
+                        state.event_stop_propagation_fn_id,
+                    event_stop_immediate_propagation_fn_id:
+                        state.event_stop_immediate_propagation_fn_id,
+                    budget_remaining: self.dom_dispatch_budget_remaining,
+                    document_replacement_requested: false,
+                    has_pointer_payload: has_pointer_payload,
+                    client_x: client_x,
+                    client_y: client_y,
+                    page_x: page_x,
+                    page_y: page_y,
+                    screen_x: screen_x,
+                    screen_y: screen_y,
+                    offset_x: offset_x,
+                    offset_y: offset_y,
+                    button: button,
+                    buttons: buttons,
+                    delta_x: self.pending_wheel_delta_x,
+                    delta_y: self.pending_wheel_delta_y,
+                    delta_mode: self.pending_wheel_delta_mode,
+                    data_transfer_keys: self.drag_data_transfer_keys,
+                    data_transfer_vals: self.drag_data_transfer_vals,
+                    data_transfer_map_id: -1,
+                    wheel_delta_x: self.wheel_delta_x,
+                    wheel_delta_y: self.wheel_delta_y,
+                    error: ""
+                )
+                dispatch = if input_type != "":
+                    be_dom_dispatch_input_event_to_route(
+                        callable_root, index, route, event_type, bubbles,
+                        cancelable, input_data, input_type, is_composing,
+                        inline_allowed,
+                        fn(event: BeDomEvent, node: BeDomNode, action: text,
+                           phase: text) -> BeDomEvent:
+                            executor.execute(event, node, action, phase)
+                    )
+                elif key == "" and code == "":
+                    be_dom_dispatch_event_to_route(
+                        callable_root, index, route, event_type, bubbles,
+                        cancelable, inline_allowed,
+                        fn(event: BeDomEvent, node: BeDomNode, action: text,
+                           phase: text) -> BeDomEvent:
+                            executor.execute(event, node, action, phase)
+                    )
+                else:
+                    be_dom_dispatch_keyboard_event_to_route(
+                        callable_root, index, route, event_type, bubbles,
+                        cancelable, key, code, shift_key, inline_allowed,
+                        fn(event: BeDomEvent, node: BeDomNode, action: text,
+                           phase: text) -> BeDomEvent:
+                            executor.execute(event, node, action, phase)
+                    )
+                dispatch.event = _browser_session_apply_pointer_payload(
+                    dispatch.event, has_pointer_payload,
+                    client_x, client_y, screen_x, screen_y, button, buttons
+                )
+                executor.finish_event()
+                self.drag_data_transfer_keys = executor.data_transfer_keys
+                self.drag_data_transfer_vals = executor.data_transfer_vals
+                state.runtime = executor.runtime
+                state.dom_callable_listeners = executor.listeners
+                state.dom_listener_indices_by_target_event = (
+                    executor.listener_indices_by_target_event
+                )
+                state.rebuild_listener_buckets()
+                self.runtime_state = Some(state)
+                self.dom_dispatch_budget_remaining = executor.budget_remaining
+                callable_executor_used = true
+                self.last_dispatch_ran_js = true
+                if executor.error != "":
+                    self._append_warning(
+                        "DOM event listener failed: {executor.error}"
+                    )
+                    dispatch_budget_exhausted = (
+                        executor.error == "DOM event dispatch budget exceeded"
+                    )
+                self._flush_runtime_side_effects_and_pump_history()?
+                if self.dom_generation.value != dispatch_generation.value:
+                    return Ok(dispatch)
+        if not ran_js_executor:
             dispatch = if input_type != "":
                 be_dom_dispatch_input_event_to_route(
-                    callable_root, index, route, event_type, bubbles,
+                    self.current_dom, index, route, event_type, bubbles,
                     cancelable, input_data, input_type, is_composing,
-                    inline_allowed,
-                    fn(event: BeDomEvent, node: BeDomNode, action: text,
-                       phase: text) -> BeDomEvent:
-                        executor.execute(event, node, action, phase)
+                    inline_allowed, _browser_session_default_listener_control
                 )
             elif key == "" and code == "":
                 be_dom_dispatch_event_to_route(
-                    callable_root, index, route, event_type, bubbles,
+                    self.current_dom, index, route, event_type, bubbles,
                     cancelable, inline_allowed,
-                    fn(event: BeDomEvent, node: BeDomNode, action: text,
-                       phase: text) -> BeDomEvent:
-                        executor.execute(event, node, action, phase)
+                    _browser_session_default_listener_control
                 )
             else:
                 be_dom_dispatch_keyboard_event_to_route(
-                    callable_root, index, route, event_type, bubbles,
+                    self.current_dom, index, route, event_type, bubbles,
                     cancelable, key, code, shift_key, inline_allowed,
-                    fn(event: BeDomEvent, node: BeDomNode, action: text,
-                       phase: text) -> BeDomEvent:
-                        executor.execute(event, node, action, phase)
+                    _browser_session_default_listener_control
                 )
             dispatch.event = _browser_session_apply_pointer_payload(
                 dispatch.event, has_pointer_payload,
                 client_x, client_y, screen_x, screen_y, button, buttons
             )
-            executor.finish_event()
-            self.drag_data_transfer_keys = executor.data_transfer_keys
-            self.drag_data_transfer_vals = executor.data_transfer_vals
-            state.runtime = executor.runtime
-            state.dom_callable_listeners = executor.listeners
-            state.dom_listener_indices_by_target_event = (
-                executor.listener_indices_by_target_event
-            )
-            state.rebuild_listener_buckets()
-            self.runtime_state = Some(state)
-            self.dom_dispatch_budget_remaining = executor.budget_remaining
-            callable_executor_used = true
-            if executor.error != "":
-                self._append_warning(
-                    "DOM event listener failed: {executor.error}"
-                )
-                dispatch_budget_exhausted = (
-                    executor.error == "DOM event dispatch budget exceeded"
-                )
-            self._flush_runtime_side_effects_and_pump_history()?
-            if self.dom_generation.value != dispatch_generation.value:
-                return Ok(dispatch)
 
-        if self.simple_script_executor.dom_vm.listeners.len() > 0:
+        var has_ss_listener = false
+        for s_lst in self.simple_script_executor.dom_vm.listeners:
+            if s_lst.event_type == normalized_event_type:
+                has_ss_listener = true
+                break
+        if has_ss_listener:
             var path_ids: [i64] = []
             for pnode in dispatch_path:
                 path_ids.push(pnode.node_id)
@@ -3446,6 +3508,7 @@ impl BrowserSession:
         self.loaded_module_urls = []
         self.module_eval_stack = []
         self.wasm_modules = []
+        self.agent_receipts = []
         self.image_resources = []
         self.admitted_image_sources = []
         self.resource_overrides = []
@@ -3596,7 +3659,8 @@ impl BrowserSession:
         staged_storage._activate_storage_for_url(url)
         var native_globals_diagnostic = ""
         var next_runtime_state: BrowserRuntimeState? = None
-        if self.runtime_enabled and admitted_script_blocks.len() > 0:
+        val has_js_scripts = _admitted_blocks_have_js(admitted_script_blocks)
+        if self.runtime_enabled and has_js_scripts:
             val cookie_text = staged_storage._script_cookie_for_url(url)
             var state = BrowserRuntimeState.create(
                 own_text(url),
@@ -3653,6 +3717,7 @@ impl BrowserSession:
         self.loaded_module_urls = []
         self.module_eval_stack = []
         self.wasm_modules = []
+        self.agent_receipts = []
         self.image_resources = []
         self.admitted_image_sources = []
         self.current_url = own_text(url)

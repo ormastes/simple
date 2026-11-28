@@ -3,6 +3,7 @@
 
 use std.js.types.js_types.JsValue
 use std.js.types.js_types.JsObject
+use std.js.types.ast_types.{JsStatement}
 use std.js.engine.js_error.{JsError, js_script_error, JsLogger, LogLevel, JsBrowserResult}
 use std.js.engine.parser.{js_parse_program_subset, js_source_delimiters_balanced}
 use std.nogc_sync_mut.js.engine.interpreter.{
@@ -157,13 +158,40 @@ class JsRuntime:
         if self.interpreter.node_compat_enabled or not node_source:
             if val Some(value) = self._eval_browser_host_fast_path(source):
                 return Ok(value)
-        # Fail fast on structurally broken input: the subset parser can
-        # recurse unboundedly on unbalanced delimiters (demonstrated hang on
-        # "syntax error ((").
-        if not js_source_delimiters_balanced(source):
-            return Err(js_script_error("SyntaxError: unbalanced delimiters"))
-        val program = js_parse_program_subset(source)
         var interpreter = self.interpreter
+        var cached_hit = false
+        var program: [JsStatement] = []
+        var ci = interpreter.ast_cache_sources.len() - 1
+        while ci >= 0:
+            if interpreter.ast_cache_sources[ci] == source:
+                program = interpreter.ast_cache_programs[ci]
+                cached_hit = true
+                break
+            ci = ci - 1
+        if not cached_hit:
+            # Fail fast on structurally broken input: the subset parser can
+            # recurse unboundedly on unbalanced delimiters (demonstrated hang on
+            # "syntax error ((").
+            if not js_source_delimiters_balanced(source):
+                self.interpreter = interpreter
+                return Err(js_script_error("SyntaxError: unbalanced delimiters"))
+            program = js_parse_program_subset(source)
+            var srcs = interpreter.ast_cache_sources
+            var progs = interpreter.ast_cache_programs
+            if srcs.len() >= 64:
+                var new_srcs: [text] = []
+                var new_progs: [[JsStatement]] = []
+                var k = 1
+                while k < srcs.len():
+                    new_srcs.push(srcs[k])
+                    new_progs.push(progs[k])
+                    k = k + 1
+                srcs = new_srcs
+                progs = new_progs
+            srcs.push(source)
+            progs.push(program)
+            interpreter.ast_cache_sources = srcs
+            interpreter.ast_cache_programs = progs
         val result = interpreter.execute(program)
         self.interpreter = interpreter
         result

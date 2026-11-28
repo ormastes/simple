@@ -39,6 +39,9 @@ use std.gc_async_mut.gpu.browser_engine.script.event_loop.{
 use std.gc_async_mut.gpu.browser_engine.script.simple_script_vm.{
     simple_script_is_dom_statement, simple_script_source_uses_dom
 }
+use std.gc_async_mut.gpu.browser_engine.script.agent_script.{
+    agent_script_is_type, execute_agent_script
+}
 use std.gc_async_mut.gpu.browser_engine.net.entity.request_types.{
     BROWSER_MAX_DOCUMENT_SUBRESOURCES, BROWSER_MAX_RESOURCE_BYTES,
     browser_resource_size_allowed
@@ -649,6 +652,32 @@ impl BrowserSession:
             else:
                 self._set_simple_script_body_html(simple3d.to_scene3d_json())
 
+    me _execute_agent_script(script_source: text, load: BrowserLoadState?):
+        val res = execute_agent_script(self.current_dom, script_source)
+        val receipt = res.receipt
+        self.agent_receipts.push(receipt.to_sdn())
+        for err in receipt.errors:
+            self._simple_script_warning(load, "agent script error: {err}")
+        if receipt.mutations > 0:
+            val prior_logs = self.simple_script_executor.dom_vm.logs
+            val force_structural = script_source.contains("drag") or script_source.contains("set_html") or script_source.contains("append_html")
+            var used_structural = force_structural
+            if force_structural:
+                val _ = self._publish_runtime_body_candidate(res.dom, true)
+            else:
+                if self._publish_runtime_body_candidate(res.dom, false).is_err():
+                    used_structural = true
+                    val _ = self._publish_runtime_body_candidate(res.dom, true)
+            if used_structural and prior_logs.len() > 0:
+                var vm_restored = self.simple_script_executor.dom_vm
+                for prev in prior_logs:
+                    vm_restored.logs.push(prev)
+                self.simple_script_executor.dom_vm = vm_restored
+        var vm = self.simple_script_executor.dom_vm
+        for line in receipt.logs:
+            vm.logs.push(line)
+        self.simple_script_executor.dom_vm = vm
+
     me _commit_script_response(response: BrowserResponse) -> Result<bool, text>:
         if val Some(load) = self.active_load:
             if response.error != "":
@@ -661,13 +690,21 @@ impl BrowserSession:
                     current_idx < load.script_blocks.len() and
                     load.script_blocks[current_idx].script_type == "text/simple"
                 )
-                if (not simple_script and
+                val agent_script = (
+                    current_idx >= 0 and
+                    current_idx < load.script_blocks.len() and
+                    agent_script_is_type(load.script_blocks[current_idx].script_type)
+                )
+                if (not simple_script and not agent_script and
                     browser_header_has_nosniff(response.headers) and
                     not browser_header_is_javascript(response.headers)):
                     load.append_warning(
                         "external script error: blocked response MIME type"
                     )
                     self.active_load = Some(load)
+                elif agent_script:
+                    self._apply_response_headers(response.headers, response.url)
+                    self._execute_agent_script(response.body, Some(load))
                 elif simple_script:
                     self._apply_response_headers(response.headers, response.url)
                     self._execute_simple_script(response.body, Some(load))
@@ -1093,6 +1130,8 @@ impl BrowserSession:
                                 load.append_warning("inline module error: {e}")
                     else if _script_type_is_wasm(block.script_type):
                         self._record_wasm_module(load.document_url, block.content, load)
+                    else if agent_script_is_type(block.script_type):
+                        self._execute_agent_script(block.content, Some(load))
                     else if block.script_type == "text/simple":
                         self._execute_simple_script(block.content, Some(load))
                     else if self.runtime_state.is_some():
@@ -1140,6 +1179,8 @@ impl BrowserSession:
                     if val Some(override_body) = pair_value(self.resource_overrides, resolved):
                         if _script_type_is_wasm(block.script_type):
                             self._record_wasm_module(resolved, override_body, load)
+                        else if agent_script_is_type(block.script_type):
+                            self._execute_agent_script(override_body, Some(load))
                         else if block.script_type == "text/simple":
                             self._execute_simple_script(override_body, Some(load))
                         else if self.runtime_state.is_some():
