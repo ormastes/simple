@@ -35,7 +35,7 @@ describe "HIR codec generation: bare locals for non-optional struct and enum fie
         expect(func).to_contain("    val f_func_attr: FunctionAttr = hc_dec_or_placeholder_function_attr(r)\n")
         expect(func.contains("var f_func_attr: FunctionAttr?")).to_be(false)
 
-    it "sibling: HirFunction export_attr, driver_manifest_attr, vhdl_metadata, body and visibility are bare":
+    it "sibling: HirFunction body and visibility are bare":
         val func = body_of(emit_codec_file(CodecUniverse.load(cwd())), "hc_dec_hir_function")
         expect(func).to_contain("    val f_body: HirBlock = hc_dec_or_placeholder_hir_block(r)\n")
         expect(func).to_contain("    var f_visibility: Visibility = Visibility.Public\n")
@@ -129,18 +129,27 @@ describe "HIR codec generation: presence-flagged fields keep absence":
     # Option transport word into the non-optional HirFunction slot. The encoder
     # now writes the presence word from the FLAG, so the decoder uses a bare
     # placeholder and an absent placeholder still re-encodes as absent.
-    it "REPRO: HirFunction export_attr, driver_manifest_attr and vhdl_metadata decode into bare locals":
-        val func = body_of(emit_codec_file(CodecUniverse.load(cwd())), "hc_dec_hir_function")
-        expect(func.contains("var f_export_attr: ExportAttr?")).to_be(false)
-        expect(func.contains("var f_driver_manifest_attr: DriverManifestAttr?")).to_be(false)
-        expect(func.contains("var f_vhdl_metadata: VhdlHardwareMetadata?")).to_be(false)
-        expect(func).to_contain("    val f_export_attr: ExportAttr = hc_dec_or_placeholder_export_attr(r)\n")
+    it "REPRO: HirFunction keeps export, driver and vhdl attrs only inside its cold record; HirClass export_attr decodes bare":
+        val generated = emit_codec_file(CodecUniverse.load(cwd()))
+        val func = body_of(generated, "hc_dec_hir_function")
+        expect(func.contains("f_export_attr")).to_be(false)
+        expect(func.contains("f_driver_manifest_attr")).to_be(false)
+        expect(func.contains("f_vhdl_metadata")).to_be(false)
+        expect(func).to_contain("    var f_cold: FunctionColdAttrsV1? = None\n")
+        val cold = body_of(generated, "hc_dec_function_cold_attrs_v1")
+        expect(cold).to_contain("    var f_export_attr: ExportAttr? = None\n")
+        expect(cold).to_contain("    var f_driver_manifest_attr: DriverManifestAttr? = None\n")
+        expect(cold).to_contain("    var f_vhdl_metadata: VhdlHardwareMetadata? = None\n")
+        val klass = body_of(generated, "hc_dec_hir_class")
+        expect(klass).to_contain("    val f_export_attr: ExportAttr = hc_dec_or_placeholder_export_attr(r)\n")
 
-    it "prevention: the encoder gates each flagged payload on its has_* flag":
+    it "prevention: the HirClass encoder gates its flagged export payload on the has_* flag; HirFunction writes the cold record as an Option word plus a bare record":
         val generated = emit_codec_file(CodecUniverse.load(cwd()))
         expect(generated).to_contain("    if not node.has_export_attr:\n        w.put_i64(0)\n    else:\n        if not w.ok: return\n        val enc_node_v")
-        expect(generated).to_contain("    if not node.has_driver_manifest_attr:\n        w.put_i64(0)\n")
-        expect(generated).to_contain("    if not node.has_vhdl_metadata:\n        w.put_i64(0)\n")
+        expect(generated).to_contain("    if val o14 = node.cold:\n        w.put_i64(1)\n")
+        expect(generated).to_contain("            hc_enc_function_cold_attrs_v1(w, enc_node_v15!)\n")
+        expect(generated.contains("node.has_driver_manifest_attr")).to_be(false)
+        expect(generated.contains("node.has_vhdl_metadata")).to_be(false)
         expect(generated.contains("if not node.has_type_:")).to_be(false)
 
     it "prevention: HirExpr.type_ stays bare even though has_type_ exists (legacy HirType literal)":

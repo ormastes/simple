@@ -19,6 +19,7 @@ use compiler.common.attributes.{VhdlHardwareMetadataFlatRow, VhdlResetPolarity,
     VhdlResetSynchrony, vhdl_hardware_metadata_default}
 use compiler.common.dependency.visibility.Visibility
 use compiler.common.diagnostics.span.Span
+use compiler.hir.function_cold_attrs_v1.{function_cold_attrs_v1, cold_has_vhdl_metadata_v1, cold_vhdl_metadata_v1, cold_with_vhdl_metadata_v1}
 use compiler.hir.hir_types.{SymbolId, HirModule, SymbolTable, SymbolKind}
 use compiler.mir.mir_data.*
 
@@ -67,8 +68,7 @@ fn catalog_function(symbol: i64, name: text, hardware: bool) -> MirFunction:
         is_generic_template: false, specialization_of: nil, type_bindings: {},
         layout_phase: nil, is_kernel: false, gpu_target: "", gpu_backend_order: "",
         is_export_c: false, export_name: "",
-        has_vhdl_metadata: hardware,
-        vhdl_metadata: metadata, has_fast_math: false, unroll_factor: 0,
+        cold: function_cold_attrs_v1(None, None, if hardware: Some(metadata) else: None, None), has_fast_math: false, unroll_factor: 0,
         pipeline_ii: 0, memory_banks: 0)
 
 fn catalog_module_a() -> MirModule:
@@ -238,8 +238,8 @@ describe "VHDL design-wide catalog":
         val catalog = result.unwrap()
         val symbol = SymbolId(id: catalog_function_symbol(catalog.design,
             "stage4_metadata_entry"))
-        expect(catalog.design.functions[symbol].has_vhdl_metadata).to_equal(true)
-        val recovered = catalog.design.functions[symbol].vhdl_metadata
+        expect(cold_has_vhdl_metadata_v1(catalog.design.functions[symbol].cold)).to_equal(true)
+        val recovered = cold_vhdl_metadata_v1(catalog.design.functions[symbol].cold)
         expect(recovered.is_hardware).to_equal(true)
         expect(recovered.generics.len()).to_equal(1)  # oracle: 1 — named expected value from the requirement
         expect(recovered.generics[0].name).to_equal("WIDTH")
@@ -366,7 +366,7 @@ describe "VHDL design-wide catalog":
         for symbol in catalog.design.functions.keys():
             val func = catalog.design.functions[symbol]
             if func.name == "direct_mir_entry":
-                preserved = func.has_vhdl_metadata and func.vhdl_metadata.is_hardware
+                preserved = cold_has_vhdl_metadata_v1(func.cold) and cold_vhdl_metadata_v1(func.cold).is_hardware
         expect(preserved).to_equal(true)
 
     it "rejects a generic direct MIR hardware entry before VHDL emission":
@@ -434,8 +434,7 @@ describe "VHDL design-wide catalog":
         var entry = catalog_call_entry_module("helper::catalog_rebase_helper")
         val entry_symbol = SymbolId(id: catalog_function_symbol(entry, "catalog_call_top"))
         var entry_function = entry.functions[entry_symbol]
-        entry_function.has_vhdl_metadata = false
-        entry_function.vhdl_metadata = vhdl_hardware_metadata_default()
+        entry_function.cold = cold_with_vhdl_metadata_v1(entry_function.cold, None)
         entry.functions[entry_symbol] = entry_function
         expect(catalog_function_symbol(helper, "catalog_rebase_helper")).to_equal(
             catalog_function_symbol(entry, "catalog_call_top"))
@@ -455,8 +454,8 @@ describe "VHDL design-wide catalog":
         expect(helper_symbol == top_symbol).to_equal(false)
         expect(catalog.hardware_entity_count).to_equal(1)  # oracle: 1 — named expected value from the requirement
         val rebased_top = catalog.design.functions[SymbolId(id: top_symbol)]
-        expect(rebased_top.has_vhdl_metadata).to_equal(true)
-        expect(rebased_top.vhdl_metadata.is_hardware).to_equal(true)
+        expect(cold_has_vhdl_metadata_v1(rebased_top.cold)).to_equal(true)
+        expect(cold_vhdl_metadata_v1(rebased_top.cold).is_hardware).to_equal(true)
         var helper_source = ""
         var top_source = ""
         for source in catalog.function_sources:
