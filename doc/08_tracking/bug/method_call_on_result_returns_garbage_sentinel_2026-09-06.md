@@ -116,3 +116,8 @@ Re-verified LIVE verbatim on this base: the doc's probe
 as the default lane. The unblock condition (fatal compile-time error naming the
 needed match/unwrap) is still unmet. Guard belongs in the seed semantic phase,
 mirrored in the self-hosted compiler; no seed rebuild was performed in this lane.
+
+
+## Addendum 2026-11-28 (lane p3-wb, work/p3-sweep1b-20261128)
+
+**Still OPEN, LIVE.** Verbatim repro on seed `simple-local-20261127l.exe`: `ok_case_len=<value:0xffffffffffffffff>`, rc=0. Blocked: fix is a Rust-seed semantic guard plus seed rebuild (no cargo target dir in this lane; cold build exceeds the time box).
