@@ -57,7 +57,8 @@ pub fn lint_source_entrypoint(source: text, path: text) -> [McpPerfLintWarning]:
         return warnings
 
     # Only check wrapper scripts (shell scripts or .cmd files)
-    val is_wrapper = path.ends_with("_mcp_server") or path.ends_with("_mcp_server.cmd") or path.ends_with("_lsp_mcp_server") or path.ends_with("_lsp_mcp_server.cmd")
+    # `*_lsp_mcp_server[.cmd]` wrappers end with the same suffixes.
+    val is_wrapper = path.ends_with("_mcp_server") or path.ends_with("_mcp_server.cmd")
     if not is_wrapper:
         return warnings
 
@@ -118,7 +119,6 @@ pub fn lint_full_tree_scan(source: text, path: text) -> [McpPerfLintWarning]:
 
     val code_lines = iter_code_lines(source)
     var current_fn = ""
-    var fn_start_line = 0
 
     var li = 0
     while li < code_lines.len():
@@ -130,7 +130,6 @@ pub fn lint_full_tree_scan(source: text, path: text) -> [McpPerfLintWarning]:
             # Track current function name
             if trimmed.starts_with("fn ") or trimmed.starts_with("me "):
                 current_fn = _extract_fn_name(trimmed)
-                fn_start_line = cl.line_num
 
             # Check for scan calls in handler functions
             if _is_handler_fn(current_fn) and not _is_admin_fn(current_fn):
@@ -289,9 +288,6 @@ fn _has_spl_entrypoint_assign(trimmed: text) -> bool:
     if trimmed.contains("ENTRY=") or trimmed.contains("ENTRY_SOURCE="):
         if trimmed.contains(".spl"):
             return true
-    if trimmed.contains("set \"ENTRY="):
-        if trimmed.contains(".spl"):
-            return true
     false
 
 fn _has_exec_spl(trimmed: text) -> bool:
@@ -319,27 +315,14 @@ pub fn mcp_perf_path_in_scope(path: text) -> bool:
     false
 
 fn _extract_fn_name(trimmed: text) -> text:
-    """Extract function name from a fn/me declaration line."""
-    var start = 0
-    if trimmed.starts_with("fn "):
-        start = 3
-    elif trimmed.starts_with("me "):
-        start = 3
-    elif trimmed.starts_with("static fn "):
-        start = 10
-    else:
-        return ""
-
-    var end = start
+    """Extract the name from a `fn ` or `me ` declaration line (callers check the prefix)."""
+    var end = 3
     while end < trimmed.len():
         val ch = trimmed.slice(end, end + 1)
         if ch == "(" or ch == " " or ch == ":":
             break
         end = end + 1
-
-    if end <= start:
-        return ""
-    trimmed.slice(start, end)
+    trimmed.slice(3, end)
 
 fn _is_handler_fn(name: text) -> bool:
     """Check if function name looks like a request handler."""
@@ -401,9 +384,7 @@ fn _is_cache_var_decl(trimmed: text) -> bool:
     false
 
 fn _extract_var_name(trimmed: text) -> text:
-    """Extract variable name from a var declaration."""
-    if not trimmed.starts_with("var "):
-        return ""
+    """Extract variable name from a `var ` declaration (callers check the prefix)."""
     val rest = trimmed.slice(4)
     var end = 0
     while end < rest.len():
@@ -437,3 +418,52 @@ fn _has_invalidation_pattern(trimmed: text) -> bool:
 # ============================================================================
 # Exports
 # ============================================================================
+
+
+# ============================================================================
+# Repository scan report (`simple lint --mcp-perf`)
+# ============================================================================
+
+# Default scan set when `--mcp-perf` is given no targets: the MCP server
+# source trees plus the generated production wrapper scripts (MCP001 only
+# applies to wrappers). Missing entries are skipped by the caller.
+pub fn mcp_perf_default_targets() -> [text]:
+    ["src/app/mcp", "src/app/mcp_t32", "src/app/lsp_mcp", "src/app/simple_lsp_mcp",
+     "src/lib/nogc_async_mut/mcp",
+     "bin/simple_mcp_server", "bin/simple_mcp_server.cmd",
+     "bin/simple_lsp_mcp_server", "bin/simple_lsp_mcp_server.cmd",
+     "bin/t32_mcp_server", "bin/t32_lsp_mcp_server"]
+
+# Scope and wrapper checks match forward-slash paths; Windows walkers hand
+# back backslashes, which would otherwise scan as silently out of scope.
+pub fn mcp_perf_normalize_path(path: text) -> text:
+    path.replace("\\", "/")
+
+pub struct McpPerfLintReport:
+    scanned: [text]
+    in_scope: [text]
+    warnings: [McpPerfLintWarning]
+
+    fn summary_line() -> text:
+        "mcp-perf: {self.warnings.len()} warning(s) in {self.in_scope.len()} MCP file(s) of {self.scanned.len()} scanned"
+
+    fn lines() -> [text]:
+        var out: [text] = []
+        for warning in self.warnings:
+            out.push(warning.fmt())
+        out.push(self.summary_line())
+        out
+
+# Lint each (path, source) pair; `sources[i]` is the text of `paths[i]`.
+pub fn mcp_perf_lint_sources(paths: [text], sources: [text]) -> McpPerfLintReport:
+    var report = McpPerfLintReport(scanned: [], in_scope: [], warnings: [])
+    var index = 0
+    while index < paths.len() and index < sources.len():
+        val path = mcp_perf_normalize_path(paths[index])
+        report.scanned.push(path)
+        if mcp_perf_path_in_scope(path):
+            report.in_scope.push(path)
+            for warning in lint_mcp_perf_source(sources[index], path):
+                report.warnings.push(warning)
+        index = index + 1
+    report
