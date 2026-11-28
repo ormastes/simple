@@ -47,8 +47,8 @@ The command never drops anything silently. The loss line always carries:
 
 Exit codes: 0 after printing a profile, 1 when the trace file does not exist,
 2 for a usage error. The last scenario runs the command as a separate
-process through `simple run src/app/spy/main.spl`; set `SIMPLE_BINARY` to
-the binary under test (default `bin/simple`).
+process through `simple run src/app/spy/main.spl`, using the binary that
+is running the spec.
 
 Run: `bin/simple test test/03_system/app/spy/spy_profile_command_spec.spl`.
 
@@ -239,7 +239,7 @@ step("write a recording, then run the command in a child process")
 val dir = work_dir()
 val path = dir + "/run.trace"
 file_write_bytes(path, encode(nested()))
-val (out, _err, code) = rt_process_run_timeout(simple_binary(), ["run", "src/app/spy/main.spl", "profile", path], 300000)
+val (out, _err, code) = _cli_process_run(cli_kernel_executable_path(), ["run", "src/app/spy/main.spl", "profile", path])
 expect(code).to_equal(0)
 expect(out).to_contain("spy profile: 4 event(s), 2 function(s)")
 expect(out).to_contain("1  1  100  70  1")
@@ -273,15 +273,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `f642a575774e0a4ca937759f346599120201ea15696a8decba41a19a85811767`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `286e9d7157dbdcb713dccce892fe74e53dfbb22c9fec7ca80fd7e0cc1b930e45`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `f642a575774e0a4ca937759f346599120201ea15696a8decba41a19a85811767`.
+Source SHA-256: `286e9d7157dbdcb713dccce892fe74e53dfbb22c9fec7ca80fd7e0cc1b930e45`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `f642a575774e0a4ca937759f346599120201ea15696a8decba41a19a85811767`  
+Source SHA-256: `286e9d7157dbdcb713dccce892fe74e53dfbb22c9fec7ca80fd7e0cc1b930e45`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **83/100**; effective score: **83/100**; blockers: **0**.
 
@@ -296,19 +296,19 @@ findings: 8 blockers: 0
 03_system/app/spy/spy_profile_command_spec.spl:1:1: advice SSDOC-ORA-003 [oracle] (-30): 7 unexplained numeric expected value(s)
   why: Reviewers need to know why a magic expected value is authoritative.
   improve: Name the authoritative expected value or add a '# oracle:' explanation.
-03_system/app/spy/spy_profile_command_spec.spl:85:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'prints one row per function with calls, inclusive, exclusive and depth' has no retained capture or evidence
+03_system/app/spy/spy_profile_command_spec.spl:79:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'prints one row per function with calls, inclusive, exclusive and depth' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-03_system/app/spy/spy_profile_command_spec.spl:97:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'profiles an empty recording as zero events, complete' has no visible step flow
+03_system/app/spy/spy_profile_command_spec.spl:91:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'profiles an empty recording as zero events, complete' has no visible step flow
   why: Ordered visible actions make the manual operable.
   improve: Add ordered step("...") calls for meaningful actions.
-03_system/app/spy/spy_profile_command_spec.spl:107:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'reports producer-disclosed loss' has no visible step flow
+03_system/app/spy/spy_profile_command_spec.spl:101:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'reports producer-disclosed loss' has no visible step flow
   why: Ordered visible actions make the manual operable.
   improve: Add ordered step("...") calls for meaningful actions.
-03_system/app/spy/spy_profile_command_spec.spl:117:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'reports undecodable records and a truncated tail instead of skipping them' has no retained capture or evidence
+03_system/app/spy/spy_profile_command_spec.spl:111:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'reports undecodable records and a truncated tail instead of skipping them' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-03_system/app/spy/spy_profile_command_spec.spl:139:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'reports exits with no entry and entries left open' has no retained capture or evidence
+03_system/app/spy/spy_profile_command_spec.spl:133:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'reports exits with no entry and entries left open' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
 doc/06_spec/03_system/app/spy/spy_profile_command_spec.md:1:1: advice SSDOC-MNT-005 [maintainability] (-10): generated manual lacks verification or troubleshooting guidance
