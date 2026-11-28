@@ -1,0 +1,93 @@
+"""UTF-8 Text value: byte, codepoint and grapheme length, indexing, slicing, search."""
+
+use std.common.encoding.utf8.{utf8_decode_all, utf8_decode_one}
+use std.common.text.text_view.{TextView}
+
+class Text:
+    """Immutable UTF-8 text stored as its encoded bytes."""
+    bytes: [i64]
+
+    fn len_bytes() -> i64:
+        """Number of UTF-8 bytes."""
+        self.bytes.len()
+
+    fn len_codepoints() -> i64:
+        """Number of Unicode scalar values."""
+        utf8_decode_all(self.bytes).len()
+
+    # TODO: join regional-indicator pairs, Hangul jamo and spacing marks (UAX #29).
+    fn len_graphemes() -> i64:
+        """Approximate grapheme count: combining marks, variation selectors,
+        skin-tone modifiers and ZWJ sequences join the previous cluster.
+        """
+        val cps = utf8_decode_all(self.bytes)
+        var count = 0
+        var after_zwj = false
+        for cp in cps:
+            if count == 0 or not (after_zwj or _text_is_grapheme_extend(cp)):
+                count = count + 1
+            after_zwj = cp == 0x200D
+        count
+
+    fn cp_at(i: i64) -> i64:
+        """Codepoint at codepoint index i, or -1 when out of range."""
+        val cps = utf8_decode_all(self.bytes)
+        if i < 0 or i >= cps.len():
+            return -1
+        cps[i]
+
+    fn slice_codepoints(s: i64, e: i64) -> TextView:
+        """Bytes of codepoints [s, e); bounds saturate to the text length."""
+        val start = _text_cp_byte_offset(self.bytes, s)
+        val stop = _text_cp_byte_offset(self.bytes, e)
+        var out: [i64] = []
+        var i = start
+        while i < stop:
+            out.push(self.bytes[i])
+            i = i + 1
+        TextView(bytes: out)
+
+    fn find(needle: Text) -> i64:
+        """Byte offset of the first occurrence of needle, or -1. Matches start
+        only on codepoint boundaries."""
+        val hay = self.bytes
+        val nb = needle.bytes
+        val last = hay.len() - nb.len()
+        var pos = 0
+        while pos <= last:
+            var j = 0
+            while j < nb.len() and hay[pos + j] == nb[j]:
+                j = j + 1
+            if j == nb.len():
+                return pos
+            pos = pos + _text_step(hay, pos)
+        -1
+
+    fn contains(needle: Text) -> bool:
+        """True when needle occurs in this text (empty needle always does)."""
+        self.find(needle) >= 0
+
+fn _text_step(bytes: [i64], pos: i64) -> i64:
+    """Bytes consumed by the codepoint at pos, matching utf8_decode_all (an
+    invalid sequence consumes the bytes the decoder replaces with U+FFFD)."""
+    val n = utf8_decode_one(bytes, pos)[1]
+    if n < 1:
+        return 1
+    n
+
+fn _text_cp_byte_offset(bytes: [i64], cp_index: i64) -> i64:
+    """Byte offset of codepoint cp_index, saturated to [0, bytes.len()]."""
+    var pos = 0
+    var k = 0
+    while k < cp_index and pos < bytes.len():
+        pos = pos + _text_step(bytes, pos)
+        k = k + 1
+    if pos > bytes.len():
+        return bytes.len()
+    pos
+
+fn _text_is_grapheme_extend(cp: i64) -> bool:
+    """Codepoints that never start a grapheme cluster."""
+    (cp >= 0x0300 and cp <= 0x036F) or cp == 0x200D or (cp >= 0xFE00 and cp <= 0xFE0F) or (cp >= 0x1F3FB and cp <= 0x1F3FF) or (cp >= 0x20D0 and cp <= 0x20FF)
+
+export Text
