@@ -1,0 +1,292 @@
+# @cover src/compiler/80.driver/driver_collection_policy_latch.spl 95%
+"""
+## Purpose and audience
+The driver latch decides, once per process, which named compiler collection
+sites leave the builtin Dict. It reads SDN `data_policy.rules` rows, resolves
+each known site through the shared policy chain (source rules, resolved policy,
+adapter decision) and installs the sites whose decision is `linear`, `hash` or
+`ordered` into the site registry (collection_site_select_v1); a site reads that registry once, when it opens its alternative map (collection_site_alt_v1). Readers are compiler
+authors who add a collection site and operators who select algorithms for the
+sites with a config file; this spec states which rules select a site, which
+inputs select nothing, that a bad file is rejected as a whole, and how the
+latch takes its path and its explain switch.
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/compiler/driver/driver_collection_policy_latch_spec.spl
+Set SIMPLE_COLLECTION_POLICY_SDN to the path of an SDN file (the shipped example
+is config/data_policy/compiler_collections_v1.sdn) before the compiler starts;
+CompilerDriver.create calls `driver_collection_policy_latch_v1(path)` only when it is set.
+Set SIMPLE_COLLECTION_POLICY_EXPLAIN=1 to print one decision line per site on
+stderr. With the path variable unset the latch is never called and every site keeps its builtin Dict.
+## Compatibility and limitations
+Interpreter lane. Rule files are written under build/ (git-ignored) and the
+environment is restored at the end of every example, so examples do not depend
+on order. A site selects an algorithm only through an explicit rule or a pin
+written at the site; `auto` states no preference and keeps the Dict because no
+measured evidence is admitted yet.
+## Verification guidance and troubleshooting
+If a site stays on the Dict although the file names it, check the site id in
+the rule against `collection_policy_known_sites_v1` (an unknown site id is not
+an error, it is ignored) and check that the algorithm is not `auto`. If the
+whole file is ignored, read the one stderr line `collection-policy: config
+rejected`: it names the first error and means every site is on its Dict.
+"""
+# Lifecycle: doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md ;
+# doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md ;
+# test/01_unit/compiler/data/collection_site_select_v1_spec.spl ;
+# test/01_unit/compiler/data/collection_site_alt_v1_spec.spl
+# @req REQ-COLLPOLICY-01 REQ-COLLPOLICY-02 REQ-COLLPOLICY-03 REQ-COLLPOLICY-04 REQ-COLLPOLICY-05 REQ-COLLPOLICY-06 REQ-COLLPOLICY-07 REQ-COLLPOLICY-08 REQ-COLLPOLICY-09
+# @manual_section: Driver collection policy latch
+
+use std.spec.*
+use std.nogc_sync_mut.io.file_ops.{file_write, file_read}
+use std.nogc_sync_mut.io_runtime.{env_set}
+use compiler.common.data.collection_site_alt_v1.{site_alt_text_bool_open_v1, site_alt_text_bool_algorithm_v1}
+use compiler.common.data.collection_site_select_v1.{collection_site_select_clear_v1, collection_site_selected_count_v1, collection_site_token_v1, COLLECTION_SITE_DRIVER_PARSED_CLASSIFICATIONS, COLLECTION_SITE_DRIVER_PARSED_OBJECTLESS_PROOFS, COLLECTION_SITE_MIR_EXTERN_FN_SYMBOLS}
+use compiler.driver.driver_collection_policy_latch.{CollectionSiteDeclV1, CollectionSiteChoiceV1, collection_policy_known_sites_v1, collection_policy_site_choice_v1, collection_policy_choices_v1, collection_policy_install_v1, collection_policy_apply_v1, driver_collection_policy_latch_v1}
+
+val EXPLAIN_ENV = "SIMPLE_COLLECTION_POLICY_EXPLAIN"
+val SHIPPED = "config/data_policy/compiler_collections_v1.sdn"
+val GOOD_PATH = "build/driver_collection_policy_latch_good.sdn"
+val BAD_PATH = "build/driver_collection_policy_latch_bad.sdn"
+val MISSING_PATH = "build/driver_collection_policy_latch_missing.sdn"
+val CLASSIFICATIONS = COLLECTION_SITE_DRIVER_PARSED_CLASSIFICATIONS
+val PROOFS = COLLECTION_SITE_DRIVER_PARSED_OBJECTLESS_PROOFS
+val EXTERN_FNS = COLLECTION_SITE_MIR_EXTERN_FN_SYMBOLS
+
+# One rule row for `site`.
+fn rule_row_pin(name: text, site: text, algorithm: text, pin: bool) -> text:
+    "        {name}:\n            site: \"{site}\"\n            algorithm: \"{algorithm}\"\n            pin: {pin}\n"
+fn rule_row(name: text, site: text, algorithm: text) -> text:
+    rule_row_pin(name, site, algorithm, true)
+
+fn rules_text(rows: text) -> text:
+    "data_policy:\n    rules:\n" + rows
+
+# The off identity: no env, nothing installed.
+fn quiet():
+    env_set(EXPLAIN_ENV, "")
+    collection_site_select_clear_v1()
+
+fn outcome(r: Result<i64, text>) -> text:
+    match r:
+        case Ok(n): "ok {n}"
+        case Err(e): e
+
+fn tokens_of_known_sites() -> text:
+    "{collection_site_token_v1(CLASSIFICATIONS)}/{collection_site_token_v1(PROOFS)}/{collection_site_token_v1(EXTERN_FNS)}"
+
+fn decl_pinned(algorithm: text) -> CollectionSiteDeclV1:
+    CollectionSiteDeclV1(site: EXTERN_FNS, module_key: "compiler/50.mir/mir_lowering_types.spl", binding_name: "extern_fn_symbols", source_algorithm: algorithm)
+
+describe "the sites the latch knows":
+    it "lists the three converted compiler collections, none of them pinned at the site":
+        # @req REQ-COLLPOLICY-01
+        val decls = collection_policy_known_sites_v1()
+        step("Three sites, the ids the registry module exports")
+        expect(decls.len()).to_equal(3)  # oracle: two driver sites and one MIR site are converted
+        expect(decls[0].site).to_equal(CLASSIFICATIONS)
+        expect(decls[1].site).to_equal(PROOFS)
+        expect(decls[2].site).to_equal(EXTERN_FNS)
+        step("Each states no preference, so only a config row can move it off the Dict")
+        for decl in decls:
+            expect(decl.source_algorithm).to_equal("auto")
+
+describe "inputs that select nothing":
+    it "treats an empty or blank SDN source as the off identity":
+        # @req REQ-COLLPOLICY-02
+        quiet()
+        step("Empty and whitespace-only sources decide nothing and install nothing")
+        expect(outcome(collection_policy_apply_v1("", "none.sdn", false))).to_equal("ok 0")  # oracle: no site selected
+        expect(outcome(collection_policy_apply_v1("  \n\t\n", "blank.sdn", false))).to_equal("ok 0")  # oracle: no site selected
+        expect(collection_site_selected_count_v1()).to_equal(0)  # oracle: registry stays empty
+        match collection_policy_choices_v1(collection_policy_known_sites_v1(), "", "none.sdn"):
+            case Ok(choices): expect(choices.len()).to_equal(0)  # oracle: an empty source yields no choice rows at all
+            case Err(e): expect(e).to_equal("an empty source is accepted")
+        quiet()
+
+    it "keeps the Dict for an auto rule, for a rule naming an unknown site and for a file without rules":
+        # @req REQ-COLLPOLICY-03
+        quiet()
+        step("`auto` states no preference and no evidence is admitted, so the site stays on the Dict")
+        expect(outcome(collection_policy_apply_v1(rules_text(rule_row("r", EXTERN_FNS, "auto")), "auto.sdn", false))).to_equal("ok 0")  # oracle: auto selects no algorithm
+        expect(collection_site_token_v1(EXTERN_FNS)).to_equal("")
+        step("A rule for a site the compiler does not know is ignored, not an error")
+        expect(outcome(collection_policy_apply_v1(rules_text(rule_row("r", "ast://compiler/nowhere.spl/label/x", "hash")), "unknown.sdn", false))).to_equal("ok 0")  # oracle: the unknown site selects nothing for the known ones
+        expect(collection_site_selected_count_v1()).to_equal(0)  # oracle: nothing installed
+        step("A valid SDN document with no data_policy rules is also the off identity")
+        expect(outcome(collection_policy_apply_v1("unrelated: 1\n", "norules.sdn", false))).to_equal("ok 0")  # oracle: no rules, no selection
+        quiet()
+
+describe "inputs that select sites":
+    it "selects the three known sites with the algorithms the shipped config names":
+        # @req REQ-COLLPOLICY-04
+        quiet()
+        step("Read the shipped example and apply it")
+        val source = file_read(SHIPPED)
+        expect(outcome(collection_policy_apply_v1(source, SHIPPED, false))).to_equal("ok 3")  # oracle: the shipped file has one rule per known site
+        step("Classifications are linear, the other two are hash")
+        expect(tokens_of_known_sites()).to_equal("linear/hash/hash")
+        step("A map opened after the latch stands on the selected algorithm")
+        val handle = site_alt_text_bool_open_v1(CLASSIFICATIONS)
+        expect(site_alt_text_bool_algorithm_v1(handle)).to_equal("linear")
+        quiet()
+
+    it "selects only the sites a file names and leaves the rest on the Dict":
+        # @req REQ-COLLPOLICY-04
+        quiet()
+        step("One rule, for the MIR site, ordered")
+        expect(outcome(collection_policy_apply_v1(rules_text(rule_row("only_mir", EXTERN_FNS, "ordered")), "one.sdn", false))).to_equal("ok 1")  # oracle: one rule, one site selected
+        expect(tokens_of_known_sites()).to_equal("//ordered")
+        quiet()
+
+    it "applies a pin written at the site when the file has no rule for it":
+        # @req REQ-COLLPOLICY-05
+        step("Pinned `ordered` at the site, no SDN rules: the site selects ordered")
+        match collection_policy_site_choice_v1(decl_pinned("ordered"), []):
+            case Ok(choice):
+                expect(choice.token).to_equal("ordered")
+                step("The explain line names the site, the selection and why")
+                expect(choice.explain.contains("collection-policy: site={EXTERN_FNS}")).to_equal(true)
+                expect(choice.explain.contains("selected=ordered")).to_equal(true)
+                expect(choice.explain.contains("applied=true")).to_equal(true)
+                expect(choice.explain.contains("reason=explicit-pin")).to_equal(true)
+            case Err(e):
+                expect(e).to_equal("a pinned site resolves")
+        step("A site left on auto keeps the Dict and says no evidence was admitted")
+        match collection_policy_site_choice_v1(decl_pinned("auto"), []):
+            case Ok(choice):
+                expect(choice.token).to_equal("")
+                expect(choice.explain.contains("applied=false")).to_equal(true)
+                expect(choice.explain.contains("reason=auto-no-admitted-evidence")).to_equal(true)
+            case Err(e):
+                expect(e).to_equal("an auto site resolves")
+
+    it "installs only the choices that left the Dict and reports how many":
+        # @req REQ-COLLPOLICY-05
+        quiet()
+        val decls = [decl_pinned("hash"), decl_pinned("auto")]
+        var choices: [CollectionSiteChoiceV1] = []
+        for decl in decls:
+            match collection_policy_site_choice_v1(decl, []):
+                case Ok(choice): choices.push(choice)
+                case Err(e): expect(e).to_equal("both decls resolve")
+        step("Two choices, one hash and one on the Dict, with the explain line printed")
+        expect(choices.len()).to_equal(2)  # oracle: one choice per decl
+        expect(outcome(collection_policy_install_v1(choices, true))).to_equal("ok 1")  # oracle: only the hash choice leaves the Dict
+        expect(collection_site_token_v1(EXTERN_FNS)).to_equal("hash")
+        quiet()
+
+describe "a bad file is rejected as a whole":
+    it "rejects an unknown algorithm and leaves every site on the Dict, even one selected earlier":
+        # @req REQ-COLLPOLICY-06
+        quiet()
+        step("Select all three from the shipped file first")
+        expect(outcome(collection_policy_apply_v1(file_read(SHIPPED), SHIPPED, false))).to_equal("ok 3")  # oracle: one rule per known site
+        step("A file with one good row and one bogus algorithm is an error naming the algorithm")
+        val mixed = rules_text(rule_row("good", PROOFS, "hash") + rule_row("bad", EXTERN_FNS, "bogus"))
+        val result = outcome(collection_policy_apply_v1(mixed, "mixed.sdn", false))
+        expect(result.contains("'bogus' is not an allowed representation")).to_equal(true)
+        step("Nothing stays selected: not the good row, not the earlier selection")
+        expect(collection_site_selected_count_v1()).to_equal(0)  # oracle: apply clears first and the error installs nothing
+        expect(tokens_of_known_sites()).to_equal("//")
+        quiet()
+
+    it "rejects malformed SDN with the parser message":
+        # @req REQ-COLLPOLICY-06
+        quiet()
+        step("An unterminated collection is a parse error, so no rule is read at all")
+        val result = outcome(collection_policy_apply_v1("not: [sdn", "broken.sdn", false))
+        expect(result.contains("SDN parse error")).to_equal(true)
+        expect(collection_site_selected_count_v1()).to_equal(0)  # oracle: nothing installed on error
+        quiet()
+
+describe "the environment-driven latch":
+    it "does nothing with the env unset, and returns every site to the Dict":
+        # @req REQ-COLLPOLICY-07
+        quiet()
+        step("A selection left over from earlier is cleared by an unset latch")
+        expect(outcome(collection_policy_apply_v1(file_read(SHIPPED), SHIPPED, false))).to_equal("ok 3")  # oracle: one rule per known site
+        expect(outcome(driver_collection_policy_latch_v1(""))).to_equal("ok 0")  # oracle: an empty path selects no site
+        expect(collection_site_selected_count_v1()).to_equal(0)  # oracle: the latch cleared the leftover selection
+        quiet()
+
+    it "reports an unreadable path once and keeps every site on the Dict":
+        # @req REQ-COLLPOLICY-07
+        quiet()
+        step("The path does not exist")
+        val result = outcome(driver_collection_policy_latch_v1(MISSING_PATH))
+        expect(result.contains("file not readable: {MISSING_PATH}")).to_equal(true)
+        expect(collection_site_selected_count_v1()).to_equal(0)  # oracle: nothing installed
+        quiet()
+
+    it "installs a good file, with or without the explain switch":
+        # @req REQ-COLLPOLICY-08
+        quiet()
+        val written = file_write(GOOD_PATH, rules_text(rule_row("a", CLASSIFICATIONS, "ordered") + rule_row("b", PROOFS, "linear")))
+        expect(written).to_equal(true)
+        step("Without the explain switch")
+        expect(outcome(driver_collection_policy_latch_v1(GOOD_PATH))).to_equal("ok 2")  # oracle: two rows, two sites selected
+        expect(tokens_of_known_sites()).to_equal("ordered/linear/")
+        step("EXPLAIN=1 prints one decision line per site on stderr and selects the same")
+        collection_site_select_clear_v1()
+        env_set(EXPLAIN_ENV, "1")
+        expect(outcome(driver_collection_policy_latch_v1(GOOD_PATH))).to_equal("ok 2")  # oracle: explain does not change the selection
+        expect(tokens_of_known_sites()).to_equal("ordered/linear/")
+        quiet()
+
+    it "rejects a bad file, reports it once on stderr and leaves every site on the Dict":
+        # @req REQ-COLLPOLICY-08
+        quiet()
+        val written = file_write(BAD_PATH, rules_text(rule_row("bad", EXTERN_FNS, "bogus")))
+        expect(written).to_equal(true)
+        step("The latch returns the error and installs nothing")
+        val result = outcome(driver_collection_policy_latch_v1(BAD_PATH))
+        expect(result.contains("'bogus' is not an allowed representation")).to_equal(true)
+        expect(collection_site_selected_count_v1()).to_equal(0)  # oracle: a rejected config selects nothing
+        quiet()
+
+describe "a rule with pin false is a hint":
+    it "still selects the site when no pin exists for it":
+        # @req REQ-COLLPOLICY-09
+        quiet()
+        step("Rule precedence is pins, then hints, then the default; with no pin the hint decides")
+        val hint = rules_text(rule_row_pin("hint_only", EXTERN_FNS, "ordered", false))
+        expect(outcome(collection_policy_apply_v1(hint, "hint.sdn", false))).to_equal("ok 1")  # oracle: the hint is the only rule for the site and selects it
+        expect(tokens_of_known_sites()).to_equal("//ordered")
+        step("The explain line names the site; the adapter words a hint like a pin (reason=explicit-pin)")
+        match collection_policy_choices_v1(collection_policy_known_sites_v1(), hint, "hint.sdn"):
+            case Ok(choices):
+                expect(choices.len()).to_equal(3)  # oracle: one choice per known site, selected or not
+                expect(choices[2].token).to_equal("ordered")
+                expect(choices[2].explain.contains("collection-policy: site={EXTERN_FNS}")).to_equal(true)
+                expect(choices[0].token).to_equal("")
+            case Err(e):
+                expect(e).to_equal("a hint resolves")
+        quiet()
+
+    it "loses to a pin for the same site, whichever row comes first":
+        # @req REQ-COLLPOLICY-09
+        quiet()
+        val pin_first = rules_text(rule_row_pin("pinned", EXTERN_FNS, "hash", true) + rule_row_pin("hinted", PROOFS, "linear", false) + rule_row_pin("hint", EXTERN_FNS, "linear", false))
+        step("An SDN pin for hash outranks an SDN hint for linear on the same site")
+        expect(outcome(collection_policy_apply_v1(pin_first, "pin_first.sdn", false))).to_equal("ok 2")  # oracle: the extern site (pin wins) and the proofs site (its own hint) are selected
+        expect(tokens_of_known_sites()).to_equal("/linear/hash")
+        step("The same rows in the opposite order give the same answer")
+        val hint_first = rules_text(rule_row_pin("hint", EXTERN_FNS, "linear", false) + rule_row_pin("pinned", EXTERN_FNS, "hash", true))
+        expect(outcome(collection_policy_apply_v1(hint_first, "hint_first.sdn", false))).to_equal("ok 1")  # oracle: only the extern site has rules
+        expect(tokens_of_known_sites()).to_equal("//hash")
+        quiet()
+
+    it "loses to a pin written at the site":
+        # @req REQ-COLLPOLICY-09
+        quiet()
+        step("The site pins hash, the config hints linear: the pin wins")
+        val hint = rules_text(rule_row_pin("hint", EXTERN_FNS, "linear", false))
+        match collection_policy_choices_v1([decl_pinned("hash")], hint, "hint.sdn"):
+            case Ok(choices):
+                expect(choices.len()).to_equal(1)  # oracle: one decl, one choice
+                expect(choices[0].token).to_equal("hash")
+            case Err(e):
+                expect(e).to_equal("a pin and a hint resolve")
+        quiet()

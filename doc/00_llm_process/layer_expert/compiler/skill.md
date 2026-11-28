@@ -212,18 +212,23 @@ ordinary functions. Build, update and read it only through
   `cold_with_driver_manifest_attr_v1`.
 
 ### Config-selected compiler collections (2026-11-28, default OFF)
-`00.common/data/collection_site_select_v1.spl` holds `SiteMapV1<K, V>`: the builtin
-`Dict` when its site is off, an `AdaptiveMap` pinned to linear / hash / ordered when
-selected. Point operations only (has, get, set, remove, len); a site that iterates
-its Dict must not be converted, because the algorithms do not all keep insertion order.
-`80.driver/driver_collection_policy_latch.spl` resolves the known sites from the SDN
+A converted site keeps its builtin `Dict` field and gains an i64 handle field
+`<name>_alt` (-1 = not selected). Every use site tests the handle inline and runs
+the original Dict code when it is negative, so an unselected site costs one integer
+compare. A selected site opens an `AdaptiveMap` pinned to linear / hash / ordered in
+`00.common/data/collection_site_alt_v1.spl` once, at construction, and uses the typed
+functions there (`site_alt_<k>_<v>_{open,has,get,set,remove,clear,copy,len}_v1`).
+Point operations only: a site that iterates its Dict must not be converted, because
+the algorithms do not all keep insertion order. The selection itself (site id ->
+token) lives in `00.common/data/collection_site_select_v1.spl`, which imports no
+container code. `80.driver/driver_collection_policy_latch.spl` fills it from the SDN
 file named by `SIMPLE_COLLECTION_POLICY_SDN` (example:
 `config/data_policy/compiler_collections_v1.sdn`) through
 `collection_source_rules_v1` -> `resolved_collection_policy_for_site_v1` ->
-`collection_policy_decide_v1`, and `CompilerDriver.create` calls it before the
-context is built. `SIMPLE_COLLECTION_POLICY_EXPLAIN=1` prints one line per site.
+`collection_policy_decide_v1`; `CompilerDriver.create` calls it only when the
+variable is set. `SIMPLE_COLLECTION_POLICY_EXPLAIN=1` prints one line per site.
+A rule with `pin: false` is a hint and still selects when no pin exists.
 Sites so far: driver `native_parsed_classifications`,
 `native_parsed_objectless_proofs`; MIR `extern_fn_symbols`.
-Measured on the seed interpreter (2026-11-28): a selected site costs about 70x a
-builtin Dict per operation and an unselected one about 4x (one method call), so
-selection is for experiments until a native lane measures it.
+On the seed interpreter `use lazy` does not defer a module load, so the alt and
+latch modules are parsed at start even when nothing is selected.

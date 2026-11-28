@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 22 | 22 | 0 | 0 |
+| 23 | 23 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -886,6 +886,39 @@ quiet()
 
 </details>
 
+#### keeps an attribute in its owner array while another one is stored
+
+- Only {config} leaves the arrays; the other attributes answer as when everything is off
+- Writes to a direct attribute and a tag change still land in the arrays
+   - Expected: expr_get_int(ids[0]) equals `6)  # oracle: the value just written to a literal node`
+   - Expected: expr_get_int(ids[3]) equals `4)  # oracle: the unary node keeps its i_val across the tag change`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 14 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req NODEATTR-SWITCH-10 REQ-NODEATTR-SWITCH-10
+for config in ["s_val=column", "extra=sparse_hash", "op=array_index"]:
+    step("Only {config} leaves the arrays; the other attributes answer as when everything is off")
+    begin(config)
+    val ids = build_pool()
+    expect_pool_values(ids)
+    step("Writes to a direct attribute and a tag change still land in the arrays")
+    expr_owner_int_set(ids[0], 6)
+    expect(expr_get_int(ids[0])).to_equal(6)  # oracle: the value just written to a literal node
+    expr_owner_int_set(ids[0], 5)
+    expr_owner_tag_set(ids[3], TAG_BOOL_LIT)
+    expect(expr_get_int(ids[3])).to_equal(4)  # oracle: the unary node keeps its i_val across the tag change
+    expect_pool_values(ids)
+quiet()
+```
+
+</details>
+
 #### reads an entry that was never stored as the attribute's absent value
 
 - Absent: -1 for extra, empty text for s_val, 0 for op
@@ -1138,8 +1171,8 @@ quiet()
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 22 |
-| Active scenarios | 22 |
+| Total scenarios | 23 |
+| Active scenarios | 23 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -1172,15 +1205,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `37e4a7a2f0bc84d30cd2d18d9194d79f54e7dfa95572625c15782d8d5047341f`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `4873c74aa144847562eb149b035e888951394a63d905496b70097026a0cb58f5`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `37e4a7a2f0bc84d30cd2d18d9194d79f54e7dfa95572625c15782d8d5047341f`.
+Source SHA-256: `4873c74aa144847562eb149b035e888951394a63d905496b70097026a0cb58f5`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `37e4a7a2f0bc84d30cd2d18d9194d79f54e7dfa95572625c15782d8d5047341f`  
+Source SHA-256: `4873c74aa144847562eb149b035e888951394a63d905496b70097026a0cb58f5`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **93/100**; effective score: **93/100**; blockers: **0**.
 
