@@ -565,9 +565,12 @@ fn _html_draw_ir_effective_clip(
     var clip = ClipRect(x0: def.x0, y0: def.y0, x1: def.x1, y1: doc_bottom_y)
     if not clip_cache.has_node_clips:
         return clip
-    var cur = nodes[i].parent as i32
+    # The clip-source chain (containing blocks for abspos / fixed boxes,
+    # CSS 2.2 11.1.1), as in build_ancestor_clip_cache.
+    val has_sources = clip_cache.sources.len() == nodes.len()
+    var cur = if has_sources: clip_cache.sources[i] else: nodes[i].parent as i32
     var depth: i32 = 0
-    # cpu-lane-loop-ok: bounded DOM ancestor chain for explicit overflow scrollport clipping on tall scrollable pages.
+    # cpu-lane-loop-ok: bounded clip-source chain for explicit overflow scrollport clipping on tall scrollable pages.
     while cur >= 0 and depth < 64:
         val pst = styles[cur]
         if (pst.overflow_hidden or pst.overflow_auto_y or pst.overflow_scroll_y or nodes[cur].tag == "textarea") and pst.display != "none":
@@ -576,7 +579,7 @@ fn _html_draw_ir_effective_clip(
             val cx1 = boxes.bx[cur] + boxes.bw[cur] - pst.border_r
             val cy1 = boxes.by[cur] + boxes.bh[cur] - pst.border_b
             clip = clip_intersect(clip, cx0, cy0, cx1, cy1)
-        cur = nodes[cur].parent as i32
+        cur = if has_sources: clip_cache.sources[cur] else: nodes[cur].parent as i32
         depth = depth + 1
     clip
 
@@ -2140,8 +2143,9 @@ fn _html_draw_ir_node_device_dy(nodes: [HNode], boxes: LayoutResult, i: i32) -> 
 
 # For each node, 4 entries (left, top, right, bottom): the node whose
 # overflow clip sets that edge of the node's ancestor clip in `clip_cache`,
-# -1 for the viewport. A parent sets an edge exactly when the edge changed
-# from the parent's own clip (`clip_intersect` keeps the outer edge on a tie).
+# -1 for the viewport. The clip source (parent, or containing block for an
+# abspos / fixed box) sets an edge exactly when the edge changed from the
+# source's own clip (`clip_intersect` keeps the outer edge on a tie).
 fn _html_draw_ir_clip_edge_owners(nodes: [HNode], clip_cache: PaintClipCache) -> [i32]:
     val n = nodes.len()
     var owner: [i32] = [-1; n * 4]
@@ -2150,7 +2154,7 @@ fn _html_draw_ir_clip_edge_owners(nodes: [HNode], clip_cache: PaintClipCache) ->
     var i = 0
     # cpu-lane-loop-ok: one forward pass over the node list (parents precede children), k > 1 renders with a shifted box only
     while i < n:
-        val p = nodes[i].parent as i32
+        val p = if clip_cache.sources.len() == n: clip_cache.sources[i] else: nodes[i].parent as i32
         if p >= 0 and p < n:
             val ci = clip_cache.clips[i]
             val cp = clip_cache.clips[p]

@@ -6600,3 +6600,34 @@ Bug `web_render_huge_font_caps_not_unified_and_tile_cost_2026-11-29` (follow-up 
 - **Result (mismatch px > 8 levels vs Chrome, base -> fix):** rtl `ABC` 82 -> 20 (1x), 765 -> 235 (4x); wrapped `ABC ABC ABC` in 40 px 253 -> 0, 2404 -> 1181. The ltr floor is 29 / 319, so what remains is glyph coverage. Spec `rtl_run_pen_phase_chrome159_spec` 0/4 -> 4/4. Pin `browser_renderer_spec` rtl ink 86 -> 88 (Chrome 87).
 - **Not fixed:** ltr `text-align: right` / `center` use the same whole-px anchor. Ltr right `ABC` measures 82 / 765, the same as rtl before the fix. Extending the helper to them needs its own catalog A/B.
 - **Review fix (same lane):** the end pen applies only when the line's box is wider than its whole-px width, so the run really was end-anchored. Without that guard, an inline `direction:rtl` span on an ltr line moved 0.45 px left (Chrome does not move it); AC-5 pins it against a plain `<span>`. Caret, selection, hit-test and the CPU raster path still use the whole-px anchor (shard log row 2).
+
+## 2026-11-29 — overflow clip follows the containing-block chain (`work/webrender-abspos-overflow-clip-20261129`)
+
+- **Symptom:** an abspos box whose containing block sat above a static `overflow:hidden|auto|scroll` box was still clipped by that box. A `position:fixed` box was clipped by every overflow ancestor too. This was the gap left open by the abspos containing-block lane (bug `web_render_abspos_containing_block_is_direct_parent_2026-11-29`).
+- **Cause:** `build_ancestor_clip_cache` (`paint_raster`) built each node's clip from its DOM parent's clip. That one cache feeds Draw IR, the raster lane and hit testing.
+- **Fix:** each node takes its clip from a clip SOURCE (CSS 2.2 11.1.1):
+  - an in-flow box: its parent;
+  - abspos: the nearest ancestor for which `style_establishes_abs_containing_block` holds;
+  - fixed: the nearest ancestor for which the new `style_establishes_fixed_containing_block` holds (transform / translate / scale / rotate), else the viewport.
+  
+  It is still one O(n) forward pass. `PaintClipCache.sources` stores the chain, and two consumers walk it instead of `nodes[].parent`: `_html_draw_ir_clip_edge_owners` (k>1 device-clip edges) and `_html_draw_ir_effective_clip` (tall pages).
+- **Spec** `abspos_overflow_clip_containing_block_chrome159_spec.spl`, measured on Chrome 159 at k=1 and k=4: red 0/2 on base, green 2/2. It covers static hidden/auto/scroll clippers (not clipped), positioned clippers (clipped), fixed in a positioned hidden box, and the nested chain static hidden > relative > static hidden > abs. The probe red boxes overflow only the clipper's left/top, so no scrollbar can cover them.
+- **Gates vs a fresh base (829cdba8e22, seed wr-seed1126b):**
+  - the 4 mandatory specs and every `*overflow*` / `*clip*` / `*abspos*` / `*position*` / `*fixed*` / `*scroll*` / negative z-index / float paint-order spec give equal counts;
+  - matrix 66 / 66;
+  - 1x and 4x catalog rows identical;
+  - dispatches html +0.17 %, forms-media +0.12 %.
+- **Not covered:**
+  - Every probe coordinate is an integer, so the k>1 edge-owner path is unexercised.
+  - The transformed-ancestor `fixed` branch is untested.
+  - The scroll extent (`descendant_bottom`) still propagates abspos overflow through the DOM parent, so a static `overflow:auto` box may scroll for an abspos child whose containing block is outside it. Not probed.
+  - Chrome's other fixed-CB triggers (filter, contain:paint, will-change) are not modelled.
+- **Review follow-up (same lane):**
+  - The spec gained four reviewer controls: a truly relative containing block (not clipped), abs inside a relative hidden box (clipped to it), and in-flow and relative children of a static hidden box (still clipped, already green on base).
+  - **Trap:** the clipper's margin-top should collapse through a relative 180x65 parent (Chrome 159 puts the parent at y 30). Simple does not collapse it. The control makes the parent a `flow-root` so it tests the clip only; this is logged on the shard for the layout lane.
+  - **Filed P3** `web_render_fixed_in_transformed_box_layout_uses_viewport_2026-11-29`: paint clips a fixed box to its transformed ancestor, but layout still places it against the viewport. Measured at k=1: a fixed box inside a transformed `overflow:hidden` box paints nothing (Chrome draws it at 110..129).
+- **Second follow-up (same lane):** reverted the transformed-ancestor clip source for fixed boxes.
+  - Layout still places a fixed box against the viewport, so clipping it to a transformed `overflow:hidden` ancestor made it disappear. Base also paints nothing (measured ink 0), because its DOM-parent clip removes the box too.
+  - Every `position:fixed` box now takes the viewport clip, and `style_establishes_fixed_containing_block` is gone.
+  - **Rule:** paint and layout must agree on a fixed box's containing block; change both together (P3 shard).
+  - Spec AC-5/AC-6 pin the ink: 400 at k=1 and 6400 at k=4, Chrome 159. Red on base, green on the lane: the box now paints, though misplaced.
