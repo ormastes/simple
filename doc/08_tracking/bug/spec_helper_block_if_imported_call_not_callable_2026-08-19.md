@@ -117,3 +117,7 @@ LIVE, reproduced verbatim on current tip; the fix surface is the seed's
 private-import call resolution in this syntactic shape (`src/compiler_rust/**`,
 seed lane). Per that verdict the lib fn must NOT be made pub as a substitute
 fix; the inlined spec workaround stays green (5/5).
+
+
+## Addendum 2026-11-28 — lane p3-we
+Not reproducible at tip (seed simple-local-20261127l.exe): the record's verbatim fixture passes 1/1 (it -> helper -> helper(block-if arm calling imported fn)). Pinned by new spec test/01_unit/lib/nogc_sync_mut/text_layout/helper_chain_block_if_imported_call_spec.spl (1/1). The 2026-11-11 addendum reproduced it on the older bin/simple.exe; that binary cannot run tests on this tip (unknown decorator), so fix is attributed to the seed refresh. Status: closed.
