@@ -1,0 +1,89 @@
+# `simple spy` — inspect a recorded spy edge stream.
+#
+#   simple spy profile <trace file>
+#
+# A trace file is the canonical raw-edge record stream: concatenated
+# 96-byte TraceEventV1 records as written by trace_event_encode_v1 (the same
+# records the native channel hands to XraySpyV1.collect). The profile is the
+# trace_profile_fold_v1 fold of every decodable record, in file order.
+#
+# Nothing is dropped silently. The report always states:
+# - lost events disclosed by the producer (sum of Loss records' payload0);
+# - records that failed to decode, and trailing bytes short of one record;
+# - exits with no entry and entries still open at the end of the stream.
+# Time values are producer clock ticks; the file carries no tick rate.
+
+use std.cli.cli_util.{get_cli_args}
+use std.common.trace.observer_contract_v1.{TraceEventV1, TraceEventKindV1, TRACE_OBSERVER_EVENT_BYTES_V1}
+use std.common.trace.observer_event_codec_v1.{trace_event_decode_v1}
+use std.common.trace.observer_profile_v1.{TraceProfileV1, trace_profile_fold_v1}
+use std.nogc_sync_mut.io_runtime.{file_exists, file_read_bytes}
+
+# Decoded trace file plus everything that could not be turned into events.
+# reason: record and byte counts, the same u64 unit as TraceProfileV1 counters
+@allow(primitive_api)
+pub struct SpyTraceDecodeV1:
+    events: [TraceEventV1]
+    rejected_records: u64
+    trailing_bytes: u64
+    lost_events: u64
+
+pub struct SpyProfileReportV1:
+    decode: SpyTraceDecodeV1
+    profile: TraceProfileV1
+
+# Split a trace file into 96-byte records and decode each one.
+pub fn spy_decode_trace_v1(bytes: [u8]) -> SpyTraceDecodeV1:
+    var decode = SpyTraceDecodeV1(events: [], rejected_records: 0, trailing_bytes: 0, lost_events: 0)
+    val width = TRACE_OBSERVER_EVENT_BYTES_V1
+    var offset = 0
+    while offset + width <= bytes.len():
+        match trace_event_decode_v1(bytes[offset:offset + width]):
+            case Ok(event):
+                if event.kind == TraceEventKindV1.Loss:
+                    decode.lost_events = decode.lost_events + event.payload0
+                decode.events.push(event)
+            case Err(_):
+                decode.rejected_records = decode.rejected_records + 1u64
+        offset = offset + width
+    decode.trailing_bytes = (bytes.len() - offset) as u64
+    decode
+
+pub fn spy_profile_report_v1(bytes: [u8]) -> SpyProfileReportV1:
+    val decode = spy_decode_trace_v1(bytes)
+    SpyProfileReportV1(decode: decode, profile: trace_profile_fold_v1(decode.events))
+
+pub fn spy_profile_lines_v1(report: SpyProfileReportV1) -> [text]:
+    val profile = report.profile
+    val decode = report.decode
+    var lines: [text] = ["spy profile: {profile.events} event(s), {profile.functions.len()} function(s) (time in producer ticks)"]
+    lines.push("function  calls  inclusive  exclusive  max_depth")
+    for fn_profile in profile.functions:
+        lines.push("{fn_profile.function_id}  {fn_profile.calls}  {fn_profile.inclusive_ns}  {fn_profile.exclusive_ns}  {fn_profile.max_depth}")
+    lines.push("loss: lost_events={decode.lost_events} rejected_records={decode.rejected_records} trailing_bytes={decode.trailing_bytes} unmatched_exits={profile.unmatched_exits} open_entries={profile.open_entries}")
+    val complete = decode.lost_events == 0u64 and decode.rejected_records == 0u64 and
+        decode.trailing_bytes == 0u64 and profile.unmatched_exits == 0u64 and profile.open_entries == 0u64
+    lines.push(if complete: "status: complete" else: "status: incomplete (counts are lower bounds)")
+    lines
+
+fn _spy_usage() -> i64:
+    print "Usage: simple spy profile <trace file>"
+    print "  Fold a recorded raw-edge stream (concatenated 96-byte trace records)"
+    print "  into per-function calls and inclusive/exclusive time, and report loss."
+    2
+
+# reason: process exit code at the CLI command boundary
+@allow(primitive_api)
+pub fn run_spy_cli_v1(args: [text]) -> i64:
+    if args.len() != 2 or args[0] != "profile":
+        return _spy_usage()
+    val path = args[1]
+    if not file_exists(path):
+        print "spy-error: trace file not found: {path}"
+        return 1
+    for line in spy_profile_lines_v1(spy_profile_report_v1(file_read_bytes(path))):
+        print line
+    0
+
+fn main() -> i64:
+    run_spy_cli_v1(get_cli_args())
