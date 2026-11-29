@@ -625,7 +625,12 @@ fn noinit_named_type_default_depth(
         Type::Generic { name, .. } => name.as_str(),
         _ => return None,
     };
-    if let Some(enum_def) = enums.get(name) {
+    let enum_def_opt = enums
+        .get(name)
+        .cloned()
+        .or_else(|| crate::interpreter::owner_module_enum(name))
+        .or_else(|| crate::interpreter::GLOBAL_ENUMS.with(|cell| cell.borrow().get(name).cloned()));
+    if let Some(enum_def) = enum_def_opt {
         let first = enum_def.variants.first()?;
         if first.fields.as_ref().is_some_and(|f| !f.is_empty()) {
             return None;
