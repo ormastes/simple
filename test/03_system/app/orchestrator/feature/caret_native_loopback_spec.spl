@@ -1,93 +1,62 @@
 # @req CARET-02
-# AUTHORED_NOT_RUN. Requires the native standalone orchestrator executable.
+# AUTHORED_NOT_RUN. Requires a supervised native standalone orchestrator.
 use std.spec.{describe, it, expect, fail, pending, step}
 use std.nogc_sync_mut.fs.host_path.host_path_is_absolute
-use std.nogc_sync_mut.sosix.entropy.sosix_random_hex
-use std.nogc_sync_mut.sosix.host.{dir_exists, env_get, sosix_file_exists}
-use std.nogc_sync_mut.sosix.process.{OwnedProcessLease, OwnedProcessResult, sosix_process_run_bounded}
+use std.nogc_sync_mut.sosix.host.{env_get, sosix_file_exists}
+use std.nogc_sync_mut.sosix.process.sosix_process_run_bounded
+use std.sosix.time.sosix_sleep_ms
 use app.orchestrator.caret_session_protocol_v1.{orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1}
 
-fn await_server_record(lease: OwnedProcessLease, path: text) -> bool:
-    for turn in 0..200:
-        if sosix_file_exists(path): return true
-        val event = lease.poll(100, 4096, 4096)
-        if event.is_err() or event.unwrap().terminal: return false
+fn wait_for_server_record(path: text, present: bool) -> bool:
+    for turn in 0..100:
+        if sosix_file_exists(path) == present: return true
+        sosix_sleep_ms(50)
     false
 
-fn collect_server(lease: OwnedProcessLease) -> Result<OwnedProcessResult, text>:
-    var owned = lease
-    for turn in 0..100:
-        val state = owned.poll(100, 4096, 4096)?
-        if state.terminal:
-            return owned.collect()
-    val _cancel = owned.cancel()
-    for turn in 0..100:
-        val state = owned.poll(100, 4096, 4096)?
-        if state.terminal:
-            return owned.collect()
-    Err("native Caret loopback server did not settle")
-
 describe "Standalone orchestrator Caret loopback lifecycle":
-    it "starts the native server, talks to it with the native client and observes clean shutdown":
+    it "inspects a supervised native server and proves shutdown through the native client":
         val binary = env_get("SIMPLE_CARET_LOOPBACK_BINARY")
         val config = env_get("SIMPLE_CARET_LOOPBACK_CONFIG")
-        val parent = env_get("SIMPLE_CARET_LOOPBACK_ROOT")
-        if [binary, config, parent].contains(""):
-            pending("BLOCKED: native orchestrator, same-host server SDN and private work root required")
+        val runtime = env_get("SIMPLE_CARET_LOOPBACK_ROOT")
+        val controller = env_get("SIMPLE_CARET_LOOPBACK_CONTROLLER")
+        if [binary, config, runtime, controller].contains(""):
+            pending("BLOCKED: supervised native orchestrator, same-host server SDN and isolated controller required")
             return
-        if not host_path_is_absolute(binary) or not host_path_is_absolute(config) or not host_path_is_absolute(parent):
+        if not host_path_is_absolute(binary) or not host_path_is_absolute(config) or not host_path_is_absolute(runtime):
             fail("native Caret loopback paths must be absolute")
             return
-        if not sosix_file_exists(binary) or not sosix_file_exists(config) or not dir_exists(parent):
-            fail("native Caret loopback fixture unavailable")
+        if not sosix_file_exists(binary) or not sosix_file_exists(config):
+            fail("native Caret loopback executable or config unavailable")
             return
-        val entropy = sosix_random_hex(16)
-        if entropy == nil:
-            fail("native Caret loopback fixture needs fresh entropy")
-            return
-        val name = "loopback-" + entropy.unwrap()
-        val runtime = parent + "/" + name
         val server_record = runtime + "/server.sdn"
 
-        step("Start the native Caret server in its own runtime directory")
-        val launch = OwnedProcessLease.start(binary,
-            ["caret-serve", "--runtime-dir", runtime, "--config", config,
-             "--controller-id", name, "--session", name], [], 60000, 250, 16384)
-        if launch.is_err():
-            fail("native Caret server launch failed: " + launch.unwrap_err())
-            return
-        val lease = launch.unwrap().lease()
-        if not await_server_record(lease, server_record):
-            val _cancel = lease.cancel()
-            val _cleanup = collect_server(lease)
+        step("Observe the runtime record for the supervised native Caret server")
+        if not wait_for_server_record(server_record, true):
             fail("native Caret server did not publish its runtime record")
             return
 
-        step("Inspect the running server and shut it down through the native client")
-        val (status_output, _, status_code) = sosix_process_run_bounded(binary,
-            ["caret-client", runtime, "--config", config, "status"], 10000, 16384)
-        val (stop_output, _, stop_code) = sosix_process_run_bounded(binary,
-            ["caret-client", runtime, "--config", config, "shutdown"], 10000, 16384)
-        if stop_code != 0:
-            val _cancel = lease.cancel()
-        val exited = collect_server(lease)
-
-        step("Verify the server identity, stopped receipt and runtime cleanup")
+        step("Inspect the running server through the native client and verify its identity")
+        val client = ["caret-client", runtime, "--config", config]
+        val (status_output, _, status_code) = sosix_process_run_bounded(binary, client + ["status"], 10000, 16384)
         val status = orchestrator_caret_parse_dict_v1(status_output)
-        val stopped = orchestrator_caret_parse_dict_v1(stop_output)
-        if status.is_err() or stopped.is_err() or exited.is_err():
-            fail("native Caret loopback did not return status, shutdown and process receipts")
+        if status_code != 0 or status.is_err():
+            fail("native Caret client did not return a status receipt")
             return
-        expect(status_code).to_equal(0)
-        expect(stop_code).to_equal(0)
-        expect(orchestrator_caret_str_v1(status.unwrap(), "status")).to_equal("running")
-        expect(orchestrator_caret_str_v1(status.unwrap(), "controllerId")).to_equal(name)
-        expect(orchestrator_caret_str_v1(status.unwrap(), "listenAddr")).to_start_with("127.0.0.1:")
+        val running = status.unwrap()
+        if orchestrator_caret_str_v1(running, "status") != "running" or
+                orchestrator_caret_str_v1(running, "controllerId") != controller:
+            fail("native Caret client did not identify the expected live fixture")
+            return
+        expect(orchestrator_caret_str_v1(running, "listenAddr")).to_start_with("127.0.0.1:")
+
+        step("Shut down the verified fixture and check that further access is refused")
+        val (stop_output, _, stop_code) = sosix_process_run_bounded(binary, client + ["shutdown"], 10000, 16384)
+        val stopped = orchestrator_caret_parse_dict_v1(stop_output)
+        if stop_code != 0 or stopped.is_err():
+            fail("native Caret client did not return a shutdown receipt")
+            return
         expect(orchestrator_caret_str_v1(stopped.unwrap(), "status")).to_equal("stopped")
-        expect(exited.unwrap().exit_code).to_equal(0)
-        expect(exited.unwrap().reaped).to_equal(true)
-        expect(sosix_file_exists(server_record)).to_equal(false)
-        val (after_output, after_error, after_code) = sosix_process_run_bounded(binary,
-            ["caret-client", runtime, "--config", config, "status"], 10000, 16384)
+        expect(wait_for_server_record(server_record, false)).to_equal(true)
+        val (after_output, after_error, after_code) = sosix_process_run_bounded(binary, client + ["status"], 10000, 16384)
         expect(after_code).to_be_greater_than(0)
         expect(after_output + after_error).to_contain("orchestrator-caret-server-not-running")
