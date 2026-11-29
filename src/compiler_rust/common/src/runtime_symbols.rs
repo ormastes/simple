@@ -2720,6 +2720,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_arm_array_get_byte_u32",
     "rt_arm_array_len_u32",
     "rt_debug_exit_success",
+    "rt_perf_dump_sdn",
     "rt_fd_stat_snapshot_v1",
     "rt_file_atomic_write",
     "rt_file_atomic_write_mode",
@@ -2851,6 +2852,11 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_perf_dump_is_in_the_runtime_manifest() {
+        assert!(RUNTIME_SYMBOL_NAMES.contains(&"rt_perf_dump_sdn"));
+    }
 
     #[test]
     fn struct_allocator_pair_is_present_in_core_and_full_manifests() {
