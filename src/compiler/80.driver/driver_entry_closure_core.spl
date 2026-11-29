@@ -1,7 +1,7 @@
 # Shared source loading and entry-closure core. One owner for source scan
 # caches, resolver state and admitted-epoch reads; diagnostics stay in the facade.
 use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable}
-use std.io_runtime.{file_read_nullable, dir_exists, env_get_opt}
+use std.io_runtime.{file_read_nullable, file_read_result, dir_exists, env_get_opt}
 use compiler.common.driver_source_file.{SourceFile, source_file_coverage_identity}
 use compiler.common.module_path_naming.{module_logical_name_from_path, module_canonical_fold_name,
     module_numbered_compiler_candidates_v1}
@@ -1126,6 +1126,13 @@ pub fn _driver_entry_import_module_paths(content: text) -> [text]:
     _g_closure_n_imports = _g_closure_n_imports + 1
     out
 
+pub fn driver_entry_source_read_v1(path: text) -> Result<text, text>:
+    # Nullable IO erases open/read/close/decoding errors. Empty platform source
+    # files are valid, so only the typed error may abort source admission.
+    match file_read_result(path):
+        case Ok(content): Ok(content)
+        case Err(reason): Err("explicit source read failed path='{path}': {reason}")
+
 pub fn _driver_cached_entry_source_scan(path: text) -> (text, [text], [text], bool):
     """Read and scan one physical source at most once during build phase 1."""
     driver_closure_scan_phase_trace("cached_scan:start", path)
@@ -1154,7 +1161,14 @@ pub fn _driver_cached_entry_source_scan(path: text) -> (text, [text], [text], bo
             true)
     var content = ""
     driver_closure_scan_phase_trace("read:start", path)
-    content = if epoch_active: epoch_content else: file_read_nullable(path) ?? ""
+    if epoch_active:
+        content = epoch_content
+    else:
+        match driver_entry_source_read_v1(path):
+            case Ok(read_content): content = read_content
+            # Preserve the compatibility tuple API, but never publish a failed
+            # read as a successful empty scan or keep building a partial graph.
+            case Err(read_error): panic(read_error)
     if _g_spec_prelude_entry_key != "" and key == _g_spec_prelude_entry_key:
         content = driver_spec_prelude_source(content)
     _g_entry_scan_read_count = _g_entry_scan_read_count + 1
@@ -2317,7 +2331,7 @@ fn _driver_file_natively_owns_v1(path: text, module_name: text) -> bool:
     # owning scratch; these process-retained values must outlive this lookup.
     val (content, _, _, _) = _driver_cached_entry_source_scan(path)
     if content == "":
-        eprint("[explicit-source] empty content path={path}")
+        # A successfully read zero-byte platform source owns no declarations.
         return false
     val _platform = host_is_windows_host()
     if transient_array_scope_state_v1() != 0:
@@ -2554,7 +2568,7 @@ pub fn _driver_collect_explicit_compiler_source(p: text) -> [SourceFile]:
         return []
     val (content, _, _, _) = _driver_cached_entry_source_scan(p)
     if content == "":
-        eprint("[explicit-source] empty content path={p}")
+        # Empty source was read successfully; read failures abort above.
         return []
     val aliases = _driver_module_aliases_with_closure(
         p, content, _driver_module_name_from_path(p), true)
