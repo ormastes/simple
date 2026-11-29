@@ -338,3 +338,21 @@ Re-verified **FIXING** on `origin/release/1.0.0` (Linux aarch64, `SIMPLE_LIB=src
 - `test/01_unit/os/drivers/framebuffer/fb_driver_spec.spl` (§2c): now executes all 36 cases (`30 passed, 6 failed`) instead of dying by signal.
 - Still timing out / failing: `js_timer_drain_limit_spec.spl` (90s timeout, rc=124), `browser_session_security_boundary_spec.spl` (45s timeout, rc=124), `browser_session_storage_spec.spl` (45s timeout, rc=124), `timer_test.spl` (`rc=5`, `child-died-by-signal`). Root causes C/D/E and full 42-spec re-sweep remain open.
 
+## Update 2026-11-29 — Lane p3-sweep1j2 (Windows): 2 more 900s-timeout specs fixed, 6 sampled
+
+- **Fixed & verified green on Windows (`SIMPLE_LIB=C:/dev/lanes/p3-we/src C:/dev/keep/seeds/simple-local-20261127l.exe test <spec> --mode=interpreter`):**
+  1. `test/01_unit/lib/fs_driver/fat32_format_spec.spl`: **900s timeout -> `5 total, 5 passed, 0 failed` (`18.1s`, `outcome=OK`)**.
+     - Root cause in `src/lib/nogc_sync_mut/fs_driver/mem_block_device.spl`: `MemBlockDevice.new(70000u64, 512u32)` pre-allocated a flat 35.8 MB `[u8]` via 35.8M `push(0u8)` iterations, and `write_sector` COW-copied the full 35.8 MB array on every sector write (~40 GB copied during `fat32_format`).
+     - Fix: replaced `_mem_bd_bufs` with sparse per-sector `Dict<i64, [u8]>` storage (`_mem_bd_sectors`) + one prebuilt zero sector (`_mem_bd_zero_secs`). Also verified `test/02_integration/storage/fs_image_mount_roundtrip_spec.spl` (`7 total, 7 passed, 0 failed`) and `test/02_integration/storage/dbfs/mem_block_device_spec.spl` (`7 passed, 1 pre-existing typo failure 0xFSu8 at spec line 58; write_to_file 2/2 passed`).
+  2. `test/01_unit/compiler/parser_comparison_chain_not_generic_args_spec.spl`: **900s timeout / Windows 0/6 -> `6 total, 6 passed, 0 failed` (`outcome=OK`)**.
+     - Root cause 1: `WHILE_SOURCE` contained an infinite loop (`var a = 0; while a < 5 or a > (3 - 1): a = a + 1`, where `a = 5` satisfies `5 > 2` forever); changed to `var a = 3; while a < 0 or a > (b - c): a = a - 1` (preserves the exact comparison-chain-with-`> (b - c)` grammar shape while terminating cleanly).
+     - Root cause 2: `compile_source` hardcoded `bin/simple` and `sh -c` without creating `build/test-artifacts`; updated to `dir_create_all("build/test-artifacts")`, `find_simple_binary()`, and direct `process_run(bin, ["run", path])`.
+- **Windows sampled diagnoses (non-browser, remaining open):**
+  - `test/01_unit/os/kernel/timer_test.spl`: completes in `13.0s` (`3 total, 2 passed, 1 failed`: `TscCalSource` no longer defined in `src/os/kernel/arch/x86_64/timer.spl`).
+  - `test/01_unit/os/drivers/input/virtio_input_mmio_contract_spec.spl`: completes in `1.3s` (`8 total, 3 passed, 5 failed`: `unknown extern function: rt_dma_alloc` in hosted seed).
+  - `test/01_unit/lib/common/js_timer_drain_limit_spec.spl`: Example 1 fails (asserts `self.pending_timer_tasks.pop()` in `interpreter_async.spl`/`interpreter_native.spl`, refactored to `interpreter.spl:708`), Examples 2-3 pass, times out at 45s in 1000/4096 timer drain.
+  - `test/01_unit/app/office/sheets/access_controller_spec.spl`: first 7 examples pass, times out at 25s during `UISession` 20x30 viewport snapshot.
+  - `test/01_unit/lib/common/search/unicode_17_0_0_spec.spl`: times out at 25s (18k-line UCD `NormalizationTest.txt` corpus in interpreter).
+  - `test/01_unit/compiler/driver_provider_v1_spec.spl`: times out at 20s.
+- **Status:** `fixing` (partial fixes landed; remaining crypto/JS-timer/OS-extern/browser exclusions stay open).
+

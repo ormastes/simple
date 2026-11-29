@@ -5859,6 +5859,10 @@ int64_t rt_native_eq(int64_t left, int64_t right) {
     return rt_core_enum_eq(left_enum, right_enum, visited, 0);
 }
 
+int64_t rt_value_eq(int64_t left, int64_t right) {
+    return rt_native_eq(left, right);
+}
+
 int64_t rt_string_eq(int64_t left, int64_t right) {
     RtCoreString* a = rt_core_as_string(left);
     RtCoreString* b = rt_core_as_string(right);
