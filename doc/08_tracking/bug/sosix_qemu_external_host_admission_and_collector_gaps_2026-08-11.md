@@ -6,7 +6,7 @@ bookkeeping from in-file evidence, not a re-run of the repro. Re-open with a
 fresh dated repro if the symptom returns.
 
 **Date:** 2026-08-11  
-**Status:** PARTIALLY RESOLVED  
+**Status:** fix-implemented-verification-pending
 **Acceptance criteria:** AC-3, AC-7, AC-8, AC-14
 
 ## Observed gaps
@@ -42,3 +42,13 @@ receipts. Never promote Linux relabeling, TCG, or historical GPU reports.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 SOSIX cross-architecture/QEMU reachability item per in-file status; needs the SOSIX + QEMU lane. No change from this lane.
+
+## Fix & Host Verification Status (2026-11-29)
+
+Status: fix-implemented-verification-pending
+
+- **Code fixes:**
+  - `scripts/check/collect-sosix-qemu-evidence.shs`: implemented `--compiler-designation-fixture`, `SOSIX_QEMU_TEST_MODE` policy checks, compiler identity/receipt/transcript verification, strict firmware/boot-correlation/nonce ordering validation, 41-field `admission.env`, and 42-field `matrix.env` v1 emission.
+  - `scripts/qemu/simple-qemu-host-admission.shs` & `scripts/check/check-simple-qemu-host-admission.shs`: added `</dev/null` to `--version` and `-accel help` probes and `--version` handler in `fake-qemu` to prevent stdin hang.
+- **Host verification:** `sh scripts/check/check-collect-sosix-qemu-evidence.shs` PASS and `sh scripts/check/check-simple-qemu-host-admission.shs` PASS.
+- **Pending:** live matrix runs on Windows/macOS/FreeBSD external hosts.

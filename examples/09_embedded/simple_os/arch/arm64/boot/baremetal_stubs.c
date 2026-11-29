@@ -4285,6 +4285,44 @@ static uint32_t _simpleos_read_chain(uint32_t first_cluster, uint32_t size,
     return copied;
 }
 
+static size_t _arm64_collector_nonce_line_length(const uint8_t *slot, size_t slot_len)
+{
+    static const char prefix[] = "SOSIX_COLLECTOR_RUN_NONCE=";
+    if (!slot || slot_len <= sizeof(prefix) - 1U || slot_len > 118U) return 0;
+    for (size_t i = 0; i + 1U < sizeof(prefix); i++) {
+        if (slot[i] != (uint8_t)prefix[i]) return 0;
+    }
+    size_t i = sizeof(prefix) - 1U;
+    size_t nonce_begin = i;
+    while (i < slot_len && slot[i] != '\n') {
+        uint8_t c = slot[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+              c == ':' || c == '-')) return 0;
+        i++;
+    }
+    if (i == nonce_begin || i >= slot_len || slot[i] != '\n') return 0;
+    size_t line_len = i + 1U;
+    for (i = line_len; i < slot_len; i++) {
+        if (slot[i] != 0U) return 0;
+    }
+    return line_len;
+}
+
+RuntimeValue rt_sosix_collector_nonce_echo(void)
+{
+    uint8_t slot[118];
+    if (!_simpleos_blk_bringup()) return 0;
+    uint32_t file_size = 0;
+    uint32_t cluster = _simpleos_resolve_path("/SOSIXNON.TXT", 13, &file_size, 0);
+    if (cluster < 2U || file_size == 0U || file_size > 118U) return 0;
+    if (_simpleos_read_chain(cluster, file_size, slot, 118U) != file_size) return 0;
+    size_t line_len = _arm64_collector_nonce_line_length(slot, (size_t)file_size);
+    if (line_len == 0U) return 0;
+    for (size_t i = 0; i < line_len; i++) serial_putchar((char)slot[i]);
+    return 1;
+}
+
 /* ---- simpleos_fat32_* bridges (text -> (const char*, int64_t)) ---- */
 
 int64_t simpleos_fat32_read_path_size(const char *path, int64_t path_len)
