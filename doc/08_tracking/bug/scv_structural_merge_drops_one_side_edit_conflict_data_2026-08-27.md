@@ -110,3 +110,15 @@ merge implementation arrived wholesale with PR #7597 after this recording, so
 whether the examples still reproduce is UNKNOWN and execution is the only
 honest answer (blocked on the deployed self-hosted binary). The ownership
 question must be re-resolved against the PR #7597 merge-path owner first.
+
+
+## Update 2026-11-29
+
+Fixed module export visibility in `src/lib/scv/core.spl` and `src/lib/scv/store.spl` (both previously had `export scv_object_path` alone, hiding `scv_repo_exists` and the rest of the store/core APIs under strict visibility) and fixed multi-line `snapshot` commit-ID extraction (`head -1`) in `test/03_system/app/scv/feature/scv_merge_spec.spl`.
+
+Verified on Linux (`SIMPLE_LIB=src bin/simple test ... --mode=interpreter`):
+- `test/02_integration/app/scv_structural_match_spec.spl`: `8/8` passed (`outcome=OK`), including all three previously failing data-loss cases (`gracefully degrades to line merge and logs fallback strategy for kind-line files`, `structural 3-way merge applies disjoint named-anchor edits without conflict`, `structural merge preserves moved function body from left and right edit without conflict`)
+- `test/03_system/app/scv/feature/scv_merge_spec.spl`: `3/3` passed (`outcome=OK`)
+- `test/03_system/app/scv/feature/scv_spec.spl`: `5/5` passed (`outcome=OK`)
+
+Status updated to `closed` in `doc/08_tracking/bug/db/scv_structural_merge_drops_one_side_edit_conflict_data_2026-08-27.sdn`.
