@@ -60,6 +60,8 @@ The [scoped CPU execution receipt](evidence/scoped_processing_domain_chain_cpu_2
 
 Under an admitted live policy, switch in both directions while the previous profile holds a published result. The new owner must reject the old ticket. The old owner must still deliver its result and retire. Inject a missing publication, a rejected trust root, an ABI mismatch, an ambient downgrade, and a failed final owner handoff. The previous owner must accept a fresh operation after every failed activation. For a valid signed profile, prepare an operation with an unsupported epilogue and verify rejection before a ticket or kernel launch. Add an unknown-completion case that verifies the old provider and its buffers remain pinned after switching. Track physical device evidence separately for each route.
 
+The [binding snapshot receipt](evidence/processing_binding_snapshot_cpu_2026-11-30.sdn) verifies that staged plans and issued sessions keep owner-held copies of nested metadata. The native fixture checks commit after caller mutation and rollback after a changed session handle is refused.
+
 ### Collection source qualification
 
 Extend the DF operator matrix with arrays, the standard mutable record list, a project class with the same layout, a project source that mirrors a standard-library path, a borrowed view, and a stateful iterator. Check receiver evaluation count, visit order, the declared result schema, diagnostic behavior, and O0 versus optimized parity. Add an iterator trace for the first element, each step, and an explicit bound. Check that inferred field reads on a mutable or borrowed source require proof before the planner may use direct-array recipes.
