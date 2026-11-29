@@ -129,3 +129,10 @@ candidates for the stale category, and each still needs its own reason recorded.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 reclassification recorded in-file; no spec deleted or weakened per rules. Left as recorded.
+
+## Update 2026-11-29
+
+Re-verified **OPEN** on `origin/release/1.0.0` (Linux aarch64):
+- Symbol presence in `src/`: `lower_module` (111 files), `TreeSitter` (65 files), `MirLowering` (138 files). Of the 6 previously-absent symbols, 3 now match in `src/` (`first_unemitted_call_destination`, `ptx_mir_kind_to_primitive`, `sffi_in_verified_error`), while `is_model_complete`, `resolve_flat_methods`, and `simpleos_forbidden_allocator_symbols_from_names` remain 0.
+- Worked case `SIMPLE_LIB=src bin/simple test test/01_unit/compiler/backend/cuda_source_global_pointer_abi_spec.spl --mode=interpreter` passes (`4 total, 4 passed, 0 failed`, now importing `compiler.mir.mir_lowering.{MirLowering}`), though `src/compiler/50.mir/mir.spl` / `mir_lowering.spl` / `mir_lowering_types.spl` still do not re-export `MirLowering` directly.
+- Full 148-row cluster (`B-spec-api-drift` / `B-spec-source-text-drift`) re-triage remains open.
