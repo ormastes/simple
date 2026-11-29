@@ -5,6 +5,7 @@ import hashlib
 import json
 import pathlib
 import queue
+import re
 import secrets
 import subprocess
 import threading
@@ -66,14 +67,14 @@ def tool_payload(reply):
     return json.loads(tool_text(reply))
 
 
-def protocol(binary, kind, timeout, profile="baseline"):
+def protocol(binary, kind, timeout, profile="baseline", child_environment=None):
     args = [str(binary)] + (["--lsp"] if kind == "lsp" else [])
     messages = queue.Queue()
     # A temporary file prevents a verbose stderr writer from blocking the server.
     import tempfile
     with tempfile.TemporaryFile() as diagnostics:
         process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=diagnostics)
+                                   stderr=diagnostics, env=child_environment)
         threading.Thread(target=read_messages, args=(process.stdout, messages, kind == "lsp"),
                          daemon=True).start()
 
@@ -154,26 +155,29 @@ def protocol(binary, kind, timeout, profile="baseline"):
             if profile == "mcpgdb":
                 require(MCPGDB_REQUIRED_TOOLS.issubset(set(names)), "MCPGDB declared tool catalogue incomplete")
                 send("tools/call", {"name": "workspace_status", "arguments": {}}, 6)
-                workspace = tool_payload(receive(6))
+                workspace_reply = receive(6)
+                print("MCPGDB actual workspace reply: " + json.dumps(workspace_reply))
+                workspace = tool_payload(workspace_reply)
                 require(isinstance(workspace.get("workspace_root"), str) and
                         workspace.get("session_count") == 0 and workspace.get("current_session") == "",
                         "MCPGDB fresh private workspace/session status mismatch")
                 send("tools/call", {"name": "debug_session_list", "arguments": {}}, 7)
-                sessions = tool_payload(receive(7))
+                session_reply = receive(7)
+                print("MCPGDB actual session reply: " + json.dumps(session_reply))
+                sessions = tool_payload(session_reply)
                 require(sessions == [] or (isinstance(sessions, dict) and sessions.get("sessions") == []),
                         "MCPGDB fresh private session list must be empty")
-                print("MCPGDB actual workspace proof: " + json.dumps(workspace))
-                print("MCPGDB actual session proof: " + json.dumps(sessions))
                 checks += 2
                 send("tools/call", {"name": "debug_backend_probe", "arguments": {}}, 4)
-                probe = tool_payload(receive(4))
+                probe_reply = receive(4)
+                print("MCPGDB actual backend reply: " + json.dumps(probe_reply))
+                probe = tool_payload(probe_reply)
                 require(probe.get("status") == "ok" and probe.get("transport") == "gdb-mi2" and
                         probe.get("stdout_eof") is True and probe.get("process_exit_code") == 0 and
                         probe.get("cleanup") == "owned-process-closed", "real GDB MI lifecycle proof missing")
                 output = probe.get("output", "")
                 require(all(marker in output for marker in ("1^done", "2^done", "3^exit")) and
                         ("GNU gdb" in output or "GNU GDB" in output), "real GDB MI output missing")
-                print("MCPGDB actual backend proof: " + json.dumps(probe))
                 checks += 1
                 # This profile intentionally does not admit persistent debugger,
                 # clangd or hardware behavior; they need separate real fixtures.
@@ -296,11 +300,23 @@ def main():
         "baseline", "cmm_lsp", "t32_cli", "t32_mcp", "t32_lsp_mcp",
         "simple_mcp_server", "simple_lsp_mcp_server", "mcpgdb"))
     parser.add_argument("--timeout", type=float, default=30)
+    parser.add_argument("--child-env", action="append", default=[], metavar="NAME=VALUE",
+                        help="explicit clean native child environment; host Python environment is preserved")
     args = parser.parse_args()
     started = time.monotonic()
     passed, checks, error, digest = False, 0, "", ""
     try:
         require(args.timeout > 0, "timeout must be positive")
+        child_environment = None
+        if args.child_env:
+            require(args.kind == "mcp" and args.profile == "mcpgdb", "explicit child env is scoped to MCPGDB")
+            child_environment, names = {}, set()
+            for assignment in args.child_env:
+                key, separator, value = assignment.partition("=")
+                require(separator and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) and
+                        key.casefold() not in names and "\0" not in value, "invalid/duplicate native child environment")
+                names.add(key.casefold())
+                child_environment[key] = value
         binary = args.binary.resolve(strict=True)
         contents = binary.read_bytes()
         digest = hashlib.sha256(contents).hexdigest()
@@ -310,7 +326,7 @@ def main():
         if args.kind == "cli":
             checks = cli(binary, args.timeout, args.profile)
         else:
-            checks = protocol(binary, args.kind, args.timeout, args.profile)
+            checks = protocol(binary, args.kind, args.timeout, args.profile, child_environment)
         passed = True
     except Exception as failure:
         error = f"{type(failure).__name__}: {failure}"

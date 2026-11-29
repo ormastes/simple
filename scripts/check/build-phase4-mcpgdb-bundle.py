@@ -59,7 +59,7 @@ def receipt(path):
     return result
 
 
-def bounded(root, evidence, name, argv, seconds, env, expected_status=0, cwd=None):
+def bounded(root, evidence, name, argv, seconds, env, expected_status=0, cwd=None, child_environment=None):
     """Use the existing Windows Job/POSIX process-group collector unchanged."""
     common = {"output-parent": str(evidence), "log-leaf": name + ".log",
               "receipt-leaf": name + ".env", "max-bytes": "33554432",
@@ -76,11 +76,18 @@ def bounded(root, evidence, name, argv, seconds, env, expected_status=0, cwd=Non
         common["output-parent"] = f"/proc/{os.getpid()}/fd/{descriptor}"
         command = ["perl", helper.as_posix()]
     helper_sha = digest(helper)
+    child_argv = list(map(str, argv))
+    if child_environment is not None:
+        # The host Python collector must not inherit a foreign PYTHONHOME.
+        # Its existing clean-prefix parser supplies only the native child's env.
+        child_argv = ["env", "-i", *(key + "=" + value for key, value in child_environment.items()), *child_argv]
+        if os.name == "nt":
+            common["command-environment"] = "clean-prefix"
     (evidence / (name + ".argv.sdn")).write_text("argv:\n" + "".join(
         "  - " + json.dumps(str(arg)) + "\n" for arg in argv), encoding="utf-8")
     try:
         run = subprocess.run([*command, *(f"--{key}={value}" for key, value in common.items()),
-                              "--", *map(str, argv)], cwd=root if cwd is None else cwd, env=env,
+                              "--", *child_argv], cwd=root if cwd is None else cwd, env=env,
                              **({"pass_fds": (descriptor,)} if descriptor is not None else {}))
     finally:
         if descriptor is not None:
@@ -128,7 +135,7 @@ def source_pool(root):
     return rows
 
 
-def source_binding(root, revision, materialization, evidence, label, environment):
+def source_binding(root, revision, materialization, evidence, label, environment, provider_mode=False):
     require(re.fullmatch("[0-9a-f]{40}", revision), "source revision must be an immutable Git SHA")
     observed = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
     require(observed == revision, "source HEAD differs from pinned revision")
@@ -150,6 +157,8 @@ def source_binding(root, revision, materialization, evidence, label, environment
     owners = ["scripts/check/build-phase4-mcpgdb-bundle.py", "scripts/check/phase4-tool-binary-acceptance.py",
               "scripts/bootstrap/product-overlay.pl", "scripts/bootstrap/lib/BootstrapProductOverlay.pm",
               "scripts/bootstrap/collect-windows-phase2-objects.py"]
+    if provider_mode:
+        owners.append("scripts/check/phase4-gdb-provider.py")
     for relative in owners:
         expected = subprocess.check_output(["git", "rev-parse", "HEAD:" + relative], cwd=root, text=True).strip()
         actual = subprocess.check_output(["git", "hash-object", "--", relative], cwd=root, text=True).strip()
@@ -200,6 +209,26 @@ def windows_gdb_imports(root, evidence, rows, readobj, environment):
             for image, name, kind, value in imports), encoding="utf-8")
 
 
+def restore_provider(root, manifest, manifest_sha, tree_sha, output):
+    """Reuse the signed provider owner's verifier and preserve its full layout."""
+    spec = importlib.util.spec_from_file_location("mcpgdb_gdb_provider", root / "scripts/check/phase4-gdb-provider.py")
+    reader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(reader)
+    manifest = pin(manifest, manifest_sha)
+    data = reader.read_provider(manifest, manifest_sha, tree_sha)
+    require(len(data["native_dlls"]) <= 114, "GDB closure exceeds native bundle row bound")
+    destination = output / "gdb-provider"
+    destination.mkdir()
+    for row in data["files"]:
+        source = reader.contained(manifest.parent, row["path"])
+        copied = reader.contained(destination, row["path"])
+        copied.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, copied)
+    shutil.copy2(manifest, destination / "provider.sdn")
+    reader.read_provider(destination / "provider.sdn", manifest_sha, tree_sha, root=destination)
+    return reader, data, destination
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, required=True)
@@ -207,9 +236,12 @@ def main():
     parser.add_argument("--source-revision", required=True)
     parser.add_argument("--materialization-receipt", type=Path)
     parser.add_argument("--phase", type=int, choices=(3, 4), required=True)
-    parser.add_argument("--gdb", type=Path, required=True)
-    parser.add_argument("--gdb-sha256", required=True)
+    parser.add_argument("--gdb", type=Path)
+    parser.add_argument("--gdb-sha256")
     parser.add_argument("--gdb-dll", action="append", default=[], metavar="SHA256=PATH")
+    parser.add_argument("--gdb-provider-manifest", type=Path)
+    parser.add_argument("--gdb-provider-manifest-sha256")
+    parser.add_argument("--gdb-provider-tree-sha256")
     parser.add_argument("--readobj", type=Path)
     parser.add_argument("--readobj-sha256")
     parser.add_argument("--target", required=True)
@@ -226,7 +258,16 @@ def main():
     require(args.abi == ("msvc" if args.target.endswith("-msvc") else "gnu"), "target/ABI mismatch")
     require((os.name == "nt") == ("windows" in args.target), "bundle target must execute on this host")
     require(len(args.gdb_dll) <= 114, "native manifest dependency bound exceeded")
-    gdb = pin(args.gdb, args.gdb_sha256)
+    provider_mode = args.gdb_provider_manifest is not None
+    if provider_mode:
+        require(os.name == "nt" and args.gdb is None and args.gdb_sha256 is None and not args.gdb_dll,
+                "provider manifest mode is Windows-only and excludes direct GDB/DLL inputs")
+        require(args.gdb_provider_manifest_sha256 and args.gdb_provider_tree_sha256, "both provider pins required")
+    else:
+        require(args.gdb is not None and args.gdb_sha256 is not None and
+                args.gdb_provider_manifest_sha256 is None and args.gdb_provider_tree_sha256 is None,
+                "explicit GDB path/SHA or a fully pinned provider manifest is required")
+    gdb = pin(args.gdb, args.gdb_sha256) if not provider_mode else None
     output = args.output.resolve()
     require(not output.exists(), "output already exists; preserve previous attempt")
     output.mkdir(parents=True)
@@ -234,7 +275,7 @@ def main():
     evidence.mkdir()
     environment = os.environ.copy()
     before = source_binding(root, args.source_revision, args.materialization_receipt,
-                            evidence, "source-before-overlay", environment)
+                            evidence, "source-before-overlay", environment, provider_mode)
     cc = environment.get("CC") or environment.get("SIMPLE_CC")
     require(bool(cc), "explicit target C compiler environment is required")
     cc_path = Path(shutil.which(cc) or cc).resolve(strict=True)
@@ -247,30 +288,58 @@ def main():
     rows, commands, build_failures = [], [], []
     # No ambient GDB discovery or implicit replacement. Explicit dependency bytes
     # are retained and bound; actual MI execution remains the acceptance boundary.
-    gdb_dir = output / "gdb"
-    gdb_dir.mkdir()
-    copied_gdb = gdb_dir / gdb.name
-    shutil.copy2(gdb, copied_gdb)
-    require(digest(copied_gdb) == args.gdb_sha256, "copied GDB differs from its approved pin")
-    rows.append(("gdb", copied_gdb))
-    for index, item in enumerate(args.gdb_dll):
-        expected, path = item.split("=", 1)
-        dependency = pin(Path(path), expected)
-        if os.name == "nt":
+    provider_reader = provider_data = provider_root = None
+    private = output / "private"
+    private.mkdir()
+    if provider_mode:
+        provider_reader, provider_data, provider_root = restore_provider(root, args.gdb_provider_manifest,
+            args.gdb_provider_manifest_sha256, args.gdb_provider_tree_sha256, output)
+        copied_gdb = provider_reader.contained(provider_root, provider_data["gdb_relative"])
+        gdb_dir = copied_gdb.parent
+        rows.append(("gdb", copied_gdb))
+        for index, relative in enumerate(provider_data["native_dlls"]):
+            dependency = provider_reader.contained(provider_root, relative)
             reject_windows_system_dependency(dependency, Path(os.environ["SystemRoot"]))
-        copied = gdb_dir / dependency.name
-        require(not copied.exists(), "duplicate GDB dependency filename")
-        shutil.copy2(dependency, copied)
-        require(digest(copied) == expected, "copied GDB dependency differs from its approved pin")
-        rows.append(("dll_gdb_" + str(index), copied))
-    provider_environment = dict(environment)
+            rows.append(("dll_gdb_" + str(index), dependency))
+    else:
+        gdb_dir = output / "gdb"
+        gdb_dir.mkdir()
+        copied_gdb = gdb_dir / gdb.name
+        shutil.copy2(gdb, copied_gdb)
+        require(digest(copied_gdb) == args.gdb_sha256, "copied GDB differs from its approved pin")
+        rows.append(("gdb", copied_gdb))
+        for index, item in enumerate(args.gdb_dll):
+            expected, path = item.split("=", 1)
+            dependency = pin(Path(path), expected)
+            if os.name == "nt":
+                reject_windows_system_dependency(dependency, Path(os.environ["SystemRoot"]))
+            copied = gdb_dir / dependency.name
+            require(not copied.exists(), "duplicate GDB dependency filename")
+            shutil.copy2(dependency, copied)
+            require(digest(copied) == expected, "copied GDB dependency differs from its approved pin")
+            rows.append(("dll_gdb_" + str(index), copied))
+    # Explicit native child env: no token dump or ambient Python/DLL lookup.
+    provider_environment = {key: os.environ[key] for key in ("SystemRoot", "WINDIR", "OS") if key in os.environ}
+    provider_environment.update(TMP=str(private), TEMP=str(private), TMPDIR=str(private))
     if os.name == "nt":
         require(args.readobj is not None and args.readobj_sha256 is not None, "Windows GDB requires explicit pinned readobj")
         readobj = pin(args.readobj, args.readobj_sha256)
         provider_environment["PATH"] = str(gdb_dir) + os.pathsep + str(Path(os.environ["SystemRoot"]) / "System32")
-        windows_gdb_imports(root, evidence, rows, readobj, provider_environment)
+        if provider_mode:
+            require(provider_data["environment.path_relative"] == provider_data["prefix_relative"] + "/bin" and
+                    provider_data["environment.pythonhome_relative"] == provider_data["prefix_relative"] and
+                    provider_data["environment.python_no_user_site"] == "1" and
+                    provider_data["environment.python_dont_write_bytecode"] == "1" and
+                    provider_data["environment.clear_pythonpath"] is True and
+                    provider_data["environment.clear_pythonstartup"] is True, "provider portable environment contract mismatch")
+            provider_environment.update(PYTHONHOME=str(provider_reader.contained(provider_root, provider_data["prefix_relative"])),
+                                        PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1")
+        windows_gdb_imports(root, evidence, rows, readobj, environment)
         require(digest(readobj) == args.readobj_sha256, "PE import tool changed")
-    bounded(root, evidence, "gdb-version", [copied_gdb, "--version"], 60, provider_environment, cwd=gdb_dir)
+    else:
+        provider_environment["PATH"] = str(gdb_dir) + ":/usr/bin:/bin"
+    bounded(root, evidence, "gdb-version", [copied_gdb, "--version"], 60, environment, cwd=private,
+            child_environment=provider_environment)
     version = (evidence / "gdb-version.log").read_text(encoding="utf-8", errors="replace")
     require("GNU gdb" in version or "GNU GDB" in version, "real GDB version output missing")
     for role, stem in ENTRIES.items():
@@ -307,7 +376,7 @@ def main():
         f"  - role: {json.dumps(role)}\n    error: {json.dumps(error)}\n" for role, error in build_failures), encoding="utf-8")
     require(not build_failures, "one or more native bundle entries failed; independent logs retained")
     require(source_binding(root, args.source_revision, args.materialization_receipt,
-                           evidence, "source-after-overlay", environment) == before,
+                           evidence, "source-after-overlay", environment, provider_mode) == before,
             "consumed source/materialization binding changed during six builds")
     require(digest(cc_path) == cc_sha, "target C compiler changed during six builds")
     runtime_input = output / "runtime-input.sdn"
@@ -330,6 +399,11 @@ def main():
             "      - " + json.dumps(value) + "\n" for value in argv) for role, argv in zip(ENTRIES, commands))
         + "observed_runtime_cache_files:\n" + "".join(
             f"  - path: {json.dumps(path)}\n    sha256: {json.dumps(value)}\n" for path, value in observed_cache), encoding="utf-8")
+    if provider_mode:
+        with runtime_input.open("a", encoding="utf-8") as stream:
+            stream.write(f'gdb_provider_manifest_sha256: {json.dumps(args.gdb_provider_manifest_sha256)}\n'
+                         f'gdb_provider_tree_sha256: {json.dumps(args.gdb_provider_tree_sha256)}\n'
+                         'gdb_provider_data_scope: "full verified private prefix, including Python/GDB data; no persistent debugger admission"\n')
     rows.extend((("producer", compiler), ("runtime_input", runtime_input)))
     require(len(rows) >= 14 and len({str(path) for _, path in rows}) == len(rows), "bundle role/path contract")
     manifest = output / "native-bundle.sdn"
@@ -339,21 +413,26 @@ def main():
     context = dict(provider_environment, MCPGDB_NATIVE_MANIFEST=str(manifest), MCPGDB_NATIVE_MANIFEST_SHA256=digest(manifest),
                    MCPGDB_PRIVATE_ROOT=str(output / "private"), MCPGDB_NATIVE_TARGET=args.target,
                    MCPGDB_NATIVE_ABI=args.abi, MCPGDB_NATIVE_ROOT=str(output))
-    (output / "private").mkdir()
     before_acceptance = [(path, digest(path)) for _, path in rows] + [(manifest, digest(manifest))]
+    child_env_argv = ["--child-env=" + key + "=" + value for key, value in context.items()]
     bounded(root, evidence, "offline-acceptance", [sys.executable, root / "scripts/check/phase4-tool-binary-acceptance.py",
             "--binary", output / ("main.exe" if "windows" in args.target else "main"), "--kind", "mcp",
-            "--profile", "mcpgdb", "--evidence", evidence / "offline-acceptance.sdn"], 180, context,
-            cwd=output / "private")
+            "--profile", "mcpgdb", "--evidence", evidence / "offline-acceptance.sdn", *child_env_argv], 180, environment,
+            cwd=private)
     # The exact real frontend must reject mismatched manifest bytes before any
     # backend process starts. A crash/timeout is not an acceptable negative.
     invalid_context = dict(context, MCPGDB_NATIVE_MANIFEST_SHA256="0" * 64)
     bounded(root, evidence, "reject-manifest-digest", [dict(rows)["server"]], 60,
-            invalid_context, expected_status=1, cwd=output / "private")
+            environment, expected_status=1, cwd=private, child_environment=invalid_context)
     rejection = (evidence / "reject-manifest-digest.log").read_text(encoding="utf-8", errors="replace")
     require("admitted artifact bytes differ" in rejection, "native manifest digest rejection diagnostic missing")
     require(all(digest(path) == expected for path, expected in before_acceptance), "bundle changed during native acceptance")
-    require(digest(compiler) == args.compiler_sha256 and digest(gdb) == args.gdb_sha256, "provider changed")
+    require(digest(compiler) == args.compiler_sha256, "producer changed")
+    if provider_mode:
+        provider_reader.read_provider(provider_root / "provider.sdn", args.gdb_provider_manifest_sha256,
+                                      args.gdb_provider_tree_sha256, root=provider_root)
+    else:
+        require(digest(gdb) == args.gdb_sha256, "source GDB changed")
     print("PASS provisional MCPGDB native offline scope; no full debugger/clangd or selected-runtime-archive admission")
 
 
