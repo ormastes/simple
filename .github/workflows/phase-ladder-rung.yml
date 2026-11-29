@@ -16,6 +16,10 @@ on:
         description: "Build job override; 0 retains the automatic lane default"
         type: number
         default: 0
+      retain_parent_context:
+        description: "Retain bounded Linux self-hosted parent/probe/failure context; diagnostic data only"
+        type: boolean
+        default: false
       diagnostic_seed_plan:
         description: "Explicit reviewed diagnostic retained-seed plan; default preserves normal ladder"
         type: string
@@ -70,6 +74,11 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: ${{ inputs.diagnostic_seed_plan != '' && 64 || 1 }}
+      - name: Verify new Linux parent-retention boundaries once per fresh recipe
+        if: steps.sel.outputs.on == 'true' && inputs.retain_parent_context && inputs.fresh && inputs.rung == 1 && inputs.diagnostic_seed_plan != '' && matrix.platform == 'linux-x86_64'
+        run: |
+          mkdir -p build/ladder/evidence
+          python3 scripts/bootstrap/tests/test_ladder_parent_retention.py > build/ladder/evidence/parent-retention-checker.log 2>&1
       - name: Select build jobs
         if: steps.sel.outputs.on == 'true'
         id: build_jobs
@@ -208,6 +217,7 @@ jobs:
           SIMPLE_BOOTSTRAP_MAX_BUILD_JOBS: ${{ steps.build_jobs.outputs.count }}
           SIMPLE_NATIVE_FILE_TIMING: 1
           PHASE_LADDER_DIAGNOSTIC_SEED_PLAN: ${{ inputs.diagnostic_seed_plan }}
+          PHASE_LADDER_RETAIN_PARENT_CONTEXT: ${{ inputs.retain_parent_context && '1' || '' }}
         run: |
           if [ "${{ matrix.platform }}" = windows-x86_64 ]; then
             . scripts/setup/windows-gitbash-bootstrap-env.shs
@@ -284,6 +294,17 @@ jobs:
             ;;
           esac
           exit "$rc"
+      - name: Finalize opted-in Linux parent evidence (separate evidence gate)
+        if: always() && steps.sel.outputs.on == 'true' && inputs.retain_parent_context && matrix.platform == 'linux-x86_64'
+        run: |
+          context="$PWD/build/ladder/evidence/parent-context"
+          if [ -f build/ladder/evidence/parent-retention-init-failure.sdn ]; then
+            echo 'evidence_admission: BLOCKED (init failed; compiler status unchanged)' >&2
+            exit 1
+          fi
+          [ -d "$context" ] || exit 0
+          python3 scripts/bootstrap/lib/retain-ladder-parent-attempt.py finalize --context "$context" --parent-log "$PWD/build/ladder/evidence/step.log"
+          python3 scripts/bootstrap/lib/retain-ladder-parent-attempt.py gate --context "$context"
       - name: Retain tiny attempt receipts (no compiler or cache)
         if: always() && steps.sel.outputs.on == 'true'
         uses: actions/upload-artifact@v6

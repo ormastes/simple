@@ -14,7 +14,47 @@ threads=${2:-4}
 exe=
 case $platform in windows-*) exe=.exe ;; esac
 
-picked=$(sh scripts/bootstrap/resolve-bootstrap-compiler.shs --platform "$platform") || {
+# Diagnostic-only, explicit Linux self-hosted parent context. Private resolver,
+# spill and ICE roots are outside every recursively uploaded artifact root.
+parent_context=
+parent_helper=scripts/bootstrap/lib/retain-ladder-parent-attempt.py
+parent_record() {
+  [ -n "$parent_context" ] || return 0
+  parent_operation=$1; shift
+  python3 "$parent_helper" "$parent_operation" --context "$parent_context" "$@" \
+    >> "$parent_context/collector.log" 2>&1 ||
+    printf 'operation: %s\n' "$parent_operation" >> "$parent_context/record-errors.log"
+  return 0
+}
+parent_exit() {
+  parent_status=$?
+  trap - 0
+  parent_record controller-end --rc "$parent_status"
+  parent_record collect --parent-log "$(pwd)/build/ladder/evidence/step.log"
+  exit "$parent_status"
+}
+set --
+case "$platform:${PHASE_LADDER_PARENT_PHASE:-}" in
+  linux-x86_64:[1-4])
+    parent_context=$(pwd)/build/ladder/evidence/parent-context
+    if python3 "$parent_helper" init --context "$parent_context" --workspace "$(pwd)" \
+        --phase "$PHASE_LADDER_PARENT_PHASE"; then
+      parent_private=$(cat "$parent_context/private-root.txt")
+      PHASE_LADDER_PARENT_CONTEXT=$parent_context
+      TMPDIR=$parent_private/tmp
+      export PHASE_LADDER_PARENT_CONTEXT TMPDIR
+      if [ -z "${SIMPLE_ICE_ROOT:-}" ]; then SIMPLE_ICE_ROOT=$parent_private/ice; export SIMPLE_ICE_ROOT; fi
+      set -- --work-dir "$parent_private/resolver"
+      trap parent_exit 0
+    else
+      printf 'status: incomplete\nreason: parent-context-init-failed\n' \
+        > build/ladder/evidence/parent-retention-init-failure.sdn
+      parent_context=
+    fi
+    ;;
+esac
+
+picked=$(sh scripts/bootstrap/resolve-bootstrap-compiler.shs --platform "$platform" "$@") || {
   echo "No previous compiler qualified; using the Rust seed"
   exit 1
 }
@@ -22,6 +62,7 @@ compiler=${picked% *}
 # An absolute path: macOS native-build cannot resolve a relative invoking exe.
 case $compiler in /*|[A-Za-z]:*) ;; *) compiler=$(pwd)/$compiler ;; esac
 phase=${picked##* }
+parent_record selected --candidate "$compiler" --phase "$phase"
 # A release package payload needs SIMPLE_ASSET_ROOT; the resolver exported it
 # only inside its own $(...) subshell.
 if [ -f "$(dirname "$compiler")/../PHASE" ]; then
@@ -65,14 +106,27 @@ fi
 case $platform in
   windows-*) set -- "$@" --source src/os --source src/package_ownership --source src/compositions ;;
 esac
-RUST_LOG=error SIMPLE_MONO_ROOT_DISCOVERY=1 SIMPLE_BOOTSTRAP=1 SIMPLE_SCV_INVENTORY_COLD_INIT=1 SIMPLE_PARSE_SHARDING=1 \
-  "$compiler" native-build \
+set -- "$compiler" native-build \
   --source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled \
   --source src/compiler --source src/app --source src/lib --source src/plugins "$@" \
   --entry-closure --entry src/app/cli/bootstrap_main.spl \
   --mode dynload --low-memory --threads "$threads" --cache-dir "$cache" --output "$out"
+if [ -n "$parent_context" ]; then
+  # -- separates the exact compiler argv from the collector's own arguments.
+  python3 "$parent_helper" native-start --context "$parent_context" -- "$@" \
+    >> "$parent_context/collector.log" 2>&1 ||
+    printf 'operation: native-start\n' >> "$parent_context/record-errors.log"
+fi
+RUST_LOG=error SIMPLE_MONO_ROOT_DISCOVERY=1 SIMPLE_BOOTSTRAP=1 SIMPLE_SCV_INVENTORY_COLD_INIT=1 SIMPLE_PARSE_SHARDING=1 "$@"
 rc=$?
-if [ "$rc" -ne 0 ] || ! "./$out" --version; then
+parent_record native-end --rc "$rc"
+version_rc=0
+if [ "$rc" -eq 0 ]; then
+  "./$out" --version
+  version_rc=$?
+  parent_record output-version-end --rc "$version_rc"
+fi
+if [ "$rc" -ne 0 ] || [ "$version_rc" -ne 0 ]; then
   echo "Phase $next build with $compiler failed (rc=$rc); falling back to the Rust seed"
   exit 1
 fi

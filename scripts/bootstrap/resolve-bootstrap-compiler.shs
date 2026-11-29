@@ -96,6 +96,16 @@ mkdir -p "$work_dir" || exit 2
 # evidence. Raw stderr is temporary; only bounded, redacted diagnostics survive.
 diagnostic_dir=$(mktemp -d "$work_dir/diagnostics.XXXXXX") || exit 2
 diagnostic_index=0
+parent_context=${PHASE_LADDER_PARENT_CONTEXT:-}
+parent_record() {
+  [ -n "$parent_context" ] || return 0
+  parent_operation=$1; shift
+  python3 "$script_root/scripts/bootstrap/lib/retain-ladder-parent-attempt.py" \
+    "$parent_operation" --context "$parent_context" "$@" \
+    >> "$parent_context/collector.log" 2>&1 ||
+    printf 'operation: %s\n' "$parent_operation" >> "$parent_context/record-errors.log"
+  return 0
+}
 record_operation() {
   diagnostic_index=$((diagnostic_index + 1))
   diagnostic_prefix="$diagnostic_dir/$diagnostic_index-$1"
@@ -133,8 +143,13 @@ qualifies() {
   # SCV takes the compiler's CWD as its admission root, not its Git ancestor.
   # Preserve the caller-facing candidate spelling but execute absolute paths
   # from the actual checkout root, including subdirectory invocations.
+  parent_record candidate --candidate "$candidate_path"
   version_status=0
-  (CDPATH= cd -- "$checkout_root" && "$candidate_path" --version) >/dev/null 2>"$diagnostic_dir/version.raw" || version_status=$?
+  version_stdout=/dev/null
+  [ -z "$parent_context" ] || version_stdout=$diagnostic_dir/version-$diagnostic_index.stdout
+  (CDPATH= cd -- "$checkout_root" && "$candidate_path" --version) >"$version_stdout" 2>"$diagnostic_dir/version.raw" || version_status=$?
+  parent_record version --candidate "$candidate_path" --rc "$version_status" \
+    --stdout "$version_stdout" --stderr "$diagnostic_dir/version.raw"
   version_class=success
   [ "$version_status" -eq 0 ] || version_class=candidate_version_failed
   record_operation candidate-version "$candidate_path" "$version_status" "$version_class" "$diagnostic_dir/version.raw"
@@ -151,16 +166,21 @@ qualifies() {
   probe=$(CDPATH= cd -- "$probe" && pwd -P) || return 1
   printf '%s\n' "$probe_source/hello.spl" > "$probe/source-path"
   printf 'fn main():\n    print "bootstrap-compiler-probe"\n' > "$probe_source/hello.spl"
+  parent_record probe --candidate "$candidate_path" --probe "$probe" --source "$probe_source/hello.spl" -- \
+    "$candidate_path" native-build "$probe_source/hello.spl" -o "$probe/hello$exe"
   # Match the phase-ladder Hello check. The one-file probe exercises codegen
   # and linking without depending on the candidate's multi-file worker pool.
+  probe_build_status=0
   (CDPATH= cd -- "$checkout_root" &&
     SIMPLE_CACHE_SCOPE="bootstrap-compiler-${probe_source##*/}" \
     SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 \
-    "$candidate_path" native-build "$probe_source/hello.spl" -o "$probe/hello$exe") >"$probe/build.log" 2>&1 || {
+    "$candidate_path" native-build "$probe_source/hello.spl" -o "$probe/hello$exe") >"$probe/build.log" 2>&1 || probe_build_status=$?
+  [ -z "$parent_context" ] || printf '%s\n' "$probe_build_status" > "$probe/build-exit-status"
+  if [ "$probe_build_status" -ne 0 ]; then
     printf 'resolve-bootstrap-compiler: %s failed the hello build:\n' "$cand" >&2
     tail -5 "$probe/build.log" >&2
     return 1
-  }
+  fi
   probe_run_status=0
   (CDPATH= cd -- "$checkout_root" && "$probe/hello$exe") >"$probe/run.log" 2>"$probe/run.stderr" || probe_run_status=$?
   printf '%s\n' "$probe_run_status" > "$probe/run-exit-status"
