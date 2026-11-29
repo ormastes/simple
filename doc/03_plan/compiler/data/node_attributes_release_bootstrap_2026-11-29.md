@@ -107,6 +107,16 @@ with a missing-provider negative case. Save the link inputs and PE imports
 to establish that the host backend is linked into the CLI and that selected
 non-host backends are supplied by their DLLs.
 
+The release tree currently has no `src/plugins/backend_*/provider_entry.spl`
+entries, which are the inputs the unified SHS runner discovers. The existing
+Windows C backend DLL loads through the OS but lacks the compiler loader's
+`simple_backend_plugin_v1` export. The generic ABI shim exports that symbol
+and advertises no compile roles. Wire each selected backend to its actual
+compile operations through the existing plugin ABI and build owner, then
+require DLL production during Phase 4. Qualify a supported compile request
+through the resulting provider, as well as rejection of the legacy DLL
+without the ABI entry.
+
 For P3, require capture from the actual debug compiler on a known compilation
 path. Record the executable hash, capture provider and a nonzero set of
 expected events. The Windows DLL trace fixture can separately qualify a
