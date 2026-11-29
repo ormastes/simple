@@ -1724,3 +1724,9 @@ unit:tools/simple_os_primary_spec.spl
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 pre-existing divergence stepped over; record only.
+
+## Update 2026-11-29
+
+- **Lane:** 2A (`tracking-clobbers`), audited on `release/1.0.0` (`3a5451c3463`).
+- **Guard & legacy tree retirement:** `test/unit/` and `test/integration/` no longer exist (consolidated into `test/01_unit/` and `test/02_integration/` via PRs #7927-#7934), and `scripts/check/check-test-tree-divergence.shs` + baselines were retired in `abb2fe62cc6` / PR #7935 (`cf05511bb47`, 2026-11-09).
+- **Status:** `closed-obsolete`.
