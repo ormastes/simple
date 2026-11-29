@@ -17,8 +17,10 @@ pub struct AsyncInitRegistryV1:
     epoch: i64
     producer_attempts: Dict<text, i64>
 
+# @allow(primitive_api) keeps the attribute identity and owner-issued counters used for completion fencing.
 pub struct AsyncInitProducerPermitV1:
-    key: text
+    node: NodeRegionHandleV1
+    attr: text
     epoch: i64
     attempt: i64
 
@@ -45,16 +47,23 @@ pub fn async_init_declare_v1(reg: AsyncInitRegistryV1, arena: i64, generation: i
         case Ok(table): Ok(async_init_with_cells_v1(reg, table))
         case Err(why): Err("E_ASYNC_INIT_DUPLICATE: " + why)
 
-pub fn async_init_claim_v1(reg: AsyncInitRegistryV1, arena: i64, generation: i64, node: i64, attr: text,
+# @allow(primitive_api) takes the attribute and type identities from the phase-cell sidecar and the attempt from its owner.
+pub fn async_init_claim_v1(reg: AsyncInitRegistryV1, owner: NodeRegionTableV1, node: NodeRegionHandleV1, attr: text,
                            declared_type: text, producer_type: text, attempt: i64) -> Result<(AsyncInitRegistryV1, AsyncInitProducerPermitV1), text>:
+    async_init_validate_node_v1(owner, node)?
     if attempt < 0:
         return Err("E_ASYNC_INIT_STALE: invalid producer attempt {attempt}")
-    val declared = async_init_declare_v1(reg, arena, generation, node, attr, declared_type, producer_type)?
-    val key = async_init_key_v1(arena, generation, node, attr)
+    val declared = async_init_declare_v1(reg, node.table_id, node.node_generation, node.node_id, attr, declared_type, producer_type)?
+    val key = async_init_key_v1(node.table_id, node.node_generation, node.node_id, attr)
     var attempts = reg.producer_attempts
     attempts[key] = attempt
     val claimed = AsyncInitRegistryV1(cells: declared.cells, epoch: reg.epoch, producer_attempts: attempts)
-    Ok((claimed, AsyncInitProducerPermitV1(key: key, epoch: reg.epoch, attempt: attempt)))
+    Ok((claimed, AsyncInitProducerPermitV1(node: node, attr: attr, epoch: reg.epoch, attempt: attempt)))
+
+fn async_init_validate_node_v1(owner: NodeRegionTableV1, node: NodeRegionHandleV1) -> Result<bool, text>:
+    match owner.validate_handle(node):
+        case Ok(_): Ok(true)
+        case Err(why): Err("E_ASYNC_INIT_STALE: " + why)
 
 fn async_init_fence_v1(reg: AsyncInitRegistryV1, key: text, epoch: i64) -> Result<bool, text>:
     if epoch != reg.epoch:
@@ -75,24 +84,30 @@ pub fn async_init_fail_v1(reg: AsyncInitRegistryV1, key: text, epoch: i64, reaso
     val settled = phase_cell_fail_v1(reg.cells, key, reason)?
     Ok((async_init_with_cells_v1(reg, settled.0), settled.1))
 
-fn async_init_check_permit_v1(reg: AsyncInitRegistryV1, permit: AsyncInitProducerPermitV1) -> Result<bool, text>:
-    async_init_fence_v1(reg, permit.key, permit.epoch)?
-    if not reg.producer_attempts.contains_key(permit.key) or reg.producer_attempts[permit.key] != permit.attempt:
-        return Err("E_ASYNC_INIT_STALE: '{permit.key}' does not have producer attempt {permit.attempt}")
-    Ok(true)
+fn async_init_check_permit_v1(reg: AsyncInitRegistryV1, owner: NodeRegionTableV1, permit: AsyncInitProducerPermitV1) -> Result<text, text>:
+    val node = permit.node
+    val key = async_init_key_v1(node.table_id, node.node_generation, node.node_id, permit.attr)
+    async_init_fence_v1(reg, key, permit.epoch)?
+    async_init_validate_node_v1(owner, node)?
+    if not reg.producer_attempts.contains_key(key) or reg.producer_attempts[key] != permit.attempt:
+        return Err("E_ASYNC_INIT_STALE: '{key}' does not have producer attempt {permit.attempt}")
+    Ok(key)
 
-pub fn async_init_publish_claimed_v1(reg: AsyncInitRegistryV1, permit: AsyncInitProducerPermitV1, value: text) -> Result<(AsyncInitRegistryV1, [text]), text>:
-    async_init_check_permit_v1(reg, permit)?
-    val settled = phase_cell_publish_v1(reg.cells, permit.key, value)?
+# @allow(primitive_api) the shared phase cell publishes a value identity and returns waiter identities.
+pub fn async_init_publish_claimed_v1(reg: AsyncInitRegistryV1, owner: NodeRegionTableV1, permit: AsyncInitProducerPermitV1, value: text) -> Result<(AsyncInitRegistryV1, [text]), text>:
+    val key = async_init_check_permit_v1(reg, owner, permit)?
+    val settled = phase_cell_publish_v1(reg.cells, key, value)?
     Ok((async_init_with_cells_v1(reg, settled.0), settled.1))
 
-pub fn async_init_fail_claimed_v1(reg: AsyncInitRegistryV1, permit: AsyncInitProducerPermitV1, reason: text) -> Result<(AsyncInitRegistryV1, [text]), text>:
-    async_init_check_permit_v1(reg, permit)?
-    val settled = phase_cell_fail_v1(reg.cells, permit.key, reason)?
+# @allow(primitive_api) the shared phase cell records a diagnostic reason and returns waiter identities.
+pub fn async_init_fail_claimed_v1(reg: AsyncInitRegistryV1, owner: NodeRegionTableV1, permit: AsyncInitProducerPermitV1, reason: text) -> Result<(AsyncInitRegistryV1, [text]), text>:
+    val key = async_init_check_permit_v1(reg, owner, permit)?
+    val settled = phase_cell_fail_v1(reg.cells, key, reason)?
     Ok((async_init_with_cells_v1(reg, settled.0), settled.1))
 
-pub fn async_init_cancel_claimed_v1(reg: AsyncInitRegistryV1, permit: AsyncInitProducerPermitV1) -> Result<(AsyncInitRegistryV1, [text]), text>:
-    async_init_fail_claimed_v1(reg, permit, "cancelled")
+# @allow(primitive_api) returns the shared phase cell's waiter identities and error diagnostic.
+pub fn async_init_cancel_claimed_v1(reg: AsyncInitRegistryV1, owner: NodeRegionTableV1, permit: AsyncInitProducerPermitV1) -> Result<(AsyncInitRegistryV1, [text]), text>:
+    async_init_fail_claimed_v1(reg, owner, permit, "cancelled")
 
 # Cancellation is a terminal failure with the reason "cancelled"; waiters are
 # released exactly as for any other failure.
