@@ -1,0 +1,80 @@
+# @req NFR-006
+# Core Simple interpreter hot-path microbenchmark (Lane D).
+# Measures exact internal bottlenecks before and after optimization edits.
+
+use std.spec.{describe, it, expect, step}
+use compiler.core.interpreter.value.{
+    val_reset, val_init_cache, val_make_struct, val_make_int, val_get_int,
+    val_struct_upsert_field, val_struct_find_field_idx,
+    val_struct_get_field, val_struct_get_field_idx
+}
+use compiler.core.interpreter.hashmap.{HM_SIZE, SCOPE_HM_SIZE, hm_hash_text, hm_make_global_buckets}
+
+extern fn rt_time_now_unix_micros() -> i64
+
+describe "Core Simple interpreter hot-path budgets":
+    it "benchmarks large struct field upsert and lookup scaling":
+        step("Upsert and look up 250 fields on a core interpreter struct value")
+        val_reset()
+        val_init_cache()
+        val sv = val_make_struct("BigRow", [], [])
+        val t1 = rt_time_now_unix_micros()
+        var k: i64 = 0
+        while k < 250:
+            val_struct_upsert_field(sv, "field_{k}", val_make_int(k * 3))
+            k = k + 1
+        var sum: i64 = 0
+        k = 0
+        while k < 250:
+            val idx = val_struct_find_field_idx(sv, "field_{k}")
+            expect(idx >= 0).to_equal(true)
+            sum = sum + val_get_int(val_struct_get_field_idx(sv, idx))
+            k = k + 1
+        k = 0
+        while k < 250:
+            sum = sum + val_get_int(val_struct_get_field(sv, "field_{k}"))
+            k = k + 1
+        val dt_struct = rt_time_now_unix_micros() - t1
+        print "[hotpath-bench] val_struct_upsert_find_250: {dt_struct} us (sum={sum})"
+        expect(sum).to_equal(186750)
+        expect(dt_struct >= 0).to_equal(true)
+
+    it "benchmarks chained symbol hashmap probe cost at 800 entries":
+        step("Populate an HM_SIZE-bucket chained table with 800 symbol keys and probe 4 rounds")
+        var keys: [text] = []
+        var i: i64 = 0
+        while i < 800:
+            keys.push("sym_module_fn_{i}")
+            i = i + 1
+        val t0 = rt_time_now_unix_micros()
+        var buckets = hm_make_global_buckets()
+        var nexts: [i64] = []
+        var entry_keys: [text] = []
+        i = 0
+        while i < keys.len():
+            val key = keys[i]
+            val b = hm_hash_text(key) % HM_SIZE
+            nexts.push(buckets[b])
+            buckets[b] = entry_keys.len()
+            entry_keys.push(key)
+            i = i + 1
+        var total_steps: i64 = 0
+        var hits: i64 = 0
+        var r: i64 = 0
+        while r < 4:
+            var j: i64 = 0
+            while j < keys.len():
+                val q = keys[j]
+                var cur = buckets[hm_hash_text(q) % HM_SIZE]
+                while cur >= 0:
+                    total_steps = total_steps + 1
+                    if entry_keys[cur] == q:
+                        hits = hits + 1
+                        break
+                    cur = nexts[cur]
+                j = j + 1
+            r = r + 1
+        val dt = rt_time_now_unix_micros() - t0
+        print "[hotpath-bench] hashmap_chain_probe_800: {dt} us (buckets={HM_SIZE}, scope_buckets={SCOPE_HM_SIZE}, steps={total_steps})"
+        expect(hits).to_equal(3200)
+        expect(dt >= 0).to_equal(true)
