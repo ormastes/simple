@@ -1,4 +1,4 @@
-/* Authored NOT_RUN. Requires actual Linux user/PID namespace support; denied
+/* Requires actual Linux user/PID namespace support; denied
  * unshare is failure/blocking evidence, never a skip or synthetic pass.
  * Each case gets a fresh real PID1 process, not a fake getpid provider. */
 #if !defined(__linux__)
@@ -188,7 +188,11 @@ static void run_namespace_case(const char *path, int which) {
     assert(flock(fd, LOCK_UN) == 0 && close(fd) == 0);
 }
 int main(void) {
-    char root[] = "/tmp/simple-lock-origin-XXXXXX";
+    const char *tmpdir = getenv("TMPDIR");
+    if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
+    char root[192];
+    int root_len = snprintf(root, sizeof(root), "%s/simple-lock-origin-XXXXXX", tmpdir);
+    assert(root_len > 0 && (size_t)root_len < sizeof(root));
     assert(mkdtemp(root));
     char path[256];
     assert(snprintf(path, sizeof(path), "%s/parent.lock", root) > 0);
