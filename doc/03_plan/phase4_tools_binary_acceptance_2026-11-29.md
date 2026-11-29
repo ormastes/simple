@@ -297,3 +297,16 @@ the selection receipt. Hashes, ownership/tree markers, no-replace publication,
 resource limits and failure gates are unchanged. Real owner probes on both
 Windows ABIs are a separate diagnostic, and the compiler's relative-path
 handoff contract still needs a proper source repair if this is confirmed.
+
+Controlled attempt 46270533609 retained the exact absolute argument
+D:/a/simple/simple/build/phase4-tools/cache/t32_mcp, but its worker exited
+with Windows status 0xC0000005 before any MIR verdict. It does not establish
+successful claim publication or disprove a long-path problem: this distinct
+frontend crash prevented observing that boundary. PR 12755 remains pending;
+do not represent the cache-path experiment as a verified publication fix.
+
+### Absolute-cache tool builds (7a299f45be48, 2026-11-30)
+- T32 CLI run 46275013365 and serial MCP run 46275018935: host MSVC and real GNU Hello qualification passed; native tool build failed with worker status 0xC0000005 after load_sources. Both recorded zero HIR/MIR claims and published no accepted tool binary.
+- Selected ledgers were absolute D:/a/simple/simple/build/phase4-tools/cache/<tool>/default/hir/mir-queue-* paths. These attempts no longer expose the earlier relative ledger publication error; they stop earlier at a producer crash, so they do not establish successful tool compilation.
+- Retained worker stderr also reports empty explicit-source content under SCV snapshots. This is an investigation lead, not an established cause. Evidence: build/phase4-absolute-final/{cli,serial}/ retained artifacts.
+- SJ 46275023630 and test runner 46274932728 remain pending at this observation. No unchanged retries queued.
