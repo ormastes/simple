@@ -3,12 +3,16 @@
 
 Persists the exact seven rejection and two Windows cleanup assertions already
 run during checker review. It imports the checker API, not a duplicate writer.
+Three cycle-1 GNU unwind graph regressions additionally reject wrong targets,
+missing children and duplicate retained children.
 """
 from __future__ import annotations
 
 import importlib.util
+import copy
 from pathlib import Path
 import subprocess
+import struct
 import tempfile
 import unittest
 from unittest import mock
@@ -121,6 +125,42 @@ class OwnedCleanupTests(unittest.TestCase):
 
     def test_taskkill_oserror_still_kills_and_waits_for_direct_child(self):
         self.check_tree_failure(OSError("taskkill unavailable"))
+
+
+class GnuUnwindGraphTests(unittest.TestCase):
+    """Checker-only graph models of the actual cycle-1 GNU relocation layout."""
+
+    def setUp(self):
+        text = dict(name=".text$function", index=1, flags=0x1000, size=17,
+                    data=bytes(17), relocations=[])
+        xdata = dict(name=".xdata$function", index=2, flags=0x1000, size=8,
+                     data=bytes(8), relocations=[])
+        pdata = dict(name=".pdata$function", index=3, flags=0x1000, size=12,
+                     data=struct.pack("<III", 0, 17, 0), relocations=[
+                         dict(address=0, kind=3, target=0),
+                         dict(address=4, kind=3, target=0),
+                         dict(address=8, kind=3, target=1)])
+        text_symbol = dict(name=text["name"], section=1, storage=3, value=0)
+        xdata_symbol = dict(name=xdata["name"], section=2, storage=3, value=0)
+        function = dict(name="function", section=1, storage=2, value=0)
+        self.object = dict(sections=[text, xdata, pdata], selection={1: 2, 2: 2, 3: 2},
+                           symbols=[text_symbol, xdata_symbol, function],
+                           primary={0: text_symbol, 1: xdata_symbol, 2: function})
+
+    def test_wrong_unwind_relocation_group_is_rejected(self):
+        self.object["sections"][2]["relocations"][2]["target"] = 0
+        with self.assertRaisesRegex(CHECKER.CheckFailure, "different function/group"):
+            CHECKER.gnu_unwind_group(self.object, "function", completed=False)
+
+    def test_dropped_unwind_contribution_is_rejected(self):
+        del self.object["sections"][1]
+        with self.assertRaisesRegex(CHECKER.CheckFailure, "exactly one .xdata"):
+            CHECKER.gnu_unwind_group(self.object, "function", completed=False)
+
+    def test_duplicate_retained_unwind_contribution_is_rejected(self):
+        self.object["sections"].append(copy.deepcopy(self.object["sections"][1]))
+        with self.assertRaisesRegex(CHECKER.CheckFailure, "exactly one .xdata"):
+            CHECKER.gnu_unwind_group(self.object, "function", completed=False)
 
 
 if __name__ == "__main__":

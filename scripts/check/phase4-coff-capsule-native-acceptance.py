@@ -283,6 +283,14 @@ def inspect_capsule(inputs: list[dict], output: dict, public: set[str], *, base:
     if weak:
         require(any(s["storage"] == 105 for obj in inputs for s in obj["symbols"]), "weak fixture emitted no actual weak record")
         require(not any(s["storage"] == 105 for s in output["symbols"]), "resolved weak record remains unresolved")
+        callers = [obj for obj in inputs if any(s["name"] == "capsule_public_weak_entry" and s["section"] > 0 for s in obj["symbols"])]
+        references = [r for obj in callers for section in obj["sections"] for r in section["relocations"] if r["name"] == "capsule_weak_alias"]
+        require(len(references) == 1, "weak fixture lacks actual cross-object weak-name relocation")
+        strong = any(s["name"] == "capsule_weak_alias" and s["storage"] == 2 and s["section"] > 0 for obj in inputs for s in obj["symbols"])
+        expected_target = "capsule_weak_alias" if strong else "capsule_weak_target"
+        entry = next(s for s in defined if s["name"] == "capsule_public_weak_entry")
+        rewritten = [r for r in output["sections"][entry["section"] - 1]["relocations"] if r["address"] == references[0]["address"] and r["kind"] == references[0]["kind"]]
+        require(len(rewritten) == 1 and rewritten[0]["name"] == expected_target and rewritten[0]["addend"] == references[0]["addend"], "weak caller relocation did not select the strong/fallback definition")
     output_names = {s["name"] for s in output["symbols"]}
     expected_significant = Counter(name for obj in inputs for name in addrsig_names(obj) if name in output_names)
     actual_significant = Counter(addrsig_names(output))
@@ -290,6 +298,55 @@ def inspect_capsule(inputs: list[dict], output: dict, public: set[str], *, base:
     return {"public_definitions": sorted(actual_public), "private_definition_count": len(private),
             "private_static_verified": True, "relocation_addend_four_verified": bool(output_addends),
             "addrsig_identities_verified": True, "addrsig_entry_count": sum(actual_significant.values())}
+
+
+def gnu_unwind_group(object: dict, key: str, *, completed: bool) -> dict:
+    def section(prefix):
+        matches = [s for s in object["sections"] if s["name"] == prefix + "$" + key]
+        require(len(matches) == 1, f"GNU unwind group {key}: expected exactly one {prefix} contribution")
+        value = matches[0]
+        if completed:
+            require(not value["flags"] & 0x1000, "GNU unwind COMDAT selection remains incomplete")
+        else:
+            require(value["flags"] & 0x1000 and object["selection"].get(value["index"]) == 2, "GNU unwind key does not own an ANY COMDAT")
+        return value
+
+    text, pdata, xdata = section(".text"), section(".pdata"), section(".xdata")
+    owners = [s for s in object["symbols"] if s["name"] == key and s["section"] == text["index"] and s["storage"] == (3 if completed else 2)]
+    require(len(owners) == 1 and owners[0]["value"] == 0, "GNU unwind key is not the selected function definition")
+    require(pdata["size"] == 12 and len(pdata["relocations"]) == 3 and xdata["size"] >= 4, "GNU unwind record layout mismatch")
+    for ri, relocation in enumerate(pdata["relocations"]):
+        target = object["primary"][relocation["target"]]
+        expected = xdata if ri == 2 else text
+        require(relocation["address"] == ri * 4 and relocation["kind"] == 3, "GNU unwind relocation layout mismatch")
+        require(target["section"] == expected["index"] and target["name"] == expected["name"] and target["storage"] == 3 and target["value"] == 0, "GNU unwind relocation references a different function/group")
+    begin, end, unwind = struct.unpack("<III", pdata["data"])
+    require(begin == 0 and unwind == 0 and 0 < end <= text["size"], "GNU unwind begin/end addends mismatch")
+    return {"key": key, "function_section": text["index"], "pdata_section": pdata["index"],
+            "xdata_section": xdata["index"], "function_sha256": hashlib.sha256(text["data"]).hexdigest(),
+            "pdata_sha256": hashlib.sha256(pdata["data"]).hexdigest(), "xdata_sha256": hashlib.sha256(xdata["data"]).hexdigest()}
+
+
+def gnu_unwind_inventory(inputs: list[dict], output: dict | None = None) -> dict:
+    groups = []
+    for object in inputs:
+        for symbol in object["symbols"]:
+            if symbol["storage"] != 2 or symbol["section"] <= 0:
+                continue
+            section = object["sections"][symbol["section"] - 1]
+            key = symbol["name"]
+            if section["name"] == ".text$" + key and any(s["name"] == ".pdata$" + key for s in object["sections"]):
+                groups.append(gnu_unwind_group(object, key, completed=False))
+    counts = Counter(group["key"] for group in groups)
+    require(counts and all(count >= 2 for count in counts.values()), "GNU fixture lacks duplicate relocation-linked unwind COMDAT groups")
+    result = {"input_group_count": len(groups), "keys": sorted(counts)}
+    if output is not None:
+        selected = [gnu_unwind_group(output, key, completed=True) for key in sorted(counts)]
+        for group in selected:
+            hashes = (group["function_sha256"], group["pdata_sha256"], group["xdata_sha256"])
+            require(any(old["key"] == group["key"] and (old["function_sha256"], old["pdata_sha256"], old["xdata_sha256"]) == hashes for old in groups), "GNU selected unwind bytes do not belong to the selected function group")
+        result["selected_groups"] = selected
+    return result
 
 
 def source_identity(repo: Path) -> list[dict]:
@@ -361,7 +418,10 @@ def main() -> int:
                 if bitcode:
                     require(any(s["name"] == ".llvmbc" for obj in objects for s in obj["sections"]), "embed-bitcode compiler emitted no actual bitcode sidecar")
                 if comdat:
-                    require(sum(v == 5 for obj in objects for v in obj["selection"].values()) > 0, "COMDAT fixture emitted no actual associative child")
+                    if args.target.endswith("-gnu"):
+                        record["gnu_unwind_input"] = gnu_unwind_inventory(objects)
+                    else:
+                        require(sum(v == 5 for obj in objects for v in obj["selection"].values()) > 0, "MSVC COMDAT fixture emitted no actual associative child")
                 case_root = root / name
                 case_root.mkdir()
                 merged = case_root / "capsule.obj"
@@ -375,6 +435,8 @@ def main() -> int:
                 output = coff(merged)
                 record["output"] = summary(merged, output)
                 record["inventory"] = inspect_capsule(objects, output, public, base=base, weak=weak)
+                if comdat and args.target.endswith("-gnu"):
+                    record["gnu_unwind_selected"] = gnu_unwind_inventory(objects, output)
                 runner.run(name + "-nm", [str(tools["nm"]), "--format=posix", "--defined-only", str(merged)])
                 runner.run(name + "-readobj", [str(tools["readobj"]), "--file-headers", "--sections", "--symbols", "--relocations", str(merged)])
                 exe = case_root / "consumer.exe"
@@ -394,8 +456,8 @@ def main() -> int:
         positive("base", base_names, {"capsule_public_entry"}, "coff_capsule_consumer.c", base=True)
         positive("embedded-bitcode", base_names, {"capsule_public_entry"}, "coff_capsule_consumer.c", flags=("-fembed-bitcode=all",), base=True, bitcode=True)
         positive("comdat", ["coff_capsule_comdat_a.cpp", "coff_capsule_comdat_b.cpp"], {"capsule_comdat_a", "capsule_comdat_b"}, "coff_capsule_comdat_consumer.c", flags=("-fno-exceptions", "-fno-rtti"), comdat=True)
-        positive("weak", ["coff_capsule_weak.s"], {"capsule_public_weak_entry"}, "coff_capsule_weak_consumer.c", weak=True)
-        positive("weak-override", ["coff_capsule_weak.s", "coff_capsule_weak_override.c"], {"capsule_public_weak_entry"}, "coff_capsule_weak_consumer.c", expected=29, weak=True)
+        positive("weak", ["coff_capsule_weak_caller.c", "coff_capsule_weak.s"], {"capsule_public_weak_entry"}, "coff_capsule_weak_consumer.c", weak=True)
+        positive("weak-override", ["coff_capsule_weak_caller.c", "coff_capsule_weak.s", "coff_capsule_weak_override.c"], {"capsule_public_weak_entry"}, "coff_capsule_weak_consumer.c", expected=29, weak=True)
         normal_addrsig = sum(item.get("addrsig_entries", 0) for case in report["cases"] if case["name"] != "embedded-bitcode" for item in case.get("inputs", []))
         report["normal_metadata_addrsig_entries"] = normal_addrsig
         require(normal_addrsig > 0, "normal Clang fixtures supplied no address-significance identity coverage")

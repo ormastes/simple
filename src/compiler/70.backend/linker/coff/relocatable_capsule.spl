@@ -40,6 +40,11 @@ fn _cc_public(names: [text], name: text) -> bool:
         if item == name: return true
     false
 
+fn _cc_defined_name(name: text, definitions: {text: i64}, weak_targets: {text: text}) -> text:
+    if definitions.has(name): return name
+    if weak_targets.has(name) and definitions.has(weak_targets[name]): return weak_targets[name]
+    name
+
 # Every symbol-table slot, including auxiliary slots, has a stable mapping.
 # Relocations and index-bearing auxiliaries must additionally target primaries.
 fn _cc_primary(object: CoffObject, slot: i64) -> bool:
@@ -91,8 +96,12 @@ fn coff_capsule_merge_v1(objects: [CoffCapsuleObjectV1], public_symbols: [text])
             if (section.name.starts_with(".llvm") and not known_metadata) or section.name == ".sxdata" or section.name.starts_with(".gfids$") or section.name.starts_with(".giats$") or section.name.starts_with(".gljmp$") or section.name.starts_with(".gehcont$"):
                 return Err("{input.origin}: capsule index-bearing metadata section '{section.name}' is unsupported")
             if known_metadata:
-                if (section.characteristics & 0x800) == 0 or (section.characteristics & 0x1000) != 0 or section.relocations.len() != 0:
-                    return Err("{input.origin}: capsule metadata must be non-COMDAT LNK_REMOVE without relocations")
+                val embedded = section.name == ".llvmbc" or section.name == ".llvmcmd"
+                # Clang -fembed-bitcode emits DISCARDABLE, non-allocated LLVM
+                # sidecars (0x02100000); Rust also uses LNK_REMOVE sidecars.
+                val discardable_embedded = embedded and (section.characteristics & 0x02000000) != 0 and (section.characteristics & 0xe00000e0) == 0
+                if ((section.characteristics & 0x800) == 0 and not discardable_embedded) or (section.characteristics & 0x1000) != 0 or section.relocations.len() != 0:
+                    return Err("{input.origin}: capsule metadata must be non-COMDAT removed/non-allocated sidecar without relocations")
                 if section.name == ".drectve":
                     if (section.characteristics & 0x200) == 0: return Err("{input.origin}: capsule directives require LNK_INFO")
                     val excludes = coff_capsule_excluded_symbols_v1(section.data)
@@ -141,8 +150,12 @@ fn coff_capsule_merge_v1(objects: [CoffCapsuleObjectV1], public_symbols: [text])
                     val aux = object.symbol_table_offset + (symbol.table_index + 1) * 18
                     if _cc_read(input.bytes, aux + 15, 1) != 0 or _cc_read(input.bytes, aux + 16, 2) != 0:
                         return Err("{input.origin}: nonzero reserved section auxiliary bytes")
-                    if (object.sections[symbol.section_number - 1].characteristics & 0x1000) == 0 and (_cc_read(input.bytes, aux + 12, 2) != 0 or _cc_read(input.bytes, aux + 14, 1) != 0):
-                        return Err("{input.origin}: unexpected association on ordinary section")
+                    val owner_section = object.sections[symbol.section_number - 1]
+                    val number = _cc_read(input.bytes, aux + 12, 2)
+                    if owner_section.comdat_selection != 5 and number != 0 and number != symbol.section_number:
+                        return Err("{input.origin}: unsupported section auxiliary Number index")
+                    if (owner_section.characteristics & 0x1000) == 0 and _cc_read(input.bytes, aux + 14, 1) != 0:
+                        return Err("{input.origin}: unexpected COMDAT selection on ordinary section")
         parsed = parsed.push(object)
 
     for name in excluded_names:
@@ -185,6 +198,14 @@ fn coff_capsule_merge_v1(objects: [CoffCapsuleObjectV1], public_symbols: [text])
                 definition_index[symbol.name] = definition_names.len()
                 definition_names = definition_names.push(symbol.name)
                 definition_slots = definition_slots.push(symbol_bases[oi] + symbol.table_index)
+    var weak_targets: {text: text} = {}
+    for object in parsed:
+        for symbol in object.symbols:
+            if symbol.storage_class != 105: continue
+            val fallback = coff_symbol_at_table_index(object, symbol.weak_default_index).unwrap().name
+            if weak_targets.has(symbol.name) and weak_targets[symbol.name] != fallback:
+                return Err("capsule conflicting weak fallback for '{symbol.name}'")
+            weak_targets[symbol.name] = fallback
     for name in public_symbols:
         if not definition_index.has(name): return Err("capsule public symbol '{name}' has no definition")
 
@@ -202,7 +223,7 @@ fn coff_capsule_merge_v1(objects: [CoffCapsuleObjectV1], public_symbols: [text])
         for symbol in object.symbols:
             var keep = true
             if symbol.section_number > 0 and not accepted[oi][symbol.section_number - 1]: keep = false
-            if symbol.storage_class == 2 and symbol.section_number == 0 and definition_index.has(symbol.name): keep = false
+            if symbol.storage_class == 2 and symbol.section_number == 0 and definition_index.has(_cc_defined_name(symbol.name, definition_index, weak_targets)): keep = false
             if symbol.storage_class == 105:
                 val fallback = coff_symbol_at_table_index(object, symbol.weak_default_index).unwrap()
                 if definition_index.has(symbol.name) or definition_index.has(fallback.name): keep = false
@@ -227,6 +248,8 @@ fn coff_capsule_merge_v1(objects: [CoffCapsuleObjectV1], public_symbols: [text])
                 var name = symbol.name
                 if symbol.storage_class == 105 and not definition_index.has(name):
                     name = coff_symbol_at_table_index(parsed[oi], symbol.weak_default_index).unwrap().name
+                else:
+                    name = _cc_defined_name(name, definition_index, weak_targets)
                 if definition_index.has(name): mappings[oi][symbol.table_index] = definition_slots[definition_index[name]]
 
     var out = _cc_zeros(20 + section_count * 40)
@@ -307,7 +330,9 @@ fn coff_capsule_merge_v1(objects: [CoffCapsuleObjectV1], public_symbols: [text])
             if symbol.auxiliary_count == 1 and symbol.storage_class == 3 and symbol.section_number > 0 and symbol.symbol_type == 0:
                 # Selection is complete, so the output contribution is ordinary
                 # STATIC COFF. Its old association index no longer has meaning.
-                rows = _cc_write(rows, 30, 0, 3)
+                val original_number = _cc_read(rows, 30, 2)
+                rows = _cc_write(rows, 30, if original_number != 0: section else: 0, 2)
+                rows[32] = 0
                 rows = _cc_write(rows, 18, payload_sizes[oi][symbol.section_number - 1], 4)
             if symbol.auxiliary_count == 1 and symbol.storage_class == 2 and symbol.symbol_type == 32:
                 val tag = _cc_index(object, _cc_read(rows, 18, 4), mappings[oi])

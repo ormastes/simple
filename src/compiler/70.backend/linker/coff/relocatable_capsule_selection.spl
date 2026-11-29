@@ -2,6 +2,63 @@
 # No PE layout, archive extraction, filesystem IO or admission policy.
 use compiler.backend.linker.coff.coff_object.{CoffObject, CoffSection, coff_symbol_at_table_index}
 
+fn _capsule_u32(bytes: [u8], at: i64) -> i64:
+    (bytes[at] as i64) | ((bytes[at + 1] as i64) << 8) | ((bytes[at + 2] as i64) << 16) | ((bytes[at + 3] as i64) << 24)
+
+fn _capsule_gnu_unwind_parents(objects: [CoffObject]) -> Result<[[i64]], text>:
+    # Clang GNU uses ANY .pdata$FUNC/.xdata$FUNC rather than MSVC associative
+    # auxiliaries. Treat only this proven relocation-linked group as owned by
+    # FUNC; ordinary static COMDAT leaders remain independently object-local.
+    var result: [[i64]] = []
+    for object in objects:
+        var parents: [i64] = []
+        var unwind_sections: {text: i64} = {}
+        for si in 0..object.sections.len():
+            parents = parents.push(-1)
+            val name = object.sections[si].name
+            if name.starts_with(".pdata$") or name.starts_with(".xdata$"):
+                if unwind_sections.has(name): return Err("capsule duplicate named GNU unwind contribution")
+                unwind_sections[name] = si
+        var functions: {text: i64} = {}
+        for symbol in object.symbols:
+            if symbol.storage_class != 2 or symbol.section_number <= 0: continue
+            val si = symbol.section_number - 1
+            val section = object.sections[si]
+            if section.name != ".text$" + symbol.name or section.comdat_selection != 2 or (section.characteristics & 0x1000) == 0: continue
+            if symbol.value != 0: return Err("capsule GNU unwind function has a nonzero contribution offset")
+            if functions.has(symbol.name): return Err("capsule duplicate GNU unwind function key")
+            functions[symbol.name] = si
+        for name in functions.keys():
+            val pdata_name = ".pdata$" + name
+            val xdata_name = ".xdata$" + name
+            if not unwind_sections.has(pdata_name) and not unwind_sections.has(xdata_name): continue
+            if not unwind_sections.has(pdata_name) or not unwind_sections.has(xdata_name): return Err("capsule incomplete GNU unwind group")
+            val pi = unwind_sections[pdata_name]
+            val xi = unwind_sections[xdata_name]
+            val fi = functions[name]
+            val pdata = object.sections[pi]
+            val xdata = object.sections[xi]
+            if pdata.comdat_selection == 5 and xdata.comdat_selection == 5: continue
+            if pdata.comdat_selection != 2 or xdata.comdat_selection != 2 or (pdata.characteristics & 0x1000) == 0 or (xdata.characteristics & 0x1000) == 0 or pdata.comdat_key != "" or xdata.comdat_key != "":
+                return Err("capsule unsupported GNU unwind COMDAT ownership")
+            if pdata.data.len() != 12 or pdata.relocations.len() != 3 or xdata.data.len() < 4:
+                return Err("capsule unsupported GNU unwind record layout")
+            if _capsule_u32(pdata.data, 0) != 0 or _capsule_u32(pdata.data, 8) != 0 or _capsule_u32(pdata.data, 4) <= 0 or _capsule_u32(pdata.data, 4) > object.sections[fi].raw_size:
+                return Err("capsule invalid GNU unwind begin/end addends")
+            for ri in 0..3:
+                val relocation = pdata.relocations[ri]
+                if relocation.virtual_address != ri * 4 or relocation.relocation_type != 3: return Err("capsule unsupported GNU unwind relocation layout")
+                val target = coff_symbol_at_table_index(object, relocation.symbol_index)
+                if target.is_err(): return Err(target.unwrap_err())
+                val symbol = target.unwrap()
+                val expected = if ri == 2: xi else: fi
+                if symbol.section_number != expected + 1 or symbol.value != 0 or symbol.storage_class != 3 or symbol.name != object.sections[expected].name:
+                    return Err("capsule GNU unwind relocation targets a different contribution")
+            parents[pi] = fi
+            parents[xi] = fi
+        result = result.push(parents)
+    Ok(result)
+
 fn _capsule_exact_sections(left_object: CoffObject, left: CoffSection,
         right_object: CoffObject, right: CoffSection) -> Result<bool, text>:
     if left.raw_size != right.raw_size or left.data != right.data or left.relocations.len() != right.relocations.len(): return Ok(false)
@@ -25,6 +82,9 @@ fn _capsule_exact_sections(left_object: CoffObject, left: CoffSection,
     Ok(true)
 
 fn coff_capsule_select_sections_v1(objects: [CoffObject]) -> Result<[[bool]], text>:
+    val gnu_result = _capsule_gnu_unwind_parents(objects)
+    if gnu_result.is_err(): return Err(gnu_result.unwrap_err())
+    val gnu_parents = gnu_result.unwrap()
     var accepted: [[bool]] = []
     for object in objects:
         var row: [bool] = []
@@ -64,6 +124,10 @@ fn coff_capsule_select_sections_v1(objects: [CoffObject]) -> Result<[[bool]], te
                 chosen_section[key] = si
             else:
                 accepted[oi][si] = false
+    for oi in 0..objects.len():
+        for si in 0..objects[oi].sections.len():
+            val parent = gnu_parents[oi][si]
+            if parent >= 0: accepted[oi][si] = accepted[oi][parent]
     # Walk each entire association chain. This handles child-before-parent
     # ordering, multi-level association, invalid parents and cycles explicitly.
     for oi in 0..objects.len():
