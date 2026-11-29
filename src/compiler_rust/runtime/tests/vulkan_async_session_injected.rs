@@ -496,6 +496,9 @@ fn z_injected_failed_recovery_quarantines_without_fabricated_release() {
 }
 
 #[cfg(simple_hosted_vulkan_unknown_fixture)]
+mod vulkan_hosted_compute_fixture;
+
+#[cfg(simple_hosted_vulkan_unknown_fixture)]
 mod hosted_unknown {
     use super::*;
 
@@ -513,6 +516,7 @@ mod hosted_unknown {
     /// the boundary remain the real async implementation included above.
     #[no_mangle]
     pub extern "C" fn simple_test_vulkan_install_unknown_device() {
+        vulkan_hosted_compute_fixture::reset();
         let device = Arc::new(VulkanDevice::default());
         device.submit_outcome.store(2, Ordering::SeqCst);
         *STATE.lock() = VulkanState::new();
