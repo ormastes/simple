@@ -25,6 +25,7 @@ use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
 use compiler.hir.generated.hir_visit.{HirVisitor, hir_visit_block, hir_visit_expr, hir_visit_stmt}
 use compiler.hir.hir_lowering.attr_access_sites.{hir_node_tree_attr_v1}
+use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
 use compiler.frontend.parser_types.*
 use compiler.common.attributes.{extract_string_arg}
 use compiler.common.diagnostics.span.{Span}
@@ -35,6 +36,7 @@ use std.nogc_sync_mut.io_runtime.{env_get_opt}
 
 pub val E_ATTR_REQUIRED_UNINIT = "E_ATTR_REQUIRED_UNINIT"
 pub val E_ASYNC_INIT_MISSING = "E_ASYNC_INIT_MISSING"
+pub val E_ASYNC_INIT_TYPE = "E_ASYNC_INIT_TYPE"
 pub val E_ASYNC_INIT_UNSUPPORTED = "E_ASYNC_INIT_UNSUPPORTED"
 pub val E_ATTR_TYPE_CONFLICT = "E_ATTR_TYPE_CONFLICT"
 pub val E_ATTR_NOT_READY = "E_ATTR_NOT_READY"
@@ -93,6 +95,7 @@ pub struct RequiredInitFieldV1:
     name: text
     required: bool
     type_key: text
+    type_: HirType
     span: Span
 
 pub struct RequiredInitClassV1:
@@ -173,13 +176,22 @@ pub fn hir_required_init_field_v1(symbols: SymbolTable, name: text, type_: HirTy
                                   has_default: bool) -> RequiredInitFieldV1:
     RequiredInitFieldV1(name: name,
         required: (not has_default) and (not required_init_is_optional_v1(type_)),
-        type_key: required_init_type_key_v1(symbols, type_), span: type_.span)
+        type_key: required_init_type_key_v1(symbols, type_), type_: type_, span: type_.span)
 
 fn required_init_fields_v1(symbols: SymbolTable, fields: [HirField]) -> [RequiredInitFieldV1]:
     var out: [RequiredInitFieldV1] = []
     for f in fields:
         out.push(hir_required_init_field_v1(symbols, f.name, f.type_, f.has_default))
     out
+
+fn required_init_has_known_primitive_type_v1(type_: HirType) -> bool:
+    match type_.kind:
+        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool:
+            true
+        case HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Unit:
+            true
+        case _:
+            false
 
 fn required_init_contains_v1(names: [text], name: text) -> bool:
     for n in names:
@@ -282,20 +294,35 @@ class RequiredInitCollectorV1:
     # The function being visited is a `me` method: its `self` is mutable state.
     in_me_method: bool = false
 
-    fn is_async_binding(e: HirExpr) -> bool:
+    fn async_binding_symbol(e: HirExpr) -> HirSymbol?:
         match e.kind:
             case HirExprKind.Call(callee, _, _):
-                val id = match callee.kind:
-                    case HirExprKind.Var(symbol): symbol.id
-                    case HirExprKind.NamedVar(symbol, _): symbol.id
-                    case _: -1
-                if id < 0:
-                    return false
-                if val present = self.symbols.get_symbol_raw(id):
+                val callee_id = self.direct_callee_symbol(callee)
+                if callee_id < 0:
+                    return None
+                if val present = self.symbols.get_symbol_raw(callee_id):
                     val sym: HirSymbol = present
-                    return sym.name == REQUIRED_INIT_ASYNC_BINDING_NAME
-                false
-            case _: false
+                    if sym.name == REQUIRED_INIT_ASYNC_BINDING_NAME:
+                        return Some(sym)
+                None
+            case _: None
+
+    fn is_async_binding(e: HirExpr) -> bool:
+        self.async_binding_symbol(e).?
+
+    fn async_binding_primitive_return_type(e: HirExpr) -> HirType?:
+        if val binding = self.async_binding_symbol(e):
+            # Ordinary HIR call nodes can lack an expression type at this pass.
+            # Read their resolved callable declaration before using call-site metadata.
+            if val declared = binding.type_:
+                match declared.kind:
+                    case HirTypeKind.Function(_, result, _):
+                        if required_init_has_known_primitive_type_v1(result):
+                            return Some(result)
+                    case _: ()
+            if e.has_type_ and required_init_has_known_primitive_type_v1(e.type_):
+                return Some(e.type_)
+        None
 
     # Bindings in an `async_init(...)` producer's arguments that are not
     # immutable (owner rule, open-questions doc section 4): every nested
@@ -351,14 +378,23 @@ class RequiredInitCollectorV1:
                              required_init_fix_v1("required_init:sync:{entry.0}",
                                 "initialize `{entry.0}` synchronously with a value of its declared type")])
         for f in cls.fields:
-            if not f.required:
-                continue
             var found = false
             var nil_written = false
             for entry in supplied:
                 if entry.0 == f.name:
                     found = true
-                    nil_written = self.is_source_nil(entry.1)
+                    val value = entry.1
+                    nil_written = self.is_source_nil(value)
+                    if self.async_authorized(cls, f.name) and required_init_has_known_primitive_type_v1(f.type_):
+                        if val result = self.async_binding_primitive_return_type(value):
+                            if not hir_types_equal(f.type_, result):
+                                val actual = required_init_type_key_v1(self.symbols, result)
+                                self.report(E_ASYNC_INIT_TYPE, cls, f.name, value.span,
+                                    "producer for {cls.name}.{f.name} yields {actual}, expected {f.type_key}",
+                                    [required_init_fix_v1("required_init:producer_type:{f.name}",
+                                        "bind a producer whose result type is {f.type_key}")])
+            if not f.required:
+                continue
             if found and not nil_written:
                 continue
             if (not found) and has_spread:
@@ -379,7 +415,7 @@ class RequiredInitCollectorV1:
                  required_init_fix_v1("required_init:default:{f.name}",
                     "declare a default on the field: `{f.name}: {f.type_key} = <value>`")])
 
-    fn class_for_callee(callee: HirExpr) -> i64:
+    fn direct_callee_symbol(callee: HirExpr) -> i64:
         match callee.kind:
             case HirExprKind.Var(symbol): symbol.id
             case HirExprKind.NamedVar(symbol, _): symbol.id
@@ -420,7 +456,7 @@ class RequiredInitCollectorV1:
     fn pending_fields_of_call(init: HirExpr) -> (RequiredInitClassV1?, [text]):
         match init.kind:
             case HirExprKind.Call(callee, args, _):
-                val callee_id = self.class_for_callee(callee)
+                val callee_id = self.direct_callee_symbol(callee)
                 if callee_id < 0 or not self.class_of_symbol.contains_key(callee_id):
                     return (None, [])
                 val cls = self.class_of_symbol[callee_id]
@@ -473,7 +509,7 @@ impl HirVisitor for RequiredInitCollectorV1:
                             self.sites_unjudged = self.sites_unjudged + 1
                     case _: ()
             case HirExprKind.Call(callee, args, _):
-                val callee_id = self.class_for_callee(callee)
+                val callee_id = self.direct_callee_symbol(callee)
                 if callee_id < 0:
                     return
                 if self.class_of_symbol.contains_key(callee_id):
