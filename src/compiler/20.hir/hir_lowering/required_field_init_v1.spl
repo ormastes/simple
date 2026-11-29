@@ -25,6 +25,7 @@ use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
 use compiler.hir.generated.hir_visit.{HirVisitor, hir_visit_block, hir_visit_expr, hir_visit_stmt}
 use compiler.hir.hir_lowering.attr_access_sites.{hir_node_tree_attr_v1}
+use compiler.hir.hir_lowering.binding_types.{hir_const_type_settled}
 use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
 use compiler.frontend.parser_types.*
 use compiler.common.attributes.{extract_string_arg}
@@ -184,15 +185,6 @@ fn required_init_fields_v1(symbols: SymbolTable, fields: [HirField]) -> [Require
         out.push(hir_required_init_field_v1(symbols, f.name, f.type_, f.has_default))
     out
 
-fn required_init_has_known_primitive_type_v1(type_: HirType) -> bool:
-    match type_.kind:
-        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool:
-            true
-        case HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Unit:
-            true
-        case _:
-            false
-
 fn required_init_contains_v1(names: [text], name: text) -> bool:
     for n in names:
         if n == name:
@@ -310,17 +302,17 @@ class RequiredInitCollectorV1:
     fn is_async_binding(e: HirExpr) -> bool:
         self.async_binding_symbol(e).?
 
-    fn async_binding_primitive_return_type(e: HirExpr) -> HirType?:
+    fn async_binding_return_type(e: HirExpr) -> HirType?:
         if val binding = self.async_binding_symbol(e):
             # Ordinary HIR call nodes can lack an expression type at this pass.
-            # Read their resolved callable declaration before using call-site metadata.
             if val declared = binding.type_:
                 match declared.kind:
                     case HirTypeKind.Function(_, result, _):
-                        if required_init_has_known_primitive_type_v1(result):
+                        if hir_const_type_settled(result):
                             return Some(result)
                     case _: ()
-            if e.has_type_ and required_init_has_known_primitive_type_v1(e.type_):
+            # A concrete call-site type includes any resolved generic arguments.
+            if e.has_type_ and hir_const_type_settled(e.type_):
                 return Some(e.type_)
         None
 
@@ -385,8 +377,8 @@ class RequiredInitCollectorV1:
                     found = true
                     val value = entry.1
                     nil_written = self.is_source_nil(value)
-                    if self.async_authorized(cls, f.name) and required_init_has_known_primitive_type_v1(f.type_):
-                        if val result = self.async_binding_primitive_return_type(value):
+                    if self.async_authorized(cls, f.name) and hir_const_type_settled(f.type_):
+                        if val result = self.async_binding_return_type(value):
                             if not hir_types_equal(f.type_, result):
                                 val actual = required_init_type_key_v1(self.symbols, result)
                                 self.report(E_ASYNC_INIT_TYPE, cls, f.name, value.span,
