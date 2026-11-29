@@ -11,16 +11,23 @@
 use std.nogc_sync_mut.io_runtime.{dir_create_all, is_file, process_run_timeout}
 use std.nogc_sync_mut.io.env_ops.{host_os}
 use std.io_runtime.{env_get_opt}
-use std.common.trace.observer_build_route_v1.{TraceBuildRouteKindV1}
+use std.common.trace.observer_build_route_v1.{TraceBuildRouteKindV1, observer_target_matches_darwin_prefixes_v1}
 use compiler.backend.runtime_compiler.{find_c_compiler, find_runtime_source_dir}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw}
 
 fn _xray_llvm_target_is_darwin_arm64_v1(target: text) -> bool:
-    (target.starts_with("aarch64-apple-darwin") or target.starts_with("arm64-apple-darwin") or
-        target.starts_with("aarch64-apple-macosx") or target.starts_with("arm64-apple-macosx"))
+    observer_target_matches_darwin_prefixes_v1(target, [
+        "aarch64-apple-darwin",
+        "arm64-apple-darwin",
+        "aarch64-apple-macosx",
+        "arm64-apple-macosx"
+    ])
 
 fn _xray_llvm_target_is_darwin_x86_64_v1(target: text) -> bool:
-    target.starts_with("x86_64-apple-darwin") or target.starts_with("x86_64-apple-macosx")
+    observer_target_matches_darwin_prefixes_v1(target, [
+        "x86_64-apple-darwin",
+        "x86_64-apple-macosx"
+    ])
 
 fn xray_llvm_target_is_darwin_v1(target: text) -> bool:
     _xray_llvm_target_is_darwin_arm64_v1(target) or _xray_llvm_target_is_darwin_x86_64_v1(target)
@@ -75,7 +82,7 @@ pub fn xray_llvm_link_needed_v1(enabled: bool, backend: text, target: text,
 
 # Wave 0 debug-spy plugin policy: lifts the `shared == true` hard refusal ONLY
 # when `debug_spy_plugin` is true (P4a debug spy dynlibs). Non-spy shared builds
-# remain fail-closed via `xray_llvm_link_needed_v1`.
+# remain fail-closed (matching `xray_llvm_route_link_needed_v1`).
 # reason: boolean policy check over backend/target/shared/debug_spy_plugin flags
 @allow(primitive_api)
 pub fn xray_llvm_link_needed_for_plugin_v1(enabled: bool, backend: text, target: text,
@@ -84,8 +91,12 @@ pub fn xray_llvm_link_needed_for_plugin_v1(enabled: bool, backend: text, target:
         return Ok(false)
     if target == "":
         return Err("XRAY-E-LLVM-TARGET: unresolved target")
-    if not shared or not debug_spy_plugin:
-        return xray_llvm_link_needed_v1(enabled, backend, target, shared)
+    if not shared:
+        return xray_llvm_link_needed_v1(enabled, backend, target, false)
+    if not debug_spy_plugin:
+        if xray_llvm_target_is_darwin_v1(target) or xray_llvm_target_is_bsd_v1(target):
+            return Err("XRAY-E-LLVM-IMAGE: LLVM observer supports the main executable only")
+        return xray_llvm_link_needed_v1(enabled, backend, target, true)
     if xray_llvm_target_is_darwin_v1(target):
         return Ok(true)
     if _xray_llvm_target_is_windows_supported_v1(target):
