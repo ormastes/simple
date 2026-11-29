@@ -508,3 +508,14 @@ localized bug. Leaving OPEN, out of this lane's per-item scope.
 ## Triage 2026-11-04 (c28-w4)
 
 Triage 2026-11-04: of the two seed instances, should_keep_selective_export is gone (fixed) while eval_get_warnings (src/compiler/10.frontend/core/interpreter/eval.spl:295) still exists with test callers only (eval_clear_warnings_spec, match_fallthrough_diagnostic_spec). The 197-function census is a floor and its class-(ii) items remain unfiled; this stays a tracking row. QUESTION: file one row per class-(ii) item or delete the census and rely on a lint rule?
+
+
+## Update 2026-11-29 — Lane 2B (`runtime-tooling-docs`) live source re-check
+
+**Verdict: OPEN (census/tracking row; live source state updated).** Re-checked at `3a5451c3463`:
+
+- `eval_get_warnings`: confirmed absent (`0` hits across `src/` and `test/`).
+- `should_keep_selective_export`: **still present** at `src/compiler_rust/compiler/src/interpreter_module/module_loader.rs:460` with unit-test references only (`module_loader.rs:2131,2854-2935`), correcting the 2026-11-04 triage note that claimed it was gone.
+- `src/compiler_rust/compiler/src/hir/lower/memory_warning.rs:203-247`: the 5 dead convenience wrappers (`warn_shared_mutation`, `warn_unique_copied`, `warn_mutable_shared`, `warn_potential_cycle`, `warn_missing_mut`) remain present with test-only callers (`memory_warning.rs:376-389`).
+
+Shard `doc/08_tracking/bug/db/test_only_functions_family_census_2026-08-04.sdn` created (`status = open`, `updated_at = 2026-11-29`).

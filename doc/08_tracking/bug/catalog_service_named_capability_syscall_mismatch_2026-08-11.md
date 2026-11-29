@@ -104,3 +104,13 @@ lane: an OS-owner decision renaming/merging two of the three
 ## 2026-11-13 triage (P3 misc-a lane, work/p3-misc-a-20261113)
 
 **PARTIAL/BLOCKED (confirmed)** — Mechanism fixed + statically verified (ne4): exact-endpoint shims landed, specs pinned. Live confinement execution BLOCKED on the VirtMemManager tri-def (OS-owner decision 2026-11-09); grant names the three specs to re-run.
+## Update 2026-11-29 (vp-stale-closures) — RE-VERIFIED ON LINUX (fix-implemented-verification-pending)
+
+Re-verified on Linux (`SIMPLE_LIB=src bin/simple test ... --mode=interpreter --no-cache --no-session-daemon`, seed `f43f68c218e`):
+- All 5 IPC specs now load and pass (the earlier `VirtMemManager` load blocker is gone):
+  - `test/01_unit/os/kernel/ipc/catalog_net_listen_capability_alignment_spec.spl`: 7/7 PASS
+  - `test/01_unit/os/kernel/ipc/syscall_number_consistency_spec.spl`: 38/38 PASS
+  - `test/01_unit/os/kernel/ipc/capability_mint_spec.spl`: 4/4 PASS
+  - `test/01_unit/os/kernel/ipc/portable_net_shim_capability_spec.spl`: 3/3 PASS
+  - `test/01_unit/os/kernel/ipc/net_listen_broker_spec.spl`: 3/3 PASS
+- Remaining gap: `owned_net_listen_broker_allows` in `src/os/kernel/ipc/syscall_ipc.spl:172` still has 0 callers in `src/` (not yet wired into `_handle_ipc_send_state` / `send_owned_from_scheduler`). Kept `fix-implemented-verification-pending`.

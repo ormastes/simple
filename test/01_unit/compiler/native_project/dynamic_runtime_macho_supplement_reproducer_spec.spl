@@ -1,0 +1,177 @@
+# Dynamic-Runtime Core-C Supplement Projection & Mach-O Export Canonicalization Spec
+# @req REQ-COMPILER-NATIVE-PROJECT
+# @bug dynamic_runtime_lane_dual_rt_definitions_2026-09-06
+#
+# Verifies that:
+# 1. `tools.rs` implements `project_dynamic_runtime_core_c_supplement`,
+#    `dynamic_runtime_supplement_gap_symbols`, and `project_stage4_archive_closure`.
+# 2. `linker.rs` `read_shared_runtime_export_set` inspects the shared runtime
+#    dynamic export surface (Mach-O export trie, ELF .dynsym, PE export directory)
+#    via `parsed.exports()` rather than `nm -g`, and canonicalizes leading `_` on macOS.
+# 3. On macOS arm64 (Darwin), compiling a synthetic C dylib exporting `_rt_owned_foo`
+#    while hiding `_rt_hidden_bar` plus a supplement archive defining `_rt_owned_foo`
+#    and `_rt_c_only_gap` proves Mach-O export inspection detects `_rt_owned_foo`
+#    (canonicalized to `rt_owned_foo`) so the supplement gap set retains ONLY
+#    `rt_c_only_gap` with zero dual strong definitions.
+
+use std.spec
+use std.io_runtime.{file_read, file_write, file_delete, process_run, dir_create_all, getpid}
+
+val TOOLS_RS: text = "src/compiler_rust/compiler/src/pipeline/native_project/tools.rs"
+val LINKER_RS: text = "src/compiler_rust/compiler/src/pipeline/native_project/linker.rs"
+
+fn canonical_macho_symbol(sym: text) -> text:
+    if sym.starts_with("_"):
+        return sym.substring(1, sym.len())
+    sym
+
+fn list_contains_text(items: [text], target: text) -> bool:
+    for item in items:
+        if item == target:
+            return true
+    false
+
+fn parse_nm_defined_symbols(nm_out: text) -> [text]:
+    var syms: [text] = []
+    val lines = nm_out.split("\n")
+    for raw_line in lines:
+        val line = raw_line.trim()
+        if line != "" and not line.ends_with(":"):
+            val parts = line.split(" ")
+            var last = ""
+            var count: i64 = 0
+            for p in parts:
+                if p != "":
+                    last = p
+                    count = count + 1
+            if count >= 2 and last != "":
+                val canon = canonical_macho_symbol(last)
+                if not list_contains_text(syms, canon):
+                    syms.push(canon)
+    syms
+
+fn parse_dyld_exports(dyld_out: text) -> [text]:
+    var syms: [text] = []
+    val lines = dyld_out.split("\n")
+    for raw_line in lines:
+        val line = raw_line.trim()
+        if line.starts_with("0x"):
+            val parts = line.split(" ")
+            var last = ""
+            var count: i64 = 0
+            for p in parts:
+                if p != "":
+                    last = p
+                    count = count + 1
+            if count >= 2 and last != "":
+                val canon = canonical_macho_symbol(last)
+                if not list_contains_text(syms, canon):
+                    syms.push(canon)
+    syms
+
+fn compute_supplement_gap(archive_syms: [text], dylib_exports: [text]) -> [text]:
+    var gap: [text] = []
+    for sym in archive_syms:
+        if not list_contains_text(dylib_exports, sym):
+            gap.push(sym)
+    gap
+
+describe "dynamic-runtime core-C supplement projection & Mach-O export canonicalization":
+    it "implements supplement projection helpers in native_project tools.rs":
+        val tools_src = file_read(TOOLS_RS)
+        expect(tools_src.len()).to_be_greater_than(0)
+        expect(tools_src).to_contain("pub(crate) fn project_dynamic_runtime_core_c_supplement(")
+        expect(tools_src).to_contain("fn dynamic_runtime_supplement_gap_symbols(")
+        expect(tools_src).to_contain("fn project_stage4_archive_closure(")
+        expect(tools_src).to_contain("fn canonical_archive_symbol(")
+
+    it "inspects Mach-O export trie, ELF .dynsym, and PE export directory in linker.rs":
+        val linker_src = file_read(LINKER_RS)
+        expect(linker_src.len()).to_be_greater_than(0)
+        expect(linker_src).to_contain("fn read_shared_runtime_export_set(")
+        expect(linker_src).to_contain("ELF .dynsym")
+        expect(linker_src).to_contain("Mach-O export trie")
+        expect(linker_src).to_contain("PE export directory")
+        expect(linker_src).to_contain(".exports()")
+        expect(linker_src).to_contain("super::tools::project_dynamic_runtime_core_c_supplement(")
+
+    it "detects exported Mach-O symbols and excludes them from supplement gap on Darwin arm64":
+        val (uname_out, _uname_err, uname_rc) = process_run("uname", ["-s"])
+        expect(uname_rc).to_equal(0)
+        val host = uname_out.trim()
+
+        if host == "Darwin":
+            val (_cc_out, _cc_err, cc_rc) = process_run("/usr/bin/which", ["clang"])
+            expect(cc_rc).to_equal(0)
+            val (_ar_out, _ar_err, ar_rc) = process_run("/usr/bin/which", ["ar"])
+            expect(ar_rc).to_equal(0)
+            val (_nm_out, _nm_err, nm_rc) = process_run("/usr/bin/which", ["nm"])
+            expect(nm_rc).to_equal(0)
+
+            val pid = getpid()
+            val probe_dir = "/tmp/dyn_rt_macho_probe_{pid}"
+            val mk_ok = dir_create_all(probe_dir)
+            expect(mk_ok).to_equal(true)
+
+            val runtime_c_path = "{probe_dir}/runtime.c"
+            val supplement_c_path = "{probe_dir}/supplement.c"
+            val dylib_path = "{probe_dir}/libsimple_runtime.dylib"
+            val obj_path = "{probe_dir}/supplement.o"
+            val archive_path = "{probe_dir}/libsupplement.a"
+
+            val runtime_c = "__attribute__((visibility(\"default\"))) int rt_owned_foo(void) {{ return 1; }}\n__attribute__((visibility(\"hidden\"))) int rt_hidden_bar(void) {{ return 2; }}\n"
+            val supplement_c = "int rt_owned_foo(void) {{ return 10; }}\nint rt_c_only_gap(void) {{ return 20; }}\n"
+
+            expect(file_write(runtime_c_path, runtime_c)).to_equal(true)
+            expect(file_write(supplement_c_path, supplement_c)).to_equal(true)
+
+            val (_dyn_out, dyn_err, dyn_rc) = process_run("clang", ["-dynamiclib", "-fvisibility=hidden", runtime_c_path, "-o", dylib_path])
+            expect(dyn_err).to_equal("")
+            expect(dyn_rc).to_equal(0)
+
+            val (_obj_out, obj_err, obj_rc) = process_run("clang", ["-c", supplement_c_path, "-o", obj_path])
+            expect(obj_err).to_equal("")
+            expect(obj_rc).to_equal(0)
+
+            val (_ar_build_out, _ar_build_err, ar_build_rc) = process_run("ar", ["rcs", archive_path, obj_path])
+            expect(ar_build_rc).to_equal(0)
+
+            val (nm_exp_out, _nm_exp_err, nm_exp_rc) = process_run("nm", ["-gU", dylib_path])
+            val (nm_all_out, _nm_all_err, nm_all_rc) = process_run("nm", [dylib_path])
+            val (nm_arch_out, _nm_arch_err, nm_arch_rc) = process_run("nm", ["-g", "--defined-only", archive_path])
+            val (dyld_out, _dyld_err, dyld_rc) = process_run("xcrun", ["dyld_info", "-exports", dylib_path])
+
+            # Clean up all temp artifacts before running expectations.
+            val _d1 = file_delete(runtime_c_path)
+            val _d2 = file_delete(supplement_c_path)
+            val _d3 = file_delete(dylib_path)
+            val _d4 = file_delete(obj_path)
+            val _d5 = file_delete(archive_path)
+            val (_rm_out, _rm_err, _rm_rc) = process_run("/bin/rm", ["-rf", probe_dir])
+
+            expect(nm_exp_rc).to_equal(0)
+            expect(nm_all_rc).to_equal(0)
+            expect(nm_arch_rc).to_equal(0)
+
+            # Full symtab includes the hidden symbol, while dynamic export views hide it.
+            expect(nm_all_out).to_contain("_rt_hidden_bar")
+            expect(nm_exp_out).to_contain("_rt_owned_foo")
+            expect(nm_exp_out.contains("_rt_hidden_bar")).to_equal(false)
+
+            val exported_from_nm = parse_nm_defined_symbols(nm_exp_out)
+            expect(list_contains_text(exported_from_nm, "rt_owned_foo")).to_equal(true)
+            expect(list_contains_text(exported_from_nm, "rt_hidden_bar")).to_equal(false)
+
+            if dyld_rc == 0:
+                expect(dyld_out).to_contain("_rt_owned_foo")
+                expect(dyld_out.contains("_rt_hidden_bar")).to_equal(false)
+                val exported_from_trie = parse_dyld_exports(dyld_out)
+                expect(exported_from_trie).to_equal(["rt_owned_foo"])
+
+            val archive_syms = parse_nm_defined_symbols(nm_arch_out)
+            expect(list_contains_text(archive_syms, "rt_owned_foo")).to_equal(true)
+            expect(list_contains_text(archive_syms, "rt_c_only_gap")).to_equal(true)
+
+            val gap_syms = compute_supplement_gap(archive_syms, exported_from_nm)
+            expect(gap_syms).to_equal(["rt_c_only_gap"])
+            expect(list_contains_text(gap_syms, "rt_owned_foo")).to_equal(false)

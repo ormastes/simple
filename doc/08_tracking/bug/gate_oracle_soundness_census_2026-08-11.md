@@ -471,3 +471,11 @@ only file existence). This is an audit/census document, not a single
 localized bug; each named gap would need its own fix. Out of this
 lane's per-item budget. Leaving OPEN.
 
+
+
+## Update 2026-11-29
+
+- **Lane 1C (`check-scripts`) Linux verification & fix:**
+  - Verified `sh scripts/check/check-jit-unresolved-symbol-guard.shs` on Linux now passes: `PASS — 6 lane-cases checked: unresolved symbols diagnose on both interpreter and JIT lanes` (exit 0).
+  - Hardened `scripts/check/check-rt-free-abi.shs`: removed `rg ... || true` fail-open laundering, fixed regex false-positive matching `_insert_free` / trailing commas after `)`, added direct `rg` exit-code checking (`ERROR — nothing was checked` exit 2) and em-dash `PASS —` / `FAIL —` verdicts. Verified clean-PASS (`PASS — 6 rt_free ABI checks passed`, exit 0), sabotage-FAIL (exit 1), missing-root-ERROR (exit 2), and `test/01_unit/runtime/rt_free_abi_contract_spec.spl` (1/1 PASS).
+  - Remaining non-conforming wired backlog in `config/check/must_check_gates.sdn`: 57 of 278 scripts plus Tier-3 census items. Status remains `open`.

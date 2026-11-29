@@ -135,3 +135,14 @@ re-confirmed, not silently stale.
 ## 2026-11-13 triage — lane live-p3-l2 (work/live-p3-l2-20261113, worktree lp2-wt, base origin/release/1.0.0 tip)
 
 **Verdict: LIVE (deferred).** `bin/simple.exe` at this base still identifies as the Rust bootstrap seed (build-commit `46fe8f6b6def`); `bin/release/<triple>/simple` absent; no lean4export/nanoda provisioning visible. The self-hosted-binary and FV-gate unblock conditions belong to the bootstrap and FV 2.0 integration lanes; nothing a P3 traverse lane can change here.
+
+
+## Update 2026-11-29 — Lane 2B (`runtime-tooling-docs`) live check
+
+**Verdict: OPEN (unblock conditions remain unmet).** Re-checked live at `3a5451c3463` on Linux aarch64:
+
+- `bin/release/` is absent; `bin/simple` is the Rust bootstrap seed (`f43f68c218ef3d9203de21d1ddaab6efd4a8e953`), not an admitted pure-Simple self-hosted binary.
+- `lean`, `nanoda`, and `lean4export` are not installed on this host (`command -v` absent for all three).
+- `doc/04_architecture/simple_formal_verification_2_0.md` and `src/lib/hardware/fpga_linux/riscv_fpga_linux.spl` remain in tree; FV 2.0 Gates 4/5 and `lean4export`/`nanoda` provisioning remain open for the bootstrap and FV 2.0 integration lanes.
+
+Shard `doc/08_tracking/bug/db/formal_verification_2_0_execution_linkage_and_test_runtime.sdn` created (`status = open`, `updated_at = 2026-11-29`).

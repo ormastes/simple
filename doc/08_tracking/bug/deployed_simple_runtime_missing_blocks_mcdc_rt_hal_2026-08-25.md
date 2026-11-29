@@ -169,3 +169,14 @@ spot-check re-confirms their evidence rather than relying on them:
 ## 2026-11-13 triage (live-P3 lane l1, work/live-p3-l1-20261113, base f790f7f266e)
 
 **LIVE — bookkeeping (confirmed)** — No admitted Stage 2/3/4 binary or sanity/provenance receipts: `build/bootstrap/` absent in this worktree (verified `ls` at this base). Unblock condition (admitted self-hosted Stage 3/4 with general `check`/`test`) remains unmet; no runtime-source change can close this row.
+
+
+## Update 2026-11-29 — Lane 2B (`runtime-tooling-docs`) live verification
+
+**Verdict: OPEN (blocked on Stage 3/4 bootstrap admission).** Re-checked live at `3a5451c3463` on Linux aarch64:
+
+- `bin/release/` and `build/bootstrap/` are absent in this worktree.
+- `bin/simple` is the Rust bootstrap seed (`Simple Language v1.0.0-rc.1`, `build-commit: f43f68c218ef3d9203de21d1ddaab6efd4a8e953`), not an admitted self-hosted Stage 3/4 binary.
+- `SIMPLE_LIB=src bin/simple check src/lib/common/mcdc/model.spl` exited `1` with `HIR lowering error in src/lib/common/mcdc/model.spl: missing module surface for std.common.hash.djb2` and `unresolved name: djb2_hash_text` (`model.spl:21:18`, `29:18`) — matching the previously recorded seed single-file module-surface gap.
+
+Shard `doc/08_tracking/bug/db/deployed_simple_runtime_missing_blocks_mcdc_rt_hal_2026-08-25.sdn` created (`status = open`, `updated_at = 2026-11-29`).

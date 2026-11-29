@@ -812,6 +812,8 @@ class BrowserRuntimeState:
     dom_disabled_snapshots: [bool]
     dom_selected_snapshots: [bool]
     dom_selected_index_snapshots: [i64]
+    dom_hidden_snapshots: [bool]
+    dom_tab_index_snapshots: [i64]
     dom_attr_snapshots: [text]
     dom_callable_listeners: [BrowserDomCallableListener]
     dom_listener_indices_by_target_event: Dict<text, [i32]>
@@ -1156,6 +1158,8 @@ class BrowserRuntimeState:
             dom_disabled_snapshots: [],
             dom_selected_snapshots: [],
             dom_selected_index_snapshots: [],
+            dom_hidden_snapshots: [],
+            dom_tab_index_snapshots: [],
             dom_attr_snapshots: [],
             dom_callable_listeners: [],
             dom_listener_indices_by_target_event: {},
@@ -1188,6 +1192,19 @@ fn _browser_dom_js_i64_val(value: JsValue, fallback: i64) -> i64:
         JsValue.Number(v): v.to_i64()
         JsValue.String(v): v.trim().parse_i64() ?? fallback
         _: fallback
+
+fn _browser_dom_default_tab_index(node: BeDomNode) -> i64:
+    if be_dom_has_attr(node, "tabindex"):
+        return be_dom_get_attr(node, "tabindex").trim().parse_i64() ?? -1
+    if (
+        node.tag_name == "button" or
+        node.tag_name == "input" or
+        node.tag_name == "select" or
+        node.tag_name == "textarea" or
+        node.tag_name == "a"
+    ):
+        return 0
+    -1
 
 fn _browser_dom_select_index(node: BeDomNode) -> i64:
     var idx: i64 = 0
@@ -1255,7 +1272,7 @@ fn _browser_dom_set_text_child(node: BeDomNode, content: text, mut next_id: i64)
 fn _browser_dom_is_special_attr(name: text) -> bool:
     (name == "id" or name == "class" or name == "value" or name == "style" or
      name == "checked" or name == "disabled" or name == "selected" or
-     name.starts_with("\u0000"))
+     name == "hidden" or name.starts_with("\u0000"))
 
 fn _browser_dom_attr_snapshot(runtime: JsRuntime, attr_obj_id: i64) -> text:
     if attr_obj_id < 0:
@@ -1764,6 +1781,8 @@ impl BrowserRuntimeState:
         val is_checked = be_dom_has_attr(node, "checked")
         val is_disabled = be_dom_has_attr(node, "disabled")
         val is_selected = be_dom_has_attr(node, "selected")
+        val is_hidden = be_dom_has_attr(node, "hidden")
+        val tab_idx = _browser_dom_default_tab_index(node)
         val sel_idx = if node.tag_name == "select": _browser_dom_select_index(node) else: -1
 
         for aname in node.attr_names():
@@ -1796,6 +1815,8 @@ impl BrowserRuntimeState:
         runtime.set_host_property(element_id, "checked", JsValue.Boolean(v: is_checked))
         runtime.set_host_property(element_id, "disabled", JsValue.Boolean(v: is_disabled))
         runtime.set_host_property(element_id, "selected", JsValue.Boolean(v: is_selected))
+        runtime.set_host_property(element_id, "hidden", JsValue.Boolean(v: is_hidden))
+        runtime.set_host_property(element_id, "tabIndex", JsValue.Number(v: tab_idx.to_f64()))
         runtime.set_host_property(element_id, "selectedIndex", JsValue.Number(v: sel_idx.to_f64()))
         runtime.set_host_property(element_id, "textContent", JsValue.String(v: text_content))
         runtime.set_host_property(element_id, "innerText", JsValue.String(v: text_content))
@@ -1824,6 +1845,8 @@ impl BrowserRuntimeState:
         self.dom_disabled_snapshots.push(is_disabled)
         self.dom_selected_snapshots.push(is_selected)
         self.dom_selected_index_snapshots.push(sel_idx)
+        self.dom_hidden_snapshots.push(is_hidden)
+        self.dom_tab_index_snapshots.push(tab_idx)
         self.dom_attr_snapshots.push(_browser_dom_attr_snapshot(runtime, attr_id))
         val route_index = self.dom_routes.len() - 1
         self.dom_route_index_by_object_id[element_id.to_text()] = route_index
@@ -1844,7 +1867,8 @@ impl BrowserRuntimeState:
         old_value_snapshots: [text], old_text_snapshots: [text],
         old_inner_html_snapshots: [text], old_checked_snapshots: [bool],
         old_disabled_snapshots: [bool], old_selected_snapshots: [bool],
-        old_selected_index_snapshots: [i64], old_attr_snapshots: [text],
+        old_selected_index_snapshots: [i64], old_hidden_snapshots: [bool],
+        old_tab_index_snapshots: [i64], old_attr_snapshots: [text],
         parent_elem_id: i64 = -1
     ) -> bool:
         if node.tag_name == "#document":
@@ -1856,7 +1880,8 @@ impl BrowserRuntimeState:
                     old_id_snapshots, old_class_snapshots, old_value_snapshots,
                     old_text_snapshots, old_inner_html_snapshots, old_checked_snapshots,
                     old_disabled_snapshots, old_selected_snapshots,
-                    old_selected_index_snapshots, old_attr_snapshots, -1
+                    old_selected_index_snapshots, old_hidden_snapshots,
+                    old_tab_index_snapshots, old_attr_snapshots, -1
                 ):
                     return false
             return true
@@ -1927,6 +1952,8 @@ impl BrowserRuntimeState:
         val is_checked = be_dom_has_attr(node, "checked")
         val is_disabled = be_dom_has_attr(node, "disabled")
         val is_selected = be_dom_has_attr(node, "selected")
+        val is_hidden = be_dom_has_attr(node, "hidden")
+        val tab_idx = _browser_dom_default_tab_index(node)
         val sel_idx = if node.tag_name == "select": _browser_dom_select_index(node) else: -1
         var any_attr_written = false
         for aname in node.attr_names():
@@ -1939,6 +1966,13 @@ impl BrowserRuntimeState:
                 if not same_attr:
                     runtime.set_host_property(attr_id, aname, JsValue.String(v: aval))
                     any_attr_written = true
+        if not be_dom_has_attr(node, "data-focused"):
+            match runtime.get_host_property(attr_id, "data-focused"):
+                JsValue.String(_):
+                    runtime.set_host_property(attr_id, "data-focused", JsValue.Undefined)
+                    any_attr_written = true
+                _:
+                    pass_dn
         if old_index >= old_attr_ids.len() or old_index != self.dom_element_ids.len():
             runtime.set_host_property(
                 element_id, "__simple_parent_id", JsValue.Number(v: parent_elem_id.to_f64())
@@ -1962,6 +1996,10 @@ impl BrowserRuntimeState:
             runtime.set_host_property(element_id, "disabled", JsValue.Boolean(v: is_disabled))
         if old_index >= old_selected_snapshots.len() or is_selected != old_selected_snapshots[old_index]:
             runtime.set_host_property(element_id, "selected", JsValue.Boolean(v: is_selected))
+        if old_index >= old_hidden_snapshots.len() or is_hidden != old_hidden_snapshots[old_index]:
+            runtime.set_host_property(element_id, "hidden", JsValue.Boolean(v: is_hidden))
+        if old_index >= old_tab_index_snapshots.len() or tab_idx != old_tab_index_snapshots[old_index]:
+            runtime.set_host_property(element_id, "tabIndex", JsValue.Number(v: tab_idx.to_f64()))
         if node.tag_name == "select" and (old_index >= old_selected_index_snapshots.len() or sel_idx != old_selected_index_snapshots[old_index]):
             runtime.set_host_property(element_id, "selectedIndex", JsValue.Number(v: sel_idx.to_f64()))
         if be_dom_has_attr(node, "data-scroll-top"):
@@ -2001,6 +2039,8 @@ impl BrowserRuntimeState:
         self.dom_disabled_snapshots.push(is_disabled)
         self.dom_selected_snapshots.push(is_selected)
         self.dom_selected_index_snapshots.push(sel_idx)
+        self.dom_hidden_snapshots.push(is_hidden)
+        self.dom_tab_index_snapshots.push(tab_idx)
         val attr_snap = if not any_attr_written and old_index < old_attr_snapshots.len() and style_snap == old_style_snap and author_id == (if old_index < old_id_snapshots.len(): old_id_snapshots[old_index] else: "") and class_name == (if old_index < old_class_snapshots.len(): old_class_snapshots[old_index] else: "") and value == (if old_index < old_value_snapshots.len(): old_value_snapshots[old_index] else: ""):
             old_attr_snapshots[old_index]
         else:
@@ -2018,7 +2058,8 @@ impl BrowserRuntimeState:
                 old_id_snapshots, old_class_snapshots, old_value_snapshots,
                 old_text_snapshots, old_inner_html_snapshots, old_checked_snapshots,
                 old_disabled_snapshots, old_selected_snapshots,
-                old_selected_index_snapshots, old_attr_snapshots, element_id
+                old_selected_index_snapshots, old_hidden_snapshots,
+                old_tab_index_snapshots, old_attr_snapshots, element_id
             ):
                 return false
         true
@@ -2052,6 +2093,8 @@ impl BrowserRuntimeState:
         val old_disabled_snapshots = self.dom_disabled_snapshots
         val old_selected_snapshots = self.dom_selected_snapshots
         val old_selected_index_snapshots = self.dom_selected_index_snapshots
+        val old_hidden_snapshots = self.dom_hidden_snapshots
+        val old_tab_index_snapshots = self.dom_tab_index_snapshots
         val old_attr_snapshots = self.dom_attr_snapshots
         val old_element_list_id = self.dom_element_list_id
         if replaces_document:
@@ -2075,6 +2118,8 @@ impl BrowserRuntimeState:
         self.dom_disabled_snapshots = []
         self.dom_selected_snapshots = []
         self.dom_selected_index_snapshots = []
+        self.dom_hidden_snapshots = []
+        self.dom_tab_index_snapshots = []
         self.dom_attr_snapshots = []
         if replaces_document:
             self.dom_callable_listeners = []
@@ -2098,7 +2143,8 @@ impl BrowserRuntimeState:
             old_id_snapshots, old_class_snapshots, old_value_snapshots,
             old_text_snapshots, old_inner_html_snapshots, old_checked_snapshots,
             old_disabled_snapshots, old_selected_snapshots,
-            old_selected_index_snapshots, old_attr_snapshots, -1
+            old_selected_index_snapshots, old_hidden_snapshots,
+            old_tab_index_snapshots, old_attr_snapshots, -1
         ):
             return false
         runtime = self.runtime
@@ -2112,39 +2158,42 @@ impl BrowserRuntimeState:
         )
         if replaces_document:
             if val Err(_) = runtime.eval(
+                "function __simple_array_slice(start, end) { var src = this; if (src === null || src === undefined) { return []; } var len = Number(src.length || 0); var s = start === undefined ? 0 : Number(start); if (s < 0) { s = Math.max(len + s, 0); } else if (s > len) { s = len; } var e = end === undefined ? len : Number(end); if (e < 0) { e = Math.max(len + e, 0); } else if (e > len) { e = len; } var out = []; for (var i = s; i < e; i = i + 1) { out.push(src[i]); } return out; } " +
+                "if (typeof Array === 'undefined') { var Array = { prototype: { slice: __simple_array_slice } }; window.Array = Array; } else if (Array && Array.prototype && !Array.prototype.slice) { Array.prototype.slice = __simple_array_slice; } " +
                 "function __simple_split_ws(s) { var raw = String(s || '').trim(); if (raw === '') { return []; } var out = []; var parts = raw.split(' '); for (var i = 0; i < parts.length; i = i + 1) { var p = parts[i].trim(); if (p !== '') { out.push(p); } } return out; } " +
                 "function __simple_match_compound(el, raw) { if (el === null || el === undefined || el.nodeType === 3) { return false; } var sel = String(raw || '').trim(); if (sel === '') { return false; } var attr_idx = sel.indexOf('['); if (attr_idx >= 0) { var close_idx = sel.indexOf(']'); if (close_idx > attr_idx) { var head = sel.slice(0, attr_idx); var inner = sel.slice(attr_idx + 1, close_idx); var tail = sel.slice(close_idx + 1); var eq = inner.indexOf('='); var attr_ok = false; if (eq >= 0) { var aname = inner.slice(0, eq).trim(); var aval = inner.slice(eq + 1).trim(); if (aval.length >= 2 && (aval.slice(0, 1) === '\"' || aval.slice(0, 1) === \"'\")) { aval = aval.slice(1, aval.length - 1); } attr_ok = el.hasAttribute(aname) && el.getAttribute(aname) === aval; } else { attr_ok = el.hasAttribute(inner.trim()); } if (!attr_ok) { return false; } var combined = head + tail; if (combined === '') { return true; } return __simple_match_compound(el, combined); } } var tag = ''; var i = 0; while (i < sel.length) { var c = sel.slice(i, i + 1); if (c === '#' || c === '.') { break; } tag = tag + c; i = i + 1; } if (tag !== '' && tag !== '*') { if (String(el.tagName || '').toLowerCase() !== tag.toLowerCase()) { return false; } } while (i < sel.length) { var kind = sel.slice(i, i + 1); var start = i + 1; i = start; while (i < sel.length) { var c2 = sel.slice(i, i + 1); if (c2 === '#' || c2 === '.') { break; } i = i + 1; } var tok = sel.slice(start, i); if (kind === '#') { if (el.id !== tok) { return false; } } else if (kind === '.') { var list = __simple_split_ws(el.className); var found = false; for (var j = 0; j < list.length; j = j + 1) { if (list[j] === tok) { found = true; break; } } if (!found) { return false; } } } return true; } " +
                 "function __simple_dom_matches(el, selector) { var raw = String(selector || ''); var groups = raw.split(','); for (var gi = 0; gi < groups.length; gi = gi + 1) { var parts = __simple_split_ws(groups[gi]); if (parts.length > 0 && __simple_match_compound(el, parts[parts.length - 1])) { if (parts.length === 1) { return true; } var cur = el.parentNode; var idx = parts.length - 2; while (idx >= 0 && cur !== null && cur !== undefined) { if (__simple_match_compound(cur, parts[idx])) { idx = idx - 1; } cur = cur.parentNode; } if (idx < 0) { return true; } } } return false; } " +
                 "function __simple_css_key(name) { name = String(name); if (name.slice(0, 2) === '--') { return name; } var out = ''; var upper = false; for (var i = 0; i < name.length; i = i + 1) { var ch = name.slice(i, i + 1); if (ch === '-') { upper = true; } else { out = out + (upper ? ch.toUpperCase() : ch); upper = false; } } return out; } " +
                 "function __simple_esc_html(s) { return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); } " +
-                "function __simple_serialize_node(n) { if (n === null || n === undefined) { return ''; } if (n.nodeType === 3) { return __simple_esc_html(n.data || n.textContent || ''); } var tag = String(n.tagName || 'div').toLowerCase(); var attrs = ''; if (n.id) { attrs = attrs + ' id=\"' + String(n.id) + '\"'; } if (n.className) { attrs = attrs + ' class=\"' + String(n.className) + '\"'; } if (n.value !== undefined && n.value !== '' && (tag === 'input' || tag === 'textarea')) { attrs = attrs + ' value=\"' + String(n.value) + '\"'; } if (n.checked) { attrs = attrs + ' checked=\"checked\"'; } if (n.disabled) { attrs = attrs + ' disabled=\"disabled\"'; } if (n.__attrs) { for (var k in n.__attrs) { if (k !== 'id' && k !== 'class' && k !== 'value' && k !== 'checked' && k !== 'disabled' && k !== 'style' && n.__attrs[k] !== undefined && n.__attrs[k] !== null) { attrs = attrs + ' ' + k + '=\"' + String(n.__attrs[k]) + '\"'; } } } var st = ''; if (n.style) { if (n.style.cssText) { st = String(n.style.cssText); } for (var sk in n.style) { if (sk !== 'cssText' && sk !== 'setProperty' && sk !== 'getPropertyValue' && sk !== 'removeProperty' && sk.slice(0, 2) !== '__' && typeof n.style[sk] === 'string' && n.style[sk] !== '') { var cssk = sk.replace(/([A-Z])/g, function(m) { return '-' + m.toLowerCase(); }); st = st + cssk + ':' + n.style[sk] + ';'; } } } if (st !== '') { attrs = attrs + ' style=\"' + st + '\"'; } if (tag === 'br' || tag === 'hr' || tag === 'img' || tag === 'input') { return '<' + tag + attrs + '>'; } var inner = __simple_serialize_children(n); return '<' + tag + attrs + '>' + inner + '</' + tag + '>'; } " +
+                "function __simple_serialize_node(n) { if (n === null || n === undefined) { return ''; } if (n.nodeType === 3) { return __simple_esc_html(n.data || n.textContent || ''); } var tag = String(n.tagName || 'div').toLowerCase(); var attrs = ''; if (n.id) { attrs = attrs + ' id=\"' + String(n.id) + '\"'; } if (n.className) { attrs = attrs + ' class=\"' + String(n.className) + '\"'; } if (n.value !== undefined && n.value !== '' && (tag === 'input' || tag === 'textarea')) { attrs = attrs + ' value=\"' + String(n.value) + '\"'; } if (n.checked) { attrs = attrs + ' checked=\"checked\"'; } if (n.disabled) { attrs = attrs + ' disabled=\"disabled\"'; } if (n.hidden) { attrs = attrs + ' hidden=\"hidden\"'; } if (n.__attrs) { for (var k in n.__attrs) { if (k !== 'id' && k !== 'class' && k !== 'value' && k !== 'checked' && k !== 'disabled' && k !== 'selected' && k !== 'hidden' && k !== 'style' && n.__attrs[k] !== undefined && n.__attrs[k] !== null) { var av = (k === 'tabindex' && n.tabIndex !== undefined && n.tabIndex !== null) ? String(n.tabIndex) : String(n.__attrs[k]); attrs = attrs + ' ' + k + '=\"' + av + '\"'; } } } var st = ''; if (n.style) { if (n.style.cssText) { st = String(n.style.cssText); } for (var sk in n.style) { if (sk !== 'cssText' && sk !== 'setProperty' && sk !== 'getPropertyValue' && sk !== 'removeProperty' && sk.slice(0, 2) !== '__' && typeof n.style[sk] === 'string' && n.style[sk] !== '') { var cssk = sk.replace(/([A-Z])/g, function(m) { return '-' + m.toLowerCase(); }); st = st + cssk + ':' + n.style[sk] + ';'; } } } if (st !== '') { attrs = attrs + ' style=\"' + st + '\"'; } if (tag === 'br' || tag === 'hr' || tag === 'img' || tag === 'input') { return '<' + tag + attrs + '>'; } var inner = __simple_serialize_children(n); return '<' + tag + attrs + '>' + inner + '</' + tag + '>'; } " +
                 "function __simple_serialize_children(el) { var ch = el.childNodes || el.children || []; if (ch.length === 0) { return el.textContent ? __simple_esc_html(el.textContent) : ''; } var out = ''; for (var i = 0; i < ch.length; i = i + 1) { out = out + __simple_serialize_node(ch[i]); } return out; } " +
                 "function __simple_collect_text(el) { if (!el) { return ''; } if (el.nodeType === 3) { return String(el.data || el.textContent || ''); } var ch = el.childNodes || el.children || []; if (ch.length === 0) { return String(el.textContent || ''); } var out = ''; for (var i = 0; i < ch.length; i = i + 1) { out = out + __simple_collect_text(ch[i]); } return out; } " +
                 "document.getElementById = function(id) { var k = String(id); if (document.__simple_by_id) { var hit = document.__simple_by_id[k]; if (hit && hit.id === k) { return hit; } } var all = document.__simple_elements; for (var i = 0; i < all.length; i = i + 1) { if (all[i].id === k) { if (document.__simple_by_id) { document.__simple_by_id[k] = all[i]; } return all[i]; } } return null; }; " +
                 "document.querySelector = function(selector) { var all = document.__simple_elements; for (var i = 0; i < all.length; i = i + 1) { if (__simple_dom_matches(all[i], String(selector))) { return all[i]; } } return null; }; " +
                 "document.querySelectorAll = function(selector) { var all = document.__simple_elements; var out = []; for (var i = 0; i < all.length; i = i + 1) { if (__simple_dom_matches(all[i], String(selector))) { out.push(all[i]); } } return out; }; " +
-                "document.createElement = function(tag) { var upper = String(tag || 'div').toUpperCase(); var el = { nodeType: 1, tagName: upper, nodeName: upper, id: '', className: '', value: '', checked: false, disabled: false, selected: false, scrollTop: 0, scrollLeft: 0, textContent: '', innerText: '', innerHTML: '', parentNode: null, children: [], childNodes: [], __attrs: {}, style: { cssText: '' } }; return __simple_dom_install(el); }; " +
+                "document.createElement = function(tag) { var upper = String(tag || 'div').toUpperCase(); var defaultTi = (upper === 'BUTTON' || upper === 'INPUT' || upper === 'SELECT' || upper === 'TEXTAREA' || upper === 'A') ? 0 : -1; var el = { nodeType: 1, tagName: upper, nodeName: upper, id: '', className: '', value: '', checked: false, disabled: false, selected: false, hidden: false, tabIndex: defaultTi, scrollTop: 0, scrollLeft: 0, textContent: '', innerText: '', innerHTML: '', parentNode: null, children: [], childNodes: [], __attrs: {}, style: { cssText: '' } }; return __simple_dom_install(el); }; " +
                 "document.createTextNode = function(txt) { var s = String(txt || ''); return { nodeType: 3, tagName: '#text', nodeName: '#text', data: s, nodeValue: s, textContent: s, parentNode: null, children: [], childNodes: [] }; }; " +
                 "function __simple_walk_subtree(root, sel, firstOnly, out) { var ch = root.children || []; for (var i = 0; i < ch.length; i = i + 1) { var n = ch[i]; if (n.nodeType !== 3 && __simple_dom_matches(n, sel)) { out.push(n); if (firstOnly) { return true; } } if (__simple_walk_subtree(n, sel, firstOnly, out) && firstOnly) { return true; } } return false; } " +
-                "function __simple_dom_install(el) { if (!el || el.__simple_dom_ready) { return el; } el.__simple_dom_ready = true; if (!el.__attrs) { el.__attrs = {}; } if (!el.children) { el.children = []; } if (!el.childNodes) { el.childNodes = el.children; } if (el.parentNode === undefined) { el.parentNode = null; } if (el.scrollTop === undefined) { el.scrollTop = Number(el.__attrs['data-scroll-top'] || 0); } if (el.scrollLeft === undefined) { el.scrollLeft = Number(el.__attrs['data-scroll-left'] || 0); } if (!el.addEventListener) { el.addEventListener = document.addEventListener; el.removeEventListener = document.removeEventListener; el.dispatchEvent = document.dispatchEvent; } " +
+                "function __simple_dom_install(el) { if (!el || el.__simple_dom_ready) { return el; } el.__simple_dom_ready = true; if (!el.__attrs) { el.__attrs = {}; } if (!el.children) { el.children = []; } if (!el.childNodes) { el.childNodes = el.children; } if (el.parentNode === undefined) { el.parentNode = null; } if (el.hidden === undefined) { el.hidden = el.__attrs.hidden !== undefined; } if (el.tabIndex === undefined) { var __tag = String(el.tagName || '').toUpperCase(); el.tabIndex = el.__attrs.tabindex !== undefined ? Number(el.__attrs.tabindex) : ((__tag === 'BUTTON' || __tag === 'INPUT' || __tag === 'SELECT' || __tag === 'TEXTAREA' || __tag === 'A') ? 0 : -1); } if (el.scrollTop === undefined) { el.scrollTop = Number(el.__attrs['data-scroll-top'] || 0); } if (el.scrollLeft === undefined) { el.scrollLeft = Number(el.__attrs['data-scroll-left'] || 0); } if (!el.addEventListener) { el.addEventListener = document.addEventListener; el.removeEventListener = document.removeEventListener; el.dispatchEvent = document.dispatchEvent; } " +
                 "el.style.setProperty = function(name, value) { this[__simple_css_key(name)] = String(value); }; el.style.getPropertyValue = function(name) { var value = this[__simple_css_key(name)]; return value === undefined || value === null ? '' : String(value); }; el.style.removeProperty = function(name) { var key = __simple_css_key(name); var old = this.getPropertyValue(name); this[key] = ''; return old; }; " +
-                "el.getAttribute = function(name) { var k = String(name); if (k === 'id') { return this.id === '' ? (this.__attrs.id !== undefined ? String(this.__attrs.id) : null) : String(this.id); } if (k === 'class') { return this.className === '' ? (this.__attrs['class'] !== undefined ? String(this.__attrs['class']) : null) : String(this.className); } if (k === 'value') { return this.__attrs.value !== undefined ? String(this.__attrs.value) : (this.value !== '' ? String(this.value) : null); } var v = this.__attrs[k]; return v === undefined || v === null ? null : String(v); }; " +
-                "el.hasAttribute = function(name) { var k = String(name); if (k === 'checked') { return !!this.checked || this.__attrs.checked !== undefined; } if (k === 'disabled') { return !!this.disabled || this.__attrs.disabled !== undefined; } if (k === 'selected') { return !!this.selected || this.__attrs.selected !== undefined; } return this.getAttribute(k) !== null; }; " +
-                "el.setAttribute = function(name, value) { var k = String(name); var s = String(value); this.__attrs[k] = s; if (k === 'id') { this.id = s; if (document.__simple_by_id && s !== '') { document.__simple_by_id[s] = this; } } else if (k === 'class') { this.className = s; } else if (k === 'value') { this.value = s; } else if (k === 'style') { this.style.cssText = s; } else if (k === 'checked') { this.checked = true; } else if (k === 'disabled') { this.disabled = true; } else if (k === 'selected') { this.selected = true; } }; " +
-                "el.removeAttribute = function(name) { var k = String(name); this.__attrs[k] = undefined; if (k === 'id') { if (document.__simple_by_id && this.id !== '') { document.__simple_by_id[String(this.id)] = undefined; } this.id = ''; } else if (k === 'class') { this.className = ''; } else if (k === 'value') { this.value = ''; } else if (k === 'style') { this.style.cssText = ''; } else if (k === 'checked') { this.checked = false; } else if (k === 'disabled') { this.disabled = false; } else if (k === 'selected') { this.selected = false; } }; " +
+                "el.getAttribute = function(name) { var k = String(name); if (k === 'id') { return this.id === '' ? (this.__attrs.id !== undefined ? String(this.__attrs.id) : null) : String(this.id); } if (k === 'class') { return this.className === '' ? (this.__attrs['class'] !== undefined ? String(this.__attrs['class']) : null) : String(this.className); } if (k === 'value') { return this.__attrs.value !== undefined ? String(this.__attrs.value) : (this.value !== '' ? String(this.value) : null); } if (k === 'hidden') { return this.hidden ? (this.__attrs.hidden !== undefined && this.__attrs.hidden !== null ? String(this.__attrs.hidden) : '') : null; } if (k === 'tabindex') { return (this.__attrs.tabindex !== undefined && this.__attrs.tabindex !== null) ? String(this.tabIndex) : null; } var v = this.__attrs[k]; return v === undefined || v === null ? null : String(v); }; " +
+                "el.hasAttribute = function(name) { var k = String(name); if (k === 'checked') { return !!this.checked || this.__attrs.checked !== undefined; } if (k === 'disabled') { return !!this.disabled || this.__attrs.disabled !== undefined; } if (k === 'selected') { return !!this.selected || this.__attrs.selected !== undefined; } if (k === 'hidden') { return !!this.hidden; } return this.getAttribute(k) !== null; }; " +
+                "el.setAttribute = function(name, value) { var k = String(name); var s = String(value); this.__attrs[k] = s; if (k === 'id') { this.id = s; if (document.__simple_by_id && s !== '') { document.__simple_by_id[s] = this; } } else if (k === 'class') { this.className = s; } else if (k === 'value') { this.value = s; } else if (k === 'style') { this.style.cssText = s; } else if (k === 'checked') { this.checked = true; } else if (k === 'disabled') { this.disabled = true; } else if (k === 'selected') { this.selected = true; } else if (k === 'hidden') { this.hidden = true; } else if (k === 'tabindex') { this.__simple_tabindex_removed = false; var ti = parseInt(s, 10); if (!isNaN(ti)) { this.tabIndex = ti; } } }; " +
+                "el.removeAttribute = function(name) { var k = String(name); this.__attrs[k] = undefined; if (k === 'id') { if (document.__simple_by_id && this.id !== '') { document.__simple_by_id[String(this.id)] = undefined; } this.id = ''; } else if (k === 'class') { this.className = ''; } else if (k === 'value') { this.value = ''; } else if (k === 'style') { this.style.cssText = ''; } else if (k === 'checked') { this.checked = false; } else if (k === 'disabled') { this.disabled = false; } else if (k === 'selected') { this.selected = false; } else if (k === 'hidden') { this.hidden = false; } else if (k === 'tabindex') { this.__simple_tabindex_removed = true; var rmTag = String(this.tagName || '').toUpperCase(); this.tabIndex = (rmTag === 'BUTTON' || rmTag === 'INPUT' || rmTag === 'SELECT' || rmTag === 'TEXTAREA' || rmTag === 'A') ? 0 : -1; } }; " +
                 "el.classList = { __el: el, contains: function(c) { var list = __simple_split_ws(this.__el.className); for (var i = 0; i < list.length; i = i + 1) { if (list[i] === String(c)) { return true; } } return false; }, add: function() { var list = __simple_split_ws(this.__el.className); for (var a = 0; a < arguments.length; a = a + 1) { var c = String(arguments[a] || '').trim(); if (c !== '') { var has = false; for (var i = 0; i < list.length; i = i + 1) { if (list[i] === c) { has = true; break; } } if (!has) { list.push(c); } } } var joined = list.join(' '); this.__el.className = joined; this.__el.__attrs['class'] = joined; }, remove: function() { var list = __simple_split_ws(this.__el.className); var kept = []; for (var i = 0; i < list.length; i = i + 1) { var drop = false; for (var a = 0; a < arguments.length; a = a + 1) { if (list[i] === String(arguments[a])) { drop = true; break; } } if (!drop) { kept.push(list[i]); } } var joined = kept.join(' '); this.__el.className = joined; this.__el.__attrs['class'] = joined; }, toggle: function(c) { if (this.contains(c)) { this.remove(c); return false; } this.add(c); return true; } }; " +
                 "el.appendChild = function(child) { if (!child) { return child; } if (child.parentNode && child.parentNode.removeChild) { child.parentNode.removeChild(child); } child.parentNode = this; this.childNodes.push(child); if (child.nodeType !== 3 && this.children !== this.childNodes) { this.children.push(child); } this.innerHTML = __simple_serialize_children(this); var t = __simple_collect_text(this); this.textContent = t; this.innerText = t; this.__simple_children_dirty = true; return child; }; " +
                 "el.insertBefore = function(child, refNode) { if (!child) { return child; } if (!refNode) { return this.appendChild(child); } if (child.parentNode && child.parentNode.removeChild) { child.parentNode.removeChild(child); } child.parentNode = this; var next = []; var inserted = false; for (var i = 0; i < this.childNodes.length; i = i + 1) { if (this.childNodes[i] === refNode && !inserted) { next.push(child); inserted = true; } next.push(this.childNodes[i]); } if (!inserted) { next.push(child); } this.childNodes = next; var els = []; for (var j = 0; j < next.length; j = j + 1) { if (next[j].nodeType !== 3) { els.push(next[j]); } } this.children = els; this.innerHTML = __simple_serialize_children(this); var t = __simple_collect_text(this); this.textContent = t; this.innerText = t; this.__simple_children_dirty = true; return child; }; " +
                 "el.removeChild = function(child) { var next = []; var els = []; for (var i = 0; i < this.childNodes.length; i = i + 1) { if (this.childNodes[i] !== child) { next.push(this.childNodes[i]); if (this.childNodes[i].nodeType !== 3) { els.push(this.childNodes[i]); } } } this.childNodes = next; this.children = els; if (child) { child.parentNode = null; } this.innerHTML = __simple_serialize_children(this); var t = __simple_collect_text(this); this.textContent = t; this.innerText = t; this.__simple_children_dirty = true; return child; }; " +
                 "el.querySelector = function(sel) { var out = []; __simple_walk_subtree(this, String(sel), true, out); return out.length > 0 ? out[0] : null; }; " +
                 "el.querySelectorAll = function(sel) { var out = []; __simple_walk_subtree(this, String(sel), false, out); return out; }; " +
-                "el.focus = function() { this.setAttribute('data-focused', 'true'); }; " +
+                "el.focus = function() { if (document.activeElement && document.activeElement !== this && document.activeElement.removeAttribute) { document.activeElement.removeAttribute('data-focused'); } var prevFocused = document.querySelector('[data-focused=\"true\"]'); if (prevFocused && prevFocused !== this && prevFocused.removeAttribute) { prevFocused.removeAttribute('data-focused'); } document.activeElement = this; this.setAttribute('data-focused', 'true'); }; " +
+                "el.blur = function() { if (document.activeElement === this) { document.activeElement = document.body || null; } this.removeAttribute('data-focused'); }; " +
                 "el.click = function() { if (this.tagName === 'INPUT' && this.getAttribute('type') === 'checkbox') { this.checked = !this.checked; } if (typeof this.dispatchEvent === 'function') { this.dispatchEvent({ type: 'click', target: this, currentTarget: this, bubbles: true, cancelable: true, preventDefault: function(){}, stopPropagation: function(){} }); } }; " +
                 "el.getBoundingClientRect = function() { return this.__simple_rect || { left: 0, top: 0, width: 200, height: 32, right: 200, bottom: 32 }; }; return el; } " +
                 "function __simple_link_tree() { var all = document.__simple_elements; var byId = {}; var byAuthorId = {}; for (var i = 0; i < all.length; i = i + 1) { var el = all[i]; __simple_dom_install(el); el.children = []; el.childNodes = el.children; el.parentNode = null; byId[String(el.__simple_id)] = el; if (el.id) { byAuthorId[String(el.id)] = el; } } document.__simple_by_id = byAuthorId; for (var j = 0; j < all.length; j = j + 1) { var c = all[j]; var p = byId[String(c.__simple_parent_id)]; if (p) { c.parentNode = p; p.children.push(c); } } } " +
                 "window.__simple_bind_dt = function(dt) { if (!dt) { return; } if (!dt.__map) { dt.__map = {}; } dt.setData = function(k, v) { this.__map[String(k)] = String(v); }; dt.getData = function(k) { var v = this.__map[String(k)]; return v === undefined || v === null ? '' : String(v); }; dt.clearData = function(k) { if (k === undefined) { this.__map = {}; } else { this.__map[String(k)] = undefined; } }; }; " +
                 "if (window.scrollX === undefined) { window.scrollX = 0; } if (window.scrollY === undefined) { window.scrollY = 0; } if (!window.scrollTo) { window.scrollTo = function(x, y) { window.scrollX = Math.max(0, Number(x || 0)); window.scrollY = Math.max(0, Number(y || 0)); }; } " +
-                "__simple_link_tree();"
+                "document.activeElement = document.body || null; __simple_link_tree();"
             ):
                 return false
         var interpreter = runtime.interpreter
@@ -2261,6 +2310,8 @@ impl BrowserRuntimeState:
         self.dom_disabled_snapshots = []
         self.dom_selected_snapshots = []
         self.dom_selected_index_snapshots = []
+        self.dom_hidden_snapshots = []
+        self.dom_tab_index_snapshots = []
         self.dom_attr_snapshots = []
         self.dom_route_index_by_object_id = {}
         self.dom_element_index_by_route = {}
@@ -2367,12 +2418,16 @@ impl BrowserRuntimeState:
             val chk_node = be_dom_has_attr(node, "checked")
             val dis_node = be_dom_has_attr(node, "disabled")
             val sel_node = be_dom_has_attr(node, "selected")
+            val hid_node = be_dom_has_attr(node, "hidden")
+            val ti_node = _browser_dom_default_tab_index(node)
             val sel_idx_node = if node.tag_name == "select": _browser_dom_select_index(node) else: -1
             runtime.set_host_property(element_id, "__simple_id", JsValue.Number(v: element_id.to_f64()))
             runtime.set_host_property(element_id, "__simple_children_dirty", JsValue.Boolean(v: false))
             runtime.set_host_property(element_id, "checked", JsValue.Boolean(v: chk_node))
             runtime.set_host_property(element_id, "disabled", JsValue.Boolean(v: dis_node))
             runtime.set_host_property(element_id, "selected", JsValue.Boolean(v: sel_node))
+            runtime.set_host_property(element_id, "hidden", JsValue.Boolean(v: hid_node))
+            runtime.set_host_property(element_id, "tabIndex", JsValue.Number(v: ti_node.to_f64()))
             runtime.set_host_property(element_id, "selectedIndex", JsValue.Number(v: sel_idx_node.to_f64()))
             if be_dom_has_attr(node, "data-scroll-top"):
                 val scroll_top_sync = (be_dom_get_attr(node, "data-scroll-top").trim().parse_i64() ?? 0).to_f64()
@@ -2405,6 +2460,8 @@ impl BrowserRuntimeState:
             self.dom_disabled_snapshots.push(dis_node)
             self.dom_selected_snapshots.push(sel_node)
             self.dom_selected_index_snapshots.push(sel_idx_node)
+            self.dom_hidden_snapshots.push(hid_node)
+            self.dom_tab_index_snapshots.push(ti_node)
             self.dom_attr_snapshots.push(_browser_dom_attr_snapshot(runtime, attr_id))
             self.dom_route_index_by_object_id[element_id.to_text()] = route_index
             self.dom_element_index_by_route[
@@ -2477,6 +2534,8 @@ impl BrowserRuntimeState:
             dom_disabled_snapshots: self.dom_disabled_snapshots,
             dom_selected_snapshots: self.dom_selected_snapshots,
             dom_selected_index_snapshots: self.dom_selected_index_snapshots,
+            dom_hidden_snapshots: self.dom_hidden_snapshots,
+            dom_tab_index_snapshots: self.dom_tab_index_snapshots,
             dom_attr_snapshots: self.dom_attr_snapshots,
             dom_callable_listeners: cloned_listeners,
             dom_listener_indices_by_target_event: self.dom_listener_indices_by_target_event,
@@ -2513,6 +2572,16 @@ impl BrowserRuntimeState:
         val old_sel_idx = if index < self.dom_selected_index_snapshots.len(): self.dom_selected_index_snapshots[index] else: -1
         val next_sel_idx = _browser_dom_js_i64_val(
             self.runtime.get_host_property(element_id, "selectedIndex"), old_sel_idx
+        )
+        val next_hidden = _browser_dom_js_bool_val(
+            self.runtime.get_host_property(element_id, "hidden")
+        )
+        val old_tab_idx = if index < self.dom_tab_index_snapshots.len(): self.dom_tab_index_snapshots[index] else: -1
+        val next_tab_idx = _browser_dom_js_i64_val(
+            self.runtime.get_host_property(element_id, "tabIndex"), old_tab_idx
+        )
+        val tab_removed = _browser_dom_js_bool_val(
+            self.runtime.get_host_property(element_id, "__simple_tabindex_removed")
         )
         val children_dirty = _browser_dom_js_bool_val(
             self.runtime.get_host_property(element_id, "__simple_children_dirty")
@@ -2580,6 +2649,25 @@ impl BrowserRuntimeState:
                 next.remove_attr("selected")
         if next.tag_name == "select" and index < self.dom_selected_index_snapshots.len() and next_sel_idx != self.dom_selected_index_snapshots[index]:
             next = _browser_dom_select_by_index(next, next_sel_idx)
+        var attr_host_updated = false
+        if index < self.dom_hidden_snapshots.len() and next_hidden != self.dom_hidden_snapshots[index]:
+            if next_hidden:
+                next.set_attr("hidden", "hidden")
+                if attr_id >= 0:
+                    self.runtime.set_host_property(attr_id, "hidden", JsValue.String(v: "hidden"))
+                    attr_host_updated = true
+            else:
+                next.remove_attr("hidden")
+                if attr_id >= 0:
+                    self.runtime.set_host_property(attr_id, "hidden", JsValue.Undefined)
+                    attr_host_updated = true
+        if tab_removed:
+            self.runtime.set_host_property(element_id, "__simple_tabindex_removed", JsValue.Boolean(v: false))
+        elif index < self.dom_tab_index_snapshots.len() and next_tab_idx != self.dom_tab_index_snapshots[index]:
+            next.set_attr("tabindex", "{next_tab_idx}")
+            if attr_id >= 0:
+                self.runtime.set_host_property(attr_id, "tabindex", JsValue.String(v: "{next_tab_idx}"))
+                attr_host_updated = true
         val next_scroll_top = _browser_dom_js_i64_val(
             self.runtime.get_host_property(element_id, "scrollTop"),
             (be_dom_get_attr(next, "data-scroll-top").trim().parse_i64() ?? 0)
@@ -2639,7 +2727,12 @@ impl BrowserRuntimeState:
             self.dom_disabled_snapshots[index] = next_disabled
             self.dom_selected_snapshots[index] = next_selected
             self.dom_selected_index_snapshots[index] = next_sel_idx
-            self.dom_attr_snapshots[index] = next_attr_snap
+            self.dom_hidden_snapshots[index] = next_hidden
+            self.dom_tab_index_snapshots[index] = next_tab_idx
+            self.dom_attr_snapshots[index] = if attr_host_updated:
+                _browser_dom_attr_snapshot(self.runtime, attr_id)
+            else:
+                next_attr_snap
         (next, id_changed, next_alloc_id)
 
     me sync_dom(
@@ -2681,6 +2774,13 @@ impl BrowserRuntimeState:
             val next_sel_idx = _browser_dom_js_i64_val(
                 self.runtime.get_host_property(element_id, "selectedIndex"), old_sel_idx
             )
+            val next_hidden = _browser_dom_js_bool_val(
+                self.runtime.get_host_property(element_id, "hidden")
+            )
+            val old_tab_idx = if index < self.dom_tab_index_snapshots.len(): self.dom_tab_index_snapshots[index] else: -1
+            val next_tab_idx = _browser_dom_js_i64_val(
+                self.runtime.get_host_property(element_id, "tabIndex"), old_tab_idx
+            )
             val children_dirty = _browser_dom_js_bool_val(
                 self.runtime.get_host_property(element_id, "__simple_children_dirty")
             )
@@ -2707,6 +2807,8 @@ impl BrowserRuntimeState:
                 (index < self.dom_disabled_snapshots.len() and next_disabled != self.dom_disabled_snapshots[index]) or
                 (index < self.dom_selected_snapshots.len() and next_selected != self.dom_selected_snapshots[index]) or
                 (index < self.dom_selected_index_snapshots.len() and next_sel_idx != self.dom_selected_index_snapshots[index]) or
+                (index < self.dom_hidden_snapshots.len() and next_hidden != self.dom_hidden_snapshots[index]) or
+                (index < self.dom_tab_index_snapshots.len() and next_tab_idx != self.dom_tab_index_snapshots[index]) or
                 (index < self.dom_attr_snapshots.len() and next_attr_snap != self.dom_attr_snapshots[index]) or
                 children_dirty or
                 (index < self.dom_inner_html_snapshots.len() and next_inner_html != self.dom_inner_html_snapshots[index] and self.dom_routes[index].node_id > 0) or

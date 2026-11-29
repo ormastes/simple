@@ -1,6 +1,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #ifndef PLUGIN_MAJOR
 #define PLUGIN_MAJOR 1
 #endif
@@ -64,7 +67,13 @@ intptr_t spl_plugin_entry_v1(void) {
 intptr_t fixture_product_symbol(void) { return 73; }
 
 __attribute__((destructor)) static void fixture_unloaded(void) {
+#ifdef _WIN32
+    char buf[4096];
+    DWORD len = GetEnvironmentVariableA("SIMPLE_PHASE6_UNLOAD_MARKER", buf, (DWORD)sizeof(buf));
+    const char *marker = (len > 0 && len < sizeof(buf) && buf[0] != '\0') ? buf : NULL;
+#else
     const char *marker = getenv("SIMPLE_PHASE6_UNLOAD_MARKER");
+#endif
     if (marker != NULL && marker[0] != '\0') {
         FILE *file = fopen(marker, "w");
         if (file != NULL) {

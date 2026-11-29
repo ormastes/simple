@@ -129,4 +129,29 @@ Each active phase emits extensible `PATH_ACTION|...|status=ALIVE` superset recor
 
 Legacy standalone Phase 3/4 scripts (`p3-selfbuild-stage3.shs`, `p3-manual-link-stage3.shs`, `p3-smoke-stage3.shs`, `p3-targeted-stage2-build.shs`, `p3-entry-groups.shs`, etc.) remain in `scripts/bootstrap/` for historical reference, but invoking them directly pauses with migration instructions showing how to run `build-phase3-phase4.sh` (including `--compile-mode=shard` and `--compile-mode=file`) and returns without building.
 
+---
+
+## 7. 2026-11-29 Owner Target Architecture (Shipped Today vs. Active Target Plan)
+
+**Honest status distinction:** Sections 0–6 above describe what is **shipped in-tree today** (`scripts/bootstrap/build-phase3-phase4.sh` (bash), `scripts/bootstrap/build-phase3-phase4.bat`, `scripts/bootstrap/stage3-native-host-link-policy.{sdn,shs}`, and `src/compositions/backends_host_only`). Today's `build-phase3-phase4.sh` still defaults Phase 3 `LINK_MODE` to `dynlib` without `--xray`, runs Phase 4 Release before Debug with `--source src/plugins`, skips `verify_stage3_dynlibs` on Windows, and omits `OpenBSD`/`NetBSD` in `stage3-native-host-link-policy.{sdn,shs}`.
+
+The active **2026-11-29 Owner Target Architecture** (planned, not yet claimed PASS) updates this flow as follows:
+
+1. **Unified `.shs` Cross-Platform Entrypoint (`scripts/bootstrap/build-phase3-phase4.shs`):**
+   - Migrates bash-specific `build-phase3-phase4.sh` (`BASH_SOURCE`, `--reflink=auto`, `realpath -m`) and `build-phase3-phase4.bat` to ONE portable POSIX `#!/bin/sh` (`set -eu`) `.shs` script across **Windows (`mingw` default / `msvc` optional, `x86_64` & `aarch64`), macOS (`arm64` & `x86_64`), Linux (`x86_64`, `aarch64`, `riscv64`, `gnu`/`musl`), BSD (`FreeBSD`, `OpenBSD`, `NetBSD`), and SimpleOS (`x86_64`, `aarch64`, `riscv64`)**.
+   - Retains thin forwarding wrappers at `build-phase3-phase4.sh` and `build-phase3-phase4.bat`, with all three sealed in `config/check/bootstrap_protected_scripts.sdn`.
+2. **Phase 3 (`P3a -> P3b`) — Host Main Static-Lib CPU Backend + Spy Debug Mode ONLY (`G-P3-HOST-SPY`):**
+   - Links ONLY the host's main static-lib CPU backend (`native_host_match = true`, `--mode one-binary`, `libsimple-primitive-<os>-<cpu>.a`, `--source src/compositions/backends_host_only`, zero optional `src/plugins` backends, `@when(arch = ...)` ISA gating in `native/mod.spl`) in **spy debug mode** (`--profile=dev --debug --no-strip --xray` via `XraySpyV1` / `BmSpyDrainV1`).
+   - Exit gate `G-P3-HOST-SPY` requires `P3a -> P3b` self-host equivalence + host `Hello` + spy edge smoke (`TraceEventKindV1.Entry`/`Exit` > 0).
+3. **Phase 4a (`P4a`, FIRST in Phase 4) — Debug Spy Backend `dynlib`s + Backend Sanity Tests (`G-P4A-DYN-SPY-SANITY`):**
+   - Uses admitted `P3b` to build `simple-debug` + debug core `dynlib`s (`--profile=dev --debug --no-strip --xray --mode dynload --source src/compositions/backends_host_only`) AND all supported non-host CPU & optional backend `dynlib`s (`--emit-shared --profile=dev --debug --no-strip --xray`, emitting `libbackend_<name>-<host_triple>-v1-debug.<dll|dylib|so>` + `.provider.sdn` + `.lib.sdn`).
+   - Runs per-backend load (`--backend-plugin`) + `SBP1` foreign descriptor / `SPL-PROVIDER-ABI-001` admission + 3-fn compile + `XraySpyV1`/`BmSpyDrainV1` trace sanity BEFORE Release. **Any mandatory failure blocks `P4b`.**
+4. **Phase 4b (`P4b`, SECOND in Phase 4, Gated on `P4a` PASS) — Release Binary + Core & Backend `dynlib`s (`G-P4B-RELEASE-DYN`):**
+   - Builds `simple` Release binary + release core `dynlib`s + Stage-5 essential tools (`--profile=prod --release --strip --mode dynload --source src/compositions/backends_host_only`, zero `--xray` sleds) + all release backend `dynlib`s (`--emit-shared --profile=prod --release --strip`, emitting `libbackend_<name>-<host_triple>-v1.<dll|dylib|so>`).
+5. **Cross-References & SSpec Gates:**
+   - Detail design: `doc/05_design/compiler/backend_dynamic_plugin_build_groups.md` (§9)
+   - Master plan: `doc/03_plan/compiler/phase3_first_dynlib_architecture_bootstrap_2026-11-18.md` (§20)
+   - System test plan: `doc/03_plan/sys_test/backend_host_static_and_dynlib_per_platform.md`
+   - Planned system specs: `test/03_system/app/compiler/feature/backend_host_static_dynlib_{common,linux,windows,macos,bsd,simpleos}_spec.spl`
+
 See also [bootstrap_options.md](bootstrap_options.md), [build.md](../compiler/build.md), and [release_full_bootstrap.md](../infra/release_full_bootstrap.md).
