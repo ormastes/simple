@@ -42,3 +42,11 @@ Both positional incremental invocations produced the same SHA-256 as the success
 The explicit entry-closure pair also produced the same artifact digest. The repeat logged 43 decode progress lines at row 45,000 of 47,996, then linked and published one object. It did not report an exact final-artifact restore. The pilot did not capture which receipt eligibility or admission check prevented restoration.
 
 The existing performance admission spec requires a qualified pure-Simple compiler, a producer-bound receipt, and recorded baseline budgets. This Stage 2 producer rejects the `test` CLI command. These observations establish neither a release performance gate result nor a measured speedup. Retain per-process trace evidence to attribute decode passes before changing source authority validation.
+
+### Where the unchanged entry-closure run spent time
+
+Of the repeat's 63.97 seconds, approximately 55.5 elapsed before the CLI generated the private staging name. The estimate subtracts the recorded wall time from the timing file's modification time to approximate process start, then compares that time with the Unix microseconds in the staging name. The first run reached the same point at approximately 53.4 seconds. These observations use host filesystem and wall-clock timestamps. The repeat's compiler progress log directly measured 2,028 ms in its final link phase.
+
+The two link receipts recorded the same executable digest but different keys. Their linker arguments differed in the private output path and the path to the generated entry object. The native linker hashes the output path into the action key and looks up the receipt beside that output. Each invocation therefore looked in a different location. The CLI publishes the validated executable by renaming it to the requested output. The receipt remained beside the private staging name in both runs.
+
+Both logs contain 20 coordinator pool messages. Without process IDs, those counts cannot distinguish separate launches from repeated output. The interval before final staging is the largest measured interval and still lacks a per-operation breakdown.
