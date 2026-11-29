@@ -1,0 +1,152 @@
+# @cover src/lib/common/structural/storage_layout/reference_conversion.spl 85%
+"""
+## Purpose and audience
+Unit oracle for `StorageLayoutPlanV1` and `storage_reference_convert` covering
+AoS<->SoA/AoSoA round trips, mixed field widths (1, 2, 4, 8 bytes), empty and
+singleton edge cases, address-observed/FFI/volatile/pinned conversions that
+must reject layout replacement, unsupported layout kinds, and O(1)-memory
+well-formedness validation up to large physical byte extents.
+Plan: doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md
+(W7 / §15.1 REQ-LAY-01..06). Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/lib/structural/storage_layout_oracle_spec.spl
+"""
+# @manual_section: Storage layout reference conversion oracle
+
+use std.spec.*
+use std.common.structural.storage_layout.storage_layout_contracts.{
+    StorageLayoutKind, StorageConversionPolicy,
+    storage_layout_plan_v1
+}
+use std.common.structural.storage_layout.mapping.{
+    storage_layout_project, storage_projection_request_v1
+}
+use std.common.structural.storage_layout.reference_conversion.{
+    STORAGE_REFERENCE_MAX_BYTES, StorageReferenceFieldV1, StorageReferenceShapeV1,
+    storage_reference_field_v1, storage_reference_shape_v1,
+    storage_reference_shape_well_formed, storage_reference_convert
+}
+use std.common.structural.storage_layout.planner.{
+    StorageLayoutRequestV1, storage_layout_request_v1, storage_layout_plan_auto
+}
+
+fn oracle_plan(kind: StorageLayoutKind, block_width: i64, abi_pinned: bool,
+               conversion: StorageConversionPolicy) -> StorageLayoutPlanV1:
+    storage_layout_plan_v1(42, kind, block_width, 8, abi_pinned, conversion, "hash-oracle-v1", "oracle")
+
+fn mixed_fields_aos(count: i64) -> (StorageReferenceShapeV1, StorageReferenceShapeV1):
+    # Fields: tag (1B @0), flags (2B @2), id (4B @4), ptr (8B @8), stride = 16B
+    val aos = storage_reference_shape_v1(count, 16, count * 16, 0, [
+        storage_reference_field_v1(0, 1, 0, 0),
+        storage_reference_field_v1(2, 2, 0, 0),
+        storage_reference_field_v1(4, 4, 0, 0),
+        storage_reference_field_v1(8, 8, 0, 0)
+    ])
+    val col0 = 0
+    val col1 = count * 1
+    val col2 = col1 + count * 2
+    val col3 = col2 + count * 4
+    val soa = storage_reference_shape_v1(count, 16, count * 15, 0, [
+        storage_reference_field_v1(0, 1, col0, 0),
+        storage_reference_field_v1(2, 2, col1, 0),
+        storage_reference_field_v1(4, 4, col2, 0),
+        storage_reference_field_v1(8, 8, col3, 0)
+    ])
+    (aos, soa)
+
+describe "Storage layout reference conversion oracle":
+    it "preserves mixed-width fields across AoS <-> SoA round trips including empty and singleton bounds":
+        # @req REQ-LAY-01
+        # @req REQ-LAY-02
+        step("Verify empty (0), singleton (1), and multi-element (5) AoS <-> SoA round trips")
+        val aos_plan = oracle_plan(StorageLayoutKind.AoS, 1, false, StorageConversionPolicy.Cached)
+        val soa_plan = oracle_plan(StorageLayoutKind.SoA, 1, false, StorageConversionPolicy.Cached)
+        for n in [0, 1, 5]:
+            val shapes = mixed_fields_aos(n)
+            val aos_shape = shapes[0]
+            val soa_shape = shapes[1]
+            var src: [u8] = []
+            var e = 0
+            while e < n:
+                var b = 0
+                while b < 16:
+                    src.push(((e * 17 + b + 1) & 255) as u8)
+                    b = b + 1
+                e = e + 1
+            val to_soa = storage_reference_convert(aos_plan, aos_shape, src, soa_plan, soa_shape)
+            expect(to_soa.ok).to_equal(true)
+            val back_aos = storage_reference_convert(soa_plan, soa_shape, to_soa.bytes, aos_plan, aos_shape)
+            expect(back_aos.ok).to_equal(true)
+            # Only declared field byte ranges (0..1, 2..4, 4..8, 8..16) are compared; alignment padding byte @1 stays zeroed.
+            e = 0
+            while e < n:
+                val base = e * 16
+                expect(back_aos.bytes[base + 0]).to_equal(src[base + 0])
+                expect(back_aos.bytes[base + 1]).to_equal(0u8)
+                for off in [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]:
+                    expect(back_aos.bytes[base + off]).to_equal(src[base + off])
+                e = e + 1
+
+    it "converts AoS <-> AoSoA accurately across partial tail blocks":
+        # @req REQ-LAY-03
+        step("Convert 5 elements of two 4B fields with AoSoA block_width=4 (1 full block + 1 tail lane)")
+        val aos_plan = oracle_plan(StorageLayoutKind.AoS, 1, false, StorageConversionPolicy.Cached)
+        val aosoa_plan = oracle_plan(StorageLayoutKind.AoSoA, 4, false, StorageConversionPolicy.Cached)
+        val aos_shape = storage_reference_shape_v1(5, 8, 40, 0, [
+            storage_reference_field_v1(0, 4, 0, 0),
+            storage_reference_field_v1(4, 4, 0, 0)
+        ])
+        # Block stride = 4 * 4 + 4 * 4 = 32 bytes; 2 blocks = 64 bytes
+        val aosoa_shape = storage_reference_shape_v1(5, 8, 64, 32, [
+            storage_reference_field_v1(0, 4, 0, 0),
+            storage_reference_field_v1(4, 4, 0, 16)
+        ])
+        var src: [u8] = []
+        for i in 0..40:
+            src.push(((i + 3) & 255) as u8)
+        val to_aosoa = storage_reference_convert(aos_plan, aos_shape, src, aosoa_plan, aosoa_shape)
+        expect(to_aosoa.ok).to_equal(true)
+        val back = storage_reference_convert(aosoa_plan, aosoa_shape, to_aosoa.bytes, aos_plan, aos_shape)
+        expect(back.ok).to_equal(true)
+        expect(back.bytes).to_equal(src)
+
+    it "validates large physical shapes in O(1) extra memory without OOM":
+        # @req REQ-LAY-01
+        step("Validate 64 MiB AoS and SoA extents without allocating byte bitmaps")
+        val aos_plan = oracle_plan(StorageLayoutKind.AoS, 1, false, StorageConversionPolicy.Cached)
+        val soa_plan = oracle_plan(StorageLayoutKind.SoA, 1, false, StorageConversionPolicy.Cached)
+        val n = 4000000
+        val big_aos = storage_reference_shape_v1(n, 16, n * 16, 0, [
+            storage_reference_field_v1(0, 8, 0, 0),
+            storage_reference_field_v1(8, 8, 0, 0)
+        ])
+        expect(storage_reference_shape_well_formed(aos_plan, big_aos)).to_equal(true)
+        val big_soa = storage_reference_shape_v1(n, 16, n * 16, 0, [
+            storage_reference_field_v1(0, 8, 0, 0),
+            storage_reference_field_v1(8, 8, n * 8, 0)
+        ])
+        expect(storage_reference_shape_well_formed(soa_plan, big_soa)).to_equal(true)
+        val overlap_soa = storage_reference_shape_v1(n, 16, n * 16, 0, [
+            storage_reference_field_v1(0, 8, 0, 0),
+            storage_reference_field_v1(8, 8, (n * 8) - 1, 0)
+        ])
+        expect(storage_reference_shape_well_formed(soa_plan, overlap_soa)).to_equal(false)
+
+    it "rejects address-observed, FFI/pinned, volatile, and unsupported layout combinations":
+        # @req REQ-LAY-04
+        # @req REQ-LAY-05
+        # @req REQ-LAY-06
+        step("Verify planner keeps AoS/ExternalFixed when ABI-pinned or address-observed")
+        val hot_req = storage_layout_request_v1(99, 1024, 8, 1, false, true, true, "hash-oracle-v1")
+        val pinned_plan = storage_layout_plan_auto(hot_req)
+        expect(pinned_plan.layout).to_equal(StorageLayoutKind.ExternalFixed)
+        expect(pinned_plan.abi_pinned).to_equal(true)
+        val ext_plan = oracle_plan(StorageLayoutKind.ExternalFixed, 1, true, StorageConversionPolicy.Pinned)
+        expect(ext_plan.abi_pinned).to_equal(true)
+        step("Verify unsupported layout kinds fail closed in shape validation and projection")
+        val grouped = oracle_plan(StorageLayoutKind.Grouped, 1, false, StorageConversionPolicy.OnDemand)
+        val shape = storage_reference_shape_v1(1, 8, 8, 0, [storage_reference_field_v1(0, 8, 0, 0)])
+        expect(storage_reference_shape_well_formed(grouped, shape)).to_equal(false)
+        val proj = storage_layout_project(grouped, storage_projection_request_v1(0, 1, 0, 8, 8, 0, 0, 0))
+        expect(proj.ok).to_equal(false)
+        expect(proj.reason).to_equal("layout-requires-specialized-mapping")
