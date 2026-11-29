@@ -125,3 +125,10 @@ termios), and the repro requires a real Unix pty. Source review of the
 enable path (`:395-421`) shows no analogous held-borrow shape. If the
 symptom recurs on a Unix host, re-open with a fresh dated pty repro per the
 header instruction.
+## Update 2026-11-29 (vp-stale-closures) — VERIFIED CLOSED on Linux real PTY
+
+- Verified source fix at `src/compiler_rust/compiler/src/interpreter_native_io.rs:437-465` (`let saved = *orig.borrow();` copied out before `*orig.borrow_mut() = None;`).
+- Verified at runtime on Linux using a real PTY (`pty.openpty()`) calling `rt_terminal_enable_raw_mode()` followed by `rt_terminal_disable_raw_mode()` twice:
+  - Interpreter (`bin/simple run --interpret`): `on=true off1=true off2=true`, exit 0, no `RefCell already borrowed`.
+  - JIT (`bin/simple run`): `on=true off1=true off2=true`, exit 0, no `RefCell already borrowed`.
+- Shard status updated to `closed` (`updated_at = 2026-11-29`).
