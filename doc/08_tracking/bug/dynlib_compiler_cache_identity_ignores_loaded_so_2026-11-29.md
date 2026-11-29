@@ -29,8 +29,11 @@ maps file, an unhashable library, or a ` (deleted)` mapping makes the identity
 uncacheable (fail closed). Per-process memo; hashing the 38 MB set cost 0.02 s
 hot. Spec: `test/01_unit/compiler/driver/native_cache_dynlib_closure_identity_spec.spl`.
 
-`build-phase3-phase4.sh` standalone P3b now also pins the P3a `$ORIGIN`
-libraries before/after the build; `--p3a-sha256` keeps its meaning (exe bytes).
+Open: `build-phase3-phase4.sh` standalone P3b checks `--p3a-sha256` (thin exe
+bytes) at :835/:853 but not the `$ORIGIN` libraries, so a `.so` swapped during
+the build goes unnoticed. The script is sha-pinned by
+`fast-verify-bootstrap-scripts.shs`; the additive lib pin needs an
+owner-reviewed re-pin and is left as a follow-up.
 
 ## Audit (dynlib compiler = thin exe + `$ORIGIN` libs)
 
@@ -50,6 +53,6 @@ libraries before/after the build; `--p3a-sha256` keeps its meaning (exe bytes).
 | `driver_riscv_gen2_product.spl:158`, `backend_vhdl/.../driver_vhdl_artifact_build.spl:145` | raw exe hash recorded in product metadata | WEAK (provenance only) |
 | `app/bootstrap_builder/parser_qualification_parent_cache.spl:39` | expects `frontend-exe=<parent exe digest>` | dynlib parent cache now rejected (fail closed, perf only) |
 | `build/phase3-a/simple.link-receipt` `output-sha256` | thin exe bytes only | WEAK: libs not in the receipt |
-| `scripts/bootstrap/build-phase3-phase4.sh:835/853` | `--p3a-sha256` exe digest | FIXED here (additive lib pin) |
+| `scripts/bootstrap/build-phase3-phase4.sh:835/853` | `--p3a-sha256` exe digest | WEAK: libs not pinned (protected script; follow-up above) |
 | `src/lib/common/provenance/stage4_compiler_provenance.spl:27` full-CLI relink / Stage 4 | records `parent_compiler_sha256` | WEAK: a dynlib parent is recorded by thin exe only |
 | macOS/FreeBSD without procfs | closure term is `""` | WEAK: identity falls back to exe-only, as before |
