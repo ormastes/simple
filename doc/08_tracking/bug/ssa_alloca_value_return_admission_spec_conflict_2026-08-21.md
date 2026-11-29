@@ -73,3 +73,17 @@ half of either.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 deliberately left RED per .claude/rules/testing.md (spec conflict pinned, net-zero trade documented). Left as recorded.
+---
+
+## Disposition 2026-11-29 (p3-wd) — STALE, CLOSED
+
+Option (a) was already taken. `var_reassign_ssa.spl` admits `Ret(Some(..))` through
+`ssa_term_operand_payloads_valid` (reject reason now `invalid terminator operands`); the
+`unsupported value return terminator` text no longer exists. Keep seed
+`simple-local-20261127l.exe`, `test`: `runtime_array_assignment_ssa_spec` 7/7,
+`ssa_alloca_value_return_slotting_spec` 6/6, `ssa_alloca_terminator_use_coverage_spec` 7/7;
+`run ssa_alloca_store_retention_native_check.spl` 4/4. The two "opposite" specs were stale:
+`ssa_local_payload_source_spec` pinned pre nil-to-None spellings (repinned, 1/1 green);
+`var_reassign_analysis_spec.spl:163` reason string updated, but that file fails to parse on
+the seed (`function arguments: expected Comma, found RBracket`) before and after, so that one
+edit is unexecuted.

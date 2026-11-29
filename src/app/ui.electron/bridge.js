@@ -15,6 +15,9 @@ try {
     electron = null;
 }
 const { app, BrowserWindow, ipcMain, dialog, Notification } = electron || {};
+if (app && app.commandLine && typeof app.commandLine.appendSwitch === 'function') {
+    app.commandLine.appendSwitch('force-color-profile', 'srgb');
+}
 const fs = require('fs');
 const { spawn } = require('child_process');
 const path = require('path');

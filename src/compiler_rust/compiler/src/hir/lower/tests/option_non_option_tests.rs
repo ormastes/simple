@@ -366,3 +366,24 @@ fn array_min_max_option_validation_does_not_route_to_rt_unwrap_or_trap() {
     let hir_msg = lower_err(mismatch);
     assert!(hir_msg.contains("SPL-PAT-001"), "unexpected HIR diagnostic `{hir_msg}`");
 }
+
+#[test]
+fn hir_option_shape_diagnostic_names_enclosing_function_line() {
+    let msg = lower_err("\n\nfn probe() -> i64:\n    val x: i64 = 6\n    match x:\n        case Some(_): 1\n        case _: 0\n\nfn main() -> i64:\n    probe()\n");
+    assert!(msg.contains("SPL-PAT-001"), "unexpected diagnostic `{msg}`");
+    assert!(msg.contains(":6:9"), "pattern diagnostic must carry line:column, got `{msg}`");
+}
+
+#[test]
+fn hir_option_method_receiver_diagnostic_names_function_line() {
+    let msg = lower_err("fn main() -> i64:\n    val x: i64 = 6\n    if x.is_some():\n        return 1\n    0\n");
+    assert!(msg.contains("SPL-PAT-001"), "unexpected diagnostic `{msg}`");
+    assert!(msg.contains("in function at line 1"), "diagnostic must locate the function, got `{msg}`");
+}
+
+#[test]
+fn hir_u8_array_into_i64_slot_diagnostic_is_located() {
+    let msg = lower_err("fn take(xs: [i64]) -> i64:\n    0\nfn main() -> i64:\n    val b: [u8] = [1, 2]\n    take(b)\n");
+    assert!(msg.contains("type mismatch"), "unexpected diagnostic `{msg}`");
+    assert!(msg.contains("in function at line 3"), "diagnostic must locate the function, got `{msg}`");
+}

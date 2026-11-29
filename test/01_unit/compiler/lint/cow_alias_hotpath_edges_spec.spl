@@ -1,0 +1,186 @@
+# @cover src/compiler/35.semantics/lint/cow_alias_hotpath.spl
+# @cover src/compiler/90.tools/lint/rules/cow_alias_hotpath_rule.spl
+# @req REQ-LINT-PERF-COW
+"""
+# PERF-COW: the shapes that must and must not count as an aliasing round trip
+
+## Purpose and audience
+
+Copy-on-write makes `val t = self.f ... t.push(x) ... self.f = t` quadratic, but
+the same words appear in harmless code all the time. This spec pins the line
+parsers behind PERF-COW-001/002/003: which declaration, mutation and store-back
+spellings count, which near-misses do not, how a function header or a loop
+closing resets the tracking, and how a loop-varying receiver is told apart from
+a loop-invariant one.
+
+Audience: compiler-tooling maintainers. Every scenario is a small source text
+and the exact list of findings (`code@line`) the lint must report.
+"""
+use std.spec.*
+use compiler.semantics.lint.cow_alias_hotpath.{check_cow_alias_hotpath}
+use compiler.tools.lint.rules.cow_alias_hotpath_rule.{cow_alias_hotpath_lint_rule}
+use compiler.tools.lint.lint_rule_api.{LintUnit, LintParamsV1}
+
+fn codes(source: text) -> [text]:
+    var out: [text] = []
+    for f in check_cow_alias_hotpath(source, "t.spl"):
+        out.push("{f.code}@{f.line_num}")
+    out
+
+fn first_message(source: text) -> text:
+    val found = check_cow_alias_hotpath(source, "t.spl")
+    if found.len() == 0: "" else: found[0].message
+
+describe "round trip through a local (PERF-COW-001)":
+    it "reports a take, an in-place mutation and a store back, naming the function":
+        # @req REQ-LINT-PERF-COW
+        val src = "fn build(self):\n    val t = self.items\n    t.push(1)\n    self.items = t\n"
+        expect(codes(src)).to_equal(["PERF-COW-001@2"])
+        expect(first_message(src)).to_contain("in `build`")
+
+    it "accepts a type annotation, var, and every mutating method":
+        for call in ["t.push(1)", "t.set(0, 1)", "t.insert(0, 1)", "t.add(1)", "t.append(1)", "t.remove(0)"]:
+            val src = "fn f(self):\n    var t: [i64] = self.items\n    " + call + "\n    self.items = t\n"
+            expect(codes(src)).to_equal(["PERF-COW-001@2"])
+
+    it "treats an indexed assignment as a mutation but a comparison as a read":
+        val write = "fn f(self):\n    val t = self.items\n    t[0] = 5\n    self.items = t\n"
+        expect(codes(write)).to_equal(["PERF-COW-001@2"])
+        val read = "fn f(self):\n    val t = self.items\n    val a = t[0] == 5\n    self.items = t\n"
+        expect(codes(read)).to_equal([])
+        val no_close = "fn f(self):\n    val t = self.items\n    t[0\n    self.items = t\n"
+        expect(codes(no_close)).to_equal([])
+
+    it "needs a whole-word local: a longer name or a field of another object does not count":
+        val longer = "fn f(self):\n    val t = self.items\n    xt.push(1)\n    self.items = t\n"
+        expect(codes(longer)).to_equal([])
+        val dotted = "fn f(self):\n    val t = self.items\n    other.t.push(1)\n    self.items = t\n"
+        expect(codes(dotted)).to_equal([])
+        val later = "fn f(self):\n    val t = self.items\n    xt.push(1)\n    t.push(2)\n    self.items = t\n"
+        expect(codes(later)).to_equal(["PERF-COW-001@2"])
+
+    it "does not report when nothing is mutated or the store goes to another field or name":
+        expect(codes("fn f(self):\n    val t = self.items\n    self.items = t\n")).to_equal([])
+        expect(codes("fn f(self):\n    val t = self.items\n    t.push(1)\n    self.other = t\n")).to_equal([])
+        expect(codes("fn f(self):\n    val t = self.items\n    t.push(1)\n    self.items = u\n")).to_equal([])
+        expect(codes("fn f(self):\n    val t = self.items\n    t.push(1)\n    self.items = t.len()\n")).to_equal([])
+
+    it "only takes a bare field, not a chain, a call or a plain local":
+        for rhs in ["self.items.clone()", "self.a.b", "self.items[0]", "other.items", "self.", "self.1"]:
+            val src = "fn f(self):\n    val t = " + rhs + "\n    t.push(1)\n    self.items = t\n"
+            expect(codes(src)).to_equal([])
+        expect(codes("fn f(self):\n    t = self.items\n    t.push(1)\n    self.items = t\n")).to_equal([])
+        expect(codes("fn f(self):\n    val t\n    t.push(1)\n    self.items = t\n")).to_equal([])
+
+    it "forgets a take at the next function header of any kind":
+        for header in ["fn g(self):", "me g(self):", "pub fn g(self):", "pub me g(self):", "static fn g():", "pub static fn g():"]:
+            val src = "fn f(self):\n    val t = self.items\n    t.push(1)\n" + header + "\n    self.items = t\n"
+            expect(codes(src)).to_equal([])
+
+    it "names the declared function for each header spelling":
+        for pair in [["pub fn alpha(self):", "alpha"], ["me beta(self):", "beta"], ["pub me gamma(self):", "gamma"],
+                ["static fn delta():", "delta"], ["pub static fn eps():", "eps"]]:
+            val src = pair[0] + "\n    val t = self.items\n    t.push(1)\n    self.items = t\n"
+            expect(first_message(src)).to_contain("in `" + pair[1] + "`")
+
+    it "reports a second round trip of the same local only once per store":
+        val src = "fn f(self):\n    val t = self.items\n    t.push(1)\n    self.items = t\n    self.items = t\n"
+        expect(codes(src)).to_equal(["PERF-COW-001@2"])
+
+    it "ignores a trailing comment and a mutation hidden in a comment or after a quote":
+        val commented = "fn f(self):\n    val t = self.items # take\n    t.push(1) # mutate\n    self.items = t # store\n"
+        expect(codes(commented)).to_equal(["PERF-COW-001@2"])
+        val hidden = "fn f(self):\n    val t = self.items\n    # t.push(1)\n    self.items = t\n"
+        expect(codes(hidden)).to_equal([])
+        val in_string = "fn f(self):\n    val t = self.items\n    val s = \"# not a comment\"\n    t.push(1)\n    self.items = t\n"
+        expect(codes(in_string)).to_equal(["PERF-COW-001@2"])
+        val escaped = "fn f(self):\n    val t = self.items\n    val s = \"a\\\\\" # tail\n    t.push(1)\n    self.items = t\n"
+        expect(codes(escaped)).to_equal(["PERF-COW-001@2"])
+
+describe "by-value helper store back (PERF-COW-002)":
+    it "reports a field passed to a helper and assigned back":
+        expect(codes("fn f(self):\n    self.xs = helper(self.xs, 1)\n")).to_equal(["PERF-COW-002@2"])
+        expect(codes("fn f(self):\n    self.xs = util.helper(self.xs)\n")).to_equal(["PERF-COW-002@2"])
+
+    it "does not report a different field, another argument, a non-call or an odd callee":
+        expect(codes("fn f(self):\n    self.xs = helper(self.ys, 1)\n")).to_equal([])
+        expect(codes("fn f(self):\n    self.xs = helper(other, 1)\n")).to_equal([])
+        expect(codes("fn f(self):\n    self.xs = self.xs\n")).to_equal([])
+        expect(codes("fn f(self):\n    self.xs = (self.xs)\n")).to_equal([])
+        expect(codes("fn f(self):\n    self.xs = a b(self.xs)\n")).to_equal([])
+        expect(codes("fn f(self):\n    self.xs helper(self.xs)\n")).to_equal([])
+        expect(codes("fn f(self):\n    self. = helper(self.xs)\n")).to_equal([])
+        expect(codes("fn f(self):\n    other.xs = helper(self.xs)\n")).to_equal([])
+
+describe "keys and values in a loop (PERF-COW-003)":
+    it "reports a loop-invariant receiver for keys, values, and whichever comes first":
+        val keys = "fn f(self):\n    for i in 0..3:\n        val k = self.table.keys()\n"
+        expect(codes(keys)).to_equal(["PERF-COW-003@3"])
+        val values = "fn f(self):\n    while go:\n        use(self.table.values())\n"
+        expect(codes(values)).to_equal(["PERF-COW-003@3"])
+        val both = "fn f(self):\n    for i in 0..3:\n        use(table.values(), table.keys())\n"
+        expect(codes(both)).to_equal(["PERF-COW-003@3"])
+
+    it "does not report outside a loop or after the loop closes":
+        expect(codes("fn f(self):\n    val k = self.table.keys()\n")).to_equal([])
+        expect(codes("fn f(self):\n    for i in 0..3:\n        pass\n    val k = self.table.keys()\n")).to_equal([])
+
+    it "does not report a receiver bound by the for pattern or inside the body":
+        val bound = "fn f(self):\n    for (a, b) in pairs:\n        val k = a.keys()\n        val v = b.values()\n"
+        expect(codes(bound)).to_equal([])
+        val local = "fn f(self):\n    for i in 0..3:\n        val inner = make(i)\n        use(inner.keys())\n"
+        expect(codes(local)).to_equal([])
+        val mixed = "fn f(self):\n    for 1 in 0..3:\n        use(x.keys())\n"
+        expect(codes(mixed)).to_equal(["PERF-COW-003@3"])
+
+    it "forgets loop-bound names once their loop closes, but keeps a sibling of the loop":
+        val closed = "fn f(self):\n    for a in xs:\n        pass\n    for b in ys:\n        use(a.keys())\n"
+        expect(codes(closed)).to_equal(["PERF-COW-003@5"])
+        val sibling = "fn f(self):\n    val inv = make()\n    for b in ys:\n        use(inv.keys())\n"
+        expect(codes(sibling)).to_equal(["PERF-COW-003@4"])
+        val declared_outside = "fn f(self):\n    while go:\n        val inner = make()\n    use(inner.keys())\n"
+        expect(codes(declared_outside)).to_equal([])
+
+    it "keeps an enclosing loop's bindings while an inner loop closes":
+        val src = "fn f(self):\n    for a in xs:\n        for b in ys:\n            pass\n        use(a.keys())\n"
+        expect(codes(src)).to_equal([])
+
+    it "treats a whitespace-only line as part of the body and skips comment lines":
+        val src = "fn f(self):\n    for a in xs:\n   \n        # self.t.keys()\n        use(self.t.keys())\n"
+        expect(codes(src)).to_equal(["PERF-COW-003@5"])
+
+    it "reads a header that does not end in a colon as an ordinary line":
+        val src = "fn f(self):\n    for a in xs\n        use(self.t.keys())\n"
+        expect(codes(src)).to_equal([])
+
+    it "cuts the receiver root at the start of an index or member chain":
+        expect(codes("fn f(self):\n    for a in xs:\n        use(cfg[0].inner.keys())\n")).to_equal(["PERF-COW-003@3"])
+        expect(codes("fn f(self):\n    for a in xs:\n        use(.keys())\n")).to_equal([])
+
+describe "rule adapter":
+    it "turns each finding into a warning-level static finding and names itself":
+        val unit = LintUnit(path: "t.spl", content: "fn f(self):\n    self.xs = helper(self.xs)\n")
+        val rule = cow_alias_hotpath_lint_rule()
+        expect(rule.rule_id).to_equal("cow_alias_hotpath")
+        val out = rule.check(LintParamsV1.defaults(), unit)
+        expect(out.len()).to_equal(1)
+        expect(out[0].code).to_equal("PERF-COW-002")
+
+describe "remaining parser edges":
+    it "reads an indexed local that is not assigned as a read":
+        val src = "fn f(self):\n    val t = self.items\n    val a = t[0] + 1\n    self.items = t\n"
+        expect(codes(src)).to_equal([])
+
+    it "accepts a tab-indented loop body and a field name next to a symbol":
+        val src = "fn f(self):\n\tfor a in xs:\n\t\tuse(self.t.keys())\n"
+        expect(codes(src)).to_equal(["PERF-COW-003@3"])
+        expect(codes("fn f(self):\n    val t = self.items{\n    t.push(1)\n    self.items = t\n")).to_equal([])
+
+    it "handles for headers that bind nothing usable":
+        expect(codes("fn f(self):\n    for x:\n        use(self.t.keys())\n")).to_equal(["PERF-COW-003@3"])
+        expect(codes("fn f(self):\n    for (a, ) in xs:\n        use(self.t.keys())\n")).to_equal(["PERF-COW-003@3"])
+        expect(codes("fn f(self):\n    for a.b in xs:\n        use(a.keys())\n")).to_equal(["PERF-COW-003@3"])
+
+    it "picks the first call on the line and a receiver that starts the line":
+        expect(codes("fn f(self):\n    for a in xs:\n        use(t.keys(), t.values())\n")).to_equal(["PERF-COW-003@3"])
+        expect(codes("fn f(self):\n    for a in xs:\n        tbl.keys()\n")).to_equal(["PERF-COW-003@3"])
