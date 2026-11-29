@@ -37,8 +37,8 @@ struct CompilerSourceAuthorityV1:
     source_inventory_digest: text
     inventory_generation: i64
 
-fn compiler_source_authority_inventory_manifest_v1(root: text,
-        authority: CompilerSourceAuthorityV1) -> Result<(CompileSourceInventoryV1, text), text>:
+fn compiler_source_authority_inventory_rows_v1(root: text,
+        authority: CompilerSourceAuthorityV1) -> Result<(CompileSourceInventoryV1, [text]), text>:
     if not authority.valid: return Err(authority.reason)
     val cache_root = compile_source_inventory_snapshot_cache_root_v1(
         root, authority.snapshot.snapshot_root, authority.snapshot.revision_id)
@@ -48,16 +48,16 @@ fn compiler_source_authority_inventory_manifest_v1(root: text,
     val manifest = file_read_regular_no_follow_bounded(
         authority.snapshot.snapshot_root + "/SCV_COMPILE_INVENTORY", 256 * 1024 * 1024)
     if manifest.is_err(): return Err("snapshot-source-manifest-unreadable")
-    val reason = compiler_source_authority_binding_reason_v1(
+    val rows = compiler_source_authority_bound_rows_v1(
         authority.snapshot, authority.source_inventory_digest,
         authority.inventory_generation, admitted, manifest.unwrap())
-    if reason != "ok": return Err(reason)
-    Ok((admitted.inventory!, manifest.unwrap()))
+    if rows.is_err(): return Err(rows.unwrap_err())
+    Ok((admitted.inventory!, rows.unwrap()))
 
 # Return precisely the generation admitted by the inherited snapshot, not
 # CURRENT. Receiving selection owners still check their request and every row.
 pub fn compiler_source_authority_inventory_v1(root: text, authority: CompilerSourceAuthorityV1) -> Result<CompileSourceInventoryV1, text>:
-    val validated = compiler_source_authority_inventory_manifest_v1(root, authority)
+    val validated = compiler_source_authority_inventory_rows_v1(root, authority)
     if validated.is_err(): return Err(validated.unwrap_err())
     Ok(validated.unwrap().0)
 
@@ -67,13 +67,12 @@ pub fn compiler_source_authority_inventory_v1(root: text, authority: CompilerSou
 # this projection returns only rows named by SCV_COMPILE_INVENTORY.
 pub fn compiler_source_authority_selected_scope_v1(root: text,
         authority: CompilerSourceAuthorityV1) -> Result<([text], Dict<text, text>, text, text), text>:
-    val validated = compiler_source_authority_inventory_manifest_v1(root, authority)
+    val validated = compiler_source_authority_inventory_rows_v1(root, authority)
     if validated.is_err(): return Err(validated.unwrap_err())
-    val (_, manifest) = validated.unwrap()
+    val (_, rows) = validated.unwrap()
     var selected: [text] = []
     var selected_digests: Dict<text, text> = {}
     var previous = ""
-    val rows = if manifest == "": [] else: manifest.split("\n")
     for row in rows:
         # Membership above verified each exact three-field row against the
         # decoded canonical inventory. Project the digest from those bytes.
@@ -116,25 +115,26 @@ fn compiler_source_authority_clear_v1() -> bool:
             cleared = false
     cleared
 
-fn compiler_source_authority_binding_reason_v1(
+fn compiler_source_authority_bound_rows_v1(
     snapshot: ScvCompileSnapshotV1, expected_digest: text, expected_generation: i64,
     actual: CompileSourceInventoryReadV1, manifest: text
-) -> text:
-    if not snapshot.valid: return snapshot.reason
-    if not actual.valid or actual.inventory.is_none(): return actual.reason
+) -> Result<[text], text>:
+    if not snapshot.valid: return Err(snapshot.reason)
+    if not actual.valid or actual.inventory.is_none(): return Err(actual.reason)
     val binding = CompileSourceInventoryBindingV1(snapshot.inventory_digest, expected_digest)
     val reason = compile_source_inventory_binding_reason_v1(binding, actual.digest)
-    if reason != "ok": return reason
+    if reason != "ok": return Err(reason)
     if expected_generation < 0 or actual.inventory!.generation != expected_generation:
-        return "source-inventory-generation-mismatch"
+        return Err("source-inventory-generation-mismatch")
     if sha256_text(manifest) != snapshot.inventory_digest:
-        return "snapshot-source-manifest-mismatch"
+        return Err("snapshot-source-manifest-mismatch")
     val rows = if manifest == "": [] else: manifest.split("\n")
     if rows.len() != snapshot.inventory_count:
-        return "snapshot-source-count-mismatch"
-    if not compiler_source_manifest_membership_v1(actual.inventory!.entries, rows):
-        return "snapshot-source-membership-mismatch"
-    "ok"
+        return Err("snapshot-source-count-mismatch")
+    # The admitted-generation decoder checked every identity and its order.
+    if not compiler_source_manifest_membership_v1(actual.inventory!.entries, rows, true):
+        return Err("snapshot-source-membership-mismatch")
+    Ok(rows)
 
 fn compiler_source_authority_validate_v1(
     root: text, cache_root: text, snapshot: ScvCompileSnapshotV1,
@@ -193,9 +193,9 @@ fn compiler_source_authority_validate_unscoped_v1(
             snapshot.snapshot_root + "/SCV_COMPILE_INVENTORY", 256 * 1024 * 1024):
         case Ok(content): content
         case Err(_): return compiler_source_authority_invalid_v1("snapshot-source-manifest-unreadable")
-    val reason = compiler_source_authority_binding_reason_v1(
+    val rows = compiler_source_authority_bound_rows_v1(
         snapshot, expected_digest, expected_generation, actual, manifest)
-    if reason != "ok": return compiler_source_authority_invalid_v1(reason)
+    if rows.is_err(): return compiler_source_authority_invalid_v1(rows.unwrap_err())
     CompilerSourceAuthorityV1(true, "ok", snapshot, expected_digest, expected_generation)
 
 pub fn compiler_source_authority_acquire_v1(
@@ -370,10 +370,10 @@ fn compiler_source_authority_publish_v1(authority: CompilerSourceAuthorityV1) ->
 # proves absence; the selected snapshot map proves each positive is frozen.
 pub fn compiler_source_authority_visibility_maps_v1(root: text,
         authority: CompilerSourceAuthorityV1) -> Result<(Dict<text, text>, Dict<text, text>), text>:
-    val validated = compiler_source_authority_inventory_manifest_v1(root, authority)
+    val validated = compiler_source_authority_inventory_rows_v1(root, authority)
     if validated.is_err(): return Err(validated.unwrap_err())
-    val (inventory, manifest) = validated.unwrap()
-    visibility_manifest_inventory_maps_v1(authority.snapshot.snapshot_root, inventory, manifest)
+    val (inventory, rows) = validated.unwrap()
+    visibility_manifest_inventory_maps_v1(authority.snapshot.snapshot_root, inventory, rows)
 
 export compiler_source_authority_visibility_maps_v1
 
