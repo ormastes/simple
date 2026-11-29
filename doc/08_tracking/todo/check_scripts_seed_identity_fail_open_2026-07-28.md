@@ -7,6 +7,16 @@
 - **Fixed so far:** `scripts/check/check-f64-call-abi.shs` and
   `scripts/check/check-stage4-selfhost-parse-memory-multifile.shs`
 
+## Cross-app glyph check hardened on 2026-11-29
+
+`check-cross-app-glyph-consistency.shs` now verifies a source-matched Stage 4
+provenance receipt before launching capture or replacing prior evidence. The
+wrapper uses both the driver exit and its single capture verdict, then writes
+its own authoritative result. `--self-check` covers an unprovenanced executable
+that would print success markers and exit 1. The prior release wrapper returned
+0 even though it also recorded an overall failure. Other checks in this
+inventory still need their own evidence.
+
 ## The pattern
 
 ```sh
