@@ -625,20 +625,20 @@ expect(set.frozen_lookup().contains("a")).to_equal(false)
 - Exercise AdaptiveTextMap frozen lookup, demotion from ordered text set, and OrderedMap delete+compact integrity
    - Expected: tfrozen.contains_key("k_gamma") is true
    - Expected: tfrozen.get("k_beta").unwrap() equals `k_beta_val`
-   - Expected: tfrozen.len() equals `4`
-   - Expected: tmap.entries().len() equals `4`
+   - Expected: tfrozen.len() equals `4)  # oracle: four keys were put before freezing`
+   - Expected: tmap.entries().len() equals `4)  # oracle: four keys were put`
    - Expected: tmap.entries()[0].key equals `k_alpha`
 - Verify OrderedMap swap-compaction releases slots cleanly across removes and re-inserts
    - Expected: omap.remove(idx * 3).is_some() is true
-   - Expected: omap.len() equals `10`
-   - Expected: omap.allocated_slots() equals `10`
+   - Expected: omap.len() equals `10)  # oracle: 16 inserted minus 6 removed`
+   - Expected: omap.allocated_slots() equals `10)  # oracle: swap-compaction releases removed slots, so slots equal live en... (full value in folded executable source)`
    - Expected: omap.get(4 * 3) equals `Some("v_4")`
    - Expected: omap.get(3 * 3) equals `None`
    - Expected: omap.get(0) equals `None`
    - Expected: omap.remove(999) equals `None`
    - Expected: omap.remove(rem * 3).is_some() is true
-   - Expected: omap.len() equals `0`
-   - Expected: omap.allocated_slots() equals `0`
+   - Expected: omap.len() equals `0)  # oracle: all 16 keys removed`
+   - Expected: omap.allocated_slots() equals `0)  # oracle: every slot released after removing all keys`
 - Verify an ordered pin rejects unorderable key NaN/aggregate without native order
    - Expected: adapter_algorithm_name(amap.selected_algorithm()) equals `ordered`
    - Expected: sa_ok.is_ok() is true
@@ -649,12 +649,11 @@ expect(set.frozen_lookup().contains("a")).to_equal(false)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 43 lines folded for reproduction.
+Runnable source: 42 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-COL-05
-# @req REQ-COL-06
+# @req REQ-PSC-002
 step("Exercise AdaptiveTextMap frozen lookup, demotion from ordered text set, and OrderedMap delete+compact integrity")
 var tmap = AdaptiveTextMap.new()
 for k in ["k_alpha", "k_beta", "k_gamma", "k_delta"]:
@@ -662,8 +661,8 @@ for k in ["k_alpha", "k_beta", "k_gamma", "k_delta"]:
 val tfrozen = tmap.frozen_lookup()
 expect(tfrozen.contains_key("k_gamma")).to_equal(true)
 expect(tfrozen.get("k_beta").unwrap()).to_equal("k_beta_val")
-expect(tfrozen.len()).to_equal(4)
-expect(tmap.entries().len()).to_equal(4)
+expect(tfrozen.len()).to_equal(4)  # oracle: four keys were put before freezing
+expect(tmap.entries().len()).to_equal(4)  # oracle: four keys were put
 expect(tmap.entries()[0].key).to_equal("k_alpha")
 step("Verify OrderedMap swap-compaction releases slots cleanly across removes and re-inserts")
 var omap: OrderedMap<i64, text> = OrderedMap.new()
@@ -671,16 +670,16 @@ for idx in 0..16:
     omap.put(idx * 3, "v_{idx}")
 for idx in [0, 3, 5, 9, 12, 15]:
     expect(omap.remove(idx * 3).is_some()).to_equal(true)
-expect(omap.len()).to_equal(10)
-expect(omap.allocated_slots()).to_equal(10)
+expect(omap.len()).to_equal(10)  # oracle: 16 inserted minus 6 removed
+expect(omap.allocated_slots()).to_equal(10)  # oracle: swap-compaction releases removed slots, so slots equal live entries
 expect(omap.get(4 * 3)).to_equal(Some("v_4"))
 expect(omap.get(3 * 3)).to_equal(None)
 expect(omap.get(0)).to_equal(None)
 expect(omap.remove(999)).to_equal(None)
 for rem in [1, 2, 4, 6, 7, 8, 10, 11, 13, 14]:
     expect(omap.remove(rem * 3).is_some()).to_equal(true)
-expect(omap.len()).to_equal(0)
-expect(omap.allocated_slots()).to_equal(0)
+expect(omap.len()).to_equal(0)  # oracle: all 16 keys removed
+expect(omap.allocated_slots()).to_equal(0)  # oracle: every slot released after removing all keys
 step("Verify an ordered pin rejects unorderable key NaN/aggregate without native order")
 var amap: AdaptiveMap<text, i64> = AdaptiveMap.new()
 val ord_dec = collection_policy_decide_v1(adapter_policy("ordered", adapter_all_three(), "next_instance"), adaptive_set_default_profile()).unwrap()
@@ -720,36 +719,31 @@ Requirements covered by the scenarios in this manual:
 
 - `REQ-PSC-005`
 - `REQ-PSC-002`
-- `REQ-COL-05`
-- `REQ-COL-06`
 <!-- sspec-maintain:traceability:end -->
 
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `964870f4aa32e909492f5c62ace1335bfa2367b0728fc3943291656e5468d283`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `96998766e876c7f337996e547f45f58a4f7e7cda68ff0e1d5ffa0ed74eee3d8d`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `964870f4aa32e909492f5c62ace1335bfa2367b0728fc3943291656e5468d283`.
+Source SHA-256: `96998766e876c7f337996e547f45f58a4f7e7cda68ff0e1d5ffa0ed74eee3d8d`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `964870f4aa32e909492f5c62ace1335bfa2367b0728fc3943291656e5468d283`  
+Source SHA-256: `96998766e876c7f337996e547f45f58a4f7e7cda68ff0e1d5ffa0ed74eee3d8d`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
-Raw score: **87/100**; effective score: **87/100**; blockers: **0**.
+Raw score: **93/100**; effective score: **93/100**; blockers: **0**.
 
-SSpec documentization score: 87/100
+SSpec documentization score: 93/100
 source: 01_unit/lib/collections/adaptive_policy_adapter_spec.spl
 mirror: doc/06_spec/01_unit/lib/collections/adaptive_policy_adapter_spec.md (current)
-findings: 5 blockers: 0
-  narrative=100 structure=100 oracle=70
+findings: 4 blockers: 0
+  narrative=100 structure=100 oracle=100
   traceability=100 evidence=70 coverage=100 maintainability=80
   cache=not-used suppressed=0
   lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
-01_unit/lib/collections/adaptive_policy_adapter_spec.spl:1:1: advice SSDOC-ORA-003 [oracle] (-30): 6 unexplained numeric expected value(s)
-  why: Reviewers need to know why a magic expected value is authoritative.
-  improve: Name the authoritative expected value or add a '# oracle:' explanation.
 01_unit/lib/collections/adaptive_policy_adapter_spec.spl:90:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'refuses unproved hard constraints before every active pin or automatic choice' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.

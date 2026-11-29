@@ -371,27 +371,43 @@ expect(untagged.unwrap_err()).to_contain("no @node_tree")
 
 </details>
 
-### Generated BinaryExprViewBuilder & NotInit/Region integration (REQ-004, REQ-005, REQ-006)
+### Generated BinaryExprViewBuilder & NotInit/Region integration
 
 #### enforces required pilot attributes via generated NotInitNodeV1 builder
+
+- Begin a builder and check its missing attributes and that early finish and scope exit are refused
+   - Expected: builder.missing_attrs() equals `["left", "op", "source_span"]`
+   - Expected: builder.check_scope_exit().is_err() is true
+- Set the required attributes one by one and finish with node id 7
+   - Expected: builder.set_attr("left").unwrap() is true
+   - Expected: builder.try_finish(7).is_err() is true
+   - Expected: builder.is_attr_initialized("left") is true
+   - Expected: builder.set_attr("op").unwrap() is true
+   - Expected: builder.set_attr("source_span").unwrap() is true
+   - Expected: built.node equals `7)  # oracle: the node id passed to try_finish`
+   - Expected: builder.check_scope_exit().unwrap() is true
+
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 11 lines folded for reproduction.
+Runnable source: 14 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
+# @req REQ-003
+step("Begin a builder and check its missing attributes and that early finish and scope exit are refused")
 var builder = BinaryExprViewBuilder.begin()
 expect(builder.missing_attrs()).to_equal(["left", "op", "source_span"])
 expect(builder.check_scope_exit().is_err()).to_equal(true)
+step("Set the required attributes one by one and finish with node id 7")
 expect(builder.set_attr("left").unwrap()).to_equal(true)
 expect(builder.try_finish(7).is_err()).to_equal(true)
 expect(builder.is_attr_initialized("left")).to_equal(true)
 expect(builder.set_attr("op").unwrap()).to_equal(true)
 expect(builder.set_attr("source_span").unwrap()).to_equal(true)
 val built = builder.try_finish(7).unwrap()
-expect(built.node).to_equal(7)
+expect(built.node).to_equal(7)  # oracle: the node id passed to try_finish
 expect(builder.check_scope_exit().unwrap()).to_equal(true)
 ```
 
@@ -399,13 +415,22 @@ expect(builder.check_scope_exit().unwrap()).to_equal(true)
 
 #### supports discard on abandoned BinaryExprViewBuilder without leaks
 
+- Discard a half-initialized builder and verify it leaks nothing and refuses a later finish
+   - Expected: abandoned.set_attr("op").unwrap() is true
+   - Expected: abandoned.discard().unwrap() is true
+   - Expected: abandoned.check_scope_exit().unwrap() is true
+   - Expected: abandoned.try_finish(8).is_err() is true
+
+
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 5 lines folded for reproduction.
+Runnable source: 7 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
+# @req REQ-003
+step("Discard a half-initialized builder and verify it leaks nothing and refuses a later finish")
 var abandoned = BinaryExprViewBuilder.begin()
 expect(abandoned.set_attr("op").unwrap()).to_equal(true)
 expect(abandoned.discard().unwrap()).to_equal(true)
@@ -434,46 +459,38 @@ expect(abandoned.try_finish(8).is_err()).to_equal(true)
 Requirements covered by the scenarios in this manual:
 
 - `REQ-006`
-- `REQ-005`
-- `REQ-006)":`
+- `REQ-003`
 <!-- sspec-maintain:traceability:end -->
 
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `42aac69aa8da1c21bdf6107958880a1021bb32a9012e99c6b0efc15812ff5caf`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `4d25c8dfdf9887911898f64d1de168dd27dda264a03a362eed94d37b13e2949a`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `42aac69aa8da1c21bdf6107958880a1021bb32a9012e99c6b0efc15812ff5caf`.
+Source SHA-256: `4d25c8dfdf9887911898f64d1de168dd27dda264a03a362eed94d37b13e2949a`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `42aac69aa8da1c21bdf6107958880a1021bb32a9012e99c6b0efc15812ff5caf`  
+Source SHA-256: `4d25c8dfdf9887911898f64d1de168dd27dda264a03a362eed94d37b13e2949a`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
-Raw score: **87/100**; effective score: **49/100**; blockers: **1**.
+Raw score: **95/100**; effective score: **95/100**; blockers: **0**.
 
-SSpec documentization score: 49/100
+SSpec documentization score: 95/100
 source: 02_integration/compiler/data/ast_node_pool_pilot_spec.spl
 mirror: doc/06_spec/02_integration/compiler/data/ast_node_pool_pilot_spec.md (current)
-findings: 5 blockers: 1
-  narrative=100 structure=80 oracle=90
-  traceability=60 evidence=100 coverage=100 maintainability=80
+findings: 3 blockers: 0
+  narrative=100 structure=100 oracle=100
+  traceability=100 evidence=80 coverage=100 maintainability=80
   cache=not-used suppressed=0
   lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
-  raw=87; blocker cap makes effective=49
-02_integration/compiler/data/ast_node_pool_pilot_spec.spl:1:1: advice SSDOC-ORA-003 [oracle] (-10): 1 unexplained numeric expected value(s)
-  why: Reviewers need to know why a magic expected value is authoritative.
-  improve: Name the authoritative expected value or add a '# oracle:' explanation.
-02_integration/compiler/data/ast_node_pool_pilot_spec.spl:1:1: blocker SSDOC-TRC-003 [traceability] (-40): 2 declared requirement(s) have no scenario binding
-  why: A requirement list without scenario evidence is inventory, not traceability.
-  improve: Bind the stable requirement ID inside its executable scenario or explicit blocked case.
-02_integration/compiler/data/ast_node_pool_pilot_spec.spl:229:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'enforces required pilot attributes via generated NotInitNodeV1 builder' has no visible step flow
-  why: Ordered visible actions make the manual operable.
-  improve: Add ordered step("...") calls for meaningful actions.
-02_integration/compiler/data/ast_node_pool_pilot_spec.spl:242:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'supports discard on abandoned BinaryExprViewBuilder without leaks' has no visible step flow
-  why: Ordered visible actions make the manual operable.
-  improve: Add ordered step("...") calls for meaningful actions.
+02_integration/compiler/data/ast_node_pool_pilot_spec.spl:229:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'enforces required pilot attributes via generated NotInitNodeV1 builder' has no retained capture or evidence
+  why: Professional manuals need retained observable evidence.
+  improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
+02_integration/compiler/data/ast_node_pool_pilot_spec.spl:245:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'supports discard on abandoned BinaryExprViewBuilder without leaks' has no retained capture or evidence
+  why: Professional manuals need retained observable evidence.
+  improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
 doc/06_spec/02_integration/compiler/data/ast_node_pool_pilot_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: assumptions/preconditions
   why: A test dump is not a complete professional specification manual.
   improve: Author the missing facts in SSpec and regenerate through canonical SPipe docgen.
