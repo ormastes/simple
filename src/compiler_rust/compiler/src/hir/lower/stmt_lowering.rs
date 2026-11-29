@@ -43,10 +43,37 @@ fn diverging_absence_guard_subject(node: &Node) -> Option<&str> {
     }
 }
 
-/// True when any later statement still uses `name` as an Option or assigns
-/// it, so narrowing it to the payload would change that statement's meaning.
+/// True when any later statement still uses `name` -- or a bare alias of it
+/// (`val a = name`, transitively), which inherits the narrowed type -- as an
+/// Option or assigns it, so narrowing to the payload would change that
+/// statement's meaning.
 fn tail_keeps_optional_view(name: &str, tail: &[Node]) -> bool {
-    let is_name = |expr: &Expr| matches!(expr, Expr::Identifier(n) if n == name);
+    let names = std::cell::RefCell::new(vec![name.to_string()]);
+    loop {
+        let before = names.borrow().len();
+        let alias_probe = |node: &Node| {
+            if let Node::Let(stmt) = node {
+                if let (Pattern::Identifier(alias) | Pattern::MutIdentifier(alias), Some(Expr::Identifier(source))) =
+                    (&stmt.pattern, &stmt.value)
+                {
+                    let mut names = names.borrow_mut();
+                    if names.contains(source) && !names.contains(alias) {
+                        names.push(alias.clone());
+                    }
+                }
+            }
+            false
+        };
+        let probe = super::module_lowering::AstProbe { expr: &|_| false, node: &alias_probe };
+        tail.iter().for_each(|node| {
+            super::module_lowering::node_any(node, &probe);
+        });
+        if names.borrow().len() == before {
+            break;
+        }
+    }
+    let names = names.into_inner();
+    let is_name = |expr: &Expr| matches!(expr, Expr::Identifier(n) if names.iter().any(|known| known == n));
     let expr_probe = |expr: &Expr| match expr {
         Expr::MethodCall { receiver, method, .. } => {
             is_name(receiver)

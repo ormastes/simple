@@ -1033,6 +1033,23 @@ pub(crate) fn node_any(node: &ast::Node, p: &AstProbe) -> bool {
         ast::Node::While(stmt) => expr_any(&stmt.condition, p) || block_any(&stmt.body, p),
         ast::Node::Loop(stmt) => block_any(&stmt.body, p),
         ast::Node::Expression(expr) => expr_any(expr, p),
+        ast::Node::Const(stmt) => expr_any(&stmt.value, p),
+        ast::Node::Static(stmt) => expr_any(&stmt.value, p),
+        ast::Node::Defer(ast::DeferStmt { body, .. }) | ast::Node::ErrDefer(ast::ErrDeferStmt { body, .. }) => {
+            match body {
+                ast::DeferBody::Expr(expr) => expr_any(expr, p),
+                ast::DeferBody::Block(block) => block_any(block, p),
+            }
+        }
+        ast::Node::Guard(stmt) => {
+            stmt.condition.as_ref().map(|e| expr_any(e, p)).unwrap_or(false) || expr_any(&stmt.result, p)
+        }
+        ast::Node::Assert(ast::AssertStmt { condition, .. })
+        | ast::Node::Assume(ast::AssumeStmt { condition, .. })
+        | ast::Node::Admit(ast::AdmitStmt { condition, .. }) => expr_any(condition, p),
+        ast::Node::Calc(stmt) => stmt.steps.iter().any(|step| expr_any(&step.expr, p)),
+        ast::Node::Context(stmt) => expr_any(&stmt.context, p) || block_any(&stmt.body, p),
+        ast::Node::With(stmt) => expr_any(&stmt.resource, p) || block_any(&stmt.body, p),
         _ => false,
     }
 }
