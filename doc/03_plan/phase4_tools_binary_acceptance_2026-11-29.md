@@ -1,0 +1,61 @@
+# Phase 4 tool binaries and acceptance
+
+Scope selected by the user: release/1.0.0, self-hosted Phase 4 tooling,
+TRACE32 CLI/MCP/LSP MCP and other tool servers, Windows MSVC and MinGW,
+GitHub builds, real executable acceptance, and failure repair in parallel.
+
+## Inventory and evidence gates
+
+The strict native tool lane covers cmm_lsp, t32_cli, t32_mcp, t32_lsp_mcp,
+simple_mcp_server and simple_lsp_mcp_server on Linux and Windows MinGW.
+The existing Windows bootstrap lane remains the MSVC compiler lane.
+Do not infer Phase 4 acceptance from its Stage 2 compiler upload.
+
+Require a Phase 3 or later self-hosted producer with real Hello compilation
+and execution before compiling any tool. Retain producer identity, exact
+checkout SHA, compile logs, output digests and per-binary SDN evidence.
+An older RC is a candidate producer, never proof of current-source acceptance.
+Missing producers and tool failures are blocking, with no seed substitution.
+
+The binary protocol gate keeps stdin open, checks initialize capabilities,
+checks nonempty MCP tools and schemas, checks method-not-found behavior,
+and checks server survival. LSP checks framed initialize/shutdown/exit.
+CLI checks successful help with TRACE32 usage. These are baseline acceptance;
+they do not establish live debugger operations, all tools/call operations,
+or full compiler/library test-suite acceptance.
+
+## Initial observed failures
+
+- Whole Test Lanes run 46253165006: all four lanes stop before tests because
+  no Phase 3+ x86 Linux producer was found. Tests did not fail assertions.
+- Build Binaries builds Stage 2, not this tool inventory.
+- Windows Build stops after Stage 2 and disables MCP.
+- The former T32 lane used Rust seed, tolerated MinGW compilation failure,
+  and ran no Windows binary acceptance.
+- Phase Ladder essentials include only CLI/test/build runners; tool binary
+  coverage must be verified independently of compiler handoff.
+- RC68 provides a published MSVC P3 producer; recent ladder RCs inspected by
+  the MSVC investigation contain RISC-V artifacts rather than x86 producers.
+- Local RC68 EXE and SPK checksums match published values; version exits zero.
+  Current-checkout Hello native-build exits 3 at memory preflight: 19,076 MiB
+  available versus a 24,576 MiB reserve. No reserve bypass was applied.
+  Installed LLVM 23.1.5 differs from the published 23.1.1 configuration;
+  MSVC SDK was not found in standard host locations. Private logs and an SDN
+  qualification record remain under build/phase4-msvc (ignored build outputs).
+
+## Checker verification
+
+Six real-subprocess harness regressions pass: MCP held-open roundtrip, LSP
+framing/shutdown, empty tools failure, invalid negative response failure,
+server crash failure, and rejection of source wrappers with FAIL evidence.
+Both direct-env runtime guards pass. doc/06_spec contains zero executable
+spec files. This verifies the checker change, not Phase 4 product admission.
+
+## Ownership and stop criteria
+
+Root owns binary acceptance harness, its subprocess regressions and integration.
+mingw_triage owns the T32 workflow. msvc_triage owns private RC68 qualification
+outputs under build/phase4-msvc. Shared root dirty files remain excluded.
+Stop each repair cause after six changed attempts; preserve terminal failures.
+Complete only after requested binary inventory, full acceptance and fixes have
+current authoritative evidence, and finished changes land by reviewed PR.
