@@ -1,6 +1,6 @@
 # Multi-arch AC-4/AC-6 specs assert on QEMU boot evidence that no lane ever produces
 
-Status: LIVE (ARCHITECTURAL-OPEN) — re-verified fresh 2026-11-11, see dated addendum below
+Status: fix-implemented-verification-pending
 Status re-verified 2026-08-17 by source inspection (triage shard 02).
 **Found:** 2026-08-04
 
@@ -182,3 +182,14 @@ origin/release/1.0.0 tip (6233df4b9f9ea) in the boot24 worktree.**
 
 - **Bounded fix landed inside BF-10 scope:** Repaired two-level `REPO_ROOT`/`ROOT` resolution (`/../..`) in `scripts/qemu/create-qemu-temp-layout.shs`, `scripts/qemu/cleanup-qemu-temp.shs` (with multi-match glob cleanup), and `scripts/qemu/linux_qemu_net_parity_bench.shs`; verified with `sh -n`, `simple-qemu-settings.shs --self-test` (`simple_qemu_settings_self_test=pass`), and `bf10_wm_pin_and_evidence_gates_spec.spl` (`4 passed, 0 failed`).
 - **Remains `ARCHITECTURAL-OPEN` (out of BF-10 file ownership):** `--arch` dispatch in `scripts/bootstrap/bootstrap-from-scratch.sh` and `src/app/test/`, plus executing six QEMU guest boots (`build/multiarch/<triple>/{smoke,bootstrap}_result.json`), sit outside BF-10 allowed paths and remain open.
+
+## Fix & Host Verification Status (2026-11-29)
+
+Status: fix-implemented-verification-pending
+
+- **Code fixes:**
+  - `src/lib/nogc_sync_mut/test_runner/test_runner_types.spl`, `src/lib/nogc_sync_mut/test_runner/test_runner_args.spl`, `src/app/test_runner_new/test_runner_args.spl`, `src/app/test_runner_new/test_runner_main.spl`: added `--arch` / `--arch=` parsing, validation (`all` + all 6 SimpleOS architectures), and `os.cli.handle_os` dispatch.
+  - `scripts/bootstrap/bootstrap-from-scratch.sh`: added `--arch` / `--arch=<triple>` normalization before planner-receipt checks, conflict guard with `--target`, and dispatch for all 6 SimpleOS targets to `src/os/port/bootstrap_cross.spl`.
+  - `src/os/port/_BootstrapCross/cross_compile_stages.spl` & `cross_bootstrap_pipeline.spl`: expanded target normalization to all 6 SimpleOS triples and emitted `build/multiarch/<slug>/bootstrap_result.json`.
+- **Host verification:** `sh scripts/check/check-multiarch-bootstrap-arch-dispatch.shs` PASS; `sh scripts/check/fast-verify-bootstrap-scripts.shs --hashes-only` PASS; `test/01_unit/os/multiarch/multiarch_arch_dispatch_spec.spl` added.
+- **Pending:** live cross-bootstrap + QEMU `smoke_result.json` run (no `qemu-system-*` on host).

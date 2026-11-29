@@ -1,6 +1,6 @@
 # Combined SimpleOS server QEMU gate uses stale authority
 
-Status: open
+Status: fix-implemented-verification-pending
 
 `scripts/check/check-simpleos-servers-qemu.shs:25` selects the Rust seed and
 its SSH probe later uses the hardcoded password `simpleos`. Both contradict the
@@ -20,3 +20,13 @@ not production protocol PASS evidence.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 SimpleOS release/admission/artifact-blocked item per in-file status; requires the SimpleOS target-artifact pipeline and owner lanes this Windows seed lane cannot run. No change from this lane.
+
+## Fix & Host Verification Status (2026-11-29)
+
+Status: fix-implemented-verification-pending
+
+- **Code fixes:**
+  - `examples/09_embedded/simple_os/arch/x86_64/servers_entry.spl`: replaced unconfigured `SshDaemon.new(22)` with `SshdCredentialProvider.new(...)` and `SshDaemon.new_with_provider(22, ssh_provider)` reading ephemeral credentials from `build.os.generated.servers_ssh_credentials`.
+  - `scripts/check/check-simpleos-servers-qemu.shs`: removed Rust seed fallback and `sshpass`/password auth; added `simple_compiler_select` (`x86_64-unknown-none`), ephemeral `ssh-keygen -t ed25519` credential generation, negative non-pubkey auth rejection, authorized Ed25519 + SFTP channel checks, HTTP H1 missing-`Host`/bad-version rejection checks, and `--self-test`.
+- **Host verification:** `sh scripts/check/check-simpleos-servers-qemu.shs --self-test` PASS.
+- **Pending:** live QEMU boot against `qemu-system-x86_64` (not installed on host).

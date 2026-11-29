@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-08-11  
-**Status:** OPEN  
+**Status:** fix-implemented-verification-pending
 **Acceptance criteria:** AC-4 through AC-7, AC-14
 
 ## Diagnostic result
@@ -52,3 +52,12 @@ Concur: lineage/nonce/clean-source family belongs to the x86_32 QEMU release
 lane; the canonical row needs an admitted pure-Simple Stage 4 CLI and clean
 isolated sources, which this Windows seed lane cannot produce. No in-lane
 change.
+
+## Fix & Host Verification Status (2026-11-29)
+
+Status: fix-implemented-verification-pending
+
+- **Code fixes:**
+  - `examples/09_embedded/simple_os/arch/x86_32/initrd_fs_exec_probe_entry.spl`: declared `rt_sosix_collector_nonce_echo()` and `rt_qemu_nonce_echo()` and enforced fail-closed collector nonce (before `guest-entry`) and workload nonce (after `guest-entry`).
+- **Host verification:** `sh scripts/check/check-sosix-collector-nonce-readers.shs --self-test` and `sh scripts/check/check-multiarch-qemu-nonce-lineage-contract.shs` PASS.
+- **Pending:** live QEMU execution on host with `qemu-system-i386`.
