@@ -20,7 +20,7 @@ Executable spec of the caller-propagation wiring in `lint --profile=perf`, for
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/lint/perf_caller_propagation_wiring_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -551,8 +551,8 @@ expect(pw_work_bound(result, "walk")).to_contain("unknown(recursive_scc)")
 
 
 - Submit the same function twice next to a unique one
-   - Expected: hir_perf_module_summary_for_v1(result.snapshot, "count_matches").? is false
-   - Expected: hir_perf_module_summary_for_v1(result.snapshot, "unrelated").? is true
+   - Expected: result.snapshot.propagation.summaries.contains_key("count_matches") is false
+   - Expected: result.snapshot.propagation.summaries.contains_key("unrelated") is true
    - Expected: pw_work_bound(result, "count_for_all") does not contain `records.length`
 
 
@@ -573,12 +573,12 @@ for mf in fns:
         doubled.push(mf)
 val result = run_hir_perf_module_propagation_v1(HirPerfModuleRequestV1(
     file: "pw_module.spl", functions: doubled,
-    registry: default_perf_lint_registry_v1(),
+    registry: default_perf_lint_registry_v1(), known_symbols: {},
     library_implementation_identity: "stdlib-perf-v1",
     summarizer_config: default_perf_summarizer_config_v1(),
     analysis_profile: "T2", previous: None))
-expect(hir_perf_module_summary_for_v1(result.snapshot, "count_matches").?).to_equal(false)
-expect(hir_perf_module_summary_for_v1(result.snapshot, "unrelated").?).to_equal(true)
+expect(result.snapshot.propagation.summaries.contains_key("count_matches")).to_equal(false)
+expect(result.snapshot.propagation.summaries.contains_key("unrelated")).to_equal(true)
 expect(pw_work_bound(result, "count_for_all").contains("records.length")).to_equal(false)
 ```
 
@@ -752,7 +752,7 @@ expect(fast.config.get_level("perf_loop_idiom_style") == LintLevel.Warn).to_equa
 
 
 - Analyse functions that use a literal loop, if and else, a callback parameter and a bare return
-   - Expected: shapes.summary.callback_cost_parameters equals `["f"]`
+   - Expected: shapes.callback_cost_parameters equals `["f"]`
 
 
 <details>
@@ -786,8 +786,8 @@ val src = [
 val result = pw_propagate(src, default_perf_summarizer_config_v1(), None)
 expect(pw_work_bound(result, "shapes")).to_contain("items.length")
 expect(pw_work_bound(result, "stop_early")).to_contain("items.length")
-val shapes = hir_perf_module_summary_for_v1(result.snapshot, "shapes").unwrap()
-expect(shapes.summary.callback_cost_parameters).to_equal(["f"])
+val shapes = result.snapshot.propagation.summaries["shapes"]
+expect(shapes.callback_cost_parameters).to_equal(["f"])
 ```
 
 </details>
@@ -981,8 +981,8 @@ for mf in pw_functions_with_body(with_else):
 - Resolve Array.contains against a matching registry row
 - Resolve it against a row that declares two arguments
 - Resolve it on a receiver that is not an array
-- Resolve it against a registry that has no row for the method
-- Resolve it against a registry that holds an invalid row
+- Resolve it against a registry that has no row for the method: the array fallback charges the receiver
+- Resolve it against a registry that holds an invalid row: the same fallback applies
 
 
 <details>
@@ -999,10 +999,10 @@ step("Resolve it against a row that declares two arguments")
 expect(pw_bound_with_body(pw_contains_call(pw_array_type()), pw_registry(300, 2))).to_contain("unknown(method_contract_mismatch_contains)")
 step("Resolve it on a receiver that is not an array")
 expect(pw_bound_with_body(pw_contains_call(pw_int_type()), pw_registry(300, 1))).to_contain("unknown(method_contract_mismatch_contains)")
-step("Resolve it against a registry that has no row for the method")
-expect(pw_bound_with_body(pw_contains_call(pw_array_type()), pw_registry(301, 1))).to_contain("unknown(unregistered_method_contains)")
-step("Resolve it against a registry that holds an invalid row")
-expect(pw_bound_with_body(pw_contains_call(pw_array_type()), pw_registry(-1, 1))).to_contain("unknown(unresolved_method_contains)")
+step("Resolve it against a registry that has no row for the method: the array fallback charges the receiver")
+expect(pw_bound_with_body(pw_contains_call(pw_array_type()), pw_registry(301, 1))).to_contain("pool.length")
+step("Resolve it against a registry that holds an invalid row: the same fallback applies")
+expect(pw_bound_with_body(pw_contains_call(pw_array_type()), pw_registry(-1, 1))).to_contain("pool.length")
 ```
 
 </details>
@@ -1019,44 +1019,3 @@ expect(pw_bound_with_body(pw_contains_call(pw_array_type()), pw_registry(-1, 1))
 
 
 </details>
-
-<!-- sspec-maintain:traceability:start -->
-## Traceability
-
-Requirements covered by the scenarios in this manual:
-
-- `REQ-PA-C07`
-- `REQ-PA-I04`
-- `REQ-PA-I03`
-- `REQ-PA-C14`
-- `REQ-PA-9-2`
-- `REQ-PA-11-3`
-<!-- sspec-maintain:traceability:end -->
-
-<!-- sspec-maintain:provenance:start -->
-## Generation history
-
-- Canonical SPipe generation for source `f68d9548764da2bcbaa0c6fd9a349eb60ac19aa724e06ce94d1de655f66a62e8`; maintenance tool `1`, rules `ssdoc-rules/1`.
-
-Source SHA-256: `f68d9548764da2bcbaa0c6fd9a349eb60ac19aa724e06ce94d1de655f66a62e8`.
-<!-- sspec-maintain:provenance:end -->
-
-<!-- sspec-maintain:scorecard:start -->
-## SSpec documentization scorecard
-
-Source SHA-256: `f68d9548764da2bcbaa0c6fd9a349eb60ac19aa724e06ce94d1de655f66a62e8`  
-Analyzer: `1`; rules: `ssdoc-rules/1`  
-Raw score: **98/100**; effective score: **98/100**; blockers: **0**.
-
-SSpec documentization score: 98/100
-source: 01_unit/compiler/lint/perf_caller_propagation_wiring_spec.spl
-mirror: doc/06_spec/01_unit/compiler/lint/perf_caller_propagation_wiring_spec.md (current)
-findings: 1 blockers: 0
-  narrative=100 structure=100 oracle=100
-  traceability=100 evidence=100 coverage=100 maintainability=80
-  cache=not-used suppressed=0
-  lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
-doc/06_spec/01_unit/compiler/lint/perf_caller_propagation_wiring_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: scope
-  why: A test dump is not a complete professional specification manual.
-  improve: Author the missing facts in SSpec and regenerate through canonical SPipe docgen.
-<!-- sspec-maintain:scorecard:end -->

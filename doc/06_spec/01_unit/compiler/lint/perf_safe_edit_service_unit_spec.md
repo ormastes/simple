@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 24 | 24 | 0 | 0 |
+| 32 | 32 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -20,7 +20,7 @@ Executable spec of the perf safe edit service
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/lint/perf_safe_edit_service_unit_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -40,20 +40,27 @@ Run: <seed> run test/01_unit/compiler/lint/perf_safe_edit_service_unit_spec.spl
 Each scenario builds candidates by hand over a short Simple function
 (`se_body`) and calls the public service functions directly, the same way the
 lint rule and `lint --fix-safe` call them. Spans are byte offsets found with
-`find` on the fixture text, so a fixture edit moves them with it. The disk
-scenarios write one file under the system temp directory and delete it in the
-same scenario.
+`find` on the fixture text, so a fixture edit moves them with it.
+The disk commit goes through a `PerfSafeEditFileHostV1`: five functions for
+"is a directory", "exists", read, atomic write and "make absolute".
+`commit_perf_safe_edits_for_file_v1` uses the real file system;
+`commit_perf_safe_edits_with_host_v1` takes a host. The host scenarios build a
+test host from functions in this spec that keep their state in module-level
+variables (read count, written path and text), reset at the start of each
+scenario, so a read can change between the two reads or a write can fail
+without touching a real file. The real-file scenarios write one file under the
+system temp directory and delete it in the same scenario.
 ## Compatibility and limitations
 The service is single-file per transaction: a batch over several documents
 applies and checks each document on its own. Candidates are sorted by file,
 span start, span end and action id before any check, so the first accepted
 span in a file wins an overlap. Zero-width insertions never overlap anything.
-`commit_perf_safe_edits_for_file_v1` fills the callee fingerprint table from
-the candidates it is given, so on that path the fingerprint check always
-matches; the in-memory entry point is where a changed fingerprint is caught.
-The commit entry point checks only that the path exists, so a directory path
-reads as empty text, fails the parse gate and comes back `Ok` with nothing
-written.
+On the commit path the current fingerprint of every candidate function is the
+SHA-256 of the analysed text, so a candidate stamped from another revision is
+refused and one with no fingerprint skips the check. A directory path is an
+error. A relative path is made absolute by the host; when the host cannot, the
+transaction runs under root `.` on `./<path>`. A host answer with no slash
+also gets root `.`, which does not contain it, so that edit is refused.
 ## Verification guidance and troubleshooting
 A record with the wrong status usually means a validation gate moved: the
 gates run in the order suppression, review-required, unavailable, parse,
@@ -726,6 +733,43 @@ expect(res.final_documents[0].body).to_contain("val a = 3")
 
 </details>
 
+#### refuses a reversed span at the transaction probe before the overlap check
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Apply a forward candidate and one whose span ends before it starts
+   - Expected: rec.status.name() equals `transaction_rejected`
+   - Expected: rec.reached_stage == PerfEditLifecycleStage.Apply is true
+   - Expected: rec.reason equals `SE_FILE + " span " + (b_at + 3).to_text() + ".." + b_at.to_text() + " exceeds... (full value in folded executable source)`
+   - Expected: res.applied_action_ids equals `["rv-0"]`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 13 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PA-I07
+val body = se_body()
+val first = se_safe(SE_FILE, body, "rv-0", "val a = 1", "val a = 3")
+var reversed = se_safe(SE_FILE, body, "rv-1", "val b = 2", "val b = 4")
+val b_at = body.find("val b = 2")
+reversed.source_span = Span.new(b_at + 3, b_at, 1, 1)
+step("Apply a forward candidate and one whose span ends before it starts")
+val res = se_apply_one(SE_FILE, body, [reversed, first])
+val rec = se_record(res, "rv-1")
+expect(rec.status.name()).to_equal("transaction_rejected")
+expect(rec.reached_stage == PerfEditLifecycleStage.Apply).to_equal(true)
+expect(rec.reason).to_equal(SE_FILE + " span " + (b_at + 3).to_text() + ".." + b_at.to_text() + " exceeds " + body.byte_len().to_text() + " bytes")
+expect(res.applied_action_ids).to_equal(["rv-0"])
+```
+
+</details>
+
 #### accepts zero-width insertions next to each other and after a replaced range
 
 **Manual warnings:**
@@ -882,7 +926,10 @@ expect(res.final_documents[0].body).to_equal(body)
 
 
 - Apply an edit whose own text has no suppression but whose result does
-   - Expected: se_record(res, "rb-allow").status.name() equals `post_apply_check_failed`
+   - Expected: rec.status.name() equals `suppression_rejected`
+   - Expected: rec.reached_stage == PerfEditLifecycleStage.Recover is true
+   - Expected: rec.reason equals `edited text contains an @allow suppression the original did not; transaction ... (full value in folded executable source)`
+   - Expected: rec.rolled_back is true
    - Expected: res.final_documents[0].body equals `split`
 - Apply an ordinary edit to a document that already carries a suppression
    - Expected: se_record(kept, "rb-kept").status.name() equals `applied`
@@ -891,7 +938,7 @@ expect(res.final_documents[0].body).to_equal(body)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 24 lines folded for reproduction.
+Runnable source: 28 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -906,7 +953,11 @@ val split = [
 val cand = se_safe(SE_FILE, split, "rb-allow", "l_l", "ll")
 step("Apply an edit whose own text has no suppression but whose result does")
 val res = se_apply_one(SE_FILE, split, [cand])
-expect(se_record(res, "rb-allow").status.name()).to_equal("post_apply_check_failed")
+val rec = se_record(res, "rb-allow")
+expect(rec.status.name()).to_equal("suppression_rejected")
+expect(rec.reached_stage == PerfEditLifecycleStage.Recover).to_equal(true)
+expect(rec.reason).to_equal("edited text contains an @allow suppression the original did not; transaction rolled back to original snapshot")
+expect(rec.rolled_back).to_equal(true)
 expect(res.final_documents[0].body).to_equal(split)
 step("Apply an ordinary edit to a document that already carries a suppression")
 val existing = [
@@ -1070,14 +1121,15 @@ expect(se_err(changed)).to_equal(path + ": source changed on disk since analysis
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 19 lines folded for reproduction.
+Runnable source: 20 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-PA-10-3
 val path = se_temp_file("commit")
 val body = se_body()
-val cand = se_safe(path, body, "c-1", "val a = 1", "val a = 3")
+var cand = se_safe(path, body, "c-1", "val a = 1", "val a = 3")
+cand.dependency_fingerprint = sha256_text(body)
 step("Write the analysed text and commit through the path as given")
 val _ = file_write(path, body)
 val first = commit_perf_safe_edits_for_file_v1(path, body, [se_finding("PERF-STYLE-001", path, [cand])])
@@ -1097,16 +1149,86 @@ expect(second_disk).to_contain("val a = 3")
 
 </details>
 
-#### answers Ok and writes nothing for a directory path, which reads as empty text
+#### refuses a directory path as an error
 
 **Manual warnings:**
 - invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
 
 
 - Commit against the current directory
-- Commit against the first directory under the root of the temp path
-   - Expected: here.unwrap().applied_action_ids.len() equals `0)  # oracle: no findings, nothing to apply`
-   - Expected: at_top.unwrap().records.len() equals `0)  # oracle: no findings, no records`
+- Commit against the temp directory
+   - Expected: se_err(here) equals `.: is a directory; --fix-safe needs a source file`
+   - Expected: se_err(at_temp) equals `temp + ": is a directory; --fix-safe needs a source file"`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 8 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PA-10-3
+step("Commit against the current directory")
+val here = commit_perf_safe_edits_for_file_v1(".", "", [])
+step("Commit against the temp directory")
+val temp = get_temp_dir()
+val at_temp = commit_perf_safe_edits_for_file_v1(temp, "", [])
+expect(se_err(here)).to_equal(".: is a directory; --fix-safe needs a source file")
+expect(se_err(at_temp)).to_equal(temp + ": is a directory; --fix-safe needs a source file")
+```
+
+</details>
+
+### Commit through a test file host
+_The guards around the disk write are reached with a host whose reads, writes and path answers the scenario picks._
+
+#### writes the edited text through the host without touching a real file
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Commit one verified candidate through a host whose two reads both give the analysed text
+   - Expected: res.unwrap().applied_action_ids equals `["h-1"]`
+   - Expected: TH_READS equals `2)  # oracle: one read before analysis compare, one just before the write`
+   - Expected: TH_WRITES equals `1)  # oracle: one atomic write for one changed file`
+   - Expected: TH_WRITTEN_PATH equals `path`
+   - Expected: TH_WRITTEN_TEXT equals `body.replace("val a = 1", "val a = 3")`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 11 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PA-10-3
+val body = se_body()
+val path = "/ws/mem/alpha.spl"
+th_reset(body, body, "")
+step("Commit one verified candidate through a host whose two reads both give the analysed text")
+val res = commit_perf_safe_edits_with_host_v1(th_host(), path, body, th_findings(path, body))
+expect(res.unwrap().applied_action_ids).to_equal(["h-1"])
+expect(TH_READS).to_equal(2)  # oracle: one read before analysis compare, one just before the write
+expect(TH_WRITES).to_equal(1)  # oracle: one atomic write for one changed file
+expect(TH_WRITTEN_PATH).to_equal(path)
+expect(TH_WRITTEN_TEXT).to_equal(body.replace("val a = 1", "val a = 3"))
+```
+
+</details>
+
+#### aborts without writing when the file changes between the two reads
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Commit through a host whose second read gives other text
+   - Expected: se_err(res) equals `path + ": source changed concurrently before --fix-safe write; aborted"`
+   - Expected: TH_READS equals `2)  # oracle: the second read is the one that saw the change`
+   - Expected: TH_WRITES equals `0)  # oracle: atomic_write was never called`
 
 
 <details>
@@ -1116,15 +1238,222 @@ Runnable source: 9 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
+# @req REQ-PA-I01
+val body = se_body()
+val path = "/ws/mem/alpha.spl"
+th_reset(body, body + "# edited by someone else\n", "")
+step("Commit through a host whose second read gives other text")
+val res = commit_perf_safe_edits_with_host_v1(th_host(), path, body, th_findings(path, body))
+expect(se_err(res)).to_equal(path + ": source changed concurrently before --fix-safe write; aborted")
+expect(TH_READS).to_equal(2)  # oracle: the second read is the one that saw the change
+expect(TH_WRITES).to_equal(0)  # oracle: atomic_write was never called
+```
+
+</details>
+
+#### reports a failed atomic write
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Commit through a host whose atomic write answers false
+   - Expected: se_err(res) equals `path + ": atomic write failed during --fix-safe"`
+   - Expected: TH_WRITES equals `1)  # oracle: the write was tried once`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 10 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PA-I01
+val body = se_body()
+val path = "/ws/mem/alpha.spl"
+th_reset(body, body, "")
+var host = th_host()
+host.atomic_write = th_write_fails
+step("Commit through a host whose atomic write answers false")
+val res = commit_perf_safe_edits_with_host_v1(host, path, body, th_findings(path, body))
+expect(se_err(res)).to_equal(path + ": atomic write failed during --fix-safe")
+expect(TH_WRITES).to_equal(1)  # oracle: the write was tried once
+```
+
+</details>
+
+#### refuses a path the host says is gone or is a directory before reading it
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Commit through a host whose exists answers false
+   - Expected: se_err(gone_res) equals `path + ": file disappeared before --fix-safe commit"`
+- Commit through a host whose is_directory answers true
+   - Expected: se_err(dir_res) equals `path + ": is a directory; --fix-safe needs a source file"`
+   - Expected: TH_READS equals `0)  # oracle: both refusals come before the first read`
+   - Expected: TH_WRITES equals `0)  # oracle: nothing was written`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 16 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PA-I01
+val body = se_body()
+val path = "/ws/mem/alpha.spl"
+th_reset(body, body, "")
+var gone = th_host()
+gone.exists = th_no
+step("Commit through a host whose exists answers false")
+val gone_res = commit_perf_safe_edits_with_host_v1(gone, path, body, th_findings(path, body))
+expect(se_err(gone_res)).to_equal(path + ": file disappeared before --fix-safe commit")
+var dir = th_host()
+dir.is_directory = th_yes
+step("Commit through a host whose is_directory answers true")
+val dir_res = commit_perf_safe_edits_with_host_v1(dir, path, body, th_findings(path, body))
+expect(se_err(dir_res)).to_equal(path + ": is a directory; --fix-safe needs a source file")
+expect(TH_READS).to_equal(0)  # oracle: both refusals come before the first read
+expect(TH_WRITES).to_equal(0)  # oracle: nothing was written
+```
+
+</details>
+
+#### refuses a candidate stamped from another revision of the file
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Commit a candidate whose fingerprint is the digest of other text
+   - Expected: rec.status.name() equals `semantic_dependency_changed`
+   - Expected: rec.reason equals `"callee dependency fingerprint changed for alpha: expected " + sha256_text(bo... (full value in folded executable source)`
+   - Expected: res.unwrap().applied_action_ids.len() equals `0)  # oracle: the only candidate was refused`
+   - Expected: TH_WRITES equals `0)  # oracle: nothing applied, nothing written`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 13 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PA-I02
+val body = se_body()
+val path = "/ws/mem/alpha.spl"
+th_reset(body, body, "")
+var cand = se_safe(path, body, "h-old", "val a = 1", "val a = 3")
+cand.dependency_fingerprint = sha256_text(body + "# older revision\n")
+step("Commit a candidate whose fingerprint is the digest of other text")
+val res = commit_perf_safe_edits_with_host_v1(th_host(), path, body, [se_finding("PERF-STYLE-001", path, [cand])])
+val rec = se_record(res.unwrap(), "h-old")
+expect(rec.status.name()).to_equal("semantic_dependency_changed")
+expect(rec.reason).to_equal("callee dependency fingerprint changed for alpha: expected " + sha256_text(body + "# older revision\n") + ", found " + sha256_text(body))
+expect(res.unwrap().applied_action_ids.len()).to_equal(0)  # oracle: the only candidate was refused
+expect(TH_WRITES).to_equal(0)  # oracle: nothing applied, nothing written
+```
+
+</details>
+
+#### resolves a relative path through the host and writes to the path as given
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Commit a relative path through a host that cannot make it absolute
+   - Expected: none.unwrap().records[0].file equals `./rel/alpha.spl`
+   - Expected: none.unwrap().applied_action_ids equals `["h-1"]`
+   - Expected: TH_WRITTEN_PATH equals `rel`
+- Commit the same path through a host that answers a normal absolute path
+   - Expected: full.unwrap().records[0].file equals `C:/proj/rel/alpha.spl`
+   - Expected: full.unwrap().applied_action_ids equals `["h-1"]`
+   - Expected: TH_WRITTEN_PATH equals `rel`
+   - Expected: TH_WRITTEN_TEXT equals `body.replace("val a = 1", "val a = 3")`
+- Commit the same path through a host that answers a path with no slash
+   - Expected: flat_rec.file equals `alpha.spl`
+   - Expected: flat_rec.status.name() equals `transaction_rejected`
+   - Expected: flat_rec.reason equals `path alpha.spl is outside workspace root .`
+   - Expected: TH_WRITES equals `0)  # oracle: the refused edit is not written`
+- Commit a two-byte relative path through a host that cannot make it absolute
+   - Expected: short.unwrap().records[0].file equals `./ab`
+   - Expected: TH_WRITTEN_PATH equals `ab`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 30 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
 # @req REQ-PA-10-3
-step("Commit against the current directory")
-val here = commit_perf_safe_edits_for_file_v1(".", "", [])
-step("Commit against the first directory under the root of the temp path")
-val rooted = se_rooted(get_temp_dir().replace("\\", "/"))
-val top = "/" + rooted.slice(1, rooted.byte_len()).split("/")[0]
-val at_top = commit_perf_safe_edits_for_file_v1(top, "", [])
-expect(here.unwrap().applied_action_ids.len()).to_equal(0)  # oracle: no findings, nothing to apply
-expect(at_top.unwrap().records.len()).to_equal(0)  # oracle: no findings, no records
+val body = se_body()
+val rel = "rel/alpha.spl"
+step("Commit a relative path through a host that cannot make it absolute")
+th_reset(body, body, "")
+val none = commit_perf_safe_edits_with_host_v1(th_host(), rel, body, th_findings(rel, body))
+expect(none.unwrap().records[0].file).to_equal("./rel/alpha.spl")
+expect(none.unwrap().applied_action_ids).to_equal(["h-1"])
+expect(TH_WRITTEN_PATH).to_equal(rel)
+step("Commit the same path through a host that answers a normal absolute path")
+th_reset(body, body, "C:\\proj\\rel\\alpha.spl")
+val full = commit_perf_safe_edits_with_host_v1(th_host(), rel, body, th_findings(rel, body))
+expect(full.unwrap().records[0].file).to_equal("C:/proj/rel/alpha.spl")
+expect(full.unwrap().applied_action_ids).to_equal(["h-1"])
+expect(TH_WRITTEN_PATH).to_equal(rel)
+expect(TH_WRITTEN_TEXT).to_equal(body.replace("val a = 1", "val a = 3"))
+step("Commit the same path through a host that answers a path with no slash")
+th_reset(body, body, "alpha.spl")
+val flat = commit_perf_safe_edits_with_host_v1(th_host(), rel, body, th_findings(rel, body))
+val flat_rec = flat.unwrap().records[0]
+expect(flat_rec.file).to_equal("alpha.spl")
+expect(flat_rec.status.name()).to_equal("transaction_rejected")
+expect(flat_rec.reason).to_equal("path alpha.spl is outside workspace root .")
+expect(TH_WRITES).to_equal(0)  # oracle: the refused edit is not written
+step("Commit a two-byte relative path through a host that cannot make it absolute")
+val short_body = "fn alpha() -> i64:\n    val a = 1\n    a\n"
+th_reset(short_body, short_body, "")
+val short = commit_perf_safe_edits_with_host_v1(th_host(), "ab", short_body, th_findings("ab", short_body))
+expect(short.unwrap().records[0].file).to_equal("./ab")
+expect(TH_WRITTEN_PATH).to_equal("ab")
+```
+
+</details>
+
+#### uses the root directory as the workspace for a file directly under it
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Commit `/alpha.spl`, whose path has no second slash
+   - Expected: res.unwrap().records[0].file equals `/alpha.spl`
+   - Expected: res.unwrap().applied_action_ids equals `["h-1"]`
+   - Expected: TH_WRITTEN_TEXT equals `body.replace("val a = 1", "val a = 3")`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 8 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PA-10-3
+val body = se_body()
+th_reset(body, body, "")
+step("Commit `/alpha.spl`, whose path has no second slash")
+val res = commit_perf_safe_edits_with_host_v1(th_host(), "/alpha.spl", body, th_findings("/alpha.spl", body))
+expect(res.unwrap().records[0].file).to_equal("/alpha.spl")
+expect(res.unwrap().applied_action_ids).to_equal(["h-1"])
+expect(TH_WRITTEN_TEXT).to_equal(body.replace("val a = 1", "val a = 3"))
 ```
 
 </details>
@@ -1133,54 +1462,11 @@ expect(at_top.unwrap().records.len()).to_equal(0)  # oracle: no findings, no rec
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 24 |
-| Active scenarios | 24 |
+| Total scenarios | 32 |
+| Active scenarios | 32 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
 
 
 </details>
-
-<!-- sspec-maintain:traceability:start -->
-## Traceability
-
-Requirements covered by the scenarios in this manual:
-
-- `REQ-PA-10-3`
-- `REQ-PA-10-2`
-- `REQ-PA-10-1`
-- `REQ-PA-I01`
-- `REQ-PA-I02`
-- `REQ-PA-10-4`
-- `REQ-PA-I05`
-- `REQ-PA-I07`
-<!-- sspec-maintain:traceability:end -->
-
-<!-- sspec-maintain:provenance:start -->
-## Generation history
-
-- Canonical SPipe generation for source `aeb89d926b3443e1759db26a5a95a7d2e4a5982d499551810ed087f241881aac`; maintenance tool `1`, rules `ssdoc-rules/1`.
-
-Source SHA-256: `aeb89d926b3443e1759db26a5a95a7d2e4a5982d499551810ed087f241881aac`.
-<!-- sspec-maintain:provenance:end -->
-
-<!-- sspec-maintain:scorecard:start -->
-## SSpec documentization scorecard
-
-Source SHA-256: `aeb89d926b3443e1759db26a5a95a7d2e4a5982d499551810ed087f241881aac`  
-Analyzer: `1`; rules: `ssdoc-rules/1`  
-Raw score: **98/100**; effective score: **98/100**; blockers: **0**.
-
-SSpec documentization score: 98/100
-source: 01_unit/compiler/lint/perf_safe_edit_service_unit_spec.spl
-mirror: doc/06_spec/01_unit/compiler/lint/perf_safe_edit_service_unit_spec.md (current)
-findings: 1 blockers: 0
-  narrative=100 structure=100 oracle=100
-  traceability=100 evidence=100 coverage=100 maintainability=80
-  cache=not-used suppressed=0
-  lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
-doc/06_spec/01_unit/compiler/lint/perf_safe_edit_service_unit_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: scope
-  why: A test dump is not a complete professional specification manual.
-  improve: Author the missing facts in SSpec and regenerate through canonical SPipe docgen.
-<!-- sspec-maintain:scorecard:end -->

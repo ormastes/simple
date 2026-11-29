@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 26 | 26 | 0 | 0 |
+| 27 | 27 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -20,7 +20,7 @@ Executable spec of the typed-HIR verifier behind the perf lint rule
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/lint/perf_hir_lint_verifier_unit_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -40,7 +40,7 @@ Run: <seed> run test/01_unit/compiler/lint/perf_hir_lint_verifier_unit_spec.spl
 Each scenario feeds real Simple source text through `parse_and_build_module`
 and `HirLowering`, builds the per-function context with
 `build_hir_fn_perf_context_v1`, and asks `verify_hir_builder_in_block_v1` about
-one builder, loop variable and iteration source, exactly as the lint rule does.
+one builder, loop variable, iteration source and `for` line, exactly as the lint rule does.
 The `vf_*_src` helpers hold that source. Shapes the lint-time lowering never
 produces (a plain `If`, a `Loop`, a labelled `for`, a block statement, control
 transfer inside a push argument, a filled capture list) are built by hand with
@@ -63,7 +63,7 @@ initializer is not an empty array literal. A source reported as not linear
 means the iterator is not a plain variable whose resolved type is an array or a
 slice (through `&` or `isolated`), or its name differs from the candidate text.
 `None` from the verifier means no declaration with that name is directly
-followed by a matching unlabelled `for`. A purity flag set without a reason
+followed by a matching unlabelled `for` on the given source line. A purity flag set without a reason
 usually means a new expression kind reached the default arm, which counts as an
 unknown call effect on purpose.
 
@@ -167,6 +167,53 @@ step("Ask for a builder name the function never declares")
 expect(vf_site(m, "f_fresh", "missing", "x", "items").?).to_equal(false)
 step("Ask for a builder that is the last statement of its function")
 expect(vf_site(m, "f_no_loop", "out", "x", "items").?).to_equal(false)
+```
+
+</details>
+
+
+</details>
+
+<details>
+<summary>Advanced: answers only for the loop on the given source line</summary>
+
+#### answers only for the loop on the given source line
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Ask about map_one with the line of its `for` (line 3)
+   - Expected: verify_hir_builder_in_block_v1(ctx.function.body, ctx, "out", "x", "items", 3).? is true
+- Ask about the same names on the declaration line and on a line after the loop
+   - Expected: verify_hir_builder_in_block_v1(ctx.function.body, ctx, "out", "x", "items", 2).? is false
+   - Expected: verify_hir_builder_in_block_v1(ctx.function.body, ctx, "out", "x", "items", 5).? is false
+- Ask about a builder that ends its block with the loop on another line
+   - Expected: verify_hir_builder_in_block_v1(tail_for, ctx, "out", "x", "items", 2).? is false
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 15 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PA-S01
+val m = vf_module(vf_map_src())
+val ctx = vf_ctx(m, "map_one")
+step("Ask about map_one with the line of its `for` (line 3)")
+expect(verify_hir_builder_in_block_v1(ctx.function.body, ctx, "out", "x", "items", 3).?).to_equal(true)
+step("Ask about the same names on the declaration line and on a line after the loop")
+expect(verify_hir_builder_in_block_v1(ctx.function.body, ctx, "out", "x", "items", 2).?).to_equal(false)
+expect(verify_hir_builder_in_block_v1(ctx.function.body, ctx, "out", "x", "items", 5).?).to_equal(false)
+step("Ask about a builder that ends its block with the loop on another line")
+val out_id = vf_sym(ctx, "out")
+val loop_b = vf_block([], Some(vf_method(vf_var(out_id), "push", [vf_var(vf_sym(ctx, "x"))])))
+val tail_for = vf_block(
+    [vf_let(out_id, vf_arr_ty(), vf_empty_lit())],
+    Some(vf_for(vf_sym(ctx, "x"), vf_var(vf_sym(ctx, "items")), loop_b, None)))
+expect(verify_hir_builder_in_block_v1(tail_for, ctx, "out", "x", "items", 2).?).to_equal(false)
 ```
 
 </details>
@@ -1145,60 +1192,11 @@ expect(fn_ctx_has_linear_seq_binding_v1(None, "items")).to_equal(false)
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 26 |
-| Active scenarios | 26 |
+| Total scenarios | 27 |
+| Active scenarios | 27 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
 
 
 </details>
-
-<!-- sspec-maintain:traceability:start -->
-## Traceability
-
-Requirements covered by the scenarios in this manual:
-
-- `REQ-PA-S01`
-- `REQ-PA-S13`
-- `REQ-PA-S17`
-- `REQ-PA-S03`
-- `REQ-PA-S04`
-- `REQ-PA-S11`
-- `REQ-PA-S05`
-- `REQ-PA-S12`
-- `REQ-PA-S06`
-- `REQ-PA-S18`
-- `REQ-PA-D02`
-<!-- sspec-maintain:traceability:end -->
-
-<!-- sspec-maintain:provenance:start -->
-## Generation history
-
-- Canonical SPipe generation for source `8b546aa1a41ca3c49946ea426b75044aa22fa2ff105e3583a5a85695e6542d13`; maintenance tool `1`, rules `ssdoc-rules/1`.
-
-Source SHA-256: `8b546aa1a41ca3c49946ea426b75044aa22fa2ff105e3583a5a85695e6542d13`.
-<!-- sspec-maintain:provenance:end -->
-
-<!-- sspec-maintain:scorecard:start -->
-## SSpec documentization scorecard
-
-Source SHA-256: `8b546aa1a41ca3c49946ea426b75044aa22fa2ff105e3583a5a85695e6542d13`  
-Analyzer: `1`; rules: `ssdoc-rules/1`  
-Raw score: **95/100**; effective score: **95/100**; blockers: **0**.
-
-SSpec documentization score: 95/100
-source: 01_unit/compiler/lint/perf_hir_lint_verifier_unit_spec.spl
-mirror: doc/06_spec/01_unit/compiler/lint/perf_hir_lint_verifier_unit_spec.md (current)
-findings: 2 blockers: 0
-  narrative=100 structure=100 oracle=100
-  traceability=100 evidence=85 coverage=100 maintainability=80
-  cache=not-used suppressed=0
-  lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
-doc/06_spec/01_unit/compiler/lint/perf_hir_lint_verifier_unit_spec.md:1:1: warning SSDOC-EVD-003 [evidence] (-15): source captures are not rendered as manual evidence
-  why: Retained evidence must be visible or linked from the professional manual.
-  improve: Select a supported evidence display and regenerate.
-doc/06_spec/01_unit/compiler/lint/perf_hir_lint_verifier_unit_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: scope, assumptions/preconditions
-  why: A test dump is not a complete professional specification manual.
-  improve: Author the missing facts in SSpec and regenerate through canonical SPipe docgen.
-<!-- sspec-maintain:scorecard:end -->

@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 22 | 22 | 0 | 0 |
+| 31 | 31 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -20,7 +20,7 @@ Executable spec of the perf lint rule owner
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/lint/perf_analysis_rule_unit_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -34,28 +34,34 @@ kept from the HIR pipeline, extra finding providers and the per-file snapshot
 store. It also pins the lint entry `run_admitted_perf_analysis_lints_v1`
 (which profile and config admit the analysis, and the severity and evidence of
 each emitted diagnostic), the `--explain` text and JSON, and the parser for
-`git status --porcelain` used by `--changed`.
+`git status --porcelain` used by `--changed`. It also pins that docstrings and
+`#` comments are never read as code, and the per-function identity text that
+decides when a stored summary is reused.
 ## Operator workflow
 Run: <seed> run test/01_unit/compiler/lint/perf_analysis_rule_unit_spec.spl
 Each scenario hands real Simple source text to the analysis, the same parse
-and HIR lowering the linter runs. The `pa_*_src` helpers hold that source; a
-comment above each helper gives the line numbers the scenarios check.
+and HIR lowering the linter runs. The `pa_*_src` helpers hold that source;
+each one parses as Simple, and a comment above each helper gives the line
+numbers the scenarios check. A few fixture lines parse but would not type
+check, such as `out.push(xout + outer + out)`; the analysis only needs a parse.
 Scenarios that analyse source clear the per-file snapshot store first, and the
 provider scenarios clear the provider list when they finish.
 ## Compatibility and limitations
-The map idiom and the repeated-scan check read the file line by line. They do
-not know about strings, so lines inside a docstring are scanned like code. The
-text-shape scenario uses a docstring on purpose to reach shapes that do not
-parse as code, and the HIR-site scenario uses a function docstring whose text
-differs from the function's real loop; both describe current behaviour, not
-desired behaviour. The HIR pipeline is called without contracts and without a
-deep analyzer plugin, so it never reports PERF-CONTRACT findings and never
-marks a coverage note as coming from a deep plugin. The snapshot store keeps
-at most 64 files and is emptied when a 65th file arrives.
+The text checks read the lines returned by `perf_scan_code_lines_v1`, where
+docstring lines and whole-line comments are empty. The typed-HIR site check
+finds a builder and loop pair by the builder and loop-variable names and the
+line of the `for`, so a second loop on a shadowed builder of the same name is
+judged on its own; one inside an `if` arm is not visited and is refused as an
+unknown effect. The HIR pipeline gets the contracts parsed from `@cost(...)`
+lines; the lint entry passes no deep analyzer plugin, and the deep-plugin
+scenario passes one through `collect_perf_profile_findings_with_hook_v1`.
+The snapshot store keeps at most 64 files and is emptied when a 65th
+file arrives.
 ## Verification guidance and troubleshooting
 A PERF-ANALYSIS-001 where a map idiom was expected means the fixture stopped
-parsing. A PERF-STYLE-001 where PERF-FIX-001 was expected means a safety fact
-from the HIR site check was dropped. A missing PERF-CONTRACT-002 diagnostic in
+parsing. Any finding from `pa_prose_src` means docstring or comment text is
+being scanned as code again. A PERF-STYLE-001 where PERF-FIX-001 was expected
+means a safety fact from the HIR site check was dropped. A missing PERF-CONTRACT-002 diagnostic in
 the admission scenarios means the provider was not registered or the explicit
 rule level was not seen. A reused count above zero after the 65-file scenario
 means the snapshot store no longer evicts. A changed `--explain` line count
@@ -103,13 +109,14 @@ expect(max_tier_for_perf_profile_v1(PerfLintProfile.PerfDeep).name()).to_equal("
    - Expected: pa_codes(fast) does not contain `PERF-COST-001`
 - Analyse the same source under perf
    - Expected: cost.? is true
+   - Expected: pa_cost_ids(std_run) equals `["lookup:PERF-COST-001"])  # oracle: the typed-HIR finding replaces the line-... (full value in folded executable source)`
    - Expected: pa_find(std_run, "PERF-ALG-001@pa_scan.spl#lookup/4").? is true
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 12 lines folded for reproduction.
+Runnable source: 13 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -121,9 +128,10 @@ expect(pa_codes(fast).contains("PERF-COST-001")).to_equal(false)
 step("Analyse the same source under perf")
 clear_perf_module_snapshots_v1()
 val std_run = collect_perf_profile_findings_v1("pa_scan.spl", pa_scan_src(), PerfLintProfile.Perf)
-val cost = pa_find(std_run, "PERF-COST-001@pa_scan.spl#lookup/4")
+val cost = pa_find(std_run, "lookup:PERF-COST-001")
 expect(cost.?).to_equal(true)
-expect(cost.unwrap().message).to_contain("length(keys) * length(records)")
+expect(cost.unwrap().message).to_contain("O(keys.length*records.length)")
+expect(pa_cost_ids(std_run)).to_equal(["lookup:PERF-COST-001"])  # oracle: the typed-HIR finding replaces the line-scan one
 expect(pa_find(std_run, "PERF-ALG-001@pa_scan.spl#lookup/4").?).to_equal(true)
 ```
 
@@ -166,54 +174,64 @@ expect(note.fix_candidates.len()).to_equal(0)  # oracle: fixes are disabled on p
 
 </details>
 
-### line scanner shapes, materialization chains and module statements
+### docstrings and comments are not code
 
-#### accepts only the map shapes that have a fresh builder, a for-in header and one push
+<details>
+<summary>Advanced: reports nothing for loop shapes written in docstrings and comments, and reports them as code</summary>
+
+#### reports nothing for loop shapes written in docstrings and comments, and reports them as code
 
 **Manual warnings:**
 - invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
 
 
-- Analyse a file whose module docstring lists rejected and accepted loop shapes
-   - Expected: pa_idiom_ids_in(findings, "<module>") equals `[`
-   - Expected: pa_codes(findings) does not contain `PERF-COST-001`
-   - Expected: pa_codes(findings) does not contain `PERF-ANALYSIS-001`
+- Analyse a file that has the map loop, the repeated lookup and the chain only in docstrings and comments
+   - Expected: pa_codes(prose) equals `[]`
+- Analyse the same three shapes written as code
+   - Expected: pa_idiom_ids_in(code, "as_code") equals `["PERF-STYLE-001:as_code:2"]`
+   - Expected: pa_find(code, "as_code:PERF-COST-001").? is true
+   - Expected: pa_find(code, "PERF-ALG-001@pa_code.spl#as_code/6").? is true
+   - Expected: pa_alloc_lines(code) equals `[8])  # oracle: line 8 of pa_code_src holds the chain`
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 10 lines folded for reproduction.
+Runnable source: 12 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-PA-6-1
-step("Analyse a file whose module docstring lists rejected and accepted loop shapes")
+step("Analyse a file that has the map loop, the repeated lookup and the chain only in docstrings and comments")
 clear_perf_module_snapshots_v1()
-val findings = collect_perf_profile_findings_v1("pa_shapes.spl", pa_shapes_src(), PerfLintProfile.Perf)
-expect(pa_idiom_ids_in(findings, "<module>")).to_equal([
-    "PERF-FIX-001:<module>:31",
-    "PERF-FIX-001:<module>:35"
-])
-expect(pa_codes(findings).contains("PERF-COST-001")).to_equal(false)
-expect(pa_codes(findings).contains("PERF-ANALYSIS-001")).to_equal(false)
+val prose = collect_perf_profile_findings_v1("pa_prose.spl", pa_prose_src(), PerfLintProfile.Perf)
+expect(pa_codes(prose)).to_equal([])
+step("Analyse the same three shapes written as code")
+clear_perf_module_snapshots_v1()
+val code = collect_perf_profile_findings_v1("pa_code.spl", pa_code_src(), PerfLintProfile.Perf)
+expect(pa_idiom_ids_in(code, "as_code")).to_equal(["PERF-STYLE-001:as_code:2"])
+expect(pa_find(code, "as_code:PERF-COST-001").?).to_equal(true)
+expect(pa_find(code, "PERF-ALG-001@pa_code.spl#as_code/6").?).to_equal(true)
+expect(pa_alloc_lines(code)).to_equal([8])  # oracle: line 8 of pa_code_src holds the chain
 ```
 
 </details>
 
-<details>
-<summary>Advanced: offers a verified rewrite for a map loop that ends the file</summary>
 
-#### offers a verified rewrite for a map loop that ends the file
+</details>
+
+#### keeps one entry per source line and empties only docstring and comment lines
 
 **Manual warnings:**
 - invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
 
 
-- Read the finding for pa_tail, whose push is the last line without a newline
-   - Expected: tail.? is true
-   - Expected: tail.unwrap().fix_candidates[0].applicability == PerfFixApplicability.VerifiedSafe is true
-   - Expected: tail.unwrap().fix_candidates[0].replacement_preview equals `var out: [i64] = items.iter().map(\\x: x).collect()`
+- Split the prose file into scan lines
+   - Expected: lines.len() equals `pa_prose_src().split("\n").len()`
+   - Expected: pa_kept_line_numbers(lines) equals `[12, 25])  # oracle: the function header and the `items` body line`
+   - Expected: lines[24] equals `    items`
+- Split the code file, which has no docstring and no comment
+   - Expected: perf_scan_code_lines_v1(pa_code_src()) equals `pa_code_src().split("\n")`
 
 
 <details>
@@ -223,32 +241,98 @@ Runnable source: 8 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-PA-S01
-step("Read the finding for pa_tail, whose push is the last line without a newline")
-clear_perf_module_snapshots_v1()
-val findings = collect_perf_profile_findings_v1("pa_shapes.spl", pa_shapes_src(), PerfLintProfile.Perf)
-val tail = pa_find(findings, "PERF-STYLE-001:pa_tail:72")
-expect(tail.?).to_equal(true)
-expect(tail.unwrap().fix_candidates[0].applicability == PerfFixApplicability.VerifiedSafe).to_equal(true)
-expect(tail.unwrap().fix_candidates[0].replacement_preview).to_equal("var out: [i64] = items.iter().map(\\x: x).collect()")
+# @req REQ-PA-6-1
+step("Split the prose file into scan lines")
+val lines = perf_scan_code_lines_v1(pa_prose_src())
+expect(lines.len()).to_equal(pa_prose_src().split("\n").len())
+expect(pa_kept_line_numbers(lines)).to_equal([12, 25])  # oracle: the function header and the `items` body line
+expect(lines[24]).to_equal("    items")
+step("Split the code file, which has no docstring and no comment")
+expect(perf_scan_code_lines_v1(pa_code_src())).to_equal(pa_code_src().split("\n"))
 ```
 
 </details>
 
-
-</details>
-
-#### flags every .collect() that feeds another adapter, including docstring text
+#### blanks code-like text before a closing triple quote and names a function declared without parentheses
 
 **Manual warnings:**
 - invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
 
 
-- Collect the PERF-ALLOC-001 findings of the shapes file
-   - Expected: pa_alloc_lines(findings) equals `[60, 61, 69])  # oracle: the two docstring lines and line 69 of chain`
-   - Expected: in_chain.evidence.unwrap().rendered_expression equals `1_intermediate_buffer`
-   - Expected: in_chain.primary_span.col equals `14)  # oracle: `.collect()` starts at byte 13 of `    xs.iter().collect().map... (full value in folded executable source)`
-   - Expected: pa_find(findings, "PERF-ALLOC-001@pa_shapes.spl#shown_method/61").? is true
+- Split a file whose docstring closes on a line that also holds a chain
+   - Expected: pa_kept_line_numbers(perf_scan_code_lines_v1(pa_close_src())) equals `[4, 5, 6])  # oracle: only the code of pa_np`
+- Analyse it and read the allocation findings
+   - Expected: pa_alloc_lines(findings) equals `[6])  # oracle: the docstring chain on line 2 is not reported`
+   - Expected: pa_find(findings, "PERF-ALLOC-001@pa_close.spl#pa_np/6").? is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 8 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PA-6-1
+step("Split a file whose docstring closes on a line that also holds a chain")
+expect(pa_kept_line_numbers(perf_scan_code_lines_v1(pa_close_src()))).to_equal([4, 5, 6])  # oracle: only the code of pa_np
+step("Analyse it and read the allocation findings")
+clear_perf_module_snapshots_v1()
+val findings = collect_perf_profile_findings_v1("pa_close.spl", pa_close_src(), PerfLintProfile.Perf)
+expect(pa_alloc_lines(findings)).to_equal([6])  # oracle: the docstring chain on line 2 is not reported
+expect(pa_find(findings, "PERF-ALLOC-001@pa_close.spl#pa_np/6").?).to_equal(true)
+```
+
+</details>
+
+### function identity text for summary reuse
+
+#### uses the function's own trimmed slice, or the whole file for the module-level function
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Take the identity of a span that covers one padded function line
+   - Expected: perf_function_identity_text_v1(content, Span.new(6, 28, 2, 1)) equals `fn a() -> i64: 1`
+- Take the identity of an empty span, as the function built from top-level statements has
+   - Expected: perf_function_identity_text_v1(content, Span.new(0, 0, 1, 1)) equals `content`
+- Compare two files that differ only in a top-level statement
+   - Expected: perf_function_identity_text_v1(edited, Span.new(0, 0, 1, 1)) == perf_function_identity_text_v1(content, Span.new(0, 0, 1, 1)) is false
+   - Expected: perf_function_identity_text_v1(edited, Span.new(6, 28, 2, 1)) equals `fn a() -> i64: 1`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 10 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PA-I04
+step("Take the identity of a span that covers one padded function line")
+val content = "x = 1\n   fn a() -> i64: 1   \nprint(2)\n"
+expect(perf_function_identity_text_v1(content, Span.new(6, 28, 2, 1))).to_equal("fn a() -> i64: 1")
+step("Take the identity of an empty span, as the function built from top-level statements has")
+expect(perf_function_identity_text_v1(content, Span.new(0, 0, 1, 1))).to_equal(content)
+step("Compare two files that differ only in a top-level statement")
+val edited = "x = 1\n   fn a() -> i64: 1   \nprint(3)\n"
+expect(perf_function_identity_text_v1(edited, Span.new(0, 0, 1, 1)) == perf_function_identity_text_v1(content, Span.new(0, 0, 1, 1))).to_equal(false)
+expect(perf_function_identity_text_v1(edited, Span.new(6, 28, 2, 1))).to_equal("fn a() -> i64: 1")
+```
+
+</details>
+
+#### recomputes main and reuses an unchanged function after a top-level edit
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Analyse a file with function g and the top-level statement print(PA_LIMIT)
+- Change only the top-level statement to print(PA_LIMIT + 1) and analyse again
+   - Expected: perf_last_module_recomputed_ids_v1() equals `["main"]`
+   - Expected: perf_last_module_reused_ids_v1() equals `["g"]`
 
 
 <details>
@@ -258,15 +342,137 @@ Runnable source: 9 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
+# @req REQ-PA-I04
+step("Analyse a file with function g and the top-level statement print(PA_LIMIT)")
+clear_perf_module_snapshots_v1()
+val _first = collect_perf_profile_findings_v1("pa_top.spl", pa_top_src("print(PA_LIMIT)"), PerfLintProfile.Perf)
+expect(perf_last_module_recomputed_ids_v1()).to_contain("main")
+step("Change only the top-level statement to print(PA_LIMIT + 1) and analyse again")
+val _second = collect_perf_profile_findings_v1("pa_top.spl", pa_top_src("print(PA_LIMIT + 1)"), PerfLintProfile.Perf)
+expect(perf_last_module_recomputed_ids_v1()).to_equal(["main"])
+expect(perf_last_module_reused_ids_v1()).to_equal(["g"])
+```
+
+</details>
+
+### line scanner shapes, materialization chains and module statements
+
+#### accepts only the map shapes that have a fresh builder, a for-in header and one push
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Analyse a file whose function shapes holds rejected and accepted loop shapes
+   - Expected: pa_idiom_ids_in(findings, "shapes") equals `[`
+   - Expected: pa_codes(findings) does not contain `PERF-COST-001`
+   - Expected: pa_codes(findings) does not contain `PERF-ANALYSIS-001`
+- Read the map loop inside the top-level if block, which no typed function holds
+   - Expected: pa_idiom_ids_in(findings, "<module>") equals `["PERF-FIX-001:<module>:4"]`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 14 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PA-6-1
+step("Analyse a file whose function shapes holds rejected and accepted loop shapes")
+clear_perf_module_snapshots_v1()
+val findings = collect_perf_profile_findings_v1("pa_shapes.spl", pa_shapes_src(), PerfLintProfile.Perf)
+expect(pa_idiom_ids_in(findings, "shapes")).to_equal([
+    "PERF-FIX-001:shapes:41",
+    "PERF-STYLE-001:shapes:44"
+])
+expect(pa_find(findings, "PERF-FIX-001:shapes:41").unwrap().message).to_contain("(S04)")
+expect(pa_codes(findings).contains("PERF-COST-001")).to_equal(false)
+expect(pa_codes(findings).contains("PERF-ANALYSIS-001")).to_equal(false)
+step("Read the map loop inside the top-level if block, which no typed function holds")
+expect(pa_idiom_ids_in(findings, "<module>")).to_equal(["PERF-FIX-001:<module>:4"])
+expect(pa_find(findings, "PERF-FIX-001:<module>:4").unwrap().message).to_contain("(S06)")
+```
+
+</details>
+
+<details>
+<summary>Advanced: offers a verified rewrite for a map loop that ends the file, and only a reviewed one in nogc functions</summary>
+
+#### offers a verified rewrite for a map loop that ends the file, and only a reviewed one in nogc functions
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Read the finding for pa_tail, whose push is the last line without a newline
+   - Expected: tail.? is true
+   - Expected: tail.unwrap().fix_candidates[0].applicability == PerfFixApplicability.VerifiedSafe is true
+   - Expected: tail.unwrap().fix_candidates[0].replacement_preview equals `var out: [i64] = items.iter().map(\\x: x).collect()`
+- Read the same loop in kept_nogc (@nogc(strict) then @inline) and in plain_nogc (@nogc)
+   - Expected: strict_nogc.fix_candidates[0].applicability == PerfFixApplicability.ReviewRequired is true
+   - Expected: plain_nogc.fix_candidates[0].applicability == PerfFixApplicability.ReviewRequired is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 14 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PA-S01
+step("Read the finding for pa_tail, whose push is the last line without a newline")
+clear_perf_module_snapshots_v1()
+val findings = collect_perf_profile_findings_v1("pa_shapes.spl", pa_shapes_src(), PerfLintProfile.Perf)
+val tail = pa_find(findings, "PERF-STYLE-001:pa_tail:83")
+expect(tail.?).to_equal(true)
+expect(tail.unwrap().fix_candidates[0].applicability == PerfFixApplicability.VerifiedSafe).to_equal(true)
+expect(tail.unwrap().fix_candidates[0].replacement_preview).to_equal("var out: [i64] = items.iter().map(\\x: x).collect()")
+step("Read the same loop in kept_nogc (@nogc(strict) then @inline) and in plain_nogc (@nogc)")
+val strict_nogc = pa_find(findings, "PERF-STYLE-001:kept_nogc:70").unwrap()
+expect(strict_nogc.fix_candidates[0].applicability == PerfFixApplicability.ReviewRequired).to_equal(true)
+expect(strict_nogc.message).to_contain("Resource review")
+val plain_nogc = pa_find(findings, "PERF-STYLE-001:plain_nogc:77").unwrap()
+expect(plain_nogc.fix_candidates[0].applicability == PerfFixApplicability.ReviewRequired).to_equal(true)
+```
+
+</details>
+
+
+</details>
+
+#### flags every .collect() in code that feeds another adapter
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Collect the PERF-ALLOC-001 findings of the shapes file
+   - Expected: pa_alloc_lines(findings) equals `[8, 55, 63])  # oracle: the top-level print, chain and shown_method`
+   - Expected: in_chain.evidence.unwrap().rendered_expression equals `1_intermediate_buffer`
+   - Expected: in_chain.primary_span.col equals `14)  # oracle: `.collect()` starts at byte 13 of `    xs.iter().collect().map... (full value in folded executable source)`
+   - Expected: pa_find(findings, "PERF-ALLOC-001@pa_shapes.spl#<module>/8").? is true
+   - Expected: pa_find(findings, "PERF-ALLOC-001@pa_shapes.spl#shown_method/63").? is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 10 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
 # @req REQ-PA-5-2
 step("Collect the PERF-ALLOC-001 findings of the shapes file")
 clear_perf_module_snapshots_v1()
 val findings = collect_perf_profile_findings_v1("pa_shapes.spl", pa_shapes_src(), PerfLintProfile.Perf)
-expect(pa_alloc_lines(findings)).to_equal([60, 61, 69])  # oracle: the two docstring lines and line 69 of chain
-val in_chain = pa_find(findings, "PERF-ALLOC-001@pa_shapes.spl#chain/69").unwrap()
+expect(pa_alloc_lines(findings)).to_equal([8, 55, 63])  # oracle: the top-level print, chain and shown_method
+val in_chain = pa_find(findings, "PERF-ALLOC-001@pa_shapes.spl#chain/55").unwrap()
 expect(in_chain.evidence.unwrap().rendered_expression).to_equal("1_intermediate_buffer")
 expect(in_chain.primary_span.col).to_equal(14)  # oracle: `.collect()` starts at byte 13 of `    xs.iter().collect().map(f)`
-expect(pa_find(findings, "PERF-ALLOC-001@pa_shapes.spl#shown_method/61").?).to_equal(true)
+expect(pa_find(findings, "PERF-ALLOC-001@pa_shapes.spl#<module>/8").?).to_equal(true)
+expect(pa_find(findings, "PERF-ALLOC-001@pa_shapes.spl#shown_method/63").?).to_equal(true)
 ```
 
 </details>
@@ -300,6 +506,46 @@ expect(recomputed.contains("pa_external")).to_equal(false)
 
 </details>
 
+### repeated linear lookup inside a traversal
+
+<details>
+<summary>Advanced: reports only lookups on a typed array that is not the loop variable</summary>
+
+#### reports only lookups on a typed array that is not the loop variable
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Analyse lookups, whose loop over keys mixes linear lookups with receivers the check rejects
+   - Expected: pa_cost_ids(findings) equals `["lookups:PERF-COST-001"])  # oracle: one typed-HIR finding for the function`
+   - Expected: pa_alg_ids(findings) equals `[`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 10 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PA-C03
+step("Analyse lookups, whose loop over keys mixes linear lookups with receivers the check rejects")
+clear_perf_module_snapshots_v1()
+val findings = collect_perf_profile_findings_v1("pa_lookups.spl", pa_lookups_src(), PerfLintProfile.Perf)
+expect(pa_cost_ids(findings)).to_equal(["lookups:PERF-COST-001"])  # oracle: one typed-HIR finding for the function
+expect(pa_alg_ids(findings)).to_equal([
+    "PERF-ALG-001@pa_lookups.spl#lookups/13",
+    "PERF-ALG-001@pa_lookups.spl#lookups/19",
+    "PERF-ALG-001@pa_lookups.spl#lookups/20"
+])
+```
+
+</details>
+
+
+</details>
+
 ### map idiom safety obligations from the typed-HIR site
 
 <details>
@@ -311,8 +557,8 @@ expect(recomputed.contains("pa_external")).to_equal(false)
 - invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
 
 
-- Analyse alias_input, whose real loop is `for x in out:`
-- Read the finding for the docstring copy, whose text iterates items
+- Analyse alias_input, whose first loop is `for x in out:`
+- Read the finding for the inner loop on a shadowed `out`: the site check finds no pair on its line, so it is refused as unknown
 
 
 <details>
@@ -323,12 +569,12 @@ Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-PA-S03
-step("Analyse alias_input, whose real loop is `for x in out:`")
+step("Analyse alias_input, whose first loop is `for x in out:`")
 clear_perf_module_snapshots_v1()
 val findings = collect_perf_profile_findings_v1("pa_sites.spl", pa_sites_src(), PerfLintProfile.Perf)
-expect(pa_find(findings, "PERF-FIX-001:alias_input:7").unwrap().message).to_contain("(S03)")
-step("Read the finding for the docstring copy, whose text iterates items")
-expect(pa_find(findings, "PERF-FIX-001:alias_input:3").unwrap().message).to_contain("(S03)")
+expect(pa_find(findings, "PERF-FIX-001:alias_input:2").unwrap().message).to_contain("(S03)")
+step("Read the finding for the inner loop on a shadowed `out`: the site check finds no pair on its line, so it is refused as unknown")
+expect(pa_find(findings, "PERF-FIX-001:alias_input:6").unwrap().message).to_contain("unknown callback runtime effect blocks safe conversion (S11)")
 ```
 
 </details>
@@ -342,21 +588,24 @@ expect(pa_find(findings, "PERF-FIX-001:alias_input:3").unwrap().message).to_cont
 - invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
 
 
-- Analyse reads_builder, whose real loop pushes out.len()
+- Analyse reads_builder, whose first loop pushes out.len()
+   - Expected: pa_find(findings, "PERF-FIX-001:reads_builder:16").unwrap().message does not contain `(S04)`
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 5 lines folded for reproduction.
+Runnable source: 7 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-PA-S04
-step("Analyse reads_builder, whose real loop pushes out.len()")
+step("Analyse reads_builder, whose first loop pushes out.len()")
 clear_perf_module_snapshots_v1()
 val findings = collect_perf_profile_findings_v1("pa_sites.spl", pa_sites_src(), PerfLintProfile.Perf)
-expect(pa_find(findings, "PERF-FIX-001:reads_builder:14").unwrap().message).to_contain("(S04)")
+expect(pa_find(findings, "PERF-FIX-001:reads_builder:12").unwrap().message).to_contain("(S04)")
+expect(pa_find(findings, "PERF-FIX-001:reads_builder:16").unwrap().message).to_contain("(S11)")
+expect(pa_find(findings, "PERF-FIX-001:reads_builder:16").unwrap().message.contains("(S04)")).to_equal(false)
 ```
 
 </details>
@@ -370,9 +619,9 @@ expect(pa_find(findings, "PERF-FIX-001:reads_builder:14").unwrap().message).to_c
 - invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
 
 
-- Analyse body_not_push, whose real loop calls print, and seeded_builder, whose builder starts as [0]
-   - Expected: pa_find(findings, "PERF-FIX-001:body_not_push:29").? is false
-   - Expected: pa_find(findings, "PERF-FIX-001:seeded_builder:40").? is false
+- Analyse body_not_push, whose first loop calls print, and seeded_builder, whose first builder starts as [0]
+   - Expected: pa_find(findings, "PERF-FIX-001:body_not_push:22").? is false
+   - Expected: pa_find(findings, "PERF-FIX-001:seeded_builder:32").? is false
 
 
 <details>
@@ -383,13 +632,57 @@ Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-PA-S06
-step("Analyse body_not_push, whose real loop calls print, and seeded_builder, whose builder starts as [0]")
+step("Analyse body_not_push, whose first loop calls print, and seeded_builder, whose first builder starts as [0]")
 clear_perf_module_snapshots_v1()
 val findings = collect_perf_profile_findings_v1("pa_sites.spl", pa_sites_src(), PerfLintProfile.Perf)
-expect(pa_find(findings, "PERF-FIX-001:body_not_push:25").unwrap().message).to_contain("builder is not a fresh local allocation (S06)")
+expect(pa_find(findings, "PERF-FIX-001:body_not_push:26").unwrap().message).to_contain("builder is not a fresh local allocation (S06)")
 expect(pa_find(findings, "PERF-FIX-001:seeded_builder:36").unwrap().message).to_contain("builder is not a fresh local allocation (S06)")
-expect(pa_find(findings, "PERF-FIX-001:body_not_push:29").?).to_equal(false)
-expect(pa_find(findings, "PERF-FIX-001:seeded_builder:40").?).to_equal(false)
+expect(pa_find(findings, "PERF-FIX-001:body_not_push:22").?).to_equal(false)
+expect(pa_find(findings, "PERF-FIX-001:seeded_builder:32").?).to_equal(false)
+```
+
+</details>
+
+
+</details>
+
+<details>
+<summary>Advanced: judges a second loop on a shadowed builder by its own loop, never by the first pair</summary>
+
+#### judges a second loop on a shadowed builder by its own loop, never by the first pair
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Analyse same_block and in_arm, each a clean loop then a shadowed builder pushing side(x)
+   - Expected: pa_find(findings, "PERF-STYLE-001:same_block:9").? is false
+   - Expected: pa_find(findings, "PERF-STYLE-001:in_arm:19").? is false
+- Read the first, clean loop of each function
+   - Expected: pa_find(findings, "PERF-FIX-001:in_arm:15").? is false
+   - Expected: pa_find(findings, "PERF-STYLE-001:in_arm:15").? is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 13 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PA-S11
+step("Analyse same_block and in_arm, each a clean loop then a shadowed builder pushing side(x)")
+clear_perf_module_snapshots_v1()
+val findings = collect_perf_profile_findings_v1("pa_shadow.spl", pa_shadow_src(), PerfLintProfile.Perf)
+expect(pa_idiom_ids_in(findings, "same_block")).to_contain("PERF-FIX-001:same_block:9")
+expect(pa_idiom_ids_in(findings, "in_arm")).to_contain("PERF-FIX-001:in_arm:19")
+expect(pa_find(findings, "PERF-STYLE-001:same_block:9").?).to_equal(false)
+expect(pa_find(findings, "PERF-STYLE-001:in_arm:19").?).to_equal(false)
+expect(pa_find(findings, "PERF-FIX-001:same_block:9").unwrap().message).to_contain("(S11)")
+expect(pa_find(findings, "PERF-FIX-001:in_arm:19").unwrap().message).to_contain("(S11)")
+step("Read the first, clean loop of each function")
+expect(pa_find(findings, "PERF-FIX-001:in_arm:15").?).to_equal(false)
+expect(pa_find(findings, "PERF-STYLE-001:in_arm:15").?).to_equal(true)
 ```
 
 </details>
@@ -399,14 +692,89 @@ expect(pa_find(findings, "PERF-FIX-001:seeded_builder:40").?).to_equal(false)
 
 ### findings kept from the HIR pipeline
 
-#### keeps the lazy-view allocation finding and drops the lazy-view cost finding
+#### keeps the deep plugin's coverage note only when a deep plugin ran
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Analyse the tiny file under perf-deep with a plugin whose step costs more than the 25 ms budget
+- Analyse it again with no plugin
+   - Expected: pa_codes(without) does not contain `PERF-ANALYSIS-001`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 20 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PA-I06
+val cfg = default_perf_summarizer_config_v1()
+val plugin = DeepAnalyzerPluginV1(
+    plugin_id: "pa_slow_v1",
+    packaging: DeepPluginPackagingKindV1.StaticLinked,
+    analyzer_version: cfg.analyzer_version,
+    model_version: cfg.model_version,
+    supported_config_fingerprint: cfg.configuration_fingerprint,
+    implementation_identity: "pa-impl-1",
+    solver_kind: DeepSolverKindV1.DifferenceConstraintLoopBound,
+    simulated_step_cost_ms: 50
+)
+step("Analyse the tiny file under perf-deep with a plugin whose step costs more than the 25 ms budget")
+clear_perf_module_snapshots_v1()
+val with_plugin = collect_perf_profile_findings_with_hook_v1("pa_deep.spl", pa_tiny_src(), PerfLintProfile.PerfDeep, Some(plugin))
+expect(pa_codes(with_plugin)).to_contain("PERF-ANALYSIS-001")
+step("Analyse it again with no plugin")
+clear_perf_module_snapshots_v1()
+val without = collect_perf_profile_findings_with_hook_v1("pa_deep.spl", pa_tiny_src(), PerfLintProfile.PerfDeep, None)
+expect(pa_codes(without).contains("PERF-ANALYSIS-001")).to_equal(false)
+```
+
+</details>
+
+#### passes the @cost contracts of each function to its pipeline run
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Analyse functions declaring constant, quadratic, n log n, linear, unparsed and max_degree bounds
+   - Expected: contract_ids equals `[`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 13 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PA-C09
+step("Analyse functions declaring constant, quadratic, n log n, linear, unparsed and max_degree bounds")
+clear_perf_module_snapshots_v1()
+val findings = collect_perf_profile_findings_v1("pa_cost.spl", pa_cost_src(), PerfLintProfile.Perf)
+var contract_ids: [text] = []
+for f in findings:
+    if f.rule_code.starts_with("PERF-CONTRACT-"):
+        contract_ids.push(f.stable_occurrence_id)
+expect(contract_ids).to_equal([
+    "PERF-CONTRACT-002@pa_cost.spl#c_const",
+    "PERF-CONTRACT-002@pa_cost.spl#c_lin"
+])
+expect(pa_find(findings, "PERF-CONTRACT-002@pa_cost.spl#c_lin").unwrap().message).to_contain("io_calls")
+```
+
+</details>
+
+#### keeps both the lazy-view allocation and cost findings
 
 **Manual warnings:**
 - invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
 
 
 - Analyse views, which enumerates one lazy view twice, under perf-fast
-   - Expected: pa_codes_for(findings, "views") does not contain `PERF-COST-001`
 
 
 <details>
@@ -421,7 +789,7 @@ step("Analyse views, which enumerates one lazy view twice, under perf-fast")
 clear_perf_module_snapshots_v1()
 val findings = collect_perf_profile_findings_v1("pa_pipeline.spl", pa_pipeline_src(), PerfLintProfile.PerfFast)
 expect(pa_codes_for(findings, "views")).to_contain("PERF-ALLOC-001")
-expect(pa_codes_for(findings, "views").contains("PERF-COST-001")).to_equal(false)
+expect(pa_codes_for(findings, "views")).to_contain("PERF-COST-001")
 ```
 
 </details>
@@ -807,62 +1175,11 @@ expect(parse_git_status_changed_spl_files_v1(porcelain)).to_equal([
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 22 |
-| Active scenarios | 22 |
+| Total scenarios | 31 |
+| Active scenarios | 31 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
 
 
 </details>
-
-<!-- sspec-maintain:traceability:start -->
-## Traceability
-
-Requirements covered by the scenarios in this manual:
-
-- `REQ-PA-8-3`
-- `REQ-PA-C03`
-- `REQ-PA-I05`
-- `REQ-PA-6-1`
-- `REQ-PA-S01`
-- `REQ-PA-5-2`
-- `REQ-PA-C07`
-- `REQ-PA-S03`
-- `REQ-PA-S04`
-- `REQ-PA-S06`
-- `REQ-PA-C11`
-- `REQ-PA-12-2`
-- `REQ-PA-8-1`
-- `REQ-PA-I10`
-- `REQ-PA-11-3`
-- `REQ-PA-9-2`
-<!-- sspec-maintain:traceability:end -->
-
-<!-- sspec-maintain:provenance:start -->
-## Generation history
-
-- Canonical SPipe generation for source `f3d6d52b19f9ce429d2cfdba48450ac74944b120cbb34ec151897c76470e4489`; maintenance tool `1`, rules `ssdoc-rules/1`.
-
-Source SHA-256: `f3d6d52b19f9ce429d2cfdba48450ac74944b120cbb34ec151897c76470e4489`.
-<!-- sspec-maintain:provenance:end -->
-
-<!-- sspec-maintain:scorecard:start -->
-## SSpec documentization scorecard
-
-Source SHA-256: `f3d6d52b19f9ce429d2cfdba48450ac74944b120cbb34ec151897c76470e4489`  
-Analyzer: `1`; rules: `ssdoc-rules/1`  
-Raw score: **98/100**; effective score: **98/100**; blockers: **0**.
-
-SSpec documentization score: 98/100
-source: 01_unit/compiler/lint/perf_analysis_rule_unit_spec.spl
-mirror: doc/06_spec/01_unit/compiler/lint/perf_analysis_rule_unit_spec.md (current)
-findings: 1 blockers: 0
-  narrative=100 structure=100 oracle=100
-  traceability=100 evidence=100 coverage=100 maintainability=80
-  cache=not-used suppressed=0
-  lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
-doc/06_spec/01_unit/compiler/lint/perf_analysis_rule_unit_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: scope, assumptions/preconditions
-  why: A test dump is not a complete professional specification manual.
-  improve: Author the missing facts in SSpec and regenerate through canonical SPipe docgen.
-<!-- sspec-maintain:scorecard:end -->
