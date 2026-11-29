@@ -239,6 +239,13 @@ pub fn phase_cell_awaiting_v1(table: PhaseCellTableV1, consumer: text) -> text:
         return ""
     table.awaiting[consumer]
 
+fn phase_cell_release_waiters_v1(edges: Dict<text, text>, key: text, released: [text]) -> Dict<text, text>:
+    var awaiting = edges
+    for waiter in released:
+        if awaiting.contains_key(waiter) and awaiting[waiter] == key:
+            awaiting.remove(waiter)
+    awaiting
+
 # Move a pending cell to a terminal state and release its waiters in
 # registration order. Any terminal state refuses a second transition.
 fn phase_cell_settle_v1(table: PhaseCellTableV1, key: text, state: PhaseCellStateV1, value: text,
@@ -250,11 +257,8 @@ fn phase_cell_settle_v1(table: PhaseCellTableV1, key: text, state: PhaseCellStat
         val what = if phase_cell_state_code_v1(cell.state) == 1: "already published" else: "already failed"
         return Err("phase cell '{key}' is {what}; a frozen cell cannot change")
     var cells = table.cells
-    var awaiting = table.awaiting
     val released = cell.waiters
-    for waiter in released:
-        if awaiting.contains_key(waiter) and awaiting[waiter] == key:
-            awaiting.remove(waiter)
+    val awaiting = phase_cell_release_waiters_v1(table.awaiting, key, released)
     cells[key] = PhaseCellV1(phase: cell.phase, module: cell.module, state: state,
                              value: value, failure: failure, waiters: [])
     Ok((PhaseCellTableV1(cells: cells, awaiting: awaiting), released))
@@ -267,6 +271,28 @@ pub fn phase_cell_publish_v1(table: PhaseCellTableV1, key: text, value: text) ->
 pub fn phase_cell_fail_v1(table: PhaseCellTableV1, key: text, reason: text) -> Result<(PhaseCellTableV1, [text]), text>:
     val why = if reason.len() == 0: "producer failed" else: reason
     phase_cell_settle_v1(table, key, PhaseCellStateV1.Failed, "", why)
+
+# Use after the cell's owner has invalidated reads. Return the consumers that
+# must wake and revalidate the owner. Remove the cell's own dependency as well.
+# @allow(primitive_api) uses the phase-cell dependency graph's text identities.
+pub fn phase_cell_retire_v1(table: PhaseCellTableV1, key: text) -> Result<(PhaseCellTableV1, [text]), text>:
+    if not table.cells.contains_key(key):
+        return Err("phase cell '{key}' is not declared")
+    val released = table.cells[key].waiters
+    var cells = table.cells
+    var awaiting = phase_cell_release_waiters_v1(table.awaiting, key, released)
+    if awaiting.contains_key(key):
+        val dependency = awaiting[key]
+        awaiting.remove(key)
+        var producer = cells[dependency]
+        var remaining: [text] = []
+        for waiter in producer.waiters:
+            if waiter != key:
+                remaining.push(waiter)
+        producer.waiters = remaining
+        cells[dependency] = producer
+    cells.remove(key)
+    Ok((PhaseCellTableV1(cells: cells, awaiting: awaiting), released))
 
 pub fn phase_cell_await_v1(table: PhaseCellTableV1, consumer: text, producer: text) -> Result<(PhaseCellTableV1, PhaseAwaitOutcomeV1), text>:
     if not table.cells.contains_key(producer):

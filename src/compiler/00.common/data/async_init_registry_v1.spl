@@ -16,6 +16,7 @@ pub struct AsyncInitRegistryV1:
     cells: PhaseCellTableV1
     epoch: i64
     producer_attempts: Dict<text, i64>
+    node_claims: Dict<text, [text]>
 
 # @allow(primitive_api) keeps the attribute identity and owner-issued counters used for completion fencing.
 pub struct AsyncInitProducerPermitV1:
@@ -24,14 +25,24 @@ pub struct AsyncInitProducerPermitV1:
     epoch: i64
     attempt: i64
 
+pub struct AsyncInitRetirementV1:
+    owner: NodeRegionTableV1
+    registry: AsyncInitRegistryV1
+    # @allow(primitive_api) phase-cell waiters use the scheduler's text identities.
+    released_waiters: [text]
+
 pub fn async_init_registry_new_v1(epoch: i64) -> AsyncInitRegistryV1:
-    AsyncInitRegistryV1(cells: phase_cell_table_new_v1(), epoch: epoch, producer_attempts: {})
+    AsyncInitRegistryV1(cells: phase_cell_table_new_v1(), epoch: epoch, producer_attempts: {}, node_claims: {})
 
 fn async_init_with_cells_v1(reg: AsyncInitRegistryV1, cells: PhaseCellTableV1) -> AsyncInitRegistryV1:
-    AsyncInitRegistryV1(cells: cells, epoch: reg.epoch, producer_attempts: reg.producer_attempts)
+    AsyncInitRegistryV1(cells: cells, epoch: reg.epoch, producer_attempts: reg.producer_attempts,
+                        node_claims: reg.node_claims)
 
 pub fn async_init_key_v1(arena: i64, generation: i64, node: i64, attr: text) -> text:
     phase_cell_key_v1("{arena}:{generation}", "{node}:{attr}")
+
+fn async_init_node_key_v1(node: NodeRegionHandleV1) -> text:
+    "{node.table_id}:{node.node_generation}:{node.node_id}"
 
 # Number of live slots. A registry with no registered producer reports 0, which
 # is the whole per-node cost of the feature for fully synchronous nodes.
@@ -57,7 +68,15 @@ pub fn async_init_claim_v1(reg: AsyncInitRegistryV1, owner: NodeRegionTableV1, n
     val key = async_init_key_v1(node.table_id, node.node_generation, node.node_id, attr)
     var attempts = reg.producer_attempts
     attempts[key] = attempt
-    val claimed = AsyncInitRegistryV1(cells: declared.cells, epoch: reg.epoch, producer_attempts: attempts)
+    val node_key = async_init_node_key_v1(node)
+    var claims = reg.node_claims
+    var fields: [text] = []
+    if claims.contains_key(node_key):
+        fields = claims[node_key]
+    fields.push(key)
+    claims[node_key] = fields
+    val claimed = AsyncInitRegistryV1(cells: declared.cells, epoch: reg.epoch, producer_attempts: attempts,
+                                      node_claims: claims)
     Ok((claimed, AsyncInitProducerPermitV1(node: node, attr: attr, epoch: reg.epoch, attempt: attempt)))
 
 fn async_init_validate_node_v1(owner: NodeRegionTableV1, node: NodeRegionHandleV1) -> Result<bool, text>:
@@ -108,6 +127,40 @@ pub fn async_init_fail_claimed_v1(reg: AsyncInitRegistryV1, owner: NodeRegionTab
 # @allow(primitive_api) returns the shared phase cell's waiter identities and error diagnostic.
 pub fn async_init_cancel_claimed_v1(reg: AsyncInitRegistryV1, owner: NodeRegionTableV1, permit: AsyncInitProducerPermitV1) -> Result<(AsyncInitRegistryV1, [text]), text>:
     async_init_fail_claimed_v1(reg, owner, permit, "cancelled")
+
+# @allow(primitive_api) attribute and consumer identities address the existing phase-cell sidecar.
+pub fn async_init_await_owned_field_v1(reg: AsyncInitRegistryV1, owner: NodeRegionTableV1, node: NodeRegionHandleV1,
+                                      attr: text, consumer: text) -> Result<(AsyncInitRegistryV1, PhaseAwaitOutcomeV1), text>:
+    async_init_validate_node_v1(owner, node)?
+    val key = async_init_key_v1(node.table_id, node.node_generation, node.node_id, attr)
+    if not reg.producer_attempts.contains_key(key):
+        return Err("E_ASYNC_INIT_MISSING: '{key}' has no claimed producer")
+    async_init_await_v1(reg, consumer, key)
+
+# The owner publishes both returned values together before waking parked readers.
+# @allow(primitive_api) propagates the existing owner/phase-cell diagnostic text.
+pub fn async_init_retire_node_v1(reg: AsyncInitRegistryV1, owner: NodeRegionTableV1,
+                                 node: NodeRegionHandleV1) -> Result<AsyncInitRetirementV1, text>:
+    async_init_validate_node_v1(owner, node)?
+    val node_key = async_init_node_key_v1(node)
+    var cells = reg.cells
+    var claims = reg.node_claims
+    var attempts = reg.producer_attempts
+    var released: [text] = []
+    if claims.contains_key(node_key):
+        for key in claims[node_key]:
+            val retired = phase_cell_retire_v1(cells, key)?
+            cells = retired.0
+            attempts.remove(key)
+            for waiter in retired.1:
+                if not (reg.producer_attempts.contains_key(waiter) and waiter.starts_with(node_key + ":")):
+                    released.push(waiter)
+        claims.remove(node_key)
+    var next_owner = owner
+    next_owner.retire_node(node)?
+    val next_registry = AsyncInitRegistryV1(cells: cells, epoch: reg.epoch,
+                                           producer_attempts: attempts, node_claims: claims)
+    Ok(AsyncInitRetirementV1(owner: next_owner, registry: next_registry, released_waiters: released))
 
 # Cancellation is a terminal failure with the reason "cancelled"; waiters are
 # released exactly as for any other failure.
