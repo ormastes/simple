@@ -96,6 +96,17 @@ impl MirLowering:
         val source_type = self.native_trait_declared_source_type(local, value)
         if val existing = source_type:
             if self.native_trait_owner_for_kind(existing.kind) == owner: return local
+            # A `Concrete?` (or `Trait?`) source reaching a NON-optional trait
+            # slot (`if x.is_none(): return` then `slot = x`; the checker does
+            # not narrow, the binding's HIR type stays Optional): the impl
+            # search below used an EMPTY concrete owner ("missing native trait
+            # implementation: T for "). Unwrap fail-closed and convert the
+            # payload, typed by the Option's inner type.
+            match existing.kind:
+                case HirTypeKind.Optional(existing_inner):
+                    if self.native_trait_concrete_record_type(existing_inner) or self.native_trait_owner_for_type(existing_inner) == owner:
+                        return self.coerce_native_trait_narrowed_option(local, value, existing_inner, expected)
+                case _: ()
         val layout_index = self.native_trait_layout_index(owner)
         if layout_index < 0:
             self.error_fatal("native trait conversion lacks canonical declaration: {owner}", Some(value.span))
@@ -229,6 +240,31 @@ impl MirLowering:
         self.mark_runtime_value_local(result.id)
         self.remember_local_hir_type(result.id, expected, 2, 0)
         result
+
+    me coerce_native_trait_narrowed_option(option: LocalId, value: HirExpr,
+            inner: HirType, expected: HirType) -> LocalId:
+        """`Inner?` value into a NON-optional trait slot (typically guarded by
+        `if x.is_none(): return`): the payload word, converted as `Inner`.
+        rt_unwrap_or_trap fails closed -- a None reaching the slot aborts
+        ("unwrap() called on None") instead of building a trait object over a
+        None word; a bare present object word passes through unchanged."""
+        var builder = self.builder
+        val enum_signature = MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false, params_known: true)
+        val payload_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_unwrap_or_trap"), MirType(kind: MirTypeKind.FuncPtr(enum_signature))), call_origin: MirCallOrigin.Runtime)
+        val payload_res = builder.emit_call(payload_fn, [mir_operand_copy(option)], MirType.i64())
+        self.builder = builder
+        if payload_res == None:
+            self.error_fatal("native narrowed optional trait conversion lacks payload", Some(value.span))
+            return option
+        val payload = payload_res ?? LocalId(id: -1)
+        self.remember_local_hir_type(payload.id, inner,
+            self.local_hir_type_isolation_state(option.id), self.local_hir_type_resource_state(option.id))
+        val provenance = self.struct_value_syms.get(option.id) ?? ""
+        if provenance != "":
+            self.struct_value_syms[payload.id] = provenance
+        val payload_expr = HirExpr(kind: value.kind, has_type_: true, type_: inner, span: value.span, bracket_slice: value.bracket_slice)
+        self.coerce_native_trait_object(payload, payload_expr, expected)
 
     me native_trait_concrete_record_type(type_: HirType) -> bool:
         """True for a class/struct type -- the only payloads the concrete->

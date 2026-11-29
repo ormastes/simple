@@ -1,0 +1,58 @@
+"""
+Native regression: `Concrete?` local assigned to a NON-optional trait field.
+
+The defect lives only in native MIR lowering
+(src/compiler/50.mir/_MirLowering/native_trait_conversion.spl): an
+`Optional(Named)` source searched trait implementations with an EMPTY
+concrete owner and failed with
+`missing native trait implementation: Backend for `.
+`use std.spec` runs this file on the interpreter, which never reaches that
+code, so the fixtures are compiled with `native-build` in a child process
+and the produced binary is executed here.
+
+Binary under test: `SIMPLE_SPEC_COMPILER` (default `bin/release/simple`).
+The Rust seed needs `SIMPLE_BOOTSTRAP=1` in the environment for
+`native-build`; the child inherits it.
+
+Bug: doc/08_tracking/bug/option_narrow_trait_field_assign_empty_owner_2026-11-29.md
+"""
+
+use std.spec
+
+extern fn rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
+extern fn rt_env_get(key: text) -> text?
+
+val FIXTURE_DIR = "test/01_unit/compiler/codegen/fixtures"
+val OUT_DIR = "build/test/option_narrow_trait_field"
+
+fn compiler_bin() -> text:
+    val override = rt_env_get("SIMPLE_SPEC_COMPILER") ?? ""
+    if override != "":
+        return override
+    return "bin/release/simple"
+
+fn build_and_run(name: text) -> (text, text, i64):
+    """native-build fixture `name`, then run it; a build failure is returned
+    as-is (its stderr carries the MIR diagnostic)."""
+    val _mk = rt_process_run("mkdir", ["-p", OUT_DIR])
+    val out = "{OUT_DIR}/{name}"
+    val built = rt_process_run(compiler_bin(), ["native-build", "{FIXTURE_DIR}/option_narrow_var_trait_field_{name}.spl", "-o", out])
+    if built.2 != 0:
+        return built
+    rt_process_run(out, [])
+
+describe "native: Option local into a trait-typed field":
+    it "var binding after an is_none() early return converts the payload":
+        val result = build_and_run("var")
+        assert_false(result.1.contains("missing native trait implementation"))
+        assert_true(result.0.contains("r=7"))
+
+    it "Trait? source after an is_none() early return is the trait object":
+        val result = build_and_run("trait_opt")
+        assert_true(result.0.contains("r=8"))
+
+    it "an unguarded None fails closed at runtime, never a bogus object":
+        val result = build_and_run("none_traps")
+        assert_false(result.1.contains("missing native trait implementation"))
+        assert_false(result.0.contains("r="))
+        assert_true(result.2 != 0)
