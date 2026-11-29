@@ -40,7 +40,7 @@ use app.cli.bootstrap_focused_native_build_args.{focused_native_build_target_pro
     focused_native_build_strip, focused_native_build_has_flag}
 use app.io.native_build_cache.{native_build_cache_snapshot, native_build_cache_bind, native_build_cache_restore}
 use app.cli.bootstrap_native_output_args.{native_build_flag_needs_value, bootstrap_native_build_output_mode,
-    bootstrap_native_build_missing_artifact_v1}
+    bootstrap_native_build_missing_artifact_v1, bootstrap_stage4_backend_shared_output_v1}
 use app.io.native_build_output_mode.{native_build_output_mode_snapshot, native_build_output_mode_bind, native_build_output_mode_restore}
 use app.cli.bootstrap_source_authority_route.{bootstrap_source_authority_refresh_route_v1}
 use app.cli.file_worker_pool_refusal.{shard_aggregate_failure_line_v1}
@@ -648,10 +648,22 @@ fn run_native_build_bootstrap_leased(args: [text], lease: NativeCacheLease) -> i
     if requested_output_mode == "conflict":
         print "Error: --emit-object, --emit-entry-object, --emit-archive, and --emit-shared are mutually exclusive"
         return 1
+    val explicit_entry = native_build_entry_from_args(args, 0)
     if requested_output_mode != "" and env_get("SIMPLE_BOOTSTRAP_STAGE4") == "1":
+        if bootstrap_stage4_backend_shared_output_v1(requested_output_mode, explicit_entry) and
+                env_get("SIMPLE_BOOTSTRAP_STAGE3") != "1":
+            # The Stage 4 executable capsule and the backend shared output
+            # each need their own route. Workers inherit the coordinator route.
+            val stage4_marker = "SIMPLE_BOOTSTRAP_STAGE4"
+            val previous_stage4 = native_build_env_saved_v1(stage4_marker)
+            if not env_set(stage4_marker, "0"):
+                print "Error: could not select the Stage4 backend shared build route"
+                return 1
+            val result = run_bootstrap_native_build_coordinator(args, lease)
+            native_build_env_restore_v1(stage4_marker, previous_stage4)
+            return result
         print "Error: Stage4 strict profile does not support object, entry object, archive, or shared output"
         return 1
-    val explicit_entry = native_build_entry_from_args(args, 0)
     if explicit_entry != "":
         if env_get("SIMPLE_BOOTSTRAP_STAGE3") == "1" or env_get("SIMPLE_BOOTSTRAP_STAGE4") == "1":
             # --file-worker=i/n: a claim-loop worker
