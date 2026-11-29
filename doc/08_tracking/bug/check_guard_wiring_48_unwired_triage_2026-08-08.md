@@ -186,3 +186,33 @@ Report-only record by design (no guard wired/deleted/edited per its own header);
   - Removed the 3 stale opt-out entries from `scripts/check/guard_wiring_optout.txt` and 2 newly-wired entries (`check-sosix-collector-nonce-readers.shs`, `check-x86-64-collector-nonce.shs`, both invoked by `check-multiarch-qemu-nonce-lineage-contract.shs`) from `scripts/check/guard_wiring_unwired_baseline.txt`.
   - Verified `sh scripts/check/check-guard-wiring.shs`: `PASS — 2128 guard(s) checked, 941 invoked, 1165 orphaned (587 baselined as known unwired debt, rest justified), 0 NEW unwired, 0 copied hook(s)` (exit 0, selftest 43/43).
   - Status remains `open` as the 587-entry unwired-baseline shrink backlog remains.
+
+## Update 2026-11-30 (lane p3-x4, Windows host) — closed as a duplicate of `check_script_wiring_orphans_2026-08-01`
+
+This record's failing state was `check-guard-wiring.shs: FAIL — 480 guard(s)
+checked, 52 unwired`: 52 guards that were neither invoked nor justified. Each of
+the 52 named in the triage table above was re-classified against the current
+tree. Inputs were `scripts/check/` and `scripts/` listings, the concatenated
+`.github/workflows/*.yml` and `scripts/hooks/*`,
+`scripts/check/guard_wiring_unwired_baseline.txt` and
+`scripts/check/guard_wiring_optout.txt`:
+
+| class | count |
+|---|---|
+| named directly by a workflow or hook (wired) | 8 |
+| opted out with a written reason | 5 |
+| listed in `guard_wiring_unwired_baseline.txt` (known debt, ratcheted) | 37 |
+| deleted (`check-test-tree-divergence.shs`, retired 2026-11-09 by owner decision; `stage4-diagnostic-two-phase.shs`, deleted 2026-11-30 as dead code) | 2 |
+| **unclassified** | **0** |
+
+None of the 52 can still turn `check-guard-wiring.shs` red as "NEW unwired".
+The 2026-11-29 Linux run of the full scan reported `0 NEW unwired`
+(`PASS — 2128 guard(s) checked, 941 invoked, 1165 orphaned (587 baselined ...)`).
+The full scan was not re-run on this host (see
+`verification_layer_orphans_and_dangling_refs_2026-08-02.md` for why).
+
+The 37 still-baselined guards, including all 10 of this record's ranked top-10, are
+the same backlog as `check_script_wiring_orphans_2026-08-01.md`. The 2026-08-17
+note here already said "these two rows collapse into one backlog item". That
+record stays open and owns the shrink. This one is closed as a duplicate, so
+the backlog is no longer counted twice.
