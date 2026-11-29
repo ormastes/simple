@@ -23,7 +23,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_f
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{line_h_frac_milli, inline_element_union_text_line_h, text_line_frac_record, text_line_steps_table, text_line_steps_restore}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{box_line_start_err_reset, box_line_start_err_record, box_line_start_err_at, box_right_edge_err_record, absolute_child_x_frac_milli, absolute_child_y_frac_milli, style_establishes_abs_containing_block, style_establishes_fixed_containing_block, style_with_resolved_percent_insets, absolute_margin_l, absolute_margin_r, absolute_margin_b, absolute_auto_inset_shift, absolute_containing_block_rtl, box_device_top_inherited_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{grid_fr_track_floor, grid_fr_track_factor, button_device_extra_w, button_has_inline_follower, box_device_extra_w_at, inline_button_k1_snap_px, inline_control_k1_snap_px, auto_width_min_max_unclamped, GridTrackLayout, grid_track_layout}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{input_auto_content_w, input_button_label_text}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{input_auto_content_w, input_button_label_text, input_button_label_exact_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{input_button_label_width_milli_px, inline_control_device_delta_milli, css_flex_row_shrink_frozen, css_style_constraint_space, css_style_min_max_bounds}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{absolute_percent_inset_style, percent_inset_part_px, relative_percent_inset_style, relative_offset_y}
 
@@ -549,7 +549,49 @@ fn flex_item_percent_used_outer_milli(node: HNode, raw: Style, container_w: i32)
     val min_milli: i64 = if raw.min_width_px < 0: frame_milli + (container_w as i64) * 10 * ((0 - raw.min_width_px) as i64) elif st.min_width_px > 0: (css_outer_width(node, st, st.min_width_px) as i64) * 1000 else: -1
     if min_milli >= 0 and out < min_milli:
         out = min_milli
+    # A border-box width below padding+border is floored there (102 px for
+    # `width:20%;padding:0 50px` in a 390 px row).
+    val floor_milli = (flex_item_frame_w(st) as i64) * 1000
+    if out < floor_milli:
+        out = floor_milli
     if out < 1000: 1000 else: out
+
+# What an auto `<input type=submit|button|reset>` flex item laid out
+# `outer_w` px wide is short of its label's LayoutUnit width (milli-px; 0
+# without a label), as the block-line pen keeps it
+# (`inline_item_width_err_milli`): Chrome 159 makes `CSS Paint` 79.5 px in a
+# flex row, so the next item starts at 196.5, not 196 (k = 1).
+fn flex_input_button_label_frac_delta_milli(node: HNode, st: Style, outer_w: i32) -> i32:
+    val label = input_button_label_text(node)
+    if label == "":
+        return 0
+    val label_milli: i64 = if layout_device_scale() > 1: input_button_label_width_milli_px(st, label) as i64 else: layout_unit_ceil_milli(input_button_label_exact_milli(st, label))
+    if label_milli <= 0:
+        return 0
+    val content_px = outer_w - flex_item_frame_w(st)
+    val delta = label_milli - (content_px as i64) * 1000
+    if delta > -1000 and delta < 1000: delta as i32 else: 0
+
+# The used outer width (milli-px) of a flex item sized by a px `width` that
+# has a sub-px part or is clamped by a px `max-width` (exact, LayoutUnit
+# floored): Chrome 159 lays `width:312px;max-width:97.5px` out at 97.5 px and
+# `width:99.9px` at 99.89. -1 for any other item (a whole px width the plain
+# path sizes exactly, a basis, a widget box).
+fn flex_item_px_used_outer_milli(node: HNode, st: Style) -> i64:
+    if st.width_px <= 0 or st.flex_basis_px > 0 or node.has_widget_class or node.has_icon_image_class:
+        return -1
+    val frame_milli = (flex_item_frame_w(st) as i64) * 1000
+    val width_milli: i64 = (st.width_px as i64) * 1000 + (if st.width_milli > 0: st.width_milli as i64 else: 0)
+    var out = if st.border_box: width_milli else: width_milli + frame_milli
+    var exact = st.width_milli > 0
+    if st.max_width_px > 0:
+        val max_milli = (st.max_width_px as i64) * 1000 + (st.max_width_milli as i64) + (if st.border_box: 0 else: frame_milli)
+        if out > max_milli:
+            out = max_milli
+            exact = true
+    if not exact:
+        return -1
+    if out < frame_milli: frame_milli else: out
 
 # Outer base size of a flex item whose main size is definite: its
 # `flex-basis`, else its `width` (px or % of the container), 0 when both are
@@ -4017,7 +4059,8 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 # size, clamped by min-/max-width (Flexbox 9.2.3E): Chrome 159
                 # fits `width:80%;max-width:25%` in a 390 px row at 97.5 px,
                 # so the row does not shrink.
-                if pcst.width_px < 0 and pcst.flex_basis_px <= 0 and base_w > 0 and not zero_item:
+                # A px width is clamped the same way (`width:312px;max-width:97.5px`).
+                if pcst.width_px != 0 and pcst.flex_basis_px <= 0 and base_w > 0 and not zero_item:
                     base_w = constrained_outer_width(nodes[ps], pcst, base_w)
                 if zero_item:
                     zero_floor_w[ps_i] = flex_zero_basis_floor_w(nodes, styles, child_index, ps, pcst, iw)
@@ -4342,6 +4385,12 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 var grown_outer_w = 0
                 # Milli-px this item shrinks by in an exact-overflow row (0 if none).
                 var shrink_share_milli = 0
+                # The item takes its exact px used width (`flex_item_px_used_outer_milli`).
+                var px_exact_item = false
+                # Milli-px the pen carries past the item without widening its
+                # layout box (an input button at k > 1 already paints its device
+                # width, `inline_control_device_delta_milli`).
+                var item_carry_only_milli = 0
                 if definite_grow_space > 0 and cst.flex_grow > 0 and zero_fixed_w[fc_i] < 0 and (flex_item_definite_base_w(nodes[fc], cst, iw) > 0 or flex_item_zero_basis(cst)):
                     # Cumulative share rounded to the NEAREST pixel, so item edges
                     # land where Chrome rounds them (400 / 3: 0, 133, 267).
@@ -4418,6 +4467,11 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                             item_frac_delta_milli = 0
                         elif nodes[fc].tag == "button":
                             item_frac_delta_milli = form_control_button_frac_delta_milli_px(nodes, styles, child_index, fc)
+                        elif nodes[fc].tag == "input" and input_button_label_text(nodes[fc]) != "":
+                            if layout_device_scale() > 1:
+                                item_carry_only_milli = flex_input_button_label_frac_delta_milli(nodes[fc], cst, intrinsic_w)
+                            else:
+                                item_frac_delta_milli = flex_input_button_label_frac_delta_milli(nodes[fc], cst, intrinsic_w)
                         else:
                             item_frac_delta_milli = flex_item_text_frac_delta_milli_px(nodes, styles, child_index, fc, cst, intrinsic_w)
                     elif auto_weight > 0:
@@ -4454,6 +4508,16 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     item_frac_delta_milli = (pct_outer_milli - (remaining_w as i64) * 1000) as i32
                     grown_outer_w = remaining_w
                     force_used_w = true
+                elif flex_item_px_used_outer_milli(nodes[fc], cst) >= 0:
+                    # A px width with a sub-px part or clamped by a px max-width
+                    # keeps its exact used width the same way (Chrome 159:
+                    # `width:99.9px` in a 333 px row ends at 99.9).
+                    val px_outer_milli = flex_item_px_used_outer_milli(nodes[fc], cst)
+                    remaining_w = (px_outer_milli / 1000) as i32
+                    item_frac_delta_milli = (px_outer_milli - (remaining_w as i64) * 1000) as i32
+                    grown_outer_w = remaining_w
+                    force_used_w = true
+                    px_exact_item = true
                 elif cst.flex_basis_px > 0:
                     remaining_w = cst.flex_basis_px
                 elif shrink_deficit > 0 and shrink_scaled_total > 0:
@@ -4570,7 +4634,14 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     # hands the rest to its label (`box_line_start_err`): Chrome
                     # 159 starts `HTML` in a tab row at 138.547, not 139.
                     val plain_button_item = nodes[fc].tag == "button" and st.flex_wrap == "nowrap" and cst.width_px == 0 and not cst.width_zero and cst.flex_grow <= 0 and cst.min_width_px <= 0 and cst.min_width_milli <= 0
-                    draw_x = if margin_frac_row or plain_button_item: cx + box_x_snap(nodes.len() as i32, fc, frac_adj_milli) else: (exact_left_milli + 500) / 1000
+                    # At k > 1 any item whose left edge carries a fraction moves to
+                    # its device column too (Chrome 159: after a 97.5 px item in a
+                    # 390 px row the next starts at device 858, not 860).
+                    val frac_left_device = layout_device_scale() > 1 and frac_adj_milli != 0
+                    draw_x = if margin_frac_row or plain_button_item or frac_left_device: cx + box_x_snap(nodes.len() as i32, fc, frac_adj_milli) else: (exact_left_milli + 500) / 1000
+                    # An input button keeps its left remainder for its label pen.
+                    if not (margin_frac_row or plain_button_item or frac_left_device) and nodes[fc].tag == "input" and input_button_label_text(nodes[fc]) != "":
+                        box_line_start_err_record(nodes.len() as i32, fc, exact_left_milli - draw_x * 1000)
                     # Only an item with its own remainder has a known exact
                     # width; any other (an `<img>` sized by its own layout)
                     # keeps its whole-px width, so only its left edge moves.
@@ -4580,7 +4651,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                             draw_w = 1
                         frac_snapped = true
                         val k = layout_device_scale()
-                        if k > 1 and (plain_button_item or cst.width_px < 0 or ((margin_frac_row or cst.min_width_milli > 0) and not form_control_tag(nodes[fc].tag))):
+                        if k > 1 and (plain_button_item or cst.width_px < 0 or px_exact_item or ((margin_frac_row or cst.min_width_milli > 0) and not form_control_tag(nodes[fc].tag))):
                             box_device_extra_w_record(nodes.len() as i32, fc, box_device_top_px(exact_right_milli * k) - box_device_top_px(exact_left_milli * k) - k * draw_w)
                 # Fractional block-axis start (Chrome LayoutUnit): a plainly placed item
                 # starts at the container start fraction plus its top margin in milli-px,
@@ -4660,7 +4731,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     flex_max_outer_milli = item_outer_milli
                 cx = cx + (if frac_snapped: remaining_w else: out_bw[fc]) + (if cst.margin_r_auto: auto_main_margin_px else: cmr)
                 flex_child_count = flex_child_count + 1
-                frac_adj_milli = frac_adj_milli + item_frac_delta_milli
+                frac_adj_milli = frac_adj_milli + item_frac_delta_milli + item_carry_only_milli
                 if margin_frac_row:
                     frac_adj_milli = frac_adj_milli + margin_r_err_milli(cst, iw)
                     if cst.margin_r_auto and auto_margin_err_n > 0:
@@ -5551,8 +5622,10 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     if css_replaced_w > inline_w:
                         inline_w = css_replaced_w
                 # An atomic box clamps its predicted width by a percentage
-                # min-/max-width the intrinsic walk above read as `none`.
-                if (cst.min_width_px < 0 or cst.max_width_px < 0) and (inline_block or grid_item_is_replaced(nodes[c])):
+                # min-/max-width the intrinsic walk above read as `none`, and a
+                # px-sized one by its px max-width (Chrome 159: `<input
+                # type=button style="width:320px;max-width:100px">` is 100 px).
+                if (cst.min_width_px < 0 or cst.max_width_px < 0 or (cst.max_width_px > 0 and cst.width_px > 0)) and (inline_block or grid_item_is_replaced(nodes[c])):
                     inline_w = constrained_outer_width(nodes[c], resolved_inline_style, inline_w)
                 val text_advance_w = inline_text_advance_width(nodes[c], cst)
                 if text_advance_w > inline_w:
