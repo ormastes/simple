@@ -1,0 +1,67 @@
+# Linux Platform Security Provider Adapter (Phase 1)
+#
+# Reports honest Linux provider capabilities:
+#   - Encrypted local vault + Unix domain socket peer credentials (SO_PEERCRED)
+#   - Same-UID threat model explicitly disclosed (Secret Service alone is not hostile-app isolation)
+#   - Rejects unauthorized caller UID unless explicitly authorized
+
+use std.common.contracts.security.provider_v1.{
+    AssuranceLevel,
+    CryptoAlgorithmId,
+    KeyPurpose,
+    ProviderCapabilitiesV1,
+    ProviderErrorCode,
+    ProviderErrorV1
+}
+
+pub struct LinuxPeerCredentialsV1:
+    uid: i64
+    gid: i64
+    pid: i64
+
+pub fn linux_software_vault_capabilities(has_tpm: bool) -> ProviderCapabilitiesV1:
+    ProviderCapabilitiesV1(
+        provider_id: "linux.software_vault_peercred",
+        platform: "linux",
+        supported_algorithms: [
+            CryptoAlgorithmId.Ed25519,
+            CryptoAlgorithmId.X25519,
+            CryptoAlgorithmId.ChaCha20Poly1305,
+            CryptoAlgorithmId.Sha256,
+            CryptoAlgorithmId.Argon2id
+        ],
+        supported_purposes: [
+            KeyPurpose.DeviceEnrollment,
+            KeyPurpose.SshUserAuth,
+            KeyPurpose.SshHostIdentity,
+            KeyPurpose.GrantIssuance,
+            KeyPurpose.OidcSigning,
+            KeyPurpose.TrustBundlePublication,
+            KeyPurpose.VaultMasterWrap
+        ],
+        achieved_assurance: if has_tpm: AssuranceLevel.HardwareKeyCustody else: AssuranceLevel.SoftwareProtected,
+        hardware_nonexportable: has_tpm,
+        user_verification_supported: false,
+        app_isolated: false,
+        attestation_supported: has_tpm,
+        available_when_locked: false,
+        pq_hybrid_supported: false,
+        fips_validated_module: false,
+        max_concurrency: 16,
+        crash_consistent_durability: true
+    )
+
+pub fn verify_linux_ipc_caller(expected_uid: i64, peer: LinuxPeerCredentialsV1) -> Result<(), ProviderErrorV1>:
+    if peer.uid < 0 or peer.pid <= 0:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.AccessDenied,
+            "linux.software_vault_peercred",
+            "missing kernel SO_PEERCRED caller identity"
+        ))
+    if peer.uid != expected_uid:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.AccessDenied,
+            "linux.software_vault_peercred",
+            "caller UID {peer.uid} does not match expected UID {expected_uid}"
+        ))
+    Ok(())
