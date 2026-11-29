@@ -50,6 +50,8 @@ Add import coverage to the PX-06 and PX-08 scenarios. Compare the same DataFrame
 
 Extend PX-07, PX-08, and PX-09 with SPipe scenarios for public processing profiles. Run the same authored DataFrame → Tile → DataFrame program under a direct CUDA profile and a CUDA profile that requires a signed Tile producer. Verify the same source digest, schema, row order, and numeric results. Inspect each stage's provider and artifact identity. The signed profile must show the two signed calls and zero direct PTX dispatches.
 
+Give the application a scoped processing handle during setup and pass it to both domain operations. Verify that it can prepare, submit, observe, and take results. Lifecycle calls and a raw provider owner must remain inaccessible from that handle. Run the same body under both selected profiles and use the same ticket assertions for direct and live owners.
+
 Under an admitted live policy, switch in both directions while the previous profile holds a published result. The new owner must reject the old ticket. The old owner must still deliver its result and retire. Inject a missing publication, a rejected trust root, an ABI mismatch, an ambient downgrade, and a failed final owner handoff. The previous owner must accept a fresh operation after every failed activation. For a valid signed profile, prepare an operation with an unsupported epilogue and verify rejection before a ticket or kernel launch. Add an unknown-completion case that verifies the old provider and its buffers remain pinned after switching. Track physical device evidence separately for each route.
 
 ### Collection source qualification
