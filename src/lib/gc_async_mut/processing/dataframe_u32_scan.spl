@@ -2,6 +2,8 @@
 
 The column owner serializes publication, preparation and submission. The SOSIX
 executor retains accepted work and owns its result and provider retirement.
+An attached column borrows the existing executor. Consume a ticket through
+the column that submitted it, then reuse the executor for the next stage.
 """
 
 use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
@@ -46,6 +48,15 @@ struct AcceptedU32ColumnScan:
     snapshot: ProcessingU32ColumnSnapshot
     ticket: ProcessingTicket
 
+fn _initial_snapshot(schema: text, member: text) -> Result<ProcessingU32ColumnSnapshot, text>:
+    if schema == "" or member == "":
+        return Err("processing-column-identity-empty")
+    val owner = processing_allocate_owner_generation()
+    if owner <= 0:
+        return Err("processing-column-owner-exhausted")
+    Ok(ProcessingU32ColumnSnapshot(owner: owner, generation: 0,
+        schema: schema, member: member, first_row: 0, row_count: 0))
+
 fn _copy_snapshot(source: ProcessingU32ColumnSnapshot) -> ProcessingU32ColumnSnapshot:
     ProcessingU32ColumnSnapshot(owner: source.owner, generation: source.generation,
         schema: source.schema, member: source.member, first_row: source.first_row,
@@ -68,6 +79,8 @@ fn _absolute_rows(snapshot: ProcessingU32ColumnSnapshot, offsets: [i64]) -> Resu
 
 class ProcessingU32ColumnScanOwner:
     executor: ConfiguredSosixProcessingExecutor
+    owns_executor: bool
+    closed: bool
     current: ProcessingU32ColumnSnapshot
     values: [u32]
     sequence: i64
@@ -78,18 +91,25 @@ class ProcessingU32ColumnScanOwner:
     # @allow(primitive_api) slot_index is assigned by the canonical SOSIX owner.
     static fn open(session: SosixCapabilityRef, profile: ProcessingBackendProfile,
             slot_index: u32, schema: text, member: text) -> Result<ProcessingU32ColumnScanOwner, text>:
-        if schema == "" or member == "":
-            return Err("processing-column-identity-empty")
-        val owner = processing_allocate_owner_generation()
-        if owner <= 0:
-            return Err("processing-column-owner-exhausted")
+        val current = match _initial_snapshot(schema, member):
+            case Ok(snapshot): snapshot
+            case Err(reason): return Err(reason)
         match ConfiguredSosixProcessingExecutor.open(session, profile, slot_index):
             case Err(reason): Err(reason)
-            case Ok(executor):
-                val current = ProcessingU32ColumnSnapshot(owner: owner, generation: 0,
-                    schema: schema, member: member, first_row: 0, row_count: 0)
-                Ok(ProcessingU32ColumnScanOwner(executor: executor, current: current,
-                    values: [], sequence: 0, prepared: None, accepted: None, terminal_observed: false))
+            case Ok(executor): Ok(ProcessingU32ColumnScanOwner._from_executor(executor, current, true))
+
+    static fn attach(executor: ConfiguredSosixProcessingExecutor,
+            schema: text, member: text) -> Result<ProcessingU32ColumnScanOwner, text>:
+        """Bind a typed column to a caller-owned, serialized SOSIX executor."""
+        match _initial_snapshot(schema, member):
+            case Ok(current): Ok(ProcessingU32ColumnScanOwner._from_executor(executor, current, false))
+            case Err(reason): Err(reason)
+
+    static fn _from_executor(executor: ConfiguredSosixProcessingExecutor,
+            current: ProcessingU32ColumnSnapshot, owns_executor: bool) -> ProcessingU32ColumnScanOwner:
+        ProcessingU32ColumnScanOwner(executor: executor, owns_executor: owns_executor,
+            closed: false, current: current, values: [], sequence: 0,
+            prepared: None, accepted: None, terminal_observed: false)
 
     # @allow(primitive_api) slot_index is assigned by the canonical SOSIX owner.
     static fn open_selected(session: SosixCapabilityRef, slot_index: u32,
@@ -98,6 +118,8 @@ class ProcessingU32ColumnScanOwner:
 
     # @allow(primitive_api) first_row is the source ordinal of the contiguous batch.
     me publish(first_row: i64, values: [u32]) -> Result<ProcessingU32ColumnSnapshot, text>:
+        if self.closed:
+            return Err("processing-column-owner-closed")
         if self.accepted.?:
             return Err("processing-column-result-outstanding")
         if self.current.generation == MAX_COLUMN_GENERATION:
@@ -125,6 +147,8 @@ class ProcessingU32ColumnScanOwner:
     # @allow(primitive_api) bounds have exactly the U32 ProcessingIR width.
     me prepare(snapshot: ProcessingU32ColumnSnapshot,
             minimum: u32, maximum: u32) -> Result<PreparedU32ColumnScan, text>:
+        if self.closed:
+            return Err("processing-column-owner-closed")
         if self.accepted.?:
             return Err("processing-column-result-outstanding")
         if self.current.generation == 0 or not _same_snapshot(self.current, snapshot):
@@ -141,6 +165,8 @@ class ProcessingU32ColumnScanOwner:
                 Ok(PreparedU32ColumnScan(snapshot: _copy_snapshot(self.current), sequence: self.sequence))
 
     me submit(scan: PreparedU32ColumnScan) -> Result<ProcessingTicket, text>:
+        if self.closed:
+            return Err("processing-column-owner-closed")
         if self.accepted.?:
             return Err("processing-column-result-outstanding")
         if not _same_snapshot(self.current, scan.snapshot) or scan.sequence != self.sequence:
@@ -156,6 +182,10 @@ class ProcessingU32ColumnScanOwner:
         Err("processing-column-preparation-stale")
 
     me observe(ticket: ProcessingTicket) -> Result<ProcessingObservation, text>:
+        if self.accepted.is_none():
+            return Err("processing-column-stale-ticket")
+        if not processing_tickets_match(self.accepted.unwrap().ticket, ticket):
+            return Err("processing-column-ticket-mismatch")
         match self.executor.observe(ticket):
             case Ok(ProcessingObservation.Terminal(receipt)):
                 self.terminal_observed = true
@@ -187,9 +217,17 @@ class ProcessingU32ColumnScanOwner:
                         case _: return Err("processing-column-output-kind-mismatch")
         Err("processing-column-stale-ticket")
 
-    # @allow(primitive_api) false means provider retirement remains unconfirmed.
+    # @allow(primitive_api) false means accepted work or provider retirement remains outstanding.
     me shutdown() -> bool:
-        self.executor.shutdown()
+        if self.owns_executor:
+            self.closed = true
+            return self.executor.shutdown()
+        if self.accepted.?:
+            return false
+        self.closed = true
+        self.prepared = None
+        self.values = []
+        true
 
 export ProcessingU32ColumnSnapshot, PreparedU32ColumnScan, ProcessingU32ColumnRows
 export ProcessingU32ColumnScanOwner

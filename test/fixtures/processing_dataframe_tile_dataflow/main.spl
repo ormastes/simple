@@ -2,11 +2,11 @@
 
 use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
 use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket}
-use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
-use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.prepared_cpu.{ProcessingCpuOutput}
 use std.gc_async_mut.gpu.tile as gpu
 use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
 use std.gc_async_mut.processing.configured_sosix.*
+use std.gc_async_mut.processing.dataframe_u32_scan.{ProcessingU32ColumnScanOwner, ProcessingU32ColumnRows}
 use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin, ProcessingBackendProfile}
 use std.nogc_sync_mut.sffi.cli_args.{cli_get_args}
 
@@ -25,29 +25,29 @@ fn complete(executor: ConfiguredSosixProcessingExecutor, ticket: ProcessingTicke
         attempts = attempts + 1
     panic("dataflow completion not observed")
 
-fn submit_filter(executor: ConfiguredSosixProcessingExecutor,
-                 column: [u32], minimum: u32, maximum: u32) -> ProcessingTicket:
-    val ir = processing_ir_db_filter_u32(column, minimum, maximum)
-    val plan = executor.prepare(ProcessingCpuOperation.FilterU32(ir)).unwrap()
-    executor.submit(plan).unwrap()
+fn complete_column(column: ProcessingU32ColumnScanOwner, ticket: ProcessingTicket) -> ProcessingU32ColumnRows:
+    var attempts = 0
+    while attempts < 200000:
+        match column.observe(ticket).unwrap():
+            case ProcessingObservation.Terminal(_): return column.take_rows(ticket).unwrap()
+            case ProcessingObservation.Pending: pass
+            case ProcessingObservation.Unknown: panic("dataflow column completion unknown")
+        attempts = attempts + 1
+    panic("dataflow column completion not observed")
 
-fn scan_rows(result: ProcessingSosixResult) -> [i64]:
-    match result.output:
-        case ProcessingCpuOutput.FilterU32(rows): rows
-        case _: panic("dataflow received a non-scan result")
-
-fn matching_placement(result: ProcessingSosixResult, profile: ProcessingBackendProfile, is_scan: bool) -> bool:
-    match result.device:
+fn matching_placement(actual: ProcessingBackendOrigin, device: ProcessingDeviceEvidence,
+        profile: ProcessingBackendProfile, is_scan: bool) -> bool:
+    match device:
         case ProcessingDeviceEvidence.NoDevice:
-            profile == ProcessingBackendProfile.CpuReference and result.origin == ProcessingBackendOrigin.Host
+            profile == ProcessingBackendProfile.CpuReference and actual == ProcessingBackendOrigin.Host
         case ProcessingDeviceEvidence.Cuda(identity):
             val hybrid = profile == ProcessingBackendProfile.CudaHybrid
             val origin = if hybrid and is_scan: ProcessingBackendOrigin.CudaThenHost else: ProcessingBackendOrigin.Cuda
-            (hybrid or profile == ProcessingBackendProfile.CudaStrict) and identity > 0 and result.origin == origin
+            (hybrid or profile == ProcessingBackendProfile.CudaStrict) and identity > 0 and actual == origin
         case ProcessingDeviceEvidence.Vulkan(identity):
             val origin = if is_scan: ProcessingBackendOrigin.VulkanThenHost else: ProcessingBackendOrigin.Vulkan
             profile == ProcessingBackendProfile.VulkanHybrid and
-                identity.device_uuid.len() == 32 and identity.driver_uuid.len() == 32 and result.origin == origin
+                identity.device_uuid.len() == 32 and identity.driver_uuid.len() == 32 and actual == origin
 
 fn exercise(executor: ConfiguredSosixProcessingExecutor, profile: ProcessingBackendProfile) -> i32:
     val source = [ScoreRecord(id: 10, key: 8u32, operand: 0x3c00u16),
@@ -58,13 +58,21 @@ fn exercise(executor: ConfiguredSosixProcessingExecutor, profile: ProcessingBack
     var keys: [u32] = []
     for row in source:
         keys.push(row.key)
-    val first_ticket = submit_filter(executor, keys, 8u32, 12u32)
-    if first_ticket.operation.generation != 1u32:
+    var source_column = ProcessingU32ColumnScanOwner.attach(executor, "ScoreRecord", "key").unwrap()
+    val snapshot = source_column.publish(0, keys).unwrap()
+    keys[2] = 0u32
+    val first_plan = source_column.prepare(snapshot, 8u32, 12u32).unwrap()
+    val first_ticket = source_column.submit(first_plan).unwrap()
+    if first_ticket.operation.generation != 1u32 or source_column.shutdown():
         return 1
-    val first = complete(executor, first_ticket)
-    if not matching_placement(first, profile, true) or first.completion.completion.transferred != 24u64:
+    val first = complete_column(source_column, first_ticket)
+    if not matching_placement(first.origin, first.device, profile, true) or first.completion.completion.transferred != 24u64:
         return 2
-    val selected = scan_rows(first)
+    if first.snapshot.schema != "ScoreRecord" or first.snapshot.member != "key":
+        return 18
+    if not source_column.shutdown() or source_column.publish(0, keys).is_ok():
+        return 19
+    val selected = first.rows
     if selected.len() != 3 or selected[0] != 0 or selected[1] != 2 or selected[2] != 3:
         return 3
 
@@ -81,7 +89,7 @@ fn exercise(executor: ConfiguredSosixProcessingExecutor, profile: ProcessingBack
     if profile == ProcessingBackendProfile.VulkanHybrid and executor.take_result(tile_ticket).is_ok():
         return 5
     val computed = complete(executor, tile_ticket)
-    if not matching_placement(computed, profile, false) or computed.completion.completion.transferred != 12u64:
+    if not matching_placement(computed.origin, computed.device, profile, false) or computed.completion.completion.transferred != 12u64:
         return 6
 
     var scores: [u32] = []
@@ -94,16 +102,21 @@ fn exercise(executor: ConfiguredSosixProcessingExecutor, profile: ProcessingBack
             for score in tile.values:
                 scores.push(score.to_u32())
         case _: return 9
-    val last_ticket = submit_filter(executor, scores, 6u32, 6u32)
-    if last_ticket.operation.generation != 3u32:
+    var result_column = ProcessingU32ColumnScanOwner.attach(executor, "TileResult", "score").unwrap()
+    val score_snapshot = result_column.publish(900, scores).unwrap()
+    val last_plan = result_column.prepare(score_snapshot, 6u32, 6u32).unwrap()
+    val last_ticket = result_column.submit(last_plan).unwrap()
+    if last_ticket.operation.generation != 3u32 or result_column.observe(tile_ticket).is_ok():
         return 10
-    val last = complete(executor, last_ticket)
-    if not matching_placement(last, profile, true) or last.completion.completion.transferred != 8u64:
+    val last = complete_column(result_column, last_ticket)
+    if not matching_placement(last.origin, last.device, profile, true) or last.completion.completion.transferred != 8u64:
         return 11
-    val matched = scan_rows(last)
-    if matched.len() != 1 or matched[0] != 1:
+    val matched = last.rows
+    if matched.len() != 1 or matched[0] != 901:
         return 12
-    if source[selected[matched[0]]].id != 30:
+    if last.snapshot.schema != "TileResult" or last.snapshot.member != "score":
+        return 20
+    if not result_column.shutdown() or source[selected[matched[0] - 900]].id != 30:
         return 13
     0
 
