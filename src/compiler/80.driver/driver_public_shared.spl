@@ -52,7 +52,11 @@ pub fn aot_shared_library(path: text, output: text) -> CompileResult:
 fn _build_wrapped_shared_library(path: text, output: text, parsed: SharedExports) -> CompileResult:
     val parent = _parent_dir(output)
     val output_name = _file_name(output)
-    val core_name = _basename_without_so(output_name) + "_core.so"
+    val is_dll = output.ends_with(".dll")
+    val core_name = if is_dll:
+        _basename_without_ext(output_name) + "_core.dll"
+    else:
+        _basename_without_ext(output_name) + "_core.so"
     val core_output = if parent == ".":
         core_name
     else:
@@ -67,17 +71,30 @@ fn _build_wrapped_shared_library(path: text, output: text, parsed: SharedExports
     if not file_atomic_write(wrapper_cpp, wrapper_source):
         return CompileResult.RuntimeError("failed to write wrapper source: {wrapper_cpp}")
 
-    val (stdout, stderr, exit_code) = process_run("c++", [
-        "-std=c++14",
-        "-fPIC",
-        "-shared",
-        "-s",
-        wrapper_cpp,
-        "-L" + parent,
-        "-l:" + core_name,
-        "-Wl,-rpath,$ORIGIN",
-        "-o", output
-    ])
+    val (stdout, stderr, exit_code) = if is_dll:
+        # PE: link the core through its import library; no -l:, no rpath.
+        process_run("clang++", [
+            "--target=x86_64-pc-windows-gnu",
+            "-std=c++14",
+            "-shared",
+            "-s",
+            wrapper_cpp,
+            _dll_import_library(core_output),
+            "-Wl,--out-implib," + _dll_import_library(output),
+            "-o", output
+        ])
+    else:
+        process_run("c++", [
+            "-std=c++14",
+            "-fPIC",
+            "-shared",
+            "-s",
+            wrapper_cpp,
+            "-L" + parent,
+            "-l:" + core_name,
+            "-Wl,-rpath,$ORIGIN",
+            "-o", output
+        ])
     rt_file_delete(wrapper_cpp)
 
     val combined = clean_child_output(stdout, stderr)
@@ -585,10 +602,23 @@ fn _file_name(path: text) -> text:
         return path.substring(idx + 1)
     path
 
-fn _basename_without_so(name: text) -> text:
+fn _basename_without_ext(name: text) -> text:
     if name.ends_with(".so"):
         return name.substring(0, name.byte_len() - 3)
+    if name.ends_with(".dll"):
+        return name.substring(0, name.byte_len() - 4)
     name
+
+# Import library the linker writes beside a PE DLL: dir/libfoo.dll -> dir/foo.lib
+# (same rule as gnu_pe_import_library_path in the seed linker).
+fn _dll_import_library(dll: text) -> text:
+    val parent = _parent_dir(dll)
+    var base = _basename_without_ext(_file_name(dll))
+    if base.starts_with("lib") and base.byte_len() > 3:
+        base = base.substring(3)
+    if parent == ".":
+        return base + ".lib"
+    parent + "/" + base + ".lib"
 
 fn _is_simple_driver_binary(path: text) -> bool:
     val name = _file_name(path.replace("\\", "/"))

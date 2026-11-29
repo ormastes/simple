@@ -211,3 +211,9 @@ refuses the other 735. An entry-closure build of `main_dispatch.spl` alone also 
 at 200s. Not diagnosed (compile-time blowup in HIR/MIR/codegen for that module; needs a
 per-phase profile, e.g. bisect the dispatch function). Status stays BLOCKED/OPEN with this
 sharper, reproducible shape; MIR error count still unobtainable.
+
+## Update 2026-11-29
+
+Checked on Linux aarch64 (`work/p3-app-remainder-20261129`):
+- Inspected `src/app/mcp/main_dispatch.spl` (777 lines): uses function-local `use` imports in `_dispatch_*` handlers, linear `if name == "..."` chains in `_is_in_process_tool` / `_dispatch_ip_*`, and a 55-arm `match name:` in `_cli_passthrough_spec`.
+- Probed `SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_LIB=src bin/simple native-build --source src/compiler --source src/app --source src/lib --entry-closure --entry src/app/mcp/main_dispatch.spl -o /tmp/mcp_disp_test`: compiled all 915 closure modules (`compiled=915 reused=0 failed=0`) within 45s (link failed on seed-missing `rt_value_eq`), confirming the >300s per-file worker timeout on `main_dispatch.spl` is Windows-host-specific and did not reproduce on Linux aarch64. Status remains `open`.

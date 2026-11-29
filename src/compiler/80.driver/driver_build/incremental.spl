@@ -110,6 +110,7 @@ var _stdlib_src_fingerprint_memo: text = "@@unset@@"
 # (cache config + cache scope), i.e. ~190 batches x 2 in a stage-3 build.
 var _compiler_exe_hash_memo: text = "@@unset@@"
 var _running_image_hash_memo: text = "@@unset@@"
+var _dynlib_closure_term_memo_v1: text = "@@unset@@"
 var _runtime_provider_fp_memo_path: text = "@@unset@@"
 var _runtime_provider_fp_memo: text = ""
 var _frontend_portable_root_memo_v1: text = ""
@@ -731,6 +732,89 @@ fn native_build_running_image_hash() -> text:
                     _running_image_hash_memo = image_hash
     _running_image_hash_memo
 
+# A dynlib compiler (Phase 3 `--link-mode=dynlib`: a thin exe with RUNPATH
+# `$ORIGIN:$ORIGIN/lib` and DT_NEEDED libsimple-{app,compiler,compiler-common,std}.so)
+# keeps its compiler code in those libraries, so the executable hash alone does
+# not identify the producer: a rebuilt libsimple-compiler.so under an unchanged
+# thin exe kept every cache identity and reused stale objects/HIR. The closure
+# is read from what THIS process actually mapped (/proc/self/maps), not guessed
+# from $ORIGIN, because LD_LIBRARY_PATH is searched before RUNPATH.
+# Bug: doc/08_tracking/bug/dynlib_compiler_cache_identity_ignores_loaded_so_2026-11-29.md
+
+fn native_build_dynlib_closure_basename_v1(path: text) -> text:
+    val slash = path.last_index_of("/")
+    if slash < 0:
+        return path
+    path.substring(slash + 1, path.byte_len())
+
+pub fn native_build_dynlib_closure_paths_from_maps_v1(maps_text: text) -> [text]:
+    """File-backed `libsimple*` mappings in /proc/<pid>/maps text, each once,
+    sorted. A mapping whose file was replaced keeps its ` (deleted)` suffix so
+    the term fails closed rather than hashing the replacement."""
+    var seen: {text: bool} = {}
+    var paths: [text] = []
+    for line in maps_text.split("\n"):
+        val slash = line.index_of(" /")
+        if slash < 0:
+            continue
+        val path = line.substring(slash + 1, line.byte_len()).trim()
+        val base = native_build_dynlib_closure_basename_v1(
+            path.replace(" (deleted)", ""))
+        if not base.starts_with("libsimple"):
+            continue
+        if not (base.contains(".so") or base.ends_with(".dylib")):
+            continue
+        if seen.contains_key(path):
+            continue
+        seen[path] = true
+        paths = paths.push(path)
+    incremental_sorted_text(paths)
+
+pub fn native_build_dynlib_closure_term_from_v1(paths: [text], digests: [text]) -> text:
+    """"" when no libsimple library is loaded (a one-binary compiler: identity
+    unchanged); "@unavailable" when any library cannot be bound; else the sha256
+    of `basename|digest` rows (directory-independent, so a copied lane shares)."""
+    if paths.len() == 0:
+        return ""
+    if digests.len() != paths.len():
+        return "@unavailable"
+    var rows: [text] = []
+    var index = 0
+    while index < paths.len():
+        val path = paths[index]
+        val digest = digests[index]
+        if path.ends_with(" (deleted)") or not native_build_canonical_sha256_v1(digest):
+            return "@unavailable"
+        rows = rows.push("{native_build_dynlib_closure_basename_v1(path)}|{digest}")
+        index = index + 1
+    sha256_text(incremental_sorted_text(rows).join("\n"))
+
+pub fn native_build_exe_identity_with_dynlibs_v1(executable_hash: text, closure_term: text) -> text:
+    """Executable term of the producer/frontend identity. Byte-identical to the
+    bare hash when no libsimple library is loaded."""
+    if closure_term == "":
+        return executable_hash
+    "{executable_hash}+dynlibs:{closure_term}"
+
+fn native_build_dynlib_closure_term_v1() -> text:
+    if _dynlib_closure_term_memo_v1 == "@@unset@@":
+        _dynlib_closure_term_memo_v1 = ""
+        # Only Linux-style procfs exposes the mapped set; elsewhere the term
+        # stays "" (no change from before; see the bug record for the gap).
+        if rt_file_exists("/proc/self/maps"):
+            val maps_opt = file_read_nullable("/proc/self/maps")
+            if maps_opt.is_none():
+                _dynlib_closure_term_memo_v1 = "@unavailable"
+                return _dynlib_closure_term_memo_v1
+            val paths = native_build_dynlib_closure_paths_from_maps_v1(maps_opt.unwrap())
+            var digests: [text] = []
+            for path in paths:
+                val digest = if path.ends_with(" (deleted)"): ""
+                    else: rt_file_hash_sha256(path) ?? ""
+                digests = digests.push(digest)
+            _dynlib_closure_term_memo_v1 = native_build_dynlib_closure_term_from_v1(paths, digests)
+    _dynlib_closure_term_memo_v1
+
 fn native_build_unadmitted_producer_identity(executable_hash: text,
         compiler_source_fingerprint: text, runtime_provider_fingerprint: text,
         runtime_bundle: text, simple_abi_version: i64,
@@ -858,6 +942,13 @@ fn native_build_identity_for_tree_rule_v1(tree_always_producer: bool,
         val abi_receipt_path = sosix_env_get_nullable("SIMPLE_ABI_ADMISSION_RECEIPT") ?? ""
         val abi_version = rt_simple_abi_version()
         val abi_deferred = rt_simple_abi_version_deferred() != 0
+        # The receipt/decision checks below compare the RAW exe hash with
+        # externally written digests; only the composed identity binds the
+        # loaded libsimple-*.so closure (dynlib compiler).
+        val dynlibs = native_build_dynlib_closure_term_v1()
+        if dynlibs == "@unavailable":
+            return native_build_uncacheable_abi_identity("dynlib-closure-unavailable")
+        val exe_identity = native_build_exe_identity_with_dynlibs_v1(hash, dynlibs)
         if abi_policy == "" or abi_receipt_path == "":
             val running_hash = if abi_policy == "" and abi_receipt_path == "":
                 native_build_running_image_hash()
@@ -866,7 +957,7 @@ fn native_build_identity_for_tree_rule_v1(tree_always_producer: bool,
             val decision = native_build_unadmitted_identity_decision_v1(
                 hash, running_hash, abi_policy, abi_receipt_path)
             if decision == "stable":
-                return native_build_unadmitted_producer_identity(hash, compiler_fp,
+                return native_build_unadmitted_producer_identity(exe_identity, compiler_fp,
                     runtime_fp, runtime_bundle, abi_version, abi_deferred)
             eprint("[native-build] no ABI admission and no stable compiler identity ({decision}); native object cache is per-process this run\n")
             return native_build_uncacheable_abi_identity("unadmitted:{decision}")
@@ -878,7 +969,7 @@ fn native_build_identity_for_tree_rule_v1(tree_always_producer: bool,
             case Err(reason):
                 return native_build_uncacheable_abi_identity(reason)
             case Ok(admission_identity):
-                return native_build_producer_identity(hash, compiler_fp, runtime_fp,
+                return native_build_producer_identity(exe_identity, compiler_fp, runtime_fp,
                     runtime_bundle, abi_version, abi_deferred, abi_policy,
                     admission_identity)
     # Fail closed: an unknown compiler must not reuse another compiler's cache.
@@ -888,7 +979,12 @@ pub fn native_build_frontend_identity() -> text:
     """Identity of the interpreter and front-end sources that create .fpc data."""
     val frontend_fp = native_build_frontend_source_fingerprint()
     val hash = native_build_compiler_executable_hash()
-    native_build_frontend_identity_from(hash, frontend_fp, "{rt_getpid()}-{rt_time_now_unix_micros()}")
+    val unique = "{rt_getpid()}-{rt_time_now_unix_micros()}"
+    val dynlibs = native_build_dynlib_closure_term_v1()
+    if dynlibs == "@unavailable":
+        return "uncacheable-{unique}"
+    val exe_identity = if hash == "": "" else: native_build_exe_identity_with_dynlibs_v1(hash, dynlibs)
+    native_build_frontend_identity_from(exe_identity, frontend_fp, unique)
 
 pub fn native_build_frontend_identity_from(hash: text, frontend_fp: text, unique: text) -> text:
     """Pure core of native_build_frontend_identity; `unique` is the per-process token."""
