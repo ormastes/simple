@@ -1,0 +1,222 @@
+use std.spec.{describe, it, expect, step}
+use std.common.contracts.provider_cli.{
+    ProviderCliProviderV1,
+    ProviderCliActionV1,
+    ProviderCliRequestDataV1,
+    ProviderCliControlDataV1,
+    decode_provider_cli_provider_v1,
+    decode_provider_cli_version_v1,
+    decode_provider_cli_help_v1,
+    plan_provider_cli_action_v1,
+    SubscriptionAuthModeV1,
+    LoginBrowserBackendV1,
+    LoginHandoffStateV1,
+    SubscriptionProfileV1,
+    SubscriptionRegistrySnapshotV1,
+    subscription_profile_new,
+    subscription_env_plan_v1,
+    login_env_plan_get_v1,
+    subscription_registry_encode_sdn_v1,
+    subscription_registry_decode_sdn_v1,
+    login_challenge_parse_output_v1
+}
+
+describe "Subscription profile v1 contracts":
+    it "plans local and remote isolated env and argv for all 4 CLIs (claude, codex, kimi, agy)":
+        step("Verify claude isolated CLAUDE_CONFIG_DIR, login/status/logout argv, and remote tunnel policy")
+        var claude = subscription_profile_new(
+            "claude-work",
+            ProviderCliProviderV1.Claude,
+            "Claude Work",
+            "/var/lib/caret/subs/claude-work",
+            SubscriptionAuthModeV1.BrowserOAuth,
+        ).unwrap()
+        claude.email_hint = "dev@example.com"
+        val claude_local = subscription_env_plan_v1(claude, false, "/tmp/hook.sh").unwrap()
+        expect(claude_local.program).to_equal("claude")
+        expect(claude_local.isolated_dir).to_equal("/var/lib/caret/subs/claude-work")
+        expect(login_env_plan_get_v1(claude_local, "CLAUDE_CONFIG_DIR")).to_equal("/var/lib/caret/subs/claude-work")
+        expect(login_env_plan_get_v1(claude_local, "BROWSER")).to_equal("/tmp/hook.sh")
+        expect(claude_local.login_argv).to_equal(["auth", "login", "--claudeai", "--email", "dev@example.com"])
+        expect(claude_local.status_argv).to_equal(["auth", "status", "--json"])
+        expect(claude_local.logout_argv).to_equal(["auth", "logout"])
+        expect(claude_local.requires_tunnel).to_equal(false)
+        expect(claude_local.browser_backend).to_equal(LoginBrowserBackendV1.SystemDefault)
+
+        val claude_remote = subscription_env_plan_v1(claude, true, "/tmp/hook.sh").unwrap()
+        expect(claude_remote.requires_tunnel).to_equal(true)
+        expect(claude_remote.browser_backend).to_equal(LoginBrowserBackendV1.RemoteUserRelay)
+
+        step("Verify codex isolated CODEX_HOME for browser OAuth vs device code")
+        val codex_oauth = subscription_profile_new(
+            "codex-main",
+            ProviderCliProviderV1.Codex,
+            "Codex Main",
+            "/var/lib/caret/subs/codex-main",
+            SubscriptionAuthModeV1.BrowserOAuth,
+        ).unwrap()
+        val codex_local = subscription_env_plan_v1(codex_oauth, false, "/tmp/hook.sh").unwrap()
+        expect(codex_local.program).to_equal("codex")
+        expect(login_env_plan_get_v1(codex_local, "CODEX_HOME")).to_equal("/var/lib/caret/subs/codex-main")
+        expect(codex_local.login_argv).to_equal(["login"])
+        expect(codex_local.status_argv).to_equal(["login", "status"])
+        expect(codex_local.logout_argv).to_equal(["logout"])
+        expect(codex_local.requires_tunnel).to_equal(false)
+
+        val codex_device = subscription_profile_new(
+            "codex-ssh",
+            ProviderCliProviderV1.Codex,
+            "Codex Device",
+            "/var/lib/caret/subs/codex-ssh",
+            SubscriptionAuthModeV1.DeviceCode,
+        ).unwrap()
+        val codex_remote_dev = subscription_env_plan_v1(codex_device, true, "/tmp/hook.sh").unwrap()
+        expect(codex_remote_dev.login_argv).to_equal(["login", "--device-auth"])
+        expect(codex_remote_dev.requires_tunnel).to_equal(false)
+        expect(login_env_plan_get_v1(codex_remote_dev, "BROWSER")).to_equal("")
+
+        step("Verify kimi isolated KIMI_CODE_HOME/KIMI_HOME/HOME and --region flags")
+        var kimi = subscription_profile_new(
+            "kimi-global",
+            ProviderCliProviderV1.Kimi,
+            "Kimi Global",
+            "/var/lib/caret/subs/kimi-global",
+            SubscriptionAuthModeV1.DeviceCode,
+        ).unwrap()
+        kimi.region = "global"
+        val kimi_plan = subscription_env_plan_v1(kimi, true, "").unwrap()
+        expect(kimi_plan.program).to_equal("kimi")
+        expect(login_env_plan_get_v1(kimi_plan, "KIMI_CODE_HOME")).to_equal("/var/lib/caret/subs/kimi-global")
+        expect(login_env_plan_get_v1(kimi_plan, "KIMI_HOME")).to_equal("/var/lib/caret/subs/kimi-global")
+        expect(login_env_plan_get_v1(kimi_plan, "HOME")).to_equal("/var/lib/caret/subs/kimi-global")
+        expect(kimi_plan.login_argv).to_equal(["login", "--region", "global"])
+        expect(kimi_plan.status_argv).to_equal(["doctor"])
+        expect(kimi_plan.logout_argv).to_equal([])
+        expect(kimi_plan.requires_tunnel).to_equal(false)
+
+        step("Verify agy isolated HOME/XDG_CONFIG_HOME and ADC enterprise vs remote OAuth")
+        val agy_oauth = subscription_profile_new(
+            "agy-corp",
+            ProviderCliProviderV1.Agy,
+            "Agy Corp",
+            "/var/lib/caret/subs/agy-corp",
+            SubscriptionAuthModeV1.BrowserOAuth,
+        ).unwrap()
+        val agy_remote = subscription_env_plan_v1(agy_oauth, true, "/tmp/hook.sh").unwrap()
+        expect(agy_remote.program).to_equal("agy")
+        expect(login_env_plan_get_v1(agy_remote, "HOME")).to_equal("/var/lib/caret/subs/agy-corp")
+        expect(login_env_plan_get_v1(agy_remote, "XDG_CONFIG_HOME")).to_equal("/var/lib/caret/subs/agy-corp/.config")
+        expect(login_env_plan_get_v1(agy_remote, "BROWSER")).to_equal("/tmp/hook.sh")
+        expect(agy_remote.requires_tunnel).to_equal(true)
+        expect(agy_remote.browser_backend).to_equal(LoginBrowserBackendV1.RemoteUserRelay)
+
+        var agy_adc = subscription_profile_new(
+            "agy-adc",
+            ProviderCliProviderV1.Agy,
+            "Agy ADC",
+            "/var/lib/caret/subs/agy-adc",
+            SubscriptionAuthModeV1.AdcEnterprise,
+        ).unwrap()
+        agy_adc.adc_credentials_path = "/etc/caret/adc.json"
+        val agy_adc_plan = subscription_env_plan_v1(agy_adc, true, "/tmp/hook.sh").unwrap()
+        expect(login_env_plan_get_v1(agy_adc_plan, "GOOGLE_APPLICATION_CREDENTIALS")).to_equal("/etc/caret/adc.json")
+        expect(agy_adc_plan.requires_tunnel).to_equal(false)
+
+    it "supports Agy and Login/Logout actions in versioned adapter_v1 without breaking existing behavior":
+        step("Decode agy provider, version, help, start/resume, and login/logout plans")
+        val agy = decode_provider_cli_provider_v1("agy").unwrap()
+        expect(agy).to_equal(ProviderCliProviderV1.Agy)
+        val agy_ver = decode_provider_cli_version_v1(agy, "1.5.19\n").unwrap()
+        val help_ok = decode_provider_cli_help_v1(agy_ver, 1, "Usage of agy:\n--print\n--output-format\n--conversation\n--model").is_ok()
+        expect(help_ok).to_equal(true)
+        val agy_start = plan_provider_cli_action_v1(agy_ver, ProviderCliRequestDataV1(
+            action: ProviderCliActionV1.Start, prompt: "hello", model: "gemini-2.5-pro")).unwrap()
+        expect(agy_start.argv).to_equal(["--print", "--output-format", "json", "--model", "gemini-2.5-pro", "--", "hello"])
+        val agy_login = plan_provider_cli_action_v1(agy_ver, ProviderCliRequestDataV1(action: ProviderCliActionV1.Login)).unwrap()
+        expect(agy_login.control).to_equal(ProviderCliControlDataV1.ExternalCredentialInspectionRequired)
+
+        val claude_ver = decode_provider_cli_version_v1(ProviderCliProviderV1.Claude, "2.1.325 (Claude Code)\n").unwrap()
+        val claude_login = plan_provider_cli_action_v1(claude_ver, ProviderCliRequestDataV1(action: ProviderCliActionV1.Login)).unwrap()
+        expect(claude_login.argv).to_equal(["auth", "login", "--claudeai"])
+        val claude_logout = plan_provider_cli_action_v1(claude_ver, ProviderCliRequestDataV1(action: ProviderCliActionV1.Logout)).unwrap()
+        expect(claude_logout.argv).to_equal(["auth", "logout"])
+
+    it "roundtrips subscription registry SDN cleanly and strictly rejects secret/token/password keys":
+        step("Encode and decode a multi-profile snapshot without secrets")
+        var p1 = subscription_profile_new(
+            "claude-1",
+            ProviderCliProviderV1.Claude,
+            "Claude \"Primary\"",
+            "/home/user/.caret/subs/claude-1",
+            SubscriptionAuthModeV1.BrowserOAuth,
+        ).unwrap()
+        p1.email_hint = "user@example.com"
+        p1.browser_backend = LoginBrowserBackendV1.IsolatedCommonBrowser
+        p1.browser_profile_dir = "/home/user/.caret/browsers/claude-1"
+        p1.is_default = true
+        p1.created_at_ms = 1700000000000
+        p1.last_verified_at_ms = 1700000050000
+
+        var p2 = subscription_profile_new(
+            "codex-key",
+            ProviderCliProviderV1.Codex,
+            "Codex Key Env",
+            "/home/user/.caret/subs/codex-key",
+            SubscriptionAuthModeV1.ApiKeyEnv,
+        ).unwrap()
+        p2.api_key_env_name = "OPENAI_API_KEY"
+
+        val snap = SubscriptionRegistrySnapshotV1(
+            schema_version: 1,
+            active_sub_id: "claude-1",
+            profiles: [p1, p2],
+        )
+        val encoded = subscription_registry_encode_sdn_v1(snap).unwrap()
+        val decoded = subscription_registry_decode_sdn_v1(encoded).unwrap()
+        expect(decoded.schema_version).to_equal(1)
+        expect(decoded.active_sub_id).to_equal("claude-1")
+        expect(decoded.profiles.len()).to_equal(2)
+        expect(decoded.profiles[0].label).to_equal("Claude \"Primary\"")
+        expect(decoded.profiles[0].browser_backend).to_equal(LoginBrowserBackendV1.IsolatedCommonBrowser)
+        expect(decoded.profiles[0].is_default).to_equal(true)
+        expect(decoded.profiles[1].api_key_env_name).to_equal("OPENAI_API_KEY")
+
+        step("Reject SDN payloads containing forbidden secret/token/password keys")
+        val bad_token = encoded + "    \"0\", \"access_token\", \"ya29.secret\"\n"
+        expect(subscription_registry_decode_sdn_v1(bad_token).unwrap_err()).to_equal("subscription-registry-secret-key-forbidden")
+        val bad_password = "subscription_registry_v1 |field, value|\n    \"password\", \"hunter2\"\n"
+        expect(subscription_registry_decode_sdn_v1(bad_password).unwrap_err()).to_equal("subscription-registry-secret-key-forbidden")
+        val bad_kv = "api_key: sk-live-123\n"
+        expect(subscription_registry_decode_sdn_v1(bad_kv).unwrap_err()).to_equal("subscription-registry-secret-key-forbidden")
+        expect(subscription_profile_new("../escape", ProviderCliProviderV1.Codex, "bad", "/tmp/a", SubscriptionAuthModeV1.DeviceCode).is_err()).to_equal(true)
+
+    it "parses OAuth URLs, localhost callback ports, XXXX-XXXX device codes, Google OAuth, and HW-key hints":
+        step("Parse Google OAuth URL with encoded localhost callback and hardware security key hint")
+        val google_text = "Open https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A43210%2Fcallback&state=xyz\nPlease touch your FIDO2 security key (WebAuthn) to finish."
+        val ch1 = login_challenge_parse_output_v1(ProviderCliProviderV1.Agy, "agy-1", google_text)
+        expect(ch1.auth_url).to_equal("https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A43210%2Fcallback&state=xyz")
+        expect(ch1.callback_host).to_equal("127.0.0.1")
+        expect(ch1.callback_port).to_equal(43210)
+        expect(ch1.is_google_oauth).to_equal(true)
+        expect(ch1.hw_key_hint).to_equal(true)
+        expect(ch1.state).to_equal(LoginHandoffStateV1.AwaitingUserBrowser)
+
+        step("Parse Codex/Kimi device-code output without confusing UUIDs or dates")
+        val device_text = "Request 12345678-1234-4234-8234-123456789abc on 2026-11-29\nVisit https://auth.openai.com/codex/device and enter code: WXYZ-9876\n"
+        val ch2 = login_challenge_parse_output_v1(ProviderCliProviderV1.Codex, "codex-1", device_text)
+        expect(ch2.auth_url).to_equal("https://auth.openai.com/codex/device")
+        expect(ch2.device_code).to_equal("WXYZ-9876")
+        expect(ch2.callback_port).to_equal(0)
+        expect(ch2.is_google_oauth).to_equal(false)
+        expect(ch2.hw_key_hint).to_equal(false)
+        expect(ch2.state).to_equal(LoginHandoffStateV1.AwaitingUserBrowser)
+
+        val code_only = "Enter device code K1M2-8B4C in your browser."
+        val ch3 = login_challenge_parse_output_v1(ProviderCliProviderV1.Kimi, "kimi-1", code_only)
+        expect(ch3.device_code).to_equal("K1M2-8B4C")
+        expect(ch3.state).to_equal(LoginHandoffStateV1.AwaitingUserInput)
+
+        val localhost_cb = "Listening on http://localhost:1455/auth/callback"
+        val ch4 = login_challenge_parse_output_v1(ProviderCliProviderV1.Claude, "claude-1", localhost_cb)
+        expect(ch4.callback_host).to_equal("localhost")
+        expect(ch4.callback_port).to_equal(1455)
