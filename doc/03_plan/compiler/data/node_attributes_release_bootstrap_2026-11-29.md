@@ -82,3 +82,35 @@ and its key is formatted text. This is useful existing contract code, not proof
 of exact typed runtime values, cross-boundary readiness, pending-only native
 allocation, or numeric-ID hot access. Audit its consumers before replacing or
 extending it; do not duplicate its lifecycle state machine.
+
+The HIR pass `required_field_init_v1.spl` already checks constructor omissions,
+unsupported async bindings and direct reads from locally constructed values.
+It counts imported constructors as unjudged because the imported layout does
+not preserve default information. Complete the interface contract through the
+existing import surface. Preserve the effective export, default presence,
+requiredness and async eligibility for each managed field, along with exact
+schema and field identity. A consumer of a legacy interface without these
+facts must require an updated interface or an owner-provided checked
+constructor. Never infer proof from the missing metadata. Extend
+`required_field_init_v1_spec.spl` with an imported type that has a valid
+default and a separate imported type with a missing required field. Cover a
+consumer loaded from the cached interface as well.
+
+## Native bootstrap qualification
+
+The release SHS runner runs Hello with P4a. Its P4b success marker follows
+build and signing. Run the Hello fixture with the finished P4b release CLI as
+an additional qualification step. Record the input fixture, producer and
+emitted executable hashes, both exit statuses, and stdout. Use the final
+release DLLs to exercise at least one selected provider through the loader,
+with a missing-provider negative case. Save the link inputs and PE imports
+to establish that the host backend is linked into the CLI and that selected
+non-host backends are supplied by their DLLs.
+
+For P3, require capture from the actual debug compiler on a known compilation
+path. Record the executable hash, capture provider and a nonzero set of
+expected events. The Windows DLL trace fixture can separately qualify a
+provider DLL. The follow-up at
+[PR #12576](https://github.com/ormastes/simple/pull/12576) changes the Windows
+EXE/DLL XRay ABI, so record whether the selected build contains its reviewed
+revision before interpreting capture failures.
