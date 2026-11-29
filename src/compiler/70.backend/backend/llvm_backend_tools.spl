@@ -67,6 +67,22 @@ fn _llvm_apply_temp_cleanup_v1(plan: LlvmTempCleanupPlanV1):
         if file_exists(p):
             file_delete(p)
 
+fn llvm_ir_write_issue_v1(path: text, ir: text, bootstrap_io: bool) -> text:
+    if not bootstrap_io:
+        if file_write_bytes(path, text_to_bytes(ir)):
+            return ""
+        return "bytes writer rejected the file"
+    val size = ir.byte_len()
+    if size == 0:
+        return "empty LLVM IR"
+    val written = rt_file_write_text_at(path, 0, ir)
+    if written != size:
+        return "positional writer returned {written} for {size} bytes"
+    val actual = file_size_raw(path)
+    if actual != size:
+        return "written file has {actual} bytes, expected {size}"
+    ""
+
 pub fn llvm_debug_artifact_paths() -> (text, text, text):
     """Current process's textual IR, bitcode, and object artifact paths."""
     val prefix = "{_get_temp_dir()}/simple_llvm_{getpid()}"
@@ -432,20 +448,18 @@ pub fn compile_ir_to_object(llvm_ir: text, config: LlvmTargetConfig, opt_level: 
 
     # Write IR to temp file
     val bootstrap_io = (rt_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1"
-    var wrote_ir = false
     if bootstrap_io:
         if file_exists(ir_path):
-            val _deleted_stale_ir = file_delete(ir_path)
+            if not file_delete(ir_path) and file_exists(ir_path):
+                return Err("Failed to clear previous bootstrap LLVM IR at {ir_path}")
         print "[llvm-tools] write-at:start"
-        rt_file_write_text_at(ir_path, 0, llvm_ir)
+    val write_issue = llvm_ir_write_issue_v1(ir_path, llvm_ir, bootstrap_io)
+    if bootstrap_io:
         print "[llvm-tools] write-at:done"
-        wrote_ir = file_exists(ir_path)
-    else:
-        wrote_ir = file_write_bytes(ir_path, text_to_bytes(llvm_ir))
-    if not wrote_ir:
+    if write_issue != "":
         if bootstrap_io:
             print "[llvm-tools] write-failed"
-        return Err("Failed to write LLVM IR to {ir_path}")
+        return Err("Failed to write LLVM IR to {ir_path}: {write_issue}")
 
     # Optional pure-Simple diagnostic pipeline:
     # MIR -> textual .ll -> llvm-as .bc -> opt verify -> llc object.
@@ -488,6 +502,11 @@ pub fn compile_ir_to_object(llvm_ir: text, config: LlvmTargetConfig, opt_level: 
     var llc_out = ""
     var llc_err = ""
     var llc_code = 0
+    # A previous successful bootstrap attempt retains its object for diagnostics.
+    # Clear it before an invocation so a missing child cannot satisfy the gate.
+    if bootstrap_io and file_exists(obj_path):
+        if not file_delete(obj_path) and file_exists(obj_path):
+            return Err("Failed to clear previous bootstrap LLVM object at {obj_path}")
     val (direct_out, direct_err, direct_code) = process_run(tool, llc_args)
     llc_out = direct_out
     llc_err = direct_err
@@ -657,14 +676,10 @@ pub fn compile_ir_to_object_path(
     # the stage2 compiler-test matrix, which does not export SIMPLE_BOOTSTRAP=1)
     # exceeds it and the session encode refuses, surfacing as "Failed to write
     # LLVM IR to private staging". The bytes writer has no text-session cap.
-    val wrote_ir = if bootstrap_io:
-        rt_file_write_text_at(ir_path, 0, llvm_ir)
-        file_exists(ir_path)
-    else:
-        file_write_bytes(ir_path, text_to_bytes(llvm_ir))
-    if not wrote_ir:
+    val write_issue = llvm_ir_write_issue_v1(ir_path, llvm_ir, bootstrap_io)
+    if write_issue != "":
         return llvm_object_stage_fail(stage_dir, diagnostic_path,
-            "Failed to write LLVM IR to private staging", 1)
+            "Failed to write LLVM IR to private staging: {write_issue}", 1)
     var compile_input_path = ir_path
     val bitcode_debug = (rt_env_get("SIMPLE_LLVM_BITCODE_DEBUG") ?? "") == "1"
     if bitcode_debug:
