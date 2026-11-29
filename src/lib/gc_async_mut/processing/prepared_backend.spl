@@ -24,11 +24,7 @@ use std.gc_async_mut.processing.cuda_db_filter_u32.{ProcessingDbCudaExecutor}
 use std.gc_async_mut.processing.cuda_tile_gemm.{
     ProcessingCudaTileExecutor, processing_tile_gemm_execute_cuda_with_executor
 }
-use std.nogc_sync_mut.concurrent.mutex.{
-    mutex_new_gate_handle, mutex_lock_gate_handle, mutex_unlock_gate_handle
-}
-
-var _next_cuda_owner: i64 = mutex_new_gate_handle(1)
+use std.gc_async_mut.processing.owner_generation.{processing_allocate_owner_generation}
 
 enum ProcessingBackendOrigin:
     Host
@@ -108,7 +104,7 @@ class PreparedProcessingExecutor:
                 case _:
                     return Err("processing-cuda-operation-unsupported")
         if device_context != 0 and self.device_owner == 0:
-            self.device_owner = _allocate_cuda_owner()
+            self.device_owner = processing_allocate_owner_generation()
             if self.device_owner == 0:
                 return Err("processing-device-owner-exhausted")
         Ok(PreparedProcessingPlan(profile: self.profile, validated: checked,
@@ -178,15 +174,6 @@ class PreparedProcessingExecutor:
                     result.reason, length, output, origin, result.device_identity)
             case _:
                 ProcessingBackendOutcome.Rejected("processing-cuda-operation-unsupported")
-
-fn _allocate_cuda_owner() -> i64:
-    if val next = mutex_lock_gate_handle(_next_cuda_owner):
-        if next <= 0 or next == 9223372036854775807:
-            val _ = mutex_unlock_gate_handle(_next_cuda_owner, 0)
-            return 0
-        if mutex_unlock_gate_handle(_next_cuda_owner, next + 1) == 1:
-            return next
-    0
 
 fn _matches_device(plan: PreparedProcessingPlan, owner: i64, context: i64, generation: i64) -> bool:
     (owner != 0 and plan.device_owner == owner and context != 0 and
