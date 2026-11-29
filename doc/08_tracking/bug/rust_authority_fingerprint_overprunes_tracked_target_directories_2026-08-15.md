@@ -38,3 +38,10 @@ output root and hashes nested vendored `target/` source. Pinned by
 `scripts/check/bootstrap-stage3-seed-target-pruning-self-test.shs`. On this Windows host that
 self-test did not complete (fails at `hash-cargo-path-dependencies` after the 300s timeout;
 Git Bash process-spawn cost), so the assertions never ran here. Needs a Linux/fast-host run.
+
+## Update 2026-11-29 (Lane 2C vp-linux-scripts)
+
+Verified on Linux aarch64 (`6.17.0-1032-nvidia`) in `/tmp/p3-app-vp-linux-scripts-20261129`:
+- `sh scripts/check/bootstrap-stage3-seed-target-pruning-self-test.shs`: `STATUS: PASS bootstrap-stage3-seed-target-pruning-self-test` (exit 0, 1.922s).
+- Confirms `bootstrap_stage3_seed_inputs_fingerprint` prunes only canonical Cargo output roots (`src/compiler_rust/target` and direct dependency `target/`), while hashing nested vendored/dependency `target/` sources and prefix lookalikes.
+- Status: `closed`.
