@@ -50,7 +50,9 @@ pub(crate) fn reject_callable_for_enum_param(value: &Value, ty: Option<&Type>, e
         },
         _ => return None,
     };
-    if matches!(enum_name.as_str(), "Option" | "Result") || !enums.contains_key(enum_name) {
+    let enum_known = enums.contains_key(enum_name)
+        || crate::interpreter::GLOBAL_ENUMS.with(|cell| cell.borrow().contains_key(enum_name));
+    if matches!(enum_name.as_str(), "Option" | "Result") || !enum_known {
         return None;
     }
     Some(format!(

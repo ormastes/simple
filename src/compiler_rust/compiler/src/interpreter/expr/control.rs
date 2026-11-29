@@ -238,7 +238,12 @@ pub(super) fn eval_control_expr(
 
             // Check pattern exhaustiveness for enums
             if let Value::Enum { enum_name, .. } = &subject_val {
-                if let Some(enum_def) = enums.get(enum_name) {
+                let enum_def_opt = enums
+                    .get(enum_name)
+                    .cloned()
+                    .or_else(|| crate::interpreter::owner_module_enum(enum_name))
+                    .or_else(|| crate::interpreter::GLOBAL_ENUMS.with(|cell| cell.borrow().get(enum_name).cloned()));
+                if let Some(enum_def) = enum_def_opt {
                     let is_strong = enum_def.attributes.iter().any(|attr| attr.name == ATTR_STRONG);
 
                     // For strong enums, disallow wildcard/catch-all patterns
