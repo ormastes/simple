@@ -18,6 +18,14 @@ fn _cleanup_linux_tmp(dir: text):
     if file_exists(dir):
         val _ = dir_remove_all(dir)
 
+fn _linux_line_index(src: text, needle: text) -> i64:
+    var idx = 0
+    for raw_line in src.split("\n"):
+        if raw_line.contains(needle):
+            return idx
+        idx = idx + 1
+    -1
+
 describe "Linux static/dynlib backend composition & spy-debug contracts":
     it "REQ-HOST-DYN-LINUX-001: verifies stage3-native-host-link-policy.shs --print-env across Linux CPUs and cross-CPU mismatch failure":
         step("Simulate Linux x86_64, aarch64, and riscv64 hosts and inspect printed policy environment")
@@ -66,7 +74,7 @@ describe "Linux static/dynlib backend composition & spy-debug contracts":
         expect(m2_code).to_be_greater_than(0)
         expect(m2_out + "\n" + m2_err).to_contain("STAGE3-E-NATIVE-HOST-MISMATCH")
 
-    it "REQ-HOST-DYN-LINUX-002: executes build-phase3-phase4.sh --path-check across all 3 Linux CPUs":
+    it "REQ-HOST-DYN-LINUX-002: executes build-phase3-phase4.shs --path-check across all 3 Linux CPUs (Tier 1 gnu spy vs Tier 2 riscv64 plain-debug)":
         step("Run --path-check --phase=all for linux-x86_64, linux-aarch64, and linux-riscv64")
         val cpus = ["x86_64", "aarch64", "riscv64"]
         val triples = [
@@ -74,23 +82,51 @@ describe "Linux static/dynlib backend composition & spy-debug contracts":
             "aarch64-unknown-linux-gnu",
             "riscv64gc-unknown-linux-gnu"
         ]
+        val expected_xrays = ["1", "1", "0"]
 
         var i = 0
         while i < cpus.len():
             val sim_arg = "--simulate-host=linux-" + cpus[i]
             val (out, err, code) = process_run("/bin/sh", [
-                "scripts/bootstrap/build-phase3-phase4.sh",
+                "scripts/bootstrap/build-phase3-phase4.shs",
                 "--path-check",
                 "--phase=all",
                 sim_arg
             ])
             expect(code).to_equal(0)
+            expect(out).to_contain("step=compile-bootstrap-stage3|compile_mode=shard|link_mode=one-binary|xray=" + expected_xrays[i] + "|")
             expect(out).to_contain("step=verify-dynlib-units-no-extra-backends")
-            expect(out).to_contain("step=cli-debug-xray")
-            expect(out).to_contain("step=cli-release")
-            expect(out).to_contain("PATH_SUMMARY|script=build-phase3-phase4.sh|platform=linux|cpu=" + cpus[i] + "|target=" + triples[i])
-            expect(out).to_contain("status=PASS")
+            expect(out).to_contain("step=cli-debug-xray|compile_mode=shard|link_mode=one-binary|xray=" + expected_xrays[i] + "|release=0|")
+            expect(out).to_contain("step=dynlib-backends-debug|compile_mode=shard|link_mode=dynlib|xray=" + expected_xrays[i] + "|release=0|")
+            expect(out).to_contain("step=dynlib-backends-sanity|compile_mode=shard|link_mode=dynlib|xray=" + expected_xrays[i] + "|release=0|")
+            expect(out).to_contain("step=cli-release|compile_mode=shard|link_mode=one-binary|xray=0|release=1|")
+            expect(out).to_contain("step=dynlib-backends-release|compile_mode=shard|link_mode=dynlib|xray=0|release=1|")
+            expect(out).to_contain("PATH_SUMMARY|script=build-phase3-phase4.shs|platform=linux|cpu=" + cpus[i] + "|target=" + triples[i] + "|actions=17|status=PASS")
+
+            val idx_dbg = _linux_line_index(out, "step=cli-debug-xray|")
+            val idx_dyn_dbg = _linux_line_index(out, "step=dynlib-backends-debug|")
+            val idx_dyn_san = _linux_line_index(out, "step=dynlib-backends-sanity|")
+            val idx_rel = _linux_line_index(out, "step=cli-release|")
+            val idx_dyn_rel = _linux_line_index(out, "step=dynlib-backends-release|")
+            expect(idx_dbg).to_be_greater_than(-1)
+            expect(idx_dyn_dbg).to_be_greater_than(idx_dbg)
+            expect(idx_dyn_san).to_be_greater_than(idx_dyn_dbg)
+            expect(idx_rel).to_be_greater_than(idx_dyn_san)
+            expect(idx_dyn_rel).to_be_greater_than(idx_rel)
             i = i + 1
+
+        step("Verify build-phase3-phase4.sh is a thin forwarding wrapper and --dry-run resolves Linux needed backends")
+        val sh_wrapper = file_read("scripts/bootstrap/build-phase3-phase4.sh")
+        expect(sh_wrapper).to_contain("build-phase3-phase4.shs")
+        val (dr_linux, _dr_err, dr_code) = process_run("/bin/sh", [
+            "scripts/bootstrap/build-phase3-phase4.shs",
+            "--dry-run",
+            "--phase=all",
+            "--simulate-host=linux-x86_64"
+        ])
+        expect(dr_code).to_equal(0)
+        expect(dr_linux).to_contain("P4_LINK_MODE=one-binary")
+        expect(dr_linux).to_contain("P4_NEEDED_BACKENDS=c,wasm,vulkan,cuda,hip,opencl,lean,lua,vhdl")
 
     it "REQ-HOST-DYN-LINUX-003: enforces Linux .so host-ABI admission vs cross-target emission isolation":
         step("Emit provider sidecars and admit matching Linux triples across x86_64, aarch64, and riscv64gc")
@@ -197,3 +233,10 @@ describe "Linux static/dynlib backend composition & spy-debug contracts":
         expect(snap_src).to_contain("dynlib_snapshot_pin_process_v1")
         expect(snap_src).to_contain("/proc/self/fd/<number>")
         expect(snap_src).to_contain("_DYNLIB_SNAPSHOT_CAPACITY_V1")
+
+        step("Verify xray_llvm_image_linux.c provides dl_iterate_phdr image scanning for Tier 1 Linux DSO spy")
+        val img_linux_path = "src/runtime/xray/xray_llvm_image_linux.c"
+        expect(file_exists(img_linux_path)).to_equal(true)
+        val img_linux_src = file_read(img_linux_path)
+        expect(img_linux_src).to_contain("dl_iterate_phdr")
+        expect(img_linux_src).to_contain("simple_xray_image_snapshot_create_v1")

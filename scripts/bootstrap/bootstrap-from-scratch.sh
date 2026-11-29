@@ -741,6 +741,10 @@ progress_interval="${SIMPLE_BOOTSTRAP_PROGRESS_INTERVAL:-30}"
 execution_profile="${SIMPLE_BOOTSTRAP_EXECUTION_PROFILE:-incremental}"
 bootstrap_strategy="${SIMPLE_BOOTSTRAP_STRATEGY:-normal}"
 bootstrap_mode="${SIMPLE_BOOTSTRAP_MODE:-dynload}"
+bootstrap_mode_explicit=0
+if [ -n "${SIMPLE_BOOTSTRAP_MODE:-}" ]; then
+  bootstrap_mode_explicit=1
+fi
 # Post-mono MIR-to-object batching requests for the Stage 3 and Stage 4
 # native-builds (doc/05_design/compiler/perf/per_module_stream_to_object_v1.md):
 # Whole-program HIR/type-check and mono still precede this work. The compiler
@@ -912,6 +916,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --mode=*)
       bootstrap_mode=${1#*=}
+      bootstrap_mode_explicit=1
       if [ -z "${bootstrap_mode}" ]; then
         bootstrap_mode=dynload
       fi
@@ -1134,8 +1139,10 @@ if [ "${path_check}" -eq 1 ]; then
     exit 2
   fi
   set -- --path-check --phase="${pc_shared_phase}" --compile-mode="${compile_mode}" --win-config="${win_config}"
-  if [ "${bootstrap_mode}" = "dynload" ] || [ "${bootstrap_mode}" = "one-binary" ]; then
+  if [ "${bootstrap_mode_explicit}" -eq 1 ] && { [ "${bootstrap_mode}" = "dynload" ] || [ "${bootstrap_mode}" = "one-binary" ]; }; then
     set -- "$@" --p4-link-mode="${bootstrap_mode}"
+  else
+    set -- "$@" --p4-link-mode=one-binary
   fi
   if [ -n "${target}" ]; then
     set -- "$@" --target="${target}"
@@ -1148,7 +1155,7 @@ if [ "${path_check}" -eq 1 ]; then
       "${pc_plat}" "${pc_cpu}" "${pc_wcfg}" "${compile_mode}"
     printf 'PATH_ACTION|script=bootstrap-from-scratch.sh|platform=%s|cpu=%s|win_config=%s|phase=init|step=skip-phase1-phase2|compile_mode=%s|link_mode=dynlib|xray=0|release=0|status=ALIVE\n' \
       "${pc_plat}" "${pc_cpu}" "${pc_wcfg}" "${compile_mode}"
-    pc_sub_out=$(sh "${bootstrap_early_repo_root}/scripts/bootstrap/build-phase3-phase4.sh" "$@") || exit $?
+    pc_sub_out=$(sh "${bootstrap_early_repo_root}/scripts/bootstrap/build-phase3-phase4.shs" "$@") || exit $?
     printf '%s\n' "${pc_sub_out}"
     pc_sub_cnt=$(printf '%s\n' "${pc_sub_out}" | awk '/^PATH_ACTION\|/ { n++ } END { print n + 0 }')
     pc_total=$((pc_sub_cnt + 2))
@@ -1170,7 +1177,7 @@ if [ "${path_check}" -eq 1 ]; then
       "${pc_plat}" "${pc_cpu}" "${pc_target}"
     exit 0
   fi
-  pc_sub_out=$(sh "${bootstrap_early_repo_root}/scripts/bootstrap/build-phase3-phase4.sh" "$@") || exit $?
+  pc_sub_out=$(sh "${bootstrap_early_repo_root}/scripts/bootstrap/build-phase3-phase4.shs" "$@") || exit $?
   printf '%s\n' "${pc_sub_out}"
   pc_sub_cnt=$(printf '%s\n' "${pc_sub_out}" | awk '/^PATH_ACTION\|/ { n++ } END { print n + 0 }')
   pc_total=$((pc_sub_cnt + 2))
@@ -3675,11 +3682,11 @@ bootstrap_run_shared_phase3_phase4() {
     shared_phase="p3"
     final_stage="stage3"
   fi
-  shared_p4_lmode_arg="--p4-link-mode=dynload"
-  if [ "${bootstrap_mode}" = "dynload" ] || [ "${bootstrap_mode}" = "one-binary" ]; then
+  shared_p4_lmode_arg="--p4-link-mode=one-binary"
+  if [ "${bootstrap_mode_explicit}" -eq 1 ] && { [ "${bootstrap_mode}" = "dynload" ] || [ "${bootstrap_mode}" = "one-binary" ]; }; then
     shared_p4_lmode_arg="--p4-link-mode=${bootstrap_mode}"
   fi
-  shared_builder="${SIMPLE_SHARED_PHASE34_BUILDER:-${repo_root}/scripts/bootstrap/build-phase3-phase4.sh}"
+  shared_builder="${SIMPLE_SHARED_PHASE34_BUILDER:-${repo_root}/scripts/bootstrap/build-phase3-phase4.shs}"
   echo "Skipping Phase 1 (Cargo seed) & Phase 2 (seed->Stage2): reusing existing Phase 3+ compiler:"
   echo "  compiler: ${detected_p3_bin}"
   echo "  runtime:  ${detected_runtime_dir}"

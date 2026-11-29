@@ -31,6 +31,7 @@ use std.nogc_sync_mut.ptr.raw.{rt_alloc, rt_ptr_read_u8}
 use std.nogc_sync_mut.trace.observer_native_channel_v1.*
 use std.nogc_sync_mut.trace.xray_llvm_adapter_v1.*
 use std.nogc_sync_mut.trace.xray_win_flag_leaf_v1.{XrayWinFlagLeafV1, xray_win_site_name_v1, xray_win_calibrate_tick_hz_v1}
+use std.nogc_sync_mut.trace.xray_darwin_flag_leaf_v1.{XrayDarwinLibHandleV1, XrayDarwinHostPortV1, XrayDarwinDynlibPortV1, XrayDarwinFlagLeafV1}
 
 pub trait XrayEdgeSourceV1:
     # Move backend-buffered edges into the published channel; count moved.
@@ -77,6 +78,21 @@ impl XrayEdgeSourceV1 for XrayDarwinEdgeSourceV1:
     fn tick_hz() -> i64:
         0
 
+pub class XrayDarwinFlagEdgeSourceV1:
+    leaf: XrayDarwinFlagLeafV1
+
+# @allow(primitive_api) implements XrayEdgeSourceV1 over Darwin Mach-O flag-guard slots
+impl XrayEdgeSourceV1 for XrayDarwinFlagEdgeSourceV1:
+    # @allow(primitive_api) Darwin handler writes the resident channel directly; drain is a no-op
+    me drain() -> i64:
+        0
+    # @allow(primitive_api) 1-based function id -> symbol name
+    fn site_name(id: i64) -> text:
+        self.leaf.function_name(id)
+    # @allow(primitive_api) Darwin handler stamps cntvct_el0 / rdtsc directly
+    fn tick_hz() -> i64:
+        0
+
 pub class XrayBsdEdgeSourceV1:
     names: [text]
 
@@ -104,6 +120,15 @@ impl XrayBackendV1:
 
     static fn darwin(leaf: XrayLlvmLeafV1, names: [text]) -> XrayBackendV1:
         XrayBackendV1(leaf: leaf, edges: XrayDarwinEdgeSourceV1(names: names))
+
+    static fn darwin_flag(leaf: XrayDarwinFlagLeafV1) -> XrayBackendV1:
+        XrayBackendV1(leaf: leaf, edges: XrayDarwinFlagEdgeSourceV1(leaf: leaf))
+
+    static fn darwin_host() -> XrayBackendV1:
+        XrayBackendV1.darwin_flag(XrayDarwinFlagLeafV1.bind(XrayDarwinHostPortV1()))
+
+    static fn darwin_dynlib(handle: XrayDarwinLibHandleV1) -> XrayBackendV1:
+        XrayBackendV1.darwin_flag(XrayDarwinFlagLeafV1.bind(XrayDarwinDynlibPortV1.bind(handle)))
 
     static fn bsd(leaf: XrayLlvmLeafV1, names: [text]) -> XrayBackendV1:
         XrayBackendV1(leaf: leaf, edges: XrayBsdEdgeSourceV1(names: names))
@@ -247,4 +272,4 @@ impl XraySpyV1:
     fn profile() -> TraceProfileV1:
         trace_profile_fold_v1(self.events)
 
-export XrayEdgeSourceV1, XrayLinuxEdgeSourceV1, XrayWinEdgeSourceV1, XrayDarwinEdgeSourceV1, XrayBsdEdgeSourceV1, XrayBackendV1, XraySpyV1
+export XrayEdgeSourceV1, XrayLinuxEdgeSourceV1, XrayWinEdgeSourceV1, XrayDarwinEdgeSourceV1, XrayDarwinFlagEdgeSourceV1, XrayBsdEdgeSourceV1, XrayBackendV1, XraySpyV1

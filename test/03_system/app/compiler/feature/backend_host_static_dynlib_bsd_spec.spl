@@ -24,6 +24,14 @@ fn _cleanup_bsd_scratch():
     if file_exists(root):
         dir_remove_all(root)
 
+fn _bsd_line_index(src: text, needle: text) -> i64:
+    var idx = 0
+    for raw_line in src.split("\n"):
+        if raw_line.contains(needle):
+            return idx
+        idx = idx + 1
+    -1
+
 fn _bsd_targets_sdn(output_path: text) -> text:
     "group backends_c:\n" +
     "    default: false\n" +
@@ -110,7 +118,7 @@ describe "Backend host static + dynlib policy (BSD)":
         expect(code_cpu).to_be_greater_than(0)
         expect(out_cpu + err_cpu).to_contain("STAGE3-E-NATIVE-HOST-MISMATCH")
 
-    it "REQ-HOST-DYN-BSD-002: passes build-phase3-phase4 path-check for freebsd-x86_64 and freebsd-aarch64":
+    it "REQ-HOST-DYN-BSD-002: passes build-phase3-phase4.shs path-check for freebsd-x86_64 and freebsd-aarch64 (Tier 2 plain-debug xray=0)":
         val profiles: [(text, text, text)] = [
             ("freebsd-x86_64", "x86_64", "x86_64-unknown-freebsd"),
             ("freebsd-aarch64", "aarch64", "aarch64-unknown-freebsd")
@@ -119,18 +127,43 @@ describe "Backend host static + dynlib policy (BSD)":
             val sim_host = entry.0
             val cpu = entry.1
             val triple = entry.2
-            step "Run build-phase3-phase4 --path-check for " + sim_host
+            step "Run build-phase3-phase4.shs --path-check for " + sim_host
             val (out, err, code) = process_run("sh", [
-                "scripts/bootstrap/build-phase3-phase4.sh",
+                "scripts/bootstrap/build-phase3-phase4.shs",
                 "--path-check",
                 "--phase=all",
                 "--simulate-host=" + sim_host
             ])
             expect(code).to_equal(0)
+            expect(out).to_contain("step=compile-bootstrap-stage3|compile_mode=shard|link_mode=one-binary|xray=0|")
             expect(out).to_contain("step=verify-dynlib-units-no-extra-backends")
-            expect(out).to_contain("step=cli-debug-xray")
-            expect(out).to_contain("step=cli-release")
-            expect(out).to_contain("PATH_SUMMARY|script=build-phase3-phase4.sh|platform=freebsd|cpu=" + cpu + "|target=" + triple + "|actions=14|status=PASS")
+            expect(out).to_contain("step=cli-debug-xray|compile_mode=shard|link_mode=one-binary|xray=0|release=0|")
+            expect(out).to_contain("step=dynlib-backends-debug|compile_mode=shard|link_mode=dynlib|xray=0|release=0|")
+            expect(out).to_contain("step=dynlib-backends-sanity|compile_mode=shard|link_mode=dynlib|xray=0|release=0|")
+            expect(out).to_contain("step=cli-release|compile_mode=shard|link_mode=one-binary|xray=0|release=1|")
+            expect(out).to_contain("step=dynlib-backends-release|compile_mode=shard|link_mode=dynlib|xray=0|release=1|")
+            expect(out).to_contain("PATH_SUMMARY|script=build-phase3-phase4.shs|platform=freebsd|cpu=" + cpu + "|target=" + triple + "|actions=17|status=PASS")
+
+            val idx_dbg = _bsd_line_index(out, "step=cli-debug-xray|")
+            val idx_dyn_dbg = _bsd_line_index(out, "step=dynlib-backends-debug|")
+            val idx_dyn_san = _bsd_line_index(out, "step=dynlib-backends-sanity|")
+            val idx_rel = _bsd_line_index(out, "step=cli-release|")
+            val idx_dyn_rel = _bsd_line_index(out, "step=dynlib-backends-release|")
+            expect(idx_dbg).to_be_greater_than(-1)
+            expect(idx_dyn_dbg).to_be_greater_than(idx_dbg)
+            expect(idx_dyn_san).to_be_greater_than(idx_dyn_dbg)
+            expect(idx_rel).to_be_greater_than(idx_dyn_san)
+            expect(idx_dyn_rel).to_be_greater_than(idx_rel)
+
+        val (dr_bsd, _dr_err, dr_code) = process_run("sh", [
+            "scripts/bootstrap/build-phase3-phase4.shs",
+            "--dry-run",
+            "--phase=all",
+            "--simulate-host=freebsd-x86_64"
+        ])
+        expect(dr_code).to_equal(0)
+        expect(dr_bsd).to_contain("P4_LINK_MODE=one-binary")
+        expect(dr_bsd).to_contain("P4_NEEDED_BACKENDS=c,wasm,vulkan,opencl,lean,lua,vhdl")
 
     it "REQ-HOST-DYN-BSD-003: admits all 6 BSD triples and enforces BSD kernel and CPU ABI isolation":
         _cleanup_bsd_scratch()
@@ -234,7 +267,7 @@ describe "Backend host static + dynlib policy (BSD)":
         expect(qemu_src).to_contain("--full")
         expect(qemu_src).to_contain("BASIC-CLOUDINIT-ufs")
 
-        step "Verify BSD spy-debug route currently fails closed with UnsupportedTarget while Off succeeds"
+        step "Verify Tier 2 BSD spy-debug route currently fails closed with UnsupportedTarget (plain debug used until Tier 2 spy lands) while Off succeeds"
         expect(_is_unsupported_target("x86_64-unknown-freebsd", TraceInstrumentationV1.Dynamic, TraceBackendV1.Llvm)).to_equal(true)
         expect(_is_unsupported_target("x86_64-unknown-openbsd", TraceInstrumentationV1.Dynamic, TraceBackendV1.Auto)).to_equal(true)
         expect(_is_route_off("x86_64-unknown-freebsd")).to_equal(true)

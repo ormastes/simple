@@ -19,6 +19,14 @@ fn _cleanup_common_tmp(dir: text):
     if file_exists(dir):
         val _ = dir_remove_all(dir)
 
+fn _line_index_containing(src: text, needle: text) -> i64:
+    var idx = 0
+    for raw_line in src.split("\n"):
+        if raw_line.contains(needle):
+            return idx
+        idx = idx + 1
+    -1
+
 fn _has_import_containing(src: text, needle: text) -> bool:
     for raw_line in src.split("\n"):
         val trimmed = raw_line.trim()
@@ -190,7 +198,7 @@ describe "Host-only static/dynlib backend composition & common contracts":
 
         _cleanup_common_tmp(tmp_root)
 
-    it "REQ-HOST-DYN-COMMON-004: enforces common spy-debug Off route, release/shared XRay prohibitions, and Stage-3 OS/CPU mismatch rejection":
+    it "REQ-HOST-DYN-COMMON-004: enforces common spy-debug Off route, release XRay guard, unified .shs P3->P4a->P4b order, CI permission guard, and Stage-3 mismatch rejection":
         step("Verify trace_build_route_v1 Off mode produces Off route with zero target restrictions")
         val off_targets = [
             "x86_64-unknown-linux-gnu",
@@ -206,17 +214,72 @@ describe "Host-only static/dynlib backend composition & common contracts":
             expect(route.backend).to_equal(TraceBackendV1.None)
             expect(route.target).to_equal(tgt)
 
-        step("Verify driver_xray_policy.spl forbids --xray on --release and driver_xray_llvm_link.spl documents shared gap")
+        step("Verify driver_xray_policy.spl forbids --xray on --release")
         val xray_policy_path = "src/compiler/80.driver/driver_xray_policy.spl"
         expect(file_exists(xray_policy_path)).to_equal(true)
         val xray_policy_src = file_read(xray_policy_path)
         expect(xray_policy_src).to_contain("TARGET-PROFILE-E-CONFLICT: release forbids XRay instrumentation")
 
-        val xray_link_path = "src/compiler/80.driver/driver_xray_llvm_link.spl"
-        expect(file_exists(xray_link_path)).to_equal(true)
-        val xray_link_src = file_read(xray_link_path)
-        expect(xray_link_src).to_contain("if shared:")
-        expect(xray_link_src).to_contain("XRAY-E-LLVM-IMAGE: LLVM observer supports the main executable only")
+        step("Verify unified build-phase3-phase4.shs path-check enforces P3 one-binary and P4a before P4b (actions=17 non-Darwin / actions=19 Darwin)")
+        val (d_out, d_err, d_code) = process_run("/bin/sh", [
+            "scripts/bootstrap/build-phase3-phase4.shs",
+            "--path-check",
+            "--phase=all",
+            "--simulate-host=macos-aarch64"
+        ])
+        expect(d_code).to_equal(0)
+        expect(d_out).to_contain("PATH_SUMMARY|script=build-phase3-phase4.shs|platform=darwin|cpu=aarch64|target=aarch64-apple-darwin|actions=19|status=PASS")
+        expect(d_out).to_contain("step=compile-bootstrap-stage3|compile_mode=shard|link_mode=one-binary|xray=1|")
+        expect(d_out).to_contain("step=cli-debug-xray|compile_mode=shard|link_mode=one-binary|xray=1|release=0|")
+        expect(d_out).to_contain("step=dynlib-backends-debug|compile_mode=shard|link_mode=dynlib|xray=1|release=0|")
+        expect(d_out).to_contain("step=cli-release|compile_mode=shard|link_mode=one-binary|xray=0|release=1|")
+        expect(d_out).to_contain("step=dynlib-backends-release|compile_mode=shard|link_mode=dynlib|xray=0|release=1|")
+
+        val (d_dry_out, _d_dry_err, d_dry_code) = process_run("/bin/sh", [
+            "scripts/bootstrap/build-phase3-phase4.shs",
+            "--dry-run",
+            "--phase=all",
+            "--simulate-host=macos-aarch64"
+        ])
+        expect(d_dry_code).to_equal(0)
+        expect(d_dry_out).to_contain("P4_LINK_MODE=one-binary")
+        expect(d_dry_out).to_contain("P4_NEEDED_BACKENDS=c,wasm,vulkan,opencl,metal,lean,lua,vhdl")
+
+        val idx_dbg = _line_index_containing(d_out, "step=cli-debug-xray|")
+        val idx_dyn_dbg = _line_index_containing(d_out, "step=dynlib-backends-debug|")
+        val idx_dyn_san = _line_index_containing(d_out, "step=dynlib-backends-sanity|")
+        val idx_rel = _line_index_containing(d_out, "step=cli-release|")
+        val idx_dyn_rel = _line_index_containing(d_out, "step=dynlib-backends-release|")
+        expect(idx_dbg).to_be_greater_than(-1)
+        expect(idx_dyn_dbg).to_be_greater_than(idx_dbg)
+        expect(idx_dyn_san).to_be_greater_than(idx_dyn_dbg)
+        expect(idx_rel).to_be_greater_than(idx_dyn_san)
+        expect(idx_dyn_rel).to_be_greater_than(idx_rel)
+
+        val (l_out, l_err, l_code) = process_run("/bin/sh", [
+            "scripts/bootstrap/build-phase3-phase4.shs",
+            "--path-check",
+            "--phase=all",
+            "--simulate-host=linux-x86_64"
+        ])
+        expect(l_code).to_equal(0)
+        expect(l_out).to_contain("PATH_SUMMARY|script=build-phase3-phase4.shs|platform=linux|cpu=x86_64|target=x86_64-unknown-linux-gnu|actions=17|status=PASS")
+        expect(l_out).to_contain("step=compile-bootstrap-stage3|compile_mode=shard|link_mode=one-binary|xray=1|")
+
+        step("Verify protected bootstrap manifest and CI user-permission guard")
+        val manifest_src = file_read("config/check/bootstrap_protected_scripts.sdn")
+        expect(manifest_src).to_contain("scripts/bootstrap/build-phase3-phase4.shs")
+        expect(manifest_src).to_contain("scripts/bootstrap/build-phase3-phase4.sh")
+        expect(manifest_src).to_contain("scripts/bootstrap/build-phase3-phase4.bat")
+        expect(manifest_src).to_contain("scripts/bootstrap/stage3-native-host-link-policy.shs")
+
+        val perm_guard_path = "scripts/check/check-protected-bootstrap-user-permission.shs"
+        expect(file_exists(perm_guard_path)).to_equal(true)
+        val perm_guard_src = file_read(perm_guard_path)
+        expect(perm_guard_src).to_contain("allow-protected-bootstrap-change")
+        expect(perm_guard_src).to_contain("ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT")
+        expect(file_read(".github/workflows/required-gates.yml")).to_contain("check-protected-bootstrap-user-permission.shs")
+        expect(file_read(".github/workflows/bootstrap-scripts-contract.yml")).to_contain("check-protected-bootstrap-user-permission.shs")
 
         step("Verify stage3-native-host-link-policy.shs rejects mismatched OS and CPU targets")
         val (os_out, os_err, os_code) = process_run("/bin/sh", [
