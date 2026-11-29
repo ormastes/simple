@@ -8,13 +8,14 @@
 
 use std.nogc_sync_mut.sosix.host.{sosix_getpid, file_remove, dir_exists, dir_create_all,
     dir_list, dir_remove, dir_remove_all}
+use std.nogc_async_mut.sosix.host_facade.{sosix_host_os}
 use std.nogc_sync_mut.sosix.entropy.sosix_random_hex
 use std.nogc_sync_mut.fs.host_path.host_path_is_absolute
 use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
 use std.common.build_manager.contracts.builder_identifier_valid_v1
 use std.common.crypto.sha256.sha256_text
 use std.common.sdn.value.SdnValue
-use std.common.sdn.encode.sdn_encode_canonical
+use std.common.sdn.encode.{sdn_encode_canonical, sdn_encoded_text_size_v1}
 use app.orchestrator.validation.OrchestratorValidationReplyV1
 use app.orchestrator.local_controller.orchestrator_local_input_command_v1
 use app.orchestrator.reply_cleanup_v2.orchestrator_reply_cleanup_v2
@@ -22,14 +23,20 @@ use app.orchestrator.server_command_v1.server_selection_v1
 use app.orchestrator.caret_session_protocol_v1.{OrchestratorCaretServerInfoV1,
     orchestrator_caret_error_reply_v1, orchestrator_caret_parse_dict_v1,
     orchestrator_caret_str_v1, orchestrator_caret_arr_v1,
+    orchestrator_caret_join_path_v1,
     orchestrator_caret_write_frame_v1, orchestrator_caret_read_frame_v1,
     orchestrator_caret_server_info_save_v1}
 use app.llm_caret.cs_dashboard.{CsDashboard, cs_dashboard_new, cs_refresh,
     cs_handle_command, cs_apply_action, cs_quote_word_if_needed, cs_reap_containers}
-use app.llm_caret.cs_container_lifecycle_v1.{cs_container_records_load_v1,
+use app.llm_caret.cs_container_lifecycle_v1.{CsContainerSessionRecordV1,
+    cs_container_records_load_v1,
     cs_container_reconcile_v1, cs_container_crashed_records_v1, cs_container_close_record_v1,
     cs_container_cleanup_old_v1}
 use app.llm_caret.pane_backend.{pane_list, pane_cleanup_session}
+
+const ORCH_CARET_CRASHED_MAX_ITEMS_V1: i64 = 64
+const ORCH_CARET_CLEANUP_MAX_ITEMS_V1: i64 = 128
+const ORCH_CARET_REPLY_BYTE_BUDGET_V1: i64 = 48000
 
 fn _orch_caret_provider_v1(spec_arg: text) -> text:
     val head = spec_arg.split(":")[0].split("/")[0].trim().lower()
@@ -37,7 +44,46 @@ fn _orch_caret_provider_v1(spec_arg: text) -> text:
         return head
     "gemini"
 
-fn _orch_caret_pod_sdn_v1(ns: text, name: text, provider_name: text, task_ref: text) -> text:
+fn _orch_caret_container_arg_v1(launch_args: [text]) -> text:
+    var i = 0
+    while i < launch_args.len():
+        val word = launch_args[i]
+        if word == "--container" and i + 1 < launch_args.len():
+            return launch_args[i + 1].trim()
+        if word.starts_with("--container="):
+            return word.substring(12, word.byte_len()).trim()
+        i = i + 1
+    ""
+
+pub fn orchestrator_caret_os_name_v1(host_os: text) -> text:
+    val lowered = host_os.trim().lower()
+    if lowered == "macos" or lowered == "darwin":
+        return "macos"
+    if lowered == "windows":
+        return "windows"
+    if lowered == "freebsd":
+        return "freebsd"
+    if lowered == "simpleos":
+        return "simpleos"
+    "linux"
+
+pub fn orchestrator_caret_runtime_class_v1(host_os: text, launch_args: [text]) -> text:
+    val os_name = orchestrator_caret_os_name_v1(host_os)
+    val container_arg = _orch_caret_container_arg_v1(launch_args)
+    if container_arg == "host-process" or container_arg == "host-worktree" or container_arg == "native-process":
+        return "native-process"
+    if os_name == "macos":
+        return "macos-seatbelt"
+    if os_name == "windows":
+        return "windows-docker-process"
+    if os_name == "linux":
+        return "podman-rootless"
+    "native-process"
+
+pub fn orchestrator_caret_pod_sdn_for_os_v1(ns: text, name: text, provider_name: text,
+        task_ref: text, host_os: text, launch_args: [text]) -> text:
+    val os_name = orchestrator_caret_os_name_v1(host_os)
+    val runtime_class = orchestrator_caret_runtime_class_v1(os_name, launch_args)
     ("apiVersion: orchestration.simple/v1alpha1\n" +
      "kind: AgentSession\n" +
      "metadata:\n" +
@@ -46,7 +92,7 @@ fn _orch_caret_pod_sdn_v1(ns: text, name: text, provider_name: text, task_ref: t
      "spec:\n" +
      "    resourceProfileRef: agent-cpu\n" +
      "    hostPoolRef: same-host-pool\n" +
-     "    runtimeClassRef: macos-seatbelt\n" +
+     "    runtimeClassRef: " + runtime_class + "\n" +
      "    agent:\n" +
      "        provider: " + provider_name + "\n" +
      "        taskRef: " + task_ref + "\n" +
@@ -61,16 +107,85 @@ fn _orch_caret_pod_sdn_v1(ns: text, name: text, provider_name: text, task_ref: t
      "        disconnectPolicy: retain\n" +
      "    template:\n" +
      "        os:\n" +
-     "            name: linux\n" +
+     "            name: " + os_name + "\n" +
      "        containers:\n" +
      "            - name: agent\n" +
      "              image: \"local/simple-agent:1.0.0\"\n")
+
+fn _orch_caret_pod_sdn_v1(ns: text, name: text, provider_name: text, task_ref: text,
+        launch_args: [text]) -> text:
+    orchestrator_caret_pod_sdn_for_os_v1(ns, name, provider_name, task_ref, sosix_host_os(), launch_args)
 
 fn _orch_caret_live_pane_ids_v1(session: text) -> [text]:
     var ids: [text] = []
     for p in pane_list(session):
         ids.push(p.pane_id)
     ids
+
+fn _orch_caret_clamp_text_v1(s: text, max_bytes: i64) -> text:
+    if sdn_encoded_text_size_v1(s) <= max_bytes:
+        return s
+    if max_bytes <= 8:
+        return "..."
+    # Reserve 5 bytes for surrounding SDN quotes and the "..." suffix, and cap raw bytes at half of the remainder so escaping cannot exceed max_bytes.
+    val raw_cap = (max_bytes - 5) / 2
+    val slice_end = if s.byte_len() > raw_cap: raw_cap else: s.byte_len()
+    var cut = slice_end
+    # Avoid splitting multi-byte UTF-8 continuation bytes (0x80..0xBF).
+    while cut > 0:
+        val b = s.byte_at(cut) as i64
+        if b < 128 or b >= 192:
+            break
+        cut = cut - 1
+    s.substring(0, cut) + "..."
+
+pub fn orchestrator_caret_encode_crashed_reply_v1(crashed: [CsContainerSessionRecordV1]) -> text:
+    var items: [SdnValue] = []
+    var names: [SdnValue] = []
+    var approx_bytes = 256
+    for rec in crashed:
+        if items.len() >= ORCH_CARET_CRASHED_MAX_ITEMS_V1:
+            break
+        val wt = _orch_caret_clamp_text_v1(rec.worktree_path, 4096)
+        val sp = _orch_caret_clamp_text_v1(rec.spec, 4096)
+        val agent_id = _orch_caret_clamp_text_v1(rec.agent_id, 512)
+        val cname = _orch_caret_clamp_text_v1(rec.name, 512)
+        val item_bytes = (sdn_encoded_text_size_v1(agent_id) + sdn_encoded_text_size_v1(cname) * 2 +
+            sdn_encoded_text_size_v1(wt) + sdn_encoded_text_size_v1(sp) + 128)
+        if approx_bytes + item_bytes > ORCH_CARET_REPLY_BYTE_BUDGET_V1:
+            break
+        approx_bytes = approx_bytes + item_bytes
+        names.push(SdnValue.String(cname))
+        items.push(SdnValue.Dict({
+            "agentId": SdnValue.String(agent_id),
+            "containerName": SdnValue.String(cname),
+            "exitCode": SdnValue.Int(rec.exit_code),
+            "worktreePath": SdnValue.String(wt),
+            "spec": SdnValue.String(sp)
+        }))
+    _orch_caret_encode_reply_v1({
+        "ok": SdnValue.Bool(true),
+        "status": SdnValue.String("crashed-list"),
+        "crashedCount": SdnValue.Int(crashed.len()),
+        "returnedCount": SdnValue.Int(items.len()),
+        "truncated": SdnValue.Bool(items.len() < crashed.len()),
+        "crashedNames": SdnValue.Array(names),
+        "containers": SdnValue.Array(items)
+    })
+
+fn _orch_caret_bounded_text_array_v1(values: [text], max_items: i64) -> ([SdnValue], bool):
+    var out: [SdnValue] = []
+    var approx_bytes = 0
+    for raw_v in values:
+        if out.len() >= max_items:
+            return (out, true)
+        val v = _orch_caret_clamp_text_v1(raw_v, 4096)
+        val entry_bytes = sdn_encoded_text_size_v1(v) + 8
+        if approx_bytes + entry_bytes > 12000:
+            return (out, true)
+        approx_bytes = approx_bytes + entry_bytes
+        out.push(SdnValue.String(v))
+    (out, false)
 
 fn _orch_caret_encode_reply_v1(fields: Dict<text, SdnValue>) -> text:
     var out = fields
@@ -124,7 +239,7 @@ fn _orch_caret_handle_request_v1(info: OrchestratorCaretServerInfoV1, dash: CsDa
         val req_uid = "req-agent-" + next_seq.to_text()
         val pod_name = "agent-" + next_seq.to_text()
         val provider_name = _orch_caret_provider_v1(args[0])
-        val pod_sdn = _orch_caret_pod_sdn_v1("caret", pod_name, provider_name, "task-" + next_seq.to_text())
+        val pod_sdn = _orch_caret_pod_sdn_v1("caret", pod_name, provider_name, "task-" + next_seq.to_text(), args)
         val submitted = orchestrator_reply_cleanup_v2(orchestrator_local_input_command_v1(
             ["submit", info.state_root, info.controller_id, req_uid, "framed-source", "caret", pod_name],
             Some(pod_sdn)))
@@ -132,7 +247,7 @@ fn _orch_caret_handle_request_v1(info: OrchestratorCaretServerInfoV1, dash: CsDa
             return (d, next_seq, false, _orch_caret_encode_reply_v1({
                 "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
                 "code": SdnValue.String("controller-submit-failed"),
-                "controllerReply": SdnValue.String(submitted.output)}))
+                "controllerReply": SdnValue.String(_orch_caret_clamp_text_v1(submitted.output, 32768))}))
         var cmd_line = "/launch"
         for tok in args:
             cmd_line = cmd_line + " " + cs_quote_word_if_needed(tok)
@@ -159,11 +274,11 @@ fn _orch_caret_handle_request_v1(info: OrchestratorCaretServerInfoV1, dash: CsDa
             "status": SdnValue.String(if ok: "launched" else: "launch-failed"),
             "requestUid": SdnValue.String(req_uid),
             "sourceDigest": SdnValue.String(sha256_text(pod_sdn)),
-            "agentId": SdnValue.String(agent_id),
-            "containerName": SdnValue.String(container_name),
-            "worktreePath": SdnValue.String(worktree_path),
-            "attemptDir": SdnValue.String(attempt_dir),
-            "outcome": SdnValue.String(outcome)
+            "agentId": SdnValue.String(_orch_caret_clamp_text_v1(agent_id, 512)),
+            "containerName": SdnValue.String(_orch_caret_clamp_text_v1(container_name, 512)),
+            "worktreePath": SdnValue.String(_orch_caret_clamp_text_v1(worktree_path, 4096)),
+            "attemptDir": SdnValue.String(_orch_caret_clamp_text_v1(attempt_dir, 4096)),
+            "outcome": SdnValue.String(_orch_caret_clamp_text_v1(outcome, 4096))
         }))
 
     if action == "inspect":
@@ -206,8 +321,8 @@ fn _orch_caret_handle_request_v1(info: OrchestratorCaretServerInfoV1, dash: CsDa
             "paneId": SdnValue.String(pane_id),
             "containerState": SdnValue.String(container_state),
             "exitCode": SdnValue.Int(exit_code),
-            "worktreePath": SdnValue.String(worktree_path),
-            "screen": SdnValue.String(screen_text)
+            "worktreePath": SdnValue.String(_orch_caret_clamp_text_v1(worktree_path, 4096)),
+            "screen": SdnValue.String(_orch_caret_clamp_text_v1(screen_text, 32768))
         }))
 
     if action == "send":
@@ -226,24 +341,7 @@ fn _orch_caret_handle_request_v1(info: OrchestratorCaretServerInfoV1, dash: CsDa
 
     if action == "crashed":
         val crashed = cs_container_crashed_records_v1(d.session, live_ids)
-        var items: [SdnValue] = []
-        var names: [SdnValue] = []
-        for rec in crashed:
-            names.push(SdnValue.String(rec.name))
-            items.push(SdnValue.Dict({
-                "agentId": SdnValue.String(rec.agent_id),
-                "containerName": SdnValue.String(rec.name),
-                "exitCode": SdnValue.Int(rec.exit_code),
-                "worktreePath": SdnValue.String(rec.worktree_path),
-                "spec": SdnValue.String(rec.spec)
-            }))
-        return (d, uid_seq, false, _orch_caret_encode_reply_v1({
-            "ok": SdnValue.Bool(true),
-            "status": SdnValue.String("crashed-list"),
-            "crashedCount": SdnValue.Int(crashed.len()),
-            "crashedNames": SdnValue.Array(names),
-            "containers": SdnValue.Array(items)
-        }))
+        return (d, uid_seq, false, orchestrator_caret_encode_crashed_reply_v1(crashed))
 
     if action == "relaunch":
         var cmd_line = "/relaunch " + cs_quote_word_if_needed(target)
@@ -260,9 +358,9 @@ fn _orch_caret_handle_request_v1(info: OrchestratorCaretServerInfoV1, dash: CsDa
         return (d, uid_seq, false, _orch_caret_encode_reply_v1({
             "ok": SdnValue.Bool(ok),
             "status": SdnValue.String(if ok: "relaunched" else: "relaunch-failed"),
-            "target": SdnValue.String(target),
-            "worktreePath": SdnValue.String(wt_path),
-            "outcome": SdnValue.String(outcome)
+            "target": SdnValue.String(_orch_caret_clamp_text_v1(target, 512)),
+            "worktreePath": SdnValue.String(_orch_caret_clamp_text_v1(wt_path, 4096)),
+            "outcome": SdnValue.String(_orch_caret_clamp_text_v1(outcome, 4096))
         }))
 
     if action == "cleanup-old":
@@ -276,17 +374,14 @@ fn _orch_caret_handle_request_v1(info: OrchestratorCaretServerInfoV1, dash: CsDa
         var status = if apply_changes: "cleanup-complete" else: "cleanup-preview"
         if not ok:
             status = "cleanup-failed"
-        var eligible: [SdnValue] = []
-        var removed: [SdnValue] = []
-        var failures: [SdnValue] = []
-        for id in result.eligible:
-            eligible.push(SdnValue.String(id))
-        for id in result.removed:
-            removed.push(SdnValue.String(id))
-        for reason in result.failures:
-            failures.push(SdnValue.String(reason))
+        val (eligible, elig_trunc) = _orch_caret_bounded_text_array_v1(result.eligible, ORCH_CARET_CLEANUP_MAX_ITEMS_V1)
+        val (removed, rem_trunc) = _orch_caret_bounded_text_array_v1(result.removed, ORCH_CARET_CLEANUP_MAX_ITEMS_V1)
+        val (failures, fail_trunc) = _orch_caret_bounded_text_array_v1(result.failures, ORCH_CARET_CLEANUP_MAX_ITEMS_V1)
         return (cs_refresh(d), uid_seq, false, _orch_caret_encode_reply_v1({
             "ok": SdnValue.Bool(ok), "status": SdnValue.String(status),
+            "eligibleCount": SdnValue.Int(result.eligible.len()),
+            "removedCount": SdnValue.Int(result.removed.len()),
+            "truncated": SdnValue.Bool(elig_trunc or rem_trunc or fail_trunc),
             "eligible": SdnValue.Array(eligible), "removed": SdnValue.Array(removed),
             "failures": SdnValue.Array(failures)}))
 
@@ -338,11 +433,11 @@ fn _orch_caret_handle_request_v1(info: OrchestratorCaretServerInfoV1, dash: CsDa
         return (d, uid_seq, false, _orch_caret_encode_reply_v1({
             "ok": SdnValue.Bool(preserved or closed),
             "status": SdnValue.String(status),
-            "target": SdnValue.String(target),
+            "target": SdnValue.String(_orch_caret_clamp_text_v1(target, 512)),
             "preservedForRelaunch": SdnValue.Bool(preserved),
             "worktreeDeleted": SdnValue.Bool(wt_deleted),
             "tempFilesDeleted": SdnValue.Bool(temp_deleted),
-            "outcome": SdnValue.String(outcome)
+            "outcome": SdnValue.String(_orch_caret_clamp_text_v1(outcome, 4096))
         }))
 
     if action == "shutdown":
@@ -384,6 +479,7 @@ pub fn orchestrator_caret_serve_command_v1(args: [text]) -> OrchestratorValidati
         return orchestrator_caret_error_reply_v1("caret-serve-argument-invalid:" + args[i], 2)
     if not host_path_is_absolute(runtime_dir) or not builder_identifier_valid_v1(controller_id):
         return orchestrator_caret_error_reply_v1("usage: caret-serve --runtime-dir <abs-dir> [--config <file|->] [--controller-id <id>] [--session <name>]", 2)
+    runtime_dir = orchestrator_caret_join_path_v1(runtime_dir, "")
     val selected = match server_selection_v1(["server-resolve", config_arg, "orchestrator", "-", "-", "host"]):
         case Ok(sel): sel
         case Err(reason): return orchestrator_caret_error_reply_v1(reason, 1)
@@ -428,14 +524,17 @@ pub fn orchestrator_caret_serve_command_v1(args: [text]) -> OrchestratorValidati
                         dash = next_d
                         uid_seq = next_seq
                         stopping = stop_now
-                        val _w = orchestrator_caret_write_frame_v1(stream, reply_text)
+                        if orchestrator_caret_write_frame_v1(stream, reply_text).is_err():
+                            val _fallback = orchestrator_caret_write_frame_v1(stream, _orch_caret_encode_reply_v1({
+                                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                                "code": SdnValue.String("orchestrator-caret-reply-too-large")}))
                     case Err(reason):
                         val _w = orchestrator_caret_write_frame_v1(stream, _orch_caret_encode_reply_v1({
                             "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
                             "code": SdnValue.String(reason)}))
                 val _cs = stream.close()
     val _cl = listener.close()
-    val _rm_srv = file_remove(runtime_dir + "/server.sdn")
+    val _rm_srv = file_remove(orchestrator_caret_join_path_v1(runtime_dir, "server.sdn"))
     if state_root != "" and dir_exists(state_root):
         val _rm_state = dir_remove_all(state_root)
     if dir_exists(runtime_dir) and dir_list(runtime_dir).len() == 0:
@@ -445,3 +544,5 @@ pub fn orchestrator_caret_serve_command_v1(args: [text]) -> OrchestratorValidati
         "controllerId": SdnValue.String(controller_id)}))
 
 export orchestrator_caret_serve_command_v1
+export orchestrator_caret_os_name_v1, orchestrator_caret_runtime_class_v1
+export orchestrator_caret_pod_sdn_for_os_v1, orchestrator_caret_encode_crashed_reply_v1

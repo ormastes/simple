@@ -20,21 +20,24 @@ use std.nogc_sync_mut.tui.style.{Style, styled, make_style, COLOR_NONE,
 use std.nogc_async_mut.sosix.host_facade.{sosix_proc_usage, sosix_is_running, sosix_which,
     sosix_platform, sosix_host_os}
 use std.io_runtime.{env_get, file_exists, cwd}
-use app.io.mod.{file_remove, dir_remove_all}
+use app.io.mod.{file_remove, dir_remove_all, host_arch}
+use std.nogc_sync_mut.fs.host_path.{host_path_is_absolute, host_path_native_for}
 use std.nogc_sync_mut.container_session.macos_seatbelt_session_v1.{macos_seatbelt_image_selected_v1,
-    macos_seatbelt_host_capable_v1, macos_seatbelt_canonical_path_v1}
+    macos_seatbelt_host_capable_v1}
 use app.llm_caret.cs_container.{CsContainerRequest, cs_container_request, cs_container_argv,
     cs_container_name, cs_container_owner, cs_container_reap, cs_container_real_path,
     cs_container_present, cs_container_reap_session, cs_container_instance,
     cs_container_mark_launched, cs_container_launched}
 use app.llm_caret.cs_container_lifecycle_v1.{CsContainerSessionRecordV1,
+    cs_host_canonical_path_v1,
     cs_worktree_extract_flag_v1, cs_strip_workspace_for_cli_harness_v1,
     cs_worktree_create_v1, cs_worktree_remove_owned_v1,
-    cs_container_record_save_v1, cs_container_write_runner_v1, cs_container_prepare_macos_seatbelt_v1,
+    cs_container_record_save_v1, cs_container_write_runner_for_os_v1, cs_container_write_runner_v1, cs_container_prepare_macos_seatbelt_v1,
     cs_container_records_load_v1, cs_container_reconcile_v1, cs_container_session_store_root_v1,
     cs_container_close_record_v1, cs_container_crashed_records_v1, cs_container_cleanup_old_v1,
     cs_container_prepare_relaunch_v1}
-use app.llm_caret.cs_orchestrator_v1.{cs_orchestrator_dispatch_v1}
+use app.llm_caret.cs_orchestrator_v1.{cs_orchestrator_dispatch_v1,
+    cs_orchestrator_binary_candidates_for_v1, cs_orchestrator_match_file_for_v1}
 use app.llm_caret.workbench.session_contract.{SessionId, new_session_id}
 use app.llm_caret.workbench.roster_order.{roster_order}
 use app.llm_caret.harness_spec.{parse_harness_spec, harness_spec_display}
@@ -847,14 +850,17 @@ fn cs_launch_argv_with_extras(spec_text: text, extras: [text]) -> [text]:
 fn cs_resolve_exe(name: text) -> text:
     if name == "simple":
         val override = env_get("SIMPLE_BINARY") ?? ""
-        if override != "" and file_exists(override):
-            return override
+        if override != "":
+            val matched_override = cs_orchestrator_match_file_for_v1(override, sosix_host_os())
+            if matched_override != "":
+                return matched_override
         val found = _which(name)
         if found != "":
             return found
-        for local in ["bin/simple", "bin/simple.cmd"]:
-            if file_exists(local):
-                return local
+        val candidates = cs_orchestrator_binary_candidates_for_v1(sosix_host_os(), host_arch(), [cs_repo_root(), cwd(), "."])
+        for candidate in candidates:
+            if file_exists(candidate):
+                return candidate
         return ""
     _which(name)
 
@@ -943,6 +949,13 @@ fn _cs_launch_macos_seatbelt(d: CsDashboard, agent_id: text, spec_shown: text,
     (_attach(d, agent_id, pane), "launched " + agent_id + " in pane " + pane.pane_id +
         " inside container " + rec.name + " (macos-seatbelt)" + wt_note)
 
+fn _cs_spawn_worktree_runner_v1(session: text, agent_id: text, run_path: text, stderr_path: text) -> Pane:
+    if sosix_platform() == "windows":
+        val win_run = host_path_native_for(run_path, "windows")
+        return pane_spawn_at(session, agent_id, "cmd.exe", ["/d", "/c", "call", win_run],
+            _cs_pane_cols, _cs_pane_rows, stderr_path)
+    pane_spawn_at(session, agent_id, "/bin/sh", [run_path], _cs_pane_cols, _cs_pane_rows, stderr_path)
+
 fn _cs_launch_owned_worktree(d: CsDashboard, agent_id: text, spec_shown: text,
         exe: text, args: [text], repo_root: text, worktree_path: text) -> (CsDashboard, text):
     val name = cs_container_name(d.session, agent_id)
@@ -959,8 +972,7 @@ fn _cs_launch_owned_worktree(d: CsDashboard, agent_id: text, spec_shown: text,
         val _rm = cs_worktree_remove_owned_v1(repo_root, worktree_path)
         val _attempt = dir_remove_all(rec.attempt_dir)
         return (d, "cannot launch " + agent_id + ": could not prepare worktree session record")
-    val pane = pane_spawn_at(d.session, agent_id, "/bin/sh", [runner.unwrap()],
-        _cs_pane_cols, _cs_pane_rows, stderr_path)
+    val pane = _cs_spawn_worktree_runner_v1(d.session, agent_id, runner.unwrap(), stderr_path)
     if pane.pane_id == "":
         val _closed = cs_container_close_record_v1(d.session, agent_id, [], true)
         return (d, "pane backend could not spawn a pane for " + agent_id)
@@ -983,8 +995,8 @@ fn _cs_launch_in_container(d: CsDashboard, agent_id: text, spec_shown: text, exe
         args: [text], worktree_path: text, worktree_owned: bool,
         container: CsContainerRequest) -> (CsDashboard, text):
     val base_repo = cs_repo_root()
-    val real_exe = macos_seatbelt_canonical_path_v1(exe)
-    val repo_root = macos_seatbelt_canonical_path_v1(base_repo)
+    val real_exe = cs_host_canonical_path_v1(exe)
+    val repo_root = cs_host_canonical_path_v1(base_repo)
     if real_exe == "" or repo_root == "":
         if worktree_owned and worktree_path != "":
             val _rm = cs_worktree_remove_owned_v1(base_repo, worktree_path)
@@ -1131,8 +1143,7 @@ fn cs_apply_action(d: CsDashboard, action: text) -> (CsDashboard, text):
             case Err(reason): return (d, "cannot relaunch " + target_key + ": " + reason)
         var rec = prepared.0
         val run_path = prepared.1
-        val pane = pane_spawn_at(d.session, rec.agent_id, "/bin/sh", [run_path],
-            _cs_pane_cols, _cs_pane_rows, rec.stderr_path)
+        val pane = _cs_spawn_worktree_runner_v1(d.session, rec.agent_id, run_path, rec.stderr_path)
         if pane.pane_id == "":
             return (d, "pane backend could not spawn relaunch pane for " + rec.agent_id)
         rec.pane_id = pane.pane_id
@@ -1276,7 +1287,7 @@ fn cs_apply_action(d: CsDashboard, action: text) -> (CsDashboard, text):
         var worktree_path = ""
         var worktree_owned = false
         if wants_worktree:
-            val repo_root = macos_seatbelt_canonical_path_v1(cs_repo_root())
+            val repo_root = cs_host_canonical_path_v1(cs_repo_root())
             match cs_worktree_create_v1(repo_root, d.session, agent_id):
                 case Ok(wt):
                     worktree_path = wt
@@ -1290,7 +1301,7 @@ fn cs_apply_action(d: CsDashboard, action: text) -> (CsDashboard, text):
                 case Err(reason):
                     return (d, "cannot launch " + agent_id + ": " + reason)
         elif container.workspace != "":
-            worktree_path = macos_seatbelt_canonical_path_v1(container.workspace)
+            worktree_path = cs_host_canonical_path_v1(container.workspace)
         var spec_shown = spec_text
         for tok in raw_extras:
             spec_shown = spec_shown + " " + cs_quote_word_if_needed(tok)
@@ -1298,20 +1309,36 @@ fn cs_apply_action(d: CsDashboard, action: text) -> (CsDashboard, text):
             return _cs_launch_in_container(d, agent_id, spec_shown, exe, args,
                 worktree_path, worktree_owned, container)
         if worktree_owned:
-            val launch_exe = if exe.starts_with("/"): exe else: macos_seatbelt_canonical_path_v1(exe)
+            val launch_exe = if host_path_is_absolute(exe): exe else: cs_host_canonical_path_v1(exe)
             return _cs_launch_owned_worktree(d, agent_id, spec_shown, launch_exe, args,
-                macos_seatbelt_canonical_path_v1(cs_repo_root()), worktree_path)
+                cs_host_canonical_path_v1(cs_repo_root()), worktree_path)
         if worktree_path != "":
-            val cd_cmd = "cd " + cs_quote_word_if_needed(worktree_path) + " && exec " + exe
+            if sosix_platform() == "windows":
+                val win_wt_dir = cs_container_session_store_root_v1(d.session) + "/launchers/" + agent_id
+                val win_rec = CsContainerSessionRecordV1(
+                    name: cs_container_name(d.session, agent_id), owner: cs_container_owner(d.session),
+                    session: d.session, agent_id: agent_id, spec: spec_shown, backend: "host-worktree",
+                    image: "", executable: exe, argv: args, repo_root: cs_repo_root(),
+                    worktree_path: worktree_path, worktree_owned: false, attempt_dir: win_wt_dir,
+                    stderr_path: cs_stderr_path(d.session, agent_id), pane_id: "", pid: -1,
+                    instance: cs_container_instance(), network: "", mounts: [], env: [],
+                    state: "running", exit_code: -1)
+                val runner = cs_container_write_runner_for_os_v1(win_rec, [exe] + args, "windows")
+                if runner.is_err():
+                    val _rm_l = dir_remove_all(win_wt_dir)
+                    return (d, "cannot launch " + agent_id + ": " + runner.unwrap_err())
+                val pane_wt = _cs_spawn_worktree_runner_v1(d.session, agent_id, runner.unwrap(), win_rec.stderr_path)
+                if pane_wt.pane_id == "":
+                    val _rm_l = dir_remove_all(win_wt_dir)
+                    return (d, "pane backend could not spawn a pane for " + agent_id)
+                return (_attach(d, agent_id, pane_wt), "launched " + agent_id + " in pane " +
+                    pane_wt.pane_id + " worktree " + worktree_path)
             var sh_line = "cd '" + worktree_path.replace("'", "'\\''") + "' && exec '" + exe.replace("'", "'\\''") + "'"
             for a in args:
                 sh_line = sh_line + " '" + a.replace("'", "'\\''") + "'"
-            val _unused = cd_cmd
             val pane_wt = pane_spawn_at(d.session, agent_id, "/bin/sh", ["-c", sh_line],
                 _cs_pane_cols, _cs_pane_rows, cs_stderr_path(d.session, agent_id))
             if pane_wt.pane_id == "":
-                if worktree_owned:
-                    val _rm = cs_worktree_remove_owned_v1(macos_seatbelt_canonical_path_v1(cs_repo_root()), worktree_path)
                 return (d, "pane backend could not spawn a pane for " + agent_id)
             return (_attach(d, agent_id, pane_wt), "launched " + agent_id + " in pane " +
                 pane_wt.pane_id + " worktree " + worktree_path)
