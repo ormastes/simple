@@ -249,7 +249,15 @@ it "rejects an unknown algorithm":
 - A caught panic leaks no harness state: later expectations in the same
   example, `after_each`, later examples and nested groups run normally, and a
   failure recorded before the panic still fails the example. Side effects the
-  block made before panicking are kept.
+  block made before panicking are kept for class instances; a `me` mutation
+  of a value-type (struct) receiver made before the panic is lost, because
+  the panic skips the write-back of the receiver copy.
+- A panic raised while evaluating a call argument (`map.insert(make_key())`)
+  is caught too: panics are matched by their error code (seed `E3017`,
+  `codes::PANIC`) or the `panic_message` field (self-hosted), never by
+  message text, so an error that only says `panic:` is not caught.
+- Not covered: actor, fiber or async-task state after a caught panic. A panic
+  inside an actor or scheduled task is not routed through the boundary.
 - Lanes: the catch is `spec_catch_panic`, intercepted by the seed interpreter
   (`interpreter_call/bdd.rs`) and the self-hosted HIR interpreter
   (`interpreter_calls.spl`). A natively compiled spec has no catch boundary:

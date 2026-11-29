@@ -2746,16 +2746,12 @@ fn call_spec_panic_block(
 }
 
 /// Message of a `panic(...)` / `panic!(...)` error, or None for any other error.
-/// Both seed panic paths (`interpreter_extern::process::panic` and
-/// `error_factory::panic_with_message`) produce a semantic error whose message
-/// starts with `panic: `.
+/// Both seed panic paths build `CompileError::panic_raised`, so this matches on
+/// the `codes::PANIC` code and reads the preserved original message; a wrapper
+/// that prefixed the text (`name_callee` on an argument-binding panic) cannot
+/// hide it.
 fn spec_panic_message(err: &CompileError) -> Option<String> {
-    match err {
-        CompileError::Semantic(_) | CompileError::SemanticWithContext(_) => {
-            err.message().strip_prefix("panic: ").map(|m| m.to_string())
-        }
-        _ => None,
-    }
+    err.panic_payload().map(|m| m.to_string())
 }
 
 /// Ok(Some(msg)) when the block panicked, Ok(None) when it completed, and the

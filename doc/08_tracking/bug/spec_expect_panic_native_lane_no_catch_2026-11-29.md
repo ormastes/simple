@@ -1,7 +1,7 @@
 # expect_panic has no catch boundary on the natively compiled lane
 
 - Date: 2026-11-29
-- Status: open (by design for now; fail closed)
+- Status: open (by design for now; fail closed). Also records the no-MC/DC coverage gap below.
 - Area: std.spec / native runtime
 
 ## Summary
@@ -35,3 +35,22 @@ Route `spl_panic` through the existing exception frames
 dedicated panic-catch frame is active, with a Rust-runtime twin of the same
 symbol (`rt_*` dual-lane rule, `scripts/check/check-rt-dual-implementation-ratchet.shs`).
 Owner decision needed: this makes panics recoverable in native code.
+
+## Coverage evidence limitation (no MC/DC on the seed)
+
+The Rust seed never emits MC/DC probes (`MC/DC: mode=on evidence=absent
+DEGRADED ... the selected SIMPLE_BINARY is the Rust bootstrap seed`), and the
+specs that exercise `expect_panic` can only run on an interpreter lane. So
+the 95% decision/condition target for the new `spec.spl` code
+(`spec_catch_panic`, `expect_panic`, `expect_panic_with`) is not measured:
+
+- the panicked branches are exercised in-process by
+  `test/01_unit/lib/std/spec/expect_panic_spec.spl`;
+- the no-panic and wrong-fragment branches run only in the child process
+  `test/fixture/spec/expect_panic_negative_fixture.spl`, whose coverage is
+  not merged into the parent;
+- the Simple fallback body of `spec_catch_panic` never runs on an
+  interpreter (both lanes intercept the name).
+
+Real numbers need a self-hosted binary that emits MC/DC probes and runs the
+interpreter-lane boundary, or a native catch boundary (above).

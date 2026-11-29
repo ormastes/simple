@@ -60,3 +60,32 @@ fn side_effects_before_the_panic_are_kept() {
     let main = "class Box:\n    n: i64\n\nfn main() -> i64:\n    val b = Box(n: 0)\n    val m = spec_catch_panic(fn():\n        b.n = 5\n        panic(\"stop\")\n    )\n    if (m ?? \"\") == \"stop\": b.n + 2 else: 1\n";
     assert_eq!(run_program(main), Ok(7));
 }
+
+#[test]
+fn panic_while_binding_an_argument_is_caught() {
+    // `name_callee` prefixes argument-binding errors with
+    // "in call to `take` ...: panic: ..."; the boundary matches on the PANIC
+    // code, so the original message still comes back.
+    let main = "fn make_key() -> i64:\n    panic(\"bad key\")\n    0\n\nfn take(k: i64) -> i64:\n    k\n\nfn main() -> i64:\n    val m = spec_catch_panic(fn(): take(make_key()))\n    if (m ?? \"\") == \"bad key\": 7 else: 1\n";
+    assert_eq!(run_program(main), Ok(7));
+}
+
+#[test]
+fn panic_in_a_method_argument_is_caught() {
+    let main = "class Store:\n    n: i64\n\n    me insert(k: i64):\n        self.n = self.n + k\n\nfn make_key() -> i64:\n    panic(\"no key\")\n    0\n\nfn main() -> i64:\n    val s = Store(n: 0)\n    val m = spec_catch_panic(fn(): s.insert(make_key()))\n    if (m ?? \"\") == \"no key\" and s.n == 0: 7 else: 1\n";
+    assert_eq!(run_program(main), Ok(7));
+}
+
+#[test]
+fn assertion_failure_is_not_a_panic() {
+    let main = "fn check(n: i64) -> i64:\n    assert n > 0, \"n must be positive\"\n    n\n\nfn main() -> i64:\n    val m = spec_catch_panic(fn(): check(0))\n    7\n";
+    let result = run_program(main);
+    assert!(result.is_err(), "an assert failure must propagate, got {result:?}");
+}
+
+#[test]
+fn error_text_that_starts_with_panic_is_not_a_panic() {
+    let main = "fn check(n: i64) -> i64:\n    assert n > 0, \"panic: fake\"\n    n\n\nfn main() -> i64:\n    val m = spec_catch_panic(fn(): check(0))\n    7\n";
+    let result = run_program(main);
+    assert!(result.is_err(), "only a real panic is caught, got {result:?}");
+}
