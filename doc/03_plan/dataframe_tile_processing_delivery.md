@@ -124,6 +124,8 @@ The [owned-region store receipt](evidence/processing_tile_owned_region_store_cpu
 
 The [prepared Tile store receipt](evidence/processing_prepared_tile_store_cpu_2026-11-30.sdn) exercises the CPU SOSIX operation for a ready FP32 fragment. It rejects invalid extents, records eight logical bytes for two stored elements, and returns an owned destination while preserving both inputs. A subsequent empty region reuses the slot and accounts for zero bytes.
 
+The [prepared Tile store ownership receipt](evidence/processing_prepared_tile_store_ownership_cpu_2026-11-30.sdn) tests the empty region after mutating the caller's original backing. The returned destination remains independent, and the operation still accounts for zero logical bytes.
+
 The [counted K receipt](evidence/processing_counted_tile_k_cpu_2026-11-30.sdn) records a complete native run of the corresponding ordinary CPU loop. It creates one checked K domain, iterates ordinals from zero to the domain step count, and derives each signed offset from that checked domain. Use this form for cooperative lowering so a valid near-maximum endpoint never causes an extra stepped increment. Preserve checked-call error propagation and reject unsupported control or effects before constructing the device plan.
 
 The [Unknown recovery test plan](sys_test/processing_unknown_lifecycle.md) records the passing injected native owner case and defines the hosted SOSIX acceptance scenario. Physical quiescence and preserved Unknown observation are separate checks. Public Vulkan switching requires exact profile and device admission as well as the hosted lifecycle proof.
