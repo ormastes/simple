@@ -166,3 +166,7 @@ deliberately NOT implemented in the filing lane; four properties pinned at parse
   `deferred_subst`, GTPL header check) all lived in the deleted `40.mono` and
   are moot. The surviving `serialize_*_placeholder` writers have zero callers;
   whether to delete them is left to the SMF owner.
+
+## Status 2026-11-30
+
+Kept at `fix-implemented-verification-pending`, not `closed`: `check-bug-close-evidence.shs` requires a reproducer AND a distinct prevention spec. The writer pin `test/01_unit/compiler/linker/smf_enum_def_payload_writer_spec.spl` is the only live spec; the original `smf_enum_def_round_trip_spec.spl` was deleted with the reader (`200a05f5bc8`). Close once a second spec (e.g. a reader round-trip when an SMF enum reader returns) exists.
