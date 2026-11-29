@@ -52,6 +52,14 @@ A typed filter evaluates its receiver once. A prepared stage can borrow a proven
 
 A cooperative Tile region preserves the same execution binding while the verified logical domain lowers to one prepared operation or an admitted stage graph. Device-local pending values stay within the kernel resource model. For a cross-domain edge, first establish producer completion and visibility. The canonical copy route can then form the next typed operand. A future compatible device export/import may replace the copy only with the same values, ordering and retirement guarantees.
 
+### Typed collection sources
+
+Bracket queries preserve the source's declared row type and traversal contract in CollectionPlan. Arrays provide ordered traversal over an owned sequence. A finite record collection can supply the same logical traversal through a resolved collection capability. That capability supplies row typing and traversal. An optimizer that changes effects, materialization, memory access, or placement still needs the corresponding legality facts.
+
+The standard `List<T>` has mutable array storage. Its reference traversal evaluates the receiver once, visits elements in order, and returns the same typed filter or projection result as an array traversal. A fast path that reads `items` directly needs the exact field and layout as well as positive ownership of the selected library source. The current driver passes source files and module surfaces to HIR without a trusted standard-library provider identity. A project can mirror the library path, so that path alone cannot establish ownership. Carry the provider fact from source admission through normal, streamed, and cached module surfaces before using a privileged layout shortcut.
+
+An iterator carries state, a step function, and possibly an unbounded traversal. Its query path preserves step order and side effects. Materializing an unbounded input requires an explicit bound or an operation with defined termination. Borrowed views carry their own extent and lifetime obligations through traversal. These sources can share query semantics before any of them qualify for direct-array recipes or optional device transfer.
+
 ### Additional interfaces for efficiency
 
 | Owner | Candidate extension | Required base behavior with the extension disabled |
