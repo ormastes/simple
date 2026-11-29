@@ -23,7 +23,7 @@ use std.common.processing.processing_ir.{
     ProcessingIr, processing_ir_cpu_execute, processing_ir_validate
 }
 use std.common.processing.tile_ir.{
-    ProcessingTileGemmIr, ProcessingTileGemmResult, processing_tile_gemm_validate,
+    ProcessingTileF16View, ProcessingTileGemmIr, ProcessingTileGemmResult, processing_tile_gemm_validate,
     processing_tile_gemm_cpu_execute
 }
 
@@ -31,6 +31,25 @@ pub enum ProcessingCpuOperation:
     Legacy(ProcessingIr)
     FilterU32(ProcessingDbFilterU32Ir)
     TileGemm(ProcessingTileGemmIr)
+
+fn _snapshot_tile_view(view: ProcessingTileF16View) -> ProcessingTileF16View:
+    ProcessingTileF16View(values: view.values, rows: view.rows, cols: view.cols,
+        offset: view.offset, row_stride: view.row_stride)
+
+pub fn processing_operation_metadata_snapshot(operation: ProcessingCpuOperation) -> ProcessingCpuOperation:
+    """Detach the prepared descriptor and retain its original payload buffers for submission."""
+    match operation:
+        case ProcessingCpuOperation.Legacy(ir):
+            ProcessingCpuOperation.Legacy(ProcessingIr(op: ir.op, element_count: ir.element_count,
+                value: ir.value, width: ir.width, height: ir.height, stride: ir.stride,
+                x: ir.x, y: ir.y, rect_width: ir.rect_width, rect_height: ir.rect_height))
+        case ProcessingCpuOperation.FilterU32(ir):
+            ProcessingCpuOperation.FilterU32(ProcessingDbFilterU32Ir(values: ir.values,
+                minimum: ir.minimum, maximum: ir.maximum))
+        case ProcessingCpuOperation.TileGemm(ir):
+            ProcessingCpuOperation.TileGemm(ProcessingTileGemmIr(left: _snapshot_tile_view(ir.left),
+                right: _snapshot_tile_view(ir.right), tile_rows: ir.tile_rows,
+                tile_cols: ir.tile_cols, inner_step: ir.inner_step, relu: ir.relu))
 
 pub enum ProcessingCpuOutput:
     Legacy([u32])
@@ -57,7 +76,7 @@ pub fn processing_prepare_cpu(
         ProcessingCpuOperation.TileGemm(ir): processing_tile_gemm_validate(ir).reason
     if reason != "ok":
         return Err(reason)
-    Ok(PreparedProcessingCpuPlan(binding: processing_binding_snapshot(binding), operation: operation))
+    Ok(PreparedProcessingCpuPlan(binding: processing_binding_snapshot(binding), operation: processing_operation_metadata_snapshot(operation)))
 
 # @allow(primitive_api) slot_index is the index passed to the canonical SOSIX operation owner.
 pub fn processing_submit_cpu(
