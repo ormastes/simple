@@ -8,7 +8,7 @@
 # simple_web_textarea_overlay_review_hard_stop_2026-07-27, blocker 1).
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_text_control.{html_image_fit_size, input_uses_accent_color, input_is_checked, input_paints_text, input_text_for_paint, InputTextPaintPlan, input_value_vector_x, input_text_glyph_advance}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout.{LayoutResult, style_text_advance, style_space_advance, style_line_h, style_text_line_advance_width_with, text_line_aligned_x, text_line_needs_paint_width, text_rtl_run_starts_box, text_line_box_dx, text_line_box_w, style_run_byte_advances, compute_style_wrap_ranges, compute_wrap_ranges, ellipsize_text_for_width}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{font_milli_round_px, spaced_advances_milli, spaced_glyph_xs_milli, backdrop_blur_milli, HNode, font_milli_of, web_argb, attr_value, parse_color, parse_color_any, parse_int, decl_get, svg_number_milli, svg_view_box_milli, simple_web_backdrop_admission, _wsc_on, _wsc_now_us, _wlay_add, attr_present, web_font_style_trace_enabled}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{font_milli_round_px, spaced_advances_milli, spaced_extra_milli, spaced_glyph_xs_milli, backdrop_blur_milli, HNode, font_milli_of, web_argb, attr_value, parse_color, parse_color_any, parse_int, decl_get, svg_number_milli, svg_view_box_milli, simple_web_backdrop_admission, _wsc_on, _wsc_now_us, _wlay_add, attr_present, web_font_style_trace_enabled}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style, SIMPLE_WEB_STICKY_TOP_AUTO, _html_text_language, split_top_level_commas, text_indent_exact_milli, text_indent_round_px}
 use std.gc_async_mut.gpu.browser_engine.simple_web_css_box_effects.{parse_box_shadow_layers}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_primitives.{radial_gradient_box_paintable, radial_gradient_box_geometry, BackgroundGradientLayer, background_gradient_layers_paintable, background_gradient_layers, background_gradient_box_rects, linear_gradient_line_q10_at_angle, background_gradient_clip_shape, border_dash_runs, border_dash_aa_runs, border_color_at_coverage, border_dot_row_spans, border_rounded_dash_spans, _rounded_dash_style, _rounded_solid_sides, ClipRect, clip_intersect, clamp_corner_radius}
@@ -1119,8 +1119,9 @@ fn _html_draw_ir_box_sized_to_text(nodes: [HNode], styles: [Style], i: i32, box_
 # web_render_rtl_run_pen_phase_residual). A left-aligned line starts at its
 # box edge and is 0. The delta includes the indent's own sub-px rest, so the
 # caller drops `_html_draw_ir_text_indent_device_dx` when it is non-zero.
-# 0 when the line carries letter/word spacing, the face cannot measure it
-# exactly, the box was sized to the text (`_html_draw_ir_box_sized_to_text`),
+# Letter- and word-spacing are part of the aligned width
+# (text_align_spacing_pen_chrome159_spec). 0 when the face cannot measure the
+# line exactly, the box was sized to the text (`_html_draw_ir_box_sized_to_text`),
 # or the box is not wider than the line's whole-px width: a run whose box is
 # its own width (an inline span, a run sharing its line) or an overflowing
 # line is placed by layout, and is not moved here run by run.
@@ -1130,8 +1131,6 @@ fn _html_draw_ir_aligned_pen_milli(
     indent_px: i32, indent_exact: i64, line_i: i32, line_count: i32
 ) -> i64:
     if endv <= start or st.resolved_font_identity == "" or indent_exact < 0:
-        return 0
-    if st.letter_spacing_milli != 0 or st.word_spacing_milli != 0 or st.letter_spacing_px != 0 or st.word_spacing_px != 0:
         return 0
     var align = st.text_align
     if line_i == line_count - 1 and st.text_align_last != "auto":
@@ -1152,9 +1151,15 @@ fn _html_draw_ir_aligned_pen_milli(
     val m = resolve_font_metrics_with_language_milli(family, txt.slice(start, endv), font_milli_of(st.font_size, st.font_size_milli), "")
     if not m.valid or m.identity != st.resolved_font_identity or m.width_milli <= 0:
         return 0
-    if _html_draw_ir_box_sized_to_text(nodes, styles, i, box_w, layout_unit_ceil_milli(m.width_milli)):
+    # Letter- and word-spacing are part of the width Chrome aligns, the
+    # trailing letter-spacing included: `ABC` 8 px with `letter-spacing:1.3px`
+    # right-aligned in 96 px starts at 75.640625 = 96 - ceil64(16.453125 + 3.9).
+    val exact_milli = m.width_milli + spaced_extra_milli(text_codepoints(txt.slice(start, endv)), st.letter_spacing_milli, st.word_spacing_milli)
+    if exact_milli <= 0:
         return 0
-    val w64 = (m.width_milli * 64 + 961) / 1000
+    if _html_draw_ir_box_sized_to_text(nodes, styles, i, box_w, layout_unit_ceil_milli(exact_milli)):
+        return 0
+    val w64 = (exact_milli * 64 + 961) / 1000
     val ind64 = if line_i == 0: (indent_exact * 64 + 500) / 1000 else: 0
     val ind_px = if line_i == 0: indent_px else: 0
     val box64 = ((box_w + ind_px) as i64) * 64 - ind64
