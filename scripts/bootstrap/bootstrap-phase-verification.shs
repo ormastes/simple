@@ -1955,26 +1955,36 @@ run_failed_binary_module_inventory() (
   # Resume only an exact admitted source/runtime/tool/producer/target lineage.
   # Source admission snapshots cover transitive imports and compiler sources.
   case "$phase:${target_c_platform:-}" in
-    stage2:*-linux-*|stage3:*-linux-*) ;;
-    *) printf 'task=module_compile_progress|result=BLOCKED|status=resumable-target-unsupported|log=-\n' >>"$summary"; return 1 ;;
+    stage2:*-linux-*|stage3:*-linux-*)
+      MODULE_PROGRESS_HELPER="$source_root/scripts/bootstrap/bootstrap-module-progress.py"
+      [ -f "$MODULE_PROGRESS_HELPER" ] && command -v python3 >/dev/null 2>&1 || return 1
+      MODULE_COMPILE_VALIDATE_FULL=1 validate_module_compile_prerequisites || return 1
+      MODULE_PROGRESS_CONTEXT=$(printf '%s\n' module-progress-v1 "$phase" \
+        "$(hash_file "$module_manifest")" "$target_c_source_sha" "$snapshot_sha" \
+        "$runtime_cache_identity" "$tool_input_identity" "$target_c_platform" \
+        "$(hash_file "$MODULE_PROGRESS_HELPER")" | hash_stream) || return 1
+      MODULE_PROGRESS_STATE="$cache_root/module-progress/$MODULE_PROGRESS_CONTEXT"
+      MODULE_PROGRESS_TARGET="$target_c_platform"
+      mkdir -p "$MODULE_PROGRESS_STATE" || return 1
+      # POSIX flock on inherited FD9: the kernel releases it after the campaign and
+      # all workers exit. No PID guessing or stale lock deletion. env-i only resets
+      # environment, not this inherited descriptor; competing writers refuse.
+      [ ! -L "$MODULE_PROGRESS_STATE/writer.lock" ] || return 1
+      exec 9>"$MODULE_PROGRESS_STATE/writer.lock" || return 1
+      python3 "$MODULE_PROGRESS_HELPER" lock 9 || return 1
+      export MODULE_PROGRESS_HELPER MODULE_PROGRESS_STATE MODULE_PROGRESS_CONTEXT MODULE_PROGRESS_TARGET
+      ;;
+    stage4:*)
+      # The admitted Stage 4 snapshot supports bounded diagnostics without
+      # publishing Stage 2/3 Linux resumable seals.
+      unset MODULE_PROGRESS_HELPER MODULE_PROGRESS_STATE MODULE_PROGRESS_CONTEXT MODULE_PROGRESS_TARGET
+      printf 'module_compile_resume=non-resumable\n' >>"$summary"
+      ;;
+    *)
+      printf 'task=module_compile_progress|result=BLOCKED|status=resumable-target-unsupported|log=-\n' >>"$summary"
+      return 1
+      ;;
   esac
-  MODULE_PROGRESS_HELPER="$source_root/scripts/bootstrap/bootstrap-module-progress.py"
-  [ -f "$MODULE_PROGRESS_HELPER" ] && command -v python3 >/dev/null 2>&1 || return 1
-  MODULE_COMPILE_VALIDATE_FULL=1 validate_module_compile_prerequisites || return 1
-  MODULE_PROGRESS_CONTEXT=$(printf '%s\n' module-progress-v1 "$phase" \
-    "$(hash_file "$module_manifest")" "$target_c_source_sha" "$snapshot_sha" \
-    "$runtime_cache_identity" "$tool_input_identity" "$target_c_platform" \
-    "$(hash_file "$MODULE_PROGRESS_HELPER")" | hash_stream) || return 1
-  MODULE_PROGRESS_STATE="$cache_root/module-progress/$MODULE_PROGRESS_CONTEXT"
-  MODULE_PROGRESS_TARGET="$target_c_platform"
-  mkdir -p "$MODULE_PROGRESS_STATE" || return 1
-  # POSIX flock on inherited FD9: the kernel releases it after the campaign and
-  # all workers exit. No PID guessing or stale lock deletion. env-i only resets
-  # environment, not this inherited descriptor; competing writers refuse.
-  [ ! -L "$MODULE_PROGRESS_STATE/writer.lock" ] || return 1
-  exec 9>"$MODULE_PROGRESS_STATE/writer.lock" || return 1
-  python3 "$MODULE_PROGRESS_HELPER" lock 9 || return 1
-  export MODULE_PROGRESS_HELPER MODULE_PROGRESS_STATE MODULE_PROGRESS_CONTEXT MODULE_PROGRESS_TARGET
   module_selected="$work_root/module-compile-selected.txt"
   module_selection_status=0
   bootstrap_verification_select_modules "$module_manifest" "$module_selected" \
@@ -2017,9 +2027,12 @@ run_failed_binary_module_inventory() (
   unset MODULE_COMPILE_PREREQUISITE_BLOCKED
   # Re-read every seal after the full boundary; pending scope and retained
   # failures remain nonzero even if this particular batch compiled cleanly.
-  module_final_selected="$module_selected.remaining"
-  python3 "$MODULE_PROGRESS_HELPER" select "$module_manifest" "$module_final_selected" "$MODULE_PROGRESS_STATE" "$MODULE_PROGRESS_CONTEXT" "$MODULE_PROGRESS_TARGET" 0 "$summary" || return 1
-  [ ! -s "$module_final_selected" ] && [ "$matrix_failed" = 0 ]
+  if [ -n "${MODULE_PROGRESS_STATE:-}" ]; then
+    module_final_selected="$module_selected.remaining"
+    python3 "$MODULE_PROGRESS_HELPER" select "$module_manifest" "$module_final_selected" "$MODULE_PROGRESS_STATE" "$MODULE_PROGRESS_CONTEXT" "$MODULE_PROGRESS_TARGET" 0 "$summary" || return 1
+    [ ! -s "$module_final_selected" ] || return 1
+  fi
+  [ "$matrix_failed" = 0 ]
 )
 
 matrix_should_skip() {

@@ -15,7 +15,7 @@ def require(condition, message):
         raise AssertionError(message)
 
 
-def read_messages(stream, messages):
+def read_messages(stream, messages, require_framing):
     try:
         while True:
             line = stream.readline(1024 * 1024 + 1)
@@ -33,6 +33,7 @@ def read_messages(stream, messages):
                 body = stream.read(size)
                 require(len(body) == size, "truncated protocol frame")
             else:
+                require(not require_framing, "LSP response must be framed with Content-Length")
                 body = line
             messages.put(json.loads(body))
     except Exception as error:
@@ -64,7 +65,8 @@ def protocol(binary, kind, timeout, profile="baseline"):
     with tempfile.TemporaryFile() as diagnostics:
         process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=diagnostics)
-        threading.Thread(target=read_messages, args=(process.stdout, messages), daemon=True).start()
+        threading.Thread(target=read_messages, args=(process.stdout, messages, kind == "lsp"),
+                         daemon=True).start()
 
         def send(method, params=None, request_id=None):
             message = {"jsonrpc": "2.0", "method": method}
