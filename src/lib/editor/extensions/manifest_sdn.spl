@@ -116,6 +116,10 @@ fn _merge_item_issues(issues: SdnDecodeIssues, sub: SdnDecodeIssues, base: text,
     for it in sub.items:
         issues.add(base + "." + idx.to_text() + "." + it.path, it.message)
 
+fn _merge_section_issues(issues: SdnDecodeIssues, sub: SdnDecodeIssues, base: text):
+    for it in sub.items:
+        issues.add(base + "." + it.path, it.message)
+
 fn _extension_manifest_decode_v1(root: SdnValue, spans: Dict<text, SdnSpan>, parser_issues: [SdnIssue]) -> ExtensionManifestLoad:
     val issues = SdnDecodeIssues.new()
     var m = extension_manifest_empty()
@@ -190,6 +194,14 @@ fn _extension_manifest_decode_v1(root: SdnValue, spans: Dict<text, SdnSpan>, par
         m.contributes_views = _decode_views(root, m.contributes_view_containers, issues)
         m.contributes_panels = _decode_panels(root, issues)
         m.contributes_status_items = _decode_status_items(root, issues)
+        m.contributes_a2ui_screens = _decode_a2ui_screens(root, m.contributes_views, issues)
+        m.authority_policy = _decode_authority_policy(root, issues)
+    else:
+        match root.get_path("authority_policy"):
+            case Some(_):
+                issues.add("authority_policy", "section 'authority_policy' requires schema '" + extension_manifest_schema_id_v2() + "' (manifest declares '" + schema + "')")
+            case None:
+                pass_do_nothing
 
     val located = _locate_with_parents(issues, spans)
     var merged: [SdnDecodeIssue] = []
@@ -334,7 +346,7 @@ fn _text_in(items: [text], s: text) -> bool:
 # an error unless the manifest declares the v2 schema.
 fn _check_contribution_sections(root: SdnValue, schema: text, issues: SdnDecodeIssues):
     val v1_sections = ["commands", "languages", "custom_editors", "keybindings", "themes", "debug_adapters"]
-    val v2_sections = ["view_containers", "views", "panels", "status_items"]
+    val v2_sections = ["view_containers", "views", "panels", "status_items", "a2ui_screens"]
     match sdn_get_dict(root, "contributes", issues):
         case Some(d):
             for key in d.keys():
@@ -447,6 +459,82 @@ fn _decode_status_items(root: SdnValue, issues: SdnDecodeIssues) -> [ExtensionSt
         case None:
             pass_do_nothing
     out
+
+fn _decode_a2ui_screens(root: SdnValue, views: [ExtensionView], issues: SdnDecodeIssues) -> [ExtensionA2uiScreen]:
+    var out: [ExtensionA2uiScreen] = []
+    var seen: [text] = []
+    match sdn_get_array(root, "contributes.a2ui_screens", issues):
+        case Some(items):
+            var idx = 0
+            for item in items:
+                val sub = SdnDecodeIssues.new()
+                val view_id = _req_text(item, "view_id", sub)
+                val screen_path = _req_text(item, "screen_path", sub)
+                val handler_abi = _opt_text(item, "handler_abi", sub)
+                val default_variant = _opt_text(item, "default_variant", sub)
+                if view_id == "":
+                    var has_vid_issue = false
+                    for it in sub.items:
+                        if it.path == "view_id":
+                            has_vid_issue = true
+                    if not has_vid_issue:
+                        sub.add("view_id", "missing required field")
+                if screen_path == "":
+                    var has_sp_issue = false
+                    for it in sub.items:
+                        if it.path == "screen_path":
+                            has_sp_issue = true
+                    if not has_sp_issue:
+                        sub.add("screen_path", "missing required field")
+                _merge_item_issues(issues, sub, "contributes.a2ui_screens", idx)
+                if view_id != "" and screen_path != "":
+                    var declared = false
+                    for v in views:
+                        if v.id == view_id:
+                            declared = true
+                    if _text_in(seen, view_id):
+                        issues.add("contributes.a2ui_screens." + idx.to_text() + ".view_id", "duplicate a2ui screen view_id '" + view_id + "'")
+                    elif not declared:
+                        issues.add("contributes.a2ui_screens." + idx.to_text() + ".view_id", "a2ui screen '" + view_id + "' names undeclared view '" + view_id + "'")
+                    else:
+                        seen.push(view_id)
+                        out.push(ExtensionA2uiScreen(
+                            view_id: view_id,
+                            screen_path: screen_path,
+                            handler_abi: handler_abi,
+                            default_variant: default_variant
+                        ))
+                idx = idx + 1
+        case None:
+            pass_do_nothing
+    out
+
+fn _decode_authority_policy(root: SdnValue, issues: SdnDecodeIssues) -> ExtensionAuthorityPolicyRef:
+    match sdn_get_dict(root, "authority_policy", issues):
+        case Some(_):
+            match root.get_path("authority_policy"):
+                case Some(ap):
+                    val sub = SdnDecodeIssues.new()
+                    val policy_id = _req_text(ap, "policy_id", sub)
+                    val policy_path = _opt_text(ap, "policy_path", sub)
+                    val default_deny = _opt_bool(ap, "default_deny", sub)
+                    if policy_id == "":
+                        var has_pid_issue = false
+                        for it in sub.items:
+                            if it.path == "policy_id":
+                                has_pid_issue = true
+                        if not has_pid_issue:
+                            sub.add("policy_id", "missing required field")
+                    _merge_section_issues(issues, sub, "authority_policy")
+                    ExtensionAuthorityPolicyRef(
+                        policy_id: policy_id,
+                        policy_path: policy_path,
+                        default_deny: default_deny
+                    )
+                case None:
+                    extension_authority_policy_none()
+        case None:
+            extension_authority_policy_none()
 
 # Locate issues via the span map; issues whose exact path has no span fall
 # back to the nearest parent path that does (so "extension.version missing"
