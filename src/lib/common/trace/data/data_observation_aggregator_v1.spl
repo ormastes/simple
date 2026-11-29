@@ -322,3 +322,60 @@ impl DataObservationAggregatorV1:
             transitions: self.transitions, unsupported_sites: unsupported, queue_high_water: 0, backend_errors: 0)
         Ok(DataDrainV1(records: records, stats: stats,
             complete: self.lost == 0 and self.transitions == 0 and not self.saturated))
+
+fn _data_observation_dedup_key_v1(o: DataObservationV1) -> text:
+    "{data_observation_kind_code_v1(o.kind)}|{o.generation}|{o.module_instance}|{o.site_id}|{o.schema_index}|{o.attr_ordinal}|{data_collection_op_code_v1(o.op)}|{o.representation_epoch}"
+
+fn data_observation_dedup_compact_v1(records: [DataObservationV1]) -> Result<[DataObservationV1], text>:
+    var out: [DataObservationV1] = []
+    var slots: Dict<text, i64> = {}
+    var i = 0
+    while i < records.len():
+        val rec = records[i]
+        if not data_observation_valid_v1(rec):
+            return Err("invalid data observation in shard")
+        val key = _data_observation_dedup_key_v1(rec)
+        if slots.contains_key(key):
+            val idx = slots[key]
+            out[idx] = data_observation_merge_v1(out[idx], rec)?
+        else:
+            slots[key] = out.len()
+            out.push(rec)
+        i = i + 1
+    Ok(out)
+
+fn data_merge_worker_drains_v1(drains: [DataDrainV1]) -> Result<DataDrainV1, text>:
+    if drains.len() == 0:
+        return Err("at least one worker drain is required")
+    val generation = drains[0].stats.generation
+    var combined: [DataObservationV1] = []
+    var recorded: u64 = 0u64
+    var lost: u64 = 0u64
+    var transitions: u64 = 0u64
+    var unsupported: u64 = 0u64
+    var backend_errors: u64 = 0u64
+    var all_complete = true
+    var i = 0
+    while i < drains.len():
+        val d = drains[i]
+        if d.stats.generation != generation:
+            return Err("cannot merge worker drains from different generations")
+        for r in d.records:
+            combined.push(r)
+        recorded = recorded + d.stats.recorded
+        lost = lost + d.stats.lost
+        transitions = transitions + d.stats.transitions
+        unsupported = unsupported + d.stats.unsupported_sites
+        backend_errors = backend_errors + d.stats.backend_errors
+        all_complete = all_complete and d.complete
+        i = i + 1
+    val compacted = data_observation_dedup_compact_v1(combined)?
+    val stats = TraceStatsV1(generation: generation, recorded: recorded, lost: lost,
+        transitions: transitions, unsupported_sites: unsupported, queue_high_water: 0,
+        backend_errors: backend_errors)
+    Ok(DataDrainV1(records: compacted, stats: stats,
+        complete: all_complete and lost == 0u64 and transitions == 0u64))
+
+export DATA_AGGREGATOR_MAX_SITES_V1, DataSiteV1, DataSiteManifestV1, DataDrainV1
+export data_metric_merge_v1, data_observation_merge_v1, DataObservationAggregatorV1
+export data_observation_dedup_compact_v1, data_merge_worker_drains_v1
