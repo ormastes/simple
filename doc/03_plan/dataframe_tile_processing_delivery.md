@@ -136,6 +136,8 @@ Use one SOSIX ticket per accepted operation. Check stale tickets, another scope'
 
 The [typed ready window receipt](evidence/processing_ready_u32_window_sum_cpu_hybrid_2026-11-30.sdn) verifies exact trailing sums, ordered selectors, ticket retirement and byte accounting on the native CPU and CUDA Hybrid Host routes. Strict CUDA refused before acceptance. The independent [software Vulkan receipt](evidence/vulkan_window_u32_sum_software_ring_2026-11-30.sdn) matches the candidate shader against a host oracle in seven cases through 16,457 rows. The software run uses the existing raw ring. Configured SOSIX and physical Vulkan window execution remain open.
 
+The [physical Vulkan window receipt](evidence/processing_strict_vulkan_u32_window_gb10_2026-11-30.sdn) records the strict GB10 ready-scope run. Every row matched the CPU oracle for sum, presence, and observation count, including U64 carry and borrow cases. The fixture checked the device and driver identities, exact tickets, 16 logical bytes and 12 readback bytes per row, and the empty-input completion.
+
 ## Qualification records and nonfunctional measures
 
 The [reference scan receipt](evidence/processing_reference_scan_fusion_2026-11-29.sdn) covers the native ARM64 CPU candidate that collects matching ordinals in the predicate traversal. The case checks sparse maximum-value matches across two batches, full-range agreement with mask compaction, and empty and invalid input. The released kernel and performance claims require separate evidence.
