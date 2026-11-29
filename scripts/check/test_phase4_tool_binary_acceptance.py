@@ -194,5 +194,243 @@ else:
             self.assertIn("expected a native executable", result)
 
 
+class ProtocolMetricsTests(unittest.TestCase):
+    def test_matching_reply_and_ready_boundaries_use_same_session(self):
+        observations = {}
+        clock = iter((10.0, 10.1, 10.3, 10.4))
+        with patch.object(acceptance, "root_peak_working_set", return_value=(1234, None)):
+            metrics = acceptance.ProtocolMetrics(observations, lambda: next(clock))
+            metrics.attach(object())
+            metrics.sent(None, "notification")
+            metrics.sent(7, "initialize")
+            metrics.received(99, "response")
+            metrics.received(7, "response")
+            metrics.ready()
+            metrics.finish()
+        self.assertAlmostEqual(observations["spawn_to_initialize_ready_ms"], 400)
+        self.assertAlmostEqual(observations["request_latencies"][0]["client_round_trip_ms"], 200)
+        self.assertEqual(len(observations["request_latencies"]), 1)
+        self.assertEqual(observations["peak_rss_bytes"], 1234)
+
+    def test_memory_unavailable_is_null_with_reason_not_a_pass(self):
+        observations = {}
+        with patch.object(acceptance, "root_peak_working_set", return_value=(None, "query unavailable")):
+            metrics = acceptance.ProtocolMetrics(observations)
+            metrics.attach(object())
+            metrics.sent(2, "tools/list")
+            metrics.finish()
+        self.assertIsNone(observations["peak_rss_bytes"])
+        self.assertEqual(observations["memory_observation_error"], "query unavailable")
+        self.assertEqual(observations["request_latencies"][0]["outcome"], "incomplete")
+        self.assertIn("peak_rss_bytes: null", acceptance.performance_sdn(observations))
+        self.assertIn("no warm-start, tree RSS or NFR performance PASS", observations["qualification"])
+
+    def test_peak_root_memory_retains_largest_observation(self):
+        observations = {}
+        with patch.object(acceptance, "root_peak_working_set", side_effect=((400, None), (200, None))):
+            metrics = acceptance.ProtocolMetrics(observations)
+            metrics.attach(object())
+            metrics.finish()
+        self.assertEqual(observations["peak_rss_bytes"], 400)
+
+    def test_protocol_metrics_do_not_add_wire_requests_or_checks(self):
+        real_popen = subprocess.Popen
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = pathlib.Path(directory) / "server.py"
+            fixture.write_text(SERVER, encoding="utf-8")
+            observations = {}
+            def launch(args, **kwargs):
+                return real_popen([sys.executable, str(fixture), "valid"], **kwargs)
+            with patch.object(acceptance.subprocess, "Popen", side_effect=launch), \
+                    patch.object(acceptance, "root_peak_working_set", return_value=(None, "fixture host")):
+                checks = acceptance.protocol(fixture, "mcp", 3, performance_observations=observations)
+        self.assertEqual(checks, 4)
+        self.assertEqual([item["id"] for item in observations["request_latencies"]], [1, 2, 3])
+        self.assertIsNotNone(observations["spawn_to_initialize_ready_ms"])
+
+
+class LspWorkerPrerequisiteTests(unittest.TestCase):
+    def test_existing_posix_collectors_receive_pinned_directory_descriptors(self):
+        for platform, prefix in (("linux", "/proc/" + str(acceptance.os.getpid()) + "/fd/"),
+                                 ("darwin", "/dev/fd/")):
+            with self.subTest(platform=platform), patch.object(acceptance.os, "open", return_value=17):
+                parent, descriptor = acceptance.collector_output_parent(pathlib.Path("fixture-directory"), platform)
+                self.assertEqual((parent, descriptor), (prefix + "17", 17))
+
+    def exercise_mcp_missing(self, mode="valid"):
+        server = r'''
+import json, os, sys
+from pathlib import Path
+for line in sys.stdin:
+    request = json.loads(line)
+    if 'id' not in request: continue
+    method = request['method']
+    error = None
+    result = {'capabilities': {}, 'protocolVersion': '2025-06-18', 'serverInfo': {}}
+    if method == 'tools/list': result = {'tools': [{'name': 'lsp_type_at', 'inputSchema': {}}]}
+    if method == 'tools/call':
+        args = request['params']['arguments']
+        missing = not Path(args['file']).exists()
+        malformed = args['line'] < 0 or not isinstance(args['character'], int)
+        text = ('Missing required argument: file/line/character' if malformed else
+                'command failed with exit code 1: No symbol found at ' + args['file'] + ':1' if missing else
+                'Type: text' if '-> text' in Path(args['file']).read_text() else 'Type: i64')
+        if missing and sys.argv[1] == 'wrong-text': text = 'Type: i64'
+        result = {'content': [{'type': 'text', 'text': text}]}
+        if malformed or (missing and sys.argv[1] == 'wrong-envelope'): result['isError'] = True
+    reply = {'jsonrpc': '2.0', 'id': request['id'], 'result': result}
+    if method == 'phase4/unknown-method': reply = {'jsonrpc': '2.0', 'id': request['id'], 'error': {'code': -32601}}
+    print(json.dumps(reply), flush=True)
+'''
+        real_popen = subprocess.Popen
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = pathlib.Path(directory) / "server.py"
+            fixture.write_text(server)
+            missing = pathlib.Path(directory) / "absent.spl"
+            observations = {}
+            def launch(args, **kwargs):
+                self.assertEqual(kwargs["env"]["SIMPLE_BINARY"], str(fixture))
+                return real_popen([sys.executable, str(fixture), mode], **kwargs)
+            with patch.object(acceptance.subprocess, "Popen", side_effect=launch):
+                checks = acceptance.protocol(fixture, "mcp", 3, "simple_lsp_mcp_server",
+                    dict(acceptance.os.environ, SIMPLE_BINARY=str(fixture)), observations, missing)
+            self.assertEqual(checks, 9)
+            self.assertEqual([item["id"] for item in observations["request_latencies"]], [1, 2, 4, 5, 6, 7, 8, 3])
+
+    def test_missing_query_ordinary_error_keeps_server_usable(self):
+        self.exercise_mcp_missing()
+
+    def test_missing_query_rejects_invented_tool_error_envelope(self):
+        with self.assertRaisesRegex(AssertionError, "tool error flag"):
+            self.exercise_mcp_missing("wrong-envelope")
+
+    def test_missing_query_rejects_success_text(self):
+        with self.assertRaisesRegex(AssertionError, "missing LSP worker query contract"):
+            self.exercise_mcp_missing("wrong-text")
+
+    def test_product_cli_sets_same_image_worker_before_server(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            binary = root / "native-command-double"
+            binary.write_bytes(b"MZ-native-command-double-only")
+            receipt = root / "acceptance.sdn"
+            environment = {"SIMPLE_BINARY": str(binary)}
+            missing = root / "absent.spl"
+            argv = ["checker", "--binary", str(binary), "--kind", "mcp", "--profile", "simple_lsp_mcp_server",
+                    "--evidence", str(receipt)]
+            with patch.object(sys, "argv", argv), \
+                    patch.object(acceptance, "lsp_worker_prerequisite", return_value=(environment, missing)) as prerequisite, \
+                    patch.object(acceptance, "protocol", return_value=9) as protocol:
+                code = acceptance.main()
+            self.assertEqual(code, 0)
+            self.assertEqual(prerequisite.call_args.args[:2], (binary.resolve(), acceptance.hashlib.sha256(binary.read_bytes()).hexdigest()))
+            self.assertEqual(protocol.call_args.args[4], environment)
+            self.assertEqual(protocol.call_args.args[6], missing)
+
+    def exercise(self, mode="valid"):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            binary = root / "native-command-double"
+            binary.write_bytes(b"MZ-direct-worker-fixture-not-product")
+            expected_hash = acceptance.hashlib.sha256(binary.read_bytes()).hexdigest()
+            commands = []
+            def run(command, **kwargs):
+                commands.append(command)
+                options = dict(part[2:].split("=", 1) for part in command if part.startswith("--") and "=" in part)
+                target = pathlib.Path(options["output-parent"])
+                missing = options["log-leaf"].startswith("worker-missing")
+                argv = command[command.index("--") + 1:]
+                self.assertEqual(argv[:3], [str(binary), "src/app/lsp/lsp_query.spl", "type-at"])
+                self.assertEqual(argv[-2:], ["1", "5"])
+                self.assertEqual(options["timeout-seconds"], "3")
+                code = 1 if missing else 0
+                if missing and mode == "crash": code = 139
+                output = "No symbol found at " + argv[3] + ":1\n" if missing else "Type: i64\n"
+                if missing and mode == "wrong-diagnostic": output = "worker crashed\n"
+                log = target / options["log-leaf"]
+                log.write_text(output, encoding="utf-8")
+                receipt = dict(schema="simple-bounded-process-log-v1", status="complete", raw_status=str(code),
+                    reason="child-exit", max_bytes="4194304", bytes_captured=str(len(log.read_bytes())),
+                    timeout_seconds="3", term_grace_seconds="5", combined_stream="stdout-stderr", artifact_limit="none",
+                    log_leaf=log.name, log_sha256=acceptance.hashlib.sha256(log.read_bytes()).hexdigest(), process_group="setsid")
+                if acceptance.os.name == "nt":
+                    receipt.update(native_exit_status=str(code), process_group="windows-job", termination="job-terminate",
+                        root_exit_policy="wait-job", helper_sha256=options["helper-sha256"], cleanup_status="not-needed",
+                        cleanup_wait_code="not-observed", cleanup_last_error="not-observed", bound_raw_status="not-observed",
+                        job_remnants_terminated="no", command_environment="inherited", environment_sha256="inherited")
+                (target / options["receipt-leaf"]).write_text("".join(key + "=" + value + "\n" for key, value in receipt.items()))
+                if missing and mode == "changed-image": binary.write_bytes(b"MZ-changed-command-double")
+                return subprocess.CompletedProcess(command, code)
+            with patch.object(acceptance.subprocess, "run", side_effect=run):
+                environment, missing = acceptance.lsp_worker_prerequisite(binary, expected_hash, 2.5, root / "evidence")
+            self.assertEqual(environment["SIMPLE_BINARY"], str(binary))
+            self.assertFalse(missing.exists())
+            self.assertEqual(len(commands), 2)
+
+    def test_same_native_image_positive_and_missing_exit_contracts(self):
+        self.exercise()
+
+    def test_direct_probes_consume_full_canonical_owner_receipts(self):
+        self.exercise("full-canonical-receipt")
+
+    def test_missing_worker_crash_is_not_a_valid_negative(self):
+        with self.assertRaisesRegex(AssertionError, "bounded native status"):
+            self.exercise("crash")
+
+    def test_missing_worker_diagnostic_must_match_source_contract(self):
+        with self.assertRaisesRegex(AssertionError, "source contract mismatch"):
+            self.exercise("wrong-diagnostic")
+
+    def test_same_image_binding_is_rehashed_after_direct_probes(self):
+        with self.assertRaisesRegex(AssertionError, "image bytes changed"):
+            self.exercise("changed-image")
+
+
+class LspWorkerReceiptTests(unittest.TestCase):
+    def exercise(self, windows, changes=None, duplicate=False, tamper_log=False):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            log, receipt = root / "worker.log", root / "worker.env"
+            log.write_bytes(b"No symbol found at absent.spl:1\n")
+            values = dict(schema="simple-bounded-process-log-v1", status="complete", reason="child-exit", raw_status="1",
+                max_bytes="4194304", bytes_captured=str(len(log.read_bytes())), timeout_seconds="3", term_grace_seconds="5",
+                combined_stream="stdout-stderr", artifact_limit="none", log_leaf=log.name,
+                log_sha256=acceptance.hashlib.sha256(log.read_bytes()).hexdigest(), process_group="setsid")
+            if windows:
+                values.update(native_exit_status="1", process_group="windows-job", termination="job-terminate",
+                    root_exit_policy="wait-job", helper_sha256="fixture-helper-hash", cleanup_status="not-needed",
+                    cleanup_wait_code="not-observed", cleanup_last_error="not-observed", bound_raw_status="not-observed",
+                    job_remnants_terminated="no", command_environment="inherited", environment_sha256="inherited")
+            values.update(changes or {})
+            receipt.write_text("".join(key + "=" + value + "\n" for key, value in values.items())
+                + ("raw_status=1\n" if duplicate else ""))
+            if tamper_log: log.write_bytes(b"different raw output\n")
+            return acceptance.validate_lsp_worker_receipt(receipt, log, 1, 3, "fixture-helper-hash", windows)
+
+    def test_canonical_platform_specific_receipts_match_real_log(self):
+        for windows in (False, True):
+            with self.subTest(windows=windows):
+                self.assertEqual(self.exercise(windows), "No symbol found at absent.spl:1\n")
+
+    def test_duplicate_authority_field_is_rejected(self):
+        with self.assertRaisesRegex(AssertionError, "duplicate"):
+            self.exercise(True, duplicate=True)
+
+    def test_actual_log_and_configured_cap_are_bound_to_receipt(self):
+        for changes, tampered in (({}, True), ({"max_bytes": "1"}, False), ({"bytes_captured": "0"}, False)):
+            with self.subTest(changes=changes, tampered=tampered), self.assertRaisesRegex(AssertionError, "receipt does not match"):
+                self.exercise(False, changes, tamper_log=tampered)
+
+    def test_windows_job_helper_cleanup_and_wait_policy_are_required(self):
+        for key, value in (("helper_sha256", "other-helper"), ("cleanup_status", "unreaped"),
+                           ("root_exit_policy", "terminate-job"), ("native_exit_status", "139"), ("process_group", "setsid")):
+            with self.subTest(field=key), self.assertRaisesRegex(AssertionError, "receipt does not match"):
+                self.exercise(True, {key: value})
+
+    def test_posix_owner_process_group_contract_is_required(self):
+        with self.assertRaisesRegex(AssertionError, "POSIX process group"):
+            self.exercise(False, {"process_group": "none"})
+
+
 if __name__ == "__main__":
     unittest.main()
