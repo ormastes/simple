@@ -26,7 +26,9 @@
 #     (`mklink /H`) — also privilege-free, same-volume only (this repo's
 #     targets are always same-volume, being inside the same checkout).
 #
-# Usage: materialize-symlinks-windows.shs [--strict-missing] --receipt ABS_PATH [repo-root]
+# Usage: materialize-symlinks-windows.shs [--strict-missing] [--product-inputs-only] --receipt ABS_PATH [repo-root]
+#   --product-inputs-only selects aliases with BootstrapProductOverlay's canonical
+#   product membership policy; all selected aliases retain the normal validation.
 #   repo-root defaults to the toplevel of the git repo containing this script.
 # Idempotent: safe to re-run — already-correct junctions/hardlinks are left
 # alone, and targets that do not exist yet (e.g. a build artifact not yet
@@ -62,6 +64,7 @@ set -o pipefail
 # path text that a compiler then parses as source.
 approve_conversion=0
 strict_missing=0
+product_inputs_only=0
 receipt_path=""
 allow_receipt_roots=""
 repo_root=""
@@ -71,6 +74,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --approve-symlink-conversion) approve_conversion=1; shift ;;
         --strict-missing) strict_missing=1; shift ;;
+        --product-inputs-only) product_inputs_only=1; shift ;;
         --undo|--dematerialize) undo_mode=1; shift ;;
         --selftest) selftest_mode=1; shift ;;
         --allow-receipt-root)
@@ -424,7 +428,7 @@ cleanup_materializer() {
         kill "$batch_pid" 2>/dev/null || :
         wait "$batch_pid" 2>/dev/null || :
     fi
-    rm -f -- "$links_list" "$raw_links_list" "$records_file" "$work_dir/receipt" "$blob_file" "$work_dir/tracked" "$work_dir/api.ps1" "$work_dir/journal" "$work_dir/metadata" "$work_dir/policy" "$work_dir/link-target.actual" "$work_dir/link-target.expected" "$manifest_tmp"
+    rm -f -- "$links_list" "$work_dir/product-links" "$raw_links_list" "$records_file" "$work_dir/receipt" "$blob_file" "$work_dir/tracked" "$work_dir/api.ps1" "$work_dir/journal" "$work_dir/metadata" "$work_dir/policy" "$work_dir/link-target.actual" "$work_dir/link-target.expected" "$manifest_tmp"
     rmdir -- "$work_dir"
 }
 trap cleanup_materializer EXIT
@@ -1520,6 +1524,21 @@ git -c core.quotePath=false ls-tree -r -t -z --format='%(objectmode) %(objectnam
     "$head_sha" >"$raw_links_list" 2>/dev/null || materializer_fail "git ls-tree failed"
 cp -- "$policy_path" "$work_dir/policy" || materializer_fail "policy snapshot"
 start_native_batch || materializer_fail "native batch startup"
+if [ "$product_inputs_only" -eq 1 ]; then
+    # Keep the complete tracked-target inventory in the native validator. Scope
+    # only its emitted alias worklist through the existing membership owner.
+    perl -I"$self_dir_abs/../bootstrap/lib" -MBootstrapProductOverlay -e '
+        binmode STDOUT; local $/ = "\0";
+        open my $f, "<:raw", $ARGV[0] or die $!;
+        while (defined(my $path = <$f>)) {
+            my $oid = <$f>; defined($oid) or die "incomplete alias worklist\n";
+            $path =~ s/\0\z// or die "unterminated alias path\n";
+            print $path, "\0", $oid if BootstrapProductOverlay::selected($path);
+        }
+        close $f or die $!;
+    ' "$links_list" >"$work_dir/product-links" || materializer_fail "product alias selection"
+    mv -- "$work_dir/product-links" "$links_list" || materializer_fail "product alias worklist"
+fi
 
 receipt_path_win=""
 if [ -n "$receipt_path" ]; then
