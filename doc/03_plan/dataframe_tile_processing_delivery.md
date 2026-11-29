@@ -144,6 +144,10 @@ The [physical Vulkan window receipt](evidence/processing_strict_vulkan_u32_windo
 
 The [physical CUDA window receipt](evidence/processing_strict_cuda_u32_window_gb10_2026-11-30.sdn) covers a strict GB10 ready scope that runs a window, a scan, and a second window on the same device. The windows matched the CPU oracle for every row, including the 16,401-row wide frame. The fixture also checked empty completion, exact and stale tickets, and 12 physical bytes per row.
 
+The first strict group implementation uses one typed SOSIX operation on both providers. Submission freezes the keys and both presence lanes. When output capacity is smaller than the input, an exact membership preflight on those frozen rows can reject excess groups before accepting a ticket. The device produces counts and first-seen order. Keep the initial strict device envelope at 4,096 rows while hash probing and stable emission are bounded. Keep 28 logical bytes per group. A nonempty input reads an eight-byte header and 20 bytes per emitted group. Empty input completes without device work or readback.
+
+The [CUDA group compile receipt](evidence/cuda_group_u32_count_kernel_compile_2026-11-30.sdn) and [software Vulkan group receipt](evidence/vulkan_group_u32_count_software_ring_2026-11-30.sdn) establish the shared packet’s four phases, collision behavior, and stable output against independent host oracles. The configured physical runs and the performance comparison have separate qualification.
+
 ## Qualification records and nonfunctional measures
 
 The [reference scan receipt](evidence/processing_reference_scan_fusion_2026-11-29.sdn) covers the native ARM64 CPU candidate that collects matching ordinals in the predicate traversal. The case checks sparse maximum-value matches across two batches, full-range agreement with mask compaction, and empty and invalid input. The released kernel and performance claims require separate evidence.
