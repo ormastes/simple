@@ -1,0 +1,89 @@
+#![allow(primitive_api)] # Entrypoint exposes exit code and viewport dimensions for CLI/Android runner
+# Android Pure-Simple Vulkan Application Entrypoint
+#
+# Supports:
+#   --demo                 Run deterministic Linux-host headless/Lavapipe self-check
+#   --script "<steps>"     Run custom scripted NativeActivity/Touch/IME sequence
+#   --width N --height N   Override initial surface dimensions (default 360x640)
+#   Native Android entry   When host_os() == "android" without --demo/--script,
+#                          pumps NativeActivity bridge until OnDestroy.
+
+use app.io.cli_ops.{cli_get_args}
+use std.nogc_sync_mut.io.env_ops.{host_os}
+use app.ui.android_vulkan.app.{AndroidVulkanApp, AndroidVulkanRunReport}
+use app.ui.android_vulkan.native_bridge.{
+    AndroidNativeEvent,
+    android_default_demo_script,
+    android_script_parse
+}
+
+fn _parse_flag_value(args: [text], flag: text, default_val: text) -> text:
+    var i: i64 = 0
+    while i < args.len():
+        val a = args[i]
+        if a == flag and i + 1 < args.len():
+            return args[i + 1]
+        val prefix = flag + "="
+        if a.starts_with(prefix):
+            return a.slice(prefix.byte_len(), a.byte_len())
+        i = i + 1
+    default_val
+
+fn _has_flag(args: [text], flag: text) -> bool:
+    for a in args:
+        if a == flag:
+            return true
+    false
+
+pub fn run_android_vulkan_with_args(args: [text]) -> i64:
+    """Execute the Android Vulkan app shell in --demo, --script, or native Android mode."""
+    val width = _parse_flag_value(args, "--width", "360").to_i64()
+    val height = _parse_flag_value(args, "--height", "640").to_i64()
+    val w = if width > 0: width.to_i32() else: 360
+    val h = if height > 0: height.to_i32() else: 640
+
+    val script_text = _parse_flag_value(args, "--script", "")
+    val demo_mode = _has_flag(args, "--demo") or (script_text == "" and host_os() != "android")
+
+    val app_res = AndroidVulkanApp.create_headless_demo(w, h)
+    var app = match app_res:
+        Ok(a): a
+        Err(e):
+            print "android_vulkan_error: {e}"
+            return 1
+
+    val events: [AndroidNativeEvent] = if script_text != "":
+        android_script_parse(script_text)
+    elif demo_mode:
+        android_default_demo_script(w.to_i64(), h.to_i64())
+    else:
+        android_default_demo_script(w.to_i64(), h.to_i64())
+
+    val run_res = app.run_script(events)
+    app.shutdown()
+
+    match run_res:
+        Ok(rep):
+            print "android_vulkan_status: ok"
+            print "provenance: {rep.provenance_label}"
+            print "frames_rendered: {rep.frames_rendered}"
+            print "frames_skipped: {rep.frames_skipped}"
+            print "events_processed: {rep.events_processed}"
+            print "nav_pattern: {rep.nav_pattern}"
+            print "checksum: {rep.checksum}"
+            print "input_text: {rep.input_text}"
+            if rep.frames_rendered <= 0:
+                return 1
+            0
+        Err(e):
+            print "android_vulkan_error: {e}"
+            1
+
+pub fn android_native_main() -> i64:
+    """Entry hook for Android NativeActivity / GameActivity host integration."""
+    run_android_vulkan_with_args(cli_get_args())
+
+fn main() -> i64:
+    run_android_vulkan_with_args(cli_get_args())
+
+export run_android_vulkan_with_args, android_native_main

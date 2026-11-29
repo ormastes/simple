@@ -1,0 +1,414 @@
+#![allow(primitive_api)] # Exposes viewport dimensions, native window handle, and pixel checksums at Android Vulkan backend boundary
+# Android Pure-Simple Vulkan UI Render Backend & ScreenHost
+#
+# Implements both common.ui.backend.RenderBackend (supports_touch() = true)
+# and common.ui.screen_host.ScreenHost (host_name() = "android_vulkan"),
+# delegating rendering to AndroidVulkanGuiHost / AndroidVulkanSurfaceHost and
+# preserving honest AndroidSurfaceProvenance (never falsely claiming
+# AndroidVulkanSwapchain when running on a Linux host without ANativeWindow*).
+
+use common.ui.screen_host.{ScreenHost}
+use common.ui.widget.{UITree, UIState, UIEvent, WidgetNode, WidgetRect}
+use common.ui.builder.{panel, label}
+use common.ui.capability.{Capability, NotSupported}
+use common.ui.capability_policy.{CapabilityPolicy, require_capability}
+use common.ui.form_factor.{DeviceClass, FormFactorProfile}
+use common.ui.draw_ir.{
+    DRAW_IR_BACKEND_CPU,
+    DRAW_IR_BACKEND_GPU,
+    DRAW_IR_COMMAND_PATH,
+    DRAW_IR_COMMAND_RECT,
+    DRAW_IR_COMMAND_TEXT,
+    DrawIrBatch,
+    DrawIrCommand,
+    DrawIrComposition,
+    draw_ir_batch_with_source,
+    draw_ir_composition,
+    draw_ir_embedding_config,
+    draw_ir_rect,
+    draw_ir_source_gui_ast,
+    draw_ir_text
+}
+use common.ui.draw_ir_v3.{
+    DRAW_IR_V3_KIND_RECT,
+    DRAW_IR_V3_KIND_TEXT,
+    DrawIrV3Scene,
+    draw_ir_v3_geometry_at,
+    draw_ir_v3_paint_at,
+    draw_ir_v3_text_run_at
+}
+use common.ui.host_input_event.{HostInputEvent, host_input_from_ui_event}
+use common.ui.android.types.{
+    AndroidDisplayMetrics,
+    AndroidLifecycleEvent,
+    AndroidSurfaceDescriptor,
+    AndroidSurfaceProvenance,
+    AndroidSurfaceRotation,
+    AndroidWindowInsets,
+    android_display_metrics_default,
+    android_provenance_label,
+    android_surface_descriptor_new
+}
+use common.ui.android.insets.{android_form_factor}
+use std.common.display_protocol.display_protocol.{DamageRect}
+use std.nogc_sync_mut.ui.session.{UISession}
+use std.gc_async_mut.gpu.engine2d.android_vulkan_surface.{AndroidVulkanFrameReceipt}
+use std.gc_async_mut.ui.android_vulkan_host.{AndroidVulkanGuiHost}
+use app.ui.render.html_widgets.{render_html_tree}
+
+val DEFAULT_ANDROID_VIEWPORT_W: i32 = 360
+val DEFAULT_ANDROID_VIEWPORT_H: i32 = 640
+
+fn _default_session() -> UISession:
+    val root = panel("android-vulkan-root", "Android Vulkan", [
+        label("android-vulkan-status", "ready")
+    ])
+    val tree = UITree.new(root).with_theme("glass_dark")
+    var sess = UISession.new(tree)
+    sess.set_active_backend("android_vulkan")
+    sess
+
+fn _v3_scene_to_draw_ir_composition(scene: DrawIrV3Scene, width: i32, height: i32, use_gpu: bool) -> DrawIrComposition:
+    val backend_target = if use_gpu: DRAW_IR_BACKEND_GPU else: DRAW_IR_BACKEND_CPU
+    var cmds: [DrawIrCommand] = []
+    val count = scene.commands.len().to_i64()
+    var i: i64 = 0
+    while i < count:
+        val cmd = scene.commands[i]
+        val geom = draw_ir_v3_geometry_at(scene.geometry, cmd.geometry_id)
+        val paint = draw_ir_v3_paint_at(scene.paint, cmd.paint_id)
+        val comp_id = "v3-cmd-{i}"
+        val color = if paint.present: paint.fill_color else: 0xff202430u32
+        if cmd.kind == DRAW_IR_V3_KIND_RECT and geom.present:
+            cmds.push(draw_ir_rect(comp_id, geom.x, geom.y, geom.width, geom.height, color))
+        elif cmd.kind == DRAW_IR_V3_KIND_TEXT:
+            val tr = draw_ir_v3_text_run_at(scene.text_runs, cmd.text_run_id)
+            val tx = if tr.present: tr.baseline_x else: if geom.present: geom.x else: 0
+            val ty = if tr.present: tr.baseline_y else: if geom.present: geom.y else: 0
+            val tcolor = if tr.present: tr.color else: color
+            cmds.push(draw_ir_text(comp_id, tx, ty, "text", tcolor))
+        elif geom.present:
+            cmds.push(draw_ir_rect(comp_id, geom.x, geom.y, geom.width, geom.height, color))
+        i = i + 1
+    val emb = draw_ir_embedding_config(
+        "android_vulkan", "scene-{scene.scene_id}", 0, 0, width, height, 0, 1000, false
+    )
+    val src = draw_ir_source_gui_ast("android_vulkan", "scene-{scene.scene_id}", "{scene.generation}")
+    val batch = draw_ir_batch_with_source("android_vulkan_v3", backend_target, emb, cmds, src)
+    draw_ir_composition("android-v3-{scene.scene_id}-{scene.generation}", "android_vulkan", backend_target, [batch])
+
+# ============================================================================
+# AndroidVulkanBackend — RenderBackend + ScreenHost
+# ============================================================================
+
+pub class AndroidVulkanBackend:
+    port: i32
+    width: i32
+    height: i32
+    native_window_handle: i64
+    initialized: bool
+    closed: bool
+    allow_software_fallback: bool
+    gui_host: AndroidVulkanGuiHost
+    session: UISession
+    ui_event_queue: [UIEvent]
+    host_input_queue: [HostInputEvent]
+    capability_policy: CapabilityPolicy
+    last_receipt: AndroidVulkanFrameReceipt?
+    render_count_total: i64
+    last_error: text
+
+    static fn new(port: i32) -> Result<AndroidVulkanBackend, text>:
+        """Create a touch-enabled Android Vulkan backend with Linux headless/software fallback."""
+        AndroidVulkanBackend.create(
+            DEFAULT_ANDROID_VIEWPORT_W,
+            DEFAULT_ANDROID_VIEWPORT_H,
+            1,
+            true,
+            port
+        )
+
+    static fn create(
+        width: i32,
+        height: i32,
+        native_window_handle: i64,
+        allow_software_fallback: bool,
+        port: i32 = 0
+    ) -> Result<AndroidVulkanBackend, text>:
+        """Create an AndroidVulkanBackend with explicit dimensions, window handle, and fallback policy."""
+        if width <= 0 or height <= 0:
+            return Err("invalid-android-vulkan-viewport")
+        var sess = _default_session()
+        sess.set_viewport(width, height, "android_vulkan")
+        Ok(AndroidVulkanBackend(
+            port: port,
+            width: width,
+            height: height,
+            native_window_handle: native_window_handle,
+            initialized: false,
+            closed: false,
+            allow_software_fallback: allow_software_fallback,
+            gui_host: AndroidVulkanGuiHost.create(allow_software_fallback),
+            session: sess,
+            ui_event_queue: [],
+            host_input_queue: [],
+            capability_policy: CapabilityPolicy.allow_all("android_vulkan"),
+            last_receipt: None,
+            render_count_total: 0,
+            last_error: ""
+        ))
+
+    static fn open(width: i32, height: i32, allow_software_fallback: bool = true) -> Result<AndroidVulkanBackend, text>:
+        """Open and immediately initialize an AndroidVulkanBackend ScreenHost."""
+        var backend = AndroidVulkanBackend.create(width, height, 1, allow_software_fallback, 0)?
+        backend.init()?
+        Ok(backend)
+
+    me _sync_dimensions_from_descriptor(desc: AndroidSurfaceDescriptor):
+        if desc.width > 0 and desc.height > 0:
+            self.width = desc.width.to_i32()
+            self.height = desc.height.to_i32()
+            self.native_window_handle = desc.native_window_handle
+            self.session.set_viewport(self.width, self.height, "android_vulkan")
+
+    me attach_descriptor(desc: AndroidSurfaceDescriptor) -> Result<AndroidSurfaceProvenance, text>:
+        """Attach an AndroidSurfaceDescriptor to the underlying GUI host."""
+        val res = self.gui_host.attach_surface(desc)
+        match res:
+            Ok(prov):
+                self._sync_dimensions_from_descriptor(desc)
+                self.initialized = true
+                self.closed = false
+                self.last_error = ""
+                Ok(prov)
+            Err(e):
+                self.last_error = e
+                Err(e)
+
+    me handle_lifecycle_event(event: AndroidLifecycleEvent) -> Result<text, text>:
+        """Forward an Android lifecycle/surface event to the GUI host and sync viewport."""
+        val res = self.gui_host.handle_lifecycle_event(event)
+        if res.is_ok():
+            if val Some(desc) = self.gui_host.surface_host.current_descriptor():
+                self._sync_dimensions_from_descriptor(desc)
+            match event:
+                case AndroidLifecycleEvent.OnDestroy:
+                    self.closed = true
+                case AndroidLifecycleEvent.OnSurfaceCreated(_, _, _):
+                    self.initialized = self.gui_host.is_attached()
+                case _:
+                    pass_do_nothing
+            self.last_error = ""
+        else:
+            self.last_error = res.unwrap_err()
+        res
+
+    me set_insets(insets: AndroidWindowInsets):
+        """Apply safe-area and IME insets to the underlying AndroidVulkanGuiHost."""
+        self.gui_host.set_insets(insets)
+
+    me set_display_metrics(metrics: AndroidDisplayMetrics):
+        """Apply display metrics (dimensions + density_dpi) to the GUI host."""
+        self.gui_host.set_display_metrics(metrics)
+
+    me pause():
+        """Pause surface rendering without destroying the surface."""
+        self.gui_host.pause()
+
+    me resume():
+        """Resume surface rendering when attached."""
+        self.gui_host.resume()
+
+    me detach_surface():
+        """Detach the active native surface cleanly."""
+        self.gui_host.detach_surface()
+
+    me inject_event(event: UIEvent):
+        """Queue a semantic UIEvent for RenderBackend.poll_event / ScreenHost.poll_input."""
+        self.ui_event_queue.push(event)
+        if val Some(host_ev) = host_input_from_ui_event(event):
+            self.host_input_queue.push(host_ev)
+
+    me inject_host_input(event: HostInputEvent):
+        """Queue a HostInputEvent directly for ScreenHost.poll_input."""
+        self.host_input_queue.push(event)
+
+    me render_session(session: UISession) -> Result<AndroidVulkanFrameReceipt, text>:
+        """Render a UISession through AndroidVulkanGuiHost and record the frame receipt."""
+        if self.closed:
+            self.last_error = "backend-shutdown"
+            return Err("backend-shutdown")
+        if not self.initialized:
+            self.init()?
+        val res = self.gui_host.render_session(session)
+        match res:
+            Ok(receipt):
+                self.last_receipt = Some(receipt)
+                self.render_count_total = self.render_count_total + 1
+                self.last_error = ""
+                Ok(receipt)
+            Err(e):
+                self.last_error = e
+                Err(e)
+
+    fn capabilities() -> [Capability]:
+        """Report Android Vulkan UI capabilities (Touch, Color, Images, ImeCompose)."""
+        [Capability.Touch, Capability.Color, Capability.Images, Capability.ImeCompose]
+
+    fn show_notification(title: text, body: text) -> Result<bool, NotSupported>:
+        Err(NotSupported.for_capability("show_notification", Capability.Notification, "android_vulkan"))
+
+    fn render_image(node: WidgetNode, rect: WidgetRect) -> Result<bool, NotSupported>:
+        val cap_check = require_capability(self.capability_policy, Capability.Images)
+        match cap_check:
+            Err(e): return Err(e)
+            _: pass_do_nothing
+        Ok(true)
+
+    fn provenance() -> AndroidSurfaceProvenance:
+        """Return the honest AndroidSurfaceProvenance from the underlying surface host."""
+        self.gui_host.provenance()
+
+    fn provenance_label() -> text:
+        """Return the wire string for the active AndroidSurfaceProvenance."""
+        android_provenance_label(self.gui_host.provenance())
+
+    fn last_frame_receipt() -> AndroidVulkanFrameReceipt?:
+        self.last_receipt
+
+    fn read_pixels() -> [u32]:
+        self.gui_host.read_pixels()
+
+    fn pixel_checksum() -> u64:
+        self.gui_host.pixel_checksum()
+
+    fn render_count() -> i64:
+        self.render_count_total
+
+    fn is_attached() -> bool:
+        self.gui_host.is_attached()
+
+    fn is_paused() -> bool:
+        self.gui_host.is_paused()
+
+    fn form_factor() -> FormFactorProfile:
+        """Compute FormFactorProfile for the active Android display metrics."""
+        android_form_factor(self.gui_host.metrics)
+
+    fn device_class() -> DeviceClass:
+        """Return the classified DeviceClass (Phone or Tablet) from Android metrics."""
+        self.form_factor().device
+
+    # --- RenderBackend Contract Methods ---
+
+    me init() -> Result<bool, text>:
+        if self.closed:
+            self.last_error = "backend-shutdown"
+            return Err("backend-shutdown")
+        if self.gui_host.is_attached():
+            self.initialized = true
+            return Ok(true)
+        val desc = android_surface_descriptor_new(
+            self.native_window_handle,
+            self.width.to_i64(),
+            self.height.to_i64(),
+            AndroidSurfaceRotation.Rot0,
+            "RGBA_8888"
+        )
+        match self.attach_descriptor(desc):
+            Ok(_): Ok(true)
+            Err(e): Err(e)
+
+    me render(state: UIState) -> Result<bool, text>:
+        if self.closed:
+            self.last_error = "backend-shutdown"
+            return Err("backend-shutdown")
+        if not self.initialized:
+            self.init()?
+        self.session.update_tree(state.tree)
+        self.session.state = state
+        match self.gui_host.render_session(self.session):
+            Ok(receipt):
+                self.last_receipt = Some(receipt)
+                self.render_count_total = self.render_count_total + 1
+                self.last_error = ""
+                Ok(true)
+            Err(e):
+                self.last_error = e
+                Err(e)
+
+    fn render_html(state: UIState) -> text:
+        render_html_tree(state.tree.root_node(), state)
+
+    me poll_event(timeout_ms: i32) -> UIEvent?:
+        if self.ui_event_queue.len() == 0:
+            return None
+        val ev = self.ui_event_queue[0]
+        var rest: [UIEvent] = []
+        var i: i64 = 1
+        while i < self.ui_event_queue.len():
+            rest.push(self.ui_event_queue[i])
+            i = i + 1
+        self.ui_event_queue = rest
+        ev
+
+    fn supports_mouse() -> bool: false
+    fn supports_color() -> bool: true
+    fn supports_images() -> bool: true
+    fn supports_touch() -> bool: true
+
+    fn viewport_width() -> i32: self.width
+    fn viewport_height() -> i32: self.height
+
+    fn backend_name() -> text: "android_vulkan"
+
+impl ScreenHost for AndroidVulkanBackend:
+
+    fn host_name() -> text: "android_vulkan"
+
+    fn size() -> (i32, i32): (self.width, self.height)
+
+    me present_scene(scene: DrawIrV3Scene) -> bool:
+        if self.closed:
+            self.last_error = "backend-shutdown"
+            return false
+        if not self.initialized:
+            if self.init().is_err():
+                return false
+        if not self.gui_host.surface_host.is_ready():
+            self.last_error = "surface-detached-or-paused"
+            return false
+        if scene.commands.len() <= 0:
+            self.last_error = "empty-draw-ir-v3-scene"
+            return false
+        val use_gpu = self.gui_host.surface_host.is_gpu_backed()
+        val comp = _v3_scene_to_draw_ir_composition(scene, self.width, self.height, use_gpu)
+        val dmg = [DamageRect(x: 0u32, y: 0u32, width: self.width.to_u32(), height: self.height.to_u32())]
+        match self.gui_host.surface_host.render_composition(comp, dmg):
+            Ok(receipt):
+                self.last_receipt = Some(receipt)
+                self.render_count_total = self.render_count_total + 1
+                self.last_error = ""
+                receipt.non_empty
+            Err(e):
+                self.last_error = e
+                false
+
+    me poll_input() -> HostInputEvent?:
+        if self.host_input_queue.len() == 0:
+            return None
+        val ev = self.host_input_queue[0]
+        var rest: [HostInputEvent] = []
+        var i: i64 = 1
+        while i < self.host_input_queue.len():
+            rest.push(self.host_input_queue[i])
+            i = i + 1
+        self.host_input_queue = rest
+        ev
+
+    me shutdown():
+        self.closed = true
+        self.initialized = false
+        self.gui_host.shutdown()
+
+export AndroidVulkanBackend
