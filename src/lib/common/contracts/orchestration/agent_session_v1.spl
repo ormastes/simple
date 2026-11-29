@@ -1,7 +1,7 @@
 # AgentSession intent only. References, image digests, installed CLI versions,
 # authorization, workspace ownership and runtime capabilities resolve later.
 use std.common.sdn.value.{SdnValue, SdnSpan}
-use std.common.contracts.orchestration.resource_v1.{ObjectMetaV1, PodSpecV1, RejectionV1, ORCHESTRATION_API_VERSION_V1, parse_resource_document, decode_resource_envelope, resource_envelope_path, decode_meta, decode_pod_spec, as_dict, only_known, require, reject}
+use std.common.contracts.orchestration.resource_v1.{ObjectMetaV1, PodSpecV1, RejectionV1, ORCHESTRATION_API_VERSION_V1, parse_resource_document, decode_resource_envelope, resource_envelope_path, decode_meta, decode_pod_spec, as_dict, as_text, only_known, require, reject}
 
 pub struct AgentDefinitionV1:
     provider: text
@@ -72,14 +72,42 @@ fn decode_terminal(value: SdnValue, path: text, spans: Dict<text, SdnSpan>) -> R
     val disconnect = agent_choice(fields, "disconnectPolicy", path, ["retain", "terminate"], spans)?
     Ok(AgentTerminalPolicyV1(frontend: frontend, persistent: persistent, disconnect_policy: disconnect))
 
-fn decode_agent_template(value: SdnValue, path: text, spans: Dict<text, SdnSpan>) -> Result<PodSpecV1, RejectionV1>:
+fn agent_template_runtime_class_v1(runtime_class_ref: text) -> text:
+    if ["macos-seatbelt", "macos-native-sandbox", "native-sandbox"].contains(runtime_class_ref):
+        return "native-sandbox"
+    if ["host-process", "host-worktree", "native-process"].contains(runtime_class_ref):
+        return "native-process"
+    "native-container"
+
+fn decode_agent_template(value: SdnValue, path: text, spans: Dict<text, SdnSpan>,
+                         runtime_class_ref: text) -> Result<PodSpecV1, RejectionV1>:
     var fields = as_dict(value, path, spans)?
     only_known(fields, ["os", "containers", "networkProfile"], path, spans)?
     # New-kind semantics: the referenced runtime class selects a container
     # provider later. Adapt the typed value in memory, without reparsing SDN or
     # accepting a second runtime selection inside the AgentSession template.
-    fields["runtimeClassName"] = SdnValue.String("native-container")
-    val template = decode_pod_spec(SdnValue.Dict(fields), path, spans)?
+    # For non-container AgentSession runtime classes (e.g. macos-seatbelt ->
+    # native-sandbox, host-process -> native-process), validate os/network/image
+    # through decode_pod_spec using a container-compatible adapter and restore
+    # the real os.name and mapped runtimeClassName on the returned PodSpecV1.
+    val mapped_runtime = agent_template_runtime_class_v1(runtime_class_ref)
+    val os_val = require(fields, "os", path, spans)?
+    val os_fields = as_dict(os_val, path + ".os", spans)?
+    only_known(os_fields, ["name"], path + ".os", spans)?
+    val raw_os_name = as_text(require(os_fields, "name", path + ".os", spans)?, path + ".os.name", spans)?
+    var decode_fields = fields
+    if mapped_runtime != "native-container" and raw_os_name == "macos":
+        val synth_os: Dict<text, SdnValue> = {"name": SdnValue.String("linux")}
+        decode_fields["os"] = SdnValue.Dict(synth_os)
+    decode_fields["runtimeClassName"] = SdnValue.String("native-container")
+    val parsed_template = decode_pod_spec(SdnValue.Dict(decode_fields), path, spans)?
+    val final_os = if raw_os_name != "": raw_os_name else: parsed_template.os_name
+    val template = PodSpecV1(
+        os_name: final_os,
+        runtime_class: mapped_runtime,
+        network_profile: parsed_template.network_profile,
+        containers: parsed_template.containers
+    )
     if template.containers.len() != 1:
         return Err(reject("unsupported_container_count", path + ".containers", "AgentSession requires one agent container", spans))
     val container = template.containers[0]
@@ -113,6 +141,6 @@ pub fn decode_agent_session_value(value: SdnValue, spans: Dict<text, SdnSpan>, p
     val agent = decode_agent(require(fields, "agent", path, spans)?, path + ".agent", spans)?
     val workspace = decode_workspace(require(fields, "workspace", path, spans)?, path + ".workspace", spans)?
     val session = decode_terminal(require(fields, "session", path, spans)?, path + ".session", spans)?
-    val template = decode_agent_template(require(fields, "template", path, spans)?, path + ".template", spans)?
+    val template = decode_agent_template(require(fields, "template", path, spans)?, path + ".template", spans, runtime)?
     Ok(AgentSessionV1(meta: meta, resource_profile_ref: profile, host_pool_ref: pool,
         runtime_class_ref: runtime, agent: agent, workspace: workspace, session: session, template: template))
