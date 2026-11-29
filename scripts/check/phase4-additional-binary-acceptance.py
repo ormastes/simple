@@ -26,11 +26,34 @@ require = protocol.require
 WORKSPACE = Path(__file__).resolve().parents[2]
 CREATION_FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 SCOPES = {
+    "t32_mcp_server": "native application readiness/options wrapper only; no MCP transport or hardware claim",
     "serial_mcp": "JSONL and Content-Length initialize/list, held-open invalid connection arguments; no serial hardware I/O",
     "sj": "native Git identity and isolated repository Git passthrough; JJ and mutations not exercised",
     "simple_test_runner": "canonical green/red/zero calibration using a separate explicit compiler",
     "simple_build_runner": "environment digest and canonical manifest validation; no worker execution or build admission",
 }
+
+
+def t32_mcp_server(binary, evidence):
+    for name, argv, expected in (
+        ("ready-default", ["--log-mode=json"], {"status": "ready", "frontend": "full", "server": "TRACE32 MCP Server", "version": "0.1.0"}),
+        ("ready-cold", ["--log-mode=json", "--frontend", "cold"], {"status": "ready", "frontend": "cold", "server": "TRACE32 MCP Server", "version": "0.1.0"}),
+        ("version", ["--log-mode=json", "--version"], {"status": "ok", "version": "0.1.0"}),
+    ):
+        rc, output = evidence.run(name, [binary, *argv])
+        require(rc == 0, name + " did not exit normally")
+        payload = json.loads(output)
+        require(payload.get("command") == "t32-mcp-server" and
+                all(payload.get(key) == value for key, value in expected.items()),
+                name + " returned incorrect readiness/version data")
+        evidence.checks += 1
+    for name, argv, diagnostic in (("unknown-option", ["--unknown"], "Unknown option: --unknown"),
+                                  ("invalid-log-mode", ["--log-mode=noisy"], "invalid --log-mode: noisy")):
+        rc, output = evidence.run(name, [binary, *argv])
+        require(rc == 1, name + " must reject with ordinary exit1")
+        stderr = (evidence.directory / (name + ".stderr")).read_text(encoding="utf-8", errors="replace")
+        require(diagnostic in output + stderr, name + " missing actual rejection diagnostic")
+        evidence.checks += 1
 
 
 class PrerequisiteFailure(AssertionError):
