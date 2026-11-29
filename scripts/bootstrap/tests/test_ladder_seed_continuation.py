@@ -64,6 +64,29 @@ class ContinuationInputs(unittest.TestCase):
     def test_flat_plan_contract(self):
         self.assertEqual(owner.read_plan(self.write_plan()), self.plan)
 
+    def test_reviewed_plans_match_actual_git_source_and_config_identities(self):
+        repository = OWNER.parents[3]
+        def git_bytes(*args):
+            result = subprocess.run(["git", *args], cwd=repository, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
+        self.assertEqual(git_bytes("rev-parse", "--show-object-format").strip(), b"sha1")
+        config = git_bytes("show", "HEAD:config/bootstrap.sdn")
+        # Independently derive the file's Git blob identity, not its parent
+        # directory tree or a hash of platform-dependent physical CRLF bytes.
+        config_blob = hashlib.sha1(b"blob " + str(len(config)).encode() + b"\0" + config).hexdigest()
+        self.assertEqual(config_blob, git_bytes("rev-parse", "HEAD:config/bootstrap.sdn").decode().strip())
+        self.assertEqual(git_bytes("cat-file", "-t", config_blob).strip(), b"blob")
+        config_tree = git_bytes("rev-parse", "HEAD:config").decode().strip()
+        self.assertEqual(git_bytes("cat-file", "-t", config_tree).strip(), b"tree")
+        self.assertNotEqual(config_blob, config_tree)
+        source_tree = git_bytes("rev-parse", "HEAD:src").decode().strip()
+        for filename in ("linux-seed-run46295275627.sdn", "windows-gnu-seed-run46295275627.sdn"):
+            plan = owner.read_plan(repository / "scripts/bootstrap/diagnostic-continuation" / filename)
+            self.assertEqual(plan["expected_config_blob"], config_blob, filename)
+            self.assertEqual(plan["expected_new_src_tree"], source_tree, filename)
+            self.assertEqual(git_bytes("rev-parse", plan["origin_source"] + ":config/bootstrap.sdn").decode().strip(), config_blob)
+
     def test_duplicate_plan_field_rejected(self):
         path = self.write_plan()
         with path.open("a") as stream:
