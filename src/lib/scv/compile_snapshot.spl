@@ -160,7 +160,7 @@ fn scv_compile_snapshot_inventory_entries_v1(
     if not admitted.valid or not admitted.inventory.?:
         return nil
     val inventory = admitted.inventory!
-    if admitted_generation >= 0 and inventory.generation != admitted_generation:
+    if admitted_generation >= 0 and (admitted_digest == "" or inventory.generation != admitted_generation):
         return nil
     # The authenticated decoder enforces ascending source identities. Add only
     # manifests that exist in the same inventory used for snapshot selection.
@@ -866,6 +866,8 @@ fn scv_compile_snapshot_acquire_layout_cost_v1(
             canonical_root, planned_destination, planned_revision_id,
             planned_commit_id, planned_tree_id, planned_inventory_digest)
         if reused.valid:
+            if admitted_generation >= 0 and reused.inventory_count != planned_rows.len():
+                return scv_compile_snapshot_invalid_v1("snapshot-source-count-mismatch")
             scv_compile_snapshot_touch_v1(owned_cache_root, planned_revision_id)
             return reused
         # Missing/partial legacy receipts can be an in-flight publisher, and
@@ -908,6 +910,11 @@ fn scv_compile_snapshot_acquire_layout_cost_v1(
             source_drifted = true
     val inventory = inventory_rows.join("\n")
     val inventory_digest = sha256_text(inventory)
+    # A generation-bound acquisition is also a membership proof. In
+    # particular, source drift must never introduce a different frozen row.
+    if admitted_generation >= 0 and inventory_digest != planned_inventory_digest:
+        dir_remove(staging, true)
+        return scv_compile_snapshot_invalid_v1("snapshot-source-membership-mismatch")
     val tree_id = "scv-tree-v1-" + inventory_digest
     val commit_id = "scv-compile-v1-" + sha256_text(
         "simple/scv-compile-commit/v1|{tree_id}|{inventory_rows.len()}")

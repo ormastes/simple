@@ -26,7 +26,7 @@ use std.scv.compile_source_inventory_core.{CompileSourceInventoryV1,
 use std.scv.compile_source_inventory.{CompileSourceInventoryReadV1,
     CompileSourceInventoryBindingV1, compile_source_inventory_binding_reason_v1,
     compile_source_inventory_read_admitted_digest_v1,
-    compile_source_inventory_seed_admitted_digest_v1,
+    compile_source_inventory_seed_admitted_digest_v1, compile_source_inventory_admitted_bytes_match_v1,
     compile_source_inventory_plain_checkout_v1, compile_source_inventory_checkout_cache_root_v1,
     compile_source_inventory_snapshot_cache_root_v1}
 
@@ -140,21 +140,29 @@ fn compiler_source_authority_validate_v1(
     root: text, cache_root: text, snapshot: ScvCompileSnapshotV1,
     expected_digest: text, expected_generation: i64, inherited: bool
 ) -> CompilerSourceAuthorityV1:
+    compiler_source_authority_validate_scoped_v1(
+        root, cache_root, snapshot, expected_digest, expected_generation, false)
+
+fn compiler_source_authority_validate_scoped_v1(
+    root: text, cache_root: text, snapshot: ScvCompileSnapshotV1,
+    expected_digest: text, expected_generation: i64, acquired: bool
+) -> CompilerSourceAuthorityV1:
     # Decoded inventory, manifest rows and membership scratch do not escape.
     # An existing active OR paused scope remains entirely caller-owned. A
     # refused begin keeps the original validation behavior without retirement.
     if transient_array_scope_state_v1() != 0:
         return compiler_source_authority_validate_unscoped_v1(
-            root, cache_root, snapshot, expected_digest, expected_generation, inherited)
+            root, cache_root, snapshot, expected_digest, expected_generation, acquired)
     # No scope is active here. Verify the admitted generation once now so the
     # scoped read below (and every later scoped admitted read in this process)
     # is a memo hit instead of another full read/hash/decode of the blob.
-    val seeded = compile_source_inventory_seed_admitted_digest_v1(cache_root, expected_digest)
+    if not acquired:
+        val seeded = compile_source_inventory_seed_admitted_digest_v1(cache_root, expected_digest)
     if not transient_scope_begin():
         return compiler_source_authority_validate_unscoped_v1(
-            root, cache_root, snapshot, expected_digest, expected_generation, inherited)
+            root, cache_root, snapshot, expected_digest, expected_generation, acquired)
     val result = compiler_source_authority_validate_unscoped_v1(
-        root, cache_root, snapshot, expected_digest, expected_generation, inherited)
+        root, cache_root, snapshot, expected_digest, expected_generation, acquired)
     # The validation call graph contains no unconditional pause/end. Its only
     # nested begin (entry validation) ends scratch only when it owns that begin.
     val scope_state = transient_array_scope_state_v1()
@@ -178,7 +186,7 @@ fn compiler_source_authority_validate_v1(
 
 fn compiler_source_authority_validate_unscoped_v1(
     root: text, cache_root: text, snapshot: ScvCompileSnapshotV1,
-    expected_digest: text, expected_generation: i64, inherited: bool
+    expected_digest: text, expected_generation: i64, acquired: bool
 ) -> CompilerSourceAuthorityV1:
     # Read only the generation the parent admitted; CURRENT may have advanced.
     # Both fresh and inherited snapshots must remain owned by this checkout.
@@ -188,11 +196,22 @@ fn compiler_source_authority_validate_unscoped_v1(
     # A competing invocation can advance CURRENT after either a fresh refresh
     # or an inherited admission. Validate the exact admitted immutable record
     # in both cases; all digest/generation/manifest/membership checks remain.
-    val actual = compile_source_inventory_read_admitted_digest_v1(cache_root, expected_digest)
+    if acquired:
+        if expected_generation < 0:
+            return compiler_source_authority_invalid_v1("source-inventory-generation-mismatch")
+        if not compile_source_inventory_admitted_bytes_match_v1(cache_root, expected_digest):
+            return compiler_source_authority_invalid_v1("inventory-generation-invalid")
     val manifest = match file_read_regular_no_follow_bounded(
             snapshot.snapshot_root + "/SCV_COMPILE_INVENTORY", 256 * 1024 * 1024):
         case Ok(content): content
         case Err(_): return compiler_source_authority_invalid_v1("snapshot-source-manifest-unreadable")
+    if acquired:
+        # Generation-bound acquisition already matched the frozen rows to the
+        # decoded inventory. Recheck both files without decoding the graph again.
+        if sha256_text(manifest) != snapshot.inventory_digest:
+            return compiler_source_authority_invalid_v1("snapshot-source-manifest-mismatch")
+        return CompilerSourceAuthorityV1(true, "ok", snapshot, expected_digest, expected_generation)
+    val actual = compile_source_inventory_read_admitted_digest_v1(cache_root, expected_digest)
     val rows = compiler_source_authority_bound_rows_v1(
         snapshot, expected_digest, expected_generation, actual, manifest)
     if rows.is_err(): return compiler_source_authority_invalid_v1(rows.unwrap_err())
@@ -268,8 +287,8 @@ pub fn compiler_source_authority_acquire_v1(
             "' has no .spl/simple.sdn rows in the frozen snapshot (root has no " +
             "compilable files, or the inventory listing was truncated/stale; for " +
             "the latter delete build/scv/source-inventory and build/scv/snapshots and rerun)")
-    val result = compiler_source_authority_validate_v1(root, cache_root, snapshot,
-        refresh.inventory_digest, refresh.inventory_generation, false)
+    val result = compiler_source_authority_validate_scoped_v1(root, cache_root, snapshot,
+        refresh.inventory_digest, refresh.inventory_generation, true)
     inventory_trace_cost_emit_v1(trace_token, cost)
     result
 
