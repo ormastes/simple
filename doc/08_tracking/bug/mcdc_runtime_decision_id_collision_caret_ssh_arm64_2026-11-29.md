@@ -21,6 +21,23 @@ diagnostic identifies the runtime ID. The two authored sites still need
 identification. [Runtime ID model](../../../src/lib/common/mcdc/model.spl) ·
 [Inventory check](../../../src/compiler/10.frontend/core/ast_coverage_inventory.spl)
 
+## Repair
+
+The two authored decisions with the old ID were byte offset 15441 in
+`src/lib/common/json/tokenizer.spl` and 34185 in
+`src/lib/nogc_sync_mut/orchestration/host_service_domain_v3.spl`.
+The shared compiler and probe identity now uses 60 bits of FNV-1a over
+separately framed authored and synthetic keys. Semantic IDs remain stable.
+The inventory reports both semantic sites if it detects a collision.
+The shared native test cache uses a new key epoch for executables and
+their obligation manifests.
+
+The focused ARM64 regression exercised the real hash and returned
+832613895388771055 and 1074783417932835601 for the two authored sites.
+The native compiler inventory fixture also admitted both records and
+emitted separate obligation rows. The live SSH spec still needs a rebuilt self-hosted producer and a
+working orchestrator gateway.
+
 ## Frozen inputs
 
 The worktree used release commit
