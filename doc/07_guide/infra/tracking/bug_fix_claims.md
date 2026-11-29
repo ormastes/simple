@@ -60,12 +60,13 @@ event are reported for reconciliation; this command never invents an owner.
 require heartbeats. Releasing a verifier's later claim restores the pending
 main status; the historical waiting event still contains its required check.
 
-Writers serialize through a directory lock containing the shell owner's PID.
-Lock contention fails after bounded retries; age never overrides an owner.
-Recovery requires stopping all writers, verifying the owner is gone, and
-removing the abandoned lock manually. Cleanup removes only the caller's own
-lock. Automatic stale-lock renames are unsafe because another writer can
-replace the directory between inspection and removal.
+Writers serialize through a directory lock with a unique owner marker.
+On Linux, automatic dead-owner recovery is limited to markers from the same
+boot, PID namespace, user namespace and effective user. A live owner always
+retains its lock. Contention fails after bounded retries, and directory age
+never authorizes recovery. Foreign, legacy and unqualified markers require manual
+recovery. Stop all writers and verify the owner is gone before removing the
+abandoned lock. Cleanup removes only the caller's own marker.
 
 ## Where found and reproduction environments
 
