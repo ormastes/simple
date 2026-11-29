@@ -70,6 +70,12 @@ def windows_native_header(path):
         return stream.read(2) == b"MZ"
 
 
+def controller_output_tail(value):
+    if isinstance(value, bytes):
+        return value[-4096:].decode("utf-8", errors="replace")
+    return str(value or "")[-4096:]
+
+
 def require_current_build_cwd():
     require(Path.cwd().resolve() == ROOT.resolve(), "current build CWD differs from repository ROOT")
 
@@ -83,9 +89,17 @@ def current_source_binding(source_revision, materialization_receipt):
     materialization_sha, _ = trusted_receipt_reader().parse_materialization(materialization_receipt, ROOT, source_revision)
     # Reuse the exact declared-alias classifier. It rejects changed target
     # bytes, undeclared descendants, and staged alias-mode changes.
-    subprocess.run(["perl", str(ROOT / "scripts/bootstrap/product-overlay.pl"), "source-check", str(ROOT)],
-        cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        timeout=30, check=True)
+    try:
+        # Native Windows Python must give MSYS Perl forward slashes so FindBin
+        # resolves the script's adjacent lib directory, including spaced roots.
+        subprocess.run(["perl", (ROOT / "scripts/bootstrap/product-overlay.pl").as_posix(), "source-check", ROOT.as_posix()],
+            cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=30, check=True)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as failure:
+        status = str(failure.returncode) if isinstance(failure, subprocess.CalledProcessError) else "timeout"
+        raise RuntimeError("source alias classifier exit=" + status
+            + " stdout_tail=" + repr(controller_output_tail(failure.stdout))
+            + " stderr_tail=" + repr(controller_output_tail(failure.stderr))) from None
     revisions = git_output(["rev-parse", source_revision + "^{tree}",
         *[source_revision + ":" + path for path in CURRENT_SOURCE_PATHS]]).splitlines()
     require(len(revisions) == len(CURRENT_SOURCE_PATHS) + 1, "current source blob binding failed")
@@ -212,7 +226,17 @@ def run_current_build(args):
     require_current_build_cwd()
     require(os.name == "nt", "current build runner requires native Windows")
     require(not args.evidence.exists() and not args.binary.exists(), "current build requires fresh receipt and output")
-    binding = current_source_binding(args.source_revision, args.materialization_receipt)
+    try:
+        binding = current_source_binding(args.source_revision, args.materialization_receipt)
+    except Exception as failure:
+        # Source admission precedes the compiler process. Preserve that failure
+        # as a receipt without inventing an observed compiler/runner status.
+        write_binding_receipt(args.evidence, {"schema": "phase4-current-cmm-build-v2", "status": "FAIL",
+            "profile": args.profile, "target": args.target, "requested_source_revision": args.source_revision,
+            "failure_stage": "pre-build-source-binding", "compiler_started": False,
+            "runner_exit_status": None, "native_exit_status": None,
+            "failures": [type(failure).__name__ + ": " + str(failure)]})
+        return 1
     producer = args.producer.resolve(strict=True)
     output = args.binary.resolve()
     validate_build_command(args.build_argv, producer, args.profile, args.target, output)
