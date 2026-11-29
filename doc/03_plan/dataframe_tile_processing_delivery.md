@@ -62,6 +62,8 @@ Under an admitted live policy, switch in both directions while the previous prof
 
 The [binding snapshot receipt](evidence/processing_binding_snapshot_cpu_2026-11-30.sdn) verifies that staged plans and issued sessions keep owner-held copies of nested metadata. The native fixture checks commit after caller mutation and rollback after a changed session handle is refused.
 
+The [host cutover receipt](evidence/processing_ready_cpu_cuda_hybrid_cutover_2026-11-30.sdn) verifies CPU → CUDA Hybrid → CPU with one ready scope. It consumes each departing reduction through its exact ticket before retiring the former environment lease. CUDA Hybrid refuses the CPU-only Tile store at preparation, and the returning CPU owner completes that store while preserving the original backing.
+
 ### Collection source qualification
 
 Extend the DF operator matrix with arrays, the standard mutable record list, a project class with the same layout, a project source that mirrors a standard-library path, a borrowed view, and a stateful iterator. Check receiver evaluation count, visit order, the declared result schema, diagnostic behavior, and O0 versus optimized parity. Add an iterator trace for the first element, each step, and an explicit bound. Check that inferred field reads on a mutable or borrowed source require proof before the planner may use direct-array recipes.
