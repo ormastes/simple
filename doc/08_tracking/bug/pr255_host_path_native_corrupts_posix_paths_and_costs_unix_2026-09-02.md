@@ -259,3 +259,9 @@ cached-bool `host_is_windows_host()`. The converter spec
 `test/01_unit/lib/nogc_sync_mut/fs/host_path_spec.spl` passes **7/7**
 (`--mode=interpreter --no-cache`). The "OPEN" status header and the
 cherry-pick landing instruction are stale — the work is in-tree. No change here.
+
+## 2026-11-29 macOS arm64 closure verification (`work/p3-mac-bugs-20261129`)
+
+- Cleaned the remaining non-comment Windows backslash literals noted above (`"C:\\Temp"` in `src/app/test_runner_new/test_runner_async.spl` and `"C:\\Windows\\System32\\{lib}.dll"` / `"C:\\Windows\\SysWOW64\\{lib}.dll"` in `src/compiler/70.backend/linker/link_deps.spl` -> forward slashes).
+- Added a real Darwin/APFS disk-I/O regression test (`"preserves a real POSIX literal-backslash filename on Darwin/Unix disk I/O"`) to `test/01_unit/lib/nogc_sync_mut/fs/host_path_spec.spl` covering create/read/exists/delete for a literal backslash filename (`host\path_...`).
+- Executed on macOS arm64 via `_work_overlay_root`: `host_path_spec.spl` passed **8/8 examples, 0 failures** (`SPEC FILE VERDICT: outcome=OK declared>=8 executed=8 passed=8 failed=0`). Status transitioned to `closed`.
