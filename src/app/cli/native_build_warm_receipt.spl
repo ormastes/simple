@@ -35,6 +35,7 @@ val NATIVE_BUILD_WARM_CANDIDATE_ENV: text = "SIMPLE_NATIVE_BUILD_WARM_CLOSURE_CA
 
 pub class NativeBuildWarmReceiptState:
     eligible: bool
+    # Receipt and inputs match. Restore verifies the copied artifact bytes.
     hit: bool
     key: text
     receipt_path: text
@@ -702,20 +703,19 @@ fn _warm_receipt_hit(
     val recorded_artifact = artifact_row.substring(0, artifact_tab)
     val artifact_digest = artifact_row.substring(artifact_tab + 1)
     if (recorded_artifact != artifact_path or not _warm_valid_digest(artifact_digest) or
-            not file_exists(artifact_path) or file_hash_sha256_or_shell(artifact_path) != artifact_digest):
-        # Artifact swept by the size cap or damaged: the receipt can never hit.
+            not file_exists(artifact_path)):
+        # An evicted artifact or invalid digest leaves an unusable receipt.
         if recorded_artifact == artifact_path:
             val _orphan = file_delete(path)
             disk_bound_forget(_warm_parent_dir(path), path)
         return (0, "")
     val source_count = lines[4].substring(13).to_i64() ?? -1
     val input_count = lines[5].substring(12).to_i64() ?? -1
-    val rows = _warm_rows_from_payload(payload, 6)
     if (source_count <= 0 or input_count <= 0 or
-            source_count + input_count != rows.len()):
+            source_count + input_count != lines.len() - 6):
         return (0, "")
-    val source_rows = rows.slice(0, source_count)
-    val input_rows = rows.slice(source_count, rows.len())
+    val source_rows = lines.slice(6, 6 + source_count)
+    val input_rows = lines.slice(6 + source_count, lines.len())
     if not _warm_rows_valid(source_rows) or not _warm_rows_valid(input_rows):
         return (0, "")
     (source_count, artifact_digest)
@@ -772,6 +772,8 @@ pub fn native_build_warm_artifact_restore(state: NativeBuildWarmReceiptState) ->
     val profile_identity = native_build_warm_collection_profile_digest(state.args)
     if not profile_identity[0] or profile_identity[1] != state.collection_profile_digest:
         return false
+    # Verify the staged bytes before publication. Hashing the cache file at
+    # lookup would read it twice and still leave a race before the copy.
     if _warm_copy_verified_atomic(
             state.artifact_path, state.output_path, state.artifact_digest):
         val warm_root = _warm_parent_dir(state.artifact_path)
