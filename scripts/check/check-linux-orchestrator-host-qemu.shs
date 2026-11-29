@@ -72,7 +72,10 @@ SEED_ISO="${VM_DIR}/cloudinit-seed.iso"
 VARS="${VM_DIR}/efi-vars.fd"
 PIDFILE="${VM_DIR}/qemu.pid"
 SERIAL="${VM_DIR}/serial.log"
-MARKER=/var/lib/simple-orch-guest/provisioned.v3
+# Bump this version when the persisted guest configuration changes.
+PROVISION_VERSION=v4
+MARKER="/var/lib/simple-orch-guest/provisioned.${PROVISION_VERSION}"
+PROVISION_RECEIPT="${VM_DIR}/provisioned.${PROVISION_VERSION}.ok"
 GUEST_CFG=/etc/simple-host/host.sdn
 
 say() { printf 'linux-orch-guest: %s\n' "$*"; }
@@ -200,7 +203,7 @@ do_smoke() {
 guest_provision_script() {
     cat <<'GUEST'
 set -eu
-MARKER=/var/lib/simple-orch-guest/provisioned.v3
+MARKER="$1"
 if [ -f "$MARKER" ]; then echo "already provisioned: $(cat "$MARKER")"; exit 0; fi
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
@@ -325,7 +328,9 @@ guest_prove_script() {
     cat <<'GUEST'
 set -eu
 echo "== id: $(id -un) uid=$(id -u)"
-echo "== marker: $(cat /var/lib/simple-orch-guest/provisioned.v3)"
+MARKER="$1"
+[ -s "$MARKER" ] || { echo "FAIL: missing current provision marker: $MARKER"; exit 1; }
+echo "== marker: $(cat "$MARKER")"
 echo "== /etc/simple/container"; ls -l /etc/simple/container
 stat -c '%n %U:%G %a' /etc/simple/container /var/lib/simple/container
 echo "== unit"; systemctl cat simple-orchestrator-host.service | grep -E '^(User|Group|Delegate|ExecStart)='
@@ -390,18 +395,18 @@ install_podman_live_env() {
 
 do_provision() {
     vm_running || { do_image; do_start "$PROVISIONED"; }
-    guest_provision_script | ssh_vm 'sudo sh -s' || die "guest provisioning failed"
+    guest_provision_script | ssh_vm "sudo sh -s -- '$MARKER'" || die "guest provisioning failed"
     install_podman_live_env
     guest_podman_live_script | ssh_vm 'sudo sh -s' || die "podman-live provisioning failed"
     do_stop
-    date -u +%Y-%m-%dT%H:%M:%SZ > "${VM_DIR}/provisioned.ok"
+    date -u +%Y-%m-%dT%H:%M:%SZ > "$PROVISION_RECEIPT"
     printf 'PASS — linux-orch-guest provisioned (%s)\n' "$PROVISIONED"
 }
 
 do_prove() {
     started=0
     vm_running || { do_start "$PROVISIONED"; started=1; }
-    prove_rc=0; guest_prove_script | ssh_vm 'sudo sh -s' || prove_rc=$?
+    prove_rc=0; guest_prove_script | ssh_vm "sudo sh -s -- '$MARKER'" || prove_rc=$?
     [ "$started" -eq 0 ] || do_stop
     [ "$prove_rc" -eq 0 ] || die "guest proof failed (rc=$prove_rc)"
 }
@@ -448,7 +453,7 @@ do_run_specs() {
     trap 'exit 130' INT TERM HUP
     # Unattended: stop a leftover guest, provision first if no saved overlay exists.
     vm_running && do_stop
-    if [ ! -f "$PROVISIONED" ] || [ ! -f "${VM_DIR}/provisioned.ok" ]; then
+    if [ ! -f "$PROVISIONED" ] || [ ! -f "$PROVISION_RECEIPT" ]; then
         do_provision || run_error "provisioning failed"
     fi
     # Fresh throwaway overlay over the provisioned one: the one-use credential

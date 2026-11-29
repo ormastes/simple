@@ -111,3 +111,30 @@ An end-to-end reproduction needs a two-module closure: module B has the forwarde
 `SIMPLE_MIR_SHARD=<i>/<n> SIMPLE_MIR_SHARD_INTERFACE_HIR=1` and the streaming
 surfaces route. Expect the `error[aspect] ... no such logical join point`
 diagnostic. With flag 0, expect a clean build with the advice woven.
+
+## ARM64 measurements (2026-11-29)
+
+The Linux ARM64 `simple info` build completed with full HIR (`A2-info`) and
+with `SIMPLE_MIR_SHARD_INTERFACE_HIR=1` (`B2-info`). Both runs used the same
+source snapshot (`6a35209e36af6358229bf23760e3e0bdb62f4095`), self-hosted
+compiler (SHA-256 `c7c151462a203bc700d3793c65e917b6df0119efa54a058dccf486c3707b05a0`),
+four MIR shards with one worker at a time, two build threads, streaming
+surfaces and separate cold build caches at the same path. The enabled run
+logged interface-only HIR loads in the MIR workers. Both binaries ran
+`--help` successfully and had the same SHA-256
+(`12d4f8f2b3637714e7c85066c37f792eb19bd2f7b31ec9b3767bbd499787f314`).
+
+| Measurement | Full HIR | Interface-only HIR |
+| --- | ---: | ---: |
+| Peak RSS reported by `time -v` | 2,661,996 KiB | 2,316,360 KiB |
+| Build scope `memory.peak` | 3,744,829,440 bytes | 3,374,911,488 bytes |
+| Elapsed wall time | 7:27.37 | 7:22.84 |
+
+This pair measured a 13.0% reduction in peak RSS and a 9.9% reduction in
+build scope peak memory for `simple info`. The full CLI comparison remains
+blocked. The scale run stopped at HIR worker profile admission with
+`unsupported HIR worker environment key: KIB`. The generic and trait-heavy
+baseline failed 44 MIR modules. The separate MIR comparison baseline failed
+three MIR modules and its diagnostic link had 15 unresolved symbols. These
+failures left no paired full CLI measurement or native qualification result.
+The forward-advice regression above remains open.

@@ -145,3 +145,14 @@ guard stays deliberately RED. Routed to the seed-policy lane.
 ## Addendum 2026-11-28 (lane p3-wb, work/p3-sweep1b-20261128)
 
 **Update.** Off-path repro still exits 0 by default with a `[use-warning]`. With `SIMPLE_STRICT_USE=1` it now fails `semantic: ... does not provide it`, rc=1 (seed `simple-local-20261127l.exe`). Flipping the default is a policy change exposing up to ~380 files and needs a seed rebuild; the guard stays RED by design. OPEN.
+
+---
+
+## Addendum 2026-11-29 (p3-wk, `work/p3-seed-rebuild-20261129`) — STAYS OPEN, default NOT flipped
+
+Per owner decision 2026-11-29 (flip default only if <~30 files fail under `SIMPLE_STRICT_USE=1`):
+- `test/01_unit` contains **16,275** `*_spec.spl` files, and `undeclared_imported_symbols_census.md` already documents **380 exposed files / 1,226 deduped entries** across `src/` and `test/` (`use_list_names_never_checked_2026-08-04.md` §5 also observed 409 warned spec files / 636 distinct names in a 2,766-file prefix), well above the ~30-file threshold.
+- Spot-check on `C:/dev/lanes/p3-wk-target/release/simple.exe` (`SIMPLE_LIB=C:/dev/lanes/p3-wk/src`, `SIMPLE_STRICT_USE=1`):
+  - `test/01_unit/lib/crypto/chacha20_spec.spl`: 12/12 passed with 0 strict-use errors (both default `run` and `SIMPLE_EXECUTION_MODE=interpret`).
+  - `src/app/cli/main.spl` (`--help`, `interpret`): 0 `does not provide it` errors (`rc=1` from CLI arg path); `src/app/cli/bootstrap_main.spl` under `SIMPLE_EXECUTION_MODE=interpret` hung >40m loading the full compiler graph (killed).
+- **Decision:** Keep default warn-only (`SIMPLE_STRICT_USE=1` opt-in); guard `scripts/check/check-undefined-import-run-exit-code.shs` stays deliberately RED until the >30-file backlog is cleared. Remains OPEN.

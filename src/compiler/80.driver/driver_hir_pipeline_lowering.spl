@@ -103,6 +103,9 @@ use compiler.driver.driver_hir_pipeline_passes.{
     publish_module_typecheck_receipt_v1
 }
 use compiler.driver.hir_semantic_consumer_v1.{collect_module_representation_receipt_v1}
+use compiler.driver.hir_typecheck_consumer_v1.{HirTypecheckReceiptV1}
+use compiler.common.assurance.representation_context_v1.{RepresentationSourceContextV1}
+use compiler.common.assurance.representation_manifest_v1.{RepresentationDeclarationV1}
 use compiler.semantics.resolve.{resolve_methods, resolve_methods_module_owner}
 use compiler.semantics.value_struct_layout.{ValueStructLayoutModuleV1, value_struct_layout_declarations_v1,
     ValueStructLayoutStructV1, ValueStructLayoutSymbolV1}
@@ -118,7 +121,8 @@ use compiler.driver.driver_worker_surface_closure_v1.{worker_hir_load_allowed_v1
 use compiler.driver.driver_surface_call_origin_rows_v1.{surface_call_origin_rows_capture_v1, surface_param_rows_capture_v1}
 use compiler.driver.driver_build.native_mir_shard.{native_mir_shard_link_ledger_v1}
 use compiler.driver.driver_build.native_mir_shard_export_v1.{native_mir_shard_export_write_dir_v1}
-use compiler.driver.driver_hir_cache.{hir_cache_interface_only_bodies_dropped_v1}
+use compiler.driver.driver_hir_cache.{hir_cache_interface_only_bodies_dropped_v1,
+    hir_cache_note_interface_only_bodies_dropped_v1}
 use compiler.driver.driver_mir_shard_hir_residency_v1.{mir_shard_hir_residency_refusal_v1,
     mir_shard_hir_residency_arm_v1, mir_shard_hir_residency_armed_v1,
     mir_shard_hir_residency_note_v1, mir_shard_hir_residency_counters_v1,
@@ -127,7 +131,8 @@ use compiler.driver.driver_mir_shard_hir_residency_v1.{mir_shard_hir_residency_r
     file_worker_unit_interface_hir_flag_v1,
     file_worker_unit_interface_hir_refusal_v1, file_worker_unit_interface_hir_arm_v1,
     file_worker_unit_interface_hir_armed_v1, file_worker_unit_row_interface_only_v1,
-    file_worker_unit_keep_full_v1, file_worker_unit_keep_full_count_v1, hir_residency_any_armed_v1}
+    file_worker_unit_keep_full_v1, file_worker_unit_keep_full_count_v1, hir_residency_any_armed_v1,
+    hir_module_interface_only_v1}
 use compiler.driver.driver_mir_physical_owners.{driver_mir_unit_scoped_v1}
 use compiler.driver.driver_parse_diagnostic.{driver_parse_error_message}
 use compiler.driver.driver_hir_cache.{hir_cache_load_in_owned_scope, hir_cache_store_encoded_in_owned_scope, hir_cache_clear_last_warnings}
@@ -235,6 +240,75 @@ fn driver_hir_loop_aux_scope_begin_v1(step: text, name: text) -> bool:
         eprint("[hir-loop-scope] WARNING transient scope refused; running {step} UNSCOPED, arena retained: module={name}")
         return false
     true
+
+var _streaming_miss_interface_applied_v1: bool = false
+var _streaming_miss_cache_stored_v1: bool = false
+var _streaming_miss_dropped_bodies_v1: i64 = 0
+var _streaming_miss_rep_receipt_v1: HirTypecheckReceiptV1? = None
+
+fn _streaming_miss_residency_reset_v1():
+    _streaming_miss_interface_applied_v1 = false
+    _streaming_miss_cache_stored_v1 = false
+    _streaming_miss_dropped_bodies_v1 = 0
+    _streaming_miss_rep_receipt_v1 = None
+
+fn driver_streaming_representation_bind_scoped_v1(
+    contexts: Dict<text, RepresentationSourceContextV1>,
+    name: text,
+    module: HirModule
+) -> [RepresentationDeclarationV1]:
+    val bind_scoped: bool = driver_hir_loop_aux_scope_begin_v1("representation-bind", name)
+    var declarations: [RepresentationDeclarationV1] = representation_bind_module_facts_v1(
+        contexts, name, module)
+    if bind_scoped:
+        val paused = transient_scope_pause()
+        val owned = paused and transient_promote(declarations)
+        val ended = transient_scope_end()
+        if not paused or not owned or not ended:
+            eprint("[hir-loop-scope] WARNING representation-bind promotion failed (paused={paused} owned={owned} ended={ended}); recomputing UNSCOPED: module={name}")
+            declarations = representation_bind_module_facts_v1(contexts, name, module)
+    declarations
+
+fn driver_streaming_representation_receipt_scoped_v1(
+    name: text,
+    module: HirModule,
+    strictness: AssuranceStrictness
+) -> HirTypecheckReceiptV1:
+    val receipt_scoped: bool = driver_hir_loop_aux_scope_begin_v1("representation-receipt", name)
+    var receipt: HirTypecheckReceiptV1 = collect_module_representation_receipt_v1(
+        name, module, strictness)
+    if receipt_scoped:
+        val paused = transient_scope_pause()
+        val owned = paused and transient_promote(receipt) and
+            transient_promote(receipt.messages) and
+            transient_promote(receipt.warnings) and
+            transient_promote(receipt.errors)
+        val ended = transient_scope_end()
+        if not paused or not owned or not ended:
+            eprint("[hir-loop-scope] WARNING representation-receipt promotion failed (paused={paused} owned={owned} ended={ended}); recomputing UNSCOPED: module={name}")
+            receipt = collect_module_representation_receipt_v1(name, module, strictness)
+    receipt
+
+fn driver_streaming_layout_projection_v1(
+    logical_name: text,
+    path: text,
+    structs: Dict<SymbolId, HirStruct>,
+    symbols: SymbolTable
+) -> ValueStructLayoutModuleV1:
+    val layout_scoped: bool = driver_hir_loop_aux_scope_begin_v1("layout-projection", logical_name)
+    var layout_projection: ValueStructLayoutModuleV1 = value_struct_layout_declarations_v1(
+        logical_name, path, structs, symbols)
+    if layout_scoped:
+        val layout_paused = transient_scope_pause()
+        val layout_owned = layout_paused and transient_promote(layout_projection) and
+            transient_promote(layout_projection.structs) and
+            transient_promote(layout_projection.struct_symbols)
+        val layout_ended = transient_scope_end()
+        if not layout_paused or not layout_owned or not layout_ended:
+            eprint("[hir-loop-scope] WARNING layout projection promotion failed (paused={layout_paused} owned={layout_owned} ended={layout_ended}); recomputing UNSCOPED: module={logical_name}")
+            layout_projection = value_struct_layout_declarations_v1(
+                logical_name, path, structs, symbols)
+    layout_projection
 
 fn driver_hir_abi_interface_trace_enabled() -> bool:
     driver_phase_trace_enabled() and (env_get("SIMPLE_HIR_ABI_INTERFACE_TRACE")) == "1"
@@ -639,7 +713,13 @@ impl CompilerDriver:
         self.capture_native_parsed_objectless_v1(parsed_code_less, source)
         Ok(hir_module)
 
-    me lower_streaming_surface_source(lowering: HirLowering, source: SourceFile, is_entry: bool) -> Result<HirModule, text>:
+    me lower_streaming_surface_source(
+        lowering: HirLowering, source: SourceFile, is_entry: bool,
+        interface_only: bool = false, cache_key: text = "",
+        parser_binding: text = "", library_mode: text = "",
+        representation_contexts: Dict<text, RepresentationSourceContextV1> = {}
+    ) -> Result<HirModule, text>:
+        _streaming_miss_residency_reset_v1()
         self.ctx.directory_aspect_semantics_v2.remove(source.path)
         val parser_generation = parser_initialization_generation_v1()
         if not rt_transient_array_scope_begin():
@@ -674,9 +754,47 @@ impl CompilerDriver:
             return Err(driver_finish_failed_parse_scope(source.path, reverse_token))
         val flat_row_count_before = bootstrap_hir_module_count()
         val parsed_code_less = driver_native_parsed_module_has_no_runtime_body_v1(module)
-        val hir_module: HirModule = lowering.lower_parser_module_unstub(module, is_entry)
+        var hir_module: HirModule = lowering.lower_parser_module_unstub(module, is_entry)
         val aspect_semantic = driver_directory_aspect_semantic_v2(self.ctx, hir_module,
             source.path, source.content, lowering.lowering_error_count())
+        var miss_interface_applied = false
+        var miss_cache_stored = false
+        var miss_dropped_bodies: i64 = 0
+        var miss_rep_receipt: HirTypecheckReceiptV1? = None
+        if interface_only:
+            var miss_warnings: [text] = []
+            var miss_has_fatal = false
+            val miss_error_count: i64 = lowering.lowering_error_count()
+            var miss_err_idx: i64 = 0
+            while miss_err_idx < miss_error_count:
+                if lowering.lowering_error_is_recovered_at(miss_err_idx):
+                    miss_warnings.push(lowering.lowering_error_message_at(
+                        miss_err_idx, source.module_name))
+                else:
+                    miss_has_fatal = true
+                miss_err_idx = miss_err_idx + 1
+            if not miss_has_fatal:
+                if (env_get("SIMPLE_HIR_CODEC_ROUNDTRIP")) == "1":
+                    val hir_round_trip = hir_codec_roundtrip_selfcheck(hir_module)
+                    print hir_codec_roundtrip_line(hir_round_trip, source.path)
+                    hir_module = hir_round_trip.module
+                val parser_record = if parser_binding != "":
+                    (if parsed_code_less: "objectless:" else: "bodyful:") + parser_binding
+                else:
+                    ""
+                if cache_key != "" and hir_cache_enabled() and parser_record != "":
+                    miss_cache_stored = hir_cache_store_encoded_in_owned_scope(
+                        cache_key, hir_encoded_body_v1(hir_module),
+                        miss_warnings, parser_record, library_mode)
+                val rep_decls = representation_bind_module_facts_v1(
+                    representation_contexts, source.module_name, hir_module)
+                hir_module.representation_declarations = rep_decls
+                miss_rep_receipt = Some(collect_module_representation_receipt_v1(
+                    source.module_name, hir_module, self.ctx.assurance_policy.strictness))
+                val (projected_hir, dropped_count) = hir_module_interface_only_v1(hir_module)
+                hir_module = projected_hir
+                miss_dropped_bodies = dropped_count
+                miss_interface_applied = true
         # Keep the scope active through the complete lowering. The reparsed AST
         # and all lowering scratch graphs are transient; only the canonical HIR,
         # its diagnostics, and frontend registries escape this file boundary.
@@ -693,6 +811,25 @@ impl CompilerDriver:
             driver_rollback_flat_hir_row_or_abort(flat_row_count_before)
             val _ended = driver_abort_reverse_reference_parse_scope_v1(reverse_token)
             return Err("HIR ownership promotion failed for {source.path}")
+        if miss_interface_applied and not rt_transient_heap_promote(hir_module.representation_declarations):
+            driver_rollback_flat_hir_row_or_abort(flat_row_count_before)
+            val _ended = driver_abort_reverse_reference_parse_scope_v1(reverse_token)
+            return Err("HIR representation declarations ownership promotion failed for {source.path}")
+        if not hir_cache_promote_diagnostic_owner_v1():
+            driver_rollback_flat_hir_row_or_abort(flat_row_count_before)
+            val _ended = driver_abort_reverse_reference_parse_scope_v1(reverse_token)
+            return Err("HIR cache diagnostic ownership promotion failed for {source.path}")
+        var rep_receipt_owned = true
+        if val Some(rep_receipt) = miss_rep_receipt:
+            rep_receipt_owned = rt_transient_heap_promote(miss_rep_receipt) and
+                rt_transient_heap_promote(rep_receipt) and
+                rt_transient_heap_promote(rep_receipt.messages) and
+                rt_transient_heap_promote(rep_receipt.warnings) and
+                rt_transient_heap_promote(rep_receipt.errors)
+        if not rep_receipt_owned:
+            driver_rollback_flat_hir_row_or_abort(flat_row_count_before)
+            val _ended = driver_abort_reverse_reference_parse_scope_v1(reverse_token)
+            return Err("HIR representation receipt ownership promotion failed for {source.path}")
         if not lowering.promote_diagnostics_transient_owner():
             driver_rollback_flat_hir_row_or_abort(flat_row_count_before)
             val _ended = driver_abort_reverse_reference_parse_scope_v1(reverse_token)
@@ -721,6 +858,10 @@ impl CompilerDriver:
         if val observed = aspect_semantic:
             self.ctx.directory_aspect_semantics_v2[source.path] = observed
         self.capture_native_parsed_objectless_v1(parsed_code_less, source)
+        _streaming_miss_interface_applied_v1 = miss_interface_applied
+        _streaming_miss_cache_stored_v1 = miss_cache_stored
+        _streaming_miss_dropped_bodies_v1 = miss_dropped_bodies
+        _streaming_miss_rep_receipt_v1 = miss_rep_receipt
         Ok(hir_module)
 
     me lower_streaming_hir_shard_transaction_v1(
@@ -1488,6 +1629,7 @@ impl CompilerDriver:
                 2, 6, 0, hir_cache_hits(), "running")
             var hir_module: HirModule = nil
             var hir_cache_stored: bool = hir_stream_cached.is_some()
+            var miss_prebound_receipt: HirTypecheckReceiptV1? = None
             if hir_stream_cached.is_some():
                 self.capture_native_parsed_objectless_v1(hir_cache_last_parser_objectless(), source)
                 # A cached HIR root is already persistent; preserve the reset
@@ -1531,7 +1673,9 @@ impl CompilerDriver:
                 val lower_result: Result<HirModule, text> = if hir_ice_gate != "":
                     Err(ice_boundary_fail(source.module_name, source.path, "hir_lower", "", hir_ice_gate) + " ({source.path})")
                 else:
-                    self.lower_streaming_surface_source(lowering, source, is_requested_bootstrap_entry)
+                    self.lower_streaming_surface_source(lowering, source, is_requested_bootstrap_entry,
+                        hir_stream_interface_only, hir_stream_key, hir_stream_binding,
+                        self.ctx.options.library_mode, representation_contexts)
                 if hir_ice_gate == "":
                     ice_boundary_module_done(source.module_name, "hir_lower")
                 if lower_result.is_err():
@@ -1630,19 +1774,33 @@ impl CompilerDriver:
                         return false
                     hir_loop_pos = hir_loop_pos + 1
                     continue
-                if (env_get("SIMPLE_HIR_CODEC_ROUNDTRIP")) == "1":
-                    val hir_round_trip = hir_codec_roundtrip_selfcheck(hir_module)
-                    print hir_codec_roundtrip_line(hir_round_trip, source.path)
-                    hir_module = hir_round_trip.module
-                if hir_stream_key != "":
-                    val parser_record = self.native_parser_cache_record_v1(hir_stream_key, source, source_index)
-                    if parser_record != "" and hir_cache_store(hir_stream_key, hir_module, hir_module_warnings, parser_record, self.ctx.options.library_mode):
+                val miss_interface_applied = _streaming_miss_interface_applied_v1
+                val miss_cache_stored = _streaming_miss_cache_stored_v1
+                val miss_dropped_bodies = _streaming_miss_dropped_bodies_v1
+                miss_prebound_receipt = _streaming_miss_rep_receipt_v1
+                _streaming_miss_residency_reset_v1()
+                if miss_interface_applied:
+                    if miss_cache_stored:
                         hir_shard_lowered = hir_shard_lowered + 1
                         hir_cache_stored = true
-            hir_module.representation_declarations = representation_bind_module_facts_v1(
-                representation_contexts, source.module_name, hir_module)
-            val representation_receipt = collect_module_representation_receipt_v1(
-                source.module_name, hir_module, self.ctx.assurance_policy.strictness)
+                    hir_cache_note_interface_only_bodies_dropped_v1(miss_dropped_bodies)
+                else:
+                    if (env_get("SIMPLE_HIR_CODEC_ROUNDTRIP")) == "1":
+                        val hir_round_trip = hir_codec_roundtrip_selfcheck(hir_module)
+                        print hir_codec_roundtrip_line(hir_round_trip, source.path)
+                        hir_module = hir_round_trip.module
+                    if hir_stream_key != "":
+                        val parser_record = self.native_parser_cache_record_v1(hir_stream_key, source, source_index)
+                        if parser_record != "" and hir_cache_store(hir_stream_key, hir_module, hir_module_warnings, parser_record, self.ctx.options.library_mode):
+                            hir_shard_lowered = hir_shard_lowered + 1
+                            hir_cache_stored = true
+            val representation_receipt = if miss_prebound_receipt.?:
+                miss_prebound_receipt.unwrap()
+            else:
+                hir_module.representation_declarations = driver_streaming_representation_bind_scoped_v1(
+                    representation_contexts, source.module_name, hir_module)
+                driver_streaming_representation_receipt_scoped_v1(
+                    source.module_name, hir_module, self.ctx.assurance_policy.strictness)
             publish_module_typecheck_receipt_v1(self.ctx, representation_receipt)
             if representation_receipt.errors.len() > 0:
                 if hir_stream_terminal_due and not hir_shard_finish(source.path, "FAILED", false):
@@ -1662,6 +1820,10 @@ impl CompilerDriver:
                 hir_shard_guard_block("HIR completion receipt publication failed")
                 self.ctx.add_error("HIR completion receipt publication failed")
                 return false
+            if hir_residency_any_armed_v1() and not hir_stream_cached.is_some():
+                mir_shard_hir_residency_note_v1(source.path, source.module_name, hir_stream_key,
+                    hir_stream_binding, self.ctx.options.library_mode,
+                    if hir_stream_interface_only: "interface" else: "full")
             driver_log_typed_hir_abi_interface_v1(hir_module, source.path)
             lowered_by_surface[surface_index] = hir_module
             progress_hir_done = progress_hir_done + 1
@@ -1679,7 +1841,7 @@ impl CompilerDriver:
             # surface name preserves the defining-module provenance.
             validation_module_keys.push(
                 surfaces.surfaces[surface_index].logical_name)
-            validation_module_values.push(value_struct_layout_declarations_v1(
+            validation_module_values.push(driver_streaming_layout_projection_v1(
                 surfaces.surfaces[surface_index].logical_name,
                 source.path, hir_module.structs,
                 hir_module.symbols))
@@ -1910,8 +2072,11 @@ impl CompilerDriver:
         self.ctx.aop_source_epoch_v2 = join_point_attr_begin_epoch_v2()
         self.ctx.aop_snapshot_captured_v2 = false
         self.ctx.aop_directory_snapshots_v2 = []
-        val retained_residency_line = mir_shard_hir_residency_retained_route_line_v1(
+        val retained_residency_flag = file_worker_unit_interface_hir_flag_v1(
+            env_get(FILE_WORKER_INTERFACE_HIR_ENV_V1) ?? "",
             env_get(MIR_SHARD_INTERFACE_HIR_ENV_V1) ?? "")
+        val retained_residency_line = mir_shard_hir_residency_retained_route_line_v1(
+            retained_residency_flag)
         if retained_residency_line != "":
             print retained_residency_line
         if self.ctx.sources.len() > 0 and driver_dict_entry_count(self.ctx.modules) == 0:
