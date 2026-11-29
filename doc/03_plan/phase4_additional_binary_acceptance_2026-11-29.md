@@ -194,3 +194,20 @@ and drive; all ownership/key/loser rejection assertions remain. The changed
 nine-test suite passed once. That failed job supplies no native claim evidence.
 The corrected candidate must execute the actual probe before any path
 hypothesis or publication repair is claimed as confirmed.
+
+Corrected run 46271353028 compiled and executed the production-owner native
+probe on both Windows ABIs. Both relative plain claims passed; both relative
+fork claims returned publication error -3 on a 283-character relative marker
+path (302 absolute). Both absolute cases passed. Each actual two-process CAS
+had one winner and one held-by-other loser, matching durable records and
+cleaned loser indices. Overall diagnostic FAIL correctly preserves the raw
+relative-fork limitation. This confirms the path hypothesis in the unchanged
+claim owner; it is not embedded-RC68 execution or compiler admission.
+
+Tool recipes now bind and retain absolute native cache paths while the
+coordinator source fix is implemented. T32 MCP's controlled absolute attempt
+hit a distinct frontend AV before MIR publication, so it did not test this
+publication boundary. CLI, Serial MCP and SJ previously reached that boundary
+and can now exercise the recipe change. The test runner also needs its
+separate interpreter-capable compiler after compilation. No worker/resource,
+hash, ownership, no-replace or admission gate is relaxed.
