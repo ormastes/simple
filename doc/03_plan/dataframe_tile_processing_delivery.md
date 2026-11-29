@@ -82,6 +82,8 @@ The [disabled live-services receipt](evidence/processing_vulkan_live_overlay_dis
 
 ### Collection source qualification
 
+The [native array binding provenance receipt](evidence/processing_inferred_array_binding_provenance_aarch64_2026-11-30.sdn) preserves the flat Array<Any> hint for an unannotated literal while the rich AST still marks the binding inferred. Written erased and typed array annotations retain their identity after the flat pool restore. The result is a parser and cache qualification. Authored query execution remains a separate gate.
+
 Extend the DF operator matrix with arrays, the standard mutable record list, a project class with the same layout, a project source that mirrors a standard-library path, a borrowed view, and a stateful iterator. Check receiver evaluation count, visit order, the declared result schema, diagnostic behavior, and O0 versus optimized parity. Add an iterator trace for the first element, each step, and an explicit bound. Check that inferred field reads on a mutable or borrowed source require proof before the planner may use direct-array recipes.
 
 For a range filter that reads `points` twice and a following projection of `rank`, require original-source paths `[points, rank]` in first-read order. Require `[points]` plus the whole-row forwarding flag for the filter result alone. Use two paths with the same nested terminal declaration to detect incorrect deduplication. Replacing the live record declaration or introducing an opaque stage must suppress the source-read summary. Compare optimized results and source reads before using these facts for scan pruning or device transfer.
