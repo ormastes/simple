@@ -89,11 +89,11 @@ Phone readability comes from two pieces, both emitted by the renderer:
    Without `width=device-width` mobile WebKit lays out at ~980px and shrinks the
    whole page, making everything tiny.
 2. **Responsive `@media` CSS** — `generate_css` appends breakpoints keyed to the
-   planned `LayoutProfile` size classes in `common/ui/profile.spl`:
-   - **compact** (`<= 600px`, phone): single column, full-bleed panels, 16px base
-     font (also stops iOS input-focus zoom), 44px touch targets, stacked rows.
-   - **regular** (`601–1200px`, tablet): 2-column grid.
-   - **expanded** (`> 1200px`, desktop): default multi-column layout.
+   `LayoutProfile` size classes in `common/ui/profile.spl` (`600/840` width, `480/900` height):
+   - **compact** (`< 600px` width, phone portrait; or `< 480px` height): single column, full-bleed panels, 16px base
+     font (also stops iOS input-focus zoom), 44pt iOS / 48dp Android touch targets, bottom nav (or rail when height `< 480px`).
+   - **regular** (`600–839px` width; `480–899px` height): navigation rail / 2-column grid.
+   - **expanded** (`>= 840px` width; `>= 900px` height): persistent sidebar / multi-column layout.
 
 The webview applies the size class from its real device width, so this needs no
 server-side viewport plumbing. `common/ui/profile.spl` exposes the same
@@ -160,7 +160,7 @@ by default):
 
 ```sh
 export ANDROID_HOME=~/Library/Android/sdk
-export NDK_HOME="$ANDROID_HOME/ndk/27.0.12077973"
+export NDK_HOME="$ANDROID_HOME/ndk/28.0.13004108"  # NDK r28+ for 16 KB ELF alignment
 export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
 ```
 

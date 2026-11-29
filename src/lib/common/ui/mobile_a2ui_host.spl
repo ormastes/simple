@@ -1,0 +1,437 @@
+#![allow(primitive_api)] # Pure A2UI mobile host uses integer dimensions, scale permille, revisions, and timestamps
+# Unified A2UI Mobile Host
+#
+# Adapts shared A2UI v1.0 surfaces to FormFactorProfile (600/840 width and
+# 480/900 height breakpoints -> bottom / rail / sidebar navigation) and
+# implements EmbeddedApplication identically across TauriWebView,
+# PureSimpleVulkan, PureSimpleMetal, and PureSimpleWasm.
+#
+# Layering invariant: ZERO I/O, ZERO SFFI/extern fn, ZERO compiler/os/gc_async_mut imports.
+
+use common.ui.embedded_runtime.{
+    EMBEDDED_RUNTIME_ABI_VERSION,
+    EmbeddedExecutionMode,
+    MobilePlatformTarget,
+    MobileGuiBackendKind,
+    AppConfig,
+    AppSession,
+    AppEvent,
+    EventResult,
+    FrameRequest,
+    FrameResult,
+    SuspendResult,
+    ResumeResult,
+    StateSnapshot,
+    EmbeddedApplication,
+    app_config_new,
+    app_session_new,
+    event_result_new,
+    frame_result_ok,
+    frame_result_err,
+    suspend_result_new,
+    resume_result_new,
+    state_snapshot_new,
+    embedded_execution_allowed_for_store,
+    mobile_platform_target_label,
+    mobile_gui_backend_label
+}
+use common.ui.profile.{SizeClass, Orientation}
+use common.ui.viewport.{new_viewport}
+use common.ui.form_factor.{DeviceClass, FormFactorProfile, compute_form_factor, min_touch_target}
+use common.ui.adaptive_scaffold.{NavItem, adaptive_nav_scaffold}
+use common.ui.widget.{WidgetNode, UITree}
+use common.ui.builder.{label}
+use common.ui.mobile_services.{
+    MobileBackStack,
+    MobilePerformanceBudget,
+    mobile_performance_budget_60hz
+}
+use std.common.ui.a2ui.types.{A2uiSurfaceOp, A2uiValue, A2uiObjectEntry, A2uiArgPresence}
+use std.common.ui.a2ui.catalog.{a2ui_basic_catalog}
+use std.common.ui.a2ui.surface_state.{
+    A2uiSurfaceRegistry,
+    A2uiSurfaceState,
+    a2ui_surface_to_ui_tree,
+    a2ui_surface_to_html_fragment
+}
+
+# ============================================================================
+# Responsive Adaptation Contract
+# ============================================================================
+
+pub struct MobileA2uiLayoutAdaptation:
+    form_factor: FormFactorProfile
+    nav_pattern: text
+    horizontal_class: SizeClass
+    vertical_class: SizeClass
+    min_touch_target_px: i32
+    two_pane: bool
+    backend_kind: MobileGuiBackendKind
+
+fn _platform_hint_for_target(platform: MobilePlatformTarget) -> text:
+    match platform:
+        case MobilePlatformTarget.Ios: "ios"
+        case MobilePlatformTarget.Android: "android"
+        case MobilePlatformTarget.Desktop: "linux"
+        case MobilePlatformTarget.SimpleOs: "simpleos"
+
+fn _is_touch_target(platform: MobilePlatformTarget) -> bool:
+    match platform:
+        case MobilePlatformTarget.Ios: true
+        case MobilePlatformTarget.Android: true
+        case MobilePlatformTarget.Desktop: false
+        case MobilePlatformTarget.SimpleOs: false
+
+pub fn mobile_a2ui_backend_supported(backend: MobileGuiBackendKind) -> bool:
+    """Return true for the 4 unified A2UI mobile presentation backends (plus SoftwareCpu fallback)."""
+    match backend:
+        case MobileGuiBackendKind.TauriWebView: true
+        case MobileGuiBackendKind.PureSimpleVulkan: true
+        case MobileGuiBackendKind.PureSimpleMetal: true
+        case MobileGuiBackendKind.PureSimpleWasm: true
+        case MobileGuiBackendKind.SoftwareCpu: true
+
+pub fn mobile_a2ui_select_nav_pattern(ff: FormFactorProfile) -> text:
+    """Select bottom / rail / sidebar from FormFactorProfile (600/840 width, 480/900 height).
+
+    - Expanded width (>= 840) unless Phone in Landscape -> sidebar
+    - Phone in Landscape or height Compact (< 480)       -> rail
+    - Regular width (600..839)                           -> rail
+    - Compact width (< 600) and height >= 480            -> bottom
+    """
+    if ff.device == DeviceClass.Phone and ff.layout.orientation == Orientation.Landscape:
+        return "rail"
+    if ff.layout.horizontal == SizeClass.Compact:
+        if ff.layout.vertical == SizeClass.Compact:
+            return "rail"
+        return "bottom"
+    if ff.layout.horizontal == SizeClass.Regular:
+        return "rail"
+    "sidebar"
+
+pub fn mobile_a2ui_adapt_form_factor(
+    platform: MobilePlatformTarget,
+    backend: MobileGuiBackendKind,
+    width: i64,
+    height: i64,
+    scale_permille: i64
+) -> MobileA2uiLayoutAdaptation:
+    """Adapt viewport dimensions to FormFactorProfile identically regardless of GUI backend."""
+    val safe_w = if width > 0: width as i32 else: 1
+    val safe_h = if height > 0: height as i32 else: 1
+    val safe_scale = if scale_permille > 0: scale_permille as i32 else: 1000
+    val vp = new_viewport(safe_w, safe_h, "gui")
+    val ff = compute_form_factor(vp, _platform_hint_for_target(platform), _is_touch_target(platform), safe_scale)
+    val pattern = mobile_a2ui_select_nav_pattern(ff)
+    val touch_px = min_touch_target(ff.device, ff.platform)
+    val two_pane = ff.layout.horizontal == SizeClass.Expanded and not (ff.device == DeviceClass.Phone and ff.layout.orientation == Orientation.Landscape)
+    MobileA2uiLayoutAdaptation(
+        form_factor: ff,
+        nav_pattern: pattern,
+        horizontal_class: ff.layout.horizontal,
+        vertical_class: ff.layout.vertical,
+        min_touch_target_px: touch_px,
+        two_pane: two_pane,
+        backend_kind: backend
+    )
+
+# ============================================================================
+# Unified A2UI Mobile Host
+# ============================================================================
+
+fn _count_widget_nodes(node: WidgetNode) -> i64:
+    var total: i64 = 1
+    var i = 0
+    val children = node.children()
+    while i < children.len():
+        total = total + _count_widget_nodes(children[i])
+        i = i + 1
+    total
+
+pub class MobileA2uiHost:
+    owner_id: text
+    active_surface_id: text
+    config: AppConfig
+    session: AppSession
+    registry: A2uiSurfaceRegistry
+    nav_items: [NavItem]
+    back_stack: MobileBackStack
+    budget: MobilePerformanceBudget
+    adaptation: MobileA2uiLayoutAdaptation
+    revision: i64
+    frame_count: i64
+    dirty: bool
+    last_action: text
+    last_snapshot_token: text
+    shut_down: bool
+
+    static fn new(owner_id: text, surface_id: text, nav_items: [NavItem]) -> MobileA2uiHost:
+        """Create a unified A2UI mobile host for one owner and active surface ID."""
+        val default_cfg = app_config_new(
+            owner_id,
+            "src/lib/common/ui/mobile_a2ui_host.spl",
+            MobilePlatformTarget.Android,
+            MobileGuiBackendKind.TauriWebView,
+            EmbeddedExecutionMode.AotCompiled,
+            390,
+            844,
+            3000
+        )
+        val adapt = mobile_a2ui_adapt_form_factor(
+            default_cfg.platform,
+            default_cfg.gui_backend,
+            default_cfg.width,
+            default_cfg.height,
+            default_cfg.scale_permille
+        )
+        var stack = MobileBackStack.new()
+        stack.push(surface_id, "Root", "rev-0", false)
+        MobileA2uiHost(
+            owner_id: owner_id,
+            active_surface_id: surface_id,
+            config: default_cfg,
+            session: app_session_new(1, default_cfg, false),
+            registry: A2uiSurfaceRegistry.new(a2ui_basic_catalog()),
+            nav_items: nav_items,
+            back_stack: stack,
+            budget: mobile_performance_budget_60hz(),
+            adaptation: adapt,
+            revision: 0,
+            frame_count: 0,
+            dirty: true,
+            last_action: "",
+            last_snapshot_token: "",
+            shut_down: false
+        )
+
+    me init_session(config: AppConfig) -> AppSession:
+        """Initialize the mobile host session, checking store execution policy."""
+        val allowed = embedded_execution_allowed_for_store(config.platform, config.execution_mode)
+        self.config = config
+        self.adaptation = mobile_a2ui_adapt_form_factor(
+            config.platform,
+            config.gui_backend,
+            config.width,
+            config.height,
+            config.scale_permille
+        )
+        self.session = app_session_new(1, config, allowed)
+        self.dirty = true
+        self.shut_down = false
+        self.session
+
+    me apply_a2ui_op(op: A2uiSurfaceOp) -> Result<i64, text>:
+        """Apply an A2UI v1.0 protocol operation in this host's isolated owner namespace."""
+        val gen = self.registry.apply_op(self.owner_id, op)?
+        self.revision = self.revision + 1
+        self.dirty = true
+        Ok(gen)
+
+    fn active_surface() -> A2uiSurfaceState?:
+        """Return the current active A2uiSurfaceState if created."""
+        self.registry.get_surface(self.owner_id, self.active_surface_id)
+
+    fn current_adaptation() -> MobileA2uiLayoutAdaptation:
+        """Return the active responsive FormFactorProfile adaptation."""
+        self.adaptation
+
+    me resize_viewport(width: i64, height: i64, scale_permille: i64) -> MobileA2uiLayoutAdaptation:
+        """Recompute FormFactorProfile and navigation adaptation after viewport or orientation change."""
+        self.config = app_config_new(
+            app_id: self.config.app_id,
+            entry_module: self.config.entry_module,
+            platform: self.config.platform,
+            gui_backend: self.config.gui_backend,
+            execution_mode: self.config.execution_mode,
+            width: width,
+            height: height,
+            scale_permille: scale_permille
+        )
+        self.adaptation = mobile_a2ui_adapt_form_factor(
+            self.config.platform,
+            self.config.gui_backend,
+            width,
+            height,
+            scale_permille
+        )
+        self.dirty = true
+        self.adaptation
+
+    fn build_adaptive_tree() -> Result<UITree, text>:
+        """Lower the active A2UI surface to SimpleUI and wrap with adaptive_nav_scaffold."""
+        val surface = match self.active_surface():
+            case Some(s): s
+            case None: return Err("missing_active_surface:" + self.active_surface_id)
+        val lowered_tree = a2ui_surface_to_ui_tree(surface)?
+        val content_root = lowered_tree.root_node()
+        var scaffold_root = if self.nav_items.len() > 0:
+            adaptive_nav_scaffold(
+                "mobile_a2ui_" + self.active_surface_id,
+                self.nav_items,
+                content_root,
+                self.adaptation.form_factor
+            )
+        else:
+            var wrapped = content_root
+            wrapped = wrapped.set_prop("nav_pattern", self.adaptation.nav_pattern)
+            wrapped
+        scaffold_root = scaffold_root.set_prop("nav_pattern", self.adaptation.nav_pattern)
+        scaffold_root = scaffold_root.set_prop("a2ui_surface", self.active_surface_id)
+        scaffold_root = scaffold_root.set_prop("mobile_backend", mobile_gui_backend_label(self.config.gui_backend))
+        scaffold_root = scaffold_root.set_prop("min_touch_target", "{self.adaptation.min_touch_target_px}")
+        Ok(UITree.new(scaffold_root))
+
+    fn render_html_fragment() -> text:
+        """Render the active A2UI surface to an HTML fragment for TauriWebView hosts."""
+        match self.active_surface():
+            case Some(s): a2ui_surface_to_html_fragment(s)
+            case None: "<div class=\"a2ui-surface a2ui-surface-missing\">missing_surface</div>"
+
+    fn state_digest() -> text:
+        """Return a backend-neutral state digest for cross-backend parity checks."""
+        val surf_info = match self.active_surface():
+            case Some(s):
+                "gen=" + s.generation.to_string() + ",comps=" + s.components.len().to_string() + ",data=" + s.data_model.len().to_string()
+            case None:
+                "gen=0,comps=0,data=0"
+        val plat = mobile_platform_target_label(self.config.platform)
+        val h_cls = self.adaptation.horizontal_class.to_wire()
+        val v_cls = self.adaptation.vertical_class.to_wire()
+        "plat=" + plat + "|nav=" + self.adaptation.nav_pattern + "|h=" + h_cls + "|v=" + v_cls +
+            "|rev=" + self.revision.to_string() + "|action=" + self.last_action + "|" + surf_info
+
+    me handle_event(event: AppEvent) -> EventResult:
+        """Process a mobile UI/navigation/A2UI event and update host state."""
+        if event.event_kind == "resize":
+            val next_w = if event.x > 0: event.x else: self.config.width
+            val next_h = if event.y > 0: event.y else: self.config.height
+            self.resize_viewport(next_w, next_h, self.config.scale_permille)
+            self.revision = self.revision + 1
+            self.last_action = "resize:" + self.adaptation.nav_pattern
+            return event_result_new(true, true, self.state_digest(), self.last_action)
+
+        if event.event_kind == "navigate":
+            val route = if event.target_id != "": event.target_id else: event.payload
+            if route == "":
+                return event_result_new(false, false, self.state_digest(), "")
+            self.back_stack.push(route, route, "rev-" + self.revision.to_string(), false)
+            self.revision = self.revision + 1
+            self.dirty = true
+            self.last_action = "navigate:" + route
+            return event_result_new(true, true, self.state_digest(), self.last_action)
+
+        if event.event_kind == "back":
+            val pop_res = self.back_stack.pop()
+            if pop_res.popped or pop_res.intercepted:
+                self.revision = self.revision + 1
+                self.dirty = true
+                self.last_action = if pop_res.intercepted: "back_intercepted" else: "back:" + pop_res.active_route_id
+                return event_result_new(true, true, self.state_digest(), self.last_action)
+            return event_result_new(false, false, self.state_digest(), "back_root")
+
+        if event.event_kind == "tap" or event.event_kind == "action":
+            val act_name = if event.payload != "": event.payload else: event.target_id
+            if act_name == "":
+                return event_result_new(false, false, self.state_digest(), "")
+            match self.active_surface():
+                case Some(_):
+                    val _ = self.registry.apply_op(self.owner_id, A2uiSurfaceOp.UpdateDataModel(
+                        surface_id: self.active_surface_id,
+                        path: "/last_action",
+                        value: A2uiArgPresence.Present(value: A2uiValue.Text(value: act_name))
+                    ))
+                case None:
+                    ()
+            self.revision = self.revision + 1
+            self.dirty = true
+            self.last_action = act_name
+            return event_result_new(true, true, self.state_digest(), act_name)
+
+        event_result_new(false, false, self.state_digest(), "")
+
+    me render_frame(request: FrameRequest) -> FrameResult:
+        """Render the adapted A2UI surface for the requested viewport/frame index."""
+        if request.width > 0 and request.height > 0:
+            if request.width != self.config.width or request.height != self.config.height:
+                self.resize_viewport(request.width, request.height, request.scale_permille)
+        match self.build_adaptive_tree():
+            case Ok(tree):
+                val cmd_count = _count_widget_nodes(tree.root_node())
+                self.frame_count = self.frame_count + 1
+                self.dirty = false
+                frame_result_ok(request.frame_index, 1, cmd_count)
+            case Err(err):
+                frame_result_err(request.frame_index, err)
+
+    me enter_suspend() -> SuspendResult:
+        """Suspend the host and capture a deterministic state snapshot token."""
+        val token = self.owner_id + ":" + self.active_surface_id + ":rev=" + self.revision.to_string()
+        self.session = AppSession(
+            session_id: self.session.session_id,
+            abi_version: EMBEDDED_RUNTIME_ABI_VERSION,
+            config: self.config,
+            initialized: self.session.initialized,
+            suspended: true
+        )
+        self.last_snapshot_token = token
+        suspend_result_new(true, true, token)
+
+    me restore_resume() -> ResumeResult:
+        """Resume the host from suspension and request a redraw."""
+        self.session = AppSession(
+            session_id: self.session.session_id,
+            abi_version: EMBEDDED_RUNTIME_ABI_VERSION,
+            config: self.config,
+            initialized: self.session.initialized,
+            suspended: false
+        )
+        self.dirty = true
+        resume_result_new(true, true, self.last_snapshot_token)
+
+    me close_host():
+        """Mark the host shut down and clear transient dirty state."""
+        self.shut_down = true
+        self.dirty = false
+
+impl EmbeddedApplication for MobileA2uiHost:
+    fn initialize(config: AppConfig) -> AppSession:
+        val allowed = embedded_execution_allowed_for_store(config.platform, config.execution_mode)
+        app_session_new(1, config, allowed)
+
+    fn dispatch(event: AppEvent) -> EventResult:
+        if event.event_kind == "resize":
+            val next_w = if event.x > 0: event.x else: self.config.width
+            val next_h = if event.y > 0: event.y else: self.config.height
+            val next_adapt = mobile_a2ui_adapt_form_factor(
+                self.config.platform,
+                self.config.gui_backend,
+                next_w,
+                next_h,
+                self.config.scale_permille
+            )
+            return event_result_new(true, true, self.state_digest(), "resize:" + next_adapt.nav_pattern)
+        if event.event_kind == "tap" or event.event_kind == "action":
+            val act_name = if event.payload != "": event.payload else: event.target_id
+            if act_name != "":
+                return event_result_new(true, true, self.state_digest(), act_name)
+        event_result_new(false, false, self.state_digest(), "")
+
+    fn render(request: FrameRequest) -> FrameResult:
+        match self.build_adaptive_tree():
+            case Ok(tree):
+                frame_result_ok(request.frame_index, 1, _count_widget_nodes(tree.root_node()))
+            case Err(err):
+                frame_result_err(request.frame_index, err)
+
+    fn suspend() -> SuspendResult:
+        val token = self.owner_id + ":" + self.active_surface_id + ":rev=" + self.revision.to_string()
+        suspend_result_new(true, true, token)
+
+    fn resume() -> ResumeResult:
+        resume_result_new(true, true, self.last_snapshot_token)
+
+    fn save_state() -> StateSnapshot:
+        state_snapshot_new(self.config.app_id, self.revision, self.state_digest())
+
+    fn shutdown():
+        pass_do_nothing
