@@ -88,3 +88,5 @@ The [cross-domain dataflow receipt](evidence/dataframe_tile_dataflow_2026-11-29.
 The Tile fixture also qualifies empty output rows and columns as zero-byte NoWork through all three configured profiles. A zero inner dimension still writes a nonempty output with the declared shape, including the expected zero values and the selected execution origin.
 
 The [CUDA hybrid dataflow receipt](evidence/cuda_hybrid_dataflow_2026-11-29.sdn) verifies the same canonical-copy workload on that additional profile. Both scans report CUDA predicate execution with host compaction. GEMM reports native CUDA. The final source record, transferred byte counts and SOSIX generations agree with the other profiles' fixture results.
+
+The [physical Vulkan overlay receipt](evidence/vulkan_source_overlay_processing_2026-11-29.sdn) exercises the configured opener with the actual Vulkan source overlay and no explicit provider argument at the application call site. The retained compiler consumed the ordered source roots from the selection contract. The new named-CLI admission path still has its own full compiler gate.
