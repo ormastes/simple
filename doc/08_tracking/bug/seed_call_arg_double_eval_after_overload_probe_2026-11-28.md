@@ -45,12 +45,15 @@ mut-container write-back next to a u8 argument was probed green on the fixed see
 Second source, fixed too: `capture_argument_places` (function_exec.rs) resolves
 each argument as a write-back place, and `resolve_place` evaluates index
 expressions, so `f(xs[c.next()])` ran `c.next()` twice on EVERY call path.
-`freeze_argument_places` now evaluates each side-effecting index once and
-rewrites it to the literal it produced (applied before the overload probe and
-in `exec_function_inner` / `exec_function_with_captured_env`), so
-`f(xs[c.next()])`, `f(xs[xs.len() - 1])` and `f(m[ks[0]])` keep write-back.
-When freezing would reorder side effects against an earlier impure argument
-the call keeps its written order and that argument gets no write-back.
+Places were also resolved for ALL arguments before any was evaluated, so
+`f(c.calls, xs[c.next()])` read `c.calls` after `c.next()` ran (pre-existing).
+Now one left-to-right pass (`evaluate_argument_with_place`, used by
+`bind_args_with_places` and by the overload probe) resolves each argument's
+place at its turn (indices run once) and, when an index is impure, reads the
+value through that place with the already-computed index values bound to
+hidden names. Values and places go to the `_with_values` entry points, so
+`f(xs[c.next()])`, `f(g(), grid[grid.len() - 1])` and `f(m[ks[0]])` keep
+write-back, an index of any value type works, and source order holds.
 
 Raw-args arms (mock, bitfield, class constructor, context, aliased extern,
 `Value::Constructor`) fail closed with an internal error (and a

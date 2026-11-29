@@ -1034,7 +1034,7 @@ pub(crate) fn call_value_as_callable(
 pub(crate) fn call_value_as_callable_once(
     val: Value,
     args: &[Argument],
-    pre: &mut Option<Vec<Value>>,
+    pre: &mut Option<PreArgs>,
     env: &mut Env,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
     classes: &mut HashMap<String, Arc<ClassDef>>,
@@ -1045,13 +1045,13 @@ pub(crate) fn call_value_as_callable_once(
     // so they are handled before the by-value match below takes ownership.
     if matches!(val, Value::Object { .. } | Value::ClassInstance(_)) {
         if pre.is_none() {
-            *pre = Some(
-                args.iter()
-                    .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
+            let values = args
+                .iter()
+                .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
+                .collect::<Result<Vec<_>, _>>()?;
+            *pre = Some((values, Vec::new()));
         }
-        let evaluated_args = pre.as_deref().unwrap_or(&[]);
+        let evaluated_args = pre.as_ref().map(|(values, _)| values.as_slice()).unwrap_or(&[]);
         return super::interpreter_control::call_method_if_exists(
             &val,
             "__call__",
@@ -1094,9 +1094,10 @@ pub(crate) fn call_value_as_callable_once(
                 core::aop_runtime::run_before(&def, env, functions, classes, enums, impl_methods)?;
             }
             let result = match pre.take() {
-                Some(values) => core::exec_function_with_values_and_captured_env(
+                Some((values, places)) => core::exec_function_with_values_and_captured_env(
                     &def,
                     values,
+                    places,
                     args,
                     env,
                     &captured_env_clone,
@@ -1128,7 +1129,7 @@ pub(crate) fn call_value_as_callable_once(
         } => {
             let mut captured_clone = Env::clone(&captured);
             let result = match pre.take() {
-                Some(values) => core::exec_lambda_with_values(
+                Some((values, _)) => core::exec_lambda_with_values(
                     &params,
                     &body,
                     args,
@@ -1174,7 +1175,7 @@ pub(crate) fn call_value_as_callable_once(
                 ));
             }
             let evaluated: Vec<Value> = match pre.take() {
-                Some(values) => values,
+                Some((values, _)) => values,
                 None => args
                     .iter()
                     .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
@@ -1278,11 +1279,15 @@ impl Drop for PhaseGuard {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Arguments the Priority-4 overload probe already evaluated (once, left to
+/// right), with the caller place each one was read from for `mut` write-back.
+pub(crate) type PreArgs = (Vec<Value>, Vec<Option<crate::interpreter::place::Place>>);
+
 /// Fail closed when a dispatch arm that only takes unevaluated `args` is
 /// reached after the Priority-4 overload probe already evaluated them:
 /// running the arm would evaluate every argument expression a second time.
 /// Bug: seed_call_arg_double_eval_after_overload_probe_2026-11-28.
-fn refuse_reevaluation(name: &str, arm: &str, pre: &Option<Vec<Value>>) -> Result<(), CompileError> {
+fn refuse_reevaluation(name: &str, arm: &str, pre: &Option<PreArgs>) -> Result<(), CompileError> {
     debug_assert!(pre.is_none(), "call `{name}` reached the {arm} arm with pre-evaluated arguments");
     if pre.is_some() {
         return Err(CompileError::semantic(format!(
@@ -1302,10 +1307,6 @@ fn evaluate_identifier_user_call(
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
     use crate::perf_counters::{self as pc, phase_end, phase_start};
-    // Side-effecting indices on argument places run once, here, so every
-    // priority below (overload probe included) sees pure arguments.
-    let frozen_args = core::freeze_argument_places(args, env, functions, classes, enums, impl_methods)?;
-    let args: &[Argument] = &frozen_args;
     let t = phase_start();
 
     // Priority 3.9: a LEXICAL local bound to a callable (`val resolve =
@@ -1334,14 +1335,14 @@ fn evaluate_identifier_user_call(
     // every later priority consumes them instead of evaluating `args` again.
     // Re-evaluating ran a side-effecting argument such as `reader.read_u8()`
     // twice. Bug: seed_call_arg_double_eval_after_overload_probe_2026-11-28.
-    let mut pre_evaluated: Option<Vec<Value>> = None;
+    let mut pre_evaluated: Option<PreArgs> = None;
     let overloads = FUNCTION_OVERLOADS.with(|cell| cell.borrow().get(name).cloned());
     if let Some(overloads) = overloads {
         if overloads.len() > 1 {
-            let evaluated_args: Vec<Value> = args
-                .iter()
-                .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
-                .collect::<Result<Vec<_>, _>>()?;
+            // One left-to-right pass: each argument is evaluated once and its
+            // caller place recorded at that moment, for the `mut` write-back.
+            let (evaluated_args, arg_places) =
+                core::evaluate_arguments_with_places(args, env, functions, classes, enums, impl_methods)?;
             // An explicit `use m.{name}` in the calling module binds the
             // call to m's definition; only when no such binding resolves
             // does the historical score/tie selection below apply.
@@ -1354,6 +1355,7 @@ fn evaluate_identifier_user_call(
                 let call_res = core::exec_function_with_values_and_writeback(
                     &func,
                     evaluated_args,
+                    arg_places,
                     args,
                     env,
                     functions,
@@ -1413,6 +1415,7 @@ fn evaluate_identifier_user_call(
                 let call_res = core::exec_function_with_values_and_writeback(
                     &func,
                     evaluated_args,
+                    arg_places,
                     args,
                     env,
                     functions,
@@ -1422,7 +1425,7 @@ fn evaluate_identifier_user_call(
                 );
                 return bdd::finish_spec_dsl_def(args, dsl, call_res);
             }
-            pre_evaluated = Some(evaluated_args);
+            pre_evaluated = Some((evaluated_args, arg_places));
         }
     }
 
@@ -1527,8 +1530,8 @@ fn evaluate_identifier_user_call(
         // never evaluated a second time (see `pre_evaluated`).
         let pre = pre_evaluated.take();
         let run = |env: &mut Env, functions: &mut HashMap<String, Arc<FunctionDef>>, classes: &mut HashMap<String, Arc<ClassDef>>| match pre {
-            Some(values) => core::exec_function_with_values_and_writeback(
-                &func, values, args, env, functions, classes, enums, impl_methods,
+            Some((values, places)) => core::exec_function_with_values_and_writeback(
+                &func, values, places, args, env, functions, classes, enums, impl_methods,
             ),
             None => core::exec_function(&func, args, env, functions, classes, enums, impl_methods, None),
         };

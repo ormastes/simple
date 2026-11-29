@@ -58,9 +58,9 @@ fn side_effecting_index_inside_an_argument_runs_once() {
 // a `len()` expression, or a nested index: the index runs once and the callee's
 // mutation still reaches that element (local fn = AST path, imported fn =
 // overload-probe path).
-const WB_LIB: &str = "pub class Box:\n    n: i64\n\npub fn bump_imported(mut b: Box):\n    b.n = b.n + 10\n\npub fn push_imported(mut xs: [i64]):\n    xs.push(9)\n";
+const WB_LIB: &str = "pub class Box:\n    n: i64\n\npub fn bump_imported(mut b: Box):\n    b.n = b.n + 10\n\npub fn push_imported(mut xs: [i64]):\n    xs.push(9)\n\npub fn push_after_imported(a: i64, mut xs: [i64]):\n    xs.push(9)\n";
 
-const WB_MAIN_HEAD: &str = "use arg_once_lib.{Ctr}\nuse wb_lib.{Box, bump_imported, push_imported}\n\nfn bump_local(mut b: Box):\n    b.n = b.n + 10\n\nfn push_local(mut xs: [i64]):\n    xs.push(9)\n\n";
+const WB_MAIN_HEAD: &str = "use arg_once_lib.{Ctr}\nuse wb_lib.{Box, bump_imported, push_imported, push_after_imported}\n\nfn bump_local(mut b: Box):\n    b.n = b.n + 10\n\nfn push_local(mut xs: [i64]):\n    xs.push(9)\n\nfn push_after_local(a: i64, mut xs: [i64]):\n    xs.push(9)\n\nfn zero() -> i64:\n    0\n\nfn pair(a: i64, b: i64) -> i64:\n    a * 10 + b\n\n";
 
 fn run_wb(body: &str) -> Result<i32, String> {
     let dir = tempdir().unwrap();
@@ -109,4 +109,24 @@ fn mut_param_write_back_through_a_nested_index() {
         );
         assert_eq!(run_wb(&body), Ok(21), "{push}");
     }
+}
+
+// Review repro: an earlier argument that is a call (`zero()`) must not cost
+// the later element argument its `mut` write-back. Base gives 2.
+#[test]
+fn mut_param_write_back_survives_an_earlier_call_argument() {
+    for push in ["push_after_local", "push_after_imported"] {
+        let body = format!(
+            "    var grid: [[i64]] = [[1], [2]]\n    {push}(zero(), grid[grid.len() - 1])\n    grid[1].len() * 10 + grid[0].len()\n"
+        );
+        assert_eq!(run_wb(&body), Ok(21), "{push}");
+    }
+}
+
+// Arguments run left to right: `c.calls` is read before `xs[c.next_byte() - 6]`
+// advances it, so pair sees 0 and index 1 -> 0 * 10 + 6, and calls == 1.
+#[test]
+fn arguments_evaluate_in_source_order() {
+    let body = "    val c = Ctr(calls: 0)\n    val xs: [i64] = [5, 6, 7]\n    val got = pair(c.calls, xs[c.next_byte() - 6])\n    got * 10 + c.calls\n";
+    assert_eq!(run_wb(body), Ok(61));
 }

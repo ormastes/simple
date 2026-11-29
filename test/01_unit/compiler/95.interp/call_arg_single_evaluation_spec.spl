@@ -29,11 +29,26 @@ Bug: doc/08_tracking/bug/seed_call_arg_double_eval_after_overload_probe_2026-11-
 """
 use std.spec.step
 use std.spec.*
-use test.fixtures.compiler.call_arg_single_evaluation_lib.{ByteCursor, Slot, hit_slot,
+use test.fixtures.compiler.call_arg_single_evaluation_lib.{ByteCursor, Slot, hit_slot, push_after,
     identity_tag, coverage_from_tag, tag_sum}
 
 fn fresh_cursor() -> ByteCursor:
     ByteCursor(data: [1, 2, 3], offset: 0, calls: 0)
+
+fn zero() -> i64:
+    0
+
+fn push_after_local(a: i64, mut xs: [i64]):
+    xs.push(9)
+
+fn pair(a: i64, b: i64) -> i64:
+    a * 10 + b
+
+var order_global: i64 = 0
+
+fn bump_global() -> i64:
+    order_global = order_global + 1
+    order_global
 
 describe "a side-effecting method call used directly as an argument":
     it "runs once when passed to an imported fn":
@@ -105,3 +120,40 @@ describe "write-back through an element chosen by a side-effecting index":
         var slots: [Slot] = [Slot(hits: 0), Slot(hits: 0), Slot(hits: 0)]
         hit_slot(slots[slots.len() - 1])
         expect(slots[2].hits).to_equal(1)
+
+describe "write-back after an earlier argument that is a call":
+    it "keeps the mutation when the callee is local":
+        step("push_after_local(zero(), grid[grid.len() - 1]) grows grid[1]")
+        var grid: [[i64]] = [[1], [2]]
+        push_after_local(zero(), grid[grid.len() - 1])
+        expect(grid[1].len()).to_equal(2)
+        expect(grid[0].len()).to_equal(1)
+
+    it "keeps the mutation when the callee is imported":
+        step("push_after(zero(), grid[grid.len() - 1]) grows grid[1]")
+        var grid: [[i64]] = [[1], [2]]
+        push_after(zero(), grid[grid.len() - 1])
+        expect(grid[1].len()).to_equal(2)
+        expect(grid[0].len()).to_equal(1)
+
+describe "arguments run in source order":
+    it "reads a field before a later index advances it":
+        step("pair(cursor.calls, xs[cursor.read_u8()]) sees calls == 0, then index 1")
+        val cursor = fresh_cursor()
+        val xs: [i64] = [5, 6, 7]
+        expect(pair(cursor.calls, xs[cursor.read_u8()])).to_equal(6)
+        expect(cursor.calls).to_equal(1)
+
+    it "reads a module global before a later index bumps it":
+        step("pair(order_global, xs[bump_global()]) sees 0, then index 1")
+        order_global = 0
+        val xs: [i64] = [5, 6, 7]
+        expect(pair(order_global, xs[bump_global()])).to_equal(6)
+        expect(order_global).to_equal(1)
+
+    it "accepts an index value of any type":
+        step("d[\"{cursor.read_u8()}\"] indexes by text and reads once")
+        val cursor = fresh_cursor()
+        val d: Dict<text, i64> = {"1": 4}
+        expect(identity_tag(d["{cursor.read_u8()}"])).to_equal(4)
+        expect(cursor.calls).to_equal(1)

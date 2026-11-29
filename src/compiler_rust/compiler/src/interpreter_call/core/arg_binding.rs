@@ -434,6 +434,53 @@ pub(crate) fn bind_args_with_injected(
     self_mode: SelfMode,
     injected: &HashMap<String, Value>,
 ) -> Result<HashMap<String, Value>, CompileError> {
+    bind_args_impl(params, args, outer_env, functions, classes, enums, impl_methods, self_mode, injected, None)
+}
+
+/// `bind_args`, also returning the caller place of each argument for the
+/// post-call `mut` write-back. Each argument is evaluated exactly once, in
+/// source order, and its place is resolved at that same moment (see
+/// `evaluate_argument_with_place`).
+#[allow(clippy::too_many_arguments)] // reason: mirrors bind_args
+pub(crate) fn bind_args_with_places(
+    params: &[Parameter],
+    args: &[Argument],
+    outer_env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+    self_mode: SelfMode,
+) -> Result<(HashMap<String, Value>, Vec<Option<crate::interpreter::place::Place>>), CompileError> {
+    let mut places = Vec::with_capacity(args.len());
+    let bound = bind_args_impl(
+        params,
+        args,
+        outer_env,
+        functions,
+        classes,
+        enums,
+        impl_methods,
+        self_mode,
+        &EMPTY_INJECTED,
+        Some(&mut places),
+    )?;
+    Ok((bound, places))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_args_impl(
+    params: &[Parameter],
+    args: &[Argument],
+    outer_env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+    self_mode: SelfMode,
+    injected: &HashMap<String, Value>,
+    mut places: Option<&mut Vec<Option<crate::interpreter::place::Place>>>,
+) -> Result<HashMap<String, Value>, CompileError> {
     let params_to_bind: Vec<_> = params
         .iter()
         .filter(|p| !(self_mode.should_skip_self() && p.name == METHOD_SELF))
@@ -519,6 +566,9 @@ pub(crate) fn bind_args_with_injected(
         if let Expr::Spread(inner) = &arg.value {
             // Evaluate the inner expression (should be variadic/array/tuple)
             let spread_val = evaluate_expr(inner, outer_env, functions, classes, enums, impl_methods)?;
+            if let Some(places) = places.as_deref_mut() {
+                places.push(None);
+            }
 
             // Extract values from spread
             let spread_values: Vec<Value> = match spread_val {
@@ -587,7 +637,21 @@ pub(crate) fn bind_args_with_injected(
             }
         } else {
             // Normal argument (not spread)
-            let val = evaluate_expr(&arg.value, outer_env, functions, classes, enums, impl_methods)?;
+            let val = match places.as_deref_mut() {
+                Some(places) => {
+                    let (val, place) = super::function_exec::evaluate_argument_with_place(
+                        &arg.value,
+                        outer_env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?;
+                    places.push(place);
+                    val
+                }
+                None => evaluate_expr(&arg.value, outer_env, functions, classes, enums, impl_methods)?,
+            };
             // Automatically await Promise arguments
             let val = await_value(val)?;
 
