@@ -1,0 +1,47 @@
+use std.spec.{describe, it, expect, fail}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence}
+use std.gc_async_mut.processing.dataframe_u32_scan.{ProcessingU32ColumnRows, ProcessingU32ColumnScanOwner}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+
+fn wait_for_strict_rows(column: ProcessingU32ColumnScanOwner, ticket: ProcessingTicket) -> Result<ProcessingU32ColumnRows, text>:
+    for attempt in 0..200000:
+        match column.observe(ticket)?:
+            case ProcessingObservation.Terminal(_): return column.take_rows(ticket)
+            case ProcessingObservation.Pending: pass
+            case ProcessingObservation.Unknown: return Err("strict Vulkan scan completion is unknown")
+    Err("strict Vulkan scan exceeded the completion bound")
+
+describe "Strict Vulkan DataFrame range through the configured SOSIX executor":
+    it "publishes stable source ordinals and proves compact native readback":
+        # @req PX-02 PX-04 PX-09 DF-01
+        expect(vulkan_init()).to_equal(true)
+        val session = SosixCapabilityRef(slot: 17, generation: 4)
+        val executor = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.VulkanStrict, 5).unwrap()
+        val column = ProcessingU32ColumnScanOwner.attach(executor, "VulkanSpecRow", "key").unwrap()
+        var keys: [u32] = []
+        for offset in 0..260:
+            val selected = offset == 127 or offset == 128 or offset == 259
+            keys.push(if selected: 0xffffffffu32 else: 1u32)
+        val first_row = 9000000000i64
+        val snapshot = column.publish(first_row, keys).unwrap()
+        val prepared = column.prepare(snapshot, 0xffffffffu32, 0xffffffffu32).unwrap()
+        val ticket = column.submit(prepared).unwrap()
+        val result = wait_for_strict_rows(column, ticket).unwrap()
+        expect(result.rows).to_equal([first_row + 127, first_row + 128, first_row + 259])
+        expect(result.origin).to_equal(ProcessingBackendOrigin.Vulkan)
+        expect(result.completion.completion.transferred).to_equal(24u64)
+        expect(result.device_readback_bytes.unwrap()).to_equal(16u64)
+        match result.device:
+            case ProcessingDeviceEvidence.Vulkan(identity):
+                expect(identity.device_uuid.len()).to_equal(32)
+                expect(identity.driver_uuid.len()).to_equal(32)
+            case _: fail("strict Vulkan result lacks physical device evidence")
+
+        expect(column.take_rows(ticket).is_err()).to_equal(true)
+        expect(column.shutdown()).to_equal(true)
+        expect(executor.shutdown()).to_equal(true)
+        expect(vulkan_shutdown()).to_equal(true)
