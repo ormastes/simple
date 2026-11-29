@@ -98,6 +98,17 @@ fn _mir_return_type_name(ret_type: MirType) -> text:
         case Unit | Nil: "unit"
         case _: "i64"
 
+fn _ret_type_kind_code(ret_type: text) -> i64:
+    """Map return type name to integer kind tag (1=i64, 2=f64, 3=bool, 4=text, 5=char, 6=unit/nil)."""
+    match ret_type:
+        case "i64" | "int": 1
+        case "f64" | "float": 2
+        case "bool": 3
+        case "text" | "string": 4
+        case "char": 5
+        case "nil" | "()" | "unit": 6
+        case _: 1
+
 # ============================================================================
 # JIT Interpreter Backend Implementation
 # ============================================================================
@@ -118,6 +129,7 @@ pub struct JitInterpreterBackend:
     call_counts: Dict<text, i32>      # Function name → call count
     jit_compiled: Set<text>           # Functions that are JIT-compiled
     jit_failed: Dict<text, text>      # Negative cache: fn_name → failure reason
+    jit_ret_kinds: Dict<text, i64>    # Cached return kind tags (1..6) for JIT-compiled fns
     compile_attempts: i64             # Number of JIT compilation attempts
     fallback_calls: i64               # Number of calls routed to interpreter fallback
     interp: InterpreterBackendImpl    # Reusable tree-walking fallback backend
@@ -256,54 +268,63 @@ fn _jit_clone_dict<K, V>(src: Dict<K, V>) -> Dict<K, V>:
     copy
 
 fn _seed_lowering_prescan_v1(dst: MirLowering, src: MirLowering) -> MirLowering:
+    # Only clone prescan tables that `lower_function(fn_)` can mutate
+    # (`struct_field_type_name` on struct literals, `enum_payload_struct_names`
+    # on enum payload literals, and `enum_variant_*` only if "Option" was not
+    # seeded). All remaining module-inventory prescan dicts are read-only
+    # during single-function JIT lowering and can be shared safely.
     var out = dst
-    out.composite_layout_digests = _jit_clone_dict(src.composite_layout_digests)
-    out.composite_layout_owner_counts = _jit_clone_dict(src.composite_layout_owner_counts)
-    out.struct_field_order = _jit_clone_dict(src.struct_field_order)
-    out.struct_field_order_conflict_warned = _jit_clone_dict(src.struct_field_order_conflict_warned)
-    out.struct_field_has_default = _jit_clone_dict(src.struct_field_has_default)
-    out.struct_field_default_expr = _jit_clone_dict(src.struct_field_default_expr)
-    out.class_type_names = _jit_clone_dict(src.class_type_names)
-    out.struct_field_type_ownership_key = _jit_clone_dict(src.struct_field_type_ownership_key)
+    out.composite_layout_digests = src.composite_layout_digests
+    out.composite_layout_owner_counts = src.composite_layout_owner_counts
+    out.struct_field_order = src.struct_field_order
+    out.struct_field_order_conflict_warned = src.struct_field_order_conflict_warned
+    out.struct_field_has_default = src.struct_field_has_default
+    out.struct_field_default_expr = src.struct_field_default_expr
+    out.class_type_names = src.class_type_names
+    out.struct_field_type_ownership_key = src.struct_field_type_ownership_key
     out.struct_field_type_name = _jit_clone_dict(src.struct_field_type_name)
-    out.struct_field_type_param = _jit_clone_dict(src.struct_field_type_param)
-    out.struct_field_over_type_param = _jit_clone_dict(src.struct_field_over_type_param)
-    out.struct_type_param_names = _jit_clone_dict(src.struct_type_param_names)
-    out.struct_field_repr_name = _jit_clone_dict(src.struct_field_repr_name)
-    out.struct_field_hir_type = _jit_clone_dict(src.struct_field_hir_type)
-    out.struct_bare_layout_owner = _jit_clone_dict(src.struct_bare_layout_owner)
-    out.struct_identity_layout_key = _jit_clone_dict(src.struct_identity_layout_key)
-    out.struct_field_array_element_type_name = _jit_clone_dict(src.struct_field_array_element_type_name)
-    out.struct_field_array_elem_type = _jit_clone_dict(src.struct_field_array_elem_type)
-    out.result_err_layout_types = _jit_clone_dict(src.result_err_layout_types)
-    out.fn_return_types = _jit_clone_dict(src.fn_return_types)
-    out.extern_fn_symbols = _jit_clone_dict(src.extern_fn_symbols)
-    out.struct_method_syms = _jit_clone_dict(src.struct_method_syms)
-    out.struct_method_ambiguous = _jit_clone_dict(src.struct_method_ambiguous)
-    out.struct_method_return_names = _jit_clone_dict(src.struct_method_return_names)
-    out.struct_method_return_is_array = _jit_clone_dict(src.struct_method_return_is_array)
-    out.struct_method_return_is_optional = _jit_clone_dict(src.struct_method_return_is_optional)
+    out.struct_field_type_param = src.struct_field_type_param
+    out.struct_field_over_type_param = src.struct_field_over_type_param
+    out.struct_type_param_names = src.struct_type_param_names
+    out.struct_field_repr_name = src.struct_field_repr_name
+    out.struct_field_hir_type = src.struct_field_hir_type
+    out.struct_bare_layout_owner = src.struct_bare_layout_owner
+    out.struct_identity_layout_key = src.struct_identity_layout_key
+    out.struct_field_array_element_type_name = src.struct_field_array_element_type_name
+    out.struct_field_array_elem_type = src.struct_field_array_elem_type
+    out.result_err_layout_types = src.result_err_layout_types
+    out.fn_return_types = src.fn_return_types
+    out.extern_fn_symbols = src.extern_fn_symbols
+    out.struct_method_syms = src.struct_method_syms
+    out.struct_method_ambiguous = src.struct_method_ambiguous
+    out.struct_method_return_names = src.struct_method_return_names
+    out.struct_method_return_is_array = src.struct_method_return_is_array
+    out.struct_method_return_is_optional = src.struct_method_return_is_optional
     out.enum_payload_struct_names = _jit_clone_dict(src.enum_payload_struct_names)
-    out.enum_single_payload_types = _jit_clone_dict(src.enum_single_payload_types)
-    out.enum_variant_payload_types = _jit_clone_dict(src.enum_variant_payload_types)
-    out.enum_variant_payload_names = _jit_clone_dict(src.enum_variant_payload_names)
-    out.enum_variant_payload_kind = _jit_clone_dict(src.enum_variant_payload_kind)
-    out.generic_enum_constructor_owners = _jit_clone_dict(src.generic_enum_constructor_owners)
-    out.enum_type_param_names = _jit_clone_dict(src.enum_type_param_names)
-    out.enum_variant_index = _jit_clone_dict(src.enum_variant_index)
-    out.enum_variant_discriminants = _jit_clone_dict(src.enum_variant_discriminants)
-    out.enum_variant_owners = _jit_clone_dict(src.enum_variant_owners)
-    out.enum_bare_name_collisions = _jit_clone_dict(src.enum_bare_name_collisions)
-    out.enum_variant_index_q = _jit_clone_dict(src.enum_variant_index_q)
-    out.enum_variant_discriminants_q = _jit_clone_dict(src.enum_variant_discriminants_q)
-    out.enum_runtime_id_index_q = _jit_clone_dict(src.enum_runtime_id_index_q)
-    out.enum_runtime_to_bare = _jit_clone_dict(src.enum_runtime_to_bare)
-    out.enum_bare_ambiguous = _jit_clone_dict(src.enum_bare_ambiguous)
-    out.enum_runtime_id_index = _jit_clone_dict(src.enum_runtime_id_index)
-    out.enum_runtime_id_names = _jit_clone_dict(src.enum_runtime_id_names)
-    out.callable_link_names = _jit_clone_dict(src.callable_link_names)
-    out.callable_text_value_abi = _jit_clone_dict(src.callable_text_value_abi)
-    out.declaration_enum_payload_owner = _jit_clone_dict(src.declaration_enum_payload_owner)
+    out.enum_single_payload_types = src.enum_single_payload_types
+    out.enum_variant_payload_types = src.enum_variant_payload_types
+    out.enum_variant_payload_names = src.enum_variant_payload_names
+    out.enum_variant_payload_kind = src.enum_variant_payload_kind
+    out.generic_enum_constructor_owners = src.generic_enum_constructor_owners
+    out.enum_type_param_names = src.enum_type_param_names
+    if src.enum_variant_index.has("Option"):
+        out.enum_variant_index = src.enum_variant_index
+        out.enum_variant_discriminants = src.enum_variant_discriminants
+    else:
+        out.enum_variant_index = _jit_clone_dict(src.enum_variant_index)
+        out.enum_variant_discriminants = _jit_clone_dict(src.enum_variant_discriminants)
+    out.enum_variant_owners = src.enum_variant_owners
+    out.enum_bare_name_collisions = src.enum_bare_name_collisions
+    out.enum_variant_index_q = src.enum_variant_index_q
+    out.enum_variant_discriminants_q = src.enum_variant_discriminants_q
+    out.enum_runtime_id_index_q = src.enum_runtime_id_index_q
+    out.enum_runtime_to_bare = src.enum_runtime_to_bare
+    out.enum_bare_ambiguous = src.enum_bare_ambiguous
+    out.enum_runtime_id_index = src.enum_runtime_id_index
+    out.enum_runtime_id_names = src.enum_runtime_id_names
+    out.callable_link_names = src.callable_link_names
+    out.callable_text_value_abi = src.callable_text_value_abi
+    out.declaration_enum_payload_owner = src.declaration_enum_payload_owner
     out.rti = src.rti
     out
 
@@ -316,6 +337,7 @@ impl JitInterpreterBackend:
             call_counts: {},
             jit_compiled: {},
             jit_failed: {},
+            jit_ret_kinds: {},
             compile_attempts: 0,
             fallback_calls: 0,
             interp: InterpreterBackendImpl.new(),
@@ -336,6 +358,8 @@ impl JitInterpreterBackend:
             if existing.is_valid():
                 return Ok(existing)
             self.exec_manager = None
+            self.jit_compiled = {}
+            self.jit_ret_kinds = {}
 
         # Create execution manager based on backend config
         val em = match self.config.backend:
@@ -499,7 +523,9 @@ impl JitInterpreterBackend:
 
         match compile_result:
             case Ok(_):
-                em.set_return_type(fn_.name, _mir_return_type_name(mir_fn.signature.return_type))
+                val ret_name = _mir_return_type_name(mir_fn.signature.return_type)
+                em.set_return_type(fn_.name, ret_name)
+                self.jit_ret_kinds[fn_.name] = _ret_type_kind_code(ret_name)
                 self.exec_manager = Some(em)
                 self.jit_compiled = self.jit_compiled.insert(fn_.name)
                 if self.config.verbose:
@@ -528,9 +554,9 @@ impl JitInterpreterBackend:
 
         val em = self.exec_manager.unwrap()
         if not em.is_valid():
-            return None
-
-        if not em.has_function(fn_name):
+            self.exec_manager = None
+            self.jit_compiled = {}
+            self.jit_ret_kinds = {}
             return None
 
         # Convert args to i64 array for JIT calling convention
@@ -538,19 +564,19 @@ impl JitInterpreterBackend:
         for arg in args:
             match arg:
                 case Int(i):
-                    arg_vals = arg_vals.push(i)
+                    arg_vals.push(i)
                 case Float(f):
-                    arg_vals = arg_vals.push(f.to_bits())
+                    arg_vals.push(f.to_bits())
                 case Bool(b):
-                    arg_vals = arg_vals.push(if b: 1 else: 0)
+                    arg_vals.push(if b: 1 else: 0)
                 case String(s):
-                    arg_vals = arg_vals.push(s.ptr_as_i64())
+                    arg_vals.push(s.ptr_as_i64())
                 case Char(c):
-                    arg_vals = arg_vals.push(c.to_i64())
+                    arg_vals.push(c.to_i64())
                 case Nil:
-                    arg_vals = arg_vals.push(0)
+                    arg_vals.push(0)
                 case Unit:
-                    arg_vals = arg_vals.push(0)
+                    arg_vals.push(0)
                 case _:
                     # Complex types (structs, arrays, dicts) fall back to interpretation
                     return None
@@ -559,22 +585,25 @@ impl JitInterpreterBackend:
         val exec_result = em.execute(fn_name, arg_vals)
         match exec_result:
             case Ok(result_val):
-                val ret_type = em.get_return_type(fn_name)
-                val result = match ret_type:
-                    case "i64" | "int":
+                var ret_kind: i64 = 0
+                if self.jit_ret_kinds.has(fn_name):
+                    ret_kind = self.jit_ret_kinds[fn_name]
+                else:
+                    ret_kind = _ret_type_kind_code(em.get_return_type(fn_name))
+                    self.jit_ret_kinds[fn_name] = ret_kind
+                val result = match ret_kind:
+                    case 1:
                         backend_value_int_v1(result_val)
-                    case "f64" | "float":
+                    case 2:
                         backend_value_float_v1(f64.from_bits(result_val))
-                    case "bool":
+                    case 3:
                         backend_value_bool_v1(result_val != 0)
-                    case "text" | "string":
+                    case 4:
                         val s = text.from_ptr(result_val)
                         backend_value_string_v1(s)
-                    case "char":
+                    case 5:
                         Value.Char(char.from_code_point(result_val))
-                    case "nil":
-                        Value.Nil
-                    case "()" | "unit":
+                    case 6:
                         Value.Nil
                     case _:
                         backend_value_int_v1(result_val)

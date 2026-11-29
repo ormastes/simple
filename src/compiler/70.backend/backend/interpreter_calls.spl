@@ -17,6 +17,8 @@ use compiler.backend.env.{
     SymbolNameMap,
     FnByNameMap,
     FnByIdMap,
+    StructByNameMap,
+    ClassByNameMap,
     ModuleIndexMap,
     ModuleByNameMap
 }
@@ -252,11 +254,23 @@ pub fn interp_build_module_index(m: HirModule) -> InterpModuleIndex:
                 val s_sym = interp_short_method_key(c_sym)
                 if s_sym != "" and s_sym != c_sym and not method_by_key.has(s_sym):
                     method_by_key[s_sym] = pf
+    var struct_by_name: StructByNameMap = {}
+    for s_ in m.structs.values():
+        val s: HirStruct = s_
+        if not struct_by_name.has(s.name):
+            struct_by_name[s.name] = s
+    var class_by_name: ClassByNameMap = {}
+    for c_ in m.classes.values():
+        val c: HirClass = c_
+        if not class_by_name.has(c.name):
+            class_by_name[c.name] = c
     InterpModuleIndex(
         names: names_map,
         fn_by_name: fn_index,
         fn_by_id: fn_by_id,
         method_by_key: method_by_key,
+        struct_by_name: struct_by_name,
+        class_by_name: class_by_name,
         ready: true
     )
 
@@ -312,6 +326,9 @@ impl InterpreterBackendImpl:
             has_fn_by_id: true,
             method_by_key: oidx.method_by_key,
             has_method_index: true,
+            struct_by_name: oidx.struct_by_name,
+            class_by_name: oidx.class_by_name,
+            has_struct_index: true,
             module_indexes: ctx.module_indexes,
             provider_method_by_key: ctx.provider_method_by_key,
             provider_method_owner: ctx.provider_method_owner,
@@ -322,7 +339,8 @@ impl InterpreterBackendImpl:
         )
 
     fn call_function(fn_value: Value, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
-        itrace("[CF] call_function enter")
+        if interp_trace_enabled():
+            itrace("[CF] call_function enter")
         match fn_value:
             case Value.Function(f):
                 if interp_trace_enabled():
@@ -359,27 +377,32 @@ impl InterpreterBackendImpl:
                 Err(BackendError.runtime_error("function '{f_t.name}' not found", Some(span)))
 
             case Value.Closure(c):
-                itrace("[CF] Closure arm")
+                if interp_trace_enabled():
+                    itrace("[CF] Closure arm")
                 val c_t: ClosureValue = c
                 self.call_closure(c_t, args, ctx)
 
             case _:
-                itrace("[CF] default arm (not callable)")
+                if interp_trace_enabled():
+                    itrace("[CF] default arm (not callable)")
                 Err(BackendError.type_error("value is not callable", Some(span)))
 
     fn call_hir_function(fn_: HirFunction, args: [Value], ctx: EvalContext) -> Result<Value, BackendError>:
         # Advice observes owned extern calls just as it observes HIR bodies.
-        self.interp_aop_run_before(fn_, ctx)
+        val has_aop = ctx.module.aop_advices.len() > 0
+        if has_aop:
+            self.interp_aop_run_before(fn_, ctx)
         if fn_.is_extern:
             if val symbol = ctx.module.symbols.get_symbol_raw(fn_.symbol.id):
                 val owner = symbol.defining_module ?? ""
                 if val result = self.try_owned_run_abi(fn_.name, owner, true, args):
-                    match result:
-                        case Ok(value): self.interp_aop_run_after(fn_, ctx, value)
-                        # Backend execution errors propagate without after
-                        # advice, matching eval_block(...)? below. after_error
-                        # advice applies to a returned Value.Result error.
-                        case Err(_): ()
+                    if has_aop:
+                        match result:
+                            case Ok(value): self.interp_aop_run_after(fn_, ctx, value)
+                            # Backend execution errors propagate without after
+                            # advice, matching eval_block(...)? below. after_error
+                            # advice applies to a returned Value.Result error.
+                            case Err(_): ()
                     return result
         # AOP hook (task #31): weave declarative `on pc{...} use ... before`
         # advice for interpreted calls. See interpreter_aop_weave.spl.
@@ -414,7 +437,8 @@ impl InterpreterBackendImpl:
         ctx.env.truncate_scopes(frame_depth + 1)
         ctx.env.pop_scope()
         # AOP hook (task #31): weave after_success/after_error advice.
-        self.interp_aop_run_after(fn_, ctx, result)
+        if has_aop:
+            self.interp_aop_run_after(fn_, ctx, result)
         Ok(result)
 
     fn call_function_by_id(method_id: SymbolId, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
@@ -535,7 +559,8 @@ impl InterpreterBackendImpl:
         scan of BUILTIN_TABLE), then dispatches via match tag — avoids per-call string
         comparison chain in the common path.
         """
-        itrace("[TCB0] try_call_builtin enter")
+        if interp_trace_enabled():
+            itrace("[TCB0] try_call_builtin enter")
         val tag = lookup_builtin_tag(name)
         if interp_trace_enabled():
             itrace("[TCB] try_call_builtin name={name}")
@@ -553,7 +578,8 @@ impl InterpreterBackendImpl:
                     # every line glued together.
                     match arg:
                         case Value.RuntimeValue(ptr):
-                            itrace("[BUILTIN] Print RuntimeValue case")
+                            if interp_trace_enabled():
+                                itrace("[BUILTIN] Print RuntimeValue case")
                             rt_println_value(ptr)
                         # Pure-Simple print path for scalars: the
                         # rt_value_int -> rt_print_value pointer round-trip
@@ -561,7 +587,8 @@ impl InterpreterBackendImpl:
                         # crash, iteration 18); value_to_string + print is
                         # equivalent and stays in Simple.
                         case Value.Int(iv):
-                            itrace("[BUILTIN] Print Int case")
+                            if interp_trace_enabled():
+                                itrace("[BUILTIN] Print Int case")
                             print "{iv}"
                         case Value.Float(fv):
                             print "{fv}"
