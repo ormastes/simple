@@ -1,0 +1,198 @@
+# @cover src/lib/common/ui/android/types.spl 90%
+# @tag: unit, ui, android, contracts
+
+use std.spec.{describe, it, expect, step}
+use common.ui.android.{
+    ANDROID_EXTERNAL_SURFACE_KIND,
+    VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,
+    AndroidSurfaceRotation,
+    AndroidSurfaceDescriptor,
+    AndroidSurfaceProvenance,
+    AndroidDisplayMetrics,
+    AndroidWindowInsets,
+    AndroidLifecycleState,
+    AndroidLifecycleEvent,
+    AndroidMotionAction,
+    AndroidTouchPoint,
+    AndroidImeEvent,
+    android_surface_descriptor_new,
+    android_window_insets_zero,
+    android_display_metrics_default,
+    android_touch_point_new,
+    android_provenance_label,
+    android_rotation_degrees
+}
+
+describe "android pure UI contract constants":
+    it "pins ANDROID_EXTERNAL_SURFACE_KIND to 2 and VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR to 1000008000":
+        step("Verify Android Vulkan external surface kind and KHR struct type constants")
+        expect(ANDROID_EXTERNAL_SURFACE_KIND).to_equal(2)
+        expect(VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR).to_equal(1000008000)
+
+describe "android_surface_descriptor_new and rotation helpers":
+    it "marks non-zero handle and positive dimensions as valid":
+        step("Construct valid AndroidSurfaceDescriptor with Rot90")
+        val desc = android_surface_descriptor_new(4096, 1080, 2400, AndroidSurfaceRotation.Rot90, "RGBA_8888")
+        expect(desc.native_window_handle).to_equal(4096)
+        expect(desc.width).to_equal(1080)
+        expect(desc.height).to_equal(2400)
+        expect(desc.rotation).to_equal(AndroidSurfaceRotation.Rot90)
+        expect(desc.format_hint).to_equal("RGBA_8888")
+        expect(desc.valid).to_equal(true)
+
+    it "marks zero handle or non-positive dimensions as invalid":
+        step("Verify invalid descriptor cases")
+        val null_handle = android_surface_descriptor_new(0, 1080, 2400, AndroidSurfaceRotation.Rot0, "RGBA_8888")
+        expect(null_handle.valid).to_equal(false)
+
+        val zero_w = android_surface_descriptor_new(4096, 0, 2400, AndroidSurfaceRotation.Rot0, "RGBA_8888")
+        expect(zero_w.valid).to_equal(false)
+
+        val neg_h = android_surface_descriptor_new(4096, 1080, -1, AndroidSurfaceRotation.Rot0, "RGBA_8888")
+        expect(neg_h.valid).to_equal(false)
+
+    it "converts all AndroidSurfaceRotation variants to exact degrees":
+        step("Verify rotation degrees mapping")
+        expect(android_rotation_degrees(AndroidSurfaceRotation.Rot0)).to_equal(0)
+        expect(android_rotation_degrees(AndroidSurfaceRotation.Rot90)).to_equal(90)
+        expect(android_rotation_degrees(AndroidSurfaceRotation.Rot180)).to_equal(180)
+        expect(android_rotation_degrees(AndroidSurfaceRotation.Rot270)).to_equal(270)
+
+describe "android_window_insets_zero and android_display_metrics_default":
+    it "initializes zeroed insets across all edges, IME, and cutout":
+        step("Verify zeroed window insets")
+        val insets = android_window_insets_zero()
+        expect(insets.top).to_equal(0)
+        expect(insets.bottom).to_equal(0)
+        expect(insets.left).to_equal(0)
+        expect(insets.right).to_equal(0)
+        expect(insets.ime_bottom).to_equal(0)
+        expect(insets.cutout_top).to_equal(0)
+
+    it "initializes default display metrics with positive dimensions, 160 dpi, and 60 Hz":
+        step("Verify default Android display metrics")
+        val metrics = android_display_metrics_default()
+        expect(metrics.width_px).to_equal(1080)
+        expect(metrics.height_px).to_equal(2400)
+        expect(metrics.density_dpi).to_equal(160)
+        expect(metrics.refresh_hz).to_equal(60)
+
+describe "android_provenance_label":
+    it "maps every AndroidSurfaceProvenance variant to a stable wire label":
+        step("Verify provenance labels")
+        expect(android_provenance_label(AndroidSurfaceProvenance.AndroidVulkanSwapchain)).to_equal("android-vulkan-swapchain")
+        expect(android_provenance_label(AndroidSurfaceProvenance.HeadlessLavapipeSwapchain)).to_equal("headless-lavapipe-swapchain")
+        expect(android_provenance_label(AndroidSurfaceProvenance.SimulatedSurface)).to_equal("simulated-surface")
+
+describe "lifecycle, touch, and IME contract variants":
+    it "constructs lifecycle states and lifecycle events with payloads":
+        step("Verify AndroidLifecycleState and AndroidLifecycleEvent variants")
+        val states = [
+            AndroidLifecycleState.Uninitialized,
+            AndroidLifecycleState.Created,
+            AndroidLifecycleState.Started,
+            AndroidLifecycleState.Resumed,
+            AndroidLifecycleState.Paused,
+            AndroidLifecycleState.Stopped,
+            AndroidLifecycleState.Destroyed
+        ]
+        expect(states.len()).to_equal(7)
+
+        val ev_surface = AndroidLifecycleEvent.OnSurfaceCreated(window: 8192, width: 1440, height: 3120)
+        var got_w: i64 = 0
+        var got_h: i64 = 0
+        match ev_surface:
+            case AndroidLifecycleEvent.OnSurfaceCreated(win, w, h):
+                got_w = w
+                got_h = h
+                expect(win).to_equal(8192)
+            case _:
+                expect(false).to_equal(true)
+        expect(got_w).to_equal(1440)
+        expect(got_h).to_equal(3120)
+
+        val ev_changed = AndroidLifecycleEvent.OnSurfaceChanged(width: 3120, height: 1440, rotation: AndroidSurfaceRotation.Rot270)
+        match ev_changed:
+            case AndroidLifecycleEvent.OnSurfaceChanged(w, h, rot):
+                expect(w).to_equal(3120)
+                expect(h).to_equal(1440)
+                expect(android_rotation_degrees(rot)).to_equal(270)
+            case _:
+                expect(false).to_equal(true)
+
+        val metrics = android_display_metrics_default()
+        val ev_cfg = AndroidLifecycleEvent.OnConfigurationChanged(metrics: metrics)
+        match ev_cfg:
+            case AndroidLifecycleEvent.OnConfigurationChanged(m):
+                expect(m.density_dpi).to_equal(160)
+            case _:
+                expect(false).to_equal(true)
+
+        val ev_trim = AndroidLifecycleEvent.OnTrimMemory(level: 20)
+        match ev_trim:
+            case AndroidLifecycleEvent.OnTrimMemory(lvl):
+                expect(lvl).to_equal(20)
+            case _:
+                expect(false).to_equal(true)
+
+        val unit_events = [
+            AndroidLifecycleEvent.OnCreate,
+            AndroidLifecycleEvent.OnStart,
+            AndroidLifecycleEvent.OnResume,
+            AndroidLifecycleEvent.OnPause,
+            AndroidLifecycleEvent.OnStop,
+            AndroidLifecycleEvent.OnDestroy,
+            AndroidLifecycleEvent.OnSurfaceDestroyed,
+            AndroidLifecycleEvent.OnBackPressed
+        ]
+        expect(unit_events.len()).to_equal(8)
+
+    it "constructs AndroidMotionAction, AndroidTouchPoint, and AndroidImeEvent":
+        step("Verify multi-touch and IME contract types")
+        val actions = [
+            AndroidMotionAction.Down,
+            AndroidMotionAction.Up,
+            AndroidMotionAction.Move,
+            AndroidMotionAction.Cancel,
+            AndroidMotionAction.PointerDown,
+            AndroidMotionAction.PointerUp
+        ]
+        expect(actions.len()).to_equal(6)
+
+        val pt = android_touch_point_new(2, 540, 1200, 750)
+        expect(pt.pointer_id).to_equal(2)
+        expect(pt.x).to_equal(540)
+        expect(pt.y).to_equal(1200)
+        expect(pt.pressure_permille).to_equal(750)
+
+        val ime_pre = AndroidImeEvent.Preedit(text_val: "han")
+        match ime_pre:
+            case AndroidImeEvent.Preedit(t):
+                expect(t).to_equal("han")
+            case _:
+                expect(false).to_equal(true)
+
+        val ime_commit = AndroidImeEvent.Commit(text_val: "한글")
+        match ime_commit:
+            case AndroidImeEvent.Commit(t):
+                expect(t).to_equal("한글")
+            case _:
+                expect(false).to_equal(true)
+
+        val ime_del = AndroidImeEvent.DeleteSurrounding(before: 1, after: 2)
+        match ime_del:
+            case AndroidImeEvent.DeleteSurrounding(b, a):
+                expect(b).to_equal(1)
+                expect(a).to_equal(2)
+            case _:
+                expect(false).to_equal(true)
+
+        val ime_act = AndroidImeEvent.EditorAction(action_code: 6)
+        match ime_act:
+            case AndroidImeEvent.EditorAction(code):
+                expect(code).to_equal(6)
+            case _:
+                expect(false).to_equal(true)
+
+        val ime_unit = [AndroidImeEvent.Show, AndroidImeEvent.Hide]
+        expect(ime_unit.len()).to_equal(2)
