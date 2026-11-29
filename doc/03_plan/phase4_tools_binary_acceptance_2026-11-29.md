@@ -251,4 +251,14 @@ A manual tool selector permits one changed tool to be rebuilt and exercised
 without repeating unrelated rows. Normal runs retain the complete inventory;
 an empty selected inventory cannot pass. The next native T32 MCP build and
 offline implementation acceptance are required before claiming this repair
-verified. The generic worker crashes and T32 LSP type-loss remain unresolved.
+verified. The generic worker crashes remain unresolved. T32 LSP's five old
+undefined env receivers are already fixed by a19993b13091 with env_get_opt;
+current-source binary acceptance remains necessary.
+
+Focused dispatches 46264012274 (T32 MCP) and 46264356746 (CMM LSP) were
+cancelled by the old workflow/ref concurrency group when the next tool was
+dispatched. They provide no build verdict. Include tool selection and both
+diagnostic lane flags in that group so different selections run independently
+while duplicate selections still supersede stale runs. Run 46264359337 (T32
+LSP MCP) was queued at observation; the older all-tools run 46258674576 and
+bounded compiler rung 46263409535 remained live.
