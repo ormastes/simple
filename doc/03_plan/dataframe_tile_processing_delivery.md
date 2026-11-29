@@ -70,6 +70,8 @@ Under `processing_live_cpu_vulkan`, exercise signed CPU → strict Vulkan → CP
 
 The [signed physical round-trip receipt](evidence/processing_signed_cpu_vulkan_cpu_gb10_2026-11-30.sdn) verifies CPU → strict Vulkan → CPU on GB10 with one measured ARM64 executable and one SOSIX ready scope. The departing CPU and Vulkan owners delivered their exact tickets after cutover. The Vulkan chain kept scan ordinals `[0, 2, 4]`, computed the FP32 Tile GEMM result `28.0`, and selected final ordinal `[0]`. Each stage matched the selected device and driver UUIDs. The fixture used the configured overlay through ordered build roots. Authored source and the full named-profile CLI remain separate qualification gates.
 
+The [native profile resolver receipt](evidence/processing_live_services_named_profile_native_2026-11-30.sdn) verifies that the named profile selects the added signed-service overlay while keeping the ordinary CPU default. An explicit CLI selection of `default` removes that overlay. This fixture executes the shared resolver in isolation and leaves the full native-build CLI and disabled-image execution as separate gates.
+
 ### Collection source qualification
 
 Extend the DF operator matrix with arrays, the standard mutable record list, a project class with the same layout, a project source that mirrors a standard-library path, a borrowed view, and a stateful iterator. Check receiver evaluation count, visit order, the declared result schema, diagnostic behavior, and O0 versus optimized parity. Add an iterator trace for the first element, each step, and an explicit bound. Check that inferred field reads on a mutable or borrowed source require proof before the planner may use direct-array recipes.
