@@ -16,6 +16,7 @@
 # the pure-Simple HIR resolves per module and reported them as unresolved.
 use compiler.core.ast.{DECL_CLASS}
 use compiler.core.interpreter.eval_state.{eval_had_error, eval_toplevel_owner}
+use compiler.core.interpreter.eval.{eval_set_error}
 use compiler.core.frontend.{core_frontend_parse_isolated, core_frontend_parse_append}
 use compiler.core.ast.{
     decl_fn,
@@ -233,8 +234,46 @@ pub fn module_loader_init():
     _module_surface_provided = {}
     _module_surface_recorded = {}
     _module_surface_opaque = {}
+    _in_flight_modules = {}
+    _in_flight_val_names = {}
     module_resolve_cache_reset()
     irt_init()
+
+var _in_flight_modules: Dict<text, bool> = {}
+var _in_flight_val_names: Dict<text, bool> = {}
+
+pub fn module_mark_in_flight(resolved_path: text, decls: [i64]):
+    if resolved_path == "":
+        return
+    _in_flight_modules[resolved_path] = true
+    for did in decls:
+        val tag = decl_get_tag(did)
+        if tag == DECL_VAL or tag == DECL_VAR:
+            val name = decl_get_name(did)
+            if name != "" and not name.starts_with("_expr_"):
+                _in_flight_val_names[resolved_path + "|" + name] = true
+
+pub fn module_clear_in_flight(resolved_path: text):
+    if resolved_path == "":
+        return
+    _in_flight_modules[resolved_path] = false
+
+# reason: internal module-loader in-flight status predicate across interpreter split modules
+@allow(primitive_api)
+pub fn module_is_in_flight(resolved_path: text) -> bool:
+    resolved_path != "" and _in_flight_modules.has(resolved_path) and _in_flight_modules[resolved_path] == true
+
+# reason: internal circular top-level value import guard across module_loader_core/eval_decls
+@allow(primitive_api)
+pub fn module_check_circular_value_import(module_name: text, owner_file: text, imported_names: [text], caller_file: text) -> bool:
+    if imported_names.len() == 0 or not module_is_in_flight(owner_file):
+        return false
+    for item in imported_names:
+        val source_name = func_import_binding_names(item).0
+        if source_name != "" and _in_flight_val_names.has(owner_file + "|" + source_name) and _in_flight_val_names[owner_file + "|" + source_name] == true:
+            eval_set_error("circular import: '" + source_name + "' from module '" + module_name + "' is not yet initialized (cycle via " + caller_file + ")")
+            return true
+    false
 
 fn module_is_loaded(module_path: text) -> i64:
     if not loaded_module_set.has(module_path):
@@ -535,6 +574,10 @@ fn load_module(module_name: text, current_file: text) -> i64:
     if module_alias_loaded(module_name, resolved_path) == 1:
         _module_load_depth = _module_load_depth - 1
         return 1
+    if module_is_in_flight(resolved_path):
+        module_mark_loaded(module_name, resolved_path, [])
+        _module_load_depth = _module_load_depth - 1
+        return 1
 
     # Check GC family boundary compatibility (warnings only)
     check_gc_family_boundary(current_file, resolved_path, module_name)
@@ -588,6 +631,7 @@ fn load_module(module_name: text, current_file: text) -> i64:
     # Record the provided-name surface for the [use-warning] oracle while the
     # freshly appended decl range is still in hand.
     record_module_surface(resolved_path, appended_decls)
+    module_mark_in_flight(resolved_path, appended_decls)
 
     # Resolve the snapshotted dependencies after marking this owner so cyclic
     # facades terminate, but before returning success to the importing module.
@@ -612,8 +656,10 @@ fn load_module(module_name: text, current_file: text) -> i64:
         if dependency_ok == 1 and requested.len() == 0:
             module_bind_exports_for_caller(dependency_module, resolved_path)
         if dependency_ok == 0:
-            val dependency_path = resolve_module_path(dependency_module, resolved_path)
-            print "error: module dependency failed: {module_name} -> {dependency_module} ({dependency_path})"
+            module_clear_in_flight(resolved_path)
+            if not eval_had_error:
+                val dependency_path = resolve_module_path(dependency_module, resolved_path)
+                print "error: module dependency failed: {module_name} -> {dependency_module} ({dependency_path})"
             _module_load_depth = _module_load_depth - 1
             return 0
         dependency_index = dependency_index + 1
@@ -631,11 +677,13 @@ fn load_module(module_name: text, current_file: text) -> i64:
         if init_tag == DECL_VAL or init_tag == DECL_VAR or init_tag == DECL_ENUM or init_tag == DECL_IMPL or init_tag == DECL_CLI:
             val _ = eval_decl(init_did)
             if eval_had_error:
+                module_clear_in_flight(resolved_path)
                 eval_toplevel_owner = init_saved_owner
                 print "error: module initialization failed: {module_name} ({resolved_path})"
                 _module_load_depth = _module_load_depth - 1
                 return 0
     eval_toplevel_owner = init_saved_owner
+    module_clear_in_flight(resolved_path)
 
     _module_load_depth = _module_load_depth - 1
     1
@@ -686,6 +734,8 @@ fn load_module_selective(module_name: text, imported_names: [text], current_file
         # unrelated later definition (observed: std.io_runtime.file_write
         # dispatched to io.file_ops and called rt_file_write_text_at).
         val existing_owner_file = module_get_file_path(module_name)
+        if module_check_circular_value_import(module_name, existing_owner_file, imported_names, current_file):
+            return 0
         for existing_imported_name in imported_names:
             func_import_binding_register(current_file, existing_imported_name, existing_owner_file)
         warn_unprovided_use_names(module_name, existing_owner_file, imported_names, current_file)
@@ -701,6 +751,8 @@ fn load_module_selective(module_name: text, imported_names: [text], current_file
     val load_ok = load_module(module_name, current_file)
     if load_ok == 1:
         val owner_file = module_get_file_path(module_name)
+        if module_check_circular_value_import(module_name, owner_file, imported_names, current_file):
+            return 0
         for imported_name in imported_names:
             func_import_binding_register(current_file, imported_name, owner_file)
         warn_unprovided_use_names(module_name, owner_file, imported_names, current_file)
