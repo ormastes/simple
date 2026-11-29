@@ -515,7 +515,20 @@ pub(super) fn process_imports_and_assignments(
     // lane: initializer errors propagate and top-level statements execute.
     // Otherwise this per-module path keeps its historical lenient behaviour.
     let strict = crate::interpreter::interpreter_module::lazy_init_strict();
+    // Errors raised while evaluating a top-level item are positioned at that
+    // item (as the eager module loop does, interpreter_eval.rs); the caller's
+    // statement span is restored afterwards, on error returns too.
+    struct RestoreSpan(Option<simple_parser::Span>);
+    impl Drop for RestoreSpan {
+        fn drop(&mut self) {
+            crate::interpreter::set_current_node_span(self.0.take());
+        }
+    }
+    let _restore_span = strict.then(|| RestoreSpan(crate::interpreter::get_current_node_span()));
     for item in items.iter() {
+        if strict {
+            crate::interpreter::set_current_node_span(item.span().map(Into::into));
+        }
         match item {
             Node::UseStmt(use_stmt) => {
                 init_classes_cache = None;
@@ -891,6 +904,10 @@ fn process_use_stmt(
         }
         Err(e) if super::super::module_loader::is_unprovided_use_error(&e) => return Err(e),
         Err(e) if super::super::module_loader::is_circular_import_error(&e) => return Err(e),
+        // Under a lazy first-use load a dependency that fails to load fails
+        // this module too, as it fails the whole run on the eager lane; it
+        // must not leave a half-initialized module usable.
+        Err(e) if crate::interpreter::interpreter_module::lazy_init_strict() => return Err(e),
         Err(_e) => {
             // Module loading failed - use empty dict
             env.insert(binding_name.clone(), Value::Dict(Arc::new(crate::value::DictMap::new())));

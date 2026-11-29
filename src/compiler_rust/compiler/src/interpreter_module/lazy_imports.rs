@@ -112,6 +112,11 @@ impl LazyImport {
     fn binds_by_name(&self) -> bool {
         !self.glob || matches!(self.state, LoadState::Failed(_))
     }
+
+    /// `use lazy pkg.m` / `use lazy pkg.m as n`: binds only the namespace.
+    fn is_namespace(&self) -> bool {
+        matches!(self.use_stmt.target, ImportTarget::Single(_) | ImportTarget::Aliased { .. })
+    }
 }
 
 thread_local! {
@@ -122,15 +127,13 @@ thread_local! {
     /// Non-glob, not-yet-loaded lazy imports per bound local name. A failed
     /// entry stays counted so a later use still reaches it and gets its error.
     static PENDING_NAMES: RefCell<HashMap<String, usize>> = RefCell::new(HashMap::new());
-    /// Modules whose lazy first-use load failed, by normalized path: another
-    /// importer's first use reports the same error instead of re-running the
-    /// module's half-finished initialization.
+    /// Modules whose own evaluation failed during a lazy first-use load, by
+    /// normalized path: any later load of them (another importer, or an eager
+    /// dependency of another lazy module) reports the same error instead of
+    /// re-running the half-finished initialization.
     static FAILED_MODULES: RefCell<HashMap<PathBuf, CompileError>> = RefCell::new(HashMap::new());
     /// > 0 while a lazy first-use load runs (see `LazyInitGuard`).
     static LAZY_INIT_DEPTH: Cell<u32> = const { Cell::new(0) };
-    /// Set by `LazyInitGuard`; the next module evaluation is the lazy root.
-    static LAZY_ROOT_ARMED: Cell<bool> = const { Cell::new(false) };
-    static LAZY_ROOT_PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
 /// Re-create an error so a failed lazy load can report the same error at
@@ -351,33 +354,20 @@ fn finish_claim(index: usize, use_stmt: &UseStmt, failure: Option<(&CompileError
 
 /// Marks a lazy first-use load for the module evaluator: while it is live,
 /// `lazy_init_strict()` is true, so top-level statements run and initializer
-/// errors propagate, as they do on the eager (flattened) lane, instead of
-/// being skipped / swallowed as on the ordinary per-module path. The first
-/// module evaluation under it is the lazy root (`lazy_init_enter_module`).
-struct LazyInitGuard {
-    prev_armed: bool,
-    prev_root: Option<PathBuf>,
-}
+/// and import errors propagate, as they do on the eager (flattened) lane,
+/// instead of being skipped / swallowed as on the ordinary per-module path.
+struct LazyInitGuard;
 
 impl LazyInitGuard {
     fn enter() -> Self {
         LAZY_INIT_DEPTH.with(|depth| depth.set(depth.get() + 1));
-        LazyInitGuard {
-            prev_armed: LAZY_ROOT_ARMED.with(|armed| armed.replace(true)),
-            prev_root: LAZY_ROOT_PATH.with(|root| root.borrow_mut().take()),
-        }
-    }
-
-    fn root_path(&self) -> Option<PathBuf> {
-        LAZY_ROOT_PATH.with(|root| root.borrow().clone())
+        LazyInitGuard
     }
 }
 
 impl Drop for LazyInitGuard {
     fn drop(&mut self) {
         LAZY_INIT_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
-        LAZY_ROOT_ARMED.with(|armed| armed.set(self.prev_armed));
-        LAZY_ROOT_PATH.with(|root| *root.borrow_mut() = self.prev_root.take());
     }
 }
 
@@ -386,22 +376,40 @@ pub(crate) fn lazy_init_strict() -> bool {
     LAZY_INIT_DEPTH.with(Cell::get) > 0
 }
 
-/// Called by the module evaluator before it evaluates a module. For the lazy
-/// root it records the module path and refuses a module whose lazy load
-/// already failed, so its half-finished initialization never runs twice.
+/// Called by the module evaluator before it evaluates a module: a module whose
+/// own evaluation already failed during a lazy load is refused with that
+/// error, so its half-finished initialization never runs twice -- whether it
+/// is reached as the lazy target or as an eager dependency of another one.
 pub(crate) fn lazy_init_enter_module(module_path: Option<&Path>) -> Result<(), CompileError> {
-    if !LAZY_ROOT_ARMED.with(|armed| armed.replace(false)) {
-        return Ok(());
-    }
     let Some(path) = module_path else {
         return Ok(());
     };
-    let key = crate::interpreter::normalize_path_key(path);
-    if let Some(err) = FAILED_MODULES.with(|failed| failed.borrow().get(&key).map(replay_error)) {
-        return Err(err);
+    if FAILED_MODULES.with(|failed| failed.borrow().is_empty()) {
+        return Ok(());
     }
-    LAZY_ROOT_PATH.with(|root| *root.borrow_mut() = Some(key));
-    Ok(())
+    let key = crate::interpreter::normalize_path_key(path);
+    match FAILED_MODULES.with(|failed| failed.borrow().get(&key).map(replay_error)) {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// Called by the module evaluator when evaluating a module (its definitions,
+/// imports and top-level code) failed. Recorded only under a lazy first-use
+/// load, and only for the module's OWN evaluation: an importer's use-list
+/// check (private or unprovided name) runs after evaluation in the loader and
+/// is that importer's error, not the module's.
+pub(crate) fn lazy_init_record_failure(module_path: Option<&Path>, err: &CompileError) {
+    if !lazy_init_strict() {
+        return;
+    }
+    let Some(path) = module_path else {
+        return;
+    };
+    let key = crate::interpreter::normalize_path_key(path);
+    FAILED_MODULES.with(|failed| {
+        failed.borrow_mut().entry(key).or_insert_with(|| replay_error(err));
+    });
 }
 
 /// The owning module's CURRENT value of a global. The export table holds the
@@ -438,14 +446,8 @@ fn load_claimed(
     tracing::trace!("Loading lazy import on first use: {:?}", use_stmt.path);
     let mut loaded_enums = Enums::new();
     let value = {
-        let guard = LazyInitGuard::enter();
-        let loaded = super::load_and_merge_module(use_stmt, importer, functions, classes, &mut loaded_enums);
-        if let (Err(err), Some(root)) = (&loaded, guard.root_path()) {
-            FAILED_MODULES.with(|failed| {
-                failed.borrow_mut().entry(root).or_insert_with(|| replay_error(err));
-            });
-        }
-        loaded?
+        let _strict = LazyInitGuard::enter();
+        super::load_and_merge_module(use_stmt, importer, functions, classes, &mut loaded_enums)?
     };
     GLOBAL_ENUMS.with(|cell| {
         let mut registry = cell.borrow_mut();
@@ -557,14 +559,23 @@ fn name_now_resolvable(
         || MODULE_GLOBALS.with(|cell| cell.borrow().contains_key(name))
 }
 
-/// Miss-triggered first-use hook: every ordinary lookup of `name` failed, so
-/// load the executing importer's lazy import(s) that can bind it -- its named
-/// imports first, then its globs (`use lazy m.*` can bind any name).
+/// Miss-triggered first-use hook: every ordinary lookup of `name` failed.
+/// The fallback matches what an eager import would have made visible (the
+/// seed's eager lane merges a loaded module's functions into one flat table),
+/// without letting an unknown name initialize unrelated modules:
+///
+/// 1. the executing importer's named imports that bind `name`;
+/// 2. the executing importer's namespace imports (`use lazy pkg.m`) and globs
+///    (`use lazy pkg.m.*`): either can make a bare `f()` resolve, as the
+///    eager `use` would;
+/// 3. ANOTHER module's named import of exactly `name` (`use lazy a.{f}` in
+///    X makes `f` visible to the entry on the eager lane too). Other modules'
+///    globs and namespaces are never forced, so a typo cannot load them.
 ///
 /// Returns `Ok(true)` when at least one module was loaded, so the caller
-/// retries its lookup; `Ok(false)` when no lazy import of this importer can
-/// provide `name` (the caller reports its ordinary not-found error). A load
-/// failure, now or at an earlier use, is returned as the error of this use.
+/// retries its lookup; `Ok(false)` when no lazy import can provide `name`
+/// (the caller reports its ordinary not-found error). A load failure, now or
+/// at an earlier use, is returned as the error of this use.
 pub(crate) fn force_lazy_import_for(
     name: &str,
     env: &mut crate::value::Env,
@@ -575,16 +586,15 @@ pub(crate) fn force_lazy_import_for(
         return Ok(false);
     }
     let owner = current_importer_owner();
+    let binds_name = |entry: &LazyImport| entry.binds_by_name() && entry.provides.iter().any(|provided| provided == name);
+    let phases: [&dyn Fn(&LazyImport) -> bool; 3] = [
+        &|entry| entry.owned_by(&owner) && binds_name(entry),
+        &|entry| entry.owned_by(&owner) && (entry.glob || entry.is_namespace()),
+        &|entry| !entry.owned_by(&owner) && !entry.is_namespace() && binds_name(entry),
+    ];
     let mut forced = false;
-    for glob in [false, true] {
-        while let Some(claimed) = claim(|entry| {
-            entry.owned_by(&owner)
-                && if glob {
-                    entry.glob
-                } else {
-                    !entry.glob && entry.provides.iter().any(|provided| provided == name)
-                }
-        }) {
+    for matches in phases {
+        while let Some(claimed) = claim(matches) {
             match claimed {
                 Claim::Failed(err) => return Err(err),
                 Claim::Load(index, claimed) => run_claim(index, claimed, env, functions, classes)?,

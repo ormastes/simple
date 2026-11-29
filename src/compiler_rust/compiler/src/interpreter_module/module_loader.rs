@@ -2025,23 +2025,6 @@ pub fn load_and_merge_module(
         source_is_host_gated(&raw),
     );
     record_provided_names(&module_path, provided_names.clone());
-    if let Err(e) = check_private_use_names(use_stmt, current_file, &module_path, &parts.join("."), &provided_names) {
-        // Release the loading mark exactly like the evaluation-error arm above.
-        // Leaking it made an in-process retry (the driver's JIT -> interpreter
-        // fallback) see this module as a circular import, return its partial
-        // exports WITHOUT re-running this check, and execute the program with
-        // rc 0 (visibility_error_jit_fallback_fail_open_2026-11-13).
-        clear_partial_module_exports(&module_path);
-        unmark_module_loading(&module_path);
-        decrement_load_depth();
-        return Err(e);
-    }
-    if let Err(e) = unprovided_use_outcome(check_unprovided_use_names(use_stmt, current_file, &module_path, &parts.join("."), &provided_names)) {
-        clear_partial_module_exports(&module_path);
-        unmark_module_loading(&module_path);
-        decrement_load_depth();
-        return Err(e);
-    }
 
     // Cache the full module exports for future use
     cache_module_export_table(&module_path, Arc::clone(&exports));
@@ -2060,6 +2043,28 @@ pub fn load_and_merge_module(
         declared_classes.contains(name)
     });
     reservation.commit();
+    // The use-list checks run AFTER the module is cached: they judge this
+    // importer's braced names, not the module. A module that evaluated
+    // successfully stays loaded, so another importer (or a lazy first use of
+    // a different name) never re-runs its initialization; a cache hit runs
+    // the same checks for its own importer.
+    if let Err(e) = check_private_use_names(use_stmt, current_file, &module_path, &parts.join("."), &provided_names) {
+        // Release the loading mark exactly like the evaluation-error arm above.
+        // Leaking it made an in-process retry (the driver's JIT -> interpreter
+        // fallback) see this module as a circular import, return its partial
+        // exports WITHOUT re-running this check, and execute the program with
+        // rc 0 (visibility_error_jit_fallback_fail_open_2026-11-13).
+        clear_partial_module_exports(&module_path);
+        unmark_module_loading(&module_path);
+        decrement_load_depth();
+        return Err(e);
+    }
+    if let Err(e) = unprovided_use_outcome(check_unprovided_use_names(use_stmt, current_file, &module_path, &parts.join("."), &provided_names)) {
+        clear_partial_module_exports(&module_path);
+        unmark_module_loading(&module_path);
+        decrement_load_depth();
+        return Err(e);
+    }
 
     // Merge freshly loaded definitions into caller's scope (same as cache case above).
     // This ensures static method calls work on imported classes.

@@ -374,11 +374,10 @@ val h = rt_thread_spawn_isolated(f, 3)\n    rt_thread_join(h) ?? -1\n",
     assert_eq!(run_interpreted(&via), Ok(23));
 }
 
-/// The miss-triggered fallback only consults the executing importer's own
-/// lazy imports: a typo does not load (and initialize) another module's
-/// pending glob, and a name another module imports lazily is not visible.
+/// A typo does not load (and initialize) another module's pending glob, but
+/// a name another module imports lazily BY NAME resolves, as it does eagerly.
 #[test]
-fn lazy_fallback_is_scoped_to_the_importer() {
+fn lazy_fallback_matches_eager_visibility() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "lm_glob.spl", "print(\"glob-init\")\npub fn gfn() -> i64:\n    7\n");
     write(dir.path(), "lm_helper.spl", "pub fn lf() -> i64:\n    20\n");
@@ -391,7 +390,9 @@ fn lazy_fallback_is_scoped_to_the_importer() {
     let out = rt_capture_stdout_stop();
     assert!(typo_result.expect_err("typo").contains("gfx"));
     assert!(!out.contains("glob-init"), "another importer's glob must not load; got {out:?}");
-    assert!(run_interpreted(&cross).expect_err("not imported here").contains("lf"));
+    // Same as the eager lane (and the default JIT lane): x_named's import of
+    // `lf` makes it visible to the entry.
+    assert_eq!(run_interpreted(&cross), Ok(20));
 }
 
 /// A module the entry imports eagerly and a lazy module also imports runs its
@@ -411,4 +412,110 @@ fn shared_eager_dependency_initializes_once() {
     let out = rt_capture_stdout_stop();
     assert_eq!(result, Ok(45));
     assert_eq!(out.matches("shared-init").count(), 1, "got {out:?}");
+}
+
+/// Run a spec file through the `simple` binary on the interpreter lane and
+/// return stdout + stderr.
+fn run_spec(spec: &Path) -> String {
+    let output = std::process::Command::new(assert_cmd::cargo::cargo_bin!("simple"))
+        .current_dir(project_root())
+        .env("SIMPLE_EXECUTION_MODE", "interpret")
+        .arg("run")
+        .arg(spec)
+        .output()
+        .expect("spawn simple run");
+    String::from_utf8_lossy(&output.stdout).to_string() + &String::from_utf8_lossy(&output.stderr)
+}
+
+fn spec_source(lines: &[&str]) -> String {
+    let mut src = lines.join("\n");
+    src.push('\n');
+    src
+}
+
+/// One importer's use-list error (a private name) is that importer's error:
+/// it must not poison another importer's lazy import of the same module, in
+/// either order, and the module's init runs once.
+#[test]
+fn importer_use_list_error_does_not_poison_other_importers() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "lm_m.spl", "print(\"m-init\")\nfn _priv_f() -> i64:\n    9\npub fn real() -> i64:\n    1\n");
+    write(dir.path(), "lm_pa.spl", "use lazy lm_m.{_priv_f}\n\npub fn pa() -> i64:\n    _priv_f()\n");
+    for (name, first, second) in [("priv_first", "pa", "real"), ("real_first", "real", "pa")] {
+        let spec = write(
+            dir.path(),
+            &format!("{name}_spec.spl"),
+            &spec_source(&[
+                "use std.spec.*",
+                "use lm_pa.{pa}",
+                "use lazy lm_m.{real}",
+                "",
+                "describe \"use-list errors stay with their importer\":",
+                &format!("    it \"{first}\":"),
+                &format!("        expect({first}()).to_equal(1)"),
+                &format!("    it \"{second}\":"),
+                &format!("        expect({second}()).to_equal(1)"),
+            ]),
+        );
+        let out = run_spec(&spec);
+        assert!(out.contains("2 examples, 1 failure"), "{name}: only pa() fails; got {out}");
+        assert!(out.contains("_priv_f"), "{name}: pa() reports the private-name error; got {out}");
+        assert_eq!(out.matches("m-init").count(), 1, "{name}: lm_m initializes once; got {out}");
+    }
+}
+
+/// A lazy module's EAGER dependency whose init fails: the dependency's init
+/// runs once, and the dependent module fails at its first use instead of
+/// being usable half-initialized, as the eager lane fails the run.
+#[test]
+fn failing_eager_dependency_of_a_lazy_module_inits_once_and_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "lm_broken.spl", BROKEN_INIT);
+    write(dir.path(), "lm_y.spl", "use lm_broken.{bf}\n\npub fn yf() -> i64:\n    2\n");
+    let spec = write(
+        dir.path(),
+        "dep_spec.spl",
+        &spec_source(&[
+            "use std.spec.*",
+            "use lazy lm_broken.{bf}",
+            "use lazy lm_y.{yf}",
+            "",
+            "describe \"failing dependency\":",
+            "    it \"bf\":",
+            "        expect(bf()).to_equal(1)",
+            "    it \"yf\":",
+            "        expect(yf()).to_equal(2)",
+        ]),
+    );
+    let out = run_spec(&spec);
+    assert!(out.contains("2 examples, 2 failures"), "yf() must fail too; got {out}");
+    assert_eq!(out.matches("`undefined_thing_zz` not found").count(), 2, "got {out}");
+    assert_eq!(out.matches("broken-init").count(), 1, "dependency init runs once; got {out}");
+}
+
+/// `use lazy pkg.nsmod` binds the namespace, and a bare call of one of its
+/// functions resolves on first use, as the eager import makes it visible
+/// (shape of src/lib/nogc_async_mut/mcp/main_lazy.spl).
+#[test]
+fn namespace_lazy_import_resolves_bare_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("pkg")).unwrap();
+    write(&dir.path().join("pkg"), "nsmod.spl", "pub fn nsf() -> i64:\n    5\n");
+    let entry = write(dir.path(), "entry.spl", "use lazy pkg.nsmod\n\nfn main() -> i64:\n    nsf()\n");
+    assert_eq!(run_interpreted(&entry), Ok(5));
+}
+
+/// A lazy init error is positioned at the failing top-level item of the
+/// module (line 3), as the eager lane reports it, not at the caller's line.
+#[test]
+fn lazy_init_error_points_at_the_module_line() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "lm_line.spl", "pub fn lf2() -> i64:\n    1\npub val LX = undefined_line_zz()\n");
+    let entry = write(
+        dir.path(),
+        "entry.spl",
+        "use lazy lm_line.{lf2}\n\nfn main() -> i64:\n    print(\"a\")\n    print(\"b\")\n    lf2()\n",
+    );
+    let err = run_interpreted(&entry).expect_err("init fails");
+    assert!(err.contains("lm_line.spl:3:"), "line 3 of the module; got {err:?}");
 }
