@@ -9,10 +9,14 @@
 #   - Deterministic git `--porcelain` `.spl` path extraction for `--changed`
 
 use compiler.common.diagnostics.span.{Span}
-use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_with_scope_owner}
 use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_lowering.types.{HirLowering}
-use compiler.semantics.perf.cost_summary_v1.{default_perf_summarizer_config_v1}
+use compiler.semantics.perf.caller_propagation_v1.{propagate_call_graph_v1}
+use compiler.semantics.perf.cost_summary_v1.{
+    PerfFunctionModelV1, build_hir_perf_function_model_with_symbols_v1,
+    default_perf_summarizer_config_v1
+}
 use compiler.semantics.perf.deep_analyzer_hook_v1.{default_deep_analyzer_hook_v1}
 use compiler.semantics.perf.loop_idiom_recognizer_v1.{RecognizedLoopIdiomV1}
 use compiler.semantics.perf.loop_refactor_safety_v1.{
@@ -27,8 +31,8 @@ use compiler.semantics.perf.perf_analysis_contracts_v1.{
 use compiler.semantics.perf.perf_hir_pipeline_v1.{
     HirPerfPipelineRequestV1, run_hir_perf_analysis_pipeline_v1
 }
+use compiler.semantics.perf.resource_contract_verifier_v1.{DeclaredResourceContractV1}
 use compiler.semantics.perf_facts.types.{HirPerfCostClass}
-use compiler.tools.fix.node_view_walk.{source_parses}
 use compiler.tools.lint._LintMain.config_and_model.{
     LintCategory, LintConfig, LintDiag, LintEvidenceTier, LintLevel,
     LintRunResult, PerfLintProfile, map_lint_code_to_config_name
@@ -202,6 +206,69 @@ fn _scan_repeated_lookup_receiver(trimmed: text, loop_var: text) -> text:
                     return recv
     ""
 
+fn _parse_cost_spec_bound(spec: text) -> (CostExprV1, i64):
+    val compact = spec.trim().to_lower()
+    if compact == "o(1)" or compact == "1" or compact == "constant":
+        return (CostExprV1.Const(value: 1), 0)
+    if compact == "o(n^2)" or compact == "o(n*n)" or compact == "quadratic":
+        val n_sz = CostExprV1.Size(param_name: "n", measure: SizeMeasureKind.Length)
+        return (CostExprV1.Multiply(factors: [n_sz, n_sz]), 2)
+    if compact == "o(n log n)" or compact == "o(n*log(n))" or compact == "nlogn":
+        val n_sz = CostExprV1.Size(param_name: "n", measure: SizeMeasureKind.Length)
+        return (CostExprV1.Multiply(factors: [n_sz, CostExprV1.LogBound(inner: n_sz)]), 1)
+    if compact == "o(n)" or compact == "linear":
+        return (CostExprV1.Size(param_name: "n", measure: SizeMeasureKind.Length), 1)
+    (CostExprV1.UnknownTerm(reason: "unparsed_cost_contract_" + compact), 0)
+
+fn _parse_cost_contracts_for_fn(attr_lines: [text], fn_name: text) -> [DeclaredResourceContractV1]:
+    var out: [DeclaredResourceContractV1] = []
+    for raw in attr_lines:
+        val tr = raw.trim()
+        val lower = tr.to_lower()
+        val strict_flag = lower.contains("strict = true") or lower.contains("strict: true") or lower.contains("strict=true")
+        val regime = if lower.contains("expected"): BoundRegime.Expected else: BoundRegime.WorstCase
+        var matched_any = false
+        val open_q = tr.find("\"")
+        if open_q >= 0:
+            val tail = tr.slice(open_q + 1, tr.byte_len())
+            val close_q = tail.find("\"")
+            if close_q >= 0:
+                val spec_str = tail.slice(0, close_q)
+                val (bound_expr, deg) = _parse_cost_spec_bound(spec_str)
+                val dim = if lower.contains("alloc_bytes"):
+                    PerfResourceDimension.AllocBytesTotal
+                elif lower.contains("alloc"):
+                    PerfResourceDimension.AllocCount
+                elif lower.contains("io"):
+                    PerfResourceDimension.IoCalls
+                else:
+                    PerfResourceDimension.Work
+                out.push(DeclaredResourceContractV1(
+                    function_id: fn_name,
+                    resource: dim,
+                    max_bound: bound_expr,
+                    max_degree: deg,
+                    concrete_op_limit: None,
+                    required_regime: regime,
+                    strict_verification: strict_flag
+                ))
+                matched_any = true
+        if not matched_any and lower.contains("max_degree"):
+            val deg_val = if lower.contains("0"): 0 elif lower.contains("1"): 1 elif lower.contains("2"): 2 else: 0
+            out.push(DeclaredResourceContractV1(
+                function_id: fn_name,
+                resource: PerfResourceDimension.Work,
+                max_bound: if deg_val == 0: CostExprV1.Const(value: 1) else: CostExprV1.Size(param_name: "n", measure: SizeMeasureKind.Length),
+                max_degree: deg_val,
+                concrete_op_limit: None,
+                required_regime: regime,
+                strict_verification: strict_flag
+            ))
+    out
+
+fn _perf_finding_site_key(pf: PerfFindingRecordV1) -> text:
+    pf.function_id + "|" + pf.rule_code + "|" + pf.primary_span.line.to_text()
+
 # reason: path and content are canonical source inputs at the lint analysis boundary
 @allow(primitive_api)
 pub fn collect_perf_profile_findings_v1(
@@ -211,11 +278,13 @@ pub fn collect_perf_profile_findings_v1(
 ) -> [PerfFindingRecordV1]:
     val max_tier = max_tier_for_perf_profile_v1(profile)
     val max_rank = _tier_rank(max_tier)
-    val parse_ok = source_parses(path, content)
     val source_digest = sha256_text(content)
+    val parse_receipt = parse_and_build_module_with_scope_owner(content, path, false, false, true)
     var findings: [PerfFindingRecordV1] = []
+    var seen_occ: Dict<text, bool> = {}
+    var seen_site: Dict<text, bool> = {}
 
-    if not parse_ok:
+    if parse_receipt.had_errors:
         val partial_ev = BoundEvidenceV1(
             resource: PerfResourceDimension.Work, expression: CostExprV1.UnknownTerm(reason: "parse_failure"),
             rendered_expression: "unknown(parse_failure)", relation: BoundRelation.UpperBound,
@@ -240,28 +309,75 @@ pub fn collect_perf_profile_findings_v1(
         offset = offset + ln.byte_len() + 1
 
     var nogc_fn_names: Dict<text, bool> = {}
+    var contracts_by_fn: Dict<text, [DeclaredResourceContractV1]> = {}
     var pending_nogc = false
+    var pending_cost_attrs: [text] = []
     for ln in lines:
         val tr = ln.trim()
         if tr == "@nogc" or tr.starts_with("@nogc("):
             pending_nogc = true
+        elif tr.starts_with("@cost("):
+            pending_cost_attrs.push(tr)
         elif tr != "" and not tr.starts_with("#") and not tr.starts_with("@"):
             val dfn = _declared_fn_name(tr)
-            if dfn != "" and pending_nogc:
-                nogc_fn_names[dfn] = true
+            if dfn != "":
+                if pending_nogc:
+                    nogc_fn_names[dfn] = true
+                if pending_cost_attrs.len() > 0:
+                    contracts_by_fn[dfn] = _parse_cost_contracts_for_fn(pending_cost_attrs, dfn)
             pending_nogc = false
+            pending_cost_attrs = []
 
-    val parsed_mod = parse_and_build_module(content, path)
+    val parsed_mod = parse_receipt.module
     var lowering = HirLowering.with_filename(path)
     val hir_mod = lowering.lower_module(parsed_mod)
     val perf_reg = default_perf_lint_registry_v1()
     val sum_cfg = default_perf_summarizer_config_v1()
     var fn_contexts: Dict<text, HirFnPerfContextV1> = {}
+    var hir_sym_names: Dict<i64, text> = {}
+    var hir_fn_params: Dict<text, [text]> = {}
+    for sym in hir_mod.symbols.symbols.values():
+        hir_sym_names[sym.id.id] = sym.name
+    for fn_h in hir_mod.functions.values():
+        if not fn_h.is_extern:
+            hir_sym_names[fn_h.symbol.id] = fn_h.name
+            var pnames: [text] = []
+            for p in fn_h.params:
+                pnames.push(p.name)
+            hir_fn_params[fn_h.name] = pnames
+
+    var fn_models: [PerfFunctionModelV1] = []
+    for fn_h in hir_mod.functions.values():
+        if not fn_h.is_extern:
+            fn_models.push(build_hir_perf_function_model_with_symbols_v1(
+                fn_h, path, source_digest, perf_reg, hir_sym_names, hir_fn_params))
+
+    val prop_res = propagate_call_graph_v1(fn_models, sum_cfg)
+    var hir_cost001_fns: Dict<text, bool> = {}
+    for pf in prop_res.findings:
+        val keep_prop = (
+            pf.rule_code == "PERF-COST-001" or
+            (pf.rule_code == "PERF-ANALYSIS-001" and max_rank >= 2 and pf.stable_occurrence_id.ends_with(":recursive_scc"))
+        )
+        if keep_prop and _tier_rank(pf.tier) <= max_rank:
+            val f_occ = pf.stable_occurrence_id
+            val f_site = _perf_finding_site_key(pf)
+            if (f_occ == "" or not seen_occ.contains_key(f_occ)) and not seen_site.contains_key(f_site):
+                if f_occ != "":
+                    seen_occ[f_occ] = true
+                seen_site[f_site] = true
+                if pf.rule_code == "PERF-COST-001":
+                    hir_cost001_fns[pf.function_id] = true
+                findings.push(pf)
 
     for fn_hir in hir_mod.functions.values():
         if not fn_hir.is_extern:
             val src_nogc = nogc_fn_names.contains_key(fn_hir.name)
             fn_contexts[fn_hir.name] = build_hir_fn_perf_context_v1(hir_mod, fn_hir, src_nogc)
+            val fn_contracts: [DeclaredResourceContractV1] = if contracts_by_fn.contains_key(fn_hir.name):
+                contracts_by_fn[fn_hir.name]
+            else:
+                []
             val pipe_res = run_hir_perf_analysis_pipeline_v1(HirPerfPipelineRequestV1(
                 function: fn_hir,
                 file: path,
@@ -270,9 +386,9 @@ pub fn collect_perf_profile_findings_v1(
                 tier: max_tier,
                 complexity_policy: "default",
                 registry: perf_reg,
-                callee_summaries: {},
+                callee_summaries: prop_res.summaries,
                 summarizer_config: sum_cfg,
-                contracts: [],
+                contracts: fn_contracts,
                 empirical_samples: [],
                 deep_hook: default_deep_analyzer_hook_v1(),
                 deep_budget_ms: 25,
@@ -281,13 +397,23 @@ pub fn collect_perf_profile_findings_v1(
             ))
             for pf in pipe_res.findings:
                 val keep_pf = (
+                    pf.rule_code == "PERF-COST-001" or
+                    pf.rule_code == "PERF-ALG-001" or
                     pf.rule_code == "PERF-ALLOC-001" or
                     pf.rule_code == "PERF-CONTRACT-001" or
                     pf.rule_code == "PERF-CONTRACT-002" or
                     (pf.rule_code == "PERF-ANALYSIS-001" and pipe_res.invoked_deep_plugin)
                 )
                 if keep_pf and _tier_rank(pf.tier) <= max_rank:
-                    findings.push(pf)
+                    val f_occ = pf.stable_occurrence_id
+                    val f_site = _perf_finding_site_key(pf)
+                    if (f_occ == "" or not seen_occ.contains_key(f_occ)) and not seen_site.contains_key(f_site):
+                        if f_occ != "":
+                            seen_occ[f_occ] = true
+                        seen_site[f_site] = true
+                        if pf.rule_code == "PERF-COST-001":
+                            hir_cost001_fns[pf.function_id] = true
+                        findings.push(pf)
 
     var current_fn = "<module>"
     var idx = 0
@@ -322,7 +448,7 @@ pub fn collect_perf_profile_findings_v1(
                     origin: BoundOrigin.Inferred,
                     provenance_id: "prov:alloc:" + (idx + 1).to_text()
                 )
-                findings.push(PerfFindingRecordV1(
+                val alloc_pf = PerfFindingRecordV1(
                     rule_code: "PERF-ALLOC-001",
                     stable_occurrence_id: "PERF-ALLOC-001@" + path + "#" + current_fn + "/" + (idx + 1).to_text(),
                     function_id: current_fn,
@@ -334,7 +460,12 @@ pub fn collect_perf_profile_findings_v1(
                     tier: PerfAnalysisTier.T1FastLocal,
                     semantic_fingerprint: source_digest,
                     fix_candidates: []
-                ))
+                )
+                val al_site = _perf_finding_site_key(alloc_pf)
+                if not seen_occ.contains_key(alloc_pf.stable_occurrence_id) and not seen_site.contains_key(al_site):
+                    seen_occ[alloc_pf.stable_occurrence_id] = true
+                    seen_site[al_site] = true
+                    findings.push(alloc_pf)
 
         # T1: Typed-HIR verified fresh-builder map idiom + 13-point safety evaluation
         if idx + 2 < lines.len():
@@ -446,7 +577,13 @@ pub fn collect_perf_profile_findings_v1(
                             )
                             finding_to_push.evidence = Some(idiom_ev)
                             finding_to_push.semantic_fingerprint = source_digest
-                        findings.push(finding_to_push)
+                        val st_occ = finding_to_push.stable_occurrence_id
+                        val st_site = _perf_finding_site_key(finding_to_push)
+                        if (st_occ == "" or not seen_occ.contains_key(st_occ)) and not seen_site.contains_key(st_site):
+                            if st_occ != "":
+                                seen_occ[st_occ] = true
+                            seen_site[st_site] = true
+                            findings.push(finding_to_push)
 
         # T2: Compositional repeated linear scan inside a traversal (verified Array/Slice receiver only)
         if max_rank >= 2:
@@ -502,24 +639,35 @@ pub fn collect_perf_profile_findings_v1(
                                 resource_tradeoff_note: "Prebuilding a lookup index reduces expected work to O(n+m) with O(distinct_keys) extra memory.",
                                 disabled_reason: None
                             )
-                            findings.push(PerfFindingRecordV1(
-                                rule_code: "PERF-COST-001", stable_occurrence_id: "PERF-COST-001@" + path + "#" + current_fn + "/" + (body_idx + 1).to_text(),
-                                function_id: current_fn, file: path, primary_span: scan_span,
-                                related_locations: [ProvenanceEdgeV1(
-                                    node_id: "outer:" + (idx + 1).to_text(), role: "outer_traversal", file: path,
-                                    span: outer_span, summary_line: "outer traversal over `" + outer_src + "`", child_ids: []
-                                )],
-                                message: "Modeled work bound is `length(" + outer_src + ") * length(" + scanned_recv + ")`: repeated linear lookup on `" + scanned_recv + "` inside traversal.",
-                                evidence: Some(scan_ev), tier: PerfAnalysisTier.T2Compositional,
-                                semantic_fingerprint: source_digest, fix_candidates: [redesign_cand]
-                            ))
-                            findings.push(PerfFindingRecordV1(
+                            if not hir_cost001_fns.contains_key(current_fn):
+                                val cost_pf = PerfFindingRecordV1(
+                                    rule_code: "PERF-COST-001", stable_occurrence_id: "PERF-COST-001@" + path + "#" + current_fn + "/" + (body_idx + 1).to_text(),
+                                    function_id: current_fn, file: path, primary_span: scan_span,
+                                    related_locations: [ProvenanceEdgeV1(
+                                        node_id: "outer:" + (idx + 1).to_text(), role: "outer_traversal", file: path,
+                                        span: outer_span, summary_line: "outer traversal over `" + outer_src + "`", child_ids: []
+                                    )],
+                                    message: "Modeled work bound is `length(" + outer_src + ") * length(" + scanned_recv + ")`: repeated linear lookup on `" + scanned_recv + "` inside traversal.",
+                                    evidence: Some(scan_ev), tier: PerfAnalysisTier.T2Compositional,
+                                    semantic_fingerprint: source_digest, fix_candidates: [redesign_cand]
+                                )
+                                val c_site = _perf_finding_site_key(cost_pf)
+                                if not seen_occ.contains_key(cost_pf.stable_occurrence_id) and not seen_site.contains_key(c_site):
+                                    seen_occ[cost_pf.stable_occurrence_id] = true
+                                    seen_site[c_site] = true
+                                    findings.push(cost_pf)
+                            val alg_pf = PerfFindingRecordV1(
                                 rule_code: "PERF-ALG-001", stable_occurrence_id: "PERF-ALG-001@" + path + "#" + current_fn + "/" + (body_idx + 1).to_text(),
                                 function_id: current_fn, file: path, primary_span: scan_span, related_locations: [],
                                 message: "Index or lookup-set redesign opportunity for repeated scan over `" + scanned_recv + "` (review-required memory tradeoff).",
                                 evidence: Some(scan_ev), tier: PerfAnalysisTier.T2Compositional,
                                 semantic_fingerprint: source_digest, fix_candidates: [redesign_cand]
-                            ))
+                            )
+                            val a_site = _perf_finding_site_key(alg_pf)
+                            if not seen_occ.contains_key(alg_pf.stable_occurrence_id) and not seen_site.contains_key(a_site):
+                                seen_occ[alg_pf.stable_occurrence_id] = true
+                                seen_site[a_site] = true
+                                findings.push(alg_pf)
                     body_idx = body_idx + 1
 
         idx = idx + 1
@@ -534,7 +682,13 @@ pub fn collect_perf_profile_findings_v1(
     for provider in _PERF_FINDING_PROVIDERS_V1:
         for extra in provider(req):
             if _tier_rank(extra.tier) <= max_rank:
-                findings.push(extra)
+                val e_occ = extra.stable_occurrence_id
+                val e_site = _perf_finding_site_key(extra)
+                if (e_occ == "" or not seen_occ.contains_key(e_occ)) and not seen_site.contains_key(e_site):
+                    if e_occ != "":
+                        seen_occ[e_occ] = true
+                    seen_site[e_site] = true
+                    findings.push(extra)
 
     findings
 
