@@ -28,6 +28,7 @@ use std.gc_async_mut.processing.vulkan_ring_tile_gemm.{
 
 enum ProcessingVulkanSosixOutput:
     Scan(ProcessingVulkanScanOutput)
+    ScanNoWork
     Tile(ProcessingVulkanTileOutput)
     TileNoWork(ProcessingTileGemmResult)
 
@@ -86,6 +87,22 @@ class ProcessingVulkanSosixScan:
             case _: return Err("vulkan-ring-scan-invalid-submit-outcome")
         self.active_tile = false
         self.slot = begun.slot
+        Ok(processing_ticket_snapshot(ProcessingTicket(
+            binding: self.binding, operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE)))
+
+    me submit_empty_scan() -> Result<ProcessingTicket, text>:
+        if self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-scan-unavailable")
+        val begun = sosix_operation_begin(self.slot_index, self.slot, 0)
+        if not begun.accepted:
+            return Err(begun.reason)
+        val completed = sosix_operation_complete(begun.slot, begun.operation, 0i32, 0u64, 0u64)
+        if not completed.accepted:
+            return Err(completed.reason)
+        self.slot = completed.slot
+        self.active_tile = false
+        self.unknown = false
+        self.output = Some(ProcessingVulkanSosixOutput.ScanNoWork)
         Ok(processing_ticket_snapshot(ProcessingTicket(
             binding: self.binding, operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE)))
 
@@ -173,6 +190,8 @@ class ProcessingVulkanSosixScan:
             return Err("vulkan-sosix-scan-result-unavailable")
         match self.take_output(ticket):
             case Ok(ProcessingVulkanSosixOutput.Scan(result)): Ok(result)
+            case Ok(ProcessingVulkanSosixOutput.ScanNoWork):
+                Ok(ProcessingVulkanScanOutput(device_uuid: "", driver_uuid: "", row_ids: []))
             case Err(reason): Err(reason)
             case _: Err("vulkan-sosix-scan-result-unavailable")
 

@@ -92,12 +92,13 @@ class PreparedProcessingExecutor:
         var device_generation: i64 = 0
         if self.profile != ProcessingBackendProfile.CpuReference:
             match operation:
-                case ProcessingCpuOperation.FilterU32(_):
-                    val reason = self.scan.prepare()
-                    if reason != "":
-                        return Err(reason)
-                    device_context = self.scan.session.ctx
-                    device_generation = self.scan.session.generation
+                case ProcessingCpuOperation.FilterU32(ir):
+                    if ir.values.len() != 0:
+                        val reason = self.scan.prepare()
+                        if reason != "":
+                            return Err(reason)
+                        device_context = self.scan.session.ctx
+                        device_generation = self.scan.session.generation
                 case ProcessingCpuOperation.TileGemm(ir):
                     if ir.left.rows > 0 and ir.right.cols > 0:
                         val reason = self.tile.prepare()
@@ -130,12 +131,16 @@ class PreparedProcessingExecutor:
             return ProcessingBackendOutcome.Rejected("processing-executor-closed")
         if plan.profile != self.profile:
             return ProcessingBackendOutcome.Rejected("processing-profile-mismatch")
-        if self.profile == ProcessingBackendProfile.CpuReference:
+        val empty_scan = match plan.validated.operation:
+            case ProcessingCpuOperation.FilterU32(ir): ir.values.len() == 0
+            case _: false
+        if self.profile == ProcessingBackendProfile.CpuReference or empty_scan:
+            val origin = if empty_scan: ProcessingBackendOrigin.NoWork else: ProcessingBackendOrigin.Host
             return match processing_submit_cpu(plan.validated, self.binding, slot_index, slot):
                 case Ok(result):
                     ProcessingBackendOutcome.Completed(ProcessingBackendCompleted(
                         slot: result.slot, completion: result.completion, output: result.output,
-                        profile: self.profile, origin: ProcessingBackendOrigin.Host, device_identity: 0))
+                        profile: self.profile, origin: origin, device_identity: 0))
                 case Err(reason): ProcessingBackendOutcome.Rejected(reason)
         val begun = sosix_operation_begin(slot_index, slot, 0)
         if not begun.accepted:

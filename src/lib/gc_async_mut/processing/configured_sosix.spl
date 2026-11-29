@@ -6,7 +6,7 @@ use std.common.contracts.sosix.processing_execution_v1.{
     processing_bindings_match, processing_binding_snapshot
 }
 use std.common.processing.backend_profile.{ProcessingBackendProfile}
-use std.common.processing.db_filter_u32_ir.{ProcessingDbFilterU32Ir, processing_db_filter_u32_validate}
+use std.common.processing.db_filter_u32_ir.{ProcessingDbFilterU32Ir, processing_db_filter_u32_validate_plan}
 use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
 use std.common.processing.tile_ir.{ProcessingTileGemmIr, processing_tile_gemm_validate}
 use std.gc_async_mut.io.vulkan_sffi.{vulkan_get_device}
@@ -86,16 +86,19 @@ class ConfiguredSosixProcessingExecutor:
                     case Ok(plan): Ok(PreparedSosixPlan.Synchronous(plan))
                     case Err(reason): Err(reason)
             case _SosixProfileOwner.Vulkan(owner):
+                if owner.ring.closed:
+                    return Err("processing-executor-closed")
                 match operation:
                     case ProcessingCpuOperation.FilterU32(ir):
-                        val validation = processing_db_filter_u32_validate(ir)
+                        val validation = processing_db_filter_u32_validate_plan(ir)
                         if not validation.valid:
                             return Err(validation.reason)
-                        match owner.ring.prepare(owner.expected_device_token):
-                            case Err(reason): Err(reason)
-                            case Ok(_):
-                                Ok(PreparedSosixPlan.VulkanScan(_PreparedVulkanScan(
-                                    binding: processing_binding_snapshot(owner.ring.binding), ir: ir)))
+                        if ir.values.len() != 0:
+                            match owner.ring.prepare(owner.expected_device_token):
+                                case Err(reason): return Err(reason)
+                                case Ok(_): pass
+                        Ok(PreparedSosixPlan.VulkanScan(_PreparedVulkanScan(
+                            binding: processing_binding_snapshot(owner.ring.binding), ir: ir)))
                     case ProcessingCpuOperation.TileGemm(ir):
                         val validation = processing_tile_gemm_validate(ir)
                         if not validation.valid:
@@ -118,6 +121,11 @@ class ConfiguredSosixProcessingExecutor:
                     case PreparedSosixPlan.VulkanScan(scan_plan):
                         if not processing_bindings_match(scan_plan.binding, owner.ring.binding):
                             return Err("processing-plan-binding-mismatch")
+                        if scan_plan.ir.values.len() == 0:
+                            val validation = processing_db_filter_u32_validate_plan(scan_plan.ir)
+                            if not validation.valid:
+                                return Err(validation.reason)
+                            return owner.ring.submit_empty_scan()
                         match owner.ring.prepare(owner.expected_device_token):
                             case Err(reason): Err(reason)
                             case Ok(_): owner.ring.submit(scan_plan.ir)
@@ -160,6 +168,11 @@ class ConfiguredSosixProcessingExecutor:
                             origin: ProcessingBackendOrigin.VulkanThenHost,
                             device: ProcessingDeviceEvidence.Vulkan(identity)))
 
+                    case Ok(ProcessingVulkanSosixOutput.ScanNoWork):
+                        Ok(ProcessingSosixResult(completion: completion,
+                            output: ProcessingCpuOutput.FilterU32([]),
+                            origin: ProcessingBackendOrigin.NoWork,
+                            device: ProcessingDeviceEvidence.NoDevice))
                     case Ok(ProcessingVulkanSosixOutput.Tile(result)):
                         val identity = ProcessingVulkanPhysicalDevice(
                             device_uuid: result.device_uuid, driver_uuid: result.driver_uuid)
