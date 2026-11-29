@@ -13,11 +13,12 @@ call sites in `src/`. The standalone frozen comparison is RED:
 |---|---|---|---|
 | 2026-11-27 | Windows | `NO_DIRECT_RT_SELFTEST_CHILD=1 sh scripts/check/check-no-direct-rt.shs --roots src --rev HEAD` | 6967 |
 | 2026-11-29 | Linux | same | 6311 |
-| 2026-11-30 | Windows | `sh scripts/check/check-no-direct-rt.shs --roots src --rev HEAD --baseline-rev HEAD~1` (at `60ad9721034`) | 6328 |
+| 2026-11-30 | Windows | `sh scripts/check/check-no-direct-rt.shs --roots src --rev HEAD --baseline-rev HEAD~1` (this lane left `src/` unchanged, so the count holds for base `60ad9721034`) | 6328 |
 
 The 2026-11-30 Windows count (6328) is close to the 2026-11-29 Linux one, so the
-older 6967 was tree drift, not a host difference. The tree is 38 sites over the
-frozen baseline.
+older 6967 was tree drift, not a host difference: `allowed_provider` rose from
+6545 to 7285 between those runs, which reclassified sites as allowlisted
+providers. The tree is 38 sites over the frozen baseline.
 
 The push row and the extended-CI step both run as a **delta vs the base**
 (`--baseline-rev`), so a PR adding no new sites passes. Only the frozen number
@@ -30,9 +31,6 @@ Choose one:
 - pay down the over-baseline sites (top offenders previously named:
   `rt_criticality_validation.spl`, `generated/hir_codec.spl`, `llvm_backend.spl`);
 - or regenerate the baseline with `--generate-baseline` after reviewing the diff.
-
-Open question: the 2026-11-27 Windows run counted 6967, but 2026-11-30 on Windows counts 6328.
-Explain that before re-baselining.
 
 The script forbids a verification lane from rewriting the baseline, so a lane
 must not do it.
