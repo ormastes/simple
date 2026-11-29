@@ -59,3 +59,28 @@ outputs under build/phase4-msvc. Shared root dirty files remain excluded.
 Stop each repair cause after six changed attempts; preserve terminal failures.
 Complete only after requested binary inventory, full acceptance and fixes have
 current authoritative evidence, and finished changes land by reviewed PR.
+
+## GitHub attempt 46254367933 and first repair
+
+PR #12696 landed the strict six-tool machinery. The first Linux job
+141319529656 passed all six checker regressions, then failed the preserved
+CMM plugin validation before compiler selection: the source plugin moved to
+tools/claude-plugin/marketplace/plugins/cmm-lsp, but both the workflow and
+package_release_plugins.shs still used the removed examples path.
+
+Repair cycle 2 updates both source copies, validates the actual generated
+tarball (version 0.1.2, command [cmm-lsp], README present, no source paths in
+the generated LSP command), and moves plugin validation into its own parallel
+job. Binary builds continue independently; the overall workflow still fails
+when either job fails. An attempt SDN file is created before build setup so
+early failures retain evidence instead of causing an empty upload failure.
+
+Checkout now fetches only the selected revision: phase-ladder-resume uses the
+GitHub compare API for producer ancestry and does not need every work branch's
+history. The initial Windows checkout spent multiple minutes fetching these
+unneeded refs. No compiler, producer qualification, or acceptance gate is relaxed.
+
+MSVC follow-up remains distinct: the RC68 reserve refuses the local Hello
+attempt, and a hosted Windows runner cannot satisfy a 24 GiB free-physical-RAM
+floor. A monitored lower-reserve diagnostic was requested separately; it has
+not been executed and is not release admission evidence.
