@@ -3,7 +3,7 @@ use std.io_runtime.{file_write, file_read, file_exists, file_delete, file_hash_s
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
 use compiler.backend.runtime_object_cache.{runtime_object_cache_publish_v1,
-    runtime_object_cache_material_v1, runtime_object_cache_key_v1}
+    runtime_object_cache_material_v1, runtime_object_cache_key_v1, runtime_object_cache_lookup_v1}
 use compiler.backend.runtime_object_cache_windows.{
     runtime_windows_cache_driver_kind_v1,
     runtime_windows_cache_split_args_v1,
@@ -388,6 +388,43 @@ describe "Windows runtime direct header-manifest warm hit and invalidation":
 fn _win_gnu_spec_failing_runner(compiler: text, args: [text]) -> (text, text, i64):
     _win_gnu_spec_calls.push("failed")
     ("", "compile error", 1)
+
+describe "Windows runtime cache checkpoints":
+    it "keeps accepted objects and rejects the next checkpoint after toolchain drift":
+        val root = secure_temp_dir(".", "win-runtime-checkpoint-").unwrap()
+        val cache = root + "/cache"
+        val compiler = root + "/clang.exe"
+        val source = root + "/a.c"
+        expect(dir_create_all(root + "/out")).to_equal(true)
+        expect(file_write(compiler, "clang-v1")).to_equal(true)
+        expect(file_write(source, "BODY=fn_a\n")).to_equal(true)
+        expect(file_write(root + "/a.h", "VAL=1\n")).to_equal(true)
+        val digest = file_hash_sha256_or_empty(compiler)
+        val toolchain = runtime_windows_cache_toolchain_v1(cache, compiler)
+        var keys: [text] = []
+        var objects: [text] = []
+        for index in 0..5:
+            val output = root + "/out/tu-{index}.o"
+            val args = ["-c", "--target=x86_64-w64-windows-gnu", "-O2", "-I", root, "-o", output, source]
+            val result = runtime_windows_cached_compile_with_runner_v1(cache, compiler,
+                digest, toolchain, args, source, output, ["target=host", "tu={index}"],
+                false, _win_gnu_spec_runner)
+            expect(result.exit_code).to_equal(0)
+            expect(result.pending_key != "").to_equal(true)
+            keys.push(result.pending_key)
+            objects.push(output)
+            if index == 3:
+                expect(runtime_windows_cache_publish_batch_v1(cache, compiler, toolchain,
+                    keys, objects)).to_equal(true)
+        expect(file_write(compiler, "clang-v2")).to_equal(true)
+        expect(runtime_windows_cache_publish_batch_v1(cache, compiler, toolchain,
+            [keys[4]], [objects[4]])).to_equal(false)
+        for index in 0..4:
+            val restored = root + "/out/restored-{index}.o"
+            expect(runtime_object_cache_lookup_v1(cache, keys[index], restored)).to_equal(true)
+            expect(file_read(restored)).to_equal("OBJ:VAL=1|BODY=fn_a")
+        expect(runtime_object_cache_lookup_v1(cache, keys[4], root + "/out/rejected.o")).to_equal(false)
+        expect(dir_remove(root, true)).to_equal(true)
 
 describe "Windows runtime cache per-TU publish (killed-run progress)":
     it "publishes a TU as soon as it compiles, so a later run hits it with zero spawns and no batch publish":
