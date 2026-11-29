@@ -43,6 +43,10 @@ on:
         description: Branch whose compatible Phase Ladder handoffs may be reused
         default: release/1.0.0
         type: string
+      producer_sha256:
+        description: Approved producer binary SHA256 (required for native_gnu_only)
+        default: ""
+        type: string
       cross_only:
         description: Build only MinGW tools with the qualified MSVC-hosted producer
         default: false
@@ -124,6 +128,7 @@ jobs:
       BUILD_TARGET: ${{ matrix.platform == 'linux-x86_64' && 'x86_64-unknown-linux-gnu' || matrix.platform == 'windows-x86_64-msvc' && 'x86_64-pc-windows-msvc' || 'x86_64-pc-windows-gnu' }}
       EXE_SUFFIX: ${{ startsWith(matrix.platform, 'windows-') && '.exe' || '' }}
       SIMPLE_NO_STUB_FALLBACK: '1'
+      APPROVED_PRODUCER_SHA256: ${{ inputs.producer_sha256 || '' }}
       RUST_LOG: error
       MSVC_LLVM_ROOT: ${{ github.workspace }}\.toolchains\clang+llvm-23.1.1-x86_64-pc-windows-msvc
       MSVC_LLVM_SHA256: c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462
@@ -144,6 +149,14 @@ jobs:
             "$GITHUB_SHA" '${{ matrix.platform }}' > build/phase4-tools/evidence/attempt.sdn
           if [ '${{ inputs.native_gnu_only }}' = true ] && [ '${{ inputs.cross_only }}' = true ]; then
             echo 'Select one producer ABI: native_gnu_only or cross_only' >&2
+            exit 2
+          fi
+          if [ '${{ inputs.native_gnu_only }}' = true ] && [ -z "$APPROVED_PRODUCER_SHA256" ]; then
+            echo 'native_gnu_only requires the approved producer_sha256' >&2
+            exit 2
+          fi
+          if [ -n "$APPROVED_PRODUCER_SHA256" ] && ! [[ "$APPROVED_PRODUCER_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo 'producer_sha256 must be a full lowercase SHA256' >&2
             exit 2
           fi
       - name: Verify binary acceptance harness
@@ -254,6 +267,10 @@ jobs:
           case "$producer" in /*|[A-Za-z]:*) ;; *) producer="$PWD/$producer" ;; esac
           producer_sha=$(sha256sum "$producer" | cut -d' ' -f1)
           [[ "$producer_sha" =~ ^[0-9a-f]{64}$ ]]
+          if [ -n "$APPROVED_PRODUCER_SHA256" ] && [ "$producer_sha" != "$APPROVED_PRODUCER_SHA256" ]; then
+            echo 'Resolved producer does not match the approved producer_sha256' >&2
+            exit 2
+          fi
           printf 'schema: phase4-tool-producer-v1\nsource_revision: %s\nplatform: %s\nphase: %s\nsha256: %s\n' \
             "$GITHUB_SHA" '${{ matrix.platform }}' "$phase" "$producer_sha" \
             > build/phase4-tools/evidence/producer.sdn
