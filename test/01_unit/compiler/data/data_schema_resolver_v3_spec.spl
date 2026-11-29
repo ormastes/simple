@@ -1,6 +1,42 @@
+"""
+## Purpose and audience
+Contract for the V3 data schema resolver, which consumes complete semantic-owner
+type identities (nested nominal and reference types with their qualifiers)
+instead of flat spelling. A nested identity must survive resolution intact with
+its schema-local attribute id and V3 contract version. Changing reference
+mutability, the nominal declaration or the declaring module prevents an
+attribute merge, forged identity versions or byte lengths are refused, and
+forwarding keeps the exact rich type and the shared property dependency rules.
+The V3 digest includes full type qualifiers and explicit fieldless views, while
+equivalent bound identities, reversed declaration order and repeated matching
+origins keep it. The dedicated SDN V3 decoder keeps a full type expression as
+explicitly unbound syntax with its source location. Readers are the compiler
+authors who own `src/compiler/00.common/data/` and the language-binding lane that
+turns syntax into validated identities.
+## Operator workflow
+Run `bin/simple test test/01_unit/compiler/data/data_schema_resolver_v3_spec.spl`.
+Scenarios build declarations with the `rich_*` helpers, resolve them through
+`data_schema_resolve_v3` and read the surface, digests and diagnostics back.
+## Compatibility and limitations
+These are transport fixtures: they do not establish language name or alias
+binding, which the HIR adapter lane covers. Parsing and import parity and
+generated field behavior are out of scope; the frontend type-binding lane must
+turn SDN syntax into a validated semantic identity before it can enter this
+resolver. The V1 and V2 wrappers are pinned by the compatibility spec.
+## Verification guidance and troubleshooting
+A failure in an identity scenario means a nominal, qualifier or module
+difference was merged or a forged identity was accepted. A failing digest
+scenario means a qualifier or an empty view no longer changes the V3 digest, or
+declaration order started to change it. A failing SDN scenario means a legacy
+`args` key or an old schema version was accepted.
+"""
+# Lifecycle: doc/01_research/local/node_attributes.md ;
+# doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md ;
+# doc/04_architecture/compiler/node_attributes.md ;
+# doc/05_design/compiler/data_schema_v3_exact_type_reducer.md
+# Requirements: doc/02_requirements/feature/node_attributes.md
 # @req REQ-001, REQ-013
-# Rich schemas consume semantic-owner identities; these transport fixtures do
-# not establish language name/alias binding (covered by the HIR adapter lane).
+# @manual_section: data-schema-resolver-v3
 use std.spec.*
 use compiler.common.data.data_schema_contracts.*
 use compiler.common.data.data_schema_contracts_v2.*
@@ -48,23 +84,26 @@ fn rich_sdn() -> text:
 
 describe "Rich semantic type data schema resolver V3":
     it "retains the complete nested structural identity and its version":
-        step("Declare explicit views and property contracts")
+        # @req REQ-001
+        step("Resolve a nested mutable-reference identity with an explicit view and a stored property contract")
         val key = rich_nested("mutable")
         val surface = rich_resolve([rich_decl("value", key, rich_at())]).unwrap()
-        expect(surface.contract_version).to_equal(3)
+        expect(surface.contract_version).to_equal(3)  # oracle: contract_version 3 is the V3 rich-type schema contract
         expect(surface.tree).to_equal("compiler.ast")
         expect(data_semantic_type_identity_equal_v1(surface.attrs[0].type_identity, key)).to_equal(true)
-        expect(surface.attrs[0].id.ordinal).to_equal(1)
+        expect(surface.attrs[0].id.ordinal).to_equal(1)  # oracle: a single attribute receives the first canonical ordinal
 
     it "rejects a nested reference qualifier disagreement with both origins":
+        step("Declare the same attribute twice, once with a mutable and once with an immutable nested reference qualifier")
         val mutable = rich_decl("value", rich_nested("mutable"), rich_at(2))
         val immutable = rich_decl("value", rich_nested("immutable"), rich_at(3))
         val diagnostics = rich_resolve([mutable, immutable]).unwrap_err()
         expect(diagnostics[0].kind == DataSchemaErrorKindV1.TypeConflict).to_equal(true)
-        expect(diagnostics[0].first.line).to_equal(2)
-        expect(diagnostics[0].second.line).to_equal(3)
+        expect(diagnostics[0].first.line).to_equal(2)  # oracle: the mutable declaration was created at line 2
+        expect(diagnostics[0].second.line).to_equal(3)  # oracle: the immutable declaration was created at line 3
 
     it "keeps nominal types and declaring modules distinct despite common representation":
+        step("Declare RegionId and ObjId over one representation, then RegionId again from a different declaring module")
         val region = rich_decl("value", rich_nominal("RegionId"), rich_at())
         val object = rich_decl("value", rich_nominal("ObjId"), rich_at(2))
         expect(rich_resolve([region, object]).is_err()).to_equal(true)
@@ -72,15 +111,17 @@ describe "Rich semantic type data schema resolver V3":
         expect(rich_resolve([region, other_module]).is_err()).to_equal(true)
 
     it "merges matching already-bound identities without consulting source spelling":
+        step("Merge an SPL declaration with an SDN declaration that carries the same bound identity")
         val key = rich_nested("immutable")
         val first = rich_decl("value", key, rich_at())
         var second = rich_decl("value", key, rich_at(9))
         second.provenance = data_decl_provenance_v1(DataDeclOriginV1.Sdn, "rich.sdn", 9, "compiler.ast")
         val surface = rich_resolve([first, second]).unwrap()
-        expect(surface.attrs[0].provenances.len()).to_equal(2)
+        expect(surface.attrs[0].provenances.len()).to_equal(2)  # oracle: one SPL origin and one SDN origin are kept
         expect(surface.schema_digest).to_equal(rich_resolve([first]).unwrap().schema_digest)
 
     it "rejects forged identity length and unsupported identity versions":
+        step("Resolve a declaration with a forged identity length, then one with an unsupported identity version")
         val valid = rich_nominal("RegionId")
         val bad_length = DataSemanticTypeIdentityV1(version: valid.version, canonical: valid.canonical, byte_len: 1)
         expect(rich_resolve([rich_decl("value", bad_length, rich_at())]).is_err()).to_equal(true)
@@ -88,6 +129,8 @@ describe "Rich semantic type data schema resolver V3":
         expect(rich_resolve([rich_decl("value", bad_version, rich_at())]).is_err()).to_equal(true)
 
     it "binds forwarding to exact rich type equality and shared property rules":
+        # @req REQ-013
+        step("Forward an alias to a target with a different qualifier, then with the exact same identity")
         val target = rich_decl("target", rich_nested("immutable"), rich_at())
         var alias = rich_decl("alias", rich_nested("mutable"), rich_at(2))
         alias.property.kind = DataPropertyKindV2.Forwarded
@@ -98,7 +141,7 @@ describe "Rich semantic type data schema resolver V3":
         expect(surface.properties[0].property.dependencies).to_equal(["target"])
 
     it "includes full type qualifiers and explicit empty views in the V3 digest":
-        step("Verify canonical identities")
+        step("Resolve the mutable and immutable variants, then add an explicit empty view, and compare the digests")
         val mutable = rich_resolve([rich_decl("value", rich_nested("mutable"), rich_at())]).unwrap()
         val immutable = rich_resolve([rich_decl("value", rich_nested("immutable"), rich_at())]).unwrap()
         expect(mutable.schema_digest == immutable.schema_digest).to_equal(false)
@@ -108,6 +151,7 @@ describe "Rich semantic type data schema resolver V3":
         expect(fieldless.schema_digest == mutable.schema_digest).to_equal(false)
 
     it "preserves declaration order independence and canonical ordinal assignment":
+        step("Resolve the same two declarations in forward and in reverse order")
         val a = rich_decl("a", rich_nominal("RegionId"), rich_at())
         val b = rich_decl("b", rich_nested("mutable"), rich_at(2))
         val forward = rich_resolve([a, b]).unwrap()
@@ -117,7 +161,7 @@ describe "Rich semantic type data schema resolver V3":
         expect(reverse.attrs[1].name).to_equal("b")
 
     it "keeps full SDN type expressions explicitly unbound until the language owner binds":
-        step("Resolve equivalent SPL and SDN inputs")
+        step("Read a full SDN type expression through the V3 reader without binding it to a type")
         val input = data_schema_unbound_from_sdn_v3(rich_sdn(), "rich.sdn", "compiler.ast").unwrap()
         expect(input.decls[0].type_source).to_equal("Result<compiler.Box<[i64]>, text>")
         expect(input.decls[0].provenance.path).to_equal("rich.sdn")
@@ -125,12 +169,14 @@ describe "Rich semantic type data schema resolver V3":
         expect(input.views[0].name).to_equal("compiler.ast.Binary")
 
     it "rejects legacy args and unknown keys in V3 input rather than inventing a nominal key":
+        step("Add a legacy args key to the V3 SDN input, then change its schema version to v2")
         val with_args = rich_sdn().replace("                    required: true", "                    args: [text]\n                    required: true")
         expect(data_schema_unbound_from_sdn_v3(with_args, "rich.sdn", "compiler.ast").is_err()).to_equal(true)
         expect(data_schema_unbound_from_sdn_v3(rich_sdn().replace("simple.data-policy/v3", "simple.data-policy/v2"),
             "rich.sdn", "compiler.ast").is_err()).to_equal(true)
 
     it "retains shared authority, applicability and dependency refusal":
+        step("Resolve a declaration from an unauthorized owner, then one that depends on a missing attribute")
         var unauthorized = rich_decl("value", rich_nominal("RegionId"), rich_at())
         unauthorized.provenance = data_decl_provenance_v1(DataDeclOriginV1.Sdn, "foreign.sdn", 1, "foreign.owner")
         expect(rich_resolve([unauthorized]).unwrap_err()[0].kind == DataSchemaErrorKindV1.UnauthorizedInjection).to_equal(true)
