@@ -91,3 +91,15 @@ gate is split further or the daemon profile is corrected.
 - **inferred**: the daemon-timeout and fast-gate-reliability claims in this
   entry remain unverifiable on a seed-only host; the sharding / long-profile
   decision stays with the rendering verification lane. No change made.
+
+## Update 2026-11-29 (Lane 2C vp-linux-scripts)
+
+Verified on Linux aarch64 (`NVIDIA GB10`, Rust seed `f43f68c218e`) in both daemon and direct modes:
+- `test/03_system/check/gui_renderdoc_feature_coverage_fast_gate_spec.spl` (`--mode=interpreter --clean --fail-fast`):
+  - Daemon mode: no timeout (~12s); `1 total, 0 passed, 1 failed` (`expected 1 to equal 0`).
+  - Direct mode (`SIMPLE_BINARY=.../bin/simple`): `1 total, 0 passed, 1 failed` (`expected 1 to equal 0`).
+- `test/03_system/check/gui_renderdoc_feature_coverage_status_spec.spl` (`--mode=interpreter --clean --fail-fast`):
+  - Daemon mode: no timeout (finished in `44.289s`); `32 total, 0 passed, 32 failed`.
+  - Direct mode (`SIMPLE_BINARY=.../bin/simple`): `32 total, 0 passed, 32 failed`.
+- Backing wrapper (`BUILD_DIR=build/test-gui-renderdoc-feature-coverage-fast REPORT_PATH=build/test-gui-renderdoc-feature-coverage-fast/report.md GUI_RENDERDOC_AGGREGATE_PRINT_ENV=0 sh scripts/check/check-gui-renderdoc-feature-coverage-status.shs`): exit 1 with `gui_renderdoc_feature_coverage_status=fail`, `gui_renderdoc_feature_coverage_reason=missing-behavior-evidence` (HTML/CSS SSpec `behavior.env` absent), and `blocked_completion_gate_count=17` (missing RenderDoc/Electron/Chrome/4K/8K artifacts).
+- Daemon timeout did not reproduce on Linux, but both specs fail on missing behavior evidence / blocked platform artifacts and run on the Rust seed. Status stays `open`.

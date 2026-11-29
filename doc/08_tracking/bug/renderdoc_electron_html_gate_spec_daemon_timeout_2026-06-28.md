@@ -124,3 +124,11 @@ reruns.
     - `test/03_system/check/renderdoc_electron_html_gate_spec.spl`: `12 examples, 0 failures` (`outcome=OK`).
     - `test/03_system/check/renderdoc_electron_macos_bundle_contract_spec.spl`: `2 examples, 0 failures` (`outcome=OK`).
 
+## Update 2026-11-29 (Lane 2C vp-linux-scripts)
+
+Re-verified on Linux aarch64 (`NVIDIA GB10`, Rust seed `f43f68c218e`) after upstream spec/gate reconciliation:
+- `test/03_system/check/renderdoc_electron_html_gate_spec.spl` (`--mode=interpreter --clean --fail-fast`):
+  - Daemon mode: no timeout; `12 total, 12 passed, 0 failed` (`outcome=OK`).
+  - Direct mode (`SIMPLE_BINARY=.../bin/simple --no-session-daemon`): `12 total, 12 passed, 0 failed` (`767ms`).
+- Remains `closed`.
+
