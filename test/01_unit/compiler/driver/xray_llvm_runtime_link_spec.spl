@@ -1,6 +1,6 @@
 """Linux LLVM runtime link planning; no profile admission is inferred."""
 use std.spec.*
-use compiler.driver.driver_xray_llvm_link.{xray_llvm_link_needed_v1, xray_llvm_link_libraries_v1, xray_llvm_link_libraries_for_target_v1, xray_llvm_adapter_flags_v1, xray_llvm_runtime_query_args_v1, xray_llvm_runtime_archive_path_valid_v1, xray_llvm_runtime_arch_name_v1, xray_llvm_runtime_arch_path_valid_v1, xray_llvm_resident_args_v1, xray_llvm_semantic_link_flags_v1, xray_llvm_semantic_link_flags_for_target_v1}
+use compiler.driver.driver_xray_llvm_link.{xray_llvm_target_is_windows_v1, xray_llvm_windows_compile_args_v1, xray_llvm_link_needed_v1, xray_llvm_link_libraries_v1, xray_llvm_link_libraries_for_target_v1, xray_llvm_adapter_flags_v1, xray_llvm_runtime_query_args_v1, xray_llvm_runtime_archive_path_valid_v1, xray_llvm_runtime_arch_name_v1, xray_llvm_runtime_arch_path_valid_v1, xray_llvm_resident_args_v1, xray_llvm_semantic_link_flags_v1, xray_llvm_semantic_link_flags_for_target_v1}
 
 describe "LLVM XRay executable runtime link":
     it "does not inspect an unresolved target for Off or native backend":
@@ -19,16 +19,50 @@ describe "LLVM XRay executable runtime link":
     it "refuses shared LLVM Linux images because the adapter only accepts main-image IDs":
         expect(xray_llvm_link_needed_v1(true, "llvm", "aarch64-unknown-linux-gnu", true).is_err()).to_equal(true)
 
-    it "selects Darwin LLVM executable targets and omits ELF-only -lrt and linker flags":
-        expect(xray_llvm_link_needed_v1(true, "llvm", "aarch64-apple-darwin", false).unwrap()).to_equal(true)
-        expect(xray_llvm_link_needed_v1(true, "llvm", "x86_64-apple-darwin", false).unwrap()).to_equal(true)
-        expect(xray_llvm_link_needed_v1(true, "llvm", "aarch64-apple-darwin", true).is_err()).to_equal(true)
+    it "selects Darwin LLVM executable and shared dylib targets and omits ELF-only -lrt and linker flags":
+        for target in ["aarch64-apple-darwin", "arm64-apple-darwin", "x86_64-apple-darwin", "aarch64-apple-macosx", "x86_64-apple-macosx", "aarch64-apple-macosx14.0", "arm64-apple-darwin23.0"]:
+            expect(xray_llvm_link_needed_v1(true, "llvm", target, false).unwrap()).to_equal(true)
+            expect(xray_llvm_link_needed_v1(true, "llvm-lib", target, false).unwrap()).to_equal(true)
+            expect(xray_llvm_link_needed_v1(true, "llvm", target, true).unwrap()).to_equal(true)
+            expect(xray_llvm_link_needed_v1(true, "llvm-lib", target, true).unwrap()).to_equal(true)
+        for bad_target in ["i386-apple-darwin", "x86_64-apple-darwin-windows", "aarch64-apple-macosx14.", "aarch64-apple-macosx14..0", "arm64-apple-darwin."]:
+            expect(xray_llvm_link_needed_v1(true, "llvm", bad_target, false).is_err()).to_equal(true)
+            expect(xray_llvm_link_needed_v1(true, "llvm", bad_target, true).is_err()).to_equal(true)
+        expect(xray_llvm_adapter_flags_v1("arm64-apple-darwin23.0").contains("-mno-outline-atomics")).to_equal(true)
+        expect(xray_llvm_adapter_flags_v1("x86_64-apple-darwin23.0").contains("-mno-outline-atomics")).to_equal(false)
+        expect(xray_llvm_link_libraries_for_target_v1(["custom"], "aarch64-apple-macosx14.").contains("dl")).to_equal(true)
+        expect(xray_llvm_link_libraries_for_target_v1(["custom"], "x86_64-apple-darwin-foo").contains("dl")).to_equal(true)
         val darwin_libs = xray_llvm_link_libraries_for_target_v1(["custom"], "aarch64-apple-darwin")
         expect(darwin_libs).to_equal(["custom"])
         expect(xray_llvm_semantic_link_flags_for_target_v1(["-Wl,-dead_strip"], "aarch64-apple-darwin").unwrap()).to_equal(["-Wl,-dead_strip"])
 
-    it "leaves Windows flag-guard link owner unchanged":
-        expect(xray_llvm_link_needed_v1(true, "llvm", "x86_64-pc-windows-msvc", false).unwrap()).to_equal(false)
+    it "selects 64-bit Windows LLVM executable and shared targets, rejects 32-bit, and builds target-aware C args":
+        expect(xray_llvm_target_is_windows_v1("x86_64-pc-windows-gnu")).to_equal(true)
+        expect(xray_llvm_target_is_windows_v1("x86_64-pc-windows-msvc")).to_equal(true)
+        expect(xray_llvm_target_is_windows_v1("aarch64-pc-windows-gnu")).to_equal(true)
+        expect(xray_llvm_target_is_windows_v1("aarch64-pc-windows-msvc")).to_equal(true)
+        expect(xray_llvm_target_is_windows_v1("i686-pc-windows-gnu")).to_equal(false)
+        expect(xray_llvm_target_is_windows_v1("i686-pc-windows-msvc")).to_equal(false)
+        expect(xray_llvm_target_is_windows_v1("x86_64-unknown-linux-gnu")).to_equal(false)
+        expect(xray_llvm_link_needed_v1(true, "llvm", "x86_64-pc-windows-gnu", false).unwrap()).to_equal(true)
+        expect(xray_llvm_link_needed_v1(true, "llvm", "x86_64-pc-windows-gnu", true).unwrap()).to_equal(true)
+        expect(xray_llvm_link_needed_v1(true, "llvm", "x86_64-pc-windows-msvc", false).unwrap()).to_equal(true)
+        expect(xray_llvm_link_needed_v1(true, "llvm", "x86_64-pc-windows-msvc", true).unwrap()).to_equal(true)
+        expect(xray_llvm_link_needed_v1(true, "llvm", "aarch64-pc-windows-msvc", true).unwrap()).to_equal(true)
+        expect(xray_llvm_link_needed_v1(true, "llvm", "i686-pc-windows-msvc", false).is_err()).to_equal(true)
+        expect(xray_llvm_link_needed_v1(true, "llvm", "i686-pc-windows-gnu", true).is_err()).to_equal(true)
+        expect(xray_llvm_link_libraries_for_target_v1(["custom"], "x86_64-pc-windows-gnu")).to_equal(["custom"])
+        expect(xray_llvm_semantic_link_flags_for_target_v1(["-Wl,--gc-sections"], "x86_64-pc-windows-gnu").unwrap()).to_equal(["-Wl,--gc-sections"])
+        val gnu_x64 = xray_llvm_windows_compile_args_v1("clang.exe", "x86_64-pc-windows-gnu", "rt.c", "rt.o")
+        expect(gnu_x64).to_equal(["--target=x86_64-w64-windows-gnu", "-O2", "-c", "rt.c", "-o", "rt.o"])
+        val gnu_arm64 = xray_llvm_windows_compile_args_v1("clang.exe", "aarch64-pc-windows-gnu", "rt.c", "rt.o")
+        expect(gnu_arm64).to_equal(["--target=aarch64-w64-windows-gnu", "-O2", "-c", "rt.c", "-o", "rt.o"])
+        val clang_cl_args = xray_llvm_windows_compile_args_v1("C:/LLVM/bin/clang-cl.exe", "x86_64-pc-windows-msvc", "rt.c", "rt.obj")
+        expect(clang_cl_args).to_equal(["/c", "/O2", "/MD", "/std:c11", "--target=x86_64-pc-windows-msvc", "/Fort.obj", "rt.c"])
+        expect(clang_cl_args.contains("/MT")).to_equal(false)
+        val cl_args = xray_llvm_windows_compile_args_v1("cl.exe", "x86_64-pc-windows-msvc", "rt.c", "rt.obj")
+        expect(cl_args).to_equal(["/c", "/O2", "/MD", "/std:c11", "/Fort.obj", "rt.c"])
+        expect(cl_args.contains("/MT")).to_equal(false)
 
     it "compiles the adapter without instrumentation and without SIMD or outlined atomics":
         val arm = xray_llvm_adapter_flags_v1("aarch64-unknown-linux-gnu")

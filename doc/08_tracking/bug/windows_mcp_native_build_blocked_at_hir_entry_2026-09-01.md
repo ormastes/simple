@@ -190,3 +190,30 @@ Disposition: BLOCKED. Header flipped OPEN → BLOCKED 2026-11-11 (lane p3-comp9)
 ## Addendum 2026-11-13 — lane p3-comp1 (worktree p3comp1-wt, branch work/p3-compiler-p1-20261113)
 
 Concurs with lanes boot16/p3-comp9: BLOCKED — the verbatim grant (sanctioned native-build run) is re-recorded intact in the boot16 addendum; the Windows native-build path cannot be exercised in this lane. No in-lane change.
+
+## 2026-11-29 p3-wd — reproduced on this Windows host with the Rust engine; new, different blocker
+
+Seed built from this branch (`C:/dev/lanes/p3-wb-target/release/simple.exe`, 68700672 B),
+llvm-mingw UCRT on PATH. The fast Rust engine (not the ~28 min interpreted worker) was used:
+
+```
+$ SIMPLE_NATIVE_BUILD_RUST=1 simple.exe native-build --source src/compiler --source src/app \
+    --source src/lib --entry-closure --entry src/app/mcp/main.spl -o build/tmp/mcp.exe
+[native-build] compiled=194 reused=0 failed=736 scope=scope-1f95854d8f40d507
+  - src\app\mcp\main_dispatch.spl => timeout (300s)
+  (other 735 = "NOT_ATTEMPTED: previous native worker timed out; refusing replacement admission")
+```
+
+So the HIR-entry abort is gone on this engine (194 modules compile; no `undefined field
+'symbols'`, no enum-len error), and the blocker is now ONE module, `src/app/mcp/main_dispatch.spl`
+(777 lines), whose per-file native worker exceeds the 300s budget; the admission rule then
+refuses the other 735. An entry-closure build of `main_dispatch.spl` alone also had not finished
+at 200s. Not diagnosed (compile-time blowup in HIR/MIR/codegen for that module; needs a
+per-phase profile, e.g. bisect the dispatch function). Status stays BLOCKED/OPEN with this
+sharper, reproducible shape; MIR error count still unobtainable.
+
+## Update 2026-11-29
+
+Checked on Linux aarch64 (`work/p3-app-remainder-20261129`):
+- Inspected `src/app/mcp/main_dispatch.spl` (777 lines): uses function-local `use` imports in `_dispatch_*` handlers, linear `if name == "..."` chains in `_is_in_process_tool` / `_dispatch_ip_*`, and a 55-arm `match name:` in `_cli_passthrough_spec`.
+- Probed `SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_LIB=src bin/simple native-build --source src/compiler --source src/app --source src/lib --entry-closure --entry src/app/mcp/main_dispatch.spl -o /tmp/mcp_disp_test`: compiled all 915 closure modules (`compiled=915 reused=0 failed=0`) within 45s (link failed on seed-missing `rt_value_eq`), confirming the >300s per-file worker timeout on `main_dispatch.spl` is Windows-host-specific and did not reproduce on Linux aarch64. Status remains `open`.

@@ -1,6 +1,8 @@
-# Early hosted observer routing. This module deliberately imports only the V1
-# contract: resolving an Off route must not evaluate a platform provider,
-# compiler-rt dependency, native map, or executable-memory implementation.
+#![allow(primitive_api)]  # observer build-route resolver and LLVM/XRay flag helpers take target triples and release/shared flags
+# Early hosted observer routing and Carbon Wave 0 phase/platform route
+# definitions. This module deliberately imports only the V1 contract: resolving
+# an Off route must not evaluate a platform provider, compiler-rt dependency,
+# native map, or executable-memory implementation.
 # A candidate identifies the next admission authority; it is NOT permission to
 # instrument, link a runtime, patch code, or advertise a supported ABI profile.
 use std.common.trace.observer_contract_v1.{TraceInstrumentationV1, TraceBackendV1, TraceFailureV1}
@@ -9,22 +11,96 @@ pub enum TraceBuildRouteKindV1:
     Off
     LinuxLlvmCandidate
     LinuxSimpleCandidate
-    # Windows x64 LLVM flag-guard sleds (no code patching; PROVISIONAL, see
+    # Windows LLVM flag-guard sleds (no code patching; PROVISIONAL, see
     # doc/08_tracking/bug/xray_llvm_windows_flag_guard_leaf_and_admission_decisions_2026-11-14.md).
     WindowsLlvmFlagGuardCandidate
+    # Darwin Mach-O LLVM flag-guard sleds ((__DATA,__xray_fn_slots), zero __TEXT mutation).
+    DarwinLlvmFlagGuardCandidate
+    # BSD ELF LLVM flag-guard sleds (.data.xray_fn_slots, OpenBSD W^X compliant).
+    BsdLlvmFlagGuardCandidate
+    # SimpleOS bare-metal spy ring (std.spy.bm_spy_emitter -> BmSpyDrainV1 -> XraySpyV1.ingest).
+    SimpleOsBmSpyCandidate
 
 pub struct TraceBuildRouteV1:
     kind: TraceBuildRouteKindV1
     target: text
     backend: TraceBackendV1
 
-# Stages 1/2 admit routing candidates only for the canonical hosted Linux GNU
-# triples. Windows (including MinGW), SimpleOS, unknown triples and aliases do
-# not inherit host support. An explicit target must never resolve via ambient
-# host detection. New triples require their own source/profile review.
+pub enum ObserverBuildPhaseV1:
+    P3
+    P4a
+    P4b
+
+pub struct ObserverPlatformRouteV1:
+    phase: ObserverBuildPhaseV1
+    kind: TraceBuildRouteKindV1
+    host_triple: text
+    target_triple: text
+    backend: TraceBackendV1
+    shared: bool
+    xray_enabled: bool
+    llvm_compile_flags: [text]
+    llvm_link_flags: [text]
+    link_libraries: [text]
+    runtime_c_source: text
+
+fn _trace_digits_and_dots_only_v1(suffix: text) -> bool:
+    if suffix == "":
+        return true
+    val n = suffix.byte_len()
+    var at = 0
+    var prev_was_dot = true
+    while at < n:
+        val b = suffix.byte_at(at)
+        val is_digit = b >= 48 and b <= 57
+        val is_dot = b == 46
+        if is_digit:
+            prev_was_dot = false
+        elif is_dot:
+            if prev_was_dot:
+                return false
+            prev_was_dot = true
+        else:
+            return false
+        at = at + 1
+    not prev_was_dot
+
+@allow(primitive_api)  # shared Darwin prefix + dot-digit version suffix matcher
+pub fn observer_target_matches_darwin_prefixes_v1(target: text, prefixes: [text]) -> bool:
+    for prefix in prefixes:
+        if target == prefix:
+            return true
+        if target.starts_with(prefix):
+            val suffix = target.substring(prefix.byte_len())
+            if _trace_digits_and_dots_only_v1(suffix):
+                return true
+    false
+
+fn _trace_is_darwin_target_v1(target: text) -> bool:
+    observer_target_matches_darwin_prefixes_v1(target, [
+        "aarch64-apple-darwin",
+        "arm64-apple-darwin",
+        "x86_64-apple-darwin",
+        "aarch64-apple-macosx",
+        "arm64-apple-macosx",
+        "x86_64-apple-macosx"
+    ])
+
+# Stages 1/2 admit routing candidates for the canonical hosted Linux GNU
+# triples, canonical x86_64 Windows triples (Dynamic + LLVM flag guards), and
+# canonical Darwin arm64/x86_64 triples (Dynamic + LLVM flag guards).
+# SimpleOS, unknown triples and aliases do not inherit host support. An explicit
+# target must never resolve via ambient host detection.
 pub fn trace_build_route_v1(target: text, instrumentation: TraceInstrumentationV1, backend: TraceBackendV1) -> Result<TraceBuildRouteV1, TraceFailureV1>:
     if instrumentation == TraceInstrumentationV1.Off:
         return Ok(TraceBuildRouteV1(kind: TraceBuildRouteKindV1.Off, target: target, backend: TraceBackendV1.None))
+
+    # Darwin: arm64/aarch64/x86_64 (-apple-darwin / -apple-macosx), Dynamic, LLVM flag guards.
+    if _trace_is_darwin_target_v1(target):
+        val llvm = backend == TraceBackendV1.Auto or backend == TraceBackendV1.Llvm
+        if instrumentation != TraceInstrumentationV1.Dynamic or not llvm:
+            return Err(TraceFailureV1.UnsupportedTarget)
+        return Ok(TraceBuildRouteV1(kind: TraceBuildRouteKindV1.DarwinLlvmFlagGuardCandidate, target: target, backend: TraceBackendV1.Llvm))
 
     # Windows: only the two canonical x86_64 triples, Dynamic, LLVM flag guards.
     if target == "x86_64-pc-windows-gnu" or target == "x86_64-pc-windows-msvc":
@@ -45,3 +121,253 @@ pub fn trace_build_route_v1(target: text, instrumentation: TraceInstrumentationV
             Ok(TraceBuildRouteV1(kind: TraceBuildRouteKindV1.LinuxSimpleCandidate, target: target, backend: TraceBackendV1.Simple))
         case None:
             Err(TraceFailureV1.InvalidArgument)
+
+@allow(primitive_api)  # CLI/driver phase string parser boundary
+pub fn observer_build_phase_parse_v1(raw: text) -> Result<ObserverBuildPhaseV1, text>:
+    val norm = raw.trim().lower()
+    if norm == "p3" or norm == "phase3":
+        return Ok(ObserverBuildPhaseV1.P3)
+    if norm == "p4a" or norm == "phase4a":
+        return Ok(ObserverBuildPhaseV1.P4a)
+    if norm == "p4b" or norm == "phase4b":
+        return Ok(ObserverBuildPhaseV1.P4b)
+    Err("OBSERVER-ROUTE-E-PHASE: unsupported build phase '{raw}'")
+
+@allow(primitive_api)  # canonical target-triple OS-family classifier
+pub fn observer_target_os_family_v1(triple: text) -> text:
+    if triple == "x86_64-unknown-linux-gnu" or triple == "aarch64-unknown-linux-gnu" or triple == "riscv64gc-unknown-linux-gnu":
+        return "linux-gnu"
+    if triple == "x86_64-unknown-linux-musl" or triple == "aarch64-unknown-linux-musl" or triple == "riscv64gc-unknown-linux-musl":
+        return "linux-musl"
+    if triple == "x86_64-pc-windows-gnu" or triple == "x86_64-pc-windows-msvc" or triple == "aarch64-pc-windows-gnu" or triple == "aarch64-pc-windows-msvc":
+        return "windows"
+    if _trace_is_darwin_target_v1(triple):
+        return "darwin"
+    if triple == "x86_64-unknown-freebsd" or triple == "aarch64-unknown-freebsd":
+        return "freebsd"
+    if triple == "x86_64-unknown-openbsd" or triple == "aarch64-unknown-openbsd":
+        return "openbsd"
+    if triple == "x86_64-unknown-netbsd" or triple == "aarch64-unknown-netbsd":
+        return "netbsd"
+    if triple == "x86_64-unknown-simpleos" or triple == "aarch64-unknown-simpleos" or triple == "riscv64gc-unknown-simpleos":
+        return "simpleos"
+    ""
+
+fn _observer_is_bsd_family_v1(family: text) -> bool:
+    family == "freebsd" or family == "openbsd" or family == "netbsd"
+
+fn _observer_is_llvm_backend_v1(backend: text) -> bool:
+    val b = backend.trim().lower()
+    b == "llvm" or b == "llvm-lib" or b == "llvmlib" or b == "auto"
+
+fn _observer_is_simple_backend_v1(backend: text) -> bool:
+    val b = backend.trim().lower()
+    b == "native" or b == "simple"
+
+fn _observer_linux_uses_flag_guard_v1(triple: text) -> bool:
+    triple == "riscv64gc-unknown-linux-gnu" or triple.ends_with("-linux-musl")
+
+@allow(primitive_api)  # canonical host/backend to TraceBuildRouteKindV1 resolver
+pub fn observer_route_kind_for_platform_v1(host_triple: text, backend: text) -> Result<TraceBuildRouteKindV1, text>:
+    val family = observer_target_os_family_v1(host_triple)
+    if family == "":
+        return Err("OBSERVER-ROUTE-E-TARGET: unsupported host triple '{host_triple}'")
+    val is_llvm = _observer_is_llvm_backend_v1(backend)
+    val is_simple = _observer_is_simple_backend_v1(backend)
+    if not is_llvm and not is_simple:
+        return Err("XRAY-E-UNSUPPORTED-TARGET: backend '{backend}' cannot emit spy sleds")
+    if family == "linux-gnu":
+        if is_simple:
+            if host_triple == "riscv64gc-unknown-linux-gnu":
+                return Err("XRAY-E-UNSUPPORTED-TARGET: native Simple sleds unavailable on {host_triple}")
+            return Ok(TraceBuildRouteKindV1.LinuxSimpleCandidate)
+        return Ok(TraceBuildRouteKindV1.LinuxLlvmCandidate)
+    if family == "linux-musl":
+        if is_simple:
+            return Err("XRAY-E-UNSUPPORTED-TARGET: native Simple sleds unavailable on {host_triple}")
+        return Ok(TraceBuildRouteKindV1.LinuxLlvmCandidate)
+    if family == "windows":
+        if not is_llvm:
+            return Err("XRAY-E-UNSUPPORTED-TARGET: Windows spy requires LLVM flag-guard backend, not '{backend}'")
+        return Ok(TraceBuildRouteKindV1.WindowsLlvmFlagGuardCandidate)
+    if family == "darwin":
+        if not is_llvm:
+            return Err("XRAY-E-UNSUPPORTED-TARGET: Darwin spy requires LLVM flag-guard backend, not '{backend}'")
+        return Ok(TraceBuildRouteKindV1.DarwinLlvmFlagGuardCandidate)
+    if _observer_is_bsd_family_v1(family):
+        if not is_llvm:
+            return Err("XRAY-E-UNSUPPORTED-TARGET: BSD spy requires LLVM flag-guard backend, not '{backend}'")
+        return Ok(TraceBuildRouteKindV1.BsdLlvmFlagGuardCandidate)
+    if family == "simpleos":
+        return Ok(TraceBuildRouteKindV1.SimpleOsBmSpyCandidate)
+    Err("OBSERVER-ROUTE-E-TARGET: unsupported host triple '{host_triple}'")
+
+fn _observer_route_backend_enum_v1(kind: TraceBuildRouteKindV1, backend: text) -> TraceBackendV1:
+    match kind:
+        case Off: TraceBackendV1.None
+        case LinuxSimpleCandidate: TraceBackendV1.Simple
+        case SimpleOsBmSpyCandidate:
+            if _observer_is_simple_backend_v1(backend): TraceBackendV1.Simple else: TraceBackendV1.Llvm
+        case _: TraceBackendV1.Llvm
+
+@allow(primitive_api)  # LLVM/Clang compile flags for a resolved TraceBuildRouteKindV1
+pub fn observer_llvm_xray_compile_flags_v1(kind: TraceBuildRouteKindV1, host_triple: text, shared: bool) -> [text]:
+    match kind:
+        case Off:
+            []
+        case LinuxLlvmCandidate:
+            if _observer_linux_uses_flag_guard_v1(host_triple):
+                if shared: ["-fPIC"] else: []
+            else:
+                if shared:
+                    ["-fxray-instrument", "-fxray-instruction-threshold=1", "-fPIC"]
+                else:
+                    ["-fxray-instrument", "-fxray-instruction-threshold=1"]
+        case LinuxSimpleCandidate:
+            []
+        case WindowsLlvmFlagGuardCandidate:
+            []
+        case DarwinLlvmFlagGuardCandidate:
+            if shared: ["-fPIC"] else: []
+        case BsdLlvmFlagGuardCandidate:
+            if shared: ["-fPIC"] else: []
+        case SimpleOsBmSpyCandidate:
+            []
+
+@allow(primitive_api)  # ELF/target linker flags for a resolved TraceBuildRouteKindV1
+pub fn observer_llvm_xray_link_flags_v1(kind: TraceBuildRouteKindV1, host_triple: text) -> [text]:
+    match kind:
+        case LinuxLlvmCandidate:
+            ["--build-id=sha1", "-z", "start-stop-gc"]
+        case _:
+            []
+
+@allow(primitive_api)  # target-specific library list helper (BSD uses libc only, never -ldl/-lrt)
+pub fn observer_llvm_xray_link_libraries_v1(kind: TraceBuildRouteKindV1, base_libs: [text], host_triple: text) -> [text]:
+    var result: [text] = []
+    for lib in base_libs:
+        result.push(lib)
+    match kind:
+        case Off:
+            result
+        case LinuxLlvmCandidate:
+            val extra = if _observer_linux_uses_flag_guard_v1(host_triple): ["pthread", "m"] else: ["pthread", "rt", "m", "dl"]
+            for lib in extra:
+                if not result.contains(lib): result.push(lib)
+            result
+        case BsdLlvmFlagGuardCandidate:
+            # BSD dlopen lives in libc; never emit -ldl or -lrt.
+            for lib in ["pthread", "m"]:
+                if not result.contains(lib): result.push(lib)
+            result
+        case _:
+            result
+
+@allow(primitive_api)  # runtime C/Simple source path selected for a resolved route kind
+pub fn observer_llvm_xray_runtime_source_v1(kind: TraceBuildRouteKindV1, host_triple: text) -> text:
+    match kind:
+        case Off:
+            ""
+        case LinuxLlvmCandidate:
+            if _observer_linux_uses_flag_guard_v1(host_triple):
+                "src/runtime/xray/xray_llvm_image_linux.c"
+            else:
+                "src/runtime/xray/xray_llvm_adapter_linux.c"
+        case LinuxSimpleCandidate:
+            if host_triple.starts_with("x86_64-"):
+                "src/runtime/xray/xray_native_runtime_x86_64.c"
+            else:
+                "src/runtime/xray/xray_native_runtime_aarch64.c"
+        case WindowsLlvmFlagGuardCandidate:
+            "src/runtime/xray/xray_llvm_runtime_windows.c"
+        case DarwinLlvmFlagGuardCandidate:
+            "src/runtime/xray/xray_llvm_runtime_darwin.c"
+        case BsdLlvmFlagGuardCandidate:
+            "src/runtime/xray/xray_llvm_runtime_bsd.c"
+        case SimpleOsBmSpyCandidate:
+            "src/lib/nogc_async_mut_noalloc/spy/bm_spy_emitter.spl"
+
+@allow(primitive_api)  # release zero-xray invariant predicate
+pub fn observer_is_release_zero_xray_v1(route: ObserverPlatformRouteV1) -> bool:
+    (route.kind == TraceBuildRouteKindV1.Off and
+        not route.xray_enabled and
+        route.llvm_compile_flags.len() == 0 and
+        route.llvm_link_flags.len() == 0 and
+        route.runtime_c_source == "")
+
+@allow(primitive_api)  # Carbon Wave 0 phase/platform route resolver (P3 static spy, P4a debug spy, P4b release Off)
+pub fn observer_resolve_phase_build_route_v1(
+        phase: ObserverBuildPhaseV1,
+        host_triple: text,
+        target_triple: text,
+        backend: text,
+        release: bool,
+        shared: bool,
+        xray_requested: bool) -> Result<ObserverPlatformRouteV1, text>:
+    val host_family = observer_target_os_family_v1(host_triple)
+    if host_family == "":
+        return Err("OBSERVER-ROUTE-E-TARGET: unsupported host triple '{host_triple}'")
+    val target_family = observer_target_os_family_v1(target_triple)
+    if target_family == "":
+        return Err("OBSERVER-ROUTE-E-TARGET: unsupported target triple '{target_triple}'")
+
+    match phase:
+        case P4b:
+            if xray_requested:
+                return Err("TARGET-PROFILE-E-CONFLICT: P4b release forbids XRay instrumentation")
+            if not release:
+                return Err("TARGET-PROFILE-E-CONFLICT: P4b requires release=true")
+            return Ok(ObserverPlatformRouteV1(
+                phase: ObserverBuildPhaseV1.P4b,
+                kind: TraceBuildRouteKindV1.Off,
+                host_triple: host_triple,
+                target_triple: target_triple,
+                backend: TraceBackendV1.None,
+                shared: shared,
+                xray_enabled: false,
+                llvm_compile_flags: [],
+                llvm_link_flags: [],
+                link_libraries: [],
+                runtime_c_source: ""
+            ))
+        case P3:
+            if release:
+                return Err("TARGET-PROFILE-E-CONFLICT: P3 spy debug forbids release=true")
+            if not xray_requested:
+                return Err("OBSERVER-ROUTE-E-PHASE: P3 requires --xray spy debug enabled")
+            if shared:
+                return Err("OBSERVER-ROUTE-E-PHASE: P3 requires static host executable (shared=false)")
+            if host_triple != target_triple:
+                return Err("STAGE3-E-NATIVE-HOST-MISMATCH: P3 requires host_triple == target_triple")
+        case P4a:
+            if release:
+                return Err("TARGET-PROFILE-E-CONFLICT: P4a spy debug forbids release=true")
+            if not xray_requested:
+                return Err("OBSERVER-ROUTE-E-PHASE: P4a requires --xray spy debug enabled")
+            if not shared and host_triple != target_triple:
+                return Err("OBSERVER-ROUTE-E-HOST-MATCH: P4a non-shared CLI requires host_triple == target_triple")
+
+    val kind = observer_route_kind_for_platform_v1(host_triple, backend)?
+    val backend_enum = _observer_route_backend_enum_v1(kind, backend)
+    Ok(ObserverPlatformRouteV1(
+        phase: phase,
+        kind: kind,
+        host_triple: host_triple,
+        target_triple: target_triple,
+        backend: backend_enum,
+        shared: shared,
+        xray_enabled: true,
+        llvm_compile_flags: observer_llvm_xray_compile_flags_v1(kind, host_triple, shared),
+        llvm_link_flags: observer_llvm_xray_link_flags_v1(kind, host_triple),
+        link_libraries: observer_llvm_xray_link_libraries_v1(kind, [], host_triple),
+        runtime_c_source: observer_llvm_xray_runtime_source_v1(kind, host_triple)
+    ))
+
+export TraceBuildRouteKindV1, TraceBuildRouteV1, trace_build_route_v1
+export ObserverBuildPhaseV1, ObserverPlatformRouteV1
+export observer_build_phase_parse_v1, observer_target_os_family_v1
+export observer_target_matches_darwin_prefixes_v1
+export observer_route_kind_for_platform_v1
+export observer_llvm_xray_compile_flags_v1, observer_llvm_xray_link_flags_v1
+export observer_llvm_xray_link_libraries_v1, observer_llvm_xray_runtime_source_v1
+export observer_is_release_zero_xray_v1, observer_resolve_phase_build_route_v1

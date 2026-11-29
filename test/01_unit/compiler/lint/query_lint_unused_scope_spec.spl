@@ -87,3 +87,67 @@ describe "query lint unused-variable scope":
         expect(records[0]).to_contain("variable 'a' is declared but never used")
         expect(records[0]).to_contain("\"line\":3,\"col\":13")
         expect(records[0]).to_contain("\"end_line\":3,\"end_col\":14")
+
+    it "counts unshadowed nested capture as a use in the enclosing scope":
+        step("Propagate unshadowed free reference from nested function to enclosing scope")
+        val source = (
+            "fn outer():\n" +
+            "    val captured = 1\n" +
+            "    fn inner():\n" +
+            "        print captured\n")
+        val records = _unused_records(source)
+        expect(records.len()).to_equal(0)
+
+    it "does not let nested shadowing suppress an unused outer local":
+        step("Keep shadowed inner declarations and parameters isolated from outer scope")
+        val source = (
+            "fn outer():\n" +
+            "    val shadowed_local = 1\n" +
+            "    val shadowed_param = 2\n" +
+            "    fn inner_local():\n" +
+            "        val shadowed_local = 10\n" +
+            "        print shadowed_local\n" +
+            "    fn inner_param(shadowed_param: i64):\n" +
+            "        print shadowed_param\n")
+        val records = _unused_records(source)
+        expect(records.len()).to_equal(2)
+        expect(records[0]).to_contain("variable 'shadowed_local' is declared but never used")
+        expect(records[0]).to_contain("\"line\":2,\"col\":9")
+        expect(records[1]).to_contain("variable 'shadowed_param' is declared but never used")
+        expect(records[1]).to_contain("\"line\":3,\"col\":9")
+
+    it "reports unused locals inside nested functions at their own lines and columns":
+        step("Analyze nested callable intervals separately rather than jumping past function_end")
+        val source = (
+            "fn outer():\n" +
+            "    val kept = 1\n" +
+            "    fn inner():\n" +
+            "        val inner_unused = 2\n" +
+            "    print kept\n" +
+            "    print inner_unused\n")
+        val records = _unused_records(source)
+        expect(records.len()).to_equal(1)
+        expect(records[0]).to_contain("variable 'inner_unused' is declared but never used")
+        expect(records[0]).to_contain("\"line\":4,\"col\":13")
+
+    it "handles multi-level nesting with capture, shadowing, and inner unused locals":
+        step("Evaluate three-level callable tree bottom-up with exact spans")
+        val source = (
+            "fn level1():\n" +
+            "    val l1_captured = 1\n" +
+            "    val l1_shadowed = 2\n" +
+            "    fn level2():\n" +
+            "        val l1_shadowed = 3\n" +
+            "        val l2_unused = 4\n" +
+            "        fn level3():\n" +
+            "            val l3_unused = 5\n" +
+            "            print l1_captured\n" +
+            "            print l1_shadowed\n")
+        val records = _unused_records(source)
+        expect(records.len()).to_equal(3)
+        expect(records[0]).to_contain("variable 'l1_shadowed' is declared but never used")
+        expect(records[0]).to_contain("\"line\":3,\"col\":9")
+        expect(records[1]).to_contain("variable 'l2_unused' is declared but never used")
+        expect(records[1]).to_contain("\"line\":6,\"col\":13")
+        expect(records[2]).to_contain("variable 'l3_unused' is declared but never used")
+        expect(records[2]).to_contain("\"line\":8,\"col\":17")

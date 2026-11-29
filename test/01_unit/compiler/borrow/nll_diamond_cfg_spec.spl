@@ -1,0 +1,117 @@
+"""REQ-ACBOR-001/002: NLL diamond-CFG convergence with pending_queued deduplication and scaled budgets."""
+use std.spec
+use compiler.borrow.borrow_check.nll.{BasicBlock, ControlFlowGraph, NLLChecker, nll_liveness_work_budget, nll_cfg_work_budget}
+use compiler.borrow.borrow_check.borrow_graph.{Place, BorrowKind}
+
+fn dcfg_block(id: i64, statements: [i64], terminal: i64, successors: [i64]) -> BasicBlock:
+    var block = BasicBlock.create(id)
+    block.statements = statements
+    block.terminator_point = terminal
+    block.successors = successors
+    block
+
+# Build `stages` sequential unequal-depth diamonds:
+# Each stage k creates 4 blocks starting at base = 4 * k:
+#   entry(base): succs -> [base + 1, base + 2]
+#   short_arm(base + 1): succs -> [base + 4] (or join/exit)
+#   long_arm_a(base + 2) -> long_arm_b(base + 3) -> [base + 4]
+# Final exit block id is 4 * stages.
+# Points: block b owns statement 2*b and terminator 2*b + 1.
+fn unequal_diamond_chain(stages: i64) -> ControlFlowGraph:
+    var cfg = ControlFlowGraph.create()
+    var k = 0
+    while k < stages:
+        val base = 4 * k
+        val join = 4 * (k + 1)
+        cfg.add_block(dcfg_block(base, [2 * base], 2 * base + 1, [base + 1, base + 2]))
+        cfg.add_block(dcfg_block(base + 1, [2 * (base + 1)], 2 * (base + 1) + 1, [join]))
+        cfg.add_block(dcfg_block(base + 2, [2 * (base + 2)], 2 * (base + 2) + 1, [base + 3]))
+        cfg.add_block(dcfg_block(base + 3, [2 * (base + 3)], 2 * (base + 3) + 1, [join]))
+        k = k + 1
+    val exit_id = 4 * stages
+    cfg.add_block(dcfg_block(exit_id, [2 * exit_id], 2 * exit_id + 1, []))
+    cfg
+
+fn dcfg_errors(checker: NLLChecker) -> text:
+    var joined = ""
+    for msg in checker.format_errors():
+        joined = "{joined}{msg};"
+    joined
+
+describe "NLL diamond-CFG convergence and budget scaling":
+    it "converges across 40 unequal-depth diamonds with per-arm shared loans without work-budget exhaustion":
+        val stages = 40
+        var checker = NLLChecker.create(unequal_diamond_chain(stages))
+        var k = 0
+        while k < stages:
+            # Long arm creates a shared loan of local(0) into temp (100 + k).
+            val long_a_stmt = 2 * (4 * k + 2)
+            val long_b_stmt = 2 * (4 * k + 3)
+            checker.record_borrow(long_a_stmt, Place.local(0), BorrowKind.Shared, 100 + k)
+            checker.record_use(long_b_stmt, Place.local(100 + k))
+            k = k + 1
+        val exit_stmt = 2 * (4 * stages)
+        checker.record_use(exit_stmt, Place.local(0))
+        val ok = checker.check()
+        expect(dcfg_errors(checker)).to_equal("")
+        expect(ok).to_equal(true)
+
+    it "detects a conflicting mutable loan across 40 unequal-depth diamonds":
+        val stages = 40
+        var checker = NLLChecker.create(unequal_diamond_chain(stages))
+        checker.record_borrow(0, Place.local(0), BorrowKind.Mutable, 10)
+        var k = 0
+        while k < stages:
+            val long_a_stmt = 2 * (4 * k + 2)
+            checker.record_borrow(long_a_stmt, Place.local(1), BorrowKind.Shared, 100 + k)
+            k = k + 1
+        val exit_stmt = 2 * (4 * stages)
+        checker.record_borrow(exit_stmt, Place.local(0), BorrowKind.Mutable, 11)
+        checker.record_use(exit_stmt + 1, Place.local(10))
+        expect(checker.check()).to_equal(false)
+        val errs = dcfg_errors(checker)
+        expect(errs.contains("work budget")).to_equal(false)
+        expect(errs.contains("also borrowed as mutable")).to_equal(true)
+
+    it "converges when a diamond chain contains a loop backedge":
+        var cfg = ControlFlowGraph.create()
+        cfg.add_block(dcfg_block(0, [0], 1, [1, 2]))
+        cfg.add_block(dcfg_block(1, [2], 3, [4]))
+        cfg.add_block(dcfg_block(2, [4], 5, [3]))
+        cfg.add_block(dcfg_block(3, [6], 7, [4]))
+        cfg.add_block(dcfg_block(4, [8], 9, [0, 5]))
+        cfg.add_block(dcfg_block(5, [10], 11, []))
+        var checker = NLLChecker.create(cfg)
+        checker.record_borrow(8, Place.local(0), BorrowKind.Mutable, 10)
+        checker.record_use(2, Place.local(10))
+        checker.record_borrow(4, Place.local(0), BorrowKind.Mutable, 11)
+        checker.record_use(6, Place.local(10))
+        checker.record_use(6, Place.local(11))
+        checker.record_use(10, Place.local(10))
+        expect(checker.check()).to_equal(false)
+        val errs = dcfg_errors(checker)
+        expect(errs.contains("work budget")).to_equal(false)
+        expect(errs.contains("also borrowed as mutable")).to_equal(true)
+
+    it "scales liveness and CFG budgets from the 1M floor up to bounded caps":
+        expect(nll_liveness_work_budget(10, 40)).to_equal(1000000)
+        expect(nll_cfg_work_budget(10, 40)).to_equal(1000000)
+        expect(nll_liveness_work_budget(3000, 12000)).to_equal(15360000)
+        expect(nll_cfg_work_budget(3000, 12000)).to_equal(7680000)
+        expect(nll_liveness_work_budget(50000, 200000)).to_equal(16000000)
+        expect(nll_cfg_work_budget(50000, 200000)).to_equal(8000000)
+
+    it "handles a 600-stage diamond chain with 200 live locals without liveness budget exhaustion":
+        val stages = 600
+        var checker = NLLChecker.create(unequal_diamond_chain(stages))
+        val exit_stmt = 2 * (4 * stages)
+        var v = 0
+        while v < 200:
+            checker.record_assign(0, Place.local(1000 + v))
+            checker.record_use(exit_stmt, Place.local(1000 + v))
+            v = v + 1
+        checker.record_borrow(0, Place.local(0), BorrowKind.Shared, 10)
+        checker.record_use(exit_stmt, Place.local(10))
+        val ok = checker.check()
+        expect(dcfg_errors(checker)).to_equal("")
+        expect(ok).to_equal(true)

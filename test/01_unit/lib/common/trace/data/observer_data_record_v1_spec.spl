@@ -45,6 +45,45 @@ fn field_read_bytes_with(index: i64, value: u8) -> [u8]:
     bytes
 
 describe "Trace data record kind":
+    it "reads independent little-endian fields without losing unsigned high bits":
+        # @req REQ-XR-02
+        step("Decode an independently specified wire record with distinct bytes and full-width counters")
+        val wire: [u8] = [
+            83, 68, 64, 0, 1, 0, 1, 0,
+            8, 7, 6, 5, 4, 3, 2, 1,
+            1, 0, 0, 0, 0, 0, 0, 128,
+            239, 205, 171, 137, 103, 69, 35, 1,
+            152, 186, 220, 254, 1, 0, 0, 0,
+            1, 1, 0, 0, 212, 195, 178, 161,
+            255, 255, 255, 255, 255, 255, 255, 255,
+            0, 0, 0, 0, 0, 0, 0, 128
+        ]
+        val decoded = data_observation_decode_v1(wire).unwrap()
+        step("Verify every multi-byte field and encode the same unsigned values back to the wire")
+        expect(decoded.generation).to_equal(72623859790382856u64)
+        expect(decoded.module_instance).to_equal(9223372036854775809u64)
+        expect(decoded.site_id).to_equal(2309737967u32)
+        expect(decoded.attr_ordinal).to_equal(19088743u32)
+        expect(decoded.schema_index).to_equal(4275878552u32)
+        expect(decoded.representation_epoch).to_equal(2712847316u32)
+        expect(data_metric_value_v1(decoded.count).unwrap()).to_equal(18446744073709551615u64)
+        expect(data_metric_value_v1(decoded.aux).unwrap()).to_equal(9223372036854775808u64)
+        expect(data_observation_encode_v1(decoded).unwrap()).to_equal(wire)
+
+    it "refuses every truncated record and trailing bytes before reading its fields":
+        # @req REQ-XR-02
+        step("Try every prefix shorter than the fixed record")
+        val complete = data_observation_encode_v1(field_read()).unwrap()
+        for length in 0..64:
+            var prefix: [u8] = []
+            for index in 0..length:
+                prefix.push(complete[index])
+            expect(data_observation_decode_v1(prefix).is_err()).to_equal(true)
+        step("Refuse a complete record with an extra byte")
+        var trailing = complete
+        trailing.push(0)
+        expect(data_observation_decode_v1(trailing).is_err()).to_equal(true)
+
     it "encodes a field observation as its own record kind, never inside payload0..2":
         # @req REQ-XR-02
         step("Encode a field-read observation")

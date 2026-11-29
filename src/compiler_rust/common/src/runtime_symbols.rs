@@ -963,6 +963,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_process_pin_executable_owned_value",
     "rt_process_close_pinned_executable_owned_value",
     "rt_process_pinned_executable_sha256_value",
+    "rt_process_pinned_executable_producer_sha256_value",
     "rt_process_owned_v3_start_pinned_value",
     // Process Observation V4: exact native provider; interpreter registers an
     // explicit unavailable capability receipt and rejects authority methods.
@@ -2091,8 +2092,6 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_mutex_new",
     "rt_mutex_try_lock",
     "rt_mutex_unlock",
-    "rt_native_profile_count",
-    "rt_native_profile_event",
     "rt_net_free_addr_string",
     "rt_object_class_id",
     "rt_object_field_count",
@@ -2645,6 +2644,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_vulkan_end_graphics",
     "rt_vulkan_selected_device_name",
     "rt_vulkan_selected_device_identity_v1",
+    "rt_vulkan_selected_device_fp32_controls_v1",
     "rt_vulkan_submit_graphics_and_wait_fence",
     "rt_write_file",
     // Native socket / HTTP externs. These use the no_mangle C ABI in

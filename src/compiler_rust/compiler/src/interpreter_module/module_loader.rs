@@ -2048,7 +2048,17 @@ pub fn load_and_merge_module(
 
     // Also cache the module definitions (classes, functions, enums) for future imports.
     // module_functions is already HashMap<String, Arc<FunctionDef>> -- cache stores Arc clones (cheap).
-    cache_module_definitions(&module_path, &module_classes, &module_functions, &module_enums);
+    let declared_classes: std::collections::HashSet<&str> = filtered_items
+        .iter()
+        .filter_map(|item| match item {
+            Node::Class(c) => Some(c.name.as_str()),
+            Node::Struct(s) => Some(s.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    cache_module_definitions(&module_path, &module_classes, &module_functions, &module_enums, |name| {
+        declared_classes.contains(name)
+    });
     reservation.commit();
 
     // Merge freshly loaded definitions into caller's scope (same as cache case above).

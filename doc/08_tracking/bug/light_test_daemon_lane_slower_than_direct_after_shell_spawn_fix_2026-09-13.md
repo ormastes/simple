@@ -187,3 +187,24 @@ Concurs with lane ne13: still LIVE. The 2026-11-05 wakeup protocol is in-tree un
 ## 2026-11-13 triage — lane live-p3-l2 (work/live-p3-l2-20261113, worktree lp2-wt, base origin/release/1.0.0 tip)
 
 **Verdict: LIVE (deferred).** The 2026-11-05 wakeup protocol is confirmed present in source at this base; the dominant remaining term is the per-request re-compile of the full runner module graph in a fresh child (amortization 1.0). The documented fixes (in-process serving needing runtime stdout-capture/structured verdict transport, or unloaded-Linux measurement) are runtime/test-runner owner work, not P3 scope.
+
+
+## Update 2026-11-29 — Lane 1D (Linux aarch64 seed `f43f68c218e`)
+
+- Status: **open** (unchanged).
+- Re-measured `test/fixtures/concurrency/conc_a_spec.spl`:
+  - Default (warm daemon): `4.293s` (`user 0.373s`) — 1 total, 1 passed (`21ms` inner).
+  - Direct (`--no-session-daemon --no-session-share`): `0.446s` (`user 0.374s`) — 1 total, 1 passed (`20ms` inner).
+  - Daemon lane remains ~9.6x slower on this host.
+- Checked `src/app/test_daemon/worker_cache.spl` (`c7932c1dbc7`): `bin/simple compile src/app/test_runner_new/test_runner_single.spl` fails on this interim seed (`codegen: Failed to preserve SMF imports/relocations from object code: Invalid data: Failed to parse object file: Invalid section: relocation source section .data.rel.ro.subsection is not executable code`), so `.build/test_daemon_light/worker_cache/*.smf.disabled` records `compile-failed:1` and falls back to per-request source execution.
+- `test/01_unit/app/test_daemon/light_daemon_worker_cache_spec.spl`: `4 total, 4 passed, 0 failed` (`385ms`).
+- `test/05_perf/test_runner/light_daemon_wakeup_no_idle_shell_spec.spl`: `2 total, 1 passed, 1 failed` (`5551ms`; idle zero-spawn check passes, example 1 fails).
+
+## Update 2026-11-29 — Lane p3-sweep1j2 (Windows, BLOCKED on Linux `/proc` & Linux measurement)
+
+- **Status:** `open` (blocked on Windows; requires Linux `/proc` + `strace` + compiled `.smf` / in-process verdict transport).
+- **Windows tip verification (`95e491fe797`, `SIMPLE_LIB=C:/dev/lanes/p3-we/src C:/dev/keep/seeds/simple-local-20261127l.exe`):**
+  - `test/fixtures/concurrency/conc_a_spec.spl --mode=interpreter`: prints `test-daemon: light daemon requires Linux /proc; running directly on windows` and passes `1 total, 1 passed, 0 failed` (`291ms` inner).
+  - `test/01_unit/app/test_daemon/light_daemon_worker_cache_spec.spl --mode=interpreter`: `4 total, 4 passed, 0 failed` (`3915ms` inner).
+  - `test/05_perf/test_runner/light_daemon_wakeup_no_idle_shell_spec.spl --mode=interpreter`: `2 total, 0 passed, 2 failed` (`1542ms` inner; light daemon bypassed on non-Linux).
+- **Blocker:** Light daemon lane is explicitly gated off on Windows (`test-daemon: light daemon requires Linux /proc; running directly on windows`), and the Linux residual (worker_cache `.smf` relocation failure on interim seed / in-process stdout-capture or structured verdict transport) cannot be measured or validated on Windows. Kept `open`.

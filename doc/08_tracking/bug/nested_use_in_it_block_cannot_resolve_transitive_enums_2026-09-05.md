@@ -1,7 +1,7 @@
 # `use` nested inside an `it` block cannot resolve transitively-reached enums
 
 - **Filed:** 2026-09-05
-- **Status:** OPEN
+- **Status:** FIXED 2026-11-29 (lane p3-sweep1l) — `GLOBAL_ENUMS` fallback added to remaining interpreter enum lookup sites + `unified_kernel_emit.spl` import updated to `compiler.backend.vhdl.mod`; pinned by `nested_use_transitive_enum_spec.spl` (4/4)
 - **Lane:** `src/compiler_rust/target/debug/simple run <spec>` (Rust seed interpreter)
 
 ## Symptom
@@ -109,4 +109,20 @@ defect is LIVE with the surface symbol changed (`vhdl_kernel_accepts` not
 found), the mechanism is the running engine's module loader / import
 resolution (seed lane), and the hoist workaround must NOT be reverted. Fix
 grant belongs to the seed lane with the nested-use revert as acceptance.
+
+## Fix addendum 2026-11-29 (lane p3-sweep1l)
+
+Root-caused and fixed two interacting defects on `origin/release/1.0.0` (`3a5451c3463`):
+
+1. **Five interpreter enum-lookup sites missed `GLOBAL_ENUMS` fallback** when a nested `use` inside an `it` block populated `GLOBAL_ENUMS` while leaving the caller's `&Enums` unchanged:
+   - `src/compiler_rust/compiler/src/interpreter/expr/collections.rs` (`Expr::Path`, e.g. `LeafMode::Fast`)
+   - `src/compiler_rust/compiler/src/interpreter_call/core/class_instantiation.rs` (`noinit_zero_for_type`)
+   - `src/compiler_rust/compiler/src/interpreter/expr/control.rs` (`Expr::Match` `@strong` enum check)
+   - `src/compiler_rust/compiler/src/interpreter_control.rs` (`Stmt::Match` `@strong` enum check)
+   - `src/compiler_rust/compiler/src/interpreter_call/core/arg_binding.rs` (callable-arg-for-enum check)
+   Before the fix, a 3-file nested-`use` probe (`LeafMode::Fast`) failed with `semantic: invalid operation: unknown path LeafMode::Fast`; after the fix all examples pass.
+2. **Stale module path in `src/compiler/70.backend/backend/unified_kernel_emit.spl:36`**:
+   `use compiler.backend.vhdl.vhdl_kernel_entity.{emit_vhdl_kernel_entity, vhdl_kernel_accepts}` pointed at `compiler/70.backend/backend/vhdl/vhdl_kernel_entity.spl`, which was deleted on 2026-09-29 when moved to `plugins/backend_vhdl/vhdl/vhdl_kernel_entity.spl` (and re-exported by `compiler.backend.vhdl.mod`). That caused `vhdl_kernel_accepts not found` even at file scope unless `plugins.backend_registry` had been imported earlier. Updated to `use compiler.backend.vhdl.mod.{emit_vhdl_kernel_entity, vhdl_kernel_accepts}`.
+
+Pinned by `test/01_unit/compiler/95.interp/interpreter/nested_use_transitive_enum_spec.spl` (with `test/helpers/nested_use_enum/{leaf,mid}.spl`): `4/4` OK on the rebuilt seed (`C:/dev/lanes/p3-wl-target/release/simple.exe`, `--mode=interpreter`), covering transitive `Enum::Variant`, `@strong` match, `unified_kernel_emit`, and `riscv_fpga_bundle` via nested `use`. (`sycl_parity_unified_kernel_plan_spec.spl` remains `@tag:in-development` due to unrelated missing forcing-function symbols and watchdog timeout at 47s.)
 

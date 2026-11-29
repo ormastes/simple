@@ -1499,8 +1499,10 @@ fn style_with_height(st: Style, height_px: i32) -> Style:
     out.display_inline_flex_authored = st.display_inline_flex_authored
     out.contain_size = st.contain_size
     out.contain_layout = st.contain_layout
+    out.contain_paint = st.contain_paint
     out.contain_intrinsic_w_px = st.contain_intrinsic_w_px
     out.contain_intrinsic_h_px = st.contain_intrinsic_h_px
+    out.filter_raw = st.filter_raw
     out.width_zero = st.width_zero
     out
 
@@ -1547,8 +1549,10 @@ fn style_with_width(st: Style, width_px: i32) -> Style:
     out.display_inline_flex_authored = st.display_inline_flex_authored
     out.contain_size = st.contain_size
     out.contain_layout = st.contain_layout
+    out.contain_paint = st.contain_paint
     out.contain_intrinsic_w_px = st.contain_intrinsic_w_px
     out.contain_intrinsic_h_px = st.contain_intrinsic_h_px
+    out.filter_raw = st.filter_raw
     out.width_zero = st.width_zero and width_px == 0
     out
 
@@ -1978,7 +1982,7 @@ pub fn lead_space_exact_milli(st: Style) -> i64:
 # auto width, a min-/max-width, or a percentage whose base is not that parent.
 # reason: node index and widths are layout-array scalars.
 # @allow(primitive_api)
-fn sized_button_outer_milli(nodes: [HNode], styles: [Style], c: i32, bw: [i32]) -> i64:
+pub fn sized_button_outer_milli(nodes: [HNode], styles: [Style], c: i32, bw: [i32]) -> i64:
     val node = nodes[c]
     val st = styles[c]
     if st.min_width_px != 0 or st.min_width_milli > 0 or st.max_width_px != 0:
@@ -2904,9 +2908,10 @@ pub fn centred_line_device_dy(st: Style, box_h: i32) -> i32:
 # at k=4 in a 40 px field: (160 - 61 + 1) / 2 = 50, baseline 48; DejaVu Sans
 # Mono: line 63, baseline 50). The painter takes k x the CSS-centred top (4 x
 # 13 = 52) plus the face ascent at the rounded device size (mono: 49). Device
-# px the value moves; 0 at k == 1. Only the UA control font: a field with an
-# author font size is not on Chrome's line yet (16px Liberation Sans is 19 /
-# 76 px tall here, 18 / 74 in Chrome), so its value keeps the painter's rows.
+# px the value moves; 0 at k == 1. The UA control font, or an author font size
+# on the `normal` line (line_height_px 0, which declarations give a control
+# whose author font size drops the UA 1.2 line): Chrome hangs both from the
+# device strut (14 / 16 / 20px submit at k=4: one row lower than the painter).
 # Known collision: an author `font-size:13.333px; line-height:1.2` is taken
 # for the UA font by `style_is_ua_control_font` and gets the `normal` line.
 # Button-type values and placeholders share the command and the rule (Chrome
@@ -2916,7 +2921,7 @@ pub fn centred_line_device_dy(st: Style, box_h: i32) -> i32:
 pub fn input_value_line_device_dy(st: Style, content_h: i32, extra_h: i32) -> i32:
     val k = g_layout_device_scale
     val css = style_face_ascent_descent(st)
-    if k <= 1 or css.len() != 2 or not style_is_ua_control_font(st):
+    if k <= 1 or css.len() != 2 or not (style_is_ua_control_font(st) or st.line_height_px == 0):
         return 0
     val device_line = style_device_line_h_milli(st, k) / 1000
     val device_h = k * content_h + extra_h
@@ -3881,15 +3886,50 @@ pub fn style_establishes_abs_containing_block(st: Style) -> bool:
     style_establishes_fixed_containing_block(st)
 
 # True when `st` establishes the containing block of its `position:fixed`
-# descendants (CSS Transforms 1 sec. 2): a non-`none` transform / translate /
-# scale / rotate. Filter, contain and will-change are not modelled.
+# descendants (CSS Transforms 1 sec. 2, Filter Effects, CSS Contain 2,
+# CSS Will Change): a non-`none` transform / translate / scale / rotate,
+# `contain: paint|content|strict`, non-`none` `filter`, or `will-change`
+# listing a fixed-CB-establishing property.
 # reason: one Style predicate shared by layout_engine's pass and paint's clip cache.
 # @allow(primitive_api)
 pub fn style_establishes_fixed_containing_block(st: Style) -> bool:
-    _transform_raw_set(st.transform_raw) or _transform_raw_set(st.translate_raw) or _transform_raw_set(st.scale_raw) or _transform_raw_set(st.rotate_raw)
+    if _transform_raw_set(st.transform_raw) or _transform_raw_set(st.translate_raw) or _transform_raw_set(st.scale_raw) or _transform_raw_set(st.rotate_raw):
+        return true
+    if st.contain_paint or _transform_raw_set(st.filter_raw):
+        return true
+    _will_change_establishes_fixed_cb(st.will_change)
 
 fn _transform_raw_set(raw: text) -> bool:
     raw != "" and raw != "none"
+
+fn _will_change_token_establishes_fixed_cb(tok: text) -> bool:
+    (
+        tok == "transform" or tok == "translate" or tok == "scale" or
+        tok == "rotate" or tok == "perspective" or tok == "filter" or
+        tok == "backdrop-filter" or tok == "contain"
+    )
+
+fn _will_change_establishes_fixed_cb(raw: text) -> bool:
+    val t = raw.trim().lower()
+    if t == "" or t == "auto" or t == "scroll-position" or t == "contents":
+        return false
+    var start = -1
+    var i = 0
+    val n = t.byte_len()
+    while i < n:
+        val ch = t.substring(i, i + 1)
+        val sep = ch == "," or ch == " " or ch == "\t" or ch == "\n" or ch == "\r"
+        if sep:
+            if start >= 0:
+                if _will_change_token_establishes_fixed_cb(t.substring(start, i)):
+                    return true
+                start = -1
+        elif start < 0:
+            start = i
+        i = i + 1
+    if start >= 0:
+        return _will_change_token_establishes_fixed_cb(t.substring(start, n))
+    false
 
 # True when some ancestor of `node_i` establishes an absolute containing block
 # (style_establishes_abs_containing_block).
@@ -4437,3 +4477,34 @@ pub fn svg_exact_content_size_milli(node: HNode, st: Style, root_font_px: i32, c
     out.push(w)
     out.push(h)
     out
+
+# Moves text run `i`'s device dy (first and rest lines) by `delta` device px;
+# a `<button>` label centred in a taller box lands on Chrome's device row.
+# reason: node index and device-px delta; layout-table scalars.
+# @allow(primitive_api)
+pub fn text_device_dy_shift(node_count: i32, i: i32, delta: i32):
+    if delta == 0 or i < 0 or i >= node_count:
+        return
+    val first = if i < g_text_device_dy.len(): g_text_device_dy[i] else: 0
+    val rest = if i < g_text_device_dy_rest.len(): g_text_device_dy_rest[i] else: 0
+    text_device_dy_record(node_count, i, first + delta, rest + delta)
+
+# A single-line `<button>` label the CSS pass centred by `css_dy` px in a
+# content box of content_h CSS px (device height k x content_h + extra_h):
+# Chrome 159 centres the DEVICE line there, the half px rounding down the
+# page (13.333px Liberation Sans, 60 px stretched flex row, 16 px padding, k=4:
+# (176 - 59 + 1) / 2 = 59 below the content top; k x css_dy is 56 and the
+# device line is 1 px short of k x the CSS line, so it moves 2 more; k=2,3 move
+# 1 and 2). Moves the label's device dy.
+# reason: node index, CSS heights and device extra height in; layout scalars.
+# @allow(primitive_api)
+pub fn button_label_centre_device_dy_record(node_count: i32, label_i: i32, st: Style, content_h: i32, css_dy: i32, extra_h: i32):
+    val k = g_layout_device_scale
+    if k <= 1 or not style_is_ua_control_font(st):
+        return
+    val device_line = style_device_line_h_milli(st, k) / 1000
+    val device_h = k * content_h + extra_h
+    if device_h <= device_line:
+        return
+    val short = k * style_line_h(st) - device_line
+    text_device_dy_shift(node_count, label_i, (device_h - device_line + 1) / 2 - k * css_dy - (if short > 0: short else: 0))

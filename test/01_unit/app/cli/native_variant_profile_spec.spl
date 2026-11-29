@@ -1,0 +1,46 @@
+"""Native profile argument admission uses the existing ordered source cut."""
+
+use std.spec.*
+use app.io._CliCompile.native_variant_profile.{native_build_variant_profile_plan_v1}
+
+describe "Native build variant profiles":
+    it "prepends the configured overlay before the original source flags":
+        # @req PX-02
+        val entry = "test/fixtures/processing_configured_sosix/main.spl"
+        val args = ["native-build", "--var-profile", "processing_vulkan_hybrid",
+            "--entry", entry, "--source", "src/lib", "--source=src/app"]
+        val plan = native_build_variant_profile_plan_v1(args).unwrap()
+        val expanded = plan.args
+        expect(expanded[0]).to_equal("native-build")
+        expect(expanded).to_contain("--source=variants/processing/backend/vulkan_hybrid")
+        expect(expanded[expanded.len() - 3:]).to_equal(["--source", "src/lib", "--source=src/app"])
+        expect(expanded.contains("--var-profile")).to_equal(false)
+        expect(plan.admission_roots).to_contain("variants/processing/backend/vulkan_hybrid")
+        expect(plan.admission_roots).to_contain(entry)
+        val replay = native_build_variant_profile_plan_v1(expanded).unwrap()
+        expect(replay.args).to_equal(expanded)
+        expect(replay.admission_roots.len()).to_equal(0)
+
+    it "preserves the default source cut when it inserts the selected overlay":
+        # @req PX-02
+        val args = ["native-build", "test/fixtures/processing_configured_sosix/main.spl",
+            "--var-profile=processing_vulkan_hybrid"]
+        val plan = native_build_variant_profile_plan_v1(args).unwrap()
+        val expanded = plan.args
+        expect(expanded).to_contain("--source=variants/processing/backend/vulkan_hybrid")
+        expect(expanded).to_contain("--source=src/lib")
+        expect(expanded).to_contain("--source=src/os")
+        expect(expanded.contains("--var-profile=processing_vulkan_hybrid")).to_equal(false)
+
+    it "preserves no-flag invocations and fails closed for invalid selections":
+        # @req PX-02
+        val inherited = ["native-build", "--entry", "test/example.spl", "-o", "--var-profile=literal"]
+        expect(native_build_variant_profile_plan_v1(inherited).unwrap().args).to_equal(inherited)
+        val missing = native_build_variant_profile_plan_v1(["native-build", "--var-profile"])
+        expect(missing.unwrap_err()).to_equal("--var-profile requires a name")
+        val unknown = native_build_variant_profile_plan_v1(["native-build", "--var-profile=missing_processing_profile"])
+        expect(unknown.unwrap_err()).to_contain("unknown variant profile")
+        val conflicting = native_build_variant_profile_plan_v1(["native-build", "--entry",
+            "test/example.spl", "--var-profile=processing_vulkan_hybrid",
+            "--source=variants/processing/backend/cuda_hybrid"])
+        expect(conflicting.unwrap_err()).to_contain("conflicts with explicit variant source root")

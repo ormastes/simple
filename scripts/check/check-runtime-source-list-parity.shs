@@ -155,12 +155,12 @@ RT="$ROOT/src/runtime"
 extract_seed() {
     [ -f "$SEED_LIST" ] || return 0
     awk '
-        /fn build_c_runtime_library/ { inb=1 }
-        inb && /let fingerprint = runtime_inputs_fingerprint/ { inb=0 }
+        /^(pub\(crate\) )?fn (build_c_runtime_library|core_c_platform_sources)\(/ { inb=1 }
+        /^}/ { inb=0 }
         inb { print }
     ' "$SEED_LIST" \
     | sed 's://.*::' \
-    | grep -o '"[A-Za-z0-9_./-]*\.c"' \
+    | grep -o '"[A-Za-z0-9_./-][A-Za-z0-9_./-]*\.c"' \
     | tr -d '"' \
     | sort -u
 }
@@ -173,29 +173,34 @@ extract_rust() {
         inb { print }
     ' "$RUST_LIST" \
     | sed 's://.*::' \
-    | grep -o '"[A-Za-z0-9_./-]*\.c"' \
+    | grep -o '"[A-Za-z0-9_./-][A-Za-z0-9_./-]*\.c"' \
     | tr -d '"' \
     | sort -u
 }
 
 extract_simple() {
     [ -f "$SIMPLE_LIST" ] || return 0
-    # The pure-Simple roster stores basenames WITHOUT the .c suffix, in a
-    # `var sources = [...]` array plus later `sources.push("name")` calls.
-    # compile_runtime_objects also SWAPS the whole array for
-    # `sources = runtime_core_c_sources_v1()` under the core-c-bootstrap
-    # runtime profile (the Windows stage2/3 link profile), and that function's
-    # bare `[...]` literal is the ONLY roster carrying some owners (e.g.
-    # runtime_core_intrinsics) -- so its literals are simple-lane members too.
+    # The ordinary bundle declares sources and adds conditional literal owners.
+    # Core-C replaces that bundle with its base roster and a per-target roster.
     awk '
-        /fn compile_runtime_objects/ { inb=1 }
-        inb && /^fn / && !/compile_runtime_objects/ { inb=0 }
-        /fn runtime_core_c_sources_v1/ { inalt=1 }
-        inalt && /^fn / && !/runtime_core_c_sources_v1/ { inalt=0 }
-        inb || inalt { print }
+        /^(pub )?fn / {
+            ordinary = ($0 ~ /fn compile_runtime_objects\(/)
+            core = ($0 ~ /fn runtime_core_c_(platform_)?sources_v1\(/)
+            array = 0
+        }
+        { sub(/#.*/, "") }
+        ordinary && /^[[:space:]]*var sources[[:space:]]*(:[[:space:]]*\[text\][[:space:]]*)?=[[:space:]]*\[/ {
+            sub(/^[^=]*=[[:space:]]*/, "")
+            array = 1
+        }
+        core && /^[[:space:]]*(return[[:space:]]+)?\[/ { array = 1 }
+        array {
+            print
+            if (index($0, "]")) array = 0
+            next
+        }
+        ordinary && /^[[:space:]]*sources([[:space:]]*=[[:space:]]*sources)?\.push\("/ { print }
     ' "$SIMPLE_LIST" \
-    | sed 's:#.*::' \
-    | grep -E 'var sources = \[|sources\.push\(|sources = sources\.push\(|^[[:space:]]*\["' \
     | grep -o '"[A-Za-z0-9_./-]*"' \
     | tr -d '"' \
     | sed 's/$/.c/' \
@@ -297,7 +302,11 @@ fn build_c_runtime_library(build_dir: &Path) -> Option<PathBuf> {
         // do NOT add c.c to this list
         "b.c",
     ];
-    let fingerprint = runtime_inputs_fingerprint(&runtime_root, &runtime_inputs)?;
+    let source_stem = source.trim_end_matches(".c");
+    let mut fingerprint = format!("{}", runtime_inputs_fingerprint(&runtime_root, &runtime_inputs)?);
+}
+fn later_test_fixture() -> &'static str {
+    "not-a-runtime-source.c"
 }
 EOF
     cat > "$d/src/compiler_rust/runtime/build.rs" <<'EOF'
@@ -310,7 +319,10 @@ fn compile_c_runtime_sources() {
 EOF
     cat > "$d/src/compiler/70.backend/backend/runtime_compiler.spl" <<'EOF'
 fn compile_runtime_objects(verbose: bool) -> Result<[text], text>:
-    var sources = ["a", "b", "c"]
+    var sources: [text] = [
+        "a", "b",
+        "c",
+    ]
     sources
 EOF
 }
@@ -338,6 +350,12 @@ selftest() {
     sh "$SELF" --internal-scan --root "$f1" --baseline "$f1/scripts/check/bl.txt" --generate-baseline >/dev/null 2>&1
     genrc=$?
     if [ "$genrc" != 0 ]; then echo "  selftest FAIL: baseline generation rc=$genrc"; fails=$((fails+1)); fi
+    if ! grep -qx 'a.c seed,simple,rust' "$f1/scripts/check/bl.txt" ||
+       ! grep -qx 'b.c seed,simple' "$f1/scripts/check/bl.txt" ||
+       ! grep -qx 'c.c simple' "$f1/scripts/check/bl.txt"; then
+        echo "  selftest FAIL: changed source declarations were parsed incorrectly"
+        fails=$((fails + 1))
+    fi
     run_case "clean tree PASSes" "$f1" 0
 
     # fixture 2: the d122c1a4b78 replay -- a list entry DROPPED while the .c

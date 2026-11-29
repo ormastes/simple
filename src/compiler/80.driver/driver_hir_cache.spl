@@ -367,6 +367,9 @@ fn _hir_cache_env_switches() -> text:
     var out = ""
     for name in ["SIMPLE_BOOTSTRAP", "SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", "SIMPLE_BOOTSTRAP_STAGE4", "SIMPLE_STUB_HIR", "SIMPLE_STAGE3_STREAMING_SURFACES", "SIMPLE_HIR_CFG_SELECT"]:
         out = out + name + "=" + (sosix_env_get_nullable(name) ?? "") + "\n"
+    val stage4_streaming = sosix_env_get_nullable("SIMPLE_STAGE4_STREAMING_SURFACES") ?? ""
+    if stage4_streaming != "":
+        out = out + "SIMPLE_STAGE4_STREAMING_SURFACES=" + stage4_streaming + "\n"
     # SIMPLE_REQUIRED_INIT_CHECK decides which verifier rows lowering records.
     # Folded through the verifier's own cached reader so key and verdict agree,
     # and only when not off, so default keys do not move.
@@ -407,7 +410,7 @@ fn _hir_cache_thir_digest(thir_constraints: HirTargetConstraints?, source_path: 
         return _hir_cache_thir_source_digest(source_path)
     hir_target_constraints_digest(thir_constraints.unwrap())
 
-fn _hir_cache_thir_source_digest(source_path: text) -> text:
+fn _hir_cache_thir_source_digest_unscoped(source_path: text) -> text:
     val src_opt = file_read_nullable(source_path)
     if src_opt.is_none():
         return "none"
@@ -415,6 +418,17 @@ fn _hir_cache_thir_source_digest(source_path: text) -> text:
     if captured.is_err():
         return "none"
     hir_target_constraints_digest(captured.unwrap())
+
+fn _hir_cache_thir_source_digest(source_path: text) -> text:
+    if transient_array_scope_state_v1() != 0 or not transient_scope_begin():
+        return _hir_cache_thir_source_digest_unscoped(source_path)
+    val digest = _hir_cache_thir_source_digest_unscoped(source_path)
+    val paused = transient_scope_pause()
+    val promoted = paused and transient_promote(digest)
+    val ended = transient_scope_end()
+    if not paused or not promoted or not ended:
+        return _hir_cache_thir_source_digest_unscoped(source_path)
+    digest
 
 fn _hir_cache_key_target_part(source_path: text, source_digest: text, closure_digest: text, native_target: text, thir_constraints: HirTargetConstraints? = None) -> text:
     val thir_mode = target_hir_mode()
@@ -516,6 +530,9 @@ fn hir_cache_last_parser_objectless() -> bool: _hir_cache_last_parser_objectless
 var _hir_cache_interface_only_bodies_dropped: i64 = 0
 # Function bodies dropped by interface-only loads in this process.
 fn hir_cache_interface_only_bodies_dropped_v1() -> i64: _hir_cache_interface_only_bodies_dropped
+fn hir_cache_note_interface_only_bodies_dropped_v1(count: i64):
+    if count > 0:
+        _hir_cache_interface_only_bodies_dropped = _hir_cache_interface_only_bodies_dropped + count
 
 # Hits stored under another SCV snapshot root and rebased onto the consuming
 # root before decode, so module.path, every Span.file and the replayed
@@ -1815,6 +1832,8 @@ export hir_shard_inventory
 
 export hir_cache_parser_binding_v1, hir_cache_last_parser_objectless
 export hir_cache_load_parsed_v1
+export hir_cache_interface_only_bodies_dropped_v1
+export hir_cache_note_interface_only_bodies_dropped_v1
 export hir_cache_path
 export _hir_cache_write_failed_diagnostic_v1, HIR_CACHE_FAILED_DIAGNOSTIC_MAX_BYTES_V1
 

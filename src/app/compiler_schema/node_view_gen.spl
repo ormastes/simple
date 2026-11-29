@@ -338,9 +338,12 @@ fn node_view_generate_with_source_text(schema_text: text, origin: text, spl_text
     for i in 0..surface.attrs.len():
         if mechanisms[i] == NODE_VIEW_STORAGE_DIRECT:
             owner_fns.push(targets[i])
+    val lb = """{"""
+    val rb = """}"""
     if owner_fns.len() > 0:
-        lines.push("use " + owner_import + ".{" + nv_sorted(owner_fns).join(", ") + "}")
-        lines.push("")
+        lines.push("use " + owner_import + "." + lb + nv_sorted(owner_fns).join(", ") + rb)
+    lines.push("use compiler.common.data.node_lifecycle_contracts." + lb + "NotInitNodeV1, NodeRegionHandleV1, NodeRegionTableV1" + rb)
+    lines.push("")
     lines.push("@node_tree(\"" + tree + "\")")
     lines.push("class " + class_name + ":")
     lines.push("    node: i64")
@@ -359,8 +362,6 @@ fn node_view_generate_with_source_text(schema_text: text, origin: text, spl_text
         lines.push("        {targets[i]}(self.node)")
     if first:
         lines.push("    pass")
-    val lb = """{"""
-    val rb = """}"""
     for i in 0..surface.attrs.len():
         val a = surface.attrs[i]
         val store = targets[i]
@@ -403,31 +404,22 @@ fn node_view_generate_with_source_text(schema_text: text, origin: text, spl_text
             lines.push("# Sparse attribute `{a.name}` (AttrId {tree}#{a.id.ordinal}): an entry is absent,")
             lines.push("# an explicit None, or a value. Absence is never reported as None.")
             lines.push("class " + store + ":")
-            lines.push("    present: Dict<i64, bool>")
-            lines.push("    values: Dict<i64, " + element + ">")
+            lines.push("    values: Dict<i64, " + element + "?>")
             lines.push("")
             lines.push("impl " + store + ":")
             lines.push("    static fn create() -> " + store + ":")
-            lines.push("        " + store + "(present: " + lb + rb + ", values: " + lb + rb + ")")
+            lines.push("        " + store + "(values: " + lb + rb + ")")
             lines.push("")
             lines.push("    me set(node: i64, value: " + element + "?):")
-            lines.push("        match value:")
-            lines.push("            case Some(v):")
-            lines.push("                self.present[node] = true")
-            lines.push("                self.values[node] = v")
-            lines.push("            case None:")
-            lines.push("                self.present[node] = false")
-            lines.push("                self.values.remove(node)")
+            lines.push("        self.values[node] = value")
             lines.push("")
             lines.push("    fn get(node: i64) -> Result<" + element + "?, text>:")
-            lines.push("        if not self.present.contains_key(node):")
+            lines.push("        if not self.values.contains_key(node):")
             lines.push("            return Err(\"absent: no " + a.name + " entry for node \" + node.to_text())")
-            lines.push("        if self.present[node]:")
-            lines.push("            return Ok(Some(self.values[node]))")
-            lines.push("        Ok(None)")
+            lines.push("        Ok(self.values[node])")
             lines.push("")
             lines.push("    fn len() -> i64:")
-            lines.push("        self.present.len()")
+            lines.push("        self.values.len()")
         elif mechanisms[i] == NODE_VIEW_STORAGE_SPARSE_HASH:
             lines.push("")
             lines.push("# Sparse attribute `{a.name}` (AttrId {tree}#{a.id.ordinal}): a hash side table keyed")
@@ -449,6 +441,39 @@ fn node_view_generate_with_source_text(schema_text: text, origin: text, spl_text
             lines.push("")
             lines.push("    fn len() -> i64:")
             lines.push("        self.values.len()")
+    lines.push("")
+    var all_attr_lits: [text] = []
+    var req_attr_lits: [text] = []
+    for i in 0..surface.attrs.len():
+        val a = surface.attrs[i]
+        all_attr_lits.push("\"" + a.name + "\"")
+        if nv_requiredness(a.requiredness) == "required":
+            req_attr_lits.push("\"" + a.name + "\"")
+    lines.push("# Whole-node NotInit builder for `" + class_name + "` using compact bitmask tracking.")
+    lines.push("class " + class_name + "Builder:")
+    lines.push("    inner: NotInitNodeV1<" + class_name + ">")
+    lines.push("")
+    lines.push("impl " + class_name + "Builder:")
+    lines.push("    static fn begin() -> " + class_name + "Builder:")
+    lines.push("        " + class_name + "Builder(inner: NotInitNodeV1.begin(\"" + class_name + "\", [" + all_attr_lits.join(", ") + "], [" + req_attr_lits.join(", ") + "]))")
+    lines.push("")
+    lines.push("    me set_attr(name: text) -> Result<bool, text>:")
+    lines.push("        self.inner.set_field_value(name, \"set\")")
+    lines.push("")
+    lines.push("    fn is_attr_initialized(name: text) -> bool:")
+    lines.push("        self.inner.is_field_initialized(name)")
+    lines.push("")
+    lines.push("    fn missing_attrs() -> [text]:")
+    lines.push("        self.inner.missing_fields()")
+    lines.push("")
+    lines.push("    me try_finish(node: i64) -> Result<" + class_name + ", [text]>:")
+    lines.push("        self.inner.try_finish(" + class_name + "(node: node))")
+    lines.push("")
+    lines.push("    me discard() -> Result<bool, text>:")
+    lines.push("        self.inner.discard()")
+    lines.push("")
+    lines.push("    fn check_scope_exit() -> Result<bool, text>:")
+    lines.push("        self.inner.check_scope_exit()")
     Ok(lines.join("\n") + "\n")
 
 # SDN-only entry: the logical schema, rules and bindings all come from one file.

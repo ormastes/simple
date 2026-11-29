@@ -244,11 +244,32 @@ describe "MIR shard HIR residency arming refuses unsafe lanes":
         expect(mir_shard_hir_residency_retained_route_line_v1("")).to_equal("")
         expect(mir_shard_hir_residency_retained_route_line_v1("1").contains("reason=retained-route")).to_equal(true)
         expect(mir_shard_hir_residency_retained_route_line_v1("1").contains("SIMPLE_STAGE3_STREAMING_SURFACES=1")).to_equal(true)
+        expect(mir_shard_hir_residency_retained_route_line_v1("1").contains("SIMPLE_STAGE4_STREAMING_SURFACES=1")).to_equal(true)
 
 describe "type-parameter walker fails closed":
-    it "counts an unresolved inference variable as generic and the erased top type as not":
+    it "counts an unresolved inference variable as generic and nil/Any/Int as not":
         val fixture = keep_fixture()
         val span = Span(start: 0, end: 0, line: 0, col: 0, file: "", length: 0)
         expect(hir_type_mentions_type_param_v1(HirType(kind: HirTypeKind.Infer(1, 0), span: span), fixture.provider)).to_equal(true)
         expect(hir_type_mentions_type_param_v1(HirType(kind: HirTypeKind.Any, span: span), fixture.provider)).to_equal(false)
+        expect(hir_type_mentions_type_param_v1(HirType(kind: HirTypeKind.Nil, span: span), fixture.provider)).to_equal(false)
         expect(hir_type_mentions_type_param_v1(HirType(kind: HirTypeKind.Int(64, true), span: span), fixture.provider)).to_equal(false)
+
+    it "strips ordinary non-generic class and impl method bodies while keeping generic owners":
+        val src = "pub class PlainBox:\n    x: i64\n    fn get_x() -> i64:\n        self.x + 1\n\npub struct PlainStruct:\n    y: i64\n\nimpl PlainStruct:\n    fn get_y() -> i64:\n        self.y + 2\n"
+        val log = Logger(level: 0)
+        val ast = parse_full_frontend(src, "app/probe/nongeneric.spl", "app.probe.nongeneric", log)
+        var modules: Dict<text, Module> = {}
+        modules["app.probe.nongeneric"] = ast
+        val files = [SourceFile(path: "app/probe/nongeneric.spl", content: src, module_name: "app.probe.nongeneric")]
+        match module_surfaces_from_modules(modules, files):
+            case Err(reason): fail("module surface construction failed: {reason}")
+            case Ok(surfaces):
+                var lowering = hirlowering_for_module("app/probe/nongeneric.spl", surfaces)
+                val lowered = lowering.lower_module(ast)
+                expect(lowering.errors.len()).to_equal(0)
+                val (projected, stripped) = hir_module_interface_only_v1(lowered)
+                expect(stripped).to_be_greater_than(1)
+                for key in projected.functions.keys():
+                    val f = projected.functions[key]
+                    expect(body_is_empty(f)).to_equal(true)

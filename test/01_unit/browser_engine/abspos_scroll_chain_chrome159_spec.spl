@@ -1,0 +1,117 @@
+"""
+## Purpose and audience
+Purpose: Element scroll (`_simple_web_apply_element_scroll`) and scroll-range
+propagation (`_html_draw_ir_descendant_bottom`) follow the containing-block
+chain rather than the DOM-parent chain for `position:absolute` and
+`position:fixed` boxes:
+- An abspos box inside a static scroller whose CB is an outer ancestor does
+  not scroll with the scroller and does not inflate its scroll range.
+- An abspos box whose CB is the scroller (or a descendant of it) scrolls with
+  it and extends its scroll range (without being clipped by an intermediate
+  non-CB `overflow:hidden` wrapper, and keeping sticky inside that abspos
+  box working against the scroller).
+- A fixed box whose CB is a transformed/contained element inside or equal to
+  the scroller scrolls with it and contributes to its scroll range, while a
+  viewport-fixed descendant still returns `FixedDescendantUnsupported`.
+Audience: browser_engine compose support and paint layout.
+
+Chrome oracle: chrome-headless-shell 159 (chromium_headless_shell-1255)
+aarch64, measured 2026-11-29 via `scrollHeight - clientHeight` and
+`getBoundingClientRect().top` after `scrollTop = 50`.
+"""
+
+"""
+Traceability: REQ-WEB-001 — abspos/fixed scroll translation and scroll-range propagation follow the containing-block chain matching Chrome 159.
+"""
+# @tag: unit, browser_engine, layout, scroll, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_compose_support.spl 1%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_layout.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    SimpleWebElementScrollReason,
+    simple_web_layout_render_html_draw_ir_result,
+    simple_web_layout_render_html_draw_ir_result_at_time_with_element_scroll
+}
+
+fn _node_idx(res, id_val: text) -> i32:
+    var i = 0
+    while i < res.hit_index.nodes.len():
+        val raw = res.hit_index.nodes[i].attrs_raw
+        if raw.contains("id=\"" + id_val + "\"") or raw.contains("id='" + id_val + "'"):
+            return i
+        i = i + 1
+    -1
+
+describe "Abspos/fixed scroll-chain and descendant_bottom (Chrome 159)":
+    it "AC-1: abspos inside a static scroller with outer CB neither scrolls nor inflates max_top":
+        val html = "<html><body style='margin:0'><div id='outer' style='position:relative'>" +
+            "<div id='p1' style='width:120px;height:100px;overflow:auto'>" +
+            "<div style='height:150px'></div>" +
+            "<div id='abs_out' style='position:absolute;top:400px;height:100px;width:20px'></div>" +
+            "</div></div></body></html>"
+        val base = simple_web_layout_render_html_draw_ir_result(html, 320, 240)
+        val scrolled = simple_web_layout_render_html_draw_ir_result_at_time_with_element_scroll(
+            html, 320, 240, -1, "p1", 50
+        )
+        expect(scrolled.element_scroll.status).to_equal("applied")
+        expect(scrolled.element_scroll.max_top).to_equal(50)
+        expect(scrolled.element_scroll.resolved_top).to_equal(50)
+        val abs_i = _node_idx(scrolled, "abs_out")
+        expect(abs_i).to_be_greater_than(-1)
+        expect(scrolled.hit_index.boxes.by[abs_i]).to_equal(base.hit_index.boxes.by[abs_i])
+
+    it "AC-2: abspos whose CB is the scroller extends max_top and translates by -resolved":
+        val html = "<html><body style='margin:0'>" +
+            "<div id='p2' style='position:relative;width:120px;height:100px;overflow:auto'>" +
+            "<div style='height:150px'></div>" +
+            "<div id='abs_in' style='position:absolute;top:400px;height:100px;width:20px'></div>" +
+            "</div></body></html>"
+        val base = simple_web_layout_render_html_draw_ir_result(html, 320, 240)
+        val scrolled = simple_web_layout_render_html_draw_ir_result_at_time_with_element_scroll(
+            html, 320, 240, -1, "p2", 50
+        )
+        expect(scrolled.element_scroll.status).to_equal("applied")
+        expect(scrolled.element_scroll.max_top).to_equal(400)
+        expect(scrolled.element_scroll.resolved_top).to_equal(50)
+        val abs_i = _node_idx(scrolled, "abs_in")
+        expect(abs_i).to_be_greater_than(-1)
+        expect(scrolled.hit_index.boxes.by[abs_i]).to_equal(base.hit_index.boxes.by[abs_i] - 50)
+
+    it "AC-3: sticky inside abspos bypasses a non-CB overflow:hidden wrapper via CB chain":
+        val html = "<html><body style='margin:0'>" +
+            "<div id='pst' style='position:relative;width:120px;height:100px;overflow:auto'>" +
+            "<div style='height:300px'></div>" +
+            "<div id='clip' style='overflow:hidden;height:200px'>" +
+            "<div id='abscb' style='position:absolute;top:0;height:200px;width:50px'>" +
+            "<div id='st' style='position:sticky;top:0;height:20px;width:20px'></div>" +
+            "</div></div></div></body></html>"
+        val scrolled = simple_web_layout_render_html_draw_ir_result_at_time_with_element_scroll(
+            html, 320, 240, -1, "pst", 50
+        )
+        expect(scrolled.element_scroll.status).to_equal("applied")
+        val pst_i = _node_idx(scrolled, "pst")
+        val st_i = _node_idx(scrolled, "st")
+        expect(st_i).to_be_greater_than(-1)
+        expect(scrolled.hit_index.boxes.by[st_i]).to_equal(scrolled.hit_index.boxes.by[pst_i])
+
+    it "AC-4: fixed inside transformed scroller scrolls and extends max_top while viewport-fixed rejects":
+        val html = "<html><body style='margin:0'>" +
+            "<div id='p4' style='transform:translateX(0);width:120px;height:100px;overflow:auto'>" +
+            "<div style='height:150px'></div>" +
+            "<div id='fix_in' style='position:fixed;top:400px;height:100px;width:20px'></div>" +
+            "</div></body></html>"
+        val base = simple_web_layout_render_html_draw_ir_result(html, 320, 240)
+        val scrolled = simple_web_layout_render_html_draw_ir_result_at_time_with_element_scroll(
+            html, 320, 240, -1, "p4", 50
+        )
+        expect(scrolled.element_scroll.status).to_equal("applied")
+        expect(scrolled.element_scroll.max_top).to_equal(400)
+        val fix_i = _node_idx(scrolled, "fix_in")
+        expect(scrolled.hit_index.boxes.by[fix_i]).to_equal(base.hit_index.boxes.by[fix_i] - 50)
+        val vp_html = "<html><body style='margin:0'><div id='panel' style='width:120px;height:100px;overflow:auto'>" +
+            "<div style='height:300px'></div><div style='position:fixed;top:0;height:20px'></div></div></body></html>"
+        val vp_res = simple_web_layout_render_html_draw_ir_result_at_time_with_element_scroll(
+            vp_html, 320, 240, -1, "panel", 40
+        )
+        expect(vp_res.element_scroll.status).to_equal("unsupported")
+        expect(vp_res.element_scroll.reason).to_equal(SimpleWebElementScrollReason.FixedDescendantUnsupported)

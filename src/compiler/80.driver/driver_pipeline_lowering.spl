@@ -24,8 +24,10 @@ use compiler.driver.driver_build.native_mir_shard.{native_mir_shard_spec_v1, nat
     native_mir_shard_claim_cap_v1, native_mir_shard_claim_v1, native_mir_shard_lpt_order_v1,
     native_mir_shard_worker_order_v1, native_mir_shard_note_cursor_v1,
     native_mir_shard_publish_pass_v1}
-use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_only_paths_from_env_v1}
-use compiler.driver.driver_build.native_file_worker_reuse_v1.{FILE_WORKER_REUSE_ENV_V1, file_worker_inc_reuse_lookup_v1}
+use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_only_paths_from_env_v1,
+    native_file_worker_record_source_v1}
+use compiler.driver.driver_build.native_file_worker_reuse_v1.{FILE_WORKER_REUSE_ENV_V1,
+    file_worker_reuse_load_v1, file_worker_reuse_lookup_index_v1}
 use compiler.driver.driver_hir_recovery.{hir_shard_recovery_inventory, hir_shard_recovery_excluded, hir_shard_claim_reason_v1}
 use compiler.driver.driver_build.native_mir_fork_v1.{native_mir_fork_at_claim_loop_v1, native_mir_fork_exit_v1,
     native_mir_fork_child_cap_v1, native_mir_fork_batch_v1, native_mir_fork_budget_cap_v1,
@@ -322,20 +324,30 @@ fn _format_mir_error(err: MirError) -> text:
 # mir_warm_names_dense_symbol_walk_hang_2026_10_24). Walk the real key set;
 # the one keys() array per module is the bounded price of state 0.
 fn driver_warm_mir_logical_names_v1(modules: Dict<text, HirModule>):
+    var seen_names: {text: bool} = {}
     for module_key in modules.keys():
         val module: HirModule = modules[module_key]
-        module_logical_name_cache_warm(module_key)
-        module_logical_name_cache_warm(module.name)
+        if not seen_names.contains_key(module_key):
+            seen_names[module_key] = true
+            module_logical_name_cache_warm(module_key)
+        if module.name != "" and not seen_names.contains_key(module.name):
+            seen_names[module.name] = true
+            module_logical_name_cache_warm(module.name)
         val raw_ids: [i64] = module.symbols.symbols.keys()
         var raw_index: i64 = 0
         while raw_index < raw_ids.len():
             val owner = module.symbols.symbol_defining_module_scalar_raw(raw_ids[raw_index])
-            if owner != "":
+            if owner != "" and not seen_names.contains_key(owner):
+                seen_names[owner] = true
                 module_logical_name_cache_warm(owner)
             raw_index = raw_index + 1
     var flat_index: i64 = 0
-    while flat_index < bootstrap_hir_module_count():
-        module_logical_name_cache_warm(bootstrap_hir_module_name_at(flat_index))
+    val flat_count = bootstrap_hir_module_count()
+    while flat_index < flat_count:
+        val flat_name = bootstrap_hir_module_name_at(flat_index)
+        if flat_name != "" and not seen_names.contains_key(flat_name):
+            seen_names[flat_name] = true
+            module_logical_name_cache_warm(flat_name)
         flat_index = flat_index + 1
 
 fn driver_trait_devirtualization_allowed_v1(
@@ -1738,6 +1750,10 @@ impl CompilerDriver:
             val go_to_end_active = go_to_end_enabled_v1()
             self.go_to_end.mir_scan_complete = false
             val mir_progress_started_ms = time_now_monotonic_ms()
+            var reuse_plan = ""
+            if mir_shard_queue != "" and not smf_effective_output_is_both_v1(self.ctx.options.output_format):
+                reuse_plan = sosix_env_get_nullable(FILE_WORKER_REUSE_ENV_V1) ?? ""
+            val reuse_rows = file_worker_reuse_load_v1(reuse_plan)
             while direct_pos < mir_source_indices.len():
                 # Schedule position; the entry flag below keys on it, not on
                 # the walk counter.
@@ -1787,10 +1803,12 @@ impl CompilerDriver:
                     # File-worker P-E: the planner kept this module; publish its
                     # cached object as the PASS instead of lowering it. Both
                     # output lowers anyway: the SMF part needs the module's MIR.
-                    var reuse_plan = sosix_env_get_nullable(FILE_WORKER_REUSE_ENV_V1) ?? ""
-                    if smf_effective_output_is_both_v1(self.ctx.options.output_format):
-                        reuse_plan = ""
-                    if val reused = file_worker_inc_reuse_lookup_v1(reuse_plan, name_direct):
+                    if mir_shard_only_paths.len() > 0:
+                        val recorded_source = native_file_worker_record_source_v1(mir_shard_queue, name_direct, src_direct.path)
+                        if recorded_source.is_err():
+                            self.ctx.add_error(recorded_source.unwrap_err())
+                            return false
+                    if val reused = file_worker_reuse_lookup_index_v1(reuse_rows, src_direct.path):
                         if not native_mir_shard_publish_pass_v1(mir_shard_queue, name_direct,
                                 reused.cached_object, reused.functions, reused.statics, reused.capsule):
                             self.ctx.add_error("MIR shard ledger refused cached object for {name_direct}")

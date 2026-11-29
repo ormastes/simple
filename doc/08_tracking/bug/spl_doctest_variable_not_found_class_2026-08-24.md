@@ -222,3 +222,40 @@ is a file this work edits — so the transferred verification is clean.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 PARTIALLY FIXED per in-file status (net family green); residue is blocked on the same missing-method API gap as spec_test_loader_impl_method_dispatch. Owner: seed/compiler lane.
+
+## Update 2026-11-29
+
+- **Lane:** `lint-doctest` (`work/p3-app-lint-doctest-20261129`) — **LIVE RE-MEASURED, 1 DOC FIX APPLIED, KEPT OPEN (VISIBILITY RESIDUE)**.
+- **Fix applied:** `src/lib/nogc_async_mut/async/__init__.spl:105` changed `var data_result = nil` to `var data_result: [u8] = []` so the Line 96 async I/O doctest no longer fails with `method len not found on type nil`.
+- **Live `--spl-doctest` verification (`SIMPLE_LIB=src bin/simple test --spl-doctest <file> --timeout 30`):**
+  - `src/lib/nogc_sync_mut/net/__init__.spl`: `13 passed, 0 failed` (also `nogc_async_mut/net/__init__.spl` `13/13`, `gc_async_mut/net/__init__.spl` `13/13`)
+  - `src/lib/nogc_sync_mut/io/buffer.spl`: `1 passed, 0 failed`
+  - `src/lib/nogc_async_mut/async_host/__init__.spl`: `1 passed, 0 failed`
+  - `src/lib/nogc_sync_mut/compress/__init__.spl`: `2 passed, 0 failed` (also `nogc_async_mut/compress/__init__.spl` `2/2`, `gc_async_mut/compress/__init__.spl` `2/2`)
+  - `src/lib/nogc_async_mut/async/__init__.spl`: `4 passed, 1 failed` (was `3 passed, 2 failed`; remaining failure at Line 177 is `private fn block_on of module std.async.runtime is not visible`, not `variable X not found`)
+  - `src/compiler/15.blocks/blocks/error_helpers.spl`: `0 passed, 2 failed` (original `variable i64 not found` no longer reproduces; now fails with `private fn blockerror_parse_at of module compiler.blocks.context is not visible`)
+  - `src/lib/nogc_async_mut/http_server/{cors,csrf,access_log,rate_limit,request_validation,security_headers}.spl`: fail with `private fn <handler> ... is not visible` (cross-module `pub` visibility on handler functions) rather than `variable X not found`.
+- **Status:** `open` -> `open` (original `variable X not found` class is cleared on the recorded targets; remaining doctest failures are cross-module `pub` visibility on `http_server` handlers, `async.runtime.block_on`, and `compiler.blocks.context.blockerror_parse_at`; shard `doc/08_tracking/bug/db/spl_doctest_variable_not_found_class_2026-08-24.sdn` created and sealed).
+
+## Update 2026-11-29 (p3-sweep1j2 — CLOSED)
+
+- **Root cause fixed (visibility on public module APIs):**
+  - `src/lib/nogc_async_mut/async/runtime.spl`: marked `block_on`, `spawn_sleep`, `gather`, `race`, `timeout` as `pub fn`.
+  - `src/compiler/15.blocks/blocks/context.spl`: marked `blockerror_parse`, `blockerror_validation`, `blockerror_parse_at` as `pub fn`.
+  - `src/lib/nogc_async_mut/http_server/{cors,csrf,access_log,rate_limit,request_validation,security_headers}.spl`: marked the public middleware handlers and exported helper functions (`cors_handler`, `handle_preflight`, `build_cors_headers`, `is_wildcard_origin`, `is_origin_allowed`, `generate_csrf_token`, `generate_csrf_token_with_timestamp`, `csrf_handler`, `get_header_value`, `get_cookie_value`, `constant_time_eq`, `access_log_handler`, `format_log_entry`, `format_log_entry_with_status`, `rate_limit_handler`, `request_validation_handler`, `contains_null_byte`, `contains_crlf`, `validate_headers`, `security_headers_handler`, `collect_security_headers`, `build_hsts_value`, `apply_security_headers`) as `pub fn`.
+- **Pinning spec:** `test/01_unit/lib/test_runner/spl_doctest_visibility_pin_spec.spl` (`3 total, 3 passed, 0 failed` in both `test --mode=interpreter` and direct seed execution).
+- **Live Windows `--spl-doctest` verification (`SIMPLE_LIB=C:/dev/lanes/p3-we/src C:/dev/keep/seeds/simple-local-20261127l.exe test --spl-doctest <file> --timeout 30`):**
+  - `src/lib/nogc_sync_mut/net/__init__.spl`: `13 passed, 0 failed`
+  - `src/lib/nogc_sync_mut/io/buffer.spl`: `1 passed, 0 failed`
+  - `src/lib/nogc_async_mut/async_host/__init__.spl`: `1 passed, 0 failed`
+  - `src/lib/nogc_sync_mut/compress/__init__.spl`: `2 passed, 0 failed`
+  - `src/lib/nogc_async_mut/async/__init__.spl`: `5 passed, 0 failed` (was `4 passed, 1 failed`)
+  - `src/compiler/15.blocks/blocks/error_helpers.spl`: `2 passed, 0 failed` (was `0 passed, 2 failed`)
+  - `src/lib/nogc_async_mut/http_server/cors.spl`: `1 passed, 0 failed` (was `0 passed, 1 failed`)
+  - `src/lib/nogc_async_mut/http_server/csrf.spl`: `1 passed, 0 failed` (was `0 passed, 1 failed`)
+  - `src/lib/nogc_async_mut/http_server/access_log.spl`: `1 passed, 0 failed` (was `0 passed, 1 failed`)
+  - `src/lib/nogc_async_mut/http_server/rate_limit.spl`: `1 passed, 0 failed` (was `0 passed, 1 failed`)
+  - `src/lib/nogc_async_mut/http_server/request_validation.spl`: `1 passed, 0 failed` (was `0 passed, 1 failed`)
+  - `src/lib/nogc_async_mut/http_server/security_headers.spl`: `2 passed, 0 failed` (was `0 passed, 2 failed`)
+  - `src/lib/nogc_async_mut/http_server/middleware.spl`: `1 passed, 0 failed`
+- **Status:** `open` -> `closed`.

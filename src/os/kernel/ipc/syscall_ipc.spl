@@ -3,9 +3,10 @@
 # _handle_ipc_destroy_port, _handle_ipc_connect, _handle_ipc_port_owner.
 
 use os.kernel.types.syscall_types.{SyscallArgs, SyscallResult}
-use os.kernel.types.task_types.{BlockReason}
+use os.kernel.types.task_types.{TaskId, BlockReason}
 use os.kernel.types.ipc_types.{
-    IpcPort, IpcMessage, IpcFlags, OwnedIpcReceiveStatus, OwnedIpcReceiveResult
+    IpcPort, IpcMessage, IPC_FLAG_ASYNC, IPC_FLAG_REPLY,
+    OwnedIpcReceiveStatus, OwnedIpcReceiveResult
 }
 use os.kernel.scheduler.scheduler.{Scheduler}
 use os.kernel.ipc.ipc.{IpcManager}
@@ -114,10 +115,15 @@ fn _handle_ipc_send_owned_v1_state(
             payload = copied
         else:
             return _ipc_owned_state(-(EFAULT as i64), scheduler, ipc_mgr)
-    val flags = if is_reply: IpcFlags.Reply as u32 else: IpcFlags.Async as u32
+    val flags = if is_reply: IPC_FLAG_REPLY else: IPC_FLAG_ASYNC
+    val method = (args.arg1 & 0x7FFFFFFFu64).to_u32()
+    if not is_reply and not _owned_net_listen_send_allowed(
+        ipc_mgr, current, args.arg0, method, payload
+    ):
+        return _ipc_owned_state(-(EPERM as i64), scheduler, ipc_mgr)
     val header = IpcMessage(
         src_port: args.arg4, dst_port: args.arg0,
-        method: (args.arg1 & 0x7FFFFFFFu64).to_u32(),
+        method: method,
         flags: flags, payload_len: args.arg3.to_u32(), cap_count: 0u32
     )
     val sent = ipc_mgr.send_owned_from_scheduler(scheduler, args.arg4, header, payload)
@@ -193,6 +199,26 @@ pub fn owned_net_listen_broker_allows(
         ((payload[NET_BROKER_PORT_OFFSET + 1u64] as u16) << 8u16)
     caps.has(CapabilityKind.NetListen(port: port))
 
+fn _owned_net_listen_send_allowed(
+    ipc: IpcManager, current: TaskId, dst_port: u64, method: u32, payload: [u8]
+) -> bool:
+    """Enforce exact NetListen(port) and live session validity before owned delivery."""
+    if val endpoint_name = ipc.port_name(dst_port):
+        val caps = if val held = ipc.capabilities_for_task(current):
+            held
+        else:
+            CapabilitySet.empty()
+        if not owned_net_listen_broker_allows(caps, endpoint_name, method, payload):
+            return false
+        if endpoint_name == "net" and (
+            method == NET_BROKER_BIND_METHOD or method == NET_BROKER_LISTEN_METHOD
+        ):
+            val port = (payload[NET_BROKER_PORT_OFFSET] as u16) |
+                ((payload[NET_BROKER_PORT_OFFSET + 1u64] as u16) << 8u16)
+            var mgr = ipc
+            return mgr.cap_check(current, CapabilityKind.NetListen(port: port))
+    true
+
 fn _ipc_read_user_u32(addr: u64) -> u32:
     (rt_copy_user_byte(addr).to_u32() |
         (rt_copy_user_byte(addr + 1u64).to_u32() << 8) |
@@ -264,6 +290,14 @@ fn _handle_ipc_send_state(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManag
         payload_len: payload.len().to_u32(),
         cap_count: 0
     )
+
+    if not raw_reply and not _owned_net_listen_send_allowed(
+        ipc_mgr, current, args.arg0, method, payload
+    ):
+        return IpcSyscallState(
+            result: SyscallResult(value: -(EPERM as i64)),
+            scheduler: sched, ipc: ipc_mgr
+        )
 
     val result = ipc_mgr.send_owned_from_scheduler(sched, claimed_source_port, msg, payload)
 

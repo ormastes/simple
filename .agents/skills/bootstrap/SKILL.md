@@ -113,6 +113,29 @@ canonical cross-platform workflow:
   `check-bootstrap-path-matrix-all.shs` across Unix/Windows/SimpleOS using extensible
   `PATH_ACTION|...|status=ALIVE` superset records without running compilation.
 
+## 2026-11-29 Owner Target Architecture (Landed Baseline & Rollout Tiers)
+
+**Landed on `work/macos-spy-dynlib-unified-shs-ci-20261129`:** `scripts/bootstrap/build-phase3-phase4.shs` (canonical POSIX `#!/bin/sh`, `set -eu`, top-12 `PROTECTED BOOTSTRAP SCRIPT` banner), thin `.sh`/`.bat` forwarding wrappers resealed in `config/check/bootstrap_protected_scripts.sdn`, CI user-permission guard `scripts/check/check-protected-bootstrap-user-permission.shs` (`.github/workflows/{required-gates,bootstrap-scripts-contract}.yml`), and full macOS spy + `.dylib`. **Bootstrap continuity rule:** any already-started bootstrap (e.g., active `mac_rc` Stage-4) finishes undisturbed first; Tier 1 changes apply when each platform begins its **next new bootstrap**.
+
+1. **Unified `.shs` & CI User-Permission Guard (`scripts/bootstrap/build-phase3-phase4.shs`):**
+   - Single POSIX `#!/bin/sh` entrypoint across Windows (`mingw` default / `msvc` optional, `x86_64` & `aarch64`), macOS (`arm64` & `x86_64`), Linux (`x86_64`, `aarch64`, `riscv64`, `gnu`/`musl`), BSD (`FreeBSD`, `OpenBSD`, `NetBSD`), and SimpleOS (`x86_64`, `aarch64`, `riscv64`); `build-phase3-phase4.sh` and `.bat` are thin forwarding shims.
+   - `scripts/check/check-protected-bootstrap-user-permission.shs` blocks any PR modifying `build-phase3-phase4.shs`, wrappers, or `stage3-native-host-link-policy.*` without `allow-protected-bootstrap-change` PR label or `ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT=1`.
+2. **Phase 3 (`P3a -> P3b`, `G-P3-HOST-SPY`) — `one-binary` Default + Spy-vs-Plain Debug:**
+   - `LINK_MODE` defaults to `one-binary` (`libsimple-primitive-<os>-<cpu>.a`, `--source src/compositions/backends_host_only`, zero `src/plugins`). Builds in **spy debug** (`--profile=dev --debug --no-strip --xray`, `xray=1`) on spy-capable hosts (`darwin-{aarch64,x86_64}`, `linux-{x86_64,aarch64}-gnu`, `windows-x86_64`), and **plain debug** (`--profile=dev --debug --no-strip`, no `--xray`, `xray=0`) on platforms without spy yet.
+3. **Phase 4a (`P4a`, FIRST in Phase 4, blocks `P4b`, `G-P4A-DYN-SPY-SANITY`):**
+   - Runs **static-linked (`--p4-link-mode=one-binary` default)** `cli-debug-xray` (`simple-debug`, `backends_host_only`) -> **needed debug backend dynlibs** (`--needed-backends=auto` default, excluding already-static `llvm_lib`/`native` and non-providers) `dynlib-backends-debug` -> `dynlib-backends-sanity` with `--xray` on spy-capable hosts else plain debug (`--profile=dev --debug --no-strip`); any mandatory failure blocks `P4b`.
+4. **Phase 4b (`P4b`, SECOND, gated on `P4a` PASS, `G-P4B-RELEASE-DYN`):**
+   - Runs **static-linked (`one-binary`)** `cli-release` (`simple`) -> **needed release backend dynlibs** `dynlib-backends-release` -> Stage-5 essentials (`--profile=prod --release --strip`, zero `--xray`). `--path-check --phase=all` emits `actions=17` (non-Darwin) / `actions=19` (Darwin).
+5. **Shipped macOS Spy+Dylib & Priority Tiers 1–2:**
+   - **Shipped (macOS):** `DarwinLlvmFlagGuardCandidate`, `driver_xray_policy.spl` admission, `driver_xray_llvm_link.spl` + `driver_aot_native_output.spl` shared `.dylib` `--xray` linking, `xray_llvm_runtime_darwin.c` append-only segmented slot table + `_dyld_register_func_for_add_image` + `__simple_darwin_xray_host_edge_v1`, `XrayDarwinFlagLeafV1`, `XrayBackendV1.darwin*`.
+   - **Tier 1 (next new bootstrap):** (1) Linux `x86_64`/`aarch64` `gnu` `dynlib` plugins + `dl_iterate_phdr` DSO spy; (2) Windows `aarch64` `gnu` + `x86_64` `gnu` (plain debug on `windows-aarch64` until ARM64 spy); (3) SimpleOS complete `P3 -> P4` using **SMF role-2 `dynload`** (`simpleos_smf_dynload.spl`, `loader_api.spl` `loader_dynopen_smf_library_bytes_for_arch`, `dynsmf_session.spl`, `dynsmf_component_bridge.spl`, `smf_enums.spl`) in plain debug until `bm_spy_emitter` lowering lands.
+   - **Tier 2 (deferred after Tier 1):** Linux `musl`, Windows `aarch64` `msvc`, BSD (`FreeBSD`/`OpenBSD`/`NetBSD`), `linux-riscv64` in plain debug (`--profile=dev --debug --no-strip`).
+6. **Cross-References & SSpec Gates:**
+   - Detail design: `doc/05_design/compiler/backend_dynamic_plugin_build_groups.md` (§§9–10)
+   - Master plan: `doc/03_plan/compiler/phase3_first_dynlib_architecture_bootstrap_2026-11-18.md` (§§20–21)
+   - System test plan: `doc/03_plan/sys_test/backend_host_static_and_dynlib_per_platform.md`
+   - System specs: `test/03_system/app/compiler/feature/backend_host_static_dynlib_{common,linux,windows,macos,bsd,simpleos}_spec.spl`
+
 ## Historical note (2026-10-25; script default superseded by `--compile-mode=shard` above)
 
 Shard knobs, frozen-Stage-2 Stage 3, `.spab`/DigestV1 cache protocol and Lean

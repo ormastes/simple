@@ -131,12 +131,7 @@ pub fn coverage_owner_file() -> text:
         return mp
     "<entry>"
 
-# Owner file of the top-level declaration being evaluated right now (a
-# module-level val/var initializer of the entry or of an imported module),
-# "" outside one. module_get_path() is not that owner at top level: it points
-# at the last module loaded, so top-level code would resolve classes and
-# functions as if written in its last import.
-pub var eval_toplevel_owner: text = ""
+# Owner/entry globals live in eval_state.spl (imported and re-exported below).
 
 # The same owner signal used for coverage is the authoritative caller identity
 # for resolving duplicate bare-name functions and same-named classes; at top
@@ -146,10 +141,7 @@ pub fn eval_caller_file() -> text:
         return eval_toplevel_owner
     coverage_owner_file()
 
-# Entry file of the current run (set by eval_module). module_get_path() is NOT
-# usable for this at top level: it points at the last imported module once the
-# imports have loaded.
-pub var eval_entry_file: text = ""
+# eval_entry_file lives in eval_state.spl (imported and re-exported below).
 
 # File whose `use unit.*` imports govern a suffix literal evaluated now: the
 # owner of the executing function, else the entry file (top-level statements).
@@ -164,6 +156,31 @@ pub fn eval_unit_scope_file() -> text:
 
 # ===== Type Checking Integration =====
 # Basic runtime type checking for function parameters
+
+# Shared evaluator constants and mutable state live in eval_state.spl (an
+# import-free leaf) so cyclic sibling imports never read `eval` mid-load.
+use compiler.core.interpreter.eval_state.{
+    EVAL_STMT_STATIC_FOR, EVAL_STMT_COMPTIME, EVAL_STMT_BIND,
+    EVAL_STMT_LAZY_VAL_DECL, EVAL_DECL_LAZY_VAL,
+    eval_toplevel_owner, eval_entry_file,
+    eval_returning, eval_return_value, eval_breaking, eval_continuing,
+    eval_had_error, eval_error_msg, eval_break_label, eval_continue_label,
+    eval_label_stack, eval_defer_eids, eval_defer_depths, eval_defer_depth,
+    eval_errdefer_eids, eval_errdefer_depths, eval_yield_stack,
+    eval_current_decl_id, eval_implicit_new_stack, eval_warnings,
+    match_stmt_memo_found
+}
+export use compiler.core.interpreter.eval_state.{
+    EVAL_STMT_STATIC_FOR, EVAL_STMT_COMPTIME, EVAL_STMT_BIND,
+    EVAL_STMT_LAZY_VAL_DECL, EVAL_DECL_LAZY_VAL,
+    eval_toplevel_owner, eval_entry_file,
+    eval_returning, eval_return_value, eval_breaking, eval_continuing,
+    eval_had_error, eval_error_msg, eval_break_label, eval_continue_label,
+    eval_label_stack, eval_defer_eids, eval_defer_depths, eval_defer_depth,
+    eval_errdefer_eids, eval_errdefer_depths, eval_yield_stack,
+    eval_current_decl_id, eval_implicit_new_stack, eval_warnings,
+    match_stmt_memo_found
+}
 
 # Explicit owners for names the seed resolved through its flat namespace;
 # the pure-Simple HIR resolves per module and reported them as unresolved.
@@ -320,51 +337,8 @@ pub fn eval_option_binding_value(value_id: i64) -> i64:
             return val_struct_get_field_idx(value_id, 1)
     value_id
 
-# ===== Local AST Constants for static_for and comptime =====
-# STMT_STATIC_FOR = 17 (from ast.spl, avoids import dependency)
-pub val EVAL_STMT_STATIC_FOR: i64 = 17
-# STMT_COMPTIME = 18 (from ast.spl, avoids import dependency)
-pub val EVAL_STMT_COMPTIME: i64 = 18
-# STMT_BIND = 20 (from ast.spl, avoids import dependency)
-pub val EVAL_STMT_BIND: i64 = 20
-# STMT_LAZY_VAL_DECL = 21 (from ast.spl, avoids import dependency)
-pub val EVAL_STMT_LAZY_VAL_DECL: i64 = 21
-# DECL_LAZY_VAL = 12 (from ast.spl, avoids import dependency)
-pub val EVAL_DECL_LAZY_VAL: i64 = 12
-
-# ===== Control Flow Flags =====
-pub var eval_returning: bool = false
-pub var eval_return_value: i64 = -1
-pub var eval_breaking: bool = false
-pub var eval_continuing: bool = false
-pub var eval_had_error: bool = false
-pub var eval_error_msg: text = ""
-# Labeled break/continue: target label name (empty = unlabeled)
-pub var eval_break_label: text = ""
-pub var eval_continue_label: text = ""
-# Label stack: names of currently active loop labels (innermost last)
-pub var eval_label_stack: [text] = []
-
-# ===== Defer Stack =====
-# Flat parallel arrays: expression IDs and their block scope depth.
-pub var eval_defer_eids: [i64] = []
-pub var eval_defer_depths: [i64] = []
-pub var eval_defer_depth: i64 = 0
-
-# ===== Errdefer Stack =====
-# Separate parallel arrays for errdefer: only executed when scope exits with error.
-pub var eval_errdefer_eids: [i64] = []
-pub var eval_errdefer_depths: [i64] = []
-
-# ===== Yield Accumulator Stack =====
-pub var eval_yield_stack: [[i64]] = []
-
-# ===== LOAD_FAST: Current Function Tracking =====
-pub var eval_current_decl_id: i64 = -1
-pub var eval_implicit_new_stack: [i64] = []
-
-# ===== Warning Tracking & Per-Site Memoization =====
-pub var eval_warnings: [text] = []
+# Shared AST constants, control-flow flags, defer/errdefer/yield stacks,
+# current decl id, and eval_warnings live in eval_state.spl.
 
 val EVAL_MEMO_HM_SIZE: i64 = 256
 var match_expr_memo_eids: [i64] = []
@@ -377,7 +351,6 @@ var match_stmt_memo_sids: [i64] = []
 var match_stmt_memo_types: [text] = []
 var match_stmt_memo_nexts: [i64] = []
 var match_stmt_memo_buckets: [i64] = []
-pub var match_stmt_memo_found: bool = false
 var eval_match_exhaustive_runs: i64 = 0
 
 var ignored_ret_memo_sids: [i64] = []
@@ -542,6 +515,17 @@ pub fn eval_set_error(msg: text):
     eval_had_error = true
     eval_error_msg = msg
 
+# reason: core AST span arena ID is a raw i64 index across core.interpreter modules
+@allow(primitive_api)
+pub fn eval_set_error_at(msg: text, span_id: i64):
+    if span_is_valid(span_id):
+        val line = span_line(span_id)
+        if line > 0 and not msg.contains("at line "):
+            val col = span_col(span_id)
+            eval_set_error(msg + " (at line " + "{line}" + ", column " + "{col}" + ")")
+            return
+    eval_set_error(msg)
+
 fn eval_get_error() -> text:
     eval_error_msg
 
@@ -592,7 +576,7 @@ fn eval_cast_expr(eid: i64) -> i64:
                 if val_is_int(discriminant):
                     return discriminant
     eval_set_error("cast operand is not an enum discriminant or integer")
-    -1
+    return -1
 
 pub fn eval_expr(eid: i64) -> i64:
     if eid < 0: return val_make_nil()
@@ -694,7 +678,7 @@ pub fn eval_expr(eid: i64) -> i64:
             return eval_expr(inner_eid)
 
     eval_set_error("unsupported expression kind: " + expr_kind_name(tag))
-    -1
+    return -1
 
 # ===== Literal Evaluation =====
 
@@ -782,7 +766,7 @@ fn eval_ident(eid: i64) -> i64:
         val vid2 = env_lookup(name)
         if vid2 >= 0: return vid2
     eval_set_error("undefined variable: " + name)
-    -1
+    return -1
 
 # ===== Binary/Unary =====
 
@@ -801,7 +785,7 @@ fn eval_binary(eid: i64) -> i64:
     if result < 0:
         val err = ops_get_error()
         if err != "":
-            eval_set_error(err)
+            eval_set_error_at(err, e_node.span_id)
     result
 
 fn eval_unary(eid: i64) -> i64:
@@ -813,7 +797,7 @@ fn eval_unary(eid: i64) -> i64:
     if result < 0:
         val err = ops_get_error()
         if err != "":
-            eval_set_error(err)
+            eval_set_error_at(err, e_node.span_id)
     result
 
 # ===== If Expression =====
@@ -1039,7 +1023,7 @@ fn eval_for_expr(eid: i64) -> i64:
         return last_val
 
     eval_set_error("cannot iterate over " + val_kind_name(kind))
-    -1
+    return -1
 
 # ===== Range Expression =====
 # Range creates an array of integers for now. Materialize every element —
@@ -1489,7 +1473,7 @@ use compiler.core.interpreter.eval_calls.val_copy_if_value_struct
 
 # ===== Exports =====
 # Symbols defined in this file
-export eval_warnings, eval_clear_warnings, eval_match_exhaustive_check_count, eval_run_scope_defers, eval_stmt_body_block
+export eval_clear_warnings, eval_match_exhaustive_check_count, eval_run_scope_defers, eval_stmt_body_block, eval_set_error_at
 
 # Re-exports from eval_tables.spl
 

@@ -324,8 +324,10 @@ impl NativeLinker {
         }
         // Hosted GNU Windows executables need the selected C driver's sysroot
         // and CRT startup graph. Raw ld cannot discover these from import names.
-        // Explicit-entry and shared links retain their existing low-level path.
-        if gnu_pe && options.entry_point.is_none() && !options.shared && matches!(self, Self::Lld | Self::Ld) {
+        // Explicit-entry links retain their existing low-level path. Shared
+        // links (DLLs) also go through the driver: raw ld.lld has no sysroot, so
+        // the mingw system import libraries (-lkernel32, ...) were never found.
+        if gnu_pe && options.entry_point.is_none() && matches!(self, Self::Lld | Self::Ld) {
             return self.link_gnu_pe_hosted(objects, output, options, target.unwrap());
         }
         let mut cmd = Command::new(program);
@@ -503,6 +505,12 @@ impl NativeLinker {
             .arg(if matches!(self, Self::Lld) { "-fuse-ld=lld" } else { "-fuse-ld=bfd" })
             .arg("-o").arg(output)
             .args(objects);
+        if options.shared {
+            // A DLL plus an import library next to it, so consumers can link
+            // `-l<name>` without naming the DLL (no ELF soname/rpath analogue).
+            cmd.arg("-shared");
+            cmd.arg(format!("-Wl,--out-implib,{}", gnu_pe_import_library_path(output).display()));
+        }
         if let Some(extra) = std::env::var_os("SIMPLE_LINK_OBJECTS") {
             cmd.args(std::env::split_paths(&extra));
         }
@@ -1263,5 +1271,25 @@ int entry(void) { return 37; }
             NativeLinker::extract_multiple_definition(stderr3),
             Some("_bar".to_string())
         );
+    }
+}
+
+/// Import library written beside a GNU-PE DLL: `<dir>/libfoo.dll` -> `<dir>/foo.lib`
+/// (the `lib` prefix is dropped so both `-lfoo` consumers and lld-link find it).
+fn gnu_pe_import_library_path(dll: &Path) -> PathBuf {
+    let stem = dll.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = stem.strip_prefix("lib").filter(|s| !s.is_empty()).unwrap_or(&stem);
+    dll.with_file_name(format!("{name}.lib"))
+}
+
+#[cfg(test)]
+mod gnu_pe_import_library_tests {
+    use super::*;
+
+    #[test]
+    fn import_library_drops_lib_prefix_and_swaps_extension() {
+        assert_eq!(gnu_pe_import_library_path(Path::new("out/libcalculator.dll")), PathBuf::from("out/calculator.lib"));
+        assert_eq!(gnu_pe_import_library_path(Path::new("out/plain.dll")), PathBuf::from("out/plain.lib"));
+        assert_eq!(gnu_pe_import_library_path(Path::new("lib.dll")), PathBuf::from("lib.lib"));
     }
 }

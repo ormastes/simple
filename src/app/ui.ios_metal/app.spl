@@ -1,0 +1,403 @@
+#![allow(primitive_api)] # IosMetalApp exposes surface dimensions, frame counts, edge-back counts, and pixel checksums
+# iOS Pure-Simple Metal Application Shell & Event Loop
+#
+# Drives IosMetalBackend + IosNativeBridge + UISession, pumping UIApplication
+# & UIScene lifecycle, MTKView/CAMetalLayer surface attach/resize/detach,
+# UIKit safe-area & keyboard insets, UITouch/gestures, UITextInput IME, and
+# CADisplayLink frame pacing ticks while building responsive iPhone/iPad/desktop
+# UI via adaptive_nav_scaffold.
+
+use common.ui.widget.{UITree, UIState, UIEvent, WidgetNode}
+use common.ui.builder.{column, label, button, panel, text_input, with_flex}
+use common.ui.form_factor.{DeviceClass, FormFactorProfile, compute_form_factor}
+use common.ui.viewport.{new_viewport}
+use common.ui.adaptive_scaffold.{NavItem, adaptive_nav_scaffold}
+use common.ui.ios.types.{
+    IosDisplayMetrics,
+    IosImeEvent,
+    IosLifecycleState,
+    IosMetalPresentationMode,
+    IosSafeAreaInsets,
+    IosScenePhase,
+    IosSurfaceProvenance,
+    ios_display_metrics_default,
+    ios_provenance_label,
+    ios_safe_area_insets_zero,
+    ios_surface_descriptor_new
+}
+use common.ui.ios.lifecycle.{IosLifecycleEvent}
+use common.ui.ios.insets.{
+    IosSafeViewport,
+    compute_safe_viewport,
+    ios_form_factor
+}
+use common.ui.ios.input.{IosGestureKind}
+use std.nogc_sync_mut.ui.session.{UISession}
+use std.gc_async_mut.gpu.engine2d.ios_metal_surface.{IosMetalFrameReceipt}
+use app.ui.ios_metal.backend.{IosMetalBackend}
+use app.ui.ios_metal.native_bridge.{
+    IosNativeBridge,
+    IosNativeEvent,
+    ios_default_demo_script
+}
+
+# ============================================================================
+# Responsive UI Tree Builder (iPhone / iPad / Desktop via adaptive_nav_scaffold)
+# ============================================================================
+
+pub fn ios_default_nav_items() -> [NavItem]:
+    """Return canonical top-level navigation items for the iOS Metal app shell."""
+    [
+        NavItem(id: "nav-home", label: "Home", icon: "home", action: "tab:home"),
+        NavItem(id: "nav-gpu", label: "Metal", icon: "layers", action: "tab:gpu"),
+        NavItem(id: "nav-input", label: "Input", icon: "edit", action: "tab:input")
+    ]
+
+pub fn build_ios_responsive_tree_with_form_factor(
+    title: text,
+    status: text,
+    active_tab: text,
+    input_text: text,
+    ime_marked: text,
+    safe_vp: IosSafeViewport,
+    ff: FormFactorProfile,
+    theme: text = "glass_dark"
+) -> UITree:
+    """Build a responsive WidgetNode tree using adaptive_nav_scaffold for iPhone/iPad/Desktop."""
+    val ime_label_txt = if ime_marked != "":
+        "IME marked: {ime_marked}"
+    elif safe_vp.keyboard_active:
+        "IME active"
+    else:
+        "IME idle"
+
+    val content_body = panel("ios-content-panel", title, [
+        label("ios-status-lbl", status),
+        label("ios-tab-lbl", "Tab: {active_tab}"),
+        label("ios-safe-lbl", "Safe: {safe_vp.x_pt},{safe_vp.y_pt} {safe_vp.width_pt}x{safe_vp.height_pt} @{safe_vp.scale_factor}x"),
+        label("ios-ime-lbl", ime_label_txt),
+        text_input("ios-text-input", input_text),
+        button("ios-action-btn", "Dispatch", "action_dispatch")
+    ])
+    val scaffold = adaptive_nav_scaffold(
+        "ios-scaffold",
+        ios_default_nav_items(),
+        with_flex(content_body, 1),
+        ff
+    )
+    UITree.new(scaffold).with_title(title).with_theme(theme)
+
+pub fn build_ios_responsive_tree(
+    title: text,
+    status: text,
+    metrics: IosDisplayMetrics,
+    insets: IosSafeAreaInsets,
+    active_tab: text,
+    input_text: text,
+    ime_marked: text,
+    theme: text = "glass_dark"
+) -> UITree:
+    """Build a responsive UITree for iOS display metrics and safe-area insets."""
+    val ff = ios_form_factor(metrics)
+    val safe_vp = compute_safe_viewport(metrics, insets)
+    build_ios_responsive_tree_with_form_factor(
+        title, status, active_tab, input_text, ime_marked, safe_vp, ff, theme
+    )
+
+pub fn build_ios_desktop_responsive_tree(
+    width_pt: i32,
+    height_pt: i32,
+    title: text,
+    status: text
+) -> UITree:
+    """Build a responsive Desktop sidebar layout tree via adaptive_nav_scaffold."""
+    val vp = new_viewport(width_pt, height_pt, "linux")
+    val ff = compute_form_factor(vp, "linux", false, 1000)
+    val metrics = IosDisplayMetrics(
+        width_pt: width_pt.to_i64(),
+        height_pt: height_pt.to_i64(),
+        scale_factor: 1,
+        refresh_hz: 60
+    )
+    val safe_vp = compute_safe_viewport(metrics, ios_safe_area_insets_zero())
+    build_ios_responsive_tree_with_form_factor(
+        title, status, "home", "", "", safe_vp, ff, "glass_dark"
+    )
+
+# ============================================================================
+# Run Report
+# ============================================================================
+
+pub struct IosMetalRunReport:
+    frames_rendered: i64
+    frames_skipped: i64
+    events_processed: i64
+    provenance: IosSurfaceProvenance
+    provenance_label: text
+    nav_pattern: text
+    device_class: DeviceClass
+    checksum: u64
+    input_text: text
+    ime_marked_text: text
+    edge_back_count: i64
+    memory_warning_count: i64
+    terminated: bool
+
+# ============================================================================
+# IosMetalApp — Main Event Loop Shell
+# ============================================================================
+
+pub class IosMetalApp:
+    backend: IosMetalBackend
+    bridge: IosNativeBridge
+    session: UISession
+    title: text
+    active_tab: text
+    input_text: text
+    ime_marked_text: text
+    ime_visible: bool
+    running: bool
+    last_nav_pattern: text
+    last_device_class: DeviceClass
+    last_gesture: IosGestureKind
+    last_receipt: IosMetalFrameReceipt?
+    tick_frames_rendered: i64
+    tick_frames_skipped: i64
+    edge_back_count: i64
+    events_processed: i64
+
+    static fn create(
+        width: i32,
+        height: i32,
+        allow_software_fallback: bool = true,
+        title: text = "Simple iOS Metal App",
+        scale_factor: i64 = 1
+    ) -> Result<IosMetalApp, text>:
+        """Create an IosMetalApp wired with IosMetalBackend and IosNativeBridge."""
+        val safe_scale = if scale_factor > 0: scale_factor else: 1
+        val backend = IosMetalBackend.create(width, height, 1, allow_software_fallback, 0, safe_scale, IosMetalPresentationMode.MtkView)?
+        val w_pt = if width.to_i64() / safe_scale > 0: width.to_i64() / safe_scale else: 1
+        val h_pt = if height.to_i64() / safe_scale > 0: height.to_i64() / safe_scale else: 1
+        val metrics = IosDisplayMetrics(
+            width_pt: w_pt,
+            height_pt: h_pt,
+            scale_factor: safe_scale,
+            refresh_hz: 60
+        )
+        val insets = ios_safe_area_insets_zero()
+        val tree = build_ios_responsive_tree(title, "initialized", metrics, insets, "home", "", "")
+        var sess = UISession.new(tree)
+        sess.set_viewport(w_pt.to_i32(), h_pt.to_i32(), "ios_metal")
+        val ff = ios_form_factor(metrics)
+        val nav_pat = tree.root_node().get_prop("nav_pattern")
+        var bridge = IosNativeBridge.new()
+        bridge.last_metrics = metrics
+        Ok(IosMetalApp(
+            backend: backend,
+            bridge: bridge,
+            session: sess,
+            title: title,
+            active_tab: "home",
+            input_text: "",
+            ime_marked_text: "",
+            ime_visible: false,
+            running: true,
+            last_nav_pattern: nav_pat,
+            last_device_class: ff.device,
+            last_gesture: IosGestureKind.None,
+            last_receipt: None,
+            tick_frames_rendered: 0,
+            tick_frames_skipped: 0,
+            edge_back_count: 0,
+            events_processed: 0
+        ))
+
+    static fn create_headless_demo(width: i32 = 390, height: i32 = 844) -> Result<IosMetalApp, text>:
+        """Create a headless-friendly IosMetalApp for Linux CI self-checks."""
+        IosMetalApp.create(width, height, true, "Simple iOS Metal Demo", 1)
+
+    me rebuild_responsive_tree(status: text = "active"):
+        """Rebuild the widget tree via adaptive_nav_scaffold for current metrics and insets."""
+        val tree = build_ios_responsive_tree(
+            self.title,
+            status,
+            self.bridge.last_metrics,
+            self.bridge.last_insets,
+            self.active_tab,
+            self.input_text,
+            self.ime_marked_text
+        )
+        self.last_nav_pattern = tree.root_node().get_prop("nav_pattern")
+        self.last_device_class = ios_form_factor(self.bridge.last_metrics).device
+        self.session.update_tree(tree)
+        self.backend.gui_host.mark_full_damage()
+
+    me _apply_ime_state(ime_ev: IosImeEvent):
+        match ime_ev:
+            case IosImeEvent.Show:
+                self.ime_visible = true
+            case IosImeEvent.Hide:
+                self.ime_visible = false
+                self.ime_marked_text = ""
+            case IosImeEvent.SetMarkedText(text_val, _, _):
+                self.ime_marked_text = text_val
+            case IosImeEvent.InsertText(text_val):
+                self.ime_marked_text = ""
+                self.input_text = self.input_text + text_val
+            case IosImeEvent.UnmarkText:
+                if self.ime_marked_text != "":
+                    self.input_text = self.input_text + self.ime_marked_text
+                    self.ime_marked_text = ""
+            case IosImeEvent.DeleteBackward:
+                if self.input_text.len() > 0:
+                    val keep = self.input_text.len().to_i64() - 1
+                    if keep <= 0:
+                        self.input_text = ""
+                    else:
+                        self.input_text = self.input_text[0:keep]
+
+    me _apply_lifecycle_to_backend(lc_ev: IosLifecycleEvent) -> Result<bool, text>:
+        match lc_ev:
+            case IosLifecycleEvent.SurfaceAttached(handle, w_px, h_px, scale_f, mode):
+                val desc = ios_surface_descriptor_new(handle, w_px, h_px, scale_f, mode)
+                self.backend.attach_descriptor(desc)?
+                val safe_s = if scale_f > 0: scale_f else: 1
+                self.bridge.last_metrics = IosDisplayMetrics(
+                    width_pt: if w_px / safe_s > 0: w_px / safe_s else: 1,
+                    height_pt: if h_px / safe_s > 0: h_px / safe_s else: 1,
+                    scale_factor: safe_s,
+                    refresh_hz: self.bridge.last_metrics.refresh_hz
+                )
+                self.backend.set_display_metrics(self.bridge.last_metrics)
+                self.rebuild_responsive_tree("surface-attached")
+            case IosLifecycleEvent.SurfaceResized(w_px, h_px, scale_f):
+                val handle = if self.backend.native_layer_handle != 0: self.backend.native_layer_handle else: 1
+                val desc = ios_surface_descriptor_new(handle, w_px, h_px, scale_f, self.backend.presentation_mode)
+                self.backend.resize_descriptor(desc)?
+                val safe_s = if scale_f > 0: scale_f else: 1
+                self.bridge.last_metrics = IosDisplayMetrics(
+                    width_pt: if w_px / safe_s > 0: w_px / safe_s else: 1,
+                    height_pt: if h_px / safe_s > 0: h_px / safe_s else: 1,
+                    scale_factor: safe_s,
+                    refresh_hz: self.bridge.last_metrics.refresh_hz
+                )
+                self.backend.set_display_metrics(self.bridge.last_metrics)
+                self.rebuild_responsive_tree("surface-resized")
+            case IosLifecycleEvent.SurfaceDetached:
+                self.backend.detach_surface()
+            case IosLifecycleEvent.DisplayMetricsChanged(metrics):
+                self.bridge.last_metrics = metrics
+                self.backend.set_display_metrics(metrics)
+                self.rebuild_responsive_tree("metrics-changed")
+            case IosLifecycleEvent.DidBecomeActive:
+                self.backend.handle_lifecycle_state(IosLifecycleState.Active)?
+            case IosLifecycleEvent.WillResignActive:
+                self.backend.handle_lifecycle_state(IosLifecycleState.Inactive)?
+            case IosLifecycleEvent.DidEnterBackground:
+                self.backend.handle_lifecycle_state(IosLifecycleState.Background)?
+            case IosLifecycleEvent.DidSuspend:
+                self.backend.pause()
+            case IosLifecycleEvent.WillEnterForeground:
+                self.backend.handle_lifecycle_state(IosLifecycleState.Inactive)?
+            case IosLifecycleEvent.DidReceiveMemoryWarning(_):
+                self.backend.handle_memory_pressure()
+            case IosLifecycleEvent.WillTerminate:
+                self.running = false
+                self.backend.handle_lifecycle_state(IosLifecycleState.Terminated)?
+            case IosLifecycleEvent.ScenePhaseChanged(phase):
+                self.backend.handle_scene_phase(phase)?
+            case _:
+                pass_do_nothing
+        Ok(true)
+
+    me process_native_event(ev: IosNativeEvent) -> Result<bool, text>:
+        """Process one IosNativeEvent across bridge, backend, session, and CADisplayLink."""
+        val dispatch = self.bridge.dispatch_event(ev)
+        self.events_processed = self.events_processed + 1
+        if dispatch.gestures.len() > 0:
+            self.last_gesture = dispatch.gestures[dispatch.gestures.len() - 1]
+            for g in dispatch.gestures:
+                match g:
+                    case IosGestureKind.EdgeBackSwipe:
+                        self.edge_back_count = self.edge_back_count + 1
+                    case _:
+                        pass_do_nothing
+
+        match ev:
+            case IosNativeEvent.Lifecycle(lc_ev):
+                self._apply_lifecycle_to_backend(lc_ev)?
+            case IosNativeEvent.ScenePhase(phase):
+                self.backend.handle_scene_phase(phase)?
+            case IosNativeEvent.Insets(insets):
+                self.backend.set_insets(insets)
+                self.rebuild_responsive_tree("insets-updated")
+            case IosNativeEvent.Ime(ime_ev):
+                self._apply_ime_state(ime_ev)
+                self.backend.gui_host.dispatch_ime(self.session, ime_ev)?
+                self.rebuild_responsive_tree("ime-updated")
+            case IosNativeEvent.DisplayLinkTick(frame_time_ns):
+                if not dispatch.display_link_emit or not self.bridge.lifecycle.can_render() or not self.backend.gui_host.surface_host.is_ready():
+                    self.tick_frames_skipped = self.tick_frames_skipped + 1
+                    return Ok(false)
+                val render_res = self.backend.gui_host.render_if_dirty(self.session, frame_time_ns)
+                match render_res:
+                    Ok(Some(receipt)):
+                        self.last_receipt = Some(receipt)
+                        self.backend.last_receipt = Some(receipt)
+                        self.backend.render_count_total = self.backend.render_count_total + 1
+                        self.tick_frames_rendered = self.tick_frames_rendered + 1
+                    Ok(None):
+                        pass_do_nothing
+                    Err(e):
+                        return Err(e)
+            case _:
+                pass_do_nothing
+
+        for ui_ev in dispatch.ui_events:
+            self.session.dispatch(ui_ev)
+            self.backend.gui_host.mark_full_damage()
+
+        Ok(true)
+
+    me pump_pending() -> Result<i64, text>:
+        """Drain all queued IosNativeEvent items from the bridge and process them."""
+        val events = self.bridge.drain_events()
+        var processed: i64 = 0
+        for ev in events:
+            self.process_native_event(ev)?
+            processed = processed + 1
+        Ok(processed)
+
+    me run_script(events: [IosNativeEvent]) -> Result<IosMetalRunReport, text>:
+        """Run a deterministic sequence of IosNativeEvents and return an execution report."""
+        for ev in events:
+            self.bridge.enqueue(ev)
+        self.pump_pending()?
+        Ok(self.report())
+
+    fn report() -> IosMetalRunReport:
+        """Capture an honest execution report of rendered/skipped frames, provenance, and layout."""
+        val prov = self.backend.provenance()
+        val cs: u64 = if val Some(r) = self.last_receipt:
+            r.checksum
+        else:
+            0u64
+        IosMetalRunReport(
+            frames_rendered: self.tick_frames_rendered,
+            frames_skipped: self.tick_frames_skipped,
+            events_processed: self.events_processed,
+            provenance: prov,
+            provenance_label: ios_provenance_label(prov),
+            nav_pattern: self.last_nav_pattern,
+            device_class: self.last_device_class,
+            checksum: cs,
+            input_text: self.input_text,
+            ime_marked_text: self.ime_marked_text,
+            edge_back_count: self.edge_back_count,
+            memory_warning_count: self.bridge.lifecycle.memory_warning_count,
+            terminated: self.bridge.lifecycle.terminated
+        )
+
+    me shutdown():
+        self.running = false
+        self.backend.shutdown()

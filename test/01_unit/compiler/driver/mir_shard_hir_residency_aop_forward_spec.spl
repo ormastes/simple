@@ -1,0 +1,57 @@
+"""
+## Purpose and audience
+Purpose: pin that the MIR-shard interface-only HIR projection keeps the bodies
+that HIR-level `@advice(forward, ...)` weaving needs.
+Audience: compiler driver engineers maintaining SIMPLE_MIR_SHARD_INTERFACE_HIR.
+"""
+# @req: REQ-COMPILER-SEMANTICS-001
+# @tag:in-development
+#
+# Bug: doc/08_tracking/bug/mir_shard_interface_hir_drops_forward_advice_2026-11-29.md
+#
+# `forward_join_points` (35.semantics/join_point_model.spl:236) decides that a
+# function is a forward join point FROM ITS BODY (join_point_forward_target(
+# func.body)). `hir_module_interface_only_v1`
+# (80.driver/driver_mir_shard_hir_residency_v1.spl) replaces every ordinary
+# body with a unit placeholder, so a forwarder in a non-entry module stops
+# being a join point. In a shard worker the HIR stage then runs
+# validate_aspect_contracts + aop_weave_forward_advice_cached_v1 over
+# interface copies (driver_hir_pipeline_support.spl:678-683): the advice
+# either reports "no such logical join point" or, for a claimed module, the
+# weave is discarded when the claim loop reloads the raw cached body
+# (driver_pipeline_lowering.spl:1810-1818).
+#
+# Red now: the projection reports 0 forward join points for a module that has 1.
+# Green when the keep rule retains forwarder bodies (or the weave moves after
+# the claim reload / into the HIR cache entry).
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.semantics.join_point_model.{forward_join_points}
+use compiler.driver.driver_mir_shard_hir_residency_v1.{hir_module_interface_only_v1}
+use compiler.common.config.{Logger}
+
+# `submit_view` is a pure forwarder (one delegating call); `submit_impl` is not.
+val FORWARDER_SRC = "fn submit_impl(n: i64) -> i64:\n    n + 1\n\nfn submit_view(n: i64) -> i64:\n    submit_impl(n)\n"
+
+fn ihir_lower(src: text, path: text) -> HirModule:
+    val module = parse_full_frontend(src, path, "ihir_probe", Logger(level: 0))
+    var lowering = HirLowering.with_filename(path)
+    lowering.lower_module(module)
+
+describe "MIR shard interface-only HIR and forward advice":
+
+    it "full HIR has exactly one forward join point (oracle)":
+        step("Verify: full HIR has exactly one forward join point (oracle)")
+        val hir = ihir_lower(FORWARDER_SRC, "ihir_fwd_full.spl")
+        expect(forward_join_points({"ihir_probe": hir}).len()).to_equal(1)
+
+    it "the interface-only projection keeps the forward join point":
+        step("Verify: the interface-only projection keeps the forward join point")
+        val hir = ihir_lower(FORWARDER_SRC, "ihir_fwd_iface.spl")
+        val (projected, _stripped) = hir_module_interface_only_v1(hir)
+        # Bug: 0 today -- the forwarder body became the unit placeholder.
+        expect(forward_join_points({"ihir_probe": projected}).len()).to_equal(1)

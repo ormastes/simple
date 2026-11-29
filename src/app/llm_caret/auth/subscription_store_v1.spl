@@ -1,0 +1,433 @@
+#![allow(primitive_api)] # Subscription store exposes status updates, timestamps, and dir creation flags
+# Caret Multi-Subscription SDN Store (Secret-Free)
+#
+# Persists `SubscriptionProfileV1` records via `subscription_registry_encode_sdn_v1`
+# / `subscription_registry_decode_sdn_v1` with `0600` file permissions and strict
+# secret-key rejection. Scope-indexed active subscriptions (`active_by_scope`)
+# and non-secret handoff statuses are persisted in a sibling `.scopes.sdn`
+# table so the primary store file remains 100% compatible with the frozen
+# `subscription_registry_v1` schema.
+
+use std.common.contracts.provider_cli.adapter_types_v1.{ProviderCliProviderV1}
+use std.common.contracts.provider_cli.subscription_profile_v1.{
+    SubscriptionProfileV1,
+    SubscriptionAuthModeV1,
+    LoginBrowserBackendV1,
+    LoginHandoffStateV1,
+    SubscriptionRegistrySnapshotV1,
+    subscription_provider_name_v1,
+    subscription_env_plan_v1,
+    subscription_registry_encode_sdn_v1,
+    subscription_registry_decode_sdn_v1
+}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_text, file_atomic_write, file_write}
+use std.nogc_sync_mut.package_sffi.{set_permissions}
+
+pub struct CaretSubscriptionDirsV1:
+    isolation_dir: text
+    browser_profile_dir: text
+
+fn _is_safe_ascii_text(value: text) -> bool:
+    for byte in value.bytes():
+        if byte < 32 or byte > 126:
+            return false
+    true
+
+fn _is_valid_scope_key(scope_key: text) -> bool:
+    if scope_key.byte_len() < 1 or scope_key.byte_len() > 128:
+        return false
+    if not _is_safe_ascii_text(scope_key):
+        return false
+    if scope_key.contains("::") or scope_key.contains("\"") or scope_key.contains("\\"):
+        return false
+    true
+
+fn _scope_map_key(scope_key: text, provider: ProviderCliProviderV1) -> text:
+    scope_key + "::" + subscription_provider_name_v1(provider)
+
+fn _provider_from_text(name: text) -> Result<ProviderCliProviderV1, text>:
+    match name:
+        case "codex": Ok(ProviderCliProviderV1.Codex)
+        case "claude": Ok(ProviderCliProviderV1.Claude)
+        case "gemini": Ok(ProviderCliProviderV1.Gemini)
+        case "kimi": Ok(ProviderCliProviderV1.Kimi)
+        case "agy": Ok(ProviderCliProviderV1.Agy)
+        case _: Err("subscription-unknown-provider:" + name)
+
+fn _handoff_state_name(state: LoginHandoffStateV1) -> text:
+    match state:
+        case LoginHandoffStateV1.Idle: "idle"
+        case LoginHandoffStateV1.LaunchingCli: "launching_cli"
+        case LoginHandoffStateV1.CapturingChallenge: "capturing_challenge"
+        case LoginHandoffStateV1.AwaitingUserBrowser: "awaiting_user_browser"
+        case LoginHandoffStateV1.AwaitingUserInput: "awaiting_user_input"
+        case LoginHandoffStateV1.VerifyingStatus: "verifying_status"
+        case LoginHandoffStateV1.Authenticated: "authenticated"
+        case LoginHandoffStateV1.Failed: "failed"
+        case LoginHandoffStateV1.Cancelled: "cancelled"
+
+fn _handoff_state_from_name(name: text) -> Result<LoginHandoffStateV1, text>:
+    match name:
+        case "idle": Ok(LoginHandoffStateV1.Idle)
+        case "launching_cli": Ok(LoginHandoffStateV1.LaunchingCli)
+        case "capturing_challenge": Ok(LoginHandoffStateV1.CapturingChallenge)
+        case "awaiting_user_browser": Ok(LoginHandoffStateV1.AwaitingUserBrowser)
+        case "awaiting_user_input": Ok(LoginHandoffStateV1.AwaitingUserInput)
+        case "verifying_status": Ok(LoginHandoffStateV1.VerifyingStatus)
+        case "authenticated": Ok(LoginHandoffStateV1.Authenticated)
+        case "failed": Ok(LoginHandoffStateV1.Failed)
+        case "cancelled": Ok(LoginHandoffStateV1.Cancelled)
+        case _: Err("subscription-unknown-handoff-state:" + name)
+
+fn _parent_dir_of(path: text) -> text:
+    val norm = path.replace("\\", "/")
+    var last_slash: i64 = -1
+    var i: i64 = 0
+    while i < norm.byte_len():
+        if norm.substring(i, i + 1) == "/":
+            last_slash = i
+        i = i + 1
+    if last_slash <= 0:
+        return ""
+    norm.slice(0, last_slash)
+
+fn _escape_sdn_cell(value: text) -> Result<text, text>:
+    if value.byte_len() > 256 or not _is_safe_ascii_text(value):
+        return Err("subscription-scope-sdn-value-out-of-bounds")
+    var out = value.replace("\\", "\\\\")
+    out = out.replace("\"", "\\\"")
+    Ok(out)
+
+fn _split_sdn_cells(line: text) -> Result<[text], text>:
+    if not _is_safe_ascii_text(line):
+        return Err("subscription-scope-sdn-non-ascii")
+    var cells: [text] = []
+    var i: i64 = 0
+    val n = line.byte_len()
+    while i < n:
+        while i < n and (line.substring(i, i + 1) == " " or line.substring(i, i + 1) == "\t"):
+            i = i + 1
+        if i >= n:
+            break
+        if line.substring(i, i + 1) != "\"":
+            return Err("subscription-scope-sdn-expected-quote")
+        i = i + 1
+        var out = ""
+        var closed = false
+        while i < n:
+            val ch = line.substring(i, i + 1)
+            if ch == "\\":
+                if i + 2 > n:
+                    return Err("subscription-scope-sdn-malformed-escape")
+                val code = line.substring(i + 1, i + 2)
+                if code == "\"" or code == "\\":
+                    out = out + code
+                else:
+                    return Err("subscription-scope-sdn-malformed-escape")
+                i = i + 2
+            elif ch == "\"":
+                closed = true
+                i = i + 1
+                break
+            else:
+                out = out + ch
+                i = i + 1
+        if not closed:
+            return Err("subscription-scope-sdn-unclosed-quote")
+        cells.push(out)
+        while i < n and (line.substring(i, i + 1) == " " or line.substring(i, i + 1) == "\t"):
+            i = i + 1
+        if i < n:
+            if line.substring(i, i + 1) != ",":
+                return Err("subscription-scope-sdn-expected-comma")
+            i = i + 1
+    Ok(cells)
+
+fn _is_forbidden_secret_field(raw_key: text) -> bool:
+    val k = raw_key.trim().lower()
+    (k.contains("token") or k.contains("secret") or k.contains("password") or
+        k.contains("passwd") or k.contains("private_key") or k.contains("api_key") or
+        k.contains("apikey") or k == "credential" or k == "credentials" or
+        k == "bearer" or k == "authorization" or k == "cookie")
+
+fn _encode_scopes_sdn(
+    active_by_scope: Dict<text, text>,
+    status_by_sub_id: Dict<text, LoginHandoffStateV1>
+) -> Result<text, text>:
+    var out = "subscription_scopes_v1 |kind, key, sub_id, value|\n"
+    for k in active_by_scope.keys():
+        val sub_id = active_by_scope[k]
+        val esc_k = _escape_sdn_cell(k)?
+        val esc_s = _escape_sdn_cell(sub_id)?
+        out = out + "    \"scope\", \"" + esc_k + "\", \"" + esc_s + "\", \"active\"\n"
+    for sub_id in status_by_sub_id.keys():
+        val st_name = _handoff_state_name(status_by_sub_id[sub_id])
+        val esc_s = _escape_sdn_cell(sub_id)?
+        val esc_st = _escape_sdn_cell(st_name)?
+        out = out + "    \"status\", \"" + esc_s + "\", \"" + esc_s + "\", \"" + esc_st + "\"\n"
+    Ok(out)
+
+fn _decode_scopes_sdn(
+    source: text,
+    active_by_scope: Dict<text, text>,
+    status_by_sub_id: Dict<text, LoginHandoffStateV1>
+) -> Result<(Dict<text, text>, Dict<text, LoginHandoffStateV1>), text>:
+    if source.byte_len() > 131072:
+        return Err("subscription-scope-sdn-size-bound")
+    val lines = source.split("\n")
+    if lines.len() == 0 or lines[0] != "subscription_scopes_v1 |kind, key, sub_id, value|":
+        return Err("subscription-scope-sdn-header-invalid")
+    var next_scopes = active_by_scope
+    var next_statuses = status_by_sub_id
+    var i: i64 = 1
+    while i < lines.len():
+        val line = lines[i]
+        if line.trim() == "":
+            i = i + 1
+            continue
+        if not line.starts_with("    "):
+            return Err("subscription-scope-sdn-indent-invalid")
+        val cells = _split_sdn_cells(line.trim())?
+        if cells.len() != 4:
+            return Err("subscription-scope-sdn-row-invalid")
+        val kind = cells[0]
+        val key = cells[1]
+        val sub_id = cells[2]
+        val value = cells[3]
+        if _is_forbidden_secret_field(kind) or _is_forbidden_secret_field(key) or _is_forbidden_secret_field(value):
+            return Err("subscription-registry-secret-key-forbidden")
+        if kind == "scope":
+            next_scopes[key] = sub_id
+        elif kind == "status":
+            next_statuses[sub_id] = _handoff_state_from_name(value)?
+        else:
+            return Err("subscription-scope-sdn-unknown-kind:" + kind)
+        i = i + 1
+    Ok((next_scopes, next_statuses))
+
+pub class CaretSubscriptionStoreV1:
+    store_path: text
+    profiles: [SubscriptionProfileV1]
+    active_by_scope: Dict<text, text>
+    status_by_sub_id: Dict<text, LoginHandoffStateV1>
+
+    static fn new(store_path: text) -> CaretSubscriptionStoreV1:
+        CaretSubscriptionStoreV1(
+            store_path: store_path,
+            profiles: [],
+            active_by_scope: {},
+            status_by_sub_id: {}
+        )
+
+    static fn load_or_new(store_path: text) -> Result<CaretSubscriptionStoreV1, text>:
+        if store_path.trim() == "":
+            return Err("subscription-store-empty-path")
+        if not file_exists(store_path):
+            return Ok(CaretSubscriptionStoreV1.new(store_path))
+        val raw = file_read_text(store_path)
+        if raw.trim() == "":
+            return Ok(CaretSubscriptionStoreV1.new(store_path))
+        val snap = subscription_registry_decode_sdn_v1(raw)?
+        var scopes: Dict<text, text> = {}
+        var statuses: Dict<text, LoginHandoffStateV1> = {}
+        for p in snap.profiles:
+            if p.last_verified_at_ms > 0:
+                statuses[p.sub_id] = LoginHandoffStateV1.Authenticated
+            else:
+                statuses[p.sub_id] = LoginHandoffStateV1.Idle
+            if snap.active_sub_id != "" and p.sub_id == snap.active_sub_id:
+                scopes[_scope_map_key("default", p.provider)] = p.sub_id
+
+        val scopes_path = store_path + ".scopes.sdn"
+        if file_exists(scopes_path):
+            val raw_scopes = file_read_text(scopes_path)
+            if raw_scopes.trim() != "":
+                val parsed = _decode_scopes_sdn(raw_scopes, scopes, statuses)?
+                scopes = parsed.0
+                statuses = parsed.1
+
+        Ok(CaretSubscriptionStoreV1(
+            store_path: store_path,
+            profiles: snap.profiles,
+            active_by_scope: scopes,
+            status_by_sub_id: statuses
+        ))
+
+    fn _find_index(self, sub_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.profiles.len():
+            if self.profiles[i].sub_id == sub_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _pick_snapshot_active_sub_id(self) -> text:
+        for p in self.profiles:
+            val def_k = _scope_map_key("default", p.provider)
+            if self.active_by_scope.contains_key(def_k):
+                val cand = self.active_by_scope[def_k]
+                if self._find_index(cand) >= 0:
+                    return cand
+        for k in self.active_by_scope.keys():
+            val cand = self.active_by_scope[k]
+            if self._find_index(cand) >= 0:
+                return cand
+        for p in self.profiles:
+            if p.is_default:
+                return p.sub_id
+        ""
+
+    fn save(self) -> Result<bool, text>:
+        if self.store_path.trim() == "":
+            return Err("subscription-store-empty-path")
+        val parent = _parent_dir_of(self.store_path)
+        if parent != "":
+            if not dir_create_all(parent):
+                return Err("subscription-store-dir-create-failed:" + parent)
+        val snap = SubscriptionRegistrySnapshotV1(
+            schema_version: 1,
+            active_sub_id: self._pick_snapshot_active_sub_id(),
+            profiles: self.profiles
+        )
+        val encoded = subscription_registry_encode_sdn_v1(snap)?
+        val wrote_main = if file_atomic_write(self.store_path, encoded):
+            true
+        else:
+            file_write(self.store_path, encoded)
+        if not wrote_main:
+            return Err("subscription-store-write-failed:" + self.store_path)
+        val _perm_main = set_permissions(self.store_path, 0o600)
+
+        val scopes_path = self.store_path + ".scopes.sdn"
+        val encoded_scopes = _encode_scopes_sdn(self.active_by_scope, self.status_by_sub_id)?
+        val wrote_scopes = if file_atomic_write(scopes_path, encoded_scopes):
+            true
+        else:
+            file_write(scopes_path, encoded_scopes)
+        if not wrote_scopes:
+            return Err("subscription-store-scopes-write-failed:" + scopes_path)
+        val _perm_scopes = set_permissions(scopes_path, 0o600)
+        Ok(true)
+
+    me add_profile(profile: SubscriptionProfileV1) -> Result<bool, text>:
+        if self.profiles.len() >= 256:
+            return Err("subscription-registry-too-many-profiles")
+        val _plan = subscription_env_plan_v1(profile, false, "")?
+        if self._find_index(profile.sub_id) >= 0:
+            return Err("subscription-duplicate-sub-id:" + profile.sub_id)
+        self.profiles.push(profile)
+        self.status_by_sub_id[profile.sub_id] = if profile.last_verified_at_ms > 0:
+            LoginHandoffStateV1.Authenticated
+        else:
+            LoginHandoffStateV1.Idle
+        if profile.is_default:
+            self.active_by_scope[_scope_map_key("default", profile.provider)] = profile.sub_id
+        Ok(true)
+
+    fn find_profile(self, sub_id: text) -> SubscriptionProfileV1?:
+        val idx = self._find_index(sub_id)
+        if idx < 0:
+            return None
+        Some(self.profiles[idx])
+
+    fn list_profiles(self, provider_filter: ProviderCliProviderV1?) -> [SubscriptionProfileV1]:
+        var out: [SubscriptionProfileV1] = []
+        for p in self.profiles:
+            match provider_filter:
+                case None:
+                    out.push(p)
+                case Some(pf):
+                    if p.provider == pf:
+                        out.push(p)
+        out
+
+    me remove_profile(sub_id: text) -> Result<bool, text>:
+        val idx = self._find_index(sub_id)
+        if idx < 0:
+            return Err("subscription-not-found:" + sub_id)
+        var kept: [SubscriptionProfileV1] = []
+        var i: i64 = 0
+        while i < self.profiles.len():
+            if i != idx:
+                kept.push(self.profiles[i])
+            i = i + 1
+        self.profiles = kept
+
+        var next_scopes: Dict<text, text> = {}
+        for k in self.active_by_scope.keys():
+            val v = self.active_by_scope[k]
+            if v != sub_id:
+                next_scopes[k] = v
+        self.active_by_scope = next_scopes
+
+        var next_statuses: Dict<text, LoginHandoffStateV1> = {}
+        for sid in self.status_by_sub_id.keys():
+            if sid != sub_id:
+                next_statuses[sid] = self.status_by_sub_id[sid]
+        self.status_by_sub_id = next_statuses
+        Ok(true)
+
+    me set_active_subscription(scope_key: text, provider: ProviderCliProviderV1, sub_id: text) -> Result<bool, text>:
+        if not _is_valid_scope_key(scope_key):
+            return Err("subscription-invalid-scope-key")
+        val idx = self._find_index(sub_id)
+        if idx < 0:
+            return Err("subscription-not-found:" + sub_id)
+        if self.profiles[idx].provider != provider:
+            return Err("subscription-provider-mismatch")
+        self.active_by_scope[_scope_map_key(scope_key, provider)] = sub_id
+        Ok(true)
+
+    fn active_subscription(self, scope_key: text, provider: ProviderCliProviderV1) -> SubscriptionProfileV1?:
+        val key = _scope_map_key(scope_key, provider)
+        if not self.active_by_scope.contains_key(key):
+            return None
+        val sub_id = self.active_by_scope[key]
+        self.find_profile(sub_id)
+
+    me update_profile_status(sub_id: text, new_status: LoginHandoffStateV1, now_ms: i64) -> Result<bool, text>:
+        if now_ms < 0:
+            return Err("subscription-invalid-timestamp")
+        val idx = self._find_index(sub_id)
+        if idx < 0:
+            return Err("subscription-not-found:" + sub_id)
+        self.status_by_sub_id[sub_id] = new_status
+        if new_status == LoginHandoffStateV1.Authenticated:
+            var p = self.profiles[idx]
+            p.last_verified_at_ms = now_ms
+            self.profiles[idx] = p
+        Ok(true)
+
+    fn profile_status(self, sub_id: text) -> LoginHandoffStateV1:
+        if self.status_by_sub_id.contains_key(sub_id):
+            return self.status_by_sub_id[sub_id]
+        match self.find_profile(sub_id):
+            case Some(p):
+                if p.last_verified_at_ms > 0:
+                    return LoginHandoffStateV1.Authenticated
+                LoginHandoffStateV1.Idle
+            case None:
+                LoginHandoffStateV1.Idle
+
+    fn ensure_profile_dirs(self, sub_id: text) -> Result<CaretSubscriptionDirsV1, text>:
+        val p = match self.find_profile(sub_id):
+            case Some(found): found
+            case None: return Err("subscription-not-found:" + sub_id)
+        if p.config_dir == "" or p.config_dir.contains(".."):
+            return Err("subscription-invalid-config-dir")
+        if not dir_create_all(p.config_dir):
+            return Err("subscription-dir-create-failed:" + p.config_dir)
+        val _perm_iso = set_permissions(p.config_dir, 0o700)
+        if p.browser_profile_dir != "":
+            if p.browser_profile_dir.contains(".."):
+                return Err("subscription-invalid-browser-profile-dir")
+            if not dir_create_all(p.browser_profile_dir):
+                return Err("subscription-dir-create-failed:" + p.browser_profile_dir)
+            val _perm_browser = set_permissions(p.browser_profile_dir, 0o700)
+        Ok(CaretSubscriptionDirsV1(
+            isolation_dir: p.config_dir,
+            browser_profile_dir: p.browser_profile_dir
+        ))
+
+export CaretSubscriptionDirsV1, CaretSubscriptionStoreV1

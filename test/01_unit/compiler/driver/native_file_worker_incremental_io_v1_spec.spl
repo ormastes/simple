@@ -16,7 +16,10 @@ use compiler.driver.driver_build.native_file_worker_incremental_v1.{FileWorkerIn
     file_worker_inc_manifest_encode_v2}
 use compiler.driver.driver_build.native_file_worker_incremental_io_v1.{
     file_worker_inc_prepare_v1, file_worker_inc_iface_digest_v1,
-    file_worker_inc_source_digest_v1}
+    file_worker_inc_source_digest_v1, file_worker_inc_finish_v1, file_worker_inc_commit_v1}
+use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_record_source_v1,
+    native_file_worker_deps_publish_v1}
+use compiler.driver.driver_build.native_file_worker_reuse_v1.{file_worker_reuse_load_v1, file_worker_reuse_lookup_index_v1}
 use std.common.crypto.sha256.{sha256_text}
 
 fn io_cache_fixture_root() -> text:
@@ -75,3 +78,44 @@ describe "native file-worker incremental prepare" :
             [current_path], current_digests, "same-selected-root", "same-inventory-root", "")
         expect(reuse_path).to_equal("")
         expect(reused).to_equal(0)
+
+    it "reuses a MIR queue object by its admitted source path":
+        val root = io_cache_fixture_root()
+        val queue = root + "/mir"
+        val source = root + "/snapshot/compiled.spl"
+        val object_path = root + "/compiled.o"
+        val output = root + "/linked"
+        val module_name = "pkg.compiled"
+        expect(dir_create_all(queue)).to_equal(true)
+        expect(dir_create_all(root + "/snapshot")).to_equal(true)
+        expect(file_write(source, "pub fn stable() -> i64: 1\n")).to_equal(true)
+        expect(file_write(object_path, "object-bytes")).to_equal(true)
+        expect(file_write(output, "linked-bytes")).to_equal(true)
+        expect(file_write(queue + "/inventory", "inventory\n{module_name}\n")).to_equal(true)
+        expect(file_write(queue + "/" + sha256_text(module_name) + ".object",
+            "{object_path}\n1\n0\n\n")).to_equal(true)
+        expect(native_file_worker_record_source_v1(queue, module_name, source).unwrap()).to_equal(source)
+        expect(native_file_worker_deps_publish_v1(queue, source, [])).to_equal(true)
+        var selected: Dict<text, text> = {}
+        selected[source] = file_worker_inc_source_digest_v1(source)
+        val finished = file_worker_inc_finish_v1(root + "/cache", "producer", queue, queue,
+            output, 0, "", selected, "selected-root", "inventory-root")
+        expect(finished.rebuilt).to_equal(1)
+        expect(file_worker_inc_commit_v1(root + "/cache", "producer", output, true)).to_equal(true)
+        val (reuse_path, reused) = file_worker_inc_prepare_v1(root + "/cache", "producer",
+            [source], selected, "selected-root", "inventory-root", "")
+        expect(reused).to_equal(1)
+        val reuse_rows = file_worker_reuse_load_v1(reuse_path)
+        expect(file_write(reuse_path, "")).to_equal(true)
+        expect(file_worker_reuse_lookup_index_v1(reuse_rows, source) != nil).to_equal(true)
+
+        val committed = file_read(root + "/cache/manifest")
+        expect(file_write(source, "pub fn stable() -> i64: 2\n")).to_equal(true)
+        expect(file_write(object_path, "changed-object")).to_equal(true)
+        val changed = file_worker_inc_finish_v1(root + "/cache", "producer", queue, queue,
+            output, 0, "", selected, "selected-root", "inventory-root")
+        expect(changed.relink).to_equal(true)
+        expect(changed.rebuilt).to_equal(0)
+        expect(file_worker_inc_commit_v1(root + "/cache", "producer", output, true)).to_equal(false)
+        expect(file_read(root + "/cache/manifest")).to_equal(committed)
+        expect(file_read(root + "/cache/obj/" + sha256_text(module_name) + ".o")).to_equal("object-bytes")

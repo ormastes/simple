@@ -1,0 +1,246 @@
+# @cover src/lib/common/ui/ios/lifecycle.spl 90%
+# @tag: unit, ui, ios, lifecycle
+# Pure unit tests for iOS UIApplication/UIScene lifecycle state machine.
+
+use std.spec.{describe, it, expect, step}
+use common.ui.ios.types.{
+    IosLifecycleState,
+    IosMetalPresentationMode,
+    IosScenePhase,
+    ios_display_metrics_default
+}
+use common.ui.ios.lifecycle.{
+    IOS_MEMORY_WARNING_RELEASE_THRESHOLD,
+    IosAppLifecycleModel,
+    IosLifecycleEvent,
+    IosSceneRestorationSnapshot,
+    ios_lifecycle_new,
+    ios_scene_restoration_snapshot_empty,
+    ios_scene_restoration_snapshot_new
+}
+
+describe "IosAppLifecycleModel initial state and UIApplication/UIScene transitions":
+    it "starts Uninitialized without a surface and cannot render":
+        step("Create fresh IosAppLifecycleModel via ios_lifecycle_new")
+        val model = ios_lifecycle_new()
+        expect(model.state).to_equal(IosLifecycleState.Uninitialized)
+        expect(model.scene_phase).to_equal(IosScenePhase.Inactive)
+        expect(model.is_suspended()).to_equal(false)
+        expect(model.terminated).to_equal(false)
+        expect(model.surface.valid).to_equal(false)
+        expect(model.surface.native_layer_handle).to_equal(0)
+        expect(model.surface_generation).to_equal(0)
+        expect(model.pending_drawable_recreate).to_equal(false)
+        expect(model.can_render()).to_equal(false)
+        expect(model.should_release_caches()).to_equal(false)
+        expect(model.latest_scene_snapshot().valid).to_equal(false)
+
+    it "walks through WillFinishLaunching -> DidFinishLaunching -> Active -> Inactive -> Background -> Suspended -> Terminated":
+        step("Apply UIApplication and UIScene lifecycle transition sequence")
+        var model = ios_lifecycle_new()
+        model.apply_event(IosLifecycleEvent.WillFinishLaunching)
+        expect(model.state).to_equal(IosLifecycleState.WillFinishLaunching)
+        expect(model.scene_phase).to_equal(IosScenePhase.Inactive)
+        expect(model.terminated).to_equal(false)
+
+        model.apply_event(IosLifecycleEvent.DidFinishLaunching)
+        expect(model.state).to_equal(IosLifecycleState.DidFinishLaunching)
+
+        model.apply_event(IosLifecycleEvent.DidBecomeActive)
+        expect(model.state).to_equal(IosLifecycleState.Active)
+        expect(model.scene_phase).to_equal(IosScenePhase.Active)
+        expect(model.is_suspended()).to_equal(false)
+        # Still false without a valid Metal surface
+        expect(model.can_render()).to_equal(false)
+
+        model.apply_event(IosLifecycleEvent.WillResignActive)
+        expect(model.state).to_equal(IosLifecycleState.Inactive)
+        expect(model.scene_phase).to_equal(IosScenePhase.Inactive)
+
+        model.apply_event(IosLifecycleEvent.DidEnterBackground)
+        expect(model.state).to_equal(IosLifecycleState.Background)
+        expect(model.scene_phase).to_equal(IosScenePhase.Background)
+        expect(model.is_suspended()).to_equal(false)
+
+        model.apply_event(IosLifecycleEvent.DidSuspend)
+        expect(model.state).to_equal(IosLifecycleState.Background)
+        expect(model.scene_phase).to_equal(IosScenePhase.Background)
+        expect(model.is_suspended()).to_equal(true)
+        expect(model.can_render()).to_equal(false)
+
+        model.apply_event(IosLifecycleEvent.WillEnterForeground)
+        expect(model.state).to_equal(IosLifecycleState.Inactive)
+        expect(model.scene_phase).to_equal(IosScenePhase.Inactive)
+        expect(model.is_suspended()).to_equal(false)
+
+        model.apply_event(IosLifecycleEvent.WillTerminate)
+        expect(model.state).to_equal(IosLifecycleState.Terminated)
+        expect(model.terminated).to_equal(true)
+        expect(model.can_render()).to_equal(false)
+
+        # Transitions after termination remain gated off until relaunch
+        model.apply_event(IosLifecycleEvent.DidBecomeActive)
+        expect(model.state).to_equal(IosLifecycleState.Terminated)
+        expect(model.can_render()).to_equal(false)
+
+    it "syncs ScenePhaseChanged across Active, Inactive, and Background":
+        step("Verify UIScenePhase transitions update state and suspension flag")
+        var model = ios_lifecycle_new()
+        model.apply_event(IosLifecycleEvent.SurfaceAttached(
+            native_layer_handle: 4096,
+            width_px: 1170,
+            height_px: 2532,
+            scale_factor: 3,
+            presentation_mode: IosMetalPresentationMode.MtkView
+        ))
+        model.apply_event(IosLifecycleEvent.ScenePhaseChanged(phase: IosScenePhase.Active))
+        expect(model.state).to_equal(IosLifecycleState.Active)
+        expect(model.can_render()).to_equal(true)
+
+        model.apply_event(IosLifecycleEvent.ScenePhaseChanged(phase: IosScenePhase.Inactive))
+        expect(model.state).to_equal(IosLifecycleState.Inactive)
+        expect(model.can_render()).to_equal(false)
+
+        model.apply_event(IosLifecycleEvent.DidSuspend)
+        expect(model.is_suspended()).to_equal(true)
+
+        model.apply_event(IosLifecycleEvent.ScenePhaseChanged(phase: IosScenePhase.Active))
+        expect(model.is_suspended()).to_equal(false)
+        expect(model.can_render()).to_equal(true)
+
+describe "IosAppLifecycleModel Metal surface gating and recreate flags":
+    it "allows rendering ONLY when Active, non-suspended, and surface is valid":
+        step("Attach MTKView surface, toggle Active/Inactive/Background/Suspended/Detached")
+        var model = ios_lifecycle_new()
+        model.apply_event(IosLifecycleEvent.DidFinishLaunching)
+        model.apply_event(IosLifecycleEvent.SurfaceAttached(
+            native_layer_handle: 16384,
+            width_px: 1170,
+            height_px: 2532,
+            scale_factor: 3,
+            presentation_mode: IosMetalPresentationMode.CaMetalLayer
+        ))
+        expect(model.surface.valid).to_equal(true)
+        expect(model.surface_generation).to_equal(1)
+        expect(model.pending_drawable_recreate).to_equal(true)
+        expect(model.can_render()).to_equal(false)
+
+        model.apply_event(IosLifecycleEvent.DidBecomeActive)
+        expect(model.can_render()).to_equal(true)
+
+        model.apply_event(IosLifecycleEvent.DidSuspend)
+        expect(model.can_render()).to_equal(false)
+
+        model.apply_event(IosLifecycleEvent.DidBecomeActive)
+        expect(model.can_render()).to_equal(true)
+
+        model.apply_event(IosLifecycleEvent.SurfaceDetached)
+        expect(model.surface.valid).to_equal(false)
+        expect(model.surface.native_layer_handle).to_equal(0)
+        expect(model.can_render()).to_equal(false)
+
+    it "rejects rendering when handle or dimensions are zero":
+        step("Verify zero handle and zero dimensions keep can_render false")
+        var model = ios_lifecycle_new()
+        model.apply_event(IosLifecycleEvent.DidBecomeActive)
+        model.apply_event(IosLifecycleEvent.SurfaceAttached(
+            native_layer_handle: 0,
+            width_px: 1170,
+            height_px: 2532,
+            scale_factor: 3,
+            presentation_mode: IosMetalPresentationMode.MtkView
+        ))
+        expect(model.can_render()).to_equal(false)
+
+        model.apply_event(IosLifecycleEvent.SurfaceAttached(
+            native_layer_handle: 8192,
+            width_px: 0,
+            height_px: 2532,
+            scale_factor: 3,
+            presentation_mode: IosMetalPresentationMode.MtkView
+        ))
+        expect(model.can_render()).to_equal(false)
+
+    it "bumps surface_generation and consumes pending_drawable_recreate on SurfaceResized":
+        step("Attach surface, consume recreate flag, then resize drawable")
+        var model = ios_lifecycle_new()
+        model.apply_event(IosLifecycleEvent.SurfaceAttached(
+            native_layer_handle: 8192,
+            width_px: 1170,
+            height_px: 2532,
+            scale_factor: 3,
+            presentation_mode: IosMetalPresentationMode.MtkView
+        ))
+        expect(model.consume_recreate_flag()).to_equal(true)
+        expect(model.consume_recreate_flag()).to_equal(false)
+
+        model.apply_event(IosLifecycleEvent.SurfaceResized(width_px: 2532, height_px: 1170, scale_factor: 3))
+        expect(model.surface_generation).to_equal(2)
+        expect(model.surface.width_px).to_equal(2532)
+        expect(model.surface.height_px).to_equal(1170)
+        expect(model.surface.native_layer_handle).to_equal(8192)
+        expect(model.consume_recreate_flag()).to_equal(true)
+        expect(model.consume_recreate_flag()).to_equal(false)
+
+describe "IosAppLifecycleModel memory warning cache eviction and scene restoration":
+    it "tracks memory warnings and should_release_caches()":
+        step("Verify memory warning flag, count, and ClearMemoryWarning")
+        var model = ios_lifecycle_new()
+        expect(IOS_MEMORY_WARNING_RELEASE_THRESHOLD).to_equal(1)
+        expect(model.should_release_caches()).to_equal(false)
+
+        model.apply_event(IosLifecycleEvent.DidReceiveMemoryWarning(level: 1))
+        expect(model.memory_warning_active).to_equal(true)
+        expect(model.memory_warning_level).to_equal(1)
+        expect(model.memory_warning_count).to_equal(1)
+        expect(model.should_release_caches()).to_equal(true)
+
+        model.apply_event(IosLifecycleEvent.ClearMemoryWarning)
+        expect(model.memory_warning_active).to_equal(false)
+        expect(model.memory_warning_level).to_equal(0)
+        expect(model.should_release_caches()).to_equal(false)
+
+    it "captures and restores scene state restoration snapshots and updates display metrics":
+        step("Capture scene snapshot in Background, reset, restore, and verify metrics update")
+        var model = ios_lifecycle_new()
+        model.apply_event(IosLifecycleEvent.DidBecomeActive)
+        model.apply_event(IosLifecycleEvent.DidEnterBackground)
+        val snap = model.capture_scene_snapshot("scene-main", "tab.settings", "scroll=140")
+        expect(snap.valid).to_equal(true)
+        expect(snap.scene_id).to_equal("scene-main")
+        expect(snap.restoration_key).to_equal("tab.settings")
+        expect(snap.revision).to_equal(1)
+        expect(snap.lifecycle_state).to_equal(IosLifecycleState.Background)
+        expect(snap.scene_phase).to_equal(IosScenePhase.Background)
+        expect(snap.payload).to_equal("scroll=140")
+
+        var restored = ios_lifecycle_new()
+        expect(restored.restore_scene_snapshot(ios_scene_restoration_snapshot_empty())).to_equal(false)
+        expect(restored.restore_scene_snapshot(snap)).to_equal(true)
+        expect(restored.state).to_equal(IosLifecycleState.Background)
+        expect(restored.scene_phase).to_equal(IosScenePhase.Background)
+        expect(restored.latest_scene_snapshot().payload).to_equal("scroll=140")
+        expect(restored.restoration_revision).to_equal(1)
+
+        var new_metrics = ios_display_metrics_default()
+        new_metrics.width_pt = 430
+        new_metrics.height_pt = 932
+        new_metrics.scale_factor = 3
+        new_metrics.refresh_hz = 120
+        restored.apply_event(IosLifecycleEvent.DisplayMetricsChanged(metrics: new_metrics))
+        expect(restored.display_metrics.width_pt).to_equal(430)
+        expect(restored.display_metrics.height_pt).to_equal(932)
+        expect(restored.display_metrics.refresh_hz).to_equal(120)
+
+        val direct_snap = ios_scene_restoration_snapshot_new(
+            "scene-2",
+            "detail",
+            5,
+            IosLifecycleState.Inactive,
+            IosScenePhase.Inactive,
+            false,
+            "item=42"
+        )
+        restored.apply_event(IosLifecycleEvent.RestoreSceneRestoration(snapshot: direct_snap))
+        expect(restored.state).to_equal(IosLifecycleState.Inactive)
+        expect(restored.latest_scene_snapshot().restoration_key).to_equal("detail")

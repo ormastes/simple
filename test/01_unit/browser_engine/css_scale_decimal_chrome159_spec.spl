@@ -1,0 +1,189 @@
+"""
+## Purpose and audience
+Purpose: the individual `scale` property takes a decimal or `%` factor in
+Chrome 159 (`scale:1.5` == `scale:150%`, `scale:0.5` shrinks). The engine
+read only the integer part, so `1.5` and `0.5` painted unscaled.
+Audience: style values (`simple_web_html_layout_renderer_foundation_values.spl`,
+`parse_scale_pct`).
+
+Chrome oracle: chrome-headless-shell 1255 (Chrome 159) aarch64, 400x250,
+`getBoundingClientRect` of each 40x20 abspos box, measured 2026-11-29.
+Device px = CSS px x K.
+
+| case | Chrome CSS rect (l, t, r, b) |
+|------|------------------------------|
+| R `scale:1.5` at (20, 20) | 10, 15, 70, 45 |
+| B `scale:150%` at (140, 20) | 130, 15, 190, 45 |
+| R `scale:0.5` at (260, 20) | 270, 25, 290, 35 |
+| B `scale:2` at (20, 100) | 0, 90, 80, 130 |
+"""
+
+"""
+Traceability: REQ-WEB-001 — the CSS Transforms 2 `scale` property accepts number and percentage factors.
+"""
+# @tag: unit, browser_engine, device_scale, transform, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_foundation_values.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 400
+val CSS_H: i32 = 250
+
+val PAGE: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}.a{{position:absolute;width:40px;height:20px}}</style></head><body><div class=\"a\" style=\"left:20px;top:20px;scale:1.5;background:#aa0000\"></div><div class=\"a\" style=\"left:140px;top:20px;scale:150%;background:#0000aa\"></div><div class=\"a\" style=\"left:260px;top:20px;scale:0.5;background:#aa0000\"></div><div class=\"a\" style=\"left:20px;top:100px;scale:2;background:#0000aa\"></div></body></html>"
+
+var g_p4: [u32] = []
+var g_p1: [u32] = []
+
+fn _px(k: i32) -> [u32]:
+    if k == 4:
+        if g_p4.len() == 0:
+            g_p4 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 4, "cpu_simd")
+        return g_p4
+    if g_p1.len() == 0:
+        g_p1 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 1, "cpu_simd")
+    g_p1
+
+fn _name(c: u32) -> text:
+    val v = c & 0xFFFFFFu32
+    if v == 0xAA0000u32: return "R"
+    if v == 0x0000AAu32: return "B"
+    "W"
+
+# "WxH" device ink size of colour want in a CSS rect.
+fn _bbox(k: i32, x0: i32, y0: i32, x1: i32, y1: i32, want: text) -> text:
+    val px = _px(k)
+    val w = CSS_W * k
+    var a = 1000000
+    var b = -1
+    var e = 1000000
+    var f = -1
+    var y = y0 * k
+    while y < y1 * k:
+        var x = x0 * k
+        while x < x1 * k:
+            if _name(px[y * w + x]) == want:
+                if x < a:
+                    a = x
+                if x > b:
+                    b = x
+                if y < e:
+                    e = y
+                if y > f:
+                    f = y
+            x = x + 1
+        y = y + 1
+    # Ink size only: the engine scales from the box's top-left, Chrome from
+    # its centre (transform-origin 50% 50%) — filed separately as
+    # web_render_scale_origin_top_left_not_centre_2026-11-29.
+    if b < 0:
+        return "none"
+    "{b - a + 1}x{f - e + 1}"
+
+fn _cases(k: i32) -> text:
+    val dec = _bbox(k, 0, 0, 120, 80, "R")
+    val pct = _bbox(k, 120, 0, 240, 80, "B")
+    val half = _bbox(k, 240, 0, 400, 80, "R")
+    val two = _bbox(k, 0, 80, 200, 250, "B")
+    "{dec} | {pct} | {half} | {two}"
+
+# Full device ink box "x0..x1 y0..y1" of colour want in a CSS rect.
+fn _box(k: i32, x0: i32, y0: i32, x1: i32, y1: i32, want: text) -> text:
+    val px = _px(k)
+    val w = CSS_W * k
+    var a = 1000000
+    var b = -1
+    var e = 1000000
+    var f = -1
+    var y = y0 * k
+    while y < y1 * k:
+        var x = x0 * k
+        while x < x1 * k:
+            if _name(px[y * w + x]) == want:
+                if x < a:
+                    a = x
+                if x > b:
+                    b = x
+                if y < e:
+                    e = y
+                if y > f:
+                    f = y
+            x = x + 1
+        y = y + 1
+    if b < 0:
+        return "none"
+    "{a}..{b} {e}..{f}"
+
+fn _boxes(k: i32) -> text:
+    val dec = _box(k, 0, 0, 120, 80, "R")
+    val pct = _box(k, 120, 0, 240, 80, "B")
+    val half = _box(k, 240, 0, 400, 80, "R")
+    val two = _box(k, 0, 80, 200, 250, "B")
+    "{dec} | {pct} | {half} | {two}"
+
+describe "The scale property takes decimal and % factors (Chrome 159)":
+    """
+    `scale:1.5`, `scale:150%`, `scale:0.5` and `scale:2` on a 40x20 box.
+    """
+    it "AC-1: decimal, percent, shrink and integer scale, k=1":
+        expect(_cases(1)).to_equal("60x30 | 60x30 | 20x10 | 80x40")
+    it "AC-2: decimal, percent, shrink and integer scale, k=4":
+        expect(_cases(4)).to_equal("240x120 | 240x120 | 80x40 | 320x160")
+    it "AC-3: scale grows about the box centre, k=1":
+        expect(_boxes(1)).to_equal("10..69 15..44 | 130..189 15..44 | 270..289 25..34 | 0..79 90..129")
+    it "AC-4: scale grows about the box centre, k=4":
+        expect(_boxes(4)).to_equal("40..279 60..179 | 520..759 60..179 | 1080..1159 100..139 | 0..319 360..519")
+
+val PAGE_ORIGIN: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}.b{{position:absolute;width:60px;height:20px}}</style></head><body><div class=\"b\" style=\"left:20px;top:20px;transform-origin:0 0;scale:2 0.5;background:#aa0000\"></div><div class=\"b\" style=\"left:180px;top:80px;transform-origin:center;scale:2 0.5;rotate:90deg;background:#0000aa\"></div><div class=\"b\" style=\"left:280px;top:20px;transform-origin:0 0;scale:2 0.5;rotate:90deg;background:#aa0000\"></div><div class=\"b\" style=\"left:40px;top:120px;transform-origin:10px 10px;scale:2;rotate:90deg;background:#0000aa\"></div></body></html>"
+
+var g_o4: [u32] = []
+var g_o1: [u32] = []
+
+fn _po(k: i32) -> [u32]:
+    if k == 4:
+        if g_o4.len() == 0:
+            g_o4 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_ORIGIN, CSS_W, CSS_H, 4, "cpu_simd")
+        return g_o4
+    if g_o1.len() == 0:
+        g_o1 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_ORIGIN, CSS_W, CSS_H, 1, "cpu_simd")
+    g_o1
+
+fn _obox(k: i32, x0: i32, y0: i32, x1: i32, y1: i32, want: text) -> text:
+    val px = _po(k)
+    val w = CSS_W * k
+    var a = 1000000
+    var b = -1
+    var e = 1000000
+    var f = -1
+    var y = y0 * k
+    while y < y1 * k:
+        var x = x0 * k
+        while x < x1 * k:
+            if _name(px[y * w + x]) == want:
+                if x < a:
+                    a = x
+                if x > b:
+                    b = x
+                if y < e:
+                    e = y
+                if y > f:
+                    f = y
+            x = x + 1
+        y = y + 1
+    if b < 0:
+        return "none"
+    "{a}..{b} {e}..{f}"
+
+fn _origin_cases(k: i32) -> text:
+    val a = _obox(k, 0, 0, 160, 80, "R")
+    val b = _obox(k, 160, 0, 260, 160, "B")
+    val c = _obox(k, 260, 0, 400, 160, "R")
+    val d = _obox(k, 0, 100, 160, 250, "B")
+    "{a} | {b} | {c} | {d}"
+
+describe "Two-axis scale, transform-origin, and scale+quarter-turn rotate (Chrome 159)":
+    it "AC-5: two-axis scale and scale+rotate origin shifts match Chrome 159, k=1":
+        expect(_origin_cases(1)).to_equal("20..139 20..29 | 205..214 30..149 | 270..279 20..139 | 30..69 110..229")
+    it "AC-6: two-axis scale and scale+rotate origin shifts match Chrome 159, k=4":
+        expect(_origin_cases(4)).to_equal("80..559 80..119 | 820..859 120..599 | 1080..1119 80..559 | 120..279 440..919")

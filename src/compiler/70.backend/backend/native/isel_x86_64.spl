@@ -27,7 +27,9 @@ use compiler.backend.native.native_avx2_capability.{NativeAvx2CapabilityV1, nati
 use compiler.backend.native.native_avx512_capability.{NativeAvx512CapabilityV1, native_avx512_denied_v1}
 use compiler.backend.native.x86_64_avx512_isel.{X86Avx512FunctionPlanV1, x86_function_has_avx512_fixed, x86_plan_avx512_fixed}
 use compiler.backend.native.x86_64_avx512_lower.{X86Avx512FrameV1, x86_avx512_frame_none, x86_avx512_handles, isel_avx512_frame_inst, x86_avx512_allocate_scratch_slots, x86_avx512_is_frame_vector, x86_avx512_vector_arg_insts, x86_avx512_save_result_pointer_insts, x86_avx512_frame_address, x86_avx512_vector_return_insts}
-use compiler.mir_opt.storage_projection_lowering.{MIR_STORAGE_PROJECT_ADDRESS_V1}
+use compiler.mir_opt.storage_projection_lowering.{
+    MIR_STORAGE_PROJECT_ADDRESS_V1, MIR_STORAGE_PROJECT_LOAD_V1, MIR_STORAGE_PROJECT_STORE_V1
+}
 use compiler.common.diagnostics.span.{Span}
 extern fn rt_enum_discriminant(value: MirInstKind) -> i64
 
@@ -1420,9 +1422,13 @@ fn isel_cast(ctx: ISelContext, dest: LocalId, operand: MirOperand, target: MirTy
 fn isel_intrinsic(ctx: ISelContext, dest: LocalId?, name: text, args: [MirOperand]) -> ISelInstResult:
     val supported = (name == BIT_ROTATE_LEFT or name == BIT_ROTATE_RIGHT or
         name == BIT_POPCOUNT or name == BIT_BSWAP or
-        name == MIR_STORAGE_PROJECT_ADDRESS_V1)
+        name == MIR_STORAGE_PROJECT_ADDRESS_V1 or
+        name == MIR_STORAGE_PROJECT_LOAD_V1 or
+        name == MIR_STORAGE_PROJECT_STORE_V1)
     if not supported:
         panic("E-BACKEND-X86ISEL-INTRINSIC-Unsupported: x86_64 instruction selection does not lower intrinsic '{name}'")
+    if name == MIR_STORAGE_PROJECT_STORE_V1:
+        return isel_storage_project_store_v1(ctx, args)
     if not dest.?:
         panic("E-BACKEND-X86ISEL-INTRINSIC-MissingDest: x86_64 intrinsic '{name}' requires a destination")
 
@@ -1436,6 +1442,8 @@ fn isel_intrinsic(ctx: ISelContext, dest: LocalId?, name: text, args: [MirOperan
         return isel_bswap(ctx, dest.unwrap(), args)
     if name == MIR_STORAGE_PROJECT_ADDRESS_V1:
         return isel_storage_project_address_v1(ctx, dest.unwrap(), args)
+    if name == MIR_STORAGE_PROJECT_LOAD_V1:
+        return isel_storage_project_load_v1(ctx, dest.unwrap(), args)
     panic("E-BACKEND-X86ISEL-INTRINSIC-Unreachable: supported intrinsic '{name}' has no lowering")
 
 fn isel_storage_const_i64(operand: MirOperand) -> i64:
@@ -1443,19 +1451,17 @@ fn isel_storage_const_i64(operand: MirOperand) -> i64:
         case Const(MirConstValue.Int(value), _): value
         case _: -1
 
-fn isel_storage_project_address_v1(ctx: ISelContext, dest: LocalId,
-                                   args: [MirOperand]) -> ISelInstResult:
-    if args.len() != 4:
-        panic("x86_64 storage projection requires four arguments")
-    val scale = isel_storage_const_i64(args[2])
-    val base_offset = isel_storage_const_i64(args[3])
+fn isel_storage_compute_address_v1(
+    ctx: ISelContext, addr_op: Operand,
+    base_arg: MirOperand, index_arg: MirOperand,
+    scale: i64, base_offset: i64
+) -> ISelInstResult:
     if scale <= 0 or base_offset < 0:
         panic("x86_64 storage projection requires valid affine constants")
-    val base_low = lower_operand(ctx, args[0])
-    val index_low = lower_operand(base_low.ctx, args[1])
+    val base_low = lower_operand(ctx, base_arg)
+    val index_low = lower_operand(base_low.ctx, index_arg)
     var current_ctx = isel_alloc_vreg(index_low.ctx)
     val scaled = op_reg(virtual_reg(isel_get_vreg(current_ctx)))
-    val dest_op = local_vreg_op(dest.id)
     var insts = base_low.insts + index_low.insts
     insts.push(new_mach_inst(X86_OP_MOV_REG_REG, [scaled, index_low.result]))
     if scale != 1:
@@ -1463,17 +1469,58 @@ fn isel_storage_project_address_v1(ctx: ISelContext, dest: LocalId,
         val scale_reg = op_reg(virtual_reg(isel_get_vreg(current_ctx)))
         insts.push(new_mach_inst(X86_OP_MOV_REG_IMM, [scale_reg, op_imm(scale)]))
         insts.push(new_mach_inst(X86_OP_IMUL, [scaled, scale_reg]))
-    insts.push(new_mach_inst(X86_OP_MOV_REG_REG, [dest_op, base_low.result]))
-    insts.push(new_mach_inst(X86_OP_ADD, [dest_op, scaled]))
+    insts.push(new_mach_inst(X86_OP_MOV_REG_REG, [addr_op, base_low.result]))
+    insts.push(new_mach_inst(X86_OP_ADD, [addr_op, scaled]))
     if base_offset > 0:
         if base_offset <= 2147483647:
-            insts.push(new_mach_inst(X86_OP_ADD_IMM, [dest_op, op_imm(base_offset)]))
+            insts.push(new_mach_inst(X86_OP_ADD_IMM, [addr_op, op_imm(base_offset)]))
         else:
             current_ctx = isel_alloc_vreg(current_ctx)
             val offset_reg = op_reg(virtual_reg(isel_get_vreg(current_ctx)))
             insts.push(new_mach_inst(X86_OP_MOV_REG_IMM, [offset_reg, op_imm(base_offset)]))
-            insts.push(new_mach_inst(X86_OP_ADD, [dest_op, offset_reg]))
+            insts.push(new_mach_inst(X86_OP_ADD, [addr_op, offset_reg]))
     ISelInstResult(insts: insts, ctx: current_ctx)
+
+fn isel_storage_project_address_v1(ctx: ISelContext, dest: LocalId,
+                                   args: [MirOperand]) -> ISelInstResult:
+    if args.len() != 4:
+        panic("x86_64 storage projection requires four arguments")
+    val scale = isel_storage_const_i64(args[2])
+    val base_offset = isel_storage_const_i64(args[3])
+    isel_storage_compute_address_v1(ctx, local_vreg_op(dest.id), args[0], args[1], scale, base_offset)
+
+fn isel_storage_project_load_v1(ctx: ISelContext, dest: LocalId,
+                                args: [MirOperand]) -> ISelInstResult:
+    if args.len() != 6:
+        panic("x86_64 typed storage load requires six arguments")
+    val scale = isel_storage_const_i64(args[2])
+    val base_offset = isel_storage_const_i64(args[3])
+    val width = isel_storage_const_i64(args[4])
+    val signed_i64 = isel_storage_const_i64(args[5])
+    var addr_ctx = isel_alloc_vreg(ctx)
+    val addr_reg = virtual_reg(isel_get_vreg(addr_ctx))
+    val addr_op = op_reg(addr_reg)
+    val addr_res = isel_storage_compute_address_v1(addr_ctx, addr_op, args[0], args[1], scale, base_offset)
+    var insts = addr_res.insts
+    val load_op = x86_global_load_opcode(width, signed_i64 > 0)
+    insts.push(new_mach_inst(load_op, [local_vreg_op(dest.id), op_mem(addr_reg, 0)]))
+    ISelInstResult(insts: insts, ctx: addr_res.ctx)
+
+fn isel_storage_project_store_v1(ctx: ISelContext, args: [MirOperand]) -> ISelInstResult:
+    if args.len() != 6:
+        panic("x86_64 typed storage store requires six arguments")
+    val scale = isel_storage_const_i64(args[2])
+    val base_offset = isel_storage_const_i64(args[3])
+    val width = isel_storage_const_i64(args[4])
+    var addr_ctx = isel_alloc_vreg(ctx)
+    val addr_reg = virtual_reg(isel_get_vreg(addr_ctx))
+    val addr_op = op_reg(addr_reg)
+    val addr_res = isel_storage_compute_address_v1(addr_ctx, addr_op, args[0], args[1], scale, base_offset)
+    val val_res = lower_operand(addr_res.ctx, args[5])
+    var insts = addr_res.insts + val_res.insts
+    val store_op = x86_global_store_opcode(width)
+    insts.push(new_mach_inst(store_op, [op_mem(addr_reg, 0), val_res.result]))
+    ISelInstResult(insts: insts, ctx: val_res.ctx)
 
 fn isel_popcount(ctx: ISelContext, dest: LocalId, args: [MirOperand]) -> ISelInstResult:
     if args.len() != 1:

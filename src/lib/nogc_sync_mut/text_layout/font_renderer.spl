@@ -2050,7 +2050,12 @@ class FontRenderer:
         # The origin (LayoutUnits plus unit advances, in milli-px) takes its
         # nearest step on a grid of 4 milli or coarser (16 px at 2048 upem:
         # 1/128 px). Measured, not derived: 1x html 0.29 with it, 0.32 without.
+        # Gray and fractional-size runs keep the same 1/128 px origin snap so
+        # a k-scaled LayoutUnit origin (e.g. k=4 * floor(42*1000/64) - 3000 =
+        # -376 for exact -3/8 px = -375) stays on its exact eighth-px tie and
+        # rounds up as in Chrome instead of dropping a quarter phase.
         val origin_steps: i64 = if steps_per_px > 0: _fr_scale_round(origin, steps_per_px, 1000) else: 0
+        val origin_128: i64 = if origin != 0: _fr_scale_round(origin, 128, 1000) else: 0
         var byte_offsets: [i64] = [0; n]
         var shifts: [i32] = [0; n]
         var round_shifts: [i32] = [0; n]
@@ -2076,19 +2081,20 @@ class FontRenderer:
             # the whole-pixel pen, split into a whole-pixel shift and a phase
             # 0..3. The +16/-16 offsets keep both divisions on non-negative
             # operands (floor division) for |delta| < 3.6 px.
-            val delta = pens[i] - px * 1000 + origin
-            # Exact pen and origin in 1/steps_per_px px: an exact quarter tie
-            # stays a tie and rounds up as in Chrome (SkFixed pen + 1/8, floor).
+            val delta16 = (pens[i] - px * 1000) * 16 + origin_128 * 125
+            # Exact pen and origin in 1/steps_per_px px (or 1/16000 px when
+            # off-grid / gray / fractional): an exact quarter tie stays a tie
+            # and rounds up as in Chrome (SkFixed pen + 1/8, floor).
             val q = if steps_per_px > 0 and steps_per_px <= 250:
                 (8 * (pen_steps[i] - px * steps_per_px + origin_steps) + 33 * steps_per_px) / (2 * steps_per_px) - 16
             else:
-                (delta + 125 + 4000) / 250 - 16
+                (delta16 + 2000 + 64000) / 4000 - 16
             val whole = (q + 16) / 4 - 4
             shifts[i] = whole.to_i32()
             phases[i] = q - whole * 4
             # Whole-pixel snap of the same pen for a glyph that gets no phase
             # cell: 0 whenever the origin is 0 (|delta| < 0.5 px).
-            round_shifts[i] = ((delta + 500 + 4000) / 1000 - 4).to_i32()
+            round_shifts[i] = ((delta16 + 8000 + 64000) / 16000 - 4).to_i32()
             if phases[i] != 0 or round_shifts[i] != 0:
                 any_phase = true
             i = i + 1
@@ -3998,6 +4004,10 @@ class FontRenderer:
         var fallback_cps: [i32] = []
         var fallback_xs: [i64] = []
         var fallback_byte_offsets: [i64] = []
+        # One cache lookup per fallback glyph per draw: the baseline and quad
+        # loops below reuse these instead of calling get_glyph again (each
+        # re-call is a linear cache scan and counts as an extra hit).
+        var fallback_glyphs: [CachedGlyph] = []
         if _VEC_ATLAS_PROBE and _vec_glyph_probe_count < 8:
             _vec_glyph_probe_count = _vec_glyph_probe_count + 1
             print("[vec-glyph-probe] active-after-layout_text layout_len={layout.len()} use_vector={self.use_vector} use_bitmap={self.use_bitmap} content_len={content.len()}")
@@ -4042,6 +4052,7 @@ class FontRenderer:
                     byte_offset: fallback_byte_offset
                 ))
                 fallback_cps = fallback_cps.push(codepoint)
+                fallback_glyphs = fallback_glyphs.push(glyph)
                 fallback_xs = fallback_xs.push(fallback_x)
                 fallback_byte_offsets = fallback_byte_offsets.push(fallback_byte_offset)
                 fallback_x = fallback_x + glyph.advance.to_i64()
@@ -4066,7 +4077,7 @@ class FontRenderer:
         if fallback_cps.len() > 0:
             var fi = 0
             while fi < fallback_cps.len():
-                val fg = self.get_glyph(fallback_cps[fi], font_size)
+                val fg = fallback_glyphs[fi]
                 val ink_top = fg.bearing_y + fg.height
                 if ink_top > fallback_baseline:
                     fallback_baseline = ink_top
@@ -4118,7 +4129,7 @@ class FontRenderer:
                     quad_dst_x = fallback_xs[i]
                     quad_dst_y = 0
                     quad_byte_offset = fallback_byte_offsets[i]
-                val full_glyph = self.get_glyph(requad_cp, font_size)
+                val full_glyph = if i < fallback_glyphs.len(): fallback_glyphs[i] else: self.get_glyph(requad_cp, font_size)
                 if i < fallback_cps.len():
                     quad_dst_x = quad_dst_x + full_glyph.bearing_x.to_i64()
                     quad_dst_y = fallback_baseline.to_i64() - full_glyph.bearing_y.to_i64() - full_glyph.height.to_i64()

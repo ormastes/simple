@@ -1,0 +1,117 @@
+# @cover src/lib/skia/feature/codec/raw_rgba.spl 90%
+"""
+## Purpose and audience
+Prevention spec for the `RAW_RGBA_MAGIC` constant fix (`RBPA` = `0x52425041`)
+and legacy `RAQA` (`0x52415141`) upgrade-on-reencode behavior in the Skia raw
+RGBA snapshot codec.
+## Operator workflow
+Run `bin/simple test test/01_unit/lib/skia/raw_rgba_magic_roundtrip_prevention_spec.spl`.
+Each scenario validates constant values, non-zero 2x2 round-trip fidelity, and
+legacy `RAQA` decode plus `RBPA` re-encoding.
+## Compatibility and limitations
+Interpreter-mode unit spec; no GPU backend required.
+"""
+
+use std.spipe.*
+use std.skia.backend.cpu.raster_prims.{Bitmap}
+use std.skia.feature.codec.raw_rgba.{
+    encode_raw_rgba,
+    decode_raw_rgba,
+    RAW_RGBA_MAGIC
+}
+
+describe "raw_rgba magic constant and roundtrip prevention":
+    it "RAW_RGBA_MAGIC equals 0x52425041 (1380077633) and not legacy 1380012353":
+        # @req REQ-SKIA-RAWRGBA-001
+        step("Verify RAW_RGBA_MAGIC matches 1380077633 (RBPA) and rejects legacy 1380012353")
+        expect(RAW_RGBA_MAGIC).to_equal(1380077633)
+        val matches_legacy = RAW_RGBA_MAGIC == 1380012353
+        expect(matches_legacy).to_equal(false)
+        expect((RAW_RGBA_MAGIC >> 24) & 0xFF).to_equal(0x52)
+        expect((RAW_RGBA_MAGIC >> 16) & 0xFF).to_equal(0x42)
+        expect((RAW_RGBA_MAGIC >> 8) & 0xFF).to_equal(0x50)
+        expect(RAW_RGBA_MAGIC & 0xFF).to_equal(0x41)
+
+    it "encode then decode of a 2x2 non-zero Bitmap preserves RBPA magic and RGBA payload":
+        # @req REQ-SKIA-RAWRGBA-005
+        step("Construct a 2x2 Bitmap populated with distinct non-zero RGBA bytes")
+        var bmp = Bitmap.zeros(2, 2)
+        var i = 0
+        while i < 16:
+            bmp.pixels[i] = ((i * 13 + 7) & 0xFF) as u8
+            i = i + 1
+
+        step("Encode the 2x2 Bitmap and verify RBPA header magic bytes")
+        val blob = encode_raw_rgba(bmp)
+        expect(blob.len()).to_equal(32)
+        expect(blob.len()).to_be_greater_than(16)
+        expect(blob[0] as i64).to_equal(0x52)
+        expect(blob[1] as i64).to_equal(0x42)
+        expect(blob[2] as i64).to_equal(0x50)
+        expect(blob[3] as i64).to_equal(0x41)
+
+        step("Decode the blob back and verify dimensions and every RGBA payload byte")
+        val decoded_opt = decode_raw_rgba(blob)
+        if val decoded = decoded_opt:
+            expect(decoded.width).to_equal(2)
+            expect(decoded.height).to_equal(2)
+            expect(decoded.pixels.len()).to_equal(16)
+            var payload_ok = true
+            var j = 0
+            while j < 16:
+                val actual_b = decoded.pixels[j] as i64
+                val expected_b = bmp.pixels[j] as i64
+                if actual_b != expected_b:
+                    payload_ok = false
+                j = j + 1
+            expect(payload_ok).to_equal(true)
+            expect(decoded.pixels[0] as i64).to_equal(7)
+            expect(decoded.pixels[15] as i64).to_equal(202)
+        else:
+            expect(false).to_equal(true)
+
+    it "decode legacy RAQA blob and re-encode upgrades header magic to RBPA while preserving pixels":
+        # @req REQ-SKIA-RAWRGBA-001
+        step("Build a 2x2 version-1 blob with legacy RAQA magic (0x52 0x41 0x51 0x41 = 1380012353)")
+        val legacy_blob = [
+            0x52 as u8, 0x41 as u8, 0x51 as u8, 0x41 as u8,
+            0 as u8, 0 as u8, 0 as u8, 1 as u8,
+            0 as u8, 0 as u8, 0 as u8, 2 as u8,
+            0 as u8, 0 as u8, 0 as u8, 2 as u8,
+            11 as u8, 22 as u8, 33 as u8, 44 as u8,
+            55 as u8, 66 as u8, 77 as u8, 88 as u8,
+            99 as u8, 110 as u8, 121 as u8, 132 as u8,
+            143 as u8, 154 as u8, 165 as u8, 176 as u8
+        ]
+
+        step("Decode legacy RAQA blob and re-encode with encode_raw_rgba")
+        val decoded_opt = decode_raw_rgba(legacy_blob)
+        if val decoded = decoded_opt:
+            expect(decoded.width).to_equal(2)
+            expect(decoded.height).to_equal(2)
+            expect(decoded.pixels.len()).to_equal(16)
+
+            val upgraded = encode_raw_rgba(decoded)
+            expect(upgraded.len()).to_equal(32)
+            expect(upgraded.len()).to_be_greater_than(16)
+
+            step("Verify upgraded header magic is RBPA (0x52, 0x42, 0x50, 0x41)")
+            expect(upgraded[0] as i64).to_equal(0x52)
+            expect(upgraded[1] as i64).to_equal(0x42)
+            expect(upgraded[2] as i64).to_equal(0x50)
+            expect(upgraded[3] as i64).to_equal(0x41)
+
+            step("Verify pixel payload bytes remain identical after upgrade re-encode")
+            var payload_ok = true
+            var k = 0
+            while k < 16:
+                val actual_b = upgraded[16 + k] as i64
+                val expected_b = legacy_blob[16 + k] as i64
+                if actual_b != expected_b:
+                    payload_ok = false
+                k = k + 1
+            expect(payload_ok).to_equal(true)
+            expect(upgraded[16] as i64).to_equal(11)
+            expect(upgraded[31] as i64).to_equal(176)
+        else:
+            expect(false).to_equal(true)

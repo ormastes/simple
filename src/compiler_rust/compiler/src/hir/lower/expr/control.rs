@@ -1213,6 +1213,18 @@ impl Lowerer {
                     if subject_ty == TypeId::ANY {
                         return Ok(self.erased_none_arm_condition(&subject_ref));
                     }
+                    // A typed `Q?` holding a user `Q.None`: `case nil:` is read
+                    // by the payload variant's name, exactly like `case None:`.
+                    // seed_jit_typed_optional_holding_user_none_takes_some_arm_2026-11-27
+                    if self.optional_payload_declares_none(subject_ty) {
+                        return Ok(HirExpr {
+                            kind: HirExprKind::BuiltinCall {
+                                name: "rt_is_none_variant".to_string(),
+                                args: vec![subject_ref],
+                            },
+                            ty: TypeId::BOOL,
+                        });
+                    }
                     crate::hir::lower::option_pattern_shape_diag::report_if_never_option_with_owner(
                         None,
                         "nil",
@@ -1390,6 +1402,20 @@ impl Lowerer {
                     // An untyped subject can hold a user enum's own `None`.
                     if subject_ty == TypeId::ANY && matches!(pattern_enum.as_str(), "_" | "Option") {
                         return Ok(self.erased_none_arm_condition(&subject_ref));
+                    }
+                    // A typed `Q?` holding a user `Q.None`: the interpreter's
+                    // bare `None` arm matches the payload variant by NAME, so
+                    // the arm needs the stamp-aware `rt_is_none_variant`, not
+                    // the nil-sentinel-only `rt_is_none`.
+                    // seed_jit_typed_optional_holding_user_none_takes_some_arm_2026-11-27
+                    if self.optional_payload_declares_none(subject_ty) {
+                        return Ok(HirExpr {
+                            kind: HirExprKind::BuiltinCall {
+                                name: "rt_is_none_variant".to_string(),
+                                args: vec![subject_ref],
+                            },
+                            ty: TypeId::BOOL,
+                        });
                     }
                     return Ok(HirExpr {
                         kind: HirExprKind::BuiltinCall {
@@ -1845,6 +1871,30 @@ impl Lowerer {
         }
     }
 
+    /// `true` when `subject_ty` is an optional (`T?` Pointer form, or the
+    /// explicit generic `Option<T>` form) whose payload type is a USER enum
+    /// declaring a variant named `None`. For such a subject the interpreter
+    /// reads flat `None` / `nil` / `Some` arms by the payload's own variant
+    /// NAME: a present `Q.None` takes the `None` arm while staying present
+    /// for `.?` / `??` / `if val`. The typed-optional arm probes therefore
+    /// need the stamp-aware `rt_is_none_variant`, not the nil-sentinel-only
+    /// `rt_is_none`. Payloads that are not user enums (or declare no `None`)
+    /// can hold no stamped value, so they keep the cheap probe.
+    /// seed_jit_typed_optional_holding_user_none_takes_some_arm_2026-11-27
+    pub(crate) fn optional_payload_declares_none(&self, subject_ty: TypeId) -> bool {
+        let inner = self
+            .optional_enum_payload_inner(subject_ty)
+            .or_else(|| self.module.types.optional_inner(subject_ty));
+        let Some(inner) = inner else {
+            return false;
+        };
+        matches!(
+            self.module.types.get(inner),
+            Some(HirType::Enum { name, variants, .. })
+                if name != "Option" && variants.iter().any(|(n, _)| n == "None")
+        )
+    }
+
     /// Arm test for a top-level builtin-optional `case Some(p):`: presence
     /// (`rt_is_some`) AND the refutable payload sub-patterns, read through the
     /// same dual-representation slot as the nested `Ok(Some(..))` path in
@@ -1890,6 +1940,34 @@ impl Lowerer {
             },
             ty: TypeId::BOOL,
         };
+        // A typed `Q?` whose payload enum declares `None`: the interpreter
+        // reads the flat `Some` arm by the payload variant's name too, so a
+        // present `Q.None` must NOT match `Some(...)` (nil-sentinel presence
+        // alone routed it to the `Some` arm).
+        // seed_jit_typed_optional_holding_user_none_takes_some_arm_2026-11-27
+        if self.optional_payload_declares_none(subject_ty) {
+            let not_user_none = HirExpr {
+                kind: HirExprKind::Unary {
+                    op: UnaryOp::Not,
+                    operand: Box::new(HirExpr {
+                        kind: HirExprKind::BuiltinCall {
+                            name: "rt_is_none_variant".to_string(),
+                            args: vec![subject_ref.clone()],
+                        },
+                        ty: TypeId::BOOL,
+                    }),
+                },
+                ty: TypeId::BOOL,
+            };
+            presence = HirExpr {
+                kind: HirExprKind::Binary {
+                    op: BinOp::And,
+                    left: Box::new(presence),
+                    right: Box::new(not_user_none),
+                },
+                ty: TypeId::BOOL,
+            };
+        }
         // An untyped subject can hold a user enum that declares `Some`/`None`
         // itself; the interpreter matches such a value only through its own
         // `Some` variant, so `Opt.Nope` must not take the arm.

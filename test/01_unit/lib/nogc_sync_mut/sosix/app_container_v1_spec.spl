@@ -114,20 +114,125 @@ fn ace_count(path: text) -> i64:
     sec_free_v1(slot)
     count
 
+fn _find_c_compiler() -> text:
+    val home = env_get("USERPROFILE").replace("\\", "/")
+    if home != "":
+        val bundled = home + "/.simple/toolchains/llvm-mingw-20260922-ucrt-x86_64/bin/clang.exe"
+        if file_exists(bundled): return bundled
+    for tool in ["clang", "gcc"]:
+        val found = process_run("where", [tool])
+        if found.2 == 0:
+            val first = found.0.trim().split("\n")[0].trim().replace("\\", "/")
+            if first != "" and file_exists(first): return first
+    ""
+
+fn _probe_c_source() -> text:
+    val lines = [
+        '#include <winsock2.h>',
+        '#include <ws2tcpip.h>',
+        '#include <windows.h>',
+        '#include <stdio.h>',
+        '#include <stdlib.h>',
+        '#include <string.h>',
+        'static int can_read(const char* path) {',
+        '    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);',
+        '    if (h == INVALID_HANDLE_VALUE) return 0;',
+        '    char buf[64]; DWORD n = 0;',
+        '    BOOL ok = ReadFile(h, buf, sizeof(buf), &n, NULL);',
+        '    CloseHandle(h);',
+        '    return (ok && n > 0) ? 1 : 0;',
+        '}',
+        'int main(int argc, char** argv) {',
+        '    if (argc < 2) { printf("PROBE-ERROR usage\n"); return 2; }',
+        '    const char* mode = argv[1];',
+        '    if (strcmp(mode, "read") == 0 && argc >= 4) {',
+        '        printf("TARGET %s\n", can_read(argv[2]) ? "allow" : "deny");',
+        '        printf("CONTROL %s\n", can_read(argv[3]) ? "allow" : "deny");',
+        '        fflush(stdout); return 0;',
+        '    }',
+        '    if (strcmp(mode, "write") == 0 && argc >= 3) {',
+        '        HANDLE h = CreateFileA(argv[2], GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);',
+        '        int ok = 0;',
+        '        if (h != INVALID_HANDLE_VALUE) {',
+        '            DWORD n = 0;',
+        '            ok = WriteFile(h, "app-sandbox-probe", 17, &n, NULL) && n == 17;',
+        '            CloseHandle(h);',
+        '            if (ok && GetFileAttributesA(argv[2]) == INVALID_FILE_ATTRIBUTES) ok = 0;',
+        '        }',
+        '        printf("TARGET %s\n", ok ? "allow" : "deny");',
+        '        fflush(stdout); return 0;',
+        '    }',
+        '    if (strcmp(mode, "tcp") == 0 && argc >= 3) {',
+        '        WSADATA wsa; int ok = 0;',
+        '        if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) {',
+        '            char addr[256]; strncpy(addr, argv[2], sizeof(addr) - 1); addr[sizeof(addr) - 1] = 0;',
+        '            char* colon = strrchr(addr, 58);',
+        '            if (colon) {',
+        '                *colon = 0; const char* port = colon + 1;',
+        '                struct addrinfo hints; struct addrinfo* res = NULL;',
+        '                memset(&hints, 0, sizeof(hints));',
+        '                hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;',
+        '                if (getaddrinfo(addr, port, &hints, &res) == 0 && res) {',
+        '                    SOCKET s = socket(res->ai_family, res->ai_socktype, res->ai_protocol);',
+        '                    if (s != INVALID_SOCKET) {',
+        '                        if (connect(s, res->ai_addr, (int)res->ai_addrlen) == 0) ok = 1;',
+        '                        closesocket(s);',
+        '                    }',
+        '                    freeaddrinfo(res);',
+        '                }',
+        '            }',
+        '            WSACleanup();',
+        '        }',
+        '        printf("TARGET %s\n", ok ? "allow" : "deny");',
+        '        fflush(stdout); return 0;',
+        '    }',
+        '    if (strcmp(mode, "dns") == 0 && argc >= 3) {',
+        '        WSADATA wsa; int ok = 0;',
+        '        if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) {',
+        '            struct addrinfo hints; struct addrinfo* res = NULL;',
+        '            memset(&hints, 0, sizeof(hints)); hints.ai_family = AF_UNSPEC;',
+        '            if (getaddrinfo(argv[2], NULL, &hints, &res) == 0 && res) { ok = 1; freeaddrinfo(res); }',
+        '            WSACleanup();',
+        '        }',
+        '        printf("TARGET %s\n", ok ? "allow" : "deny");',
+        '        fflush(stdout); return 0;',
+        '    }',
+        '    if (strcmp(mode, "open") == 0 && argc >= 3) { return can_read(argv[2]) ? 0 : 5; }',
+        '    if (strcmp(mode, "exit") == 0 && argc >= 3) { return atoi(argv[2]); }',
+        '    if (strcmp(mode, "sleep") == 0) { Sleep(60000); return 0; }',
+        '    printf("PROBE-ERROR unknown-mode\n"); fflush(stdout); return 2;',
+        '}'
+    ]
+    lines.join("\n") + "\n"
+
+fn _stage_probe() -> bool:
+    val cc = _find_c_compiler()
+    if cc != "":
+        val c_path = STAGE + "/probe.c"
+        val exe_path = STAGE + "/probe.exe"
+        if file_write(c_path, _probe_c_source()):
+            val compiled = process_run(cc, ["-O2", c_path.replace("/", "\\"), "-o", exe_path.replace("/", "\\"), "-lws2_32"])
+            if compiled.2 == 0 and file_exists(exe_path):
+                return true
+    file_copy(SEED, STAGE + "/seed.exe") and file_copy(root() + "/test/fixtures/container/app_sandbox_probe.spl", STAGE + "/probe.spl")
+
 fn setup() -> bool:
     if not ready(): return false
     val made = dir_create_all(STAGE) and dir_create_all(WORK) and dir_create_all(OUTSIDE)
-    val staged = file_copy(SEED, STAGE + "/seed.exe") and file_copy(root() + "/test/fixtures/container/app_sandbox_probe.spl", STAGE + "/probe.spl")
+    val staged = _stage_probe()
     val files = file_write(OUTSIDE + "/user.txt", "user-private-readable") and file_write(WORK + "/granted.txt", "granted-readable")
     made and staged and files and grant_everyone_read(OUTSIDE)
 
 val SETUP_OK = setup()
+val USE_NATIVE_PROBE = SETUP_OK and file_exists(STAGE + "/probe.exe")
+val PROBE_PROGRAM = if USE_NATIVE_PROBE: STAGE + "/probe.exe" else: STAGE + "/seed.exe"
+val PROBE_PREFIX = if USE_NATIVE_PROBE: [] else: ["run", STAGE + "/probe.spl", "args:"]
 val WORK_ACES_BEFORE = if SETUP_OK: ace_count(WORK) else: -1
 val STAGE_ACES_BEFORE = if SETUP_OK: ace_count(STAGE) else: -1
 
 fn request_ro(scope: text, args: [text], tag: text, wall: i64, readonly_dirs: [text]) -> SosixAppSandboxRequestV1:
-    SosixAppSandboxRequestV1(scope: scope, program: STAGE + "/seed.exe",
-        args: ["run", STAGE + "/probe.spl", "args:"] + args, directory: WORK,
+    SosixAppSandboxRequestV1(scope: scope, program: PROBE_PROGRAM,
+        args: PROBE_PREFIX + args, directory: WORK,
         readonly_dirs: readonly_dirs, writable_dirs: [WORK],
         stdout_path: BASE + "/" + tag + ".out", stderr_path: BASE + "/" + tag + ".err",
         wall: SosixContainMillisV1(wall))
@@ -143,11 +248,11 @@ fn out_of(tag: text) -> text:
 
 # The same probe under the caller's own medium-integrity token: the positive control.
 fn plain(args: [text]) -> text:
-    val (out, _err, _code) = process_run(SEED, ["run", STAGE + "/probe.spl", "args:"] + args)
+    val (out, _err, _code) = process_run(PROBE_PROGRAM, PROBE_PREFIX + args)
     out
 
 fn packages_dir() -> text:
-    env_get("LOCALAPPDATA").unwrap_or("").replace("\\", "/") + "/Packages"
+    env_get("LOCALAPPDATA").replace("\\", "/") + "/Packages"
 
 # Number of sandbox profile folders (sosix-*) currently on disk.
 fn profile_count() -> i64:

@@ -659,6 +659,12 @@ pub(crate) fn compile_builtin_method<M: Module>(
                 arg_val,
             ))
         }
+        ("String", "bytes")
+        | ("string", "bytes")
+        | ("str", "bytes")
+        | ("String", "to_bytes")
+        | ("string", "to_bytes")
+        | ("str", "to_bytes") => Some(call_runtime_1(ctx, builder, "rt_string_bytes", receiver_val)),
         ("Dict", "get") | ("dict", "get") => {
             let key_val = ctx.get_vreg(&args[0])?;
             let wrapped_key = wrap_value(ctx, builder, args[0], key_val);

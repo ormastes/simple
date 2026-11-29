@@ -1,0 +1,208 @@
+"""Bound Vulkan predicate execution and stable host row-ID compaction.
+
+The provider serializes calls and holds its selected Vulkan generation across
+prepare, execute and shutdown. This adapter never selects or shuts down a device.
+"""
+
+use std.common.processing.db_filter_u32_ir.{
+    ProcessingDbFilterU32Ir, processing_db_filter_u32_validate
+}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
+    vulkan_sffi_alloc_buffer, vulkan_sffi_free_buffer, vulkan_sffi_compile_spirv,
+    vulkan_sffi_create_compute_pipeline, vulkan_sffi_destroy_shader, vulkan_sffi_destroy_pipeline,
+    vulkan_sffi_selected_device_identity_v1, vulkan_sffi_selected_device_driver_identity_hash,
+    vulkan_sffi_copy_to_buffer, vulkan_sffi_copy_to_buffer_u32, vulkan_sffi_copy_to_buffer_u32_admitted,
+    vulkan_sffi_read_buffer_bytes, vulkan_sffi_dispatch_buffer_compute_checked,
+    vulkan_sffi_quarantine_dependencies, vulkan_sffi_reap_dependency_quarantine,
+    vulkan_sffi_fence_submission_supported
+}
+
+struct ProcessingDbVulkanResult:
+    completed: bool
+    # True after crossing the dispatch boundary, even if acceptance was ambiguous.
+    submitted: bool
+    completion_unknown: bool
+    reason: text
+    device_identity: i64
+    row_ids: [i64]
+
+fn _failed(reason: text, submitted: bool, unknown: bool) -> ProcessingDbVulkanResult:
+    ProcessingDbVulkanResult(completed: false, submitted: submitted, completion_unknown: unknown,
+        reason: reason, device_identity: 0, row_ids: [])
+
+fn processing_scan_vulkan_word_bytes(words: [u32]) -> [u8]:
+    var bytes: [u8] = []
+    for word in words:
+        bytes.push((word & 255u32).to_u8())
+        bytes.push(((word >> 8u32) & 255u32).to_u8())
+        bytes.push(((word >> 16u32) & 255u32).to_u8())
+        bytes.push((word >> 24u32).to_u8())
+    bytes
+
+class ProcessingDbVulkanExecutor:
+    device_token: i64
+    device_uuid: text
+    driver_uuid: text
+    device_identity: i64
+    shader: i64
+    pipeline: i64
+    quarantined: bool
+    closed: bool
+
+    static fn create(device_token: i64) -> ProcessingDbVulkanExecutor:
+        ProcessingDbVulkanExecutor(device_token: device_token, device_uuid: "", driver_uuid: "",
+            device_identity: 0, shader: 0, pipeline: 0, quarantined: false, closed: false)
+
+    me prepare() -> text:
+        if self.closed or self.quarantined:
+            return "vulkan-scan-executor-unavailable"
+        val physical = match vulkan_sffi_selected_device_identity_v1(self.device_token):
+            case Ok(identity): identity
+            case Err(_): return "vulkan-scan-bound-physical-device-required"
+        if self.pipeline > 0:
+            if self.device_uuid != physical.device_uuid or self.driver_uuid != physical.driver_uuid:
+                return "vulkan-scan-physical-binding-changed"
+            return ""
+        if not vulkan_sffi_fence_submission_supported() or not vulkan_sffi_reap_dependency_quarantine():
+            return "vulkan-scan-queue-unavailable"
+        self.device_identity = vulkan_sffi_selected_device_driver_identity_hash()
+        if self.device_identity <= 0:
+            return "vulkan-scan-missing-device-identity"
+        self.device_uuid = physical.device_uuid
+        self.driver_uuid = physical.driver_uuid
+        self.shader = vulkan_sffi_compile_spirv(processing_scan_vulkan_spirv())
+        if self.shader <= 0:
+            return "vulkan-scan-shader-unavailable"
+        self.pipeline = vulkan_sffi_create_compute_pipeline(self.shader, "main", 12)
+        if self.pipeline <= 0:
+            if not vulkan_sffi_destroy_shader(self.shader):
+                vulkan_sffi_quarantine_dependencies(0, 0, 0, self.shader)
+                self.quarantined = true
+            self.shader = 0
+            return "vulkan-scan-pipeline-unavailable"
+        ""
+
+    me _free_buffer(buffer: i64):
+        if not vulkan_sffi_free_buffer(buffer):
+            vulkan_sffi_quarantine_dependencies(0, buffer, 0, 0)
+            self.quarantined = true
+
+    me execute(ir: ProcessingDbFilterU32Ir) -> ProcessingDbVulkanResult:
+        val valid = processing_db_filter_u32_validate(ir)
+        if not valid.valid:
+            return _failed(valid.reason, false, false)
+        val reason = self.prepare()
+        if reason != "":
+            return _failed(reason, false, false)
+        val count = ir.values.len().to_i64()
+        val byte_count = count * 4
+        val buffer = vulkan_sffi_alloc_buffer(byte_count, 0x80)
+        if buffer <= 0:
+            return _failed("vulkan-scan-allocation-failed", false, false)
+        val uploaded = if vulkan_sffi_copy_to_buffer_u32_admitted():
+            vulkan_sffi_copy_to_buffer_u32(buffer, ir.values, 0)
+        else:
+            vulkan_sffi_copy_to_buffer(buffer, processing_scan_vulkan_word_bytes(ir.values), 0)
+        if not uploaded:
+            self._free_buffer(buffer)
+            return _failed("vulkan-scan-upload-failed", false, false)
+        val groups = (count + 127) / 128
+        val gx = if groups > 65535: 65535 else: groups
+        val gy = (groups + gx - 1) / gx
+        val push = processing_scan_vulkan_word_bytes([count.to_u32(), ir.minimum, ir.maximum])
+        val status = vulkan_sffi_dispatch_buffer_compute_checked(buffer, self.pipeline, push, gx, gy, 1)
+        if status < 0:
+            vulkan_sffi_quarantine_dependencies(0, buffer, self.pipeline, self.shader)
+            self.quarantined = true
+            self.pipeline = 0
+            self.shader = 0
+            return _failed("vulkan-scan-completion-unknown", true, true)
+        if status != 1:
+            self._free_buffer(buffer)
+            return _failed("vulkan-scan-dispatch-unconfirmed-retired", true, false)
+        val bytes = vulkan_sffi_read_buffer_bytes(buffer, byte_count, 0)
+        self._free_buffer(buffer)
+        if bytes.len().to_i64() != byte_count:
+            return _failed("vulkan-scan-readback-failed", true, false)
+        var rows: [i64] = []
+        var index: i64 = 0
+        while index < count:
+            val offset = index * 4
+            if bytes[offset] > 1u8 or bytes[offset + 1] != 0u8 or bytes[offset + 2] != 0u8 or bytes[offset + 3] != 0u8:
+                return _failed("vulkan-scan-invalid-mask", true, false)
+            if bytes[offset] == 1u8:
+                rows.push(index)
+            index = index + 1
+        ProcessingDbVulkanResult(completed: true, submitted: true, completion_unknown: false,
+            reason: "ok", device_identity: self.device_identity, row_ids: rows)
+
+    me shutdown() -> bool:
+        self.closed = true
+        if self.pipeline > 0:
+            if not vulkan_sffi_destroy_pipeline(self.pipeline):
+                vulkan_sffi_quarantine_dependencies(0, 0, self.pipeline, self.shader)
+                self.quarantined = true
+                self.shader = 0
+            self.pipeline = 0
+        if self.shader > 0:
+            if not vulkan_sffi_destroy_shader(self.shader):
+                vulkan_sffi_quarantine_dependencies(0, 0, 0, self.shader)
+                self.quarantined = true
+            self.shader = 0
+        if self.quarantined:
+            self.quarantined = not vulkan_sffi_reap_dependency_quarantine()
+        not self.quarantined
+
+export ProcessingDbVulkanExecutor, ProcessingDbVulkanResult
+export processing_scan_vulkan_word_bytes, processing_scan_vulkan_spirv, processing_scan_vulkan_shader_words
+
+# Compiled from test/03_system/feature/processing/fixtures/vulkan_db_filter_u32.comp
+# using glslangValidator -V --target-env vulkan1.0 -Os and spirv-opt --strip-debug -O.
+fn processing_scan_vulkan_spirv() -> [u8]:
+    processing_scan_vulkan_word_bytes(processing_scan_vulkan_shader_words())
+
+fn processing_scan_vulkan_shader_words() -> [u32]:
+    val words: [u32] = [
+        119734787u32, 65536u32, 524299u32, 65u32, 0u32, 131089u32, 1u32, 393227u32,
+        1u32, 1280527431u32, 1685353262u32, 808793134u32, 0u32, 196622u32, 0u32, 1u32,
+        458767u32, 5u32, 4u32, 1852399981u32, 0u32, 11u32, 19u32, 393232u32,
+        4u32, 17u32, 128u32, 1u32, 1u32, 262215u32, 11u32, 11u32,
+        28u32, 262215u32, 19u32, 11u32, 24u32, 196679u32, 27u32, 2u32,
+        327752u32, 27u32, 0u32, 35u32, 0u32, 327752u32, 27u32, 1u32,
+        35u32, 4u32, 327752u32, 27u32, 2u32, 35u32, 8u32, 262215u32,
+        40u32, 6u32, 4u32, 196679u32, 41u32, 3u32, 327752u32, 41u32,
+        0u32, 35u32, 0u32, 262215u32, 43u32, 33u32, 0u32, 262215u32,
+        43u32, 34u32, 0u32, 262215u32, 64u32, 11u32, 25u32, 131091u32,
+        2u32, 196641u32, 3u32, 2u32, 262165u32, 6u32, 32u32, 0u32,
+        262167u32, 9u32, 6u32, 3u32, 262176u32, 10u32, 1u32, 9u32,
+        262203u32, 10u32, 11u32, 1u32, 262187u32, 6u32, 12u32, 0u32,
+        262176u32, 13u32, 1u32, 6u32, 262187u32, 6u32, 16u32, 1u32,
+        262203u32, 10u32, 19u32, 1u32, 262187u32, 6u32, 23u32, 128u32,
+        327710u32, 27u32, 6u32, 6u32, 6u32, 262176u32, 28u32, 9u32,
+        27u32, 262203u32, 28u32, 29u32, 9u32, 262165u32, 30u32, 32u32,
+        1u32, 262187u32, 30u32, 31u32, 0u32, 262176u32, 32u32, 9u32,
+        6u32, 131092u32, 35u32, 196637u32, 40u32, 6u32, 196638u32, 41u32,
+        40u32, 262176u32, 42u32, 2u32, 41u32, 262203u32, 42u32, 43u32,
+        2u32, 262176u32, 45u32, 2u32, 6u32, 262187u32, 30u32, 50u32,
+        1u32, 262187u32, 30u32, 57u32, 2u32, 393260u32, 9u32, 64u32,
+        23u32, 16u32, 16u32, 327734u32, 2u32, 4u32, 0u32, 3u32,
+        131320u32, 5u32, 327745u32, 13u32, 14u32, 11u32, 12u32, 262205u32,
+        6u32, 15u32, 14u32, 327745u32, 13u32, 17u32, 11u32, 16u32,
+        262205u32, 6u32, 18u32, 17u32, 327745u32, 13u32, 20u32, 19u32,
+        12u32, 262205u32, 6u32, 21u32, 20u32, 327812u32, 6u32, 22u32,
+        18u32, 21u32, 327812u32, 6u32, 24u32, 22u32, 23u32, 327808u32,
+        6u32, 25u32, 15u32, 24u32, 327745u32, 32u32, 33u32, 29u32,
+        31u32, 262205u32, 6u32, 34u32, 33u32, 327856u32, 35u32, 36u32,
+        25u32, 34u32, 196855u32, 38u32, 0u32, 262394u32, 36u32, 37u32,
+        38u32, 131320u32, 37u32, 393281u32, 45u32, 46u32, 43u32, 31u32,
+        25u32, 262205u32, 6u32, 47u32, 46u32, 327745u32, 32u32, 51u32,
+        29u32, 50u32, 262205u32, 6u32, 52u32, 51u32, 327854u32, 35u32,
+        53u32, 47u32, 52u32, 196855u32, 55u32, 0u32, 262394u32, 53u32,
+        54u32, 55u32, 131320u32, 54u32, 327745u32, 32u32, 58u32, 29u32,
+        57u32, 262205u32, 6u32, 59u32, 58u32, 327858u32, 35u32, 60u32,
+        47u32, 59u32, 131321u32, 55u32, 131320u32, 55u32, 458997u32, 35u32,
+        61u32, 53u32, 37u32, 60u32, 54u32, 393385u32, 6u32, 62u32,
+        61u32, 16u32, 12u32, 196670u32, 46u32, 62u32, 131321u32, 38u32,
+        131320u32, 38u32, 65789u32, 65592u32,
+    ]
+    words

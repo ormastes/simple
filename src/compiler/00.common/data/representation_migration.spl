@@ -1,0 +1,208 @@
+"""Transactional representation migration coordinator with lease-safe epoch retirement (Wave 7, W9/C7)."""
+
+enum MigrationStageV1:
+    Idle
+    Staged
+    Validated
+    Committed
+    Aborted
+
+struct RepresentationRootV1:
+    epoch: i64
+    representation: text
+    element_count: i64
+    content_checksum: i64
+
+struct MigrationPlanV1:
+    proposal_epoch: i64
+    target_representation: text
+    target_element_count: i64
+    target_checksum: i64
+    stage: MigrationStageV1
+    abort_reason: text
+
+struct RepresentationLeaseV1:
+    lease_id: i64
+    epoch: i64
+    exclusive: bool
+
+class MigrationCoordinatorV1:
+    root: RepresentationRootV1
+    active_plan: MigrationPlanV1?
+    leases: [RepresentationLeaseV1]
+    retired_epochs: [i64]
+    pending_retirement_epochs: [i64]
+    next_lease_id: i64
+    ever_committed: bool
+
+fn migration_coordinator_new_v1(initial_repr: text, element_count: i64, checksum: i64) -> MigrationCoordinatorV1:
+    MigrationCoordinatorV1(
+        root: RepresentationRootV1(
+            epoch: 1,
+            representation: initial_repr,
+            element_count: element_count,
+            content_checksum: checksum
+        ),
+        active_plan: None,
+        leases: [],
+        retired_epochs: [],
+        pending_retirement_epochs: [],
+        next_lease_id: 1,
+        ever_committed: false
+    )
+
+fn migration_acquire_lease_v1(coord: MigrationCoordinatorV1, exclusive: bool) -> RepresentationLeaseV1:
+    val lease = RepresentationLeaseV1(
+        lease_id: coord.next_lease_id,
+        epoch: coord.root.epoch,
+        exclusive: exclusive
+    )
+    coord.next_lease_id = coord.next_lease_id + 1
+    coord.leases.push(lease)
+    lease
+
+fn _epoch_has_active_lease(coord: MigrationCoordinatorV1, epoch: i64) -> bool:
+    for lease in coord.leases:
+        if lease.epoch == epoch:
+            return true
+    false
+
+fn _has_incompatible_lease(coord: MigrationCoordinatorV1) -> bool:
+    for lease in coord.leases:
+        if lease.exclusive:
+            return true
+    false
+
+fn migration_release_lease_v1(coord: MigrationCoordinatorV1, lease_id: i64) -> bool:
+    var kept: [RepresentationLeaseV1] = []
+    var removed = false
+    for lease in coord.leases:
+        if lease.lease_id == lease_id and not removed:
+            removed = true
+        else:
+            kept.push(lease)
+    coord.leases = kept
+    var still_pending: [i64] = []
+    for epoch in coord.pending_retirement_epochs:
+        if _epoch_has_active_lease(coord, epoch):
+            still_pending.push(epoch)
+        else:
+            coord.retired_epochs.push(epoch)
+    coord.pending_retirement_epochs = still_pending
+    removed
+
+fn migration_stage_v1(
+    coord: MigrationCoordinatorV1,
+    proposal_epoch: i64,
+    target_repr: text,
+    target_count: i64,
+    target_checksum: i64,
+    simulate_oom: bool,
+    cancel_requested: bool
+) -> Result<MigrationPlanV1, text>:
+    if proposal_epoch != coord.root.epoch:
+        return Err("stale-migration-proposal")
+    if _has_incompatible_lease(coord):
+        return Err("incompatible-exclusive-lease-blocks-migration")
+    if simulate_oom:
+        coord.active_plan = Some(MigrationPlanV1(
+            proposal_epoch: proposal_epoch,
+            target_representation: target_repr,
+            target_element_count: target_count,
+            target_checksum: target_checksum,
+            stage: MigrationStageV1.Aborted,
+            abort_reason: "oom-during-stage"
+        ))
+        return Err("oom-during-stage")
+    if cancel_requested:
+        coord.active_plan = Some(MigrationPlanV1(
+            proposal_epoch: proposal_epoch,
+            target_representation: target_repr,
+            target_element_count: target_count,
+            target_checksum: target_checksum,
+            stage: MigrationStageV1.Aborted,
+            abort_reason: "cancelled-before-publish"
+        ))
+        return Err("cancelled-before-publish")
+    val plan = MigrationPlanV1(
+        proposal_epoch: proposal_epoch,
+        target_representation: target_repr,
+        target_element_count: target_count,
+        target_checksum: target_checksum,
+        stage: MigrationStageV1.Staged,
+        abort_reason: ""
+    )
+    coord.active_plan = Some(plan)
+    Ok(plan)
+
+fn migration_validate_v1(coord: MigrationCoordinatorV1) -> Result<MigrationPlanV1, text>:
+    match coord.active_plan:
+        case None: Err("no-active-migration-plan")
+        case Some(plan):
+            if plan.stage != MigrationStageV1.Staged:
+                return Err("plan-not-in-staged-state")
+            if plan.target_element_count != coord.root.element_count or plan.target_checksum != coord.root.content_checksum:
+                coord.active_plan = Some(MigrationPlanV1(
+                    proposal_epoch: plan.proposal_epoch,
+                    target_representation: plan.target_representation,
+                    target_element_count: plan.target_element_count,
+                    target_checksum: plan.target_checksum,
+                    stage: MigrationStageV1.Aborted,
+                    abort_reason: "element-transfer-invariant-mismatch"
+                ))
+                return Err("element-transfer-invariant-mismatch")
+            val validated = MigrationPlanV1(
+                proposal_epoch: plan.proposal_epoch,
+                target_representation: plan.target_representation,
+                target_element_count: plan.target_element_count,
+                target_checksum: plan.target_checksum,
+                stage: MigrationStageV1.Validated,
+                abort_reason: ""
+            )
+            coord.active_plan = Some(validated)
+            Ok(validated)
+
+fn migration_commit_v1(coord: MigrationCoordinatorV1) -> Result<RepresentationRootV1, text>:
+    if _has_incompatible_lease(coord):
+        return Err("incompatible-exclusive-lease-blocks-migration")
+    match coord.active_plan:
+        case None: Err("no-active-migration-plan")
+        case Some(plan):
+            if plan.stage != MigrationStageV1.Validated:
+                return Err("commit-requires-validated-plan")
+            val old_epoch = coord.root.epoch
+            val next_root = RepresentationRootV1(
+                epoch: old_epoch + 1,
+                representation: plan.target_representation,
+                element_count: plan.target_element_count,
+                content_checksum: plan.target_checksum
+            )
+            coord.root = next_root
+            coord.ever_committed = true
+            coord.active_plan = Some(MigrationPlanV1(
+                proposal_epoch: plan.proposal_epoch,
+                target_representation: plan.target_representation,
+                target_element_count: plan.target_element_count,
+                target_checksum: plan.target_checksum,
+                stage: MigrationStageV1.Committed,
+                abort_reason: ""
+            ))
+            if _epoch_has_active_lease(coord, old_epoch):
+                coord.pending_retirement_epochs.push(old_epoch)
+            else:
+                coord.retired_epochs.push(old_epoch)
+            Ok(next_root)
+
+fn migration_rollback_v1(coord: MigrationCoordinatorV1) -> Result<RepresentationRootV1, text>:
+    match coord.active_plan:
+        case Some(plan):
+            if plan.stage == MigrationStageV1.Committed:
+                return Err("post-publication-blind-rollback-forbidden")
+        case None: pass
+    coord.active_plan = None
+    Ok(coord.root)
+
+export MigrationStageV1, RepresentationRootV1, MigrationPlanV1
+export RepresentationLeaseV1, MigrationCoordinatorV1
+export migration_coordinator_new_v1, migration_acquire_lease_v1, migration_release_lease_v1
+export migration_stage_v1, migration_validate_v1, migration_commit_v1, migration_rollback_v1

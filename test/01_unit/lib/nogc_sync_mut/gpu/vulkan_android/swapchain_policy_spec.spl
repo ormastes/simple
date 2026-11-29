@@ -1,0 +1,253 @@
+# @cover src/lib/nogc_sync_mut/gpu/vulkan_android/swapchain_policy.spl 90%
+# @tag: unit, gpu, vulkan, android, swapchain
+
+use std.spec.{describe, it, expect, step}
+use common.ui.android.types.{
+    AndroidSurfaceDescriptor,
+    AndroidSurfaceRotation,
+    android_surface_descriptor_new
+}
+use std.nogc_sync_mut.gpu.vulkan_android.{
+    VK_SUCCESS,
+    VK_SUBOPTIMAL_KHR,
+    VK_ERROR_OUT_OF_DATE_KHR,
+    VK_ERROR_SURFACE_LOST_KHR,
+    VK_FORMAT_R8G8B8A8_UNORM,
+    VK_FORMAT_R8G8B8A8_SRGB,
+    VK_FORMAT_B8G8R8A8_UNORM,
+    VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+    VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+    VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+    VK_PRESENT_MODE_MAILBOX_KHR,
+    VK_PRESENT_MODE_FIFO_KHR,
+    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+    VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+    VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+    VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR,
+    VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR,
+    AndroidSurfaceCapabilitiesSummary,
+    AndroidSwapchainConfig,
+    AndroidSwapchainAcquireResult,
+    AndroidVulkanWsiOps,
+    AndroidVulkanWsiSession,
+    select_android_composite_alpha,
+    select_android_surface_format,
+    select_android_present_mode,
+    select_android_swapchain_config,
+    vk_swapchain_create_info_from_config_bytes,
+    vk_verify_swapchain_create_info_bytes,
+    classify_vulkan_swapchain_result,
+    simulated_android_vulkan_wsi_ops
+}
+
+fn _out_of_date_acquire(swapchain: i64, generation: i64) -> AndroidSwapchainAcquireResult:
+    if generation == 1:
+        return classify_vulkan_swapchain_result(VK_ERROR_OUT_OF_DATE_KHR, 0)
+    AndroidSwapchainAcquireResult.OkIndex(index: 1)
+
+describe "android vulkan swapchain policy constants":
+    it "pins Vulkan format, composite alpha, present mode, and VkResult values":
+        step("Verify Vulkan WSI constant values")
+        expect(VK_FORMAT_R8G8B8A8_UNORM).to_equal(37)
+        expect(VK_FORMAT_R8G8B8A8_SRGB).to_equal(43)
+        expect(VK_FORMAT_B8G8R8A8_UNORM).to_equal(44)
+        expect(VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR).to_equal(1)
+        expect(VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR).to_equal(8)
+        expect(VK_PRESENT_MODE_MAILBOX_KHR).to_equal(1)
+        expect(VK_PRESENT_MODE_FIFO_KHR).to_equal(2)
+        expect(VK_ERROR_OUT_OF_DATE_KHR).to_equal(-1000001004)
+        expect(VK_SUBOPTIMAL_KHR).to_equal(1000001003)
+
+describe "composite alpha OPAQUE -> INHERIT fallback and format selection":
+    it "picks OPAQUE when supported and falls back to INHERIT_BIT_KHR when OPAQUE is absent":
+        step("Verify composite alpha selection fallback chain")
+        expect(select_android_composite_alpha(VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR | VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)).to_equal(VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
+        expect(select_android_composite_alpha(VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR | VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR)).to_equal(VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)
+        expect(select_android_composite_alpha(VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR)).to_equal(VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR)
+
+    it "prefers RGBA8 SRGB > RGBA8 UNORM > BGRA8 UNORM fallback":
+        step("Verify surface format priority order")
+        expect(select_android_surface_format([VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB])).to_equal(VK_FORMAT_R8G8B8A8_SRGB)
+        expect(select_android_surface_format([VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM])).to_equal(VK_FORMAT_R8G8B8A8_UNORM)
+        expect(select_android_surface_format([VK_FORMAT_B8G8R8A8_UNORM])).to_equal(VK_FORMAT_B8G8R8A8_UNORM)
+
+    it "prefers MAILBOX and falls back to FIFO":
+        step("Verify present mode selection")
+        expect(select_android_present_mode([VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_MAILBOX_KHR])).to_equal(VK_PRESENT_MODE_MAILBOX_KHR)
+        expect(select_android_present_mode([VK_PRESENT_MODE_FIFO_KHR])).to_equal(VK_PRESENT_MODE_FIFO_KHR)
+
+describe "select_android_swapchain_config":
+    it "preserves preTransform rotation bits, selects INHERIT when OPAQUE missing, and encodes valid 104B ABI":
+        step("Compute swapchain config for rotated Android surface without OPAQUE alpha")
+        val desc = android_surface_descriptor_new(4096, 1080, 2400, AndroidSurfaceRotation.Rot90, "RGBA_8888")
+        val caps = AndroidSurfaceCapabilitiesSummary(
+            min_image_count: 2,
+            max_image_count: 3,
+            current_width: 2400,
+            current_height: 1080,
+            current_transform_bits: VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR,
+            supported_composite_alpha_bits: VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+            supported_usage_bits: VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+        )
+        val cfg = select_android_swapchain_config(
+            caps,
+            [VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB],
+            [VK_PRESENT_MODE_FIFO_KHR],
+            desc
+        )
+        expect(cfg.min_image_count).to_equal(3)
+        expect(cfg.image_format).to_equal(VK_FORMAT_R8G8B8A8_SRGB)
+        expect(cfg.width).to_equal(2400)
+        expect(cfg.height).to_equal(1080)
+        expect(cfg.pre_transform).to_equal(VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR)
+        expect(cfg.composite_alpha).to_equal(VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)
+        expect(cfg.present_mode).to_equal(VK_PRESENT_MODE_FIFO_KHR)
+        expect(cfg.clipped).to_equal(true)
+
+        val abi_bytes = vk_swapchain_create_info_from_config_bytes(9999, cfg, 0)
+        expect(vk_verify_swapchain_create_info_bytes(
+            abi_bytes,
+            9999,
+            2400,
+            1080,
+            VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+            VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR
+        )).to_equal(true)
+
+    it "falls back to descriptor rotation and dimensions when capabilities transform or extent are zero":
+        step("Verify descriptor fallback for transform and extent")
+        val desc = android_surface_descriptor_new(4096, 1440, 3120, AndroidSurfaceRotation.Rot270, "RGBA_8888")
+        val caps = AndroidSurfaceCapabilitiesSummary(
+            min_image_count: 2,
+            max_image_count: 0,
+            current_width: 0,
+            current_height: 0,
+            current_transform_bits: 0,
+            supported_composite_alpha_bits: VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+            supported_usage_bits: VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+        )
+        val cfg = select_android_swapchain_config(caps, [], [], desc)
+        expect(cfg.width).to_equal(1440)
+        expect(cfg.height).to_equal(3120)
+        expect(cfg.pre_transform).to_equal(VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR)
+        expect(cfg.composite_alpha).to_equal(VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
+        expect(cfg.present_mode).to_equal(VK_PRESENT_MODE_FIFO_KHR)
+
+describe "classify_vulkan_swapchain_result":
+    it "maps VK_SUCCESS, VK_SUBOPTIMAL_KHR, OUT_OF_DATE, SURFACE_LOST, and errors":
+        step("Classify Vulkan acquire/present results")
+        match classify_vulkan_swapchain_result(VK_SUCCESS, 2):
+            case AndroidSwapchainAcquireResult.OkIndex(idx):
+                expect(idx).to_equal(2)
+            case _:
+                expect(false).to_equal(true)
+
+        match classify_vulkan_swapchain_result(VK_SUBOPTIMAL_KHR, 1):
+            case AndroidSwapchainAcquireResult.Suboptimal(idx):
+                expect(idx).to_equal(1)
+            case _:
+                expect(false).to_equal(true)
+
+        var got_recreate: bool = false
+        match classify_vulkan_swapchain_result(VK_ERROR_OUT_OF_DATE_KHR, 0):
+            case AndroidSwapchainAcquireResult.NeedRecreate:
+                got_recreate = true
+            case _:
+                got_recreate = false
+        expect(got_recreate).to_equal(true)
+
+        var got_surface_lost: bool = false
+        match classify_vulkan_swapchain_result(VK_ERROR_SURFACE_LOST_KHR, 0):
+            case AndroidSwapchainAcquireResult.SurfaceLost:
+                got_surface_lost = true
+            case _:
+                got_surface_lost = false
+        expect(got_surface_lost).to_equal(true)
+
+        match classify_vulkan_swapchain_result(-4, 0):
+            case AndroidSwapchainAcquireResult.Error(msg):
+                expect(msg).to_contain("-4")
+            case _:
+                expect(false).to_equal(true)
+
+describe "AndroidVulkanWsiSession injectable lifecycle":
+    it "runs create -> OUT_OF_DATE -> recreate -> acquire -> present -> suspend -> destroy":
+        step("Exercise AndroidVulkanWsiSession with injected NeedRecreate on generation 1")
+        val base_ops = simulated_android_vulkan_wsi_ops()
+        val ops = AndroidVulkanWsiOps(
+            create_surface_fn: base_ops.create_surface_fn,
+            query_caps_fn: base_ops.query_caps_fn,
+            query_formats_fn: base_ops.query_formats_fn,
+            query_present_modes_fn: base_ops.query_present_modes_fn,
+            create_swapchain_fn: base_ops.create_swapchain_fn,
+            acquire_next_image_fn: _out_of_date_acquire,
+            present_fn: base_ops.present_fn,
+            destroy_swapchain_fn: base_ops.destroy_swapchain_fn,
+            destroy_surface_fn: base_ops.destroy_surface_fn
+        )
+
+        val desc = android_surface_descriptor_new(4096, 1080, 2400, AndroidSurfaceRotation.Rot0, "RGBA_8888")
+        var session = match AndroidVulkanWsiSession.create(desc, ops):
+            case Ok(s): s
+            case Err(e):
+                expect(e).to_equal("")
+                return
+        expect(session.generation).to_equal(1)
+        expect(session.recreate_count).to_equal(0)
+        expect(session.surface_handle).to_equal(5096)
+        expect(session.swapchain_handle).to_equal(7000)
+
+        val first_acq = session.acquire_next_image()
+        var first_need_recreate: bool = false
+        match first_acq:
+            case AndroidSwapchainAcquireResult.NeedRecreate:
+                first_need_recreate = true
+            case _:
+                first_need_recreate = false
+        expect(first_need_recreate).to_equal(true)
+
+        val rotated_desc = android_surface_descriptor_new(4096, 2400, 1080, AndroidSurfaceRotation.Rot90, "RGBA_8888")
+        val rec_res = session.recreate(rotated_desc)
+        match rec_res:
+            case Ok(new_cfg):
+                expect(new_cfg.composite_alpha).to_equal(VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)
+            case Err(e):
+                expect(e).to_equal("")
+        expect(session.generation).to_equal(2)
+        expect(session.recreate_count).to_equal(1)
+        expect(session.swapchain_handle).to_equal(7001)
+
+        val second_acq = session.acquire_next_image()
+        var acquired_idx: i64 = -1
+        match second_acq:
+            case AndroidSwapchainAcquireResult.OkIndex(idx):
+                acquired_idx = idx
+            case _:
+                expect(false).to_equal(true)
+        expect(acquired_idx).to_equal(1)
+
+        val pres_res = session.present(acquired_idx)
+        match pres_res:
+            case AndroidSwapchainAcquireResult.OkIndex(idx):
+                expect(idx).to_equal(1)
+            case _:
+                expect(false).to_equal(true)
+        expect(session.present_count).to_equal(1)
+
+        match session.suspend():
+            case Ok(_): expect(session.suspended).to_equal(true)
+            case Err(e): expect(e).to_equal("")
+        expect(session.swapchain_handle).to_equal(0)
+
+        match session.acquire_next_image():
+            case AndroidSwapchainAcquireResult.Error(msg):
+                expect(msg).to_contain("suspended")
+            case _:
+                expect(false).to_equal(true)
+
+        match session.destroy():
+            case Ok(_):
+                expect(session.surface_handle).to_equal(0)
+                expect(session.swapchain_handle).to_equal(0)
+            case Err(e):
+                expect(e).to_equal("")

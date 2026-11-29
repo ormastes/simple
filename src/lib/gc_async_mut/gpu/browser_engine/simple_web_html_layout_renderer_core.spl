@@ -188,6 +188,69 @@ fn presentational_size_px(node: HNode, raw: text) -> text:
             return raw + "px"
     parse_int(raw).to_text() + "px"
 
+# Strong right-to-left codepoints (UAX #9 bidi class R / AL): Hebrew, Arabic,
+# Syriac, Thaana, NKo, Samaritan, Mandaic, their presentation forms, and the
+# supplementary RTL blocks.
+fn bidi_cp_is_rtl(cp: i64) -> bool:
+    (cp >= 0x0590 and cp <= 0x08FF) or (cp >= 0xFB1D and cp <= 0xFDFF) or
+        (cp >= 0xFE70 and cp <= 0xFEFF) or (cp >= 0x10800 and cp <= 0x10FFF) or
+        (cp >= 0x1E800 and cp <= 0x1EFFF)
+
+# No strong direction: ASCII spaces and punctuation, Latin-1 punctuation and
+# signs, General Punctuation (incl. U+2022). Letters and digits are strong.
+fn bidi_cp_is_neutral(cp: i64) -> bool:
+    if cp < 0x80:
+        val alnum = (cp >= 48 and cp <= 57) or (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122)
+        return not alnum
+    (cp >= 0xA0 and cp <= 0xBF) or cp == 0xD7 or cp == 0xF7 or (cp >= 0x2000 and cp <= 0x206F)
+
+# HTML 3.2.6.1: `dir=auto` skips descendant subtrees rooted at <bdi>, <script>,
+# <style>, <textarea>, or any element carrying an explicit valid `dir` attribute
+# (`ltr`, `rtl`, or `auto`, matched whole and ASCII case-insensitively).
+fn dir_auto_skips_subtree(node: HNode) -> bool:
+    if node.tag == "bdi" or node.tag == "textarea" or node.tag == "script" or node.tag == "style":
+        return true
+    if node.attrs_raw.len() == 0:
+        return false
+    val dir = attr_value_by_key(node.attrs_raw, "dir=").lower()
+    dir == "ltr" or dir == "rtl" or dir == "auto"
+
+# `dir=auto` (HTML 3.2.6.1): the direction of the first strong character of
+# the element's descendant text, `rtl` for R/AL, `ltr` for a letter, and `ltr`
+# when there is none. Digits are weak, so they do not decide it. The value
+# is matched whole, never trimmed (Chrome 159 treats " auto " as invalid).
+fn dir_auto_decls(nodes: [HNode], i: i32) -> text:
+    if attr_value_by_key(nodes[i].attrs_raw, "dir=").lower() != "auto":
+        return ""
+    val n = nodes.len()
+    var j = i + 1
+    var skip_root: i32 = -1
+    while j < n:  # cpu-lane-loop-ok: walks ONE dir=auto element's preorder subtree to its first strong character; bound is the subtree size
+        var up = nodes[j].parent
+        var in_skip = false
+        while up > i:  # cpu-lane-loop-ok: ancestor climb to test subtree membership; bound is the tree depth
+            if up == skip_root:
+                in_skip = true
+            up = nodes[up].parent
+        if up != i:
+            break
+        if in_skip:
+            j = j + 1
+            continue
+        skip_root = -1
+        if nodes[j].tag != "#text":
+            if dir_auto_skips_subtree(nodes[j]):
+                skip_root = j
+        else:
+            for cp in text_codepoints(nodes[j].text_data):
+                if bidi_cp_is_rtl(cp):
+                    return "direction:rtl;"
+                val digit = cp >= 48 and cp <= 57
+                if not bidi_cp_is_neutral(cp) and not digit:
+                    return "direction:ltr;"
+        j = j + 1
+    "direction:ltr;"
+
 fn presentational_attr_decls(node: HNode) -> text:
     if node.attrs_raw.len() == 0:
         return ""
@@ -233,8 +296,8 @@ fn presentational_attr_decls(node: HNode) -> text:
     # HTML 15.3.3 UA sheet: [dir=rtl i] { direction: rtl } and [dir=ltr i]
     # { direction: ltr }, below every author rule like the hints above.
     # The value is matched whole, ASCII case-insensitively, never trimmed:
-    # Chrome 159 computes ltr for dir=" rtl ". dir=auto (first strong
-    # character) is not modelled.
+    # Chrome 159 computes ltr for dir=" rtl ". dir=auto is resolved by
+    # dir_auto_decls (first strong character of the descendant text).
     val dir = attr_value_by_key(node.attrs_raw, "dir=").lower()
     if dir == "rtl" or dir == "ltr":
         out = out + "direction:" + dir + ";"
@@ -1163,7 +1226,9 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
             if trace_stages:
                 print "[layout-trace] style_stage=tag-defaults-ready index={i} display={st.display}"
                 print "[layout-trace] style_stage=attrs-ready index={i} attrs_len={nd.attrs_raw.len()}"
-            val pres_decls = presentational_attr_decls(nd)
+            var pres_decls = presentational_attr_decls(nd)
+            if nd.attrs_raw.len() > 0 and nd.attrs_raw.contains("auto"):
+                pres_decls = pres_decls + dir_auto_decls(nodes, i)
             if trace_stages:
                 print "[layout-trace] style_stage=presentational-ready index={i} decls_len={pres_decls.len()}"
             if pres_decls.len() > 0:

@@ -25,12 +25,15 @@ use compiler.core.ast_stmt.{STMT_CONTINUE, STMT_DEFER, STMT_ERRDEFER, STMT_EXPR,
 use compiler.core.ast_stmt.{STMT_IF, STMT_LABELED_LOOP, STMT_MATCH, STMT_RECEIVE, STMT_RETURN}
 use compiler.core.ast_stmt.{STMT_VAL_DECL, STMT_VAR_DECL, STMT_WHILE}
 use compiler.core.{stmt_body_len, stmt_body_at, stmt_get_body, stmt_get_expr, stmt_get_name, stmt_get_span, stmt_get_tag, stmt_get_type}
-use compiler.core.interpreter.eval.{EVAL_STMT_COMPTIME, EVAL_STMT_LAZY_VAL_DECL, EVAL_STMT_STATIC_FOR, coverage_owner_file, coverage_span_decision_id, interp_coverage_enabled}
-use compiler.core.interpreter.eval.{eval_block, eval_stmt_body_block, eval_break_label, eval_breaking, eval_continue_label, eval_continuing}
-use compiler.core.interpreter.eval.{eval_control_condition, eval_current_decl_id, eval_defer_depth, eval_defer_depths, eval_defer_eids}
-use compiler.core.interpreter.eval.{eval_errdefer_depths, eval_errdefer_eids, eval_expr, eval_had_error, eval_option_binding_value}
-use compiler.core.interpreter.eval.{eval_return_value, eval_returning, eval_set_error, eval_warnings, match_pattern}
-use compiler.core.interpreter.eval.{eval_ignored_return_sid_mark, eval_ignored_return_sid_seen, eval_match_stmt_memo_get, eval_match_stmt_memo_put, match_stmt_memo_found}
+use compiler.core.interpreter.eval_state.{EVAL_STMT_COMPTIME, EVAL_STMT_LAZY_VAL_DECL, EVAL_STMT_STATIC_FOR}
+use compiler.core.interpreter.eval_state.{eval_break_label, eval_breaking, eval_continue_label, eval_continuing}
+use compiler.core.interpreter.eval_state.{eval_current_decl_id, eval_defer_depth, eval_defer_depths, eval_defer_eids}
+use compiler.core.interpreter.eval_state.{eval_errdefer_depths, eval_errdefer_eids, eval_had_error}
+use compiler.core.interpreter.eval_state.{eval_return_value, eval_returning, eval_warnings, match_stmt_memo_found}
+use compiler.core.interpreter.eval.{coverage_owner_file, coverage_span_decision_id, interp_coverage_enabled}
+use compiler.core.interpreter.eval.{eval_block, eval_stmt_body_block, eval_control_condition, eval_expr}
+use compiler.core.interpreter.eval.{eval_option_binding_value, eval_set_error, eval_set_error_at, match_pattern}
+use compiler.core.interpreter.eval.{eval_ignored_return_sid_mark, eval_ignored_return_sid_seen, eval_match_stmt_memo_get, eval_match_stmt_memo_put}
 use compiler.core.interpreter.eval.{pattern_is_wildcard_catch, record_control_decision, val_enum_variant_name, val_is_boxed_enum}
 use compiler.core.interpreter.eval_tables.{check_match_exhaustive, func_lookup_return_type, infer_match_enum_type, match_fallthrough_get_abort, must_use_critical_mode}
 use compiler.common.must_use_policy.{must_use_r9_marked_lines, must_use_r9_critical_lines}
@@ -39,6 +42,8 @@ use compiler.core.interpreter.ops.{ops_get_error, val_compound_op}
 use compiler.core.types.{span_col, span_is_valid, span_line, span_start}
 use compiler.core.types.{type_tag_name}
 use compiler.core.ast_types.{CoreExpr, CoreStmt, CoreDecl}
+use compiler.core.interpreter.value_places.{eval_prepare_value_place}
+use compiler.core.interpreter._EvalOps.call_method_eval.{eval_forward_struct_field_write}
 use compiler.core.ast.{stmt_is_if_val_decl}
 use compiler.core.interpreter.env.*
 use compiler.core.interpreter.value.*
@@ -155,7 +160,7 @@ pub fn eval_stmt(sid: i64) -> i64:
         return snapshot
 
     eval_set_error("unsupported statement kind: " + "{tag}")
-    -1
+    return -1
 
 fn eval_stmt_expr(sid: i64) -> i64:
     val eid = stmt_get_expr(sid)
@@ -312,7 +317,9 @@ fn eval_stmt_assign(sid: i64) -> i64:
     if target_tag == EXPR_FIELD_ACCESS:
         val base_eid = expr_get_left(target_eid)
         val field_name = expr_get_str(target_eid)
-        val base_val = eval_mutable_value_place(base_eid)
+        val base_place = eval_prepare_value_place(base_eid)
+        if eval_had_error: return -1
+        val base_val = base_place.mutable_value()
         if eval_had_error: return -1
         if val_is_struct(base_val):
             # S1 copy-site 4 (struct field store): storing a value-type struct
@@ -333,6 +340,9 @@ fn eval_stmt_assign(sid: i64) -> i64:
                 val_struct_set_field_idx(base_val, fi2, store_val)
                 expr_owner_int_set(target_eid, fi2)
                 return store_val
+            val fwd_w2 = eval_forward_struct_field_write(base_place, base_val, field_name, store_val)
+            if fwd_w2 != -2:
+                return fwd_w2
             eval_set_error("no field '" + field_name + "' on struct " + val_get_struct_name(base_val))
             return new_val
 
@@ -360,7 +370,7 @@ fn eval_stmt_assign(sid: i64) -> i64:
         return -1
 
     eval_set_error("invalid assignment target")
-    -1
+    return -1
 
 fn eval_stmt_compound_assign(sid: i64) -> i64:
     # Field accessors, not stmt_get/expr_get (see eval_stmt).
@@ -390,7 +400,7 @@ fn eval_stmt_compound_assign(sid: i64) -> i64:
         if new_val < 0:
             val err = ops_get_error()
             if err != "":
-                eval_set_error(err)
+                eval_set_error_at(err, stmt_get_span(sid))
             return -1
         env_assign(name, new_val)
         # LOAD_FAST: eval_ident reads the resolver's fast-local slot before the
@@ -405,7 +415,7 @@ fn eval_stmt_compound_assign(sid: i64) -> i64:
         return new_val
 
     eval_set_error("invalid compound assignment target")
-    -1
+    return -1
 
 fn eval_stmt_return(sid: i64) -> i64:
     val value_eid = stmt_get_expr(sid)
@@ -603,7 +613,7 @@ fn eval_stmt_for(sid: i64) -> i64:
         return last_val3
 
     eval_set_error("cannot iterate over " + val_kind_name(val_get_kind(iterable)))
-    -1
+    return -1
 
 # static_for — at interpreter level behaves like a regular for loop.
 # Compile-time unrolling is a future compiler-phase optimization.
@@ -646,7 +656,7 @@ fn eval_stmt_static_for(sid: i64) -> i64:
         return sf_last_val
 
     eval_set_error("static_for: cannot iterate over " + val_kind_name(val_get_kind(sf_iterable)))
-    -1
+    return -1
 
 fn eval_stmt_comptime(sid: i64) -> i64:
     # Execute the body statements immediately (they run at module-load time)

@@ -539,6 +539,7 @@ impl Lowerer {
                 }
             }
             Node::Enum(e) => {
+                self.check_not_builtin_type_name("enum", &e.name, &e.attributes)?;
                 let variants: Vec<_> = e
                     .variants
                     .iter()
@@ -608,6 +609,7 @@ impl Lowerer {
                 self.register_record_unit_scalar(u);
             }
             Node::ClassAlias(ca) => {
+                self.check_not_builtin_type_name("type", &ca.name, &[])?;
                 // Register class/struct/enum alias mapping
                 self.register_type_alias_mapping(ca.name.clone(), ca.target.clone());
 
@@ -2181,6 +2183,7 @@ impl Lowerer {
         // `use m.{f as g}` resolves `g` instead of emitting an unresolved
         // external symbol. Must run before any expression is lowered.
         self.collect_flattened_import_aliases(ast_module);
+        self.validate_user_type_declarations(ast_module)?;
         // Same-named structs/classes of different flattened modules get
         // owner-exact identities (needs the import bindings collected above).
         let qualified_structs = self.qualify_flattened_structs(ast_module);
@@ -2769,6 +2772,7 @@ impl Lowerer {
         // `use m.{f as g}` resolves `g` instead of emitting an unresolved
         // external symbol. Must run before any expression is lowered.
         self.collect_flattened_import_aliases(ast_module);
+        self.validate_user_type_declarations(ast_module)?;
         // Same-named structs/classes of different flattened modules get
         // owner-exact identities (needs the import bindings collected above).
         let qualified_structs = self.qualify_flattened_structs(ast_module);

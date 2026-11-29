@@ -1,7 +1,6 @@
 # Windows explicit primary terminal request v4
 
-Status: **SOURCE-ONLY NOT_RUN**. No compiler, build, specification, native
-Windows process, Docker create/start/attach or terminal resize was executed.
+Status: **PASS (7/7, Rust bootstrap seed interpreter)** — executed on Windows x64 (`NT 10.0.26300.0`) via `simple-local-20261129a.exe --mode=interpreter` (exit `0`). **Not self-hosted native qualification**; native Windows binary/terminal qualification remains pending. See [Windows x64 Qualification Report](../../../../../09_report/orchestrator_caret_windows_qualification_20261129.md).
 
 Typed WindowsDockerRequestV1 now includes terminal_tty and stdin_open, both
 default false. A request with either true uses canonical SDN version4 with both

@@ -1,0 +1,72 @@
+// Dense packed binary16 operands materialized from admitted strided views.
+// Three disjoint ranges in one storage buffer: left, right, and FP32 output.
+#version 450
+
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) buffer TileWords { uint words[]; } tile;
+layout(push_constant, std430) uniform TileParameters {
+    uint rows;
+    uint columns;
+    uint inner;
+    uint rightWord;
+    uint outputWord;
+    uint innerStep;
+    uint relu;
+    uint tileRows;
+    uint tileColumns;
+} params;
+
+// Bit-exact widening, including signed zeros, half subnormals, and NaNs.
+float readHalf(uint baseWord, uint halfIndex) {
+    uint packedWord = tile.words[baseWord + (halfIndex >> 1u)];
+    uint bits = (packedWord >> (16u * (halfIndex & 1u))) & 0xffffu;
+    uint sign = (bits & 0x8000u) << 16u;
+    uint exponent = (bits >> 10u) & 31u;
+    uint fraction = bits & 1023u;
+    if (exponent == 0u) {
+        if (fraction == 0u) {
+            return uintBitsToFloat(sign);
+        }
+        int topBit = findMSB(fraction);
+        uint normalized = fraction << uint(10 - topBit);
+        return uintBitsToFloat(sign | (uint(topBit + 103) << 23u) |
+            ((normalized & 1023u) << 13u));
+    }
+    if (exponent == 31u) {
+        uint payload = fraction == 0u ? 0u : (fraction << 13u) | 0x400000u;
+        return uintBitsToFloat(sign | 0x7f800000u | payload);
+    }
+    return uintBitsToFloat(sign | ((exponent + 112u) << 23u) | (fraction << 13u));
+}
+
+void main() {
+    uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint cell = group * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+    if (cell >= params.rows * params.columns) {
+        return;
+    }
+    uint rowSpan = params.tileRows * params.columns;
+    uint rowOrigin = (cell / rowSpan) * params.tileRows;
+    uint actualRows = min(params.tileRows, params.rows - rowOrigin);
+    uint withinRow = cell % rowSpan;
+    uint columnSpan = actualRows * params.tileColumns;
+    uint columnOrigin = (withinRow / columnSpan) * params.tileColumns;
+    uint actualColumns = min(params.tileColumns, params.columns - columnOrigin);
+    uint withinTile = withinRow % columnSpan;
+    uint row = rowOrigin + withinTile / actualColumns;
+    uint column = columnOrigin + withinTile % actualColumns;
+    precise float sum = 0.0;
+    for (uint start = 0u; start < params.inner;) {
+        uint end = start + min(params.innerStep, params.inner - start);
+        for (uint index = start; index < end; ++index) {
+            precise float product = readHalf(0u, row * params.inner + index) *
+                readHalf(params.rightWord, index * params.columns + column);
+            sum = sum + product;
+        }
+        start = end;
+    }
+    if (params.relu != 0u && sum < 0.0) {
+        sum = 0.0;
+    }
+    tile.words[params.outputWord + row * params.columns + column] = floatBitsToUint(sum);
+}

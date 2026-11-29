@@ -1938,6 +1938,17 @@ GPU_CALL0(int64_t, rt_vulkan_is_available, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan
 GPU_CALL0(int64_t, rt_vulkan_device_count, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_provider_device_count", 0)
 GPU_CALL0(int32_t, rt_vk_available, SIMPLE_GPU_BACKEND_VULKAN, "rt_vk_provider_available", 0)
 GPU_CALL0(int64_t, rt_vulkan_init, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_init", 0)
+
+int64_t rt_vulkan_selected_device_fp32_controls_v1(int64_t expected_token) {
+    typedef int64_t (*Fn)(int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(SIMPLE_GPU_BACKEND_VULKAN,
+            "rt_vulkan_selected_device_fp32_controls_v1", &pin)) return 0;
+    result = ((Fn)pin.symbol)(expected_token);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
 /* Async-session revision 1 is an OPTIONAL extension of provider ABI v1.
  * Older core-v1 providers remain usable; partial async surfaces cannot admit
  * a session. Keep core required symbols unchanged. */

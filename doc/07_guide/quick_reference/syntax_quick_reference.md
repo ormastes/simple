@@ -1235,6 +1235,27 @@ x ?? y      # Null coalescing
 x.?         # Existence check (is present/non-empty)
 ```
 
+### Multi-line Operator Continuation
+
+Owner decision 2026-11-29 (`parser_same_indent_leading_operator_continuation_2026-08-17`):
+a line starting with ANY binary operator (`+`, `-`, `*`, `/`, `%`, `**`, `|>`, `and`, `or`, comparison/equality ops, `??`, `as`, bitwise/shift ops, etc.) at the **same indent** (or deeper indent) as the previous expression line continues that expression.
+
+```text
+val msg = "DirtyRect(sid=" + r.surface_id.to_text()
++ " x=" + r.x.to_text()
++ " y=" + r.y.to_text()
+
+# Standalone negative return at the same indent must use `return -1`
+# (otherwise `-1` continues the previous expression line):
+fn find_idx(c: text) -> i64:
+    if c == "f": return 15
+    return -1
+
+# Deref assignment immediately after an expression line at the same indent
+# must be parenthesized so `*` is not parsed as binary multiplication:
+(*ptr) = value
+```
+
 ---
 
 ## Pipeline Operators

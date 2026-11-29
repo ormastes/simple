@@ -1,4 +1,5 @@
 use std.spec
+use std.nogc_sync_mut.fs.host_path.host_path_is_absolute
 use app.orchestrator.controller_gateway_v1.*
 use app.orchestrator.local_controller.orchestrator_local_input_command_v1
 use app.orchestrator.execution.orchestrator_execution_input_command_v2
@@ -23,12 +24,15 @@ use std.nogc_sync_mut.orchestration.controller_dispatch_owner_v3.{controller_dis
 use std.nogc_sync_mut.orchestration.host_linux_service_agent_v4.{HostAgentInvokeRequestV4,
     host_agent_invoke_request_encode_v4}
 
+# Host-aware path prefix: Windows rejects bare leading "/" as drive-relative.
+val FIXTURE_ROOT = if host_path_is_absolute("/tmp"): "" else: "C:"
+
 fn gateway_request_v1(action: text = "inspect") -> ControllerGatewayRequestV1:
     ControllerGatewayRequestV1(action: action, controller_id: "controller-a", request_uid: "request-a",
         source: "", ns: "", name: "", source_digest: "")
 
 fn gateway_config_v1(actions: [text]) -> ControllerGatewayConfigV1:
-    ControllerGatewayConfigV1(state_root: "/private/controller-a", controller_id: "controller-a", allowed_actions: actions)
+    ControllerGatewayConfigV1(state_root: FIXTURE_ROOT + "/private/controller-a", controller_id: "controller-a", allowed_actions: actions)
 
 fn gateway_invoke_fixture_v1(run_id: text, action: text = "agent-invoke") -> ControllerGatewayRequestV1:
     var request = gateway_request_v1(action)
@@ -53,9 +57,9 @@ fn gateway_ssh_selection_v1(transport: text) -> ResolvedServerV1:
 describe "Typed selected-server controller boundary":
     it "requires an independent target grant and the canonical invocation for this run":
         val action = HOST_AGENT_PANE_TARGET_SUB_V6
-        val profile = "version: 1\nstateRoot: /private/controller\ncontrollerId: controller-a\nallowedActions: [agent-pane-target]\n"
+        val profile = "version: 1\nstateRoot: \"" + FIXTURE_ROOT + "/private/controller\"\ncontrollerId: controller-a\nallowedActions: [agent-pane-target]\n"
         expect(controller_gateway_config_decode_v1(profile).unwrap_err()).to_equal("controller-gateway-agent-pane-target-profile")
-        val pinned = profile + "dispatchRoot: /private/dispatch\ndispatchConfigDigest: \"" + "a".repeat(64) + "\"\n"
+        val pinned = profile + "dispatchRoot: \"" + FIXTURE_ROOT + "/private/dispatch\"\ndispatchConfigDigest: \"" + "a".repeat(64) + "\"\n"
         val installed = controller_gateway_config_decode_v1(pinned).unwrap()
         val request = gateway_invoke_fixture_v1("request-a", action)
         val source = controller_gateway_request_encode_v1(request).unwrap()
@@ -93,9 +97,9 @@ describe "Typed selected-server controller boundary":
         expect(unknown.output.contains("remote invocation bytes")).to_equal(false)
 
     it "requires a separate installed pane grant and rejects swapping claim and read":
-        val profile = "version: 1\nstateRoot: /private/controller\ncontrollerId: controller-a\nallowedActions: [agent-pane]\n"
+        val profile = "version: 1\nstateRoot: \"" + FIXTURE_ROOT + "/private/controller\"\ncontrollerId: controller-a\nallowedActions: [agent-pane]\n"
         expect(controller_gateway_config_decode_v1(profile).unwrap_err()).to_equal("controller-gateway-agent-pane-profile")
-        val pinned = profile + "dispatchRoot: /private/dispatch\ndispatchConfigDigest: \"" + "a".repeat(64) + "\"\n"
+        val pinned = profile + "dispatchRoot: \"" + FIXTURE_ROOT + "/private/dispatch\"\ndispatchConfigDigest: \"" + "a".repeat(64) + "\"\n"
         val config = controller_gateway_config_decode_v1(pinned).unwrap()
         for action in ["agent-pane-claim", "agent-pane-read"]:
             val read_id = if action == "agent-pane-read": 1 else: 0
@@ -170,11 +174,11 @@ describe "Typed selected-server controller boundary":
         expect(error.output).to_equal("legacy controller refusal")
 
     it "requires separately installed dispatch pins for the opt-in attachment gateway":
-        val profile = "version: 1\nstateRoot: /private/controller\ncontrollerId: controller-a\nallowedActions: [agent-attachment]\n"
+        val profile = "version: 1\nstateRoot: \"" + FIXTURE_ROOT + "/private/controller\"\ncontrollerId: controller-a\nallowedActions: [agent-attachment]\n"
         expect(controller_gateway_config_decode_v1(profile).unwrap_err()).to_equal("controller-gateway-attachment-profile")
-        val pinned = profile + "dispatchRoot: /private/dispatch\ndispatchConfigDigest: \"" + "a".repeat(64) + "\"\n"
+        val pinned = profile + "dispatchRoot: \"" + FIXTURE_ROOT + "/private/dispatch\"\ndispatchConfigDigest: \"" + "a".repeat(64) + "\"\n"
         val config = controller_gateway_config_decode_v1(pinned).unwrap()
-        expect(config.dispatch_root).to_equal("/private/dispatch")
+        expect(config.dispatch_root).to_equal(FIXTURE_ROOT + "/private/dispatch")
         expect(config.dispatch_config_digest).to_equal("a".repeat(64))
 
     it "restricts attachment requests to exact operation IDs and an installed action grant":
@@ -212,7 +216,7 @@ describe "Typed selected-server controller boundary":
             expect(controller_dispatch_host_effect_key_v3("request-a", sub)).to_equal(legacy)
 
     it "requires independent invoke opt-in and correlates the canonical immutable frame":
-        val profile = "version: 1\nstateRoot: /private/controller\ncontrollerId: controller-a\nallowedActions: [agent-invoke]\n"
+        val profile = "version: 1\nstateRoot: \"" + FIXTURE_ROOT + "/private/controller\"\ncontrollerId: controller-a\nallowedActions: [agent-invoke]\n"
         expect(controller_gateway_config_decode_v1(profile).unwrap_err()).to_equal("controller-gateway-agent-invoke-profile")
         expect(controller_gateway_request_encode_v1(gateway_invoke_fixture_v1("another-run")).unwrap_err()).to_equal("controller-gateway-agent-invoke-operation")
         var request = gateway_invoke_fixture_v1("request-a")
@@ -262,11 +266,12 @@ describe "Typed selected-server controller boundary":
         expect(unsupported.reply.unwrap().output).to_contain("server-consumer-transport-unsupported")
 
     it "REQ-002 decodes quoted host schema and endpoint path exactly once":
-        val source = "host_config:\n  schema: \"simple-host-config-v1\"\n  server_config: \"/private/servers.sdn\"\nother:\n  server_config: /wrong/servers.sdn\n"
-        expect(server_host_reference_v1(source).unwrap()).to_equal("/private/servers.sdn")
+        val expected = FIXTURE_ROOT + "/private/servers.sdn"
+        val source = "host_config:\n  schema: \"simple-host-config-v1\"\n  server_config: \"" + expected + "\"\nother:\n  server_config: " + FIXTURE_ROOT + "/wrong/servers.sdn\n"
+        expect(server_host_reference_v1(source).unwrap()).to_equal(expected)
 
     it "REQ-002 rejects explicitly selected foreign host schema":
-        expect(server_host_reference_validate_v1("host_config:\n  schema: foreign\n  server_config: /private/servers.sdn\n").unwrap_err()).to_equal("server-host-config-schema")
+        expect(server_host_reference_validate_v1("host_config:\n  schema: foreign\n  server_config: \"" + FIXTURE_ROOT + "/private/servers.sdn\"\n").unwrap_err()).to_equal("server-host-config-schema")
 
     it "REQ-002 rejects nontext and relative host server references":
         expect(server_host_reference_validate_v1("host_config:\n  server_config: 7\n").unwrap_err()).to_equal("server-host-config-path")
@@ -275,9 +280,10 @@ describe "Typed selected-server controller boundary":
     it "REQ-002 reads the endpoint from a generated host file whose other keys are tolerant values":
         # scripts/setup/host-env.shs --init writes `cpu_features: a,b,c` unquoted;
         # host_config.spl owns that key. Only schema/server_config are decoded here.
+        val expected = FIXTURE_ROOT + "/private/servers.sdn"
         val generated = "# generated\nhost_config:\n  schema: simple-host-config-v1\n  max_threads: 20\n  # worker_mem_mib: 3300\n  cpu_features: neon,sve,sve2\n  llvm_root: /opt/llvm\n  gpu: on\n"
         expect(server_host_reference_v1(generated).unwrap()).to_equal("")
-        expect(server_host_reference_v1(generated + "  server_config: \"/private/servers.sdn\"\n").unwrap()).to_equal("/private/servers.sdn")
+        expect(server_host_reference_v1(generated + "  server_config: \"" + expected + "\"\n").unwrap()).to_equal(expected)
 
     it "REQ-002 still rejects a malformed endpoint beside tolerant host values":
         val prefix = "host_config:\n  cpu_features: neon,sve\n"
@@ -286,12 +292,13 @@ describe "Typed selected-server controller boundary":
         expect(server_host_reference_validate_v1(prefix + "  server_config: servers.sdn\n").unwrap_err()).to_equal("server-host-config-path")
 
     it "REQ-002 takes the endpoint only from a direct host_config child":
-        val nested = "host_config:\n  cpu_features: neon,sve\n  cache:\n    server_config: /evil/servers.sdn\n"
+        val expected = FIXTURE_ROOT + "/private/servers.sdn"
+        val nested = "host_config:\n  cpu_features: neon,sve\n  cache:\n    server_config: \"" + FIXTURE_ROOT + "/evil/servers.sdn\"\n"
         expect(server_host_reference_v1(nested).unwrap()).to_equal("")
-        val commented = "host_config:  # user file\n  server_config: /private/servers.sdn\n"
-        expect(server_host_reference_v1(commented).unwrap()).to_equal("/private/servers.sdn")
-        val quoted_key = "host_config:\n  cpu_features: neon,sve\n  \"server_config\": \"/private/servers.sdn\"\n"
-        expect(server_host_reference_v1(quoted_key).unwrap()).to_equal("/private/servers.sdn")
+        val commented = "host_config:  # user file\n  server_config: \"" + expected + "\"\n"
+        expect(server_host_reference_v1(commented).unwrap()).to_equal(expected)
+        val quoted_key = "host_config:\n  cpu_features: neon,sve\n  \"server_config\": \"" + expected + "\"\n"
+        expect(server_host_reference_v1(quoted_key).unwrap()).to_equal(expected)
 
     it "REQ-004 rejects malformed remote success payload":
         val source = controller_gateway_request_encode_v1(gateway_request_v1()).unwrap()
@@ -372,13 +379,27 @@ describe "Typed selected-server controller boundary":
         expect(reply.output).to_contain("invalid-local-command-arguments")
 
     it "REQ-002 rejects duplicate gateway policy operations":
-        val source = "version: 1\nstateRoot: /private/controller\ncontrollerId: controller-a\nallowedActions: [inspect, inspect]\n"
+        val source = "version: 1\nstateRoot: \"" + FIXTURE_ROOT + "/private/controller\"\ncontrollerId: controller-a\nallowedActions: [inspect, inspect]\n"
         expect(controller_gateway_config_decode_v1(source).unwrap_err()).to_equal("controller-gateway-actions")
 
     it "REQ-002 rejects administrative operations in gateway policy":
-        val source = "version: 1\nstateRoot: /private/controller\ncontrollerId: controller-a\nallowedActions: [dispatch-init]\n"
+        val source = "version: 1\nstateRoot: \"" + FIXTURE_ROOT + "/private/controller\"\ncontrollerId: controller-a\nallowedActions: [dispatch-init]\n"
         expect(controller_gateway_config_decode_v1(source).unwrap_err()).to_equal("controller-gateway-actions")
 
     it "REQ-002 rejects wire-selected filesystem roots":
-        val source = controller_gateway_request_encode_v1(gateway_request_v1()).unwrap() + "stateRoot: /attacker\n"
+        val source = controller_gateway_request_encode_v1(gateway_request_v1()).unwrap() + "stateRoot: \"" + FIXTURE_ROOT + "/attacker\"\n"
         expect(controller_gateway_request_decode_v1(source).is_err()).to_equal(true)
+
+    it "REQ-004 decodes submit and inspect responses on the host platform":
+        var submit_req = gateway_request_v1("submit")
+        submit_req.source = "agent-session-source"
+        submit_req.ns = "caret"
+        submit_req.name = "review-simple"
+        val submit_src = controller_gateway_request_encode_v1(submit_req).unwrap()
+        val digest = sha256_text(submit_req.source)
+        val submit_reply = "version: 1\nkind: \"orchestrator-local-controller\"\ncontrollerId: \"controller-a\"\nrequestUid: \"request-a\"\nexecutionAuthorized: false\nstatus: \"intent-retained\"\nsourceDigest: \"" + digest + "\"\n"
+        expect(controller_gateway_response_v1(submit_src, submit_reply).unwrap()).to_contain("intent-retained")
+
+        val inspect_src = controller_gateway_request_encode_v1(gateway_request_v1("inspect")).unwrap()
+        val inspect_reply = "version: 1\nkind: \"orchestrator-local-controller\"\ncontrollerId: \"controller-a\"\nrequestUid: \"request-a\"\nexecutionAuthorized: false\nstatus: \"intent-retained\"\nsourceDigest: \"" + digest + "\"\nassignmentState: \"unbound\"\nschedulingState: \"intent-retained\"\nruntimeState: \"unobserved\"\nterminationObserved: false\ndesiredState: \"active\"\n"
+        expect(controller_gateway_response_v1(inspect_src, inspect_reply).unwrap()).to_contain("intent-retained")

@@ -307,6 +307,29 @@ impl CoreLexer:
                 break
         i
 
+    # Position of the start of the next non-blank, non-comment line beginning
+    # at `p` (so Newline lookahead matches handle_indentation's blank/comment
+    # skipping).
+    fn next_nonblank_line_from(p: i64) -> i64:
+        var cur: i64 = p
+        val total: i64 = self.source_chars.len()
+        while cur < total:
+            val first: i64 = self.skip_indent_from(cur)
+            val ch: text = self.char_at_pos(first)
+            if ch == "\n":
+                cur = first + 1
+            elif ch == "#":
+                var end_c: i64 = first
+                while end_c < total:
+                    if self.char_at_pos(end_c) == "\n":
+                        end_c = end_c + 1
+                        break
+                    end_c = end_c + 1
+                cur = end_c
+            else:
+                return cur
+        cur
+
     fn line_starts_binary_op(p: i64) -> bool:
         val c0: text = self.char_at_pos(p)
         if c0 == "":
@@ -319,6 +342,8 @@ impl CoreLexer:
             return c1 == "="
         if c0 == "?":
             return c1 == "?"
+        if c0 == "|":
+            return c1 == ">" or c1 == "|"
         # Arithmetic, bitwise and comparison operators. None of these can
         # legally BEGIN a statement once the two guards in
         # leading_op_continues have already fired.
@@ -340,22 +365,22 @@ impl CoreLexer:
             return true
         false
 
-    # Guards, in the order they matter:
+    # Guards, in the order they matter (owner decision 2026-11-29,
+    # parser_same_indent_leading_operator_continuation_2026-08-17):
     #   1. the previous token must be able to END an expression. This is what
     #      stops `if c:` NEWLINE INDENT `-1` from folding the block body into
     #      the header.
-    #   2. the continuation line must be indented STRICTLY DEEPER than the
-    #      current logical line. This is what stops the implicit-return `-1`
-    #      that DEDENTS out of a loop body from being folded into the last
-    #      statement of that body — the shape in
-    #      src/runtime/simple_core/core_string.spl (`i = i + 1` then `-1`).
+    #   2. the continuation line must be at the SAME indent or DEEPER than
+    #      the current logical line (`indent_level >= current_indent`). This
+    #      is what stops an implicit-return `-1` that DEDENTS out of a loop
+    #      body from being folded into the last statement of that body.
     #   3. the line must actually start with a binary operator.
     fn leading_op_continues(indent_level: i64, p: i64) -> bool:
         if not token_can_end_expr(self.cur_kind):
             return false
         val stack_len: i64 = self.indent_stack.len()
         val current_indent: i64 = self.indent_stack[stack_len - 1]
-        if indent_level <= current_indent:
+        if indent_level < current_indent:
             return false
         self.line_starts_binary_op(p)
 
@@ -1572,14 +1597,16 @@ impl CoreLexer:
             self.scan_token()
             return
 
-        # Leading-pipe: a pattern-alternative continuation (`case 1 | 2`
-        # NEWLINE deeper `| 3:`) only when the previous token can end an
-        # expression AND this line is indented strictly deeper. A `|` at the
-        # block's own column after `match s:` or after a previous arm body is
-        # the start of a `| Pat -> expr` match arm and keeps its Indent /
-        # Newline (bug readme_arrow_match_arm_syntax_does_not_parse_2026-09-19).
+        # Leading-pipe: `|>` / `||` follow leading_op_continues (same-indent
+        # or deeper, never a match arm); bare `|` is a pattern-alternative or
+        # BitOr continuation unless at/left of a match arm column.
         if line_first == "|":
-            if self.pipe_line_continues(indent_level):
+            val line_second: text = self.char_at_pos(self.pos + 1)
+            if line_second == ">" or line_second == "|":
+                if self.leading_op_continues(indent_level, self.pos):
+                    self.scan_token()
+                    return
+            elif self.pipe_line_continues(indent_level):
                 self.scan_token()
                 return
 
@@ -1697,25 +1724,24 @@ impl CoreLexer:
             if token_requires_rhs(self.cur_kind):
                 self.scan_token_rescan()
                 return
-            # Leading-dot / leading-pipe continuation: if the next line's first
-            # non-blank char is `.` or `|`, suppress the newline (continuation).
-            var dot_la: i64 = self.pos
-            while true:
-                val dc: text = if dot_la < self.source_chars.len() then self.source_chars[dot_la] else ""
-                if dc == " " or dc == "\t":
-                    dot_la = dot_la + 1
-                else:
-                    break
-            val la_c: text = if dot_la < self.source_chars.len() then self.source_chars[dot_la] else ""
+            # Leading-dot / leading-pipe / leading-operator continuation:
+            # skip blank and comment lines to match handle_indentation().
+            val la_line: i64 = self.next_nonblank_line_from(self.pos)
+            val la_indent: i64 = self.measure_indent_from(la_line)
+            val la_first: i64 = self.skip_indent_from(la_line)
+            val la_c: text = self.char_at_pos(la_first)
             if la_c == ".":
                 self.scan_token_rescan()
                 return
-            val la_indent: i64 = self.measure_indent_from(self.pos)
-            val la_first: i64 = self.skip_indent_from(self.pos)
-            # Leading `|`: same guards as the Indent site (handle_indentation)
-            # — a `| Pat -> expr` arm at the block column keeps its Newline.
+            # Leading `|`: `|>` / `||` use leading_op_continues; bare `|`
+            # uses pipe_line_continues (a `| Pat -> expr` arm keeps Newline).
             if la_c == "|":
-                if self.pipe_line_continues(la_indent):
+                val la_c1: text = self.char_at_pos(la_first + 1)
+                if la_c1 == ">" or la_c1 == "|":
+                    if self.leading_op_continues(la_indent, la_first):
+                        self.scan_token_rescan()
+                        return
+                elif self.pipe_line_continues(la_indent):
                     self.scan_token_rescan()
                     return
             # G27b: leading-operator continuation — suppress the Newline. The

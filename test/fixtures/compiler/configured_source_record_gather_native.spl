@@ -1,0 +1,85 @@
+# DF-03, DF-07. Native CPU by default. CUDA and Vulkan are explicit device lanes.
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingObservation, ProcessingTicket, processing_ticket_snapshot
+}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{ProcessingDeviceEvidence}
+use std.gc_async_mut.processing.dataframe_u32_scan.{PreparedU32ColumnScan, ProcessingU32ColumnScanOwner}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.nogc_sync_mut.sffi.cli_args.{cli_get_args}
+
+fn observe_terminal(owner: ProcessingU32ColumnScanOwner, ticket: ProcessingTicket) -> bool:
+    var attempts = 0
+    while attempts < 200000:
+        match owner.observe(ticket):
+            case Ok(ProcessingObservation.Terminal(_)): return true
+            case Ok(ProcessingObservation.Pending): pass
+            case _: return false
+        attempts = attempts + 1
+    false
+
+
+struct QueryRow:
+    points: u32
+    rank: u32
+    payload: i64
+
+fn check_member(rows: [QueryRow], rank: bool, profile: ProcessingBackendProfile) -> i64:
+    val member = if rank: "fixture.QueryRow.rank" else: "fixture.QueryRow.points"
+    val session = SosixCapabilityRef(slot: 7u32, generation: 1u32)
+    var owner = ProcessingU32ColumnScanOwner.open(session, profile, 3u32, "fixture.QueryRow.v1", member).unwrap()
+    var keys: [u32] = []
+    for row in rows:
+        if rank:
+            keys.push(row.rank)
+        else:
+            keys.push(row.points)
+    val snapshot = owner.publish(100, keys).unwrap()
+    val plan = owner.prepare(snapshot, 7u32, 7u32).unwrap()
+    val ticket = owner.submit(plan).unwrap()
+    if not observe_terminal(owner, ticket): return 1
+    val output = owner.take_rows(ticket).unwrap()
+    if output.snapshot.first_row != 100 or output.snapshot.member != member: return 2
+    var selected: [QueryRow] = []
+    for row_id in output.rows:
+        val ordinal = row_id - output.snapshot.first_row
+        if ordinal < 0 or ordinal >= rows.len(): return 3
+        selected.push(rows[ordinal])
+    if selected.len() != 2 or selected[1].payload != 42: return 4
+    if rank:
+        if selected[0].payload != 5 or selected[0].points != 1: return 5
+    else:
+        if selected[0].payload != 33 or selected[0].rank != 1: return 6
+    if selected[1].rank != 7 or selected[1].points != 7: return 7
+    match output.device:
+        case ProcessingDeviceEvidence.Cuda(identity):
+            if profile != ProcessingBackendProfile.CudaStrict or output.origin != ProcessingBackendOrigin.Cuda or identity <= 0: return 8
+        case ProcessingDeviceEvidence.Vulkan(identity):
+            if profile != ProcessingBackendProfile.VulkanHybrid or output.origin != ProcessingBackendOrigin.VulkanThenHost or identity.device_uuid.len() != 32: return 9
+        case ProcessingDeviceEvidence.NoDevice:
+            if profile != ProcessingBackendProfile.CpuReference or output.origin != ProcessingBackendOrigin.Host: return 10
+    if not owner.shutdown(): return 11
+    0
+
+fn main() -> i64:
+    val args = cli_get_args()
+    val vulkan = args.contains("--vulkan")
+    if vulkan and not vulkan_init(): return 12
+    val profile = if args.contains("--cuda"): ProcessingBackendProfile.CudaStrict
+        elif vulkan: ProcessingBackendProfile.VulkanHybrid
+        else: ProcessingBackendProfile.CpuReference
+    val rows: [QueryRow] = [
+        QueryRow(points: 7, rank: 1, payload: 33),
+        QueryRow(points: 1, rank: 7, payload: 5),
+        QueryRow(points: 7, rank: 7, payload: 42)
+    ]
+    val first = check_member(rows, false, profile)
+    if first != 0: return first
+    val second = check_member(rows, true, profile)
+    if second != 0: return second
+    if vulkan and not vulkan_shutdown(): return 13
+    print("PASS configured source records, both member projections and whole-row gather")
+    0

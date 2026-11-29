@@ -25,7 +25,8 @@ use app.llm_caret.workbench.session_contract.{
     CapabilityEvidence, ComposerDraft, InputMode, new_session_id,
     new_session_view, new_draft, draft_targets, same_session}
 use app.llm_caret.workbench.tui_layout.{compute_layout, CompactView, WorkbenchLayout, FULL_MIN_WIDTH, FULL_MIN_HEIGHT}
-use app.llm_caret.workbench.tui_view.{new_render_input, render_workbench, turn_text}
+use app.llm_caret.workbench.tui_view.{new_render_input, new_render_input_with_output, render_workbench, turn_text}
+use std.common.layout.text_metrics.{text_cell_width}
 
 fn _view_with_state(id: SessionId, label: text, provider: text, turn: AgentTurn, transport: Transport, needs_attention: bool) -> SessionView:
     val base = new_session_view(id, label, provider)
@@ -67,7 +68,7 @@ fn _read_capture(case_name: text) -> text:
 fn _all_rows_exact_width(lines: [text], width: i64) -> bool:
     var i = 0
     while i < lines.len():
-        if lines[i].len() != width:
+        if text_cell_width(lines[i]) != width:
             return false
         i = i + 1
     true
@@ -175,3 +176,28 @@ describe "Caret TUI workbench layout and render (AC-4)":
         expect(content).to_contain("To A2 Claude")
         expect(draft_targets(draft, a2_id)).to_equal(true)
         expect(draft_targets(draft, a1_id)).to_equal(false)
+
+    it "keeps Selected and Composer bottom borders intact at 100x24 and sanitizes C0/ANSI output":
+        val sessions = _fixture_sessions()
+        val selected = sessions[0].id
+        var draft = new_draft(selected, InputMode.Message)
+        draft.body = "draft\tline\n\x1b[31mred\x1b[0m"
+        val input = new_render_input_with_output(sessions, selected, draft, "Composer", "p1",
+            ["\x1b[32mok\x1b[0m\t\r\nnext", "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"])
+        val layout = compute_layout(100, 24, CompactView.Agents, 2)
+        expect(layout.is_full).to_equal(true)
+        expect(layout.details.h).to_equal(5)
+        expect(layout.composer.h).to_equal(3)
+        val lines = render_workbench(layout, input)
+        expect(lines.len()).to_equal(24)
+        expect(_all_rows_exact_width(lines, 100)).to_equal(true)
+        val details_bottom = lines[layout.details.y + layout.details.h - 1]
+        val composer_bottom = lines[layout.composer.y + layout.composer.h - 1]
+        expect(details_bottom.starts_with("+--")).to_equal(true)
+        expect(composer_bottom.starts_with("+--")).to_equal(true)
+        val joined = _lines_to_text(lines)
+        expect(joined.contains("\x1b")).to_equal(false)
+        expect(joined.contains("\t")).to_equal(false)
+        expect(joined.contains("\r")).to_equal(false)
+        expect(joined).to_contain("ok next")
+        expect(joined).to_contain("link")

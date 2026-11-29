@@ -7,18 +7,22 @@ Runtime ownership admission is a fixture proof, not evidence of driver wiring.
 # @cover src/compiler/60.mir_opt/mir_opt/collection_opt_core.spl
 use std.spec.*
 use compiler.mir.mir_data.*
+use compiler.mir.mir_instruction_support.{MirCallOrigin}
 use compiler.mir.mir_instructions.MirBlock
 use compiler.mir_opt.collection_opt.create_collection_opt_pass
 
 fn planner_mir_copy(id: i64) -> MirOperand:
     MirOperand(kind: MirOperandKind.Copy(LocalId(id: id)))
 
-fn planner_mir_read(name: text, dest: i64) -> MirInst:
-    val callee = MirOperand(kind: MirOperandKind.Const(
+fn planner_mir_read_with_origin(name: text, dest: i64, origin: MirCallOrigin) -> MirInst:
+    val callee = MirOperand(call_origin: origin, kind: MirOperandKind.Const(
         MirConstValue.Str(name),
         MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
     ))
     MirInst(kind: MirInstKind.Call(LocalId(id: dest), callee, [planner_mir_copy(1), planner_mir_copy(2)]), span: nil)
+
+fn planner_mir_read(name: text, dest: i64) -> MirInst:
+    planner_mir_read_with_origin(name, dest, MirCallOrigin.Runtime)
 
 fn planner_mir_block(instructions: [MirInst]) -> MirBlock:
     MirBlock(id: BlockId(id: 0), label: Some("entry"), instructions: instructions, terminator: MirTerminator.Ret(nil))
@@ -87,6 +91,19 @@ describe "collection planner MIR query legality":
         optimizer.admit_collection_runtime_reads(["rt_array_get"])
         val overwrite = MirInst(kind: MirInstKind.Copy(LocalId(id: 10), LocalId(id: 3)), span: nil)
         val block = planner_mir_block([planner_mir_read("rt_array_get", 10), overwrite, planner_mir_read("rt_array_get", 11)])
+        step("apply the production MIR query pass")
+        val result = optimizer.canonicalize_collection_pure_queries_block(block)
+        expect(planner_mir_call_count(result)).to_equal(2)
+        expect(optimizer.pure_queries_reused).to_equal(0)
+
+    it "CP-MIR-06 refuses non-runtime call origin even when runtime read is admitted":
+        step("prepare MIR query fixtures with unknown call origin")
+        var optimizer = create_collection_opt_pass()
+        optimizer.admit_collection_runtime_reads(["rt_array_get"])
+        val block = planner_mir_block([
+            planner_mir_read_with_origin("rt_array_get", 10, MirCallOrigin.Unknown),
+            planner_mir_read_with_origin("rt_array_get", 11, MirCallOrigin.Unknown)
+        ])
         step("apply the production MIR query pass")
         val result = optimizer.canonicalize_collection_pure_queries_block(block)
         expect(planner_mir_call_count(result)).to_equal(2)

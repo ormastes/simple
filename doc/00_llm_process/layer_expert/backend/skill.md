@@ -423,3 +423,26 @@ reads a boxed float as an int
 - **Scope.** The `cranelift_sffi` JIT modules keep their runtime-table-only contract: `register_seed_jit_runtime_symbols` is unchanged.
 - **Test.** `elf_utils::tests::declared_externs_with_a_runtime_definition_resolve_for_the_jit_without_dlsym`.
 - **Open.** The web catalog still splices 67 externs on both seeds. None of them is an elf_utils name: they are `rt_opengl_*`, `rt_oneapi_*`, `rt_intel_engine2d_*`, `rt_webgpu_*`, `rt_font_*`, `rt_fb_*`, `rt_bytes_alloc`, `spl_str_ptr`, `rt_text_count_codepoints_cached` and `rt_engine2d_blend_*`.
+
+## 2026-11-29 Owner Target Architecture: Host-Static P3 & P4a -> P4b Backend Dynlibs (Landed macOS + Tiers 1–2)
+
+**Landed baseline (`work/macos-spy-dynlib-unified-shs-ci-20261129`) & continuity rule:** `scripts/bootstrap/build-phase3-phase4.shs` (`#!/bin/sh`, `set -eu`, top-12 `PROTECTED BOOTSTRAP SCRIPT` banner), thin `.sh`/`.bat` wrappers sealed in `config/check/bootstrap_protected_scripts.sdn`, CI user-permission guard `scripts/check/check-protected-bootstrap-user-permission.shs` (`.github/workflows/{required-gates,bootstrap-scripts-contract}.yml` requiring `allow-protected-bootstrap-change` PR label or `ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT=1`), and full macOS spy + `.dylib`. **Continuity:** any already-running bootstrap (e.g., active `mac_rc` Stage-4 build) finishes undisturbed first; Tier 1 changes apply when each platform begins its **next new bootstrap**.
+
+1. **Phase 3 (`P3a -> P3b`) — `one-binary` Default + Spy-vs-Plain Debug (`G-P3-HOST-SPY`):**
+   - `LINK_MODE` defaults to `one-binary` (`libsimple-primitive-<os>-<cpu>.a`, `--source src/compositions/backends_host_only`, zero optional `src/plugins` backends, `@when(arch = ...)` ISA gating in `native/mod.spl`). Builds in **spy debug** (`--profile=dev --debug --no-strip --xray`, `xray=1`) on spy-capable hosts (`darwin-{aarch64,x86_64}`, `linux-{x86_64,aarch64}-gnu`, `windows-x86_64`), and **plain debug** (`--profile=dev --debug --no-strip`, no `--xray`, `xray=0`) on platforms without spy yet.
+2. **Phase 4a (`P4a`, FIRST in Phase 4, blocks `P4b`, `G-P4A-DYN-SPY-SANITY`):**
+   - Runs `cli-debug-xray` -> `dynlib-backends-debug` -> `dynlib-backends-sanity` with `--xray` when spy-capable else plain debug (`--profile=dev --debug --no-strip`), forwarding `simple_backend_plugin_v1` via `spl_provider_*_v1` (`provider_entry_v1.c` <-> `provider_shim.spl`) and returning `SBP1` descriptor (`spl_backend_plugin_descriptor_v1`). Any mandatory failure blocks `P4b`.
+3. **Phase 4b (`P4b`, SECOND in Phase 4, Gated on `P4a` PASS, `G-P4B-RELEASE-DYN`):**
+   - Runs `cli-release` -> `dynlib-backends-release` -> Stage-5 essentials (`--profile=prod --release --strip`, zero `--xray`). `--path-check --phase=all` emits `actions=17` (non-Darwin) / `actions=19` (Darwin).
+4. **Shipped macOS & Priority Tiers 1–2:**
+   - **Shipped — macOS (`arm64`, `x86_64`):** `DarwinLlvmFlagGuardCandidate` (`observer_build_route_v1.spl`), `driver_xray_policy.spl` admission, `driver_xray_llvm_link.spl` + `driver_aot_native_output.spl` shared `.dylib` `--xray` linking, `xray_llvm_runtime_darwin.c` append-only segmented slot table + `_dyld_register_func_for_add_image` + `__simple_darwin_xray_host_edge_v1`, `XrayDarwinFlagLeafV1`, `XrayBackendV1.darwin*` (`xray_spy_v1.spl`), plus `codesign -s - --force`.
+   - **Priority Tier 1 (next new bootstrap):**
+     - **Linux `x86_64` & `aarch64` (`gnu`):** Complete `dynlib` backend plugins (`provider_entry_v1.c` `spl_provider_*_v1` + `SBP1` + per-backend `provider_entry.spl` + `plugin_search.spl` + lift Linux `shared == true` block + `dl_iterate_phdr` DSO spy in `xray_llvm_image_linux.c`) into `P3 -> P4a -> P4b`.
+     - **Windows `aarch64` (`gnu` / `llvm-mingw` UCRT) + `x86_64` (`gnu`):** Complete `aarch64-pc-windows-gnu` primitive archive + `.dll` backend `dynlib` (`windows_abi: gnu` CRT isolation gate); plain debug (`xray=0`) on `windows-aarch64` until ARM64 spy lands.
+     - **SimpleOS Complete + SMF `dynload` (`x86_64`, `aarch64`, `riscv64`):** Complete `P3 -> P4` using **SMF (role-2 library envelope) dynamic loading** (`simpleos_smf_dynload.spl`, `loader_api.spl` `loader_dynopen_smf_library_bytes_for_arch`/`loader_dynsym`/`loader_dynclose`, `dynsmf_session.spl`, `dynsmf_component_bridge.spl`, `smf_enums.spl`) in plain debug (`xray=0`) until `bm_spy_emitter` lowering lands.
+   - **Priority Tier 2 (deferred after Tier 1):** Linux `musl`, Windows `aarch64` `msvc`, BSD (`FreeBSD`/`OpenBSD`/`NetBSD` W^X `xray_llvm_runtime_bsd.c`), and `linux-riscv64` — run plain debug (`--profile=dev --debug --no-strip`, no `--xray`).
+5. **Cross-References & SSpec Gates:**
+   - Detail design: `doc/05_design/compiler/backend_dynamic_plugin_build_groups.md` (§§9–10)
+   - Master plan: `doc/03_plan/compiler/phase3_first_dynlib_architecture_bootstrap_2026-11-18.md` (§§20–21)
+   - System test plan: `doc/03_plan/sys_test/backend_host_static_and_dynlib_per_platform.md`
+   - System specs: `test/03_system/app/compiler/feature/backend_host_static_dynlib_{common,linux,windows,macos,bsd,simpleos}_spec.spl`

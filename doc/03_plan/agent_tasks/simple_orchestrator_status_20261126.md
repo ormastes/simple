@@ -4,6 +4,10 @@ Snapshot taken 2026-11-26 (Asia/Seoul) against `release/1.0.0` at
 `7035e24b2679a83499cd6c841514b75b5cdd9c72`. Update this plan when a gate
 changes state and record the source revision and supporting evidence.
 
+For the Windows & macOS cross-platform Caret + Orchestrator verification and
+fix matrix (`src/app/orchestrator/**`, `src/app/llm_caret/**`), see
+[orchestrator_caret_windows_macos.md](orchestrator_caret_windows_macos.md).
+
 ## Status — 2026-11-29 (Claude session)
 
 Against `release/1.0.0` at `16af389b28d`. Spec evidence below is from the

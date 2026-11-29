@@ -1,0 +1,70 @@
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.processing_ir.{processing_ir_fill_u32}
+use std.common.processing.tile_ir.{ProcessingTileF16View, ProcessingTileGemmIr}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor}
+use std.nogc_sync_mut.sffi.cli_args.{cli_get_args}
+
+fn terminal(owner: ConfiguredSosixProcessingExecutor, ticket: ProcessingTicket) -> bool:
+    var attempts = 0
+    while attempts < 200000:
+        match owner.observe(ticket):
+            case Ok(ProcessingObservation.Terminal(_)): return true
+            case Ok(ProcessingObservation.Pending): pass
+            case _: return false
+        attempts = attempts + 1
+    false
+
+fn main() -> i32:
+    val device = cli_get_args().contains("--vulkan")
+    if device and not vulkan_init(): return 1
+    val profile = if device: ProcessingBackendProfile.VulkanHybrid else: ProcessingBackendProfile.CpuReference
+    var owner = ConfiguredSosixProcessingExecutor.open(SosixCapabilityRef(slot: 11, generation: 1), profile, 3).unwrap()
+    var keys: [u32] = [9u32, 9u32]
+    var scan = processing_ir_db_filter_u32(keys, 5u32, 5u32)
+    val prepared_scan = owner.prepare(ProcessingCpuOperation.FilterU32(scan)).unwrap()
+    keys[0] = 5u32
+    scan.minimum = 9u32
+    scan.maximum = 9u32
+    scan.values = [0u32]
+    val scan_ticket = owner.submit(prepared_scan).unwrap()
+    if not terminal(owner, scan_ticket): return 2
+    match owner.take_result(scan_ticket).unwrap().output:
+        case ProcessingCpuOutput.FilterU32(rows):
+            if rows.len() != 1 or rows[0] != 0: return 3
+        case _: return 4
+
+    var left = ProcessingTileF16View(values: [0x4000u16, 0x4200u16], rows: 1, cols: 1, offset: 0, row_stride: 1)
+    var right = ProcessingTileF16View(values: [0xc000u16], rows: 1, cols: 1, offset: 0, row_stride: 1)
+    var gemm = ProcessingTileGemmIr(left: left, right: right, tile_rows: 1, tile_cols: 1, inner_step: 1, relu: false)
+    val prepared_tile = owner.prepare(ProcessingCpuOperation.TileGemm(gemm)).unwrap()
+    left.offset = 1
+    right.cols = 0
+    gemm.relu = true
+    gemm.tile_rows = 0
+    val tile_ticket = owner.submit(prepared_tile).unwrap()
+    if not terminal(owner, tile_ticket): return 5
+    match owner.take_result(tile_ticket).unwrap().output:
+        case ProcessingCpuOutput.TileGemm(result):
+            if result.rows != 1 or result.cols != 1 or result.values.len() != 1: return 6
+            if result.values[0] != -4.0: return 7
+        case _: return 8
+
+    if not device:
+        var fill = processing_ir_fill_u32(2, 41u32)
+        val prepared_fill = owner.prepare(ProcessingCpuOperation.Legacy(fill)).unwrap()
+        fill.value = 42u32
+        fill.element_count = 0
+        val fill_ticket = owner.submit(prepared_fill).unwrap()
+        match owner.take_result(fill_ticket).unwrap().output:
+            case ProcessingCpuOutput.Legacy(values):
+                if values.len() != 2 or values[0] != 41u32 or values[1] != 41u32: return 9
+            case _: return 10
+    if not owner.shutdown(): return 11
+    if device and not vulkan_shutdown(): return 12
+    print("PASS prepared operation metadata survives caller edits")
+    0

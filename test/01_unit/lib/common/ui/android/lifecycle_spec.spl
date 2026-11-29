@@ -1,0 +1,158 @@
+# @cover src/lib/common/ui/android/lifecycle.spl 90%
+# @tag: unit, ui, android, lifecycle
+
+use std.spec.{describe, it, expect, step}
+use common.ui.android.types.{
+    AndroidLifecycleEvent,
+    AndroidLifecycleState,
+    AndroidSurfaceRotation,
+    android_display_metrics_default
+}
+use common.ui.android.lifecycle.{
+    ANDROID_TRIM_MEMORY_RELEASE_THRESHOLD,
+    AndroidActivityModel,
+    android_lifecycle_new
+}
+
+describe "AndroidActivityModel initial state and activity transitions":
+    it "starts Uninitialized with invalid surface and cannot render":
+        step("Create fresh AndroidActivityModel via android_lifecycle_new")
+        val model = android_lifecycle_new()
+        expect(model.state).to_equal(AndroidLifecycleState.Uninitialized)
+        expect(model.surface.valid).to_equal(false)
+        expect(model.surface.native_window_handle).to_equal(0)
+        expect(model.surface_generation).to_equal(0)
+        expect(model.pending_swapchain_recreate).to_equal(false)
+        expect(model.low_memory_trim_level).to_equal(0)
+        expect(model.back_press_count).to_equal(0)
+        expect(model.destroyed).to_equal(false)
+        expect(model.can_render()).to_equal(false)
+        expect(model.should_release_caches()).to_equal(false)
+
+    it "walks through Create -> Start -> Resume -> Pause -> Stop -> Destroy":
+        step("Apply full Android Activity lifecycle event sequence")
+        var model = android_lifecycle_new()
+        model.apply_event(AndroidLifecycleEvent.OnCreate)
+        expect(model.state).to_equal(AndroidLifecycleState.Created)
+        expect(model.destroyed).to_equal(false)
+
+        model.apply_event(AndroidLifecycleEvent.OnStart)
+        expect(model.state).to_equal(AndroidLifecycleState.Started)
+
+        model.apply_event(AndroidLifecycleEvent.OnResume)
+        expect(model.state).to_equal(AndroidLifecycleState.Resumed)
+        # Still false without a valid surface
+        expect(model.can_render()).to_equal(false)
+
+        model.apply_event(AndroidLifecycleEvent.OnPause)
+        expect(model.state).to_equal(AndroidLifecycleState.Paused)
+
+        model.apply_event(AndroidLifecycleEvent.OnStop)
+        expect(model.state).to_equal(AndroidLifecycleState.Stopped)
+
+        model.apply_event(AndroidLifecycleEvent.OnDestroy)
+        expect(model.state).to_equal(AndroidLifecycleState.Destroyed)
+        expect(model.destroyed).to_equal(true)
+        expect(model.can_render()).to_equal(false)
+
+describe "AndroidActivityModel surface transitions and render gating":
+    it "allows rendering ONLY when Resumed AND surface is valid with positive dimensions":
+        step("Create surface while Created, then Resume, Pause, and Destroy surface")
+        var model = android_lifecycle_new()
+        model.apply_event(AndroidLifecycleEvent.OnCreate)
+        model.apply_event(AndroidLifecycleEvent.OnSurfaceCreated(window: 8192, width: 1080, height: 2400))
+        expect(model.surface.valid).to_equal(true)
+        expect(model.surface.native_window_handle).to_equal(8192)
+        expect(model.surface_generation).to_equal(1)
+        expect(model.pending_swapchain_recreate).to_equal(true)
+        expect(model.can_render()).to_equal(false)
+
+        model.apply_event(AndroidLifecycleEvent.OnStart)
+        expect(model.can_render()).to_equal(false)
+
+        model.apply_event(AndroidLifecycleEvent.OnResume)
+        expect(model.can_render()).to_equal(true)
+
+        model.apply_event(AndroidLifecycleEvent.OnPause)
+        expect(model.can_render()).to_equal(false)
+
+        model.apply_event(AndroidLifecycleEvent.OnResume)
+        expect(model.can_render()).to_equal(true)
+
+        model.apply_event(AndroidLifecycleEvent.OnSurfaceDestroyed)
+        expect(model.surface.valid).to_equal(false)
+        expect(model.surface.native_window_handle).to_equal(0)
+        expect(model.surface.width).to_equal(0)
+        expect(model.surface.height).to_equal(0)
+        expect(model.can_render()).to_equal(false)
+
+    it "rejects rendering when Resumed with zero handle or zero dimensions":
+        step("Verify zero handle and zero dimensions keep can_render false")
+        var model = android_lifecycle_new()
+        model.apply_event(AndroidLifecycleEvent.OnCreate)
+        model.apply_event(AndroidLifecycleEvent.OnStart)
+        model.apply_event(AndroidLifecycleEvent.OnResume)
+
+        model.apply_event(AndroidLifecycleEvent.OnSurfaceCreated(window: 0, width: 1080, height: 2400))
+        expect(model.surface.valid).to_equal(false)
+        expect(model.can_render()).to_equal(false)
+
+        model.apply_event(AndroidLifecycleEvent.OnSurfaceCreated(window: 4096, width: 0, height: 2400))
+        expect(model.surface.valid).to_equal(false)
+        expect(model.can_render()).to_equal(false)
+
+    it "bumps surface_generation and sets/consumes pending_swapchain_recreate on OnSurfaceChanged":
+        step("Create surface, consume flag, then trigger OnSurfaceChanged with rotation")
+        var model = android_lifecycle_new()
+        model.apply_event(AndroidLifecycleEvent.OnCreate)
+        model.apply_event(AndroidLifecycleEvent.OnSurfaceCreated(window: 4096, width: 1080, height: 2400))
+        expect(model.consume_recreate_flag()).to_equal(true)
+        expect(model.consume_recreate_flag()).to_equal(false)
+
+        model.apply_event(AndroidLifecycleEvent.OnSurfaceChanged(width: 2400, height: 1080, rotation: AndroidSurfaceRotation.Rot90))
+        expect(model.surface_generation).to_equal(2)
+        expect(model.surface.width).to_equal(2400)
+        expect(model.surface.height).to_equal(1080)
+        expect(model.surface.rotation).to_equal(AndroidSurfaceRotation.Rot90)
+        expect(model.surface.native_window_handle).to_equal(4096)
+        expect(model.pending_swapchain_recreate).to_equal(true)
+        expect(model.consume_recreate_flag()).to_equal(true)
+        expect(model.consume_recreate_flag()).to_equal(false)
+
+describe "AndroidActivityModel trim memory, back press, and configuration":
+    it "tracks OnTrimMemory levels and cache release threshold":
+        step("Verify should_release_caches across trim levels")
+        var model = android_lifecycle_new()
+        expect(ANDROID_TRIM_MEMORY_RELEASE_THRESHOLD).to_equal(15)
+
+        model.apply_event(AndroidLifecycleEvent.OnTrimMemory(level: 5))
+        expect(model.low_memory_trim_level).to_equal(5)
+        expect(model.should_release_caches()).to_equal(false)
+
+        model.apply_event(AndroidLifecycleEvent.OnTrimMemory(level: 10))
+        expect(model.should_release_caches()).to_equal(false)
+
+        model.apply_event(AndroidLifecycleEvent.OnTrimMemory(level: 15))
+        expect(model.should_release_caches()).to_equal(true)
+
+        model.apply_event(AndroidLifecycleEvent.OnTrimMemory(level: 80))
+        expect(model.low_memory_trim_level).to_equal(80)
+        expect(model.should_release_caches()).to_equal(true)
+
+    it "counts OnBackPressed events and updates metrics on OnConfigurationChanged":
+        step("Verify back press counter and configuration metrics update")
+        var model = android_lifecycle_new()
+        model.apply_event(AndroidLifecycleEvent.OnBackPressed)
+        model.apply_event(AndroidLifecycleEvent.OnBackPressed)
+        expect(model.back_press_count).to_equal(2)
+
+        var new_metrics = android_display_metrics_default()
+        new_metrics.width_px = 2400
+        new_metrics.height_px = 1080
+        new_metrics.density_dpi = 480
+        new_metrics.refresh_hz = 120
+        model.apply_event(AndroidLifecycleEvent.OnConfigurationChanged(metrics: new_metrics))
+        expect(model.display_metrics.width_px).to_equal(2400)
+        expect(model.display_metrics.height_px).to_equal(1080)
+        expect(model.display_metrics.density_dpi).to_equal(480)
+        expect(model.display_metrics.refresh_hz).to_equal(120)

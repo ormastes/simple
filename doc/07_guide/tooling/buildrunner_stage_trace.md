@@ -22,6 +22,8 @@ BuildRunner writes `build_trace` SDN records to stdout for root/source/database 
 
 The new structured trace does not copy argv, paths, environment values, or arbitrary error messages. Existing human-readable errors and compiler logs are unchanged. Trace events are diagnostic only; a `v4-capabilities` begin followed by worker result exit 2 does not prove that a compiler started. Only `v4-start` with `event: "owned"` indicates that the worker received an active process lease. No trace option bypasses the V4 admission guard.
 
+With `--trace-stages`, the manager emits a `journal` event for each persistence attempt. The event identifies initialization, dispatch intent, cleanup, or a checkpoint. `encoded_bytes` records the serialized payload size, `encode_ns` measures encoding, and `atomic_write_ns` measures the complete atomic write call. A duration of `-1` indicates an unavailable sample or skipped write. Aggregate `dispatch-intent` events to measure the journal cost before worker launch.
+
 ## Native Hello fixture prerequisites
 
 `test/fixtures/buildrunner/hello_native_run_v1.spl` declares one native

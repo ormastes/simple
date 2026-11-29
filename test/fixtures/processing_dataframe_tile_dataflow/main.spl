@@ -1,0 +1,166 @@
+"""Send selected record values to Tile and query its computed output through one session."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket}
+use std.common.processing.backend_profile.{processing_backend_uses_vulkan_ring}
+use std.common.processing.prepared_cpu.{ProcessingCpuOutput}
+use std.gc_async_mut.gpu.tile as gpu
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.*
+use std.gc_async_mut.processing.dataframe_u32_scan.{ProcessingU32ColumnScanOwner, ProcessingU32ColumnRows}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin, ProcessingBackendProfile}
+use std.nogc_sync_mut.sffi.cli_args.{cli_get_args}
+
+struct ScoreRecord:
+    id: i64
+    key: u32
+    operand: u16
+
+fn complete(executor: ConfiguredSosixProcessingExecutor, ticket: ProcessingTicket) -> ProcessingSosixResult:
+    var attempts = 0
+    while attempts < 200000:
+        match executor.observe(ticket).unwrap():
+            case ProcessingObservation.Terminal(_): return executor.take_result(ticket).unwrap()
+            case ProcessingObservation.Pending: pass
+            case ProcessingObservation.Unknown: panic("dataflow completion unknown")
+        attempts = attempts + 1
+    panic("dataflow completion not observed")
+
+fn complete_column(column: ProcessingU32ColumnScanOwner, ticket: ProcessingTicket) -> ProcessingU32ColumnRows:
+    var attempts = 0
+    while attempts < 200000:
+        match column.observe(ticket).unwrap():
+            case ProcessingObservation.Terminal(_): return column.take_rows(ticket).unwrap()
+            case ProcessingObservation.Pending: pass
+            case ProcessingObservation.Unknown: panic("dataflow column completion unknown")
+        attempts = attempts + 1
+    panic("dataflow column completion not observed")
+
+fn matching_placement(actual: ProcessingBackendOrigin, device: ProcessingDeviceEvidence,
+        profile: ProcessingBackendProfile, is_scan: bool) -> bool:
+    match device:
+        case ProcessingDeviceEvidence.NoDevice:
+            profile == ProcessingBackendProfile.CpuReference and actual == ProcessingBackendOrigin.Host
+        case ProcessingDeviceEvidence.Cuda(identity):
+            val hybrid = profile == ProcessingBackendProfile.CudaHybrid
+            val origin = if hybrid and is_scan: ProcessingBackendOrigin.CudaThenHost else: ProcessingBackendOrigin.Cuda
+            (hybrid or profile == ProcessingBackendProfile.CudaStrict) and identity > 0 and actual == origin
+        case ProcessingDeviceEvidence.Vulkan(identity):
+            val hybrid_scan = profile == ProcessingBackendProfile.VulkanHybrid and is_scan
+            val origin = if hybrid_scan: ProcessingBackendOrigin.VulkanThenHost else: ProcessingBackendOrigin.Vulkan
+            processing_backend_uses_vulkan_ring(profile) and
+                identity.device_uuid.len() == 32 and identity.driver_uuid.len() == 32 and actual == origin
+
+fn exact_readback(bytes: u64?, expected: u64) -> bool:
+    if val actual = bytes:
+        return actual == expected
+    false
+
+fn exercise(executor: ConfiguredSosixProcessingExecutor, profile: ProcessingBackendProfile) -> i32:
+    val source = [ScoreRecord(id: 10, key: 8u32, operand: 0x3c00u16),
+        ScoreRecord(id: 20, key: 1u32, operand: 0x4c00u16),
+        ScoreRecord(id: 30, key: 12u32, operand: 0x4200u16),
+        ScoreRecord(id: 40, key: 8u32, operand: 0xc000u16)]
+
+    var keys: [u32] = []
+    for row in source:
+        keys.push(row.key)
+    var source_column = ProcessingU32ColumnScanOwner.attach(executor, "ScoreRecord", "key").unwrap()
+    val snapshot = source_column.publish(0, keys).unwrap()
+    keys[2] = 0u32
+    val first_plan = source_column.prepare(snapshot, 8u32, 12u32).unwrap()
+    val first_ticket = source_column.submit(first_plan).unwrap()
+    if first_ticket.operation.generation != 1u32 or source_column.shutdown():
+        return 1
+    val first = complete_column(source_column, first_ticket)
+    if not matching_placement(first.origin, first.device, profile, true) or first.completion.completion.transferred != 24u64:
+        return 2
+    if profile == ProcessingBackendProfile.VulkanStrict and not exact_readback(first.device_readback_bytes, 16u64):
+        return 21
+    if first.snapshot.schema != "ScoreRecord" or first.snapshot.member != "key":
+        return 18
+    if not source_column.shutdown() or source_column.publish(0, keys).is_ok():
+        return 19
+    val selected = first.rows
+    if selected.len() != 3 or selected[0] != 0 or selected[1] != 2 or selected[2] != 3:
+        return 3
+
+    # Materialize a private binary16 operand from the selected records after
+    # completion. Downstream ordinals retain the corresponding source mapping.
+    var gathered: [u16] = []
+    for ordinal in selected:
+        gathered.push(source[ordinal].operand)
+    val left = gpu.matrix_f16_bits(gathered, rows: 3, cols: 1)
+    val right = gpu.matrix_f16_bits([0x4000u16], rows: 1, cols: 1)
+    val tile_ticket = gpu.gemm(executor, left, right, relu: true).unwrap()
+    if tile_ticket.operation.generation != 2u32:
+        return 4
+    if processing_backend_uses_vulkan_ring(profile) and executor.take_result(tile_ticket).is_ok():
+        return 5
+    val computed = complete(executor, tile_ticket)
+    if not matching_placement(computed.origin, computed.device, profile, false) or computed.completion.completion.transferred != 12u64:
+        return 6
+
+    if profile == ProcessingBackendProfile.VulkanStrict and not exact_readback(computed.device_readback_bytes, 12u64):
+        return 22
+
+    var scores: [u32] = []
+    match computed.output:
+        case ProcessingCpuOutput.TileGemm(tile):
+            if tile.rows != 3 or tile.cols != 1 or tile.values.len() != 3:
+                return 7
+            if tile.values[0] != 2.0 or tile.values[1] != 6.0 or tile.values[2] != 0.0:
+                return 8
+            for score in tile.values:
+                scores.push(score.to_u32())
+        case _: return 9
+    var result_column = ProcessingU32ColumnScanOwner.attach(executor, "TileResult", "score").unwrap()
+    val score_snapshot = result_column.publish(900, scores).unwrap()
+    val last_plan = result_column.prepare(score_snapshot, 6u32, 6u32).unwrap()
+    val last_ticket = result_column.submit(last_plan).unwrap()
+    if last_ticket.operation.generation != 3u32 or result_column.observe(tile_ticket).is_ok():
+        return 10
+    val last = complete_column(result_column, last_ticket)
+    if not matching_placement(last.origin, last.device, profile, true) or last.completion.completion.transferred != 8u64:
+        return 11
+    if profile == ProcessingBackendProfile.VulkanStrict and not exact_readback(last.device_readback_bytes, 8u64):
+        return 23
+    val matched = last.rows
+    if matched.len() != 1 or matched[0] != 901:
+        return 12
+    if last.snapshot.schema != "TileResult" or last.snapshot.member != "score":
+        return 20
+    if not result_column.shutdown() or source[selected[matched[0] - 900]].id != 30:
+        return 13
+    0
+
+fn main() -> i32:
+    val args = cli_get_args()
+    val vulkan = args.contains("--vulkan")
+    val vulkan_strict = args.contains("--vulkan-strict")
+    val needs_vulkan = vulkan or vulkan_strict
+    val cuda = args.contains("--cuda")
+    val cuda_hybrid = args.contains("--cuda-hybrid")
+    if (needs_vulkan and (cuda or cuda_hybrid)) or (cuda and cuda_hybrid) or (vulkan and vulkan_strict):
+        return 17
+    if needs_vulkan and not vulkan_init():
+        return 14
+    val profile = if cuda: ProcessingBackendProfile.CudaStrict
+        elif cuda_hybrid: ProcessingBackendProfile.CudaHybrid
+        elif vulkan: ProcessingBackendProfile.VulkanHybrid
+        elif vulkan_strict: ProcessingBackendProfile.VulkanStrict
+        else: ProcessingBackendProfile.CpuReference
+    val session = SosixCapabilityRef(slot: 11, generation: 1)
+    # The strict flag only initializes the test device and sets expectations.
+    # The common configured entry resolves the strict profile from the overlay.
+    val open = if cuda or cuda_hybrid or vulkan: ConfiguredSosixProcessingExecutor.open(session, profile, 3)
+        else: processing_open_configured_sosix(session, 3)
+    var executor = open.unwrap()
+    val result = exercise(executor, profile)
+    if not executor.shutdown():
+        return 15
+    if needs_vulkan and not vulkan_shutdown():
+        return 16
+    if result == 0:
+        print("PASS DataFrame rows flowed through Tile and back through a query")
+    result

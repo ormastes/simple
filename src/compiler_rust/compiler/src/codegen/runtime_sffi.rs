@@ -1745,6 +1745,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_process_pin_executable_owned_value", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_close_pinned_executable_owned_value", &[I64], &[I32]),
     RuntimeFuncSpec::new("rt_process_pinned_executable_sha256_value", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_pinned_executable_producer_sha256_value", &[I64], &[I64]),
     RuntimeFuncSpec::new(
         "rt_process_owned_v3_start_pinned_value",
         &[I64, I64, I64, I64, I64, I64],
@@ -2042,6 +2043,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_vulkan_selected_device_driver_identity", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_selected_device_driver_identity_hash", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_selected_device_identity_v1", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_selected_device_fp32_controls_v1", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_selected_device_type", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_fence_submission_supported", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_submit_and_wait_fence", &[I64], &[I64]),

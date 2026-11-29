@@ -1,0 +1,106 @@
+# @cover src/app/llm_caret/workbench/remote_subscription_switch_v1.spl 80%
+"""
+## Purpose and audience
+Purpose: Unit verification for remote multi-subscription switching per
+`(host_id, provider)` and POSIX-safe single-quoted `env ...` command building
+for remote `smux` panes.
+Audience: Caret workbench and distributed host engineers.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.contracts.provider_cli.adapter_types_v1.{ProviderCliProviderV1}
+use std.common.contracts.provider_cli.subscription_profile_v1.{
+    SubscriptionAuthModeV1,
+    SubscriptionProfileV1,
+    subscription_profile_new
+}
+use app.llm_caret.workbench.remote_subscription_switch_v1.{
+    RemoteSubscriptionBindingV1,
+    RemoteHostSubscriptionTableV1,
+    remote_smux_env_command_v1
+}
+
+fn _remote_profile(
+    sub_id: text,
+    provider: ProviderCliProviderV1,
+    label: text,
+    config_dir: text,
+    mode: SubscriptionAuthModeV1
+) -> SubscriptionProfileV1:
+    subscription_profile_new(sub_id, provider, label, config_dir, mode).unwrap()
+
+describe "RemoteHostSubscriptionTableV1 multi-subscription switching":
+    it "tracks multiple subscriptions per (host_id, provider) and switches cleanly":
+        var table = RemoteHostSubscriptionTableV1.new()
+        val claude_a = _remote_profile("claude-work", ProviderCliProviderV1.Claude, "Claude Work", "/srv/caret/claude-work", SubscriptionAuthModeV1.BrowserOAuth)
+        val claude_b = _remote_profile("claude-pers", ProviderCliProviderV1.Claude, "Claude Personal", "/srv/caret/claude-pers", SubscriptionAuthModeV1.BrowserOAuth)
+        val codex_a = _remote_profile("codex-team", ProviderCliProviderV1.Codex, "Codex Team", "/srv/caret/codex-team", SubscriptionAuthModeV1.DeviceCode)
+
+        step("Register two claude profiles and one codex profile on host-1, plus one claude on host-2")
+        val b1 = table.register_remote_subscription("host-1", claude_a, "", true, 1000).unwrap()
+        expect(b1.is_active).to_equal(true)
+        expect(b1.remote_smux_session).to_equal("caret-claude-claude-work")
+
+        val b2 = table.register_remote_subscription("host-1", claude_b, "custom-claude-b", false, 1001).unwrap()
+        expect(b2.is_active).to_equal(false)
+        expect(b2.remote_smux_session).to_equal("custom-claude-b")
+
+        val _b3 = table.register_remote_subscription("host-1", codex_a, "", true, 1002).unwrap()
+        val _b4 = table.register_remote_subscription("host-2", claude_a, "", true, 1003).unwrap()
+
+        expect(table.list_remote_subscriptions("host-1", None).len()).to_equal(3)
+        expect(table.list_remote_subscriptions("host-1", Some(ProviderCliProviderV1.Claude)).len()).to_equal(2)
+        expect(table.active_remote_subscription("host-1", ProviderCliProviderV1.Claude).unwrap().sub_id).to_equal("claude-work")
+        expect(table.active_remote_subscription("host-1", ProviderCliProviderV1.Codex).unwrap().sub_id).to_equal("codex-team")
+        expect(table.active_remote_subscription("host-2", ProviderCliProviderV1.Claude).unwrap().sub_id).to_equal("claude-work")
+
+        step("Switch host-1 claude active subscription without perturbing codex or host-2")
+        val switched = table.switch_remote_subscription("host-1", ProviderCliProviderV1.Claude, "claude-pers").unwrap()
+        expect(switched.sub_id).to_equal("claude-pers")
+        expect(switched.is_active).to_equal(true)
+        expect(table.active_remote_subscription("host-1", ProviderCliProviderV1.Claude).unwrap().sub_id).to_equal("claude-pers")
+        expect(table.active_remote_subscription("host-1", ProviderCliProviderV1.Codex).unwrap().sub_id).to_equal("codex-team")
+        expect(table.active_remote_subscription("host-2", ProviderCliProviderV1.Claude).unwrap().sub_id).to_equal("claude-work")
+
+        step("Fail closed on unknown subscription or duplicate registration without mutating active")
+        expect(table.switch_remote_subscription("host-1", ProviderCliProviderV1.Claude, "missing-sub").is_err()).to_equal(true)
+        expect(table.active_remote_subscription("host-1", ProviderCliProviderV1.Claude).unwrap().sub_id).to_equal("claude-pers")
+        expect(table.register_remote_subscription("host-1", claude_a, "", false, 1004).is_err()).to_equal(true)
+        expect(table.register_remote_subscription("../bad-host", claude_a, "", false, 1005).is_err()).to_equal(true)
+
+describe "remote_smux_env_command_v1 POSIX single-quoting":
+    it "produces safely single-quoted POSIX env command and prevents shell metacharacter injection":
+        step("Build remote smux env command for claude with quotes, spaces, and shell metacharacters in args")
+        val claude = _remote_profile("claude-sec", ProviderCliProviderV1.Claude, "Claude Sec", "/var/lib/caret/o'hare dir", SubscriptionAuthModeV1.BrowserOAuth)
+        val cmd = remote_smux_env_command_v1(
+            claude,
+            "smux-claude-sec",
+            ["--prompt", "it's $(whoami); rm -rf / & echo $HOME"]
+        ).unwrap()
+
+        expect(cmd.starts_with("env ")).to_equal(true)
+        expect(cmd.contains("'CLAUDE_CONFIG_DIR=/var/lib/caret/o'\\''hare dir'")).to_equal(true)
+        expect(cmd.contains("'CARET_SUB_ID=claude-sec'")).to_equal(true)
+        expect(cmd.contains("'CARET_SUB_PROVIDER=claude'")).to_equal(true)
+        expect(cmd.contains("'CARET_SMUX_SESSION=smux-claude-sec'")).to_equal(true)
+        expect(cmd.contains("'claude'")).to_equal(true)
+        expect(cmd.contains("'--prompt'")).to_equal(true)
+        expect(cmd.contains("'it'\\''s $(whoami); rm -rf / & echo $HOME'")).to_equal(true)
+
+        step("Verify default smux session name and kimi/agy isolation env vars without secret values")
+        var codex_key = _remote_profile("codex-env", ProviderCliProviderV1.Codex, "Codex Env", "/var/lib/caret/codex-env", SubscriptionAuthModeV1.ApiKeyEnv)
+        codex_key.api_key_env_name = "OPENAI_API_KEY"
+        val codex_cmd = remote_smux_env_command_v1(codex_key, "", []).unwrap()
+        expect(codex_cmd.contains("'CODEX_HOME=/var/lib/caret/codex-env'")).to_equal(true)
+        expect(codex_cmd.contains("'CARET_SMUX_SESSION=caret-codex-codex-env'")).to_equal(true)
+        expect(codex_cmd.contains("sk-")).to_equal(false)
+
+        val agy = _remote_profile("agy-1", ProviderCliProviderV1.Agy, "Agy 1", "/var/lib/caret/agy-1", SubscriptionAuthModeV1.BrowserOAuth)
+        val agy_cmd = remote_smux_env_command_v1(agy, "", ["--print"]).unwrap()
+        expect(agy_cmd.contains("'HOME=/var/lib/caret/agy-1'")).to_equal(true)
+        expect(agy_cmd.contains("'XDG_CONFIG_HOME=/var/lib/caret/agy-1/.config'")).to_equal(true)
+        expect(agy_cmd.contains("'agy' '--print'")).to_equal(true)
+
+        step("Reject args containing newlines or invalid session names")
+        expect(remote_smux_env_command_v1(agy, "", ["bad\narg"]).is_err()).to_equal(true)
+        expect(remote_smux_env_command_v1(agy, "bad session", []).is_err()).to_equal(true)

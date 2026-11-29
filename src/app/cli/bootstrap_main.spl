@@ -40,7 +40,7 @@ use app.cli.bootstrap_focused_native_build_args.{focused_native_build_target_pro
     focused_native_build_strip, focused_native_build_has_flag}
 use app.io.native_build_cache.{native_build_cache_snapshot, native_build_cache_bind, native_build_cache_restore}
 use app.cli.bootstrap_native_output_args.{native_build_flag_needs_value, bootstrap_native_build_output_mode,
-    bootstrap_native_build_missing_artifact_v1}
+    bootstrap_native_build_missing_artifact_v1, bootstrap_stage4_backend_shared_output_v1}
 use app.io.native_build_output_mode.{native_build_output_mode_snapshot, native_build_output_mode_bind, native_build_output_mode_restore}
 use app.cli.bootstrap_source_authority_route.{bootstrap_source_authority_refresh_route_v1}
 use app.cli.file_worker_pool_refusal.{shard_aggregate_failure_line_v1}
@@ -273,7 +273,7 @@ pub fn bootstrap_pool_worker_count_usable(args: [text]) -> bool:
 fn bootstrap_capsule_shard_prepass_routed(args: [text], allow_mir: bool, per_file: bool) -> bool:
     val strict = per_file and not bootstrap_shard_child_active()
     var base: [text] = ["native-build"]
-    for arg in bootstrap_native_build_worker_args(args):
+    for arg in bootstrap_capsule_prepass_worker_args_v1(args, env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? ""):
         base = base.push(arg)
     val ledger = native_build_focused_capsule_shards_v1(base, base, allow_mir)
     if not native_bootstrap_stage3_pool_result_accepts_v1(ledger, strict):
@@ -289,6 +289,10 @@ fn bootstrap_capsule_shard_prepass_routed(args: [text], allow_mir: bool, per_fil
 # File-worker P-E: when every object hash is unchanged the coordinator already
 # placed the cached output at -o, so the link is skipped; otherwise link and
 # record the new output for the next incremental run.
+# Contract: receives unstripped `args` so `bootstrap_output_from_args` and
+# `run_exact_stage4_focused_capsule` (`focused_native_build_error` / `-o`) see
+# the original flags, while `native_build_capsule_admit_preclosed_v1` receives
+# `stage4_closure_args` (with `--source` stripped to match Stage 4's root cut).
 fn bootstrap_stage4_link_or_place_v1(args: [text]) -> i64:
     val inc_dir = env_get(FILE_WORKER_INC_DIR_ENV_V1) ?? ""
     val inc_producer = env_get(FILE_WORKER_INC_PRODUCER_ENV_V1) ?? ""
@@ -326,6 +330,18 @@ pub fn bootstrap_stage4_closure_worker_args_v1(worker_args: [text]) -> [text]:
         out = out.push(arg)
         i = i + 1
     out
+
+# Stage 4 exact capsules strip `--source` when publishing/admitting their
+# preclosed closure; the shard prepass must forward the same stripped worker
+# args so file/HIR shard workers match the published closure request, while
+# Stage 3 and plain coordinators preserve `--source`.
+# reason: raw CLI argv token list and env flag text for Stage 4 prepass arg normalization
+@allow(primitive_api)
+pub fn bootstrap_capsule_prepass_worker_args_v1(args: [text], stage4_env: text) -> [text]:
+    val worker_args = bootstrap_native_build_worker_args(args)
+    if stage4_env == "1" and native_build_entry_from_args(args, 0) != "":
+        return bootstrap_stage4_closure_worker_args_v1(worker_args)
+    worker_args
 
 pub fn bootstrap_coordinator_needs_authority_v1(shard_child: bool, snapshot_root: text) -> bool:
     not shard_child and snapshot_root == ""
@@ -400,7 +416,8 @@ fn run_bootstrap_native_build_coordinator(args: [text], lease: NativeCacheLease)
     # pool when selected; the in-process build then links the per-module
     # objects from the sealed ledger (SIMPLE_MIR_SHARD_LINK). A FAILED or
     # OBJECT-PENDING module blocks the link (prepass returns false).
-    if bootstrap_pool_worker_count_usable(args) and
+    if not bootstrap_build_role_child_requested(args) and
+            bootstrap_pool_worker_count_usable(args) and
             native_bootstrap_stage3_per_file_selected_v1(
             env_get_nullable(NATIVE_FILE_WORKERS_ENV_V1) ?? NATIVE_PER_FILE_PIPELINE_DEFAULT_V1,
             env_get(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? ""):
@@ -631,10 +648,22 @@ fn run_native_build_bootstrap_leased(args: [text], lease: NativeCacheLease) -> i
     if requested_output_mode == "conflict":
         print "Error: --emit-object, --emit-entry-object, --emit-archive, and --emit-shared are mutually exclusive"
         return 1
+    val explicit_entry = native_build_entry_from_args(args, 0)
     if requested_output_mode != "" and env_get("SIMPLE_BOOTSTRAP_STAGE4") == "1":
+        if bootstrap_stage4_backend_shared_output_v1(requested_output_mode, explicit_entry) and
+                env_get("SIMPLE_BOOTSTRAP_STAGE3") != "1":
+            # The Stage 4 executable capsule and the backend shared output
+            # each need their own route. Workers inherit the coordinator route.
+            val stage4_marker = "SIMPLE_BOOTSTRAP_STAGE4"
+            val previous_stage4 = native_build_env_saved_v1(stage4_marker)
+            if not env_set(stage4_marker, "0"):
+                print "Error: could not select the Stage4 backend shared build route"
+                return 1
+            val result = run_bootstrap_native_build_coordinator(args, lease)
+            native_build_env_restore_v1(stage4_marker, previous_stage4)
+            return result
         print "Error: Stage4 strict profile does not support object, entry object, archive, or shared output"
         return 1
-    val explicit_entry = native_build_entry_from_args(args, 0)
     if explicit_entry != "":
         if env_get("SIMPLE_BOOTSTRAP_STAGE3") == "1" or env_get("SIMPLE_BOOTSTRAP_STAGE4") == "1":
             # --file-worker=i/n: a claim-loop worker
@@ -642,6 +671,17 @@ fn run_native_build_bootstrap_leased(args: [text], lease: NativeCacheLease) -> i
             if bootstrap_file_worker_requested(args):
                 return run_native_file_worker_v1(args)
         if env_get("SIMPLE_BOOTSTRAP_STAGE3") == "1":
+            if mode == "one-binary" and explicit_entry == "src/app/cli/bootstrap_main.spl" and
+                    env_get("SIMPLE_BOOTSTRAP_STAGE4") != "1":
+                # The focused Stage 3 capsule accepts only dynload. Use the
+                # native coordinator for the explicit host-static compiler
+                # build and its children.
+                val stage3_marker = "SIMPLE_BOOTSTRAP_STAGE3"
+                val previous_stage3 = native_build_env_saved_v1(stage3_marker)
+                env_set(stage3_marker, "0")
+                val result = run_bootstrap_native_build_coordinator(args, lease)
+                native_build_env_restore_v1(stage3_marker, previous_stage3)
+                return result
             val worker_args = bootstrap_native_build_worker_args(args)
             val option_error = cli_native_build_option_error(worker_args, true)
             if option_error != "":

@@ -22,7 +22,11 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundati
 
 fn _decl_has_measured_host_fonts() -> bool:
     browser_host_has_measured_linux_face_set() or file_exists("/System/Library/Fonts/Helvetica.ttc")
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation_values.{parse_opacity_pct_or_neg1}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation_values.{
+    parse_opacity_pct_or_neg1, parse_scale_axes_pct,
+    parse_transform_scale_axes_pct, parse_rotate_quarter_turn_deg,
+    parse_transform_rotate_quarter_turn_deg
+}
 
 fn _decl_gradient_stop_colors(stops: [GradientStopSpec]) -> [u32]:
     """Extract packed ARGB stop colors in gradient stop order."""
@@ -223,8 +227,10 @@ fn _apply_decls_without_grid_inner(
     var content_visibility_hidden_v = st.content_visibility_hidden
     var contain_size_v = st.contain_size
     var contain_layout_v = st.contain_layout
+    var contain_paint_v = st.contain_paint
     var contain_intrinsic_w_v = st.contain_intrinsic_w_px
     var contain_intrinsic_h_v = st.contain_intrinsic_h_px
+    var filter_raw_v = st.filter_raw
     var will_change_v = st.will_change
     var color_adjust_v = st.color_adjust
     var forced_color_adjust_v = st.forced_color_adjust
@@ -1131,7 +1137,8 @@ fn _apply_decls_without_grid_inner(
     if contain_decl.len() > 0:
         val contain_norm = contain_decl.trim().lower()
         contain_layout_v = contain_value_implies(contain_norm, "layout")
-        if contain_norm.contains("paint") or contain_norm == "content" or contain_norm == "strict":
+        contain_paint_v = contain_value_implies(contain_norm, "paint")
+        if contain_paint_v:
             overflow_hidden_v = true
         # `contain: size` (or `strict`, which includes it): the box must be
         # sized independent of its contents. The block sizing pass in
@@ -1220,7 +1227,22 @@ fn _apply_decls_without_grid_inner(
     val will_change_decl = decl_tbl_get_p(decl_tbl, decl_present, "will-change")
     if will_change_decl.len() > 0:
         val will_change_norm = will_change_decl.trim().lower()
-        if will_change_norm == "auto" or will_change_norm == "scroll-position" or will_change_norm == "contents" or will_change_norm.contains("transform") or will_change_norm.contains("opacity") or will_change_norm.contains("left") or will_change_norm.contains("top"):
+        if (
+            will_change_norm == "auto" or
+            will_change_norm == "scroll-position" or
+            will_change_norm == "contents" or
+            will_change_norm.contains("transform") or
+            will_change_norm.contains("translate") or
+            will_change_norm.contains("scale") or
+            will_change_norm.contains("rotate") or
+            will_change_norm.contains("perspective") or
+            will_change_norm.contains("filter") or
+            will_change_norm.contains("backdrop-filter") or
+            will_change_norm.contains("contain") or
+            will_change_norm.contains("opacity") or
+            will_change_norm.contains("left") or
+            will_change_norm.contains("top")
+        ):
             will_change_v = will_change_norm
     val position_decl = decl_tbl_get_p(decl_tbl, decl_present, "position")
     if position_decl.len() > 0:
@@ -1381,6 +1403,8 @@ fn _apply_decls_without_grid_inner(
             opacity_pct_v = parsed_opacity
     val filter_decl = decl_tbl_get_p(decl_tbl, decl_present, "filter")
     if filter_decl.len() > 0:
+        val filter_norm = filter_decl.trim().lower()
+        filter_raw_v = if filter_norm == "none": "" else: filter_norm
         val filter_opacity_pct = parse_filter_opacity_pct(filter_decl)
         if filter_opacity_pct >= 0:
             opacity_pct_v = (opacity_pct_v * filter_opacity_pct) / 100
@@ -1445,19 +1469,35 @@ fn _apply_decls_without_grid_inner(
             top_milli_v = moved[3]
             if not position_absolute_v:
                 position_relative_v = true
+    val transform_origin_decl = decl_tbl_get_p(decl_tbl, decl_present, "transform-origin")
+    if transform_origin_decl.len() > 0:
+        transform_origin_v = transform_origin_decl.trim().lower()
     val size_fold_w_v = width_v
     val size_fold_h_v = height_v
-    var tscale_v = if transform_decl.len() > 0: parse_transform_scale_pct(transform_decl) else: st.size_fold_tscale
-    var trot_v = if transform_decl.len() > 0: parse_transform_rotate_quarter_turn(transform_decl) else: st.size_fold_trot
+    val tscale_axes = if transform_decl.len() > 0:
+        parse_transform_scale_axes_pct(transform_decl)
+    else:
+        [st.size_fold_tscale, st.size_fold_tscale_y]
+    var tscale_x_v = tscale_axes[0]
+    var tscale_y_v = tscale_axes[1]
+    var trot_deg_v = if transform_decl.len() > 0:
+        parse_transform_rotate_quarter_turn_deg(transform_decl)
+    else:
+        (if st.size_fold_trot_deg != 0: st.size_fold_trot_deg elif st.size_fold_trot: 90 else: 0)
     if position_sticky_v and transform_raw_v != "" and transform_raw_v != "none":
-        tscale_v = 100
-        trot_v = false
-    if tscale_v != 100:
-        if width_v > 0:
-            width_v = (width_v * tscale_v) / 100
-        if height_v > 0:
-            height_v = (height_v * tscale_v) / 100
-    if trot_v and width_v > 0 and height_v > 0:
+        tscale_x_v = 100
+        tscale_y_v = 100
+        trot_deg_v = 0
+    val t_scale_before_rot = _transform_scale_before_rotate(transform_raw_v)
+    if t_scale_before_rot and trot_deg_v != 0 and width_v > 0 and height_v > 0:
+        val old_width = width_v
+        width_v = height_v
+        height_v = old_width
+    if width_v > 0 and tscale_x_v != 100:
+        width_v = (width_v * tscale_x_v) / 100
+    if height_v > 0 and tscale_y_v != 100:
+        height_v = (height_v * tscale_y_v) / 100
+    if not t_scale_before_rot and trot_deg_v != 0 and width_v > 0 and height_v > 0:
         val old_width = width_v
         width_v = height_v
         height_v = old_width
@@ -1495,35 +1535,66 @@ fn _apply_decls_without_grid_inner(
             bottom_px_v = 0
             bottom_milli_v = 0
             bottom_pct_v = 0
-    val fold_dx_px_v = if fold_applied_v: left_px_v - fold_left_px0 else: 0
-    val fold_dx_milli_v = if fold_applied_v: left_milli_v - fold_left_milli0 else: 0
-    val fold_dy_px_v = if fold_applied_v: top_px_v - fold_top_px0 else: 0
-    val fold_dy_milli_v = if fold_applied_v: top_milli_v - fold_top_milli0 else: 0
+    var fold_dx_px_v = if fold_applied_v: left_px_v - fold_left_px0 else: 0
+    var fold_dx_milli_v = if fold_applied_v: left_milli_v - fold_left_milli0 else: 0
+    var fold_dy_px_v = if fold_applied_v: top_px_v - fold_top_px0 else: 0
+    var fold_dy_milli_v = if fold_applied_v: top_milli_v - fold_top_milli0 else: 0
     val scale_decl = decl_tbl_get_p(decl_tbl, decl_present, "scale")
     if scale_decl.len() > 0:
         val normalized = scale_decl.trim().lower()
         if normalized != "":
             scale_raw_v = normalized
-    val pscale_v = if scale_decl.len() > 0: parse_scale_pct(scale_decl) else: st.size_fold_pscale
-    if pscale_v != 100:
-        if width_v > 0:
-            width_v = (width_v * pscale_v) / 100
-        if height_v > 0:
-            height_v = (height_v * pscale_v) / 100
+    val pscale_axes = if scale_decl.len() > 0:
+        parse_scale_axes_pct(scale_decl)
+    else:
+        [st.size_fold_pscale, st.size_fold_pscale_y]
+    val pscale_x_v = pscale_axes[0]
+    val pscale_y_v = pscale_axes[1]
+    if width_v > 0 and pscale_x_v != 100:
+        width_v = (width_v * pscale_x_v) / 100
+    if height_v > 0 and pscale_y_v != 100:
+        height_v = (height_v * pscale_y_v) / 100
     val rotate_decl = decl_tbl_get_p(decl_tbl, decl_present, "rotate")
     if rotate_decl.len() > 0:
         val normalized = rotate_decl.trim().lower()
         if normalized != "":
             rotate_raw_v = normalized
-    val prot_v = if rotate_decl.len() > 0: parse_rotate_quarter_turn(rotate_decl) else: st.size_fold_prot
-    if prot_v and width_v > 0 and height_v > 0:
+    val prot_deg_v = if rotate_decl.len() > 0:
+        parse_rotate_quarter_turn_deg(rotate_decl)
+    else:
+        (if st.size_fold_prot_deg != 0: st.size_fold_prot_deg elif st.size_fold_prot: 90 else: 0)
+    if prot_deg_v != 0 and width_v > 0 and height_v > 0:
         val old_width = width_v
         width_v = height_v
         height_v = old_width
-    val size_fold_on_v = tscale_v != 100 or trot_v or pscale_v != 100 or prot_v
-    val transform_origin_decl = decl_tbl_get_p(decl_tbl, decl_present, "transform-origin")
-    if transform_origin_decl.len() > 0:
-        transform_origin_v = transform_origin_decl.trim().lower()
+    val size_fold_on_v = (
+        tscale_x_v != 100 or tscale_y_v != 100 or trot_deg_v != 0 or
+        pscale_x_v != 100 or pscale_y_v != 100 or prot_deg_v != 0
+    )
+    if (
+        (position_absolute_v or position_fixed_v or position_relative_v) and
+        size_fold_on_v and width_v > 0 and height_v > 0 and
+        size_fold_w_v > 0 and size_fold_h_v > 0
+    ):
+        val origin_shift = _transform_origin_shift_milli(
+            transform_origin_v, size_fold_w_v, size_fold_h_v, font_size_v,
+            tscale_x_v, tscale_y_v, trot_deg_v, t_scale_before_rot,
+            pscale_x_v, pscale_y_v, prot_deg_v
+        )
+        if origin_shift[0] != 0 or origin_shift[1] != 0:
+            val centred = _translated_insets(
+                position_absolute_v or position_fixed_v,
+                left_px_v, left_milli_v, top_px_v, top_milli_v,
+                origin_shift[0], origin_shift[1]
+            )
+            left_px_v = centred[0]
+            left_milli_v = centred[1]
+            top_px_v = centred[2]
+            top_milli_v = centred[3]
+            fold_dx_px_v = left_px_v - fold_left_px0
+            fold_dx_milli_v = left_milli_v - fold_left_milli0
+            fold_dy_px_v = top_px_v - fold_top_px0
+            fold_dy_milli_v = top_milli_v - fold_top_milli0
     val transform_box_decl = decl_tbl_get_p(decl_tbl, decl_present, "transform-box")
     if transform_box_decl.len() > 0:
         val transform_box_norm = transform_box_decl.trim().lower()
@@ -2959,13 +3030,19 @@ fn _apply_decls_without_grid_inner(
     applied.transform_fold_ty_milli = transform_ty_v
     applied.translate_fold_tx_milli = translate_tx_v
     applied.translate_fold_ty_milli = translate_ty_v
+    applied.contain_paint = contain_paint_v
+    applied.filter_raw = filter_raw_v
     applied.size_fold_on = size_fold_on_v
     applied.size_fold_w = size_fold_w_v
     applied.size_fold_h = size_fold_h_v
-    applied.size_fold_tscale = tscale_v
-    applied.size_fold_trot = trot_v
-    applied.size_fold_pscale = pscale_v
-    applied.size_fold_prot = prot_v
+    applied.size_fold_tscale = tscale_x_v
+    applied.size_fold_tscale_y = tscale_y_v
+    applied.size_fold_trot = trot_deg_v != 0
+    applied.size_fold_trot_deg = trot_deg_v
+    applied.size_fold_pscale = pscale_x_v
+    applied.size_fold_pscale_y = pscale_y_v
+    applied.size_fold_prot = prot_deg_v != 0
+    applied.size_fold_prot_deg = prot_deg_v
     applied
 
 # min-width / max-width in font-relative units (gap C, 2026-10-05). These
@@ -3716,3 +3793,107 @@ fn _decl_signed_spacing_milli(raw: text, font_px: i32) -> i32:
     elif v.ends_with("em"):
         unit_px = font_px.to_i64()
     (svg_number_milli(v) * unit_px).to_i32()
+
+fn _transform_fn_first_pos(t: text, name: text) -> i32:
+    var pos = 0
+    val n = t.byte_len()
+    while pos < n:
+        val rem = t.substring(pos, n)
+        if rem.starts_with(name):
+            if pos == 0:
+                return pos
+            val prev = t.substring(pos - 1, pos)
+            if prev == " " or prev == "\t" or prev == "\n" or prev == "\r" or prev == ")" or prev == "," or prev == ";":
+                return pos
+        pos = pos + 1
+    -1
+
+fn _transform_scale_before_rotate(raw: text) -> bool:
+    val t = raw.trim().lower()
+    if t == "" or t == "none":
+        return false
+    val rot_pos = _transform_fn_first_pos(t, "rotate(")
+    if rot_pos < 0:
+        return false
+    val s_pos = _transform_fn_first_pos(t, "scale(")
+    val sx_pos = _transform_fn_first_pos(t, "scalex(")
+    val sy_pos = _transform_fn_first_pos(t, "scaley(")
+    var best_s = -1
+    if s_pos >= 0:
+        best_s = s_pos
+    if sx_pos >= 0 and (best_s < 0 or sx_pos < best_s):
+        best_s = sx_pos
+    if sy_pos >= 0 and (best_s < 0 or sy_pos < best_s):
+        best_s = sy_pos
+    best_s >= 0 and best_s < rot_pos
+
+fn _origin_axis_milli(tok: text, basis: i32, font_px: i32) -> i64:
+    val t = tok.trim().lower()
+    if t == "left" or t == "top":
+        return 0
+    if t == "center":
+        return (basis as i64) * 500
+    if t == "right" or t == "bottom":
+        return (basis as i64) * 1000
+    val parts = css_length_percentage_milli(t, font_px)
+    if parts.len() == 2:
+        return parts[0] + (basis as i64) * parts[1] / 100
+    (basis as i64) * 500
+
+fn _resolve_transform_origin_milli(origin_raw: text, box_w: i32, box_h: i32, font_px: i32) -> [i64]:
+    val tokens = css_value_tokens(origin_raw)
+    if tokens.len() == 0:
+        return [(box_w as i64) * 500, (box_h as i64) * 500]
+    if tokens.len() == 1:
+        val t0 = tokens[0]
+        if t0 == "top" or t0 == "bottom":
+            return [(box_w as i64) * 500, _origin_axis_milli(t0, box_h, font_px)]
+        return [_origin_axis_milli(t0, box_w, font_px), (box_h as i64) * 500]
+    val t0 = tokens[0]
+    val t1 = tokens[1]
+    val swap = (
+        ((t0 == "top" or t0 == "bottom") and (t1 == "left" or t1 == "right" or t1 == "center")) or
+        ((t1 == "left" or t1 == "right") and (t0 == "top" or t0 == "bottom" or t0 == "center"))
+    )
+    val x_tok = if swap: t1 else: t0
+    val y_tok = if swap: t0 else: t1
+    [_origin_axis_milli(x_tok, box_w, font_px), _origin_axis_milli(y_tok, box_h, font_px)]
+
+fn _apply_scale_bounds(bounds: [i64], sx_pct: i32, sy_pct: i32) -> [i64]:
+    [
+        (bounds[0] * (sx_pct as i64)) / 100,
+        (bounds[1] * (sx_pct as i64)) / 100,
+        (bounds[2] * (sy_pct as i64)) / 100,
+        (bounds[3] * (sy_pct as i64)) / 100
+    ]
+
+fn _apply_rotate_bounds(bounds: [i64], deg: i32) -> [i64]:
+    if deg == 90:
+        return [0 - bounds[3], 0 - bounds[2], bounds[0], bounds[1]]
+    if deg == 270:
+        return [bounds[2], bounds[3], 0 - bounds[1], 0 - bounds[0]]
+    bounds
+
+fn _transform_origin_shift_milli(
+    origin_raw: text, box_w: i32, box_h: i32, font_px: i32,
+    tsx: i32, tsy: i32, trot_deg: i32, t_scale_before_rot: bool,
+    psx: i32, psy: i32, prot_deg: i32
+) -> [i64]:
+    val orig = _resolve_transform_origin_milli(origin_raw, box_w, box_h, font_px)
+    val ox = orig[0]
+    val oy = orig[1]
+    var bounds: [i64] = [
+        0 - ox,
+        (box_w as i64) * 1000 - ox,
+        0 - oy,
+        (box_h as i64) * 1000 - oy
+    ]
+    if t_scale_before_rot and trot_deg != 0:
+        bounds = _apply_rotate_bounds(bounds, trot_deg)
+        bounds = _apply_scale_bounds(bounds, tsx, tsy)
+    else:
+        bounds = _apply_scale_bounds(bounds, tsx, tsy)
+        bounds = _apply_rotate_bounds(bounds, trot_deg)
+    bounds = _apply_scale_bounds(bounds, psx, psy)
+    bounds = _apply_rotate_bounds(bounds, prot_deg)
+    [ox + bounds[0], oy + bounds[2]]

@@ -1,0 +1,139 @@
+# DF-03, DF-07. Native CPU by default. CUDA and Vulkan are explicit device lanes.
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingObservation, ProcessingTicket, processing_ticket_snapshot
+}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{ProcessingDeviceEvidence}
+use std.gc_async_mut.processing.dataframe_u32_scan.{PreparedU32ColumnScan, ProcessingU32ColumnScanOwner}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.nogc_sync_mut.sffi.cli_args.{cli_get_args}
+
+fn observe_terminal(owner: ProcessingU32ColumnScanOwner, ticket: ProcessingTicket) -> bool:
+    var attempts = 0
+    while attempts < 200000:
+        match owner.observe(ticket):
+            case Ok(ProcessingObservation.Terminal(_)): return true
+            case Ok(ProcessingObservation.Pending): pass
+            case _: return false
+        attempts = attempts + 1
+    false
+
+fn main() -> i64:
+    val args = cli_get_args()
+    val cuda = args.contains("--cuda")
+    val vulkan = args.contains("--vulkan")
+    if vulkan and not vulkan_init(): return 22
+    val profile = if cuda: ProcessingBackendProfile.CudaStrict
+        elif vulkan: ProcessingBackendProfile.VulkanHybrid
+        else: ProcessingBackendProfile.CpuReference
+    val session = SosixCapabilityRef(slot: 7u32, generation: 1u32)
+    val prepared_owner = if cuda or vulkan:
+        ProcessingU32ColumnScanOwner.open(session, profile, 4u32, "fixture.schema.v1", "fixture.member.points")
+    else:
+        ProcessingU32ColumnScanOwner.open_selected(session, 4u32, "fixture.schema.v1", "fixture.member.points")
+    var owner = match prepared_owner:
+        case Ok(value): value
+        case Err(reason):
+            print(reason)
+            return 1
+
+    val empty = owner.publish(9223372036854775807, []).unwrap()
+    if owner.prepare(empty, 1u32, 0u32).unwrap_err() != "db-filter-range-invalid":
+        return 28
+    val empty_ticket = owner.submit(owner.prepare(empty, 0u32, 0xffffffffu32).unwrap()).unwrap()
+    if empty_ticket.operation.generation != 1u32 or not observe_terminal(owner, empty_ticket):
+        return 29
+    val no_work = owner.take_rows(empty_ticket).unwrap()
+    if no_work.rows.len() != 0 or no_work.completion.completion.transferred != 0u64:
+        return 30
+    if no_work.origin != ProcessingBackendOrigin.NoWork or no_work.snapshot.first_row != 9223372036854775807:
+        return 31
+    match no_work.device:
+        case ProcessingDeviceEvidence.NoDevice: pass
+        case _: return 32
+    if owner.take_rows(empty_ticket).is_ok(): return 33
+
+    val first = owner.publish(100, [2u32, 7u32, 10u32]).unwrap()
+    val old = match owner.prepare(first, 7u32, 10u32):
+        case Ok(plan): plan
+        case Err(reason):
+            print(reason)
+            return 2
+    val top = 0xffffffffu32
+    var backing: [u32] = [0u32, top, 0xfffffffeu32, top]
+    var wrong = owner.publish(900, backing).unwrap()
+    backing[1] = 0u32
+    if owner.submit(old).is_ok(): return 3
+    if owner.prepare(first, top, top).is_ok(): return 4
+    val original_member = wrong.member
+    wrong.member = "fixture.member.other"
+    if owner.prepare(wrong, top, top).is_ok(): return 5
+    if owner.publish(9223372036854775807, [0u32, 1u32]).is_ok(): return 6
+    wrong.member = original_member
+    val snapshot = wrong
+
+    val previous = owner.prepare(snapshot, 0u32, 0u32).unwrap()
+    val scan = owner.prepare(snapshot, top, top).unwrap()
+    var exported_snapshot = scan.snapshot
+    exported_snapshot.member = "fixture.member.forbidden"
+    val forged = PreparedU32ColumnScan(snapshot: exported_snapshot, sequence: scan.sequence)
+    if owner.submit(forged).is_ok(): return 23
+    exported_snapshot.member = original_member
+    if owner.submit(previous).is_ok(): return 7
+    val ticket = match owner.submit(scan):
+        case Ok(receipt): receipt
+        case Err(reason):
+            print(reason)
+            return 8
+    if ticket.operation.generation != 2u32: return 9
+    if owner.publish(0, [top]).is_ok(): return 10
+    if owner.take_rows(ticket).is_ok(): return 24
+    if not observe_terminal(owner, ticket): return 11
+    val saved = processing_ticket_snapshot(ticket)
+    var stale_ticket = ticket
+    var operation = stale_ticket.operation
+    operation.generation = operation.generation + 1u32
+    stale_ticket.operation = operation
+    if owner.take_rows(stale_ticket).is_ok(): return 12
+
+    val output = match owner.take_rows(saved):
+        case Ok(rows): rows
+        case Err(reason):
+            print(reason)
+            return 13
+    if output.rows.len() != 2 or output.rows[0] != 901 or output.rows[1] != 903:
+        return 14
+    if output.snapshot.first_row != 900 or output.snapshot.generation != snapshot.generation:
+        return 15
+    if output.completion.completion.status != 0 or output.completion.completion.transferred != 16u64:
+        return 16
+    if owner.take_rows(saved).is_ok(): return 17
+    match output.device:
+        case ProcessingDeviceEvidence.Cuda(identity):
+            if not cuda or output.origin != ProcessingBackendOrigin.Cuda or identity <= 0:
+                return 18
+        case ProcessingDeviceEvidence.Vulkan(identity):
+            if not vulkan or output.origin != ProcessingBackendOrigin.VulkanThenHost or identity.device_uuid.len() != 32:
+                return 25
+        case ProcessingDeviceEvidence.NoDevice:
+            if cuda or vulkan or output.origin != ProcessingBackendOrigin.Host:
+                return 19
+
+    val zero_plan = owner.prepare(snapshot, 7u32, 7u32).unwrap()
+    val zero_ticket = owner.submit(zero_plan).unwrap()
+    if not observe_terminal(owner, zero_ticket): return 26
+    val zero = owner.take_rows(zero_ticket).unwrap()
+    if zero.rows.len() != 0 or zero.completion.completion.transferred != 0u64:
+        return 20
+    if not owner.shutdown(): return 21
+    if vulkan:
+        if not vulkan_shutdown(): return 27
+        print("PASS physical Vulkan prepared U32 column snapshot and stable rows")
+    elif cuda:
+        print("PASS strict CUDA prepared U32 column snapshot and stable rows")
+    else:
+        print("PASS CPU prepared U32 column snapshot and stable rows")
+    0

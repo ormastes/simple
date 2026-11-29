@@ -31,6 +31,7 @@ const VULKAN_LIB_CANDIDATES: &[&str] = &["vulkan-1.dll"];
 pub struct VulkanInstance {
     entry: ash::Entry,
     instance: ash::Instance,
+    api_version: u32,
     #[cfg(feature = "vulkan")]
     surface_loader: ash::khr::surface::Instance,
     #[cfg(feature = "vulkan")]
@@ -103,6 +104,10 @@ impl VulkanInstance {
     fn create() -> VulkanResult<Self> {
         // Load Vulkan library
         let entry = Self::load_entry()?;
+        let api_version = match unsafe { entry.try_enumerate_instance_version() } {
+            Ok(Some(version)) if version >= vk::API_VERSION_1_2 => vk::API_VERSION_1_2,
+            _ => vk::API_VERSION_1_1,
+        };
 
         // Application info
         let app_name = CString::new("Simple Language").unwrap();
@@ -112,7 +117,7 @@ impl VulkanInstance {
             .application_version(vk::make_api_version(0, 1, 0, 0))
             .engine_name(&engine_name)
             .engine_version(vk::make_api_version(0, 1, 0, 0))
-            .api_version(vk::API_VERSION_1_1); // Vulkan 1.1
+            .api_version(api_version);
 
         // Enable validation layers in debug builds
         let layer_names_raw: Vec<CString>;
@@ -273,6 +278,7 @@ impl VulkanInstance {
         Ok(Self {
             entry,
             instance,
+            api_version,
             #[cfg(feature = "vulkan")]
             surface_loader,
             #[cfg(feature = "vulkan")]
@@ -299,6 +305,10 @@ impl VulkanInstance {
     /// Get the Vulkan instance handle
     pub fn instance(&self) -> &ash::Instance {
         &self.instance
+    }
+
+    pub(crate) fn api_version(&self) -> u32 {
+        self.api_version
     }
 
     /// Get the Vulkan entry

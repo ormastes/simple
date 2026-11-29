@@ -18,7 +18,7 @@ use std.common.encoding.sfnt_kern.{sfnt_line_metric_units_ascent_descent_px}
 use std.common.encoding.utf8.{text_codepoint_len, text_codepoints}
 use common.string_builder.{StringBuilder}
 use common.ui.draw_ir.{DrawIrCommand, DrawIrRect, DrawIrStyleProp, draw_ir_box_with_style, draw_ir_rect_bounds, draw_ir_rect_clipped, draw_ir_style_prop, draw_ir_text_styled_clipped}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{text_pen_origin_at, box_line_start_err_at, box_frac_w_at, BOX_FRAC_W_UNSET, layout_unit_ceil_milli, layout_device_scale, box_device_dx_total, inline_sole_text_run, inline_content_area_height, centred_line_device_dy, input_value_line_device_dy, box_device_extra_h_at, box_device_extra_w_at, svg_exact_content_size_milli, layout_root_font_px, text_line_frac_dy, text_device_content_area}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{text_pen_origin_at, sized_button_outer_milli, box_line_start_err_at, box_frac_w_at, BOX_FRAC_W_UNSET, layout_unit_ceil_milli, layout_device_scale, box_device_dx_total, inline_sole_text_run, inline_content_area_height, centred_line_device_dy, input_value_line_device_dy, box_device_extra_h_at, box_device_extra_w_at, svg_exact_content_size_milli, layout_root_font_px, text_line_frac_dy, text_device_content_area}
 use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_for_style}
 use std.gc_async_mut.gpu.browser_engine.form_control_chrome.{ChromeSpans, chrome_checkable_spans, chrome_select_arrow_spans, chrome_resizer_spans, chrome_frame_spans}
 use std.gc_async_mut.gpu.browser_engine.media_control_chrome.{chrome_audio_control_spans, chrome_video_control_spans}
@@ -1014,7 +1014,7 @@ fn _html_draw_ir_command(
             # left-to-right device offset.
             var first_indent_exact = if st.direction_rtl: (indent_px as i64) * 1000 else: indent_exact
             if run_pen_origin == 0:
-                val align_pen = _html_draw_ir_aligned_pen_milli(nodes, styles, i, st, visual_text_rtl, wrap_line_starts[0], wrap_line_ends[0], first_box_w, indent_px, indent_exact, 0, wrap_line_starts.len())
+                val align_pen = _html_draw_ir_aligned_pen_milli(nodes, styles, boxes.bw, i, visual_text_rtl, wrap_line_starts[0], wrap_line_ends[0], first_box_w, indent_px, indent_exact, 0, wrap_line_starts.len())
                 if align_pen != 0:
                     computed_style.push(draw_ir_style_prop("pen-origin-milli", "{align_pen}"))
                     # The pen already holds the indent's sub-px rest.
@@ -1041,7 +1041,7 @@ fn _html_draw_ir_command(
         if run_pen_origin == 0 and not st.text_overflow_ellipsis and not text_rtl_run_starts_box(node, st, content_w, visual_text == transformed_text):
             if st.direction_rtl:
                 single_indent_exact = (indent_px as i64) * 1000
-            val align_pen = _html_draw_ir_aligned_pen_milli(nodes, styles, i, st, visual_text, 0, visual_text.byte_len(), content_w - indent_px, indent_px, indent_exact, 0, 1)
+            val align_pen = _html_draw_ir_aligned_pen_milli(nodes, styles, boxes.bw, i, visual_text, 0, visual_text.byte_len(), content_w - indent_px, indent_px, indent_exact, 0, 1)
             if align_pen != 0:
                 computed_style.push(draw_ir_style_prop("pen-origin-milli", "{align_pen}"))
                 single_indent_exact = (indent_px as i64) * 1000
@@ -1126,10 +1126,11 @@ fn _html_draw_ir_box_sized_to_text(nodes: [HNode], styles: [Style], i: i32, box_
 # its own width (an inline span, a run sharing its line) or an overflowing
 # line is placed by layout, and is not moved here run by run.
 fn _html_draw_ir_aligned_pen_milli(
-    nodes: [HNode], styles: [Style], i: i32,
-    st: Style, txt: text, start: i32, endv: i32, box_w: i32,
+    nodes: [HNode], styles: [Style], bw: [i32], i: i32,
+    txt: text, start: i32, endv: i32, box_w: i32,
     indent_px: i32, indent_exact: i64, line_i: i32, line_count: i32
 ) -> i64:
+    val st = styles[i]
     if endv <= start or st.resolved_font_identity == "" or indent_exact < 0:
         return 0
     var align = st.text_align
@@ -1162,7 +1163,8 @@ fn _html_draw_ir_aligned_pen_milli(
     val w64 = (exact_milli * 64 + 961) / 1000
     val ind64 = if line_i == 0: (indent_exact * 64 + 500) / 1000 else: 0
     val ind_px = if line_i == 0: indent_px else: 0
-    val box64 = ((box_w + ind_px) as i64) * 64 - ind64
+    val button_frac64 = _html_draw_ir_sized_button_frac64(nodes: nodes, styles: styles, bw: bw, i: i, box_w: box_w)
+    val box64 = ((box_w + ind_px) as i64) * 64 - ind64 + button_frac64
     if box64 < w64:
         return 0
     val slack64 = if align == "right": box64 - w64 else: (box64 - w64) / 2
@@ -1173,7 +1175,9 @@ fn _html_draw_ir_aligned_pen_milli(
         chrome_m = chrome_m + ind64 * 1000 / 64
         engine_m = engine_m + (ind_px as i64) * 1000
     val d = chrome_m - engine_m
-    if d <= -1000 or d >= 1000:
+    # A sized button's exact width adds up to half a px to a centred pen.
+    val d_max: i64 = if button_frac64 > 0: 1500 else: 1000
+    if d <= -1000 or d >= d_max:
         return 0
     d
 
@@ -1255,7 +1259,7 @@ fn _html_draw_ir_wrap_extra_line_commands(
         )
         var line_style = computed_style
         if not has_pen_origin:
-            val align_pen = _html_draw_ir_aligned_pen_milli(nodes, styles, i, st, visual_text_rtl, wrap_line_starts[line_i], wrap_line_ends[line_i], text_line_box_w(boxes.first_line_dx, boxes.line_boxes, i, line_i, content_w), 0, 0, line_i, wrap_line_count)
+            val align_pen = _html_draw_ir_aligned_pen_milli(nodes, styles, boxes.bw, i, visual_text_rtl, wrap_line_starts[line_i], wrap_line_ends[line_i], text_line_box_w(boxes.first_line_dx, boxes.line_boxes, i, line_i, content_w), 0, 0, line_i, wrap_line_count)
             if align_pen != 0:
                 line_style.push(draw_ir_style_prop("pen-origin-milli", "{align_pen}"))
         out.push(_html_draw_ir_text_with_device_dy(_html_draw_ir_resolved_text_command(
@@ -1827,10 +1831,13 @@ fn _html_draw_ir_has_input_text(
         not input_paints_text(node)
     ):
         return false
-    val content_w = (
-        box_width - st.border_l - st.border_r - st.pad_l - st.pad_r
-    )
-    if content_w <= 0:
+    # A button label overflows into the padding box (its clip), so only a
+    # zero padding box hides it: Chrome 159 inks a `width:10%;padding:0 30px`
+    # `x` button at 236..240 with a 0 px content box.
+    val input_type = attr_value(node.attrs_raw, "type").trim().lower()
+    val label_box = input_type == "button" or input_type == "submit" or input_type == "reset"
+    val inner_w = box_width - st.border_l - st.border_r - (if label_box: 0 else: st.pad_l + st.pad_r)
+    if inner_w <= 0:
         return false
     input_text_for_paint(node) != ""
 
@@ -1869,10 +1876,11 @@ fn _html_draw_ir_input_text_command_from_plan(
 # overlay keep the plan's model too: their caret and selection are measured
 # in its cells.
 fn _html_draw_ir_input_value_command(
-    nodes: [HNode], st: Style, i: i32, plan: InputTextPaintPlan,
+    nodes: [HNode], styles: [Style], bw: [i32], i: i32, plan: InputTextPaintPlan,
     x: i32, y: i32, w: i32, h: i32, vector_fonts: bool
 ) -> DrawIrCommand:
     val node = nodes[i]
+    val st = styles[i]
     val flat = _html_draw_ir_input_text_command_from_plan(node, st, i, plan)
     if not vector_fonts or st.font_size <= 8 or attr_value(node.attrs_raw, "type").trim().lower() == "password":
         return flat
@@ -1894,7 +1902,7 @@ fn _html_draw_ir_input_value_command(
     for advance in resolved.advance_widths:
         real_w = real_w + advance
     resolved.x = input_value_vector_x(plan, content_x, content_w, real_w)
-    val label_pen = _html_draw_ir_input_label_pen_milli(node: node, i: i, st: st, plan: plan, content_w: content_w, real_w: real_w, engine_dx: resolved.x - content_x)
+    val label_pen = _html_draw_ir_input_label_pen_milli(nodes: nodes, styles: styles, bw: bw, node: node, i: i, st: st, plan: plan, content_w: content_w, real_w: real_w, engine_dx: resolved.x - content_x)
     if label_pen != 0:
         resolved.computed_style.push(draw_ir_style_prop("pen-origin-milli", "{label_pen}"))
     # The UA control font is 13.333px; the advances above are its pens, so
@@ -1910,36 +1918,42 @@ fn _html_draw_ir_input_value_command(
 
 # Signed milli-px from a button-type `<input>` label's whole-px centred x
 # (`engine_dx` past the content edge) to Chrome 159's pen: the label's exact
-# width on the LayoutUnit grid centred in the content box, half the slack
-# floored, as `_html_draw_ir_aligned_pen_milli` does for a centred line
-# (`width:50%` submit `Go` in a 390 px row inks from 89.8, not 89). 0 for a
-# box sized to its label (its auto width already holds the label), an
-# overflowing or rtl label, or a face without an exact width.
+# width on the LayoutUnit grid centred in the exact content box (using
+# `box_frac_w_at` or `sized_button_outer_milli` when the box width is
+# fractional), half the slack floored, as `_html_draw_ir_aligned_pen_milli`
+# does for a centred line (`width:50%` submit `Go` in a 390 px row inks
+# from 89.8, not 89). 0 for a box sized to its label (its auto width
+# already holds the label), an overflowing or rtl label, or a face without
+# an exact width.
 # reason: px offsets and widths of one control's content box in, milli-px out.
 # @allow(primitive_api)
-fn _html_draw_ir_input_label_pen_milli(node: HNode, i: i32, st: Style, plan: InputTextPaintPlan, content_w: i32, real_w: i32, engine_dx: i32) -> i64:
+fn _html_draw_ir_input_label_pen_milli(nodes: [HNode], styles: [Style], bw: [i32], node: HNode, i: i32, st: Style, plan: InputTextPaintPlan, content_w: i32, real_w: i32, engine_dx: i32) -> i64:
     val kind = attr_value(node.attrs_raw, "type").trim().lower()
     if kind != "submit" and kind != "button" and kind != "reset":
         return 0
     if st.direction_rtl or plan.text_value == "" or real_w > content_w:
         return 0
-    # Only a box of whole-px width: a fractional one (`box_frac_w_at`, a
-    # device-width record) centres on its exact width, which this does not
-    # see. A fractional left edge (`box_line_start_err_at`) moves the pen by
-    # its remainder.
     val frac_w = box_frac_w_at(i)
-    if (frac_w != BOX_FRAC_W_UNSET and frac_w != 0) or box_device_extra_w_at(i) != 0:
+    val outer_milli = if frac_w != BOX_FRAC_W_UNSET and frac_w != 0:
+        (bw[i] as i64) * 1000 + (frac_w as i64)
+    else:
+        sized_button_outer_milli(nodes, styles, i, bw)
+    if outer_milli < 0 and box_device_extra_w_at(i) != 0:
         return 0
+    val frame_milli = ((st.pad_l + st.pad_r + st.border_l + st.border_r) as i64) * 1000
+    val exact_content_milli = if outer_milli >= 0: outer_milli - frame_milli else: (content_w as i64) * 1000
     val family = browser_font_family_for_style(st.font_family, st.bold, st.font_style_italic)
     val m = resolve_font_metrics_with_language_milli(family, plan.text_value, font_milli_of(st.font_size, st.font_size_milli), "")
     if not m.valid or m.width_milli <= 0:
         return 0
-    if (content_w as i64) * 1000 - layout_unit_ceil_milli(m.width_milli) < 1000:
+    if exact_content_milli - layout_unit_ceil_milli(m.width_milli) < 1000:
         return 0
+    val content64 = exact_content_milli * 64 / 1000
     val w64 = (m.width_milli * 64 + 961) / 1000
-    val slack64 = ((content_w as i64) * 64 - w64) / 2
+    val slack64 = (content64 - w64) / 2
     val d = slack64 * 1000 / 64 - (engine_dx as i64) * 1000 + box_line_start_err_at(i)
-    if d <= -1000 or d >= 1000: 0 else: d
+    val d_bound: i64 = if outer_milli >= 0: 1500 else: 1000
+    if d <= 0 - d_bound or d >= d_bound: 0 else: d
 
 fn _html_draw_ir_overlay_rect(
     component_id: text, rect: ClipRect, color: u32, clip: ClipRect
@@ -2373,3 +2387,24 @@ fn _html_draw_ir_checkable_commands(
     ):
         commands.push(part)
     commands
+
+# 1/64 px a sized `<button>` owner's exact (LayoutUnit-floored) border-box
+# content width exceeds the whole-px line box `box_w`, so its label centres on the exact content
+# box: Chrome 159, `width:30%` in a 333 px line is 99.890625 px and inks `Go`
+# at 42 (k=1) / 167 (k=4) where the whole-px 99 put it at 41 / 165. 0 for any
+# other owner, or a remainder outside 0..1 px.
+# reason: node index and box widths in, 1/64 px remainder out; layout scalars.
+# @allow(primitive_api)
+fn _html_draw_ir_sized_button_frac64(nodes: [HNode], styles: [Style], bw: [i32], i: i32, box_w: i32) -> i64:
+    val owner = nodes[i].parent as i32
+    if owner < 0 or owner >= styles.len() or owner >= bw.len() or nodes[owner].tag != "button":
+        return 0
+    # A flex item hands its exact width over as `box_frac_w`.
+    val frac = box_frac_w_at(owner)
+    val outer = if frac != BOX_FRAC_W_UNSET and frac != 0: (bw[owner] as i64) * 1000 + (frac as i64) else: sized_button_outer_milli(nodes, styles, owner, bw)
+    if outer < 0:
+        return 0
+    val ost = styles[owner]
+    val frame = ((ost.pad_l + ost.pad_r + ost.border_l + ost.border_r) as i64) * 1000
+    val rest = outer - frame - (box_w as i64) * 1000
+    if rest <= 0 or rest >= 1000: 0 else: rest * 64 / 1000

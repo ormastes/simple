@@ -1,13 +1,58 @@
-# @tag:in-development
-# TODO #432 - fail-fast placeholder spec, intentionally RED until implemented (no implementation exists).
-# Plan/bug doc: doc/08_tracking/todo/coverage_wave2_found_bugs_2026-11-02.md
+# @tag:unit
+# @tag:compiler
+# @tag:mir
+# TODO #432 - verify module.functions.values() iteration in erase_ghost_from_module.
 use std.spec.*
+use compiler.mir.mir_data.*
+use compiler.mir.mir_types.{MirLocal, LocalId, LocalKind, MirType, MirSignature}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.common.diagnostics.span.{Span}
+use compiler.mir.mir.ghost_erasure.{erase_ghost_from_module}
 
-describe "ghost_erasure.spl:79 Dict iteration yields tuples":
-    context "bug":
-        it "erases ghost code from every function of a non-empty module":
-            fail("TODO #432: erases ghost code from every function of a non-empty module is not implemented")
-        it "iterates module.functions values and not (key, value) tuples":
-            fail("TODO #432: iterates module.functions values and not (key, value) tuples is not implemented")
-        it "leaves a module without ghost code unchanged":
-            fail("TODO #432: leaves a module without ghost code unchanged is not implemented")
+fn make_local(id: i64, ghost: bool) -> MirLocal:
+    MirLocal(id: LocalId(id: id), name: nil, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: ghost)
+
+fn make_func(sym: i64, ghosts: [bool]) -> MirFunction:
+    val signature = MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)
+    var builder = MirBuilder.new()
+    builder.begin_function(SymbolId(id: sym), "ghost_fn_{sym}", signature, Span.empty())
+    var function = builder.end_function()
+    var locals: [MirLocal] = []
+    var i = 0
+    while i < ghosts.len():
+        locals = locals.push(make_local(i, ghosts[i]))
+        i = i + 1
+    function.locals = locals
+    function
+
+describe "ghost_erasure.spl:78 Dict iteration yields MirFunction values":
+    it "erases ghost code from every function of a non-empty module":
+        var functions: Dict<SymbolId, MirFunction> = {}
+        functions[SymbolId(id: 1)] = make_func(1, [false, true, true])
+        functions[SymbolId(id: 2)] = make_func(2, [true, false, true, false])
+        val m = MirModule(name: "with_ghosts", functions: functions, statics: {}, constants: {}, types: {})
+        val res = erase_ghost_from_module(m)
+        expect(res[0].functions_processed).to_equal(2)
+        expect(res[0].ghost_locals_erased).to_equal(4)
+        expect(res[1].len()).to_equal(0)
+
+    it "iterates module.functions values and not (key, value) tuples":
+        var functions: Dict<SymbolId, MirFunction> = {}
+        functions[SymbolId(id: 10)] = make_func(10, [true])
+        functions[SymbolId(id: 25)] = make_func(25, [false])
+        functions[SymbolId(id: 42)] = make_func(42, [true, false])
+        val m = MirModule(name: "multi_keys", functions: functions, statics: {}, constants: {}, types: {})
+        val res = erase_ghost_from_module(m)
+        expect(res[0].functions_processed).to_equal(3)
+        expect(res[0].ghost_locals_erased).to_equal(2)
+        expect(res[1].len()).to_equal(0)
+
+    it "leaves a module without ghost code unchanged":
+        var functions: Dict<SymbolId, MirFunction> = {}
+        functions[SymbolId(id: 3)] = make_func(3, [false, false])
+        functions[SymbolId(id: 4)] = make_func(4, [])
+        val m = MirModule(name: "no_ghosts", functions: functions, statics: {}, constants: {}, types: {})
+        val res = erase_ghost_from_module(m)
+        expect(res[0].functions_processed).to_equal(2)
+        expect(res[0].ghost_locals_erased).to_equal(0)
+        expect(res[1].len()).to_equal(0)

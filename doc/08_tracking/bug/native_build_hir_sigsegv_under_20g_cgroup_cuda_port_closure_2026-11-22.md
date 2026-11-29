@@ -161,3 +161,19 @@ scope index is marked ambiguous for the rest of that scope, and every untrack
 in that scope becomes an O(n) scan. Before this fix only `rt_array_free` paid
 that scan; now every free type does. The main source of duplicates (frees that
 did not untrack) is gone, but the fallback cost is still there.
+
+#### 2026-11-29 fix (`transient_scope_untrack_skipped_cross_thread_or_borrowed_2026-11-26`)
+
+Closed all three residual holes in the Rust runtime (`src/compiler_rust/runtime/src/value/collections.rs`, `src/compiler_rust/runtime/src/value/objects.rs`):
+
+1. **Cross-thread free**: Added a shared `ForeignUntrackInbox` registry (`ACTIVE_UNTRACK_INBOXES`) keyed per live `TransientHeapScope` / `SessionHeap` thread with atomic active-owner fast path (`ACTIVE_SCOPE_OR_SESSION_COUNT`). When `transient_untrack_freed` runs on a different thread (or while a thread's slot is borrowed), it posts `addr` into active foreign inboxes; `TransientHeapScope` and `SessionHeap` drain both thread-local pending queues and foreign inboxes before ownership queries, `adopt`, `track_transient_heap`, `rt_transient_array_scope_pause`, `rt_transient_array_scope_end`, and `rt_session_heap_end`.
+2. **Borrowed slot (`try_borrow_mut` failure)**: Replaced no-op skip with thread-local pending-untrack queues (`PENDING_SCOPE_UNTRACK` / `PENDING_SESSION_UNTRACK` + `Cell<bool>` fast-path flags `HAS_PENDING_*`) drained before any read/adoption/release/end.
+3. **Raw `dealloc` bypasses in `objects.rs`**: Guarded `rt_object_free`, `rt_closure_free`, `rt_unique_free`, `rt_shared_release`, `rt_weak_free`, and `rt_handle_free` with `unregister_heap_ptr_checked` before `std::alloc::dealloc`, which runs `transient_untrack_freed` and prevents double-free/dangling scope pointers. (Audited remaining `value/` raw dealloc sites: `channels.rs`, `async_gen.rs`, `dict.rs`, `contracts.rs` manage non-`HeapHeader` / `Vec` / `Box` / channel allocations.)
+
+Verified with `cargo test -p simple-runtime --lib transient_scope -- --nocapture` (`20 passed; 0 failed; 3 ignored`) and `cargo test -p simple-runtime --lib bsm -- --nocapture` (`15 passed; 0 failed; 0 ignored`), covering 6 new tests in `value::collections::transient_scope_stale_entry_tests`:
+- `cross_thread_free_address_reused_while_paused_survives_scope_end`
+- `cross_thread_free_address_reused_survives_session_end`
+- `borrowed_scope_slot_free_address_reused_while_paused_survives_scope_end`
+- `borrowed_session_slot_free_no_longer_owns_freed_object`
+- `object_free_unregisters_and_untracks_from_scope`
+- `closure_free_unregisters_and_untracks_from_scope`

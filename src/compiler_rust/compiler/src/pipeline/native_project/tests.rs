@@ -10858,14 +10858,14 @@ fn erased_some_arm_user_enum_identity_survives_runtime_name_qualification() {
 /// qualification stamps `pkg.owner.Option`) and a generic Some-owner.
 #[test]
 fn erased_some_arm_binds_user_option_and_generic_owner_after_qualification() {
-    let source = "enum Option:\n    Some(i64)\n    None\n\nenum Bi<T>:\n    Some(T)\n    None\n\nfn g(x) -> i64:\n    match x:\n        Some(v): return v\n        None: return -5\n    -9\n\nfn main() -> i64:\n    val b: Bi<i64> = Bi.Some(7)\n    g(Option::Some(42)) * 10 + g(b)\n";
+    let source = "enum Opt:\n    Some(i64)\n    None\n\nenum Bi<T>:\n    Some(T)\n    None\n\nfn g(x) -> i64:\n    match x:\n        Some(v): return v\n        None: return -5\n    -9\n\nfn main() -> i64:\n    val b: Bi<i64> = Bi.Some(7)\n    g(Opt::Some(42)) * 10 + g(b)\n";
     let ast = simple_parser::Parser::new(source).parse().unwrap();
     let mut lowerer = crate::hir::Lowerer::new();
     lowerer.set_strict_mode(false);
     lowerer.set_lenient_types(true);
     let lowered = lowerer.lower_module(&ast).expect("module should lower");
     let mut mir = crate::mir::lower_to_mir(&lowered).expect("module should reach MIR");
-    for name in ["Option", "Bi"] {
+    for name in ["Opt", "Bi"] {
         mir.local_globals.insert(name.to_string());
     }
     super::mangle::qualify_enum_runtime_names(

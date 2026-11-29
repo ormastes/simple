@@ -213,3 +213,11 @@ runs) remains available today. This record is measurement-only; fixes (2)/(3)
 daemon warm-up — are an owner decision, not a bounded P3 lane fix. The
 content-bound `spirv_boundary_glslang_spec.spl` cost remains out of scope for
 the runner. No source change.
+
+
+## Update 2026-11-29 — Lane 1D (Linux aarch64 seed `f43f68c218e`)
+
+- Status: **open** (unchanged).
+- Confirmed `src/app/test_runner_new/test_runner_args.spl:112` still defaults `session_daemon = true` (`--no-session-daemon` / `--session-daemon` at lines 315-319).
+- Re-measured `test/fixtures/concurrency/conc_a_spec.spl`: `4.293s` default vs `0.446s` with `--no-session-daemon --no-session-share`.
+- Owner decision on changing the small-run default or adding a daemon lint cache remains pending; `spirv_boundary_glslang_spec.spl` content cost remains out of scope.

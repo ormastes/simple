@@ -45,6 +45,15 @@
 
 set -u
 
+LC_ALL=C
+export LC_ALL
+
+undetermined() {
+    printf '%s\n' "check-jit-runtime-symbol-manifest: $1" >&2
+    echo "RESULT: UNDETERMINED"
+    exit 2
+}
+
 root="${1:-.}"
 manifest="$root/src/compiler_rust/common/src/runtime_symbols.rs"
 codegen="$root/src/compiler_rust/compiler/src/codegen"
@@ -52,24 +61,30 @@ runtime_src="$root/src/compiler_rust/runtime/src"
 
 for p in "$manifest" "$codegen" "$runtime_src"; do
     if [ ! -e "$p" ]; then
-        echo "check-jit-runtime-symbol-manifest: cannot find $p" >&2
-        echo "RESULT: UNDETERMINED"
-        exit 2
+        undetermined "cannot find $p"
     fi
 done
 
-work=$(mktemp -d) || { echo "RESULT: UNDETERMINED"; exit 2; }
+work=$(mktemp -d) || undetermined "cannot create scan workspace"
 trap 'rm -rf "$work"' EXIT INT TERM
+find "$codegen" -name '*.rs' -type f -print0 > "$work/codegen_paths" ||
+    undetermined "cannot list codegen sources"
+find "$runtime_src" -name '*.rs' -type f -print0 > "$work/runtime_paths" ||
+    undetermined "cannot list runtime sources"
+[ -s "$work/codegen_paths" ] || undetermined "no codegen source files"
+[ -s "$work/runtime_paths" ] || undetermined "no runtime source files"
 
 # ---------------------------------------------------------------- manifest --
-# Mirror build.rs's parser: first quoted token on each line between the
-# RUNTIME_SYMBOL_NAMES header and the closing "];".
+# Mirror the Rust manifest scanner: ignore line comments before looking for
+# the RUNTIME_SYMBOL_NAMES header, entries, or closing "];".
 awk '
+    /^[[:space:]]*\/\// { next }
     /pub const RUNTIME_SYMBOL_NAMES/ { inlist = 1; next }
     !inlist { next }
-    /\];/ { exit }
+    /\];/ { closed = 1; exit }
     { print }
-' "$manifest" > "$work/list_lines"
+    END { if (!closed) exit 2 }
+' "$manifest" > "$work/list_lines" || undetermined "cannot read the complete manifest list"
 
 awk '
     {
@@ -82,27 +97,32 @@ awk '
         e = index(rest, "\"")
         if (e == 0) next
         sym = substr(rest, 1, e - 1)
-        if (line ~ /^\/\//) { print "PHANTOM\t" sym; next }
-        print "NAME\t" sym
+        print sym
     }
-' "$work/list_lines" > "$work/manifest_raw"
+' "$work/list_lines" > "$work/manifest_raw" || undetermined "cannot parse the manifest list"
 
-grep '^PHANTOM	' "$work/manifest_raw" | cut -f2 | sort -u > "$work/phantoms"
-grep '^NAME	' "$work/manifest_raw" | cut -f2 | sort -u > "$work/manifest_names"
+sort -u "$work/manifest_raw" > "$work/manifest_names" || undetermined "cannot sort manifest names"
+
 
 # ----------------------------------------------------------------- emitted --
 # rt_* names appearing as string literals anywhere under codegen. Prefix
 # fragments such as "rt_array_" are harmless noise here: they can never
 # intersect the set of real definitions, which is what the gate uses.
-find "$codegen" -name '*.rs' -type f -print0 \
-    | xargs -0 grep -ho '"rt_[A-Za-z0-9_]*"' 2>/dev/null \
-    | tr -d '"' | sort -u > "$work/emitted"
+# grep's exit 1 means a successfully scanned batch had no symbol literals.
+# xargs otherwise folds grep's no-match and read-error exits into one status.
+xargs -0 sh -c '
+    grep -ho "\"rt_[A-Za-z0-9_]*\"" "$@"
+    [ "$?" -le 1 ]
+' scan-codegen < "$work/codegen_paths" > "$work/emitted_quoted" ||
+    undetermined "cannot read all codegen sources"
+tr -d '"' < "$work/emitted_quoted" > "$work/emitted_raw" ||
+    undetermined "cannot normalize emitted symbols"
+sort -u "$work/emitted_raw" > "$work/emitted" || undetermined "cannot sort emitted symbols"
 
 # ----------------------------------------------------------------- defined --
 # Definition sites, tagged with the feature cfg (if any) that guards them.
 # The 4-line lookback for #[no_mangle] mirrors build.rs exactly.
-find "$runtime_src" -name '*.rs' -type f -print0 \
-    | xargs -0 awk '
+xargs -0 awk '
     FNR == 1 { p1 = p2 = p3 = p4 = "" }
     {
         line = $0
@@ -140,13 +160,12 @@ find "$runtime_src" -name '*.rs' -type f -print0 \
 
         p4 = p3; p3 = p2; p2 = p1; p1 = line
     }
-' > "$work/def_sites"
+' < "$work/runtime_paths" > "$work/def_sites" || undetermined "cannot read all runtime definitions"
 
 # ------------------------------------------------- cfg-gated module paths --
 # "#[cfg(feature = ...)]" immediately above a "mod NAME;" gates NAME.rs and
 # NAME/ relative to the declaring file's directory.
-find "$runtime_src" -name '*.rs' -type f -print0 \
-    | xargs -0 awk '
+xargs -0 awk '
     FNR == 1 { pending = 0 }
     {
         line = $0
@@ -168,11 +187,12 @@ find "$runtime_src" -name '*.rs' -type f -print0 \
         }
         if (line != "") pending = 0
     }
-' | sort -u > "$work/gated_mods"
+' < "$work/runtime_paths" > "$work/gated_mods_raw" || undetermined "cannot read all runtime module declarations"
+sort -u "$work/gated_mods_raw" > "$work/gated_mods" || undetermined "cannot sort gated modules"
 
 # Drop definition sites that live inside a gated module subtree.
 awk -F'\t' '
-    NR == FNR { gated[FNR] = $0; n = FNR; next }
+    FILENAME == ARGV[1] { gated[FNR] = $0; n = FNR; next }
     {
         f = $1
         for (i = 1; i <= n; i++) {
@@ -182,7 +202,7 @@ awk -F'\t' '
         }
         print
     }
-' "$work/gated_mods" "$work/def_sites" > "$work/def_sites_ungated"
+' "$work/gated_mods" "$work/def_sites" > "$work/def_sites_ungated" || undetermined "cannot filter gated definitions"
 
 # A symbol is always-defined if some site has no feature cfg, or if it has
 # both a positive and a negative feature-cfg site (complementary stubs).
@@ -193,33 +213,27 @@ awk -F'\t' '
       else neg[sym] = 1
       seen[sym] = 1 }
     END { for (s in seen) if (none[s] || (pos[s] && neg[s])) print s }
-' "$work/def_sites_ungated" | sort -u > "$work/always_defined"
+' "$work/def_sites_ungated" > "$work/always_defined_raw" || undetermined "cannot classify runtime definitions"
+sort -u "$work/always_defined_raw" > "$work/always_defined" || undetermined "cannot sort runtime definitions"
 
 # -------------------------------------------------------------- the gate --
-comm -12 "$work/emitted" "$work/always_defined" > "$work/emitted_and_defined"
-comm -23 "$work/emitted_and_defined" "$work/manifest_names" > "$work/missing"
+comm -12 "$work/emitted" "$work/always_defined" > "$work/emitted_and_defined" ||
+    undetermined "cannot compare emitted and defined symbols"
+comm -23 "$work/emitted_and_defined" "$work/manifest_names" > "$work/missing" ||
+    undetermined "cannot compare the runtime manifest"
 
-emitted_n=$(wc -l < "$work/emitted" | tr -d ' ')
-manifest_n=$(wc -l < "$work/manifest_names" | tr -d ' ')
-defined_n=$(wc -l < "$work/always_defined" | tr -d ' ')
-missing_n=$(wc -l < "$work/missing" | tr -d ' ')
-phantom_n=$(wc -l < "$work/phantoms" | tr -d ' ')
+line_count() {
+    awk 'END { print NR }' "$1"
+}
+emitted_n=$(line_count "$work/emitted") || undetermined "cannot count emitted symbols"
+manifest_n=$(line_count "$work/manifest_names") || undetermined "cannot count manifest names"
+defined_n=$(line_count "$work/always_defined") || undetermined "cannot count runtime definitions"
+missing_n=$(line_count "$work/missing") || undetermined "cannot count missing manifest names"
 
 echo "manifest names:            $manifest_n"
 echo "rt_* literals in codegen:  $emitted_n"
 echo "always-defined rt_*:       $defined_n"
 echo "emitted + always-defined + NOT in manifest: $missing_n"
-
-status=0
-
-if [ "$phantom_n" -gt 0 ]; then
-    echo
-    echo "PHANTOM manifest entries ($phantom_n): a comment inside RUNTIME_SYMBOL_NAMES"
-    echo "contains a quoted string. build.rs takes the first quoted token on EVERY"
-    echo "line in the list, comments included, so these become bogus symbol names."
-    sed 's/^/  /' "$work/phantoms"
-    status=1
-fi
 
 if [ "$missing_n" -gt 0 ]; then
     echo
@@ -228,10 +242,6 @@ if [ "$missing_n" -gt 0 ]; then
     echo "Each of these is emitted by codegen and is always linkable, so each is a"
     echo "silent whole-module de-JIT waiting to happen. Add a line per symbol."
     sed 's/^/  /' "$work/missing"
-    status=1
-fi
-
-if [ "$status" -ne 0 ]; then
     echo
     echo "RESULT: FAIL"
     exit 1

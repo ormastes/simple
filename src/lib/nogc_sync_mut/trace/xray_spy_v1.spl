@@ -25,12 +25,13 @@
 # (quiescent mode, as XrayLlvmAdapterV1); no lock. The hot path stays the
 # lockless channel CAS of observer_native_channel_v1.
 use std.common.trace.observer_contract_v1.*
-use std.common.trace.observer_event_codec_v1.{trace_event_decode_v1}
+use std.common.trace.observer_event_codec_v1.{trace_event_decode_v1, trace_event_decode_words_v1}
 use std.common.trace.observer_profile_v1.{TraceProfileV1, trace_profile_fold_v1}
-use std.nogc_sync_mut.ptr.raw.{rt_alloc, rt_ptr_read_u8}
+use std.nogc_sync_mut.ptr.raw.{rt_alloc, rt_ptr_read_i64}
 use std.nogc_sync_mut.trace.observer_native_channel_v1.*
 use std.nogc_sync_mut.trace.xray_llvm_adapter_v1.*
 use std.nogc_sync_mut.trace.xray_win_flag_leaf_v1.{XrayWinFlagLeafV1, xray_win_site_name_v1, xray_win_calibrate_tick_hz_v1}
+use std.nogc_sync_mut.trace.xray_darwin_flag_leaf_v1.{XrayDarwinLibHandleV1, XrayDarwinHostPortV1, XrayDarwinDynlibPortV1, XrayDarwinFlagLeafV1}
 
 pub trait XrayEdgeSourceV1:
     # Move backend-buffered edges into the published channel; count moved.
@@ -40,6 +41,10 @@ pub trait XrayEdgeSourceV1:
     # Ticks per second of drained ts before conversion; 0 = already ns.
     fn tick_hz() -> i64
 
+fn _xray_site_name_from_list_v1(names: [text], id: i64) -> text:
+    if id < 1 or id > names.len(): return ""
+    names[id - 1]
+
 pub class XrayLinuxEdgeSourceV1:
     names: [text]
 
@@ -47,21 +52,67 @@ impl XrayEdgeSourceV1 for XrayLinuxEdgeSourceV1:
     me drain() -> i64:
         0
     fn site_name(id: i64) -> text:
-        if id < 1 or id > self.names.len(): return ""
-        self.names[id - 1]
+        _xray_site_name_from_list_v1(self.names, id)
     fn tick_hz() -> i64:
         0
 
 pub class XrayWinEdgeSourceV1:
     leaf: XrayWinFlagLeafV1
+    site_cache: Dict<i64, text> = {}
 
 impl XrayEdgeSourceV1 for XrayWinEdgeSourceV1:
     me drain() -> i64:
         self.leaf.drain()
     fn site_name(id: i64) -> text:
-        xray_win_site_name_v1(self.leaf.port, id) ?? ""
+        unsafe:
+            if self.site_cache == nil:
+                self.site_cache = {}
+        val cached = self.site_cache.get(id)
+        match cached:
+            case Some(name): return name
+            case None: ()
+        val resolved = xray_win_site_name_v1(self.leaf.port, id) ?? ""
+        self.site_cache[id] = resolved
+        resolved
     fn tick_hz() -> i64:
         self.leaf.tick_hz
+
+pub class XrayDarwinEdgeSourceV1:
+    names: [text]
+
+impl XrayEdgeSourceV1 for XrayDarwinEdgeSourceV1:
+    me drain() -> i64:
+        0
+    fn site_name(id: i64) -> text:
+        _xray_site_name_from_list_v1(self.names, id)
+    fn tick_hz() -> i64:
+        0
+
+pub class XrayDarwinFlagEdgeSourceV1:
+    leaf: XrayDarwinFlagLeafV1
+
+# @allow(primitive_api) implements XrayEdgeSourceV1 over Darwin Mach-O flag-guard slots
+impl XrayEdgeSourceV1 for XrayDarwinFlagEdgeSourceV1:
+    # @allow(primitive_api) Darwin handler writes the resident channel directly; drain is a no-op
+    me drain() -> i64:
+        0
+    # @allow(primitive_api) 1-based function id -> symbol name
+    fn site_name(id: i64) -> text:
+        self.leaf.function_name(id)
+    # @allow(primitive_api) Darwin handler stamps cntvct_el0 / rdtsc directly
+    fn tick_hz() -> i64:
+        0
+
+pub class XrayBsdEdgeSourceV1:
+    names: [text]
+
+impl XrayEdgeSourceV1 for XrayBsdEdgeSourceV1:
+    me drain() -> i64:
+        0
+    fn site_name(id: i64) -> text:
+        _xray_site_name_from_list_v1(self.names, id)
+    fn tick_hz() -> i64:
+        0
 
 # The shared wrapper. leaf and edges of one backend share the same instance.
 pub class XrayBackendV1:
@@ -75,7 +126,22 @@ impl XrayBackendV1:
     static fn windows(leaf: XrayWinFlagLeafV1) -> XrayBackendV1:
         # Calibrate rdtsc once (10 ms) so drained ring ts arrive in ns.
         leaf.set_tick_hz(xray_win_calibrate_tick_hz_v1(10000000))
-        XrayBackendV1(leaf: leaf, edges: XrayWinEdgeSourceV1(leaf: leaf))
+        XrayBackendV1(leaf: leaf, edges: XrayWinEdgeSourceV1(leaf: leaf, site_cache: {}))
+
+    static fn darwin(leaf: XrayLlvmLeafV1, names: [text]) -> XrayBackendV1:
+        XrayBackendV1(leaf: leaf, edges: XrayDarwinEdgeSourceV1(names: names))
+
+    static fn darwin_flag(leaf: XrayDarwinFlagLeafV1) -> XrayBackendV1:
+        XrayBackendV1(leaf: leaf, edges: XrayDarwinFlagEdgeSourceV1(leaf: leaf))
+
+    static fn darwin_host() -> XrayBackendV1:
+        XrayBackendV1.darwin_flag(XrayDarwinFlagLeafV1.bind(XrayDarwinHostPortV1()))
+
+    static fn darwin_dynlib(handle: XrayDarwinLibHandleV1) -> XrayBackendV1:
+        XrayBackendV1.darwin_flag(XrayDarwinFlagLeafV1.bind(XrayDarwinDynlibPortV1.bind(handle)))
+
+    static fn bsd(leaf: XrayLlvmLeafV1, names: [text]) -> XrayBackendV1:
+        XrayBackendV1(leaf: leaf, edges: XrayBsdEdgeSourceV1(names: names))
 
 pub class XraySpyV1:
     backend: XrayBackendV1
@@ -89,6 +155,8 @@ pub class XraySpyV1:
     poll_raw: i64
     session: TraceSessionV1
     events: [TraceEventV1]
+    context_last_seq: Dict<i64, u64> = {}
+    _stored_loss: u64 = 0u64
 
 fn _xray_align8_v1(raw: i64) -> i64:
     raw + ((8 - (raw % 8)) % 8)
@@ -110,7 +178,8 @@ impl XraySpyV1:
         XraySpyV1(backend: backend,
             adapter: XrayLlvmAdapterV1.create_for_backend(module_instance, backend.leaf.sled_kind()),
             capacity: capacity, arena_raw: 0, arena: 0, poll_raw: rt_alloc(96 + 8),
-            session: TraceSessionV1(slot: 0, incarnation: 0u64, generation: 0u64), events: [])
+            session: TraceSessionV1(slot: 0, incarnation: 0u64, generation: 0u64), events: [],
+            context_last_seq: {}, _stored_loss: 0u64)
 
     # prepare -> (re)initialize the channel for this generation -> start.
     # Events reset. Allocation happens before prepare, so an allocation
@@ -131,6 +200,8 @@ impl XraySpyV1:
         self.session = self.adapter.start(self.backend.leaf, prepared, arena)?
         self.arena = arena
         self.events = []
+        self.context_last_seq = {}
+        self._stored_loss = 0u64
         Ok(self.session)
 
     # Drain the backend, then poll + decode every channel record. Count added.
@@ -141,12 +212,31 @@ impl XraySpyV1:
         var n = 0
         unsafe(capabilities: [ffi]):
             while trace_native_channel_poll_into_v1(self.arena, output, 96) == TRACE_NATIVE_CHANNEL_OK_V1:
-                var bytes: [u8] = []
-                for offset in 0..96:
-                    bytes.push((rt_ptr_read_u8(output, offset) & 255) as u8)
-                match trace_event_decode_v1(bytes):
+                val w0 = rt_ptr_read_i64(output, 0) as u64
+                val w1 = rt_ptr_read_i64(output, 8) as u64
+                val w2 = rt_ptr_read_i64(output, 16) as u64
+                val w3 = rt_ptr_read_i64(output, 24) as u64
+                val w4 = rt_ptr_read_i64(output, 32) as u64
+                val w5 = rt_ptr_read_i64(output, 40) as u64
+                val w6 = rt_ptr_read_i64(output, 48) as u64
+                val w7 = rt_ptr_read_i64(output, 56) as u64
+                val w8 = rt_ptr_read_i64(output, 64) as u64
+                val w9 = rt_ptr_read_i64(output, 72) as u64
+                val w10 = rt_ptr_read_i64(output, 80) as u64
+                val w11 = rt_ptr_read_i64(output, 88) as u64
+                match trace_event_decode_words_v1(w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11):
                     case Ok(event):
                         self.events.push(event)
+                        val ckey = event.context_id as i64
+                        val prev = self.context_last_seq.get(ckey)
+                        match prev:
+                            case Some(p):
+                                if event.sequence > p:
+                                    self.context_last_seq[ckey] = event.sequence
+                            case None:
+                                self.context_last_seq[ckey] = event.sequence
+                        if event.kind == TraceEventKindV1.Loss:
+                            self._stored_loss = self._stored_loss + event.payload0
                         n = n + 1
                     case Err(_): ()
         n
@@ -157,30 +247,29 @@ impl XraySpyV1:
     # sequence must be strictly increasing, both within the batch and after
     # every event of that context already stored. Count added.
     me ingest(events: [TraceEventV1]) -> Result<i64, TraceFailureV1>:
-        var contexts: [u64] = []
-        var last: [u64] = []
-        for event in self.events:
-            var found = false
-            for index in 0..contexts.len():
-                if contexts[index] == event.context_id:
-                    if event.sequence > last[index]: last[index] = event.sequence
-                    found = true
-            if not found:
-                contexts.push(event.context_id)
-                last.push(event.sequence)
+        var batch_last: Dict<i64, u64> = {}
+        var batch_loss: u64 = 0u64
         for event in events:
             if not _xray_ingest_shape_ok_v1(event): return Err(TraceFailureV1.InvalidArgument)
-            var found = false
-            for index in 0..contexts.len():
-                if contexts[index] == event.context_id:
-                    if event.sequence <= last[index]: return Err(TraceFailureV1.InvalidArgument)
-                    last[index] = event.sequence
-                    found = true
-            if not found:
-                contexts.push(event.context_id)
-                last.push(event.sequence)
+            val ckey = event.context_id as i64
+            val b_prev = batch_last.get(ckey)
+            match b_prev:
+                case Some(p):
+                    if event.sequence <= p: return Err(TraceFailureV1.InvalidArgument)
+                case None:
+                    val s_prev = self.context_last_seq.get(ckey)
+                    match s_prev:
+                        case Some(sp):
+                            if event.sequence <= sp: return Err(TraceFailureV1.InvalidArgument)
+                        case None: ()
+            batch_last[ckey] = event.sequence
+            if event.kind == TraceEventKindV1.Loss:
+                batch_loss = batch_loss + event.payload0
         for event in events:
             self.events.push(event)
+        for ckey in batch_last.keys():
+            self.context_last_seq[ckey] = batch_last[ckey]
+        self._stored_loss = self._stored_loss + batch_loss
         Ok(events.len())
 
     # Lost events of this generation: the Loss control events in the store
@@ -189,9 +278,7 @@ impl XraySpyV1:
     # trace_native_channel_loss_inexact_v1.
     # @allow(primitive_api)  # a lost-event count, same unit as trace_native_channel_lost_v1
     fn lost() -> u64:
-        var n: u64 = 0
-        for event in self.events:
-            if event.kind == TraceEventKindV1.Loss: n = n + event.payload0
+        var n: u64 = self._stored_loss
         if self.arena != 0:
             val channel = unsafe(capabilities: [ffi]): trace_native_channel_lost_v1(self.arena)
             n = n + channel
@@ -205,10 +292,23 @@ impl XraySpyV1:
     # Spy: one "enter|exit <name>" line per drained edge.
     fn log_lines() -> [text]:
         var out: [text] = []
+        var name_cache: Dict<i64, text> = {}
         for event in self.events:
-            val name = self.backend.edges.site_name(event.function_id as i64)
-            if event.kind == TraceEventKindV1.Entry: out.push("enter {name}")
-            elif event.kind == TraceEventKindV1.Exit or event.kind == TraceEventKindV1.TailExit:
+            if event.kind != TraceEventKindV1.Entry and event.kind != TraceEventKindV1.Exit and
+                    event.kind != TraceEventKindV1.TailExit:
+                continue
+            val fid = event.function_id as i64
+            var name = ""
+            val cached = name_cache.get(fid)
+            match cached:
+                case Some(c):
+                    name = c
+                case None:
+                    name = self.backend.edges.site_name(fid)
+                    name_cache[fid] = name
+            if event.kind == TraceEventKindV1.Entry:
+                out.push("enter {name}")
+            else:
                 out.push("exit {name}")
         out
 
@@ -216,4 +316,4 @@ impl XraySpyV1:
     fn profile() -> TraceProfileV1:
         trace_profile_fold_v1(self.events)
 
-export XrayEdgeSourceV1, XrayLinuxEdgeSourceV1, XrayWinEdgeSourceV1, XrayBackendV1, XraySpyV1
+export XrayEdgeSourceV1, XrayLinuxEdgeSourceV1, XrayWinEdgeSourceV1, XrayDarwinEdgeSourceV1, XrayDarwinFlagEdgeSourceV1, XrayBsdEdgeSourceV1, XrayBackendV1, XraySpyV1

@@ -4,9 +4,8 @@
 use compiler.core.ast.{decl_get, decl_get_field_types, decl_get_param_muts, decl_get_is_async, expr_get, stmts_contain_yield}
 use compiler.core.ast_expr.{EXPR_CALL, EXPR_FIELD_ACCESS, EXPR_IDENT, EXPR_LAMBDA, EXPR_METHOD_CALL, expr_owner_int}
 use compiler.core.ast_expr.{EXPR_SPREAD, expr_get_arg_names, expr_get_left, expr_get_tag}
-use compiler.core.interpreter.eval.{eval_block, eval_current_decl_id, eval_defer_depth}
-use compiler.core.interpreter.eval.{eval_expr, eval_had_error, eval_implicit_new_stack}
-use compiler.core.interpreter.eval.{eval_return_value, eval_returning, eval_run_scope_defers, eval_set_error, eval_yield_stack}
+use compiler.core.interpreter.eval_state.{eval_current_decl_id, eval_defer_depth, eval_had_error, eval_implicit_new_stack, eval_return_value, eval_returning, eval_yield_stack}
+use compiler.core.interpreter.eval.{eval_block, eval_expr, eval_run_scope_defers, eval_set_error}
 use compiler.core.interpreter.eval.{eval_caller_file, type_check_value, val_is_boxed_enum}
 use compiler.core.interpreter.eval_builtins.{eval_builtin_call}
 use compiler.core.interpreter.eval_units.{eval_unit_method, val_is_unit}
@@ -243,7 +242,7 @@ pub fn eval_call(eid: i64) -> i64:
         return eval_function_call(fn_decl, arg_eids, arg_names)
 
     eval_set_error("value is not callable")
-    -1
+    return -1
 
 fn eval_host_gpu_lane_call(name: text, arg_eids: [i64]) -> i64:
     # Core CPU interpretation evaluates lane bodies deterministically on the
@@ -851,7 +850,7 @@ pub fn eval_method_call(eid: i64) -> i64:
                 return eval_function_call(fn_decl, arg_eids, expr_get_arg_names(eid))
 
     eval_set_error("no method '" + method_name + "' on " + val_kind_name(kind))
-    -1
+    return -1
 
 fn eval_method_with_args(decl_id: i64, arg_values: [i64], arg_eids: [i64], arg_names: [text]) -> i64:
     eval_method_with_cow_args(decl_id, arg_values, arg_eids, arg_names, [], [])
@@ -1093,7 +1092,7 @@ fn eval_option_result_method(receiver: i64, method_name: text, arg_eids: [i64]) 
         return eval_expr(arg_eids[0])
 
     eval_set_error("no method '" + method_name + "' on Option/Result")
-    -1
+    return -1
 
 # ===== Array Methods =====
 
@@ -1316,7 +1315,7 @@ fn eval_array_read_method(read_receiver: i64, method_name: text, arg_eids: [i64]
         return val_make_array(enum_result)
 
     eval_set_error("no method '" + method_name + "' on array")
-    -1
+    return -1
 
 # ===== Int Methods =====
 
@@ -1333,6 +1332,72 @@ fn eval_int_method(receiver: i64, method_name: text, arg_eids: [i64]) -> i64:
         return val_make_text(char_from_code_inline(n))
 
     eval_set_error("no method '" + method_name + "' on int")
-    -1
+    return -1
+
+# ===== Accessor Forwarding (get_/is_/set_) =====
+
+fn _struct_accessor_owner_type(base_val: i64) -> text:
+    if base_val < 0 or val_is_struct(base_val) == false or val_is_boxed_enum(base_val):
+        return ""
+    val stype = val_get_struct_name(base_val)
+    if stype == "" or stype == "__dict":
+        return ""
+    stype
+
+fn _find_struct_accessor_decl(base_val: i64, method_name: text, expected_params: i64) -> i64:
+    val stype = _struct_accessor_owner_type(base_val)
+    if stype == "":
+        return -1
+    val decl_id = struct_member_decl(val_get_struct_decl(base_val), stype, method_name)
+    if decl_id < 0:
+        return -1
+    val d_node = decl_get(decl_id)
+    if d_node.param_names.len() != expected_params:
+        return -1
+    decl_id
+
+fn eval_forward_struct_field_read(base_val: i64, field_name: text) -> i64:
+    if field_name == "" or field_name.starts_with("_"):
+        return -2
+    var decl_id = _find_struct_accessor_decl(base_val, "get_" + field_name, 1)
+    if decl_id < 0:
+        decl_id = _find_struct_accessor_decl(base_val, "is_" + field_name, 1)
+    if decl_id < 0:
+        decl_id = _find_struct_accessor_decl(base_val, field_name, 1)
+    if decl_id < 0:
+        return -2
+    val mutable_recv = decl_get_is_async(decl_id) == 2
+    val recv = if mutable_recv: base_val else: val_copy_if_value_struct(base_val)
+    eval_method_with_cow_args(decl_id, [recv], [], [], [], [])
+
+fn eval_forward_struct_field_read_at_place(base_place: InterpreterValuePlace, base_val: i64, field_name: text) -> i64:
+    if field_name == "" or field_name.starts_with("_"):
+        return -2
+    var decl_id = _find_struct_accessor_decl(base_val, "get_" + field_name, 1)
+    if decl_id < 0:
+        decl_id = _find_struct_accessor_decl(base_val, "is_" + field_name, 1)
+    if decl_id < 0:
+        decl_id = _find_struct_accessor_decl(base_val, field_name, 1)
+    if decl_id < 0:
+        return -2
+    val mutable_recv = decl_get_is_async(decl_id) == 2
+    val recv = if mutable_recv: base_val else: val_copy_if_value_struct(base_val)
+    eval_method_with_cow_args(decl_id, [recv], [], [], [], [base_place])
+
+fn eval_forward_struct_field_write(base_place: InterpreterValuePlace, base_val: i64, field_name: text, store_val: i64) -> i64:
+    if field_name == "" or field_name.starts_with("_"):
+        return -2
+    val decl_id = _find_struct_accessor_decl(base_val, "set_" + field_name, 2)
+    if decl_id < 0:
+        return -2
+    val mutable_recv = decl_get_is_async(decl_id) == 2
+    val recv = if mutable_recv: base_val else: val_copy_if_value_struct(base_val)
+    val arg = val_copy_for_parameter(store_val)
+    val _res = eval_method_with_cow_args(decl_id, [recv, arg], [], [], [], [base_place])
+    if eval_had_error:
+        return -1
+    store_val
+
+export eval_forward_struct_field_read, eval_forward_struct_field_read_at_place, eval_forward_struct_field_write
 
 # ===== Text Methods =====

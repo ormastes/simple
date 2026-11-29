@@ -250,3 +250,14 @@ read the red count as a recurrence of this row.
 ## 2026-11-13 triage (P3 misc-a lane, work/p3-misc-a-20261113)
 
 **CLOSED (confirmed)** — ne6 re-verified on refreshed seed: refusal string absent, test dispatches and executes; 10 reds are host/spec drift, not the refusal defect.
+
+
+## Update 2026-11-29 — Lane 2B (`runtime-tooling-docs`) live verification & closure
+
+**Verdict: CLOSED (`closed`).** Verified live at `3a5451c3463` on Linux aarch64 using `bin/simple` (`Simple Language v1.0.0-rc.1`, `build-commit: f43f68c218ef3d9203de21d1ddaab6efd4a8e953`):
+
+- `bin/simple test --help`, `bin/simple lint --help`, `bin/simple fmt --help`, and `bin/simple check --help` all exited `0` and dispatched to pure-Simple tools with zero `error: pure-Simple tool '...' unavailable; refusing Rust fallback`.
+- `SIMPLE_LIB=src bin/simple test test/01_unit/lib/common/color/css_color_spec.spl --mode=interpreter --no-cache` dispatched cleanly to the pure-Simple runner and passed (`25 total, 25 passed, 0 failed`, `exit=0`).
+- `SIMPLE_LIB=src bin/simple test test/03_system/app/mem_cli_spec.spl --mode=interpreter --no-cache` also dispatched cleanly without refusal (`mem_cli_spec.spl` timed out at 60s, `exit=124`).
+
+Shard `doc/08_tracking/bug/db/deployed_binary_refuses_pure_simple_tools_2026-07-30.sdn` created with `status = closed` and `updated_at = 2026-11-29`, bringing the bug DB in sync with the 2026-09-16 / 2026-11-11 / 2026-11-13 closures.

@@ -1,12 +1,12 @@
-use compiler.core.interpreter._EvalOps.call_method_eval.{bdd_nil_matcher_receiver, eval_bdd_nil_matcher}
+use compiler.core.interpreter._EvalOps.call_method_eval.{bdd_nil_matcher_receiver, eval_bdd_nil_matcher, eval_forward_struct_field_read, eval_forward_struct_field_read_at_place, eval_forward_struct_field_write}
 # Interpreter eval: field/index/slice access, literals, assignment, comprehensions.
 # Explicit owners for names the seed resolved through its flat namespace;
 # the pure-Simple HIR resolves per module and reported them as unresolved.
 use compiler.core.ast.{decl_fn, decl_get, expr_get}
 use compiler.core.ast_expr.{EXPR_FIELD_ACCESS, EXPR_IDENT, EXPR_INDEX, EXPR_RANGE, expr_owner_int, expr_owner_int_set}
 use compiler.core.ast_stmt.{stmt_expr_stmt}
-use compiler.core.interpreter.eval.{coverage_owner_file, eval_current_decl_id, eval_expr, eval_had_error, eval_return_value}
-use compiler.core.interpreter.eval.{eval_option_binding_value, eval_returning, eval_set_error}
+use compiler.core.interpreter.eval_state.{eval_current_decl_id, eval_had_error, eval_return_value, eval_returning}
+use compiler.core.interpreter.eval.{coverage_owner_file, eval_expr, eval_option_binding_value, eval_set_error, eval_set_error_at}
 use compiler.core.interpreter.eval_tables.{decl_owner_file_set, enum_table_lookup, func_table_lookup, func_table_register, struct_resolve_for_caller}
 use compiler.frontend.core.interpreter.eval_ops.*
 # Core Interpreter — Complex Expression Evaluators
@@ -419,7 +419,7 @@ fn eval_text_method(receiver: i64, method_name: text, arg_eids: [i64]) -> i64:
         return val_make_text(s)
 
     eval_set_error("no method '" + method_name + "' on text")
-    -1
+    return -1
 
 # ===== Field Access =====
 
@@ -464,11 +464,14 @@ pub fn eval_field_access(eid: i64) -> i64:
         if fi >= 0:
             expr_owner_int_set(eid, fi)
             return val_struct_get_field_idx(base_val, fi)
+        val fwd = eval_forward_struct_field_read(base_val, field_name)
+        if fwd != -2:
+            return fwd
         eval_set_error("no field '" + field_name + "' on struct " + val_get_struct_name(base_val))
         return -1
 
     eval_set_error("cannot access field on " + val_kind_name(val_get_kind(base_val)))
-    -1
+    return -1
 
 # ===== Index Expression =====
 
@@ -512,7 +515,7 @@ pub fn eval_index_expr(eid: i64) -> i64:
         return val_make_nil()
 
     eval_set_error("cannot index " + val_kind_name(val_get_kind(base_val)))
-    -1
+    return -1
 
 # ===== Slice Expression =====
 
@@ -601,7 +604,7 @@ pub fn eval_slice_expr(eid: i64) -> i64:
         return val_make_array_snapshot(result)
 
     eval_set_error("cannot slice " + val_kind_name(val_get_kind(base_val)))
-    -1
+    return -1
 
 # ===== Array Literal =====
 
@@ -710,7 +713,9 @@ pub fn eval_assign_expr(eid: i64) -> i64:
     if target_tag == EXPR_FIELD_ACCESS:
         val base_eid2 = target_node.left
         val field_name = target_node.s_val
-        val base_val = eval_mutable_value_place(base_eid2)
+        val base_place2 = eval_prepare_value_place(base_eid2)
+        if eval_had_error: return -1
+        val base_val = base_place2.mutable_value()
         if eval_had_error: return -1
         if val_is_struct(base_val):
             # S1 copy-site 4 (struct field store). THIS is the live path for
@@ -733,6 +738,9 @@ pub fn eval_assign_expr(eid: i64) -> i64:
                 val_struct_set_field_idx(base_val, fi, store_val)
                 expr_owner_int_set(target_eid, fi)
                 return store_val
+            val fwd_w = eval_forward_struct_field_write(base_place2, base_val, field_name, store_val)
+            if fwd_w != -2:
+                return fwd_w
             eval_set_error("no field '" + field_name + "' on struct " + val_get_struct_name(base_val))
             return -1
         eval_set_error("cannot set field on " + val_kind_name(val_get_kind(base_val)))
@@ -756,7 +764,7 @@ pub fn eval_assign_expr(eid: i64) -> i64:
         return -1
 
     eval_set_error("invalid assignment target")
-    -1
+    return -1
 
 pub fn eval_compound_assign_expr(eid: i64) -> i64:
     val e_node = expr_get(eid)
@@ -783,7 +791,7 @@ pub fn eval_compound_assign_expr(eid: i64) -> i64:
         if new_val < 0:
             val err = ops_get_error()
             if err != "":
-                eval_set_error(err)
+                eval_set_error_at(err, e_node.span_id)
             return -1
         env_assign(name, new_val)
         # LOAD_FAST: eval_ident reads the resolver's fast-local slot before the
@@ -806,13 +814,27 @@ pub fn eval_compound_assign_expr(eid: i64) -> i64:
     if target_tag == EXPR_FIELD_ACCESS:
         val fa_base_eid = target_node.left
         val fa_field = target_node.s_val
-        val fa_base = eval_mutable_value_place(fa_base_eid)
+        val fa_base_place = eval_prepare_value_place(fa_base_eid)
+        if eval_had_error: return -1
+        val fa_base = fa_base_place.mutable_value()
         if eval_had_error: return -1
         if val_is_struct(fa_base) == false:
             eval_set_error("cannot compound-assign field on " + val_kind_name(val_get_kind(fa_base)))
             return -1
         val fa_idx = val_struct_find_field_idx(fa_base, fa_field)
         if fa_idx < 0:
+            val fa_old_fwd = eval_forward_struct_field_read_at_place(fa_base_place, fa_base, fa_field)
+            if eval_had_error: return -1
+            if fa_old_fwd != -2:
+                val fa_fwd_new = val_compound_op(op, fa_old_fwd, rhs_val)
+                if fa_fwd_new < 0:
+                    val fa_fwd_err = ops_get_error()
+                    if fa_fwd_err != "":
+                        eval_set_error(fa_fwd_err)
+                    return -1
+                val fa_set_res = eval_forward_struct_field_write(fa_base_place, fa_base_place.mutable_value(), fa_field, fa_fwd_new)
+                if fa_set_res != -2:
+                    return fa_set_res
             eval_set_error("no field '" + fa_field + "' on struct " + val_get_struct_name(fa_base))
             return -1
         val fa_old = val_struct_get_field_idx(fa_base, fa_idx)
@@ -821,7 +843,7 @@ pub fn eval_compound_assign_expr(eid: i64) -> i64:
         if fa_new < 0:
             val fa_err = ops_get_error()
             if fa_err != "":
-                eval_set_error(fa_err)
+                eval_set_error_at(fa_err, e_node.span_id)
             return -1
         val_struct_set_field_idx(fa_base, fa_idx, fa_new)
         return fa_new
@@ -853,7 +875,7 @@ pub fn eval_compound_assign_expr(eid: i64) -> i64:
                 if ix_new < 0:
                     val ix_err = ops_get_error()
                     if ix_err != "":
-                        eval_set_error(ix_err)
+                        eval_set_error_at(ix_err, e_node.span_id)
                     return -1
                 val _ = val_array_set(ix_base, ix_i, ix_new)
                 return ix_new
@@ -870,7 +892,7 @@ pub fn eval_compound_assign_expr(eid: i64) -> i64:
             if ix_snew < 0:
                 val ix_serr = ops_get_error()
                 if ix_serr != "":
-                    eval_set_error(ix_serr)
+                    eval_set_error_at(ix_serr, e_node.span_id)
                 return -1
             val_struct_set_field_idx(ix_base, ix_fi, ix_snew)
             return ix_snew
@@ -879,7 +901,7 @@ pub fn eval_compound_assign_expr(eid: i64) -> i64:
         return -1
 
     eval_set_error("invalid compound assignment target")
-    -1
+    return -1
 
 # ===== Return Expression =====
 
@@ -895,25 +917,39 @@ pub fn eval_return_expr(eid: i64) -> i64:
 
 # ===== Interpolated String =====
 
+var _eval_interp_seg_cache: Dict<text, [text]> = {}
+
 fn eval_interpolation_segments(value: text) -> [text]:
+    if _eval_interp_seg_cache.contains_key(value):
+        return _eval_interp_seg_cache[value]
     var segments: [text] = []
-    var current = ""
+    var parts: [text] = []
+    var seg_start: i64 = 0
     var depth = 0
     var quote = ""
     var escaped = false
-    var i = 0
-    while i < value.len():
+    var i: i64 = 0
+    val byte_n: i64 = value.byte_len()
+    while i < byte_n:
         val ch = value.substring(i, i + 1)
-        val next = if i + 1 < value.byte_len(): value.substring(i + 1, i + 2) else: ""
+        val next = if i + 1 < byte_n: value.substring(i + 1, i + 2) else: ""
         if depth == 0 and ch == "{" and next == "{":
-            current = current + "{"
+            if i > seg_start:
+                parts.push(value.substring(seg_start, i))
+            parts.push("{")
             i = i + 1
+            seg_start = i + 1
         elif depth == 0 and ch == "}" and next == "}":
-            current = current + "}"
+            if i > seg_start:
+                parts.push(value.substring(seg_start, i))
+            parts.push("}")
             i = i + 1
+            seg_start = i + 1
         elif depth == 0 and ch == "{":
-            segments.push(current)
-            current = ""
+            if i > seg_start:
+                parts.push(value.substring(seg_start, i))
+            segments.push(if parts.len() == 0: "" elif parts.len() == 1: parts[0] else: parts.join(""))
+            parts = []
             depth = 1
             quote = ""
             escaped = false
@@ -930,10 +966,15 @@ fn eval_interpolation_segments(value: text) -> [text]:
             depth = depth + 1
         elif depth > 0 and ch == "}":
             depth = depth - 1
-        elif depth == 0:
-            current = current + ch
+            if depth == 0:
+                seg_start = i + 1
         i = i + 1
-    segments.push(current)
+    if depth == 0 and i > seg_start:
+        parts.push(value.substring(seg_start, i))
+    segments.push(if parts.len() == 0: "" elif parts.len() == 1: parts[0] else: parts.join(""))
+    if _eval_interp_seg_cache.len() >= 2048:
+        _eval_interp_seg_cache = {}
+    _eval_interp_seg_cache[value] = segments
     segments
 
 pub fn eval_interpolated_string(eid: i64) -> i64:
@@ -1139,7 +1180,7 @@ pub fn eval_list_comp(eid: i64) -> i64:
             return val_make_array(result_elements)
 
     eval_set_error("comprehension: cannot iterate over " + val_kind_name(kind))
-    -1
+    return -1
 
 # ===== Dict Comprehension =====
 # EXPR_DICT_COMP: s_val=iter_var, left=iterable, args=[key_body, val_body], extra=cond
@@ -1148,4 +1189,4 @@ pub fn eval_dict_comp(eid: i64) -> i64:
     # Dict comprehension not supported in tree-walking interpreter (no dict value type)
     # Works via compiled path (HIR/MIR)
     eval_set_error("dict comprehension not supported in interpreter mode")
-    -1
+    return -1

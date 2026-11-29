@@ -1,330 +1,364 @@
-name: T32 Tools Build (Linux + MinGW)
+name: Phase 4 Tools (Linux + MinGW + MSVC)
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/**']
     paths:
       - 'examples/10_tooling/trace32_tools/**'
+      - 'src/app/mcp/**'
+      - 'src/app/simple_lsp_mcp/**'
+      - 'scripts/check/phase4-tool-binary-acceptance.py'
+      - 'scripts/setup/windows-msvc-to-mingw-target-env.shs'
+      - 'scripts/setup/tests/windows-msvc-to-mingw-target-env-test.shs'
+      - 'tools/claude-plugin/package_release_plugins.shs'
+      - 'tools/claude-plugin/marketplace/plugins/cmm-lsp/**'
       - '.github/workflows/t32-tools-build.yml'
   pull_request:
-    types: [labeled]  # PR runs only when the ci:full label is added (2026-09-27)
+    types: [labeled]
     paths:
       - 'examples/10_tooling/trace32_tools/**'
+      - 'src/app/mcp/**'
+      - 'src/app/simple_lsp_mcp/**'
+      - 'scripts/check/phase4-tool-binary-acceptance.py'
+      - 'scripts/setup/windows-msvc-to-mingw-target-env.shs'
+      - 'scripts/setup/tests/windows-msvc-to-mingw-target-env-test.shs'
+      - 'tools/claude-plugin/package_release_plugins.shs'
+      - 'tools/claude-plugin/marketplace/plugins/cmm-lsp/**'
       - '.github/workflows/t32-tools-build.yml'
   workflow_dispatch:
+    inputs:
+      producer_ref:
+        description: Branch whose compatible Phase Ladder handoffs may be reused
+        default: release/1.0.0
+        type: string
+      cross_only:
+        description: Build only MinGW tools with the qualified MSVC-hosted producer
+        default: false
+        type: boolean
+      codec_probe_only:
+        description: Run only the native observer-data link regression after both Hello gates
+        default: false
+        type: boolean
+      tool:
+        description: Select one tool for a focused repair attempt, or the full inventory
+        default: all
+        type: choice
+        options: [all, cmm_lsp, t32_mcp, t32_lsp_mcp, t32_cli, simple_mcp_server, simple_lsp_mcp_server]
+
+permissions:
+  contents: read
+  actions: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.tool || 'all' }}-${{ inputs.cross_only || false }}-${{ inputs.codec_probe_only || false }}
   cancel-in-progress: true
 
-env:
-  CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
-
 jobs:
-  # ── Job 1: Build Rust bootstrap seed (Linux) ───────────────────────────
-  build-seed:
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
+  plugin-bundle:
+    if: (!inputs.cross_only) && (!inputs.codec_probe_only) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
+    name: CMM LSP plugin bundle
     runs-on: ubuntu-latest
-    name: Build Seed
-
     steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - uses: dtolnay/rust-toolchain@nightly
-        with:
-          targets: x86_64-unknown-linux-gnu
-
-      - name: Cache Cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            src/compiler_rust/target
-          key: t32-seed-linux-${{ hashFiles('src/compiler_rust/Cargo.lock') }}
-          restore-keys: |
-            t32-seed-linux-
-
-      - name: Install LLVM 18 development libraries
+      - uses: actions/checkout@v5
+      - name: Validate CMM LSP plugin bundle
+        shell: bash
         run: |
-          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc
-          echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" | sudo tee /etc/apt/sources.list.d/llvm-18.list
-          sudo apt-get update
-          sudo apt-get install -y llvm-18-dev libpolly-18-dev
-
-      - name: Build seed
-        working-directory: src/compiler_rust
-        env:
-          LLVM_SYS_180_PREFIX: /usr/lib/llvm-18
-        run: cargo build --profile bootstrap -p simple-driver
-
-      - name: Build native_all library
-        working-directory: src/compiler_rust
-        env:
-          LLVM_SYS_180_PREFIX: /usr/lib/llvm-18
-        run: cargo build --profile bootstrap -p simple-native-all --features driver-compat
-
-      - name: Verify seed
-        run: |
-          SEED="src/compiler_rust/target/bootstrap/simple"
-          chmod +x "$SEED"
-          "$SEED" --version
-          echo "Seed size: $(wc -c < "$SEED") bytes"
-
-      - name: Upload seed
-        uses: actions/upload-artifact@v4
-        with:
-          name: t32-seed-linux-${{ github.sha }}
-          path: src/compiler_rust/target/bootstrap/simple
-          retention-days: 3
-
-  # ── Job 2: Build each T32 tool (Linux + MinGW) ─────────────────────────
-  build-tools:
-    needs: build-seed
+          test -f tools/claude-plugin/marketplace/plugins/cmm-lsp/.claude-plugin/plugin.json
+          test -f tools/claude-plugin/marketplace/plugins/cmm-lsp/.lsp.json
+          test -f tools/claude-plugin/marketplace/plugins/cmm-lsp/README.md
+          sh tools/claude-plugin/package_release_plugins.shs --plugin cmm-lsp --version 0.1.2 --output-dir build/release-plugins
+          tar -xOf build/release-plugins/cmm-lsp-claude-plugin-0.1.2.tar.gz cmm-lsp/.lsp.json > build/release-plugins/cmm-lsp.config.json
+          grep -Fq '"command": ["cmm-lsp", "--lsp"]' build/release-plugins/cmm-lsp.config.json
+          ! grep -q 'examples/' build/release-plugins/cmm-lsp.config.json
+          ! grep -q 'src/' build/release-plugins/cmm-lsp.config.json
+  tools:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
+    name: Phase 4 tools — ${{ matrix.platform }}
     strategy:
       fail-fast: false
       matrix:
-        tool:
-          - name: cmm_lsp
-            entry: examples/10_tooling/trace32_tools/cmm_lsp/mod.spl
-            extra_source: examples/10_tooling/trace32_tools/cmm_lsp
-            desc: CMM Language Server
-
-          - name: t32_mcp
-            entry: examples/10_tooling/trace32_tools/t32_mcp/main.spl
-            extra_source: examples/10_tooling/trace32_tools/t32_mcp
-            desc: T32 MCP Server
-
-          - name: t32_lsp_mcp
-            entry: examples/10_tooling/trace32_tools/t32_lsp_mcp/main.spl
-            extra_source: examples/10_tooling/trace32_tools
-            desc: T32 LSP MCP Server
-
-          - name: t32_cli
-            entry: examples/10_tooling/trace32_tools/t32_cli/mod.spl
-            extra_source: examples/10_tooling/trace32_tools/t32_cli
-            desc: T32 CLI Shell
-
-    runs-on: ubuntu-latest
-    name: Build — ${{ matrix.tool.desc }}
-
+        platform: ${{ fromJSON((inputs.cross_only || inputs.codec_probe_only) && '["windows-x86_64-msvc-to-mingw"]' || '["linux-x86_64","windows-x86_64","windows-x86_64-msvc","windows-x86_64-msvc-to-mingw"]') }}
+    runs-on: ${{ startsWith(matrix.platform, 'windows-') && 'windows-latest' || 'ubuntu-latest' }}
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PRODUCER_ABI: ${{ contains(matrix.platform, 'msvc') && 'msvc' || 'gnu' }}
+      SIMPLE_WINDOWS_ABI: ${{ contains(matrix.platform, 'msvc') && 'msvc' || 'gnu' }}
+      PRODUCER_PLATFORM: ${{ endsWith(matrix.platform, '-msvc-to-mingw') && 'windows-x86_64-msvc' || matrix.platform }}
+      BUILD_TARGET: ${{ matrix.platform == 'linux-x86_64' && 'x86_64-unknown-linux-gnu' || matrix.platform == 'windows-x86_64-msvc' && 'x86_64-pc-windows-msvc' || 'x86_64-pc-windows-gnu' }}
+      EXE_SUFFIX: ${{ startsWith(matrix.platform, 'windows-') && '.exe' || '' }}
+      SIMPLE_NO_STUB_FALLBACK: '1'
+      RUST_LOG: error
+      MSVC_LLVM_ROOT: ${{ github.workspace }}\.toolchains\clang+llvm-23.1.1-x86_64-pc-windows-msvc
+      MSVC_LLVM_SHA256: c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
+          # Resume ancestry is checked by GitHub's compare API; fetching every
+          # historical work branch adds no qualification evidence.
+          fetch-depth: 1
           submodules: recursive
-
-      - name: Download seed
-        uses: actions/download-artifact@v4
+      - uses: actions/setup-python@v5
         with:
-          name: t32-seed-linux-${{ github.sha }}
-          path: seed-download
-
-      - name: Restore native_all library
+          python-version: '3.12'
+      - name: Initialize retained build evidence
+        run: |
+          mkdir -p build/phase4-tools/{in,lane,evidence,artifacts}
+          printf 'schema: phase4-tool-attempt-v1\nsource_revision: %s\nplatform: %s\n' \
+            "$GITHUB_SHA" '${{ matrix.platform }}' > build/phase4-tools/evidence/attempt.sdn
+      - name: Verify binary acceptance harness
+        run: python -m unittest discover -s scripts/check -p test_phase4_tool_binary_acceptance.py
+      - name: Install native LLVM tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y clang lld llvm libunwind-dev
+      - name: Install canonical LLVM-MinGW UCRT (Windows)
+        if: runner.os == 'Windows' && env.PRODUCER_ABI == 'gnu'
+        run: sh scripts/setup/bootstrap-prereqs.shs install-llvm-mingw
+      - name: Set up MSVC SDK
+        if: env.PRODUCER_ABI == 'msvc'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Restore pinned MSVC LLVM
+        if: env.PRODUCER_ABI == 'msvc'
+        id: msvc-llvm-cache
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            src/compiler_rust/target
-          key: t32-seed-linux-${{ hashFiles('src/compiler_rust/Cargo.lock') }}
-          restore-keys: |
-            t32-seed-linux-
-
-      - name: Install build tools
-        run: sudo apt-get update && sudo apt-get install -y clang lld gcc-mingw-w64-x86-64 libunwind-dev
-
-      - name: Ensure symlinks exist
+          path: ${{ env.MSVC_LLVM_ROOT }}
+          key: phase4-llvm-msvc-23.1.1-${{ env.MSVC_LLVM_SHA256 }}
+      - name: Install pinned MSVC LLVM
+        if: env.PRODUCER_ABI == 'msvc' && steps.msvc-llvm-cache.outputs.cache-hit != 'true'
+        shell: pwsh
         run: |
-          # Symlinks for app.* import resolution
-          ln -sfn ../../examples/10_tooling/trace32_tools/t32_mcp src/app/mcp_t32
-          ln -sfn ../../examples/10_tooling/trace32_tools/t32_cli src/app/t32_cli
-          ln -sfn ../../examples/10_tooling/trace32_tools/t32_lsp_mcp src/app/t32_lsp_mcp
-          ls -la src/app/mcp_t32 src/app/t32_cli src/app/t32_lsp_mcp
-
-      - name: Build ${{ matrix.tool.name }} (Linux)
+          $ErrorActionPreference = 'Stop'
+          $archiveName = 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
+          $archive = Join-Path $env:RUNNER_TEMP $archiveName
+          $staging = Join-Path $env:RUNNER_TEMP ('phase4-llvm-' + [guid]::NewGuid().ToString('N'))
+          $toolParent = Split-Path -Parent $env:MSVC_LLVM_ROOT
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.1/clang%2Bllvm-23.1.1-x86_64-pc-windows-msvc.tar.zst' -OutFile $archive
+          $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($digest -ne $env:MSVC_LLVM_SHA256) { throw 'LLVM archive digest mismatch' }
+          New-Item -ItemType Directory -Force -Path $staging,$toolParent | Out-Null
+          & 7z x $archive "-o$staging" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'LLVM decompression failed' }
+          & 7z x (Join-Path $staging 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar') "-o$toolParent" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'LLVM extraction failed' }
+      - name: Bind and attest MSVC LLVM
+        if: env.PRODUCER_ABI == 'msvc'
+        shell: pwsh
         run: |
-          SEED="seed-download/simple"
-          chmod +x "$SEED"
-          mkdir -p artifacts/linux
-
-          SOURCES="--source src"
-          if [ -n "${{ matrix.tool.extra_source }}" ]; then
-            SOURCES="$SOURCES --source ${{ matrix.tool.extra_source }}"
-          fi
-
-          echo "Building ${{ matrix.tool.name }} for Linux..."
-          echo "  Entry: ${{ matrix.tool.entry }}"
-          echo "  Sources: $SOURCES"
-
-          RUST_LOG=error SIMPLE_BOOTSTRAP=1 \
-            "$SEED" native-build \
-            $SOURCES \
-            --entry-closure \
-            --entry ${{ matrix.tool.entry }} \
-            -o artifacts/linux/${{ matrix.tool.name }} \
-            2>&1
-
-          if [ -f "artifacts/linux/${{ matrix.tool.name }}" ]; then
-            chmod +x "artifacts/linux/${{ matrix.tool.name }}"
-            echo "Linux binary built:"
-            file "artifacts/linux/${{ matrix.tool.name }}"
-            ls -lh "artifacts/linux/${{ matrix.tool.name }}"
-          else
-            echo "::error::Linux binary not produced for ${{ matrix.tool.name }}"
-            exit 1
-          fi
-
-      - name: Build ${{ matrix.tool.name }} (MinGW Windows)
-        continue-on-error: true
-        run: |
-          SEED="seed-download/simple"
-          mkdir -p artifacts/windows
-
-          SOURCES="--source src"
-          if [ -n "${{ matrix.tool.extra_source }}" ]; then
-            SOURCES="$SOURCES --source ${{ matrix.tool.extra_source }}"
-          fi
-
-          echo "Cross-compiling ${{ matrix.tool.name }} for Windows MinGW..."
-          RUST_LOG=error SIMPLE_BOOTSTRAP=1 \
-            "$SEED" native-build \
-            $SOURCES \
-            --entry-closure \
-            --entry ${{ matrix.tool.entry }} \
-            -o artifacts/windows/${{ matrix.tool.name }}.exe \
-            --target x86_64-pc-windows-gnu \
-            2>&1 || true
-
-          if [ -f "artifacts/windows/${{ matrix.tool.name }}.exe" ]; then
-            echo "Windows binary built:"
-            file "artifacts/windows/${{ matrix.tool.name }}.exe"
-            ls -lh "artifacts/windows/${{ matrix.tool.name }}.exe"
-          else
-            echo "Windows cross-compile not produced (expected — still maturing)"
-          fi
-
-      - name: Upload Linux binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.tool.name }}-linux-x86_64-${{ github.sha }}
-          path: artifacts/linux/${{ matrix.tool.name }}
-          retention-days: 14
-
-      - name: Check Windows binary
-        id: check-win
-        run: |
-          if [ -f "artifacts/windows/${{ matrix.tool.name }}.exe" ]; then
-            echo "produced=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "produced=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Upload Windows binary
-        if: steps.check-win.outputs.produced == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.tool.name }}-windows-mingw-x86_64-${{ github.sha }}
-          path: artifacts/windows/${{ matrix.tool.name }}.exe
-          retention-days: 14
-
-  # ── Job 3: Smoke test Linux binaries ────────────────────────────────────
-  smoke-test:
-    needs: build-tools
-    runs-on: ubuntu-latest
-    name: Smoke Test
-
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - name: Download cmm_lsp
-        uses: actions/download-artifact@v4
-        with:
-          name: cmm_lsp-linux-x86_64-${{ github.sha }}
-          path: bin/t32
-
-      - name: Download t32_mcp
-        uses: actions/download-artifact@v4
-        with:
-          name: t32_mcp-linux-x86_64-${{ github.sha }}
-          path: bin/t32
-
-      - name: Download t32_lsp_mcp
-        uses: actions/download-artifact@v4
-        with:
-          name: t32_lsp_mcp-linux-x86_64-${{ github.sha }}
-          path: bin/t32
-
-      - name: Download t32_cli
-        uses: actions/download-artifact@v4
-        with:
-          name: t32_cli-linux-x86_64-${{ github.sha }}
-          path: bin/t32
-
-      - name: Run smoke tests
-        run: |
-          chmod +x bin/t32/*
-
-          assert_framed_jsonrpc() {
-            local binary="$1"
-            local body="$2"
-            local expect="$3"
-            local tmp
-            tmp="$(mktemp)"
-            printf 'Content-Length: %s\r\n\r\n%s' "${#body}" "$body" \
-              | timeout 5s "$binary" > "$tmp"
-            if ! grep -q "$expect" "$tmp"; then
-              echo "::error::Protocol smoke test failed for $binary"
-              echo "Expected pattern: $expect"
-              echo "Response:"
-              cat "$tmp"
-              rm -f "$tmp"
-              exit 1
-            fi
-            rm -f "$tmp"
+          $ErrorActionPreference = 'Stop'
+          $toolBin = Join-Path $env:MSVC_LLVM_ROOT 'bin'
+          $attestations = @('schema: phase4-msvc-toolchain-v1', 'tools:')
+          foreach ($name in @('clang.exe','clang-cl.exe','llvm-ar.exe','lld-link.exe')) {
+            $tool = Join-Path $toolBin $name
+            $version = @(& $tool --version 2>&1)
+            if ($LASTEXITCODE -ne 0 -or ($version -join ' ') -notmatch '23\.1\.1(?:\s|$)') { throw "Unexpected LLVM tool: $name" }
+            $digest = (Get-FileHash -LiteralPath $tool -Algorithm SHA256).Hash.ToLowerInvariant()
+            $attestations += "  - name: $name`n    sha256: $digest"
           }
-
-          echo "=== T32 Tools Smoke Test Suite ==="
-
-          for tool in cmm_lsp t32_mcp t32_lsp_mcp t32_cli; do
-            test -f "bin/t32/$tool"
-            file "bin/t32/$tool" | grep -q "ELF"
-          done
-
-          echo "t32_mcp: MCP initialize"
-          assert_framed_jsonrpc \
-            "bin/t32/t32_mcp" \
-            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}' \
-            '"protocolVersion":"2025-06-18"'
-
-          echo "t32_lsp_mcp: MCP initialize"
-          assert_framed_jsonrpc \
-            "bin/t32/t32_lsp_mcp" \
-            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}' \
-            '"protocolVersion":"2025-06-18"'
-
-          echo "cmm_lsp: LSP initialize"
-          assert_framed_jsonrpc \
-            "bin/t32/cmm_lsp" \
-            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}' \
-            '"capabilities"'
-
-          echo "t32_cli: help"
-          timeout 5s bin/t32/t32_cli --help > /tmp/t32-cli-help.txt
-          grep -q "Usage" /tmp/t32-cli-help.txt
-
-          echo "=== Results: protocol smoke tests passed ==="
-
-      - name: Validate CMM LSP plugin bundle
+          $attestations | Set-Content -LiteralPath build/phase4-tools/evidence/msvc-toolchain.sdn
+          $toolBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          @("CC=$toolBin\clang-cl.exe", "SIMPLE_CC=$toolBin\clang-cl.exe", 'SIMPLE_LINKER_FLAVOR=msvc', "SIMPLE_LLVM_PATH=$toolBin\LLVM-C.dll") | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Materialize Windows source aliases
+        if: runner.os == 'Windows'
         run: |
-          test -f examples/10_tooling/trace32_tools/claude-plugin/cmm-lsp/.claude-plugin/plugin.json
-          test -f examples/10_tooling/trace32_tools/claude-plugin/cmm-lsp/.lsp.json
-          test -f examples/10_tooling/trace32_tools/claude-plugin/cmm-lsp/README.md
-          sh tools/claude-plugin/package_release_plugins.shs --plugin cmm-lsp --version 0.1.2 --output-dir build/release-plugins
-          tar -xOf build/release-plugins/cmm-lsp-claude-plugin-0.1.2.tar.gz cmm-lsp/.lsp.json | grep -q '"command": \["cmm-lsp"\]'
-          ! tar -xOf build/release-plugins/cmm-lsp-claude-plugin-0.1.2.tar.gz cmm-lsp/.lsp.json | grep -q 'examples/'
-          ! tar -xOf build/release-plugins/cmm-lsp-claude-plugin-0.1.2.tar.gz cmm-lsp/.lsp.json | grep -q 'src/'
+          mkdir -p build/phase4-tools/evidence
+          bash scripts/setup/materialize-symlinks-windows.shs \
+            --allow-receipt-root "$PWD/build/phase4-tools" \
+            --receipt "$PWD/build/phase4-tools/evidence/symlinks.sdn" "$PWD"
+      - name: Record normal Windows memory policy inputs
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $memory = Get-CimInstance Win32_OperatingSystem
+          @('schema: phase4-host-memory-v1', "total_kib: $($memory.TotalVisibleMemorySize)", "free_physical_kib: $($memory.FreePhysicalMemory)", "free_virtual_kib: $($memory.FreeVirtualMemory)", 'reserve_override: false') | Set-Content -LiteralPath build/phase4-tools/evidence/host-memory.sdn
+      - name: Verify native MSVC C authority
+        if: env.PRODUCER_ABI == 'msvc'
+        timeout-minutes: 5
+        run: |
+          sh scripts/check/check-bootstrap-windows-c-admission.shs \
+            "$(cygpath -u "$CC")" "$PWD/build/phase4-tools/evidence/windows-c-admission"
+      - name: Resolve a qualified Phase 3 or newer producer
+        env:
+          PRODUCER_REF: ${{ inputs.producer_ref || github.base_ref || github.ref_name }}
+        run: |
+          if [ "$RUNNER_OS" = Windows ] && [ "$SIMPLE_WINDOWS_ABI" = gnu ]; then
+            . scripts/setup/windows-gitbash-bootstrap-env.shs
+          fi
+          mkdir -p build/phase4-tools/{in,lane,evidence,artifacts}
+          GITHUB_REF_NAME="$PRODUCER_REF" sh scripts/bootstrap/phase-ladder-resume.shs build/phase4-tools/in "$PRODUCER_PLATFORM"
+          for phase in 3 4; do
+            handoff="build/phase4-tools/in/$PRODUCER_PLATFORM-p$phase/simple$EXE_SUFFIX"
+            if [ -s "$handoff" ]; then
+              mkdir -p "build/phase4-tools/lane/stage$phase"
+              cp "$handoff" "build/phase4-tools/lane/stage$phase/simple$EXE_SUFFIX"
+              chmod +x "build/phase4-tools/lane/stage$phase/simple$EXE_SUFFIX"
+            fi
+          done
+          # Resolver compiles AND executes Hello; there is no seed fallback.
+          sh scripts/bootstrap/resolve-bootstrap-compiler.shs \
+            --platform "$PRODUCER_PLATFORM" --min-phase 3 \
+            --lane-dir build/phase4-tools/lane --work-dir build/phase4-tools/producer \
+            > build/phase4-tools/evidence/producer-selection.txt \
+            2> build/phase4-tools/evidence/producer-selection.log
+          selection=$(cat build/phase4-tools/evidence/producer-selection.txt)
+          producer=${selection% *}
+          phase=${selection##* }
+          case "$producer" in /*|[A-Za-z]:*) ;; *) producer="$PWD/$producer" ;; esac
+          producer_sha=$(sha256sum "$producer" | cut -d' ' -f1)
+          [[ "$producer_sha" =~ ^[0-9a-f]{64}$ ]]
+          printf 'schema: phase4-tool-producer-v1\nsource_revision: %s\nplatform: %s\nphase: %s\nsha256: %s\n' \
+            "$GITHUB_SHA" '${{ matrix.platform }}' "$phase" "$producer_sha" \
+            > build/phase4-tools/evidence/producer.sdn
+          printf '%s\n' "$producer" > build/phase4-tools/evidence/producer-path.txt
+          printf 'producer_platform: %s\noutput_target: %s\n' "$PRODUCER_PLATFORM" "$BUILD_TARGET" \
+            >> build/phase4-tools/evidence/producer.sdn
+      - name: Install MinGW target tools for the MSVC-hosted compiler
+        if: endsWith(matrix.platform, '-msvc-to-mingw')
+        run: |
+          sh scripts/setup/bootstrap-prereqs.shs install-llvm-mingw
+          export SIMPLE_WINDOWS_ABI=gnu
+          . scripts/setup/platform-detect.shs
+          test -n "$SIMPLE_MINGW_ROOT"
+          printf 'SIMPLE_LLVM_MINGW_ROOT=%s\n' "$SIMPLE_MINGW_ROOT" >> "$GITHUB_ENV"
+      - name: Verify host-to-target environment transition
+        if: endsWith(matrix.platform, '-msvc-to-mingw')
+        run: bash scripts/setup/tests/windows-msvc-to-mingw-target-env-test.shs
+      - name: Qualify actual MinGW output from the MSVC-hosted producer
+        if: endsWith(matrix.platform, '-msvc-to-mingw')
+        run: |
+          . scripts/setup/windows-msvc-to-mingw-target-env.shs
+          test "$SIMPLE_NATIVE_BUILD_TARGET" = "$BUILD_TARGET"
+          producer=$(cat build/phase4-tools/evidence/producer-path.txt)
+          if [ -f "$(dirname "$producer")/../PHASE" ]; then
+            export SIMPLE_ASSET_ROOT=$(cd "$(dirname "$producer")/.." && pwd)
+          fi
+          export SIMPLE_LIB="$PWD/src"
+          mkdir -p build/bootstrap/compiler-probes/mingw-target build/phase4-tools/evidence/mingw-target
+          printf 'fn main():\n    print "phase4-mingw-target-probe"\n' > build/bootstrap/compiler-probes/mingw-target/hello.spl
+          timeout 600 "$producer" native-build "$PWD/build/bootstrap/compiler-probes/mingw-target/hello.spl" \
+            --target "$BUILD_TARGET" --runtime-bundle core-c-bootstrap --mode one-binary --threads 1 \
+            --output "$PWD/build/phase4-tools/evidence/mingw-target/hello.exe" \
+            > build/phase4-tools/evidence/mingw-target/build.log 2>&1
+          timeout 30 build/phase4-tools/evidence/mingw-target/hello.exe \
+            > build/phase4-tools/evidence/mingw-target/run.log 2> build/phase4-tools/evidence/mingw-target/run.stderr
+          printf 'phase4-mingw-target-probe\n' > build/phase4-tools/evidence/mingw-target/expected-lf
+          printf 'phase4-mingw-target-probe\r\n' > build/phase4-tools/evidence/mingw-target/expected-crlf
+          cmp -s build/phase4-tools/evidence/mingw-target/expected-lf build/phase4-tools/evidence/mingw-target/run.log || \
+            cmp -s build/phase4-tools/evidence/mingw-target/expected-crlf build/phase4-tools/evidence/mingw-target/run.log
+          hello_sha=$(sha256sum build/phase4-tools/evidence/mingw-target/hello.exe | cut -d' ' -f1)
+          host_llvm_sha=$(sha256sum "$(cygpath -u "$SIMPLE_LLVM_PATH")" | cut -d' ' -f1)
+          target_cc_sha=$(sha256sum "$CC" | cut -d' ' -f1)
+          for digest in "$hello_sha" "$host_llvm_sha" "$target_cc_sha"; do
+            [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          done
+          printf 'schema: phase4-cross-target-qualification-v1\nproducer_platform: %s\ntarget: %s\nstatus: PASS\nhello_sha256: %s\nhost_llvm_sha256: %s\ntarget_cc_sha256: %s\n' \
+            "$PRODUCER_PLATFORM" "$BUILD_TARGET" "$hello_sha" "$host_llvm_sha" "$target_cc_sha" \
+            > build/phase4-tools/evidence/mingw-target/qualification.sdn
+      - name: Compile and execute observer-data native link regression
+        if: inputs.codec_probe_only
+        run: |
+          . scripts/setup/windows-msvc-to-mingw-target-env.shs
+          producer=$(cat build/phase4-tools/evidence/producer-path.txt)
+          if [ -f "$(dirname "$producer")/../PHASE" ]; then
+            export SIMPLE_ASSET_ROOT=$(cd "$(dirname "$producer")/.." && pwd)
+          fi
+          export SIMPLE_LIB="$PWD/src"
+          mkdir -p build/phase4-tools/evidence/observer-data
+          timeout 2700 "$producer" native-build --source src/lib --entry-closure \
+            --entry scripts/check/fixtures/data_observation_reader_native.spl \
+            --target "$BUILD_TARGET" --runtime-bundle core-c-bootstrap --mode one-binary --threads 1 \
+            --cache-dir build/phase4-tools/cache/codec-probe \
+            --output "$PWD/build/phase4-tools/artifacts/data_observation_reader_native.exe" \
+            > build/phase4-tools/evidence/observer-data/build.log 2>&1
+          timeout 30 build/phase4-tools/artifacts/data_observation_reader_native.exe \
+            > build/phase4-tools/evidence/observer-data/run.log 2> build/phase4-tools/evidence/observer-data/run.stderr
+          printf 'PASS observer-data-reader\n' > build/phase4-tools/evidence/observer-data/expected-lf
+          printf 'PASS observer-data-reader\r\n' > build/phase4-tools/evidence/observer-data/expected-crlf
+          cmp -s build/phase4-tools/evidence/observer-data/expected-lf build/phase4-tools/evidence/observer-data/run.log || \
+            cmp -s build/phase4-tools/evidence/observer-data/expected-crlf build/phase4-tools/evidence/observer-data/run.log
+          probe_sha=$(sha256sum build/phase4-tools/artifacts/data_observation_reader_native.exe | cut -d' ' -f1)
+          [[ "$probe_sha" =~ ^[0-9a-f]{64}$ ]]
+          printf 'schema: observer-data-native-regression-v1\nstatus: PASS\ntarget: %s\nsha256: %s\n' \
+            "$BUILD_TARGET" "$probe_sha" > build/phase4-tools/evidence/observer-data/receipt.sdn
+      - name: Build and accept every native tool
+        if: '!inputs.codec_probe_only'
+        env:
+          SELECTED_TOOL: ${{ inputs.tool || 'all' }}
+          SIMPLE_FILE_WORKERS: '1'
+        run: |
+          if [ "$PRODUCER_PLATFORM" != '${{ matrix.platform }}' ]; then
+            . scripts/setup/windows-msvc-to-mingw-target-env.shs
+          elif [ "$RUNNER_OS" = Windows ] && [ "$SIMPLE_WINDOWS_ABI" = gnu ]; then
+            . scripts/setup/windows-gitbash-bootstrap-env.shs
+          fi
+          producer=$(cat build/phase4-tools/evidence/producer-path.txt)
+          if [ -f "$(dirname "$producer")/../PHASE" ]; then
+            export SIMPLE_ASSET_ROOT=$(cd "$(dirname "$producer")/.." && pwd)
+          fi
+          export SIMPLE_LIB="$PWD/src"
+          failures=0
+          attempted=0
+          printf 'schema: phase4-tool-selection-v1\nselected_tool: %s\nrequested_file_workers: 1\nrequested_workers: 2\n' \
+            "$SELECTED_TOOL" > build/phase4-tools/evidence/tool-selection.sdn
+          for spec in \
+            cmm_lsp:lsp:examples/10_tooling/trace32_tools/cmm_lsp/mod.spl \
+            t32_mcp:mcp:examples/10_tooling/trace32_tools/t32_mcp/main.spl \
+            t32_lsp_mcp:mcp:examples/10_tooling/trace32_tools/t32_lsp_mcp/main.spl \
+            t32_cli:cli:examples/10_tooling/trace32_tools/t32_cli/main.spl \
+            simple_mcp_server:mcp:src/app/mcp/main.spl \
+            simple_lsp_mcp_server:mcp:src/app/simple_lsp_mcp/main.spl; do
+            name=${spec%%:*}; rest=${spec#*:}; kind=${rest%%:*}; entry=${rest#*:}
+            if [ "$SELECTED_TOOL" != all ] && [ "$name" != "$SELECTED_TOOL" ]; then
+              continue
+            fi
+            attempted=$((attempted + 1))
+            output="$PWD/build/phase4-tools/artifacts/$name$EXE_SUFFIX"
+            rc=0
+            timeout 2700 "$producer" native-build \
+              --source src/compositions/kernel_llvm_cranelift \
+              --source src/compiler --source src/app --source src/lib \
+              --source examples/10_tooling/trace32_tools \
+              --source "$(dirname "$entry")" \
+              --entry-closure --entry "$entry" --target "$BUILD_TARGET" \
+              --mode one-binary --runtime-bundle core-c-bootstrap --threads 2 --cache-dir "build/phase4-tools/cache/$name" \
+              --output "$output" > "build/phase4-tools/evidence/$name.build.log" 2>&1 || rc=$?
+            if [ "$rc" -ne 0 ] || [ ! -s "$output" ]; then
+              printf '%s=BUILD_FAILED:%s\n' "$name" "$rc" >> build/phase4-tools/evidence/STATUS
+              failures=$((failures + 1))
+              continue
+            fi
+            chmod +x "$output"
+            if python scripts/check/phase4-tool-binary-acceptance.py --kind "$kind" \
+                --profile "$name" --binary "$output" --evidence "build/phase4-tools/evidence/$name.acceptance.sdn" \
+                > "build/phase4-tools/evidence/$name.acceptance.log" 2>&1; then
+              printf '%s=PASS\n' "$name" >> build/phase4-tools/evidence/STATUS
+            else
+              printf '%s=ACCEPTANCE_FAILED\n' "$name" >> build/phase4-tools/evidence/STATUS
+              failures=$((failures + 1))
+            fi
+          done
+          printf 'attempted: %s\nfailures: %s\n' "$attempted" "$failures" \
+            >> build/phase4-tools/evidence/tool-selection.sdn
+          cat build/phase4-tools/evidence/STATUS
+          [ "$attempted" -gt 0 ]
+          [ "$failures" -eq 0 ]
+      - name: Retain exact binaries and terminal evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: phase4-tools-${{ matrix.platform }}-${{ github.sha }}
+          path: |
+            build/phase4-tools/artifacts
+            build/phase4-tools/evidence
+            build/phase4-tools/in/.resume-evidence
+            build/phase4-tools/producer/probe.*/build.log
+            build/phase4-tools/producer/probe.*/run.log
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14

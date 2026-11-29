@@ -76,6 +76,7 @@ use plugins.backend_registry.full_static_backend_registry.{
 use compiler.driver.bootstrap_k1_selected.{
     install_selected_k1_backend_table_v1, selected_k1_backend_policy_v1}
 use app.compiler_entrypoint.admission.{compiler_entrypoint_admit_v1}
+use app.io._CliCompile.native_variant_profile.{native_build_variant_profile_plan_v1}
 use app.cli.bootstrap_internal_worker_routing.{
     bootstrap_internal_worker_run_v1, bootstrap_internal_worker_is_parse_v1,
     bootstrap_internal_worker_args_v1}
@@ -368,7 +369,16 @@ fn cli_main_with_execution_mode(force_interpreter: bool) -> i64:
         print "ERROR: {log_opts.error}"
         return 1
 
-    val args = cli_clean_log_args(raw_args)
+    var args = cli_clean_log_args(raw_args)
+    var native_profile_roots: [text] = []
+    if args.len() > 0 and str_eq(args[0], "native-build") and not force_interpreter:
+        match native_build_variant_profile_plan_v1(args):
+            case Ok(plan):
+                args = plan.args
+                native_profile_roots = plan.admission_roots
+            case Err(reason):
+                _cli_eprint("Error: {reason}")
+                return 2
     if force_interpreter:
         # Reuse the CLI's own flag filtering; never inspect script arguments as
         # compilation commands. Reject conflicts before source admission/build.
@@ -392,7 +402,9 @@ fn cli_main_with_execution_mode(force_interpreter: bool) -> i64:
             str_eq(args[0], "native-build") or
             str_eq(args[0], "mcp") or str_eq(args[0], "lsp") or
             str_eq(args[0], "query")):
-        val admission_roots = if str_eq(args[0], "test"): ["src", "test"] else: ["src"]
+        val admission_roots = if native_profile_roots.len() > 0: native_profile_roots
+            elif str_eq(args[0], "test"): ["src", "test"]
+            else: ["src"]
         val admission = compiler_entrypoint_admit_v1(admission_roots)
         if not admission.valid:
             val admission_reason = "SCV-E-ADMISSION: " + admission.reason

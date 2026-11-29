@@ -173,16 +173,23 @@ fn cli_compile_pure_simple(source_file: text, output_file: text, output_format: 
     options.xray_enabled = xray_enabled
     options.nogc_require_strict = nogc_require_strict
     options.cli_mode_text = cli_compile_pure_simple_mode_text(output_format)
-    if xray_enabled and native_target != "":
-        # native_target is passed only by cli_compile_xray_native.
-        options.native_target = native_target
+    val old_native_target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
+    val effective_target = cli_compile_effective_target_v1(xray_enabled, native_target, old_native_target)
+    if effective_target != "":
+        options.native_target = effective_target
     options.mcdc_mode_text = mcdc_mode_text
     options.mcdc_owner_bytes = mcdc_owner_bytes
     options.mcdc_global_bytes = mcdc_global_bytes
     options = compileoptions_normalize_mir_optimization(options)
 
+    if effective_target != "" and not env_set("SIMPLE_NATIVE_BUILD_TARGET", effective_target):
+        _cli_eprint("Error: could not export SIMPLE_NATIVE_BUILD_TARGET={effective_target}")
+        return 1
+
     val driver = compiler_driver_create(options)
     val result = compiler_driver_run_compile(driver)
+    if effective_target != "":
+        env_set("SIMPLE_NATIVE_BUILD_TARGET", old_native_target)
 
     match result:
         case CompileResult.Success(_):
@@ -248,17 +255,23 @@ fn cli_xray_route_error(backend: text, target: text, emit: text, output_format: 
         return "{prefix} is not supported for C output or driver packaging"
     if target.starts_with("baremetal-") or target.contains("simpleos") or _cli_is_wasm_target(target):
         return "{prefix} is not supported for target '{target}'"
-    # LLVM and native XRay sleds are admitted for Linux and Darwin x86_64/AArch64 triples.
+    # LLVM and native XRay sleds are admitted for Linux, Darwin, and 64-bit Windows x86_64/AArch64 triples.
     val darwin_xray_target = (target.starts_with("aarch64-apple-darwin") or
         target.starts_with("arm64-apple-darwin") or
         target.starts_with("aarch64-apple-macosx") or
         target.starts_with("arm64-apple-macosx") or
         target.starts_with("x86_64-apple-darwin") or
         target.starts_with("x86_64-apple-macosx"))
-    if target != "" and not target.contains("-linux") and not darwin_xray_target:
-        return "{prefix} is not supported for target '{target}' (Linux and Darwin triples only)"
+    val lower_target = target.trim().lower()
+    val win64_xray_target = ((lower_target.starts_with("x86_64-") or lower_target.starts_with("amd64-") or
+        lower_target.starts_with("aarch64-") or lower_target.starts_with("arm64-")) and
+        (lower_target.contains("-windows") or lower_target.contains("-mingw")))
+    if target != "" and not target.contains("-linux") and not darwin_xray_target and not win64_xray_target:
+        return "{prefix} is not supported for target '{target}' (Linux, Darwin, and 64-bit Windows triples only)"
     if darwin_xray_target and backend == "native":
         return "{prefix} with backend 'native' is supported on Linux ELF only; use --backend=llvm for Darwin target '{target}'"
+    if win64_xray_target and backend == "native":
+        return "{prefix} with backend 'native' is supported on Linux ELF only; use --backend=llvm for Windows target '{target}'"
     val native_backend = (backend == "" or backend == "auto" or backend == "llvm" or backend == "llvm-lib" or
         backend == "llvmlib" or backend == "native" or backend == "cranelift")
     if not native_backend:
@@ -272,19 +285,27 @@ fn cli_xray_route_error(backend: text, target: text, emit: text, output_format: 
 # `--native --backend=native --xray`: the pure-Simple native backend reads
 # its codegen target from SIMPLE_NATIVE_BUILD_TARGET (backend_helpers), and
 # an empty one selects the stub emitter. Export the explicit --target, or the
-# Linux host triple, for this compile only (same save/restore as the
+# host triple, for this compile only (same save/restore as the
 # --target route below).
 fn cli_xray_native_target(target: text) -> text:
     if target != "":
         return target
     val raw_arch = host_arch()
-    val arch = if raw_arch == "arm64": "aarch64" else: raw_arch
+    val arch = if raw_arch == "arm64": "aarch64" elif raw_arch == "amd64": "x86_64" else: raw_arch
     val os_name = host_os()
     if os_name == "linux":
         return "{arch}-unknown-linux-gnu"
     if os_name == "macos" or os_name == "darwin":
         return "{arch}-apple-darwin"
+    if os_name == "windows" and (arch == "x86_64" or arch == "aarch64"):
+        return "{arch}-pc-windows-gnu"
     ""
+
+fn cli_compile_effective_target_v1(xray_enabled: bool, native_target: text, env_target: text) -> text:
+    val resolved = if native_target != "": native_target else: env_target
+    if xray_enabled:
+        return cli_xray_native_target(resolved)
+    resolved
 
 fn cli_compile_xray_native(source_file: text, out: text, output_format: text, backend: text, verbose: bool, release: bool, low_memory: bool, opt_level: i64, profile: text, debug_trace_level: text, coverage_enabled: bool, mcdc_mode_text: text, mcdc_owner_bytes: i64, mcdc_global_bytes: i64, target: text, nogc_require_strict: bool = false) -> i64:
     val native_target = cli_xray_native_target(target)
@@ -780,7 +801,8 @@ pub fn cli_compile(args: [text]) -> i64:
             mcdc_owner_bytes > 0 or mcdc_global_bytes > 0):
             if xray_enabled and backend == "native":
                 return cli_compile_xray_native(source_file, out, output_format, backend, verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes, target, nogc_require_strict)
-            return cli_compile_pure_simple(source_file, out, output_format, backend, verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes, xray_enabled, "", nogc_require_strict)
+            val pure_native_target = if xray_enabled: cli_xray_native_target(target) else: ""
+            return cli_compile_pure_simple(source_file, out, output_format, backend, verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes, xray_enabled, pure_native_target, nogc_require_strict)
         return compile_native_source(source_file, out, verbose, "", false, backend, release, opt_level, use_lto, march_target)
 
     if target.starts_with("baremetal-"):

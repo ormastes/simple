@@ -482,6 +482,11 @@ SPL_HOSTED_UNAVAILABLE_WEAK const char* rt_vulkan_selected_device_identity_v1(in
     (void)expected_token;
     return "";
 }
+
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_vulkan_selected_device_fp32_controls_v1(int64_t expected_token) {
+    (void)expected_token;
+    return 0;
+}
 #endif
 
 /*
@@ -5859,6 +5864,10 @@ int64_t rt_native_eq(int64_t left, int64_t right) {
     return rt_core_enum_eq(left_enum, right_enum, visited, 0);
 }
 
+int64_t rt_value_eq(int64_t left, int64_t right) {
+    return rt_native_eq(left, right);
+}
+
 int64_t rt_string_eq(int64_t left, int64_t right) {
     RtCoreString* a = rt_core_as_string(left);
     RtCoreString* b = rt_core_as_string(right);
@@ -6926,6 +6935,22 @@ int8_t rt_is_none(int64_t value) {
     if (!e || (int64_t)e->enum_id != RT_OPTION_ENUM_ID) return 0;
     int64_t discriminant = (int64_t)e->discriminant;
     return discriminant == 1 || discriminant == RT_DISC_NONE;
+}
+
+/* Tagged flat-optional float (string-interpolation sink), C twin of
+ * rt_opt_f64_value_to_string in runtime/src/value/sffi/io_print.rs. */
+int64_t rt_opt_f64_value_to_string(int64_t v) {
+    if (rt_is_none(v)) return rt_string_new((const uint8_t*)"Option::None", 12);
+    RtCoreEnum* e = rt_core_as_enum(v);
+    int is_float_option_word = (rt_core_as_heap_float(v) != NULL)
+        || (e && (uint32_t)e->enum_id == RT_OPTION_ENUM_ID);
+    if (is_float_option_word) {
+        int64_t bits = rt_option_float_bits(v);
+        double d;
+        memcpy(&d, &bits, sizeof(double));
+        return rt_opt_wrap_some(rt_raw_f64_to_string(d));
+    }
+    return rt_opt_wrap_some(rt_value_to_string(v));
 }
 /* rt_is_none, or a user enum variant named `None` (rt_enum_new_none): the test
  * of a bare `None` / `nil` arm over an untyped subject. rt_is_none itself must
@@ -10966,6 +10991,12 @@ cleanup:
     return result;
 }
 
+/* These helpers validate this translation unit's registered arrays. Static
+ * binding keeps the Rust seed's public validators from seeing C-owned slots
+ * when native-all also links the seed provider archive. */
+static int64_t rt_core_array_bytes_validate(int64_t value);
+static int64_t rt_core_array_bytes_copy_checked(int64_t value, uint8_t* out, int64_t capacity);
+
 /* `[u8]` -> text, strict UTF-8 like Rust String::from_utf8 (malformed
  * sequences are REJECTED with NIL (owner decision 2026-11-23); the interpreter's Value::text_from_bytes; also the native lowering of `text.from_bytes`).
  * A `[u8]` arrives in one of two layouts: byte-packed
@@ -10973,7 +11004,7 @@ cleanup:
  * holding tagged ints (e.g. a `[u8]` literal the backend built slot by slot).
  * Copying `array->data` verbatim is only right for the first: for slots it
  * produced 8 tagged bytes per element. Slots are narrowed through
- * rt_array_bytes_copy_checked, which rejects non-int or out-of-range
+ * rt_core_array_bytes_copy_checked, which rejects non-int or out-of-range
  * elements; a rejected array yields NIL, matching the Rust runtime. */
 int64_t rt_bytes_to_text(int64_t bytes_value) {
     RtCoreArray* array = rt_core_as_array(bytes_value);
@@ -10983,11 +11014,11 @@ int64_t rt_bytes_to_text(int64_t bytes_value) {
     if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
         return spl_text_from_utf8_strict((const uint8_t*)array->data, (size_t)array->len);
     }
-    int64_t length = rt_array_bytes_validate(bytes_value);
+    int64_t length = rt_core_array_bytes_validate(bytes_value);
     if (length <= 0) return SPL_UTF8_TEXT_REJECTED; /* bad element: NIL like Rust */
     uint8_t* narrowed = (uint8_t*)rt_observed_malloc_v1((size_t)length);
     if (!narrowed) return rt_string_new(NULL, 0);
-    int64_t copied = rt_array_bytes_copy_checked(bytes_value, narrowed, length);
+    int64_t copied = rt_core_array_bytes_copy_checked(bytes_value, narrowed, length);
     int64_t result = copied > 0 ? spl_text_from_utf8_strict(narrowed, (size_t)copied) : SPL_UTF8_TEXT_REJECTED;
     free(narrowed);
     return result;
@@ -11000,11 +11031,11 @@ int64_t rt_tls_wire_from_bytes(int64_t bytes_value) {
     if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
         return rt_string_new((const uint8_t*)array->data, (uint64_t)array->len);
     }
-    int64_t length = rt_array_bytes_validate(bytes_value);
+    int64_t length = rt_core_array_bytes_validate(bytes_value);
     if (length <= 0) return rt_string_new(NULL, 0);
     uint8_t* narrowed = (uint8_t*)rt_observed_malloc_v1((size_t)length);
     if (!narrowed) return rt_string_new(NULL, 0);
-    int64_t copied = rt_array_bytes_copy_checked(bytes_value, narrowed, length);
+    int64_t copied = rt_core_array_bytes_copy_checked(bytes_value, narrowed, length);
     int64_t result = copied > 0 ? rt_string_new(narrowed, (uint64_t)copied) : rt_string_new(NULL, 0);
     free(narrowed);
     return result;
@@ -11042,7 +11073,7 @@ int64_t rt_array_bytes_basis_ptr(SplArray* a) {
 #define SPL_ARRAY_OWNER_WEAK
 #endif
 
-SPL_ARRAY_OWNER_WEAK int64_t rt_array_bytes_validate(int64_t value) {
+static int64_t rt_core_array_bytes_validate(int64_t value) {
     RtCoreArray* array = rt_core_as_registered_array(value);
     if (!array || array->len < 0) return -22;
     if (array->flags & (RT_CORE_ARRAY_FLAG_U64_PACKED | RT_CORE_ARRAY_FLAG_TUPLE)) return -22;
@@ -11057,8 +11088,8 @@ SPL_ARRAY_OWNER_WEAK int64_t rt_array_bytes_validate(int64_t value) {
     return array->len;
 }
 
-SPL_ARRAY_OWNER_WEAK int64_t rt_array_bytes_copy_checked(int64_t value, uint8_t* out, int64_t capacity) {
-    int64_t length = rt_array_bytes_validate(value);
+static int64_t rt_core_array_bytes_copy_checked(int64_t value, uint8_t* out, int64_t capacity) {
+    int64_t length = rt_core_array_bytes_validate(value);
     if (length < 0 || capacity < length || (length > 0 && !out)) return -22;
     RtCoreArray* array = rt_core_as_registered_array(value);
     if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
@@ -11070,6 +11101,14 @@ SPL_ARRAY_OWNER_WEAK int64_t rt_array_bytes_copy_checked(int64_t value, uint8_t*
         out[i] = (uint8_t)rt_core_as_int(items[i]);
     }
     return length;
+}
+
+SPL_ARRAY_OWNER_WEAK int64_t rt_array_bytes_validate(int64_t value) {
+    return rt_core_array_bytes_validate(value);
+}
+
+SPL_ARRAY_OWNER_WEAK int64_t rt_array_bytes_copy_checked(int64_t value, uint8_t* out, int64_t capacity) {
+    return rt_core_array_bytes_copy_checked(value, out, capacity);
 }
 
 SPL_ARRAY_OWNER_WEAK int64_t rt_array_bytes_store_checked(int64_t value, const uint8_t* bytes, int64_t length) {

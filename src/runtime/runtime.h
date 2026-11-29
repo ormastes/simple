@@ -94,6 +94,11 @@ bool rt_is_debug_mode_enabled(void);
 bool rt_is_interpreter_runtime(void);
 bool rt_is_jit_runtime(void);
 
+/* Optional selected physical device controls v1. Bit 0 is FP32 RTE.
+ * Bit 1 is FP32 signed-zero, infinity and NaN preservation.
+ * Zero denotes unavailable or no reported capability. */
+int64_t rt_vulkan_selected_device_fp32_controls_v1(int64_t expected_token);
+
 /* Runtime-owned gate for Simple's Vulkan dependency quarantine. */
 int64_t rt_vulkan_dependency_quarantine_lock(void);
 int64_t rt_vulkan_dependency_quarantine_unlock(void);
@@ -647,6 +652,7 @@ int64_t  rt_opt_i64_to_string(int64_t raw);
 int64_t  rt_opt_value_to_string(int64_t v);
 int64_t  rt_opt_bool_to_string(int64_t raw);
 int64_t  rt_opt_f64_to_string(int64_t raw);
+int64_t  rt_opt_f64_value_to_string(int64_t v);
 int64_t  rt_value_to_string(int64_t value);
 int64_t  rt_function_not_found(const uint8_t* name, uint64_t len);
 int64_t  rt_method_not_found(const uint8_t* type_name, uint64_t type_len,
@@ -934,6 +940,7 @@ int64_t  rt_get(int64_t collection, int64_t idx);
 int8_t   rt_index_set(int64_t collection, int64_t idx, int64_t value);
 int64_t  rt_string_eq(int64_t left, int64_t right);
 int64_t  rt_native_eq(int64_t left, int64_t right);
+int64_t  rt_value_eq(int64_t left, int64_t right);
 int64_t  rt_native_neq(int64_t left, int64_t right);
 /* Ordering counterpart of rt_native_eq (strcmp-style signed result). Backs the
  * codegen `<`/`<=`/`>`/`>=` arm when neither operand is statically typed. */
@@ -1680,6 +1687,7 @@ bool        rt_process_close_pinned_executable_owned(int64_t handle);
 int64_t     rt_process_pin_executable_owned_value(const uint8_t* path, uint64_t path_len);
 int         rt_process_close_pinned_executable_owned_value(int64_t handle);
 SplArray*   rt_process_pinned_executable_sha256_value(int64_t handle);
+SplArray*   rt_process_pinned_executable_producer_sha256_value(int64_t handle);
 /* Runtime-private borrow of an opaque owned pin.  Returns a CLOEXEC duplicate held
  * independently of the caller's handle, or -1; it is not a language ABI. */
 int64_t     rt_process_acquire_pinned_executable(int64_t handle);

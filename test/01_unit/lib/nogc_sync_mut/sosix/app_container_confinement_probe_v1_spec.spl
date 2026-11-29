@@ -9,6 +9,7 @@ use std.spec.{describe, it, expect}
 use std.platform.{is_windows, get_current_dir, get_temp_dir}
 use std.nogc_sync_mut.io_runtime.{env_get, file_exists, file_copy, file_write, getpid, time_now_monotonic_ms}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all, dir_list}
+use std.nogc_sync_mut.io.process_ops.{process_run}
 use std.nogc_sync_mut.io.windows_process_owner_abi.{windows_abi_get_module_file_name_w}
 use std.common.char_from_code_pure.{char_from_code}
 use std.nogc_sync_mut.sosix.windows.security_abi_v1.{sec_alloc_v1, sec_free_v1, sec_local_free_v1, sec_read_ptr_v1, sec_u16_v1, sec_get_dacl_v1, sec_set_entries_v1, sec_set_dacl_v1, sec_access_entry_v1, sec_sid_from_text_v1}
@@ -85,28 +86,57 @@ fn ace_count(path: text) -> i64:
 
 # Number of sandbox profile folders (sosix-*) currently on disk.
 fn profile_count() -> i64:
-    val packages = env_get("LOCALAPPDATA").unwrap_or("").replace("\\", "/") + "/Packages"
+    val packages = env_get("LOCALAPPDATA").replace("\\", "/") + "/Packages"
     var count = 0
     for entry in dir_list(packages):
         if entry.starts_with("sosix-"): count = count + 1
     count
 
+fn _find_c_compiler() -> text:
+    val home = env_get("USERPROFILE").replace("\\", "/")
+    if home != "":
+        val bundled = home + "/.simple/toolchains/llvm-mingw-20260922-ucrt-x86_64/bin/clang.exe"
+        if file_exists(bundled): return bundled
+    for tool in ["clang", "gcc"]:
+        val found = process_run("where", [tool])
+        if found.2 == 0:
+            val first = found.0.trim().split("\n")[0].trim().replace("\\", "/")
+            if first != "" and file_exists(first): return first
+    ""
+
+fn _probe_c_source() -> text:
+    "#include <windows.h>\n#include <string.h>\nint main(int argc, char** argv) {\n    if (argc < 3) return 2;\n    if (strcmp(argv[1], \"open\") != 0) return 2;\n    HANDLE h = CreateFileA(argv[2], GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);\n    if (h == INVALID_HANDLE_VALUE) return 5;\n    char buf[64]; DWORD n = 0;\n    BOOL ok = ReadFile(h, buf, sizeof(buf), &n, NULL);\n    CloseHandle(h);\n    if (!ok || n == 0) return 5;\n    return 0;\n}\n"
+
+fn _stage_probe() -> bool:
+    val cc = _find_c_compiler()
+    if cc != "":
+        val c_path = STAGE + "/probe.c"
+        val exe_path = STAGE + "/probe.exe"
+        if file_write(c_path, _probe_c_source()):
+            val compiled = process_run(cc, ["-O2", c_path.replace("/", "\\"), "-o", exe_path.replace("/", "\\")])
+            if compiled.2 == 0 and file_exists(exe_path):
+                return true
+    val probe = get_current_dir().replace("\\", "/") + "/test/fixtures/container/app_sandbox_probe.spl"
+    file_copy(SEED, STAGE + "/seed.exe") and file_copy(probe, STAGE + "/probe.spl")
+
 fn setup() -> bool:
     if not ready(): return false
     val made = dir_create_all(STAGE) and dir_create_all(WORK) and dir_create_all(OUTSIDE)
-    val probe = get_current_dir().replace("\\", "/") + "/test/fixtures/container/app_sandbox_probe.spl"
-    val staged = file_copy(SEED, STAGE + "/seed.exe") and file_copy(probe, STAGE + "/probe.spl")
+    val staged = _stage_probe()
     val files = file_write(OUTSIDE + "/user.txt", "user-private-readable") and file_write(WORK + "/inside.txt", "inside-readable")
     made and staged and files and grant_everyone_read(OUTSIDE)
 
 val SETUP_OK = setup()
+val USE_NATIVE_PROBE = SETUP_OK and file_exists(STAGE + "/probe.exe")
+val PROBE_PROGRAM = if USE_NATIVE_PROBE: STAGE + "/probe.exe" else: STAGE + "/seed.exe"
+val PROBE_PREFIX = if USE_NATIVE_PROBE: [] else: ["run", STAGE + "/probe.spl", "args:"]
 val WORK_ACES_BEFORE = if SETUP_OK: ace_count(WORK) else: -1
 val STAGE_ACES_BEFORE = if SETUP_OK: ace_count(STAGE) else: -1
 val PROFILES_BEFORE = if SETUP_OK: profile_count() else: -1
 
 fn request_for(tag: text, inside: text, outside: text) -> WindowsAppContainerConfinementRequestV1:
-    WindowsAppContainerConfinementRequestV1(scope: "ac-" + tag, program: STAGE + "/seed.exe",
-        program_args_prefix: ["run", STAGE + "/probe.spl", "args:"], stage_dir: STAGE, view_dir: WORK,
+    WindowsAppContainerConfinementRequestV1(scope: "ac-" + tag, program: PROBE_PROGRAM,
+        program_args_prefix: PROBE_PREFIX, stage_dir: STAGE, view_dir: WORK,
         out_dir: BASE, inside_path: inside, outside_path: outside)
 
 val real_verdict = if SETUP_OK: windows_appcontainer_confinement_probe_run_v1(request_for("real", WORK + "/inside.txt", OUTSIDE + "/user.txt")) else: WindowsAppContainerConfinementVerdictV1.NotConfined("not-run")

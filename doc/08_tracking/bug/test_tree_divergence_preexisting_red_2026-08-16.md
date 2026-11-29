@@ -80,3 +80,10 @@ about their content.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 pre-existing divergence red; step-over record, not this lane fix.
+
+## Update 2026-11-29
+
+- **Lane:** 2A (`tracking-clobbers`), audited on `release/1.0.0` (`3a5451c3463`).
+- **Guard & legacy tree retirement:** `test/unit/` and `test/integration/` were consolidated into `test/01_unit/` and `test/02_integration/` (PRs #7927-#7934), and `scripts/check/check-test-tree-divergence.shs`, `check-test-tree-divergence-delta.shs`, and `test_tree_divergence_baseline.txt` were retired in `abb2fe62cc6` / PR #7935 (`cf05511bb47`).
+- **Live verification:** None of the 16 listed paths have `test/unit/` or `test/integration/` mirrors; `test/01_unit/lib/nogc_async_mut/async_host_spec.spl` passes (`outcome=OK`, `7 passed, 0 failed`).
+- **Status:** `closed-obsolete`.

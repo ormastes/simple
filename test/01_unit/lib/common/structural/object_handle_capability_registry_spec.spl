@@ -1,0 +1,82 @@
+use std.spec
+use std.common.structural.transfer.{
+    TRANSFER_SCHEMA_VERSION,
+    ParallelExecutionDomain,
+    ParallelTransferMode,
+    ParallelTransferPayload,
+    TransferEnvelopeV1,
+    ObjectHandleCapabilityRegistryV1,
+    transfer_envelope_v1
+}
+
+fn _cap_envelope(region_id: i64, generation: i64, token: i64,
+                 source: ParallelExecutionDomain,
+                 target: ParallelExecutionDomain) -> TransferEnvelopeV1:
+    transfer_envelope_v1(region_id, generation, source, target,
+        ParallelTransferMode.FrozenShare, ParallelTransferPayload.ObjectHandle,
+        token, false)
+
+describe "ObjectHandleCapabilityRegistryV1 edge cases":
+    it "clamps negative capacity to zero and fails closed on mint":
+        var registry = ObjectHandleCapabilityRegistryV1.create(7, -3)
+        expect(registry.capacity()).to_equal(0)
+        expect(registry.live_count()).to_equal(0)
+        val minted = registry.mint(1, 1, ParallelExecutionDomain.Process)
+        expect(minted.ok).to_equal(false)
+
+    it "rejects same-domain, invalidated, wrong-mode, wrong-payload, and bad-version envelopes without consuming":
+        var registry = ObjectHandleCapabilityRegistryV1.create(15, 2)
+        val minted = registry.mint(9, 2, ParallelExecutionDomain.Process)
+        expect(minted.ok).to_equal(true)
+        val tok = minted.handle.ownership_token
+
+        val same_domain = _cap_envelope(9, 2, tok, ParallelExecutionDomain.Process, ParallelExecutionDomain.Process)
+        val invalidated = transfer_envelope_v1(9, 2, ParallelExecutionDomain.Parent,
+            ParallelExecutionDomain.Process, ParallelTransferMode.FrozenShare,
+            ParallelTransferPayload.ObjectHandle, tok, true)
+        val wrong_mode = transfer_envelope_v1(9, 2, ParallelExecutionDomain.Parent,
+            ParallelExecutionDomain.Process, ParallelTransferMode.Copy,
+            ParallelTransferPayload.ObjectHandle, tok, false)
+        val wrong_payload = transfer_envelope_v1(9, 2, ParallelExecutionDomain.Parent,
+            ParallelExecutionDomain.Process, ParallelTransferMode.FrozenShare,
+            ParallelTransferPayload.EncodedCopy, tok, false)
+        val bad_version = TransferEnvelopeV1(
+            contract_version: TRANSFER_SCHEMA_VERSION + 1,
+            region_id: 9, generation: 2,
+            source_domain: ParallelExecutionDomain.Parent,
+            target_domain: ParallelExecutionDomain.Process,
+            mode: ParallelTransferMode.FrozenShare,
+            payload: ParallelTransferPayload.ObjectHandle,
+            ownership_token: tok, source_invalidated: false)
+
+        expect(registry.validate(same_domain, 15)).to_equal(false)
+        expect(registry.validate(invalidated, 15)).to_equal(false)
+        expect(registry.validate(wrong_mode, 15)).to_equal(false)
+        expect(registry.validate(wrong_payload, 15)).to_equal(false)
+        expect(registry.validate(bad_version, 15)).to_equal(false)
+        expect(registry.live_count()).to_equal(1)
+
+        val valid = _cap_envelope(9, 2, tok, ParallelExecutionDomain.Parent, ParallelExecutionDomain.Process)
+        expect(registry.validate(valid, 15)).to_equal(true)
+        expect(registry.live_count()).to_equal(0)
+
+    it "rejects double revocation and allows independent slots up to capacity":
+        var registry = ObjectHandleCapabilityRegistryV1.create(88, 2)
+        val first = registry.mint(1, 1, ParallelExecutionDomain.Process)
+        val second = registry.mint(2, 1, ParallelExecutionDomain.Remote)
+        val third = registry.mint(3, 1, ParallelExecutionDomain.Process)
+        expect(first.ok).to_equal(true)
+        expect(second.ok).to_equal(true)
+        expect(third.ok).to_equal(false)
+        expect(first.handle.ownership_token).to_equal(64)
+        expect(second.handle.ownership_token).to_equal(128)
+        expect(registry.live_count()).to_equal(2)
+
+        expect(registry.revoke(first.handle, 88)).to_equal(true)
+        expect(registry.revoke(first.handle, 88)).to_equal(false)
+        expect(registry.live_count()).to_equal(1)
+
+        val env2 = _cap_envelope(2, 1, second.handle.ownership_token,
+            ParallelExecutionDomain.Parent, ParallelExecutionDomain.Remote)
+        expect(registry.validate(env2, 88)).to_equal(true)
+        expect(registry.live_count()).to_equal(0)

@@ -2175,6 +2175,137 @@ pub fn rt_cuda_memset_d32_fn(args: &[Value]) -> Result<Value, CompileError> {
     }
 }
 
+#[cfg(not(feature = "cuda"))]
+fn dl_launch_f64_ptx(
+    fns: &cuda_dlopen::CudaFns,
+    ptx_src: &str,
+    kernel_name: &str,
+    grid_x: u32,
+    block_x: u32,
+    params: &mut [*mut std::os::raw::c_void],
+) -> i64 {
+    let ctx_rc = dl_ensure_context(fns);
+    if ctx_rc != 0 {
+        return ctx_rc;
+    }
+    let Ok(ptx) = CString::new(ptx_src) else {
+        return -1;
+    };
+    let Ok(name) = CString::new(kernel_name) else {
+        return -1;
+    };
+    unsafe {
+        let mut module: *mut std::os::raw::c_void = std::ptr::null_mut();
+        let load_err = (fns.module_load_data)(&mut module, ptx.as_ptr().cast());
+        if load_err != 0 {
+            return dl_status(load_err);
+        }
+        let mut func: *mut std::os::raw::c_void = std::ptr::null_mut();
+        let func_err = (fns.module_get_function)(&mut func, module, name.as_ptr());
+        if func_err != 0 {
+            (fns.module_unload)(module);
+            return dl_status(func_err);
+        }
+        let launch_err = (fns.launch_kernel)(
+            func,
+            grid_x,
+            1,
+            1,
+            block_x,
+            1,
+            1,
+            0,
+            std::ptr::null_mut(),
+            params.as_mut_ptr(),
+            std::ptr::null_mut(),
+        );
+        if launch_err != 0 {
+            (fns.module_unload)(module);
+            return dl_status(launch_err);
+        }
+        let sync_err = (fns.ctx_synchronize)();
+        (fns.module_unload)(module);
+        dl_status(sync_err)
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+fn dl_launch_f64_scalar_reduction(
+    fns: &cuda_dlopen::CudaFns,
+    ptx_src: &str,
+    kernel_name: &str,
+    dst_host_bits: i64,
+    src: i64,
+    n: i64,
+) -> i64 {
+    let ctx_rc = dl_ensure_context(fns);
+    if ctx_rc != 0 {
+        return ctx_rc;
+    }
+    let Ok(ptx) = CString::new(ptx_src) else {
+        return -1;
+    };
+    let Ok(name) = CString::new(kernel_name) else {
+        return -1;
+    };
+    unsafe {
+        let mut out_dev: u64 = 0;
+        let alloc_err = (fns.mem_alloc)(&mut out_dev, std::mem::size_of::<f64>());
+        if alloc_err != 0 {
+            return dl_status(alloc_err);
+        }
+        let mut module: *mut std::os::raw::c_void = std::ptr::null_mut();
+        let load_err = (fns.module_load_data)(&mut module, ptx.as_ptr().cast());
+        if load_err != 0 {
+            (fns.mem_free)(out_dev);
+            return dl_status(load_err);
+        }
+        let mut func: *mut std::os::raw::c_void = std::ptr::null_mut();
+        let func_err = (fns.module_get_function)(&mut func, module, name.as_ptr());
+        if func_err != 0 {
+            (fns.module_unload)(module);
+            (fns.mem_free)(out_dev);
+            return dl_status(func_err);
+        }
+        let mut dst_arg = out_dev;
+        let mut src_arg = src as u64;
+        let mut n_arg = n as u64;
+        let mut params = [
+            &mut dst_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut src_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut n_arg as *mut _ as *mut std::os::raw::c_void,
+        ];
+        let launch_err = (fns.launch_kernel)(
+            func,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            0,
+            std::ptr::null_mut(),
+            params.as_mut_ptr(),
+            std::ptr::null_mut(),
+        );
+        if launch_err != 0 {
+            (fns.module_unload)(module);
+            (fns.mem_free)(out_dev);
+            return dl_status(launch_err);
+        }
+        let sync_err = (fns.ctx_synchronize)();
+        if sync_err != 0 {
+            (fns.module_unload)(module);
+            (fns.mem_free)(out_dev);
+            return dl_status(sync_err);
+        }
+        let copy_err = (fns.memcpy_dtoh)(dst_host_bits as *mut std::os::raw::c_void, out_dev, std::mem::size_of::<f64>());
+        (fns.module_unload)(module);
+        (fns.mem_free)(out_dev);
+        dl_status(copy_err)
+    }
+}
+
 pub fn rt_cuda_f64_binary_op_fn(args: &[Value]) -> Result<Value, CompileError> {
     let dst = arg_i64(args, 0, "rt_cuda_f64_binary_op", 5)?;
     let left = arg_i64(args, 1, "rt_cuda_f64_binary_op", 5)?;
@@ -2187,7 +2318,42 @@ pub fn rt_cuda_f64_binary_op_fn(args: &[Value]) -> Result<Value, CompileError> {
     }
     #[cfg(not(feature = "cuda"))]
     {
-        Ok(Value::Int(-3))
+        let Some(fns) = get_cuda_dl() else {
+            return Ok(Value::Int(-3));
+        };
+        if dst <= 0 || left <= 0 || right <= 0 || n < 0 {
+            return Ok(Value::Int(-1));
+        }
+        if n == 0 {
+            return Ok(Value::Int(0));
+        }
+        let kernel_name = match op {
+            0 => "f64_add",
+            1 => "f64_sub",
+            2 => "f64_mul",
+            3 => "f64_div",
+            _ => return Ok(Value::Int(-1)),
+        };
+        let mut dst_arg = dst as u64;
+        let mut left_arg = left as u64;
+        let mut right_arg = right as u64;
+        let mut n_arg = n as u64;
+        let mut params = [
+            &mut dst_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut left_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut right_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut n_arg as *mut _ as *mut std::os::raw::c_void,
+        ];
+        let block = 256_i64;
+        let grid = ((n + block - 1) / block).max(1) as u32;
+        Ok(Value::Int(dl_launch_f64_ptx(
+            fns,
+            simple_runtime::cuda_runtime::F64_BINARY_PTX,
+            kernel_name,
+            grid,
+            block as u32,
+            &mut params,
+        )))
     }
 }
 
@@ -2201,7 +2367,20 @@ pub fn rt_cuda_f64_sum_fn(args: &[Value]) -> Result<Value, CompileError> {
     }
     #[cfg(not(feature = "cuda"))]
     {
-        Ok(Value::Int(-3))
+        let Some(fns) = get_cuda_dl() else {
+            return Ok(Value::Int(-3));
+        };
+        if dst_host_bits <= 0 || src <= 0 || n < 0 {
+            return Ok(Value::Int(-1));
+        }
+        Ok(Value::Int(dl_launch_f64_scalar_reduction(
+            fns,
+            simple_runtime::cuda_runtime::F64_SUM_PTX,
+            "f64_sum",
+            dst_host_bits,
+            src,
+            n,
+        )))
     }
 }
 
@@ -2216,7 +2395,25 @@ pub fn rt_cuda_f64_minmax_fn(args: &[Value]) -> Result<Value, CompileError> {
     }
     #[cfg(not(feature = "cuda"))]
     {
-        Ok(Value::Int(-3))
+        let Some(fns) = get_cuda_dl() else {
+            return Ok(Value::Int(-3));
+        };
+        if dst_host_bits <= 0 || src <= 0 || n <= 0 {
+            return Ok(Value::Int(-1));
+        }
+        let kernel_name = match op {
+            0 => "f64_min",
+            1 => "f64_max",
+            _ => return Ok(Value::Int(-1)),
+        };
+        Ok(Value::Int(dl_launch_f64_scalar_reduction(
+            fns,
+            simple_runtime::cuda_runtime::F64_MINMAX_PTX,
+            kernel_name,
+            dst_host_bits,
+            src,
+            n,
+        )))
     }
 }
 
@@ -2232,7 +2429,37 @@ pub fn rt_cuda_f64_sum_axis_fn(args: &[Value]) -> Result<Value, CompileError> {
     }
     #[cfg(not(feature = "cuda"))]
     {
-        Ok(Value::Int(-3))
+        let Some(fns) = get_cuda_dl() else {
+            return Ok(Value::Int(-3));
+        };
+        if dst <= 0 || src <= 0 || rows <= 0 || cols <= 0 {
+            return Ok(Value::Int(-1));
+        }
+        let (kernel_name, n) = match axis {
+            0 => ("f64_sum_axis0", cols),
+            1 => ("f64_sum_axis1", rows),
+            _ => return Ok(Value::Int(-1)),
+        };
+        let mut dst_arg = dst as u64;
+        let mut src_arg = src as u64;
+        let mut rows_arg = rows as u64;
+        let mut cols_arg = cols as u64;
+        let mut params = [
+            &mut dst_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut src_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut rows_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut cols_arg as *mut _ as *mut std::os::raw::c_void,
+        ];
+        let block = 256_i64;
+        let grid = ((n + block - 1) / block).max(1) as u32;
+        Ok(Value::Int(dl_launch_f64_ptx(
+            fns,
+            simple_runtime::cuda_runtime::F64_SUM_AXIS_PTX,
+            kernel_name,
+            grid,
+            block as u32,
+            &mut params,
+        )))
     }
 }
 
@@ -2247,7 +2474,39 @@ pub fn rt_cuda_f64_scalar_div_fn(args: &[Value]) -> Result<Value, CompileError> 
     }
     #[cfg(not(feature = "cuda"))]
     {
-        Ok(Value::Int(-3))
+        let Some(fns) = get_cuda_dl() else {
+            return Ok(Value::Int(-3));
+        };
+        if dst <= 0 || src <= 0 || n < 0 {
+            return Ok(Value::Int(-1));
+        }
+        if n == 0 {
+            return Ok(Value::Int(0));
+        }
+        let scalar = f64::from_bits(scalar_bits as u64);
+        if scalar == 0.0 {
+            return Ok(Value::Int(-1));
+        }
+        let mut dst_arg = dst as u64;
+        let mut src_arg = src as u64;
+        let mut n_arg = n as u64;
+        let mut scalar_arg = scalar;
+        let mut params = [
+            &mut dst_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut src_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut n_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut scalar_arg as *mut _ as *mut std::os::raw::c_void,
+        ];
+        let block = 256_i64;
+        let grid = ((n + block - 1) / block).max(1) as u32;
+        Ok(Value::Int(dl_launch_f64_ptx(
+            fns,
+            simple_runtime::cuda_runtime::F64_SCALAR_DIV_PTX,
+            "f64_scalar_div",
+            grid,
+            block as u32,
+            &mut params,
+        )))
     }
 }
 
@@ -2263,7 +2522,37 @@ pub fn rt_cuda_f64_slice_1d_fn(args: &[Value]) -> Result<Value, CompileError> {
     }
     #[cfg(not(feature = "cuda"))]
     {
-        Ok(Value::Int(-3))
+        let Some(fns) = get_cuda_dl() else {
+            return Ok(Value::Int(-3));
+        };
+        if dst <= 0 || src <= 0 || start < 0 || step == 0 || n < 0 {
+            return Ok(Value::Int(-1));
+        }
+        if n == 0 {
+            return Ok(Value::Int(0));
+        }
+        let mut dst_arg = dst as u64;
+        let mut src_arg = src as u64;
+        let mut row_start_arg = start as u64;
+        let mut row_step_arg = step as u64;
+        let mut row_count_arg = n as u64;
+        let mut params = [
+            &mut dst_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut src_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut row_start_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut row_step_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut row_count_arg as *mut _ as *mut std::os::raw::c_void,
+        ];
+        let block = 256_i64;
+        let grid = ((n + block - 1) / block).max(1) as u32;
+        Ok(Value::Int(dl_launch_f64_ptx(
+            fns,
+            simple_runtime::cuda_runtime::F64_SLICE_PTX,
+            "f64_slice_1d",
+            grid,
+            block as u32,
+            &mut params,
+        )))
     }
 }
 
@@ -2293,7 +2582,55 @@ pub fn rt_cuda_f64_slice_2d_fn(args: &[Value]) -> Result<Value, CompileError> {
     }
     #[cfg(not(feature = "cuda"))]
     {
-        Ok(Value::Int(-3))
+        let Some(fns) = get_cuda_dl() else {
+            return Ok(Value::Int(-3));
+        };
+        if dst <= 0
+            || src <= 0
+            || source_cols <= 0
+            || row_start < 0
+            || row_step == 0
+            || row_count < 0
+            || col_start < 0
+            || col_step == 0
+            || col_count < 0
+        {
+            return Ok(Value::Int(-1));
+        }
+        if row_count == 0 || col_count == 0 {
+            return Ok(Value::Int(0));
+        }
+        let mut dst_arg = dst as u64;
+        let mut src_arg = src as u64;
+        let mut source_cols_arg = source_cols as u64;
+        let mut row_start_arg = row_start as u64;
+        let mut row_step_arg = row_step as u64;
+        let mut row_count_arg = row_count as u64;
+        let mut col_start_arg = col_start as u64;
+        let mut col_step_arg = col_step as u64;
+        let mut col_count_arg = col_count as u64;
+        let mut params = [
+            &mut dst_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut src_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut source_cols_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut row_start_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut row_step_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut row_count_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut col_start_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut col_step_arg as *mut _ as *mut std::os::raw::c_void,
+            &mut col_count_arg as *mut _ as *mut std::os::raw::c_void,
+        ];
+        let n = row_count.saturating_mul(col_count);
+        let block = 256_i64;
+        let grid = ((n + block - 1) / block).max(1) as u32;
+        Ok(Value::Int(dl_launch_f64_ptx(
+            fns,
+            simple_runtime::cuda_runtime::F64_SLICE_PTX,
+            "f64_slice_2d",
+            grid,
+            block as u32,
+            &mut params,
+        )))
     }
 }
 
@@ -4602,6 +4939,11 @@ pub fn rt_vulkan_selected_device_driver_identity_hash_fn(_args: &[Value]) -> Res
 pub fn rt_vulkan_selected_device_identity_v1_fn(args: &[Value]) -> Result<Value, CompileError> {
     let _expected_token = arg_i64(args, 0, "rt_vulkan_selected_device_identity_v1", 1)?;
     Ok(Value::text(String::new()))
+}
+
+pub fn rt_vulkan_selected_device_fp32_controls_v1_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let _expected_token = arg_i64(args, 0, "rt_vulkan_selected_device_fp32_controls_v1", 1)?;
+    Ok(Value::Int(0))
 }
 
 fn vulkan_device_type_name(kind: u32) -> &'static str {

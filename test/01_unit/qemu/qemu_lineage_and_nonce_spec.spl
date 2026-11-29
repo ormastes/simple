@@ -1,0 +1,130 @@
+# QEMU Release Lineage, Clean-Source, and Per-Run Nonce Specification
+#
+# Verifies shared lineage/nonce validation (`scripts/qemu/simple-qemu-lineage.shs`)
+# and CLI contract wiring across QEMU harness scripts on the host without
+# requiring live QEMU binaries or VM downloads.
+#
+# @cover scripts/qemu/simple-qemu-lineage.shs 85%
+# @cover scripts/qemu/qemu_rv64_http_test.shs 40%
+# @cover scripts/qemu/qemu_rv64_pid1_catalog_test.shs 40%
+# @cover scripts/qemu/check_simpleos_riscv_telnet_serial.shs 40%
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{process_run, file_exists, file_read, file_write, dir_create_all, dir_remove_all, env_get_opt}
+
+fn _is_windows() -> bool:
+    val os_val = env_get_opt("OS") ?? ""
+    os_val.lower().contains("windows")
+
+fn _run_shell(cmd: text) -> (text, text, i64):
+    if _is_windows():
+        return process_run("C:\\Program Files\\Git\\bin\\bash.exe", ["-c", cmd])
+    process_run("sh", ["-c", cmd])
+
+describe "QEMU shared release lineage and nonce contract":
+    it "passes simple-qemu-lineage.shs --self-test":
+        val (out, err, code) = _run_shell("bash scripts/qemu/simple-qemu-lineage.shs --self-test")
+        expect(code).to_equal(0)
+        expect(out).to_contain("PASS simple_qemu_lineage_self_test")
+
+    it "maps all 6 SimpleOS architectures and rejects unknown arches":
+        val script = (
+            "set -e\n"
+            + "for a in x86_32 x86_64 arm32 arm64 riscv32 riscv64; do\n"
+            + "  info=$(bash scripts/qemu/simple-qemu-lineage.shs --arch-info \"$a\")\n"
+            + "  echo \"$a=$info\"\n"
+            + "done\n"
+            + "if bash scripts/qemu/simple-qemu-lineage.shs --arch-info sparc64 2>/dev/null; then exit 99; fi\n"
+        )
+        val (out, err, code) = _run_shell(script)
+        expect(code).to_equal(0)
+        expect(out).to_contain("x86_32=i686-unknown-none|llvm|")
+        expect(out).to_contain("x86_64=x86_64-unknown-none|cranelift|")
+        expect(out).to_contain("arm32=armv7-unknown-none-eabihf|llvm|")
+        expect(out).to_contain("arm64=aarch64-unknown-none|llvm|")
+        expect(out).to_contain("riscv32=riscv32-unknown-none|llvm|")
+        expect(out).to_contain("riscv64=riscv64-unknown-none|llvm|")
+
+    it "validates clean build stamps and rejects seed, dirty, and mismatched nonces":
+        val tmp = "build/test_qemu_lineage_stamp_unit"
+        dir_remove_all(tmp)
+        dir_create_all(tmp)
+        val elf = tmp + "/rv64.elf"
+        val stamp = tmp + "/rv64.elf.build_stamp"
+        val dirty_stamp = tmp + "/dirty.stamp"
+        val seed_stamp = tmp + "/seed.stamp"
+        file_write(elf, "elf-bytes")
+        val clean_body = (
+            "backend=llvm\n"
+            + "target=riscv64-unknown-none\n"
+            + "entry=src/os/kernel/arch/riscv64/boot.spl\n"
+            + "simple_bin=bin/release/x86_64-unknown-linux-gnu/simple\n"
+            + "source_identity=git:0123456789abcdef0123456789abcdef01234567:tree:89abcdef0123456789abcdef0123456789abcdef:clean\n"
+            + "run_nonce=nonce-rv64-host-unit-01\n"
+        )
+        file_write(stamp, clean_body)
+        file_write(dirty_stamp, clean_body.replace(":clean", ":dirty"))
+        file_write(seed_stamp, clean_body.replace("bin/release/x86_64-unknown-linux-gnu/simple", "src/compiler_rust/target/release/simple"))
+
+        val script = (
+            "set -e\n"
+            + "sleep 1\n"
+            + "touch " + stamp + " " + dirty_stamp + " " + seed_stamp + "\n"
+            + "bash scripts/qemu/simple-qemu-lineage.shs --validate-stamp --arch riscv64 --elf " + elf + " --stamp " + stamp + " --nonce nonce-rv64-host-unit-01 --require-clean\n"
+            + "bash scripts/qemu/simple-qemu-lineage.shs --validate-stamp --arch riscv64 --elf " + elf + " --stamp " + stamp + " --entry-any src/os/kernel/arch/riscv64/boot.spl,examples/09_embedded/simple_os/arch/riscv64/smoke_entry.spl\n"
+            + "if bash scripts/qemu/simple-qemu-lineage.shs --validate-stamp --arch riscv64 --elf " + elf + " --stamp " + stamp + " --entry-any examples/other.spl 2>/dev/null; then exit 90; fi\n"
+            + "if bash scripts/qemu/simple-qemu-lineage.shs --validate-stamp --arch riscv64 --elf " + elf + " --stamp " + dirty_stamp + " 2>/dev/null; then exit 91; fi\n"
+            + "if bash scripts/qemu/simple-qemu-lineage.shs --validate-stamp --arch riscv64 --elf " + elf + " --stamp " + seed_stamp + " 2>/dev/null; then exit 92; fi\n"
+            + "if bash scripts/qemu/simple-qemu-lineage.shs --validate-stamp --arch riscv64 --elf " + elf + " --stamp " + stamp + " --nonce nonce-mismatch-0001 2>/dev/null; then exit 93; fi\n"
+            + "echo STAMP_GATES_OK\n"
+        )
+        val (out, err, code) = _run_shell(script)
+        dir_remove_all(tmp)
+        expect(code).to_equal(0)
+        expect(out).to_contain("STAMP_GATES_OK")
+
+    it "validates serial nonces with and without collector-nonce ordering":
+        val tmp = "build/test_qemu_serial_nonce_unit"
+        dir_remove_all(tmp)
+        dir_create_all(tmp)
+        val ok_log = tmp + "/ok.log"
+        val pre_entry_log = tmp + "/pre_entry.log"
+        val omitted_log = tmp + "/omitted.log"
+        val bad_order_log = tmp + "/bad_order.log"
+        file_write(ok_log, "SOSIX_COLLECTOR_RUN_NONCE=collector-unit-nonce-01\nguest-entry\nSIMPLEOS_QEMU_NONCE=workload-unit-nonce-01\nTEST PASSED\n")
+        file_write(pre_entry_log, "SOSIX_COLLECTOR_RUN_NONCE=collector-unit-nonce-01\nSIMPLEOS_QEMU_NONCE=workload-unit-nonce-01\nguest-entry\n")
+        file_write(omitted_log, "SOSIX_COLLECTOR_RUN_NONCE=collector-unit-nonce-01\nworkload-unit-nonce-01\nguest-entry\n")
+        file_write(bad_order_log, "guest-entry\nSOSIX_COLLECTOR_RUN_NONCE=collector-unit-nonce-01\nSIMPLEOS_QEMU_NONCE=workload-unit-nonce-01\n")
+
+        val script = (
+            "set -e\n"
+            + "bash scripts/qemu/simple-qemu-lineage.shs --validate-serial --serial " + ok_log + " --nonce workload-unit-nonce-01\n"
+            + "bash scripts/qemu/simple-qemu-lineage.shs --validate-serial --serial " + ok_log + " --nonce workload-unit-nonce-01 --collector-nonce collector-unit-nonce-01\n"
+            + "if bash scripts/qemu/simple-qemu-lineage.shs --validate-serial --serial " + ok_log + " --nonce missing-unit-nonce-99 2>/dev/null; then exit 81; fi\n"
+            + "if bash scripts/qemu/simple-qemu-lineage.shs --validate-serial --serial " + pre_entry_log + " --nonce workload-unit-nonce-01 --collector-nonce collector-unit-nonce-01 2>/dev/null; then exit 82; fi\n"
+            + "if bash scripts/qemu/simple-qemu-lineage.shs --validate-serial --serial " + omitted_log + " --nonce workload-unit-nonce-01 --collector-nonce collector-unit-nonce-01 2>/dev/null; then exit 83; fi\n"
+            + "if bash scripts/qemu/simple-qemu-lineage.shs --validate-serial --serial " + bad_order_log + " --nonce workload-unit-nonce-01 --collector-nonce collector-unit-nonce-01 2>/dev/null; then exit 84; fi\n"
+            + "echo SERIAL_NONCE_OK\n"
+        )
+        val (out, err, code) = _run_shell(script)
+        dir_remove_all(tmp)
+        expect(code).to_equal(0)
+        expect(out).to_contain("SERIAL_NONCE_OK")
+
+    it "wires --nonce and --require-clean-source fail-closed across RV64/RISC-V QEMU harnesses":
+        val script = (
+            "set -e\n"
+            + "bash scripts/qemu/qemu_rv64_http_test.shs --help | grep -Fq -- '--nonce'\n"
+            + "bash scripts/qemu/qemu_rv64_pid1_catalog_test.shs --help | grep -Fq -- '--nonce'\n"
+            + "bash scripts/qemu/check_simpleos_riscv_telnet_serial.shs --help | grep -Fq -- '--nonce'\n"
+            + "if bash scripts/qemu/qemu_rv64_http_test.shs --nonce short 2>/dev/null; then exit 94; fi\n"
+            + "if bash scripts/qemu/qemu_rv64_http_test.shs --nonce= 2>/dev/null; then exit 94; fi\n"
+            + "if bash scripts/qemu/qemu_rv64_pid1_catalog_test.shs --nonce short 2>/dev/null; then exit 95; fi\n"
+            + "if bash scripts/qemu/qemu_rv64_pid1_catalog_test.shs --nonce= 2>/dev/null; then exit 95; fi\n"
+            + "if bash scripts/qemu/check_simpleos_riscv_telnet_serial.shs --nonce short 2>/dev/null; then exit 96; fi\n"
+            + "if bash scripts/qemu/check_simpleos_riscv_telnet_serial.shs --nonce= 2>/dev/null; then exit 96; fi\n"
+            + "echo HARNESS_CLI_OK\n"
+        )
+        val (out, err, code) = _run_shell(script)
+        expect(code).to_equal(0)
+        expect(out).to_contain("HARNESS_CLI_OK")

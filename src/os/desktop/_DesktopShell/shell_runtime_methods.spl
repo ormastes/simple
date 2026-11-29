@@ -12,7 +12,9 @@ impl DesktopShell:
         self.compositor.running = true
         while self.compositor.running:
             self.drain_wm_actions()
+            self._snapshot_tracked_surfaces()
             self.compositor.handle_input()
+            self._sync_compositor_transitions()
             self.handle_pending_wm_pointer_step()
             self.handle_pending_shell_input(false)
             self.reconcile_dead_process_windows()
@@ -36,6 +38,27 @@ impl DesktopShell:
         else:
             log_info("[desktop] " + "[shell] launcher launch failed for {name}; no window created")
 
+    me admit_dirty_frame_damage(scene_revision: i64, taskbar_revision: i64):
+        """Admit dirty window/workspace damage into WmService before frame present."""
+        var dirty_count: i64 = 0
+        var first_dirty: u64 = 0u64
+        var second_dirty: u64 = 0u64
+        for s in self.compositor.surfaces:
+            if s.dirty:
+                if dirty_count == 0:
+                    first_dirty = s.id.to_u64()
+                elif dirty_count == 1:
+                    second_dirty = s.id.to_u64()
+                dirty_count = dirty_count + 1
+        if dirty_count == 1:
+            val _d = self._admit_wm_window_damage(first_dirty, 0u64, "dirty-window-present")
+        elif dirty_count == 2:
+            val _d = self._admit_wm_window_damage(first_dirty, second_dirty, "dirty-windows-present")
+        elif dirty_count > 2:
+            val _d = self._admit_wm_full_damage("dirty-workspace-present")
+        elif scene_revision != self.last_rendered_scene_revision or taskbar_revision != self.last_rendered_taskbar_revision:
+            val _d = self._admit_wm_full_damage("workspace-transition-present")
+
     me render_baremetal_frame(executor: Engine2dWmFrameExecutor) -> i64:
         """Render one authoritative WM snapshot through Draw IR + Engine2D."""
         # Step receipts: the pointer RELEASE render never returns (seq 8 logged
@@ -56,6 +79,7 @@ impl DesktopShell:
         val taskbar_revision = self.runtime_taskbar_revision()
         if _WM_TRACE: serial_println("[wm-render-step] at=content-frames scene_revision={scene_revision}")
         val content_frames = self.runtime_content_frames(scene_revision)
+        self.admit_dirty_frame_damage(scene_revision, taskbar_revision)
         if _WM_TRACE: serial_println("[wm-render-step] at=executor-render")
         val rendered_revision = executor.render(scene, taskbar, content_frames, scene_revision, taskbar_revision, self.clock_text)
         if _WM_TRACE: serial_println("[wm-render-step] at=done rendered={rendered_revision}")
@@ -168,6 +192,7 @@ impl DesktopShell:
             # discardable copies, so the PS/2 poll's pending_fullscreen_
             # sequence write was lost and F11 never correlated (proven live).
             # Mutate a local handle and commit it back on any input.
+            self._snapshot_tracked_surfaces()
             var input_compositor = self.compositor
             if val event = backend_event:
                 input_compositor.apply_polled_input_backend_event(event)
@@ -269,6 +294,7 @@ impl DesktopShell:
                 remote_text_shift = input_compositor.pending_wm_text_shift
                 input_compositor.pending_wm_text_valid = false
             self.compositor = input_compositor
+            self._sync_compositor_transitions()
             self.drain_wm_actions()
             self.handle_pending_wm_pointer_step()
             # drain_wm_actions may close, minimize, or refocus a surface after
@@ -543,8 +569,12 @@ impl DesktopShell:
                 title: surface.title,
                 minimized: not surface.visible
             ))
+        var tray: [TrayItem] = [TrayItem(item_id: "clock", label: self.clock_text, icon: "clock")]
+        val unread = self.notification_center.unread_count()
+        if unread > 0 or self.notification_center.is_visible():
+            tray.push(TrayItem(item_id: "notifications", label: "{unread}", icon: "bell"))
         TaskbarModel(
             pinned: pinned,
             running: running,
-            tray: [TrayItem(item_id: "clock", label: self.clock_text, icon: "clock")]
+            tray: tray
         )

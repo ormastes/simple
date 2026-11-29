@@ -1,0 +1,292 @@
+"""Synchronous CUDA device executor for checked binary16 tile GEMM."""
+
+use std.common.binary_io.{f32_from_bits}
+use std.common.processing.tile_ir.{
+    ProcessingTileF16View,
+    ProcessingTileGemmIr,
+    processing_tile_gemm_validate
+}
+use std.gc_async_mut.cuda.{CUDA_SUCCESS, cuda_memcpy_dtoh, cuda_memcpy_htod}
+use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaSession}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
+use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, raw_read_u32s, raw_write_i64, rt_write_u32s_to_raw}
+
+val TILE_CUDA_THREADS: i64 = 128
+val TILE_CUDA_ARG_COUNT: i64 = 10
+val TILE_CUDA_ARG_BYTES: i64 = 80
+val TILE_CUDA_MAX_INPUT_VALUES: i64 = 16777216
+
+# One CTA owns one output tile. The K loop visits valid elements in ascending
+# order. Separate rounding instructions enforce the binary32 reference policy.
+val TILE_CUDA_GEMM_PTX: text = """.version 7.0
+.target sm_53
+.address_size 64
+
+.visible .entry processing_tile_gemm(
+    .param .u64 output,
+    .param .u64 left_input,
+    .param .u64 right_input,
+    .param .u64 rows,
+    .param .u64 cols,
+    .param .u64 depth,
+    .param .u64 tile_rows,
+    .param .u64 tile_cols,
+    .param .u64 inner_step,
+    .param .u64 relu
+) {
+    .reg .pred %p<2>;
+    .reg .b16 %h<2>;
+    .reg .b32 %r<3>;
+    .reg .b64 %d<34>;
+    .reg .f32 %f<4>;
+
+    ld.param.u64 %d0, [output];
+    ld.param.u64 %d1, [left_input];
+    ld.param.u64 %d2, [right_input];
+    ld.param.u64 %d3, [rows];
+    ld.param.u64 %d4, [cols];
+    ld.param.u64 %d5, [depth];
+    ld.param.u64 %d6, [tile_rows];
+    ld.param.u64 %d7, [tile_cols];
+    ld.param.u64 %d8, [inner_step];
+    ld.param.u64 %d9, [relu];
+
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r2, %ntid.x;
+    cvt.u64.u32 %d10, %r0;
+    cvt.u64.u32 %d11, %r1;
+    cvt.u64.u32 %d12, %r2;
+
+    add.u64 %d13, %d4, %d7;
+    sub.u64 %d13, %d13, 1;
+    div.u64 %d13, %d13, %d7;
+    div.u64 %d14, %d10, %d13;
+    rem.u64 %d15, %d10, %d13;
+    mul.lo.u64 %d14, %d14, %d6;
+    mul.lo.u64 %d15, %d15, %d7;
+    sub.u64 %d16, %d3, %d14;
+    sub.u64 %d17, %d4, %d15;
+    min.u64 %d16, %d16, %d6;
+    min.u64 %d17, %d17, %d7;
+    mul.lo.u64 %d18, %d16, %d17;
+
+cell:
+    setp.ge.u64 %p0, %d11, %d18;
+    @%p0 bra done;
+    div.u64 %d19, %d11, %d17;
+    rem.u64 %d20, %d11, %d17;
+    add.u64 %d19, %d19, %d14;
+    add.u64 %d20, %d20, %d15;
+    mul.lo.u64 %d21, %d19, %d5;
+    mul.lo.u64 %d22, %d19, %d4;
+    add.u64 %d22, %d22, %d20;
+    shl.b64 %d22, %d22, 2;
+    add.u64 %d22, %d22, %d0;
+    mov.u64 %d23, 0;
+    mov.f32 %f0, 0f00000000;
+
+chunk:
+    setp.ge.u64 %p0, %d23, %d5;
+    @%p0 bra epilogue;
+    sub.u64 %d24, %d5, %d23;
+    min.u64 %d24, %d24, %d8;
+    add.u64 %d24, %d24, %d23;
+
+inner:
+    add.u64 %d25, %d21, %d23;
+    mul.lo.u64 %d26, %d23, %d4;
+    add.u64 %d26, %d26, %d20;
+    shl.b64 %d25, %d25, 1;
+    shl.b64 %d26, %d26, 1;
+    add.u64 %d25, %d25, %d1;
+    add.u64 %d26, %d26, %d2;
+    ld.global.b16 %h0, [%d25];
+    ld.global.b16 %h1, [%d26];
+    cvt.f32.f16 %f1, %h0;
+    cvt.f32.f16 %f2, %h1;
+    mul.rn.f32 %f3, %f1, %f2;
+    add.rn.f32 %f0, %f0, %f3;
+    add.u64 %d23, %d23, 1;
+    setp.lt.u64 %p0, %d23, %d24;
+    @%p0 bra inner;
+    bra chunk;
+
+epilogue:
+    setp.ne.u64 %p0, %d9, 0;
+    setp.lt.f32 %p1, %f0, 0f00000000;
+    and.pred %p0, %p0, %p1;
+    @%p0 mov.f32 %f0, 0f00000000;
+    st.global.f32 [%d22], %f0;
+    add.u64 %d11, %d11, %d12;
+    bra cell;
+
+done:
+    ret;
+}
+"""
+
+struct ProcessingCudaTileResult:
+    completed: bool
+    submitted: bool
+    device_origin: bool
+    completion_unknown: bool
+    device_identity: i64
+    reason: text
+    values: [f32]
+
+class ProcessingCudaTileExecutor:
+    session: CudaSession
+    closed: bool
+
+    static fn create() -> ProcessingCudaTileExecutor:
+        ProcessingCudaTileExecutor(session: CudaSession.create(), closed: false)
+
+    me prepare() -> text:
+        if self.closed:
+            return "cuda-tile-executor-closed"
+        if self.session.completion_unknown:
+            return "cuda-tile-completion-unknown"
+        if not self.session.is_valid() and self.session.init() != CUDA_SUCCESS:
+            return "cuda-tile-init-failed"
+        if self.session.activate() != CUDA_SUCCESS:
+            return "cuda-tile-context-activate-failed"
+        if self.session.module_cache <= 0 and self.session.load_module(TILE_CUDA_GEMM_PTX) <= 0:
+            return "cuda-tile-module-load-failed"
+        "ok"
+
+    me shutdown() -> bool:
+        # The caller retains the executor until a provider can establish retirement.
+        if self.session.completion_unknown:
+            return false
+        self.closed = true
+        self.session.shutdown()
+        true
+
+fn tile_cuda_failure(reason: text, submitted: bool, completion_unknown: bool,
+                     device_identity: i64) -> ProcessingCudaTileResult:
+    ProcessingCudaTileResult(completed: false, submitted: submitted, device_origin: false,
+        completion_unknown: completion_unknown, device_identity: device_identity,
+        reason: reason, values: [])
+
+fn tile_cuda_pack_input(view: ProcessingTileF16View) -> [u32]:
+    # Materialize only valid coordinates. The CUDA lane is little-endian.
+    var words: [u32] = []
+    var pending = false
+    var low = 0u32
+    var row = 0
+    while row < view.rows:
+        val begin = view.offset + row * view.row_stride
+        var col = 0
+        while col < view.cols:
+            val value = view.values[begin + col].to_u32()
+            if pending:
+                words.push(low | (value << 16))
+            else:
+                low = value
+            pending = not pending
+            col = col + 1
+        row = row + 1
+    if pending:
+        words.push(low)
+    words
+
+fn tile_cuda_upload(session: CudaSession, view: ProcessingTileF16View) -> i64:
+    val words = tile_cuda_pack_input(view)
+    val byte_count = words.len().to_i64() * 4
+    val host = raw_alloc(byte_count)
+    if host == 0:
+        return 0
+    var device = 0
+    if rt_write_u32s_to_raw(host, words) == words.len().to_i64():
+        device = session.alloc(byte_count)
+        if device > 0 and cuda_memcpy_htod(device, host, byte_count) != CUDA_SUCCESS:
+            session.free(device)
+            device = 0
+    raw_free(host, byte_count)
+    device
+
+fn tile_cuda_args(values_ptr: i64, args_ptr: i64, values: [i64]):
+    var index = 0
+    while index < TILE_CUDA_ARG_COUNT:
+        val offset = index * 8
+        raw_write_i64(values_ptr, offset, values[index])
+        raw_write_i64(args_ptr, offset, values_ptr + offset)
+        index = index + 1
+
+fn tile_cuda_dispatch(session: CudaSession, ir: ProcessingTileGemmIr,
+                      left: i64, right: i64, output: i64, identity: i64) -> ProcessingCudaTileResult:
+    val values_ptr = raw_alloc(TILE_CUDA_ARG_BYTES)
+    val args_ptr = raw_alloc(TILE_CUDA_ARG_BYTES)
+    if values_ptr == 0 or args_ptr == 0:
+        if values_ptr != 0:
+            raw_free(values_ptr, TILE_CUDA_ARG_BYTES)
+        if args_ptr != 0:
+            raw_free(args_ptr, TILE_CUDA_ARG_BYTES)
+        return tile_cuda_failure("cuda-tile-argument-allocation-failed", false, false, identity)
+    val rows = ir.left.rows
+    val cols = ir.right.cols
+    val tile_rows = if ir.tile_rows > rows: rows else: ir.tile_rows
+    val tile_cols = if ir.tile_cols > cols: cols else: ir.tile_cols
+    val grid = ((rows + tile_rows - 1) / tile_rows) * ((cols + tile_cols - 1) / tile_cols)
+    val relu = if ir.relu: 1 else: 0
+    tile_cuda_args(values_ptr, args_ptr,
+        [output, left, right, rows, cols, ir.left.cols, tile_rows, tile_cols, ir.inner_step, relu])
+    val launched = session.launch_kernel_args(
+        "processing_tile_gemm", grid, 1, 1, TILE_CUDA_THREADS, 1, 1, args_ptr) == CUDA_SUCCESS
+    raw_free(values_ptr, TILE_CUDA_ARG_BYTES)
+    raw_free(args_ptr, TILE_CUDA_ARG_BYTES)
+    if not launched:
+        session.quarantine_completion_unknown()
+        return tile_cuda_failure("cuda-tile-launch-completion-unknown", true, true, identity)
+    if session.sync() != CUDA_SUCCESS:
+        return tile_cuda_failure("cuda-tile-completion-unknown", true, true, identity)
+    val count = rows * cols
+    val byte_count = count * 4
+    val host = raw_alloc(byte_count)
+    if host == 0:
+        return tile_cuda_failure("cuda-tile-readback-allocation-failed", true, false, identity)
+    val copied = cuda_memcpy_dtoh(host, output, byte_count) == CUDA_SUCCESS
+    val words: [u32] = if copied: raw_read_u32s(host, count) else: []
+    raw_free(host, byte_count)
+    if words.len().to_i64() != count:
+        return tile_cuda_failure("cuda-tile-readback-failed", true, false, identity)
+    var values: [f32] = []
+    for word in words:
+        values.push(f32_from_bits(word))
+    ProcessingCudaTileResult(completed: true, submitted: true, device_origin: true,
+        completion_unknown: false, device_identity: identity, reason: "ok", values: values)
+
+fn processing_tile_gemm_execute_cuda_with_executor(executor: ProcessingCudaTileExecutor,
+                                                   ir: ProcessingTileGemmIr) -> ProcessingCudaTileResult:
+    val valid = processing_tile_gemm_validate(ir)
+    if not valid.valid:
+        return tile_cuda_failure(valid.reason, false, false, 0)
+    if ir.left.rows == 0 or ir.right.cols == 0:
+        return ProcessingCudaTileResult(completed: true, submitted: false, device_origin: false,
+            completion_unknown: false, device_identity: 0, reason: "no-op", values: [])
+    if ir.left.cols > TILE_CUDA_MAX_INPUT_VALUES / ir.left.rows or
+        ir.right.rows > TILE_CUDA_MAX_INPUT_VALUES / ir.right.cols:
+        return tile_cuda_failure("cuda-tile-input-limit", false, false, 0)
+    val prepared = executor.prepare()
+    if prepared != "ok":
+        return tile_cuda_failure(prepared, false, executor.session.completion_unknown, 0)
+    val identity = cuda_device_identity(executor.session.device)
+    if identity <= 0:
+        return tile_cuda_failure("cuda-tile-device-identity-unavailable", false, false, 0)
+
+    val left = if ir.left.cols > 0: tile_cuda_upload(executor.session, ir.left) else: 0
+    val right = if ir.left.cols > 0: tile_cuda_upload(executor.session, ir.right) else: 0
+    val output = executor.session.alloc(ir.left.rows * ir.right.cols * 4)
+    val result = if output <= 0 or (ir.left.cols > 0 and (left <= 0 or right <= 0)):
+        tile_cuda_failure("cuda-tile-buffer-allocation-or-upload-failed", false, false, identity)
+    else:
+        tile_cuda_dispatch(executor.session, ir, left, right, output, identity)
+    if not result.completion_unknown:
+        executor.session.free(left)
+        executor.session.free(right)
+        executor.session.free(output)
+    result
+
+export ProcessingCudaTileExecutor, ProcessingCudaTileResult
+export processing_tile_gemm_execute_cuda_with_executor

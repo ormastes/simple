@@ -65,6 +65,17 @@ pub enum LowerError {
     )]
     OptionalCast { target: String },
 
+    /// A method call on a `Result<T, E>` value naming a method that neither
+    /// `Result` nor any user `impl`/trait declares. Without this the call
+    /// resolved to nothing and yielded the `<value:0xffffffffffffffff>`
+    /// sentinel at runtime. The strict marker keeps the JIT catch site from
+    /// demoting it to the interpreter.
+    /// doc/08_tracking/bug/method_call_on_result_returns_garbage_sentinel_2026-09-06.md
+    #[error(
+        "SIMPLE_JIT_STRICT: no method `{method}` on `Result<..>`; unwrap or match the Result first (e.g. `r.unwrap().{method}(..)` or `match r: Ok(v): ... Err(e): ...`)"
+    )]
+    ResultMethodNotFound { method: String },
+
     /// An untyped value (unannotated parameter or return) reached a typed use
     /// outside `unsafe` / script mode. A warning by default; an error under
     /// `SIMPLE_STRICT_ANY=1`, where the strict marker keeps the JIT catch site
@@ -194,6 +205,14 @@ pub enum LowerError {
         span: Span,
         /// All collected warnings (for detailed diagnostics)
         all_warnings: MemoryWarningCollector,
+    },
+
+    /// Declaring a user type (`struct`, `class`, `enum`, `trait`, `type` alias,
+    /// etc.) with a built-in type name (owner decision 2026-11-29).
+    #[error("SIMPLE_JIT_STRICT: cannot declare {kind} `{name}`: `{name}` is a built-in type name and cannot be shadowed")]
+    BuiltinTypeRedeclaration {
+        kind: &'static str,
+        name: String,
     },
 }
 
