@@ -1,0 +1,192 @@
+# @cover src/lib/common/ui/embedded_runtime.spl 90%
+# @tag: unit, ui, mobile, embedded_runtime, contracts
+
+use std.spec.{describe, it, expect, step}
+use common.ui.embedded_runtime.{
+    EMBEDDED_RUNTIME_ABI_VERSION,
+    EmbeddedExecutionMode,
+    MobilePlatformTarget,
+    MobileGuiBackendKind,
+    AppConfig,
+    AppSession,
+    AppEvent,
+    EventResult,
+    FrameRequest,
+    FrameResult,
+    SuspendResult,
+    ResumeResult,
+    StateSnapshot,
+    EmbeddedApplication,
+    app_config_new,
+    app_session_new,
+    app_event_new,
+    event_result_new,
+    frame_request_new,
+    frame_result_ok,
+    frame_result_err,
+    suspend_result_new,
+    resume_result_new,
+    state_snapshot_new,
+    embedded_execution_allowed_for_store,
+    embedded_execution_mode_label,
+    mobile_platform_target_label,
+    mobile_gui_backend_label
+}
+
+class StubEmbeddedApp:
+    var count: i64
+    var suspended: bool
+    var shut_down: bool
+
+    static fn new() -> StubEmbeddedApp:
+        StubEmbeddedApp(count: 0, suspended: false, shut_down: false)
+
+impl EmbeddedApplication for StubEmbeddedApp:
+    fn initialize(config: AppConfig) -> AppSession:
+        app_session_new(42, config, true)
+
+    fn dispatch(event: AppEvent) -> EventResult:
+        if event.event_kind == "tap":
+            return event_result_new(true, true, "count=1", "increment")
+        event_result_new(false, false, "count=0", "")
+
+    fn render(request: FrameRequest) -> FrameResult:
+        frame_result_ok(request.frame_index, 1, 12)
+
+    fn suspend() -> SuspendResult:
+        suspend_result_new(true, true, "snap-1")
+
+    fn resume() -> ResumeResult:
+        resume_result_new(true, true, "snap-1")
+
+    fn save_state() -> StateSnapshot:
+        state_snapshot_new("com.simple.demo", 7, "count=1")
+
+    fn shutdown():
+        pass_do_nothing
+
+describe "embedded runtime ABI constants and labels":
+    it "pins EMBEDDED_RUNTIME_ABI_VERSION to 1":
+        step("Verify embedded runtime ABI version constant")
+        expect(EMBEDDED_RUNTIME_ABI_VERSION).to_equal(1)
+
+    it "formats execution mode, platform target, and GUI backend labels":
+        step("Verify stable lowercase label helpers")
+        expect(embedded_execution_mode_label(EmbeddedExecutionMode.SubprocessInterpreter)).to_equal("subprocess-interpreter")
+        expect(embedded_execution_mode_label(EmbeddedExecutionMode.InProcessInterpreter)).to_equal("in-process-interpreter")
+        expect(embedded_execution_mode_label(EmbeddedExecutionMode.AotCompiled)).to_equal("aot-compiled")
+        expect(embedded_execution_mode_label(EmbeddedExecutionMode.WasmInterpreter)).to_equal("wasm-interpreter")
+
+        expect(mobile_platform_target_label(MobilePlatformTarget.Android)).to_equal("android")
+        expect(mobile_platform_target_label(MobilePlatformTarget.Ios)).to_equal("ios")
+        expect(mobile_platform_target_label(MobilePlatformTarget.Desktop)).to_equal("desktop")
+        expect(mobile_platform_target_label(MobilePlatformTarget.SimpleOs)).to_equal("simpleos")
+
+        expect(mobile_gui_backend_label(MobileGuiBackendKind.TauriWebView)).to_equal("tauri-webview")
+        expect(mobile_gui_backend_label(MobileGuiBackendKind.PureSimpleVulkan)).to_equal("pure-simple-vulkan")
+        expect(mobile_gui_backend_label(MobileGuiBackendKind.PureSimpleMetal)).to_equal("pure-simple-metal")
+        expect(mobile_gui_backend_label(MobileGuiBackendKind.PureSimpleWasm)).to_equal("pure-simple-wasm")
+        expect(mobile_gui_backend_label(MobileGuiBackendKind.SoftwareCpu)).to_equal("software-cpu")
+
+describe "embedded runtime constructors and store policy":
+    it "normalizes non-positive dimensions and scale in app_config_new":
+        step("Construct AppConfig with default clamping and valid dimensions")
+        val cfg = app_config_new(
+            "com.simple.example",
+            "src/main.spl",
+            MobilePlatformTarget.Ios,
+            MobileGuiBackendKind.PureSimpleMetal,
+            EmbeddedExecutionMode.AotCompiled,
+            0,
+            -10,
+            0
+        )
+        expect(cfg.width).to_equal(1)
+        expect(cfg.height).to_equal(1)
+        expect(cfg.scale_permille).to_equal(1000)
+
+        val valid_cfg = app_config_new(
+            "com.simple.example",
+            "src/main.spl",
+            MobilePlatformTarget.Android,
+            MobileGuiBackendKind.PureSimpleVulkan,
+            EmbeddedExecutionMode.InProcessInterpreter,
+            1080,
+            2400,
+            2750
+        )
+        expect(valid_cfg.width).to_equal(1080)
+        expect(valid_cfg.height).to_equal(2400)
+        expect(valid_cfg.scale_permille).to_equal(2750)
+
+    it "enforces store execution policy disallowing SubprocessInterpreter on iOS and Android":
+        step("Check embedded_execution_allowed_for_store across platforms and modes")
+        expect(embedded_execution_allowed_for_store(MobilePlatformTarget.Ios, EmbeddedExecutionMode.SubprocessInterpreter)).to_equal(false)
+        expect(embedded_execution_allowed_for_store(MobilePlatformTarget.Ios, EmbeddedExecutionMode.InProcessInterpreter)).to_equal(true)
+        expect(embedded_execution_allowed_for_store(MobilePlatformTarget.Ios, EmbeddedExecutionMode.AotCompiled)).to_equal(true)
+        expect(embedded_execution_allowed_for_store(MobilePlatformTarget.Ios, EmbeddedExecutionMode.WasmInterpreter)).to_equal(true)
+
+        expect(embedded_execution_allowed_for_store(MobilePlatformTarget.Android, EmbeddedExecutionMode.SubprocessInterpreter)).to_equal(false)
+        expect(embedded_execution_allowed_for_store(MobilePlatformTarget.Android, EmbeddedExecutionMode.InProcessInterpreter)).to_equal(true)
+        expect(embedded_execution_allowed_for_store(MobilePlatformTarget.Android, EmbeddedExecutionMode.AotCompiled)).to_equal(true)
+        expect(embedded_execution_allowed_for_store(MobilePlatformTarget.Android, EmbeddedExecutionMode.WasmInterpreter)).to_equal(true)
+
+        expect(embedded_execution_allowed_for_store(MobilePlatformTarget.Desktop, EmbeddedExecutionMode.SubprocessInterpreter)).to_equal(true)
+        expect(embedded_execution_allowed_for_store(MobilePlatformTarget.SimpleOs, EmbeddedExecutionMode.SubprocessInterpreter)).to_equal(false)
+        expect(embedded_execution_allowed_for_store(MobilePlatformTarget.SimpleOs, EmbeddedExecutionMode.AotCompiled)).to_equal(true)
+
+describe "EmbeddedApplication trait lifecycle":
+    it "drives initialize, dispatch, render, suspend, resume, save_state, and shutdown":
+        step("Exercise full EmbeddedApplication trait cycle on StubEmbeddedApp")
+        val app = StubEmbeddedApp.new()
+        val cfg = app_config_new(
+            "com.simple.demo",
+            "src/main.spl",
+            MobilePlatformTarget.Ios,
+            MobileGuiBackendKind.PureSimpleMetal,
+            EmbeddedExecutionMode.AotCompiled,
+            390,
+            844,
+            3000
+        )
+        val session = app.initialize(cfg)
+        expect(session.session_id).to_equal(42)
+        expect(session.abi_version).to_equal(1)
+        expect(session.initialized).to_equal(true)
+        expect(session.suspended).to_equal(false)
+
+        val ev = app_event_new("tap", "btn_inc", "{}", 120, 400, 1000)
+        val ev_res = app.dispatch(ev)
+        expect(ev_res.handled).to_equal(true)
+        expect(ev_res.dirty).to_equal(true)
+        expect(ev_res.next_state).to_equal("count=1")
+        expect(ev_res.action_name).to_equal("increment")
+
+        val req = frame_request_new(session.session_id, 5, 390, 844, 3000, 1016)
+        val frame = app.render(req)
+        expect(frame.rendered).to_equal(true)
+        expect(frame.frame_index).to_equal(5)
+        expect(frame.draw_commands).to_equal(12)
+        expect(frame.error_message).to_equal("")
+
+        val err_frame = frame_result_err(6, "surface lost")
+        expect(err_frame.rendered).to_equal(false)
+        expect(err_frame.error_message).to_equal("surface lost")
+
+        val susp = app.suspend()
+        expect(susp.suspended).to_equal(true)
+        expect(susp.state_saved).to_equal(true)
+        expect(susp.snapshot_token).to_equal("snap-1")
+
+        val res = app.resume()
+        expect(res.resumed).to_equal(true)
+        expect(res.needs_redraw).to_equal(true)
+        expect(res.restored_token).to_equal("snap-1")
+
+        val snap = app.save_state()
+        expect(snap.abi_version).to_equal(1)
+        expect(snap.app_id).to_equal("com.simple.demo")
+        expect(snap.revision).to_equal(7)
+        expect(snap.payload).to_equal("count=1")
+
+        app.shutdown()
