@@ -406,6 +406,60 @@ fn pa_cost_src() -> text:
         ""
     ].join("\n")
 
+# The other `@cost` spellings the contract parser reads (none leaves an
+# unproved contract), plus `t1`, whose outer loop runs over a call result the
+# typed HIR cannot size, so only the line scan reports its repeated lookup,
+# and `t2`, whose lookup the typed HIR charges.
+fn pa_cost2_src() -> text:
+    [
+        "@cost(work: \"1\", strict: true)",
+        "fn s1(items: [i64]) -> i64:",
+        "    items.len()",
+        "",
+        "@cost(work: \"constant\", strict=true)",
+        "fn s2(items: [i64]) -> i64:",
+        "    items.len()",
+        "",
+        "@cost(work: \"O(n*n)\")",
+        "@cost(work: \"quadratic\")",
+        "@cost(work: \"O(n*log(n))\")",
+        "@cost(work: \"nlogn\")",
+        "@cost(work: \"O(n)\")",
+        "@cost(tag: fast)",
+        "fn s3(items: [i64]) -> i64:",
+        "    items.len()",
+        "",
+        "fn mk(n: i64) -> [i64]:",
+        "    [n]",
+        "",
+        "fn t1(n: i64, records: [i64]) -> i64:",
+        "    var hits = 0",
+        "    for k in mk(n):",
+        "        if records.contains(k):",
+        "            hits = hits + 1",
+        "    hits",
+        "",
+        "fn t2(keys: [i64], records: [i64], f: fn(i64) -> i64) -> i64:",
+        "    var hits = 0",
+        "    for k in keys:",
+        "        if records.contains(f(k)):",
+        "            hits = hits + 1",
+        "    hits",
+        ""
+    ].join("\n")
+
+# A map loop whose push passes its value by name: the line scan sees a map
+# idiom, but the typed-HIR site does not match a positional push.
+fn pa_named_src() -> text:
+    [
+        "fn named(xs: [i64]) -> [i64]:",
+        "    var out: [i64] = []",
+        "    for x in xs:",
+        "        out.push(value: x + 1)",
+        "    out",
+        ""
+    ].join("\n")
+
 # One function `g` and top-level statements; `last` is the final statement.
 fn pa_top_src(last: text) -> text:
     [
@@ -739,6 +793,17 @@ describe "map idiom safety obligations from the typed-HIR site":
         expect(pa_find(findings, "PERF-FIX-001:body_not_push:22").?).to_equal(false)
         expect(pa_find(findings, "PERF-FIX-001:seeded_builder:32").?).to_equal(false)
 
+    it "refuses the rewrite when the typed-HIR loop body is not a positional push":
+        # @req REQ-PA-S06
+        # @capture(statistics): PERF-FIX-001 message of the named-argument push
+        step("Analyse named, whose map loop pushes with a named argument, under perf-fast")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pa_named.spl", pa_named_src(), PerfLintProfile.PerfFast)
+        val fix = pa_find(findings, "PERF-FIX-001:named:2")
+        expect(fix.?).to_equal(true)
+        expect(fix.unwrap().message).to_contain("(S06)")
+        expect(fix.unwrap().message).to_contain("unknown callback runtime effect blocks safe conversion (S11)")
+
     it "judges a second loop on a shadowed builder by its own loop, never by the first pair":
         # @req REQ-PA-S11
         # @capture(statistics): map-idiom finding ids and messages per function
@@ -794,6 +859,20 @@ describe "findings kept from the HIR pipeline":
             "PERF-CONTRACT-002@pa_cost.spl#c_lin"
         ])
         expect(pa_find(findings, "PERF-CONTRACT-002@pa_cost.spl#c_lin").unwrap().message).to_contain("io_calls")
+
+    it "reads every bound spelling and keeps the line-scan cost finding only where the typed HIR has none":
+        # @req REQ-PA-C09
+        # @capture(statistics): contract and PERF-COST-001 finding ids of the second @cost file
+        step("Analyse functions declaring 1, constant, O(n*n), quadratic, O(n*log(n)), nlogn, O(n) and an unquoted @cost")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pa_cost2.spl", pa_cost2_src(), PerfLintProfile.Perf)
+        var contract_ids: [text] = []
+        for f in findings:
+            if f.rule_code.starts_with("PERF-CONTRACT-"):
+                contract_ids.push(f.stable_occurrence_id)
+        expect(contract_ids).to_equal([])
+        step("The lookup over a call result is reported by the line scan; the typed-HIR one is not repeated")
+        expect(pa_cost_ids(findings)).to_equal(["t2:PERF-COST-001", "PERF-COST-001@pa_cost2.spl#t1/24"])
 
     it "keeps both the lazy-view allocation and cost findings":
         # @req REQ-PA-C11
