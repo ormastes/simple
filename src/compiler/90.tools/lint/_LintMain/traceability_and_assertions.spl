@@ -360,9 +360,16 @@ impl Linter:
 
     me check_spipe_example_bodies(path: String, lines: [String]):
         val asserting_helpers = collect_asserting_helpers(lines)
+        var in_triple_quote = false
         var i = 0
         while i < lines.len():
             val line = lines[i]
+            val was_in_triple_quote = in_triple_quote
+            in_triple_quote = _next_triple_quote_state(line, in_triple_quote)
+            if was_in_triple_quote:
+                i = i + 1
+                continue
+
             val trimmed = line.trim()
             if not (trimmed.starts_with("it \"") or trimmed.starts_with("slow_it \"")):
                 i = i + 1
@@ -371,13 +378,19 @@ impl Linter:
             val header_indent = indent_width(line)
             var j = i + 1
             var body: [String] = []
+            var body_in_triple_quote = in_triple_quote
             while j < lines.len():
                 val body_line = lines[j]
                 val body_trimmed = body_line.trim()
-                if body_trimmed != "" and not body_trimmed.starts_with("#") and indent_width(body_line) <= header_indent:
+                val body_was_in_triple_quote = body_in_triple_quote
+                val next_body_tq = _next_triple_quote_state(body_line, body_in_triple_quote)
+                if not body_was_in_triple_quote and body_trimmed != "" and not body_trimmed.starts_with("#") and indent_width(body_line) <= header_indent:
                     break
-                body.push(body_line)
+                body_in_triple_quote = next_body_tq
+                if not body_was_in_triple_quote:
+                    body.push(body_line)
                 j = j + 1
+            in_triple_quote = body_in_triple_quote
 
             var statements: [String] = []
             for body_line in body:
@@ -712,6 +725,44 @@ fn statement_has_direct_assertion(normalized: String, trimmed_stmt: String) -> b
         return true
     has_assertion_family_call(normalized)
 
+fn _next_triple_quote_state(line: String, in_triple_quote: bool) -> bool:
+    var active = in_triple_quote
+    val n = line.len()
+    if not active and line.trim().starts_with("#"):
+        return false
+    var in_single_quote = false
+    var i = 0
+    while i < n:
+        val ch = line.slice(i, i + 1)
+        if active:
+            if ch == "\\":
+                i = i + 2
+                continue
+            if i + 3 <= n and line.slice(i, i + 3) == "\"\"\"":
+                active = false
+                i = i + 3
+                continue
+            i = i + 1
+            continue
+        if in_single_quote:
+            if ch == "\\":
+                i = i + 2
+                continue
+            if ch == "\"":
+                in_single_quote = false
+            i = i + 1
+            continue
+        if ch == "#":
+            break
+        if i + 3 <= n and line.slice(i, i + 3) == "\"\"\"":
+            active = true
+            i = i + 3
+            continue
+        if ch == "\"":
+            in_single_quote = true
+        i = i + 1
+    active
+
 # Names of fn/me definitions in THIS file whose body reaches an assertion,
 # transitively. Spec files routinely wrap `expect(...)` in a file-local
 # `check`/`verify` helper; calling such a helper IS an assertion.
@@ -721,9 +772,15 @@ fn collect_asserting_helpers(lines: [String]) -> Dict<String, bool>:
     var calls: [[String]] = []
     var local_names: Dict<String, bool> = {}
 
+    var in_triple_quote = false
     var i = 0
     while i < lines.len():
         val line = lines[i]
+        val was_in_triple_quote = in_triple_quote
+        in_triple_quote = _next_triple_quote_state(line, in_triple_quote)
+        if was_in_triple_quote:
+            i = i + 1
+            continue
         val trimmed = line.trim()
         if not (trimmed.starts_with("fn ") or trimmed.starts_with("me ")):
             i = i + 1
@@ -742,12 +799,16 @@ fn collect_asserting_helpers(lines: [String]) -> Dict<String, bool>:
         var body_direct = false
         var body_calls: [String] = []
         var body_call_set: Dict<String, bool> = {}
+        var body_in_triple_quote = in_triple_quote
         while j < lines.len():
             val body_line = lines[j]
             val body_trimmed = body_line.trim()
-            if body_trimmed != "" and not body_trimmed.starts_with("#") and indent_width(body_line) <= header_indent:
+            val body_was_in_triple_quote = body_in_triple_quote
+            val next_body_tq = _next_triple_quote_state(body_line, body_in_triple_quote)
+            if not body_was_in_triple_quote and body_trimmed != "" and not body_trimmed.starts_with("#") and indent_width(body_line) <= header_indent:
                 break
-            if body_trimmed != "" and not body_trimmed.starts_with("#"):
+            body_in_triple_quote = next_body_tq
+            if not body_was_in_triple_quote and body_trimmed != "" and not body_trimmed.starts_with("#"):
                 val body_norm = normalize_lint_line(body_trimmed)
                 if statement_has_direct_assertion(body_norm, body_trimmed):
                     body_direct = true
@@ -756,6 +817,7 @@ fn collect_asserting_helpers(lines: [String]) -> Dict<String, bool>:
                         body_call_set[called_name] = true
                         body_calls.push(called_name)
             j = j + 1
+        in_triple_quote = body_in_triple_quote
 
         names.push(name)
         local_names[name] = true
