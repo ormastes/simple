@@ -1156,16 +1156,11 @@ pub(crate) fn call_value_as_callable_once(
         }
         // `instantiate_class` has no pre-evaluated-values entry; a constructor
         // bound under a name that ALSO has module-fn overloads (the only way
-        // `pre` is set here) is not a shape the loader produces.
-        Value::Constructor { class_name } => Ok(Some(core::instantiate_class(
-            &class_name,
-            args,
-            env,
-            functions,
-            classes,
-            enums,
-            impl_methods,
-        )?)),
+        // `pre` is set here) fails closed instead of re-evaluating `args`.
+        Value::Constructor { class_name } => {
+            refuse_reevaluation(&class_name, "constructor value", pre)?;
+            Ok(Some(core::instantiate_class(&class_name, args, env, functions, classes, enums, impl_methods)?))
+        }
         // Calling a generator returns the next yielded value (or Nil if exhausted)
         Value::Generator(gen) => Ok(Some(gen.next().unwrap_or(Value::Nil))),
         Value::NativeFunction(native) => {
@@ -1283,6 +1278,20 @@ impl Drop for PhaseGuard {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Fail closed when a dispatch arm that only takes unevaluated `args` is
+/// reached after the Priority-4 overload probe already evaluated them:
+/// running the arm would evaluate every argument expression a second time.
+/// Bug: seed_call_arg_double_eval_after_overload_probe_2026-11-28.
+fn refuse_reevaluation(name: &str, arm: &str, pre: &Option<Vec<Value>>) -> Result<(), CompileError> {
+    debug_assert!(pre.is_none(), "call `{name}` reached the {arm} arm with pre-evaluated arguments");
+    if pre.is_some() {
+        return Err(CompileError::semantic(format!(
+            "internal: call `{name}` reached the {arm} dispatch arm after its arguments were already evaluated; refusing to evaluate them twice [seed_call_arg_double_eval_after_overload_probe]"
+        )));
+    }
+    Ok(())
+}
+
 fn evaluate_identifier_user_call(
     name: &String,
     args: &[Argument],
@@ -1293,6 +1302,10 @@ fn evaluate_identifier_user_call(
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
     use crate::perf_counters::{self as pc, phase_end, phase_start};
+    // Side-effecting indices on argument places run once, here, so every
+    // priority below (overload probe included) sees pure arguments.
+    let frozen_args = core::freeze_argument_places(args, env, functions, classes, enums, impl_methods)?;
+    let args: &[Argument] = &frozen_args;
     let t = phase_start();
 
     // Priority 3.9: a LEXICAL local bound to a callable (`val resolve =
@@ -1531,11 +1544,15 @@ fn evaluate_identifier_user_call(
     }
 
     // `pre_evaluated` can still be set below only when `name` has module-fn
-    // overloads but no flat-map entry; Priority 6 consumes it. The bitfield /
-    // class-constructor / context / aliased-extern arms take names that are
-    // never module fns, so they cannot be reached with it set.
+    // overloads but no flat-map entry; Priority 6 consumes it. The mock,
+    // bitfield, class-constructor, context and aliased-extern arms take the
+    // unevaluated `args`, so they fail closed if reached with it set rather
+    // than evaluating the arguments a second time.
 
     // Try mock library
+    if mock::MOCK_BUILTIN_NAMES.contains(&name.as_str()) {
+        refuse_reevaluation(name, "mock builtin", &pre_evaluated)?;
+    }
     if let Some(result) = mock::eval_mock_builtin(name, args, env, functions, classes, enums, impl_methods)? {
         return Ok(result);
     }
@@ -1557,6 +1574,7 @@ fn evaluate_identifier_user_call(
     // Check bitfield constructors (e.g., Flags(raw) instantiation)
     let is_bitfield = BITFIELDS.with(|cell| cell.borrow().contains_key(name));
     if is_bitfield {
+        refuse_reevaluation(name, "bitfield constructor", &pre_evaluated)?;
         return core::bitfield_support::instantiate_bitfield_from_args(
             name,
             args,
@@ -1570,12 +1588,14 @@ fn evaluate_identifier_user_call(
 
     // Check class constructors (e.g., MyClass() instantiation)
     if classes.contains_key(name) {
+        refuse_reevaluation(name, "class constructor", &pre_evaluated)?;
         return core::instantiate_class(name, args, env, functions, classes, enums, impl_methods);
     }
 
     // Check context object
     let context_obj = CONTEXT_OBJECT.with(|cell| cell.borrow().clone());
     if let Some(ctx) = context_obj {
+        refuse_reevaluation(name, "context method", &pre_evaluated)?;
         return dispatch_context_method(&ctx, name, args, env, functions, classes, enums, impl_methods);
     }
 
@@ -1584,6 +1604,7 @@ fn evaluate_identifier_user_call(
     // module's recorded import binding to the extern it names.
     // Bug: seed_interpreter_aliased_extern_import_not_found_2026_10_19.
     if let Some(target) = aliased_extern_target(name) {
+        refuse_reevaluation(name, "aliased extern", &pre_evaluated)?;
         return call_extern_function(&target, args, env, functions, classes, enums, impl_methods);
     }
 
