@@ -47,6 +47,30 @@ on:
         description: Approved producer binary SHA256 (required for native_gnu_only)
         default: ""
         type: string
+      producer_run:
+        description: Optional approved producer run ID; requires all artifact pins
+        default: ""
+        type: string
+      producer_artifact_id:
+        description: Approved immutable artifact ID for producer_run
+        default: ""
+        type: string
+      producer_artifact_name:
+        description: Exact approved artifact name for producer_run
+        default: ""
+        type: string
+      producer_source:
+        description: Approved full source SHA for producer_run
+        default: ""
+        type: string
+      producer_phase:
+        description: Approved producer phase (3 or 4) for producer_run
+        default: ""
+        type: string
+      producer_workflow:
+        description: Exact approved producer workflow path
+        default: .github/workflows/phase-ladder.yml
+        type: string
       cross_only:
         description: Build only MinGW tools with the qualified MSVC-hosted producer
         default: false
@@ -129,6 +153,14 @@ jobs:
       EXE_SUFFIX: ${{ startsWith(matrix.platform, 'windows-') && '.exe' || '' }}
       SIMPLE_NO_STUB_FALLBACK: '1'
       APPROVED_PRODUCER_SHA256: ${{ inputs.producer_sha256 || '' }}
+      PIN_RUN: ${{ inputs.producer_run || '' }}
+      PIN_ARTIFACT: ${{ inputs.producer_artifact_id || '' }}
+      PIN_ARTIFACT_NAME: ${{ inputs.producer_artifact_name || '' }}
+      PIN_SOURCE: ${{ inputs.producer_source || '' }}
+      PIN_SHA256: ${{ inputs.producer_sha256 || '' }}
+      PIN_PHASE: ${{ inputs.producer_phase || '' }}
+      PIN_PLATFORM: ${{ endsWith(matrix.platform, '-msvc-to-mingw') && 'windows-x86_64-msvc' || matrix.platform }}
+      PIN_WORKFLOW: ${{ inputs.producer_workflow || '.github/workflows/phase-ladder.yml' }}
       RUST_LOG: error
       MSVC_LLVM_ROOT: ${{ github.workspace }}\.toolchains\clang+llvm-23.1.1-x86_64-pc-windows-msvc
       MSVC_LLVM_SHA256: c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462
@@ -157,6 +189,10 @@ jobs:
           fi
           if [ -n "$APPROVED_PRODUCER_SHA256" ] && ! [[ "$APPROVED_PRODUCER_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
             echo 'producer_sha256 must be a full lowercase SHA256' >&2
+            exit 2
+          fi
+          if [ -z "$PIN_RUN" ] && [ -n "$PIN_ARTIFACT$PIN_ARTIFACT_NAME$PIN_SOURCE$PIN_PHASE" ]; then
+            echo 'Artifact pins require producer_run' >&2
             exit 2
           fi
       - name: Verify binary acceptance harness
@@ -238,6 +274,22 @@ jobs:
         run: |
           sh scripts/check/check-bootstrap-windows-c-admission.shs \
             "$(cygpath -u "$CC")" "$PWD/build/phase4-tools/evidence/windows-c-admission"
+      - name: Verify approved producer artifact metadata
+        if: inputs.producer_run != ''
+        run: python scripts/check/phase4-approved-producer-artifact.py metadata
+      - name: Download exact approved producer artifact
+        if: inputs.producer_run != ''
+        uses: actions/download-artifact@v5
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.producer_run }}
+          artifact-ids: ${{ inputs.producer_artifact_id }}
+          merge-multiple: true
+          path: build/phase4-tools/pinned-producer
+      - name: Verify and restore approved producer bytes
+        if: inputs.producer_run != ''
+        run: python scripts/check/phase4-approved-producer-artifact.py restore
       - name: Resolve a qualified Phase 3 or newer producer
         env:
           PRODUCER_REF: ${{ inputs.producer_ref || github.base_ref || github.ref_name }}
@@ -246,7 +298,13 @@ jobs:
             . scripts/setup/windows-gitbash-bootstrap-env.shs
           fi
           mkdir -p build/phase4-tools/{in,lane,evidence,artifacts}
-          GITHUB_REF_NAME="$PRODUCER_REF" sh scripts/bootstrap/phase-ladder-resume.shs build/phase4-tools/in "$PRODUCER_PLATFORM"
+          if [ -n "$PIN_RUN" ]; then
+            # Artifact metadata and exact bytes were checked by the preceding
+            # owners. Keep the canonical Hello gate; prohibit release fallback.
+            export SIMPLE_BOOTSTRAP_COMPILER=local
+          else
+            GITHUB_REF_NAME="$PRODUCER_REF" sh scripts/bootstrap/phase-ladder-resume.shs build/phase4-tools/in "$PRODUCER_PLATFORM"
+          fi
           for phase in 3 4; do
             handoff="build/phase4-tools/in/$PRODUCER_PLATFORM-p$phase/simple$EXE_SUFFIX"
             if [ -s "$handoff" ]; then
