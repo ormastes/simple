@@ -64,6 +64,8 @@ The [binding snapshot receipt](evidence/processing_binding_snapshot_cpu_2026-11-
 
 The [host cutover receipt](evidence/processing_ready_cpu_cuda_hybrid_cutover_2026-11-30.sdn) verifies CPU → CUDA Hybrid → CPU with one ready scope. It consumes each departing reduction through its exact ticket before retiring the former environment lease. CUDA Hybrid refuses the CPU-only Tile store at preparation, and the returning CPU owner completes that store while preserving the original backing.
 
+The [signed CPU deployment receipt](evidence/processing_signed_cpu_deployment_cutover_2026-11-30.sdn) follows one SOSIX ready scope through three externally signed CPU publications. The first departing owner delivers the exact U32 reduction sum `8589934590` and the second delivers the exact Tile GEMM value `10.0` through their original tickets. The fixture also rejects a foreign publication token with the same numeric ID, blocks retirement while a ticket is retained, and drains the last accepted result after shutdown closes admission. Signed transitions to a different backend remain a separate qualification gate.
+
 ### Collection source qualification
 
 Extend the DF operator matrix with arrays, the standard mutable record list, a project class with the same layout, a project source that mirrors a standard-library path, a borrowed view, and a stateful iterator. Check receiver evaluation count, visit order, the declared result schema, diagnostic behavior, and O0 versus optimized parity. Add an iterator trace for the first element, each step, and an explicit bound. Check that inferred field reads on a mutable or borrowed source require proof before the planner may use direct-array recipes.
