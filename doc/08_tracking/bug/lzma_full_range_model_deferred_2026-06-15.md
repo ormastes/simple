@@ -95,3 +95,29 @@ f7640d20a458):
   model lands. Implementing it (~2000+ lines of arithmetic-coding work) is out
   of scope for a P3 traverse lane, so the row stays OPEN and the deferral
   stays honest.
+
+---
+
+## 2026-11-30 — lane p3-x5 probe (not fixed; time box exhausted)
+
+**Verdict: OPEN.** This is a scoping finding only; the time box ran out before
+any implementation. The probe went through
+`C:/dev/keep/seeds/simple-local-20261127l.exe run`, called
+`std.common.compress.lzma2_xz_format.lzma2_decompress_xz`, and used host
+`/ucrt64/bin/xz` as the reference. The non-typed LZMA2 decoder already decodes
+real xz streams byte for byte, including LZMA-compressed chunks with the
+literal, match and rep range model:
+
+- `xz -6` of an 8000-byte skewed-alphabet payload gave `len=8000/8000 same=true`;
+- `xz -0` and `xz -9e` of a 6000-byte word payload both gave `len=6000/6000 same=true`.
+
+So this entry has the same shape as `zstd_fse_compressed_block_deferred_2026-06-15`.
+The full model exists in `lzma2_range_coder.spl`, `lzma2_chunk_decoder.spl` and
+`lzma2_encoder.spl`. What remains is the typed scaffold in
+`typed/lzma2_typed.spl`: its RangeEncoder has no carry cache and there is no
+`lzma2_compress_compressed`.
+
+Next step: delegate the typed decode and encode to the verified module, as the
+zstd fix did. Then commit xz-produced fixtures with a byte-for-byte spec, using
+the payloads in `test/fixtures/compress/zstd/*.raw` and checking them with
+host `xz -d`.
