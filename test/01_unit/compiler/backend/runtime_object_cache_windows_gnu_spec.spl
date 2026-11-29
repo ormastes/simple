@@ -2,7 +2,8 @@ use std.spec.*
 use std.io_runtime.{file_write, file_read, file_exists, file_delete, file_hash_sha256_or_empty, dir_create_all}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
-use compiler.backend.runtime_object_cache.{runtime_object_cache_publish_v1}
+use compiler.backend.runtime_object_cache.{runtime_object_cache_publish_v1,
+    runtime_object_cache_material_v1, runtime_object_cache_key_v1}
 use compiler.backend.runtime_object_cache_windows.{
     runtime_windows_cache_driver_kind_v1,
     runtime_windows_cache_split_args_v1,
@@ -109,6 +110,27 @@ fn _win_gnu_spec_runner(compiler: text, args: [text]) -> (text, text, i64):
     ("", "", 0)
 
 describe "Windows runtime cache driver kind":
+    it "preserves the selected clang identity slot and still binds adjacent drivers":
+        val root = secure_temp_dir(".", "win-gnu-toolchain-").unwrap().replace("\\", "/")
+        val cache = root + "/cache"
+        val compiler = root + "/clang.exe"
+        val adjacent = root + "/clang-22.exe"
+        expect(dir_create_all(cache)).to_equal(true)
+        expect(file_write(compiler, "selected clang")).to_equal(true)
+        expect(file_write(adjacent, "adjacent clang")).to_equal(true)
+        val compiler_digest = file_hash_sha256_or_empty(compiler)
+        val adjacent_digest = file_hash_sha256_or_empty(adjacent)
+        val material = runtime_object_cache_material_v1(compiler_digest, compiler_digest,
+            compiler_digest, [compiler, compiler_digest, "clang-22.exe", adjacent_digest,
+                "clang.exe", compiler_digest]).unwrap()
+        val expected = runtime_object_cache_key_v1(cache, material).unwrap()
+        expect(runtime_windows_cache_toolchain_v1(cache, compiler)).to_equal(expected)
+        expect(file_write(adjacent, "changed adjacent clang")).to_equal(true)
+        val changed = runtime_windows_cache_toolchain_v1(cache, compiler)
+        expect(changed != "").to_equal(true)
+        expect(changed != expected).to_equal(true)
+        dir_remove(root, true)
+
     it "admits clang-cl and the llvm-mingw GNU clang driver":
         expect(runtime_windows_cache_driver_kind_v1("C:/LLVM/bin/clang-cl.exe")).to_equal("cl")
         expect(runtime_windows_cache_driver_kind_v1("C:/Users/u/.simple/toolchains/llvm-mingw-20260922-ucrt-x86_64/bin/clang.exe")).to_equal("gnu")
