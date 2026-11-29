@@ -20,7 +20,7 @@ Executable specification of how typed HIR becomes a cost model in
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/semantics/perf_cost_summary_hir_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -43,9 +43,9 @@ The model-level composition rules are specified in
 ## Compatibility and limitations
 Parameters are the only named sizes: an array, slice or dict parameter is sized
 by its length, a text parameter by its bytes, a function-typed parameter is a
-callback cost parameter. A fixed-size loop over a typed array or a repeated
-array literal is reported as a one-trip constant loop, which is how the
-summarizer currently models loops it cannot count.
+callback cost parameter. A loop over an array literal, a repeated literal or a typed
+array of at most 16 elements is a constant loop with its real trip count; any
+other iterable is a linear scan of its named size.
 
 ## Verification guidance and troubleshooting
 A wrong work text names the HIR construct whose model changed. An unknown term
@@ -190,8 +190,8 @@ expect(hs_work([], hs_one(trivial))).to_equal("2")  # oracle: a one-step then si
    - Expected: hs_work(params, hs_one(hs_for(hs_var(999), body))) equals `"sym_999.length")  # oracle: a bare variable with no known name is named by i... (full value in folded executable source)`
 - Loop over a short literal, over a repeated array and over a typed fixed-size array
    - Expected: hs_work([], hs_one(hs_for(three, body))) equals `"3")  # oracle: a literal with three elements is a three-trip constant loop`
-   - Expected: hs_work([], hs_one(hs_for(repeated, body))) equals `"1")  # oracle: a repeated literal is modeled as one constant trip, the model... (full value in folded executable source)`
-   - Expected: hs_work([], hs_one(hs_for(typed, body))) equals `"1")  # oracle: a typed fixed-size array is also one constant trip`
+   - Expected: hs_work([], hs_one(hs_for(repeated, body))) equals `"10")  # oracle: a literal repeated ten times runs the unit body ten times`
+   - Expected: hs_work([], hs_one(hs_for(typed, body))) equals `"4")  # oracle: a typed array of size four runs the unit body four times`
 - Loop with while and with an unconditional loop
    - Expected: while_res.summary.unresolved_terms equals `["unbounded_while_condition"])  # oracle: a while loop has no modeled bound`
    - Expected: loop_res.summary.unresolved_terms equals `["unbounded_loop_expr"])  # oracle: an unconditional loop has no modeled bound`
@@ -217,10 +217,10 @@ step("Loop over a short literal, over a repeated array and over a typed fixed-si
 val three = hs_expr(HirExprKind.ArrayLit([hs_unit(), hs_unit(), hs_unit()], None))
 expect(hs_work([], hs_one(hs_for(three, body)))).to_equal("3")  # oracle: a literal with three elements is a three-trip constant loop
 val repeated = hs_expr(HirExprKind.ArrayRepeat(hs_unit(), hs_expr(HirExprKind.IntLit(10, None)), None))
-expect(hs_work([], hs_one(hs_for(repeated, body)))).to_equal("1")  # oracle: a repeated literal is modeled as one constant trip, the model does not read its count
+expect(hs_work([], hs_one(hs_for(repeated, body)))).to_equal("10")  # oracle: a literal repeated ten times runs the unit body ten times
 val fixed_type = HirType(kind: HirTypeKind.Array(hs_i64(), Some(4)), span: hs_span(1))
 val typed = HirExpr(kind: HirExprKind.NamedVar(SymbolId(id: 60), "quad"), has_type_: true, type_: fixed_type, span: hs_span(3))
-expect(hs_work([], hs_one(hs_for(typed, body)))).to_equal("1")  # oracle: a typed fixed-size array is also one constant trip
+expect(hs_work([], hs_one(hs_for(typed, body)))).to_equal("4")  # oracle: a typed array of size four runs the unit body four times
 step("Loop with while and with an unconditional loop")
 val while_res = hs_run([], hs_one(hs_expr(HirExprKind.While(hs_expr(HirExprKind.BoolLit(true)), body, None))))
 expect(while_res.summary.unresolved_terms).to_equal(["unbounded_while_condition"])  # oracle: a while loop has no modeled bound
@@ -349,15 +349,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `b7390d3009aab9cb4830e81e0b57721db93677b3b072bc88c870e7ebe8117d28`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `94939c2b1dd9505b85a768c442772e1e022b13a1530ba56e7933cd429a3fd907`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `b7390d3009aab9cb4830e81e0b57721db93677b3b072bc88c870e7ebe8117d28`.
+Source SHA-256: `94939c2b1dd9505b85a768c442772e1e022b13a1530ba56e7933cd429a3fd907`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `b7390d3009aab9cb4830e81e0b57721db93677b3b072bc88c870e7ebe8117d28`  
+Source SHA-256: `94939c2b1dd9505b85a768c442772e1e022b13a1530ba56e7933cd429a3fd907`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **95/100**; effective score: **95/100**; blockers: **0**.
 

@@ -20,7 +20,7 @@ Executable specification of the typed-HIR detectors of the algorithm redesign
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/semantics/algorithm_redesign_advisor_hir_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -204,6 +204,9 @@ expect(count([hv_let(15, hv_arr(), hv_unit()), hv_stmt(hv_for(16, items, hv_bloc
    - Expected: header.len() equals `1)  # oracle: iterating the view in a loop header is an enumeration`
    - Expected: later_let.len() equals `1)  # oracle: a later let that enumerates the view counts like an expression ... (full value in folded executable source)`
    - Expected: later_unnamed[0].findings[0].stable_occurrence_id equals `"PERF-COST-001:lazy_view:subject:view_22")  # oracle: lets that use the view ... (full value in folded executable source)`
+   - Expected: bare_arg.len() equals `1)  # oracle: a view passed bare as an argument is enumerated by the callee, ... (full value in folded executable source)`
+   - Expected: bare_arg_only.len() equals `0)  # oracle: one bare use and an unrelated argument is a single enumeration`
+   - Expected: bare_unnamed[0].findings[0].stable_occurrence_id equals `"PERF-COST-001:lazy_view:subject:lazy_view")  # oracle: an unnamed bare use d... (full value in folded executable source)`
    - Expected: twice_in_loops[0].recomputed_work_bound.rendered_expression equals `"2 * length(outer_loop) * length(items)")  # oracle: two loop-enumerations ar... (full value in folded executable source)`
    - Expected: unnamed_source[0].recomputed_work_bound.rendered_expression equals `"2 * length(items)")  # oracle: when the view source is not a plain variable ... (full value in folded executable source)`
    - Expected: unnamed_source[0].candidate.expected_old_text equals `"val lazy_view = items.iter()")  # oracle: the old text uses the same fallbac... (full value in folded executable source)`
@@ -218,7 +221,7 @@ expect(count([hv_let(15, hv_arr(), hv_unit()), hv_stmt(hv_for(16, items, hv_bloc
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 47 lines folded for reproduction.
+Runnable source: 53 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -251,6 +254,12 @@ val later_let = run([hv_let(22, hv_arr(), view_init), hv_let(23, hv_arr(), hv_ca
 expect(later_let.len()).to_equal(1)  # oracle: a later let that enumerates the view counts like an expression statement
 val later_unnamed = run([hv_let(22, hv_arr(), view_init), hv_let(23, hv_arr(), hv_call(hv_var(22), "collect", [], hv_res(H_COLLECT))), hv_let(24, hv_arr(), hv_call(hv_var(22), "collect", [], hv_res(H_COLLECT)))], "")
 expect(later_unnamed[0].findings[0].stable_occurrence_id).to_equal("PERF-COST-001:lazy_view:subject:view_22")  # oracle: lets that use the view without naming it keep the default name
+val bare_arg = run([hv_let(22, hv_arr(), view_init), pass_a, hv_stmt(hv_call(items, "zip", [view_a], MethodResolution.Unresolved))], "")
+expect(bare_arg.len()).to_equal(1)  # oracle: a view passed bare as an argument is enumerated by the callee, so it counts as a second use
+val bare_arg_only = run([hv_let(22, hv_arr(), view_init), hv_stmt(hv_call(items, "zip", [view_a], MethodResolution.Unresolved)), hv_stmt(hv_call(items, "zip", [hv_named(98, "other")], MethodResolution.Unresolved))], "")
+expect(bare_arg_only.len()).to_equal(0)  # oracle: one bare use and an unrelated argument is a single enumeration
+val bare_unnamed = run([hv_let(22, hv_arr(), view_init), hv_stmt(hv_call(items, "zip", [hv_var(22)], MethodResolution.Unresolved)), pass_a], "")
+expect(bare_unnamed[0].findings[0].stable_occurrence_id).to_equal("PERF-COST-001:lazy_view:subject:lazy_view")  # oracle: an unnamed bare use does not hide the name from the named use
 val twice_in_loops = run([hv_let(22, hv_arr(), view_init), hv_stmt(hv_for(30, hv_named(31, "queries"), hv_block([pass_a]))), hv_stmt(hv_for(32, hv_named(33, "other_queries"), hv_block([pass_a])))], "")
 expect(twice_in_loops[0].recomputed_work_bound.rendered_expression).to_equal("2 * length(outer_loop) * length(items)")  # oracle: two loop-enumerations are charged as two passes per iteration
 val unnamed_source = detect_hir_repeated_lazy_views_v1(hv_fn([hv_param(14, "records")], hv_block([hv_let(22, hv_arr(), hv_call(hv_call(hv_named(14, "records"), "sorted", [], MethodResolution.Unresolved), "iter", [], MethodResolution.Unresolved)), pass_a, pass_a]), ""), "rev-1", "dep-1", "src/views.spl", reg)
@@ -730,15 +739,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `185fe47708ef804491eb1fdd8558d94439e837a3a141012678243823f1dfeb5f`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `1ca041b3068e67d775c417e72575ec23a59ece378650b5e9dac519168da4ea15`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `185fe47708ef804491eb1fdd8558d94439e837a3a141012678243823f1dfeb5f`.
+Source SHA-256: `1ca041b3068e67d775c417e72575ec23a59ece378650b5e9dac519168da4ea15`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `185fe47708ef804491eb1fdd8558d94439e837a3a141012678243823f1dfeb5f`  
+Source SHA-256: `1ca041b3068e67d775c417e72575ec23a59ece378650b5e9dac519168da4ea15`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **97/100**; effective score: **97/100**; blockers: **0**.
 

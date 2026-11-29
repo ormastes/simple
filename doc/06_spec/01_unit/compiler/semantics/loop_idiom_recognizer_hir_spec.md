@@ -20,7 +20,7 @@ Executable specification of the typed-HIR half of the loop-idiom recognizer in
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/semantics/loop_idiom_recognizer_hir_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -173,12 +173,18 @@ expect(clean.has_inner_return).to_equal(false)  # oracle: a builder loop has no 
 - Append an array literal that mentions 40 distinct variables, one of them twice
    - Expected: wide.candidates.len() equals `1)  # oracle: a wide expression is still recognized; only the tracked referen... (full value in folded executable source)`
    - Expected: wide.nodes_visited equals `53)  # oracle: 41 elements plus the array literal, append call and receiver, ... (full value in folded executable source)`
+- Reference the builder only after 33 other distinct variables, in the appended value and in a predicate
+   - Expected: overflow_map.body_references_target_binding is true
+   - Expected: overflow_filter.body_references_target_binding is true
+   - Expected: overflow_transform.body_references_target_binding is true
+   - Expected: crowded_without_builder.body_references_target_binding is true
+   - Expected: small.body_references_target_binding is false
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 20 lines folded for reproduction.
+Runnable source: 39 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -202,6 +208,25 @@ val wide = lh_map_report(lh_expr(HirExprKind.ArrayLit(elements, None)))
 expect(wide.candidates.len()).to_equal(1)  # oracle: a wide expression is still recognized; only the tracked reference list is capped at 32
 expect(wide.raw_idioms[0].transform_preview.unwrap()).to_start_with("[v100, v101, v102")  # oracle: elements render in source order
 expect(wide.nodes_visited).to_equal(53)  # oracle: 41 elements plus the array literal, append call and receiver, loop, iterator, body block and statement, let and its initializer, and the function block and tail make 53
+step("Reference the builder only after 33 other distinct variables, in the appended value and in a predicate")
+var crowd: [HirExpr] = []
+var c = 0
+while c < 33:
+    crowd.push(lh_expr(HirExprKind.Var(SymbolId(id: 200 + c))))
+    c = c + 1
+var with_builder = crowd
+with_builder.push(lh_named_arr(13, "result"))
+val overflow_map = lh_map_report(lh_expr(HirExprKind.ArrayLit(with_builder, None))).raw_idioms[0]
+expect(overflow_map.body_references_target_binding).to_equal(true)  # oracle: once the 32-reference cap is exceeded the list can no longer rule the builder out, so the recognizer must assume it is read (fail closed)
+val crowd_pred = lh_expr(HirExprKind.ArrayLit(with_builder, None))
+val overflow_filter = lh_run(lh_builder_body(lh_block([lh_if_stmt(crowd_pred, [lh_append(lh_named_arr(13, "result"), [lh_arg(lh_named(12, "x"))], lh_appended())])]))).raw_idioms[0]
+expect(overflow_filter.body_references_target_binding).to_equal(true)  # oracle: the same overflow rule applies to the predicate's references
+val overflow_transform = lh_run(lh_builder_body(lh_block([lh_if_stmt(lh_bool(true), [lh_append(lh_named_arr(13, "result"), [lh_arg(lh_expr(HirExprKind.ArrayLit(with_builder, None)))], lh_appended())])]))).raw_idioms[0]
+expect(overflow_transform.body_references_target_binding).to_equal(true)  # oracle: and to the appended value of a filter-map
+val crowded_without_builder = lh_map_report(lh_expr(HirExprKind.ArrayLit(crowd, None))).raw_idioms[0]
+expect(crowded_without_builder.body_references_target_binding).to_equal(true)  # oracle: 33 distinct references already overflow the cap, so even a body that never mentions the builder is treated as possibly reading it
+val small = lh_map_report(lh_expr(HirExprKind.ArrayLit([lh_expr(HirExprKind.Var(SymbolId(id: 200)))], None))).raw_idioms[0]
+expect(small.body_references_target_binding).to_equal(false)  # oracle: below the cap the exact reference list is used, and it does not contain the builder
 ```
 
 </details>
@@ -779,15 +804,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `4ee0f5ea25d6c88d1894b0f6c7dff5c4cd91d499f73c0985671f4265126caeb0`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `c0c8c7d83dd789fcc66d33ad24cc6ce7942fec47620e7dd83e49c253b7c9fe07`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `4ee0f5ea25d6c88d1894b0f6c7dff5c4cd91d499f73c0985671f4265126caeb0`.
+Source SHA-256: `c0c8c7d83dd789fcc66d33ad24cc6ce7942fec47620e7dd83e49c253b7c9fe07`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `4ee0f5ea25d6c88d1894b0f6c7dff5c4cd91d499f73c0985671f4265126caeb0`  
+Source SHA-256: `c0c8c7d83dd789fcc66d33ad24cc6ce7942fec47620e7dd83e49c253b7c9fe07`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **98/100**; effective score: **98/100**; blockers: **0**.
 
