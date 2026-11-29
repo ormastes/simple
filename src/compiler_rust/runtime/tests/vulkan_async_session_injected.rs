@@ -429,17 +429,50 @@ fn injected_snapshots_reject_stale_tokens_and_wrong_sessions() {
 }
 
 #[test]
-fn injected_status_failure_can_recover_without_publishing_a_frame() {
+fn injected_status_failure_releases_only_after_exact_session_quiescence() {
     let _test = TEST_GATE.lock();
     let (device, session) = setup(3, 0);
-    let token = submit(session);
+    let token = rt_vulkan_async_session_acquire(session);
+    let command = rt_vulkan_async_session_command(session, token);
+    let drops = Arc::new(AtomicUsize::new(0));
+    STATE
+        .lock()
+        .compute_commands
+        .get_mut(&command)
+        .unwrap()
+        .buffers
+        .push(Arc::new(Buffer {
+            drops: drops.clone(),
+            bytes: 256,
+        }));
+    assert!(rt_vulkan_async_session_submit(session, token) > 0);
+
     device.signal(0, -1);
     assert_eq!(rt_vulkan_async_session_poll(session, token), ASYNC_UNKNOWN);
     assert_eq!(rt_vulkan_async_session_retire(session, token), ASYNC_UNKNOWN);
-    assert_eq!(rt_vulkan_async_session_recover(session), 1);
+    assert_eq!(rt_vulkan_async_session_recover(session + 1000), ASYNC_INVALID);
+    assert_eq!(device.idle_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(rt_vulkan_async_session_receipt(session, 1), 0);
+
+    device.idle_fails.store(true, Ordering::SeqCst);
+    assert_eq!(rt_vulkan_async_session_recover(session), ASYNC_UNKNOWN);
+    assert_eq!(device.freed.load(Ordering::SeqCst), 0);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert_eq!(rt_vulkan_async_session_poll(session, token), ASYNC_UNKNOWN);
+    assert_eq!(rt_vulkan_async_session_receipt(session, 1), 0);
+
+    device.idle_fails.store(false, Ordering::SeqCst);
+    assert_eq!(rt_vulkan_async_session_recover(session), ASYNC_RETIRED);
+    assert_eq!(device.idle_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(device.freed.load(Ordering::SeqCst), 1);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
     assert_eq!(rt_vulkan_async_session_receipt(session, 1), 0);
     assert_eq!(word(session, 22), 1);
-    assert_eq!(rt_vulkan_async_session_close(session), 1);
+    assert_eq!(rt_vulkan_async_session_acquire(session), ASYNC_CLOSED);
+    assert_eq!(rt_vulkan_async_session_close(session), ASYNC_RETIRED);
+    assert_eq!(rt_vulkan_async_session_receipt(session, 1), 0);
+    assert_eq!(device.freed.load(Ordering::SeqCst), 1);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
 
 #[test]
