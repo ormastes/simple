@@ -124,3 +124,33 @@ provider DLL. The follow-up at
 [PR #12576](https://github.com/ormastes/simple/pull/12576) changes the Windows
 EXE/DLL XRay ABI, so record whether the selected build contains its reviewed
 revision before interpreting capture failures.
+
+## Windows x64 bootstrap evidence
+
+The provisional RC.68 host-static build selected 1,675 sources, including the
+hosted provider loader. The selection excluded plugin implementation files and
+bare-metal port I/O. Source revision
+`8a8454583e83b087ed84d6bbc24cc708b86cc27b` was paired with producer SHA-256
+`35ca37211f484d4cc687e0f0242daced83627add92d88a89ffefdcb66cb7c26f`.
+The MIR worker exited with `0xC0000005` before claiming a module. The log
+recorded 409 parsed or cached files and a measured worker peak commit of
+11,737,668 KiB. The build emitted no executable for XRay or Hello qualification.
+The saved log SHA-256 is
+`29050aeb00ae6493ceb37f8b8fdf763e8076d8e8053b400319fff7c867c8e5e3`.
+
+An earlier RC.68 worker minidump reports `0xC0000374` in the Windows heap
+allocator during `calloc(1, 32)`. The available dump belongs to that earlier
+process. The last source reported by the later worker,
+`src/compiler/80.driver/perf/compiler_work_counters.spl`, reached SMF
+packaging when compiled by itself. Packaging then rejected the host COFF
+object because the SMF route requires ELF. The standalone result leaves the
+multi-file worker failure open.
+
+The hosted Windows rung-1 job from the loader-fix branch reached native
+linking and reported only the missing `data_read_le_v1` symbol. The release
+already includes the decoder fix in `f05771221e9`. The next Windows rung-1
+run uses release revision `0aa0b74577b` with publishing disabled.
+Require its runnable artifact and producer evidence before using it to qualify
+the Phase 3 XRay image or the Phase 4 DLL layout.
+[Loader-fix job](https://github.com/ormastes/simple/actions/runs/46266219247/job/141356671281)
+[Release verification run](https://github.com/ormastes/simple/actions/runs/46271894625)
