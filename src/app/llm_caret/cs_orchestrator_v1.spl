@@ -55,16 +55,31 @@ var _cs_orch_pane_view_v1: Option<CsOrchestratorPaneViewV1> = None
 var _cs_orch_runtime_dirs: Dict<text, text> = {}
 var _cs_orch_config_args: Dict<text, text> = {}
 
+fn _cs_orch_normalize_path_v1(path: text) -> text:
+    if sosix_platform() == "windows":
+        return path.replace("\\", "/")
+    path
+
+fn _cs_orch_canonical_runtime_dir_v1(path: text) -> text:
+    if sosix_platform() == "macos":
+        return macos_seatbelt_canonical_path_v1(path)
+    _cs_orch_normalize_path_v1(path)
+
 pub fn cs_orchestrator_default_runtime_dir_v1(session: text) -> text:
     val explicit = env_get("SIMPLE_ORCHESTRATOR_RUNTIME_DIR") ?? ""
     if explicit != "":
-        return macos_seatbelt_canonical_path_v1(explicit)
+        return _cs_orch_canonical_runtime_dir_v1(explicit)
     var tmp = env_get("TMPDIR") ?? ""
+    if tmp == "" and sosix_platform() == "windows":
+        tmp = env_get("TEMP") ?? ""
+        if tmp == "":
+            tmp = env_get("TMP") ?? ""
     if tmp == "":
         tmp = "/tmp"
+    tmp = _cs_orch_normalize_path_v1(tmp)
     if tmp.ends_with("/"):
         tmp = tmp.substring(0, tmp.byte_len() - 1)
-    macos_seatbelt_canonical_path_v1(tmp + "/simple-orchestrator-cs-" + session)
+    _cs_orch_canonical_runtime_dir_v1(tmp + "/simple-orchestrator-cs-" + session)
 
 pub fn cs_orchestrator_runtime_dir_v1(session: text) -> text:
     if _cs_orch_runtime_dirs.contains_key(session):
@@ -80,7 +95,7 @@ fn _cs_orch_find_main_spl_v1() -> text:
     val explicit = env_get("SIMPLE_ORCHESTRATOR_MAIN") ?? ""
     if explicit != "" and file_exists(explicit):
         return explicit
-    val lib_dir = env_get("SIMPLE_LIB") ?? ""
+    val lib_dir = _cs_orch_normalize_path_v1(env_get("SIMPLE_LIB") ?? "")
     if lib_dir != "":
         val under_lib = lib_dir + "/app/orchestrator/main.spl"
         if file_exists(under_lib):
@@ -90,7 +105,7 @@ fn _cs_orch_find_main_spl_v1() -> text:
             val sibling = lib_dir.substring(0, slash) + "/src/app/orchestrator/main.spl"
             if file_exists(sibling):
                 return sibling
-    val local_main = cwd() + "/src/app/orchestrator/main.spl"
+    val local_main = _cs_orch_normalize_path_v1(cwd()) + "/src/app/orchestrator/main.spl"
     if file_exists(local_main):
         return local_main
     ""
@@ -105,7 +120,12 @@ fn _cs_orch_resolve_spawn_v1(extra_args: [text]) -> Result<(text, [text]), text>
         if orch_main != "":
             return Ok((simple_bin, [orch_main, "caret-serve"] + extra_args))
         return Ok((simple_bin, ["orchestrator", "caret-serve"] + extra_args))
-    for candidate in [cwd() + "/bin/simple", "bin/simple"]:
+    val cwd_norm = _cs_orch_normalize_path_v1(cwd())
+    val candidates = if sosix_platform() == "windows":
+        [cwd_norm + "/bin/simple.exe", "bin/simple.exe", cwd_norm + "/bin/simple", "bin/simple"]
+    else:
+        [cwd_norm + "/bin/simple", "bin/simple"]
+    for candidate in candidates:
         if file_exists(candidate):
             if orch_main != "":
                 return Ok((candidate, [orch_main, "caret-serve"] + extra_args))
@@ -119,7 +139,7 @@ pub fn cs_orchestrator_start_v1(session: text, words: [text]) -> text:
     var i = 0
     while i < words.len():
         if words[i] == "--runtime-dir" and i + 1 < words.len():
-            runtime_dir = macos_seatbelt_canonical_path_v1(words[i + 1])
+            runtime_dir = _cs_orch_canonical_runtime_dir_v1(words[i + 1])
             i = i + 2
             continue
         if words[i] == "--config" and i + 1 < words.len():
@@ -155,9 +175,9 @@ pub fn cs_orchestrator_start_v1(session: text, words: [text]) -> text:
         "SIMPLE_RUST_SEED_WARNING": "0",
         "SIMPLE_LOG": "error",
         "RUST_LOG": "error",
-        "SIMPLE_CS_REPO_ROOT": (if repo_root_env != "": repo_root_env else: cwd())
+        "SIMPLE_CS_REPO_ROOT": (if repo_root_env != "": repo_root_env else: _cs_orch_normalize_path_v1(cwd()))
     }
-    for key in ["PATH", "HOME", "TMPDIR", "USER", "TERM", "SIMPLE_LIB", "SIMPLE_BINARY",
+    for key in ["PATH", "HOME", "TMPDIR", "TEMP", "TMP", "SystemRoot", "USERPROFILE", "USER", "TERM", "SIMPLE_LIB", "SIMPLE_BINARY",
             "SIMPLE_ORCHESTRATOR_BINARY", "SIMPLE_ORCHESTRATOR_MAIN",
             "SIMPLE_EXECUTION_MODE",
             "SIMPLE_HOST_CONFIG", "SIMPLE_SERVERS_CONFIG", "SIMPLE_SERVERS_SDN",
