@@ -152,3 +152,35 @@ including 299-file multi-page-commit reuse, 300-file rejection, missing/malforme
 file evidence and API failures. Workflow YAML, nine Bash blocks and three
 PowerShell blocks parse. A separate high-effort MSVC workflow review reported
 zero P0/P1 findings. Real MSVC Hello and tool acceptance are still pending CI.
+
+## MSVC-hosted producer to MinGW output
+
+Run 46256400315 subsequently passed native MSVC C authority and canonical
+producer qualification: Hello compiled and executed under normal memory policy.
+Its six-tool build/acceptance step remains independent of the compiler climbs.
+Linux and native MinGW selection retained terminal failures for unavailable
+Phase 3+ producers; neither substituted a seed.
+
+Source review confirms the existing hosted C target plan supports an MSVC-hosted
+Phase 3 compiler emitting x86_64-pc-windows-gnu. A separate cross lane therefore
+reuses the qualified MSVC host, then installs the pinned LLVM-MinGW target tools.
+It requires another real Hello compile and exact LF/CRLF output execution for
+the GNU target before building or testing the six GNU tool executables.
+
+The target transition preserves the pinned host LLVM DLL and explicitly selects
+GNU clang, linker flavor, ABI and target. It drops only inherited SDK search
+variables. Explicit formal Stage 4 or legacy runtime-archive policy is rejected
+before mutation rather than silently removed. Memory policy is preserved.
+
+The environment fixture is not compiler or binary proof: it tests stale MSVC
+settings, paths with spaces, target-owner failure, missing tool inputs, and
+unchanged admission/resource policy. Actual GNU Hello/tool results must come
+from the new native Windows CI attempt. Digests must be valid before a PASS
+qualification receipt is written. Producer platform and output target are
+recorded separately; this lane does not create a GNU-hosted Phase 3 compiler.
+
+Manual cross_only selects just that lane, avoiding duplicate native builds;
+normal pushes retain all existing native lanes plus cross qualification. The
+unchanged plugin gate is skipped only for that explicit target-only invocation.
+The full CLI/core runners remain pending their canonical owner and required
+backfill archive; ordinary core-C objects are not evidence of that archive.

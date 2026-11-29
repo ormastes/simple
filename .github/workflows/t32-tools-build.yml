@@ -8,6 +8,8 @@ on:
       - 'src/app/mcp/**'
       - 'src/app/simple_lsp_mcp/**'
       - 'scripts/check/phase4-tool-binary-acceptance.py'
+      - 'scripts/setup/windows-msvc-to-mingw-target-env.shs'
+      - 'scripts/setup/tests/windows-msvc-to-mingw-target-env-test.shs'
       - 'tools/claude-plugin/package_release_plugins.shs'
       - 'tools/claude-plugin/marketplace/plugins/cmm-lsp/**'
       - '.github/workflows/t32-tools-build.yml'
@@ -18,6 +20,8 @@ on:
       - 'src/app/mcp/**'
       - 'src/app/simple_lsp_mcp/**'
       - 'scripts/check/phase4-tool-binary-acceptance.py'
+      - 'scripts/setup/windows-msvc-to-mingw-target-env.shs'
+      - 'scripts/setup/tests/windows-msvc-to-mingw-target-env-test.shs'
       - 'tools/claude-plugin/package_release_plugins.shs'
       - 'tools/claude-plugin/marketplace/plugins/cmm-lsp/**'
       - '.github/workflows/t32-tools-build.yml'
@@ -27,6 +31,10 @@ on:
         description: Branch whose compatible Phase Ladder handoffs may be reused
         default: release/1.0.0
         type: string
+      cross_only:
+        description: Build only MinGW tools with the qualified MSVC-hosted producer
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -38,7 +46,7 @@ concurrency:
 
 jobs:
   plugin-bundle:
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
+    if: (!inputs.cross_only) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
     name: CMM LSP plugin bundle
     runs-on: ubuntu-latest
     steps:
@@ -60,30 +68,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: linux-x86_64
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            exe: ''
-            abi: gnu
-          - platform: windows-x86_64
-            os: windows-latest
-            target: x86_64-pc-windows-gnu
-            exe: .exe
-            abi: gnu
-          - platform: windows-x86_64-msvc
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-            exe: .exe
-            abi: msvc
-    runs-on: ${{ matrix.os }}
+        platform: ${{ fromJSON(inputs.cross_only && '["windows-x86_64-msvc-to-mingw"]' || '["linux-x86_64","windows-x86_64","windows-x86_64-msvc","windows-x86_64-msvc-to-mingw"]') }}
+    runs-on: ${{ startsWith(matrix.platform, 'windows-') && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 350
     defaults:
       run:
         shell: bash
     env:
       GH_TOKEN: ${{ github.token }}
-      SIMPLE_WINDOWS_ABI: ${{ matrix.abi }}
+      PRODUCER_ABI: ${{ contains(matrix.platform, 'msvc') && 'msvc' || 'gnu' }}
+      SIMPLE_WINDOWS_ABI: ${{ contains(matrix.platform, 'msvc') && 'msvc' || 'gnu' }}
+      PRODUCER_PLATFORM: ${{ endsWith(matrix.platform, '-msvc-to-mingw') && 'windows-x86_64-msvc' || matrix.platform }}
+      BUILD_TARGET: ${{ matrix.platform == 'linux-x86_64' && 'x86_64-unknown-linux-gnu' || matrix.platform == 'windows-x86_64-msvc' && 'x86_64-pc-windows-msvc' || 'x86_64-pc-windows-gnu' }}
+      EXE_SUFFIX: ${{ startsWith(matrix.platform, 'windows-') && '.exe' || '' }}
       SIMPLE_NO_STUB_FALLBACK: '1'
       RUST_LOG: error
       MSVC_LLVM_ROOT: ${{ github.workspace }}\.toolchains\clang+llvm-23.1.1-x86_64-pc-windows-msvc
@@ -111,20 +108,20 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y clang lld llvm libunwind-dev
       - name: Install canonical LLVM-MinGW UCRT (Windows)
-        if: runner.os == 'Windows' && matrix.abi == 'gnu'
+        if: runner.os == 'Windows' && env.PRODUCER_ABI == 'gnu'
         run: sh scripts/setup/bootstrap-prereqs.shs install-llvm-mingw
       - name: Set up MSVC SDK
-        if: matrix.abi == 'msvc'
+        if: env.PRODUCER_ABI == 'msvc'
         uses: ilammy/msvc-dev-cmd@v1
       - name: Restore pinned MSVC LLVM
-        if: matrix.abi == 'msvc'
+        if: env.PRODUCER_ABI == 'msvc'
         id: msvc-llvm-cache
         uses: actions/cache@v4
         with:
           path: ${{ env.MSVC_LLVM_ROOT }}
           key: phase4-llvm-msvc-23.1.1-${{ env.MSVC_LLVM_SHA256 }}
       - name: Install pinned MSVC LLVM
-        if: matrix.abi == 'msvc' && steps.msvc-llvm-cache.outputs.cache-hit != 'true'
+        if: env.PRODUCER_ABI == 'msvc' && steps.msvc-llvm-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -142,7 +139,7 @@ jobs:
           & 7z x (Join-Path $staging 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar') "-o$toolParent" -y | Out-Null
           if ($LASTEXITCODE -ne 0) { throw 'LLVM extraction failed' }
       - name: Bind and attest MSVC LLVM
-        if: matrix.abi == 'msvc'
+        if: env.PRODUCER_ABI == 'msvc'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -172,7 +169,7 @@ jobs:
           $memory = Get-CimInstance Win32_OperatingSystem
           @('schema: phase4-host-memory-v1', "total_kib: $($memory.TotalVisibleMemorySize)", "free_physical_kib: $($memory.FreePhysicalMemory)", "free_virtual_kib: $($memory.FreeVirtualMemory)", 'reserve_override: false') | Set-Content -LiteralPath build/phase4-tools/evidence/host-memory.sdn
       - name: Verify native MSVC C authority
-        if: matrix.abi == 'msvc'
+        if: env.PRODUCER_ABI == 'msvc'
         timeout-minutes: 5
         run: |
           sh scripts/check/check-bootstrap-windows-c-admission.shs \
@@ -185,18 +182,18 @@ jobs:
             . scripts/setup/windows-gitbash-bootstrap-env.shs
           fi
           mkdir -p build/phase4-tools/{in,lane,evidence,artifacts}
-          GITHUB_REF_NAME="$PRODUCER_REF" sh scripts/bootstrap/phase-ladder-resume.shs build/phase4-tools/in '${{ matrix.platform }}'
+          GITHUB_REF_NAME="$PRODUCER_REF" sh scripts/bootstrap/phase-ladder-resume.shs build/phase4-tools/in "$PRODUCER_PLATFORM"
           for phase in 3 4; do
-            handoff="build/phase4-tools/in/${{ matrix.platform }}-p$phase/simple${{ matrix.exe }}"
+            handoff="build/phase4-tools/in/$PRODUCER_PLATFORM-p$phase/simple$EXE_SUFFIX"
             if [ -s "$handoff" ]; then
               mkdir -p "build/phase4-tools/lane/stage$phase"
-              cp "$handoff" "build/phase4-tools/lane/stage$phase/simple${{ matrix.exe }}"
-              chmod +x "build/phase4-tools/lane/stage$phase/simple${{ matrix.exe }}"
+              cp "$handoff" "build/phase4-tools/lane/stage$phase/simple$EXE_SUFFIX"
+              chmod +x "build/phase4-tools/lane/stage$phase/simple$EXE_SUFFIX"
             fi
           done
           # Resolver compiles AND executes Hello; there is no seed fallback.
           sh scripts/bootstrap/resolve-bootstrap-compiler.shs \
-            --platform '${{ matrix.platform }}' --min-phase 3 \
+            --platform "$PRODUCER_PLATFORM" --min-phase 3 \
             --lane-dir build/phase4-tools/lane --work-dir build/phase4-tools/producer \
             > build/phase4-tools/evidence/producer-selection.txt \
             2> build/phase4-tools/evidence/producer-selection.log
@@ -204,13 +201,61 @@ jobs:
           producer=${selection% *}
           phase=${selection##* }
           case "$producer" in /*|[A-Za-z]:*) ;; *) producer="$PWD/$producer" ;; esac
+          producer_sha=$(sha256sum "$producer" | cut -d' ' -f1)
+          [[ "$producer_sha" =~ ^[0-9a-f]{64}$ ]]
           printf 'schema: phase4-tool-producer-v1\nsource_revision: %s\nplatform: %s\nphase: %s\nsha256: %s\n' \
-            "$GITHUB_SHA" '${{ matrix.platform }}' "$phase" "$(sha256sum "$producer" | cut -d' ' -f1)" \
+            "$GITHUB_SHA" '${{ matrix.platform }}' "$phase" "$producer_sha" \
             > build/phase4-tools/evidence/producer.sdn
           printf '%s\n' "$producer" > build/phase4-tools/evidence/producer-path.txt
+          printf 'producer_platform: %s\noutput_target: %s\n' "$PRODUCER_PLATFORM" "$BUILD_TARGET" \
+            >> build/phase4-tools/evidence/producer.sdn
+      - name: Install MinGW target tools for the MSVC-hosted compiler
+        if: endsWith(matrix.platform, '-msvc-to-mingw')
+        run: |
+          sh scripts/setup/bootstrap-prereqs.shs install-llvm-mingw
+          export SIMPLE_WINDOWS_ABI=gnu
+          . scripts/setup/platform-detect.shs
+          test -n "$SIMPLE_MINGW_ROOT"
+          printf 'SIMPLE_LLVM_MINGW_ROOT=%s\n' "$SIMPLE_MINGW_ROOT" >> "$GITHUB_ENV"
+      - name: Verify host-to-target environment transition
+        if: endsWith(matrix.platform, '-msvc-to-mingw')
+        run: bash scripts/setup/tests/windows-msvc-to-mingw-target-env-test.shs
+      - name: Qualify actual MinGW output from the MSVC-hosted producer
+        if: endsWith(matrix.platform, '-msvc-to-mingw')
+        run: |
+          . scripts/setup/windows-msvc-to-mingw-target-env.shs
+          test "$SIMPLE_NATIVE_BUILD_TARGET" = "$BUILD_TARGET"
+          producer=$(cat build/phase4-tools/evidence/producer-path.txt)
+          if [ -f "$(dirname "$producer")/../PHASE" ]; then
+            export SIMPLE_ASSET_ROOT=$(cd "$(dirname "$producer")/.." && pwd)
+          fi
+          export SIMPLE_LIB="$PWD/src"
+          mkdir -p build/bootstrap/compiler-probes/mingw-target build/phase4-tools/evidence/mingw-target
+          printf 'fn main():\n    print "phase4-mingw-target-probe"\n' > build/bootstrap/compiler-probes/mingw-target/hello.spl
+          timeout 600 "$producer" native-build "$PWD/build/bootstrap/compiler-probes/mingw-target/hello.spl" \
+            --target "$BUILD_TARGET" --runtime-bundle core-c-bootstrap --mode one-binary --threads 1 \
+            --output "$PWD/build/phase4-tools/evidence/mingw-target/hello.exe" \
+            > build/phase4-tools/evidence/mingw-target/build.log 2>&1
+          timeout 30 build/phase4-tools/evidence/mingw-target/hello.exe \
+            > build/phase4-tools/evidence/mingw-target/run.log 2> build/phase4-tools/evidence/mingw-target/run.stderr
+          printf 'phase4-mingw-target-probe\n' > build/phase4-tools/evidence/mingw-target/expected-lf
+          printf 'phase4-mingw-target-probe\r\n' > build/phase4-tools/evidence/mingw-target/expected-crlf
+          cmp -s build/phase4-tools/evidence/mingw-target/expected-lf build/phase4-tools/evidence/mingw-target/run.log || \
+            cmp -s build/phase4-tools/evidence/mingw-target/expected-crlf build/phase4-tools/evidence/mingw-target/run.log
+          hello_sha=$(sha256sum build/phase4-tools/evidence/mingw-target/hello.exe | cut -d' ' -f1)
+          host_llvm_sha=$(sha256sum "$(cygpath -u "$SIMPLE_LLVM_PATH")" | cut -d' ' -f1)
+          target_cc_sha=$(sha256sum "$CC" | cut -d' ' -f1)
+          for digest in "$hello_sha" "$host_llvm_sha" "$target_cc_sha"; do
+            [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          done
+          printf 'schema: phase4-cross-target-qualification-v1\nproducer_platform: %s\ntarget: %s\nstatus: PASS\nhello_sha256: %s\nhost_llvm_sha256: %s\ntarget_cc_sha256: %s\n' \
+            "$PRODUCER_PLATFORM" "$BUILD_TARGET" "$hello_sha" "$host_llvm_sha" "$target_cc_sha" \
+            > build/phase4-tools/evidence/mingw-target/qualification.sdn
       - name: Build and accept every native tool
         run: |
-          if [ "$RUNNER_OS" = Windows ] && [ "$SIMPLE_WINDOWS_ABI" = gnu ]; then
+          if [ "$PRODUCER_PLATFORM" != '${{ matrix.platform }}' ]; then
+            . scripts/setup/windows-msvc-to-mingw-target-env.shs
+          elif [ "$RUNNER_OS" = Windows ] && [ "$SIMPLE_WINDOWS_ABI" = gnu ]; then
             . scripts/setup/windows-gitbash-bootstrap-env.shs
           fi
           producer=$(cat build/phase4-tools/evidence/producer-path.txt)
@@ -227,14 +272,14 @@ jobs:
             simple_mcp_server:mcp:src/app/mcp/main.spl \
             simple_lsp_mcp_server:mcp:src/app/simple_lsp_mcp/main.spl; do
             name=${spec%%:*}; rest=${spec#*:}; kind=${rest%%:*}; entry=${rest#*:}
-            output="$PWD/build/phase4-tools/artifacts/$name${{ matrix.exe }}"
+            output="$PWD/build/phase4-tools/artifacts/$name$EXE_SUFFIX"
             rc=0
             timeout 2700 "$producer" native-build \
               --source src/compositions/kernel_llvm_cranelift \
               --source src/compiler --source src/app --source src/lib \
               --source examples/10_tooling/trace32_tools \
               --source "$(dirname "$entry")" \
-              --entry-closure --entry "$entry" --target '${{ matrix.target }}' \
+              --entry-closure --entry "$entry" --target "$BUILD_TARGET" \
               --mode one-binary --runtime-bundle core-c-bootstrap --threads 1 --cache-dir "build/phase4-tools/cache/$name" \
               --output "$output" > "build/phase4-tools/evidence/$name.build.log" 2>&1 || rc=$?
             if [ "$rc" -ne 0 ] || [ ! -s "$output" ]; then

@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Source after qualifying an MSVC-hosted producer to select GNU target tools.
+# The compiler keeps its admitted host LLVM DLL; only output tool authority
+# changes. This helper neither qualifies a compiler nor changes resource policy.
+_windows_msvc_to_mingw_target_env() {
+    local host_llvm=${SIMPLE_LLVM_PATH:-}
+    local host_check=$host_llvm
+    local target_root=${SIMPLE_LLVM_MINGW_ROOT:-${SIMPLE_MINGW_ROOT:-}}
+    local owner_dir owner_status=0
+    if [ -n "${SIMPLE_BOOTSTRAP_STAGE4:-}" ] || [ -n "${SIMPLE_RUNTIME_PATH:-}" ]; then
+        echo 'windows-msvc-to-mingw-target-env: formal Stage4/runtime archive policy cannot enter the ordinary GNU target lane' >&2
+        return 1
+    fi
+    if command -v cygpath >/dev/null 2>&1; then
+        host_check=$(cygpath -u "$host_llvm") || return 1
+        target_root=$(cygpath -u "$target_root") || return 1
+    fi
+    if [ -z "$host_llvm" ] || [ ! -f "$host_check" ] || [ -L "$host_check" ]; then
+        echo 'windows-msvc-to-mingw-target-env: regular admitted host SIMPLE_LLVM_PATH is required' >&2
+        return 1
+    fi
+    if [ -z "$target_root" ] || [ ! -d "$target_root" ]; then
+        echo 'windows-msvc-to-mingw-target-env: pinned LLVM-MinGW root is required' >&2
+        return 1
+    fi
+    target_root=$(CDPATH= cd -- "$target_root" && pwd -P) || return 1
+    if [ ! -f "$target_root/bin/clang.exe" ] || [ ! -x "$target_root/bin/clang.exe" ]; then
+        echo 'windows-msvc-to-mingw-target-env: pinned GNU target clang.exe is unavailable' >&2
+        return 1
+    fi
+    owner_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
+
+    # The canonical GNU helper intentionally preserves caller overrides. Replace
+    # the preceding MSVC qualifier's values before entering that owner.
+    export SIMPLE_MINGW_ROOT="$target_root" SIMPLE_LLVM_MINGW_ROOT="$target_root"
+    export SIMPLE_WINDOWS_ABI=gnu SIMPLE_LINKER_FLAVOR=gnu
+    export CC="$target_root/bin/clang.exe" SIMPLE_CC="$target_root/bin/clang.exe"
+    export SIMPLE_NATIVE_BUILD_TARGET=x86_64-pc-windows-gnu
+    unset LIB INCLUDE LIBPATH
+    . "$owner_dir/windows-gitbash-bootstrap-env.shs" || owner_status=$?
+
+    # Keep the host loader independent of platform/tool discovery for the target.
+    export SIMPLE_LLVM_PATH="$host_llvm"
+    [ "$owner_status" -eq 0 ] || return "$owner_status"
+    export CC="$target_root/bin/clang.exe" SIMPLE_CC="$target_root/bin/clang.exe"
+    export SIMPLE_WINDOWS_ABI=gnu SIMPLE_LINKER_FLAVOR=gnu
+    export SIMPLE_NATIVE_BUILD_TARGET=x86_64-pc-windows-gnu
+}
+_windows_msvc_to_mingw_target_env
