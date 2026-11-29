@@ -2,7 +2,7 @@
 
 use os.kernel.boot.mmio.{
     mmio_read8, mmio_write8, mmio_read16, mmio_write16,
-    mmio_read32, mmio_write32
+    mmio_read32, mmio_write32, mmio_test_mode_enabled
 }
 use os.drivers.virtio.virtio_input_wire.{
     VirtioInputEvent,
@@ -96,10 +96,15 @@ fn virtio_input_device_kind_from_ids(vendor: u32, product: u32) -> u32:
     if product == 2u32 or product == 3u32: return VIRTIO_INPUT_DEVICE_POINTER
     0u32
 
+fn _virtio_input_memory_barrier():
+    if mmio_test_mode_enabled():
+        return
+    rt_memory_barrier()
+
 fn _virtio_input_qemu_kind(base: u64) -> u32:
     mmio_write8(base + VIRTIO_INPUT_CFG_SELECT, VIRTIO_INPUT_CFG_ID_DEVIDS)
     mmio_write8(base + VIRTIO_INPUT_CFG_SUBSEL, 0u8)
-    rt_memory_barrier()
+    _virtio_input_memory_barrier()
     if mmio_read8(base + VIRTIO_INPUT_CFG_SIZE).to_u32() < 6u32: return 0u32
     val vendor = mmio_read16(base + VIRTIO_INPUT_CFG_DATA + 2u64).to_u32()
     val product = mmio_read16(base + VIRTIO_INPUT_CFG_DATA + 4u64).to_u32()
@@ -108,7 +113,7 @@ fn _virtio_input_qemu_kind(base: u64) -> u32:
 fn _virtio_input_config_has_bit(base: u64, event_type: u8, bit: u16) -> bool:
     mmio_write8(base + VIRTIO_INPUT_CFG_SELECT, VIRTIO_INPUT_CFG_EV_BITS)
     mmio_write8(base + VIRTIO_INPUT_CFG_SUBSEL, event_type)
-    rt_memory_barrier()
+    _virtio_input_memory_barrier()
     val bytes = mmio_read8(base + VIRTIO_INPUT_CFG_SIZE).to_u32()
     val byte_index = bit.to_u32() / 8u32
     if bytes == 0u32 or byte_index >= bytes or byte_index >= 128u32:
@@ -129,14 +134,42 @@ fn virtio_input_mmio_kind(base: u64) -> u32:
     if caps_kind != 0u32: return caps_kind
     _virtio_input_qemu_kind(base)
 
+var _virtio_input_test_dma_next_slot: u64 = 1u64
+
+fn _virtio_input_dma_sync_for_device(handle: i64):
+    if mmio_test_mode_enabled():
+        return
+    dma_raw_sync_for_device(handle, 2)
+
+fn _virtio_input_dma_sync_for_cpu(handle: i64):
+    if mmio_test_mode_enabled():
+        return
+    dma_raw_sync_for_cpu(handle, 2)
+
+fn _virtio_input_dma_free(handle: i64):
+    if mmio_test_mode_enabled():
+        return
+    dma_raw_free(handle)
+
 fn _virtio_input_dma_create() -> VirtioInputDma:
-    val handle = dma_raw_alloc(VIRTIO_INPUT_DMA_BYTES, 2)
+    val handle: i64 = if mmio_test_mode_enabled():
+        val slot = _virtio_input_test_dma_next_slot
+        _virtio_input_test_dma_next_slot = slot + 1u64
+        slot.to_i64()
+    else:
+        dma_raw_alloc(VIRTIO_INPUT_DMA_BYTES, 2)
     if handle < 0:
         return VirtioInputDma(handle: -1, cpu: 0u64, device: 0u64)
-    val cpu = dma_raw_virt_of(handle).to_u64()
-    val device = dma_raw_phys_of(handle).to_u64()
+    val cpu: u64 = if mmio_test_mode_enabled():
+        0x20000000u64 + (handle.to_u64() * 0x1000u64)
+    else:
+        dma_raw_virt_of(handle).to_u64()
+    val device: u64 = if mmio_test_mode_enabled():
+        cpu
+    else:
+        dma_raw_phys_of(handle).to_u64()
     if not virtio_input_mmio_layout_valid(cpu, device):
-        dma_raw_free(handle)
+        _virtio_input_dma_free(handle)
         return VirtioInputDma(handle: -1, cpu: 0u64, device: 0u64)
     var offset: u64 = 0u64
     while offset < VIRTIO_INPUT_DMA_BYTES.to_u64():
@@ -168,7 +201,7 @@ impl VirtioInputMmioDevice:
         if dma.handle < 0: return device
         device = VirtioInputMmioDevice(base: base, kind: kind, dma: dma, last_used: 0u16, next_avail: VIRTIO_INPUT_QUEUE_SIZE, ready: false)
         mmio_write32(base + VIRTIO_MMIO_STATUS, 0u32)
-        rt_memory_barrier()
+        _virtio_input_memory_barrier()
         mmio_write32(base + VIRTIO_MMIO_STATUS, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER)
         mmio_write32(base + VIRTIO_MMIO_DEVICE_FEATURES_SEL, 1u32)
         if (mmio_read32(base + VIRTIO_MMIO_DEVICE_FEATURES) & 1u32) == 0u32:
@@ -200,7 +233,7 @@ impl VirtioInputMmioDevice:
             mmio_write16(dma.cpu + VIRTIO_INPUT_AVAIL_OFFSET + 4u64 + index.to_u64() * 2u64, index)
             index = index + 1u16
         mmio_write16(dma.cpu + VIRTIO_INPUT_AVAIL_OFFSET + 2u64, VIRTIO_INPUT_QUEUE_SIZE)
-        dma_raw_sync_for_device(dma.handle, 2)
+        _virtio_input_dma_sync_for_device(dma.handle)
         mmio_write32(base + VIRTIO_MMIO_QUEUE_NUM, VIRTIO_INPUT_QUEUE_SIZE.to_u32())
         device._write_queue_address(VIRTIO_MMIO_QUEUE_DESC_LOW, dma.device + VIRTIO_INPUT_DESC_OFFSET)
         device._write_queue_address(VIRTIO_MMIO_QUEUE_AVAIL_LOW, dma.device + VIRTIO_INPUT_AVAIL_OFFSET)
@@ -222,7 +255,7 @@ impl VirtioInputMmioDevice:
     # without allocating an absent receipt on every empty queue observation.
     me receipt_available() -> bool:
         if not self.ready: return false
-        dma_raw_sync_for_cpu(self.dma.handle, 2)
+        _virtio_input_dma_sync_for_cpu(self.dma.handle)
         mmio_read16(self.dma.cpu + VIRTIO_INPUT_USED_OFFSET + 2u64) != self.last_used
 
     me poll_receipt() -> VirtioInputPollReceipt:
@@ -246,9 +279,9 @@ impl VirtioInputMmioDevice:
         val avail_slot = self.dma.cpu + VIRTIO_INPUT_AVAIL_OFFSET + 4u64 + (self.next_avail % VIRTIO_INPUT_QUEUE_SIZE).to_u64() * 2u64
         mmio_write16(avail_slot, used_id.to_u16())
         self.next_avail = self.next_avail + 1u16
-        dma_raw_sync_for_device(self.dma.handle, 2)
+        _virtio_input_dma_sync_for_device(self.dma.handle)
         mmio_write16(self.dma.cpu + VIRTIO_INPUT_AVAIL_OFFSET + 2u64, self.next_avail)
-        rt_memory_barrier()
+        _virtio_input_memory_barrier()
         mmio_write32(self.base + VIRTIO_MMIO_QUEUE_NOTIFY, 0u32)
         val irq = mmio_read32(self.base + VIRTIO_MMIO_INTERRUPT_STATUS)
         if irq != 0u32: mmio_write32(self.base + VIRTIO_MMIO_INTERRUPT_ACK, irq)
@@ -265,9 +298,9 @@ impl VirtioInputMmioDevice:
     me shutdown():
         if self.base != 0u64:
             mmio_write32(self.base + VIRTIO_MMIO_STATUS, 0u32)
-            rt_memory_barrier()
+            _virtio_input_memory_barrier()
         if self.dma.handle >= 0:
-            dma_raw_free(self.dma.handle)
+            _virtio_input_dma_free(self.dma.handle)
         self.dma = VirtioInputDma(handle: -1, cpu: 0u64, device: 0u64)
         self.ready = false
 
