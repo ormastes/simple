@@ -816,7 +816,7 @@ impl ExecCore {
         use simple_compiler::codegen::JitCompiler;
         use simple_compiler::hir;
         use simple_compiler::interpreter::evaluate_module;
-        use simple_compiler::mir::lower_to_mir_jit as lower_to_mir;
+        use simple_compiler::mir::lower_to_mir_jit_with_coverage as lower_to_mir_jit;
         use simple_parser::Parser;
 
         // Parse the same cfg-filtered text used for diagnostics and lowering.
@@ -842,7 +842,10 @@ impl ExecCore {
         let hir_module = hir::lower(&ast).map_err(|e| format!("HIR lowering error: {}", e))?;
 
         // Lower to MIR
-        let mir_module = lower_to_mir(&hir_module).map_err(|e| format!("MIR lowering error: {}", e))?;
+        let coverage_enabled = simple_compiler::is_coverage_enabled();
+        let coverage_file = coverage_enabled.then(|| "<memory>".to_string());
+        let mir_module = lower_to_mir_jit(&hir_module, coverage_enabled, coverage_file)
+            .map_err(|e| format!("MIR lowering error: {}", e))?;
 
         // Check if we have a proper main function
         let has_main_function = mir_module.functions.iter().any(|f| f.name == "main");
@@ -1196,7 +1199,7 @@ impl ExecCore {
         use simple_compiler::codegen::{ExecutionManager, LocalExecutionManager, JitBackend};
         use simple_compiler::hir;
         use simple_compiler::interpreter::{evaluate_module, set_current_file};
-        use simple_compiler::mir::lower_to_mir_jit as lower_to_mir;
+        use simple_compiler::mir::lower_to_mir_jit_with_coverage as lower_to_mir_jit;
         use simple_compiler::pipeline::module_loader::load_module_with_imports;
         use std::collections::HashSet;
 
@@ -1398,7 +1401,9 @@ impl ExecCore {
         }
 
         // Lower to MIR
-        let mut mir_module = match lower_to_mir(&hir_module) {
+        let coverage_enabled = simple_compiler::is_coverage_enabled();
+        let coverage_file = coverage_enabled.then(|| path.display().to_string());
+        let mut mir_module = match lower_to_mir_jit(&hir_module, coverage_enabled, coverage_file) {
             Ok(m) => m,
             Err(e) => return Err(jit_strict_fallback_error_for("MIR lowering error", &e, Some(path))),
         };
