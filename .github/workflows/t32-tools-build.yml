@@ -55,6 +55,10 @@ on:
         description: Build and inventory the canonical Windows GNU runtime backfill archive without capsule admission
         default: false
         type: boolean
+      capture_native_crash:
+        description: Capture the next changed Windows build crash without replaying the product (private minidumps; bounded text only)
+        default: false
+        type: boolean
       cache_admission_probe_only:
         description: Run only the changed native cache admission helper probe on both Windows ABIs
         default: false
@@ -74,7 +78,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.tool || 'all' }}-${{ inputs.cross_only || false }}-${{ inputs.codec_probe_only || false }}-${{ inputs.backfill_probe_only || false }}-${{ inputs.ledger_probe_only || false }}-${{ inputs.cache_admission_probe_only || false }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.tool || 'all' }}-${{ inputs.cross_only || false }}-${{ inputs.codec_probe_only || false }}-${{ inputs.backfill_probe_only || false }}-${{ inputs.ledger_probe_only || false }}-${{ inputs.cache_admission_probe_only || false }}-${{ inputs.capture_native_crash || false }}
   cancel-in-progress: true
 
 jobs:
@@ -290,6 +294,17 @@ jobs:
           printf 'schema: phase4-cross-target-qualification-v1\nproducer_platform: %s\ntarget: %s\nstatus: PASS\nhello_sha256: %s\nhost_llvm_sha256: %s\ntarget_cc_sha256: %s\n' \
             "$PRODUCER_PLATFORM" "$BUILD_TARGET" "$hello_sha" "$host_llvm_sha" "$target_cc_sha" \
             > build/phase4-tools/evidence/mingw-target/qualification.sdn
+      - name: Arm opt-in per-producer crash capture for the next changed build
+        id: crash_setup
+        if: runner.os == 'Windows' && inputs.capture_native_crash
+        run: |
+          python -m unittest discover -s scripts/check -p test_windows_minidump_summary.py
+          pwsh -NoProfile -File scripts/check/test_windows_native_crash_registry.ps1
+          producer=$(cat build/phase4-tools/evidence/producer-path.txt)
+          pwsh -NoProfile -File scripts/check/windows-native-crash-capture.ps1 -Mode setup \
+            -Producer "$(cygpath -w "$producer")" \
+            -EvidenceDirectory "$(cygpath -w "$PWD/build/phase4-tools/evidence/native-crash")" \
+            -LlvmBin "$MSVC_LLVM_ROOT/bin"
       - name: Compile and execute observer-data native link regression
         if: inputs.codec_probe_only
         run: |
@@ -481,6 +496,12 @@ jobs:
           cat build/phase4-tools/evidence/STATUS
           [ "$attempted" -gt 0 ]
           [ "$failures" -eq 0 ]
+      - name: Collect bounded crash context and restore per-executable WER state
+        if: always() && runner.os == 'Windows' && inputs.capture_native_crash && steps.crash_setup.outcome != 'skipped'
+        timeout-minutes: 2
+        run: |
+          pwsh -NoProfile -File scripts/check/windows-native-crash-capture.ps1 -Mode collect \
+            -EvidenceDirectory "$(cygpath -w "$PWD/build/phase4-tools/evidence/native-crash")"
       - name: Retain exact binaries and terminal evidence
         if: always()
         uses: actions/upload-artifact@v6
