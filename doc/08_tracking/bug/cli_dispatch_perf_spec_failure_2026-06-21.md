@@ -65,3 +65,12 @@ single `simple.exe --version` child process on this Windows host costs
 Left OPEN only for an owner decision on per-platform perf-threshold
 policy (or a Linux perf lane); no code change is indicated by this
 evidence, and the thresholds were deliberately NOT weakened.
+
+## Update 2026-11-29
+
+Re-verified **OPEN** on `origin/release/1.0.0` (Linux aarch64, `SIMPLE_LIB=src bin/simple test test/05_perf/cli_dispatch_perf_spec.spl --mode=interpreter`; status updated from `fix-implemented-verification-pending` to `open` honestly):
+- Without `bin/` on `PATH`: `Results: 9 total, 4 passed, 5 failed` (subprocess `process_run("simple", ...)` cannot resolve `simple`).
+- With `PATH="$PWD/bin:$PATH"`: first run passed `9 total, 9 passed, 0 failed` (`--version` 26ms < 50ms); repeat run on quiet host failed `9 total, 7 passed, 2 failed` (`--version` took 85ms vs `<50ms` limit, `--help` failed `<50ms` limit).
+- Duplicate legacy mirror `test/perf/cli_dispatch_perf_spec.spl` (still using `extern fn rt_*`) also ran `9 total, 7 passed, 2 failed` with `bin/` on `PATH`.
+- Requires owner decision on per-platform/warm subprocess latency thresholds (and PATH resolution / legacy mirror cleanup) rather than silent threshold relaxation.
+

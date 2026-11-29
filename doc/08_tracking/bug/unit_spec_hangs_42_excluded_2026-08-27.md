@@ -327,3 +327,14 @@ Status: FIX-IMPLEMENTED-VERIFICATION-PENDING (full 42-spec re-sweep not run).
 - Budget specs: `test/01_unit/lib/{gc,nogc}_async_mut/js/engine/object_property_write_budget_spec.spl`
   (20k inserts over 2k objects + rewrites + reads; budget 40 s; old code >600 s timeout, new ~13 s).
 - Remaining: the 4096-timer specs run on the nogc_sync_mut family; re-sweep them to close.
+
+## Update 2026-11-29
+
+Re-verified **FIXING** on `origin/release/1.0.0` (Linux aarch64, `SIMPLE_LIB=src bin/simple test <spec> --mode=interpreter`):
+- `test/01_unit/lib/nogc_async_mut/js/engine/object_property_write_budget_spec.spl`: `1 total, 1 passed, 0 failed` (`outcome=OK`).
+- `test/01_unit/lib/gc_async_mut/js/engine/object_property_write_budget_spec.spl`: `1 total, 1 passed, 0 failed` (`outcome=OK`).
+- `test/01_unit/lib/common/completed_animation_handle_capacity_spec.spl`: now passes inside 60s (`1 total, 1 passed, 0 failed`, `outcome=OK`).
+- `test/01_unit/lib/nogc_sync_mut/concurrent/with_lock_guard_spec.spl` (§2c): now passes (`19 total, 19 passed, 0 failed`, `outcome=OK`).
+- `test/01_unit/os/drivers/framebuffer/fb_driver_spec.spl` (§2c): now executes all 36 cases (`30 passed, 6 failed`) instead of dying by signal.
+- Still timing out / failing: `js_timer_drain_limit_spec.spl` (90s timeout, rc=124), `browser_session_security_boundary_spec.spl` (45s timeout, rc=124), `browser_session_storage_spec.spl` (45s timeout, rc=124), `timer_test.spl` (`rc=5`, `child-died-by-signal`). Root causes C/D/E and full 42-spec re-sweep remain open.
+
