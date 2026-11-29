@@ -85,6 +85,10 @@ pub fn clear_perf_finding_providers_v1():
 # server, MCP agent operations, `--fix-safe` re-analysis). Nothing is written
 # to disk.
 val PERF_MODULE_SNAPSHOT_FILE_LIMIT_V1: i64 = 64
+# Process-wide mutable state, read and written only by the single thread that
+# runs the lint rule (the lockless rule's documented exception: no concurrent
+# caller exists). A host that lints in parallel must give each worker its own
+# process or clear the store per call.
 var _PERF_MODULE_SNAPSHOTS_V1: Dict<text, HirPerfModuleSnapshotV1> = {}
 var _PERF_LAST_MODULE_REUSED_IDS_V1: [text] = []
 var _PERF_LAST_MODULE_RECOMPUTED_IDS_V1: [text] = []
@@ -108,6 +112,38 @@ pub fn perf_last_module_recomputed_ids_v1() -> [text]:
 # the whole file for the module-level function.
 # reason: content is the analysed source text; the result is a slice of it
 @allow(primitive_api)
+# The declarations outside function bodies: every top-level line that opens a
+# type, alias, global or import, with its indented lines, skipping nested
+# method bodies. Top-level statements are excluded; they belong to the
+# function built from them.
+pub fn perf_module_context_text_v1(content: text) -> text:
+    val decl_words = ["struct ", "class ", "enum ", "union ", "type ", "alias ", "val ", "var ", "const ", "use ", "import ", "extern ", "trait ", "impl "]
+    var out: [text] = []
+    var in_decl = false
+    var skip_indent = -1
+    for ln in content.split("\n"):
+        val tr = ln.trim()
+        if tr == "" or tr.starts_with("#"):
+            continue
+        val indent = ln.byte_len() - ln.trim_start().byte_len()
+        if indent == 0:
+            in_decl = false
+            skip_indent = -1
+            for w in decl_words:
+                if tr.starts_with(w):
+                    in_decl = true
+            if in_decl:
+                out.push(tr)
+        elif in_decl:
+            if skip_indent >= 0 and indent > skip_indent:
+                continue
+            skip_indent = -1
+            if tr.starts_with("fn ") or tr.starts_with("me ") or tr.starts_with("static fn "):
+                skip_indent = indent
+            else:
+                out.push(tr)
+    out.join("\n")
+
 pub fn perf_function_identity_text_v1(content: text, span: Span) -> text:
     # The function synthesized from top-level statements has an empty span. Its
     # identity is the whole file, so any edit recomputes it.
@@ -434,6 +470,7 @@ pub fn collect_perf_profile_findings_with_hook_v1(
             functions: module_fns,
             registry: perf_reg,
             known_symbols: hir_sym_names,
+            context_text: perf_module_context_text_v1(content),
             library_implementation_identity: perf_reg.metadata_version,
             summarizer_config: sum_cfg,
             analysis_profile: max_tier.name(),
@@ -455,9 +492,8 @@ pub fn collect_perf_profile_findings_with_hook_v1(
         if keep_prop and _tier_rank(pf.tier) <= max_rank:
             val f_occ = pf.stable_occurrence_id
             val f_site = _perf_finding_site_key(pf)
-            if (f_occ == "" or not seen_occ.contains_key(f_occ)) and not seen_site.contains_key(f_site):
-                if f_occ != "":
-                    seen_occ[f_occ] = true
+            if not seen_occ.contains_key(f_occ) and not seen_site.contains_key(f_site):
+                seen_occ[f_occ] = true
                 seen_site[f_site] = true
                 if pf.rule_code == "PERF-COST-001":
                     hir_cost001_fns[pf.function_id] = true
@@ -504,9 +540,8 @@ pub fn collect_perf_profile_findings_with_hook_v1(
                 if keep_pf and _tier_rank(pf.tier) <= max_rank:
                     val f_occ = pf.stable_occurrence_id
                     val f_site = _perf_finding_site_key(pf)
-                    if (f_occ == "" or not seen_occ.contains_key(f_occ)) and not seen_site.contains_key(f_site):
-                        if f_occ != "":
-                            seen_occ[f_occ] = true
+                    if not seen_occ.contains_key(f_occ) and not seen_site.contains_key(f_site):
+                        seen_occ[f_occ] = true
                         seen_site[f_site] = true
                         if pf.rule_code == "PERF-COST-001":
                             hir_cost001_fns[pf.function_id] = true
@@ -1034,7 +1069,7 @@ pub fn parse_git_status_changed_spl_files_v1(porcelain_output: text) -> [text]:
 export PerfProfileScanRequestV1, PerfRuleExplanationV1
 export register_perf_finding_provider_v1, clear_perf_finding_providers_v1
 export clear_perf_module_snapshots_v1
-export perf_scan_code_lines_v1, perf_function_identity_text_v1
+export perf_scan_code_lines_v1, perf_function_identity_text_v1, perf_module_context_text_v1
 export perf_last_module_reused_ids_v1, perf_last_module_recomputed_ids_v1
 export max_tier_for_perf_profile_v1, collect_perf_profile_findings_v1, collect_perf_profile_findings_with_hook_v1
 export run_admitted_perf_analysis_lints_v1

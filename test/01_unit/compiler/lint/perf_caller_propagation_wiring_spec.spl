@@ -66,7 +66,7 @@ use compiler.tools.lint.main.{LintConfig, LintLevel, Linter, PerfLintProfile, li
 use compiler.tools.lint._LintMain.rule_cost_tier.{lint_apply_perf_profile}
 use compiler.tools.lint.rules.perf_analysis_rule.{
     clear_perf_module_snapshots_v1, collect_perf_profile_findings_v1,
-    perf_last_module_recomputed_ids_v1, perf_last_module_reused_ids_v1
+    perf_last_module_recomputed_ids_v1, perf_last_module_reused_ids_v1, perf_module_context_text_v1
 }
 use compiler.tools.lint.rules.perf_hir_lint_verifier_v1.{default_perf_lint_registry_v1}
 
@@ -157,7 +157,7 @@ fn pw_propagate(
         file: "pw_module.spl",
         functions: pw_module_functions("pw_module.spl", src),
         registry: default_perf_lint_registry_v1(),
-        known_symbols: pw_known_symbols("pw_module.spl", src),
+        known_symbols: pw_known_symbols("pw_module.spl", src), context_text: perf_module_context_text_v1(src),
         library_implementation_identity: "stdlib-perf-v1",
         summarizer_config: config,
         analysis_profile: "T2",
@@ -256,6 +256,38 @@ describe "reuse of unchanged function summaries on a second analysis":
         expect(perf_last_module_recomputed_ids_v1()).to_contain("count_for_all")
         expect(perf_last_module_reused_ids_v1()).to_equal(["unrelated"])
         expect(pw_cost_finding(second).?).to_equal(false)
+
+    it "recomputes the caller when its callee is deleted":
+        # @req REQ-PA-I04
+        # @capture(statistics): recomputed list and presence of the cost finding
+        step("Analyse, delete the helper, analyse again")
+        clear_perf_module_snapshots_v1()
+        val _first = collect_perf_profile_findings_v1("pw_gone.spl", pw_flagship_src(), PerfLintProfile.Perf)
+        val edited = pw_caller_src() + "\n" + pw_unrelated_src("1")
+        val second = collect_perf_profile_findings_v1("pw_gone.spl", edited, PerfLintProfile.Perf)
+        expect(perf_last_module_recomputed_ids_v1()).to_contain("count_for_all")
+        expect(perf_last_module_reused_ids_v1()).to_equal(["unrelated"])
+        expect(pw_cost_finding(second).?).to_equal(false)
+
+    it "recomputes every function when a struct field or an alias changes":
+        # @req REQ-PA-I04
+        # @capture(statistics): recomputed lists after each declaration edit
+        step("Analyse the flagship file under a struct and an alias, change the field type, analyse again")
+        clear_perf_module_snapshots_v1()
+        val decls_a = "struct Box:\n    items: [i64]\n\nalias Ids = [i64]\n\n"
+        val decls_b = "struct Box:\n    items: [text]\n\nalias Ids = [i64]\n\n"
+        val decls_c = "struct Box:\n    items: [text]\n\nalias Ids = [text]\n\n"
+        val _first = collect_perf_profile_findings_v1("pw_decl.spl", decls_a + pw_flagship_src(), PerfLintProfile.Perf)
+        val _second = collect_perf_profile_findings_v1("pw_decl.spl", decls_b + pw_flagship_src(), PerfLintProfile.Perf)
+        expect(perf_last_module_recomputed_ids_v1()).to_contain("count_for_all")
+        expect(perf_last_module_reused_ids_v1()).to_equal([])
+        step("Change only the alias target and analyse again")
+        val _third = collect_perf_profile_findings_v1("pw_decl.spl", decls_c + pw_flagship_src(), PerfLintProfile.Perf)
+        expect(perf_last_module_recomputed_ids_v1()).to_contain("count_for_all")
+        expect(perf_last_module_reused_ids_v1()).to_equal([])
+        step("Analyse the same text once more: nothing changed, so everything is reused")
+        val _fourth = collect_perf_profile_findings_v1("pw_decl.spl", decls_c + pw_flagship_src(), PerfLintProfile.Perf)
+        expect(perf_last_module_reused_ids_v1()).to_contain("count_for_all")
 
     it "moves the reported lines when text is inserted above reused functions":
         # @req REQ-PA-I04
@@ -399,7 +431,7 @@ describe "call shapes lowered for caller propagation":
                 doubled.push(mf)
         val result = run_hir_perf_module_propagation_v1(HirPerfModuleRequestV1(
             file: "pw_module.spl", functions: doubled,
-            registry: default_perf_lint_registry_v1(), known_symbols: {},
+            registry: default_perf_lint_registry_v1(), known_symbols: {}, context_text: "",
             library_implementation_identity: "stdlib-perf-v1",
             summarizer_config: default_perf_summarizer_config_v1(),
             analysis_profile: "T2", previous: None))
@@ -529,7 +561,7 @@ fn pw_functions_with_body(tail: HirExpr) -> [HirPerfModuleFunctionV1]:
 fn pw_bound_with_body(tail: HirExpr, registry: CollectionOperationRegistry) -> text:
     val result = run_hir_perf_module_propagation_v1(HirPerfModuleRequestV1(
         file: "pw_module.spl", functions: pw_functions_with_body(tail),
-        registry: registry, known_symbols: {}, library_implementation_identity: "pw-registry",
+        registry: registry, known_symbols: {}, context_text: "", library_implementation_identity: "pw-registry",
         summarizer_config: default_perf_summarizer_config_v1(),
         analysis_profile: "T2", previous: None))
     pw_work_bound(result, "unrelated")

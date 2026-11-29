@@ -122,6 +122,15 @@ pub struct PerfSafeEditBatchResultV1:
 fn _contains_suppression_annotation(text_val: text) -> bool:
     text_val.contains("@allow(") or text_val.contains("#[allow(") or text_val.contains("#![allow(") or text_val.contains("#!allow(")
 
+# Occurrences of every suppression spelling in `text_val`. The post-apply
+# guard compares counts, so a file that already holds an `@allow(` still
+# refuses an edit that adds another.
+fn _suppression_annotation_count(text_val: text) -> i64:
+    var n = 0
+    for marker in ["@allow(", "#[allow(", "#![allow(", "#!allow("]:
+        n = n + text_val.split(marker).len() - 1
+    n
+
 fn _first_undischarged_reason(obligations: [SafetyObligationStatusV1]) -> text:
     for ob in obligations:
         if not ob.discharged:
@@ -583,13 +592,13 @@ pub fn apply_perf_safe_edits_in_memory_v1(req: PerfSafeEditRequestV1) -> PerfSaf
 
         val updated_body = batch_apply.text_of(orig_doc.file)
         # Step 6 (`Check`) + Step 8 (`Recover`): re-parse updated document!
-        val adds_suppression = _contains_suppression_annotation(updated_body) and not _contains_suppression_annotation(orig_doc.body)
+        val adds_suppression = _suppression_annotation_count(updated_body) > _suppression_annotation_count(orig_doc.body)
         if not source_parses(orig_doc.file, updated_body):
             rolled_back_files[orig_doc.file] = "post-apply reparse check failed; transaction rolled back to original snapshot"
             rolled_back_count = rolled_back_count + 1
             final_docs.push(orig_doc)
         elif adds_suppression:
-            rolled_back_files[orig_doc.file] = "edited text contains an @allow suppression the original did not; transaction rolled back to original snapshot"
+            rolled_back_files[orig_doc.file] = "edited text adds an @allow suppression beyond those in the original; transaction rolled back to original snapshot"
             suppression_rollbacks[orig_doc.file] = true
             rolled_back_count = rolled_back_count + 1
             final_docs.push(orig_doc)
