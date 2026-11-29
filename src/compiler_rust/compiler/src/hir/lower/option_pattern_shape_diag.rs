@@ -555,7 +555,9 @@ mod interp_ast_guard {
                 self.bind_param(param, shape);
             }
 
-            let res = self.check_block(&func.body);
+            let res = self
+                .check_block(&func.body)
+                .map(|msg| format!("{msg} (in function `{}`, line {})", func.name, func.span.line));
             self.env = saved_env;
             self.widened_vars = saved_widened;
             res
