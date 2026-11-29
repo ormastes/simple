@@ -647,6 +647,7 @@ int64_t  rt_opt_i64_to_string(int64_t raw);
 int64_t  rt_opt_value_to_string(int64_t v);
 int64_t  rt_opt_bool_to_string(int64_t raw);
 int64_t  rt_opt_f64_to_string(int64_t raw);
+int64_t  rt_opt_f64_value_to_string(int64_t v);
 int64_t  rt_value_to_string(int64_t value);
 int64_t  rt_function_not_found(const uint8_t* name, uint64_t len);
 int64_t  rt_method_not_found(const uint8_t* type_name, uint64_t type_len,
