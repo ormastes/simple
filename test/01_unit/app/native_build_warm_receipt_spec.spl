@@ -75,6 +75,7 @@ describe "native-build exact final-artifact receipt":
         val old_index_pending = env_get("SIMPLE_PACKAGE_INDEX_REBUILD_PENDING") ?? ""
         val old_index_cold = env_get("SIMPLE_PACKAGE_INDEX_COLD_INIT") ?? ""
         val old_machine_cache = env_get("SIMPLE_CACHE") ?? ""
+        val old_project = env_get("SIMPLE_PROJECT_ROOT") ?? ""
         env_set("SIMPLE_FRONTEND_CACHE", "1")
         env_set("SIMPLE_HIR_CACHE", "1")
         env_set("SIMPLE_PARSE_SHARD", "")
@@ -86,6 +87,12 @@ describe "native-build exact final-artifact receipt":
         env_set("SIMPLE_PACKAGE_INDEX_REBUILD_PENDING", "0")
         env_set("SIMPLE_PACKAGE_INDEX_COLD_INIT", "0")
         env_set("SIMPLE_CACHE", root + "/machine-cache")
+        val runtime_root = root + "/project/src/runtime"
+        val runtime_header = runtime_root + "/runtime.h"
+        expect(dir_create_all(runtime_root)).to_equal(true)
+        expect(file_write(runtime_root + "/runtime.c", "#include \"runtime.h\"\n")).to_equal(true)
+        expect(file_write(runtime_header, "#define VALUE 1\n")).to_equal(true)
+        env_set("SIMPLE_PROJECT_ROOT", root + "/project")
         val args = [
             "--entry-closure", "--source", root, "--entry", source_path,
             "--cache-dir", root + "/cache", "--backend-plugin",
@@ -135,6 +142,27 @@ describe "native-build exact final-artifact receipt":
 
         val exact_again = native_build_warm_receipt_prepare(args, binary_path)
         expect(exact_again.hit).to_equal(true)
+
+        # Runtime sources are outside the Simple entry closure. A same-length
+        # header edit must invalidate a linked executable, even when all
+        # object/closure receipts still name the same files.
+        expect(file_write(runtime_header, "#define VALUE 2\n")).to_equal(true)
+        val changed_runtime = native_build_warm_receipt_prepare(args, binary_path)
+        expect(changed_runtime.eligible).to_equal(true)
+        expect(changed_runtime.hit).to_equal(false)
+        expect(native_build_warm_receipt_prepare(object_args, binary_path).hit).to_equal(true)
+        env_set(NATIVE_BUILD_WARM_CANDIDATE_ENV, changed_runtime.candidate_path)
+        expect(native_build_warm_candidate_publish([source_path])).to_equal(true)
+        expect(file_write(runtime_header, "#define VALUE 3\n")).to_equal(true)
+        expect(native_build_warm_receipt_finish(
+            changed_runtime, complete, true, true)).to_equal(false)
+        expect(file_exists(changed_runtime.receipt_path)).to_equal(false)
+        expect(file_write(runtime_header, "#define VALUE 1\n")).to_equal(true)
+        val added_header = runtime_root + "/added.h"
+        expect(file_write(added_header, "#define EXTRA 1\n")).to_equal(true)
+        expect(native_build_warm_receipt_prepare(args, binary_path).hit).to_equal(false)
+        expect(file_delete(added_header)).to_equal(true)
+        expect(native_build_warm_receipt_prepare(args, binary_path).hit).to_equal(true)
 
         # The admitted graph generation is part of the artifact identity.
         # A new generation with unchanged source/object paths still needs the
@@ -238,6 +266,7 @@ describe "native-build exact final-artifact receipt":
         env_set("SIMPLE_PACKAGE_INDEX_ROOT_GENERATION", old_index_root)
         env_set("SIMPLE_PACKAGE_INDEX_REBUILD_PENDING", old_index_pending)
         env_set("SIMPLE_PACKAGE_INDEX_COLD_INIT", old_index_cold)
+        env_set("SIMPLE_PROJECT_ROOT", old_project)
         env_set("SIMPLE_CACHE", old_machine_cache)
         val _cleaned = dir_remove_all(root)
 
