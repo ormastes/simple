@@ -56,6 +56,8 @@ mod tests {
         let symbols = runtime_manifest_symbols(include_str!("../../common/src/runtime_symbols.rs"));
 
         assert!(!symbols.iter().any(|symbol| symbol == "C"));
-        assert!(symbols.iter().any(|symbol| symbol == "rt_arm_array_get_byte_u32"));
+        assert!(symbols
+            .iter()
+            .any(|symbol| symbol == "rt_arm_array_get_byte_u32"));
     }
 }
