@@ -1,0 +1,385 @@
+# @cover src/lib/editor/a2ui/ide_a2ui_hotswap_host.spl 80%
+# @cover src/lib/editor/extensions/a2ui_bridge.spl 80%
+# @req REQ-A2UI-011 REQ-A2UI-012
+"""
+## Purpose and audience
+Purpose: Unit verification for generalized IDE A2UI hot-swap host and
+extension bridge: default-deny mount authority, real swappable callback tables,
+ABI mismatch and missing-variant fail-closed rollback, request-boundary lease
+quiescence, hash-guarded `.screen.sdn` hot-reload + rollback preserving drafts,
+`cmd:<id>` command routing, and extension deactivation cleanup.
+Audience: IDE extension host, A2UI runtime, and verification engineers.
+"""
+
+use std.spipe.*
+use std.common.ui.a2ui.types.{A2uiValue, A2uiObjectEntry, a2ui_obj_get, a2ui_value_as_text, A2uiArgPresence}
+use std.common.app_interface.contracts.{
+    AppOpKind,
+    ReleaseAudience,
+    AppFieldSchema,
+    CommandDescriptor,
+    DraftContract,
+    AppInterfaceRegistry
+}
+use std.common.app_interface.authority.{
+    AuthorityPolicy,
+    AuthorityGate,
+    OperationPolicyRule,
+    authority_parse_regions_sdn
+}
+use std.editor.extensions.manifest.{ExtensionManifest, ExtensionCommand, ExtensionView, extension_manifest_basic}
+use std.editor.extensions.host.{ExtensionHost}
+use std.editor.a2ui.ide_a2ui_hotswap_host.{IdeA2uiHost, IdeA2uiHandlerVariant}
+use std.editor.extensions.a2ui_bridge.{
+    extension_a2ui_can_mount,
+    extension_a2ui_mount,
+    extension_a2ui_route_action,
+    extension_a2ui_deactivate
+}
+
+fn _ide_test_regions_sdn() -> text:
+    "policy:\n" +
+    "    id: ide_test_policy\n" +
+    "    schema_version: 1\n" +
+    "    revision: 1\n" +
+    "    default: deny\n" +
+    "    publisher: ide_test_owner\n" +
+    "regions:\n" +
+    "    workspace:\n" +
+    "        parent: null\n" +
+    "        ceiling: [discover, read, subscribe, invoke, compose]\n" +
+    "    panel:\n" +
+    "        parent: workspace\n" +
+    "        ceiling: [read, subscribe, invoke]\n"
+
+fn _ide_test_authority_policy() -> Result<AuthorityPolicy, text>:
+    val regions = authority_parse_regions_sdn(_ide_test_regions_sdn())?
+    Ok(AuthorityPolicy(
+        id: "ide_test_policy",
+        schema_version: 1,
+        revision: 1,
+        default_deny: true,
+        publisher: "ide_test_owner",
+        regions: regions,
+        resource_rules: [],
+        operation_rules: [
+            OperationPolicyRule(
+                operation_id: "demo.action",
+                operations: [AppOpKind.Invoke],
+                regions: ["panel"],
+                requires_activation: false,
+                input_mode: "",
+                payload_release: ReleaseAudience.HumanSurface
+            )
+        ],
+        model_snapshot_release_allowed: false,
+        new_executable_code_allowed: false,
+        policy_changes_allowed: false
+    ))
+
+fn _ide_test_registry() -> AppInterfaceRegistry:
+    var reg = AppInterfaceRegistry.new(
+        "demo.ui",
+        "demo.ext",
+        DraftContract(
+            owner: "authenticated_surface",
+            writable_paths: ["/draft/query"],
+            protected_paths: ["/draft/id"],
+            max_bytes_per_field: 4096
+        )
+    )
+    val _reg_ok = reg.register_command(CommandDescriptor(
+        id: "demo.action",
+        op_kind: AppOpKind.Invoke,
+        region: "panel",
+        arg_fields: [AppFieldSchema(name: "arg", type_name: "text", required: false, max_bytes: 256)],
+        requires_user_activation: false
+    ))
+    reg
+
+fn _ide_screen_v1() -> text:
+    "|id, parent, slot, order, region, repeat, key, expression|\n" +
+    "root, null, null, 0, workspace, null, null, \"Column()\"\n" +
+    "heading, root, children, 0, workspace, null, null, \"Text(text=\\\"IDE Panel v1\\\")\"\n" +
+    "input, root, children, 1, panel, null, null, \"TextField(label=\\\"Query\\\", value=$/draft/query)\"\n" +
+    "btn, root, children, 2, panel, null, null, \"Button(action=Event(\\\"demo.action\\\", context={arg: $/draft/query}))\"\n" +
+    "btn_lbl, btn, child, 0, panel, null, null, \"Text(text=\\\"Run v1\\\")\""
+
+fn _ide_screen_v2() -> text:
+    "|id, parent, slot, order, region, repeat, key, expression|\n" +
+    "root, null, null, 0, workspace, null, null, \"Column()\"\n" +
+    "heading, root, children, 0, workspace, null, null, \"Text(text=\\\"IDE Panel v2 Reloaded\\\")\"\n" +
+    "input, root, children, 1, panel, null, null, \"TextField(label=\\\"Query\\\", value=$/draft/query)\"\n" +
+    "btn, root, children, 2, panel, null, null, \"Button(action=Event(\\\"demo.action\\\", context={arg: $/draft/query}))\"\n" +
+    "btn_lbl, btn, child, 0, panel, null, null, \"Text(text=\\\"Run v2\\\")\""
+
+fn _ide_screen_bad_region() -> text:
+    "|id, parent, slot, order, region, repeat, key, expression|\n" +
+    "root, null, null, 0, workspace, null, null, \"Column()\"\n" +
+    "btn, root, children, 0, forbidden_region, null, null, \"Text(text=\\\"Bad\\\")\""
+
+fn _handler_v1(action_name: text, args: [A2uiObjectEntry], now_ms: i64) -> Result<text, text>:
+    val arg = match a2ui_obj_get(args, "arg"):
+        case A2uiArgPresence.Present(v): a2ui_value_as_text(v)
+        case A2uiArgPresence.Omitted: ""
+    Ok("v1:" + action_name + ":" + arg + "@" + now_ms.to_string())
+
+fn _handler_v2(action_name: text, args: [A2uiObjectEntry], now_ms: i64) -> Result<text, text>:
+    val arg = match a2ui_obj_get(args, "arg"):
+        case A2uiArgPresence.Present(v): a2ui_value_as_text(v)
+        case A2uiArgPresence.Omitted: ""
+    Ok("v2:" + action_name + ":" + arg + "@" + now_ms.to_string())
+
+fn _ext_echo_cmd(payload: text) -> Result<text, text>:
+    Ok("ext_cmd_echo:" + payload)
+
+fn _demo_manifest() -> ExtensionManifest:
+    var m = extension_manifest_basic(
+        "demo.ext",
+        "1.0.0",
+        "",
+        ["onCommand:demo.echo"],
+        [ExtensionCommand(id: "demo.echo", title: "Echo", category: "Demo")],
+        []
+    )
+    m.contributes_views = [
+        ExtensionView(id: "demo.panel", kind: "a2ui", container: "demo.box", provider: "demo.provider")
+    ]
+    m
+
+fn _contains_i64(items: [i64], target: i64) -> bool:
+    for item in items:
+        if item == target:
+            return true
+    false
+
+describe "IDE A2UI Hot-Swap Host and Extension Bridge":
+    it "REQ-A2UI-012: enforces default-deny extension view mounting until active and declared":
+        step("Create ExtensionHost with inactive demo.ext and IdeA2uiHost")
+        var ext_host = ExtensionHost.new()
+        ext_host.register_manifest(_demo_manifest(), "<test>")
+        var a2ui_host = IdeA2uiHost.create()
+
+        expect extension_a2ui_can_mount(ext_host, "demo.ext", "demo.panel") to_equal false
+        expect extension_a2ui_can_mount(ext_host, "unknown.ext", "demo.panel") to_equal false
+
+        val pol = _ide_test_authority_policy()
+        expect pol.is_ok() to_equal true
+        match pol:
+            case Ok(policy):
+                var gate = AuthorityGate.new(policy, "ide_test_secret_2026")
+                expect gate.is_ok() to_equal true
+                match gate:
+                    case Ok(mut_gate):
+                        var g = mut_gate
+                        val grant_res = g.mint_grant(
+                            "alice", "demo.panel", "demo.ext",
+                            [AppOpKind.Compose], ["workspace"],
+                            false, "n_mount_1", 999999
+                        )
+                        expect grant_res.is_ok() to_equal true
+                        match grant_res:
+                            case Ok(grant):
+                                val reg = _ide_test_registry()
+                                val v1 = IdeA2uiHandlerVariant(
+                                    variant_label: "v1",
+                                    abi_tag: "ide_abi_v1",
+                                    handler: _handler_v1
+                                )
+                                step("Verify inactive extension mount fails closed")
+                                val denied1 = extension_a2ui_mount(
+                                    ext_host, a2ui_host, "demo.ext", "demo.panel",
+                                    "alice", g, grant, reg, _ide_screen_v1(), "ide_abi_v1", v1, 1000
+                                )
+                                expect denied1.is_err() to_equal true
+                                expect a2ui_host.has_surface("demo.panel") to_equal false
+
+                                step("Activate demo.ext and verify undeclared view stays denied while declared view mounts")
+                                expect ext_host.activate("demo.ext") to_equal true
+                                expect extension_a2ui_can_mount(ext_host, "demo.ext", "undeclared.view") to_equal false
+                                expect extension_a2ui_can_mount(ext_host, "demo.ext", "demo.panel") to_equal true
+
+                                val mounted = extension_a2ui_mount(
+                                    ext_host, a2ui_host, "demo.ext", "demo.panel",
+                                    "alice", g, grant, reg, _ide_screen_v1(), "ide_abi_v1", v1, 1001
+                                )
+                                expect mounted.is_ok() to_equal true
+                                expect a2ui_host.has_surface("demo.panel") to_equal true
+                                expect a2ui_host.surface_ids().len() to_equal 1
+                            case Err(_): expect false to_equal true
+                    case Err(_): expect false to_equal true
+            case Err(_): expect false to_equal true
+
+    it "REQ-A2UI-011: swaps real handler callbacks, fails closed on ABI/variant mismatch, and quiesces in-flight leases":
+        var ext_host = ExtensionHost.new()
+        ext_host.register_manifest(_demo_manifest(), "<test>")
+        expect ext_host.activate("demo.ext") to_equal true
+        ext_host.register_command_handler("demo.ext", "demo.echo", "Echo", _ext_echo_cmd)
+
+        var a2ui_host = IdeA2uiHost.create()
+        val policy = match _ide_test_authority_policy():
+            case Ok(p): p
+            case Err(_):
+                expect false to_equal true
+                return
+        var g = match AuthorityGate.new(policy, "ide_test_secret_2026"):
+            case Ok(gt): gt
+            case Err(_):
+                expect false to_equal true
+                return
+        val grant = match g.mint_grant("alice", "demo.panel", "demo.ext", [AppOpKind.Compose], ["workspace"], false, "n_swap_1", 999999):
+            case Ok(gr): gr
+            case Err(_):
+                expect false to_equal true
+                return
+        val reg = _ide_test_registry()
+        val v1 = IdeA2uiHandlerVariant(variant_label: "v1", abi_tag: "ide_abi_v1", handler: _handler_v1)
+        val v2 = IdeA2uiHandlerVariant(variant_label: "v2", abi_tag: "ide_abi_v1", handler: _handler_v2)
+
+        expect extension_a2ui_mount(
+            ext_host, a2ui_host, "demo.ext", "demo.panel",
+            "alice", g, grant, reg, _ide_screen_v1(), "ide_abi_v1", v1, 2000
+        ).is_ok() to_equal true
+        expect a2ui_host.register_handler_variant("demo.panel", v2).is_ok() to_equal true
+        expect a2ui_host.edit_surface_draft("demo.panel", "alice", "/draft/query", "saved_draft").is_ok() to_equal true
+
+        step("Dispatch before swap invokes v1 callback")
+        val r1 = a2ui_host.dispatch_surface_action(
+            "demo.panel",
+            "demo.action",
+            [A2uiObjectEntry(key: "arg", value: A2uiValue.Text(value: "ping"))],
+            2001
+        )
+        expect r1.is_ok() to_equal true
+        match r1:
+            case Ok(msg): expect msg to_equal "v1:demo.action:ping@2001"
+            case Err(_): expect false to_equal true
+
+        step("Verify missing variant and ABI mismatch fail closed without mutating generation or active variant")
+        expect a2ui_host.hot_swap_handler("demo.panel", "missing_v", "ide_abi_v1").is_err() to_equal true
+        expect a2ui_host.hot_swap_handler("demo.panel", "v2", "wrong_abi_v9").is_err() to_equal true
+        expect a2ui_host.surface_code_generation("demo.panel") to_equal 1
+        expect a2ui_host.surface_active_variant("demo.panel") to_equal "v1"
+
+        step("Open an in-flight lease on gen 1, hot-swap to v2, and confirm new requests take v2 while gen 1 quiesces")
+        val lease1_res = a2ui_host.begin_action_lease("demo.panel")
+        expect lease1_res.is_ok() to_equal true
+        val lease1 = match lease1_res:
+            case Ok(l): l
+            case Err(_):
+                expect false to_equal true
+                return
+
+        val swap_res = a2ui_host.hot_swap_handler("demo.panel", "v2", "ide_abi_v1")
+        expect swap_res.is_ok() to_equal true
+        expect a2ui_host.surface_code_generation("demo.panel") to_equal 2
+        expect a2ui_host.surface_active_variant("demo.panel") to_equal "v2"
+
+        match a2ui_host.surface_handler_stats("demo.panel"):
+            case Some(st_mid):
+                expect st_mid.active_code_generation to_equal 2
+                expect st_mid.in_flight_on_retired to_equal 1
+                expect _contains_i64(st_mid.reclaimed_generations, 1) to_equal false
+            case None:
+                expect false to_equal true
+
+        val r2 = a2ui_host.dispatch_surface_action(
+            "demo.panel",
+            "demo.action",
+            [A2uiObjectEntry(key: "arg", value: A2uiValue.Text(value: "pong"))],
+            2002
+        )
+        expect r2.is_ok() to_equal true
+        match r2:
+            case Ok(msg): expect msg to_equal "v2:demo.action:pong@2002"
+            case Err(_): expect false to_equal true
+
+        step("Complete gen-1 lease and confirm gen 1 is reclaimed while draft remains preserved")
+        expect a2ui_host.complete_action_lease("demo.panel", lease1).is_ok() to_equal true
+        match a2ui_host.surface_handler_stats("demo.panel"):
+            case Some(st_after):
+                expect st_after.in_flight_on_retired to_equal 0
+                expect _contains_i64(st_after.reclaimed_generations, 1) to_equal true
+            case None:
+                expect false to_equal true
+        expect a2ui_host.surface_draft_text("demo.panel", "/draft/query") to_equal "saved_draft"
+
+        step("Route cmd:<id> action through extension_a2ui_route_action under IdeA2uiHost lease")
+        val cmd_res = extension_a2ui_route_action(
+            ext_host, a2ui_host, "demo.panel", "cmd:demo.echo",
+            [A2uiObjectEntry(key: "payload", value: A2uiValue.Text(value: "hello"))],
+            2003
+        )
+        expect cmd_res.is_ok() to_equal true
+        match cmd_res:
+            case Ok(out): expect out to_equal "ext_cmd_echo:hello"
+            case Err(_): expect false to_equal true
+
+    it "REQ-A2UI-011 REQ-A2UI-012: supports hash-skipped screen reload, bad-SDN rollback preserving drafts, and deactivation cleanup":
+        var ext_host = ExtensionHost.new()
+        ext_host.register_manifest(_demo_manifest(), "<test>")
+        expect ext_host.activate("demo.ext") to_equal true
+
+        var a2ui_host = IdeA2uiHost.create()
+        val policy = match _ide_test_authority_policy():
+            case Ok(p): p
+            case Err(_):
+                expect false to_equal true
+                return
+        var g = match AuthorityGate.new(policy, "ide_test_secret_2026"):
+            case Ok(gt): gt
+            case Err(_):
+                expect false to_equal true
+                return
+        val grant = match g.mint_grant("alice", "demo.panel", "demo.ext", [AppOpKind.Compose], ["workspace"], false, "n_reload_1", 999999):
+            case Ok(gr): gr
+            case Err(_):
+                expect false to_equal true
+                return
+        val reg = _ide_test_registry()
+        val v1 = IdeA2uiHandlerVariant(variant_label: "v1", abi_tag: "ide_abi_v1", handler: _handler_v1)
+
+        expect extension_a2ui_mount(
+            ext_host, a2ui_host, "demo.ext", "demo.panel",
+            "alice", g, grant, reg, _ide_screen_v1(), "ide_abi_v1", v1, 3000
+        ).is_ok() to_equal true
+        val initial_comp_rev = a2ui_host.surface_composition_revision("demo.panel")
+        expect initial_comp_rev to_equal 2
+        expect a2ui_host.edit_surface_draft("demo.panel", "alice", "/draft/query", "keep_me").is_ok() to_equal true
+
+        step("Poll with unchanged screen content skips reload and keeps composition_revision")
+        val skip_res = a2ui_host.poll_screen_content_reload("demo.panel", _ide_screen_v1(), 3001)
+        expect skip_res.is_ok() to_equal true
+        match skip_res:
+            case Ok(changed): expect changed to_equal false
+            case Err(_): expect false to_equal true
+        expect a2ui_host.surface_composition_revision("demo.panel") to_equal 2
+
+        step("Poll with updated valid screen content reloads atomically and preserves drafts")
+        val apply_res = a2ui_host.poll_screen_content_reload("demo.panel", _ide_screen_v2(), 3002)
+        expect apply_res.is_ok() to_equal true
+        match apply_res:
+            case Ok(changed): expect changed to_equal true
+            case Err(_): expect false to_equal true
+        expect a2ui_host.surface_composition_revision("demo.panel") to_equal 3
+        expect a2ui_host.surface_draft_text("demo.panel", "/draft/query") to_equal "keep_me"
+        match a2ui_host.render_surface_html("demo.panel"):
+            case Ok(html): expect html to_contain "IDE Panel v2 Reloaded"
+            case Err(_): expect false to_equal true
+
+        step("Invalid screen SDN rolls back cleanly without changing composition_revision or clearing drafts")
+        val bad_res = a2ui_host.hot_reload_screen_sdn("demo.panel", _ide_screen_bad_region(), 3003)
+        expect bad_res.is_err() to_equal true
+        expect a2ui_host.surface_composition_revision("demo.panel") to_equal 3
+        expect a2ui_host.surface_draft_text("demo.panel", "/draft/query") to_equal "keep_me"
+        match a2ui_host.render_surface_html("demo.panel"):
+            case Ok(html): expect html to_contain "IDE Panel v2 Reloaded"
+            case Err(_): expect false to_equal true
+
+        step("Deactivate extension and verify surfaces are unmounted and re-mount denied")
+        val removed = extension_a2ui_deactivate(ext_host, a2ui_host, "demo.ext")
+        expect removed to_equal 1
+        expect a2ui_host.has_surface("demo.panel") to_equal false
+        expect a2ui_host.surface_ids().len() to_equal 0
+        expect ext_host.is_active("demo.ext") to_equal false
+        expect extension_a2ui_can_mount(ext_host, "demo.ext", "demo.panel") to_equal false

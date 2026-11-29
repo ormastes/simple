@@ -210,7 +210,12 @@ pub(super) fn eval_collection_expr(
             let result = if segments.len() == 2 {
                 let enum_name = &segments[0];
                 let variant = &segments[1];
-                if let Some(enum_def) = enums.get(enum_name) {
+                let enum_def_opt = enums
+                    .get(enum_name)
+                    .cloned()
+                    .or_else(|| crate::interpreter::owner_module_enum(enum_name))
+                    .or_else(|| crate::interpreter::GLOBAL_ENUMS.with(|cell| cell.borrow().get(enum_name).cloned()));
+                if let Some(enum_def) = enum_def_opt {
                     if enum_def.variants.iter().any(|v| &v.name == variant) {
                         Ok(Value::Enum {
                             enum_name: enum_name.clone(),

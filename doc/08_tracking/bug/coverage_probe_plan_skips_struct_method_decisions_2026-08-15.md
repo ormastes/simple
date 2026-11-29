@@ -51,3 +51,10 @@ document the scope limit in the coverage guide. Cross-check whether class
 methods and free functions in the same file attribute correctly (they do in
 sibling modules, e.g. vulkan_present_damage_gate.spl 9/9).
 
+## Fix Implemented (2026-11-29, p3-sweep2o)
+
+- Confirmed at tip that interpreter static site walking (`coverage_sites.rs:118` `Node::Struct` / `Node::Impl`) and `MirLowerer` (`test_struct_method_decision_probes`) already emit/record struct-method decisions in interpreter mode (`SIMPLE_EXECUTION_MODE=interpret SIMPLE_COVERAGE=1`: 3/3 decisions, 4 conditions, 10/10 lines across `check_free`, `Receipt.is_valid`, and `impl Receipt: is_large`).
+- Found and fixed the live Rust-seed JIT gap: `run_file_jit_inner` and `run_source_in_memory_native` in `src/compiler_rust/driver/src/exec_core.rs` called `lower_to_mir_jit`, which hardcoded `coverage_enabled = false` and `current_file = None`, causing `SIMPLE_COVERAGE=1 simple.exe run ...` on the default JIT lane to write `total_decisions: 0`.
+- Added `lower_to_mir_jit_with_coverage` in `src/compiler_rust/compiler/src/mir/lower/mod.rs`, wired `is_coverage_enabled()` + file path in `src/compiler_rust/driver/src/exec_core.rs`, and added `test_jit_struct_body_and_impl_method_coverage_probes_with_file` in `src/compiler_rust/compiler/src/mir/lower/tests/coverage_tests.rs`.
+- Rebuilt `C:/dev/lanes/p3-wb-target/release/simple.exe` and verified `SIMPLE_JIT_STRICT=1 SIMPLE_COVERAGE=1`: `total_decisions: 5, covered_decisions: 5` (covering free fn line 2, struct-body method `Receipt.is_valid` line 11, and impl method `Receipt.is_large` line 17) and `total_conditions: 4, covered_conditions: 2`. Note: `bin/simple.exe` / stage-2 self-hosted binaries still need rebuild (`fix-implemented-verification-pending`), and `vulkan_presenter.spl` has been removed from `src/lib/nogc_sync_mut/gpu/engine2d/`.
+

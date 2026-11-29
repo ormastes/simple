@@ -11,6 +11,7 @@ use std.spec.step
 
 use compiler.driver.driver_source_loading.{_driver_resolve_entry_import, _driver_collect_entry_import_source}
 use compiler.frontend.core.parser.{parse_module, parser_has_errors}
+use app.cli.bootstrap_main.{bootstrap_capsule_prepass_worker_args_v1}
 extern fn rt_file_read_text(path: text) -> text?
 fn bootstrap_main_source() -> text:
     rt_file_read_text("src/app/cli/bootstrap_main.spl") ?? ""
@@ -317,3 +318,27 @@ describe "bootstrap main source":
         expect(desugar.contains("Dict.new()")).to_equal(false)
         expect(desugar.contains("= Map()")).to_equal(false)
         expect(desugar.contains("= Dict()")).to_equal(false)
+
+    it "strips --source for Stage4 capsule shard prepass while preserving Stage3 and coordinator --source":
+        # @req REQ-SSPEC-APP
+        step("verify Stage4 prepass worker args strip --source to match prepublished closure authority")
+        val raw = [
+            "simple", "native-build", "--entry", "src/app/cli/main.spl",
+            "--source", "src/compiler", "--source=src/lib",
+            "--mode", "dynload", "-o", "build/simple"
+        ]
+        val stage4_prepass = bootstrap_capsule_prepass_worker_args_v1(raw, "1")
+        expect(stage4_prepass).to_equal([
+            "--entry", "src/app/cli/main.spl", "--mode", "dynload", "-o", "build/simple"
+        ])
+        val stage3_prepass = bootstrap_capsule_prepass_worker_args_v1(raw, "")
+        expect(stage3_prepass.contains("--source")).to_equal(true)
+        expect(stage3_prepass.contains("--source=src/lib")).to_equal(true)
+        val coord_no_entry = bootstrap_capsule_prepass_worker_args_v1([
+            "simple", "native-build", "src/app/cli/main.spl", "--source", "src/compiler", "-o", "build/simple"
+        ], "1")
+        expect(coord_no_entry.contains("--source")).to_equal(true)
+
+        val source = bootstrap_main_source()
+        expect(source).to_contain("bootstrap_capsule_prepass_worker_args_v1(args, env_get(\"SIMPLE_BOOTSTRAP_STAGE4\") ?? \"\")")
+        expect(source).to_contain("val stage4_closure_args = bootstrap_stage4_closure_worker_args_v1(bootstrap_native_build_worker_args(args))")

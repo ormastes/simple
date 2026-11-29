@@ -4,7 +4,8 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashSet;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::byte_kernels::{
     avx2_byte_find, avx2_byte_rfind, avx512_byte_find, avx512_byte_rfind, byte_split_ranges_for_tier, neon_byte_find,
@@ -40,6 +41,98 @@ thread_local! {
     /// call on the same thread, which every current consumer already honors
     /// by reading the pointer immediately.
     static INTERP_CSTR_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// Number of active transient scopes/sessions owned by the current thread (0..=2).
+    static LOCAL_OPEN_OWNERS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// Same-thread deferred untracks queued when `TRANSIENT_HEAP_SCOPE` was borrowed.
+    static HAS_PENDING_SCOPE_UNTRACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PENDING_SCOPE_UNTRACK: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// Same-thread deferred untracks queued when `SESSION_HEAP` was borrowed.
+    static HAS_PENDING_SESSION_UNTRACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PENDING_SESSION_UNTRACK: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+struct ForeignUntrackInbox {
+    has_pending: AtomicBool,
+    addrs: Mutex<Vec<usize>>,
+}
+
+impl ForeignUntrackInbox {
+    fn new() -> Self {
+        Self {
+            has_pending: AtomicBool::new(false),
+            addrs: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn push(&self, addr: usize) {
+        if let Ok(mut guard) = self.addrs.lock() {
+            guard.push(addr);
+            self.has_pending.store(true, AtomicOrdering::Release);
+        }
+    }
+
+    fn drain(&self) -> Vec<usize> {
+        if !self.has_pending.load(AtomicOrdering::Acquire) {
+            return Vec::new();
+        }
+        let Ok(mut guard) = self.addrs.lock() else {
+            return Vec::new();
+        };
+        self.has_pending.store(false, AtomicOrdering::Release);
+        std::mem::take(&mut *guard)
+    }
+}
+
+struct InboxRegistration {
+    tag: usize,
+}
+
+impl Drop for InboxRegistration {
+    fn drop(&mut self) {
+        unregister_foreign_untrack_inbox(self.tag);
+    }
+}
+
+static ACTIVE_SCOPE_OR_SESSION_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_UNTRACK_INBOXES: OnceLock<Mutex<Vec<(std::thread::ThreadId, usize, Arc<ForeignUntrackInbox>)>>> =
+    OnceLock::new();
+static NEXT_INBOX_TAG: AtomicUsize = AtomicUsize::new(1);
+
+fn active_untrack_inboxes() -> &'static Mutex<Vec<(std::thread::ThreadId, usize, Arc<ForeignUntrackInbox>)>> {
+    ACTIVE_UNTRACK_INBOXES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn register_foreign_untrack_inbox(inbox: &Arc<ForeignUntrackInbox>) -> InboxRegistration {
+    let tag = NEXT_INBOX_TAG.fetch_add(1, AtomicOrdering::Relaxed);
+    let tid = std::thread::current().id();
+    if let Ok(mut guard) = active_untrack_inboxes().lock() {
+        guard.push((tid, tag, Arc::clone(inbox)));
+    }
+    ACTIVE_SCOPE_OR_SESSION_COUNT.fetch_add(1, AtomicOrdering::Release);
+    let _ = LOCAL_OPEN_OWNERS.try_with(|c| c.set(c.get().saturating_add(1)));
+    InboxRegistration { tag }
+}
+
+fn unregister_foreign_untrack_inbox(tag: usize) {
+    ACTIVE_SCOPE_OR_SESSION_COUNT.fetch_sub(1, AtomicOrdering::AcqRel);
+    let _ = LOCAL_OPEN_OWNERS.try_with(|c| c.set(c.get().saturating_sub(1)));
+    if let Ok(mut guard) = active_untrack_inboxes().lock() {
+        if let Some(pos) = guard.iter().position(|(_, t, _)| *t == tag) {
+            guard.swap_remove(pos);
+        }
+    }
+}
+
+fn enqueue_foreign_untrack(addr: usize) {
+    let tid = std::thread::current().id();
+    let Ok(guard) = active_untrack_inboxes().lock() else {
+        return;
+    };
+    for (owner_tid, _, inbox) in guard.iter() {
+        if *owner_tid != tid {
+            inbox.push(addr);
+        }
+    }
 }
 
 static SESSION_HEAP_NEXT_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
@@ -53,10 +146,29 @@ struct SessionHeap {
     alloc_depth: i32,
     objects: Vec<RuntimeValue>,
     owned: super::heap::HeapPtrSet<usize>,
+    inbox: Arc<ForeignUntrackInbox>,
+    inbox_reg: Option<InboxRegistration>,
 }
 
 impl SessionHeap {
+    fn drain_pending(&mut self) {
+        if HAS_PENDING_SESSION_UNTRACK
+            .try_with(|f| f.replace(false))
+            .unwrap_or(false)
+        {
+            if let Ok(pending) = PENDING_SESSION_UNTRACK.try_with(|q| std::mem::take(&mut *q.borrow_mut())) {
+                for addr in pending {
+                    self.owned.remove(&addr);
+                }
+            }
+        }
+        for addr in self.inbox.drain() {
+            self.owned.remove(&addr);
+        }
+    }
+
     fn adopt(&mut self, value: RuntimeValue) {
+        self.drain_pending();
         if value.is_heap() && self.owned.insert(value.as_heap_ptr() as usize) {
             self.objects.push(value);
         }
@@ -94,9 +206,12 @@ pub fn session_adopt_visits_debug() -> u64 {
 pub fn session_heap_owns(value: RuntimeValue) -> bool {
     value.is_heap()
         && SESSION_HEAP.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .is_some_and(|session| session.owned.contains(&(value.as_heap_ptr() as usize)))
+            let mut slot = slot.borrow_mut();
+            let Some(session) = slot.as_mut() else {
+                return false;
+            };
+            session.drain_pending();
+            session.owned.contains(&(value.as_heap_ptr() as usize))
         })
 }
 
@@ -121,9 +236,27 @@ struct TransientHeapScope {
     /// per-promote `retain` (O(objects) per call -> O(N^2) for N promotes;
     /// doc/05_design/compiler/memory/build_session_memory_model_v1.md §6, BSM P0).
     promoted: super::heap::HeapPtrSet<u64>,
+    inbox: Arc<ForeignUntrackInbox>,
+    inbox_reg: Option<InboxRegistration>,
 }
 
 impl TransientHeapScope {
+    fn drain_pending(&mut self) {
+        if HAS_PENDING_SCOPE_UNTRACK
+            .try_with(|f| f.replace(false))
+            .unwrap_or(false)
+        {
+            if let Ok(pending) = PENDING_SCOPE_UNTRACK.try_with(|q| std::mem::take(&mut *q.borrow_mut())) {
+                for addr in pending {
+                    transient_untrack_in_scope(self, RuntimeValue(addr as u64 | super::tags::TAG_HEAP));
+                }
+            }
+        }
+        for addr in self.inbox.drain() {
+            transient_untrack_in_scope(self, RuntimeValue(addr as u64 | super::tags::TAG_HEAP));
+        }
+    }
+
     fn sync_index(&mut self) {
         while self.indexed < self.objects.len() {
             let object = self.objects[self.indexed];
@@ -138,6 +271,7 @@ impl TransientHeapScope {
     }
 
     fn owns_heap_ptr(&mut self, root_ptr: *mut super::heap::HeapHeader) -> bool {
+        self.drain_pending();
         self.sync_index();
         // A heap address has one canonical RuntimeValue representation (the
         // address plus TAG_HEAP). Duplicate tracking therefore does not make
@@ -159,6 +293,7 @@ impl TransientHeapScope {
         reachable: &super::heap::HeapPtrSet<u64>,
         mut released: Option<&mut Vec<RuntimeValue>>,
     ) {
+        self.drain_pending();
         self.sync_index();
         if self.index_ambiguous {
             // Deferred: rt_transient_array_scope_end filters once.
@@ -245,27 +380,49 @@ pub(crate) fn transient_untrack_freed_addr(addr: usize) {
 }
 
 /// Hot free path: one thread-local access per slot, inlined; the scope work
-/// runs out of line only when this thread has an open scope.
+/// runs out of line only when this thread has an open scope. Cross-thread frees
+/// and frees while a slot is borrowed are queued into the owner's inbox or
+/// same-thread pending list and drained before reuse/promotion/scope-end.
 #[inline]
 fn transient_untrack_freed(value: RuntimeValue) {
     let addr = value.as_heap_ptr() as usize;
-    let _ = SESSION_HEAP.try_with(|slot| {
-        if let Ok(mut slot) = slot.try_borrow_mut() {
+    let _ = SESSION_HEAP.try_with(|slot| match slot.try_borrow_mut() {
+        Ok(mut slot) => {
             if let Some(session) = slot.as_mut() {
                 // `owned` is the membership truth; `rt_session_heap_end`
                 // frees only entries still in it.
                 session.owned.remove(&addr);
             }
         }
-    });
-    let _ = TRANSIENT_HEAP_SCOPE.try_with(|slot| {
-        let Ok(mut slot) = slot.try_borrow_mut() else {
-            return;
-        };
-        if let Some(scope) = slot.as_mut() {
-            transient_untrack_in_scope(scope, value);
+        Err(_) => {
+            let _ = PENDING_SESSION_UNTRACK.try_with(|q| {
+                if let Ok(mut q) = q.try_borrow_mut() {
+                    q.push(addr);
+                    let _ = HAS_PENDING_SESSION_UNTRACK.try_with(|f| f.set(true));
+                }
+            });
         }
     });
+    let _ = TRANSIENT_HEAP_SCOPE.try_with(|slot| match slot.try_borrow_mut() {
+        Ok(mut slot) => {
+            if let Some(scope) = slot.as_mut() {
+                transient_untrack_in_scope(scope, value);
+            }
+        }
+        Err(_) => {
+            let _ = PENDING_SCOPE_UNTRACK.try_with(|q| {
+                if let Ok(mut q) = q.try_borrow_mut() {
+                    q.push(addr);
+                    let _ = HAS_PENDING_SCOPE_UNTRACK.try_with(|f| f.set(true));
+                }
+            });
+        }
+    });
+    let global = ACTIVE_SCOPE_OR_SESSION_COUNT.load(AtomicOrdering::Acquire);
+    let local = LOCAL_OPEN_OWNERS.try_with(|c| c.get() as usize).unwrap_or(0);
+    if global > local {
+        enqueue_foreign_untrack(addr);
+    }
 }
 
 #[inline(never)]
@@ -336,6 +493,7 @@ pub(crate) fn track_transient_heap(value: RuntimeValue) -> RuntimeValue {
     TRANSIENT_HEAP_SCOPE.with(|slot| {
         if let Some(scope) = slot.borrow_mut().as_mut() {
             if !scope.paused {
+                scope.drain_pending();
                 scope.objects.push(value);
             }
         }
@@ -3251,6 +3409,8 @@ pub extern "C" fn rt_transient_array_scope_begin() -> bool {
         if unsafe { rt_transient_raw_scope_begin() } == 0 {
             return false;
         }
+        let inbox = Arc::new(ForeignUntrackInbox::new());
+        let inbox_reg = register_foreign_untrack_inbox(&inbox);
         *slot = Some(TransientHeapScope {
             id,
             paused: false,
@@ -3259,6 +3419,8 @@ pub extern "C" fn rt_transient_array_scope_begin() -> bool {
             indexed: 0,
             index_ambiguous: false,
             promoted: Default::default(),
+            inbox,
+            inbox_reg: Some(inbox_reg),
         });
         true
     })
@@ -3334,6 +3496,7 @@ pub extern "C" fn rt_transient_array_scope_pause() -> bool {
         if unsafe { rt_transient_raw_scope_pause() } == 0 {
             return false;
         }
+        scope.drain_pending();
         scope.paused = true;
         true
     })
@@ -3675,6 +3838,8 @@ pub extern "C" fn rt_transient_array_scope_end() -> bool {
     let Some(mut scope) = scope else {
         return false;
     };
+    scope.inbox_reg.take();
+    scope.drain_pending();
     // The ONE deferred compaction (BSM P0): drop objects promoted while the
     // index was ambiguous. The common path already tombstoned them to NIL.
     if !scope.promoted.is_empty() {
@@ -3776,7 +3941,16 @@ pub extern "C" fn rt_session_heap_begin() -> u32 {
         if id == 0 {
             return 0;
         }
-        *slot = Some(SessionHeap { id, alloc_depth: 0, objects: Vec::new(), owned: Default::default() });
+        let inbox = Arc::new(ForeignUntrackInbox::new());
+        let inbox_reg = register_foreign_untrack_inbox(&inbox);
+        *slot = Some(SessionHeap {
+            id,
+            alloc_depth: 0,
+            objects: Vec::new(),
+            owned: Default::default(),
+            inbox,
+            inbox_reg: Some(inbox_reg),
+        });
         id
     })
 }
@@ -3803,6 +3977,8 @@ pub extern "C" fn rt_session_heap_end(session: u32) -> bool {
     // (`transient_untrack_freed`); its address may now belong to an object
     // this session does not own.
     let mut heap = heap;
+    heap.inbox_reg.take();
+    heap.drain_pending();
     let owned = std::mem::take(&mut heap.owned);
     heap.objects
         .retain(|object| object.is_heap() && owned.contains(&(object.as_heap_ptr() as usize)));
@@ -10402,5 +10578,118 @@ mod transient_scope_stale_entry_tests {
         let survivor = alloc_at(addr, || rt_string_new(text.as_ptr(), text.len() as u64));
         assert!(rt_transient_array_scope_end());
         assert_eq!(survivor.heap_type(), Some(HeapObjectType::String), "persistent string freed by scope end");
+        assert_eq!(rt_string_free(survivor), 1);
+    }
+
+    #[test]
+    fn cross_thread_free_address_reused_while_paused_survives_scope_end() {
+        let text = "cross-thread-stale-probe";
+        assert!(rt_transient_array_scope_begin());
+        let doomed = rt_string_new(text.as_ptr(), text.len() as u64);
+        let addr = doomed.as_heap_ptr() as usize;
+        let raw_bits = doomed.0;
+        let handle = std::thread::spawn(move || {
+            assert_eq!(rt_string_free(RuntimeValue(raw_bits)), 1);
+        });
+        handle.join().expect("worker thread freed string");
+        assert!(rt_transient_array_scope_pause());
+        // Cross-thread free must have queued `addr` and pause must have drained it:
+        // zero stale entries remain in `scope.objects`, and `by_ptr` stays unambiguous.
+        TRANSIENT_HEAP_SCOPE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let scope = slot.as_mut().expect("active scope");
+            assert!(!scope.owns_heap_ptr(addr as *mut HeapHeader));
+            assert!(!scope.index_ambiguous);
+            assert!(!scope.objects.iter().any(|o| o.is_heap() && o.as_heap_ptr() as usize == addr));
+        });
+        assert!(rt_transient_array_scope_end());
+    }
+
+    #[test]
+    fn cross_thread_free_address_reused_survives_session_end() {
+        let text = "cross-thread-session-probe";
+        let session = rt_session_heap_begin();
+        assert_ne!(session, 0);
+        let doomed = rt_string_new(text.as_ptr(), text.len() as u64);
+        let raw_bits = doomed.0;
+        let handle = std::thread::spawn(move || {
+            assert_eq!(rt_string_free(RuntimeValue(raw_bits)), 1);
+        });
+        handle.join().expect("worker thread freed session string");
+        assert!(!session_heap_owns(doomed), "session must untrack cross-thread free");
+        assert!(rt_session_heap_end(session));
+    }
+
+    #[test]
+    fn borrowed_scope_slot_free_address_reused_while_paused_survives_scope_end() {
+        let text = "borrowed-slot-stale-probe";
+        assert!(rt_transient_array_scope_begin());
+        let doomed = rt_string_new(text.as_ptr(), text.len() as u64);
+        let addr = doomed.as_heap_ptr() as usize;
+        TRANSIENT_HEAP_SCOPE.with(|slot| {
+            let _borrow = slot.borrow();
+            assert_eq!(rt_string_free(doomed), 1);
+        });
+        assert!(rt_transient_array_scope_pause());
+        TRANSIENT_HEAP_SCOPE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let scope = slot.as_mut().expect("active scope");
+            assert!(!scope.owns_heap_ptr(addr as *mut HeapHeader));
+            assert!(!scope.index_ambiguous);
+            assert!(!scope.objects.iter().any(|o| o.is_heap() && o.as_heap_ptr() as usize == addr));
+        });
+        assert!(rt_transient_array_scope_end());
+    }
+
+    #[test]
+    fn borrowed_session_slot_free_no_longer_owns_freed_object() {
+        let text = "borrowed-session-stale-probe";
+        let session = rt_session_heap_begin();
+        assert_ne!(session, 0);
+        let doomed = rt_string_new(text.as_ptr(), text.len() as u64);
+        SESSION_HEAP.with(|slot| {
+            let _borrow = slot.borrow();
+            assert_eq!(rt_string_free(doomed), 1);
+        });
+        assert!(!session_heap_owns(doomed));
+        assert!(rt_session_heap_end(session));
+    }
+
+    #[test]
+    fn object_free_unregisters_and_untracks_from_scope() {
+        use super::super::objects::{rt_object_free, rt_object_new};
+        assert!(rt_transient_array_scope_begin());
+        let doomed = rt_object_new(1, 2);
+        let addr = doomed.as_heap_ptr() as usize;
+        assert!(super::super::heap::is_registered_heap_ptr(addr as *mut HeapHeader));
+        rt_object_free(doomed);
+        assert!(!super::super::heap::is_registered_heap_ptr(addr as *mut HeapHeader));
+        assert!(rt_transient_array_scope_pause());
+        TRANSIENT_HEAP_SCOPE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let scope = slot.as_mut().expect("active scope");
+            assert!(!scope.owns_heap_ptr(addr as *mut HeapHeader));
+            assert!(!scope.objects.iter().any(|o| o.is_heap() && o.as_heap_ptr() as usize == addr));
+        });
+        assert!(rt_transient_array_scope_end());
+    }
+
+    #[test]
+    fn closure_free_unregisters_and_untracks_from_scope() {
+        use super::super::objects::{rt_closure_free, rt_closure_new};
+        assert!(rt_transient_array_scope_begin());
+        let doomed = rt_closure_new(std::ptr::null(), 1);
+        let addr = doomed.as_heap_ptr() as usize;
+        assert!(super::super::heap::is_registered_heap_ptr(addr as *mut HeapHeader));
+        rt_closure_free(doomed);
+        assert!(!super::super::heap::is_registered_heap_ptr(addr as *mut HeapHeader));
+        assert!(rt_transient_array_scope_pause());
+        TRANSIENT_HEAP_SCOPE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let scope = slot.as_mut().expect("active scope");
+            assert!(!scope.owns_heap_ptr(addr as *mut HeapHeader));
+            assert!(!scope.objects.iter().any(|o| o.is_heap() && o.as_heap_ptr() as usize == addr));
+        });
+        assert!(rt_transient_array_scope_end());
     }
 }

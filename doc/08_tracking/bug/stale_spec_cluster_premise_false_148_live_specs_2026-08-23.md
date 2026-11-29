@@ -136,3 +136,15 @@ Re-verified **OPEN** on `origin/release/1.0.0` (Linux aarch64):
 - Symbol presence in `src/`: `lower_module` (111 files), `TreeSitter` (65 files), `MirLowering` (138 files). Of the 6 previously-absent symbols, 3 now match in `src/` (`first_unemitted_call_destination`, `ptx_mir_kind_to_primitive`, `sffi_in_verified_error`), while `is_model_complete`, `resolve_flat_methods`, and `simpleos_forbidden_allocator_symbols_from_names` remain 0.
 - Worked case `SIMPLE_LIB=src bin/simple test test/01_unit/compiler/backend/cuda_source_global_pointer_abi_spec.spl --mode=interpreter` passes (`4 total, 4 passed, 0 failed`, now importing `compiler.mir.mir_lowering.{MirLowering}`), though `src/compiler/50.mir/mir.spl` / `mir_lowering.spl` / `mir_lowering_types.spl` still do not re-export `MirLowering` directly.
 - Full 148-row cluster (`B-spec-api-drift` / `B-spec-source-text-drift`) re-triage remains open.
+
+## Update 2026-11-29 (p3-sweep1j2 — BLOCKED on missing external 148-row artifact & `resolve_flat_methods` implementation)
+
+- **Windows tip verification (`95e491fe797`, `SIMPLE_LIB=C:/dev/lanes/p3-we/src C:/dev/keep/seeds/simple-local-20261127l.exe`):**
+  - `test/01_unit/compiler/backend/cuda_source_global_pointer_abi_spec.spl --mode=interpreter`: `4 total, 4 passed, 0 failed` (`outcome=OK`).
+  - `test/01_unit/compiler/70.backend/aggregate_return_backend_spec.spl --mode=interpreter` (uses `use compiler.mir.mir.*` alone for `MirLowering`): `1 total, 1 passed, 0 failed` (`outcome=OK`).
+  - Direct seed probe (`use compiler.mir.mir.*` -> `MirLowering.new(SymbolTable.new())`): exits 0 (`ok`). Note: `mir_lowering_types.spl` has no `export` list so all structs remain visible by default; adding a partial `export` list would hide sibling types in `mir_lowering_types.spl`.
+  - Remaining 3 absent-in-`src/` symbols checked across `src/` and `test/`:
+    - `is_model_complete`: 0 matches in `src/` and `test/` (migrated to `is_fully_proven()`).
+    - `simpleos_forbidden_allocator_symbols_from_names`: 0 matches in `src/` and `test/`.
+    - `resolve_flat_methods`: 0 matches in `src/` (tracked separately in `doc/08_tracking/bug/undeclared_imported_symbols_census.md`); `test/01_unit/compiler/semantics/flat_imported_method_resolution_spec.spl --mode=interpreter` fails `1 total, 0 passed, 1 failed` (`semantic: function \`resolve_flat_methods\` not found`).
+- **Blocker:** The 148-row cluster tables (`B-spec-api-drift` / `B-spec-source-text-drift`) from the 2026-08-23 triage brief are not committed anywhere in the repository (`rg` finds zero occurrences outside `simple_hardening_plan_2026-08-21.md` and this doc), so the full 148-row re-triage cannot be re-executed from in-tree artifacts. Kept `open`.

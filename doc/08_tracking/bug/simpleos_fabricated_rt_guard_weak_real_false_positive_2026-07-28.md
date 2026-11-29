@@ -1,6 +1,6 @@
 # Fabricated-`rt_*` link guard misclassifies weak-but-real definitions — blocks landing
 
-- **Status:** OPEN — guard is UNCOMMITTED and must not land as written
+- **Status:** CLOSED (stale — already fixed at tip; pinning spec added 2026-11-29)
 - **Severity:** BLOCKER (would break every SimpleOS x86_64 production link)
 - **Area:** `src/compiler/70.backend/backend/llvm_native_link.spl`
   (`simpleos_check_no_fabricated_rt_stubs`, ~`:1950`)
@@ -115,3 +115,13 @@ bodies — this was not measured.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 guard is UNCOMMITTED and must not land as written per in-file status; owner: SimpleOS link-guard lane.
+
+## Resolution 2026-11-29 (p3-wd, stale-closed + pinning spec)
+
+- **Already fixed at tip** (landed in `b81cd5afd72` and follow-ups):
+  1. `simpleos_check_no_fabricated_rt_stubs` (`src/compiler/70.backend/backend/simpleos_native_guards.spl:99-240`) now collects defined symbols at any binding including weak definitions via `simpleos_defined_symbols_any_binding` (`src/compiler/70.backend/backend/simpleos_native_symbols.spl:378-431`) and subtracts only constant-return bodies via `simpleos_trivial_body_rt_symbols` (`src/compiler/70.backend/backend/simpleos_native_trivial_body.spl`).
+  2. `config/simpleos_fabricated_rt_baseline.sdn` was re-measured under body classification (49 rows for `simpleos_wm_production_desktop.elf`, recovering all 6 weak-real symbols; 5 rows for `simpleos_riscv64_smf_fs.elf`).
+  3. All four arch linkers (`x86_64`, `arm64`, `riscv64`, `riscv32`) call `simpleos_check_no_fabricated_rt_stubs` in `src/compiler/70.backend/backend/simpleos_native_linkers.spl:179,454,637,696`.
+- **Pinning spec added:** `test/01_unit/compiler/backend/simpleos_weak_real_rt_guard_spec.spl` compiles an `x86_64-unknown-elf` `.o` containing both `__attribute__((weak))` non-trivial `rt_weak_real_probe` and `__attribute__((weak))` constant-return `rt_weak_trivial_probe`, and verifies `simpleos_defined_symbols_any_binding`, `simpleos_trivial_body_rt_symbols`, and `simpleos_check_no_fabricated_rt_stubs` accept the weak-real symbol and refuse the weak-trivial symbol.
+- **Verification:** `SIMPLE_LIB=C:/dev/lanes/p3-wd/src C:/dev/keep/seeds/simple-local-20261127l.exe test test/01_unit/compiler/backend/simpleos_weak_real_rt_guard_spec.spl` -> `outcome=OK declared>=1 executed=1 passed=1 failed=0`.
+- **Status:** `closed` (stale). Shard `doc/08_tracking/bug/db/simpleos_fabricated_rt_guard_weak_real_false_positive_2026-07-28.sdn` created and sealed.

@@ -11,6 +11,7 @@
 use std.nogc_sync_mut.io_runtime.{dir_create_all, is_file, process_run_timeout}
 use std.nogc_sync_mut.io.env_ops.{host_os}
 use std.io_runtime.{env_get_opt}
+use std.common.trace.observer_build_route_v1.{TraceBuildRouteKindV1}
 use compiler.backend.runtime_compiler.{find_c_compiler, find_runtime_source_dir}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw}
 
@@ -28,6 +29,26 @@ fn xray_llvm_target_is_darwin_v1(target: text) -> bool:
 @allow(primitive_api)
 pub fn xray_llvm_target_is_windows_v1(target: text) -> bool:
     target.contains("-windows") or target.contains("-mingw") or target.contains("-msvc")
+
+# reason: boolean target-triple classifier for canonical FreeBSD/OpenBSD/NetBSD targets
+@allow(primitive_api)
+pub fn xray_llvm_target_is_bsd_v1(target: text) -> bool:
+    (target == "x86_64-unknown-freebsd" or target == "aarch64-unknown-freebsd" or
+        target == "x86_64-unknown-openbsd" or target == "aarch64-unknown-openbsd" or
+        target == "x86_64-unknown-netbsd" or target == "aarch64-unknown-netbsd")
+
+fn _xray_llvm_target_is_linux_supported_v1(target: text) -> bool:
+    (target == "x86_64-unknown-linux-gnu" or target == "aarch64-unknown-linux-gnu" or
+        target == "riscv64gc-unknown-linux-gnu" or target == "x86_64-unknown-linux-musl" or
+        target == "aarch64-unknown-linux-musl" or target == "riscv64gc-unknown-linux-musl")
+
+fn _xray_llvm_target_is_windows_supported_v1(target: text) -> bool:
+    (target == "x86_64-pc-windows-gnu" or target == "x86_64-pc-windows-msvc" or
+        target == "aarch64-pc-windows-gnu" or target == "aarch64-pc-windows-msvc")
+
+fn _xray_llvm_target_is_simpleos_v1(target: text) -> bool:
+    (target == "x86_64-unknown-simpleos" or target == "aarch64-unknown-simpleos" or
+        target == "riscv64gc-unknown-simpleos")
 
 pub fn xray_llvm_link_needed_v1(enabled: bool, backend: text, target: text,
         shared: bool) -> Result<bool, text>:
@@ -54,6 +75,60 @@ pub fn xray_llvm_link_needed_v1(enabled: bool, backend: text, target: text,
         return Err("XRAY-E-LLVM-IMAGE: LLVM observer supports the main executable only")
     Ok(true)
 
+# Wave 0 debug-spy plugin policy: lifts the `shared == true` hard refusal ONLY
+# when `debug_spy_plugin` is true (P4a debug spy dynlibs). Non-spy shared builds
+# remain fail-closed via `xray_llvm_link_needed_v1`.
+# reason: boolean policy check over backend/target/shared/debug_spy_plugin flags
+@allow(primitive_api)
+pub fn xray_llvm_link_needed_for_plugin_v1(enabled: bool, backend: text, target: text,
+        shared: bool, debug_spy_plugin: bool) -> Result<bool, text>:
+    if not enabled or (backend != "llvm" and backend != "llvm-lib"):
+        return Ok(false)
+    if target == "":
+        return Err("XRAY-E-LLVM-TARGET: unresolved target")
+    if not shared or not debug_spy_plugin:
+        return xray_llvm_link_needed_v1(enabled, backend, target, shared)
+    if xray_llvm_target_is_darwin_v1(target):
+        return Ok(true)
+    if _xray_llvm_target_is_windows_supported_v1(target):
+        return Ok(true)
+    if xray_llvm_target_is_bsd_v1(target):
+        return Ok(true)
+    if _xray_llvm_target_is_linux_supported_v1(target):
+        return Ok(true)
+    if _xray_llvm_target_is_simpleos_v1(target):
+        return Ok(false)
+    Err("XRAY-E-LLVM-TARGET: unsupported shared spy target {target}")
+
+# Route-keyed LLVM XRay link policy aligned with frozen Wave 0 TraceBuildRouteKindV1.
+# reason: boolean policy check over frozen TraceBuildRouteKindV1 and shared/debug_spy_plugin flags
+@allow(primitive_api)
+pub fn xray_llvm_route_link_needed_v1(route_kind: TraceBuildRouteKindV1,
+        shared: bool, debug_spy_plugin: bool) -> Result<bool, text>:
+    match route_kind:
+        case Off:
+            Ok(false)
+        case LinuxSimpleCandidate:
+            Ok(false)
+        case SimpleOsBmSpyCandidate:
+            Ok(false)
+        case LinuxLlvmCandidate:
+            if shared and not debug_spy_plugin:
+                return Err("XRAY-E-LLVM-IMAGE: LLVM observer supports the main executable only")
+            Ok(true)
+        case DarwinLlvmFlagGuardCandidate:
+            if shared and not debug_spy_plugin:
+                return Err("XRAY-E-LLVM-IMAGE: LLVM observer supports the main executable only")
+            Ok(true)
+        case BsdLlvmFlagGuardCandidate:
+            if shared and not debug_spy_plugin:
+                return Err("XRAY-E-LLVM-IMAGE: LLVM observer supports the main executable only")
+            Ok(true)
+        case WindowsLlvmFlagGuardCandidate:
+            if shared and not debug_spy_plugin:
+                return Ok(false)
+            Ok(true)
+
 # @allow(primitive_api) boolean policy query over target triple, Stage4 capsule flag, and runtime archive path
 pub fn xray_llvm_thread_context_supported_v1(target: text, stage4: bool, runtime_path: text) -> bool:
     if stage4 or runtime_path != "":
@@ -74,6 +149,13 @@ pub fn xray_llvm_link_libraries_for_target_v1(libraries: [text], target: text) -
         var copy: [text] = []
         for library in libraries: copy.push(library)
         return copy
+    if xray_llvm_target_is_bsd_v1(target):
+        var bsd_libs: [text] = []
+        for library in libraries: bsd_libs.push(library)
+        # BSD dlopen lives in libc; omit Linux-only -ldl and -lrt.
+        for library in ["pthread", "m"]:
+            if not bsd_libs.contains(library): bsd_libs.push(library)
+        return bsd_libs
     xray_llvm_link_libraries_v1(libraries)
 
 # NativeLinkOptions carries direct-linker arguments. The hosted CC fallback
