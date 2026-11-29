@@ -444,10 +444,13 @@ fix, which is owned by the
 `use-lazy` lane; re-measure both probes when it lands.
 
 **Selected-site cost, interpreter lane (after the rework).** Microseconds per
-operation, 8 and 300 entries, i64 keys / text keys: builtin Dict 8-10 / 9-11;
-linear 191-545 / 215-442; hash 321-340 / 913-923; ordered 1047-2083 /
-1188-2757. A selected site is 20x to 300x slower than the Dict on this lane, so
-selection is for experiments until a native lane measures it.
+operation, 8 and 300 entries, i64 keys / text keys, over three runs (one before
+and two after the rebase onto `3769c620614`; the box ran 20-25 other `simple`
+processes): builtin Dict 8-11 / 8-11; linear 146-563 / 189-470; hash 296-351 /
+816-1002; ordered 840-2104 / 977-2888. A fourth run under heavier load measured
+about 2x these (hash text 1718-1825, ordered text up to 5087) and is not used.
+A selected site is 20x to 300x slower than the Dict on this lane, so selection
+is for experiments until a native lane measures it.
 
 **Expression switch after the rework.** Default-off read loop: 133.6 us per read
 on base, 131.8 us with the switch extracted (median of 5 alternating pairs);
