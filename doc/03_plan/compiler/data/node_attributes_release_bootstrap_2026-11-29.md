@@ -169,9 +169,11 @@ For the local Phase 2 handoff, the matching checkout required four tracked
 Trace32 source aliases to be materialized as Windows directory symlinks. The
 resolver reached its Hello probe after that repair. The probe's file worker
 reported one claimed unit and blocked linking because it could not be reaped.
-The retry uses the ladder's whole-program setting for that one-file probe and
-has reached native runtime C compilation. Phase 2 qualification requires a
-linked successor and a separate Hello execution receipt from that successor.
+The retry uses the ladder's whole-program setting for that one-file probe.
+Native compilation then reported the missing tracked Counterpart SDK header.
+Restoring that header in the pinned sparse checkout let the probe link and
+execute. The resolver admitted the parent for the full Phase 2 build. Phase 2
+qualification requires a linked successor and its own Hello execution receipt.
 
 The Windows provider validation run uses commit
 `f87df1da9dac6d10ad4f20ede3fa160275ba2dfc`, which includes the HIP provider.
