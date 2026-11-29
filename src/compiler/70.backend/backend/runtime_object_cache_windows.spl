@@ -20,6 +20,7 @@ pub struct RuntimeWindowsCacheCompileResultV1:
     stderr: text
     exit_code: i64
     pending_key: text
+    cached_deps: [RuntimeWindowsDepEntryV1] = []
 
 pub struct RuntimeWindowsCacheArgsV1:
     preprocess: [text]
@@ -369,15 +370,28 @@ fn _runtime_windows_collect_dep_hashes_v1(dep_paths: [text]) -> Result<[RuntimeW
         return Err("no regular dependency files hashed")
     Ok(deps)
 
-fn _runtime_windows_verify_dep_hashes_v1(deps: [RuntimeWindowsDepEntryV1]) -> bool:
+fn _runtime_windows_dep_matches_v1(path: text, digest: text) -> bool:
+    if _runtime_windows_is_pseudo_marker_path_v1(path) or not runtime_object_cache_digest_valid_v1(digest):
+        return false
+    file_is_regular_no_follow(path) and file_hash_sha256_or_empty(path) == digest
+
+fn _runtime_windows_verify_dep_hashes_v1(deps: [RuntimeWindowsDepEntryV1],
+        verified: Dict<text, text> = {}) -> bool:
     if deps.len() == 0:
         return false
     for dep in deps:
-        if _runtime_windows_is_pseudo_marker_path_v1(dep.path) or not runtime_object_cache_digest_valid_v1(dep.sha256):
+        if verified.contains_key(dep.path):
+            if verified[dep.path] != dep.sha256:
+                return false
+        elif not _runtime_windows_dep_matches_v1(dep.path, dep.sha256):
             return false
-        if not file_is_regular_no_follow(dep.path):
-            return false
-        if file_hash_sha256_or_empty(dep.path) != dep.sha256:
+    true
+
+# reason: the build owner supplies canonical header paths and SHA-256 spellings from authenticated manifests
+@allow(primitive_api)
+pub fn runtime_windows_revalidate_cached_deps_v1(verified: Dict<text, text>) -> bool:
+    for path in verified.keys():
+        if not _runtime_windows_dep_matches_v1(path, verified[path]):
             return false
     true
 
@@ -422,26 +436,32 @@ pub fn runtime_windows_direct_manifest_roundtrip(root: text, direct_key: text, c
 pub fn runtime_windows_direct_manifest_lookup_v1(root: text, direct_key: text, output: text) -> text:
     """Verify `<direct_key>.deps.sdn`, all recorded dependency SHA-256 digests,
     and cached `.o` existence/integrity; returns `content_key` on hit or ""."""
+    val found = _runtime_windows_direct_manifest_restore_v1(root, direct_key, output, {})
+    if found.is_none(): return ""
+    found!.content_key
+
+fn _runtime_windows_direct_manifest_restore_v1(root: text, direct_key: text, output: text,
+        verified: Dict<text, text>) -> RuntimeWindowsDirectManifestV1?:
     if root == "" or output == "" or not runtime_object_cache_digest_valid_v1(direct_key):
-        return ""
+        return None
     if not dir_is_real_no_follow(root) or not dir_is_real_no_follow(root + "/objects") or not dir_is_real_no_follow(root + "/keys"):
-        return ""
+        return None
     val manifest_path = runtime_windows_direct_manifest_path_v1(root, direct_key)
     if manifest_path == "":
-        return ""
+        return None
     val raw: text = match file_read_regular_no_follow_bounded(manifest_path, RUNTIME_WINDOWS_MANIFEST_READ_CAP_BYTES):
         case Ok(v): v
-        case Err(_): return ""
+        case Err(_): return None
     val manifest: RuntimeWindowsDirectManifestV1 = match runtime_windows_direct_manifest_decode_v1(raw, direct_key):
         case Ok(v): v
-        case Err(_): return ""
+        case Err(_): return None
     if not file_is_regular_no_follow(root + "/keys/" + manifest.content_key):
-        return ""
-    if not _runtime_windows_verify_dep_hashes_v1(manifest.deps):
-        return ""
+        return None
+    if not _runtime_windows_verify_dep_hashes_v1(manifest.deps, verified):
+        return None
     if runtime_object_cache_lookup_v1(root, manifest.content_key, output):
-        return manifest.content_key
-    ""
+        return Some(manifest)
+    None
 
 fn _runtime_windows_stage_pending_manifest_v1(root: text, content_key: text, direct_key: text, deps: [RuntimeWindowsDepEntryV1]):
     var updated: [RuntimeWindowsPendingManifestV1] = []
@@ -515,7 +535,7 @@ fn _runtime_windows_collect_tu_deps_v1(preprocessed: text, source: text) -> [tex
 
 # reason: internal backend Windows runtime object cache helper exported for unit specs
 @allow(primitive_api)
-pub fn runtime_windows_cached_compile_with_runner_v1(root: text, compiler: text, compiler_digest: text, toolchain: text, arguments: [text], source: text, output: text, context: [text], trace: bool, run_process: fn(text, [text]) -> (text, text, i64)) -> RuntimeWindowsCacheCompileResultV1:
+pub fn runtime_windows_cached_compile_with_runner_v1(root: text, compiler: text, compiler_digest: text, toolchain: text, arguments: [text], source: text, output: text, context: [text], trace: bool, run_process: fn(text, [text]) -> (text, text, i64), verified_deps: Dict<text, text> = {}) -> RuntimeWindowsCacheCompileResultV1:
     """Direct header-manifest lookup followed by `-E` / `-###` / compile fallback.
 
     Checks `<direct_key>.deps.sdn` first so warm builds skip `-E` and `-###`
@@ -535,10 +555,11 @@ pub fn runtime_windows_cached_compile_with_runner_v1(root: text, compiler: text,
     val direct_flags = _runtime_windows_append_env_pairs_v1(direct_base)
     val direct_key = runtime_windows_direct_manifest_key_v1(root, toolchain, direct_flags, source)
     if direct_key != "":
-        val direct_hit = runtime_windows_direct_manifest_lookup_v1(root, direct_key, output)
-        if direct_hit != "":
+        val direct_hit = _runtime_windows_direct_manifest_restore_v1(root, direct_key, output, verified_deps)
+        if direct_hit.is_some():
             if trace: print "[RT-COMPILE] Windows direct header cache hit: {source}"
-            return RuntimeWindowsCacheCompileResultV1(stdout: "", stderr: "", exit_code: 0, pending_key: "")
+            return RuntimeWindowsCacheCompileResultV1(stdout: "", stderr: "", exit_code: 0,
+                pending_key: "", cached_deps: direct_hit!.deps)
     val staged = secure_temp_dir(root, "runtime-tu-")
     if staged.is_err(): return runtime_windows_uncached_compile_v1(compiler, arguments, run_process)
     val stage = staged.unwrap()
@@ -596,13 +617,14 @@ pub fn runtime_windows_cached_compile_with_runner_v1(root: text, compiler: text,
         return RuntimeWindowsCacheCompileResultV1(stdout: pre_out + stdout, stderr: pre_err + stderr + "runtime preprocessed input changed during compilation", exit_code: 1, pending_key: "")
     RuntimeWindowsCacheCompileResultV1(stdout: pre_out + stdout, stderr: pre_err + stderr, exit_code: code, pending_key: pending_key)
 
-pub fn runtime_windows_cached_compile_v1(root: text, compiler: text, compiler_digest: text, toolchain: text, arguments: [text], source: text, output: text, context: [text], trace: bool) -> RuntimeWindowsCacheCompileResultV1:
+pub fn runtime_windows_cached_compile_v1(root: text, compiler: text, compiler_digest: text, toolchain: text, arguments: [text], source: text, output: text, context: [text], trace: bool,
+        verified_deps: Dict<text, text> = {}) -> RuntimeWindowsCacheCompileResultV1:
     """A cache miss compiles the same immutable preprocessed input it hashed.
 
     Cache IO is optional. Real compilation failure remains a real failure.
     The existing caller retains process ownership, cancellation and cleanup.
     """
-    runtime_windows_cached_compile_with_runner_v1(root, compiler, compiler_digest, toolchain, arguments, source, output, context, trace, process_run)
+    runtime_windows_cached_compile_with_runner_v1(root, compiler, compiler_digest, toolchain, arguments, source, output, context, trace, process_run, verified_deps)
 
 # reason: same path/text cache-plumbing shape as runtime_windows_cached_compile_with_runner_v1; exported for unit specs
 @allow(primitive_api)
