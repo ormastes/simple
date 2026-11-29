@@ -1,0 +1,110 @@
+use std.common.binary_io.{f32_to_bits}
+use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
+use std.common.processing.tile_ir.{
+    ProcessingTileF16View, ProcessingTileGemmIr, processing_tile_gemm_cpu_execute
+}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_get_device, vulkan_shutdown}
+use std.gc_async_mut.processing.vulkan_ring_db_filter_u32.{
+    ProcessingVulkanRingScan, ProcessingVulkanRingScanOutcome
+}
+use std.gc_async_mut.processing.vulkan_ring_tile_gemm.{
+    ProcessingVulkanRingTile, ProcessingVulkanRingTileOutcome, ProcessingVulkanTileOutput
+}
+
+fn _matches(actual: f32, expected: f32) -> bool:
+    val observed = f32_to_bits(actual)
+    val reference = f32_to_bits(expected)
+    if (reference & 0x7F800000u32) == 0x7F800000u32 and (reference & 0x7FFFFFu32) != 0u32:
+        return (observed & 0x7F800000u32) == 0x7F800000u32 and (observed & 0x7FFFFFu32) != 0u32
+    observed == reference
+
+fn _tile_result(owner: ProcessingVulkanRingTile, ir: ProcessingTileGemmIr) -> Result<ProcessingVulkanTileOutput, text>:
+    val token = match owner.submit(ir):
+        case ProcessingVulkanRingTileOutcome.Pending(accepted): accepted
+        case _: return Err("tile did not enter the physical ring")
+    for attempt in 0..200000:
+        match owner.observe(token):
+            case ProcessingVulkanRingTileOutcome.Pending(_): pass
+            case ProcessingVulkanRingTileOutcome.Completed(output):
+                match owner.observe(token):
+                    case ProcessingVulkanRingTileOutcome.Rejected(_): return Ok(output)
+                    case _: return Err("retired token was not rejected")
+            case _: return Err("Tile completion could not be proven")
+    Err("Tile retirement poll bound")
+
+fn main() -> i64:
+    if not vulkan_init():
+        return 1
+    val device = vulkan_get_device()
+    val tile = ProcessingVulkanRingTile.open()
+    if not tile.prepare(device).is_ok() or vulkan_shutdown():
+        return 2
+    val poison = 0x7E00u16
+    val left = ProcessingTileF16View(
+        values: [poison, 0x6800u16, 0x3C00u16, 0xE800u16, poison, poison,
+            0x3C00u16, 0x4000u16, 0x4200u16, poison, poison, 1u16, poison, 0x8000u16],
+        rows: 3, cols: 3, offset: 1, row_stride: 5)
+    val right = ProcessingTileF16View(
+        values: [poison, 0x7000u16, 0x3C00u16, 0xBC00u16, 0u16, 0x3800u16, poison,
+            0x3C00u16, 0x3800u16, 0x4000u16, 0x3C00u16, 0u16, poison,
+            0x7000u16, 0xBC00u16, 0x3C00u16, 0xBC00u16, 0x4000u16],
+        rows: 3, cols: 5, offset: 1, row_stride: 6)
+    val ir = ProcessingTileGemmIr(
+        left: left, right: right, tile_rows: 2, tile_cols: 3, inner_step: 2, relu: true)
+    val cpu = processing_tile_gemm_cpu_execute(ir)
+    val output = match _tile_result(tile, ir):
+        case Ok(value): value
+        case Err(reason):
+            print(reason)
+            return 3
+    if output.device_uuid.len() != 32 or output.driver_uuid.len() != 32:
+        return 4
+    if output.tile.rows != 3 or output.tile.cols != 5 or output.tile.values.len() != 15:
+        return 5
+    if f32_to_bits(output.tile.values[0]) != 0u32:
+        return 6
+    for i in 0..15:
+        if not _matches(output.tile.values[i], cpu.values[i]):
+            return 7
+    val zero_left = ProcessingTileF16View(values: [], rows: 2, cols: 0, offset: 0, row_stride: 0)
+    val zero_right = ProcessingTileF16View(values: [], rows: 0, cols: 3, offset: 0, row_stride: 3)
+    val zero_inner = ProcessingTileGemmIr(
+        left: zero_left, right: zero_right, tile_rows: 3, tile_cols: 4, inner_step: 2, relu: false)
+    match _tile_result(tile, zero_inner):
+        case Ok(value):
+            if value.tile.values.len() != 6:
+                return 8
+            for cell in value.tile.values:
+                if f32_to_bits(cell) != 0u32:
+                    return 9
+        case _: return 10
+    val empty_left = ProcessingTileF16View(values: [], rows: 0, cols: 0, offset: 0, row_stride: 0)
+    val empty = ProcessingTileGemmIr(
+        left: empty_left, right: zero_right, tile_rows: 2, tile_cols: 3, inner_step: 2, relu: false)
+    match tile.submit(empty):
+        case ProcessingVulkanRingTileOutcome.NoWork(output):
+            if output.rows != 0 or output.cols != 3 or output.values.len() != 0:
+                return 11
+        case _: return 12
+    if not tile.shutdown():
+        return 13
+    val scan = ProcessingVulkanRingScan.open()
+    if not scan.prepare(device).is_ok():
+        return 14
+    val input = processing_ir_db_filter_u32([3u32, 0u32, 2u32, 3u32, 5u32], 2u32, 3u32)
+    val scan_token = match scan.submit(input):
+        case ProcessingVulkanRingScanOutcome.Pending(accepted): accepted
+        case _: return 15
+    for attempt in 0..200000:
+        match scan.observe(scan_token):
+            case ProcessingVulkanRingScanOutcome.Pending(_): pass
+            case ProcessingVulkanRingScanOutcome.Completed(output):
+                if (output.row_ids.len() != 3 or output.row_ids[0] != 0 or
+                    output.row_ids[1] != 2 or output.row_ids[2] != 3):
+                    return 16
+                if not scan.shutdown() or not vulkan_shutdown():
+                    return 17
+                print("Vulkan Tile and Scan shared physical ring parity passed")
+                return 0
+            case _: return 18
+    19

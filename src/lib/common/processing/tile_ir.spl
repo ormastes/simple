@@ -5,6 +5,7 @@ use std.common.processing.processing_ir.{ProcessingIrValidation}
 
 # The reference implementation allocates an owned output of at most 64 MiB.
 val REFERENCE_MAX_OUTPUT_VALUES: i64 = 16777216
+val PACKED_MAX_INPUT_VALUES: i64 = 16777216
 
 struct ProcessingTileF16View:
     values: [u16]
@@ -160,3 +161,30 @@ fn processing_tile_gemm_cpu_execute(ir: ProcessingTileGemmIr) -> ProcessingTileG
 
 export ProcessingTileF16View, ProcessingTileGemmIr, ProcessingTileGemmResult, ProcessingTileOutputRegion
 export processing_tile_gemm_validate, processing_tile_gemm_cpu_execute, processing_tile_gemm_output_region
+fn processing_tile_pack_f16_view_words(view: ProcessingTileF16View) -> Result<[u32], text>:
+    """Materialize valid coordinates in dense row-major order, first half in each low word."""
+    if not tile_view_valid(view):
+        return Err("tile-gemm-invalid-packed-view")
+    if view.rows == 0 or view.cols == 0:
+        return Ok([])
+    if view.rows > PACKED_MAX_INPUT_VALUES / view.cols:
+        return Err("tile-gemm-packed-input-limit")
+    var words: [u32] = []
+    var has_low = false
+    var low = 0u32
+    for row in 0..view.rows:
+        val start = view.offset + row * view.row_stride
+        for col in 0..view.cols:
+            val half = view.values[start + col].to_u32()
+            if has_low:
+                words.push(low | (half << 16))
+            else:
+                low = half
+            has_low = not has_low
+    if has_low:
+        words.push(low)
+    Ok(words)
+
+export ProcessingTileF16View, ProcessingTileGemmIr, ProcessingTileGemmResult
+export processing_tile_gemm_validate, processing_tile_gemm_cpu_execute
+export processing_tile_pack_f16_view_words

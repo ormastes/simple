@@ -1,0 +1,195 @@
+"""Own a single outstanding fixed-width dispatch on the runtime Vulkan ring.
+
+The caller serializes entry. The ring owns the command and blocks device
+switch and shutdown until close. Uploads and readback belong to one private
+descriptor and storage allocation.
+"""
+
+use std.gc_async_mut.gpu.engine2d.vulkan_async_submission.{
+    VulkanAsyncSubmissionSession, VULKAN_ASYNC_PENDING, VULKAN_ASYNC_RETIRED, VULKAN_ASYNC_UNKNOWN
+}
+use std.nogc_sync_mut.gpu.engine2d.vulkan_word_io.{vulkan_compile_words, vulkan_upload_words_at, vulkan_push_words, vulkan_read_words_at,
+    VULKAN_WORD_TRANSFER_LIMIT, VULKAN_STORAGE_WORD_LIMIT}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
+    vulkan_sffi_alloc_buffer, vulkan_sffi_free_buffer,
+    vulkan_sffi_create_compute_pipeline, vulkan_sffi_destroy_pipeline, vulkan_sffi_destroy_shader,
+    vulkan_sffi_bind_buffer, vulkan_sffi_create_descriptor_set, vulkan_sffi_destroy_descriptor_set,
+    vulkan_sffi_bind_pipeline, vulkan_sffi_bind_descriptors,
+    vulkan_sffi_dispatch, vulkan_sffi_end_compute, vulkan_sffi_selected_device_identity_v1,
+    vulkan_sffi_selected_device_tile_fp32_admitted_v1
+}
+
+struct ProcessingVulkanRingWords:
+    device_uuid: text
+    driver_uuid: text
+    words: [u32]
+
+enum ProcessingVulkanRingDispatchOutcome:
+    Rejected(text)
+    Pending(i64)
+    Unknown(i64)
+    Failed(text)
+    Completed(ProcessingVulkanRingWords)
+
+class ProcessingVulkanRingDispatch:
+    ring: VulkanAsyncSubmissionSession
+    operation: text
+    push_word_count: i64
+    device_uuid: text
+    driver_uuid: text
+    pipeline: i64
+    shader: i64
+    descriptor: i64
+    buffer: i64
+    token: i64
+    count: i64
+    output_offset: i64
+    poisoned: bool
+    closing: bool
+
+    # On preparation failure return the owner so it can retry cleanup while
+    # retaining its lease. No work can be offered until prepare succeeds.
+    static fn open(operation: text) -> ProcessingVulkanRingDispatch:
+        ProcessingVulkanRingDispatch(ring: VulkanAsyncSubmissionSession.open(3),
+            operation: operation, push_word_count: 0, device_uuid: "", driver_uuid: "", pipeline: 0, shader: 0, descriptor: 0,
+            buffer: 0, token: 0, count: 0, output_offset: 0, poisoned: false, closing: false)
+
+    me prepare(expected_device_token: i64, shader_words: [u32],
+            push_word_count: i64, require_fp32: bool) -> Result<bool, text>:
+        if not self.ring.is_open() or self.closing or self.poisoned:
+            return Err("vulkan-ring-unavailable")
+        val identity = match vulkan_sffi_selected_device_identity_v1(expected_device_token):
+            case Ok(physical): physical
+            case Err(_): return Err("vulkan-ring-bound-physical-device-required")
+        if require_fp32 and not vulkan_sffi_selected_device_tile_fp32_admitted_v1(expected_device_token):
+            return Err("vulkan-ring-tile-fp32-controls-unavailable")
+        if push_word_count <= 0 or push_word_count > 32:
+            return Err(self._reason("invalid-push-count"))
+        if self.pipeline > 0:
+            return Ok(self.push_word_count == push_word_count)
+        self.device_uuid = identity.device_uuid
+        self.driver_uuid = identity.driver_uuid
+        self.shader = vulkan_compile_words(shader_words)
+        if self.shader <= 0:
+            return Err(self._reason("shader-failed"))
+        self.pipeline = vulkan_sffi_create_compute_pipeline(self.shader, "main", push_word_count * 4)
+        if self.pipeline <= 0:
+            self.poisoned = true
+            return Err(self._reason("pipeline-failed"))
+        self.push_word_count = push_word_count
+        Ok(true)
+
+    fn is_ready() -> bool:
+        self.pipeline > 0 and self.token == 0 and not self.closing and not self.poisoned
+
+    fn _reason(suffix: text) -> text:
+        "vulkan-ring-{self.operation}-{suffix}"
+
+    me _drop_payload() -> bool:
+        if self.descriptor > 0:
+            if not vulkan_sffi_destroy_descriptor_set(self.descriptor):
+                return false
+            self.descriptor = 0
+        if self.buffer > 0:
+            if not vulkan_sffi_free_buffer(self.buffer):
+                return false
+            self.buffer = 0
+        true
+
+    me _reject_payload(reason: text) -> ProcessingVulkanRingDispatchOutcome:
+        if not self._drop_payload():
+            self.poisoned = true
+        ProcessingVulkanRingDispatchOutcome.Rejected(reason)
+
+    me submit(first: [u32], second: [u32], push: [u32],
+              count: i64, overwrite_first: bool) -> ProcessingVulkanRingDispatchOutcome:
+        if not self.is_ready():
+            return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("not-ready"))
+        val first_count = first.len().to_i64()
+        val second_count = second.len().to_i64()
+        if (count <= 0 or count > VULKAN_WORD_TRANSFER_LIMIT or
+            first_count > VULKAN_WORD_TRANSFER_LIMIT or second_count > VULKAN_WORD_TRANSFER_LIMIT or
+            push.len().to_i64() != self.push_word_count or
+            (overwrite_first and (second_count != 0 or first_count != count))):
+            return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("invalid-layout"))
+        self.count = count
+        self.output_offset = if overwrite_first: 0 else: first_count + second_count
+        val total_words = self.output_offset + count
+        if total_words > VULKAN_STORAGE_WORD_LIMIT:
+            return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("storage-limit"))
+        self.buffer = vulkan_sffi_alloc_buffer(total_words * 4, 0x80)
+        if self.buffer <= 0:
+            return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("allocation-failed"))
+        if (first_count > 0 and not vulkan_upload_words_at(self.buffer, first, 0)) or
+           (second_count > 0 and not vulkan_upload_words_at(self.buffer, second, first_count)):
+            return self._reject_payload(self._reason("upload-failed"))
+        self.descriptor = vulkan_sffi_create_descriptor_set(self.pipeline)
+        if self.descriptor <= 0 or not vulkan_sffi_bind_buffer(self.descriptor, 0, self.buffer):
+            return self._reject_payload(self._reason("descriptor-failed"))
+        val token = self.ring.acquire()
+        if token <= 0:
+            return self._reject_payload(self._reason("acquire-failed"))
+        self.token = token
+        val cmd = self.ring.command(token)
+        val groups = (self.count + 127) / 128
+        val gx = if groups > 65535: 65535 else: groups
+        val gy = (groups + gx - 1) / gx
+        if (cmd <= 0 or not vulkan_sffi_bind_pipeline(cmd, self.pipeline) or
+            not vulkan_sffi_bind_descriptors(cmd, self.descriptor) or
+            not vulkan_push_words(cmd, self.pipeline, push) or
+            not vulkan_sffi_dispatch(cmd, gx, gy, 1) or not vulkan_sffi_end_compute(cmd)):
+            self.poisoned = true
+            return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("record-failed"))
+        val submitted = self.ring.submit(token)
+        if submitted == VULKAN_ASYNC_UNKNOWN:
+            self.poisoned = true
+            return ProcessingVulkanRingDispatchOutcome.Unknown(token)
+        if submitted <= 0:
+            self.poisoned = true
+            return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("submit-refused"))
+        ProcessingVulkanRingDispatchOutcome.Pending(token)
+
+    me observe(token: i64) -> ProcessingVulkanRingDispatchOutcome:
+        if token <= 0 or token != self.token or self.closing:
+            return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("stale-ticket"))
+        if self.poisoned:
+            return ProcessingVulkanRingDispatchOutcome.Unknown(token)
+        val status = self.ring.poll(token)
+        if status == VULKAN_ASYNC_PENDING:
+            return ProcessingVulkanRingDispatchOutcome.Pending(token)
+        val retired = if status == VULKAN_ASYNC_RETIRED: self.ring.retire(token) else: status
+        if retired == VULKAN_ASYNC_PENDING:
+            return ProcessingVulkanRingDispatchOutcome.Pending(token)
+        if retired != VULKAN_ASYNC_RETIRED:
+            self.poisoned = true
+            return ProcessingVulkanRingDispatchOutcome.Unknown(token)
+        self.token = 0
+        val words = vulkan_read_words_at(self.buffer, self.count, self.output_offset)
+        if not self._drop_payload():
+            self.poisoned = true
+        if words.len().to_i64() != self.count:
+            return ProcessingVulkanRingDispatchOutcome.Failed(self._reason("readback-failed"))
+        ProcessingVulkanRingDispatchOutcome.Completed(ProcessingVulkanRingWords(
+            device_uuid: self.device_uuid, driver_uuid: self.driver_uuid, words: words))
+
+    # Explicit teardown discards unobserved outputs. Device-idle recovery
+    # proves quiescence and never promotes unknown submissions to success.
+    me shutdown() -> bool:
+        self.closing = true
+        if self.token > 0:
+            if self.ring.recover() != VULKAN_ASYNC_RETIRED:
+                return false
+            self.token = 0
+        if not self._drop_payload():
+            return false
+        if self.pipeline > 0:
+            if not vulkan_sffi_destroy_pipeline(self.pipeline):
+                return false
+            self.pipeline = 0
+        if self.shader > 0:
+            if not vulkan_sffi_destroy_shader(self.shader):
+                return false
+            self.shader = 0
+        self.ring.close() == VULKAN_ASYNC_RETIRED
+
+export ProcessingVulkanRingDispatch, ProcessingVulkanRingDispatchOutcome, ProcessingVulkanRingWords

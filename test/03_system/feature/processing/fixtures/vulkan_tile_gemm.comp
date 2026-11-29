@@ -12,6 +12,8 @@ layout(push_constant, std430) uniform TileParameters {
     uint outputWord;
     uint innerStep;
     uint relu;
+    uint tileRows;
+    uint tileColumns;
 } params;
 
 // Bit-exact widening, including signed zeros, half subnormals, and NaNs.
@@ -43,8 +45,16 @@ void main() {
     if (cell >= params.rows * params.columns) {
         return;
     }
-    uint row = cell / params.columns;
-    uint column = cell % params.columns;
+    uint rowSpan = params.tileRows * params.columns;
+    uint rowOrigin = (cell / rowSpan) * params.tileRows;
+    uint actualRows = min(params.tileRows, params.rows - rowOrigin);
+    uint withinRow = cell % rowSpan;
+    uint columnSpan = actualRows * params.tileColumns;
+    uint columnOrigin = (withinRow / columnSpan) * params.tileColumns;
+    uint actualColumns = min(params.tileColumns, params.columns - columnOrigin);
+    uint withinTile = withinRow % columnSpan;
+    uint row = rowOrigin + withinTile / actualColumns;
+    uint column = columnOrigin + withinTile % actualColumns;
     precise float sum = 0.0;
     for (uint start = 0u; start < params.inner;) {
         uint end = start + min(params.innerStep, params.inner - start);
@@ -58,5 +68,5 @@ void main() {
     if (params.relu != 0u && sum < 0.0) {
         sum = 0.0;
     }
-    tile.words[params.outputWord + cell] = floatBitsToUint(sum);
+    tile.words[params.outputWord + row * params.columns + column] = floatBitsToUint(sum);
 }
