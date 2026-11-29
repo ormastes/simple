@@ -648,9 +648,11 @@ impl MirTextCodegen for MirToLlvm:
             # __TEXT,__stubs page sharing, and -Wl,-dead_strip); Linux: LLVM sleds.
             val darwin_xray = (self.target_os.starts_with("darwin") or self.target_os.starts_with("macos")) and
                 (self.target_arch == "aarch64" or self.target_arch == "arm64" or self.target_arch == "x86_64")
-            self.xray_flag_guard = self.target_os.starts_with("windows") or darwin_xray
+            val win64_xray = self.target_os.starts_with("windows") and
+                (self.target_arch == "x86_64" or self.target_arch == "amd64" or self.target_arch == "aarch64" or self.target_arch == "arm64")
+            self.xray_flag_guard = win64_xray or darwin_xray
             if not self.xray_flag_guard and not self.target_os.starts_with("linux"):
-                self.codegen_error("XRAY-E-UNSUPPORTED-TARGET: LLVM XRay sleds are admitted for Linux, Darwin (aarch64/x86_64), and Windows triples only (target os '{self.target_os}', arch '{self.target_arch}')")
+                self.codegen_error("XRAY-E-UNSUPPORTED-TARGET: LLVM XRay sleds are admitted for Linux, Darwin (aarch64/x86_64), and 64-bit Windows triples only (target os '{self.target_os}', arch '{self.target_arch}')")
             # Windows and Darwin use per-function activation slots in dedicated
             # writable sections (COFF `.xray$m`, Mach-O `__DATA,__xray_fn_slots`).
             if bootstrap_debug:
@@ -1293,6 +1295,15 @@ impl MirTextCodegen for MirToLlvm:
         self.emit_xray_section_slots(module, "__simple_xray_win_edge_v1",
             "__simple_xray_wname_", "__simple_xray_wslot_", ".xray$m",
             "; XRay flag-guard slots (Windows COFF .xray$m)")
+        if module.xray_ring_wrap:
+            self.builder.emit("$__simple_xray_ring_wrap_v2 = comdat any")
+            self.builder.emit("@__simple_xray_ring_wrap_v2 = linkonce_odr dso_local dllexport constant i64 1, comdat, align 8")
+            self.builder.emit("@__simple_xray_wslot_wrap_0 = internal global {{ i64, ptr, ptr, i32, i32 }} {{ i64 6005640646450433074, ptr null, ptr null, i32 0, i32 1 }}, section \".xray$m\", align 8")
+        if self.target_env == "msvc":
+            self.builder.emit("module asm \".section .drectve,\\22yn\\22\"")
+            for directive in xray_msvc_export_directives_for_arch(module.xray_ring_wrap, self.target_arch):
+                self.builder.emit("module asm \".ascii \\22 {directive}\\22\"")
+            self.builder.emit("module asm \".text\"")
 
     me emit_xray_flag_guard_globals(module: MirModule):
         """Windows / Darwin flag-guard route: per-function activation slots in

@@ -471,7 +471,17 @@ pub fn find_c_compiler() -> text:
     Returns the command name or empty string if none found or if the only
     driver offered is GCC (the refusal is printed with the fix).
     """
-    val target = env_get_nullable("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
+    find_c_compiler_for_target("")
+
+# reason: target-triple override parameter for target-aware C compiler discovery
+@allow(primitive_api)
+pub fn find_c_compiler_for_target(target_override: text) -> text:
+    """Target-aware variant of find_c_compiler(): resolves a C compiler for
+    `target_override` (falling back to SIMPLE_NATIVE_BUILD_TARGET when empty)."""
+    val target = if target_override != "":
+        target_override
+    else:
+        env_get_nullable("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
     val plan = hosted_c_compiler_plan(target, host_os(), host_arch())
     if not plan.supported:
         return ""
@@ -481,7 +491,8 @@ pub fn find_c_compiler() -> text:
             case Err(_): return ""
 
     # Keep runtime and entry compilation on the same driver as the GNU linker.
-    val simple_cc = c_compiler_override(_is_windows() and _is_mingw(), plan.requires_cross, target)
+    val flavor_is_gnu = windows_link_flavor_for_target(target, "") == "gnu"
+    val simple_cc = c_compiler_override(_is_windows() and flavor_is_gnu, plan.requires_cross, target)
     if simple_cc.is_some():
         val cc_text = simple_cc ?? ""
         if cc_text == "":
@@ -506,7 +517,7 @@ pub fn find_c_compiler() -> text:
         return ""
 
     if _is_windows():
-        return _find_c_compiler_windows()
+        return _find_c_compiler_windows_for_target(target)
 
     _find_c_compiler_unix()
 
@@ -711,12 +722,15 @@ fn _cc_probe_run_once(cmd: text, args: [text], shell: bool) -> (text, text, i64)
     process_run(cmd, args)
 
 fn _find_c_compiler_windows() -> text:
-    """Find a C compiler on Windows: llvm-mingw clang by default, clang-cl /
-    cl.exe only on the explicit MSVC lane (windows_c_compiler_candidates_v1).
+    _find_c_compiler_windows_for_target("")
+
+fn _find_c_compiler_windows_for_target(target: text) -> text:
+    """Find a C compiler on Windows for `target`: llvm-mingw clang by default,
+    clang-cl / cl.exe only on the explicit MSVC lane (windows_c_compiler_candidates_v1).
 
     Every candidate is verified by actually compiling a trivial file
     (_cc_verify_compiles) — a `where` hit alone selects nothing."""
-    val mingw = _is_mingw()
+    val mingw = windows_link_flavor_for_target(target, "") == "gnu"
     var tried: [text] = []
     var msvc_only: [text] = []
     if mingw:
