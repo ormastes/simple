@@ -86,7 +86,9 @@ describe "entry-closure physical source deduplication":
         val driver = source_parse_implementation_v1()
 
         # The call is wrapped across two lines; assert the head only.
-        expect(driver).to_contain("val unique_entry_sources = _driver_unique_physical_sources(")
+        # e0aea49c8e9 made it `var` so a parse shard can rotate its strided
+        # start; the list is still the deduplicated physical set.
+        expect(driver).to_contain("var unique_entry_sources = _driver_unique_physical_sources(")
         # Physical key -> parsed index is an open-addressed pair of scalar
         # arrays (no linear `_driver_text_list_index` scan).
         expect(driver).to_contain("var parsed_entry_index_keys: [text] = []")
@@ -228,7 +230,9 @@ describe "entry-closure physical source deduplication":
         val driver = rt_file_read_text("src/compiler/80.driver/driver_source_pipeline_loading.spl") ?? ""
 
         expect(driver).to_contain("val explicit_entry_closure = explicit_entry_input != \"\"")
-        expect(driver).to_contain("_driver_collect_entry_import_source(input_path)")
+        # ff0be40f1b0: the requested entry itself bypasses the imported-module
+        # packaging filter (same alias policy), so a rebased shard entry stays.
+        expect(driver).to_contain("_driver_collect_requested_entry_source(input_path)")
         val walk_done_at = driver.find("phase1:load_sources:closure:done") ?? -1
         val env_set_at = driver.find("rt_env_set(\"SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE\", \"1\")") ?? -1
         # 6f1269a70d5 widened the closure gate with admitted-preclosed and
@@ -261,7 +265,10 @@ describe "entry-closure physical source deduplication":
 
         # compile() delegates phases 2-4 to stage_* helpers (each returns
         # Some(stop) on failure); the phase verdict gates live in the helpers.
-        val load_call = compile_body.index_of("val (loaded_ctx, load_ok) = self.load_sources_impl(native_entry_closure_handoff_take_v1())") ?? -1
+        # af66943d438 moved the frozen-closure handoff take inside
+        # load_sources_impl (list form); compile() calls it with no argument.
+        val load_call = compile_body.index_of("val (loaded_ctx, load_ok) = self.load_sources_impl()") ?? -1
+        expect(rt_file_read_text("src/compiler/80.driver/driver_source_pipeline_loading.spl") ?? "").to_contain("handoff_list = native_entry_closure_handoff_take_list_v1()")
         val load_fail = compile_body.index_of("if not load_ok:\n            log_error(\"phase 1 FAILED\")") ?? -1
         val parse_stage = compile_body.index_of("match self.stage_parse():\n            case Some(stop): return stop") ?? -1
         val hir_stage = compile_body.index_of("match self.stage_lower_hir(compile_mode_text):\n            case Some(stop): return stop") ?? -1
