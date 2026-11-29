@@ -1,5 +1,7 @@
 use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
-use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingObservation, ProcessingTicket, processing_ticket_snapshot
+}
 use std.common.processing.backend_profile.{ProcessingBackendProfile}
 use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
 use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
@@ -24,24 +26,38 @@ fn observe_terminal(executor: ConfiguredSosixProcessingExecutor, ticket: Process
     false
 
 fn main() -> i32:
-    val session = SosixCapabilityRef(slot: 17, generation: 1)
+    var session = SosixCapabilityRef(slot: 17, generation: 1)
     val operation = ProcessingCpuOperation.FilterU32(processing_ir_db_filter_u32(
         [0xffffffffu32, 0u32, 0x80000000u32, 0xfffffffeu32], 0x80000000u32, 0xffffffffu32))
     val unavailable = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.VulkanHybrid, 3)
     if unavailable.unwrap_err() != "vulkan-ring-bound-physical-device-required":
         return 1
     var cpu = processing_open_configured_sosix(session, 3).unwrap()
+    session.generation = 6
     val cpu_plan = cpu.prepare(operation).unwrap()
     val cpu_ticket = cpu.submit(cpu_plan).unwrap()
     if not observe_terminal(cpu, cpu_ticket):
         return 2
-    val host = cpu.take_result(cpu_ticket).unwrap()
+    val saved_cpu_ticket = processing_ticket_snapshot(cpu_ticket)
+    if saved_cpu_ticket.binding.session.generation != 1:
+        return 18
+    match cpu.observe(cpu_ticket).unwrap():
+        case ProcessingObservation.Terminal(receipt):
+            var body = receipt.completion
+            body.transferred = 0
+        case _: return 19
+    var published_binding = cpu_ticket.binding
+    published_binding.provider_generation = 0
+    if not cpu.observe(cpu_ticket).is_err():
+        return 20
+    val host = cpu.take_result(saved_cpu_ticket).unwrap()
     if host.origin != ProcessingBackendOrigin.Host or not assert_rows(host):
         return 3
     if host.completion.completion.transferred != 24u64 or not cpu.shutdown():
         return 4
     if not vulkan_init():
         return 5
+    session.generation = 1
     var device = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.VulkanHybrid, 3).unwrap()
     if vulkan_shutdown():
         return 6
@@ -54,9 +70,9 @@ fn main() -> i32:
     val device_ticket = device.submit(device_plan).unwrap()
     if not device.take_result(device_ticket).is_err():
         return 17
-    if device_ticket.binding.provider_generation == cpu_ticket.binding.provider_generation:
+    if device_ticket.binding.provider_generation == saved_cpu_ticket.binding.provider_generation:
         return 8
-    if not device.observe(cpu_ticket).is_err() or not observe_terminal(device, device_ticket):
+    if not device.observe(saved_cpu_ticket).is_err() or not observe_terminal(device, device_ticket):
         return 9
     val result = device.take_result(device_ticket).unwrap()
     if result.origin != ProcessingBackendOrigin.VulkanThenHost or not assert_rows(result):

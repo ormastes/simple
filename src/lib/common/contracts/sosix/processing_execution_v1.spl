@@ -30,6 +30,29 @@ pub enum ProcessingObservation:
     Unknown
     Terminal(ProcessingCompletion)
 
+pub fn processing_binding_snapshot(binding: ProcessingBinding) -> ProcessingBinding:
+    ProcessingBinding(session: SosixCapabilityRef(slot: binding.session.slot,
+        generation: binding.session.generation), provider_generation: binding.provider_generation)
+
+fn _operation_snapshot(operation: SosixOperationId) -> SosixOperationId:
+    SosixOperationId(slot: operation.slot, generation: operation.generation)
+
+pub fn processing_ticket_snapshot(ticket: ProcessingTicket) -> ProcessingTicket:
+    ProcessingTicket(binding: processing_binding_snapshot(ticket.binding),
+        operation: _operation_snapshot(ticket.operation), api_id: ticket.api_id)
+
+pub fn processing_completion_snapshot(receipt: ProcessingCompletion) -> ProcessingCompletion:
+    val completion = receipt.completion
+    ProcessingCompletion(ticket: processing_ticket_snapshot(receipt.ticket),
+        completion: SosixCompletion(operation: _operation_snapshot(completion.operation),
+            api_id: completion.api_id, status: completion.status, transferred: completion.transferred,
+            partial_progress: completion.partial_progress, terminal_state: completion.terminal_state))
+
+pub fn processing_slot_snapshot(slot: SosixOperationSlot) -> SosixOperationSlot:
+    SosixOperationSlot(generation: slot.generation, state: slot.state, status: slot.status,
+        transferred: slot.transferred, partial_progress: slot.partial_progress,
+        cancellation_requested: slot.cancellation_requested, deadline_ns: slot.deadline_ns)
+
 # @allow(primitive_api) predicate over a typed binding.
 pub fn processing_binding_is_valid(binding: ProcessingBinding) -> bool:
     sosix_capability_ref_is_valid(binding.session) and binding.provider_generation != 0
@@ -68,7 +91,8 @@ pub fn processing_observe_owned_slot(
         val typed = sosix_completion_from_slot(ticket.operation, ticket.api_id, slot)
         if not typed.accepted:
             return Err(typed.reason)
-        val terminal = ProcessingCompletion(ticket: ticket, completion: typed.completion)
+        val terminal = processing_completion_snapshot(
+            ProcessingCompletion(ticket: ticket, completion: typed.completion))
         return Ok(ProcessingObservation.Terminal(terminal))
     if slot.state != SOSIX_OPERATION_PENDING:
         return Err("processing-operation-not-active")
@@ -77,4 +101,5 @@ pub fn processing_observe_owned_slot(
     Ok(ProcessingObservation.Unknown)
 
 export ProcessingBinding, ProcessingTicket, ProcessingCompletion, ProcessingObservation
+export processing_binding_snapshot, processing_ticket_snapshot, processing_completion_snapshot, processing_slot_snapshot
 export processing_binding_is_valid, processing_bindings_match, processing_observe_owned_slot, processing_tickets_match
