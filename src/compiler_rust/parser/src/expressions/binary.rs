@@ -42,16 +42,8 @@ macro_rules! parse_binary_single {
 ///
 /// Handles line continuation in two ways:
 /// 1. Trailing operator: `expr +\n  expr` - skips newline/indent after operator
-/// 2. Leading operator: `expr\n  + expr` - peeks through newline/indent to find operator
 ///
-/// `indent_required` variant: the leading-continuation lookahead only fires when
-/// the operator sits on a MORE DEEPLY INDENTED line. Required for `+`/`-`, which
-/// are also legal statement starts — see `parse_term`.
 macro_rules! parse_binary_multi {
-    (indent_required $fn_name:ident, $next_fn:ident, $( $token:ident => $op:expr ),+ $(,)?) => {
-        parse_binary_multi!(@impl $fn_name, $next_fn, peek_indented_operator_continuation,
-            $( $token => $op ),+);
-    };
     ($fn_name:ident, $next_fn:ident, $( $token:ident => $op:expr ),+ $(,)?) => {
         parse_binary_multi!(@impl $fn_name, $next_fn, peek_through_newlines_and_indents,
             $( $token => $op ),+);
@@ -186,34 +178,26 @@ impl<'a> Parser<'a> {
     parse_binary_single!(parse_bitwise_and, parse_shift, Ampersand, BinOp::BitAnd);
 
     /// Step over a line break when the next meaningful token is a leading
-    /// COMPARISON/EQUALITY-family operator on a *strictly more deeply
-    /// indented* line (`a\n    == b`).
+    /// COMPARISON/EQUALITY-family operator (`a\n== b` or `a\n    == b`).
     ///
     /// `parse_equality` and `parse_comparison` are hand-written (for `not in`
     /// and for `a < b < c` chaining) and so never inherited the
-    /// `parse_binary_*!` macros' "Case 2" leading-continuation arm; they only
-    /// ever got the TRAILING-form fix from 023a60a05aa. That left the seed
-    /// rejecting `== != < > <= >= is in` as leading continuations while the
-    /// self-hosted parser accepted them — see doc/08_tracking/bug/
-    /// parser_leading_operator_line_continuation_2026-08-01.md.
-    ///
-    /// The deeper-indent requirement mirrors the self-hosted
-    /// `leading_op_continues` rule and the `indent_required` variant of
-    /// `parse_binary_multi!` above: it is what stops a same-indent statement
-    /// from being swallowed into the previous expression. It is enforced via
-    /// `peek_indented_operator_continuation`, which also returns `None` on a
-    /// `Dedent`, so a shallower line can never continue an expression either.
+    /// `parse_binary_*!` macros' "Case 2" leading-continuation arm. Per owner
+    /// decision 2026-11-29 (`parser_same_indent_leading_operator_continuation_2026-08-17`),
+    /// both same-indent and deeper-indent lines starting with a binary operator
+    /// continue the previous expression, enforced via
+    /// `peek_through_newlines_and_indents`, which also returns `None` on a
+    /// `Dedent`, so a shallower line can never continue an expression.
     ///
     /// `not in` is deliberately absent: bare `not` is a legal statement start,
     /// so accepting a leading `not` would glue a following `not ...` statement
-    /// onto the previous expression — exactly the class of silent misparse the
-    /// indent guard exists to prevent (guard 3 of the self-hosted rule).
+    /// onto the previous expression.
     fn skip_leading_comparison_continuation(&mut self) {
         if !matches!(self.current.kind, TokenKind::Newline | TokenKind::Indent) {
             return;
         }
         let is_family = matches!(
-            self.peek_indented_operator_continuation(),
+            self.peek_through_newlines_and_indents(),
             Some(
                 TokenKind::Eq
                     | TokenKind::NotEq
@@ -455,98 +439,41 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    // Additive operators: `+` and `-`. `indent_required` because these are also
-    // legal STATEMENT starts (unary sign). A same-indent `-1` line after
-    // `return 15` is a new statement, not a continuation — gluing it produced
-    // `return (15 - 1)` == 14. `*` is in the same set (deref lvalue); it is
-    // handled in the hand-written `parse_factor` below.
-    parse_binary_multi!(indent_required parse_term, parse_factor,
+    // Additive operators: `+` and `-`. A line starting with either continues the
+    // previous expression even at the SAME indent (owner decision 2026-11-29,
+    // parser_same_indent_leading_operator_continuation_2026-08-17). A unary
+    // `-1` intended as a standalone/implicit-return line must be written
+    // `return -1`.
+    parse_binary_multi!(parse_term, parse_factor,
         Plus => BinOp::Add,
         Minus => BinOp::Sub,
     );
 
-    /// Multiplicative operators: `*`, `/`, `%`.
-    ///
-    /// Hand-written instead of `parse_binary_multi!` (precedent:
-    /// `parse_bitwise_or`, `parse_matmul`) because the three tokens need
-    /// DIFFERENT leading-continuation rules:
-    ///
-    /// - `*` is also a legal STATEMENT start (`*ptr = value`), so its
-    ///   leading-continuation lookahead must require a strictly deeper indent,
-    ///   exactly like `+`/`-` in `parse_term` above. Without that,
-    ///   ```simple
-    ///   val s = g(
-    ///       1)
-    ///   *p = v
-    ///   ```
-    ///   parsed as `g(1) * p` and then failed with "expected expression, found
-    ///   Assign" at the `=`. The multi-line call is what exposes it: the
-    ///   preceding statement is still an open expression when the `*` line
-    ///   arrives. See doc/08_tracking/bug/
-    ///   deref_assign_after_multiline_call_parsed_as_multiply_2026-09-01.md.
-    /// - `/` and `%` are NOT statement starts, so they keep the original
-    ///   same-indent leading-continuation behaviour; narrowing them too would
-    ///   be an unrequested grammar change.
-    pub(crate) fn parse_factor(&mut self) -> Result<Expr, ParseError> {
-        let mut left = self.parse_power()?;
-        loop {
-            // Case 1: trailing operator on this line — unchanged for all three.
-            let op = match &self.current.kind {
-                TokenKind::Star => Some(BinOp::Mul),
-                TokenKind::Slash => Some(BinOp::Div),
-                TokenKind::Percent => Some(BinOp::Mod),
-                _ => None,
-            };
-            if let Some(op) = op {
-                self.advance();
-                self.binary_indent_count += self.skip_newlines_and_indents_for_method_chain();
-                let right = self.parse_power()?;
-                left = Expr::Binary {
-                    op,
-                    left: Box::new(left),
-                    right: Box::new(right),
-                };
-                continue;
-            }
-
-            // Case 2: operator on the next line (leading continuation).
-            if matches!(self.current.kind, TokenKind::Newline | TokenKind::Indent) {
-                // `*` only continues from a strictly more deeply indented line.
-                let indented = self.peek_indented_operator_continuation();
-                let found_op = match indented {
-                    Some(TokenKind::Star) => Some(BinOp::Mul),
-                    Some(TokenKind::Slash) => Some(BinOp::Div),
-                    Some(TokenKind::Percent) => Some(BinOp::Mod),
-                    _ => match self.peek_through_newlines_and_indents() {
-                        // `/` and `%` keep same-indent continuation; `*` must not.
-                        Some(TokenKind::Slash) => Some(BinOp::Div),
-                        Some(TokenKind::Percent) => Some(BinOp::Mod),
-                        _ => None,
-                    },
-                };
-                if let Some(op) = found_op {
-                    self.binary_indent_count += self.skip_newlines_and_indents_for_method_chain();
-                    self.advance(); // consume the operator
-                    self.binary_indent_count += self.skip_newlines_and_indents_for_method_chain();
-                    let right = self.parse_power()?;
-                    left = Expr::Binary {
-                        op,
-                        left: Box::new(left),
-                        right: Box::new(right),
-                    };
-                    continue;
-                }
-            }
-            break;
-        }
-        Ok(left)
-    }
+    // Multiplicative operators: `*`, `/`, `%`. Per owner decision 2026-11-29
+    // (`parser_same_indent_leading_operator_continuation_2026-08-17`), all binary
+    // operators continue at the same indent as the previous expression line.
+    parse_binary_multi!(parse_factor, parse_power,
+        Star => BinOp::Mul,
+        Slash => BinOp::Div,
+        Percent => BinOp::Mod,
+    );
 
     pub(crate) fn parse_power(&mut self) -> Result<Expr, ParseError> {
         let left = self.parse_unary()?;
 
         if self.check(&TokenKind::DoubleStar) {
             self.advance();
+            self.binary_indent_count += self.skip_newlines_and_indents_for_method_chain();
+            let right = self.parse_power()?; // Right associative
+            return Ok(Expr::Binary {
+                op: BinOp::Pow,
+                left: Box::new(left),
+                right: Box::new(right),
+            });
+        } else if self.peek_through_newlines_and_indents_is(&TokenKind::DoubleStar) {
+            self.binary_indent_count += self.skip_newlines_and_indents_for_method_chain();
+            self.advance();
+            self.binary_indent_count += self.skip_newlines_and_indents_for_method_chain();
             let right = self.parse_power()?; // Right associative
             return Ok(Expr::Binary {
                 op: BinOp::Pow,
