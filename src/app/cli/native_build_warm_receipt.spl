@@ -10,7 +10,8 @@
 
 use app.io.env_ops.{env_get, env_set, cwd}
 use app.io.file_ops.{path_absolute}
-use app.compiler_entrypoint.source_authority.{compiler_source_authority_open_published_v1}
+use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1,
+    compiler_source_authority_open_published_v1}
 use std.scv.compile_source_inventory.{compile_source_inventory_plain_checkout_v1}
 use app.cli.native_build_collection_profile_digest.{native_build_warm_collection_profile_digest}
 use app.cli.collection_planner_options.{collection_planner_options, collection_planner_fingerprint}
@@ -371,13 +372,26 @@ fn _warm_scv_binding() -> text:
             return ""
     revision + "|" + commit + "|" + tree + "|" + inventory
 
-fn _warm_scv_prepare(args: [text], checkout: text = ".") -> bool:
+fn _warm_scv_prepare(args: [text], coordinator_authority: CompilerSourceAuthorityV1?) -> bool:
+    if val authority = coordinator_authority:
+        # Acquisition already verified the snapshot and its membership in the
+        # admitted generation. Reuse it only while the published binding
+        # still names that same authority.
+        val snapshot = authority.snapshot
+        val binding = snapshot.revision_id + "|" + snapshot.commit_id + "|" +
+            snapshot.tree_id + "|" + snapshot.inventory_digest
+        return (authority.valid and snapshot.valid and not snapshot.source_drifted and
+            (env_get("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "") == snapshot.snapshot_root and
+            _warm_scv_binding() == binding and
+            (env_get("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST") ?? "") == authority.source_inventory_digest and
+            ((env_get("SIMPLE_SCV_INVENTORY_GENERATION") ?? "").to_i64() ?? -1) ==
+                authority.inventory_generation)
     val inputs = _warm_scv_explicit_inputs(args)
     val inherited_root = env_get("SIMPLE_SCV_SNAPSHOT_ROOT") ?? ""
     if inherited_root != "":
         # Explicit entry/source flags do not authorize rebinding the parent's
         # immutable generation to a newer CURRENT during cache preparation.
-        val root = compile_source_inventory_plain_checkout_v1(path_absolute(checkout))
+        val root = compile_source_inventory_plain_checkout_v1(path_absolute("."))
         return compiler_source_authority_open_published_v1(root).valid
     if inputs.0 == "" or inputs.1.len() == 0:
         return false
@@ -725,7 +739,8 @@ fn _warm_receipt_hit(
     (source_count, artifact_digest)
 
 pub fn native_build_warm_receipt_prepare(
-    args: [text], simple_bin: text, environment_variant_policy_identity: text = ""
+    args: [text], simple_bin: text, environment_variant_policy_identity: text = "",
+    coordinator_authority: CompilerSourceAuthorityV1? = None
 ) -> NativeBuildWarmReceiptState:
     if collection_planner_options(args).error != "":
         return _warm_empty_state()
@@ -738,7 +753,7 @@ pub fn native_build_warm_receipt_prepare(
     val index_binding = _warm_index_binding()
     if index_binding == "":
         return _warm_empty_state()
-    if not _warm_scv_prepare(args):
+    if not _warm_scv_prepare(args, coordinator_authority):
         return _warm_empty_state()
     if ((env_get("SIMPLE_FRONTEND_CACHE") ?? "") == "0" or
             (env_get("SIMPLE_HIR_CACHE") ?? "") == "0"):

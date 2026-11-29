@@ -22,7 +22,8 @@ use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
 use app.cli.native_build_producer_binding.{bootstrap_native_build_producer_binding}
 use app.cli.bootstrap_native_worker_runtime.{native_build_select_worker_runtime, native_build_worker_preflight_code}
 use app.io.file_ops.{path_absolute, file_size_raw}
-use app.compiler_entrypoint.source_authority.{compiler_source_authority_acquire_v1,
+use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1,
+    compiler_source_authority_acquire_v1,
     compiler_source_authority_publish_v1, compiler_source_authority_clear_v1,
     compiler_source_authority_open_published_v1,
     compiler_source_authority_selected_scope_v1}
@@ -2771,6 +2772,7 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     if request.refresh and not compiler_source_authority_clear_v1():
         eprint "SCV-E-ADMISSION: snapshot-authority-env-clear-failed"
         return 1
+    var coordinator_authority: CompilerSourceAuthorityV1? = None
     if request.refresh or (env_get("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "") == "":
         val scv_root = compile_source_inventory_plain_checkout_v1(path_absolute("."))
         val source_roots = native_build_authority_source_roots_v1(args, scv_root)
@@ -2793,6 +2795,7 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
         if not compiler_source_authority_publish_v1(authority):
             eprint "SCV-E-ADMISSION: snapshot-authority-env-publish-failed"
             return 1
+        coordinator_authority = Some(authority)
     var worker_args = ["run", "src/app/cli/native_build_worker.spl"]
     if build_trace_enabled():
         log_build_trace("coordinator:worker:select bin={simple_bin} compiled_route={compiled_bootstrap_route} output={output_path_arg(args)} timeout_ms={native_build_timeout_ms(args)}")
@@ -2853,7 +2856,7 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
             output_path: "", args: [], closure_count: 0)
     else:
         native_build_warm_receipt_prepare(
-            args, simple_bin, policy.handoff.cache_identity)
+            args, simple_bin, policy.handoff.cache_identity, coordinator_authority)
     if warm_receipt.hit:
         if native_build_warm_artifact_restore(warm_receipt):
             print "[native-build-warm] exact final artifact restored; worker skipped"
