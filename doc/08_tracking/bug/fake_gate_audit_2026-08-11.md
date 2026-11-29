@@ -278,3 +278,10 @@ Follow-up state measured at release tip (branch `work/p3-ne8-20261111`, seed 46f
 ## 2026-11-13 triage — lane live-p3-l2 (work/live-p3-l2-20261113, worktree lp2-wt, base origin/release/1.0.0 tip)
 
 **Verdict: LIVE (deferred).** Prior-lane state stands at this base: `check-vacuous-specs.shs` exists, selftest green, deliberately tracked unwired; formatter/depgraph + literal-only redesign follow-ups remain; `src/app/formatter/main.spl` / `src/app/depgraph/main.spl` still absent. Promoting the guard to a push gate is a governance decision outside a P3 lane.
+
+## Update 2026-11-29
+
+Re-verified **OPEN** on `origin/release/1.0.0` (Linux aarch64):
+- `sh scripts/check/check-vacuous-specs.shs --selftest` passes (`22/22 fixtures behaved correctly`), and remains tracked unwired at `scripts/check/guard_wiring_unwired_baseline.txt:334`.
+- `SIMPLE_LIB=src bin/simple test test/01_unit/app/tooling/command_dispatch_spec.spl --mode=interpreter` passes (`144 total, 144 passed, 0 failed`; `formatter app path` now points at `src/app/cli/lint_entry.spl`), while `src/app/formatter/` still does not exist, `src/app/depgraph/` still has no `main.spl`, and literal-only blocks outside section 1 remain unredesigned.
+

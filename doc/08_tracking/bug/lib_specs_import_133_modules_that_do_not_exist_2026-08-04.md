@@ -192,4 +192,12 @@ not a bug fixable by editing tests or a small module. Implementing
 133 missing modules is far beyond this lane's per-item budget. Leaving
 OPEN.
 
+## Update 2026-11-29
+
+Re-verified **OPEN** on `origin/release/1.0.0` (Linux aarch64):
+- Named exemplar `SIMPLE_LIB=src bin/simple test test/01_unit/lib/math/bignum/bignat_spec.spl --mode=interpreter` passes (`36 total, 36 passed, 0 failed`, `outcome=OK`).
+- Re-ran static `use std.<path>` census across 4,898 specs under `test/01_unit/lib/` and `test/unit/lib/` against `src/lib/{,common,nogc_sync_mut,nogc_async_mut,gc_async_mut,pure}/`: **80** missing `std.*` module paths remain across **69** lib specs (reduced from 133 modules / 199 specs on 2026-08-04, including `std.database.postgres_mimic.*`, `std.actor_snapshot`, `std.atom`, `std.baremetal.*`, `std.combinators.*`, `std.common.math.field.fe25519`).
+- Remains `open` (feature-completeness gap across unwritten `std.*` modules; prior `p2_23` `fixing` claim was source-assessment-only with `runtime_not_run`).
+
+
 

@@ -140,3 +140,12 @@ by the nested_array / module_var family it deserves its own record.
 - Restored stripped symbols in `test/03_system/gpu/metal_backend_mac_host_spec.spl` (`MetalBackend`, `rgb`, `MSL_MICRO_DIAGNOSTIC`, `MSL_MICRO_CHECK`, `receipt_value`) and fixed the unescaped string interpolation `{name}` -> `{{name}}` on line 68.
 - Executed on macOS arm64 via `_work_overlay_root`: **2/4 examples passed** (Metal source-emission markers + windowless MSL micro diagnostic boundedness); **2/4 examples failed** honestly without a Stage-4 admitted `trusted-build.env` / compiled Metal runtime (`requires the canonical native compile and readback receipt` exited 1 without `trusted-build.env`; `renders exact pixels through production Metal without a CPU mirror` returned empty `read_pixels_with_source().pixels` in interpreter mode).
 - `ora_batch_aa_pre_existing_red_specs_2026-08-26` remains `open` (tracks ~35 other lanes' red specs).
+
+## Update 2026-11-29
+
+Re-verified **OPEN** on `origin/release/1.0.0` (Linux aarch64, `SIMPLE_LIB=src bin/simple test <spec> --mode=interpreter`, 12-spec sample):
+- Now passing: `test/03_system/app/lib/feature/common_compression_framework_spec.spl` (6/6 OK), `test/03_system/app/ui/feature/backend_isolation_gate_spec.spl` (9/9 OK).
+- Removed/missing: `test/unit/lib/std/ml/tracking/run_spec.spl` (not on disk).
+- Blocked: `test/03_system/app/mcp_cmdline/mcp_cmdline_handshake_spec.spl` (`outcome=BLOCKED`, 3/3).
+- Still failing: `dma_driver_spec.spl` (0/1), `scheduler_isolation_spec.spl` (0/1), `legacy_web_gui_wm_font_route_spec.spl` (1/2), `fileio_protection_spec.spl` (24/27), `host_cpu_runtime_variants_spec.spl` (10/11), `js_vm_reclamation_spec.spl` (0/4), `error_recovery_spec.spl` (2/44), `simple_wm_render_provenance_spec.spl` (`parse-error`).
+
