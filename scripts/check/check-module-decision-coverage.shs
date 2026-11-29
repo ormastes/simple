@@ -244,15 +244,17 @@ cat >"$WORK/judge.awk" <<'AWK_END'
 function ge(c, t, m) { return c * 100 >= m * t }
 function pct(c, t) { return t == 0 ? "n/a" : sprintf("%.1f", c * 100 / t) }
 function indent(s) { match(s, /^[ \t]*/); return RLENGTH }
-function strip(s) { sub(/[ \t]*#.*$/, "", s); sub(/[ \t]+$/, "", s); sub(/^[ \t]+/, "", s); return s }
+function strip(s) { gsub(/\r/, "", s); sub(/[ \t]*#.*$/, "", s); sub(/[ \t]+$/, "", s); sub(/^[ \t]+/, "", s); return s }
 # defname: name of a fn/method definition on a line ("" if none); sets dpub, dme.
 function defname(line,   s) {
-    if (match(line, /^[ \t]*((pub|export)[ \t]+)?((me|static)[ \t]+)?fn[ \t]+[A-Za-z_0-9]+/)) {
+    dext = 0
+    if (match(line, /^[ \t]*((pub|export)[ \t]+)?((async|extern|unsafe|const|inline|static|me)[ \t]+)*fn[ \t]+[A-Za-z_0-9]+/)) {
         s = substr(line, RSTART, RLENGTH)
-        dpub = (s ~ /^[ \t]*(pub|export)[ \t]/); dme = (s ~ /(^|[ \t])(me|static)[ \t]+fn/)
+        dpub = (s ~ /^[ \t]*(pub|export)[ \t]/); dme = (s ~ /(^|[ \t])(me|static)[ \t]/)
+        dext = (s ~ /(^|[ \t])extern[ \t]/)    # a declaration without a body: never "entered"
         sub(/^.*fn[ \t]+/, "", s); return s
     }
-    if (match(line, /^[ \t]*((pub|export)[ \t]+)?(me|static)[ \t]+[A-Za-z_0-9]+[ \t]*[(<]/)) {
+    if (match(line, /^[ \t]*((pub|export)[ \t]+)?((async|unsafe|const|inline)[ \t]+)*(me|static)[ \t]+[A-Za-z_0-9]+[ \t]*[(<]/)) {
         s = substr(line, RSTART, RLENGTH)
         dpub = (s ~ /^[ \t]*(pub|export)[ \t]/); dme = 1
         sub(/[ \t]*[(<]$/, "", s); sub(/^.*[ \t]/, "", s); return s
@@ -261,9 +263,9 @@ function defname(line,   s) {
 }
 # scan_fns: every fn/method of module m -> fs/fe (line range), fnm, fgate (gated
 # as exported), fmeth, ftail (body is one tail expression); modcount[name].
-function scan_fns(m,   path, ln, line, j, k, ind, sl, nm2, d, parent, nb, l, indoc, first, he, hl2, w) {
-    delete fs; delete fe; delete fnm; delete fgate; delete fmeth; delete ftail; delete find
-    delete fdone; delete srcl; delete ctx; delete modcount
+function scan_fns(m,   path, ln, line, j, k, ind, sl, nm2, d, parent, nb, l, indoc, first, he, hl2, w, w2, n2, exl) {
+    delete fs; delete fe; delete fnm; delete fgate; delete fmeth; delete ftail; delete find; delete fext
+    delete fdone; delete srcl; delete ctx; delete modcount; delete expn
     nf = 0; ln = 0; path = root "/" m
     while ((getline line < path) > 0) {
         ln++; srcl[ln] = line
@@ -278,12 +280,20 @@ function scan_fns(m,   path, ln, line, j, k, ind, sl, nm2, d, parent, nb, l, ind
             for (d = ind - 1; d >= 0; d--) if (d in ctx) { parent = ctx[d]; break }
             nf++; fs[nf] = ln; find[nf] = ind; fnm[nf] = nm2; fdone[nf] = 0
             fmeth[nf] = (ind > 0 && (dme || parent ~ /^(pub[ \t]+|export[ \t]+)?(impl|class|struct|trait|enum|mixin|actor|extend)[ \t]/))
-            fgate[nf] = ((ind == 0 && dpub) || fmeth[nf]) ? 1 : 0
+            fext[nf] = dext
+            fgate[nf] = (!dext && ((ind == 0 && dpub) || fmeth[nf])) ? 1 : 0
             modcount[nm2]++
+        }
+        # `export a, b` at top level exports functions declared without `pub`.
+        if (ind == 0 && sl ~ /^export[ \t]+[A-Za-z_0-9]+([ \t]*,[ \t]*[A-Za-z_0-9]+)*$/) {
+            w2 = sl; sub(/^export[ \t]+/, "", w2)
+            n2 = split(w2, exl, /[ \t]*,[ \t]*/)
+            for (k = 1; k <= n2; k++) expn[exl[k]] = 1
         }
         if (sl ~ /:$/) ctx[ind] = sl
     }
     close(path)
+    for (j = 1; j <= nf; j++) if (find[j] == 0 && !fmeth[j] && !fext[j] && (fnm[j] in expn)) fgate[j] = 1
     for (j = 1; j <= nf; j++) if (!fdone[j]) fe[j] = ln
     for (j = 1; j <= nf; j++) {
         ftail[j] = 0
@@ -373,17 +383,18 @@ END {
         if (!(m in u)) { print "F " m "(not-loaded-by-unit-specs)"; continue }
         scan_fns(m)
         if (mode == "R") {
-            # A hunk in no function that carries decision/condition sites gates the whole file.
+            # Hunk lines outside every function (a hunk may straddle a function end) that
+            # carry decision/condition sites gate the whole file.
             for (r = 1; r <= nr[m]; r++) {
-                inside = 0
-                for (j = 1; j <= nf; j++) if (rs[m, r] <= fe[j] && re[m, r] >= fs[j]) inside = 1
-                if (!inside) {
-                    sites = 0
-                    for (l = rs[m, r]; l <= re[m, r]; l++) sites += dtot[m, l] + ctot[m, l]
-                    if (sites > 0) {
-                        mode = "W"
-                        printf "T %-58s hunk %d-%d is in no function and holds %d site(s): whole file gated\n", "", rs[m, r], re[m, r], sites
-                    }
+                sites = 0
+                for (l = rs[m, r]; l <= re[m, r]; l++) {
+                    inside = 0
+                    for (j = 1; j <= nf; j++) if (l >= fs[j] && l <= fe[j]) { inside = 1; break }
+                    if (!inside) sites += dtot[m, l] + ctot[m, l]
+                }
+                if (sites > 0) {
+                    mode = "W"
+                    printf "T %-58s hunk %d-%d has %d site(s) outside every function: whole file gated\n", "", rs[m, r], re[m, r], sites
                 }
             }
         }
@@ -624,6 +635,9 @@ expect() {
     if [ -n "$5" ]; then
         case "$last" in *"$5"*) ;; *) echo "$SELF: selftest '$1': verdict lacks '$5': $last" >&2; return 1 ;; esac
     fi
+    if [ -n "$6" ]; then
+        case "$last" in *"$6"*) echo "$SELF: selftest '$1': verdict must not contain '$6': $last" >&2; return 1 ;; esac
+    fi
 }
 
 selftest() {
@@ -737,6 +751,19 @@ sspec |set, min_score, deny_severity|
     expect "same fn name in a loaded module outside the set" 1 FAIL "$st/ok.sdn" "name-defined-in-another-source" || return 1
     mkall "$W" 100 3 "$WM" 100
     expect "a method is never vouched for by the table" 1 FAIL "$st/meth.sdn" "tail_m(fn-not-entered" || return 1
+    # Exports without `pub`, fn modifiers, extern declarations, CRLF sources.
+    printf 'fn helper() -> i64:\n    return 1\nfn hidden() -> i64:\n    return 2\npub async fn amod() -> i64:\n    return 3\npub extern fn ext() -> i64\nexport helper\n' >"$ROOT/src/ex.spl"
+    printf 'pub fn zfn() -> i64:\r\n    5\r\n' >"$ROOT/src/crlf.spl"
+    WX=$(printf '%s' "$W" | sed 's/m\.spl$/ex.spl/'); WC=$(printf '%s' "$W" | sed 's/m\.spl$/crlf.spl/')
+    cfg "$st/ex.sdn" "src/m.spl, true" "src/ex.spl, true"
+    cfg "$st/crlf.sdn" "src/m.spl, true" "src/crlf.spl, true"
+    mkall "$W" 100 3 "$WX" 100
+    expect "a function exported through an export list is gated" 1 FAIL "$st/ex.sdn" "helper(fn-not-entered" || return 1
+    expect "an async fn is recognised" 1 FAIL "$st/ex.sdn" "amod(fn-not-entered" || return 1
+    expect "unexported and extern functions are not gated" 1 FAIL "$st/ex.sdn" "" "hidden(fn-not-entered" || return 1
+    expect "an extern declaration is not gated" 1 FAIL "$st/ex.sdn" "" "ext(fn-not-entered" || return 1
+    mkall "$W" 100 3 "$WC" 100
+    expect "CRLF sources parse like LF sources" 0 PASS "$st/crlf.sdn" || return 1
 
     # Zero-decision modules.
     printf 'pub fn zfn() -> i64:\n    5\n' >"$ROOT/src/z0.spl"
@@ -780,6 +807,14 @@ sspec |set, min_score, deny_severity|
     gitr checkout -q "$c3" 2>/dev/null || return 1
     mkall "$W" 94 3 "$WP" 100
     expect "a hunk outside every function gates the whole file" 1 FAIL "$st/chp.sdn" "m.spl(decisions<95" || return 1
+    # A hunk that straddles a function end: its outside part carries sites, so the whole file is gated.
+    printf 'pub fn a() -> i64:\n    return 11\npub fn b() -> i64:\n    return 2\nfn priv() -> i64:\n    return 3\npub fn tail() -> i64:\n    77\nval K = 2\n' >"$ROOT/src/m.spl"
+    gitr commit -q -am c4 || return 1
+    c4=$(gitr rev-parse HEAD)
+    CHANGED_RANGE="$c3..$c4"
+    mkall "$W" 94 3 "$WP" 100
+    expect "a hunk straddling a function end gates the whole file" 1 FAIL "$st/chp.sdn" "m.spl(decisions<95" || return 1
+    CHANGED_RANGE=""
     CHANGED_RANGE="$c0..$c1"
     expect "working tree must equal the range tip" 2 ERROR "$st/two.sdn" "differs from the range tip" || return 1
     CHANGED_RANGE="$c0..nonexistent-ref"
