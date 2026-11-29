@@ -1,7 +1,7 @@
 # Safety checker's `case Some` arms never match — E1047 and transfer checks are silently skipped
 
 - **Filed:** 2026-08-31
-- **Status:** CLOSED (stale) 2026-11-30 — `case Some` arms match at tip; see last section
+- **Status:** OPEN — not reproducible on the interpreter/JIT lanes (2026-11-30); native lane unverified, see last section
 - **Severity:** correctness. Diagnostics that are supposed to fire never fire.
 - **Component:** `src/compiler/35.semantics/safety_checker.spl`, `safety_checker_expr.spl`, `safety_checker_transfer.spl`
 
@@ -97,26 +97,37 @@ diagnosed, deliberately NOT fixed in the filing lane (see in-file rationale). Ow
 
 **Still OPEN, blocked on a counted self-hosted build.** Converting the `case Some` readers enables E1047 and the transfer checks for the first time; the newly rejected sites must be counted against a full self-hosted build, unavailable in this lane. No blind change made.
 
-## Closure 2026-11-30 (lane p3-x1, work/p3-x1-20261129) — stale
+## Addendum 2026-11-30 (lane p3-x1, work/p3-x1-20261129): green on interpreter/JIT, native unverified
 
-The defect described above no longer exists at tip, so there is nothing to
-enable and no rejection count over `src/` to take.
+No source change.
 
-- The helpers now end in `None`, not `nil` (`safety_checker.spl:178`, `:271`,
-  `safety_checker_transfer.spl:141`; migration commits `934fbeeb696`
-  "case nil -> case None" and `af98df1c525` "nil -> None ... in 35.semantics").
-  Their `T?` return is an Option, so `return pt` yields a `Some` and the
-  `case Some(...)` readers match. `sffi_method_resolution_symbol`
-  (`20.hir/sffi_identity.spl:33`) returns explicit `Some(...)`.
-- Evidence (seed `C:/dev/keep/seeds/simple-local-20261127l.exe test <spec>`,
-  interpreter lane), each with "fires" cases that can only pass through the
-  `Some` arm:
-  - `test/01_unit/compiler/semantics/param_mutability_semantic_spec.spl` — 5/5
-    (E1047 reassign count 1, impl-method count 1)
-  - `test/01_unit/compiler/semantics/iterator_invalidation_spec.spl` — 5/5
-    (E1048 push / reassign / nested count 1)
-  - `test/01_unit/compiler/semantics/transfer_share_semantic_spec.spl` — 8/8
-    (non-iso class param passed to `spawn` fires)
-- Not re-run: the native self-hosted lane (no deployed self-hosted binary on
-  this host). If E1047 ever goes silent there, that is a native Option-codegen
-  defect, not this record.
+- **Interpreter lane: the checks fire.** Each run used
+  `C:/dev/keep/seeds/simple-local-20261127l.exe test <spec>`:
+  - `test/01_unit/compiler/semantics/param_mutability_semantic_spec.spl`: 5/5
+    (E1047 fires with count 1).
+  - `test/01_unit/compiler/semantics/iterator_invalidation_spec.spl`: 5/5
+    (E1048 fires).
+  - `test/01_unit/compiler/semantics/transfer_share_semantic_spec.spl`: 8/8
+    (spawn transfer fires).
+  Each "fires" example can only pass through a `case Some` arm.
+- **`bin/simple.exe run` probe: also green.** The probe mirrors the helper
+  shape: a `fn lookup(...) -> Track?` with a bare `return t` / `None`, read by
+  `case Some(found)`. It prints `HIT 9 true` / `MISS-OK`.
+- **Why this does not close the record:**
+  - All three specs predate the 2026-08-31 filing (added 2026-07-29 to
+    2026-08-11).
+  - The record's defect class,
+    `case_some_on_mixed_population_nullable_slot_2026-08-31.md`, is a
+    native-codegen representation defect (bare value vs `RtCoreEnum` box,
+    measured on aarch64 cranelift).
+  - So green on the interpreter lane does not tell the two cases apart. The
+    `return pt` lines are unchanged since filing. The later nil->None
+    migration (`934fbeeb696`, `af98df1c525`) changed only the miss path.
+- **Native probe not obtainable on this host:**
+  - `bin/simple.exe native-build opt_probe.spl` fails with
+    `unknown decorator @representation_boundary` (`src/app/cli/native_build_main.spl:239`).
+  - The keep seed refuses with `pure-Simple tool 'native-build' unavailable`.
+- **To unblock:** native-build the probe above, or the E1047 spec, with a
+  self-hosted compiler. If it misses, convert the 9 readers (see "Sites") to
+  `.?` + `.unwrap()`. Then count the new E1047/E1048 rejections over `src/`
+  with that compiler.
