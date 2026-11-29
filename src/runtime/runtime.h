@@ -1681,6 +1681,7 @@ bool        rt_process_close_pinned_executable_owned(int64_t handle);
 int64_t     rt_process_pin_executable_owned_value(const uint8_t* path, uint64_t path_len);
 int         rt_process_close_pinned_executable_owned_value(int64_t handle);
 SplArray*   rt_process_pinned_executable_sha256_value(int64_t handle);
+SplArray*   rt_process_pinned_executable_producer_sha256_value(int64_t handle);
 /* Runtime-private borrow of an opaque owned pin.  Returns a CLOEXEC duplicate held
  * independently of the caller's handle, or -1; it is not a language ABI. */
 int64_t     rt_process_acquire_pinned_executable(int64_t handle);
