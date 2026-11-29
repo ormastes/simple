@@ -99,9 +99,11 @@ fixed here.
    Treeless blocks seeded by a trained dictionary could not decode. Fix
    (`zstd_dict.spl`): use `_zstd_huf_build_table_from_weights_msb`. The
    hand-encoded `FRAME_TREELESS_WITH_DICT` in `zstd_dictionary_spec.spl` was
-   written in the LSB layout. Its bitstream byte was re-derived for the standard
-   MSB layout, 0x47 -> 0x78, and the walk is documented in the spec. Real zstd
-   wins.
+   written in the LSB layout. Its bitstream byte was re-derived by hand for the
+   standard MSB layout, 0x47 -> 0x78, against the same MSB table that the
+   trained-dictionary libzstd fixture validates. The walk is documented in the
+   spec. libzstd itself rejects this hand-made frame with either byte
+   ("Src size is incorrect"), so it did not adjudicate the byte directly.
 
 Typed module (`typed/zstd_typed.spl`):
 - `zstd_decompress` delegates to `zstd_decompress_frame`, so there is one decode
@@ -135,7 +137,7 @@ the verified decoder. The nogc decoder defect is filed as
   With only the dict fix reverted, exactly the dictionary example fails.
 - `typed/zstd_typed_spec.spl` passes 35/35. It includes a new inline 32-byte
   libzstd frame and the FseTable cross-check.
-- `test/01_unit/lib/common/compress/` passes 301/301.
+- `test/01_unit/lib/common/compress/` passes 302/302 on the committed tip (rerun after the last source edit).
 - `test/01_unit/lib/common/zstd_*_spec.spl` matches HEAD exactly.
   `zstd_dictionary` passes 10/10 and `zstd_compressed_block` passes 14/14.
   Three failures were already there at HEAD, with the same counts measured on
@@ -147,6 +149,13 @@ the verified decoder. The nogc decoder defect is filed as
 - Scratch probe: 20 extra libzstd frames all decode identically. They cover
   levels -5..22, 128 KiB 3-block frames, LDM with a window_log of 20, a 150 KB
   far match, empty, and 1 byte.
+- Scratch probe for Size_Format 3 (5-byte literals header, more than 16383
+  literals): a 130000-byte single-block frame (`lit_type=2 sf=3`, regen 100981)
+  and a 260000-byte two-block frame (`lit_type=2 sf=3`, then `lit_type=3 sf=3`)
+  both decode identically. They are too large to commit as fixtures.
+- After the last source edit, `test/01_unit/lib/common/compress/` was rerun on
+  the committed tip. For both pre-existing reds, the failing example sets equal
+  the HEAD sets exactly (diffed by name).
 
 Still open, and not part of this entry: the typed *encoder* (`zstd_compress_raw`)
 still emits raw blocks with no checksum. That is a compression-ratio choice, not

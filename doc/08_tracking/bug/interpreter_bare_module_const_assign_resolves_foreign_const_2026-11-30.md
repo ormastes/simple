@@ -16,9 +16,15 @@ error: semantic: <spec>:28:17: cannot assign to const 'ZSTD_BLOCK_RAW'
 ```
 
 The reported location is the line and column in `zstd_typed.spl`, but the error
-is attributed to the spec path. The bare top-level form resolved against a const
-from an unrelated module, through the flat module-global namespace. It should
-have declared a module-local binding.
+is attributed to the spec path. The mechanism is **inferred, not isolated**: the
+bare top-level form appears to resolve against a const from an unrelated module,
+through the flat module-global namespace. It should have declared a
+module-local binding.
+
+The exact trigger no longer exists at tip. Commit `80ddfc6707b` removed the
+`nogc_sync_mut` decoder import from `zstd.spl` and switched `zstd_typed.spl` to
+`val`. To reproduce, restore the bare form in one module and import a
+same-named `val` from another module that is loaded first.
 
 ## Workaround in tree
 
