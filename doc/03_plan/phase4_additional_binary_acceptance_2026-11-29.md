@@ -185,3 +185,12 @@ the cross-target environment transition is applied only to the latter. Both
 rows retain actual claim and marker observations with distinct artifacts.
 No result is inferred across CRTs, and no diagnostic flag admits a compiler
 or a Stage 4 capsule.
+
+The first GNU ledger diagnostic stopped in checker regressions before
+toolchain setup or native compilation: temporary fixtures were on C: while
+the checkout was on D:, making relative-path length calculation invalid.
+The five filesystem fixtures now use WORKSPACE/build and assert that parent
+and drive; all ownership/key/loser rejection assertions remain. The changed
+nine-test suite passed once. That failed job supplies no native claim evidence.
+The corrected candidate must execute the actual probe before any path
+hypothesis or publication repair is claimed as confirmed.

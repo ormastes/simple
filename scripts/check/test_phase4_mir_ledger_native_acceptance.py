@@ -11,6 +11,13 @@ SPEC.loader.exec_module(acceptance)
 
 
 class LedgerCheckerTests(unittest.TestCase):
+    def workspace_temp(self):
+        # Match real checker queues. Hosted Windows keeps TEMP on C: while
+        # the checkout may be on D:, where cross-drive relpath is undefined.
+        parent = acceptance.WORKSPACE / "build"
+        parent.mkdir(parents=True, exist_ok=True)
+        return tempfile.TemporaryDirectory(prefix="ledger-checker-", dir=parent)
+
     def test_observation_requires_integer_code_and_distinct_fields(self):
         good = 'schema: mir-ledger-native-observation-v1\nclaim_code: -3\npid: 123\n'
         self.assertEqual(acceptance.parse_observation(good)["claim_code"], -3)
@@ -33,6 +40,8 @@ class LedgerCheckerTests(unittest.TestCase):
         self.assertEqual(acceptance.hypothesis(cases), "disproved-at-tested-path-depth")
 
     def fixture(self, root):
+        self.assertEqual(root.parent, acceptance.WORKSPACE / "build")
+        self.assertEqual(root.drive.casefold(), acceptance.WORKSPACE.drive.casefold())
         module, key = "lib.common.encoding.external_text.cas", "a" * 64
         owners = ("cas-parent+fork-a", "cas-parent+fork-b")
         cases = [{"exit_status": 0, "observation": {"owner": owner, "pid": 101 + index,
@@ -45,7 +54,7 @@ class LedgerCheckerTests(unittest.TestCase):
         return cases, module, key
 
     def test_cas_checks_winner_record_and_loser_cleanup(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with self.workspace_temp() as directory:
             root = Path(directory)
             cases, module, key = self.fixture(root)
             acceptance.verify_cas(cases, root, module, key)
@@ -53,7 +62,7 @@ class LedgerCheckerTests(unittest.TestCase):
                              cases[0]["observation"]["owner"] + "\n" + module + "\n" + key + "\n")
 
     def test_cas_rejects_two_winners(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with self.workspace_temp() as directory:
             root = Path(directory)
             cases, module, key = self.fixture(root)
             cases[1]["observation"]["claim_code"] = 1
@@ -61,7 +70,7 @@ class LedgerCheckerTests(unittest.TestCase):
                 acceptance.verify_cas(cases, root, module, key)
 
     def test_cas_rejects_same_process_identity(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with self.workspace_temp() as directory:
             root = Path(directory)
             cases, module, key = self.fixture(root)
             cases[1]["observation"]["pid"] = cases[0]["observation"]["pid"]
@@ -69,7 +78,7 @@ class LedgerCheckerTests(unittest.TestCase):
                 acceptance.verify_cas(cases, root, module, key)
 
     def test_cas_rejects_stale_owner_marker_for_loser(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with self.workspace_temp() as directory:
             root = Path(directory)
             cases, module, key = self.fixture(root)
             path = acceptance.marker_paths(root, cases[1]["observation"]["owner"], module)["owner"]
@@ -79,7 +88,7 @@ class LedgerCheckerTests(unittest.TestCase):
                 acceptance.verify_cas(cases, root, module, key)
 
     def test_cas_rejects_wrong_snapshot_key(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with self.workspace_temp() as directory:
             root = Path(directory)
             cases, module, key = self.fixture(root)
             with self.assertRaisesRegex(AssertionError, "owner/module/key"):
