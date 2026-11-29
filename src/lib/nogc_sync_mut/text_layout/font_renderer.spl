@@ -2050,7 +2050,12 @@ class FontRenderer:
         # The origin (LayoutUnits plus unit advances, in milli-px) takes its
         # nearest step on a grid of 4 milli or coarser (16 px at 2048 upem:
         # 1/128 px). Measured, not derived: 1x html 0.29 with it, 0.32 without.
+        # Gray and fractional-size runs keep the same 1/128 px origin snap so
+        # a k-scaled LayoutUnit origin (e.g. k=4 * floor(42*1000/64) - 3000 =
+        # -376 for exact -3/8 px = -375) stays on its exact eighth-px tie and
+        # rounds up as in Chrome instead of dropping a quarter phase.
         val origin_steps: i64 = if steps_per_px > 0: _fr_scale_round(origin, steps_per_px, 1000) else: 0
+        val origin_128: i64 = if origin != 0: _fr_scale_round(origin, 128, 1000) else: 0
         var byte_offsets: [i64] = [0; n]
         var shifts: [i32] = [0; n]
         var round_shifts: [i32] = [0; n]
@@ -2076,19 +2081,20 @@ class FontRenderer:
             # the whole-pixel pen, split into a whole-pixel shift and a phase
             # 0..3. The +16/-16 offsets keep both divisions on non-negative
             # operands (floor division) for |delta| < 3.6 px.
-            val delta = pens[i] - px * 1000 + origin
-            # Exact pen and origin in 1/steps_per_px px: an exact quarter tie
-            # stays a tie and rounds up as in Chrome (SkFixed pen + 1/8, floor).
+            val delta16 = (pens[i] - px * 1000) * 16 + origin_128 * 125
+            # Exact pen and origin in 1/steps_per_px px (or 1/16000 px when
+            # off-grid / gray / fractional): an exact quarter tie stays a tie
+            # and rounds up as in Chrome (SkFixed pen + 1/8, floor).
             val q = if steps_per_px > 0 and steps_per_px <= 250:
                 (8 * (pen_steps[i] - px * steps_per_px + origin_steps) + 33 * steps_per_px) / (2 * steps_per_px) - 16
             else:
-                (delta + 125 + 4000) / 250 - 16
+                (delta16 + 2000 + 64000) / 4000 - 16
             val whole = (q + 16) / 4 - 4
             shifts[i] = whole.to_i32()
             phases[i] = q - whole * 4
             # Whole-pixel snap of the same pen for a glyph that gets no phase
             # cell: 0 whenever the origin is 0 (|delta| < 0.5 px).
-            round_shifts[i] = ((delta + 500 + 4000) / 1000 - 4).to_i32()
+            round_shifts[i] = ((delta16 + 8000 + 64000) / 16000 - 4).to_i32()
             if phases[i] != 0 or round_shifts[i] != 0:
                 any_phase = true
             i = i + 1
