@@ -1,0 +1,319 @@
+# @cover src/compiler/99.loader/a2ui_hot_swap_bridge.spl 80%
+# @req REQ-A2UI-011 REQ-BUILD-SRC-001
+"""
+## Purpose and audience
+Purpose: Integration verification for `SmfHotSwapBridge` connecting
+`HotSwapSlot`/`HotSwapRead` + real `SmfManifestEntry` + portable
+`Target.x86_64_unknown_linux_gnu()` SMF bytes to `IdeA2uiHost` via
+`IdeA2uiNativeCodeSwapBridge`.
+Audience: Compiler loader, IDE extension host, and A2UI verification engineers.
+"""
+
+use std.spipe.*
+use std.common.ui.a2ui.types.{A2uiValue, A2uiObjectEntry, a2ui_obj_get, a2ui_value_as_text, A2uiArgPresence}
+use std.common.app_interface.contracts.{
+    AppOpKind,
+    ReleaseAudience,
+    AppFieldSchema,
+    CommandDescriptor,
+    DraftContract,
+    AppInterfaceRegistry
+}
+use std.common.app_interface.authority.{
+    AuthorityPolicy,
+    AuthorityGate,
+    OperationPolicyRule,
+    authority_parse_regions_sdn
+}
+use std.editor.a2ui.ide_a2ui_hotswap_host.{IdeA2uiHost, IdeA2uiHandlerVariant}
+use std.editor.a2ui.native_code_swap_port.{
+    NativeCodeSwapImage,
+    NativeCodeSwapPin,
+    NativeCodeSwapBackend,
+    IdeA2uiNativeCodeSwapBridge
+}
+use compiler.driver.smf_writer.{SmfBuildOptions, Target, generate_smf_with_options}
+use compiler.driver.unit_identity.{UnitIdentity, unit_identity_encode}
+use compiler.driver.watcher.smf_manifest.{SmfManifestEntry, smf_manifest_entry_new_with_identity}
+use compiler.loader.a2ui_hot_swap_bridge.{
+    SmfHotSwapBridge,
+    smf_hot_swap_bridge_new,
+    register_pinned_module,
+    as_native_code_swap_backend,
+    release_module,
+    slot_generation,
+    slot_image_live
+}
+
+fn _good_identity() -> UnitIdentity:
+    UnitIdentity(
+        iface_digest: "iface-a2ui-v1-1111",
+        abi_digest: "abi-a2ui-v1-aaaa",
+        target_triple: "x86_64-unknown-linux-gnu",
+        policy: "release",
+        capabilities: ["io"]
+    )
+
+fn _smf_image_for(id: UnitIdentity, opcode: u8) -> [u8]:
+    var opts = SmfBuildOptions.create(Target.x86_64_unknown_linux_gnu())
+    opts.unit_identity_bytes = unit_identity_encode(id).bytes()
+    generate_smf_with_options([opcode, 0xC3], opts)
+
+fn _smf_image_without_identity(opcode: u8) -> [u8]:
+    val opts = SmfBuildOptions.create(Target.x86_64_unknown_linux_gnu())
+    generate_smf_with_options([opcode, 0xC3], opts)
+
+fn _pinned_manifest_row(id: UnitIdentity) -> SmfManifestEntry:
+    smf_manifest_entry_new_with_identity(
+        "a2ui_panel_handler.spl",
+        "build/a2ui_panel_handler.smf",
+        1,
+        "cranelift",
+        0,
+        true,
+        false,
+        false,
+        id.policy,
+        id.capabilities,
+        id.iface_digest,
+        id.abi_digest,
+        [],
+        [],
+        id.target_triple
+    )
+
+fn _int_regions_sdn() -> text:
+    "policy:\n" +
+    "    id: int_test_policy\n" +
+    "    schema_version: 1\n" +
+    "    revision: 1\n" +
+    "    default: deny\n" +
+    "    publisher: int_test_owner\n" +
+    "regions:\n" +
+    "    workspace:\n" +
+    "        parent: null\n" +
+    "        ceiling: [discover, read, subscribe, invoke, compose]\n" +
+    "    panel:\n" +
+    "        parent: workspace\n" +
+    "        ceiling: [read, subscribe, invoke]\n"
+
+fn _int_authority_policy() -> Result<AuthorityPolicy, text>:
+    val regions = authority_parse_regions_sdn(_int_regions_sdn())?
+    Ok(AuthorityPolicy(
+        id: "int_test_policy",
+        schema_version: 1,
+        revision: 1,
+        default_deny: true,
+        publisher: "int_test_owner",
+        regions: regions,
+        resource_rules: [],
+        operation_rules: [
+            OperationPolicyRule(
+                operation_id: "demo.action",
+                operations: [AppOpKind.Invoke],
+                regions: ["panel"],
+                requires_activation: false,
+                input_mode: "",
+                payload_release: ReleaseAudience.HumanSurface
+            )
+        ],
+        model_snapshot_release_allowed: false,
+        new_executable_code_allowed: false,
+        policy_changes_allowed: false
+    ))
+
+fn _int_registry() -> AppInterfaceRegistry:
+    var reg = AppInterfaceRegistry.new(
+        "demo.ui",
+        "demo.ext",
+        DraftContract(
+            owner: "authenticated_surface",
+            writable_paths: ["/draft/query"],
+            protected_paths: ["/draft/id"],
+            max_bytes_per_field: 4096
+        )
+    )
+    val _reg_ok = reg.register_command(CommandDescriptor(
+        id: "demo.action",
+        op_kind: AppOpKind.Invoke,
+        region: "panel",
+        arg_fields: [AppFieldSchema(name: "arg", type_name: "text", required: false, max_bytes: 256)],
+        requires_user_activation: false
+    ))
+    reg
+
+fn _int_screen() -> text:
+    "|id, parent, slot, order, region, repeat, key, expression|\n" +
+    "root, null, null, 0, workspace, null, null, \"Column()\"\n" +
+    "heading, root, children, 0, workspace, null, null, \"Text(text=\\\"SMF Panel\\\")\"\n" +
+    "input, root, children, 1, panel, null, null, \"TextField(label=\\\"Query\\\", value=$/draft/query)\"\n" +
+    "btn, root, children, 2, panel, null, null, \"Button(action=Event(\\\"demo.action\\\", context={arg: $/draft/query}))\"\n" +
+    "btn_lbl, btn, child, 0, panel, null, null, \"Text(text=\\\"Run\\\")\""
+
+fn _cb_v0(action_name: text, args: [A2uiObjectEntry], now_ms: i64) -> Result<text, text>:
+    val arg = match a2ui_obj_get(args, "arg"):
+        case A2uiArgPresence.Present(v): a2ui_value_as_text(v)
+        case A2uiArgPresence.Omitted: ""
+    Ok("smf_v0:" + action_name + ":" + arg + "@" + now_ms.to_string())
+
+fn _cb_v1(action_name: text, args: [A2uiObjectEntry], now_ms: i64) -> Result<text, text>:
+    val arg = match a2ui_obj_get(args, "arg"):
+        case A2uiArgPresence.Present(v): a2ui_value_as_text(v)
+        case A2uiArgPresence.Omitted: ""
+    Ok("smf_v1:" + action_name + ":" + arg + "@" + now_ms.to_string())
+
+fn _cb_v2(action_name: text, args: [A2uiObjectEntry], now_ms: i64) -> Result<text, text>:
+    val arg = match a2ui_obj_get(args, "arg"):
+        case A2uiArgPresence.Present(v): a2ui_value_as_text(v)
+        case A2uiArgPresence.Omitted: ""
+    Ok("smf_v2:" + action_name + ":" + arg + "@" + now_ms.to_string())
+
+describe "A2UI SMF Hot-Swap Bridge Integration":
+    it "REQ-A2UI-011 REQ-BUILD-SRC-001: pins SMF v0, swaps v1 callback, rejects bad identity, blocks reclaim under pin, rolls back on handler mismatch, and releases":
+        step("Build portable SMF images and mount IdeA2uiHost surface with v0")
+        val id = _good_identity()
+        val pinned_row = _pinned_manifest_row(id)
+        val smf_v0 = _smf_image_for(id, 0x90)
+        val smf_v1 = _smf_image_for(id, 0x91)
+        val smf_v2 = _smf_image_for(id, 0x92)
+
+        var bad_abi_id = _good_identity()
+        bad_abi_id.abi_digest = "abi-a2ui-v2-bbbb"
+        val smf_bad_abi = _smf_image_for(bad_abi_id, 0x93)
+
+        var bad_iface_id = _good_identity()
+        bad_iface_id.iface_digest = "iface-a2ui-v2-2222"
+        val smf_bad_iface = _smf_image_for(bad_iface_id, 0x94)
+        val smf_no_id = _smf_image_without_identity(0x95)
+
+        var host = IdeA2uiHost.create()
+        val policy = _int_authority_policy().unwrap()
+        var gate = AuthorityGate.new(policy, "int_test_secret_2026").unwrap()
+        val grant = gate.mint_grant(
+            "alice", "demo.panel", "demo.ext",
+            [AppOpKind.Compose], ["workspace"],
+            false, "n_int_1", 999999
+        ).unwrap()
+        val reg = _int_registry()
+        val v0 = IdeA2uiHandlerVariant(variant_label: "v0", abi_tag: "ide_abi_v1", handler: _cb_v0)
+        val v1 = IdeA2uiHandlerVariant(variant_label: "v1", abi_tag: "ide_abi_v1", handler: _cb_v1)
+        val v2 = IdeA2uiHandlerVariant(variant_label: "v2", abi_tag: "ide_abi_v1", handler: _cb_v2)
+
+        expect host.mount_surface(
+            "demo.ext", "demo.panel", "alice", gate, grant, reg,
+            _int_screen(), "ide_abi_v1", v0, 1000
+        ).is_ok() to_equal true
+        expect host.register_handler_variant("demo.panel", v1).is_ok() to_equal true
+        expect host.register_handler_variant("demo.panel", v2).is_ok() to_equal true
+
+        step("Pin SMF v0 in SmfHotSwapBridge and bind view to module")
+        val smf_bridge = smf_hot_swap_bridge_new()
+        val pin_res = register_pinned_module(smf_bridge, "mod.panel", pinned_row, smf_v0)
+        expect pin_res.is_ok() to_equal true
+        expect pin_res.unwrap() to_equal 0
+        expect slot_generation(smf_bridge, "mod.panel") to_equal 0
+        expect slot_image_live(smf_bridge, "mod.panel", 0) to_equal true
+
+        val backend = as_native_code_swap_backend(smf_bridge)
+        var swap_bridge = IdeA2uiNativeCodeSwapBridge.create()
+        expect swap_bridge.bind_module("demo.panel", "mod.panel").is_ok() to_equal true
+
+        val args_a = [A2uiObjectEntry(key: "arg", value: A2uiValue.Text(value: "alpha"))]
+        val d0 = swap_bridge.dispatch_pinned_action(host, backend, "demo.panel", "demo.action", args_a, 1001)
+        expect d0.is_ok() to_equal true
+        expect d0.unwrap() to_equal "smf_v0:demo.action:alpha@1001"
+
+        step("Swap v0 -> v1 with matching SMF unit identity and verify real IdeA2uiHost callback switches")
+        val img_v1 = NativeCodeSwapImage(variant_label: "v1", abi_tag: "ide_abi_v1", image_bytes: smf_v1)
+        val swap1 = swap_bridge.swap_surface_code(host, backend, "demo.panel", img_v1)
+        expect swap1.is_ok() to_equal true
+        expect swap1.unwrap() to_equal 1
+        expect slot_generation(smf_bridge, "mod.panel") to_equal 1
+        expect slot_image_live(smf_bridge, "mod.panel", 1) to_equal true
+        expect slot_image_live(smf_bridge, "mod.panel", 0) to_equal false
+        expect host.surface_active_variant("demo.panel") to_equal "v1"
+
+        val args_b = [A2uiObjectEntry(key: "arg", value: A2uiValue.Text(value: "beta"))]
+        val d1 = swap_bridge.dispatch_pinned_action(host, backend, "demo.panel", "demo.action", args_b, 1002)
+        expect d1.is_ok() to_equal true
+        expect d1.unwrap() to_equal "smf_v1:demo.action:beta@1002"
+
+        step("Fail closed on mismatched ABI, mismatched iface, and missing identity, keeping v1 live")
+        val bad_abi_res = swap_bridge.swap_surface_code(
+            host, backend, "demo.panel",
+            NativeCodeSwapImage(variant_label: "v2", abi_tag: "ide_abi_v1", image_bytes: smf_bad_abi)
+        )
+        expect bad_abi_res.is_err() to_equal true
+        expect bad_abi_res.unwrap_err() to_contain "SMF-E-UNIT-ABI-MISMATCH"
+
+        val bad_iface_res = swap_bridge.swap_surface_code(
+            host, backend, "demo.panel",
+            NativeCodeSwapImage(variant_label: "v2", abi_tag: "ide_abi_v1", image_bytes: smf_bad_iface)
+        )
+        expect bad_iface_res.is_err() to_equal true
+        expect bad_iface_res.unwrap_err() to_contain "SMF-E-UNIT-IFACE-MISMATCH"
+
+        val no_id_res = swap_bridge.swap_surface_code(
+            host, backend, "demo.panel",
+            NativeCodeSwapImage(variant_label: "v2", abi_tag: "ide_abi_v1", image_bytes: smf_no_id)
+        )
+        expect no_id_res.is_err() to_equal true
+        expect no_id_res.unwrap_err() to_contain "SMF-E-UNIT-IDENTITY-MISSING"
+
+        expect slot_generation(smf_bridge, "mod.panel") to_equal 1
+        expect slot_image_live(smf_bridge, "mod.panel", 1) to_equal true
+        expect host.surface_active_variant("demo.panel") to_equal "v1"
+
+        step("Hold in-flight reader pin on v1 across v1 -> v2 swap; reclaim stays blocked until read_end")
+        val read_begin_fn = backend.read_begin
+        val read_end_fn = backend.read_end
+        val reclaim_fn = backend.reclaim
+        val held_v1 = read_begin_fn("mod.panel").unwrap()
+        expect held_v1.generation to_equal 1
+        expect held_v1.image_bytes == smf_v1 to_equal true
+
+        val img_v2 = NativeCodeSwapImage(variant_label: "v2", abi_tag: "ide_abi_v1", image_bytes: smf_v2)
+        val swap2 = swap_bridge.swap_surface_code(host, backend, "demo.panel", img_v2)
+        expect swap2.is_ok() to_equal true
+        expect swap2.unwrap() to_equal 2
+        expect slot_generation(smf_bridge, "mod.panel") to_equal 2
+        expect slot_image_live(smf_bridge, "mod.panel", 2) to_equal true
+        expect slot_image_live(smf_bridge, "mod.panel", 1) to_equal true
+        expect reclaim_fn("mod.panel") to_equal 0
+        expect slot_image_live(smf_bridge, "mod.panel", 1) to_equal true
+
+        read_end_fn(held_v1)
+        expect reclaim_fn("mod.panel") to_equal 1
+        expect slot_image_live(smf_bridge, "mod.panel", 1) to_equal false
+        expect slot_image_live(smf_bridge, "mod.panel", 2) to_equal true
+
+        val args_c = [A2uiObjectEntry(key: "arg", value: A2uiValue.Text(value: "gamma"))]
+        val d2 = swap_bridge.dispatch_pinned_action(host, backend, "demo.panel", "demo.action", args_c, 1003)
+        expect d2.is_ok() to_equal true
+        expect d2.unwrap() to_equal "smf_v2:demo.action:gamma@1003"
+
+        step("Rollback SMF slot when IdeA2uiHost rejects handler ABI/variant mismatch after SMF admission")
+        val host_mismatch = swap_bridge.swap_surface_code(
+            host, backend, "demo.panel",
+            NativeCodeSwapImage(variant_label: "v1", abi_tag: "wrong_host_abi", image_bytes: smf_v1)
+        )
+        expect host_mismatch.is_err() to_equal true
+        expect host_mismatch.unwrap_err() to_contain "handler_variant_abi_mismatch"
+        expect slot_generation(smf_bridge, "mod.panel") to_equal 2
+        expect slot_image_live(smf_bridge, "mod.panel", 3) to_equal false
+        expect slot_image_live(smf_bridge, "mod.panel", 2) to_equal true
+        expect host.surface_active_variant("demo.panel") to_equal "v2"
+
+        val d2_after_rb = swap_bridge.dispatch_pinned_action(host, backend, "demo.panel", "demo.action", args_c, 1004)
+        expect d2_after_rb.is_ok() to_equal true
+        expect d2_after_rb.unwrap() to_equal "smf_v2:demo.action:gamma@1004"
+
+        step("Release module slot and verify subsequent release, read_begin, and swap fail closed")
+        val rel1 = release_module(smf_bridge, "mod.panel")
+        expect rel1.is_ok() to_equal true
+        expect rel1.unwrap() to_equal 1
+        expect slot_generation(smf_bridge, "mod.panel") to_equal -1
+        expect slot_image_live(smf_bridge, "mod.panel", 2) to_equal false
+        expect release_module(smf_bridge, "mod.panel").is_err() to_equal true
+        expect swap_bridge.dispatch_pinned_action(host, backend, "demo.panel", "demo.action", args_c, 1005).is_err() to_equal true
+        expect swap_bridge.swap_surface_code(host, backend, "demo.panel", img_v1).is_err() to_equal true
