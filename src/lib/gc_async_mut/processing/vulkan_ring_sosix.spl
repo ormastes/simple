@@ -1,11 +1,12 @@
 """Single-slot SOSIX execution owner for the leased Vulkan U32 scan.
 
-The ring session handle is unique across reopen. The adapter owns its SOSIX
-slot and keeps the associated ring token private to the provider. Callers
+Every provider uses the process-wide generation allocator for public tickets.
+The adapter owns its SOSIX slot; the Vulkan ring and its tokens remain private. Callers
 serialize access; observe advances at most one nonblocking provider poll.
 """
 
-use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef, sosix_capability_ref_is_valid}
+use std.gc_async_mut.processing.owner_generation.{processing_allocate_owner_generation}
 use std.common.contracts.sosix.operation_v1.{
     SosixOperationSlot, sosix_operation_slot_new, sosix_operation_begin,
     sosix_operation_complete, sosix_operation_release, sosix_operation_is_terminal
@@ -33,9 +34,14 @@ class ProcessingVulkanSosixScan:
 
     static fn open(session: SosixCapabilityRef, slot_index: u32) -> ProcessingVulkanSosixScan:
         val scan = ProcessingVulkanRingScan.open()
-        val generation = if scan.ring.is_open(): scan.ring.handle.to_u64() else: 0u64
+        val generation = if sosix_capability_ref_is_valid(session) and scan.ring.is_open():
+            processing_allocate_owner_generation()
+        else:
+            0
+        if generation <= 0:
+            val _ = scan.shutdown()
         ProcessingVulkanSosixScan(scan: scan,
-            binding: ProcessingBinding(session: session, provider_generation: generation),
+            binding: ProcessingBinding(session: session, provider_generation: generation.to_u64()),
             slot_index: slot_index, slot: sosix_operation_slot_new(),
             native_token: 0, unknown: false, closed: false, output: nil, failure: "")
 
