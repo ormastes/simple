@@ -1745,6 +1745,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_process_pin_executable_owned_value", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_close_pinned_executable_owned_value", &[I64], &[I32]),
     RuntimeFuncSpec::new("rt_process_pinned_executable_sha256_value", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_pinned_executable_producer_sha256_value", &[I64], &[I64]),
     RuntimeFuncSpec::new(
         "rt_process_owned_v3_start_pinned_value",
         &[I64, I64, I64, I64, I64, I64],

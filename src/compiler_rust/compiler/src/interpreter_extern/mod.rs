@@ -2118,6 +2118,10 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
         "rt_process_pinned_executable_sha256_value",
         system::rt_process_owned_v3_adapter_unavailable
     );
+    insert_simple!(
+        "rt_process_pinned_executable_producer_sha256_value",
+        system::rt_process_owned_v3_adapter_unavailable
+    );
 }
     insert_simple!(
         "rt_process_owned_v3_start_pinned_value",
@@ -2154,6 +2158,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
         insert_simple!("rt_process_pin_executable_owned_value", pov4::pin_executable);
         insert_simple!("rt_process_close_pinned_executable_owned_value", pov4::close_executable);
         insert_simple!("rt_process_pinned_executable_sha256_value", pov4::executable_digest);
+        insert_simple!("rt_process_pinned_executable_producer_sha256_value", pov4::executable_digest);
     }
     #[cfg(not(target_os = "macos"))]
     {

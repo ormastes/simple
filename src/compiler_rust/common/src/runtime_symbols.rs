@@ -963,6 +963,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_process_pin_executable_owned_value",
     "rt_process_close_pinned_executable_owned_value",
     "rt_process_pinned_executable_sha256_value",
+    "rt_process_pinned_executable_producer_sha256_value",
     "rt_process_owned_v3_start_pinned_value",
     // Process Observation V4: exact native provider; interpreter registers an
     // explicit unavailable capability receipt and rejects authority methods.

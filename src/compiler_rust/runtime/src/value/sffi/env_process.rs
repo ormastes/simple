@@ -3510,6 +3510,12 @@ pub extern "C" fn rt_process_pinned_executable_sha256_value(_handle: i64) -> Run
     RuntimeValue::NIL
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[no_mangle]
+pub extern "C" fn rt_process_pinned_executable_producer_sha256_value(_handle: i64) -> RuntimeValue {
+    RuntimeValue::NIL
+}
+
 /// The crate-exported owned pin must be the real C sealed-memfd owner on Linux
 /// (doc/08_tracking/bug/profile_hir_workers_linux_pin_rejects_dynamic_elf_2026-11-12.md):
 /// the Stage 2 compiler links this crate, never runtime_process.c, so a Rust
