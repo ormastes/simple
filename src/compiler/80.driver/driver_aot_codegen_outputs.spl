@@ -1,5 +1,7 @@
 # Driver AOT source and GPU text outputs.
 
+use compiler.backend.backend.backend_types.{BackendKind}
+use compiler.backend.backend.gpu_backend_metadata.{gpu_backend_plan_module_kernels}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use compiler.backend.backend_helpers.{compile_module_with_backend}
 use compiler.backend.backend_types.{CompiledModule}
@@ -68,6 +70,7 @@ impl CompilerDriver:
         val result = match backend:
             case "c": self.compile_c_with_provider_v1(output, provider)
             case "cuda": self.compile_to_cuda(output, provider)
+            case "hip": self.compile_hip_source_with_provider_v1(output, provider)
             case "opencl": self.compile_to_opencl(output, provider)
             case "vulkan": self.compile_to_vulkan(output, provider)
             case "wasm": self.compile_to_wasm(output, provider)
@@ -184,6 +187,25 @@ impl CompilerDriver:
         if not file_atomic_write(output, all_ptx):
             return CompileResult.CodegenError("Failed to write PTX to {output}")
         output_log_info(log, "PTX assembly written to {output}")
+        CompileResult.Success(output)
+
+    me compile_hip_source_with_provider_v1(output: text, provider: BackendSession?) -> CompileResult:
+        if output.ends_with(".hsaco"):
+            return CompileResult.CodegenError("the HIP source provider produces HIP C++; use a .hip output")
+        val ctx = self.ctx
+        val opt_level = output_mir_opt_level(ctx)
+        var fragments: [text] = []
+        for name in ctx.mir_modules.keys():
+            val module = ctx.mir_modules[name]
+            val plan = gpu_backend_plan_module_kernels(BackendKind.Hip, module)
+            if plan.accepted_kernel_count > 0:
+                match compile_portable_text_fragment_v1("hip", module, ctx.options.release, opt_level, provider):
+                    case Ok((source, _)): fragments.push(source)
+                    case Err(reason): return CompileResult.CodegenError("HIP emission failed in {name}: {reason}")
+        if fragments.len() == 0:
+            return CompileResult.CodegenError("HIP codegen requires a HIP kernel")
+        if not file_atomic_write(output, aot_join_text_fragments(fragments)):
+            return CompileResult.CodegenError("Failed to write HIP source to " + output)
         CompileResult.Success(output)
 
     me compile_to_opencl(output: text, provider: BackendSession? = None) -> CompileResult:
