@@ -20,6 +20,14 @@ import zipfile
 
 COMMAND_LOG_ROOT = None
 COMMAND_INDEX = 0
+V2_SOURCES = {
+    "product_ir_writer": "src/compiler/70.backend/backend/llvm_backend_tools.spl",
+    "product_tldr_planner": "src/compiler/80.driver/driver_unit_tldr_imports_v1.spl",
+    "product_tldr_sections": "src/compiler/80.driver/cache/module_tldr_sections_v1.spl",
+    "product_tldr_summary": "src/compiler/80.driver/cache/tldr_summary_v1.spl",
+    "regression_tldr_admission": "test/01_unit/compiler/driver/unit_tldr_metadata_admission_spec.spl",
+    "regression_tldr_lexical": "test/01_unit/compiler/driver/module_tldr_lexical_sections_spec.spl",
+}
 
 
 def require(condition, message):
@@ -73,8 +81,15 @@ def read_plan(path):
                 "changed_source_path", "cache_scope", "object_count"}
     if result.get("platform") == "windows-x86_64":
         expected |= {"runtime_archive_sha256", "runtime_retention_sha256", "runtime_toolchain_sha256"}
+    v2 = result.get("schema") == "ladder-diagnostic-seed-continuation-v2"
+    if v2:
+        expected.remove("changed_source_path")
+        expected.add("expected_rust_tree")
+        expected |= {category + suffix for category in V2_SOURCES for suffix in ("_path", "_blob")}
+        if result.get("platform") == "windows-x86_64":
+            expected |= {"sdk_package_sha256", "sdk_libunwind_sha256"}
     require(set(result) == expected, "missing or unknown plan fields")
-    require(result["schema"] == "ladder-diagnostic-seed-continuation-v1", "unsupported plan schema")
+    require(v2 or result["schema"] == "ladder-diagnostic-seed-continuation-v1", "unsupported plan schema")
     require(result["platform"] in ("linux-x86_64", "windows-x86_64"), "diagnostic route supports Linux or Windows GNU x86-64 only")
     for key in ("origin_run", "origin_job", "origin_workflow", "origin_artifact", "threads", "object_count"):
         require(type(result[key]) is int and result[key] > 0, "invalid numeric plan identity")
@@ -86,8 +101,17 @@ def read_plan(path):
             require(re.fullmatch("[0-9a-f]{64}", result[key]) is not None, "invalid retained runtime hash")
     require(re.fullmatch("sha256:[0-9a-f]{64}", result["origin_artifact_digest"]) is not None, "missing artifact digest")
     require(re.fullmatch("scope-[0-9a-f]{16}", result["cache_scope"]) is not None, "invalid cache scope")
-    require(result["changed_source_path"] == "src/compiler/70.backend/backend/llvm_backend_tools.spl",
-            "plan must pin the reviewed IR-writer source repair")
+    if v2:
+        if result["platform"] == "windows-x86_64":
+            require(result["sdk_package_sha256"] == "e3ad77d117a4bea19a7a3b333341824d79a5a371004a10e25b8504e7b3047666", "unreviewed SDK package pin")
+            require(result["sdk_libunwind_sha256"] == "5de310284e361c8d10a92e0a18f8b17d2d5a0de1d091d9e3c0b92d86f9f6c7c2", "unreviewed SDK DLL pin")
+        for category, source in V2_SOURCES.items():
+            require(result[category + "_path"] == source, "incorrect reviewed source category/path")
+            require(re.fullmatch("[0-9a-f]{40}", result[category + "_blob"]) is not None, "invalid reviewed source blob")
+        require(re.fullmatch("[0-9a-f]{40}", result["expected_rust_tree"]) is not None, "invalid reviewed Rust tree")
+    else:
+        require(result["changed_source_path"] == "src/compiler/70.backend/backend/llvm_backend_tools.spl",
+                "plan must pin the reviewed IR-writer source repair")
     return result
 
 
@@ -183,6 +207,18 @@ def check_ambient_runtime():
 def check_source_delta(git_read, old, expected):
     changed = git_read("diff", "--name-only", old, "HEAD", "--", "src", "config/bootstrap.sdn", ":(glob)**/*.spl").splitlines()
     require(changed == [expected], "unreviewed source/config or outside-source SPL delta")
+
+
+def check_v2_source_delta(git_read, plan):
+    require(git_read("rev-parse", "HEAD:src") == plan["expected_new_src_tree"], "reviewed source subtree mismatch")
+    require(git_read("rev-parse", "HEAD:config/bootstrap.sdn") == plan["expected_config_blob"], "config mismatch")
+    changed = git_read("diff", "--name-only", plan["origin_source"], "HEAD", "--", "src", "config", ":(glob)**/*.spl").splitlines()
+    require(sorted(changed) == sorted(V2_SOURCES.values()), "V2 requires exactly the reviewed product and regression delta")
+    for category, source in V2_SOURCES.items():
+        require(git_read("cat-file", "-t", "HEAD:" + source) == "blob", "reviewed source must be a file blob")
+        require(git_read("rev-parse", "HEAD:" + source) == plan[category + "_blob"], "reviewed source blob mismatch")
+    require(git_read("cat-file", "-t", "HEAD:config/bootstrap.sdn") == "blob", "config must be a file blob")
+    require(git_read("rev-parse", "HEAD:src/compiler_rust") == plan["expected_rust_tree"], "reviewed Rust tree mismatch")
 
 
 def check_linux_sources(status, ignored):
@@ -322,6 +358,42 @@ def verify_windows_objects(directory, unsupported=()):
          directory.as_posix(), *unsupported], library)
 
 
+def inspect_windows_sdk(plan, git_read, root_text):
+    # Git Bash converts argv paths, but does not convert environment values.
+    match = re.match(r"^/([A-Za-z])/(.*)$", root_text)
+    if match:
+        root_text = match[1] + ":/" + match[2]
+    root = Path(root_text)
+    require(root_text and root.is_absolute(), "canonical SDK root must be absolute")
+    root = root.resolve(strict=True)
+    name = "llvm-mingw-20260922-ucrt-x86_64"
+    require(root.name == name, "unexpected canonical SDK root")
+    source = git_read("show", "HEAD:scripts/setup/bootstrap-prereqs.shs")
+    require(re.findall(r'^LLVM_MINGW_PIN_VERSION="([^"]+)"$', source, re.M) == ["20260922"], "SDK version source pin mismatch")
+    require(re.findall(r'^LLVM_MINGW_PIN_SHA256="([^"]+)"$', source, re.M) == [plan["sdk_package_sha256"]], "SDK package source pin mismatch")
+    archive = root.parent / "downloads" / (name + ".zip")
+    dll = root / "bin/libunwind.dll"
+    require(archive.is_file() and not archive.is_symlink() and dll.is_file() and not dll.is_symlink(), "canonical SDK ZIP or DLL missing")
+    require(digest(archive) == plan["sdk_package_sha256"], "actual SDK ZIP hash mismatch")
+    member = name + "/bin/libunwind.dll"
+    with zipfile.ZipFile(archive) as package:
+        entries = [entry for entry in package.infolist() if entry.filename == member]
+        require(len(entries) == 1 and 64 <= entries[0].file_size <= 1048576, "SDK x64 DLL entry missing, duplicated or oversized")
+        with package.open(entries[0]) as stream:
+            body = stream.read(1048577)
+    require(len(body) == entries[0].file_size and len(body) == dll.stat().st_size, "SDK DLL extent mismatch")
+    require(hashlib.sha256(body).hexdigest() == plan["sdk_libunwind_sha256"] and dll.read_bytes() == body, "SDK DLL package bytes mismatch")
+    require(body[:2] == b"MZ", "SDK DLL is not PE")
+    pe = struct.unpack_from("<I", body, 0x3c)[0]
+    require(pe <= len(body) - 26 and body[pe:pe + 4] == b"PE\0\0", "invalid SDK PE header")
+    machine, = struct.unpack_from("<H", body, pe + 4)
+    flags, magic = struct.unpack_from("<HH", body, pe + 22)
+    require(machine == 0x8664 and magic == 0x20b and flags & 0x2000, "SDK DLL must be PE32+ AMD64 DLL")
+    return {"sdk_root": str(root), "sdk_zip": str(archive), "sdk_zip_sha256": digest(archive),
+            "dll_path": str(dll), "dll_zip_entry": member, "dll_sha256": hashlib.sha256(body).hexdigest(),
+            "dll_bytes": len(body), "machine": "AMD64", "loaded_module_identity": "NOT_OBSERVED"}
+
+
 def inspect_windows_runtime(root, plan, workspace):
     runtime = root / "producer/runtime"
     require(digest(runtime / "retention.sdn") == plan["runtime_retention_sha256"], "runtime retention record mismatch")
@@ -417,7 +489,10 @@ def admit(args):
     git_read("merge-base", "--is-ancestor", old, "HEAD")
     require(git_read("rev-parse", old + ":src/compiler_rust") == git_read("rev-parse", "HEAD:src/compiler_rust"),
             "retained seed source changed")
-    check_source_delta(git_read, old, plan["changed_source_path"])
+    if plan["schema"] == "ladder-diagnostic-seed-continuation-v2":
+        check_v2_source_delta(git_read, plan)
+    else:
+        check_source_delta(git_read, old, plan["changed_source_path"])
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) is not None, "repository identity missing")
     def api(endpoint):
@@ -439,6 +514,8 @@ def admit(args):
     extract_verified_zip(archive, downloaded, plan["origin_artifact_digest"])
     seed, cache, rows = inspect_artifact(downloaded, plan)
     retained_runtime = inspect_windows_runtime(downloaded, plan, workspace) if args.platform == "windows-x86_64" else None
+    if args.platform == "windows-x86_64" and plan["schema"] == "ladder-diagnostic-seed-continuation-v2":
+        record(args.evidence / "sdk-dependency.sdn", inspect_windows_sdk(plan, git_read, os.environ.get("SIMPLE_MINGW_ROOT", "")))
     args.producer_destination.parent.mkdir(parents=True, exist_ok=True)
     args.cache_destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(seed, args.producer_destination)

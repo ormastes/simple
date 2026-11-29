@@ -80,9 +80,14 @@ class ContinuationInputs(unittest.TestCase):
         config_tree = git_bytes("rev-parse", "HEAD:config").decode().strip()
         self.assertEqual(git_bytes("cat-file", "-t", config_tree).strip(), b"tree")
         self.assertNotEqual(config_blob, config_tree)
-        source_tree = git_bytes("rev-parse", "HEAD:src").decode().strip()
+        # Historical V1 plans describe their immutable recipe, not later
+        # compiler repairs on whichever branch executes this checker.
+        frozen = "e51101709aa35c581717f81f271b915494f99c78"
+        source_tree = git_bytes("rev-parse", frozen + ":src").decode().strip()
         for filename in ("linux-seed-run46295275627.sdn", "windows-gnu-seed-run46295275627.sdn"):
-            plan = owner.read_plan(repository / "scripts/bootstrap/diagnostic-continuation" / filename)
+            local_plan = self.root / filename
+            local_plan.write_bytes(git_bytes("show", frozen + ":scripts/bootstrap/diagnostic-continuation/" + filename))
+            plan = owner.read_plan(local_plan)
             self.assertEqual(plan["expected_config_blob"], config_blob, filename)
             self.assertEqual(plan["expected_new_src_tree"], source_tree, filename)
             self.assertEqual(git_bytes("rev-parse", plan["origin_source"] + ":config/bootstrap.sdn").decode().strip(), config_blob)
@@ -458,6 +463,176 @@ class ContinuationInputs(unittest.TestCase):
         artifact["digest"] = "sha256:" + "0" * 64
         with self.assertRaisesRegex(RuntimeError, "artifact mismatch"):
             owner.verify_origin(self.plan, origin, job, artifact)
+
+
+class ContinuationV2(unittest.TestCase):
+    """New V2 boundaries only; no native producer is executed."""
+    def setUp(self):
+        self.repository = OWNER.parents[3]
+        self.plan_path = self.repository / "scripts/bootstrap/diagnostic-continuation/linux-tldr-seed-run46295275627-v2.sdn"
+        self.plan = owner.read_plan(self.plan_path)
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+
+    def parse(self, plan):
+        path = Path(self.temp.name) / "plan.sdn"
+        owner.record(path, plan)
+        return owner.read_plan(path)
+
+    def git(self, *args):
+        result = subprocess.run(["git", *args], cwd=self.repository, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.decode().strip()
+
+    def synthetic_git(self, *args):
+        if args[0] == "diff":
+            return "\n".join(sorted(owner.V2_SOURCES.values()))
+        if args[0] == "cat-file":
+            return "blob"
+        path = args[-1].removeprefix("HEAD:")
+        if path == "src":
+            return self.plan["expected_new_src_tree"]
+        if path == "config/bootstrap.sdn":
+            return self.plan["expected_config_blob"]
+        if path == "src/compiler_rust":
+            return self.plan["expected_rust_tree"]
+        return next(self.plan[k + "_blob"] for k, v in owner.V2_SOURCES.items() if v == path)
+
+    def test_v2_actual_plan_matches_git_paths_blobs_and_config_file(self):
+        self.assertEqual(self.git("cat-file", "-t", "HEAD:config/bootstrap.sdn"), "blob")
+        self.assertNotEqual(self.git("rev-parse", "HEAD:config"), self.plan["expected_config_blob"])
+        owner.check_v2_source_delta(self.git, self.plan)
+        self.assertEqual(self.git("rev-parse", self.plan["origin_source"] + ":src/compiler_rust"), self.plan["expected_rust_tree"])
+        windows = owner.read_plan(self.plan_path.with_name("windows-gnu-tldr-seed-run46295275627-v2.sdn"))
+        owner.check_v2_source_delta(self.git, windows)
+
+    def test_v2_missing_or_extra_field_rejected(self):
+        for mutation in ("missing", "extra"):
+            with self.subTest(mutation=mutation):
+                plan = dict(self.plan)
+                if mutation == "missing":
+                    del plan["product_tldr_planner_blob"]
+                else:
+                    plan["changed_source_path"] = "extra.spl"
+                with self.assertRaisesRegex(RuntimeError, "missing or unknown"):
+                    self.parse(plan)
+
+    def test_v2_category_swap_and_wrong_platform_rejected(self):
+        plan = dict(self.plan)
+        plan["product_ir_writer_path"], plan["regression_tldr_admission_path"] = plan["regression_tldr_admission_path"], plan["product_ir_writer_path"]
+        with self.assertRaisesRegex(RuntimeError, "category/path"):
+            self.parse(plan)
+        plan = dict(self.plan, platform="windows-x86_64")
+        plan.update({k: "a" * 64 for k in ("runtime_archive_sha256", "runtime_retention_sha256", "runtime_toolchain_sha256")})
+        with self.assertRaisesRegex(RuntimeError, "missing or unknown"):
+            self.parse(plan)
+
+    def sdk_fixture(self):
+        root = Path(self.temp.name) / "llvm-mingw-20260922-ucrt-x86_64"
+        (root / "bin").mkdir(parents=True)
+        (root.parent / "downloads").mkdir()
+        body = bytearray(512)
+        body[:2] = b"MZ"
+        struct.pack_into("<I", body, 0x3c, 128)
+        body[128:132] = b"PE\0\0"
+        struct.pack_into("<H", body, 132, 0x8664)
+        struct.pack_into("<HH", body, 150, 0x2000, 0x20b)
+        dll = root / "bin/libunwind.dll"
+        dll.write_bytes(body)
+        archive = root.parent / "downloads" / (root.name + ".zip")
+        with zipfile.ZipFile(archive, "w") as package:
+            package.writestr(root.name + "/bin/libunwind.dll", body)
+        plan = {"sdk_package_sha256": owner.digest(archive), "sdk_libunwind_sha256": owner.digest(dll)}
+        source = lambda *args: 'LLVM_MINGW_PIN_VERSION="20260922"\nLLVM_MINGW_PIN_SHA256="' + plan["sdk_package_sha256"] + '"'
+        return root, archive, dll, plan, source
+
+    def test_v2_sdk_package_entry_and_installed_bytes_bound(self):
+        root, archive, dll, plan, source = self.sdk_fixture()
+        result = owner.inspect_windows_sdk(plan, source, str(root))
+        self.assertEqual(result["dll_sha256"], owner.digest(dll))
+        self.assertEqual(result["sdk_zip"], str(archive))
+        self.assertEqual(result["loaded_module_identity"], "NOT_OBSERVED")
+
+    def test_v2_sdk_missing_canonical_zip_no_alternate_search(self):
+        root, archive, dll, plan, source = self.sdk_fixture()
+        archive.rename(root.parent / "alternate.zip")
+        with self.assertRaisesRegex(RuntimeError, "ZIP or DLL missing"):
+            owner.inspect_windows_sdk(plan, source, str(root))
+
+    def test_v2_sdk_zip_hash_and_source_pin_rejected(self):
+        root, archive, dll, plan, source = self.sdk_fixture()
+        with self.assertRaisesRegex(RuntimeError, "source pin"):
+            owner.inspect_windows_sdk(plan, lambda *args: '', str(root))
+        archive.write_bytes(archive.read_bytes() + b"tamper")
+        with self.assertRaisesRegex(RuntimeError, "ZIP hash"):
+            owner.inspect_windows_sdk(plan, source, str(root))
+
+    def test_v2_sdk_installed_dll_mismatch_rejected(self):
+        root, archive, dll, plan, source = self.sdk_fixture()
+        body = bytearray(dll.read_bytes())
+        body[-1] = 1
+        dll.write_bytes(body)
+        with self.assertRaisesRegex(RuntimeError, "package bytes"):
+            owner.inspect_windows_sdk(plan, source, str(root))
+
+    def test_v2_sdk_wrong_machine_rejected_even_with_matching_bytes(self):
+        root, archive, dll, plan, source = self.sdk_fixture()
+        body = bytearray(dll.read_bytes())
+        struct.pack_into("<H", body, 132, 0x14c)
+        dll.write_bytes(body)
+        with zipfile.ZipFile(archive, "w") as package:
+            package.writestr(root.name + "/bin/libunwind.dll", body)
+        plan.update(sdk_package_sha256=owner.digest(archive), sdk_libunwind_sha256=owner.digest(dll))
+        with self.assertRaisesRegex(RuntimeError, "AMD64"):
+            owner.inspect_windows_sdk(plan, source, str(root))
+
+    def test_v2_sdk_plan_pins_not_arbitrary(self):
+        windows = owner.read_plan(self.plan_path.with_name("windows-gnu-tldr-seed-run46295275627-v2.sdn"))
+        for field in ("sdk_package_sha256", "sdk_libunwind_sha256"):
+            plan = dict(windows)
+            plan[field] = "0" * 64
+            with self.subTest(field=field), self.assertRaisesRegex(RuntimeError, "unreviewed SDK"):
+                self.parse(plan)
+
+    def test_v2_extra_or_missing_actual_delta_rejected(self):
+        for extra in (True, False):
+            def altered(*args):
+                if args[0] == "diff":
+                    paths = list(owner.V2_SOURCES.values())
+                    paths.append("test/unreviewed.spl") if extra else paths.pop()
+                    return "\n".join(paths)
+                return self.synthetic_git(*args)
+            with self.subTest(extra=extra), self.assertRaisesRegex(RuntimeError, "exactly"):
+                owner.check_v2_source_delta(altered, self.plan)
+
+    def test_v2_extra_config_file_rejected(self):
+        def extra_config(*args):
+            if args[0] == "diff":
+                self.assertIn("config", args)
+                return "\n".join(list(owner.V2_SOURCES.values()) + ["config/extra.sdn"])
+            return self.synthetic_git(*args)
+        with self.assertRaisesRegex(RuntimeError, "exactly"):
+            owner.check_v2_source_delta(extra_config, self.plan)
+
+    def test_v2_each_reviewed_blob_mismatch_rejected(self):
+        for category in owner.V2_SOURCES:
+            with self.subTest(category=category):
+                plan = dict(self.plan)
+                plan[category + "_blob"] = "0" * 40
+                with self.assertRaisesRegex(RuntimeError, "source blob mismatch"):
+                    owner.check_v2_source_delta(self.synthetic_git, plan)
+
+    def test_v2_config_source_rust_and_nonblob_rejected(self):
+        for key, message in (("expected_config_blob", "config mismatch"), ("expected_new_src_tree", "subtree mismatch"), ("expected_rust_tree", "Rust tree mismatch")):
+            with self.subTest(key=key):
+                plan = dict(self.plan)
+                plan[key] = "0" * 40
+                with self.assertRaisesRegex(RuntimeError, message):
+                    owner.check_v2_source_delta(self.synthetic_git, plan)
+        def nonblob(*args):
+            return "tree" if args[0] == "cat-file" else self.synthetic_git(*args)
+        with self.assertRaisesRegex(RuntimeError, "file blob"):
+            owner.check_v2_source_delta(nonblob, self.plan)
 
 
 if __name__ == "__main__":
