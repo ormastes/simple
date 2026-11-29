@@ -9,7 +9,9 @@ import math
 import os
 from pathlib import Path
 import queue
+import re
 import secrets
+import sys
 import signal
 import subprocess
 import threading
@@ -24,6 +26,237 @@ SPEC = importlib.util.spec_from_file_location("phase4_framing", Path(__file__).w
 wire = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(wire)
 require = wire.require
+
+CURRENT_SOURCE_PATHS = (
+    "examples/10_tooling/trace32_tools/cmm_lsp/lsp_handlers.spl",
+    "examples/10_tooling/trace32_tools/cmm_lsp/lsp_json.spl",
+    "examples/10_tooling/trace32_tools/cmm_lsp/lsp_document.spl",
+    "examples/10_tooling/trace32_tools/cmm_lsp/cmm_lexer.spl",
+    "examples/10_tooling/trace32_tools/cmm_lsp/cmm_parser_core.spl",
+    "examples/10_tooling/trace32_tools/cmm_lsp/cmm_parser_stmts.spl",
+    "examples/10_tooling/trace32_tools/t32_lsp_mcp/tools.spl",
+    "scripts/check/phase4-cmm-offline-binary-acceptance.py",
+    "scripts/check/phase4-tool-binary-acceptance.py",
+    "scripts/bootstrap/collect-windows-phase2-objects.py",
+    "scripts/bootstrap/product-overlay.pl",
+    "scripts/bootstrap/lib/BootstrapProductOverlay.pm",
+    "scripts/bootstrap/run-process-group-bounded-log-windows.py",
+)
+CURRENT_SOURCE_ROOTS = ("src/compositions/kernel_llvm_cranelift", "src/compiler", "src/app", "src/lib",
+    "examples/10_tooling/trace32_tools")
+PROFILE_ENTRIES = {"cmm_lsp": "examples/10_tooling/trace32_tools/cmm_lsp/mod.spl",
+    "t32_lsp_mcp": "examples/10_tooling/trace32_tools/t32_lsp_mcp/main.spl"}
+WINDOWS_TARGETS = ("x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc")
+JOB_HELPER = "scripts/bootstrap/run-process-group-bounded-log-windows.py"
+
+
+def trusted_receipt_reader():
+    spec = importlib.util.spec_from_file_location("phase4_sdn_reader",
+        ROOT / "scripts/bootstrap/collect-windows-phase2-objects.py")
+    reader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(reader)
+    return reader
+
+
+def git_output(arguments):
+    return subprocess.run(["git", *arguments], cwd=ROOT, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, timeout=30, check=True, text=True).stdout.strip()
+
+
+def windows_native_header(path):
+    with path.open("rb") as stream:
+        return stream.read(2) == b"MZ"
+
+
+def require_current_build_cwd():
+    require(Path.cwd().resolve() == ROOT.resolve(), "current build CWD differs from repository ROOT")
+
+
+def current_source_binding(source_revision, materialization_receipt):
+    require_current_build_cwd()
+    require(re.fullmatch(r"[0-9a-f]{40}", source_revision or "") is not None, "current source requires a full commit SHA")
+    require(git_output(["rev-parse", "HEAD"]) == source_revision, "current source differs from HEAD")
+    materialization_receipt = materialization_receipt.resolve(strict=True)
+    require(materialization_receipt.stat().st_size <= 1024 * 1024, "materialization receipt exceeds bound")
+    materialization_sha, _ = trusted_receipt_reader().parse_materialization(materialization_receipt, ROOT, source_revision)
+    # Reuse the exact declared-alias classifier. It rejects changed target
+    # bytes, undeclared descendants, and staged alias-mode changes.
+    subprocess.run(["perl", str(ROOT / "scripts/bootstrap/product-overlay.pl"), "source-check", str(ROOT)],
+        cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        timeout=30, check=True)
+    revisions = git_output(["rev-parse", source_revision + "^{tree}",
+        *[source_revision + ":" + path for path in CURRENT_SOURCE_PATHS]]).splitlines()
+    require(len(revisions) == len(CURRENT_SOURCE_PATHS) + 1, "current source blob binding failed")
+    observed_blobs = git_output(["hash-object", "--", *CURRENT_SOURCE_PATHS]).splitlines()
+    require(observed_blobs == revisions[1:], "current selected source/checker bytes differ from HEAD")
+    require(digest(materialization_receipt) == materialization_sha, "materialization receipt changed while binding")
+    return {"source_revision": source_revision, "source_tree": revisions[0],
+        "source_blob_ids": dict(zip(CURRENT_SOURCE_PATHS, revisions[1:])),
+        "materialization_receipt": str(materialization_receipt), "materialization_sha256": materialization_sha}
+
+
+def load_current_build_receipt(path):
+    # Reuse the bounded structured reader used by the Windows object collector.
+    require(path.stat().st_size <= 64 * 1024, "current build receipt exceeds bound")
+    reader = trusted_receipt_reader()
+    header, collections = reader.parse_sdn(path)
+    require(not collections, "current build receipt must contain scalar fields")
+    return {key: reader.unq(value) for key, value in header.items()}
+
+
+def validate_build_command(command, producer, profile, target, output):
+    require(target in WINDOWS_TARGETS, "unsupported current Windows target")
+    require(isinstance(command, list) and all(isinstance(arg, str) for arg in command)
+        and len(command) > 2 and Path(command[0]).resolve(strict=True) == producer
+        and command[1] == "native-build", "current build command does not bind producer")
+    values = {}
+    i = 2
+    while i < len(command):
+        option = command[i]
+        if option == "--entry-closure":
+            require(option not in values, "duplicate entry closure flag")
+            values[option] = True
+            i += 1
+        else:
+            require(option in ("--source", "--entry", "--target", "--mode", "--runtime-bundle", "--threads", "--cache-dir", "--output")
+                and i + 1 < len(command), "unsupported current build option")
+            if option == "--source":
+                values.setdefault(option, []).append(command[i + 1])
+            else:
+                require(option not in values, "duplicate current build option: " + option)
+                values[option] = command[i + 1]
+            i += 2
+    expected_entry = ROOT / PROFILE_ENTRIES[profile]
+    require(Path(values.get("--entry", "")).resolve() == expected_entry.resolve(), "profile entry mismatch")
+    require(values.get("--target") == target, "profile target mismatch")
+    expected_sources = [ROOT / path for path in CURRENT_SOURCE_ROOTS] + [expected_entry.parent]
+    actual_sources = values.get("--source", [])
+    require([Path(path).resolve() for path in actual_sources] == [path.resolve() for path in expected_sources],
+        "profile source roots mismatch")
+    require(values.get("--entry-closure") is True and values.get("--mode") == "one-binary"
+        and values.get("--runtime-bundle") == "core-c-bootstrap" and values.get("--threads") == "2",
+        "current build mode/resource arguments mismatch")
+    require(Path(values.get("--cache-dir", "")).resolve() == (ROOT / "build/phase4-tools/cache" / profile).resolve(),
+        "profile cache root mismatch")
+    require(Path(values.get("--output", "")).resolve() == output, "current build command output mismatch")
+
+
+def observed_runner_receipt(path, helper_sha, log):
+    require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 64 * 1024, "observed runner receipt missing or invalid")
+    row = trusted_receipt_reader().read_scalar_file(path)
+    require(row.get("schema") == "simple-bounded-process-log-v1" and row.get("status") == "complete"
+        and row.get("reason") == "child-exit" and row.get("raw_status") == "0" and row.get("native_exit_status") == "0",
+        "runner did not observe successful native build")
+    require(row.get("helper_sha256") == helper_sha and row.get("process_group") == "windows-job"
+        and row.get("timeout_seconds") == "2700" and row.get("root_exit_policy") == "wait-job"
+        and row.get("cleanup_status") == "not-needed" and row.get("max_bytes") == str(64 * 1024 * 1024)
+        and row.get("term_grace_seconds") == "1" and row.get("combined_stream") == "stdout-stderr"
+        and row.get("termination") == "job-terminate" and row.get("artifact_limit") == "none"
+        and row.get("command_environment") == "inherited", "observed runner policy mismatch")
+    require(row.get("log_leaf") == log.name and row.get("log_sha256") == digest(log), "observed build log identity mismatch")
+    require(row.get("bytes_captured") == str(log.stat().st_size), "observed build log extent mismatch")
+    return row
+
+
+def validate_current_build(binary, profile, source_revision, expected_sha, receipt_path, materialization_receipt, target):
+    require_current_build_cwd()
+    require(os.name == "nt", "current-build acceptance requires native Windows")
+    require(re.fullmatch(r"[0-9a-f]{64}", expected_sha or "") is not None, "current build requires binary SHA256")
+    binding = current_source_binding(source_revision, materialization_receipt)
+    receipt_path = receipt_path.resolve(strict=True)
+    receipt_hash = digest(receipt_path)
+    row = load_current_build_receipt(receipt_path)
+    require(row.get("schema") == "phase4-current-cmm-build-v2" and row.get("status") == "PASS"
+        and type(row.get("runner_exit_status")) is int and row.get("runner_exit_status") == 0,
+        "current build receipt is not an observed successful build")
+    require(row.get("profile") == profile and row.get("target") == target and row.get("source_revision") == source_revision
+        and row.get("source_tree") == binding["source_tree"], "current build source/profile/target mismatch")
+    fingerprint = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+    require(row.get("source_binding_before") == fingerprint and row.get("source_binding_after") == fingerprint,
+        "current build source binding mismatch")
+    require(Path(row.get("output", "")).resolve(strict=True) == binary and row.get("output_sha256") == expected_sha
+        and digest(binary) == expected_sha, "current build output identity mismatch")
+    producer = Path(row.get("producer", "")).resolve(strict=True)
+    require(windows_native_header(producer) and digest(producer) == row.get("producer_sha256"), "current build producer identity mismatch")
+    validate_build_command(row.get("build_argv"), producer, profile, target, binary)
+    helper = ROOT / JOB_HELPER
+    require(digest(helper) == row.get("runner_helper_sha256"), "observed runner helper identity mismatch")
+    observed = Path(row.get("runner_receipt", "")).resolve(strict=True)
+    log = Path(row.get("build_log", "")).resolve(strict=True)
+    observed_runner_receipt(observed, digest(helper), log)
+    identities = {"build_receipt": (receipt_path, receipt_hash), "producer": (producer, row["producer_sha256"]),
+        "runner_receipt": (observed, row.get("runner_receipt_sha256")), "build_log": (log, row.get("build_log_sha256")),
+        "materialization_receipt": (materialization_receipt.resolve(strict=True), binding["materialization_sha256"])}
+    for name, relative in (("runner_helper", JOB_HELPER), ("alias_classifier", "scripts/bootstrap/product-overlay.pl"),
+        ("alias_policy", "scripts/bootstrap/lib/BootstrapProductOverlay.pm"),
+        ("framing_checker", "scripts/check/phase4-tool-binary-acceptance.py"),
+        ("sdn_reader", "scripts/bootstrap/collect-windows-phase2-objects.py")):
+        helper_path = ROOT / relative
+        identities[name] = (helper_path, digest(helper_path))
+    for name, (path, expected) in identities.items():
+        require(digest(path) == expected, name + " identity mismatch")
+    require(isinstance(row.get("origin_run"), str) and re.fullmatch(
+        r"https://github\.com/ormastes/simple/actions/runs/[1-9][0-9]*", row["origin_run"]) is not None, "current build origin run missing")
+    return binding, identities, row["origin_run"]
+
+
+def write_binding_receipt(path, row):
+    require(not path.exists(), "preserve existing build binding receipt")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(key + ": " + json.dumps(value) for key, value in row.items()) + "\n", encoding="utf-8")
+
+
+def run_current_build(args):
+    require_current_build_cwd()
+    require(os.name == "nt", "current build runner requires native Windows")
+    require(not args.evidence.exists() and not args.binary.exists(), "current build requires fresh receipt and output")
+    binding = current_source_binding(args.source_revision, args.materialization_receipt)
+    producer = args.producer.resolve(strict=True)
+    output = args.binary.resolve()
+    validate_build_command(args.build_argv, producer, args.profile, args.target, output)
+    require(windows_native_header(producer), "current producer is not a Windows native artifact")
+    helper = ROOT / JOB_HELPER
+    helper_sha = digest(helper)
+    producer_sha = digest(producer)
+    directory = args.evidence.with_suffix(".build.artifacts").resolve()
+    directory.mkdir(parents=True, exist_ok=False)
+    log, observed = directory / "build.log", directory / "runner.env"
+    runner_command = [sys.executable, str(helper), "--output-parent", str(directory), "--log-leaf", log.name,
+        "--receipt-leaf", observed.name, "--helper-sha256", helper_sha, "--max-bytes", str(64 * 1024 * 1024),
+        "--timeout-seconds", "2700", "--term-grace-seconds", "1", "--root-exit-policy", "wait-job", "--", *args.build_argv]
+    failures = []
+    observed_code = None
+    fingerprint = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+    row = {"schema": "phase4-current-cmm-build-v2", "profile": args.profile, "target": args.target,
+        "source_revision": args.source_revision, "source_tree": binding["source_tree"],
+        "source_binding_kind": "observed Git HEAD, exact declared alias equivalence and receipt; not native SCV admission",
+        "source_binding_before": fingerprint, "producer": str(producer), "producer_sha256": producer_sha,
+        "build_argv": args.build_argv, "runner_argv": runner_command, "runner_helper_sha256": helper_sha,
+        "output": str(output), "build_log": str(log), "runner_receipt": str(observed), "origin_run": args.origin_run}
+    try:
+        with (directory / "supervisor.stdout").open("xb") as stdout, (directory / "supervisor.stderr").open("xb") as stderr:
+            # subprocess.run kills/waits the helper on outer timeout. Closing
+            # its last non-inherited Job handle kills its compiler descendants.
+            result = subprocess.run(runner_command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                timeout=2720, check=False)
+        observed_code = result.returncode
+        require(type(observed_code) is int and observed_code == 0, "bounded runner failed: " + str(observed_code))
+        observed_runner_receipt(observed, helper_sha, log)
+        require(output.is_file() and windows_native_header(output), "observed build output missing or invalid")
+    except Exception as failure:
+        failures.append(type(failure).__name__ + ": " + str(failure))
+    try:
+        after = current_source_binding(args.source_revision, args.materialization_receipt)
+        row["source_binding_after"] = hashlib.sha256(json.dumps(after, sort_keys=True).encode()).hexdigest()
+        require(after == binding, "source/materialization binding changed during observed build")
+        require(digest(producer) == producer_sha and digest(helper) == helper_sha, "producer or runner helper changed during build")
+    except Exception as failure:
+        failures.append(type(failure).__name__ + ": " + str(failure))
+    for key, path in (("output_sha256", output), ("build_log_sha256", log), ("runner_receipt_sha256", observed)):
+        row[key] = digest(path) if path.is_file() else None
+    row.update({"runner_exit_status": observed_code, "status": "FAIL" if failures else "PASS", "failures": failures})
+    write_binding_receipt(args.evidence, row)
+    return (observed_code if type(observed_code) is int and 0 < observed_code < 256 else 1) if failures else 0
 
 
 def digest(path):
@@ -370,7 +603,7 @@ def exercise_mcp(session, directory, nonce, checks):
     check(checks, "mcp_cmm_validate_cli_negative", lambda: validate_cli(session.tool("cmm_validate_cli", {"source": good.replace("SCREEN.OFF\n", "")}), False))
 
 
-def exercise_numeric_control(session, directory, nonce, checks):
+def exercise_numeric_control(session, directory, nonce, checks, current_build=False):
     observations = {}
     def open_doc(name, version, text):
         path = directory / name
@@ -394,7 +627,9 @@ def exercise_numeric_control(session, directory, nonce, checks):
             value = result.get("contents", {}).get("value", "") if isinstance(result, dict) else ""
             require("**" + expected + "**" in value.upper(), name + " expected " + expected + "; actual=" + str(result))
         check(checks, "numeric_hover_" + name, action)
-    body = "LOCAL &numeric_" + nonce + "\nPRINT &numeric_" + nonce + "\nENDDO\n"
+    # parse_local requires a macro; cmm_parser_core binds that diagnostic to
+    # CMM1004. Current mode uses this independent error, never the fixed lexer bug.
+    body = "LOCAL\n" if current_build else "LOCAL &numeric_" + nonce + "\nPRINT &numeric_" + nonce + "\nENDDO\n"
     (directory / "version4-macro-error.cmm").write_text(body)
     session.send("textDocument/didChange", {"textDocument": {"uri": uri, "version": 4}, "contentChanges": [{"text": body}]})
     version4 = session.receive(lambda value: value.get("method") == "textDocument/publishDiagnostics"
@@ -413,7 +648,31 @@ def main(argv=None):
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--timeout", type=float, default=10)
     parser.add_argument("--numeric-control", action="store_true", help="Distinct numeric-parameter diagnostic, not macro acceptance")
+    parser.add_argument("--current-build", action="store_true")
+    parser.add_argument("--source-revision")
+    parser.add_argument("--expected-binary-sha256")
+    parser.add_argument("--build-receipt", type=Path)
+    parser.add_argument("--run-current-build", action="store_true")
+    parser.add_argument("--materialization-receipt", type=Path)
+    parser.add_argument("--target", choices=WINDOWS_TARGETS)
+    parser.add_argument("--producer", type=Path)
+    parser.add_argument("--origin-run")
+    parser.add_argument("--build-argv", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
+    if args.current_build or args.run_current_build:
+        require_current_build_cwd()
+    if args.run_current_build:
+        require(not args.current_build and not args.numeric_control and args.producer is not None
+            and args.origin_run and args.source_revision and args.materialization_receipt and args.target and args.build_argv,
+            "observed build arguments missing or mixed with acceptance")
+        return run_current_build(args)
+    require(args.current_build or not any((args.source_revision, args.expected_binary_sha256, args.build_receipt,
+        args.producer, args.origin_run, args.build_argv, args.materialization_receipt, args.target)),
+        "current build inputs require explicit --current-build")
+    require(not args.current_build or (args.source_revision and args.expected_binary_sha256 and args.build_receipt
+        and args.materialization_receipt and args.target and not args.numeric_control
+        and not args.producer and not args.origin_run and not args.build_argv),
+        "current build requires source, output SHA, alias receipt, target and observed build receipt; operations run together")
     require(not args.evidence.exists(), "preserve existing acceptance evidence")
     args.evidence.parent.mkdir(parents=True, exist_ok=True)
     directory = args.evidence.with_suffix(".artifacts").resolve()
@@ -425,15 +684,23 @@ def main(argv=None):
         require(math.isfinite(args.timeout) and args.timeout > 0, "invalid timeout")
         require(not args.numeric_control or args.profile == "cmm_lsp", "numeric control requires the CMM LSP artifact")
         binary = args.binary.resolve(strict=True)
-        require(binary.read_bytes()[:2] == b"MZ", "expected an actual Windows native artifact")
-        require(digest(binary) == HASHES[args.profile], "artifact SHA differs from the exact retained acceptance input")
-        identities = {"binary": (binary, HASHES[args.profile]), "checker": (Path(__file__).resolve(), digest(Path(__file__).resolve()))}
-        paths = ["examples/10_tooling/trace32_tools/cmm_lsp/lsp_handlers.spl", "examples/10_tooling/trace32_tools/t32_lsp_mcp/tools.spl"]
-        result = subprocess.run(["git", "rev-parse", SOURCE + "^{commit}", *[SOURCE + ":" + path for path in paths]], cwd=ROOT,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, check=True, text=True)
-        revisions = result.stdout.splitlines()
-        require(revisions[0] == SOURCE and len(revisions) == len(paths) + 1, "source binding failed")
-        source_blobs = dict(zip(paths, revisions[1:]))
+        require(windows_native_header(binary), "expected an actual Windows native artifact")
+        if args.current_build:
+            binding, build_identities, build_origin = validate_current_build(binary, args.profile,
+                args.source_revision, args.expected_binary_sha256, args.build_receipt, args.materialization_receipt, args.target)
+            identities.update(build_identities)
+            source_blobs = binding["source_blob_ids"]
+            expected_binary_sha = args.expected_binary_sha256
+        else:
+            require(digest(binary) == HASHES[args.profile], "artifact SHA differs from the exact retained acceptance input")
+            paths = ["examples/10_tooling/trace32_tools/cmm_lsp/lsp_handlers.spl", "examples/10_tooling/trace32_tools/t32_lsp_mcp/tools.spl"]
+            result = subprocess.run(["git", "rev-parse", SOURCE + "^{commit}", *[SOURCE + ":" + path for path in paths]], cwd=ROOT,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, check=True, text=True)
+            revisions = result.stdout.splitlines()
+            require(revisions[0] == SOURCE and len(revisions) == len(paths) + 1, "source binding failed")
+            source_blobs = dict(zip(paths, revisions[1:]))
+            expected_binary_sha = HASHES[args.profile]
+        identities.update({"binary": (binary, expected_binary_sha), "checker": (Path(__file__).resolve(), digest(Path(__file__).resolve()))})
         session = Session(binary, args.profile, directory, args.timeout)
         handshake_started = time.monotonic()
         session.initialize(directory.as_uri())
@@ -442,6 +709,8 @@ def main(argv=None):
             numeric_observations = exercise_numeric_control(session, directory, secrets.token_hex(6), checks)
         else:
             (exercise_lsp if args.profile == "cmm_lsp" else exercise_mcp)(session, directory, secrets.token_hex(6), checks)
+            if args.current_build and args.profile == "cmm_lsp":
+                numeric_observations = exercise_numeric_control(session, directory, secrets.token_hex(6), checks, current_build=True)
     except Exception as failure:
         failures.append(type(failure).__name__ + ": " + str(failure))
     finally:
@@ -451,14 +720,27 @@ def main(argv=None):
             except Exception as failure:
                 failures.append(type(failure).__name__ + ": " + str(failure))
         for name, (path, expected) in identities.items():
-            if digest(path) != expected:
-                failures.append(name + " bytes changed during new operations")
+            try:
+                if digest(path) != expected:
+                    failures.append(name + " bytes changed during new operations")
+            except Exception as failure:
+                failures.append(name + " immutability check: " + str(failure))
+        if args.current_build and "binding" in locals():
+            try:
+                require(current_source_binding(args.source_revision, args.materialization_receipt) == binding, "current source changed during new operations")
+            except Exception as failure:
+                failures.append("current source immutability: " + str(failure))
     failures.extend(value["name"] + ": " + value["failure"] for value in checks if value["status"] == "FAIL")
     receipt = {"schema": "phase4-distinct-cmm-host-acceptance/1", "profile": args.profile, "status": "FAIL" if failures else "PASS",
-        "accepted_origin_run": ORIGIN, "accepted_build_source_revision": SOURCE, "source_blob_ids": locals().get("source_blobs", {}),
+        "accepted_origin_run": ORIGIN if not args.current_build else None,
+        "accepted_build_source_revision": SOURCE if not args.current_build else None,
+        "input_mode": "current_build" if args.current_build else "historical_pinned",
+        "build_origin_run": locals().get("build_origin"), "build_source_revision": args.source_revision if args.current_build else None,
+        "source_blob_ids": locals().get("source_blobs", {}),
         "scope": "new offline host operations only; required session initialization/cleanup are not baseline acceptance reruns",
         "hardware_operations_attempted": False, "baseline_suite_reexecuted": False,
-        "diagnostic_case": "numeric_parameter_control_not_macro_acceptance" if args.numeric_control else "expanded_offline_functions",
+        "diagnostic_case": "expanded_offline_functions_and_numeric_parameters" if args.current_build and args.profile == "cmm_lsp"
+            else "numeric_parameter_control_not_macro_acceptance" if args.numeric_control else "expanded_offline_functions",
         "numeric_observations": locals().get("numeric_observations", {}),
         "performance_observations": {"qualification": "raw observations only; no NFR target or performance PASS",
             "spawn_ms": session.spawn_ms if session else None, "handshake_ms": locals().get("handshake_ms"),
