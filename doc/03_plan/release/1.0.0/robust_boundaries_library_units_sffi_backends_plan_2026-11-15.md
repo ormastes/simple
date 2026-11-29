@@ -324,3 +324,14 @@ P0 baseline + inventory + manifest drift; P1 shared diagnostics (scaffold landed
   - Landed since the 2026-11-29 entry: #12500 (bare-export class owner), #12501 and #12578 (Windows GNU-PE shared libs via the clang driver with an import library), #12504 and #12768 (stale bootstrap source-contract anchors, citing `b6f7bead09e` and `a528caf4937`), #12505 (one glyph lookup per fallback codepoint), #12509 (`find_simple_binary` prefers the running driver). The `dynamic_versioned_negotiate` failures were fixed by #12545 (Win32 env read in the plugin unload hook).
   - Results: provider admission 30/30 (`backend_provider_admission_link` 5/5, `backend_provider_admission` 7/7, `provider_admission` 18/18); `dynamic_versioned_negotiate` 14/14; SFFI roundtrips 35/38 (callback 17/18, direction_a_cpp 12/13, direction_a_c 6/7).
   - Open: the three SFFI failures are the shared-library build example. It needs the Windows runtime bundle (`libsimple_runtime.a`/`libsimple_native_all.a` for `x86_64-pc-windows-gnullvm`), which is not present, and the host is too short on disk to rebuild it (5.5 GB free); this is not yet shown to be the cause. `stage4_streaming_surfaces_contract` is 10/12: two checks expect `SIMPLE_STAGE3_STREAMING_SURFACES=1`, but `a1d66e52206` deliberately set it to 0 because of an open full-CLI HIR RSS failure. That is an owner decision (`doc/08_tracking/bug/compiler_unit_sweep_seed_run_open_items_2026-11-12.md:23`).
+- 2026-11-30 closeout. Supersedes the open items in the earlier 2026-11-30 entry (#12779).
+  - SFFI shared-lib roundtrips now pass: `callback_roundtrip` 18/18, `direction_a_cpp_roundtrip` 13/13, `direction_a_c_roundtrip` 7/7. They ran on a seed rebuilt from `release/1.0.0` at `185c63ee964` for `x86_64-pc-windows-gnullvm` with llvm-mingw, plus fresh runtime archives. The earlier failures were `lld: unable to find library -lkernel32`, from a stale seed that predated `336cd9c7484` (GNU-PE DLLs link through the clang driver). No source change was needed.
+  - Stage 3 streaming off is intended: owner decision 2026-11-30, landed in #12801. `stage4_streaming_surfaces_contract_spec` is 12/12.
+  - Section 6 optional backends:
+    - `backends_{c,cuda,rocm,vhdl,vulkan}.sdn`, `runtime_gpu.sdn` and `cross_targets.sdn` are all `default: false`. `targets.sdn` references none of them, so the default target set is host-only.
+    - Provider admission is 30/30 (`admission_link` 5, `admission` 7, loader `provider_admission` 18).
+    - Receipt specs: identity 4/4, receipt 11/11, store 8/8.
+    - Cross-target: `mir_cfg_select_cross_target` 15/15, `cross_target_simd` 9/9.
+    - CPU tier: `cache_scope_cpu_tier` 14/14, `tier_id` 17/17, `tier_select` 9 passed + 5 skipped (pre-existing skips, unchanged).
+  - Library units: `dynamic_versioned_negotiate` 14/14.
+  - Remaining: all fixed rows stay verification-pending until native verification on a redeployed self-hosted binary. That redeploy is the owner's decision.
