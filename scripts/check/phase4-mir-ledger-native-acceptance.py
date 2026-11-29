@@ -27,7 +27,7 @@ def text_hash(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def parse_observation(output):
+def parse_fields(output, schema):
     result = {}
     for line in output.splitlines():
         key, separator, value = line.partition(": ")
@@ -36,10 +36,31 @@ def parse_observation(output):
             result[key] = json.loads(value)
         else:
             result[key] = value
-    require(result.get("schema") == "mir-ledger-native-observation-v1", "native observation schema missing")
-    require(type(result.get("claim_code")) is int, "native observation lacks an actual claim code")
+    require(result.get("schema") == schema, "native observation schema missing")
     require(type(result.get("pid")) is int and result["pid"] > 0, "native observation lacks a process identity")
     return result
+
+
+def parse_observation(output):
+    result = parse_fields(output, "mir-ledger-native-observation-v1")
+    require(type(result.get("claim_code")) is int, "native observation lacks an actual claim code")
+    return result
+
+
+def verify_admission_transition(admitted, claimed, root, child_cwd):
+    require(admitted.get("case") == "admit" and claimed.get("case") == "claim", "native admission case mismatch")
+    require(admitted.get("applied") is True and admitted.get("restored") is True,
+            "native admission did not apply and exactly restore its environment")
+    for field in ("root", "argument_root"):
+        require(Path(admitted.get(field, "")).is_absolute()
+                and Path(admitted[field]).resolve() == root.resolve(), "explicit CLI root was not admitted absolutely: " + field)
+    require(Path(admitted.get("cwd", "")).resolve() == WORKSPACE.resolve(), "admission invocation cwd mismatch")
+    require(Path(claimed.get("cwd", "")).resolve() == child_cwd.resolve()
+            and child_cwd.resolve() != WORKSPACE.resolve(), "claim did not run in the distinct child cwd")
+    require(admitted["pid"] != claimed["pid"], "admission and claim did not cross a real process boundary")
+    require(claimed.get("root") == admitted["root"], "child root changed after immutable handoff")
+    require(type(claimed.get("claim_code")) is int and claimed["claim_code"] == 1,
+            "admitted child publication did not claim its fresh module")
 
 
 def marker_paths(root, owner, module):
@@ -126,13 +147,87 @@ def sdn_lines(value, indent=0):
     return lines
 
 
+def run_cache_admission(args):
+    started = time.monotonic()
+    cases, failures, identities = [], [], {}
+    private = None
+    try:
+        require(math.isfinite(args.timeout) and args.timeout > 0, "timeout must be finite and positive")
+        binary, binary_hash = tools.native_identity(args.binary)
+        sources = {"owner_source": OWNER_SOURCE,
+                   "probe_source": WORKSPACE / "scripts/check/fixtures/native_build_cache_admission_native.spl",
+                   "admission_source": WORKSPACE / "src/app/io/native_build_cache_admission.spl"}
+        identities = {"binary": (binary, binary_hash)}
+        identities.update({name: (path, tools.digest(path)) for name, path in sources.items()})
+        evidence = tools.Evidence(args.evidence.resolve().with_suffix(".artifacts"), args.timeout)
+        private = WORKSPACE / "build" / ("ca-" + secrets.token_hex(8))
+        child_cwd = private / "distinct-child-cwd"
+        child_cwd.mkdir(parents=True, exist_ok=False)
+        environment = os.environ.copy()
+        environment["SIMPLE_NATIVE_BUILD_CACHE_DIR"] = "build/admission ambient native"
+        environment["SIMPLE_FRONTEND_CACHE_DIR"] = ""
+        environment.pop("SIMPLE_HIR_CACHE_DIR", None)
+        for name, owner in (("plain", "0/2@0"), ("fork", "0/2@0+fork-m0")):
+            root = private / "cache-bound" / "t32_lsp_mcp" / "default" / "hir" / ("mir-q-" + name)
+            relative = root.relative_to(WORKSPACE).as_posix()
+            module = "lib.common.encoding.external_text.admission." + name
+            key = text_hash(binary_hash + identities["admission_source"][1] + name)
+            case = {"name": name, "relative_cli_operand": relative, "owner": owner, "module": module, "key": key}
+            try:
+                require(len(relative) >= len(OBSERVED_RELATIVE_ROOT), "admission root is shorter than the observed failure")
+                rc, output = evidence.run(name + "-admit", [binary, "--case", "admit", "--root", relative], env=environment)
+                case["admission_exit_status"] = rc
+                admitted = parse_fields(output, "native-build-cache-admission-observation-v1")
+                case["admission"] = admitted
+                require(rc == 0, "native CLI cache admission failed")
+                # Pass the actual native result unchanged; never compute the
+                # child's cache operand using a Python copy of admission.
+                rc, output = evidence.run(name + "-claim", [binary, "--case", "claim", "--root", admitted["root"],
+                    "--owner", owner, "--module", module, "--key", key], cwd=child_cwd, env=environment)
+                case["claim_exit_status"] = rc
+                claimed = parse_fields(output, "native-build-cache-admission-observation-v1")
+                case["claim"] = claimed
+                require(rc == 0, "native admitted child claim failed")
+                verify_admission_transition(admitted, claimed, root, child_cwd)
+                case["markers"] = inspect_markers(root, owner, module)
+                verify_winner(case["markers"], owner, module, key)
+                require("tree" in case["markers"] if name == "fork" else True, "fork claim lacks its tree marker")
+                case["status"] = "PASS"
+            except Exception as failure:
+                case["status"] = "FAIL"
+                case["failure"] = type(failure).__name__ + ": " + str(failure)
+                failures.append(name + ": " + case["failure"])
+            cases.append(case)
+    except Exception as failure:
+        failures.append(type(failure).__name__ + ": " + str(failure))
+    finally:
+        for name, (path, expected) in identities.items():
+            try:
+                require(tools.digest(path) == expected, name + " bytes changed during admission acceptance")
+            except Exception as failure:
+                failures.append(str(failure))
+    receipt = {"schema": "phase4-native-cache-admission-acceptance/1", "status": "FAIL" if failures else "PASS",
+               "scope": "compiled current-source helper admits explicit relative CLI cache; distinct-cwd native plain and fork claims",
+               "coordinator_binary_rebuilt": False, "implicit_defaults_qualified": False,
+               "private_root": str(private), "elapsed_ms": round((time.monotonic() - started) * 1000),
+               "identities": [{"name": name, "path": str(path), "sha256": value} for name, (path, value) in identities.items()],
+               "observations": cases, "failures": failures}
+    args.evidence.parent.mkdir(parents=True, exist_ok=True)
+    args.evidence.write_text("\n".join(sdn_lines(receipt)) + "\n", encoding="utf-8")
+    print(receipt["status"] + ": explicit CLI cache admission across distinct child cwd; " + "; ".join(failures))
+    return 1 if failures else 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--evidence", required=True, type=Path)
     parser.add_argument("--timeout", type=float, default=30)
+    parser.add_argument("--profile", choices=("ledger", "cache-admission"), default="ledger")
     args = parser.parse_args(argv)
     require(not args.evidence.exists(), "preserve existing evidence; choose a fresh receipt")
+    if args.profile == "cache-admission":
+        return run_cache_admission(args)
     started = time.monotonic()
     cases, failures, identities = [], [], {}
     evidence = None

@@ -1,6 +1,9 @@
 use app.cli.native_build_main.{native_build_coordinator_cache_lease,
     native_build_coordinator_cache_finish, native_build_coordinator_may_sweep}
 use compiler.driver.driver_build.native_cache_lease.{NativeCacheLease, native_cache_lease_begin}
+use app.io.native_build_cache_admission.{native_build_cache_invocation_cwd_v1,
+    native_build_cache_admit_at_v1, native_build_cache_admission_apply_v1,
+    native_build_cache_admission_restore_v1}
 @unsafe(reason: "raw bootstrap argument-vector ABI", capabilities: [ffi])
 extern fn sys_get_args() -> [text]
 
@@ -45,6 +48,7 @@ use app.io.native_build_output_mode.{native_build_output_mode_snapshot, native_b
 use app.cli.bootstrap_source_authority_route.{bootstrap_source_authority_refresh_route_v1}
 use app.cli.file_worker_pool_refusal.{shard_aggregate_failure_line_v1}
 use app.cli.native_build_main.{run_native_build_worker, run_native_build_entry_v1,
+    native_build_cache_flag_positions_v1,
     native_build_focused_capsule_shards_v1, native_build_shard_aggregate_fail_reason_v1, run_native_file_worker_v1,
     native_build_authority_source_roots_v1, native_build_coordinator_prepublish_closure_v1,
     native_build_capsule_admit_preclosed_v1,
@@ -534,6 +538,26 @@ fn native_build_no_borrow_check_from_args(args: [text], i: i64) -> bool:
 
 # Native commands use the pure driver or its compiled CLI coordinator.
 pub fn run_native_build_bootstrap(args: [text]) -> i64:
+    val invocation_cwd = match native_build_cache_invocation_cwd_v1():
+        case Ok(value): value
+        case Err(reason):
+            eprint(reason)
+            return 1
+    val plan = match native_build_cache_admit_at_v1(args, native_build_cache_flag_positions_v1(args), invocation_cwd):
+        case Ok(value): value
+        case Err(reason):
+            eprint(reason)
+            return 1
+    if not native_build_cache_admission_apply_v1(plan):
+        eprint("native-build cache admission could not bind admitted paths")
+        return 1
+    val code = run_native_build_bootstrap_admitted_v1(plan.args)
+    if not native_build_cache_admission_restore_v1(plan):
+        eprint("native-build cache admission could not restore parent environment")
+        return 1
+    code
+
+fn run_native_build_bootstrap_admitted_v1(args: [text]) -> i64:
     if not native_build_child_bind_parent_v1():
         val _r = native_build_worker_publish_failure_receipt_v1(args, 1, "native-build child failed parent death binding")
         return 1

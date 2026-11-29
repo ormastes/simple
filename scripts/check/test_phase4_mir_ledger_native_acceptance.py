@@ -26,6 +26,58 @@ class LedgerCheckerTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "duplicate"):
             acceptance.parse_observation(good + "pid: 456\n")
 
+    def admission_transition(self, directory):
+        root = Path(directory) / "cache" / "hir" / "mir-queue"
+        child = Path(directory) / "other-cwd"
+        admitted = {"case": "admit", "applied": True, "restored": True, "pid": 101,
+                    "root": str(root), "argument_root": str(root), "cwd": str(acceptance.WORKSPACE)}
+        claimed = {"case": "claim", "pid": 102, "root": str(root), "cwd": str(child), "claim_code": 1}
+        return admitted, claimed, root, child
+
+    def test_admission_requires_absolute_native_root_and_distinct_cwd_process(self):
+        with self.workspace_temp() as directory:
+            acceptance.verify_admission_transition(*self.admission_transition(directory))
+
+    def test_admission_rejects_same_process(self):
+        with self.workspace_temp() as directory:
+            admitted, claimed, root, child = self.admission_transition(directory)
+            claimed["pid"] = admitted["pid"]
+            with self.assertRaisesRegex(AssertionError, "process boundary"):
+                acceptance.verify_admission_transition(admitted, claimed, root, child)
+
+    def test_admission_rejects_unchanged_child_cwd(self):
+        with self.workspace_temp() as directory:
+            admitted, claimed, root, child = self.admission_transition(directory)
+            claimed["cwd"] = str(acceptance.WORKSPACE)
+            with self.assertRaisesRegex(AssertionError, "distinct child cwd"):
+                acceptance.verify_admission_transition(admitted, claimed, root, child)
+
+    def test_admission_rejects_relative_or_changed_root(self):
+        with self.workspace_temp() as directory:
+            admitted, claimed, root, child = self.admission_transition(directory)
+            admitted["argument_root"] = "build/relative"
+            with self.assertRaisesRegex(AssertionError, "admitted absolutely"):
+                acceptance.verify_admission_transition(admitted, claimed, root, child)
+            admitted["argument_root"] = str(root)
+            claimed["root"] = str(root / "different")
+            with self.assertRaisesRegex(AssertionError, "immutable handoff"):
+                acceptance.verify_admission_transition(admitted, claimed, root, child)
+
+    def test_admission_rejects_failed_environment_restore(self):
+        with self.workspace_temp() as directory:
+            admitted, claimed, root, child = self.admission_transition(directory)
+            admitted["restored"] = False
+            with self.assertRaisesRegex(AssertionError, "exactly restore"):
+                acceptance.verify_admission_transition(admitted, claimed, root, child)
+
+    def test_admission_rejects_publication_failure_and_boolean_claim_code(self):
+        with self.workspace_temp() as directory:
+            admitted, claimed, root, child = self.admission_transition(directory)
+            for code in (-3, 0, True):
+                claimed["claim_code"] = code
+                with self.assertRaisesRegex(AssertionError, "fresh module"):
+                    acceptance.verify_admission_transition(admitted, claimed, root, child)
+
     def test_relative_failure_is_classified_without_calling_it_a_pass(self):
         cases = [{"name": name, "observation": {"claim_code": code}} for name, code in
                  (("relplain", 1), ("relfork0", -3), ("absplain", 1), ("absfork0", 1))]

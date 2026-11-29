@@ -312,7 +312,7 @@ jobs:
           [[ "$probe_sha" =~ ^[0-9a-f]{64}$ ]]
           printf 'schema: observer-data-native-regression-v1\nstatus: PASS\ntarget: %s\nsha256: %s\n' \
             "$BUILD_TARGET" "$probe_sha" > build/phase4-tools/evidence/observer-data/receipt.sdn
-      - name: Compile and exercise actual MIR ledger diagnostics
+      - name: Compile and exercise MIR ledger and explicit cache admission probes
         if: inputs.ledger_probe_only
         run: |
           if [ "$PRODUCER_PLATFORM" != '${{ matrix.platform }}' ]; then
@@ -330,10 +330,36 @@ jobs:
             --cache-dir "$PWD/build/phase4-tools/cache/ledger-probe" \
             --output "$PWD/build/phase4-tools/artifacts/mir_ledger_long_path_native.exe" \
             > build/phase4-tools/evidence/mir-ledger/build.log 2>&1
+          diagnostic_rc=0
           python scripts/check/phase4-mir-ledger-native-acceptance.py \
             --binary "$PWD/build/phase4-tools/artifacts/mir_ledger_long_path_native.exe" \
             --evidence "$PWD/build/phase4-tools/evidence/mir-ledger/receipt.sdn" \
-            > build/phase4-tools/evidence/mir-ledger/run.log 2>&1
+            > build/phase4-tools/evidence/mir-ledger/run.log 2>&1 || diagnostic_rc=$?
+          printf 'exit_status: %s\n' "$diagnostic_rc" > build/phase4-tools/evidence/mir-ledger/exit.sdn
+          # The original raw relative-path publication failure remains a real
+          # diagnostic failure. Collect the independent source-helper proof
+          # before aggregating; neither receipt qualifies a rebuilt coordinator.
+          mkdir -p build/phase4-tools/evidence/cache-admission
+          admission_build_rc=0
+          admission_run_rc=125
+          timeout 2700 "$producer" native-build --source src/compiler --source src/app --source src/lib --entry-closure \
+            --entry scripts/check/fixtures/native_build_cache_admission_native.spl \
+            --target "$BUILD_TARGET" --runtime-bundle core-c-bootstrap --mode one-binary --threads 1 \
+            --cache-dir "$PWD/build/phase4-tools/cache/cache-admission-probe" \
+            --output "$PWD/build/phase4-tools/artifacts/native_build_cache_admission_native.exe" \
+            > build/phase4-tools/evidence/cache-admission/build.log 2>&1 || admission_build_rc=$?
+          printf 'exit_status: %s\n' "$admission_build_rc" > build/phase4-tools/evidence/cache-admission/build-exit.sdn
+          if [ "$admission_build_rc" -eq 0 ]; then
+            admission_run_rc=0
+            python scripts/check/phase4-mir-ledger-native-acceptance.py --profile cache-admission \
+              --binary "$PWD/build/phase4-tools/artifacts/native_build_cache_admission_native.exe" \
+              --evidence "$PWD/build/phase4-tools/evidence/cache-admission/receipt.sdn" \
+              > build/phase4-tools/evidence/cache-admission/run.log 2>&1 || admission_run_rc=$?
+          fi
+          printf 'exit_status: %s\n' "$admission_run_rc" > build/phase4-tools/evidence/cache-admission/run-exit.sdn
+          if [ "$diagnostic_rc" -ne 0 ] || [ "$admission_build_rc" -ne 0 ] || [ "$admission_run_rc" -ne 0 ]; then
+            exit 1
+          fi
       - name: Build and accept every native tool
         if: (!inputs.codec_probe_only) && (!inputs.ledger_probe_only)
         env:
