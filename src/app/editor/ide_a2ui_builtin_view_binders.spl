@@ -1,0 +1,400 @@
+#![allow(primitive_api)] # App-level A2UI binders take doc ids, group counts, and timestamps
+# App-Level Live Data Binders for Built-in IDE A2UI Views
+#
+# Connects live domain owners (`trace_view_host`, `editor_mcp_tools`, `SessionDb`)
+# to the 3 pure-editor A2UI views mounted in `IdeA2uiHost`:
+#   - `trace.explorer`
+#   - `agent_dashboard.tools`
+#   - `db_admin.sessions`
+
+use common.ui.widget.{UITree}
+use std.common.ui.a2ui.types.{A2uiValue, A2uiObjectEntry, A2uiArgPresence, a2ui_obj_get, a2ui_value_as_text}
+use std.common.ui.a2ui.screen_table.{KeyedRowRecord, KeyedCollectionView}
+use std.common.app_interface.contracts.{AppFieldSchema, app_schema_validate_args}
+use std.editor.extensions.host.{ExtensionHost}
+use std.editor.a2ui.ide_a2ui_hotswap_host.{IdeA2uiHost, IdeA2uiHandlerVariant}
+use std.editor.a2ui.ide_a2ui_builtin_views.{
+    ide_a2ui_builtin_abi_tag,
+    trace_explorer_mount_with_variant,
+    agent_dashboard_tools_mount_with_variant,
+    db_admin_sessions_mount_with_variant
+}
+use std.editor.core.session_db.{SessionDb, SessionTabEntry, SessionEditorState}
+use std.editor.core.wal.{WalEntry, WalReader, wal_parse_entries}
+use std.io_runtime.{file_read}
+use app.editor.trace_view_host.{TraceViewInput, view_host_render}
+use app.editor.mcp_tools.{McpToolDef, editor_mcp_tools}
+use app.traceability.ide_view_provider.{node_badge, badge_label}
+
+fn _arg_text(args: [A2uiObjectEntry], key: text) -> text:
+    match a2ui_obj_get(args, key):
+        case A2uiArgPresence.Present(v): a2ui_value_as_text(v)
+        case A2uiArgPresence.Omitted: ""
+
+fn _parse_kv_field(data: text, field: text) -> text:
+    val prefix = field + "="
+    for part in data.split(";"):
+        if part.starts_with(prefix):
+            return part.substring(prefix.byte_len(), part.byte_len())
+    ""
+
+fn _publish_collection_data(a2ui_host: IdeA2uiHost, view_id: text, col: KeyedCollectionView) -> Result<bool, text>:
+    for row in col.rows:
+        for f in row.fields:
+            val path = col.path + "/by_key/" + row.key + "/" + f.key
+            a2ui_host.publish_surface_view_data(view_id, path, f.value)?
+    Ok(true)
+
+# ============================================================================
+# 1. Trace Explorer Binder (`trace.explorer`)
+# ============================================================================
+
+pub fn trace_explorer_live_handler(action_name: text, args: [A2uiObjectEntry], _now_ms: i64) -> Result<text, text>:
+    if action_name == "trace.refresh":
+        app_schema_validate_args(
+            [AppFieldSchema(name: "filter", type_name: "text", required: false, max_bytes: 256)],
+            args
+        )?
+        return Ok("trace.live.refresh:" + _arg_text(args, "filter"))
+    if action_name == "trace.select":
+        app_schema_validate_args(
+            [AppFieldSchema(name: "key", type_name: "text", required: true, max_bytes: 256)],
+            args
+        )?
+        return Ok("trace.live.select:" + _arg_text(args, "key"))
+    Err("unknown_trace_explorer_action:" + action_name)
+
+pub fn trace_explorer_live_variant() -> IdeA2uiHandlerVariant:
+    IdeA2uiHandlerVariant(
+        variant_label: "v1_live",
+        abi_tag: ide_a2ui_builtin_abi_tag(),
+        handler: trace_explorer_live_handler
+    )
+
+pub fn trace_explorer_bind_and_mount(
+    ext_host: ExtensionHost,
+    a2ui_host: IdeA2uiHost,
+    principal_id: text,
+    issuer_secret: text,
+    now_ms: i64
+) -> Result<i64, text>:
+    trace_explorer_mount_with_variant(
+        ext_host,
+        a2ui_host,
+        principal_id,
+        issuer_secret,
+        trace_explorer_live_variant(),
+        now_ms
+    )
+
+pub fn trace_explorer_sync_snapshot(
+    ext_host: ExtensionHost,
+    a2ui_host: IdeA2uiHost,
+    input_opt: TraceViewInput?,
+    filter: text,
+    selected_key: text
+) -> Result<UITree, text>:
+    val rendered = view_host_render(ext_host, "trace.explorer", input_opt)
+    var order: [text] = []
+    var rows: [KeyedRowRecord] = []
+    var status_summary = rendered.join(" | ")
+    var selected_summary = ""
+    var selected_refs = ""
+
+    match input_opt:
+        case Some(input):
+            val gen_ok = input.expected_generation == "" or input.expected_generation == input.graph.generation_id
+            if input.source_present and gen_ok:
+                val q = filter.trim()
+                for node in input.graph.nodes:
+                    if q == "" or node.id.contains(q) or node.title.contains(q):
+                        val badge = badge_label(node_badge(node.id, input.quals))
+                        order.push(node.id)
+                        rows.push(KeyedRowRecord(
+                            key: node.id,
+                            fields: [
+                                A2uiObjectEntry(key: "key", value: A2uiValue.Text(value: node.id)),
+                                A2uiObjectEntry(key: "label", value: A2uiValue.Text(value: node.id + " - " + node.title)),
+                                A2uiObjectEntry(key: "summary", value: A2uiValue.Text(value: "badge=" + badge))
+                            ]
+                        ))
+                        if selected_key != "" and node.id == selected_key:
+                            selected_summary = node.id + ": " + node.title + " [" + badge + "]"
+                status_summary = "snapshot: " + input.snapshot + " nodes=" + order.len().to_text()
+                if selected_summary == "" and order.len() > 0:
+                    selected_summary = "selected: none"
+                selected_refs = rendered.join(" | ")
+        case None:
+            ()
+
+    val col = KeyedCollectionView(path: "/view/nodes", order: order, rows: rows)
+    a2ui_host.publish_surface_view_data("trace.explorer", "/view/status/summary", A2uiValue.Text(value: status_summary))?
+    a2ui_host.publish_surface_view_data("trace.explorer", "/view/selected/summary", A2uiValue.Text(value: selected_summary))?
+    a2ui_host.publish_surface_view_data("trace.explorer", "/view/selected/refs", A2uiValue.Text(value: selected_refs))?
+    val _col_pub = _publish_collection_data(a2ui_host, "trace.explorer", col)?
+    a2ui_host.sync_surface_collections("trace.explorer", [col])
+
+# ============================================================================
+# 2. Agent Dashboard Binder (`agent_dashboard.tools`)
+# ============================================================================
+
+fn _format_tool_params(tool: McpToolDef) -> text:
+    if tool.params.len() == 0:
+        return "params: none"
+    var parts: [text] = []
+    for p in tool.params:
+        val req_tag = if p.required: "*" else: "?"
+        parts.push(p.name + req_tag + ":" + p.param_type)
+    "params: " + parts.join(", ")
+
+fn _filter_mcp_tools(filter: text) -> [McpToolDef]:
+    val all_tools = editor_mcp_tools()
+    val q = filter.trim()
+    if q == "":
+        return all_tools
+    var matched: [McpToolDef] = []
+    for tool in all_tools:
+        if tool.name.contains(q) or tool.description.contains(q):
+            matched.push(tool)
+    matched
+
+pub fn agent_dashboard_live_handler(action_name: text, args: [A2uiObjectEntry], _now_ms: i64) -> Result<text, text>:
+    if action_name == "agent_dashboard.refresh":
+        app_schema_validate_args(
+            [AppFieldSchema(name: "filter", type_name: "text", required: false, max_bytes: 256)],
+            args
+        )?
+        val filter = _arg_text(args, "filter")
+        val matched = _filter_mcp_tools(filter)
+        return Ok("agent_dashboard.live.refresh:matched=" + matched.len().to_text() + ":" + filter)
+    if action_name == "agent_dashboard.select":
+        app_schema_validate_args(
+            [AppFieldSchema(name: "key", type_name: "text", required: true, max_bytes: 256)],
+            args
+        )?
+        val key = _arg_text(args, "key")
+        for tool in editor_mcp_tools():
+            if tool.name == key:
+                return Ok("agent_dashboard.live.select:" + tool.name + ":" + tool.description)
+        return Err("unknown_mcp_tool:" + key)
+    Err("unknown_agent_dashboard_action:" + action_name)
+
+pub fn agent_dashboard_live_variant() -> IdeA2uiHandlerVariant:
+    IdeA2uiHandlerVariant(
+        variant_label: "v1_live",
+        abi_tag: ide_a2ui_builtin_abi_tag(),
+        handler: agent_dashboard_live_handler
+    )
+
+pub fn agent_dashboard_bind_and_mount(
+    ext_host: ExtensionHost,
+    a2ui_host: IdeA2uiHost,
+    principal_id: text,
+    issuer_secret: text,
+    now_ms: i64
+) -> Result<i64, text>:
+    agent_dashboard_tools_mount_with_variant(
+        ext_host,
+        a2ui_host,
+        principal_id,
+        issuer_secret,
+        agent_dashboard_live_variant(),
+        now_ms
+    )
+
+pub fn agent_dashboard_sync_tools(
+    a2ui_host: IdeA2uiHost,
+    filter: text,
+    selected_tool: text
+) -> Result<UITree, text>:
+    val all_tools = editor_mcp_tools()
+    val matched = _filter_mcp_tools(filter)
+    var order: [text] = []
+    var rows: [KeyedRowRecord] = []
+    var selected_summary = "selected: none"
+    var selected_params = ""
+
+    for tool in matched:
+        order.push(tool.name)
+        rows.push(KeyedRowRecord(
+            key: tool.name,
+            fields: [
+                A2uiObjectEntry(key: "key", value: A2uiValue.Text(value: tool.name)),
+                A2uiObjectEntry(key: "label", value: A2uiValue.Text(value: tool.name)),
+                A2uiObjectEntry(key: "summary", value: A2uiValue.Text(value: tool.description + " (" + tool.params.len().to_text() + " params)"))
+            ]
+        ))
+        if (selected_tool != "" and tool.name == selected_tool) or (selected_tool == "" and selected_summary == "selected: none"):
+            selected_summary = tool.name + ": " + tool.description
+            selected_params = _format_tool_params(tool)
+
+    val status_summary = "mcp_tools=" + matched.len().to_text() + "/" + all_tools.len().to_text()
+    val col = KeyedCollectionView(path: "/view/tools", order: order, rows: rows)
+    a2ui_host.publish_surface_view_data("agent_dashboard.tools", "/view/status/summary", A2uiValue.Text(value: status_summary))?
+    a2ui_host.publish_surface_view_data("agent_dashboard.tools", "/view/selected/summary", A2uiValue.Text(value: selected_summary))?
+    a2ui_host.publish_surface_view_data("agent_dashboard.tools", "/view/selected/params", A2uiValue.Text(value: selected_params))?
+    val _col_pub = _publish_collection_data(a2ui_host, "agent_dashboard.tools", col)?
+    a2ui_host.sync_surface_collections("agent_dashboard.tools", [col])
+
+# ============================================================================
+# 3. DB Admin Binder (`db_admin.sessions`)
+# ============================================================================
+
+fn _all_session_wal_entries(db: SessionDb) -> [WalEntry]:
+    var entries: [WalEntry] = []
+    val db_content = file_read(db.db_path) ?? ""
+    for e in wal_parse_entries(db_content):
+        entries.push(e)
+    val reader = WalReader.new(db.wal.wal_path)
+    for e in reader.read_entries():
+        entries.push(e)
+    entries
+
+pub fn session_db_snapshot_tabs(db: SessionDb) -> [SessionTabEntry]:
+    var tabs: [SessionTabEntry] = []
+    for t in db.load_tabs():
+        tabs.push(t)
+    val entries = _all_session_wal_entries(db)
+    for e in entries:
+        if e.table == "tabs":
+            if e.operation == "delete":
+                var kept: [SessionTabEntry] = []
+                for existing in tabs:
+                    if existing.doc_id.to_text() != e.key:
+                        kept.push(existing)
+                tabs = kept
+            else:
+                val doc_id = _parse_kv_field(e.data_sdn, "doc_id").to_i64() ?? (e.key.to_i64() ?? 0)
+                val path = _parse_kv_field(e.data_sdn, "path")
+                val row = _parse_kv_field(e.data_sdn, "cursor_row").to_i64() ?? 0
+                val col = _parse_kv_field(e.data_sdn, "cursor_col").to_i64() ?? 0
+                val folds = _parse_kv_field(e.data_sdn, "folds")
+                val next_tab = SessionTabEntry(doc_id: doc_id, path: path, cursor_row: row, cursor_col: col, folds: folds)
+                var replaced = false
+                var ti = 0
+                while ti < tabs.len():
+                    if tabs[ti].doc_id == doc_id:
+                        tabs[ti] = next_tab
+                        replaced = true
+                        break
+                    ti = ti + 1
+                if not replaced:
+                    tabs.push(next_tab)
+    tabs
+
+pub fn session_db_snapshot_state(db: SessionDb) -> SessionEditorState:
+    var state = db.load_editor_state()
+    for e in _all_session_wal_entries(db):
+        if e.table == "state" and e.key == "editor" and e.operation != "delete":
+            val active_doc = _parse_kv_field(e.data_sdn, "active_doc_id").to_i64() ?? state.active_doc_id
+            val mode = _parse_kv_field(e.data_sdn, "mode")
+            val groups = _parse_kv_field(e.data_sdn, "group_count").to_i64() ?? state.group_count
+            state = SessionEditorState(
+                active_doc_id: active_doc,
+                mode: if mode != "" then mode else: state.mode,
+                group_count: groups
+            )
+    state
+
+pub fn db_admin_live_handler(action_name: text, args: [A2uiObjectEntry], _now_ms: i64) -> Result<text, text>:
+    if action_name == "db_admin.save_state":
+        app_schema_validate_args(
+            [AppFieldSchema(name: "mode", type_name: "text", required: false, max_bytes: 128)],
+            args
+        )?
+        return Ok("db_admin.live.save_state:" + _arg_text(args, "mode"))
+    if action_name == "db_admin.checkpoint":
+        app_schema_validate_args([], args)?
+        return Ok("db_admin.live.checkpoint:ok")
+    if action_name == "db_admin.select":
+        app_schema_validate_args(
+            [AppFieldSchema(name: "key", type_name: "text", required: true, max_bytes: 256)],
+            args
+        )?
+        return Ok("db_admin.live.select:" + _arg_text(args, "key"))
+    Err("unknown_db_admin_action:" + action_name)
+
+pub fn db_admin_live_variant() -> IdeA2uiHandlerVariant:
+    IdeA2uiHandlerVariant(
+        variant_label: "v1_live",
+        abi_tag: ide_a2ui_builtin_abi_tag(),
+        handler: db_admin_live_handler
+    )
+
+pub fn db_admin_bind_and_mount(
+    ext_host: ExtensionHost,
+    a2ui_host: IdeA2uiHost,
+    principal_id: text,
+    issuer_secret: text,
+    now_ms: i64
+) -> Result<i64, text>:
+    db_admin_sessions_mount_with_variant(
+        ext_host,
+        a2ui_host,
+        principal_id,
+        issuer_secret,
+        db_admin_live_variant(),
+        now_ms
+    )
+
+pub fn db_admin_sync_session_db(
+    a2ui_host: IdeA2uiHost,
+    db: SessionDb,
+    selected_key: text
+) -> Result<UITree, text>:
+    val tabs = session_db_snapshot_tabs(db)
+    val state = session_db_snapshot_state(db)
+    var order: [text] = []
+    var rows: [KeyedRowRecord] = []
+
+    for tab in tabs:
+        val k = tab.doc_id.to_text()
+        order.push(k)
+        rows.push(KeyedRowRecord(
+            key: k,
+            fields: [
+                A2uiObjectEntry(key: "key", value: A2uiValue.Text(value: k)),
+                A2uiObjectEntry(key: "label", value: A2uiValue.Text(value: tab.path)),
+                A2uiObjectEntry(key: "summary", value: A2uiValue.Text(value: "doc=" + k + " row=" + tab.cursor_row.to_text() + " col=" + tab.cursor_col.to_text()))
+            ]
+        ))
+
+    val status_summary = "db=" + db.db_path + " tabs=" + tabs.len().to_text()
+    var state_summary = "mode=" + state.mode + " active_doc=" + state.active_doc_id.to_text() + " groups=" + state.group_count.to_text()
+    if selected_key != "":
+        state_summary = state_summary + " selected=" + selected_key
+
+    val col = KeyedCollectionView(path: "/view/tabs", order: order, rows: rows)
+    a2ui_host.publish_surface_view_data("db_admin.sessions", "/view/status/summary", A2uiValue.Text(value: status_summary))?
+    a2ui_host.publish_surface_view_data("db_admin.sessions", "/view/editor_state/summary", A2uiValue.Text(value: state_summary))?
+    val _col_pub = _publish_collection_data(a2ui_host, "db_admin.sessions", col)?
+    a2ui_host.sync_surface_collections("db_admin.sessions", [col])
+
+pub fn db_admin_apply_live_action(
+    db: SessionDb,
+    a2ui_host: IdeA2uiHost,
+    action_name: text,
+    args: [A2uiObjectEntry],
+    active_doc_id: i64,
+    group_count: i64,
+    now_ms: i64
+) -> Result<text, text>:
+    val out = a2ui_host.dispatch_surface_action("db_admin.sessions", action_name, args, now_ms)?
+    var selected_key = ""
+    if action_name == "db_admin.save_state":
+        val mode = _arg_text(args, "mode")
+        db.save_editor_state(active_doc_id, if mode != "" then mode else: "normal", group_count)
+    elif action_name == "db_admin.checkpoint":
+        val _ok = db.checkpoint()
+    elif action_name == "db_admin.select":
+        selected_key = _arg_text(args, "key")
+    val _tree = db_admin_sync_session_db(a2ui_host, db, selected_key)?
+    Ok(out)
+
+export trace_explorer_live_handler, trace_explorer_live_variant
+export trace_explorer_bind_and_mount, trace_explorer_sync_snapshot
+export agent_dashboard_live_handler, agent_dashboard_live_variant
+export agent_dashboard_bind_and_mount, agent_dashboard_sync_tools
+export session_db_snapshot_tabs, session_db_snapshot_state
+export db_admin_live_handler, db_admin_live_variant
+export db_admin_bind_and_mount, db_admin_sync_session_db, db_admin_apply_live_action

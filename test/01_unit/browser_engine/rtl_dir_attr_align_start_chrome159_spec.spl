@@ -48,6 +48,9 @@ use std.spec.*
 use std.io_runtime.{file_exists}
 use std.gc_async_mut.gpu.browser_engine.browser_renderer.{render_html_to_pixels_with_viewport}
 use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{simple_web_render_html_to_pixels_at_device_scale}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    parse_html, build_child_index, extract_css_vw, compute_styles
+}
 
 val SANS: text = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
 val TOL: i64 = 8
@@ -159,6 +162,17 @@ fn _render_auto(inner: text, k: i32) -> [u32]:
         return render_html_to_pixels_with_viewport(_page_auto(inner), 96, 32).pixel_data
     simple_web_render_html_to_pixels_at_device_scale(_page_auto(inner), 96, 32, k)
 
+fn _label_direction_rtl(html: text) -> bool:
+    val nodes = parse_html(html)
+    val child_index = build_child_index(nodes)
+    val styles = compute_styles(nodes, extract_css_vw(html, 96, false), child_index, false, false)
+    var i = 0
+    while i < nodes.len():
+        if nodes[i].id_attr == "t":
+            return styles[i].direction_rtl
+        i = i + 1
+    false
+
 fn _same(a: [u32], b: [u32]) -> bool:
     if a.len() != b.len(): return false
     var i = 0
@@ -195,3 +209,26 @@ describe "HTML dir=auto takes the first strong character (Chrome 159)":
         # No strong character (digits, punctuation) is ltr, not the rtl parent.
         val plain = render_html_to_pixels_with_viewport("<html><head><style>body { margin: 0; background-color: #ffffff; } .label { color: #111827; font-size: 8px; width: 96px; }</style></head><body><div class='label'>12 -</div></body></html>", 96, 32).pixel_data
         expect(_same(_render_auto("12 -", 1), plain)).to_equal(true)
+
+    it "AC-8: dir=auto skips nested dir=ltr/rtl/auto, <bdi>, and <textarea> subtrees (HTML 3.2.6.1)":
+        val he = "\u{5D0}\u{5D1}"
+        val skip_dir_rtl = "<div id='t' dir='auto'><span dir='rtl'>" + he + "</span>ABC</div>"
+        val skip_dir_ltr = "<div id='t' dir='auto'><span dir='ltr'>AB</span>" + he + "</div>"
+        val skip_dir_auto = "<div id='t' dir='auto'><span dir='auto'><b>" + he + "</b></span>ABC</div>"
+        val skip_bdi = "<div id='t' dir='auto'><bdi><span>" + he + "</span></bdi>ABC</div>"
+        val skip_textarea = "<div id='t' dir='auto'><textarea>" + he + "</textarea>ABC</div>"
+        val invalid_dir = "<div id='t' dir='auto'><span dir=' rtl '>" + he + "</span>ABC</div>"
+        expect(_label_direction_rtl(skip_dir_rtl)).to_equal(false)
+        expect(_label_direction_rtl(skip_dir_ltr)).to_equal(true)
+        expect(_label_direction_rtl(skip_dir_auto)).to_equal(false)
+        expect(_label_direction_rtl(skip_bdi)).to_equal(false)
+        expect(_label_direction_rtl(skip_textarea)).to_equal(false)
+        expect(_label_direction_rtl(invalid_dir)).to_equal(true)
+        if not file_exists(SANS):
+            return
+        val auto_bdi = _render_auto("<bdi>" + he + "</bdi>ABC", 1)
+        val ltr_bdi = render_html_to_pixels_with_viewport("<html><head><style>body { margin: 0; background-color: #ffffff; } .label { color: #111827; font-size: 8px; width: 96px; }</style></head><body><div class='label' dir='ltr'><bdi>" + he + "</bdi>ABC</div></body></html>", 96, 32).pixel_data
+        expect(_same(auto_bdi, ltr_bdi)).to_equal(true)
+        val auto_nested = _render_auto("<span dir='ltr'>AB</span>" + he, 1)
+        val rtl_nested = render_html_to_pixels_with_viewport("<html><head><style>body { margin: 0; background-color: #ffffff; } .label { color: #111827; font-size: 8px; width: 96px; }</style></head><body><div class='label' dir='rtl'><span dir='ltr'>AB</span>" + he + "</div></body></html>", 96, 32).pixel_data
+        expect(_same(auto_nested, rtl_nested)).to_equal(true)

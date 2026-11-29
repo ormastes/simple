@@ -21,6 +21,14 @@ use std.common.trace.observer_build_route_v1.{TraceBuildRouteKindV1, trace_build
 fn _run_sh(cmd_line: text) -> (text, text, i64):
     process_run("sh", ["-c", cmd_line])
 
+fn _win_line_index(src: text, needle: text) -> i64:
+    var idx = 0
+    for raw_line in src.split("\n"):
+        if raw_line.contains(needle):
+            return idx
+        idx = idx + 1
+    -1
+
 fn _make_temp_dir(name: text) -> text:
     val base = "build/tmp/" + name
     val (rm_out, rm_err, rm_code) = process_run("rm", ["-rf", base])
@@ -90,37 +98,60 @@ describe "REQ-HOST-DYN-WIN-001 Stage 3 Windows host-match static-primitive + dyn
         expect(formatted).to_contain("optional_static_backends_installed: false")
 
 describe "REQ-HOST-DYN-WIN-002 Phase 3/4 Windows path-check, dry-run, and cross-CPU refusal":
-    it "validates path-check and dry-run toolchain exports and refuses cross-CPU targets":
-        step("Run --path-check for windows-x86_64 mingw and msvc")
+    it "validates path-check and dry-run toolchain exports across build-phase3-phase4.shs (x86_64 spy vs aarch64 plain-debug) and refuses cross-CPU targets":
+        step("Run --path-check for windows-x86_64 mingw (Tier 1) and msvc with xray=1")
         val (pc_x64_gnu, pc_err_1, pc_code_1) = _run_sh(
-            "sh scripts/bootstrap/build-phase3-phase4.sh --path-check --phase=all --simulate-host=windows-x86_64 --win-config=mingw"
+            "sh scripts/bootstrap/build-phase3-phase4.shs --path-check --phase=all --simulate-host=windows-x86_64 --win-config=mingw"
         )
         expect(pc_code_1).to_equal(0)
-        expect(pc_x64_gnu).to_contain("PATH_SUMMARY|script=build-phase3-phase4.sh|platform=windows|cpu=x86_64|target=x86_64-pc-windows-gnu|actions=14|status=PASS")
+        expect(pc_x64_gnu).to_contain("PATH_SUMMARY|script=build-phase3-phase4.shs|platform=windows|cpu=x86_64|target=x86_64-pc-windows-gnu|actions=17|status=PASS")
+        expect(pc_x64_gnu).to_contain("step=compile-bootstrap-stage3|compile_mode=shard|link_mode=one-binary|xray=1|")
         expect(pc_x64_gnu).to_contain("step=verify-dynlib-units-no-extra-backends")
+        expect(pc_x64_gnu).to_contain("step=cli-debug-xray|compile_mode=shard|link_mode=one-binary|xray=1|release=0|")
+        expect(pc_x64_gnu).to_contain("step=dynlib-backends-debug|compile_mode=shard|link_mode=dynlib|xray=1|release=0|")
+        expect(pc_x64_gnu).to_contain("step=dynlib-backends-sanity|compile_mode=shard|link_mode=dynlib|xray=1|release=0|")
+        expect(pc_x64_gnu).to_contain("step=cli-release|compile_mode=shard|link_mode=one-binary|xray=0|release=1|")
+        expect(pc_x64_gnu).to_contain("step=dynlib-backends-release|compile_mode=shard|link_mode=dynlib|xray=0|release=1|")
+
+        val idx_dbg = _win_line_index(pc_x64_gnu, "step=cli-debug-xray|")
+        val idx_dyn_dbg = _win_line_index(pc_x64_gnu, "step=dynlib-backends-debug|")
+        val idx_dyn_san = _win_line_index(pc_x64_gnu, "step=dynlib-backends-sanity|")
+        val idx_rel = _win_line_index(pc_x64_gnu, "step=cli-release|")
+        val idx_dyn_rel = _win_line_index(pc_x64_gnu, "step=dynlib-backends-release|")
+        expect(idx_dbg).to_be_greater_than(-1)
+        expect(idx_dyn_dbg).to_be_greater_than(idx_dbg)
+        expect(idx_dyn_san).to_be_greater_than(idx_dyn_dbg)
+        expect(idx_rel).to_be_greater_than(idx_dyn_san)
+        expect(idx_dyn_rel).to_be_greater_than(idx_rel)
 
         val (pc_x64_msvc, pc_err_2, pc_code_2) = _run_sh(
-            "sh scripts/bootstrap/build-phase3-phase4.sh --path-check --phase=all --simulate-host=windows-x86_64 --win-config=msvc"
+            "sh scripts/bootstrap/build-phase3-phase4.shs --path-check --phase=all --simulate-host=windows-x86_64 --win-config=msvc"
         )
         expect(pc_code_2).to_equal(0)
-        expect(pc_x64_msvc).to_contain("PATH_SUMMARY|script=build-phase3-phase4.sh|platform=windows|cpu=x86_64|target=x86_64-pc-windows-msvc|actions=14|status=PASS")
+        expect(pc_x64_msvc).to_contain("PATH_SUMMARY|script=build-phase3-phase4.shs|platform=windows|cpu=x86_64|target=x86_64-pc-windows-msvc|actions=17|status=PASS")
+        expect(pc_x64_msvc).to_contain("step=compile-bootstrap-stage3|compile_mode=shard|link_mode=one-binary|xray=1|")
 
-        step("Run --path-check for windows-aarch64 mingw and msvc")
+        step("Run --path-check for windows-aarch64 mingw (Tier 1) and msvc (Tier 2) with plain-debug xray=0")
         val (pc_arm_gnu, pc_err_3, pc_code_3) = _run_sh(
-            "sh scripts/bootstrap/build-phase3-phase4.sh --path-check --phase=all --simulate-host=windows-aarch64 --win-config=mingw"
+            "sh scripts/bootstrap/build-phase3-phase4.shs --path-check --phase=all --simulate-host=windows-aarch64 --win-config=mingw"
         )
         expect(pc_code_3).to_equal(0)
-        expect(pc_arm_gnu).to_contain("PATH_SUMMARY|script=build-phase3-phase4.sh|platform=windows|cpu=aarch64|target=aarch64-pc-windows-gnu|actions=14|status=PASS")
+        expect(pc_arm_gnu).to_contain("PATH_SUMMARY|script=build-phase3-phase4.shs|platform=windows|cpu=aarch64|target=aarch64-pc-windows-gnu|actions=17|status=PASS")
+        expect(pc_arm_gnu).to_contain("step=compile-bootstrap-stage3|compile_mode=shard|link_mode=one-binary|xray=0|")
+        expect(pc_arm_gnu).to_contain("step=cli-debug-xray|compile_mode=shard|link_mode=one-binary|xray=0|release=0|")
+        expect(pc_arm_gnu).to_contain("step=dynlib-backends-debug|compile_mode=shard|link_mode=dynlib|xray=0|release=0|")
+        expect(pc_arm_gnu).to_contain("step=cli-release|compile_mode=shard|link_mode=one-binary|xray=0|release=1|")
 
         val (pc_arm_msvc, pc_err_4, pc_code_4) = _run_sh(
-            "sh scripts/bootstrap/build-phase3-phase4.sh --path-check --phase=all --simulate-host=windows-aarch64 --win-config=msvc"
+            "sh scripts/bootstrap/build-phase3-phase4.shs --path-check --phase=all --simulate-host=windows-aarch64 --win-config=msvc"
         )
         expect(pc_code_4).to_equal(0)
-        expect(pc_arm_msvc).to_contain("PATH_SUMMARY|script=build-phase3-phase4.sh|platform=windows|cpu=aarch64|target=aarch64-pc-windows-msvc|actions=14|status=PASS")
+        expect(pc_arm_msvc).to_contain("PATH_SUMMARY|script=build-phase3-phase4.shs|platform=windows|cpu=aarch64|target=aarch64-pc-windows-msvc|actions=17|status=PASS")
+        expect(pc_arm_msvc).to_contain("step=compile-bootstrap-stage3|compile_mode=shard|link_mode=one-binary|xray=0|")
 
-        step("Verify --dry-run emits CL=/TC and MSYS2_ENV_CONV_EXCL on msvc only")
+        step("Verify --dry-run emits CL=/TC and MSYS2_ENV_CONV_EXCL on msvc only and build-phase3-phase4.bat forwards to .shs")
         val (dr_x64_msvc, dr_err_1, dr_code_1) = _run_sh(
-            "sh scripts/bootstrap/build-phase3-phase4.sh --dry-run --phase=all --simulate-host=windows-x86_64 --win-config=msvc"
+            "sh scripts/bootstrap/build-phase3-phase4.shs --dry-run --phase=all --simulate-host=windows-x86_64 --win-config=msvc"
         )
         expect(dr_code_1).to_equal(0)
         expect(dr_x64_msvc).to_contain("WIN_CONFIG=msvc")
@@ -129,24 +160,29 @@ describe "REQ-HOST-DYN-WIN-002 Phase 3/4 Windows path-check, dry-run, and cross-
         expect(dr_x64_msvc).to_contain("TARGET=x86_64-pc-windows-msvc")
 
         val (dr_x64_gnu, dr_err_2, dr_code_2) = _run_sh(
-            "sh scripts/bootstrap/build-phase3-phase4.sh --dry-run --phase=all --simulate-host=windows-x86_64 --win-config=mingw"
+            "sh scripts/bootstrap/build-phase3-phase4.shs --dry-run --phase=all --simulate-host=windows-x86_64 --win-config=mingw"
         )
         expect(dr_code_2).to_equal(0)
         expect(dr_x64_gnu).to_contain("WIN_CONFIG=mingw")
         expect(dr_x64_gnu).to_contain("TARGET=x86_64-pc-windows-gnu")
+        expect(dr_x64_gnu).to_contain("P4_LINK_MODE=one-binary")
+        expect(dr_x64_gnu).to_contain("P4_NEEDED_BACKENDS=c,wasm,vulkan,cuda,hip,opencl,lean,lua,vhdl")
         expect(dr_x64_gnu.contains("export CL=\"/TC\"")).to_equal(false)
 
         val (dr_arm_msvc, dr_err_3, dr_code_3) = _run_sh(
-            "sh scripts/bootstrap/build-phase3-phase4.sh --dry-run --phase=all --simulate-host=windows-aarch64 --win-config=msvc"
+            "sh scripts/bootstrap/build-phase3-phase4.shs --dry-run --phase=all --simulate-host=windows-aarch64 --win-config=msvc"
         )
         expect(dr_code_3).to_equal(0)
         expect(dr_arm_msvc).to_contain("export CL=\"/TC\"")
         expect(dr_arm_msvc).to_contain("export MSYS2_ENV_CONV_EXCL=\"CL=\"")
         expect(dr_arm_msvc).to_contain("TARGET=aarch64-pc-windows-msvc")
 
+        val bat_wrapper = file_read("scripts/bootstrap/build-phase3-phase4.bat")
+        expect(bat_wrapper).to_contain("build-phase3-phase4.shs")
+
         step("Verify cross-CPU host-match refusal for aarch64-pc-windows-msvc on windows-x86_64")
         val (mis_out, mis_err, mis_code) = _run_sh(
-            "sh scripts/bootstrap/build-phase3-phase4.sh --path-check --phase=all --simulate-host=windows-x86_64 --target=aarch64-pc-windows-msvc"
+            "sh scripts/bootstrap/build-phase3-phase4.shs --path-check --phase=all --simulate-host=windows-x86_64 --target=aarch64-pc-windows-msvc"
         )
         expect(mis_code).to_be_greater_than(0)
         val combined_mis = mis_out + "\n" + mis_err
@@ -244,7 +280,7 @@ describe "REQ-HOST-DYN-WIN-004 Windows spy-debug routing and PE/DLL loader contr
             expect(route_msvc.kind).to_equal(TraceBuildRouteKindV1.WindowsLlvmFlagGuardCandidate)
             expect(route_msvc.backend).to_equal(TraceBackendV1.Llvm)
 
-        step("Verify trace_build_route_v1 currently rejects aarch64-pc-windows-msvc fail-closed (tracking gap)")
+        step("Verify trace_build_route_v1 currently rejects aarch64-pc-windows-msvc fail-closed (windows-aarch64 runs plain debug until ARM64 spy lands)")
         val r_arm = trace_build_route_v1("aarch64-pc-windows-msvc", TraceInstrumentationV1.Dynamic, TraceBackendV1.Llvm)
         expect(r_arm.is_err()).to_equal(true)
         if r_arm.is_err():

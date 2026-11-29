@@ -16,7 +16,7 @@ use std.gc_async_mut.gpu.browser_engine.layout_m14_types.{collapse_margins_signe
 use std.common.layout.text_metrics.{codepoint_cells, text_cell_width}
 use std.common.encoding.utf8.{text_codepoints}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style, renderer_default_style}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_int, grid_track_fr_micro}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_int, grid_track_fr_micro, build_child_index}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{text_pen_origin_reset, text_rest_pen_origin_reset, text_rest_pen_origin_restore, text_rest_pen_origin_record, g_text_rest_pen_origin_milli, box_frac_w_set, absolute_width_frac_milli, g_table_column_edge_frac_milli, text_pen_origin_restore, text_pen_origin_record, g_text_pen_origin_milli, inline_pen_err, inline_pen_err_carry_px, inline_item_width_err_milli, inline_item_width_err_milli_with_lead, INLINE_PEN_ERR_UNKNOWN, box_device_dx_record, form_control_tag, layout_unit_ceil_milli, nowrap_collapsed_lead_reset, nowrap_collapsed_lead_record, nowrap_collapsed_lead_milli_at, nowrap_collapsed_lead_px_at, nowrap_collapsed_lead_table_milli, nowrap_collapsed_lead_table_px, nowrap_collapsed_lead_restore, nowrap_collapsed_post_width_px, lead_space_exact_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{box_device_extra_h_at, box_device_inline_dy_record, button_label_centre_device_dy_record, text_line_rest_record, form_control_label_device_dy, form_control_line_frac_milli, absolute_margin_t, absolute_containing_width, inline_sole_text_run, box_frac_w_reset, item_frac_w_hand_over, box_frac_w_take, box_frac_w_at, BOX_FRAC_W_UNSET, flex_item_text_frac_delta_milli_px, text_run_exact_width_milli_px, box_device_extra_h_reset, box_device_top_px, box_device_extra_h_record, box_device_extra_w_record, select_device_extra_w, input_type_is_column_sized, form_control_device_extra_h, block_margin_milli, style_with_resolved_percent_margins, style_with_resolved_percent_padding, percent_padding_extra_w, vertical_margin_px_in, cursor_advance_px, cursor_advance_frac, text_device_dy_reset, text_device_dy_first_table, text_device_dy_rest_table, text_device_dy_restore, box_device_top_reset, box_device_top_record, box_device_top_record_milli, box_device_top_table, box_device_top_restore, box_device_top_shift, layout_device_scale, summary_marker_inline_milli, textarea_value_device_lines_record}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{authored_height_frac_milli, layout_root_font_px, svg_exact_content_size_milli}
@@ -571,6 +571,25 @@ fn flex_input_button_label_frac_delta_milli(node: HNode, st: Style, outer_w: i32
     val content_px = outer_w - flex_item_frame_w(st)
     val delta = label_milli - (content_px as i64) * 1000
     if delta > -1000 and delta < 1000: delta as i32 else: 0
+
+fn row_flex_item_min_outer_milli(node: HNode, cst: Style) -> i64:
+    val min_px_milli: i64 = (cst.min_width_px as i64) * 1000 + (if cst.min_width_milli > 0: cst.min_width_milli as i64 else: 0)
+    if node.has_widget_class or node.has_icon_image_class or cst.border_box:
+        min_px_milli
+    else:
+        min_px_milli + (flex_item_frame_w(cst) as i64) * 1000
+
+fn row_flex_auto_item_frac_delta_milli(
+    nodes: [HNode], styles: [Style], child_index: HtmlChildIndex,
+    fc: i32, cst: Style, intrinsic_w: i32
+) -> i32:
+    if cst.max_width_px > 0 and intrinsic_w >= css_outer_width(nodes[fc], cst, cst.max_width_px):
+        return 0
+    if nodes[fc].tag == "button":
+        return form_control_button_frac_delta_milli_px(nodes, styles, child_index, fc)
+    if nodes[fc].tag == "input" and input_button_label_text(nodes[fc]) != "":
+        return flex_input_button_label_frac_delta_milli(nodes[fc], cst, intrinsic_w)
+    flex_item_text_frac_delta_milli_px(nodes, styles, child_index, fc, cst, intrinsic_w)
 
 # The used outer width (milli-px) of a flex item sized by a px `width` that
 # has a sub-px part or is clamped by a px `max-width` (exact, LayoutUnit
@@ -1372,6 +1391,104 @@ fn inline_parent_containing_block(nodes: [HNode], styles: [Style], i: i32, posit
         explicit_h
     ]
 
+struct GridColumnResolution:
+    has_grid: bool
+    area_rects: [GridAreaRect]
+    explicit_rows: [i32]
+    grid_row_capacity: i32
+    explicit_column_count: i32
+    column_count: i32
+    placements: [i32]
+    columns_layout: GridTrackLayout
+    has_fr: bool
+    widths: [i32]
+
+fn _empty_grid_column_resolution(widths: [i32]) -> GridColumnResolution:
+    GridColumnResolution(
+        has_grid: false,
+        area_rects: [],
+        explicit_rows: [],
+        grid_row_capacity: 0,
+        explicit_column_count: 0,
+        column_count: 0,
+        placements: [],
+        columns_layout: GridTrackLayout(sizes: [], start_milli: [], end_milli: []),
+        has_fr: false,
+        widths: widths
+    )
+
+# Resolve a grid container's column track layout, placement table, and `has_fr`
+# flag from its authored style and children. Shared by layout and painted
+# percent-padding resolution so `auto` templates and implicit columns produce
+# identical track widths in both passes.
+fn resolve_grid_columns(
+    nodes: [HNode], styles: [Style], child_index: HtmlChildIndex,
+    i: i32, st: Style, iw: i32, widths: [i32]
+) -> GridColumnResolution:
+    if st.display != "grid":
+        return _empty_grid_column_resolution(widths)
+    val area_rects = grid_template_area_rects(st.grid_template_areas)
+    val grid_extents = grid_item_line_extents(styles, child_index, i, area_rects)
+    var grid_auto_template_n = grid_template_auto_track_count(st.grid_template_columns)
+    if grid_auto_template_n == 0 and st.grid_template_columns.trim() == "" and st.grid_auto_columns == "" and not st.grid_auto_flow_column:
+        grid_auto_template_n = if grid_extents[0] > 1: grid_extents[0] else: 1
+    if grid_auto_template_n == 0 and st.grid_template_columns.trim() == "auto" and (st.grid_auto_flow_column or st.grid_auto_columns != "" or grid_extents[0] > 1):
+        grid_auto_template_n = 1
+    var grid_explicit_layout = GridTrackLayout(sizes: [], start_milli: [], end_milli: [])
+    if grid_auto_template_n == 0:
+        grid_explicit_layout = grid_track_layout(st.grid_template_columns, iw, st.column_gap_px)
+    val grid_explicit_columns = grid_explicit_layout.sizes
+    if not (grid_auto_template_n > 0 or grid_explicit_columns.len() > 0 or st.grid_auto_columns != "" or st.grid_auto_flow_column):
+        return _empty_grid_column_resolution(widths)
+    val explicit_rows = grid_track_sizes(st.grid_template_rows, 0, st.row_gap_px)
+    val grid_child_count = child_index.child_count[i]
+    val grid_row_capacity = grid_child_count + explicit_rows.len() as i32 + 1
+    val grid_explicit_column_count = if grid_auto_template_n > 0: grid_auto_template_n else: grid_explicit_columns.len() as i32
+    val grid_flow_rows = if not st.grid_auto_flow_column:
+        grid_row_capacity
+    elif explicit_rows.len() as i32 > 0:
+        explicit_rows.len() as i32
+    elif grid_extents[1] < grid_row_capacity:
+        grid_extents[1]
+    else:
+        grid_row_capacity
+    var grid_placement_columns = if grid_extents[0] > grid_explicit_column_count: grid_extents[0] else: grid_explicit_column_count
+    if st.grid_auto_flow_column:
+        grid_placement_columns = grid_placement_columns + grid_child_count
+    val grid_placements = grid_item_placements(
+        styles, child_index, i, st, area_rects,
+        grid_placement_columns, grid_row_capacity, grid_flow_rows
+    )
+    var grid_column_count = grid_explicit_column_count
+    var grid_placement_index = 0
+    while grid_placement_index < grid_placements.len() as i32:
+        val placed_column_end = grid_placements[grid_placement_index + 1] + grid_placements[grid_placement_index + 3]
+        if grid_placements[grid_placement_index] >= 0 and placed_column_end > grid_column_count:
+            grid_column_count = placed_column_end
+        grid_placement_index = grid_placement_index + 4
+    val grid_columns_layout = if grid_auto_template_n > 0:
+        grid_explicit_auto_column_sizes(nodes, styles, child_index, i, st, grid_placements, grid_explicit_column_count, grid_column_count, iw, widths)
+    elif grid_column_count == grid_explicit_column_count:
+        grid_explicit_layout
+    else:
+        grid_column_sizes_with_implicit(
+            nodes, styles, child_index, i, st, grid_placements,
+            grid_explicit_column_count, grid_column_count, iw, widths
+        )
+    val grid_has_fr = st.grid_template_columns.contains("fr") or (grid_column_count > grid_explicit_column_count and st.grid_auto_columns.contains("fr"))
+    GridColumnResolution(
+        has_grid: true,
+        area_rects: area_rects,
+        explicit_rows: explicit_rows,
+        grid_row_capacity: grid_row_capacity,
+        explicit_column_count: grid_explicit_column_count,
+        column_count: grid_column_count,
+        placements: grid_placements,
+        columns_layout: grid_columns_layout,
+        has_fr: grid_has_fr,
+        widths: widths
+    )
+
 # Paint reads `styles[i]`, where a percent padding is still unresolved (px 0),
 # so every content-box reader (background-clip / -origin, a replaced element's
 # content box, a control's text inset, the overflow clip) saw padding 0.
@@ -1392,6 +1509,11 @@ pub fn web_styles_with_painted_percent_padding(nodes: [HNode], styles: [Style], 
         return styles
     # Parents precede their children in the node arena, so `out[p]` is final.
     var out: [Style] = []
+    var has_child_index = false
+    var child_index = HtmlChildIndex(first_child: [], next_sibling: [], child_count: [])
+    var painted_widths: [i32] = []
+    var last_grid_p: i32 = -1
+    var last_grid_res = _empty_grid_column_resolution([])
     var i = 0
     while i < styles.len() as i32:
         val st = styles[i]
@@ -1408,21 +1530,43 @@ pub fn web_styles_with_painted_percent_padding(nodes: [HNode], styles: [Style], 
                 p = nodes[p].parent as i32
             val pst = out[p]
             basis = bw[p] - pst.border_l - pst.border_r - pst.pad_l - pst.pad_r
-            val columns = if pst.display == "grid": grid_track_sizes(pst.grid_template_columns, basis, pst.column_gap_px) else: []
-            if columns.len() > 0:
-                # The tracks sit where `justify-content` put them (lead + widened gutters).
-                val justify = grid_justify_content_offsets(pst, columns, basis, pst.grid_template_columns.contains("fr"))
-                val gap = pst.column_gap_px + justify[1]
-                val left = bx[i] - bx[p] - pst.border_l - pst.pad_l - justify[0]
-                var column = 0
-                while column + 1 < columns.len() as i32 and grid_track_offset(columns, gap, column + 1) <= left:
-                    column = column + 1
-                var span = grid_placement_span(st.grid_column)
-                if st.grid_area != "":
-                    for rect in grid_template_area_rects(pst.grid_template_areas):
-                        if rect.area == st.grid_area:
-                            span = rect.col_span
-                basis = grid_track_span_size(columns, gap, column, span)
+            if pst.display == "grid":
+                if not has_child_index:
+                    child_index = build_child_index(nodes)
+                    painted_widths = neg_one_i32_list(nodes.len() as i32)
+                    has_child_index = true
+                if last_grid_p != p:
+                    last_grid_res = resolve_grid_columns(nodes, styles, child_index, p, pst, basis, painted_widths)
+                    painted_widths = last_grid_res.widths
+                    last_grid_p = p
+                val columns = last_grid_res.columns_layout.sizes
+                if last_grid_res.has_grid and columns.len() > 0:
+                    # The tracks sit where `justify-content` put them (lead + widened gutters).
+                    val justify = grid_justify_content_offsets(pst, columns, basis, last_grid_res.has_fr)
+                    val gap = pst.column_gap_px + justify[1]
+                    var column = -1
+                    var span = 1
+                    var gc = child_index.first_child[p]
+                    var gp = 0
+                    while gc >= 0 and gp + 3 < last_grid_res.placements.len() as i32:
+                        if gc == i:
+                            if last_grid_res.placements[gp] >= 0:
+                                column = last_grid_res.placements[gp + 1]
+                                span = last_grid_res.placements[gp + 3]
+                            break
+                        gp = gp + 4
+                        gc = child_index.next_sibling[gc]
+                    if column < 0:
+                        val left = bx[i] - bx[p] - pst.border_l - pst.pad_l - justify[0]
+                        column = 0
+                        while column + 1 < columns.len() as i32 and grid_track_offset(columns, gap, column + 1) <= left:
+                            column = column + 1
+                        span = grid_placement_span(st.grid_column)
+                        if st.grid_area != "":
+                            for rect in last_grid_res.area_rects:
+                                if rect.area == st.grid_area:
+                                    span = rect.col_span
+                    basis = grid_track_span_size(columns, gap, column, span)
         # A full copy: the layout clone behind style_with_resolved_percent_padding
         # keeps only what layout reads.
         val padded = style_with_resolved_percent_padding(st, if basis > 0: basis else: 0)
@@ -1719,6 +1863,10 @@ fn grid_explicit_auto_column_sizes(
             has_explicit_fr = true
         else:
             sizes[column] = parse_int(t)
+        column = column + 1
+    while column < explicit_count and column < column_count:
+        is_auto[column] = true
+        auto_count = auto_count + 1
         column = column + 1
     column = explicit_count
     while column < column_count:
@@ -2841,7 +2989,8 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                         form_control_intrinsic_content_device_w(node, st, cols, k_ctrl) -
                         k_ctrl * form_control_intrinsic_content_w(node, st, cols)
                     )
-            box_device_extra_w_record(nodes.len() as i32, i, control_extra_w)
+                if st.min_width_milli <= 0:
+                    box_device_extra_w_record(nodes.len() as i32, i, control_extra_w)
         # The one text a control shows in its own box -- a textarea's value, a
         # select's current option label -- is laid out in the content box so
         # paint can draw it. Nothing else below the control gets a box.
@@ -3260,80 +3409,25 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         )
     # A template with `auto` tracks is sized from its items once they are
     # placed (`grid_explicit_auto_column_sizes`); until then it stands as that
-    # many columns. ponytail: grids that also need implicit columns keep the
-    # block path they had, a lone `auto` template keeps it too, and a spanning
-    # item does not widen an auto track. Upgrade: size explicit + implicit
-    # tracks in one pass and spread spanning items (CSS Grid 12.5.2).
-    var area_rects: [GridAreaRect] = []
-    var grid_extents: [i32] = [1, 1]
-    var grid_auto_template_n = 0
-    var grid_explicit_layout = GridTrackLayout(sizes: [], start_milli: [], end_milli: [])
-    if st.display == "grid":
-        area_rects = grid_template_area_rects(st.grid_template_areas)
-        grid_extents = grid_item_line_extents(styles, child_index, i, area_rects)
-        grid_auto_template_n = grid_template_auto_track_count(st.grid_template_columns)
-        if grid_auto_template_n == 0 and st.grid_template_columns.trim() == "" and st.grid_auto_columns == "" and not st.grid_auto_flow_column:
-            grid_auto_template_n = if grid_extents[0] > 1: grid_extents[0] else: 1
-        if grid_auto_template_n == 0 and st.grid_template_columns.trim() == "auto" and (st.grid_auto_flow_column or st.grid_auto_columns != "" or grid_extents[0] > 1):
-            grid_auto_template_n = 1
-        if grid_auto_template_n == 0:
-            grid_explicit_layout = grid_track_layout(st.grid_template_columns, iw, st.column_gap_px)
-    val grid_explicit_columns = grid_explicit_layout.sizes
-    # Without a column template the grid still has columns when implicit ones
-    # are sized (`grid-auto-columns`) or made by the flow (`grid-auto-flow:
-    # column`); any other template-less grid stays on the block path below.
-    if st.display == "grid" and (grid_auto_template_n > 0 or grid_explicit_columns.len() > 0 or st.grid_auto_columns != "" or st.grid_auto_flow_column):
-        # Row `fr` tracks would need the container's resolved content height,
-        # which isn't generally known ahead of auto-height row sizing;
-        # available_w=0 here means an `fr` row track resolves to 0px rather
-        # than participating in flexible sizing (row-axis fr is out of scope
-        # for this simplification — see the bug doc above).
-        val explicit_rows = grid_track_sizes(st.grid_template_rows, 0, st.row_gap_px)
-        val grid_child_count = child_index.child_count[i]
-        val grid_row_capacity = (
-            grid_child_count + explicit_rows.len() as i32 + 1
-        )
-        # Implicit columns (CSS Grid 7.6): a definite column or a span past
-        # the template widens the row-flow grid; column flow fills
-        # `grid_flow_rows` rows per column and opens a column whenever they
-        # are full, so it is placed over one spare column per item and the
-        # grid keeps the columns it used.
-        val grid_explicit_column_count = if grid_auto_template_n > 0: grid_auto_template_n else: grid_explicit_columns.len() as i32
-        val grid_flow_rows = if not st.grid_auto_flow_column:
-            grid_row_capacity
-        elif explicit_rows.len() as i32 > 0:
-            explicit_rows.len() as i32
-        elif grid_extents[1] < grid_row_capacity:
-            grid_extents[1]
-        else:
-            grid_row_capacity
-        var grid_placement_columns = if grid_extents[0] > grid_explicit_column_count: grid_extents[0] else: grid_explicit_column_count
-        if st.grid_auto_flow_column:
-            grid_placement_columns = grid_placement_columns + grid_child_count
-        val grid_placements = grid_item_placements(
-            styles, child_index, i, st, area_rects,
-            grid_placement_columns, grid_row_capacity, grid_flow_rows
-        )
-        var grid_column_count = grid_explicit_column_count
+    # many columns. Without a column template the grid still has columns when
+    # implicit ones are sized (`grid-auto-columns`) or made by the flow
+    # (`grid-auto-flow: column`).
+    val grid_res = if st.display == "grid":
+        resolve_grid_columns(nodes, styles, child_index, i, st, iw, out_intrinsic_widths)
+    else:
+        _empty_grid_column_resolution(out_intrinsic_widths)
+    out_intrinsic_widths = grid_res.widths
+    if grid_res.has_grid:
+        val area_rects = grid_res.area_rects
+        val explicit_rows = grid_res.explicit_rows
+        val grid_row_capacity = grid_res.grid_row_capacity
+        val grid_explicit_column_count = grid_res.explicit_column_count
+        val grid_column_count = grid_res.column_count
+        val grid_placements = grid_res.placements
         var grid_placement_index = 0
-        while grid_placement_index < grid_placements.len() as i32:
-            val placed_column_end = grid_placements[grid_placement_index + 1] + grid_placements[grid_placement_index + 3]
-            if grid_placements[grid_placement_index] >= 0 and placed_column_end > grid_column_count:
-                grid_column_count = placed_column_end
-            grid_placement_index = grid_placement_index + 4
-        grid_placement_index = 0
-        val grid_columns_layout = if grid_auto_template_n > 0:
-            grid_explicit_auto_column_sizes(nodes, styles, child_index, i, st, grid_placements, grid_explicit_column_count, grid_column_count, iw, out_intrinsic_widths)
-        elif grid_column_count == grid_explicit_column_count:
-            grid_explicit_layout
-        else:
-            grid_column_sizes_with_implicit(
-                nodes, styles, child_index, i, st, grid_placements,
-                grid_explicit_column_count, grid_column_count, iw, out_intrinsic_widths
-            )
+        val grid_columns_layout = grid_res.columns_layout
         val grid_columns = grid_columns_layout.sizes
-        # Implicit `grid-auto-columns` tracks count as flexible only when the grid has them.
-        val grid_has_fr = st.grid_template_columns.contains("fr") or (grid_column_count > grid_explicit_column_count and st.grid_auto_columns.contains("fr"))
+        val grid_has_fr = grid_res.has_fr
         val grid_justify = grid_justify_content_offsets(st, grid_columns, iw, grid_has_fr)
         val grid_column_lead = grid_justify[0]
         val grid_column_gap = st.column_gap_px + grid_justify[1]
@@ -4097,10 +4191,12 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         var shrink_scaled_total = 0
         var shrink_has_auto = false
         var grow_definite_total = 0
+        var item_err_total: i64 = 0
         # Per ordered item: the automatic minimum of a zero-basis item, and
         # its final outer width once that is fixed (-1 while it still grows).
         var zero_floor_w: [i32] = [0; ordered_flex_child_count]
         var zero_fixed_w: [i32] = [-1; ordered_flex_child_count]
+        var definite_base_milli: [i64] = [0; ordered_flex_child_count]
         var shrink_base_w: [i32] = [0; ordered_flex_child_count]
         var shrink_floor_w: [i32] = [0; ordered_flex_child_count]
         var shrink_factor_w: [i32] = [0; ordered_flex_child_count]
@@ -4139,6 +4235,26 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     if pcst.flex_grow > 0:
                         grow_definite_total = grow_definite_total + pcst.flex_grow
                     sum_explicit = sum_explicit + base_w
+                    if zero_item:
+                        if pcst.flex_grow == 0:
+                            val exact_zero_m = flex_zero_basis_floor_milli(nodes, styles, child_index, ps, pcst, iw)
+                            item_err_total = item_err_total + (exact_zero_m - (base_w as i64) * 1000)
+                        else:
+                            definite_base_milli[ps_i] = (base_w as i64) * 1000
+                    else:
+                        var exact_base_m: i64 = (base_w as i64) * 1000
+                        if pcst.width_px < 0:
+                            exact_base_m = flex_item_percent_used_outer_milli(nodes[ps], styles[ps], iw)
+                        else:
+                            val px_m = flex_item_px_used_outer_milli(nodes[ps], pcst)
+                            if px_m >= 0:
+                                exact_base_m = px_m
+                        if pcst.min_width_px > 0 or pcst.min_width_milli > 0:
+                            val min_outer_m = row_flex_item_min_outer_milli(nodes[ps], pcst)
+                            if exact_base_m < min_outer_m:
+                                exact_base_m = min_outer_m
+                        item_err_total = item_err_total + (exact_base_m - (base_w as i64) * 1000)
+                        definite_base_milli[ps_i] = exact_base_m
                     # A zero-basis item is never shrunk below its floor, so
                     # it takes no part in sharing a deficit.
                     val shrink_factor = if pcst.flex_shrink > 0 and not zero_item: pcst.flex_shrink else: 0
@@ -4163,6 +4279,13 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     if intrinsic_w > 0 and pcst.flex_grow == 0:
                         base_w = intrinsic_w
                         sum_explicit = sum_explicit + base_w
+                        val auto_delta_m = row_flex_auto_item_frac_delta_milli(nodes, styles, child_index, ps, pcst, intrinsic_w)
+                        var exact_auto_m: i64 = (intrinsic_w as i64) * 1000 + (auto_delta_m as i64)
+                        if pcst.min_width_px > 0 or pcst.min_width_milli > 0:
+                            val min_outer_m = row_flex_item_min_outer_milli(nodes[ps], pcst)
+                            if exact_auto_m < min_outer_m:
+                                exact_auto_m = min_outer_m
+                        item_err_total = item_err_total + (exact_auto_m - (base_w as i64) * 1000)
                         val shrink_factor = if pcst.flex_shrink > 0: pcst.flex_shrink else: 0
                         shrink_scaled_total = shrink_scaled_total + (shrink_factor * base_w)
                         if shrink_factor > 0:
@@ -4224,6 +4347,8 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                             zero_fixed_w[zk] = zero_floor_w[zk]
                             sum_explicit = sum_explicit + zero_floor_w[zk] - zframe
                             grow_definite_total = grow_definite_total - zst.flex_grow
+                            val exact_zf_m = flex_zero_basis_floor_milli(nodes, styles, child_index, zc, zst, iw)
+                            item_err_total = item_err_total + (exact_zf_m - (zero_floor_w[zk] as i64) * 1000)
                             zero_changed = true
                         elif zmax < zshare:
                             zero_fixed_w[zk] = zmax
@@ -4234,14 +4359,21 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         val main_free_space = iw - sum_explicit - gaps_total
         val shrink_deficit = if sum_explicit + gaps_total > iw: sum_explicit + gaps_total - iw else: 0
         var auto_avail = iw - sum_explicit - gaps_total
+        val exact_free_milli_all: i64 = (main_free_space as i64) * 1000 - (margin_err_total as i64) - item_err_total
         # CSS Flexbox 9.7: positive free space is shared among ALL growing
         # items in proportion to flex-grow. The part that goes to the items
         # with a definite base size is set aside here; the auto-size growing
         # items split what is left.
         var definite_grow_space = 0
-        if shrink_deficit == 0 and main_free_space > 0 and grow_definite_total > 0:
-            definite_grow_space = main_free_space * grow_definite_total / (grow_definite_total + auto_weight)
-            auto_avail = auto_avail - definite_grow_space
+        var definite_grow_space_milli: i64 = 0
+        if shrink_deficit == 0 and grow_definite_total > 0 and (main_free_space > 0 or exact_free_milli_all > 0):
+            if main_free_space > 0:
+                definite_grow_space = main_free_space * grow_definite_total / (grow_definite_total + auto_weight)
+                auto_avail = auto_avail - definite_grow_space
+            val margin_via_grow_err = margin_has_frac and main_free_space > 0 and (main_free_space as i64) * 1000 >= (margin_err_total as i64)
+            val grow_free_milli: i64 = if margin_via_grow_err: (main_free_space as i64) * 1000 - item_err_total else: exact_free_milli_all
+            if grow_free_milli > 0:
+                definite_grow_space_milli = grow_free_milli * (grow_definite_total as i64) / ((grow_definite_total + auto_weight) as i64)
         if auto_avail < auto_weight:
             auto_avail = auto_weight
         val distributable_space = if (
@@ -4366,7 +4498,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         var flex_weight_used = 0
         var flex_width_assigned = 0
         var grow_definite_used = 0
-        var grow_definite_assigned = 0
+        var grow_definite_assigned_milli: i64 = 0
         var shrink_scaled_used = 0
         var shrink_width_assigned = 0
         val int_shrink_resolved_w: [i32] = if shrink_deficit > 0 and shrink_scaled_total > 0 and sum_shrink_base_w > 0:
@@ -4454,14 +4586,18 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 # layout box (an input button at k > 1 already paints its device
                 # width, `inline_control_device_delta_milli`).
                 var item_carry_only_milli = 0
-                if definite_grow_space > 0 and cst.flex_grow > 0 and zero_fixed_w[fc_i] < 0 and (flex_item_definite_base_w(nodes[fc], cst, iw) > 0 or flex_item_zero_basis(cst)):
-                    # Cumulative share rounded to the NEAREST pixel, so item edges
-                    # land where Chrome rounds them (400 / 3: 0, 133, 267).
-                    val grow_share_after = (definite_grow_space * (grow_definite_used + cst.flex_grow) + grow_definite_total / 2) / grow_definite_total
-                    grown_outer_w = flex_item_definite_base_w(nodes[fc], cst, iw) + grow_share_after - grow_definite_assigned
+                if definite_grow_space_milli > 0 and cst.flex_grow > 0 and zero_fixed_w[fc_i] < 0 and (flex_item_definite_base_w(nodes[fc], cst, iw) > 0 or flex_item_zero_basis(cst)):
+                    # Cumulative share rounded to the NEAREST milli-px, so item edges
+                    # land where Chrome LayoutUnits put them (400 / 3: 0, 133.333, 266.667).
+                    val grow_share_after_milli: i64 = (definite_grow_space_milli * ((grow_definite_used + cst.flex_grow) as i64) + (grow_definite_total as i64) / 2) / (grow_definite_total as i64)
+                    val exact_grown_milli: i64 = definite_base_milli[fc_i] + grow_share_after_milli - grow_definite_assigned_milli
+                    grown_outer_w = (exact_grown_milli / 1000) as i32
+                    if grown_outer_w < 1:
+                        grown_outer_w = 1
+                    item_frac_delta_milli = (exact_grown_milli - (grown_outer_w as i64) * 1000) as i32
                     grow_definite_used = grow_definite_used + cst.flex_grow
                     grow_w_item = cst.flex_grow
-                    grow_definite_assigned = grow_share_after
+                    grow_definite_assigned_milli = grow_share_after_milli
                     remaining_w = grown_outer_w
                     force_used_w = true
                 elif flex_item_zero_basis(cst):
@@ -4523,20 +4659,11 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     val intrinsic_w = intrinsic.width
                     if intrinsic_w > 0:
                         remaining_w = intrinsic_w
-                        # A max-width that clamps the item leaves it that
-                        # whole width: no label remainder (Chrome 159: a
-                        # `max-width:10%` button in a 390 px row is 39 px).
-                        if cst.max_width_px > 0 and intrinsic_w >= css_outer_width(nodes[fc], cst, cst.max_width_px):
-                            item_frac_delta_milli = 0
-                        elif nodes[fc].tag == "button":
-                            item_frac_delta_milli = form_control_button_frac_delta_milli_px(nodes, styles, child_index, fc)
-                        elif nodes[fc].tag == "input" and input_button_label_text(nodes[fc]) != "":
-                            if layout_device_scale() > 1:
-                                item_carry_only_milli = flex_input_button_label_frac_delta_milli(nodes[fc], cst, intrinsic_w)
-                            else:
-                                item_frac_delta_milli = flex_input_button_label_frac_delta_milli(nodes[fc], cst, intrinsic_w)
+                        val auto_frac_delta = row_flex_auto_item_frac_delta_milli(nodes, styles, child_index, fc, cst, intrinsic_w)
+                        if nodes[fc].tag == "input" and input_button_label_text(nodes[fc]) != "" and layout_device_scale() > 1:
+                            item_carry_only_milli = auto_frac_delta
                         else:
-                            item_frac_delta_milli = flex_item_text_frac_delta_milli_px(nodes, styles, child_index, fc, cst, intrinsic_w)
+                            item_frac_delta_milli = auto_frac_delta
                     elif auto_weight > 0:
                         val grow = 1
                         val cumulative_target = (auto_avail * (flex_weight_used + grow) + auto_weight - 1) / auto_weight
@@ -4602,8 +4729,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 # Width floor the free-space give-back below must not cut into.
                 var w_floor_milli: i64 = 1000
                 if cst.min_width_px > 0 or cst.min_width_milli > 0:
-                    val min_px_milli: i64 = (cst.min_width_px as i64) * 1000 + (if cst.min_width_milli > 0: cst.min_width_milli as i64 else: 0)
-                    val min_w_outer_milli = if nodes[fc].has_widget_class or nodes[fc].has_icon_image_class or cst.border_box: min_px_milli else: min_px_milli + ((cst.pad_l + cst.pad_r + cst.border_l + cst.border_r) as i64) * 1000
+                    val min_w_outer_milli = row_flex_item_min_outer_milli(nodes[fc], cst)
                     if (remaining_w as i64) * 1000 + (item_frac_delta_milli as i64) - (shrink_share_milli as i64) < min_w_outer_milli:
                         val exact_left_floor = (cx as i64) * 1000 + (frac_adj_milli as i64)
                         val snapped_min_w = if layout_device_scale() == 1: (((exact_left_floor + min_w_outer_milli + 500) / 1000) - ((exact_left_floor + 500) / 1000)) as i32 else: ((min_w_outer_milli + 999) / 1000) as i32
@@ -4714,7 +4840,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                             draw_w = 1
                         frac_snapped = true
                         val k = layout_device_scale()
-                        if k > 1 and (plain_button_item or cst.width_px < 0 or px_exact_item or ((margin_frac_row or cst.min_width_milli > 0) and not form_control_tag(nodes[fc].tag))):
+                        if k > 1 and (plain_button_item or cst.width_px < 0 or px_exact_item or cst.flex_grow > 0 or cst.min_width_milli > 0 or (margin_frac_row and not form_control_tag(nodes[fc].tag))):
                             box_device_extra_w_record(nodes.len() as i32, fc, box_device_top_px(exact_right_milli * k) - box_device_top_px(exact_left_milli * k) - k * draw_w)
                 # Fractional block-axis start (Chrome LayoutUnit): a plainly placed item
                 # starts at the container start fraction plus its top margin in milli-px,

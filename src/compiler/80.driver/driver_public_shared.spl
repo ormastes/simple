@@ -2,7 +2,8 @@ use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use compiler.common.driver_core_types.{CompileResult}
 use compiler.driver.driver_public_header_parse.{find_matching_close_paren, split_top_level_params}
 use compiler.backend.callback_trampoline.{is_callback_type, build_callback_typedef, emit_callback_typedef, CallbackTypedef}
-use std.io_runtime.{file_read_nullable, env_get_nullable, env_set, process_run, get_args}
+use std.io_runtime.{file_read_nullable, env_get_nullable, env_set, process_run}
+use std.io_runtime.{get_args, dir_list_or_empty}
 use std.nogc_sync_mut.spec.engine_probe.{self_exe_path}
 
 extern fn rt_file_exists(path: text) -> bool
@@ -71,9 +72,18 @@ fn _build_wrapped_shared_library(path: text, output: text, parsed: SharedExports
     if not file_atomic_write(wrapper_cpp, wrapper_source):
         return CompileResult.RuntimeError("failed to write wrapper source: {wrapper_cpp}")
 
+    var cxx = "c++"
+    if is_dll:
+        cxx = _find_windows_gnu_cxx()
+        if cxx == "":
+            rt_file_delete(wrapper_cpp)
+            val err_res = _resolve_windows_gnu_cxx()
+            val diag = if err_res.diagnostic != "": err_res.diagnostic else: "Windows GNU C++ driver not found"
+            return CompileResult.RuntimeError(diag)
+
     val (stdout, stderr, exit_code) = if is_dll:
         # PE: link the core through its import library; no -l:, no rpath.
-        process_run("clang++", [
+        process_run(cxx, [
             "--target=x86_64-pc-windows-gnu",
             "-std=c++14",
             "-shared",
@@ -104,14 +114,29 @@ fn _build_wrapped_shared_library(path: text, output: text, parsed: SharedExports
         return CompileResult.RuntimeError("wrapper shared library build reported success but did not create output: {output}")
     CompileResult.RuntimeError(combined)
 
+pub fn native_shared_library_compile_args(path: text, output: text, windows_abi: text, linker_flavor: text) -> [text]:
+    var args = ["compile", path, "--native", "--shared", "--strip"]
+    if output.ends_with(".dll"):
+        if windows_abi.trim() != "msvc" and linker_flavor.trim() != "msvc":
+            args = args.push("--target=x86_64-pc-windows-gnu")
+    args = args.push("-o")
+    args = args.push(output)
+    args
+
 fn _build_native_shared_library(path: text, output: text) -> CompileResult:
     val simple_bin = find_simple_binary()
     val guard_error = check_compile_delegation_guard("shared library build", simple_bin)
     if guard_error != "":
         return CompileResult.RuntimeError(guard_error)
-    val prev_marker = env_get_nullable("SIMPLE_COMPILE_DELEGATED") ?? ""
+    val prev_marker = _env_nonempty("SIMPLE_COMPILE_DELEGATED")
     mark_compile_delegated()
-    val (stdout, stderr, exit_code) = process_run(simple_bin, ["compile", path, "--native", "--shared", "--strip", "-o", output])
+    val args = native_shared_library_compile_args(
+        path,
+        output,
+        _env_nonempty("SIMPLE_WINDOWS_ABI"),
+        _env_nonempty("SIMPLE_LINKER_FLAVOR")
+    )
+    val (stdout, stderr, exit_code) = process_run(simple_bin, args)
     env_set("SIMPLE_COMPILE_DELEGATED", prev_marker)
     val combined = clean_child_output(stdout, stderr)
     if exit_code == 0 and rt_file_exists(output):
@@ -388,10 +413,16 @@ fn _emit_wrapper_cpp(parsed: SharedExports) -> text:
     lines = lines.push("#include <stdlib.h>")
     lines = lines.push("#include <string.h>")
     lines = lines.push("")
+    lines = lines.push("#ifdef _WIN32")
+    lines = lines.push("#define SPL_EXPORT __declspec(dllexport)")
+    lines = lines.push("#else")
+    lines = lines.push("#define SPL_EXPORT")
+    lines = lines.push("#endif")
+    lines = lines.push("")
     lines = lines.push("extern \"C\" {")
     lines = lines.push("struct spl_error_t { const char* message; int32_t code; };")
-    lines = lines.push("const char* spl_error_message(const spl_error_t* err) { return err ? err->message : \"\"; }")
-    lines = lines.push("void spl_error_free(spl_error_t* err) { if (!err) return; free((void*)err->message); free(err); }")
+    lines = lines.push("SPL_EXPORT const char* spl_error_message(const spl_error_t* err) { return err ? err->message : \"\"; }")
+    lines = lines.push("SPL_EXPORT void spl_error_free(spl_error_t* err) { if (!err) return; free((void*)err->message); free(err); }")
     lines = lines.push("static spl_error_t* spl_make_error(const char* msg) {")
     lines = lines.push("  spl_error_t* err = (spl_error_t*)malloc(sizeof(spl_error_t));")
     lines = lines.push("  if (!err) return nullptr;")
@@ -403,8 +434,8 @@ fn _emit_wrapper_cpp(parsed: SharedExports) -> text:
     lines = lines.push("  err->code = 1;")
     lines = lines.push("  return err;")
     lines = lines.push("}")
-    lines = lines.push("void spl_library_init(void) {}")
-    lines = lines.push("void spl_library_shutdown(void) {}")
+    lines = lines.push("SPL_EXPORT void spl_library_init(void) {}")
+    lines = lines.push("SPL_EXPORT void spl_library_shutdown(void) {}")
     lines = lines.push("")
 
     val callback_typedefs = _collect_shared_callback_typedefs(parsed)
@@ -470,7 +501,7 @@ fn _emit_forward_wrapper(lines: [text], fn_item: SharedFn) -> [text]:
         "spl_" + fn_item.name
     else:
         fn_item.name
-    lines = lines.push(ret_ty + " " + export_name + "(" + params_text + ") {")
+    lines = lines.push("SPL_EXPORT " + ret_ty + " " + export_name + "(" + params_text + ") {")
     if ret_ty == "void":
         if fn_item.body_expr != "":
             lines = lines.push("  " + fn_item.body_expr + ";")
@@ -488,7 +519,7 @@ fn _emit_result_wrapper(lines: [text], fn_item: SharedFn) -> [text]:
     for param in fn_item.params:
         params = params.push(_cpp_type(param.type_name) + " " + param.name)
     params = params.push("spl_error_t** err_out")
-    lines = lines.push(ok_type + " " + fn_item.name + "(" + params.join(", ") + ") {")
+    lines = lines.push("SPL_EXPORT " + ok_type + " " + fn_item.name + "(" + params.join(", ") + ") {")
     lines = lines.push("  if (err_out) *err_out = nullptr;")
     lines = lines.push("  if (" + fn_item.result_error_expr + ") {")
     lines = lines.push("    if (err_out) *err_out = spl_make_error(\"" + _escape_cpp(fn_item.result_error_message) + "\");")
@@ -505,12 +536,12 @@ fn _emit_class_wrappers(lines: [text], class_item: SharedClass) -> [text]:
 
     val create_method = _find_method(class_item.methods, "create")
     if create_method.name != "":
-        lines = lines.push(handle_ty + " " + prefix + "_create(void) {")
+        lines = lines.push("SPL_EXPORT " + handle_ty + " " + prefix + "_create(void) {")
         lines = lines.push("  return (" + handle_ty + ")core_" + class_item.name + "_create();")
         lines = lines.push("}")
         lines = lines.push("")
 
-    lines = lines.push("void " + prefix + "_destroy(" + handle_ty + " self) {")
+    lines = lines.push("SPL_EXPORT void " + prefix + "_destroy(" + handle_ty + " self) {")
     lines = lines.push("  (void)self;")
     lines = lines.push("}")
     lines = lines.push("")
@@ -521,7 +552,7 @@ fn _emit_class_wrappers(lines: [text], class_item: SharedClass) -> [text]:
         val ret_ty = _cpp_type(method.return_type)
         val params_text = _named_param_text(method.params, true)
         val args_text = _arg_names(method.params, true)
-        lines = lines.push(ret_ty + " " + prefix + "_" + method.name + "(" + params_text + ") {")
+        lines = lines.push("SPL_EXPORT " + ret_ty + " " + prefix + "_" + method.name + "(" + params_text + ") {")
         if ret_ty == "void":
             lines = lines.push("  core_" + class_item.name + "_" + method.name + "(" + args_text + ");")
         else:
@@ -623,6 +654,191 @@ fn _dll_import_library(dll: text) -> text:
 fn _is_simple_driver_binary(path: text) -> bool:
     val name = _file_name(path.replace("\\", "/"))
     name == "simple" or name == "simple.exe"
+
+# Import library the linker writes beside a PE DLL: dir/libfoo.dll -> dir/foo.lib
+# (same rule as gnu_pe_import_library_path in the seed linker).
+fn _dll_import_library(dll: text) -> text:
+    val parent = _parent_dir(dll)
+    var base = _basename_without_ext(_file_name(dll))
+    if base.starts_with("lib") and base.byte_len() > 3:
+        base = base.substring(3)
+    if parent == ".":
+        return base + ".lib"
+    parent + "/" + base + ".lib"
+
+# --- Windows GNU C++ driver selection for wrapped DLL builds -----------------
+
+struct WindowsGnuCxxProbeResult:
+    path: text
+    diagnostic: text
+
+pub fn windows_gnu_cxx_normalize_path(path: text) -> text:
+    var out = path.replace("\\", "/")
+    if out.byte_len() >= 3 and out.starts_with("/"):
+        val drive = out.substring(1, 2)
+        if "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".contains(drive) and out.substring(2, 3) == "/":
+            out = drive + ":" + out.substring(2)
+    while out.byte_len() > 1 and out.ends_with("/") and not out.ends_with(":/"):
+        out = out.substring(0, out.byte_len() - 1)
+    out
+
+fn _join_path(dir: text, child: text) -> text:
+    if dir == "":
+        return child
+    if dir.ends_with("/"):
+        return dir + child
+    dir + "/" + child
+
+# reason: Windows GNU C++ driver probe helper exported for unit specs
+@allow(primitive_api)
+pub fn windows_gnu_cxx_triple_is_msvc(triple: text) -> bool:
+    triple.replace("\r", "").trim().ends_with("-msvc")
+
+# reason: Windows GNU C++ driver probe helper exported for unit specs
+@allow(primitive_api)
+pub fn windows_gnu_cxx_is_usable_triple(exit_code: i64, triple: text) -> bool:
+    exit_code == 0 and triple.replace("\r", "").trim() != "" and not windows_gnu_cxx_triple_is_msvc(triple)
+
+pub fn windows_gnu_cxx_env_dirs(simple_llvm_bin: text, simple_llvm_mingw_root: text, simple_mingw_root: text, llvm_mingw_root: text) -> [text]:
+    var dirs: [text] = []
+    if simple_llvm_bin.trim() != "":
+        val d = windows_gnu_cxx_normalize_path(simple_llvm_bin.trim())
+        dirs = dirs.push(d)
+    if simple_llvm_mingw_root.trim() != "":
+        val d = _join_path(windows_gnu_cxx_normalize_path(simple_llvm_mingw_root.trim()), "bin")
+        if not dirs.contains(d):
+            dirs = dirs.push(d)
+    if simple_mingw_root.trim() != "":
+        val d = _join_path(windows_gnu_cxx_normalize_path(simple_mingw_root.trim()), "bin")
+        if not dirs.contains(d):
+            dirs = dirs.push(d)
+    if llvm_mingw_root.trim() != "":
+        val d = _join_path(windows_gnu_cxx_normalize_path(llvm_mingw_root.trim()), "bin")
+        if not dirs.contains(d):
+            dirs = dirs.push(d)
+    dirs
+
+pub fn windows_gnu_cxx_home_bin_dirs(home: text, entries: [text]) -> [text]:
+    val trimmed_home = home.trim()
+    if trimmed_home == "":
+        return []
+    val norm_home = windows_gnu_cxx_normalize_path(trimmed_home)
+    var names: [text] = []
+    for e in entries:
+        val n = e.replace("\r", "").trim()
+        if n.starts_with("llvm-mingw-") and n.ends_with("-ucrt-x86_64"):
+            var i = 0
+            while i < names.len() and names[i] > n:
+                i = i + 1
+            names.insert(i, n)
+    var dirs: [text] = []
+    for n in names:
+        dirs = dirs.push(_join_path(norm_home, ".simple/toolchains/" + n + "/bin"))
+    dirs
+
+pub fn windows_gnu_cxx_path_candidates() -> [text]:
+    ["x86_64-w64-mingw32-clang++", "clang++"]
+
+pub fn windows_gnu_cxx_where_lines(stdout: text) -> [text]:
+    var hits: [text] = []
+    for raw in stdout.split("\n"):
+        val trimmed = raw.replace("\r", "").trim()
+        if trimmed == "":
+            continue
+        val norm = windows_gnu_cxx_normalize_path(trimmed)
+        if not hits.contains(norm):
+            hits = hits.push(norm)
+    hits
+
+pub fn windows_gnu_cxx_not_found_diagnostic(checked: [text], msvc_only: [text]) -> text:
+    val checked_list = if checked.len() > 0: checked.join(", ") else: "<none>"
+    if msvc_only.len() > 0:
+        return "Windows GNU C++ driver not found: only MSVC-targeted LLVM found (" + msvc_only.join(", ") + "); checked: " + checked_list + ". Install llvm-mingw UCRT under ~/.simple/toolchains/llvm-mingw-*-ucrt-x86_64 or set CXX / SIMPLE_LLVM_BIN / SIMPLE_LLVM_MINGW_ROOT / SIMPLE_MINGW_ROOT / LLVM_MINGW_ROOT."
+    "Windows GNU C++ driver not found; checked: " + checked_list + ". Install llvm-mingw UCRT under ~/.simple/toolchains/llvm-mingw-*-ucrt-x86_64 or set CXX / SIMPLE_LLVM_BIN / SIMPLE_LLVM_MINGW_ROOT / SIMPLE_MINGW_ROOT / LLVM_MINGW_ROOT."
+
+fn _env_nonempty(name: text) -> text:
+    if val raw = env_get_nullable(name):
+        return raw.trim()
+    ""
+
+fn _probe_windows_gnu_cxx_candidate(candidate: text) -> i64:
+    val (out, _err, code) = process_run(candidate, ["-dumpmachine"])
+    if windows_gnu_cxx_is_usable_triple(code, out):
+        return 1
+    if code == 0 and windows_gnu_cxx_triple_is_msvc(out):
+        return -1
+    0
+
+fn _resolve_windows_gnu_cxx() -> WindowsGnuCxxProbeResult:
+    var checked: [text] = []
+    var msvc_only: [text] = []
+
+    val cxx_env = _env_nonempty("CXX")
+    if cxx_env != "":
+        val candidate = windows_gnu_cxx_normalize_path(cxx_env)
+        checked = checked.push(candidate)
+        val verdict = _probe_windows_gnu_cxx_candidate(candidate)
+        if verdict == 1:
+            return WindowsGnuCxxProbeResult(path: candidate, diagnostic: "")
+        if verdict == -1:
+            msvc_only = msvc_only.push(candidate)
+
+    val env_dirs = windows_gnu_cxx_env_dirs(
+        _env_nonempty("SIMPLE_LLVM_BIN"),
+        _env_nonempty("SIMPLE_LLVM_MINGW_ROOT"),
+        _env_nonempty("SIMPLE_MINGW_ROOT"),
+        _env_nonempty("LLVM_MINGW_ROOT")
+    )
+    for dir in env_dirs:
+        val candidate = _join_path(dir, "clang++.exe")
+        checked = checked.push(candidate)
+        if rt_file_exists(candidate):
+            val verdict = _probe_windows_gnu_cxx_candidate(candidate)
+            if verdict == 1:
+                return WindowsGnuCxxProbeResult(path: candidate, diagnostic: "")
+            if verdict == -1:
+                msvc_only = msvc_only.push(candidate)
+
+    var home = _env_nonempty("USERPROFILE")
+    if home == "":
+        home = _env_nonempty("HOME")
+    if home != "":
+        val norm_home = windows_gnu_cxx_normalize_path(home)
+        val toolchains_root = _join_path(norm_home, ".simple/toolchains")
+        val entries = dir_list_or_empty(toolchains_root)
+        val home_dirs = windows_gnu_cxx_home_bin_dirs(norm_home, entries)
+        for dir in home_dirs:
+            val candidate = _join_path(dir, "clang++.exe")
+            checked = checked.push(candidate)
+            if rt_file_exists(candidate):
+                val verdict = _probe_windows_gnu_cxx_candidate(candidate)
+                if verdict == 1:
+                    return WindowsGnuCxxProbeResult(path: candidate, diagnostic: "")
+                if verdict == -1:
+                    msvc_only = msvc_only.push(candidate)
+
+    for cand in windows_gnu_cxx_path_candidates():
+        val (where_out, _where_err, where_code) = process_run("where", [cand])
+        val hits = if where_code == 0: windows_gnu_cxx_where_lines(where_out) else: []
+        val candidates = if hits.len() > 0: hits else: [cand]
+        for resolved in candidates:
+            checked = checked.push(resolved)
+            val verdict = _probe_windows_gnu_cxx_candidate(resolved)
+            if verdict == 1:
+                return WindowsGnuCxxProbeResult(path: resolved, diagnostic: "")
+            if verdict == -1:
+                msvc_only = msvc_only.push(resolved)
+
+    WindowsGnuCxxProbeResult(
+        path: "",
+        diagnostic: windows_gnu_cxx_not_found_diagnostic(checked, msvc_only)
+    )
+
+pub fn _find_windows_gnu_cxx() -> text:
+    val res = _resolve_windows_gnu_cxx()
+    if res.path == "" and res.diagnostic != "":
+        print res.diagnostic
+    res.path
 
 pub fn find_simple_binary() -> text:
     val env_bin = env_get_nullable("SIMPLE_BINARY") ?? ""

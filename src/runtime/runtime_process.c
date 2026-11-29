@@ -1864,6 +1864,11 @@ SplArray* rt_process_pinned_executable_sha256_value(int64_t handle) {
     return NULL;
 }
 
+SplArray* rt_process_pinned_executable_producer_sha256_value(int64_t handle) {
+    (void)handle;
+    return NULL;
+}
+
 bool rt_process_close_pinned_executable(int64_t handle) {
     (void)handle;
     return false;
@@ -2265,6 +2270,11 @@ bool rt_process_close_pinned_executable_owned(int64_t handle) {
     return false;
 }
 SplArray* rt_process_pinned_executable_sha256_value(int64_t handle) {
+    (void)handle;
+    return NULL;
+}
+
+SplArray* rt_process_pinned_executable_producer_sha256_value(int64_t handle) {
     (void)handle;
     return NULL;
 }

@@ -1,6 +1,6 @@
 # Backend Host Static + DynLib Policy (BSD)
 
-Status: **Verified PASS on macOS arm64 (`4 examples, 0 failures`, `outcome=OK`)**.
+Status: **Updated 2026-11-29 (Unified `.shs`, `actions=17`, Priority Tier 2 Plain-Debug `xray=0` Until Tier 2 Spy)** — pending shared runner execution.
 
 | Tests | Executed | Passed | Failed | Skipped | Blocked | Dropped |
 |------:|---------:|-------:|-------:|--------:|--------:|--------:|
@@ -8,7 +8,7 @@ Status: **Verified PASS on macOS arm64 (`4 examples, 0 failures`, `outcome=OK`)*
 
 ## Purpose and audience
 
-This operator-facing SPipe scenario manual documents the executable system verification for host-only static backend composition, Stage 3/4 dynamic-library build policy, opt-in backend provider admission, and BSD (`FreeBSD`, `OpenBSD`, `NetBSD`) runtime/loader/spy baseline contracts.
+This operator-facing SPipe scenario manual documents the executable system verification for host-only static backend composition, Stage 3/4 dynamic-library build policy (`scripts/bootstrap/build-phase3-phase4.shs`), opt-in backend provider admission, and Priority Tier 2 BSD (`FreeBSD`, `OpenBSD`, `NetBSD`) runtime/loader/plain-debug contracts.
 
 Executable source:
 - [`test/03_system/app/compiler/feature/backend_host_static_dynlib_bsd_spec.spl`](../../../../../test/03_system/app/compiler/feature/backend_host_static_dynlib_bsd_spec.spl)
@@ -33,12 +33,13 @@ Verified via Simple interpreter test runner on macOS arm64 inside an isolated ov
 3. Run `stage3-native-host-link-policy.shs --simulate-host=freebsd-x86_64 --target=x86_64-unknown-linux-gnu --check` and `--target=aarch64-unknown-freebsd --check`.
    - Expected: non-zero exit code with `STAGE3-E-NATIVE-HOST-MISMATCH` (`native_host_match=false`).
 
-### REQ-HOST-DYN-BSD-002 — Stage 3/4 `build-phase3-phase4.sh --path-check` on BSD
+### REQ-HOST-DYN-BSD-002 — Stage 3/4 `build-phase3-phase4.shs --path-check` on BSD (Tier 2 Plain Debug)
 
-1. Run `sh scripts/bootstrap/build-phase3-phase4.sh --path-check --phase=all --simulate-host=freebsd-x86_64` and `--simulate-host=freebsd-aarch64`.
+1. Run `sh scripts/bootstrap/build-phase3-phase4.shs --path-check --phase=all --simulate-host=freebsd-x86_64` and `--simulate-host=freebsd-aarch64`.
    - Expected: exit code `0`.
-   - Expected: output includes `step=verify-dynlib-units-no-extra-backends`, `step=cli-debug-xray`, and `step=cli-release`.
-   - Expected: summary line `PATH_SUMMARY|script=build-phase3-phase4.sh|platform=freebsd|cpu=<cpu>|target=<cpu>-unknown-freebsd|actions=14|status=PASS`.
+   - Expected: P3 `step=compile-bootstrap-stage3` uses `link_mode=one-binary` and `xray=0` (plain debug until Tier 2 BSD spy lands).
+   - Expected: `P4a` (`cli-debug-xray` `one-binary` -> `dynlib-backends-debug` `dynlib` -> `dynlib-backends-sanity`, `xray=0`) precedes `P4b` (`cli-release` `one-binary` -> `dynlib-backends-release` `dynlib`, `xray=0`), and `--dry-run` emits `P4_LINK_MODE=one-binary` + `P4_NEEDED_BACKENDS=c,wasm,vulkan,opencl,lean,lua,vhdl`.
+   - Expected: summary line `PATH_SUMMARY|script=build-phase3-phase4.shs|platform=freebsd|cpu=<cpu>|target=<cpu>-unknown-freebsd|actions=17|status=PASS`.
 
 ### REQ-HOST-DYN-BSD-003 — BSD provider sidecar admission and kernel/CPU ABI isolation
 
@@ -59,4 +60,4 @@ Verified via Simple interpreter test runner on macOS arm64 inside an isolated ov
 3. Inspect `scripts/check/check-freebsd-bootstrap-qemu.shs` via `file_read`:
    - Expected: `--smoke`, `--full`, and `BASIC-CLOUDINIT-ufs` VM verification flow.
 4. Evaluate `trace_build_route_v1` for `x86_64-unknown-freebsd` and `x86_64-unknown-openbsd`:
-   - Expected: `Dynamic` instrumentation fails closed with `Err(TraceFailureV1.UnsupportedTarget)` (tracking the BSD spy route gap), while `TraceInstrumentationV1.Off` succeeds with `TraceBuildRouteKindV1.Off`.
+   - Expected: `Dynamic` instrumentation fails closed with `Err(TraceFailureV1.UnsupportedTarget)` (BSD is Priority Tier 2 and runs plain debug `--profile=dev --debug --no-strip` until Tier 2 spy lands), while `TraceInstrumentationV1.Off` succeeds with `TraceBuildRouteKindV1.Off`.

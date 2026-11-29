@@ -1,0 +1,277 @@
+# Darwin Mach-O LLVM XRay flag-guard leaf (aarch64-apple-darwin / x86_64-apple-darwin).
+#
+# Drives per-function 32-byte activation slots in (__DATA,__xray_fn_slots) via
+# src/runtime/xray/xray_llvm_runtime_darwin.c. Supports both:
+#   - XrayDarwinHostPortV1: direct host runtime symbols in `--xray` executables
+#   - XrayDarwinDynlibPortV1: dynamically loaded `.dylib` via rt_host_dynlib_symbol
+#
+# Concurrency: control-plane calls run in quiescent mode under XrayLlvmAdapterV1;
+# slot discovery uses the append-only segmented table in C so concurrent dlopen
+# never invalidates existing IDs.
+use std.common.trace.observer_contract_v1.{TraceBackendV1}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.nogc_sync_mut.trace.xray_llvm_adapter_v1.{XrayLlvmLeafV1, XRAY_LLVM_STATUS_FAILED_V1}
+use std.nogc_sync_mut.trace.observer_native_channel_v1.{trace_native_channel_close_v1}
+
+const XRAY_DARWIN_MAX_NAME_LEN_V1: i64 = 4096
+
+# Newtype handle wrapping an open Darwin dylib handle from rt_host_dynlib_open.
+pub struct XrayDarwinLibHandleV1:
+    raw: i64
+
+@unsafe(reason: "resolves an exported symbol on a loaded host dylib", capabilities: [ffi])
+extern fn rt_host_dynlib_symbol(handle: i64, name: text) -> i64
+
+@unsafe(reason: "invokes a 0-arg resolved Darwin XRay dylib function pointer", capabilities: [ffi])
+extern fn rt_call_ptr_0(addr: i64) -> i64
+
+@unsafe(reason: "invokes a 1-arg resolved Darwin XRay dylib function pointer", capabilities: [ffi])
+extern fn rt_call_ptr_1(addr: i64, a1: i64) -> i64
+
+@unsafe(reason: "invokes a 2-arg resolved Darwin XRay dylib function pointer", capabilities: [ffi])
+extern fn rt_call_ptr_2(addr: i64, a1: i64, a2: i64) -> i64
+
+@unsafe(reason: "invokes a 4-arg resolved Darwin XRay dylib install pointer", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_call_i64(fptr: i64, args: [i64], nargs: i64) -> i64
+
+@when(os="macos"):
+@unsafe(reason: "reads Darwin Mach-O flag-guard slot count", capabilities: [ffi])
+extern fn simple_xray_llvm_max_function_id() -> i64
+@unsafe(reason: "publishes resident observer arena to Darwin XRay runtime", capabilities: [ffi])
+extern fn simple_xray_llvm_install(arena: i64, generation: i64, context: i64, module_instance: i64) -> i64
+@unsafe(reason: "enables Darwin flag-guard slot for function id", capabilities: [ffi])
+extern fn simple_xray_llvm_patch_function(id: i64) -> i64
+@unsafe(reason: "disables Darwin flag-guard slot for function id", capabilities: [ffi])
+extern fn simple_xray_llvm_unpatch_function(id: i64) -> i64
+@unsafe(reason: "rescans dyld Mach-O images for Darwin XRay slots", capabilities: [ffi])
+extern fn simple_xray_darwin_rescan_v1() -> i64
+@unsafe(reason: "reads byte length of Darwin XRay function name", capabilities: [ffi])
+extern fn simple_xray_darwin_function_name_len_v1(id: i64) -> i64
+@unsafe(reason: "reads single byte of Darwin XRay function name", capabilities: [ffi])
+extern fn simple_xray_darwin_function_name_byte_v1(id: i64, idx: i64) -> i64
+@end
+
+@when(os="macos"):
+fn _darwin_host_max_function_id() -> i64:
+    unsafe(capabilities: [ffi]): simple_xray_llvm_max_function_id()
+
+fn _darwin_host_install(arena: i64, generation: u64, context: u64, module_instance: u64) -> i64:
+    unsafe(capabilities: [ffi]):
+        simple_xray_llvm_install(arena, generation as i64, context as i64, module_instance as i64)
+
+fn _darwin_host_patch_function(id: i64) -> i64:
+    unsafe(capabilities: [ffi]): simple_xray_llvm_patch_function(id)
+
+fn _darwin_host_unpatch_function(id: i64) -> i64:
+    unsafe(capabilities: [ffi]): simple_xray_llvm_unpatch_function(id)
+
+fn _darwin_host_rescan() -> i64:
+    unsafe(capabilities: [ffi]): simple_xray_darwin_rescan_v1()
+
+fn _darwin_host_function_name(id: i64) -> text:
+    val n = unsafe(capabilities: [ffi]): simple_xray_darwin_function_name_len_v1(id)
+    if n <= 0 or n > XRAY_DARWIN_MAX_NAME_LEN_V1: return ""
+    var bytes: [u8] = []
+    var i = 0
+    while i < n:
+        val b = unsafe(capabilities: [ffi]): simple_xray_darwin_function_name_byte_v1(id, i)
+        if b < 0 or b > 255: break
+        bytes.push(b as u8)
+        i = i + 1
+    match bytes_to_text_checked(bytes):
+        case Ok(t): t
+        case Err(_): ""
+@else:
+fn _darwin_host_max_function_id() -> i64:
+    0
+
+fn _darwin_host_install(arena: i64, generation: u64, context: u64, module_instance: u64) -> i64:
+    0
+
+fn _darwin_host_patch_function(id: i64) -> i64:
+    XRAY_LLVM_STATUS_FAILED_V1
+
+fn _darwin_host_unpatch_function(id: i64) -> i64:
+    XRAY_LLVM_STATUS_FAILED_V1
+
+fn _darwin_host_rescan() -> i64:
+    0
+
+fn _darwin_host_function_name(id: i64) -> text:
+    ""
+@end
+
+# Effect boundary for the Darwin Mach-O flag-guard runtime (host or dylib).
+pub trait XrayDarwinPortV1:
+    fn max_function_id() -> i64
+    me install(arena: i64, generation: u64, context: u64, module_instance: u64) -> i64
+    me patch_function(id: i64) -> i64
+    me unpatch_function(id: i64) -> i64
+    me rescan() -> i64
+    fn function_name(id: i64) -> text
+
+# Host port binding directly to the linked Darwin XRay runtime in `--xray` builds.
+pub class XrayDarwinHostPortV1:
+    pass
+
+# @allow(primitive_api) implements XrayDarwinPortV1 adapter ABI over raw FFI handles and ids
+impl XrayDarwinPortV1 for XrayDarwinHostPortV1:
+    # @allow(primitive_api) XrayDarwinPortV1 site count
+    fn max_function_id() -> i64:
+        _darwin_host_max_function_id()
+
+    # @allow(primitive_api) XrayDarwinPortV1 arena install ABI
+    me install(arena: i64, generation: u64, context: u64, module_instance: u64) -> i64:
+        _darwin_host_install(arena, generation, context, module_instance)
+
+    # @allow(primitive_api) XrayDarwinPortV1 site patch ABI
+    me patch_function(id: i64) -> i64:
+        _darwin_host_patch_function(id)
+
+    # @allow(primitive_api) XrayDarwinPortV1 site unpatch ABI
+    me unpatch_function(id: i64) -> i64:
+        _darwin_host_unpatch_function(id)
+
+    # @allow(primitive_api) XrayDarwinPortV1 dyld rescan count
+    me rescan() -> i64:
+        _darwin_host_rescan()
+
+    # @allow(primitive_api) XrayDarwinPortV1 1-based site id to name
+    fn function_name(id: i64) -> text:
+        _darwin_host_function_name(id)
+
+fn _darwin_dynlib_sym_v1(handle: XrayDarwinLibHandleV1, name: text) -> i64:
+    if handle.raw <= 0: return 0
+    unsafe(capabilities: [ffi]): rt_host_dynlib_symbol(handle.raw, name)
+
+# Dynlib port resolving Darwin XRay symbols from a `dlopen`'d `.dylib`.
+# @allow(primitive_api) caches resolved raw FFI function pointers for a loaded dylib
+pub class XrayDarwinDynlibPortV1:
+    handle: XrayDarwinLibHandleV1
+    fn_max_id: i64
+    fn_install: i64
+    fn_patch: i64
+    fn_unpatch: i64
+    fn_rescan: i64
+    fn_name_len: i64
+    fn_name_byte: i64
+
+# @allow(primitive_api) factory constructor over loaded dylib handle
+impl XrayDarwinDynlibPortV1:
+    static fn bind(handle: XrayDarwinLibHandleV1) -> XrayDarwinDynlibPortV1:
+        XrayDarwinDynlibPortV1(
+            handle: handle,
+            fn_max_id: _darwin_dynlib_sym_v1(handle, "simple_xray_llvm_max_function_id"),
+            fn_install: _darwin_dynlib_sym_v1(handle, "simple_xray_llvm_install"),
+            fn_patch: _darwin_dynlib_sym_v1(handle, "simple_xray_llvm_patch_function"),
+            fn_unpatch: _darwin_dynlib_sym_v1(handle, "simple_xray_llvm_unpatch_function"),
+            fn_rescan: _darwin_dynlib_sym_v1(handle, "simple_xray_darwin_rescan_v1"),
+            fn_name_len: _darwin_dynlib_sym_v1(handle, "simple_xray_darwin_function_name_len_v1"),
+            fn_name_byte: _darwin_dynlib_sym_v1(handle, "simple_xray_darwin_function_name_byte_v1")
+        )
+
+# @allow(primitive_api) implements XrayDarwinPortV1 over resolved dylib function pointers
+impl XrayDarwinPortV1 for XrayDarwinDynlibPortV1:
+    # @allow(primitive_api) XrayDarwinPortV1 site count
+    fn max_function_id() -> i64:
+        val fptr = if self.fn_max_id > 0: self.fn_max_id else: _darwin_dynlib_sym_v1(self.handle, "simple_xray_llvm_max_function_id")
+        if fptr <= 0: return 0
+        unsafe(capabilities: [ffi]): rt_call_ptr_0(fptr)
+
+    # @allow(primitive_api) XrayDarwinPortV1 arena install ABI
+    me install(arena: i64, generation: u64, context: u64, module_instance: u64) -> i64:
+        if self.fn_install <= 0:
+            self.fn_install = _darwin_dynlib_sym_v1(self.handle, "simple_xray_llvm_install")
+        if self.fn_install <= 0: return 0
+        unsafe(capabilities: [ffi, raw_ptr]):
+            spl_wffi_call_i64(self.fn_install, [arena, generation as i64, context as i64, module_instance as i64], 4)
+
+    # @allow(primitive_api) XrayDarwinPortV1 site patch ABI
+    me patch_function(id: i64) -> i64:
+        if self.fn_patch <= 0:
+            self.fn_patch = _darwin_dynlib_sym_v1(self.handle, "simple_xray_llvm_patch_function")
+        if self.fn_patch <= 0: return XRAY_LLVM_STATUS_FAILED_V1
+        unsafe(capabilities: [ffi]): rt_call_ptr_1(self.fn_patch, id)
+
+    # @allow(primitive_api) XrayDarwinPortV1 site unpatch ABI
+    me unpatch_function(id: i64) -> i64:
+        if self.fn_unpatch <= 0:
+            self.fn_unpatch = _darwin_dynlib_sym_v1(self.handle, "simple_xray_llvm_unpatch_function")
+        if self.fn_unpatch <= 0: return XRAY_LLVM_STATUS_FAILED_V1
+        unsafe(capabilities: [ffi]): rt_call_ptr_1(self.fn_unpatch, id)
+
+    # @allow(primitive_api) XrayDarwinPortV1 dyld rescan count
+    me rescan() -> i64:
+        if self.fn_rescan <= 0:
+            self.fn_rescan = _darwin_dynlib_sym_v1(self.handle, "simple_xray_darwin_rescan_v1")
+        if self.fn_rescan <= 0: return 0
+        unsafe(capabilities: [ffi]): rt_call_ptr_0(self.fn_rescan)
+
+    # @allow(primitive_api) XrayDarwinPortV1 1-based site id to name
+    fn function_name(id: i64) -> text:
+        val len_ptr = if self.fn_name_len > 0: self.fn_name_len else: _darwin_dynlib_sym_v1(self.handle, "simple_xray_darwin_function_name_len_v1")
+        val byte_ptr = if self.fn_name_byte > 0: self.fn_name_byte else: _darwin_dynlib_sym_v1(self.handle, "simple_xray_darwin_function_name_byte_v1")
+        if len_ptr <= 0 or byte_ptr <= 0: return ""
+        val n = unsafe(capabilities: [ffi]): rt_call_ptr_1(len_ptr, id)
+        if n <= 0 or n > XRAY_DARWIN_MAX_NAME_LEN_V1: return ""
+        var bytes: [u8] = []
+        var i = 0
+        while i < n:
+            val b = unsafe(capabilities: [ffi]): rt_call_ptr_2(byte_ptr, id, i)
+            if b < 0 or b > 255: break
+            bytes.push(b as u8)
+            i = i + 1
+        match bytes_to_text_checked(bytes):
+            case Ok(t): t
+            case Err(_): ""
+
+# XrayLlvmLeafV1 adapter over a Darwin flag-guard port.
+# @allow(primitive_api) holds resident channel arena pointer matching XrayLlvmLeafV1 contract
+pub class XrayDarwinFlagLeafV1:
+    port: XrayDarwinPortV1
+    arena: i64
+
+# @allow(primitive_api) wraps XrayDarwinPortV1 control-plane methods
+impl XrayDarwinFlagLeafV1:
+    static fn bind(port: XrayDarwinPortV1) -> XrayDarwinFlagLeafV1:
+        XrayDarwinFlagLeafV1(port: port, arena: 0)
+
+    # @allow(primitive_api) rescans dyld images and returns updated max function id
+    me rescan() -> i64:
+        self.port.rescan()
+
+    # @allow(primitive_api) 1-based function id -> symbol name
+    fn function_name(id: i64) -> text:
+        self.port.function_name(id)
+
+# @allow(primitive_api) implements XrayLlvmLeafV1 over Darwin flag-guard slots
+impl XrayLlvmLeafV1 for XrayDarwinFlagLeafV1:
+    fn sled_kind() -> TraceBackendV1:
+        TraceBackendV1.Llvm
+
+    # @allow(primitive_api) XrayLlvmLeafV1 site count
+    fn max_function_id() -> i64:
+        self.port.max_function_id()
+
+    # @allow(primitive_api) XrayLlvmLeafV1 resident arena install
+    me install(arena: i64, generation: u64, context: u64, module_instance: u64) -> i64:
+        if arena <= 0 or arena % 8 != 0 or generation == 0u64: return 0
+        val ok = self.port.install(arena, generation, context, module_instance)
+        if ok == 1:
+            self.arena = arena
+        ok
+
+    # @allow(primitive_api) XrayLlvmLeafV1 site patch
+    me patch_function(id: i64) -> i64:
+        self.port.patch_function(id)
+
+    # @allow(primitive_api) XrayLlvmLeafV1 site unpatch
+    me unpatch_function(id: i64) -> i64:
+        self.port.unpatch_function(id)
+
+    # @allow(primitive_api) XrayLlvmLeafV1 resident arena close
+    me close(arena: i64) -> i64:
+        if arena <= 0 or arena != self.arena: return 0
+        unsafe(capabilities: [ffi]): trace_native_channel_close_v1(arena)
+
+export XrayDarwinLibHandleV1, XrayDarwinPortV1, XrayDarwinHostPortV1, XrayDarwinDynlibPortV1, XrayDarwinFlagLeafV1

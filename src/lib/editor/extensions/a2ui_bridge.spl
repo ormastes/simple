@@ -6,19 +6,23 @@
 # `IdeA2uiHost` handler-generation leases, and tears down extension-owned
 # A2UI surfaces on deactivation.
 
+use std.editor.extensions.manifest.{ExtensionA2uiScreen}
 use std.editor.extensions.host.{ExtensionHost}
 use std.editor.a2ui.ide_a2ui_hotswap_host.{IdeA2uiHost, IdeA2uiHandlerVariant}
 use std.common.ui.a2ui.types.{A2uiObjectEntry, A2uiArgPresence, a2ui_obj_get, a2ui_value_as_text}
 use std.common.app_interface.contracts.{AppInterfaceRegistry}
 use std.common.app_interface.authority.{AuthorityGate, AuthenticatedGrant}
 
-# Default-deny authority check: `extension_id` must be active in `ext_host`
-# AND declare `view_id` in its `contributes_views`.
+# Default-deny authority check: `extension_id` must be active in `ext_host`,
+# declare `view_id` in its `contributes_views`, and not declare a non-default-deny
+# authority policy.
 pub fn extension_a2ui_can_mount(ext_host: ExtensionHost, extension_id: text, view_id: text) -> bool:
     if extension_id == "" or view_id == "":
         return false
     val entry = ext_host.find_extension(extension_id)
     if entry.manifest.name == "" or not entry.active:
+        return false
+    if entry.manifest.authority_policy.policy_id != "" and not entry.manifest.authority_policy.default_deny:
         return false
     var vi = 0
     while vi < entry.manifest.contributes_views.len():
@@ -26,6 +30,20 @@ pub fn extension_a2ui_can_mount(ext_host: ExtensionHost, extension_id: text, vie
             return true
         vi = vi + 1
     false
+
+# Resolve the declared A2UI screen entry for an active extension's `view_id`.
+pub fn extension_a2ui_declared_screen(ext_host: ExtensionHost, extension_id: text, view_id: text) -> ExtensionA2uiScreen?:
+    if extension_id == "" or view_id == "":
+        return None
+    val entry = ext_host.find_extension(extension_id)
+    if entry.manifest.name == "" or not entry.active:
+        return None
+    var si = 0
+    while si < entry.manifest.contributes_a2ui_screens.len():
+        if entry.manifest.contributes_a2ui_screens[si].view_id == view_id:
+            return Some(entry.manifest.contributes_a2ui_screens[si])
+        si = si + 1
+    None
 
 # Mount an extension's A2UI surface in `a2ui_host` only when `ext_host` admits it.
 pub fn extension_a2ui_mount(
@@ -42,6 +60,9 @@ pub fn extension_a2ui_mount(
     initial_variant: IdeA2uiHandlerVariant,
     now_ms: i64
 ) -> Result<i64, text>:
+    val entry = ext_host.find_extension(extension_id)
+    if entry.manifest.name != "" and entry.manifest.authority_policy.policy_id != "" and not entry.manifest.authority_policy.default_deny:
+        return Err("extension_a2ui_policy_must_default_deny:" + extension_id + ":" + entry.manifest.authority_policy.policy_id)
     if not extension_a2ui_can_mount(ext_host, extension_id, view_id):
         return Err("extension_a2ui_mount_denied:" + extension_id + ":" + view_id)
     a2ui_host.mount_surface(
@@ -95,4 +116,4 @@ pub fn extension_a2ui_deactivate(ext_host: ExtensionHost, a2ui_host: IdeA2uiHost
     val _deactivated = ext_host.deactivate(extension_id)
     a2ui_host.unmount_extension(extension_id)
 
-export extension_a2ui_can_mount, extension_a2ui_mount, extension_a2ui_route_action, extension_a2ui_deactivate
+export extension_a2ui_can_mount, extension_a2ui_declared_screen, extension_a2ui_mount, extension_a2ui_route_action, extension_a2ui_deactivate

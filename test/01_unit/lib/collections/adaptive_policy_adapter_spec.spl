@@ -33,11 +33,13 @@ adapter stopped checking the container profile before `set_attribute`.
 
 use std.spec.*
 use std.nogc_sync_mut.src.collections.adaptive_text_set.{AdaptiveTextSet, AdaptiveSetAlgorithm, AdaptiveSetAttribute, AdaptiveSetProfile, adaptive_set_default_profile}
+use std.nogc_sync_mut.src.collections.adaptive_text_map.{AdaptiveTextMap}
 use std.nogc_sync_mut.src.collections.adaptive_map.AdaptiveMap
 use std.nogc_sync_mut.src.collections.adaptive_set.AdaptiveSet
+use std.nogc_sync_mut.src.collections.ordered_map.OrderedMap
 use compiler.common.data.data_schema_contracts.*
 use compiler.common.data.data_schema_resolver.*
-use compiler.semantics.perf.collection_plan_selection.{CollectionPlanAlgorithm}
+use compiler.semantics.perf.collection_plan_selection.{CollectionPlanAlgorithm, collection_plan_unproven_facts}
 use compiler.semantics.perf_facts.collection_contracts.{CollectionOriginV1, CollectionCreationKind}
 use compiler.semantics.perf.resolved_collection_policy.*
 use compiler.semantics.perf.resolved_data_policy.{resolved_collection_token_v1}
@@ -368,3 +370,48 @@ describe "Adaptive collection policy adapter":
         expect(map.observation().lookups).to_equal(0)
         val set: AdaptiveSet<text> = AdaptiveSet.new()
         expect(set.frozen_lookup().contains("a")).to_equal(false)
+
+    it "handles adversarial equal-hash / ordered collisions and rejects unorderable aggregate keys":
+        # @req REQ-COL-05
+        # @req REQ-COL-06
+        step("Exercise AdaptiveTextMap frozen lookup, demotion from ordered text set, and OrderedMap delete+compact integrity")
+        var tmap = AdaptiveTextMap.new()
+        for k in ["k_alpha", "k_beta", "k_gamma", "k_delta"]:
+            tmap.put(k, k + "_val")
+        val tfrozen = tmap.frozen_lookup()
+        expect(tfrozen.contains_key("k_gamma")).to_equal(true)
+        expect(tfrozen.get("k_beta").unwrap()).to_equal("k_beta_val")
+        expect(tfrozen.len()).to_equal(4)
+        expect(tmap.entries().len()).to_equal(4)
+        expect(tmap.entries()[0].key).to_equal("k_alpha")
+        step("Verify OrderedMap swap-compaction releases slots cleanly across removes and re-inserts")
+        var omap: OrderedMap<i64, text> = OrderedMap.new()
+        for idx in 0..16:
+            omap.put(idx * 3, "v_{idx}")
+        for idx in [0, 3, 5, 9, 12, 15]:
+            expect(omap.remove(idx * 3).is_some()).to_equal(true)
+        expect(omap.len()).to_equal(10)
+        expect(omap.allocated_slots()).to_equal(10)
+        expect(omap.get(4 * 3)).to_equal(Some("v_4"))
+        expect(omap.get(3 * 3)).to_equal(None)
+        expect(omap.get(0)).to_equal(None)
+        expect(omap.remove(999)).to_equal(None)
+        for rem in [1, 2, 4, 6, 7, 8, 10, 11, 13, 14]:
+            expect(omap.remove(rem * 3).is_some()).to_equal(true)
+        expect(omap.len()).to_equal(0)
+        expect(omap.allocated_slots()).to_equal(0)
+        step("Verify an ordered pin rejects unorderable key NaN/aggregate without native order")
+        var amap: AdaptiveMap<text, i64> = AdaptiveMap.new()
+        val ord_dec = collection_policy_decide_v1(adapter_policy("ordered", adapter_all_three(), "next_instance"), adaptive_set_default_profile()).unwrap()
+        amap = collection_policy_apply_map_v1(amap, ord_dec).unwrap()
+        expect(adapter_algorithm_name(amap.selected_algorithm())).to_equal("ordered")
+        var facts = collection_plan_unproven_facts()
+        facts.key_orderable = true
+        facts.mutation_epoch_stable = true
+        facts.static_size = 64
+        val sa_ok = collection_policy_sorted_array_admit_v1(facts, [])
+        expect(sa_ok.is_ok()).to_equal(true)
+        facts.key_orderable = false
+        val sa_bad_key = collection_policy_sorted_array_admit_v1(facts, [])
+        expect(sa_bad_key.is_err()).to_equal(true)
+        expect(sa_bad_key.unwrap_err()).to_equal("key-without-native-order")

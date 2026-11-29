@@ -2,16 +2,16 @@
 
 * **Executable Spec:** `test/03_system/app/compiler/feature/backend_host_static_dynlib_windows_spec.spl`
 * **Requirements:** `REQ-HOST-DYN-WIN-001`, `REQ-HOST-DYN-WIN-002`, `REQ-HOST-DYN-WIN-003`, `REQ-HOST-DYN-WIN-004`
-* **Verification Host & Runtime:** macOS arm64 (`Darwin`) running Simple interpreter test runner in isolated overlay (`outcome=OK`, `declared>=4`, `executed=4`, `passed=4`, `failed=0`, `skipped=0`, `blocked=0`, `dropped=0`, exit `0`)
+* **Verification Host & Runtime:** Updated 2026-11-29 for unified `build-phase3-phase4.shs` (`actions=17`, `x86_64` `xray=1` vs `aarch64` plain debug `xray=0`, Tier 1 `gnu` UCRT / Tier 2 `aarch64` `msvc`); pending shared runner execution.
 
 ## Scenario Matrix
 
 | Requirement | Describe Block | Verified Pass Count |
 |---|---|---|
-| `REQ-HOST-DYN-WIN-001` | Stage 3 Windows host-match static-primitive + dynlib policy | 1 example, 0 failures |
-| `REQ-HOST-DYN-WIN-002` | Phase 3/4 Windows path-check, dry-run, and cross-CPU refusal | 1 example, 0 failures |
-| `REQ-HOST-DYN-WIN-003` | Windows `.dll` provider sidecar and CRT/arch isolation | 1 example, 0 failures |
-| `REQ-HOST-DYN-WIN-004` | Windows spy-debug routing and PE/DLL loader contracts | 1 example, 0 failures |
+| `REQ-HOST-DYN-WIN-001` | Stage 3 Windows host-match static-primitive + dynlib policy | Updated / Pending Shared Runner |
+| `REQ-HOST-DYN-WIN-002` | Phase 3/4 Windows `.shs` path-check, dry-run, and cross-CPU refusal | Updated / Pending Shared Runner |
+| `REQ-HOST-DYN-WIN-003` | Windows `.dll` provider sidecar and CRT/arch isolation | Updated / Pending Shared Runner |
+| `REQ-HOST-DYN-WIN-004` | Windows spy-debug routing and PE/DLL loader contracts | Updated / Pending Shared Runner |
 
 ## Operator Scenarios
 
@@ -23,8 +23,8 @@
 5. Verify `resolve_backend_composition_mode_v1("", "1")` resolves `"host-only"` and `format_backend_composition_receipt_v1` reports `composition_mode: host-only` and `optional_static_backends_installed: false`.
 
 ### 2. `REQ-HOST-DYN-WIN-002`: Phase 3/4 Windows Path-Check, Dry-Run, and Cross-CPU Refusal
-1. Run `sh scripts/bootstrap/build-phase3-phase4.sh --path-check --phase=all` for `windows-x86_64` (`mingw` & `msvc`) and `windows-aarch64` (`mingw` & `msvc`); verify exit `0`, `actions=14`, `status=PASS`, and presence of `step=verify-dynlib-units-no-extra-backends`.
-2. Run `--dry-run --phase=all` for `windows-x86_64` (`msvc` & `mingw`) and `windows-aarch64` (`msvc`); verify `export CL="/TC"` and `export MSYS2_ENV_CONV_EXCL="CL="` are emitted for `msvc` and omitted for `mingw`.
+1. Run `sh scripts/bootstrap/build-phase3-phase4.shs --path-check --phase=all` for `windows-x86_64` (`mingw` & `msvc`, spy `xray=1`) and `windows-aarch64` (`mingw` Tier 1 & `msvc` Tier 2, plain debug `xray=0`); verify exit `0`, `script=build-phase3-phase4.shs`, `actions=17`, `status=PASS`, `P3 link_mode=one-binary`, and `P4a` (`cli-debug-xray` `one-binary` -> `dynlib-backends-debug` `dynlib` -> `dynlib-backends-sanity`) preceding `P4b` (`cli-release` `one-binary` -> `dynlib-backends-release` `dynlib`).
+2. Run `--dry-run --phase=all` for `windows-x86_64` (`msvc` & `mingw`) and `windows-aarch64` (`msvc`); verify `P4_LINK_MODE=one-binary`, `P4_NEEDED_BACKENDS=c,wasm,vulkan,cuda,hip,opencl,lean,lua,vhdl`, `export CL="/TC"` and `export MSYS2_ENV_CONV_EXCL="CL="` are emitted for `msvc` and omitted for `mingw`, and verify `scripts/bootstrap/build-phase3-phase4.bat` forwards to `build-phase3-phase4.shs`.
 3. Run `--path-check --phase=all --simulate-host=windows-x86_64 --target=aarch64-pc-windows-msvc` and verify non-zero fail-closed exit with `STAGE3-E-NATIVE-HOST-MISMATCH`.
 
 ### 3. `REQ-HOST-DYN-WIN-003`: Windows `.dll` Provider Sidecar and CRT/Arch Isolation
@@ -37,7 +37,7 @@
 
 ### 4. `REQ-HOST-DYN-WIN-004`: Windows Spy-Debug Routing and PE/DLL Loader Contracts
 1. Verify `trace_build_route_v1` resolves `TraceBuildRouteKindV1.WindowsLlvmFlagGuardCandidate` (`TraceBackendV1.Llvm`) for both `x86_64-pc-windows-gnu` and `x86_64-pc-windows-msvc` under `TraceInstrumentationV1.Dynamic`.
-2. Verify `trace_build_route_v1` currently rejects `aarch64-pc-windows-msvc` fail-closed with `TraceFailureV1.UnsupportedTarget` (tracked ARM64 Windows observer gap).
+2. Verify `trace_build_route_v1` currently rejects `aarch64-pc-windows-msvc` fail-closed with `TraceFailureV1.UnsupportedTarget` (`windows-aarch64` runs plain debug `--profile=dev --debug --no-strip`, `xray=0`, until ARM64 spy lands).
 3. Inspect `src/lib/nogc_sync_mut/trace/xray_spy_v1.spl` (`class XrayWinEdgeSourceV1:`, `static fn windows(`), `src/runtime/runtime_dynload.c` (`LoadLibraryW`), `src/compiler/70.backend/backend_plugin/dynamic_loader.spl` (`/provider.dll`), and `src/compiler/70.backend/backend_plugin/abi/simple_backend_plugin_v1.h` (`__declspec(dllexport)`).
 
 ## Scope & Limitations

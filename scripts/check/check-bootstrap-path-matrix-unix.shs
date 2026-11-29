@@ -47,7 +47,7 @@ if [ -z "$ROOT_DIR" ]; then
   }
 fi
 
-TARGET_SCRIPT="$ROOT_DIR/scripts/bootstrap/build-phase3-phase4.sh"
+TARGET_SCRIPT="$ROOT_DIR/scripts/bootstrap/build-phase3-phase4.shs"
 if [ ! -f "$TARGET_SCRIPT" ]; then
   echo "ERROR — nothing was checked (missing $TARGET_SCRIPT)"
   exit 2
@@ -96,10 +96,16 @@ validate_path_actions() {
       pa_count = 0
       bad = 0
       p4_xray = 0
+      p4_dbg_xray_val = ""
       p4_rel = 0
       first_p3a = 0
       first_p3b = 0
       first_p4 = 0
+      idx_p4_dbg = 0
+      idx_p4_dbg_dyn = 0
+      idx_p4_dbg_san = 0
+      idx_p4_rel = 0
+      idx_p4_rel_dyn = 0
     }
     {
       sub(/\r$/, "", $0)
@@ -153,6 +159,14 @@ validate_path_actions() {
       if (kv["phase"] == "p4" && kv["status"] == "ALIVE") {
         if (kv["xray"] == "1") p4_xray = 1
         if (kv["release"] == "1") p4_rel = 1
+        if (kv["step"] == "cli-debug-xray") {
+          idx_p4_dbg = pa_count
+          p4_dbg_xray_val = kv["xray"]
+        }
+        if (kv["step"] == "dynlib-backends-debug") idx_p4_dbg_dyn = pa_count
+        if (kv["step"] == "dynlib-backends-sanity") idx_p4_dbg_san = pa_count
+        if (kv["step"] == "cli-release") idx_p4_rel = pa_count
+        if (kv["step"] == "dynlib-backends-release") idx_p4_rel_dyn = pa_count
       }
     }
     END {
@@ -198,9 +212,24 @@ validate_path_actions() {
         print "  phase order violation: p3b must precede p4"
         bad++
       }
+      if (idx_p4_dbg > 0 && idx_p4_rel > 0) {
+        if (idx_p4_dbg >= idx_p4_rel || (idx_p4_dbg_dyn > 0 && idx_p4_dbg_dyn >= idx_p4_rel) || (idx_p4_dbg_san > 0 && idx_p4_dbg_san >= idx_p4_rel)) {
+          print "  phase order violation: P4a debug/dynlib/sanity must precede P4b release"
+          bad++
+        }
+      }
       if (req_p4_xr == "1") {
-        if (p4_xray != 1) {
-          print "  missing p4 action with xray=1"
+        if (p4_xray != 1 || p4_dbg_xray_val != "1") {
+          print "  missing p4 action with xray=1 (expected spy debug enabled)"
+          bad++
+        }
+        if (p4_rel != 1) {
+          print "  missing p4 action with release=1"
+          bad++
+        }
+      } else if (req_p4_xr == "0") {
+        if (p4_dbg_xray_val != "0") {
+          printf "  unexpected xray=%s on plain-debug host (expected xray=0)\n", p4_dbg_xray_val
           bad++
         }
         if (p4_rel != 1) {
@@ -213,7 +242,7 @@ validate_path_actions() {
   ' "$_out_file"
 }
 
-FULL_PHASE_REQ="init:native-host-match-check p3a:compile-bootstrap-stage3 p3a:hello-smoke p3b:compile-bootstrap-stage3-selfhost p3b:hello-smoke p4:cli-release p4:cli-debug-xray p4:stage5-simple_test_runner p4:stage5-simple_build_runner p4:stage5-simple_mcp_server p4:stage5-simple_lsp_mcp_server p4:smoke-gates"
+FULL_PHASE_REQ="init:native-host-match-check p3a:compile-bootstrap-stage3 p3a:hello-smoke p3b:compile-bootstrap-stage3-selfhost p3b:hello-smoke p4:cli-debug-xray p4:dynlib-backends-debug p4:dynlib-backends-sanity p4:cli-release p4:dynlib-backends-release p4:stage5-simple_test_runner p4:stage5-simple_build_runner p4:stage5-simple_mcp_server p4:stage5-simple_lsp_mcp_server p4:smoke-gates"
 
 UNIX_HOSTS="linux-x86_64 linux-aarch64 linux-riscv64 darwin-aarch64 darwin-x86_64 freebsd-x86_64 freebsd-aarch64"
 
@@ -243,7 +272,11 @@ run_unix_case() {
     FAILS=$((FAILS + 1))
     return
   fi
-  if ! validate_path_actions "$_out" "$_plat" "$_cpu" "$_exp_cmode" "1" "$FULL_PHASE_REQ" ""; then
+  _req_xr="0"
+  case "$_host" in
+    darwin-aarch64|darwin-x86_64|linux-x86_64|linux-aarch64) _req_xr="1" ;;
+  esac
+  if ! validate_path_actions "$_out" "$_plat" "$_cpu" "$_exp_cmode" "$_req_xr" "$FULL_PHASE_REQ" ""; then
     echo "FAIL [$_label]: PATH_ACTION validation failed"
     FAILS=$((FAILS + 1))
   fi
@@ -284,7 +317,7 @@ if [ -f "$SCRATCH_SCRIPT" ] && grep -q -- '--path-check' "$SCRATCH_SCRIPT" 2>/de
     echo "FAIL [bootstrap-from-scratch:has-phase3]: exited $_bfs_p3_rc"
     sed 's/^/  /' "$_bfs_p3"
     FAILS=$((FAILS + 1))
-  elif ! validate_path_actions "$_bfs_p3" "" "" "" "0" "skip-phase1-phase2" "cargo-seed-build"; then
+  elif ! validate_path_actions "$_bfs_p3" "" "" "" "-" "skip-phase1-phase2" "cargo-seed-build"; then
     echo "FAIL [bootstrap-from-scratch:has-phase3]: expected skip-phase1-phase2 ALIVE and no cargo-seed-build"
     FAILS=$((FAILS + 1))
   fi
@@ -297,7 +330,7 @@ if [ -f "$SCRATCH_SCRIPT" ] && grep -q -- '--path-check' "$SCRATCH_SCRIPT" 2>/de
     echo "FAIL [bootstrap-from-scratch:from-seed]: exited $_bfs_seed_rc"
     sed 's/^/  /' "$_bfs_seed"
     FAILS=$((FAILS + 1))
-  elif ! validate_path_actions "$_bfs_seed" "" "" "" "0" "cargo-seed-build seed-to-stage2" ""; then
+  elif ! validate_path_actions "$_bfs_seed" "" "" "" "-" "cargo-seed-build seed-to-stage2" ""; then
     echo "FAIL [bootstrap-from-scratch:from-seed]: expected cargo-seed-build + seed-to-stage2 ALIVE"
     FAILS=$((FAILS + 1))
   fi

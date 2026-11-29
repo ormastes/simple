@@ -3,7 +3,9 @@
 # font size, paint nothing for an empty string, and clip out-of-bounds
 # placement without corrupting the buffer.
 use std.spec.*
+use std.io_runtime.{file_exists}
 use std.nogc_sync_mut.text_layout.font_renderer.{FontRenderer}
+use std.nogc_sync_mut.text_layout.font_types.{font_render_config_default_for_size}
 
 fn zero_buffer(n: i32) -> [u32]:
     var buf: [u32] = []
@@ -106,3 +108,30 @@ describe "font renderer text placement into a pixel buffer":
         # any ink drawn must be within the visible region right of x=4
         if bb[4] > 0:
             assert_true(bb[0] >= 4)
+
+    it "keeps truncated k=4 LayoutUnit pen_origin_milli=-376 on its -3/8 px tie (phase 3)":
+        val sans = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+        if not file_exists(sans):
+            return
+        var r = FontRenderer.new()
+        r.set_lcd_text(true)
+        expect(r.try_load_runtime_ttf(sans)).to_equal(true)
+        val n = r.stage_text_with_advances_configured("x", [28], 0xFF172033u32, font_render_config_default_for_size(53), -376, 53332, 0, 0)
+        expect(n).to_equal(1)
+        val b = r.staged_batch()
+        expect(b.valid).to_equal(true)
+        expect(b.quads.len()).to_equal(1)
+        val q = b.quads[0]
+        # Phase 3 at shift -1 places dst_x=0 with dark ink starting at col 1 (col 0 alpha < 96).
+        expect(q.dst_x).to_equal(0)
+        var col0_max_a: u32 = 0u32
+        var col1_max_a: u32 = 0u32
+        var row = 0
+        while row < q.height:
+            val a0 = (b.atlas_pixels[(q.atlas_y + row) * b.atlas_width + q.atlas_x] >> 24) & 0xFFu32
+            val a1 = (b.atlas_pixels[(q.atlas_y + row) * b.atlas_width + q.atlas_x + 1] >> 24) & 0xFFu32
+            if a0 > col0_max_a: col0_max_a = a0
+            if a1 > col1_max_a: col1_max_a = a1
+            row = row + 1
+        expect(col0_max_a < 96u32).to_equal(true)
+        expect(col1_max_a >= 96u32).to_equal(true)
