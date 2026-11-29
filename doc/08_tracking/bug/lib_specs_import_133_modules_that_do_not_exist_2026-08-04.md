@@ -201,3 +201,53 @@ Re-verified **OPEN** on `origin/release/1.0.0` (Linux aarch64):
 
 
 
+
+## Update 2026-11-30 — lane p3-x2 (Windows): census redone, imports fixed, never-landed specs tagged
+
+Binary: `C:/dev/keep/seeds/simple-local-20261127l.exe test <spec> --mode=interpreter`,
+`SIMPLE_LIB=<worktree>/src`, on `work/p3-x2-20261129` (from `origin/release/1.0.0` @ `60ad9721034`).
+
+**Census method.** Every `use std.<path>` in `test/01_unit/lib/**` and `test/00_unit/**`
+(17,147 imports, `.spipe_*` scratch excluded), checked against `git ls-files src/lib` with
+all family roots (`common`, `nogc_*`, `gc_*`, `pure`) and with numbered-layer prefixes
+stripped (`editor/00.common/x.spl` resolves as `std.editor.common.x`). A path that ends in
+`.{` or `.*` must be a module. A bare `use std.a.b.c` may name symbol `c` of module `a.b`.
+Stripping the numbered prefixes removed the 14 `editor.common.*` / `editor.backend.*`
+false positives. **Result: 59 module paths across 45 specs** (Linux count today: 80/69,
+which did not strip numbered prefixes). Runner checks then removed `std.file` and
+`std.core.dsl`: both resolve, `file_io_spec` passes 4/4, and `dsl_spec` loads (3/8; its
+red examples are not import failures).
+
+**Where the modules went.** `git log --all --diff-filter=D` shows most of them were never
+missing by design. They were **set aside** from `src/lib` by `fcbec1c3b62` and
+`e9da588ee61` (2026-08-30, "restore src/compiler and src/lib to origin for phase 1
+bootstrap" and the share-history parse repair). Those commits say the work "remains in the
+merge commits and the wtsync/* branches, and can be re-merged once a modern compiler is
+deployed". The specs stayed in `test/`, so they were orphaned.
+
+Dispositions:
+
+| bucket | specs | action |
+|---|---|---|
+| moved/renamed | 10 `gc_async_mut/svllm/**` (`svllm` -> `slang`), `viz/canonical_typed_surface_composition_spec` (`AggregatorEntry` now lives in `std.viz.feature.aggregator`), `postgres_mimic_scalar_worker_config_contract_spec` (`std.testing.sspec` -> `std.spec`) | imports fixed |
+| set aside 2026-08-30, re-merge pending | 25 specs (postgres_mimic x6, pure_sql debug_query_v1, fat32_cache, file_block_device, browser_http_transport, ssr_* x3, cuda_web_layout, placement_backends, hosted_volatile u8/u16, hal_device_callback_capsule, rt_hal x4, component_resolver_kernel, bootstrap_stage_split, viz canonical typed surface) | `# @tag:in-development` plus a `# Tracks:` line naming the missing module(s) and the set-aside commits |
+| never in any branch history | t32_version_detect, gc_async_mut driver facade, gc_async_mut fs_driver facade, game_engine effects, ml tracking run_spec | `# @tag:in-development` (+ `# Tracks:`) |
+| deleted, owner decision | `gc_async_mut/gpu/session/adapter_honesty_spec` (4 `backend_*_adapter` modules deleted by `88aac2ffe28`, 2026-10-01 release transplant); `engine/signal_spec` (`common.engine.signal.event_bus`) and `math/field/fe25519_spec` (`common.math.field.fe25519`), both deleted by `2cca0bc59c4` (2026-05-13) | **left red, not tagged.** A deleted module is not in-development. Restore it or delete the spec (owner) |
+
+Notes:
+- `web_ui` `EventBus` (`create()`/listeners) and `common/crypto/ed25519_field.spl`
+  (`fe_invert` but no `fe_inv`, `fe_pow`, `fe_eq`, `fe_is_zero` or `fe_cond_*`) were not
+  used as repoint targets, because their shapes differ from what the specs import.
+- The svllm specs are older copies of `test/01_unit/lib/gc_async_mut/slang/**`. After the
+  rename, 7 of 10 pass (`weight_utils` 8/8, `tensor_pack` 13/13, `model_loader_manifest`
+  7/7, `streaming_readiness` 5/5, `stream_plan` 3/3, `transport` 5/5, `tensor_bytes` 4/4).
+  The other 3 are pre-implementation snapshots whose assertions predate the current API:
+  `manifest_spec` 8/9 (`TODO:` example), `safetensors_spec` 8/10 (old `Dtype` field shape),
+  `std_fs_spec` 9/10 (`rt_file_move` rename). They are **not** rewritten and **not** tagged.
+  Owner question: delete the `svllm/` copies in favour of `slang/`?
+- The viz canonical spec now loads. It is 0/13 because `FrameBuilder.add_surface_quad` is
+  `(rect, i64) -> ()` and the spec uses the typed `(rect, SurfaceId, opacity) -> bool`
+  form, so it is tagged with the specs whose code was set aside.
+
+Status stays **open**. Remaining work: re-merge the set-aside modules (then promote and
+untag), and get owner decisions on the 3 deleted-module specs and the svllm duplicates.
