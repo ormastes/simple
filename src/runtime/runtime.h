@@ -934,6 +934,7 @@ int64_t  rt_get(int64_t collection, int64_t idx);
 int8_t   rt_index_set(int64_t collection, int64_t idx, int64_t value);
 int64_t  rt_string_eq(int64_t left, int64_t right);
 int64_t  rt_native_eq(int64_t left, int64_t right);
+int64_t  rt_value_eq(int64_t left, int64_t right);
 int64_t  rt_native_neq(int64_t left, int64_t right);
 /* Ordering counterpart of rt_native_eq (strcmp-style signed result). Backs the
  * codegen `<`/`<=`/`>`/`>=` arm when neither operand is statically typed. */
