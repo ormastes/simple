@@ -392,13 +392,10 @@ pub fn driver_native_capsule_receipt_size_canary_v1(
 val NATIVE_MODULE_CACHE_SHADOW_RECEIPT_VERSION: text = "native-module-cache-shadow-receipt-v1"
 val NATIVE_MODULE_CACHE_SHADOW_MISMATCH_LIMIT: i64 = 64
 
-fn driver_native_shadow_witness_with_mir_identity_v1(
+fn _driver_native_shadow_witness_from_mir_id_v1(
     ctx: CompileContext, module_name: text, module: MirModule,
-    config: NativeModuleConfigFactV1
-) -> (text, text, text):
-    val mir_identity = native_capsule_mir_identity_v1(module)
-    if module_name == "" or mir_identity == "":
-        return ("", "missing-module-or-mir-identity", "")
+    config: NativeModuleConfigFactV1, mir_identity: text
+) -> (text, text):
     # Use facts captured before source/surface eviction. Keeping the complete
     # surface/body graph solely for cache admission defeats low-memory mode.
     var dependencies = NativeModuleCacheFactSetV1(module_id: module_name,
@@ -419,21 +416,21 @@ fn driver_native_shadow_witness_with_mir_identity_v1(
         resolutions = native_resolution_facts_v1(module_name, surfaces)
     if not dependencies.valid:
         return ("native-module-cache-witness-v1-invalid|{module_name}|{mir_identity}|{dependencies.reason}",
-            dependencies.reason, mir_identity)
+            dependencies.reason)
     if not resolutions.valid:
         return ("native-module-cache-witness-v1-invalid|{module_name}|{mir_identity}|{resolutions.reason}",
-            resolutions.reason, mir_identity)
+            resolutions.reason)
     # MIR lowering always attaches the retained trace collection, including an
     # authoritative empty collection for modules with no external layout use.
     val layouts = native_external_layout_facts_from_mir_v1(module, true)
     if not layouts.valid:
         return ("native-module-cache-witness-v1-invalid|{module_name}|{mir_identity}|{layouts.reason}",
-            layouts.reason, mir_identity)
+            layouts.reason)
     val complete_facts = native_module_cache_fact_set_merge_v1(
         dependencies, resolutions, layouts)
     if not complete_facts.valid:
         return ("native-module-cache-witness-v1-invalid|{module_name}|{mir_identity}|{complete_facts.reason}",
-            complete_facts.reason, mir_identity)
+            complete_facts.reason)
     # Keep the receiver-ABI-sensitive composite outside a cross-module method
     # call; the existing canonical free constructor receives the same facts.
     val witness = native_module_cache_witness_v1(
@@ -441,9 +438,34 @@ fn driver_native_shadow_witness_with_mir_identity_v1(
         complete_facts.resolutions, complete_facts.layouts, config)
     if not witness.valid:
         return ("native-module-cache-witness-v1-invalid|{module_name}|{mir_identity}|{witness.reason}",
-            witness.reason, mir_identity)
+            witness.reason)
     ("native-module-cache-witness-v1|{module_name}|{mir_identity}|{witness.dependency_fold}|{witness.resolution_fold}|{witness.cross_module_layout_fingerprint}|{witness.config_fingerprint}",
-        "ok", mir_identity)
+        "ok")
+
+fn driver_native_shadow_witness_with_mir_identity_v1(
+    ctx: CompileContext, module_name: text, module: MirModule,
+    config: NativeModuleConfigFactV1
+) -> (text, text, text):
+    val mir_identity = native_capsule_mir_identity_v1(module)
+    if module_name == "" or mir_identity == "":
+        return ("", "missing-module-or-mir-identity", "")
+    # Witness fact extraction builds intermediate dependency/resolution/layout
+    # row arrays across every cached and uncached module; keep scratch transient
+    # and promote only the two compact result strings.
+    if transient_array_scope_state_v1() != 0 or not transient_scope_begin():
+        val (witness_text, reason_text) = _driver_native_shadow_witness_from_mir_id_v1(
+            ctx, module_name, module, config, mir_identity)
+        return (witness_text, reason_text, mir_identity)
+    val (witness_text, reason_text) = _driver_native_shadow_witness_from_mir_id_v1(
+        ctx, module_name, module, config, mir_identity)
+    val paused = transient_scope_pause()
+    val promoted = paused and transient_promote(witness_text) and transient_promote(reason_text)
+    val ended = transient_scope_end()
+    if paused and promoted and ended:
+        return (witness_text, reason_text, mir_identity)
+    val (fallback_witness, fallback_reason) = _driver_native_shadow_witness_from_mir_id_v1(
+        ctx, module_name, module, config, mir_identity)
+    (fallback_witness, fallback_reason, mir_identity)
 
 fn driver_native_shadow_witness_v1(
     ctx: CompileContext, module_name: text, module: MirModule,
@@ -2967,6 +2989,8 @@ impl CompilerDriver:
                         ctx.mir_modules[name].functions.keys().len(),
                         ctx.mir_modules[name].statics.keys().len(),
                         driver_native_prelower_mir_fingerprint_v1(ctx, name))
+                if low_memory:
+                    cache_hit_evict_names = cache_hit_evict_names.push(name)
                 continue
             val cache_source = driver_native_module_cache_source(ctx, name)
             var used_cache = false

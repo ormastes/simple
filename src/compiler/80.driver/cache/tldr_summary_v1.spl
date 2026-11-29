@@ -12,7 +12,7 @@
 # Decl identity = (module_id, stable_symbol_id).
 #
 # Wire form:
-#   tldr-summary-v1.2\nmodule: <id>\nsource: sha256:<hex>\ndigest: sha256:<hex>\n
+#   tldr-summary-v1.3\nmodule: <id>\nsource: sha256:<hex>\ndigest: sha256:<hex>\n
 #   <section records, sorted>
 # `digest` is sha256 over the full rendered section body (struct fields,
 # signatures, variants), NOT interface_digest_of_source (under-captures fields).
@@ -30,9 +30,10 @@ use compiler.driver.cache.tldr_layout_v1.{tldr_publish_v1}
 use compiler.semantics.symbol_id.stable_id.{SymbolComponents, stable_symbol_id}
 
 
-# v1.2: impl rows keep multi-line member parameter lists; a cached v1.1
-# summary for unchanged source would keep the truncated rows.
-val TLDR_SUMMARY_MAGIC_V1: text = "tldr-summary-v1.2"
+# v1.3: cleanly closed indented triple-quoted strings inside bodies no
+# longer poison the module with fallback|multiline-string; bump magic so
+# cached v1.2 summaries carrying that false fallback regenerate.
+val TLDR_SUMMARY_MAGIC_V1: text = "tldr-summary-v1.3"
 
 var _TLDR_FALLBACKS_V1: i64 = 0
 
@@ -220,6 +221,19 @@ fn _tldr_scan_triple_state_v1(line: text, start_in_block: bool) -> bool:
         i = i + 1
     in_block
 
+fn _tldr_line_starts_section_v1(word: text, decl: text) -> bool:
+    if word == "impl" or word == "extend":
+        return true
+    if word == "struct" or word == "class" or word == "enum" or word == "bitfield" or word == "type":
+        return true
+    if word == "trait" or word == "val" or word == "const" or word == "var":
+        return true
+    if word == "fn":
+        val lt = decl.index_of("<")
+        val paren = decl.index_of("(")
+        return lt > 0 and (paren < 0 or lt < paren)
+    false
+
 # Summary entries ("<kind>|<body>") of one module's own source, sorted.
 pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
     var out = module_tldr_sections_of_source_v1(source)
@@ -230,6 +244,9 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
     var attrs: [text] = []
     var in_docstring = false
     var in_triple_str = false
+    var in_section_block = false
+    var triple_in_section = false
+    var triple_fallback_noted = false
     var li = 0
     while li < lines.len():
         val line = lines[li]
@@ -238,7 +255,16 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
             in_docstring = _tldr_scan_triple_state_v1(line, true)
             continue
         if in_triple_str:
+            # A column-0 line inside a section's triple-quoted string stops
+            # module_tldr_sections_of_source_v1's block scan early; keep fallback.
+            if triple_in_section and not triple_fallback_noted and line != "" and
+                    not line.starts_with(" ") and not line.starts_with("\t"):
+                out = _tldr_note_fallback_v1(module_id, "multiline-string", out)
+                triple_fallback_noted = true
             in_triple_str = _tldr_scan_triple_state_v1(line, true)
+            if not in_triple_str:
+                triple_in_section = false
+                triple_fallback_noted = false
             continue
         if line == "" or line.starts_with("#"):
             continue
@@ -248,12 +274,16 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
         if line.starts_with(" ") or line.starts_with("\t"):
             in_triple_str = _tldr_scan_triple_state_v1(line, false)
             if in_triple_str:
-                out = _tldr_note_fallback_v1(module_id, "multiline-string", out)
+                triple_in_section = in_section_block
+                triple_fallback_noted = false
             continue
         in_triple_str = _tldr_scan_triple_state_v1(line, false)
         if in_triple_str:
             out = _tldr_note_fallback_v1(module_id, "multiline-string", out)
+            triple_in_section = false
+            triple_fallback_noted = true
         if line.starts_with("@"):
+            in_section_block = false
             val attr_trimmed = line.trim()
             if attr_trimmed == "@end" or attr_trimmed == "@else" or attr_trimmed == "@else:" or
                     (attr_trimmed.starts_with("@when(") and attr_trimmed.ends_with(":")) or
@@ -272,6 +302,7 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
         val sp = decl.index_of(" ")
         val word = if sp > 0: decl.substring(0, sp) else: decl
         val rest = if sp > 0: decl.substring(sp + 1).trim() else: ""
+        in_section_block = _tldr_line_starts_section_v1(word, decl)
         if word == "import" or word == "use" or word == "export":
             # Source-ordered statement text: strip `#` comments outside string
             # literals on each line BEFORE counting `{` / `}` so comment braces
@@ -282,6 +313,8 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
                 in_triple_str = _tldr_scan_triple_state_v1(cont_raw, in_triple_str)
                 if in_triple_str:
                     out = _tldr_note_fallback_v1(module_id, "multiline-string", out)
+                    triple_in_section = false
+                    triple_fallback_noted = true
                 val next_line = _tldr_strip_line_comment_v1(cont_raw)
                 stmt = stmt + "\n" + next_line
                 li = li + 1
@@ -342,6 +375,8 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
             in_triple_str = _tldr_scan_triple_state_v1(cont_line, in_triple_str)
             if in_triple_str:
                 out = _tldr_note_fallback_v1(module_id, "multiline-string", out)
+                triple_in_section = false
+                triple_fallback_noted = true
             header = header + " " + cont_line.trim()
             header_scan = header_scan + "\n" + cont_line.trim()
             li = li + 1
@@ -354,6 +389,8 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
         attrs = []
     if in_docstring:
         out = _tldr_note_fallback_v1(module_id, "unclosed-docstring", out)
+    if in_triple_str and not triple_fallback_noted:
+        out = _tldr_note_fallback_v1(module_id, "multiline-string", out)
     for name in exported:
         out.push("export|" + name)
     if use_stmts.len() > 0:
