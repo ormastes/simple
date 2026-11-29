@@ -25,6 +25,56 @@ fn unannotated_literal_global_type(value: Option<&Expr>) -> TypeId {
     }
 }
 
+thread_local! {
+    /// Full (non-memoized) import walks per unit during one top-level
+    /// `load_imported_types` call; only filled under `SIMPLE_TRACE_IMPORT_LOAD`.
+    static IMPORT_LOAD_WALKS: std::cell::RefCell<std::collections::HashMap<String, ImportWalkStat>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    /// Wall time of nested walks, one accumulator per active walk, so each
+    /// walk's figures are exclusive of the walks it triggers.
+    static IMPORT_LOAD_CHILD_SECS: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Exclusive seconds per walk segment (see `ImportWalkSegment`) and the
+    /// number of AST parses (memo misses) on this thread.
+    static IMPORT_LOAD_SEGMENTS: std::cell::RefCell<[f64; 4]> = const { std::cell::RefCell::new([0.0; 4]) };
+    static IMPORT_LOAD_PARSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Clone, Default)]
+struct ImportWalkStat {
+    walks: u32,
+    fails: u32,
+    targets: std::collections::HashSet<String>,
+    self_secs: f64,
+}
+
+/// Segments of one uncached import walk, timed exclusive of nested walks.
+#[derive(Clone, Copy)]
+enum ImportWalkSegment {
+    Parse = 0,
+    Preregister = 1,
+    Dependencies = 2,
+    Register = 3,
+}
+
+/// Times one segment of a walk when `SIMPLE_TRACE_IMPORT_LOAD` is set.
+fn traced_segment<T>(segment: ImportWalkSegment, f: impl FnOnce() -> T) -> T {
+    if !import_load_trace_enabled() {
+        return f();
+    }
+    let child_before = IMPORT_LOAD_CHILD_SECS.with(|c| c.borrow().last().copied().unwrap_or(0.0));
+    let start = std::time::Instant::now();
+    let out = f();
+    let total = start.elapsed().as_secs_f64();
+    let child_after = IMPORT_LOAD_CHILD_SECS.with(|c| c.borrow().last().copied().unwrap_or(0.0));
+    IMPORT_LOAD_SEGMENTS.with(|s| s.borrow_mut()[segment as usize] += total - (child_after - child_before));
+    out
+}
+
+fn import_load_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("SIMPLE_TRACE_IMPORT_LOAD").is_ok())
+}
+
 /// Read + parse an imported module, memoized per process.
 ///
 /// The memo itself is `module_cache::PARSED_SOURCE_CACHE`, which the
@@ -43,6 +93,9 @@ pub(crate) fn parsed_imported_module(path: &std::path::Path) -> Option<std::sync
         return hit.ast();
     }
     crate::perf_counters::bump(&crate::perf_counters::IMPORT_AST_PARSES, 1);
+    if import_load_trace_enabled() {
+        IMPORT_LOAD_PARSES.with(|p| p.set(p.get() + 1));
+    }
     crate::interpreter::shared_source_for_target(path, target).ast()
 }
 
@@ -1286,6 +1339,46 @@ impl Lowerer {
     /// # Returns
     /// Ok(()) if successful, Err if module can't be loaded or parsed
     pub(super) fn load_imported_types(&mut self, module_path: &ModulePath, target: &ImportTarget) -> LowerResult<()> {
+        if self.import_stack.is_empty() && import_load_trace_enabled() {
+            let start = std::time::Instant::now();
+            IMPORT_LOAD_WALKS.with(|w| w.borrow_mut().clear());
+            IMPORT_LOAD_SEGMENTS.with(|s| *s.borrow_mut() = [0.0; 4]);
+            let parses_before = IMPORT_LOAD_PARSES.with(|p| p.get());
+            let result = self.load_imported_types_inner(module_path, target);
+            let parses = IMPORT_LOAD_PARSES.with(|p| p.get()) - parses_before;
+            let seg = IMPORT_LOAD_SEGMENTS.with(|s| *s.borrow());
+            let mut walks: Vec<(String, ImportWalkStat)> =
+                IMPORT_LOAD_WALKS.with(|w| w.borrow().clone().into_iter().collect());
+            let total: u32 = walks.iter().map(|(_, s)| s.walks).sum();
+            let fails: u32 = walks.iter().map(|(_, s)| s.fails).sum();
+            walks.sort_by(|a, b| b.1.self_secs.total_cmp(&a.1.self_secs).then_with(|| a.0.cmp(&b.0)));
+            let top: Vec<String> = walks
+                .iter()
+                .take(8)
+                .map(|(u, s)| format!("{}x/{}t/{}f {:.2}s {u}", s.walks, s.targets.len(), s.fails, s.self_secs))
+                .collect();
+            eprintln!(
+                "[import-load] {:.2}s walks={} fails={} parses={} parse={:.2}s prereg={:.2}s deps={:.2}s register={:.2}s units={} ok={} {} <- {:?} top=[{}]",
+                start.elapsed().as_secs_f64(),
+                total,
+                fails,
+                parses,
+                seg[ImportWalkSegment::Parse as usize],
+                seg[ImportWalkSegment::Preregister as usize],
+                seg[ImportWalkSegment::Dependencies as usize],
+                seg[ImportWalkSegment::Register as usize],
+                walks.len(),
+                result.is_ok(),
+                module_path.segments.join("."),
+                self.current_file,
+                top.join(", ")
+            );
+            return result;
+        }
+        self.load_imported_types_inner(module_path, target)
+    }
+
+    fn load_imported_types_inner(&mut self, module_path: &ModulePath, target: &ImportTarget) -> LowerResult<()> {
         if Self::is_non_addressable_root_import(module_path, target) {
             return Ok(());
         }
@@ -1363,7 +1456,49 @@ impl Lowerer {
         self.loaded_modules.insert(unit_key.clone());
         self.import_stack.push(resolved.path.clone());
         self.import_key_stack.push(import_key.clone());
+        let trace_start = if import_load_trace_enabled() {
+            IMPORT_LOAD_CHILD_SECS.with(|c| c.borrow_mut().push(0.0));
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        let trace_unit = trace_start.map(|_| unit_key.display().to_string());
+        let result = self.load_imported_unit_walk(module_path, target, &resolved, unit_key, caller_key, import_key);
+        if let (Some(start), Some(trace_unit)) = (trace_start, trace_unit) {
+            let total = start.elapsed().as_secs_f64();
+            let children = IMPORT_LOAD_CHILD_SECS.with(|c| {
+                let mut c = c.borrow_mut();
+                let mine = c.pop().unwrap_or(0.0);
+                if let Some(parent) = c.last_mut() {
+                    *parent += total;
+                }
+                mine
+            });
+            let target_key = Self::import_target_cache_key(target);
+            IMPORT_LOAD_WALKS.with(|w| {
+                let mut w = w.borrow_mut();
+                let stat = w.entry(trace_unit).or_default();
+                stat.walks += 1;
+                if result.is_err() {
+                    stat.fails += 1;
+                }
+                stat.targets.insert(target_key);
+                stat.self_secs += total - children;
+            });
+        }
+        result
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn load_imported_unit_walk(
+        &mut self,
+        module_path: &ModulePath,
+        target: &ImportTarget,
+        resolved: &crate::module_resolver::ResolvedModule,
+        unit_key: PathBuf,
+        caller_key: PathBuf,
+        import_key: (PathBuf, String),
+    ) -> LowerResult<()> {
         if resolved.path.extension().is_some_and(|ext| ext == "smf") {
             let result = self.load_types_from_smf(&resolved.path, target);
             self.import_stack.pop();
@@ -1377,9 +1512,10 @@ impl Lowerer {
 
         // Read and parse the module file (memoized per process, same rationale
         // as the pre-register site above).
-        let imported_module = parsed_imported_module(&resolved.path).ok_or_else(|| {
-            LowerError::ModuleResolution(format!("Failed to read or parse module file {:?}", resolved.path))
-        })?;
+        let imported_module = traced_segment(ImportWalkSegment::Parse, || parsed_imported_module(&resolved.path))
+            .ok_or_else(|| {
+                LowerError::ModuleResolution(format!("Failed to read or parse module file {:?}", resolved.path))
+            })?;
 
         let previous_file = self.current_file.clone();
         self.current_file = Some(resolved.path.clone());
@@ -1395,11 +1531,13 @@ impl Lowerer {
             // [WARN], and the value degraded to ANY -- which then fails every
             // later field access. Names only, and `preregister_imported_type_names`
             // is already cycle-safe, so this cannot recurse unboundedly.
-            for item in &imported_module.items {
-                if let Node::UseStmt(use_stmt) = item {
-                    let _ = self.preregister_imported_type_names(&use_stmt.path, &use_stmt.target);
+            traced_segment(ImportWalkSegment::Preregister, || {
+                for item in &imported_module.items {
+                    if let Node::UseStmt(use_stmt) = item {
+                        let _ = self.preregister_imported_type_names(&use_stmt.path, &use_stmt.target);
+                    }
                 }
-            }
+            });
             // ...then their full definitions (Pass 0.5b's counterpart). The
             // name alone only yields an EMPTY placeholder struct, so field
             // access on it still fails; the fields have to come across too.
@@ -1410,14 +1548,18 @@ impl Lowerer {
             // These are the imported module's OWN imports: loaded only so its
             // signatures resolve, never as names of the module being lowered.
             self.dependency_import_depth += 1;
-            for item in &imported_module.items {
-                if let Node::UseStmt(use_stmt) = item {
-                    let _ = self.load_imported_types(&use_stmt.path, &use_stmt.target);
+            traced_segment(ImportWalkSegment::Dependencies, || {
+                for item in &imported_module.items {
+                    if let Node::UseStmt(use_stmt) = item {
+                        let _ = self.load_imported_types(&use_stmt.path, &use_stmt.target);
+                    }
                 }
-            }
+            });
             self.dependency_import_depth -= 1;
 
-            let imported_count = self.register_imported_symbols_from_items(&imported_module.items, target, &resolved.path)?;
+            let imported_count = traced_segment(ImportWalkSegment::Register, || {
+                self.register_imported_symbols_from_items(&imported_module.items, target, &resolved.path)
+            })?;
             let prefix = module_path.segments.join(".");
             if !prefix.is_empty() {
                 for item in &imported_module.items {
