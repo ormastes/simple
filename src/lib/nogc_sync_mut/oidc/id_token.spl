@@ -1,31 +1,22 @@
 """
 # OIDC ID Token Validation
 
-Parses and validates OpenID Connect ID tokens (JWTs). Checks issuer,
-audience, and expiration claims. Signature verification delegates to
-`std.common.jwt.verify` which is currently a stub -- callers will get
-an explicit error until the JWT library gains real JWKS-based verification.
-
-## Usage
-
-```text
-use std.nogc_sync_mut.oidc.id_token.{IdTokenValidator}
-
-val validator = IdTokenValidator.new("https://accounts.google.com", "my-client-id")
-val claims = validator.validate(token_string, jwks_json)?
-```
+Parses and validates OpenID Connect ID tokens (JWTs). Verifies JWKS signatures
+(`EdDSA`, `ES256`, `RS256`) via `std.common.jwt.verify`, and validates
+issuer, audience, authorized party (`azp`), required timestamps (`exp`, `iat`, `nbf`),
+and transaction `nonce`.
 """
 
 use std.common.jwt.decode.{split_token, json_parse_object}
 use std.common.jwt.claims.{get_claim}
-use std.common.base_encoding.base64.{base64url_decode}
-use std.common.jwt.verify.{verify_signature}
+use std.common.jwt.encode.{base64url_decode}
+use std.common.jwt.verify.{verify_jwt_with_jwks}
 
 # ============================================================================
 # IdTokenClaims
 # ============================================================================
 
-struct IdTokenClaims:
+pub struct IdTokenClaims:
     """Parsed OIDC ID token claims."""
     issuer: text
     subject: text
@@ -36,7 +27,7 @@ struct IdTokenClaims:
     email: text
     name: text
 
-    static fn from_jwt_claims(claims_json: text) -> Result<IdTokenClaims, text>:
+    pub static fn from_jwt_claims(claims_json: text) -> Result<IdTokenClaims, text>:
         """Parse JWT claims JSON into IdTokenClaims struct."""
         val pairs = json_parse_object(claims_json)
         if pairs.length() == 0:
@@ -70,17 +61,50 @@ struct IdTokenClaims:
             name: name_val
         ))
 
+fn _parse_strict_unix_time(raw: text) -> Result<i64, text>:
+    if raw == "":
+        return Err("missing required numeric time claim")
+    var result: i64 = 0
+    var i = 0
+    val len = raw.length()
+    while i < len:
+        val code = raw.char_at(i).byte_at(0) as i64
+        if code < 48 or code > 57:
+            return Err("malformed non-numeric time claim '{raw}'")
+        result = result * 10 + (code - 48)
+        i = i + 1
+    if result <= 0:
+        return Err("time claim must be positive")
+    Ok(result)
+
+fn _audience_matches(raw_aud: text, expected_aud: text) -> bool:
+    if raw_aud == expected_aud:
+        return true
+    # Support JSON array audience string `[ "c1", "c2" ]`
+    val trimmed = raw_aud.trim()
+    if trimmed.starts_with("[") and trimmed.ends_with("]"):
+        val needle = "\"" + expected_aud + "\""
+        return trimmed.contains(needle)
+    false
+
+fn _is_multi_audience(raw_aud: text) -> bool:
+    val trimmed = raw_aud.trim()
+    if not trimmed.starts_with("["):
+        return false
+    # Multiple audiences if more than one comma-separated element
+    trimmed.contains(",")
+
 # ============================================================================
 # IdTokenValidator
 # ============================================================================
 
-class IdTokenValidator:
+pub class IdTokenValidator:
     """Validates OIDC ID tokens against expected issuer/audience."""
     expected_issuer: text
     expected_audience: text
     clock_skew_seconds: i64
 
-    static fn new(issuer: text, audience: text) -> IdTokenValidator:
+    pub static fn new(issuer: text, audience: text) -> IdTokenValidator:
         """Create a validator with 60-second default clock skew tolerance."""
         IdTokenValidator(
             expected_issuer: issuer,
@@ -89,31 +113,71 @@ class IdTokenValidator:
         )
 
 impl IdTokenValidator:
-    fn validate(token: text, jwks_json: text) -> Result<IdTokenClaims, text>:
-        """Verify JWT signature using JWKS, then validate claims.
-
-        NOTE: Signature verification currently returns an error because
-        the underlying jwt.verify module is a stub. This will succeed
-        once jwt.verify gains real JWKS-based RS256 verification.
-        """
-        val sig_ok = verify_signature(token, jwks_json, "RS256")
-        if not sig_ok:
-            return Err("JWT signature verification failed (jwt.verify is not yet implemented for JWKS)")
-
-        val parts = split_token(token)
-        if parts.length() != 3:
-            return Err("malformed JWT: expected 3 dot-separated parts")
-
-        val payload_b64 = parts[1]
-        val payload_json = base64url_decode(payload_b64)
-        if payload_json == "":
-            return Err("failed to decode JWT payload")
-
+    pub fn validate(token: text, jwks_json: text) -> Result<IdTokenClaims, text>:
+        """Verify JWT signature using JWKS (EdDSA, ES256, RS256), then validate claims."""
+        val payload_json = verify_jwt_with_jwks(token, jwks_json, ["EdDSA", "ES256", "RS256"])?
         val claims = IdTokenClaims.from_jwt_claims(payload_json)?
         self.validate_claims(claims)?
         Ok(claims)
 
-    fn validate_claims(claims: IdTokenClaims) -> Result<(), text>:
+    pub fn validate_strict(
+        token: text,
+        jwks_json: text,
+        expected_nonce: text,
+        allowed_algs: [text],
+        now_seconds: i64
+    ) -> Result<IdTokenClaims, text>:
+        """Strict OIDC Core 1.0 ID token validation:
+        signature + allowed_algs + iss + sub + aud/azp + strict exp/iat/nbf + nonce.
+        """
+        val payload_json = verify_jwt_with_jwks(token, jwks_json, allowed_algs)?
+        val pairs = json_parse_object(payload_json)
+        if pairs.length() == 0:
+            return Err("empty or invalid claims JSON")
+
+        val iss = get_claim(pairs, "iss")
+        val sub = get_claim(pairs, "sub")
+        val aud = get_claim(pairs, "aud")
+        val azp = get_claim(pairs, "azp")
+        val exp_raw = get_claim(pairs, "exp")
+        val iat_raw = get_claim(pairs, "iat")
+        val nbf_raw = get_claim(pairs, "nbf")
+        val nonce_val = get_claim(pairs, "nonce")
+
+        if iss != self.expected_issuer:
+            return Err("issuer mismatch: expected {self.expected_issuer}, got {iss}")
+        if sub == "":
+            return Err("missing required claim: sub")
+        if not _audience_matches(aud, self.expected_audience):
+            return Err("audience mismatch: expected {self.expected_audience}, got {aud}")
+        if _is_multi_audience(aud) and azp != self.expected_audience:
+            return Err("authorized party (azp) mismatch for multi-audience ID token")
+        if expected_nonce != "" and nonce_val != expected_nonce:
+            return Err("OIDC nonce mismatch")
+
+        val exp_val = _parse_strict_unix_time(exp_raw)?
+        val iat_val = _parse_strict_unix_time(iat_raw)?
+        if now_seconds > exp_val + self.clock_skew_seconds:
+            return Err("ID token expired at {exp_val}, current time {now_seconds}")
+        if iat_val > now_seconds + self.clock_skew_seconds:
+            return Err("ID token issued_at {iat_val} is in the future")
+        if nbf_raw != "":
+            val nbf_val = _parse_strict_unix_time(nbf_raw)?
+            if now_seconds + self.clock_skew_seconds < nbf_val:
+                return Err("ID token not valid before {nbf_val}")
+
+        Ok(IdTokenClaims(
+            issuer: iss,
+            subject: sub,
+            audience: aud,
+            expiry: exp_val,
+            issued_at: iat_val,
+            nonce: nonce_val,
+            email: get_claim(pairs, "email"),
+            name: get_claim(pairs, "name")
+        ))
+
+    pub fn validate_claims(claims: IdTokenClaims) -> Result<(), text>:
         """Check issuer, audience, and expiration."""
         if claims.issuer != self.expected_issuer:
             return Err("issuer mismatch: expected {self.expected_issuer}, got {claims.issuer}")
