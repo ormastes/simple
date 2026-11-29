@@ -44,6 +44,8 @@ Create executable SSpec scenarios under `test/03_system/feature/processing/` and
 
 ## Qualification records and nonfunctional measures
 
+The prepared library uses the existing `processing.backend` variant. The default selects the CPU reference. The `processing_cuda_hybrid` and `processing_cuda_strict` profiles in `config/var.sdn` select the same configured executor entry point. Hybrid scans perform the predicate on CUDA and preserve row order through host compaction. Strict CUDA admits the native GEMM descriptor and rejects scans that require host compaction. The Vulkan scan has physical shader evidence and still needs an owner that holds the queue and device lease through retirement.
+
 Record the command, exact source revision, canonical configuration, operation and feature IDs, scenario manifest, target/toolchain/provider identities, artifact identity, all stage origins, result digest, correctness oracle, observed time/memory and verdict. Keep execution, compile-only, unsupported, unavailable, incomplete and measured claims distinct. Store structured receipts in SDN. Use a declared precision contract and predeclared thresholds before collecting performance evidence.
 
 - DataFrame. Measure planning CPU time and RSS for unused features, plan growth, long operator chains and join graphs. Test warm cache, scaling for avoidable quadratic plans and transfer-inclusive hybrid break-even. Record complexity symbolic inputs, actual selected algorithm and permitted materialization.
