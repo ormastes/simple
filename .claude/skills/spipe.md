@@ -1443,20 +1443,11 @@ reusing old code. Keep the spec close to the cache owner and mirror it into
 
 ### Native HTTPServer benchmark evidence
 
-For native HTTPServer/static-file performance work, an aggregate gate script
-(`scripts/check/check-native-pure-simple-goal-status.shs`) and focused peer
-wrappers (`check-web-server-nginx-live-compare.shs`,
-`check-web-server-static-external-live-compare.shs --require-simple-ge-all`,
-`check-web-server-go-erlang-static-compare.shs --require-simple-ge`,
-`check-httpserver-live-static.shs`,
-`check-httpserver-static-profile-counters.shs --broad --require-retained`) are
-planned but not yet built. The real retained data lives in
-`doc/10_metrics/webserver/nginx_baseline_2026-05-27.md` and
-`doc/10_metrics/webserver/nginx_compare_baseline.sdn` — keep
-`doc/07_guide/infra/testing/benchmarking.md` aligned with those when rows
-change. Current retained nginx rows are 1KB Simple `15503.65` RPS
-vs nginx `15115.00`, and 1MB Simple `1884.42` RPS vs nginx `1376.25`; the
-retained Vulkan offscreen 8K row is `3527` FPS.
+Use the nginx measurements in `doc/10_metrics/webserver/nginx_baseline_2026-05-27.md`
+and `doc/10_metrics/webserver/nginx_compare_baseline.sdn` as historical
+reference. The Simple rows are pending and the release branch has no automated
+parity gate. Follow `doc/07_guide/infra/testing/benchmarking.md` to collect
+comparable measurements for a native HTTPServer performance claim.
 
 Avoid boolean-wrapper assertions such as `expect(a == b).to_equal(true)` or
 `expect(a != b).to_equal(false)`. Prefer direct value matchers such as
