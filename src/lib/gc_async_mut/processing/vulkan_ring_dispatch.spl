@@ -43,8 +43,11 @@ enum ProcessingVulkanProgramKey:
     Tile
     ScanStrict
 
-# The strict shader owns one workgroup and loops over bounded chunks.
-val VULKAN_STRICT_SCAN_MAX_ROWS: i64 = 65536
+# Keep the one-dispatch path within its original admitted range.
+val VULKAN_STRICT_SCAN_DIRECT_ROWS: i64 = 65536
+# Largest N satisfying 2*N + 2*ceil(N/128) + 1 <= VULKAN_STORAGE_WORD_LIMIT
+# and N + 1 <= VULKAN_WORD_TRANSFER_LIMIT.
+val VULKAN_STRICT_SCAN_MAX_ROWS: i64 = 16647159
 
 class _VulkanRingProgram:
     operation: ProcessingVulkanProgramKey
@@ -138,7 +141,7 @@ class ProcessingVulkanRingDispatch:
     me _create_active_program(operation: ProcessingVulkanProgramKey) -> Result<bool, text>:
         val push_word_count = match operation:
             case ProcessingVulkanProgramKey.Scan: 3
-            case ProcessingVulkanProgramKey.ScanStrict: 3
+            case ProcessingVulkanProgramKey.ScanStrict: 4
             case ProcessingVulkanProgramKey.Tile: 9
         val shader_words = match operation:
             case ProcessingVulkanProgramKey.Scan: processing_scan_vulkan_shader_words()
@@ -192,18 +195,23 @@ class ProcessingVulkanRingDispatch:
         val program = self.active.unwrap()
         val first_count = first.len().to_i64()
         val second_count = second.len().to_i64()
+        val compacted_scan = operation == ProcessingVulkanProgramKey.ScanStrict
+        val push_words = if compacted_scan: program.push_word_count - 1 else: program.push_word_count
         if (count <= 0 or count > VULKAN_WORD_TRANSFER_LIMIT or
             first_count > VULKAN_WORD_TRANSFER_LIMIT or second_count > VULKAN_WORD_TRANSFER_LIMIT or
-            push.len().to_i64() != program.push_word_count or
+            push.len().to_i64() != push_words or
             (overwrite_first and (second_count != 0 or first_count != count))):
             return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("invalid-layout"))
-        val compacted_scan = operation == ProcessingVulkanProgramKey.ScanStrict
         if compacted_scan and (first_count <= 0 or first_count > VULKAN_STRICT_SCAN_MAX_ROWS or
                 overwrite_first or second_count != 0 or count != first_count + 1 or
                 push[0].to_i64() != first_count):
             return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("invalid-compaction-layout"))
+        val hierarchical = compacted_scan and first_count > VULKAN_STRICT_SCAN_DIRECT_ROWS
+        val groups = if compacted_scan: (first_count + 127) / 128 else: (count + 127) / 128
         self.count = count
         self.output_offset = if overwrite_first: 0 else: first_count + second_count
+        if hierarchical:
+            self.output_offset = self.output_offset + 2 * groups
         val total_words = self.output_offset + count
         if total_words > VULKAN_STORAGE_WORD_LIMIT:
             return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("storage-limit"))
@@ -221,13 +229,10 @@ class ProcessingVulkanRingDispatch:
             return self._reject_payload(self._reason("acquire-failed"))
         self.token = token
         val cmd = self.ring.command(token)
-        val groups = if compacted_scan: 1 else: (self.count + 127) / 128
-        val gx = if groups > 65535: 65535 else: groups
-        val gy = (groups + gx - 1) / gx
         if (cmd <= 0 or not vulkan_sffi_bind_pipeline(cmd, program.pipeline) or
             not vulkan_sffi_bind_descriptors(cmd, self.descriptor) or
-            not vulkan_push_words(cmd, program.pipeline, push) or
-            not vulkan_sffi_dispatch(cmd, gx, gy, 1) or not vulkan_sffi_end_compute(cmd)):
+            not _record_program_dispatches(cmd, program.pipeline, push, groups, compacted_scan, hierarchical) or
+            not vulkan_sffi_end_compute(cmd)):
             self.poisoned = true
             return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("record-failed"))
         val submitted = self.ring.submit(token)
@@ -276,7 +281,7 @@ class ProcessingVulkanRingDispatch:
             var previous = -1
             for word in words:
                 val row = word.to_i64()
-                if row <= previous or row >= self.output_offset:
+                if row <= previous or row >= self.count - 1:
                     return ProcessingVulkanRingDispatchOutcome.Failed(self._reason("invalid-compaction-row"))
                 previous = row
         val transferred_words = if compacted_scan: words_count + 1 else: words_count
@@ -307,6 +312,26 @@ class ProcessingVulkanRingDispatch:
             return false
         self.standby = None
         true
+
+fn _dispatch_groups(cmd: i64, groups: i64) -> bool:
+    val x = if groups > 65535: 65535 else: groups
+    val y = (groups + x - 1) / x
+    vulkan_sffi_dispatch(cmd, x, y, 1)
+
+fn _record_program_dispatches(cmd: i64, pipeline: i64, push: [u32], groups: i64,
+        compacted_scan: bool, hierarchical: bool) -> bool:
+    if not compacted_scan:
+        return vulkan_push_words(cmd, pipeline, push) and _dispatch_groups(cmd, groups)
+
+    # The Vulkan dispatch seam appends a compute memory barrier after each
+    # dispatch. The command and its payload retain one ring token throughout.
+    val phases = if hierarchical: [1u32, 2u32, 3u32] else: [0u32]
+    for phase in phases:
+        val phase_push = [push[0], push[1], push[2], phase]
+        val phase_groups = if phase == 0u32 or phase == 2u32: 1 else: groups
+        if not vulkan_push_words(cmd, pipeline, phase_push) or not _dispatch_groups(cmd, phase_groups):
+            return false
+    true
 
 export ProcessingVulkanProgramKey, ProcessingVulkanRingDispatch, ProcessingVulkanRingDispatchOutcome, ProcessingVulkanRingWords
 export VULKAN_STRICT_SCAN_MAX_ROWS
