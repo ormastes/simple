@@ -80,6 +80,8 @@ The [physical Vulkan claim receipt](evidence/processing_signed_vulkan_claimed_ow
 
 The [disabled live-services receipt](evidence/processing_vulkan_live_overlay_disabled_2026-11-30.sdn) uses the same application fixture with the default live-service selection. The switch command exited with the expected refusal before signed input handling. The native file trace found no NVIDIA or DRM device path and no Vulkan ICD access.
 
+For authored cutover qualification, compile the same DataFrame → Tile → DataFrame program as an entry under `processing_live_cpu_vulkan`. Resolve the named profile against the frozen project using the native variant planner, then pass its ordered source roots and that same project identity to the compiler. Inspect the generated scan calls and cooperative GEMM in the emitted units before linking. Run the linked executable's CPU entry, then use its exact digest to describe, sign and execute the live cutover. The authored function must run through the same borrowed SOSIX scope under all three admitted bindings. Check logical completion sizes of 24, 12 and 8 bytes, the expected records and selection ordinals, the Tile values, and the required physical readback for each Vulkan stage. Consume the separately retained departing CPU and Vulkan tickets with their original bindings.
+
 ### Collection source qualification
 
 The [native array binding provenance receipt](evidence/processing_inferred_array_binding_provenance_aarch64_2026-11-30.sdn) preserves the flat Array<Any> hint for an unannotated literal while the rich AST still marks the binding inferred. Written erased and typed array annotations retain their identity after the flat pool restore. The result is a parser and cache qualification. Authored query execution remains a separate gate.
@@ -149,6 +151,8 @@ The first strict group implementation uses one typed SOSIX operation on both pro
 The [CUDA group compile receipt](evidence/cuda_group_u32_count_kernel_compile_2026-11-30.sdn) and [software Vulkan group receipt](evidence/vulkan_group_u32_count_software_ring_2026-11-30.sdn) establish the shared packet’s four phases, collision behavior, and stable output against independent host oracles.
 
 The [physical CUDA and Vulkan grouped-count receipt](evidence/processing_strict_u32_group_gb10_2026-11-30.sdn) applies the same prepared fixture to both strict profiles on GB10. Both runs match the CPU oracle through 4,096 rows, preserve first-seen order under collisions, and preserve the next ticket after a capacity refusal. The all-excluded input accounts for its header, and the empty input accounts for zero device bytes. Authored group lowering and the performance comparison have separate qualification.
+
+On each strict device profile, qualify group → window → Tile GEMM → scan → group through one ready scope. Populate each stage's input from the preceding result so a stale buffer or wrong kernel changes the final answer. Check the same binding and selected device across successive tickets and account for each provider's reported readback. Run grouping again after the other kernels to verify their loaded programs can coexist.
 
 ## Qualification records and nonfunctional measures
 

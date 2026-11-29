@@ -60,6 +60,8 @@ Resolve the query and any captured scalar values before forming a prepared reque
 
 A cooperative Tile region preserves the same execution binding while the verified logical domain lowers to one prepared operation or an admitted stage graph. Device-local pending values stay within the kernel resource model. For a cross-domain edge, first establish producer completion and visibility. The canonical copy route can then form the next typed operand. A future compatible device export/import may replace the copy only with the same values, ordering and retirement guarantees.
 
+An authored cutover uses one linked artifact and one caller-owned ready scope. The prepared descriptor for each stage binds to the generation that admits it. A verifier reruns the same authored entry under each published generation and checks placement, dependencies and exact tickets. It keeps the ordered profile source roots tied to the same frozen tree that generated the artifact. Signing describes that linked artifact after code generation. The manifest and variant selection alone cannot prove device completion or ticket retirement.
+
 ### Typed collection sources
 
 Bracket queries preserve the source's declared row type and traversal contract in CollectionPlan. Arrays provide ordered traversal over an owned sequence. A finite record collection can supply the same logical traversal through a resolved collection capability. That capability supplies row typing and traversal. An optimizer that changes effects, materialization, memory access, or placement still needs the corresponding legality facts.
