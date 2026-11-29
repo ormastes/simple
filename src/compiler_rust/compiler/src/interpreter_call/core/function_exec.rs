@@ -1277,6 +1277,8 @@ pub(crate) fn exec_function_with_captured_env(
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
     with_effect_check!(func, {
+        let frozen_args = freeze_argument_places(args, outer_env, functions, classes, enums, impl_methods)?;
+        let args: &[Argument] = &frozen_args;
         publish_and_repoint(outer_env);
         let mut local_env = captured_env_with_live_globals(func, captured_env);
 
@@ -1997,25 +1999,137 @@ fn capture_argument_places(
         .collect()
 }
 
+/// True when evaluating `expr` cannot run user code (literals, names, field
+/// and index reads, operators over those).
+fn argument_expr_side_effect_free(expr: &Expr) -> bool {
+    match expr {
+        Expr::Integer(_) | Expr::TypedInteger(..) | Expr::Float(_) | Expr::Bool(_) | Expr::String(_) | Expr::Nil => true,
+        Expr::Identifier(_) => true,
+        Expr::FieldAccess { receiver, .. } => argument_expr_side_effect_free(receiver),
+        Expr::Index { receiver, index } => argument_expr_side_effect_free(receiver) && argument_expr_side_effect_free(index),
+        Expr::Unary { operand, .. } => argument_expr_side_effect_free(operand),
+        Expr::Binary { left, right, .. } => argument_expr_side_effect_free(left) && argument_expr_side_effect_free(right),
+        _ => false,
+    }
+}
+
 /// True when every index expression on the place path of `expr` is built
 /// only from literals, bound names, field reads and operators, so evaluating
 /// it again cannot run user code a second time.
 fn place_indices_side_effect_free(expr: &Expr) -> bool {
-    fn pure(expr: &Expr) -> bool {
-        match expr {
-            Expr::Integer(_) | Expr::TypedInteger(..) | Expr::Bool(_) | Expr::String(_) | Expr::Nil => true,
-            Expr::Identifier(_) => true,
-            Expr::FieldAccess { receiver, .. } => pure(receiver),
-            Expr::Unary { operand, .. } => pure(operand),
-            Expr::Binary { left, right, .. } => pure(left) && pure(right),
-            _ => false,
-        }
-    }
     match expr {
-        Expr::Index { receiver, index } => pure(index) && place_indices_side_effect_free(receiver),
+        Expr::Index { receiver, index } => argument_expr_side_effect_free(index) && place_indices_side_effect_free(receiver),
         Expr::FieldAccess { receiver, .. } | Expr::ForceUnwrap(receiver) => place_indices_side_effect_free(receiver),
         _ => true,
     }
+}
+
+/// Rewrite the call's arguments so every side-effecting index on a place path
+/// is evaluated exactly once, here, and replaced by the literal it produced:
+/// `f(xs[c.next()])` becomes `f(xs[1])` (after `c.next()` ran once). The
+/// rewritten argument is then evaluated, bound and written back through the
+/// SAME element without running user code again, so write-back is kept.
+/// An argument whose place does not resolve (a call-result root) or whose
+/// index value has no literal form is left as written; it is evaluated once
+/// by binding and `capture_argument_places` then declines it.
+/// Bug: seed_call_arg_double_eval_after_overload_probe_2026-11-28.
+pub(crate) fn freeze_argument_places<'a>(
+    args: &'a [Argument],
+    outer_env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<std::borrow::Cow<'a, [Argument]>, CompileError> {
+    use crate::interpreter::place::{resolve_place, Projection};
+    // Freezing evaluates the indices before the other arguments are bound, so
+    // it only applies when that cannot reorder side effects: every argument
+    // before the LAST side-effecting-index one is itself side-effect free or a
+    // frozen place. Otherwise the call keeps its written order and those
+    // arguments simply get no write-back (`capture_argument_places` declines).
+    let Some(last) = args.iter().rposition(|arg| !place_indices_side_effect_free(&arg.value)) else {
+        return Ok(std::borrow::Cow::Borrowed(args));
+    };
+    // A place rooted at a bound name always resolves (so it is frozen in
+    // order); anything else before `last` would run after the freeze.
+    fn root_bound(expr: &Expr, env: &Env) -> bool {
+        match expr {
+            Expr::Identifier(name) => env.contains_key(name),
+            Expr::Index { receiver, .. } | Expr::FieldAccess { receiver, .. } | Expr::ForceUnwrap(receiver) => {
+                root_bound(receiver, env)
+            }
+            _ => false,
+        }
+    }
+    let reorders = args[..last].iter().any(|arg| {
+        if place_indices_side_effect_free(&arg.value) {
+            !argument_expr_side_effect_free(&arg.value)
+        } else {
+            !root_bound(&arg.value, outer_env)
+        }
+    });
+    if reorders {
+        return Ok(std::borrow::Cow::Borrowed(args));
+    }
+    fn literal(value: &Value) -> Option<Expr> {
+        match value {
+            Value::Int(i) => Some(Expr::Integer(*i)),
+            Value::UInt { value, .. } => i64::try_from(*value).ok().map(Expr::Integer),
+            Value::Bool(b) => Some(Expr::Bool(*b)),
+            Value::Str(s) => Some(Expr::String(s.as_str().to_string())),
+            _ => None,
+        }
+    }
+    // Replace the index expressions on the place path (root first) with the
+    // literals of `indices`, consumed from the front.
+    fn freeze(expr: &Expr, indices: &mut std::collections::VecDeque<Expr>) -> Option<Expr> {
+        match expr {
+            Expr::Index { receiver, .. } => {
+                let receiver = freeze(receiver, indices)?;
+                let index = indices.pop_front()?;
+                Some(Expr::Index { receiver: Box::new(receiver), index: Box::new(index) })
+            }
+            Expr::FieldAccess { receiver, field } => {
+                Some(Expr::FieldAccess { receiver: Box::new(freeze(receiver, indices)?), field: field.clone() })
+            }
+            Expr::ForceUnwrap(inner) => Some(Expr::ForceUnwrap(Box::new(freeze(inner, indices)?))),
+            other => Some(other.clone()),
+        }
+    }
+    let mut out = Vec::with_capacity(args.len());
+    for arg in args {
+        if place_indices_side_effect_free(&arg.value) {
+            out.push(arg.clone());
+            continue;
+        }
+        // `None`: the root is not a place (a call result, a literal); `resolve_place`
+        // stops before evaluating any index, so the argument is evaluated once
+        // by binding as written.
+        let Some(place) = resolve_place(&arg.value, outer_env, functions, classes, enums, impl_methods)? else {
+            out.push(arg.clone());
+            continue;
+        };
+        let mut indices = std::collections::VecDeque::new();
+        let mut representable = true;
+        for projection in &place.projections {
+            if let Projection::Index(value) = projection {
+                match literal(value) {
+                    Some(expr) => indices.push_back(expr),
+                    None => representable = false,
+                }
+            }
+        }
+        // The indices already ran; one with no literal form cannot be frozen,
+        // so refuse rather than evaluate it a second time when binding.
+        let frozen = if representable { freeze(&arg.value, &mut indices) } else { None };
+        let Some(value) = frozen else {
+            return Err(CompileError::semantic(
+                "internal: a call argument's index produced a value with no literal form; refusing to evaluate it twice [seed_call_arg_double_eval_after_overload_probe]".to_string(),
+            ));
+        };
+        out.push(Argument { value, ..arg.clone() });
+    }
+    Ok(std::borrow::Cow::Owned(out))
 }
 
 fn write_back_mutable_arguments(
@@ -2566,6 +2680,8 @@ fn exec_function_inner(
     self_ctx: Option<(&str, &Arc<HashMap<String, Value>>)>,
 ) -> Result<Value, CompileError> {
     let trace_start = trace_interpreter_call_enter(func);
+    let frozen_args = freeze_argument_places(args, outer_env, functions, classes, enums, impl_methods)?;
+    let args: &[Argument] = &frozen_args;
 
     // Layout recording for 4KB page locality optimization
     crate::layout_recorder::record_function_call(&func.name);

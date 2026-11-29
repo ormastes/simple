@@ -53,3 +53,60 @@ fn side_effecting_index_inside_an_argument_runs_once() {
     let main = "use arg_once_lib.{Ctr, take_tag}\n\nfn main() -> i64:\n    val c = Ctr(calls: 0)\n    val xs: [i64] = [5, 6, 7]\n    val got = take_tag(xs[c.next_byte() - 6])\n    c.calls * 100 + got\n";
     assert_eq!(run_program(main), Ok(106));
 }
+
+// `mut`-parameter write-back through an element whose index is a method call,
+// a `len()` expression, or a nested index: the index runs once and the callee's
+// mutation still reaches that element (local fn = AST path, imported fn =
+// overload-probe path).
+const WB_LIB: &str = "pub class Box:\n    n: i64\n\npub fn bump_imported(mut b: Box):\n    b.n = b.n + 10\n\npub fn push_imported(mut xs: [i64]):\n    xs.push(9)\n";
+
+const WB_MAIN_HEAD: &str = "use arg_once_lib.{Ctr}\nuse wb_lib.{Box, bump_imported, push_imported}\n\nfn bump_local(mut b: Box):\n    b.n = b.n + 10\n\nfn push_local(mut xs: [i64]):\n    xs.push(9)\n\n";
+
+fn run_wb(body: &str) -> Result<i32, String> {
+    let dir = tempdir().unwrap();
+    let pkg = dir.path().join("src").join("pkg");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(pkg.join("arg_once_lib.spl"), LIB).unwrap();
+    fs::write(pkg.join("wb_lib.spl"), WB_LIB).unwrap();
+    let main_path = pkg.join("main.spl");
+    fs::write(&main_path, format!("{WB_MAIN_HEAD}fn main() -> i64:\n{body}")).unwrap();
+    interpreter::clear_module_cache();
+    interpreter::clear_interpreter_state();
+    let module =
+        simple_compiler::pipeline::module_loader::load_module_with_imports(&main_path, &mut HashSet::new()).unwrap();
+    interpreter::set_current_file(Some(main_path.to_path_buf()));
+    let result = interpreter::evaluate_module(&module.items);
+    interpreter::set_current_file(None);
+    result.map_err(|e| format!("{e:?}"))
+}
+
+#[test]
+fn mut_param_write_back_through_a_method_call_index() {
+    for bump in ["bump_local", "bump_imported"] {
+        let body = format!(
+            "    val c = Ctr(calls: 0)\n    var boxes: [Box] = [Box(n: 0), Box(n: 0)]\n    {bump}(boxes[c.next_byte() - 6])\n    c.calls * 100 + boxes[1].n\n"
+        );
+        // calls == 1 and boxes[1].n == 10.
+        assert_eq!(run_wb(&body), Ok(110), "{bump}");
+    }
+}
+
+#[test]
+fn mut_param_write_back_through_a_len_index() {
+    for push in ["push_local", "push_imported"] {
+        let body = format!(
+            "    var g: [[i64]] = [[1], [2]]\n    {push}(g[g.len() - 1])\n    g[1].len() * 10 + g[0].len()\n"
+        );
+        assert_eq!(run_wb(&body), Ok(21), "{push}");
+    }
+}
+
+#[test]
+fn mut_param_write_back_through_a_nested_index() {
+    for push in ["push_local", "push_imported"] {
+        let body = format!(
+            "    val ks: [text] = [\"b\"]\n    var m: Dict<text, [i64]> = {{\"a\": [1], \"b\": [2]}}\n    {push}(m[ks[0]])\n    m[\"b\"].len() * 10 + m[\"a\"].len()\n"
+        );
+        assert_eq!(run_wb(&body), Ok(21), "{push}");
+    }
+}
