@@ -210,3 +210,24 @@ negative inputs, with exact success stdout. codec_probe_only selects this
 regression after the existing MSVC-producer and GNU-target Hello gates; it does
 not claim the six-tool suite or full SSpec gate passed. Native execution is
 pending its fresh GitHub attempt. Existing live jobs are left intact.
+
+Run 46260375566 completed successfully on source f05771221e9: both producer
+and GNU Hello gates passed, then the public decoder native regression compiled
+and ran with exact stdout `PASS observer-data-reader`. Its executable SHA-256
+is 0b0976cdce775cdffb75ca8d653f0b1ad6a724cf23a1e901a344cd1d613c749a,
+matching the retained PASS receipt. Full SSpec and compiler/core/MCP gates
+remain pending; this focused proof is not a full release verification.
+
+The native MSVC six-tool job completed with zero accepted tools: cmm_lsp built
+but failed protocol acceptance; five others failed compilation (HIR/MIR errors
+or access violations). Raw local reproduction proved CMM treated argv0 as its
+input file and exited; release commit 679f8a3b9e8 already corrects that source,
+so it needs a rebuild, not a permissive protocol checker. T32 MCP has genuine
+missing imports; MIR/type-loss and access-violation causes remain unproven.
+Detailed source/producer-bound logs and cause matrix are retained in build.
+
+A separate source-only SFFI ledger attempt failed its existing contract
+inventory baseline (source_variants 412/399, migration 4043/3546). No FFI
+declaration/provider was changed by this repair; the audit is not PASS and
+remains a separate release-verification concern. Mandatory claim reaping also
+changed unrelated tracking metadata; those files are excluded from the patch.
