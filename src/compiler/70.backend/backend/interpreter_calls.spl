@@ -117,6 +117,14 @@ fn interp_binop_disc(op: HirBinOp) -> i64:
         case HirBinOp.IsNot: 33
         case HirBinOp.Concat: 34
 
+fn spec_panic_message(e: BackendError) -> text?:
+    """Original message of a `panic(...)` error (BuiltinTag.Panic below), else
+    None. Structural, like the seed's codes::PANIC match: it reads the
+    `panic_message` field, so a wrapper that rewrites `message` cannot hide a
+    panic and an error that merely says "panic: " is not one. A bare `panic()`
+    reads as "panic"."""
+    e.panic_message
+
 fn lookup_builtin_tag(name: text) -> BuiltinTag:
     """Map a function name to its BuiltinTag."""
     if name == "__assert":
@@ -350,6 +358,8 @@ impl InterpreterBackendImpl:
                 if interp_trace_enabled():
                     itrace("[CF] name={f_t.name}")
                 # Check for builtin functions first
+                if f_t.name == "spec_catch_panic":
+                    return self.call_spec_catch_panic(args, ctx, span)
                 val builtin_result = self.try_call_builtin(f_t.name, args)
                 if builtin_result.?:
                     return builtin_result.unwrap()
@@ -539,6 +549,26 @@ impl InterpreterBackendImpl:
         ctx.env.pop_scope()
         Ok(result)
 
+    fn call_spec_catch_panic(args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+        """Panic capture boundary behind std.spec.expect_panic; twin of the seed's
+        `spec_catch_panic` arm (interpreter_call/bdd.rs). Calls args[0]() and
+        returns Some(message) for a `panic(...)`, None when the block completes;
+        every other error propagates so it still fails the example."""
+        if args.len() != 1:
+            return Err(BackendError.runtime_error("spec_catch_panic expects one block argument", Some(span)))
+        val depth = ctx.env.scope_depth()
+        match self.call_function(args[0], [], ctx, span):
+            case Ok(_):
+                val none_v: Value? = None
+                Ok(backend_value_option_v1(none_v))
+            case Err(e):
+                if val message = spec_panic_message(e):
+                    # Frames the panic unwound through never popped their scopes.
+                    ctx.env.truncate_scopes(depth)
+                    val some_v: Value? = Some(Value.String(message))
+                    return Ok(backend_value_option_v1(some_v))
+                Err(e)
+
     fn apply_assign_op(op: HirAssignOp, left: Value, right: Value, span: Span) -> Result<Value, BackendError>:
         # Compound-assign operands arrive as bare Values with no static type, so
         # unsigned-ness is unknown here; pass signed (false/false) — matches the
@@ -630,9 +660,11 @@ impl InterpreterBackendImpl:
             case BuiltinTag.Panic:
                 # `panic(msg)` must raise with its message, not "function 'panic' not found".
                 var panic_msg = "panic"
+                var panic_original = "panic"
                 if args.len() > 0:
-                    panic_msg = "panic: " + self.value_to_string(args[0])
-                Some(Err(BackendError.runtime_error(panic_msg, None)))
+                    panic_original = self.value_to_string(args[0])
+                    panic_msg = "panic: " + panic_original
+                Some(Err(BackendError.panic_raised(panic_msg, panic_original, None)))
             case BuiltinTag.Println:
                 if args.len() > 0:
                     val arg: Value = args[0]

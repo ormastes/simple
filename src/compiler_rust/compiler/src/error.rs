@@ -216,6 +216,9 @@ pub mod codes {
     pub const PROMISE_REJECTED: &str = "E3007";
     pub const FUNCTION_NOT_FOUND: &str = "E3008";
     pub const METHOD_NOT_FOUND: &str = "E3009";
+    /// `panic(...)` / `panic!(...)`; distinct from ASSERTION_FAILED so the spec
+    /// panic boundary (`spec_catch_panic`) can match on the code, not text.
+    pub const PANIC: &str = "E3017";
 
     // SFFI errors (E40xx)
     pub const TYPE_NOT_SFFI_SAFE: &str = "E4005";
@@ -381,6 +384,9 @@ pub mod typo {
 #[path = "error_factory/mod.rs"]
 mod _error_factory;
 pub use _error_factory::factory;
+
+/// Note prefix carrying the original message of a `CompileError::panic_raised`.
+const PANIC_NOTE_PREFIX: &str = "panic message: ";
 
 /// Error context for rich diagnostics.
 #[derive(Debug, Clone)]
@@ -708,6 +714,26 @@ impl CompileError {
             message: message.into(),
             context,
         }))
+    }
+
+    /// Error raised by `panic(...)` / `panic!(...)`. Carries `codes::PANIC` and
+    /// keeps the original message as a note, because call wrappers such as
+    /// `name_callee` prefix the message (`in call to ...: panic: ...`).
+    pub fn panic_raised(msg: &str) -> Self {
+        let ctx = ErrorContext::new()
+            .with_code(codes::PANIC)
+            .with_note(format!("{PANIC_NOTE_PREFIX}{msg}"))
+            .with_help("this panic was triggered by application code");
+        Self::semantic_with_context(format!("panic: {msg}"), ctx)
+    }
+
+    /// The original message of a `panic_raised` error, however it was wrapped.
+    pub fn panic_payload(&self) -> Option<&str> {
+        let ctx = self.context()?;
+        if ctx.code.as_deref() != Some(codes::PANIC) {
+            return None;
+        }
+        ctx.notes.iter().find_map(|n| n.strip_prefix(PANIC_NOTE_PREFIX))
     }
 
     /// Get the error context if available.
