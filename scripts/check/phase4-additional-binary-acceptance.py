@@ -27,8 +27,8 @@ WORKSPACE = Path(__file__).resolve().parents[2]
 CREATION_FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 SCOPES = {
     "simple_interpreter": "standalone forced interpreter product; native execution, mode receipt, conflicts and parser errors; no full CLI or BDD admission",
-    "serial_mcp": "JSONL and Content-Length initialize/list, held-open invalid connection arguments; no serial hardware I/O",
-    "sj": "native Git identity and isolated repository Git passthrough; JJ and mutations not exercised",
+    "serial_mcp": "JSONL and Content-Length initialize/list, schema and held-open invalid-argument/unknown-method checks; no serial hardware I/O",
+    "sj": "native Git passthrough; explicit --require-native-sj-status adds pinned JJ-backed status in an isolated fixture; no external repository mutation",
     "simple_test_runner": "canonical green/red/zero calibration using a separate explicit compiler",
     "simple_build_runner": "environment digest and canonical manifest validation; no worker execution or build admission",
 }
@@ -200,6 +200,13 @@ def serial_mcp(binary, evidence):
                     and len(names) == len(set(names)), "serial tools/list names invalid")
             require({"ssh_serial_connect", "ssh_serial_exec", "serial_open", "serial_write", "serial_read"}
                     <= set(names), "serial tools/list missing real handlers")
+            for tool in tools:
+                schema = tool.get("inputSchema")
+                require(isinstance(schema, dict) and schema.get("type") == "object"
+                        and isinstance(schema.get("properties"), dict)
+                        and isinstance(schema.get("required"), list)
+                        and all(isinstance(key, str) and key in schema["properties"] for key in schema["required"]),
+                        "serial tool input schema is missing or invalid: " + tool["name"])
             evidence.checks += 1
             reply = request("tools/call", {"name": "ssh_serial_connect", "arguments": {}}, 3)
             # This app's real handler returns an ordinary text result for invalid
@@ -207,6 +214,11 @@ def serial_mcp(binary, evidence):
             require(protocol.tool_text(reply).strip() == "Missing required argument: device",
                     "serial connection handler did not reject the missing device")
             require(process.poll() is None, "serial server exited while stdin remained open")
+            evidence.checks += 1
+            reply = request("phase4/unknown-method", {}, 4)
+            require(reply.get("error", {}).get("code") == -32601 and "result" not in reply,
+                    "serial unknown method must return -32601")
+            require(process.poll() is None, "serial server exited after unknown method while stdin remained open")
             evidence.checks += 1
         finally:
             if process.poll() is None:
@@ -224,7 +236,56 @@ def serial_mcp(binary, evidence):
                 f"final_exit_status: {process.returncode}\ntermination: client_cleanup\n")
 
 
-def sj(binary, evidence):
+def sj_native_status(binary, evidence, cwd, env, name, dependency_receipt):
+    try:
+        require(dependency_receipt is not None, "verified JJ dependency receipt is required")
+        receipt = Path(dependency_receipt).resolve(strict=True)
+        fields = {}
+        for line in receipt.read_text(encoding="utf-8-sig").splitlines():
+            key, separator, value = line.partition(":")
+            require(separator and key not in fields, "invalid or duplicate JJ dependency receipt field")
+            fields[key] = value.strip()
+        require(fields.get("schema") == "phase4-jj-dependency-v1"
+                and fields.get("release") == "v0.32.0" and fields.get("asset_id") == "279973845"
+                and fields.get("archive_sha256") == "40115098cbb2f1093d7040716fdda118969fa41c5be8dc5a4581a3644ee76ffa",
+                "JJ dependency receipt does not bind the approved release archive")
+        pinned = Path(json.loads(fields["path"]))
+        require(pinned.is_absolute() and not pinned.is_symlink(), "pinned JJ path must be absolute and not a symlink")
+        jj, jj_hash = native_identity(pinned)
+        require(jj_hash == fields.get("binary_sha256"), "pinned JJ binary hash differs from dependency receipt")
+        env = dict(env, PATH=str(jj.parent) + os.pathsep + env.get("PATH", ""))
+        selected = shutil.which("jj", path=env["PATH"])
+        require(selected is not None and Path(selected).resolve(strict=True) == jj,
+                "bare JJ lookup does not resolve the pinned dependency image")
+    except Exception as failure:
+        raise PrerequisiteFailure("native SJ status BLOCKED: " + str(failure)) from failure
+    evidence.identities["jj"] = (jj, jj_hash)
+    evidence.identities["jj-dependency-receipt"] = (receipt, digest(receipt))
+    try:
+        rc, version = evidence.run("jj-version", [jj, "--version"], cwd, env)
+        if rc != 0 or version.strip() != "jj 0.32.0":
+            raise PrerequisiteFailure("native SJ status BLOCKED: dependency does not match official JJ 0.32.0 pin")
+        evidence.checks += 1
+        rc, _ = evidence.run("jj-init", [jj, "git", "init", "--colocate", "."], cwd, env)
+        if rc != 0:
+            raise PrerequisiteFailure("native SJ status BLOCKED: cannot initialize isolated JJ fixture")
+        rc, _ = evidence.run("jj-snapshot", [jj, "-R", cwd, "--no-pager", "--color", "never", "debug", "snapshot"], cwd, env)
+        if rc != 0:
+            raise PrerequisiteFailure("native SJ status BLOCKED: cannot snapshot nonce fixture")
+        evidence.checks += 1
+        rc, expected = evidence.run("jj-status", [jj, "-R", cwd, "--ignore-working-copy", "--no-pager", "--color", "never", "status"], cwd, env)
+        require(rc == 0 and name in expected, "direct pinned JJ status did not identify nonce fixture")
+        evidence.checks += 1
+        rc, actual = evidence.run("sj-native-status", [binary, "status"], cwd, env)
+        require(rc == 0 and actual.replace("\r\n", "\n").strip() == expected.replace("\r\n", "\n").strip(),
+                "native SJ status differs from the actual isolated JJ repository")
+        evidence.checks += 1
+
+    finally:
+        require(digest(jj) == jj_hash, "pinned JJ bytes changed during native SJ acceptance")
+
+
+def sj(binary, evidence, require_native_status=False, dependency_receipt=None):
     git = shutil.which("git")
     require(git is not None, "native Git dependency unavailable")
     git, git_hash = native_identity(Path(git))
@@ -249,6 +310,8 @@ def sj(binary, evidence):
         rc, status = evidence.run("sj-status", [binary, "raw", "git", "status", "--porcelain=v1", "--untracked-files=all"], cwd, env)
         require(rc == 0 and status.strip() == "?? " + name, "SJ did not report the actual isolated repository")
         evidence.checks += 1
+        if require_native_status:
+            sj_native_status(binary, evidence, cwd, env, name, dependency_receipt)
 
 
 def simple_interpreter(binary, evidence):
@@ -348,6 +411,8 @@ def main(argv=None):
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--profile", required=True, choices=SCOPES)
     parser.add_argument("--compiler", type=Path)
+    parser.add_argument("--require-native-sj-status", action="store_true")
+    parser.add_argument("--jj-dependency-receipt", type=Path)
     parser.add_argument("--evidence", required=True, type=Path)
     parser.add_argument("--timeout", type=float, default=60)
     args = parser.parse_args(argv)
@@ -357,12 +422,16 @@ def main(argv=None):
     require(not args.evidence.exists(), "evidence path already exists; preserve the prior attempt")
     try:
         require(math.isfinite(args.timeout) and args.timeout > 0, "timeout must be finite and positive")
+        require(not args.require_native_sj_status or args.profile == "sj",
+                "--require-native-sj-status applies only to the SJ profile")
         binary, binary_hash = native_identity(args.binary)
         require(binary != args.evidence.resolve(), "evidence must not overwrite the executable")
         evidence = Evidence(args.evidence.resolve().with_suffix(".artifacts"), args.timeout)
         evidence.identities["binary"] = (binary, binary_hash)
         if args.profile == "simple_test_runner":
             simple_test_runner(binary, evidence, args.compiler)
+        elif args.profile == "sj":
+            sj(binary, evidence, args.require_native_sj_status, args.jj_dependency_receipt)
         else:
             globals()[args.profile](binary, evidence)
         passed = True
@@ -382,6 +451,7 @@ def main(argv=None):
             'producer_qualification: "external receipt required; version alone is not qualification"',
             "binary: " + json.dumps(str(args.binary)), 'sha256: "' + binary_hash + '"',
             "profile: " + json.dumps(args.profile), "scope: " + json.dumps(SCOPES[args.profile]),
+            'native_sj_status: "' + ("REQUIRED" if args.require_native_sj_status else "NOT_REQUESTED") + '"',
             'status: "' + ("PASS" if passed else "FAIL") + '"',
             "failure_kind: " + json.dumps(failure_kind),
             "checks: " + str(evidence.checks if evidence else 0),

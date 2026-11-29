@@ -204,6 +204,7 @@ jobs:
           python -m unittest discover -s scripts/check -p test_phase4_tool_binary_acceptance.py
           PYTHONPATH=scripts/check python -m unittest \
             test_phase4_additional_binary_acceptance.AdditionalAcceptanceTests \
+            test_phase4_additional_binary_acceptance.NativeSjStatusTests \
             test_phase4_additional_binary_acceptance.InterpreterCompanionTests
       - name: Verify ledger diagnostic checker
         if: inputs.ledger_probe_only || inputs.cache_admission_probe_only
@@ -216,6 +217,35 @@ jobs:
       - name: Install canonical LLVM-MinGW UCRT (Windows)
         if: runner.os == 'Windows' && env.PRODUCER_ABI == 'gnu'
         run: sh scripts/setup/bootstrap-prereqs.shs install-llvm-mingw
+      - name: Install pinned JJ for native SJ acceptance
+        if: runner.os == 'Windows' && matrix.platform == 'windows-x86_64' && (matrix.tool == 'sj' || matrix.tool == 'all')
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP ('phase4-jj-' + [guid]::NewGuid().ToString('N') + '.zip')
+          $privateRoot = [System.IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP ('phase4-jj-' + [guid]::NewGuid().ToString('N'))))
+          $asset = 'jj-v0.32.0-x86_64-pc-windows-msvc.zip'
+          gh release download v0.32.0 --repo jj-vcs/jj --pattern $asset --output $archive
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned JJ asset download failed' }
+          $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($digest -ne '40115098cbb2f1093d7040716fdda118969fa41c5be8dc5a4581a3644ee76ffa') { throw 'Pinned JJ archive digest mismatch' }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($archive)
+          try {
+            foreach ($entry in $zip.Entries) {
+              $target = [System.IO.Path]::GetFullPath((Join-Path $privateRoot $entry.FullName))
+              if (-not $target.StartsWith($privateRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) { throw 'JJ archive entry escapes private directory' }
+              if (($entry.ExternalAttributes -shr 16 -band 0xF000) -eq 0xA000) { throw 'JJ archive contains symbolic link' }
+            }
+          } finally { $zip.Dispose() }
+          Expand-Archive -LiteralPath $archive -DestinationPath $privateRoot
+          $executables = @(Get-ChildItem -LiteralPath $privateRoot -Filter jj.exe -File -Recurse)
+          if ($executables.Count -ne 1) { throw 'Pinned JJ executable is ambiguous or missing' }
+          $jj = $executables[0].FullName
+          $version = @(& $jj --version)
+          if ($LASTEXITCODE -ne 0 -or ($version -join "`n").Trim() -ne 'jj 0.32.0') { throw 'Pinned JJ version mismatch' }
+          @('schema: phase4-jj-dependency-v1', 'scope: native-SJ-status-only', 'release: v0.32.0', 'asset_id: 279973845', ('archive_sha256: ' + $digest), ('binary_sha256: ' + (Get-FileHash -LiteralPath $jj -Algorithm SHA256).Hash.ToLowerInvariant()), ('path: "' + $jj.Replace('\','/') + '"')) | Set-Content -LiteralPath build/phase4-tools/evidence/jj-dependency.sdn
+          $executables[0].DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Verify native interpreter owner harness after GNU tool setup
         if: env.PRODUCER_ABI == 'gnu'
         run: |
@@ -640,6 +670,10 @@ jobs:
             if [ "$kind" = additional ]; then
               set -- python scripts/check/phase4-additional-binary-acceptance.py \
                 --compiler "$compiler_for_acceptance"
+              if [ "$name" = sj ] && [ '${{ matrix.platform }}' = windows-x86_64 ]; then
+                set -- "$@" --require-native-sj-status \
+                  --jj-dependency-receipt "$PWD/build/phase4-tools/evidence/jj-dependency.sdn"
+              fi
             else
               set -- python scripts/check/phase4-tool-binary-acceptance.py --kind "$kind"
             fi
