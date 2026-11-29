@@ -3,14 +3,15 @@
 # fixed/closed inside a commit range must carry reproducer + prevention spec
 # evidence, or the push/PR fails.
 #
-# EVIDENCE SOURCE: the DB `bugs` row has no evidence column, so evidence is read
+# EVIDENCE SOURCE: bug rows have no evidence column, so evidence is read
 # from the bug's `bug_investigation_logs` row written by `bug-resolve`:
 #   close_evidence reproducer=<path>_spec.spl prevention=<path>_spec.spl
 # Rules mirror src/lib/nogc_sync_mut/database/bug_close_gate.spl: repository-
 # relative, ends _spec.spl, distinct, and both exist at the tip commit.
 #
 # SCOPE: only bugs closed at NEW and not closed at the merge-base of BASE and NEW
-# count (the `bugs` table only). Pre-existing closed history is never judged.
+# count, using both status tables and canonical shard overrides. Pre-existing
+# closed history is never judged.
 #
 # Verdict, last line of stdout:
 #   PASS  — <n> transition(s) checked ...   exit 0 (n=0 when the range closes none)
@@ -20,20 +21,54 @@
 #        check-bug-close-evidence.shs --selftest
 set -u
 DB=doc/08_tracking/bug/bug_db.sdn
+SHARDS=doc/08_tracking/bug/db
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
 
-# closed_ids <rev>: ids in the `bugs` table whose status is fixed|closed.
+# Materialize only committed tracker paths, then use the canonical shard reader.
+# Verify expected SDN members, since git archive honors export-ignore.
+snapshot() (
+    _rev=$1
+    _dir=$2
+    mkdir -p "$_dir/${DB%/*}" || exit 1
+    git ls-tree -r --name-only "$_rev" -- "$DB" "$SHARDS" > "$_dir/entries" || exit 1
+    awk -v db="$DB" -v prefix="$SHARDS/" '
+        $0 == db || (index($0, prefix) == 1 && substr($0, length(prefix) + 1) ~ /^[^/]+[.]sdn$/)
+    ' "$_dir/entries" > "$_dir/paths" || exit 1
+    if [ -s "$_dir/paths" ]; then
+        set --
+        if grep -Fxq "$DB" "$_dir/paths"; then set -- "$@" "$DB"; fi
+        if grep -q "^$SHARDS/" "$_dir/paths"; then set -- "$@" "$SHARDS"; fi
+        [ "$#" -gt 0 ] || exit 1
+        git archive --format=tar --output="$_dir/snapshot.tar" "$_rev" -- "$@" || exit 1
+        tar -m -xf "$_dir/snapshot.tar" -C "$_dir" || exit 1
+        while IFS= read -r _path; do
+            [ -f "$_dir/$_path" ] && [ ! -L "$_dir/$_path" ] || exit 1
+        done < "$_dir/paths"
+    fi
+    [ -f "$_dir/$DB" ] || : > "$_dir/$DB" || exit 1
+    sh "$HERE/bug-db-shard.shs" merged "$_dir/$DB"
+)
+
 closed_ids() {
-    git show "$1:$DB" 2>/dev/null | awk '
-        /^[^ #]/ { insec = ($1 == "bugs") ; next }
-        insec && /^    / { n = split($0, f, ", "); id = f[1]; sub(/^ +/, "", id); if (f[3] == "fixed" || f[3] == "closed") print id }'
+    awk '
+        /^[A-Za-z_]+ \|/ { insec = ($1 == "bugs" || $1 == "bugs_active"); next }
+        /^[ \t]*$/ { insec = 0; next }
+        insec && /^[ \t]+[^ \t#]/ {
+            split($0, f, ",[ \t]*"); id = f[1]
+            sub(/^[ \t]+/, "", id); sub(/[ \t]+$/, "", id)
+            sub(/[ \t]+$/, "", f[3])
+            if (f[3] == "fixed" || f[3] == "closed") print id
+        }' "$1"
 }
 
-# evidence_for <rev> <id>: "<reproducer> <prevention>" from the last close_evidence log.
+# Evidence comes from the last matching log in the effective tip snapshot.
 evidence_for() {
-    git show "$1:$DB" 2>/dev/null | awk -v want="$2" '
-        /^[^ #]/ { insec = ($1 == "bug_investigation_logs"); next }
-        insec && /^    / {
-            p = index($0, ", "); id = substr($0, 1, p - 1); sub(/^ +/, "", id)
+    awk -v want="$2" '
+        /^[A-Za-z_]+ \|/ { insec = ($1 == "bug_investigation_logs"); next }
+        /^[ \t]*$/ { insec = 0; next }
+        insec && /^[ \t]+[^ \t#]/ {
+            p = index($0, ","); id = substr($0, 1, p - 1)
+            sub(/^[ \t]+/, "", id); sub(/[ \t]+$/, "", id)
             if (id != want) next
             if (match($0, /close_evidence reproducer=[^ "]*( prevention=[^ "]*)?/)) {
                 s = substr($0, RSTART, RLENGTH); r = ""; v = ""
@@ -42,7 +77,7 @@ evidence_for() {
                 last = r " " v
             }
         }
-        END { if (last != "") print last }'
+        END { if (last != "") print last }' "$1"
 }
 
 path_problem() { # <label> <path>
@@ -54,23 +89,42 @@ path_problem() { # <label> <path>
     esac
 }
 
-run_scan() {
+run_scan() (
     _range=$1
+    if _root=$(git rev-parse --show-toplevel 2>/dev/null); then
+        cd "$_root" || { echo "ERROR — nothing was checked (cannot enter repository root)"; return 2; }
+    fi
     case "$_range" in *..*) ;; *) echo "ERROR — nothing was checked (range '$_range' must contain '..')"; return 2 ;; esac
     _n=$(git rev-list --count "$_range" 2>/dev/null) || { echo "ERROR — nothing was checked (cannot resolve range $_range)"; return 2; }
     [ "${_n:-0}" -gt 0 ] || { echo "ERROR — nothing was checked (range $_range resolves to 0 commits)"; return 2; }
     _base=${_range%%..*}; _new=${_range##*..}
-    _mb=$(git merge-base "$_base" "$_new" 2>/dev/null) || _mb=$_base
-    git cat-file -e "$_new:$DB" 2>/dev/null || { echo "PASS — 0 transition(s) checked, $DB absent at $_new"; return 0; }
-    _tmp=$(mktemp) || { echo "ERROR — nothing was checked (mktemp failed)"; return 2; }
-    closed_ids "$_mb" | sort > "$_tmp.old"
-    closed_ids "$_new" | sort > "$_tmp.new"
-    comm -13 "$_tmp.old" "$_tmp.new" > "$_tmp"
+    _mb=$(git merge-base "$_base" "$_new" 2>/dev/null) ||
+        { echo "ERROR — nothing was checked (cannot resolve merge base for $_range)"; return 2; }
+    if git diff --quiet "$_mb" "$_new" -- "$DB" ":(glob)$SHARDS/*.sdn"; then
+        echo "PASS — 0 transition(s) checked in $_range, tracker rows unchanged"
+        return 0
+    else
+        _diff_rc=$?
+    fi
+    [ "$_diff_rc" -eq 1 ] || { echo "ERROR — nothing was checked (cannot compare tracker rows)"; return 2; }
+    _tmp=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp failed)"; return 2; }
+    trap 'rm -rf "$_tmp"' 0
+    if ! snapshot "$_mb" "$_tmp/base" > "$_tmp/old.sdn" ||
+       ! snapshot "$_new" "$_tmp/tip" > "$_tmp/new.sdn" ||
+       ! closed_ids "$_tmp/old.sdn" > "$_tmp/old.ids" ||
+       ! closed_ids "$_tmp/new.sdn" > "$_tmp/new.ids" ||
+       ! LC_ALL=C sort -u -o "$_tmp/old.ids" "$_tmp/old.ids" ||
+       ! LC_ALL=C sort -u -o "$_tmp/new.ids" "$_tmp/new.ids" ||
+       ! LC_ALL=C comm -13 "$_tmp/old.ids" "$_tmp/new.ids" > "$_tmp/closed"; then
+        echo "ERROR — nothing was checked (cannot read committed bug snapshots for $_range)"
+        return 2
+    fi
     _checked=0; _bad=""
     while IFS= read -r _id; do
         [ -n "$_id" ] || continue
         _checked=$((_checked + 1))
-        _ev=$(evidence_for "$_new" "$_id")
+        _ev=$(evidence_for "$_tmp/new.sdn" "$_id") ||
+            { echo "ERROR — nothing was checked (cannot read close evidence for $_id)"; return 2; }
         if [ -n "$_ev" ]; then _r=${_ev%% *}; _p=${_ev#* }; else _r=""; _p=""; fi
         _why=$(path_problem reproducer "$_r")
         [ -n "$_why" ] || _why=$(path_problem prevention "$_p")
@@ -79,8 +133,7 @@ run_scan() {
         [ -n "$_why" ] || { git cat-file -e "$_new:$_p" 2>/dev/null || _why="prevention spec not found at $_new: $_p"; }
         [ -z "$_why" ] || _bad="$_bad
   $_id: $_why"
-    done < "$_tmp"
-    rm -f "$_tmp" "$_tmp.old" "$_tmp.new"
+    done < "$_tmp/closed"
     if [ -n "$_bad" ]; then
         printf '%s\n' "$_bad"
         echo "FAIL — $_checked transition(s) checked in $_range, close evidence missing or invalid (see above)"
@@ -88,7 +141,7 @@ run_scan() {
     fi
     echo "PASS — $_checked transition(s) checked in $_range, every close carries existing reproducer + prevention specs"
     return 0
-}
+)
 
 selftest() {
     _d=$(mktemp -d) || { echo "ERROR — selftest cannot create temp dir"; return 2; }
@@ -117,9 +170,36 @@ selftest() {
     _db closed "close_evidence reproducer=t/a.spl prevention=t/b_spec.spl"; _commit c5; _expect "non-spec fails" 1
     _db fixed "close_evidence reproducer=t/a_spec.spl prevention=t/b_spec.spl"; _commit c6; _expect "valid evidence passes" 0
     _out=$(run_scan "nosuch..HEAD"); [ $? -eq 2 ] || { echo "selftest FAIL: bad range must ERROR"; _fail=1; }
+    mkdir -p "$SHARDS"
+    _shard() {
+        { echo "bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|"
+          _row "$1" "$2"; echo
+          echo "bug_investigation_logs |bug_id, line_num, content|"
+          [ -z "$3" ] || printf '    %s, 1, "%s"\n' "$1" "$3"; } > "$SHARDS/$1.sdn"
+    }
+    _shard b1 open ""; _commit shard-open; _b=$(git rev-parse HEAD)
+    _shard b1 closed ""; _commit shard-closed
+    _expect "shard closure cannot borrow evidence from frozen legacy history" 1
+    cd t || return 2
+    _expect "shard closure is checked from a repository subdirectory" 1
+    cd "$_d" || return 2
+    _shard b1 closed "close_evidence reproducer=t/a_spec.spl prevention=t/b_spec.spl"
+    _commit shard-evidence; _expect "canonical active shard evidence passes" 0
+    printf 'strings |id, value|\n' > "$SHARDS/old.sdn"
+    _commit tombstone; _b=$(git rev-parse HEAD)
+    git rm -q "$SHARDS/old.sdn"; _commit untombstone
+    _expect "unmasking legacy closed history requires evidence" 1
+    _b=$(git rev-parse HEAD)
+    { printf '\nbugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|\n'
+      printf '    active-legacy ,P2, closed \t,"t", f.spl, 1, -, 2026-01-01, 2026-01-01, true\n'; } >> "$DB"
+    _commit active-legacy-closed; _expect "new close in the legacy active table is checked" 1
+    _b=$(git rev-parse HEAD)
+    printf '%s export-ignore\n' "$SHARDS/b1.sdn" > .gitattributes
+    _shard b1 open ""; _commit omitted-shard
+    _expect "committed shard omitted by archive attributes is an error" 2
     cd "$_here" && rm -rf "$_d"
     if [ "$_fail" -ne 0 ]; then echo "FAIL — selftest"; return 1; fi
-    echo "selftest ok (8 fixtures)"; return 0
+    echo "selftest ok (14 fixtures)"; return 0
 }
 
 case "${1:-}" in
