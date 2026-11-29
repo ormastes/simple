@@ -259,3 +259,25 @@ describe "incremental update":
         val partial_prev = CallGraphPropagationResultV1(summaries: {}, exported_digests: {}, findings: [], recursive_sccs: [], evaluation_order: [])
         val from_nothing = propagate_incremental_update_v1(partial_prev, models, [], config)
         expect(from_nothing.reused_ids).to_equal([])  # oracle: with an empty previous snapshot nothing is reused
+
+    it "carries every previous finding of a reused function, and none when the previous snapshot kept none":
+        # @req REQ-019 REQ-020
+        # @capture(statistics): carried finding counts for plain and recursive reuse
+        step("Reuse a function whose previous snapshot holds two findings for it")
+        val config = default_perf_summarizer_config_v1()
+        val models = [gp_model("a", gp_call("outside")), gp_model("b", gp_call("c")), gp_model("c", gp_call("b"))]
+        val before = propagate_call_graph_v1(models, config)
+        var doubled = before
+        doubled.findings = before.findings + before.findings
+        val again = propagate_incremental_update_v1(doubled, models, [], config)
+        var a_findings = 0
+        for f in again.snapshot.findings:
+            if f.function_id == "a":
+                a_findings = a_findings + 1
+        expect(a_findings).to_equal(2)  # oracle: both previous findings of the reused function a are carried over, not just the first
+        step("Reuse a recursive pair whose previous snapshot kept no findings")
+        var stripped = before
+        stripped.findings = []
+        val quiet = propagate_incremental_update_v1(stripped, models, [], config)
+        expect(quiet.reused_ids.len()).to_equal(3)  # oracle: all three functions are reused from the summaries
+        expect(quiet.snapshot.findings.len()).to_equal(0)  # oracle: with no previous findings none are invented for the recursive members
