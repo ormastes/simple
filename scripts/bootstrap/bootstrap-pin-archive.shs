@@ -30,12 +30,33 @@ pin_archive() {
     pa_repo=$1; pa_rev=$2; pa_parent=$3
     pa_sha=$(git -C "$pa_repo" rev-parse --verify "${pa_rev}^{commit}" 2>/dev/null) || {
         echo "ERROR — nothing was checked (cannot resolve rev '${pa_rev}')" >&2; return 2; }
+    pa_origin=$(git -C "$pa_repo" remote get-url origin 2>/dev/null || :)
+    # A shared clone otherwise records the local checkout as origin, making
+    # committed relative submodule URLs resolve beside that checkout. Preserve
+    # the host's remote spelling, but never copy credential-bearing URL data.
+    pa_origin_auth=0
+    case "$pa_origin" in *://*)
+        pa_authority=${pa_origin#*://}; pa_authority=${pa_authority%%/*}
+        case "$pa_authority" in *@*)
+            case "$pa_origin" in
+                ssh://*) case "${pa_authority%@*}" in *:*) pa_origin_auth=1 ;; esac ;;
+                *) pa_origin_auth=1 ;;
+            esac ;;
+        esac ;;
+    esac
+    [ "$pa_origin_auth" = 0 ] || {
+        echo 'ERROR: credential-bearing host origin cannot be copied into a source pin' >&2; return 2; }
     pa_dir="${pa_parent}/pinned-$(echo "$pa_sha" | cut -c1-12)"
     # Reuse an intact snapshot of the same sha: a bootstrap output tree lives
     # INSIDE the snapshot (<snapshot>/build/<lane>), so re-materialising it on a
     # resume would delete the admitted Stage 2 the resume is about to consume.
     if [ "$(cat "$pa_dir/.bootstrap-pinned-sha" 2>/dev/null)" = "$pa_sha" ] &&
        [ "$(git -C "$pa_dir" rev-parse HEAD 2>/dev/null)" = "$pa_sha" ]; then
+        if [ -n "$pa_origin" ] &&
+           [ "$(git -C "$pa_dir" remote get-url origin 2>/dev/null)" != "$pa_origin" ]; then
+            echo 'ERROR: existing source pin origin differs from the verified host origin; preserve it and choose a fresh destination' >&2
+            return 2
+        fi
         # Never expand an already published snapshot: it may have live users.
         if [ "$(git -C "$pa_dir" config --bool core.sparseCheckout 2>/dev/null)" = true ]; then
             echo "ERROR: sparse pinned snapshot cannot be reused; select a fresh destination parent: ${pa_dir}" >&2
@@ -86,6 +107,10 @@ pin_archive() {
     GIT_LFS_SKIP_SMUDGE=1 git clone -q --shared --no-checkout "$pa_repo" "$pa_dir.tmp" &&
         GIT_LFS_SKIP_SMUDGE=1 git -C "$pa_dir.tmp" checkout -q --detach "$pa_sha" || {
         rm -rf "$pa_dir.tmp"; echo "ERROR — pinned clone/checkout of ${pa_sha} failed" >&2; return 2; }
+    if [ -n "$pa_origin" ]; then
+        git -C "$pa_dir.tmp" remote set-url origin "$pa_origin" || {
+            echo 'ERROR: cannot preserve verified host origin in fresh source pin' >&2; return 2; }
+    fi
     pa_n=$(git -C "$pa_dir.tmp" ls-files | wc -l)
     [ "$pa_n" -gt 0 ] || { rm -rf "$pa_dir.tmp"; echo "ERROR — empty checkout for ${pa_sha}" >&2; return 2; }
     printf '%s\n' "$pa_sha" > "$pa_dir.tmp/.bootstrap-pinned-sha"
