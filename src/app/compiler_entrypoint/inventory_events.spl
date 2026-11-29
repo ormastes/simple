@@ -80,6 +80,13 @@ fn compiler_inventory_cursor_path_v1(cache_root: text) -> text:
 fn compiler_inventory_cursor_invalid_v1() -> CompilerInventoryCursorV1:
     CompilerInventoryCursorV1(false, "", -1, "", "", -1, "", "", "")
 
+fn compiler_inventory_git_oid_valid_v1(head: text) -> bool:
+    if head.len() != 40 and head.len() != 64: return false
+    for ch in head:
+        if not ((ch >= "0" and ch <= "9") or (ch >= "a" and ch <= "f")):
+            return false
+    true
+
 fn compiler_inventory_cursor_decode_v1(content: text) -> CompilerInventoryCursorV1:
     val lines = content.split("\n")
     if lines.len() != 6 and lines.len() != 8 and lines.len() != 9 and lines.len() != 10:
@@ -127,11 +134,7 @@ fn compiler_inventory_cursor_decode_v1(content: text) -> CompilerInventoryCursor
         lines[9].substring("untracked_examples_tooling_digest=".len())
     else:
         ""
-    var head_valid = head.len() == 40 or head.len() == 64
-    for ch in head:
-        if not ((ch >= "0" and ch <= "9") or (ch >= "a" and ch <= "f")):
-            head_valid = false
-    val valid = head_valid and rows >= 0 and
+    val valid = compiler_inventory_git_oid_valid_v1(head) and rows >= 0 and
         compile_source_inventory_digest_valid_v1(filesystem_digest) and
         compile_source_inventory_digest_valid_v1(inventory_digest) and
         generation >= 0 and (not scoped or
@@ -186,6 +189,51 @@ fn _compiler_inventory_git_lines_traced_v1(root: text, args: [text],
 fn compiler_inventory_git_head_v1(root: text) -> text:
     val output = compiler_inventory_git_lines_v1(root, ["rev-parse", "HEAD"])
     if output.is_none(): "" else: output!.trim()
+
+struct CompilerInventoryWorkingStatusV1:
+    head: text
+    raw: text
+    porcelain: text
+
+fn compiler_inventory_working_status_parse_v1(raw: text) -> CompilerInventoryWorkingStatusV1?:
+    if not raw.ends_with("\n"): return None
+    var head = ""
+    var rows: [text] = []
+    for line in raw.split("\n"):
+        if line == "": continue
+        if line.starts_with("# branch.oid "):
+            if head != "": return None
+            head = line.substring(13)
+            if not compiler_inventory_git_oid_valid_v1(head): return None
+        elif line.starts_with("# "):
+            continue
+        elif line.starts_with("? "):
+            rows.push("?? " + line.substring(2))
+        elif line.starts_with("1 "):
+            # Eight space-delimited metadata fields precede the literal path.
+            # Reuse the established status/event parser with that path intact.
+            val fields = line.split(" ")
+            if fields.len() <= 8 or fields[1].len() != 2 or fields[2] != "N...": return None
+            var path_offset = 0
+            for i in 0..8:
+                if fields[i] == "": return None
+                path_offset = path_offset + fields[i].len() + 1
+            rows.push(fields[1].replace(".", " ") + " " + line.substring(path_offset))
+        else:
+            # Conflicts are ordered differently and submodule status is
+            # represented differently. Let the established v1 route handle them.
+            return None
+    if head == "": return None
+    Some(CompilerInventoryWorkingStatusV1(head: head, raw: raw, porcelain: rows.join("\n")))
+
+fn compiler_inventory_working_status_v1(root: text, source_roots: [text]) -> CompilerInventoryWorkingStatusV1?:
+    for scope in source_roots:
+        if not compiler_inventory_scope_valid_v1(scope): return None
+    val output = compiler_inventory_git_lines_v1(
+        root, ["-c", "core.quotePath=false", "status", "--porcelain=v2",
+            "--branch", "--no-ahead-behind", "--untracked-files=all", "--no-renames", "--"] + source_roots)
+    if output.is_none(): return None
+    compiler_inventory_working_status_parse_v1(output!)
 
 fn compiler_inventory_event_push_v1(
     events: [CompileSourceEventV1], root: text, operation: text, path: text
@@ -406,7 +454,7 @@ fn _compiler_inventory_git_events_traced_v1(
     source_roots: [text], cold_init: bool,
     trace: CompilerInventoryTraceV1?
 ) -> CompilerInventoryGitEventsV1?:
-    match _compiler_inventory_git_events_traced_cost_v1(root, previous_head, head, source_roots, cold_init, trace, None):
+    match _compiler_inventory_git_events_traced_cost_v1(root, previous_head, head, source_roots, cold_init, trace, None, None):
         case Ok(batch): Some(batch)
         case Err(_): None
 
@@ -429,7 +477,8 @@ fn _compiler_inventory_git_events_traced_cost_v1(
     root: text, previous_head: text, head: text,
     source_roots: [text], cold_init: bool,
     trace: CompilerInventoryTraceV1?,
-    cost: ScvCompileCostV1?
+    cost: ScvCompileCostV1?,
+    captured_working: CompilerInventoryWorkingStatusV1?
 ) -> Result<CompilerInventoryGitEventsV1, text>:
     for scope in source_roots:
         if not compiler_inventory_scope_valid_v1(scope): return Err("scope-invalid:" + scope)
@@ -520,12 +569,16 @@ fn _compiler_inventory_git_events_traced_cost_v1(
         if next.is_none():
             return Err("name-status-row-invalid")
         events = next!
-    # One porcelain listing replaces the separate tracked diff and untracked
-    # ls-files processes on every warm request. The captured HEAD above still
-    # binds the committed-diff range and the cursor for this refresh.
-    val working = _compiler_inventory_git_lines_traced_v1(
-        root, ["-c", "core.quotePath=false", "status", "--porcelain=v1",
-            "--untracked-files=all", "--no-renames", "--"] + source_roots, trace, 3)
+    # Account for the retained status response after the committed diff, just
+    # as for the standalone status query.
+    val working: text? = if captured_working.is_some():
+        val capture = captured_working!
+        if trace.is_some(): trace!.captured_query(3, 0, capture.raw)
+        Some(capture.porcelain)
+    else:
+        _compiler_inventory_git_lines_traced_v1(
+            root, ["-c", "core.quotePath=false", "status", "--porcelain=v1",
+                "--untracked-files=all", "--no-renames", "--"] + source_roots, trace, 3)
     if working.is_none():
         return Err("git-status-failed")
     val parsed = compiler_inventory_parse_porcelain_cost_v1(
@@ -883,12 +936,15 @@ fn _compiler_inventory_refresh_observed_cost_v1(
         if detail != "":
             return compiler_inventory_invalid_v1(
                 "compile-event-inventory-binding-mismatch:" + detail)
-    val head = compiler_inventory_git_head_v1(root)
+    var working: CompilerInventoryWorkingStatusV1? = None
+    if not cold_init:
+        working = compiler_inventory_working_status_v1(root, source_roots)
+    val head = if working.is_some(): working!.head else: compiler_inventory_git_head_v1(root)
     if head == "":
         return compiler_inventory_invalid_v1("git-event-source-unavailable")
     val direct = match _compiler_inventory_git_events_traced_cost_v1(
             root, if cursor.valid: cursor.git_head else: head, head,
-            source_roots, cold_init, trace, cost):
+            source_roots, cold_init, trace, cost, working):
         case Ok(batch): batch
         case Err(why): return compiler_inventory_invalid_v1("git-event-refresh-failed:" + why)
     val aliases: CompilerInventoryAliasesV1 = match compiler_inventory_aliases_checked_v1(root, source_roots):

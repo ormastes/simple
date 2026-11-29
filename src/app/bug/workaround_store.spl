@@ -155,10 +155,14 @@ fn workaround_source_candidate(path: text) -> bool:
         if path.ends_with(suffix): return true
     false
 
+pub enum WorkaroundGitIndexState:
+    Resolved
+    Unmerged
+
 pub struct WorkaroundGitStatus:
     revision: text
     paths: [text]
-    has_unmerged: bool
+    index_state: WorkaroundGitIndexState
 
 fn _workaround_status_v2_path(record: text) -> Result<text, text>:
     # The metadata fields are ASCII and space-delimited. The remaining
@@ -187,7 +191,7 @@ fn _workaround_status_snapshot(output: text, with_revision: bool) -> Result<Work
     var paths: [text] = []
     var seen: Dict<text, bool> = {}
     var revision = ""
-    var has_unmerged = false
+    var index_state = WorkaroundGitIndexState.Resolved
     var i = 0
     while i < records.len():
         val record = records[i]
@@ -207,9 +211,9 @@ fn _workaround_status_snapshot(output: text, with_revision: bool) -> Result<Work
         if with_revision:
             path = _workaround_status_v2_path(record)?
             renamed = record.starts_with("2 ")
-            if record.starts_with("u "): has_unmerged = true
+            if record.starts_with("u "): index_state = WorkaroundGitIndexState.Unmerged
         else:
-            if record.len() < 4 or record.substring(2, 3) != " ":
+            if record.byte_len() < 4 or record.substring(2, 3) != " ":
                 return Err("malformed workaround Git status record")
             val status = record.substring(0, 2)
             path = record.substring(3)
@@ -227,7 +231,7 @@ fn _workaround_status_snapshot(output: text, with_revision: bool) -> Result<Work
                 seen[records[i]] = true
         i = i + 1
     if with_revision and revision == "": return Err("missing workaround Git HEAD")
-    Ok(WorkaroundGitStatus(revision: revision, paths: paths, has_unmerged: has_unmerged))
+    Ok(WorkaroundGitStatus(revision: revision, paths: paths, index_state: index_state))
 
 pub fn workaround_status_paths(output: text) -> Result<[text], text>:
     val snapshot = _workaround_status_snapshot(output, false)?
@@ -501,7 +505,7 @@ fn workaround_refresh_discover(root: text, fullscan: bool, known_paths: [text]) 
         val snapshot = workaround_status_revision_paths(output)?
         # Porcelain v2 groups conflicts after other changes. Use the v1
         # ordering for a conflicted checkout so persisted link order stays stable.
-        val discovered = if snapshot.has_unmerged:
+        val discovered = if snapshot.index_state == WorkaroundGitIndexState.Unmerged:
             workaround_status_paths(workaround_git(root, workaround_status_args(false))?)?
         else:
             snapshot.paths
