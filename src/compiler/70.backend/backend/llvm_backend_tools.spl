@@ -148,18 +148,24 @@ pub fn llvm_llc_object_argv_v1(config: LlvmTargetConfig, opt_level: Optimization
 
 pub fn llvm_clang_object_args(triple: text, cpu: text, has_features: bool,
         features: text, opt_flag: text, target_args: bool, obj_path: text,
-        input_path: text, abi: text = "") -> [text]:
+        input_path: text, abi: text = "", ir_level: OptimizationLevel = OptimizationLevel.None_) -> [text]:
     """clang equivalent of compile_ir_to_object_path's llc argv.
 
     Same CPU/feature/ABI arguments as llc. The opt level and --target are
     always passed: llc defaults to -O2 and the module's triple, clang to -O0
     and its own default target. -fPIC is dropped for Windows (COFF) targets.
     """
-    # -disable-llvm-passes keeps llc parity: codegen at opt_flag, no IR pipeline
-    # (llc -O2 never ran it; it would add per-module time/RSS the pool budgets
-    # were tuned without).
-    var args = ["-c", "-x", "ir", "-ffunction-sections", "-fdata-sections", opt_flag,
-        "-Xclang", "-disable-llvm-passes", "--target={triple}"]
+    # Hosted speed profiles need the IR pipeline for scalar promotion and
+    # constant propagation. Keep codegen-only behavior for bootstrap, debug,
+    # and other targets that have not opted into the hosted speed profile.
+    val hosted = triple.contains("windows") or triple.contains("linux") or triple.contains("darwin")
+    val optimize_ir = ir_level == OptimizationLevel.Speed or ir_level == OptimizationLevel.Standard or
+        ir_level == OptimizationLevel.Aggressive
+    var args = ["-c", "-x", "ir", "-ffunction-sections", "-fdata-sections", opt_flag]
+    if not hosted or not optimize_ir:
+        args.push("-Xclang")
+        args.push("-disable-llvm-passes")
+    args.push("--target={triple}")
     if not triple.contains("windows"):
         args.push("-fPIC")
     if triple.contains("windows-msvc"):
@@ -277,7 +283,8 @@ pub fn llvm_object_argv_v1(llc: text, config: LlvmTargetConfig,
     llvm_clang_object_args(config.triple.to_text(), cpu,
         config.features.len() > 0, config.to_feature_string(),
         llvm_llc_opt_flag(opt_level), direct_argv or not bootstrap_io,
-        obj_path, input_path, abi)
+        obj_path, input_path, abi,
+        if bootstrap_io: OptimizationLevel.None_ else: opt_level)
 
 fn extract_symbols_nm(obj_path: text) -> [CompiledSymbol]:
     """Extract defined symbols from an object file using nm.
@@ -715,7 +722,8 @@ pub fn compile_ir_to_object_path(
         args = llvm_clang_object_args(frozen_target_triple, cpu,
             config.features.len() > 0, config.to_feature_string(), opt_flag,
             retain_target_arguments or not bootstrap_io, staged_obj_path,
-            compile_input_path, clang_abi)
+            compile_input_path, clang_abi,
+            if bootstrap_io: OptimizationLevel.None_ else: opt_level)
     val (llc_out, llc_err, llc_code) = process_run(tool, args)
     if llvm_llc_error_diagnostic(llc_code, llc_out, llc_err, tool, compile_input_path) != "":
         return llvm_object_stage_fail(stage_dir, diagnostic_path,
