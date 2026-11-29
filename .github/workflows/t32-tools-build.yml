@@ -43,6 +43,10 @@ on:
       - '.github/workflows/t32-tools-build.yml'
   workflow_dispatch:
     inputs:
+      gdb_provider_only:
+        description: Freeze signed native UCRT GDB 18.1 dependencies and private MI2 evidence only
+        default: false
+        type: boolean
       producer_ref:
         description: Branch whose compatible Phase Ladder handoffs may be reused
         default: release/1.0.0
@@ -118,12 +122,61 @@ permissions:
   actions: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.tool || 'all' }}-${{ inputs.cross_only || false }}-${{ inputs.native_gnu_only || false }}-${{ inputs.codec_probe_only || false }}-${{ inputs.backfill_probe_only || false }}-${{ inputs.ledger_probe_only || false }}-${{ inputs.cache_admission_probe_only || false }}-${{ inputs.coff_probe_only || false }}-${{ inputs.capture_native_crash || false }}
+  group: ${{ inputs.gdb_provider_only || false }}-${{ github.workflow }}-${{ github.ref }}-${{ inputs.tool || 'all' }}-${{ inputs.cross_only || false }}-${{ inputs.native_gnu_only || false }}-${{ inputs.codec_probe_only || false }}-${{ inputs.backfill_probe_only || false }}-${{ inputs.ledger_probe_only || false }}-${{ inputs.cache_admission_probe_only || false }}-${{ inputs.coff_probe_only || false }}-${{ inputs.capture_native_crash || false }}
   cancel-in-progress: true
 
 jobs:
+  gdb-provider:
+    if: inputs.gdb_provider_only
+    name: Signed Windows GNU GDB provider (unadmitted)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install canonical pinned LLVM-MinGW inspection tools
+        shell: bash
+        env:
+          SIMPLE_TOOLCHAINS_ROOT: ${{ github.workspace }}/.toolchains
+        run: sh scripts/setup/bootstrap-prereqs.shs install-llvm-mingw
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: mingw-w64-ucrt-x86_64-gdb
+      - name: Retain and verify exact signed package dependency payloads
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          mkdir -p build/phase4-gdb-provider/packages
+          cache="$(pwd)/build/phase4-gdb-provider/packages"
+          # Reject a signature-disabled installation policy; explicit signatures
+          # are independently checked again by the provider before copying.
+          policy="$(pacman-conf SigLevel)"
+          [[ "$policy" == *Required* && "$policy" != *Never* && "$policy" != *TrustAll* ]]
+          mapfile -t packages < <(pacman -Qq | grep '^mingw-w64-ucrt-x86_64-')
+          pacman -Sw --noconfirm --cachedir "$cache" "${packages[@]}" > build/phase4-gdb-provider/pacman-download.log 2>&1
+          pacman -U --noconfirm "$cache/"*.pkg.tar.zst > build/phase4-gdb-provider/pacman-signature-install.log 2>&1
+          cygpath -w / > build/phase4-gdb-provider/msys-root.txt
+      - name: Freeze private prefix and exercise actual GDB
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msysRoot = (Get-Content build/phase4-gdb-provider/msys-root.txt -Raw).Trim()
+          $readobj = Join-Path $env:GITHUB_WORKSPACE '.toolchains/llvm-mingw-20260922-ucrt-x86_64/bin/llvm-readobj.exe'
+          python scripts/check/phase4-gdb-provider.py --msys-root $msysRoot --readobj $readobj --cache build/phase4-gdb-provider/packages --output build/phase4-gdb-provider/windows-x86_64-gnu-gdb
+          if ($LASTEXITCODE -ne 0) { throw 'GDB provider capture failed' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase4-gdb-provider-${{ github.sha }}
+          path: build/phase4-gdb-provider
+          if-no-files-found: error
+          retention-days: 14
   plugin-bundle:
-    if: (!inputs.cross_only) && (!inputs.native_gnu_only) && (!inputs.codec_probe_only) && (!inputs.backfill_probe_only) && (!inputs.ledger_probe_only) && (!inputs.cache_admission_probe_only) && (!inputs.coff_probe_only) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
+    if: (!inputs.gdb_provider_only) && (!inputs.cross_only) && (!inputs.native_gnu_only) && (!inputs.codec_probe_only) && (!inputs.backfill_probe_only) && (!inputs.ledger_probe_only) && (!inputs.cache_admission_probe_only) && (!inputs.coff_probe_only) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
     name: CMM LSP plugin bundle
     runs-on: ubuntu-latest
     steps:
@@ -140,7 +193,7 @@ jobs:
           ! grep -q 'examples/' build/release-plugins/cmm-lsp.config.json
           ! grep -q 'src/' build/release-plugins/cmm-lsp.config.json
   tools:
-    if: (!inputs.backfill_probe_only) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
+    if: (!inputs.gdb_provider_only) && (!inputs.backfill_probe_only) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
     name: Phase 4 tools — ${{ matrix.platform }} — ${{ matrix.tool }}
     strategy:
       fail-fast: false
@@ -794,7 +847,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   raw-backfill:
-    if: inputs.backfill_probe_only
+    if: inputs.backfill_probe_only && !inputs.gdb_provider_only
     name: Windows GNU raw runtime backfill (unadmitted)
     runs-on: windows-2025
     timeout-minutes: 45
