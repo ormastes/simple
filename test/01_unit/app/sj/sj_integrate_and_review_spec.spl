@@ -1,0 +1,116 @@
+"""Unit specifications for sj integrate --dry-run, audit persistence, and sj review."""
+# @req: REQ-SSPEC-APP
+
+use std.spec.{describe, it, expect, step}
+use std.io.{file_read, file_write}
+use std.io_runtime.{dir_create_all, dir_remove_all, dir_exists, dir_list_or_empty}
+use app.sj.integrate_plan.{
+    IntegratePlanContext,
+    empty_integrate_plan_context,
+    plan_integrate_with_context,
+    PROTECTED_REF_POLICY_PATH,
+    PROTECTED_GATE_MANIFEST_PATH
+}
+use app.sj.plan_main.{sj_plan_run}
+use app.sj.review_main.{sj_review_exec}
+use app.sj.main.{sj_args_from}
+
+describe "sj integrate --dry-run full request and audit persistence":
+    it "populates IntegrateRequest from CLI flags and reaches PASS when manifest gates are supplied":
+        step("plan integration with explicit identity, remote CAS, actor, and manifest gates")
+        val argv = [
+            "integrate", "chg_real_1", "integration/main",
+            "--dry-run",
+            "--rev", "rev_head_1",
+            "--base", "rev_base_0",
+            "--expected", "rev_base_0",
+            "--actor", "lane-w1e",
+            "--gate", "manifest"
+        ]
+        val (report, req) = plan_integrate_with_context(
+            argv,
+            empty_integrate_plan_context(),
+            file_read(PROTECTED_REF_POLICY_PATH),
+            file_read(PROTECTED_GATE_MANIFEST_PATH)
+        )
+        expect(req.revision_id).to_equal("rev_head_1")
+        expect(req.base_revision_id).to_equal("rev_base_0")
+        expect(req.expected_remote_revision).to_equal("rev_base_0")
+        expect(req.actor).to_equal("lane-w1e")
+        expect(req.authority).to_equal("sj.integrate")
+        expect(req.policy_digest != "").to_be(true)
+        expect(report.admitted).to_be(true)
+        expect(report.verdict).to_equal("PASS")
+        expect(report.exit_code).to_equal(0)
+
+    it "persists an audit record via lifecycle_store_write on --dry-run":
+        step("run sj_plan_run against a clean test store root")
+        val root = "build/test-artifacts/sj-plan-audit"
+        dir_remove_all(root)
+        expect(dir_create_all(root)).to_be(true)
+        val rc = sj_plan_run([
+            "integrate", "chg_audit_1", "integration/main",
+            "--dry-run",
+            "--root", root,
+            "--rev", "rev_head_1",
+            "--base", "rev_base_0",
+            "--expected", "rev_base_0",
+            "--actor", "lane-w1e",
+            "--gate", "manifest"
+        ])
+        expect(rc).to_equal(0)
+        val audit_dir = root + "/.scv/lifecycle/operation_audit"
+        expect(dir_exists(audit_dir)).to_be(true)
+        expect(dir_list_or_empty(audit_dir).len() > 0).to_be(true)
+
+describe "sj review subcommands":
+    it "runs open, approve, revalidate, sarif-import, sarif-export, and audit":
+        val root = "build/test-artifacts/sj-review-flow"
+        dir_remove_all(root)
+        expect(dir_create_all(root)).to_be(true)
+
+        step("open a review session")
+        val (open_out, open_rc) = sj_review_exec(root, ["open", "--review", "rvw_test_1", "--change", "chg_1", "--base", "rev_0", "--head", "rev_1", "--profile", "R2"])
+        expect(open_rc).to_equal(0)
+        expect(open_out).to_contain('"state":"reviewing"')
+
+        step("reject same-author approval under R2")
+        val (self_out, self_rc) = sj_review_exec(root, ["approve", "--review", "rvw_test_1", "--rev", "rev_1", "--reviewer", "alice", "--author", "alice"])
+        expect(self_rc).to_equal(1)
+        expect(self_out).to_contain("REVIEW_SELF_APPROVAL_DENIED")
+
+        step("approve with independent reviewer and escalation check")
+        val (apr_out, apr_rc) = sj_review_exec(root, [
+            "approve", "--review", "rvw_test_1", "--rev", "rev_1",
+            "--reviewer", "bob", "--author", "alice", "--policy", "pol_1",
+            "--escalate", "--question", "Is CAS safe?", "--missing-evidence", "trace", "--severity", "high"
+        ])
+        expect(apr_rc).to_equal(0)
+        expect(apr_out).to_contain('"state":"approved"')
+        expect(apr_out).to_contain('"escalation":"model_escalation_admitted"')
+
+        step("revalidate approval against rewritten revision -> stale")
+        val apr_id = dir_list_or_empty(root + "/.scv/lifecycle/approval")[0].replace(".scvl", "")
+        val (reval_out, reval_rc) = sj_review_exec(root, ["revalidate", "--approval", apr_id, "--rev", "rev_2", "--policy", "pol_1"])
+        expect(reval_rc).to_equal(1)
+        expect(reval_out).to_contain('"state":"stale_revision"')
+
+        step("import and export SARIF 2.1.0 findings")
+        val sarif_in = root + "/input.sarif.json"
+        val sarif_out = root + "/output.sarif.json"
+        val sample_sarif = '{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"check"}},"results":[{"ruleId":"R-1","level":"error","message":{"text":"Bug found"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"src/a.spl"},"region":{"startLine":10,"startColumn":2}}}]}]}]}'
+        expect(file_write(sarif_in, sample_sarif)).to_be(true)
+        val (imp_out, imp_rc) = sj_review_exec(root, ["sarif-import", "--review", "rvw_test_1", "--rev", "rev_1", "--in", sarif_in])
+        expect(imp_rc).to_equal(0)
+        expect(imp_out).to_contain('"imported_count":1')
+
+        val (exp_out, exp_rc) = sj_review_exec(root, ["sarif-export", "--review", "rvw_test_1", "--out", sarif_out])
+        expect(exp_rc).to_equal(0)
+        expect(exp_out).to_contain('"finding_count":1')
+        expect(file_read(sarif_out)).to_contain('"ruleId": "R-1"')
+
+        step("record an explicit audit entry and check sj_args_from")
+        val (aud_out, aud_rc) = sj_review_exec(root, ["audit", "--entity", "rvw_test_1", "--kind", "review_complete", "--actor", "bob"])
+        expect(aud_rc).to_equal(0)
+        expect(aud_out).to_contain('"status":"recorded"')
+        expect(sj_args_from(["sj", "review", "open"])).to_equal(["review", "open"])

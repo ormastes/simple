@@ -27,6 +27,8 @@ use std.nogc_sync_mut.spec.evidence_result.{parse_test_result_evidence_v1}
 use std.sffi.cli_args.{cli_get_args}
 use app.io.process_ops.{process_run_bounded, process_run_bounded_spec_child, SIMPLE_TEST_CHILD_ENV_SCRUB_ENV}
 use app.io.mod.{env_get}
+use std.env.{env_get as std_env_get}
+use compiler.driver.cache.postbuild_coordinator_v1.{postbuild_record_v1}
 use app.io.cli_ops.{cli_current_exe_path}
 use std.spec.in_development.{source_is_in_development, in_development_explicit_line}
 use std.spec.platform_os.{platform_os_skip_reason, platform_skip_line, platform_skip_summary_line}
@@ -1508,8 +1510,25 @@ fn _single_directory_specs(dir: text) -> [text]:
             specs.push(path)
     _single_sorted_texts(specs)
 
+@allow(primitive_api)  # Postbuild hook receives process exit code
+pub fn postbuild_record_tests_from_env_v1(exit_code: i64, state_override: text = "") -> text:
+    val pb_root = std_env_get("SIMPLE_POSTBUILD_ROOT")
+    val pb_gen = std_env_get("SIMPLE_POSTBUILD_GEN")
+    if pb_root == "" or pb_gen == "":
+        return ""
+    val state = if state_override != "":
+        state_override
+    elif exit_code == 0 or exit_code == 4:
+        "passed"
+    else:
+        "failed"
+    val pb_err = postbuild_record_v1(pb_root, pb_gen, pb_gen, "tests", state, "")
+    if pb_err != "":
+        print "test-runner: {pb_err}"
+    pb_err
+
 fn run_directory_target(args: [text], dir: text, dir_at: i64) -> i64:
-    """Run every spec under dir sequentially through run_single_target.
+    """Run every spec under dir sequentially through _run_single_target_impl.
 
     Per-file semantics (timeouts, tags, verdict lines, exit codes) are exactly
     those of invoking this runner once per file; the only difference is that
@@ -1520,10 +1539,12 @@ fn run_directory_target(args: [text], dir: text, dir_at: i64) -> i64:
     if specs.len() == 0:
         print "Simple Test Runner child"
         print "error: no *_spec.spl files found under directory: {dir}"
+        val _ = postbuild_record_tests_from_env_v1(1)
         return 1
     if args.contains("--list"):
         for spec in specs:
             print spec
+        val _ = postbuild_record_tests_from_env_v1(0, "not_requested")
         return 0
     var files_passed = 0
     var files_failed = 0
@@ -1542,7 +1563,7 @@ fn run_directory_target(args: [text], dir: text, dir_at: i64) -> i64:
         file_args.push(spec)
         if files_passed + files_failed + files_neutral > 0:
             print ""
-        val code = run_single_target(file_args)
+        val code = _run_single_target_impl(file_args)
         if code == 0:
             files_passed = files_passed + 1
         elif code == 4:
@@ -1562,10 +1583,9 @@ fn run_directory_target(args: [text], dir: text, dir_at: i64) -> i64:
     if files_neutral > 0:
         print "Neutral: {files_neutral}"
     print "Results: {files_passed + files_failed} total, {files_passed} passed, {files_failed} failed"
-    if files_failed > 0:
-        1
-    else:
-        0
+    val final_code = if files_failed > 0: 1 else: 0
+    val _ = postbuild_record_tests_from_env_v1(final_code)
+    final_code
 
 fn _single_temp_dir_prefix() -> text:
     """Resolve a writable temp directory prefix ending with `/` across POSIX and Windows."""
@@ -1580,6 +1600,11 @@ fn _single_temp_dir_prefix() -> text:
     "{temp_root}{sep}"
 
 fn run_single_target(args: [text]) -> i64:
+    val code = _run_single_target_impl(args)
+    val _ = postbuild_record_tests_from_env_v1(code)
+    code
+
+fn _run_single_target_impl(args: [text]) -> i64:
     # --mode=<compiled lane> / --compile / --native-backend=<b>: this lane
     # always interprets (SIMPLE_EXECUTION_MODE=interpret is pinned below), so
     # `simple test <spec> --mode native --no-session-daemon` used to run the

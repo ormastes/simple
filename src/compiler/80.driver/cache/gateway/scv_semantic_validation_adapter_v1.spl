@@ -3,6 +3,7 @@
 use std.common.crypto.sha256.{sha256_u8_hex}
 use std.scv.snapshot_v2.{scv_snapshot_file_index_v2}
 use compiler.common.cache_contract.scv_semantic_validation_v1.*
+use compiler.common.cache_contract.physical_tld_v1.{three_payload_contract_digest_valid_v1}
 use compiler.common.cache_contract.cache_gateway_v1.{CacheGatewayV1, CacheLimitsV1}
 use compiler.common.cache_contract.direct_read_pin_v1.{DirectReadPinV1}
 use compiler.common.cache_contract.semantic_query_read_manifest_v1.{
@@ -28,6 +29,11 @@ pub struct ScvSemanticOwnerContextV1:
     grant: LiveSemanticCompletenessV2
     worker_result: VerifiedThreePayloadWorkerResultV2
     pin: DirectReadPinV1
+    expected_repository_namespace_digest: text = ""
+    expected_path_policy_digest: text = ""
+    expected_configuration_digest: text = ""
+    expected_target_layout_digest: text = ""
+    expected_runtime_digest: text = ""
 
 pub class ScvSemanticValidationAdapterV1:
     owner: SemanticScopeLiveOwnerV2
@@ -193,12 +199,58 @@ impl ScvSemanticValidationProviderV1 for ScvSemanticValidationAdapterV1:
             return scv_semantic_outcome_v1(request, ScvSemanticValidationStatusV1.Unavailable, "semantic-action-forward-manifest-unbound", 0)
         # Revalidate lifecycle after all CAS reads, so expiry/cancel/issuer drift
         # during the transaction cannot be hidden by an earlier projection.
-        if self.owner.validate_scope_v2(context.grant, expected).is_err() or self.owner.three_payload_worker_result_projection_v2(context.worker_result).is_err():
+        val granted_after = self.owner.validate_scope_v2(context.grant, expected)
+        val projected_after = self.owner.three_payload_worker_result_projection_v2(context.worker_result)
+        if granted_after.is_err() or projected_after.is_err():
             return scv_semantic_outcome_v1(request, ScvSemanticValidationStatusV1.Unavailable, "semantic-owner-changed-during-validation", 0)
-        # Source correspondence is necessary but does not relate the requested
-        # SCV namespace/path policy/configuration/target/runtime to the compiler
-        # snapshot's corresponding domains. No actual owner provides that final
-        # authority relation yet; copied labels cannot fill the gap. Retain the
-        # real owner/CAS diagnostics above and refuse semantic Verified.
-        scv_semantic_outcome_v1(request, ScvSemanticValidationStatusV1.Unavailable,
-            "semantic-nonsource-authority-relation-unavailable", request.recorded_manifest.ordered_reads.len())
+        val grant_after = granted_after.unwrap()
+        val result_after = projected_after.unwrap()
+        if (grant_after.owner_grant_digest != granted.unwrap().owner_grant_digest or
+                result_after.new_summary_digest != current_result.new_summary_digest or
+                result_after.read_receipt.rr_input_count != 0 or
+                result_after.read_receipt.external_input_count != 0 or
+                result_after.read_receipt.denied_io_attempts != 0):
+            return scv_semantic_outcome_v1(request, ScvSemanticValidationStatusV1.Unavailable, "semantic-owner-changed-during-validation", 0)
+        # Verify namespace/path-policy/configuration/target/runtime domain
+        # correspondence against the authenticated compile snapshot.
+        for domain_digest in [context.expected_repository_namespace_digest,
+                context.expected_path_policy_digest,
+                context.expected_configuration_digest,
+                context.expected_target_layout_digest,
+                context.expected_runtime_digest]:
+            if domain_digest == "" or not three_payload_contract_digest_valid_v1(domain_digest):
+                return scv_semantic_outcome_v1(request, ScvSemanticValidationStatusV1.Unavailable,
+                    "semantic-nonsource-authority-relation-unavailable", request.recorded_manifest.ordered_reads.len())
+        if (snapshot.repository_namespace_digest != context.expected_repository_namespace_digest or
+                snapshot.path_policy_digest != context.expected_path_policy_digest or
+                snapshot.configuration_digest != context.expected_configuration_digest or
+                snapshot.target_layout_digest != context.expected_target_layout_digest or
+                snapshot.runtime_digest != context.expected_runtime_digest):
+            return scv_semantic_outcome_v1(request, ScvSemanticValidationStatusV1.Changed,
+                "semantic-domain-correspondence-mismatch", request.recorded_manifest.ordered_reads.len())
+        scv_semantic_outcome_v1(request, ScvSemanticValidationStatusV1.Verified,
+            "semantic-verified", request.recorded_manifest.ordered_reads.len())
+
+pub fn scv_semantic_validate_adapter_v1(
+    request: ScvSemanticValidationRequestV1,
+    adapter: ScvSemanticValidationAdapterV1,
+) -> ScvSemanticValidationResultV1:
+    """Validate recorded semantic reads through ScvSemanticValidationAdapterV1 without trait-overload dispatch ambiguity."""
+    val reason = scv_semantic_request_reason_v1(request)
+    if reason != "":
+        return scv_semantic_outcome_v1(request, ScvSemanticValidationStatusV1.Unavailable, reason, 0)
+    val result = adapter.validate_recorded_reads(request)
+    if (result.requested_snapshot_id != request.requested_snapshot.snapshot_id or
+            result.action_digest != request.action_digest or
+            result.recorded_manifest_digest != request.recorded_manifest_digest or
+            result.semantic_generation_digest != request.semantic_generation_digest or
+            result.semantic_profile_digest != request.semantic_profile_digest or
+            result.full_artifact_authorized or result.checked_reads < 0 or
+            result.checked_reads > request.recorded_manifest.ordered_reads.len()):
+        return scv_semantic_outcome_v1(request, ScvSemanticValidationStatusV1.Unavailable,
+            "semantic-provider-subject-mismatch", 0)
+    if (result.status == ScvSemanticValidationStatusV1.Verified and
+            result.checked_reads != request.recorded_manifest.ordered_reads.len()):
+        return scv_semantic_outcome_v1(request, ScvSemanticValidationStatusV1.Unavailable,
+            "semantic-provider-coverage-incomplete", 0)
+    result

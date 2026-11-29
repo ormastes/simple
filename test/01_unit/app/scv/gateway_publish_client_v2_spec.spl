@@ -1,0 +1,128 @@
+use std.spec.{describe, it, expect}
+use app.scv.gateway_publish_client_v2.{
+    ScvGatewayPublishClientConfigV2,
+    scv_gateway_publish_client_normalize_url_v2,
+    scv_gateway_publish_client_target_v2,
+    scv_gateway_publish_client_call_v2,
+    scv_gateway_publish_client_command_v2
+}
+use app.scv.gateway_github_publish_v2.{ScvGatewayGithubPublishRequestV2}
+use app.scv.db.git_candidate.{DbGitCandidateFile}
+use app.scv.gateway_commands_v1.{scv_gateway_command_v1}
+use app.scv.gateway_publish_commands_v2.{scv_gateway_publish_command_v2}
+use app.scv.gateway_service_v1.{scv_gateway_tls_server_supported_v1, scv_gateway_serve_with_mode_v1}
+use app.scv.gateway_config_v1.{scv_gateway_config_parse_v1}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+
+var publish_cred_calls_v2: i64 = 0
+
+fn bad_publish_cred_v2() -> Result<text, text>:
+    publish_cred_calls_v2 = publish_cred_calls_v2 + 1
+    Ok("bad\r\nHeader: injected")
+
+fn err_publish_cred_v2() -> Result<text, text>:
+    publish_cred_calls_v2 = publish_cred_calls_v2 + 1
+    Err("secret-provider-msg")
+
+fn sample_publish_req_v2() -> ScvGatewayGithubPublishRequestV2:
+    ScvGatewayGithubPublishRequestV2(
+        repository_id: "repo-42",
+        request_id: "req-1",
+        base_ref: "refs/heads/main",
+        expected_base_head: "1111111111111111111111111111111111111111",
+        candidate_oid: "2222222222222222222222222222222222222222",
+        candidate_commit_bytes: "tree 3333\n\nhint\n",
+        files: [DbGitCandidateFile(path: "src/a.spl", content: "fn a(): 1\n")],
+        rebuild_message_hint: "msg"
+    )
+
+fn sample_gateway_cfg_v1():
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1), "repository": SdnValue.String("source"),
+        "listen_host": SdnValue.String("127.0.0.1"), "listen_port": SdnValue.Int(8877),
+        "bearer_token_env": SdnValue.String("SCV_GATEWAY_TOKEN"),
+        "github_host": SdnValue.String("github.com"), "github_owner": SdnValue.String("owner"),
+        "github_repository": SdnValue.String("repo"), "github_repository_id": SdnValue.String("42")
+    }
+    scv_gateway_config_parse_v1(sdn_encode_canonical(SdnValue.Dict(fields)).bytes()).unwrap()
+
+describe "SCV Gateway v2 publish client CLI and TLS proxy policy":
+    it "normalizes base URLs and enforces loopback/TLS endpoint validation before credential access":
+        expect(scv_gateway_publish_client_normalize_url_v2("http://127.0.0.1:24321")).to_equal("http://127.0.0.1:24321/scv/v2/publish")
+        expect(scv_gateway_publish_client_normalize_url_v2("http://127.0.0.1:24321/")).to_equal("http://127.0.0.1:24321/scv/v2/publish")
+        val insecure = ScvGatewayPublishClientConfigV2(
+            endpoint: "http://example.com/scv/v2/publish", repository: "repo-42",
+            allow_loopback_http: true, timeout_ms: 5000, tls_address: "")
+        expect(scv_gateway_publish_client_target_v2(insecure).unwrap_err()).to_equal("http_insecure_remote_refused")
+
+        val bad_path = ScvGatewayPublishClientConfigV2(
+            endpoint: "http://127.0.0.1:24321/wrong", repository: "repo-42",
+            allow_loopback_http: true, timeout_ms: 5000, tls_address: "")
+        publish_cred_calls_v2 = 0
+        expect(scv_gateway_publish_client_call_v2(bad_path, "prepare", sample_publish_req_v2(), "", bad_publish_cred_v2).unwrap_err()).to_equal("publish_client_path_invalid")
+        expect(publish_cred_calls_v2).to_equal(0)
+
+    it "acquires credentials once after preflight and redacts provider errors":
+        val ok_cfg = ScvGatewayPublishClientConfigV2(
+            endpoint: "http://127.0.0.1:24321", repository: "repo-42",
+            allow_loopback_http: true, timeout_ms: 5000, tls_address: "")
+        publish_cred_calls_v2 = 0
+        expect(scv_gateway_publish_client_call_v2(ok_cfg, "prepare", sample_publish_req_v2(), "", bad_publish_cred_v2).unwrap_err()).to_equal("publish_client_credentials_invalid")
+        expect(publish_cred_calls_v2).to_equal(1)
+
+        publish_cred_calls_v2 = 0
+        val err = scv_gateway_publish_client_call_v2(ok_cfg, "prepare", sample_publish_req_v2(), "", err_publish_cred_v2).unwrap_err()
+        expect(err).to_equal("publish_client_credentials_unavailable")
+        expect(err.contains("secret-provider-msg")).to_equal(false)
+        expect(publish_cred_calls_v2).to_equal(1)
+
+    it "validates publish subcommands prepare, reconcile, topic, and landing-reconcile":
+        expect(scv_gateway_publish_client_command_v2(["--help"]).exit_code).to_equal(0)
+        val prep_with_sha = scv_gateway_publish_client_command_v2([
+            "prepare", "--url", "http://127.0.0.1:24321", "--repository", "repo-42",
+            "--request-id", "req-1", "--token-env", "SCV_TOKEN",
+            "--expected-base-head", "1111111111111111111111111111111111111111",
+            "--candidate-oid", "2222222222222222222222222222222222222222",
+            "--candidate-commit-bytes", "commit", "--inline-file", "a.spl=fn a(): 1\n",
+            "--content-sha256", "a".repeat(64)
+        ])
+        expect(prep_with_sha.exit_code).to_equal(1)
+        expect(prep_with_sha.output).to_contain("invalid_request")
+
+        for op in ["reconcile", "topic", "landing-reconcile"]:
+            val missing_sha = scv_gateway_publish_client_command_v2([
+                op, "--url", "http://127.0.0.1:24321", "--repository", "repo-42",
+                "--request-id", "req-1", "--token-env", "SCV_TOKEN",
+                "--expected-base-head", "1111111111111111111111111111111111111111",
+                "--candidate-oid", "2222222222222222222222222222222222222222",
+                "--candidate-commit-bytes", "commit", "--inline-file", "a.spl=fn a(): 1\n"
+            ])
+            expect(missing_sha.exit_code).to_equal(1)
+            expect(missing_sha.output).to_contain("invalid_request")
+
+        val routed = scv_gateway_command_v1(["publish", "--help"])
+        expect(routed.exit_code).to_equal(0)
+        expect(routed.output).to_contain("prepare|reconcile|topic|landing-reconcile")
+
+    it "fails closed on production TLS and validates loopback TLS-terminated proxy requirements":
+        expect(scv_gateway_tls_server_supported_v1()).to_equal(false)
+        val cfg = sample_gateway_cfg_v1()
+        expect(scv_gateway_serve_with_mode_v1(cfg, "abcdefghijklmnopqrstuvwxyz012345", false, false, "audit").unwrap_err()).to_equal("gateway_tls_unavailable_production_refused")
+        var non_loopback = cfg
+        non_loopback.listen_host = "0.0.0.0"
+        expect(scv_gateway_serve_with_mode_v1(non_loopback, "abcdefghijklmnopqrstuvwxyz012345", false, true, "nginx-tls-proxy").unwrap_err()).to_equal("gateway_loopback_listener_required")
+        expect(scv_gateway_serve_with_mode_v1(cfg, "short", false, true, "nginx-tls-proxy").unwrap_err()).to_equal("gateway_credential_unavailable")
+        expect(scv_gateway_serve_with_mode_v1(cfg, "abcdefghijklmnopqrstuvwxyz012345", false, true, "").unwrap_err()).to_equal("gateway_development_reason_required")
+
+        val cert_refused = scv_gateway_command_v1(["serve", "--config", "unused.sdn", "--tls-cert", "cert.pem", "--tls-key", "key.pem", "--reason", "prod"])
+        expect(cert_refused.exit_code).to_equal(1)
+        expect(cert_refused.output).to_contain("tls_unavailable")
+
+        val proxy_needs_reason = scv_gateway_command_v1(["serve", "--config", "unused.sdn", "--tls-terminated-proxy"])
+        expect(proxy_needs_reason.exit_code).to_equal(1)
+        expect(proxy_needs_reason.output).to_contain("invalid_request")
+
+        val pub_cert_refused = scv_gateway_publish_command_v2(["serve", "--config", "unused.sdn", "--tls-cert", "cert.pem", "--reason", "prod"])
+        expect(pub_cert_refused.exit_code).to_equal(1)
+        expect(pub_cert_refused.output).to_contain("tls_unavailable")
