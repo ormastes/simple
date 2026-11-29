@@ -127,7 +127,14 @@ static void* drain_after_expiry(void* value) {
     return NULL;
 }
 int main(void) {
-    alarm(15);char root[]="/tmp/simple-unix-v1-XXXXXX";assert(mkdtemp(root));assert(chmod(root,0700)==0);
+    alarm(15);
+    char root[sizeof(((struct sockaddr_un *)0)->sun_path) - sizeof("/alias/socket") + 1];
+    const char *temp_root = getenv("TMPDIR");
+    if (!temp_root || !*temp_root) temp_root = "/tmp";
+    int length = snprintf(root, sizeof(root), "%s/simple-unix-v1-XXXXXX", temp_root);
+    assert(length > 0 && (size_t)length < sizeof(root));
+    assert(mkdtemp(root));
+    assert(chmod(root, 0700) == 0);
     char path[108];assert(snprintf(path,sizeof(path),"%s/socket",root)>0);
     int listener=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);assert(listener>=0);
     struct sockaddr_un address={0};address.sun_family=AF_UNIX;strcpy(address.sun_path,path);
