@@ -35,6 +35,8 @@ CURRENT_SOURCE_PATHS = (
     "examples/10_tooling/trace32_tools/cmm_lsp/cmm_parser_core.spl",
     "examples/10_tooling/trace32_tools/cmm_lsp/cmm_parser_stmts.spl",
     "examples/10_tooling/trace32_tools/t32_lsp_mcp/tools.spl",
+    "examples/10_tooling/trace32_tools/t32_lsp_mcp/main.spl",
+    "examples/10_tooling/trace32_tools/t32_lsp_mcp/json_helpers.spl",
     "scripts/check/phase4-cmm-offline-binary-acceptance.py",
     "scripts/check/phase4-tool-binary-acceptance.py",
     "scripts/bootstrap/collect-windows-phase2-objects.py",
@@ -304,7 +306,7 @@ class Tee:
 
 
 class Session:
-    def __init__(self, binary, profile, directory, timeout):
+    def __init__(self, binary, profile, directory, timeout, environment_controls=None):
         spawn_started = time.monotonic()
         self.profile, self.directory, self.timeout = profile, directory, timeout
         self.next_id, self.pending = 100, []
@@ -314,9 +316,14 @@ class Session:
         self.outlog = (directory / "stdout.raw").open("wb")
         self.errlog = (directory / "stderr.raw").open("wb")
         command = [str(binary)] + (["--lsp"] if profile == "cmm_lsp" else [])
-        (directory / "command.sdn").write_text("\n".join(sdn({"argv": command, "cwd": str(directory)})) + "\n")
+        command_record = {"argv": command, "cwd": str(directory)}
+        environment = {}
+        if environment_controls is not None:
+            command_record["environment_controls"] = environment_controls
+            environment["env"] = dict(os.environ, **environment_controls)
+        (directory / "command.sdn").write_text("\n".join(sdn(command_record)) + "\n")
         self.process = subprocess.Popen(command, cwd=directory, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=self.errlog, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), start_new_session=os.name != "nt")
+            stderr=self.errlog, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), start_new_session=os.name != "nt", **environment)
         self.messages = queue.Queue(maxsize=128)
         self.reader = threading.Thread(target=wire.read_messages,
             args=(Tee(self.process.stdout, self.outlog), self.messages, profile == "cmm_lsp"), daemon=True)
@@ -575,7 +582,7 @@ def exercise_lsp(session, directory, nonce, checks):
     check(checks, "lsp_closed_document_hover_negative", lambda: require(session.rpc("textDocument/hover", position(1, 12)).get("result") is None, "closed document retained stale hover state"))
 
 
-def exercise_mcp(session, directory, nonce, checks):
+def exercise_mcp(session, directory, nonce, checks, fallback_controls=None):
     check(checks, "mcp_cmm_complete", lambda: completion(session.tool("cmm_complete", {"source": "PRIN", "line": 0, "character": 4})))
     check(checks, "mcp_cmm_hover", lambda: hover(session.tool("cmm_hover", {"source": "PRINT 1\n", "line": 0, "character": 2})))
     label, macro = "native_entry_" + nonce, "native_value_" + nonce
@@ -601,6 +608,32 @@ def exercise_mcp(session, directory, nonce, checks):
     (directory / "diagnostics-recovery.cmm").write_text(broken)
     check(checks, "mcp_cmm_validate_cli_positive", lambda: validate_cli(session.tool("cmm_validate_cli", {"source": good}), True))
     check(checks, "mcp_cmm_validate_cli_negative", lambda: validate_cli(session.tool("cmm_validate_cli", {"source": good.replace("SCREEN.OFF\n", "")}), False))
+    if fallback_controls is not None:
+        exercise_portable_fallback_negative(session, nonce, checks, fallback_controls)
+
+
+def exercise_portable_fallback_negative(session, nonce, checks, fallback_controls):
+    def unknown_tool_error():
+        # This request ID is valid JSON-RPC data but cannot be a Windows
+        # filename. The configured native backend is deliberately absent.
+        request_id = 'portable/' + nonce + ':?"'
+        session.send("tools/call", {"name": "__portable_unknown_" + nonce, "arguments": {}}, request_id)
+        response = session.receive(lambda message: message.get("id") == request_id)
+        error = response.get("error")
+        require(response.get("jsonrpc") == "2.0" and "result" not in response and isinstance(error, dict)
+            and error.get("code") == -32002, "unknown tool did not return a coherent JSON-RPC backend error")
+        message = error.get("message", "")
+        selected = fallback_controls["T32_LSP_MCP_TOOL_RUNNER_BIN"]
+        require(isinstance(message, str) and message.startswith("Tool backend failed: " + selected + ": ")
+            and fallback_controls["SIMPLE_RUNTIME"] not in message,
+            "missing native backend silently selected an ambient/source runtime or failed before launch")
+        require("/usr/bin/timeout" not in message and "/tmp/t32_lsp_mcp_args_" not in message,
+            "unknown tool reached a POSIX executable or shared argument path")
+        require(session.rpc("ping").get("result") == {}, "server did not remain usable after unknown-tool error")
+    check(checks, "mcp_unknown_tool_controlled_missing_executable", unknown_tool_error)
+    check(checks, "mcp_unknown_tool_private_arguments_cleaned", lambda: require(
+        not list(Path(fallback_controls["TMPDIR"]).glob("t32-lsp-mcp-tool-*")),
+        "private unknown-tool argument staging was not cleaned"))
 
 
 def exercise_numeric_control(session, directory, nonce, checks, current_build=False):
@@ -701,14 +734,30 @@ def main(argv=None):
             source_blobs = dict(zip(paths, revisions[1:]))
             expected_binary_sha = HASHES[args.profile]
         identities.update({"binary": (binary, expected_binary_sha), "checker": (Path(__file__).resolve(), digest(Path(__file__).resolve()))})
-        session = Session(binary, args.profile, directory, args.timeout)
+        fallback_controls = None
+        if args.current_build and args.profile == "t32_lsp_mcp":
+            private_temp = directory / "fallback-private-temp"
+            private_temp.mkdir(exist_ok=False)
+            absent_native = directory / "portable-absent-native-tool-runner.exe"
+            forbidden_runtime = directory / "forbidden-source-runtime.exe"
+            require(not absent_native.exists() and not absent_native.is_symlink()
+                and not forbidden_runtime.exists() and not forbidden_runtime.is_symlink(), "preserve absent fallback controls")
+            fallback_controls = {"T32_LSP_MCP_TOOL_RUNNER_BIN": str(absent_native), "SIMPLE_RUNTIME": str(forbidden_runtime),
+                "TMPDIR": str(private_temp), "TEMP": str(private_temp), "TMP": str(private_temp)}
+        if fallback_controls is None:
+            session = Session(binary, args.profile, directory, args.timeout)
+        else:
+            session = Session(binary, args.profile, directory, args.timeout, environment_controls=fallback_controls)
         handshake_started = time.monotonic()
         session.initialize(directory.as_uri())
         handshake_ms = (time.monotonic() - handshake_started) * 1000
         if args.numeric_control:
             numeric_observations = exercise_numeric_control(session, directory, secrets.token_hex(6), checks)
         else:
-            (exercise_lsp if args.profile == "cmm_lsp" else exercise_mcp)(session, directory, secrets.token_hex(6), checks)
+            if args.profile == "cmm_lsp":
+                exercise_lsp(session, directory, secrets.token_hex(6), checks)
+            else:
+                exercise_mcp(session, directory, secrets.token_hex(6), checks, fallback_controls=fallback_controls)
             if args.current_build and args.profile == "cmm_lsp":
                 numeric_observations = exercise_numeric_control(session, directory, secrets.token_hex(6), checks, current_build=True)
     except Exception as failure:
@@ -753,6 +802,9 @@ def main(argv=None):
         "cleanup_mode": session.cleanup_mode if session else None,
         "identities": [{"name": name, "path": str(path), "sha256": expected} for name, (path, expected) in identities.items()],
         "new_operations": checks, "failures": failures}
+    if locals().get("fallback_controls") is not None:
+        receipt["fallback_negative_controls"] = fallback_controls
+        receipt["fallback_negative_scope"] = "controlled missing native executable and private-argument cleanup; no configured-runner success or ambient/source-runtime execution"
     args.evidence.write_text("\n".join(sdn(receipt)) + "\n", encoding="utf-8")
     print(receipt["status"] + ": " + args.profile + "; " + str(len(checks)) + " new operations; " + "; ".join(failures))
     return 1 if failures else 0
