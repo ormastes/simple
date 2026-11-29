@@ -20,6 +20,9 @@ use std.common.processing.tile_ir.{
     ProcessingTileGemmIr, ProcessingTileGemmResult, processing_tile_gemm_validate, processing_tile_gemm_has_output
 }
 use std.common.processing.db_filter_u32_ir.{ProcessingDbFilterU32Ir}
+use std.common.processing.prepared_cpu.{
+    PreparedProcessingCpuPlan, ProcessingCpuOperation, ProcessingCpuOutput, processing_complete_cpu
+}
 use std.gc_async_mut.processing.vulkan_ring_db_filter_u32.{
     ProcessingVulkanRingScan, ProcessingVulkanRingScanOutcome, ProcessingVulkanScanOutput
 }
@@ -29,6 +32,7 @@ use std.gc_async_mut.processing.vulkan_ring_tile_gemm.{
 }
 
 enum ProcessingVulkanSosixOutput:
+    HostLegacy([u32])
     Scan(ProcessingVulkanScanOutput)
     ScanNoWork
     Tile(ProcessingVulkanTileOutput)
@@ -91,6 +95,24 @@ class ProcessingVulkanSosixScan:
         self.slot = begun.slot
         Ok(processing_ticket_snapshot(ProcessingTicket(
             binding: self.binding, operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE)))
+
+    me submit_host_legacy(plan: PreparedProcessingCpuPlan) -> Result<ProcessingTicket, text>:
+        if self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-host-unavailable")
+        match plan.operation:
+            case ProcessingCpuOperation.Legacy(_): pass
+            case _: return Err("processing-vulkan-host-operation-unsupported")
+        val result = match processing_complete_cpu(plan, self.binding, self.slot_index, self.slot):
+            case Ok(completed): completed
+            case Err(reason): return Err(reason)
+        match result.output:
+            case ProcessingCpuOutput.Legacy(values):
+                self.slot = result.slot
+                self.active_tile = false
+                self.unknown = false
+                self.output = Some(ProcessingVulkanSosixOutput.HostLegacy(values))
+                Ok(processing_ticket_snapshot(result.completion.ticket))
+            case _: Err("vulkan-sosix-host-invalid-output")
 
     me submit_empty_scan() -> Result<ProcessingTicket, text>:
         if self.closed or not processing_binding_is_valid(self.binding):
@@ -194,6 +216,10 @@ class ProcessingVulkanSosixScan:
     me take_result(ticket: ProcessingTicket) -> Result<ProcessingVulkanScanOutput, text>:
         if self.active_tile:
             return Err("vulkan-sosix-scan-result-unavailable")
+        if val output = self.output:
+            match output:
+                case ProcessingVulkanSosixOutput.HostLegacy(_): return Err("vulkan-sosix-scan-result-unavailable")
+                case _: pass
         match self.take_output(ticket):
             case Ok(ProcessingVulkanSosixOutput.Scan(result)): Ok(result)
             case Ok(ProcessingVulkanSosixOutput.ScanNoWork):
