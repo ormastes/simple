@@ -1,0 +1,261 @@
+# @cover src/app/compiler_schema/node_view_gen.spl 95%
+"""
+## Purpose and audience
+node_view_gen turns a data-policy schema (declarations, storage rules and a node_views
+binding) and optional @node_tree class source into the generated view class for one AST
+attribute family. It refuses every inconsistent binding with a message. Readers are
+compiler authors who regenerate the view and need each refusal pinned.
+Plan: doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/app/compiler_schema/coverage/node_view_gen_mcdc_spec.spl
+## Compatibility and limitations
+The spec generates text only; it does not write the output file, so the file write
+failure path stays uncovered.
+## Verification guidance and troubleshooting
+A RED refusal scenario prints the generator message; the first inconsistency in the
+schema wins, so change one field of the base schema at a time.
+"""
+# Lifecycle: doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md
+# @manual_section: Node view generation
+
+use std.spec.*
+use app.compiler_schema.node_view_gen.*
+
+fn base_schema() -> text:
+    [
+        "data_policy:",
+        "    schema: \"simple.data-policy/v1\"",
+        "    declarations:",
+        "        v:",
+        "            tree: \"compiler.ast\"",
+        "            view: \"compiler.ast.V\"",
+        "            attributes:",
+        "                a:",
+        "                    type: \"i64\"",
+        "                    required: true",
+        "                b:",
+        "                    type: \"i64\"",
+        "                    required: true",
+        "                c:",
+        "                    type: \"Option\"",
+        "                    args: [\"text\"]",
+        "    rules:",
+        "        r1:",
+        "            site: \"compiler.ast.V.b\"",
+        "            layout: \"column\"",
+        "            pin: true",
+        "        r2:",
+        "            site: \"compiler.ast.V.c\"",
+        "            layout: \"sparse_hash\"",
+        "            pin: true",
+        "node_views:",
+        "    v:",
+        "        class: \"V\"",
+        "        owner_import: \"compiler.core.ast\"",
+        "        accessors:",
+        "            a: \"expr_get_int\"",
+        "        stores:",
+        "            b: \"VB\"",
+        "            c: \"VC\"",
+        ""
+    ].join("\n")
+
+fn gen(schema: text) -> Result<text, text>:
+    node_view_generate_text(schema, "spec.sdn")
+
+fn mutated(from: text, to: text) -> Result<text, text>:
+    gen(base_schema().replace(from, to))
+
+describe "Node view generation":
+    it "generates the view class with each storage mechanism":
+        # @req NODEATTR-VIEW-01
+        step("Generate from the base schema")
+        val out = gen(base_schema()).unwrap()
+        step("Verify the class and the stores are emitted")
+        # @capture(exec): generated text markers
+        expect(out).to_contain("class V")
+        expect(out).to_contain("VB")
+        expect(out).to_contain("VC")
+        expect(out).to_contain("expr_get_int")
+        expect(out).to_contain("absent: no b slot for node")  # oracle: the column store absent message
+        expect(out).to_contain("absent: no c entry for node")  # oracle: the sparse store absent message
+
+    it "generates a plain sparse store for a non-optional attribute":
+        # @req NODEATTR-VIEW-01
+        step("Move b from column to sparse_hash")
+        val out = mutated("\"column\"", "\"sparse_hash\"").unwrap()
+        step("Verify the store is still emitted")
+        # @capture(exec): generated text marker
+        expect(out).to_contain("VB")
+
+    it "refuses text that is not a schema":
+        # @req NODEATTR-VIEW-01
+        step("Generate from broken text and from an SDN document without declarations")
+        val broken = gen("data_policy: [unclosed")
+        val empty = gen("node_views:\n    v:\n        class: \"V\"\n")
+        step("Verify both are errors")
+        # @capture(exec): refusals
+        expect(broken.unwrap_err()).to_contain("SDN parse error")
+        expect(empty.unwrap_err()).to_contain("needs an identifier class")
+
+    it "refuses a node_views section that does not name exactly one view":
+        # @req NODEATTR-VIEW-01
+        step("Add a second view and then rename the section")
+        val two = gen(base_schema() + "    w:\n        class: \"W\"\n        owner_import: \"compiler.core.ast\"\n")
+        val none = gen(base_schema().replace("node_views:\n", "node_views_x:\n"))
+        step("Verify the messages")
+        # @capture(exec): refusal text
+        expect(two.unwrap_err()).to_contain("exactly one view")
+        expect(none.unwrap_err()).to_contain("found 0")
+
+    it "refuses a bad class, owner import or unknown view class":
+        # @req NODEATTR-VIEW-01
+        step("Break the class name, the owner import and the declaration link")
+        val bad_class = mutated("class: \"V\"", "class: \"1V\"")
+        val bad_owner = mutated("owner_import: \"compiler.core.ast\"", "owner_import: \"compiler..ast\"")
+        val unknown = mutated("class: \"V\"", "class: \"Zed\"")
+        step("Verify each message")
+        # @capture(exec): refusal text
+        expect(bad_class.unwrap_err()).to_contain("needs an identifier class")
+        expect(bad_owner.unwrap_err()).to_contain("needs an identifier class")
+        expect(unknown.unwrap_err()).to_contain("no declaration names view class")
+
+    it "refuses accessors and stores that name undeclared attributes or bad identifiers":
+        # @req NODEATTR-VIEW-01
+        step("Break the accessor and store maps one entry at a time")
+        val acc_undeclared = mutated("            a: \"expr_get_int\"", "            a: \"expr_get_int\"\n            zz: \"f\"")
+        val acc_bad = mutated("a: \"expr_get_int\"", "a: \"1f\"")
+        val store_undeclared = mutated("            c: \"VC\"", "            c: \"VC\"\n            zz: \"S\"")
+        val store_bad = mutated("b: \"VB\"", "b: \"1S\"")
+        step("Verify each message")
+        # @capture(exec): refusal text
+        expect(acc_undeclared.unwrap_err()).to_contain("accessor maps undeclared attribute")
+        expect(acc_bad.unwrap_err()).to_contain("must name a function")
+        expect(store_undeclared.unwrap_err()).to_contain("store names undeclared attribute")
+        expect(store_bad.unwrap_err()).to_contain("must name a class")
+
+    it "refuses missing owners, missing stores, optional columns and unknown mechanisms":
+        # @req NODEATTR-VIEW-01
+        step("Remove the accessor, remove a store, make an optional attribute a column, and choose an unknown layout")
+        val no_accessor = mutated("            a: \"expr_get_int\"\n", "")
+        val no_store = mutated("            b: \"VB\"\n", "")
+        val optional_column = mutated("\"sparse_hash\"", "\"column\"")
+        val unknown_layout = mutated("\"column\"", "\"tiled\"")
+        step("Verify each message")
+        # @capture(exec): refusal text
+        expect(no_accessor.unwrap_err()).to_contain("needs an owner accessor")
+        expect(no_store.unwrap_err()).to_contain("needs a store class name")
+        expect(optional_column.unwrap_err()).to_contain("must not be Option")
+        expect(unknown_layout.unwrap_err()).to_contain("unknown storage mechanism")
+
+describe "Node tree declarations from source":
+    it "reads an empty source as no declarations":
+        # @req NODEATTR-VIEW-02
+        step("Read blank source")
+        val none = node_tree_decls_from_spl_v1("   \n", "a.spl", "owner").unwrap()
+        step("Verify nothing was declared")
+        # @capture(exec): counts
+        expect(none.decls.len()).to_equal(0)
+        expect(none.rules.len()).to_equal(0)
+
+    it "refuses source without a tree, with two trees, or with a bad tree or class":
+        # @req NODEATTR-VIEW-02
+        step("Read four malformed sources")
+        val no_tree = node_tree_decls_from_spl_v1("class Thing:\n    a: i64\n", "a.spl", "owner")
+        val two = node_tree_decls_from_spl_v1("@node_tree(\"x.y\")\n@node_tree(\"x.z\")\nclass Thing:\n    a: i64\n", "a.spl", "owner")
+        val bad_tree = node_tree_decls_from_spl_v1("@node_tree(\"x..y\")\nclass Thing:\n    a: i64\n", "a.spl", "owner")
+        val no_class = node_tree_decls_from_spl_v1("@node_tree(\"x.y\")\nfn f():\n    pass\n", "a.spl", "owner")
+        step("Verify each message")
+        # @capture(exec): refusal text
+        expect(no_tree.unwrap_err()).to_contain("no @node_tree")
+        expect(two.unwrap_err()).to_contain("more than one @node_tree")
+        expect(bad_tree.unwrap_err()).to_contain("dotted tree path")
+        expect(no_class.unwrap_err()).to_contain("dotted tree path")
+
+    it "collects fields, defaults, optionals and attr_storage tags":
+        # @req NODEATTR-VIEW-02
+        step("Read a public class with a class tag, a field pin, an optional field and a defaulted field")
+        val source = "@node_tree(\"x.y\")\n@attr_storage(\"column\")\npub class Thing:\n    a: i64\n    @attr_storage(\"sparse_hash\")\n    b: Option<text>\n    c: i64 = 3\n"
+        val read = node_tree_decls_from_spl_v1(source, "a.spl", "owner")
+        step("Verify three declarations and two rules")
+        # @capture(exec): counts
+        expect(read.is_ok()).to_be(true)
+        expect(read.unwrap().decls.len()).to_equal(3)
+        expect(read.unwrap().rules.len()).to_equal(2)  # oracle: one class hint and one field pin
+
+    it "merges source declarations into a generated view":
+        # @req NODEATTR-VIEW-02
+        step("Generate with an empty source and with a malformed one")
+        val same = node_view_generate_with_source_text(base_schema(), "spec.sdn", "", "a.spl")
+        val bad = node_view_generate_with_source_text(base_schema(), "spec.sdn", "class Thing:\n    a: i64\n", "a.spl")
+        step("Verify the empty source is accepted and the malformed one is refused")
+        # @capture(exec): results
+        expect(same.is_ok()).to_be(true)
+        expect(bad.unwrap_err()).to_contain("no @node_tree")
+
+describe "Node view generation, finer cases":
+    it "sorts accessor keys and accepts digits and underscores in identifiers":
+        # @req NODEATTR-VIEW-01
+        step("List accessors out of order and use identifiers with digits and underscores")
+        val out = mutated("            a: \"expr_get_int\"", "            c: \"get_c2\"\n            a: \"expr_get_int_2\"")
+        step("Verify generation succeeds and the identifiers are emitted")
+        # @capture(exec): generated markers
+        expect(out.unwrap()).to_contain("expr_get_int_2")
+
+    it "emits no owner accessors when no attribute is direct":
+        # @req NODEATTR-VIEW-01
+        step("Move attribute a to a sparse store as well")
+        val extra_rule = "        r3:\n            site: \"compiler.ast.V.a\"\n            layout: \"sparse_hash\"\n            pin: true\nnode_views:"
+        val schema = base_schema().replace("node_views:", extra_rule).replace("            b: \"VB\"", "            a: \"VA\"\n            b: \"VB\"")
+        val out = gen(schema)
+        step("Verify the view is generated")
+        # @capture(exec): result
+        expect(out.is_ok()).to_be(true)
+        expect(out.unwrap()).to_contain("VA")
+
+    it "refuses a type that is not an identifier path and a tree that is not a dotted path":
+        # @req NODEATTR-VIEW-01
+        step("Add a generic attribute, and break the tree path")
+        val generic_attr = base_schema().replace("                c:\n", "                d:\n                    type: \"Dict\"\n                    args: [\"text\", \"i64\"]\n                c:\n")
+        val bad_tree = mutated("tree: \"compiler.ast\"", "tree: \"compiler..ast\"")
+        step("Verify each message")
+        # @capture(exec): refusal text
+        expect(gen(generic_attr).unwrap_err()).to_contain("not an identifier path")
+        expect(bad_tree.unwrap_err()).to_contain("must be a dotted identifier path")
+
+    it "refuses a rule row the policy reader rejects and conflicting declarations":
+        # @req NODEATTR-VIEW-01
+        step("Add a rule row with an unsupported key, and a second declaration that retypes attribute a")
+        val bad_rule = base_schema().replace("node_views:", "        r9:\n            site: \"compiler.ast.V.a\"\n            selector: \"x\"\nnode_views:")
+        val retyped = base_schema().replace("    rules:\n", "        w:\n            tree: \"compiler.ast\"\n            view: \"compiler.ast.V\"\n            attributes:\n                a:\n                    type: \"text\"\n                    required: true\n    rules:\n")
+        step("Verify both are refused")
+        # @capture(exec): refusal text
+        expect(gen(bad_rule).unwrap_err()).to_contain("not supported by the V1 resolver")
+        expect(gen(retyped).unwrap_err()).to_contain("conflicts with")
+
+describe "Node tree source forms":
+    it "refuses an annotation that is not closed and reads unquoted or short arguments":
+        # @req NODEATTR-VIEW-02
+        step("Read a tree annotation without a closing parenthesis, then unquoted and one-character storage arguments")
+        val open_paren = node_tree_decls_from_spl_v1("@node_tree(\"x.y\"\nclass Thing:\n    a: i64\n", "a.spl", "o")
+        val unquoted = node_tree_decls_from_spl_v1("@node_tree(x.y)\n@attr_storage(column)\nclass Thing:\n    a: i64\n", "a.spl", "o")
+        val short = node_tree_decls_from_spl_v1("@node_tree(\"x.y\")\nclass Thing:\n    @attr_storage(c)\n    a: i64\n", "a.spl", "o")
+        step("Verify the open annotation finds no tree and the others read")
+        # @capture(exec): results
+        expect(open_paren.unwrap_err()).to_contain("no @node_tree")
+        expect(unquoted.unwrap().rules.len()).to_equal(1)
+        expect(short.unwrap().rules.len()).to_equal(1)
+
+
+    it "refuses class headers with generic or base parameters and reads several field type forms":
+        # @req NODEATTR-VIEW-02
+        step("Read a generic class, a class with a base, and a plain class with optional, generic and plain fields")
+        val generic = node_tree_decls_from_spl_v1("@node_tree(\"x.y\")\nclass Thing<T>:\n    a: i64\n", "a.spl", "o")
+        val based = node_tree_decls_from_spl_v1("@node_tree(\"x.y\")\nclass Thing(Base):\n    a: i64\n", "a.spl", "o")
+        val plain = node_tree_decls_from_spl_v1("@node_tree(\"x.y\")\nclass Thing:\n    a: text?\n    b: Dict<text, i64>\n    c: i64\n", "a.spl", "o")
+        step("Verify the headers are refused with the class name and the plain class reads three declarations")
+        # @capture(exec): results
+        expect(generic.unwrap_err()).to_contain("class 'Thing'")
+        expect(based.unwrap_err()).to_contain("class 'Thing'")
+        expect(plain.unwrap().decls.len()).to_equal(3)

@@ -1,0 +1,116 @@
+# @cover src/lib/nogc_sync_mut/src/collections/adaptive_set.spl 95%
+"""
+## Purpose and audience
+AdaptiveSet is a generic set facade over AdaptiveMap with a stored bool, so it
+has one physical copy of each key and the same algorithm selection as the map.
+Readers are collection authors who need every facade entry point to forward to
+the map without changing its meaning.
+Plan: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/lib/nogc_sync_mut/src/collections/coverage/adaptive_set_mcdc_spec.spl
+## Compatibility and limitations
+The facade has no decision of its own; its removal result is derived from the size delta.
+## Verification guidance and troubleshooting
+A RED scenario means a facade method stopped forwarding to the inner map or the
+inner copy was not written back after a mutating call.
+"""
+# Lifecycle: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+# @manual_section: Adaptive set facade
+
+use std.spec.*
+use std.nogc_sync_mut.src.collections.adaptive_set.AdaptiveSet
+use std.nogc_sync_mut.src.collections.adaptive_text_set.{
+    AdaptiveSetAlgorithm, AdaptiveSetAttribute, AdaptiveSetProfile, AdaptiveSetWorkloadProfile
+}
+
+fn small() -> AdaptiveSetProfile:
+    AdaptiveSetProfile(linear_size_limit: 2, lookup_promotion_count: 4, allow_hash: true)
+
+fn heavy_prior() -> AdaptiveSetWorkloadProfile:
+    AdaptiveSetWorkloadProfile(site_id: "ast://set#1", target_profile_id: "t", sample_count: 1,
+        size_p95: 1, lookup_count_p95: 40, hit_count_p95: 40, miss_count_p95: 0)
+
+describe "Adaptive set facade":
+    it "inserts, tests and removes keys and reports novelty and presence":
+        # @req REQ-PSC-002
+        step("Insert 5 twice and 7 once into a default set")
+        var set: AdaptiveSet<i64> = AdaptiveSet.new()
+        val first = set.insert(5)
+        val again = set.insert(5)
+        val other = set.insert(7)
+        # @capture(exec): novelty, membership, length and removal results
+        step("Verify novelty, membership, length and removal results")
+        expect(first).to_be(true)  # oracle: 5 is new on the first insert
+        expect(again).to_be(false)  # oracle: second insert is a duplicate
+        expect(other).to_be(true)
+        expect(set.len()).to_equal(2)  # oracle: keys 5 and 7
+        expect(set.contains(5)).to_be(true)
+        expect(set.contains(6)).to_be(false)
+        expect(set.remove(5)).to_be(true)
+        expect(set.remove(5)).to_be(false)  # oracle: already removed, size does not change
+        expect(set.snapshot_values()).to_equal([7])
+
+    it "clears the set and reports profiling and linear scan counters":
+        # @req REQ-PSC-002
+        step("Insert two keys, scan for one, switch profiling off and clear")
+        var set: AdaptiveSet<i64> = AdaptiveSet.with_profile(small())
+        set.insert(1)
+        set.insert(2)
+        set.contains(2)
+        val comparisons = set.linear_lookup_comparisons()
+        val observed = set.observation().lookups
+        val sample = set.workload_profile_sample().size_p95
+        set.set_profiling(false)
+        val enabled = set.profiling_enabled()
+        set.clear()
+        # @capture(exec): the counters before the clear and the empty set after it
+        step("Verify the counters before the clear and the empty set after it")
+        expect(comparisons).to_equal(2)  # oracle: key 2 is the second linear entry
+        expect(observed).to_equal(1)
+        expect(sample).to_equal(2)  # oracle: peak size
+        expect(enabled).to_be(false)
+        expect(set.len()).to_equal(0)
+
+    it "builds with profiling, site and target, and applies attributes":
+        # @req REQ-PSC-001
+        step("Build sets through the profiling, site and attribute constructors")
+        val on: AdaptiveSet<i64> = AdaptiveSet.with_profiling(small(), true)
+        val sited: AdaptiveSet<i64> = AdaptiveSet.with_site_and_target(small(), "ast://set#1", "t")
+        val hash = AdaptiveSet.attributed(AdaptiveSet.with_profile(small()), "hash")
+        val ordered = AdaptiveSet.attributed_at_site(AdaptiveSet.with_profile(small()), "ordered", "ast://set#2")
+        val prior = AdaptiveSet.attributed_with_prior_at_site(sited, "auto", "ast://set#1", "t", 1, 1, 40, 40, 0, -1, -1)
+        # @capture(exec): profiling, attribute and the algorithm each selects
+        step("Verify profiling, attribute and the algorithm each selects")
+        expect(on.profiling_enabled()).to_be(true)
+        expect(hash.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
+        expect(hash.algorithm_attribute()).to_equal(AdaptiveSetAttribute.Hash)
+        expect(ordered.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
+        expect(prior.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)  # oracle: 40 lookups exceed the promotion count 4
+
+    it "changes attribute, profile and prior on an existing set":
+        # @req REQ-PSC-001
+        step("Pin hash, change the profile, then apply a prior to a sited auto set")
+        var set: AdaptiveSet<i64> = AdaptiveSet.with_profile(small())
+        set.set_attribute(AdaptiveSetAttribute.Hash)
+        set.set_profile(small())
+        var sited: AdaptiveSet<i64> = AdaptiveSet.with_site_and_target(small(), "ast://set#1", "t")
+        val applied = sited.apply_workload_profile(heavy_prior())
+        # @capture(exec): the pin survives and the prior is accepted
+        step("Verify the pin survives and the prior is accepted")
+        expect(set.algorithm_attribute()).to_equal(AdaptiveSetAttribute.Hash)
+        expect(applied).to_be(true)
+        expect(sited.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
+
+    it "offers a read-only frozen view":
+        # @req REQ-PSC-002
+        step("Freeze a two-key set and read from it")
+        var set: AdaptiveSet<i64> = AdaptiveSet.with_profile(small())
+        set.insert(1)
+        set.insert(2)
+        val frozen = set.frozen_lookup()
+        # @capture(exec): membership and size without touching the owner
+        step("Verify membership and size without touching the owner")
+        expect(frozen.contains(2)).to_be(true)
+        expect(frozen.contains(3)).to_be(false)
+        expect(frozen.len()).to_equal(2)
