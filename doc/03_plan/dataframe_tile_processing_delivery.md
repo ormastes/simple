@@ -52,6 +52,8 @@ Extend PX-07, PX-08, and PX-09 with SPipe scenarios for public processing profil
 
 Give the application a scoped processing handle during setup and pass it to both domain operations. Verify that it can prepare, submit, observe, and take results. Lifecycle calls and a raw provider owner must remain inaccessible from that handle. Run the same body under both selected profiles and use the same ticket assertions for direct and live owners.
 
+The [signed Tile profile planning receipt](evidence/processing_signed_tile_profile_planning_2026-11-29.sdn) records the isolated native candidate. The same entry planned for both CUDA profiles. The signed-required profile rejected an override to direct execution and a change to the CUDA backend. The receipt covers source selection. Deployment and live switching still need their runtime scenarios.
+
 Under an admitted live policy, switch in both directions while the previous profile holds a published result. The new owner must reject the old ticket. The old owner must still deliver its result and retire. Inject a missing publication, a rejected trust root, an ABI mismatch, an ambient downgrade, and a failed final owner handoff. The previous owner must accept a fresh operation after every failed activation. For a valid signed profile, prepare an operation with an unsupported epilogue and verify rejection before a ticket or kernel launch. Add an unknown-completion case that verifies the old provider and its buffers remain pinned after switching. Track physical device evidence separately for each route.
 
 ### Collection source qualification
