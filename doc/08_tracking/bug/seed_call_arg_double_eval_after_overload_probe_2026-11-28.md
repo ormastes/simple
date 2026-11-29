@@ -45,14 +45,22 @@ mut-container write-back next to a u8 argument was probed green on the fixed see
 Second source, fixed too: `capture_argument_places` (function_exec.rs) resolves
 each argument as a write-back place, and `resolve_place` evaluates index
 expressions, so `f(xs[c.next()])` ran `c.next()` twice on EVERY call path.
-Places whose index is not built from literals, names, field reads and
-operators are no longer captured (that argument gets no write-back).
+`freeze_argument_places` now evaluates each side-effecting index once and
+rewrites it to the literal it produced (applied before the overload probe and
+in `exec_function_inner` / `exec_function_with_captured_env`), so
+`f(xs[c.next()])`, `f(xs[xs.len() - 1])` and `f(m[ks[0]])` keep write-back.
+When freezing would reorder side effects against an earlier impure argument
+the call keeps its written order and that argument gets no write-back.
 
-Residual arms, argued unreachable rather than fixed: after a failed probe the
-mock, bitfield, class-constructor, context and aliased-extern arms of
-`evaluate_identifier_user_call`, and the `Value::Constructor` arm of
-`call_value_as_callable_once`, still receive unevaluated `args`. They only take
-names that are never module fns, so `pre_evaluated` cannot be set there.
+Raw-args arms (mock, bitfield, class constructor, context, aliased extern,
+`Value::Constructor`) fail closed with an internal error (and a
+`debug_assert!`) if reached with pre-evaluated values.
+
+Related, filed separately: seed_return_value_not_coerced_to_declared_type_2026-11-30,
+seed_imported_fn_registered_twice_in_function_overloads_2026-11-30,
+seed_mut_nested_array_element_write_back_gap_2026-11-30. The self-hosted
+eval.spl <-> eval_units.spl import cycle that kept the core twin spec from
+loading was fixed upstream by 7f0ab3c4d22 (eval_state leaf module).
 
 ## Tests
 
