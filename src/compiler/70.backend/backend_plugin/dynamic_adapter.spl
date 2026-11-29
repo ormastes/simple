@@ -1,7 +1,9 @@
 # Dynamic backend adapter over the runtime-owned complete lifecycle bridge.
 
-use compiler.common.backend_plugin.model.{BackendPluginRequestV1}
+use compiler.common.backend_plugin.model.{BACKEND_PLUGIN_SOURCE_RESULT_MAX_BYTES_V1,
+    BackendCapability, BackendPluginRequestV1}
 use compiler.mir.mir_data.{MirModule}
+use compiler.mir.portable_mir_module_codec_v1.{PORTABLE_MIR_ABI_DIGEST_V1}
 use compiler.backend.codegen_types.{CodegenOutput}
 use compiler.backend.backend.backend_types.{BackendKind, CompiledModule,
     CompileError, compileerror_backend_error}
@@ -24,8 +26,53 @@ use std.nogc_sync_mut.io.file_ops.{file_write_bytes, file_exists,
     file_publish_noreplace_raw}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
 use std.nogc_sync_mut.path.{dirname}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
 
 val BACKEND_PLUGIN_FINAL_OBJECT_RESULT_KIND_V1: i64 = 2
+val BACKEND_PLUGIN_FINAL_SOURCE_RESULT_KIND_V1: i64 = 3
+val BACKEND_PLUGIN_FINAL_GPU_SOURCE_RESULT_KIND_V1: i64 = 4
+
+fn backend_text_request_kind_v1(request: BackendPluginRequestV1) -> i64:
+    if request.mir_abi_digest != PORTABLE_MIR_ABI_DIGEST_V1 or
+            request.required_capabilities.contains(BackendCapability.ObjectEmit):
+        return 0
+    val source = request.required_capabilities.contains(BackendCapability.SourceEmit)
+    val gpu = request.required_capabilities.contains(BackendCapability.GpuEmit)
+    if source and not gpu: return BACKEND_PLUGIN_FINAL_SOURCE_RESULT_KIND_V1
+    if gpu and not source: return BACKEND_PLUGIN_FINAL_GPU_SOURCE_RESULT_KIND_V1
+    0
+
+pub fn dynamic_backend_decode_source_result_v1(
+    expected_name: text, payload: [u8], gpu_source: bool = false
+) -> Result<CodegenOutput, CompileError>:
+    val limits = SdnStrictLimitsV1(max_source_bytes: BACKEND_PLUGIN_SOURCE_RESULT_MAX_BYTES_V1,
+        max_depth: 2, max_nodes: 4,
+        max_rows: 0, max_cells: 3, max_columns: 3)
+    val document = match sdn_parse_strict_bytes_v1(payload, limits):
+        case Ok(value): value
+        case Err(issue):
+            return Err(compileerror_backend_error(BackendKind.Compiler,
+                "invalid dynamic backend source result: " + issue.code))
+    val fields = document.value.as_array() ?? []
+    if fields.len() != 3:
+        return Err(compileerror_backend_error(BackendKind.Compiler,
+            "dynamic backend source result must contain a name, source, and header"))
+    val name = fields[0].as_str() ?? ""
+    val source = fields[1].as_str() ?? ""
+    val header = fields[2].as_str()
+    if name != expected_name or source == "" or header == None:
+        return Err(compileerror_backend_error(BackendKind.Compiler,
+            "dynamic backend source result has an invalid name or text field"))
+    val header_text = header ?? ""
+    if gpu_source:
+        if header_text != "":
+            return Err(compileerror_backend_error(BackendKind.Compiler,
+                "dynamic GPU source result contains an unexpected header"))
+        return Ok(CodegenOutput.gpu_output(name, source))
+    if header_text == "":
+        return Ok(CodegenOutput.text(name, source))
+    Ok(CodegenOutput.text_with_header(name, source, header_text))
 
 fn dynamic_object_path_fail_v1(
     stage_dir: text, diagnostic_path: text, message: text
@@ -136,6 +183,10 @@ class DynamicBackendAdapter:
             else:
                 envelope.diagnostic
             return Err(compileerror_backend_error(BackendKind.Compiler, detail))
+        val text_kind = backend_text_request_kind_v1(self.request)
+        if text_kind != 0 and envelope.result_kind == text_kind:
+            return dynamic_backend_decode_source_result_v1(module.name, envelope.payload,
+                text_kind == BACKEND_PLUGIN_FINAL_GPU_SOURCE_RESULT_KIND_V1)
         if envelope.result_kind != BACKEND_PLUGIN_FINAL_OBJECT_RESULT_KIND_V1:
             return Err(compileerror_backend_error(
                 BackendKind.Compiler,
@@ -152,6 +203,13 @@ class DynamicBackendAdapter:
                 BackendKind.Compiler, "dynamic backend session is closed"))
         if modules.len() == 0:
             return Ok([])
+        if backend_text_request_kind_v1(self.request) != 0:
+            var outputs: [CodegenOutput] = []
+            for module in modules:
+                match self.compile_module(module):
+                    case Ok(output): outputs.push(output)
+                    case Err(error): return Err(error)
+            return Ok(outputs)
         # One retained use covers batch open, every compile, finalize, and
         # batch close. Closing the outer adapter cannot unload mid-batch.
         val provider_handle = unsafe(capabilities: [ffi, raw_ptr]):

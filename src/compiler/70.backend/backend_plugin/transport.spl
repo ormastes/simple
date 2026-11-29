@@ -7,6 +7,8 @@ use compiler.common.backend_plugin.model.{BackendRole, BackendCapability,
     BackendPluginRequestV1}
 use compiler.mir.mir_data.{MirModule}
 use compiler.mir.mir_serialization.{serialize_mir_module}
+use compiler.mir.portable_mir_module_codec_v1.{
+    PORTABLE_MIR_ABI_DIGEST_V1, portable_mir_module_encode_v1}
 
 val BACKEND_PLUGIN_BRIDGE_MAGIC_V1: i64 = 0x31504253
 val BACKEND_PLUGIN_BRIDGE_VERSION_V1: i64 = 1
@@ -47,15 +49,25 @@ struct BackendPluginBridgeEnvelopeV1:
     payload: [u8]
     diagnostic: text
 
+fn backend_plugin_mir_wire_payload_v1(
+    mir_abi_digest: text, module: MirModule
+) -> Result<[u8], text>:
+    if mir_abi_digest == PORTABLE_MIR_ABI_DIGEST_V1:
+        return portable_mir_module_encode_v1(module)
+    Ok(text_to_bytes(serialize_mir_module(module)))
+
 class BackendPluginBatchBridgeV1:
     handle: i64
     closed: bool
+    mir_abi_digest: text
 
     @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in compile", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
     fn compile(module: MirModule) -> BackendPluginBridgeEnvelopeV1:
         if self.closed or self.handle <= 0:
             return backend_plugin_bridge_invalid_v1("batch-session-closed")
-        val mir_bytes = text_to_bytes(serialize_mir_module(module))
+        val mir_bytes = match backend_plugin_mir_wire_payload_v1(self.mir_abi_digest, module):
+            case Ok(value): value
+            case Err(reason): return backend_plugin_bridge_invalid_v1(reason)
         val response = unsafe(capabilities: [ffi]):
             spl_backend_plugin_batch_compile_v1(self.handle, mir_bytes)
         backend_plugin_envelope_decode_v1(response)
@@ -130,6 +142,8 @@ fn backend_plugin_capability_bit_v1(capability: BackendCapability) -> i64:
         case BackendCapability.Optimization: 8
         case BackendCapability.CrossTarget: 16
         case BackendCapability.IncrementalCompilation: 32
+        case BackendCapability.SourceEmit: 64
+        case BackendCapability.GpuEmit: 128
 
 fn backend_plugin_request_encode_v1(request: BackendPluginRequestV1) -> [u8]:
     # Selection-only plugin_path stays local; all provider configuration is
@@ -184,7 +198,7 @@ fn backend_plugin_request_decode_v1(data: [u8]) -> Result<BackendPluginRequestV1
         return Err("request-schema")
     val role = backend_plugin_read_u32_le_v1(data, 12)
     val caps = backend_plugin_read_u64_le_v1(data, 16)
-    if (role != 1 and role != 2) or caps < 0 or caps > 63: return Err("request-role-capabilities")
+    if (role != 1 and role != 2) or caps < 0 or caps > 255: return Err("request-role-capabilities")
     var offset = BACKEND_PLUGIN_REQUEST_SIZE_V1
     var texts: [text] = []
     var features: [text] = []
@@ -218,7 +232,8 @@ fn backend_plugin_request_decode_v1(data: [u8]) -> Result<BackendPluginRequestV1
     var capabilities: [BackendCapability] = []
     for capability in [BackendCapability.JitExecute, BackendCapability.ObjectEmit,
             BackendCapability.DebugInfo, BackendCapability.Optimization,
-            BackendCapability.CrossTarget, BackendCapability.IncrementalCompilation]:
+            BackendCapability.CrossTarget, BackendCapability.IncrementalCompilation,
+            BackendCapability.SourceEmit, BackendCapability.GpuEmit]:
         if (caps & backend_plugin_capability_bit_v1(capability)) != 0: capabilities.push(capability)
     Ok(BackendPluginRequestV1(if role == 1: BackendRole.InterpreterJit else: BackendRole.CompilerAot,
         texts[0], texts[1], texts[2], features, texts[3], texts[4], capabilities, "", false))
@@ -287,7 +302,9 @@ fn backend_plugin_run_module_v1(
     val request_bytes = backend_plugin_request_encode_v1(request)
     if request_bytes.len() == 0:
         return backend_plugin_bridge_invalid_v1("invalid-provider-request")
-    val mir_bytes = text_to_bytes(serialize_mir_module(module))
+    val mir_bytes = match backend_plugin_mir_wire_payload_v1(request.mir_abi_digest, module):
+        case Ok(value): value
+        case Err(reason): return backend_plugin_bridge_invalid_v1(reason)
     val response = unsafe(capabilities: [ffi]):
         spl_backend_plugin_run_v1(
             text_to_bytes(provider_path), request_bytes, mir_bytes)
@@ -302,7 +319,9 @@ fn backend_plugin_run_admitted_module_v1(
     val request_bytes = backend_plugin_request_encode_v1(request)
     if request_bytes.len() == 0:
         return backend_plugin_bridge_invalid_v1("invalid-provider-request")
-    val mir_bytes = text_to_bytes(serialize_mir_module(module))
+    val mir_bytes = match backend_plugin_mir_wire_payload_v1(request.mir_abi_digest, module):
+        case Ok(value): value
+        case Err(reason): return backend_plugin_bridge_invalid_v1(reason)
     val response = unsafe(capabilities: [ffi]):
         spl_backend_plugin_run_v1(
             backend_plugin_provider_handle_encode_v1(provider_handle),
@@ -323,7 +342,7 @@ fn backend_plugin_open_admitted_batch_v1(
             backend_plugin_provider_handle_encode_v1(provider_handle), request_bytes)
     if handle <= 0:
         return Err("provider batch open status " + (-handle).to_string())
-    Ok(BackendPluginBatchBridgeV1(handle, false))
+    Ok(BackendPluginBatchBridgeV1(handle, false, request.mir_abi_digest))
 
 fn backend_plugin_copy_payload_v1(
     envelope: BackendPluginBridgeEnvelopeV1, output: [u8]
@@ -346,6 +365,7 @@ export BACKEND_PLUGIN_PROVIDER_HANDLE_MAGIC_V1, BACKEND_PLUGIN_PROVIDER_HANDLE_S
 export BackendPluginBridgeEnvelopeV1
 export BackendPluginBatchBridgeV1
 export backend_plugin_request_encode_v1, backend_plugin_request_decode_v1, backend_plugin_provider_handle_encode_v1
+export backend_plugin_mir_wire_payload_v1
 export backend_plugin_envelope_encode_v1, backend_plugin_envelope_decode_v1
 export backend_plugin_run_module_v1, backend_plugin_run_admitted_module_v1
 export backend_plugin_open_admitted_batch_v1
