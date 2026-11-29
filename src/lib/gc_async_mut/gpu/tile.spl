@@ -1,47 +1,44 @@
 """Backend-neutral source operations for typed tile views."""
 
-use std.common.contracts.sosix.operation_v1.{SosixOperationSlot}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingTicket}
 use std.common.processing.prepared_cpu.{ProcessingCpuOperation}
 use std.common.processing.tile_ir.{
     ProcessingTileF16View, ProcessingTileGemmIr, ProcessingTileOutputRegion, processing_tile_gemm_output_region
 }
-use std.gc_async_mut.processing.prepared_backend.{PreparedProcessingExecutor, ProcessingBackendOutcome}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor}
 
 fn matrix_f16_bits(values: [u16], rows: i64, cols: i64) -> ProcessingTileF16View:
     """Describe a packed row-major matrix of binary16 payloads."""
     ProcessingTileF16View(values: values, rows: rows, cols: cols, offset: 0, row_stride: cols)
 
-fn gemm(executor: PreparedProcessingExecutor, slot_index: u32, slot: SosixOperationSlot,
+fn gemm(executor: ConfiguredSosixProcessingExecutor,
         left: ProcessingTileF16View, right: ProcessingTileF16View,
         relu: bool = false, tile_rows: i64 = 64, tile_cols: i64 = 64,
-        inner_step: i64 = 32) -> ProcessingBackendOutcome:
-    """Multiply two binary16 views with binary32 accumulation and output.
-
-    Preparation checks both views, shape conformity and tile dimensions before
-    submission. The executor supplies the selected backend and SOSIX binding.
-    """
+        inner_step: i64 = 32) -> Result<ProcessingTicket, text>:
+    """Submit binary16 GEMM with binary32 accumulation and output."""
     val descriptor = ProcessingTileGemmIr(
         left: left, right: right, tile_rows: tile_rows, tile_cols: tile_cols,
         inner_step: inner_step, relu: relu)
-    submit_gemm(executor, slot_index, slot, descriptor)
+    submit_gemm(executor, descriptor)
 
-fn gemm_region(executor: PreparedProcessingExecutor, slot_index: u32, slot: SosixOperationSlot,
+fn gemm_region(executor: ConfiguredSosixProcessingExecutor,
                left: ProcessingTileF16View, right: ProcessingTileF16View,
                output_region: ProcessingTileOutputRegion, relu: bool = false,
-               tile_rows: i64 = 64, tile_cols: i64 = 64, inner_step: i64 = 32) -> ProcessingBackendOutcome:
-    """Multiply two binary16 views and return one checked rectangle as an owned matrix."""
+               tile_rows: i64 = 64, tile_cols: i64 = 64,
+               inner_step: i64 = 32) -> Result<ProcessingTicket, text>:
+    """Submit GEMM for one checked rectangle of the output."""
     val descriptor = ProcessingTileGemmIr(
         left: left, right: right, tile_rows: tile_rows, tile_cols: tile_cols,
         inner_step: inner_step, relu: relu)
     match processing_tile_gemm_output_region(descriptor, output_region):
-        case Ok(checked): submit_gemm(executor, slot_index, slot, checked)
-        case Err(reason): ProcessingBackendOutcome.Rejected(reason)
+        case Ok(checked): submit_gemm(executor, checked)
+        case Err(reason): Err(reason)
 
-fn submit_gemm(executor: PreparedProcessingExecutor, slot_index: u32, slot: SosixOperationSlot,
-               operation: ProcessingTileGemmIr) -> ProcessingBackendOutcome:
+fn submit_gemm(executor: ConfiguredSosixProcessingExecutor,
+               operation: ProcessingTileGemmIr) -> Result<ProcessingTicket, text>:
     match executor.prepare(ProcessingCpuOperation.TileGemm(operation)):
-        case Ok(plan): executor.execute(plan, slot_index, slot)
-        case Err(reason): ProcessingBackendOutcome.Rejected(reason)
+        case Ok(plan): executor.submit(plan)
+        case Err(reason): Err(reason)
 
 export matrix_f16_bits, gemm, gemm_region
 export ProcessingTileF16View, ProcessingTileOutputRegion
