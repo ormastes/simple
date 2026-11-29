@@ -6,6 +6,7 @@ use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
 use compiler.common.backend_plugin.model.{BackendRole, BackendCapability,
     BackendPluginRequestV1}
 use compiler.mir.mir_data.{MirModule}
+use compiler.mir.vhdl_catalog_request_v1.{VhdlCatalogRequestV1, vhdl_catalog_request_encode_v1}
 use compiler.mir.mir_serialization.{serialize_mir_module}
 use compiler.mir.portable_mir_module_codec_v1.{
     PORTABLE_MIR_ABI_DIGEST_V1, portable_mir_module_encode_v1}
@@ -322,10 +323,34 @@ fn backend_plugin_run_admitted_module_v1(
     val mir_bytes = match backend_plugin_mir_wire_payload_v1(request.mir_abi_digest, module):
         case Ok(value): value
         case Err(reason): return backend_plugin_bridge_invalid_v1(reason)
+    backend_plugin_call_admitted_wire_v1(provider_handle, request_bytes, mir_bytes)
+
+# The provider handle is a fixed-width token owned by the admitted runtime bridge.
+@allow(primitive_api)
+fn backend_plugin_run_admitted_vhdl_catalog_v1(provider_handle: i64,
+        request: BackendPluginRequestV1, catalog: VhdlCatalogRequestV1) -> BackendPluginBridgeEnvelopeV1:
+    if provider_handle <= 0:
+        return backend_plugin_bridge_invalid_v1("missing-provider-handle")
+    if request.backend_name != "vhdl" or request.role != BackendRole.CompilerAot or
+       request.mir_abi_digest != PORTABLE_MIR_ABI_DIGEST_V1 or
+       not request.required_capabilities.contains(BackendCapability.SourceEmit) or
+       request.required_capabilities.contains(BackendCapability.GpuEmit):
+        return backend_plugin_bridge_invalid_v1("VHDL catalog requires an admitted portable VHDL source backend")
+    val request_bytes = backend_plugin_request_encode_v1(request)
+    if request_bytes.len() == 0:
+        return backend_plugin_bridge_invalid_v1("invalid-provider-request")
+    val payload = match vhdl_catalog_request_encode_v1(catalog):
+        case Ok(value): value
+        case Err(reason): return backend_plugin_bridge_invalid_v1(reason)
+    backend_plugin_call_admitted_wire_v1(provider_handle, request_bytes, payload)
+
+@representation_boundary(kind: "ffi", reason: "Invoke the retained backend wire transport", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn backend_plugin_call_admitted_wire_v1(provider_handle: i64, request_bytes: [u8],
+        payload: [u8]) -> BackendPluginBridgeEnvelopeV1:
     val response = unsafe(capabilities: [ffi]):
         spl_backend_plugin_run_v1(
             backend_plugin_provider_handle_encode_v1(provider_handle),
-            request_bytes, mir_bytes)
+            request_bytes, payload)
     backend_plugin_envelope_decode_v1(response)
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in backend_plugin_open_admitted_batch_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
@@ -368,5 +393,6 @@ export backend_plugin_request_encode_v1, backend_plugin_request_decode_v1, backe
 export backend_plugin_mir_wire_payload_v1
 export backend_plugin_envelope_encode_v1, backend_plugin_envelope_decode_v1
 export backend_plugin_run_module_v1, backend_plugin_run_admitted_module_v1
+export backend_plugin_run_admitted_vhdl_catalog_v1
 export backend_plugin_open_admitted_batch_v1
 export backend_plugin_copy_payload_v1

@@ -17,9 +17,11 @@ use compiler.backend.backend_plugin.target_context_v2.{
 # backend_plugin_run_admitted_module_v1 rather than reopening provider_path
 # with legacy backend_plugin_run_module_v1.
 use compiler.backend.backend_plugin.transport.{
-    BackendPluginBatchBridgeV1,
-    backend_plugin_run_admitted_module_v1, backend_plugin_open_admitted_batch_v1
+    BackendPluginBatchBridgeV1, BackendPluginBridgeEnvelopeV1,
+    backend_plugin_run_admitted_module_v1, backend_plugin_run_admitted_vhdl_catalog_v1,
+    backend_plugin_open_admitted_batch_v1
 }
+use compiler.mir.vhdl_catalog_request_v1.{VhdlCatalogRequestV1}
 use compiler.mir_opt.storage_projection_lowering.{MirStorageViewSiteBindingV1}
 use std.nogc_sync_mut.io.file_ops.{file_write_bytes, file_exists,
     file_is_regular_no_follow, file_size_raw, secure_temp_dir_raw,
@@ -148,6 +150,35 @@ fn dynamic_backend_publish_object_v1(
     dynamic_object_path_fail_v1(stage_dir, diagnostic_path,
         "AOT object publication failed")
 
+fn dynamic_backend_compile_result_v1(name: text, text_kind: i64,
+        envelope: BackendPluginBridgeEnvelopeV1) -> Result<CodegenOutput, CompileError>:
+    if not envelope.valid:
+        return Err(compileerror_backend_error(
+            BackendKind.Compiler,
+            "dynamic backend transport rejected response: {envelope.reason}"))
+    if envelope.status != 0:
+        # `.len() <= 0`, not `== ""`: a NIL diagnostic compares UNEQUAL to
+        # "", so the old test took the else branch and wrote the NIL --
+        # file_atomic_write then produced a ZERO-BYTE file and returned
+        # success, which is exactly the "diagnostic file empty" the driver
+        # reported while the provider status was lost.
+        val detail = if envelope.diagnostic.len() <= 0:
+            "provider status {envelope.status}"
+        else:
+            envelope.diagnostic
+        return Err(compileerror_backend_error(BackendKind.Compiler, detail))
+    if text_kind != 0 and envelope.result_kind == text_kind:
+        return dynamic_backend_decode_source_result_v1(name, envelope.payload,
+            text_kind == BACKEND_PLUGIN_FINAL_GPU_SOURCE_RESULT_KIND_V1)
+    if envelope.result_kind != BACKEND_PLUGIN_FINAL_OBJECT_RESULT_KIND_V1:
+        return Err(compileerror_backend_error(
+            BackendKind.Compiler,
+            "dynamic backend returned non-final result kind {envelope.result_kind}"))
+    if envelope.payload.len() == 0:
+        return Err(compileerror_backend_error(
+            BackendKind.Compiler, "dynamic backend returned an empty final object"))
+    Ok(CodegenOutput.object(name, envelope.payload))
+
 class DynamicBackendAdapter:
     """Retains the checked path lease while the runtime bridge owns each call."""
     provider_path: text
@@ -170,33 +201,27 @@ class DynamicBackendAdapter:
             provider_handle, self.request, module)
         unsafe(capabilities: [ffi, raw_ptr]):
             self.lease.end_admitted_call()
-        if not envelope.valid:
+        dynamic_backend_compile_result_v1(module.name, backend_text_request_kind_v1(self.request), envelope)
+
+    @representation_boundary(kind: "ffi", reason: "Hold the admitted VHDL provider mapping for a catalog request", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+    fn compile_vhdl_catalog(catalog: VhdlCatalogRequestV1) -> Result<CodegenOutput, CompileError>:
+        if self.closed or not self.lease.is_open():
             return Err(compileerror_backend_error(
-                BackendKind.Compiler,
-                "dynamic backend transport rejected response: {envelope.reason}"))
-        if envelope.status != 0:
-            # `.len() <= 0`, not `== ""`: a NIL diagnostic compares UNEQUAL to
-            # "", so the old test took the else branch and wrote the NIL --
-            # file_atomic_write then produced a ZERO-BYTE file and returned
-            # success, which is exactly the "diagnostic file empty" the driver
-            # reported while the provider status was lost.
-            val detail = if envelope.diagnostic.len() <= 0:
-                "provider status {envelope.status}"
-            else:
-                envelope.diagnostic
-            return Err(compileerror_backend_error(BackendKind.Compiler, detail))
-        val text_kind = backend_text_request_kind_v1(self.request)
-        if text_kind != 0 and envelope.result_kind == text_kind:
-            return dynamic_backend_decode_source_result_v1(module.name, envelope.payload,
-                text_kind == BACKEND_PLUGIN_FINAL_GPU_SOURCE_RESULT_KIND_V1)
-        if envelope.result_kind != BACKEND_PLUGIN_FINAL_OBJECT_RESULT_KIND_V1:
+                BackendKind.Compiler, "dynamic backend session is closed"))
+        val provider_handle = unsafe(capabilities: [ffi, raw_ptr]):
+            self.lease.begin_admitted_call()
+        if provider_handle <= 0:
             return Err(compileerror_backend_error(
-                BackendKind.Compiler,
-                "dynamic backend returned non-final result kind {envelope.result_kind}"))
-        if envelope.payload.len() == 0:
-            return Err(compileerror_backend_error(
-                BackendKind.Compiler, "dynamic backend returned an empty final object"))
-        Ok(CodegenOutput.object(module.name, envelope.payload))
+                BackendKind.Compiler, "dynamic backend session is closed"))
+        val envelope = backend_plugin_run_admitted_vhdl_catalog_v1(provider_handle, self.request, catalog)
+        unsafe(capabilities: [ffi, raw_ptr]):
+            self.lease.end_admitted_call()
+        if envelope.valid and envelope.status == 0 and
+           envelope.result_kind != BACKEND_PLUGIN_FINAL_SOURCE_RESULT_KIND_V1:
+            return Err(compileerror_backend_error(BackendKind.Vhdl,
+                "dynamic VHDL provider returned a non-source result"))
+        dynamic_backend_compile_result_v1(catalog.design_name,
+            BACKEND_PLUGIN_FINAL_SOURCE_RESULT_KIND_V1, envelope)
 
     @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in compile_module_batch", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
     fn compile_module_batch(modules: [MirModule]) -> Result<[CodegenOutput], CompileError>:
