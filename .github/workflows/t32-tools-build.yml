@@ -51,6 +51,10 @@ on:
         description: Run only the native observer-data link regression after both Hello gates
         default: false
         type: boolean
+      backfill_probe_only:
+        description: Build and inventory the canonical Windows GNU runtime backfill archive without capsule admission
+        default: false
+        type: boolean
       tool:
         description: Select one tool for a focused repair attempt, or the full inventory
         default: all
@@ -62,12 +66,12 @@ permissions:
   actions: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.tool || 'all' }}-${{ inputs.cross_only || false }}-${{ inputs.codec_probe_only || false }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.tool || 'all' }}-${{ inputs.cross_only || false }}-${{ inputs.codec_probe_only || false }}-${{ inputs.backfill_probe_only || false }}
   cancel-in-progress: true
 
 jobs:
   plugin-bundle:
-    if: (!inputs.cross_only) && (!inputs.codec_probe_only) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
+    if: (!inputs.cross_only) && (!inputs.codec_probe_only) && (!inputs.backfill_probe_only) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
     name: CMM LSP plugin bundle
     runs-on: ubuntu-latest
     steps:
@@ -84,7 +88,7 @@ jobs:
           ! grep -q 'examples/' build/release-plugins/cmm-lsp.config.json
           ! grep -q 'src/' build/release-plugins/cmm-lsp.config.json
   tools:
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
+    if: (!inputs.backfill_probe_only) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
     name: Phase 4 tools — ${{ matrix.platform }} — ${{ matrix.tool }}
     strategy:
       fail-fast: false
@@ -388,5 +392,37 @@ jobs:
             build/phase4-tools/producer/probe.*/build.log
             build/phase4-tools/producer/probe.*/run.log
           include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+  raw-backfill:
+    if: inputs.backfill_probe_only
+    name: Windows GNU raw runtime backfill (unadmitted)
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Initialize retained diagnostic evidence
+        run: |
+          mkdir -p build/phase4-windows-backfill
+          git rev-parse HEAD > build/phase4-windows-backfill/source-revision.txt
+      - name: Install repository pinned LLVM-MinGW
+        run: |
+          sh scripts/setup/bootstrap-prereqs.shs install-llvm-mingw > build/phase4-windows-backfill/setup.log 2>&1
+      - name: Build runtime backfill and inventory actual archive
+        run: |
+          python scripts/check/test_phase4_windows_backfill_inventory.py
+          bash scripts/check/phase4-windows-backfill-probe.shs
+      - name: Retain raw archive and diagnostic evidence on every outcome
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: phase4-windows-raw-backfill-${{ github.sha }}
+          path: build/phase4-windows-backfill/
           if-no-files-found: error
           retention-days: 14
