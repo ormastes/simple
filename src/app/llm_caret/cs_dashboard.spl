@@ -15,6 +15,8 @@
 # read that reports `valid: false` renders as "-" / an explicit reason, never as
 # a plausible zero.
 
+use std.common.encoding.utf8.{text_codepoints, char_from_codepoint}
+use std.common.layout.text_metrics.{codepoint_cells}
 use std.nogc_sync_mut.tui.style.{Style, styled, make_style, COLOR_NONE,
     COLOR_BLACK, COLOR_BLUE, COLOR_CYAN, COLOR_WHITE}
 use std.nogc_async_mut.sosix.host_facade.{sosix_proc_usage, sosix_is_running, sosix_which,
@@ -87,6 +89,9 @@ fn _roster_indices(d: CsDashboard) -> [i64]:
             i = i + 1
     out
 
+fn cs_roster_indices(d: CsDashboard) -> [i64]:
+    _roster_indices(d)
+
 # Display row of the selected agent within the roster, or -1.
 fn _selected_position(d: CsDashboard) -> i64:
     var pos = 0
@@ -95,6 +100,9 @@ fn _selected_position(d: CsDashboard) -> i64:
             return pos
         pos = pos + 1
     -1
+
+fn cs_selected_position(d: CsDashboard) -> i64:
+    _selected_position(d)
 
 fn _bump_mru(mru: [text], id: text) -> [text]:
     var out = [id]
@@ -448,6 +456,8 @@ fn cs_handle_command(d: CsDashboard, line: text) -> (CsDashboard, text):
 
     if cmd == "/pin" or cmd == "/unpin":
         val key = if arg == "" and d.selected >= 0: d.agents[d.selected].agent_id else: arg
+        if key == "":
+            return (d, "usage: " + cmd + " <n|id> (or select an agent first)")
         val found = _resolve_fuzzy(d, key)
         if found.len() == 0:
             return (d, "no such agent: " + key)
@@ -541,84 +551,83 @@ const CS_LOG_SHOWN: i64 = 6
 const CS_HELP_BAR: text = "/launch <spec>  /switch <n>  /key <name>  /kill <n>  /quit  ·  Enter send"
 const CS_DIVIDER: text = "│"
 
-# `content` fitted to exactly `width` terminal cells: escape sequences and
-# control characters are dropped, then it is truncated or space-padded. Counts
-# characters, not bytes - text.len() is a byte count and would mis-size any
-# non-ASCII line.
-fn cs_fit(content: text, width: i64) -> text:
+# `content` fitted to exactly `width` terminal cells: escape sequences (CSI and
+# OSC terminated by BEL or ST `\x1b\\`) and control characters are dropped (or
+# SGR CSI ... m runs kept when `keep_sgr` is true), then it is truncated on a
+# codepoint boundary using terminal display cell width (wide CJK/emoji = 2,
+# combining/VS/ZWJ = 0, ASCII = 1) and space-padded.
+fn _cs_fit_impl(content: text, width: i64, keep_sgr: bool) -> text:
     if width <= 0:
         return ""
+    val cps = text_codepoints(content)
     var out = ""
+    var seq = ""
     var n = 0
-    var mode = 0  # 0 text, 1 after ESC, 2 CSI, 3 OSC
-    for ch in content.chars():
+    var mode = 0  # 0 text, 1 after ESC, 2 CSI, 3 OSC, 4 ESC inside OSC
+    var i = 0
+    while i < cps.len():
+        val cp = cps[i]
+        val ch = char_from_codepoint(cp)
         if mode == 1:
-            mode = 0
-            if ch == "[":
+            if cp == 27:
+                mode = 1
+            elif cp == 91:
                 mode = 2
-            if ch == "]":
+                seq = "\x1b["
+            elif cp == 93:
                 mode = 3
+            else:
+                mode = 0
         elif mode == 2:
-            if ch >= "@" and ch <= "~":
+            if keep_sgr:
+                seq = seq + ch
+            if cp >= 64 and cp <= 126:
                 mode = 0
+                if keep_sgr and cp == 109:
+                    out = out + seq
         elif mode == 3:
-            if ch == "\x07":
+            if cp == 7:
                 mode = 0
-        elif ch == "\x1b":
+            elif cp == 27:
+                mode = 4
+        elif mode == 4:
+            if cp == 92:
+                mode = 0
+            elif cp != 27:
+                mode = 3
+        elif cp == 27:
             mode = 1
-        elif ch == "\t":
-            if n < width:
-                out = out + " "
-                n = n + 1
-        elif ch >= " " and ch != "\x7f":
-            if n >= width:
+        elif cp == 9:
+            if n + 1 > width:
                 break
-            out = out + ch
+            out = out + " "
             n = n + 1
+        elif cp >= 32 and cp != 127 and not (cp >= 0x80 and cp <= 0x9F):
+            val w = codepoint_cells(cp)
+            if w == 0:
+                if n > 0:
+                    out = out + ch
+            else:
+                if n + w > width:
+                    break
+                out = out + ch
+                n = n + w
+        i = i + 1
+    if keep_sgr:
+        out = out + "\x1b[0m"
     while n < width:
         out = out + " "
         n = n + 1
     out
 
+fn cs_fit(content: text, width: i64) -> text:
+    _cs_fit_impl(content, width, false)
+
 # cs_fit for an agent's styled screen row: SGR colour runs (CSI ... m) are kept,
 # every other escape is dropped, and the row ends with a reset so its colours
 # never bleed into the divider or the next row.
 fn cs_fit_sgr(content: text, width: i64) -> text:
-    if width <= 0:
-        return ""
-    var out = ""
-    var seq = ""
-    var n = 0
-    var mode = 0  # 0 text, 1 after ESC, 2 CSI, 3 OSC
-    for ch in content.chars():
-        if mode == 1:
-            mode = 0
-            if ch == "[":
-                mode = 2
-                seq = "\x1b["
-            if ch == "]":
-                mode = 3
-        elif mode == 2:
-            seq = seq + ch
-            if ch >= "@" and ch <= "~":
-                mode = 0
-                if ch == "m":
-                    out = out + seq
-        elif mode == 3:
-            if ch == "\x07":
-                mode = 0
-        elif ch == "\x1b":
-            mode = 1
-        elif ch >= " " and ch != "\x7f":
-            if n >= width:
-                break
-            out = out + ch
-            n = n + 1
-    out = out + "\x1b[0m"
-    while n < width:
-        out = out + " "
-        n = n + 1
-    out
+    _cs_fit_impl(content, width, true)
 
 # Left-column width and the selected agent's screen size for a frame. The
 # agent screen is everything right of the divider below its title row, which
@@ -1692,6 +1701,7 @@ export CsAgent, CsDashboard
 export cs_dashboard_new, cs_refresh, cs_render, cs_handle_command, cs_help_text, cs_sub_help_text
 export cs_shell_words, cs_quote_word_if_needed
 export cs_frame_rows, cs_fit, cs_fit_sgr, cs_agent_area, cs_stderr_path, cs_poll_screens
+export cs_roster_indices, cs_selected_position
 export cs_resize_agents, cs_reap_containers
 export cs_set_agent_smux_session, cs_agent_smux_session
 export cs_subscription_extract_flags_v1, cs_subscription_env_pairs_v1
