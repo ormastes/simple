@@ -60,3 +60,5 @@ Record the command, exact source revision, canonical configuration, operation an
 - Release. Run core, library, MCP and LSP smoke gates when source ownership changes require them. Real-device evidence is required for every advertised native matrix row. A host with no hardware can still prove CPU behavior and honest rejection, and its receipt cannot qualify the unavailable row.
 
 Completion requires the two domain ledgers, all PX requirements, the legacy compatibility contracts and the per-profile receipts to agree. Design delivery records pending implementation and evidence explicitly. Implementation and backend support are complete only when their executable gates pass.
+
+The [ARM64 configured scan receipt](evidence/configured_sosix_scan_2026-11-29.sdn) records the same prepared operation running through the default CPU owner and the explicit physical Vulkan profile. Both returned source ordinals `0, 2, 3` and a 24-byte terminal receipt. The executable exercises cross-profile rejection and lease retirement. Explicit SDN device profile execution in the full CLI remains a separate acceptance case.
