@@ -1,0 +1,291 @@
+#![allow(primitive_api)] # Exposes byte-exact Vulkan WSI 64-bit C ABI struct encoders, extension lists, and field readers
+# Pure-Simple Vulkan Android WSI 64-bit C ABI Encoders
+#
+# Encodes Vulkan WSI structs into little-endian [u8] byte arrays matching
+# LP64 / AAPCS64 / x86_64 C struct alignment rules without requiring C headers.
+#
+# Layering invariant: no gc_async_mut, compiler, or app imports.
+
+use common.ui.android.types.{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR}
+
+pub val VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR: i64 = 1000001000
+pub val VK_STRUCTURE_TYPE_PRESENT_INFO_KHR: i64 = 1000001001
+
+pub val VK_ANDROID_SURFACE_CREATE_INFO_SIZE: i64 = 32
+pub val VK_SWAPCHAIN_CREATE_INFO_SIZE: i64 = 104
+pub val VK_PRESENT_INFO_SIZE: i64 = 64
+
+# ============================================================================
+# Required Android Vulkan Extensions
+# ============================================================================
+
+pub fn android_vulkan_instance_extensions() -> [text]:
+    """Return required Vulkan instance extensions for Android WSI."""
+    ["VK_KHR_surface", "VK_KHR_android_surface"]
+
+pub fn android_vulkan_device_extensions() -> [text]:
+    """Return required Vulkan device extensions for Android WSI swapchain presentation."""
+    ["VK_KHR_swapchain"]
+
+# ============================================================================
+# Little-Endian Primitive Encoders & Decoders
+# ============================================================================
+
+pub fn vk_encode_u32_le(value: i64) -> [u8]:
+    """Encode the low 32 bits of an i64 in little-endian byte order."""
+    [
+        (value & 255) as u8,
+        ((value >> 8) & 255) as u8,
+        ((value >> 16) & 255) as u8,
+        ((value >> 24) & 255) as u8
+    ]
+
+pub fn vk_encode_u64_le(value: i64) -> [u8]:
+    """Encode a 64-bit integer or handle in little-endian byte order."""
+    [
+        (value & 255) as u8,
+        ((value >> 8) & 255) as u8,
+        ((value >> 16) & 255) as u8,
+        ((value >> 24) & 255) as u8,
+        ((value >> 32) & 255) as u8,
+        ((value >> 40) & 255) as u8,
+        ((value >> 48) & 255) as u8,
+        ((value >> 56) & 255) as u8
+    ]
+
+pub fn vk_read_u32_le(bytes: [u8], offset: i64) -> i64:
+    """Read an unsigned 32-bit little-endian integer from bytes[offset..offset+4], or -1 if out of bounds."""
+    if offset < 0 or offset + 4 > bytes.len():
+        return -1
+    val b0 = bytes[offset] as i64
+    val b1 = bytes[offset + 1] as i64
+    val b2 = bytes[offset + 2] as i64
+    val b3 = bytes[offset + 3] as i64
+    b0 + (b1 * 256) + (b2 * 65536) + (b3 * 16777216)
+
+pub fn vk_read_i32_le(bytes: [u8], offset: i64) -> i64:
+    """Read a signed 32-bit little-endian integer from bytes[offset..offset+4], or 0 if out of bounds."""
+    val u = vk_read_u32_le(bytes, offset)
+    if u < 0:
+        return 0
+    if u >= 2147483648:
+        return u - 4294967296
+    u
+
+pub fn vk_read_u64_le(bytes: [u8], offset: i64) -> i64:
+    """Read a 64-bit little-endian value from bytes[offset..offset+8], or -1 if out of bounds."""
+    if offset < 0 or offset + 8 > bytes.len():
+        return -1
+    val b0 = bytes[offset] as i64
+    val b1 = bytes[offset + 1] as i64
+    val b2 = bytes[offset + 2] as i64
+    val b3 = bytes[offset + 3] as i64
+    val b4 = bytes[offset + 4] as i64
+    val b5 = bytes[offset + 5] as i64
+    val b6 = bytes[offset + 6] as i64
+    val b7 = bytes[offset + 7] as i64
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) | (b4 << 32) | (b5 << 40) | (b6 << 48) | (b7 << 56)
+
+fn _append_bytes(dst: [u8], src: [u8]) -> [u8]:
+    var out = dst
+    var i: i64 = 0
+    while i < src.len():
+        out.push(src[i])
+        i = i + 1
+    out
+
+# ============================================================================
+# VkAndroidSurfaceCreateInfoKHR (32 bytes, LP64)
+# ============================================================================
+# Layout:
+#   +0  : u32 sType  = 1000008000 (VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR)
+#   +4  : u32 pad    = 0
+#   +8  : u64 pNext  = 0
+#   +16 : u32 flags
+#   +20 : u32 pad    = 0
+#   +24 : u64 window = window_handle (ANativeWindow*)
+
+pub fn vk_android_surface_create_info_bytes(window_handle: i64, flags: i64) -> [u8]:
+    """Encode VkAndroidSurfaceCreateInfoKHR into a 32-byte LP64 C ABI buffer."""
+    var buf: [u8] = []
+    buf = _append_bytes(buf, vk_encode_u32_le(VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR))
+    buf = _append_bytes(buf, vk_encode_u32_le(0))
+    buf = _append_bytes(buf, vk_encode_u64_le(0))
+    buf = _append_bytes(buf, vk_encode_u32_le(flags))
+    buf = _append_bytes(buf, vk_encode_u32_le(0))
+    buf = _append_bytes(buf, vk_encode_u64_le(window_handle))
+    buf
+
+pub fn vk_verify_android_surface_create_info_bytes(bytes: [u8], expected_window: i64, expected_flags: i64) -> bool:
+    """Verify exact 32-byte layout and field offsets of VkAndroidSurfaceCreateInfoKHR."""
+    if bytes.len() != VK_ANDROID_SURFACE_CREATE_INFO_SIZE:
+        return false
+    if vk_read_u32_le(bytes, 0) != VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR:
+        return false
+    if vk_read_u32_le(bytes, 4) != 0:
+        return false
+    if vk_read_u64_le(bytes, 8) != 0:
+        return false
+    if vk_read_u32_le(bytes, 16) != expected_flags:
+        return false
+    if vk_read_u32_le(bytes, 20) != 0:
+        return false
+    vk_read_u64_le(bytes, 24) == expected_window
+
+# ============================================================================
+# VkSwapchainCreateInfoKHR (104 bytes, LP64)
+# ============================================================================
+# Layout:
+#   +0  : u32 sType                 = 1000001000
+#   +4  : u32 pad                   = 0
+#   +8  : u64 pNext                 = 0
+#   +16 : u32 flags
+#   +20 : u32 pad                   = 0
+#   +24 : u64 surface
+#   +32 : u32 minImageCount
+#   +36 : u32 imageFormat
+#   +40 : u32 imageColorSpace
+#   +44 : u32 imageExtent.width
+#   +48 : u32 imageExtent.height
+#   +52 : u32 imageArrayLayers
+#   +56 : u32 imageUsage
+#   +60 : u32 imageSharingMode
+#   +64 : u32 queueFamilyIndexCount
+#   +68 : u32 pad                   = 0
+#   +72 : u64 pQueueFamilyIndices
+#   +80 : u32 preTransform
+#   +84 : u32 compositeAlpha
+#   +88 : u32 presentMode
+#   +92 : u32 clipped (VkBool32)
+#   +96 : u64 oldSwapchain
+
+pub fn vk_swapchain_create_info_bytes(
+    surface: i64,
+    min_image_count: i64,
+    image_format: i64,
+    image_color_space: i64,
+    width: i64,
+    height: i64,
+    image_array_layers: i64,
+    image_usage: i64,
+    image_sharing_mode: i64,
+    queue_family_index_count: i64,
+    p_queue_family_indices: i64,
+    pre_transform: i64,
+    composite_alpha: i64,
+    present_mode: i64,
+    clipped: bool,
+    old_swapchain: i64,
+    flags: i64
+) -> [u8]:
+    """Encode VkSwapchainCreateInfoKHR into a 104-byte LP64 C ABI buffer."""
+    val clipped_val: i64 = if clipped: 1 else: 0
+    var buf: [u8] = []
+    buf = _append_bytes(buf, vk_encode_u32_le(VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR))
+    buf = _append_bytes(buf, vk_encode_u32_le(0))
+    buf = _append_bytes(buf, vk_encode_u64_le(0))
+    buf = _append_bytes(buf, vk_encode_u32_le(flags))
+    buf = _append_bytes(buf, vk_encode_u32_le(0))
+    buf = _append_bytes(buf, vk_encode_u64_le(surface))
+    buf = _append_bytes(buf, vk_encode_u32_le(min_image_count))
+    buf = _append_bytes(buf, vk_encode_u32_le(image_format))
+    buf = _append_bytes(buf, vk_encode_u32_le(image_color_space))
+    buf = _append_bytes(buf, vk_encode_u32_le(width))
+    buf = _append_bytes(buf, vk_encode_u32_le(height))
+    buf = _append_bytes(buf, vk_encode_u32_le(image_array_layers))
+    buf = _append_bytes(buf, vk_encode_u32_le(image_usage))
+    buf = _append_bytes(buf, vk_encode_u32_le(image_sharing_mode))
+    buf = _append_bytes(buf, vk_encode_u32_le(queue_family_index_count))
+    buf = _append_bytes(buf, vk_encode_u32_le(0))
+    buf = _append_bytes(buf, vk_encode_u64_le(p_queue_family_indices))
+    buf = _append_bytes(buf, vk_encode_u32_le(pre_transform))
+    buf = _append_bytes(buf, vk_encode_u32_le(composite_alpha))
+    buf = _append_bytes(buf, vk_encode_u32_le(present_mode))
+    buf = _append_bytes(buf, vk_encode_u32_le(clipped_val))
+    buf = _append_bytes(buf, vk_encode_u64_le(old_swapchain))
+    buf
+
+pub fn vk_verify_swapchain_create_info_bytes(
+    bytes: [u8],
+    expected_surface: i64,
+    expected_width: i64,
+    expected_height: i64,
+    expected_composite_alpha: i64,
+    expected_pre_transform: i64
+) -> bool:
+    """Verify exact 104-byte layout and key field offsets of VkSwapchainCreateInfoKHR."""
+    if bytes.len() != VK_SWAPCHAIN_CREATE_INFO_SIZE:
+        return false
+    if vk_read_u32_le(bytes, 0) != VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR:
+        return false
+    if vk_read_u32_le(bytes, 4) != 0 or vk_read_u64_le(bytes, 8) != 0 or vk_read_u32_le(bytes, 20) != 0:
+        return false
+    if vk_read_u64_le(bytes, 24) != expected_surface:
+        return false
+    if vk_read_u32_le(bytes, 44) != expected_width or vk_read_u32_le(bytes, 48) != expected_height:
+        return false
+    if vk_read_u32_le(bytes, 68) != 0:
+        return false
+    if vk_read_u32_le(bytes, 80) != expected_pre_transform:
+        return false
+    vk_read_u32_le(bytes, 84) == expected_composite_alpha
+
+# ============================================================================
+# VkPresentInfoKHR (64 bytes, LP64)
+# ============================================================================
+# Layout:
+#   +0  : u32 sType              = 1000001001
+#   +4  : u32 pad                = 0
+#   +8  : u64 pNext              = 0
+#   +16 : u32 waitSemaphoreCount
+#   +20 : u32 pad                = 0
+#   +24 : u64 pWaitSemaphores
+#   +32 : u32 swapchainCount
+#   +36 : u32 pad                = 0
+#   +40 : u64 pSwapchains
+#   +48 : u64 pImageIndices
+#   +56 : u64 pResults
+
+pub fn vk_present_info_bytes(
+    wait_semaphore_count: i64,
+    p_wait_semaphores: i64,
+    swapchain_count: i64,
+    p_swapchains: i64,
+    p_image_indices: i64,
+    p_results: i64
+) -> [u8]:
+    """Encode VkPresentInfoKHR into a 64-byte LP64 C ABI buffer."""
+    var buf: [u8] = []
+    buf = _append_bytes(buf, vk_encode_u32_le(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR))
+    buf = _append_bytes(buf, vk_encode_u32_le(0))
+    buf = _append_bytes(buf, vk_encode_u64_le(0))
+    buf = _append_bytes(buf, vk_encode_u32_le(wait_semaphore_count))
+    buf = _append_bytes(buf, vk_encode_u32_le(0))
+    buf = _append_bytes(buf, vk_encode_u64_le(p_wait_semaphores))
+    buf = _append_bytes(buf, vk_encode_u32_le(swapchain_count))
+    buf = _append_bytes(buf, vk_encode_u32_le(0))
+    buf = _append_bytes(buf, vk_encode_u64_le(p_swapchains))
+    buf = _append_bytes(buf, vk_encode_u64_le(p_image_indices))
+    buf = _append_bytes(buf, vk_encode_u64_le(p_results))
+    buf
+
+pub fn vk_verify_present_info_bytes(
+    bytes: [u8],
+    expected_swapchain_count: i64,
+    expected_p_swapchains: i64,
+    expected_p_image_indices: i64
+) -> bool:
+    """Verify exact 64-byte layout and key field offsets of VkPresentInfoKHR."""
+    if bytes.len() != VK_PRESENT_INFO_SIZE:
+        return false
+    if vk_read_u32_le(bytes, 0) != VK_STRUCTURE_TYPE_PRESENT_INFO_KHR:
+        return false
+    if vk_read_u32_le(bytes, 4) != 0 or vk_read_u64_le(bytes, 8) != 0:
+        return false
+    if vk_read_u32_le(bytes, 20) != 0 or vk_read_u32_le(bytes, 36) != 0:
+        return false
+    if vk_read_u32_le(bytes, 32) != expected_swapchain_count:
+        return false
+    if vk_read_u64_le(bytes, 40) != expected_p_swapchains:
+        return false
+    vk_read_u64_le(bytes, 48) == expected_p_image_indices
