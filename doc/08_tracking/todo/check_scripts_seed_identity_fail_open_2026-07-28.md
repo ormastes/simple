@@ -17,6 +17,15 @@ that would print success markers and exit 1. The prior release wrapper returned
 0 even though it also recorded an overall failure. Other checks in this
 inventory still need their own evidence.
 
+## Native smoke matrix input checks on 2026-11-29
+
+`native-smoke-matrix.shs` rejects Rust seed identity and unresolved case IDs
+before replacing `results.tsv` or launching a smoke compile. The previous
+wrapper returned success for a selection containing one valid case and one
+misspelled case, even with a seed-banner fixture as its compiler. The
+`--self-check` covers both refusals and verifies that prior results survive.
+The staged native language-feature matrix still needs its normal build inputs.
+
 ## Single-file parser memory check hardened on 2026-11-29
 
 `check-stage4-selfhost-parse-memory.shs` now requires a source-matched

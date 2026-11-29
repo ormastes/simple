@@ -20,7 +20,7 @@ Function-body decisions (lower_function / lower_block_expected) are in
 | 1125/1127/1128/1131 | `callee_disc < 0` corrupt kind carrier | unreachable on the interpreter (a HirType kind always has a valid discriminant); gap |
 | 1186 | Dict predispatch | MIRERASED-111 |
 | 1193/1198/1200/1202 | Named predispatch + custom primitive bool / i64 / f64 / struct | MIRERASED-112 |
-| 1212 | Any predispatch | MIRERASED-113 |
+| 1212 | Any predispatch | removed (TODO #433 fixed in #12698); Any falls through to match arm |
 | 1219/1229 | Optional predispatch, inner Named / scalar | MIRERASED-114 |
 | 1236/1237/1242 | optional-inner trace generation gate | first call T, later F; 1237/1242 T in the trace spec |
 | 1252 | Int signed / unsigned | MIRERASED-115 |
@@ -28,7 +28,7 @@ Function-body decisions (lower_function / lower_block_expected) are in
 | 1324/1328/1330/1332 | Named match arm | unreachable: the 1193 predispatch returns for every Named first; gap |
 | 1348/1352 | Infer arm fn name, span file / line | MIRERASED-117 |
 | 1376/1378/1382/1386/1401/1403 | Error arm levels and rate limit | MIRERASED-118..120 |
-| 1448 | Any match arm profile gate | unreachable: the 1212 Any predispatch returns first (bug suspect, MIRERASED-121); gap |
+| 1908 | Any match arm profile gate (fatal under critical, warning otherwise) | MIRERASED-113, MIRERASED-121 |
 | (match) | TypeParam arm erases to i64 | MIRERASED-122 |
 | 1774/1776/1777 | Result-Err owner provenance | MIRERASED-130..132 |
 | 1784/1788/1791/1792/1795 | value provenance tier | MIRERASED-133, 134 |
@@ -43,10 +43,10 @@ Function-body decisions (lower_function / lower_block_expected) are in
 | 1980 | expr_type_symbol nil type | MIRERASED-146 |
 
 Bug suspects:
-- function_lowering.spl:1212 returns `MirType.i64()` for every `Any` before the
-  `case HirTypeKind.Any` arm (~1446-1452) is reached, so the profile-gated
-  E-MIR-TYPE-Any diagnostic (fatal under critical, warning otherwise) never
-  fires. Repro: MIRERASED-121.
+- RESOLVED (TODO #433, PR #12698): removed the early `any_type_disc` predispatch that
+  returned `MirType.i64()` before `case HirTypeKind.Any` (~1908), so `E-MIR-TYPE-Any`
+  now fires as fatal under `critical` (`MIRERASED-121`) and warning under permissive
+  profiles (`MIRERASED-113`).
 """
 
 # @tag:unit
@@ -231,12 +231,14 @@ describe "lower_type predispatch":
         expect(kind_text(l.lower_type(ty(HirTypeKind.Named(s_id, []))))).to_start_with("MirTypeKind::Struct")
 
     # @req REQ-GEN-COV-MIRERASED-113
-    it "function_lowering.spl:1212 T Any predispatch lowers to i64":
+    it "function_lowering.spl Any arm warns under permissive profile and lowers to i64":
         var l = fresh()
         env_set("SIMPLE_SAFETY_PROFILE", "")
         val r = l.lower_type(ty(HirTypeKind.Any))
         expect(r.kind == MirTypeKind.I64).to_equal(true)
         expect(fatal_count(l)).to_equal(0)
+        expect(l.errors.len()).to_equal(1)
+        expect(l.errors[0].message).to_contain("E-MIR-TYPE-Any")
 
     # @req REQ-GEN-COV-MIRERASED-114
     it "function_lowering.spl:1219/1229 Optional of Named and of scalar":
@@ -307,14 +309,15 @@ describe "lower_type diagnostic arms":
         expect(fatal_count(l)).to_equal(0)
 
     # @req REQ-GEN-COV-MIRERASED-121
-    it "function_lowering.spl:1212 Any predispatch shadows the profile-gated Any arm (1448) even under critical":
-        step("BUG SUSPECT: the 1448 E-MIR-TYPE-Any arm is dead; critical Any is erased silently")
+    it "function_lowering.spl Any arm emits fatal E-MIR-TYPE-Any under critical":
         var l = fresh()
         env_set("SIMPLE_SAFETY_PROFILE", "critical")
         val r = l.lower_type(ty(HirTypeKind.Any))
         env_set("SIMPLE_SAFETY_PROFILE", "")
         expect(r.kind == MirTypeKind.I64).to_equal(true)
-        expect(l.errors.len()).to_equal(0)
+        expect(l.errors.len()).to_equal(1)
+        expect(fatal_count(l)).to_equal(1)
+        expect(l.errors[0].message).to_contain("E-MIR-TYPE-Any")
 
     # @req REQ-GEN-COV-MIRERASED-122
     it "function_lowering.spl TypeParam arm erases T to the tagged i64 word without a diagnostic":

@@ -45,9 +45,10 @@ or full compiler/library test-suite acceptance.
 
 ## Checker verification
 
-Six real-subprocess harness regressions pass: MCP held-open roundtrip, LSP
-framing/shutdown, empty tools failure, invalid negative response failure,
-server crash failure, and rejection of source wrappers with FAIL evidence.
+Seven real-subprocess harness regressions pass. They cover MCP held-open
+roundtrip, LSP framing/shutdown, rejection of unframed LSP responses, empty
+tools failure, invalid negative response failure, server crash failure, and
+rejection of source wrappers with FAIL evidence.
 Both direct-env runtime guards pass. doc/06_spec contains zero executable
 spec files. This verifies the checker change, not Phase 4 product admission.
 
@@ -81,9 +82,12 @@ history. The initial Windows checkout spent multiple minutes fetching these
 unneeded refs. No compiler, producer qualification, or acceptance gate is relaxed.
 
 MSVC follow-up remains distinct: the RC68 reserve refuses the local Hello
-attempt, and a hosted Windows runner cannot satisfy a 24 GiB free-physical-RAM
-floor. A monitored lower-reserve diagnostic was requested separately; it has
-not been executed and is not release admission evidence.
+attempt on this busy 64 GiB host. The initial interpretation of hosted-runner
+viability was corrected: the CLI reserve is min(24 GiB, total RAM / 2), so a
+fresh 16 GiB runner normally reserves 8 GiB. A separate later codegen guard
+uses total RAM / 4. The Windows total-RAM probe uses bounded PowerShell CIM.
+No broken probe was demonstrated. A lower-reserve diagnostic was requested
+separately but has not been executed; the normal hosted lane needs no override.
 
 The first Windows job 141319529444 also passed the six checker tests, then
 installed the checksum-verified LLVM-MinGW toolchain successfully. Its next
@@ -91,3 +95,139 @@ step failed because the materializer receipt used build/phase4-tools without
 declaring that dedicated output root. The workflow now supplies the existing
 --allow-receipt-root option for that exact private build directory; materializer
 source and pathname protections remain unchanged.
+
+## Acceptance implementation beyond startup
+
+The checker now selects a source-backed acceptance profile per executable:
+
+| Binary | Offline implementation exercised |
+| --- | --- |
+| cmm_lsp | didOpen + documentSymbol resolve `entry:` as a function symbol |
+| t32_lsp_mcp | cmm_parse yields syntax nodes with no errors; missing source is a -32602 tool error |
+| t32_mcp | command lookup returns ENDDO; DIALOG.OK validator returns a BLOCK finding |
+| t32_cli | cmm-commands lookup returns ENDDO |
+| simple_mcp_server | source_open raw mode reads the exact temporary workspace fixture with snapshot/provider identity |
+| simple_lsp_mcp_server | lsp_type_at resolves a temporary function's i64 return type |
+
+These add real implementation calls to the existing initialize/list/protocol
+negative tests. Checker subprocess regressions include rejection of empty
+syntax trees, tool errors, truncated source content, incorrect return types,
+and missing document symbols. Checker PASS is still distinct from product PASS.
+
+Remaining full objective coverage includes canonical Phase 4 full/bootstrap CLI,
+interpreter, test runner and build runner, plus serial MCP, MCPGDB and the
+distinct src/app/t32_mcp_server executable. The six-tool lane alone cannot
+prove all of these. Existing native protocol gates also exercise both JSONL and
+Content-Length framing and remain required for MCP/LSP qualification.
+
+Hardware verification requires real TRACE32/RCL + relay, serial loopback/device,
+or a GDB target. test/02_integration/t32_hw/00_preflight_spec.spl binds
+T32_HW_HOST/T32_HW_PORT. Parameter-only ssh_serial_connect is not serial IO
+evidence. Known six CMM MCP calls run in-process; unknown-tool fallback in the
+T32 LSP MCP owner still uses /tmp and /usr/bin/timeout and is an unresolved
+Windows portability concern, not an accepted exclusion.
+
+## Normal MSVC lane and comparison pagination repair
+
+The same six-tool workflow now includes a native Windows MSVC row, alongside
+Linux and MinGW. It reuses the Windows build's LLVM 23.1.1 archive identity,
+checks its SHA-256 before extraction, attests compiler/archive/linker versions
+and executable hashes, sets up the Visual Studio SDK, and preserves MSVC ABI
+and linker authority. The GNU environment helper remains GNU-only.
+
+All Windows rows retain normal total/free physical/free virtual memory inputs
+before canonical producer selection. No resource reserve or phase floor is
+lowered. The MSVC resolver loads windows-msvc.sdn, can discover RC68's Phase 3
+package, and must compile and execute Hello before any dependent tool build.
+Tool builds explicitly select the canonical core-c-bootstrap runtime bundle.
+
+The producer reuse investigation independently confirmed a compare-API defect:
+commit page 2 succeeds but omits files, and the old paginated .files[] query
+fails on null. Changed files are now read only from page 1, with a mandatory
+array-shape check. Ancestry and the >=300 changed-file rejection remain strict.
+The previously observed 300-file historical handoff remains ineligible.
+
+Verification for this repair: the producer-reuse suite passed all 16 scenarios,
+including 299-file multi-page-commit reuse, 300-file rejection, missing/malformed
+file evidence and API failures. Workflow YAML, nine Bash blocks and three
+PowerShell blocks parse. A separate high-effort MSVC workflow review reported
+zero P0/P1 findings. Real MSVC Hello and tool acceptance are still pending CI.
+
+## MSVC-hosted producer to MinGW output
+
+Run 46256400315 subsequently passed native MSVC C authority and canonical
+producer qualification: Hello compiled and executed under normal memory policy.
+Its six-tool build/acceptance step remains independent of the compiler climbs.
+Linux and native MinGW selection retained terminal failures for unavailable
+Phase 3+ producers; neither substituted a seed.
+
+Source review confirms the existing hosted C target plan supports an MSVC-hosted
+Phase 3 compiler emitting x86_64-pc-windows-gnu. A separate cross lane therefore
+reuses the qualified MSVC host, then installs the pinned LLVM-MinGW target tools.
+It requires another real Hello compile and exact LF/CRLF output execution for
+the GNU target before building or testing the six GNU tool executables.
+
+The target transition preserves the pinned host LLVM DLL and explicitly selects
+GNU clang, linker flavor, ABI and target. It drops only inherited SDK search
+variables. Explicit formal Stage 4 or legacy runtime-archive policy is rejected
+before mutation rather than silently removed. Memory policy is preserved.
+
+The environment fixture is not compiler or binary proof: it tests stale MSVC
+settings, paths with spaces, target-owner failure, missing tool inputs, and
+unchanged admission/resource policy. Actual GNU Hello/tool results must come
+from the new native Windows CI attempt. Digests must be valid before a PASS
+qualification receipt is written. Producer platform and output target are
+recorded separately; this lane does not create a GNU-hosted Phase 3 compiler.
+
+Manual cross_only selects just that lane, avoiding duplicate native builds;
+normal pushes retain all existing native lanes plus cross qualification. The
+unchanged plugin gate is skipped only for that explicit target-only invocation.
+The full CLI/core runners remain pending their canonical owner and required
+backfill archive; ordinary core-C objects are not evidence of that archive.
+
+## Windows rung 1 real link failure and repairs
+
+Run 46254142966, Windows job 141318843556, compiled 1680/1680 source files
+(0 failed, 1771.4 seconds), then failed linking eight symbols. Its receipt is
+seed-native, source 42859fcb47f77101fc916a3eca779a4f84aa98c3, admission none.
+The seven rt_port_* names came from accidentally inventorying freestanding
+kernel source via --source src. The seed and essential-tool invocations now
+use the same hosted compiler/app/lib/plugins and composition roots already
+used by build-next-phase-ci.shs/P4b. Demand-resolved OS CLI/type/host-loader
+imports remain supported; no port provider or linker rule changes.
+
+The eighth symbol, data_read_le_v1, was a separate source regression:
+3b704e2dc168 removed the private reader while leaving 15 decoder calls. Restore
+the original typed-u64 little-endian reader only, preserving the optimized
+encoder. Added unit scenarios check independent wire bytes, high-bit/U64MAX
+fields and all truncated lengths; these SSpec scenarios remain unexecuted
+until the full self-hosted test runtime is available.
+
+The source-inventory harness passed 5 seed + 15 essential argv cases, including
+exact receipts and runtime choices. This is orchestration evidence only. A new
+native link regression uses real public decoding with independent bytes and
+negative inputs, with exact success stdout. codec_probe_only selects this
+regression after the existing MSVC-producer and GNU-target Hello gates; it does
+not claim the six-tool suite or full SSpec gate passed. Native execution is
+pending its fresh GitHub attempt. Existing live jobs are left intact.
+
+Run 46260375566 completed successfully on source f05771221e9: both producer
+and GNU Hello gates passed, then the public decoder native regression compiled
+and ran with exact stdout `PASS observer-data-reader`. Its executable SHA-256
+is 0b0976cdce775cdffb75ca8d653f0b1ad6a724cf23a1e901a344cd1d613c749a,
+matching the retained PASS receipt. Full SSpec and compiler/core/MCP gates
+remain pending; this focused proof is not a full release verification.
+
+The native MSVC six-tool job completed with zero accepted tools: cmm_lsp built
+but failed protocol acceptance; five others failed compilation (HIR/MIR errors
+or access violations). Raw local reproduction proved CMM treated argv0 as its
+input file and exited; release commit 679f8a3b9e8 already corrects that source,
+so it needs a rebuild, not a permissive protocol checker. T32 MCP has genuine
+missing imports; MIR/type-loss and access-violation causes remain unproven.
+Detailed source/producer-bound logs and cause matrix are retained in build.
+
+A separate source-only SFFI ledger attempt failed its existing contract
+inventory baseline (source_variants 412/399, migration 4043/3546). No FFI
+declaration/provider was changed by this repair; the audit is not PASS and
+remains a separate release-verification concern. Mandatory claim reaping also
+changed unrelated tracking metadata; those files are excluded from the patch.
