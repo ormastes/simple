@@ -2886,17 +2886,21 @@ mod tests {
     }
 
     #[test]
-    fn realloc_is_exactly_once_and_adjacent_to_alloc_in_full_manifest() {
-        assert_eq!(
-            RUNTIME_SYMBOL_NAMES
-                .iter()
-                .filter(|&&symbol| symbol == "rt_realloc")
-                .count(),
-            1
-        );
-        assert!(RUNTIME_SYMBOL_NAMES
-            .windows(2)
-            .any(|pair| pair == ["rt_alloc", "rt_realloc"]));
+    fn raw_allocator_symbols_are_registered_once_and_required() {
+        for symbol in ["rt_alloc", "rt_realloc"] {
+            assert_eq!(
+                RUNTIME_SYMBOL_NAMES
+                    .iter()
+                    .filter(|&&name| name == symbol)
+                    .count(),
+                1,
+                "{symbol} must occur exactly once in the runtime manifest"
+            );
+            assert!(
+                CORE_REQUIRED_RUNTIME_SYMBOLS.contains(&symbol),
+                "{symbol} must be available in the core runtime"
+            );
+        }
     }
 
     /// REPRODUCING TEST for
