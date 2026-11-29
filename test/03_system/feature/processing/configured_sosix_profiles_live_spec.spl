@@ -64,6 +64,53 @@ describe "Configured SOSIX scan profiles":
         expect(vulkan.shutdown()).to_equal(true)
         expect(vulkan_shutdown()).to_equal(true)
 
+    it "keeps the previous Vulkan ticket and lease live across a switch to CPU":
+        # @req PX-04 PX-05 PX-07 PX-09
+        step("Submit on the strict Vulkan profile before preparing the CPU generation")
+        expect(vulkan_init()).to_equal(true)
+        val session = SosixCapabilityRef(slot: 22, generation: 1)
+        val operation = ProcessingCpuOperation.FilterU32(processing_ir_db_filter_u32([7u32, 1u32, 7u32, 4u32], 7u32, 7u32))
+        var old = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.VulkanStrict, 3).unwrap()
+        val old_ticket = old.submit(old.prepare(operation).unwrap()).unwrap()
+        expect(old.take_result(old_ticket).is_err()).to_equal(true)
+        expect(vulkan_shutdown()).to_equal(false)
+
+        step("Run the same operation through CPU while the old ticket is retained")
+        var cpu = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CpuReference, 3).unwrap()
+        val cpu_ticket = cpu.submit(cpu.prepare(operation).unwrap()).unwrap()
+        expect(cpu_ticket.operation.slot).to_equal(old_ticket.operation.slot)
+        expect(cpu_ticket.operation.generation).to_equal(old_ticket.operation.generation)
+        expect(cpu_ticket.binding.provider_generation == old_ticket.binding.provider_generation).to_equal(false)
+        expect(cpu.observe(old_ticket).is_err()).to_equal(true)
+        expect(old.observe(cpu_ticket).is_err()).to_equal(true)
+        val cpu_result = cpu.take_result(cpu_ticket).unwrap()
+        expect(cpu_result.origin).to_equal(ProcessingBackendOrigin.Host)
+        match cpu_result.output:
+            case ProcessingCpuOutput.FilterU32(rows): expect(rows).to_equal([0, 2])
+            case _: fail("switched CPU operation returned the wrong payload")
+        expect(cpu.shutdown()).to_equal(true)
+        expect(vulkan_shutdown()).to_equal(false)
+
+        step("Consume the old result through its original provider and retire the lease")
+        var terminal = false
+        for attempt in 0..200000:
+            if terminal: break
+            match old.observe(old_ticket).unwrap():
+                case ProcessingObservation.Terminal(_): terminal = true
+                case ProcessingObservation.Pending: pass
+                case _: fail("switching did not preserve the old completion authority")
+        expect(terminal).to_equal(true)
+        val old_result = old.take_result(old_ticket).unwrap()
+        expect(old_result.origin).to_equal(ProcessingBackendOrigin.Vulkan)
+        expect(old_result.completion.completion.transferred).to_equal(16u64)
+        expect(old_result.device_readback_bytes.unwrap()).to_equal(12u64)
+        match old_result.output:
+            case ProcessingCpuOutput.FilterU32(rows): expect(rows).to_equal([0, 2])
+            case _: fail("retained Vulkan operation returned the wrong payload")
+        expect(old.take_result(old_ticket).is_err()).to_equal(true)
+        expect(old.shutdown()).to_equal(true)
+        expect(vulkan_shutdown()).to_equal(true)
+
 describe "Portable legacy placement through configured SOSIX":
     it "lets a hybrid profile keep a host stage while strict CUDA rejects it":
         # @req PX-02 PX-04 PX-07 PX-09 REQ-TILE-013
