@@ -353,7 +353,24 @@ fn lazy_first_use_on_isolated_worker() {
 extern fn rt_thread_join(handle: i64) -> i64?\n\nfn main() -> i64:\n    \
 val h = rt_thread_spawn_isolated(\\x: lf() + x, 3)\n    rt_thread_join(h) ?? -1\n",
     );
+
+    // Spawned through another module (as `std.concurrent.thread` does): the
+    // worker body still resolves through the closure's module's lazy imports.
+    write(
+        dir.path(),
+        "spawner.spl",
+        "extern fn rt_thread_spawn_isolated<F, D>(closure: F, data: D) -> i64\n\
+extern fn rt_thread_join(handle: i64) -> i64?\n\npub fn run_on_worker(f: fn(i64) -> i64) -> i64:\n    \
+val h = rt_thread_spawn_isolated(f, 3)\n    rt_thread_join(h) ?? -1\n",
+    );
+    let via = write(
+        dir.path(),
+        "via.spl",
+        "use lazy lm_helper.{lf}\nuse spawner.{run_on_worker}\n\nfn main() -> i64:\n    run_on_worker(\\x: lf() + x)\n",
+    );
+    // Every module is written before the first run (see Still open).
     assert_eq!(run_interpreted(&entry), Ok(23));
+    assert_eq!(run_interpreted(&via), Ok(23));
 }
 
 /// The miss-triggered fallback only consults the executing importer's own
