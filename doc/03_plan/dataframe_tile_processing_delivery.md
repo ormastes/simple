@@ -146,7 +146,9 @@ The [physical CUDA window receipt](evidence/processing_strict_cuda_u32_window_gb
 
 The first strict group implementation uses one typed SOSIX operation on both providers. Submission freezes the keys and both presence lanes. When output capacity is smaller than the input, an exact membership preflight on those frozen rows can reject excess groups before accepting a ticket. The device produces counts and first-seen order. Keep the initial strict device envelope at 4,096 rows while hash probing and stable emission are bounded. Keep 28 logical bytes per group. A nonempty input reads an eight-byte header and 20 bytes per emitted group. Empty input completes without device work or readback.
 
-The [CUDA group compile receipt](evidence/cuda_group_u32_count_kernel_compile_2026-11-30.sdn) and [software Vulkan group receipt](evidence/vulkan_group_u32_count_software_ring_2026-11-30.sdn) establish the shared packet’s four phases, collision behavior, and stable output against independent host oracles. The configured physical runs and the performance comparison have separate qualification.
+The [CUDA group compile receipt](evidence/cuda_group_u32_count_kernel_compile_2026-11-30.sdn) and [software Vulkan group receipt](evidence/vulkan_group_u32_count_software_ring_2026-11-30.sdn) establish the shared packet’s four phases, collision behavior, and stable output against independent host oracles.
+
+The [physical CUDA and Vulkan grouped-count receipt](evidence/processing_strict_u32_group_gb10_2026-11-30.sdn) applies the same prepared fixture to both strict profiles on GB10. Both runs match the CPU oracle through 4,096 rows, preserve first-seen order under collisions, and preserve the next ticket after a capacity refusal. The all-excluded input accounts for its header, and the empty input accounts for zero device bytes. Authored group lowering and the performance comparison have separate qualification.
 
 ## Qualification records and nonfunctional measures
 
