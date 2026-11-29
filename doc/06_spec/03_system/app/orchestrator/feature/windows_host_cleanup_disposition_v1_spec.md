@@ -1,8 +1,8 @@
 # Host cleanup retains diagnostics after consuming resources
 
-Status: **AUTHORED_NOT_RUN**. The source spec is
-`test/03_system/app/orchestrator/feature/windows_host_cleanup_disposition_v1_spec.spl`.
-No compiler, runtime, native fault injection, SPipe or docgen was run.
+Status: **PASS (3/3, Rust bootstrap seed interpreter)**. The source spec is
+`test/03_system/app/orchestrator/feature/windows_host_cleanup_disposition_v1_spec.spl`,
+executed on Windows x64 (`NT 10.0.26300.0`) via `simple-local-20261129a.exe --mode=interpreter` (exit `0`). **Not self-hosted native qualification**; native fault injection, SPipe, and docgen remain pending. See [Windows x64 Qualification Report](../../../../../09_report/orchestrator_caret_windows_qualification_20261129.md).
 
 | Requirement | Production transition exercised |
 |---|---|
