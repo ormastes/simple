@@ -979,95 +979,139 @@ fn append_gpu_attribute_metadata(attrs: &mut Vec<String>, attr: &ast::Attribute)
     }
 }
 
-pub(crate) fn block_uses_self(body: &ast::Block) -> bool {
-    body.statements.iter().any(node_uses_self)
+/// Predicates for the AST walk below: `block_any` is true when either
+/// predicate holds for any statement or sub-expression it reaches.
+pub(crate) struct AstProbe<'a> {
+    pub(crate) expr: &'a dyn Fn(&ast::Expr) -> bool,
+    pub(crate) node: &'a dyn Fn(&ast::Node) -> bool,
 }
 
-fn node_uses_self(node: &ast::Node) -> bool {
+fn is_self_identifier(expr: &ast::Expr) -> bool {
+    matches!(expr, ast::Expr::Identifier(name) if name == "self")
+}
+
+const SELF_PROBE: AstProbe<'static> = AstProbe { expr: &is_self_identifier, node: &|_| false };
+
+pub(crate) fn block_uses_self(body: &ast::Block) -> bool {
+    block_any(body, &SELF_PROBE)
+}
+
+#[cfg(test)]
+fn expr_uses_self(expr: &ast::Expr) -> bool {
+    expr_any(expr, &SELF_PROBE)
+}
+
+fn block_any(body: &ast::Block, p: &AstProbe) -> bool {
+    body.statements.iter().any(|n| node_any(n, p))
+}
+
+pub(crate) fn node_any(node: &ast::Node, p: &AstProbe) -> bool {
+    if (p.node)(node) {
+        return true;
+    }
     match node {
-        ast::Node::Let(stmt) => stmt.value.as_ref().map(expr_uses_self).unwrap_or(false),
-        ast::Node::Assignment(stmt) => expr_uses_self(&stmt.target) || expr_uses_self(&stmt.value),
-        ast::Node::Return(stmt) => stmt.value.as_ref().map(expr_uses_self).unwrap_or(false),
+        ast::Node::Let(stmt) => stmt.value.as_ref().map(|e| expr_any(e, p)).unwrap_or(false),
+        ast::Node::Assignment(stmt) => expr_any(&stmt.target, p) || expr_any(&stmt.value, p),
+        ast::Node::Return(stmt) => stmt.value.as_ref().map(|e| expr_any(e, p)).unwrap_or(false),
         ast::Node::If(stmt) => {
-            expr_uses_self(&stmt.condition)
-                || block_uses_self(&stmt.then_block)
+            expr_any(&stmt.condition, p)
+                || block_any(&stmt.then_block, p)
                 || stmt
                     .elif_branches
                     .iter()
-                    .any(|(_, condition, block)| expr_uses_self(condition) || block_uses_self(block))
-                || stmt.else_block.as_ref().map(block_uses_self).unwrap_or(false)
+                    .any(|(_, condition, block)| expr_any(condition, p) || block_any(block, p))
+                || stmt.else_block.as_ref().map(|b| block_any(b, p)).unwrap_or(false)
         }
         ast::Node::Match(stmt) => {
-            expr_uses_self(&stmt.subject)
+            expr_any(&stmt.subject, p)
                 || stmt
                     .arms
                     .iter()
-                    .any(|arm| arm.guard.as_ref().map(expr_uses_self).unwrap_or(false) || block_uses_self(&arm.body))
+                    .any(|arm| arm.guard.as_ref().map(|e| expr_any(e, p)).unwrap_or(false) || block_any(&arm.body, p))
         }
-        ast::Node::For(stmt) => expr_uses_self(&stmt.iterable) || block_uses_self(&stmt.body),
-        ast::Node::While(stmt) => expr_uses_self(&stmt.condition) || block_uses_self(&stmt.body),
-        ast::Node::Loop(stmt) => block_uses_self(&stmt.body),
-        ast::Node::Expression(expr) => expr_uses_self(expr),
+        ast::Node::For(stmt) => expr_any(&stmt.iterable, p) || block_any(&stmt.body, p),
+        ast::Node::While(stmt) => expr_any(&stmt.condition, p) || block_any(&stmt.body, p),
+        ast::Node::Loop(stmt) => block_any(&stmt.body, p),
+        ast::Node::Expression(expr) => expr_any(expr, p),
+        ast::Node::Const(stmt) => expr_any(&stmt.value, p),
+        ast::Node::Static(stmt) => expr_any(&stmt.value, p),
+        ast::Node::Defer(ast::DeferStmt { body, .. }) | ast::Node::ErrDefer(ast::ErrDeferStmt { body, .. }) => {
+            match body {
+                ast::DeferBody::Expr(expr) => expr_any(expr, p),
+                ast::DeferBody::Block(block) => block_any(block, p),
+            }
+        }
+        ast::Node::Guard(stmt) => {
+            stmt.condition.as_ref().map(|e| expr_any(e, p)).unwrap_or(false) || expr_any(&stmt.result, p)
+        }
+        ast::Node::Assert(ast::AssertStmt { condition, .. })
+        | ast::Node::Assume(ast::AssumeStmt { condition, .. })
+        | ast::Node::Admit(ast::AdmitStmt { condition, .. }) => expr_any(condition, p),
+        ast::Node::Calc(stmt) => stmt.steps.iter().any(|step| expr_any(&step.expr, p)),
+        ast::Node::Context(stmt) => expr_any(&stmt.context, p) || block_any(&stmt.body, p),
+        ast::Node::With(stmt) => expr_any(&stmt.resource, p) || block_any(&stmt.body, p),
         _ => false,
     }
 }
 
-fn args_use_self(args: &[ast::Argument]) -> bool {
-    args.iter().any(|arg| expr_uses_self(&arg.value))
+fn args_any(args: &[ast::Argument], p: &AstProbe) -> bool {
+    args.iter().any(|arg| expr_any(&arg.value, p))
 }
 
-fn expr_uses_self(expr: &ast::Expr) -> bool {
+fn expr_any(expr: &ast::Expr, p: &AstProbe) -> bool {
+    if (p.expr)(expr) {
+        return true;
+    }
     match expr {
-        ast::Expr::Identifier(name) => name == "self",
-        ast::Expr::FString { parts, .. } => fstring_parts_use_self(parts),
+        ast::Expr::FString { parts, .. } => fstring_parts_any(parts, p),
         ast::Expr::I18nTemplate { parts, args, .. } => {
-            fstring_parts_use_self(parts) || args.iter().any(|(_, expr)| expr_uses_self(expr))
+            fstring_parts_any(parts, p) || args.iter().any(|(_, expr)| expr_any(expr, p))
         }
-        ast::Expr::Binary { left, right, .. } => expr_uses_self(left) || expr_uses_self(right),
-        ast::Expr::Unary { operand, .. } => expr_uses_self(operand),
-        ast::Expr::Cast { expr, .. } => expr_uses_self(expr),
-        ast::Expr::Call { callee, args } => expr_uses_self(callee) || args_use_self(args),
-        ast::Expr::MethodCall { receiver, args, .. } => expr_uses_self(receiver) || args_use_self(args),
-        ast::Expr::FieldAccess { receiver, .. } => expr_uses_self(receiver),
-        ast::Expr::Index { receiver, index } => expr_uses_self(receiver) || expr_uses_self(index),
-        ast::Expr::TupleIndex { receiver, .. } => expr_uses_self(receiver),
+        ast::Expr::Binary { left, right, .. } => expr_any(left, p) || expr_any(right, p),
+        ast::Expr::Unary { operand, .. } => expr_any(operand, p),
+        ast::Expr::Cast { expr, .. } => expr_any(expr, p),
+        ast::Expr::Call { callee, args } => expr_any(callee, p) || args_any(args, p),
+        ast::Expr::MethodCall { receiver, args, .. } => expr_any(receiver, p) || args_any(args, p),
+        ast::Expr::FieldAccess { receiver, .. } => expr_any(receiver, p),
+        ast::Expr::Index { receiver, index } => expr_any(receiver, p) || expr_any(index, p),
+        ast::Expr::TupleIndex { receiver, .. } => expr_any(receiver, p),
         ast::Expr::If {
             condition,
             then_branch,
             else_branch,
             ..
         } => {
-            expr_uses_self(condition)
-                || expr_uses_self(then_branch)
-                || else_branch.as_ref().map(|expr| expr_uses_self(expr)).unwrap_or(false)
+            expr_any(condition, p)
+                || expr_any(then_branch, p)
+                || else_branch.as_ref().map(|expr| expr_any(expr, p)).unwrap_or(false)
         }
         ast::Expr::Match { subject, arms } => {
-            expr_uses_self(subject)
+            expr_any(subject, p)
                 || arms
                     .iter()
-                    .any(|arm| arm.guard.as_ref().map(expr_uses_self).unwrap_or(false) || block_uses_self(&arm.body))
+                    .any(|arm| arm.guard.as_ref().map(|e| expr_any(e, p)).unwrap_or(false) || block_any(&arm.body, p))
         }
         ast::Expr::Tuple(exprs) | ast::Expr::Array(exprs) | ast::Expr::VecLiteral(exprs) => {
-            exprs.iter().any(expr_uses_self)
+            exprs.iter().any(|e| expr_any(e, p))
         }
         ast::Expr::Dict(pairs) => pairs
             .iter()
-            .any(|(key, value)| expr_uses_self(key) || expr_uses_self(value)),
-        ast::Expr::ArrayRepeat { value, count } => expr_uses_self(value) || expr_uses_self(count),
-        ast::Expr::GenericInst { expr, .. } => expr_uses_self(expr),
+            .any(|(key, value)| expr_any(key, p) || expr_any(value, p)),
+        ast::Expr::ArrayRepeat { value, count } => expr_any(value, p) || expr_any(count, p),
+        ast::Expr::GenericInst { expr, .. } => expr_any(expr, p),
         ast::Expr::StructInit { fields, spread, .. } => {
-            fields.iter().any(|(_, value)| expr_uses_self(value))
-                || spread.as_ref().map(|expr| expr_uses_self(expr)).unwrap_or(false)
+            fields.iter().any(|(_, value)| expr_any(value, p))
+                || spread.as_ref().map(|expr| expr_any(expr, p)).unwrap_or(false)
         }
-        ast::Expr::Yield(value) => value.as_ref().map(|expr| expr_uses_self(expr)).unwrap_or(false),
+        ast::Expr::Yield(value) => value.as_ref().map(|expr| expr_any(expr, p)).unwrap_or(false),
         ast::Expr::Try(expr)
         | ast::Expr::ForceUnwrap(expr)
         | ast::Expr::ExistsCheck(expr)
         | ast::Expr::Await(expr)
         | ast::Expr::Spawn(expr)
-        | ast::Expr::ContractOld(expr) => expr_uses_self(expr),
-        ast::Expr::UnwrapOrReturn { expr, default } => expr_uses_self(expr) || expr_uses_self(default),
-        ast::Expr::DoBlock(nodes) | ast::Expr::UnsafeBlock(nodes, _) => nodes.iter().any(node_uses_self),
+        | ast::Expr::ContractOld(expr) => expr_any(expr, p),
+        ast::Expr::UnwrapOrReturn { expr, default } => expr_any(expr, p) || expr_any(default, p),
+        ast::Expr::DoBlock(nodes) | ast::Expr::UnsafeBlock(nodes, _) => nodes.iter().any(|n| node_any(n, p)),
         // Every remaining variant that can hold a sub-expression. A `fn`
         // method whose ONLY self use sat inside one of these (e.g. the whole
         // body `self.buckets.get(k) ?? []`) was classified static, so `self`
@@ -1076,43 +1120,43 @@ fn expr_uses_self(expr: &ast::Expr) -> bool {
         // 2026-10-05).
         ast::Expr::Coalesce { expr, default }
         | ast::Expr::UnwrapOr { expr, default }
-        | ast::Expr::CastOr { expr, default, .. } => expr_uses_self(expr) || expr_uses_self(default),
+        | ast::Expr::CastOr { expr, default, .. } => expr_any(expr, p) || expr_any(default, p),
         ast::Expr::UnwrapElse { expr, fallback_fn } | ast::Expr::CastElse { expr, fallback_fn, .. } => {
-            expr_uses_self(expr) || expr_uses_self(fallback_fn)
+            expr_any(expr, p) || expr_any(fallback_fn, p)
         }
         ast::Expr::CastOrReturn { expr, .. }
         | ast::Expr::OptionalChain { expr, .. }
         | ast::Expr::New { expr, .. }
         | ast::Expr::Spread(expr)
         | ast::Expr::DictSpread(expr)
-        | ast::Expr::StructSpread(expr) => expr_uses_self(expr),
-        ast::Expr::OptionalMethodCall { receiver, args, .. } => expr_uses_self(receiver) || args_use_self(args),
-        ast::Expr::FunctionalUpdate { target, args, .. } => expr_uses_self(target) || args_use_self(args),
+        | ast::Expr::StructSpread(expr) => expr_any(expr, p),
+        ast::Expr::OptionalMethodCall { receiver, args, .. } => expr_any(receiver, p) || args_any(args, p),
+        ast::Expr::FunctionalUpdate { target, args, .. } => expr_any(target, p) || args_any(args, p),
         ast::Expr::Slice {
             receiver,
             start,
             end,
             step,
         } => {
-            expr_uses_self(receiver)
+            expr_any(receiver, p)
                 || [start, end, step]
                     .iter()
-                    .any(|part| part.as_ref().map(|expr| expr_uses_self(expr)).unwrap_or(false))
+                    .any(|part| part.as_ref().map(|expr| expr_any(expr, p)).unwrap_or(false))
         }
         ast::Expr::Range { start, end, .. } => {
-            start.as_ref().map(|expr| expr_uses_self(expr)).unwrap_or(false)
-                || end.as_ref().map(|expr| expr_uses_self(expr)).unwrap_or(false)
+            start.as_ref().map(|expr| expr_any(expr, p)).unwrap_or(false)
+                || end.as_ref().map(|expr| expr_any(expr, p)).unwrap_or(false)
         }
-        ast::Expr::Lambda { body, .. } => expr_uses_self(body),
+        ast::Expr::Lambda { body, .. } => expr_any(body, p),
         ast::Expr::ListComprehension {
             expr,
             iterable,
             condition,
             ..
         } => {
-            expr_uses_self(expr)
-                || expr_uses_self(iterable)
-                || condition.as_ref().map(|expr| expr_uses_self(expr)).unwrap_or(false)
+            expr_any(expr, p)
+                || expr_any(iterable, p)
+                || condition.as_ref().map(|expr| expr_any(expr, p)).unwrap_or(false)
         }
         ast::Expr::DictComprehension {
             key,
@@ -1121,31 +1165,31 @@ fn expr_uses_self(expr: &ast::Expr) -> bool {
             condition,
             ..
         } => {
-            expr_uses_self(key)
-                || expr_uses_self(value)
-                || expr_uses_self(iterable)
-                || condition.as_ref().map(|expr| expr_uses_self(expr)).unwrap_or(false)
+            expr_any(key, p)
+                || expr_any(value, p)
+                || expr_any(iterable, p)
+                || condition.as_ref().map(|expr| expr_any(expr, p)).unwrap_or(false)
         }
-        ast::Expr::LabeledTuple(fields) => fields.iter().any(|field| expr_uses_self(&field.value)),
-        ast::Expr::Go { args, body, .. } => args.iter().any(expr_uses_self) || expr_uses_self(body),
+        ast::Expr::LabeledTuple(fields) => fields.iter().any(|field| expr_any(&field.value, p)),
+        ast::Expr::Go { args, body, .. } => args.iter().any(|e| expr_any(e, p)) || expr_any(body, p),
         ast::Expr::Forall { range, predicate, .. } | ast::Expr::Exists { range, predicate, .. } => {
-            expr_uses_self(range) || expr_uses_self(predicate)
+            expr_any(range, p) || expr_any(predicate, p)
         }
         ast::Expr::KernelLaunch {
             kernel,
             grid,
             block,
             args,
-        } => expr_uses_self(kernel) || expr_uses_self(grid) || expr_uses_self(block) || args_use_self(args),
+        } => expr_any(kernel, p) || expr_any(grid, p) || expr_any(block, p) || args_any(args, p),
         _ => false,
     }
 }
 
-fn fstring_parts_use_self(parts: &[ast::FStringPart]) -> bool {
+fn fstring_parts_any(parts: &[ast::FStringPart], p: &AstProbe) -> bool {
     parts.iter().any(|part| match part {
         ast::FStringPart::Literal(_) => false,
-        ast::FStringPart::Expr(expr) => expr_uses_self(expr),
-        ast::FStringPart::ExprWithFormat(expr, _) => expr_uses_self(expr),
+        ast::FStringPart::Expr(expr) => expr_any(expr, p),
+        ast::FStringPart::ExprWithFormat(expr, _) => expr_any(expr, p),
     })
 }
 
