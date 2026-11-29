@@ -120,6 +120,14 @@ The [trailing-window receipt](evidence/processing_optional_u32_window_cpu_2026-1
 
 For PX-06, use both a present zero and a missing record value, then request a partially valid Tile with zero padding. Require an explicit missing-value conversion before admitting a nonoptional operand. After conversion, check source record validity or the declared fill/compaction policy and check geometric Tile validity separately. Include a present NaN case to exercise consumers that exclude masked elements before arithmetic.
 
+### Strict GPU group and window qualification
+
+Run the same typed optional-U32 group-count and trailing-window cases on the CPU reference, host-admitted profiles, and each native strict profile. For groups, place repeated and missing keys across workgroup boundaries and check first-seen order, `first_row`, row count, and present-value count. Exercise zero and maximum U32 keys, all missing keys, both missing-key policies, exact output capacity, and one excess group. Verify excess-group refusal leaves the slot generation available and exposes zero partial results.
+
+For windows, cover one row, an incomplete final workgroup, widths spanning several workgroups, widths greater than the input, alternating validity, present zero, all missing, `min_observations=0`, and maximum U32 values across a carry boundary. Compare exact U64 values, validity, observation counts, and row order. Reject malformed lengths, invalid widths, and invalid thresholds before submission.
+
+Use one SOSIX ticket per accepted operation. Check stale tickets, another scope's ticket, single consumption, retirement and exact logical bytes separately from physical readback. A strict success requires the reported CUDA or Vulkan origin and the expected device binding. Measure dispatches, readback, scratch bytes, and any preflight count independently so the planner can compare the native route with the host route where policy permits both. Strict CUDA and Vulkan remain pending until both the real device case and rejection cases have executable SPipe evidence.
+
 ## Qualification records and nonfunctional measures
 
 The [reference scan receipt](evidence/processing_reference_scan_fusion_2026-11-29.sdn) covers the native ARM64 CPU candidate that collects matching ordinals in the predicate traversal. The case checks sparse maximum-value matches across two batches, full-range agreement with mask compaction, and empty and invalid input. The released kernel and performance claims require separate evidence.
