@@ -124,3 +124,61 @@ provider DLL. The follow-up at
 [PR #12576](https://github.com/ormastes/simple/pull/12576) changes the Windows
 EXE/DLL XRay ABI, so record whether the selected build contains its reviewed
 revision before interpreting capture failures.
+
+## Windows x64 bootstrap evidence
+
+The provisional RC.68 host-static build selected 1,675 sources, including the
+hosted provider loader. The selection excluded plugin implementation files and
+bare-metal port I/O. Source revision
+`8a8454583e83b087ed84d6bbc24cc708b86cc27b` was paired with producer SHA-256
+`35ca37211f484d4cc687e0f0242daced83627add92d88a89ffefdcb66cb7c26f`.
+The MIR worker exited with `0xC0000005` before claiming a module. The log
+recorded 409 parsed or cached files and a measured worker peak commit of
+11,737,668 KiB. The build emitted no executable for XRay or Hello qualification.
+The saved log SHA-256 is
+`29050aeb00ae6493ceb37f8b8fdf763e8076d8e8053b400319fff7c867c8e5e3`.
+
+An earlier RC.68 worker minidump reports `0xC0000374` in the Windows heap
+allocator during `calloc(1, 32)`. The available dump belongs to that earlier
+process. The last source reported by the later worker,
+`src/compiler/80.driver/perf/compiler_work_counters.spl`, reached SMF
+packaging when compiled by itself. Packaging then rejected the host COFF
+object because the SMF route requires ELF. The standalone result leaves the
+multi-file worker failure open.
+
+The final local retry selected streaming surfaces and an enforced 16 GiB
+process-tree cap. Compiler startup reported 17,772 MiB of headroom against its
+24,576 MiB reserve and exited with status 3 before compiling. The reserve and
+earlier cache were preserved. The hosted run supplies the remaining evidence
+for the Windows producer route.
+
+The hosted Windows rung-1 job from the loader-fix branch reached native
+linking and reported only the missing `data_read_le_v1` symbol. The release
+already includes the decoder fix in `f05771221e9`. The Windows rung-1 run
+on `0aa0b74577bfd51f17b0a0787c80e0fda8b4880b` passed native linking and
+Hello execution, then uploaded artifact `15316750124` with publishing disabled.
+The downloaded Phase 1 executable SHA-256 is
+`4c91e82714c0c54676303f288e54849d98bd45db69085d23f7914947e00808db`.
+The current release has compiler changes after this revision. Use the matching
+checkout for the Phase 2 handoff. Phase 3 XRay and the Phase 4 DLL layout remain
+qualification requirements.
+[Loader-fix job](https://github.com/ormastes/simple/actions/runs/46266219247/job/141356671281)
+[Release verification run](https://github.com/ormastes/simple/actions/runs/46271894625)
+
+For the local Phase 2 handoff, the matching checkout required four tracked
+Trace32 source aliases to be materialized as Windows directory symlinks. The
+resolver reached its Hello probe after that repair. The probe's file worker
+reported one claimed unit and blocked linking because it could not be reaped.
+The retry uses the ladder's whole-program setting for that one-file probe.
+Native compilation then reported the missing tracked Counterpart SDK header.
+Restoring that header in the pinned sparse checkout let the probe link and
+execute. The resolver admitted the parent for the full Phase 2 build. Phase 2
+qualification requires a linked successor and its own Hello execution receipt.
+
+The Windows provider validation run uses commit
+`f87df1da9dac6d10ad4f20ede3fa160275ba2dfc`, which includes the HIP provider.
+The subsequent VHDL change `6949ca75cc7` adds full-catalog DLL compilation and
+returns the strict HWIR provenance for host verification. The public API guard
+passed for the VHDL change. Both provider changes still require runtime DLL
+admission evidence from the native Phase 4 build.
+[Provider validation run](https://github.com/ormastes/simple/actions/runs/46281577734)
