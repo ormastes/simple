@@ -1,7 +1,7 @@
 # Safety checker's `case Some` arms never match — E1047 and transfer checks are silently skipped
 
 - **Filed:** 2026-08-31
-- **Status:** OPEN — diagnosed, deliberately NOT fixed here (see "Why not fixed in this lane")
+- **Status:** CLOSED (stale) 2026-11-30 — `case Some` arms match at tip; see last section
 - **Severity:** correctness. Diagnostics that are supposed to fire never fire.
 - **Component:** `src/compiler/35.semantics/safety_checker.spl`, `safety_checker_expr.spl`, `safety_checker_transfer.spl`
 
@@ -96,3 +96,27 @@ diagnosed, deliberately NOT fixed in the filing lane (see in-file rationale). Ow
 ## Addendum 2026-11-28 (lane p3-wb, work/p3-sweep1b-20261128)
 
 **Still OPEN, blocked on a counted self-hosted build.** Converting the `case Some` readers enables E1047 and the transfer checks for the first time; the newly rejected sites must be counted against a full self-hosted build, unavailable in this lane. No blind change made.
+
+## Closure 2026-11-30 (lane p3-x1, work/p3-x1-20261129) — stale
+
+The defect described above no longer exists at tip, so there is nothing to
+enable and no rejection count over `src/` to take.
+
+- The helpers now end in `None`, not `nil` (`safety_checker.spl:178`, `:271`,
+  `safety_checker_transfer.spl:141`; migration commits `934fbeeb696`
+  "case nil -> case None" and `af98df1c525` "nil -> None ... in 35.semantics").
+  Their `T?` return is an Option, so `return pt` yields a `Some` and the
+  `case Some(...)` readers match. `sffi_method_resolution_symbol`
+  (`20.hir/sffi_identity.spl:33`) returns explicit `Some(...)`.
+- Evidence (seed `C:/dev/keep/seeds/simple-local-20261127l.exe test <spec>`,
+  interpreter lane), each with "fires" cases that can only pass through the
+  `Some` arm:
+  - `test/01_unit/compiler/semantics/param_mutability_semantic_spec.spl` — 5/5
+    (E1047 reassign count 1, impl-method count 1)
+  - `test/01_unit/compiler/semantics/iterator_invalidation_spec.spl` — 5/5
+    (E1048 push / reassign / nested count 1)
+  - `test/01_unit/compiler/semantics/transfer_share_semantic_spec.spl` — 8/8
+    (non-iso class param passed to `spawn` fires)
+- Not re-run: the native self-hosted lane (no deployed self-hosted binary on
+  this host). If E1047 ever goes silent there, that is a native Option-codegen
+  defect, not this record.
