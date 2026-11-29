@@ -286,3 +286,14 @@ used legacy mod.spl instead of the existing standalone main.spl entry, which
 already normalizes argv through get_cli_args. Correct that entry and preserve
 command failure exit codes; require native help, offline lookup and negative
 command evidence after rebuilding. No full-inventory PASS is claimed.
+
+Focused per-file attempts actually selected the requested route, then failed
+before their first MIR verdict. CLI, Serial MCP and SJ independently report
+the same publication boundary; this is not evidence that their authored
+source repairs failed. The long relative cache/marker path is a source-backed
+hypothesis, not a proven Win32 error. A single controlled T32 MCP attempt now
+passes an absolute native Windows cache path and retains that exact path in
+the selection receipt. Hashes, ownership/tree markers, no-replace publication,
+resource limits and failure gates are unchanged. Real owner probes on both
+Windows ABIs are a separate diagnostic, and the compiler's relative-path
+handoff contract still needs a proper source repair if this is confirmed.
