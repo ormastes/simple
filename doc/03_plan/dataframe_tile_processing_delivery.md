@@ -64,11 +64,25 @@ Extend the DF operator matrix with arrays, the standard mutable record list, a p
 
 Before admitting the standard List layout shortcut, require positive library-provider evidence from source selection in the normal, streamed, and cached HIR paths. The private List prototype establishes the layout gate and the reference traversal shape. It still needs the provider fact and core interpreter parity. Keep both the bare-name impostor and the mirrored-path impostor as negative source cases.
 
+### Typed DataFrame parity cases
+
+In the DF-01–12 matrix, feed ordered left keys `[Some(7), None, Some(7), Some(9)]` and right keys `[Some(7), None, Some(7), Some(8)]`. With the standard optional-key policy, require inner pairs `(0,0), (0,2), (1,1), (2,0), (2,2)` in that order. Full join appends `(3,None)` and `(None,3)`. Semi returns left ordinals `[0,1,2]` and anti returns `[3]`. With explicit missing-key exclusion, the two absent keys never form a pair. Assert full output rows and schema, including absent sides of outer joins.
+
+The [scalar join receipt](evidence/processing_optional_u32_join_cpu_2026-11-29.sdn) covers all six join kinds. The [typed gather receipt](evidence/processing_typed_join_gather_cpu_2026-11-29.sdn) also checks payloads from two source record types. Prepared execution must retain both batches and gather only after consuming its own completed ticket. A missing key on a matched record and a missing record on an outer-join side retain separate validity.
+
+Use the same left source to require first-seen group membership `[[0,2], [1], [3]]`. Add a floating-key case containing present negative zero, positive zero, two NaNs with equal payload bits, and one absent key. Verify distinct, hash grouping, and sort-merge joining against scalar equality and stable order. Include first-seen and stable tie assertions for Sort/TopK and exact boundary behavior for windows. A nullable predicate must require explicit absence handling. Run the corpus with optional optimizations disabled and under each profile that admits the operations.
+
+For PX-06, use both a present zero and a missing record value, then request a partially valid Tile with zero padding. Require an explicit missing-value conversion before admitting a nonoptional operand. After conversion, check source record validity or the declared fill/compaction policy and check geometric Tile validity separately. Include a present NaN case to exercise consumers that exclude masked elements before arithmetic.
+
 ## Qualification records and nonfunctional measures
 
 The [reference scan receipt](evidence/processing_reference_scan_fusion_2026-11-29.sdn) covers the native ARM64 CPU candidate that collects matching ordinals in the predicate traversal. The case checks sparse maximum-value matches across two batches, full-range agreement with mask compaction, and empty and invalid input. The released kernel and performance claims require separate evidence.
 
 The [operand subview receipt](evidence/processing_tile_operand_subview_cpu_2026-11-29.sdn) covers a CPU Tile candidate with checked in-bounds views and ReLU on strided input. The scoped-ready fixture uses the same operation contract and needs its own execution run. Explicit padding retains a separate validity mask. Provider admission must confirm any native lowering of padded loads.
+
+The [padded-load receipt](evidence/processing_tile_masked_load_cpu_2026-11-29.sdn) covers the CPU materialization step. Consumers read validity independently of the stored binary16 bits. The next scoped test must preserve that mask through fragment operations and pass on each backend that admits native masked lowering.
+
+The [masked-MMA receipt](evidence/processing_tile_masked_mma_cpu_2026-11-29.sdn) covers the CPU reference consumer. Two updates preserve the scalar GEMM arithmetic over an odd reduction extent. The fixture checks that a masked poison value never enters arithmetic and a real NaN still propagates. The same numerical rules apply when the compiler recognizes an authored Tile fragment and selects a provider.
 
 The [Unknown recovery test plan](sys_test/processing_unknown_lifecycle.md) records the passing injected native owner case and defines the hosted SOSIX acceptance scenario. Physical quiescence and preserved Unknown observation are separate checks. Public Vulkan switching requires exact profile and device admission as well as the hosted lifecycle proof.
 
