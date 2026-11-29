@@ -142,6 +142,45 @@ class ProtocolAcceptanceTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "resolve i64"):
             self.exercise("query-wrong", profile="simple_lsp_mcp_server")
 
+    def exercise_cli(self, mode):
+        """Checker subprocess fixtures only; never evidence for a native CLI."""
+        real_popen = subprocess.Popen
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = pathlib.Path(directory) / "cli.py"
+            fixture.write_text('''import sys
+mode, command = sys.argv[1:3]
+if command == "--help":
+    print("Usage: t32_cli <command>")
+elif command == "cmm-commands":
+    print("ENDDO End script")
+else:
+    actual = "different-command" if mode == "wrong-command" else command
+    code = "OTHER" if mode == "wrong-code" else "T4001"
+    print(code + ": Unknown command " + actual, file=sys.stderr)
+    sys.exit(0 if mode == "zero-exit" else 1)
+''', encoding="utf-8")
+
+            def launch(args, **kwargs):
+                return real_popen([sys.executable, str(fixture), mode, *args[1:]], **kwargs)
+
+            with patch.object(acceptance.subprocess, "Popen", side_effect=launch):
+                return acceptance.cli(fixture, 3, "t32_cli")
+
+    def test_cli_unknown_command_has_failure_exit_and_exact_diagnostic(self):
+        self.assertEqual(self.exercise_cli("valid"), 3)
+
+    def test_cli_cannot_hide_unknown_command_with_zero_exit(self):
+        with self.assertRaisesRegex(AssertionError, "returned success"):
+            self.exercise_cli("zero-exit")
+
+    def test_cli_rejects_unrelated_error_code(self):
+        with self.assertRaisesRegex(AssertionError, "T4001"):
+            self.exercise_cli("wrong-code")
+
+    def test_cli_rejects_canned_unknown_command_diagnostic(self):
+        with self.assertRaisesRegex(AssertionError, "actual command"):
+            self.exercise_cli("wrong-command")
+
     def test_source_wrapper_is_rejected_with_failure_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
             binary = pathlib.Path(directory) / "source-wrapper"

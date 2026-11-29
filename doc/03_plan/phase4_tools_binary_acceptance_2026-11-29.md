@@ -231,3 +231,58 @@ inventory baseline (source_variants 412/399, migration 4043/3546). No FFI
 declaration/provider was changed by this repair; the audit is not PASS and
 remains a separate release-verification concern. Mandatory claim reaping also
 changed unrelated tracking metadata; those files are excluded from the patch.
+
+## Focused T32 MCP import and compilation-route repair
+
+The retained MSVC HIR errors resolve to missing owner imports: main must import
+t32_make_tool_result/error from protocol; session_state_tools must import
+t32_add_history from session_tools; window open/capture belong to window_tools,
+not session_tools. Existing implementations/exports are reused unchanged.
+
+RC68 defaults SIMPLE_FILE_WORKERS to 1, but its pool usability gate normally
+rejects an explicit --threads 1 unless the special single-unit admission is
+selected. The old raw tool invocation therefore did not select the normal
+per-file coordinator. Request file workers explicitly with a bounded maximum
+of two for tool builds; actual selection/concurrency still obeys all normal
+memory/environment/ledger checks. No shard fallback or checker gate is disabled.
+Hello and the already-passing decoder probe retain their existing settings.
+
+A manual tool selector permits one changed tool to be rebuilt and exercised
+without repeating unrelated rows. Normal runs retain the complete inventory;
+an empty selected inventory cannot pass. The next native T32 MCP build and
+offline implementation acceptance are required before claiming this repair
+verified. The generic worker crashes remain unresolved. T32 LSP's five old
+undefined env receivers are already fixed by a19993b13091 with env_get_opt;
+current-source binary acceptance remains necessary.
+
+Focused dispatches 46264012274 (T32 MCP) and 46264356746 (CMM LSP) were
+cancelled by the old workflow/ref concurrency group when the next tool was
+dispatched. They provide no build verdict. Include tool selection and both
+diagnostic lane flags in that group so different selections run independently
+while duplicate selections still supersede stale runs. Run 46264359337 (T32
+LSP MCP) was queued at observation; the older all-tools run 46258674576 and
+bounded compiler rung 46263409535 remained live.
+
+## First actual MinGW tool verdicts
+
+Run 46258674576 completed with two accepted native binaries at source
+30ed3fe086ec using the qualified MSVC Phase 3 producer. CMM LSP passed four
+protocol/document-symbol checks; T32 LSP MCP passed six protocol/parser checks.
+Retained SHA256 values are respectively
+2497cd6868685bef63582ee9b7b74669859f2e9875b65b58472e5c0191af766e and
+abaa338cc7a77d811818493a793faf39ca5c9c97bb9cb254d72da66fb334feef.
+The exact downloaded bytes match. These verify the already-merged CMM argv
+and T32 LSP environment-facade repairs on real GNU-target PE executables.
+
+T32 MCP failed the already-diagnosed missing imports; its current-source
+repair attempt remains live. The generic MCP/LSP builds hit the same RC68
+frontend access violation as native MSVC, with zero claimed/sealed modules.
+The per-file route attempt remains necessary; no unbounded fallback is used.
+
+T32 CLI compiled, then --help failed. Local diagnostic execution of the
+retained native artifact (SHA256 8a8308773b13c74a2bcbbdee11b55c3eb6f770af335c331b79ca1005d6bef5c5)
+proved exit 1 and T4001 identifying argv0 as the unknown command. The workflow
+used legacy mod.spl instead of the existing standalone main.spl entry, which
+already normalizes argv through get_cli_args. Correct that entry and preserve
+command failure exit codes; require native help, offline lookup and negative
+command evidence after rebuilding. No full-inventory PASS is claimed.

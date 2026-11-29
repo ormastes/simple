@@ -5,6 +5,7 @@ import hashlib
 import json
 import pathlib
 import queue
+import secrets
 import subprocess
 import threading
 import time
@@ -225,6 +226,29 @@ def protocol(binary, kind, timeout, profile="baseline"):
                 process.stdin.close()
 
 
+def cli(binary, timeout, profile="baseline"):
+    result = subprocess.run([str(binary), "--help"], capture_output=True, timeout=timeout)
+    output = (result.stdout + result.stderr).decode(errors="replace").lower()
+    require(result.returncode == 0, "--help failed")
+    require("usage" in output and ("t32" in output or "trace32" in output),
+            "--help missing TRACE32 usage")
+    checks = 1
+    if profile == "t32_cli":
+        commands = subprocess.run([str(binary), "cmm-commands", "--search", "ENDDO"],
+                                  capture_output=True, timeout=timeout)
+        require(commands.returncode == 0, "offline cmm-commands failed")
+        require(b"ENDDO" in commands.stdout, "offline command lookup missing ENDDO")
+        checks += 1
+        unknown = "--phase4-unknown-command-" + secrets.token_hex(16)
+        negative = subprocess.run([str(binary), unknown], capture_output=True, timeout=timeout)
+        require(negative.returncode != 0, "unknown CLI command returned success: " + unknown)
+        error_output = (negative.stdout + negative.stderr).decode(errors="replace")
+        require("T4001" in error_output and unknown in error_output,
+                "unknown CLI command must identify T4001 and the actual command: " + unknown)
+        checks += 1
+    return checks
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=pathlib.Path)
@@ -246,19 +270,7 @@ def main():
                                      b"\xfe\xed\xfa\xcf")),
                 "expected a native executable, not a source wrapper")
         if args.kind == "cli":
-            result = subprocess.run([str(binary), "--help"], capture_output=True,
-                                    timeout=args.timeout)
-            output = (result.stdout + result.stderr).decode(errors="replace").lower()
-            require(result.returncode == 0, "--help failed")
-            require("usage" in output and ("t32" in output or "trace32" in output),
-                    "--help missing TRACE32 usage")
-            checks = 1
-            if args.profile == "t32_cli":
-                commands = subprocess.run([str(binary), "cmm-commands", "--search", "ENDDO"],
-                                          capture_output=True, timeout=args.timeout)
-                require(commands.returncode == 0, "offline cmm-commands failed")
-                require(b"ENDDO" in commands.stdout, "offline command lookup missing ENDDO")
-                checks += 1
+            checks = cli(binary, args.timeout, args.profile)
         else:
             checks = protocol(binary, args.kind, args.timeout, args.profile)
         passed = True
