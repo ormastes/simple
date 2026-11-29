@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 6 | 6 | 0 | 0 |
+| 7 | 7 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -148,9 +148,9 @@ expect(hs_work([], hs_one(hs_expr(HirExprKind.Binary(HirBinOp.Add, hs_expr(HirEx
 
 
 - Summarize an if over a scan with an else, and without one
-   - Expected: hs_work(params, hs_one(with_else)) equals `"max(items.length, 1) + 1")  # oracle: the condition costs one and neither si... (full value in folded executable source)`
-   - Expected: hs_work(params, hs_one(without_else)) equals `"items.length + 1")  # oracle: a missing else costs nothing, so the scan side... (full value in folded executable source)`
-   - Expected: hs_work([], hs_one(trivial)) equals `"2")  # oracle: a one-step then side beats the free else`
+   - Expected: hs_work(params, hs_one(with_else)) equals `"max(items.length, 1) + 2")  # oracle: the condition is evaluated first and c... (full value in folded executable source)`
+   - Expected: hs_work(params, hs_one(without_else)) equals `"items.length + 2")  # oracle: the condition step, the branch overhead step, ... (full value in folded executable source)`
+   - Expected: hs_work([], hs_one(trivial)) equals `"3")  # oracle: the condition, the one-step then side and the branch overhead`
 
 
 <details>
@@ -166,11 +166,11 @@ val params = [hs_items()]
 val scan = hs_call(hs_named(102, "items"), "contains", [hs_unit()], hs_res(OP_LINEAR))
 val cond = hs_expr(HirExprKind.BoolLit(true))
 val with_else = hs_expr(HirExprKind.If(cond, hs_one(scan), Some(hs_one(hs_expr(HirExprKind.IntLit(1, None))))))
-expect(hs_work(params, hs_one(with_else))).to_equal("max(items.length, 1) + 1")  # oracle: the condition costs one and neither side dominates symbolically, so the maximum stays
+expect(hs_work(params, hs_one(with_else))).to_equal("max(items.length, 1) + 2")  # oracle: the condition is evaluated first and costs one step, the if itself one more, and neither side dominates symbolically, so the maximum stays
 val without_else = hs_expr(HirExprKind.If(cond, hs_one(scan), None))
-expect(hs_work(params, hs_one(without_else))).to_equal("items.length + 1")  # oracle: a missing else costs nothing, so the scan side still decides
+expect(hs_work(params, hs_one(without_else))).to_equal("items.length + 2")  # oracle: the condition step, the branch overhead step, and the scan side that a missing else cannot beat
 val trivial = hs_expr(HirExprKind.If(cond, hs_one(hs_expr(HirExprKind.IntLit(2, None))), None))
-expect(hs_work([], hs_one(trivial))).to_equal("2")  # oracle: a one-step then side beats the free else
+expect(hs_work([], hs_one(trivial))).to_equal("3")  # oracle: the condition, the one-step then side and the branch overhead
 ```
 
 </details>
@@ -287,11 +287,11 @@ expect(hs_run(params, nested).findings[0].rule_code).to_equal("PERF-COST-001")  
 
 
 - Call methods that fail each registry check
-   - Expected: unresolved.summary.unresolved_terms equals `["unresolved_method_find"])  # oracle: a method with no resolved symbol is no... (full value in folded executable source)`
-   - Expected: unregistered.summary.unresolved_terms equals `["unregistered_method_find"])  # oracle: a resolved symbol the registry does ... (full value in folded executable source)`
+   - Expected: unresolved.summary.unresolved_terms equals `["unresolved_method_frobnicate"])  # oracle: a method with no resolved symbol... (full value in folded executable source)`
+   - Expected: unregistered.summary.unresolved_terms equals `["unregistered_method_frobnicate"])  # oracle: a resolved symbol the registry... (full value in folded executable source)`
    - Expected: wrong_args.summary.unresolved_terms equals `["method_contract_mismatch_contains"])  # oracle: the registered contract tak... (full value in folded executable source)`
    - Expected: wrong_receiver.summary.unresolved_terms equals `["method_contract_mismatch_contains"])  # oracle: the registered receiver is ... (full value in folded executable source)`
-   - Expected: invalid.summary.unresolved_terms equals `["unresolved_method_contains"])  # oracle: an invalid registry admits no oper... (full value in folded executable source)`
+   - Expected: invalid.summary.unresolved_terms equals `["unresolved_method_frobnicate"])  # oracle: an invalid registry admits no op... (full value in folded executable source)`
 
 
 <details>
@@ -306,10 +306,10 @@ step("Call methods that fail each registry check")
 val params = [hs_items()]
 val items = hs_named(102, "items")
 val arg = hs_expr(HirExprKind.IntLit(1, None))
-val unresolved = hs_run(params, hs_one(hs_call(items, "find", [arg], MethodResolution.Unresolved)))
-expect(unresolved.summary.unresolved_terms).to_equal(["unresolved_method_find"])  # oracle: a method with no resolved symbol is not trusted by its name
-val unregistered = hs_run(params, hs_one(hs_call(items, "find", [arg], hs_res(999))))
-expect(unregistered.summary.unresolved_terms).to_equal(["unregistered_method_find"])  # oracle: a resolved symbol the registry does not know is refused
+val unresolved = hs_run(params, hs_one(hs_call(items, "frobnicate", [arg], MethodResolution.Unresolved)))
+expect(unresolved.summary.unresolved_terms).to_equal(["unresolved_method_frobnicate"])  # oracle: a method with no resolved symbol is not trusted by its name
+val unregistered = hs_run(params, hs_one(hs_call(items, "frobnicate", [arg], hs_res(999))))
+expect(unregistered.summary.unresolved_terms).to_equal(["unregistered_method_frobnicate"])  # oracle: a resolved symbol the registry does not know is refused
 val wrong_args = hs_run(params, hs_one(hs_call(items, "contains", [], hs_res(OP_LINEAR))))
 expect(wrong_args.summary.unresolved_terms).to_equal(["method_contract_mismatch_contains"])  # oracle: the registered contract takes one argument, the call has none
 val int_receiver = HirExpr(kind: HirExprKind.IntLit(1, None), has_type_: true, type_: hs_i64(), span: hs_span(3))
@@ -317,8 +317,50 @@ val wrong_receiver = hs_run(params, hs_one(hs_call(int_receiver, "contains", [ar
 expect(wrong_receiver.summary.unresolved_terms).to_equal(["method_contract_mismatch_contains"])  # oracle: the registered receiver is an array and the call's receiver is a literal of another kind
 var broken = hs_registry()
 broken.register(hs_summary(-3, "Array.bad", HirPerfCostClass.Constant, 0))
-val invalid = summarize_hir_function_v1(hs_fn(params, hs_one(hs_call(items, "contains", [arg], hs_res(OP_LINEAR)))), "src/spec.spl", "rev-1", broken, {}, default_perf_summarizer_config_v1())
-expect(invalid.summary.unresolved_terms).to_equal(["unresolved_method_contains"])  # oracle: an invalid registry admits no operation at all
+val invalid = summarize_hir_function_v1(hs_fn(params, hs_one(hs_call(items, "frobnicate", [arg], hs_res(OP_LINEAR)))), "src/spec.spl", "rev-1", broken, {}, default_perf_summarizer_config_v1())
+expect(invalid.summary.unresolved_terms).to_equal(["unresolved_method_frobnicate"])  # oracle: an invalid registry admits no operation at all
+```
+
+</details>
+
+#### falls back to a conservative cost for well-known collection methods the registry cannot vouch for
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Call well-known methods through an unresolved call and through an unregistered symbol
+   - Expected: hs_work(params, hs_one(hs_call(items, "find", [arg], MethodResolution.Unresolved))) equals `"items.length")  # oracle: an unresolved find on an array is bounded by one s... (full value in folded executable source)`
+   - Expected: hs_work(params, hs_one(hs_call(items, "contains", [arg], hs_res(999)))) equals `"items.length")  # oracle: an unregistered contains gets the same conservativ... (full value in folded executable source)`
+   - Expected: hs_work(params, hs_one(hs_call(items, "len", [], MethodResolution.Unresolved))) equals `"1")  # oracle: len is one step`
+   - Expected: hs_run(params, hs_one(hs_call(items, "find", [arg], MethodResolution.Unresolved))).summary.unresolved_terms equals `[])  # oracle: a fallback is not an unresolved term`
+   - Expected: hs_work(params, hs_one(hs_call(dict_recv, "get", [arg], MethodResolution.Unresolved))) equals `"1")  # oracle: a dict lookup is one step`
+   - Expected: hs_run(params, hs_one(hs_call(dict_recv, "frobnicate", [arg], MethodResolution.Unresolved))).summary.unresolved_terms equals `["unresolved_method_frobnicate"])  # oracle: a method the fallback table does... (full value in folded executable source)`
+   - Expected: hs_run(params, hs_one(hs_call(text_recv, "find", [arg], MethodResolution.Unresolved))).summary.unresolved_terms equals `["unresolved_method_find"])  # oracle: the fallback only covers arrays, slice... (full value in folded executable source)`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 15 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-012 REQ-016
+step("Call well-known methods through an unresolved call and through an unregistered symbol")
+val params = [hs_items()]
+val items = hs_named(102, "items")
+val arg = hs_expr(HirExprKind.IntLit(1, None))
+expect(hs_work(params, hs_one(hs_call(items, "find", [arg], MethodResolution.Unresolved)))).to_equal("items.length")  # oracle: an unresolved find on an array is bounded by one scan of the receiver
+expect(hs_work(params, hs_one(hs_call(items, "contains", [arg], hs_res(999))))).to_equal("items.length")  # oracle: an unregistered contains gets the same conservative scan
+expect(hs_work(params, hs_one(hs_call(items, "len", [], MethodResolution.Unresolved)))).to_equal("1")  # oracle: len is one step
+expect(hs_run(params, hs_one(hs_call(items, "find", [arg], MethodResolution.Unresolved))).summary.unresolved_terms).to_equal([])  # oracle: a fallback is not an unresolved term
+val dict_type = hs_type(HirTypeKind.Dict(hs_i64(), hs_i64()))
+val dict_recv = HirExpr(kind: HirExprKind.NamedVar(SymbolId(id: 102), "items"), has_type_: true, type_: dict_type, span: hs_span(3))
+expect(hs_work(params, hs_one(hs_call(dict_recv, "get", [arg], MethodResolution.Unresolved)))).to_equal("1")  # oracle: a dict lookup is one step
+expect(hs_run(params, hs_one(hs_call(dict_recv, "frobnicate", [arg], MethodResolution.Unresolved))).summary.unresolved_terms).to_equal(["unresolved_method_frobnicate"])  # oracle: a method the fallback table does not list stays unresolved
+val text_recv = HirExpr(kind: HirExprKind.NamedVar(SymbolId(id: 102), "items"), has_type_: true, type_: hs_type(HirTypeKind.Str), span: hs_span(3))
+expect(hs_run(params, hs_one(hs_call(text_recv, "find", [arg], MethodResolution.Unresolved))).summary.unresolved_terms).to_equal(["unresolved_method_find"])  # oracle: the fallback only covers arrays, slices and dicts
 ```
 
 </details>
@@ -327,8 +369,8 @@ expect(invalid.summary.unresolved_terms).to_equal(["unresolved_method_contains"]
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 6 |
-| Active scenarios | 6 |
+| Total scenarios | 7 |
+| Active scenarios | 7 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -349,15 +391,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `94939c2b1dd9505b85a768c442772e1e022b13a1530ba56e7933cd429a3fd907`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `9cc650caf773bbcdc97df4d5d1e24dc751d2d2234cfa833676d319bff81a0f90`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `94939c2b1dd9505b85a768c442772e1e022b13a1530ba56e7933cd429a3fd907`.
+Source SHA-256: `9cc650caf773bbcdc97df4d5d1e24dc751d2d2234cfa833676d319bff81a0f90`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `94939c2b1dd9505b85a768c442772e1e022b13a1530ba56e7933cd429a3fd907`  
+Source SHA-256: `9cc650caf773bbcdc97df4d5d1e24dc751d2d2234cfa833676d319bff81a0f90`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **95/100**; effective score: **95/100**; blockers: **0**.
 

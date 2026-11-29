@@ -214,11 +214,11 @@ describe "HIR cost model: control flow":
         val scan = hs_call(hs_named(102, "items"), "contains", [hs_unit()], hs_res(OP_LINEAR))
         val cond = hs_expr(HirExprKind.BoolLit(true))
         val with_else = hs_expr(HirExprKind.If(cond, hs_one(scan), Some(hs_one(hs_expr(HirExprKind.IntLit(1, None))))))
-        expect(hs_work(params, hs_one(with_else))).to_equal("max(items.length, 1) + 1")  # oracle: the condition costs one and neither side dominates symbolically, so the maximum stays
+        expect(hs_work(params, hs_one(with_else))).to_equal("max(items.length, 1) + 2")  # oracle: the condition is evaluated first and costs one step, the if itself one more, and neither side dominates symbolically, so the maximum stays
         val without_else = hs_expr(HirExprKind.If(cond, hs_one(scan), None))
-        expect(hs_work(params, hs_one(without_else))).to_equal("items.length + 1")  # oracle: a missing else costs nothing, so the scan side still decides
+        expect(hs_work(params, hs_one(without_else))).to_equal("items.length + 2")  # oracle: the condition step, the branch overhead step, and the scan side that a missing else cannot beat
         val trivial = hs_expr(HirExprKind.If(cond, hs_one(hs_expr(HirExprKind.IntLit(2, None))), None))
-        expect(hs_work([], hs_one(trivial))).to_equal("2")  # oracle: a one-step then side beats the free else
+        expect(hs_work([], hs_one(trivial))).to_equal("3")  # oracle: the condition, the one-step then side and the branch overhead
 
     it "models for, while and loop":
         # @req REQ-012 REQ-016
@@ -272,10 +272,10 @@ describe "HIR cost model: collection method calls":
         val params = [hs_items()]
         val items = hs_named(102, "items")
         val arg = hs_expr(HirExprKind.IntLit(1, None))
-        val unresolved = hs_run(params, hs_one(hs_call(items, "find", [arg], MethodResolution.Unresolved)))
-        expect(unresolved.summary.unresolved_terms).to_equal(["unresolved_method_find"])  # oracle: a method with no resolved symbol is not trusted by its name
-        val unregistered = hs_run(params, hs_one(hs_call(items, "find", [arg], hs_res(999))))
-        expect(unregistered.summary.unresolved_terms).to_equal(["unregistered_method_find"])  # oracle: a resolved symbol the registry does not know is refused
+        val unresolved = hs_run(params, hs_one(hs_call(items, "frobnicate", [arg], MethodResolution.Unresolved)))
+        expect(unresolved.summary.unresolved_terms).to_equal(["unresolved_method_frobnicate"])  # oracle: a method with no resolved symbol is not trusted by its name
+        val unregistered = hs_run(params, hs_one(hs_call(items, "frobnicate", [arg], hs_res(999))))
+        expect(unregistered.summary.unresolved_terms).to_equal(["unregistered_method_frobnicate"])  # oracle: a resolved symbol the registry does not know is refused
         val wrong_args = hs_run(params, hs_one(hs_call(items, "contains", [], hs_res(OP_LINEAR))))
         expect(wrong_args.summary.unresolved_terms).to_equal(["method_contract_mismatch_contains"])  # oracle: the registered contract takes one argument, the call has none
         val int_receiver = HirExpr(kind: HirExprKind.IntLit(1, None), has_type_: true, type_: hs_i64(), span: hs_span(3))
@@ -283,5 +283,23 @@ describe "HIR cost model: collection method calls":
         expect(wrong_receiver.summary.unresolved_terms).to_equal(["method_contract_mismatch_contains"])  # oracle: the registered receiver is an array and the call's receiver is a literal of another kind
         var broken = hs_registry()
         broken.register(hs_summary(-3, "Array.bad", HirPerfCostClass.Constant, 0))
-        val invalid = summarize_hir_function_v1(hs_fn(params, hs_one(hs_call(items, "contains", [arg], hs_res(OP_LINEAR)))), "src/spec.spl", "rev-1", broken, {}, default_perf_summarizer_config_v1())
-        expect(invalid.summary.unresolved_terms).to_equal(["unresolved_method_contains"])  # oracle: an invalid registry admits no operation at all
+        val invalid = summarize_hir_function_v1(hs_fn(params, hs_one(hs_call(items, "frobnicate", [arg], hs_res(OP_LINEAR)))), "src/spec.spl", "rev-1", broken, {}, default_perf_summarizer_config_v1())
+        expect(invalid.summary.unresolved_terms).to_equal(["unresolved_method_frobnicate"])  # oracle: an invalid registry admits no operation at all
+
+    it "falls back to a conservative cost for well-known collection methods the registry cannot vouch for":
+        # @req REQ-012 REQ-016
+        # @capture(statistics): work per fallback method and receiver kind
+        step("Call well-known methods through an unresolved call and through an unregistered symbol")
+        val params = [hs_items()]
+        val items = hs_named(102, "items")
+        val arg = hs_expr(HirExprKind.IntLit(1, None))
+        expect(hs_work(params, hs_one(hs_call(items, "find", [arg], MethodResolution.Unresolved)))).to_equal("items.length")  # oracle: an unresolved find on an array is bounded by one scan of the receiver
+        expect(hs_work(params, hs_one(hs_call(items, "contains", [arg], hs_res(999))))).to_equal("items.length")  # oracle: an unregistered contains gets the same conservative scan
+        expect(hs_work(params, hs_one(hs_call(items, "len", [], MethodResolution.Unresolved)))).to_equal("1")  # oracle: len is one step
+        expect(hs_run(params, hs_one(hs_call(items, "find", [arg], MethodResolution.Unresolved))).summary.unresolved_terms).to_equal([])  # oracle: a fallback is not an unresolved term
+        val dict_type = hs_type(HirTypeKind.Dict(hs_i64(), hs_i64()))
+        val dict_recv = HirExpr(kind: HirExprKind.NamedVar(SymbolId(id: 102), "items"), has_type_: true, type_: dict_type, span: hs_span(3))
+        expect(hs_work(params, hs_one(hs_call(dict_recv, "get", [arg], MethodResolution.Unresolved)))).to_equal("1")  # oracle: a dict lookup is one step
+        expect(hs_run(params, hs_one(hs_call(dict_recv, "frobnicate", [arg], MethodResolution.Unresolved))).summary.unresolved_terms).to_equal(["unresolved_method_frobnicate"])  # oracle: a method the fallback table does not list stays unresolved
+        val text_recv = HirExpr(kind: HirExprKind.NamedVar(SymbolId(id: 102), "items"), has_type_: true, type_: hs_type(HirTypeKind.Str), span: hs_span(3))
+        expect(hs_run(params, hs_one(hs_call(text_recv, "find", [arg], MethodResolution.Unresolved))).summary.unresolved_terms).to_equal(["unresolved_method_find"])  # oracle: the fallback only covers arrays, slices and dicts
