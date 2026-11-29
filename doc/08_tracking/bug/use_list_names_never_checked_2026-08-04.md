@@ -271,3 +271,15 @@ reporting landed, narrowing deliberately deferred per in-file status. Owner: fro
 ## Addendum 2026-11-28 (lane p3-wb, work/p3-sweep1b-20261128)
 
 **Update.** Tip `module_loader.rs` now has `check_unprovided_use_names` with an opt-in hard error: `SIMPLE_STRICT_USE=1` makes an unprovided braced name fatal (verified rc=1 on seed `simple-local-20261127l.exe`). Default stays warn-only until the tree-wide census is empty. Registered-surface narrowing and pure-Simple loader parity remain OPEN.
+
+---
+
+## Addendum 2026-11-29 (p3-wk, `work/p3-seed-rebuild-20261129`) — STAYS OPEN, default NOT flipped
+
+Per owner decision 2026-11-29 (flip default only if <~30 files fail under `SIMPLE_STRICT_USE=1`):
+- `test/01_unit` has **16,275** `*_spec.spl` files (`find test/01_unit -name "*_spec.spl" | wc -l`).
+- Existing tree-wide censuses already exceed the ~30-file threshold by an order of magnitude: `undeclared_imported_symbols_census.md` records **1,226 deduped entries / 766 distinct undeclared names across 380 files** (src/ + test/), and §5 of this document measured **636 distinct warned names across 409 spec files** over a 2,766-file prefix.
+- Spot-check on `C:/dev/lanes/p3-wk-target/release/simple.exe` (`SIMPLE_LIB=C:/dev/lanes/p3-wk/src`, `SIMPLE_STRICT_USE=1`):
+  - `test/01_unit/lib/crypto/chacha20_spec.spl`: 0 strict-use errors, 12/12 passed (default `run` and `SIMPLE_EXECUTION_MODE=interpret`).
+  - `src/app/cli/main.spl` (`--help`, `interpret`): 0 `does not provide it` errors (`rc=1` from CLI arg path); `src/app/cli/bootstrap_main.spl` under `SIMPLE_EXECUTION_MODE=interpret` hung >40m loading the full compiler import graph (killed), making a full 16,275-file + compiler-entrypoint interpreter census intractable on Windows here.
+- **Decision:** Keep default warn-only (`SIMPLE_STRICT_USE=1` remains opt-in); do not flip default until the >30-file backlog is burned down. Remains OPEN.
