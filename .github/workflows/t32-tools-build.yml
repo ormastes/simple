@@ -103,19 +103,47 @@ on:
         description: Select one tool for a focused repair attempt, or the full inventory
         default: all
         type: choice
-        options: [all, cmm_lsp, t32_mcp, t32_lsp_mcp, t32_cli, simple_mcp_server, simple_lsp_mcp_server, simple_test_runner, simple_build_runner, serial_mcp, sj]
+        options: [all, cmm_lsp, t32_mcp, t32_lsp_mcp, t32_cli, simple_mcp_server, simple_lsp_mcp_server, simple_test_runner, simple_build_runner, serial_mcp, sj, t32_mcp_server, mcpgdb]
+      missing_inventory_only:
+        description: Build only the distinct readiness wrapper and/or six-entry MCPGDB bundle with explicit dependency pins
+        default: false
+        type: boolean
+      gdb_provider_run:
+        description: Successful private GDB provider run ID (required for mcpgdb)
+        default: ""
+        type: string
+      gdb_provider_artifact_id:
+        description: Exact immutable private GDB provider artifact ID
+        default: ""
+        type: string
+      gdb_provider_artifact_name:
+        description: Exact private GDB provider artifact name
+        default: ""
+        type: string
+      gdb_provider_source:
+        description: Full private GDB provider source SHA
+        default: ""
+        type: string
+      gdb_provider_manifest_sha256:
+        description: Exact qualified provider.sdn SHA256
+        default: ""
+        type: string
+      gdb_provider_tree_sha256:
+        description: Exact qualified full private provider tree SHA256
+        default: ""
+        type: string
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.tool || 'all' }}-${{ inputs.cross_only || false }}-${{ inputs.native_gnu_only || false }}-${{ inputs.codec_probe_only || false }}-${{ inputs.backfill_probe_only || false }}-${{ inputs.ledger_probe_only || false }}-${{ inputs.cache_admission_probe_only || false }}-${{ inputs.capture_native_crash || false }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.tool || 'all' }}-${{ inputs.cross_only || false }}-${{ inputs.native_gnu_only || false }}-${{ inputs.codec_probe_only || false }}-${{ inputs.backfill_probe_only || false }}-${{ inputs.ledger_probe_only || false }}-${{ inputs.cache_admission_probe_only || false }}-${{ inputs.capture_native_crash || false }}-${{ inputs.missing_inventory_only || false }}
   cancel-in-progress: true
 
 jobs:
   plugin-bundle:
-    if: (!inputs.cross_only) && (!inputs.native_gnu_only) && (!inputs.codec_probe_only) && (!inputs.backfill_probe_only) && (!inputs.ledger_probe_only) && (!inputs.cache_admission_probe_only) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
+    if: (!inputs.missing_inventory_only) && (!inputs.cross_only) && (!inputs.native_gnu_only) && (!inputs.codec_probe_only) && (!inputs.backfill_probe_only) && (!inputs.ledger_probe_only) && (!inputs.cache_admission_probe_only) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
     name: CMM LSP plugin bundle
     runs-on: ubuntu-latest
     steps:
@@ -132,15 +160,15 @@ jobs:
           ! grep -q 'examples/' build/release-plugins/cmm-lsp.config.json
           ! grep -q 'src/' build/release-plugins/cmm-lsp.config.json
   tools:
-    if: (!inputs.backfill_probe_only) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
+    if: (inputs.missing_inventory_only || !inputs.backfill_probe_only) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
     name: Phase 4 tools — ${{ matrix.platform }} — ${{ matrix.tool }}
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON((inputs.ledger_probe_only || inputs.cache_admission_probe_only) && '["windows-x86_64-msvc","windows-x86_64-msvc-to-mingw"]' || (inputs.cross_only || inputs.codec_probe_only) && '["windows-x86_64-msvc-to-mingw"]' || inputs.native_gnu_only && '["windows-x86_64"]' || '["linux-x86_64","windows-x86_64","windows-x86_64-msvc","windows-x86_64-msvc-to-mingw"]') }}
-        tool: ${{ fromJSON((inputs.ledger_probe_only || inputs.cache_admission_probe_only) && '["ledger-probe"]' || inputs.codec_probe_only && '["codec-probe"]' || (inputs.tool && inputs.tool != 'all') && format('["{0}"]', inputs.tool) || '["cmm_lsp","t32_mcp","t32_lsp_mcp","t32_cli","simple_mcp_server","simple_lsp_mcp_server","simple_test_runner","simple_build_runner","serial_mcp","sj"]') }}
+        platform: ${{ fromJSON(inputs.missing_inventory_only && '["windows-x86_64"]' || (inputs.ledger_probe_only || inputs.cache_admission_probe_only) && '["windows-x86_64-msvc","windows-x86_64-msvc-to-mingw"]' || (inputs.cross_only || inputs.codec_probe_only) && '["windows-x86_64-msvc-to-mingw"]' || inputs.native_gnu_only && '["windows-x86_64"]' || '["linux-x86_64","windows-x86_64","windows-x86_64-msvc","windows-x86_64-msvc-to-mingw"]') }}
+        tool: ${{ fromJSON(inputs.missing_inventory_only && (inputs.tool == 'all' && '["t32_mcp_server","mcpgdb"]' || format('["{0}"]', inputs.tool)) || (inputs.ledger_probe_only || inputs.cache_admission_probe_only) && '["ledger-probe"]' || inputs.codec_probe_only && '["codec-probe"]' || (inputs.tool && inputs.tool != 'all') && format('["{0}"]', inputs.tool) || '["cmm_lsp","t32_mcp","t32_lsp_mcp","t32_cli","simple_mcp_server","simple_lsp_mcp_server","simple_test_runner","simple_build_runner","serial_mcp","sj"]') }}
     runs-on: ${{ startsWith(matrix.platform, 'windows-') && 'windows-latest' || 'ubuntu-latest' }}
-    timeout-minutes: 120
+    timeout-minutes: ${{ inputs.missing_inventory_only && matrix.tool == 'mcpgdb' && 360 || 120 }}
     defaults:
       run:
         shell: bash
@@ -161,6 +189,12 @@ jobs:
       PIN_PHASE: ${{ inputs.producer_phase || '' }}
       PIN_PLATFORM: ${{ endsWith(matrix.platform, '-msvc-to-mingw') && 'windows-x86_64-msvc' || matrix.platform }}
       PIN_WORKFLOW: ${{ inputs.producer_workflow || '.github/workflows/phase-ladder.yml' }}
+      GDB_PIN_RUN: ${{ inputs.gdb_provider_run || '' }}
+      GDB_PIN_ARTIFACT: ${{ inputs.gdb_provider_artifact_id || '' }}
+      GDB_PIN_NAME: ${{ inputs.gdb_provider_artifact_name || '' }}
+      GDB_PIN_SOURCE: ${{ inputs.gdb_provider_source || '' }}
+      GDB_PIN_MANIFEST_SHA256: ${{ inputs.gdb_provider_manifest_sha256 || '' }}
+      GDB_PIN_TREE_SHA256: ${{ inputs.gdb_provider_tree_sha256 || '' }}
       RUST_LOG: error
       MSVC_LLVM_ROOT: ${{ github.workspace }}\.toolchains\clang+llvm-23.1.1-x86_64-pc-windows-msvc
       MSVC_LLVM_SHA256: c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462
@@ -194,6 +228,15 @@ jobs:
           if [ -z "$PIN_RUN" ] && [ -n "$PIN_ARTIFACT$PIN_ARTIFACT_NAME$PIN_SOURCE$PIN_PHASE" ]; then
             echo 'Artifact pins require producer_run' >&2
             exit 2
+          fi
+          if [ '${{ inputs.missing_inventory_only }}' = true ]; then
+            case '${{ inputs.tool }}' in all|t32_mcp_server|mcpgdb) ;; *) echo 'missing_inventory_only selects all, t32_mcp_server, or mcpgdb' >&2; exit 2 ;; esac
+            if [ '${{ inputs.cross_only || inputs.codec_probe_only || inputs.backfill_probe_only || inputs.ledger_probe_only || inputs.cache_admission_probe_only || inputs.capture_native_crash }}' = true ]; then
+              echo 'missing_inventory_only requires its own Windows GNU rows' >&2; exit 2
+            fi
+            test -n "$PIN_RUN" && test -n "$APPROVED_PRODUCER_SHA256"
+          else
+            case '${{ matrix.tool }}' in t32_mcp_server|mcpgdb) echo 'Select missing_inventory_only for this inventory' >&2; exit 2 ;; esac
           fi
       - name: Verify binary acceptance harness
         run: |
@@ -467,8 +510,51 @@ jobs:
           if [ "$diagnostic_rc" -ne 0 ] || [ "$admission_build_rc" -ne 0 ] || [ "$admission_run_rc" -ne 0 ]; then
             exit 1
           fi
+      - name: Verify immutable private GDB provider metadata
+        if: inputs.missing_inventory_only && matrix.tool == 'mcpgdb'
+        run: python scripts/check/phase4-gdb-provider-artifact.py metadata
+      - name: Download exact private GDB provider artifact
+        if: inputs.missing_inventory_only && matrix.tool == 'mcpgdb'
+        uses: actions/download-artifact@v5
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.gdb_provider_run }}
+          artifact-ids: ${{ inputs.gdb_provider_artifact_id }}
+          merge-multiple: true
+          path: build/phase4-tools/pinned-gdb
+      - name: Verify qualified private GDB provider full tree and lineage
+        if: inputs.missing_inventory_only && matrix.tool == 'mcpgdb'
+        run: python scripts/check/phase4-gdb-provider-artifact.py verify
+      - name: Build and accept six-entry MCPGDB native bundle
+        if: inputs.missing_inventory_only && matrix.tool == 'mcpgdb'
+        timeout-minutes: 300
+        env:
+          SIMPLE_FILE_WORKERS: '1'
+        run: |
+          . scripts/setup/windows-gitbash-bootstrap-env.shs
+          producer=$(cat build/phase4-tools/evidence/producer-path.txt)
+          phase=$(awk '$1 == "phase:" {print $2}' build/phase4-tools/evidence/producer.sdn)
+          case "$phase" in 3|4) ;; *) echo 'MCPGDB requires actual P3+ producer selection' >&2; exit 2 ;; esac
+          if [ -f "$(dirname "$producer")/../PHASE" ]; then
+            export SIMPLE_ASSET_ROOT=$(cd "$(dirname "$producer")/.." && pwd)
+          fi
+          readobj="$(dirname "$CC")/llvm-readobj.exe"
+          test -x "$readobj"
+          readobj_sha=$(sha256sum "$readobj" | cut -d' ' -f1)
+          python scripts/check/build-phase4-mcpgdb-bundle.py \
+            --compiler "$producer" --compiler-sha256 "$APPROVED_PRODUCER_SHA256" \
+            --phase "$phase" --source-revision "$GITHUB_SHA" \
+            --materialization-receipt "$PWD/build/phase4-tools/evidence/symlinks.sdn" \
+            --gdb-provider-manifest "$PWD/build/phase4-tools/pinned-gdb/windows-x86_64-gnu-gdb/provider.sdn" \
+            --gdb-provider-manifest-sha256 "$GDB_PIN_MANIFEST_SHA256" \
+            --gdb-provider-tree-sha256 "$GDB_PIN_TREE_SHA256" \
+            --readobj "$readobj" --readobj-sha256 "$readobj_sha" \
+            --target "$BUILD_TARGET" --abi gnu \
+            --output "$PWD/build/phase4-tools/artifacts/mcpgdb-bundle" \
+            > build/phase4-tools/evidence/mcpgdb-bundle.supervisor.log 2>&1
       - name: Build and accept every native tool
-        if: (!inputs.codec_probe_only) && (!inputs.ledger_probe_only) && (!inputs.cache_admission_probe_only)
+        if: matrix.tool != 'mcpgdb' && (!inputs.codec_probe_only) && (!inputs.ledger_probe_only) && (!inputs.cache_admission_probe_only)
         env:
           SELECTED_TOOL: ${{ matrix.tool }}
           SIMPLE_FILE_WORKERS: '1'
@@ -497,8 +583,12 @@ jobs:
             simple_test_runner:additional:src/app/test_runner_new/main.spl \
             simple_build_runner:additional:src/app/buildrunner/main.spl \
             serial_mcp:additional:src/app/serial_mcp/main.spl \
-            sj:additional:src/app/sj/main.spl; do
+            sj:additional:src/app/sj/main.spl \
+            t32_mcp_server:additional:src/app/t32_mcp_server/main.spl; do
             name=${spec%%:*}; rest=${spec#*:}; kind=${rest%%:*}; entry=${rest#*:}
+            if [ "$name" = t32_mcp_server ] && [ '${{ inputs.missing_inventory_only }}' != true ]; then
+              continue
+            fi
             if [ "$SELECTED_TOOL" != all ] && [ "$name" != "$SELECTED_TOOL" ]; then
               continue
             fi
@@ -638,7 +728,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   raw-backfill:
-    if: inputs.backfill_probe_only
+    if: inputs.backfill_probe_only && !inputs.missing_inventory_only
     name: Windows GNU raw runtime backfill (unadmitted)
     runs-on: windows-2025
     timeout-minutes: 45
