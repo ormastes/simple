@@ -1876,10 +1876,11 @@ fn _html_draw_ir_input_text_command_from_plan(
 # overlay keep the plan's model too: their caret and selection are measured
 # in its cells.
 fn _html_draw_ir_input_value_command(
-    nodes: [HNode], st: Style, i: i32, plan: InputTextPaintPlan,
+    nodes: [HNode], styles: [Style], bw: [i32], i: i32, plan: InputTextPaintPlan,
     x: i32, y: i32, w: i32, h: i32, vector_fonts: bool
 ) -> DrawIrCommand:
     val node = nodes[i]
+    val st = styles[i]
     val flat = _html_draw_ir_input_text_command_from_plan(node, st, i, plan)
     if not vector_fonts or st.font_size <= 8 or attr_value(node.attrs_raw, "type").trim().lower() == "password":
         return flat
@@ -1901,7 +1902,7 @@ fn _html_draw_ir_input_value_command(
     for advance in resolved.advance_widths:
         real_w = real_w + advance
     resolved.x = input_value_vector_x(plan, content_x, content_w, real_w)
-    val label_pen = _html_draw_ir_input_label_pen_milli(node: node, i: i, st: st, plan: plan, content_w: content_w, real_w: real_w, engine_dx: resolved.x - content_x)
+    val label_pen = _html_draw_ir_input_label_pen_milli(nodes: nodes, styles: styles, bw: bw, node: node, i: i, st: st, plan: plan, content_w: content_w, real_w: real_w, engine_dx: resolved.x - content_x)
     if label_pen != 0:
         resolved.computed_style.push(draw_ir_style_prop("pen-origin-milli", "{label_pen}"))
     # The UA control font is 13.333px; the advances above are its pens, so
@@ -1917,36 +1918,42 @@ fn _html_draw_ir_input_value_command(
 
 # Signed milli-px from a button-type `<input>` label's whole-px centred x
 # (`engine_dx` past the content edge) to Chrome 159's pen: the label's exact
-# width on the LayoutUnit grid centred in the content box, half the slack
-# floored, as `_html_draw_ir_aligned_pen_milli` does for a centred line
-# (`width:50%` submit `Go` in a 390 px row inks from 89.8, not 89). 0 for a
-# box sized to its label (its auto width already holds the label), an
-# overflowing or rtl label, or a face without an exact width.
+# width on the LayoutUnit grid centred in the exact content box (using
+# `box_frac_w_at` or `sized_button_outer_milli` when the box width is
+# fractional), half the slack floored, as `_html_draw_ir_aligned_pen_milli`
+# does for a centred line (`width:50%` submit `Go` in a 390 px row inks
+# from 89.8, not 89). 0 for a box sized to its label (its auto width
+# already holds the label), an overflowing or rtl label, or a face without
+# an exact width.
 # reason: px offsets and widths of one control's content box in, milli-px out.
 # @allow(primitive_api)
-fn _html_draw_ir_input_label_pen_milli(node: HNode, i: i32, st: Style, plan: InputTextPaintPlan, content_w: i32, real_w: i32, engine_dx: i32) -> i64:
+fn _html_draw_ir_input_label_pen_milli(nodes: [HNode], styles: [Style], bw: [i32], node: HNode, i: i32, st: Style, plan: InputTextPaintPlan, content_w: i32, real_w: i32, engine_dx: i32) -> i64:
     val kind = attr_value(node.attrs_raw, "type").trim().lower()
     if kind != "submit" and kind != "button" and kind != "reset":
         return 0
     if st.direction_rtl or plan.text_value == "" or real_w > content_w:
         return 0
-    # Only a box of whole-px width: a fractional one (`box_frac_w_at`, a
-    # device-width record) centres on its exact width, which this does not
-    # see. A fractional left edge (`box_line_start_err_at`) moves the pen by
-    # its remainder.
     val frac_w = box_frac_w_at(i)
-    if (frac_w != BOX_FRAC_W_UNSET and frac_w != 0) or box_device_extra_w_at(i) != 0:
+    val outer_milli = if frac_w != BOX_FRAC_W_UNSET and frac_w != 0:
+        (bw[i] as i64) * 1000 + (frac_w as i64)
+    else:
+        sized_button_outer_milli(nodes, styles, i, bw)
+    if outer_milli < 0 and box_device_extra_w_at(i) != 0:
         return 0
+    val frame_milli = ((st.pad_l + st.pad_r + st.border_l + st.border_r) as i64) * 1000
+    val exact_content_milli = if outer_milli >= 0: outer_milli - frame_milli else: (content_w as i64) * 1000
     val family = browser_font_family_for_style(st.font_family, st.bold, st.font_style_italic)
     val m = resolve_font_metrics_with_language_milli(family, plan.text_value, font_milli_of(st.font_size, st.font_size_milli), "")
     if not m.valid or m.width_milli <= 0:
         return 0
-    if (content_w as i64) * 1000 - layout_unit_ceil_milli(m.width_milli) < 1000:
+    if exact_content_milli - layout_unit_ceil_milli(m.width_milli) < 1000:
         return 0
+    val content64 = exact_content_milli * 64 / 1000
     val w64 = (m.width_milli * 64 + 961) / 1000
-    val slack64 = ((content_w as i64) * 64 - w64) / 2
+    val slack64 = (content64 - w64) / 2
     val d = slack64 * 1000 / 64 - (engine_dx as i64) * 1000 + box_line_start_err_at(i)
-    if d <= -1000 or d >= 1000: 0 else: d
+    val d_bound: i64 = if outer_milli >= 0: 1500 else: 1000
+    if d <= 0 - d_bound or d >= d_bound: 0 else: d
 
 fn _html_draw_ir_overlay_rect(
     component_id: text, rect: ClipRect, color: u32, clip: ClipRect
