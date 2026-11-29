@@ -246,6 +246,9 @@ def main():
     visited, dlls = set(), set()
     os_dlls = {'kernel32.dll', 'ntdll.dll', 'advapi32.dll', 'bcrypt.dll', 'crypt32.dll', 'dbghelp.dll', 'dnsapi.dll', 'gdi32.dll', 'imm32.dll', 'iphlpapi.dll', 'mpr.dll', 'msvcrt.dll', 'netapi32.dll', 'normaliz.dll', 'ole32.dll', 'oleaut32.dll', 'psapi.dll', 'rpcrt4.dll', 'secur32.dll', 'setupapi.dll', 'shell32.dll', 'shlwapi.dll', 'user32.dll', 'userenv.dll', 'version.dll', 'winmm.dll', 'ws2_32.dll', 'wtsapi32.dll', 'ucrtbase.dll'}
     os_dlls.update({'comctl32.dll', 'comdlg32.dll', 'dwmapi.dll', 'hid.dll', 'powrprof.dll', 'uxtheme.dll', 'winhttp.dll', 'wininet.dll', 'winspool.drv', 'wintrust.dll'})
+    # Python _wmi imports VariantToString, an OS API supplied by Propsys.dll:
+    # https://learn.microsoft.com/windows/win32/api/propvarutil/nf-propvarutil-varianttostring
+    os_dlls.add('propsys.dll')
     while pending:
         relative = pending.pop()
         if relative in visited:
