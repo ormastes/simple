@@ -511,6 +511,10 @@ pub(super) fn process_imports_and_assignments(
     // every class merged in by its imports. Built lazily, rebuilt after an
     // import. See init_classes_view.
     let mut init_classes_cache: Option<HashMap<String, Arc<ClassDef>>> = None;
+    // A lazy first-use load runs top-level code like the eager (flattened)
+    // lane: initializer errors propagate and top-level statements execute.
+    // Otherwise this per-module path keeps its historical lenient behaviour.
+    let strict = crate::interpreter::interpreter_module::lazy_init_strict();
     for item in items.iter() {
         match item {
             Node::UseStmt(use_stmt) => {
@@ -530,8 +534,13 @@ pub(super) fn process_imports_and_assignments(
                 // Evaluate module-level let statements (for global variables)
                 if let Some(init) = &stmt.value {
                     let init_classes = init_classes_view(&mut init_classes_cache, local_classes, global_classes);
-                    if let Ok(value) =
-                        evaluate_expr(init, env, local_functions, init_classes, local_enums, impl_methods)
+                    let evaluated = evaluate_expr(init, env, local_functions, init_classes, local_enums, impl_methods);
+                    if strict {
+                        if let Err(err) = evaluated {
+                            return Err(err);
+                        }
+                    }
+                    if let Ok(value) = evaluated
                     {
                         // Apply the declared type exactly as a local `val` does:
                         // an imported `val K: u64 = 0xFFFF_8000_0000_0000` must
@@ -624,21 +633,40 @@ pub(super) fn process_imports_and_assignments(
             Node::Assignment(stmt) => {
                 // Evaluate module-level assignments
                 if let Expr::Identifier(name) = &stmt.target {
-                    if let Ok(value) = evaluate_expr(
-                        &stmt.value,
-                        env,
-                        local_functions,
-                        local_classes,
-                        local_enums,
-                        impl_methods,
-                    ) {
+                    let evaluated =
+                        evaluate_expr(&stmt.value, env, local_functions, local_classes, local_enums, impl_methods);
+                    if strict {
+                        if let Err(err) = evaluated {
+                            return Err(err);
+                        }
+                    }
+                    if let Ok(value) = evaluated {
                         env.insert(name.clone(), value.clone());
                         // Export vars so they're visible after import
                         exports.insert(name.clone(), value.clone());
                         // Sync to MODULE_GLOBALS for the same reason as Node::Let above
                         record_owned_global(module_path, name, &value);
                     }
+                } else if strict {
+                    let init_classes = init_classes_view(&mut init_classes_cache, local_classes, global_classes);
+                    crate::interpreter::exec_node(item, env, local_functions, init_classes, local_enums, impl_methods)?;
                 }
+            }
+            // Top-level statements (`print ...`, `if`, loops): the eager lane runs
+            // them in source order (interpreter_eval.rs module loop); so does a
+            // lazy first-use load. An imported `main()` call never runs.
+            Node::Expression(_)
+            | Node::If(_)
+            | Node::For(_)
+            | Node::While(_)
+            | Node::Loop(_)
+            | Node::Match(_)
+            | Node::Context(_)
+            | Node::With(_)
+                if strict && !is_main_call(item) =>
+            {
+                let init_classes = init_classes_view(&mut init_classes_cache, local_classes, global_classes);
+                crate::interpreter::exec_node(item, env, local_functions, init_classes, local_enums, impl_methods)?;
             }
             Node::ExportUseStmt(export_stmt) => {
                 init_classes_cache = None;
@@ -707,6 +735,13 @@ pub(super) fn process_imports_and_assignments(
 /// var stayed unbound, so the module's own functions later reported
 /// "variable not found" (interp_transitive_import_private_globals_not_linked_2026-11-23).
 /// Local classes win over same-named imported ones.
+fn is_main_call(item: &Node) -> bool {
+    matches!(
+        item,
+        Node::Expression(Expr::Call { callee, .. }) if matches!(callee.as_ref(), Expr::Identifier(name) if name == "main")
+    )
+}
+
 fn init_classes_view<'a>(
     cache: &'a mut Option<HashMap<String, Arc<ClassDef>>>,
     local_classes: &HashMap<String, Arc<ClassDef>>,

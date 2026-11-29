@@ -36,5 +36,8 @@ pub(crate) use module_loader::{
 };
 pub use module_loader::{FRIEND_SYMBOL_VISIBILITY_HINT, PRIVATE_FN_VISIBILITY_HINT};
 pub use module_merger::merge_module_definitions;
-pub(crate) use lazy_imports::{clear_lazy_imports, force_lazy_import_for, force_lazy_import_bound_here, register_lazy_import};
+pub(crate) use lazy_imports::{
+    capture_lazy_imports, clear_lazy_imports, force_lazy_import_bound_here, force_lazy_import_for, install_lazy_imports,
+    lazy_init_enter_module, lazy_init_strict, register_lazy_import, LazyImportsSnapshot,
+};
 pub use path_resolution::{resolve_module_path, clear_path_resolution_cache, print_resolve_stats, reset_resolve_stats};
