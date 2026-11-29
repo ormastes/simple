@@ -76,7 +76,8 @@ pub fn runtime_object_cache_lookup_v1(root: text, key: text, destination: text) 
     if path_identity_contains(cache_identity.unwrap(), parent_identity.unwrap()):
         return false
     val index_limit = "simple-runtime-object-index-v1".len() + 1 + 64 + 1 + 64 + 1
-    val index = file_read_regular_no_follow_bounded(root + "/keys/" + key, index_limit)
+    val index_path = root + "/keys/" + key
+    val index = file_read_regular_no_follow_bounded(index_path, index_limit)
     if index.is_err(): return false
     val rows = index.unwrap().split("\n")
     if rows.len() != 4 or rows[0] != "simple-runtime-object-index-v1" or rows[1] != key or rows[3] != "":
@@ -85,10 +86,9 @@ pub fn runtime_object_cache_lookup_v1(root: text, key: text, destination: text) 
     if not runtime_object_cache_digest_valid_v1(digest):
         return false
     val cache_object = root + "/objects/" + digest
-    if file_size(cache_object) <= 0 or file_hash_sha256_or_empty(cache_object) != digest:
-        # Object swept by the size cap (or damaged): drop the dangling key so
-        # keys/ does not grow without bound.
-        val _dangling = file_delete(root + "/keys/" + key)
+    if file_size(cache_object) <= 0:
+        # Object swept by the size cap: drop its dangling key.
+        val _dangling = file_delete(index_path)
         return false
     val staged = secure_temp_dir(parent, "runtime-cache-hit-")
     if staged.is_err():
@@ -96,11 +96,15 @@ pub fn runtime_object_cache_lookup_v1(root: text, key: text, destination: text) 
     val stage = staged.unwrap()
     val copy = stage + "/object"
     var complete = false
-    if file_copy(cache_object, copy) and file_hash_sha256_or_empty(copy) == digest:
-        # Never open an existing destination for overwrite: it may be a hard
-        # link or symlink to immutable cached bytes. A collision is a miss.
-        val published = file_publish_noreplace(copy, destination)
-        if published.is_ok(): complete = published.unwrap()
+    if file_copy(cache_object, copy):
+        # Authenticate the private bytes that will be published.
+        val copied_digest = file_hash_sha256_or_empty(copy)
+        if copied_digest == digest:
+            # Never overwrite a destination that may alias cached bytes.
+            val published = file_publish_noreplace(copy, destination)
+            if published.is_ok(): complete = published.unwrap()
+        elif runtime_object_cache_digest_valid_v1(copied_digest):
+            val _damaged = file_delete(index_path)
     file_delete(copy)
     dir_remove(stage, false)
     if complete:
