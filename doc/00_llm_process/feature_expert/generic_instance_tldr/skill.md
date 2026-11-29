@@ -56,3 +56,5 @@ Specs: `test/01_unit/compiler/cache/{generic_open_need_v1,generic_template_secti
   `module_artifacts_v1.spl` still writes the v1 template section.
 - Per-instance key record (S3-F5), request / slot table (S3-F3), reverse
   reference rows (S3-F6), coverage gate script (S3-F10).
+
+Status 2026-11-29: S3-F0 (#12428) and S3-F1 (#12420) landed; S3-F2 in review (BLOCK, fixing); engine S1-1..S2-1 in review. See doc/03_plan/compiler/cache/pseudo_immutable_cache_impl_plan.md section 6.

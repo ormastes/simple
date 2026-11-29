@@ -537,3 +537,5 @@ in and out of the same worktree, pre/post/pre/post) gave pre parse 179852 / 1743
 (peak 232 MB) vs post 181995 / 177672 ms (peak 231 MB), +1.5%, inside noise.
 Conclusion: no measurable off-path or peak-RSS cost; no time win for `op` on the
 interpreter lane.
+
+Status 2026-11-29: see doc/03_plan/compiler/container/container_attr_profile_collection_status_2026-11-29.md.

@@ -1,0 +1,138 @@
+# PERF-LOOKUP-001: duplicate associative lookup of the same key
+#
+# WHAT IT FLAGS, inside one function:
+#   * a membership probe `R.has(K)` / `R.contains_key(K)` / `R.has_key(K)` /
+#     `R.contains(K)` followed by a read of the same key, `R.get(K)` or
+#     `R[K]`, while the probe's block is still open;
+#   * two `R.get(K)` reads of the same receiver and key text.
+# Each pair hashes (or scans) the key twice where one lookup suffices.
+#
+# WHAT IT DOES NOT FLAG:
+#   * a probe followed by a WRITE, `R[K] = v` (the probe-then-insert idiom);
+#   * a second lookup after the receiver or the key name is reassigned or the
+#     receiver is mutated (`R[...] =`, `.insert(`, `.remove(`, `.set(`,
+#     `.clear(`), because the two lookups may see different contents;
+#   * lookups in different functions, or a read after the probe's block has
+#     closed (dedent below the probe line);
+#   * text inside string literals and comments.
+#
+# THE FIX: look the key up once and branch on the result (for an f64-valued
+# Dict under native codegen, first check the `.get()` miss gap listed in
+# doc/07_guide/language/dict_native_pitfalls.md):
+#   `if val v = R.get(K): ...` or `match R.get(K): case Some(v): ...`.
+#
+# UNRESOLVED (source pattern, no types): the receiver's type (on an array,
+# `contains(v)` followed by `xs[v]` is not the same key space), whether the
+# lookup has effects, and aliasing between the receiver and other names.
+#
+# Severity: warning (owner decision 2026-11-28). One pass over the lines;
+# state resets at every function header.
+
+use compiler.semantics.lint.perf_loop_lines.{
+    PerfLineFinding, perf_line_snapshot, perf_line_indent, perf_line_code,
+    perf_line_is_fn_header, perf_ident_before, perf_call_args_at,
+    perf_assigned_name, perf_declared_name, perf_find, perf_chain_starts_at
+}
+
+pub fn duplicate_lookup_probe_names() -> [text]:
+    [".has(", ".contains_key(", ".has_key(", ".contains("]
+
+pub fn duplicate_lookup_mutator_names() -> [text]:
+    [".insert(", ".remove(", ".set(", ".clear("]
+
+# One remembered lookup: receiver, key text, the indent of its line, and
+# whether it was a `.get(` read (true) or a membership probe (false).
+struct DuplicateLookupEntry:
+    receiver: text
+    key: text
+    indent: i64
+    was_get: bool
+
+# (receiver, key) of every `R<name>K)` call of the given method names.
+fn duplicate_lookup_calls(code: text, names: [text]) -> [(text, text)]:
+    var out: [(text, text)] = []
+    for name in names:
+        var at = perf_find(code, name, 0)
+        while at >= 0:
+            val receiver = perf_ident_before(code, at)
+            val key = perf_call_args_at(code, at + name.byte_len() - 1)
+            if receiver != "" and key != "":
+                out.push((receiver, key))
+            at = perf_find(code, name, at + 1)
+    out
+
+# True when the line reads `R[K]` as a whole receiver chain. A write
+# `R[K] = v` never reaches here: `duplicate_lookup_mutates` drops the entry
+# for that line first.
+fn duplicate_lookup_index_read(code: text, receiver: text, key: text) -> bool:
+    val at = perf_find(code, receiver + "[" + key + "]", 0)
+    at >= 0 and perf_chain_starts_at(code, at)
+
+# True when the line may change what `receiver` holds.
+fn duplicate_lookup_mutates(code: text, receiver: text) -> bool:
+    if perf_assigned_name(code) == receiver or perf_declared_name(code) == receiver:
+        return true
+    for name in duplicate_lookup_mutator_names():
+        if perf_find(code, receiver + name, 0) >= 0:
+            return true
+    val write = perf_find(code, receiver + "[", 0)
+    if write >= 0:
+        val close = perf_find(code, "]", write)
+        if close > write:
+            val after = code.substring(close + 1, code.byte_len()).trim()
+            if after.starts_with("=") and not after.starts_with("=="):
+                return true
+    false
+
+fn duplicate_lookup_finding(receiver: text, key: text, line_num: i64) -> PerfLineFinding:
+    PerfLineFinding(
+        "PERF-LOOKUP-001",
+        "`{receiver}` is looked up twice for key `{key}`: the second lookup repeats the hash or scan of the first (source pattern; receiver type, lookup effects and aliasing unresolved)",
+        "look the key up once and branch on the result: `if val v = {receiver}.get({key}):` or `match {receiver}.get({key}): case Some(v): ...`; for an f64-valued Dict under native codegen, check the .get() miss gap in doc/07_guide/language/dict_native_pitfalls.md first",
+        line_num)
+
+pub fn check_duplicate_lookup(source: text, file_path: text) -> [PerfLineFinding]:
+    """Report PERF-LOOKUP-001 for a second lookup of a probed or read key."""
+    val _ = file_path
+    var findings: [PerfLineFinding] = []
+    var seen: [DuplicateLookupEntry] = []
+    for cl in perf_line_snapshot(source).lines:
+        val code = perf_line_code(cl.raw)
+        if code.trim() == "":
+            continue
+        if perf_line_is_fn_header(code):
+            seen = []
+            continue
+        val indent = perf_line_indent(cl.raw)
+        # Forget lookups whose block has closed, and lookups this line can
+        # invalidate (receiver mutated, key name reassigned).
+        val assigned = perf_assigned_name(code)
+        var live: [DuplicateLookupEntry] = []
+        for entry in seen:
+            if indent < entry.indent:
+                continue
+            if duplicate_lookup_mutates(code, entry.receiver):
+                continue
+            if assigned != "" and assigned == entry.key:
+                continue
+            live.push(entry)
+        seen = live
+        # A read of a remembered key is the duplicate.
+        val gets = duplicate_lookup_calls(code, [".get("])
+        var reported = false
+        for entry in seen:
+            if reported:
+                break
+            for g in gets:
+                if g.0 == entry.receiver and g.1 == entry.key:
+                    findings.push(duplicate_lookup_finding(entry.receiver, entry.key, cl.line_num))
+                    reported = true
+            if not reported and not entry.was_get and duplicate_lookup_index_read(code, entry.receiver, entry.key):
+                findings.push(duplicate_lookup_finding(entry.receiver, entry.key, cl.line_num))
+                reported = true
+        # Remember this line's probes and reads for the lines that follow.
+        for p in duplicate_lookup_calls(code, duplicate_lookup_probe_names()):
+            seen.push(DuplicateLookupEntry(receiver: p.0, key: p.1, indent: indent, was_get: false))
+        for g in gets:
+            seen.push(DuplicateLookupEntry(receiver: g.0, key: g.1, indent: indent, was_get: true))
+    findings
