@@ -11,7 +11,8 @@ use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.nogc_sync_mut.io_runtime.{file_copy, file_hash_sha256_or_empty}
 use compiler.driver.cache.incremental_rebuild_plan_v1.{incremental_link_decision_v1}
 use compiler.driver.driver_aot_native_output.{driver_native_source_interface_text}
-use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_deps_read_v1}
+use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_deps_read_v1,
+    native_file_worker_source_path_record_v1}
 use compiler.driver.driver_build.native_file_worker_reuse_v1.{FileWorkerReuseRowV1, file_worker_reuse_encode_v1}
 use compiler.driver.driver_build.native_file_worker_incremental_v1.{FileWorkerIncRowV1,
     file_worker_inc_manifest_encode_v2,
@@ -193,12 +194,18 @@ pub fn file_worker_inc_finish_v1(dir: text, producer: text, mir_queue: text, hir
             prev_output = out_digest
     val inventory = file_read("{mir_queue}/inventory").split("\n")
     var rows: [FileWorkerIncRowV1] = []
+    var recorded_paths: Dict<text, bool> = {}
     var i = 1
     while i < inventory.len():
         val name = inventory[i]
         i = i + 1
         if name == "":
             continue
+        val path_record = native_file_worker_source_path_record_v1(mir_queue, name)
+        val source_path = if file_exists(path_record): file_read(path_record) else: name
+        if recorded_paths.contains_key(source_path) or not selected_source_digests.contains_key(source_path):
+            return fallback
+        recorded_paths[source_path] = true
         val sc = _sidecar_v1(mir_queue, name)
         var cached = ""
         var digest = "objectless"
@@ -213,17 +220,16 @@ pub fn file_worker_inc_finish_v1(dir: text, producer: text, mir_queue: text, hir
             if file_exists(pending_path):
                 val _pending_dropped = file_delete(pending_path)
             return fallback
-        val deps = native_file_worker_deps_read_v1(hir_queue, name)
-        val known = deps.is_ok() and file_exists(name)
+        val deps = native_file_worker_deps_read_v1(hir_queue, source_path)
+        val known = deps.is_ok() and file_exists(source_path)
         val imports: [text] = if deps.is_ok(): deps.unwrap() else: []
-        val source_digest = file_worker_inc_source_digest_v1(name)
-        if not selected_source_digests.contains_key(name) or
-                source_digest == "" or source_digest != selected_source_digests[name]:
+        val source_digest = file_worker_inc_source_digest_v1(source_path)
+        if source_digest == "" or source_digest != selected_source_digests[source_path]:
             return fallback
-        val macro_candidate = macro_forward_candidate_capture_v1(name, tldr_root, source_digest)
-        rows = rows.push(FileWorkerIncRowV1(path: name,
+        val macro_candidate = macro_forward_candidate_capture_v1(source_path, tldr_root, source_digest)
+        rows = rows.push(FileWorkerIncRowV1(path: source_path,
             source_digest: source_digest,
-            iface_digest: file_worker_inc_iface_digest_v1(name), imports_known: known,
+            iface_digest: file_worker_inc_iface_digest_v1(source_path), imports_known: known,
             imports: imports, object_digest: digest, cached_object: cached,
             functions: sc[1].to_i64() ?? 0, statics: sc[2].to_i64() ?? 0, capsule: sc[3],
             macro_candidate: macro_candidate))
