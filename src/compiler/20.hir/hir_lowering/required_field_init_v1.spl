@@ -282,6 +282,8 @@ class RequiredInitCollectorV1:
     # expression is the operand of an `await`.
     pending_class: Dict<i64, RequiredInitClassV1> = {}
     pending_names: Dict<i64, [text]> = {}
+    # Map each local alias to the original construction symbol.
+    pending_origins: Dict<i64, i64> = {}
     awaited_operand_next: bool = false
     # Pending fields already awaited by a dominating top-level statement of the
     # function body: a phase cell is write-once, so they stay ready.
@@ -467,8 +469,8 @@ class RequiredInitCollectorV1:
             case HirExprKind.Await(inner):
                 match inner.kind:
                     case HirExprKind.Field(base, field_name, _):
-                        val id = self.local_symbol_of(base)
-                        if id >= 0 and self.pending_class.contains_key(id):
+                        val id = self.pending_origin_of(base)
+                        if id >= 0 and required_init_contains_v1(self.pending_names[id], field_name):
                             var names: [text] = []
                             if self.ready_names.contains_key(id):
                                 names = self.ready_names[id]
@@ -491,6 +493,12 @@ class RequiredInitCollectorV1:
             case HirExprKind.Var(symbol): symbol.id
             case HirExprKind.NamedVar(symbol, _): symbol.id
             case _: -1
+
+    fn pending_origin_of(e: HirExpr) -> i64:
+        val local_id = self.local_symbol_of(e)
+        if self.pending_origins.contains_key(local_id):
+            return self.pending_origins[local_id]
+        -1
 
 impl HirVisitor for RequiredInitCollectorV1:
     me on_expr(node: HirExpr):
@@ -525,12 +533,11 @@ impl HirVisitor for RequiredInitCollectorV1:
                 if self.awaited_operand_next:
                     self.awaited_operand_next = false
                     return
-                val local_id = self.local_symbol_of(base)
-                if local_id >= 0 and self.pending_class.contains_key(local_id) and
-                        required_init_contains_v1(self.pending_names[local_id], field_name) and
-                        not (self.ready_names.contains_key(local_id) and
-                             required_init_contains_v1(self.ready_names[local_id], field_name)):
-                    val cls = self.pending_class[local_id]
+                val origin = self.pending_origin_of(base)
+                if origin >= 0 and required_init_contains_v1(self.pending_names[origin], field_name) and
+                        not (self.ready_names.contains_key(origin) and
+                             required_init_contains_v1(self.ready_names[origin], field_name)):
+                    val cls = self.pending_class[origin]
                     self.report(E_ATTR_NOT_READY, cls, field_name, node.span,
                         "`{cls.name}.{field_name}` is bound to an async producer and is read here without `await`; it is not proven ready",
                         [required_init_fix_v1("required_init:await:{field_name}",
@@ -543,18 +550,20 @@ impl HirVisitor for RequiredInitCollectorV1:
         match node.kind:
             case HirStmtKind.Let(symbol, _, init):
                 val found = self.pending_fields_of_call(init)
-                self.pending_class.remove(symbol.id)
-                self.ready_names.remove(symbol.id)
                 if val cls = found.0:
                     if found.1.len() > 0:
                         self.pending_class[symbol.id] = cls
                         self.pending_names[symbol.id] = found.1
+                        self.pending_origins[symbol.id] = symbol.id
+                else:
+                    val origin = self.pending_origin_of(init)
+                    if origin >= 0:
+                        self.pending_origins[symbol.id] = origin
             case HirStmtKind.Assign(target, _, _):
-                # Rebinding the local replaces the pending value.
+                # Rebinding this local leaves the old value visible through its aliases.
                 val target_id = self.local_symbol_of(target)
                 if target_id >= 0:
-                    self.pending_class.remove(target_id)
-                    self.ready_names.remove(target_id)
+                    self.pending_origins.remove(target_id)
             case _: ()
 
     me on_type(node: HirType):
@@ -651,6 +660,9 @@ pub fn hir_required_field_init_check_with_imports_v1(module_name: text, module_p
             i = i - 1
     for f in order:
         collector.in_me_method = f.is_mutable
+        collector.pending_class = {}
+        collector.pending_names = {}
+        collector.pending_origins = {}
         collector.ready_names = {}
         for stmt in f.body.stmts:
             hir_visit_stmt(stmt, collector)
