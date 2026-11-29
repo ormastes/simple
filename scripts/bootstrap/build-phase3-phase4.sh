@@ -833,6 +833,16 @@ case "$PHASE" in
     [ -x "$P3A_BIN" ] || { echo 'ERROR: standalone P3b requires an executable P3a' >&2; exit 2; }
     . "$SCRIPT_DIR/../check/lib/bootstrap-stage3/authority.shs"
     [ "$(bootstrap_stage3_hash_file "$P3A_BIN")" = "$P3A_SHA256" ] || { echo 'ERROR: P3a digest mismatch before build' >&2; exit 2; }
+    # A dynlib P3a's compiler code lives in its $ORIGIN libsimple*.so, which
+    # --p3a-sha256 (thin exe bytes) does not cover: pin them for the build.
+    p3a_dynlib_digests() {
+      for p3a_lib in "$(dirname -- "$P3A_BIN")"/libsimple*.so "$(dirname -- "$P3A_BIN")"/lib/libsimple*.so; do
+        [ -f "$p3a_lib" ] || continue
+        p3a_lib_digest=$(bootstrap_stage3_hash_file "$p3a_lib") || return 1
+        printf '%s %s\n' "$p3a_lib_digest" "$p3a_lib"
+      done
+    }
+    p3a_dynlibs_before=$(p3a_dynlib_digests) || { echo 'ERROR: P3a dynlib digest unavailable' >&2; exit 2; }
     # An explicit output outside the fresh root could overwrite the producer.
     [ "$P3B_BIN" = "$P3B_DIR/simple${EXE_EXT}" ] || { echo 'ERROR: standalone P3b output must remain in its fresh build root' >&2; exit 2; }
     if [ -n "$P3B_CACHE_FROM" ]; then
@@ -851,6 +861,7 @@ case "$PHASE" in
     fi
     run_stage3_step "P3b" "$P3A_BIN" "$P3B_DIR" "$P3B_BIN" "stage3-b"
     [ "$(bootstrap_stage3_hash_file "$P3A_BIN")" = "$P3A_SHA256" ] || { echo 'ERROR: P3a changed during build' >&2; exit 2; }
+    [ "$(p3a_dynlib_digests)" = "$p3a_dynlibs_before" ] || { echo 'ERROR: P3a dynlib changed during build' >&2; exit 2; }
     ;;
   p3)
     run_stage3_step "P3a" "$P2_BIN" "$P3A_DIR" "$P3A_BIN" "stage3-a"
