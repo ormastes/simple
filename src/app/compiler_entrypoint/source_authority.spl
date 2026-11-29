@@ -247,19 +247,11 @@ pub fn compiler_source_authority_acquire_v1(
         inventory_trace_cost_emit_v1(trace_token, cost)
         return compiler_source_authority_invalid_v1(refresh.reason)
     val snapshot_started = scv_cost_now_v1(cost)
-    # Ancestor metadata above narrow routing selectors is part of the frozen
-    # input, while the original source_roots retain their routing identity.
-    # Read the already sealed generation; never probe live existence here.
-    val manifest_selectors = compiler_source_authority_manifest_selectors_admit_v1(
-        cache_root, selectors, refresh.inventory_digest, refresh.inventory_generation)
-    if manifest_selectors.is_err():
-        inventory_trace_cost_emit_v1(trace_token, cost)
-        return compiler_source_authority_invalid_v1(manifest_selectors.unwrap_err())
-    # Both selector expansion and snapshot materialization use the immutable
-    # digest returned by this refresh. A concurrent CURRENT publication may
-    # proceed independently.
+    # Freeze existing ancestor manifests alongside the narrow routing selectors.
+    # Selection and snapshot creation use one authenticated inventory generation.
     val snapshot = scv_compile_snapshot_acquire_cost_v2(
-        root, cache_root, manifest_selectors.unwrap(), cost, refresh.inventory_digest)
+        root, cache_root, selectors, cost, refresh.inventory_digest,
+        refresh.inventory_generation, compiler_source_authority_manifest_candidates_v1(selectors))
     if cost.is_some(): cost!.snapshot_ns = scv_cost_elapsed_v1(cost, snapshot_started)
     if not snapshot.valid:
         inventory_trace_cost_emit_v1(trace_token, cost)
@@ -381,34 +373,21 @@ pub fn compiler_source_authority_visibility_maps_v1(root: text,
 
 export compiler_source_authority_visibility_maps_v1
 
-# Only canonical directory-complete event families can supply negative sibling
-# observations today. Extra-family selectors need a durable coverage receipt.
 pub fn compiler_source_authority_manifest_selectors_v1(selectors: [text],
         inventory: CompileSourceInventoryV1) -> [text]:
-    _compiler_source_authority_manifest_selectors_v1(selectors, inventory, false)
-
-fn _compiler_source_authority_inventory_contains_v1(
-        inventory: CompileSourceInventoryV1, identity: text) -> bool:
-    var low = 0
-    var high = inventory.entries.len()
-    while low < high:
-        val middle = low + (high - low) / 2
-        val order = compile_source_inventory_identity_cmp_v1(
-            inventory.entries[middle].source_identity, identity)
-        if order == 0: return true
-        if order < 0:
-            low = middle + 1
-        else:
-            high = middle
-    false
-
-fn _compiler_source_authority_manifest_selectors_v1(selectors: [text],
-        inventory: CompileSourceInventoryV1, ordered: bool) -> [text]:
     var present: Dict<text, bool> = {}
-    if not ordered:
-        for entry in inventory.entries: present[entry.source_identity] = true
+    for entry in inventory.entries: present[entry.source_identity] = true
     var selected: [text] = []
     for selector in selectors: selected.push(selector)
+    for candidate in compiler_source_authority_manifest_candidates_v1(selectors):
+        if present.contains_key(candidate) and not selected.contains(candidate):
+            selected.push(candidate)
+    selected
+
+# Only canonical directory-complete event families can supply negative sibling
+# observations today. Extra-family selectors need a durable coverage receipt.
+fn compiler_source_authority_manifest_candidates_v1(selectors: [text]) -> [text]:
+    var candidates: [text] = []
     for selector in selectors:
         val family = compiler_inventory_family_v1(selector)
         if family == "": continue
@@ -418,30 +397,9 @@ fn _compiler_source_authority_manifest_selectors_v1(selectors: [text],
         while parts.len() > 0:
             val directory = parts.join("/")
             val candidate = directory + "/__init__.spl"
-            val exists = if ordered:
-                _compiler_source_authority_inventory_contains_v1(inventory, candidate)
-            else:
-                present.contains_key(candidate)
-            if exists and not selected.contains(candidate):
-                selected.push(candidate)
+            if not candidates.contains(candidate): candidates.push(candidate)
             if directory == family: break
             parts = parts.slice(0, parts.len() - 1)
-    selected
-
-fn compiler_source_authority_manifest_selectors_admit_v1(cache_root: text, selectors: [text],
-        digest: text, generation: i64) -> Result<[text], text>:
-    var needs_manifest = false
-    for selector in selectors:
-        if compiler_inventory_family_v1(selector) != "":
-            needs_manifest = true
-    if not needs_manifest: return Ok(selectors)
-    val opened = compile_source_inventory_read_admitted_digest_v1(cache_root, digest)
-    if not opened.valid or not opened.inventory.? or opened.digest != digest or
-            opened.inventory!.generation != generation:
-        return Err("visibility-manifest-selector-generation-invalid")
-    # Decoding authenticated inventory also enforces strictly increasing
-    # identities. Probe the few requested ancestors without building a map
-    # of all source paths.
-    Ok(_compiler_source_authority_manifest_selectors_v1(selectors, opened.inventory!, true))
+    candidates
 
 export compiler_source_authority_manifest_selectors_v1

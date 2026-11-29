@@ -35,7 +35,7 @@ use std.scv.store.{
     scv_content_id_for_u8, scv_write_text
 }
 use std.scv.compile_source_inventory.{
-    CompileSourceInventoryEntryV1, compile_source_inventory_read_current_v1,
+    CompileSourceInventoryEntryV1, CompileSourceInventoryV1, compile_source_inventory_read_current_v1,
     compile_source_inventory_read_admitted_digest_v1,
     compile_source_inventory_plain_checkout_v1,
     compile_source_inventory_snapshot_cache_root_v1,
@@ -135,19 +135,44 @@ fn scv_compile_snapshot_physical_source_owned_v1(root: text, resolved: text) -> 
             return false
     true
 
+fn scv_compile_snapshot_inventory_contains_v1(inventory: CompileSourceInventoryV1, identity: text) -> bool:
+    var low = 0
+    var high = inventory.entries.len()
+    while low < high:
+        val middle = low + (high - low) / 2
+        val order = compile_source_inventory_identity_cmp_v1(
+            inventory.entries[middle].source_identity, identity)
+        if order == 0: return true
+        if order < 0:
+            low = middle + 1
+        else:
+            high = middle
+    false
+
 fn scv_compile_snapshot_inventory_entries_v1(
-    root: text, cache_root: text, source_roots: [text], admitted_digest: text = ""
+    root: text, cache_root: text, source_roots: [text], admitted_digest: text,
+    admitted_generation: i64, manifest_candidates: [text]
 ) -> [CompileSourceInventoryEntryV1]?:
     val admitted = if admitted_digest == "":
         compile_source_inventory_read_current_v1(cache_root)
     else:
         compile_source_inventory_read_admitted_digest_v1(cache_root, admitted_digest)
-    if not admitted.valid:
+    if not admitted.valid or not admitted.inventory.?:
         return nil
+    val inventory = admitted.inventory!
+    if admitted_generation >= 0 and inventory.generation != admitted_generation:
+        return nil
+    # The authenticated decoder enforces ascending source identities. Add only
+    # manifests that exist in the same inventory used for snapshot selection.
+    var roots: [text] = []
+    for source_root in source_roots: roots.push(source_root)
+    for manifest in manifest_candidates:
+        if not roots.contains(manifest) and scv_compile_snapshot_inventory_contains_v1(inventory, manifest):
+            roots.push(manifest)
     val platform = if host_is_windows_host(): "windows" else: "posix"
     val checkout_prefix = root + "/"
     var selectors: [(text, text)] = []
-    for source_root in source_roots:
+    for source_root in roots:
         val candidate = scv_compile_snapshot_source_candidate_for_v1(root, source_root, platform)
         if candidate == "": return nil
         val logical = scv_compile_snapshot_plain_path_v1(candidate)
@@ -164,7 +189,7 @@ fn scv_compile_snapshot_inventory_entries_v1(
         val relative = logical[checkout_prefix.len():]
         selectors.push((relative, relative + "/"))
     var entries: [CompileSourceInventoryEntryV1] = []
-    for entry in admitted.inventory!.entries:
+    for entry in inventory.entries:
         if not scv_worktree_path_safe(entry.source_identity):
             return nil
         if not scv_compile_snapshot_matches_selector_v1(entry.source_identity, selectors):
@@ -779,16 +804,16 @@ fn scv_compile_snapshot_acquire_v2(
 
 fn scv_compile_snapshot_acquire_cost_v2(
     root: text, cache_root: text, source_roots: [text], cost: ScvCompileCostV1?,
-    admitted_digest: text = ""
+    admitted_digest: text = "", admitted_generation: i64 = -1, manifest_candidates: [text] = []
 ) -> ScvCompileSnapshotV1:
     # A caller that refreshed inventory can retain its generation through
     # snapshot selection. The reader still authenticates that generation.
     scv_compile_snapshot_acquire_layout_cost_v1(root, cache_root, source_roots,
-        cost, 2, admitted_digest)
+        cost, 2, admitted_digest, admitted_generation, manifest_candidates)
 
 fn scv_compile_snapshot_acquire_layout_cost_v1(
     root: text, cache_root: text, source_roots: [text], cost: ScvCompileCostV1?, layout: i64,
-    admitted_digest: text = ""
+    admitted_digest: text = "", admitted_generation: i64 = -1, manifest_candidates: [text] = []
 ) -> ScvCompileSnapshotV1:
     if layout != 1 and layout != 2:
         return scv_compile_snapshot_invalid_v1("snapshot-layout-unsupported")
@@ -804,7 +829,7 @@ fn scv_compile_snapshot_acquire_layout_cost_v1(
             not (cache_rel == "build/scv" or cache_rel == ".simple/scv")):
         return scv_compile_snapshot_invalid_v1("snapshot-cache-root-not-owned")
     val entries = scv_compile_snapshot_inventory_entries_v1(
-        canonical_root, owned_cache_root, source_roots, admitted_digest)
+        canonical_root, owned_cache_root, source_roots, admitted_digest, admitted_generation, manifest_candidates)
     if entries == nil:
         return scv_compile_snapshot_invalid_v1("snapshot-inventory-unavailable")
     if entries!.len() == 0:
