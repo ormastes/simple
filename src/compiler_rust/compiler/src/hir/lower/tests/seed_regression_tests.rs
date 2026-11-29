@@ -163,7 +163,7 @@ fn stage2_map_placeholder_uses_collection_element_owner() {
 
 #[test]
 fn result_map_placeholder_uses_ok_payload_owner() {
-    let source = "struct Decoy:\n    filler: i64\n    roots: [i64]\n\nstruct StorageRootResolution:\n    roots: text\n\nenum Result<T, E>:\n    Ok(T)\n    Err(E)\n\nfn inspect() -> Result<StorageRootResolution, text>:\n    Result.Ok(StorageRootResolution(roots: \"ok\"))\n\nfn probe():\n    inspect().map(_.roots)\n";
+    let source = "struct Decoy:\n    filler: i64\n    roots: [i64]\n\nstruct StorageRootResolution:\n    roots: text\n\nfn inspect() -> Result<StorageRootResolution, text>:\n    Ok(StorageRootResolution(roots: \"ok\"))\n\nfn probe():\n    inspect().map(_.roots)\n";
     let module = parse_and_lower(source).expect("Result.map(_.roots) must lower");
     let function = module.functions.iter().find(|f| f.name == "probe").unwrap();
     let body = format!("{:?}", function.body);

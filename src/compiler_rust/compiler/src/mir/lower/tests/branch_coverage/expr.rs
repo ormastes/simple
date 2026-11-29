@@ -300,7 +300,7 @@ fn try_on_result_lowers_to_enum_payload_not_generic_unwrap() {
 #[test]
 fn try_on_result_alias_lowers_to_enum_payload_not_generic_unwrap() {
     let mir = compile_to_mir(
-        "enum Result<T, E>:\n    Ok(T)\n    Err(E)\n\ntype BrowserResult = Result\n\nfn mk() -> BrowserResult<i64, text>:\n    return Ok(7)\n\nfn test() -> i64:\n    return mk()?\n",
+        "type BrowserResult<T, E> = Result<T, E>\n\nfn mk() -> BrowserResult<i64, text>:\n    return Ok(7)\n\nfn test() -> i64:\n    return mk()?\n",
     )
     .unwrap();
     assert!(has_inst(&mir, |i| {

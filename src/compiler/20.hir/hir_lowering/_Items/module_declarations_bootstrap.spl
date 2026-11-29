@@ -53,7 +53,90 @@ fn unannotated_dict_global_type(value: Expr, span: Span) -> HirType?:
             Some(HirType(kind: HirTypeKind.Dict(HirType(kind: HirTypeKind.Any, span: span), HirType(kind: HirTypeKind.Any, span: span)), span: span))
         case _: None
 
+fn hir_is_builtin_type_name(name: text) -> bool:
+    """Built-in type names derived from the compiler primitive and semantic
+    type tables (20.hir/hir_lowering/types.spl and Rust TypeRegistry::new()).
+    Declaring a user type with any of these names is a compile error per
+    owner decision 2026-11-29."""
+    match name:
+        case "void" | "Void" | "bool" | "Bool": true
+        case "i8" | "i16" | "i32" | "i64" | "int" | "Int": true
+        case "u8" | "u16" | "u32" | "u64": true
+        case "f16" | "f32" | "f64" | "float" | "Float": true
+        case "str" | "Str" | "text" | "String": true
+        case "nil" | "Nil" | "any" | "Any" | "char": true
+        case "unit" | "usize" | "isize" | "u128" | "i128": true
+        case "Option" | "Result" | "Dict" | "Self": true
+        case _: false
+
+fn hir_is_canonical_stdlib_builtin_definition(filename: text, name: text) -> bool:
+    val norm = filename.replace("\\", "/")
+    if name == "Option":
+        return norm.ends_with("core/option.spl") or norm.ends_with("core.option")
+    if name == "Result":
+        return norm.ends_with("core/result.spl") or norm.ends_with("core.result")
+    if name == "text":
+        return norm.ends_with("core/string_core.spl") or norm.ends_with("core.string_core")
+    false
+
 impl HirLowering:
+    me check_not_builtin_type_name(kind: text, name: text, span: Span):
+        if not hir_is_builtin_type_name(name):
+            return
+        if hir_is_canonical_stdlib_builtin_definition(self.module_filename, name):
+            return
+        self.error("cannot declare {kind} `{name}`: `{name}` is a built-in type name and cannot be shadowed", span)
+
+    me validate_user_type_declarations_v1(module: ParserModule):
+        val decl_span = Span.empty()
+        val module_classes = module.classes
+        var cls_keys = module_classes.keys()
+        cls_keys.sort()
+        var idx = 0
+        while idx < cls_keys.len():
+            self.check_not_builtin_type_name("class", cls_keys[idx], decl_span)
+            idx = idx + 1
+
+        val module_structs = module.structs
+        var str_keys = module_structs.keys()
+        str_keys.sort()
+        idx = 0
+        while idx < str_keys.len():
+            self.check_not_builtin_type_name("struct", str_keys[idx], decl_span)
+            idx = idx + 1
+
+        val module_enums = module.enums
+        var enum_keys = module_enums.keys()
+        enum_keys.sort()
+        idx = 0
+        while idx < enum_keys.len():
+            self.check_not_builtin_type_name("enum", enum_keys[idx], decl_span)
+            idx = idx + 1
+
+        val module_bitfields = module.bitfields
+        var bf_keys = module_bitfields.keys()
+        bf_keys.sort()
+        idx = 0
+        while idx < bf_keys.len():
+            self.check_not_builtin_type_name("bitfield", bf_keys[idx], decl_span)
+            idx = idx + 1
+
+        val module_traits = module.traits
+        var trait_keys = module_traits.keys()
+        trait_keys.sort()
+        idx = 0
+        while idx < trait_keys.len():
+            self.check_not_builtin_type_name("trait", trait_keys[idx], decl_span)
+            idx = idx + 1
+
+        val module_type_aliases = module.type_aliases
+        var alias_keys = module_type_aliases.keys()
+        alias_keys.sort()
+        idx = 0
+        while idx < alias_keys.len():
+            self.check_not_builtin_type_name("type", alias_keys[idx], decl_span)
+            idx = idx + 1
+
     me bootstrap_flat_error_expr(kind_label: text, index: i64, span: Span) -> HirExpr:
         # Mirror flat_bridge_report_unhandled_node's fail-closed policy: record
         # a real lowering diagnostic and return an explicit unsupported marker,

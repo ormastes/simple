@@ -206,6 +206,14 @@ pub enum LowerError {
         /// All collected warnings (for detailed diagnostics)
         all_warnings: MemoryWarningCollector,
     },
+
+    /// Declaring a user type (`struct`, `class`, `enum`, `trait`, `type` alias,
+    /// etc.) with a built-in type name (owner decision 2026-11-29).
+    #[error("SIMPLE_JIT_STRICT: cannot declare {kind} `{name}`: `{name}` is a built-in type name and cannot be shadowed")]
+    BuiltinTypeRedeclaration {
+        kind: &'static str,
+        name: String,
+    },
 }
 
 pub type LowerResult<T> = Result<T, LowerError>;

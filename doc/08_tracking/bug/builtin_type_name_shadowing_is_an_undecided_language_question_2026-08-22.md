@@ -1,13 +1,9 @@
-# `struct text:` shadowing the built-in string — undecided language question
-## Open 2026-09-16 — needs owner triage
+# `struct text:` shadowing the built-in string — resolved by owner decision 2026-11-29
+## Status: FIX-IMPLEMENTED-VERIFICATION-PENDING (owner decision 2026-11-29)
 
-Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
-evidence found in the body. This is bookkeeping, not verification.
-
-**Status:** OPEN — needs a language decision, not a compiler patch.
+**Status:** FIX-IMPLEMENTED-VERIFICATION-PENDING — implemented per owner decision 2026-11-29; Rust seed rebuilt and verified, pure-Simple HIR guard implemented and unit-tested, full self-hosted rebuild verification pending.
 **Found:** 2026-08-22, during the `cargo test` seed backlog triage
 (`doc/08_tracking/test/seed_cargo_test_backlog_2026-08-21.md`, cluster 32).
-**Blocks:** 3 red tests, deliberately left red (listed below).
 
 ## The defect that is real and undisputed
 
@@ -136,4 +132,25 @@ still belongs to a language ruling, not a patch. Status stays OPEN.
 No code change this lane; per the record header this is an undecided language
 question (shadowing the built-in string type), not a compiler patch. Needs the
 language-owner decision the record calls for.
+
+---
+
+## Resolution 2026-11-29 (owner decision 2026-11-29)
+
+Owner decision 2026-11-29: declaring a user type (`struct`, `class`, `enum`, `trait`, `bitfield`, `mixin`, `actor`, or `type` alias) whose name is a built-in type name (derived from `TypeRegistry::new()` plus built-in semantic type names `unit`, `usize`, `isize`, `u128`, `i128`, `Option`, `Result`, `Dict`, `Self`) is a compile ERROR with a clear diagnostic in both front ends, with canonical stdlib exemptions for `Option` (`core/option.spl`), `Result` (`core/result.spl`), and `text` (`core/string_core.spl`).
+
+### Changes implemented
+- **Rust seed (`src/compiler_rust/compiler/src/hir/`):**
+  - Added `TypeRegistry::is_builtin_type_name` in `type_registry.rs` derived from `TypeRegistry::new().name_to_id` plus `unit`, `usize`, `isize`, `u128`, `i128`, `Option`, `Result`, `Dict`, `Self`.
+  - Added `LowerError::BuiltinTypeRedeclaration` (`SIMPLE_JIT_STRICT: cannot declare {kind} \`{name}\`: \`{name}\` is a built-in type name and cannot be shadowed`) in `error.rs`.
+  - Added `Lowerer::check_not_builtin_type_name` and `Lowerer::validate_user_type_declarations` in `type_registration.rs` and wired them into `module_lowering/module_pass.rs` (`lower_module_with_return_types`, `lower_module_with_warnings`, `register_declarations_from_node`) and each `register_*` entry point, exempting `core/option.spl`, `core/result.spl`, and `core/string_core.spl`.
+- **Pure-Simple compiler (`src/compiler/20.hir/`):**
+  - Added `hir_is_builtin_type_name`, `hir_is_canonical_stdlib_builtin_definition`, `check_not_builtin_type_name`, and `validate_user_type_declarations_v1` in `src/compiler/20.hir/hir_lowering/_Items/module_declarations_bootstrap.spl`, invoked at the top of `lower_module` in `module_build.spl`.
+- **Tree-wide cleanup & tests:**
+  - Renamed existing violations: `trait Float` -> `trait SimdFloat` across `src/lib/*/simd/`, `pub struct Bool` -> `pub struct BoolVal` across `src/lib/*/ndarray/`, `src/lib/*/df/`, and scilib/df specs (preserving `DType.Bool`), removed redundant local `enum Result` placeholders in `src/compiler/30.types/const_key_validator.spl` and `src/compiler_rust/lib/std/src/spec/mode_runner.spl`, updated `src/type/simple_lang/Bool.spl`, and updated test fixtures (`seed_parity_scalar_type_names_spec.spl`, `enum_owner_full_closure_shapes_spec.spl`, `erased_receiver_index_of.spl`, `user_option_enum_match/main.spl`, `native_match_enum_payload/*.spl`, `type_aliases_spec.spl`, `generics_spec.spl`, `struct_defaults_system_spec.spl`, `direct_elf_spec.spl`).
+  - Updated the 3 affected Rust tests (`hir::lower::tests::expression_tests`, `mir::lower::tests::branch_coverage::calls`) and added Rust + `.spl` regression tests (`test/01_unit/compiler/hir/builtin_type_name_shadowing_spec.spl`).
+
+### Verification status
+- Status is `fix-implemented-verification-pending` because full self-hosted stage rebuild/verification is pending outside this Rust-seed lane.
+
 
