@@ -205,3 +205,19 @@ folds \`is_entry\`, but the conservative exclusion is intentional upstream).
 Cross-worktree warm-hit measurement: still owed (needs a Linux host or a
 non-hung pure-Simple native lane); this record's acceptance gate is now green
 in all four scenarios on the Rust engine.
+
+## 2026-11-29 p3-wd — gate repaired for the stricter seed; green again
+
+The INTERFACE scenario regressed to a no-receipt MISMATCH because the fixture's dependents still
+called `leaf_val()` after the leaf became `leaf_val(bias: i64)`: the seed now rejects that
+(missing required argument) at compile time, so no `[native-incremental]` line was printed. The
+cache was not at fault. The gate now adds a trailing defaulted parameter (`bias: i64 = 0`), a
+real interface change that compiles. Run (Windows, Rust engine, seed
+`C:/dev/lanes/p3-wb-target/release/simple.exe`, llvm-mingw on PATH):
+
+```
+cold build: 0 reused / 7 rebuilt OK;  no change: 6/1 OK;  leaf BODY edit: 5/2 OK;
+leaf INTERFACE edit: 1 reused / 6 rebuilt OK
+PASS — 4 scenario(s) checked, cache invalidates on interface change and reuses otherwise
+```
+Cross-worktree warm-hit measurement remains owed (Linux host).

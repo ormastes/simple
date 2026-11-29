@@ -238,3 +238,10 @@ Full machine-readable report: `build/review/hunk-audit-20261111.sdn`
 were all from the same office-fix campaign as the known
 68596e901bd1 instance — the transplant dropped that campaign nearly
 wholesale, not as a one-off.
+
+## Update 2026-11-29
+
+- **Lane:** 2A (`tracking-clobbers`), audited on `release/1.0.0` (`3a5451c3463`).
+- **Re-measured regeneration count (`4edef8fab8~1` vs `HEAD` across `src/**`):** **90 files / 20,864 lines** below baseline (down from 96 files / 20,852 lines on 2026-11-11, and 458 files / 32,530 lines on 2026-08-27).
+- **Breakdown:** 29 of the 90 are absent at their original paths (post-snapshot refactors/moves such as `40.mono/` absorbed into `50.mir/` and `70.backend/` plugins moved to `src/plugins/`), and 61 are surviving files with fewer lines than `4edef8fab8~1` without a completed per-file refactor-vs-loss disambiguation.
+- **Status:** `open` (partially repaired; final per-file audit over the 61 partial-shrink files remains open).

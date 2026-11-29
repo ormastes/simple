@@ -235,3 +235,11 @@ surface a missing companion rather than to apply cleanly.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 partially repaired per in-file status; remainder needs the restoration lane with compiler/spec verification authority (seed cannot reach a verdict).
+
+## Update 2026-11-29
+
+- **Lane:** 2A (`tracking-clobbers`), audited on `release/1.0.0` (`3a5451c3463`).
+- **Still-absent paths (`4edef8fab8e~1` -> `4edef8fab8e` deletions still absent at `HEAD`):** **289** total (down from 523): `182 doc`, `94 test`, `8 scripts`, `3 src`, `1 .spipe`, `1 examples`. The 3 absent `src/` files are `src/compiler_rust/compiler/tests/process_checked_symbols_registered.rs`, `src/compiler_rust/driver/tests/interpreter_module_global_writeback.rs`, and `src/os/apps/sshd/ssh_exec_status_contract.spl`.
+- **Still-rewound blobs (`HEAD == 4edef8fab8e != 4edef8fab8e~1`):** **360** total (down from 5,801), only **10** in `src/` (down from 324): `renderdoc_vulkan_widget_capture.spl`, `parallel.rs`, `interpreter_async_tests.rs`, `codec.spl`, `bm25.spl`, `inverted_index.spl`, `device_backend.spl`, `web_profile.spl`, `gpu_offload.spl`, `process_stdout_capture.spl`.
+- **Entangled items:** `src/compiler_rust/common/src/engine_receipt.rs`, `src/lib/nogc_sync_mut/spec/in_development.spl`, and `src/runtime/test/rt_transient_heap_scope_selfcheck.c` are now present at `HEAD`.
+- **Status:** `open` (greatly reduced; remaining 10 still-rewound `src/` files and 289 absent paths still lack per-path closure audit).

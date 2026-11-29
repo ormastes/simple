@@ -153,3 +153,11 @@ No code change this lane. Status remains PARTIALLY REPAIRED per the record
 header (one file proven and restored, 14 more needing per-file triage). That
 triage is repo-history repair work outside the P3 tools lane's bounded scope;
 no new evidence this lane.
+
+## Update 2026-11-29
+
+- **Lane:** 2A (`tracking-clobbers`), audited on `release/1.0.0` (`3a5451c3463`).
+- **Repo-wide 81 gutted files (`0 added, >20 deleted` in `e274cd33719`):** 28 restored to `e274cd33719^`, 40 modified since, 4 absent, and **9 still byte-identical to `e274cd33719`** (`examples/09_embedded/simpleos_nvme_fw/fw/durability_check.spl`, `src/app/llm_caret/claude_full/query.spl`, `src/os/kernel/arch/arm64/ramfb.spl`, `src/os/libc/simpleos_process_wait.c`, `src/os/libc/simpleos_string_ext.c`, `src/os/services/nvfs/core/reflink.spl`, and 3 `.lean` theorem files).
+- **Listed 15 `src/os/compositor/` files:** 3 restored to `e274cd33719^` (`frame_pacer.spl`, `cursor.spl`, `vulkan_present_damage_gate.spl`), 9 modified since, and **3 still byte-identical to `e274cd33719`** (`simple_gui_hosted_wm.spl`, `simple_web_qemu_panel.spl`, `host_services/headless_display_adapter.spl`).
+- **Known `dirty_rect` damage:** `SIMPLE_LIB=src bin/simple test test/01_unit/os/compositor/dirty_rect_spec.spl --mode=interpreter` still reports `outcome=ERROR` (`34 total, 30 passed, 4 failed`; `DIRTY_REGION_MAX_RECTS` / `new_bounded` remain absent from `src/os/compositor/dirty_rect.spl`).
+- **Status:** `open`.

@@ -222,3 +222,17 @@ is a file this work edits — so the transferred verification is clean.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 PARTIALLY FIXED per in-file status (net family green); residue is blocked on the same missing-method API gap as spec_test_loader_impl_method_dispatch. Owner: seed/compiler lane.
+
+## Update 2026-11-29
+
+- **Lane:** `lint-doctest` (`work/p3-app-lint-doctest-20261129`) — **LIVE RE-MEASURED, 1 DOC FIX APPLIED, KEPT OPEN (VISIBILITY RESIDUE)**.
+- **Fix applied:** `src/lib/nogc_async_mut/async/__init__.spl:105` changed `var data_result = nil` to `var data_result: [u8] = []` so the Line 96 async I/O doctest no longer fails with `method len not found on type nil`.
+- **Live `--spl-doctest` verification (`SIMPLE_LIB=src bin/simple test --spl-doctest <file> --timeout 30`):**
+  - `src/lib/nogc_sync_mut/net/__init__.spl`: `13 passed, 0 failed` (also `nogc_async_mut/net/__init__.spl` `13/13`, `gc_async_mut/net/__init__.spl` `13/13`)
+  - `src/lib/nogc_sync_mut/io/buffer.spl`: `1 passed, 0 failed`
+  - `src/lib/nogc_async_mut/async_host/__init__.spl`: `1 passed, 0 failed`
+  - `src/lib/nogc_sync_mut/compress/__init__.spl`: `2 passed, 0 failed` (also `nogc_async_mut/compress/__init__.spl` `2/2`, `gc_async_mut/compress/__init__.spl` `2/2`)
+  - `src/lib/nogc_async_mut/async/__init__.spl`: `4 passed, 1 failed` (was `3 passed, 2 failed`; remaining failure at Line 177 is `private fn block_on of module std.async.runtime is not visible`, not `variable X not found`)
+  - `src/compiler/15.blocks/blocks/error_helpers.spl`: `0 passed, 2 failed` (original `variable i64 not found` no longer reproduces; now fails with `private fn blockerror_parse_at of module compiler.blocks.context is not visible`)
+  - `src/lib/nogc_async_mut/http_server/{cors,csrf,access_log,rate_limit,request_validation,security_headers}.spl`: fail with `private fn <handler> ... is not visible` (cross-module `pub` visibility on handler functions) rather than `variable X not found`.
+- **Status:** `open` -> `open` (original `variable X not found` class is cleared on the recorded targets; remaining doctest failures are cross-module `pub` visibility on `http_server` handlers, `async.runtime.block_on`, and `compiler.blocks.context.blockerror_parse_at`; shard `doc/08_tracking/bug/db/spl_doctest_variable_not_found_class_2026-08-24.sdn` created and sealed).

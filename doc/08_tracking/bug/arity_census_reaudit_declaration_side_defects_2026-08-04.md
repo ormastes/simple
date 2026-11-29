@@ -277,3 +277,18 @@ All three are owner/design-lane work this P3 lane must not guess at. Status
 left as-is (the header records the landed fix `3c45274ba4b` and "remainder
 filed below", which remains accurate). Lane evidence:
 `build/review/p3fix-ne20-20261111.sdn`.
+
+
+## Update 2026-11-29 — Lane 2B (`runtime-tooling-docs`) arity fix & live re-audit
+
+**Verdict: OPEN (all 8 call-site-wrong items + 6 torch ABI mismatches now resolved; wipe-casualty sweep remains).**
+
+- **Fixed in this lane:** `src/app/test_daemon/daemon.spl:560` called `gui_adapter_new()` with 0 arguments against `fn gui_adapter_new(mode: text) -> GuiAdapter:` in `src/app/test_daemon/adapters/gui_adapter.spl:96`. Defaulted `mode: text = "headless"` (matching the existing `"" -> "headless"` fallback and sibling 0-arg adapter constructors) and added 2 unit test cases in `test/01_unit/app/test_daemon/test_daemon_gui_routing_spec.spl`.
+  - Verified live: `SIMPLE_LIB=src bin/simple test test/01_unit/app/test_daemon/test_daemon_gui_routing_spec.spl --mode=interpreter --no-cache` -> `22 total, 22 passed, 0 failed` (`exit=0`).
+- **Verified already resolved upstream:**
+  - The remaining 7 call-site-wrong items (`terminal_execute` gained `timeout_ms: i64 = 300000`, `scv_export_git_fast_import` callers pass 4 args, `read_log` has no 1-arg `src/os/userlib/log.spl` caller, `compile_options_hash_compute` gained default args from parameter 8 onward, `generate_csrf_token` stale `test/unit/` copy removed).
+  - The 6 torch constructor ABI wrappers in `src/lib/common/torch/dyn_sffi_ops.spl` fail closed with `"unbacked_provider_abi"`, while `src/lib/nogc_sync_mut/torch/sffi.spl` declares `dims: [i64]`.
+  - `src/lib/common/wine_vm_adapter.spl` (322 lines) and `src/os/tools/shell/awk/awk_tool.spl` (648 lines) remain restored.
+- **Remaining open:** the 533-symbol wipe-casualty sweep across 95 files requiring per-symbol lineage authority decisions.
+
+Shard `doc/08_tracking/bug/db/arity_census_reaudit_declaration_side_defects_2026-08-04.sdn` created (`status = open`, `updated_at = 2026-11-29`).

@@ -139,3 +139,11 @@ This tracker can close only when:
 - strict `failed_gates` is empty
 - the strict report shows context/Ponytail replacement, dashboard, vLLM, svLLM,
   Torch optimizer, and fine-tune lanes all passing
+
+## Update 2026-11-29 (Lane 2C vp-linux-scripts)
+
+Re-verified on Linux aarch64 (`NVIDIA GB10`) in `/tmp/p3-app-vp-linux-scripts-20261129`:
+- `sh scripts/check/check-llm-strict-host-prereq-doctor.shs`: exit 0, `STATUS: FAIL llm-strict-host-prereq-doctor blocked_gate_count=5 blocked_gates=dashboard_live_http|vllm_host|slang_native|torch_libtorch|finetune_retry`.
+- `sh scripts/check/check-llm-strict-host-prereq-doctor-contract.shs`: exit 0, `PASS — 10 contract case(s) checked` (`rg` present on host).
+- `sh scripts/check/check-llm-goal-evidence.shs --strict-host`: exit 1, `STATUS: FAIL llm-goal-evidence warn_count=0 fail_count=12`.
+- Status remains `fix-implemented-verification-pending` (doctor + contract gates pass; strict-host completion blocked on missing live host resources: dashboard base URL/auth, vLLM, `SLANG_NATIVE` capability evidence, libtorch, and finetune retry5/6/7 artifacts).
