@@ -142,14 +142,42 @@ the same length-framed, sorted, sealed codec as `generic-template|`:
 
 ```text
 NeededInstanceV1 {
-  concrete_key   # ConcreteTldrKey (concrete_tldr_key_v1) -- identity
-  template_id    # TemplateId
-  args_id        # ArgsId
-  arg_keys       # positional structural keys, closed (no binder variable)
-  origins        # sorted [(module_id, span, cause)]
+  concrete_key       # ConcreteTldrKey (concrete_tldr_key_v1) -- identity
+  template_id        # TemplateId
+  args_id            # ArgsId = generic_args_id_v1(param_kinds, arg_keys)
+  template_module    # module whose TLDR holds the template (replay)
+  template_symbol    # its module-qualified symbol; the module must own it
+  constraint_root    # \
+  profile_digest     #  > the roots the key was built from (replay)
+  active_guard_root  # /
+  param_kinds        # positional parameter kinds (type | const)
+  arg_keys           # positional structural keys, closed (no binder variable)
+  origins            # sorted, unique [(module_id, span, cause, admission)]
 }
-NeededInstanceSetV1 { rows sorted by concrete_key, unique; complete: bool; digest }
+NeededInstanceSetV1 { rows sorted by concrete_key, unique; completeness; digest }
 ```
+
+**Wire v2 (S3-F2 review, 2026-11-29).** `<seal> "needed-instance-section/v2"
+<state> <digest> <row>*`, an eleven-frame row (the ten v1 frames plus the
+kind list) and a five-frame origin `(module, start, end, cause, admission)`.
+The invalidation digest domain is `needed-instance-set/v2`. A v1 section misses
+on its magic. A row is self-checking, at encode and at decode alike:
+
+- `args_id == generic_args_id_v1(param_kinds, arg_keys)` (kinds and keys of
+  equal length, each kind `type` or `const`), so an args id that names
+  `Box<any>` over keys that say `i64` is refused even when its key matches;
+- each of the three roots is an admissible digest (`<algo>:<hex>` of a
+  registered algorithm, `needed_instance_root_check_v1`); acquisition applies
+  the same check to a request, so a Concrete view always makes a valid row;
+- the key is recomputed from template id, args id and the roots;
+- every argument key is a closed type key no deeper than the instantiation
+  depth limit, checked iteratively (a crafted deep key is refused after the
+  limit's worth of headers, before any recursive reader sees it).
+
+The 16 MiB bound covers seal frame plus body on encode and decode (and in the
+`generic-template|` v3 section, on its seal as well). Decode checks the row and
+origin order in one pass instead of rebuilding the set. A companion holding two
+`needed-instance|` entries is not a hit.
 
 Only a module's **direct** needs are stored in its section, so a row has no
 parent. Needs that come from a template's `open_needs` are stored once, on the
@@ -164,11 +192,26 @@ safe code). Display spellings never enter identity; spans are presentation and
 trace data, outside the row digest used for invalidation.
 
 **`any` as a type argument.** `any` exists only in `unsafe` and script code. It
-is keyed explicitly as the constant `Any` (already one of the projector's
-primitives), so `Box<any>` is one ordinary instance whose `T` slots hold the
-tagged word. A request with an `Any` argument is admitted only when its origin
-span is in an `unsafe` region or a script-mode unit; from safe code it is a
-diagnostic at that span, never a row.
+is keyed explicitly as the constant `Any`: the projector keys every spelling the
+type system lowers to `any` (`any`, `Any`, the flat-parser `__any`) as `c3:Any`,
+alone or nested (`[any]`, `any?`, `Dict<text, any>`), and refuses `any<...>`
+with arguments. The key checks also recognise those spellings as constants or
+constructors, so a damaged key spelled `c3:any` is not a way around them. So
+`Box<any>` is one ordinary instance whose `T` slots hold the tagged word.
+
+**Admission markers.** Every open-need row, every needed-instance origin and
+every acquisition request carries where it was written: `safe`, `unsafe` or
+`script`. A key that mentions `any` is refused from a `safe` origin at encode
+and at decode; a needed-instance row with one safe origin refuses its `any`
+keys. From safe code an `any` request is a diagnostic at its span, never a row.
+
+**Inheritance rule (resolved needs).** A need written in unsafe or script
+template code keeps its own admission. A need written in safe template code
+becomes `unsafe` **only when its resolved keys mention `any`** (an `any` can
+only have reached it through the instance's unsafe or script arguments);
+otherwise it stays `safe`. The admission is one fixed value, never the
+requester's: a `ConcreteTldrKey` carries no admission, so the resolved needs
+of one key, and their bytes, are the same whoever requested the instance.
 
 The section is written by the consumer module's typed-HIR stage (a second
 write-once slot on the module's TLDR record), not by a text scan.
@@ -184,7 +227,7 @@ the stage it awaits:
 |---|---|---|
 | `view` | concrete TLDR view: field and signature type keys, no layout | the template's TLDR entry (a file-level read) |
 | `layout` | size, alignment, field offsets | `view` of this key; `layout` of every by-value field type |
-| `mir0` | specialized body before cross-instance inlining; `resolved_needs` | `view` + `layout` of this key, `view` of each callee, the body section |
+| `mir0` | specialized body before cross-instance inlining; `resolved_needs` (admission per §4 "Admission markers") | `view` + `layout` of this key, `view` of each callee, the body section |
 | `mir1` | body after inlining | own `mir0`; `mir0` of each inlined callee |
 | `obj` | object for one target | own `mir1` |
 
@@ -243,8 +286,10 @@ InstanceTask(key):
 - **Termination.** Each key has one slot set, so a key is processed once. Keys
   grow only through `open_needs`. Both limits are properties of the **key**, so
   the same key passes or fails whoever asks: argument nesting depth at most
-  `GENERIC_INSTANTIATION_DEPTH_LIMIT` (32; defined today, used by nothing, S3-F3
-  is its first use through `mt_depth`), and at most
+  `GENERIC_INSTANTIATION_DEPTH_LIMIT` (32; S3-F2 acquisition checks it on every
+  argument and field key, iteratively before `mt_from_key`, and passes it to
+  `mt_instantiate_key`; `generic_need_key_check_v1` mirrors it as
+  `GENERIC_NEED_KEY_DEPTH_LIMIT` in `00.common`), and at most
   `GENERIC_INSTANTIATION_NODE_LIMIT` type-term nodes over all argument keys
   [PROP, 4,096]: `f<T>` needing `f<(T, T)>` doubles the nodes each step and
   would otherwise reach 2^32 nodes at depth 32. Polymorphic recursion hits one
@@ -441,7 +486,7 @@ document status.
 | `.sphb` | **no** (`.spab` only) | S3-2..S3-4 |
 | `.spmb` (instance MIR) | **no**; proposed in that design §8 but **no §19 step owns it** (S3-4 is HIR only): a gap to assign before S3-F5 | none |
 | Daemon usage ledger | **no** | S3-5 |
-| Concrete-view acquisition (`acquire_concrete_tldr`) | **no** (doc only) | F2 below |
+| Concrete-view acquisition (`acquire_concrete_tldr_v1`), needed-instance section | yes, data only: no producer or reader on the compile path | S3-F2 |
 | `TraceViewProjection` | **no** (doc only) | extreme-typing lane |
 | `generic_subst_model` (the one substitution implementation) | **no**: it was `40.mono/model/generic_subst_model.spl` (706 lines, pure, no HIR dependency), deleted with the stage; its Lean model and the `mt_key_type` encoding remain | S3-F0 restores that file and its three specs from `200a05f5bc8^` (owner decision), not the stage |
 | Instance naming, per-task output invariant | **no** | S3-F4 |
@@ -460,6 +505,19 @@ Conflicts to resolve before implementation:
    `SIMPLE_HIR_CFG_SELECT` (6 `.spl` files).
 4. The pseudo-immutable plan marks packed HIR/MIR blobs as work to do; until
    S3-4, instance artifacts can only be objects plus the concrete view.
+
+Obligations S3-F2 leaves on S3-F3 (replay of a cached `needed-instance|` row):
+
+1. Replay re-acquires the instance from the loaded template: `template_id`
+   and `param_kinds` are recomputed from the template entry it loads, and a
+   row whose stored values differ is a miss, never trusted as written.
+2. Replay refuses a stale root: a row whose constraint root, profile digest
+   or active guard root is not the current one for its template is a miss,
+   even though each root is an admissible digest on its own.
+3. A type alias to `any` (`type Dyn = any`) is not seen by the text-level
+   `any` check of the projector; the S2-C typed-HIR producer must check
+   resolved types. Filed:
+   `doc/08_tracking/bug/generic_need_any_alias_bypasses_text_check_2026-11-30.md`.
 
 ## 13. Sub-stages
 

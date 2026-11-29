@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 41 | 41 | 0 | 0 |
+| 43 | 43 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -23,7 +23,7 @@ Purpose: pin the behaviour of the section schema that carries each generic
 | Design | doc/05_design/compiler/cache/generic_instance_tldr_trace.md (sections 3, 4, 5, 9, 14) |
 | Research | doc/01_research/compiler/compile_speed/mono_instance_census_2026-10-19.md (instance census this stage serves) |
 | Source | `test/01_unit/compiler/cache/generic_template_section_v3_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -954,7 +954,7 @@ Reproduction: this block contains the complete executable scenario source.
 step("replace the slot of a valid wire by an unknown state and re-seal")
 val entry = box_template()
 val values = sealed_values(wire_of([filled(entry, one_need_rows(entry))]))
-val wire = reseal([values[0], values[1], generic_need_frames_v1(["later"])])
+val wire = reseal([values[0], values[1], generic_need_frames_v1([GENERIC_OPEN_NEEDS_SCHEMA_V2, "later"])])
 expect(v3_refusal(wire)).to_equal("open needs of " + entry.symbol_id + ": unknown open-needs state 'later'")
 ```
 
@@ -978,9 +978,9 @@ Reproduction: this block contains the complete executable scenario source.
 step("write two rows in reverse order into the slot and re-seal")
 val entry = box_template()
 val values = sealed_values(wire_of([entry]))
-val z = generic_need_frames_v1(["z", "1", "2", "call", generic_need_frames_v1(["k"])])
-val a = generic_need_frames_v1(["a", "1", "2", "call", generic_need_frames_v1(["k"])])
-val wire = reseal([values[0], values[1], generic_need_frames_v1(["filled", z, a])])
+val z = generic_need_frames_v1(["z", "pkg", "pkg.Vec", "1", "2", "call", "safe", generic_need_frames_v1(["c1:k"])])
+val a = generic_need_frames_v1(["a", "pkg", "pkg.Vec", "1", "2", "call", "safe", generic_need_frames_v1(["c1:k"])])
+val wire = reseal([values[0], values[1], generic_need_frames_v1([GENERIC_OPEN_NEEDS_SCHEMA_V2, "filled", z, a])])
 expect(v3_refusal(wire)).to_equal("open needs of " + entry.symbol_id + ": open-needs slot is not in canonical form")
 ```
 
@@ -1062,7 +1062,7 @@ expect(v3_refusal(exact)).to_equal("malformed v3 frame: frame header has no ':'"
 
 #### refuses to encode a section whose sealed frames exceed the bound
 
-- fill one entry with a need whose argument key is bound + 1 bytes long
+- fill one entry with a need whose type key names a constant of bound + 1 bytes
    - Text capture: after_step
    - Evidence: text output verified by 2 expected checks
    - Expected: r.is_err() is true
@@ -1076,13 +1076,49 @@ Runnable source: 7 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-step("fill one entry with a need whose argument key is bound + 1 bytes long")
+step("fill one entry with a need whose type key names a constant of bound + 1 bytes")
 val entry = box_template()
 var big = entry
-big.open_needs = GenericOpenNeedsSlotV1.Filled(rows: [need("sha256:lst", [filler_of(V3_BOUND_BYTES + 1)], 1, "call")])
+big.open_needs = GenericOpenNeedsSlotV1.Filled(rows: [need("sha256:lst", ["c{V3_BOUND_BYTES + 1}:" + filler_of(V3_BOUND_BYTES + 1)], 1, "call")])
 val r = generic_template_section_encode_v3(section_of([big]))
 expect(r.is_err()).to_equal(true)
 expect(r.unwrap_err()).to_equal("v3 byte bound exceeded")
+```
+
+</details>
+
+#### bounds the whole wire, seal included: exactly the bound round-trips, one byte more is refused by encoder and seal
+
+- measure the fixed overhead of a one-need section around a long constant key
+   - Exec capture: after_step
+- a name length that makes the wire exactly the bound encodes and decodes
+   - Expected: at_bound.byte_len() equals `V3_BOUND_BYTES`
+   - Expected: v3_refusal(at_bound) equals `ACCEPTED`
+- one name byte more: the body alone is under the bound, but seal plus body is not
+   - Expected: generic_template_section_encode_v3(over).unwrap_err() equals `v3 byte bound exceeded`
+   - Expected: generic_template_section_seal_v3(over).unwrap_err() equals `v3 byte bound exceeded`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 13 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("measure the fixed overhead of a one-need section around a long constant key")
+# oracle: every length header of a name between 10^7 bytes and the 16 MiB bound has 8 digits, so wire length = name length + a constant
+val ten_million = 10000000
+val overhead = generic_template_section_encode_v3(section_of([long_need_entry(ten_million)])).unwrap().byte_len() - ten_million
+step("a name length that makes the wire exactly the bound encodes and decodes")
+val at_bound = generic_template_section_encode_v3(section_of([long_need_entry(V3_BOUND_BYTES - overhead)])).unwrap()
+expect(at_bound.byte_len()).to_equal(V3_BOUND_BYTES)
+expect(v3_refusal(at_bound)).to_equal("ACCEPTED")
+step("one name byte more: the body alone is under the bound, but seal plus body is not")
+# oracle: the body is the wire minus the 67-byte seal frame
+val over = section_of([long_need_entry(V3_BOUND_BYTES - overhead + 1)])
+expect(generic_template_section_encode_v3(over).unwrap_err()).to_equal("v3 byte bound exceeded")
+expect(generic_template_section_seal_v3(over).unwrap_err()).to_equal("v3 byte bound exceeded")
 ```
 
 </details>
@@ -1207,12 +1243,39 @@ expect(r.unwrap_err()).to_equal("invalid v2 section seal")
 
 </details>
 
+#### Open needs in an older slot schema
+
+#### refuses a v3 section whose slot is in the v1 slot schema and names the symbol
+
+- replace the slot of a valid wire by a v1 slot of the state filled and one five-frame row
+   - Text capture: after_step
+   - Evidence: text output verified by 1 expected check
+   - Expected: v3_refusal(wire) equals `open needs of " + entry.symbol_id + ": unsupported open-needs schema 'filled'`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 6 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("replace the slot of a valid wire by a v1 slot of the state filled and one five-frame row")
+val entry = box_template()
+val values = sealed_values(wire_of([filled(entry, one_need_rows(entry))]))
+val v1_row = generic_need_frames_v1(["sha256:lst", "1", "5", "field", generic_need_frames_v1(["c3:i64"])])
+val wire = reseal([values[0], values[1], generic_need_frames_v1(["filled", v1_row])])
+expect(v3_refusal(wire)).to_equal("open needs of " + entry.symbol_id + ": unsupported open-needs schema 'filled'")
+```
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 41 |
-| Active scenarios | 41 |
+| Total scenarios | 43 |
+| Active scenarios | 43 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -1243,15 +1306,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `1220bc2c13459351c1bddd71c36c76358a41a44bf21a076f78734537665e7a63`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `2097c698763f747b78fb1d13a1cc10bad8fa489d611e246e8ac2c63204e799b9`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `1220bc2c13459351c1bddd71c36c76358a41a44bf21a076f78734537665e7a63`.
+Source SHA-256: `2097c698763f747b78fb1d13a1cc10bad8fa489d611e246e8ac2c63204e799b9`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `1220bc2c13459351c1bddd71c36c76358a41a44bf21a076f78734537665e7a63`  
+Source SHA-256: `2097c698763f747b78fb1d13a1cc10bad8fa489d611e246e8ac2c63204e799b9`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **98/100**; effective score: **98/100**; blockers: **0**.
 
