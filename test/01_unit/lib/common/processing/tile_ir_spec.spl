@@ -149,3 +149,54 @@ describe "binary16 tile GEMM CPU reference":
         expect(too_large.reason).to_equal("tile-gemm-output-limit")
         expect(incompatible.valid).to_equal(false)
         expect(incompatible.reason).to_equal("tile-gemm-incompatible-shapes")
+
+    it "clips a strided operand by an owned result rectangle":
+        # @req TILE-01
+        val left = ProcessingTileF16View(
+            values: [0x7c00u16, 0x4000u16, 0x7c00u16, 0xbc00u16],
+            rows: 2, cols: 1, offset: 1, row_stride: 2
+        )
+        val right = ProcessingTileF16View(
+            values: [0x7c00u16, 0x4200u16, 0x4400u16, 0xbc00u16],
+            rows: 1, cols: 3, offset: 1, row_stride: 4
+        )
+        val ir = ProcessingTileGemmIr(
+            left: left, right: right, tile_rows: 3, tile_cols: 3, inner_step: 3, relu: false
+        )
+        val region = ProcessingTileOutputRegion(row: 1, col: 1, rows: 1, cols: 2)
+        match processing_tile_gemm_output_region(ir, region):
+            case Ok(selected):
+                val result = processing_tile_gemm_cpu_execute(selected)
+                val expected: [f32] = [-4.0, 1.0]
+                expect(selected.left.offset).to_equal(3)
+                expect(selected.right.offset).to_equal(2)
+                expect(result.rows).to_equal(1)
+                expect(result.cols).to_equal(2)
+                expect(result.values).to_equal(expected)
+            case Err(reason): fail(reason)
+
+    it "keeps logical empty edges valid and rejects overflows before slicing":
+        # @req TILE-01
+        val left = ProcessingTileF16View(
+            values: [0x3c00u16, 0x7c00u16, 0x4000u16],
+            rows: 2, cols: 1, offset: 0, row_stride: 2
+        )
+        val right = ProcessingTileF16View(
+            values: [0x3c00u16], rows: 1, cols: 1, offset: 0, row_stride: 1
+        )
+        val ir = ProcessingTileGemmIr(
+            left: left, right: right, tile_rows: 2, tile_cols: 2, inner_step: 1, relu: false
+        )
+        val out_of_bounds = ProcessingTileOutputRegion(row: 1, col: 0, rows: 0x7fffffffffffffff, cols: 1)
+        match processing_tile_gemm_output_region(ir, out_of_bounds):
+            case Err(reason): expect(reason).to_equal("tile-gemm-output-region-out-of-bounds")
+            case Ok(_): fail("An overflowing rectangle was accepted")
+        val empty_edge = ProcessingTileOutputRegion(row: 2, col: 0, rows: 0, cols: 1)
+        match processing_tile_gemm_output_region(ir, empty_edge):
+            case Ok(selected):
+                val result = processing_tile_gemm_cpu_execute(selected)
+                expect(result.valid).to_equal(true)
+                expect(result.rows).to_equal(0)
+                expect(result.cols).to_equal(1)
+                expect(result.values.len()).to_equal(0)
+            case Err(reason): fail(reason)

@@ -21,6 +21,13 @@ struct ProcessingTileGemmIr:
     inner_step: i64
     relu: bool
 
+# A half-open rectangle in the logical GEMM result.
+struct ProcessingTileOutputRegion:
+    row: i64
+    col: i64
+    rows: i64
+    cols: i64
+
 struct ProcessingTileGemmResult:
     valid: bool
     reason: text
@@ -40,7 +47,7 @@ fn tile_view_valid(view: ProcessingTileF16View) -> bool:
     # Check the last valid row without multiplying untrusted extents.
     remaining >= view.cols and view.rows - 1 <= (remaining - view.cols) / view.row_stride
 
-fn processing_tile_gemm_validate(ir: ProcessingTileGemmIr) -> ProcessingIrValidation:
+fn tile_gemm_view_validation(ir: ProcessingTileGemmIr) -> ProcessingIrValidation:
     if ir.tile_rows <= 0 or ir.tile_cols <= 0 or ir.inner_step <= 0:
         return ProcessingIrValidation(valid: false, reason: "tile-gemm-invalid-tile")
     if not tile_view_valid(ir.left):
@@ -49,9 +56,48 @@ fn processing_tile_gemm_validate(ir: ProcessingTileGemmIr) -> ProcessingIrValida
         return ProcessingIrValidation(valid: false, reason: "tile-gemm-invalid-right-view")
     if ir.left.cols != ir.right.rows:
         return ProcessingIrValidation(valid: false, reason: "tile-gemm-incompatible-shapes")
+    ProcessingIrValidation(valid: true, reason: "ok")
+
+fn processing_tile_gemm_validate(ir: ProcessingTileGemmIr) -> ProcessingIrValidation:
+    val views = tile_gemm_view_validation(ir)
+    if not views.valid:
+        return views
     if ir.right.cols > 0 and ir.left.rows > REFERENCE_MAX_OUTPUT_VALUES / ir.right.cols:
         return ProcessingIrValidation(valid: false, reason: "tile-gemm-output-limit")
-    ProcessingIrValidation(valid: true, reason: "ok")
+    views
+
+fn processing_tile_gemm_output_region(ir: ProcessingTileGemmIr,
+                                      region: ProcessingTileOutputRegion) -> Result<ProcessingTileGemmIr, text>:
+    """Restrict an owned GEMM result using only read-only operand subviews."""
+    val views = tile_gemm_view_validation(ir)
+    if not views.valid:
+        return Err(views.reason)
+    if region.row < 0 or region.col < 0 or region.rows < 0 or region.cols < 0:
+        return Err("tile-gemm-invalid-output-region")
+    if region.row > ir.left.rows or region.col > ir.right.cols:
+        return Err("tile-gemm-output-region-out-of-bounds")
+    if region.rows > ir.left.rows - region.row or region.cols > ir.right.cols - region.col:
+        return Err("tile-gemm-output-region-out-of-bounds")
+    # Empty views can begin at the logical edge, beyond the last physically
+    # present stride. Keep an in-range offset when there will be no reads.
+    val left_offset = if region.rows > 0 and ir.left.cols > 0:
+        ir.left.offset + region.row * ir.left.row_stride
+    else:
+        ir.left.offset
+    val right_offset = if region.cols > 0 and ir.right.rows > 0:
+        ir.right.offset + region.col
+    else:
+        ir.right.offset
+    val left = ProcessingTileF16View(values: ir.left.values, rows: region.rows, cols: ir.left.cols,
+        offset: left_offset, row_stride: ir.left.row_stride)
+    val right = ProcessingTileF16View(values: ir.right.values, rows: ir.right.rows, cols: region.cols,
+        offset: right_offset, row_stride: ir.right.row_stride)
+    val operation = ProcessingTileGemmIr(left: left, right: right,
+        tile_rows: ir.tile_rows, tile_cols: ir.tile_cols, inner_step: ir.inner_step, relu: ir.relu)
+    val checked = processing_tile_gemm_validate(operation)
+    if not checked.valid:
+        return Err(checked.reason)
+    Ok(operation)
 
 fn decode_binary16(value: u16) -> f32:
     val bits = value.to_u32()
@@ -112,5 +158,5 @@ fn processing_tile_gemm_cpu_execute(ir: ProcessingTileGemmIr) -> ProcessingTileG
                 row = row + 1
     ProcessingTileGemmResult(valid: true, reason: "ok", rows: ir.left.rows, cols: ir.right.cols, values: values)
 
-export ProcessingTileF16View, ProcessingTileGemmIr, ProcessingTileGemmResult
-export processing_tile_gemm_validate, processing_tile_gemm_cpu_execute
+export ProcessingTileF16View, ProcessingTileGemmIr, ProcessingTileGemmResult, ProcessingTileOutputRegion
+export processing_tile_gemm_validate, processing_tile_gemm_cpu_execute, processing_tile_gemm_output_region

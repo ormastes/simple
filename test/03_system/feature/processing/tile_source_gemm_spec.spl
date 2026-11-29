@@ -4,6 +4,7 @@ use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
 use std.common.contracts.sosix.operation_v1.{SosixOperationSlot, sosix_operation_slot_new}
 use std.common.contracts.sosix.processing_execution_v1.{ProcessingBinding}
 use std.common.processing.prepared_cpu.{ProcessingCpuOutput}
+use std.common.processing.tile_ir.{ProcessingTileOutputRegion}
 use std.gc_async_mut.gpu.tile as gpu
 use std.gc_async_mut.processing.prepared_backend.*
 use std.spec.*
@@ -50,4 +51,29 @@ describe "Tile GEMM source API":
             case ProcessingBackendOutcome.Completed(done):
                 expect(done.completion.ticket.operation.generation).to_equal(1u32)
             case _: fail("Rejected preparation prevented a subsequent valid source call")
+        expect(executor.shutdown()).to_equal(true)
+
+    it "selects an owned output rectangle before prepared GEMM submission":
+        # @req TILE-01 TILE-02 TILE-03 PX-01
+        var executor = PreparedProcessingExecutor.create(tile_source_binding(), ProcessingBackendProfile.CpuReference)
+        val left = gpu.matrix_f16_bits([0x4000u16, 0xbc00u16], rows: 2, cols: 1)
+        val right = gpu.matrix_f16_bits([0x4200u16, 0x4400u16, 0xbc00u16], rows: 1, cols: 3)
+        val slot = sosix_operation_slot_new()
+        val invalid = ProcessingTileOutputRegion(row: 1, col: 1, rows: 2, cols: 2)
+        match gpu.gemm_region(executor, slot_index: 9, slot: slot, left: left, right: right, output_region: invalid):
+            case ProcessingBackendOutcome.Rejected(reason):
+                expect(reason).to_equal("tile-gemm-output-region-out-of-bounds")
+            case _: fail("An out-of-bounds output rectangle reached execution")
+        val region = ProcessingTileOutputRegion(row: 1, col: 1, rows: 1, cols: 2)
+        match gpu.gemm_region(executor, slot_index: 9, slot: slot, left: left, right: right, output_region: region):
+            case ProcessingBackendOutcome.Completed(done):
+                expect(done.completion.ticket.operation.generation).to_equal(1u32)
+                match done.output:
+                    case ProcessingCpuOutput.TileGemm(result):
+                        val expected: [f32] = [-4.0, 1.0]
+                        expect(result.rows).to_equal(1)
+                        expect(result.cols).to_equal(2)
+                        expect(result.values).to_equal(expected)
+                    case _: fail("The selected rectangle returned a different operation output")
+            case _: fail("The selected rectangle did not complete")
         expect(executor.shutdown()).to_equal(true)
