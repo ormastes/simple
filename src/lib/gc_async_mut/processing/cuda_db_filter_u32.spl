@@ -1,0 +1,194 @@
+"""Native CUDA execution of the bounded unsigned range-filter IR."""
+
+use std.common.processing.db_filter_u32_ir.{
+    ProcessingDbFilterU32Ir, processing_db_filter_u32_validate,
+    processing_db_filter_u32_row_ids
+}
+use std.gc_async_mut.cuda.{CUDA_SUCCESS, cuda_memcpy_htod, cuda_memcpy_dtoh}
+use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaSession}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
+use std.nogc_sync_mut.ptr.raw.{
+    raw_alloc, raw_free, raw_read_u32s, raw_write_i64, rt_write_u32s_to_raw
+}
+
+val CUDA_SCAN_THREADS: i64 = 256
+val CUDA_SCAN_PARAM_BYTES: i64 = 40
+val CUDA_SCAN_BLOCK_PTX: text = """
+.version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry processing_scan_u32(
+    .param .u64 source,
+    .param .u64 destination,
+    .param .u32 count,
+    .param .u32 lower,
+    .param .u32 upper
+) {
+    .reg .pred %p<3>;
+    .reg .b32 %r<9>;
+    .reg .b64 %rd<5>;
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;
+    ld.param.u32 %r4, [count];
+    setp.ge.u32 %p0, %r3, %r4;
+    @%p0 bra done;
+    ld.param.u64 %rd0, [source];
+    ld.param.u64 %rd1, [destination];
+    mul.wide.u32 %rd2, %r3, 4;
+    add.u64 %rd3, %rd0, %rd2;
+    add.u64 %rd4, %rd1, %rd2;
+    ld.global.u32 %r5, [%rd3];
+    ld.param.u32 %r6, [lower];
+    ld.param.u32 %r7, [upper];
+    setp.ge.u32 %p0, %r5, %r6;
+    setp.le.u32 %p1, %r5, %r7;
+    and.pred %p2, %p0, %p1;
+    selp.u32 %r8, 1, 0, %p2;
+    st.global.u32 [%rd4], %r8;
+done:
+    ret;
+}
+"""
+
+struct ProcessingDbCudaResult:
+    completed: bool
+    submitted: bool
+    completion_unknown: bool
+    reason: text
+    device_identity: i64
+    mask: [u32]
+    row_ids: [i64]
+
+fn _scan_error(reason: text, submitted: bool, completion_unknown: bool) -> ProcessingDbCudaResult:
+    ProcessingDbCudaResult(
+        completed: false, submitted: submitted, completion_unknown: completion_unknown,
+        reason: reason, device_identity: 0, mask: [], row_ids: [])
+
+class ProcessingDbCudaExecutor:
+    session: CudaSession
+    device_input: i64
+    device_output: i64
+    capacity_bytes: i64
+    device_identity: i64
+    closed: bool
+
+    static fn create() -> ProcessingDbCudaExecutor:
+        ProcessingDbCudaExecutor(session: CudaSession.create(), device_input: 0,
+            device_output: 0, capacity_bytes: 0, device_identity: 0, closed: false)
+
+    me prepare() -> text:
+        if self.closed:
+            return "cuda-scan-executor-closed"
+        if self.session.completion_unknown:
+            return "cuda-scan-completion-unknown"
+        if not self.session.is_valid() and self.session.init() != CUDA_SUCCESS:
+            return "cuda-init-failed"
+        if self.session.activate() != CUDA_SUCCESS:
+            return "cuda-context-activate-failed"
+        if self.session.module_cache == 0 and self.session.load_module(CUDA_SCAN_BLOCK_PTX) <= 0:
+            return "cuda-module-load-failed"
+        if self.device_identity <= 0:
+            self.device_identity = cuda_device_identity(self.session.device)
+            if self.device_identity <= 0:
+                return "cuda-device-identity-unavailable"
+        ""
+
+    me _reserve(bytes: i64) -> bool:
+        if self.capacity_bytes >= bytes:
+            return true
+        val input = self.session.alloc(bytes)
+        if input <= 0:
+            return false
+        val output = self.session.alloc(bytes)
+        if output <= 0:
+            self.session.free(input)
+            return false
+        self.session.free(self.device_input)
+        self.session.free(self.device_output)
+        self.device_input = input
+        self.device_output = output
+        self.capacity_bytes = bytes
+        true
+
+    me shutdown() -> bool:
+        if self.session.completion_unknown:
+            # Keep the session and device allocations pinned. A provider owner
+            # with definitive retirement evidence must retire this generation.
+            return false
+        self.session.shutdown()
+        self.device_input = 0
+        self.device_output = 0
+        self.capacity_bytes = 0
+        self.device_identity = 0
+        self.closed = true
+        true
+
+    me execute(ir: ProcessingDbFilterU32Ir) -> ProcessingDbCudaResult:
+        val validation = processing_db_filter_u32_validate(ir)
+        if not validation.valid:
+            return _scan_error(validation.reason, false, false)
+        val reason = self.prepare()
+        if reason != "":
+            return _scan_error(reason, false, self.session.completion_unknown)
+        val count = ir.values.len().to_i64()
+        val bytes = count * 4
+        if not self._reserve(bytes):
+            return _scan_error("cuda-scan-device-allocation-failed", false, false)
+        val host = raw_alloc(bytes)
+        val params = raw_alloc(CUDA_SCAN_PARAM_BYTES)
+        val args = raw_alloc(CUDA_SCAN_PARAM_BYTES)
+        if host <= 0 or params <= 0 or args <= 0:
+            _free_scan_host(host, bytes, params, args)
+            return _scan_error("cuda-scan-host-allocation-failed", false, false)
+        if rt_write_u32s_to_raw(host, ir.values) != count:
+            _free_scan_host(host, bytes, params, args)
+            return _scan_error("cuda-scan-staging-size-mismatch", false, false)
+        if cuda_memcpy_htod(self.device_input, host, bytes) != CUDA_SUCCESS:
+            _free_scan_host(host, bytes, params, args)
+            return _scan_error("cuda-scan-upload-failed", false, false)
+        raw_write_i64(params, 0, self.device_input)
+        raw_write_i64(params, 8, self.device_output)
+        raw_write_i64(params, 16, count)
+        raw_write_i64(params, 24, ir.minimum.to_i64())
+        raw_write_i64(params, 32, ir.maximum.to_i64())
+        for index in 0..5:
+            raw_write_i64(args, index * 8, params + index * 8)
+        val blocks = (count + CUDA_SCAN_THREADS - 1) / CUDA_SCAN_THREADS
+        val launch = self.session.launch_kernel_args(
+            "processing_scan_u32", blocks, 1, 1, CUDA_SCAN_THREADS, 1, 1, args)
+        if launch != CUDA_SUCCESS or self.session.sync() != CUDA_SUCCESS:
+            self.session.quarantine_completion_unknown()
+            _free_scan_host(host, bytes, params, args)
+            return _scan_error("cuda-scan-completion-unknown", true, true)
+        if cuda_memcpy_dtoh(host, self.device_output, bytes) != CUDA_SUCCESS:
+            _free_scan_host(host, bytes, params, args)
+            return _scan_error("cuda-scan-readback-failed", true, false)
+        val mask = raw_read_u32s(host, count)
+        _free_scan_host(host, bytes, params, args)
+        if mask.len() != count:
+            return _scan_error("cuda-scan-readback-size-mismatch", true, false)
+        for value in mask:
+            if value > 1u32:
+                return _scan_error("cuda-scan-readback-invalid-mask", true, false)
+        ProcessingDbCudaResult(completed: true, submitted: true, completion_unknown: false,
+            reason: "ok", device_identity: self.device_identity, mask: mask,
+            row_ids: processing_db_filter_u32_row_ids(ir, mask))
+
+fn _free_scan_host(host: i64, bytes: i64, params: i64, args: i64):
+    if host > 0:
+        raw_free(host, bytes)
+    if params > 0:
+        raw_free(params, CUDA_SCAN_PARAM_BYTES)
+    if args > 0:
+        raw_free(args, CUDA_SCAN_PARAM_BYTES)
+
+fn processing_db_filter_u32_execute_cuda_with_executor(
+    executor: ProcessingDbCudaExecutor, ir: ProcessingDbFilterU32Ir
+) -> ProcessingDbCudaResult:
+    executor.execute(ir)
+
+export ProcessingDbCudaExecutor, ProcessingDbCudaResult
+export processing_db_filter_u32_execute_cuda_with_executor

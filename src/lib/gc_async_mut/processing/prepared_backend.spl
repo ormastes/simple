@@ -1,0 +1,187 @@
+"""Prepared synchronous processing profiles backed by the same SOSIX identity.
+
+The runtime binding owner supplies the admitted binding and serializes writes to
+its operation slots. Independent executors keep generations alive across a
+profile switch. A rejected preparation does not affect an existing binding.
+"""
+
+use std.common.contracts.sosix.operation_v1.{
+    SosixOperationSlot, sosix_operation_begin, sosix_operation_complete,
+    sosix_operation_release
+}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingBinding, ProcessingCompletion, ProcessingObservation, ProcessingTicket,
+    processing_observe_owned_slot
+}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.prepared_cpu.{
+    ProcessingCpuOperation, ProcessingCpuOutput, PreparedProcessingCpuPlan,
+    processing_prepare_cpu, processing_submit_cpu
+}
+use std.common.processing.tile_ir.{ProcessingTileGemmResult}
+use std.gc_async_mut.processing.cuda_db_filter_u32.{ProcessingDbCudaExecutor}
+use std.gc_async_mut.processing.cuda_tile_gemm.{
+    ProcessingCudaTileExecutor, processing_tile_gemm_execute_cuda_with_executor
+}
+
+enum ProcessingBackendProfile:
+    CpuReference
+    CudaHybrid
+    CudaStrict
+
+enum ProcessingBackendOrigin:
+    Host
+    Cuda
+    CudaThenHost
+    NoWork
+
+# @allow(primitive_api) CUDA device identity is the canonical opaque driver identity.
+struct ProcessingBackendCompleted:
+    slot: SosixOperationSlot
+    completion: ProcessingCompletion
+    output: ProcessingCpuOutput
+    profile: ProcessingBackendProfile
+    origin: ProcessingBackendOrigin
+    device_identity: i64
+
+struct ProcessingBackendFailed:
+    slot: SosixOperationSlot
+    completion: ProcessingCompletion
+    reason: text
+
+struct ProcessingBackendUnknown:
+    slot: SosixOperationSlot
+    ticket: ProcessingTicket
+    reason: text
+
+enum ProcessingBackendOutcome:
+    Completed(ProcessingBackendCompleted)
+    Rejected(text)
+    Failed(ProcessingBackendFailed)
+    Unknown(ProcessingBackendUnknown)
+
+struct PreparedProcessingPlan:
+    profile: ProcessingBackendProfile
+    validated: PreparedProcessingCpuPlan
+
+class PreparedProcessingExecutor:
+    binding: ProcessingBinding
+    profile: ProcessingBackendProfile
+    scan: ProcessingDbCudaExecutor
+    tile: ProcessingCudaTileExecutor
+    closed: bool
+
+    static fn create(binding: ProcessingBinding, profile: ProcessingBackendProfile) -> PreparedProcessingExecutor:
+        PreparedProcessingExecutor(binding: binding, profile: profile,
+            scan: ProcessingDbCudaExecutor.create(), tile: ProcessingCudaTileExecutor.create(),
+            closed: false)
+
+    me prepare(operation: ProcessingCpuOperation) -> Result<PreparedProcessingPlan, text>:
+        if self.closed:
+            return Err("processing-executor-closed")
+        val checked = match processing_prepare_cpu(self.binding, operation):
+            case Ok(plan): plan
+            case Err(reason): return Err(reason)
+        if self.profile != ProcessingBackendProfile.CpuReference:
+            match operation:
+                case ProcessingCpuOperation.FilterU32(_):
+                    if self.profile == ProcessingBackendProfile.CudaStrict:
+                        return Err("processing-cuda-scan-requires-host-compaction")
+                    val reason = self.scan.prepare()
+                    if reason != "":
+                        return Err(reason)
+                case ProcessingCpuOperation.TileGemm(ir):
+                    if ir.left.rows > 0 and ir.right.cols > 0:
+                        val reason = self.tile.prepare()
+                        if reason != "ok":
+                            return Err(reason)
+                case _:
+                    return Err("processing-cuda-operation-unsupported")
+        Ok(PreparedProcessingPlan(profile: self.profile, validated: checked))
+
+    # @allow(primitive_api) false reports that provider retirement is unconfirmed.
+    me shutdown() -> bool:
+        self.closed = true
+        val scan_retired = self.scan.shutdown()
+        val tile_retired = self.tile.shutdown()
+        scan_retired and tile_retired
+
+    # @allow(primitive_api) slot_index is the canonical SOSIX operation slot index.
+    me execute(plan: PreparedProcessingPlan, slot_index: u32, slot: SosixOperationSlot) -> ProcessingBackendOutcome:
+        if self.closed:
+            return ProcessingBackendOutcome.Rejected("processing-executor-closed")
+        if plan.profile != self.profile:
+            return ProcessingBackendOutcome.Rejected("processing-profile-mismatch")
+        if self.profile == ProcessingBackendProfile.CpuReference:
+            return match processing_submit_cpu(plan.validated, self.binding, slot_index, slot):
+                case Ok(result):
+                    ProcessingBackendOutcome.Completed(ProcessingBackendCompleted(
+                        slot: result.slot, completion: result.completion, output: result.output,
+                        profile: self.profile, origin: ProcessingBackendOrigin.Host, device_identity: 0))
+                case Err(reason): ProcessingBackendOutcome.Rejected(reason)
+        val begun = sosix_operation_begin(slot_index, slot, 0)
+        if not begun.accepted:
+            return ProcessingBackendOutcome.Rejected(begun.reason)
+        val ticket = ProcessingTicket(binding: plan.validated.binding,
+            operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE)
+        match processing_observe_owned_slot(ticket, self.binding, slot_index, begun.slot, true):
+            case Err(reason): return ProcessingBackendOutcome.Rejected(reason)
+            case Ok(_): pass
+        match plan.validated.operation:
+            case ProcessingCpuOperation.FilterU32(ir):
+                if self.profile == ProcessingBackendProfile.CudaStrict:
+                    return ProcessingBackendOutcome.Rejected("processing-cuda-scan-requires-host-compaction")
+                val result = self.scan.execute(ir)
+                if not result.submitted:
+                    return ProcessingBackendOutcome.Rejected(result.reason)
+                if result.completion_unknown:
+                    return ProcessingBackendOutcome.Unknown(ProcessingBackendUnknown(
+                        slot: begun.slot, ticket: ticket, reason: result.reason))
+                val output = ProcessingCpuOutput.FilterU32(result.row_ids)
+                val length = result.row_ids.len().to_u64() * 8u64
+                _finish_backend(ticket, self.profile, begun.slot, result.completed,
+                    result.reason, length, output, ProcessingBackendOrigin.CudaThenHost, result.device_identity)
+            case ProcessingCpuOperation.TileGemm(ir):
+                val result = processing_tile_gemm_execute_cuda_with_executor(self.tile, ir)
+                if not result.submitted and not result.completed:
+                    return ProcessingBackendOutcome.Rejected(result.reason)
+                if result.completion_unknown:
+                    return ProcessingBackendOutcome.Unknown(ProcessingBackendUnknown(
+                        slot: begun.slot, ticket: ticket, reason: result.reason))
+                val output = ProcessingCpuOutput.TileGemm(ProcessingTileGemmResult(
+                    valid: result.completed, reason: result.reason,
+                    rows: ir.left.rows, cols: ir.right.cols, values: result.values))
+                val length = result.values.len().to_u64() * 4u64
+                val origin = if result.device_origin: ProcessingBackendOrigin.Cuda else: ProcessingBackendOrigin.NoWork
+                _finish_backend(ticket, self.profile, begun.slot, result.completed,
+                    result.reason, length, output, origin, result.device_identity)
+            case _:
+                ProcessingBackendOutcome.Rejected("processing-cuda-operation-unsupported")
+
+fn _finish_backend(ticket: ProcessingTicket, profile: ProcessingBackendProfile,
+        slot: SosixOperationSlot, completed: bool, reason: text,
+        length: u64, output: ProcessingCpuOutput, origin: ProcessingBackendOrigin,
+        device_identity: i64) -> ProcessingBackendOutcome:
+    val status = if completed: 0i32 else: -5i32
+    val finished = sosix_operation_complete(slot, ticket.operation, status, length, length)
+    if not finished.accepted:
+        return ProcessingBackendOutcome.Unknown(ProcessingBackendUnknown(
+            slot: slot, ticket: ticket, reason: finished.reason))
+    val observed = processing_observe_owned_slot(
+        ticket, ticket.binding, ticket.operation.slot, finished.slot, true)
+    match observed:
+        case Ok(ProcessingObservation.Terminal(completion)):
+            val released = sosix_operation_release(finished.slot, ticket.operation)
+            if not completed:
+                return ProcessingBackendOutcome.Failed(ProcessingBackendFailed(
+                    slot: released.slot, completion: completion, reason: reason))
+            ProcessingBackendOutcome.Completed(ProcessingBackendCompleted(
+                slot: released.slot, completion: completion, output: output,
+                profile: profile, origin: origin, device_identity: device_identity))
+        case _:
+            ProcessingBackendOutcome.Unknown(ProcessingBackendUnknown(
+                slot: finished.slot, ticket: ticket, reason: "processing-terminal-observation-failed"))
+
+export ProcessingBackendProfile, ProcessingBackendOrigin, ProcessingBackendCompleted, ProcessingBackendFailed
+export ProcessingBackendUnknown, ProcessingBackendOutcome, PreparedProcessingPlan
+export PreparedProcessingExecutor
