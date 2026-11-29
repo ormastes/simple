@@ -1,0 +1,49 @@
+"""
+## Purpose and audience
+Verifies BuildRunner isolated per-run/per-profile data regions, owner-only
+state transitions, stale attempt/generation rejection, unvalidated output
+rejection, and bounded 3,000-key admission capacity.
+Category: BuildRunner / TaskRunner.
+"""
+# @cover src/lib/common/task_runner/task_data_region_v1.spl
+# @req REQ-RUN-01 REQ-RUN-02 REQ-RUN-03 REQ-RUN-04 REQ-RUN-05 REQ-RUN-06
+
+use std.spec.*
+use std.common.task_runner.task_data_region_v1.*
+
+describe "BuildRunner isolated data regions":
+    it "isolates run and profile contexts and validates outputs with receipts":
+        # @req REQ-RUN-01 REQ-RUN-02 REQ-RUN-03
+        step("Create region, write validated entry, and reject cross-run or stale handle reads")
+        val store = task_data_region_create_v1("run-1", "x86_64-fast", "owner-secret", 1, 1, 64).unwrap()
+        val handle = task_data_region_handle_v1(store)
+        val receipt = task_data_region_put_v1(store, handle, "owner-secret", "mod.a", "payload-1", true).unwrap()
+        expect(receipt.validated).to_equal(true)
+        expect(task_data_region_get_v1(store, handle, "mod.a", receipt.value_digest).unwrap()).to_equal("payload-1")
+
+        val other_run = TaskRegionHandleV1(run_id: "run-2", profile_id: "x86_64-fast", attempt_id: 1, generation: 1)
+        expect(task_data_region_get_v1(store, other_run, "mod.a", "").is_err()).to_equal(true)
+
+        val stale_attempt = TaskRegionHandleV1(run_id: "run-1", profile_id: "x86_64-fast", attempt_id: 2, generation: 1)
+        expect(task_data_region_get_v1(store, stale_attempt, "mod.a", "").is_err()).to_equal(true)
+
+        val unvalidated = task_data_region_put_v1(store, handle, "owner-secret", "mod.b", "bad", false)
+        expect(unvalidated.is_err()).to_equal(true)
+
+    it "enforces owner-only mutations, seal/close lifecycle, and 3000-key bounded capacity":
+        # @req REQ-RUN-04 REQ-RUN-05 REQ-RUN-06
+        step("Enforce non-owner refusal and store 3000 distinct artifacts within max_entries")
+        val store = task_data_region_create_v1("run-3k", "release", "parent-owner", 1, 1, 3000).unwrap()
+        val handle = task_data_region_handle_v1(store)
+        expect(task_data_region_put_v1(store, handle, "worker-spoof", "k0", "v0", true).is_err()).to_equal(true)
+        var i = 0
+        while i < 3000:
+            val res = task_data_region_put_v1(store, handle, "parent-owner", "k_{i}", "val_{i}", true)
+            expect(res.is_ok()).to_equal(true)
+            i = i + 1
+        expect(store.key_count).to_equal(3000)
+        expect(task_data_region_put_v1(store, handle, "parent-owner", "k_over", "x", true).is_err()).to_equal(true)
+        expect(task_data_region_seal_v1(store, "parent-owner").is_ok()).to_equal(true)
+        expect(task_data_region_get_v1(store, handle, "k_2999", "").unwrap()).to_equal("val_2999")
+        expect(task_data_region_close_v1(store, "parent-owner").is_ok()).to_equal(true)
+        expect(task_data_region_get_v1(store, handle, "k_0", "").is_err()).to_equal(true)
