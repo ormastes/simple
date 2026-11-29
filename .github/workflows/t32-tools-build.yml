@@ -55,6 +55,10 @@ on:
         description: Build and inventory the canonical Windows GNU runtime backfill archive without capsule admission
         default: false
         type: boolean
+      ledger_probe_only:
+        description: Compile and exercise actual Windows MIR ledger long-path and process-claim diagnostics
+        default: false
+        type: boolean
       tool:
         description: Select one tool for a focused repair attempt, or the full inventory
         default: all
@@ -66,12 +70,12 @@ permissions:
   actions: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.tool || 'all' }}-${{ inputs.cross_only || false }}-${{ inputs.codec_probe_only || false }}-${{ inputs.backfill_probe_only || false }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.tool || 'all' }}-${{ inputs.cross_only || false }}-${{ inputs.codec_probe_only || false }}-${{ inputs.backfill_probe_only || false }}-${{ inputs.ledger_probe_only || false }}
   cancel-in-progress: true
 
 jobs:
   plugin-bundle:
-    if: (!inputs.cross_only) && (!inputs.codec_probe_only) && (!inputs.backfill_probe_only) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
+    if: (!inputs.cross_only) && (!inputs.codec_probe_only) && (!inputs.backfill_probe_only) && (!inputs.ledger_probe_only) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
     name: CMM LSP plugin bundle
     runs-on: ubuntu-latest
     steps:
@@ -93,8 +97,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON((inputs.cross_only || inputs.codec_probe_only) && '["windows-x86_64-msvc-to-mingw"]' || '["linux-x86_64","windows-x86_64","windows-x86_64-msvc","windows-x86_64-msvc-to-mingw"]') }}
-        tool: ${{ fromJSON(inputs.codec_probe_only && '["codec-probe"]' || (inputs.tool && inputs.tool != 'all') && format('["{0}"]', inputs.tool) || '["cmm_lsp","t32_mcp","t32_lsp_mcp","t32_cli","simple_mcp_server","simple_lsp_mcp_server","simple_test_runner","simple_build_runner","serial_mcp","sj"]') }}
+        platform: ${{ fromJSON((inputs.cross_only || inputs.codec_probe_only || inputs.ledger_probe_only) && '["windows-x86_64-msvc-to-mingw"]' || '["linux-x86_64","windows-x86_64","windows-x86_64-msvc","windows-x86_64-msvc-to-mingw"]') }}
+        tool: ${{ fromJSON(inputs.ledger_probe_only && '["ledger-probe"]' || inputs.codec_probe_only && '["codec-probe"]' || (inputs.tool && inputs.tool != 'all') && format('["{0}"]', inputs.tool) || '["cmm_lsp","t32_mcp","t32_lsp_mcp","t32_cli","simple_mcp_server","simple_lsp_mcp_server","simple_test_runner","simple_build_runner","serial_mcp","sj"]') }}
     runs-on: ${{ startsWith(matrix.platform, 'windows-') && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 120
     defaults:
@@ -130,6 +134,9 @@ jobs:
         run: |
           python -m unittest discover -s scripts/check -p test_phase4_tool_binary_acceptance.py
           python -m unittest discover -s scripts/check -p test_phase4_additional_binary_acceptance.py
+      - name: Verify ledger diagnostic checker
+        if: inputs.ledger_probe_only
+        run: python -m unittest discover -s scripts/check -p test_phase4_mir_ledger_native_acceptance.py
       - name: Install native LLVM tools (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -305,8 +312,28 @@ jobs:
           [[ "$probe_sha" =~ ^[0-9a-f]{64}$ ]]
           printf 'schema: observer-data-native-regression-v1\nstatus: PASS\ntarget: %s\nsha256: %s\n' \
             "$BUILD_TARGET" "$probe_sha" > build/phase4-tools/evidence/observer-data/receipt.sdn
+      - name: Compile and exercise actual MIR ledger diagnostics
+        if: inputs.ledger_probe_only
+        run: |
+          . scripts/setup/windows-msvc-to-mingw-target-env.shs
+          producer=$(cat build/phase4-tools/evidence/producer-path.txt)
+          if [ -f "$(dirname "$producer")/../PHASE" ]; then
+            export SIMPLE_ASSET_ROOT=$(cd "$(dirname "$producer")/.." && pwd)
+          fi
+          export SIMPLE_LIB="$PWD/src"
+          mkdir -p build/phase4-tools/evidence/mir-ledger
+          timeout 2700 "$producer" native-build --source src/compiler --source src/lib --entry-closure \
+            --entry scripts/check/fixtures/mir_ledger_long_path_native.spl \
+            --target "$BUILD_TARGET" --runtime-bundle core-c-bootstrap --mode one-binary --threads 1 \
+            --cache-dir "$PWD/build/phase4-tools/cache/ledger-probe" \
+            --output "$PWD/build/phase4-tools/artifacts/mir_ledger_long_path_native.exe" \
+            > build/phase4-tools/evidence/mir-ledger/build.log 2>&1
+          python scripts/check/phase4-mir-ledger-native-acceptance.py \
+            --binary "$PWD/build/phase4-tools/artifacts/mir_ledger_long_path_native.exe" \
+            --evidence "$PWD/build/phase4-tools/evidence/mir-ledger/receipt.sdn" \
+            > build/phase4-tools/evidence/mir-ledger/run.log 2>&1
       - name: Build and accept every native tool
-        if: '!inputs.codec_probe_only'
+        if: (!inputs.codec_probe_only) && (!inputs.ledger_probe_only)
         env:
           SELECTED_TOOL: ${{ matrix.tool }}
           SIMPLE_FILE_WORKERS: '1'
@@ -391,6 +418,8 @@ jobs:
             build/phase4-tools/in/.resume-evidence
             build/phase4-tools/producer/probe.*/build.log
             build/phase4-tools/producer/probe.*/run.log
+            build/phase4-tools/producer/diagnostics.*
+            build/lp-*
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14

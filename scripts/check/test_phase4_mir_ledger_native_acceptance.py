@@ -1,0 +1,95 @@
+"""Checker invariants only; filesystem fixtures never qualify a native owner."""
+import importlib.util
+from pathlib import Path
+import tempfile
+import unittest
+
+SPEC = importlib.util.spec_from_file_location(
+    "ledger_acceptance", Path(__file__).with_name("phase4-mir-ledger-native-acceptance.py"))
+acceptance = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(acceptance)
+
+
+class LedgerCheckerTests(unittest.TestCase):
+    def test_observation_requires_integer_code_and_distinct_fields(self):
+        good = 'schema: mir-ledger-native-observation-v1\nclaim_code: -3\npid: 123\n'
+        self.assertEqual(acceptance.parse_observation(good)["claim_code"], -3)
+        with self.assertRaisesRegex(AssertionError, "actual claim code"):
+            acceptance.parse_observation(good.replace("-3", "true"))
+        with self.assertRaisesRegex(AssertionError, "duplicate"):
+            acceptance.parse_observation(good + "pid: 456\n")
+
+    def test_relative_failure_is_classified_without_calling_it_a_pass(self):
+        cases = [{"name": name, "observation": {"claim_code": code}} for name, code in
+                 (("relplain", 1), ("relfork0", -3), ("absplain", 1), ("absfork0", 1))]
+        self.assertEqual(acceptance.hypothesis(cases),
+                         "confirmed-relative-publication-failure-with-absolute-success")
+        cases[-1]["observation"]["claim_code"] = -3
+        self.assertEqual(acceptance.hypothesis(cases), "inconclusive")
+
+    def test_successful_relative_and_absolute_claims_disprove_at_tested_depth(self):
+        cases = [{"name": name, "observation": {"claim_code": 1}} for name in
+                 ("relplain", "relfork0", "absplain", "absfork0")]
+        self.assertEqual(acceptance.hypothesis(cases), "disproved-at-tested-path-depth")
+
+    def fixture(self, root):
+        module, key = "lib.common.encoding.external_text.cas", "a" * 64
+        owners = ("cas-parent+fork-a", "cas-parent+fork-b")
+        cases = [{"exit_status": 0, "observation": {"owner": owner, "pid": 101 + index,
+                  "claim_code": 1 - index, "claim_state": "claimed" if index == 0 else "held_by_other"}}
+                 for index, owner in enumerate(owners)]
+        paths = acceptance.marker_paths(root, owners[0], module)
+        for name, path in paths.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(owners[0] + "\n" + module + "\n" + (key + "\n" if name == "claim" else ""))
+        return cases, module, key
+
+    def test_cas_checks_winner_record_and_loser_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cases, module, key = self.fixture(root)
+            acceptance.verify_cas(cases, root, module, key)
+            self.assertEqual(cases[0]["markers"]["claim"]["record"],
+                             cases[0]["observation"]["owner"] + "\n" + module + "\n" + key + "\n")
+
+    def test_cas_rejects_two_winners(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cases, module, key = self.fixture(root)
+            cases[1]["observation"]["claim_code"] = 1
+            with self.assertRaisesRegex(AssertionError, "one claim winner"):
+                acceptance.verify_cas(cases, root, module, key)
+
+    def test_cas_rejects_same_process_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cases, module, key = self.fixture(root)
+            cases[1]["observation"]["pid"] = cases[0]["observation"]["pid"]
+            with self.assertRaisesRegex(AssertionError, "actual process"):
+                acceptance.verify_cas(cases, root, module, key)
+
+    def test_cas_rejects_stale_owner_marker_for_loser(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cases, module, key = self.fixture(root)
+            path = acceptance.marker_paths(root, cases[1]["observation"]["owner"], module)["owner"]
+            path.parent.mkdir(parents=True)
+            path.write_text("stale ownership")
+            with self.assertRaisesRegex(AssertionError, "losing owner"):
+                acceptance.verify_cas(cases, root, module, key)
+
+    def test_cas_rejects_wrong_snapshot_key(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cases, module, key = self.fixture(root)
+            with self.assertRaisesRegex(AssertionError, "owner/module/key"):
+                acceptance.verify_cas(cases, root, module, "different-key")
+
+    def test_diagnostic_structure_is_sdn_not_an_opaque_json_record(self):
+        lines = acceptance.sdn_lines([{"name": "absfork0", "observation": {"claim_code": -3}}], 2)
+        self.assertIn('  - name: "absfork0"', lines)
+        self.assertIn("      claim_code: -3", lines)
+
+
+if __name__ == "__main__":
+    unittest.main()

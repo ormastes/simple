@@ -137,3 +137,36 @@ Whitespace checks and independent source/API review passed. The Simple specs
 are unrun because no compatible qualified interpreter is available; the
 explicit native SJ checker must still pass after compilation. This initial
 read-only subset does not establish full SJ/JJ acceptance.
+
+## Actual dependency and failure evidence
+
+Run 46266184587 successfully built the canonical raw backfill at b21b29821d8.
+The downloaded 17,975,576-byte archive matches SHA256
+aecf40957f57d15b74c4185c146661ff6595d77233fb112cab065c5362d7fc61.
+It contains 352 classic COFF objects, one short import and no bigobj objects;
+eight raw TLS section kinds are present. This is actual build/inventory
+evidence, not capsule admission or a retained-closure verdict.
+
+The bounded compiler rung 46263409535 failed native linking before a new
+compiler or Hello qualification existed. The data reader is no longer an
+undefined symbol; seven privileged port functions remain. Actual objects and
+initializer roots trace those references through the freestanding dynamic
+library -> VMM -> HAL -> port owner. No candidate PHASE or admission was
+published. A hosted import-selection repair is being verified separately.
+
+The file-worker route was actually selected in focused T32 LSP and MCP jobs,
+but it produced zero MIR verdicts. T32 LSP's first error is claim-publication
+failure, not 139 independent source errors. Its relative queue and fork
+marker lengths support an overlong-relative-path hypothesis; Windows rename
+already uses the wide API. The new native diagnostic calls the unchanged
+production claim owner in four relative/absolute plain/fork cases and two
+parent-gated processes competing for one immutable claim. All results and
+markers are retained; any publication failure remains nonzero. Nine checker
+regressions passed. Actual native execution is pending.
+
+The failed focused CMM producer selection cannot be assigned to authentication,
+network or provenance from the old receipts because release/version stderr
+was discarded. The resolver now retains bounded redacted operation/exit
+records without changing selection, floor, provenance, Hello or fallback
+rules. Its existing shell fixture passed all 15 checks. The previously
+accepted CMM binary is not being rebuilt merely to repeat that green gate.
