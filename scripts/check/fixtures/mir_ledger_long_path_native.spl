@@ -1,0 +1,67 @@
+# Native diagnostic entrypoint. Calls the production claim owner unchanged.
+# The parent checker owns fresh private roots, immutable request identities,
+# the CAS start gate, marker inspection, and the final verdict.
+use std.cli.cli_util.{get_cli_args}
+use std.io_runtime.{cwd_process, dir_create_all, file_exists, file_write, getpid, thread_sleep}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_claim, hir_shard_claim_reason_v1}
+
+fn probe_arg(args: [text], name: text) -> text:
+    var i = 0
+    while i + 1 < args.len():
+        if args[i] == name:
+            return args[i + 1]
+        i = i + 1
+    ""
+
+fn probe_scalar(value: text) -> text:
+    "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "\\r").replace("\n", "\\n") + "\""
+
+fn main() -> i64:
+    val args = get_cli_args()
+    val mode = probe_arg(args, "--case")
+    val ledger = probe_arg(args, "--root")
+    val owner_id = probe_arg(args, "--owner")
+    val module_name = probe_arg(args, "--module")
+    val key = probe_arg(args, "--key")
+    val gate = probe_arg(args, "--gate")
+    val ready = probe_arg(args, "--ready")
+    if (mode != "relative" and mode != "absolute" and mode != "cas") or ledger == "" or owner_id == "" or module_name == "" or key == "":
+        print "error: required --case relative|absolute|cas --root ROOT --owner OWNER --module MODULE --key KEY"
+        return 2
+    val absolute = ledger.starts_with("/") or (ledger.len() >= 3 and ledger[1:2] == ":")
+    if (mode == "relative" and absolute) or (mode != "relative" and not absolute):
+        print "error: ledger path does not match the requested case"
+        return 2
+    val made = dir_create_all(ledger)
+    if mode == "cas":
+        if gate == "" or ready == "" or not file_write(ready, owner_id + "\n"):
+            print "error: CAS ready publication failed"
+            return 2
+        var polls = 0
+        while not file_exists(gate) and polls < 3000:
+            thread_sleep(10)
+            polls = polls + 1
+        if not file_exists(gate):
+            print "error: CAS start gate deadline exceeded"
+            return 2
+    val code = hir_shard_recovery_claim(ledger, owner_id, module_name, key)
+    print "schema: mir-ledger-native-observation-v1"
+    print "case: {probe_scalar(mode)}"
+    print "root: {probe_scalar(ledger)}"
+    print "cwd: {probe_scalar(cwd_process())}"
+    print "owner: {probe_scalar(owner_id)}"
+    print "module: {probe_scalar(module_name)}"
+    print "key: {probe_scalar(key)}"
+    print "pid: {getpid()}"
+    print "root_chars: {ledger.byte_len()}"
+    print "directory_created: {made}"
+    print "claim_code: {code}"
+    print "reason: {probe_scalar(hir_shard_claim_reason_v1(code))}"
+    if code == 1:
+        print "claim_state: claimed"
+    elif code == 0:
+        print "claim_state: held_by_other"
+    else:
+        print "claim_state: error"
+        return 1
+    0
