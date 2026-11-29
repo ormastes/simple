@@ -1,3 +1,5 @@
+#![allow(primitive_api)] # WindowClient IPC methods accept primitive window/geometry scalars
+
 # WindowClient methods: impl block for connect/disconnect, window create/destroy, title/resize/move, focus, minimize/maximize/restore, content update, and event polling.
 use os.userlib.window.*
 # Window Client Library — user-space API for window management
@@ -25,12 +27,15 @@ use os.userlib.window.*
 #
 # Wire protocol:
 #   Outgoing requests to compositor use the same encoding as wm_service.spl.
-#   Incoming events (input, close, focus) are pushed by the WM service.
+#   Incoming events (input, close, focus, resize) are pushed by the WM service.
 
 use os.userlib.syscall_raw.{syscall}
-use os.userlib.ipc_protocol.{COMP_CREATE_WINDOW, COMP_DESTROY_WINDOW, COMP_UPDATE_TREE, COMP_FOCUS, COMP_RESIZE, COMP_MOVE, COMP_SET_TITLE, COMP_MINIMIZE, COMP_MAXIMIZE, COMP_RESTORE, COMP_INPUT_EVENT, COMP_CLOSE_REQUEST, COMP_FOCUS_CHANGED}
+use os.userlib.ipc_protocol.{COMP_CREATE_WINDOW, COMP_CREATE_WEB_WINDOW, COMP_DESTROY_WINDOW, COMP_UPDATE_TREE, COMP_FOCUS, COMP_RESIZE, COMP_MOVE, COMP_SET_TITLE, COMP_MINIMIZE, COMP_MAXIMIZE, COMP_RESTORE, COMP_INPUT_EVENT, COMP_CLOSE_REQUEST, COMP_FOCUS_CHANGED}
+use common.window_protocol.compositor_methods.{COMP_RESIZE_EVENT}
 use common.window_protocol.window_protocol.{WmCreateRequest, WmCreateResponse, WmInputEvent, WmCloseRequest, WmResizeRequest, WmMoveRequest, WmFocusEvent, WmStatus, WM_STATUS_OK, WM_STATUS_ERROR, WM_EVENT_CLOSE, WM_EVENT_FOCUS, WM_EVENT_RESIZE, wm_input_event}
 use common.window_protocol.geometry.{WindowId, Point, Px, KeyCode, Modifiers, WmEventType}
+use std.common.binary_io.{f64_from_bits}
+use std.common.text_bytes.{bytes_to_text}
 use os.userlib.process.{getpid}
 
 use os.kernel.log.klog_api.{log_raw_println}
@@ -39,6 +44,18 @@ extern fn rt_host_wm_client_connect(app_id: text, process_id: i64) -> i64
 extern fn rt_host_wm_client_request(client_id: i64, method: i64, window_id: i64, title: text, x: i64, y: i64, w: i64, h: i64, content: text, process_id: i64, app_id: text, timeout_ms: i64) -> (i64, i64)
 extern fn rt_host_wm_client_poll_event(client_id: i64, blocking: bool) -> (i64, i64, i64, i64, i64, i64)
 extern fn unsafe_addr_of(ref: any) -> u64
+
+var _wc_test_capture_enabled: bool = false
+var _wc_captured_methods: [u32] = []
+var _wc_captured_payloads: [[u8]] = []
+var _wc_scripted_replies: [[u8]] = []
+
+fn _decode_u32(data: [u8], offset: i32) -> u32:
+    val b0 = data[offset].to_u32()
+    val b1 = data[offset + 1].to_u32()
+    val b2 = data[offset + 2].to_u32()
+    val b3 = data[offset + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
 
 # Syscall numbers — canonical values from src/os/kernel/ipc/syscall.spl
 # dispatcher cases 20..23. Keep in sync with test/01_unit/os/kernel/ipc/
@@ -184,8 +201,57 @@ impl WindowClient:
         for b in app_id_bytes:
             payload.push(b)
 
-        # Send request
-        self._send_request(COMP_CREATE_WINDOW, payload)
+        # Send request and read window id reply
+        self._send_create_and_read_window_id(COMP_CREATE_WINDOW, payload, title, width, height)
+
+    me create_web_window(url: text, x: i32, y: i32, width: i32, height: i32) -> u64:
+        """Create a web-engine-backed window via COMP_CREATE_WEB_WINDOW.
+
+        Payload: url_len(u32) | url(bytes) | x(i32) | y(i32) | w(i32) | h(i32)
+        Returns the window_id (>0 on success, 0 on failure).
+        """
+        if not self.connected:
+            log_raw_println("[window-client] Not connected")
+            return 0
+        if self.app_id == "":
+            self.app_id = _runtime_window_app_identity()
+
+        if self.host_client_id > 0:
+            val (status, wid_i64) = rt_host_wm_client_request(
+                self.host_client_id,
+                COMP_CREATE_WEB_WINDOW.to_i64(),
+                0,
+                url,
+                x.to_i64(),
+                y.to_i64(),
+                width.to_i64(),
+                height.to_i64(),
+                url,
+                0,
+                self.app_id,
+                5000
+            )
+            if status == 0 and wid_i64 > 0:
+                self.window_id = wid_i64.to_u64()
+                log_raw_println("[window-client] Created hosted web window {wid_i64}: '{url}'")
+                return self.window_id
+            log_raw_println("[window-client] Hosted create_web_window failed with status {status}")
+            return 0
+
+        var payload: [u8] = []
+        val url_bytes = url.bytes()
+        _push_u32(payload, url_bytes.len().to_u32())
+        for b in url_bytes:
+            payload.push(b)
+        _push_i32(payload, x)
+        _push_i32(payload, y)
+        _push_i32(payload, width)
+        _push_i32(payload, height)
+
+        self._send_create_and_read_window_id(COMP_CREATE_WEB_WINDOW, payload, url, width, height)
+
+    me _send_create_and_read_window_id(method: u32, payload: [u8], label: text, width: i32, height: i32) -> u64:
+        self._send_request(method, payload)
 
         # Wait for response: status(i32) | window_id(u64)
         val reply = self._recv_reply()
@@ -198,7 +264,7 @@ impl WindowClient:
 
         if status == WM_STATUS_OK.value and wid > 0:
             self.window_id = wid
-            log_raw_println("[window-client] Created window {wid}: '{title}' ({width}x{height})")
+            log_raw_println("[window-client] Created window {wid}: '{label}' ({width}x{height})")
             return wid
         else:
             log_raw_println("[window-client] Create window failed with status {status}")
@@ -622,7 +688,7 @@ impl WindowClient:
         return wm_input_event(
             WindowId(value: self.window_id),
             WM_EVENT_CLOSE,
-            KeyCode(value: 0),
+            KeyCode(code: 0u32, name: ""),
             Point.xy(0, 0)
         )
 
@@ -640,6 +706,27 @@ impl WindowClient:
         """Check if there are buffered events waiting."""
         self.event_queue.len() > 0
 
+    # -- Test Capture Controls -----------------------------------------------
+
+    static fn enable_test_capture(enabled: bool):
+        _wc_test_capture_enabled = enabled
+        _wc_captured_methods = []
+        _wc_captured_payloads = []
+        _wc_scripted_replies = []
+
+    static fn push_test_reply(reply: [u8]):
+        _wc_scripted_replies = _wc_scripted_replies.push(reply)
+
+    static fn take_captured_methods() -> [u32]:
+        val methods = _wc_captured_methods
+        _wc_captured_methods = []
+        methods
+
+    static fn take_captured_payloads() -> [[u8]]:
+        val payloads = _wc_captured_payloads
+        _wc_captured_payloads = []
+        payloads
+
     # -- Internal: IPC Communication -----------------------------------------
 
     me _send_request(method: u32, payload: [u8]):
@@ -648,6 +735,10 @@ impl WindowClient:
         Builds an IPC message with the given method and payload,
         sends it to the compositor's port with our app_port as source.
         """
+        if _wc_test_capture_enabled:
+            _wc_captured_methods = _wc_captured_methods.push(method)
+            _wc_captured_payloads = _wc_captured_payloads.push(payload)
+            return
         # Build message: method_header(u32) + payload
         var msg: [u8] = []
         _push_u32(msg, method)
@@ -669,6 +760,18 @@ impl WindowClient:
         Blocking recv on our app_port. Returns the raw reply bytes.
         Returns empty array on error.
         """
+        if _wc_test_capture_enabled:
+            if _wc_scripted_replies.len() == 0:
+                return []
+            val first = _wc_scripted_replies[0]
+            var rest: [[u8]] = []
+            var ri = 1
+            while ri < _wc_scripted_replies.len():
+                rest = rest.push(_wc_scripted_replies[ri])
+                ri = ri + 1
+            _wc_scripted_replies = rest
+            return first
+
         val msg_raw = syscall(SYS_IPC_RECV, self.app_port, 0xFFFFFFFF, 0, 0, 0)
         if msg_raw <= 0:
             return []
@@ -685,79 +788,119 @@ impl WindowClient:
             i = i + 1
         result
 
-    fn _parse_incoming_event(msg_addr: u64) -> WmInputEvent?:
-        """Parse an incoming event message from the compositor.
+    fn parse_incoming_event_bytes(payload: [u8]) -> WmInputEvent?:
+        """Parse an incoming event payload byte array from the compositor.
 
-        The WM service sends events with a leading method u32:
+        Supported wire payloads:
           COMP_INPUT_EVENT:  method(u32) | window_id(u64) | event_type(u32) |
-                             key_code(u32) | mouse_x(i32) | mouse_y(i32) | modifiers(u32)
+                             key_code(u32) | mouse_x(i32) | mouse_y(i32) |
+                             modifiers(u32)? | text_len(u32)? | text(bytes)? |
+                             scroll_dx_bits(u64)? | scroll_dy_bits(u64)?
           COMP_CLOSE_REQUEST: method(u32) | window_id(u64)
           COMP_FOCUS_CHANGED: method(u32) | window_id(u64) | focused(u8)
+          COMP_RESIZE_EVENT:  method(u32) | window_id(u64) | width(i32) | height(i32)
         """
+        val payload_len = payload.len()
+        if payload_len < 4:
+            return None
+
+        val method = _decode_u32(payload, 0)
+
+        if method == COMP_INPUT_EVENT:
+            if payload_len < 28:
+                return None
+            val wid = _decode_u64(payload, 4)
+            val event_type = _decode_u32(payload, 12)
+            val key_code = _decode_u32(payload, 16)
+            val mouse_x = _decode_i32(payload, 20)
+            val mouse_y = _decode_i32(payload, 24)
+            var modifiers: u32 = 0
+            if payload_len >= 32:
+                modifiers = _decode_u32(payload, 28)
+            var committed_text = ""
+            var scroll_dx: f64 = 0.0
+            var scroll_dy: f64 = 0.0
+            if payload_len >= 36:
+                val text_len = _decode_u32(payload, 32)
+                val text_end = 36 + text_len.to_i32()
+                if payload_len < text_end:
+                    return None
+                if text_len > 0u32:
+                    var raw_bytes: [u8] = []
+                    var ti: i32 = 0
+                    while ti < text_len.to_i32():
+                        raw_bytes = raw_bytes.push(payload[36 + ti])
+                        ti = ti + 1
+                    committed_text = bytes_to_text(raw_bytes)
+                if payload_len >= text_end + 16:
+                    scroll_dx = f64_from_bits(_decode_u64(payload, text_end))
+                    scroll_dy = f64_from_bits(_decode_u64(payload, text_end + 8))
+            return WmInputEvent(
+                event_type: WmEventType.from_u32(event_type),
+                window_id: WindowId(value: wid),
+                point: Point.xy(mouse_x, mouse_y),
+                key_code: KeyCode(code: key_code, name: ""),
+                modifiers: Modifiers.from_bits(modifiers),
+                scroll_dx: scroll_dx,
+                scroll_dy: scroll_dy,
+                committed_text: committed_text
+            )
+        if method == COMP_CLOSE_REQUEST:
+            if payload_len < 12:
+                return None
+            val wid = _decode_u64(payload, 4)
+            if wid == 0u64:
+                return None
+            return wm_input_event(
+                WindowId(value: wid),
+                WM_EVENT_CLOSE,
+                KeyCode(code: 0u32, name: ""),
+                Point.xy(0, 0)
+            )
+        if method == COMP_FOCUS_CHANGED:
+            if payload_len < 13:
+                return None
+            val wid = _decode_u64(payload, 4)
+            val focused_byte = payload[12]
+            if wid == 0u64 or (focused_byte != 0u8 and focused_byte != 1u8):
+                return None
+            return wm_input_event(
+                WindowId(value: wid),
+                WM_EVENT_FOCUS,
+                KeyCode(code: focused_byte.to_u32(), name: ""),
+                Point.xy(0, 0)
+            )
+        if method == COMP_RESIZE_EVENT:
+            if payload_len < 20:
+                return None
+            val wid = _decode_u64(payload, 4)
+            val width = _decode_i32(payload, 12)
+            val height = _decode_i32(payload, 16)
+            if wid == 0u64 or width <= 0 or height <= 0:
+                return None
+            return wm_input_event(
+                WindowId(value: wid),
+                WM_EVENT_RESIZE,
+                KeyCode(code: 0u32, name: ""),
+                Point.xy(width, height)
+            )
+        log_raw_println("[window-client] Unknown event method {method}")
+        return None
+
+    fn _parse_incoming_event(msg_addr: u64) -> WmInputEvent?:
+        """Parse an incoming event message from the compositor IPC buffer."""
         val payload_len = _read_u32_at(msg_addr + 24)
         val payload_addr = msg_addr + 32
 
-        if payload_len < 4:
-            return nil
+        if payload_len < 4u32 or payload_len > 65536u32:
+            return None
 
-        val method = _read_u32_at(payload_addr)
-
-        match method:
-            COMP_INPUT_EVENT:
-                if payload_len < 28:
-                    return nil
-                val wid = _read_u64_at(payload_addr + 4)
-                val event_type = _read_u32_at(payload_addr + 12)
-                val key_code = _read_u32_at(payload_addr + 16)
-                val mouse_x = _read_i32_at(payload_addr + 20)
-                val mouse_y = _read_i32_at(payload_addr + 24)
-                var modifiers: u32 = 0
-                if payload_len >= 32:
-                    modifiers = _read_u32_at(payload_addr + 28)
-                var committed_text = ""
-                if payload_len >= 36:
-                    val text_len = _read_u32_at(payload_addr + 32)
-                    if text_len > 0u32 and payload_len >= 36u64 + text_len.to_u64():
-                        var raw_bytes: [u8] = []
-                        var ti: u64 = 0u64
-                        while ti < text_len.to_u64():
-                            raw_bytes = raw_bytes.push(_read_u8_at(payload_addr + 36u64 + ti))
-                            ti = ti + 1u64
-                        committed_text = bytes_to_text(raw_bytes)
-                return WmInputEvent(
-                    event_type: WmEventType.from_u32(event_type),
-                    window_id: WindowId(value: wid),
-                    point: Point.xy(mouse_x, mouse_y),
-                    key_code: KeyCode(code: key_code, name: ""),
-                    modifiers: Modifiers.from_bits(modifiers),
-                    scroll_dx: 0.0,
-                    scroll_dy: 0.0,
-                    committed_text: committed_text
-                )
-            COMP_CLOSE_REQUEST:
-                if payload_len < 12:
-                    return nil
-                val wid = _read_u64_at(payload_addr + 4)
-                return wm_input_event(
-                    WindowId(value: wid),
-                    WM_EVENT_CLOSE,
-                    KeyCode(code: 0u32, name: ""),
-                    Point.xy(0, 0)
-                )
-            COMP_FOCUS_CHANGED:
-                if payload_len < 13:
-                    return nil
-                val wid = _read_u64_at(payload_addr + 4)
-                val focused_byte = _read_u8_at(payload_addr + 12)
-                return wm_input_event(
-                    WindowId(value: wid),
-                    WM_EVENT_FOCUS,
-                    KeyCode(code: focused_byte.to_u32(), name: ""),
-                    Point.xy(0, 0)
-                )
-            _:
-                log_raw_println("[window-client] Unknown event method {method}")
-                return nil
+        var payload: [u8] = []
+        var i: u32 = 0u32
+        while i < payload_len:
+            payload.push(_read_u8_at(payload_addr + i.to_u64()))
+            i = i + 1u32
+        self.parse_incoming_event_bytes(payload)
 
 # ============================================================================
 # Memory Access Helpers
