@@ -1,0 +1,38 @@
+schema_version: 1
+scope: "Vulkan Tile GEMM shader through the actual managed Vulkan runtime ring on NVIDIA GB10"
+release_base: "71130c5e088b0e5f07e702f24d3316ced10dd1ca"
+provider_source_commit: "172d4adc1be8d9a9e711738b27e13c03c7c147f5"
+provider_build: "cargo build --offline -p simple-runtime --lib --features vulkan -j3"
+provider_sha256: "59d5443ab0cb3bab3bd17fcca89b9e032a98273fb2c6ab536426d04053929754"
+shader_source: "test/03_system/feature/processing/fixtures/vulkan_tile_gemm.comp"
+shader_source_sha256: "200d33b9ce2c95672bda483241109d6b1acac9d74399a16bed7692f829a0d452"
+shader_spirv_sha256: "3c7d6d55fe04bea52b9060b47121078a598fca0e06695f967d51f60c495dcfd1"
+shader_compiler: "glslang 16.0.0"
+spirv_tools: "SPIRV-Tools v2025.4 v2025.4-0-g7f2d9ee"
+spirv_target: "Vulkan 1.2"
+spirv_build: "Compile for Vulkan 1.2 with glslangValidator -V -S comp. Disassemble with spirv-dis --raw-id. Add capabilities SignedZeroInfNanPreserve and RoundingModeRTE immediately after Shader. Add both matching 32-bit execution modes immediately after LocalSize. Require NoContraction on OpFMul and OpFAdd and absence of Fma. Assemble with spirv-as --target-env vulkan1.2. Validate with spirv-val --target-env vulkan1.2."
+spirv_validate: "PASS"
+device: "NVIDIA GB10"
+device_uuid: "1883ff9c30a91b8abc50ef34ac2f5a89"
+driver_uuid: "6d5e1e1841115cbdae1ec369f9e3c390"
+float_controls_observed_vulkaninfo:
+    shaderSignedZeroInfNanPreserveFloat32: true
+    shaderRoundingModeRTEFloat32: true
+float_controls_required: "Require both float controls on the leased selected physical device before admitting the pipeline. The vulkaninfo observation and successful hardware run qualify this fixture."
+runtime_identity_entry: "rt_vulkan_selected_device_identity_v1 in src/compiler_rust/runtime/src/vulkan_graphics_runtime_device.rs. It verifies the selected token, nonquarantined generation, physical device type, and nonzero UUIDs."
+runtime_float_controls_entry: "MISSING: no generation-bound float-controls query was found in the runtime or Simple Vulkan SFFI. The identity entry queries PhysicalDeviceIDProperties, which supplies UUIDs. Query PhysicalDeviceFloatControlsProperties under the same token and device ownership checks."
+numeric_reference: "Independent IEEE binary16 decode and binary32 rounding at every multiplication and addition. Finite and infinite output compared as binary32 bits, NaNs compared by classification."
+layout: "Private set 0 binding 0 storage buffer with dense row-major packed half words for left, then right, then disjoint uint words for row-major FP32 output. Materialize validated strided views at their declared offsets. Low half comes first. A zero pad completes each odd operand. Read back the output span only after ring retirement."
+push_words: ["M", "N", "K", "right_word_offset", "output_word_offset", "positive_clipped_inner_step", "relu_0_or_1"]
+dispatch: "128 local invocations per group. One output cell per invocation. Split group count at X=65535 and flatten X/Y in the shader. Input and output each capped at 16,777,216 logical values. Positive output with K=0 still dispatches. Empty output skips allocation and submission."
+provider_ring: "Actual canonical runtime compiled with the Vulkan feature. Create private descriptor/storage, verify generation-bound physical identity, confirm global shutdown and reselect rejected under lease, bind, push, dispatch, end, submit, poll, retire, transfer, reject stale token, close, then global shutdown."
+physical_probe: "PASS"
+cases:
+  - {name: "strided-odd-grid", m: 17, n: 11, k: 5, output_cells: 187, submitted: true, oracle: "Exact binary32 parity through odd input packing and partial workgroup tail"}
+  - {name: "strided-relu", m: 3, n: 3, k: 3, output_cells: 9, submitted: true, oracle: "Ordered negative values clamp to positive zero"}
+  - {name: "ordered-f32-tie", m: 1, n: 1, k: 3, output_cells: 1, submitted: true, oracle: "16,777,216 + 1 - 16,777,216 rounds to zero in ascending K"}
+  - {name: "nan-infinity-half-subnormal", m: 4, n: 3, k: 1, output_cells: 12, submitted: true, oracle: "Half minimum subnormal, NaN and signed infinity inputs preserve the reference semantics"}
+  - {name: "zero-k", m: 3, n: 5, k: 0, output_cells: 15, submitted: true, oracle: "Positive zero at each output without reading operands"}
+  - {name: "zero-output", m: 0, n: 1, k: 3, output_cells: 0, submitted: false, oracle: "No work"}
+wrapper_scope: "PENDING: Simple packed view adapter, configured Vulkan Tile selection, SOSIX integration, and full SSpec. This receipt exercises the provider and compiled shader."
+spec_reference: "https://docs.vulkan.org/spec/latest/appendices/spirvenv.html"
