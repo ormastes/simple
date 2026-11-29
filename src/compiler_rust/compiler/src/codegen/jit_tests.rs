@@ -709,3 +709,22 @@ fn caller() -> i64:
     let status = unsafe { jit.call_i64_void("caller").expect("execute caller in JIT") };
     assert_eq!(status, -1, "negative timeout_ms must return early with exit code -1");
 }
+
+/// `if x.is_none(): return` narrows `x` to its payload for the rest of the
+/// block. The JIT used to keep the Option word, so passing `x` to a
+/// struct/trait parameter read the Some box (`b.id` gave 1 for 42) and trait
+/// dispatch missed the vtable (exit 70).
+const GUARD_NARROW_SOURCE: &str = "trait Backend:\n    fn code() -> i64\n\nstruct Soft:\n    id: i64\n\nimpl Backend for Soft:\n    fn code() -> i64:\n        self.id + 1000\n\nclass Sink:\n    var backend: Backend\n\nstruct Holder:\n    active: Soft?\n\nfn take(b: Soft) -> i64:\n    b.id\n\nfn dispatch(b: Backend) -> i64:\n    b.code()\n\nfn via_param(o: Soft?) -> i64:\n    if o.is_none():\n        return -1\n    take(o)\n\nfn via_var(h: Holder) -> i64:\n    val active = h.active\n    if active.is_none():\n        return -1\n    val parent = active\n    val s = Sink(backend: parent)\n    dispatch(parent) + s.backend.code()\n\nfn via_not_exists(o: Soft?) -> i64:\n    if not o.?:\n        return -1\n    dispatch(o)\n\nfn keeps_option_queries(o: Soft?) -> i64:\n    if o.is_none():\n        return -1\n    var n = 0\n    if o.is_some():\n        n = n + 1\n    if o.is_none():\n        n = n + 100\n    n + o.unwrap().id + (o ?? Soft(id: 5)).id\n\nfn unguarded(o: Soft?) -> i64:\n    if o.is_none():\n        print \"absent\"\n    0\n\nfn p1() -> i64:\n    via_param(Some(Soft(id: 42)))\n\nfn p2() -> i64:\n    via_param(None)\n\nfn p3() -> i64:\n    via_var(Holder(active: Some(Soft(id: 42))))\n\nfn p4() -> i64:\n    via_var(Holder(active: None))\n\nfn p5() -> i64:\n    via_not_exists(Some(Soft(id: 7)))\n\nfn p6() -> i64:\n    keeps_option_queries(Some(Soft(id: 42)))\n\nfn p7() -> i64:\n    unguarded(Some(Soft(id: 42)))\n";
+
+#[test]
+fn early_return_is_none_guard_narrows_option_local_for_struct_and_trait_slots() {
+    let jit = jit_compile(GUARD_NARROW_SOURCE).expect("guard-narrow fixture compiles in JIT");
+    let run = |name: &str| unsafe { jit.call_i64_void(name).expect("execute in JIT") };
+    assert_eq!(run("p1"), 42, "narrowed param passed to a struct param keeps its payload");
+    assert_eq!(run("p2"), -1, "the guard still returns on None");
+    assert_eq!(run("p3"), 2084, "narrowed var flows into trait field and trait param");
+    assert_eq!(run("p4"), -1);
+    assert_eq!(run("p5"), 1007, "`if not o.?: return` narrows like `is_none()`");
+    assert_eq!(run("p6"), 1 + 42 + 42, "Option queries on the narrowed name keep their meaning");
+    assert_eq!(run("p7"), 0, "a non-diverging guard does not narrow");
+}

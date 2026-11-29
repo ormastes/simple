@@ -16,6 +16,85 @@ use super::lowerer::Lowerer;
 /// this must move with it.
 const OPTION_ENUM_ID: i64 = 1;
 
+/// Subject name of a statement-level `if x.is_none():` / `if not x.?:` guard
+/// with no `elif`/`else` whose body ends by leaving the block.
+fn diverging_absence_guard_subject(node: &Node) -> Option<&str> {
+    let Node::If(if_stmt) = node else { return None };
+    if if_stmt.let_pattern.is_some() || !if_stmt.elif_branches.is_empty() || if_stmt.else_block.is_some() {
+        return None;
+    }
+    if !matches!(
+        if_stmt.then_block.statements.last(),
+        Some(Node::Return(_) | Node::Break(_) | Node::Continue(_))
+    ) {
+        return None;
+    }
+    let subject = match &if_stmt.condition {
+        Expr::MethodCall { receiver, method, args, .. } if method == "is_none" && args.is_empty() => receiver.as_ref(),
+        Expr::Unary { op: ast::UnaryOp::Not, operand } => match operand.as_ref() {
+            Expr::ExistsCheck(inner) => inner.as_ref(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    match subject {
+        Expr::Identifier(name) => Some(name.as_str()),
+        _ => None,
+    }
+}
+
+/// True when any later statement still uses `name` as an Option or assigns
+/// it, so narrowing it to the payload would change that statement's meaning.
+fn tail_keeps_optional_view(name: &str, tail: &[Node]) -> bool {
+    let is_name = |expr: &Expr| matches!(expr, Expr::Identifier(n) if n == name);
+    let expr_probe = |expr: &Expr| match expr {
+        Expr::MethodCall { receiver, method, .. } => {
+            is_name(receiver)
+                && matches!(
+                    method.as_str(),
+                    "is_some" | "is_none" | "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default"
+                        | "map" | "and_then" | "or_else" | "or" | "ok_or" | "filter" | "flat_map" | "take" | "replace"
+                        | "is_ok" | "is_err" | "unwrap_err" | "get_or_insert"
+                )
+        }
+        Expr::OptionalMethodCall { receiver, .. } => is_name(receiver),
+        Expr::ExistsCheck(inner) | Expr::Try(inner) | Expr::ForceUnwrap(inner) => is_name(inner),
+        Expr::OptionalChain { expr, .. }
+        | Expr::Coalesce { expr, .. }
+        | Expr::UnwrapOr { expr, .. }
+        | Expr::UnwrapElse { expr, .. }
+        | Expr::UnwrapOrReturn { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::CastOr { expr, .. }
+        | Expr::CastElse { expr, .. }
+        | Expr::CastOrReturn { expr, .. } => is_name(expr),
+        Expr::Match { subject, .. } => is_name(subject),
+        Expr::Binary { op, left, right } => {
+            matches!(op, ast::BinOp::Eq | ast::BinOp::NotEq | ast::BinOp::Is) && (is_name(left) || is_name(right))
+        }
+        _ => false,
+    };
+    let pattern_on_name = |condition: &Expr| match condition {
+        Expr::ExistsCheck(inner) => is_name(inner),
+        other => is_name(other),
+    };
+    let node_probe = |node: &Node| match node {
+        Node::Assignment(stmt) => is_name(&stmt.target),
+        Node::If(stmt) => {
+            (stmt.let_pattern.is_some() && pattern_on_name(&stmt.condition))
+                || stmt
+                    .elif_branches
+                    .iter()
+                    .any(|(pattern, condition, _)| pattern.is_some() && pattern_on_name(condition))
+        }
+        Node::While(stmt) => stmt.let_pattern.is_some() && pattern_on_name(&stmt.condition),
+        Node::Match(stmt) => is_name(&stmt.subject),
+        _ => false,
+    };
+    let probe = super::module_lowering::AstProbe { expr: &expr_probe, node: &node_probe };
+    tail.iter().any(|node| super::module_lowering::node_any(node, &probe))
+}
+
 /// Map an augmented-assignment operator to the binary operator it desugars to.
 ///
 /// Returns `None` for a plain `=` and for `~=` — neither carries an arithmetic
@@ -492,8 +571,10 @@ impl Lowerer {
         self.lifetime_context.enter_scope(ScopeKind::Block, span);
 
         let mut stmts = Vec::new();
-        for node in &block.statements {
+        for (index, node) in block.statements.iter().enumerate() {
             stmts.extend(self.lower_node(node, ctx)?);
+            let narrowed = self.narrow_after_absence_guard(node, &block.statements[index + 1..], ctx);
+            stmts.extend(narrowed);
         }
 
         // Exit block scope
@@ -501,6 +582,55 @@ impl Lowerer {
         ctx.local_map = saved_local_map;
 
         Ok(stmts)
+    }
+
+    /// `if x.is_none(): return` (or `if not x.?:`) with no `elif`/`else` and
+    /// a then-block that ends in `return`/`break`/`continue` proves `x`
+    /// present for the rest of the enclosing block. Rebind `x` there to its
+    /// unwrapped struct/class payload so a struct- or trait-typed slot (call
+    /// argument, field init, field store, `val p = x`) receives the object and
+    /// not the Option word: the JIT read the `Some` box (`b.id` gave 1 for 42)
+    /// and trait dispatch missed the vtable (exit 70). The rebinding is
+    /// skipped when the tail still treats `x` as an Option (Option methods,
+    /// `??`, `.?`, `if val`/`match`/comparison on it) or reassigns it.
+    fn narrow_after_absence_guard(&mut self, node: &Node, tail: &[Node], ctx: &mut FunctionContext) -> Vec<HirStmt> {
+        let Some(name) = diverging_absence_guard_subject(node) else {
+            return Vec::new();
+        };
+        let Some(subject_idx) = ctx.lookup(name) else {
+            return Vec::new();
+        };
+        let Some((subject_ty, mutability)) = ctx.locals.get(subject_idx).map(|local| (local.ty, local.mutability))
+        else {
+            return Vec::new();
+        };
+        let Some(payload_ty) = self
+            .optional_reference_payload_inner(subject_ty)
+            .or_else(|| self.optional_enum_payload_inner(subject_ty))
+        else {
+            return Vec::new();
+        };
+        if !matches!(self.module.types.get(payload_ty), Some(HirType::Struct { .. })) {
+            return Vec::new();
+        }
+        if tail_keeps_optional_view(name, tail) {
+            return Vec::new();
+        }
+        let narrowed_idx = ctx.add_local(name.to_string(), payload_ty, mutability);
+        vec![HirStmt::Let {
+            local_index: narrowed_idx,
+            ty: payload_ty,
+            value: Some(HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_unwrap_or_self".to_string(),
+                    args: vec![HirExpr {
+                        kind: HirExprKind::Local(subject_idx),
+                        ty: subject_ty,
+                    }],
+                },
+                ty: payload_ty,
+            }),
+        }]
     }
 
     fn lower_elif_chain(
