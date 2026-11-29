@@ -17,6 +17,16 @@ that would print success markers and exit 1. The prior release wrapper returned
 0 even though it also recorded an overall failure. Other checks in this
 inventory still need their own evidence.
 
+## Single-file parser memory check hardened on 2026-11-29
+
+`check-stage4-selfhost-parse-memory.shs` now requires a source-matched
+Stage 4 provenance receipt before replacing prior measurements or running
+the native build. It also requires a nonempty native artifact before
+reporting a pass. The previous check accepted an executable that did
+nothing and exited successfully. `--self-check` exercises missing and
+invalid provenance and verifies that prior evidence survives both cases.
+The live parser memory measurement still requires an admitted compiler.
+
 ## Engine2D no-mirror fast render check hardened on 2026-11-29
 
 `check-engine2d-nomirror-fast-render-evidence.shs` now admits a source-matched
