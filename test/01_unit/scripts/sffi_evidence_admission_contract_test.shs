@@ -140,4 +140,36 @@ openssl pkeyutl -sign -inkey "$work/untrusted-private.pem" -rawin \
     -in "$work/manifest.tsv" -out "$work/signature.bin"
 expect_reject substituted-signature verify
 
+cp "$work/manifest.tsv" "$work/manifest-template.tsv"
+write_signed_cpu_report() {
+    provider=$1
+    report_target=$2
+    descriptor=$3
+    printf 'schema\tsimple.sffi-verification-report.v3\nprovider_id\t%s\nartifact_sha256\t%s\nabi_registry_sha256\t%s\nresult\tpass\ntarget\t%s\nprocessing_descriptor\t%s\n' \
+        "$provider" "$artifact_hash" "$abi_hash" "$report_target" "$descriptor" >"$work/report.tsv"
+    measured_report=$(hash "$work/report.tsv")
+    awk -F '\t' -v provider="$provider" -v digest="$measured_report" '
+        BEGIN { OFS = "\t" }
+        $1 == "provider_id" { $2 = provider }
+        $1 == "verification_report_sha256" { $2 = digest }
+        { print }
+    ' "$work/manifest-template.tsv" >"$work/manifest.tsv"
+    printf 'test-key\t%s\tpublic.pem\n' "$provider" >"$work/trust.tsv"
+    openssl pkeyutl -sign -inkey "$work/private.pem" -rawin \
+        -in "$work/manifest.tsv" -out "$work/signature.bin"
+}
+
+cpu_provider=simple.processing.cpu-reference.v1
+write_signed_cpu_report "$cpu_provider" x86_64-linux 2/3/4/5
+verify >/dev/null
+awk -F '\t' '$1 == "code" && $2 == "SFFI-ADMITTED" { found=1 } END { exit !found }' "$work/status.tsv"
+echo 'PASS: descriptor-bound CPU verification report admitted'
+
+write_signed_cpu_report "$cpu_provider" aarch64-linux 2/3/4/5
+expect_reject cpu-report-target-mismatch verify
+write_signed_cpu_report "$cpu_provider" x86_64-linux 2/3/4
+expect_reject cpu-report-incomplete-descriptor verify
+write_signed_cpu_report test.provider x86_64-linux 2/3/4/5
+expect_reject cpu-report-other-provider verify
+
 echo 'STATUS: PASS sffi-evidence-admission-contract'
