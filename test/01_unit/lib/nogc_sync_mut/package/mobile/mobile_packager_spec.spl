@@ -1,0 +1,455 @@
+# @cover src/lib/nogc_sync_mut/package/mobile/manifest.spl 85%
+# @cover src/lib/nogc_sync_mut/package/mobile/planner.spl 85%
+# @cover src/lib/nogc_sync_mut/package/mobile/android_adapter.spl 85%
+# @cover src/lib/nogc_sync_mut/package/mobile/ios_adapter.spl 85%
+# @cover src/lib/nogc_sync_mut/package/mobile/validator.spl 90%
+# @cover src/app/package/mobile_cli.spl 85%
+# @tag: unit, package, mobile, android, ios
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{dir_create_all, dir_remove_all, file_write}
+use common.ui.embedded_runtime.{
+    EmbeddedExecutionMode,
+    MobilePlatformTarget,
+    MobileGuiBackendKind
+}
+use std.nogc_sync_mut.package.mobile.{
+    MobilePackageManifest,
+    default_mobile_manifest,
+    parse_mobile_manifest_string,
+    serialize_mobile_manifest,
+    MobileGuiChoice,
+    MobileGpuChoice,
+    MobilePackagePlan,
+    default_mobile_build_request,
+    build_mobile_package_plan,
+    resolve_dependency_closure,
+    ANDROID_MIN_TARGET_SDK,
+    ANDROID_MIN_NDK_MAJOR,
+    ANDROID_ELF_PAGE_SIZE_BYTES,
+    ANDROID_16KB_MAX_PAGE_FLAG,
+    plan_android_package,
+    render_android_build_gradle,
+    render_android_bridge_spec,
+    IOS_MIN_XCODE_MAJOR,
+    plan_ios_package,
+    render_ios_project_yml,
+    render_ios_bridge_spec,
+    validate_mobile_package_plan
+}
+use app.package.mobile_cli.{
+    parse_mobile_package_args,
+    run_mobile_package_cli
+}
+
+fn _unwrap_manifest(res: Result<MobilePackageManifest, text>) -> MobilePackageManifest:
+    match res:
+        Ok(m): m
+        Err(e):
+            expect(e).to_equal("")
+            default_mobile_manifest()
+
+fn _unwrap_plan(res: Result<MobilePackagePlan, text>, target: MobilePlatformTarget) -> MobilePackagePlan:
+    match res:
+        Ok(p): p
+        Err(e):
+            expect(e).to_equal("")
+            val fallback = build_mobile_package_plan(default_mobile_build_request(target), default_mobile_manifest())
+            match fallback:
+                Ok(p2): p2
+                Err(_):
+                    expect("unreachable").to_equal("")
+                    panic("unreachable fallback plan")
+
+describe "mobile SDN manifest parsing, defaults, and roundtrip":
+    it "applies strict defaults for target_sdk=36, deployment_target=14.0, and execution=aot":
+        step("Parse minimal SDN manifest and verify strict defaults")
+        val minimal_sdn = """application:
+    id: com.simple.minimal
+    entry: src/app/main.spl
+"""
+        val parsed = _unwrap_manifest(parse_mobile_manifest_string(minimal_sdn))
+        expect(parsed.application.id).to_equal("com.simple.minimal")
+        expect(parsed.application.entry).to_equal("src/app/main.spl")
+        expect(parsed.android.target_sdk).to_equal(36)
+        expect(parsed.android.ndk_major).to_equal(28)
+        expect(parsed.android.page_size_16kb).to_equal(true)
+        expect(parsed.ios.deployment_target).to_equal("14.0")
+        expect(parsed.ios.xcode_major).to_equal(26)
+        expect(parsed.runtime.execution).to_equal("aot")
+        expect(parsed.runtime.linkage).to_equal("static")
+        expect(parsed.runtime.jit_enabled).to_equal(false)
+
+    it "roundtrips full shared SDN manifest without losing fields":
+        step("Serialize and re-parse full MobilePackageManifest")
+        val full_sdn = """application:
+    id: com.simple.example
+    name: Simple Example
+    version: 1.2.3
+    entry: src/main.spl
+
+gui:
+    renderer: native
+    gpu: vulkan
+    adaptive: true
+
+android:
+    min_sdk: 26
+    target_sdk: 36
+    ndk_major: 28
+    page_size_16kb: true
+    abis: [arm64-v8a, x86_64]
+    package: aab
+    keystore_path: certs/release.jks
+    keystore_alias: simple-release
+
+ios:
+    deployment_target: "15.0"
+    xcode_major: 26
+    architectures: [arm64]
+    package: ipa
+    development_team: TEAM123456
+    signing_identity: "Apple Distribution: Simple"
+
+runtime:
+    execution: aot
+    linkage: static
+    jit_enabled: false
+    subprocess_fallback: false
+
+assets:
+    paths: [assets/fonts/inter.ttf, assets/icons/app.png]
+"""
+        val first = _unwrap_manifest(parse_mobile_manifest_string(full_sdn))
+        val serialized = serialize_mobile_manifest(first)
+        val second = _unwrap_manifest(parse_mobile_manifest_string(serialized))
+
+        expect(second.application.id).to_equal("com.simple.example")
+        expect(second.application.name).to_equal("Simple Example")
+        expect(second.application.version).to_equal("1.2.3")
+        expect(second.gui.renderer).to_equal("native")
+        expect(second.gui.gpu).to_equal("vulkan")
+        expect(second.android.min_sdk).to_equal(26)
+        expect(second.android.target_sdk).to_equal(36)
+        expect(second.android.ndk_major).to_equal(28)
+        expect(second.android.abis.len()).to_equal(2)
+        expect(second.android.keystore_path).to_equal("certs/release.jks")
+        expect(second.android.keystore_alias).to_equal("simple-release")
+        expect(second.ios.deployment_target).to_equal("15.0")
+        expect(second.ios.xcode_major).to_equal(26)
+        expect(second.ios.development_team).to_equal("TEAM123456")
+        expect(second.ios.signing_identity).to_equal("Apple Distribution: Simple")
+        expect(second.runtime.execution).to_equal("aot")
+        expect(second.assets.len()).to_equal(2)
+
+    it "rejects empty or malformed SDN manifests":
+        step("Verify SDN manifest parse failure diagnostics")
+        expect(parse_mobile_manifest_string("").is_err()).to_equal(true)
+        expect(parse_mobile_manifest_string("gui:\n  renderer: native\n").is_err()).to_equal(true)
+        expect(parse_mobile_manifest_string("application:\n  id: com.foo\n").is_err()).to_equal(true)
+        val bad_int = parse_mobile_manifest_string("application:\n  id: com.foo\n  entry: src/main.spl\nandroid:\n  target_sdk: nope\n")
+        expect(bad_int.is_err()).to_equal(true)
+
+describe "mobile planner backend matrix and dependency closure":
+    it "plans all target, gui, and gpu combinations cleanly":
+        step("Verify Android/iOS x Tauri/Native x Vulkan/Metal backend resolution")
+        val manifest = default_mobile_manifest()
+
+        var r_and_tauri = default_mobile_build_request(MobilePlatformTarget.Android)
+        r_and_tauri.gui = MobileGuiChoice.Tauri
+        r_and_tauri.gui_explicit = true
+        val p_and_tauri = _unwrap_plan(build_mobile_package_plan(r_and_tauri, manifest), MobilePlatformTarget.Android)
+        expect(p_and_tauri.gui_backend).to_equal(MobileGuiBackendKind.TauriWebView)
+        expect(p_and_tauri.execution_mode).to_equal(EmbeddedExecutionMode.AotCompiled)
+
+        var r_ios_tauri = default_mobile_build_request(MobilePlatformTarget.Ios)
+        r_ios_tauri.gui = MobileGuiChoice.Tauri
+        r_ios_tauri.gui_explicit = true
+        val p_ios_tauri = _unwrap_plan(build_mobile_package_plan(r_ios_tauri, manifest), MobilePlatformTarget.Ios)
+        expect(p_ios_tauri.gui_backend).to_equal(MobileGuiBackendKind.TauriWebView)
+
+        var r_and_vk = default_mobile_build_request(MobilePlatformTarget.Android)
+        r_and_vk.gpu = MobileGpuChoice.Vulkan
+        r_and_vk.gpu_explicit = true
+        val p_and_vk = _unwrap_plan(build_mobile_package_plan(r_and_vk, manifest), MobilePlatformTarget.Android)
+        expect(p_and_vk.gui_backend).to_equal(MobileGuiBackendKind.PureSimpleVulkan)
+
+        var r_ios_mtl = default_mobile_build_request(MobilePlatformTarget.Ios)
+        r_ios_mtl.gpu = MobileGpuChoice.Metal
+        r_ios_mtl.gpu_explicit = true
+        val p_ios_mtl = _unwrap_plan(build_mobile_package_plan(r_ios_mtl, manifest), MobilePlatformTarget.Ios)
+        expect(p_ios_mtl.gui_backend).to_equal(MobileGuiBackendKind.PureSimpleMetal)
+
+    it "resolves transitive local dependency closure and isolates backend slices":
+        step("Create temporary Simple project tree and resolve entry closure")
+        val tmp_root = "/tmp/mob_l4_closure_test"
+        dir_remove_all(tmp_root)
+        dir_create_all("{tmp_root}/src/app")
+        file_write("{tmp_root}/src/app/main.spl", "use app.helper.{{greet}}\nfn main():\n    greet()\n")
+        file_write("{tmp_root}/src/app/helper.spl", "fn greet():\n    print \"hi\"\n")
+
+        val closure = resolve_dependency_closure(
+            tmp_root,
+            "src/app/main.spl",
+            MobilePlatformTarget.Android,
+            MobileGuiBackendKind.PureSimpleVulkan,
+            ["assets/logo.png"]
+        )
+        expect(closure.entry_exists_on_disk).to_equal(true)
+        expect(closure.modules.len()).to_equal(2)
+        expect(closure.modules.contains("src/app/main.spl")).to_equal(true)
+        expect(closure.modules.contains("src/app/helper.spl")).to_equal(true)
+        expect(closure.backend_modules.contains("src/lib/nogc_sync_mut/gpu/vulkan_android/mod.spl")).to_equal(true)
+        expect(closure.backend_modules.contains("src/lib/gc_async_mut/gpu/engine2d/backend_metal.spl")).to_equal(false)
+        expect(closure.asset_files.contains("shaders/vulkan/ui_quad.vert.spv")).to_equal(true)
+        expect(closure.unresolved.len()).to_equal(0)
+
+        dir_remove_all(tmp_root)
+
+describe "Android Gradle/NDK r28+ 16KB and iOS Xcode 26+ adapters":
+    it "generates Android SDK 36 + NDK r28+ 16KB alignment Gradle config and NativeActivity bridge":
+        step("Inspect generated build.gradle.kts and NativeActivity bridge spec")
+        val manifest = default_mobile_manifest()
+        var req = default_mobile_build_request(MobilePlatformTarget.Android)
+        req.gui = MobileGuiChoice.Native
+        req.gui_explicit = true
+        req.release = true
+        req.allow_unsigned_dev = true
+        val plan = _unwrap_plan(build_mobile_package_plan(req, manifest), MobilePlatformTarget.Android)
+        val a_plan = plan_android_package(plan)
+
+        expect(a_plan.compile_sdk).to_equal(ANDROID_MIN_TARGET_SDK)
+        expect(a_plan.target_sdk).to_equal(36)
+        expect(a_plan.ndk_major).to_equal(ANDROID_MIN_NDK_MAJOR)
+        expect(a_plan.page_size_bytes).to_equal(ANDROID_ELF_PAGE_SIZE_BYTES)
+        expect(a_plan.elf_linker_flags.contains(ANDROID_16KB_MAX_PAGE_FLAG)).to_equal(true)
+        expect(a_plan.gradle_task).to_equal(":app:bundleRelease")
+
+        val gradle = render_android_build_gradle(a_plan)
+        expect(gradle).to_contain("compileSdk = 36")
+        expect(gradle).to_contain("targetSdk = 36")
+        expect(gradle).to_contain("28.0.")
+        expect(gradle).to_contain("-Wl,-z,max-page-size=16384")
+        expect(gradle).to_contain("useLegacyPackaging = false")
+
+        val bridge = render_android_bridge_spec(a_plan)
+        expect(bridge).to_contain("SimpleNativeActivity")
+        expect(bridge).to_contain("embedded_app_abi")
+
+    it "generates iOS Xcode 26+ project.yml splitting signed device .ipa and unsigned simulator .app":
+        step("Inspect signed release vs unsigned simulator iOS project.yml and MTKView bridge")
+        val signed_sdn = """application:
+    id: com.simple.iosapp
+    name: SimpleIos
+    version: 1.0.0
+    entry: src/main.spl
+
+ios:
+    deployment_target: "14.0"
+    xcode_major: 26
+    architectures: [arm64]
+    package: ipa
+    development_team: ABCDE12345
+    signing_identity: "Apple Distribution"
+"""
+        val manifest = _unwrap_manifest(parse_mobile_manifest_string(signed_sdn))
+
+        var rel_req = default_mobile_build_request(MobilePlatformTarget.Ios)
+        rel_req.gui = MobileGuiChoice.Native
+        rel_req.gui_explicit = true
+        rel_req.release = true
+        val rel_plan = _unwrap_plan(build_mobile_package_plan(rel_req, manifest), MobilePlatformTarget.Ios)
+        val rel_ios = plan_ios_package(rel_plan)
+        expect(rel_ios.xcode_major).to_equal(IOS_MIN_XCODE_MAJOR)
+        expect(rel_ios.signed).to_equal(true)
+        expect(rel_ios.sdk).to_equal("iphoneos")
+        expect(rel_ios.package_format).to_equal("ipa")
+        val rel_yml = render_ios_project_yml(rel_ios)
+        expect(rel_yml).to_contain("CODE_SIGNING_ALLOWED: YES")
+        expect(rel_yml).to_contain("DEVELOPMENT_TEAM: \"ABCDE12345\"")
+        expect(rel_yml).to_contain("MetalKit.framework")
+
+        var sim_req = default_mobile_build_request(MobilePlatformTarget.Ios)
+        sim_req.gui = MobileGuiChoice.Native
+        sim_req.gui_explicit = true
+        sim_req.release = false
+        val sim_plan = _unwrap_plan(build_mobile_package_plan(sim_req, manifest), MobilePlatformTarget.Ios)
+        val sim_ios = plan_ios_package(sim_plan)
+        expect(sim_ios.signed).to_equal(false)
+        expect(sim_ios.sdk).to_equal("iphonesimulator")
+        expect(sim_ios.package_format).to_equal("app")
+        val sim_yml = render_ios_project_yml(sim_ios)
+        expect(sim_yml).to_contain("CODE_SIGNING_ALLOWED: NO")
+        expect(sim_yml).to_contain("CODE_SIGN_IDENTITY: \"\"")
+
+        val bridge = render_ios_bridge_spec(rel_ios)
+        expect(bridge).to_contain("MTKViewDelegate")
+        expect(bridge).to_contain("IOS_EXTERNAL_SURFACE_KIND = 3")
+
+describe "fail-closed mobile release validator":
+    it "rejects Android target_sdk < 36, NDK < 28, missing 16KB alignment, and empty ABIs":
+        step("Verify Android policy failure diagnostics")
+        val bad_android_sdn = """application:
+    id: com.simple.badand
+    name: BadAnd
+    version: 1.0.0
+    entry: src/main.spl
+
+android:
+    min_sdk: 24
+    target_sdk: 34
+    ndk_major: 27
+    page_size_16kb: false
+    abis: []
+    package: aab
+"""
+        val manifest = _unwrap_manifest(parse_mobile_manifest_string(bad_android_sdn))
+        var req = default_mobile_build_request(MobilePlatformTarget.Android)
+        req.release = true
+        val plan = _unwrap_plan(build_mobile_package_plan(req, manifest), MobilePlatformTarget.Android)
+        val val_res = validate_mobile_package_plan(plan)
+
+        expect(val_res.ok).to_equal(false)
+        val joined = val_res.errors.join("\n")
+        expect(joined).to_contain("target_sdk must be >= 36")
+        expect(joined).to_contain("NDK r28+")
+        expect(joined).to_contain("16 KB ELF page alignment")
+        expect(joined).to_contain("abis list cannot be empty")
+        expect(joined).to_contain("keystore_path")
+
+    it "rejects iOS --release subprocess execution, JIT enabled, Xcode < 26, and missing signing":
+        step("Verify iOS release policy failure diagnostics")
+        val bad_ios_sdn = """application:
+    id: com.simple.badios
+    name: BadIos
+    version: 1.0.0
+    entry: src/main.spl
+
+ios:
+    deployment_target: "14.0"
+    xcode_major: 15
+    architectures: []
+    package: ipa
+
+runtime:
+    execution: subprocess-interpreter
+    linkage: static
+    jit_enabled: true
+    subprocess_fallback: true
+"""
+        val manifest = _unwrap_manifest(parse_mobile_manifest_string(bad_ios_sdn))
+        var req = default_mobile_build_request(MobilePlatformTarget.Ios)
+        req.release = true
+        val plan = _unwrap_plan(build_mobile_package_plan(req, manifest), MobilePlatformTarget.Ios)
+        val val_res = validate_mobile_package_plan(plan)
+
+        expect(val_res.ok).to_equal(false)
+        val joined = val_res.errors.join("\n")
+        expect(joined).to_contain("Xcode 26+")
+        expect(joined).to_contain("architectures list cannot be empty")
+        expect(joined).to_contain("subprocess-interpreter")
+        expect(joined).to_contain("subprocess_fallback=true")
+        expect(joined).to_contain("jit_enabled=false")
+        expect(joined).to_contain("development_team")
+
+    it "allows unsigned --release only when --allow-unsigned-dev is passed":
+        step("Compare release signing failure vs --allow-unsigned-dev override")
+        val manifest = default_mobile_manifest()
+
+        var no_flag = default_mobile_build_request(MobilePlatformTarget.Ios)
+        no_flag.release = true
+        val p1 = _unwrap_plan(build_mobile_package_plan(no_flag, manifest), MobilePlatformTarget.Ios)
+        val v1 = validate_mobile_package_plan(p1)
+        expect(v1.ok).to_equal(false)
+
+        var with_flag = default_mobile_build_request(MobilePlatformTarget.Ios)
+        with_flag.release = true
+        with_flag.allow_unsigned_dev = true
+        val p2 = _unwrap_plan(build_mobile_package_plan(with_flag, manifest), MobilePlatformTarget.Ios)
+        val v2 = validate_mobile_package_plan(p2)
+        expect(v2.ok).to_equal(true)
+        expect(v2.warnings.len()).to_equal(1)
+
+describe "unified mobile packaging CLI":
+    it "executes --dry-run across all required CLI flag combinations":
+        step("Run parse_mobile_package_args and run_mobile_package_cli for Android/iOS matrices")
+        val combos = [
+            ["--target", "android", "--gui", "tauri", "--dry-run"],
+            ["--target", "ios", "--gui", "tauri", "--dry-run"],
+            ["--target", "android", "--gui", "native", "--dry-run"],
+            ["--target", "ios", "--gui", "native", "--dry-run"],
+            ["--target", "android", "--gpu", "vulkan", "--dry-run"],
+            ["--target", "ios", "--gpu", "metal", "--dry-run"],
+            ["--target=android", "--release", "--allow-unsigned-dev", "--dry-run"],
+            ["--target=ios", "--release", "--allow-unsigned-dev", "--dry-run"]
+        ]
+
+        for args in combos:
+            val parsed = parse_mobile_package_args(args)
+            expect(parsed.is_ok()).to_equal(true)
+            val res = run_mobile_package_cli(args)
+            expect(res.exit_code).to_equal(0)
+            expect(res.ok).to_equal(true)
+            expect(res.dry_run).to_equal(true)
+            expect(res.generated_files.len()).to_equal(2)
+            expect(res.commands.len()).to_be_greater_than(0)
+
+    it "supports --manifest and --out-dir flags for signed release dry-run":
+        step("Write temporary SDN manifest and run CLI with --manifest and --out-dir")
+        val tmp_dir = "/tmp/mob_l4_cli_manifest_test"
+        dir_remove_all(tmp_dir)
+        dir_create_all(tmp_dir)
+        val m_path = "{tmp_dir}/app.mobile.sdn"
+        val m_body = """application:
+    id: com.simple.cli
+    name: CliApp
+    version: 2.0.0
+    entry: src/main.spl
+
+android:
+    min_sdk: 24
+    target_sdk: 36
+    ndk_major: 28
+    page_size_16kb: true
+    abis: [arm64-v8a]
+    package: aab
+    keystore_path: keys/prod.jks
+    keystore_alias: prod
+"""
+        file_write(m_path, m_body)
+
+        val res = run_mobile_package_cli([
+            "--target", "android",
+            "--gpu", "vulkan",
+            "--release",
+            "--dry-run",
+            "--manifest", m_path,
+            "--out-dir", "{tmp_dir}/out"
+        ])
+        expect(res.exit_code).to_equal(0)
+        expect(res.ok).to_equal(true)
+        expect(res.backend_label).to_equal("pure-simple-vulkan")
+        expect(res.execution_label).to_equal("aot-compiled")
+        expect(res.output_artifact).to_equal("{tmp_dir}/out/android/com.simple.cli-2.0.0-release.aab")
+
+        dir_remove_all(tmp_dir)
+
+    it "fails cleanly on missing --target, incompatible GPU, missing manifest, and unknown flags":
+        step("Verify CLI argument and validation error diagnostics")
+        val r_no_target = run_mobile_package_cli(["--gui", "native", "--dry-run"])
+        expect(r_no_target.exit_code).to_equal(1)
+        expect(r_no_target.ok).to_equal(false)
+
+        val r_bad_gpu = run_mobile_package_cli(["--target", "android", "--gpu", "metal", "--dry-run"])
+        expect(r_bad_gpu.exit_code).to_equal(1)
+        expect(r_bad_gpu.errors.join(" ")).to_contain("Metal")
+
+        val r_bad_tauri = run_mobile_package_cli(["--target", "ios", "--gui", "tauri", "--gpu", "metal", "--dry-run"])
+        expect(r_bad_tauri.exit_code).to_equal(1)
+
+        val r_missing_manifest = run_mobile_package_cli(["--target", "ios", "--manifest", "/tmp/does_not_exist_mob_l4.sdn", "--dry-run"])
+        expect(r_missing_manifest.exit_code).to_equal(1)
+        expect(r_missing_manifest.errors.join(" ")).to_contain("not found")
+
+        val r_unknown = run_mobile_package_cli(["--target", "android", "--bogus-flag"])
+        expect(r_unknown.exit_code).to_equal(1)
