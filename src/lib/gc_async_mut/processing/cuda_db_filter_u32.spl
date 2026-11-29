@@ -179,6 +179,11 @@ struct ProcessingDbCudaResult:
     mask: [u32]
     row_ids: [i64]
 
+enum _CudaScanReadback:
+    Hybrid
+    StrictWithMask
+    StrictRows
+
 fn _scan_error(reason: text, submitted: bool, completion_unknown: bool) -> ProcessingDbCudaResult:
     ProcessingDbCudaResult(
         completed: false, submitted: submitted, completion_unknown: completion_unknown,
@@ -260,12 +265,16 @@ class ProcessingDbCudaExecutor:
         true
 
     me execute(ir: ProcessingDbFilterU32Ir) -> ProcessingDbCudaResult:
-        self._execute(ir, false)
+        self._execute(ir, _CudaScanReadback.Hybrid)
 
     me execute_strict(ir: ProcessingDbFilterU32Ir) -> ProcessingDbCudaResult:
-        self._execute(ir, true)
+        self._execute(ir, _CudaScanReadback.StrictWithMask)
 
-    me _execute(ir: ProcessingDbFilterU32Ir, strict: bool) -> ProcessingDbCudaResult:
+    me execute_strict_rows(ir: ProcessingDbFilterU32Ir) -> ProcessingDbCudaResult:
+        """Read the stable device row IDs without transferring the diagnostic mask."""
+        self._execute(ir, _CudaScanReadback.StrictRows)
+
+    me _execute(ir: ProcessingDbFilterU32Ir, readback: _CudaScanReadback) -> ProcessingDbCudaResult:
         val validation = processing_db_filter_u32_validate(ir)
         if not validation.valid:
             return _scan_error(validation.reason, false, false)
@@ -274,6 +283,7 @@ class ProcessingDbCudaExecutor:
             return _scan_error(reason, false, self.session.completion_unknown)
         val count = ir.values.len().to_i64()
         val bytes = count * 4
+        val strict = readback != _CudaScanReadback.Hybrid
         val blocks = _scan_blocks(count)
         val groups = _scan_blocks(blocks)
         if strict and groups > CUDA_SCAN_THREADS:
@@ -301,7 +311,7 @@ class ProcessingDbCudaExecutor:
             self.session.quarantine_completion_unknown()
             _free_scan_host(host, bytes, params, args)
             return _scan_error("cuda-scan-completion-unknown", true, true)
-        val result = self._read_scan_result(ir, host, strict)
+        val result = self._read_scan_result(ir, host, readback)
         _free_scan_host(host, bytes, params, args)
         result
 
@@ -323,8 +333,10 @@ class ProcessingDbCudaExecutor:
         _launch_scan(self.session, "processing_scan_u32_scatter", count, params, args,
             [self.device_output, layout.local_offsets, layout.block_offsets, layout.group_offsets, layout.rows, count])
 
-    fn _read_scan_result(ir: ProcessingDbFilterU32Ir, host: i64, strict: bool) -> ProcessingDbCudaResult:
+    fn _read_scan_result(ir: ProcessingDbFilterU32Ir, host: i64, readback: _CudaScanReadback) -> ProcessingDbCudaResult:
         val count = ir.values.len().to_i64()
+        if readback == _CudaScanReadback.StrictRows:
+            return self._read_strict_rows([], count, host)
         if cuda_memcpy_dtoh(host, self.device_output, count * 4) != CUDA_SUCCESS:
             return _scan_error("cuda-scan-readback-failed", true, false)
         val mask = raw_read_u32s(host, count)
@@ -333,7 +345,7 @@ class ProcessingDbCudaExecutor:
         for value in mask:
             if value > 1u32:
                 return _scan_error("cuda-scan-readback-invalid-mask", true, false)
-        if strict:
+        if readback == _CudaScanReadback.StrictWithMask:
             return self._read_strict_rows(mask, count, host)
         _scan_success(self.device_identity, mask, processing_db_filter_u32_row_ids(ir, mask))
 
