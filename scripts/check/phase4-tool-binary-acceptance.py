@@ -10,6 +10,14 @@ import subprocess
 import threading
 import time
 
+MCPGDB_REQUIRED_TOOLS = frozenset(("debug_backend_probe", "workspace_open", "workspace_status", "clangd_open",
+    "debug_session_create", "debug_session_list", "debug_session_select", "debug_session_close", "debug_launch",
+    "debug_attach", "debug_connect_remote", "debug_disconnect", "debug_restart", "debug_continue", "debug_pause",
+    "debug_step_in", "debug_step_over", "debug_step_out", "breakpoint_set", "breakpoint_remove", "breakpoint_list",
+    "thread_list", "frame_list", "frame_select", "variable_list", "evaluate", "register_read", "register_write",
+    "memory_read", "memory_write", "debug_command_run", "clangd_definition", "clangd_references", "clangd_hover",
+    "clangd_completion", "clangd_type_definition", "clangd_symbols", "clangd_diagnostics"))
+
 
 def require(condition, message):
     if not condition:
@@ -143,7 +151,33 @@ def protocol(binary, kind, timeout, profile="baseline"):
                 names.append(tool["name"])
             require(len(names) == len(set(names)), "duplicate tool names")
             checks = 4
-            if profile == "t32_lsp_mcp":
+            if profile == "mcpgdb":
+                require(MCPGDB_REQUIRED_TOOLS.issubset(set(names)), "MCPGDB declared tool catalogue incomplete")
+                send("tools/call", {"name": "workspace_status", "arguments": {}}, 6)
+                workspace = tool_payload(receive(6))
+                require(isinstance(workspace.get("workspace_root"), str) and
+                        workspace.get("session_count") == 0 and workspace.get("current_session") == "",
+                        "MCPGDB fresh private workspace/session status mismatch")
+                send("tools/call", {"name": "debug_session_list", "arguments": {}}, 7)
+                sessions = tool_payload(receive(7))
+                require(sessions == [] or (isinstance(sessions, dict) and sessions.get("sessions") == []),
+                        "MCPGDB fresh private session list must be empty")
+                print("MCPGDB actual workspace proof: " + json.dumps(workspace))
+                print("MCPGDB actual session proof: " + json.dumps(sessions))
+                checks += 2
+                send("tools/call", {"name": "debug_backend_probe", "arguments": {}}, 4)
+                probe = tool_payload(receive(4))
+                require(probe.get("status") == "ok" and probe.get("transport") == "gdb-mi2" and
+                        probe.get("stdout_eof") is True and probe.get("process_exit_code") == 0 and
+                        probe.get("cleanup") == "owned-process-closed", "real GDB MI lifecycle proof missing")
+                output = probe.get("output", "")
+                require(all(marker in output for marker in ("1^done", "2^done", "3^exit")) and
+                        ("GNU gdb" in output or "GNU GDB" in output), "real GDB MI output missing")
+                print("MCPGDB actual backend proof: " + json.dumps(probe))
+                checks += 1
+                # This profile intentionally does not admit persistent debugger,
+                # clangd or hardware behavior; they need separate real fixtures.
+            elif profile == "t32_lsp_mcp":
                 require("cmm_parse" in names, "cmm_parse missing from inventory")
                 send("tools/call", {"name": "cmm_parse", "arguments": {
                     "source": "PRINT 1\nENDDO\n"}}, 4)
@@ -254,6 +288,10 @@ def protocol(binary, kind, timeout, profile="baseline"):
             require(negative.get("error", {}).get("code") == -32601,
                     "unknown method must return -32601")
             require(process.poll() is None, "server died while client stdin remained open")
+            if profile == "mcpgdb":
+                process.stdin.close()
+                require(process.wait(timeout=timeout) == 0, "MCPGDB EOF cleanup did not exit normally")
+                checks += 1
             return checks
         finally:
             if process.poll() is None:
@@ -298,7 +336,7 @@ def main():
     parser.add_argument("--evidence", required=True, type=pathlib.Path)
     parser.add_argument("--profile", default="baseline", choices=(
         "baseline", "cmm_lsp", "t32_cli", "t32_mcp", "t32_lsp_mcp",
-        "simple_mcp_server", "simple_lsp_mcp_server"))
+        "simple_mcp_server", "simple_lsp_mcp_server", "mcpgdb"))
     parser.add_argument("--timeout", type=float, default=30)
     args = parser.parse_args()
     started = time.monotonic()
@@ -324,6 +362,7 @@ def main():
         f'binary: {json.dumps(str(args.binary))}\nsha256: "{digest}"\n'
         f'kind: "{args.kind}"\nstatus: "{"PASS" if passed else "FAIL"}"\n'
         f'profile: "{args.profile}"\n'
+        f'scope: {json.dumps("catalogue, fresh workspace/session, GDB MI version/configuration and EOF; no persistent debugger, clangd or hardware admission" if args.profile == "mcpgdb" else "native profile checks")}\n'
         f'checks: {checks}\nelapsed_ms: {int((time.monotonic() - started) * 1000)}\n'
         f'error: {json.dumps(error)}\n', encoding="utf-8")
     print(f'{"PASS" if passed else "FAIL"}: {args.binary.name} ({checks} checks) {error}')
