@@ -18,6 +18,7 @@ use std.scv.compile_source_inventory.{CompileSourceInventoryV1,
     CompileSourceInventoryEntryV1, CompileSourceInventoryReadV1,
     compile_source_inventory_digest_v1, compile_source_inventory_read_current_v1,
     compile_source_inventory_admitted_bytes_match_v1,
+    compile_source_inventory_full_read_count_v1,
     compile_source_inventory_apply_and_publish_v1, compile_source_inventory_git_event_v1,
     compile_source_inventory_plain_checkout_v1}
 
@@ -75,6 +76,27 @@ fn authority_fixture_body(root_path: text, roots: [text]) -> text:
     val narrow = compiler_source_authority_acquire_v1(root, cache,
         ["src/app/cli/bootstrap_main.spl"], false)
     if not narrow.valid: return "narrow-acquire:" + narrow.reason
+    val narrow_selectors = ["src/app/cli/bootstrap_main.spl"]
+    val reads_before = compile_source_inventory_full_read_count_v1()
+    val unchanged = compiler_source_authority_acquire_v1(root, cache, narrow_selectors, false)
+    if not unchanged.valid: return "unchanged-acquire:" + unchanged.reason
+    if unchanged.snapshot.revision_id != narrow.snapshot.revision_id: return "unchanged-revision"
+    if compile_source_inventory_full_read_count_v1() - reads_before > 1:
+        return "unchanged-duplicate-generation-decode"
+
+    # CURRENT can be otherwise canonical while naming the right byte digest
+    # with the wrong generation. The deferred path must reject that binding
+    # before allowing its snapshot to become compiler authority.
+    val pointer = cache + "/source-inventory/CURRENT"
+    val captured = file_read(pointer)
+    val generation = narrow.inventory_generation
+    val wrong = captured.replace(
+        "\ninventory_generation={generation}\n",
+        "\ninventory_generation={generation + 1}\n")
+    if wrong == captured or not file_write(pointer, wrong): return "write-wrong-generation"
+    val refused = compiler_source_authority_acquire_v1(root, cache, narrow_selectors, false)
+    if not file_write(pointer, captured): return "restore-current-pointer"
+    if refused.valid: return "snapshot-admitted-wrong-generation"
     val narrow_scope = compiler_source_authority_selected_scope_v1(root, narrow)
     if narrow_scope.is_err(): return "narrow-scope:" + narrow_scope.unwrap_err()
     val (narrow_paths, narrow_digests, narrow_digest, narrow_inventory_digest) = narrow_scope.unwrap()
