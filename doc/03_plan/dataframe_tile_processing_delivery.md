@@ -76,6 +76,8 @@ The [compiled allowlist receipt](evidence/processing_compiled_live_services_allo
 
 The [signed CPU claim receipt](evidence/processing_signed_cpu_claimed_owner_2026-11-30.sdn) rejects a standalone signed switch and cleanup calls while the deployer owns the scope. The current publication and old ticket survive the refusal, and the authorized deployer then switches and drains both departing results.
 
+The [physical Vulkan claim receipt](evidence/processing_signed_vulkan_claimed_owner_gb10_2026-11-30.sdn) adds missing and foreign deployer claims to the signed GB10 round trip. Both reservation attempts refuse with the CPU generation active and the physical verification slot empty. After rollback, the exact claim admits the Vulkan generation and both departing tickets survive the authorized cutovers.
+
 ### Collection source qualification
 
 Extend the DF operator matrix with arrays, the standard mutable record list, a project class with the same layout, a project source that mirrors a standard-library path, a borrowed view, and a stateful iterator. Check receiver evaluation count, visit order, the declared result schema, diagnostic behavior, and O0 versus optimized parity. Add an iterator trace for the first element, each step, and an explicit bound. Check that inferred field reads on a mutable or borrowed source require proof before the planner may use direct-array recipes.
