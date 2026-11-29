@@ -71,6 +71,10 @@ on:
         description: Compile and exercise actual Windows MIR ledger long-path and process-claim diagnostics
         default: false
         type: boolean
+      coff_probe_only:
+        description: Build the provisional COFF writer probe and execute native fixtures without capsule admission
+        default: false
+        type: boolean
       tool:
         description: Select one tool for a focused repair attempt, or the full inventory
         default: all
@@ -82,12 +86,12 @@ permissions:
   actions: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.tool || 'all' }}-${{ inputs.cross_only || false }}-${{ inputs.codec_probe_only || false }}-${{ inputs.backfill_probe_only || false }}-${{ inputs.ledger_probe_only || false }}-${{ inputs.cache_admission_probe_only || false }}-${{ inputs.capture_native_crash || false }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.tool || 'all' }}-${{ inputs.cross_only || false }}-${{ inputs.codec_probe_only || false }}-${{ inputs.backfill_probe_only || false }}-${{ inputs.ledger_probe_only || false }}-${{ inputs.cache_admission_probe_only || false }}-${{ inputs.coff_probe_only || false }}-${{ inputs.capture_native_crash || false }}
   cancel-in-progress: true
 
 jobs:
   plugin-bundle:
-    if: (!inputs.cross_only) && (!inputs.codec_probe_only) && (!inputs.backfill_probe_only) && (!inputs.ledger_probe_only) && (!inputs.cache_admission_probe_only) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
+    if: (!inputs.cross_only) && (!inputs.codec_probe_only) && (!inputs.backfill_probe_only) && (!inputs.ledger_probe_only) && (!inputs.cache_admission_probe_only) && (!inputs.coff_probe_only) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
     name: CMM LSP plugin bundle
     runs-on: ubuntu-latest
     steps:
@@ -109,8 +113,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON((inputs.ledger_probe_only || inputs.cache_admission_probe_only) && '["windows-x86_64-msvc","windows-x86_64-msvc-to-mingw"]' || (inputs.cross_only || inputs.codec_probe_only) && '["windows-x86_64-msvc-to-mingw"]' || '["linux-x86_64","windows-x86_64","windows-x86_64-msvc","windows-x86_64-msvc-to-mingw"]') }}
-        tool: ${{ fromJSON((inputs.ledger_probe_only || inputs.cache_admission_probe_only) && '["ledger-probe"]' || inputs.codec_probe_only && '["codec-probe"]' || (inputs.tool && inputs.tool != 'all') && format('["{0}"]', inputs.tool) || '["cmm_lsp","t32_mcp","t32_lsp_mcp","t32_cli","simple_mcp_server","simple_lsp_mcp_server","simple_test_runner","simple_build_runner","serial_mcp","sj"]') }}
+        platform: ${{ fromJSON((inputs.ledger_probe_only || inputs.cache_admission_probe_only || inputs.coff_probe_only) && '["windows-x86_64-msvc","windows-x86_64-msvc-to-mingw"]' || (inputs.cross_only || inputs.codec_probe_only) && '["windows-x86_64-msvc-to-mingw"]' || '["linux-x86_64","windows-x86_64","windows-x86_64-msvc","windows-x86_64-msvc-to-mingw"]') }}
+        tool: ${{ fromJSON(inputs.coff_probe_only && '["coff-writer-probe"]' || (inputs.ledger_probe_only || inputs.cache_admission_probe_only) && '["ledger-probe"]' || inputs.codec_probe_only && '["codec-probe"]' || (inputs.tool && inputs.tool != 'all') && format('["{0}"]', inputs.tool) || '["cmm_lsp","t32_mcp","t32_lsp_mcp","t32_cli","simple_mcp_server","simple_lsp_mcp_server","simple_test_runner","simple_build_runner","serial_mcp","sj"]') }}
     runs-on: ${{ startsWith(matrix.platform, 'windows-') && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 120
     defaults:
@@ -149,6 +153,9 @@ jobs:
       - name: Verify ledger diagnostic checker
         if: inputs.ledger_probe_only || inputs.cache_admission_probe_only
         run: python -m unittest discover -s scripts/check -p test_phase4_mir_ledger_native_acceptance.py
+      - name: Verify COFF diagnostic checker
+        if: inputs.coff_probe_only
+        run: python -m unittest discover -s scripts/check -p test_phase4_coff_capsule_native_acceptance.py
       - name: Install native LLVM tools (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -388,8 +395,35 @@ jobs:
           if [ "$diagnostic_rc" -ne 0 ] || [ "$admission_build_rc" -ne 0 ] || [ "$admission_run_rc" -ne 0 ]; then
             exit 1
           fi
+      - name: Compile COFF writer probe and execute genuine object fixtures
+        if: inputs.coff_probe_only
+        run: |
+          if [ "$PRODUCER_PLATFORM" != '${{ matrix.platform }}' ]; then
+            . scripts/setup/windows-msvc-to-mingw-target-env.shs
+            coff_llvm_bin="$SIMPLE_MINGW_ROOT/bin"
+          else
+            coff_llvm_bin="$(cygpath -u "$MSVC_LLVM_ROOT")/bin"
+          fi
+          producer=$(cat build/phase4-tools/evidence/producer-path.txt)
+          if [ -f "$(dirname "$producer")/../PHASE" ]; then
+            export SIMPLE_ASSET_ROOT=$(cd "$(dirname "$producer")/.." && pwd)
+          fi
+          export SIMPLE_LIB="$PWD/src"
+          mkdir -p build/phase4-tools/evidence/coff-capsule
+          timeout 2700 "$producer" native-build --source src/compiler --source src/lib --entry-closure \
+            --entry scripts/check/fixtures/coff_capsule_native_probe.spl \
+            --target "$BUILD_TARGET" --runtime-bundle core-c-bootstrap --mode one-binary --threads 1 \
+            --cache-dir "$PWD/build/phase4-tools/cache/coff-probe" \
+            --output "$PWD/build/phase4-tools/artifacts/coff_capsule_native_probe.exe" \
+            > build/phase4-tools/evidence/coff-capsule/build.log 2>&1
+          python scripts/check/phase4-coff-capsule-native-acceptance.py \
+            --binary "$PWD/build/phase4-tools/artifacts/coff_capsule_native_probe.exe" \
+            --cc "$coff_llvm_bin/clang.exe" --nm "$coff_llvm_bin/llvm-nm.exe" \
+            --readobj "$coff_llvm_bin/llvm-readobj.exe" --target "$BUILD_TARGET" \
+            --evidence "$PWD/build/phase4-tools/evidence/coff-capsule/receipt.sdn" \
+            > build/phase4-tools/evidence/coff-capsule/run.log 2>&1
       - name: Build and accept every native tool
-        if: (!inputs.codec_probe_only) && (!inputs.ledger_probe_only) && (!inputs.cache_admission_probe_only)
+        if: (!inputs.codec_probe_only) && (!inputs.ledger_probe_only) && (!inputs.cache_admission_probe_only) && (!inputs.coff_probe_only)
         env:
           SELECTED_TOOL: ${{ matrix.tool }}
           SIMPLE_FILE_WORKERS: '1'
