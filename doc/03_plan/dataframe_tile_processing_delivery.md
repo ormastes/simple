@@ -84,6 +84,8 @@ For authored cutover qualification, compile the same DataFrame → Tile → Data
 
 The [prepared signed description receipt](evidence/processing_signed_composition_core_description_2026-11-30.sdn) validates the shared fixture entry and its four publication descriptors. The authored cutover still requires the signed execution of the linked authored entry.
 
+The compact signed CUDA candidate uses a [four-export CUTLASS image](evidence/cutlass_aot_sffi_relu_provider_build_2026-11-30.sdn) for plain and ReLU operations. Both modes inspected compact odd extents with the same schedule and numeric contract. The [native admission receipt](evidence/processing_signed_tile_relu_admission_2026-11-30.sdn) verifies the new capability and the legacy refusal at the actual authored composition shape. Signed activation and physical execution have separate qualification.
+
 ### Collection source qualification
 
 The [native array binding provenance receipt](evidence/processing_inferred_array_binding_provenance_aarch64_2026-11-30.sdn) preserves the flat Array<Any> hint for an unannotated literal while the rich AST still marks the binding inferred. Written erased and typed array annotations retain their identity after the flat pool restore. The result is a parser and cache qualification. Authored query execution remains a separate gate.
@@ -157,6 +159,8 @@ The [physical CUDA and Vulkan grouped-count receipt](evidence/processing_strict_
 On each strict device profile, qualify group → window → Tile GEMM → scan → group through one ready scope. Populate each stage's input from the preceding result so a stale buffer or wrong kernel changes the final answer. Check the same binding and selected device across successive tickets and account for each provider's reported readback. Run grouping again after the other kernels to verify their loaded programs can coexist.
 
 The [physical dependent-chain receipt](evidence/processing_strict_group_window_tile_scan_gb10_2026-11-30.sdn) exercises the result-dependent five-stage chain on strict CUDA and Vulkan. Both retained one ready binding, preserved the missing key at the final grouping stage and retired all exact tickets. The outcome also records the compiler regression found in the original fixture.
+
+The [shared strict readback receipt](evidence/processing_shared_strict_readback_gb10_2026-11-30.sdn) records exact CUDA and Vulkan copies for all five dependent stages. A strict scan with no matches reads the four-byte count and returns no logical rows. An empty Tile GEMM reports zero readback bytes and no device work.
 
 ## Qualification records and nonfunctional measures
 
