@@ -362,18 +362,17 @@ Re-verified **FIXING** on `origin/release/1.0.0` (Linux aarch64, `SIMPLE_LIB=src
 Binary: `SIMPLE_LIB=<worktree>/src C:/dev/keep/seeds/simple-local-20261127l.exe test <spec> --mode=interpreter`.
 
 1. **`test/01_unit/os/kernel/timer_test.spl` — FIXED.** It went from `3 total, 2 passed, 1 failed` (rc=1, 41s,
-   with 5 of 8 examples never reported) to **`6 total, 6 passed, 0 failed` (rc=0)**.
-   - Real cause: the test child dies inside `describe "acpi_hpet_present (stub)"`. The log stops right after
-     that header, with no verdict for the remaining examples. `src/os/kernel/acpi/clock_sources.spl` is no
-     longer a nil stub. FR-SIMPLEOS-ACPI-001 landed a real RSDP -> RSDT/XSDT walk, so
-     `acpi_set_rsdp(0xDEADBEEF); acpi_hpet_present()` dereferences `phys_to_virt(0xDEADBEEF)`. With RSDP=0 it
-     BIOS-scans 0xE0000 instead. Either way a hosted process faults. The four "stub returns nil" examples
-     asserted behaviour the module deliberately no longer has, so they were removed. The header records why:
-     the walk belongs to the QEMU/board lanes.
-   - Secondary cause: `TscCalSource` and `tsc_calibration_source()` no longer exist. `timer.spl` selects through
-     `_choose_clock_source(hpet, pmtmr) -> CLOCK_SRC_{HPET,PMTMR,PIT}`. The two examples were ported to that
-     API with fixtures and kept their assertions: all three sources are distinct, and the no-ACPI case selects PIT.
-     `test/01_unit/os/timer_test.spl` covers the same selection plus the calibration math.
+   6 of the file's 9 examples never reported) to **`9 total, 9 passed, 0 failed` (rc=0, 43s)**.
+   - Real cause: the test child died inside `describe "acpi_hpet_present (stub)"`. The log stops right after
+     that header, and the rest of the file gets no verdict. `src/os/kernel/acpi/clock_sources.spl` is no
+     longer a nil stub: FR-SIMPLEOS-ACPI-001 landed a real RSDP -> RSDT/XSDT walk over
+     `os.kernel.boot.mmio`, so `acpi_set_rsdp(0xDEADBEEF); acpi_hpet_present()` read raw memory at
+     `phys_to_virt(0xDEADBEEF)`. The 3 ACPI examples are **kept** with the same `to_be(nil)` assertions. Each now
+     calls `mmio_reset_for_test()` first, which routes the walk through the hosted MMIO test table (all reads 0),
+     so it finds no HPET/FADT table and returns nil. The `(stub)` describe names were renamed to `(hosted MMIO)`.
+   - Secondary cause: `TscCalSource` and `tsc_calibration_source()` no longer exist. `timer.spl` now selects
+     through `_choose_clock_source(hpet, pmtmr) -> CLOCK_SRC_{HPET,PMTMR,PIT}`. The 2 examples were ported to that
+     API with fixtures, keeping the same assertions: all three sources are distinct, and no ACPI selects PIT.
 2. `test/01_unit/os/kernel/boot/mmio_test_backend_spec.spl` (§2c, rc=5 in 9s on 2026-08-27): **now passes**,
    `1 total, 1 passed` (rc=0, 26s). It is stale as an exclusion.
 3. `test/01_unit/os/drivers/audio/hda_controller_spec.spl` (§2c): finishes in 33s, `0/8`.

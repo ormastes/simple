@@ -5,16 +5,17 @@
 # verify calibration-path selection logic and clock-source coverage.
 #
 # acpi_hpet_present()/acpi_pmtmr_port() are no longer nil-returning stubs:
-# FR-SIMPLEOS-ACPI-001 landed a real RSDP -> RSDT/XSDT walk that reads physical
-# memory (or BIOS-scans 0xE0000 when no RSDP is registered). Calling them from a
-# hosted process faults the test child, so the former "stub returns nil"
-# examples were removed; the walk is covered by the QEMU/board lanes.
+# FR-SIMPLEOS-ACPI-001 landed a real RSDP -> RSDT/XSDT walk over MMIO reads.
+# Without mmio_reset_for_test() those reads hit raw physical memory and fault
+# the hosted test child, so the ACPI examples enable the hosted MMIO table.
 #
 # Run: bin/simple test test/01_unit/os/kernel/timer_test.spl
 
 use std.spec.{describe, it, expect}
+use os.kernel.boot.mmio.{mmio_reset_for_test}
 use os.kernel.acpi.clock_sources.{
     acpi_set_rsdp, acpi_rsdp_available,
+    acpi_hpet_present, acpi_pmtmr_port,
     PMTMR_FREQ, PMTMR_MASK
 }
 
@@ -55,15 +56,43 @@ describe("acpi_rsdp_available"):
         acpi_set_rsdp(0)
 
 # ============================================================================
+# ACPI discovery over the hosted MMIO test table (no hardware)
+# ============================================================================
+# acpi_hpet_present()/acpi_pmtmr_port() now walk RSDP -> RSDT/XSDT through
+# os.kernel.boot.mmio. mmio_reset_for_test() routes those reads to the empty
+# hosted test table (every read returns 0) instead of raw physical memory,
+# so the walk finds no HPET/FADT table and must return nil.
+
+describe("acpi_hpet_present (hosted MMIO)"):
+    it("returns nil when the registered RSDP leads to no HPET table"):
+        mmio_reset_for_test()
+        acpi_set_rsdp(0xDEADBEEF)
+        val result = acpi_hpet_present()
+        expect(result).to_be(nil)
+        acpi_set_rsdp(0)
+
+    it("returns nil when no RSDP is available"):
+        mmio_reset_for_test()
+        acpi_set_rsdp(0)
+        val result = acpi_hpet_present()
+        expect(result).to_be(nil)
+
+describe("acpi_pmtmr_port (hosted MMIO)"):
+    it("returns nil when the registered RSDP leads to no FADT"):
+        mmio_reset_for_test()
+        acpi_set_rsdp(0xDEADBEEF)
+        val result = acpi_pmtmr_port()
+        expect(result).to_be(nil)
+        acpi_set_rsdp(0)
+
+# ============================================================================
 # Calibration path selection tests
 # ============================================================================
 
 describe("TSC calibration path selection"):
     it("selects PIT path when HPET and PMTMR both return nil"):
         # With neither ACPI clock source discovered, the selection must fall
-        # back to PIT. The ACPI walk itself reads physical memory and is only
-        # exercised on QEMU/board; here the selection logic gets the
-        # no-ACPI fixture (nil, nil) directly.
+        # back to PIT; the selection logic gets the no-ACPI fixture (nil, nil).
         use os.kernel.arch.x86_64.timer.{_choose_clock_source, CLOCK_SRC_PIT}
         expect(_choose_clock_source(nil, nil)).to_be(CLOCK_SRC_PIT)
 

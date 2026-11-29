@@ -232,7 +232,7 @@ Dispositions:
 | moved/renamed | 10 `gc_async_mut/svllm/**` (`svllm` -> `slang`), `viz/canonical_typed_surface_composition_spec` (`AggregatorEntry` now lives in `std.viz.feature.aggregator`), `postgres_mimic_scalar_worker_config_contract_spec` (`std.testing.sspec` -> `std.spec`) | imports fixed |
 | set aside 2026-08-30, re-merge pending | 25 specs (postgres_mimic x6, pure_sql debug_query_v1, fat32_cache, file_block_device, browser_http_transport, ssr_* x3, cuda_web_layout, placement_backends, hosted_volatile u8/u16, hal_device_callback_capsule, rt_hal x4, component_resolver_kernel, bootstrap_stage_split, viz canonical typed surface) | `# @tag:in-development` plus a `# Tracks:` line naming the missing module(s) and the set-aside commits |
 | never in any branch history | t32_version_detect, gc_async_mut driver facade, gc_async_mut fs_driver facade, game_engine effects, ml tracking run_spec | `# @tag:in-development` (+ `# Tracks:`) |
-| deleted, owner decision | `gc_async_mut/gpu/session/adapter_honesty_spec` (4 `backend_*_adapter` modules deleted by `88aac2ffe28`, 2026-10-01 release transplant); `engine/signal_spec` (`common.engine.signal.event_bus`) and `math/field/fe25519_spec` (`common.math.field.fe25519`), both deleted by `2cca0bc59c4` (2026-05-13) | **left red, not tagged.** A deleted module is not in-development. Restore it or delete the spec (owner) |
+| deleted, owner decision | `gc_async_mut/gpu/session/adapter_honesty_spec` (4 `backend_*_adapter` modules deleted by `88aac2ffe28`, 2026-10-01 release transplant); `engine/signal_spec` (`common.engine.signal.event_bus`) and `math/field/fe25519_spec` (`common.math.field.fe25519`), whose newest non-merge deletion is `2cca0bc59c4` (2026-05-13). `--diff-filter=D` skips merge commits, so a later merge-side loss of the 2026-08-04 implementation is not ruled out | **left red, not tagged.** A deleted module is not in-development. Restore it or delete the spec (owner) |
 
 Notes:
 - `web_ui` `EventBus` (`create()`/listeners) and `common/crypto/ed25519_field.spl`
@@ -243,11 +243,38 @@ Notes:
   7/7, `streaming_readiness` 5/5, `stream_plan` 3/3, `transport` 5/5, `tensor_bytes` 4/4).
   The other 3 are pre-implementation snapshots whose assertions predate the current API:
   `manifest_spec` 8/9 (`TODO:` example), `safetensors_spec` 8/10 (old `Dtype` field shape),
-  `std_fs_spec` 9/10 (`rt_file_move` rename). They are **not** rewritten and **not** tagged.
+  `std_fs_spec` 9/10. They are **not** rewritten and **not** tagged. Correction: `std_fs_spec` is
+  not a snapshot. The maintained `slang/nvfs_client/std_fs_spec.spl` fails the same example on this
+  host (`renames staging path to final path via rt_file_move`: `expected false to equal true`, 9/10),
+  so it is a live Windows `publish_atomic` failure. It is not triaged here.
   Owner question: delete the `svllm/` copies in favour of `slang/`?
 - The viz canonical spec now loads. It is 0/13 because `FrameBuilder.add_surface_quad` is
   `(rect, i64) -> ()` and the spec uses the typed `(rect, SurfaceId, opacity) -> bool`
   form, so it is tagged with the specs whose code was set aside.
 
-Status stays **open**. Remaining work: re-merge the set-aside modules (then promote and
-untag), and get owner decisions on the 3 deleted-module specs and the svllm duplicates.
+- Assertion-text disclosure: the svllm rename also changed one expected string in
+  `model_loader_streaming_readiness_spec`, from `"svllm_streaming_readiness"` to
+  `"slang_streaming_readiness"`, the event name the product now emits. The assertion is
+  just as strict.
+
+**Verification of the tags (one batch, same binary).** Each tagged spec fails on the module
+its `Tracks:` line names:
+- 22 fail with `Cannot resolve module: <it>` or `Module "<parent>" does not export '<it>'`.
+- `rt_hal_exact_type_id_spec` and `postgres_mimic_scalar_worker_config_contract_spec` print
+  `IN-DEVELOPMENT EXPLICIT ...` on an explicit-path run.
+- 4 fail earlier, at **parse**: `cuda_web_layout_receipt_spec:62`,
+  `gpu_mmu_placement_backends_spec:47`, `rt_hal_exact_byte_codec_owner_spec:63` and
+  `rt_hal_process_task_arena_spec:89`. This is share-history merge damage; their modules are
+  absent too. They need a syntax repair as well as the re-merge.
+- `viz/canonical_typed_surface_composition_spec` loads and goes 0/13 on the typed-surface API.
+- `hal_device_callback_capsule_spec` had already been tagged by an earlier lane, so this pass
+  added 29 new tags.
+
+Judgement call for the lead: the modules **set aside** by `fcbec1c3b62`/`e9da588ee61` are
+absent from the tree, and those commits say they are pending re-merge. I treated them as
+in-development (the code is missing and the re-merge owns it), not as regressions, because
+origin never shipped them. Modules **deleted** outright (`88aac2ffe28`, `2cca0bc59c4`) were
+not tagged.
+
+Status stays **open**. Remaining work: re-merge the set-aside modules, then promote and
+untag them. Owner decisions are needed on the 3 deleted-module specs and the svllm duplicates.
