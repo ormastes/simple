@@ -1,0 +1,643 @@
+# @cover src/compiler/35.semantics/lint/_SimdOpportunityLint/loop_analysis.spl
+# @cover src/compiler/35.semantics/lint/_SimdOpportunityLint/arithmetic_checks.spl
+# @cover src/compiler/35.semantics/lint/_SimdOpportunityLint/byte_checks.spl
+# @cover src/compiler/35.semantics/lint/_SimdOpportunityLint/dispatch.spl
+# @req REQ-SIMD-001
+"""
+# L-SIMD: where the SIMD-opportunity lint must stay quiet, and how it reads loops
+
+**Requirements:** doc/02_requirements/feature/full_pure_simple_simd_bootstrap.md REQ-SIMD-001
+**Research:** doc/03_plan/compiler/simd_opt/simd_fixed_and_scalable_vectors.md
+**Plan:** N/A
+**Architecture:** N/A
+**Design:** doc/05_design/compiler/simd/simd_lint_design.md
+**Sibling:** test/01_unit/compiler/lint/simd_opportunity_lint_spec.spl (the shapes each rule fires on)
+
+## Purpose and audience
+
+The sibling spec shows each of the fourteen L-SIMD rules firing on its target
+loop. A text-based lint is only trustworthy if it also stays quiet on look-alike
+text, so this spec pins the other half: the loop-header parsers, the
+body-safety scan that rejects calls, I/O, FFI and early exits, every near-miss
+that must not produce a suggestion, and the composite entry point that runs all
+fourteen rules. Audience: compiler tooling maintainers tuning the heuristics.
+
+Each scenario feeds one line or one small source text to the real helpers and
+states the exact verdict. Warning lists are reduced to `code@line` strings so
+that the expected value is readable.
+"""
+use std.spec.*
+use compiler.semantics.lint.simd_opportunity_lint.{SimdOpportunityWarning, lint_simd_elementwise_add, lint_simd_reduce_sum, lint_simd_xor_loop, lint_simd_elementwise_max, lint_simd_const_shr_loop, lint_simd_memcpy_loop, lint_simd_byte_mismatch_scan, lint_simd_ascii_tolower, lint_simd_relu, lint_simd_histogram, lint_simd_key_xor, lint_simd_ascii_validate, lint_simd_byte_count, lint_simd_delimiter_scan, lint_simd_opportunities}
+use compiler.semantics.lint._SimdOpportunityLint.loop_analysis.{_find_substr, _is_for_range_loop, _is_while_range_loop, _extract_while_loop_var, _extract_while_range_n, _extract_loop_var_generic, _extract_range_n_generic, _extract_loop_var, _extract_range_n, _has_io_call, _has_sffi_call, _is_simd_safe_call, _has_function_call, _has_break_return, _has_simd_already, _loop_body_is_safe, _loop_indent}
+use compiler.semantics.lint._SimdOpportunityLint.arithmetic_checks.{_is_literal_lane_bound}
+use compiler.semantics.lint.lint_text.{iter_code_lines}
+
+fn stamp(ws: [SimdOpportunityWarning]) -> [text]:
+    var out: [text] = []
+    for w in ws:
+        out.push("{w.code}@{w.line_num}")
+    out
+
+fn loop_src(header: text, body: [text]) -> text:
+    var s = header + "\n"
+    for b in body:
+        s = s + "    " + b + "\n"
+    s
+
+describe "text search":
+    it "finds the first occurrence and reports a miss as minus one":
+        # @req REQ-SIMD-001
+        # oracle: _find_substr returns a zero-based index, -1 for a miss, 0 for an empty needle
+        step("hit in the middle, hit at the start, miss, needle longer than haystack, empty needle")
+        expect(_find_substr("abcabc", "ca")).to_equal(2)
+        expect(_find_substr("abc", "ab")).to_equal(0)
+        expect(_find_substr("abc", "zz")).to_equal(-1)
+        expect(_find_substr("ab", "abc")).to_equal(-1)
+        expect(_find_substr("abc", "")).to_equal(0)
+
+describe "loop header recognition":
+    it "accepts for-range headers written with or without a space before the dots":
+        # @req REQ-SIMD-001
+        step("0.. and 0 .. headers are loops; a for over a collection, a while and prose are not")
+        expect(_is_for_range_loop("for i in 0..n:")).to_equal(true)
+        expect(_is_for_range_loop("for i in 0 ..n:")).to_equal(true)
+        expect(_is_for_range_loop("for x in xs:")).to_equal(false)
+        expect(_is_for_range_loop("while i < n:")).to_equal(false)
+
+    it "accepts while headers only when they compare with a spaced less-than":
+        # @req REQ-SIMD-001
+        step("a < comparison, a <= comparison, a bare condition, a for header")
+        expect(_is_while_range_loop("while i < n:")).to_equal(true)
+        expect(_is_while_range_loop("while i <= n:")).to_equal(false)
+        expect(_is_while_range_loop("while true:")).to_equal(false)
+        expect(_is_while_range_loop("for i in 0..n:")).to_equal(false)
+
+    it "extracts the loop variable of a while header":
+        # @req REQ-SIMD-001
+        step("named variable, variable followed by colon, empty variable, non-while line")
+        expect(_extract_while_loop_var("while k < n:")).to_equal("k")
+        expect(_extract_while_loop_var("while idx")).to_equal("idx")
+        expect(_extract_while_loop_var("while : x")).to_equal("i")
+        expect(_extract_while_loop_var("while i<n")).to_equal("i")
+        expect(_extract_while_loop_var("for i in 0..n:")).to_equal("i")
+
+    it "extracts the upper bound of a while header":
+        # @req REQ-SIMD-001
+        step("bound ending at colon, at a parenthesis, at the end of text, empty bound, no comparison")
+        expect(_extract_while_range_n("while i < count:")).to_equal("count")
+        expect(_extract_while_range_n("while i < len)")).to_equal("len")
+        expect(_extract_while_range_n("while i < m")).to_equal("m")
+        expect(_extract_while_range_n("while i <  x")).to_equal("n")
+        expect(_extract_while_range_n("while true:")).to_equal("n")
+
+    it "extracts the loop variable of a for header":
+        # @req REQ-SIMD-001
+        step("named variable, variable at end of text, empty variable, non-for line")
+        expect(_extract_loop_var("for k in 0..n:")).to_equal("k")
+        expect(_extract_loop_var("for kk")).to_equal("kk")
+        expect(_extract_loop_var("for : x")).to_equal("i")
+        expect(_extract_loop_var("while i < n:")).to_equal("i")
+
+    it "extracts the upper bound of a for header":
+        # @req REQ-SIMD-001
+        step("bound ending at colon, at a parenthesis, at the end of text, empty bound, no 0.. at all")
+        expect(_extract_range_n("for i in 0..cnt:")).to_equal("cnt")
+        expect(_extract_range_n("for i in 0..8)")).to_equal("8")
+        expect(_extract_range_n("for i in 0..cnt")).to_equal("cnt")
+        expect(_extract_range_n("for i in 0.. x")).to_equal("n")
+        expect(_extract_range_n("for x in xs:")).to_equal("n")
+
+    it "dispatches the generic extractors on the header keyword":
+        # @req REQ-SIMD-001
+        step("for, while and neither")
+        expect(_extract_loop_var_generic("for k in 0..n:")).to_equal("k")
+        expect(_extract_loop_var_generic("while j < n:")).to_equal("j")
+        expect(_extract_loop_var_generic("loop:")).to_equal("i")
+        expect(_extract_range_n_generic("for k in 0..9:")).to_equal("9")
+        expect(_extract_range_n_generic("while j < top:")).to_equal("top")
+        expect(_extract_range_n_generic("loop:")).to_equal("n")
+
+    it "counts leading spaces as one and tabs as four":
+        # @req REQ-SIMD-001
+        # oracle: space adds 1, tab adds 4, and the first other character stops the count
+        step("spaces, a tab, a mix, no indent")
+        expect(_loop_indent("   x")).to_equal(3)
+        expect(_loop_indent("\tx")).to_equal(4)
+        expect(_loop_indent(" \t x")).to_equal(6)
+        expect(_loop_indent("x")).to_equal(0)
+        expect(_loop_indent("   ")).to_equal(3)
+
+    it "recognises a literal lane bound only when every character is a digit":
+        # @req REQ-SIMD-001
+        step("digits, a name, a mixed token, empty, blank, a sign, a decimal point")
+        expect(_is_literal_lane_bound("16")).to_equal(true)
+        expect(_is_literal_lane_bound("n")).to_equal(false)
+        expect(_is_literal_lane_bound("1x")).to_equal(false)
+        expect(_is_literal_lane_bound("")).to_equal(false)
+        expect(_is_literal_lane_bound("  ")).to_equal(false)
+        expect(_is_literal_lane_bound("-1")).to_equal(false)
+        expect(_is_literal_lane_bound("1.5")).to_equal(false)
+
+describe "unsafe-token detectors":
+    it "flags I/O tokens and ignores comments":
+        # @req REQ-SIMD-001
+        step("each family of I/O token, a comment, a plain line")
+        expect(_has_io_call("print x")).to_equal(true)
+        expect(_has_io_call("f.write(x)")).to_equal(true)
+        expect(_has_io_call("y = rt_file_size(p)")).to_equal(true)
+        expect(_has_io_call("# print(x)")).to_equal(false)
+        expect(_has_io_call("y = a[i] + 1")).to_equal(false)
+
+    it "flags runtime-prefixed calls and ignores comments and bare names":
+        # @req REQ-SIMD-001
+        step("a call, a name without parenthesis, a comment, no prefix")
+        expect(_has_sffi_call("rt_alloc(n)")).to_equal(true)
+        expect(_has_sffi_call("val p = rt_alloc")).to_equal(false)
+        expect(_has_sffi_call("# rt_alloc(n)")).to_equal(false)
+        expect(_has_sffi_call("val p = alloc(n)")).to_equal(false)
+
+    it "allows exactly max, min, abs and clamp as pure scalar calls":
+        # @req REQ-SIMD-001
+        step("the four names, a longer name that ends in one of them, an unknown name, a call at line start")
+        expect(_is_simd_safe_call("x = max(a, b)", 7)).to_equal(true)
+        expect(_is_simd_safe_call("x = min(a, b)", 7)).to_equal(true)
+        expect(_is_simd_safe_call("x = abs(a)", 7)).to_equal(true)
+        expect(_is_simd_safe_call("x = clamp(a)", 9)).to_equal(true)
+        expect(_is_simd_safe_call("x = vmax(a, b)", 8)).to_equal(false)
+        expect(_is_simd_safe_call("x = foo(a)", 7)).to_equal(false)
+        expect(_is_simd_safe_call("max(a, b)", 3)).to_equal(true)
+        step("a digit, an underscore, an upper-case letter and a non-identifier character before the name")
+        expect(_is_simd_safe_call("x = abs22(a)", 9)).to_equal(false)
+        expect(_is_simd_safe_call("x = my_max(a)", 10)).to_equal(false)
+        expect(_is_simd_safe_call("x = Max(a)", 7)).to_equal(false)
+        expect(_is_simd_safe_call("x = ~max(a)", 8)).to_equal(true)
+
+    it "finds calls by an identifier character before the parenthesis":
+        # @req REQ-SIMD-001
+        step("lower, upper, digit and underscore before the paren, a grouping paren, a paren at column zero")
+        expect(_has_function_call("x = foo(a)")).to_equal(true)
+        expect(_has_function_call("x = Foo(a)")).to_equal(true)
+        expect(_has_function_call("x = f1(a)")).to_equal(true)
+        expect(_has_function_call("x = _f(a)")).to_equal(true)
+        step("upper-case run, trailing underscore, and characters that sort between the identifier ranges")
+        expect(_has_function_call("x = FOO(a)")).to_equal(true)
+        expect(_has_function_call("x = f_(a)")).to_equal(true)
+        expect(_has_function_call("x = ~(a)")).to_equal(false)
+        expect(_has_function_call("x = a@(b)")).to_equal(false)
+        expect(_has_function_call("x = (a + b)")).to_equal(false)
+        expect(_has_function_call("(a + b)")).to_equal(false)
+        expect(_has_function_call("x = a[i]")).to_equal(false)
+        expect(_has_function_call("# foo(a)")).to_equal(false)
+
+    it "allows push and the scalar math allowlist but rejects a short call near the start":
+        # @req REQ-SIMD-001
+        step("push, push of an allowed call, max, a two-character call whose offset is below the push width")
+        expect(_has_function_call("out.push(v)")).to_equal(false)
+        expect(_has_function_call("out.push(abs(v))")).to_equal(false)
+        expect(_has_function_call("out[i] = max(a[i], b[i])")).to_equal(false)
+        expect(_has_function_call("f(x)")).to_equal(true)
+
+    it "flags return, break and continue only at the start of a statement":
+        # @req REQ-SIMD-001
+        step("the three keywords, a comment, an ordinary statement")
+        expect(_has_break_return("return x")).to_equal(true)
+        expect(_has_break_return("break")).to_equal(true)
+        expect(_has_break_return("continue")).to_equal(true)
+        expect(_has_break_return("# break")).to_equal(false)
+        expect(_has_break_return("x = 1")).to_equal(false)
+
+    it "flags any mention of the vector types or their helpers":
+        # @req REQ-SIMD-001
+        step("FixedVec, ScalableVec, fixedvec_ and scalablevec_ prefixes, plain text")
+        expect(_has_simd_already("val v: FixedVec")).to_equal(true)
+        expect(_has_simd_already("val v: ScalableVec")).to_equal(true)
+        expect(_has_simd_already("val v = fixedvec_new")).to_equal(true)
+        expect(_has_simd_already("val v = scalablevec_new")).to_equal(true)
+        expect(_has_simd_already("val v = 1")).to_equal(false)
+
+describe "loop-body safety scan":
+    it "accepts a body that ends at the next dedent or at end of text":
+        # @req REQ-SIMD-001
+        step("body then a dedented line, body at end of text")
+        val a = iter_code_lines("for i in 0..n:\n    out[i] = a[i]\nx = 1\n")
+        expect(_loop_body_is_safe(a, 0, 0)).to_equal(true)
+        val b = iter_code_lines("for i in 0..n:\n    out[i] = a[i]")
+        expect(_loop_body_is_safe(b, 0, 0)).to_equal(true)
+
+    it "skips blank lines and comments inside the body and still finds an unsafe line after them":
+        # @req REQ-SIMD-001
+        step("blank line, comment line, then print")
+        val a = iter_code_lines("for i in 0..n:\n\n    # note\n    print(i)\n")
+        expect(_loop_body_is_safe(a, 0, 0)).to_equal(false)
+
+    it "measures body indentation with tabs":
+        # @req REQ-SIMD-001
+        step("tab-indented safe body, tab-indented unsafe body")
+        val a = iter_code_lines("for i in 0..n:\n\tout[i] = a[i]\nx = 1\n")
+        expect(_loop_body_is_safe(a, 0, 0)).to_equal(true)
+        val b = iter_code_lines("for i in 0..n:\n\tprint(i)\n")
+        expect(_loop_body_is_safe(b, 0, 0)).to_equal(false)
+
+    it "rejects each unsafe family in turn":
+        # @req REQ-SIMD-001
+        step("I/O, runtime call, early exit, vector type already used, ordinary call")
+        for bad in ["print(i)", "rt_x(i)", "break", "val v: FixedVec", "foo(i)"]:
+            val src = "for i in 0..n:\n    " + bad + "\n"
+            expect(_loop_body_is_safe(iter_code_lines(src), 0, 0)).to_equal(false)
+
+describe "L-SIMD-001 element-wise add":
+    it "fires on for and while loops and chooses the fix by bound kind":
+        # @req REQ-SIMD-001
+        step("literal bound, runtime bound, while loop")
+        val lit = lint_simd_elementwise_add("for i in 0..8:\n    out[i] = a[i] + b[i]\n", "t.spl")
+        expect(stamp(lit)).to_equal(["L-SIMD-001@1"])
+        expect(lit[0].fix).to_equal("val out = fixedvec_from_slice(a).add(fixedvec_from_slice(b)).to_array()")
+        val dyn = lint_simd_elementwise_add("for i in 0..n:\n    out[i] = a[i] + b[i]\n", "t.spl")
+        expect(dyn[0].fix).to_contain("ScalableVec variant")
+        val wh = lint_simd_elementwise_add("while i < n:\n    out[i] = a[i] + b[i]\n    i = i + 1\n", "t.spl")
+        expect(stamp(wh)).to_equal(["L-SIMD-001@1"])
+
+    it "names the destination from the text before the index and falls back to out":
+        # @req REQ-SIMD-001
+        step("named destination, destination with no name before the bracket")
+        val named = lint_simd_elementwise_add("for i in 0..n:\n    dst[i] = a[i] + b[i]\n", "t.spl")
+        expect(named[0].fix).to_start_with("val dst = ")
+        val bare = lint_simd_elementwise_add("for i in 0..n:\n    [i] = a[i] + b[i]\n", "t.spl")
+        expect(bare[0].fix).to_start_with("val out = ")
+
+    it "stays quiet on near-misses":
+        # @req REQ-SIMD-001
+        step("comment header, non-range loop, last line is the header, wrong operator, mixed operators, unsafe body")
+        expect(stamp(lint_simd_elementwise_add("# for i in 0..n:\n    out[i] = a[i] + b[i]\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_elementwise_add("for x in xs:\n    out[i] = a[i] + b[i]\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_elementwise_add("for i in 0..n:", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_elementwise_add("for i in 0..n:\n    x = a[i] + b[i]\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_elementwise_add("for i in 0..n:\n    out[i] = a[i] - b[i]\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_elementwise_add("for i in 0..n:\n    out[i] = a[i] + b[i] - 1\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_elementwise_add("for i in 0..n:\n    out[i] = a[i] + b[i] * 2\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_elementwise_add("for i in 0..n:\n    out[i] = a[i] + b[i] / 2\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_elementwise_add("for i in 0..n:\n    out[i] = a[i] + b[i]\n    print(i)\n", "t.spl"))).to_equal([])
+
+describe "L-SIMD-002 reduce sum":
+    it "fires after an integer or float accumulator and names the array":
+        # @req REQ-SIMD-001
+        step("typed integer accumulator, untyped float accumulator, tight spacing, reversed operands")
+        val a = lint_simd_reduce_sum("var s: i64 = 0\nfor i in 0..n:\n    s = s + data[i]\n", "t.spl")
+        expect(stamp(a)).to_equal(["L-SIMD-002@2"])
+        expect(a[0].fix).to_equal("val s = fixedvec_from_slice(data).reduce_sum()")
+        val f = lint_simd_reduce_sum("var s = 0.0\nfor i in 0..n:\n    s = s + a[i]\n", "t.spl")
+        expect(stamp(f)).to_equal(["L-SIMD-002@2"])
+        val tight = lint_simd_reduce_sum("var s = 0\nfor i in 0..n:\n    s = s+a[i]\n", "t.spl")
+        expect(stamp(tight)).to_equal(["L-SIMD-002@2"])
+        val rev = lint_simd_reduce_sum("var s = 0\nwhile i < n:\n    s = a[i] + s\n    i = i + 1\n", "t.spl")
+        expect(stamp(rev)).to_equal(["L-SIMD-002@2"])
+        expect(rev[0].fix).to_equal("val s = fixedvec_from_slice(a).reduce_sum()")
+
+    it "falls back to a when the array name cannot be read":
+        # @req REQ-SIMD-001
+        step("operand that starts with the index bracket")
+        val w = lint_simd_reduce_sum("var s = 0\nfor i in 0..n:\n    s = s + [i]\n", "t.spl")
+        expect(w[0].fix).to_equal("val s = fixedvec_from_slice(a).reduce_sum()")
+
+    it "stays quiet on near-misses":
+        # @req REQ-SIMD-001
+        step("no accumulator, accumulator not zero, other variable updated, non-sum update, unsafe body, header is last line")
+        expect(stamp(lint_simd_reduce_sum("for i in 0..n:\n    s = s + a[i]\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_reduce_sum("var s = 5\nfor i in 0..n:\n    s = s + a[i]\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_reduce_sum("var s = 0\nfor i in 0..n:\n    t = t + a[i]\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_reduce_sum("var s = 0\nfor i in 0..n:\n    s = a[i] * 2\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_reduce_sum("var s = 0\nfor i in 0..n:\n    s = s + a[i]\n    print(s)\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_reduce_sum("var s = 0\nfor i in 0..n:", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_reduce_sum("var s = 0\n# for i in 0..n:\n    s = s + a[i]\n", "t.spl"))).to_equal([])
+
+describe "L-SIMD-003 xor loop":
+    it "fires on array-array and scalar-array XOR with different fixes":
+        # @req REQ-SIMD-001
+        step("a[i] ^ b[i], key ^ a[i]")
+        val aa = lint_simd_xor_loop("for i in 0..n:\n    out[i] = a[i] ^ b[i]\n", "t.spl")
+        expect(stamp(aa)).to_equal(["L-SIMD-003@1"])
+        expect(aa[0].fix).to_contain(".xor(fixedvec_from_slice(b))")
+        val sc = lint_simd_xor_loop("for i in 0..n:\n    out[i] = key ^ a[i]\n", "t.spl")
+        expect(stamp(sc)).to_equal(["L-SIMD-003@1"])
+        expect(sc[0].fix).to_contain("key_vec")
+
+    it "stays quiet on near-misses":
+        # @req REQ-SIMD-001
+        step("no assignment, other operator, no operator, unsafe body")
+        expect(stamp(lint_simd_xor_loop("for i in 0..n:\n    x = a[i] ^ b[i]\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_xor_loop("for i in 0..n:\n    out[i] = a[i] & b[i]\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_xor_loop("for i in 0..n:\n    out[i] = a[i]\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_xor_loop("for i in 0..n:\n    out[i] = a[i] ^ b[i]\n    break\n", "t.spl"))).to_equal([])
+
+describe "L-SIMD-004 element-wise max":
+    it "fires on a max call and on the ternary form":
+        # @req REQ-SIMD-001
+        step("max call, ternary with >")
+        expect(stamp(lint_simd_elementwise_max("for i in 0..n:\n    out[i] = max(a[i], b[i])\n", "t.spl"))).to_equal(["L-SIMD-004@1"])
+        expect(stamp(lint_simd_elementwise_max("for i in 0..n:\n    out[i] = if a[i] > b[i]: a[i] else: b[i]\n", "t.spl"))).to_equal(["L-SIMD-004@1"])
+
+    it "stays quiet on near-misses":
+        # @req REQ-SIMD-001
+        step("max with trailing arithmetic, ternary with no comparison on the index, other call, unsafe body")
+        expect(stamp(lint_simd_elementwise_max("for i in 0..n:\n    out[i] = max(a[i], b[i]) + 1\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_elementwise_max("for i in 0..n:\n    out[i] = if flag: a[i] else: b[i]\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_elementwise_max("for i in 0..n:\n    out[i] = a[i]\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_elementwise_max("for i in 0..n:\n    out[i] = max(a[i], b[i])\n    print(i)\n", "t.spl"))).to_equal([])
+
+describe "L-SIMD-005 constant shift":
+    it "reads the shift amount up to a space or closing parenthesis":
+        # @req REQ-SIMD-001
+        step("amount at end of line, amount before a parenthesis, amount before a space")
+        val e = lint_simd_const_shr_loop("for i in 0..n:\n    out[i] = a[i] >> 3\n", "t.spl")
+        expect(stamp(e)).to_equal(["L-SIMD-005@1"])
+        expect(e[0].message).to_contain("right-shift by 3 over n")
+        val p = lint_simd_const_shr_loop("for i in 0..n:\n    out[i] = (a[i] >> 2)\n", "t.spl")
+        expect(p[0].fix).to_contain("shr_logical(2)")
+        val s = lint_simd_const_shr_loop("for i in 0..n:\n    out[i] = a[i] >> 4 & 255\n", "t.spl")
+        expect(s[0].fix).to_contain("shr_logical(4)")
+
+    it "stays quiet on near-misses":
+        # @req REQ-SIMD-001
+        step("left shift, no assignment, unsafe body")
+        expect(stamp(lint_simd_const_shr_loop("for i in 0..n:\n    out[i] = a[i] << 3\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_const_shr_loop("for i in 0..n:\n    x = a[i] >> 3\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_const_shr_loop("for i in 0..n:\n    out[i] = a[i] >> 3\n    print(i)\n", "t.spl"))).to_equal([])
+
+describe "L-SIMD-006 memcpy loop":
+    it "fires on a plain copy and names both arrays":
+        # @req REQ-SIMD-001
+        step("named copy, unnamed destination, unnamed source")
+        val a = lint_simd_memcpy_loop("for i in 0..n:\n    dst[i] = src[i]\n", "t.spl")
+        expect(stamp(a)).to_equal(["L-SIMD-006@1"])
+        expect(a[0].fix).to_contain("val dst = fixedvec_from_slice(src).to_array()")
+        val d = lint_simd_memcpy_loop("for i in 0..n:\n    [i] = src[i]\n", "t.spl")
+        expect(d[0].fix).to_contain("val out = fixedvec_from_slice(src)")
+        val s = lint_simd_memcpy_loop("for i in 0..n:\n    dst[i] = [i]\n", "t.spl")
+        expect(s[0].fix).to_contain("fixedvec_from_slice(src)")
+
+    it "stays quiet when the loop is not a pure copy":
+        # @req REQ-SIMD-001
+        step("no destination index, no source index, each arithmetic operator, unsafe body")
+        expect(stamp(lint_simd_memcpy_loop("for i in 0..n:\n    x = y[i]\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_memcpy_loop("for i in 0..n:\n    out[i] = 0\n", "t.spl"))).to_equal([])
+        for op in ["+", "-", "*", "/", "^", ">>", "<<"]:
+            val src = "for i in 0..n:\n    out[i] = src[i] " + op + " 1\n"
+            expect(stamp(lint_simd_memcpy_loop(src, "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_memcpy_loop("for i in 0..n:\n    out[i] = src[i]\n    print(i)\n", "t.spl"))).to_equal([])
+
+describe "L-SIMD-007 byte mismatch scan":
+    it "fires when the break is on the same line":
+        # @req REQ-SIMD-001
+        step("colon break, bare trailing break")
+        expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]: break\n", "t.spl"))).to_equal(["L-SIMD-007@1"])
+        expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i] break\n", "t.spl"))).to_equal(["L-SIMD-007@1"])
+
+    it "fires when the break sits on its own line and the rest of the body is safe":
+        # @req REQ-SIMD-001
+        step("break on the following line, with and without a trailing safe statement")
+        expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]:\n        break\n", "t.spl"))).to_equal(["L-SIMD-007@1"])
+        expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]:\n        break\n    x = 1\n", "t.spl"))).to_equal(["L-SIMD-007@1"])
+
+    it "stays quiet on a next-line break when the if line or the rest of the body is unsafe":
+        # @req REQ-SIMD-001
+        step("call in the if line, print after the break, no break on the next line")
+        expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != f(b[i]):\n        break\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]:\n        break\n    print(i)\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]:\n        x = 1\n", "t.spl"))).to_equal([])
+        step("one-line if followed by an unconditional break at body level")
+        expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]: x = 1\n    break\n", "t.spl"))).to_equal([])
+
+    it "stays quiet on near-misses":
+        # @req REQ-SIMD-001
+        step("no break, comparison with ==, not an if, header is last line, next line missing")
+        expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]: x = 1\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] == b[i]: break\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    x = a[i] != b[i]: break\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]:", "t.spl"))).to_equal([])
+
+describe "L-SIMD-008 ASCII tolower":
+    it "fires on every spelling of the upper-case range":
+        # @req REQ-SIMD-001
+        step("hex bounds, decimal bounds, compact ternary with decimal, compact ternary with hex")
+        expect(stamp(lint_simd_ascii_tolower("for i in 0..n:\n    if a[i] >= 0x41 and a[i] <= 0x5A:\n", "t.spl"))).to_equal(["L-SIMD-008@1"])
+        expect(stamp(lint_simd_ascii_tolower("for i in 0..n:\n    if a[i] >= 65 and a[i] <= 90:\n", "t.spl"))).to_equal(["L-SIMD-008@1"])
+        expect(stamp(lint_simd_ascii_tolower("for i in 0..n:\n    out[i] = if a[i] >= 65: a[i] + 32 else: a[i]\n", "t.spl"))).to_equal(["L-SIMD-008@1"])
+        expect(stamp(lint_simd_ascii_tolower("for i in 0..n:\n    out[i] = if a[i] >= 0x41: a[i] + 32 else: a[i]\n", "t.spl"))).to_equal(["L-SIMD-008@1"])
+
+    it "stays quiet on near-misses":
+        # @req REQ-SIMD-001
+        step("no lower bound, no upper bound, ternary without the add, plain assignment, unsafe body")
+        expect(stamp(lint_simd_ascii_tolower("for i in 0..n:\n    if a[i] > 3 and a[i] <= 90:\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_ascii_tolower("for i in 0..n:\n    if a[i] >= 65 and a[i] < 91:\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_ascii_tolower("for i in 0..n:\n    out[i] = if a[i] >= 65: a[i] else: a[i]\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_ascii_tolower("for i in 0..n:\n    out[i] = a[i] + 32\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_ascii_tolower("for i in 0..n:\n    if a[i] >= 65 and a[i] <= 90:\n        print(i)\n", "t.spl"))).to_equal([])
+
+describe "L-SIMD-009 ReLU":
+    it "fires on max against integer or float zero and on the zero-else ternaries":
+        # @req REQ-SIMD-001
+        step("max with 0, max with 0.0, ternary else 0, ternary else 0.0 with >=, ternary with >")
+        expect(stamp(lint_simd_relu("for i in 0..n:\n    out[i] = max(a[i], 0)\n", "t.spl"))).to_equal(["L-SIMD-009@1"])
+        expect(stamp(lint_simd_relu("for i in 0..n:\n    out[i] = max(a[i], 0.0)\n", "t.spl"))).to_equal(["L-SIMD-009@1"])
+        expect(stamp(lint_simd_relu("for i in 0..n:\n    out[i] = if a[i] >= 0: a[i] else: 0\n", "t.spl"))).to_equal(["L-SIMD-009@1"])
+        expect(stamp(lint_simd_relu("for i in 0..n:\n    out[i] = if a[i] >= 0: a[i] else: 0.0\n", "t.spl"))).to_equal(["L-SIMD-009@1"])
+        expect(stamp(lint_simd_relu("for i in 0..n:\n    out[i] = if a[i] > 0: a[i] else: 0\n", "t.spl"))).to_equal(["L-SIMD-009@1"])
+
+    it "stays quiet on near-misses":
+        # @req REQ-SIMD-001
+        step("max against a non-zero, ternary against a negative bound, plain copy, unsafe body")
+        expect(stamp(lint_simd_relu("for i in 0..n:\n    out[i] = max(a[i], 1)\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_relu("for i in 0..n:\n    out[i] = if a[i] < 0: 1 else: 2\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_relu("for i in 0..n:\n    out[i] = a[i]\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_relu("for i in 0..n:\n    out[i] = max(a[i], 0)\n    print(i)\n", "t.spl"))).to_equal([])
+
+describe "L-SIMD-010 histogram":
+    it "fires on the increment and the rewritten-sum forms and only on for loops":
+        # @req REQ-SIMD-001
+        step("+= 1, = x + 1, index bracket at column zero, while loop")
+        expect(stamp(lint_simd_histogram("for i in 0..n:\n    hist[a[i]] += 1\n", "t.spl"))).to_equal(["L-SIMD-010@1"])
+        expect(stamp(lint_simd_histogram("for i in 0..n:\n    hist[a[i]] = hist[a[i]] + 1\n", "t.spl"))).to_equal(["L-SIMD-010@1"])
+        expect(stamp(lint_simd_histogram("for i in 0..n:\n    [a[i]] += 1\n", "t.spl"))).to_equal(["L-SIMD-010@1"])
+        expect(stamp(lint_simd_histogram("while i < n:\n    hist[a[i]] += 1\n    i = i + 1\n", "t.spl"))).to_equal([])
+
+    it "stays quiet on near-misses":
+        # @req REQ-SIMD-001
+        step("a call before the bracket, a non-unit increment, assignment that is not a sum, unrelated body, unsafe body")
+        expect(stamp(lint_simd_histogram("for i in 0..n:\n    h(x)[a[i]] += 1\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_histogram("for i in 0..n:\n    hist[a[i]] += w\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_histogram("for i in 0..n:\n    hist[a[i]] = 5\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_histogram("for i in 0..n:\n    x = 1\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_histogram("for i in 0..n:\n    hist[a[i]] += 1\n    print(i)\n", "t.spl"))).to_equal([])
+
+describe "L-SIMD-011 key XOR":
+    it "fires on a modulo-indexed key with or without a space after the bracket":
+        # @req REQ-SIMD-001
+        step("[i % k], [ i % k]")
+        expect(stamp(lint_simd_key_xor("for i in 0..n:\n    out[i] = a[i] ^ key[i % klen]\n", "t.spl"))).to_equal(["L-SIMD-011@1"])
+        expect(stamp(lint_simd_key_xor("for i in 0..n:\n    out[i] = a[i] ^ key[ i % klen]\n", "t.spl"))).to_equal(["L-SIMD-011@1"])
+
+    it "stays quiet on near-misses":
+        # @req REQ-SIMD-001
+        step("no assignment, no xor, no modulo, while loop, unsafe body")
+        expect(stamp(lint_simd_key_xor("for i in 0..n:\n    x = a ^ key[i % 3]\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_key_xor("for i in 0..n:\n    out[i] = key[i % 3]\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_key_xor("for i in 0..n:\n    out[i] = a[i] ^ b[i]\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_key_xor("while i < n:\n    out[i] = a[i] ^ key[i % 3]\n    i = i + 1\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_key_xor("for i in 0..n:\n    out[i] = a[i] ^ key[i % 3]\n    print(i)\n", "t.spl"))).to_equal([])
+
+describe "L-SIMD-012 ASCII validation":
+    it "fires on every high-bit spelling with an exit on the same line":
+        # @req REQ-SIMD-001
+        step(">= 0x80, >= 128, > 0x7F, > 127")
+        for bound in [">= 0x80", ">= 128", "> 0x7F", "> 127"]:
+            val src = "while i < n:\n    if b[i] " + bound + ": return false\n"
+            expect(stamp(lint_simd_ascii_validate(src, "t.spl"))).to_equal(["L-SIMD-012@1"])
+
+    it "fires on every spelling of the exit":
+        # @req REQ-SIMD-001
+        step("return false, return 0, colon break, trailing break")
+        for ex in [": return false", ": return 0", ": break", " break"]:
+            val src = "while i < n:\n    if b[i] >= 128" + ex + "\n"
+            expect(stamp(lint_simd_ascii_validate(src, "t.spl"))).to_equal(["L-SIMD-012@1"])
+
+    it "fires when the exit is on the next line":
+        # @req REQ-SIMD-001
+        step("return false, return 0, break")
+        for ex in ["return false", "return 0", "break"]:
+            val src = "while i < n:\n    if b[i] >= 128:\n        " + ex + "\n    i = i + 1\n"
+            expect(stamp(lint_simd_ascii_validate(src, "t.spl"))).to_equal(["L-SIMD-012@1"])
+
+    it "stays quiet on near-misses":
+        # @req REQ-SIMD-001
+        step("not an if, different comparison, no exit, other next line, header is last line, next line missing")
+        expect(stamp(lint_simd_ascii_validate("while i < n:\n    ok = b[i] >= 128: return false\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_ascii_validate("while i < n:\n    if b[i] == 1: return false\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_ascii_validate("while i < n:\n    if b[i] >= 128: x = 1\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_ascii_validate("while i < n:\n    if b[i] >= 128:\n        x = 1\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_ascii_validate("while i < n:", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_ascii_validate("while i < n:\n    if b[i] >= 128:", "t.spl"))).to_equal([])
+
+describe "L-SIMD-013 byte counting":
+    it "fires on a counter increment on the next line, the same line, or tight spacing":
+        # @req REQ-SIMD-001
+        step("next-line increment, tight increment, same-line increment, bare plus-one expression")
+        expect(stamp(lint_simd_byte_count("var c = 0\nwhile i < n:\n    if b[i] == 10:\n        c = c + 1\n    i = i + 1\n", "t.spl"))).to_equal(["L-SIMD-013@2"])
+        expect(stamp(lint_simd_byte_count("var c = 0\nwhile i < n:\n    if b[i] == 10:\n        c = c+1\n", "t.spl"))).to_equal(["L-SIMD-013@2"])
+        expect(stamp(lint_simd_byte_count("var c = 0\nfor i in 0..n:\n    if b[i] == 10: c = c + 1\n", "t.spl"))).to_equal(["L-SIMD-013@2"])
+        expect(stamp(lint_simd_byte_count("var count: i64 = 0\nfor i in 0..n:\n    if b[i] == 10: other = count + 1\n", "t.spl"))).to_equal(["L-SIMD-013@2"])
+
+    it "recognises every byte-test spelling":
+        # @req REQ-SIMD-001
+        step("==, !=, & 0x, & 0b, >= 0x, <= 0x")
+        for test in ["== 1", "!= 1", "& 0xC0", "& 0b11", ">= 0x80", "<= 0x7F"]:
+            val src = "var c = 0\nfor i in 0..n:\n    if (b[i] " + test + "): c = c + 1\n"
+            expect(stamp(lint_simd_byte_count(src, "t.spl"))).to_equal(["L-SIMD-013@2"])
+
+    it "stays quiet on near-misses":
+        # @req REQ-SIMD-001
+        step("no counter, float counter, not an if, no byte test, no increment, increment of another variable, unsafe-free header at end")
+        expect(stamp(lint_simd_byte_count("for i in 0..n:\n    if b[i] == 1: c = c + 1\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_byte_count("var c = 0.5\nfor i in 0..n:\n    if b[i] == 1: c = c + 1\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_byte_count("var c = 0\nfor i in 0..n:\n    x = b[i] == 1\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_byte_count("var c = 0\nfor i in 0..n:\n    if b[i] > 5: c = c + 1\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_byte_count("var c = 0\nfor i in 0..n:\n    if b[i] == 1:\n        x = 1\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_byte_count("var c = 0\nfor i in 0..n:\n    if b[i] == 1:", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_byte_count("var c = 0\nfor i in 0..n:", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_byte_count("var c = 0\n# for i in 0..n:\n", "t.spl"))).to_equal([])
+
+describe "L-SIMD-014 delimiter scan":
+    it "fires on a push on the same line or the next line":
+        # @req REQ-SIMD-001
+        step("same-line push, next-line push using the loop variable, while loop")
+        expect(stamp(lint_simd_delimiter_scan("for i in 0..n:\n    if b[i] == d: out.push(5)\n", "t.spl"))).to_equal(["L-SIMD-014@1"])
+        expect(stamp(lint_simd_delimiter_scan("for i in 0..n:\n    if b[i] == d:\n        pos.push(i)\n", "t.spl"))).to_equal(["L-SIMD-014@1"])
+        expect(stamp(lint_simd_delimiter_scan("while i < n:\n    if b[i] == d:\n        pos.push(i)\n    i = i + 1\n", "t.spl"))).to_equal(["L-SIMD-014@1"])
+
+    it "stays quiet on near-misses":
+        # @req REQ-SIMD-001
+        step("push without the loop variable, no push, comparison missing, not an if, header is last line, next line missing")
+        expect(stamp(lint_simd_delimiter_scan("for i in 0..n:\n    if b[i] == d:\n        out.push(5)\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_delimiter_scan("for i in 0..n:\n    if b[i] == d:\n        x = 1\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_delimiter_scan("for i in 0..n:\n    if b[i] > d: out.push(5)\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_delimiter_scan("for i in 0..n:\n    x = b[i] == d: out.push(5)\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_delimiter_scan("for i in 0..n:", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_delimiter_scan("for i in 0..n:\n    if b[i] == d:", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_delimiter_scan("# for i in 0..n:\n    if b[i] == d: out.push(5)\n", "t.spl"))).to_equal([])
+
+describe "composite entry point and warning rendering":
+    it "runs all fourteen rules over one source":
+        # @req REQ-SIMD-001
+        step("one fixture containing a loop for every rule")
+        val src = "for i in 0..8:\n    out[i] = a[i] + b[i]\n\nvar s = 0\nfor i in 0..n:\n    s = s + a[i]\n\nfor i in 0..n:\n    out[i] = a[i] ^ b[i]\n\nfor i in 0..n:\n    out[i] = max(a[i], b[i])\n\nfor i in 0..n:\n    out[i] = a[i] >> 3\n\nfor i in 0..n:\n    dst[i] = src[i]\n\nfor i in 0..n:\n    if a[i] != b[i]: break\n\nfor i in 0..n:\n    if a[i] >= 65 and a[i] <= 90:\n        pass\n\nfor i in 0..n:\n    out[i] = max(a[i], 0)\n\nfor i in 0..n:\n    hist[a[i]] += 1\n\nfor i in 0..n:\n    out[i] = a[i] ^ key[i % klen]\n\nwhile i < n:\n    if b[i] >= 128: return false\n\nvar c = 0\nwhile i < n:\n    if b[i] == 10:\n        c = c + 1\n\nfor i in 0..n:\n    if b[i] == d: pos.push(5)\n"
+        val seen = stamp(lint_simd_opportunities(src, "t.spl"))
+        var codes_seen: [text] = []
+        for s in seen:
+            val code = s.split("@")[0]
+            if not codes_seen.contains(code):
+                codes_seen.push(code)
+        expect(codes_seen.len()).to_equal(14)
+
+    it "renders a warning in short and long form":
+        # @req REQ-SIMD-001
+        step("build one warning from a real rule and format it both ways")
+        val w = lint_simd_elementwise_add("for i in 0..8:\n    out[i] = a[i] + b[i]\n", "x.spl")[0]
+        expect(w.fmt()).to_start_with("[L-SIMD-001] info: x.spl:1 — scalar element-wise add loop over 8 elements can be SIMDified — ")
+        expect(w.fmt_with_fix()).to_contain("\n  hint: use FixedVec.add for this fixed-width lane count\n  fix:  val out = ")
+
+describe "loop-header boundaries shared by every rule":
+    it "reports nothing when the loop header is the last line of the text":
+        # @req REQ-SIMD-001
+        step("each rule that reads a body line is given a header with no body")
+        val h = "for i in 0..n:"
+        expect(stamp(lint_simd_xor_loop(h, "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_elementwise_max(h, "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_const_shr_loop(h, "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_memcpy_loop(h, "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_ascii_tolower(h, "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_relu(h, "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_histogram(h, "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_key_xor(h, "t.spl"))).to_equal([])
+
+    it "reports nothing when the loop header is commented out":
+        # @req REQ-SIMD-001
+        step("a commented header above a body that would otherwise match each rule")
+        val c = "# for i in 0..n:\n    "
+        expect(stamp(lint_simd_xor_loop(c + "out[i] = a[i] ^ b[i]\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_elementwise_max(c + "out[i] = max(a[i], b[i])\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_const_shr_loop(c + "out[i] = a[i] >> 3\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_memcpy_loop(c + "dst[i] = src[i]\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_byte_mismatch_scan(c + "if a[i] != b[i]: break\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_ascii_tolower(c + "if a[i] >= 65 and a[i] <= 90:\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_relu(c + "out[i] = max(a[i], 0)\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_histogram(c + "hist[a[i]] += 1\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_key_xor(c + "out[i] = a[i] ^ key[i % 3]\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_ascii_validate(c + "if b[i] >= 128: return false\n", "t.spl"))).to_equal([])
+
+    it "does not treat a lower bound other than 65 or 0x41 as an upper-case range":
+        # @req REQ-SIMD-001
+        step("compact ternary that adds 32 above a different bound")
+        expect(stamp(lint_simd_ascii_tolower("for i in 0..n:\n    out[i] = if a[i] >= 70: a[i] + 32 else: a[i]\n", "t.spl"))).to_equal([])
+
+    it "needs the loop variable in the compared line and a non-zero-float counter":
+        # @req REQ-SIMD-001
+        step("byte test without the loop index, delimiter test without the loop index, integer counter that is not zero")
+        expect(stamp(lint_simd_byte_count("var c = 0\nfor i in 0..n:\n    if x == 1: c = c + 1\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_delimiter_scan("for i in 0..n:\n    if x == d: out.push(5)\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_byte_count("var c = 5\nfor i in 0..n:\n    if b[i] == 1: c = c + 1\n", "t.spl"))).to_equal([])
+
+describe "result ordering and the ReLU ternary":
+    it "does not fire on a line that merely ends in else 0.0":
+        # @req REQ-SIMD-001
+        step("zero-float else without a comparison against the index, and with a negative comparison")
+        expect(stamp(lint_simd_relu("for i in 0..n:\n    out[i] = if flag: 1.5 else: 0.0\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_relu("for i in 0..n:\n    out[i] = if a[i] < 0: 1 else: 0.0\n", "t.spl"))).to_equal([])
+        expect(stamp(lint_simd_relu("for i in 0..n:\n    out[i] = if a[i] >= 0: a[i] else: 5\n", "t.spl"))).to_equal([])
+
+    it "sorts the composite result by line number and keeps rule order on ties":
+        # @req REQ-SIMD-001
+        step("a copy loop (rule 6) above an add loop (rule 1), then three rules on one line")
+        val src = "for i in 0..n:\n    dst[i] = src[i]\nfor i in 0..n:\n    out[i] = a[i] + b[i]\n"
+        expect(stamp(lint_simd_opportunities(src, "t.spl"))).to_equal(["L-SIMD-006@1", "L-SIMD-001@3"])
+        val tie = "for i in 0..n:\n    out[i] = max(a[i], 0)\n"
+        expect(stamp(lint_simd_opportunities(tie, "t.spl"))).to_equal(["L-SIMD-004@1", "L-SIMD-006@1", "L-SIMD-009@1"])

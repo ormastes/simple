@@ -143,7 +143,6 @@ pub fn lint_simd_reduce_sum(source: text, path: text) -> [SimdOpportunityWarning
 
     # Track last seen `var <name> = 0` declarations
     var last_accum_var = ""
-    var last_accum_line = 0
 
     var li = 0
     while li < code_lines.len():
@@ -153,16 +152,14 @@ pub fn lint_simd_reduce_sum(source: text, path: text) -> [SimdOpportunityWarning
 
         if not t.starts_with("#"):
             # Detect `var s = 0` accumulator pattern
-            if t.starts_with("var ") and (t.contains("= 0") or t.contains("= 0.0")):
+            if t.starts_with("var ") and t.contains("= 0"):
                 val rest = t.slice(4)
                 var name_end = 0
-                while name_end < rest.len():
-                    val ch = rest.slice(name_end, name_end + 1)
+                for ch in rest:
                     if ch == " " or ch == ":":
                         break
                     name_end = name_end + 1
                 last_accum_var = rest.slice(0, name_end)
-                last_accum_line = cl.line_num
 
             # Detect for-range or while-range loop following an accumulator var
             if (_is_for_range_loop(t) or _is_while_range_loop(t)) and last_accum_var.len() > 0:
@@ -251,8 +248,7 @@ pub fn lint_simd_xor_loop(source: text, path: text) -> [SimdOpportunityWarning]:
                 # Also catch: out[i] = a[i] ^ key  (scalar XOR with constant)
                 val xor_scalar_pattern = (
                     _find_substr(body, "[{lvar}] = ") >= 0 and
-                    body.contains(" ^ ") and
-                    not _find_substr(body, "[{lvar}] ^ ") >= 0
+                    body.contains(" ^ ")
                 )
 
                 if (xor_pattern or xor_scalar_pattern) and _loop_body_is_safe(code_lines, li, indent):
@@ -316,7 +312,7 @@ pub fn lint_simd_elementwise_max(source: text, path: text) -> [SimdOpportunityWa
                 # Pattern 2: out[i] = if a[i] > b[i]: a[i] else: b[i]
                 val max_ternary_pattern = (
                     _find_substr(body, "[{lvar}] = if ") >= 0 and
-                    (body.contains("[{lvar}] >") or body.contains("[{lvar}] >="))
+                    body.contains("[{lvar}] >")
                 )
 
                 if (max_call_pattern or max_ternary_pattern) and _loop_body_is_safe(code_lines, li, indent):
@@ -374,17 +370,14 @@ pub fn lint_simd_const_shr_loop(source: text, path: text) -> [SimdOpportunityWar
                 if shr_pattern and _loop_body_is_safe(code_lines, li, indent):
                     # Extract shift amount
                     val shr_idx = _find_substr(body, " >> ")
-                    val shift_amount = if shr_idx >= 0:
-                        val rest = body.slice(shr_idx + 4)
-                        var end = 0
-                        while end < rest.len():
-                            val ch = rest.slice(end, end + 1)
-                            if ch == " " or ch == ")" or ch == "\n":
-                                break
-                            end = end + 1
-                        rest.slice(0, end)
-                    else:
-                        "K"
+                    val shift_rest = body.slice(shr_idx + 4)
+                    var shift_end = 0
+                    while shift_end < shift_rest.len():
+                        val ch = shift_rest.slice(shift_end, shift_end + 1)
+                        if ch == " " or ch == ")":
+                            break
+                        shift_end = shift_end + 1
+                    val shift_amount = shift_rest.slice(0, shift_end)
                     warnings.push(SimdOpportunityWarning(
                         code: "L-SIMD-005",
                         severity: "note",
