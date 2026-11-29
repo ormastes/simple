@@ -66,6 +66,20 @@ The standard `List<T>` has mutable array storage. Its reference traversal evalua
 
 An iterator carries state, a step function, and possibly an unbounded traversal. Its query path preserves step order and side effects. Materializing an unbounded input requires an explicit bound or an operation with defined termination. Borrowed views carry their own extent and lifetime obligations through traversal. These sources can share query semantics before any of them qualify for direct-array recipes or optional device transfer.
 
+### Typed key, validity, and ordering semantics
+
+These are proposed portable contracts for the typed reference lane. A filter consumes a `bool`. When a predicate produces `Option<bool>`, the author resolves absence explicitly. Projection preserves the optional type and the validity of the original field. Scalar query comparisons use the type and operator rules of ordinary Simple expressions.
+
+The standard equality-key policy for optional values compares the tag first. Two absent keys match. Present keys match according to their admitted key equality. Explicit missing-key exclusion changes the logical plan and applies before hashing or comparing keys. For binary floating keys under ordinary numeric equality, signed zeros match and NaNs have no matching key. A distinct or grouping operation using that policy retains each present NaN separately. A total ordering comparator may place NaNs together, so sort-merge joins still check equality before emitting a match.
+
+An ordered source keeps its traversal order through filter, projection, and distinct. Keep the earliest representative of each matching key and create groups in first-seen order, with members in source order. For ordered inner and left joins, visit left rows in order and emit matching right rows in right input order. A full join adds unmatched right rows in input order. Right joins use the mirrored contract. Semi and anti joins return each qualifying left row once. A repeated key yields every matching pair for ordinary joins. Preserve stable tie order for sort, TopK, and windows unless the caller explicitly relaxes it.
+
+Store key equality, missing-key policy, and ordering as semantic plan properties. A hash path requires hash congruence for admitted equality. A direct-index path preserves the optional tag without colliding with real keys. A merge path needs compatible order and complete equality checks within each candidate run. Required stability and duplicate rules apply equally to CPU, SIMD, GPU, and imported data. Row count counts all rows. Value count counts present values. Each aggregate declares its empty-input and missing-value behavior. Window operators specify whether missing values count toward the required observation count.
+
+A DataFrame absence bit identifies a missing value in an existing record. A Tile tail validity bit identifies whether a coordinate exists in the admitted view. Transfer into a nonoptional Tile operand requires proof of presence or an explicit operation that fills missing values, compacts the input, or carries an independently supported presence mask. An out-of-range lane retains separate geometric validity even when its padding bits equal present data.
+
+Pandas matches absent join keys and excludes them by default when grouping. Polars exposes join null equality and preservation of row order as separate choices. Arrow stores validity independently of data bytes. These precedents motivate explicit collection semantics and separate physical masks in Simple. [pandas merge](https://pandas.pydata.org/pandas-docs/stable/generated/pandas.merge.html), [pandas group-by](https://pandas.pydata.org/docs/user_guide/groupby.html#groupby-dropna), [Polars join](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.join.html), [Arrow columnar format](https://arrow.apache.org/docs/22.0/format/Columnar.html#validity-bitmaps)
+
 ### Additional interfaces for efficiency
 
 | Owner | Candidate extension | Required base behavior with the extension disabled |

@@ -17,6 +17,10 @@ nm -D --defined-only "$out/unknown-fixture.so" \
     | awk '$NF ~ /^rt_vulkan_async_session_/ {print $NF}' | sort > "$out/actual-async-symbols.txt"
 test -s "$out/expected-async-symbols.txt"
 cmp "$out/expected-async-symbols.txt" "$out/actual-async-symbols.txt"
+sed -n '/^static const char \*const simple_vulkan_required\[\]/,/^};/p' src/runtime/runtime_dynload.c \
+    | tr '"' '\n' | awk '/^rt_vulkan_|^rt_vk_/' | sort > "$out/required-core-symbols.txt"
+nm -D --defined-only "$out/unknown-fixture.so" | awk '{print $NF}' | sort > "$out/cdylib-symbols.txt"
+comm -23 "$out/required-core-symbols.txt" "$out/cdylib-symbols.txt" > "$out/missing-core-symbols.txt"
 cc -std=gnu11 -Werror -I src/runtime test/01_unit/runtime/vulkan_hosted_unknown_abi.c \
     -ldl -o "$out/check" > "$out/host-build.log" 2>&1
 env -u LD_LIBRARY_PATH -u LD_PRELOAD "$out/check" "$out/unknown-fixture.so" > "$out/run.log" 2>&1
