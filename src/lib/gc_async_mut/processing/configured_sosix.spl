@@ -1,0 +1,150 @@
+"""Profile selection and result normalization over existing SOSIX owners."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef, sosix_capability_ref_is_valid}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingBinding, ProcessingCompletion, ProcessingObservation, ProcessingTicket,
+    processing_bindings_match
+}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_filter_u32_ir.{ProcessingDbFilterU32Ir, processing_db_filter_u32_validate}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_get_device}
+use std.gc_async_mut.processing.prepared_backend.{
+    PreparedProcessingPlan, ProcessingBackendOrigin
+}
+use std.gc_async_mut.processing.sosix_backend.{ProcessingSosixExecutor}
+use std.gc_async_mut.processing.vulkan_ring_sosix.{ProcessingVulkanSosixScan}
+use std.processing.backend_selection.{processing_selected_backend}
+
+struct ProcessingVulkanPhysicalDevice:
+    device_uuid: text
+    driver_uuid: text
+
+# @allow(primitive_api) Cuda carries the driver's opaque physical identity.
+enum ProcessingDeviceEvidence:
+    NoDevice
+    Cuda(i64)
+    Vulkan(ProcessingVulkanPhysicalDevice)
+
+struct ProcessingSosixResult:
+    completion: ProcessingCompletion
+    output: ProcessingCpuOutput
+    origin: ProcessingBackendOrigin
+    device: ProcessingDeviceEvidence
+
+struct _PreparedVulkanScan:
+    binding: ProcessingBinding
+    ir: ProcessingDbFilterU32Ir
+
+enum PreparedSosixPlan:
+    Synchronous(PreparedProcessingPlan)
+    VulkanScan(_PreparedVulkanScan)
+
+struct _VulkanProfileOwner:
+    scan: ProcessingVulkanSosixScan
+    expected_device_token: i64
+
+enum _SosixProfileOwner:
+    Synchronous(ProcessingSosixExecutor)
+    Vulkan(_VulkanProfileOwner)
+
+class ConfiguredSosixProcessingExecutor:
+    provider: _SosixProfileOwner
+
+    # @allow(primitive_api) slot_index is allocated by the SOSIX operation owner.
+    static fn open(session: SosixCapabilityRef, profile: ProcessingBackendProfile,
+            slot_index: u32) -> Result<ConfiguredSosixProcessingExecutor, text>:
+        if not sosix_capability_ref_is_valid(session):
+            return Err("invalid-processing-binding")
+        if profile == ProcessingBackendProfile.VulkanHybrid:
+            # The host service owns selection. Ring acquisition and post-acquire
+            # generation validation remain inside the canonical Vulkan adapter.
+            val device_token = vulkan_get_device()
+            if device_token <= 0:
+                return Err("vulkan-ring-bound-physical-device-required")
+            val scan = ProcessingVulkanSosixScan.open(session, slot_index)
+            val owner = _VulkanProfileOwner(scan: scan, expected_device_token: device_token)
+            return Ok(ConfiguredSosixProcessingExecutor(provider: _SosixProfileOwner.Vulkan(owner)))
+        match ProcessingSosixExecutor.open(session, profile, slot_index):
+            case Ok(owner):
+                Ok(ConfiguredSosixProcessingExecutor(provider: _SosixProfileOwner.Synchronous(owner)))
+            case Err(reason): Err(reason)
+
+    me prepare(operation: ProcessingCpuOperation) -> Result<PreparedSosixPlan, text>:
+        match self.provider:
+            case _SosixProfileOwner.Synchronous(owner):
+                match owner.prepare(operation):
+                    case Ok(plan): Ok(PreparedSosixPlan.Synchronous(plan))
+                    case Err(reason): Err(reason)
+            case _SosixProfileOwner.Vulkan(owner):
+                match operation:
+                    case ProcessingCpuOperation.FilterU32(ir):
+                        val validation = processing_db_filter_u32_validate(ir)
+                        if not validation.valid:
+                            return Err(validation.reason)
+                        match owner.scan.prepare(owner.expected_device_token):
+                            case Err(reason): Err(reason)
+                            case Ok(_):
+                                Ok(PreparedSosixPlan.VulkanScan(_PreparedVulkanScan(
+                                    binding: owner.scan.binding, ir: ir)))
+                    case _: Err("processing-vulkan-operation-unsupported")
+
+    me submit(plan: PreparedSosixPlan) -> Result<ProcessingTicket, text>:
+        match self.provider:
+            case _SosixProfileOwner.Synchronous(owner):
+                match plan:
+                    case PreparedSosixPlan.Synchronous(sync_plan): owner.submit(sync_plan)
+                    case _: Err("processing-plan-profile-mismatch")
+            case _SosixProfileOwner.Vulkan(owner):
+                match plan:
+                    case PreparedSosixPlan.VulkanScan(scan_plan):
+                        if not processing_bindings_match(scan_plan.binding, owner.scan.binding):
+                            return Err("processing-plan-binding-mismatch")
+                        owner.scan.submit(scan_plan.ir)
+                    case _: Err("processing-plan-profile-mismatch")
+
+    me observe(ticket: ProcessingTicket) -> Result<ProcessingObservation, text>:
+        match self.provider:
+            case _SosixProfileOwner.Synchronous(owner): owner.observe(ticket)
+            case _SosixProfileOwner.Vulkan(owner): owner.scan.observe(ticket)
+
+    me take_result(ticket: ProcessingTicket) -> Result<ProcessingSosixResult, text>:
+        match self.provider:
+            case _SosixProfileOwner.Synchronous(owner):
+                match owner.take_result(ticket):
+                    case Err(reason): Err(reason)
+                    case Ok(result):
+                        val device = if result.device_identity > 0:
+                            ProcessingDeviceEvidence.Cuda(result.device_identity)
+                        else:
+                            ProcessingDeviceEvidence.NoDevice
+                        Ok(ProcessingSosixResult(completion: result.completion, output: result.output,
+                            origin: result.origin, device: device))
+            case _SosixProfileOwner.Vulkan(owner):
+                val completion = match owner.scan.observe(ticket):
+                    case Ok(ProcessingObservation.Terminal(result)): result
+                    case Ok(_): return Err("processing-sosix-result-unavailable")
+                    case Err(reason): return Err(reason)
+                match owner.scan.take_result(ticket):
+                    case Err(reason): Err(reason)
+                    case Ok(result):
+                        val identity = ProcessingVulkanPhysicalDevice(
+                            device_uuid: result.device_uuid, driver_uuid: result.driver_uuid)
+                        Ok(ProcessingSosixResult(completion: completion,
+                            output: ProcessingCpuOutput.FilterU32(result.row_ids),
+                            origin: ProcessingBackendOrigin.VulkanThenHost,
+                            device: ProcessingDeviceEvidence.Vulkan(identity)))
+
+    # @allow(primitive_api) false means the active provider still owns resources.
+    me shutdown() -> bool:
+        match self.provider:
+            case _SosixProfileOwner.Synchronous(owner): owner.shutdown()
+            case _SosixProfileOwner.Vulkan(owner): owner.scan.shutdown()
+
+# @allow(primitive_api) slot_index is allocated by the SOSIX operation owner.
+fn processing_open_configured_sosix(session: SosixCapabilityRef,
+        slot_index: u32) -> Result<ConfiguredSosixProcessingExecutor, text>:
+    ConfiguredSosixProcessingExecutor.open(session, processing_selected_backend(), slot_index)
+
+export ConfiguredSosixProcessingExecutor, PreparedSosixPlan, ProcessingSosixResult
+export ProcessingDeviceEvidence, ProcessingVulkanPhysicalDevice, processing_open_configured_sosix
