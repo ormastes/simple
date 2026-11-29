@@ -81,9 +81,12 @@ history. The initial Windows checkout spent multiple minutes fetching these
 unneeded refs. No compiler, producer qualification, or acceptance gate is relaxed.
 
 MSVC follow-up remains distinct: the RC68 reserve refuses the local Hello
-attempt, and a hosted Windows runner cannot satisfy a 24 GiB free-physical-RAM
-floor. A monitored lower-reserve diagnostic was requested separately; it has
-not been executed and is not release admission evidence.
+attempt on this busy 64 GiB host. The initial interpretation of hosted-runner
+viability was corrected: the CLI reserve is min(24 GiB, total RAM / 2), so a
+fresh 16 GiB runner normally reserves 8 GiB. A separate later codegen guard
+uses total RAM / 4. The Windows total-RAM probe uses bounded PowerShell CIM.
+No broken probe was demonstrated. A lower-reserve diagnostic was requested
+separately but has not been executed; the normal hosted lane needs no override.
 
 The first Windows job 141319529444 also passed the six checker tests, then
 installed the checksum-verified LLVM-MinGW toolchain successfully. Its next
@@ -122,3 +125,29 @@ T32_HW_HOST/T32_HW_PORT. Parameter-only ssh_serial_connect is not serial IO
 evidence. Known six CMM MCP calls run in-process; unknown-tool fallback in the
 T32 LSP MCP owner still uses /tmp and /usr/bin/timeout and is an unresolved
 Windows portability concern, not an accepted exclusion.
+
+## Normal MSVC lane and comparison pagination repair
+
+The same six-tool workflow now includes a native Windows MSVC row, alongside
+Linux and MinGW. It reuses the Windows build's LLVM 23.1.1 archive identity,
+checks its SHA-256 before extraction, attests compiler/archive/linker versions
+and executable hashes, sets up the Visual Studio SDK, and preserves MSVC ABI
+and linker authority. The GNU environment helper remains GNU-only.
+
+All Windows rows retain normal total/free physical/free virtual memory inputs
+before canonical producer selection. No resource reserve or phase floor is
+lowered. The MSVC resolver loads windows-msvc.sdn, can discover RC68's Phase 3
+package, and must compile and execute Hello before any dependent tool build.
+Tool builds explicitly select the canonical core-c-bootstrap runtime bundle.
+
+The producer reuse investigation independently confirmed a compare-API defect:
+commit page 2 succeeds but omits files, and the old paginated .files[] query
+fails on null. Changed files are now read only from page 1, with a mandatory
+array-shape check. Ancestry and the >=300 changed-file rejection remain strict.
+The previously observed 300-file historical handoff remains ineligible.
+
+Verification for this repair: the producer-reuse suite passed all 16 scenarios,
+including 299-file multi-page-commit reuse, 300-file rejection, missing/malformed
+file evidence and API failures. Workflow YAML, nine Bash blocks and three
+PowerShell blocks parse. A separate high-effort MSVC workflow review reported
+zero P0/P1 findings. Real MSVC Hello and tool acceptance are still pending CI.

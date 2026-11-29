@@ -1,4 +1,4 @@
-name: Phase 4 Tools (Linux + MinGW)
+name: Phase 4 Tools (Linux + MinGW + MSVC)
 
 on:
   push:
@@ -65,10 +65,17 @@ jobs:
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             exe: ''
+            abi: gnu
           - platform: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-gnu
             exe: .exe
+            abi: gnu
+          - platform: windows-x86_64-msvc
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: .exe
+            abi: msvc
     runs-on: ${{ matrix.os }}
     timeout-minutes: 350
     defaults:
@@ -76,9 +83,11 @@ jobs:
         shell: bash
     env:
       GH_TOKEN: ${{ github.token }}
-      SIMPLE_WINDOWS_ABI: gnu
+      SIMPLE_WINDOWS_ABI: ${{ matrix.abi }}
       SIMPLE_NO_STUB_FALLBACK: '1'
       RUST_LOG: error
+      MSVC_LLVM_ROOT: ${{ github.workspace }}\.toolchains\clang+llvm-23.1.1-x86_64-pc-windows-msvc
+      MSVC_LLVM_SHA256: c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462
     steps:
       - uses: actions/checkout@v5
         with:
@@ -102,18 +111,77 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y clang lld llvm libunwind-dev
       - name: Install canonical LLVM-MinGW UCRT (Windows)
+        if: runner.os == 'Windows' && matrix.abi == 'gnu'
+        run: sh scripts/setup/bootstrap-prereqs.shs install-llvm-mingw
+      - name: Set up MSVC SDK
+        if: matrix.abi == 'msvc'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Restore pinned MSVC LLVM
+        if: matrix.abi == 'msvc'
+        id: msvc-llvm-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.MSVC_LLVM_ROOT }}
+          key: phase4-llvm-msvc-23.1.1-${{ env.MSVC_LLVM_SHA256 }}
+      - name: Install pinned MSVC LLVM
+        if: matrix.abi == 'msvc' && steps.msvc-llvm-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archiveName = 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
+          $archive = Join-Path $env:RUNNER_TEMP $archiveName
+          $staging = Join-Path $env:RUNNER_TEMP ('phase4-llvm-' + [guid]::NewGuid().ToString('N'))
+          $toolParent = Split-Path -Parent $env:MSVC_LLVM_ROOT
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.1/clang%2Bllvm-23.1.1-x86_64-pc-windows-msvc.tar.zst' -OutFile $archive
+          $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($digest -ne $env:MSVC_LLVM_SHA256) { throw 'LLVM archive digest mismatch' }
+          New-Item -ItemType Directory -Force -Path $staging,$toolParent | Out-Null
+          & 7z x $archive "-o$staging" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'LLVM decompression failed' }
+          & 7z x (Join-Path $staging 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar') "-o$toolParent" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'LLVM extraction failed' }
+      - name: Bind and attest MSVC LLVM
+        if: matrix.abi == 'msvc'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $toolBin = Join-Path $env:MSVC_LLVM_ROOT 'bin'
+          $attestations = @('schema: phase4-msvc-toolchain-v1', 'tools:')
+          foreach ($name in @('clang.exe','clang-cl.exe','llvm-ar.exe','lld-link.exe')) {
+            $tool = Join-Path $toolBin $name
+            $version = @(& $tool --version 2>&1)
+            if ($LASTEXITCODE -ne 0 -or ($version -join ' ') -notmatch '23\.1\.1(?:\s|$)') { throw "Unexpected LLVM tool: $name" }
+            $digest = (Get-FileHash -LiteralPath $tool -Algorithm SHA256).Hash.ToLowerInvariant()
+            $attestations += "  - name: $name`n    sha256: $digest"
+          }
+          $attestations | Set-Content -LiteralPath build/phase4-tools/evidence/msvc-toolchain.sdn
+          $toolBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          @("CC=$toolBin\clang-cl.exe", "SIMPLE_CC=$toolBin\clang-cl.exe", 'SIMPLE_LINKER_FLAVOR=msvc', "SIMPLE_LLVM_PATH=$toolBin\LLVM-C.dll") | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Materialize Windows source aliases
         if: runner.os == 'Windows'
         run: |
-          sh scripts/setup/bootstrap-prereqs.shs install-llvm-mingw
           mkdir -p build/phase4-tools/evidence
           bash scripts/setup/materialize-symlinks-windows.shs \
             --allow-receipt-root "$PWD/build/phase4-tools" \
             --receipt "$PWD/build/phase4-tools/evidence/symlinks.sdn" "$PWD"
+      - name: Record normal Windows memory policy inputs
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $memory = Get-CimInstance Win32_OperatingSystem
+          @('schema: phase4-host-memory-v1', "total_kib: $($memory.TotalVisibleMemorySize)", "free_physical_kib: $($memory.FreePhysicalMemory)", "free_virtual_kib: $($memory.FreeVirtualMemory)", 'reserve_override: false') | Set-Content -LiteralPath build/phase4-tools/evidence/host-memory.sdn
+      - name: Verify native MSVC C authority
+        if: matrix.abi == 'msvc'
+        timeout-minutes: 5
+        run: |
+          sh scripts/check/check-bootstrap-windows-c-admission.shs \
+            "$(cygpath -u "$CC")" "$PWD/build/phase4-tools/evidence/windows-c-admission"
       - name: Resolve a qualified Phase 3 or newer producer
         env:
           PRODUCER_REF: ${{ inputs.producer_ref || github.base_ref || github.ref_name }}
         run: |
-          if [ "$RUNNER_OS" = Windows ]; then
+          if [ "$RUNNER_OS" = Windows ] && [ "$SIMPLE_WINDOWS_ABI" = gnu ]; then
             . scripts/setup/windows-gitbash-bootstrap-env.shs
           fi
           mkdir -p build/phase4-tools/{in,lane,evidence,artifacts}
@@ -142,7 +210,7 @@ jobs:
           printf '%s\n' "$producer" > build/phase4-tools/evidence/producer-path.txt
       - name: Build and accept every native tool
         run: |
-          if [ "$RUNNER_OS" = Windows ]; then
+          if [ "$RUNNER_OS" = Windows ] && [ "$SIMPLE_WINDOWS_ABI" = gnu ]; then
             . scripts/setup/windows-gitbash-bootstrap-env.shs
           fi
           producer=$(cat build/phase4-tools/evidence/producer-path.txt)
@@ -167,7 +235,7 @@ jobs:
               --source examples/10_tooling/trace32_tools \
               --source "$(dirname "$entry")" \
               --entry-closure --entry "$entry" --target '${{ matrix.target }}' \
-              --mode one-binary --threads 1 --cache-dir "build/phase4-tools/cache/$name" \
+              --mode one-binary --runtime-bundle core-c-bootstrap --threads 1 --cache-dir "build/phase4-tools/cache/$name" \
               --output "$output" > "build/phase4-tools/evidence/$name.build.log" 2>&1 || rc=$?
             if [ "$rc" -ne 0 ] || [ ! -s "$output" ]; then
               printf '%s=BUILD_FAILED:%s\n' "$name" "$rc" >> build/phase4-tools/evidence/STATUS
