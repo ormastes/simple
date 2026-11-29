@@ -3,6 +3,10 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from types import SimpleNamespace
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location(
     "ledger_acceptance", Path(__file__).with_name("phase4-mir-ledger-native-acceptance.py"))
@@ -77,6 +81,32 @@ class LedgerCheckerTests(unittest.TestCase):
                 claimed["claim_code"] = code
                 with self.assertRaisesRegex(AssertionError, "fresh module"):
                     acceptance.verify_admission_transition(admitted, claimed, root, child)
+
+    def test_unadmitted_native_root_never_reaches_claim_child(self):
+        # Checker control-flow fixture only: this does not execute or qualify
+        # an artifact, and explicitly replaces native identity and execution.
+        commands = []
+
+        class FixtureEvidence:
+            def __init__(self, directory, timeout):
+                pass
+
+            def run(self, name, command, **kwargs):
+                commands.append(name)
+                observation = {"schema": "native-build-cache-admission-observation-v1", "case": "admit",
+                               "applied": True, "restored": True, "pid": 101, "root": "unadmitted-relative",
+                               "argument_root": "unadmitted-relative", "cwd": str(acceptance.WORKSPACE)}
+                return 0, "\n".join(acceptance.sdn_lines(observation))
+
+        with self.workspace_temp() as directory:
+            binary = Path(directory) / "checker-only-fixture"
+            binary.write_bytes(b"checker fixture; not native acceptance")
+            args = SimpleNamespace(binary=binary, evidence=Path(directory) / "receipt.sdn", timeout=1)
+            with patch.object(acceptance.tools, "native_identity", return_value=(binary, acceptance.tools.digest(binary))), \
+                    patch.object(acceptance.tools, "Evidence", FixtureEvidence), redirect_stdout(StringIO()):
+                self.assertEqual(acceptance.run_cache_admission(args), 1)
+            self.assertEqual(commands, ["plain-admit", "fork-admit"])
+            self.assertIn('status: "FAIL"', args.evidence.read_text())
 
     def test_relative_failure_is_classified_without_calling_it_a_pass(self):
         cases = [{"name": name, "observation": {"claim_code": code}} for name, code in
