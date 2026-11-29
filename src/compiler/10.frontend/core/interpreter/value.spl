@@ -41,6 +41,8 @@ var val_struct_names: [text] = []   # struct type name
 var val_struct_rows: [i64] = []       # value slot -> struct row id, -1 = none
 var struct_row_fields: [[text]] = []  # struct field names, by row id
 var struct_row_values: [[i64]] = []   # struct field value_ids, by row id
+var struct_row_map_valid: [bool] = [] # whether lazy name->index map is populated
+var struct_row_maps: [Dict<text, i64>] = [] # lazy field-name index maps
 var struct_row_free: [i64] = []       # released row ids (contents stale until reuse)
 var val_func_names: [text] = []     # function name (for VAL_FUNCTION → decl lookup)
 var val_func_decls: [i64] = []      # function decl_id
@@ -89,6 +91,8 @@ fn val_reset():
     val_struct_rows = []
     struct_row_fields = []
     struct_row_values = []
+    struct_row_map_valid = []
+    struct_row_maps = []
     struct_row_free = []
     val_func_names = []
     val_func_decls = []
@@ -190,16 +194,22 @@ fn val_struct_row_attach(vid: i64, field_names: [text], field_values: [i64]):
         struct_row_free.pop()
         struct_row_fields[row] = field_names
         struct_row_values[row] = field_values
+        struct_row_map_valid[row] = false
+        struct_row_maps[row] = {}
         val_struct_rows[vid] = row
         return
     val fresh = struct_row_fields.len()
     struct_row_fields.push(field_names)
     struct_row_values.push(field_values)
+    struct_row_map_valid.push(false)
+    struct_row_maps.push({})
     val_struct_rows[vid] = fresh
 
 fn val_struct_row_release(vid: i64):
     val row = val_struct_rows[vid]
     if row < 0: return
+    struct_row_map_valid[row] = false
+    struct_row_maps[row] = {}
     struct_row_free.push(row)
     val_struct_rows[vid] = -1
 
@@ -480,12 +490,9 @@ pub fn val_struct_get_field(vid: i64, field_name: text) -> i64:
     # row, and the seed JIT never frees that copy.
     val row = val_struct_row(vid)
     if row < 0: return VAL_NONE
-    val count = struct_row_fields[row].len()
-    var i: i64 = 0
-    while i < count:
-        if struct_row_fields[row][i] == field_name:
-            return struct_row_values[row][i]
-        i = i + 1
+    val idx = val_struct_find_field_idx(vid, field_name)
+    if idx >= 0:
+        return struct_row_values[row][idx]
     VAL_NONE
 
 pub fn val_iterable_array(vid: i64) -> i64:
@@ -518,8 +525,11 @@ pub fn val_struct_upsert_field(vid: i64, field_name: text, new_val: i64):
         # First field on a slot that has no row yet: mint an empty one.
         val_struct_row_attach(vid, [], [])
         row = val_struct_row(vid)
+    val new_idx = struct_row_fields[row].len()
     struct_row_fields[row].push(field_name)
     struct_row_values[row].push(new_val)
+    if struct_row_map_valid[row]:
+        struct_row_maps[row][field_name] = new_idx
 
 # ===== Indexed Struct Field Access (inline cache) =====
 
@@ -546,6 +556,20 @@ pub fn val_struct_find_field_idx(vid: i64, field_name: text) -> i64:
     val row = val_struct_row(vid)
     if row < 0: return -1
     val count = struct_row_fields[row].len()
+    if count >= 16:
+        if not struct_row_map_valid[row]:
+            var built: Dict<text, i64> = {}
+            var bi: i64 = 0
+            while bi < count:
+                val fname = struct_row_fields[row][bi]
+                if not built.contains_key(fname):
+                    built[fname] = bi
+                bi = bi + 1
+            struct_row_maps[row] = built
+            struct_row_map_valid[row] = true
+        if struct_row_maps[row].contains_key(field_name):
+            return struct_row_maps[row][field_name]
+        return -1
     var i: i64 = 0
     while i < count:
         if struct_row_fields[row][i] == field_name:

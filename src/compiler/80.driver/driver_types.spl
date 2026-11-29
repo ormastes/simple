@@ -1117,11 +1117,12 @@ class CompileContext:
         var scheduled_on_path = 0
         var matched_self = false
         var expected_sha = ""
+        val empty_sha = sha256_text("")
         var i = 0
         while i < self.source_module_names_owner.len():
             if self.source_paths_owner[i] == candidate_path:
                 val row_sha = self.source_identities_owner[i]
-                if row_sha == "" or row_sha == sha256_text(""):
+                if row_sha == "" or row_sha == empty_sha:
                     return false
                 if expected_sha == "":
                     expected_sha = row_sha
@@ -1200,6 +1201,7 @@ class CompileContext:
         var owner_alias_hashes_consistent = true
         var owner_path = ""
         var owner_identity = ""
+        val empty_sha = sha256_text("")
         if owners_aligned:
             var index = 0
             while index < self.source_module_names_owner.len():
@@ -1215,7 +1217,7 @@ class CompileContext:
                     owner_path_matches = owner_path_matches + 1
                     val alias_identity = self.source_identities_owner[index]
                     if alias_identity == "" or
-                            alias_identity == sha256_text("") or
+                            alias_identity == empty_sha or
                             alias_identity != owner_identity:
                         owner_alias_hashes_consistent = false
                 index = index + 1
@@ -1226,7 +1228,7 @@ class CompileContext:
                 path_uniquely_selected and owner_module_matches == 1 and
                 owner_path == cache_source and owner_path_matches >= 1 and
                 owner_alias_hashes_consistent and
-                owner_identity != "" and owner_identity != sha256_text(""):
+                owner_identity != "" and owner_identity != empty_sha:
             # Full-inventory rows (and streaming-surface retained alias rows) may
             # alias this physical path only when the frozen lowering schedule
             # uniquely selects one module for it and all alias rows agree on SHA.
@@ -1248,6 +1250,21 @@ class CompileContext:
                 capsule_index: {}, reason: "storage-registry-not-frozen")
         var capsules: [FrozenNativeModuleCapsuleV1] = []
         var capsule_index: {text: i64} = {}
+        var fast_mod_src_idx: {text: i64} = {}
+        var fast_mod_src_cnt: {text: i64} = {}
+        var fast_path_cnt: {text: i64} = {}
+        val use_fast_source_map = module_names.len() > 1
+        if use_fast_source_map:
+            var si = 0
+            while si < self.sources.len():
+                val src = self.sources[si]
+                fast_mod_src_idx[src.module_name] = si
+                val mc = if fast_mod_src_cnt.contains_key(src.module_name): fast_mod_src_cnt[src.module_name] else: 0
+                fast_mod_src_cnt[src.module_name] = mc + 1
+                if src.path != "":
+                    val pc = if fast_path_cnt.contains_key(src.path): fast_path_cnt[src.path] else: 0
+                    fast_path_cnt[src.path] = pc + 1
+                si = si + 1
         var index = 0
         while index < module_names.len():
             val module_name = module_names[index]
@@ -1284,8 +1301,19 @@ class CompileContext:
                 return FrozenNativeModuleCapsuleBatchV1(ok: false,
                     registry_identity: self.storage_binding_identity(), capsules: [],
                     capsule_index: {}, reason: "capsule-mir-module-name-mismatch")
-            val cache_source = self.frozen_native_cache_source_v1(module_name)
-            val source_identity = self.frozen_native_cache_source_identity_v1(module_name)
+            var cache_source = ""
+            var source_identity = ""
+            var fast_resolved = false
+            if use_fast_source_map and fast_mod_src_cnt.contains_key(module_name) and fast_mod_src_cnt[module_name] == 1:
+                val fidx = fast_mod_src_idx[module_name]
+                val fsrc = self.sources[fidx]
+                if fsrc.path != "" and fast_path_cnt.contains_key(fsrc.path) and fast_path_cnt[fsrc.path] == 1 and fsrc.content != "":
+                    cache_source = fsrc.path
+                    source_identity = sha256_text(fsrc.content)
+                    fast_resolved = true
+            if not fast_resolved:
+                cache_source = self.frozen_native_cache_source_v1(module_name)
+                source_identity = self.frozen_native_cache_source_identity_v1(module_name)
             val module_witness = if module_witnesses.contains_key(module_name):
                 module_witnesses[module_name]
             else:
