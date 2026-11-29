@@ -113,6 +113,24 @@ canonical cross-platform workflow:
   `check-bootstrap-path-matrix-all.shs` across Unix/Windows/SimpleOS using extensible
   `PATH_ACTION|...|status=ALIVE` superset records without running compilation.
 
+## 2026-11-29 Owner Target Architecture (Shipped Today vs. Active Plan)
+
+**Shipped today vs. active target plan (honest status):** Currently in-tree are `scripts/bootstrap/build-phase3-phase4.sh` (bash-specific), `scripts/bootstrap/build-phase3-phase4.bat`, `scripts/bootstrap/stage3-native-host-link-policy.{sdn,shs}`, and `src/compositions/backends_host_only`. Today's `build-phase3-phase4.sh` still defaults Phase 3 to `dynlib` without `--xray` and runs Phase 4 Release before Debug with `--source src/plugins`. The active 2026-11-29 Owner Target Architecture (`G-P3-HOST-SPY` -> `G-P4A-DYN-SPY-SANITY` -> `G-P4B-RELEASE-DYN`) requires:
+
+1. **Unified `.shs` Cross-Platform Entrypoint (`scripts/bootstrap/build-phase3-phase4.shs`):**
+   Migrate `build-phase3-phase4.sh` + `build-phase3-phase4.bat` to one portable POSIX `#!/bin/sh` `.shs` script across **Windows (`mingw` default / `msvc` optional, `x86_64` & `aarch64`), macOS (`arm64` & `x86_64`), Linux (`x86_64`, `aarch64`, `riscv64`, `gnu`/`musl`), BSD (`FreeBSD`, `OpenBSD`, `NetBSD`), and SimpleOS (`x86_64`, `aarch64`, `riscv64`)**, keeping thin `.sh`/`.bat` shims sealed in `config/check/bootstrap_protected_scripts.sdn`.
+2. **Phase 3 (`P3a -> P3b`) — Host Main Static-Lib Backend + Spy Debug ONLY (`G-P3-HOST-SPY`):**
+   Link ONLY the host's main static-lib CPU backend (`native_host_match = true`, `--mode one-binary`, `libsimple-primitive-<os>-<cpu>.a`, `--source src/compositions/backends_host_only`, zero optional `src/plugins` backends) in **spy debug mode** (`--profile=dev --debug --no-strip --xray` via `XraySpyV1` / `BmSpyDrainV1`). Gate requires `P3a` -> `P3b` equivalence, host `Hello`, and non-empty spy edge smoke (`TraceEventKindV1.Entry`/`Exit` > 0).
+3. **Phase 4a (`P4a`, FIRST in Phase 4) — Debug Spy Backend `dynlib`s + Sanity (`G-P4A-DYN-SPY-SANITY`):**
+   Use admitted `P3b` to build `simple-debug` + debug core `dynlib`s (`--profile=dev --debug --no-strip --xray --mode dynload --source src/compositions/backends_host_only`) AND all supported non-host CPU & optional backend `dynlib`s (`--emit-shared --profile=dev --debug --no-strip --xray`), then run per-backend `--backend-plugin` load (`SBP1` descriptor + `SPL-PROVIDER-ABI-001`), 3-fn compile, and `XraySpyV1`/`BmSpyDrainV1` trace sanity BEFORE Release. Any mandatory failure blocks `P4b`.
+4. **Phase 4b (`P4b`, SECOND in Phase 4, Gated on `P4a` PASS) — Release Binary + Core & Backend `dynlib`s (`G-P4B-RELEASE-DYN`):**
+   Build `simple` Release + release core `dynlib`s + Stage-5 essential tools (`--profile=prod --release --strip --mode dynload --source src/compositions/backends_host_only`, zero `--xray` sleds) + all release backend `dynlib`s (`--emit-shared --profile=prod --release --strip`).
+5. **Cross-References & SSpec Gates:**
+   - Detail design: `doc/05_design/compiler/backend_dynamic_plugin_build_groups.md` (§9)
+   - Master plan: `doc/03_plan/compiler/phase3_first_dynlib_architecture_bootstrap_2026-11-18.md` (§20)
+   - System test plan: `doc/03_plan/sys_test/backend_host_static_and_dynlib_per_platform.md`
+   - Planned system specs: `test/03_system/app/compiler/feature/backend_host_static_dynlib_{common,linux,windows,macos,bsd,simpleos}_spec.spl`
+
 ## Historical note (2026-10-25; script default superseded by `--compile-mode=shard` above)
 
 Shard knobs, frozen-Stage-2 Stage 3, `.spab`/DigestV1 cache protocol and Lean

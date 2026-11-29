@@ -272,3 +272,13 @@ unaffordable per this doc's own measurement section, and the residual
 Not re-measured here; the 2026-11-04 open question (warn-level vs deny once
 under 100 firings) remains for the lint-infra owner. Left OPEN as a tracked
 program, not an actionable single bug.
+
+## Update 2026-11-29
+
+- **Lane:** `lint-doctest` (`work/p3-app-lint-doctest-20261129`) — **SCANNER DEFECTS (A) & (B) FIXED; RESIDUAL BURN-DOWN OPEN**.
+- **Changes:**
+  - `src/compiler/90.tools/lint/_LintMain/traceability_and_assertions.spl`: added `_next_triple_quote_state` and tracked `"""..."""` state across `check_spipe_example_bodies` and `collect_asserting_helpers`. This resolves scanner defect (A) (multiline strings with column-0 lines no longer truncate `it` bodies early; 221 firings / 36 files in the baseline) and scanner defect (B) (`it "..."` illustrations inside triple-quoted module docstrings are no longer linted as empty examples; 11 firings / 7 files in the baseline), while keeping string interiors excluded from assertion matching.
+  - `test/01_unit/compiler/lint/spipe005_multiline_docstring_spec.spl`: added 6 regression tests covering (A), (B), unasserted multiline string control, single-line `"""..."""` balance, helper docstring tracking, and real affected specs (`test/03_system/feature/usage/minimal_spec.spl` and `src/lib/nogc_async_mut_noalloc/baremetal/riscv_common/test/riscv_common_pmp_spec.spl`).
+- **Verification (`SIMPLE_LIB=src bin/simple test ... --mode=interpreter --timeout 60`):**
+  - `test/01_unit/compiler/lint/spipe005_multiline_docstring_spec.spl`: `6 total, 6 passed, 0 failed`
+- **Status:** `fixing` -> `open` (scanner slice fixed and verified; remaining ~1,520 `pass`/setup-only/truncated-spec firings remain an open repo-wide burn-down program per 2026-11-25 triage; shard `doc/08_tracking/bug/db/spipe005_residual_assertion_free_examples_2026-08-01.sdn` updated and resealed).

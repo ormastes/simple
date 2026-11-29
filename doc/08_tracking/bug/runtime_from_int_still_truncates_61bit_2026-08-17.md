@@ -316,3 +316,23 @@ Not pursued in this lane: LIVE as of 2026-11-11 triage (source-confirmed); fix i
 ## Lane disposition 2026-11-13 (live-p3-l4, work/live-p3-l4-20261113, base f790f7f266e)
 
 Concurs with interp11/int10/int11: criteria 1-2 (runtime choke point `fits_inline_int`/`from_wide_int` + Cranelift JIT delegation) stand verified green on the tracked seed; criteria 3-4 remain LIVE at this base by source re-check — `src/compiler_rust/compiler/src/codegen/llvm/emitter.rs` still emits `build_left_shift(int_v, three, "box_shl")` (~line 2030) and never calls `rt_value_int`/`rt_value_int_wide`, and `src/compiler_rust/compiler/src/codegen/mir_interpreter.rs:774` still does `self.set(dest, self.get(value) << 3)` in `emit_box_int`. This lane holds the cargo grant, but the exit criteria demand an LLVM AOT verification pass, and `native-build` on this Windows host is a documented live-hang lane — landing an unverifiable value-representation change plus a MIR-interpreter heap, with this fix's own revert history (criterion 5), exceeds a safe P3 box. Recorded for the seed lane with the precise remaining sites. No in-lane change. Owner: seed-fix lane with an LLVM-AOT-capable host.
+
+## 2026-11-29 p3-wd re-verification at release/1.0.0 tip
+
+Runtime choke point verified by execution (rc 0), `CARGO_TARGET_DIR=C:/dev/lanes/p3-wd-target`-class warm dir:
+
+```
+$ cargo test --release -p simple-runtime --test boxed_int_wide_roundtrip
+test result: ok. 7 passed; 0 failed
+```
+
+Criteria 3-4 re-read at source: the production LLVM path
+(`codegen/llvm/functions.rs` `MirInst::BoxInt`, ~line 2210) now calls `rt_value_int`
+for 64-bit runtime ints, so it range-checks and heap-boxes. The open-coded
+`build_left_shift` in `codegen/llvm/emitter.rs:2034` is only reachable through
+`compile_emitter_simd_instruction` (SIMD dispatch), which never receives `BoxInt`.
+`mir_interpreter.rs` `emit_box_int` is only constructed by
+`codegen_shared_tests/interpreter_tests.rs`; no production caller. Not verified by an
+LLVM AOT run (this host has no llvm-feature seed build). Status:
+fix-implemented-verification-pending; remaining hygiene (delegate the emitter.rs and
+interpreter sites) is not user-reachable.

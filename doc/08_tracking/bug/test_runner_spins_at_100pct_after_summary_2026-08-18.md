@@ -484,3 +484,15 @@ stand and are landed as this record. Re-run
 `SPEC_PASS=test/01_unit/test_runner sh scripts/check/check-test-runner-exits-after-summary.shs`
 (now that its ROOT bug at `:25` is fixed and it can actually measure) before
 landing the code.
+
+
+## Update 2026-11-29 — Lane 1D (Linux aarch64 seed `f43f68c218e`)
+
+- Status: `fix-implemented-verification-pending` -> **`closed`**.
+- Verified `ensure_indexes()` (`_indexed`, `_runs_by_test`) is landed in `src/lib/nogc_sync_mut/database/test_extended/database.spl` and `factory.spl`, and `record_test_run_via_db_lane` runs DB persistence in a bounded child (`test_db_lane_main.spl`) before `print_summary`.
+- Ran the requested Linux directory-target check:
+  `SPEC_PASS=test/01_unit/test_runner RUN_BUDGET=300 TAIL_BUDGET=60 sh scripts/check/check-test-runner-exits-after-summary.shs`
+  - `passing_run            rc=1   total=21s post_summary_tail=1s (budget 60s)`
+  - `zero_specs_selected    rc=4   total=7s post_summary_tail=1s (budget 60s)`
+  - `PASS — 2 case(s) checked, 0 unverified, all measured runs exited within 60s of their summary`
+- Also benchmarked `load_test_database_extended` + `update_test_result` + `cleanup_stale_runs` + `save` + `generate_test_result_md` on an unsealed copy of `doc/08_tracking/test/test_db.sdn`: `load_ms=172 update_save_ms=64 gen_ms=587` (note: in-repo `doc/08_tracking/test/test_db.sdn` currently lacks a `.csm` sidecar so `test_db_lane_main` skips write fail-closed, tracked on the sibling post-run DB report bug).

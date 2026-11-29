@@ -2,8 +2,9 @@
 # ContainerCapabilityReportV1, and its fail-closed admission on Windows.
 # Design: doc/04_architecture/platform/container/pure_simple_container.md 6
 use std.spec.{describe, it, expect}
-use std.common.contracts.container.pure_backend_v1.{PureContainerEvidenceV1,
-    pure_container_capability_report_v1, pure_container_evidence_from_qualify_v1, PURE_CONTAINER_BACKEND_V1,
+use std.common.contracts.container.pure_backend_v1.{PureContainerEvidenceV1, PureContainerProbeDigestV1,
+    pure_container_capability_report_v1, pure_container_evidence_from_qualify_v1,
+    pure_container_evidence_with_read_confinement_v1, PURE_CONTAINER_BACKEND_V1,
     PURE_CONTAINER_ENGINE_V1, PURE_CONTAINER_ROOT_VIEW_SPLIT_V1}
 use std.common.contracts.container.capability_report_v1.{ContainerCapabilityFlagV1,
     container_capability_requirement_v1_empty, container_capability_v1_admission_reason,
@@ -77,17 +78,36 @@ describe "pure_container_capability_report_v1 mapping":
         expect(r2.memory_hard_limit.value).to_equal(false)
 
     it "reports native-container only when write, read, network, pid and root remap all hold":
-        val r = pure_container_capability_report_v1(_full_support(), _evidence("ev-1", true))
+        var full_ev = _evidence("ev-1", true)
+        full_ev.read_confinement_observed = ContainerCapabilityFlagV1(true)
+        val r = pure_container_capability_report_v1(_full_support(), full_ev)
         expect(r.isolation_kind).to_equal(CONTAINER_ISOLATION_KIND_NATIVE_V1)
         expect(r.filesystem_confinement.value).to_equal(true)
         var s = _full_support()
         s.root_remap = SosixContainFlagV1(false)
-        expect(pure_container_capability_report_v1(s, _evidence("ev-1", true)).isolation_kind)
+        expect(pure_container_capability_report_v1(s, full_ev).isolation_kind)
             .to_equal(CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1)
         var t = _full_support()
         t.pid_isolation = SosixContainFlagV1(false)
-        expect(pure_container_capability_report_v1(t, _evidence("ev-1", true)).isolation_kind)
+        expect(pure_container_capability_report_v1(t, full_ev).isolation_kind)
             .to_equal(CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1)
+
+    it "takes filesystem_confinement from both support and measured read_confinement_observed":
+        var read_support = _windows_support()
+        read_support.read_confinement = SosixContainFlagV1(true)
+        val unmeasured = _evidence("ev-1", true)
+        expect(pure_container_capability_report_v1(read_support, unmeasured).filesystem_confinement.value)
+            .to_equal(false)
+        var measured = _evidence("ev-1", true)
+        measured.read_confinement_observed = ContainerCapabilityFlagV1(true)
+        expect(pure_container_capability_report_v1(_windows_support(), measured).filesystem_confinement.value)
+            .to_equal(false)
+        val both = pure_container_capability_report_v1(read_support, measured)
+        expect(both.filesystem_confinement.value).to_equal(true)
+        var no_write = read_support
+        no_write.write_confinement = SosixContainFlagV1(false)
+        expect(pure_container_capability_report_v1(no_write, measured).filesystem_confinement.value)
+            .to_equal(false)
 
     it "maps authority: privileged is delegated, no mechanism is unavailable":
         var s = _windows_support()
@@ -236,3 +256,21 @@ describe "pure_container_evidence_from_qualify_v1":
         var req = container_capability_requirement_v1_empty()
         req.required_launch_qualified = ContainerCapabilityFlagV1(true)
         expect(container_capability_v1_admission_reason(report, req)).to_equal("capability-evidence-missing")
+
+describe "pure_container_evidence_with_read_confinement_v1":
+    it "only affirms read_confinement_observed when observed is true and probe_digest is non-empty":
+        val base = _evidence("pure:base", false)
+        expect(base.read_confinement_observed.value).to_equal(false)
+        val affirmed = pure_container_evidence_with_read_confinement_v1(
+            base, ContainerCapabilityFlagV1(true), PureContainerProbeDigestV1("probe-sha-1"))
+        expect(affirmed.read_confinement_observed.value).to_equal(true)
+        expect(affirmed.evidence_revision.starts_with("pure:")).to_equal(true)
+        expect(affirmed.evidence_revision == base.evidence_revision).to_equal(false)
+        val empty_digest = pure_container_evidence_with_read_confinement_v1(
+            base, ContainerCapabilityFlagV1(true), PureContainerProbeDigestV1(""))
+        expect(empty_digest.read_confinement_observed.value).to_equal(false)
+        expect(empty_digest.evidence_revision).to_equal(base.evidence_revision)
+        val not_observed = pure_container_evidence_with_read_confinement_v1(
+            base, ContainerCapabilityFlagV1(false), PureContainerProbeDigestV1("probe-sha-1"))
+        expect(not_observed.read_confinement_observed.value).to_equal(false)
+        expect(not_observed.evidence_revision).to_equal(base.evidence_revision)

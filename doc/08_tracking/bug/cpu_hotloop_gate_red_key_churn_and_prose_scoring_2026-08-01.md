@@ -419,3 +419,13 @@ parity-checked refactor. Per lane policy and this document's own section 6
 rule: nothing was absorbed into the baseline, the gate was not weakened, and
 no refactor was attempted. Paydown of the residue remains owner-reserved
 (renderer/compositor lanes). No code change.
+
+
+## Update 2026-11-29
+
+- **Lane 1C (`check-scripts`) prose-scoring fix:**
+  - Running `sh scripts/check/check-cpu-hotloop-idiom.shs` on the live tree surfaced 3 false-positive `LOOP` violations in `src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core.spl` lines 27, 30, 34 (`for any other element...`, `for a disabled field...`, `for width:40px...`), all inside a triple-quoted `"""..."""` docstring.
+  - Updated `scripts/check/check-cpu-hotloop-idiom.shs` to index lines inside `"""..."""` docstrings per designated file and drop hits on those lines before `code_only` filtering (without adding any `|| true`/`|| echo` fail-open patterns).
+  - Added regression fixtures under `test/03_system/app/ui/feature/fixture/cpu_hotloop_docstring/` (`docstring_prose.spl` -> `new=0`, `ok=true`, exit 0; `docstring_prose_and_loop.spl` -> `new=1`, exit 1) and `REQ-CPU-HOTLOOP-019` in `test/03_system/app/ui/feature/cpu_hotloop_gate_spec.spl` (`19 total, 18 passed, 1 failed`, where the 1 failure is the intentionally-red full-tree ratchet `REQ-CPU-HOTLOOP-018`).
+  - Live full-tree count after fix: `baselined=155`, `current=189` (down from 192), `new=48` (down from 51), `stale=9`, `ok=false` (exit 1).
+  - Status remains `open` for genuine renderer/compositor loop paydown.

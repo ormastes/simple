@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-08-16
-**Status:** FIXED 2026-11-13 (lane p3-misc-b) — non-repro at release/1.0.0 tip
+**Status:** FIXED 2026-11-29 (verified on macOS arm64 & Linux aarch64)
 **Component:** compiler — type inference / method resolution in nested call context
 
 ## Symptom
@@ -90,3 +90,10 @@ Re-verified on the Rust seed built from `release/1.0.0` @ `c541817df822`
 (Linux aarch64). The record's exact repro passes 2/2. It is now pinned by
 `test/01_unit/bugs/static_factory_method_chain_spec.spl` (3/3), which covers the
 bound and chained forms and a second input where they must agree.
+
+## Addendum 2026-11-29 — macOS arm64 verification & BugDB closure
+
+- Re-verified on macOS arm64 overlay runtime (`2026-11-29`):
+  - `test/01_unit/bugs/static_factory_method_chain_spec.spl`: `3 examples, 0 failures` (`outcome=OK`).
+  - `test/01_unit/bugs/static_factory_method_chain_struct_prevention_spec.spl` (added as distinct second close-evidence verifying multi-step `struct` and `class` static-factory chains directly inside `expect(...)`): `2 examples, 0 failures` (`outcome=OK`).
+- Stale `bug_fix_claims` row (`p3c-1114`) closed and BugDB shard updated to `status=closed`.

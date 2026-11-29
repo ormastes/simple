@@ -368,3 +368,11 @@ is cache-lane scheduling, not done here.
 ## 2026-11-13 triage (live-P3 lane l1, work/live-p3-l1-20261113, base f790f7f266e)
 
 **OPEN-backlog (confirmed)** — 59/201 directly-wired gates lack an em-dash verdict per ne4 re-derivation; the named fail-open defects are fixed (waves 1-5). Next wave is cache-lane scheduling, not done here.
+
+
+## Update 2026-11-29
+
+- **Lane 1C (`check-scripts`) re-derivation and fix:**
+  - Re-derived `config/check/must_check_gates.sdn` wired universe: 278 unique scripts referenced, 58 lacking em-dash verdict tokens (`PASS —`/`FAIL —`/`ERROR —`).
+  - Fixed `scripts/check/check-rt-free-abi.shs`: removed `rg ... || true` fail-open laundering, fixed regex false-positive matching `_insert_free` / trailing commas after `)`, added explicit `ERROR — nothing was checked` (`exit 2`) and `PASS —`/`FAIL —` em-dash verdicts. Verified clean-PASS (`PASS — 6 rt_free ABI checks passed`, `exit 0`), sabotage-FAIL (`exit 1`), missing-root-ERROR (`exit 2`), and `test/01_unit/runtime/rt_free_abi_contract_spec.spl` (1/1 PASS).
+  - Remaining non-conforming wired backlog in `config/check/must_check_gates.sdn`: 57 of 278. Status remains `open` as the backlog tracker.

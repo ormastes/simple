@@ -182,3 +182,12 @@ exception is granted or that port lands, this row stays BLOCKED, not FIXABLE
 in-lane (a blind transliteration of live bootstrap-lock atomic primitives is
 explicitly documented here as the wrong move). Status flipped to BLOCKED with
 this grant addendum. Lane evidence: `build/review/p3fix-ne20-20261111.sdn`.
+
+
+## Update 2026-11-29
+
+- **Lane 1C (`check-scripts`) re-verification:**
+  - `scripts/check/lib/portable-hardlink-lock.pl` (489 lines) and `scripts/check/lib/portable-session-exec.pl` (92 lines) remain on disk and are live dependencies of 30+ bootstrap, check, and test scripts (`portable-process-lock.shs`, `bootstrap-from-scratch.sh`, `resume-stage2-from-cache.sh`, `resume-stage3-from-admitted.sh`, `clean-bootstrap-cache.shs`, `promote-stage4-local.shs`, `check-bootstrap-portability.shs`, `bootstrap-stage3-unit-supervisor.pl`, `portable_process_lock_test.shs`, `portable_session_exec_contract_test.shs`, etc.).
+  - `perl -c` syntax checks pass inside `sh scripts/check/check-bootstrap-portability.shs`.
+  - A blind POSIX `.shs` replacement remains unsafe without an owner decision and multi-OS differential concurrency suite: `portable-hardlink-lock.pl` relies on `O_RDONLY | O_NOFOLLOW`, `Digest::SHA`, `alarm`, `lstat` vs `stat`, `kill(0, ...)` `EPERM` vs `ESRCH` distinction (not portably distinguishable via POSIX `kill -0`), `/proc` parent-chain traversal for recycled PGIDs, Darwin observer verification, and MSYS/Windows native birth identity; `portable-session-exec.pl` relies on `setsid()` + `EPERM` fork fallback with signal forwarding.
+  - Status remains `blocked` awaiting human owner decision (scoped exception vs full multi-OS port).

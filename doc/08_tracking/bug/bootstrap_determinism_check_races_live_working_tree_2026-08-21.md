@@ -210,3 +210,10 @@ three-stage bootstrap (`bin/simple build bootstrap`), which is outside
 grant; and the known live Windows native-build hang would likely kill such
 a run anyway. Source-level verification only, same evidence class as the
 2026-11-10 p3-boot triage.
+
+## Update 2026-11-29 (Lane 2C vp-linux-scripts)
+
+Verified Rust driver bootstrap unit tests on Linux aarch64:
+- `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-driver --lib bootstrap`: `14 passed; 0 failed` (including `bootstrap_verdict_tests::*` 3/3 and `bootstrap_determinism_tests::*` 5/5).
+- Confirmed in `src/compiler_rust/driver/src/cli/commands/misc_commands.rs`: `create_bootstrap_snapshot` pins the input closure before stage 1, `inputs_before`/`inputs_after` fail closed with exit 2 on mid-run changes or empty closures, and `BootstrapVerdict::Partial` exits 1 without deploying.
+- Full 3-stage `bin/simple build bootstrap` end-to-end determinism run remains outside lane grant (and Rust seed is bootstrap-only), so status remains `fix-implemented-verification-pending`.
