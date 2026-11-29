@@ -136,3 +136,7 @@ elsewhere). The file then hit the spec lint `spipe_false_boolean_wrapper_asserti
 `expect_not(x)` (mechanical, semantics identical). After the repair the spec runs
 green: `declared>=9 executed=9 passed=9 failed=0`. Change landed in this lane:
 `test/01_unit/hardware/rv32i/rv32_sv32_walker_spec.spl`.
+
+
+## Addendum 2026-11-28 — lane p3-we
+Re-run (simple-local-20261127l.exe): rv32_sv32_walker_spec now parses and passes 9/9 (the `allow` keyword issue no longer blocks it); backend_acceleration_spec 5/5. Remaining: transfer_object_handle_capability_registry_spec parses but fails 'Module std.common.structural.transfer does not export object_handle_capability_registry' (executed=0): the module was never written (feature work, token semantics defined only by the spec). Not reconstructed. Status stays OPEN for that one file.

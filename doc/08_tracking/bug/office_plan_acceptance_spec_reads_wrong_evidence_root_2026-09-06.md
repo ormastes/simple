@@ -80,3 +80,7 @@ No code change this lane; SUPERSEDED by 8bc5c33e3bd4 per the record addendum
 (evidence root aligned and guarded by
 scripts/check/check-office-handoff-evidence-root.py [deleted 2026-11-26]). Verdict trusted, not
 re-run.
+
+
+## Addendum 2026-11-28 — lane p3-we
+Root-path defect closed: spec OFFICE_UI_BASE (line 25) equals the gate EVIDENCE_BASE. Run (simple-local-20261127l.exe): office_cli_tui_ui_access_spec executed=12 passed=3 failed=9; the 9 failures are the separate first blocker (OFFICE_GATE_BINARY / admitted Phase-3 compiler unavailable), unchanged and not verifiable here. Path-fix itself could not be validated by a real gate run.

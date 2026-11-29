@@ -1,13 +1,14 @@
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
     HNode, backdrop_blur_milli, web_argb, build_child_index, html_generated_start, html_tree_order, attr_present, attr_value, object_position_x_pct, object_position_y_pct,
-    parse_html, _web_budget_clock, _web_render_deadline_us,
+    parse_html, _web_budget_now_us, _web_budget_deadline_us,
     _web_budget_rearm, _web_budget_expired_at,
-    parse_color, parse_color_any, text_index_of, find_from, decl_get, svg_number_milli, svg_view_box_milli, parse_signed_nth_int,
+    parse_color, parse_color_any, text_index_of, find_from, decl_get, svg_number_milli, svg_view_box_milli, parse_int, parse_signed_nth_int,
     WEB_BUDGET_SITE_PAINT_BACKGROUNDS, WEB_BUDGET_SITE_PAINT_RELATIVE_ROOTS,
     WEB_BUDGET_SITE_PAINT_ABSOLUTE_LOW_Z, WEB_BUDGET_SITE_PAINT_ABSOLUTE_HIGH_Z,
     WEB_BUDGET_SITE_PAINT_SCROLLBARS, WEB_BUDGET_SITE_PAINT_TEXT
 }
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style, split_top_level_commas, shadow_length_prefix, shadow_layer_alpha}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style, split_top_level_commas, shadow_length_prefix, shadow_layer_alpha, text_indent_exact_milli, text_indent_round_px}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{style_establishes_abs_containing_block, style_establishes_fixed_containing_block}
 use std.gc_async_mut.gpu.browser_engine.form_control_chrome.{chrome_checkable_spans, chrome_disc_spans, chrome_frame_spans}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_primitives.{
     fb_border_sides_styled_clip, fb_select_chevron_clip, fb_textarea_grip_clip, fb_chrome_spans_clip, fb_rounded_rect_corners_opacity_clip,
@@ -401,29 +402,54 @@ fn _has_child_clip(nodes: [HNode], styles: [Style]) -> bool:
         i = i + 1
     false
 
+# Each node's clip comes from its containing-block chain, not its DOM-parent
+# chain (CSS 2.2 11.1.1): an overflow clip applies to descendants whose
+# containing block is the clipping box or one of its descendants. An abspos
+# box inherits the clip of its nearest positioned (or transformed) ancestor,
+# skipping any static clipping box in between. A `position:fixed` box
+# inherits the clip of its nearest transformed ancestor, its containing block
+# (CSS Transforms 1 sec. 2), else only the viewport clip; layout's
+# `abspos_containing_block_pass` places it against the same box, so paint and
+# layout agree (bug web_render_fixed_in_transformed_box_layout_uses_viewport_2026-11-29).
 fn build_ancestor_clip_cache(nodes: [HNode], styles: [Style], bx: [i32], by: [i32], bw: [i32], bh: [i32], fbw: i32, fbh: i32) -> PaintClipCache:
     val default_clip = ClipRect(x0: 0, y0: 0, x1: fbw, y1: fbh)
     if not _has_child_clip(nodes, styles):
-        return PaintClipCache(has_node_clips: false, default_clip: default_clip, clips: [])
+        return PaintClipCache(has_node_clips: false, default_clip: default_clip, clips: [], sources: [])
     val node_count = nodes.len()
     var clips: [ClipRect] = [default_clip; node_count]
+    var sources: [i32] = [-1; node_count]
+    # Nearest box (self included) that contains abspos descendants.
+    var abs_cb: [i32] = [-1; node_count]
+    # The same for fixed descendants: the nearest transformed box.
+    var fixed_cb: [i32] = [-1; node_count]
     var i = 0
-    # cpu-lane-loop-ok: single forward pass over the node list building each node's clip from its already-computed parent clip; this loop IS the bulk idiom that replaces a per-node ancestor walk, bound is node_count
+    # cpu-lane-loop-ok: single forward pass over the node list building each node's clip from its already-computed clip source (parent or containing block); this loop IS the bulk idiom that replaces a per-node ancestor walk, bound is node_count
     while i < node_count:
-        var clip = default_clip
+        val st = styles[i]
         val p = nodes[i].parent
+        var src: i32 = -1
         if p >= 0:
-            clip = clips[p]
-            val pst = styles[p]
-            if _clips_children(nodes[p], pst):
-                val cx0 = bx[p] + pst.border_l
-                val cy0 = by[p] + pst.border_t
-                val cx1 = bx[p] + bw[p] - pst.border_r
-                val cy1 = by[p] + bh[p] - pst.border_b
-                clip = clip_intersect(clip, cx0, cy0, cx1, cy1)
-        clips[i] = clip
+            src = p as i32
+            if st.position_fixed:
+                src = fixed_cb[p]
+            elif st.position_absolute:
+                src = abs_cb[p]
+            abs_cb[i] = abs_cb[p]
+            fixed_cb[i] = fixed_cb[p]
+        if style_establishes_abs_containing_block(st):
+            abs_cb[i] = i
+        if style_establishes_fixed_containing_block(st):
+            fixed_cb[i] = i
+        sources[i] = src
+        # The source's own clip, narrowed to its padding box when it clips.
+        if src >= 0:
+            var clip = clips[src]
+            val sst = styles[src]
+            if _clips_children(nodes[src], sst):
+                clip = clip_intersect(clip, bx[src] + sst.border_l, by[src] + sst.border_t, bx[src] + bw[src] - sst.border_r, by[src] + bh[src] - sst.border_b)
+            clips[i] = clip
         i = i + 1
-    PaintClipCache(has_node_clips: true, default_clip: default_clip, clips: clips)
+    PaintClipCache(has_node_clips: true, default_clip: default_clip, clips: clips, sources: sources)
 
 fn paint_clip_at(cache: PaintClipCache, i: i32) -> ClipRect:
     if cache.has_node_clips:
@@ -614,18 +640,19 @@ fn widget_offset_text_node_rects(nodes: [HNode], styles: [Style], bx: [i32], by:
     val thickness = style_decoration_thickness_px(st)
     val text_x = bx[i] + 8
     var ly = y + 7
+    val indent_px = text_indent_round_px(text_indent_exact_milli(nodes, styles, bw, i))
     var line_i = 0
     # cpu-lane-loop-ok: per-wrapped-line glyph emission for one #text node on the widget-chrome path; bound is line_count from the wrap cache and it stops early at ly >= fbh, so it is bounded by the visible lines of one node
     while line_i < line_count and ly < fbh:
         # Per-line box (`text_line_box_dx` / `text_line_box_w`): a run that starts
         # mid-line insets its first line only; a run beside a left
         # float insets exactly the lines layout shortened.
-        val draw_txt = if st.text_overflow_ellipsis and line_i == 0: ellipsize_text_for_width(txt, node_starts[line_i], node_ends[line_i], w - st.text_indent_px, st, sparse_stride, sparse_space_stride) else: txt
+        val draw_txt = if st.text_overflow_ellipsis and line_i == 0: ellipsize_text_for_width(txt, node_starts[line_i], node_ends[line_i], w - indent_px, st, sparse_stride, sparse_space_stride) else: txt
         val draw_start = if st.text_overflow_ellipsis and line_i == 0: 0 else: node_starts[line_i]
         val draw_end = if st.text_overflow_ellipsis and line_i == 0: draw_txt.byte_len() else: node_ends[line_i]
         val line_dx = text_line_box_dx(wrap_cache.first_line_dx, wrap_cache.line_boxes, i, line_i)
-        val line_base_x = if line_i == 0: text_x + st.text_indent_px + line_dx else: text_x + line_dx
-        val line_box_w = text_line_box_w(wrap_cache.first_line_dx, wrap_cache.line_boxes, i, line_i, w) - (if line_i == 0: st.text_indent_px else: 0)
+        val line_base_x = if line_i == 0: text_x + indent_px + line_dx else: text_x + line_dx
+        val line_box_w = text_line_box_w(wrap_cache.first_line_dx, wrap_cache.line_boxes, i, line_i, w) - (if line_i == 0: indent_px else: 0)
         val line_w = if text_line_needs_paint_width(st, line_i, line_count): text_line_advance_width(draw_txt, draw_start, draw_end, sparse_stride, sparse_space_stride) else: 0
         val line_text_x = text_line_aligned_x(line_base_x, line_box_w, line_w, st, line_i, line_count)
         if st.text_shadow_color != 0u32:
@@ -1774,15 +1801,16 @@ fn _raster_paint_node_text_or_control(
                         val clip = paint_clip_at(clip_cache, i)
                         val txt_by = style_run_byte_advances(st, txt)
                         val ttf_asc = if use_ttf: ttf_ascent_px_milli(st.font_size, st.font_size_milli, st.resolved_font_identity, st.font_family, st.bold, st.font_style_italic) else: 0
+                        val indent_px = text_indent_round_px(text_indent_exact_milli(nodes, styles, bw, i))
                         var line_i = 0
                         # cpu-lane-loop-ok: per-wrapped-line glyph emission for one #text node on the normal path; bound is line_count from the wrap cache and it stops early at ly >= fbh
                         while line_i < line_count and ly < fbh:
-                            val draw_txt = if st.text_overflow_ellipsis and line_i == 0: ellipsize_text_for_width(txt, node_starts[line_i], node_ends[line_i], w - st.text_indent_px, st, adv, space_adv) else: txt
+                            val draw_txt = if st.text_overflow_ellipsis and line_i == 0: ellipsize_text_for_width(txt, node_starts[line_i], node_ends[line_i], w - indent_px, st, adv, space_adv) else: txt
                             val draw_start = if st.text_overflow_ellipsis and line_i == 0: 0 else: node_starts[line_i]
                             val draw_end = if st.text_overflow_ellipsis and line_i == 0: draw_txt.byte_len() else: node_ends[line_i]
                             val line_dx = text_line_box_dx(wrap_cache.first_line_dx, wrap_cache.line_boxes, i, line_i)
-                            val line_base_x = if line_i == 0: text_x + st.text_indent_px + line_dx else: text_x + line_dx
-                            val line_box_w = text_line_box_w(wrap_cache.first_line_dx, wrap_cache.line_boxes, i, line_i, w) - (if line_i == 0: st.text_indent_px else: 0)
+                            val line_base_x = if line_i == 0: text_x + indent_px + line_dx else: text_x + line_dx
+                            val line_box_w = text_line_box_w(wrap_cache.first_line_dx, wrap_cache.line_boxes, i, line_i, w) - (if line_i == 0: indent_px else: 0)
                             val line_by = if st.text_overflow_ellipsis and line_i == 0: [] else: txt_by
                             val use_ttf_line_measure = use_ttf and line_by.is_empty()
                             val line_w = if text_line_needs_paint_width(st, line_i, line_count): (if use_ttf_line_measure: ttf_measure_text_px_milli(draw_txt, draw_start, draw_end, st.font_size, st.font_size_milli, st.resolved_font_identity, st.font_family, st.font_style_italic, st.bold) else: style_text_line_advance_width_with(line_by, draw_txt, draw_start, draw_end, adv, space_adv)) else: 0
@@ -1958,8 +1986,8 @@ fn _paint_passes(nodes: [HNode], styles: [Style], bx: [i32], by: [i32], bw: [i32
     var out = fb
     # Reserve roughly half of whatever time remains in the paint stage for the
     # text and overlay passes so box passes cannot starve visible foreground content.
-    val paint_now_us = _web_budget_clock.now_micros()
-    val paint_deadline_us = _web_render_deadline_us
+    val paint_now_us = _web_budget_now_us()
+    val paint_deadline_us = _web_budget_deadline_us()
     if paint_deadline_us > paint_now_us:
         _web_budget_rearm(paint_now_us + (paint_deadline_us - paint_now_us) / 2)
     val need_widget_text = widget_mode and widget_chrome_text_fits(fbw, fbh)

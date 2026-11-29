@@ -2,11 +2,12 @@ export use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_p
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_engine.{web_html_layout_tree}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{inline_line_strut_baseline_offset, text_pen_origin_at, DEVICE_TOP_UNSET, DEVICE_TOP_REL, box_device_top_is_inline_dy, box_device_top_px, box_device_extra_h_at, box_device_extra_w_at, box_device_dx_total, box_device_dx_any, layout_device_scale, box_line_start_err_at, box_right_edge_err_at}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{authored_height_frac_milli, layout_root_font_px}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{input_button_label_text}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_types.{Rules}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
     HNode, web_argb, attr_value, build_child_index, html_generated_start, html_tree_order, parse_color, parse_color_any, parse_html, parse_int, decl_get, svg_number_milli, svg_view_box_milli,
     simple_web_backdrop_admission, _wsc_on, _wsc_now_us, _wlay_add,
-    _web_budget_clock, _web_render_deadline_us, WEB_IFRAME_DEPTH_CAP,
+    _web_budget_now_us, _web_budget_deadline_us, _web_budget_set_deadline_us, WEB_IFRAME_DEPTH_CAP,
     WEB_IFRAME_PLACEHOLDER, attr_present, parse_signed_nth_int,
     object_position_x_pct, object_position_y_pct
 }
@@ -564,9 +565,12 @@ fn _html_draw_ir_effective_clip(
     var clip = ClipRect(x0: def.x0, y0: def.y0, x1: def.x1, y1: doc_bottom_y)
     if not clip_cache.has_node_clips:
         return clip
-    var cur = nodes[i].parent as i32
+    # The clip-source chain (containing blocks for abspos / fixed boxes,
+    # CSS 2.2 11.1.1), as in build_ancestor_clip_cache.
+    val has_sources = clip_cache.sources.len() == nodes.len()
+    var cur = if has_sources: clip_cache.sources[i] else: nodes[i].parent as i32
     var depth: i32 = 0
-    # cpu-lane-loop-ok: bounded DOM ancestor chain for explicit overflow scrollport clipping on tall scrollable pages.
+    # cpu-lane-loop-ok: bounded clip-source chain for explicit overflow scrollport clipping on tall scrollable pages.
     while cur >= 0 and depth < 64:
         val pst = styles[cur]
         if (pst.overflow_hidden or pst.overflow_auto_y or pst.overflow_scroll_y or nodes[cur].tag == "textarea") and pst.display != "none":
@@ -575,7 +579,7 @@ fn _html_draw_ir_effective_clip(
             val cx1 = boxes.bx[cur] + boxes.bw[cur] - pst.border_r
             val cy1 = boxes.by[cur] + boxes.bh[cur] - pst.border_b
             clip = clip_intersect(clip, cx0, cy0, cx1, cy1)
-        cur = nodes[cur].parent as i32
+        cur = if has_sources: clip_cache.sources[cur] else: nodes[cur].parent as i32
         depth = depth + 1
     clip
 
@@ -997,12 +1001,14 @@ fn _html_draw_ir_descendant_bottom(
 # (`width:2.55rem` is 41 px), widened or narrowed by the same table.
 # Unchanged at k > 1, where the device-scale pass applies the table as
 # `device-extra-width`.
-# The k = 1 paint-width correction of node `i`: a narrowed auto-width button,
-# or any non-control box (form controls size themselves at k > 1 only).
+# The k = 1 paint-width correction of node `i`: a button's or input button's
+# edge snap (`inline_control_k1_snap_px`: an auto-width button only narrows,
+# an input button or sized button may widen), or any non-control box (other
+# form controls size themselves at k > 1 only).
 fn _html_draw_ir_k1_extra_w(nodes: [HNode], i: i32) -> i32:
     val extra = box_device_extra_w_at(i)
-    if nodes[i].tag == "button":
-        return if extra < 0: extra else: 0
+    if nodes[i].tag == "button" or (nodes[i].tag == "input" and input_button_label_text(nodes[i]) != ""):
+        return extra
     if nodes[i].tag == "#text" or _html_draw_ir_is_form_control_box(nodes[i]): 0 else: extra
 
 fn _html_draw_ir_k1_snapped_boxes(nodes: [HNode], boxes: LayoutResult) -> LayoutResult:
@@ -2088,12 +2094,12 @@ fn _web_paint_iframes(nodes: [HNode], styles: [Style], bx: [i32], by: [i32], bw:
                         val extra = if shared: parent_rules else: _web_empty_rules()
                         # Give the child at most HALF the parent's remaining budget
                         # so a heavy child cannot stall the parent render.
-                        val save_deadline = _web_render_deadline_us
-                        val now = _web_budget_clock.now_micros()
-                        if _web_render_deadline_us > now:
-                            _web_render_deadline_us = now + (_web_render_deadline_us - now) / 2
+                        val save_deadline = _web_budget_deadline_us()
+                        val now = _web_budget_now_us()
+                        if save_deadline > now:
+                            _web_budget_set_deadline_us(now + (save_deadline - now) / 2)
                         val child_px = _web_render_child_pixels(child_html, cw, ch, extra, depth + 1)
-                        _web_render_deadline_us = save_deadline
+                        _web_budget_set_deadline_us(save_deadline)
                         if child_px.len() == cw * ch:
                             out = _web_blit_child(out, fbw, fbh, cx, cy, cw, ch, child_px)
         i = i + 1
@@ -2137,8 +2143,9 @@ fn _html_draw_ir_node_device_dy(nodes: [HNode], boxes: LayoutResult, i: i32) -> 
 
 # For each node, 4 entries (left, top, right, bottom): the node whose
 # overflow clip sets that edge of the node's ancestor clip in `clip_cache`,
-# -1 for the viewport. A parent sets an edge exactly when the edge changed
-# from the parent's own clip (`clip_intersect` keeps the outer edge on a tie).
+# -1 for the viewport. The clip source (parent, or containing block for an
+# abspos / fixed box) sets an edge exactly when the edge changed from the
+# source's own clip (`clip_intersect` keeps the outer edge on a tie).
 fn _html_draw_ir_clip_edge_owners(nodes: [HNode], clip_cache: PaintClipCache) -> [i32]:
     val n = nodes.len()
     var owner: [i32] = [-1; n * 4]
@@ -2147,7 +2154,7 @@ fn _html_draw_ir_clip_edge_owners(nodes: [HNode], clip_cache: PaintClipCache) ->
     var i = 0
     # cpu-lane-loop-ok: one forward pass over the node list (parents precede children), k > 1 renders with a shifted box only
     while i < n:
-        val p = nodes[i].parent as i32
+        val p = if clip_cache.sources.len() == n: clip_cache.sources[i] else: nodes[i].parent as i32
         if p >= 0 and p < n:
             val ci = clip_cache.clips[i]
             val cp = clip_cache.clips[p]

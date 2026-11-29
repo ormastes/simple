@@ -92,3 +92,7 @@ safety_checker_transfer.spl:168         safety_transfer_lookup
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 diagnosed, deliberately NOT fixed in the filing lane (see in-file rationale). Owner: safety-checker lane.
+
+## Addendum 2026-11-28 (lane p3-wb, work/p3-sweep1b-20261128)
+
+**Still OPEN, blocked on a counted self-hosted build.** Converting the `case Some` readers enables E1047 and the transfer checks for the first time; the newly rejected sites must be counted against a full self-hosted build, unavailable in this lane. No blind change made.

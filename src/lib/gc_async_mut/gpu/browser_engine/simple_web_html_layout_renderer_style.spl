@@ -99,6 +99,9 @@ class Style:
     # floored to a LayoutUnit (1/64 px) minus `min_width_px * 1000`
     # (`min-width: 87.5px` is 87 + 500). 0 = whole px or auto; -1 = unresolved (%).
     min_width_milli: i32 = 0
+    # Sub-pixel part of an authored px / em / rem `max-width` in milli-px, the
+    # same way (`max-width: 97.5px` is 97 + 500). 0 = whole px, none or %.
+    max_width_milli: i32 = 0
     # `text-align` was declared here or on an ancestor it is inherited from;
     # false means the value is the initial one (`start`, stored as "left").
     text_align_set: bool = false
@@ -166,6 +169,8 @@ class Style:
     outline_w: i32
     outline_color: u32
     outline_offset_px: i32
+    # Sub-pixel rest of outline-offset (exact = px * 1000 + milli, px toward zero).
+    outline_offset_milli: i32 = 0
     box_shadow_x_px: i32
     box_shadow_y_px: i32
     box_shadow_color: u32
@@ -263,6 +268,22 @@ class Style:
     # authored 0 to the same value; absolute layout needs to tell them apart.
     left_auto: bool = true
     top_auto: bool = true
+    # The end-side twins of left_auto / top_auto. `right_px` / `bottom_px`
+    # keep -1 for auto (draw IR, animation read them), so a NEGATIVE end inset
+    # is told apart by these flags: an end inset is set when `*_px >= 0` or
+    # `not *_auto` (`style_right_inset_set` / `style_bottom_inset_set`).
+    right_auto: bool = true
+    bottom_auto: bool = true
+    # A `%` inset of an absolutely positioned or relative box, percent x 1000, signed
+    # (`left:10%` -> 10000). Its *_px / *_milli hold only the non-percent part
+    # (0, or a translation folded in by decl_apply); layout adds
+    # basis x pct / 100 against the containing block and clears the slot
+    # (`style_with_resolved_percent_insets`, `relative_percent_inset_style`).
+    # 0 = no percent part.
+    left_pct: i32 = 0
+    top_pct: i32 = 0
+    right_pct: i32 = 0
+    bottom_pct: i32 = 0
     z_index: i32
     opacity_pct: i32
     flex_direction: text
@@ -271,6 +292,10 @@ class Style:
     text_justify: text
     text_transform: text
     text_indent_px: i32
+    # Exact text-indent = text_indent_px * 1000 + text_indent_milli milli-px, plus
+    # text_indent_pct_x1000 (percent x 1000) of the block's content width at paint.
+    text_indent_milli: i32 = 0
+    text_indent_pct_x1000: i32 = 0
     letter_spacing_px: i32
     word_spacing_px: i32
     # Exact milli-px letter/word spacing (`0.1em` at 16px = 1600); the `_px` fields keep its whole-px truncation for the raster lane.
@@ -389,10 +414,35 @@ class Style:
     translate_raw: text = "none"
     scale_raw: text = "none"
     rotate_raw: text = "none"
+    # What decl_apply added to left / top (px and milli) when it folded the
+    # translation into the insets, and whether it put a static box in the
+    # relative lane only for that. The next declaration block of the same
+    # element subtracts it first, so a class-rule transform survives an inline
+    # left / top and a static box never picks up its own left / top.
+    transform_fold_dx_px: i32 = 0
+    transform_fold_dx_milli: i32 = 0
+    transform_fold_dy_px: i32 = 0
+    transform_fold_dy_milli: i32 = 0
+    transform_fold_promoted: bool = false
+    # The translation itself (milli-px) of the transform / translate block,
+    # reused by a later block that does not redeclare it: a `%` resolved
+    # against the width of its own block, before that block scaled it.
+    transform_fold_tx_milli: i64 = 0
+    transform_fold_ty_milli: i64 = 0
+    translate_fold_tx_milli: i64 = 0
+    translate_fold_ty_milli: i64 = 0
     border_style_t: text = "none"
     border_style_b: text = "none"
     # `pointer-events: none` (inherited): the box is not a hit-test target.
     pointer_events_none: bool = false
+
+    # `right` / `bottom` (or a logical end inset) is not `auto`; a negative
+    # value is set too (`right:-20px`), see `right_auto`.
+    fn right_inset_set() -> bool:
+        self.right_px >= 0 or not self.right_auto
+
+    fn bottom_inset_set() -> bool:
+        self.bottom_px >= 0 or not self.bottom_auto
 
     me inherit_from(p: Style):
         # `display` is non-inherited. Ancestor layout/paint suppression owns a
@@ -421,6 +471,8 @@ class Style:
         self.text_justify = p.text_justify
         self.text_transform = p.text_transform
         self.text_indent_px = p.text_indent_px
+        self.text_indent_milli = p.text_indent_milli
+        self.text_indent_pct_x1000 = p.text_indent_pct_x1000
         self.letter_spacing_px = p.letter_spacing_px
         self.word_spacing_px = p.word_spacing_px
         self.letter_spacing_milli = p.letter_spacing_milli
@@ -541,6 +593,7 @@ class Style:
         self.width_zero = p.width_zero
         self.width_milli = p.width_milli
         self.min_width_milli = p.min_width_milli
+        self.max_width_milli = p.max_width_milli
         self.order = p.order
         self.flex_wrap = p.flex_wrap
         self.justify_content = p.justify_content
@@ -572,6 +625,7 @@ class Style:
         self.outline_w = p.outline_w
         self.outline_color = p.outline_color
         self.outline_offset_px = p.outline_offset_px
+        self.outline_offset_milli = p.outline_offset_milli
         self.box_shadow_x_px = p.box_shadow_x_px
         self.box_shadow_y_px = p.box_shadow_y_px
         self.box_shadow_color = p.box_shadow_color
@@ -639,6 +693,12 @@ class Style:
         self.left_milli = p.left_milli
         self.top_milli = p.top_milli
         self.right_milli = p.right_milli
+        self.right_auto = p.right_auto
+        self.bottom_auto = p.bottom_auto
+        self.left_pct = p.left_pct
+        self.top_pct = p.top_pct
+        self.right_pct = p.right_pct
+        self.bottom_pct = p.bottom_pct
         self.bottom_milli = p.bottom_milli
         self.z_index = p.z_index
         self.opacity_pct = p.opacity_pct
@@ -649,6 +709,8 @@ class Style:
         self.text_justify = p.text_justify
         self.text_transform = p.text_transform
         self.text_indent_px = p.text_indent_px
+        self.text_indent_milli = p.text_indent_milli
+        self.text_indent_pct_x1000 = p.text_indent_pct_x1000
         self.letter_spacing_px = p.letter_spacing_px
         self.word_spacing_px = p.word_spacing_px
         self.letter_spacing_milli = p.letter_spacing_milli
@@ -727,6 +789,28 @@ class Style:
         self.transform_origin = p.transform_origin
         self.transform_box = p.transform_box
         self.transform_style = p.transform_style
+        # The authored transform channels: a memo hit dropped them, so only the
+        # first element a class rule matched kept its transform (fixed / abs
+        # containing block, paint transform).
+        self.transform_raw = p.transform_raw
+        self.translate_raw = p.translate_raw
+        self.scale_raw = p.scale_raw
+        self.rotate_raw = p.rotate_raw
+        self.transform_fold_dx_px = p.transform_fold_dx_px
+        self.transform_fold_dx_milli = p.transform_fold_dx_milli
+        self.transform_fold_dy_px = p.transform_fold_dy_px
+        self.transform_fold_dy_milli = p.transform_fold_dy_milli
+        self.transform_fold_promoted = p.transform_fold_promoted
+        self.transform_fold_tx_milli = p.transform_fold_tx_milli
+        self.transform_fold_ty_milli = p.transform_fold_ty_milli
+        self.translate_fold_tx_milli = p.translate_fold_tx_milli
+        self.translate_fold_ty_milli = p.translate_fold_ty_milli
+        # `contain` is cascade-set too: a memo hit dropped it, so only the first
+        # element a `contain:size` rule matched collapsed.
+        self.contain_size = p.contain_size
+        self.contain_layout = p.contain_layout
+        self.contain_intrinsic_w_px = p.contain_intrinsic_w_px
+        self.contain_intrinsic_h_px = p.contain_intrinsic_h_px
         self.image_rendering = p.image_rendering
         self.object_fit = p.object_fit
         self.object_position = p.object_position
@@ -764,6 +848,8 @@ class Style:
         out = out + "\n{self.text_justify}"
         out = out + "\n{self.text_transform}"
         out = out + "\n{self.text_indent_px}"
+        out = out + "\n{self.text_indent_milli}"
+        out = out + "\n{self.text_indent_pct_x1000}"
         out = out + "\n{self.letter_spacing_px}"
         out = out + "\n{self.word_spacing_px}"
         out = out + "\n{self.letter_spacing_milli}"
@@ -857,7 +943,7 @@ fn _renderer_default_style_build() -> Style:
 
 fn inherit_style_legacy(p: Style) -> Style:
     val display = if p.display == "none": "none" else: "block"
-    Style(bg: 0u32, background_gradient_from: 0u32, background_gradient_to: 0u32, background_repeat: "repeat", background_size_w_px: 0, background_size_h_px: 0, background_position_x_px: 0, background_position_y_px: 0, background_clip: "border-box", background_origin: "padding-box", background_attachment: "scroll", background_image_uri: "", fg: p.fg, font_size_milli: p.font_size_milli, inherit_font_size_milli: p.font_size_milli, font_size: p.font_size, font_family: p.font_family, resolved_font_identity: "", resolved_font_advances: [], resolved_font_width: 0, resolved_font_line_height: 0, line_height_px: p.line_height_px, width_px: 0, height_px: 0, border_box: false, min_width_px: 0, max_width_px: 0, min_height_px: 0, max_height_px: 0, min_height_vh: false, flex_fill: false, flex_grow: 0, flex_shrink: 1, flex_basis_px: 0, order: 0, flex_wrap: "nowrap", justify_content: "flex-start", align_items: "stretch", align_self: "auto", align_content: "stretch", pad_l: 0, pad_t: 0, pad_r: 0, pad_b: 0, border_w: 0, border_color: 0u32, border_l: 0, border_t: 0, border_r: 0, border_b: 0, border_color_l: 0u32, border_color_t: 0u32, border_color_r: 0u32, border_color_b: 0u32, outline_w: 0, outline_color: 0u32, outline_offset_px: 0, box_shadow_x_px: 0, box_shadow_y_px: 0, box_shadow_color: 0u32, box_shadow_blur_px: 0, box_shadow_alpha: 255, box_shadow_raw: "", bg_layers_raw: "", backdrop_filter_raw: "", border_radius_px: 0, border_radius_tl_px: 0, border_radius_tr_px: 0, border_radius_br_px: 0, border_radius_bl_px: 0, gap_px: 0, row_gap_px: 0, column_gap_px: 0, margin_l: 0, margin_t: 0, margin_r: 0, margin_b: 0, margin_l_auto: false, margin_r_auto: false, margin_t_auto: false, margin_b_auto: false, display: display, overflow_hidden: false, overflow_auto_y: false, overflow_scroll_y: false, scrollbar_thumb_color: p.scrollbar_thumb_color, scrollbar_track_color: p.scrollbar_track_color, text_overflow_ellipsis: p.text_overflow_ellipsis, visibility_hidden: p.visibility_hidden, content_visibility_hidden: false, will_change: "auto", color_adjust: "economy", forced_color_adjust: "auto", print_color_adjust: "economy", orphans: 2, widows: 2, position_relative: false, position_absolute: false, position_sticky: false, position_fixed: false, left_px: 0, top_px: 0, right_px: -1, bottom_px: -1, z_index: 0, opacity_pct: 100, flex_direction: "row", text_align: p.text_align, text_align_set: p.text_align_set, inherit_font_family: p.font_family, inherit_font_size: p.font_size, inherit_bold: p.bold, inherit_italic: p.font_style_italic, inherit_line_height_px: p.line_height_px, text_align_last: p.text_align_last, text_justify: p.text_justify, text_transform: p.text_transform, text_indent_px: p.text_indent_px, letter_spacing_px: p.letter_spacing_px, word_spacing_px: p.word_spacing_px, letter_spacing_milli: p.letter_spacing_milli, word_spacing_milli: p.word_spacing_milli, font_size_adjust: p.font_size_adjust, font_palette: p.font_palette, font_feature_settings: p.font_feature_settings, font_language_override: p.font_language_override, font_variation_settings: p.font_variation_settings, font_variant: p.font_variant, font_variant_alternates: p.font_variant_alternates, font_variant_caps: p.font_variant_caps, font_variant_east_asian: p.font_variant_east_asian, font_variant_emoji: p.font_variant_emoji, font_variant_ligatures: p.font_variant_ligatures, font_variant_numeric: p.font_variant_numeric, font_variant_position: p.font_variant_position, font_style_italic: p.font_style_italic, font_kerning: p.font_kerning, font_optical_sizing: p.font_optical_sizing, font_stretch: p.font_stretch, font_width: p.font_width, font_synthesis: p.font_synthesis, font_synthesis_small_caps: p.font_synthesis_small_caps, font_synthesis_position: p.font_synthesis_position, font_synthesis_style: p.font_synthesis_style, font_synthesis_weight: p.font_synthesis_weight, direction_rtl: p.direction_rtl, writing_mode: p.writing_mode, text_orientation: p.text_orientation, text_combine_upright: p.text_combine_upright, text_shadow_x_px: p.text_shadow_x_px, text_shadow_y_px: p.text_shadow_y_px, text_shadow_color: p.text_shadow_color, text_shadow_raw: p.text_shadow_raw, text_decoration_color: p.text_decoration_color, text_decoration_underline: p.text_decoration_underline, text_decoration_style: p.text_decoration_style, text_decoration_thickness_px: p.text_decoration_thickness_px, text_underline_offset_px: p.text_underline_offset_px, text_underline_position: p.text_underline_position, white_space_nowrap: p.white_space_nowrap, white_space_pre: p.white_space_pre, overflow_wrap: p.overflow_wrap, line_break: p.line_break, hyphens: p.hyphens, word_break: p.word_break, cursor: p.cursor, resize: "none", table_layout: "auto", border_collapse: p.border_collapse, border_spacing_x_px: p.border_spacing_x_px, border_spacing_y_px: p.border_spacing_y_px, caption_side: p.caption_side, vertical_align: "baseline", caret_color: p.caret_color, accent_color: p.accent_color, tab_size: p.tab_size, unicode_bidi: "normal", transition_property: "none", transition_duration_ms: 0, transition_delay_ms: 0, transition_timing_function: "ease", animation_name: "none", animation_duration_ms: 0, animation_delay_ms: 0, animation_timing_function: "ease", animation_iteration_count: "1", animation_direction: "normal", animation_fill_mode: "none", animation_play_state: "running", transform_origin: "center center", transform_box: "border-box", transform_style: "flat", image_rendering: "auto", object_fit: p.object_fit, object_position: p.object_position, bold: p.bold)
+    Style(bg: 0u32, background_gradient_from: 0u32, background_gradient_to: 0u32, background_repeat: "repeat", background_size_w_px: 0, background_size_h_px: 0, background_position_x_px: 0, background_position_y_px: 0, background_clip: "border-box", background_origin: "padding-box", background_attachment: "scroll", background_image_uri: "", fg: p.fg, font_size_milli: p.font_size_milli, inherit_font_size_milli: p.font_size_milli, font_size: p.font_size, font_family: p.font_family, resolved_font_identity: "", resolved_font_advances: [], resolved_font_width: 0, resolved_font_line_height: 0, line_height_px: p.line_height_px, width_px: 0, height_px: 0, border_box: false, min_width_px: 0, max_width_px: 0, min_height_px: 0, max_height_px: 0, min_height_vh: false, flex_fill: false, flex_grow: 0, flex_shrink: 1, flex_basis_px: 0, order: 0, flex_wrap: "nowrap", justify_content: "flex-start", align_items: "stretch", align_self: "auto", align_content: "stretch", pad_l: 0, pad_t: 0, pad_r: 0, pad_b: 0, border_w: 0, border_color: 0u32, border_l: 0, border_t: 0, border_r: 0, border_b: 0, border_color_l: 0u32, border_color_t: 0u32, border_color_r: 0u32, border_color_b: 0u32, outline_w: 0, outline_color: 0u32, outline_offset_px: 0, box_shadow_x_px: 0, box_shadow_y_px: 0, box_shadow_color: 0u32, box_shadow_blur_px: 0, box_shadow_alpha: 255, box_shadow_raw: "", bg_layers_raw: "", backdrop_filter_raw: "", border_radius_px: 0, border_radius_tl_px: 0, border_radius_tr_px: 0, border_radius_br_px: 0, border_radius_bl_px: 0, gap_px: 0, row_gap_px: 0, column_gap_px: 0, margin_l: 0, margin_t: 0, margin_r: 0, margin_b: 0, margin_l_auto: false, margin_r_auto: false, margin_t_auto: false, margin_b_auto: false, display: display, overflow_hidden: false, overflow_auto_y: false, overflow_scroll_y: false, scrollbar_thumb_color: p.scrollbar_thumb_color, scrollbar_track_color: p.scrollbar_track_color, text_overflow_ellipsis: p.text_overflow_ellipsis, visibility_hidden: p.visibility_hidden, content_visibility_hidden: false, will_change: "auto", color_adjust: "economy", forced_color_adjust: "auto", print_color_adjust: "economy", orphans: 2, widows: 2, position_relative: false, position_absolute: false, position_sticky: false, position_fixed: false, left_px: 0, top_px: 0, right_px: -1, bottom_px: -1, z_index: 0, opacity_pct: 100, flex_direction: "row", text_align: p.text_align, text_align_set: p.text_align_set, inherit_font_family: p.font_family, inherit_font_size: p.font_size, inherit_bold: p.bold, inherit_italic: p.font_style_italic, inherit_line_height_px: p.line_height_px, text_align_last: p.text_align_last, text_justify: p.text_justify, text_transform: p.text_transform, text_indent_px: p.text_indent_px, text_indent_milli: p.text_indent_milli, text_indent_pct_x1000: p.text_indent_pct_x1000, letter_spacing_px: p.letter_spacing_px, word_spacing_px: p.word_spacing_px, letter_spacing_milli: p.letter_spacing_milli, word_spacing_milli: p.word_spacing_milli, font_size_adjust: p.font_size_adjust, font_palette: p.font_palette, font_feature_settings: p.font_feature_settings, font_language_override: p.font_language_override, font_variation_settings: p.font_variation_settings, font_variant: p.font_variant, font_variant_alternates: p.font_variant_alternates, font_variant_caps: p.font_variant_caps, font_variant_east_asian: p.font_variant_east_asian, font_variant_emoji: p.font_variant_emoji, font_variant_ligatures: p.font_variant_ligatures, font_variant_numeric: p.font_variant_numeric, font_variant_position: p.font_variant_position, font_style_italic: p.font_style_italic, font_kerning: p.font_kerning, font_optical_sizing: p.font_optical_sizing, font_stretch: p.font_stretch, font_width: p.font_width, font_synthesis: p.font_synthesis, font_synthesis_small_caps: p.font_synthesis_small_caps, font_synthesis_position: p.font_synthesis_position, font_synthesis_style: p.font_synthesis_style, font_synthesis_weight: p.font_synthesis_weight, direction_rtl: p.direction_rtl, writing_mode: p.writing_mode, text_orientation: p.text_orientation, text_combine_upright: p.text_combine_upright, text_shadow_x_px: p.text_shadow_x_px, text_shadow_y_px: p.text_shadow_y_px, text_shadow_color: p.text_shadow_color, text_shadow_raw: p.text_shadow_raw, text_decoration_color: p.text_decoration_color, text_decoration_underline: p.text_decoration_underline, text_decoration_style: p.text_decoration_style, text_decoration_thickness_px: p.text_decoration_thickness_px, text_underline_offset_px: p.text_underline_offset_px, text_underline_position: p.text_underline_position, white_space_nowrap: p.white_space_nowrap, white_space_pre: p.white_space_pre, overflow_wrap: p.overflow_wrap, line_break: p.line_break, hyphens: p.hyphens, word_break: p.word_break, cursor: p.cursor, resize: "none", table_layout: "auto", border_collapse: p.border_collapse, border_spacing_x_px: p.border_spacing_x_px, border_spacing_y_px: p.border_spacing_y_px, caption_side: p.caption_side, vertical_align: "baseline", caret_color: p.caret_color, accent_color: p.accent_color, tab_size: p.tab_size, unicode_bidi: "normal", transition_property: "none", transition_duration_ms: 0, transition_delay_ms: 0, transition_timing_function: "ease", animation_name: "none", animation_duration_ms: 0, animation_delay_ms: 0, animation_timing_function: "ease", animation_iteration_count: "1", animation_direction: "normal", animation_fill_mode: "none", animation_play_state: "running", transform_origin: "center center", transform_box: "border-box", transform_style: "flat", image_rendering: "auto", object_fit: p.object_fit, object_position: p.object_position, bold: p.bold)
 
 fn inherit_style(p: Style) -> Style:
     var st = renderer_default_style()
@@ -1615,3 +1701,35 @@ fn web_style_cascade_memo_store(key: text, st: Style):
     snapshot.copy_from(st)
     _web_style_memo_index[key] = _web_style_memo_values.len() as i32
     _web_style_memo_values = _web_style_memo_values.push(snapshot)
+
+# The exact first-line text-indent of node i in milli-px: its length part
+# plus its `%` part of the content width of the nearest non-inline ancestor
+# (CSS Text 3: a percentage of the block container's own inline size;
+# `text-indent:10%` on a 200px block is 20px). `bw` is the border-box width.
+# reason: milli-px / node-index scalars, the same units as the Style fields it reads
+# @allow(primitive_api)
+pub fn text_indent_exact_milli(nodes: [HNode], styles: [Style], bw: [i32], i: i32) -> i64:
+    val st = styles[i]
+    val base = (st.text_indent_px as i64) * 1000 + (st.text_indent_milli as i64)
+    if st.text_indent_pct_x1000 == 0:
+        return base
+    var b = nodes[i].parent as i32
+    # cpu-lane-loop-ok: ancestor walk to the nearest block of ONE text run with a % text-indent
+    while b >= 0 and b < styles.len() and styles[b].display == "inline":
+        b = nodes[b].parent as i32
+    if b < 0 or b >= bw.len() or b >= styles.len():
+        return base
+    val bs = styles[b]
+    val content_w = bw[b] - bs.border_l - bs.border_r - bs.pad_l - bs.pad_r
+    base + (st.text_indent_pct_x1000 as i64) * (content_w as i64) / 100
+
+# Whole CSS px of an exact milli-px text-indent, rounded half up (Chrome 159:
+# `text-indent:10.5px` inks from x 11 at k=1).
+# reason: milli-px to whole CSS px, the units of Style.text_indent_px
+# @allow(primitive_api)
+pub fn text_indent_round_px(exact_milli: i64) -> i32:
+    val shifted = exact_milli + 500
+    var q = shifted / 1000
+    if shifted < 0 and q * 1000 != shifted:
+        q = q - 1
+    q as i32

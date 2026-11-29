@@ -54,3 +54,9 @@ bootstrap-blocking; two-cycle limit reached with test-fixture defects, changes r
 ## Lane disposition 2026-11-13 (live-p3-l4, work/live-p3-l4-20261113, base f790f7f266e)
 
 Concurs with p3-misc-b: bootstrap-blocking; two prior lanes hit their cycle limits with changes reverted in-file (the runtime-only scoped-copy ABI is implemented and provider-tested, but compiler integration was reverted for over-promotion / missing return copy-out / non-CFG provenance; the narrower `me`-receiver capability correction was reverted over test-fixture defects). The record's required fix (explicit receiver kind + fail-closed escape/effect proof, or function-scoped copy lifetime ownership) is architecture work for the bootstrap/struct-receiver lane; the acceptance list (4.2M accessor calls, Stage 2/3/4 admission) needs native verification this lane cannot run. No in-lane change. Owner: bootstrap/struct-receiver lane.
+
+---
+
+## Disposition 2026-11-29 (p3-wd) — STAYS OPEN, blocked
+
+Not attempted: architecture work for the struct-receiver lane; needs native 4.2M-call and Stage 2/3/4 verification.

@@ -10,10 +10,10 @@
 # Retargeted 2026-11-12: instance-method resolution is statement-shaped over
 # a raw i64 sentinel `resolved_instance_method_raw` (-1 = unresolved) instead
 # of an Option-valued if/elif/else (7d2a779f9be, stage2 miscompiles that
-# shape); static factory resolution likewise carries `static_method_raw: i64`
-# instead of a `SymbolId?` accumulator (3901d1be287). Neither is an optional
-# reassignment; the declared record owner still comes first and the ordered
-# static fallback is unchanged.
+# shape). Static factory resolution carried `static_method_raw: i64`
+# (3901d1be287) until b4a07b71d00 restored the `SymbolId?` accumulator; the
+# declared record owner still comes first and the ordered static fallback is
+# unchanged.
 
 use std.spec.step
 
@@ -52,15 +52,19 @@ describe "MIR method-call strict shared bindings":
         step("resolves a static factory through an ordered owner fallback")
         val source = file_read("src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl")
 
-        val decl_at = source.find("var static_method_raw: i64 = -1") ?? -1
+        # Retargeted 2026-11-29: b4a07b71d00 removed the frozen-stage2 raw-i64
+        # sentinel and restored the idiomatic `SymbolId?` accumulator; the
+        # ordered fallback (exact key, receiver methods, module-unique last)
+        # is unchanged.
+        val decl_at = source.find("var static_method_id: SymbolId? = None") ?? -1
         val exact_at = source.find("if static_receiver_name != \"\" and self.struct_method_key_present_v1(static_method_key):") ?? -1
-        val exact_set_at = source.find("static_method_raw = static_key_symbol.id") ?? -1
+        val exact_set_at = source.find("static_method_id = Some(static_key_symbol)") ?? -1
         # e8417fc4054: the module-unique fallback is also barred when the
         # receiver carries a known record owner.
-        val unique_gate_at = source.find("if static_method_raw < 0 and static_receiver_name == \"\" and known_record_owner < 0 and not proven_scalar_receiver:") ?? -1
-        val unique_lookup_at = source.find("match self.symbols.lookup_unique_static_method(method):") ?? -1
-        val unique_set_at = source.find("static_method_raw = unique_static_method_raw") ?? -1
-        val use_at = source.find("if static_method_raw >= 0:") ?? -1
+        val unique_gate_at = source.find("if static_method_id.is_none() and static_receiver_name == \"\" and known_record_owner < 0 and not proven_scalar_receiver") ?? -1
+        val unique_lookup_at = source.find("if val unique_static_method = self.symbols.lookup_unique_static_method(method):") ?? -1
+        val unique_set_at = source.find("static_method_id = Some(unique_static_method)") ?? -1
+        val use_at = source.find("if val resolved_static_method_id = static_method_id:") ?? -1
         expect(decl_at).to_be_greater_than(-1)
         expect(exact_at).to_be_greater_than(decl_at)
         expect(exact_set_at).to_be_greater_than(exact_at)

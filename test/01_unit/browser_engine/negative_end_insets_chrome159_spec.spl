@@ -1,0 +1,99 @@
+"""
+## Purpose and audience
+Purpose: Red hand-off spec (in development) for the line-layout lane. A
+negative `text-indent` moves an atomic inline (inline-block) on the first
+line in Chrome 159; Simple applies text-indent only to text runs (paint), so
+the inline-block stays at the content edge (base x 40..69). The negative
+end-inset bands of the same page are enforced by
+`negative_end_insets_rb_chrome159_spec.spl`.
+Audience: line layout (`simple_web_html_layout_renderer_layout_engine.spl`
+inline flow).
+
+Chrome oracle: Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --force-device-scale-factor=K`, window
+400x300 CSS px, PNG read back through a canvas. Same font both sides
+('Liberation Sans' 16px; no case paints text). Each case is a 50px band; an
+abs 40x20 box in a 100x20 relative box at x 50, 10px down the band.
+
+| case (band top) | probe | Chrome k=1 |
+|------|-------|-----------|
+| `padding-left:40px;text-indent:-20px`, 30x20 inline-block (0) | row 10 | R 20..49 |
+| `right:-20px;bottom:-10px` (50) | row 70 / column 150 | R x 130..169, y 70..89 |
+| `inset-inline-end:-20px;inset-block-end:-10px` (100) | row 120 / column 150 | B x 130..169, y 120..139 |
+| `inset:auto -20px -10px auto` (150) | row 170 / column 150 | R x 130..169, y 170..189 |
+"""
+
+"""
+Traceability: REQ-WEB-001 — text-indent on atomic inlines (CSS Text 3 text-indent).
+"""
+# @tag: unit, browser_engine, device_scale, layout, chrome159
+# @tag:in-development
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_foundation.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_render_html_to_pixels_with_engine2d_backend
+}
+
+val CSS_W: i32 = 400
+val CSS_H: i32 = 200
+
+val PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:16px/1.5 'Liberation Sans';color:#172033}}.b{{height:50px}}.p{{padding-top:10px;box-sizing:border-box}}.c{{position:relative;margin-left:50px;width:100px;height:20px}}.a{{position:absolute;width:40px;height:20px}}</style></head><body><div class=\"b\" style=\"padding-left:40px;text-indent:-20px;box-sizing:border-box\"><span style=\"display:inline-block;vertical-align:top;width:30px;height:20px;background:#aa0000\"></span></div><div class=\"b p\"><div class=\"c\"><div class=\"a\" style=\"right:-20px;bottom:-10px;background:#aa0000\"></div></div></div><div class=\"b p\"><div class=\"c\"><div class=\"a\" style=\"inset-inline-end:-20px;inset-block-end:-10px;background:#0000aa\"></div></div></div><div class=\"b p\"><div class=\"c\"><div class=\"a\" style=\"inset:auto -20px -10px auto;background:#aa0000\"></div></div></div></body></html>"
+var g_px4: [u32] = []
+var g_px1: [u32] = []
+var g_px1_catalog: [u32] = []
+
+# k = 0 is the 1x catalog entry (`web_render_page_ppm.spl` at K=1 renders
+# through `simple_web_render_html_to_pixels_with_engine2d_backend`).
+fn _px(k: i32) -> [u32]:
+    if k == 4:
+        if g_px4.len() == 0:
+            g_px4 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 4, "cpu_simd")
+        return g_px4
+    if k == 0:
+        if g_px1_catalog.len() == 0:
+            g_px1_catalog = simple_web_render_html_to_pixels_with_engine2d_backend(PAGE, CSS_W, CSS_H, "cpu_simd")
+        return g_px1_catalog
+    if g_px1.len() == 0:
+        g_px1 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 1, "cpu_simd")
+    g_px1
+
+fn _name(c: u32) -> text:
+    val v = c & 0xFFFFFFu32
+    if v == 0xFFFFFFu32: return "W"
+    if v == 0xAA0000u32: return "R"
+    if v == 0x00AA00u32: return "G"
+    if v == 0x0000AAu32: return "B"
+    "?"
+
+fn _scale(k: i32) -> i32:
+    if k == 0: 1 else: k
+
+# Colour runs along CSS row css_y for CSS x x0..x1-1, as device px.
+fn _row(k: i32, css_y: i32, x0: i32, x1: i32) -> text:
+    val s = _scale(k)
+    val px = _px(k)
+    val w = CSS_W * s
+    val y = css_y * s
+    var x = x0 * s
+    var start = x
+    var cur = _name(px[y * w + x])
+    var out = ""
+    x = x + 1
+    while x < x1 * s:
+        val n = _name(px[y * w + x])
+        if n != cur:
+            out = out + "{cur}:{start}..{x - 1} "
+            cur = n
+            start = x
+        x = x + 1
+    out + "{cur}:{start}..{x - 1}"
+
+describe "A negative text-indent moves an atomic inline (Chrome 159)":
+    it "AC-1: k=4, k=1 and the 1x catalog entry":
+        expect(_row(4, 10, 0, 200)).to_equal("W:0..79 R:80..199 W:200..799")
+        expect(_row(1, 10, 0, 200)).to_equal("W:0..19 R:20..49 W:50..199")
+        expect(_row(0, 10, 0, 200)).to_equal("W:0..19 R:20..49 W:50..199")
+

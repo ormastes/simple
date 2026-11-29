@@ -13,6 +13,25 @@ use std.js.engine.vm_object_store.{ObjectStore}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
 
+fn _stmt_is_lexical_decl(stmt: JsStatement) -> bool:
+    match stmt:
+        JsStatement.LetDecl(_, _): true
+        JsStatement.ConstDecl(_, _): true
+        JsStatement.FnDecl(_, _, _): true
+        JsStatement.ClassDecl(_, _, _, _): true
+        JsStatement.DestructVarDecl(_, _, kind): kind != "var"
+        JsStatement.LabeledStmt(_, body): _stmt_is_lexical_decl(body)
+        _: false
+
+fn _stmts_have_lexical_decl(stmts: [JsStatement]) -> bool:
+    var i = 0
+    val n = stmts.len()
+    while i < n:
+        if _stmt_is_lexical_decl(stmts[i]):
+            return true
+        i = i + 1
+    false
+
 impl JsInterpreter:
     # Execute a full program (list of statements)
     me execute(program: [JsStatement]) -> JsBrowserResult<JsValue>:
@@ -59,7 +78,7 @@ impl JsInterpreter:
             JsStatement.For(init, cond, update, body):
                 return self.exec_for(init, cond, update, body, env)
             JsStatement.Block(stmts):
-                val block_env = self.env_stack.create_env(env)
+                val block_env = if _stmts_have_lexical_decl(stmts): self.env_stack.create_env(env) else: env
                 var result = JsValue.Undefined
                 var idx = 0
                 val slen = stmts.len()
@@ -161,8 +180,9 @@ impl JsInterpreter:
         var iteration = 0
         val max_iterations = 100000
         var should_exit = false
+        val needs_loop_env = _stmts_have_lexical_decl(body)
         while cont and iteration < max_iterations:
-            val loop_env = self.env_stack.create_env(env)
+            val loop_env = if needs_loop_env: self.env_stack.create_env(env) else: env
             var bi = 0
             while bi < body.len():
                 result = self.exec_statement(body[bi], loop_env)?
@@ -191,7 +211,7 @@ impl JsInterpreter:
         val cond_val = self.eval_expression(cond, env)?
         var result = JsValue.Undefined
         if is_truthy(cond_val):
-            val then_env = self.env_stack.create_env(env)
+            val then_env = if _stmts_have_lexical_decl(then_body): self.env_stack.create_env(env) else: env
             var i = 0
             val len = then_body.len()
             while i < len:
@@ -201,7 +221,7 @@ impl JsInterpreter:
                 i = i + 1
         else:
             if else_body.len() > 0:
-                val else_env = self.env_stack.create_env(env)
+                val else_env = if _stmts_have_lexical_decl(else_body): self.env_stack.create_env(env) else: env
                 var i = 0
                 val len = else_body.len()
                 while i < len:
@@ -217,11 +237,12 @@ impl JsInterpreter:
         var iteration = 0
         val max_iterations = 100000
         var should_exit = false
+        val needs_loop_env = _stmts_have_lexical_decl(body)
         while iteration < max_iterations:
             val cond_val = self.eval_expression(cond, env)?
             if not is_truthy(cond_val):
                 break
-            val loop_env = self.env_stack.create_env(env)
+            val loop_env = if needs_loop_env: self.env_stack.create_env(env) else: env
             var i = 0
             val len = body.len()
             while i < len:
@@ -248,7 +269,8 @@ impl JsInterpreter:
     # Note: var declarations in init execute in parent env (JS var is function-scoped)
     me exec_for(init: JsStatement, cond: JsExpression, update: JsExpression, body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
         self.exec_statement(init, env)?
-        val for_env = self.env_stack.create_env(env)
+        val for_env = if _stmt_is_lexical_decl(init): self.env_stack.create_env(env) else: env
+        val needs_iter_env = _stmts_have_lexical_decl(body)
 
         var result = JsValue.Undefined
         var iteration = 0
@@ -258,7 +280,7 @@ impl JsInterpreter:
             val cond_val = self.eval_expression(cond, for_env)?
             if not is_truthy(cond_val):
                 break
-            val iter_env = self.env_stack.create_env(for_env)
+            val iter_env = if needs_iter_env: self.env_stack.create_env(for_env) else: for_env
             var i = 0
             val len = body.len()
             while i < len:

@@ -22,6 +22,24 @@ use std.gc_async_mut.web.browser_session_form.{
 val SIMPLE_SCRIPT_VM_MAX_LOOP: i64 = 4096
 val SIMPLE_SCRIPT_VM_MAX_DEPTH: i64 = 32
 
+# Top-level operator presence bitflags returned by `_ss_top_level_op_mask`
+val SS_OP_EQ: i64 = 1
+val SS_OP_PIPE: i64 = 2
+val SS_OP_AMP: i64 = 4
+val SS_OP_BANG: i64 = 8
+val SS_OP_LT: i64 = 16
+val SS_OP_GT: i64 = 32
+val SS_OP_PLUS: i64 = 64
+val SS_OP_MINUS: i64 = 128
+val SS_OP_STAR: i64 = 256
+val SS_OP_SLASH: i64 = 512
+val SS_OP_PERCENT: i64 = 1024
+val SS_OP_DOT: i64 = 2048
+val SS_OP_LPAREN: i64 = 4096
+val SS_OP_LBRACK: i64 = 8192
+val SS_OP_OR_WORD: i64 = 16384
+val SS_OP_AND_WORD: i64 = 32768
+
 class SimpleScriptVal:
     kind: text
     text_val: text
@@ -128,16 +146,30 @@ fn _ss_css_name(name: text) -> text:
         return "float"
     if name.starts_with("--"):
         return name
-    var out = ""
-    var i: i64 = 0
     val n = name.byte_len()
+    var has_upper = false
+    var ci: i64 = 0
+    while ci < n:
+        val b = name.byte_at(ci)
+        if b >= 65 and b <= 90:
+            has_upper = true
+            break
+        ci = ci + 1
+    if not has_upper:
+        return name
+    var out = ""
+    var seg_start: i64 = 0
+    var i: i64 = 0
     while i < n:
-        val ch = name.substring(i, i + 1)
-        if "ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(ch):
-            out = out + "-" + ch.lower()
-        else:
-            out = out + ch
+        val b = name.byte_at(i)
+        if b >= 65 and b <= 90:
+            if i > seg_start:
+                out = out + name.substring(seg_start, i)
+            out = out + "-" + name.substring(i, i + 1).lower()
+            seg_start = i + 1
         i = i + 1
+    if n > seg_start:
+        out = out + name.substring(seg_start, n)
     out
 
 fn _ss_style_set(style_text: text, prop: text, value: text) -> text:
@@ -189,18 +221,35 @@ fn _ss_assign_ids(node: BeDomNode, parent_id: i64, mut next_id: i64) -> (BeDomNo
     cur.children = new_children
     (cur, next_id)
 
-fn _ss_replace_node_by_id(root: BeDomNode, replacement: BeDomNode) -> BeDomNode:
-    if root.node_id == replacement.node_id:
-        return replacement
-    var new_children: [BeDomNode] = []
-    var changed = false
-    for child in root.children:
-        val next_child = _ss_replace_node_by_id(child, replacement)
-        new_children.push(next_child)
-        changed = true
-    if changed:
-        return be_dom_set_children(root, new_children)
-    root
+fn _ss_replace_node_by_id_inner(node: BeDomNode, replacement: BeDomNode, ancestors: [BeDomNode]) -> (BeDomNode, bool):
+    if node.node_id == replacement.node_id:
+        return (replacement, true)
+    val child_count = node.children.len()
+    if child_count == 0:
+        return (node, false)
+    var i: i64 = 0
+    while i < child_count:
+        val cr = _ss_replace_node_by_id_inner(node.children[i], replacement, ancestors)
+        if cr.1:
+            var new_children: [BeDomNode] = []
+            var j: i64 = 0
+            while j < i:
+                new_children.push(node.children[j])
+                j = j + 1
+            new_children.push(cr.0)
+            var k = i + 1
+            while k < child_count:
+                new_children.push(node.children[k])
+                k = k + 1
+            val updated = be_dom_set_children(node, new_children)
+            ancestors.push(updated)
+            return (updated, true)
+        i = i + 1
+    (node, false)
+
+fn _ss_replace_node_by_id(root: BeDomNode, replacement: BeDomNode) -> (BeDomNode, bool):
+    var ancestors: [BeDomNode] = []
+    _ss_replace_node_by_id_inner(root, replacement, ancestors)
 
 fn _ss_find_parent_id(root: BeDomNode, target_id: i64) -> i64:
     for child in root.children:
@@ -239,13 +288,19 @@ fn _ss_select_by_index(node: BeDomNode, target_idx: i64) -> BeDomNode:
     next.children = new_children
     next
 
+fn _ss_is_ident_byte(b: i64) -> bool:
+    (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95
+
+fn _ss_is_digit_byte(b: i64) -> bool:
+    b >= 48 and b <= 57
+
 fn _ss_is_ident_char(ch: text) -> bool:
     if ch.byte_len() != 1:
         return false
-    ("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_").contains(ch)
+    _ss_is_ident_byte(ch.byte_at(0))
 
 fn _ss_is_digit(ch: text) -> bool:
-    ch.byte_len() == 1 and ("0123456789").contains(ch)
+    ch.byte_len() == 1 and _ss_is_digit_byte(ch.byte_at(0))
 
 fn _ss_strip_inline_comment(line: text) -> text:
     var in_sq = false
@@ -254,52 +309,55 @@ fn _ss_strip_inline_comment(line: text) -> text:
     var i: i64 = 0
     val n = line.byte_len()
     while i < n:
-        val ch = line.substring(i, i + 1)
+        val b = line.byte_at(i)
         if esc:
             esc = false
-        elif ch == "\\" and (in_sq or in_dq):
+        elif b == 92 and (in_sq or in_dq):
             esc = true
-        elif ch == "'" and not in_dq:
+        elif b == 39 and not in_dq:
             in_sq = not in_sq
-        elif ch == "\"" and not in_sq:
+        elif b == 34 and not in_sq:
             in_dq = not in_dq
-        elif ch == "#" and not in_sq and not in_dq:
+        elif b == 35 and not in_sq and not in_dq:
             return line.substring(0, i)
         i = i + 1
     line
 
 fn _ss_count_indent(line: text) -> i64:
     var i: i64 = 0
+    var indent: i64 = 0
     val n = line.byte_len()
     while i < n:
-        val ch = line.substring(i, i + 1)
-        if ch == " ":
+        val b = line.byte_at(i)
+        if b == 32:
+            indent = indent + 1
             i = i + 1
-        elif ch == "\t":
-            i = i + 4
+        elif b == 9:
+            indent = indent + 4
+            i = i + 1
         else:
             break
-    i
+    indent
 
 fn _ss_is_scientific_sign(expr: text, pos: i64) -> bool:
     if pos < 2:
         return false
-    val e_ch = expr.substring(pos - 1, pos)
-    if e_ch != "e" and e_ch != "E":
+    val e_b = expr.byte_at(pos - 1)
+    if e_b != 101 and e_b != 69:
         return false
     val n = expr.byte_len()
-    if pos + 1 >= n or not _ss_is_digit(expr.substring(pos + 1, pos + 2)):
+    if pos + 1 >= n or not _ss_is_digit_byte(expr.byte_at(pos + 1)):
         return false
     var k = pos - 2
     var saw_digit = false
     while k >= 0:
-        val ch = expr.substring(k, k + 1)
-        if _ss_is_digit(ch):
+        val b = expr.byte_at(k)
+        if _ss_is_digit_byte(b):
             saw_digit = true
             k = k - 1
-        elif ch == ".":
+        elif b == 46:
             k = k - 1
-        elif _ss_is_ident_char(ch):
+        elif _ss_is_ident_byte(b):
             return false
         else:
             break
@@ -312,18 +370,19 @@ fn _ss_parse_number_literal(raw: text) -> SimpleScriptVal?:
     if val Some(iv) = expr.parse_i64():
         return Some(SimpleScriptVal.from_int(iv))
     val n = expr.byte_len()
-    val first = expr.substring(0, 1)
-    val starts_num = _ss_is_digit(first) or (first == "." and n > 1 and _ss_is_digit(expr.substring(1, 2))) or ((first == "-" or first == "+") and n > 1 and (_ss_is_digit(expr.substring(1, 2)) or expr.substring(1, 2) == "."))
+    val first_b = expr.byte_at(0)
+    val second_b = if n > 1: expr.byte_at(1) else: -1
+    val starts_num = _ss_is_digit_byte(first_b) or (first_b == 46 and n > 1 and _ss_is_digit_byte(second_b)) or ((first_b == 45 or first_b == 43) and n > 1 and (_ss_is_digit_byte(second_b) or second_b == 46))
     if not starts_num:
         return None
     var e_pos: i64 = -1
     var i: i64 = 0
     while i < n:
-        val ch = expr.substring(i, i + 1)
-        if ch == "e" or ch == "E":
+        val b = expr.byte_at(i)
+        if b == 101 or b == 69:
             e_pos = i
             break
-        if not (_ss_is_digit(ch) or ch == "." or (i == 0 and (ch == "-" or ch == "+"))):
+        if not (_ss_is_digit_byte(b) or b == 46 or (i == 0 and (b == 45 or b == 43))):
             return None
         i = i + 1
     if e_pos < 0:
@@ -356,6 +415,89 @@ fn _ss_parse_number_literal(raw: text) -> SimpleScriptVal?:
             return Some(SimpleScriptVal.from_float(out))
     None
 
+fn _ss_top_level_op_mask(expr: text) -> i64:
+    # Single-pass byte-indexed scan returning bitflags of top-level operators outside quotes/parens/brackets/braces.
+    var mask: i64 = 0
+    var depth_p: i64 = 0
+    var depth_b: i64 = 0
+    var depth_c: i64 = 0
+    var in_sq = false
+    var in_dq = false
+    var esc = false
+    val n = expr.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = expr.byte_at(i)
+        if esc:
+            esc = false
+            i = i + 1
+            continue
+        if b == 92 and (in_sq or in_dq):
+            esc = true
+            i = i + 1
+            continue
+        if b == 39 and not in_dq:
+            in_sq = not in_sq
+            i = i + 1
+            continue
+        if b == 34 and not in_sq:
+            in_dq = not in_dq
+            i = i + 1
+            continue
+        if not in_sq and not in_dq:
+            if b == 40:
+                if depth_p == 0 and depth_b == 0 and depth_c == 0:
+                    mask = mask | SS_OP_LPAREN
+                depth_p = depth_p + 1
+            elif b == 41:
+                depth_p = depth_p - 1
+            elif b == 91:
+                if depth_p == 0 and depth_b == 0 and depth_c == 0:
+                    mask = mask | SS_OP_LBRACK
+                depth_b = depth_b + 1
+            elif b == 93:
+                depth_b = depth_b - 1
+            elif b == 123:
+                depth_c = depth_c + 1
+            elif b == 125:
+                depth_c = depth_c - 1
+            elif depth_p == 0 and depth_b == 0 and depth_c == 0:
+                if b == 61: mask = mask | SS_OP_EQ
+                elif b == 124: mask = mask | SS_OP_PIPE
+                elif b == 38: mask = mask | SS_OP_AMP
+                elif b == 33: mask = mask | SS_OP_BANG
+                elif b == 60: mask = mask | SS_OP_LT
+                elif b == 62: mask = mask | SS_OP_GT
+                elif b == 43: mask = mask | SS_OP_PLUS
+                elif b == 45: mask = mask | SS_OP_MINUS
+                elif b == 42: mask = mask | SS_OP_STAR
+                elif b == 47: mask = mask | SS_OP_SLASH
+                elif b == 37: mask = mask | SS_OP_PERCENT
+                elif b == 46: mask = mask | SS_OP_DOT
+                elif b == 32:
+                    if i + 3 < n and expr.byte_at(i + 1) == 111 and expr.byte_at(i + 2) == 114 and expr.byte_at(i + 3) == 32:
+                        mask = mask | SS_OP_OR_WORD
+                    elif i + 4 < n and expr.byte_at(i + 1) == 97 and expr.byte_at(i + 2) == 110 and expr.byte_at(i + 3) == 100 and expr.byte_at(i + 4) == 32:
+                        mask = mask | SS_OP_AND_WORD
+        i = i + 1
+    mask
+
+fn _ss_prev_non_ws_byte(expr: text, before_pos: i64) -> i64:
+    var k = before_pos - 1
+    while k >= 0:
+        val b = expr.byte_at(k)
+        if b != 32 and b != 9:
+            return b
+        k = k - 1
+    -1
+
+fn _ss_is_unary_prefix_byte(pb: i64) -> bool:
+    (
+        pb < 0 or pb == 40 or pb == 91 or pb == 123 or pb == 44 or pb == 58 or
+        pb == 61 or pb == 33 or pb == 60 or pb == 62 or pb == 43 or pb == 45 or
+        pb == 42 or pb == 47 or pb == 37 or pb == 38 or pb == 124
+    )
+
 fn _ss_find_top_level_op(expr: text, op: text) -> i64:
     # Find rightmost occurrence of op outside quotes, parens, brackets, braces.
     var depth_p: i64 = 0
@@ -366,44 +508,55 @@ fn _ss_find_top_level_op(expr: text, op: text) -> i64:
     var esc = false
     val n = expr.byte_len()
     val oplen = op.byte_len()
+    if oplen <= 0 or n < oplen:
+        return -1
+    val op0 = op.byte_at(0)
     var last: i64 = -1
     var i: i64 = 0
     while i <= n - oplen:
-        val ch = expr.substring(i, i + 1)
+        val b = expr.byte_at(i)
         if esc:
             esc = false
             i = i + 1
             continue
-        if ch == "\\" and (in_sq or in_dq):
+        if b == 92 and (in_sq or in_dq):
             esc = true
             i = i + 1
             continue
-        if ch == "'" and not in_dq:
+        if b == 39 and not in_dq:
             in_sq = not in_sq
             i = i + 1
             continue
-        if ch == "\"" and not in_sq:
+        if b == 34 and not in_sq:
             in_dq = not in_dq
             i = i + 1
             continue
         if not in_sq and not in_dq:
-            if ch == "(": depth_p = depth_p + 1
-            elif ch == ")": depth_p = depth_p - 1
-            elif ch == "[": depth_b = depth_b + 1
-            elif ch == "]": depth_b = depth_b - 1
-            elif ch == "{": depth_c = depth_c + 1
-            elif ch == "}": depth_c = depth_c - 1
-            elif depth_p == 0 and depth_b == 0 and depth_c == 0:
-                if expr.substring(i, i + oplen) == op:
+            if b == 40: depth_p = depth_p + 1
+            elif b == 41: depth_p = depth_p - 1
+            elif b == 91: depth_b = depth_b + 1
+            elif b == 93: depth_b = depth_b - 1
+            elif b == 123: depth_c = depth_c + 1
+            elif b == 125: depth_c = depth_c - 1
+            elif depth_p == 0 and depth_b == 0 and depth_c == 0 and b == op0:
+                var matched = true
+                if oplen > 1:
+                    var k: i64 = 1
+                    while k < oplen:
+                        if expr.byte_at(i + k) != op.byte_at(k):
+                            matched = false
+                            break
+                        k = k + 1
+                if matched:
                     var ok = true
                     if op == "==":
-                        val pch = if i > 0: expr.substring(i - 1, i) else: ""
-                        val nch = if i + oplen < n: expr.substring(i + oplen, i + oplen + 1) else: ""
-                        if pch == "=" or pch == "!" or pch == "<" or pch == ">" or nch == "=":
+                        val pb = if i > 0: expr.byte_at(i - 1) else: -1
+                        val nb = if i + oplen < n: expr.byte_at(i + oplen) else: -1
+                        if pb == 61 or pb == 33 or pb == 60 or pb == 62 or nb == 61:
                             ok = false
                     elif op == "!=":
-                        val nch = if i + oplen < n: expr.substring(i + oplen, i + oplen + 1) else: ""
-                        if nch == "=":
+                        val nb = if i + oplen < n: expr.byte_at(i + oplen) else: -1
+                        if nb == 61:
                             ok = false
                     elif op == "+" or op == "-":
                         if _ss_is_scientific_sign(expr, i):
@@ -411,13 +564,12 @@ fn _ss_find_top_level_op(expr: text, op: text) -> i64:
                         elif i == 0:
                             ok = false
                         else:
-                            val prev = expr.substring(0, i).trim()
-                            val nch = if i + 1 < n: expr.substring(i + 1, i + 2) else: ""
-                            if nch == "=" or prev == "" or prev.ends_with("(") or prev.ends_with("[") or prev.ends_with("{") or prev.ends_with(",") or prev.ends_with(":") or prev.ends_with("=") or prev.ends_with("!") or prev.ends_with("<") or prev.ends_with(">") or prev.ends_with("+") or prev.ends_with("-") or prev.ends_with("*") or prev.ends_with("/") or prev.ends_with("%") or prev.ends_with("&") or prev.ends_with("|"):
+                            val nb = if i + 1 < n: expr.byte_at(i + 1) else: -1
+                            if nb == 61 or _ss_is_unary_prefix_byte(_ss_prev_non_ws_byte(expr, i)):
                                 ok = false
                     elif op == "*" or op == "/" or op == "%":
-                        val nch = if i + 1 < n: expr.substring(i + 1, i + 2) else: ""
-                        if nch == "=":
+                        val nb = if i + 1 < n: expr.byte_at(i + 1) else: -1
+                        if nb == 61:
                             ok = false
                     if ok:
                         last = i
@@ -425,6 +577,9 @@ fn _ss_find_top_level_op(expr: text, op: text) -> i64:
     last
 
 fn _ss_find_top_level_char(s: text, target: text, from_right: bool) -> i64:
+    if target.byte_len() != 1:
+        return -1
+    val tb = target.byte_at(0)
     var depth_p: i64 = 0
     var depth_b: i64 = 0
     var depth_c: i64 = 0
@@ -435,31 +590,31 @@ fn _ss_find_top_level_char(s: text, target: text, from_right: bool) -> i64:
     var last: i64 = -1
     var i: i64 = 0
     while i < n:
-        val ch = s.substring(i, i + 1)
+        val b = s.byte_at(i)
         if esc:
             esc = false
             i = i + 1
             continue
-        if ch == "\\" and (in_sq or in_dq):
+        if b == 92 and (in_sq or in_dq):
             esc = true
             i = i + 1
             continue
-        if ch == "'" and not in_dq:
+        if b == 39 and not in_dq:
             in_sq = not in_sq
             i = i + 1
             continue
-        if ch == "\"" and not in_sq:
+        if b == 34 and not in_sq:
             in_dq = not in_dq
             i = i + 1
             continue
         if not in_sq and not in_dq:
-            if ch == "(": depth_p = depth_p + 1
-            elif ch == ")": depth_p = depth_p - 1
-            elif ch == "[": depth_b = depth_b + 1
-            elif ch == "]": depth_b = depth_b - 1
-            elif ch == "{": depth_c = depth_c + 1
-            elif ch == "}": depth_c = depth_c - 1
-            elif depth_p == 0 and depth_b == 0 and depth_c == 0 and ch == target:
+            if b == 40: depth_p = depth_p + 1
+            elif b == 41: depth_p = depth_p - 1
+            elif b == 91: depth_b = depth_b + 1
+            elif b == 93: depth_b = depth_b - 1
+            elif b == 123: depth_c = depth_c + 1
+            elif b == 125: depth_c = depth_c - 1
+            elif depth_p == 0 and depth_b == 0 and depth_c == 0 and b == tb:
                 if not from_right:
                     return i
                 last = i
@@ -481,23 +636,23 @@ fn _ss_split_top_level_args(args_str: text) -> [text]:
     var i: i64 = 0
     val n = trimmed.byte_len()
     while i < n:
-        val ch = trimmed.substring(i, i + 1)
+        val b = trimmed.byte_at(i)
         if esc:
             esc = false
-        elif ch == "\\" and (in_sq or in_dq):
+        elif b == 92 and (in_sq or in_dq):
             esc = true
-        elif ch == "'" and not in_dq:
+        elif b == 39 and not in_dq:
             in_sq = not in_sq
-        elif ch == "\"" and not in_sq:
+        elif b == 34 and not in_sq:
             in_dq = not in_dq
         elif not in_sq and not in_dq:
-            if ch == "(": depth_p = depth_p + 1
-            elif ch == ")": depth_p = depth_p - 1
-            elif ch == "[": depth_b = depth_b + 1
-            elif ch == "]": depth_b = depth_b - 1
-            elif ch == "{": depth_c = depth_c + 1
-            elif ch == "}": depth_c = depth_c - 1
-            elif ch == "," and depth_p == 0 and depth_b == 0 and depth_c == 0:
+            if b == 40: depth_p = depth_p + 1
+            elif b == 41: depth_p = depth_p - 1
+            elif b == 91: depth_b = depth_b + 1
+            elif b == 93: depth_b = depth_b - 1
+            elif b == 123: depth_c = depth_c + 1
+            elif b == 125: depth_c = depth_c - 1
+            elif b == 44 and depth_p == 0 and depth_b == 0 and depth_c == 0:
                 out.push(trimmed.substring(start, i).trim())
                 start = i + 1
         i = i + 1
@@ -506,7 +661,7 @@ fn _ss_split_top_level_args(args_str: text) -> [text]:
 
 fn _ss_is_wrapped_parens(expr: text) -> bool:
     val n = expr.byte_len()
-    if n < 2 or expr.substring(0, 1) != "(" or expr.substring(n - 1, n) != ")":
+    if n < 2 or expr.byte_at(0) != 40 or expr.byte_at(n - 1) != 41:
         return false
     var depth: i64 = 0
     var in_sq = false
@@ -514,18 +669,18 @@ fn _ss_is_wrapped_parens(expr: text) -> bool:
     var esc = false
     var i: i64 = 0
     while i < n:
-        val ch = expr.substring(i, i + 1)
+        val b = expr.byte_at(i)
         if esc:
             esc = false
-        elif ch == "\\" and (in_sq or in_dq):
+        elif b == 92 and (in_sq or in_dq):
             esc = true
-        elif ch == "'" and not in_dq:
+        elif b == 39 and not in_dq:
             in_sq = not in_sq
-        elif ch == "\"" and not in_sq:
+        elif b == 34 and not in_sq:
             in_dq = not in_dq
         elif not in_sq and not in_dq:
-            if ch == "(": depth = depth + 1
-            elif ch == ")":
+            if b == 40: depth = depth + 1
+            elif b == 41:
                 depth = depth - 1
                 if depth == 0 and i < n - 1:
                     return false
@@ -536,18 +691,18 @@ fn _ss_is_quoted_literal(expr: text) -> bool:
     val n = expr.byte_len()
     if n < 2:
         return false
-    val q = expr.substring(0, 1)
-    if (q != "\"" and q != "'") or expr.substring(n - 1, n) != q:
+    val qb = expr.byte_at(0)
+    if (qb != 34 and qb != 39) or expr.byte_at(n - 1) != qb:
         return false
     var esc = false
     var i: i64 = 1
     while i < n - 1:
-        val ch = expr.substring(i, i + 1)
+        val b = expr.byte_at(i)
         if esc:
             esc = false
-        elif ch == "\\":
+        elif b == 92:
             esc = true
-        elif ch == q:
+        elif b == qb:
             return false
         i = i + 1
     not esc
@@ -557,41 +712,40 @@ fn _ss_split_postfix(expr: text) -> (text, text, text):
     val n = expr.byte_len()
     if n == 0:
         return ("", "", "")
-    val last = expr.substring(n - 1, n)
-    if last == ")":
+    val last_b = expr.byte_at(n - 1)
+    if last_b == 41:
         # Match opening '('
         var depth: i64 = 0
         var in_sq = false
         var in_dq = false
-        var esc = false
         var i: i64 = n - 1
         while i >= 0:
-            val ch = expr.substring(i, i + 1)
-            if ch == "'" and not in_dq:
+            val b = expr.byte_at(i)
+            if b == 39 and not in_dq:
                 in_sq = not in_sq
-            elif ch == "\"" and not in_sq:
+            elif b == 34 and not in_sq:
                 in_dq = not in_dq
             elif not in_sq and not in_dq:
-                if ch == ")": depth = depth + 1
-                elif ch == "(":
+                if b == 41: depth = depth + 1
+                elif b == 40:
                     depth = depth - 1
                     if depth == 0:
                         return (expr.substring(0, i).trim(), "call", expr.substring(i + 1, n - 1))
             i = i - 1
-    if last == "]":
+    if last_b == 93:
         var depth: i64 = 0
         var in_sq = false
         var in_dq = false
         var i: i64 = n - 1
         while i >= 0:
-            val ch = expr.substring(i, i + 1)
-            if ch == "'" and not in_dq:
+            val b = expr.byte_at(i)
+            if b == 39 and not in_dq:
                 in_sq = not in_sq
-            elif ch == "\"" and not in_sq:
+            elif b == 34 and not in_sq:
                 in_dq = not in_dq
             elif not in_sq and not in_dq:
-                if ch == "]": depth = depth + 1
-                elif ch == "[":
+                if b == 93: depth = depth + 1
+                elif b == 91:
                     depth = depth - 1
                     if depth == 0:
                         if i == 0:
@@ -605,12 +759,13 @@ fn _ss_split_postfix(expr: text) -> (text, text, text):
         # Distinguish decimal float literal like 3.14
         var only_digits = true
         var ri: i64 = 0
-        while ri < recv.byte_len():
-            if not _ss_is_digit(recv.substring(ri, ri + 1)):
+        val rlen = recv.byte_len()
+        while ri < rlen:
+            if not _ss_is_digit_byte(recv.byte_at(ri)):
                 only_digits = false
                 break
             ri = ri + 1
-        if only_digits and prop.byte_len() > 0 and _ss_is_digit(prop.substring(0, 1)):
+        if only_digits and prop.byte_len() > 0 and _ss_is_digit_byte(prop.byte_at(0)):
             return ("", "", "")
         return (recv, "prop", prop)
     ("", "", "")
@@ -712,6 +867,9 @@ pub class SimpleScriptDomVm:
     scroll_y: i64
     next_alloc_id: i64
     error: text
+    id_to_node_id: Dict<text, i64>
+    nid_to_node: Dict<i64, BeDomNode>
+    node_cache_valid: bool
 
 impl SimpleScriptDomVm:
     static fn new(console: ConsoleBuffer) -> SimpleScriptDomVm:
@@ -756,7 +914,10 @@ impl SimpleScriptDomVm:
             scroll_x: 0,
             scroll_y: 0,
             next_alloc_id: 100000,
-            error: ""
+            error: "",
+            id_to_node_id: {},
+            nid_to_node: {},
+            node_cache_valid: false
         )
 
     # reason: matches SimpleScriptExecutor.install_document_state document replacement flag
@@ -768,6 +929,9 @@ impl SimpleScriptDomVm:
             self.next_alloc_id = m
         self.dom_dirty = false
         self.structural_dirty = false
+        self.id_to_node_id = {}
+        self.nid_to_node = {}
+        self.node_cache_valid = false
         if replaces_document:
             self.title = ""
             self.title_dirty = false
@@ -965,25 +1129,68 @@ impl SimpleScriptDomVm:
         self.var_names.push(name)
         self.var_values.push(value)
 
-    fn _find_node(node_id: i64) -> BeDomNode?:
+    me _ensure_node_cache():
+        if self.node_cache_valid:
+            return
+        var id_map: Dict<text, i64> = {}
+        var nid_map: Dict<i64, BeDomNode> = {}
+        var stack: [BeDomNode] = [self.dom]
+        while stack.len() > 0:
+            val cur = stack.pop()
+            nid_map[cur.node_id] = cur
+            val id_val = be_dom_get_attr(cur, "id")
+            if id_val != "" and not id_map.contains_key(id_val):
+                id_map[id_val] = cur.node_id
+            var ci = cur.children.len() - 1
+            while ci >= 0:
+                stack.push(cur.children[ci])
+                ci = ci - 1
+        var si: i64 = 0
+        while si < self.staged_nodes.len():
+            var s_stack: [BeDomNode] = [self.staged_nodes[si]]
+            while s_stack.len() > 0:
+                val cur = s_stack.pop()
+                nid_map[cur.node_id] = cur
+                var sci = cur.children.len() - 1
+                while sci >= 0:
+                    s_stack.push(cur.children[sci])
+                    sci = sci - 1
+            si = si + 1
+        self.id_to_node_id = id_map
+        self.nid_to_node = nid_map
+        self.node_cache_valid = true
+
+    me _find_node(node_id: i64) -> BeDomNode?:
         if node_id < 0:
             return None
-        if val Some(live) = be_dom_find_by_node_id(self.dom, node_id):
-            return Some(live)
-        for staged in self.staged_nodes:
-            if val Some(found) = be_dom_find_by_node_id(staged, node_id):
-                return Some(found)
+        self._ensure_node_cache()
+        if self.nid_to_node.contains_key(node_id):
+            return Some(self.nid_to_node[node_id])
         None
 
     me _commit_node(node: BeDomNode):
-        if be_dom_find_by_node_id(self.dom, node.node_id).is_some():
-            self.dom = _ss_replace_node_by_id(self.dom, node)
+        if self.node_cache_valid and not self.nid_to_node.contains_key(node.node_id):
+            return
+        var ancestors: [BeDomNode] = []
+        val dom_res = _ss_replace_node_by_id_inner(self.dom, node, ancestors)
+        if dom_res.1:
+            self.dom = dom_res.0
             self.dom_dirty = true
+            if self.node_cache_valid:
+                self.nid_to_node[node.node_id] = node
+                for anc in ancestors:
+                    self.nid_to_node[anc.node_id] = anc
             return
         var i: i64 = 0
         while i < self.staged_nodes.len():
-            if be_dom_find_by_node_id(self.staged_nodes[i], node.node_id).is_some():
-                self.staged_nodes[i] = _ss_replace_node_by_id(self.staged_nodes[i], node)
+            var s_ancestors: [BeDomNode] = []
+            val st_res = _ss_replace_node_by_id_inner(self.staged_nodes[i], node, s_ancestors)
+            if st_res.1:
+                self.staged_nodes[i] = st_res.0
+                if self.node_cache_valid:
+                    self.nid_to_node[node.node_id] = node
+                    for anc in s_ancestors:
+                        self.nid_to_node[anc.node_id] = anc
                 return
             i = i + 1
 
@@ -1001,6 +1208,13 @@ impl SimpleScriptDomVm:
 
     me _set_element_text(node_id: i64, content: text):
         if val Some(node) = self._find_node(node_id):
+            var has_elem_child = false
+            var old_child_ids: [i64] = []
+            for oc in node.children:
+                if oc.tag_name != "#text":
+                    has_elem_child = true
+                    break
+                old_child_ids.push(oc.node_id)
             var next = node
             if next.tag_name == "#text":
                 next.data = content
@@ -1015,6 +1229,14 @@ impl SimpleScriptDomVm:
                 else:
                     next.children = [BeDomNode.text_node(self._alloc_id(), content)]
             self._commit_node(next)
+            if has_elem_child:
+                self.node_cache_valid = false
+            elif self.node_cache_valid and next.tag_name != "#text":
+                for ocid in old_child_ids:
+                    if self.nid_to_node.contains_key(ocid):
+                        self.nid_to_node.remove(ocid)
+                for nc in next.children:
+                    self.nid_to_node[nc.node_id] = nc
 
     me _set_element_inner_html(node_id: i64, html_frag: text):
         if val Some(node) = self._find_node(node_id):
@@ -1031,6 +1253,7 @@ impl SimpleScriptDomVm:
             val updated = be_dom_set_children(node, children)
             self._commit_node(updated)
             self.structural_dirty = true
+            self.node_cache_valid = false
 
     me _append_child(parent_id: i64, child_id: i64) -> SimpleScriptVal:
         if val Some(parent) = self._find_node(parent_id):
@@ -1052,6 +1275,7 @@ impl SimpleScriptDomVm:
                     next_children.push(updated_child)
                     self._commit_node(be_dom_set_children(fresh_parent, next_children))
                     self.structural_dirty = true
+                    self.node_cache_valid = false
                     return SimpleScriptVal.dom(child_id)
         SimpleScriptVal.none()
 
@@ -1083,6 +1307,7 @@ impl SimpleScriptDomVm:
                         next_children.push(updated_child)
                     self._commit_node(be_dom_set_children(fresh_parent, next_children))
                     self.structural_dirty = true
+                    self.node_cache_valid = false
                     return SimpleScriptVal.dom(child_id)
         SimpleScriptVal.none()
 
@@ -1094,41 +1319,52 @@ impl SimpleScriptDomVm:
                     kept.push(c)
             self._commit_node(be_dom_set_children(parent, kept))
             self.structural_dirty = true
+            self.node_cache_valid = false
             return SimpleScriptVal.dom(child_id)
         SimpleScriptVal.none()
 
     me _eval_string_literal(raw: text, mut frame: SimpleScriptExecFrame, depth: i64) -> text:
-        val q = raw.substring(0, 1)
+        val qb = raw.byte_at(0)
         val inner = raw.substring(1, raw.byte_len() - 1)
         var out = ""
+        var seg_start: i64 = 0
         var i: i64 = 0
         val n = inner.byte_len()
         while i < n:
-            val ch = inner.substring(i, i + 1)
-            if ch == "\\" and i + 1 < n:
-                val next_ch = inner.substring(i + 1, i + 2)
-                if next_ch == "n": out = out + "\n"
-                elif next_ch == "t": out = out + "\t"
-                elif next_ch == "r": out = out + "\r"
-                else: out = out + next_ch
+            val b = inner.byte_at(i)
+            if b == 92 and i + 1 < n:
+                if i > seg_start:
+                    out = out + inner.substring(seg_start, i)
+                val next_b = inner.byte_at(i + 1)
+                if next_b == 110: out = out + "\n"
+                elif next_b == 116: out = out + "\t"
+                elif next_b == 114: out = out + "\r"
+                else: out = out + inner.substring(i + 1, i + 2)
                 i = i + 2
+                seg_start = i
                 continue
-            if q == "\"" and ch == "{":
+            if qb == 34 and b == 123:
                 var depth_c: i64 = 1
                 var j: i64 = i + 1
                 while j < n and depth_c > 0:
-                    val c2 = inner.substring(j, j + 1)
-                    if c2 == "{": depth_c = depth_c + 1
-                    elif c2 == "}": depth_c = depth_c - 1
+                    val b2 = inner.byte_at(j)
+                    if b2 == 123: depth_c = depth_c + 1
+                    elif b2 == 125: depth_c = depth_c - 1
                     j = j + 1
                 if depth_c == 0:
+                    if i > seg_start:
+                        out = out + inner.substring(seg_start, i)
                     val sub_expr = inner.substring(i + 1, j - 1)
                     val v = self._eval_expr(sub_expr, frame, depth + 1)
                     out = out + v.as_text()
                     i = j
+                    seg_start = i
                     continue
-            out = out + ch
             i = i + 1
+        if seg_start == 0:
+            return inner
+        if n > seg_start:
+            out = out + inner.substring(seg_start, n)
         out
 
     me _call_fn_struct(f: SimpleScriptFn, args: [SimpleScriptVal], depth: i64) -> SimpleScriptVal:
@@ -1294,8 +1530,14 @@ impl SimpleScriptDomVm:
 
         if recv.kind == "global_document":
             if method == "getElementById" and args.len() >= 1:
-                if val Some(found) = be_dom_find_by_id(self.dom, args[0].as_text()):
-                    return SimpleScriptVal.dom(found.node_id)
+                val target_id = args[0].as_text()
+                if target_id == "":
+                    if val Some(found) = be_dom_find_by_id(self.dom, target_id):
+                        return SimpleScriptVal.dom(found.node_id)
+                    return SimpleScriptVal.none()
+                self._ensure_node_cache()
+                if self.id_to_node_id.contains_key(target_id):
+                    return SimpleScriptVal.dom(self.id_to_node_id[target_id])
                 return SimpleScriptVal.none()
             if method == "querySelector" and args.len() >= 1:
                 val list = be_dom_query_selector_all(self.dom, args[0].as_text())
@@ -1312,11 +1554,15 @@ impl SimpleScriptDomVm:
                 val nid = self._alloc_id()
                 val created = BeDomNode.element_with_id(nid, args[0].as_text().lower())
                 self.staged_nodes.push(created)
+                if self.node_cache_valid:
+                    self.nid_to_node[nid] = created
                 return SimpleScriptVal.dom(nid)
             if method == "createTextNode" and args.len() >= 1:
                 val nid = self._alloc_id()
                 val created = BeDomNode.text_node(nid, args[0].as_text())
                 self.staged_nodes.push(created)
+                if self.node_cache_valid:
+                    self.nid_to_node[nid] = created
                 return SimpleScriptVal.dom(nid)
             if method == "addEventListener" and args.len() >= 2:
                 val ev_type = args[0].as_text().trim().lower()
@@ -1438,15 +1684,21 @@ impl SimpleScriptDomVm:
                 return SimpleScriptVal.from_bool(false)
             if method == "setAttribute" and args.len() >= 2:
                 if val Some(n) = self._find_node(nid):
+                    val attr_k = args[0].as_text()
                     var next = n
-                    next.set_attr(args[0].as_text(), args[1].as_text())
+                    next.set_attr(attr_k, args[1].as_text())
                     self._commit_node(next)
+                    if attr_k == "id":
+                        self.node_cache_valid = false
                 return SimpleScriptVal.none()
             if method == "removeAttribute" and args.len() >= 1:
                 if val Some(n) = self._find_node(nid):
+                    val attr_k = args[0].as_text()
                     var next = n
-                    next.remove_attr(args[0].as_text())
+                    next.remove_attr(attr_k)
                     self._commit_node(next)
+                    if attr_k == "id":
+                        self.node_cache_valid = false
                 return SimpleScriptVal.none()
             if method == "appendChild" and args.len() >= 1:
                 return self._append_child(nid, args[0].node_id)
@@ -1887,6 +2139,9 @@ impl SimpleScriptDomVm:
                 if prop == "id":
                     val s = value.as_text()
                     if s == "": next.remove_attr("id") else: next.set_attr("id", s)
+                    self._commit_node(next)
+                    self.node_cache_valid = false
+                    return
                 elif prop == "className":
                     val s = value.as_text()
                     if s == "": next.remove_attr("class") else: next.set_attr("class", s)
@@ -1932,11 +2187,12 @@ impl SimpleScriptDomVm:
             var dp: i64 = 0
             var rp: i64 = -1
             var li: i64 = lp
-            while li < expr.byte_len():
-                val lc = expr.substring(li, li + 1)
-                if lc == "(":
+            val expr_blen = expr.byte_len()
+            while li < expr_blen:
+                val lb = expr.byte_at(li)
+                if lb == 40:
                     dp = dp + 1
-                elif lc == ")":
+                elif lb == 41:
                     dp = dp - 1
                     if dp == 0:
                         rp = li
@@ -1968,160 +2224,172 @@ impl SimpleScriptDomVm:
                     ))
                     return SimpleScriptVal.fn_ref(fn_idx, fname)
 
-        # Binary operators from lowest to highest precedence
-        val or_word_idx = _ss_find_top_level_op(expr, " or ")
-        val or_sym_idx = _ss_find_top_level_op(expr, "||")
-        var or_idx: i64 = -1
-        var or_len: i64 = 0
-        if or_word_idx > or_idx:
-            or_idx = or_word_idx
-            or_len = 4
-        if or_sym_idx > or_idx:
-            or_idx = or_sym_idx
-            or_len = 2
-        if or_idx >= 0:
-            val lv = self._eval_expr(expr.substring(0, or_idx), frame, depth + 1)
-            if lv.is_truthy():
-                return SimpleScriptVal.from_bool(true)
-            val rv = self._eval_expr(expr.substring(or_idx + or_len, expr.byte_len()), frame, depth + 1)
-            return SimpleScriptVal.from_bool(rv.is_truthy())
+        val op_mask = _ss_top_level_op_mask(expr)
 
-        val and_word_idx = _ss_find_top_level_op(expr, " and ")
-        val and_sym_idx = _ss_find_top_level_op(expr, "&&")
-        var and_idx: i64 = -1
-        var and_len: i64 = 0
-        if and_word_idx > and_idx:
-            and_idx = and_word_idx
-            and_len = 5
-        if and_sym_idx > and_idx:
-            and_idx = and_sym_idx
-            and_len = 2
-        if and_idx >= 0:
-            val lv = self._eval_expr(expr.substring(0, and_idx), frame, depth + 1)
-            if not lv.is_truthy():
-                return SimpleScriptVal.from_bool(false)
-            val rv = self._eval_expr(expr.substring(and_idx + and_len, expr.byte_len()), frame, depth + 1)
-            return SimpleScriptVal.from_bool(rv.is_truthy())
+        # Binary operators from lowest to highest precedence (guarded by op_mask)
+        if (op_mask & (SS_OP_OR_WORD | SS_OP_PIPE)) != 0:
+            val or_word_idx = if (op_mask & SS_OP_OR_WORD) != 0: _ss_find_top_level_op(expr, " or ") else: -1
+            val or_sym_idx = if (op_mask & SS_OP_PIPE) != 0: _ss_find_top_level_op(expr, "||") else: -1
+            var or_idx: i64 = -1
+            var or_len: i64 = 0
+            if or_word_idx > or_idx:
+                or_idx = or_word_idx
+                or_len = 4
+            if or_sym_idx > or_idx:
+                or_idx = or_sym_idx
+                or_len = 2
+            if or_idx >= 0:
+                val lv = self._eval_expr(expr.substring(0, or_idx), frame, depth + 1)
+                if lv.is_truthy():
+                    return SimpleScriptVal.from_bool(true)
+                val rv = self._eval_expr(expr.substring(or_idx + or_len, expr.byte_len()), frame, depth + 1)
+                return SimpleScriptVal.from_bool(rv.is_truthy())
 
-        val eq3_idx = _ss_find_top_level_op(expr, "===")
-        val ne3_idx = _ss_find_top_level_op(expr, "!==")
-        val eq_idx = _ss_find_top_level_op(expr, "==")
-        val ne_idx = _ss_find_top_level_op(expr, "!=")
-        val le_idx = _ss_find_top_level_op(expr, "<=")
-        val ge_idx = _ss_find_top_level_op(expr, ">=")
-        val lt_idx = _ss_find_top_level_op(expr, "<")
-        val gt_idx = _ss_find_top_level_op(expr, ">")
-        var cmp_idx: i64 = -1
-        var cmp_op = ""
-        if eq3_idx > cmp_idx:
-            cmp_idx = eq3_idx
-            cmp_op = "==="
-        if ne3_idx > cmp_idx:
-            cmp_idx = ne3_idx
-            cmp_op = "!=="
-        if eq_idx > cmp_idx:
-            cmp_idx = eq_idx
-            cmp_op = "=="
-        if ne_idx > cmp_idx:
-            cmp_idx = ne_idx
-            cmp_op = "!="
-        if le_idx > cmp_idx:
-            cmp_idx = le_idx
-            cmp_op = "<="
-        if ge_idx > cmp_idx:
-            cmp_idx = ge_idx
-            cmp_op = ">="
-        if lt_idx > cmp_idx and lt_idx != le_idx:
-            cmp_idx = lt_idx
-            cmp_op = "<"
-        if gt_idx > cmp_idx and gt_idx != ge_idx:
-            cmp_idx = gt_idx
-            cmp_op = ">"
-        if cmp_idx >= 0:
-            val lv = self._eval_expr(expr.substring(0, cmp_idx), frame, depth + 1)
-            val rv = self._eval_expr(expr.substring(cmp_idx + cmp_op.byte_len(), expr.byte_len()), frame, depth + 1)
-            if cmp_op == "==" or cmp_op == "===":
-                if lv.kind == "none" or rv.kind == "none":
-                    return SimpleScriptVal.from_bool(lv.kind == rv.kind)
-                if lv.kind == "bool" and rv.kind == "bool":
-                    return SimpleScriptVal.from_bool(lv.bool_val == rv.bool_val)
-                if (lv.kind == "int" or lv.kind == "float") and (rv.kind == "int" or rv.kind == "float"):
-                    return SimpleScriptVal.from_bool(lv.as_float() == rv.as_float())
-                return SimpleScriptVal.from_bool(lv.as_text() == rv.as_text())
-            if cmp_op == "!=" or cmp_op == "!==":
-                if lv.kind == "none" or rv.kind == "none":
-                    return SimpleScriptVal.from_bool(lv.kind != rv.kind)
-                if (lv.kind == "int" or lv.kind == "float") and (rv.kind == "int" or rv.kind == "float"):
-                    return SimpleScriptVal.from_bool(lv.as_float() != rv.as_float())
-                return SimpleScriptVal.from_bool(lv.as_text() != rv.as_text())
-            if cmp_op == "<": return SimpleScriptVal.from_bool(lv.as_float() < rv.as_float())
-            if cmp_op == "<=": return SimpleScriptVal.from_bool(lv.as_float() <= rv.as_float())
-            if cmp_op == ">": return SimpleScriptVal.from_bool(lv.as_float() > rv.as_float())
-            if cmp_op == ">=": return SimpleScriptVal.from_bool(lv.as_float() >= rv.as_float())
+        if (op_mask & (SS_OP_AND_WORD | SS_OP_AMP)) != 0:
+            val and_word_idx = if (op_mask & SS_OP_AND_WORD) != 0: _ss_find_top_level_op(expr, " and ") else: -1
+            val and_sym_idx = if (op_mask & SS_OP_AMP) != 0: _ss_find_top_level_op(expr, "&&") else: -1
+            var and_idx: i64 = -1
+            var and_len: i64 = 0
+            if and_word_idx > and_idx:
+                and_idx = and_word_idx
+                and_len = 5
+            if and_sym_idx > and_idx:
+                and_idx = and_sym_idx
+                and_len = 2
+            if and_idx >= 0:
+                val lv = self._eval_expr(expr.substring(0, and_idx), frame, depth + 1)
+                if not lv.is_truthy():
+                    return SimpleScriptVal.from_bool(false)
+                val rv = self._eval_expr(expr.substring(and_idx + and_len, expr.byte_len()), frame, depth + 1)
+                return SimpleScriptVal.from_bool(rv.is_truthy())
 
-        val add_idx = _ss_find_top_level_op(expr, "+")
-        val sub_idx = _ss_find_top_level_op(expr, "-")
-        if add_idx > 0 and add_idx > sub_idx:
-            val lv = self._eval_expr(expr.substring(0, add_idx), frame, depth + 1)
-            val rv = self._eval_expr(expr.substring(add_idx + 1, expr.byte_len()), frame, depth + 1)
-            if lv.kind == "text" or rv.kind == "text":
-                return SimpleScriptVal.from_text(lv.as_text() + rv.as_text())
-            if lv.kind == "float" or rv.kind == "float":
-                return SimpleScriptVal.from_float(lv.as_float() + rv.as_float())
-            return SimpleScriptVal.from_int(lv.as_int() + rv.as_int())
-        if sub_idx > 0 and sub_idx > add_idx:
-            val lv = self._eval_expr(expr.substring(0, sub_idx), frame, depth + 1)
-            val rv = self._eval_expr(expr.substring(sub_idx + 1, expr.byte_len()), frame, depth + 1)
-            if lv.kind == "float" or rv.kind == "float":
-                return SimpleScriptVal.from_float(lv.as_float() - rv.as_float())
-            return SimpleScriptVal.from_int(lv.as_int() - rv.as_int())
+        if (op_mask & (SS_OP_EQ | SS_OP_LT | SS_OP_GT)) != 0:
+            val has_eq = (op_mask & SS_OP_EQ) != 0
+            val has_bang = (op_mask & SS_OP_BANG) != 0
+            val has_lt = (op_mask & SS_OP_LT) != 0
+            val has_gt = (op_mask & SS_OP_GT) != 0
+            val eq3_idx = if has_eq: _ss_find_top_level_op(expr, "===") else: -1
+            val ne3_idx = if has_eq and has_bang: _ss_find_top_level_op(expr, "!==") else: -1
+            val eq_idx = if has_eq: _ss_find_top_level_op(expr, "==") else: -1
+            val ne_idx = if has_eq and has_bang: _ss_find_top_level_op(expr, "!=") else: -1
+            val le_idx = if has_eq and has_lt: _ss_find_top_level_op(expr, "<=") else: -1
+            val ge_idx = if has_eq and has_gt: _ss_find_top_level_op(expr, ">=") else: -1
+            val lt_idx = if has_lt: _ss_find_top_level_op(expr, "<") else: -1
+            val gt_idx = if has_gt: _ss_find_top_level_op(expr, ">") else: -1
+            var cmp_idx: i64 = -1
+            var cmp_op = ""
+            if eq3_idx > cmp_idx:
+                cmp_idx = eq3_idx
+                cmp_op = "==="
+            if ne3_idx > cmp_idx:
+                cmp_idx = ne3_idx
+                cmp_op = "!=="
+            if eq_idx > cmp_idx:
+                cmp_idx = eq_idx
+                cmp_op = "=="
+            if ne_idx > cmp_idx:
+                cmp_idx = ne_idx
+                cmp_op = "!="
+            if le_idx > cmp_idx:
+                cmp_idx = le_idx
+                cmp_op = "<="
+            if ge_idx > cmp_idx:
+                cmp_idx = ge_idx
+                cmp_op = ">="
+            if lt_idx > cmp_idx and lt_idx != le_idx:
+                cmp_idx = lt_idx
+                cmp_op = "<"
+            if gt_idx > cmp_idx and gt_idx != ge_idx:
+                cmp_idx = gt_idx
+                cmp_op = ">"
+            if cmp_idx >= 0:
+                val lv = self._eval_expr(expr.substring(0, cmp_idx), frame, depth + 1)
+                val rv = self._eval_expr(expr.substring(cmp_idx + cmp_op.byte_len(), expr.byte_len()), frame, depth + 1)
+                if cmp_op == "==" or cmp_op == "===":
+                    if lv.kind == "none" or rv.kind == "none":
+                        return SimpleScriptVal.from_bool(lv.kind == rv.kind)
+                    if lv.kind == "bool" and rv.kind == "bool":
+                        return SimpleScriptVal.from_bool(lv.bool_val == rv.bool_val)
+                    if (lv.kind == "int" or lv.kind == "float") and (rv.kind == "int" or rv.kind == "float"):
+                        return SimpleScriptVal.from_bool(lv.as_float() == rv.as_float())
+                    return SimpleScriptVal.from_bool(lv.as_text() == rv.as_text())
+                if cmp_op == "!=" or cmp_op == "!==":
+                    if lv.kind == "none" or rv.kind == "none":
+                        return SimpleScriptVal.from_bool(lv.kind != rv.kind)
+                    if (lv.kind == "int" or lv.kind == "float") and (rv.kind == "int" or rv.kind == "float"):
+                        return SimpleScriptVal.from_bool(lv.as_float() != rv.as_float())
+                    return SimpleScriptVal.from_bool(lv.as_text() != rv.as_text())
+                if cmp_op == "<": return SimpleScriptVal.from_bool(lv.as_float() < rv.as_float())
+                if cmp_op == "<=": return SimpleScriptVal.from_bool(lv.as_float() <= rv.as_float())
+                if cmp_op == ">": return SimpleScriptVal.from_bool(lv.as_float() > rv.as_float())
+                if cmp_op == ">=": return SimpleScriptVal.from_bool(lv.as_float() >= rv.as_float())
 
-        val mul_idx = _ss_find_top_level_op(expr, "*")
-        val div_idx = _ss_find_top_level_op(expr, "/")
-        val mod_idx = _ss_find_top_level_op(expr, "%")
-        var mul_pos: i64 = -1
-        var mul_op = ""
-        if mul_idx > mul_pos:
-            mul_pos = mul_idx
-            mul_op = "*"
-        if div_idx > mul_pos:
-            mul_pos = div_idx
-            mul_op = "/"
-        if mod_idx > mul_pos:
-            mul_pos = mod_idx
-            mul_op = "%"
-        if mul_pos > 0:
-            val lv = self._eval_expr(expr.substring(0, mul_pos), frame, depth + 1)
-            val rv = self._eval_expr(expr.substring(mul_pos + 1, expr.byte_len()), frame, depth + 1)
-            if mul_op == "*":
+        if (op_mask & (SS_OP_PLUS | SS_OP_MINUS)) != 0:
+            val add_idx = if (op_mask & SS_OP_PLUS) != 0: _ss_find_top_level_op(expr, "+") else: -1
+            val sub_idx = if (op_mask & SS_OP_MINUS) != 0: _ss_find_top_level_op(expr, "-") else: -1
+            if add_idx > 0 and add_idx > sub_idx:
+                val lv = self._eval_expr(expr.substring(0, add_idx), frame, depth + 1)
+                val rv = self._eval_expr(expr.substring(add_idx + 1, expr.byte_len()), frame, depth + 1)
+                if lv.kind == "text" or rv.kind == "text":
+                    return SimpleScriptVal.from_text(lv.as_text() + rv.as_text())
                 if lv.kind == "float" or rv.kind == "float":
-                    return SimpleScriptVal.from_float(lv.as_float() * rv.as_float())
-                return SimpleScriptVal.from_int(lv.as_int() * rv.as_int())
-            if mul_op == "/":
-                val denom = rv.as_float()
-                if denom == 0.0: return SimpleScriptVal.from_int(0)
-                if lv.kind == "int" and rv.kind == "int" and rv.as_int() != 0:
-                    return SimpleScriptVal.from_int(lv.as_int() / rv.as_int())
-                return SimpleScriptVal.from_float(lv.as_float() / denom)
-            val m = rv.as_int()
-            if m == 0: return SimpleScriptVal.from_int(0)
-            return SimpleScriptVal.from_int(lv.as_int() % m)
+                    return SimpleScriptVal.from_float(lv.as_float() + rv.as_float())
+                return SimpleScriptVal.from_int(lv.as_int() + rv.as_int())
+            if sub_idx > 0 and sub_idx > add_idx:
+                val lv = self._eval_expr(expr.substring(0, sub_idx), frame, depth + 1)
+                val rv = self._eval_expr(expr.substring(sub_idx + 1, expr.byte_len()), frame, depth + 1)
+                if lv.kind == "float" or rv.kind == "float":
+                    return SimpleScriptVal.from_float(lv.as_float() - rv.as_float())
+                return SimpleScriptVal.from_int(lv.as_int() - rv.as_int())
+
+        if (op_mask & (SS_OP_STAR | SS_OP_SLASH | SS_OP_PERCENT)) != 0:
+            val mul_idx = if (op_mask & SS_OP_STAR) != 0: _ss_find_top_level_op(expr, "*") else: -1
+            val div_idx = if (op_mask & SS_OP_SLASH) != 0: _ss_find_top_level_op(expr, "/") else: -1
+            val mod_idx = if (op_mask & SS_OP_PERCENT) != 0: _ss_find_top_level_op(expr, "%") else: -1
+            var mul_pos: i64 = -1
+            var mul_op = ""
+            if mul_idx > mul_pos:
+                mul_pos = mul_idx
+                mul_op = "*"
+            if div_idx > mul_pos:
+                mul_pos = div_idx
+                mul_op = "/"
+            if mod_idx > mul_pos:
+                mul_pos = mod_idx
+                mul_op = "%"
+            if mul_pos > 0:
+                val lv = self._eval_expr(expr.substring(0, mul_pos), frame, depth + 1)
+                val rv = self._eval_expr(expr.substring(mul_pos + 1, expr.byte_len()), frame, depth + 1)
+                if mul_op == "*":
+                    if lv.kind == "float" or rv.kind == "float":
+                        return SimpleScriptVal.from_float(lv.as_float() * rv.as_float())
+                    return SimpleScriptVal.from_int(lv.as_int() * rv.as_int())
+                if mul_op == "/":
+                    val denom = rv.as_float()
+                    if denom == 0.0: return SimpleScriptVal.from_int(0)
+                    if lv.kind == "int" and rv.kind == "int" and rv.as_int() != 0:
+                        return SimpleScriptVal.from_int(lv.as_int() / rv.as_int())
+                    return SimpleScriptVal.from_float(lv.as_float() / denom)
+                val m = rv.as_int()
+                if m == 0: return SimpleScriptVal.from_int(0)
+                return SimpleScriptVal.from_int(lv.as_int() % m)
 
         # Unary operators
         if expr.starts_with("not "):
             val inner = self._eval_expr(expr.substring(4, expr.byte_len()), frame, depth + 1)
             return SimpleScriptVal.from_bool(not inner.is_truthy())
-        if expr.starts_with("!"):
+        if expr.byte_at(0) == 33:
             val inner = self._eval_expr(expr.substring(1, expr.byte_len()), frame, depth + 1)
             return SimpleScriptVal.from_bool(not inner.is_truthy())
-        if expr.starts_with("-"):
+        if expr.byte_at(0) == 45:
             val inner = self._eval_expr(expr.substring(1, expr.byte_len()), frame, depth + 1)
             if inner.kind == "float":
                 return SimpleScriptVal.from_float(-inner.as_float())
             return SimpleScriptVal.from_int(-inner.as_int())
 
         # Literals
-        if _ss_is_quoted_literal(expr):
+        val first_ch_b = expr.byte_at(0)
+        if (first_ch_b == 34 or first_ch_b == 39) and _ss_is_quoted_literal(expr):
             return SimpleScriptVal.from_text(self._eval_string_literal(expr, frame, depth + 1))
         if expr == "true": return SimpleScriptVal.from_bool(true)
         if expr == "false": return SimpleScriptVal.from_bool(false)
@@ -2132,14 +2400,15 @@ impl SimpleScriptDomVm:
         if expr == "Math": return SimpleScriptVal.obj("global_math", -1)
         if expr == "event" or expr == "ev": return SimpleScriptVal.obj("event", -1)
 
-        if expr.starts_with("[") and expr.ends_with("]"):
+        val expr_last_b = expr.byte_at(expr.byte_len() - 1)
+        if first_ch_b == 91 and expr_last_b == 93:
             val inner_list = expr.substring(1, expr.byte_len() - 1).trim()
             var items: [SimpleScriptVal] = []
             for part in _ss_split_top_level_args(inner_list):
                 items.push(self._eval_expr(part, frame, depth + 1))
             return SimpleScriptVal.from_list(items)
 
-        if expr.starts_with("{") and expr.ends_with("}"):
+        if first_ch_b == 123 and expr_last_b == 125:
             val inner_map = expr.substring(1, expr.byte_len() - 1).trim()
             var mkeys: [text] = []
             var mvals: [SimpleScriptVal] = []
@@ -2154,84 +2423,85 @@ impl SimpleScriptDomVm:
                     mvals.push(v)
             return self._alloc_map(mkeys, mvals)
 
-        # Postfix calls / index / property access
-        val postfix = _ss_split_postfix(expr)
-        val recv_expr = postfix.0
-        val pkind = postfix.1
-        val payload = postfix.2
-        if pkind == "call":
-            val arg_exprs = _ss_split_top_level_args(payload)
-            val recv_post = _ss_split_postfix(recv_expr)
-            if recv_post.1 == "prop":
-                val obj = self._eval_expr(recv_post.0, frame, depth + 1)
-                if obj.kind == "map":
-                    val mval = self._map_get_key(obj.node_id, recv_post.2)
-                    if mval.kind == "fn":
-                        var margs: [SimpleScriptVal] = []
-                        for ae in arg_exprs:
-                            margs.push(self._eval_expr(ae, frame, depth + 1))
-                        return self._call_fn_index(mval.int_val, margs, depth + 1)
-                return self._eval_call(obj, recv_post.0, recv_post.2, arg_exprs, frame, depth + 1)
-            # Standalone global or closure variable call
-            var args: [SimpleScriptVal] = []
-            for ae in arg_exprs:
-                args.push(self._eval_expr(ae, frame, depth + 1))
-            if recv_expr == "console_log" or recv_expr == "print":
-                var parts: [text] = []
-                for a in args:
-                    parts.push(a.as_text())
-                self._log(parts.join(" "))
+        # Postfix calls / index / property access (skip scan if no '(', '[', '.' at top level)
+        if (op_mask & (SS_OP_LPAREN | SS_OP_LBRACK | SS_OP_DOT)) != 0:
+            val postfix = _ss_split_postfix(expr)
+            val recv_expr = postfix.0
+            val pkind = postfix.1
+            val payload = postfix.2
+            if pkind == "call":
+                val arg_exprs = _ss_split_top_level_args(payload)
+                val recv_post = _ss_split_postfix(recv_expr)
+                if recv_post.1 == "prop":
+                    val obj = self._eval_expr(recv_post.0, frame, depth + 1)
+                    if obj.kind == "map":
+                        val mval = self._map_get_key(obj.node_id, recv_post.2)
+                        if mval.kind == "fn":
+                            var margs: [SimpleScriptVal] = []
+                            for ae in arg_exprs:
+                                margs.push(self._eval_expr(ae, frame, depth + 1))
+                            return self._call_fn_index(mval.int_val, margs, depth + 1)
+                    return self._eval_call(obj, recv_post.0, recv_post.2, arg_exprs, frame, depth + 1)
+                # Standalone global or closure variable call
+                var args: [SimpleScriptVal] = []
+                for ae in arg_exprs:
+                    args.push(self._eval_expr(ae, frame, depth + 1))
+                if recv_expr == "console_log" or recv_expr == "print":
+                    var parts: [text] = []
+                    for a in args:
+                        parts.push(a.as_text())
+                    self._log(parts.join(" "))
+                    return SimpleScriptVal.none()
+                if recv_expr == "clamp" and args.len() >= 3:
+                    val v = args[0].as_float()
+                    val lo = args[1].as_float()
+                    val hi = args[2].as_float()
+                    val clamped = if v < lo: lo elif v > hi: hi else: v
+                    if args[0].kind == "int" and args[1].kind == "int" and args[2].kind == "int":
+                        return SimpleScriptVal.from_int(clamped.to_i64())
+                    return SimpleScriptVal.from_float(clamped)
+                if recv_expr == "min" and args.len() >= 2:
+                    val a = args[0].as_float()
+                    val b = args[1].as_float()
+                    if args[0].kind == "int" and args[1].kind == "int":
+                        return SimpleScriptVal.from_int(if a < b: args[0].as_int() else: args[1].as_int())
+                    return SimpleScriptVal.from_float(if a < b: a else: b)
+                if recv_expr == "max" and args.len() >= 2:
+                    val a = args[0].as_float()
+                    val b = args[1].as_float()
+                    if args[0].kind == "int" and args[1].kind == "int":
+                        return SimpleScriptVal.from_int(if a > b: args[0].as_int() else: args[1].as_int())
+                    return SimpleScriptVal.from_float(if a > b: a else: b)
+                if (recv_expr == "int" or recv_expr == "parseInt") and args.len() >= 1:
+                    return SimpleScriptVal.from_int(args[0].as_int())
+                if (recv_expr == "float" or recv_expr == "parseFloat") and args.len() >= 1:
+                    if args[0].kind == "text":
+                        if val Some(nv) = _ss_parse_number_literal(args[0].as_text()):
+                            return nv
+                    return SimpleScriptVal.from_float(args[0].as_float())
+                if (recv_expr == "str" or recv_expr == "String" or recv_expr == "to_text") and args.len() >= 1:
+                    return SimpleScriptVal.from_text(args[0].as_text())
+                if val Some(fn_v) = self._get_var(frame, recv_expr):
+                    if fn_v.kind == "fn":
+                        return self._call_fn_index(fn_v.int_val, args, depth + 1)
+                return self._call_user_fn(recv_expr, args, depth + 1)
+            if pkind == "index":
+                val arr = self._eval_expr(recv_expr, frame, depth + 1)
+                val key_v = self._eval_expr(payload, frame, depth + 1)
+                if arr.kind == "list":
+                    val idx = key_v.as_int()
+                    if idx >= 0 and idx < arr.items.len():
+                        return arr.items[idx]
+                elif arr.kind == "map":
+                    return self._map_get_key(arr.node_id, key_v.as_text())
+                elif arr.kind == "text":
+                    val idx = key_v.as_int()
+                    if idx >= 0 and idx < arr.text_val.len().to_i64():
+                        return SimpleScriptVal.from_text(arr.text_val.substring(idx, idx + 1))
                 return SimpleScriptVal.none()
-            if recv_expr == "clamp" and args.len() >= 3:
-                val v = args[0].as_float()
-                val lo = args[1].as_float()
-                val hi = args[2].as_float()
-                val clamped = if v < lo: lo elif v > hi: hi else: v
-                if args[0].kind == "int" and args[1].kind == "int" and args[2].kind == "int":
-                    return SimpleScriptVal.from_int(clamped.to_i64())
-                return SimpleScriptVal.from_float(clamped)
-            if recv_expr == "min" and args.len() >= 2:
-                val a = args[0].as_float()
-                val b = args[1].as_float()
-                if args[0].kind == "int" and args[1].kind == "int":
-                    return SimpleScriptVal.from_int(if a < b: args[0].as_int() else: args[1].as_int())
-                return SimpleScriptVal.from_float(if a < b: a else: b)
-            if recv_expr == "max" and args.len() >= 2:
-                val a = args[0].as_float()
-                val b = args[1].as_float()
-                if args[0].kind == "int" and args[1].kind == "int":
-                    return SimpleScriptVal.from_int(if a > b: args[0].as_int() else: args[1].as_int())
-                return SimpleScriptVal.from_float(if a > b: a else: b)
-            if (recv_expr == "int" or recv_expr == "parseInt") and args.len() >= 1:
-                return SimpleScriptVal.from_int(args[0].as_int())
-            if (recv_expr == "float" or recv_expr == "parseFloat") and args.len() >= 1:
-                if args[0].kind == "text":
-                    if val Some(nv) = _ss_parse_number_literal(args[0].as_text()):
-                        return nv
-                return SimpleScriptVal.from_float(args[0].as_float())
-            if (recv_expr == "str" or recv_expr == "String" or recv_expr == "to_text") and args.len() >= 1:
-                return SimpleScriptVal.from_text(args[0].as_text())
-            if val Some(fn_v) = self._get_var(frame, recv_expr):
-                if fn_v.kind == "fn":
-                    return self._call_fn_index(fn_v.int_val, args, depth + 1)
-            return self._call_user_fn(recv_expr, args, depth + 1)
-        if pkind == "index":
-            val arr = self._eval_expr(recv_expr, frame, depth + 1)
-            val key_v = self._eval_expr(payload, frame, depth + 1)
-            if arr.kind == "list":
-                val idx = key_v.as_int()
-                if idx >= 0 and idx < arr.items.len():
-                    return arr.items[idx]
-            elif arr.kind == "map":
-                return self._map_get_key(arr.node_id, key_v.as_text())
-            elif arr.kind == "text":
-                val idx = key_v.as_int()
-                if idx >= 0 and idx < arr.text_val.len().to_i64():
-                    return SimpleScriptVal.from_text(arr.text_val.substring(idx, idx + 1))
-            return SimpleScriptVal.none()
-        if pkind == "prop":
-            val obj = self._eval_expr(recv_expr, frame, depth + 1)
-            return self._get_prop(obj, payload)
+            if pkind == "prop":
+                val obj = self._eval_expr(recv_expr, frame, depth + 1)
+                return self._get_prop(obj, payload)
 
         # Numeric literal?
         if val Some(nv) = _ss_parse_number_literal(expr):
@@ -2259,15 +2529,36 @@ impl SimpleScriptDomVm:
 
         var op = "="
         var op_pos: i64 = -1
-        for cop in ["+=", "-=", "*=", "/=", "%="]:
-            val p = _ss_find_top_level_op(s, cop)
-            if p > 0:
-                op = cop
-                op_pos = p
-                break
-        if op_pos < 0:
-            op_pos = _ss_find_top_level_char(s, "=", false)
-            op = "="
+        val s_mask = _ss_top_level_op_mask(s)
+        if (s_mask & SS_OP_EQ) != 0:
+            if (s_mask & SS_OP_PLUS) != 0:
+                val p = _ss_find_top_level_op(s, "+=")
+                if p > 0:
+                    op = "+="
+                    op_pos = p
+            if op_pos < 0 and (s_mask & SS_OP_MINUS) != 0:
+                val p = _ss_find_top_level_op(s, "-=")
+                if p > 0:
+                    op = "-="
+                    op_pos = p
+            if op_pos < 0 and (s_mask & SS_OP_STAR) != 0:
+                val p = _ss_find_top_level_op(s, "*=")
+                if p > 0:
+                    op = "*="
+                    op_pos = p
+            if op_pos < 0 and (s_mask & SS_OP_SLASH) != 0:
+                val p = _ss_find_top_level_op(s, "/=")
+                if p > 0:
+                    op = "/="
+                    op_pos = p
+            if op_pos < 0 and (s_mask & SS_OP_PERCENT) != 0:
+                val p = _ss_find_top_level_op(s, "%=")
+                if p > 0:
+                    op = "%="
+                    op_pos = p
+            if op_pos < 0:
+                op_pos = _ss_find_top_level_char(s, "=", false)
+                op = "="
         if op_pos <= 0:
             return
         val lhs = s.substring(0, op_pos).trim()
@@ -2520,16 +2811,23 @@ impl SimpleScriptDomVm:
                 idx = idx + 1
                 continue
 
-            if line.starts_with("val ") or line.starts_with("var ") or _ss_find_top_level_char(line, "=", false) > 0:
-                val eq_pos = _ss_find_top_level_char(line, "=", false)
-                val eq2 = _ss_find_top_level_op(line, "==")
-                val eq3 = _ss_find_top_level_op(line, "===")
-                val ne2 = _ss_find_top_level_op(line, "!=")
-                val ne3 = _ss_find_top_level_op(line, "!==")
-                val le = _ss_find_top_level_op(line, "<=")
-                val ge = _ss_find_top_level_op(line, ">=")
-                val is_cmp_eq = eq_pos >= 0 and (eq_pos == eq2 or eq_pos == eq3 or (ne2 >= 0 and eq_pos == ne2 + 1) or (ne3 >= 0 and eq_pos == ne3 + 1) or (le >= 0 and eq_pos == le + 1) or (ge >= 0 and eq_pos == ge + 1))
-                if line.starts_with("val ") or line.starts_with("var ") or (eq_pos > 0 and not is_cmp_eq):
+            val stmt_has_decl = line.starts_with("val ") or line.starts_with("var ")
+            val stmt_mask = if stmt_has_decl: SS_OP_EQ else: _ss_top_level_op_mask(line)
+            if stmt_has_decl or (stmt_mask & SS_OP_EQ) != 0:
+                val eq_pos = if stmt_has_decl: -1 else: _ss_find_top_level_char(line, "=", false)
+                var is_cmp_eq = false
+                if eq_pos >= 0:
+                    val eq_next_eq = eq_pos + 1 < line.byte_len() and line.byte_at(eq_pos + 1) == 61
+                    val eq_prev_b = if eq_pos > 0: line.byte_at(eq_pos - 1) else: -1
+                    if eq_next_eq or eq_prev_b == 61 or eq_prev_b == 33 or eq_prev_b == 60 or eq_prev_b == 62:
+                        val eq2 = _ss_find_top_level_op(line, "==")
+                        val eq3 = _ss_find_top_level_op(line, "===")
+                        val ne2 = _ss_find_top_level_op(line, "!=")
+                        val ne3 = _ss_find_top_level_op(line, "!==")
+                        val le = _ss_find_top_level_op(line, "<=")
+                        val ge = _ss_find_top_level_op(line, ">=")
+                        is_cmp_eq = (eq_pos == eq2 or eq_pos == eq3 or (ne2 >= 0 and eq_pos == ne2 + 1) or (ne3 >= 0 and eq_pos == ne3 + 1) or (le >= 0 and eq_pos == le + 1) or (ge >= 0 and eq_pos == ge + 1))
+                if stmt_has_decl or (eq_pos > 0 and not is_cmp_eq):
                     self._exec_assignment(line, frame, depth + 1)
                     idx = idx + 1
                     continue

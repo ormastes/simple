@@ -71,6 +71,7 @@ use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_SEMANTICS_VERSION,
 use std.common.crypto.sha256.{sha256_text}
 use std.gpu.engine2d.backend_capability.{BackendCapability, backend_capability_default}
 use std.gc_async_mut.gpu.engine2d_host_io.{env_get, platform_name, file_exists, file_read_bytes_result}
+use std.nogc_sync_mut.text_layout.font_types.{FONT_RENDER_MAX_SIZE_PX}
 use std.gc_async_mut.text_layout.font_renderer.{
     FontCacheStats, FontGlyphRun, FontRenderBatch, FontRenderConfig, FontRenderQuad, FontRenderer,
     FontExecutionPolicy,
@@ -99,6 +100,7 @@ use std.gc_async_mut.gpu.engine2d.vulkan_context_admission.{
     vulkan_context_admission_without_backend
 }
 use std.common.encoding.sfnt.{OtFont, OtTable}
+use std.common.encoding.sfnt_kern.{sfnt_blob_line_metric_units, sfnt_line_metric_units_ascent_descent_px}
 use std.common.encoding.sfnt_glyf.{
     SFNT_GLYF_MOVE, SFNT_GLYF_LINE, SFNT_GLYF_QUAD, SFNT_GLYF_CLOSE,
     SfntGlyfCommand, SfntGlyfOutline,
@@ -578,6 +580,9 @@ var _viable_auto_backend_cache: text = ""
 # ============================================================================
 
 val _E2D_SFNT_CACHE_CAP: i64 = 4
+# Side of one atlas tile pass (`_draw_text_atlas_tiles`); a tile plus its
+# padding fits the 1024 px glyph atlas with room for any run position.
+val _E2D_ATLAS_TILE_PX: i32 = 512
 val _E2D_TAG_HEAD: u32 = 1751474532u32
 val _E2D_TAG_HHEA: u32 = 1751672161u32
 val _E2D_TAG_HMTX: u32 = 1752003704u32
@@ -3479,7 +3484,7 @@ class Engine2D with DrawIrRenderTarget:
         val font_size: i32 = (points * dpi + 36) / 72
         if font_size <= 0:
             return false
-        if font_size > 512:
+        if font_size > FONT_RENDER_MAX_SIZE_PX:
             return false
         self.last_font_size_is_100 = font_size == 100
         val config = FontRenderConfig(
@@ -3551,10 +3556,52 @@ class Engine2D with DrawIrRenderTarget:
         fonts.stage_text_with_advances_configured(text_val, advance_widths, color, config, pen_origin_milli, size_milli, letter_milli, word_milli)
         self._install_active_fonts(fonts)
         self._font_batch_receipt("text-advances", text_val.len())
-        val advances_drawn = self._draw_font_batch_staged(x, y, plan)
+        var advances_drawn = self._draw_font_batch_staged(x, y, plan)
+        if not advances_drawn and self.font_owner.active[0].staged_overflowed_atlas():
+            advances_drawn = self._draw_text_atlas_tiles(x, y, text_val, advance_widths, color, config, plan, pen_origin_milli, size_milli, letter_milli, word_milli)
         if not advances_drawn:
             print("[e2d-batch] advances-draw-failed text='{text_val}' advances={advance_widths.len()} batch_valid={self.font_owner.active[0].staged_valid} quads={self.font_owner.active[0].staged_quads.len()}")
         advances_drawn
+
+    # A run whose glyphs do not fit one glyph atlas (a glyph above ~1000
+    # device px, or a long run of large glyphs) is drawn in atlas tiles
+    # instead of being dropped: the run is staged ONCE as a tile plan (every
+    # glyph quad at the pen the run would get, no atlas cells), then each
+    # pass emits one window of at most _E2D_ATLAS_TILE_PX square of one plan
+    # glyph on a fresh atlas. The glyphs are their phase-0 cells (a
+    # quarter-phase cell is a whole glyph). Plan entries are the staged
+    # quads, so a ligature or non-ASCII run tiles the glyph it laid out.
+    # bug=web_render_glyph_run_over_512_device_px_not_painted_2026-11-28
+    # bug=web_render_huge_font_caps_not_unified_and_tile_cost_2026-11-29
+    me _draw_text_atlas_tiles(x: i32, y: i32, text_val: text, advance_widths: [i32], color: u32, config: FontRenderConfig, plan: [text], pen_origin_milli: i64, size_milli: i64, letter_milli: i64, word_milli: i64) -> bool:
+        var plan_fonts: FontRenderer = self.font_owner.active[0]
+        val entries = plan_fonts.stage_atlas_tile_plan(text_val, advance_widths, color, config, pen_origin_milli, size_milli, letter_milli, word_milli)
+        self._install_active_fonts(plan_fonts)
+        var drawn_any = false
+        var gi: i64 = 0
+        while gi < entries:
+            var fonts: FontRenderer = self.font_owner.active[0]
+            val glyph_w = fonts.atlas_tile_plan_width(gi)
+            val glyph_h = fonts.atlas_tile_plan_height(gi)
+            self._install_active_fonts(fonts)
+            var ty: i32 = 0
+            while ty < glyph_h:
+                var tx: i32 = 0
+                while tx < glyph_w:
+                    var tile_fonts: FontRenderer = self.font_owner.active[0]
+                    val staged = tile_fonts.stage_atlas_tile(gi, tx, ty, _E2D_ATLAS_TILE_PX, _E2D_ATLAS_TILE_PX)
+                    self._install_active_fonts(tile_fonts)
+                    if staged:
+                        self._font_batch_receipt("text-atlas-tile", text_val.len())
+                        if self._draw_font_batch_staged(x, y, plan):
+                            drawn_any = true
+                    tx = tx + _E2D_ATLAS_TILE_PX
+                ty = ty + _E2D_ATLAS_TILE_PX
+            gi = gi + 1
+        var done_fonts: FontRenderer = self.font_owner.active[0]
+        done_fonts.clear_atlas_tile()
+        self._install_active_fonts(done_fonts)
+        drawn_any
 
     me draw_shaped_text(x: i32, y: i32, glyph_run: DrawIrGlyphRunPayload, color: u32, font_size: i32) -> bool:
         """Draw a semantic shaped run through the canonical selected face."""
@@ -3955,9 +4002,19 @@ class Engine2D with DrawIrRenderTarget:
         """
         if self.font_owner.active.len() > 0:
             val fonts: FontRenderer = self.font_owner.active[0]
-            if fonts.has_sffi_ttf() and font_size > 0 and font_size <= 512:
+            if fonts.has_sffi_ttf() and font_size > 0 and font_size <= FONT_RENDER_MAX_SIZE_PX:
                     val text_width = fonts.measure_text_width(text_val, font_size)
                     var line_height = fonts.horizontal_line_metric(font_size, 3)
+                    if line_height <= 0:
+                        # The rasterizer reports no line metric (it answers
+                        # 0 for the selected outline face): take the content
+                        # area from that face, ascent + descent each rounded,
+                        # which is Chrome 159's inline background height at
+                        # every size (Liberation Sans 16/40/64/160/600 px:
+                        # 17/44/72/179/670; huge_font_caps_unified spec).
+                        val ad = sfnt_line_metric_units_ascent_descent_px(sfnt_blob_line_metric_units(fonts.selected_outline_blob), font_size as i64)
+                        if ad.len() == 2:
+                            line_height = (ad[0] + ad[1]) as i32
                     self._install_active_fonts(fonts)
                     if line_height <= 0:
                         line_height = font_size

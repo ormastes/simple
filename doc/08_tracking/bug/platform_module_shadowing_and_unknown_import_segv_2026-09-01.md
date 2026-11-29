@@ -178,3 +178,9 @@ de-collide by merging `host_os`/`host_arch`/`resolve_command` into
 `platform/__init__.spl`, pick ONE `exe_ext`/`lib_ext` owner (the `target_ext`
 seam looks load-bearing for cross-target baking), and only then delete
 `platform.spl`. Until then the shadowing pair is latent, not active.
+
+---
+
+## Disposition 2026-11-29 (p3-wd) — STAYS OPEN, blocked
+
+No change; Defect 1 needs stage-2 native verification (exe_ext/lib_ext owner choice) before either module is deleted.

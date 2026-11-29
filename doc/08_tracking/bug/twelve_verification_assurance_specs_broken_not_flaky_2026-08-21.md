@@ -1,6 +1,6 @@
 # 12 verification/assurance specs are stably broken, not flaky — and one is a parser defect
 
-Status: OPEN
+Status: FIXED 2026-11-28 (lane p3-we)
 Found: 2026-08-21
 Area: `test/01_unit/compiler/verification/`, `test/01_unit/compiler/assurance/`,
 `src/compiler/00.common/assurance/`
@@ -142,3 +142,19 @@ in this lane's PR, most of the rest self-greened:
   class), lean_block_integration (`LeanBlock.namespace` field), unsupported_construct
   (14/15), verification_diagnostics (`method 'format' on dict`). Stand as recorded —
   compiler-behavior dependent per the record's caveat.
+
+## Addendum 2026-11-28 — lane p3-we (seed simple-local-20261127l.exe, `--mode=interpreter --no-cache --no-session-daemon`)
+
+Re-run at release/1.0.0 tip: all 12 are now green except the two fixed here.
+- formal_delivery_gates 6/6, sha512_integrity_receipt 3/3, lean_block_integration 10/10,
+  unsupported_construct 15/15 — self-greened (parser / compiler fixes since 08-21).
+- verification_diagnostics 4/5 -> 5/5: spec called `diag.ffi_in_verified_error`; the helper
+  was renamed `sffi_in_verified_error` (message text is "SFFI call ..."). Genuinely stale
+  spec name, assertion (`V-UNSAFE-003`) unchanged.
+- lean_workflow 7/9 -> 9/9: (a) `write_regenerated_files` refuses to overwrite an existing
+  unmarked file, and the spec's `/tmp/simple-lean-workflow-*` dirs persisted between runs
+  (second run wrote nothing) — specs now `dir_remove_all` first; (b) strict-checker example
+  read `{temp_root}/Demo.lean` but the file is written to `written[0]`, and asserted a
+  nonexistent `checker.ProofStatus.Failed` while `status` is a `LeanResult` — now asserts
+  `LeanResult.ProofError("sorry found in proof")` plus the unchanged sorry_count/message checks.
+Status: FIXED.

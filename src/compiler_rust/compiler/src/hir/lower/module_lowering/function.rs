@@ -526,6 +526,24 @@ impl Lowerer {
     /// doc: seed_jit_u8_array_into_i64_array_param_reads_zero_2026-11-27,
     /// u8_array_into_word_array_unchecked_slots_2026-11-28
     pub(crate) fn reject_array_element_mismatch(&self, expected: TypeId, value: &HirExpr, slot: &str) -> LowerResult<()> {
+        let result = self.reject_array_element_mismatch_unlocated(expected, value, slot);
+        self.locate_in_function(result)
+    }
+
+    /// Append the defining module and the enclosing function's line to an
+    /// `Unsupported` diagnostic raised without a statement span (`HirExpr`
+    /// carries none), so the error names source rather than only the spec.
+    pub(crate) fn locate_in_function(&self, result: LowerResult<()>) -> LowerResult<()> {
+        result.map_err(|error| match (error, self.current_function_line) {
+            (LowerError::Unsupported(message), Some(line)) => LowerError::Unsupported(format!(
+                "{message} ({}, in function at line {line})",
+                self.body_diagnostic_file()
+            )),
+            (other, _) => other,
+        })
+    }
+
+    fn reject_array_element_mismatch_unlocated(&self, expected: TypeId, value: &HirExpr, slot: &str) -> LowerResult<()> {
         // Same type, a scalar, or a flat literal: nothing to reject. Checked
         // before any other lookup, since this runs on every typed slot. A
         // literal is looked into even when it took the slot's type, since
@@ -548,7 +566,7 @@ impl Lowerer {
         slot: &str,
         line: usize,
     ) -> LowerResult<()> {
-        self.reject_array_element_mismatch(expected, value, slot).map_err(|error| match error {
+        self.reject_array_element_mismatch_unlocated(expected, value, slot).map_err(|error| match error {
             LowerError::Unsupported(message) => {
                 LowerError::Unsupported(format!("{message} ({}, line {line})", self.body_diagnostic_file()))
             }
@@ -669,7 +687,7 @@ impl Lowerer {
                 None => (i, row.get(i).and_then(|p| p.as_ref())),
             };
             if let Some(want) = want {
-                self.reject_u8_array_into(want, arg, &format!("argument {} of `{callee}`", index + 1))?;
+                self.locate_in_function(self.reject_u8_array_into(want, arg, &format!("argument {} of `{callee}`", index + 1)))?;
             }
         }
         Ok(())
@@ -691,7 +709,7 @@ impl Lowerer {
             return Ok(());
         }
         let slot = format!("element type of the receiver of `{method}`");
-        self.reject_u8_array_into(&WordArraySlot { name: String::new(), depth, leaf }, value, &slot)
+        self.locate_in_function(self.reject_u8_array_into(&WordArraySlot { name: String::new(), depth, leaf }, value, &slot))
     }
 
     /// `T?` returned where a concrete scalar is declared. The seed's Option

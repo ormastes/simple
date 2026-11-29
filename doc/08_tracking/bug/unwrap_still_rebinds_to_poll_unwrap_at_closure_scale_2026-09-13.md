@@ -273,3 +273,9 @@ Concur with the most recent in-record triage; no fresh reproduction attempted
 and owner unchanged.
 Residual rebind counting needs a rebuilt Stage 2 candidate and disassembly on
 the producer lane; none of that is constructible on this Windows seed lane.
+
+---
+
+## Disposition 2026-11-29 (p3-wd) — STAYS OPEN, blocked
+
+Not attempted: leading hypothesis is in seed mangle.rs; acceptance needs a fresh Stage-2 candidate and bl-edge count.

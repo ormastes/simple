@@ -1,0 +1,107 @@
+#!/bin/sh
+# Package an OVMF-bootable x86_64 VirtIO-GPU capset probe disk image for
+# scripts/check/check-virtio-gpu-capset-qemu.shs.
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+cd "$ROOT"
+
+ENTRY="examples/09_embedded/simple_os/arch/x86_64/virtio_gpu_capset_probe_entry.spl"
+LINKER="examples/09_embedded/simple_os/arch/x86_64/linker_128mb.ld"
+KERNEL="${KERNEL:-build/os/simpleos_x86_64_virtio_gpu_capset_probe.elf}"
+DISK_IMAGE="${SIMPLEOS_VIRTIO_GPU_GUEST_IMAGE:-build/os/simpleos_x86_64_virtio_gpu_capset_probe.img}"
+WORK="${WORK:-build/os/virtio_gpu_capset_probe}"
+CACHE="$WORK/kcache"
+PLAN_ONLY=0
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --plan) PLAN_ONLY=1 ;;
+        --help|-h)
+            echo "Usage: sh scripts/os/build_virtio_gpu_capset_probe_image.shs [--plan]"
+            exit 0
+            ;;
+        *)
+            echo "error: unknown option '$1'" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+[ -f "$ENTRY" ] || { echo "error: missing probe entry: $ENTRY" >&2; exit 1; }
+[ -f "$LINKER" ] || { echo "error: missing linker script: $LINKER" >&2; exit 1; }
+
+if [ "$PLAN_ONLY" -eq 1 ]; then
+    echo "entry=$ENTRY"
+    echo "linker=$LINKER"
+    echo "target=x86_64-unknown-none"
+    echo "kernel=$KERNEL"
+    echo "image=$DISK_IMAGE"
+    echo "boot_chain=ovmf-pflash->grub-efi->multiboot1"
+    exit 0
+fi
+
+for cmd in grub-mkstandalone mkfs.vfat mmd mcopy truncate dd; do
+    command -v "$cmd" >/dev/null 2>&1 || { echo "error: missing packaging tool: $cmd" >&2; exit 1; }
+done
+
+. "$ROOT/scripts/lib/simple-compiler-select.shs"
+COMPILER=$(simple_compiler_select --root "$ROOT" --builder-target x86_64-unknown-none) \
+    || { echo "error: no provenance-admitted pure-Simple compiler found for x86_64-unknown-none" >&2; exit 1; }
+
+mkdir -p "$WORK" "$CACHE" "$(dirname -- "$KERNEL")" "$(dirname -- "$DISK_IMAGE")" build/os/generated/generated
+cat > build/os/generated/generated/simpleos_log_config.spl <<'SPL'
+val SIMPLEOS_LOG_COMPILED: bool = false
+
+fn simpleos_log_compile_enabled() -> bool:
+    SIMPLEOS_LOG_COMPILED
+
+fn simpleos_log_compile_mode_name() -> text:
+    if SIMPLEOS_LOG_COMPILED:
+        return "on"
+    "off"
+SPL
+
+OBJCOPY_PREFIX=""
+for d in /usr/lib/llvm-20/bin /usr/lib/llvm-19/bin /usr/lib/llvm-18/bin; do
+    [ -f "$d/llvm-objcopy" ] && OBJCOPY_PREFIX="$d" && break
+done
+
+rm -f "$KERNEL"
+SIMPLE_BOOTSTRAP=1 SIMPLE_LIB="$ROOT/src" SIMPLE_OS_LOG_MODE=off SIMPLE_ALLOW_FREESTANDING_STUBS=1 \
+SIMPLE_COMPILER_PHASE_PROFILE="${SIMPLE_COMPILER_PHASE_PROFILE:-1}" \
+PATH="${OBJCOPY_PREFIX:+$OBJCOPY_PREFIX:}$PATH" \
+    "$COMPILER" native-build --source build/os/generated --source src/os --source src/lib \
+    --source examples/09_embedded/simple_os --backend cranelift --cpu x86-64-v1 \
+    --opt-level=aggressive --log off --entry-closure --cache-dir "$CACHE" \
+    --entry "$ENTRY" --target x86_64-unknown-none -o "$KERNEL" --linker-script "$LINKER"
+
+[ -s "$KERNEL" ] || { echo "error: kernel build produced no $KERNEL" >&2; exit 1; }
+
+cat > "$WORK/grub.cfg" <<'CFG'
+set timeout=0
+set default=0
+insmod multiboot
+insmod normal
+menuentry "SimpleOS x86_64 VirtIO-GPU Capset Probe" {
+    echo "[grub-uefi] multiboot loading /boot/kernel.elf ..."
+    multiboot /boot/kernel.elf
+    boot
+}
+CFG
+
+EFIAPP="$WORK/BOOTX64.EFI"
+grub-mkstandalone --format=x86_64-efi --output="$EFIAPP" \
+    --modules="multiboot normal echo part_gpt fat" \
+    "boot/grub/grub.cfg=$WORK/grub.cfg" "boot/kernel.elf=$KERNEL"
+[ -s "$EFIAPP" ] || { echo "error: grub-mkstandalone produced no $EFIAPP" >&2; exit 1; }
+
+IMG_TMP="$WORK/esp.img"
+rm -f "$IMG_TMP" "$DISK_IMAGE"
+truncate -s 64M "$IMG_TMP"
+mkfs.vfat -F 32 "$IMG_TMP" >/dev/null
+mmd -i "$IMG_TMP" ::/EFI ::/EFI/BOOT
+mcopy -i "$IMG_TMP" "$EFIAPP" ::/EFI/BOOT/BOOTX64.EFI
+mv "$IMG_TMP" "$DISK_IMAGE"
+echo "PASS build_virtio_gpu_capset_probe_image image=$DISK_IMAGE kernel=$KERNEL"

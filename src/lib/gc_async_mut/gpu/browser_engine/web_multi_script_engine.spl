@@ -395,48 +395,51 @@ fn _simple_lookup_var(names: [text], values: [text], key: text) -> text?:
 
 fn _simple_interpolate(raw: text, names: [text], values: [text]) -> text:
     var out = ""
-    var i = 0
+    var seg_start: i64 = 0
+    var i: i64 = 0
     val n = raw.byte_len()
     while i < n:
-        val ch = raw.slice(i, i + 1)
-        if ch == "{{":
-            val rest = raw.slice(i + 1, n)
+        if raw.byte_at(i) == 123:
+            val rest = raw.substring(i + 1, n)
             val close_rel = rest.index_of("}}") ?? -1
             if close_rel > 0:
-                val var_name = rest.slice(0, close_rel).trim()
+                if i > seg_start:
+                    out = out + raw.substring(seg_start, i)
+                val var_name = rest.substring(0, close_rel).trim()
                 if val Some(v) = _simple_lookup_var(names, values, var_name):
                     out = out + v
                 else:
                     out = out + "{{" + var_name + "}}"
                 i = i + 1 + close_rel + 1
+                seg_start = i
                 continue
-        out = out + ch
         i = i + 1
+    if seg_start == 0:
+        return raw
+    if n > seg_start:
+        out = out + raw.substring(seg_start, n)
     out
 
 fn _simple_parse_call_args(inner: text) -> [text]:
     var args: [text] = []
-    var cur = ""
-    var quote = ""
-    var i = 0
+    var quote: i64 = 0
+    var start: i64 = 0
+    var i: i64 = 0
     val n = inner.byte_len()
     while i < n:
-        val ch = inner.slice(i, i + 1)
-        if quote != "":
-            cur = cur + ch
-            if ch == quote:
-                quote = ""
-        elif ch == "\"" or ch == "'":
-            quote = ch
-            cur = cur + ch
-        elif ch == ",":
-            args.push(cur.trim())
-            cur = ""
-        else:
-            cur = cur + ch
+        val b = inner.byte_at(i)
+        if quote != 0:
+            if b == quote:
+                quote = 0
+        elif b == 34 or b == 39:
+            quote = b
+        elif b == 44:
+            args.push(inner.substring(start, i).trim())
+            start = i + 1
         i = i + 1
-    if cur.trim() != "":
-        args.push(cur.trim())
+    val tail = inner.substring(start, n).trim()
+    if tail != "":
+        args.push(tail)
     args
 
 fn _simple_eval_expr(raw_expr: text, dom: BeDomNode, names: [text], values: [text]) -> text:
@@ -494,18 +497,19 @@ fn _simple_eval_expr(raw_expr: text, dom: BeDomNode, names: [text], values: [tex
     # Simple binary arithmetic (+, -, *) outside quotes
     var op_pos: i64 = -1
     var op_ch = ""
-    var quote = ""
-    var i = 0
-    while i < expr.byte_len():
-        val ch = expr.slice(i, i + 1)
-        if quote != "":
-            if ch == quote:
-                quote = ""
-        elif ch == "\"" or ch == "'":
-            quote = ch
-        elif (ch == "+" or ch == "-" or ch == "*") and i > 0:
+    var quote: i64 = 0
+    var i: i64 = 0
+    val en = expr.byte_len()
+    while i < en:
+        val b = expr.byte_at(i)
+        if quote != 0:
+            if b == quote:
+                quote = 0
+        elif b == 34 or b == 39:
+            quote = b
+        elif (b == 43 or b == 45 or b == 42) and i > 0:
             op_pos = i
-            op_ch = ch
+            op_ch = if b == 43: "+" elif b == 45: "-" else: "*"
             break
         i = i + 1
     if op_pos > 0:
@@ -646,8 +650,13 @@ pub fn web_multi_script_run_and_render_html(
     images: [SimpleOsHostGpuImageResource]
 ) -> WebMultiScriptRenderResult:
     var dom = html_tree_builder_build(html)
-    val parsed = browser_renderer_parse_html_with_scripts(html)
+    val has_script_tag = html.lower().contains("<script")
+    val parsed = if has_script_tag:
+        browser_renderer_parse_html_with_scripts(html)
+    else:
+        browser_renderer_parse_html_with_scripts("")
     var js_rt: JsRuntime? = None
+    var dom_dirty_from_js = false
     var next_id: i64 = 10000
     var scripts_executed: i64 = 0
     var js_scripts_run: i64 = 0
@@ -666,8 +675,13 @@ pub fn web_multi_script_run_and_render_html(
             continue
 
         if agent_script_is_type(stype):
+            if dom_dirty_from_js:
+                if val Some(rt_live) = js_rt:
+                    dom = _extract_js_dom_to_bedom(rt_live)
+                dom_dirty_from_js = false
             var exec = AgentScriptExecutor.new(dom)
-            exec.next_node_id = next_id
+            if next_id > exec.next_node_id:
+                exec.next_node_id = next_id
             val rec = exec.execute(body)
             dom = exec.dom
             next_id = exec.next_node_id
@@ -686,6 +700,10 @@ pub fn web_multi_script_run_and_render_html(
                 combined_receipt.errors.push(e)
                 errors.push(e)
         elif js_is_simple(stype):
+            if dom_dirty_from_js:
+                if val Some(rt_live) = js_rt:
+                    dom = _extract_js_dom_to_bedom(rt_live)
+                dom_dirty_from_js = false
             val ss = _execute_simple_script_on_dom(dom, body, next_id)
             dom = ss.0
             next_id = ss.1
@@ -696,16 +714,24 @@ pub fn web_multi_script_run_and_render_html(
             for e in ss.3:
                 errors.push(e)
         elif js_is_javascript(stype):
-            var rt = _ensure_js_runtime(js_rt, dom)
+            var rt = if dom_dirty_from_js:
+                js_rt.unwrap()
+            else:
+                _ensure_js_runtime(js_rt, dom)
             match rt.eval(body):
                 Ok(_):
                     pass_dn
                 Err(e):
                     errors.push("js error: " + e.message)
-            dom = _extract_js_dom_to_bedom(rt)
             js_rt = Some(rt)
+            dom_dirty_from_js = true
             js_scripts_run = js_scripts_run + 1
             scripts_executed = scripts_executed + 1
+
+    if dom_dirty_from_js:
+        if val Some(rt_live) = js_rt:
+            dom = _extract_js_dom_to_bedom(rt_live)
+        dom_dirty_from_js = false
 
     val mutated_html = be_dom_serialize_html(dom)
     val render_html = be_dom_serialize_html_for_render(dom)

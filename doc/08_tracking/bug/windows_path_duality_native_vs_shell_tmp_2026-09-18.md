@@ -83,3 +83,11 @@ interim rule (specs read and write through the same layer; repo-relative
 fixture paths, no `/tmp`). The proper fix — routing every path-taking rt_file
 call through `host_path_native` and adopting ONE /tmp convention for the
 Windows lane — remains open. No in-lane change.
+
+
+## 2026-11-29 p3we lane — reproduced on Windows, still OPEN (owner decision)
+
+`host_path_native("/tmp/dupprobe.txt")` (seed simple-local-20261127l.exe) returns
+`\tmp\dupprobe.txt` (drive-root `C:\tmp`), while Git Bash `/tmp` is `C:/Users/<u>/AppData/Local/Temp`
+(%TEMP%). Two namespaces confirmed. Fix needs the owner decision on ONE /tmp convention plus an
+audit of all raw rt_file call sites; not changed.

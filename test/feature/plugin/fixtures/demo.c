@@ -4,10 +4,16 @@
 
 #include <stdint.h>
 
-int64_t simple_demo_add(int64_t a, int64_t b) {
+#ifdef _WIN32
+#define SIMPLE_EXPORT __declspec(dllexport)
+#else
+#define SIMPLE_EXPORT
+#endif
+
+SIMPLE_EXPORT int64_t simple_demo_add(int64_t a, int64_t b) {
     return a + b;
 }
 
-double simple_demo_add_scaled(double a, double b, double scale) {
+SIMPLE_EXPORT double simple_demo_add_scaled(double a, double b, double scale) {
     return (a + b) * scale;
 }

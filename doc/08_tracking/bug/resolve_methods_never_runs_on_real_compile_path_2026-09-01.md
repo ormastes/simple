@@ -156,3 +156,9 @@ lines 332/368/407/481/514). Do not trust the location without checking.
 **No source fixes were applied to MCP**, deliberately: rewriting idiomatic Simple
 to dodge a compiler bug is prohibited by CLAUDE.md and would hide the defect.
 
+
+---
+
+## Disposition 2026-11-29 (p3-wd) — STAYS OPEN, blocked
+
+Tip state: `run_resolve_methods_quiet_gated` (driver_hir_pipeline_passes.spl:71) runs the quiet pass only under SIMPLE_RESOLVE_METHODS=1 (default off); `resolve_methods_impl` still has no callers; Gap B (receiver type_ nil) unfixed.

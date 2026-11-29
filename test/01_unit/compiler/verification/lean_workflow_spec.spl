@@ -1,5 +1,7 @@
 import spipe
 use std.fs
+use std.nogc_sync_mut.io.{dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
 import verification.lean.runner as runner
 import verification.models.contracts as contracts
 import verification.proofs.obligations as obligations
@@ -119,7 +121,10 @@ describe "Lean Verification Workflow Core":
             expect(files.has("src/verification/type_inference_compile/src/Contracts.lean")).to_equal(true)
 
         it "writes regenerated files to a temp directory":
-            val temp_root = "/tmp/simple-lean-workflow-unit"
+            val temp_root = get_temp_dir() + "/simple-lean-workflow-unit"
+            # write_regenerated_files refuses to replace an existing unmarked file,
+            # so a leftover from an earlier run must be removed first.
+            dir_remove_all(temp_root)
             val sample = {"src/verification/demo/src/Demo.lean": "theorem demo : True := by rfl"}
             val written = regen.write_regenerated_files(sample, temp_root)
 
@@ -136,8 +141,8 @@ describe "Lean Verification Workflow Core":
 
     context "Strict checker":
         it "hard-fails on files that still contain sorry":
-            val temp_root = "/tmp/simple-lean-workflow-strict"
-            val temp_path = "{temp_root}/Demo.lean"
+            val temp_root = get_temp_dir() + "/simple-lean-workflow-strict"
+            dir_remove_all(temp_root)
             val written = regen.write_regenerated_files(
                 {"src/verification/demo/src/Demo.lean": "theorem demo : True := by sorry"},
                 temp_root
@@ -146,16 +151,16 @@ describe "Lean Verification Workflow Core":
             expect(written.len()).to_equal(1)
 
             val proof_checker = checker.ProofChecker.create()
-            val result = proof_checker.check_file(temp_path)
+            val result = proof_checker.check_file(written[0])
 
-            expect(result.status).to_equal(checker.ProofStatus.Failed)
+            expect(result.status).to_equal(checker.LeanResult.ProofError("sorry found in proof"))
             expect(result.sorry_count).to_equal(1)
             expect(result.error_message).to_contain("sorry")
 
         it "flags missing validation targets as mismatches":
             val validation = regen.validate_regeneration(
                 {"src/verification/demo/src/Demo.lean": "theorem demo : True := by rfl"},
-                "/tmp/simple-lean-workflow-missing"
+                get_temp_dir() + "/simple-lean-workflow-missing"
             )
 
             expect(validation.has("src/verification/demo/src/Demo.lean")).to_equal(true)
