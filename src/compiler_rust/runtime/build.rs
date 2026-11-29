@@ -6,6 +6,8 @@ use std::process::Command;
 
 #[path = "src/runtime_export_scan.rs"]
 mod runtime_export_scan;
+#[path = "src/runtime_manifest_scan.rs"]
+mod runtime_manifest_scan;
 #[path = "src/runtime_signature_scan.rs"]
 mod runtime_signature_scan;
 
@@ -14,6 +16,7 @@ fn main() {
     emit_cdylib_soname();
     println!("cargo:rerun-if-changed=../common/src/runtime_symbols.rs");
     println!("cargo:rerun-if-changed=src/runtime_export_scan.rs");
+    println!("cargo:rerun-if-changed=src/runtime_manifest_scan.rs");
     println!("cargo:rerun-if-changed=src/runtime_signature_scan.rs");
     println!("cargo:rerun-if-changed=../compiler/src/codegen/runtime_sffi.rs");
     println!("cargo:rerun-if-changed=src");
@@ -106,31 +109,7 @@ fn main() {
     let driver_hooks = env::var_os("CARGO_FEATURE_DRIVER_HOOKS").is_some();
     const DRIVER_HOOK_SYMBOLS: &[&str] = &["rt_cli_run_file"];
 
-    let mut seen = HashSet::new();
-    let mut symbols = Vec::new();
-    let mut in_list = false;
-
-    for line in content.lines() {
-        if line.contains("pub const RUNTIME_SYMBOL_NAMES") {
-            in_list = true;
-            continue;
-        }
-        if !in_list {
-            continue;
-        }
-        if line.contains("];") {
-            break;
-        }
-        if let Some(start) = line.find('"') {
-            let rest = &line[start + 1..];
-            if let Some(end) = rest.find('"') {
-                let symbol = rest[..end].to_string();
-                if seen.insert(symbol.clone()) {
-                    symbols.push(symbol);
-                }
-            }
-        }
-    }
+    let symbols = runtime_manifest_scan::runtime_manifest_symbols(&content);
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let mut generated = String::new();
