@@ -78,6 +78,8 @@ Use the same left source to require first-seen group membership `[[0,2], [1], [3
 
 The [group-count receipt](evidence/processing_optional_u32_group_count_cpu_2026-11-30.sdn) verifies the CPU reference for optional U32 keys. Check row count and present-value count independently in each group, including a present zero key, an absent key, and the maximum U32 key. Output order follows the first source row in each group. The prepared acceptance applies the same results and output limit through the shared binding and completion path.
 
+The [trailing-window receipt](evidence/processing_optional_u32_window_cpu_2026-11-30.sdn) verifies one optional U32 sum per ordered input row. It tests an exact accumulation larger than U32, expiry of the oldest element, and the present observation count. The minimum counts only present values. A window with zero present values returns present zero when the minimum is zero. The CPU reference uses one entering and at most one leaving value per row. The [prepared CPU window receipt](evidence/processing_prepared_u32_window_cpu_2026-11-30.sdn) confirms those value rules through SOSIX, including byte accounting and reuse of the released slot. Admit optimized routes only after matching these outputs and result counts.
+
 For PX-06, use both a present zero and a missing record value, then request a partially valid Tile with zero padding. Require an explicit missing-value conversion before admitting a nonoptional operand. After conversion, check source record validity or the declared fill/compaction policy and check geometric Tile validity separately. Include a present NaN case to exercise consumers that exclude masked elements before arithmetic.
 
 ## Qualification records and nonfunctional measures
@@ -89,6 +91,8 @@ The [operand subview receipt](evidence/processing_tile_operand_subview_cpu_2026-
 The [padded-load receipt](evidence/processing_tile_masked_load_cpu_2026-11-29.sdn) covers the CPU materialization step. Consumers read validity independently of the stored binary16 bits. The next scoped test must preserve that mask through fragment operations and pass on each backend that admits native masked lowering.
 
 The [masked-MMA receipt](evidence/processing_tile_masked_mma_cpu_2026-11-29.sdn) covers the CPU reference consumer. Two updates preserve the scalar GEMM arithmetic over an odd reduction extent. The fixture checks that a masked poison value never enters arithmetic and a real NaN still propagates. The same numerical rules apply when the compiler recognizes an authored Tile fragment and selects a provider.
+
+The [public CPU Tile pipeline receipt](evidence/processing_public_tile_pipeline_cpu_2026-11-30.sdn) exercises the logical step and rotating slot APIs in a composed GEMM, ReLU, and clipped store. The fixture checks an exact finite sentinel on untouched backing and separately checks NaN and signed zero. The linked executable passed. Bundle finalization timed out, so the evidence qualifies execution of that image and leaves the cooperative range-lowering and deployment gates open.
 
 The [Unknown recovery test plan](sys_test/processing_unknown_lifecycle.md) records the passing injected native owner case and defines the hosted SOSIX acceptance scenario. Physical quiescence and preserved Unknown observation are separate checks. Public Vulkan switching requires exact profile and device admission as well as the hosted lifecycle proof.
 
