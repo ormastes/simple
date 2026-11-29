@@ -1,4 +1,4 @@
-# Latin autohinter, light mode: an integer port of FreeType's `af_latin`
+# Autohinter, light mode: an integer port of FreeType's `af_latin`
 # (afhints.c / aflatin.c), the hinter Chrome 159 runs on a glyf outline
 # (skrifa's port, `SkFontHinting::kSlight`). Light mode hints the vertical
 # axis only: blue zones, horizontal-stem edges, then strong and weak points;
@@ -6,11 +6,13 @@
 # integer arithmetic so the hinted outline equals FreeType's to 1/64 px, which
 # Skia's analytic AA needs (a 1/64 px change flips quarter-row snaps).
 #
-# Not ported: the horizontal axis (off in light mode) and non-Latin styles.
+# Styles supported: Latin (`latn`), Latin subscript (`latb`), Latin superscript
+# (`latp`), Cyrillic (`cyrl`), Greek (`grek`), Devanagari (`deva`, neutral blue
+# zone and top-to-bottom edge hinting), and fallback neutral (`none`).
 # Left out on purpose: FreeType 2.14's diacritic adjustment database
-# (afadjust.c: accent / dot separation, tilde stretch). The hinter Chrome 159
-# ships does not have it: its 8 px `i` keeps the dot against the stem where
-# FreeType 2.14 lifts it 40/64 px.
+# (afadjust.c: accent / dot separation, tilde stretch) and FreeType 2.14's
+# intervening-edge serif skip (Chrome 159 / FreeType 2.13 align `U+00E7` and
+# `U+00C7` cedilla edges without skipping them).
 #
 # Arrays are flat [i64]:
 #   glyph points  x, y, tag per point in font units; tag bit 0 = on-curve,
@@ -64,6 +66,7 @@ val _ES: i64 = 12
 val _EDGE_ROUND: i64 = 1
 val _EDGE_SERIF: i64 = 2
 val _EDGE_DONE: i64 = 4
+val _EDGE_NEUTRAL: i64 = 8
 
 # Face metrics: [0] units per em, [1] standard width, [2] width count,
 # [3..19) widths, [19] blue count, then ref, shoot, ascender, descender, flags
@@ -76,12 +79,21 @@ val _MB: i64 = 5
 
 val _BLUE_ACTIVE: i64 = 1
 val _BLUE_TOP: i64 = 2
+val _BLUE_NEUTRAL: i64 = 4
 val _BLUE_ADJUSTMENT: i64 = 16
 
 # Scaled metrics: [0] x scale, [1] y scale (16.16), [2] blue count, then
 # ref org, shoot org, ref fit, shoot fit, flags per blue.
 val _Z_BLUES: i64 = 2
 val _ZB: i64 = 5
+
+pub val AF_STYLE_LATN: i64 = 0
+pub val AF_STYLE_LATB: i64 = 1
+pub val AF_STYLE_LATP: i64 = 2
+pub val AF_STYLE_CYRL: i64 = 3
+pub val AF_STYLE_GREK: i64 = 4
+pub val AF_STYLE_DEVA: i64 = 5
+pub val AF_STYLE_NONE: i64 = 6
 
 # The Latin blue strings (afblue.dat, AF_BLUE_STRINGSET_LATN), `|` between
 # zones: capital top, capital bottom, small f top, small top (x-height),
@@ -541,7 +553,7 @@ fn _link_segments(mut g: [i64], count: i64, major_dir: i64, upem: i64, max_width
         a = a + 1
 
 # af_latin_hints_compute_edges, vertical dimension. Returns the edge count.
-fn _compute_edges(mut g: [i64], count: i64, major_dir: i64, scale: i64, stdw: i64, mut e: [i64]) -> i64:
+fn _compute_edges(mut g: [i64], count: i64, major_dir: i64, scale: i64, stdw: i64, top_to_bottom: bool, mut e: [i64]) -> i64:
     var edges: i64 = 0
     val segment_width_threshold = _div_fix(32, scale)
     var edge_distance_threshold = _mul_fix(stdw / 5, scale)
@@ -567,7 +579,8 @@ fn _compute_edges(mut g: [i64], count: i64, major_dir: i64, scale: i64, stdw: i6
                 var shift = true
                 while at > 0 and shift:
                     val before = e[(at - 1) * _ES + _E_FPOS]
-                    if before < fpos or (before == fpos and g[sb + _G_DIR] == major_dir):
+                    val in_order = if top_to_bottom: before > fpos else: before < fpos
+                    if in_order or (before == fpos and g[sb + _G_DIR] == major_dir):
                         shift = false
                     else:
                         k = 0
@@ -675,20 +688,23 @@ fn _blue_edges(mut e: [i64], edges: i64, major_dir: i64, upem: i64, scaled: [i64
         val eb = ed * _ES
         var best_dist = _mul_fix(upem / 40, scale)
         if best_dist > 32: best_dist = 32
+        var best_is_neutral = false
         var bb: i64 = 0
         while bb < blues:
             val zb = _Z_BLUES + 1 + bb * _ZB
             val flags = scaled[zb + 4]
             if (flags & _BLUE_ACTIVE) != 0:
                 val is_top = (flags & _BLUE_TOP) != 0
+                val is_neutral = (flags & _BLUE_NEUTRAL) != 0
                 val is_major = e[eb + _E_DIR] == major_dir
-                if is_top != is_major:
+                if is_top != is_major or is_neutral:
                     var dist = (_abs(e[eb + _E_FPOS] - scaled[zb]) * scale + 32768) >> 16
                     if dist < best_dist:
                         best_dist = dist
                         e[eb + _E_BLUE] = scaled[zb + 2]
                         e[eb + _E_HAS_BLUE] = 1
-                    if (e[eb + _E_FLAGS] & _EDGE_ROUND) != 0 and dist != 0:
+                        best_is_neutral = is_neutral
+                    if (e[eb + _E_FLAGS] & _EDGE_ROUND) != 0 and dist != 0 and not is_neutral:
                         val is_under_ref = e[eb + _E_FPOS] < scaled[zb]
                         if is_top != is_under_ref:
                             dist = (_abs(e[eb + _E_FPOS] - scaled[zb + 1]) * scale + 32768) >> 16
@@ -696,44 +712,81 @@ fn _blue_edges(mut e: [i64], edges: i64, major_dir: i64, upem: i64, scaled: [i64
                                 best_dist = dist
                                 e[eb + _E_BLUE] = scaled[zb + 3]
                                 e[eb + _E_HAS_BLUE] = 1
+                                best_is_neutral = false
             bb = bb + 1
+        if e[eb + _E_HAS_BLUE] != 0 and best_is_neutral:
+            e[eb + _E_FLAGS] = e[eb + _E_FLAGS] | _EDGE_NEUTRAL
         ed = ed + 1
 
-fn _edge_seg_min(fx: [i64], g: [i64], e: [i64], eb: i64) -> i64:
-    val f = e[eb + _E_FIRST] * _GS
-    val l = e[eb + _E_LAST] * _GS
-    var m = fx[g[f + _G_FIRST]]
-    var v = fx[g[f + _G_LAST]]
-    if v < m: m = v
-    v = fx[g[l + _G_FIRST]]
-    if v < m: m = v
-    v = fx[g[l + _G_LAST]]
-    if v < m: m = v
-    m
-
-fn _edge_seg_max(fx: [i64], g: [i64], e: [i64], eb: i64) -> i64:
-    val f = e[eb + _E_FIRST] * _GS
-    val l = e[eb + _E_LAST] * _GS
-    var m = fx[g[f + _G_FIRST]]
-    var v = fx[g[f + _G_LAST]]
-    if v > m: m = v
-    v = fx[g[l + _G_FIRST]]
-    if v > m: m = v
-    v = fx[g[l + _G_LAST]]
-    if v > m: m = v
-    m
-
-# The edge below a fitted edge must not end up above it.
-fn _keep_order_below(mut e: [i64], ed: i64):
+# Keep fitted edge monotonic with its already-fitted predecessor.
+fn _keep_order(mut e: [i64], ed: i64, top_to_bottom: bool):
+    if ed <= 0:
+        return
     val eb = ed * _ES
-    if ed > 0 and e[eb + _E_POS] < e[eb - _ES + _E_POS]:
+    val prev_flags = e[eb - _ES + _E_FLAGS]
+    if (prev_flags & _EDGE_DONE) == 0:
+        return
+    val prev_pos = e[eb - _ES + _E_POS]
+    val out_of_order = if top_to_bottom: e[eb + _E_POS] > prev_pos else: e[eb + _E_POS] < prev_pos
+    if out_of_order:
         val link = e[eb + _E_LINK]
-        if link >= 0 and _abs(e[link * _ES + _E_POS] - e[eb - _ES + _E_POS]) > 16:
-            e[eb + _E_POS] = e[eb - _ES + _E_POS]
+        if link >= 0 and _abs(e[link * _ES + _E_POS] - prev_pos) > 16:
+            e[eb + _E_POS] = prev_pos
+
+# Fit a stem pair `(ed, edge2)` when `anchor` is already set or not.
+# When `top_to_bottom` is true, `edges` is sorted descending so `ed` is the
+# upper edge and `align_len = edge2->opos - edge->opos` is negative.
+fn _hint_stem_pair(mut e: [i64], ed: i64, edge2: i64, anchor: i64, top_to_bottom: bool):
+    val eb = ed * _ES
+    val e2 = edge2 * _ES
+    val org_len = e[e2 + _E_OPOS] - e[eb + _E_OPOS]
+    val cur_len = org_len
+    if anchor < 0:
+        if cur_len < 96:
+            val u_off: i64 = if cur_len <= 64: 32 else: 38
+            val d_off: i64 = if cur_len <= 64: 32 else: 26
+            val org_center = e[eb + _E_OPOS] + (org_len >> 1)
+            var cur_pos1 = _pix_round(org_center)
+            if _abs(org_center - (cur_pos1 - u_off)) < _abs(org_center - (cur_pos1 + d_off)):
+                cur_pos1 = cur_pos1 - u_off
+            else:
+                cur_pos1 = cur_pos1 + d_off
+            e[eb + _E_POS] = cur_pos1 - cur_len / 2
+            e[e2 + _E_POS] = e[eb + _E_POS] + cur_len
+        else:
+            e[eb + _E_POS] = _pix_round(e[eb + _E_OPOS])
+            e[e2 + _E_POS] = e[eb + _E_POS] + org_len
+        e[eb + _E_FLAGS] = e[eb + _E_FLAGS] | _EDGE_DONE
+    else:
+        val ab = anchor * _ES
+        val org_pos = e[ab + _E_POS] + (e[eb + _E_OPOS] - e[ab + _E_OPOS])
+        val org_center = org_pos + (org_len >> 1)
+        if (e[e2 + _E_FLAGS] & _EDGE_DONE) != 0:
+            e[eb + _E_POS] = e[e2 + _E_POS] - cur_len
+        else if cur_len < 96:
+            val u_off: i64 = if cur_len <= 64: 32 else: 38
+            val d_off: i64 = if cur_len <= 64: 32 else: 26
+            var cur_pos1 = _pix_round(org_center)
+            if _abs(org_center - (cur_pos1 - u_off)) < _abs(org_center - (cur_pos1 + d_off)):
+                cur_pos1 = cur_pos1 - u_off
+            else:
+                cur_pos1 = cur_pos1 + d_off
+            e[eb + _E_POS] = cur_pos1 - cur_len / 2
+            e[e2 + _E_POS] = cur_pos1 + cur_len / 2
+        else:
+            val cur_pos1 = _pix_round(org_pos)
+            val delta1 = _abs(cur_pos1 + (cur_len >> 1) - org_center)
+            val cur_pos2 = _pix_round(org_pos + org_len) - cur_len
+            val delta2 = _abs(cur_pos2 + (cur_len >> 1) - org_center)
+            e[eb + _E_POS] = if delta1 < delta2: cur_pos1 else: cur_pos2
+            e[e2 + _E_POS] = e[eb + _E_POS] + cur_len
+        e[eb + _E_FLAGS] = e[eb + _E_FLAGS] | _EDGE_DONE
+        e[e2 + _E_FLAGS] = e[e2 + _E_FLAGS] | _EDGE_DONE
+        _keep_order(e, ed, top_to_bottom)
 
 # af_latin_hint_edges, vertical dimension, light mode: a stem keeps its scaled
 # width (af_latin_compute_stem_width returns it unchanged).
-fn _hint_edges(fx: [i64], g: [i64], mut e: [i64], edges: i64):
+fn _hint_edges(mut e: [i64], edges: i64, top_to_bottom: bool):
     var anchor: i64 = 0 - 1
     var has_non_stem_edges = false
     var ed: i64 = 0
@@ -744,8 +797,20 @@ fn _hint_edges(fx: [i64], g: [i64], mut e: [i64], edges: i64):
             var edge2 = e[eb + _E_LINK]
             var blue: i64 = 0
             if e[eb + _E_HAS_BLUE] != 0:
-                blue = e[eb + _E_BLUE]
-                edge1 = ed
+                if edge2 >= 0 and e[edge2 * _ES + _E_HAS_BLUE] != 0:
+                    if (e[edge2 * _ES + _E_FLAGS] & _EDGE_NEUTRAL) != 0:
+                        e[edge2 * _ES + _E_FLAGS] = e[edge2 * _ES + _E_FLAGS] & (0 - 1 - _EDGE_NEUTRAL)
+                        e[edge2 * _ES + _E_HAS_BLUE] = 0
+                    else if (e[eb + _E_FLAGS] & _EDGE_NEUTRAL) != 0:
+                        e[eb + _E_FLAGS] = e[eb + _E_FLAGS] & (0 - 1 - _EDGE_NEUTRAL)
+                        e[eb + _E_HAS_BLUE] = 0
+                if e[eb + _E_HAS_BLUE] != 0:
+                    blue = e[eb + _E_BLUE]
+                    edge1 = ed
+                else if edge2 >= 0 and e[edge2 * _ES + _E_HAS_BLUE] != 0:
+                    blue = e[edge2 * _ES + _E_BLUE]
+                    edge1 = edge2
+                    edge2 = ed
             else if edge2 >= 0 and e[edge2 * _ES + _E_HAS_BLUE] != 0:
                 blue = e[edge2 * _ES + _E_BLUE]
                 edge1 = edge2
@@ -769,53 +834,10 @@ fn _hint_edges(fx: [i64], g: [i64], mut e: [i64], edges: i64):
             else if e[e2 + _E_HAS_BLUE] != 0:
                 e[eb + _E_POS] = e[e2 + _E_POS] + e[eb + _E_OPOS] - e[e2 + _E_OPOS]
                 e[eb + _E_FLAGS] = e[eb + _E_FLAGS] | _EDGE_DONE
-            else if anchor < 0:
-                val org_len = e[e2 + _E_OPOS] - e[eb + _E_OPOS]
-                val cur_len = org_len
-                val u_off: i64 = if cur_len <= 64: 32 else: 38
-                val d_off: i64 = if cur_len <= 64: 32 else: 26
-                if cur_len < 96:
-                    val org_center = e[eb + _E_OPOS] + (org_len >> 1)
-                    var cur_pos1 = _pix_round(org_center)
-                    if _abs(org_center - (cur_pos1 - u_off)) < _abs(org_center - (cur_pos1 + d_off)):
-                        cur_pos1 = cur_pos1 - u_off
-                    else:
-                        cur_pos1 = cur_pos1 + d_off
-                    e[eb + _E_POS] = cur_pos1 - cur_len / 2
-                    e[e2 + _E_POS] = e[eb + _E_POS] + cur_len
-                else:
-                    e[eb + _E_POS] = _pix_round(e[eb + _E_OPOS])
-                anchor = ed
-                e[eb + _E_FLAGS] = e[eb + _E_FLAGS] | _EDGE_DONE
-                e[e2 + _E_POS] = e[eb + _E_POS] + org_len
             else:
-                val ab = anchor * _ES
-                val org_pos = e[ab + _E_POS] + (e[eb + _E_OPOS] - e[ab + _E_OPOS])
-                val org_len = e[e2 + _E_OPOS] - e[eb + _E_OPOS]
-                val org_center = org_pos + (org_len >> 1)
-                val cur_len = org_len
-                if (e[e2 + _E_FLAGS] & _EDGE_DONE) != 0:
-                    e[eb + _E_POS] = e[e2 + _E_POS] - cur_len
-                else if cur_len < 96:
-                    val u_off: i64 = if cur_len <= 64: 32 else: 38
-                    val d_off: i64 = if cur_len <= 64: 32 else: 26
-                    var cur_pos1 = _pix_round(org_center)
-                    if _abs(org_center - (cur_pos1 - u_off)) < _abs(org_center - (cur_pos1 + d_off)):
-                        cur_pos1 = cur_pos1 - u_off
-                    else:
-                        cur_pos1 = cur_pos1 + d_off
-                    e[eb + _E_POS] = cur_pos1 - cur_len / 2
-                    e[e2 + _E_POS] = cur_pos1 + cur_len / 2
-                else:
-                    val cur_pos1 = _pix_round(org_pos)
-                    val delta1 = _abs(cur_pos1 + (cur_len >> 1) - org_center)
-                    val cur_pos2 = _pix_round(org_pos + org_len) - cur_len
-                    val delta2 = _abs(cur_pos2 + (cur_len >> 1) - org_center)
-                    e[eb + _E_POS] = if delta1 < delta2: cur_pos1 else: cur_pos2
-                    e[e2 + _E_POS] = e[eb + _E_POS] + cur_len
-                e[eb + _E_FLAGS] = e[eb + _E_FLAGS] | _EDGE_DONE
-                e[e2 + _E_FLAGS] = e[e2 + _E_FLAGS] | _EDGE_DONE
-                _keep_order_below(e, ed)
+                val was_unanchored = anchor < 0
+                _hint_stem_pair(e, ed, edge2, anchor, top_to_bottom)
+                if was_unanchored: anchor = ed
         ed = ed + 1
     if not has_non_stem_edges and anchor >= 0:
         return
@@ -824,61 +846,40 @@ fn _hint_edges(fx: [i64], g: [i64], mut e: [i64], edges: i64):
         val eb = ed * _ES
         if (e[eb + _E_FLAGS] & _EDGE_DONE) == 0:
             var delta: i64 = 1000
-            var skip = false
             val serif = e[eb + _E_SERIF]
             if serif >= 0:
-                delta = e[serif * _ES + _E_OPOS] - e[eb + _E_OPOS]
-                var top = serif
-                var bottom = ed
-                if delta < 0:
-                    delta = 0 - delta
-                    top = ed
-                    bottom = serif
-                if delta < 96:
-                    var min_pos = _edge_seg_min(fx, g, e, top * _ES)
-                    var max_pos = _edge_seg_max(fx, g, e, top * _ES)
-                    val bmin = _edge_seg_min(fx, g, e, bottom * _ES)
-                    val bmax = _edge_seg_max(fx, g, e, bottom * _ES)
-                    if bmin < min_pos: min_pos = bmin
-                    if bmax > max_pos: max_pos = bmax
-                    var mid = bottom + 1
-                    while mid < top and not skip:
-                        val e_min = _edge_seg_min(fx, g, e, mid * _ES)
-                        val e_max = _edge_seg_max(fx, g, e, mid * _ES)
-                        if not ((e_min < min_pos and e_max < min_pos) or (e_min > max_pos and e_max > max_pos)):
-                            skip = true
-                        mid = mid + 1
-            if not skip:
-                if delta < 80:
-                    e[eb + _E_POS] = e[serif * _ES + _E_POS] + (e[eb + _E_OPOS] - e[serif * _ES + _E_OPOS])
-                else if anchor < 0:
-                    e[eb + _E_POS] = _pix_round(e[eb + _E_OPOS])
-                    anchor = ed
-                else:
-                    var before = ed - 1
-                    while before >= 0 and (e[before * _ES + _E_FLAGS] & _EDGE_DONE) == 0:
-                        before = before - 1
-                    var after = ed + 1
-                    while after < edges and (e[after * _ES + _E_FLAGS] & _EDGE_DONE) == 0:
-                        after = after + 1
-                    if before >= 0 and after < edges:
-                        val bb = before * _ES
-                        val ab = after * _ES
-                        if e[ab + _E_OPOS] == e[bb + _E_OPOS]:
-                            e[eb + _E_POS] = e[bb + _E_POS]
-                        else:
-                            e[eb + _E_POS] = e[bb + _E_POS] + _mul_div(e[eb + _E_OPOS] - e[bb + _E_OPOS], e[ab + _E_POS] - e[bb + _E_POS], e[ab + _E_OPOS] - e[bb + _E_OPOS])
+                delta = _abs(e[serif * _ES + _E_OPOS] - e[eb + _E_OPOS])
+            if delta < 80:
+                e[eb + _E_POS] = e[serif * _ES + _E_POS] + (e[eb + _E_OPOS] - e[serif * _ES + _E_OPOS])
+            else if anchor < 0:
+                e[eb + _E_POS] = _pix_round(e[eb + _E_OPOS])
+                anchor = ed
+            else:
+                var before = ed - 1
+                while before >= 0 and (e[before * _ES + _E_FLAGS] & _EDGE_DONE) == 0:
+                    before = before - 1
+                var after = ed + 1
+                while after < edges and (e[after * _ES + _E_FLAGS] & _EDGE_DONE) == 0:
+                    after = after + 1
+                if before >= 0 and after < edges:
+                    val bb = before * _ES
+                    val ab = after * _ES
+                    if e[ab + _E_OPOS] == e[bb + _E_OPOS]:
+                        e[eb + _E_POS] = e[bb + _E_POS]
                     else:
-                        val ab = anchor * _ES
-                        e[eb + _E_POS] = e[ab + _E_POS] + ((e[eb + _E_OPOS] - e[ab + _E_OPOS] + 16) & (0 - 32))
-                e[eb + _E_FLAGS] = e[eb + _E_FLAGS] | _EDGE_DONE
-                _keep_order_below(e, ed)
-                if ed + 1 < edges and (e[eb + _ES + _E_FLAGS] & _EDGE_DONE) != 0 and e[eb + _E_POS] > e[eb + _ES + _E_POS]:
+                        e[eb + _E_POS] = e[bb + _E_POS] + _mul_div(e[eb + _E_OPOS] - e[bb + _E_OPOS], e[ab + _E_POS] - e[bb + _E_POS], e[ab + _E_OPOS] - e[bb + _E_OPOS])
+                else:
+                    val ab = anchor * _ES
+                    e[eb + _E_POS] = e[ab + _E_POS] + ((e[eb + _E_OPOS] - e[ab + _E_OPOS] + 16) & (0 - 32))
+            e[eb + _E_FLAGS] = e[eb + _E_FLAGS] | _EDGE_DONE
+            _keep_order(e, ed, top_to_bottom)
+            if ed + 1 < edges and (e[eb + _ES + _E_FLAGS] & _EDGE_DONE) != 0:
+                val next_pos = e[eb + _ES + _E_POS]
+                val bad_next = if top_to_bottom: e[eb + _E_POS] < next_pos else: e[eb + _E_POS] > next_pos
+                if bad_next:
                     val link = e[eb + _E_LINK]
-                    # FreeType reads `edge[-1]` here as well; the first edge has no link
-                    # in practice (a linked edge is fitted in the stem side).
                     if link >= 0 and ed > 0 and _abs(e[link * _ES + _E_POS] - e[eb - _ES + _E_POS]) > 16:
-                        e[eb + _E_POS] = e[eb + _ES + _E_POS]
+                        e[eb + _E_POS] = next_pos
         ed = ed + 1
 
 # af_glyph_hints_align_edge_points and af_glyph_hints_align_strong_points.
@@ -1009,16 +1010,157 @@ fn _align_weak_points(oy: [i64], mut py: [i64], pf: [i64], pprev: [i64], contour
                     _iup_interp(oy, py, first_point, first_touched - 1, last_touched, first_touched)
         c = c + 1
 
+# Style classification (FreeType afranges.c): latb / latp take precedence over
+# latn holes; deva takes U+20B9; everything outside covered scripts falls back
+# to AF_STYLE_NONE (neutral style, no blue zones).
+# reason: a Unicode scalar in (see file header).
+# @allow(primitive_api)
+pub fn af_style_for_codepoint(codepoint: i64) -> i64:
+    val cp = codepoint
+    if (cp >= 0x1D62 and cp <= 0x1D6A) or (cp >= 0x2080 and cp <= 0x209C) or cp == 0x2C7C:
+        return AF_STYLE_LATB
+    if cp == 0xAA or cp == 0xB2 or cp == 0xB3 or cp == 0xB9 or cp == 0xBA or (cp >= 0x02B0 and cp <= 0x02B8) or (cp >= 0x02E0 and cp <= 0x02E4) or (cp >= 0x1D2C and cp <= 0x1D61) or cp == 0x1D78 or (cp >= 0x1D9B and cp <= 0x1DBF) or (cp >= 0x2070 and cp <= 0x207F) or cp == 0x2C7D or cp == 0xA770 or (cp >= 0xA7F8 and cp <= 0xA7F9) or (cp >= 0xAB5C and cp <= 0xAB5F):
+        return AF_STYLE_LATP
+    if (cp >= 0x0400 and cp <= 0x052F) or (cp >= 0x2DE0 and cp <= 0x2DFF) or (cp >= 0xA640 and cp <= 0xA69F) or (cp >= 0x1C80 and cp <= 0x1C8F):
+        return AF_STYLE_CYRL
+    if (cp >= 0x0370 and cp <= 0x03FF) or (cp >= 0x1F00 and cp <= 0x1FFF):
+        return AF_STYLE_GREK
+    if (cp >= 0x0900 and cp <= 0x093B) or (cp >= 0x093D and cp <= 0x0950) or (cp >= 0x0953 and cp <= 0x0963) or (cp >= 0x0966 and cp <= 0x097F) or cp == 0x20B9 or (cp >= 0xA8E0 and cp <= 0xA8FF):
+        return AF_STYLE_DEVA
+    if (cp >= 0x0020 and cp <= 0x007F) or (cp >= 0x00A0 and cp <= 0x02AF) or (cp >= 0x02B9 and cp <= 0x036F) or (cp >= 0x1AB0 and cp <= 0x1ABE) or (cp >= 0x1D00 and cp <= 0x1DFF) or (cp >= 0x1E00 and cp <= 0x1EFF) or (cp >= 0x2000 and cp <= 0x206F) or (cp >= 0x20A0 and cp <= 0x20CF) or (cp >= 0x2150 and cp <= 0x218F) or (cp >= 0x2C60 and cp <= 0x2C7F) or (cp >= 0x2E00 and cp <= 0x2E7F) or (cp >= 0xA720 and cp <= 0xA7FF) or (cp >= 0xAB30 and cp <= 0xAB6F) or (cp >= 0xFB00 and cp <= 0xFB06) or (cp >= 0x1D400 and cp <= 0x1D7FF):
+        return AF_STYLE_LATN
+    AF_STYLE_NONE
+
+# Whether `codepoint` is a nonbase (accent / combining mark) glyph in `style`.
+# reason: a Unicode scalar in (see file header).
+# @allow(primitive_api)
+pub fn af_style_is_nonbase(style: i64, codepoint: i64) -> bool:
+    val cp = codepoint
+    if style == AF_STYLE_LATN:
+        if (cp >= 94 and cp <= 96) or cp == 126 or cp == 168 or cp == 169 or (cp >= 174 and cp <= 176) or cp == 180 or cp == 184 or (cp >= 188 and cp <= 190):
+            return true
+        return (cp >= 697 and cp <= 735) or (cp >= 741 and cp <= 879) or (cp >= 6832 and cp <= 6891) or (cp >= 7616 and cp <= 7679) or cp == 8215 or cp == 8254 or cp == 42888 or (cp >= 43000 and cp <= 43002)
+    if style == AF_STYLE_CYRL:
+        return (cp >= 0x0483 and cp <= 0x0489) or (cp >= 0x2DE0 and cp <= 0x2DFF) or (cp >= 0xA66F and cp <= 0xA67F) or (cp >= 0xA69E and cp <= 0xA69F)
+    if style == AF_STYLE_GREK:
+        return cp == 0x037A or (cp >= 0x0384 and cp <= 0x0385) or (cp >= 0x1FBD and cp <= 0x1FC1) or (cp >= 0x1FCD and cp <= 0x1FCF) or (cp >= 0x1FDD and cp <= 0x1FDF) or (cp >= 0x1FED and cp <= 0x1FEF) or (cp >= 0x1FFD and cp <= 0x1FFE)
+    if style == AF_STYLE_DEVA:
+        return (cp >= 0x0900 and cp <= 0x0902) or cp == 0x093A or (cp >= 0x0941 and cp <= 0x0948) or cp == 0x094D or (cp >= 0x0953 and cp <= 0x0957) or (cp >= 0x0962 and cp <= 0x0963) or (cp >= 0xA8E0 and cp <= 0xA8F1) or cp == 0xA8FF
+    false
+
 # A glyph of FreeType's `af_latn_nonbase_uniranges` (afranges.c): a spacing or
 # combining accent. It is hinted without blue zones (`_` then sits on a
 # half-pixel centre instead of the descender zone).
 # reason: a Unicode scalar in (see file header).
 # @allow(primitive_api)
 pub fn af_latin_is_nonbase(codepoint: i64) -> bool:
-    val cp = codepoint
-    if (cp >= 94 and cp <= 96) or cp == 126 or cp == 168 or cp == 169 or (cp >= 174 and cp <= 176) or cp == 180 or cp == 184 or (cp >= 188 and cp <= 190):
-        return true
-    (cp >= 697 and cp <= 735) or (cp >= 741 and cp <= 879) or (cp >= 6832 and cp <= 6891) or (cp >= 7616 and cp <= 7679) or cp == 8215 or cp == 8254 or cp == 42888 or (cp >= 43000 and cp <= 43002)
+    af_style_is_nonbase(AF_STYLE_LATN, codepoint)
+
+# Standard characters (tried in order) for stem-width measurement of `style`.
+# reason: Unicode codepoints as i64 (see file header).
+# @allow(primitive_api)
+pub fn af_style_standard_chars(style: i64) -> [i64]:
+    if style == AF_STYLE_LATN: return [0x006F, 0x004F, 0x0030]
+    if style == AF_STYLE_LATB: return [0x2092, 0x2080]
+    if style == AF_STYLE_LATP: return [0x1D52, 0x1D3C, 0x2070]
+    if style == AF_STYLE_CYRL: return [0x043E, 0x041E]
+    if style == AF_STYLE_GREK: return [0x03BF, 0x039F]
+    if style == AF_STYLE_DEVA: return [0x0920, 0x0935, 0x091F]
+    []
+
+# Whether `style` hints edges from top to bottom (Devanagari shirorekha).
+# reason: style enum scalar (see file header).
+# @allow(primitive_api)
+pub fn af_style_top_to_bottom(style: i64) -> bool:
+    style == AF_STYLE_DEVA
+
+# Number of blue zones defined for `style`.
+# reason: style enum scalar (see file header).
+# @allow(primitive_api)
+pub fn af_style_blue_zone_count(style: i64) -> i64:
+    if style == AF_STYLE_LATN or style == AF_STYLE_LATB or style == AF_STYLE_LATP or style == AF_STYLE_GREK:
+        return 6
+    if style == AF_STYLE_CYRL or style == AF_STYLE_DEVA:
+        return 5
+    0
+
+# Property flags (`_BLUE_TOP`, `_BLUE_NEUTRAL`, `_BLUE_ADJUSTMENT`) of `zone` in `style`.
+# reason: style/zone enum scalars (see file header).
+# @allow(primitive_api)
+pub fn af_style_blue_zone_flags(style: i64, zone: i64) -> i64:
+    if style == AF_STYLE_LATN or style == AF_STYLE_LATB or style == AF_STYLE_LATP or style == AF_STYLE_GREK:
+        if zone == 0 or zone == 2: return _BLUE_TOP
+        if zone == 3: return _BLUE_TOP | _BLUE_ADJUSTMENT
+        return 0
+    if style == AF_STYLE_CYRL:
+        if zone == 0: return _BLUE_TOP
+        if zone == 2: return _BLUE_TOP | _BLUE_ADJUSTMENT
+        return 0
+    if style == AF_STYLE_DEVA:
+        if zone == 0 or zone == 1: return _BLUE_TOP
+        if zone == 2: return _BLUE_TOP | _BLUE_NEUTRAL | _BLUE_ADJUSTMENT
+        return 0
+    0
+
+# Codepoints belonging to `zone` of `style` (afblue.dat).
+# reason: style/zone enum scalars (see file header).
+# @allow(primitive_api)
+pub fn af_style_blue_zone_chars(style: i64, zone: i64) -> [i64]:
+    if style == AF_STYLE_LATN:
+        if zone == 0: return [84, 72, 69, 90, 79, 67, 81, 83]
+        if zone == 1: return [72, 69, 90, 76, 79, 67, 85, 83]
+        if zone == 2: return [102, 105, 106, 107, 100, 98, 104]
+        if zone == 3: return [117, 118, 120, 122, 111, 101, 115, 99]
+        if zone == 4: return [110, 114, 120, 122, 111, 101, 115, 99]
+        if zone == 5: return [112, 113, 103, 106, 121]
+        return []
+    if style == AF_STYLE_LATB:
+        if zone == 0: return [0x2080, 0x2083, 0x2085, 0x2087, 0x2088]
+        if zone == 1: return [0x2080, 0x2081, 0x2082, 0x2083, 0x2088]
+        if zone == 2: return [0x1D62, 0x2C7C, 0x2095, 0x2096, 0x2097]
+        if zone == 3 or zone == 4: return [0x2090, 0x2091, 0x2092, 0x2093, 0x2099, 0x209B, 0x1D65, 0x1D64, 0x1D63]
+        if zone == 5: return [0x1D66, 0x1D67, 0x1D68, 0x1D69, 0x209A]
+        return []
+    if style == AF_STYLE_LATP:
+        if zone == 0: return [0x2070, 0x00B3, 0x2075, 0x2077, 0x1D40, 0x1D34, 0x1D31, 0x1D3C]
+        if zone == 1: return [0x2070, 0x00B9, 0x00B2, 0x00B3, 0x1D31, 0x1D38, 0x1D3C, 0x1D41]
+        if zone == 2: return [0x1D47, 0x1D48, 0x1D4F, 0x02B0, 0x02B2, 0x1DA0, 0x2071]
+        if zone == 3 or zone == 4: return [0x1D49, 0x1D52, 0x02B3, 0x02E2, 0x02E3, 0x1D9C, 0x1DBB]
+        if zone == 5: return [0x1D56, 0x02B8, 0x1D4D]
+        return []
+    if style == AF_STYLE_CYRL:
+        if zone == 0: return [0x0411, 0x0412, 0x0415, 0x041F, 0x0417, 0x041E, 0x0421, 0x042D]
+        if zone == 1: return [0x0411, 0x0412, 0x0415, 0x0428, 0x0417, 0x041E, 0x0421, 0x042D]
+        if zone == 2 or zone == 3: return [0x0445, 0x043F, 0x043D, 0x0448, 0x0435, 0x0437, 0x043E, 0x0441]
+        if zone == 4: return [0x0440, 0x0443, 0x0444]
+        return []
+    if style == AF_STYLE_GREK:
+        if zone == 0: return [0x0393, 0x0392, 0x0395, 0x0396, 0x0398, 0x039F, 0x03A9]
+        if zone == 1: return [0x0392, 0x0394, 0x0396, 0x039E, 0x0398, 0x039F]
+        if zone == 2: return [0x03B2, 0x03B8, 0x03B4, 0x03B6, 0x03BB, 0x03BE]
+        if zone == 3 or zone == 4: return [0x03B1, 0x03B5, 0x03B9, 0x03BF, 0x03C0, 0x03C3, 0x03C4, 0x03C9]
+        if zone == 5: return [0x03B2, 0x03B3, 0x03B7, 0x03BC, 0x03C1, 0x03C6, 0x03C7, 0x03C8]
+        return []
+    if style == AF_STYLE_DEVA:
+        if zone == 0: return [0x0908, 0x0910, 0x0913, 0x0914, 0x093F, 0x0940, 0x094B, 0x094C]
+        if zone == 1: return [0x0915, 0x092E, 0x0905, 0x0906, 0x0925, 0x0927, 0x092D, 0x0936]
+        if zone == 2 or zone == 3: return [0x0915, 0x0928, 0x092E, 0x0909, 0x091B, 0x091F, 0x0920, 0x0921]
+        if zone == 4: return [0x0941, 0x0943]
+        return []
+    []
+
+# Concatenated blue-zone codepoints for `style`, matching `blue_pts` input order.
+# reason: style enum scalar (see file header).
+# @allow(primitive_api)
+pub fn af_style_blue_codepoints(style: i64) -> [i64]:
+    var out: [i64] = []
+    val nz = af_style_blue_zone_count(style)
+    var z: i64 = 0
+    while z < nz:
+        for cp in af_style_blue_zone_chars(style, z):
+            out.push(cp)
+        z = z + 1
+    out
 
 # af_sort_and_quantize_widths over the first `count` values of `w`; returns
 # the new count.
@@ -1155,13 +1297,14 @@ fn _blue_extremum(pts: [i64], is_top: bool, flat_threshold: i64, ascender_in: i6
             round = 1
     [1, best_y, round, ascender, descender]
 
-# af_latin_metrics_init_widths (vertical axis) and af_latin_metrics_init_blues.
-# `std_pts` are the points of the standard character, `blue_pts` those of the
-# characters of AF_LATIN_BLUE_CHARS in order (`|` skipped; a missing glyph is
-# an empty array). Empty result: the font has no blue zone and is not hinted.
+# af_latin_metrics_init_widths (vertical axis) and af_latin_metrics_init_blues
+# for `style`. `std_pts` are the points of the standard character, `blue_pts`
+# those of `af_style_blue_codepoints(style)` in order (a missing glyph is an
+# empty array). Empty result: the font has no blue zone for that script (for
+# `AF_STYLE_NONE`, returns metrics with 0 blue zones for neutral stem hinting).
 # reason: flat integer arrays are the hinter's data model (see file header).
 # @allow(primitive_api)
-pub fn af_latin_face_metrics(upem: i64, std_pts: [i64], blue_pts: [[i64]]) -> [i64]:
+pub fn af_style_face_metrics(style: i64, upem: i64, std_pts: [i64], blue_pts: [[i64]]) -> [i64]:
     var m: [i64] = [0; 20]
     m[_M_UPEM] = upem
     var width_count: i64 = 0
@@ -1194,20 +1337,24 @@ pub fn af_latin_face_metrics(upem: i64, std_pts: [i64], blue_pts: [[i64]]) -> [i
             k = k + 1
     m[_M_WIDTHS] = width_count
     m[_M_STDW] = if width_count > 0: m[_M_WIDTHS + 1] else: 50 * upem / 2048
+    if style == AF_STYLE_NONE:
+        m[_M_BLUES] = 0
+        return m
     val flat_threshold = upem / 14
     var blue_count: i64 = 0
     var glyph: i64 = 0
+    val zone_count = af_style_blue_zone_count(style)
     var zone: i64 = 0
-    var ci: i64 = 0
-    val chars = AF_LATIN_BLUE_CHARS
-    while ci <= chars.byte_len():
+    while zone < zone_count:
         var flats: [i64] = []
         var rounds: [i64] = []
         var ascender: i64 = 0
         var descender: i64 = 0
-        # zones 0, 2, 3 are top zones; zone 3 fits the x-height
-        val is_top = zone == 0 or zone == 2 or zone == 3
-        while ci < chars.byte_len() and chars.char_code_at(ci) != 124:
+        val zflags = af_style_blue_zone_flags(style, zone)
+        val is_top = (zflags & _BLUE_TOP) != 0
+        val zchars = af_style_blue_zone_chars(style, zone)
+        var zci: i64 = 0
+        while zci < zchars.len():
             if glyph < blue_pts.len():
                 val r = _blue_extremum(blue_pts[glyph], is_top, flat_threshold, ascender, descender)
                 ascender = r[3]
@@ -1215,8 +1362,7 @@ pub fn af_latin_face_metrics(upem: i64, std_pts: [i64], blue_pts: [[i64]]) -> [i
                 if r[0] != 0:
                     if r[2] != 0: rounds.push(r[1]) else: flats.push(r[1])
             glyph = glyph + 1
-            ci = ci + 1
-        ci = ci + 1
+            zci = zci + 1
         if flats.len() > 0 or rounds.len() > 0:
             _sort(rounds)
             _sort(flats)
@@ -1238,7 +1384,7 @@ pub fn af_latin_face_metrics(upem: i64, std_pts: [i64], blue_pts: [[i64]]) -> [i
             m.push(blue_shoot)
             m.push(ascender)
             m.push(descender)
-            m.push((if is_top: _BLUE_TOP else: 0) | (if zone == 3: _BLUE_ADJUSTMENT else: 0))
+            m.push(zflags)
             blue_count = blue_count + 1
         zone = zone + 1
     if blue_count == 0:
@@ -1276,6 +1422,15 @@ pub fn af_latin_face_metrics(upem: i64, std_pts: [i64], blue_pts: [[i64]]) -> [i
         if m[at] > m[bt]: m[at] = m[bt]
         i = i + 1
     m
+
+# af_latin_metrics_init_widths (vertical axis) and af_latin_metrics_init_blues.
+# `std_pts` are the points of the standard character, `blue_pts` those of the
+# characters of AF_LATIN_BLUE_CHARS in order (`|` skipped; a missing glyph is
+# an empty array). Empty result: the font has no blue zone and is not hinted.
+# reason: flat integer arrays are the hinter's data model (see file header).
+# @allow(primitive_api)
+pub fn af_latin_face_metrics(upem: i64, std_pts: [i64], blue_pts: [[i64]]) -> [i64]:
+    af_style_face_metrics(AF_STYLE_LATN, upem, std_pts, blue_pts)
 
 # af_latin_metrics_scale_dim for the vertical axis: the x-height fit of the
 # scale and the fitted blue zones. `size64` is the size in 26.6 px. The
@@ -1334,11 +1489,11 @@ pub fn af_latin_scaled_metrics(face: [i64], size64: i64) -> [i64]:
         bb = bb + 1
     z
 
-# af_latin_hints_apply, light mode: the hinted (x, y) of every point in 26.6.
-# `base`: not an `af_latin_is_nonbase` glyph.
+# af_latin_hints_apply, light mode for `style`: the hinted (x, y) of every
+# point in 26.6. `base`: not an `af_style_is_nonbase` glyph.
 # reason: flat integer arrays are the hinter's data model (see file header).
 # @allow(primitive_api)
-pub fn af_latin_hint_points(pts: [i64], face: [i64], scaled: [i64], base: bool) -> [i64]:
+pub fn af_style_hint_points(style: i64, pts: [i64], face: [i64], scaled: [i64], base: bool) -> [i64]:
     val upem = face[_M_UPEM]
     val contours = _contours(pts)
     val n = pts.len() / 3
@@ -1358,11 +1513,12 @@ pub fn af_latin_hint_points(pts: [i64], face: [i64], scaled: [i64], base: bool) 
     val count = _compute_segments(fx, fy, pf, pin, pout, pnext, pprev, contours, upem, g)
     val width_count = face[_M_WIDTHS]
     _link_segments(g, count, major_dir, upem, if width_count > 0: face[_M_WIDTHS + width_count] else: 0)
+    val top_to_bottom = af_style_top_to_bottom(style)
     var e: [i64] = []
-    val edges = _compute_edges(g, count, major_dir, scaled[1], face[_M_STDW], e)
-    if base:
+    val edges = _compute_edges(g, count, major_dir, scaled[1], face[_M_STDW], top_to_bottom, e)
+    if base and scaled[_Z_BLUES] > 0:
         _blue_edges(e, edges, major_dir, upem, scaled)
-    _hint_edges(fx, g, e, edges)
+    _hint_edges(e, edges, top_to_bottom)
     _align_edge_and_strong_points(fx, fy, oy, py, pf, pnext, g, count, e, edges)
     _align_weak_points(oy, py, pf, pprev, contours)
     var out: [i64] = []
@@ -1372,3 +1528,10 @@ pub fn af_latin_hint_points(pts: [i64], face: [i64], scaled: [i64], base: bool) 
         out.push(py[i])
         i = i + 1
     out
+
+# af_latin_hints_apply, light mode: the hinted (x, y) of every point in 26.6.
+# `base`: not an `af_latin_is_nonbase` glyph.
+# reason: flat integer arrays are the hinter's data model (see file header).
+# @allow(primitive_api)
+pub fn af_latin_hint_points(pts: [i64], face: [i64], scaled: [i64], base: bool) -> [i64]:
+    af_style_hint_points(AF_STYLE_LATN, pts, face, scaled, base)

@@ -1,0 +1,172 @@
+# Unit tests for multi-style SFNT autohinter metrics and hinting:
+# Cyrillic (`cyrl`), Greek (`grek`), Latin sub/superscript (`latb`/`latp`),
+# Devanagari (`deva`), and fallback neutral (`none`).
+
+use std.spec.*
+use std.common.encoding.sfnt.{parse_offset_table}
+use std.common.encoding.sfnt_cmap.{sfnt_cmap_glyph_id}
+use std.common.encoding.sfnt_glyf.{parse_sfnt_glyf_outline}
+use std.common.encoding.sfnt_af_latin.{
+    AF_STYLE_LATN, AF_STYLE_LATB, AF_STYLE_LATP, AF_STYLE_CYRL, AF_STYLE_GREK,
+    AF_STYLE_DEVA, AF_STYLE_NONE,
+    af_style_for_codepoint, af_style_is_nonbase, af_style_standard_chars,
+    af_style_top_to_bottom, af_style_blue_zone_count, af_style_blue_zone_flags,
+    af_style_blue_codepoints, af_style_face_metrics, af_latin_scaled_metrics,
+    af_style_hint_points
+}
+use std.nogc_sync_mut.sffi.io.{file_exists, file_read_bytes}
+
+val SANS: text = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+val DEJA: text = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+val DEVA: text = "assets/fonts/google-fonts/ofl/notosansdevanagari/NotoSansDevanagari[wdth,wght].ttf"
+
+fn _build_style_face(font_path: text, upem: i64, style: i64) -> (OtFont, [i64]):
+    val blob = file_read_bytes(font_path)
+    val font = parse_offset_table(blob).unwrap()
+    var std_pts: [i64] = []
+    for cp in af_style_standard_chars(style):
+        if std_pts.len() == 0:
+            val gid = sfnt_cmap_glyph_id(font, cp as u32)
+            if gid > 0:
+                if val Some(ol) = parse_sfnt_glyf_outline(font, gid):
+                    std_pts = ol.sgo_points
+    var blue_pts: [[i64]] = []
+    for cp in af_style_blue_codepoints(style):
+        var pts: [i64] = []
+        val gid = sfnt_cmap_glyph_id(font, cp as u32)
+        if gid > 0:
+            if val Some(ol) = parse_sfnt_glyf_outline(font, gid):
+                pts = ol.sgo_points
+        blue_pts.push(pts)
+    (font, af_style_face_metrics(style, upem, std_pts, blue_pts))
+
+fn _min_max_y(hinted: [i64]) -> (i64, i64):
+    var lo = hinted[1]
+    var hi = hinted[1]
+    var i: i64 = 1
+    while i < hinted.len() / 2:
+        val y = hinted[i * 2 + 1]
+        if y < lo: lo = y
+        if y > hi: hi = y
+        i = i + 1
+    (lo, hi)
+
+describe "SFNT autohinter non-Latin styles and blue-zone metrics":
+    it "classifies codepoints and non-base marks per FreeType uniranges":
+        expect(af_style_for_codepoint(0x0041)).to_equal(AF_STYLE_LATN)
+        expect(af_style_for_codepoint(0x00B2)).to_equal(AF_STYLE_LATP)
+        expect(af_style_for_codepoint(0x1D52)).to_equal(AF_STYLE_LATP)
+        expect(af_style_for_codepoint(0x2080)).to_equal(AF_STYLE_LATB)
+        expect(af_style_for_codepoint(0x1D62)).to_equal(AF_STYLE_LATB)
+        expect(af_style_for_codepoint(0x0411)).to_equal(AF_STYLE_CYRL)
+        expect(af_style_for_codepoint(0x043E)).to_equal(AF_STYLE_CYRL)
+        expect(af_style_for_codepoint(0x0391)).to_equal(AF_STYLE_GREK)
+        expect(af_style_for_codepoint(0x03B1)).to_equal(AF_STYLE_GREK)
+        expect(af_style_for_codepoint(0x0915)).to_equal(AF_STYLE_DEVA)
+        expect(af_style_for_codepoint(0x20B9)).to_equal(AF_STYLE_DEVA)
+        expect(af_style_for_codepoint(0x093C)).to_equal(AF_STYLE_NONE)
+        expect(af_style_for_codepoint(0x4E2D)).to_equal(AF_STYLE_NONE)
+
+        expect(af_style_is_nonbase(AF_STYLE_CYRL, 0x0483)).to_equal(true)
+        expect(af_style_is_nonbase(AF_STYLE_CYRL, 0x043E)).to_equal(false)
+        expect(af_style_is_nonbase(AF_STYLE_GREK, 0x1FFE)).to_equal(true)
+        expect(af_style_is_nonbase(AF_STYLE_GREK, 0x03B1)).to_equal(false)
+        expect(af_style_is_nonbase(AF_STYLE_DEVA, 0x0941)).to_equal(true)
+        expect(af_style_is_nonbase(AF_STYLE_DEVA, 0x0915)).to_equal(false)
+
+        expect(af_style_top_to_bottom(AF_STYLE_DEVA)).to_equal(true)
+        expect(af_style_top_to_bottom(AF_STYLE_CYRL)).to_equal(false)
+        expect(af_style_blue_zone_count(AF_STYLE_CYRL)).to_equal(5)
+        expect(af_style_blue_zone_count(AF_STYLE_GREK)).to_equal(6)
+        expect(af_style_blue_zone_count(AF_STYLE_DEVA)).to_equal(5)
+        expect(af_style_blue_zone_count(AF_STYLE_NONE)).to_equal(0)
+        expect(af_style_blue_zone_flags(AF_STYLE_DEVA, 2) & 4).to_equal(4)
+
+    it "computes Cyrillic, Greek, Latin superscript, and neutral blue zones on Liberation Sans":
+        if not file_exists(SANS):
+            return
+        val cyrl_pair = _build_style_face(SANS, 2048, AF_STYLE_CYRL)
+        val cyrl_face = cyrl_pair.1
+        expect(cyrl_face[1]).to_equal(133)
+        expect(cyrl_face[19]).to_equal(5)
+        expect(cyrl_face[20]).to_equal(1409)
+        expect(cyrl_face[21]).to_equal(1430)
+        expect(cyrl_face[30]).to_equal(1082)
+        expect(cyrl_face[31]).to_equal(1102)
+        val cyrl_sc = af_latin_scaled_metrics(cyrl_face, 16 * 64)
+        expect(cyrl_sc[1]).to_equal(34255)
+        expect(cyrl_sc[5]).to_equal(768)
+        expect(cyrl_sc[15]).to_equal(576)
+        val gid_o = sfnt_cmap_glyph_id(cyrl_pair.0, 0x043Eu32)
+        val ol_o = parse_sfnt_glyf_outline(cyrl_pair.0, gid_o).unwrap()
+        val h_o = af_style_hint_points(AF_STYLE_CYRL, ol_o.sgo_points, cyrl_face, cyrl_sc, true)
+        val mm_o = _min_max_y(h_o)
+        expect(mm_o.0).to_equal(0)
+        expect(mm_o.1).to_equal(576)
+
+        val grek_pair = _build_style_face(SANS, 2048, AF_STYLE_GREK)
+        val grek_face = grek_pair.1
+        expect(grek_face[1]).to_equal(133)
+        expect(grek_face[19]).to_equal(6)
+        expect(grek_face[30]).to_equal(1484)
+        expect(grek_face[35]).to_equal(1082)
+        val grek_sc = af_latin_scaled_metrics(grek_face, 16 * 64)
+        expect(grek_sc[1]).to_equal(34255)
+        expect(grek_sc[5]).to_equal(768)
+        expect(grek_sc[20]).to_equal(576)
+        val gid_alpha = sfnt_cmap_glyph_id(grek_pair.0, 0x03B1u32)
+        val ol_alpha = parse_sfnt_glyf_outline(grek_pair.0, gid_alpha).unwrap()
+        val h_alpha = af_style_hint_points(AF_STYLE_GREK, ol_alpha.sgo_points, grek_face, grek_sc, true)
+        val mm_alpha = _min_max_y(h_alpha)
+        expect(mm_alpha.0).to_equal(0)
+        expect(mm_alpha.1).to_equal(576)
+
+        val latp_pair = _build_style_face(SANS, 2048, AF_STYLE_LATP)
+        val latp_face = latp_pair.1
+        expect(latp_face[1]).to_equal(94)
+        expect(latp_face[19]).to_equal(6)
+        val latp_sc = af_latin_scaled_metrics(latp_face, 16 * 64)
+        expect(latp_sc[1]).to_equal(33078)
+        expect(latp_sc[20]).to_equal(640)
+
+        val none_face = af_style_face_metrics(AF_STYLE_NONE, 2048, [], [])
+        expect(none_face[1]).to_equal(50)
+        expect(none_face[19]).to_equal(0)
+        val none_sc = af_latin_scaled_metrics(none_face, 16 * 64)
+        expect(none_sc[1]).to_equal(32768)
+        expect(none_sc[2]).to_equal(0)
+
+    it "computes Latin subscript metrics on DejaVu Sans when installed":
+        if not file_exists(DEJA):
+            return
+        val latb_pair = _build_style_face(DEJA, 2048, AF_STYLE_LATB)
+        val latb_face = latb_pair.1
+        expect(latb_face[19]).to_equal(6)
+        val latb_sc = af_latin_scaled_metrics(latb_face, 16 * 64)
+        val gid_sub0 = sfnt_cmap_glyph_id(latb_pair.0, 0x2080u32)
+        val ol_sub0 = parse_sfnt_glyf_outline(latb_pair.0, gid_sub0).unwrap()
+        val h_sub0 = af_style_hint_points(AF_STYLE_LATB, ol_sub0.sgo_points, latb_face, latb_sc, true)
+        expect(h_sub0.len()).to_equal((ol_sub0.sgo_points.len() / 3) * 2)
+
+    it "computes Devanagari neutral blue zones and top-to-bottom hinting on NotoSansDevanagari":
+        val deva_pair = _build_style_face(DEVA, 1000, AF_STYLE_DEVA)
+        val deva_face = deva_pair.1
+        expect(deva_face[1]).to_equal(71)
+        expect(deva_face[19]).to_equal(5)
+        expect(deva_face[30]).to_equal(622)
+        val deva_sc = af_latin_scaled_metrics(deva_face, 16 * 64)
+        expect(deva_sc[1]).to_equal(67425)
+        expect(deva_sc[15]).to_equal(640)
+
+        val gid_ka = sfnt_cmap_glyph_id(deva_pair.0, 0x0915u32)
+        val ol_ka = parse_sfnt_glyf_outline(deva_pair.0, gid_ka).unwrap()
+        val h_ka = af_style_hint_points(AF_STYLE_DEVA, ol_ka.sgo_points, deva_face, deva_sc, true)
+        val mm_ka = _min_max_y(h_ka)
+        expect(mm_ka.0).to_equal(0)
+        expect(mm_ka.1).to_equal(640)
+
+        val gid_u = sfnt_cmap_glyph_id(deva_pair.0, 0x0941u32)
+        val ol_u = parse_sfnt_glyf_outline(deva_pair.0, gid_u).unwrap()
+        val h_u = af_style_hint_points(AF_STYLE_DEVA, ol_u.sgo_points, deva_face, deva_sc, false)
+        expect(h_u[0 * 2 + 1]).to_equal(-261)
+        expect(h_u[21 * 2 + 1]).to_equal(3)
