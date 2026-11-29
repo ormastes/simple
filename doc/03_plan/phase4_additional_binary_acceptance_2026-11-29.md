@@ -97,3 +97,26 @@ they are not native product acceptance evidence.
 No additional native artifact is accepted. Full compiler/lib/MCP verification,
 the source-ledger baseline concern,
 full CLI admission, and all requested binary acceptance remain incomplete.
+
+## Native attempts and backfill evidence
+
+Frozen source a2c858357cd has focused native attempts for Serial MCP
+(46265951105), BuildRunner (46265953847), and test runner (46265956690).
+These are pending, including the expected need for a compatible interpreter
+compiler before the test runner's actual calibration can start.
+
+The raw backfill diagnostic is a separate manual mode of the existing tools
+workflow, with all tool/plugin jobs disabled. It builds only the dedicated
+compiler-backfill staticlib through canonical Windows GNU -> Rust gnullvm
+mapping, the pinned Rust/LLVM-MinGW authority and CRT flags. It retains raw
+archive bytes and inspection output with source/tool/archive hashes. Five
+byte-parser regressions passed; actual Windows execution is still pending.
+Raw archive startup-section presence is not a retained-closure verdict. The
+eventual capsule must resolve its real retained providers and pass unchanged
+public/private-symbol and startup-section admission. No capsule PASS is
+inferred from building or inventorying the archive.
+
+The shared T32 CLI source/checker repair is also carried here: use the existing
+standalone entry, propagate dispatch failures, and require native help,
+offline lookup, and unique invalid-command rejection. Its 21 checker
+regressions passed; a rebuilt artifact is still required.
