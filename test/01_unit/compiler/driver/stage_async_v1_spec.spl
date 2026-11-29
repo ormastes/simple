@@ -51,7 +51,7 @@ use compiler.common.config.{Logger}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.frontend.parser_types.{ParserModule}
 use compiler.driver.cache.stage_async_v1.{parse_async, future_fiber_step_v1, await_now, await_polls,
-    StageAwaitLaneV1, STAGE_FUTURES_ENV_V1,
+    StageAwaitLaneV1, StageAwaitDecisionV1, StageRuntimeKindV1, STAGE_FUTURES_ENV_V1,
     stage_await_lane_decide_v1, stage_await_lane_v1, stage_await_lane_reset_v1}
 use std.io_runtime.{env_set}
 use compiler.driver.cache.source_reader_v1.{file_source_reader_v1}
@@ -94,9 +94,11 @@ fn force_stage_lane(value: text):
     env_set(STAGE_FUTURES_ENV_V1, value)
     stage_await_lane_reset_v1()
 
-fn decision_name(decision: (StageAwaitLaneV1, bool)) -> text:
-    val (lane, refused) = decision
-    if refused: lane_name(lane) + " refused" else: lane_name(lane)
+fn decision_name(decision: StageAwaitDecisionV1) -> text:
+    match decision:
+        case StageAwaitDecisionV1.Awaited: "awaited"
+        case StageAwaitDecisionV1.Direct: "direct"
+        case StageAwaitDecisionV1.DirectRefused: "direct refused"
 
 fn sync_parse(path: text, module_name: text) -> ParserModule:
     parse_full_frontend(FIXTURE_SOURCE, path, module_name, Logger(level: 0))
@@ -257,18 +259,18 @@ describe "Lane on a natively compiled compiler":
     context "when the compiler runs as an AOT-native image":
         it "keeps the direct lane unless both overrides ask for the awaiting lane":
             step("Decide the lane for an AOT-native runtime with each override")
-            expect(decision_name(stage_await_lane_decide_v1("", "", true))).to_equal("direct")
-            expect(decision_name(stage_await_lane_decide_v1("0", "1", true))).to_equal("direct")
-            expect(decision_name(stage_await_lane_decide_v1("1", "1", true))).to_equal("awaited")
+            expect(decision_name(stage_await_lane_decide_v1("", "", StageRuntimeKindV1.AotNative))).to_equal("direct")
+            expect(decision_name(stage_await_lane_decide_v1("0", "1", StageRuntimeKindV1.AotNative))).to_equal("direct")
+            expect(decision_name(stage_await_lane_decide_v1("1", "1", StageRuntimeKindV1.AotNative))).to_equal("awaited")
 
         it "refuses the awaiting override without the native verification override":
             step("Force the awaiting lane on an AOT-native runtime, without and with a wrong verification value")
-            expect(decision_name(stage_await_lane_decide_v1("1", "", true))).to_equal("direct refused")
-            expect(decision_name(stage_await_lane_decide_v1("1", "0", true))).to_equal("direct refused")
+            expect(decision_name(stage_await_lane_decide_v1("1", "", StageRuntimeKindV1.AotNative))).to_equal("direct refused")
+            expect(decision_name(stage_await_lane_decide_v1("1", "0", StageRuntimeKindV1.AotNative))).to_equal("direct refused")
 
     context "when the compiler does not run as an AOT-native image":
         it "honours the awaiting override without the native verification override":
             step("Decide the lane off an AOT-native runtime")
-            expect(decision_name(stage_await_lane_decide_v1("1", "", false))).to_equal("awaited")
-            expect(decision_name(stage_await_lane_decide_v1("", "", false))).to_equal("awaited")
-            expect(decision_name(stage_await_lane_decide_v1("0", "", false))).to_equal("direct")
+            expect(decision_name(stage_await_lane_decide_v1("1", "", StageRuntimeKindV1.Hosted))).to_equal("awaited")
+            expect(decision_name(stage_await_lane_decide_v1("", "", StageRuntimeKindV1.Hosted))).to_equal("awaited")
+            expect(decision_name(stage_await_lane_decide_v1("0", "", StageRuntimeKindV1.Hosted))).to_equal("direct")

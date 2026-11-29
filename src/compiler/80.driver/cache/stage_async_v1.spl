@@ -61,17 +61,31 @@ pub enum StageAwaitLaneV1:
 val STAGE_FUTURES_ENV_V1: text = "SIMPLE_STAGE_FUTURES"
 val STAGE_FUTURES_NATIVE_VERIFY_ENV_V1: text = "SIMPLE_STAGE_FUTURES_NATIVE_VERIFY"
 
-# The lane decided from the two override values and the runtime kind, and
-# whether a native-runtime override was refused.
-pub fn stage_await_lane_decide_v1(forced: text, native_verify: text, aot_native: bool
-) -> (StageAwaitLaneV1, bool):
+# The runtime the compiler runs on, as far as the lane is concerned.
+pub enum StageRuntimeKindV1:
+    AotNative
+    Hosted
+
+# The lane decided for a seam; DirectRefused is the direct lane taken because
+# an awaiting override was refused on an AOT-native runtime.
+pub enum StageAwaitDecisionV1:
+    Awaited
+    Direct
+    DirectRefused
+
+# The lane decided from the two override values and the runtime kind.
+pub fn stage_await_lane_decide_v1(forced: text, native_verify: text, runtime: StageRuntimeKindV1
+) -> StageAwaitDecisionV1:
     if forced == "0":
-        return (StageAwaitLaneV1.Direct, false)
+        return StageAwaitDecisionV1.Direct
+    val native = match runtime:
+        case StageRuntimeKindV1.AotNative: true
+        case StageRuntimeKindV1.Hosted: false
     if forced == "1":
-        if not aot_native or native_verify == "1":
-            return (StageAwaitLaneV1.Awaited, false)
-        return (StageAwaitLaneV1.Direct, true)
-    if aot_native: (StageAwaitLaneV1.Direct, false) else: (StageAwaitLaneV1.Awaited, false)
+        if not native or native_verify == "1":
+            return StageAwaitDecisionV1.Awaited
+        return StageAwaitDecisionV1.DirectRefused
+    if native: StageAwaitDecisionV1.Direct else: StageAwaitDecisionV1.Awaited
 
 # The environment is read once per process; stage_await_lane_reset_v1 drops
 # the cached lane so the next seam reads it again (a process that changes the
@@ -82,14 +96,16 @@ pub fn stage_await_lane_v1() -> StageAwaitLaneV1:
     match _stage_await_lane_cached_v1:
         case Some(lane): lane
         case None:
-            val (lane, refused) = stage_await_lane_decide_v1(
-                env_get_opt(STAGE_FUTURES_ENV_V1) ?? "",
-                env_get_opt(STAGE_FUTURES_NATIVE_VERIFY_ENV_V1) ?? "",
-                process_runtime_is_aot_native_v1())
-            if refused:
-                eprint("{STAGE_FUTURES_ENV_V1}=1 refused on a native runtime without " +
-                    "{STAGE_FUTURES_NATIVE_VERIFY_ENV_V1}=1; stage seams stay direct " +
-                    "(bug native_generic_future_await_refused_2026-11-29)")
+            val runtime = if process_runtime_is_aot_native_v1(): StageRuntimeKindV1.AotNative else: StageRuntimeKindV1.Hosted
+            val lane = match stage_await_lane_decide_v1(env_get_opt(STAGE_FUTURES_ENV_V1) ?? "",
+                    env_get_opt(STAGE_FUTURES_NATIVE_VERIFY_ENV_V1) ?? "", runtime):
+                case StageAwaitDecisionV1.Awaited: StageAwaitLaneV1.Awaited
+                case StageAwaitDecisionV1.Direct: StageAwaitLaneV1.Direct
+                case StageAwaitDecisionV1.DirectRefused:
+                    eprint("{STAGE_FUTURES_ENV_V1}=1 refused on a native runtime without " +
+                        "{STAGE_FUTURES_NATIVE_VERIFY_ENV_V1}=1; stage seams stay direct " +
+                        "(bug native_generic_future_await_refused_2026-11-29)")
+                    StageAwaitLaneV1.Direct
             _stage_await_lane_cached_v1 = Some(lane)
             lane
 
@@ -117,4 +133,5 @@ fn await_now<T>(f: Future<T>) -> T:
 
 export parse_async, future_fiber_step_v1, await_now, await_polls
 export StageAwaitLaneV1, STAGE_FUTURES_ENV_V1, STAGE_FUTURES_NATIVE_VERIFY_ENV_V1
+export StageRuntimeKindV1, StageAwaitDecisionV1
 export stage_await_lane_decide_v1, stage_await_lane_v1, stage_await_lane_reset_v1
