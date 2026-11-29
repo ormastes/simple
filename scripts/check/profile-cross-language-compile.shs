@@ -233,8 +233,17 @@ artifact_size_bytes() {
     echo 0
 }
 
+seconds_to_us() {
+    awk -v seconds="$1" 'BEGIN {
+        if (seconds !~ /^[0-9]+([.][0-9]+)?$/) exit 1
+        printf "%.0f", seconds * 1000000
+    }'
+}
+
 TIME_MODE=gnu
-if /usr/bin/time -l /usr/bin/true >/dev/null 2>"$SCRATCH/time-probe" && grep -q 'maximum resident set size' "$SCRATCH/time-probe"; then
+if [ -n "$PYTHON_BIN" ] && "$PYTHON_BIN" -c 'import resource, time; time.monotonic_ns()' >/dev/null 2>&1; then
+    TIME_MODE=monotonic
+elif /usr/bin/time -l /usr/bin/true >/dev/null 2>"$SCRATCH/time-probe" && grep -q 'maximum resident set size' "$SCRATCH/time-probe"; then
     TIME_MODE=bsd
 elif ! [ -x /usr/bin/time ]; then
     TIME_MODE=portable
@@ -246,12 +255,32 @@ measure() {
     stdout="$SCRATCH/stdout-$language-$stage-$sample"
     stderr="$SCRATCH/stderr-$language-$stage-$sample"
     status=0
-    if [ "$TIME_MODE" = bsd ]; then
+    if [ "$TIME_MODE" = monotonic ]; then
+        "$PYTHON_BIN" - "$cmd" "$timing" >"$stdout" 2>"$stderr" <<'PYTHON' || status=$?
+import resource
+import subprocess
+import sys
+import time
+
+command, timing = sys.argv[1:]
+started = time.monotonic_ns()
+completed = subprocess.run([command])
+elapsed_us = (time.monotonic_ns() - started) // 1000
+rss_kib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+if sys.platform == "darwin":
+    rss_kib //= 1024
+with open(timing, "w", encoding="ascii") as output:
+    output.write(f"elapsed_us={elapsed_us}\nmax_rss_kib={rss_kib}\n")
+raise SystemExit(completed.returncode)
+PYTHON
+        elapsed_us=$(sed -n 's/^elapsed_us=//p' "$timing")
+        rss_kib=$(sed -n 's/^max_rss_kib=//p' "$timing")
+    elif [ "$TIME_MODE" = bsd ]; then
         /usr/bin/time -p -l "$cmd" >"$stdout" 2>"$timing" || status=$?
         seconds=$(awk '$1=="real" {print $2; exit}' "$timing")
         rss_bytes=$(awk '/maximum resident set size/ {print $1; exit}' "$timing")
         rss_kib=$((rss_bytes / 1024))
-        elapsed_us=$(awk -v s="$seconds" 'BEGIN {printf "%.0f", s*1000000}')
+        elapsed_us=$(seconds_to_us "$seconds") || return 87
     elif [ "$TIME_MODE" = portable ]; then
         sh "$ROOT/scripts/perf/measure-peak-rss.shs" --label "${language}_${stage}" -- sh "$cmd" >"$timing" 2>"$stderr" || status=$?
         verdict=$(tail -n 1 "$timing")
@@ -263,9 +292,10 @@ measure() {
         /usr/bin/time -f 'elapsed=%e\nmax_rss_kib=%M' -o "$timing" "$cmd" >"$stdout" 2>"$stderr" || status=$?
         seconds=$(sed -n 's/^elapsed=//p' "$timing")
         rss_kib=$(sed -n 's/^max_rss_kib=//p' "$timing")
-        elapsed_us=$(awk -v s="$seconds" 'BEGIN {printf "%.0f", s*1000000}')
+        elapsed_us=$(seconds_to_us "$seconds") || return 87
     fi
     [ "$status" -eq 0 ] || return "$status"
+    case "$elapsed_us:$rss_kib" in :*|*:|*[!0-9:]*) return 87 ;; esac
     validate_artifact "$language" "$stage" "$sample" || return 86
     art_bytes=$(artifact_size_bytes "$language" "$stage" "$sample")
     if [ "$recorded" = yes ]; then
@@ -337,6 +367,7 @@ done
     echo "- Samples: $RUNS measured after $WARMUPS warmups; languages interleaved within every round."
     echo '- Cache policy: warm tool/OS caches; unique output paths; no cache deletion between samples.'
     echo "- Simple fixture: \`$SIMPLE_FIXTURE\` (SHA-256 \`$(sha256_file "$SIMPLE_FIXTURE")\`)."
+    echo "- Timing source: $TIME_MODE"
     echo '- Units: elapsed p50/p95 in microseconds; maximum RSS in KiB; artifact size in bytes.'
     echo "- Raw samples: \`$RAW\`"
     echo "- Storage samples: \`$STORAGE\`"
