@@ -35,8 +35,9 @@
 
 #define SPL_LEGACY_VALUE_RUNTIME 1
 #define SIMPLE_RETAINED_PRIVATE_CREDENTIAL_IMPLEMENTATION
-#define SIMPLE_PRIVDROP_V1_IMPLEMENTATION
 #include "runtime.h"
+/* The privilege drop provider belongs to this unity translation unit. */
+#include "runtime_privdrop_v1.c"
 #include "runtime_nonnull.h"
 #if defined(__APPLE__)
 #include <sys/stdio.h>
