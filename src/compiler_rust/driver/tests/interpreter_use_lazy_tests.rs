@@ -297,7 +297,8 @@ fn failed_lazy_load_reports_the_same_error_at_every_use() {
         &[
             "use std.spec.*",
             "use lazy lm_parsebad.{pb}",
-            "use lazy lm_broken.{bf, BX}",
+            "use lazy lm_broken.{bf}",
+            "use lazy lm_broken.{BX}",
             "use lazy lm_broken_glob.*",
             "",
             "describe \"fail twice\":",
@@ -391,4 +392,23 @@ fn lazy_fallback_is_scoped_to_the_importer() {
     assert!(typo_result.expect_err("typo").contains("gfx"));
     assert!(!out.contains("glob-init"), "another importer's glob must not load; got {out:?}");
     assert!(run_interpreted(&cross).expect_err("not imported here").contains("lf"));
+}
+
+/// A module the entry imports eagerly and a lazy module also imports runs its
+/// top-level code once, not again inside the lazy first-use load.
+#[test]
+fn shared_eager_dependency_initializes_once() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "lm_shared.spl", "print(\"shared-init\")\npub fn sf() -> i64:\n    4\n");
+    write(dir.path(), "lm_uses_s.spl", "use lm_shared.{sf}\n\npub fn uses_s() -> i64:\n    sf() + 1\n");
+    let entry = write(
+        dir.path(),
+        "entry.spl",
+        "use lm_shared.{sf}\nuse lazy lm_uses_s.{uses_s}\n\nfn main() -> i64:\n    sf() * 10 + uses_s()\n",
+    );
+    rt_capture_stdout_start();
+    let result = run_interpreted(&entry);
+    let out = rt_capture_stdout_stop();
+    assert_eq!(result, Ok(45));
+    assert_eq!(out.matches("shared-init").count(), 1, "got {out:?}");
 }

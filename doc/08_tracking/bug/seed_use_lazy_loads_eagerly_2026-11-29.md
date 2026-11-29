@@ -159,7 +159,7 @@ Behaviour, base seed against fixed seed (interpreter lane):
 
 Tests:
 
-- `src/compiler_rust/driver/tests/interpreter_use_lazy_tests.rs`: 15 tests (5 added by the review fix: init error at first use, top-level statements, same error at every use, worker first use, importer-scoped fallback).
+- `src/compiler_rust/driver/tests/interpreter_use_lazy_tests.rs`: 16 tests (6 added by the review fix: init error at first use, top-level statements, same error at every use including a second entry for the same module, worker first use, importer-scoped fallback, shared eager dependency initialized once).
 - `pipeline::module_loader::tests::use_lazy_target_is_not_parsed_on_the_interpreter_lane`.
 - `test/01_unit/compiler/95.interp/use_lazy_first_use_spec.spl` (SSpec), with
   fixtures in `test/fixtures/compiler/use_lazy/`. 7 examples after the review fix (7/7 on `-lazy2`, 5/7 on `-lazy`); it passed 5/5 on the fixed
