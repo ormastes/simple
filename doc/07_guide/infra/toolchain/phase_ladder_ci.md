@@ -211,6 +211,22 @@ Windows GNU SJ rows acquire the pinned official JJ archive, verify its
 actual release build-version literal and dependency receipt, then request
 `--require-native-sj-status`; Git passthrough alone does not satisfy that flag.
 
+Protocol acceptance records spawn-to-initialize-ready time, matched-request
+round-trip latency and available Windows root-process peak working-set
+observations on its existing sessions. Missing memory observations retain a
+reason. These are raw measurements: they do not establish warm-cache startup,
+process-tree maximum RSS or an NFR performance PASS.
+
+The native Simple LSP MCP image is also the explicitly selected query worker.
+Before protocol acceptance, the same hashed image must pass bounded direct
+positive and missing-file query probes. Collector receipts bind status, log
+bytes/hash, limits and platform ownership/cleanup. POSIX probes use an inherited
+directory descriptor; Windows uses the unchanged Job owner. The protocol child
+sets `SIMPLE_BINARY` to that exact image, preserving the ordinary tool-text
+error contract for a failed query and checking continued server liveness.
+Direct prerequisite counts are recorded separately from protocol checks. An
+ambient runtime cannot replace a failed worker.
+
 Checker fixtures validate acquisition/refusal logic and do not execute or admit
 the native products. Preserve matching green receipts; run only changed or
 unexecuted rows. Final verification still needs admitted-runtime core/lib/MCP/
