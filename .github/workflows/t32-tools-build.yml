@@ -7,7 +7,13 @@ on:
       - 'examples/10_tooling/trace32_tools/**'
       - 'src/app/mcp/**'
       - 'src/app/simple_lsp_mcp/**'
+      - 'src/app/test_runner_new/**'
+      - 'src/app/buildrunner/**'
+      - 'src/app/serial_mcp/**'
+      - 'src/app/sj/**'
       - 'scripts/check/phase4-tool-binary-acceptance.py'
+      - 'scripts/check/phase4-additional-binary-acceptance.py'
+      - 'scripts/check/test_phase4_additional_binary_acceptance.py'
       - 'scripts/setup/windows-msvc-to-mingw-target-env.shs'
       - 'scripts/setup/tests/windows-msvc-to-mingw-target-env-test.shs'
       - 'tools/claude-plugin/package_release_plugins.shs'
@@ -19,7 +25,13 @@ on:
       - 'examples/10_tooling/trace32_tools/**'
       - 'src/app/mcp/**'
       - 'src/app/simple_lsp_mcp/**'
+      - 'src/app/test_runner_new/**'
+      - 'src/app/buildrunner/**'
+      - 'src/app/serial_mcp/**'
+      - 'src/app/sj/**'
       - 'scripts/check/phase4-tool-binary-acceptance.py'
+      - 'scripts/check/phase4-additional-binary-acceptance.py'
+      - 'scripts/check/test_phase4_additional_binary_acceptance.py'
       - 'scripts/setup/windows-msvc-to-mingw-target-env.shs'
       - 'scripts/setup/tests/windows-msvc-to-mingw-target-env-test.shs'
       - 'tools/claude-plugin/package_release_plugins.shs'
@@ -43,7 +55,7 @@ on:
         description: Select one tool for a focused repair attempt, or the full inventory
         default: all
         type: choice
-        options: [all, cmm_lsp, t32_mcp, t32_lsp_mcp, t32_cli, simple_mcp_server, simple_lsp_mcp_server]
+        options: [all, cmm_lsp, t32_mcp, t32_lsp_mcp, t32_cli, simple_mcp_server, simple_lsp_mcp_server, simple_test_runner, simple_build_runner, serial_mcp, sj]
 
 permissions:
   contents: read
@@ -73,13 +85,14 @@ jobs:
           ! grep -q 'src/' build/release-plugins/cmm-lsp.config.json
   tools:
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
-    name: Phase 4 tools — ${{ matrix.platform }}
+    name: Phase 4 tools — ${{ matrix.platform }} — ${{ matrix.tool }}
     strategy:
       fail-fast: false
       matrix:
         platform: ${{ fromJSON((inputs.cross_only || inputs.codec_probe_only) && '["windows-x86_64-msvc-to-mingw"]' || '["linux-x86_64","windows-x86_64","windows-x86_64-msvc","windows-x86_64-msvc-to-mingw"]') }}
+        tool: ${{ fromJSON(inputs.codec_probe_only && '["codec-probe"]' || (inputs.tool && inputs.tool != 'all') && format('["{0}"]', inputs.tool) || '["cmm_lsp","t32_mcp","t32_lsp_mcp","t32_cli","simple_mcp_server","simple_lsp_mcp_server","simple_test_runner","simple_build_runner","serial_mcp","sj"]') }}
     runs-on: ${{ startsWith(matrix.platform, 'windows-') && 'windows-latest' || 'ubuntu-latest' }}
-    timeout-minutes: 350
+    timeout-minutes: 120
     defaults:
       run:
         shell: bash
@@ -110,7 +123,9 @@ jobs:
           printf 'schema: phase4-tool-attempt-v1\nsource_revision: %s\nplatform: %s\n' \
             "$GITHUB_SHA" '${{ matrix.platform }}' > build/phase4-tools/evidence/attempt.sdn
       - name: Verify binary acceptance harness
-        run: python -m unittest discover -s scripts/check -p test_phase4_tool_binary_acceptance.py
+        run: |
+          python -m unittest discover -s scripts/check -p test_phase4_tool_binary_acceptance.py
+          python -m unittest discover -s scripts/check -p test_phase4_additional_binary_acceptance.py
       - name: Install native LLVM tools (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -289,7 +304,7 @@ jobs:
       - name: Build and accept every native tool
         if: '!inputs.codec_probe_only'
         env:
-          SELECTED_TOOL: ${{ inputs.tool || 'all' }}
+          SELECTED_TOOL: ${{ matrix.tool }}
           SIMPLE_FILE_WORKERS: '1'
         run: |
           if [ "$PRODUCER_PLATFORM" != '${{ matrix.platform }}' ]; then
@@ -312,7 +327,11 @@ jobs:
             t32_lsp_mcp:mcp:examples/10_tooling/trace32_tools/t32_lsp_mcp/main.spl \
             t32_cli:cli:examples/10_tooling/trace32_tools/t32_cli/main.spl \
             simple_mcp_server:mcp:src/app/mcp/main.spl \
-            simple_lsp_mcp_server:mcp:src/app/simple_lsp_mcp/main.spl; do
+            simple_lsp_mcp_server:mcp:src/app/simple_lsp_mcp/main.spl \
+            simple_test_runner:additional:src/app/test_runner_new/main.spl \
+            simple_build_runner:additional:src/app/buildrunner/main.spl \
+            serial_mcp:additional:src/app/serial_mcp/main.spl \
+            sj:additional:src/app/sj/main.spl; do
             name=${spec%%:*}; rest=${spec#*:}; kind=${rest%%:*}; entry=${rest#*:}
             if [ "$SELECTED_TOOL" != all ] && [ "$name" != "$SELECTED_TOOL" ]; then
               continue
@@ -334,12 +353,21 @@ jobs:
               continue
             fi
             chmod +x "$output"
-            if python scripts/check/phase4-tool-binary-acceptance.py --kind "$kind" \
-                --profile "$name" --binary "$output" --evidence "build/phase4-tools/evidence/$name.acceptance.sdn" \
+            if [ "$kind" = additional ]; then
+              set -- python scripts/check/phase4-additional-binary-acceptance.py \
+                --compiler "$producer"
+            else
+              set -- python scripts/check/phase4-tool-binary-acceptance.py --kind "$kind"
+            fi
+            if "$@" --profile "$name" --binary "$output" --evidence "build/phase4-tools/evidence/$name.acceptance.sdn" \
                 > "build/phase4-tools/evidence/$name.acceptance.log" 2>&1; then
               printf '%s=PASS\n' "$name" >> build/phase4-tools/evidence/STATUS
             else
-              printf '%s=ACCEPTANCE_FAILED\n' "$name" >> build/phase4-tools/evidence/STATUS
+              if grep -q '^failure_kind: "prerequisite"$' "build/phase4-tools/evidence/$name.acceptance.sdn"; then
+                printf '%s=PREREQUISITE_FAILED\n' "$name" >> build/phase4-tools/evidence/STATUS
+              else
+                printf '%s=ACCEPTANCE_FAILED\n' "$name" >> build/phase4-tools/evidence/STATUS
+              fi
               failures=$((failures + 1))
             fi
           done
@@ -352,7 +380,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: phase4-tools-${{ matrix.platform }}-${{ github.sha }}
+          name: phase4-tools-${{ matrix.platform }}-${{ matrix.tool }}-${{ github.sha }}
           path: |
             build/phase4-tools/artifacts
             build/phase4-tools/evidence
