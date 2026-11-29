@@ -172,4 +172,28 @@ expect_reject cpu-report-incomplete-descriptor verify
 write_signed_cpu_report test.provider x86_64-linux 2/3/4/5
 expect_reject cpu-report-other-provider verify
 
+request_cpu_evidence() {
+    sh "$root/scripts/audit/processing-static-evidence-request.shs" \
+        "$work/manifest.tsv" "$work/signature.bin" "$work/trust.tsv" \
+        "$work/artifact" "$work/source" "$work/build" "$work/compiler" \
+        "$work/abi" "$work/report.tsv" "$work"
+}
+
+write_signed_cpu_report "$cpu_provider" x86_64-linux 2/3/4/5
+request=$(request_cpu_evidence 2>"$work/request.stderr")
+case "$request" in "$work"/processing-static-request.*/evidence.v2.tsv) ;; *) exit 1 ;; esac
+awk -F '\t' -v provider="$cpu_provider" -v artifact="$artifact_hash" -v report="$(hash "$work/report.tsv")" '
+    NR == 1 { schema = ($1 == "schema" && $2 == "simple.sffi-evidence.v2") }
+    $1 == "provider_id" { right_provider = ($2 == provider) }
+    $1 == "artifact_sha256" { right_artifact = ($2 == artifact) }
+    $1 == "verification_report_sha256" { right_report = ($2 == report) }
+    $1 == "evidence_verified" { claimed_verification = 1 }
+    END { exit !(schema && right_provider && right_artifact && right_report && !claimed_verification) }
+' "$request"
+test ! -e "$(dirname "$request")/evidence.v2.sig"
+echo 'PASS: canonical unsigned CPU deployment request emitted'
+
+printf 'changed report\n' >>"$work/report.tsv"
+expect_reject cpu-request-tampered-input request_cpu_evidence
+
 echo 'STATUS: PASS sffi-evidence-admission-contract'
