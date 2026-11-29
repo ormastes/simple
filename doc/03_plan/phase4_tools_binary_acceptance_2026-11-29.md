@@ -231,3 +231,24 @@ inventory baseline (source_variants 412/399, migration 4043/3546). No FFI
 declaration/provider was changed by this repair; the audit is not PASS and
 remains a separate release-verification concern. Mandatory claim reaping also
 changed unrelated tracking metadata; those files are excluded from the patch.
+
+## Focused T32 MCP import and compilation-route repair
+
+The retained MSVC HIR errors resolve to missing owner imports: main must import
+t32_make_tool_result/error from protocol; session_state_tools must import
+t32_add_history from session_tools; window open/capture belong to window_tools,
+not session_tools. Existing implementations/exports are reused unchanged.
+
+RC68 defaults SIMPLE_FILE_WORKERS to 1, but its pool usability gate normally
+rejects an explicit --threads 1 unless the special single-unit admission is
+selected. The old raw tool invocation therefore did not select the normal
+per-file coordinator. Request file workers explicitly with a bounded maximum
+of two for tool builds; actual selection/concurrency still obeys all normal
+memory/environment/ledger checks. No shard fallback or checker gate is disabled.
+Hello and the already-passing decoder probe retain their existing settings.
+
+A manual tool selector permits one changed tool to be rebuilt and exercised
+without repeating unrelated rows. Normal runs retain the complete inventory;
+an empty selected inventory cannot pass. The next native T32 MCP build and
+offline implementation acceptance are required before claiming this repair
+verified. The generic worker crashes and T32 LSP type-loss remain unresolved.

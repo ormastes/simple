@@ -39,6 +39,11 @@ on:
         description: Run only the native observer-data link regression after both Hello gates
         default: false
         type: boolean
+      tool:
+        description: Select one tool for a focused repair attempt, or the full inventory
+        default: all
+        type: choice
+        options: [all, cmm_lsp, t32_mcp, t32_lsp_mcp, t32_cli, simple_mcp_server, simple_lsp_mcp_server]
 
 permissions:
   contents: read
@@ -283,6 +288,9 @@ jobs:
             "$BUILD_TARGET" "$probe_sha" > build/phase4-tools/evidence/observer-data/receipt.sdn
       - name: Build and accept every native tool
         if: '!inputs.codec_probe_only'
+        env:
+          SELECTED_TOOL: ${{ inputs.tool || 'all' }}
+          SIMPLE_FILE_WORKERS: '1'
         run: |
           if [ "$PRODUCER_PLATFORM" != '${{ matrix.platform }}' ]; then
             . scripts/setup/windows-msvc-to-mingw-target-env.shs
@@ -295,6 +303,9 @@ jobs:
           fi
           export SIMPLE_LIB="$PWD/src"
           failures=0
+          attempted=0
+          printf 'schema: phase4-tool-selection-v1\nselected_tool: %s\nrequested_file_workers: 1\nrequested_workers: 2\n' \
+            "$SELECTED_TOOL" > build/phase4-tools/evidence/tool-selection.sdn
           for spec in \
             cmm_lsp:lsp:examples/10_tooling/trace32_tools/cmm_lsp/mod.spl \
             t32_mcp:mcp:examples/10_tooling/trace32_tools/t32_mcp/main.spl \
@@ -303,6 +314,10 @@ jobs:
             simple_mcp_server:mcp:src/app/mcp/main.spl \
             simple_lsp_mcp_server:mcp:src/app/simple_lsp_mcp/main.spl; do
             name=${spec%%:*}; rest=${spec#*:}; kind=${rest%%:*}; entry=${rest#*:}
+            if [ "$SELECTED_TOOL" != all ] && [ "$name" != "$SELECTED_TOOL" ]; then
+              continue
+            fi
+            attempted=$((attempted + 1))
             output="$PWD/build/phase4-tools/artifacts/$name$EXE_SUFFIX"
             rc=0
             timeout 2700 "$producer" native-build \
@@ -311,7 +326,7 @@ jobs:
               --source examples/10_tooling/trace32_tools \
               --source "$(dirname "$entry")" \
               --entry-closure --entry "$entry" --target "$BUILD_TARGET" \
-              --mode one-binary --runtime-bundle core-c-bootstrap --threads 1 --cache-dir "build/phase4-tools/cache/$name" \
+              --mode one-binary --runtime-bundle core-c-bootstrap --threads 2 --cache-dir "build/phase4-tools/cache/$name" \
               --output "$output" > "build/phase4-tools/evidence/$name.build.log" 2>&1 || rc=$?
             if [ "$rc" -ne 0 ] || [ ! -s "$output" ]; then
               printf '%s=BUILD_FAILED:%s\n' "$name" "$rc" >> build/phase4-tools/evidence/STATUS
@@ -328,7 +343,10 @@ jobs:
               failures=$((failures + 1))
             fi
           done
+          printf 'attempted: %s\nfailures: %s\n' "$attempted" "$failures" \
+            >> build/phase4-tools/evidence/tool-selection.sdn
           cat build/phase4-tools/evidence/STATUS
+          [ "$attempted" -gt 0 ]
           [ "$failures" -eq 0 ]
       - name: Retain exact binaries and terminal evidence
         if: always()
