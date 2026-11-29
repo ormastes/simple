@@ -77,25 +77,43 @@ class Evidence:
                 stdout=stdout, stderr=stderr, creationflags=CREATION_FLAGS,
                 start_new_session=os.name != "nt")
             timed_out = False
+            cleanup_failures = []
             try:
                 process.wait(timeout=self.timeout if timeout is None else timeout)
             except subprocess.TimeoutExpired:
                 timed_out = True
-                if os.name == "nt":
-                    taskkill = Path(os.environ["SystemRoot"]) / "System32/taskkill.exe"
-                    cleanup = subprocess.run([str(taskkill), "/PID", str(process.pid), "/T", "/F"],
-                        stdout=stderr, stderr=stderr, creationflags=CREATION_FLAGS, timeout=5)
-                    require(cleanup.returncode == 0 or process.poll() is not None,
-                            "cannot terminate timed-out owned process tree")
-                else:
+                try:
+                    if os.name == "nt":
+                        taskkill = Path(os.environ["SystemRoot"]) / "System32/taskkill.exe"
+                        cleanup = subprocess.run([str(taskkill), "/PID", str(process.pid), "/T", "/F"],
+                            stdout=stderr, stderr=stderr, creationflags=CREATION_FLAGS, timeout=5)
+                        if cleanup.returncode != 0:
+                            cleanup_failures.append("owned process-tree cleanup exit=" + str(cleanup.returncode))
+                    else:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                except Exception as failure:
+                    cleanup_failures.append("owned process-tree cleanup: " + repr(failure))
+                finally:
+                    # Tree cleanup may itself time out or fail. Always attempt
+                    # to terminate/reap the direct child within a finite bound.
                     try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                process.wait(timeout=5)
+                        if process.poll() is None:
+                            process.kill()
+                    except Exception as failure:
+                        cleanup_failures.append("direct child kill: " + repr(failure))
+                    try:
+                        process.wait(timeout=5)
+                    except Exception as failure:
+                        cleanup_failures.append("direct child wait: " + repr(failure))
         record.with_suffix(".exit.sdn").write_text(
-            f"exit_status: {process.returncode}\ntimed_out: {str(timed_out).lower()}\n")
-        require(not timed_out, name + " exceeded its deadline")
+            "exit_status: " + (str(process.returncode) if process.returncode is not None else "null")
+            + f"\ntimed_out: {str(timed_out).lower()}\n"
+            + "cleanup_failures: " + json.dumps(cleanup_failures) + "\n")
+        cleanup_detail = "; " + "; ".join(cleanup_failures) if cleanup_failures else ""
+        require(not timed_out, name + " exceeded its deadline" + cleanup_detail)
         require(record.with_suffix(".stdout").stat().st_size <= 4 * 1024 * 1024,
                 name + " stdout exceeded bound")
         output = record.with_suffix(".stdout").read_text(encoding="utf-8", errors="replace")
