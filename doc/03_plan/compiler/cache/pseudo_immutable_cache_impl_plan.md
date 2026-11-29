@@ -97,3 +97,19 @@ S2-6 and S3-4..S3-6 gating instance artifacts and B-1..B-3 gating the
 invalidation stage. Early-start set meanwhile: S3-F0, S3-F1, S3-F2, S3-F6
 (early half), S3-F10. One object per instance. Coverage is gated on decision
 and condition coverage.
+
+## 6. Status 2026-11-29 (generic TLDR stages S3-F0..F10, engine S1-1..S2-1)
+
+Landed on release/1.0.0: #12428 S3-F0 generic substitution model public API
+(merge 9f4e68881b); #12420 S3-F1 generic open need + template section v3
+(merge e45fd2d958).
+
+In review/fixing, NOT landed:
+- S3-F2 needed-instance: review verdict BLOCK, fixing (args_id binding, lowercase `any`).
+- Engine S1-1, S1-2 (partial), S1-3, S1-5, S2-1: `aot_compile` and main `stage_lower_hir` stay direct; wiring them is next.
+
+Owner decisions: engine first (2026-11-28, unchanged); reviews by Opus while
+Fable is rate-limited until Dec 4, Fable re-reviews landed PRs after.
+
+Blocked by environment: engine native seams need a native compile lane /
+deployed pure-Simple full-CLI binary.
