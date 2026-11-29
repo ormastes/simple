@@ -224,5 +224,189 @@ class AdditionalAcceptanceTests(unittest.TestCase):
             self.assertIn("timed_out: true", (root / "logs/timeout.exit.sdn").read_text())
 
 
+class CanonicalInterpreterOwnerTests(unittest.TestCase):
+    """Real shell owner plus a compiled native command double, not a product.
+
+    One tiny C fixture is compiled with an already installed compiler. No tool
+    download, Simple build, seed invocation, or product admission occurs here.
+    """
+
+    def test_shell_owner_rejects_false_native_success_and_crashes(self):
+        git_bash = Path("C:/Program Files/Git/usr/bin/bash.exe")
+        bash = str(git_bash) if git_bash.is_file() else shutil.which("bash")
+        self.assertIsNotNone(bash)
+        installed = sorted((Path.home() / ".simple/toolchains").glob("llvm-mingw-*/bin/clang.exe")) if os.name == "nt" else []
+        compiler = str(installed[-1]) if installed else shutil.which("clang")
+        if not compiler:
+            self.skipTest("native harness double requires an already installed clang; no download allowed")
+        source_text = r'''#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+/* Harness command double only. A returned 139 models an abnormal status. */
+int main(int argc, char **argv) {
+  const char *mode = getenv("CANONICAL_OWNER_FIXTURE_MODE");
+  const char *name;
+  FILE *source;
+  if (!mode || argc < 2) return 3;
+  if (!strcmp(argv[1], "--help")) {
+    if (!strcmp(mode, "empty-help")) return 0;
+    puts("Simple Language v1.2.3-fixture\nUsage:\n  simple <file.spl>  Run source file");
+    return 0;
+  }
+  if (!strcmp(argv[1], "--version")) {
+    puts(!strcmp(mode, "wrong-version") ? "not-a-Simple-version" : "Simple v1.2.3-fixture");
+    return 0;
+  }
+  if (!strcmp(argv[1], "--compile") || !strcmp(argv[1], "compile") ||
+      !strcmp(argv[1], "build") || !strcmp(argv[1], "native-build")) return 2;
+  name = strrchr(argv[1], '/');
+  if (!name) name = strrchr(argv[1], '\\');
+  name = name ? name + 1 : argv[1];
+  if (!strcmp(name, "broken.spl")) {
+    if (!strcmp(mode, "missing-parser-diagnostic")) return 1;
+    fprintf(stderr, "Parse error in %s:\n  fixture syntax error\n", argv[1]);
+    return !strcmp(mode, "parser-crash") ? 139 : 1;
+  }
+  if (strcmp(name, "program.spl")) return 3;
+  source = fopen(argv[1], "rb");
+  if (!source) return 4;
+  fclose(source);
+  puts(argc > 2 && !strcmp(mode, "forced-wrong-output") ? "wrong program output" : "canonical interpreter product");
+  if (argc > 2 && !strcmp(mode, "forced-extra-output")) puts("unexpected extra line");
+  fputs("simple_execution_mode_v1 requested=interpreter actual=interpreter fallback=false\n", stderr);
+  return 0;
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="canonical-interpreter-native-double-") as directory:
+            compile_root = Path(directory)
+            source = compile_root / "fixture.c"
+            source.write_text(source_text, encoding="utf-8", newline="\n")
+            fixture = compile_root / ("fixture-command.exe" if os.name == "nt" else "fixture-command")
+            compile_evidence = acceptance.Evidence(compile_root / "compile-logs", 120)
+            code, output = compile_evidence.run("clang", [compiler, "-O0", source, "-o", fixture], cwd=compile_root)
+            self.assertEqual(code, 0, output + (compile_evidence.directory / "clang.stderr").read_text())
+            acceptance.native_identity(fixture)
+            self.exercise_modes(bash, git_bash, fixture)
+
+    def exercise_modes(self, bash, git_bash, fixture):
+        for mode in ("valid", "parser-crash", "missing-parser-diagnostic",
+                     "forced-wrong-output", "forced-extra-output", "empty-help", "wrong-version"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(
+                    prefix="canonical-interpreter-owner-" + mode + "-") as directory:
+                root = Path(directory)
+                retained = root / "retained evidence"
+                env = dict(os.environ, CANONICAL_OWNER_FIXTURE_MODE=mode)
+                for key in ("BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"):
+                    env.pop(key, None)
+                if git_bash.is_file():
+                    env["PATH"] = str(git_bash.parent) + os.pathsep + str(git_bash.parents[2] / "bin")
+                evidence = acceptance.Evidence(root / "harness-logs", 120)
+                try:
+                    code, output = evidence.run("canonical-owner", [bash, "--noprofile", "--norc",
+                        (acceptance.WORKSPACE / "scripts/bootstrap/tests/canonical-interpreter-product-test.shs").as_posix(),
+                        fixture.as_posix(), retained.as_posix()], cwd=root, env=env)
+                    if mode == "valid":
+                        self.assertEqual(code, 0, output + (evidence.directory / "canonical-owner.stderr").read_text())
+                        self.assertIn("PASS: canonical interpreter product", output)
+                        self.assertTrue((retained / "conflict-3.stderr").is_file())
+                        self.assertIn("Parse error in ", (retained / "error.stderr").read_text())
+                    else:
+                        self.assertNotEqual(code, 0, mode)
+                        self.assertNotIn("PASS: canonical interpreter product", output)
+                        # Confirm the intended boundary was reached; unrelated
+                        # early rejection cannot satisfy these negative cases.
+                        if mode in ("parser-crash", "missing-parser-diagnostic"):
+                            self.assertTrue((retained / "conflict-3.stderr").is_file())
+                            error = (retained / "error.stderr").read_text()
+                            if mode == "parser-crash": self.assertIn("Parse error in ", error)
+                            else: self.assertEqual(error, "")
+                            self.assertFalse((retained / "help.stdout").exists())
+                        elif mode in ("forced-wrong-output", "forced-extra-output"):
+                            forced = (retained / "forced.stdout").read_text()
+                            self.assertEqual(forced, "wrong program output\n" if mode == "forced-wrong-output"
+                                             else "canonical interpreter product\nunexpected extra line\n")
+                            self.assertFalse((retained / "conflict-0.stderr").exists())
+                        elif mode == "empty-help":
+                            self.assertEqual((retained / "help.stdout").read_text(), "")
+                            self.assertIn("Parse error in ", (retained / "error.stderr").read_text())
+                            self.assertFalse((retained / "version.stdout").exists())
+                        elif mode == "wrong-version":
+                            self.assertEqual((retained / "version.stdout").read_text(), "not-a-Simple-version\n")
+                            self.assertIn("Simple Language v", (retained / "help.stdout").read_text())
+                    self.assertTrue((retained / "stdout").is_file())
+                    self.assertTrue((retained / "program.spl").is_file())
+                except Exception:
+                    retained_root = acceptance.WORKSPACE / "build/runner-interpreter-review"
+                    retained_root.mkdir(parents=True, exist_ok=True)
+                    failure = Path(tempfile.mkdtemp(prefix="native-fixture-failure-" + mode + "-", dir=retained_root))
+                    shutil.copytree(root, failure, dirs_exist_ok=True)
+                    print("Retained harness failure: " + str(failure), file=sys.stderr)
+                    raise
+
+
+class InterpreterCompanionTests(unittest.TestCase):
+    """Checker contract tests using explicit mocks, never native admission."""
+
+    def test_invokes_canonical_owner_with_retained_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = acceptance.Evidence(Path(directory) / "logs", 5)
+            binary = Path(sys.executable).resolve()
+            with patch.object(acceptance.shutil, "which", return_value="fixture-sh"), \
+                    patch.object(evidence, "run", return_value=(0,
+                        "PASS: canonical interpreter product mode, conflicts, errors and CLI surface\n")) as run:
+                acceptance.simple_interpreter(binary, evidence)
+            command = run.call_args.args[1]
+            self.assertEqual(command[0], "fixture-sh")
+            self.assertEqual(Path(command[1]), acceptance.WORKSPACE /
+                             "scripts/bootstrap/tests/canonical-interpreter-product-test.shs")
+            self.assertEqual(command[2], binary.as_posix())
+            self.assertEqual(command[3], (evidence.directory / "canonical-product").as_posix())
+            self.assertEqual(evidence.checks, 1)
+
+    def test_interpreter_rejects_crash_even_with_pass_text(self):
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = acceptance.Evidence(Path(directory) / "logs", 5)
+            with patch.object(acceptance.shutil, "which", return_value="fixture-sh"), \
+                    patch.object(evidence, "run", return_value=(139,
+                        "PASS: canonical interpreter product mode, conflicts, errors and CLI surface\n")):
+                with self.assertRaisesRegex(AssertionError, "canonical native product"):
+                    acceptance.simple_interpreter(Path(sys.executable), evidence)
+            self.assertEqual(evidence.checks, 0)
+
+    def test_interpreter_rejects_empty_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = acceptance.Evidence(Path(directory) / "logs", 5)
+            with patch.object(acceptance.shutil, "which", return_value="fixture-sh"), \
+                    patch.object(evidence, "run", return_value=(0, "")):
+                with self.assertRaisesRegex(AssertionError, "canonical native product"):
+                    acceptance.simple_interpreter(Path(sys.executable), evidence)
+            self.assertEqual(evidence.checks, 0)
+
+    def test_interpreter_native_identity_failure_is_artifact_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "interpreter-wrapper"
+            source.write_text("#!/bin/sh\nexit 0\n")
+            receipt = root / "receipt.sdn"
+            self.assertEqual(acceptance.main(["--binary", str(source),
+                "--profile", "simple_interpreter", "--evidence", str(receipt)]), 1)
+            self.assertIn('failure_kind: "artifact"', receipt.read_text())
+            self.assertIn('status: "FAIL"', receipt.read_text())
+            self.assertIn("checks: 0", receipt.read_text())
+
+    def test_compiler_failure_prevents_any_runner_calibration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            evidence = acceptance.Evidence(root / "logs", 5)
+            compiler = root / "interpreter"
+            with patch.object(acceptance, "native_identity", return_value=(compiler, "different-hash")), \
+                    patch.object(acceptance.os.path, "samefile", return_value=False), \
+                    patch.object(evidence, "run", return_value=(139, "")) as run:
+                with self.assertRaises(acceptance.PrerequisiteFailure):
+                    acceptance.simple_test_runner(Path(sys.executable), evidence, compiler)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(evidence.runner_calibrations_started, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

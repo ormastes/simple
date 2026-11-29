@@ -8,12 +8,14 @@ on:
       - 'src/app/mcp/**'
       - 'src/app/simple_lsp_mcp/**'
       - 'src/app/test_runner_new/**'
+      - 'src/app/cli/interpreter_main.spl'
       - 'src/app/buildrunner/**'
       - 'src/app/serial_mcp/**'
       - 'src/app/sj/**'
       - 'scripts/check/phase4-tool-binary-acceptance.py'
       - 'scripts/check/phase4-additional-binary-acceptance.py'
       - 'scripts/check/test_phase4_additional_binary_acceptance.py'
+      - 'scripts/bootstrap/tests/canonical-interpreter-product-test.shs'
       - 'scripts/setup/windows-msvc-to-mingw-target-env.shs'
       - 'scripts/setup/tests/windows-msvc-to-mingw-target-env-test.shs'
       - 'tools/claude-plugin/package_release_plugins.shs'
@@ -26,12 +28,14 @@ on:
       - 'src/app/mcp/**'
       - 'src/app/simple_lsp_mcp/**'
       - 'src/app/test_runner_new/**'
+      - 'src/app/cli/interpreter_main.spl'
       - 'src/app/buildrunner/**'
       - 'src/app/serial_mcp/**'
       - 'src/app/sj/**'
       - 'scripts/check/phase4-tool-binary-acceptance.py'
       - 'scripts/check/phase4-additional-binary-acceptance.py'
       - 'scripts/check/test_phase4_additional_binary_acceptance.py'
+      - 'scripts/bootstrap/tests/canonical-interpreter-product-test.shs'
       - 'scripts/setup/windows-msvc-to-mingw-target-env.shs'
       - 'scripts/setup/tests/windows-msvc-to-mingw-target-env-test.shs'
       - 'tools/claude-plugin/package_release_plugins.shs'
@@ -370,6 +374,46 @@ jobs:
               continue
             fi
             attempted=$((attempted + 1))
+            compiler_for_acceptance="$producer"
+            if [ "$name" = simple_test_runner ]; then
+              # A bootstrap P3 implements native-build, not ordinary run SPEC.
+              # Build the existing distinct interpreter product; this is no
+              # strict full-CLI/capsule admission and never uses a seed fallback.
+              interpreter="$PWD/build/phase4-tools/artifacts/simple_interpreter$EXE_SUFFIX"
+              interpreter_cache_root="$PWD/build/phase4-tools/cache/runner-interpreter"
+              if [ "$RUNNER_OS" = Windows ]; then
+                interpreter_cache_root=$(cygpath -m "$interpreter_cache_root")
+              fi
+              printf 'interpreter_role: standalone-interpreter-prerequisite\ncache_root_interpreter: "%s"\n' \
+                "$interpreter_cache_root" >> build/phase4-tools/evidence/tool-selection.sdn
+              interpreter_rc=0
+              timeout 2700 "$producer" native-build \
+                --source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled \
+                --source src/compiler --source src/app --source src/lib --source src/os \
+                --source src/plugins --source src/package_ownership --source src/compositions \
+                --entry-closure --entry src/app/cli/interpreter_main.spl --target "$BUILD_TARGET" \
+                --mode one-binary --runtime-bundle core-c-bootstrap --threads 2 \
+                --cache-dir "$interpreter_cache_root" --output "$interpreter" \
+                > build/phase4-tools/evidence/simple_interpreter.build.log 2>&1 || interpreter_rc=$?
+              if [ "$interpreter_rc" -ne 0 ] || [ ! -s "$interpreter" ]; then
+                printf 'simple_interpreter=BUILD_FAILED:%s\nsimple_test_runner=PREREQUISITE_FAILED:interpreter-build\n' \
+                  "$interpreter_rc" >> build/phase4-tools/evidence/STATUS
+                failures=$((failures + 1))
+                continue
+              fi
+              chmod +x "$interpreter"
+              if ! python scripts/check/phase4-additional-binary-acceptance.py \
+                  --profile simple_interpreter --binary "$interpreter" --timeout 300 \
+                  --evidence build/phase4-tools/evidence/simple_interpreter.acceptance.sdn \
+                  > build/phase4-tools/evidence/simple_interpreter.acceptance.log 2>&1; then
+                printf 'simple_interpreter=ACCEPTANCE_FAILED\nsimple_test_runner=PREREQUISITE_FAILED:interpreter-product\n' \
+                  >> build/phase4-tools/evidence/STATUS
+                failures=$((failures + 1))
+                continue
+              fi
+              printf 'simple_interpreter=PASS:standalone-product-only\n' >> build/phase4-tools/evidence/STATUS
+              compiler_for_acceptance="$interpreter"
+            fi
             output="$PWD/build/phase4-tools/artifacts/$name$EXE_SUFFIX"
             tool_cache_root="$PWD/build/phase4-tools/cache/$name"
             if [ "$RUNNER_OS" = Windows ]; then
@@ -393,7 +437,7 @@ jobs:
             chmod +x "$output"
             if [ "$kind" = additional ]; then
               set -- python scripts/check/phase4-additional-binary-acceptance.py \
-                --compiler "$producer"
+                --compiler "$compiler_for_acceptance"
             else
               set -- python scripts/check/phase4-tool-binary-acceptance.py --kind "$kind"
             fi
