@@ -20,7 +20,7 @@ Spy Test Double Specification
 | Category | Standard Library |
 | Status | Active |
 | Source | `test/01_unit/lib/common/testing/mock/spy_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 Spy Test Double Specification
@@ -268,14 +268,18 @@ expect(Spy.new("idle").summary()).to_equal("Spy 'idle': 0 call(s)\n")
    - Expected: async_spy.method_call_count("m") equals `1`
    - Expected: gc_async_spy.method_call_count("m") equals `1`
    - Expected: gc_sync_spy.method_call_count("m") equals `1`
-- and a family-path spy is accepted where the common Spy is expected
-   - Expected: common.total_calls() equals `1`
+- and every family-path spy is accepted where the common Spy is expected
+   - Expected: as_common.len() equals `4`
+   - Expected: common_spy_total(sync_spy) equals `1`
+   - Expected: common_spy_total(async_spy) equals `1`
+   - Expected: common_spy_total(gc_async_spy) equals `1`
+   - Expected: common_spy_total(gc_sync_spy) equals `1`
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 17 lines folded for reproduction.
+Runnable source: 23 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -293,9 +297,15 @@ expect(sync_spy.method_call_count("m")).to_equal(1)
 expect(async_spy.method_call_count("m")).to_equal(1)
 expect(gc_async_spy.method_call_count("m")).to_equal(1)
 expect(gc_sync_spy.method_call_count("m")).to_equal(1)
-step("and a family-path spy is accepted where the common Spy is expected")
-val common: Spy = sync_spy
-expect(common.total_calls()).to_equal(1)
+step("and every family-path spy is accepted where the common Spy is expected")
+val as_common: [Spy] = [sync_spy, async_spy, gc_async_spy, gc_sync_spy]
+# oracle: each family import re-exports the one common class, so all four
+# fit a [Spy] and a Spy parameter, and each recorded exactly one call
+expect(as_common.len()).to_equal(4)
+expect(common_spy_total(sync_spy)).to_equal(1)
+expect(common_spy_total(async_spy)).to_equal(1)
+expect(common_spy_total(gc_async_spy)).to_equal(1)
+expect(common_spy_total(gc_sync_spy)).to_equal(1)
 ```
 
 </details>
@@ -324,15 +334,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `e8159882f9bcf52094cca1e1522f29d5a56a537e9f9e3b43faffd377cd3a7054`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `5962a32a28e2ec5f5cc7ba1fe9e15b8752c74ad4dcd8792dcb3ca8d999d765e3`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `e8159882f9bcf52094cca1e1522f29d5a56a537e9f9e3b43faffd377cd3a7054`.
+Source SHA-256: `5962a32a28e2ec5f5cc7ba1fe9e15b8752c74ad4dcd8792dcb3ca8d999d765e3`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `e8159882f9bcf52094cca1e1522f29d5a56a537e9f9e3b43faffd377cd3a7054`  
+Source SHA-256: `5962a32a28e2ec5f5cc7ba1fe9e15b8752c74ad4dcd8792dcb3ca8d999d765e3`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **80/100**; effective score: **80/100**; blockers: **0**.
 
@@ -344,28 +354,28 @@ findings: 10 blockers: 0
   traceability=100 evidence=70 coverage=100 maintainability=70
   cache=not-used suppressed=0
   lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
-01_unit/lib/common/testing/mock/spy_spec.spl:1:1: advice SSDOC-ORA-003 [oracle] (-30): 22 unexplained numeric expected value(s)
+01_unit/lib/common/testing/mock/spy_spec.spl:1:1: advice SSDOC-ORA-003 [oracle] (-30): 26 unexplained numeric expected value(s)
   why: Reviewers need to know why a magic expected value is authoritative.
   improve: Name the authoritative expected value or add a '# oracle:' explanation.
-01_unit/lib/common/testing/mock/spy_spec.spl:50:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'starts empty: no calls, nothing matched' has no retained capture or evidence
+01_unit/lib/common/testing/mock/spy_spec.spl:54:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'starts empty: no calls, nothing matched' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/lib/common/testing/mock/spy_spec.spl:60:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'records the method name first, then the call's arguments, numbered in order' has no retained capture or evidence
+01_unit/lib/common/testing/mock/spy_spec.spl:64:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'records the method name first, then the call's arguments, numbered in order' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/lib/common/testing/mock/spy_spec.spl:73:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'records a call with no arguments as just the method name' has no visible step flow
+01_unit/lib/common/testing/mock/spy_spec.spl:77:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'records a call with no arguments as just the method name' has no visible step flow
   why: Ordered visible actions make the manual operable.
   improve: Add ordered step("...") calls for meaningful actions.
-01_unit/lib/common/testing/mock/spy_spec.spl:84:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'counts and returns only the calls to the asked method, in call order' has no retained capture or evidence
+01_unit/lib/common/testing/mock/spy_spec.spl:88:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'counts and returns only the calls to the asked method, in call order' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/lib/common/testing/mock/spy_spec.spl:101:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'answers method_called for a called and an uncalled method' has no visible step flow
+01_unit/lib/common/testing/mock/spy_spec.spl:105:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'answers method_called for a called and an uncalled method' has no visible step flow
   why: Ordered visible actions make the manual operable.
   improve: Add ordered step("...") calls for meaningful actions.
-01_unit/lib/common/testing/mock/spy_spec.spl:125:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'summarises the spy name, the call count, and one line per call' has no visible step flow
+01_unit/lib/common/testing/mock/spy_spec.spl:129:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'summarises the spy name, the call count, and one line per call' has no visible step flow
   why: Ordered visible actions make the manual operable.
   improve: Add ordered step("...") calls for meaningful actions.
-01_unit/lib/common/testing/mock/spy_spec.spl:136:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'summarises an empty spy as the header line alone' has no visible step flow
+01_unit/lib/common/testing/mock/spy_spec.spl:140:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'summarises an empty spy as the header line alone' has no visible step flow
   why: Ordered visible actions make the manual operable.
   improve: Add ordered step("...") calls for meaningful actions.
 doc/06_spec/01_unit/lib/common/testing/mock/spy_spec.md:1:1: advice SSDOC-MNT-005 [maintainability] (-10): generated manual lacks verification or troubleshooting guidance

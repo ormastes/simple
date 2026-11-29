@@ -13,13 +13,14 @@ and lint-kernel maintainers.
 # @req REQ-KPF-009
 
 use std.spec.*
+use std.nogc_sync_mut.io_runtime.{file_write, dir_create_all, dir_remove_all, getpid}
 use app.io.cli_ops.{cli_kernel_executable_path, _cli_process_run}
 use common.kernel_plugin.ids.{kpf_digest256_is_zero, kpf_digest256_equal}
 use common.lint_kernel.model.{LintVerdict, lint_sha256_kpf_digest}
 use compiler.tools.lint.main.{
     LintCliPolicy, LintConfig,
     SimpleLintReceiptInputV1, simple_lint_adapter_result,
-    simple_lint_adapter_result_with_receipt_v1, simple_lint_verdict_name,
+    simple_lint_adapter_result_with_receipt_v1, simple_lint_verdict_name, simple_lint_human_summary,
     LintRunBudgetV1, lint_collect_exempted_rule_masks_v1
 }
 use app.io.cli_lint_commands.{
@@ -157,6 +158,15 @@ describe "Lint budget propagation, timeout classification, and honest rule recei
             expect(mcp_receipt.completeness).to_equal(plain_receipt.completeness)
             expect(mcp_receipt.exit_code).to_equal(plain_receipt.exit_code)
 
+            # MCP warnings are folded into the warning counts by run_lint_command,
+            # so the human summary can no longer read "Lint passed" beside rc=1.
+            val mcp_warned = cli_lint_evaluate_run_receipt_v1(
+                policy, true, 1u32, 1u32, 0u32, 0u32, 0u32,
+                2u32, 0u32, 2u32, 0, 0, false, "rev:mcp-perf-warned"
+            )
+            expect(simple_lint_human_summary(mcp_warned.adapter.kernel_result)).to_equal("Lint completed with 0 error(s) and 2 warning(s)")
+            expect(simple_lint_human_summary(plain_receipt.adapter.kernel_result)).to_equal("Lint passed: all files clean")
+
         it "accounts every requested rule when no file completed, and fails on errors":
             """A run that analysed nothing still conserves rule counts: rules are skipped, or timed out when a file timed out; an infrastructure failure or an error file fails the run."""
             val policy = LintCliPolicy.from_args(["lint"])
@@ -244,6 +254,20 @@ describe "Lint budget propagation, timeout classification, and honest rule recei
 
     context "CLI end-to-end --fast and --max-files JSON receipt emission (ED-T04, ED-T05, ED-T30)":
         """Executes the real simple lint CLI to verify JSON lint-summary carries honest rule counts and budget flags."""
+
+        it "reports an MCP004 cache warning in the summary and exits 1 for lint --mcp-perf":
+            """The MCP warning reaches the receipt, so the human summary and the exit code agree."""
+            val root = "build/tmp/lint_mcp_receipt_spec_{getpid()}"
+            dir_remove_all(root)
+            dir_create_all(root + "/mcp")
+            val path = root + "/mcp/cache_tool.spl"
+            file_write(path, "var RESULT_CACHE: text = \"\"\n")
+            val (stdout, _stderr, code) = run_lint_cli(["lint", path, "--mcp-perf", "--jobs", "1"])
+            dir_remove_all(root)
+            expect(code).to_equal(1)
+            expect(stdout).to_contain("MCP004")
+            expect(stdout).to_contain("Lint completed with")
+            expect(stdout.contains("Lint passed")).to_equal(false)
 
         it "emits partial status and non-zero skipped_rules for simple lint --fast --json on a clean file":
             """Proves the CLI no longer fabricates clean/pass or 100 percent rule completion under --fast."""

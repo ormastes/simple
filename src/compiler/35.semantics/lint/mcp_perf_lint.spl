@@ -12,8 +12,17 @@
 # Does NOT flag:
 # - Comment lines or docstrings
 # - Scan calls inside functions named *reindex*, *rebuild*, *admin*
-# - Subprocess calls in CLI passthrough (handler_kind="cli")
-# - Cache usage with matching invalidation in the same module
+# - Subprocess calls in cli_passthrough.spl, and in a handler whose `fn`
+#   line is preceded by an explicit marker comment that states why it
+#   delegates (mutation or jj/CLI pass-through tools):
+#       # mcp-perf: cli-passthrough -- <reason>
+#   A marker with no reason exempts nothing.
+# - Cache state with an invalidation path in the same module: a function
+#   whose name contains invalidate / clear_cache / reset_cache, a cache
+#   variable reset to None/nil/""/[]/{}/false, or a cache variable compared
+#   with == or != (a keyed, self-validating cache such as path+size+mtime)
+# - Counter variables (*_HITS, *_MISSES, *_REBUILDS, *_BUILDS, *_COUNT):
+#   telemetry about a cache, not cached state
 #
 # ============================================================================
 
@@ -156,8 +165,9 @@ pub fn lint_per_request_subprocess(source: text, path: text) -> [McpPerfLintWarn
     """Detect subprocess execution inside MCP request handlers.
 
     Flags calls to rt_process_run, shell_cmd, or os.exec inside handler
-    functions.  CLI passthrough handlers (handler_kind="cli") are excluded
-    because they are explicitly designed to delegate to the CLI binary.
+    functions.  cli_passthrough.spl and handlers carrying the
+    `# mcp-perf: cli-passthrough -- <reason>` marker are excluded because
+    they are explicitly designed to delegate to the CLI / jj binary.
     """
     var warnings: [McpPerfLintWarning] = []
 
@@ -171,20 +181,27 @@ pub fn lint_per_request_subprocess(source: text, path: text) -> [McpPerfLintWarn
 
     val code_lines = iter_code_lines(source)
     var current_fn = ""
+    var current_exempt = false
+    var marker_pending = false
 
     var li = 0
     while li < code_lines.len():
         val cl = code_lines[li]
         val trimmed = cl.trimmed
 
-        # Skip comment lines
-        if not trimmed.starts_with("#"):
+        if trimmed.starts_with("#"):
+            # Comment lines between the marker and the `fn` keep it pending.
+            if _is_passthrough_marker(trimmed):
+                marker_pending = true
+        else:
             # Track current function
             if trimmed.starts_with("fn ") or trimmed.starts_with("me "):
                 current_fn = _extract_fn_name(trimmed)
+                current_exempt = marker_pending
+            marker_pending = false
 
             # Check for subprocess calls in handler functions
-            if _is_handler_fn(current_fn):
+            if _is_handler_fn(current_fn) and not current_exempt:
                 if _has_subprocess_call(trimmed):
                     warnings.push(McpPerfLintWarning(
                         code: "MCP003",
@@ -207,10 +224,12 @@ pub fn lint_per_request_subprocess(source: text, path: text) -> [McpPerfLintWarn
 pub fn lint_cache_no_invalidation(source: text, path: text) -> [McpPerfLintWarning]:
     """Detect cache variables that are written to but never invalidated.
 
-    Looks for module-level cache variables (var *_CACHE, var *_cache,
-    var cached_*) and checks whether the same module contains an
-    invalidation pattern (setting the cache to empty/nil, or a function
-    named *invalidate*, *clear_cache*, *reset_cache*).
+    Looks for module-level cache variables (var *_CACHE*, var *_cache*,
+    var cached_*, var cache_*), ignoring counters (*_HITS, *_COUNT, ...),
+    and checks whether the same module contains an invalidation path: a
+    function whose name contains invalidate / clear_cache / reset_cache, a
+    cache variable reset to None/nil/""/[]/{}/false, or a cache variable
+    compared with == or != (a keyed cache that validates itself).
     """
     var warnings: [McpPerfLintWarning] = []
 
@@ -234,14 +253,27 @@ pub fn lint_cache_no_invalidation(source: text, path: text) -> [McpPerfLintWarni
             if not line.starts_with(" ") and not line.starts_with("\t"):
                 if _is_cache_var_decl(trimmed):
                     val var_name = _extract_var_name(trimmed)
-                    if var_name != "":
+                    if var_name != "" and not _is_counter_name(var_name):
                         cache_vars.push(var_name)
                         cache_var_lines.push(li + 1)
 
-            # Check for invalidation patterns anywhere in the file
+            # Invalidation functions anywhere in the file
             if _has_invalidation_pattern(trimmed):
                 has_invalidation = true
 
+        li = li + 1
+
+    # Resets and keyed comparisons name a cache variable, so they are checked
+    # once every module-level cache variable is known.
+    li = 0
+    while li < lines.len() and not has_invalidation:
+        val trimmed = lines[li].trim()
+        if not trimmed.starts_with("#"):
+            var vi = 0
+            while vi < cache_vars.len():
+                if _resets_or_checks_cache(trimmed, cache_vars[vi]):
+                    has_invalidation = true
+                vi = vi + 1
         li = li + 1
 
     # If caches exist but no invalidation, warn
@@ -334,6 +366,13 @@ fn _is_handler_fn(name: text) -> bool:
         return true
     false
 
+fn _is_passthrough_marker(trimmed: text) -> bool:
+    """`# mcp-perf: cli-passthrough -- <reason>`; the reason is required."""
+    val prefix = "# mcp-perf: cli-passthrough --"
+    if not trimmed.starts_with(prefix):
+        return false
+    trimmed.replace(prefix, "").trim() != ""
+
 fn _is_admin_fn(name: text) -> bool:
     """Check if function name is an admin/maintenance operation."""
     if name.contains("reindex"):
@@ -396,23 +435,35 @@ fn _extract_var_name(trimmed: text) -> text:
         return ""
     rest.slice(0, end)
 
-fn _has_invalidation_pattern(trimmed: text) -> bool:
-    """Check if line contains a cache invalidation pattern."""
-    # Function definitions that are invalidation-related
-    if trimmed.starts_with("fn invalidate") or trimmed.starts_with("fn clear_cache") or trimmed.starts_with("fn reset_cache"):
-        return true
-    if trimmed.starts_with("me invalidate") or trimmed.starts_with("me clear_cache") or trimmed.starts_with("me reset_cache"):
-        return true
-    # Assignments that reset cache to empty
-    if trimmed.contains("_CACHE = \"\"") or trimmed.contains("_cache = \"\""):
-        return true
-    if trimmed.contains("_CACHE = nil") or trimmed.contains("_cache = nil"):
-        return true
-    if trimmed.contains("_CACHE = []") or trimmed.contains("_cache = []"):
-        return true
-    if trimmed.contains("_CACHE = {}") or trimmed.contains("_cache = {}"):
-        return true
+fn _is_counter_name(name: text) -> bool:
+    """A hit/miss/rebuild counter describes a cache; it is not cached state."""
+    for suffix in ["_HITS", "_hits", "_MISSES", "_misses", "_REBUILDS", "_rebuilds", "_BUILDS", "_builds", "_COUNT", "_count"]:
+        if name.ends_with(suffix):
+            return true
     false
+
+fn _has_invalidation_pattern(trimmed: text) -> bool:
+    """Check if line declares an invalidation function (fn, pub fn or me)."""
+    var decl = trimmed
+    if decl.starts_with("pub "):
+        decl = decl.slice(4)
+    if not decl.starts_with("fn ") and not decl.starts_with("me "):
+        return false
+    val name = _extract_fn_name(decl)
+    name.contains("invalidate") or name.contains("clear_cache") or name.contains("reset_cache")
+
+fn _resets_or_checks_cache(trimmed: text, var_name: text) -> bool:
+    """True when the line resets `var_name` to an empty value or compares it."""
+    # A declaration initialiser is not a reset.
+    if trimmed.starts_with("var ") or trimmed.starts_with("val "):
+        return false
+    val sides = trimmed.split(var_name + " = ")
+    if sides.len() > 1:
+        val rhs = sides[1].trim()
+        for empty in ["None", "nil", "\"\"", "[]", "{{}}", "false"]:
+            if rhs == empty:
+                return true
+    trimmed.contains(var_name + " == ") or trimmed.contains(var_name + " != ")
 
 
 # ============================================================================

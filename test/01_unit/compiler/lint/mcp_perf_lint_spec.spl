@@ -14,8 +14,13 @@ They read raw source lines, so they run before any AST exists:
 |---|---|---|
 | MCP001 | a production wrapper that runs `.spl` source instead of a compiled artifact | wrapper scripts named `*_mcp_server[.cmd]` / `*_lsp_mcp_server[.cmd]` |
 | MCP002 | a full-tree scan (`rt_dir_walk(`, `scan_vault(`, ...) inside a request handler | functions named `handle_*`, `dispatch_*`, `_dispatch_*`, except `*reindex*` / `*rebuild*` / `*admin*` / `*maintenance*` |
-| MCP003 | a subprocess (`rt_process_run(`, `shell_cmd(`, `os.exec(`) inside a request handler | same handlers; `cli_passthrough.spl` is exempt by design |
-| MCP004 | a module-level cache variable with no invalidation path in the module | `var` names containing `_CACHE`/`_cache` or starting `cached_`/`CACHE_`/`cache_` |
+| MCP003 | a subprocess (`rt_process_run(`, `shell_cmd(`, `os.exec(`) inside a request handler | same handlers; `cli_passthrough.spl` and handlers marked `# mcp-perf: cli-passthrough -- <reason>` are exempt by design |
+| MCP004 | a module-level cache variable with no invalidation path in the module | `var` names containing `_CACHE`/`_cache` or starting `cached_`/`CACHE_`/`cache_`, except counters (`*_HITS`, `*_MISSES`, `*_REBUILDS`, `*_BUILDS`, `*_COUNT`) |
+
+An MCP004 invalidation path is a function whose name contains `invalidate`,
+`clear_cache` or `reset_cache`; a reset of a cache variable to `None`, `nil`,
+`""`, `[]`, `{}` or `false`; or a cache variable compared with `==` or `!=`
+(a keyed cache that checks path, size or mtime before it is trusted).
 
 Every rule first checks that the path is MCP code (`/mcp/`, `/mcp_`,
 `/lsp_mcp/`, `/simple_lsp_mcp/` or `mcp_server` in the path) and skips
@@ -136,6 +141,18 @@ describe "MCP performance lint":
         expect(lint_per_request_subprocess("fn handle_x():\n    # rt_process_run(c)\n", HANDLER_PATH).len()).to_equal(0)
         expect(lint_per_request_subprocess("fn handle_x():\n    rt_process_run(c)\n", "src/app/lint/x.spl").len()).to_equal(0)
 
+    it "exempts only a handler carrying a cli-passthrough marker with a reason":
+        # @req REQ-SSPEC-LIB
+        step("the marker above a mutation handler exempts that handler alone")
+        val marked = "# mcp-perf: cli-passthrough -- jj push mutation\n# runs once per user action\nfn handle_push():\n    shell_cmd(p)\nfn handle_log():\n    shell_cmd(l)\n"
+        val warnings = lint_per_request_subprocess(marked, HANDLER_PATH)
+        # oracle: handle_push is marked, handle_log is not
+        expect(warnings.len()).to_equal(1)
+        expect(warnings[0].message).to_contain("handle_log")
+        step("a marker with no reason, or one separated from the fn by code, exempts nothing")
+        expect(lint_per_request_subprocess("# mcp-perf: cli-passthrough --   \nfn handle_push():\n    shell_cmd(p)\n", HANDLER_PATH).len()).to_equal(1)
+        expect(lint_per_request_subprocess("# mcp-perf: cli-passthrough -- push\nval X = 1\nfn handle_push():\n    shell_cmd(p)\n", HANDLER_PATH).len()).to_equal(1)
+
     # @manual scenario evidence
     """
     MCP004: every module-level cache needs an invalidation path.
@@ -158,13 +175,29 @@ describe "MCP performance lint":
         # @req REQ-SSPEC-LIB
         val patterns = ["fn invalidate_all():", "fn clear_cache():", "fn reset_cache():",
             "me invalidate():", "me clear_cache():", "me reset_cache():",
-            "    RESULT_CACHE = \"\"", "    result_cache = \"\"",
-            "    RESULT_CACHE = nil", "    result_cache = nil",
-            "    RESULT_CACHE = []", "    result_cache = []",
-            "    RESULT_CACHE = {}", "    result_cache = {}"]
+            "pub fn bugdb_cache_invalidate():",
+            "    RESULT_CACHE = \"\"", "    RESULT_CACHE = nil", "    RESULT_CACHE = None",
+            "    RESULT_CACHE = []", "    RESULT_CACHE = {{}}", "    RESULT_CACHE = false",
+            "    if RESULT_CACHE == key:", "    if RESULT_CACHE != key:"]
         for pattern in patterns:
             val source = "var RESULT_CACHE = 1\n" + pattern + "\n"
             expect(lint_cache_no_invalidation(source, "src/app/mcp/cache.spl").len()).to_equal(0)
+
+    it "treats a keyed size/mtime check and a None reset as invalidation, and counters as non-caches":
+        # @req REQ-SSPEC-LIB
+        step("a cache trusted only when its path, size and mtime still match")
+        val keyed = "var _DB_CACHE_SIZE: i64 = 0\nvar _DB_CACHE_ROWS: [text] = []\nfn load(size: i64):\n    if _DB_CACHE_SIZE == size:\n        return\n"
+        expect(lint_cache_no_invalidation(keyed, "src/app/mcp/db.spl").len()).to_equal(0)
+        step("an optional cache key reset to None on an unverifiable store")
+        val reset = "var _CTX_CACHE_KEY: Key? = None\nfn pick():\n    _CTX_CACHE_KEY = None\n"
+        expect(lint_cache_no_invalidation(reset, "src/app/mcp/ctx.spl").len()).to_equal(0)
+        step("hit, rebuild and miss counters are telemetry, not cached state")
+        val counters = "var _CTX_CACHE_HITS = 0\nvar _CTX_CACHE_REBUILDS = 0\nvar cache_miss_count = 0\n"
+        expect(lint_cache_no_invalidation(counters, "src/app/mcp/ctx.spl").len()).to_equal(0)
+        step("a declaration initialiser or an overwrite is not invalidation")
+        val never = "var RESULT_CACHE = []\nfn put(v: text):\n    RESULT_CACHE = [v]\n"
+        # oracle: the only empty assignment is the declaration itself
+        expect(lint_cache_no_invalidation(never, "src/app/mcp/cache.spl").len()).to_equal(1)
 
     it "ignores indented, commented, nameless and non-cache declarations":
         # @req REQ-SSPEC-LIB

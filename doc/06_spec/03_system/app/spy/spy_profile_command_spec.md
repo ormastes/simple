@@ -20,7 +20,7 @@
 | Category | Application |
 | Status | Active |
 | Source | `test/03_system/app/spy/spy_profile_command_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 `simple spy profile` Command Specification
@@ -107,10 +107,14 @@ expect(lines[lines.len() - 1]).to_equal("status: complete")
 
 #### reports producer-disclosed loss
 
+- a crafted Loss record near u64::MAX saturates the reported loss
+   - Expected: decoded.lost_events equals `18446744073709551615u64`
+
+
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 8 lines folded for reproduction.
+Runnable source: 15 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -122,6 +126,13 @@ val lines = spy_profile_lines_v1(spy_profile_report_v1(encode(events)))
 # oracle: Loss payloads 3 + 4
 expect(lines[lines.len() - 2]).to_contain("lost_events=7")
 expect(lines[lines.len() - 1]).to_equal("status: incomplete (counts are lower bounds)")
+step("a crafted Loss record near u64::MAX saturates the reported loss")
+var crafted = nested()
+crafted.push(loss(5, 18446744073709551614u64))
+crafted.push(loss(6, 5))
+val decoded = spy_decode_trace_v1(encode(crafted))
+# oracle: (2^64 - 2) + 5 clamps to u64::MAX rather than wrapping to 3
+expect(decoded.lost_events).to_equal(18446744073709551615u64)
 ```
 
 </details>
@@ -273,23 +284,23 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `286e9d7157dbdcb713dccce892fe74e53dfbb22c9fec7ca80fd7e0cc1b930e45`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `ee1a2b8c7f95b6e713bf13a2e7632f8eb4bf4648ea52a934dba403694a4c291a`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `286e9d7157dbdcb713dccce892fe74e53dfbb22c9fec7ca80fd7e0cc1b930e45`.
+Source SHA-256: `ee1a2b8c7f95b6e713bf13a2e7632f8eb4bf4648ea52a934dba403694a4c291a`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `286e9d7157dbdcb713dccce892fe74e53dfbb22c9fec7ca80fd7e0cc1b930e45`  
+Source SHA-256: `ee1a2b8c7f95b6e713bf13a2e7632f8eb4bf4648ea52a934dba403694a4c291a`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
-Raw score: **83/100**; effective score: **83/100**; blockers: **0**.
+Raw score: **85/100**; effective score: **85/100**; blockers: **0**.
 
-SSpec documentization score: 83/100
+SSpec documentization score: 85/100
 source: 03_system/app/spy/spy_profile_command_spec.spl
 mirror: doc/06_spec/03_system/app/spy/spy_profile_command_spec.md (current)
-findings: 8 blockers: 0
-  narrative=100 structure=80 oracle=70
+findings: 7 blockers: 0
+  narrative=100 structure=90 oracle=70
   traceability=100 evidence=70 coverage=100 maintainability=70
   cache=not-used suppressed=0
   lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
@@ -302,13 +313,10 @@ findings: 8 blockers: 0
 03_system/app/spy/spy_profile_command_spec.spl:91:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'profiles an empty recording as zero events, complete' has no visible step flow
   why: Ordered visible actions make the manual operable.
   improve: Add ordered step("...") calls for meaningful actions.
-03_system/app/spy/spy_profile_command_spec.spl:101:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'reports producer-disclosed loss' has no visible step flow
-  why: Ordered visible actions make the manual operable.
-  improve: Add ordered step("...") calls for meaningful actions.
-03_system/app/spy/spy_profile_command_spec.spl:111:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'reports undecodable records and a truncated tail instead of skipping them' has no retained capture or evidence
+03_system/app/spy/spy_profile_command_spec.spl:101:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'reports producer-disclosed loss' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-03_system/app/spy/spy_profile_command_spec.spl:133:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'reports exits with no entry and entries left open' has no retained capture or evidence
+03_system/app/spy/spy_profile_command_spec.spl:118:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'reports undecodable records and a truncated tail instead of skipping them' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
 doc/06_spec/03_system/app/spy/spy_profile_command_spec.md:1:1: advice SSDOC-MNT-005 [maintainability] (-10): generated manual lacks verification or troubleshooting guidance

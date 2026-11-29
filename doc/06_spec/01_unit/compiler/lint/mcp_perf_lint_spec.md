@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 17 | 17 | 0 | 0 |
+| 19 | 19 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -20,7 +20,7 @@ MCP Performance Lint Specification
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/lint/mcp_perf_lint_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 MCP Performance Lint Specification
@@ -32,8 +32,13 @@ They read raw source lines, so they run before any AST exists:
 |---|---|---|
 | MCP001 | a production wrapper that runs `.spl` source instead of a compiled artifact | wrapper scripts named `*_mcp_server[.cmd]` / `*_lsp_mcp_server[.cmd]` |
 | MCP002 | a full-tree scan (`rt_dir_walk(`, `scan_vault(`, ...) inside a request handler | functions named `handle_*`, `dispatch_*`, `_dispatch_*`, except `*reindex*` / `*rebuild*` / `*admin*` / `*maintenance*` |
-| MCP003 | a subprocess (`rt_process_run(`, `shell_cmd(`, `os.exec(`) inside a request handler | same handlers; `cli_passthrough.spl` is exempt by design |
-| MCP004 | a module-level cache variable with no invalidation path in the module | `var` names containing `_CACHE`/`_cache` or starting `cached_`/`CACHE_`/`cache_` |
+| MCP003 | a subprocess (`rt_process_run(`, `shell_cmd(`, `os.exec(`) inside a request handler | same handlers; `cli_passthrough.spl` and handlers marked `# mcp-perf: cli-passthrough -- <reason>` are exempt by design |
+| MCP004 | a module-level cache variable with no invalidation path in the module | `var` names containing `_CACHE`/`_cache` or starting `cached_`/`CACHE_`/`cache_`, except counters (`*_HITS`, `*_MISSES`, `*_REBUILDS`, `*_BUILDS`, `*_COUNT`) |
+
+An MCP004 invalidation path is a function whose name contains `invalidate`,
+`clear_cache` or `reset_cache`; a reset of a cache variable to `None`, `nil`,
+`""`, `[]`, `{}` or `false`; or a cache variable compared with `==` or `!=`
+(a keyed cache that checks path, size or mtime before it is trusted).
 
 Every rule first checks that the path is MCP code (`/mcp/`, `/mcp_`,
 `/lsp_mcp/`, `/simple_lsp_mcp/` or `mcp_server` in the path) and skips
@@ -242,6 +247,36 @@ expect(lint_per_request_subprocess("fn handle_x():\n    rt_process_run(c)\n", "s
 
 </details>
 
+#### exempts only a handler carrying a cli-passthrough marker with a reason
+
+- the marker above a mutation handler exempts that handler alone
+   - Expected: warnings.len() equals `1`
+- a marker with no reason, or one separated from the fn by code, exempts nothing
+   - Expected: lint_per_request_subprocess("# mcp-perf: cli-passthrough --   \nfn handle_push():\n    shell_cmd(p)\n", HANDLER_PATH).len() equals `1`
+   - Expected: lint_per_request_subprocess("# mcp-perf: cli-passthrough -- push\nval X = 1\nfn handle_push():\n    shell_cmd(p)\n", HANDLER_PATH).len() equals `1`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 10 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-LIB
+step("the marker above a mutation handler exempts that handler alone")
+val marked = "# mcp-perf: cli-passthrough -- jj push mutation\n# runs once per user action\nfn handle_push():\n    shell_cmd(p)\nfn handle_log():\n    shell_cmd(l)\n"
+val warnings = lint_per_request_subprocess(marked, HANDLER_PATH)
+# oracle: handle_push is marked, handle_log is not
+expect(warnings.len()).to_equal(1)
+expect(warnings[0].message).to_contain("handle_log")
+step("a marker with no reason, or one separated from the fn by code, exempts nothing")
+expect(lint_per_request_subprocess("# mcp-perf: cli-passthrough --   \nfn handle_push():\n    shell_cmd(p)\n", HANDLER_PATH).len()).to_equal(1)
+expect(lint_per_request_subprocess("# mcp-perf: cli-passthrough -- push\nval X = 1\nfn handle_push():\n    shell_cmd(p)\n", HANDLER_PATH).len()).to_equal(1)
+```
+
+</details>
+
 #### flags each cache naming style when the module never invalidates
 
 - one warning per cache variable, each naming its own
@@ -283,13 +318,50 @@ Reproduction: this block contains the complete executable scenario source.
 # @req REQ-SSPEC-LIB
 val patterns = ["fn invalidate_all():", "fn clear_cache():", "fn reset_cache():",
     "me invalidate():", "me clear_cache():", "me reset_cache():",
-    "    RESULT_CACHE = \"\"", "    result_cache = \"\"",
-    "    RESULT_CACHE = nil", "    result_cache = nil",
-    "    RESULT_CACHE = []", "    result_cache = []",
-    "    RESULT_CACHE = {}", "    result_cache = {}"]
+    "pub fn bugdb_cache_invalidate():",
+    "    RESULT_CACHE = \"\"", "    RESULT_CACHE = nil", "    RESULT_CACHE = None",
+    "    RESULT_CACHE = []", "    RESULT_CACHE = {{}}", "    RESULT_CACHE = false",
+    "    if RESULT_CACHE == key:", "    if RESULT_CACHE != key:"]
 for pattern in patterns:
     val source = "var RESULT_CACHE = 1\n" + pattern + "\n"
     expect(lint_cache_no_invalidation(source, "src/app/mcp/cache.spl").len()).to_equal(0)
+```
+
+</details>
+
+#### treats a keyed size/mtime check and a None reset as invalidation, and counters as non-caches
+
+- a cache trusted only when its path, size and mtime still match
+   - Expected: lint_cache_no_invalidation(keyed, "src/app/mcp/db.spl").len() equals `0`
+- an optional cache key reset to None on an unverifiable store
+   - Expected: lint_cache_no_invalidation(reset, "src/app/mcp/ctx.spl").len() equals `0`
+- hit, rebuild and miss counters are telemetry, not cached state
+   - Expected: lint_cache_no_invalidation(counters, "src/app/mcp/ctx.spl").len() equals `0`
+- a declaration initialiser or an overwrite is not invalidation
+   - Expected: lint_cache_no_invalidation(never, "src/app/mcp/cache.spl").len() equals `1`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 14 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-LIB
+step("a cache trusted only when its path, size and mtime still match")
+val keyed = "var _DB_CACHE_SIZE: i64 = 0\nvar _DB_CACHE_ROWS: [text] = []\nfn load(size: i64):\n    if _DB_CACHE_SIZE == size:\n        return\n"
+expect(lint_cache_no_invalidation(keyed, "src/app/mcp/db.spl").len()).to_equal(0)
+step("an optional cache key reset to None on an unverifiable store")
+val reset = "var _CTX_CACHE_KEY: Key? = None\nfn pick():\n    _CTX_CACHE_KEY = None\n"
+expect(lint_cache_no_invalidation(reset, "src/app/mcp/ctx.spl").len()).to_equal(0)
+step("hit, rebuild and miss counters are telemetry, not cached state")
+val counters = "var _CTX_CACHE_HITS = 0\nvar _CTX_CACHE_REBUILDS = 0\nvar cache_miss_count = 0\n"
+expect(lint_cache_no_invalidation(counters, "src/app/mcp/ctx.spl").len()).to_equal(0)
+step("a declaration initialiser or an overwrite is not invalidation")
+val never = "var RESULT_CACHE = []\nfn put(v: text):\n    RESULT_CACHE = [v]\n"
+# oracle: the only empty assignment is the declaration itself
+expect(lint_cache_no_invalidation(never, "src/app/mcp/cache.spl").len()).to_equal(1)
 ```
 
 </details>
@@ -428,8 +500,8 @@ for target in targets:
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 17 |
-| Active scenarios | 17 |
+| Total scenarios | 19 |
+| Active scenarios | 19 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -448,15 +520,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `1b54dd71d211dda4c35755b8e05fe9eba7c8911d8b568708b9de66533a6913fb`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `63c6ff00aa993d9b32f6bf77c56a9a029e80858972e938da0b43d3894b7a3cc1`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `1b54dd71d211dda4c35755b8e05fe9eba7c8911d8b568708b9de66533a6913fb`.
+Source SHA-256: `63c6ff00aa993d9b32f6bf77c56a9a029e80858972e938da0b43d3894b7a3cc1`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `1b54dd71d211dda4c35755b8e05fe9eba7c8911d8b568708b9de66533a6913fb`  
+Source SHA-256: `63c6ff00aa993d9b32f6bf77c56a9a029e80858972e938da0b43d3894b7a3cc1`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **80/100**; effective score: **80/100**; blockers: **0**.
 
@@ -468,28 +540,28 @@ findings: 10 blockers: 0
   traceability=100 evidence=70 coverage=100 maintainability=70
   cache=not-used suppressed=0
   lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
-01_unit/compiler/lint/mcp_perf_lint_spec.spl:1:1: advice SSDOC-ORA-003 [oracle] (-30): 28 unexplained numeric expected value(s)
+01_unit/compiler/lint/mcp_perf_lint_spec.spl:1:1: advice SSDOC-ORA-003 [oracle] (-30): 35 unexplained numeric expected value(s)
   why: Reviewers need to know why a magic expected value is authoritative.
   improve: Name the authoritative expected value or add a '# oracle:' explanation.
-01_unit/compiler/lint/mcp_perf_lint_spec.spl:52:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'recognises every MCP path shape and nothing else' has no visible step flow
+01_unit/compiler/lint/mcp_perf_lint_spec.spl:57:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'recognises every MCP path shape and nothing else' has no visible step flow
   why: Ordered visible actions make the manual operable.
   improve: Add ordered step("...") calls for meaningful actions.
-01_unit/compiler/lint/mcp_perf_lint_spec.spl:61:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'reports nothing for out-of-scope paths even when the source would fire' has no visible step flow
+01_unit/compiler/lint/mcp_perf_lint_spec.spl:66:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'reports nothing for out-of-scope paths even when the source would fire' has no visible step flow
   why: Ordered visible actions make the manual operable.
   improve: Add ordered step("...") calls for meaningful actions.
-01_unit/compiler/lint/mcp_perf_lint_spec.spl:66:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'accepts clean MCP source' has no visible step flow
+01_unit/compiler/lint/mcp_perf_lint_spec.spl:71:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'accepts clean MCP source' has no visible step flow
   why: Ordered visible actions make the manual operable.
   improve: Add ordered step("...") calls for meaningful actions.
-01_unit/compiler/lint/mcp_perf_lint_spec.spl:74:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'flags a wrapper that assigns or executes a .spl entrypoint' has no retained capture or evidence
+01_unit/compiler/lint/mcp_perf_lint_spec.spl:79:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'flags a wrapper that assigns or executes a .spl entrypoint' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/compiler/lint/mcp_perf_lint_spec.spl:85:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'accepts wrappers that run compiled artifacts, and ignores comments and non-wrappers' has no retained capture or evidence
+01_unit/compiler/lint/mcp_perf_lint_spec.spl:90:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'accepts wrappers that run compiled artifacts, and ignores comments and non-wrappers' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/compiler/lint/mcp_perf_lint_spec.spl:99:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'flags every scan call inside every handler naming style' has no retained capture or evidence
+01_unit/compiler/lint/mcp_perf_lint_spec.spl:104:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'flags every scan call inside every handler naming style' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/compiler/lint/mcp_perf_lint_spec.spl:112:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'allows scans in admin flows, non-handlers and comments' has no visible step flow
+01_unit/compiler/lint/mcp_perf_lint_spec.spl:117:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'allows scans in admin flows, non-handlers and comments' has no visible step flow
   why: Ordered visible actions make the manual operable.
   improve: Add ordered step("...") calls for meaningful actions.
 doc/06_spec/01_unit/compiler/lint/mcp_perf_lint_spec.md:1:1: advice SSDOC-MNT-005 [maintainability] (-10): generated manual lacks verification or troubleshooting guidance

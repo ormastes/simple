@@ -20,7 +20,7 @@ Performance Metric Record (D17) Specification
 | Category | Standard Library |
 | Status | Active |
 | Source | `test/01_unit/lib/common/trace/observer_perf_metrics_v1_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 Performance Metric Record (D17) Specification
@@ -151,12 +151,14 @@ expect(metrics.functions[1].on_cpu_ticks.is_none()).to_equal(true)
    - Expected: metrics.functions.len() equals `2`
 - wall-derived values are untouched by the on-CPU attachment
    - Expected: metrics.functions[0].inclusive_ticks equals `100u64`
+- on-CPU totals near u64::MAX saturate instead of wrapping
+   - Expected: clamped.functions[0].on_cpu_ticks ?? 0u64 equals `18446744073709551615u64`
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 12 lines folded for reproduction.
+Runnable source: 17 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -172,6 +174,11 @@ expect(metrics.functions[1].on_cpu_ticks.is_none()).to_equal(true)
 expect(metrics.functions.len()).to_equal(2)
 step("wall-derived values are untouched by the on-CPU attachment")
 expect(metrics.functions[0].inclusive_ticks).to_equal(100u64)
+step("on-CPU totals near u64::MAX saturate instead of wrapping")
+val huge = [TracePerfOnCpuSampleV1(function_id: 1, on_cpu_ticks: 18446744073709551615u64),
+    TracePerfOnCpuSampleV1(function_id: 1, on_cpu_ticks: 1)]
+val clamped = trace_perf_with_on_cpu_v1(trace_perf_fold_v1(nested_stream()), huge)
+expect(clamped.functions[0].on_cpu_ticks ?? 0u64).to_equal(18446744073709551615u64)
 ```
 
 </details>
@@ -264,12 +271,15 @@ expect(metrics.unmatched_exits).to_equal(1u64)
 - loss alone, with no edges at all, is still lossy rather than empty
    - Expected: trace_perf_finalization_name_v1(only_loss.status) equals `lossy`
    - Expected: only_loss.wall_span_ticks equals `0u64`
+- a crafted Loss payload near u64::MAX saturates instead of wrapping
+   - Expected: crafted.lost_events equals `18446744073709551615u64`
+   - Expected: trace_perf_finalization_name_v1(crafted.status) equals `lossy`
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 11 lines folded for reproduction.
+Runnable source: 16 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -284,6 +294,11 @@ step("loss alone, with no edges at all, is still lossy rather than empty")
 val only_loss = trace_perf_fold_v1([loss(1, 1)])
 expect(trace_perf_finalization_name_v1(only_loss.status)).to_equal("lossy")
 expect(only_loss.wall_span_ticks).to_equal(0u64)
+step("a crafted Loss payload near u64::MAX saturates instead of wrapping")
+val crafted = trace_perf_fold_v1([loss(1, 18446744073709551614u64), loss(2, 5)])
+# oracle: (2^64 - 2) + 5 exceeds u64::MAX, so the sum clamps to u64::MAX
+expect(crafted.lost_events).to_equal(18446744073709551615u64)
+expect(trace_perf_finalization_name_v1(crafted.status)).to_equal("lossy")
 ```
 
 </details>
@@ -368,15 +383,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `997959686725a1126322d9c2514d0b9818fb4dd0f79a5a1eff5e9f2183b723d3`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `af511028e994c1c2ce9c877d9e458034b5e292cec0d081241ae21efe8f1d67b4`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `997959686725a1126322d9c2514d0b9818fb4dd0f79a5a1eff5e9f2183b723d3`.
+Source SHA-256: `af511028e994c1c2ce9c877d9e458034b5e292cec0d081241ae21efe8f1d67b4`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `997959686725a1126322d9c2514d0b9818fb4dd0f79a5a1eff5e9f2183b723d3`  
+Source SHA-256: `af511028e994c1c2ce9c877d9e458034b5e292cec0d081241ae21efe8f1d67b4`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **82/100**; effective score: **82/100**; blockers: **0**.
 
@@ -403,13 +418,13 @@ findings: 10 blockers: 0
 01_unit/lib/common/trace/observer_perf_metrics_v1_spec.spl:103:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'attaches sampler on-CPU totals only to functions the edges saw' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/lib/common/trace/observer_perf_metrics_v1_spec.spl:121:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'is empty for an empty stream' has no visible step flow
+01_unit/lib/common/trace/observer_perf_metrics_v1_spec.spl:126:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'is empty for an empty stream' has no visible step flow
   why: Ordered visible actions make the manual operable.
   improve: Add ordered step("...") calls for meaningful actions.
-01_unit/lib/common/trace/observer_perf_metrics_v1_spec.spl:127:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'is final when every entry exits and nothing was lost' has no visible step flow
+01_unit/lib/common/trace/observer_perf_metrics_v1_spec.spl:132:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'is final when every entry exits and nothing was lost' has no visible step flow
   why: Ordered visible actions make the manual operable.
   improve: Add ordered step("...") calls for meaningful actions.
-01_unit/lib/common/trace/observer_perf_metrics_v1_spec.spl:143:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'is unmatched when an exit arrives without its entry' has no visible step flow
+01_unit/lib/common/trace/observer_perf_metrics_v1_spec.spl:148:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'is unmatched when an exit arrives without its entry' has no visible step flow
   why: Ordered visible actions make the manual operable.
   improve: Add ordered step("...") calls for meaningful actions.
 doc/06_spec/01_unit/lib/common/trace/observer_perf_metrics_v1_spec.md:1:1: advice SSDOC-MNT-005 [maintainability] (-10): generated manual lacks verification or troubleshooting guidance
