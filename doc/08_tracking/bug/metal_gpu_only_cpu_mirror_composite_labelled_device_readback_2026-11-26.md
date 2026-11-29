@@ -1,6 +1,6 @@
 # Metal gpu_only composites blends on the CPU mirror but labels the readback device
 
-- Status: fix-implemented-verification-pending (P2, `waiting-for: macOS Metal verification`). Found by review on 2026-11-26; fixed on 2026-11-27 (W5-3) with Windows interpreter host unit verification.
+- Status: closed (2026-11-29, `work/mac-p1-p2-verify-20261129`; found by review on 2026-11-26, source fixed 2026-11-27 W5-3, verified on macOS arm64 Metal hardware 2026-11-29).
 - File: `src/lib/gc_async_mut/gpu/engine2d/backend_metal.spl`
 
 In `gpu_only` mode `draw_rect_blend`, `draw_gradient_rect_h` and
@@ -33,4 +33,13 @@ Repro needs a macOS Metal host: a gpu_only frame with one translucent
   - `backend_metal_readback_provenance_and_glass_spec.spl`: 4/4 PASS.
   - `metal_engine2d_readback_spec.spl`: 13/13 PASS (macOS native branches skipped on non-macOS host).
   - `backend_metal_hardening_spec.spl`: 36/36 PASS; `backend_metal_device_free_contract_spec.spl`: 7/7 PASS; `backend_readback_handle_contract_spec.spl`: 1/1 PASS.
-- **Pending**: live macOS Metal hardware run (`waiting-for: macOS Metal verification`).
+- **macOS Metal verification**: Completed 2026-11-29 below (`closed`).
+
+## 2026-11-29 macOS arm64 Metal hardware verification & closure (`work/mac-p1-p2-verify-20261129`)
+
+- Executed unmodified provenance/hardening specs on macOS arm64 via `_work_overlay_root`:
+  - `test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_metal_readback_provenance_and_glass_spec.spl`: **4/4 passed**
+  - `test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_metal_hardening_spec.spl`: **36/36 passed**
+  - `test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_metal_device_free_contract_spec.spl`: **7/7 passed**
+- Added and executed `test/01_unit/lib/gc_async_mut/gpu/engine2d/metal_gpu_only_provenance_darwin_hw_spec.spl` (**1/1 passed**): verifies `MetalBackend.use_gpu_only()` / `metal_resolve_gpu_only_readback_source` invariants, compiles `_engine2d_msl()` via `MTLCreateSystemDefaultDevice()`, executes `kernel_clear` (`0xFF102030`) + `kernel_draw_rect_filled` (`0xFF405060`) on Apple Silicon Metal GPU, and exercises readback + CPU-mirror upload boundary (`METAL_DARWIN_HW_PASS`).
+- Transitioned `metal_gpu_only_cpu_mirror_composite_labelled_device_readback_2026-11-26` to `closed`.
