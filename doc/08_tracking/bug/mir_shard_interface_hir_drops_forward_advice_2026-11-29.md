@@ -1,7 +1,10 @@
 # MIR-shard interface-only HIR drops HIR-level forward advice (+ static audit of every body consumer)
 
 - **Date:** 2026-11-29
-- **Severity:** latent for the full-CLI build (no production `@advice(forward, ...)` in `src/`); a definite bug for any closure that uses forward advice with `SIMPLE_MIR_SHARD_INTERFACE_HIR=1`
+- **Severity:** latent for the full-CLI build, because `src/` has no production `@advice(forward, ...)`.
+  The defect is definite at unit level: the red spec below shows the projection hides forwarders.
+  Its end-to-end reach depends on an open question. The aspect registry is filled at parse time,
+  and it is not proven that it is populated in a shard worker whose HIR comes from the cache.
 - **Status:** open. Red spec committed, `@tag:in-development`
 - **Spec:** `test/01_unit/compiler/driver/mir_shard_hir_residency_aop_forward_spec.spl`.
   Run on the Rust seed (`~/.cache/cargo-target-wr-seed1126b/release/simple test <spec>`):
@@ -65,10 +68,10 @@ defaults), symbols and `aop_advices` are carried by value
 
 | # | Consumer | Where | Reads provider bodies? | Verdict |
 |---|---|---|---|---|
-| 1 | HIR forward-advice validation + weave | `driver_hir_pipeline_support.spl:678-683`, `35.semantics/join_point_model.spl:243` | yes (forwarder detection) | **definite bug** (above) |
+| 1 | HIR forward-advice validation + weave | `driver_hir_pipeline_support.spl:678-683`, `35.semantics/join_point_model.spl:243` | yes (forwarder detection) | **definite bug** at unit level (red spec). End-to-end reach is conditional on the registry question |
 | 2 | Claim-time reload discarding post-load HIR rewrites | `driver_pipeline_lowering.spl:1810-1818` | n/a | **definite bug** for the weave. NoGC rewrite already refused (`driver_mir_shard_hir_residency_v1.spl:62`) |
 | 3 | Cross-module inlining | `60.mir_opt` has no `HirModule` references. A worker only holds MIR of the modules it claimed, with or without the flag | no | safe (flag-neutral) |
-| 4 | Generic instantiation / monomorphization | generics are erased: one body, no specialization (`_MirLowering/function_lowering.spl:1949`, `_MirLoweringExpr/switch_operators_calls.spl:9205`). Bodies kept anyway (keep rule `:153-155`, `:228-232`) | no | safe |
+| 4 | Generic instantiation / monomorphization | generics are erased: one body, no specialization (`_MirLowering/function_lowering.spl:1949`, `_MirLoweringExpr/switch_operators_calls.spl:9205`). An uncapped grep of `is_generic_template` / `is_const` / `is_inline` / `type_params` in `50.mir/_MirLowering*` finds no consumer that lowers a provider `HirFunction` body. The keep rule (`:153-155`, `:228-232`) is therefore defensive. Its spec (`mir_shard_hir_residency_keep_rule_spec.spl:132-196`) pins retention and byte-identical consumer MIR, not a reader | no | safe (keep rule is a defensive superset) |
 | 5 | Const evaluation / static initializers | `provider_globals.spl:150-160` reads provider `constants` only. `const fn` bodies are kept (`:153-155`). Body walk `mir_global_reference_ids_of_module_v1` (`provider_globals.spl:83`) runs on the module being lowered (full) | no | safe |
 | 6 | Trait impl lookup / vtables / thunks | `module_lowering.spl:3314-3345` (`register_native_trait_declarations` / `_implementations` over `traits` / `impls`). Defaults live in `HirTrait.defaults` (untouched) | no | safe |
 | 7 | Provider method relocation (lazy/eager) | `module_lowering.spl:3547-3592` `register_provider_method_with_kind_v1` (signature, symbol, link name) | no | safe |
@@ -88,7 +91,11 @@ defaults), symbols and `aop_advices` are carried by value
 | 21 | Collection-policy analysis | `driver_collection_planner.spl:89-95` writes `collection_analyses`, which no consumer reads | yes (dead output) | safe |
 | 22 | Bootstrap flat-row lowering | `bootstrap_globals.spl:612` reads flat-row bodies | yes | safe: refused (`bootstrap-flat-rows`, `:73`) |
 | 23 | No-source fallback lowering of every feed module | `driver_pipeline_lowering.spl:1999-2032` | yes | safe: only when `ctx.sources.len() <= 0`, never in a shard worker |
-| 24 | MIR shard export writer | `driver_mir_shard_export_v1.spl:44` | yes | safe: refused (`export-writer`, `:64`) |
+| 24 | MIR shard export writer | `driver_mir_shard_export_v1.spl:44-51` encodes the held `ctx.hir_modules` entry in full | yes | safe: refused (`export-writer`, `:64`) |
+| 25 | Codegen / backend | `driver_aot_pipeline.spl:210-214` calls `evict_hir()` after MIR for every AOT backend except vhdl and `SIMPLE_BOOTSTRAP_DIRECT_IR=1`. The object emitters consume MIR only | no | safe; vhdl / DIRECT_IR + flag combination unaudited |
+| 26 | HIR ownership (borrow) check | `driver.spl:110-118` (`check_hir_ownership_with_live_providers_v1` over all `hir_modules`) is on the interpret pipeline | yes | safe: refused (`not-aot-compile`) |
+| 27 | Synthetic driver registration | `synthetic_driver_registration.spl:44` via `apply_synthetic_driver_codegen` (`module_lowering.spl`), on the function being lowered | no | safe |
+| 28 | Per-file unit arm (same env var through `file_worker_unit_interface_hir_flag_v1`, `:102-105`) | non-target, non-advice rows load interface-only (`driver_hir_pipeline_lowering.spl:1457-1460`). No claim-time reload, so hazard (2) does not apply. Hazard (1) does: a forwarder in a non-target row is hidden from validation | yes (forwarder detection) | **divergence risk**, same root as row 1 |
 
 ## Reproduce
 
