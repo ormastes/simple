@@ -109,6 +109,7 @@ BOOTSTRAP_CACHE_PROCESS_HELPER_PATH="$root/scripts/check/lib/portable-hardlink-l
 # run_timeout bounds the Stage 3 sanity probes below. It used to live only in
 # bootstrap-from-scratch.sh, which this script never sources (status 127).
 . "$root/scripts/bootstrap/lib/run-timeout.shs"
+. "$root/scripts/bootstrap/lib/stage3-hir-parallelism.shs"
 bootstrap_stage3_resume_output_path "$source_output" "$root" \
   "${SIMPLE_BOOTSTRAP_EXTERNAL_OUTPUT_ROOT:-}" ||
   bootstrap_stage3_error "OUTPUT_DIR is not a canonical allowlisted directory: $source_output"
@@ -1323,6 +1324,15 @@ bootstrap_stage3_resume_effective_status "$status" "$stage3_log" \
 worker_status=$bootstrap_stage3_resume_worker_status
 diagnostic_class=$bootstrap_stage3_resume_diagnostic_class
 signal_identity=$bootstrap_stage3_resume_signal_identity
+if [ "$effective_status" -eq 0 ]; then
+  bootstrap_stage3_require_parallel_hir stage3 native-build "$stage3_log" || {
+    effective_status=$?
+    case "$effective_status" in
+      1) diagnostic_class=serial-hir-fallback ;;
+      2) diagnostic_class=hir-log-unreadable ;;
+    esac
+  }
+fi
 if ! bootstrap_stage3_resume_write_status_receipt "$stage3_status" \
   "$stage3_log" "$stage3_transcript" "$status" "$effective_status" \
   "$worker_status" "$stage3_requested_route" "$stage3_fallback_route" \
