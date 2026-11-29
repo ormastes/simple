@@ -1450,3 +1450,24 @@ This section records the concrete repository owner inventory (`P0`) and Wave-F i
 - **Single-parse HIR lint preflight & caller propagation (`perf_analysis_rule.spl`, `cost_summary_v1.spl`)**: Consolidated `collect_perf_profile_findings_v1` onto a single `parse_and_build_module_with_scope_owner` pass, extracted `build_hir_perf_function_model_with_symbols_v1` with iterative `Call`/`If`/`IfChain`/`MatchCase`/`Block`/`Return`/`Unary`/`Cast`/`As`/`ConvertCall` lowering and typed `Array`/`Dict` method fallbacks, wired `propagate_call_graph_v1` + `@cost(...)` contract attributes, and deduplicated emitted findings by `stable_occurrence_id` and function/rule/line keys (`test/01_unit/compiler/semantics/perf_hir_caller_and_contract_spec.spl`).
 - **Hot-path complexity fixes (`caller_propagation_v1.spl`, `cost_domain_v1.spl`, `cost_summary_v1.spl`, `complexity_baseline_diff_v1.spl`, `resource_contract_verifier_v1.spl`, `perf_safe_edit_service_v1.spl`)**: Replaced O(n^2) linear `.contains()` / index lookups and quadratic string concatenation loops with `Dict`-indexed lookups, `parts.join(...)`, and per-file `source_parses` memoization.
 - **MIR query ownership alignment (`collection_planner_mir_spec.spl`)**: Updated `CP-MIR-03` test helper to construct `MirCallOrigin.Runtime` operands matching `collection_opt_core.spl` and added `CP-MIR-06` verifying non-runtime call origins are rejected even when admitted.
+
+## Status 2026-11-29 (perf / complexity / lint stages 1-14)
+
+The header status above is the 2026-11-18 design status; implementation
+progress follows.
+
+Landed on release/1.0.0: #12613 (merge 937fc5b2d6, another session) HIR caller propagation + @cost contracts + O(n^2) fixes, overlapping stage 1 (see 19.4); #12518 (merge 3769c62061) SIMD/gpu_2d lint coverage + 3 L-SIMD rule fixes; #12481 perf coverage stages 5/6 (merge 9452325361);
+#12488 spy/LSP/lint coverage stages 8/9b/10 (merge 18e52aa93c); #12761 rules stages 2/9a/11 (5 new perf lints + COLL001/006 nested-concat fix).
+
+In review/fixing, NOT landed:
+- Remaining perf-cost lane work (stage 7, cyclomatic rule, residual stage 1): rebasing onto #12613.
+- Stages 3/4 coverage.
+- Spy CLI: `simple spy profile`, D17 metrics, `lint --mcp-perf`, Spy dedupe.
+
+Owner decisions (2026-11-29): panic-only branches stay in the 95% denominator
+and are tested via `expect_panic`; reviews by Opus while Fable is
+rate-limited until Dec 4, Fable re-reviews landed PRs after.
+
+Blocked by environment: the `cli_run_lint --mcp-perf` branch needs a deployed
+pure-Simple full-CLI binary; MCP server wrappers are Linux (review-only).
+Container/collection stage status: `container/container_attr_profile_collection_status_2026-11-29.md`.

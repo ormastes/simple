@@ -145,3 +145,16 @@ D2 cached matching is forward + static before/after only. D3 one shared
 `TraceViewProjection` stage owned by the extreme-typing lane. D4 decision and
 condition coverage, one script for both lanes. SSpec as document for every
 acceptance spec (§3). Detail: design §10.
+
+## 6. Status 2026-11-29 (AW-0..AW-12)
+
+Landed on release/1.0.0: #12401 AW-0b aspect match shard + guard eval specs
+(merge 956e8575df); #12426 AW-1/2 advice id v2, join point v2, aspect TLDR
+section writer (merge 9d50c9b165); #12423 AW-3/4/5 selector identity and
+specificity, pointcut explain, weave plan (merge 66c5b2b836).
+Not landed: AW-6 onward (the "wait for the engine" group) - gated on the engine
+steps in `pseudo_immutable_cache_impl_plan.md` § 6.
+Owner decisions: unchanged (§ 5); coverage is decision + condition; reviews by
+Opus while Fable is rate-limited until Dec 4, Fable re-reviews landed PRs after.
+Blocked by environment: native weave/e2e checks need a native compile lane /
+deployed pure-Simple full-CLI binary.
