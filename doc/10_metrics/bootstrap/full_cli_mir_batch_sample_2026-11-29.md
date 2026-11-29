@@ -7,7 +7,7 @@ During Stage 2 compiler qualification, the file-worker ledger scheduled 4,265 mo
 | 0 | 64 | 713.3 |
 | 1 | 64 | 128.0 |
 | 2 | 64 | 200.0 |
-| 3 | 64 | 1,131.6 |
+| 3 | 64 | 1,131.5 |
 
 The elapsed values come from each worker's progress output. In batch 3 the worker reported a 330-module HIR closure. The interval ending at source-load completion was 24.1 seconds for 7,279 files. The following interval ending at parse completion was 101.2 seconds. These intervals include all work between progress markers.
 
