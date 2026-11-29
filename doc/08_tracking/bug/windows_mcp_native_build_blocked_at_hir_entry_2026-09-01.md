@@ -222,7 +222,7 @@ Checked on Linux aarch64 (`work/p3-app-remainder-20261129`):
 
 Seed: built from this branch at `C:/dev/lanes/p3-x3-target/release/simple.exe`
 (adds the gated `SIMPLE_TRACE_IMPORT_LOAD=1` tracer in
-`src/compiler_rust/compiler/src/hir/lower/import_loader.rs`). Binary identity:
+`src/compiler_rust/compiler/src/hir/lower/import_loader.rs`). **Held:** the tracer did not land with this record; it waits for a Fable seed review on branch `work/p3-x3-20261129` (commit `a5560d8a016`). Binary identity:
 the segment table below ran on the 69116416-byte build of 2026-11-30 03:19;
 the earlier phase-only runs used the 68832768-byte (01:23) and 68939776-byte
 (02:13) builds of the same branch plus one run on the p3-wb seed
