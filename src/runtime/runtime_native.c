@@ -6931,6 +6931,22 @@ int8_t rt_is_none(int64_t value) {
     int64_t discriminant = (int64_t)e->discriminant;
     return discriminant == 1 || discriminant == RT_DISC_NONE;
 }
+
+/* Tagged flat-optional float (string-interpolation sink), C twin of
+ * rt_opt_f64_value_to_string in runtime/src/value/sffi/io_print.rs. */
+int64_t rt_opt_f64_value_to_string(int64_t v) {
+    if (rt_is_none(v)) return rt_string_new((const uint8_t*)"Option::None", 12);
+    RtCoreEnum* e = rt_core_as_enum(v);
+    int is_float_option_word = (rt_core_as_heap_float(v) != NULL)
+        || (e && (uint32_t)e->enum_id == RT_OPTION_ENUM_ID);
+    if (is_float_option_word) {
+        int64_t bits = rt_option_float_bits(v);
+        double d;
+        memcpy(&d, &bits, sizeof(double));
+        return rt_opt_wrap_some(rt_raw_f64_to_string(d));
+    }
+    return rt_opt_wrap_some(rt_value_to_string(v));
+}
 /* rt_is_none, or a user enum variant named `None` (rt_enum_new_none): the test
  * of a bare `None` / `nil` arm over an untyped subject. rt_is_none itself must
  * keep ignoring the flag: a typed `Q?` holding `Q.None` is present. Twin of the
