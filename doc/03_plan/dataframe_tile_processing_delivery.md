@@ -74,6 +74,8 @@ The [native profile resolver receipt](evidence/processing_live_services_named_pr
 
 The [compiled allowlist receipt](evidence/processing_compiled_live_services_allowlist_2026-11-30.sdn) checks the same native policy across five configurations. CPU default admits signed CPU only, the explicit live-services overlay admits CPU and strict Vulkan, and strict Vulkan default admits only strict Vulkan. Required AOT and a CUDA default both close this CPU/Vulkan service path. The isolated policy test leaves application-level refusal and claim handling as separate gates.
 
+The [signed CPU claim receipt](evidence/processing_signed_cpu_claimed_owner_2026-11-30.sdn) rejects a standalone signed switch and cleanup calls while the deployer owns the scope. The current publication and old ticket survive the refusal, and the authorized deployer then switches and drains both departing results.
+
 ### Collection source qualification
 
 Extend the DF operator matrix with arrays, the standard mutable record list, a project class with the same layout, a project source that mirrors a standard-library path, a borrowed view, and a stateful iterator. Check receiver evaluation count, visit order, the declared result schema, diagnostic behavior, and O0 versus optimized parity. Add an iterator trace for the first element, each step, and an explicit bound. Check that inferred field reads on a mutable or borrowed source require proof before the planner may use direct-array recipes.
@@ -119,6 +121,8 @@ Exercise join, group count, trailing sum, and top-k through the same configured 
 The [trailing-window receipt](evidence/processing_optional_u32_window_cpu_2026-11-30.sdn) verifies one optional U32 sum per ordered input row. It tests an exact accumulation larger than U32, expiry of the oldest element, and the present observation count. The minimum counts only present values. A window with zero present values returns present zero when the minimum is zero. The CPU reference uses one entering and at most one leaving value per row. The [prepared CPU window receipt](evidence/processing_prepared_u32_window_cpu_2026-11-30.sdn) confirms those value rules through SOSIX, including byte accounting and reuse of the released slot. Admit optimized routes only after matching these outputs and result counts.
 
 For PX-06, use both a present zero and a missing record value, then request a partially valid Tile with zero padding. Require an explicit missing-value conversion before admitting a nonoptional operand. After conversion, check source record validity or the declared fill/compaction policy and check geometric Tile validity separately. Include a present NaN case to exercise consumers that exclude masked elements before arithmetic.
+
+The [typed ready group-count receipt](evidence/processing_ready_u32_group_count_cpu_hybrid_2026-11-30.sdn) checks stable groups, exactly-once selectors and separate present-value counts on the native CPU and CUDA Hybrid Host routes. A present empty string counts as present. The first valid ticket still uses the original generation after an output-limit refusal. Strict CUDA rejects the Host-only route before accepting a ticket.
 
 ### Strict GPU group and window qualification
 
