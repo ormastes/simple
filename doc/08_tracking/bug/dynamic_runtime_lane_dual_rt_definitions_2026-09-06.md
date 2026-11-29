@@ -158,3 +158,15 @@ hello under interpret/AOT). No change made in this lane.
 ## 2026-11-13 triage — lane live-p3-l2 (work/live-p3-l2-20261113, worktree lp2-wt, base origin/release/1.0.0 tip)
 
 **Verdict: LIVE (deferred).** Windows lane: reproduction impossible here (no Linux ELF `libsimple_runtime.so`; producing one plus the Stage4 driver link is a heavy entry-closure build this lane does not run). Prior-lane structural facts not re-derived: full core-C archive still appended after the shared runtime in the dynamic lane, no projection/localization parameter in `build_c_runtime_library`, ratchet has no dynamic-lane coverage. Owner remains compiler/native_project dynamic-runtime linker lane.
+
+
+## Update 2026-11-29 — Lane 2B (`runtime-tooling-docs`) live verification & closure
+
+**Verdict: CLOSED (`closed`).** Verified the `p3sweep6-20261128` projection fix live at `3a5451c3463` on Linux aarch64:
+
+- Source wiring confirmed in `src/compiler_rust/compiler/src/pipeline/native_project/linker.rs:2425-2442` (`read_shared_runtime_export_set` + `project_dynamic_runtime_core_c_supplement`) and `src/compiler_rust/compiler/src/pipeline/native_project/tools.rs:967-1089` (`dynamic_runtime_supplement_gap_symbols`).
+- `cargo test -p simple-compiler --lib dynamic_runtime_supplement_tests -- --nocapture` -> `3 passed; 0 failed`.
+- `SIMPLE_LANE_CHECK_BACKEND=cranelift sh scripts/check/check-stage4-dynamic-runtime-lane.shs` -> `PASS — 3 assertion(s) checked on cranelift (CLI accepts dynamic-runtime; non-Stage4 entry refused on that lane; same fixture builds on core-c-bootstrap as control)` (`exit=0`).
+- `SIMPLE_LIB=src bin/simple test test/01_unit/compiler/backend/runtime_bundle_duplicate_sources_spec.spl --mode=interpreter --no-cache` -> `12 total, 12 passed, 0 failed` (`exit=0`).
+
+Shard `doc/08_tracking/bug/db/dynamic_runtime_lane_dual_rt_definitions_2026-09-06.sdn` updated to `status = closed` and `updated_at = 2026-11-29`.
