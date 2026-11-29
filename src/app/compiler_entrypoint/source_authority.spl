@@ -69,42 +69,27 @@ pub fn compiler_source_authority_selected_scope_v1(root: text,
         authority: CompilerSourceAuthorityV1) -> Result<([text], Dict<text, text>, text, text), text>:
     val validated = compiler_source_authority_inventory_manifest_v1(root, authority)
     if validated.is_err(): return Err(validated.unwrap_err())
-    val (inventory, manifest) = validated.unwrap()
+    val (_, manifest) = validated.unwrap()
     var selected: [text] = []
-    var seen: Dict<text, bool> = {}
-    var admitted_rows: Dict<text, text> = {}
-    var admitted_digests: Dict<text, text> = {}
-    for entry in inventory.entries:
-        if admitted_rows.contains_key(entry.source_identity):
-            return Err("source-inventory-duplicate-identity")
-        admitted_rows[entry.source_identity] =
-            "{entry.source_identity}|sha256_{entry.content_digest}|{entry.byte_count}"
-        admitted_digests[entry.source_identity] = entry.content_digest
+    var selected_digests: Dict<text, text> = {}
     var previous = ""
     val rows = if manifest == "": [] else: manifest.split("\n")
-    if rows.len() != authority.snapshot.inventory_count:
-        return Err("snapshot-source-count-mismatch")
     for row in rows:
-        if row == "": return Err("snapshot-source-manifest-row-empty")
-        val separator = row.index_of("|")
-        if separator <= 0: return Err("snapshot-source-manifest-row-malformed")
-        val identity = row.substring(0, separator)
-        if seen.contains_key(identity) or (previous != "" and
-                compile_source_inventory_identity_cmp_v1(previous, identity) >= 0):
+        # Membership above verified each exact three-field row against the
+        # decoded canonical inventory. Project the digest from those bytes.
+        val fields = row.split("|")
+        if fields.len() != 3 or fields[0] == "":
+            return Err("snapshot-source-manifest-row-malformed")
+        val identity = fields[0]
+        if previous != "" and compile_source_inventory_identity_cmp_v1(previous, identity) >= 0:
             return Err("snapshot-source-manifest-order-or-duplicate")
-        if not admitted_rows.contains_key(identity) or admitted_rows[identity] != row:
-            return Err("snapshot-source-manifest-membership-mismatch")
-        seen[identity] = true
         previous = identity
         if identity.ends_with(".spl"):
             if not compile_source_inventory_path_valid_v1(identity):
                 return Err("snapshot-source-identity-invalid")
             val worker_path = authority.snapshot.snapshot_root + "/" + identity
             selected.push(worker_path)
-            admitted_digests[worker_path] = admitted_digests[identity]
-    var selected_digests: Dict<text, text> = {}
-    for path in selected:
-        selected_digests[path] = admitted_digests[path]
+            selected_digests[worker_path] = fields[1].substring(7)
     Ok((selected, selected_digests, authority.snapshot.inventory_digest,
         authority.source_inventory_digest))
 
