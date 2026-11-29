@@ -184,3 +184,29 @@ normal pushes retain all existing native lanes plus cross qualification. The
 unchanged plugin gate is skipped only for that explicit target-only invocation.
 The full CLI/core runners remain pending their canonical owner and required
 backfill archive; ordinary core-C objects are not evidence of that archive.
+
+## Windows rung 1 real link failure and repairs
+
+Run 46254142966, Windows job 141318843556, compiled 1680/1680 source files
+(0 failed, 1771.4 seconds), then failed linking eight symbols. Its receipt is
+seed-native, source 42859fcb47f77101fc916a3eca779a4f84aa98c3, admission none.
+The seven rt_port_* names came from accidentally inventorying freestanding
+kernel source via --source src. The seed and essential-tool invocations now
+use the same hosted compiler/app/lib/plugins and composition roots already
+used by build-next-phase-ci.shs/P4b. Demand-resolved OS CLI/type/host-loader
+imports remain supported; no port provider or linker rule changes.
+
+The eighth symbol, data_read_le_v1, was a separate source regression:
+3b704e2dc168 removed the private reader while leaving 15 decoder calls. Restore
+the original typed-u64 little-endian reader only, preserving the optimized
+encoder. Added unit scenarios check independent wire bytes, high-bit/U64MAX
+fields and all truncated lengths; these SSpec scenarios remain unexecuted
+until the full self-hosted test runtime is available.
+
+The source-inventory harness passed 5 seed + 15 essential argv cases, including
+exact receipts and runtime choices. This is orchestration evidence only. A new
+native link regression uses real public decoding with independent bytes and
+negative inputs, with exact success stdout. codec_probe_only selects this
+regression after the existing MSVC-producer and GNU-target Hello gates; it does
+not claim the six-tool suite or full SSpec gate passed. Native execution is
+pending its fresh GitHub attempt. Existing live jobs are left intact.
