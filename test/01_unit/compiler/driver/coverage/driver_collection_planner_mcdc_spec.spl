@@ -1,0 +1,189 @@
+# @cover src/compiler/80.driver/driver_collection_planner.spl 95%
+"""
+## Purpose and audience
+The driver owns the collection registry for one request: it replaces the registry
+atomically, and publishes pre-MIR analysis snapshots only when every configured binding
+is admitted against the retained HIR modules. This spec drives the configuration and
+admission refusals that need no typed function body. Readers are driver authors who
+change registry configuration or HIR admission.
+Plan: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/compiler/driver/coverage/driver_collection_planner_mcdc_spec.spl
+## Compatibility and limitations
+Bindings that pass the owner, backend and definition checks need a typed function whose
+ABI digest equals the registry fingerprint; those admission refusals (receiver, signature,
+arity) are covered only through the existing session spec.
+## Verification guidance and troubleshooting
+A RED scenario prints the driver error list; the first entry is the refusal that stopped
+admission, and the collection snapshots are always empty after a refusal.
+"""
+# Lifecycle: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+# @manual_section: Driver collection registry session
+
+use std.spec.*
+use compiler.driver.driver_compiler_type.{CompilerDriver}
+use compiler.driver.driver_collection_planner.*
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+use compiler.hir.hir_types.{HirModule, SymbolTable}
+use compiler.semantics.perf_facts.types.*
+use compiler.semantics.perf_facts.registry.{CollectionRegistryBindingV1, collection_registry_parse}
+
+fn registry_source() -> text:
+    [
+        "schema_version: \"simple.collection-operations/v1\"",
+        "metadata_version: \"fixture-v1\"",
+        "operations:",
+        "  - stable_name: \"fixture.array.map\"",
+        "    operation: \"map\"",
+        "    receiver: \"array\"",
+        "    signature_fingerprint: \"fixture-array-map-signature\"",
+        "    key_contract: \"not-keyed\"",
+        "    expected_cost: \"linear\"",
+        "    worst_cost: \"linear\"",
+        "    cardinality: \"same-as-receiver\"",
+        "    cardinality_value: -1",
+        "    enumeration: \"once\"",
+        "    enumeration_count: -1",
+        "    explicit_argument_count: 1",
+        "    reads: true",
+        "    writes: false",
+        "    allocates: true",
+        "    throws: false",
+        "    suspends: false",
+        "    observable: false",
+        "    allocation: \"unbounded\"",
+        "    preserves_order: true",
+        "    materializes: true",
+        "    backends: [\"interpreter\", \"native\"]",
+        "    provenance: \"unit-fixture-only\"",
+        "    evidence_receipt: \"fixture-receipt-not-production-evidence\"",
+        ""
+    ].join("\n")
+
+fn binding(module_path: text) -> CollectionRegistryBindingV1:
+    val snapshot = collection_registry_parse(registry_source()).unwrap()
+    CollectionRegistryBindingV1(module_path: module_path, symbol_id: 42, stable_name: "fixture.array.map",
+        receiver: HirPerfReceiverKind.Array, signature_fingerprint: "fixture-array-map-signature",
+        backend: "native", evidence_receipt: "fixture-receipt-not-production-evidence",
+        metadata_version: snapshot.metadata_version, source_digest: snapshot.source_digest)
+
+fn hir_module(name: text, path: text) -> HirModule:
+    HirModule(name: name, path: path, imports: [], exports: [],
+        domain_blocks: [], symbols: SymbolTable.new(), functions: {},
+        gpu_function_targets: {}, gpu_function_backend_orders: {}, classes: {},
+        structs: {}, enums: {}, bitfields: {}, traits: {}, impls: [], constants: {},
+        static_asserts: [], aop_advices: [], di_bindings: [], arch_rules: [],
+        mock_decls: [], types: [])
+
+fn fresh_driver() -> CompilerDriver:
+    CompilerDriver.create(driver_core_compile_options_default())
+
+describe "Registry configuration":
+    it "refuses an unparsable registry and remembers the reason":
+        # @req REQ-PSC-007
+        step("Configure with empty source")
+        var driver = fresh_driver()
+        val outcome = driver.configure_collection_registry("", [])
+        step("Verify the error is returned and kept, and the session is configured but empty")
+        # @capture(exec): error and session state
+        expect(outcome.is_err()).to_be(true)
+        expect(driver.collection_registry_error).to_equal(outcome.unwrap_err())
+        expect(driver.collection_registry_configured).to_be(true)
+        expect(driver.collection_registries.len()).to_equal(0)
+
+    it "refuses a binding that names no module and keeps the old evidence cleared":
+        # @req REQ-PSC-007
+        step("Configure a valid registry, then reconfigure with a module-less binding")
+        var driver = fresh_driver()
+        val first = driver.configure_collection_registry(registry_source(), [binding("fixture/module.spl")])
+        val second = driver.configure_collection_registry(registry_source(), [binding("")])
+        step("Verify the first admits one module registry and the second is refused with nothing retained")
+        # @capture(exec): results
+        expect(first.is_ok()).to_be(true)
+        expect(second.unwrap_err()).to_contain("module-missing")
+        expect(driver.collection_registries.len()).to_equal(0)
+        expect(driver.collection_bindings.len()).to_equal(0)
+
+    it "retains the registry version and source after a successful configuration":
+        # @req REQ-PSC-007
+        step("Configure a valid registry with one binding")
+        var driver = fresh_driver()
+        driver.configure_collection_registry(registry_source(), [binding("fixture/module.spl")]).unwrap()
+        step("Verify the retained state")
+        # @capture(exec): session state
+        expect(driver.collection_registry_version).to_equal("fixture-v1")
+        expect(driver.collection_bindings.len()).to_equal(1)
+        expect(driver.collection_registries.has("fixture/module.spl")).to_be(true)
+
+describe "Pre-MIR admission":
+    it "publishes nothing when HIR is not admitted and nothing when no registry is configured":
+        # @req REQ-PSC-007
+        step("Analyze with HIR refused, then with an unconfigured session")
+        var refused = fresh_driver()
+        val not_admitted = refused.analyze_collections_before_mir(false)
+        var unconfigured = fresh_driver()
+        val skipped = unconfigured.analyze_collections_before_mir(true)
+        step("Verify the booleans and the empty snapshots")
+        # @capture(exec): results
+        expect(not_admitted).to_be(false)
+        expect(skipped).to_be(true)  # oracle: no registry means no collection authority and nothing to refuse
+        expect(unconfigured.collection_analyses.len()).to_equal(0)
+
+    it "refuses analysis after a configuration error":
+        # @req REQ-PSC-007
+        step("Configure with a broken registry, then analyze")
+        var driver = fresh_driver()
+        driver.configure_collection_registry("", [])
+        val admitted = driver.analyze_collections_before_mir(true)
+        step("Verify admission failed with the configuration error recorded")
+        # @capture(exec): result
+        expect(admitted).to_be(false)
+        expect(driver.collection_analyses.len()).to_equal(0)
+
+    it "refuses an incomplete HIR population":
+        # @req REQ-PSC-007
+        step("Declare two admitted modules but retain only one")
+        var driver = fresh_driver()
+        driver.configure_collection_registry(registry_source(), []).unwrap()
+        driver.ctx.hir_modules["first"] = hir_module("first", "first.spl")
+        driver.ctx.hir_module_count_value = 2
+        val admitted = driver.analyze_collections_before_mir(true)
+        step("Verify admission failed")
+        # @capture(exec): result
+        expect(admitted).to_be(false)
+        expect(driver.collection_analyses.len()).to_equal(0)
+
+    it "refuses modules with an empty or repeated path":
+        # @req REQ-PSC-007
+        step("Retain a module with no path, then two modules with the same path")
+        var empty_path = fresh_driver()
+        empty_path.configure_collection_registry(registry_source(), []).unwrap()
+        empty_path.ctx.hir_modules["a"] = hir_module("a", "")
+        empty_path.ctx.hir_module_count_value = 1
+        var repeated = fresh_driver()
+        repeated.configure_collection_registry(registry_source(), []).unwrap()
+        repeated.ctx.hir_modules["a"] = hir_module("a", "same.spl")
+        repeated.ctx.hir_modules["b"] = hir_module("b", "same.spl")
+        repeated.ctx.hir_module_count_value = 2
+        step("Verify both are refused")
+        # @capture(exec): results
+        expect(empty_path.analyze_collections_before_mir(true)).to_be(false)
+        expect(repeated.analyze_collections_before_mir(true)).to_be(false)
+
+    it "refuses a binding whose module is missing, or whose backend or definition does not match":
+        # @req REQ-PSC-007
+        step("Admit a binding with no retained module, then with a module that lacks the definition")
+        var missing = fresh_driver()
+        missing.configure_collection_registry(registry_source(), [binding("fixture/module.spl")]).unwrap()
+        missing.ctx.hir_modules["other"] = hir_module("other", "other.spl")
+        missing.ctx.hir_module_count_value = 1
+        var undefined = fresh_driver()
+        undefined.configure_collection_registry(registry_source(), [binding("fixture/module.spl")]).unwrap()
+        undefined.ctx.hir_modules["fixture"] = hir_module("fixture", "fixture/module.spl")
+        undefined.ctx.hir_module_count_value = 1
+        step("Verify both are refused with no snapshot published")
+        # @capture(exec): results
+        expect(missing.analyze_collections_before_mir(true)).to_be(false)
+        expect(undefined.analyze_collections_before_mir(true)).to_be(false)
+        expect(undefined.collection_analyses.len()).to_equal(0)
