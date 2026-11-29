@@ -537,8 +537,7 @@ static CUDA_INIT_RESULT: OnceLock<CudaResult<()>> = OnceLock::new();
 #[cfg(feature = "cuda")]
 static DEFAULT_CONTEXT: OnceLock<Result<usize, CudaError>> = OnceLock::new();
 
-#[cfg(feature = "cuda")]
-const F64_BINARY_PTX: &str = r#".version 7.0
+pub const F64_BINARY_PTX: &str = r#".version 7.0
 .target sm_50
 .address_size 64
 
@@ -675,8 +674,7 @@ done_div:
 }
 "#;
 
-#[cfg(feature = "cuda")]
-const F64_SUM_PTX: &str = r#".version 7.0
+pub const F64_SUM_PTX: &str = r#".version 7.0
 .target sm_50
 .address_size 64
 
@@ -709,8 +707,7 @@ sum_done:
 }
 "#;
 
-#[cfg(feature = "cuda")]
-const F64_MINMAX_PTX: &str = r#".version 7.0
+pub const F64_MINMAX_PTX: &str = r#".version 7.0
 .target sm_50
 .address_size 64
 
@@ -771,8 +768,7 @@ max_done:
 }
 "#;
 
-#[cfg(feature = "cuda")]
-const F64_SUM_AXIS_PTX: &str = r#".version 7.0
+pub const F64_SUM_AXIS_PTX: &str = r#".version 7.0
 .target sm_50
 .address_size 64
 
@@ -863,8 +859,7 @@ axis1_done:
 }
 "#;
 
-#[cfg(feature = "cuda")]
-const F64_SCALAR_DIV_PTX: &str = r#".version 7.0
+pub const F64_SCALAR_DIV_PTX: &str = r#".version 7.0
 .target sm_50
 .address_size 64
 
@@ -900,8 +895,7 @@ div_done:
 }
 "#;
 
-#[cfg(feature = "cuda")]
-const F64_SLICE_PTX: &str = r#".version 7.0
+pub const F64_SLICE_PTX: &str = r#".version 7.0
 .target sm_50
 .address_size 64
 

@@ -3109,7 +3109,7 @@ impl Lowerer {
                 // results (bug
                 // seed_interp_bytes_u8_relational_boxtag_shift_2026-07-17.md;
                 // marker: seed_bytes_u8_boxtag_2026-07-17).
-                "bytes" => Some(self.module.types.register(HirType::Array {
+                "bytes" | "to_bytes" => Some(self.module.types.register(HirType::Array {
                     element: TypeId::I64,
                     size: None,
                 })),

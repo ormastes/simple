@@ -392,7 +392,7 @@ impl<'a> MirLowerer<'a> {
         if args.is_empty() {
             let effective_ty = receiver_local_ty.unwrap_or(receiver.ty);
             match method {
-                "bytes" if effective_ty == TypeId::STRING => {
+                "bytes" | "to_bytes" if effective_ty == TypeId::STRING => {
                     // The receiver type is authoritative.  Leaving this as a
                     // name-dispatched method lets a same-leaf user method
                     // (for example `PointerSize.bytes`) capture the call when

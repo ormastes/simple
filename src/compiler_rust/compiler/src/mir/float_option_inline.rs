@@ -46,8 +46,6 @@
 //! the one-word form, so there is no ABI change. `f32?` is left alone.
 //! seed_typed_f64_option_some_heap_allocates_per_some_never_released_2026-11-27
 
-use std::collections::{HashMap, HashSet};
-
 use super::effects::{CallTarget, LocalKind};
 use super::function::{MirFunction, MirLocal};
 use super::instructions::{MirInst, VReg};
@@ -120,15 +118,17 @@ fn call(dest: VReg, name: &str, args: Vec<VReg>) -> MirInst {
 }
 
 /// Address vreg of a hidden local, emitted once per block.
-fn hidden_addr(func: &mut MirFunction, out: &mut Vec<MirInst>, addrs: &mut HashMap<usize, VReg>, local: usize) -> VReg {
-    *addrs.entry(local).or_insert_with(|| {
-        let dest = func.new_vreg();
-        out.push(MirInst::LocalAddr {
-            dest,
-            local_index: local,
-        });
-        dest
-    })
+fn hidden_addr(func: &mut MirFunction, out: &mut Vec<MirInst>, addrs: &mut [Option<VReg>], local: usize) -> VReg {
+    if let Some(existing) = addrs[local] {
+        return existing;
+    }
+    let dest = func.new_vreg();
+    out.push(MirInst::LocalAddr {
+        dest,
+        local_index: local,
+    });
+    addrs[local] = Some(dest);
+    dest
 }
 
 fn const_int(func: &mut MirFunction, out: &mut Vec<MirInst>, value: i64) -> VReg {
@@ -190,23 +190,20 @@ impl<T: Copy> Dense<T> {
         self.0.get(v.0 as usize).copied().flatten()
     }
 
-    fn iter(&self) -> impl Iterator<Item = (VReg, T)> + '_ {
-        self.0
-            .iter()
-            .enumerate()
-            .filter_map(|(i, slot)| slot.map(|value| (VReg(i as u32), value)))
+    fn contains(&self, v: &VReg) -> bool {
+        self.get(v).is_some()
     }
 }
 
 /// Which reads and payloads keep which form.
-#[derive(Default)]
 struct Forms {
     /// Payloads with a consumer that is not a typed reader.
-    kept_payload: HashSet<VReg>,
+    kept_payload: Vec<bool>,
     /// Kept payloads handed over as a boxed float (`any` stores only).
-    erased_payload: HashSet<VReg>,
+    erased_payload: Vec<bool>,
     /// Reads with a consumer that needs the one-word form.
-    needs_box: HashSet<VReg>,
+    needs_box: Vec<bool>,
+    reads_boxed: usize,
 }
 
 /// Run the rewrite over one function.
@@ -225,28 +222,40 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
     // Candidate locals: declared (non-parameter) locals typed `f64?`.
     let param_count = func.params.len();
     let declared = param_count + func.locals.len();
-    let mut candidates: HashSet<usize> = func
-        .locals
-        .iter()
-        .enumerate()
-        .filter(|(_, local)| !local.is_ghost && is_f64_option_type(registry, local.ty))
-        .map(|(i, _)| param_count + i)
-        .collect();
-    if candidates.is_empty() {
+    let mut is_candidate = vec![false; declared];
+    let mut candidate_count = 0usize;
+    for (i, local) in func.locals.iter().enumerate() {
+        if !local.is_ghost && is_f64_option_type(registry, local.ty) {
+            is_candidate[param_count + i] = true;
+            candidate_count += 1;
+        }
+    }
+    if candidate_count == 0 {
         return stats;
     }
 
     // One scan: definitions, address vregs, the highest local index in use.
     let vreg_bound = func.new_vreg().0 as usize;
-    let mut defined: Dense<()> = Dense::new(vreg_bound);
+    let mut defined = vec![false; vreg_bound];
     let mut redefined = false;
     let mut def_kind: Dense<Def> = Dense::new(vreg_bound);
     let mut addr_local: Dense<usize> = Dense::new(vreg_bound);
+    let mut load_dests: Vec<(VReg, VReg)> = Vec::new();
+    let mut payload_dests: Vec<(VReg, VReg)> = Vec::new();
     let mut max_local_used = 0usize;
     for inst in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
-        for d in inst.defs() {
-            redefined |= !defined.insert(d, ());
-        }
+        inst.for_each_def(|d| {
+            let idx = d.0 as usize;
+            if let Some(slot) = defined.get_mut(idx) {
+                if *slot {
+                    redefined = true;
+                } else {
+                    *slot = true;
+                }
+            } else {
+                redefined = true;
+            }
+        });
         match inst {
             MirInst::LocalAddr { dest, local_index } => {
                 addr_local.insert(*dest, *local_index);
@@ -254,6 +263,7 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
             }
             MirInst::Load { dest, addr, .. } => {
                 def_kind.insert(*dest, Def::Load(*addr));
+                load_dests.push((*dest, *addr));
             }
             MirInst::OptionSome { dest, value } => {
                 def_kind.insert(*dest, Def::Some(*value));
@@ -281,9 +291,15 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
                 args,
             } if args.len() == 1 && target.name() == "rt_unwrap_or_self" => {
                 def_kind.insert(*dest, Def::Payload(args[0]));
+                payload_dests.push((*dest, args[0]));
             }
             MirInst::EndScope { local_index, .. } => {
-                candidates.remove(local_index);
+                if let Some(slot) = is_candidate.get_mut(*local_index) {
+                    if *slot {
+                        *slot = false;
+                        candidate_count -= 1;
+                    }
+                }
             }
             // Outlined bodies (future / actor / generator) and suspension
             // points move this function's locals into a frame the pass does
@@ -313,8 +329,8 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
     // local and a lambda parameter keep the one-word slot.
     let mut escaped: Vec<usize> = Vec::new();
     {
-        let mut escape = |v: &VReg| {
-            if let Some(local) = addr_local.get(v) {
+        let mut escape = |v: VReg| {
+            if let Some(local) = addr_local.get(&v) {
                 escaped.push(local);
             }
         };
@@ -322,68 +338,91 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
             for inst in &block.instructions {
                 match inst {
                     MirInst::LocalAddr { .. } | MirInst::Load { .. } => {}
-                    MirInst::Store { value, .. } => escape(value),
+                    MirInst::Store { value, .. } => escape(*value),
                     MirInst::ClosureCreate {
                         captures,
                         lambda_params,
                         ..
                     } => {
                         for capture in captures {
-                            escape(capture);
+                            escape(*capture);
                             if let Some(Def::Load(addr)) = def_kind.get(capture) {
-                                escape(&addr);
+                                escape(addr);
                             }
                         }
                         for param in lambda_params {
-                            candidates.remove(&param.local_index);
+                            if let Some(slot) = is_candidate.get_mut(param.local_index) {
+                                if *slot {
+                                    *slot = false;
+                                    candidate_count -= 1;
+                                }
+                            }
                         }
                     }
-                    other => other.uses().iter().for_each(&mut escape),
+                    other => other.for_each_use(&mut escape),
                 }
             }
-            block.terminator.uses().iter().for_each(&mut escape);
+            block.terminator.for_each_use(&mut escape);
         }
     }
     for local in &escaped {
-        candidates.remove(local);
-    }
-    if candidates.is_empty() {
-        return stats;
-    }
-    let is_candidate_addr = |v: &VReg| addr_local.get(v).is_some_and(|l| candidates.contains(&l));
-
-    // Reads of a pair local, and the `rt_unwrap_or_self` payloads of such reads.
-    let mut pair_local: HashMap<VReg, usize> = HashMap::new();
-    for (dest, kind) in def_kind.iter() {
-        if let Def::Load(addr) = kind {
-            if let Some(local) = addr_local.get(&addr).filter(|l| candidates.contains(l)) {
-                pair_local.insert(dest, local);
+        if let Some(slot) = is_candidate.get_mut(*local) {
+            if *slot {
+                *slot = false;
+                candidate_count -= 1;
             }
         }
     }
-    let mut payload_of: HashMap<VReg, VReg> = HashMap::new();
-    for (dest, kind) in def_kind.iter() {
-        if let Def::Payload(read) = kind {
-            if pair_local.contains_key(&read) {
-                payload_of.insert(dest, read);
+    if candidate_count == 0 {
+        return stats;
+    }
+    let is_candidate_addr = |v: &VReg| {
+        addr_local
+            .get(v)
+            .is_some_and(|l| is_candidate.get(l).copied().unwrap_or(false))
+    };
+
+    // Reads of a pair local, and the `rt_unwrap_or_self` payloads of such reads.
+    let mut pair_local: Dense<usize> = Dense::new(vreg_bound);
+    let mut reads: Vec<VReg> = Vec::new();
+    for (dest, addr) in load_dests {
+        if let Some(local) = addr_local.get(&addr).filter(|&l| is_candidate[l]) {
+            if pair_local.insert(dest, local) {
+                reads.push(dest);
             }
+        }
+    }
+    let mut payload_of: Dense<VReg> = Dense::new(vreg_bound);
+    for (dest, read) in payload_dests {
+        if pair_local.contains(&read) {
+            payload_of.insert(dest, read);
         }
     }
 
     let forms = {
         // Only instructions that use a read or a payload matter from here on.
-        let relevant = |v: &VReg| pair_local.contains_key(v) || payload_of.contains_key(v);
+        let relevant = |v: VReg| pair_local.contains(&v) || payload_of.contains(&v);
         let mut touching: Vec<&MirInst> = Vec::new();
         let mut terminator_uses: Vec<VReg> = Vec::new();
         for block in &func.blocks {
             for inst in &block.instructions {
-                if inst.uses().iter().any(relevant) {
+                let mut hits = false;
+                inst.for_each_use(|u| {
+                    if !hits && relevant(u) {
+                        hits = true;
+                    }
+                });
+                if hits {
                     touching.push(inst);
                 }
             }
-            terminator_uses.extend(block.terminator.uses().into_iter().filter(relevant));
+            block.terminator.for_each_use(|u| {
+                if relevant(u) {
+                    terminator_uses.push(u);
+                }
+            });
         }
-        let mut forms = Forms::default();
+        let mut kept_payload = vec![false; vreg_bound];
 
         // A payload stays inline only if every use is a typed reader.
         let payload_aware = |inst: &MirInst| match inst {
@@ -393,53 +432,80 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
         };
         for &inst in &touching {
             if !payload_aware(inst) {
-                forms
-                    .kept_payload
-                    .extend(inst.uses().into_iter().filter(|u| payload_of.contains_key(u)));
+                inst.for_each_use(|u| {
+                    if payload_of.contains(&u) {
+                        kept_payload[u.0 as usize] = true;
+                    }
+                });
             }
         }
-        forms
-            .kept_payload
-            .extend(terminator_uses.iter().copied().filter(|u| payload_of.contains_key(u)));
+        for &u in &terminator_uses {
+            if payload_of.contains(&u) {
+                kept_payload[u.0 as usize] = true;
+            }
+        }
 
         // A kept payload whose every use is a store into an erased (`any`)
         // slot (`val v = c?` where HIR lost the payload type) is handed over
         // as a boxed float, the form an erased consumer decodes exactly,
         // instead of the raw bits of the old `rt_unwrap_or_self` result.
-        forms.erased_payload = forms.kept_payload.clone();
+        let mut erased_payload = kept_payload.clone();
         for &inst in &touching {
             let allowed = payload_aware(inst)
                 || matches!(inst, MirInst::Store { addr, ty, .. }
-                    if *ty == TypeId::ANY && !payload_of.contains_key(addr));
+                    if *ty == TypeId::ANY && !payload_of.contains(addr));
             if !allowed {
-                for u in inst.uses() {
-                    forms.erased_payload.remove(&u);
-                }
+                inst.for_each_use(|u| {
+                    if let Some(slot) = erased_payload.get_mut(u.0 as usize) {
+                        *slot = false;
+                    }
+                });
             }
         }
-        for u in &terminator_uses {
-            forms.erased_payload.remove(u);
+        for &u in &terminator_uses {
+            if let Some(slot) = erased_payload.get_mut(u.0 as usize) {
+                *slot = false;
+            }
         }
 
         // A read needs the one-word form if any use is not a typed reader.
-        let read_aware = |inst: &MirInst, forms: &Forms| match inst {
+        let read_aware = |inst: &MirInst| match inst {
             MirInst::Store { addr, .. } => is_candidate_addr(addr),
             MirInst::Call { dest, target, args } if args.len() == 1 => match target.name() {
                 "rt_is_some" | "rt_is_none" | "rt_option_float_bits" => true,
                 "rt_unwrap_or_self" => dest.map_or(true, |d| {
-                    !forms.kept_payload.contains(&d) || forms.erased_payload.contains(&d)
+                    let idx = d.0 as usize;
+                    !kept_payload[idx] || erased_payload[idx]
                 }),
                 _ => false,
             },
             _ => false,
         };
-        let mut needs_box: HashSet<VReg> = HashSet::new();
+        let mut needs_box = vec![false; vreg_bound];
+        let mut reads_boxed = 0usize;
+        let mut cached = vec![false; declared];
         for &inst in &touching {
-            if !read_aware(inst, &forms) {
-                needs_box.extend(inst.uses().into_iter().filter(|u| pair_local.contains_key(u)));
+            if !read_aware(inst) {
+                inst.for_each_use(|u| {
+                    if let Some(local) = pair_local.get(&u) {
+                        if !needs_box[u.0 as usize] {
+                            needs_box[u.0 as usize] = true;
+                            reads_boxed += 1;
+                            cached[local] = true;
+                        }
+                    }
+                });
             }
         }
-        needs_box.extend(terminator_uses.iter().copied().filter(|u| pair_local.contains_key(u)));
+        for &u in &terminator_uses {
+            if let Some(local) = pair_local.get(&u) {
+                if !needs_box[u.0 as usize] {
+                    needs_box[u.0 as usize] = true;
+                    reads_boxed += 1;
+                    cached[local] = true;
+                }
+            }
+        }
 
         // A copy into a local that keeps a word carries the source's word (the
         // one-word slot copied the word, it did not box again), so the read
@@ -447,28 +513,33 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
         let copies: Vec<(usize, VReg)> = touching
             .iter()
             .filter_map(|inst| match inst {
-                MirInst::Store { addr, value, .. } if is_candidate_addr(addr) && pair_local.contains_key(value) => {
+                MirInst::Store { addr, value, .. } if is_candidate_addr(addr) && pair_local.contains(value) => {
                     Some((addr_local.get(addr).unwrap(), *value))
                 }
                 _ => None,
             })
             .collect();
         loop {
-            let cached: HashSet<usize> = needs_box.iter().map(|read| pair_local[read]).collect();
-            let before = needs_box.len();
-            needs_box.extend(
-                copies
-                    .iter()
-                    .filter(|(dst, _)| cached.contains(dst))
-                    .map(|(_, read)| *read),
-            );
-            if needs_box.len() == before {
+            let mut changed = false;
+            for &(dst, read) in &copies {
+                if cached[dst] && !needs_box[read.0 as usize] {
+                    needs_box[read.0 as usize] = true;
+                    reads_boxed += 1;
+                    cached[pair_local.get(&read).unwrap()] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
                 break;
             }
         }
 
-        forms.needs_box = needs_box;
-        forms
+        Forms {
+            kept_payload,
+            erased_payload,
+            needs_box,
+            reads_boxed,
+        }
     };
 
     // Hidden locals: (tag, bits) per candidate, appended past every declared
@@ -480,12 +551,21 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
     // again after `rt_transient_array_scope_end` handed out a freed pointer.
     // So a value is boxed once per assignment, with the lifetime it had before
     // this pass; locals with no escaping read have no `word` and never box.
-    let cached: HashSet<usize> = forms.needs_box.iter().map(|read| pair_local[read]).collect();
-    let mut hidden: HashMap<usize, (usize, usize)> = HashMap::new();
-    let mut word_local: HashMap<usize, usize> = HashMap::new();
-    let mut ordered: Vec<usize> = candidates.iter().copied().collect();
-    ordered.sort_unstable();
-    for local in ordered {
+    let mut cached = vec![false; declared];
+    for &read in &reads {
+        if forms.needs_box[read.0 as usize] {
+            if let Some(local) = pair_local.get(&read) {
+                cached[local] = true;
+            }
+        }
+    }
+    let mut hidden: Vec<Option<(usize, usize)>> = vec![None; declared];
+    let mut word_local: Vec<Option<usize>> = vec![None; declared];
+    let mut locals_inlined = 0usize;
+    for (local, &active) in is_candidate.iter().enumerate() {
+        if !active {
+            continue;
+        }
         let name = func.locals[local - param_count].name.clone();
         let tag_index = param_count + func.locals.len();
         func.locals.push(MirLocal {
@@ -500,9 +580,10 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
             kind: LocalKind::Local,
             is_ghost: false,
         });
-        hidden.insert(local, (tag_index, tag_index + 1));
-        if cached.contains(&local) {
-            word_local.insert(local, param_count + func.locals.len());
+        hidden[local] = Some((tag_index, tag_index + 1));
+        locals_inlined += 1;
+        if cached[local] {
+            word_local[local] = Some(param_count + func.locals.len());
             func.locals.push(MirLocal {
                 name: format!("{name}$word"),
                 ty: TypeId::I64,
@@ -511,12 +592,12 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
             });
         }
     }
-    stats.locals_inlined = hidden.len();
-    stats.reads_boxed = forms.needs_box.len();
+    let total_locals = param_count + func.locals.len();
+    stats.locals_inlined = locals_inlined;
+    stats.reads_boxed = forms.reads_boxed;
 
     // Pair vregs of every read.
-    let mut pair_vregs: HashMap<VReg, (VReg, VReg)> = HashMap::new();
-    let mut reads: Vec<VReg> = pair_local.keys().copied().collect();
+    let mut pair_vregs: Dense<(VReg, VReg)> = Dense::new(vreg_bound);
     reads.sort_unstable_by_key(|v| v.0);
     for read in reads {
         let tag = func.new_vreg();
@@ -527,22 +608,23 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
     // The pair behind a typed-reader operand: a read, or its inline payload.
     let pair_of = |v: &VReg| -> Option<(VReg, VReg)> {
         if let Some(pair) = pair_vregs.get(v) {
-            return Some(*pair);
+            return Some(pair);
         }
+        let idx = v.0 as usize;
         payload_of
             .get(v)
-            .filter(|_| !forms.kept_payload.contains(v) || forms.erased_payload.contains(v))
-            .and_then(|read| pair_vregs.get(read).copied())
+            .filter(|_| !forms.kept_payload[idx] || forms.erased_payload[idx])
+            .and_then(|read| pair_vregs.get(&read))
     };
 
-    let mut consumed: HashSet<VReg> = HashSet::new();
+    let mut consumed = vec![false; vreg_bound];
     for block_index in 0..func.blocks.len() {
         // Leave blocks that touch no pair local as they are.
         let touched = func.blocks[block_index].instructions.iter().any(|inst| match inst {
             MirInst::LocalAddr { dest, .. } => is_candidate_addr(dest),
             MirInst::Load { addr, .. } | MirInst::Store { addr, .. } => is_candidate_addr(addr),
             MirInst::Call { args, .. } => args.len() == 1 && pair_of(&args[0]).is_some(),
-            MirInst::Cast { source, .. } => payload_of.contains_key(source),
+            MirInst::Cast { source, .. } => payload_of.contains(source),
             _ => false,
         });
         if !touched {
@@ -551,13 +633,14 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
         let old = std::mem::take(&mut func.blocks[block_index].instructions);
         let mut out: Vec<MirInst> = Vec::with_capacity(old.len());
         // One address vreg per hidden local per block.
-        let mut addrs: HashMap<usize, VReg> = HashMap::new();
+        let mut addrs: Vec<Option<VReg>> = vec![None; total_locals];
         for inst in old {
             match &inst {
                 MirInst::LocalAddr { dest, .. } if is_candidate_addr(dest) => {}
-                MirInst::Load { dest, .. } if pair_vregs.contains_key(dest) => {
-                    let (tag, bits) = pair_vregs[dest];
-                    let (tag_local, bits_local) = hidden[&pair_local[dest]];
+                MirInst::Load { dest, .. } if pair_vregs.contains(dest) => {
+                    let (tag, bits) = pair_vregs.get(dest).unwrap();
+                    let orig_local = pair_local.get(dest).unwrap();
+                    let (tag_local, bits_local) = hidden[orig_local].unwrap();
                     let tag_addr = hidden_addr(func, &mut out, &mut addrs, tag_local);
                     out.push(MirInst::Load {
                         dest: tag,
@@ -570,10 +653,10 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
                         addr: bits_addr,
                         ty: TypeId::F64,
                     });
-                    if forms.needs_box.contains(dest) {
+                    if forms.needs_box[dest.0 as usize] {
                         // The word built at the store (a local read before
                         // any store has none: tag 0 packs to nil).
-                        let word_addr = hidden_addr(func, &mut out, &mut addrs, word_local[&pair_local[dest]]);
+                        let word_addr = hidden_addr(func, &mut out, &mut addrs, word_local[orig_local].unwrap());
                         let word = func.new_vreg();
                         out.push(MirInst::Load {
                             dest: word,
@@ -590,25 +673,25 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
                 }
                 MirInst::Store { addr, value, .. } if is_candidate_addr(addr) => {
                     let local = addr_local.get(addr).unwrap();
-                    let (tag_local, bits_local) = hidden[&local];
+                    let (tag_local, bits_local) = hidden[local].unwrap();
                     // The word follows the store: the stored word itself
                     // when it is a one-word form, else boxed here.
                     let mut word = None;
                     let (tag, bits) = if let Some(pair) = pair_vregs.get(value) {
-                        if forms.needs_box.contains(value) {
+                        if forms.needs_box[value.0 as usize] {
                             word = Some(*value);
                         }
-                        *pair
+                        pair
                     } else {
                         match def_kind.get(value) {
                             // Typed `Some(x)`: the lowering marks a native f64
                             // payload with a self-cast.
                             Some(Def::Some(payload)) if matches!(def_kind.get(&payload), Some(Def::F64Cast)) => {
-                                consumed.insert(*value);
+                                consumed[value.0 as usize] = true;
                                 (const_int(func, &mut out, 1), payload)
                             }
                             Some(Def::BoxFloat(float)) => {
-                                consumed.insert(*value);
+                                consumed[value.0 as usize] = true;
                                 let bits = func.new_vreg();
                                 out.push(MirInst::Cast {
                                     dest: bits,
@@ -621,7 +704,7 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
                             kind @ (Some(Def::Nil) | Some(Def::NoneEnum)) => {
                                 let none_enum = matches!(kind, Some(Def::NoneEnum));
                                 if none_enum {
-                                    consumed.insert(*value);
+                                    consumed[value.0 as usize] = true;
                                 }
                                 let bits = func.new_vreg();
                                 out.push(MirInst::ConstFloat { dest: bits, value: 0.0 });
@@ -649,7 +732,7 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
                     // word: the `Some` / flat float / `None` / nil the one-word
                     // slot stored, built where it was built before.
                     if word.is_none()
-                        && word_local.contains_key(&local)
+                        && word_local[local].is_some()
                         && matches!(
                             def_kind.get(value),
                             Some(Def::Some(_) | Def::BoxFloat(_) | Def::Nil | Def::NoneEnum)
@@ -669,7 +752,7 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
                         value: bits,
                         ty: TypeId::F64,
                     });
-                    if let Some(&word_index) = word_local.get(&local) {
+                    if let Some(word_index) = word_local[local] {
                         let word = match word {
                             Some(word) => word,
                             None => {
@@ -693,7 +776,7 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
                     args,
                 } if args.len() == 1 && pair_of(&args[0]).is_some() => {
                     let (tag, bits) = pair_of(&args[0]).unwrap();
-                    let is_read = pair_vregs.contains_key(&args[0]);
+                    let is_read = pair_vregs.contains(&args[0]);
                     match target.name() {
                         name @ ("rt_is_some" | "rt_is_none") => {
                             // Presence is the tag alone: `(tag & 3) != 0`.
@@ -716,12 +799,12 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
                         "rt_option_float_bits" if is_read => {
                             out.push(MirInst::Copy { dest: *dest, src: bits });
                         }
-                        "rt_unwrap_or_self" if is_read && forms.erased_payload.contains(dest) => {
+                        "rt_unwrap_or_self" if is_read && forms.erased_payload[dest.0 as usize] => {
                             let tag = erased_tag(func, &mut out, tag);
                             let no_word = const_int(func, &mut out, 0);
                             out.push(call(*dest, "rt_option_float_pack", vec![no_word, tag, bits]));
                         }
-                        "rt_unwrap_or_self" if is_read && !forms.kept_payload.contains(dest) => {}
+                        "rt_unwrap_or_self" if is_read && !forms.kept_payload[dest.0 as usize] => {}
                         _ => out.push(inst),
                     }
                 }
@@ -730,7 +813,7 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
                     source,
                     from_ty: TypeId::F64,
                     to_ty: TypeId::F64,
-                } if payload_of.contains_key(source) && pair_of(source).is_some() => {
+                } if payload_of.contains(source) && pair_of(source).is_some() => {
                     let (_, bits) = pair_of(source).unwrap();
                     out.push(MirInst::Copy { dest: *dest, src: bits });
                 }
@@ -742,20 +825,31 @@ pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry
     }
 
     // Drop producers whose only consumer was a pair store.
-    if !consumed.is_empty() {
-        let mut used: HashSet<VReg> = HashSet::new();
+    if consumed.iter().any(|&c| c) {
+        let mut used = vec![false; vreg_bound];
         for block in &func.blocks {
             for inst in &block.instructions {
-                used.extend(inst.uses().into_iter().filter(|u| consumed.contains(u)));
+                inst.for_each_use(|u| {
+                    if let Some(&true) = consumed.get(u.0 as usize) {
+                        used[u.0 as usize] = true;
+                    }
+                });
             }
-            used.extend(block.terminator.uses().into_iter().filter(|u| consumed.contains(u)));
+            block.terminator.for_each_use(|u| {
+                if let Some(&true) = consumed.get(u.0 as usize) {
+                    used[u.0 as usize] = true;
+                }
+            });
         }
         for block in &mut func.blocks {
             block.instructions.retain(|inst| {
                 let dead = match inst {
                     MirInst::OptionSome { dest, .. }
                     | MirInst::OptionNone { dest }
-                    | MirInst::BoxFloat { dest, .. } => consumed.contains(dest) && !used.contains(dest),
+                    | MirInst::BoxFloat { dest, .. } => {
+                        let idx = dest.0 as usize;
+                        idx < vreg_bound && consumed[idx] && !used[idx]
+                    }
                     _ => false,
                 };
                 if dead {
