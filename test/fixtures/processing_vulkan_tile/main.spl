@@ -1,5 +1,5 @@
 use std.common.binary_io.{f32_to_bits}
-use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
+use std.common.processing.db_filter_u32_ir.{ProcessingDbFilterU32Ir, processing_ir_db_filter_u32}
 use std.common.processing.tile_ir.{
     ProcessingTileF16View, ProcessingTileGemmIr, processing_tile_gemm_cpu_execute
 }
@@ -7,6 +7,7 @@ use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_get_device, vulkan_shut
 use std.gc_async_mut.processing.vulkan_ring_db_filter_u32.{
     ProcessingVulkanRingScan, ProcessingVulkanRingScanOutcome
 }
+use std.gc_async_mut.processing.vulkan_ring_dispatch.{ProcessingVulkanRingDispatch}
 use std.gc_async_mut.processing.vulkan_ring_tile_gemm.{
     ProcessingVulkanRingTile, ProcessingVulkanRingTileOutcome, ProcessingVulkanTileOutput
 }
@@ -31,6 +32,19 @@ fn _tile_result(owner: ProcessingVulkanRingTile, ir: ProcessingTileGemmIr) -> Re
                     case _: return Err("retired token was not rejected")
             case _: return Err("Tile completion could not be proven")
     Err("Tile retirement poll bound")
+
+fn _scan_matches(owner: ProcessingVulkanRingScan, ir: ProcessingDbFilterU32Ir) -> bool:
+    val token = match owner.submit(ir):
+        case ProcessingVulkanRingScanOutcome.Pending(accepted): accepted
+        case _: return false
+    for attempt in 0..200000:
+        match owner.observe(token):
+            case ProcessingVulkanRingScanOutcome.Pending(_): pass
+            case ProcessingVulkanRingScanOutcome.Completed(result):
+                val rows = result.row_ids
+                return rows.len() == 3 and rows[0] == 0 and rows[1] == 2 and rows[2] == 3
+            case _: return false
+    false
 
 fn main() -> i64:
     if not vulkan_init():
@@ -86,25 +100,53 @@ fn main() -> i64:
             if output.rows != 0 or output.cols != 3 or output.values.len() != 0:
                 return 11
         case _: return 12
-    if not tile.shutdown():
-        return 13
-    val scan = ProcessingVulkanRingScan.open()
-    if not scan.prepare(device).is_ok():
-        return 14
+    val dispatch = tile.dispatch
+    val scan = ProcessingVulkanRingScan(dispatch: dispatch)
     val input = processing_ir_db_filter_u32([3u32, 0u32, 2u32, 3u32, 5u32], 2u32, 3u32)
-    val scan_token = match scan.submit(input):
-        case ProcessingVulkanRingScanOutcome.Pending(accepted): accepted
-        case _: return 15
-    for attempt in 0..200000:
-        match scan.observe(scan_token):
-            case ProcessingVulkanRingScanOutcome.Pending(_): pass
-            case ProcessingVulkanRingScanOutcome.Completed(output):
-                if (output.row_ids.len() != 3 or output.row_ids[0] != 0 or
-                    output.row_ids[1] != 2 or output.row_ids[2] != 3):
-                    return 16
-                if not scan.shutdown() or not vulkan_shutdown():
-                    return 17
-                print("Vulkan Tile and Scan shared physical ring parity passed")
-                return 0
-            case _: return 18
-    19
+    if not scan.prepare(device).is_ok() or not _scan_matches(scan, input):
+        return 13
+    if dispatch.program_creations != 2 or dispatch.standby.is_none():
+        return 14
+    for round in 0..3:
+        if not tile.prepare(device).is_ok():
+            return 15
+        val token = match tile.submit(ir):
+            case ProcessingVulkanRingTileOutcome.Pending(accepted): accepted
+            case _: return 16
+        # The cached scan is idle but changing the active program must wait
+        # for explicit retirement of the Tile token.
+        if scan.prepare(device).unwrap_err() != "vulkan-ring-pipeline-in-flight":
+            return 17
+        for attempt in 0..200000:
+            match tile.observe(token):
+                case ProcessingVulkanRingTileOutcome.Pending(_): pass
+                case ProcessingVulkanRingTileOutcome.Completed(result):
+                    for i in 0..15:
+                        if not _matches(result.tile.values[i], cpu.values[i]):
+                            return 18
+                    break
+                case _: return 19
+        if not scan.prepare(device).is_ok() or not _scan_matches(scan, input):
+            return 20
+        if dispatch.program_creations != 2:
+            return 21
+    if not tile.shutdown() or dispatch.active.is_some() or dispatch.standby.is_some():
+        return 22
+
+    # Explicit one-program admission runs the same operation and ownership
+    # path while bounding resident programs to one.
+    val single = ProcessingVulkanRingDispatch.open("scan", retain_standby: false)
+    val single_scan = ProcessingVulkanRingScan(dispatch: single)
+    val single_tile = ProcessingVulkanRingTile(dispatch: single, rows: 0, columns: 0)
+    if not single_scan.prepare(device).is_ok() or not _scan_matches(single_scan, input):
+        return 23
+    if not single_tile.prepare(device).is_ok() or not _tile_result(single_tile, ir).is_ok():
+        return 24
+    if not single_scan.prepare(device).is_ok() or not _scan_matches(single_scan, input):
+        return 25
+    if single.program_creations != 3 or single.standby.is_some():
+        return 26
+    if not single_scan.shutdown() or single.active.is_some() or not vulkan_shutdown():
+        return 27
+    print("Vulkan Scan and Tile parity passed with two reused programs and the single-program path")
+    0
