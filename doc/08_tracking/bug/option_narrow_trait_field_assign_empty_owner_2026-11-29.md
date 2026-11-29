@@ -1,6 +1,6 @@
 # Native MIR loses Option refinement at a trait field assignment
 
-**Status (2026-11-29): MIR lowering fixed** (`coerce_native_trait_narrowed_option`, see "Compiler fix" below). Engine2D still extracts the guarded payload explicitly (`active.unwrap()`, #12682); that workaround can be removed once a rebuilt compiler is deployed. Remaining gap: an UNGUARDED assignment is not rejected at compile time (see below).
+**Status: OPEN (2026-11-29) — workaround-level fix; static rejection of unguarded T?→T needs `.is_none()` narrowing in 35.semantics/narrowing.spl:126-146 + mandatory error class in hir_typecheck_consumer_v1.spl:33,135.** The native MIR lowering of `slot = opt` assignment STATEMENTS now unwraps fail-closed (`coerce_native_trait_assignment_statement`, see "Compiler fix" below); every other conversion site is unchanged. Engine2D keeps its explicit `active.unwrap()` (#12682) until a rebuilt compiler is deployed.
 
 The Linux ARM64 self-hosted LLVM producer fails to lower a guarded Option local assigned to a non-optional trait field. A `val` and a `var` alias both reproduce the failure. Calling `is_none()` before returning reproduces the Engine2D case. Comparing the immutable local with `nil` also reproduces the failure and exercises a documented guard. [Flow-sensitive narrowing design](../../05_design/language/type_system/flow_sensitive_narrowing_design.md)
 
@@ -53,31 +53,41 @@ binding's HIR type stays `VkB?`) yet admits the assignment, and
 concrete owner from a `Named` source type, so an `Optional(Named)` source
 searched implementations with concrete owner `""`.
 
-### Fix
+### Fix (workaround level)
 
-When the declared source type is `Optional(inner)` and `inner` is a
-class/struct (or the expected trait itself), unwrap with `rt_unwrap_or_trap`
-(fail closed: a None aborts with `.unwrap() called on None` instead of
-building a trait object over a None word), type the payload `inner`, and
-convert that (`coerce_native_trait_narrowed_option`).
+Scoped to assignment STATEMENTS only (`x = v` and `obj.f = v`, the two
+`coerce_native_trait_assignment_statement` call sites in
+`src/compiler/50.mir/mir_lowering_stmts.spl`). Call arguments, return tails,
+let-inits, constructor fields and consts keep the plain conversion and still
+reject an Option source. When the declared source type is `Optional(inner)`
+and `inner` is a class/struct or the expected trait itself, the payload is
+taken with `rt_unwrap_or_trap`. That is fail closed: a None aborts with
+`.unwrap() called on None`. The payload is typed `inner`; a `Trait?` payload
+is bitcast to `native_trait_object_type()`. It then goes through the normal
+`coerce_native_trait_assignment` (`native_trait_unwrap_option_payload`).
 
 ### Evidence
 
-Fixtures under `test/01_unit/compiler/codegen/fixtures/option_narrow_var_trait_field_*.spl`.
+Fixtures: `test/01_unit/compiler/codegen/fixtures/option_narrow_var_trait_field_<case>.spl`.
+Binary: seed `~/.cache/cargo-target-wr-seed1126b/release/simple` (sha256
+`fb80903917d6d5f5…`), `SIMPLE_BOOTSTRAP=1 native-build`. This seed runs the
+pure-Simple MIR lowering from the checkout. Each run is capped at 8 GB.
 
-| binary | case | before fix | after fix |
-|---|---|---|---|
-| P3a `/home/yoon/dev/p3p3-lane-20261128/build/phase3-a/simple` (sha256 `480241e1fa8d2528…`) | var, val | FAIL `missing native trait implementation: …::Backend for ` | not re-run: P3a is a built binary and needs a rebuild to carry the fix |
-| seed `~/.cache/cargo-target-wr-seed1126b/release/simple` (sha256 `fb80903917d6d5f5…`), `SIMPLE_BOOTSTRAP=1 native-build` (runs the pure-Simple MIR lowering from the checkout) | var | FAIL, same message | build rc=0, prints `r=7` |
-| same seed | val | — | `r=7` |
-| same seed | trait_opt (`Trait?` source) | — | `r=8` |
-| same seed | none_traps (unguarded None) | — | aborts `.unwrap() called on None` |
+| case | before fix | after fix (head with assignment-only gate) |
+|---|---|---|
+| var | FAIL `missing native trait implementation: …::Backend for ` (P3a sha256 `480241e1fa8d2528…` and seed) | build 0, run 0, `r=7` |
+| val | FAIL, same message (P3a) | build 0, run 0, `r=7` |
+| trait_opt (`Trait?` place) | — | build 0, run 0, `r=8` |
+| trait_opt_call (`Trait?` non-place call result, bitcast path) | — | build 0, run 0, `r=9` |
+| none_traps (unguarded None) | — | build 0, run 134, stderr `simple runtime: .unwrap() called on None` |
+| call_arg_rejected (`VkB?` as a `Backend` call arg) | FAIL | still FAILS with the same message: the scope stays assignment-only |
 
-Specs: `test/01_unit/compiler/option_narrow_trait_field_assign_spec.spl`
-(interpreter contract, 3/3) and
-`test/01_unit/compiler/codegen/option_narrow_trait_field_native_spec.spl`
-(native-build in a child process; `SIMPLE_SPEC_COMPILER`, seed needs
-`SIMPLE_BOOTSTRAP=1`).
+P3a was not re-run after the fix; it needs a rebuild.
+`test/01_unit/compiler/codegen/option_narrow_trait_field_native_spec.spl` encodes
+these cases (child `native-build`, set `SIMPLE_SPEC_COMPILER`). It has not been
+run end to end: the seed `test` runner timed out at 1800 s before the spec body.
+`test/01_unit/compiler/option_narrow_trait_field_assign_spec.spl` runs on the
+interpreter (3/3) and does NOT reach this MIR code.
 
 ### Remaining gap: unguarded assignment
 
@@ -90,3 +100,9 @@ unguarded `slot = opt` therefore now COMPILES and aborts at runtime on None
 failed to compile, but only by accident, with the empty-owner message.
 Rejecting it statically belongs in the type checker's assignment check and is
 still open.
+
+TODO(option-narrow-static-reject): teach `.is_none()` / `== nil` early-return
+narrowing in `src/compiler/35.semantics/narrowing.spl:126-146` and make the
+unguarded `T?` -> `T` assignment a mandatory error class in
+`hir_typecheck_consumer_v1.spl:33,135`; then drop the MIR unwrap and the
+Engine2D `active.unwrap()` workarounds.

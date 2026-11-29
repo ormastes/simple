@@ -31,28 +31,45 @@ fn compiler_bin() -> text:
         return override
     return "bin/release/simple"
 
-fn build_and_run(name: text) -> (text, text, i64):
-    """native-build fixture `name`, then run it; a build failure is returned
-    as-is (its stderr carries the MIR diagnostic)."""
+fn build_fixture(name: text) -> (text, text, i64):
     val _mk = rt_process_run("mkdir", ["-p", OUT_DIR])
-    val out = "{OUT_DIR}/{name}"
-    val built = rt_process_run(compiler_bin(), ["native-build", "{FIXTURE_DIR}/option_narrow_var_trait_field_{name}.spl", "-o", out])
-    if built.2 != 0:
-        return built
-    rt_process_run(out, [])
+    rt_process_run(compiler_bin(), ["native-build", "{FIXTURE_DIR}/option_narrow_var_trait_field_{name}.spl", "-o", "{OUT_DIR}/{name}"])
 
-describe "native: Option local into a trait-typed field":
+fn build_and_run(name: text) -> (text, text, i64):
+    """native-build fixture `name`, then run it. A build failure is returned
+    with exit code -1000 so no runtime assertion can pass on it."""
+    val built = build_fixture(name)
+    if built.2 != 0:
+        return (built.0, built.1, -1000)
+    rt_process_run("{OUT_DIR}/{name}", [])
+
+describe "native: Option local into a trait-typed field (assignment statements)":
     it "var binding after an is_none() early return converts the payload":
         val result = build_and_run("var")
-        assert_false(result.1.contains("missing native trait implementation"))
+        assert_true(result.2 == 0)
         assert_true(result.0.contains("r=7"))
 
-    it "Trait? source after an is_none() early return is the trait object":
+    it "val binding after an is_none() early return converts the payload":
+        val result = build_and_run("val")
+        assert_true(result.2 == 0)
+        assert_true(result.0.contains("r=7"))
+
+    it "Trait? place source is the trait object":
         val result = build_and_run("trait_opt")
+        assert_true(result.2 == 0)
         assert_true(result.0.contains("r=8"))
 
-    it "an unguarded None fails closed at runtime, never a bogus object":
+    it "Trait? non-place (call result) source is bitcast to the trait object":
+        val result = build_and_run("trait_opt_call")
+        assert_true(result.2 == 0)
+        assert_true(result.0.contains("r=9"))
+
+    it "an unguarded None builds, then traps with the unwrap message":
         val result = build_and_run("none_traps")
-        assert_false(result.1.contains("missing native trait implementation"))
+        assert_true(result.2 != -1000)
+        assert_true(result.1.contains(".unwrap() called on None"))
         assert_false(result.0.contains("r="))
-        assert_true(result.2 != 0)
+
+    it "a call argument does NOT implicitly unwrap (scope stays assignment-only)":
+        val built = build_fixture("call_arg_rejected")
+        assert_true(built.2 != 0)
