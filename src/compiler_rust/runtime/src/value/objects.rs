@@ -160,6 +160,9 @@ pub extern "C" fn rt_object_free(object: RuntimeValue) {
     let Some(ptr) = get_typed_ptr_mut::<RuntimeObject>(object, HeapObjectType::Object) else {
         return;
     };
+    if !super::heap::unregister_heap_ptr_checked(ptr as *mut HeapHeader) {
+        return;
+    }
     unsafe {
         let size =
             std::mem::size_of::<RuntimeObject>() + (*ptr).field_count as usize * std::mem::size_of::<RuntimeValue>();
@@ -235,6 +238,9 @@ pub extern "C" fn rt_closure_free(closure: RuntimeValue) {
     let Some(ptr) = get_typed_ptr_mut::<RuntimeClosure>(closure, HeapObjectType::Closure) else {
         return;
     };
+    if !super::heap::unregister_heap_ptr_checked(ptr as *mut HeapHeader) {
+        return;
+    }
     unsafe {
         let size =
             std::mem::size_of::<RuntimeClosure>() + (*ptr).capture_count as usize * std::mem::size_of::<RuntimeValue>();
@@ -1194,6 +1200,9 @@ pub extern "C" fn rt_unique_free(unique: RuntimeValue) {
     let Some(ptr) = get_typed_ptr_mut::<RuntimeUnique>(unique, HeapObjectType::Unique) else {
         return;
     };
+    if !super::heap::unregister_heap_ptr_checked(ptr as *mut HeapHeader) {
+        return;
+    }
     unsafe {
         // Unregister from GC roots if it was registered
         if (*ptr).needs_trace != 0 {
@@ -1312,6 +1321,9 @@ pub extern "C" fn rt_shared_release(shared: RuntimeValue) -> RuntimeValue {
     unsafe {
         let old_count = (*ptr).ref_count.fetch_sub(1, Ordering::SeqCst);
         if old_count == 1 {
+            if !super::heap::unregister_heap_ptr_checked(ptr as *mut HeapHeader) {
+                return RuntimeValue::from_bool(false);
+            }
             // Last reference, free the memory
             if (*ptr).needs_trace != 0 {
                 unregister_shared_root(ptr as *mut u8);
@@ -1453,6 +1465,9 @@ pub extern "C" fn rt_weak_free(weak: RuntimeValue) {
     let Some(ptr) = get_typed_ptr_mut::<RuntimeWeak>(weak, HeapObjectType::Borrow) else {
         return;
     };
+    if !super::heap::unregister_heap_ptr_checked(ptr as *mut HeapHeader) {
+        return;
+    }
     unsafe {
         let size = std::mem::size_of::<RuntimeWeak>();
         let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
@@ -1553,6 +1568,9 @@ pub extern "C" fn rt_handle_set(handle: RuntimeValue, new_value: RuntimeValue) -
 pub extern "C" fn rt_handle_free(handle: RuntimeValue) {
     let ptr = handle.as_heap_ptr();
     if ptr.is_null() {
+        return;
+    }
+    if !super::heap::unregister_heap_ptr_checked(ptr) {
         return;
     }
 
