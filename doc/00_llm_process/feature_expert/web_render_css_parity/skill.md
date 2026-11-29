@@ -6692,3 +6692,29 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
 - **Fix:** `presentational_attr_decls` (core.spl) emits `direction:rtl` / `direction:ltr` for `dir=rtl` / `dir=ltr`, as Chrome's UA sheet does (`[dir=rtl i] { direction: rtl }`). It is applied below author rules like the other hints. The `html_has_presentational_attr` prefilter admits `dir`. `dir=auto` is not modelled.
 - **Result (mismatch px > 8, 1x / 4x):** start 159 -> 20 / 1244 -> 235; no text-align the same; end 163 -> 29 / 1262 -> 319. The CSS-direction control stays 20 / 235. Spec `rtl_dir_attr_align_start_chrome159_spec` 0/4 -> 4/4.
 - **Trap:** test rtl with BOTH the attribute and CSS `direction`. They are separate code paths, and only the CSS one was covered.
+
+## 2026-11-29 — P3 layout follow-ups (nbsp line, fixed `%` in transform, scale/rotate compounding)
+
+- **scale / rotate are a cascade-time size hack and must not compound.** Each
+  decl_apply block restores the pre-resize size from `Style.size_fold_w/_h`
+  (when `size_fold_on`) and re-applies the last-declared transform
+  scale/rotate and `scale`/`rotate` property amounts once (stored in
+  `size_fold_tscale/_trot/_pscale/_prot` for blocks that do not redeclare
+  them). Any new cascade-set Style field must also go into `copy_from`, or a
+  cascade-memo hit drops it. `parse_scale_pct` still uses `parse_int`:
+  `scale:1.5` reads as unscaled (open gap).
+- **Fixed `%` size in a transformed box:** the transformed ancestor's height
+  is unknown while its fixed descendant lays out, so
+  `fixed_cb_percent_size_pass` (layout_engine, before
+  `abspos_containing_block_pass`, both main and `layout_selected`) resizes a
+  childless fixed box against the final padding box. A fixed box with
+  children keeps its in-flow size.
+- **nbsp-only line (held, two halves):** the html parser's Unicode `trim()`
+  strips U+00A0, so the text node vanishes; an ASCII-only trim fixes the
+  height, but a lone U+00A0 then paints a `.notdef` box in the text paint
+  path (glyph lane). Hand-off spec
+  `test/01_unit/browser_engine/nbsp_only_line_height_chrome159_spec.spl`
+  (`@tag:in-development`).
+- Chrome-159 trap: compare scale against `transform-origin:0 0`, and a
+  60x20 rotate(90deg) against `transform-origin:10px 10px`, or the box does
+  not land where the layout-time swap puts it.
