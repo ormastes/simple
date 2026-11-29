@@ -86,6 +86,7 @@ class Evidence:
         self.checks = 0
         self.runner_calibrations_started = 0
         self.identities = {}
+        self.performance_observations = {}
 
     def run(self, name, command, cwd=WORKSPACE, env=None, timeout=None):
         command = list(map(str, command))
@@ -162,8 +163,10 @@ def serial_mcp(binary, evidence):
     messages = queue.Queue(maxsize=32)
     with (evidence.directory / "serial.stderr").open("wb") as stderr, \
             (evidence.directory / "serial.stdout").open("wb") as raw_stdout:
+        metrics = protocol.ProtocolMetrics(evidence.performance_observations)
         process = subprocess.Popen([str(binary)], cwd=WORKSPACE, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=stderr, creationflags=CREATION_FLAGS)
+        metrics.attach(process)
 
         class RecordingReader:
             def read(self, count=-1):
@@ -189,6 +192,7 @@ def serial_mcp(binary, evidence):
                 message["id"] = request_id
             with transcript.open("a", encoding="utf-8") as log:
                 log.write("sent: " + json.dumps(json.dumps(message)) + "\n")
+            metrics.sent(request_id, method)
             process.stdin.write(json.dumps(message).encode() + b"\n")
             process.stdin.flush()
             if request_id is None:
@@ -205,6 +209,7 @@ def serial_mcp(binary, evidence):
                 require(isinstance(reply, dict), "serial MCP response must be an object")
                 if reply.get("id") == request_id:
                     require(reply.get("jsonrpc") == "2.0", "invalid JSON-RPC version")
+                    metrics.received(request_id, "protocol_error" if "error" in reply else "response")
                     return reply
         try:
             reply = request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
@@ -212,6 +217,7 @@ def serial_mcp(binary, evidence):
             result = reply.get("result", {})
             require("error" not in reply and isinstance(result.get("capabilities"), dict)
                     and isinstance(result.get("protocolVersion"), str), "serial initialize failed")
+            metrics.ready()
             evidence.checks += 1
             request("notifications/initialized", {}, None)
             reply = request("tools/list", {}, 2)
@@ -244,6 +250,7 @@ def serial_mcp(binary, evidence):
             require(process.poll() is None, "serial server exited after unknown method while stdin remained open")
             evidence.checks += 1
         finally:
+            metrics.finish()
             if process.poll() is None:
                 process.terminate()
                 try:
@@ -480,7 +487,8 @@ def main(argv=None):
             "checks: " + str(evidence.checks if evidence else 0),
             "runner_calibrations_started: " + str(evidence.runner_calibrations_started if evidence else 0),
             "elapsed_ms: " + str(round((time.monotonic() - started) * 1000)),
-            "error: " + json.dumps(error), "dependencies:"]
+            "error: " + json.dumps(error),
+            protocol.performance_sdn(evidence.performance_observations if evidence else None).rstrip(), "dependencies:"]
     if evidence:
         for name, (path, value) in evidence.identities.items():
             if name != "binary":

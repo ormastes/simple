@@ -127,6 +127,13 @@ class AdditionalAcceptanceTests(unittest.TestCase):
     def test_serial_schema_and_unknown_method_parity(self):
         self.assertEqual(self.exercise("serial_mcp"), 6)
 
+    def test_serial_metrics_record_only_existing_four_requests(self):
+        self.exercise("serial_mcp")
+        observations = self.last_evidence.performance_observations
+        self.assertEqual([item["id"] for item in observations["request_latencies"]], [1, 2, 3, 4])
+        self.assertIsNotNone(observations["spawn_to_initialize_ready_ms"])
+        self.assertEqual(self.last_evidence.checks, 6)
+
     def test_serial_rejects_missing_input_schema(self):
         with self.assertRaisesRegex(AssertionError, "input schema"):
             self.exercise("serial_mcp", "missing-schema")
