@@ -1,0 +1,33 @@
+# no-direct-rt: standalone src/ count exceeds the frozen baseline (owner decision)
+
+Status: OPEN (P3). Filed 2026-11-30 (lane p3-x4). Split out of
+`rt_gate_never_existed_on_origin_hook_requires_it_2026-08-18.md`, whose
+structural finding (gate not on origin, not run) is resolved.
+
+## Finding
+
+`scripts/check/no_direct_rt_baseline.txt` freezes 6290 forbidden direct `rt_*`
+call sites in `src/`. The standalone frozen comparison is RED:
+
+| date | host | command | forbidden_product |
+|---|---|---|---|
+| 2026-11-27 | Windows | `NO_DIRECT_RT_SELFTEST_CHILD=1 sh scripts/check/check-no-direct-rt.shs --roots src --rev HEAD` | 6967 |
+| 2026-11-29 | Linux | same | 6311 |
+
+The two hosts disagree by 656 on similar trees. That needs explaining (rg vs
+grep, or CRLF) before any re-baseline.
+
+The push row and the extended-CI step both run as a **delta vs the base**
+(`--baseline-rev`), so a PR adding no new sites passes. Only the frozen number
+drifts.
+
+## Wanted (owner decision)
+
+Choose one:
+
+- pay down the over-baseline sites (top offenders previously named:
+  `rt_criticality_validation.spl`, `generated/hir_codec.spl`, `llvm_backend.spl`);
+- or regenerate the baseline with `--generate-baseline` after reviewing the diff.
+
+The script forbids a verification lane from rewriting the baseline, so a lane
+must not do it.
