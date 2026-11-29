@@ -120,3 +120,20 @@ The shared T32 CLI source/checker repair is also carried here: use the existing
 standalone entry, propagate dispatch failures, and require native help,
 offline lookup, and unique invalid-command rejection. Its 21 checker
 regressions passed; a rebuilt artifact is still required.
+
+## SJ execution repair
+
+Source-backed review found that explicit raw Git returned its translated plan
+text rather than running Git. Execute only immediate --version/version,
+status and rev-parse through the existing bounded process facade, preserving
+original argv, policy/lease checks, exact text output and child exit status.
+Global prefixes, mutations and other raw Git verbs remain unsupported for
+execution; translation-only APIs and JJ behavior are preserved. Git-owned
+options after the raw boundary must not be consumed as SJ logging options.
+
+Five actual-owner integration scenarios and two argv regressions were added.
+Review caught and corrected a fixture that used a disallowed global prefix.
+Whitespace checks and independent source/API review passed. The Simple specs
+are unrun because no compatible qualified interpreter is available; the
+explicit native SJ checker must still pass after compilation. This initial
+read-only subset does not establish full SJ/JJ acceptance.

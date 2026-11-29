@@ -2,7 +2,6 @@
 # sj daemon — request handler
 """
 
-use std.io_runtime
 use std.service.traits
 use std.service.lease_manager
 use app.sj_daemon.forbidden
@@ -10,6 +9,7 @@ use app.sj_daemon.git_mimic
 use app.sj_daemon.jj_exec
 use app.sj_daemon.submodule_policy
 use std.scv.jj_adapter.{scv_jj_exec}
+use app.io.process_ops.{process_run_timeout}
 
 extern fn rt_getpid() -> i64
 
@@ -67,6 +67,13 @@ fn handle_cli_args(handler: SjRequestHandler, argv: [text], pid: i64) -> Command
             lease_kind: LEASE_EXCLUSIVE
         )
 
+    if argv.len() > 1i64 and argv[0i64] == "raw" and argv[1i64] == "git":
+        val verb = if argv.len() > 2i64: argv[2i64] else: ""
+        if verb != "--version" and verb != "version" and verb != "status" and verb != "rev-parse":
+            return CommandResponse(exit_code: 2, stdout: "",
+                stderr: "ERROR[UNSUPPORTED]: raw Git execution supports only --version, version, status and rev-parse; global prefixes and other operations are not admitted\n",
+                classification: "unsupported_raw_git", lease_kind: LEASE_EXCLUSIVE)
+
     val plan = translate(argv)
     val lease = if plan.lease_kind == LEASE_SHARED:
         try_acquire_shared(handler.lease_manager, pid, 5000i64)
@@ -81,6 +88,20 @@ fn handle_cli_args(handler: SjRequestHandler, argv: [text], pid: i64) -> Command
             lease_kind: plan.lease_kind
         )
 
+    # Only the admitted read-only raw-Git runtime route executes Git. The translation
+    # API remains a build-only plan, and other plan strings are never treated
+    # as shell commands. Carry original argv, not the lossy joined plan text.
+    if argv.len() > 2i64 and argv[0i64] == "raw" and argv[1i64] == "git":
+        var git_args: [text] = ["-C", handler.repo_path]
+        var raw_index = 2i64
+        while raw_index < argv.len():
+            git_args.push(argv[raw_index])
+            raw_index = raw_index + 1i64
+        val (stdout, stderr, code) = process_run_timeout("git", git_args, handler.max_hold_ms)
+        val _released = release_lease(handler.lease_manager, lease.lease_id)
+        return CommandResponse(exit_code: code as i64, stdout: stdout, stderr: stderr,
+            classification: plan.classification, lease_kind: plan.lease_kind)
+
     val sub = classify_submodule(argv)
     # SCV-IMPL-B-02: jj commands are now EXECUTED through the mutating adapter
     # (std.scv.jj_adapter) rather than merely built and echoed back as stdout.
@@ -89,8 +110,8 @@ fn handle_cli_args(handler: SjRequestHandler, argv: [text], pid: i64) -> Command
     # id and always exited 0. Execution happens here, INSIDE the lease (the
     # release below is deliberately after this loop); a refusal from the version
     # pin surfaces as exit_code 2 with the adapter's ERROR line on stderr.
-    # Non-jj (git / raw passthrough) commands keep the previous build-only
-    # behaviour — they are the git_mimic lane, out of B-02's scope.
+    # Other non-jj translated commands retain their build-only behaviour.
+    # Explicit raw Git was executed above without re-splitting its arguments.
     #
     # BEHAVIOURAL DELTA A REVIEWER MUST SEE: because the translator maps
     # `sj git push --bookmark X` to the string "jj git push --bookmark X", that
