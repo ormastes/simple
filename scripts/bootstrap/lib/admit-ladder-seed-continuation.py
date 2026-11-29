@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import zipfile
@@ -223,19 +224,79 @@ def inspect_artifact(root, plan):
     objects = sorted((scoped / "objects").iterdir())
     require(len(objects) == plan["object_count"], "retained object inventory mismatch")
     rows = []
+    unsupported = []
     for obj in objects:
         require(obj.is_file() and re.fullmatch("[0-9a-f]{16}\\.o", obj.name) is not None, "invalid cached object name")
         with obj.open("rb") as stream:
             head = stream.read(20)
+        role = "reusable-native-object-input"
         if windows:
-            require(head[:2] == b"\x64\x86" and int.from_bytes(head[2:4], "little") > 0
-                    and head[16:18] == b"\x00\x00", "invalid cached AMD64 COFF object")
+            require(head[:2] == b"\x64\x86" and head[16:18] == b"\x00\x00",
+                    "invalid cached AMD64 COFF object")
+            if int.from_bytes(head[2:4], "little") == 0:
+                inspect_declaration_container(obj)
+                unsupported.append(obj.name)
+                role = "unsupported-declaration-container"
         else:
             require(head[:6] == b"\x7fELF\x02\x01" and head[16:20] == b"\x01\x00\x3e\x00", "invalid cached ELF object")
-        rows.append((obj.relative_to(cache).as_posix(), obj.stat().st_size, digest(obj)))
+        rows.append((obj.relative_to(cache).as_posix(), obj.stat().st_size, digest(obj), role))
     if windows:
-        verify_windows_objects(scoped / "objects")
+        verify_windows_objects(scoped / "objects", unsupported)
     return seed, cache, rows
+
+
+def inspect_declaration_container(path):
+    """Recognize bounded, definition-free COFF only for quarantine, never code."""
+    body = path.read_bytes()
+    require(len(body) >= 20, "truncated declaration cache container")
+    machine, sections, _, pointer, count, optional, _ = struct.unpack_from("<HHIIIHH", body)
+    require(machine == 0x8664 and sections == 0 and optional == 0 and pointer >= 20 and count > 0,
+            "unsupported declaration cache header")
+    symbols_end = pointer + count * 18
+    require(symbols_end + 4 <= len(body), "declaration symbol table outside file")
+    string_size = struct.unpack_from("<I", body, symbols_end)[0]
+    require(string_size >= 4 and symbols_end + string_size <= len(body), "declaration string table outside file")
+    index = 0
+    while index < count:
+        offset = pointer + index * 18
+        value, section, kind, storage, auxiliary = struct.unpack_from("<IhHBB", body, offset + 8)
+        require(index + auxiliary < count, "declaration auxiliary records outside table")
+        external = section == 0 and storage == 2 and value == 0 and kind in (0, 32) and auxiliary == 0
+        debug_file = section == -2 and storage == 103 and value == 0 and kind == 0
+        require(external or debug_file, "declaration container has definitions/common/unknown symbols")
+        name = body[offset:offset + 8]
+        if name[:4] == b"\0\0\0\0":
+            name_offset = struct.unpack_from("<I", name, 4)[0]
+            require(4 <= name_offset < string_size and
+                    body.find(b"\0", symbols_end + name_offset, symbols_end + string_size) >= 0,
+                    "declaration symbol name outside string table")
+        index += 1 + auxiliary
+    require(index == count, "declaration symbol inventory mismatch")
+
+
+def copy_reusable_cache(cache, destination, rows):
+    """Preserve originals; only strict code inputs enter the private reuse dir."""
+    markers = list(cache.glob("*/.cache_scope"))
+    require(len(markers) == 1, "cache copy requires one original ownership marker")
+    destination.mkdir(parents=True, exist_ok=False)
+    for marker in markers:
+        target = destination / marker.relative_to(cache)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(marker, target)
+    copied = 0
+    quarantined = 0
+    for relative, _, sha, role in rows:
+        if role == "unsupported-declaration-container":
+            quarantined += 1
+            continue
+        require(role == "reusable-native-object-input", "unknown cache input role")
+        target = destination / relative
+        require(target.resolve(strict=False).is_relative_to(destination.resolve()), "cache copy escapes destination")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(cache / relative, target)
+        require(digest(target) == sha, "private cache copy differs from retained input")
+        copied += 1
+    return copied, quarantined
 
 
 def verify_windows_image(seed):
@@ -246,17 +307,19 @@ def verify_windows_image(seed):
          "verify_native_image($ARGV[0], 'Windows_NT', 'x86_64');", seed.as_posix()], library)
 
 
-def verify_windows_objects(directory):
+def verify_windows_objects(directory, unsupported=()):
     perl = shutil.which("perl")
     require(perl is not None, "strict Windows object owner requires Perl")
     library = Path(__file__).resolve().parent
     # One bounded owner invocation avoids a subprocess per object and avoids
     # exceeding Windows' command-line length with the retained inventory.
-    code = ('my $d = shift; opendir(my $h, $d) or die "object directory unavailable"; '
+    require(all(re.fullmatch("[0-9a-f]{16}\\.o", name) is not None for name in unsupported), "invalid quarantined cache key")
+    code = ('my $d = shift; my %q = map {$_ => 1} @ARGV; opendir(my $h, $d) or die "object directory unavailable"; '
             'for my $n (sort readdir($h)) { next if $n eq "." or $n eq ".."; '
+            'next if $q{$n}; '
             'verify_native_object("$d/$n", "x86_64-pc-windows-gnu"); } closedir($h);')
     run([perl, "-I" + library.as_posix(), "-MBootstrapNativeImage=verify_native_object", "-e", code,
-         directory.as_posix()], library)
+         directory.as_posix(), *unsupported], library)
 
 
 def inspect_windows_runtime(root, plan, workspace):
@@ -380,7 +443,7 @@ def admit(args):
     args.cache_destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(seed, args.producer_destination)
     args.producer_destination.chmod(0o555)
-    shutil.copytree(cache, args.cache_destination)
+    copied_objects, quarantined_entries = copy_reusable_cache(cache, args.cache_destination, rows)
     if retained_runtime:
         runtime, files = retained_runtime
         shutil.copytree(runtime, args.producer_destination.parent / "runtime")
@@ -392,12 +455,18 @@ def admit(args):
     require(digest(args.producer_destination) == plan["producer_sha256"], "private producer copy mismatch")
     with (args.evidence / "retained-objects.sdn").open("w", encoding="utf-8") as stream:
         stream.write("objects:\n")
-        for path, size, sha in rows:
-            stream.write(f"  - path: {json.dumps(path)}\n    bytes: {size}\n    sha256: {json.dumps(sha)}\n")
+        for path, size, sha, role in rows:
+            stream.write(f"  - path: {json.dumps(path)}\n    bytes: {size}\n    sha256: {json.dumps(sha)}\n    cache_input_role: {json.dumps(role)}\n")
+    record(args.evidence / "cache-input-selection.sdn", {"original_entries_preserved": len(rows),
+           "reusable_native_object_inputs_copied": copied_objects, "unsupported_declaration_entries_quarantined": quarantined_entries,
+           "quarantined_originals": str(downloaded / "cache/seed-phase1"),
+           "quarantined_entries_are_module_passes": False, "source_module_exclusions": False,
+           "rebuild_policy": "canonical compiler processes complete original source inventory; absent cache entries rebuild normally"})
     record(args.evidence / "admission.sdn", {"status": "DIAGNOSTIC_UNADMITTED", "origin_run": plan["origin_run"],
            "origin_job": plan["origin_job"], "origin_artifact": plan["origin_artifact"], "origin_source": old,
            "current_source": git_read("rev-parse", "HEAD"), "src_tree": plan["expected_new_src_tree"],
            "producer_sha256": plan["producer_sha256"], "retained_objects": len(rows),
+           "cache_objects_copied": copied_objects, "unsupported_cache_entries_quarantined": quarantined_entries,
            "actual_artifact_zip_sha256": digest(archive), "materialization_sha256": materialization_sha,
            "cache_reuse_claimed": False, "runtime_bytes_preserved": retained_runtime is not None,
            "selected_link_runtime_identity": "not observed; canonical linker owner remains authoritative",

@@ -158,6 +158,78 @@ class ContinuationInputs(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "operation failed"):
             owner.verify_windows_objects(self.coff_fixture(0xaa64))
 
+    def declaration_fixture(self, value=0):
+        header = struct.pack("<HHIIIHH", 0x8664, 0, 0, 20, 2, 0, 0)
+        debug = struct.pack("<8sIhHBB", b".file", 0, -2, 0, 103, 0)
+        external = struct.pack("<8sIhHBB", b"external", value, 0, 32, 2, 0)
+        path = self.root / "declaration.o"
+        path.write_bytes(header + debug + external + struct.pack("<I", 4))
+        return path
+
+    def test_declaration_container_is_recognized_only_for_quarantine(self):
+        self.assertIsNone(owner.inspect_declaration_container(self.declaration_fixture()))
+
+    def test_declaration_common_definition_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "definitions/common"):
+            owner.inspect_declaration_container(self.declaration_fixture(value=8))
+
+    def test_declaration_symbol_bounds_rejected(self):
+        path = self.declaration_fixture()
+        body = bytearray(path.read_bytes())
+        struct.pack_into("<I", body, 12, 100)
+        path.write_bytes(body)
+        with self.assertRaisesRegex(RuntimeError, "symbol table outside"):
+            owner.inspect_declaration_container(path)
+
+    def test_declaration_long_name_bounds_rejected(self):
+        path = self.declaration_fixture()
+        body = bytearray(path.read_bytes())
+        body[38:46] = b"\0\0\0\0" + struct.pack("<I", 200)
+        path.write_bytes(body)
+        with self.assertRaisesRegex(RuntimeError, "name outside"):
+            owner.inspect_declaration_container(path)
+
+    def test_private_cache_copy_quarantines_declarations_preserves_originals_and_keys(self):
+        cache = self.root / "original-cache"
+        scope = cache / "scope-0123456789abcdef"
+        objects = scope / "objects"
+        objects.mkdir(parents=True)
+        (scope / ".cache_scope").write_bytes(b"lane=default\n")
+        code = objects / "1111111111111111.o"
+        code.write_bytes(b"checker-only reusable input")
+        declaration = objects / "2222222222222222.o"
+        declaration.write_bytes(self.declaration_fixture().read_bytes())
+        rows = [(code.relative_to(cache).as_posix(), code.stat().st_size, owner.digest(code), "reusable-native-object-input"),
+                (declaration.relative_to(cache).as_posix(), declaration.stat().st_size, owner.digest(declaration), "unsupported-declaration-container")]
+        destination = self.root / "private-cache"
+        self.assertEqual(owner.copy_reusable_cache(cache, destination, rows), (1, 1))
+        self.assertEqual((destination / code.relative_to(cache)).read_bytes(), code.read_bytes())
+        self.assertFalse((destination / declaration.relative_to(cache)).exists())
+        self.assertTrue(declaration.is_file())
+        self.assertEqual(owner.digest(declaration), rows[1][2])
+        self.assertEqual((destination / "scope-0123456789abcdef/.cache_scope").read_bytes(), b"lane=default\n")
+
+    def test_cache_selection_keeps_strict_code_owner_and_marks_only_declarations(self):
+        seed, obj, scope = self.fixture()
+        seed.rename(seed.with_suffix(".exe"))
+        self.plan.update(platform="windows-x86_64", object_count=2)
+        for name in ("attempt.sdn", "seed-native-failure.sdn"):
+            path = self.root / "evidence" / name
+            path.write_text(path.read_text().replace("linux-x86_64", "windows-x86_64"))
+        code = bytearray(64)
+        struct.pack_into("<HH", code, 0, 0x8664, 1)
+        obj.write_bytes(code)
+        declaration = scope / "objects/fedcba9876543210.o"
+        declaration.write_bytes(self.declaration_fixture().read_bytes())
+        # Checker-only role wiring: unchanged native validators have separate
+        # real-artifact proof and are not re-executed as product acceptance.
+        with mock.patch.object(owner, "verify_windows_image"), mock.patch.object(owner, "verify_windows_objects") as strict:
+            _, _, rows = owner.inspect_artifact(self.root, self.plan)
+        strict.assert_called_once_with(scope / "objects", [declaration.name])
+        roles = {Path(path).name: role for path, _, _, role in rows}
+        self.assertEqual(roles[obj.name], "reusable-native-object-input")
+        self.assertEqual(roles[declaration.name], "unsupported-declaration-container")
+
     def test_actual_zip_digest_required_before_extract(self):
         archive = self.root / "artifact.zip"
         with zipfile.ZipFile(archive, "w") as bundle:
