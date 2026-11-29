@@ -651,8 +651,8 @@ impl MirTextCodegen for MirToLlvm:
             self.xray_flag_guard = self.target_os.starts_with("windows") or darwin_xray
             if not self.xray_flag_guard and not self.target_os.starts_with("linux"):
                 self.codegen_error("XRAY-E-UNSUPPORTED-TARGET: LLVM XRay sleds are admitted for Linux, Darwin (aarch64/x86_64), and Windows triples only (target os '{self.target_os}', arch '{self.target_arch}')")
-            # MSVC (clang-cl / --msvc) has no auto-export: emit_xray_flag_guard_globals
-            # writes an explicit `/EXPORT:<sym>,DATA` list into .drectve instead.
+            # Windows and Darwin use per-function activation slots in dedicated
+            # writable sections (COFF `.xray$m`, Mach-O `__DATA,__xray_fn_slots`).
             if bootstrap_debug:
                 self.codegen_error("XRAY-E-UNSUPPORTED-TARGET: LLVM XRay is not supported on the bootstrap translation path")
             for fn_mode in mir_module_functions_sorted(module):
@@ -1253,16 +1253,15 @@ impl MirTextCodegen for MirToLlvm:
         if bootstrap_debug:
             print "[mir-to-llvm] function:done {name}"
 
-    me emit_darwin_xray_flag_guard_globals(module: MirModule):
-        """Darwin Mach-O flag-guard route: one 32-byte per-function slot in
-        `__DATA,__xray_fn_slots` (`{ magic, func_addr, func_name, func_id, enabled }`).
-        Avoids `__TEXT` self-modification on Apple Silicon (`maxprot=r-x`,
-        `LC_CODE_SIGNATURE`, `__TEXT,__stubs` page sharing, `-Wl,-dead_strip`)
-        and carries zero cross-object global symbol collisions across multi-module links."""
-        self.defined_func_names["__simple_darwin_xray_edge_v1"] = true
+    me emit_xray_section_slots(module: MirModule, edge_fn: text, name_prefix: text,
+            slot_prefix: text, section_name: text, banner: text):
+        """Emit 32-byte per-function activation slots (`{ magic, func_addr,
+        func_name, func_id, enabled }`) in `section_name` so multi-module links
+        have zero cross-object global symbol collisions."""
+        self.defined_func_names[edge_fn] = true
         self.builder.emit("")
-        self.builder.emit("; XRay flag-guard slots (Darwin Mach-O __DATA,__xray_fn_slots)")
-        self.builder.emit("declare void @__simple_darwin_xray_edge_v1(ptr, i32)")
+        self.builder.emit(banner)
+        self.builder.emit("declare void @{edge_fn}(ptr, i32)")
         var slot_idx = 0
         for fn_slot in mir_module_functions_sorted(module):
             if fn_slot.xray_mode > 0 and not fn_slot.is_naked and fn_slot.blocks.len() > 0:
@@ -1271,124 +1270,39 @@ impl MirTextCodegen for MirToLlvm:
                 self.xray_site[symbol] = slot_idx
                 val name_len = escaped_string_byte_len(symbol) + 1
                 val name_text = escape_llvm_string(symbol)
-                self.builder.emit("@__simple_xray_dname_{slot_idx} = private unnamed_addr constant [{name_len} x i8] c\"{name_text}\\00\"")
-                self.builder.emit("@__simple_xray_dslot_{slot_idx} = internal global {{ i64, ptr, ptr, i32, i32 }} {{ i64 6005640646450433073, ptr @{symbol}, ptr @__simple_xray_dname_{slot_idx}, i32 0, i32 0 }}, section \"__DATA,__xray_fn_slots\", align 8")
+                self.builder.emit("@{name_prefix}{slot_idx} = private unnamed_addr constant [{name_len} x i8] c\"{name_text}\\00\"")
+                self.builder.emit("@{slot_prefix}{slot_idx} = internal global {{ i64, ptr, ptr, i32, i32 }} {{ i64 6005640646450433073, ptr @{symbol}, ptr @{name_prefix}{slot_idx}, i32 0, i32 0 }}, section \"{section_name}\", align 8")
                 slot_idx = slot_idx + 1
 
+    me emit_darwin_xray_flag_guard_globals(module: MirModule):
+        """Darwin Mach-O flag-guard route: one 32-byte per-function slot in
+        `__DATA,__xray_fn_slots` (`{ magic, func_addr, func_name, func_id, enabled }`).
+        Avoids `__TEXT` self-modification on Apple Silicon (`maxprot=r-x`,
+        `LC_CODE_SIGNATURE`, `__TEXT,__stubs` page sharing, `-Wl,-dead_strip`)
+        and carries zero cross-object global symbol collisions across multi-module links."""
+        self.emit_xray_section_slots(module, "__simple_darwin_xray_edge_v1",
+            "__simple_xray_dname_", "__simple_xray_dslot_", "__DATA,__xray_fn_slots",
+            "; XRay flag-guard slots (Darwin Mach-O __DATA,__xray_fn_slots)")
+
+    me emit_windows_xray_flag_guard_globals(module: MirModule):
+        """Windows COFF multi-module flag-guard route: one 32-byte per-function
+        slot in `.xray$m` (`{ magic, func_addr, func_name, func_id, enabled }`).
+        COFF alphabetical `$` section merging packs all `.o` slots between
+        `.xray$a` and `.xray$z` in `xray_llvm_runtime_windows.c` with zero
+        cross-object global symbol collisions across multi-module links."""
+        self.emit_xray_section_slots(module, "__simple_xray_win_edge_v1",
+            "__simple_xray_wname_", "__simple_xray_wslot_", ".xray$m",
+            "; XRay flag-guard slots (Windows COFF .xray$m)")
+
     me emit_xray_flag_guard_globals(module: MirModule):
-        """Windows flag-guard route: one activation slot per sled function, one
-        exported descriptor `{ count, [count x ptr] }` listing the slots in site
-        order, and the edge hook declaration. Site id = index in that order."""
+        """Windows / Darwin flag-guard route: per-function activation slots in
+        dedicated writable sections so multi-module links have zero collisions."""
         if self.target_os.starts_with("darwin") or self.target_os.starts_with("macos"):
             self.emit_darwin_xray_flag_guard_globals(module)
             return
-        var slots: [text] = []
-        var slot_names: [text] = []
-        for fn_slot in mir_module_functions_sorted(module):
-            if fn_slot.xray_mode > 0:
-                val symbol = self.llvm_function_symbol_name(fn_slot.name)
-                self.xray_site[fn_slot.name] = slots.len()
-                slots = slots.push("ptr @__simple_xray_slot_{symbol}")
-                slot_names = slot_names.push("@__simple_xray_slot_{symbol}")
-        self.builder.emit("")
-        self.builder.emit("; XRay flag-guard sleds (Windows)")
-        # No dllexport: one explicit export turns MinGW lld auto-export off and
-        # the DLL loses every function export (bug
-        # xray_win_flag_guard_dllexport_disables_mingw_auto_export_2026-11-15).
-        # MSVC link has no auto-export: export the data symbols by an explicit
-        # list in the object's .drectve (read by lld-link, link.exe and the
-        # in-house COFF linker). MinGW keeps auto-export (no list, no dllexport).
-        if self.target_env == "msvc":
-            self.builder.emit("module asm \".section .drectve,\\22yn\\22\"")
-            for directive in xray_msvc_export_directives_for_arch(module.xray_ring_wrap, self.target_arch):
-                self.builder.emit("module asm \".ascii \\22 {directive}\\22\"")
-            self.builder.emit("module asm \".text\"")
-        for slot_name in slot_names:
-            self.builder.emit("{slot_name} = internal global i8 0")
-        self.builder.emit("@__simple_xray_descriptor_v1 = constant {{ i64, [{slots.len()} x ptr] }} {{ i64 {slots.len()}, [{slots.len()} x ptr] [{slots.join(", ")}] }}")
-        # Site id -> Simple function name, parallel to the descriptor.
-        var name_refs: [text] = []
-        var site_index = 0
-        for fn_name in mir_module_functions_sorted(module):
-            if fn_name.xray_mode > 0:
-                val name_len = escaped_string_byte_len(fn_name.name) + 1
-                val name_text = escape_llvm_string(fn_name.name)
-                self.builder.emit("@__simple_xray_name_{site_index} = private unnamed_addr constant [{name_len} x i8] c\"{name_text}\\00\"")
-                name_refs = name_refs.push("ptr @__simple_xray_name_{site_index}")
-                site_index = site_index + 1
-        self.builder.emit("@__simple_xray_names_v1 = constant {{ i64, [{name_refs.len()} x ptr] }} {{ i64 {name_refs.len()}, [{name_refs.len()} x ptr] [{name_refs.join(", ")}] }}")
-        self.builder.emit("@__simple_xray_hook_v1 = global ptr null")
-        # Ring mode (PROVISIONAL): with a null hook the edge appends one
-        # {site, kind, pad, seq, ts} record to this exported fixed-size ring (ABI
-        # v2; ts = llvm.readcyclecounter at the edge, v1 had no ts). The
-        # write index is claimed by atomicrmw add (lockless); a claim past
-        # capacity is dropped and counted; seq = index+1 is release-stored last
-        # so a reader sees only complete records.
-        val cap = XRAY_RING_CAPACITY_V2
-        val ring_ty = "{{ i64, i64, i64, [{cap} x {{ i64, i32, i32, i64, i64 }}] }}"
-        self.builder.emit("@__simple_xray_ring_v2 = global {ring_ty} {{ i64 {cap}, i64 0, i64 0, [{cap} x {{ i64, i32, i32, i64, i64 }}] zeroinitializer }}")
-        self.builder.emit("define internal void @__simple_xray_edge_v1(i64 %site, i32 %kind) nounwind {{")
-        self.builder.emit("xe_entry:")
-        self.builder.emit("  %h = load volatile ptr, ptr @__simple_xray_hook_v1")
-        self.builder.emit("  %set = icmp ne ptr %h, null")
-        self.builder.emit("  br i1 %set, label %xe_call, label %xe_ring")
-        self.builder.emit("xe_call:")
-        self.builder.emit("  call void %h(i64 %site, i32 %kind)")
-        self.builder.emit("  br label %xe_done")
-        self.builder.emit("xe_ring:")
-        self.builder.emit("  %xe_widx = getelementptr inbounds {ring_ty}, ptr @__simple_xray_ring_v2, i32 0, i32 1")
-        if module.xray_ring_wrap:
-            self.emit_xray_ring_wrap_store(ring_ty, cap)
+        if self.target_os.starts_with("windows"):
+            self.emit_windows_xray_flag_guard_globals(module)
             return
-        self.builder.emit("  %xe_i = atomicrmw add ptr %xe_widx, i64 1 monotonic")
-        self.builder.emit("  %xe_full = icmp uge i64 %xe_i, {cap}")
-        self.builder.emit("  br i1 %xe_full, label %xe_drop, label %xe_store")
-        self.builder.emit("xe_drop:")
-        self.builder.emit("  %xe_dropped = getelementptr inbounds {ring_ty}, ptr @__simple_xray_ring_v2, i32 0, i32 2")
-        self.builder.emit("  %xe_d = atomicrmw add ptr %xe_dropped, i64 1 monotonic")
-        self.builder.emit("  br label %xe_done")
-        self.builder.emit("xe_store:")
-        self.builder.emit("  %xe_rsite = getelementptr inbounds {ring_ty}, ptr @__simple_xray_ring_v2, i32 0, i32 3, i64 %xe_i, i32 0")
-        self.builder.emit("  store i64 %site, ptr %xe_rsite, align 8")
-        self.builder.emit("  %xe_rkind = getelementptr inbounds {ring_ty}, ptr @__simple_xray_ring_v2, i32 0, i32 3, i64 %xe_i, i32 1")
-        self.builder.emit("  store i32 %kind, ptr %xe_rkind, align 4")
-        self.builder.emit("  %xe_ts = call i64 @llvm.readcyclecounter()")
-        self.builder.emit("  %xe_rts = getelementptr inbounds {ring_ty}, ptr @__simple_xray_ring_v2, i32 0, i32 3, i64 %xe_i, i32 4")
-        self.builder.emit("  store i64 %xe_ts, ptr %xe_rts, align 8")
-        self.builder.emit("  %xe_seq = add i64 %xe_i, 1")
-        self.builder.emit("  %xe_rseq = getelementptr inbounds {ring_ty}, ptr @__simple_xray_ring_v2, i32 0, i32 3, i64 %xe_i, i32 3")
-        self.builder.emit("  store atomic i64 %xe_seq, ptr %xe_rseq release, align 8")
-        self.builder.emit("  br label %xe_done")
-        self.builder.emit("xe_done:")
-        self.builder.emit("  ret void")
-        self.builder.emit("}}")
-        self.builder.emit("declare i64 @llvm.readcyclecounter()")
-
-    me emit_xray_ring_wrap_store(ring_ty: text, cap: i64):
-        """Wrap ring (MirModule.xray_ring_wrap): keep the most recent `cap`
-        edges. Slot = claim mod cap; seq := 0, fence, payload, seq := claim+1
-        (release), so a reader rejects a slot whose seq is not claim+1 before
-        and after reading it (overwritten or torn). Never drops."""
-        self.builder.emit("  %xe_c = atomicrmw add ptr %xe_widx, i64 1 monotonic")
-        self.builder.emit("  %xe_i = urem i64 %xe_c, {cap}")
-        self.builder.emit("  %xe_rseq = getelementptr inbounds {ring_ty}, ptr @__simple_xray_ring_v2, i32 0, i32 3, i64 %xe_i, i32 3")
-        self.builder.emit("  store atomic i64 0, ptr %xe_rseq monotonic, align 8")
-        self.builder.emit("  fence release")
-        self.builder.emit("  %xe_rsite = getelementptr inbounds {ring_ty}, ptr @__simple_xray_ring_v2, i32 0, i32 3, i64 %xe_i, i32 0")
-        self.builder.emit("  store i64 %site, ptr %xe_rsite, align 8")
-        self.builder.emit("  %xe_rkind = getelementptr inbounds {ring_ty}, ptr @__simple_xray_ring_v2, i32 0, i32 3, i64 %xe_i, i32 1")
-        self.builder.emit("  store i32 %kind, ptr %xe_rkind, align 4")
-        self.builder.emit("  %xe_ts = call i64 @llvm.readcyclecounter()")
-        self.builder.emit("  %xe_rts = getelementptr inbounds {ring_ty}, ptr @__simple_xray_ring_v2, i32 0, i32 3, i64 %xe_i, i32 4")
-        self.builder.emit("  store i64 %xe_ts, ptr %xe_rts, align 8")
-        self.builder.emit("  %xe_seq = add i64 %xe_c, 1")
-        self.builder.emit("  store atomic i64 %xe_seq, ptr %xe_rseq release, align 8")
-        self.builder.emit("  br label %xe_done")
-        self.builder.emit("xe_done:")
-        self.builder.emit("  ret void")
-        self.builder.emit("}}")
-        self.builder.emit("declare i64 @llvm.readcyclecounter()")
-        self.builder.emit("@__simple_xray_ring_wrap_v2 = constant i64 1")
 
     me emit_xray_flag_guard(name: text, kind: i64, continue_label: text):
         """Load the slot; when set call the edge hook. Falls through to
@@ -1396,23 +1310,15 @@ impl MirTextCodegen for MirToLlvm:
         val seq = self.xray_guard_seq
         self.xray_guard_seq = seq + 1
         val site = self.xray_site[name]
-        if self.target_os.starts_with("darwin") or self.target_os.starts_with("macos"):
-            self.builder.emit("  %xg_ptr{seq} = getelementptr inbounds {{ i64, ptr, ptr, i32, i32 }}, ptr @__simple_xray_dslot_{site}, i32 0, i32 4")
-            self.builder.emit("  %xg{seq} = load volatile i32, ptr %xg_ptr{seq}, align 4")
-            self.builder.emit("  %xc{seq} = icmp ne i32 %xg{seq}, 0")
-            self.builder.emit("  br i1 %xc{seq}, label %xs{seq}, label %{continue_label}")
-            self.builder.emit_label("xs{seq}")
-            self.builder.emit("  call void @__simple_darwin_xray_edge_v1(ptr @__simple_xray_dslot_{site}, i32 {kind})")
-            self.builder.emit("  br label %{continue_label}")
-            if continue_label == "xr{seq}":
-                self.builder.emit_label(continue_label)
-            return
-        val symbol = self.llvm_function_symbol_name(name)
-        self.builder.emit("  %xg{seq} = load volatile i8, ptr @__simple_xray_slot_{symbol}")
-        self.builder.emit("  %xc{seq} = icmp ne i8 %xg{seq}, 0")
+        val is_darwin = self.target_os.starts_with("darwin") or self.target_os.starts_with("macos")
+        val slot_prefix = if is_darwin: "__simple_xray_dslot_" else: "__simple_xray_wslot_"
+        val edge_fn = if is_darwin: "__simple_darwin_xray_edge_v1" else: "__simple_xray_win_edge_v1"
+        self.builder.emit("  %xg_ptr{seq} = getelementptr inbounds {{ i64, ptr, ptr, i32, i32 }}, ptr @{slot_prefix}{site}, i32 0, i32 4")
+        self.builder.emit("  %xg{seq} = load volatile i32, ptr %xg_ptr{seq}, align 4")
+        self.builder.emit("  %xc{seq} = icmp ne i32 %xg{seq}, 0")
         self.builder.emit("  br i1 %xc{seq}, label %xs{seq}, label %{continue_label}")
         self.builder.emit_label("xs{seq}")
-        self.builder.emit("  call void @__simple_xray_edge_v1(i64 {site}, i32 {kind})")
+        self.builder.emit("  call void @{edge_fn}(ptr @{slot_prefix}{site}, i32 {kind})")
         self.builder.emit("  br label %{continue_label}")
         if continue_label == "xr{seq}":
             self.builder.emit_label(continue_label)
