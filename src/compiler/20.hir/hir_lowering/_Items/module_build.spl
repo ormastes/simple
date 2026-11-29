@@ -1,7 +1,7 @@
 # HIR item lowering - module, import, and bootstrap-flat lowering.
 use compiler.hir.binding_annotation_provenance.{hir_local_annotation_copy}
 use compiler.hir.hir_lowering.attr_access_sites.{hir_collect_attr_sites_v1}
-use compiler.hir.hir_lowering.required_field_init_v1.{hir_required_field_init_check_v1, required_init_effective_mode_v1,
+use compiler.hir.hir_lowering.required_field_init_v1.{hir_required_field_init_check_with_imports_v1, required_init_effective_mode_v1,
     hir_async_immutable_attr_v1, RequiredInitReportV1}
 use compiler.hir.hir_lowering._Items.module_lowering.*
 # HIR Lowering - Item Lowering
@@ -195,25 +195,24 @@ impl HirLowering:
     # Sub-plan P1 wiring (immutable_views_async_init_revisions_2026-11-13.md
     # section 3.2). Gate SIMPLE_REQUIRED_INIT_CHECK: off (default) | warning |
     # error, read once per process; a module raises it with
-    # `@required_init(warning|error)` (the stricter wins). The E_ASYNC_INIT_*
-    # rows are errors in every mode because the class annotation is the opt-in;
-    # in off mode the walk runs only for modules that declare an
-    # @support_async_immutable class, so an unannotated module pays nothing.
+    # The stricter module or process setting governs ordinary classes.
+    # Async-managed declarations and imports are checked in every mode.
     me hir_required_init_apply_v1(built: HirModule, parser_classes: Dict<text, ParserClass>, module_mode: text):
         val mode = required_init_effective_mode_v1(module_mode)
-        if mode == "off":
+        if mode == "off" and self.imported_required_init.len() == 0:
             var any_async = false
             for name in parser_classes.keys():
                 if hir_async_immutable_attr_v1(parser_classes[name].attributes).0:
                     any_async = true
             if not any_async:
                 return
-        val report: RequiredInitReportV1 = hir_required_field_init_check_v1(built.name, built.path,
-            built.symbols, parser_classes, built.classes, built.structs, built.functions)
+        val report: RequiredInitReportV1 = hir_required_field_init_check_with_imports_v1(built.name, built.path,
+            built.symbols, parser_classes, built.classes, built.structs, built.functions,
+            self.imported_required_init)
         for row in report.rows:
             val rendered = "{row.code}: {row.message}"
             val async_code = row.code.starts_with("E_ASYNC_INIT")
-            if async_code or mode == "error":
+            if row.async_managed or async_code or mode == "error":
                 self.error(rendered, row.span)
             elif mode == "warning":
                 self.record_recovered_diagnostic(rendered, row.span, "warning")
