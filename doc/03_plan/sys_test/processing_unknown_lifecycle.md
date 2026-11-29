@@ -15,9 +15,23 @@ rustc --edition=2021 --test --cfg 'feature="vulkan"' \
 
 The exact session receives no native completion receipt. Recovery on a foreign session leaves the device untouched. Failed idle retains its command and payload. Successful idle releases both exactly once and prevents further admission. Closing the native session does not publish a receipt or free the payload twice. This is a CPU-only native owner test.
 
+## Dynamic ABI smoke
+
+`sh test/01_unit/runtime/run_vulkan_hosted_unknown_abi.sh` builds a test-only shared object with all 18 exact async symbols from `runtime_dynload.c::simple_vulkan_async_v1`, the two legacy ABI identity queries, and one injected-device installer. It checks the extension manifest and calls the real native session state machine through typed declarations from `runtime.h`. The smoke authenticates which function it resolved by exact symbol name, then verifies Unknown, foreign-session refusal, exact recovery and close with zero published receipt. It uses ordinary `dlopen` and `dlsym`.
+
+The artifact has no legacy core buffer or rendering surface. It cannot pass `simple_gpu_validate_surface`, which requires every symbol in `simple_vulkan_required` before the facade admits the async extension. Supply real test-fixture ownership for the required paths below. The presence of the async exports establishes the extension ABI only.
+
+| Hosted control point | Remaining required implementation |
+| --- | --- |
+| `ConfiguredSosixProcessingExecutor.open` and `_vulkan_standby_refusal_v1` | Device lifecycle and exact selected device token/UUID/driver UUID through `vulkan_get_device` and `vulkan_sffi_selected_device_identity_v1`. |
+| `ProcessingVulkanRingDispatch.prepare` and `_create_active_program` | Valid shader and pipeline ownership through `rt_vulkan_compile_spirv_raw`, `rt_vulkan_create_compute_pipeline_raw` and the paired destroy calls. Tile additionally uses selected-device FP32 controls. Scan avoids that extra capability in the first hosted recovery fixture. |
+| `ProcessingVulkanRingDispatch.submit` and `_record_program_dispatches` | A real fixture buffer and descriptor, uploads, binding, push/dispatch recording and command close. The command handle must denote the actual async owner's command; the submitted fault comes from that owner's injected device. |
+| `ProcessingVulkanRingDispatch.shutdown` and `_drop_payload` | Release descriptors, buffers, shaders and pipelines only after the async recovery proof. Record frees and require one release per owner. |
+| Loader admission | Account for the full `simple_vulkan_required` manifest and the existing exact digest/receipt gate. Unused legacy capabilities must fail explicitly when called. |
+
 ## Configured and activation lifecycle qualification
 
-The configured Vulkan standby entry can be tested separately. App activation still rejects Vulkan, so this revision cannot reach a departing Vulkan ticket through the app. The existing injected fixture also lacks a hosted Simple provider entry. Complete the following test with an admitted standby stage and a test-only hosted adapter before claiming the full regression.
+The configured Vulkan standby entry can be tested separately. App activation still rejects Vulkan, so this revision cannot reach a departing Vulkan ticket through the app. The dynamic ABI fixture still lacks the legacy core surface and hosted Simple provider admission. Complete the following test with an admitted standby stage and a test-only hosted adapter before claiming the full regression.
 
 1. Extend the isolated injected runtime harness to package the existing async owner exports and the Vulkan identity, pipeline, buffer and command capabilities needed by one real configured Scan or Tile fixture. Use the existing `SIMPLE_VULKAN_PROVIDER_PATH` and matching digest and receipt through `runtime_dynload.c`. Keep the fault control in the injected device implementation of that test binary. Assert Unknown originates at the existing async owner from a failed fence query. No operation status is replaced in Simple.
 2. Use one exact `ProcessingActivationOwnerV1`, a staged environment lease and a caller-serialized operation scope. Activate a replacement with a distinct admitted environment provider handle. Keep the original ticket and validate its original environment lease while the replacement is active. Wrong ticket or wrong generation must refuse recovery without attempting idle or releasing either lease.
