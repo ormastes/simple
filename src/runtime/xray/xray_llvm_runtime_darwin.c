@@ -426,15 +426,31 @@ DARWIN_XRAY_EXPORT size_t __xray_max_function_id(void) {
 DARWIN_XRAY_EXPORT uintptr_t __xray_function_address(int32_t FuncId) {
     if (!darwin_xray_ensure_indexed()) return 0u;
     if (FuncId < 1) return 0u;
-    SimpleDarwinXraySlotV1 *slot = darwin_xray_get_slot((uint32_t)FuncId);
-    return (slot != NULL) ? (uintptr_t)slot->func_addr : 0u;
+    pthread_mutex_lock(&g_darwin_index_mutex);
+    uintptr_t addr = 0u;
+    if (__atomic_load_n(&g_darwin_index_state, __ATOMIC_ACQUIRE) == 1u) {
+        SimpleDarwinXraySlotV1 *slot = darwin_xray_get_slot((uint32_t)FuncId);
+        if (slot != NULL) {
+            addr = (uintptr_t)slot->func_addr;
+        }
+    }
+    pthread_mutex_unlock(&g_darwin_index_mutex);
+    return addr;
 }
 
 DARWIN_XRAY_EXPORT const char *__xray_function_name_v1(int32_t FuncId) {
     if (!darwin_xray_ensure_indexed()) return "";
     if (FuncId < 1) return "";
-    SimpleDarwinXraySlotV1 *slot = darwin_xray_get_slot((uint32_t)FuncId);
-    return (slot != NULL && slot->func_name != NULL) ? slot->func_name : "";
+    pthread_mutex_lock(&g_darwin_index_mutex);
+    const char *name = "";
+    if (__atomic_load_n(&g_darwin_index_state, __ATOMIC_ACQUIRE) == 1u) {
+        SimpleDarwinXraySlotV1 *slot = darwin_xray_get_slot((uint32_t)FuncId);
+        if (slot != NULL && slot->func_name != NULL) {
+            name = slot->func_name;
+        }
+    }
+    pthread_mutex_unlock(&g_darwin_index_mutex);
+    return name;
 }
 
 DARWIN_XRAY_EXPORT enum XRayPatchingStatus __xray_patch_function(int32_t FuncId) {
