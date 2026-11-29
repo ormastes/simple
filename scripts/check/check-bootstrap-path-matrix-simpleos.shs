@@ -38,7 +38,7 @@ if [ -z "$ROOT_DIR" ]; then
   }
 fi
 
-TARGET_SCRIPT="$ROOT_DIR/scripts/bootstrap/build-phase3-phase4.sh"
+TARGET_SCRIPT="$ROOT_DIR/scripts/bootstrap/build-phase3-phase4.shs"
 SIMPLEOS_SCRIPT="$ROOT_DIR/scripts/os/simpleos-native-build.shs"
 if [ ! -f "$TARGET_SCRIPT" ]; then
   echo "ERROR — nothing was checked (missing $TARGET_SCRIPT)"
@@ -83,10 +83,15 @@ validate_simpleos_actions() {
       pa_count = 0
       bad = 0
       p4_xray = 0
+      p4_dbg_xray_val = ""
       p4_rel = 0
       first_p3a = 0
       first_p3b = 0
       first_p4 = 0
+      idx_p4_dbg = 0
+      idx_p4_dbg_dyn = 0
+      idx_p4_dbg_san = 0
+      idx_p4_rel = 0
     }
     {
       sub(/\r$/, "", $0)
@@ -140,6 +145,13 @@ validate_simpleos_actions() {
       if (kv["phase"] == "p4" && kv["status"] == "ALIVE") {
         if (kv["xray"] == "1") p4_xray = 1
         if (kv["release"] == "1") p4_rel = 1
+        if (kv["step"] == "cli-debug-xray") {
+          idx_p4_dbg = pa_count
+          p4_dbg_xray_val = kv["xray"]
+        }
+        if (kv["step"] == "dynlib-backends-debug") idx_p4_dbg_dyn = pa_count
+        if (kv["step"] == "dynlib-backends-sanity") idx_p4_dbg_san = pa_count
+        if (kv["step"] == "cli-release") idx_p4_rel = pa_count
       }
     }
     END {
@@ -170,9 +182,24 @@ validate_simpleos_actions() {
         print "  phase order violation: p3b must precede p4"
         bad++
       }
+      if (idx_p4_dbg > 0 && idx_p4_rel > 0) {
+        if (idx_p4_dbg >= idx_p4_rel || (idx_p4_dbg_dyn > 0 && idx_p4_dbg_dyn >= idx_p4_rel) || (idx_p4_dbg_san > 0 && idx_p4_dbg_san >= idx_p4_rel)) {
+          print "  phase order violation: P4a debug/dynlib/sanity must precede P4b release"
+          bad++
+        }
+      }
       if (req_p4_xr == "1") {
-        if (p4_xray != 1) {
+        if (p4_xray != 1 || p4_dbg_xray_val != "1") {
           print "  missing p4 action with xray=1"
+          bad++
+        }
+        if (p4_rel != 1) {
+          print "  missing p4 action with release=1"
+          bad++
+        }
+      } else if (req_p4_xr == "0") {
+        if (p4_dbg_xray_val != "0") {
+          printf "  unexpected xray=%s on plain-debug simpleos (expected xray=0)\n", p4_dbg_xray_val
           bad++
         }
         if (p4_rel != 1) {
@@ -185,7 +212,7 @@ validate_simpleos_actions() {
   ' "$_out_file"
 }
 
-FULL_PHASE_REQ="init:native-host-match-check p3a:compile-bootstrap-stage3 p3a:hello-smoke p3b:compile-bootstrap-stage3-selfhost p3b:hello-smoke p4:cli-release p4:cli-debug-xray p4:stage5-simple_test_runner p4:stage5-simple_build_runner p4:stage5-simple_mcp_server p4:stage5-simple_lsp_mcp_server p4:smoke-gates"
+FULL_PHASE_REQ="init:native-host-match-check p3a:compile-bootstrap-stage3 p3a:hello-smoke p3b:compile-bootstrap-stage3-selfhost p3b:hello-smoke p4:cli-debug-xray p4:dynlib-backends-debug p4:dynlib-backends-sanity p4:cli-release p4:dynlib-backends-release p4:stage5-simple_test_runner p4:stage5-simple_build_runner p4:stage5-simple_mcp_server p4:stage5-simple_lsp_mcp_server p4:smoke-gates"
 
 CHECKS=0
 FAILS=0
@@ -195,7 +222,7 @@ for _cpu in x86_64 aarch64 riscv64; do
   _out="$WORK_DIR/sos_${_cpu}_def.txt"
   (unset SIMPLE_P3_COMPILE_MODE SIMPLE_WIN_CONFIG; sh "$TARGET_SCRIPT" --simulate-host="simpleos-$_cpu" --phase=all --path-check) >"$_out" 2>&1
   _rc=$?
-  if [ "$_rc" -ne 0 ] || ! validate_simpleos_actions "$_out" "$_cpu" "shard" "1" "$FULL_PHASE_REQ"; then
+  if [ "$_rc" -ne 0 ] || ! validate_simpleos_actions "$_out" "$_cpu" "shard" "0" "$FULL_PHASE_REQ"; then
     echo "FAIL [simpleos-$_cpu:default-shard]: validation failed (rc=$_rc)"
     sed 's/^/  /' "$_out"
     FAILS=$((FAILS + 1))
@@ -206,7 +233,7 @@ for _cpu in x86_64 aarch64 riscv64; do
     _outf="$WORK_DIR/sos_${_cpu}_file.txt"
     (unset SIMPLE_P3_COMPILE_MODE SIMPLE_WIN_CONFIG; sh "$TARGET_SCRIPT" --simulate-host="simpleos-$_cpu" --phase=all --compile-mode=file --path-check) >"$_outf" 2>&1
     _rcf=$?
-    if [ "$_rcf" -ne 0 ] || ! validate_simpleos_actions "$_outf" "$_cpu" "file" "1" "$FULL_PHASE_REQ"; then
+    if [ "$_rcf" -ne 0 ] || ! validate_simpleos_actions "$_outf" "$_cpu" "file" "0" "$FULL_PHASE_REQ"; then
       echo "FAIL [simpleos-$_cpu:file-mode]: validation failed (rc=$_rcf)"
       sed 's/^/  /' "$_outf"
       FAILS=$((FAILS + 1))
@@ -236,7 +263,7 @@ if [ -f "$SIMPLEOS_SCRIPT" ] && grep -q -- '--path-check' "$SIMPLEOS_SCRIPT" 2>/
     _sout="$WORK_DIR/sos_native_${_scpu}.txt"
     sh "$SIMPLEOS_SCRIPT" --path-check --target="$_striple" >"$_sout" 2>&1
     _src=$?
-    if [ "$_src" -ne 0 ] || ! validate_simpleos_actions "$_sout" "$_scpu" "" "0" "target-select core-runtime-archive simpleos-tool-entry"; then
+    if [ "$_src" -ne 0 ] || ! validate_simpleos_actions "$_sout" "$_scpu" "" "-" "target-select core-runtime-archive simpleos-tool-entry"; then
       echo "FAIL [simpleos-native-build:$_striple]: validation failed (rc=$_src)"
       sed 's/^/  /' "$_sout"
       FAILS=$((FAILS + 1))

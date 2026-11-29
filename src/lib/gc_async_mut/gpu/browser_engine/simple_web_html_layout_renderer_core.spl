@@ -204,6 +204,17 @@ fn bidi_cp_is_neutral(cp: i64) -> bool:
         return not alnum
     (cp >= 0xA0 and cp <= 0xBF) or cp == 0xD7 or cp == 0xF7 or (cp >= 0x2000 and cp <= 0x206F)
 
+# HTML 3.2.6.1: `dir=auto` skips descendant subtrees rooted at <bdi>, <script>,
+# <style>, <textarea>, or any element carrying an explicit valid `dir` attribute
+# (`ltr`, `rtl`, or `auto`, matched whole and ASCII case-insensitively).
+fn dir_auto_skips_subtree(node: HNode) -> bool:
+    if node.tag == "bdi" or node.tag == "textarea" or node.tag == "script" or node.tag == "style":
+        return true
+    if node.attrs_raw.len() == 0:
+        return false
+    val dir = attr_value_by_key(node.attrs_raw, "dir=").lower()
+    dir == "ltr" or dir == "rtl" or dir == "auto"
+
 # `dir=auto` (HTML 3.2.6.1): the direction of the first strong character of
 # the element's descendant text, `rtl` for R/AL, `ltr` for a letter, and `ltr`
 # when there is none. Digits are weak, so they do not decide it. The value
@@ -213,21 +224,30 @@ fn dir_auto_decls(nodes: [HNode], i: i32) -> text:
         return ""
     val n = nodes.len()
     var j = i + 1
+    var skip_root: i32 = -1
     while j < n:  # cpu-lane-loop-ok: walks ONE dir=auto element's preorder subtree to its first strong character; bound is the subtree size
         var up = nodes[j].parent
+        var in_skip = false
         while up > i:  # cpu-lane-loop-ok: ancestor climb to test subtree membership; bound is the tree depth
+            if up == skip_root:
+                in_skip = true
             up = nodes[up].parent
         if up != i:
             break
-        if nodes[j].tag == "#text":
-            val owner = nodes[nodes[j].parent].tag
-            if owner != "script" and owner != "style":
-                for cp in text_codepoints(nodes[j].text_data):
-                    if bidi_cp_is_rtl(cp):
-                        return "direction:rtl;"
-                    val digit = cp >= 48 and cp <= 57
-                    if not bidi_cp_is_neutral(cp) and not digit:
-                        return "direction:ltr;"
+        if in_skip:
+            j = j + 1
+            continue
+        skip_root = -1
+        if nodes[j].tag != "#text":
+            if dir_auto_skips_subtree(nodes[j]):
+                skip_root = j
+        else:
+            for cp in text_codepoints(nodes[j].text_data):
+                if bidi_cp_is_rtl(cp):
+                    return "direction:rtl;"
+                val digit = cp >= 48 and cp <= 57
+                if not bidi_cp_is_neutral(cp) and not digit:
+                    return "direction:ltr;"
         j = j + 1
     "direction:ltr;"
 
