@@ -1,9 +1,11 @@
 use std::os::raw::c_char;
 
 #[cfg(feature = "vulkan")]
-use super::vulkan_graphics_runtime_core::{empty_cstr, vk, VulkanDevice, VulkanInstance, STATE};
+use super::vulkan_graphics_runtime_core::{empty_cstr, vk, VulkanDevice, VulkanInstance, VulkanState, STATE};
 #[cfg(not(feature = "vulkan"))]
 use super::vulkan_graphics_runtime_core::empty_cstr;
+#[cfg(feature = "vulkan")]
+use crate::vulkan::VulkanPhysicalDevice;
 
 fn driver_identity(name: &str, vendor_id: u32, device_id: u32, driver_version: u32, api_version: u32) -> String {
     format!("{name}|vendor={vendor_id:08x}|device={device_id:08x}|driver={driver_version:08x}|api={api_version:08x}")
@@ -138,6 +140,24 @@ pub extern "C" fn rt_vulkan_get_device() -> i64 {
 
 // ──────────────────────────────────────────────────────────────────────────────
 
+#[cfg(feature = "vulkan")]
+fn selected_physical_owner(
+    state: &VulkanState,
+    expected_token: i64,
+) -> Option<(&VulkanInstance, &VulkanPhysicalDevice)> {
+    if expected_token <= 0 || expected_token != state.selected_device_token || state.device_generation_quarantined {
+        return None;
+    }
+    let physical = state.device.as_ref()?.physical_device();
+    if !matches!(
+        physical.properties.device_type,
+        vk::PhysicalDeviceType::DISCRETE_GPU | vk::PhysicalDeviceType::INTEGRATED_GPU
+    ) {
+        return None;
+    }
+    Some((state.instance.as_deref()?, physical))
+}
+
 /// UUIDs for the selected logical device's physical-device owner. This must
 /// never be derived from the enumerated-device cache: enumeration may precede
 /// a later selection or device generation. An empty C string means the owner
@@ -146,20 +166,7 @@ pub extern "C" fn rt_vulkan_get_device() -> i64 {
 #[cfg(feature = "vulkan")]
 pub extern "C" fn rt_vulkan_selected_device_identity_v1(expected_token: i64) -> *const c_char {
     let mut state = STATE.lock();
-    if expected_token <= 0 || expected_token != state.selected_device_token || state.device_generation_quarantined {
-        return empty_cstr();
-    }
-    let Some(device) = state.device.as_ref() else {
-        return empty_cstr();
-    };
-    let physical = device.physical_device();
-    if !matches!(
-        physical.properties.device_type,
-        vk::PhysicalDeviceType::DISCRETE_GPU | vk::PhysicalDeviceType::INTEGRATED_GPU
-    ) {
-        return empty_cstr();
-    }
-    let Some(instance) = state.instance.as_ref() else {
+    let Some((instance, physical)) = selected_physical_owner(&state, expected_token) else {
         return empty_cstr();
     };
     let mut ids = vk::PhysicalDeviceIDProperties::default();
@@ -189,6 +196,35 @@ pub extern "C" fn rt_vulkan_selected_device_identity_v1(expected_token: i64) -> 
 #[cfg(not(feature = "vulkan"))]
 pub extern "C" fn rt_vulkan_selected_device_identity_v1(_expected_token: i64) -> *const c_char {
     empty_cstr()
+}
+
+/// Bit 0 admits FP32 RTE and bit 1 admits FP32 signed-zero/Inf/NaN preservation.
+/// Zero is returned when an admitted Vulkan 1.2 physical owner is unavailable.
+#[no_mangle]
+#[cfg(feature = "vulkan")]
+pub extern "C" fn rt_vulkan_selected_device_fp32_controls_v1(expected_token: i64) -> i64 {
+    let state = STATE.lock();
+    let Some((instance, physical)) = selected_physical_owner(&state, expected_token) else {
+        return 0;
+    };
+    if instance.api_version() < vk::API_VERSION_1_2 || physical.properties.api_version < vk::API_VERSION_1_2 {
+        return 0;
+    }
+    let mut controls = vk::PhysicalDeviceFloatControlsProperties::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut controls);
+    unsafe {
+        instance
+            .instance()
+            .get_physical_device_properties2(physical.handle, &mut properties);
+    }
+    i64::from(controls.shader_rounding_mode_rte_float32 == vk::TRUE)
+        | (i64::from(controls.shader_signed_zero_inf_nan_preserve_float32 == vk::TRUE) << 1)
+}
+
+#[no_mangle]
+#[cfg(not(feature = "vulkan"))]
+pub extern "C" fn rt_vulkan_selected_device_fp32_controls_v1(_expected_token: i64) -> i64 {
+    0
 }
 
 // ──────────────────────────────────────────────────────────────────────────────

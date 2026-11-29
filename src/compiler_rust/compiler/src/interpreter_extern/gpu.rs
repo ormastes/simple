@@ -4941,6 +4941,11 @@ pub fn rt_vulkan_selected_device_identity_v1_fn(args: &[Value]) -> Result<Value,
     Ok(Value::text(String::new()))
 }
 
+pub fn rt_vulkan_selected_device_fp32_controls_v1_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let _expected_token = arg_i64(args, 0, "rt_vulkan_selected_device_fp32_controls_v1", 1)?;
+    Ok(Value::Int(0))
+}
+
 fn vulkan_device_type_name(kind: u32) -> &'static str {
     match kind {
         1 => "integrated",

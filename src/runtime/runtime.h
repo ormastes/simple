@@ -94,6 +94,11 @@ bool rt_is_debug_mode_enabled(void);
 bool rt_is_interpreter_runtime(void);
 bool rt_is_jit_runtime(void);
 
+/* Optional selected physical device controls v1. Bit 0 is FP32 RTE.
+ * Bit 1 is FP32 signed-zero, infinity and NaN preservation.
+ * Zero denotes unavailable or no reported capability. */
+int64_t rt_vulkan_selected_device_fp32_controls_v1(int64_t expected_token);
+
 /* Runtime-owned gate for Simple's Vulkan dependency quarantine. */
 int64_t rt_vulkan_dependency_quarantine_lock(void);
 int64_t rt_vulkan_dependency_quarantine_unlock(void);
