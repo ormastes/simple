@@ -131,6 +131,15 @@ fn invalidate_present_history(image_revisions: &mut [i64], history: &mut Vec<Pre
     history.clear();
 }
 
+/// Swapchains are created with TRANSFER_SRC images (needed by
+/// `set_present_readback`) only when SIMPLE_VULKAN_PRESENT_READBACK=1.
+fn present_readback_enabled(capabilities: &vk::SurfaceCapabilitiesKHR) -> bool {
+    std::env::var_os("SIMPLE_VULKAN_PRESENT_READBACK").is_some_and(|value| value == "1")
+        && capabilities
+            .supported_usage_flags
+            .contains(vk::ImageUsageFlags::TRANSFER_SRC)
+}
+
 /// Vulkan swapchain for image presentation
 pub struct VulkanSwapchain {
     device: Arc<VulkanDevice>,
@@ -148,6 +157,11 @@ pub struct VulkanSwapchain {
     last_present_copy_bytes: Mutex<u64>,
     last_present_copy_rects: Mutex<u64>,
     acquire_fence: Mutex<Fence>,
+    // Opt-in pre-present read-back of every presented frame (gate evidence);
+    // only possible when the surface allows TRANSFER_SRC swapchain images.
+    transfer_src: bool,
+    present_readback: Mutex<Option<Arc<VulkanBuffer>>>,
+    last_present_readback_bytes: Mutex<u64>,
 }
 
 impl VulkanSwapchain {
@@ -238,6 +252,7 @@ impl VulkanSwapchain {
         // Create image views
         let image_views = Self::create_image_views(&device, &images, format.format)?;
 
+        let transfer_src = present_readback_enabled(&capabilities);
         let acquire_fence = Fence::new(device.clone(), false)?;
         Ok(Arc::new(Self {
             device,
@@ -255,6 +270,9 @@ impl VulkanSwapchain {
             last_present_copy_bytes: Mutex::new(0),
             last_present_copy_rects: Mutex::new(0),
             acquire_fence: Mutex::new(acquire_fence),
+            transfer_src,
+            present_readback: Mutex::new(None),
+            last_present_readback_bytes: Mutex::new(0),
         }))
     }
 
@@ -267,6 +285,9 @@ impl VulkanSwapchain {
         }
         // Wait for device to be idle before recreating
         self.device.wait_idle()?;
+        // An armed read-back buffer is sized for the old extent; disarm it.
+        *self.present_readback.get_mut() = None;
+        *self.last_present_readback_bytes.get_mut() = 0;
 
         let physical_device = self.device.physical_device();
 
@@ -315,6 +336,7 @@ impl VulkanSwapchain {
         // Update swapchain handle
         self.swapchain = new_swapchain;
         self.extent = extent;
+        self.transfer_src = present_readback_enabled(&capabilities);
 
         // Get new images
         self.images = unsafe {
@@ -375,6 +397,13 @@ impl VulkanSwapchain {
             (vk::SharingMode::EXCLUSIVE, vec![])
         };
 
+        // TRANSFER_SRC only for the opt-in present read-back: off by default
+        // (measured +2.6% p50 on the 8K window present when always on).
+        let mut usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST;
+        if present_readback_enabled(capabilities) {
+            usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+        }
+
         // Create swapchain
         let create_info = vk::SwapchainCreateInfoKHR::default()
             .surface(surface)
@@ -383,7 +412,7 @@ impl VulkanSwapchain {
             .image_color_space(format.color_space)
             .image_extent(extent)
             .image_array_layers(1)
-            .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST)
+            .image_usage(usage)
             .image_sharing_mode(sharing_mode)
             .queue_family_indices(&queue_families)
             .pre_transform(capabilities.current_transform)
@@ -534,6 +563,26 @@ impl VulkanSwapchain {
     pub fn last_present_copy_bytes(&self) -> u64 {
         *self.last_present_copy_bytes.lock()
     }
+    /// Arm (Some) or disarm (None) a full-frame read-back of each presented
+    /// image, copied after the source upload and before the present barrier.
+    /// Returns false when the swapchain images cannot be a transfer source or
+    /// the buffer cannot hold one BGRA8 frame.
+    pub fn set_present_readback(&self, buffer: Option<Arc<VulkanBuffer>>) -> bool {
+        if let Some(target) = buffer.as_ref() {
+            let frame = u64::from(self.extent.width) * u64::from(self.extent.height) * 4;
+            if !self.transfer_src || target.size() < frame {
+                return false;
+            }
+        }
+        *self.present_readback.lock() = buffer;
+        *self.last_present_readback_bytes.lock() = 0;
+        true
+    }
+
+    pub fn last_present_readback_bytes(&self) -> u64 {
+        *self.last_present_readback_bytes.lock()
+    }
+
     pub fn last_present_copy_rects(&self) -> u64 {
         *self.last_present_copy_rects.lock()
     }
@@ -596,6 +645,7 @@ impl VulkanSwapchain {
         if prior_revision == content_revision && damage.is_empty() {
             *self.last_present_copy_bytes.lock() = 0;
             *self.last_present_copy_rects.lock() = 0;
+            *self.last_present_readback_bytes.lock() = 0;
             let present_suboptimal = match self.present(image_index, &[]) {
                 Ok(value) => value,
                 Err(error) => {
@@ -619,6 +669,7 @@ impl VulkanSwapchain {
         } else {
             vk::ImageLayout::UNDEFINED
         };
+        let readback = self.present_readback.lock().clone();
         let cmd = self.device.begin_transfer_command()?;
         let range = vk::ImageSubresourceRange {
             aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -681,8 +732,53 @@ impl VulkanSwapchain {
                     &[copy],
                 );
             }
+            let mut present_from = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+            if let Some(target) = readback.as_ref() {
+                let to_source = vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(range)
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+                self.device.handle().cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[to_source],
+                );
+                let whole = vk::BufferImageCopy::default()
+                    .buffer_offset(0)
+                    .buffer_row_length(width)
+                    .buffer_image_height(height)
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                    .image_extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    });
+                self.device.handle().cmd_copy_image_to_buffer(
+                    cmd,
+                    image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    target.handle(),
+                    &[whole],
+                );
+                present_from = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+            }
             let to_present = vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .old_layout(present_from)
                 .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
@@ -701,6 +797,7 @@ impl VulkanSwapchain {
             );
         }
         self.device.submit_transfer_command(cmd)?;
+        *self.last_present_readback_bytes.lock() = if readback.is_some() { expected } else { 0 };
         if let Some(regions) = copy_regions.as_ref() {
             *self.last_present_copy_bytes.lock() = regions
                 .iter()
