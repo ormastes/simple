@@ -59,3 +59,13 @@ hook-vs-history mismatch; the push-hook owner must either land the gate or drop 
    - `check-hook-installation.shs --selftest` (`7` passed), `--selftest-paths` (`9` cases PASS), live `check-hook-installation.shs` (`PASS — 12 check(s) performed, hook wiring intact`)
    - Measured `NO_DIRECT_RT_SELFTEST_CHILD=1 sh scripts/check/check-no-direct-rt.shs --roots src --rev HEAD` -> `scanned_files: 20071, direct_total: 13512, allowed_provider: 6545, forbidden_product: 6967, extern_declarations: 6736`, exit `1` because `6967 > 6290` baseline (`99.55s` in isolated single-check run).
 3. **Why row remains `open`:** Standalone `--roots src` remains `6967` vs `6290` baseline (`677` over). Paying down those direct `rt_*` call sites or deliberately updating `no_direct_rt_baseline.txt` via `--generate-baseline` requires an owner policy decision (never silently re-baselined by a verification lane).
+
+
+## Update 2026-11-29
+
+- **Lane 1C (`check-scripts`) Linux re-verification:**
+  - `sh scripts/check/check-no-direct-rt.shs --selftest-only`: `PASS — 24 selftest fixture(s) checked (rg-vs-grep parity exercised)` (exit 0).
+  - `sh scripts/check/check-hook-installation.shs`: `PASS — 12 check(s) performed, hook wiring intact` (exit 0); `--selftest` passed 7 fixtures.
+  - `sh scripts/check/check-push-must-pass.shs --self-test`: `PASS — 34 ledger/budget/dispatcher/rebase/stale-merge fixtures checked` (exit 0).
+  - `NO_DIRECT_RT_SELFTEST_CHILD=1 sh scripts/check/check-no-direct-rt.shs --roots src --rev HEAD`: `scanned_files: 20150, direct_total: 13576, allowed_provider: 7265, forbidden_product: 6311, extern_declarations: 6754`, exit 1 (`6311 > 6290` baseline, 21 over).
+  - Status remains `open` pending owner paydown or `--generate-baseline` decision.

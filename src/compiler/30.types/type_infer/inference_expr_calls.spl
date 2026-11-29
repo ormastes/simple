@@ -12,6 +12,14 @@ use type_infer_types.*
 use compiler.types.type_infer_types.{HmInferContext, HmPendingBoundCall}
 use compiler.types.type_infer.generic_calls.*
 
+fn result_builtin_method_name(method_name: text) -> bool:
+    """True for the members of Result (and universal object methods) that need no impl."""
+    val members = ["is_ok", "is_err", "unwrap", "expect", "unwrap_or", "unwrap_or_else", "unwrap_err",
+        "expect_err", "ok", "err", "or", "map", "map_err", "and_then", "or_else", "flatten",
+        "to_string", "to_text", "clone", "eq", "ne", "hash", "cmp", "partial_cmp", "lt", "le",
+        "gt", "ge", "fmt", "type_name", "class_name"]
+    members.contains(method_name)
+
 impl HmInferContext:
     me infer_function_call(callee: HirExpr, args: [HirCallArg], type_args: [HirType], span: Span) -> Result<HirType, TypeInferError>:
         match self.synthesize_expr(callee):
@@ -175,6 +183,12 @@ impl HmInferContext:
                             return Ok(self.resolve(opt_inner))
                     if is_result_recv:
                         val result_ok = result_ok_opt ?? self.fresh_var(span)
+                        # A method that is not a Result member and did not resolve to a
+                        # user impl/trait/free function is a type error, never a sentinel
+                        # (method_call_on_result_returns_garbage_sentinel_2026-09-06).
+                        if not result_builtin_method_name(method_name):
+                            return Err(TypeInferError.Other(
+                                "no method '{method_name}' on Result<..>; unwrap or match the Result first", span))
                         if method_name == "is_ok" or method_name == "is_err":
                             if argument_count != 0:
                                 return Err(TypeInferError.Other("Result method '{method_name}' expects 0 arguments, found {argument_count}", span))

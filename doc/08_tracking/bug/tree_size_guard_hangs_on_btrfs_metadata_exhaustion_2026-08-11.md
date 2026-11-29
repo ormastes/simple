@@ -193,3 +193,12 @@ Verified on Linux x86_64 (`yoonnewxeon`; `/` is `ext4`, `/tmp` is `tmpfs`, `/dev
 - `sh scripts/check/watch-origin-tree-health.shs --selftest`: `selftest: 14/14 cases ok`
 
 Because this host's `/` filesystem is `ext4` rather than `btrfs`, live `btrfs` `handle_reserve_ticket` absence remains unverified on an actual btrfs-backed volume; status stays `fix-implemented-verification-pending`.
+
+## Update 2026-11-29 (Lane 2C vp-linux-scripts)
+
+Re-verified on Linux aarch64 (`/` and `/tmp` on `ext4`, `/dev/shm` on `tmpfs` with ~60 GiB free):
+- `sh scripts/check/check-tree-size-push.shs --selftest`: `PASS — 29 fixture(s) checked` (29/29, 0.903s).
+- `sh scripts/check/check-tree-size-push.shs --push-tip HEAD~1..HEAD`: `PASS` (1.644s).
+- `sh scripts/check/watch-origin-tree-health.shs --selftest`: `selftest: 14/14 cases ok`.
+- `sh scripts/check/check-guard-selftest-repo-isolation.shs`: `PASS — 3 guard(s) checked in scratch clones with hook-style Git exports, 0 changed caller HEAD, index, config, or status`.
+- Host root filesystem is `ext4` (not `btrfs`), and `btrfs` mount requires root privileges; live btrfs volume confirmation remains pending, so status stays `fix-implemented-verification-pending`.

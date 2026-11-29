@@ -153,3 +153,11 @@ without it once the pool lands. No source change.
 
 Re-confirmed: worker pool is Linux-only code path (daemon bypassed on non-linux); cannot be
 authored or measured on this Windows host. Status unchanged: open.
+
+
+## Update 2026-11-29 — Lane 1D (Linux aarch64 seed `f43f68c218e`)
+
+- Status: **open** (unchanged).
+- Verified `src/app/test_daemon/light_daemon.spl:385-390` still executes one request per poll iteration serially (`handle_request` -> `process_run_bounded`).
+- Re-verified mitigation `test/01_unit/app/test_runner_new/daemon_backlog_bypass_spec.spl`: `13 total, 13 passed, 0 failed` (`182ms`).
+- Bounded worker pool (fix 1) and the unresolved high-queue-depth empty-read sub-question remain open.

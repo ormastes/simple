@@ -110,3 +110,13 @@ and resource evidence. Independent Astra review approved corrected source
 that clean commit in 23.15 seconds (sampled process-tree peak 208,064 KiB
 under the enforced 5,859,375 KiB cap). This source fix does not supply the
 missing Apple identity/entitlement; the canonical bug remains open.
+
+
+## Update 2026-11-29 — Lane 2B (`runtime-tooling-docs`) live check
+
+**Verdict: FIXING (blocked on Darwin host + Apple EndpointSecurity signing/entitlement).** Re-checked live at `3a5451c3463` on Linux aarch64:
+
+- Host is `Linux ... aarch64 GNU/Linux` (non-Darwin); `sh test/01_unit/scripts/macos_es_history_collector_contract.shs` exits `1` at `[ "$(uname -s)" = Darwin ]` (line 35).
+- `config/security/macos_gui_es_collector_policy.env` still records `status=unavailable`, `signing_identity=unassigned`, `team_identifier=unassigned`, `unavailable_reason=endpointsecurity-entitlement-and-signing-team-not-provisioned`.
+
+Shard `doc/08_tracking/bug/db/macos_full_cli_gui_admission_process_proof_2026-07-27.sdn` created preserving `status = fixing`, `bug_fix_claims` (`shared-gui-admission-20261103`), and `updated_at = 2026-11-29`.

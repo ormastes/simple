@@ -87,3 +87,20 @@ Option (a) was already taken. `var_reassign_ssa.spl` admits `Ret(Some(..))` thro
 `var_reassign_analysis_spec.spl:163` reason string updated, but that file fails to parse on
 the seed (`function arguments: expected Comma, found RBracket`) before and after, so that one
 edit is unexecuted.
+## Update 2026-11-29 (vp-stale-closures) — FIXED AND VERIFIED CLOSED on Linux
+
+- Repaired `test/01_unit/compiler/mir_opt/var_reassign_analysis_spec.spl`:
+  - Removed duplicate import block (lines 37-52) and imported missing `ssa_alloca_transform_blocks`.
+  - Fixed the syntax error at line 215 (missing closing `)` on `MirBlock(...)`) that prevented the spec from parsing.
+  - Updated the stale Option-(a) conflict case at lines 827-828 (`rejects every present value return before alloca analysis` -> `admits a valid present value return for alloca analysis`).
+- Fixed `src/compiler/60.mir_opt/mir_opt/var_reassign_ssa.spl:904`: `ssa_unreachable_operand_fallback()` returned `Const(Int(0))`, causing `MirTerminator.Ret(Some(nil))` to coalesce via `??` to a valid `Const` operand in `ssa_term_operand_payloads_valid`. Changed fallback to `MirOperand(kind: MirOperandKind.Copy(ssa_local(-1)))` so `Ret(Some(nil))` is properly rejected with `"invalid terminator operands"`.
+- Verified on Linux (seed `f43f68c218e`):
+  - `test/01_unit/compiler/mir_opt/var_reassign_analysis_spec.spl`: 30/30 PASS
+  - `test/01_unit/compiler/mir_opt/var_reassign_terminator_option_slots_spec.spl`: 6/6 PASS
+  - `test/01_unit/compiler/mir_opt/runtime_array_assignment_ssa_spec.spl`: 7/7 PASS
+  - `test/01_unit/compiler/mir_opt/ssa_alloca_value_return_slotting_spec.spl`: 6/6 PASS
+  - `test/01_unit/compiler/mir_opt/ssa_alloca_terminator_use_coverage_spec.spl`: 7/7 PASS
+  - `test/01_unit/compiler/driver/ssa_local_payload_source_spec.spl`: 1/1 PASS
+  - `bin/simple run test/01_unit/compiler/mir_opt/ssa_alloca_store_retention_native_check.spl`: 4/4 PASS
+  - `bin/simple check src/compiler/60.mir_opt/mir_opt/var_reassign_ssa.spl`: exit 0
+- Shard status updated to `closed` (`updated_at = 2026-11-29`).

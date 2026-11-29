@@ -122,3 +122,11 @@ parses and all three pinning specs pass on the seed —
 `unsafe_call_argument_parser_spec` 8/8, `unsafe_block_expression_spec` 5/5,
 `unsafe_block_binding_type_spec` 3/3. The status header should read FIXED.
 No in-lane change.
+## Update 2026-11-29 (vp-stale-closures) — VERIFIED CLOSED on Linux
+
+Re-verified on Linux (`SIMPLE_LIB=src bin/simple test ... --mode=interpreter --no-cache --no-session-daemon`, seed `f43f68c218e`):
+- `test/01_unit/compiler/hir/unsafe_capabilities_value_position_spec.spl`: 7/7 PASS
+- `test/01_unit/compiler/hir/unsafe_block_binding_type_spec.spl`: 3/3 PASS
+- `test/01_unit/compiler/interpreter/unsafe_block_expression_spec.spl`: 5/5 PASS
+- `test/01_unit/compiler/frontend/unsafe_call_argument_parser_spec.spl`: 8/8 PASS
+- Shard status updated to `closed` (`updated_at = 2026-11-29`).

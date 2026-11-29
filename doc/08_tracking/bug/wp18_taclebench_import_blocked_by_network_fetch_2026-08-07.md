@@ -65,3 +65,13 @@ absent import must stay visibly absent, not simulated.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 Not pursued in this lane: environment restriction (curl/wget hard-blocked) stands; not scope-avoidance. No change from this lane.
+
+## Update 2026-11-29
+
+- **Lane:** 2A (`tracking-clobbers`), audited on `release/1.0.0` (`3a5451c3463`).
+- **Live corpus check:** `find . -iname '*tacle*'` finds only this bug document; `doc/03_plan/language/assurance/aerospace_hardening_plan_2026-08-07.md` still records the WP-18 TACLeBench import half as blocked by network fetch restriction.
+- **Landed WP-18 core specs (`SIMPLE_LIB=src bin/simple test ... --mode=interpreter`):**
+  - `test/01_unit/lib/nogc_async_mut_noalloc/async/timing_model_spec.spl`: `4 passed, 0 failed`
+  - `test/01_unit/lib/nogc_async_mut_noalloc/async/wcet_adapter_spec.spl`: `3 passed, 0 failed`
+  - `test/01_unit/lib/nogc_async_mut_noalloc/async/response_time_report_spec.spl`: `5 passed, 0 failed`
+- **Status:** `blocked` (external network fetch to GitHub or operator-supplied archive required).

@@ -140,3 +140,11 @@ green: `declared>=9 executed=9 passed=9 failed=0`. Change landed in this lane:
 
 ## Addendum 2026-11-28 — lane p3-we
 Re-run (simple-local-20261127l.exe): rv32_sv32_walker_spec now parses and passes 9/9 (the `allow` keyword issue no longer blocks it); backend_acceleration_spec 5/5. Remaining: transfer_object_handle_capability_registry_spec parses but fails 'Module std.common.structural.transfer does not export object_handle_capability_registry' (executed=0): the module was never written (feature work, token semantics defined only by the spec). Not reconstructed. Status stays OPEN for that one file.
+
+## Update 2026-11-29
+
+Re-verified **OPEN** on `origin/release/1.0.0` (Linux aarch64, `SIMPLE_LIB=src bin/simple test <spec> --mode=interpreter`):
+- `test/01_unit/hardware/rv32i/rv32_sv32_walker_spec.spl`: `9 total, 9 passed, 0 failed` (`outcome=OK`).
+- `test/01_unit/gpu/backend_acceleration_spec.spl`: `5 total, 5 passed, 0 failed` (`outcome=OK`).
+- `test/01_unit/common/structural/transfer_object_handle_capability_registry_spec.spl`: parses cleanly (`declared>=6`), fails at module load (`executed=0`, `1 total, 0 passed, 1 failed`) because `src/lib/common/structural/transfer/object_handle_capability_registry.spl` is absent (also tracked under `doc/08_tracking/bug/transfer_object_handle_capability_registry_2026-08-12.md`).
+
