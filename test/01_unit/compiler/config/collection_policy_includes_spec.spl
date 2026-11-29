@@ -1,0 +1,59 @@
+# @cover src/compiler/00.common/data/data_policy_includes_v1.spl 85%
+"""
+## Purpose and audience
+Unit tests for the C2/W1 SDN data-policy include DAG loader: valid include DAG,
+diamond shared include deduplication, missing required include error, missing
+optional include tolerated, cycle detection across canonical paths, and
+equal-specificity conflicting rules rejection.
+Plan: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md (§21 C2).
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/compiler/config/collection_policy_includes_spec.spl
+"""
+# @manual_section: Collection policy SDN includes DAG
+
+use std.spec.*
+use compiler.common.data.data_policy_includes_v1.*
+use compiler.common.data.data_schema_contracts.{DataDeclOriginV1}
+
+fn mock_read(files: Dict<text, text>, path: text) -> text?:
+    if files.contains_key(path):
+        return Some(files[path])
+    None
+
+describe "Collection and data policy SDN includes DAG":
+    it "loads a DAG deterministically, tolerates missing optional_includes, and merges rules":
+        # @req REQ-ATTR-04
+        step("Construct root -> child + diamond shared include and an absent optional include")
+        var files: Dict<text, text> = {}
+        files["config/shared.sdn"] = "data_policy:\n    rules:\n        shared_col:\n            module: \"compiler.ast\"\n            storage: \"column\"\n"
+        files["config/child.sdn"] = "data_policy:\n    includes: [\"shared.sdn\"]\n    optional_includes: [\"missing_optional.sdn\"]\n    rules:\n        sym:\n            site: \"compiler.resolve.symbols\"\n            algorithm: \"hash\"\n            pin: true\n"
+        files["config/root.sdn"] = "data_policy:\n    includes: [\"child.sdn\", \"./sub/../shared.sdn\"]\n    rules:\n        extra:\n            project: \"*\"\n            placement: \"direct\"\n"
+        val loaded = data_policy_load_with_includes_v1("config/root.sdn", "compiler.ast", fn(p): mock_read(files, p)).unwrap()
+        expect(loaded.loaded_paths).to_equal(["config/shared.sdn", "config/child.sdn", "config/root.sdn"])
+        expect(loaded.rules.len()).to_equal(3)
+
+    it "fails closed on a missing required include and on a canonical-path include cycle":
+        # @req REQ-ATTR-05
+        step("Verify missing required include produces a diagnostic")
+        var missing_files: Dict<text, text> = {}
+        missing_files["config/root.sdn"] = "data_policy:\n    includes: [\"absent_required.sdn\"]\n"
+        val miss = data_policy_load_with_includes_v1("config/root.sdn", "compiler.ast", fn(p): mock_read(missing_files, p))
+        expect(miss.is_err()).to_equal(true)
+        expect(miss.unwrap_err()[0].message).to_contain("required include not found")
+        step("Verify cycle detection across canonical ./ and ../ path aliases")
+        var cycle_files: Dict<text, text> = {}
+        cycle_files["config/a.sdn"] = "data_policy:\n    includes: [\"sub/b.sdn\"]\n"
+        cycle_files["config/sub/b.sdn"] = "data_policy:\n    includes: [\"../a.sdn\"]\n"
+        val cyc = data_policy_load_with_includes_v1("config/a.sdn", "compiler.ast", fn(p): mock_read(cycle_files, p))
+        expect(cyc.is_err()).to_equal(true)
+        expect(cyc.unwrap_err()[0].message).to_contain("include cycle detected")
+
+    it "rejects equal-specificity conflicting rules across included files":
+        # @req REQ-ATTR-05
+        step("Verify conflicting equal-specificity hints fail instead of file-order last-writer-wins")
+        var files: Dict<text, text> = {}
+        files["config/inc.sdn"] = "data_policy:\n    rules:\n        r1:\n            site: \"compiler.ast.BinaryNode.op\"\n            storage: \"column\"\n"
+        files["config/root.sdn"] = "data_policy:\n    includes: [\"inc.sdn\"]\n    rules:\n        r2:\n            site: \"compiler.ast.BinaryNode.op\"\n            storage: \"sparse_hash\"\n"
+        val res = data_policy_load_with_includes_v1("config/root.sdn", "compiler.ast", fn(p): mock_read(files, p))
+        expect(res.is_err()).to_equal(true)

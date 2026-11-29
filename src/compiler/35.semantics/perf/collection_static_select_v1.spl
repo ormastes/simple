@@ -7,12 +7,19 @@
 # is an Err message; the container is never half-switched.
 use std.nogc_sync_mut.src.collections.adaptive_map.AdaptiveMap
 use std.nogc_sync_mut.src.collections.adaptive_set.AdaptiveSet
+use compiler.common.data.data_schema_contracts.{DataPolicyRuleV1}
 use compiler.common.data.data_schema_resolver.{data_policy_rules_from_sdn_v1}
+use compiler.frontend.core.collection_feedback.{CollectionFeedbackState, collection_feedback_target_from_state}
 use compiler.semantics.perf_facts.collection_contracts.{CollectionOriginV1}
 use compiler.semantics.perf.resolved_collection_policy.{resolved_collection_policy_for_site_v1}
 use compiler.semantics.perf.collection_policy_adapter.{CollectionPolicyAdapterDecisionV1, collection_policy_decide_v1,
     collection_policy_apply_map_v1, collection_policy_apply_set_v1}
 use std.nogc_sync_mut.src.collections.adaptive_text_set.{AdaptiveSetProfile}
+
+fn collection_static_decision_from_rules_v1(origin: CollectionOriginV1, rules: [DataPolicyRuleV1],
+                                            switch_policy: text, profile: AdaptiveSetProfile) -> Result<CollectionPolicyAdapterDecisionV1, text>:
+    val policy = resolved_collection_policy_for_site_v1(origin, rules, switch_policy)?
+    collection_policy_decide_v1(policy, profile)
 
 fn collection_static_decision_v1(origin: CollectionOriginV1, sdn_source: text, sdn_path: text, owner: text,
                                  switch_policy: text, profile: AdaptiveSetProfile) -> Result<CollectionPolicyAdapterDecisionV1, text>:
@@ -23,8 +30,7 @@ fn collection_static_decision_v1(origin: CollectionOriginV1, sdn_source: text, s
             for diagnostic in diagnostics:
                 messages.push(diagnostic.message)
             return Err(messages.join("; "))
-    val policy = resolved_collection_policy_for_site_v1(origin, rules, switch_policy)?
-    collection_policy_decide_v1(policy, profile)
+    collection_static_decision_from_rules_v1(origin, rules, switch_policy, profile)
 
 pub fn collection_static_select_map_v1<K, V>(map: AdaptiveMap<K, V>, origin: CollectionOriginV1, sdn_source: text,
                                              sdn_path: text, owner: text, switch_policy: text) -> Result<AdaptiveMap<K, V>, text>:
@@ -37,3 +43,22 @@ pub fn collection_static_select_set_v1<K>(set: AdaptiveSet<K>, origin: Collectio
     if sdn_source == "": return Ok(set)
     val decision = collection_static_decision_v1(origin, sdn_source, sdn_path, owner, switch_policy, set.inner.profile)?
     collection_policy_apply_set_v1(set, decision)
+
+pub fn collection_static_select_map_with_state_v1<K, V>(map: AdaptiveMap<K, V>, origin: CollectionOriginV1,
+                                                        rules: [DataPolicyRuleV1], feedback: CollectionFeedbackState,
+                                                        switch_policy: text) -> Result<AdaptiveMap<K, V>, text>:
+    var prepared = map
+    val state_target = collection_feedback_target_from_state(feedback)
+    if prepared.target_profile_id == "" and state_target != "":
+        prepared.target_profile_id = state_target
+    if rules.len() == 0:
+        return Ok(prepared)
+    val decision = collection_static_decision_from_rules_v1(origin, rules, switch_policy, prepared.profile)?
+    collection_policy_apply_map_v1(prepared, decision)
+
+pub fn collection_static_select_set_with_state_v1<K>(set: AdaptiveSet<K>, origin: CollectionOriginV1,
+                                                     rules: [DataPolicyRuleV1], feedback: CollectionFeedbackState,
+                                                     switch_policy: text) -> Result<AdaptiveSet<K>, text>:
+    var out = set
+    out.inner = collection_static_select_map_with_state_v1(out.inner, origin, rules, feedback, switch_policy)?
+    Ok(out)
