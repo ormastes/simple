@@ -19,7 +19,7 @@
 # concurrent producers of the same source write identical bytes.
 use std.io_runtime.{file_exists, file_read}
 use std.async.future.{Future}
-use std.async.poll.{Poll}
+use compiler.driver.cache.stage_async_v1.{parse_async, await_now, StageAwaitLaneV1, stage_await_lane_v1}
 use compiler.common.config.{Logger}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.frontend.parser_types.{ParserModule}
@@ -40,6 +40,9 @@ trait SourceReader:
     fn read_src_async(path: text) -> Future<ParserModule?>:
         Future.from_value(self.read_src(path))
 
+    fn read_tldr_async(path: text) -> Future<text>:
+        Future.from_value(self.read_tldr(path))
+
     fn update_tldr_async(path: text) -> Future<text>:
         Future.from_value(self.update_tldr(path))
 
@@ -50,8 +53,14 @@ impl SourceReader for FileReader:
     fn read_src(path: text) -> ParserModule?:
         if not file_exists(path):
             return None
-        Some(parse_full_frontend(file_read(path), path,
-            module_artifact_module_id_v1(path), Logger(level: 0)))
+        # The sync read awaits the async parse node (design section 19, S1-1).
+        match stage_await_lane_v1():
+            case StageAwaitLaneV1.Awaited:
+                Some(await_now(parse_async(file_read(path), path,
+                    module_artifact_module_id_v1(path))))
+            case StageAwaitLaneV1.Direct:
+                Some(parse_full_frontend(file_read(path), path,
+                    module_artifact_module_id_v1(path), Logger(level: 0)))
 
     fn read_tldr(path: text) -> text:
         if not file_exists(path):
@@ -70,17 +79,4 @@ impl SourceReader for FileReader:
 pub fn file_source_reader_v1(tldr_root: text) -> FileReader:
     FileReader(tldr_root: tldr_root)
 
-val AWAIT_NOW_MAX_POLLS: i64 = 1000000
-
-fn await_now<T>(f: Future<T>) -> T:
-    """Sync-caller bridge: poll `f` until Ready. A future nobody completes is a
-    bug, so the spin is bounded and panics instead of hanging."""
-    var n = 0
-    while n < AWAIT_NOW_MAX_POLLS:
-        val p: Poll<T> = f.poll()
-        match p:
-            case Poll.Ready(v): return v
-            case Poll.Pending: n = n + 1
-    panic("await_now: future still pending after {AWAIT_NOW_MAX_POLLS} polls")
-
-export SourceReader, FileReader, file_source_reader_v1, await_now
+export SourceReader, FileReader, file_source_reader_v1

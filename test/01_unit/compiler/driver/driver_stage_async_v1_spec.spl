@@ -1,0 +1,208 @@
+"""
+# HIR, MIR and object stages as Futures, chained in one process
+
+## Purpose and audience
+Purpose: After parse, the remaining compile stages of the driver also hand
+their result back as a Future: HIR lowering, MIR lowering and object emission.
+This manual states what each Future carries and that the callers which now
+await them behave exactly as they did when they called the stages directly.
+Audience: compiler-driver and build-runner engineers.
+
+## What the reader can rely on
+- `lower_hir_async()` carries the phase-3 verdict: true when the module was
+  admitted to HIR, false when lowering or checking rejected it.
+- `stage_lower_hir_check_v1()` awaits that Future: admitted sources continue
+  (no stop result), rejected sources stop with the phase-3 failure result.
+- `lower_mir_async()` carries the MIR stage's stop result, or none to continue;
+  `emit_object_async()` carries the final compile result.
+- `stage_mir_object_chain_async_v1()` requests object emission only after the
+  MIR stage resolved without a stop result. It returns what `aot_compile()`
+  returns; `aot_compile()` itself still composes the stages directly.
+- Oracle for "unchanged": the same stages called directly, in the same order,
+  on a second driver built the same way, give the same result kind and the
+  same diagnostics.
+
+## Compatibility and limitations
+Design step: section 19, row S1-2, of
+doc/05_design/compiler/cache/pseudo_immutable_cache_async_build_design.md.
+Plan: doc/03_plan/compiler/cache/pseudo_immutable_cache_impl_plan.md.
+Concurrency rule: doc/04_architecture/language/concurrency/concurrency_architecture.md.
+Every stage is synchronous today, so each Future is resolved when returned.
+The MIR and object scenarios use a driver whose object stage is refused by
+the ownership policy, because the interpreter that runs this manual has no
+code-generation backend; a real object is not emitted here.
+Not covered here: `aot_compile()` and the driver main phase-3 entry
+`stage_lower_hir` still call their stages directly; only the check-mode HIR
+stage awaits its Future.
+"""
+use std.spec
+use std.io_runtime.{dir_create_all, file_write, env_set}
+use compiler.driver.driver.{compiler_driver_create}
+use compiler.driver.driver_compiler_type.{CompilerDriver}
+use compiler.common.driver_compile_options.{CompileOptions, driver_core_compile_options_default}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.common.driver_core_types.{CompileResult}
+use compiler.driver.driver_stage_hir_v1.*
+use compiler.driver.driver_aot_pipeline.*
+use compiler.driver.cache.stage_async_v1.{await_now, STAGE_FUTURES_ENV_V1, stage_await_lane_reset_v1}
+
+val FIXTURE_DIR: text = "build/test_tmp/driver_stage_async_v1"
+# A module that lowers and type-checks.
+val ADMITTED_SOURCE: text = "fn add(a: i64, b: i64) -> i64:\n    a + b\n\nfn main() -> i64:\n    add(1, 2)\n"
+# A module that parses but calls a function nobody declares.
+val REJECTED_SOURCE: text = "fn main() -> i64:\n    missing_function(1)\n"
+
+# Environment switches that select a MIR-shard route in aot_compile().
+val SHARD_WORKER_ENV: text = "SIMPLE_MIR_SHARD"
+val SHARD_QUEUE_ENV: text = "SIMPLE_MIR_SHARD_QUEUE"
+val SHARD_LINK_ENV: text = "SIMPLE_MIR_SHARD_LINK"
+val SHARD_EXPORT_WRITE_ENV: text = "SIMPLE_MIR_SHARD_EXPORT_WRITE"
+# Diagnostic code of the ownership-policy refusal the fixture driver triggers.
+val OWNERSHIP_POLICY_CODE: text = "NOGC-POLICY-002"
+
+# Sets the lane override and drops the cached lane, so the next seam reads it.
+fn force_stage_lane(value: text):
+    env_set(STAGE_FUTURES_ENV_V1, value)
+    stage_await_lane_reset_v1()
+
+fn fixture(name: text, code: text) -> text:
+    dir_create_all(FIXTURE_DIR)
+    val path = FIXTURE_DIR + "/" + name + ".spl"
+    file_write(path, code)
+    path
+
+fn check_options(path: text) -> CompileOptions:
+    var options = driver_core_compile_options_default()
+    options.input_files = [path]
+    options.mode = CompileMode.Check
+    options.bootstrap_input_count = 0
+    options
+
+# A driver that has loaded and parsed `path`, ready for phase 3.
+fn parsed_driver(path: text) -> CompilerDriver:
+    var driver = compiler_driver_create(check_options(path))
+    val (_ctx, _loaded) = driver.load_sources_impl()
+    val _stop = driver.stage_parse()
+    driver
+
+# A driver with no modules whose object stage is refused by the ownership
+# policy (strict no-GC ownership with borrow checking switched off), so the
+# stage returns its result before any code-generation backend is loaded.
+fn refused_aot_driver() -> CompilerDriver:
+    var driver = CompilerDriver.create(driver_core_compile_options_default())
+    driver.ctx.options.cli_mode_text = "aot"
+    driver.ctx.nogc_ownership_required = true
+    driver.ctx.options.no_borrow_check = true
+    driver
+
+fn result_kind(result: CompileResult) -> text:
+    match result:
+        case Success(_): "success"
+        case ParseError(_): "parse"
+        case ResolveError(_): "resolve"
+        case TypeError(_): "type"
+        case CodegenError(_): "codegen"
+        case BorrowError(_): "borrow"
+        case _: "other"
+
+# Result kind plus its diagnostics, so two results can be compared as text.
+fn result_text(result: CompileResult) -> text:
+    result_kind(result) + "|" + result.get_errors().join("\n")
+
+fn stop_text(stop: Option<CompileResult>) -> text:
+    match stop:
+        case Some(result): "stop:" + result_text(result)
+        case None: "continue"
+
+fn clear_shard_routes():
+    env_set(SHARD_WORKER_ENV, "")
+    env_set(SHARD_QUEUE_ENV, "")
+    env_set(SHARD_LINK_ENV, "")
+    env_set(SHARD_EXPORT_WRITE_ENV, "")
+
+# The stages called directly, in the order aot_compile() composes them.
+fn direct_mir_then_object(driver: CompilerDriver) -> CompileResult:
+    var active = driver
+    match active.stage_lower_mir():
+        case Some(stop): stop
+        case None: active.stage_emit_object()
+
+describe "HIR stage as a Future":
+    # @manual_section("Lowering a module to HIR")
+    context "when the module lowers and type-checks":
+        it "the Future carries an admitted verdict and the check stage continues":
+            step("Parse the admitted fixture, then ask for the HIR verdict as a Future")
+            var driver = parsed_driver(fixture("admitted_future", ADMITTED_SOURCE))
+            val verdict = driver.lower_hir_async()
+            expect(verdict.is_ready()).to_equal(true)
+            expect(await_now(verdict)).to_equal(true)
+            step("Run the check stage on a second driver and on the direct phase-3 entry of a third")
+            var awaited = parsed_driver(fixture("admitted_check", ADMITTED_SOURCE))
+            var direct = parsed_driver(fixture("admitted_direct", ADMITTED_SOURCE))
+            val awaited_stop = awaited.stage_lower_hir_check_v1()
+            step("Observe that both continue")
+            expect(awaited_stop.is_none()).to_equal(true)
+            expect(stop_text(awaited_stop)).to_equal(stop_text(direct.stage_lower_hir("check")))
+
+    context "when the module calls a function nobody declares":
+        it "rejects it: the Future carries a rejected verdict and the check stage stops":
+            step("Parse the rejected fixture, then ask for the HIR verdict as a Future")
+            var driver = parsed_driver(fixture("rejected_future", REJECTED_SOURCE))
+            expect(await_now(driver.lower_hir_async())).to_equal(false)
+            step("Run the check stage on a second driver and the direct phase-3 entry on a third")
+            var awaited = parsed_driver(fixture("rejected_check", REJECTED_SOURCE))
+            var direct = parsed_driver(fixture("rejected_direct", REJECTED_SOURCE))
+            val awaited_stop = awaited.stage_lower_hir_check_v1()
+            val direct_stop = direct.stage_lower_hir("check")
+            step("Observe the same stop result kind on both")
+            expect(awaited_stop.is_some()).to_equal(true)
+            expect(result_kind(awaited_stop.unwrap())).to_equal(result_kind(direct_stop.unwrap()))
+
+describe "MIR and object stages as chained Futures":
+    # @manual_section("Lowering to MIR and emitting the object")
+    context "when no MIR-shard route is selected":
+        it "the chain returns what aot_compile and the direct stage calls return":
+            step("Clear every MIR-shard switch")
+            clear_shard_routes()
+            step("Run the chain on one fixture driver, aot_compile on a second, the direct calls on a third")
+            var awaited = refused_aot_driver()
+            val awaited_result = await_now(awaited.stage_mir_object_chain_async_v1())
+            var composed = refused_aot_driver()
+            val composed_result = composed.aot_compile()
+            val direct_result = direct_mir_then_object(refused_aot_driver())
+            step("Observe the same result kind and diagnostics")
+            expect(result_kind(awaited_result)).to_equal("borrow")
+            expect(awaited_result.get_errors().join("\n")).to_contain(OWNERSHIP_POLICY_CODE)
+            expect(result_text(awaited_result)).to_equal(result_text(direct_result))
+            expect(result_text(awaited_result)).to_equal(result_text(composed_result))
+
+        it "each stage Future is resolved and the chain carries the object stage result":
+            step("Ask a fixture driver for the MIR stage as a Future")
+            clear_shard_routes()
+            var staged = refused_aot_driver()
+            val mir = staged.lower_mir_async()
+            expect(mir.is_ready()).to_equal(true)
+            expect(stop_text(await_now(mir))).to_equal("continue")
+            step("Ask for the object stage, then for the whole chain on a second driver")
+            val object_result = await_now(staged.emit_object_async())
+            var chained = refused_aot_driver()
+            val chain = chained.stage_mir_object_chain_async_v1()
+            expect(chain.is_ready()).to_equal(true)
+            expect(result_text(await_now(chain))).to_equal(result_text(object_result))
+
+
+describe "Check-mode HIR stage on the direct lane":
+    # @manual_section("Edge cases")
+    # @manual: folded
+    context "when the direct lane is forced":
+        it "the check stage gives the same continue and stop results without awaiting":
+            step("Force the direct lane and run the check stage on an admitted and a rejected module")
+            force_stage_lane("0")
+            var admitted = parsed_driver(fixture("admitted_direct_lane", ADMITTED_SOURCE))
+            var rejected = parsed_driver(fixture("rejected_direct_lane", REJECTED_SOURCE))
+            val admitted_stop = admitted.stage_lower_hir_check_v1()
+            val rejected_stop = rejected.stage_lower_hir_check_v1()
+            force_stage_lane("")
+            step("Observe that the admitted module continues and the rejected one stops")
+            expect(admitted_stop.is_none()).to_equal(true)
+            expect(rejected_stop.is_some()).to_equal(true)
