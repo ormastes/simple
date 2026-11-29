@@ -1,0 +1,61 @@
+# Shared fixed-width callback implementation for portable source providers.
+use compiler.backend.backend.backend_types.{BackendCompileOptions, compileoptions_default_options}
+use compiler.backend.codegen_types.{CodegenOutput, CodegenOutputKind}
+use compiler.common.backend_plugin.model.{BACKEND_PLUGIN_SOURCE_RESULT_MAX_BYTES_V1}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.common.string_core.{text_to_bytes}
+
+@unsafe(reason: "borrowed provider input bytes validated by the ABI owner", capabilities: [ffi, raw_ptr])
+extern fn rt_bytes_from_raw(ptr: i64, len: i64) -> [u8]
+
+@unsafe(reason: "bounded provider-owned output allocation", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_write_u8(addr: i64, offset: i64, value: i64)
+
+@unsafe(reason: "provider ABI allocates and frees its own buffers", capabilities: [ffi, raw_ptr])
+extern fn simple_portable_source_reserve_v1(session: i64, diagnostic: i32, len: i64) -> i64
+
+@representation_boundary(kind: "ffi", reason: "write the allocated source provider result", reviewers: ["ormastes"], capabilities: ["ffi", "raw_ptr"])
+fn portable_source_write_v1(session: i64, diagnostic: i32, bytes: [u8]) -> bool:
+    val address = unsafe(capabilities: [ffi, raw_ptr]):
+        simple_portable_source_reserve_v1(session, diagnostic, bytes.len())
+    if address <= 0:
+        return false
+    var offset = 0
+    while offset < bytes.len():
+        unsafe(capabilities: [ffi, raw_ptr]):
+            rt_ptr_write_u8(address, offset, bytes[offset] as i64)
+        offset = offset + 1
+    true
+
+fn portable_source_error_v1(session: i64, reason: text) -> i32:
+    if portable_source_write_v1(session, 1, text_to_bytes(reason)):
+        return -6
+    -5
+
+@representation_boundary(kind: "ffi", reason: "portable backend provider C callback", reviewers: ["ormastes"], capabilities: ["ffi", "raw_ptr"])
+# reason: Native provider callbacks carry a fixed-width address, size, context handle, and status.
+@allow(primitive_api)
+pub fn portable_source_callback_v1(input: i64, length: i64, context: i64,
+        emit: fn([u8], BackendCompileOptions) -> Result<CodegenOutput, text>,
+        gpu_source: bool = false) -> i32:
+    if input <= 0 or context <= 0 or length <= 0 or length > 16777216:
+        return -3
+    val payload = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_bytes_from_raw(input, length)
+    match emit(payload, compileoptions_default_options()):
+        case Ok(result):
+            val expected = if gpu_source: CodegenOutputKind.GpuCode else: CodegenOutputKind.TextSource
+            if result.kind != expected or not result.has_text_output or result.has_object_code:
+                return portable_source_error_v1(context, "backend did not return source")
+            val record = SdnValue.Array([SdnValue.String(result.name),
+                SdnValue.String(result.text_output), SdnValue.String(result.header_output)])
+            val encoded = sdn_encode_canonical(record)
+            if encoded.byte_len() > BACKEND_PLUGIN_SOURCE_RESULT_MAX_BYTES_V1:
+                return portable_source_error_v1(context, "backend source result exceeds wire size limit")
+            if portable_source_write_v1(context, 0, text_to_bytes(encoded)):
+                0
+            else:
+                -5
+        case Err(reason):
+            portable_source_error_v1(context, reason)
