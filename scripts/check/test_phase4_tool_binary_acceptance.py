@@ -27,14 +27,47 @@ while True:
     if method == "exit": break
     if "id" not in message: continue
     result = {"capabilities": {}, "protocolVersion": "2025-06-18", "serverInfo": {"name": "fixture"}}
+    if method == "textDocument/documentSymbol":
+        result = [{"name": "entry:", "kind": 12}] if mode == "lsp-symbols" else []
     if method == "tools/list":
         result = {"tools": [] if mode == "empty" else [{"name": "real", "inputSchema": {"type": "object"}}]}
+        if mode.startswith("parse") or mode.startswith("commands"):
+            name = "cmm_parse" if mode.startswith("parse") else "t32_cmm_commands"
+            result = {"tools": [{"name": name, "inputSchema": {"type": "object"}}]}
+            if mode.startswith("commands"):
+                result["tools"].append({"name": "t32_cmm_validate", "inputSchema": {"type": "object"}})
+        if mode.startswith("source") or mode.startswith("query"):
+            name = "source_open" if mode.startswith("source") else "lsp_type_at"
+            result = {"tools": [{"name": name, "inputSchema": {"type": "object"}}]}
+    if method == "tools/call":
+        if mode.startswith("parse"):
+            payload = {"node_count": 2, "error_count": 0, "errors": []}
+            if mode == "parse-empty": payload["node_count"] = 0
+            result = {"content": [{"type": "text", "text": json.dumps(payload)}]}
+            if not message["params"]["arguments"]:
+                result = {"isError": True, "content": [{"type": "text", "text": "ERROR -32602: Missing source"}]}
+        else:
+            result = {"content": [{"type": "text", "text": json.dumps({"count": 1, "commands": [{"name": "ENDDO"}]})}]}
+            if mode == "commands-error": result["isError"] = True
+        if message["params"]["name"] == "t32_cmm_validate":
+            payload = {"classification": "needs_manual_rewrite", "finding_count": 1,
+                       "findings": [{"command": "DIALOG.OK", "severity": "BLOCK"}]}
+            result = {"content": [{"type": "text", "text": json.dumps(payload)}]}
+        if mode.startswith("source"):
+            from pathlib import Path
+            source = Path(message["params"]["arguments"]["path"]).read_text(encoding="utf-8")
+            if mode == "source-truncated": source = source[:3]
+            payload = {"status": "ok", "mode": "raw", "source_text": source,
+                       "provider_level": "L0", "snapshot_id": "fixture-snapshot"}
+            result = {"content": [{"type": "text", "text": json.dumps(payload)}]}
+        if mode.startswith("query"):
+            result = {"content": [{"type": "text", "text": "Type: " + ("i64" if mode == "query" else "text")}]}
     reply = {"jsonrpc": "2.0", "id": message["id"], "result": result}
     if method == "phase4/unknown-method" and mode != "bad-negative":
         reply = {"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32601}}
     if mode == "crash": sys.exit(7)
     body = json.dumps(reply).encode()
-    if mode == "lsp":
+    if mode.startswith("lsp"):
         sys.stdout.buffer.write(b"Content-Length: " + str(len(body)).encode() + b"\\r\\n\\r\\n" + body)
     else: sys.stdout.buffer.write(body + b"\\n")
     sys.stdout.buffer.flush()
@@ -42,7 +75,7 @@ while True:
 
 
 class ProtocolAcceptanceTests(unittest.TestCase):
-    def exercise(self, mode, kind="mcp"):
+    def exercise(self, mode, kind="mcp", profile="baseline"):
         real_popen = subprocess.Popen
         with tempfile.TemporaryDirectory() as directory:
             fixture = pathlib.Path(directory) / "server.py"
@@ -50,13 +83,20 @@ class ProtocolAcceptanceTests(unittest.TestCase):
             def launch(args, **kwargs):
                 return real_popen([sys.executable, str(fixture), mode], **kwargs)
             with patch.object(acceptance.subprocess, "Popen", side_effect=launch):
-                return acceptance.protocol(fixture, kind, 3)
+                return acceptance.protocol(fixture, kind, 3, profile)
 
     def test_mcp_held_open_roundtrip(self):
         self.assertEqual(self.exercise("valid"), 4)
 
     def test_lsp_framing_and_shutdown(self):
         self.assertEqual(self.exercise("lsp", "lsp"), 3)
+
+    def test_cmm_lsp_resolves_opened_document_label(self):
+        self.assertEqual(self.exercise("lsp-symbols", "lsp", "cmm_lsp"), 4)
+
+    def test_cmm_lsp_cannot_pass_with_empty_symbols(self):
+        with self.assertRaisesRegex(AssertionError, "opened label"):
+            self.exercise("lsp", "lsp", "cmm_lsp")
 
     def test_empty_inventory_fails(self):
         with self.assertRaisesRegex(AssertionError, "tools inventory"):
@@ -69,6 +109,34 @@ class ProtocolAcceptanceTests(unittest.TestCase):
     def test_process_crash_fails(self):
         with self.assertRaises(EOFError):
             self.exercise("crash")
+
+    def test_cmm_parse_and_missing_argument_roundtrip(self):
+        self.assertEqual(self.exercise("parse", profile="t32_lsp_mcp"), 6)
+
+    def test_cmm_parse_cannot_pass_with_no_syntax_nodes(self):
+        with self.assertRaisesRegex(AssertionError, "no syntax nodes"):
+            self.exercise("parse-empty", profile="t32_lsp_mcp")
+
+    def test_offline_command_lookup_roundtrip(self):
+        self.assertEqual(self.exercise("commands", profile="t32_mcp"), 6)
+
+    def test_tool_error_cannot_pass_as_command_result(self):
+        with self.assertRaisesRegex(AssertionError, "tool error"):
+            self.exercise("commands-error", profile="t32_mcp")
+
+    def test_source_open_reads_exact_fixture(self):
+        self.assertEqual(self.exercise("source", profile="simple_mcp_server"), 5)
+
+    def test_source_open_cannot_pass_with_truncated_content(self):
+        with self.assertRaisesRegex(AssertionError, "changed or truncated"):
+            self.exercise("source-truncated", profile="simple_mcp_server")
+
+    def test_language_query_resolves_return_type(self):
+        self.assertEqual(self.exercise("query", profile="simple_lsp_mcp_server"), 5)
+
+    def test_language_query_cannot_pass_with_wrong_type(self):
+        with self.assertRaisesRegex(AssertionError, "resolve i64"):
+            self.exercise("query-wrong", profile="simple_lsp_mcp_server")
 
     def test_source_wrapper_is_rejected_with_failure_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
