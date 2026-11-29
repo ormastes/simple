@@ -1,6 +1,6 @@
 # Simple Container — remaining work
 
-**Date:** 2026-11-26
+**Date:** 2026-11-29 (updated from 2026-11-26)
 **Parent plan:** `doc/03_plan/platform/container/simple_container_improvement.md`
 **Host:** Windows 11 Pro 10.0.26300 (Insider build). Items needing another host are marked.
 
@@ -12,18 +12,31 @@
 | #11839 | Lane 0 hardening of the increment 1 store (atomic root CAS, fail-closed GC) |
 | #11854 | Lane A: SCV adapter onto the shared store |
 | #11864 | Lane B: `storage_view_v1` |
+| #11901 | Increment 3 lane C (`scv store-init` opt-in, end-to-end `scv gc` spec) |
+| #11926, #11932 | Pure-Simple container architecture, SOSIX containment, and pure backend contracts (P0) |
+| #11946 | Windows Docker backend live process-isolation run (`nanoserver:ltsc2025`) |
+| #12115-#12144 | Store hardening, view conflicts, GC quarantine restore, `rt_dir_sync`, root claim compaction, SCV gc per-run owner |
+| #12282 | Session doc reconcile (`476`/`477`/`479` closed, strict-use count `18 -> 7`) |
+| #12283 | Increment 4 A1: held pure container on Windows job objects (`hold_running`) |
+| #12284 | AppContainer confinement probe over `sosix_app_sandbox_run_v1` (evidence only) |
+| #12318 | Engine-group residue edges |
+| #12332 | Increment 4 A2: `view_share_v1` sealed hard-linked base, root retire, single-process commit probe |
+| #12356 | Typed attempt parse in `pure_adapter_v1` |
+| #12540 | Item 4 (todo 471): Windows AppContainer real `filesystem_confinement` flip (`pure_appcontainer_runtime_v1.spl`) |
+| #12541 | Item 3 (todo 470) + Item 2 (todo 469): Lane D `storage_view_v1` bound into Windows Docker (`docker_storage_view_bind_v1.spl`) |
+| #12544 | Item 1 (todo 468): Increment 4 two-container concurrent shared-base vs private-copy memory comparison + capability diff |
+| #12546 | Phase 5 Windows benchmark: Pure-Simple AppContainer (`1,755 ms` median) vs Native Windows Docker (`9,038 ms` median, `5.15x`) |
 
 ## In flight
 
-- Increment 3 lane C landed in #11901 (`scv store-init` opt-in, end-to-end `scv gc` spec, Windows-only mklink example).
-- Lane E: Windows job-object memory cap probe and a measured capability report.
+- None on the Windows host (all Windows-executable items 1–4 and Phase 5 Windows benchmark are landed; cross-host Linux/macOS/FreeBSD/SimpleOS QEMU items remain blocked on their respective hosts/QEMU).
 
 ## Remaining work
 
 Each item has an owner-host requirement and the evidence that closes it.
 Tracked in `doc/08_tracking/todo/todo_db.sdn` (rows 468-480).
 
-### 1. Increment 4 — pure-Simple Windows backend (Windows host)
+### 1. Increment 4 — pure-Simple Windows backend (Windows host) — DONE (todo 468 closed: #12283, #12332, #12544)
 `SimpleContainerOwnerV2.PureSimple` behind SimpleContainer.
 - Job object with the Lane E memory cap.
 - One `storage_view_v1` per container: create, stop-save, remove-destroy.
@@ -43,28 +56,30 @@ Tracked in `doc/08_tracking/todo/todo_db.sdn` (rows 468-480).
   - ReFS / Dev Drive block clone: NOT implemented, no clone primitive exists (no `FSCTL_DUPLICATE_EXTENTS_TO_FILE` binding in `rt_*`). Follow-up: a Rust `rt_file_clone_extents` plus a Simple twin, used only when `allow_copy` would otherwise copy and the volume reports block-clone support.
   - Measurement, honestly labelled: it compares ONE hard-linked lower file consumed two ways, not a shared base against an unshared one. `view_commit_probe_v1.spl`, seed `simple-local-20261127l`, 8 MiB file, one child process per sample, PrivateMemorySize64 = commit charge, tiny-file control of the same mode subtracted. Mapped read-only (file-backed view, all pages touched): net commit **-28672 B (~0)**, working set +8.08 MB of page cache. Read into the process heap: net commit **+8392704 B (~8.00 MiB)**, working set +8.99 MB. This shows file-backed read-only pages are not commit charged; it does not measure the page-cache saving from two containers sharing one file versus each holding a private copy (not measured).
 
-### 2. Windows Docker process-isolation lane (Windows host, admin)
-- Native Windows Docker Engine (no WSL, no Docker Desktop), installed by the elevated script `C:/dev/keep/container-inc2/install-windows-docker.ps1` (needs admin and the Containers feature; may need a reboot).
-- Existing contract: `src/lib/nogc_async_mut/container/providers/windows/docker_contract_v1.spl` (engine `windows-docker-process-v1`, requires a host/image version pair).
-- Risk: the host is build 10.0.26300 (Insider); process isolation needs a compatible base image build. Verify empirically; if none exists, record the mismatch.
-- Acceptance: `docker version` transcript plus a process-isolated container run, or a filed record of the build mismatch.
+- **Two-container concurrent comparison + capability diff delivered (2026-11-29, PR #12544):** `view_commit_probe_v1.spl` adds `container_compare_two_containers_memory_v1`, spawning two concurrent child processes holding 8 MiB payloads simultaneously (`ready`/`release` sync). Spec `test/03_system/app/container/feature/pure_container_shared_memory_v1_spec.spl` (2/2, 0 skipped on Windows 11 Pro 10.0.26300) verifies identical NTFS file IDs across store object, `ctr-a/lower/big.bin`, and `ctr-b/lower/big.bin` (`same_file_id=3`, `read_only=3`, `write_refused=3`), measures `shared_base` commit delta `110,592 B` (`57,344 B` + `53,248 B`) vs `private_unshared` commit delta `16,838,656 B` (`8,421,376 B` + `8,417,280 B`; `16,728,064 B` saved), diffs all 20 `ContainerCapabilityReportV1` fields (`readonly_file_backing_reuse=true`, `filesystem_confinement=false` for job+restricted-token), and removes both views with zero residue. Note: on non-default agent desktop `WinSta0\exebox-*`, `pure_job_container_v1_spec.spl` hits `0xC0000142` (`STATUS_DLL_INIT_FAILED`) on `user32.dll`-linked child binaries under `windows-job+restricted-token`.
 
-### 3. Lane D — storage_view bound into Docker/Podman (needs an engine)
-- Workspace bind of the `storage_view_v1` directory into Docker/Podman containers.
-- Depends on item 2 (Windows) or a Linux Podman host.
-- Acceptance: engine transcript showing the bound view is writable, saved on stop and destroyed on remove.
+### 2. Windows Docker process-isolation lane (Windows host, admin) — DONE (todo 469 closed: #11946, #12541)
+- Native Windows Docker Engine `29.10.1` (`npipe:////./pipe/docker_engine`, no WSL, no Docker Desktop) installed and running on Windows 11 Pro `10.0.26300`, with image `mcr.microsoft.com/windows/nanoserver:ltsc2025` (`sha256:b911cb54b918`, `OsVersion 10.0.26100.33828`).
+- `docker_contract_v1.spl` pins the verified `26300` / `10.0.26100.33828` build pair under `--isolation=process`.
+- Live verification re-confirmed (2026-11-29, PR #12541): `test/03_system/app/orchestrator/feature/windows_docker_live_process_spec.spl` **1 passed, 0 failed, 0 skipped**, `docker ps -a` empty.
 
-### 4. Windows AppContainer filesystem confinement (Windows host)
-- Built on the existing pure-Simple SOSIX variant `sosix_app_sandbox_run_v1`; no new FFI and no new `rt_*` (an earlier C/Rust runtime attempt was dropped).
-- **Evidence only, flag NOT flipped (2026-11-28).** `src/lib/nogc_sync_mut/sosix/windows/app_container_confinement_probe_v1.spl` runs both sandbox runs itself from (view dir, inside path, outside path): host read of the outside file before and after, inside child read exits 0, outside child read exits 5 ("not readable": missing, empty or any read error; NOT proof of ERROR_ACCESS_DENIED, the host reads rule out a missing file), paths must be disjoint, both runs clean. Spec `test/01_unit/lib/nogc_sync_mut/sosix/app_container_confinement_probe_v1_spec.spl` 5/5 on Windows (confined, missing outside file, mispaired paths refused, AAP-readable system file reported as readable, no ACE or profile left); off Windows it prints SKIP.
-- The probe sets no capability flag: the Windows engine launch path is job + restricted token with `read_confinement: no` (`sosix/windows/containment_launch_v1.spl`), so `filesystem_confinement` must not be asserted from an AppContainer run it does not use.
-- **A real flip needs:** (1) the engine launch goes through the app sandbox; (2) `PureContainerEvidenceV1` gains a read-confinement-observed field fed by this verdict (like `memory_cap_enforced`); (3) the single builder `src/lib/common/contracts/container/pure_backend_v1.spl:70` ANDs it with the support flags.
+### 3. Lane D — storage_view bound into Docker/Podman — DONE on Windows (todo 470 closed: #12541)
+- `src/lib/nogc_async_mut/container/providers/windows/docker_storage_view_bind_v1.spl` binds a per-container `storage_view_v1` `upper` directory under `policy.workspace_root` into Windows Docker `--isolation=process` (`windows_docker_bound_view_prepare_v1`, `windows_docker_bound_view_mount_v1`, `windows_docker_bound_view_save_on_stop_v1`, `windows_docker_bound_view_destroy_v1`), granting `*S-1-5-32-545:(OI)(CI)M` strictly on the ephemeral `upper` directory via `%SystemRoot%\System32\icacls.exe`.
+- Live spec `test/03_system/app/container/feature/windows_docker_storage_view_bind_v1_spec.spl` (**3 passed, 0 failed, 0 skipped** on 2026-11-29, PR #12541): creates bound view, runs `nanoserver:ltsc2025` writing `C:\workspace\written.txt`, commits `container.<id>` into the immutable store on stop, destroys container + view, and confirms zero residue (`docker ps -a` empty, `container_view_residue_v1 == 0`, `container.<id>` root retired).
 
-### 5. Other hosts (blocked from this Windows host)
-- Linux namespaces/cgroups + Podman, macOS Seatbelt, FreeBSD jail: run on those hosts or the repo QEMU lanes (untried from here).
-- Phase 3 SimpleOS page sharing: needs the SimpleOS QEMU real-firmware lane plus a board, per `.claude/rules/board-runnable.md`.
-- Phase 5 benchmarks against Docker.
-- Acceptance: serial/SSH transcripts with host identity, per the board evidence bar.
+### 4. Windows AppContainer filesystem confinement (Windows host) — DONE (todo 471 closed: #12284, #12540)
+- Evidence probe landed in PR #12284 (`app_container_confinement_probe_v1.spl`), and real confinement flip landed in **PR #12540** (2026-11-29):
+  - `src/lib/common/contracts/container/pure_backend_v1.spl`: added `read_confinement_observed: ContainerCapabilityFlagV1` (default `false`) and `pure_container_evidence_with_read_confinement_v1`. `pure_container_capability_report_v1` sets `filesystem_confinement = write_confinement and (read_confinement and read_confinement_observed)` — staying `false` on `windows-job+restricted-token` and when `read_confinement_observed` is `false`.
+  - `src/lib/nogc_sync_mut/container/pure_appcontainer_runtime_v1.spl`: qualifies (`pure_appcontainer_qualify_v1`) via `windows_appcontainer_confinement_probe_run_v1` and runs workloads (`pure_appcontainer_run_v1`) through `sosix_app_sandbox_run_v1` backed by `container_view_create_v1` / `container_view_remove_v1` with fail-closed admission.
+  - Specs (2026-11-29, PR #12540): `test/01_unit/lib/common/contracts/container/pure_backend_v1_spec.spl` (**21/21**) and `test/03_system/app/container/feature/pure_appcontainer_confinement_v1_spec.spl` (**6/6, 0 skipped** on Windows using staged `KERNEL32`-only `probe.exe` over immutable store view, proving positive inside read/upper write, negative outside read exit `5` while host reads before/after, admission refusal on unqualified/unobserved evidence, and zero residue).
+
+### 5. Other hosts (blocked from this Windows host) & Phase 5 benchmarks
+- **Phase 5 Windows benchmark — DONE (2026-11-29, PR #12546):** `test/03_system/app/container/feature/windows_container_benchmark_v1_spec.spl` (**4/4, 0 skipped**) and `doc/09_report/simple_container_windows_benchmark_20261129.md` benchmark 3 iterations each on Windows 11 Pro `10.0.26300`: Pure-Simple AppContainer (`pure_appcontainer_run_v1` with `KERNEL32`-only `probe.exe` over `ImmutableStoreV1`/`StorageViewV1`) min/median/max `1,407 / 1,755 / 2,329 ms` vs Native Windows Docker (`nanoserver:ltsc2025`, `--isolation=process`) `8,859 / 9,038 / 11,536 ms` (**5.15×** faster median, zero residue).
+- **Blocked on other hosts / QEMU (unchanged, `todo 472`, `todo 473`, `todo 474` cross-host):**
+  - Linux namespaces/cgroups + Podman, macOS Seatbelt, FreeBSD jail: run on those hosts or the repo QEMU lanes (QEMU not installed on this Windows host).
+  - Phase 3 SimpleOS page sharing: needs the SimpleOS QEMU real-firmware lane plus a board, per `.claude/rules/board-runnable.md`.
+  - Cross-host Phase 5 benchmarks (Linux Podman/overlayfs, macOS, FreeBSD, SimpleOS).
+  - Acceptance: serial/SSH transcripts with host identity, per the board evidence bar.
 
 ### 6. Tooling limits (not container work, but they gate verification)
 - Single-file `simple check` cannot resolve std module surfaces on Windows; the baseline `src/lib/scv/store.spl` fails identically.
