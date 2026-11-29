@@ -366,6 +366,46 @@ fn pa_close_src() -> text:
         ""
     ].join("\n")
 
+# `@cost(...)` lines in each spelling the contract parser reads. Only c_const
+# (a constant work bound over a loop) and c_lin (a constant io bound) leave
+# an unproved contract.
+fn pa_cost_src() -> text:
+    [
+        "@cost(work: \"O(1)\")",
+        "fn c_const(items: [i64]) -> i64:",
+        "    var t = 0",
+        "    for x in items:",
+        "        t = t + x",
+        "    t",
+        "",
+        "@cost(work: \"O(n^2)\", strict = true)",
+        "fn c_quad(items: [i64]) -> i64:",
+        "    items.len()",
+        "",
+        "@cost(work: \"O(n log n)\", regime: expected)",
+        "fn c_nlogn(items: [i64]) -> i64:",
+        "    items.len()",
+        "",
+        "@cost(work: \"linear\")",
+        "@cost(alloc_bytes: \"O(1)\")",
+        "@cost(alloc: \"O(1)\")",
+        "@cost(io: \"O(1)\")",
+        "fn c_lin(items: [i64]) -> i64:",
+        "    items.len()",
+        "",
+        "@cost(work: \"weird\")",
+        "fn c_odd(items: [i64]) -> i64:",
+        "    items.len()",
+        "",
+        "@cost(max_degree: 0)",
+        "@cost(max_degree: 1)",
+        "@cost(max_degree: 2)",
+        "@cost(max_degree: 7)",
+        "fn c_deg(items: [i64]) -> i64:",
+        "    items.len()",
+        ""
+    ].join("\n")
+
 # One function `g` and top-level statements; `last` is the final statement.
 fn pa_top_src(last: text) -> text:
     [
@@ -738,6 +778,22 @@ describe "findings kept from the HIR pipeline":
         clear_perf_module_snapshots_v1()
         val without = collect_perf_profile_findings_with_hook_v1("pa_deep.spl", pa_tiny_src(), PerfLintProfile.PerfDeep, None)
         expect(pa_codes(without).contains("PERF-ANALYSIS-001")).to_equal(false)
+
+    it "passes the @cost contracts of each function to its pipeline run":
+        # @req REQ-PA-C09
+        # @capture(statistics): contract finding ids of the @cost file
+        step("Analyse functions declaring constant, quadratic, n log n, linear, unparsed and max_degree bounds")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pa_cost.spl", pa_cost_src(), PerfLintProfile.Perf)
+        var contract_ids: [text] = []
+        for f in findings:
+            if f.rule_code.starts_with("PERF-CONTRACT-"):
+                contract_ids.push(f.stable_occurrence_id)
+        expect(contract_ids).to_equal([
+            "PERF-CONTRACT-002@pa_cost.spl#c_const",
+            "PERF-CONTRACT-002@pa_cost.spl#c_lin"
+        ])
+        expect(pa_find(findings, "PERF-CONTRACT-002@pa_cost.spl#c_lin").unwrap().message).to_contain("io_calls")
 
     it "keeps both the lazy-view allocation and cost findings":
         # @req REQ-PA-C11
