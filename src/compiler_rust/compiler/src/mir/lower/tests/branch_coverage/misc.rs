@@ -243,8 +243,7 @@ fn for_in_with_array_literal() {
 
 #[test]
 fn return_err_value() {
-    let src =
-        "enum Result:\n    Ok(i64)\n    Err(i64)\n\nfn test() -> i64:\n    var r = Result.Err(42)\n    return 0\n";
+    let src = "fn test() -> i64:\n    var r: Result<i64, i64> = Err(42)\n    return 0\n";
     let _ = try_compile_to_mir(src);
 }
 
