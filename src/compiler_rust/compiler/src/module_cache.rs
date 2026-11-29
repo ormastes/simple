@@ -1111,6 +1111,7 @@ pub fn cache_module_definitions(
     classes: &HashMap<String, Arc<ClassDef>>,
     functions: &HashMap<String, Arc<FunctionDef>>,
     enums: &HashMap<String, Arc<EnumDef>>,
+    declares_class: impl Fn(&str) -> bool,
 ) {
     let key = normalize_path_key(path);
     trace!(path = ?key, classes = classes.len(), functions = functions.len(), enums = enums.len(), "Caching module definitions");
@@ -1118,8 +1119,14 @@ pub fn cache_module_definitions(
         cache.borrow_mut().insert(key.clone(), classes.clone());
     bump_registry_generation();
     });
+    // Only a class this module DECLARES makes it an owner. Its table also
+    // carries classes it merely re-exports (an `__init__.spl` bare `export
+    // Name` of a sibling); counting those made the declaring sibling, when
+    // evaluated later, the "second owner" of its own class and renamed it to
+    // an owner-exact symbol no scope table held ("class `__spl_flat_..._Name`
+    // not found in this scope").
     let owner = key.to_string_lossy();
-    for name in classes.keys() {
+    for name in classes.keys().filter(|name| declares_class(name)) {
         note_class_owner(name, &owner);
     }
     MODULE_FUNCTIONS_CACHE.with(|cache| {
