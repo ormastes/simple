@@ -146,11 +146,37 @@ packaging when compiled by itself. Packaging then rejected the host COFF
 object because the SMF route requires ELF. The standalone result leaves the
 multi-file worker failure open.
 
+The final local retry selected streaming surfaces and an enforced 16 GiB
+process-tree cap. Compiler startup reported 17,772 MiB of headroom against its
+24,576 MiB reserve and exited with status 3 before compiling. The reserve and
+earlier cache were preserved. The hosted run supplies the remaining evidence
+for the Windows producer route.
+
 The hosted Windows rung-1 job from the loader-fix branch reached native
 linking and reported only the missing `data_read_le_v1` symbol. The release
-already includes the decoder fix in `f05771221e9`. The next Windows rung-1
-run uses release revision `0aa0b74577b` with publishing disabled.
-Require its runnable artifact and producer evidence before using it to qualify
-the Phase 3 XRay image or the Phase 4 DLL layout.
+already includes the decoder fix in `f05771221e9`. The Windows rung-1 run
+on `0aa0b74577bfd51f17b0a0787c80e0fda8b4880b` passed native linking and
+Hello execution, then uploaded artifact `15316750124` with publishing disabled.
+The downloaded Phase 1 executable SHA-256 is
+`4c91e82714c0c54676303f288e54849d98bd45db69085d23f7914947e00808db`.
+The current release has compiler changes after this revision. Use the matching
+checkout for the Phase 2 handoff. Phase 3 XRay and the Phase 4 DLL layout remain
+qualification requirements.
 [Loader-fix job](https://github.com/ormastes/simple/actions/runs/46266219247/job/141356671281)
 [Release verification run](https://github.com/ormastes/simple/actions/runs/46271894625)
+
+For the local Phase 2 handoff, the matching checkout required four tracked
+Trace32 source aliases to be materialized as Windows directory symlinks. The
+resolver reached its Hello probe after that repair. The probe's file worker
+reported one claimed unit and blocked linking because it could not be reaped.
+The retry uses the ladder's whole-program setting for that one-file probe and
+has reached native runtime C compilation. Phase 2 qualification requires a
+linked successor and a separate Hello execution receipt from that successor.
+
+The Windows provider validation run uses commit
+`f87df1da9dac6d10ad4f20ede3fa160275ba2dfc`, which includes the HIP provider.
+The subsequent VHDL change `6949ca75cc7` adds full-catalog DLL compilation and
+returns the strict HWIR provenance for host verification. The public API guard
+passed for the VHDL change. Both provider changes still require runtime DLL
+admission evidence from the native Phase 4 build.
+[Provider validation run](https://github.com/ormastes/simple/actions/runs/46281577734)
