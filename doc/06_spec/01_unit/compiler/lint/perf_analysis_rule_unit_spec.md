@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 31 | 31 | 0 | 0 |
+| 33 | 33 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -647,6 +647,41 @@ expect(pa_find(findings, "PERF-FIX-001:seeded_builder:32").?).to_equal(false)
 </details>
 
 <details>
+<summary>Advanced: refuses the rewrite when the typed-HIR loop body is not a positional push</summary>
+
+#### refuses the rewrite when the typed-HIR loop body is not a positional push
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Analyse named, whose map loop pushes with a named argument, under perf-fast
+   - Expected: fix.? is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 8 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PA-S06
+step("Analyse named, whose map loop pushes with a named argument, under perf-fast")
+clear_perf_module_snapshots_v1()
+val findings = collect_perf_profile_findings_v1("pa_named.spl", pa_named_src(), PerfLintProfile.PerfFast)
+val fix = pa_find(findings, "PERF-FIX-001:named:2")
+expect(fix.?).to_equal(true)
+expect(fix.unwrap().message).to_contain("(S06)")
+expect(fix.unwrap().message).to_contain("unknown callback runtime effect blocks safe conversion (S11)")
+```
+
+</details>
+
+
+</details>
+
+<details>
 <summary>Advanced: judges a second loop on a shadowed builder by its own loop, never by the first pair</summary>
 
 #### judges a second loop on a shadowed builder by its own loop, never by the first pair
@@ -764,6 +799,40 @@ expect(contract_ids).to_equal([
     "PERF-CONTRACT-002@pa_cost.spl#c_lin"
 ])
 expect(pa_find(findings, "PERF-CONTRACT-002@pa_cost.spl#c_lin").unwrap().message).to_contain("io_calls")
+```
+
+</details>
+
+#### reads every bound spelling and keeps the line-scan cost finding only where the typed HIR has none
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Analyse functions declaring 1, constant, O(n*n), quadratic, O(n*log(n)), nlogn, O(n) and an unquoted @cost
+   - Expected: contract_ids equals `[]`
+- The lookup over a call result is reported by the line scan; the typed-HIR one is not repeated
+   - Expected: pa_cost_ids(findings) equals `["t2:PERF-COST-001", "PERF-COST-001@pa_cost2.spl#t1/24"]`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 11 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PA-C09
+step("Analyse functions declaring 1, constant, O(n*n), quadratic, O(n*log(n)), nlogn, O(n) and an unquoted @cost")
+clear_perf_module_snapshots_v1()
+val findings = collect_perf_profile_findings_v1("pa_cost2.spl", pa_cost2_src(), PerfLintProfile.Perf)
+var contract_ids: [text] = []
+for f in findings:
+    if f.rule_code.starts_with("PERF-CONTRACT-"):
+        contract_ids.push(f.stable_occurrence_id)
+expect(contract_ids).to_equal([])
+step("The lookup over a call result is reported by the line scan; the typed-HIR one is not repeated")
+expect(pa_cost_ids(findings)).to_equal(["t2:PERF-COST-001", "PERF-COST-001@pa_cost2.spl#t1/24"])
 ```
 
 </details>
@@ -1175,8 +1244,8 @@ expect(parse_git_status_changed_spl_files_v1(porcelain)).to_equal([
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 31 |
-| Active scenarios | 31 |
+| Total scenarios | 33 |
+| Active scenarios | 33 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
