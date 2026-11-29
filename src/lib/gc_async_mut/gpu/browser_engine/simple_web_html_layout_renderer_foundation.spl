@@ -1530,6 +1530,25 @@ fn _html_in_preformatted(nodes: [HNode], parent: i32) -> bool:
         p = nodes[p].parent
     false
 
+# Trim ASCII whitespace only. `text.trim()` is Unicode-aware and strips
+# U+00A0 (&nbsp;), which HTML treats as ordinary non-collapsible content.
+# ASCII whitespace is one byte and never a UTF-8 continuation byte, so a byte
+# scan from each end stops at the first non-space codepoint.
+fn _html_trim_ascii(s: text) -> text:
+    val n = s.byte_len()
+    var a = 0
+    var b = n
+    while a < b and _html_is_ascii_ws(s.substring(a, a + 1)):
+        a = a + 1
+    while b > a and _html_is_ascii_ws(s.substring(b - 1, b)):
+        b = b - 1
+    if a == 0 and b == n:
+        return s
+    s.substring(a, b)
+
+fn _html_is_ascii_ws(ch: text) -> bool:
+    ch == " " or ch == "\t" or ch == "\n" or ch == "\r" or ch == "\x0c"
+
 # The spaces of whitespace-only text after an element: one per space or tab
 # in the source, at least one (a newline alone is one space).
 fn _html_ws_spaces(raw: text) -> text:
@@ -1601,7 +1620,7 @@ fn _parse_html_with_limits(
         if flat.parent >= 0:
             prev_child_tag[flat.parent] = flat.tag
         if flat.tag == "#text":
-            val trimmed = flat.text_data.trim()
+            val trimmed = _html_trim_ascii(flat.text_data)
             # Whitespace after an element is kept as one collapsible space:
             # between inline-level boxes it is one (`<canvas></canvas>\n<svg>`
             # puts 4.45px between them in Chrome). Whether it renders at all
@@ -1627,7 +1646,7 @@ fn _parse_html_with_limits(
                     val previous_index = nodes.len() - 1
                     var previous = nodes[previous_index]
                     previous.text_data = previous.text_data + text_data
-                    previous.text_trimmed = previous.text_data.trim()
+                    previous.text_trimmed = _html_trim_ascii(previous.text_data)
                     nodes[previous_index] = previous
                     flat_to_hnode[i] = previous_index
                 else:
@@ -2937,6 +2956,24 @@ pub fn spaced_advances_milli(advances: [i32], cps: [i64], letter_milli: i32, wor
         out.push(a.to_i32())
         i = i + 1
     out
+
+# Exact milli-px that letter- and word-spacing add to a run, by the rule of
+# `spaced_advances_milli`: letter-spacing after every codepoint (the last one
+# included, as in Chrome 159) except an Arabic-script unit, word-spacing after
+# each space. `ABC` with `letter-spacing:1.3px` is 3900.
+# reason: codepoint table and CSS spacing in milli-px, as spaced_advances_milli; no domain type exists for them.
+# @allow(primitive_api)
+pub fn spaced_extra_milli(cps: [i64], letter_milli: i32, word_milli: i32) -> i64:
+    val no_gap = _letter_gap_skipped(cps)
+    var extra: i64 = 0
+    var i = 0
+    while i < cps.len():  # cpu-lane-loop-ok: one pass over one text line's codepoints; bound is its codepoint count
+        if i >= no_gap.len() or not no_gap[i]:
+            extra = extra + letter_milli.to_i64()
+        if _is_spacing_whitespace(cps[i]):
+            extra = extra + word_milli.to_i64()
+        i = i + 1
+    extra
 
 # Parse a positive CSS `<number>` (integer or decimal, e.g. `0.7`, `.7`, `1`) into
 # micro-units (1_000_000 == 1.0). Returns 0 for non-positive or malformed tokens.

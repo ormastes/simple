@@ -229,7 +229,7 @@ fn attr_present(inner: text, name: text) -> bool:
 # scans use, and answers whether any of the five names can possibly be found.
 #
 # Conservative by construction: a `false` answer means no scan for
-# hidden/bgcolor/width/height/align can match a token start, so all six
+# hidden/bgcolor/width/height/align/dir can match a token start, so all
 # lookups would have returned nothing. It never suppresses a real match.
 # reason: moved verbatim from simple_web_html_layout_renderer_foundation.spl by the parser-input split; signature unchanged
 # @allow(primitive_api)
@@ -264,7 +264,8 @@ pub fn html_has_presentational_attr(inner: text) -> bool:
                 _html_attr_name_at(ib, inner_len, i, "bgcolor") or
                 _html_attr_name_at(ib, inner_len, i, "width") or
                 _html_attr_name_at(ib, inner_len, i, "height") or
-                _html_attr_name_at(ib, inner_len, i, "align")
+                _html_attr_name_at(ib, inner_len, i, "align") or
+                _html_attr_name_at(ib, inner_len, i, "dir")
             ):
                 return true
         i = i + 1
@@ -1177,12 +1178,29 @@ fn parse_scale_pct(raw: text) -> i32:
     val t = raw.trim().lower()
     if t.len() == 0 or t == "none":
         return 100
-    val v = parse_int(t)
-    if v <= 0:
+    # First number, decimals kept (Chrome 159: `scale:1.5` = `150%`). A second
+    # (y) value is ignored: the engine scales both axes by one factor.
+    var milli: i64 = 0
+    var place: i64 = 0
+    var i = 0
+    while i < t.len():
+        val ch = t.char_at(i)
+        if dec_val(ch) < 10:
+            val d = dec_val(ch).to_i64()
+            if place == 0:
+                milli = milli * 10 + d * 1000
+            elif place > 1:
+                place = place / 10
+                milli = milli + d * place
+        elif ch == "." and place == 0:
+            place = 1000
+        else:
+            break
+        i = i + 1
+    val pct = if t.contains("%"): (milli + 500) / 1000 else: (milli + 5) / 10
+    if pct <= 0:
         return 100
-    if t.contains("%"):
-        return v
-    v * 100
+    pct as i32
 
 fn parse_transform_scale_pct(raw: text) -> i32:
     val t = raw.trim().lower()
@@ -1904,9 +1922,11 @@ fn parse_line_height_value(raw: text) -> i32:
         if lh > 0:
             return lh
         return 0
-    val whole = parse_int(raw)
-    var mult10 = whole * 10
     val dot = find_from(raw, ".", 0)
+    # Whole part before the dot only (parse_int skips a leading dot: `.5`
+    # read as 5.5), as in parse_decimal_x10.
+    val whole = if dot >= 0: parse_int(raw.substring(0, dot)) else: parse_int(raw)
+    var mult10 = whole * 10
     if dot >= 0 and dot + 1 < raw.byte_len():
         val d1_ch = raw.substring(dot + 1, dot + 2)
         val d1 = if d1_ch >= "0" and d1_ch <= "9": parse_int(d1_ch) else: 0
@@ -1926,9 +1946,11 @@ fn parse_line_height_value(raw: text) -> i32:
 # line-height parser's precision. Trailing units (em/rem/%) are ignored because
 # parse_int stops at the first non-digit run.
 fn parse_decimal_x10(raw: text) -> i32:
-    val whole = parse_int(raw)
-    var m10 = whole * 10
     val dot = find_from(raw, ".", 0)
+    # The whole part is read before the dot only: parse_int skips a leading
+    # non-digit run, so `.1em` read its fraction digit as the whole (11, not 1).
+    val whole = if dot >= 0: parse_int(raw.substring(0, dot)) else: parse_int(raw)
+    var m10 = whole * 10
     if dot >= 0 and dot + 1 < raw.byte_len():
         m10 = whole * 10 + parse_int(raw.substring(dot + 1, dot + 2))
     m10

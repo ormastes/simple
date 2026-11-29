@@ -87,3 +87,12 @@ Verified on `origin/release/1.0.0` (Linux x86_64):
   pending (the available `stage2` binary is `simple-bootstrap` without `test`,
   and full bootstrap / Stage 3 CLI + Vulkan GUI capture are unavailable here).
   Status remains `fix-implemented-verification-pending`.
+
+## Verification note (2026-11-29, Linux x86_64)
+
+Re-verified on Linux x86_64 (`yoonnewxeon`):
+
+- `sh test/01_unit/scripts/linux_vulkan_renderdoc_reason_precedence_contract_test.shs`: `PASS: Linux Vulkan RenderDoc reason precedence` (rc=0)
+- `P3B_BIN compile test/03_system/check/linux_vulkan_renderdoc_reason_forwarding_spec.spl --format=smf`: exit 0 (`simple-bootstrap 1.0.0-rc.1`)
+
+Pure-Simple Stage 3 test daemon verification (`--timeout` + `SIMPLE_TIMEOUT_SECONDS`) and live Vulkan/RenderDoc GUI `.rdc` capture remain pending (only `simple-bootstrap` without `test` daemon subcommand is available here). Status stays `fix-implemented-verification-pending`.

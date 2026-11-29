@@ -1,0 +1,59 @@
+#!/bin/sh
+# Regression guard for setup_shs_pipefail_dash_abort_before_windows_guard_2026-09-13:
+# scripts/setup/setup.shs must run to completion under POSIX /usr/bin/dash (and sh)
+# on Linux without aborting on `set -o pipefail` before the Windows-only early-exit
+# guard in materialize-symlinks-windows.shs, and must generate the bin/ wrappers.
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+work=$(mktemp -d "${TMPDIR:-/tmp}/setup-shs-dash-test.XXXXXX")
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+
+mkdir -p "$work/bin" "$work/scripts/setup" "$work/scripts/lib" "$work/scripts/hooks" "$work/scripts/check" "$work/config" "$work/src"
+cp -r "$root/scripts/setup/"* "$work/scripts/setup/"
+cp -r "$root/scripts/lib/"* "$work/scripts/lib/"
+cp -r "$root/scripts/hooks/"* "$work/scripts/hooks/"
+cp -r "$root/scripts/check/"*.shs "$work/scripts/check/"
+cp -r "$root/config/"* "$work/config/"
+git -C "$work" init -q
+
+shell_bin="sh"
+if [ -x /usr/bin/dash ]; then
+    shell_bin="/usr/bin/dash"
+elif command -v dash >/dev/null 2>&1; then
+    shell_bin="dash"
+fi
+
+out=$(HOME="$work/home" "$shell_bin" "$work/scripts/setup/setup.shs" 2>&1) || {
+    echo "FAIL: setup.shs exited non-zero under $shell_bin: $out" >&2
+    exit 1
+}
+
+case "$out" in
+    *"Illegal option -o pipefail"*)
+        echo "FAIL: setup.shs hit pipefail error under $shell_bin: $out" >&2
+        exit 1
+        ;;
+esac
+
+case "$(uname -s 2>/dev/null || echo unknown)" in
+    MINGW*|MSYS*|CYGWIN*) : ;;
+    *)
+        case "$out" in
+            *"nothing to do on"*) : ;;
+            *)
+                echo "FAIL: setup.shs did not trigger Windows-only no-op guard: $out" >&2
+                exit 1
+                ;;
+        esac
+        ;;
+esac
+
+for w in simple_mcp_server simple_lsp_mcp_server t32_mcp_server t32_lsp_mcp_server; do
+    [ -x "$work/bin/$w" ] || {
+        echo "FAIL: setup.shs did not generate executable bin/$w" >&2
+        exit 1
+    }
+done
+
+echo "PASS: setup.shs completes cleanly under $shell_bin and generates bin/ wrappers"

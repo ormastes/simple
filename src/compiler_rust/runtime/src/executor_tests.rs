@@ -909,3 +909,101 @@ fn test_isolated_thread_runtime_heap_closure_stress() {
         rt_thread_free(handle);
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_darwin_native_address_is_code_mach_vm_submaps_and_data_rejection() {
+    // Mutable statics live in __DATA,__data / __DATA,__bss (unlike immutable
+    // `static`, which LLVM merges into __TEXT,__const).
+    static DATA: [AtomicI64; 2] = [AtomicI64::new(1), AtomicI64::new(2)];
+    static BSS: [AtomicI64; 2] = [AtomicI64::new(0), AtomicI64::new(0)];
+
+    unsafe {
+        let local_code = boxed_double as *const () as usize;
+        assert!(super::native_address_is_code(local_code));
+        assert!(!super::native_address_is_code(DATA.as_ptr() as usize));
+        assert!(!super::native_address_is_code(BSS.as_ptr() as usize));
+
+        // dyld shared cache entries live in nested VM submaps.
+        let shared_code = libc::dlsym(libc::RTLD_DEFAULT, b"puts\0".as_ptr() as *const libc::c_char) as usize;
+        let shared_data = libc::dlsym(libc::RTLD_DEFAULT, b"__stdoutp\0".as_ptr() as *const libc::c_char) as usize;
+        assert!(shared_code != 0);
+        assert!(shared_data != 0);
+        assert!(super::native_address_is_code(libc::puts as *const () as usize));
+        assert!(super::native_address_is_code(shared_code));
+        assert!(!super::native_address_is_code(shared_data));
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            let tag = 0x42usize << 56;
+            assert!(super::native_address_is_code(local_code | tag));
+            assert!(super::native_address_is_code(shared_code | tag));
+            assert!(!super::native_address_is_code((DATA.as_ptr() as usize) | tag));
+            assert!(!super::native_address_is_code(tag | 1));
+        }
+
+        assert!(!super::native_address_is_code(0));
+        assert!(!super::native_address_is_code(1));
+        assert!(!super::native_address_is_code(4095));
+
+        let page_size_l = libc::sysconf(libc::_SC_PAGESIZE);
+        assert!(page_size_l > 0);
+        let page_size = page_size_l as usize;
+
+        let map_exec = |bytes: usize| -> *mut libc::c_void {
+            let mut p = libc::mmap(
+                std::ptr::null_mut(),
+                bytes,
+                libc::PROT_READ | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            );
+            if p == libc::MAP_FAILED {
+                p = libc::mmap(
+                    std::ptr::null_mut(),
+                    bytes,
+                    libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                    libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
+                    -1,
+                    0,
+                );
+            }
+            p
+        };
+
+        let rw_page = libc::mmap(
+            std::ptr::null_mut(),
+            page_size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        );
+        assert!(rw_page != libc::MAP_FAILED);
+        assert!(!super::native_address_is_code(rw_page as usize));
+        assert_eq!(libc::munmap(rw_page, page_size), 0);
+        assert!(!super::native_address_is_code(rw_page as usize));
+
+        let rx_page = map_exec(page_size);
+        assert!(rx_page != libc::MAP_FAILED);
+        assert!(super::native_address_is_code(rx_page as usize));
+        assert_eq!(libc::mprotect(rx_page, page_size, libc::PROT_NONE), 0);
+        assert!(!super::native_address_is_code(rx_page as usize));
+        assert_eq!(libc::munmap(rx_page, page_size), 0);
+        assert!(!super::native_address_is_code(rx_page as usize));
+
+        // Unmap page 0 while page 1 stays RX so mach_vm_region_recurse advances past the gap.
+        let two_pages = map_exec(2 * page_size);
+        assert!(two_pages != libc::MAP_FAILED);
+        let page0 = two_pages as *mut u8;
+        let page1 = page0.add(page_size);
+        assert!(super::native_address_is_code(page0 as usize));
+        assert!(super::native_address_is_code(page1 as usize));
+        assert_eq!(libc::munmap(page0 as *mut libc::c_void, page_size), 0);
+        assert!(!super::native_address_is_code(page0 as usize));
+        assert!(super::native_address_is_code(page1 as usize));
+        assert_eq!(libc::munmap(page1 as *mut libc::c_void, page_size), 0);
+        assert!(!super::native_address_is_code(page1 as usize));
+    }
+}

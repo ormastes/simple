@@ -123,12 +123,14 @@ fn _apply_decls_without_grid_inner(
     var font_family_v = st.font_family
     var line_height_v = st.line_height_px
     var line_height_em_milli_v = st.line_height_em_milli
-    var width_v = st.width_px
+    # A previous block's scale / rotate resize is undone here and re-applied
+    # once below (Style.size_fold_*), so it never compounds.
+    var width_v = if st.size_fold_on: st.size_fold_w else: st.width_px
     # `width_milli` belongs to `width_v` as parsed; any later rewrite of
     # width_v (aspect-ratio, clip, transform scale) drops it to -1 below.
-    var width_parsed_v = st.width_px
+    var width_parsed_v = width_v
     var width_milli_v = st.width_milli
-    var height_v = st.height_px
+    var height_v = if st.size_fold_on: st.size_fold_h else: st.height_px
     var border_box_v = st.border_box
     var border_collapse_v = st.border_collapse
     var min_width_v = st.min_width_px
@@ -229,16 +231,19 @@ fn _apply_decls_without_grid_inner(
     var print_color_adjust_v = st.print_color_adjust
     var orphans_v = st.orphans
     var widows_v = st.widows
-    var position_relative_v = st.position_relative
+    # Undo the previous block's translation fold (Style.transform_fold_*):
+    # this block re-folds from the final transform, so an inline left / top
+    # never drops a class-rule translate and two blocks never add it twice.
+    var position_relative_v = st.position_relative and not st.transform_fold_promoted
     var position_absolute_v = st.position_absolute
     var position_sticky_v = st.position_sticky
     var position_fixed_v = st.position_fixed
-    var left_px_v = st.left_px
-    var top_px_v = st.top_px
+    var left_px_v = st.left_px - st.transform_fold_dx_px
+    var top_px_v = st.top_px - st.transform_fold_dy_px
     var right_px_v = st.right_px
     var bottom_px_v = st.bottom_px
-    var left_milli_v = st.left_milli
-    var top_milli_v = st.top_milli
+    var left_milli_v = st.left_milli - st.transform_fold_dx_milli
+    var top_milli_v = st.top_milli - st.transform_fold_dy_milli
     var right_milli_v = st.right_milli
     var bottom_milli_v = st.bottom_milli
     var left_pct_v = st.left_pct
@@ -1394,106 +1399,128 @@ fn _apply_decls_without_grid_inner(
         val normalized = transform_decl.trim().lower()
         if normalized != "":
             transform_raw_v = normalized
-        if (
-            position_sticky_v and
-            transform_decl.trim().lower() != "none"
-        ):
-            top_px_v = SIMPLE_WEB_STICKY_TOP_AUTO
-        else:
-            val translate_x = parse_transform_translate_x_milli(transform_decl, width_v)
-            val translate_y = parse_transform_translate_y_milli(transform_decl, height_v)
-            if translate_x != 0 or translate_y != 0:
-                val moved = _translated_insets(position_absolute_v, left_px_v, left_milli_v, top_px_v, top_milli_v, translate_x, translate_y)
-                left_px_v = moved[0]
-                left_milli_v = moved[1]
-                top_px_v = moved[2]
-                top_milli_v = moved[3]
-                if not position_absolute_v:
-                    if not position_relative_v:
-                        # A static box joins the relative lane only for its
-                        # translation: its own right / bottom stay ignored
-                        # (relative_offset_x / _y would subtract them).
-                        if right_px_v != -1 or right_pct_v != 0:
-                            right_px_v = 0
-                            right_milli_v = 0
-                            right_pct_v = 0
-                        if bottom_px_v != -1 or bottom_pct_v != 0:
-                            bottom_px_v = 0
-                            bottom_milli_v = 0
-                            bottom_pct_v = 0
-                    position_relative_v = true
-            val transform_scale_pct = parse_transform_scale_pct(
-                transform_decl
-            )
-            if transform_scale_pct != 100:
-                if width_v > 0:
-                    width_v = (width_v * transform_scale_pct) / 100
-                if height_v > 0:
-                    height_v = (height_v * transform_scale_pct) / 100
-            if (
-                parse_transform_rotate_quarter_turn(transform_decl) and
-                width_v > 0 and height_v > 0
-            ):
-                val old_width = width_v
-                width_v = height_v
-                height_v = old_width
     val translate_decl = decl_tbl_get_p(decl_tbl, decl_present, "translate")
     if translate_decl.len() > 0:
         val normalized = translate_decl.trim().lower()
         if normalized != "":
             translate_raw_v = normalized
-        if (
-            position_sticky_v and
-            translate_decl.trim().lower() != "none"
-        ):
+    # The translation folds into left / top from the FINAL transform /
+    # translate (this block's or one carried from an earlier block), against
+    # the insets with the earlier fold already undone; the fold is recorded
+    # below so the next block can undo it again.
+    val fold_left_px0 = left_px_v
+    val fold_left_milli0 = left_milli_v
+    val fold_top_px0 = top_px_v
+    val fold_top_milli0 = top_milli_v
+    var fold_promoted_v = false
+    var fold_applied_v = false
+    var transform_tx_v: i64 = 0
+    var transform_ty_v: i64 = 0
+    var translate_tx_v: i64 = 0
+    var translate_ty_v: i64 = 0
+    if position_sticky_v:
+        if transform_decl.len() > 0 and transform_decl.trim().lower() != "none":
             top_px_v = SIMPLE_WEB_STICKY_TOP_AUTO
-        else:
-            val individual_translate_x = parse_individual_translate_x_milli(
-                translate_decl, width_v
-            )
-            val individual_translate_y = parse_individual_translate_y_milli(
-                translate_decl, height_v
-            )
-            if individual_translate_x != 0 or individual_translate_y != 0:
-                val moved = _translated_insets(position_absolute_v, left_px_v, left_milli_v, top_px_v, top_milli_v, individual_translate_x, individual_translate_y)
-                left_px_v = moved[0]
-                left_milli_v = moved[1]
-                top_px_v = moved[2]
-                top_milli_v = moved[3]
-                if not position_absolute_v:
-                    if not position_relative_v:
-                        # A static box joins the relative lane only for its
-                        # translation: its own right / bottom stay ignored
-                        # (relative_offset_x / _y would subtract them).
-                        if right_px_v != -1 or right_pct_v != 0:
-                            right_px_v = 0
-                            right_milli_v = 0
-                            right_pct_v = 0
-                        if bottom_px_v != -1 or bottom_pct_v != 0:
-                            bottom_px_v = 0
-                            bottom_milli_v = 0
-                            bottom_pct_v = 0
-                    position_relative_v = true
+    elif transform_raw_v != "" and transform_raw_v != "none":
+        # Re-parse only the block that declares it; a carried transform reuses
+        # the amount its own block resolved (Style.transform_fold_tx_milli).
+        val translate_x = if transform_decl.len() > 0: parse_transform_translate_x_milli(transform_decl, width_v) else: st.transform_fold_tx_milli
+        val translate_y = if transform_decl.len() > 0: parse_transform_translate_y_milli(transform_decl, height_v) else: st.transform_fold_ty_milli
+        transform_tx_v = translate_x
+        transform_ty_v = translate_y
+        if translate_x != 0 or translate_y != 0:
+            fold_applied_v = true
+            if not position_absolute_v and not position_relative_v:
+                # A static box ignores its own insets (Chrome 159): it joins
+                # the relative lane only for its translation.
+                fold_promoted_v = true
+                left_px_v = 0
+                left_milli_v = 0
+                top_px_v = 0
+                top_milli_v = 0
+            val moved = _translated_insets(position_absolute_v, left_px_v, left_milli_v, top_px_v, top_milli_v, translate_x, translate_y)
+            left_px_v = moved[0]
+            left_milli_v = moved[1]
+            top_px_v = moved[2]
+            top_milli_v = moved[3]
+            if not position_absolute_v:
+                position_relative_v = true
+    val size_fold_w_v = width_v
+    val size_fold_h_v = height_v
+    var tscale_v = if transform_decl.len() > 0: parse_transform_scale_pct(transform_decl) else: st.size_fold_tscale
+    var trot_v = if transform_decl.len() > 0: parse_transform_rotate_quarter_turn(transform_decl) else: st.size_fold_trot
+    if position_sticky_v and transform_raw_v != "" and transform_raw_v != "none":
+        tscale_v = 100
+        trot_v = false
+    if tscale_v != 100:
+        if width_v > 0:
+            width_v = (width_v * tscale_v) / 100
+        if height_v > 0:
+            height_v = (height_v * tscale_v) / 100
+    if trot_v and width_v > 0 and height_v > 0:
+        val old_width = width_v
+        width_v = height_v
+        height_v = old_width
+    if position_sticky_v:
+        if translate_decl.len() > 0 and translate_decl.trim().lower() != "none":
+            top_px_v = SIMPLE_WEB_STICKY_TOP_AUTO
+    elif translate_raw_v != "" and translate_raw_v != "none":
+        val individual_translate_x = if translate_decl.len() > 0: parse_individual_translate_x_milli(translate_decl, width_v) else: st.translate_fold_tx_milli
+        val individual_translate_y = if translate_decl.len() > 0: parse_individual_translate_y_milli(translate_decl, height_v) else: st.translate_fold_ty_milli
+        translate_tx_v = individual_translate_x
+        translate_ty_v = individual_translate_y
+        if individual_translate_x != 0 or individual_translate_y != 0:
+            fold_applied_v = true
+            if not position_absolute_v and not position_relative_v:
+                fold_promoted_v = true
+                left_px_v = 0
+                left_milli_v = 0
+                top_px_v = 0
+                top_milli_v = 0
+            val moved = _translated_insets(position_absolute_v, left_px_v, left_milli_v, top_px_v, top_milli_v, individual_translate_x, individual_translate_y)
+            left_px_v = moved[0]
+            left_milli_v = moved[1]
+            top_px_v = moved[2]
+            top_milli_v = moved[3]
+            if not position_absolute_v:
+                position_relative_v = true
+    if fold_promoted_v:
+        # Its own right / bottom stay ignored too (relative_offset_x / _y
+        # would subtract them).
+        if right_px_v != -1 or right_pct_v != 0:
+            right_px_v = 0
+            right_milli_v = 0
+            right_pct_v = 0
+        if bottom_px_v != -1 or bottom_pct_v != 0:
+            bottom_px_v = 0
+            bottom_milli_v = 0
+            bottom_pct_v = 0
+    val fold_dx_px_v = if fold_applied_v: left_px_v - fold_left_px0 else: 0
+    val fold_dx_milli_v = if fold_applied_v: left_milli_v - fold_left_milli0 else: 0
+    val fold_dy_px_v = if fold_applied_v: top_px_v - fold_top_px0 else: 0
+    val fold_dy_milli_v = if fold_applied_v: top_milli_v - fold_top_milli0 else: 0
     val scale_decl = decl_tbl_get_p(decl_tbl, decl_present, "scale")
     if scale_decl.len() > 0:
         val normalized = scale_decl.trim().lower()
         if normalized != "":
             scale_raw_v = normalized
-        val scale_pct = parse_scale_pct(scale_decl)
-        if scale_pct != 100:
-            if width_v > 0:
-                width_v = (width_v * scale_pct) / 100
-            if height_v > 0:
-                height_v = (height_v * scale_pct) / 100
+    val pscale_v = if scale_decl.len() > 0: parse_scale_pct(scale_decl) else: st.size_fold_pscale
+    if pscale_v != 100:
+        if width_v > 0:
+            width_v = (width_v * pscale_v) / 100
+        if height_v > 0:
+            height_v = (height_v * pscale_v) / 100
     val rotate_decl = decl_tbl_get_p(decl_tbl, decl_present, "rotate")
     if rotate_decl.len() > 0:
         val normalized = rotate_decl.trim().lower()
         if normalized != "":
             rotate_raw_v = normalized
-        if parse_rotate_quarter_turn(rotate_decl) and width_v > 0 and height_v > 0:
-            val old_width = width_v
-            width_v = height_v
-            height_v = old_width
+    val prot_v = if rotate_decl.len() > 0: parse_rotate_quarter_turn(rotate_decl) else: st.size_fold_prot
+    if prot_v and width_v > 0 and height_v > 0:
+        val old_width = width_v
+        width_v = height_v
+        height_v = old_width
+    val size_fold_on_v = tscale_v != 100 or trot_v or pscale_v != 100 or prot_v
     val transform_origin_decl = decl_tbl_get_p(decl_tbl, decl_present, "transform-origin")
     if transform_origin_decl.len() > 0:
         transform_origin_v = transform_origin_decl.trim().lower()
@@ -2923,6 +2950,22 @@ fn _apply_decls_without_grid_inner(
     applied.top_pct = top_pct_v
     applied.right_pct = right_pct_v
     applied.bottom_pct = bottom_pct_v
+    applied.transform_fold_dx_px = fold_dx_px_v
+    applied.transform_fold_dx_milli = fold_dx_milli_v
+    applied.transform_fold_dy_px = fold_dy_px_v
+    applied.transform_fold_dy_milli = fold_dy_milli_v
+    applied.transform_fold_promoted = fold_promoted_v
+    applied.transform_fold_tx_milli = transform_tx_v
+    applied.transform_fold_ty_milli = transform_ty_v
+    applied.translate_fold_tx_milli = translate_tx_v
+    applied.translate_fold_ty_milli = translate_ty_v
+    applied.size_fold_on = size_fold_on_v
+    applied.size_fold_w = size_fold_w_v
+    applied.size_fold_h = size_fold_h_v
+    applied.size_fold_tscale = tscale_v
+    applied.size_fold_trot = trot_v
+    applied.size_fold_pscale = pscale_v
+    applied.size_fold_prot = prot_v
     applied
 
 # min-width / max-width in font-relative units (gap C, 2026-10-05). These

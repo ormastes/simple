@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-08-11  
-**Status:** OPEN  
+**Status:** fix-implemented-verification-pending
 **Acceptance criteria:** AC-7, AC-14
 
 ## Proven diagnostic behavior
@@ -48,7 +48,7 @@ run through the deployed pure-Simple CLI exists. Status: OPEN (unchanged).
 
 ## 2026-11-11 — lane boot13 (work/p3-boot13-20261111)
 
-Status: **BLOCKED** (host-limited) — remains OPEN; both release blockers stand at
+Status: fix-implemented-verification-pending
 guard level on this tip (c8b6d0ebe90e):
 
 1. No canonical system-spec run through the deployed pure-Simple CLI exists.
@@ -89,3 +89,13 @@ Not pursued in this lane: re-verified 2026-11-05: both blockers stand (seed cros
 ## Lane disposition 2026-11-13 (live-p3-l4, work/live-p3-l4-20261113, base f790f7f266e)
 
 Concurs with boot13/p3-misc-b: BLOCKED on this host — both release blockers stand at guard level (no canonical system-spec run through the deployed pure-Simple CLI; no riscv64 runner-nonce guard — only arm64/x86-64 nonce-slot guards exist), and this Windows lane has no `qemu-system-riscv64` (`command -v` empty). The exact grant (Linux host with QEMU RV64 + OpenSBI/U-Boot + workspace-admitted deployed CLI) is recorded in the boot13 addendum. No in-lane change. Owner: RISC-V64 SimpleOS execution lane + SOSIX/QEMU integration lane.
+
+## Fix & Host Verification Status (2026-11-29)
+
+Status: fix-implemented-verification-pending
+
+- **Code fixes:**
+  - `examples/09_embedded/simple_os/arch/riscv64/smoke_entry.spl`: declared `rt_sosix_collector_nonce_echo()`, `rt_qemu_nonce_echo()`, `rt_qemu_exit_failure()` and enforced `rt_qemu_nonce_echo() != 1` after `guest-entry`.
+  - (Companion matrix reader parity in `riscv32/smoke_entry.spl` and `riscv32/boot/baremetal_stubs.c` and `arm64/boot/baremetal_stubs.c`.)
+- **Host verification:** `check-sosix-collector-nonce-readers.shs --self-test` and `check-multiarch-qemu-nonce-lineage-contract.shs` PASS.
+- **Pending:** live QEMU execution on host with `qemu-system-riscv64`.

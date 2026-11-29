@@ -1488,6 +1488,7 @@ fn style_with_height(st: Style, height_px: i32) -> Style:
     out.outline_offset_milli = st.outline_offset_milli
     out.width_milli = st.width_milli
     out.min_width_milli = st.min_width_milli
+    out.max_width_milli = st.max_width_milli
     out.top_milli = st.top_milli
     out.right_milli = st.right_milli
     out.bottom_milli = st.bottom_milli
@@ -1977,7 +1978,7 @@ pub fn lead_space_exact_milli(st: Style) -> i64:
 # auto width, a min-/max-width, or a percentage whose base is not that parent.
 # reason: node index and widths are layout-array scalars.
 # @allow(primitive_api)
-fn sized_button_outer_milli(nodes: [HNode], styles: [Style], c: i32, bw: [i32]) -> i64:
+pub fn sized_button_outer_milli(nodes: [HNode], styles: [Style], c: i32, bw: [i32]) -> i64:
     val node = nodes[c]
     val st = styles[c]
     if st.min_width_px != 0 or st.min_width_milli > 0 or st.max_width_px != 0:
@@ -1986,7 +1987,7 @@ fn sized_button_outer_milli(nodes: [HNode], styles: [Style], c: i32, bw: [i32]) 
         return -1
     val frame_milli = (css_outer_width(node, st, 0) as i64) * 1000
     if st.width_px > 0 and st.width_milli >= 0:
-        return frame_milli + (st.width_px as i64) * 1000 + (st.width_milli as i64)
+        return sized_control_floor_milli(st, frame_milli + (st.width_px as i64) * 1000 + (st.width_milli as i64))
     if st.width_px >= 0 or node.parent < 0:
         return -1
     val p = node.parent as i32
@@ -1996,7 +1997,15 @@ fn sized_button_outer_milli(nodes: [HNode], styles: [Style], c: i32, bw: [i32]) 
     val pw = bw[p] - pst.pad_l - pst.pad_r - pst.border_l - pst.border_r
     if pw <= 0:
         return -1
-    frame_milli + (pw as i64) * 10 * ((0 - st.width_px) as i64)
+    sized_control_floor_milli(st, frame_milli + (pw as i64) * 10 * ((0 - st.width_px) as i64))
+
+# `outer_milli` floored at the padding+border of `st` (a border-box width
+# cannot leave a negative content box).
+# reason: milli-px layout scalar in and out.
+# @allow(primitive_api)
+fn sized_control_floor_milli(st: Style, outer_milli: i64) -> i64:
+    val frame_milli = ((st.pad_l + st.pad_r + st.border_l + st.border_r) as i64) * 1000
+    if outer_milli < frame_milli: frame_milli else: outer_milli
 
 # True when control `c` keeps its auto width: no px min-/max-width, and a
 # percentage min-/max-width of its block parent's content width that does not
@@ -2895,9 +2904,10 @@ pub fn centred_line_device_dy(st: Style, box_h: i32) -> i32:
 # at k=4 in a 40 px field: (160 - 61 + 1) / 2 = 50, baseline 48; DejaVu Sans
 # Mono: line 63, baseline 50). The painter takes k x the CSS-centred top (4 x
 # 13 = 52) plus the face ascent at the rounded device size (mono: 49). Device
-# px the value moves; 0 at k == 1. Only the UA control font: a field with an
-# author font size is not on Chrome's line yet (16px Liberation Sans is 19 /
-# 76 px tall here, 18 / 74 in Chrome), so its value keeps the painter's rows.
+# px the value moves; 0 at k == 1. The UA control font, or an author font size
+# on the `normal` line (line_height_px 0, which declarations give a control
+# whose author font size drops the UA 1.2 line): Chrome hangs both from the
+# device strut (14 / 16 / 20px submit at k=4: one row lower than the painter).
 # Known collision: an author `font-size:13.333px; line-height:1.2` is taken
 # for the UA font by `style_is_ua_control_font` and gets the `normal` line.
 # Button-type values and placeholders share the command and the rule (Chrome
@@ -2907,7 +2917,7 @@ pub fn centred_line_device_dy(st: Style, box_h: i32) -> i32:
 pub fn input_value_line_device_dy(st: Style, content_h: i32, extra_h: i32) -> i32:
     val k = g_layout_device_scale
     val css = style_face_ascent_descent(st)
-    if k <= 1 or css.len() != 2 or not style_is_ua_control_font(st):
+    if k <= 1 or css.len() != 2 or not (style_is_ua_control_font(st) or st.line_height_px == 0):
         return 0
     val device_line = style_device_line_h_milli(st, k) / 1000
     val device_h = k * content_h + extra_h

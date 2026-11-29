@@ -1353,7 +1353,18 @@ fn load_matching_package_siblings(
     for sibling_path in sibling_files {
         let imported =
             load_module_with_imports_internal(&sibling_path, visited, importing_capabilities, true, target_arch)?;
-        collected.extend(imported.items);
+        // These items are spliced under the package `__init__.spl`, whose
+        // strip pass would stamp IT as their owner. Stamp the declaring
+        // sibling first (the innermost tag wins), or a re-exported class is
+        // credited to two owners and renamed to an owner-exact symbol no
+        // scope table holds (bug: init bare-export class identity).
+        let sibling_owner = normalize_path_key(&sibling_path);
+        let sibling_owner = sibling_owner.to_string_lossy();
+        let mut items = imported.items;
+        for item in &mut items {
+            tag_node_function_owners(item, &sibling_owner);
+        }
+        collected.extend(items);
     }
 
     Ok(collected)

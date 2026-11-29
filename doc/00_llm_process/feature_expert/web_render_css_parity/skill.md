@@ -6656,3 +6656,74 @@ Bug `web_render_huge_font_caps_not_unified_and_tile_cost_2026-11-29` (follow-up 
 - **Trap — class-rule transform.** With the transformed wrappers styled by a CLASS rule, the second element the rule matches had `transform_raw` none in `styles[]` (a temporary print in the pass), so its fixed child fell back to the viewport. Inline styles are fine; P5 is written inline. Filed `web_render_class_transform_lost_on_second_matching_element_2026-11-29`.
 - **Gates vs a fresh base worktree (cc570ce078c, seed wr-seed1126b):** the 4 mandatory specs and all 27 `*fixed*` / `*abspos*` / `*position*` / `*transform*` / `*overflow*` / `*clip*` specs under `test/01_unit/browser_engine` give identical counts on both sides; matrix 66 / 66; 1x catalog rows identical; 4x catalog rows identical (animation max_delta 213 -> 214, mismatch 0.02 both); html and forms-media 1x PPMs byte-identical; interpreter dispatches html +0.08 %, forms-media +0.06 %.
 - **Not covered:** a fixed box whose transformed containing block is an auto-height ANCESTOR (not the parent) sizes `height:%` against the parent until that ancestor's `bh` is written; scroll of a fixed box inside a transformed box (it should scroll with the page); Chrome's other fixed-CB triggers.
+## 2026-11-29 — P3 text paint: run-box clip, spaced aligned pen, cedilla (`work/webrender-p3-text-paint-20261129`)
+
+- **Run start/end ink column (bug `web_render_lcd_run_end_ink_column_not_painted`):** the cause was neither the LCD cell width nor the run bitmap. `_engine2d_draw_ir_render_text_into_state` (draw_ir_adv.spl) clipped every resolved-advance run to a band of its laid-out width, so ink past the advance box was cut: the 1x LCD fringe at both ends, and at any scale an overhanging outline (`f` hook, `j` descender; 4x `j` lost device columns 38..39).
+  - **Fix:** the band (added 92b33870986 for degraded runs painted in a wider face) applies only to a run with no `font-identity`. A run in its measured face is not clipped, as in Chrome 159. The bitmap-fallback band and the shadow mask pad are unchanged.
+  - **Result:** spec fixture mismatch px (> 8) 1x 11 -> 0, 4x 263 -> 248. `lcd_run_end_ink_column_chrome159_spec` 0/3 -> 3/3 (k=1 and k=4, out of in-development).
+  - **Pin moved:** `browser_renderer_spec` ltr `ABC` ink 84 -> 88 (Chrome 86), while its mismatch against the Chrome capture fell 29 -> 25. An ink COUNT is not a parity measure; re-pin it from a capture diff.
+- **Letter/word-spaced aligned lines:** Chrome 159 aligns the exact width WITH spacing (letter-spacing after every character, the last one included; word-spacing per space), ceil to a LayoutUnit. `ABC` 8 px `letter-spacing:1.3px` right in 96 px: A at 75.640625 = 96 - ceil64(16.453125 + 3.9).
+  - **Fix:** `_html_draw_ir_aligned_pen_milli` no longer skips spaced lines; it adds `spaced_extra_milli` (foundation, same Arabic no-gap rule as `spaced_advances_milli`).
+  - **Result (1x / 4x):** ls right 91 -> 0 / 718 -> 341, ls center 54 -> 0 / 634 -> 295, ws right 90 -> 20 / 766 -> 291, ws center 90 -> 0 / 691 -> 333 (left-aligned ls floor 25 / 325). Spec `text_align_spacing_pen_chrome159_spec` 0/5 -> 5/5.
+- **Cedilla (still open):** U+00E7 / U+00C7 are composites (c / C + cedilla gid 122, dx 268 / 510, flags 0x1107). U+00E9 has the same composite shape and matches Chrome, so flattening alone is not the cause. Next step is in the shard log.
+- **Trap:** `systemd-run --user --wait --pipe` does not pass the caller's environment. `PAGE_DEVICE_SCALE=4 systemd-run ... simple run web_render_page_ppm.spl` silently renders at 1x. Put the variables after `env` inside the unit command.
+- **Gates vs a fresh base worktree (413477a5ac9, seed wr-seed1126b):** the 4 mandatory specs, `sfnt_gray_aaa_replay` and all 94 `*lcd*` / `*glyph*` / `*font*` / `*text*` / `*align*` / `*rtl*` / `*af_*` specs under `test/01_unit/browser_engine` and `test/01_unit/lib/common/encoding` give the same results on both sides except `lcd_run_end_ink_column` (0/1 -> 3/3). Matrix 66 / 66. 1x catalog: forms-media 0.04 -> 0.03 (baseline row lowered), the rest equal. 4x catalog identical. Interpreter dispatches: css-paint -0.21 %, html -0.18 %.
+## 2026-11-29 — form-control sizing and label placement (`work/webrender-p3-form-controls-20261129`)
+
+- **Spec:** `test/01_unit/browser_engine/form_control_sizing_label_chrome159_spec.spl` (7 ACs, k=1 and k=4, Chrome 159 measured). Base 0/7, lane 7/7.
+- **Padding+border floor (AC-1):** a border-box `width:20%;padding:0 50px` button in a flex row was narrower than its padding+border frame. `flex_item_percent_used_outer_milli` and `sized_button_outer_milli` (via `sized_control_floor_milli`) now floor at the frame; `css_outer_width` floors a non-zero border-box width at the frame. A width of 0 stays 0 so percent callers can add on top.
+- **px max-width keeps its sub-px part (AC-2/3):** new `CssStyle.max_width_milli`, parsed in `apply_authored_style_metadata`. A flex item with a fractional px width or a clamping max-width takes the new `flex_item_px_used_outer_milli` branch (exact outer, carried into `frac_adj_milli`), like the percent branch.
+- **Followers of an input button (AC-4):** an auto-width `<input type=button>` in a flex row carries its label's sub-px width (`flex_input_button_label_frac_delta_milli`). At k>1 it is carry-only (`item_carry_only_milli`): adding it to the width widened the box by one device px. `frac_left_device` snaps a follower's left edge whenever a fractional carry exists.
+- **Input label pen (AC-5/6):** `_html_draw_ir_input_label_pen_milli` pushes `pen-origin-milli` for button-kind inputs: LayoutUnit centring slack minus the engine's whole-px dx plus `box_line_start_err`. It skips boxes with a `box_frac_w`/`box_device_extra_w` record — the record already moves the box, and adding the pen double-counts.
+- **Huge-font controls (AC-7):** the UA line-height sentinel 1.2 (`FORM_CONTROL_UA_LINE_HEIGHT_RATIO`) was kept when an author set only `font-size`. Chrome uses `normal` there, so the label sat 5 px low at 200px. Declarations now switch to `line_height_after_normal_keyword` when the font size changes with no `line-height`/`font` decl.
+- **Still open:** `<button>` (not input) label centring and k=4 `x` labels at 1 device px (`sized_button_label_center_subpixel`); a k=4 flex:1 grow share rounds whole px (1164/1200 vs Chrome 1163/1199, `flex_button_device_width_gate_mismatch`); new shard `web_render_button_overflow_label_start_aligned_2026-11-29` — Chrome start-aligns an overflowing label, Simple centres it.
+- **Trap:** changing the `<button>` aligned pen the same way as the input pen made it worse; the `<button>` path goes through layout's inline line, not `_html_draw_ir_input_value_command`.
+
+## 2026-11-29 P3 layout / transform cluster (work/webrender-p3-layout-transform-20261129)
+
+Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spec.spl` (14 ACs, Chrome 159 bbox + pixel count at k=1 and k=4, 0/12 on base 8356cf1bcdb).
+- **Cascade memo drops fields `Style.copy_from` does not list.** A memo hit (`web_style_cascade_memo_lookup`, keyed by the matched-rule decls) copies field by field; `transform_raw` / `translate_raw` / `scale_raw` / `rotate_raw` were missing, so every later element a class rule matched lost its transform (containing block of fixed boxes, Draw IR transform props). Any new cascade-set `Style` field MUST be added to `copy_from`. `contain_size` / `contain_layout` / `contain_intrinsic_*` had the same gap; added after review. `parse_line_height_value` had the same leading-dot bug as `parse_decimal_x10` (`line-height:.5` was 5.5); fixed.
+- **Translation fold is per declaration block.** decl_apply folds `transform` / `translate` into `left_px` / `top_px`; the cascade runs one block per source (rules, inline, important), so an inline `left` used to overwrite a class-rule translate and a second transform added onto the first. Now every block undoes the previous fold (`Style.transform_fold_dx_px` / `_dx_milli` / `_dy_px` / `_dy_milli`, `transform_fold_promoted`) and folds again; only the block that declares `transform` / `translate` parses it, later blocks reuse the stored amount (`transform_fold_tx_milli` / `translate_fold_tx_milli`, ...) because `width_v` may already be scaled by `scale()` and a `%` would re-resolve against it. A static box folds from zero insets (Chrome ignores its `left` / `top`). A Style field-list copier that drops the fold fields degrades to the old (base) behaviour, never a double fold.
+- **`parse_decimal_x10(".1em")` was 11.** `parse_int` skips a leading non-digit run, so the fraction digit became the whole part; `.1em` height on a 600px font was 660px. The whole part is read before the dot now.
+- **`fixed_cb_padding_box`** uses the transformed box's definite px height while `bh[T]` is unwritten (`height:%` of a fixed box in an abs box in a transformed box). An auto / `%` height transformed box still falls back to the abs parent (Chrome 10..69, Simple 10..39; open in the fixed-in-transform shard).
+## 2026-11-29 — HTML `dir` attribute sets direction (`work/webrender-rtl-align-start-20261129`)
+
+- **Symptom (P3 `web_render_dir_attr_rtl_ignored`):** `<div dir="rtl">` with `text-align:start` or no text-align painted at the LEFT edge, and with `end` at the right. CSS `direction:rtl` was already correct. The engine never read the attribute.
+- **Fix:** `presentational_attr_decls` (core.spl) emits `direction:rtl` / `direction:ltr` for `dir=rtl` / `dir=ltr`, as Chrome's UA sheet does (`[dir=rtl i] { direction: rtl }`). It is applied below author rules like the other hints. The `html_has_presentational_attr` prefilter admits `dir`. `dir=auto` is not modelled.
+- **Result (mismatch px > 8, 1x / 4x):** start 159 -> 20 / 1244 -> 235; no text-align the same; end 163 -> 29 / 1262 -> 319. The CSS-direction control stays 20 / 235. Spec `rtl_dir_attr_align_start_chrome159_spec` 0/4 -> 4/4.
+- **Trap:** test rtl with BOTH the attribute and CSS `direction`. They are separate code paths, and only the CSS one was covered.
+
+## 2026-11-29 — P3 layout follow-ups (nbsp line, fixed `%` in transform, scale/rotate compounding)
+
+- **scale / rotate are a cascade-time size hack and must not compound.** Each
+  decl_apply block restores the pre-resize size from `Style.size_fold_w/_h`
+  (when `size_fold_on`) and re-applies the last-declared transform
+  scale/rotate and `scale`/`rotate` property amounts once (stored in
+  `size_fold_tscale/_trot/_pscale/_prot` for blocks that do not redeclare
+  them). Any new cascade-set Style field must also go into `copy_from`, or a
+  cascade-memo hit drops it. `parse_scale_pct` still uses `parse_int`:
+  `scale:1.5` reads as unscaled (open gap).
+- **Fixed `%` size in a transformed box:** the transformed ancestor's height
+  is unknown while its fixed descendant lays out, so
+  `fixed_cb_percent_size_pass` (layout_engine, before
+  `abspos_containing_block_pass`, both main and `layout_selected`) resizes a
+  childless fixed box against the final padding box. A fixed box with
+  children keeps its in-flow size.
+- **nbsp-only line (held, two halves):** the html parser's Unicode `trim()`
+  strips U+00A0, so the text node vanishes; an ASCII-only trim fixes the
+  height, but a lone U+00A0 then paints a `.notdef` box in the text paint
+  path (glyph lane). Hand-off spec
+  `test/01_unit/browser_engine/nbsp_only_line_height_chrome159_spec.spl`
+  (`@tag:in-development`).
+- Chrome-159 trap: compare scale against `transform-origin:0 0`, and a
+  60x20 rotate(90deg) against `transform-origin:10px 10px`, or the box does
+  not land where the layout-time swap puts it.
+## 2026-11-29 — form-control follow-ups (`work/webrender-p3-form-followups-20261129`, stacked on 007d5a931bd)
+
+- **Spec:** `test/01_unit/browser_engine/form_control_followups_chrome159_spec.spl` (5 ACs, k=1 and k=4, Chrome 159 chrome-headless-shell-1255). Base 0/5, lane 5/5.
+- **Author-sized submit one device row high at k=4 (AC-1):** the previous lane gave an author `font-size` control the `normal` line (line_height_px 0), but `input_value_line_device_dy` still applied only to the UA 13.33px font, so the value kept the painter's rows. It now also applies when `line_height_px == 0`. 14 / 16 / 20px submits ink 310 / 304 / 293..349 like Chrome.
+- **Overflow is start-aligned (AC-2, AC-4):** `text_line_aligned_x` start-aligns a line wider than its line box (CSS Text 3). This fixes the padding-floored `width:20%;padding:0 50px` button (`Go` at 52, was 44) and the `max-width:10%` `Exercise controls` button.
+- **0 px content box (AC-3):** `_html_draw_ir_has_input_text` dropped every input whose content box was 0 px wide. A button label is clipped to the padding box, so it now needs only a non-empty padding box (`x` inks 236..240).
+- **Sized `<button>` label centre (AC-5):** `_html_draw_ir_aligned_pen_milli` adds the owner's exact content width (`sized_button_outer_milli` in a block line, `box_frac_w` in a flex row, where it can be negative: -100 for 99.9 px in a 100 px box) to the LayoutUnit box. The pen limit rises to 1.5 px only when that remainder is non-zero.
+- **Trap:** `simple run` and `simple test` can disagree on a page: the run-mode probe showed the 14/16px submit high on the base, while the spec on the base failed only at 20px. Pin with the spec.
+- **Still open:** at k=4, input-button `x` / `Go` labels ink 1 device px left of Chrome, although the pen matches the LayoutUnit maths (glyph quarter-phase in the engine2d stager, text-paint lane). The k=4 flex grow-share whole-px edges (`flex_button_device_width_gate_mismatch`) were not attempted. In flex rows, stretched `<button>` labels sit 2 rows high at k=4.

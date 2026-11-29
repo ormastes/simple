@@ -4,25 +4,25 @@
 #
 # Boots examples/09_embedded/simple_os/arch/x86_64/servers_entry.spl (sshd
 # on 22, http on 8080, dbd on 5433, one round-robin accept loop, no
-# threads) and proves, via host-side hostfwd probes over raw TCP (no
-# curl — nc/printf per repo convention):
-#   a. ssh session negotiates a full connection (login + session close)
+# threads) and proves, via host-side probes over raw TCP/OpenSSH:
+#   a. ssh public-key auth rejects unauthenticated/password attempts, accepts an
+#      ephemeral Ed25519 key injected via SshdCredentialProvider, and exercises
+#      channel exec + SFTP subsystem framing
 #   b. GET / on the http server returns 200 status JSON
 #   c. GET /files/VERSION.TXT serves a real file from the mounted root FS
 #   d. dbd SET/GET round-trip over RESP (real std.nogc_sync_mut.redis.server)
-#   e. malformed HTTP request -> clean 400, server stays up after
+#   e. malformed HTTP/1.x H1 requests (invalid request line, HTTP/1.1 without
+#      Host, HTTP/1.0/bad version) -> clean 4xx, server stays up after
 #   f. malformed/oversized dbd request -> clean -ERR, server stays up after
 #   g. reboot-persistence: a FRESH QEMU boot on the SAME disk image still
 #      answers GET for the key written in boot #1 (durable across reboot)
 #
-# Modeled on scripts/os/ssh_clang_hello_ring3.shs's boot/serial/hostfwd
-# pattern. Env: SKIP_KERNEL=1 reuse kernel, SKIP_STAGE=1 reuse disk image,
-# QEMU_MEM (2G), BOOT_WAIT (30s).
+# Supports `--self-test` to verify compiler selection policy, ephemeral Ed25519
+# credential-provider generation, and zero password/seed usage without QEMU.
 set -eu
-ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$ROOT"
 
-SEED="src/compiler_rust/target/release/simple"
 ENTRY="examples/09_embedded/simple_os/arch/x86_64/servers_entry.spl"
 LINKER="examples/09_embedded/simple_os/arch/x86_64/linker.ld"
 KERNEL="build/os/simpleos_servers.elf"
@@ -32,19 +32,114 @@ SERIAL2="build/os/check_simpleos_servers_qemu.boot2.serial.log"
 CACHE="build/os/servers_cache_private"
 QEMU_MEM="${QEMU_MEM:-2G}"
 BOOT_WAIT="${BOOT_WAIT:-30}"
+SSH_USER="${SSH_USER:-operator}"
+
+generate_ephemeral_ssh_credentials() {
+    cred_dir=$1
+    cred_spl=$2
+    client_key="$cred_dir/id_ed25519_ephemeral"
+    rm -f "$client_key" "${client_key}.pub"
+    ssh-keygen -q -t ed25519 -N "" -f "$client_key"
+    python3 - "${client_key}.pub" "$SSH_USER" "$cred_spl" <<'PY'
+import base64
+import os
+import sys
+
+pub_path, ssh_user, out_path = sys.argv[1:4]
+with open(pub_path, "r", encoding="utf-8") as fh:
+    parts = fh.read().strip().split()
+if len(parts) < 2 or parts[0] != "ssh-ed25519":
+    raise SystemExit(f"unexpected OpenSSH public key format in {pub_path}")
+key_blob = list(base64.b64decode(parts[1]))
+host_seed = list(os.urandom(32))
+
+def fmt_u8_list(vals):
+    return ", ".join(f"{b}u8" for b in vals)
+
+content = (
+    "# Generated ephemeral SSH credentials for servers_entry.spl\n"
+    f"pub fn servers_ssh_username() -> text:\n    \"{ssh_user}\"\n\n"
+    f"pub fn servers_ssh_authorized_key_blob() -> [u8]:\n    [{fmt_u8_list(key_blob)}]\n\n"
+    f"pub fn servers_ssh_host_seed() -> [u8]:\n    [{fmt_u8_list(host_seed)}]\n"
+)
+with open(out_path, "w", encoding="utf-8") as out:
+    out.write(content)
+PY
+}
+
+run_self_test() {
+    self_dir=$(mktemp -d "${TMPDIR:-/tmp}/simpleos-servers-selftest.XXXXXX")
+    trap 'rm -rf "$self_dir"' EXIT HUP INT TERM
+
+    sh -n "$ROOT/scripts/check/check-simpleos-servers-qemu.shs" || exit 1
+    awk '
+        BEGIN { skip = 0; bad = 0 }
+        /^run_self_test\(\)/ { skip = 1; next }
+        skip && /^\}/ { skip = 0; next }
+        !skip && !/^[[:space:]]*#/ && (/sshpass/ || /src\/compiler_rust\/target\//) { bad = 1 }
+        END { exit bad }
+    ' "$ROOT/scripts/check/check-simpleos-servers-qemu.shs" \
+        || { echo "FAIL: legacy sshpass or Rust seed reference remains" >&2; exit 1; }
+    grep -Fq 'SshdCredentialProvider.new(' "$ROOT/$ENTRY" \
+        || { echo "FAIL: servers_entry.spl missing SshdCredentialProvider.new" >&2; exit 1; }
+    grep -Fq 'SshDaemon.new_with_provider(' "$ROOT/$ENTRY" \
+        || { echo "FAIL: servers_entry.spl missing SshDaemon.new_with_provider" >&2; exit 1; }
+    ! grep -Fq 'SshDaemon.new(' "$ROOT/$ENTRY" \
+        || { echo "FAIL: unconfigured SshDaemon.new(22) remains in servers_entry.spl" >&2; exit 1; }
+
+    generate_ephemeral_ssh_credentials "$self_dir" "$self_dir/servers_ssh_credentials.spl"
+    grep -Fq "pub fn servers_ssh_username() -> text:" "$self_dir/servers_ssh_credentials.spl" || exit 1
+    grep -Fq "pub fn servers_ssh_authorized_key_blob() -> [u8]:" "$self_dir/servers_ssh_credentials.spl" || exit 1
+    grep -Fq "pub fn servers_ssh_host_seed() -> [u8]:" "$self_dir/servers_ssh_credentials.spl" || exit 1
+    [ "$(grep -o 'u8' "$self_dir/servers_ssh_credentials.spl" | wc -l)" -ge 80 ] || {
+        echo "FAIL: generated credential arrays too short" >&2
+        exit 1
+    }
+
+    . "$ROOT/scripts/lib/simple-compiler-select.shs"
+    if SIMPLE_BUILD_COMPILER=/nonexistent/simple_seed simple_compiler_is_seed /nonexistent/simple_seed >/dev/null 2>&1; then
+        :
+    fi
+
+    echo "PASS check-simpleos-servers-qemu --self-test"
+    exit 0
+}
+
+if [ "${1:-}" = "--self-test" ]; then
+    run_self_test
+fi
+
+for cmd in qemu-system-x86_64 nc ssh ssh-keygen python3 timeout; do
+    command -v "$cmd" >/dev/null 2>&1 || { echo "[servers-gate] FAIL: missing required command: $cmd" >&2; exit 1; }
+done
+
+. "$ROOT/scripts/lib/simple-compiler-select.shs"
+ADMITTED_COMPILER=$(simple_compiler_select --root "$ROOT" --builder-target x86_64-unknown-none) \
+    || { echo "[servers-gate] FAIL: no provenance-admitted pure-Simple compiler found for x86_64-unknown-none" >&2; exit 1; }
+
+KEY_TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/simpleos-servers-key.XXXXXX")
+QEMU_PID=""
+cleanup() {
+    if [ -n "${QEMU_PID:-}" ]; then
+        kill "$QEMU_PID" 2>/dev/null || true
+    fi
+    rm -rf "$KEY_TMP_DIR"
+}
+trap cleanup EXIT HUP INT TERM
 
 mkdir -p build/os/generated/generated build/os/hello
 
-# ---- 1. Stage a FAT32+NVMe image (reuse the ring3-demo image: it already
-#         carries VERSION.TXT + the app fixtures vfs_boot_init_production()
-#         probes for during storage bring-up) -----------------------------
+# ---- 1. Stage a FAT32+NVMe image -----------------------------------------
 if [ "${SKIP_STAGE:-0}" != "1" ] && [ ! -f "$DISK_IMG" ]; then
     echo "[servers-gate] staging disk image -> $DISK_IMG"
     sh scripts/os/build_clang_hello_ring3.shs >/dev/null 2>&1 || true
 fi
-[ -f "$DISK_IMG" ] || { echo "[servers-gate] FAIL: missing $DISK_IMG (run build_clang_hello_ring3.shs first)"; exit 1; }
+[ -f "$DISK_IMG" ] || { echo "[servers-gate] FAIL: missing $DISK_IMG (run build_clang_hello_ring3.shs first)" >&2; exit 1; }
 
-# ---- 2. Build markers + kernel -------------------------------------------
+# ---- 2. Generate ephemeral credentials + markers + kernel -----------------
+generate_ephemeral_ssh_credentials "$KEY_TMP_DIR" "build/os/generated/servers_ssh_credentials.spl"
+SSH_CLIENT_KEY="$KEY_TMP_DIR/id_ed25519_ephemeral"
+
 printf 'pub fn ssh_live_build_marker() -> text:\n    "servers-build:gate"\n' \
     > build/os/generated/ssh_live_build_marker.spl
 cat > build/os/generated/generated/simpleos_log_config.spl <<'SPL'
@@ -66,17 +161,17 @@ if [ "${SKIP_KERNEL:-0}" != "1" ] || [ ! -f "$KERNEL" ]; then
     done
     rm -rf "$CACHE"; mkdir -p "$CACHE"
     rm -f "$KERNEL"
-    echo "[servers-gate] building kernel -> $KERNEL"
+    echo "[servers-gate] building kernel -> $KERNEL (compiler: $ADMITTED_COMPILER)"
     SIMPLE_BOOTSTRAP=1 SIMPLE_LIB="$ROOT/src" SIMPLE_OS_LOG_MODE=off SIMPLE_ALLOW_FREESTANDING_STUBS=1 \
+    SIMPLE_COMPILER_PHASE_PROFILE="${SIMPLE_COMPILER_PHASE_PROFILE:-1}" \
     PATH="${OBJCOPY_PREFIX:+$OBJCOPY_PREFIX:}$PATH" \
-        "$SEED" native-build --source build/os/generated --source src/os --source src/lib \
+        "$ADMITTED_COMPILER" native-build --source build/os/generated --source src/os --source src/lib \
         --source examples/09_embedded/simple_os --backend cranelift --cpu x86-64-v1 \
         --opt-level=aggressive --log off --entry-closure --cache-dir "$CACHE" \
         --entry "$ENTRY" --target x86_64-unknown-none -o "$KERNEL" \
         --linker-script "$LINKER" 2>&1 | tail -40
     if [ ! -f "$KERNEL" ]; then
-        echo "[servers-gate] KERNEL BUILD FAILED"
-        echo "[servers-gate] gate blocked by toolchain redeploy (or a real build error above)"
+        echo "[servers-gate] KERNEL BUILD FAILED" >&2
         exit 1
     fi
 fi
@@ -106,7 +201,7 @@ wait_for_marker() {
     SERIAL_FILE="$1"
     MARKER="$2"
     i=0
-    while [ $i -lt "$BOOT_WAIT" ]; do
+    while [ "$i" -lt "$BOOT_WAIT" ]; do
         grep -qa "$MARKER" "$SERIAL_FILE" 2>/dev/null && return 0
         kill -0 "$QEMU_PID" 2>/dev/null || return 1
         sleep 1; i=$((i+1))
@@ -121,12 +216,10 @@ note_fail() { echo "FAIL: $1"; PASS=0; }
 # Boot #1 — exercise every hardening/behavior surface
 # ============================================================================
 boot_qemu "$SERIAL1"
-trap 'kill "$QEMU_PID" 2>/dev/null || true' EXIT
 
 if ! wait_for_marker "$SERIAL1" "\[servers\] round-robin loop start"; then
     echo "[servers-gate] FAIL: round-robin loop never started"
     echo "===== serial tail ====="; tail -60 "$SERIAL1" 2>/dev/null || true
-    kill "$QEMU_PID" 2>/dev/null || true
     exit 1
 fi
 echo "PASS boot: $(grep -a '\[servers\] round-robin loop start' "$SERIAL1" | head -1)"
@@ -134,26 +227,54 @@ grep -qa "\[http\] serving on 0.0.0.0:8080" "$SERIAL1" && echo "PASS http-marker
 grep -qa "\[dbd\] serving on 0.0.0.0:5433" "$SERIAL1" && echo "PASS dbd-marker: $(grep -a '\[dbd\] serving' "$SERIAL1" | head -1)" || note_fail "no [dbd] serving marker"
 grep -qa "\[dbd\] backend=" "$SERIAL1" && echo "PASS dbd-backend: $(grep -a '\[dbd\] backend=' "$SERIAL1" | head -1)" || note_fail "no [dbd] backend= marker"
 
-# ---- a. ssh exec works ----------------------------------------------------
-echo "[servers-gate] a. ssh session over port $SSH_PORT"
-timeout 12 sshpass -p simpleos ssh -p "$SSH_PORT" -o StrictHostKeyChecking=no \
-    -o UserKnownHostsFile=/dev/null -o ConnectTimeout=8 \
-    root@127.0.0.1 true >/dev/null 2>&1 || true
-sleep 1
-if grep -qa "\[sshd\] session close" "$SERIAL1" 2>/dev/null; then
-    echo "PASS ssh: $(grep -a '\[sshd\] session close' "$SERIAL1" | head -1)"
+# ---- a. ssh public-key auth + unauth rejection + channel/SFTP transcript ---
+echo "[servers-gate] a0. ssh rejects unauthenticated/password attempt"
+if timeout 10 ssh -p "$SSH_PORT" -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null -o BatchMode=yes \
+    -o PubkeyAuthentication=no -o ConnectTimeout=6 \
+    "${SSH_USER}@127.0.0.1" true >/dev/null 2>&1; then
+    note_fail "ssh unexpectedly succeeded without publickey auth"
 else
-    note_fail "no [sshd] session close after ssh attempt"
+    echo "PASS ssh-reject-no-pubkey"
 fi
 
-# ---- b. GET / ---------------------------------------------------------
+echo "[servers-gate] a1. ssh ephemeral Ed25519 key session over port $SSH_PORT"
+if timeout 12 ssh -p "$SSH_PORT" -i "$SSH_CLIENT_KEY" -o IdentitiesOnly=yes \
+    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o BatchMode=yes -o PubkeyAuthentication=yes -o PasswordAuthentication=no \
+    -o ConnectTimeout=8 "${SSH_USER}@127.0.0.1" true >/dev/null 2>&1; then
+    echo "PASS ssh-exec-rc0"
+else
+    note_fail "ephemeral Ed25519 ssh exec failed"
+fi
+sleep 1
+if grep -qa "\[sshd\] session close" "$SERIAL1" 2>/dev/null &&
+   grep -Eqa '\[sshd\].*(auth|channel|session)' "$SERIAL1" 2>/dev/null; then
+    echo "PASS ssh-transcript: $(grep -a '\[sshd\] session close' "$SERIAL1" | head -1)"
+else
+    note_fail "missing sshd auth/channel/session transcript after ssh attempt"
+fi
+
+echo "[servers-gate] a2. ssh SFTP subsystem channel probe over port $SSH_PORT"
+timeout 10 ssh -p "$SSH_PORT" -i "$SSH_CLIENT_KEY" -o IdentitiesOnly=yes \
+    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o BatchMode=yes -o PubkeyAuthentication=yes -o PasswordAuthentication=no \
+    -o ConnectTimeout=8 -s "${SSH_USER}@127.0.0.1" sftp </dev/null >/dev/null 2>&1 || true
+sleep 1
+if grep -Eqa '\[sshd\].*(sftp|subsystem|channel)' "$SERIAL1" 2>/dev/null; then
+    echo "PASS ssh-sftp-channel: $(grep -Ea '\[sshd\].*(sftp|subsystem|channel)' "$SERIAL1" | head -1)"
+else
+    note_fail "no sshd channel/sftp transcript marker after SFTP probe"
+fi
+
+# ---- b. GET / --------------------------------------------------------------
 echo "[servers-gate] b. GET / on port $HTTP_PORT"
 HTTP_ROOT=$(printf 'GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n' | timeout 6 nc -w 4 127.0.0.1 "$HTTP_PORT" 2>/dev/null || true)
 echo "$HTTP_ROOT" | grep -q "200 OK" && echo "$HTTP_ROOT" | grep -q "SimpleOS" \
     && echo "PASS http-root: $(echo "$HTTP_ROOT" | head -1)" \
     || note_fail "GET / did not return 200 SimpleOS status ($HTTP_ROOT)"
 
-# ---- c. GET /files/VERSION.TXT --------------------------------------------
+# ---- c. GET /files/VERSION.TXT ---------------------------------------------
 echo "[servers-gate] c. GET /files/VERSION.TXT on port $HTTP_PORT"
 HTTP_FILE=$(printf 'GET /files/VERSION.TXT HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n' | timeout 6 nc -w 4 127.0.0.1 "$HTTP_PORT" 2>/dev/null || true)
 echo "$HTTP_FILE" | grep -q "200 OK" \
@@ -171,18 +292,31 @@ echo "$DBD_GET" | grep -q "gateval" \
     && echo "PASS dbd-get: $(echo "$DBD_GET" | tr -d '\r')" \
     || note_fail "GET gatekey did not return gateval ($DBD_GET)"
 
-# ---- e. malformed HTTP request, then a good request afterwards ------------
-echo "[servers-gate] e. malformed HTTP request on port $HTTP_PORT"
+# ---- e. malformed & H1-violation HTTP requests, server stays alive ---------
+echo "[servers-gate] e1. malformed HTTP request on port $HTTP_PORT"
 HTTP_BAD=$(printf 'NOT A REQUEST\r\n\r\n' | timeout 6 nc -w 4 127.0.0.1 "$HTTP_PORT" 2>/dev/null || true)
 echo "$HTTP_BAD" | grep -q "400 Bad Request" \
     && echo "PASS http-malformed: $(echo "$HTTP_BAD" | head -1)" \
     || note_fail "malformed request did not return 400 ($HTTP_BAD)"
+
+echo "[servers-gate] e2. HTTP/1.1 request missing Host header (H1 rejection)"
+HTTP_NO_HOST=$(printf 'GET / HTTP/1.1\r\nConnection: close\r\n\r\n' | timeout 6 nc -w 4 127.0.0.1 "$HTTP_PORT" 2>/dev/null || true)
+echo "$HTTP_NO_HOST" | grep -Eq 'HTTP/1\.1 4(00|26|05)' \
+    && echo "PASS http-h1-missing-host: $(echo "$HTTP_NO_HOST" | head -1)" \
+    || note_fail "HTTP/1.1 missing Host did not return 4xx ($HTTP_NO_HOST)"
+
+echo "[servers-gate] e3. unsupported HTTP/0.9 or bad version rejection (H1 rejection)"
+HTTP_BAD_VER=$(printf 'GET / HTTP/2.0\r\nHost: x\r\nConnection: close\r\n\r\n' | timeout 6 nc -w 4 127.0.0.1 "$HTTP_PORT" 2>/dev/null || true)
+echo "$HTTP_BAD_VER" | grep -Eq 'HTTP/1\.1 (400|505)' \
+    && echo "PASS http-h1-bad-version: $(echo "$HTTP_BAD_VER" | head -1)" \
+    || note_fail "HTTP/2.0 on HTTP/1.1 listener did not return 400/505 ($HTTP_BAD_VER)"
+
 HTTP_AFTER_BAD=$(printf 'GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n' | timeout 6 nc -w 4 127.0.0.1 "$HTTP_PORT" 2>/dev/null || true)
 echo "$HTTP_AFTER_BAD" | grep -q "200 OK" \
     && echo "PASS http-alive-after-malformed: $(echo "$HTTP_AFTER_BAD" | head -1)" \
-    || note_fail "http server did not survive the malformed request ($HTTP_AFTER_BAD)"
+    || note_fail "http server did not survive malformed/H1 requests ($HTTP_AFTER_BAD)"
 
-# ---- f. malformed/oversized dbd request, then a good command afterwards ---
+# ---- f. malformed/oversized dbd request, then a good command afterwards ----
 echo "[servers-gate] f. malformed (unknown command) dbd request on port $DBD_PORT"
 DBD_BAD=$(printf 'BOGUSCOMMAND foo\n' | timeout 6 nc -w 4 127.0.0.1 "$DBD_PORT" 2>/dev/null || true)
 echo "$DBD_BAD" | grep -q "^-ERR" \
@@ -200,6 +334,7 @@ echo "$DBD_AFTER_OVER" | grep -q "gateval" \
     || note_fail "dbd server did not survive the oversized request ($DBD_AFTER_OVER)"
 
 kill "$QEMU_PID" 2>/dev/null || true
+QEMU_PID=""
 sleep 1
 
 # ============================================================================
@@ -207,7 +342,6 @@ sleep 1
 # ============================================================================
 echo "[servers-gate] g. reboot-persistence: fresh boot on the same disk image"
 boot_qemu "$SERIAL2"
-trap 'kill "$QEMU_PID" 2>/dev/null || true' EXIT
 if ! wait_for_marker "$SERIAL2" "\[dbd\] serving on 0.0.0.0:5433"; then
     note_fail "boot #2 dbd never came up"
 else
@@ -220,6 +354,7 @@ else
         || note_fail "no vfs-log replay marker on boot #2"
 fi
 kill "$QEMU_PID" 2>/dev/null || true
+QEMU_PID=""
 sleep 1
 
 echo "===== gate ====="

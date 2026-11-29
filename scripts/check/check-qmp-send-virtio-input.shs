@@ -1,0 +1,175 @@
+#!/bin/sh
+# Host-side AF_UNIX mock QMP selftest for scripts/check/qmp-send-virtio-input.shs.
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+QMP_HELPER="$ROOT/scripts/check/qmp-send-virtio-input.shs"
+
+fail() {
+    echo "FAIL check-qmp-send-virtio-input: $*" >&2
+    exit 1
+}
+
+sh -n "$QMP_HELPER" || fail "syntax error in qmp-send-virtio-input.shs"
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/qmp-input-selftest.XXXXXX")
+SERVER_PID=""
+cleanup() {
+    if [ -n "${SERVER_PID:-}" ]; then
+        kill "$SERVER_PID" 2>/dev/null || true
+        wait "$SERVER_PID" 2>/dev/null || true
+    fi
+    rm -rf "$TMP"
+}
+trap cleanup EXIT HUP INT TERM
+
+# Test 1: input-send-event transport over real AF_UNIX socket.
+SOCK1="$TMP/qmp1.sock"
+LOG1="$TMP/commands1.log"
+python3 - "$SOCK1" "$LOG1" <<'PY' &
+import json, os, socket, sys
+sock_path, log_path = sys.argv[1:3]
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(1)
+conn, _ = srv.accept()
+conn.sendall(b'{"QMP": {"version": {"qemu": {"major": 9}}, "capabilities": []}}\n')
+cmds = []
+buf = b""
+while len(cmds) < 2:
+    chunk = conn.recv(4096)
+    if not chunk:
+        break
+    buf += chunk
+    while b"\n" in buf:
+        line, buf = buf.split(b"\n", 1)
+        if not line.strip():
+            continue
+        cmds.append(json.loads(line.decode("utf-8")))
+        conn.sendall(b'{"return": {}}\n')
+with open(log_path, "w", encoding="utf-8") as fh:
+    json.dump(cmds, fh)
+conn.close()
+srv.close()
+PY
+SERVER_PID=$!
+
+i=0
+while [ ! -S "$SOCK1" ] && [ "$i" -lt 40 ]; do
+    sleep 0.05
+    i=$((i + 1))
+done
+[ -S "$SOCK1" ] || fail "mock QMP socket 1 never appeared"
+
+timeout 15 sh "$QMP_HELPER" "$SOCK1" || fail "input-send-event helper failed"
+wait "$SERVER_PID" || fail "mock QMP server 1 failed"
+SERVER_PID=""
+
+python3 - "$LOG1" <<'PY' || fail "unexpected QMP commands recorded"
+import json, sys
+cmds = json.load(open(sys.argv[1]))
+assert len(cmds) == 2, cmds
+assert cmds[0]["execute"] == "qmp_capabilities"
+assert cmds[1]["execute"] == "input-send-event"
+ev = cmds[1]["arguments"]["events"]
+assert len(ev) == 16, len(ev)
+qcodes = [e["data"]["key"]["data"] for e in ev if e["type"] == "key"]
+assert qcodes == ["ctrl", "ctrl", "ctrl_r", "ctrl_r", "alt", "alt", "alt_r", "alt_r"], qcodes
+PY
+
+# Test 2: --capture-only stop + screendump + non-uniform P6 PPM (leading 0x20 pixel byte).
+SOCK2="$TMP/qmp2.sock"
+CAP="$TMP/capture.ppm"
+LOG2="$TMP/commands2.log"
+python3 - "$SOCK2" "$CAP" "$LOG2" <<'PY' &
+import json, socket, sys
+sock_path, cap_path, log_path = sys.argv[1:4]
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(1)
+conn, _ = srv.accept()
+conn.sendall(b'{"QMP": {"version": {"qemu": {"major": 9}}, "capabilities": []}}\n')
+cmds = []
+buf = b""
+while len(cmds) < 3:
+    chunk = conn.recv(4096)
+    if not chunk:
+        break
+    buf += chunk
+    while b"\n" in buf:
+        line, buf = buf.split(b"\n", 1)
+        if not line.strip():
+            continue
+        obj = json.loads(line.decode("utf-8"))
+        cmds.append(obj)
+        if obj["execute"] == "screendump":
+            hdr = b"P6\n4 4\n255\n"
+            # First pixel byte is 0x20 (space) to verify strict single-whitespace header parse.
+            pixels = bytearray([0x20, 0x10, 0x80] + [0x40, 0x90, 0x20] * 15)
+            with open(obj["arguments"]["filename"], "wb") as out:
+                out.write(hdr + pixels)
+        conn.sendall(b'{"return": {}}\n')
+with open(log_path, "w", encoding="utf-8") as fh:
+    json.dump(cmds, fh)
+conn.close()
+srv.close()
+PY
+SERVER_PID=$!
+
+i=0
+while [ ! -S "$SOCK2" ] && [ "$i" -lt 40 ]; do
+    sleep 0.05
+    i=$((i + 1))
+done
+[ -S "$SOCK2" ] || fail "mock QMP socket 2 never appeared"
+
+timeout 15 sh "$QMP_HELPER" "$SOCK2" --capture-only "$CAP" 4 4 || fail "--capture-only helper failed"
+wait "$SERVER_PID" || fail "mock QMP server 2 failed"
+SERVER_PID=""
+
+# Test 3: uniform screendump must fail closed.
+SOCK3="$TMP/qmp3.sock"
+CAP3="$TMP/uniform.ppm"
+python3 - "$SOCK3" <<'PY' &
+import json, socket, sys
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sys.argv[1])
+srv.listen(1)
+conn, _ = srv.accept()
+conn.sendall(b'{"QMP": {"version": {"qemu": {"major": 9}}, "capabilities": []}}\n')
+buf = b""
+count = 0
+while count < 3:
+    chunk = conn.recv(4096)
+    if not chunk:
+        break
+    buf += chunk
+    while b"\n" in buf:
+        line, buf = buf.split(b"\n", 1)
+        if not line.strip():
+            continue
+        obj = json.loads(line.decode("utf-8"))
+        count += 1
+        if obj["execute"] == "screendump":
+            with open(obj["arguments"]["filename"], "wb") as out:
+                out.write(b"P6\n4 4\n255\n" + bytes([0x11, 0x22, 0x33]) * 16)
+        conn.sendall(b'{"return": {}}\n')
+conn.close()
+srv.close()
+PY
+SERVER_PID=$!
+
+i=0
+while [ ! -S "$SOCK3" ] && [ "$i" -lt 40 ]; do
+    sleep 0.05
+    i=$((i + 1))
+done
+[ -S "$SOCK3" ] || fail "mock QMP socket 3 never appeared"
+
+if timeout 15 sh "$QMP_HELPER" "$SOCK3" --capture-only "$CAP3" 4 4 >/dev/null 2>&1; then
+    fail "uniform PPM capture was wrongly accepted"
+fi
+wait "$SERVER_PID" 2>/dev/null || true
+SERVER_PID=""
+
+echo "PASS check-qmp-send-virtio-input"

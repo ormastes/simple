@@ -104,3 +104,14 @@ Status header updated to reflect the 2026-11-09 fix.
   - `sh -n scripts/qemu/check_simpleos_arm64_clang_compile.shs` (exit 0)
   - `test/01_unit/os/wm_bf10/bf10_wm_pin_and_evidence_gates_spec.spl`: `4 passed, 0 failed` (`outcome=OK`)
 - **Pending QEMU / native build verification:** Execute live ARM64/x86_64 kernel builds (`check_simpleos_arm64_clang_compile.shs`, `check-simpleos-wm-fullscreen-evidence.shs`) with an admitted compiler runtime and verify live `[BOOTSTRAP-PHASE]` / byte-count progress output.
+
+## Fix & Host Verification Status (2026-11-29)
+
+Status: fix-implemented-verification-pending
+
+- **Code fixes:**
+  - `src/os/_QemuRunner/os_build_run.spl`: defaulted `SIMPLE_COMPILER_PHASE_PROFILE=1` in `_apply_build_env` / `_build_env_prefix` and emitted explicit zero-output warning (`[build][<arch>] WARNING: native-build produced zero output`).
+  - `src/lib/nogc_sync_mut/io/telnet_serial_bridge.spl`: added `rt_stdout_flush()` after `BRIDGE_LISTENING` / `BRIDGE_ERROR` / `BRIDGE_SESSION_DONE`.
+  - `scripts/qemu/check_simpleos_riscv_telnet_serial.shs`: switched default `SIMPLE` lookup from hardcoded `simple_seed` to `simple_compiler_select`.
+- **Host verification:** `sh scripts/check/check-simpleos-harness-silent-build-contract.shs` PASS (`sh -n` / `bash -n` on all `scripts/qemu/*.shs` + trace/flush contract checks).
+- **Pending:** live QEMU kernel build runtime run (no `qemu-system-*` on host).

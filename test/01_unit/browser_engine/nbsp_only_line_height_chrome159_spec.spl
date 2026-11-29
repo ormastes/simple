@@ -1,0 +1,78 @@
+"""
+## Purpose and audience
+Purpose: a line holding only `&nbsp;` is one line tall, as in Chrome 159
+(`line-height:30px` here: 30px + 20px gap + 30px). HAND-OFF, EXPECTED RED:
+bug `web_render_nbsp_only_line_zero_height_2026-11-29`. Two halves: the
+parser's `text.trim()` strips U+00A0 (Unicode White_Space) so the text node
+reads as empty (simple_web_html_layout_renderer_foundation.spl, the `#text`
+branch of the flat-to-HNode pass), and once that is fixed a lone U+00A0
+paints a .notdef box on the text_layout font path. Tagged
+`@tag:in-development` so a whole-suite run skips and COUNTS the file; an
+explicit-path run executes every example. Delete the tag in the commit that
+makes both green.
+Audience: HTML parse (text node trim) and text paint (glyph for U+00A0).
+
+Chrome oracle: chrome-headless-shell 159 (chromium_headless_shell-1255)
+aarch64, `--disable-gpu --hide-scrollbars --window-size=400,300`, device
+scale 1 and 4, measured 2026-11-29: device bounding box and pixel count of
+#aa0000.
+
+| page | region | Chrome CSS bbox |
+|------|--------|-----------------|
+| N1 | whole | 0..399 0..79 |
+"""
+
+"""
+Traceability: REQ-WEB-001 — nbsp-only line boxes match Chrome 159.
+"""
+# @tag: unit, browser_engine, device_scale, layout, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_foundation.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 400
+val CSS_H: i32 = 300
+
+val N1: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}</style></head><body><div style=\"font-size:20px;line-height:30px;background:#aa0000\">&nbsp;</div><div style=\"font-size:20px;line-height:30px;margin-top:20px;width:100px;background:#aa0000\"><span>&nbsp;&nbsp;</span></div></body></html>"
+fn _render(page: text, k: i32) -> [u32]:
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale(page, CSS_W, CSS_H, k, "cpu_simd")
+
+# "x0..x1 y0..y1 n=<count>" device bounding box of #aa0000 in a CSS rect.
+fn _bbox_in(px: [u32], k: i32, x0: i32, y0: i32, x1: i32, y1: i32) -> text:
+    val w = CSS_W * k
+    var a = 1000000
+    var b = -1
+    var e = 1000000
+    var f = -1
+    var n = 0
+    var y = y0 * k
+    while y < y1 * k:
+        var x = x0 * k
+        while x < x1 * k:
+            if (px[y * w + x] & 0xFFFFFFu32) == 0xAA0000u32:
+                n = n + 1
+                if x < a:
+                    a = x
+                if x > b:
+                    b = x
+                if y < e:
+                    e = y
+                if y > f:
+                    f = y
+            x = x + 1
+        y = y + 1
+    "{a}..{b} {e}..{f} n={n}"
+
+fn _whole(page: text, k: i32) -> text:
+    _bbox_in(_render(page, k), k, 0, 0, CSS_W, CSS_H)
+
+describe "A line holding only nbsp has the line height (Chrome 159)":
+    """
+    A block whose only content is `&nbsp;` (or a span of them) is one line tall.
+    """
+    it "AC-1: N1 nbsp-only lines, line-height:30px, k=1":
+        expect(_whole(N1, 1)).to_equal("0..399 0..79 n=15000")
+    it "AC-2: N1 nbsp-only lines, line-height:30px, k=4":
+        expect(_whole(N1, 4)).to_equal("0..1599 0..319 n=240000")
