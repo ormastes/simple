@@ -235,4 +235,57 @@ grep -Fq "rel-phase3" "$fx/invoked.log" || fail "expected release phase 3 probed
 if grep -Fq "rel-phase2" "$fx/invoked.log"; then fail "release phase 2 must be skipped before probing"; fi
 grep -Fq "phase 2 < min_phase 3" "$fx/err12" || fail "expected phase 2 skip diagnostic"
 
-echo "PASS — resolve-bootstrap-compiler --min-phase and windows-msvc.sdn contracts verified (12 checks)"
+# 13-15. Operational failures remain distinct, redacted and never qualify.
+# These are resolver fixtures, not actual compiler/release admission evidence.
+cat > "$fx/fakebin/gh" <<'GH_FAILURE'
+#!/bin/sh
+if [ "$2" = list ]; then
+  if [ "$FIXTURE_FAILURE" = list ]; then
+    echo 'HTTP 403 https://example.invalid/api?token=secret-query' >&2
+    echo 'Authorization: Bearer secret-header' >&2
+    echo 'credential ghp_fixtureSecret123 token=secret-value' >&2
+    exit 23
+  fi
+  echo rc-fixture
+  exit 0
+fi
+echo 'HTTP 429 https://user:secret-password@example.invalid/asset?signature=secret-signature' >&2
+exit 29
+GH_FAILURE
+chmod +x "$fx/fakebin/gh"
+for failure in list download; do
+  set +e
+  out=$(cd "$fx/repo" && PATH="$fx/fakebin:$PATH" FIXTURE_FAILURE="$failure" \
+    SIMPLE_BOOTSTRAP_COMPILER=release sh "$resolver" --platform windows-x86_64 \
+    --config config/bootstrap/windows-msvc.sdn --work-dir "$fx/failure-$failure" 2>"$fx/error-$failure")
+  rc=$?
+  set -e
+  [ "$rc" -eq 1 ] && [ -z "$out" ] || fail "$failure failure falsely qualified"
+  case $failure in list) expected=23 ;; download) expected=29 ;; esac
+  grep -Fq "operation=release-$failure exit=$expected classification=release_${failure}_failed" "$fx/error-$failure" || fail "missing $failure diagnostic"
+  grep -Rq "exit_status: $expected" "$fx/failure-$failure" || fail "missing retained $failure status"
+  if grep -REq 'secret-|fixtureSecret123' "$fx/error-$failure" "$fx/failure-$failure"; then
+    fail "credential leaked in $failure diagnostic"
+  fi
+  [ -z "$(find "$fx/failure-$failure" -name '*.raw' -print)" ] || fail "raw stderr retained"
+done
+
+cat > "$fx/lane/stage3/simple.exe" <<'VERSION_FAILURE'
+#!/bin/sh
+echo 'missing runtime DLL https://example.invalid/runtime?token=secret-version' >&2
+exit 37
+VERSION_FAILURE
+set +e
+out=$(cd "$fx/repo" && SIMPLE_BOOTSTRAP_COMPILER=local \
+  sh "$resolver" --platform windows-x86_64 --config config/bootstrap/windows-msvc.sdn \
+  --lane-dir "$fx/lane" --work-dir "$fx/failure-version" 2>"$fx/error-version")
+rc=$?
+set -e
+[ "$rc" -eq 1 ] && [ -z "$out" ] || fail "failed version falsely qualified"
+grep -Fq 'operation=candidate-version exit=37 classification=candidate_version_failed' "$fx/error-version" || fail "missing version classification"
+grep -Rq 'exit_status: 37' "$fx/failure-version" || fail "missing retained candidate exit"
+grep -Rq 'missing runtime DLL' "$fx/failure-version" || fail "missing decisive version stderr"
+if grep -Rq 'secret-version' "$fx/error-version" "$fx/failure-version"; then fail "version URL credential leaked"; fi
+[ -z "$(find "$fx/failure-version" -name 'build.log' -print)" ] || fail "version failure reached Hello compile"
+
+echo "PASS — resolver floor, release qualification and operational diagnostic contracts verified (15 checks)"
