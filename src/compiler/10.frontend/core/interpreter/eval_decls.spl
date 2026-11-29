@@ -27,7 +27,7 @@ use compiler.core.interpreter.eval_tables.{enum_table_register_in, func_register
 use compiler.core.interpreter.eval_tables.{func_table_reset, init_functions, match_fallthrough_set_abort, match_wildcard_catch_set_enabled, struct_table_register, struct_table_register_owned}
 use compiler.core.interpreter.eval_tables.{struct_table_reset, teardown_functions, when_disabled_decls}
 use compiler.core.interpreter.module_loader_core.{import_admission_set_deny, load_module, load_module_selective, load_module_selective_with_unbraced_alias, module_bind_exports_for_caller}
-use compiler.core.interpreter.module_loader_core.{module_loader_init, register_deferred_module}
+use compiler.core.interpreter.module_loader_core.{module_loader_init, module_mark_in_flight, module_clear_in_flight, register_deferred_module}
 use compiler.core.unit_scope.{unit_scope_record_use_in, unit_scope_reset}
 use compiler.core.interpreter.value.{val_get_kind, val_make_array, val_make_int, val_make_nil, val_make_text}
 use compiler.core.interpreter.value.{val_make_thunk, val_reset}
@@ -193,7 +193,8 @@ fn eval_decl(did: i64) -> i64:
                 module_path, imported_names, current_file)
 
         if load_result == 0:
-            eval_set_error("failed to load module: " + module_path)
+            if not eval_had_error:
+                eval_set_error("failed to load module: " + module_path)
             return -1
 
         return val_make_nil()
@@ -295,6 +296,7 @@ fn eval_module() -> i64:
             eval_decl(did)
 
     # Phase 1.5: Process use/import declarations (load dependent modules)
+    module_mark_in_flight(entry_path, decls)
     for did in decls:
         if eval_had_error: break
         val utag = decl_get(did).tag
@@ -325,6 +327,7 @@ fn eval_module() -> i64:
         if tag == DECL_CLI:
             eval_decl(did)
     eval_toplevel_owner = p2_saved_owner
+    module_clear_in_flight(entry_path)
 
     # Phase 3: Call @init functions in order (before main)
     for init_fn_name in init_functions:

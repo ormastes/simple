@@ -1,0 +1,97 @@
+# Pure-Simple core interpreter parity for gaps 3 & 5 of
+# doc/08_tracking/bug/compiler_interpreter_integration_real_gaps_found_2026-09-06.md:
+# - Gap 3: binary/nested/compound-assign division/modulo by zero carries source line & col
+# - Gap 5: circular top-level val/var imports fail fast, while cyclic fn imports stay allowed
+# @tag:unit
+# @tag:compiler
+# @tag:interpreter
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{write_file}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, dir_remove_all}
+use compiler.frontend.core.interpreter.mod.{core_interpret}
+use compiler.frontend.core.interpreter.value.{val_get_int}
+use compiler.frontend.core.interpreter.eval.{eval_get_error, eval_has_error}
+
+fn run_core(src: text, path: text) -> text:
+    val res = core_interpret(src, path)
+    if eval_has_error():
+        return "ERR:" + eval_get_error()
+    "OK:" + val_get_int(res).to_text()
+
+describe "core interpreter div-zero spans and circular val imports":
+    it "reports division by zero with source line and column":
+        val src = "val a = 1\nval b = 2\nval c = 10 / 0\nc\n"
+        val out = run_core(src, "div_zero_line3.spl")
+        expect(out).to_contain("division by zero")
+        expect(out).to_contain("at line 3, column ")
+
+    it "reports nested expression division by zero with exact line and column":
+        val src = "val a = 1\nval c = 1 + 10 / 0\nc\n"
+        val out = run_core(src, "nested_div_zero_line2.spl")
+        expect(out).to_contain("division by zero")
+        expect(out).to_contain("at line 2, column ")
+
+    it "reports call-arg and condition division by zero with line and column":
+        val call_src = "fn take(v: i64) -> i64:\n    v\nval x = 0\ntake(10 / x)\n"
+        val call_out = run_core(call_src, "call_div_zero_line4.spl")
+        expect(call_out).to_contain("division by zero")
+        expect(call_out).to_contain("at line 4, column ")
+
+        val cond_src = "val z = 0\nif 10 / z == 0:\n    1\nelse:\n    0\n"
+        val cond_out = run_core(cond_src, "cond_div_zero_line2.spl")
+        expect(cond_out).to_contain("division by zero")
+        expect(cond_out).to_contain("at line 2, column ")
+
+    it "reports modulo by zero with source line and column":
+        val src = "val a = 10\nval b = a % 0\nb\n"
+        val out = run_core(src, "mod_zero_line2.spl")
+        expect(out).to_contain("modulo by zero")
+        expect(out).to_contain("at line 2, column ")
+
+    it "reports compound division and modulo by zero with source line and column":
+        val div_src = "var x = 10\nval y = 0\nx /= y\nx\n"
+        val div_out = run_core(div_src, "div_assign_line3.spl")
+        expect(div_out).to_contain("division by zero")
+        expect(div_out).to_contain("at line 3, column ")
+
+        val mod_src = "var x = 10\nval y = 0\nx %= y\nx\n"
+        val mod_out = run_core(mod_src, "mod_assign_line3.spl")
+        expect(mod_out).to_contain("modulo by zero")
+        expect(mod_out).to_contain("at line 3, column ")
+
+    it "rejects circular top-level val imports":
+        val dir = get_temp_dir().replace("\\", "/") + "/p3_core_gap5"
+        val _cleanup0 = dir_remove_all(dir)
+        expect(dir_create_all(dir)).to_equal(true)
+        val _a = write_file(dir + "/moda.spl", r"use modb.{b_val}" + "\nval a_val = 1\n")
+        val _b = write_file(dir + "/modb.spl", r"use moda.{a_val}" + "\nval b_val = 2\n")
+        val main_src = r"use moda.{a_val}" + "\na_val\n"
+        val out = run_core(main_src, dir + "/main_circular.spl")
+        val _cleanup1 = dir_remove_all(dir)
+        expect(out).to_start_with("ERR:")
+        expect(out).to_contain("circular import")
+
+    it "rejects circular top-level val imports when entry module is part of the cycle":
+        val dir = get_temp_dir().replace("\\", "/") + "/p3_core_gap5_entry"
+        val _cleanup0 = dir_remove_all(dir)
+        expect(dir_create_all(dir)).to_equal(true)
+        val entry_src = r"use modb.{b_val}" + "\nval a_val = 1\na_val\n"
+        val _a = write_file(dir + "/moda.spl", entry_src)
+        val _b = write_file(dir + "/modb.spl", r"use moda.{a_val}" + "\nval b_val = 2\n")
+        val out = run_core(entry_src, dir + "/moda.spl")
+        val _cleanup1 = dir_remove_all(dir)
+        expect(out).to_start_with("ERR:")
+        expect(out).to_contain("circular import")
+
+    it "still allows cyclic fn-only imports":
+        val dir = get_temp_dir().replace("\\", "/") + "/p3_core_gap5_fn"
+        val _cleanup0 = dir_remove_all(dir)
+        expect(dir_create_all(dir)).to_equal(true)
+        val _a = write_file(dir + "/fna.spl", r"use fnb.{b_fn}" + "\nfn a_fn() -> i64:\n    41\nexport a_fn\npub fn a_pub() -> i64:\n    a_fn()\n")
+        val _b = write_file(dir + "/fnb.spl", r"use fna.{a_pub}" + "\nfn b_fn() -> i64:\n    a_pub() + 1\nexport b_fn\n")
+        val main_src = r"use fna.{a_fn}" + "\na_fn()\n"
+        val out = run_core(main_src, dir + "/main_fn_cycle.spl")
+        val _cleanup1 = dir_remove_all(dir)
+        expect(out).to_equal("OK:41")
