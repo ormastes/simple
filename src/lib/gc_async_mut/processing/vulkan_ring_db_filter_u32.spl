@@ -6,17 +6,17 @@ device switch and shutdown until close. No range-overlap capability is needed.
 """
 
 use std.common.processing.db_filter_u32_ir.{ProcessingDbFilterU32Ir, processing_db_filter_u32_validate}
-use std.gc_async_mut.processing.vulkan_db_filter_u32.{processing_scan_vulkan_word_bytes, processing_scan_vulkan_spirv}
+use std.gc_async_mut.processing.vulkan_db_filter_u32.{processing_scan_vulkan_shader_words}
 use std.gc_async_mut.gpu.engine2d.vulkan_async_submission.{
     VulkanAsyncSubmissionSession, VULKAN_ASYNC_PENDING, VULKAN_ASYNC_RETIRED, VULKAN_ASYNC_UNKNOWN
 }
+use std.nogc_sync_mut.gpu.engine2d.vulkan_word_io.{vulkan_compile_words, vulkan_upload_words, vulkan_push_words, vulkan_read_words}
 use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
-    vulkan_sffi_alloc_buffer, vulkan_sffi_free_buffer, vulkan_sffi_compile_spirv,
+    vulkan_sffi_alloc_buffer, vulkan_sffi_free_buffer,
     vulkan_sffi_create_compute_pipeline, vulkan_sffi_destroy_pipeline, vulkan_sffi_destroy_shader,
     vulkan_sffi_bind_buffer, vulkan_sffi_create_descriptor_set, vulkan_sffi_destroy_descriptor_set,
-    vulkan_sffi_bind_pipeline, vulkan_sffi_bind_descriptors, vulkan_sffi_push_constants,
-    vulkan_sffi_dispatch, vulkan_sffi_end_compute, vulkan_sffi_selected_device_identity_v1,
-    vulkan_sffi_read_buffer_bytes, vulkan_sffi_copy_to_buffer
+    vulkan_sffi_bind_pipeline, vulkan_sffi_bind_descriptors,
+    vulkan_sffi_dispatch, vulkan_sffi_end_compute, vulkan_sffi_selected_device_identity_v1
 }
 
 struct ProcessingVulkanScanOutput:
@@ -61,7 +61,7 @@ class ProcessingVulkanRingScan:
             return Ok(true)
         self.device_uuid = identity.device_uuid
         self.driver_uuid = identity.driver_uuid
-        self.shader = vulkan_sffi_compile_spirv(processing_scan_vulkan_spirv())
+        self.shader = vulkan_compile_words(processing_scan_vulkan_shader_words())
         if self.shader <= 0:
             return Err("vulkan-ring-scan-shader-failed")
         self.pipeline = vulkan_sffi_create_compute_pipeline(self.shader, "main", 12)
@@ -96,7 +96,7 @@ class ProcessingVulkanRingScan:
         self.buffer = vulkan_sffi_alloc_buffer(self.count * 4, 0x80)
         if self.buffer <= 0:
             return ProcessingVulkanRingScanOutcome.Rejected("vulkan-ring-scan-allocation-failed")
-        if not vulkan_sffi_copy_to_buffer(self.buffer, processing_scan_vulkan_word_bytes(ir.values), 0):
+        if not vulkan_upload_words(self.buffer, ir.values):
             return self._reject_payload("vulkan-ring-scan-upload-failed")
         self.descriptor = vulkan_sffi_create_descriptor_set(self.pipeline)
         if self.descriptor <= 0 or not vulkan_sffi_bind_buffer(self.descriptor, 0, self.buffer):
@@ -109,10 +109,10 @@ class ProcessingVulkanRingScan:
         val groups = (self.count + 127) / 128
         val gx = if groups > 65535: 65535 else: groups
         val gy = (groups + gx - 1) / gx
-        val push = processing_scan_vulkan_word_bytes([self.count.to_u32(), ir.minimum, ir.maximum])
+        val push: [u32] = [self.count.to_u32(), ir.minimum, ir.maximum]
         if (cmd <= 0 or not vulkan_sffi_bind_pipeline(cmd, self.pipeline) or
             not vulkan_sffi_bind_descriptors(cmd, self.descriptor) or
-            not vulkan_sffi_push_constants(cmd, self.pipeline, push) or
+            not vulkan_push_words(cmd, self.pipeline, push) or
             not vulkan_sffi_dispatch(cmd, gx, gy, 1) or not vulkan_sffi_end_compute(cmd)):
             self.poisoned = true
             return ProcessingVulkanRingScanOutcome.Rejected("vulkan-ring-scan-record-failed")
@@ -140,18 +140,17 @@ class ProcessingVulkanRingScan:
             self.poisoned = true
             return ProcessingVulkanRingScanOutcome.Unknown(token)
         self.token = 0
-        val bytes = vulkan_sffi_read_buffer_bytes(self.buffer, self.count * 4, 0)
+        val mask = vulkan_read_words(self.buffer, self.count)
         if not self._drop_payload():
             self.poisoned = true
-        if bytes.len().to_i64() != self.count * 4:
+        if mask.len().to_i64() != self.count:
             return ProcessingVulkanRingScanOutcome.Failed("vulkan-ring-scan-readback-failed")
         var rows: [i64] = []
         var index: i64 = 0
         while index < self.count:
-            val offset = index * 4
-            if bytes[offset] > 1u8 or bytes[offset + 1] != 0u8 or bytes[offset + 2] != 0u8 or bytes[offset + 3] != 0u8:
+            if mask[index] > 1u32:
                 return ProcessingVulkanRingScanOutcome.Failed("vulkan-ring-scan-invalid-mask")
-            if bytes[offset] == 1u8:
+            if mask[index] == 1u32:
                 rows.push(index)
             index = index + 1
         ProcessingVulkanRingScanOutcome.Completed(ProcessingVulkanScanOutput(
