@@ -24,19 +24,48 @@ android {
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
     }
+    val releaseKeystorePath = System.getenv("SIMPLE_ANDROID_KEYSTORE_PATH")?.trim().orEmpty()
+    val releaseKeystorePassword = System.getenv("SIMPLE_ANDROID_KEYSTORE_PASSWORD")?.trim().orEmpty()
+    val releaseKeyAlias = System.getenv("SIMPLE_ANDROID_KEY_ALIAS")?.trim().orEmpty()
+    val releaseKeyPassword = System.getenv("SIMPLE_ANDROID_KEY_PASSWORD")?.trim().orEmpty()
+    val hasReleaseSigning = releaseKeystorePath.isNotEmpty() &&
+        releaseKeystorePassword.isNotEmpty() &&
+        releaseKeyAlias.isNotEmpty() &&
+        releaseKeyPassword.isNotEmpty()
+
+    if (hasReleaseSigning) {
+        signingConfigs.create("release") {
+            storeFile = file(releaseKeystorePath)
+            storePassword = releaseKeystorePassword
+            keyAlias = releaseKeyAlias
+            keyPassword = releaseKeyPassword
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // Required for 16 KB page-size ELF alignment on Android 15+/16 (API 35+/36).
+            useLegacyPackaging = false
+        }
+    }
+
     buildTypes {
         getByName("debug") {
             manifestPlaceholders["usesCleartextTraffic"] = "true"
             isDebuggable = true
             isJniDebuggable = true
             isMinifyEnabled = false
-            packaging {                jniLibs.keepDebugSymbols.add("*/arm64-v8a/*.so")
+            packaging {
+                jniLibs.keepDebugSymbols.add("*/arm64-v8a/*.so")
                 jniLibs.keepDebugSymbols.add("*/armeabi-v7a/*.so")
                 jniLibs.keepDebugSymbols.add("*/x86/*.so")
                 jniLibs.keepDebugSymbols.add("*/x86_64/*.so")
             }
         }
         getByName("release") {
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = true
             proguardFiles(
                 *fileTree(".") { include("**/*.pro") }
