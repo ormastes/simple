@@ -308,6 +308,41 @@ echo 'mock next phase: contract only'
           "preserves selected threads and handoff; no compiler qualification", flush=True)
 
 
+def next_phase_os_root_contract(base):
+    """Check actual wrapper routing without producing a compiler artifact."""
+    wrapper = REPO / "scripts/bootstrap/build-next-phase-ci.shs"
+    ordinary_roots = [
+        "src/compositions/kernel_llvm_cranelift",
+        "src/compositions/cuda_disabled",
+        "src/compiler", "src/app", "src/lib", "src/plugins",
+    ]
+    for platform, phase, extra_roots in (
+        (PLATFORM, 1, ["src/os"]),
+        (PLATFORM, 2, []),
+        ("windows-x86_64", 1, []),
+    ):
+        root = base / f"os-root-{platform}-p{phase}"
+        write_script(root / "scripts/bootstrap/resolve-bootstrap-compiler.shs", """#!/bin/sh
+printf '%s %s\\n' "$FIXTURE_ROOT/mock-builder" "$FIXTURE_PHASE"
+""")
+        write_script(root / "mock-builder", """#!/bin/sh
+[ "$1" = native-build ] || exit 65
+printf '%s\\n' "$@" > "$FIXTURE_ROOT/native-args"
+exit 67
+""")
+        env = os.environ.copy()
+        env.update(FIXTURE_ROOT=str(root), FIXTURE_PHASE=str(phase),
+                   GITHUB_ENV=str(root / "github-env"), GITHUB_OUTPUT=str(root / "github-output"))
+        result = subprocess.run(["sh", str(wrapper), platform, "2"], cwd=root, env=env,
+                                capture_output=True, timeout=30)
+        assert result.returncode == 1, (result.stdout, result.stderr)
+        args = (root / "native-args").read_text().splitlines()
+        sources = [args[i + 1] for i, arg in enumerate(args[:-1]) if arg == "--source"]
+        assert sources == ordinary_roots + extra_roots, (platform, phase, sources)
+        assert not (root / "github-output").exists()
+    print("PASS: CI wrapper includes src/os for Linux Phase 1 parents only", flush=True)
+
+
 def ladder_rung_budget_contract():
     """Evaluate actual workflow guard expressions; no Actions/build execution."""
     source = (REPO / ".github/workflows/phase-ladder.yml").read_text()
@@ -357,6 +392,7 @@ def main():
         print("PASS " + run_case(base, production, name, ambient, fail_seed), flush=True)
     resolver_contract(base)
     next_phase_sharding_contract(base)
+    next_phase_os_root_contract(base)
     ladder_rung_budget_contract()
     print("PASS: 3 controlled seed-command harness cases; no compiler qualification")
 
