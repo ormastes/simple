@@ -1,0 +1,302 @@
+# Pure-Simple Windows AppContainer runtime (Item 4 / read-confinement flip).
+# Runs a single synchronous workload inside a per-run Windows AppContainer
+# (sosix_app_sandbox_run_v1) backed by an immutable-store StorageViewV1
+# (container_view_create_v1 / container_view_remove_v1).
+#
+# Unlike the job + restricted-token path (sosix_contain_support_v1(), where
+# read_confinement is false), AppContainer uses an explicit capability-free SID
+# so read confinement holds for files without an ALL APPLICATION PACKAGES ACE.
+# filesystem_confinement is affirmed ONLY when both pure_appcontainer_support_v1()
+# and measured evidence from pure_appcontainer_qualify_v1() hold.
+
+use std.common.contracts.container.capability_report_v1.{
+    ContainerCapabilityReportV1, ContainerCapabilityRequirementV1,
+    ContainerCapabilityFlagV1, container_capability_v1_admission_reason}
+use std.common.contracts.container.pure_backend_v1.{
+    PureContainerEvidenceV1, PureContainerProbeDigestV1,
+    PURE_CONTAINER_ROOT_VIEW_SPLIT_V1,
+    pure_container_capability_report_v1,
+    pure_container_evidence_with_read_confinement_v1}
+use std.common.contracts.sosix.containment_v1.{
+    SosixContainSupportV1, SosixContainFlagV1, SosixContainExitCodeV1,
+    SosixContainMillisV1, sosix_contain_support_none_v1}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use std.nogc_sync_mut.sosix.fs_v1.{
+    dir_create_all, is_dir, file_exists, file_delete,
+    file_read_regular_no_follow_bounded,
+    sosix_fs_host_os, sosix_fs_host_arch}
+use std.nogc_sync_mut.sosix.app_container_types_v1.{SosixAppSandboxRequestV1, SosixAppSandboxResultV1}
+use std.nogc_sync_mut.sosix.app_container_v1.{sosix_app_sandbox_run_v1}
+use std.nogc_sync_mut.sosix.windows.app_container_confinement_probe_v1.{
+    WindowsAppContainerConfinementRequestV1,
+    WindowsAppContainerConfinementVerdictV1,
+    windows_appcontainer_confinement_probe_run_v1}
+use std.nogc_sync_mut.storage.storage_view_v1.{StorageViewV1, ViewBytesV1}
+use std.nogc_sync_mut.container.view_share_v1.{
+    container_view_create_v1, container_view_stop_v1, container_view_remove_v1}
+
+pub const PURE_APPCONTAINER_MECHANISM_V1 = "windows-appcontainer+job"
+const _OUTPUT_MAX_BYTES = 1048576
+
+pub struct PureAppContainerQualifyRequestV1:
+    probe_request: WindowsAppContainerConfinementRequestV1
+    root_view_kind: text = PURE_CONTAINER_ROOT_VIEW_SPLIT_V1
+    roots_digest: text = ""
+
+pub struct PureAppContainerRunSpecV1:
+    container_id: text
+    store: text
+    view_root: text
+    base_root: text
+    quota: ViewBytesV1
+    stage_dir: text
+    program: text
+    args: [text]
+    wall: SosixContainMillisV1
+    requirement: ContainerCapabilityRequirementV1
+    evidence: PureContainerEvidenceV1
+    save_on_stop: ContainerCapabilityFlagV1 = ContainerCapabilityFlagV1(false)
+    out_dir: text = ""
+
+pub struct PureAppContainerRunResultV1:
+    status: text            # "exited" | "rejected" | "cleanup-unproven"
+    reason: text
+    exit_code: SosixContainExitCodeV1
+    timed_out: ContainerCapabilityFlagV1
+    stdout: text
+    stderr: text
+    report: ContainerCapabilityReportV1
+    cleanup_ok: ContainerCapabilityFlagV1
+    saved_on_stop: ContainerCapabilityFlagV1
+
+fn _container_id_ok_v1(id: text) -> bool:
+    if id.byte_len() < 1 or id.byte_len() > 64: return false
+    for byte in id.bytes():
+        if not ((byte >= 48 and byte <= 57) or (byte >= 97 and byte <= 122) or byte == 45): return false
+    true
+
+fn _empty_appcontainer_evidence_v1(config: PureAppContainerQualifyRequestV1) -> PureContainerEvidenceV1:
+    val no = ContainerCapabilityFlagV1(false)
+    PureContainerEvidenceV1(
+        host_os: sosix_fs_host_os(),
+        host_arch: sosix_fs_host_arch(),
+        guest_abi: sosix_fs_host_os(),
+        root_view_kind: config.root_view_kind,
+        memory_cap_enforced: no,
+        write_confinement_observed: no,
+        base_fully_linked: no,
+        launch_observed: no,
+        cleanup_observed: no,
+        roots_digest: config.roots_digest,
+        evidence_revision: "",
+        read_confinement_observed: no)
+
+fn _cleanup_probe_outputs_v1(request: WindowsAppContainerConfinementRequestV1):
+    for tag in ["inside", "outside"]:
+        for suffix in [".out", ".err"]:
+            val path = request.out_dir + "/" + request.scope + "-" + tag + suffix
+            if file_exists(path):
+                val _deleted = file_delete(path)
+
+fn _read_output_file_v1(path: text) -> text:
+    if path == "" or not file_exists(path): return ""
+    match file_read_regular_no_follow_bounded(path, _OUTPUT_MAX_BYTES):
+        Ok(content): content
+        Err(_reason): ""
+
+fn _rejected_result_v1(reason: text, report: ContainerCapabilityReportV1, cleanup_ok: bool) -> PureAppContainerRunResultV1:
+    PureAppContainerRunResultV1(
+        status: "rejected",
+        reason: reason,
+        exit_code: SosixContainExitCodeV1(-1),
+        timed_out: ContainerCapabilityFlagV1(false),
+        stdout: "",
+        stderr: "",
+        report: report,
+        cleanup_ok: ContainerCapabilityFlagV1(cleanup_ok),
+        saved_on_stop: ContainerCapabilityFlagV1(false))
+
+fn _cleanup_unproven_result_v1(reason: text, exit_code: i64, timed_out: bool,
+        stdout: text, stderr: text, report: ContainerCapabilityReportV1,
+        saved_on_stop: bool) -> PureAppContainerRunResultV1:
+    PureAppContainerRunResultV1(
+        status: "cleanup-unproven",
+        reason: reason,
+        exit_code: SosixContainExitCodeV1(exit_code),
+        timed_out: ContainerCapabilityFlagV1(timed_out),
+        stdout: stdout,
+        stderr: stderr,
+        report: report,
+        cleanup_ok: ContainerCapabilityFlagV1(false),
+        saved_on_stop: ContainerCapabilityFlagV1(saved_on_stop))
+
+pub fn pure_appcontainer_support_v1() -> SosixContainSupportV1:
+    if not host_is_windows_host():
+        return sosix_contain_support_none_v1(PURE_APPCONTAINER_MECHANISM_V1)
+    val yes = SosixContainFlagV1(true)
+    val no = SosixContainFlagV1(false)
+    SosixContainSupportV1(
+        mechanism: PURE_APPCONTAINER_MECHANISM_V1,
+        memory_accounting: "",
+        memory_hard_limit: no,
+        process_limit: no,
+        cpu_rate_limit: no,
+        kill_all_descendants: yes,
+        write_confinement: yes,
+        read_confinement: yes,
+        network_isolation: no,
+        pid_isolation: no,
+        root_remap: no,
+        unprivileged: yes)
+
+pub fn pure_appcontainer_qualify_v1(config: PureAppContainerQualifyRequestV1) -> PureContainerEvidenceV1:
+    if not host_is_windows_host():
+        return _empty_appcontainer_evidence_v1(config)
+    val verdict = windows_appcontainer_confinement_probe_run_v1(config.probe_request)
+    _cleanup_probe_outputs_v1(config.probe_request)
+    match verdict:
+        WindowsAppContainerConfinementVerdictV1.Confined:
+            val probe_digest = sha256_text(
+                config.probe_request.scope + "\n" +
+                config.probe_request.program + "\n" +
+                config.probe_request.stage_dir + "\n" +
+                config.probe_request.view_dir + "\n" +
+                config.probe_request.inside_path + "\n" +
+                config.probe_request.outside_path + "\n" +
+                config.roots_digest)
+            val yes = ContainerCapabilityFlagV1(true)
+            val no = ContainerCapabilityFlagV1(false)
+            val base = PureContainerEvidenceV1(
+                host_os: sosix_fs_host_os(),
+                host_arch: sosix_fs_host_arch(),
+                guest_abi: sosix_fs_host_os(),
+                root_view_kind: config.root_view_kind,
+                memory_cap_enforced: no,
+                write_confinement_observed: yes,
+                base_fully_linked: no,
+                launch_observed: yes,
+                cleanup_observed: yes,
+                roots_digest: config.roots_digest,
+                evidence_revision: "",
+                read_confinement_observed: no)
+            pure_container_evidence_with_read_confinement_v1(
+                base, yes, PureContainerProbeDigestV1(probe_digest))
+        WindowsAppContainerConfinementVerdictV1.NotConfined(_reason):
+            _empty_appcontainer_evidence_v1(config)
+
+pub fn pure_appcontainer_run_v1(spec: PureAppContainerRunSpecV1) -> PureAppContainerRunResultV1:
+    val support = pure_appcontainer_support_v1()
+    val unadmitted = pure_container_capability_report_v1(support, spec.evidence)
+    if not _container_id_ok_v1(spec.container_id):
+        return _rejected_result_v1("container-id-invalid", unadmitted, true)
+    if spec.store == "" or spec.view_root == "" or spec.stage_dir == "" or spec.program == "":
+        return _rejected_result_v1("appcontainer-request-invalid", unadmitted, true)
+    var pre_req = spec.requirement
+    pre_req.required_readonly_file_backing_reuse = ContainerCapabilityFlagV1(false)
+    val admission = container_capability_v1_admission_reason(unadmitted, pre_req)
+    if admission != "":
+        return _rejected_result_v1(admission, unadmitted, true)
+    if not host_is_windows_host():
+        return _rejected_result_v1("container-backend-unavailable", unadmitted, true)
+    val expected_view_dir = spec.view_root.replace("\\", "/") + "/" + spec.container_id
+    if is_dir(expected_view_dir) or file_exists(expected_view_dir):
+        return _rejected_result_v1("view-exists", unadmitted, true)
+    val created = container_view_create_v1(spec.store, spec.view_root, spec.container_id, spec.base_root, spec.quota)
+    if created.status != "ok":
+        if created.reason.contains("cleanup-failed"):
+            return _cleanup_unproven_result_v1(created.reason, -1, false, "", "", unadmitted, false)
+        return _rejected_result_v1(created.reason, unadmitted, true)
+    val view = created.view
+    val view_dir = view.view_root + "/" + view.view_id
+    val lower_dir = view_dir + "/lower"
+    val upper_dir = view_dir + "/upper"
+    var evidence = spec.evidence
+    evidence.base_fully_linked = ContainerCapabilityFlagV1(created.copied.value == 0 and created.linked.value > 0)
+    val report = pure_container_capability_report_v1(support, evidence)
+    val post_admission = container_capability_v1_admission_reason(report, spec.requirement)
+    if post_admission != "":
+        val rm = container_view_remove_v1(view)
+        if rm.status != "ok":
+            return _cleanup_unproven_result_v1(post_admission + "; " + rm.reason, -1, false, "", "", report, false)
+        return _rejected_result_v1(post_admission, report, true)
+    var stdout_path = view_dir + "/stdout.txt"
+    var stderr_path = view_dir + "/stderr.txt"
+    if spec.out_dir != "":
+        if not dir_create_all(spec.out_dir):
+            val rm = container_view_remove_v1(view)
+            if rm.status != "ok":
+                return _cleanup_unproven_result_v1("out-dir-create-failed; " + rm.reason, -1, false, "", "", report, false)
+            return _rejected_result_v1("out-dir-create-failed", report, true)
+        stdout_path = spec.out_dir + "/" + spec.container_id + ".out"
+        stderr_path = spec.out_dir + "/" + spec.container_id + ".err"
+    val sandbox_req = SosixAppSandboxRequestV1(
+        scope: spec.container_id,
+        program: spec.program,
+        args: spec.args,
+        directory: upper_dir,
+        readonly_dirs: [spec.stage_dir, lower_dir],
+        writable_dirs: [upper_dir],
+        stdout_path: stdout_path,
+        stderr_path: stderr_path,
+        wall: spec.wall)
+    val ran = sosix_app_sandbox_run_v1(sandbox_req)
+    val stdout = _read_output_file_v1(stdout_path)
+    val stderr = _read_output_file_v1(stderr_path)
+    if file_exists(stdout_path):
+        val _del_out = file_delete(stdout_path)
+    if file_exists(stderr_path):
+        val _del_err = file_delete(stderr_path)
+    var saved_ok = false
+    var save_reason = ""
+    if spec.save_on_stop.value and ran.reason == "":
+        val saved = container_view_stop_v1(view)
+        if saved.status == "ok":
+            saved_ok = true
+        else:
+            save_reason = saved.reason
+    val removed = container_view_remove_v1(view)
+    if removed.status != "ok":
+        var reason = removed.reason
+        if ran.reason != "":
+            reason = ran.reason + "; " + reason
+        elif save_reason != "":
+            reason = save_reason + "; " + reason
+        return _cleanup_unproven_result_v1(reason, ran.exit_code.value, ran.timed_out.value,
+            stdout, stderr, report, saved_ok)
+    if ran.reason != "":
+        return PureAppContainerRunResultV1(
+            status: "rejected",
+            reason: ran.reason,
+            exit_code: ran.exit_code,
+            timed_out: ContainerCapabilityFlagV1(ran.timed_out.value),
+            stdout: stdout,
+            stderr: stderr,
+            report: report,
+            cleanup_ok: ContainerCapabilityFlagV1(true),
+            saved_on_stop: ContainerCapabilityFlagV1(saved_ok))
+    if save_reason != "":
+        return PureAppContainerRunResultV1(
+            status: "rejected",
+            reason: save_reason,
+            exit_code: ran.exit_code,
+            timed_out: ContainerCapabilityFlagV1(ran.timed_out.value),
+            stdout: stdout,
+            stderr: stderr,
+            report: report,
+            cleanup_ok: ContainerCapabilityFlagV1(true),
+            saved_on_stop: ContainerCapabilityFlagV1(false))
+    PureAppContainerRunResultV1(
+        status: "exited",
+        reason: "",
+        exit_code: ran.exit_code,
+        timed_out: ContainerCapabilityFlagV1(ran.timed_out.value),
+        stdout: stdout,
+        stderr: stderr,
+        report: report,
+        cleanup_ok: ContainerCapabilityFlagV1(true),
+        saved_on_stop: ContainerCapabilityFlagV1(saved_ok))
+
+export PURE_APPCONTAINER_MECHANISM_V1
+export PureAppContainerQualifyRequestV1, PureAppContainerRunSpecV1, PureAppContainerRunResultV1
+export pure_appcontainer_support_v1, pure_appcontainer_qualify_v1, pure_appcontainer_run_v1
