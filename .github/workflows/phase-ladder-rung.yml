@@ -16,6 +16,10 @@ on:
         description: "Build job override; 0 retains the automatic lane default"
         type: number
         default: 0
+      diagnostic_seed_plan:
+        description: "Explicit reviewed diagnostic retained-seed plan; default preserves normal ladder"
+        type: string
+        default: ""
       fresh:
         description: "Skip handoffs proven by earlier runs"
         type: boolean
@@ -46,7 +50,17 @@ jobs:
     steps:
       - name: Lane selected?
         id: sel
+        env:
+          DIAGNOSTIC_SEED_PLAN: ${{ inputs.diagnostic_seed_plan }}
+          REQUESTED_LANES: ${{ inputs.lanes }}
+          REQUESTED_RUNG: ${{ inputs.rung }}
         run: |
+          if [ -n "$DIAGNOSTIC_SEED_PLAN" ]; then
+            case "$REQUESTED_LANES:$REQUESTED_RUNG" in
+              linux-x86_64:1|windows-x86_64:1) ;;
+              *) echo "diagnostic retained-seed plan requires one Linux/Windows GNU lane, rung 1" >&2; exit 1 ;;
+            esac
+          fi
           case ",${{ inputs.lanes }}," in
             ,all,|*",${{ matrix.platform }},"*) echo "on=true" >> "$GITHUB_OUTPUT" ;;
             *) echo "on=false" >> "$GITHUB_OUTPUT" ;;
@@ -172,6 +186,13 @@ jobs:
           channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' src/compiler_rust/rust-toolchain.toml)
           rustup set default-host x86_64-pc-windows-gnullvm
           rustup toolchain install "$channel" --profile minimal
+      - name: Materialize diagnostic Windows source aliases
+        if: steps.sel.outputs.on == 'true' && inputs.diagnostic_seed_plan != '' && matrix.platform == 'windows-x86_64'
+        run: |
+          mkdir -p build/ladder/evidence
+          bash scripts/setup/materialize-symlinks-windows.shs \
+            --allow-receipt-root "$PWD/build/ladder" \
+            --receipt "$PWD/build/ladder/evidence/diagnostic-source-aliases.sdn" "$PWD"
       - name: Climb one phase
         if: steps.sel.outputs.on == 'true'
         env:
@@ -184,6 +205,7 @@ jobs:
           SIMPLE_HOST_MAX_BUILD_JOBS: ${{ steps.build_jobs.outputs.count }}
           SIMPLE_BOOTSTRAP_MAX_BUILD_JOBS: ${{ steps.build_jobs.outputs.count }}
           SIMPLE_NATIVE_FILE_TIMING: 1
+          PHASE_LADDER_DIAGNOSTIC_SEED_PLAN: ${{ inputs.diagnostic_seed_plan }}
         run: |
           if [ "${{ matrix.platform }}" = windows-x86_64 ]; then
             . scripts/setup/windows-gitbash-bootstrap-env.shs

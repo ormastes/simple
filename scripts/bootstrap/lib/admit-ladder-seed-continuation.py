@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""Admit explicit diagnostic seed/cache inputs, never a compiler phase.
+
+The reviewed plan is a strict flat SDN record (quoted text or decimal integers).
+The compiler, not this collector, validates content-addressed cache reuse.
+"""
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import zipfile
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def record(path, fields):
+    path.write_text("".join(f"{key}: {json.dumps(value)}\n" for key, value in fields.items()), encoding="utf-8")
+
+
+def read_plan(path):
+    result = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        match = re.fullmatch(r'([a-z][a-z0-9_]*): ("(?:[^"\\]|\\.)*"|[0-9]+)', line)
+        require(match is not None, "plan must be a flat SDN text/integer record")
+        key, raw = match.groups()
+        require(key not in result, "duplicate plan field")
+        result[key] = json.loads(raw)
+    expected = {"schema", "platform", "threads", "origin_run", "origin_job", "origin_job_name",
+                "origin_workflow", "origin_artifact", "origin_artifact_name", "origin_artifact_digest",
+                "origin_source", "producer_sha256", "expected_new_src_tree", "expected_config_blob",
+                "changed_source_path", "cache_scope", "object_count"}
+    if result.get("platform") == "windows-x86_64":
+        expected |= {"runtime_archive_sha256", "runtime_retention_sha256", "runtime_toolchain_sha256"}
+    require(set(result) == expected, "missing or unknown plan fields")
+    require(result["schema"] == "ladder-diagnostic-seed-continuation-v1", "unsupported plan schema")
+    require(result["platform"] in ("linux-x86_64", "windows-x86_64"), "diagnostic route supports Linux or Windows GNU x86-64 only")
+    for key in ("origin_run", "origin_job", "origin_workflow", "origin_artifact", "threads", "object_count"):
+        require(type(result[key]) is int and result[key] > 0, "invalid numeric plan identity")
+    for key in ("origin_source", "expected_new_src_tree", "expected_config_blob"):
+        require(re.fullmatch("[0-9a-f]{40}", result[key]) is not None, "invalid Git plan identity")
+    require(re.fullmatch("[0-9a-f]{64}", result["producer_sha256"]) is not None, "invalid producer hash")
+    for key in ("runtime_archive_sha256", "runtime_retention_sha256", "runtime_toolchain_sha256"):
+        if key in result:
+            require(re.fullmatch("[0-9a-f]{64}", result[key]) is not None, "invalid retained runtime hash")
+    require(re.fullmatch("sha256:[0-9a-f]{64}", result["origin_artifact_digest"]) is not None, "missing artifact digest")
+    require(re.fullmatch("scope-[0-9a-f]{16}", result["cache_scope"]) is not None, "invalid cache scope")
+    require(result["changed_source_path"] == "src/compiler/70.backend/backend/llvm_backend_tools.spl",
+            "plan must pin the reviewed IR-writer source repair")
+    return result
+
+
+def run(command, cwd, timeout=60):
+    result = subprocess.run(command, cwd=cwd, capture_output=True, timeout=timeout)
+    require(result.returncode == 0, f"{command[0]} operation failed with exit {result.returncode}")
+    return result.stdout.decode("utf-8").strip()
+
+
+def private_destination(path, workspace):
+    require(path.is_absolute(), "destinations must be absolute")
+    require(path.resolve(strict=False).is_relative_to(workspace), "destination escapes workspace")
+    for parent in (path, *path.parents):
+        if parent == workspace:
+            break
+        require(not parent.is_symlink(), "destination has a symlink parent")
+    require(not path.exists() and not path.is_symlink(), "refusing to overwrite prior evidence or cache")
+
+
+def extract_verified_zip(archive, destination, expected_sha):
+    require(digest(archive) == expected_sha.removeprefix("sha256:"), "actual artifact ZIP digest mismatch")
+    with zipfile.ZipFile(archive) as bundle:
+        members = bundle.infolist()
+        require(len(members) <= 20000 and sum(member.file_size for member in members) <= 4 * 1024**3,
+                "artifact extraction exceeds diagnostic bounds")
+        seen = set()
+        for member in members:
+            name = member.filename
+            require(name and "\\" not in name and not name.startswith("/") and ":" not in name
+                    and ".." not in name.split("/"), "unsafe artifact ZIP path")
+            mode = member.external_attr >> 16
+            require(not mode or stat.S_IFMT(mode) in (0, stat.S_IFREG, stat.S_IFDIR), "nonregular artifact ZIP entry")
+            key = name.rstrip("/").casefold()
+            require(key not in seen, "duplicate/colliding artifact ZIP entry")
+            seen.add(key)
+            require((destination / name).resolve(strict=False).is_relative_to(destination), "artifact ZIP entry escapes root")
+        destination.mkdir()
+        for member in members:
+            target = destination / member.filename
+            if member.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with bundle.open(member) as source, target.open("xb") as output:
+                    shutil.copyfileobj(source, output)
+
+
+def materialized_source_binding(workspace, receipt, revision, git_read):
+    require(not receipt.is_symlink(), "materialization receipt must not be symlinked")
+    receipt = receipt.resolve(strict=True)
+    require(receipt.is_relative_to(workspace) and receipt.stat().st_size <= 1024 * 1024, "invalid materialization receipt")
+    reader_path = workspace / "scripts/bootstrap/collect-windows-phase2-objects.py"
+    require(git_read("hash-object", "--", str(reader_path)) == git_read("rev-parse", "HEAD:scripts/bootstrap/collect-windows-phase2-objects.py"),
+            "materialization reader differs from HEAD")
+    spec = importlib.util.spec_from_file_location("ladder_materialization_reader", reader_path)
+    reader = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = reader
+    spec.loader.exec_module(reader)
+    receipt_sha, records = reader.parse_materialization(receipt, workspace, revision)
+    perl = shutil.which("perl")
+    require(perl is not None, "source alias owner requires Perl")
+    run([perl, str(workspace / "scripts/bootstrap/product-overlay.pl"), "source-check", str(workspace)], workspace)
+    # The existing alias owner supplies exact permitted descendants. Also check
+    # ignored physical SPL files, which ordinary Git status intentionally omits.
+    catalog = run([perl, "-I" + str(workspace / "scripts/bootstrap/lib"), "-MBootstrapProductOverlay", "-e",
+                   "print BootstrapProductOverlay::encoded(BootstrapProductOverlay::plan($ARGV[0],1));", str(workspace)], workspace)
+    ignored = git_read("ls-files", "--others", "--ignored", "--exclude-standard", "--", ":(glob)**/*.spl").splitlines()
+    validate_ignored_sources(catalog, ignored)
+    require(digest(receipt) == receipt_sha, "materialization receipt changed during binding")
+    return receipt_sha
+
+
+def validate_ignored_sources(catalog, ignored):
+    permitted = {line.split("\t")[1] for line in catalog.splitlines()[1:] if line}
+    require(all(not name.endswith(".spl") or name in permitted for name in ignored), "undeclared ignored physical source")
+
+
+def check_ambient_runtime():
+    require(os.environ.get("SIMPLE_RUNTIME_PATH", "") == "", "ambient SIMPLE_RUNTIME_PATH may override the pinned sibling runtime")
+
+
+def check_source_delta(git_read, old, expected):
+    changed = git_read("diff", "--name-only", old, "HEAD", "--", "src", "config/bootstrap.sdn", ":(glob)**/*.spl").splitlines()
+    require(changed == [expected], "unreviewed source/config or outside-source SPL delta")
+
+
+def check_linux_sources(status, ignored):
+    require(not status, "source must be clean")
+    require(not ignored, "Linux has ignored physical SPL source")
+
+
+def inspect_artifact(root, plan):
+    require(root.is_dir() and not root.is_symlink(), "artifact root missing or symlinked")
+    for item in root.rglob("*"):
+        require(not item.is_symlink(), "artifact contains a symlink")
+        require(item.is_file() or item.is_dir(), "artifact contains a nonregular input")
+    windows = plan["platform"] == "windows-x86_64"
+    seed = root / ("producer/simple.exe" if windows else "producer/simple")
+    require(seed.is_file() and digest(seed) == plan["producer_sha256"], "retained seed identity mismatch")
+    with seed.open("rb") as stream:
+        header = stream.read(20)
+    if windows:
+        verify_windows_image(seed)
+    else:
+        require(header[:6] == b"\x7fELF\x02\x01" and int.from_bytes(header[16:18], "little") in (2, 3)
+                and int.from_bytes(header[18:20], "little") == 62,
+                "retained producer must be a real Linux x86-64 ELF")
+    evidence = root / "evidence"
+    require((evidence / "source-revision.txt").read_text().strip() == plan["origin_source"], "artifact source mismatch")
+    for name in ("attempt.sdn", "seed-native-failure.sdn"):
+        body = (evidence / name).read_text()
+        for line in ("role: seed-native", "exit_status: 1", f"platform: {plan['platform']}",
+                     f"source_revision: {plan['origin_source']}", f"seed_threads: {plan['threads']}", "admission: none"):
+            require(line in body.splitlines(), "origin seed failure receipt mismatch")
+    preflight = dict(line.split("=", 1) for line in (evidence / "seed-preflight.env").read_text().splitlines() if "=" in line)
+    require(preflight.get("status") == "pass" and preflight.get("seed_sha256") == plan["producer_sha256"]
+            and preflight.get("git_head") == plan["origin_source"], "origin seed preflight mismatch")
+    cache = root / "cache/seed-phase1"
+    require([p.name for p in cache.iterdir()] == [plan["cache_scope"]], "unexpected cache scope inventory")
+    scoped = cache / plan["cache_scope"]
+    require({p.name for p in scoped.iterdir()} == {".cache_scope", "objects"}, "unexpected scoped cache inventory")
+    require((scoped / ".cache_scope").read_text() == "lane=default\n", "cache lane mismatch")
+    objects = sorted((scoped / "objects").iterdir())
+    require(len(objects) == plan["object_count"], "retained object inventory mismatch")
+    rows = []
+    for obj in objects:
+        require(obj.is_file() and re.fullmatch("[0-9a-f]{16}\\.o", obj.name) is not None, "invalid cached object name")
+        with obj.open("rb") as stream:
+            head = stream.read(20)
+        if windows:
+            require(head[:2] == b"\x64\x86" and int.from_bytes(head[2:4], "little") > 0
+                    and head[16:18] == b"\x00\x00", "invalid cached AMD64 COFF object")
+        else:
+            require(head[:6] == b"\x7fELF\x02\x01" and head[16:20] == b"\x01\x00\x3e\x00", "invalid cached ELF object")
+        rows.append((obj.relative_to(cache).as_posix(), obj.stat().st_size, digest(obj)))
+    if windows:
+        verify_windows_objects(scoped / "objects")
+    return seed, cache, rows
+
+
+def verify_windows_image(seed):
+    perl = shutil.which("perl")
+    require(perl is not None, "strict Windows native image owner requires Perl")
+    library = Path(__file__).resolve().parent
+    run([perl, "-I" + library.as_posix(), "-MBootstrapNativeImage=verify_native_image", "-e",
+         "verify_native_image($ARGV[0], 'Windows_NT', 'x86_64');", seed.as_posix()], library)
+
+
+def verify_windows_objects(directory):
+    perl = shutil.which("perl")
+    require(perl is not None, "strict Windows object owner requires Perl")
+    library = Path(__file__).resolve().parent
+    # One bounded owner invocation avoids a subprocess per object and avoids
+    # exceeding Windows' command-line length with the retained inventory.
+    code = ('my $d = shift; opendir(my $h, $d) or die "object directory unavailable"; '
+            'for my $n (sort readdir($h)) { next if $n eq "." or $n eq ".."; '
+            'verify_native_object("$d/$n", "x86_64-pc-windows-gnu"); } closedir($h);')
+    run([perl, "-I" + library.as_posix(), "-MBootstrapNativeImage=verify_native_object", "-e", code,
+         directory.as_posix()], library)
+
+
+def inspect_windows_runtime(root, plan, workspace):
+    runtime = root / "producer/runtime"
+    require(digest(runtime / "retention.sdn") == plan["runtime_retention_sha256"], "runtime retention record mismatch")
+    require(digest(runtime / "toolchain.txt") == plan["runtime_toolchain_sha256"], "retained toolchain identity mismatch")
+    fields = {}
+    for line in (runtime / "retention.sdn").read_text().splitlines():
+        if not line or line.startswith("#"):
+            continue
+        key, value = line.split(": ", 1)
+        require(key not in fields, "duplicate runtime retention field")
+        fields[key] = json.loads(value) if value.startswith('"') else value
+    require(fields.get("schema") == "phase-ladder-cargo-runtime-retention-v1" and fields.get("status") == "complete"
+            and fields.get("retention_complete") == "true" and fields.get("source_revision") == plan["origin_source"]
+            and fields.get("producer_sha256") == plan["producer_sha256"]
+            and fields.get("environment_SIMPLE_WINDOWS_ABI") == "gnu", "runtime retention contract mismatch")
+    retained = []
+    count = int(fields["file_count"])
+    require(1 <= count <= 64, "runtime inventory count exceeds bound")
+    for index in range(count):
+        relative = fields[f"file_{index}_relative"]
+        require(re.fullmatch(r"[A-Za-z0-9_./-]+", relative) is not None
+                and not relative.startswith("/") and ".." not in relative.split("/"), "unsafe retained runtime path")
+        path = runtime / relative
+        require(path.is_file() and not path.is_symlink() and digest(path) == fields[f"file_{index}_sha256"], "runtime file identity mismatch")
+        if relative.startswith("cargo-inputs/"):
+            require(digest(workspace / "src/compiler_rust" / relative.removeprefix("cargo-inputs/")) == digest(path),
+                    "retained Cargo input differs from checkout")
+        retained.append(path)
+    expected_files = {"retention.sdn", "toolchain.txt"} | {p.relative_to(runtime).as_posix() for p in retained}
+    require({p.relative_to(runtime).as_posix() for p in runtime.rglob("*") if p.is_file()} == expected_files,
+            "unlisted retained runtime file")
+    archive = runtime / "libsimple_native_all.a"
+    require(digest(archive) == plan["runtime_archive_sha256"], "runtime archive plan mismatch")
+    with archive.open("rb") as stream:
+        require(stream.read(8) == b"!<arch>\n", "runtime is not an archive")
+    siblings = [p.name.casefold() for p in retained if p.suffix.lower() in (".a", ".lib", ".dll")]
+    require(len(siblings) == len(set(siblings)), "runtime sibling basename collision")
+    return runtime, retained
+
+
+def verify_origin(plan, origin, job, artifact):
+    require(origin["id"] == plan["origin_run"] and origin["head_sha"] == plan["origin_source"]
+            and origin["workflow_id"] == plan["origin_workflow"],
+            "origin run mismatch")
+    # A failed Linux job is sufficient; its independent Windows sibling may
+    # still be live. Never require or infer a whole-run successful conclusion.
+    require(job["id"] == plan["origin_job"] and job["run_id"] == plan["origin_run"] and job["name"] == plan["origin_job_name"]
+            and job["status"] == "completed" and job["conclusion"] == "failure", "origin job must be the pinned failed job")
+    require(artifact["id"] == plan["origin_artifact"] and artifact["name"] == plan["origin_artifact_name"] and not artifact["expired"]
+            and artifact["workflow_run"]["id"] == plan["origin_run"]
+            and artifact["workflow_run"]["head_sha"] == plan["origin_source"]
+            and artifact["digest"] == plan["origin_artifact_digest"], "origin artifact mismatch")
+
+
+def admit(args):
+    workspace = args.workspace.resolve(strict=True)
+    plan_path = args.plan.resolve(strict=True)
+    require(plan_path.is_relative_to(workspace) and not args.plan.is_symlink(), "plan must belong to checkout")
+    plan = read_plan(plan_path)
+    check_ambient_runtime()
+    require(args.platform == plan["platform"] and args.threads == plan["threads"], "invocation differs from reviewed plan")
+    if args.platform == "windows-x86_64":
+        require(os.name == "nt" and os.environ.get("SIMPLE_WINDOWS_ABI") == "gnu", "Windows GNU requires native Windows Python and GNU ABI")
+    require(os.environ.get("SIMPLE_CACHE_SCOPE", "").strip() in ("", "default"), "retained cache belongs to default lane")
+    git = shutil.which("git")
+    gh = shutil.which("gh")
+    require(git is not None and gh is not None, "git and gh are required")
+    def git_read(*argv):
+        return run([git, *argv], workspace)
+    relative_plan = plan_path.relative_to(workspace).as_posix()
+    require(git_read("ls-files", "--error-unmatch", relative_plan) == relative_plan, "plan must be committed")
+    require(not git_read("status", "--porcelain", "--untracked-files=all", "--", "config/bootstrap.sdn", relative_plan),
+            "config/plan must be clean")
+    materialization_sha = None
+    if args.platform == "windows-x86_64":
+        require(args.materialization_receipt is not None, "Windows continuation requires materialization receipt")
+        materialization_sha = materialized_source_binding(workspace, args.materialization_receipt, git_read("rev-parse", "HEAD"), git_read)
+    else:
+        check_linux_sources(git_read("status", "--porcelain", "--untracked-files=all", "--", "src", ":(glob)**/*.spl"),
+                            git_read("ls-files", "--others", "--ignored", "--exclude-standard", "--", ":(glob)**/*.spl"))
+    require(git_read("rev-parse", "HEAD:src") == plan["expected_new_src_tree"], "reviewed source subtree mismatch")
+    require(git_read("rev-parse", "HEAD:config/bootstrap.sdn") == plan["expected_config_blob"], "config mismatch")
+    old = plan["origin_source"]
+    git_read("merge-base", "--is-ancestor", old, "HEAD")
+    require(git_read("rev-parse", old + ":src/compiler_rust") == git_read("rev-parse", "HEAD:src/compiler_rust"),
+            "retained seed source changed")
+    check_source_delta(git_read, old, plan["changed_source_path"])
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) is not None, "repository identity missing")
+    def api(endpoint):
+        return json.loads(run([gh, "api", f"repos/{repo}/{endpoint}"], workspace))
+    origin = api(f"actions/runs/{plan['origin_run']}")
+    job = api(f"actions/jobs/{plan['origin_job']}")
+    artifact = api(f"actions/artifacts/{plan['origin_artifact']}")
+    verify_origin(plan, origin, job, artifact)
+    for destination in (args.producer_destination, args.cache_destination, args.evidence):
+        private_destination(destination, workspace)
+    args.evidence.mkdir(parents=True)
+    downloaded = args.evidence / "origin-artifact"
+    archive = args.evidence / "origin-artifact.zip"
+    with archive.open("xb") as output:
+        result = subprocess.run([gh, "api", "--allow-escape-sequences", f"repos/{repo}/actions/artifacts/{plan['origin_artifact']}/zip"],
+                                cwd=workspace, stdout=output, stderr=subprocess.PIPE, timeout=300)
+    require(result.returncode == 0, "exact artifact ZIP download failed")
+    extract_verified_zip(archive, downloaded, plan["origin_artifact_digest"])
+    seed, cache, rows = inspect_artifact(downloaded, plan)
+    retained_runtime = inspect_windows_runtime(downloaded, plan, workspace) if args.platform == "windows-x86_64" else None
+    args.producer_destination.parent.mkdir(parents=True, exist_ok=True)
+    args.cache_destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(seed, args.producer_destination)
+    args.producer_destination.chmod(0o555)
+    shutil.copytree(cache, args.cache_destination)
+    if retained_runtime:
+        runtime, files = retained_runtime
+        shutil.copytree(runtime, args.producer_destination.parent / "runtime")
+        # Preserve the canonical seed-sibling lookup, including any DLLs named
+        # by the immutable retention inventory. Cargo inputs remain evidence.
+        for path in files:
+            if path.suffix.lower() in (".a", ".lib", ".dll"):
+                shutil.copy2(path, args.producer_destination.parent / path.name)
+    require(digest(args.producer_destination) == plan["producer_sha256"], "private producer copy mismatch")
+    with (args.evidence / "retained-objects.sdn").open("w", encoding="utf-8") as stream:
+        stream.write("objects:\n")
+        for path, size, sha in rows:
+            stream.write(f"  - path: {json.dumps(path)}\n    bytes: {size}\n    sha256: {json.dumps(sha)}\n")
+    record(args.evidence / "admission.sdn", {"status": "DIAGNOSTIC_UNADMITTED", "origin_run": plan["origin_run"],
+           "origin_job": plan["origin_job"], "origin_artifact": plan["origin_artifact"], "origin_source": old,
+           "current_source": git_read("rev-parse", "HEAD"), "src_tree": plan["expected_new_src_tree"],
+           "producer_sha256": plan["producer_sha256"], "retained_objects": len(rows),
+           "actual_artifact_zip_sha256": digest(archive), "materialization_sha256": materialization_sha,
+           "cache_reuse_claimed": False, "runtime_bytes_preserved": retained_runtime is not None,
+           "selected_link_runtime_identity": "not observed; canonical linker owner remains authoritative",
+           "coverage": "diagnostic input collection only; canonical compiler validates reuse; no phase admission"})
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--plan", type=Path, required=True)
+    parser.add_argument("--workspace", type=Path, required=True)
+    parser.add_argument("--platform", required=True)
+    parser.add_argument("--threads", type=int, required=True)
+    parser.add_argument("--producer-destination", type=Path, required=True)
+    parser.add_argument("--cache-destination", type=Path, required=True)
+    parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument("--materialization-receipt", type=Path)
+    try:
+        admit(parser.parse_args())
+    except Exception as error:
+        print(f"diagnostic seed continuation refused: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

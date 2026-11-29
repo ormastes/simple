@@ -177,7 +177,28 @@ if [ "$have" -gt 0 ]; then
 fi
 next_threads=$threads
 [ "$have" -gt 0 ] && next_threads=$selfhost_threads
-if ! SIMPLE_BOOTSTRAP_COMPILER=auto sh scripts/bootstrap/build-next-phase-ci.shs "$platform" "$next_threads"; then
+# This explicit diagnostic input route never claims a compiler phase. Keep the
+# exact retained seed outside Cargo output, which runtime builds may modify.
+diagnostic_seed_plan=${PHASE_LADDER_DIAGNOSTIC_SEED_PLAN:-}
+seed_binary=src/compiler_rust/target/bootstrap/simple$exe
+if [ -n "$diagnostic_seed_plan" ]; then
+  [ "$have" -eq 0 ] || { echo "diagnostic seed continuation requires no staged phase" >&2; exit 1; }
+  seed_binary=$producer_root/retained/simple$exe
+  diagnostic_python=python3
+  case "$platform" in
+    windows-x86_64)
+      diagnostic_python=python
+      "$diagnostic_python" -c 'import os, sys; sys.exit(0 if os.name == "nt" else 1)' || exit 1
+      ;;
+  esac
+  attempt_role=diagnostic-seed-admission
+  "$diagnostic_python" scripts/bootstrap/lib/admit-ladder-seed-continuation.py \
+    --plan "$diagnostic_seed_plan" --workspace "$(pwd)" --platform "$platform" --threads "$threads" \
+    --producer-destination "$seed_binary" --cache-destination "$cache_root/seed-phase1" \
+    --evidence "$evidence_root/diagnostic-seed-continuation" \
+    --materialization-receipt "$evidence_root/diagnostic-source-aliases.sdn"
+fi
+if [ -n "$diagnostic_seed_plan" ] || ! SIMPLE_BOOTSTRAP_COMPILER=auto sh scripts/bootstrap/build-next-phase-ci.shs "$platform" "$next_threads"; then
   if [ -e "$in_dir/.resume-evidence/$platform.incomplete.sdn" ]; then
     echo "phase-ladder: $platform parent attempt failed after incomplete discovery; refusing cold seed fallback" >&2
     exit 1
@@ -204,11 +225,42 @@ if ! SIMPLE_BOOTSTRAP_COMPILER=auto sh scripts/bootstrap/build-next-phase-ci.shs
   echo "phase-ladder: no qualified compiler; building phase 1 with the Rust seed"
   unset_dyld=
   case $platform in darwin-*) unset_dyld="-u DYLD_LIBRARY_PATH" ;; esac
-  (cd src/compiler_rust &&
-    env $unset_dyld cargo build --profile bootstrap -p simple-driver &&
-    env $unset_dyld cargo build --profile bootstrap -p simple-native-all --features driver-compat)
+  if [ -z "$diagnostic_seed_plan" ]; then
+    (cd src/compiler_rust &&
+      env $unset_dyld cargo build --profile bootstrap -p simple-driver &&
+      env $unset_dyld cargo build --profile bootstrap -p simple-native-all --features driver-compat)
+  else
+    echo "phase-ladder: DIAGNOSTIC_UNADMITTED retained seed; natural cache validation remains enabled"
+    case "$platform" in
+    linux-x86_64)
+      # This origin retained no runtime archive. Build only the canonical
+      # dependency when absent; never rebuild the exact retained seed.
+      if [ ! -s src/compiler_rust/target/bootstrap/libsimple_native_all.a ]; then
+        (cd src/compiler_rust && cargo build --profile bootstrap -p simple-native-all --features driver-compat)
+      fi
+      [ -s src/compiler_rust/target/bootstrap/libsimple_native_all.a ] || exit 1
+      : > "$evidence_root/diagnostic-seed-continuation/runtime.sha256"
+      for runtime in src/compiler_rust/target/bootstrap/libsimple_native_all.a \
+                     src/compiler_rust/target/bootstrap/libsimple_native_all.so; do
+        [ -s "$runtime" ] || continue
+        cp "$runtime" "$(dirname "$seed_binary")/"
+        sha256sum "$(dirname "$seed_binary")/$(basename "$runtime")" \
+          >> "$evidence_root/diagnostic-seed-continuation/runtime.sha256"
+      done
+      printf 'runtime_identity: newly-observed-not-preserved\ncache_reuse: compiler-owner-decides\n' \
+        >> "$evidence_root/diagnostic-seed-continuation/admission.sdn"
+      ;;
+    windows-x86_64)
+      # The admission helper verified the exact archive, retention record and
+      # every listed DLL/Cargo input. This route never invokes Cargo.
+      [ -s "$(dirname "$seed_binary")/libsimple_native_all.a" ] || exit 1
+      cp -R "$(dirname "$seed_binary")/runtime" "$producer_root/runtime"
+      ;;
+    *) exit 1 ;;
+    esac
+  fi
   # Freeze actual bootstrap-only producer bytes beside the diagnostic cache.
-  cp "src/compiler_rust/target/bootstrap/simple$exe" "$producer_root/simple$exe"
+  cp "$seed_binary" "$producer_root/simple$exe"
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "$producer_root/simple$exe" > "$producer_root/producer.sha256"
   else
@@ -216,8 +268,10 @@ if ! SIMPLE_BOOTSTRAP_COMPILER=auto sh scripts/bootstrap/build-next-phase-ci.shs
   fi
   case "$platform:${SIMPLE_WINDOWS_ABI:-gnu}" in
     windows-*:gnu)
-      sh scripts/bootstrap/lib/retain-ladder-seed-runtime.shs "$(pwd)" \
-        src/compiler_rust/target/bootstrap "$producer_root"
+      if [ -z "$diagnostic_seed_plan" ]; then
+        sh scripts/bootstrap/lib/retain-ladder-seed-runtime.shs "$(pwd)" \
+          src/compiler_rust/target/bootstrap "$producer_root"
+      fi
       ;;
   esac
   git rev-parse HEAD > "$evidence_root/source-revision.txt"
@@ -226,8 +280,10 @@ if ! SIMPLE_BOOTSTRAP_COMPILER=auto sh scripts/bootstrap/build-next-phase-ci.shs
   # compiling Simple sources; report the redundant Cargo check as skipped.
   # This receipt is bootstrap preflight evidence, not phase admission.
   attempt_role=seed-preflight
+  seed_preflight_binary=$seed_binary
+  case "$seed_preflight_binary" in /*) ;; *) seed_preflight_binary=$(pwd)/$seed_preflight_binary ;; esac
   sh scripts/check/check-bootstrap-preflight.shs --no-cargo \
-    --seed="$(pwd)/src/compiler_rust/target/bootstrap/simple$exe" \
+    --seed="$seed_preflight_binary" \
     --receipt="$evidence_root/seed-preflight.env" \
     --bindings-out="$evidence_root/seed-preflight-bindings" \
     --config="phase-ladder:seed-native:$platform"
@@ -251,7 +307,7 @@ if ! SIMPLE_BOOTSTRAP_COMPILER=auto sh scripts/bootstrap/build-next-phase-ci.shs
   # modules (and their port-I/O externs) into this hosted compiler build.
   printf '%s\n' "native-build --source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled --source src/compiler --source src/app --source src/lib --source src/plugins --entry-closure --entry src/app/cli/bootstrap_main.spl --mode dynload --threads $threads --cache-dir $cache_root/seed-phase1 --timeout $seed_file_timeout --verbose $* --output build/bootstrap/stage1/simple$exe" > "$evidence_root/seed-argv-display.txt"
   RUST_LOG=error SIMPLE_BOOTSTRAP=1 SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_SCV_INVENTORY_COLD_INIT=1 SIMPLE_PARSE_SHARDING=1 \
-    "src/compiler_rust/target/bootstrap/simple$exe" native-build \
+    "$seed_binary" native-build \
     --source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled \
     --source src/compiler --source src/app --source src/lib --source src/plugins \
     --entry-closure --entry src/app/cli/bootstrap_main.spl \
