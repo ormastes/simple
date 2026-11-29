@@ -29,10 +29,10 @@ use compiler.core.ast.{decl_get_param_defaults, decl_get_param_types}
 use compiler.core.ast_expr.{EXPR_INT_LIT, EXPR_FLOAT_LIT, EXPR_STRING_LIT, EXPR_BOOL_LIT}
 use compiler.core.interpreter.eval_tables.{func_table_lookup, struct_table_lookup, func_yield_cache_get, func_yield_cache_set}
 use compiler.core.interpreter.eval_tables.{struct_resolve_for_caller, struct_resolve_module_member_for_caller, struct_member_decl, struct_decl_name_for}
-use compiler.core.interpreter.jit.{jit_is_compiled, jit_record_call, jit_try_execute_checked}
+use compiler.core.interpreter.jit.{jit_is_compiled, jit_is_enabled, jit_record_call, jit_try_execute_checked}
 use compiler.core.interpreter.module_loader_core.{try_force_any_deferred_for}
 use compiler.core.interpreter.resolve.{resolve_cached_local_count, resolve_is_fast_local, resolve_is_slot_shadowed}
-use compiler.core.interpreter.value.{val_get_func_decl, val_get_int, val_get_struct_fields, val_get_struct_name, val_get_struct_values}
+use compiler.core.interpreter.value.{VAL_IMM_INT_BASE, val_get_func_decl, val_get_int, val_get_struct_fields, val_get_struct_name, val_get_struct_values}
 use compiler.core.interpreter.value.{val_is_function, val_is_int, val_is_struct, val_make_array, val_make_int}
 use compiler.core.interpreter.value.{val_make_nil, val_make_struct, val_get_struct_decl, val_set_struct_decl}
 use compiler.core.interpreter.value.{val_is_array, val_get_array, val_array_copy, val_array_push, val_struct_set_field_idx}
@@ -77,9 +77,10 @@ fn eval_call(eid: i64) -> i64:
         # Check function table
         val caller_file = eval_caller_file()
         var decl_id = func_resolve_for_caller(caller_file, name)
-        val decl_id_pair = func_own_import_pair(caller_file, name)
-        if decl_id_pair.0 >= 0:
-            decl_id = eval_pick_own_or_import(decl_id_pair.0, decl_id_pair.1, arg_eids, arg_names)
+        if decl_id >= 0:
+            val decl_id_pair = func_own_import_pair(caller_file, name)
+            if decl_id_pair.0 >= 0:
+                decl_id = eval_pick_own_or_import(decl_id_pair.0, decl_id_pair.1, arg_eids, arg_names)
         if decl_id == FUNC_LOOKUP_OWN_IMPORT_AMBIGUOUS:
             eval_set_error(func_own_import_ambiguous_message(name))
             return -1
@@ -102,9 +103,10 @@ fn eval_call(eid: i64) -> i64:
         val forced_ok = try_force_any_deferred_for(name, caller_file)
         if forced_ok == 1:
             var decl_id2 = func_resolve_for_caller(caller_file, name)
-            val decl_id2_pair = func_own_import_pair(caller_file, name)
-            if decl_id2_pair.0 >= 0:
-                decl_id2 = eval_pick_own_or_import(decl_id2_pair.0, decl_id2_pair.1, arg_eids, arg_names)
+            if decl_id2 >= 0:
+                val decl_id2_pair = func_own_import_pair(caller_file, name)
+                if decl_id2_pair.0 >= 0:
+                    decl_id2 = eval_pick_own_or_import(decl_id2_pair.0, decl_id2_pair.1, arg_eids, arg_names)
             if decl_id2 == FUNC_LOOKUP_OWN_IMPORT_AMBIGUOUS:
                 eval_set_error(func_own_import_ambiguous_message(name))
                 return -1
@@ -297,7 +299,8 @@ fn eval_function_call(decl_id: i64, arg_eids: [i64], arg_names: [text]) -> i64:
     val body_stmts = d_node.body_stmts
 
     # Record call for JIT threshold tracking
-    jit_record_call(fn_name)
+    if jit_is_enabled():
+        jit_record_call(fn_name)
 
     # Evaluate arguments
     val argument_context = eval_prepare_call_arguments(decl_id, arg_eids, arg_names, 0)
@@ -516,7 +519,7 @@ class InterpreterValueCopyContext:
 pub fn val_copy_for_parameter(vid: i64) -> i64:
     """Fork array descriptors and copy value-struct fields at a value boundary.
     Array backing is shared until a write; classes and actors keep identity."""
-    if vid < 0: return vid
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return vid
     if not val_is_array(vid):
         if not val_is_struct(vid): return vid
         if not interp_struct_is_value_type(vid): return vid
@@ -527,7 +530,7 @@ pub fn val_copy_if_value_struct(vid: i64) -> i64:
     """Compatibility name for the shared value-copy gate. Arrays fork an
     O(1) descriptor; confirmed value structs copy fields with array forks.
     Classes, actors and scalar arena values keep their identities."""
-    if vid < 0: return vid
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return vid
     if val_is_array(vid): return val_array_copy(vid)
     if val_is_struct(vid) and interp_struct_is_value_type(vid):
         return val_struct_deep_copy(vid)

@@ -75,39 +75,42 @@ fn record_control_condition(decision_id: i64, condition_eid: i64, taken: bool):
 # semantics.  Only leaf operands are conditions: the enclosing `and`/`or`/`not`
 # expression is a decision composition, not an independently evaluated input.
 fn eval_control_condition(condition_eid: i64, decision_id: i64) -> i64:
-    val condition_node = expr_get(condition_eid)
-    if condition_node.tag == EXPR_UNARY and condition_node.i_val == 57:
-        val operand_value = eval_control_condition(condition_node.left, decision_id)
-        if eval_had_error: return -1
-        return val_make_bool(not val_is_truthy(operand_value))
-    if condition_node.tag == EXPR_BINARY and condition_node.i_val == 55:
-        val left_value = eval_control_condition(condition_node.left, decision_id)
-        if eval_had_error: return -1
-        if val_is_truthy(left_value) == false:
-            return val_make_bool(false)
-        val right_value = eval_control_condition(condition_node.right, decision_id)
-        if eval_had_error: return -1
-        return val_make_bool(val_is_truthy(right_value))
-    if condition_node.tag == EXPR_BINARY and condition_node.i_val == 56:
-        val left_value = eval_control_condition(condition_node.left, decision_id)
-        if eval_had_error: return -1
-        if val_is_truthy(left_value):
-            return val_make_bool(true)
-        val right_value = eval_control_condition(condition_node.right, decision_id)
-        if eval_had_error: return -1
-        return val_make_bool(val_is_truthy(right_value))
-    # `if x.?:` is PRESENCE, not payload truthiness: `if Some(0).?:` is taken.
-    # (core_interp_option_coalesce_and_presence_gaps_2026-11-06)
-    if condition_node.tag == EXPR_EXISTS_CHECK:
+    val cond_tag = expr_get_tag(condition_eid)
+    if cond_tag == EXPR_UNARY:
+        if expr_get_int(condition_eid) == 57:
+            val operand_value = eval_control_condition(expr_get_left(condition_eid), decision_id)
+            if eval_had_error: return -1
+            return val_make_bool(not val_is_truthy(operand_value))
+    elif cond_tag == EXPR_BINARY:
+        val cond_op = expr_get_int(condition_eid)
+        if cond_op == 55:
+            val left_value = eval_control_condition(expr_get_left(condition_eid), decision_id)
+            if eval_had_error: return -1
+            if val_is_truthy(left_value) == false:
+                return val_make_bool(false)
+            val right_value = eval_control_condition(expr_get_right(condition_eid), decision_id)
+            if eval_had_error: return -1
+            return val_make_bool(val_is_truthy(right_value))
+        if cond_op == 56:
+            val left_value = eval_control_condition(expr_get_left(condition_eid), decision_id)
+            if eval_had_error: return -1
+            if val_is_truthy(left_value):
+                return val_make_bool(true)
+            val right_value = eval_control_condition(expr_get_right(condition_eid), decision_id)
+            if eval_had_error: return -1
+            return val_make_bool(val_is_truthy(right_value))
+    elif cond_tag == EXPR_EXISTS_CHECK:
         val present_value = eval_expr(condition_eid)
         if eval_had_error: return -1
         val present = not val_is_nil(present_value)
-        record_control_condition(decision_id, condition_eid, present)
+        if decision_id >= 0 and interp_coverage_enabled():
+            record_control_condition(decision_id, condition_eid, present)
         return val_make_bool(present)
     val condition_value = eval_expr(condition_eid)
     if eval_had_error: return -1
-    val taken = val_is_truthy(condition_value)
-    record_control_condition(decision_id, condition_eid, taken)
+    if decision_id >= 0 and interp_coverage_enabled():
+        val taken = val_is_truthy(condition_value)
+        record_control_condition(decision_id, condition_eid, taken)
     condition_value
 
 # Resolve the file that should own a coverage decision/line probe fired RIGHT
@@ -197,7 +200,7 @@ use compiler.core.ast_expr.{EXPR_METHOD_CALL, EXPR_NEW, EXPR_NIL_LIT, EXPR_NULL_
 use compiler.core.ast_expr.{EXPR_PASS_DN, EXPR_PASS_DO_NOTHING, EXPR_PASS_TODO, EXPR_RANGE, EXPR_RETURN}
 use compiler.core.ast_expr.{EXPR_SLICE, EXPR_SPAWN, EXPR_STRING_LIT, EXPR_STRUCT_LIT, EXPR_TRY}
 use compiler.core.ast_expr.{EXPR_TUPLE, EXPR_UNARY, EXPR_UNIT, EXPR_UNSAFE_BLOCK, EXPR_WHILE}
-use compiler.core.ast_expr.{EXPR_YIELD, expr_kind_name, expr_owner_int, expr_owner_str}
+use compiler.core.ast_expr.{EXPR_YIELD, expr_get_extra, expr_get_float, expr_get_int, expr_get_left, expr_get_right, expr_get_span, expr_get_stmts, expr_get_str, expr_get_tag, expr_kind_name, expr_owner_int, expr_owner_str}
 use compiler.core.ast_expr.{EXPR_SUFFIXED_LIT}
 use compiler.core.interpreter.eval_units.{eval_suffixed_lit, eval_unit_checked_cast}
 use compiler.core.unit_constraint.{unit_constraint_find}
@@ -583,7 +586,7 @@ pub fn eval_expr(eid: i64) -> i64:
     if eval_had_error: return -1
     if eval_returning: return eval_return_value
 
-    val tag = expr_get(eid).tag
+    val tag = expr_get_tag(eid)
 
     # Range-partitioned dispatch: tags 1-12 (hot), 13-24 (medium), 25+ (rare)
     if tag <= 12:
@@ -683,17 +686,17 @@ pub fn eval_expr(eid: i64) -> i64:
 # ===== Literal Evaluation =====
 
 fn eval_int_lit(eid: i64) -> i64:
-    val_make_int(expr_get(eid).i_val)
+    val_make_int(expr_get_int(eid))
 
 fn eval_float_lit(eid: i64) -> i64:
-    val float_text = expr_get(eid).f_val
+    val float_text = expr_get_float(eid)
     val_make_float(parse_float_text(float_text))
 
 fn eval_string_lit(eid: i64) -> i64:
-    val_make_text(expr_get(eid).s_val)
+    val_make_text(expr_get_str(eid))
 
 fn eval_bool_lit(eid: i64) -> i64:
-    val_make_bool(expr_get(eid).i_val != 0)
+    val_make_bool(expr_get_int(eid) != 0)
 
 # ===== Identifier Evaluation =====
 
@@ -712,7 +715,7 @@ fn eval_ident(eid: i64) -> i64:
                     return forced
                 return fast_val
     # Slow path: hash map lookup
-    val name = expr_get(eid).s_val
+    val name = expr_get_str(eid)
     # Annotation intrinsics: only check when name starts with @ or _
     val id_first = name[0]
     if id_first == "@":
@@ -771,52 +774,49 @@ fn eval_ident(eid: i64) -> i64:
 # ===== Binary/Unary =====
 
 fn eval_binary(eid: i64) -> i64:
-    val e_node = expr_get(eid)
-    val op = e_node.i_val
-    val left = eval_expr(e_node.left)
+    val op = expr_get_int(eid)
+    val left = eval_expr(expr_get_left(eid))
     if eval_had_error: return -1
     if op == 55 and val_is_truthy(left) == false:
         return val_make_bool(false)
     if op == 56 and val_is_truthy(left):
         return val_make_bool(true)
-    val right = eval_expr(e_node.right)
+    val right = eval_expr(expr_get_right(eid))
     if eval_had_error: return -1
     val result = val_binary_op(op, left, right)
     if result < 0:
         val err = ops_get_error()
         if err != "":
-            eval_set_error_at(err, e_node.span_id)
+            eval_set_error_at(err, expr_get_span(eid))
     result
 
 fn eval_unary(eid: i64) -> i64:
-    val e_node = expr_get(eid)
-    val op = e_node.i_val
-    val operand = eval_expr(e_node.left)
+    val op = expr_get_int(eid)
+    val operand = eval_expr(expr_get_left(eid))
     if eval_had_error: return -1
     val result = val_unary_op(op, operand)
     if result < 0:
         val err = ops_get_error()
         if err != "":
-            eval_set_error_at(err, e_node.span_id)
+            eval_set_error_at(err, expr_get_span(eid))
     result
 
 # ===== If Expression =====
 
 fn eval_if_expr(eid: i64) -> i64:
-    val e_node = expr_get(eid)
-    val cond_id = e_node.left
-    val then_id = e_node.right
-    val else_id = e_node.extra
+    val cond_id = expr_get_left(eid)
+    val then_id = expr_get_right(eid)
+    val else_id = expr_get_extra(eid)
 
     var decision_id: i64 = -1
     if rt_coverage_enabled():
-        decision_id = coverage_span_decision_id(e_node.span_id)
+        decision_id = coverage_span_decision_id(expr_get_span(eid))
     val cond_val = eval_control_condition(cond_id, decision_id)
     if eval_had_error: return -1
 
     val taken = val_is_truthy(cond_val)
     if rt_coverage_enabled():
-        val span_id = e_node.span_id
+        val span_id = expr_get_span(eid)
         if span_is_valid(span_id):
             record_control_decision(coverage_owner_file(), span_line(span_id), span_col(span_id), span_start(span_id) + 1, taken)
 
