@@ -221,3 +221,35 @@ the runner. No source change.
 - Confirmed `src/app/test_runner_new/test_runner_args.spl:112` still defaults `session_daemon = true` (`--no-session-daemon` / `--session-daemon` at lines 315-319).
 - Re-measured `test/fixtures/concurrency/conc_a_spec.spl`: `4.293s` default vs `0.446s` with `--no-session-daemon --no-session-share`.
 - Owner decision on changing the small-run default or adding a daemon lint cache remains pending; `spirv_boundary_glslang_spec.spl` content cost remains out of scope.
+
+## Update 2026-11-30 — lane p3-x3 (Windows x86_64, `work/p3-x3-20261129`)
+
+Binary: `C:/dev/keep/seeds/simple-local-20261127l.exe` (Rust seed; the only binary
+that runs `test` on this host). Spec: `test/fixtures/concurrency/conc_a_spec.spl`.
+Host loaded (cargo builds running for part of the window), so walls are envelopes;
+arms were interleaved.
+
+| pair | `--no-session-daemon --no-session-share` | default |
+|---|---|---|
+| 1 | 22.4s | 45.1s |
+| 2 | 40.6s | 41.6s |
+| 3 | 13.6s | 26.8s |
+
+- **The Linux "full-tree lint pass" shape does not reproduce here**: the default
+  run prints 158 lines (no-daemon: 133), not ~1,995.
+- **A different Windows shape is live**: the light daemon is statically bypassed
+  on every non-Linux host (`daemon_platform_bypass`, `src/app/test_runner_new/daemon_backlog.spl:57`),
+  but the seed driver still routes `test <spec>.spl` to the light-daemon CLIENT
+  (`test_should_use_light_daemon_client`, `src/compiler_rust/driver/src/main.rs:256`).
+  The client prints `test-daemon: light daemon requires Linux /proc; running directly on windows`
+  and then `run_one_direct` (`test_runner_client.spl:551`) spawns a full
+  `simple test --no-session-daemon --timeout N <spec>` per path. So the default
+  lane is 3 interpreter processes (seed banner count 3) where the explicit flag
+  is 2: one extra test-runner import closure (~1-23s on this host, paired
+  deltas +22.7s / +1.0s / +13.2s).
+- Fix sketch (not attempted — routing lives in the bootstrap-only seed driver
+  and the client also owns `--tag`, `--compiler`, dropped-flag and multi-path
+  validation that the single lane would have to absorb): on a host where
+  `daemon_platform_bypass(host_os())` is true, route `test <spec>` straight to
+  `test_runner_single.spl` with the client's validation, instead of client ->
+  nested `test --no-session-daemon`. Status stays **open**.
