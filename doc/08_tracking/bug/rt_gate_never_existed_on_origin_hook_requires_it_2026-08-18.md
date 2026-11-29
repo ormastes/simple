@@ -95,9 +95,9 @@ hook-vs-history mismatch; the push-hook owner must either land the gate or drop 
    step already fetches base and head (`--depth=PR_COMMITS+1`, no blob filter)
    for `check-rt-dual-implementation-ratchet.shs --baseline-rev "$base"`, so
    `--rev` reads both ends.
-3. **Unverified.** The first CI run of that step has not happened yet. A local
-   zero-delta run (`--roots src --rev HEAD --baseline-rev HEAD~1`) was started
-   but had not finished when this was committed.
+3. **Local zero-delta proof:** `sh scripts/check/check-no-direct-rt.shs --roots src --rev HEAD --baseline-rev HEAD~1`
+   gives `PASS — 20254 file(s) scanned (roots=src, src=6328), forbidden=6328, extern_decls=6765 (base HEAD~1: 6328)`, rc 0
+   (105m44s on this host). **Still unverified:** the first CI run of the new step.
 4. **Split out.** The frozen-baseline overage (standalone `--roots src`: 6311 on
    Linux 2026-11-29, 6967 on Windows 2026-11-27, against baseline 6290) is a
    separate owner decision: pay down the sites or regenerate the baseline after
