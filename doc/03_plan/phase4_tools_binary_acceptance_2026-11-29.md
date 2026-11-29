@@ -84,3 +84,10 @@ MSVC follow-up remains distinct: the RC68 reserve refuses the local Hello
 attempt, and a hosted Windows runner cannot satisfy a 24 GiB free-physical-RAM
 floor. A monitored lower-reserve diagnostic was requested separately; it has
 not been executed and is not release admission evidence.
+
+The first Windows job 141319529444 also passed the six checker tests, then
+installed the checksum-verified LLVM-MinGW toolchain successfully. Its next
+step failed because the materializer receipt used build/phase4-tools without
+declaring that dedicated output root. The workflow now supplies the existing
+--allow-receipt-root option for that exact private build directory; materializer
+source and pathname protections remain unchanged.
