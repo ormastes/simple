@@ -3952,17 +3952,20 @@ SPL_RUNTIME_NATIVE_TWIN int64_t rt_text_to_bytes(int64_t text_value) {
  * The hosted twin now shares that canonical tagged ABI in both directions;
  * no private byte-buffer representation crosses the Simple extern boundary.
  *
+ * When runtime_native.c is present it owns both the array and this conversion.
+ * Keep this fallback weak on ELF and Mach-O so the selected C entry does
+ * not send a C-owned boxed array to the strong Rust seed validators.
+ *
  * Layouts: a `[u8]` is byte-packed or a generic array of tagged-int slots
- * (`[0u8; 64]`, a `[u8]` literal, `push`). On ELF this body, not the
- * runtime_native.c one, is the one linked (runtime.o is first under
- * --allow-multiple-definition), and it used to copy the array data verbatim:
+ * (`[0u8; 64]`, a `[u8]` literal, `push`). This body used to copy
+ * the array data verbatim:
  * a slot array gave the low bytes of `value << 3`, and any byte >= 0x80 made
  * strict UTF-8 return NIL -- every sha256_text hex digest in a Stage 2 native
  * binary. Packed bytes are still copied verbatim; slots are narrowed by the
  * array owner; a bad element is NIL, as in
  * runtime_native.c and the Rust runtime. See doc/08_tracking/bug/
  * runtime_c_twin_first_definition_wins_linux_divergence_2026-10-20.md. */
-SPL_RUNTIME_NATIVE_TWIN int64_t rt_bytes_to_text(int64_t bytes_value) {
+SPL_RUNTIME_OWNER_TWIN int64_t rt_bytes_to_text(int64_t bytes_value) {
     int64_t len = rt_array_len_safe(bytes_value);
     if (bytes_value == 0 || len <= 0) return rt_string_new(NULL, 0);
     int64_t packed = rt_array_bytes_basis_len((SplArray*)(uintptr_t)bytes_value);
