@@ -57,12 +57,15 @@ class ConfiguredSosixProcessingExecutor:
         if not sosix_capability_ref_is_valid(session):
             return Err("invalid-processing-binding")
         if profile == ProcessingBackendProfile.VulkanHybrid:
-            # The host service owns selection. Ring acquisition and post-acquire
-            # generation validation remain inside the canonical Vulkan adapter.
+            # The host service owns selection. Open secures the ring lease.
+            # Prepare checks the selected generation. Shutdown retires the lease
+            # even if preparation fails.
             val device_token = vulkan_get_device()
             if device_token <= 0:
                 return Err("vulkan-ring-bound-physical-device-required")
-            val scan = ProcessingVulkanSosixScan.open(session, slot_index)
+            val scan = match ProcessingVulkanSosixScan.open(session, slot_index):
+                case Ok(owner): owner
+                case Err(reason): return Err(reason)
             val owner = _VulkanProfileOwner(scan: scan, expected_device_token: device_token)
             return Ok(ConfiguredSosixProcessingExecutor(provider: _SosixProfileOwner.Vulkan(owner)))
         match ProcessingSosixExecutor.open(session, profile, slot_index):
@@ -121,9 +124,8 @@ class ConfiguredSosixProcessingExecutor:
                         Ok(ProcessingSosixResult(completion: result.completion, output: result.output,
                             origin: result.origin, device: device))
             case _SosixProfileOwner.Vulkan(owner):
-                val completion = match owner.scan.observe(ticket):
-                    case Ok(ProcessingObservation.Terminal(result)): result
-                    case Ok(_): return Err("processing-sosix-result-unavailable")
+                val completion = match owner.scan.completion(ticket):
+                    case Ok(result): result
                     case Err(reason): return Err(reason)
                 match owner.scan.take_result(ticket):
                     case Err(reason): Err(reason)

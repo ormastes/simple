@@ -12,7 +12,7 @@ use std.common.contracts.sosix.operation_v1.{
     sosix_operation_complete, sosix_operation_release, sosix_operation_is_terminal
 }
 use std.common.contracts.sosix.processing_execution_v1.{
-    ProcessingBinding, ProcessingTicket, ProcessingObservation,
+    ProcessingBinding, ProcessingCompletion, ProcessingTicket, ProcessingObservation,
     processing_binding_is_valid, processing_observe_owned_slot
 }
 use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
@@ -32,18 +32,19 @@ class ProcessingVulkanSosixScan:
     output: ProcessingVulkanScanOutput?
     failure: text
 
-    static fn open(session: SosixCapabilityRef, slot_index: u32) -> ProcessingVulkanSosixScan:
-        val scan = ProcessingVulkanRingScan.open()
-        val generation = if sosix_capability_ref_is_valid(session) and scan.ring.is_open():
-            processing_allocate_owner_generation()
-        else:
-            0
+    static fn open(session: SosixCapabilityRef, slot_index: u32) -> Result<ProcessingVulkanSosixScan, text>:
+        if not sosix_capability_ref_is_valid(session):
+            return Err("invalid-processing-binding")
+        val generation = processing_allocate_owner_generation()
         if generation <= 0:
-            val _ = scan.shutdown()
-        ProcessingVulkanSosixScan(scan: scan,
+            return Err("processing-owner-generation-exhausted")
+        val scan = ProcessingVulkanRingScan.open()
+        if not scan.ring.is_open():
+            return Err("vulkan-ring-unavailable")
+        Ok(ProcessingVulkanSosixScan(scan: scan,
             binding: ProcessingBinding(session: session, provider_generation: generation.to_u64()),
             slot_index: slot_index, slot: sosix_operation_slot_new(),
-            native_token: 0, unknown: false, closed: false, output: None, failure: "")
+            native_token: 0, unknown: false, closed: false, output: None, failure: ""))
 
     me prepare(expected_device_token: i64) -> Result<bool, text>:
         if not processing_binding_is_valid(self.binding) or self.closed:
@@ -96,14 +97,20 @@ class ProcessingVulkanSosixScan:
         self.native_token = 0
         processing_observe_owned_slot(ticket, self.binding, self.slot_index, self.slot, true)
 
-    # Transfer the result exactly once and recycle only the retired slot.
-    me take_result(ticket: ProcessingTicket) -> Result<ProcessingVulkanScanOutput, text>:
+    fn completion(ticket: ProcessingTicket) -> Result<ProcessingCompletion, text>:
         match processing_observe_owned_slot(ticket, self.binding, self.slot_index, self.slot, not self.unknown):
             case Err(reason): return Err(reason)
-            case Ok(ProcessingObservation.Terminal(_)): pass
+            case Ok(ProcessingObservation.Terminal(receipt)):
+                if self.unknown or self.native_token != 0:
+                    return Err("vulkan-sosix-scan-not-retired")
+                Ok(receipt)
             case _: return Err("vulkan-sosix-scan-result-unavailable")
-        if self.native_token != 0:
-            return Err("vulkan-sosix-scan-not-retired")
+
+    # Transfer the result exactly once and recycle only the retired slot.
+    me take_result(ticket: ProcessingTicket) -> Result<ProcessingVulkanScanOutput, text>:
+        match self.completion(ticket):
+            case Err(reason): return Err(reason)
+            case Ok(_): pass
         val released = sosix_operation_release(self.slot, ticket.operation)
         self.slot = released.slot
         if self.output.is_some():
