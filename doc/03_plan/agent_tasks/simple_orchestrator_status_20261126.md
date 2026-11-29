@@ -4,6 +4,79 @@ Snapshot taken 2026-11-26 (Asia/Seoul) against `release/1.0.0` at
 `7035e24b2679a83499cd6c841514b75b5cdd9c72`. Update this plan when a gate
 changes state and record the source revision and supporting evidence.
 
+## Status — 2026-11-29 (Claude session)
+
+Against `release/1.0.0` at `16af389b28d`. Spec evidence below is from the
+**Rust seed interpreter (diagnostic)** unless a row says otherwise; none of it
+is native qualification.
+
+### Done since 2026-11-27
+
+- **Qualification spec pre-run:** all 137 specs in the native-qualification
+  inventory ran on the seed. The fix PRs that landed:
+  - #12339 fixed four specs.
+  - #12375 fixed `dir_remove`, so `remote_run_settle_v1` passes 9/9 and
+    `remote_run_drive_v1` 37/37. The drive spec takes about 1522 s, all of it
+    Ed25519 signing, so it needs a timeout above 900 s.
+  - #12383: six specs report BLOCKED instead of failing (todo 494: Windows
+    route/root fixtures; todo 495: caret/local controller binaries are not
+    built before the specs run).
+  - #12389 made the helper journal 0600 under any umask and fixed three stale
+    fixtures; `fv2_wave6` is deferred (#12394).
+  - #12395 corrected the quarantined-reopen spec to the owner decision. The
+    product keeps `Uncertain`, and a normal reopen releases it.
+- **Qualification script:** #12340. The peer build runs in its own
+  session/scope and its whole process tree is killed and reaped on timeout,
+  error, or exit.
+- **Runtime/seed fixes:**
+  - #12336: `rt_bytes_to_text` handles slot arrays, which fixes `sha256_text`
+    returning nil.
+  - #12348: an audit of the C runtime's duplicate symbols, plus a twin-body
+    gate.
+  - #12346: the seed gained nine libc externs.
+  - #12324/#12331/#12335: `byte_len` method resolution.
+  - #12356: an `is_none` typing fix in `pure_adapter_v1`.
+- **Host config:** #12334 moves Host unit settings into the root-owned
+  `/etc/simple-host/host.sdn`; the unit carries no `SIMPLE_*` environment.
+- **Guest live rows (Podman in a QEMU guest)** pass five checks: SSH, broker
+  install, launch template, argv digest, and busybox run. Workspace
+  start/stop/destroy needs a newer compiler.
+
+### Self-hosted compiler lane (P3 → P3 → P4)
+
+Lane `/home/yoon/dev/p3p3-lane-20261128`; Stage 2 sha `c7c151462a20`.
+
+| Step | State |
+|---|---|
+| P3a | **Built.** `build/phase3-a/simple`, sha256 `480241e1fa8d…` (dynlib). `--version`, hello and a 3-check program pass. MIR used 1–3 joined shard workers; dropped-worker claims were re-released by hand. |
+| P3b (P3a builds itself) | All 1648 modules went through MIR with 0 failures (1522 objects). **Packaging failed** (`library-unit dyn-lib packaging failed: ... missing manifest`). The objects were later deleted to free disk. |
+| P3b root cause | Compiler bug: text params and captures of a `fn(text) -> text` lambda are lowered untagged. Stage 2 has it, so P3a inherits it. It is fixed upstream by `5c1fcf2254a`, after the lane's frozen tree. Record: `doc/08_tracking/bug/self_hosted_lambda_text_params_lowered_untagged_2026-11-29.md`. |
+| P3b next (owner decision 2026-11-29) | Rebuild P3b from P3a once disk allows (about 3 h), keeping its cache until it is linked, then package it with Stage 2 or link it by hand. The result is **diagnostic only**: P3a still carries the lambda bug. |
+| P4 (full CLI, built by P3a) | Killed at 08:19 by its 60G cgroup cap. One MIR worker held about 52 GB of whole-closure HIR. Four modules also failed; tagged `@workaround` patches are saved in the lane as `frozen-tree-workarounds-20261129.patch` (three are frozen-tree drift; `engine2d` is an Option-narrowing bug). |
+| HIR shard workers | Refused for the dynlib P3a: the `$ORIGIN` RUNPATH fails the executable pin, so HIR runs serially in-process. Record: `doc/08_tracking/bug/p3_dynlib_stage3_unpinnable_runpath_blocks_p3b_hir_shards_2026-11-29.md`. |
+| Host | The root disk is at 100%, and a cleanup of temp files and stale worktrees is running. Other sessions' bootstraps hold about 46 GB of RAM. |
+
+### Remaining, in order
+
+1. Free the disk; rebuild and link P3b; sanity-check it and compare it with
+   P3a.
+2. P4 full CLI, with a cap of 75–80G or more. Sanity: `--version`, `test` with
+   executed>0, hello native-build, `sha256_text`. A compiler without the
+   lambda bug needs a P3a rebuilt from the fixed tree.
+3. `sh scripts/check/run-orchestrator-native-qualification.shs <P4 bin>`.
+4. Guest live Podman workspace start/stop/destroy rows and the container specs
+   on the native binary.
+5. Remove workarounds whose fixes are verified on rebuild, including
+   `lb_byte_len`.
+6. Seed-only gaps stay as TODO, labelled "Rust seed interpreter, diagnostic":
+   - `host_agent_terminal_context_v2` needs `gettid`;
+   - `host_service_runtime_v2` needs `rt_local_unix_listen_v1`;
+   - `host_signed_prepare`;
+   - `host_service_storage_v3`;
+   - `host_execute_request` (UTF-8 byte limits);
+   - `linux_service_native_identity_v3` needs the main-thread policy.
+7. Windows rows are out of scope for this lane.
+
 ## Follow-up — 2026-11-26
 
 - The Windows Docker provider landed a live process-isolation smoke test
