@@ -1,0 +1,182 @@
+# C6 Sorted Entry Array backend for keys with total order (Ord + Eq).
+# Dense flat parallel `entry_keys` + `entry_values` arrays kept sorted by key:
+# zero per-node child/height metadata (unlike OrderedMap's 8-byte node_meta),
+# O(log n) binary-search lookup, cache-friendly ordered iteration, and exact
+# Optional/None vs absent distinction via `contains_key`.
+# Best suited for read-mostly, frozen, or moderate-size ordered collections.
+
+use std.hash.Hash
+use std.nogc_sync_mut.sffi.ordered_key_cmp.{ordered_key_native_cmp, ordered_key_native_usable}
+use std.nogc_sync_mut.src.map.Map
+use std.nogc_sync_mut.src.collections.ordered_map.{OrderedMap, OrderedMapEntry}
+
+fn sorted_array_checked_relation(equal: bool, order: i64) -> i64:
+    if (equal and order != 0) or (not equal and order == 0):
+        panic("SortedArrayMap key Eq and Ord disagree")
+    if equal:
+        return 0
+    if order < 0:
+        return -1
+    1
+
+struct SortedArrayMap<K, V> where K: Ord + Eq:
+    entry_keys: [K]
+    entry_values: [V]
+    last_lookup_comparisons: i64
+    last_update_comparisons: i64
+
+    static fn new() -> SortedArrayMap<K, V>:
+        SortedArrayMap(
+            entry_keys: [],
+            entry_values: [],
+            last_lookup_comparisons: 0,
+            last_update_comparisons: 0
+        )
+
+    static fn with_capacity(_capacity: i64) -> SortedArrayMap<K, V>:
+        SortedArrayMap.new()
+
+    fn len() -> i64:
+        self.entry_keys.len()
+
+    fn is_empty() -> bool:
+        self.entry_keys.len() == 0
+
+    fn lookup_comparisons() -> i64:
+        self.last_lookup_comparisons
+
+    fn update_comparisons() -> i64:
+        self.last_update_comparisons
+
+    fn binary_search_slot(key: K) -> (bool, i64, i64):
+        if not ordered_key_native_usable(key):
+            panic("SortedArrayMap key type has no supported native order")
+        var low: i64 = 0
+        var high: i64 = self.entry_keys.len()
+        var comparisons: i64 = 2
+        while low < high:
+            val mid = low + (high - low) / 2
+            val cur = self.entry_keys[mid]
+            comparisons = comparisons + 2
+            val order = sorted_array_checked_relation(key == cur, ordered_key_native_cmp(key, cur))
+            if order == 0:
+                return (true, mid, comparisons)
+            if order < 0:
+                high = mid
+            else:
+                low = mid + 1
+        (false, low, comparisons)
+
+    fn contains_key(key: K) -> bool:
+        val found = self.binary_search_slot(key)
+        found[0]
+
+    fn get(key: K) -> V?:
+        val found = self.binary_search_slot(key)
+        if not found[0]:
+            return None
+        Some(self.entry_values[found[1]])
+
+    me put(key: K, value: V) -> bool:
+        val found = self.binary_search_slot(key)
+        self.last_update_comparisons = found[2]
+        val pos = found[1]
+        if found[0]:
+            self.entry_keys[pos] = key
+            self.entry_values[pos] = value
+            return false
+        self.entry_keys.push(key)
+        self.entry_values.push(value)
+        var i = self.entry_keys.len() - 1
+        while i > pos:
+            self.entry_keys[i] = self.entry_keys[i - 1]
+            self.entry_values[i] = self.entry_values[i - 1]
+            i = i - 1
+        self.entry_keys[pos] = key
+        self.entry_values[pos] = value
+        true
+
+    me insert(key: K, value: V) -> bool:
+        self.put(key, value)
+
+    me remove(key: K) -> V?:
+        val found = self.binary_search_slot(key)
+        self.last_update_comparisons = found[2]
+        if not found[0]:
+            return None
+        val pos = found[1]
+        val old_val = self.entry_values[pos]
+        val last = self.entry_keys.len() - 1
+        var i = pos
+        while i < last:
+            self.entry_keys[i] = self.entry_keys[i + 1]
+            self.entry_values[i] = self.entry_values[i + 1]
+            i = i + 1
+        self.entry_keys.pop()
+        self.entry_values.pop()
+        Some(old_val)
+
+    me clear():
+        self.entry_keys = []
+        self.entry_values = []
+        self.last_lookup_comparisons = 0
+        self.last_update_comparisons = 0
+
+    fn keys() -> [K]:
+        var out: [K] = []
+        for k in self.entry_keys:
+            out.push(k)
+        out
+
+    fn values() -> [V]:
+        var out: [V] = []
+        for v in self.entry_values:
+            out.push(v)
+        out
+
+    fn entries() -> [OrderedMapEntry<K, V>]:
+        var out: [OrderedMapEntry<K, V>] = []
+        for i in 0..self.entry_keys.len():
+            out.push(OrderedMapEntry(key: self.entry_keys[i], value: self.entry_values[i]))
+        out
+
+pub fn sorted_array_from_ordered_map<K, V>(source: OrderedMap<K, V>) -> SortedArrayMap<K, V> where K: Ord + Eq:
+    """Convert an OrderedMap in single in-order scan (O(n), no binary searches)."""
+    var keys: [K] = []
+    var vals: [V] = []
+    for entry in source.entries():
+        keys.push(entry.key)
+        vals.push(entry.value)
+    SortedArrayMap(entry_keys: keys, entry_values: vals, last_lookup_comparisons: 0, last_update_comparisons: 0)
+
+pub fn sorted_array_to_ordered_map<K, V>(source: SortedArrayMap<K, V>) -> OrderedMap<K, V> where K: Ord + Eq:
+    var out: OrderedMap<K, V> = OrderedMap.new()
+    for i in 0..source.entry_keys.len():
+        out.put(source.entry_keys[i], source.entry_values[i])
+    out
+
+pub fn sorted_array_from_linear<K, V>(entries: [OrderedMapEntry<K, V>]) -> SortedArrayMap<K, V> where K: Ord + Eq:
+    var out: SortedArrayMap<K, V> = SortedArrayMap.new()
+    for entry in entries:
+        out.put(entry.key, entry.value)
+    out
+
+pub fn sorted_array_to_linear<K, V>(source: SortedArrayMap<K, V>) -> [OrderedMapEntry<K, V>] where K: Ord + Eq:
+    source.entries()
+
+pub fn sorted_array_from_map<K, V>(source: Map<K, V>) -> SortedArrayMap<K, V> where K: Hash + Ord + Eq:
+    var out: SortedArrayMap<K, V> = SortedArrayMap.new()
+    for pair in source.entries():
+        out.put(pair[0], pair[1])
+    out
+
+pub fn sorted_array_to_map<K, V>(source: SortedArrayMap<K, V>) -> Map<K, V> where K: Hash + Ord + Eq:
+    var out: Map<K, V> = Map.with_capacity((source.entry_keys.len() * 2) as i32)
+    for i in 0..source.entry_keys.len():
+        out.insert(source.entry_keys[i], source.entry_values[i])
+    out
+
+export SortedArrayMap
+export sorted_array_from_ordered_map, sorted_array_to_ordered_map
+export sorted_array_from_linear, sorted_array_to_linear
+export sorted_array_from_map, sorted_array_to_map
