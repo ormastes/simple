@@ -17,6 +17,15 @@ that would print success markers and exit 1. The prior release wrapper returned
 0 even though it also recorded an overall failure. Other checks in this
 inventory still need their own evidence.
 
+## Engine2D no-mirror fast render check hardened on 2026-11-29
+
+`check-engine2d-nomirror-fast-render-evidence.shs` now admits a source-matched
+Stage 4 producer before launching Metal capture or replacing prior evidence.
+The wrapper requires a zero harness exit, one pass summary, and positive
+matching render and routing measurements. Missing Metal is unavailable.
+The prior wrapper accepted a pass summary from a child that exited 1. The
+normal `--self-check` rejects that executable before launch.
+
 ## The pattern
 
 ```sh
