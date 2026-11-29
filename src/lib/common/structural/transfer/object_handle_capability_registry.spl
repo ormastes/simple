@@ -1,0 +1,176 @@
+# ============================================================================
+# common/structural/transfer/object_handle_capability_registry.spl
+#
+# Bounded owner-scoped capability registry for immutable ObjectHandle transfers.
+# Pure-Simple reference model: stores no raw pointers or addresses, mints
+# monotonic nonzero opaque tokens, binds (region_id, generation, target_domain,
+# ownership_token, owner_context), consumes on single valid verification to
+# reject replay, and supports owner-only revocation with slot reuse.
+# ============================================================================
+
+use std.common.structural.transfer.transfer_contracts.{
+    TRANSFER_SCHEMA_VERSION,
+    ParallelExecutionDomain,
+    ParallelTransferMode,
+    ParallelTransferPayload,
+    TransferEnvelopeV1,
+    parallel_execution_domain_to_u8,
+    parallel_transfer_mode_to_u8,
+    parallel_transfer_payload_to_u8
+}
+
+struct ObjectHandleCapabilityV1:
+    owner_context: i64
+    region_id: i64
+    generation: i64
+    target_domain: ParallelExecutionDomain
+    ownership_token: i64
+
+struct ObjectHandleCapabilityMintResultV1:
+    ok: bool
+    handle: ObjectHandleCapabilityV1
+
+struct _CapabilitySlotV1:
+    active: bool
+    owner_context: i64
+    region_id: i64
+    generation: i64
+    target_domain: i64
+    ownership_token: i64
+
+fn _zero_capability_handle(owner_context: i64, target_domain: ParallelExecutionDomain) -> ObjectHandleCapabilityV1:
+    ObjectHandleCapabilityV1(
+        owner_context: owner_context,
+        region_id: 0,
+        generation: 0,
+        target_domain: target_domain,
+        ownership_token: 0
+    )
+
+fn _empty_capability_slot() -> _CapabilitySlotV1:
+    _CapabilitySlotV1(
+        active: false,
+        owner_context: 0,
+        region_id: 0,
+        generation: 0,
+        target_domain: 0,
+        ownership_token: 0
+    )
+
+struct ObjectHandleCapabilityRegistryV1:
+    owner_context: i64
+    max_slots: i64
+    next_seq: i64
+    slots: [_CapabilitySlotV1]
+
+    static fn create(owner_context: i64, capacity: i64) -> ObjectHandleCapabilityRegistryV1:
+        val bounded_cap = if capacity > 0: capacity else: 0
+        var slots: [_CapabilitySlotV1] = []
+        var i = 0
+        while i < bounded_cap:
+            slots.push(_empty_capability_slot())
+            i = i + 1
+        ObjectHandleCapabilityRegistryV1(
+            owner_context: owner_context,
+            max_slots: bounded_cap,
+            next_seq: 1,
+            slots: slots
+        )
+
+    fn capacity() -> i64:
+        self.max_slots
+
+    fn live_count() -> i64:
+        var count = 0
+        var i = 0
+        while i < self.slots.len():
+            if self.slots[i].active:
+                count = count + 1
+            i = i + 1
+        count
+
+    me mint(region_id: i64, generation: i64, target_domain: ParallelExecutionDomain) -> ObjectHandleCapabilityMintResultV1:
+        val zero = _zero_capability_handle(self.owner_context, target_domain)
+        if self.owner_context <= 0 or region_id <= 0 or generation <= 0:
+            return ObjectHandleCapabilityMintResultV1(ok: false, handle: zero)
+        val target_u8 = parallel_execution_domain_to_u8(target_domain)
+        if target_u8 != 2 and target_u8 != 5:
+            return ObjectHandleCapabilityMintResultV1(ok: false, handle: zero)
+        var free_idx = -1
+        var i = 0
+        while i < self.slots.len():
+            if not self.slots[i].active:
+                free_idx = i
+                break
+            i = i + 1
+        if free_idx < 0:
+            return ObjectHandleCapabilityMintResultV1(ok: false, handle: zero)
+        val token = self.next_seq * 64
+        self.next_seq = self.next_seq + 1
+        self.slots[free_idx] = _CapabilitySlotV1(
+            active: true,
+            owner_context: self.owner_context,
+            region_id: region_id,
+            generation: generation,
+            target_domain: target_u8,
+            ownership_token: token
+        )
+        val handle = ObjectHandleCapabilityV1(
+            owner_context: self.owner_context,
+            region_id: region_id,
+            generation: generation,
+            target_domain: target_domain,
+            ownership_token: token
+        )
+        ObjectHandleCapabilityMintResultV1(ok: true, handle: handle)
+
+    me validate(envelope: TransferEnvelopeV1, owner_context: i64) -> bool:
+        if owner_context <= 0 or owner_context != self.owner_context:
+            return false
+        if envelope.contract_version != TRANSFER_SCHEMA_VERSION:
+            return false
+        if envelope.region_id <= 0 or envelope.generation <= 0 or envelope.ownership_token <= 0:
+            return false
+        if envelope.source_invalidated:
+            return false
+        if parallel_transfer_mode_to_u8(envelope.mode) != 1:
+            return false
+        if parallel_transfer_payload_to_u8(envelope.payload) != 4:
+            return false
+        val src_u8 = parallel_execution_domain_to_u8(envelope.source_domain)
+        val tgt_u8 = parallel_execution_domain_to_u8(envelope.target_domain)
+        if src_u8 == tgt_u8:
+            return false
+        var i = 0
+        while i < self.slots.len():
+            val slot = self.slots[i]
+            if (slot.active and
+                slot.owner_context == owner_context and
+                slot.region_id == envelope.region_id and
+                slot.generation == envelope.generation and
+                slot.target_domain == tgt_u8 and
+                slot.ownership_token == envelope.ownership_token):
+                self.slots[i] = _empty_capability_slot()
+                return true
+            i = i + 1
+        false
+
+    me revoke(handle: ObjectHandleCapabilityV1, owner_context: i64) -> bool:
+        if owner_context <= 0 or owner_context != self.owner_context:
+            return false
+        if handle.owner_context != owner_context or handle.ownership_token <= 0:
+            return false
+        val tgt_u8 = parallel_execution_domain_to_u8(handle.target_domain)
+        var i = 0
+        while i < self.slots.len():
+            val slot = self.slots[i]
+            if (slot.active and
+                slot.owner_context == owner_context and
+                slot.region_id == handle.region_id and
+                slot.generation == handle.generation and
+                slot.target_domain == tgt_u8 and
+                slot.ownership_token == handle.ownership_token):
+                self.slots[i] = _empty_capability_slot()
+                return true
+            i = i + 1
+        false

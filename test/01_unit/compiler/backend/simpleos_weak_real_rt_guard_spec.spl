@@ -1,0 +1,53 @@
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{process_run, file_write, dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use compiler.backend.simpleos_native_guards.{simpleos_check_no_fabricated_rt_stubs}
+use compiler.backend.simpleos_native_symbols.{simpleos_defined_symbols_any_binding}
+use compiler.backend.simpleos_native_trivial_body.{simpleos_trivial_body_rt_symbols}
+
+fn _make_elf_pair(tag: text) -> (text, text, text, text):
+    val tmp_dir = "build/test_simpleos_weak_real_{tag}_{getpid()}"
+    dir_create_all(tmp_dir)
+    val real_c = "{tmp_dir}/real.c"
+    val real_o = "{tmp_dir}/real.o"
+    val user_real_c = "{tmp_dir}/user_real.c"
+    val user_real_o = "{tmp_dir}/user_real.o"
+    val user_triv_c = "{tmp_dir}/user_triv.c"
+    val user_triv_o = "{tmp_dir}/user_triv.o"
+
+    val real_src = "__attribute__((weak)) long rt_weak_real_probe(long a) {\n    long s = 0;\n    for (long i = 0; i < a; i++) s += i;\n    return s;\n}\n__attribute__((weak)) long rt_weak_trivial_probe(void) {\n    return 0;\n}\n"
+    val user_real_src = "extern long rt_weak_real_probe(long a);\nlong call_real(long x) { return rt_weak_real_probe(x); }\n"
+    val user_triv_src = "extern long rt_weak_trivial_probe(void);\nlong call_triv(void) { return rt_weak_trivial_probe(); }\n"
+
+    file_write(real_c, real_src)
+    file_write(user_real_c, user_real_src)
+    file_write(user_triv_c, user_triv_src)
+
+    val (_o1, _e1, c1) = process_run("clang", ["--target=x86_64-unknown-elf", "-O0", "-ffreestanding", "-c", real_c, "-o", real_o])
+    val (_o2, _e2, c2) = process_run("clang", ["--target=x86_64-unknown-elf", "-O0", "-ffreestanding", "-c", user_real_c, "-o", user_real_o])
+    val (_o3, _e3, c3) = process_run("clang", ["--target=x86_64-unknown-elf", "-O0", "-ffreestanding", "-c", user_triv_c, "-o", user_triv_o])
+    if c1 != 0 or c2 != 0 or c3 != 0:
+        return ("", "", "", tmp_dir)
+    (real_o, user_real_o, user_triv_o, tmp_dir)
+
+describe "SimpleOS fabricated-rt guard weak-real classification":
+    it "accepts weak definitions with non-trivial bodies and rejects weak constant-return stubs":
+        val (real_o, user_real_o, user_triv_o, tmp_dir) = _make_elf_pair("weak")
+        expect(real_o != "").to_equal(true)
+
+        val defined = simpleos_defined_symbols_any_binding([real_o])
+        expect(defined).to_contain("rt_weak_real_probe")
+        expect(defined).to_contain("rt_weak_trivial_probe")
+
+        val trivial = simpleos_trivial_body_rt_symbols([real_o])
+        expect(trivial).to_contain("rt_weak_trivial_probe")
+        expect(trivial.contains("rt_weak_real_probe")).to_equal(false)
+
+        val ok_res = simpleos_check_no_fabricated_rt_stubs("unbaselined_weak_real_test.elf", [user_real_o], [real_o])
+        expect(ok_res.is_ok()).to_equal(true)
+
+        val err_res = simpleos_check_no_fabricated_rt_stubs("unbaselined_weak_real_test.elf", [user_triv_o], [real_o])
+        expect(err_res.is_err()).to_equal(true)
+        expect(err_res.unwrap_err()).to_contain("rt_weak_trivial_probe")
+
+        dir_remove_all(tmp_dir)
