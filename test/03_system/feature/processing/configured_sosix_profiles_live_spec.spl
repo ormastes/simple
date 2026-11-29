@@ -6,6 +6,7 @@ use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation}
 use std.common.processing.backend_profile.{ProcessingBackendProfile}
 use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
 use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.processing_ir.{processing_ir_fill_u32}
 use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
 use std.gc_async_mut.processing.configured_sosix.*
 use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
@@ -62,3 +63,33 @@ describe "Configured SOSIX scan profiles":
         expect(vulkan.take_result(ticket).is_err()).to_equal(true)
         expect(vulkan.shutdown()).to_equal(true)
         expect(vulkan_shutdown()).to_equal(true)
+
+describe "Portable legacy placement through configured SOSIX":
+    it "lets a hybrid profile keep a host stage while strict CUDA rejects it":
+        # @req PX-02 PX-04 PX-07 PX-09 REQ-TILE-013
+        val session = SosixCapabilityRef(slot: 18, generation: 1)
+        val operation = ProcessingCpuOperation.Legacy(processing_ir_fill_u32(3, 7u32))
+        step("Prepare the portable fill through the CUDA hybrid owner")
+        var hybrid = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CudaHybrid, 4).unwrap()
+        val plan = hybrid.prepare(operation).unwrap()
+        val ticket = hybrid.submit(plan).unwrap()
+        expect(ticket.operation.generation).to_equal(1u32)
+        expect(hybrid.submit(plan).is_err()).to_equal(true)
+
+        step("Consume a host receipt without a device identity")
+        val result = hybrid.take_result(ticket).unwrap()
+        expect(result.origin).to_equal(ProcessingBackendOrigin.Host)
+        expect(result.completion.completion.transferred).to_equal(12u64)
+        match result.output:
+            case ProcessingCpuOutput.Legacy(values): expect(values).to_equal([7u32, 7u32, 7u32])
+            case _: fail("the host placement returned a different result kind")
+        match result.device:
+            case ProcessingDeviceEvidence.NoDevice: pass
+            case _: fail("a portable host stage cannot claim device origin")
+        expect(hybrid.take_result(ticket).is_err()).to_equal(true)
+        expect(hybrid.shutdown()).to_equal(true)
+
+        step("Reject the same fill under the strict native placement requirement")
+        var strict = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CudaStrict, 4).unwrap()
+        expect(strict.prepare(operation).unwrap_err()).to_equal("processing-cuda-operation-unsupported")
+        expect(strict.shutdown()).to_equal(true)
