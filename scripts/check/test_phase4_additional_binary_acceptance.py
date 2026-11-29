@@ -292,7 +292,9 @@ class NativeSjStatusTests(unittest.TestCase):
                 calls.append((label, list(map(str, command))))
                 self.assertEqual(env["PATH"].split(os.pathsep)[0], str(jj.parent))
                 if label == "jj-version":
-                    return (0, "jj 0.32.1\n" if mode == "same-minor-wrong-release" else "jj 0.33.0\n" if mode == "off-pin" else "jj 0.32.0\n")
+                    if mode == "bare-release-prefix": return 0, "jj 0.32.0\n"
+                    if mode == "different-release-commit": return 0, "jj 0.32.0-deadbeef\n"
+                    return (0, "jj 0.32.1\n" if mode == "same-minor-wrong-release" else "jj 0.33.0\n" if mode == "off-pin" else "jj 0.32.0-44de571887f261a94f543d977a7ab3a9df918aba\n")
                 if label == "jj-snapshot": return (1 if mode == "snapshot-failed" else 0, "")
                 if label == "jj-status": return (0, "canned" if mode == "missing-nonce" else expected)
                 if label == "sj-native-status":
@@ -319,9 +321,13 @@ class NativeSjStatusTests(unittest.TestCase):
             with self.subTest(mode=mode), self.assertRaises(acceptance.PrerequisiteFailure):
                 self.exercise(mode)
 
-    def test_native_status_rejects_same_minor_other_release(self):
-        with self.assertRaisesRegex(acceptance.PrerequisiteFailure, "official JJ 0.32.0 pin"):
-            self.exercise("same-minor-wrong-release")
+    def test_native_status_accepts_exact_observed_official_version(self):
+        self.assertEqual(self.exercise("observed-official-version"), 4)
+
+    def test_native_status_rejects_nonmatching_official_version_strings(self):
+        for mode in ("bare-release-prefix", "different-release-commit", "same-minor-wrong-release"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(acceptance.PrerequisiteFailure, "official JJ 0.32.0 pin"):
+                self.exercise(mode)
 
     def test_native_status_rehashes_actual_dependency_after_run(self):
         with self.assertRaisesRegex(AssertionError, "pinned JJ bytes changed"):

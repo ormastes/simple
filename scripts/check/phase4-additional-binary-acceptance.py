@@ -263,7 +263,7 @@ def sj_native_status(binary, evidence, cwd, env, name, dependency_receipt):
     evidence.identities["jj-dependency-receipt"] = (receipt, digest(receipt))
     try:
         rc, version = evidence.run("jj-version", [jj, "--version"], cwd, env)
-        if rc != 0 or version.strip() != "jj 0.32.0":
+        if rc != 0 or version.strip() != "jj 0.32.0-44de571887f261a94f543d977a7ab3a9df918aba":
             raise PrerequisiteFailure("native SJ status BLOCKED: dependency does not match official JJ 0.32.0 pin")
         evidence.checks += 1
         rc, _ = evidence.run("jj-init", [jj, "git", "init", "--colocate", "."], cwd, env)
