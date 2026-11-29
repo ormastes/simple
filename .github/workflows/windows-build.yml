@@ -49,6 +49,10 @@ on:
         description: 'Bootstrap parallel build jobs (1-64)'
         type: number
         default: 24
+      producer_only:
+        description: 'Qualify and retain canonical MSVC P3; skip legacy stage2 diagnostics'
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
@@ -357,8 +361,37 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Qualify and package canonical MSVC P3
+        if: github.event_name == 'workflow_dispatch' && inputs.producer_only
+        shell: pwsh
+        env:
+          SIMPLE_WINDOWS_ABI: msvc
+          SIMPLE_LINKER_FLAVOR: msvc
+        run: python scripts/check/package-windows-msvc-producer.py
+
+      - name: Upload qualified MSVC P3 producer
+        if: success() && github.event_name == 'workflow_dispatch' && inputs.producer_only
+        uses: actions/upload-artifact@v4
+        with:
+          name: approved-producer-windows-x86_64-msvc-p3-${{ github.sha }}
+          path: build/msvc-producer/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Retain MSVC producer qualification diagnostics
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.producer_only
+        uses: actions/upload-artifact@v4
+        with:
+          name: msvc-producer-diagnostics-${{ github.sha }}
+          path: |
+            build/msvc-producer/**
+            build/bootstrap/logs/**
+          if-no-files-found: warn
+          retention-days: 14
+
       # Stage 2: compile Simple compiler from source using the seed
       - name: Stage 2 compile
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.producer_only) }}
         shell: bash
         env:
           SIMPLE_LINKER_FLAVOR: ${{ matrix.linker-flavor }}
@@ -378,12 +411,14 @@ jobs:
       # MinGW is used only as the target linker for this post-bootstrap
       # PE/COFF relocation test; the seed C compiler remains verified clang-cl.
       - name: Install MinGW relocation linker
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.producer_only) }}
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
           install: mingw-w64-x86_64-gcc
 
       - name: Verify Windows bootstrap global relocations
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.producer_only) }}
         shell: msys2 {0}
         env:
           SIMPLE_BINARY: build/bootstrap/simple_stage2.exe
@@ -391,6 +426,7 @@ jobs:
 
       # Stage 2 LLVM: compile Simple compiler using stage1 + LLVM lib backend
       - name: Stage 2 with LLVM lib backend
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.producer_only) }}
         shell: bash
         env:
           SIMPLE_BOOTSTRAP: "1"
@@ -416,8 +452,8 @@ jobs:
           fi
 
       - name: Upload LLVM stage2 binary
+        if: always() && !(github.event_name == 'workflow_dispatch' && inputs.producer_only)
         uses: actions/upload-artifact@v4
-        if: always()
         with:
           name: llvm-stage2-${{ matrix.toolchain }}-${{ github.sha }}
           path: build/bootstrap/simple_llvm_stage2.exe
@@ -425,8 +461,8 @@ jobs:
           retention-days: 7
 
       - name: Upload seed binary
+        if: always() && !(github.event_name == 'workflow_dispatch' && inputs.producer_only)
         uses: actions/upload-artifact@v4
-        if: always()
         with:
           name: seed-${{ matrix.toolchain }}-${{ github.sha }}
           path: src/compiler_rust/target/${{ matrix.rust-target }}/bootstrap/simple.exe
@@ -434,8 +470,8 @@ jobs:
           retention-days: 7
 
       - name: Upload stage2 binary
+        if: always() && !(github.event_name == 'workflow_dispatch' && inputs.producer_only)
         uses: actions/upload-artifact@v4
-        if: always()
         with:
           name: stage2-${{ matrix.toolchain }}-${{ github.sha }}
           path: build/bootstrap/simple_stage2.exe
