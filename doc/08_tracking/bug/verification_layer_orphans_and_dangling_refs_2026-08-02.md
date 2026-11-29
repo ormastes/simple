@@ -500,7 +500,7 @@ Leaving OPEN.
 |---|---|---|
 | `check-gpu-runnable.shs` | open (needs `bin/simple`) | **wired**: `.github/workflows/core-mcp-dev-pipeline.yml:197` runs `sh scripts/check/check-gpu-runnable.shs` |
 | `stage4-diagnostic-two-phase.shs` | open, "likely misfiled" | **deleted** as dead code (see below) |
-| `check-utf8-slice-audit-live.shs` | open (needs `bin/simple`) | **kept, explicitly unwired**: it refuses to trust a UTF-8 slice measurement from a binary built without `SIMPLE_UTF8_SLICE_AUDIT`, so it needs a specially instrumented deployed binary that no CI lane builds. Its line stays in `guard_wiring_unwired_baseline.txt` as known debt. |
+| `check-utf8-slice-audit-live.shs` | open (needs `bin/simple`) | **kept, explicitly unwired**: it refuses to trust a UTF-8 slice measurement from a binary built without `SIMPLE_UTF8_SLICE_AUDIT`, so it needs a specially instrumented deployed binary; no CI lane that builds one was found. Its line stays in `guard_wiring_unwired_baseline.txt` as known debt. |
 
 **Why `stage4-diagnostic-two-phase.shs` was deleted, not wired.** It is a
 generic scheduler that needs caller-supplied `--compile-runner`,
