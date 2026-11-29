@@ -90,3 +90,14 @@ The Tile fixture also qualifies empty output rows and columns as zero-byte NoWor
 The [CUDA hybrid dataflow receipt](evidence/cuda_hybrid_dataflow_2026-11-29.sdn) verifies the same canonical-copy workload on that additional profile. Both scans report CUDA predicate execution with host compaction. GEMM reports native CUDA. The final source record, transferred byte counts and SOSIX generations agree with the other profiles' fixture results.
 
 The [physical Vulkan overlay receipt](evidence/vulkan_source_overlay_processing_2026-11-29.sdn) exercises the configured opener with the actual Vulkan source overlay and no explicit provider argument at the application call site. The retained compiler consumed the ordered source roots from the selection contract. The new named-CLI admission path still has its own full compiler gate.
+
+### Qualified configured operations
+
+| Profile | U32 range scan | Binary16 GEMM with binary32 output | Legacy fill and rectangle |
+|---|---|---|---|
+| CPU reference | Host | Host | Host |
+| CUDA hybrid | CUDA predicate and host compaction | Native CUDA | Host |
+| CUDA strict | Native CUDA predicate and stable compaction | Native CUDA | Preparation rejects the unsupported operation |
+| Vulkan hybrid | Vulkan predicate and host compaction | Native Vulkan when required FP32 controls are available | Host |
+
+The [legacy placement receipt](evidence/processing_hybrid_legacy_2026-11-29.sdn) verifies both host operations and the following scan through the same executor and slot lifecycle. It also checks extent overflow, strict rejection, and stage origin. The [descriptor ownership receipt](evidence/prepared_processing_descriptor_ownership_2026-11-29.sdn) covers metadata snapshotting while leaving retained inputs readable at submission. Complete language coverage continues to follow the operation ledgers and frontend gates above.
