@@ -1,0 +1,114 @@
+"""One-slot SOSIX owner for synchronous prepared processing profiles.
+
+Execution, visibility, and native resource retirement remain the provider's
+responsibility. This owner retains its receipt and result until consumption.
+The caller serializes access to the owned slot.
+"""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef, sosix_capability_ref_is_valid}
+use std.common.contracts.sosix.operation_v1.{SosixOperationSlot, sosix_operation_slot_new}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingBinding, ProcessingCompletion, ProcessingObservation, ProcessingTicket,
+    processing_tickets_match, processing_ticket_snapshot,
+    processing_completion_snapshot, processing_slot_snapshot
+}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.gc_async_mut.processing.owner_generation.{processing_allocate_owner_generation}
+use std.gc_async_mut.processing.prepared_backend.{
+    PreparedProcessingExecutor, PreparedProcessingPlan, ProcessingBackendCompleted,
+    ProcessingBackendOutcome
+}
+
+class ProcessingSosixExecutor:
+    backend: PreparedProcessingExecutor
+    slot_index: u32
+    slot: SosixOperationSlot
+    retained: ProcessingBackendOutcome?
+    closed: bool
+
+    # @allow(primitive_api) slot_index is the index allocated by the SOSIX owner.
+    static fn open(session: SosixCapabilityRef, profile: ProcessingBackendProfile,
+            slot_index: u32) -> Result<ProcessingSosixExecutor, text>:
+        if profile == ProcessingBackendProfile.VulkanHybrid:
+            return Err("processing-profile-requires-vulkan-owner")
+        if not sosix_capability_ref_is_valid(session):
+            return Err("invalid-processing-binding")
+        val generation = processing_allocate_owner_generation()
+        if generation <= 0:
+            return Err("processing-owner-generation-exhausted")
+        val binding = ProcessingBinding(session: session, provider_generation: generation.to_u64())
+        val backend = PreparedProcessingExecutor.create(binding, profile)
+        Ok(ProcessingSosixExecutor(backend: backend, slot_index: slot_index,
+            slot: sosix_operation_slot_new(), retained: None, closed: false))
+
+    me prepare(operation: ProcessingCpuOperation) -> Result<PreparedProcessingPlan, text>:
+        if self.closed:
+            return Err("processing-sosix-executor-closed")
+        if self.retained.is_some():
+            return Err("processing-sosix-result-outstanding")
+        self.backend.prepare(operation)
+
+    me submit(plan: PreparedProcessingPlan) -> Result<ProcessingTicket, text>:
+        if self.closed:
+            return Err("processing-sosix-executor-closed")
+        if self.retained.is_some():
+            return Err("processing-sosix-result-outstanding")
+        val outcome = self.backend.execute(plan, self.slot_index, self.slot)
+        match outcome:
+            case ProcessingBackendOutcome.Completed(result):
+                self.slot = processing_slot_snapshot(result.slot)
+                self.retained = Some(outcome)
+                Ok(processing_ticket_snapshot(result.completion.ticket))
+            case ProcessingBackendOutcome.Failed(result):
+                self.slot = processing_slot_snapshot(result.slot)
+                self.retained = Some(outcome)
+                Ok(processing_ticket_snapshot(result.completion.ticket))
+            case ProcessingBackendOutcome.Unknown(result):
+                self.slot = processing_slot_snapshot(result.slot)
+                self.retained = Some(outcome)
+                Ok(processing_ticket_snapshot(result.ticket))
+            case ProcessingBackendOutcome.Rejected(reason):
+                Err(reason)
+
+    fn observe(ticket: ProcessingTicket) -> Result<ProcessingObservation, text>:
+        if val outcome = self.retained:
+            match outcome:
+                case ProcessingBackendOutcome.Completed(result):
+                    return _terminal(ticket, result.completion)
+                case ProcessingBackendOutcome.Failed(result):
+                    return _terminal(ticket, result.completion)
+                case ProcessingBackendOutcome.Unknown(result):
+                    if processing_tickets_match(ticket, result.ticket):
+                        return Ok(ProcessingObservation.Unknown)
+                    return Err("processing-ticket-mismatch")
+                case _:
+                    pass
+        Err("processing-sosix-stale-ticket")
+
+    me take_result(ticket: ProcessingTicket) -> Result<ProcessingBackendCompleted, text>:
+        match self.observe(ticket):
+            case Ok(ProcessingObservation.Terminal(_)): pass
+            case Ok(_): return Err("processing-sosix-result-unavailable")
+            case Err(reason): return Err(reason)
+        val outcome = self.retained.unwrap()
+        match outcome:
+            case ProcessingBackendOutcome.Completed(result):
+                self.retained = None
+                Ok(result)
+            case ProcessingBackendOutcome.Failed(result):
+                self.retained = None
+                Err(result.reason)
+            case _: Err("processing-sosix-result-unavailable")
+
+    # @allow(primitive_api) false reports that provider retirement is unconfirmed.
+    me shutdown() -> bool:
+        self.closed = true
+        self.backend.shutdown()
+
+fn _terminal(ticket: ProcessingTicket, completion: ProcessingCompletion) -> Result<ProcessingObservation, text>:
+    if not processing_tickets_match(ticket, completion.ticket):
+        return Err("processing-ticket-mismatch")
+    Ok(ProcessingObservation.Terminal(processing_completion_snapshot(completion)))
+
+export ProcessingSosixExecutor

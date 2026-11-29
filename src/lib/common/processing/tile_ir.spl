@@ -1,0 +1,193 @@
+"""Checked CPU reference for the binary16-to-binary32 GEMM operation."""
+
+use std.common.binary_io.{f32_from_bits}
+use std.common.processing.processing_ir.{ProcessingIrValidation}
+
+# The reference implementation allocates an owned output of at most 64 MiB.
+val REFERENCE_MAX_OUTPUT_VALUES: i64 = 16777216
+val PACKED_MAX_INPUT_VALUES: i64 = 16777216
+
+struct ProcessingTileF16View:
+    values: [u16]
+    rows: i64
+    cols: i64
+    offset: i64
+    row_stride: i64
+
+struct ProcessingTileGemmIr:
+    left: ProcessingTileF16View
+    right: ProcessingTileF16View
+    tile_rows: i64
+    tile_cols: i64
+    inner_step: i64
+    relu: bool
+
+# A half-open rectangle in the logical GEMM result.
+struct ProcessingTileOutputRegion:
+    row: i64
+    col: i64
+    rows: i64
+    cols: i64
+
+struct ProcessingTileGemmResult:
+    valid: bool
+    reason: text
+    rows: i64
+    cols: i64
+    values: [f32]
+
+fn tile_view_valid(view: ProcessingTileF16View) -> bool:
+    val length = view.values.len().to_i64()
+    if view.rows < 0 or view.cols < 0 or view.offset < 0 or view.offset > length:
+        return false
+    if view.row_stride < view.cols:
+        return false
+    if view.rows == 0 or view.cols == 0:
+        return true
+    val remaining = length - view.offset
+    # Check the last valid row without multiplying untrusted extents.
+    remaining >= view.cols and view.rows - 1 <= (remaining - view.cols) / view.row_stride
+
+fn tile_gemm_view_validation(ir: ProcessingTileGemmIr) -> ProcessingIrValidation:
+    if ir.tile_rows <= 0 or ir.tile_cols <= 0 or ir.inner_step <= 0:
+        return ProcessingIrValidation(valid: false, reason: "tile-gemm-invalid-tile")
+    if not tile_view_valid(ir.left):
+        return ProcessingIrValidation(valid: false, reason: "tile-gemm-invalid-left-view")
+    if not tile_view_valid(ir.right):
+        return ProcessingIrValidation(valid: false, reason: "tile-gemm-invalid-right-view")
+    if ir.left.cols != ir.right.rows:
+        return ProcessingIrValidation(valid: false, reason: "tile-gemm-incompatible-shapes")
+    ProcessingIrValidation(valid: true, reason: "ok")
+
+fn processing_tile_gemm_validate(ir: ProcessingTileGemmIr) -> ProcessingIrValidation:
+    val views = tile_gemm_view_validation(ir)
+    if not views.valid:
+        return views
+    if ir.right.cols > 0 and ir.left.rows > REFERENCE_MAX_OUTPUT_VALUES / ir.right.cols:
+        return ProcessingIrValidation(valid: false, reason: "tile-gemm-output-limit")
+    views
+
+# @allow(primitive_api) Predicate over the output extents of a validated GEMM descriptor.
+fn processing_tile_gemm_has_output(ir: ProcessingTileGemmIr) -> bool:
+    ir.left.rows > 0 and ir.right.cols > 0
+
+fn processing_tile_gemm_output_region(ir: ProcessingTileGemmIr,
+                                      region: ProcessingTileOutputRegion) -> Result<ProcessingTileGemmIr, text>:
+    """Restrict an owned GEMM result using only read-only operand subviews."""
+    val views = tile_gemm_view_validation(ir)
+    if not views.valid:
+        return Err(views.reason)
+    if region.row < 0 or region.col < 0 or region.rows < 0 or region.cols < 0:
+        return Err("tile-gemm-invalid-output-region")
+    if region.row > ir.left.rows or region.col > ir.right.cols:
+        return Err("tile-gemm-output-region-out-of-bounds")
+    if region.rows > ir.left.rows - region.row or region.cols > ir.right.cols - region.col:
+        return Err("tile-gemm-output-region-out-of-bounds")
+    # Empty views can begin at the logical edge, beyond the last physically
+    # present stride. Keep an in-range offset when there will be no reads.
+    val left_offset = if region.rows > 0 and ir.left.cols > 0:
+        ir.left.offset + region.row * ir.left.row_stride
+    else:
+        ir.left.offset
+    val right_offset = if region.cols > 0 and ir.right.rows > 0:
+        ir.right.offset + region.col
+    else:
+        ir.right.offset
+    val left = ProcessingTileF16View(values: ir.left.values, rows: region.rows, cols: ir.left.cols,
+        offset: left_offset, row_stride: ir.left.row_stride)
+    val right = ProcessingTileF16View(values: ir.right.values, rows: ir.right.rows, cols: region.cols,
+        offset: right_offset, row_stride: ir.right.row_stride)
+    val operation = ProcessingTileGemmIr(left: left, right: right,
+        tile_rows: ir.tile_rows, tile_cols: ir.tile_cols, inner_step: ir.inner_step, relu: ir.relu)
+    val checked = processing_tile_gemm_validate(operation)
+    if not checked.valid:
+        return Err(checked.reason)
+    Ok(operation)
+
+fn decode_binary16(value: u16) -> f32:
+    val bits = value.to_u32()
+    val sign = (bits & 0x8000u32) << 16
+    val exponent = (bits >> 10) & 0x1fu32
+    var fraction = bits & 0x3ffu32
+    if exponent == 0u32:
+        if fraction == 0u32:
+            return f32_from_bits(sign)
+        var widened_exponent = 113u32
+        while fraction < 0x400u32:
+            fraction = fraction << 1
+            widened_exponent = widened_exponent - 1u32
+        return f32_from_bits(sign | (widened_exponent << 23) | ((fraction & 0x3ffu32) << 13))
+    if exponent == 0x1fu32:
+        return f32_from_bits(sign | 0x7f800000u32 | (fraction << 13))
+    f32_from_bits(sign | ((exponent + 112u32) << 23) | (fraction << 13))
+
+fn clipped_end(begin: i64, size: i64, limit: i64) -> i64:
+    if size >= limit - begin:
+        return limit
+    begin + size
+
+fn tile_gemm_cell(ir: ProcessingTileGemmIr, row: i64, col: i64) -> f32:
+    var sum = 0.0 as f32
+    var inner = 0
+    while inner < ir.left.cols:
+        val end = clipped_end(inner, ir.inner_step, ir.left.cols)
+        while inner < end:
+            val left_index = ir.left.offset + row * ir.left.row_stride + inner
+            val right_index = ir.right.offset + inner * ir.right.row_stride + col
+            val left = decode_binary16(ir.left.values[left_index])
+            val right = decode_binary16(ir.right.values[right_index])
+            val product = (left * right) as f32
+            sum = (sum + product) as f32
+            inner = inner + 1
+    # Only negative ordered values are clamped, so NaN propagates.
+    if ir.relu and sum < (0.0 as f32):
+        return 0.0 as f32
+    sum
+
+fn processing_tile_gemm_cpu_execute(ir: ProcessingTileGemmIr) -> ProcessingTileGemmResult:
+    val validation = processing_tile_gemm_validate(ir)
+    if not validation.valid:
+        return ProcessingTileGemmResult(valid: false, reason: validation.reason, rows: 0, cols: 0, values: [])
+    var values: [f32] = []
+    if ir.right.cols > 0:
+        var row = 0
+        while row < ir.left.rows:
+            val row_end = clipped_end(row, ir.tile_rows, ir.left.rows)
+            while row < row_end:
+                var col = 0
+                while col < ir.right.cols:
+                    val col_end = clipped_end(col, ir.tile_cols, ir.right.cols)
+                    while col < col_end:
+                        values.push(tile_gemm_cell(ir, row, col))
+                        col = col + 1
+                row = row + 1
+    ProcessingTileGemmResult(valid: true, reason: "ok", rows: ir.left.rows, cols: ir.right.cols, values: values)
+
+export ProcessingTileF16View, ProcessingTileGemmIr, ProcessingTileGemmResult, ProcessingTileOutputRegion
+export processing_tile_gemm_validate, processing_tile_gemm_cpu_execute, processing_tile_gemm_output_region
+export processing_tile_gemm_has_output
+fn processing_tile_pack_f16_view_words(view: ProcessingTileF16View) -> Result<[u32], text>:
+    """Materialize valid coordinates in dense row-major order, first half in each low word."""
+    if not tile_view_valid(view):
+        return Err("tile-gemm-invalid-packed-view")
+    if view.rows == 0 or view.cols == 0:
+        return Ok([])
+    if view.rows > PACKED_MAX_INPUT_VALUES / view.cols:
+        return Err("tile-gemm-packed-input-limit")
+    var words: [u32] = []
+    var has_low = false
+    var low = 0u32
+    for row in 0..view.rows:
+        val start = view.offset + row * view.row_stride
+        for col in 0..view.cols:
+            val half = view.values[start + col].to_u32()
+            if has_low:
+                words.push(low | (half << 16))
+            else:
+                low = half
+            has_low = not has_low
+    if has_low:
+        words.push(low)
+    Ok(words)
+
+export processing_tile_pack_f16_view_words

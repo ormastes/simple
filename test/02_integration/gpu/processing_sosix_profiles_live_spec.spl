@@ -1,0 +1,77 @@
+"""One SOSIX submit, observe, and consume lifecycle across prepared profiles."""
+
+use std.spec.*
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.operation_v1.{
+    SOSIX_OPERATION_COMPLETED, sosix_operation_begin, sosix_operation_complete
+}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.processing.prepared_backend.{
+    ProcessingBackendOrigin, ProcessingBackendOutcome, ProcessingBackendUnknown
+}
+use std.gc_async_mut.processing.sosix_backend.{ProcessingSosixExecutor}
+
+describe "SOSIX owner for prepared processing profiles":
+    it "consumes CPU and CUDA results once through the same ticket lifecycle":
+        # @req PX-04 PX-05 PX-07 PX-09
+        step("Submit a strict range descriptor through the CPU reference")
+        val session = SosixCapabilityRef(slot: 13, generation: 1)
+        val operation = ProcessingCpuOperation.FilterU32(processing_ir_db_filter_u32(
+            [4294967295u32, 1u32, 4294967295u32], 4294967295u32, 4294967295u32))
+        var cpu = ProcessingSosixExecutor.open(session, ProcessingBackendProfile.CpuReference, 4).unwrap()
+        val cpu_plan = cpu.prepare(operation).unwrap()
+        val cpu_ticket = cpu.submit(cpu_plan).unwrap()
+        val duplicate = cpu.submit(cpu_plan)
+        expect(duplicate.unwrap_err()).to_equal("processing-sosix-result-outstanding")
+
+        step("Observe the owned terminal receipt and consume the result once")
+        val bad_api = ProcessingTicket(binding: cpu_ticket.binding, operation: cpu_ticket.operation, api_id: 0)
+        expect(cpu.take_result(bad_api).unwrap_err()).to_equal("processing-ticket-mismatch")
+        match cpu.observe(cpu_ticket).unwrap():
+            case ProcessingObservation.Terminal(receipt):
+                expect(receipt.completion.terminal_state).to_equal(SOSIX_OPERATION_COMPLETED)
+                expect(receipt.completion.transferred).to_equal(16u64)
+            case _: fail("CPU execution did not publish terminal evidence")
+        val host = cpu.take_result(cpu_ticket).unwrap()
+        expect(host.origin).to_equal(ProcessingBackendOrigin.Host)
+        expect(cpu.take_result(cpu_ticket).unwrap_err()).to_equal("processing-sosix-stale-ticket")
+        expect(cpu.shutdown()).to_equal(true)
+
+        step("Open the same SOSIX session and slot under strict CUDA")
+        var cuda = ProcessingSosixExecutor.open(session, ProcessingBackendProfile.CudaStrict, 4).unwrap()
+        val cuda_ticket = cuda.submit(cuda.prepare(operation).unwrap()).unwrap()
+        expect(cuda_ticket.binding.provider_generation).to_be_greater_than(cpu_ticket.binding.provider_generation)
+        expect(cuda_ticket.operation.generation).to_equal(cpu_ticket.operation.generation)
+        expect(cuda.observe(cpu_ticket).unwrap_err()).to_equal("processing-ticket-mismatch")
+        val device = cuda.take_result(cuda_ticket).unwrap()
+        expect(device.origin).to_equal(ProcessingBackendOrigin.Cuda)
+        expect(device.device_identity).to_be_greater_than(0)
+        match device.output:
+            case ProcessingCpuOutput.FilterU32(rows): expect(rows).to_equal([0, 2])
+            case _: fail("strict CUDA did not return the expected row result")
+        expect(cuda.shutdown()).to_equal(true)
+
+    it "retains an unresolved receipt when a provider snapshot looks terminal":
+        # @req PX-04 PX-05
+        step("Retain a provider observation whose completion could not be validated")
+        val session = SosixCapabilityRef(slot: 14, generation: 1)
+        var owner = ProcessingSosixExecutor.open(session, ProcessingBackendProfile.CpuReference, 5).unwrap()
+        val begun = sosix_operation_begin(5, owner.slot, 0)
+        val finished = sosix_operation_complete(begun.slot, begun.operation, 0, 8u64, 8u64)
+        val ticket = ProcessingTicket(binding: owner.backend.binding,
+            operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE)
+        owner.slot = finished.slot
+        owner.retained = Some(ProcessingBackendOutcome.Unknown(ProcessingBackendUnknown(
+            slot: finished.slot, ticket: ticket, reason: "processing-terminal-observation-failed")))
+
+        step("Reject consumption and preserve the unknown ticket")
+        expect(owner.take_result(ticket).unwrap_err()).to_equal("processing-sosix-result-unavailable")
+        match owner.observe(ticket).unwrap():
+            case ProcessingObservation.Unknown:
+                expect(owner.retained.is_some()).to_equal(true)
+            case _: fail("an unresolved observation became a terminal result")
+        expect(owner.shutdown()).to_equal(true)

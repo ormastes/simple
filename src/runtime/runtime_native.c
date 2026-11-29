@@ -482,6 +482,11 @@ SPL_HOSTED_UNAVAILABLE_WEAK const char* rt_vulkan_selected_device_identity_v1(in
     (void)expected_token;
     return "";
 }
+
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_vulkan_selected_device_fp32_controls_v1(int64_t expected_token) {
+    (void)expected_token;
+    return 0;
+}
 #endif
 
 /*

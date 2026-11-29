@@ -1,0 +1,115 @@
+"""Prepared host processing and SOSIX lifecycle for scan and tile operations."""
+
+use std.spec.*
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.operation_v1.*
+use std.common.contracts.sosix.processing_execution_v1.*
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
+use std.common.processing.prepared_cpu.*
+use std.common.processing.processing_ir.{processing_ir_fill_u32}
+use std.common.processing.tile_ir.{ProcessingTileF16View, ProcessingTileGemmIr}
+
+fn processing_spec_binding(session_slot: u32, provider_generation: u64) -> ProcessingBinding:
+    ProcessingBinding(
+        session: SosixCapabilityRef(slot: session_slot, generation: 1),
+        provider_generation: provider_generation)
+
+describe "Prepared host processing execution":
+    it "dispatches scan and GEMM with SOSIX receipts and rejects a mismatched profile":
+        # @req PX-01 PX-02 PX-04 PX-07
+        step("Prepare a stable range filter and a binary16 matrix product")
+        val scan_binding = processing_spec_binding(3, 29)
+        val tile_binding = processing_spec_binding(4, 30)
+        val scan = processing_ir_db_filter_u32([5u32, 3u32, 3u32, 7u32], 3u32, 3u32)
+        val left = ProcessingTileF16View(values: [0x4000u16], rows: 1, cols: 1, offset: 0, row_stride: 1)
+        val right = ProcessingTileF16View(values: [0x4200u16], rows: 1, cols: 1, offset: 0, row_stride: 1)
+        val product = ProcessingTileGemmIr(
+            left: left, right: right, tile_rows: 2, tile_cols: 3, inner_step: 4, relu: false)
+        val scan_plan = processing_prepare_cpu(scan_binding, ProcessingCpuOperation.FilterU32(scan)).unwrap()
+        val tile_plan = processing_prepare_cpu(tile_binding, ProcessingCpuOperation.TileGemm(product)).unwrap()
+
+        step("Execute the filter and check its stable row IDs and receipt")
+        val slot = sosix_operation_slot_new()
+        val selected = processing_submit_cpu(scan_plan, scan_binding, 8, slot).unwrap()
+        match selected.output:
+            case ProcessingCpuOutput.FilterU32(rows):
+                expect(rows).to_equal([1, 2])
+            case _:
+                fail("range filter returned a different output kind")
+        expect(selected.completion.completion.api_id).to_equal(SOSIX_ID_PROCESSING_EXECUTE)
+        expect(selected.completion.completion.transferred).to_equal(16u64)
+        expect(selected.completion.completion.terminal_state).to_equal(SOSIX_OPERATION_COMPLETED)
+        val rejected = processing_submit_cpu(scan_plan, tile_binding, 9, slot)
+        expect(rejected.unwrap_err()).to_equal("processing-ticket-mismatch")
+
+        step("Retire the scan and execute GEMM on the next profile")
+        expect(selected.slot.state).to_equal(SOSIX_OPERATION_FREE)
+        val multiplied = processing_submit_cpu(tile_plan, tile_binding, 8, selected.slot).unwrap()
+        match multiplied.output:
+            case ProcessingCpuOutput.TileGemm(result):
+                expect(result.rows).to_equal(1)
+                expect(result.cols).to_equal(1)
+                expect(result.values[0]).to_equal(6.0f32)
+            case _:
+                fail("GEMM returned a different output kind")
+        expect(multiplied.completion.completion.transferred).to_equal(4u64)
+        expect(multiplied.completion.ticket.operation.generation).to_equal(2u32)
+        val stale = processing_observe_owned_slot(selected.completion.ticket, scan_binding, 8, multiplied.slot, true)
+        expect(stale.unwrap_err()).to_equal("processing-ticket-mismatch")
+
+    it "decodes unknown observations and operation timeout without changing the slot":
+        # @req PX-04 PX-05
+        step("Start a canonical operation and distinguish unknown acceptance from pending")
+        val binding = processing_spec_binding(9, 2)
+        val begun = sosix_operation_begin(15, sosix_operation_slot_new(), 63)
+        val ticket = ProcessingTicket(binding: binding, operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE)
+        match processing_observe_owned_slot(ticket, binding, 15, begun.slot, false).unwrap():
+            case ProcessingObservation.Unknown:
+                expect(begun.slot.state).to_equal(SOSIX_OPERATION_PENDING)
+            case _:
+                fail("unknown acceptance was not preserved")
+        match processing_observe_owned_slot(ticket, binding, 15, begun.slot, true).unwrap():
+            case ProcessingObservation.Pending:
+                expect(begun.slot.state).to_equal(SOSIX_OPERATION_PENDING)
+            case _:
+                fail("an active operation was not observed as pending")
+
+        step("Observe a terminal timeout in the canonical operation state")
+        val expired = sosix_operation_expire_deadline(begun.slot, begun.operation, 63)
+        expect(expired.accepted).to_equal(true)
+        match processing_observe_owned_slot(ticket, binding, 15, expired.slot, false).unwrap():
+            case ProcessingObservation.Terminal(result):
+                expect(result.completion.terminal_state).to_equal(SOSIX_OPERATION_TIMED_OUT)
+            case _:
+                fail("the canonical terminal operation timeout was not surfaced")
+
+        step("Reject an unrelated API and a different current binding")
+        val wrong_api = ProcessingTicket(binding: binding, operation: begun.operation, api_id: 1)
+        val retyped = processing_observe_owned_slot(wrong_api, binding, 15, expired.slot, true)
+        expect(retyped.unwrap_err()).to_equal("processing-ticket-mismatch")
+        val wrong_binding = processing_spec_binding(9, 3)
+        val cross_provider = processing_observe_owned_slot(ticket, wrong_binding, 15, expired.slot, true)
+        expect(cross_provider.unwrap_err()).to_equal("processing-ticket-mismatch")
+        expect(expired.slot.state).to_equal(SOSIX_OPERATION_TIMED_OUT)
+
+    it "preserves legacy fill output when an operation slot reaches its last generation":
+        # @req PX-04 PX-05 REQ-TILE-013
+        step("Prepare legacy fill and execute against the final generation")
+        val binding = processing_spec_binding(5, 21)
+        val fill = ProcessingCpuOperation.Legacy(processing_ir_fill_u32(2, 9u32))
+        val plan = processing_prepare_cpu(binding, fill).unwrap()
+        var final_slot = sosix_operation_slot_new()
+        final_slot.generation = SOSIX_OPERATION_GENERATION_MAX
+        val outcome = processing_submit_cpu(plan, binding, 7, final_slot).unwrap()
+        match outcome.output:
+            case ProcessingCpuOutput.Legacy(values):
+                expect(values).to_equal([9u32, 9u32])
+            case _:
+                fail("legacy fill returned a different output kind")
+
+        step("Retain the terminal slot so the exhausted generation cannot wrap")
+        expect(outcome.slot.state).to_equal(SOSIX_OPERATION_COMPLETED)
+        expect(outcome.slot.generation).to_equal(SOSIX_OPERATION_GENERATION_MAX)
+        val reused = processing_submit_cpu(plan, binding, 7, outcome.slot)
+        expect(reused.unwrap_err()).to_equal("slot-not-free")

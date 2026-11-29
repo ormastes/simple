@@ -43,6 +43,22 @@ compilation, including fresh/warm caches and mixed application/internal-owner
 imports. CLI parsing, source inventory, source review and authored specifications
 alone do not establish configured-selection parity.
 
+### Native project variant profiles
+
+A full CLI built from the profile-aware command source accepts an explicit
+`native-build --var-profile <name>` before source admission. It reads
+`config/var.sdn` and `variants/__init__.spl` at the build root. Selected
+overlays precede the original source roots. Native workers receive the ordered
+source selectors through existing closure admission, so they do not reread
+the profile. Unknown profiles, invalid selections, missing selected roots,
+and explicit variant-source conflicts fail before build dispatch. Existing
+`SIMPLE_VAR_<GROUP>` values have precedence over the selected profile.
+
+Builds without `--var-profile` keep their current source selection. Selecting
+the active SDN profile solely by editing its `profile:` line remains outside
+this native CLI path. A prior bootstrap compiler must not be assumed to
+accept the new argument.
+
 ## Bind observations to the compiler that produced them
 
 Record source revision, producer executable hash, runtime/provider identity, backend, relevant options, and actual cache scope. A repaired source tree compiled by an older producer may repeat an already understood grammar or resolution failure. Mark that result pending a rebuilt producer rather than repeatedly editing the leaf or claiming it passed.

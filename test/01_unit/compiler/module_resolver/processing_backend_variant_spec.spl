@@ -1,0 +1,43 @@
+"""Resolve the actual processing SDN profiles through the shared variant owner."""
+
+use std.spec.*
+use compiler.module_resolver.var_resolution.{
+    VarSelection, VarSources, var_candidate_roots, var_config_selections,
+    var_module_candidates, var_parse_manifest, var_resolve_selections, var_validate
+}
+
+extern fn rt_file_read_text(path: text) -> text?
+
+describe "Processing backend configuration":
+    it "resolves native versus hybrid profiles through the same module seam":
+        # @req PX-02 PX-07
+        step("Read the repository's canonical variant manifest and profiles")
+        val manifest = var_parse_manifest(rt_file_read_text("variants/__init__.spl") ?? "")
+        val config = rt_file_read_text("config/var.sdn") ?? ""
+        for backend in ["cuda_hybrid", "cuda_strict", "vulkan_hybrid"]:
+            val selected = var_config_selections(config, "processing_{backend}")
+            val sources = VarSources(cli: [], env: [], config_profile: selected,
+                host_platform: "linux", host_arch: "arm64")
+            val resolved = var_resolve_selections(manifest, sources)
+            expect(var_validate(manifest, resolved)).to_equal([])
+            val roots = var_candidate_roots("variants", manifest, resolved)
+            val candidates = var_module_candidates(".", roots, ["std", "processing", "backend_selection"])
+            val overlay = "./variants/processing/backend/{backend}/std/processing/backend_selection.spl"
+            expect(candidates).to_contain(overlay)
+            expect(rt_file_read_text(overlay) ?? "").to_contain("processing_selected_backend")
+
+    it "applies normal CLI precedence and rejects unknown processing profiles":
+        # @req PX-02 PX-07
+        step("Resolve a CLI selection over the hybrid project profile")
+        val manifest = var_parse_manifest(rt_file_read_text("variants/__init__.spl") ?? "")
+        val config = rt_file_read_text("config/var.sdn") ?? ""
+        val selected = var_config_selections(config, "processing_cuda_hybrid")
+        val cli = [VarSelection(group: "processing.backend", value: "cuda_strict")]
+        val sources = VarSources(cli: cli, env: [], config_profile: selected,
+            host_platform: "linux", host_arch: "arm64")
+        val resolved = var_resolve_selections(manifest, sources)
+        val roots = var_candidate_roots("variants", manifest, resolved)
+        expect(roots).to_contain("variants/processing/backend/cuda_strict")
+        expect(roots.contains("variants/processing/backend/cuda_hybrid")).to_equal(false)
+        val invalid = [VarSelection(group: "processing.backend", value: "unregistered")]
+        expect(var_validate(manifest, invalid).len()).to_be_greater_than(0)

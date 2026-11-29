@@ -44,6 +44,14 @@ Create executable SSpec scenarios under `test/03_system/feature/processing/` and
 
 ## Qualification records and nonfunctional measures
 
+The prepared library uses the existing `processing.backend` variant. The default selects the CPU reference. The `processing_cuda_hybrid` and `processing_cuda_strict` profiles in `config/var.sdn` select the same configured executor entry point. Hybrid scans perform the predicate on CUDA and preserve row order through host compaction. Strict CUDA executes the predicate and stable row-ID compaction on the device and admits the native GEMM descriptor. Prepared strict scans transfer the compacted row IDs and leave mask transfer to the diagnostic entry point. The isolated Vulkan scan ring and its SOSIX adapter have passed physical native execution. Configured switching to Vulkan requires the shared owner epoch across providers.
+
+The synchronous CPU and CUDA SOSIX owner retains one result until `take_result`. Submissions use distinct owner generations so reopening a session and slot cannot revive an old ticket. Unknown observations remain available for reconciliation and preserve their outstanding state through an unsuccessful consumption attempt.
+
+The configured SOSIX executor selects CPU, CUDA or Vulkan through the existing `processing.backend` variant and returns the same ticket, observation and result types. The Vulkan profile acquires an exclusive ring from the host-selected device. Preparation verifies its physical generation and admits the U32 scan, and shutdown releases the ring after retirement. Result consumption is passive. Callers observe Vulkan work before consuming its terminal receipt.
+
+The Tile library exposes ordinary `gpu.gemm` calls through `std.gc_async_mut.gpu.tile`. Binary16 views, optional ReLU, and named tile extents lower to the prepared GEMM descriptor under the selected executor. Native execution has compared the whole-result call and an explicit `gpu.gemm_region` call on the CPU reference and strict CUDA. The region entry point validates a rectangle, reads the corresponding operand views and produces an owned result of the selected shape. Cooperative `gpu.tiles` and `@simd` region lowering still require frontend implementation and qualification.
+
 Record the command, exact source revision, canonical configuration, operation and feature IDs, scenario manifest, target/toolchain/provider identities, artifact identity, all stage origins, result digest, correctness oracle, observed time/memory and verdict. Keep execution, compile-only, unsupported, unavailable, incomplete and measured claims distinct. Store structured receipts in SDN. Use a declared precision contract and predeclared thresholds before collecting performance evidence.
 
 - DataFrame. Measure planning CPU time and RSS for unused features, plan growth, long operator chains and join graphs. Test warm cache, scaling for avoidable quadratic plans and transfer-inclusive hybrid break-even. Record complexity symbolic inputs, actual selected algorithm and permitted materialization.
@@ -52,3 +60,46 @@ Record the command, exact source revision, canonical configuration, operation an
 - Release. Run core, library, MCP and LSP smoke gates when source ownership changes require them. Real-device evidence is required for every advertised native matrix row. A host with no hardware can still prove CPU behavior and honest rejection, and its receipt cannot qualify the unavailable row.
 
 Completion requires the two domain ledgers, all PX requirements, the legacy compatibility contracts and the per-profile receipts to agree. Design delivery records pending implementation and evidence explicitly. Implementation and backend support are complete only when their executable gates pass.
+
+The [ARM64 configured scan receipt](evidence/configured_sosix_scan_2026-11-29.sdn) records the same prepared operation running through the default CPU owner and the explicit physical Vulkan profile. Both returned source ordinals `0, 2, 3` and a 24-byte terminal receipt. The executable exercises cross-profile rejection and lease retirement. Explicit SDN device profile execution in the full CLI remains a separate acceptance case.
+
+### Typed filter binding to prepared source rows
+
+The prepared U32 column adapter freezes one member of one contiguous source batch. Its publication token carries the column owner, snapshot generation, schema and member identity, and the batch's row interval. Preparing another scan replaces the previous preparation. A submitted operation pins its snapshot until observed terminal completion and one result consumption. The adapter checks that returned offsets are strictly ascending and within the pinned batch before converting them to source ordinals. Unknown completion keeps the result outstanding.
+
+Compiler integration must derive the schema and member identity from the resolved record declaration, extract that member from the captured receiver exactly once, and select the original records using ordinals from that same capture. The prepared U32 entry point validates a bounded batch and an ordered predicate range. An empty batch has a zero-byte completion with NoWork origin. The scalar path still handles unadmitted predicates and any permitted pre-submission fallback. A rejected or unknown submission cannot authorize re-evaluating an effectful receiver or replaying accepted work.
+
+Run the prepared column scenario alongside a source-level test that distinguishes two U32 fields of the same record. The source-level case must assert the full selected records, an unchanged receiver evaluation count, and the actual provider receipt under each tested profile. The prepared column scenario supplies a separately constructed column and exercises the runtime binding and ordinal contract.
+
+The [prepared DataFrame column receipt](evidence/prepared_dataframe_column_2026-11-29.sdn) records native CPU and physical Vulkan execution of the same frozen U32 batch. Both returned source ordinals 901 and 903. Ordinary bracket syntax still requires the compiler-to-column binding described above.
+
+The combined CUDA/Vulkan native archive runs the same prepared DataFrame fixture on CPU, strict CUDA and physical Vulkan in one executable. CUDA compacts stable row IDs on device. Vulkan executes the predicate on device and compacts on the host. The fixture asserts the output ordinals, transferred bytes and physical device evidence for each admitted route.
+
+The [whole-record gather receipt](evidence/configured_source_record_gather_2026-11-29.sdn) uses two different U32 members with discriminating values and gathers the original records, including their payloads, on CPU, strict CUDA and physical Vulkan. The fixture binds members explicitly. The normal bracket path still needs automatic compiler binding to the captured receiver.
+
+The [Vulkan Tile receipt](evidence/vulkan_tile_gemm_provider_2026-11-29.sdn) covers Scan → strided Tile GEMM → empty Tile → Scan through one configured owner and one lease. It checks the native device UUIDs, passive consumption, cross-program rejection while work is live, and teardown. The Vulkan ring can retain two canonical programs. The physical cache fixture observed exactly two creations during repeated alternation and verified the single-program path separately. Closed operation keys select the embedded shader and its ABI within the ring owner.
+
+The [Tile source receipt](evidence/configured_tile_source_2026-11-29.sdn) records one executable running GEMM → scan → clipped GEMM through CPU, strict CUDA and physical Vulkan. The source functions return the canonical SOSIX ticket. The supplied configured executor owns the operation slot, observes completion and hands out the result once. Invalid shapes and rectangles reject before submission.
+
+The [profile admission receipt](evidence/native_processing_profile_admission_2026-11-29.sdn) verifies named Vulkan profile normalization and the existing CUDA environment override in a native helper fixture. Ordered source selectors retain the selected overlay, explicit source order and exterior entry before the worker handoff. Full CLI qualification still has to cover named selection through ordinary source admission and device execution.
+
+The [cross-domain dataflow receipt](evidence/dataframe_tile_dataflow_2026-11-29.sdn) verifies the canonical-copy portion of PX-06. One configured owner scans source records, gathers the selected values into a binary16 operand, runs GEMM and scans the completed scores back to original record 30. The same executable passes on CPU, strict CUDA and physical Vulkan. Compatible zero-copy import and compiler-generated cross-domain edges have separate acceptance cases.
+
+The Tile fixture also qualifies empty output rows and columns as zero-byte NoWork through all three configured profiles. A zero inner dimension still writes a nonempty output with the declared shape, including the expected zero values and the selected execution origin.
+
+The [CUDA hybrid dataflow receipt](evidence/cuda_hybrid_dataflow_2026-11-29.sdn) verifies the same canonical-copy workload on that additional profile. Both scans report CUDA predicate execution with host compaction. GEMM reports native CUDA. The final source record, transferred byte counts and SOSIX generations agree with the other profiles' fixture results.
+
+The [physical Vulkan overlay receipt](evidence/vulkan_source_overlay_processing_2026-11-29.sdn) exercises the configured opener with the actual Vulkan source overlay and no explicit provider argument at the application call site. The retained compiler consumed the ordered source roots from the selection contract. The new named-CLI admission path still has its own full compiler gate.
+
+### Qualified configured operations
+
+| Profile | U32 range scan | Binary16 GEMM with binary32 output | Legacy fill and rectangle |
+|---|---|---|---|
+| CPU reference | Host | Host | Host |
+| CUDA hybrid | CUDA predicate and host compaction | Native CUDA | Host |
+| CUDA strict | Native CUDA predicate and stable compaction | Native CUDA | Preparation rejects the unsupported operation |
+| Vulkan hybrid | Vulkan predicate and host compaction | Native Vulkan when required FP32 controls are available | Host |
+
+The [legacy placement receipt](evidence/processing_hybrid_legacy_2026-11-29.sdn) verifies both host operations and the following scan through the same executor and slot lifecycle. It also checks extent overflow, strict rejection, and stage origin. The [descriptor ownership receipt](evidence/prepared_processing_descriptor_ownership_2026-11-29.sdn) covers metadata snapshotting while leaving retained inputs readable at submission. Complete language coverage continues to follow the operation ledgers and frontend gates above.
+
+The attached-column variant of the [dataflow receipt](evidence/dataframe_tile_dataflow_2026-11-29.sdn) uses the typed DataFrame adapter for both queries and the same caller-owned executor for GEMM. One native executable passed CPU, CUDA hybrid, strict CUDA, and physical Vulkan. Each attached stage retains its own field identity and ticket through consumption. Detaching leaves the provider available to the next stage. The fixture supplies typed field captures directly, and compiler-generated captures remain a separate acceptance case.

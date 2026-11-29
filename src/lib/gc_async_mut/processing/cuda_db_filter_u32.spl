@@ -1,0 +1,431 @@
+"""Native CUDA execution of the bounded unsigned range-filter IR."""
+
+use std.common.processing.db_filter_u32_ir.{
+    ProcessingDbFilterU32Ir, processing_db_filter_u32_validate,
+    processing_db_filter_u32_row_ids
+}
+use std.gc_async_mut.cuda.{CUDA_SUCCESS, cuda_memcpy_htod, cuda_memcpy_dtoh}
+use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaSession}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
+use std.nogc_sync_mut.ptr.raw.{
+    raw_alloc, raw_free, raw_read_i32, raw_read_u32s, raw_write_i64, rt_write_u32s_to_raw
+}
+
+val CUDA_SCAN_THREADS: i64 = 256
+val CUDA_SCAN_PARAM_BYTES: i64 = 48
+val CUDA_SCAN_BLOCK_PTX: text = """
+.version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry processing_scan_u32(
+    .param .u64 source,
+    .param .u64 destination,
+    .param .u32 count,
+    .param .u32 lower,
+    .param .u32 upper
+) {
+    .reg .pred %p<3>;
+    .reg .b32 %r<9>;
+    .reg .b64 %rd<5>;
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;
+    ld.param.u32 %r4, [count];
+    setp.ge.u32 %p0, %r3, %r4;
+    @%p0 bra done;
+    ld.param.u64 %rd0, [source];
+    ld.param.u64 %rd1, [destination];
+    mul.wide.u32 %rd2, %r3, 4;
+    add.u64 %rd3, %rd0, %rd2;
+    add.u64 %rd4, %rd1, %rd2;
+    ld.global.u32 %r5, [%rd3];
+    ld.param.u32 %r6, [lower];
+    ld.param.u32 %r7, [upper];
+    setp.ge.u32 %p0, %r5, %r6;
+    setp.le.u32 %p1, %r5, %r7;
+    and.pred %p2, %p0, %p1;
+    selp.u32 %r8, 1, 0, %p2;
+    st.global.u32 [%rd4], %r8;
+done:
+    ret;
+}
+
+.visible .entry processing_scan_u32_prefix(
+    .param .u64 source,
+    .param .u64 offsets,
+    .param .u64 totals,
+    .param .u32 count
+) {
+    .shared .align 4 .b8 scratch[1024];
+    .reg .pred %p<2>;
+    .reg .b32 %r<14>;
+    .reg .b64 %rd<12>;
+
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %tid.x;
+    mad.lo.u32 %r2, %r0, 256, %r1;
+    ld.param.u32 %r3, [count];
+    mov.u32 %r4, 0;
+    setp.lt.u32 %p0, %r2, %r3;
+    @!%p0 bra prefix_init;
+    ld.param.u64 %rd0, [source];
+    mul.wide.u32 %rd1, %r2, 4;
+    add.u64 %rd2, %rd0, %rd1;
+    ld.global.u32 %r4, [%rd2];
+
+prefix_init:
+    mov.u64 %rd3, scratch;
+    mul.wide.u32 %rd4, %r1, 4;
+    add.u64 %rd5, %rd3, %rd4;
+    st.shared.u32 [%rd5], %r4;
+    bar.sync 0;
+    mov.u32 %r5, %r4;
+    mov.u32 %r6, 1;
+
+prefix_step:
+    mov.u32 %r7, 0;
+    setp.ge.u32 %p1, %r1, %r6;
+    @!%p1 bra prefix_combine;
+    sub.u32 %r8, %r1, %r6;
+    mul.wide.u32 %rd6, %r8, 4;
+    add.u64 %rd7, %rd3, %rd6;
+    ld.shared.u32 %r7, [%rd7];
+
+prefix_combine:
+    bar.sync 0;
+    add.u32 %r5, %r5, %r7;
+    st.shared.u32 [%rd5], %r5;
+    bar.sync 0;
+    shl.b32 %r6, %r6, 1;
+    setp.lt.u32 %p1, %r6, 256;
+    @%p1 bra prefix_step;
+
+    @!%p0 bra prefix_total;
+    ld.param.u64 %rd8, [offsets];
+    add.u64 %rd9, %rd8, %rd1;
+    sub.u32 %r9, %r5, %r4;
+    st.global.u32 [%rd9], %r9;
+
+prefix_total:
+    setp.eq.u32 %p1, %r1, 255;
+    @!%p1 bra prefix_done;
+    ld.param.u64 %rd10, [totals];
+    mul.wide.u32 %rd11, %r0, 4;
+    add.u64 %rd11, %rd10, %rd11;
+    st.global.u32 [%rd11], %r5;
+
+prefix_done:
+    ret;
+}
+
+.visible .entry processing_scan_u32_scatter(
+    .param .u64 mask,
+    .param .u64 local_offsets,
+    .param .u64 block_offsets,
+    .param .u64 group_offsets,
+    .param .u64 rows,
+    .param .u32 count
+) {
+    .reg .pred %p;
+    .reg .b32 %r<10>;
+    .reg .b64 %rd<12>;
+
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %tid.x;
+    mad.lo.u32 %r2, %r0, 256, %r1;
+    ld.param.u32 %r3, [count];
+    setp.ge.u32 %p, %r2, %r3;
+    @%p bra scatter_done;
+    mul.wide.u32 %rd0, %r2, 4;
+    ld.param.u64 %rd1, [mask];
+    add.u64 %rd2, %rd1, %rd0;
+    ld.global.u32 %r4, [%rd2];
+    setp.eq.u32 %p, %r4, 0;
+    @%p bra scatter_done;
+
+    ld.param.u64 %rd3, [local_offsets];
+    add.u64 %rd4, %rd3, %rd0;
+    ld.global.u32 %r5, [%rd4];
+    ld.param.u64 %rd5, [block_offsets];
+    mul.wide.u32 %rd6, %r0, 4;
+    add.u64 %rd6, %rd5, %rd6;
+    ld.global.u32 %r6, [%rd6];
+    ld.param.u64 %rd7, [group_offsets];
+    shr.u32 %r7, %r0, 8;
+    mul.wide.u32 %rd8, %r7, 4;
+    add.u64 %rd8, %rd7, %rd8;
+    ld.global.u32 %r8, [%rd8];
+
+    add.u32 %r9, %r5, %r6;
+    add.u32 %r9, %r9, %r8;
+    ld.param.u64 %rd9, [rows];
+    mul.wide.u32 %rd10, %r9, 4;
+    add.u64 %rd11, %rd9, %rd10;
+    st.global.u32 [%rd11], %r2;
+
+scatter_done:
+    ret;
+}
+"""
+
+struct ProcessingDbCudaResult:
+    completed: bool
+    submitted: bool
+    completion_unknown: bool
+    reason: text
+    device_identity: i64
+    mask: [u32]
+    row_ids: [i64]
+
+enum _CudaScanReadback:
+    Hybrid
+    StrictWithMask
+    StrictRows
+
+fn _scan_error(reason: text, submitted: bool, completion_unknown: bool) -> ProcessingDbCudaResult:
+    ProcessingDbCudaResult(
+        completed: false, submitted: submitted, completion_unknown: completion_unknown,
+        reason: reason, device_identity: 0, mask: [], row_ids: [])
+
+class ProcessingDbCudaExecutor:
+    session: CudaSession
+    device_input: i64
+    device_output: i64
+    capacity_bytes: i64
+    strict_scratch: i64
+    strict_capacity_bytes: i64
+    device_identity: i64
+    closed: bool
+
+    static fn create() -> ProcessingDbCudaExecutor:
+        ProcessingDbCudaExecutor(session: CudaSession.create(), device_input: 0,
+            device_output: 0, capacity_bytes: 0, strict_scratch: 0, strict_capacity_bytes: 0,
+            device_identity: 0, closed: false)
+
+    me prepare() -> text:
+        if self.closed:
+            return "cuda-scan-executor-closed"
+        if self.session.completion_unknown:
+            return "cuda-scan-completion-unknown"
+        if not self.session.is_valid() and self.session.init() != CUDA_SUCCESS:
+            return "cuda-init-failed"
+        if self.session.activate() != CUDA_SUCCESS:
+            return "cuda-context-activate-failed"
+        if self.session.module_cache == 0 and self.session.load_module(CUDA_SCAN_BLOCK_PTX) <= 0:
+            return "cuda-module-load-failed"
+        if self.device_identity <= 0:
+            self.device_identity = cuda_device_identity(self.session.device)
+            if self.device_identity <= 0:
+                return "cuda-device-identity-unavailable"
+        ""
+
+    me _reserve(bytes: i64) -> bool:
+        if self.capacity_bytes >= bytes:
+            return true
+        val input = self.session.alloc(bytes)
+        if input <= 0:
+            return false
+        val output = self.session.alloc(bytes)
+        if output <= 0:
+            self.session.free(input)
+            return false
+        self.session.free(self.device_input)
+        self.session.free(self.device_output)
+        self.device_input = input
+        self.device_output = output
+        self.capacity_bytes = bytes
+        true
+
+    me _reserve_strict(bytes: i64) -> bool:
+        if self.strict_capacity_bytes >= bytes:
+            return true
+        val scratch = self.session.alloc(bytes)
+        if scratch <= 0:
+            return false
+        self.session.free(self.strict_scratch)
+        self.strict_scratch = scratch
+        self.strict_capacity_bytes = bytes
+        true
+
+    me shutdown() -> bool:
+        if self.session.completion_unknown:
+            # Keep the session and device allocations pinned. A provider owner
+            # with definitive retirement evidence must retire this generation.
+            return false
+        self.session.shutdown()
+        self.device_input = 0
+        self.device_output = 0
+        self.capacity_bytes = 0
+        self.strict_scratch = 0
+        self.strict_capacity_bytes = 0
+        self.device_identity = 0
+        self.closed = true
+        true
+
+    me execute(ir: ProcessingDbFilterU32Ir) -> ProcessingDbCudaResult:
+        self._execute(ir, _CudaScanReadback.Hybrid)
+
+    me execute_strict(ir: ProcessingDbFilterU32Ir) -> ProcessingDbCudaResult:
+        self._execute(ir, _CudaScanReadback.StrictWithMask)
+
+    me execute_strict_rows(ir: ProcessingDbFilterU32Ir) -> ProcessingDbCudaResult:
+        """Read the stable device row IDs without transferring the diagnostic mask."""
+        self._execute(ir, _CudaScanReadback.StrictRows)
+
+    me _execute(ir: ProcessingDbFilterU32Ir, readback: _CudaScanReadback) -> ProcessingDbCudaResult:
+        val validation = processing_db_filter_u32_validate(ir)
+        if not validation.valid:
+            return _scan_error(validation.reason, false, false)
+        val reason = self.prepare()
+        if reason != "":
+            return _scan_error(reason, false, self.session.completion_unknown)
+        val count = ir.values.len().to_i64()
+        val bytes = count * 4
+        val strict = readback != _CudaScanReadback.Hybrid
+        val blocks = _scan_blocks(count)
+        val groups = _scan_blocks(blocks)
+        if strict and groups > CUDA_SCAN_THREADS:
+            return _scan_error("cuda-scan-strict-hierarchy-limit", false, false)
+        if not self._reserve(bytes):
+            return _scan_error("cuda-scan-device-allocation-failed", false, false)
+        if strict and not self._reserve_strict(2 * bytes + 8 * (blocks + groups) + 4):
+            return _scan_error("cuda-scan-strict-scratch-allocation-failed", false, false)
+        val host = raw_alloc(bytes)
+        val params = raw_alloc(CUDA_SCAN_PARAM_BYTES)
+        val args = raw_alloc(CUDA_SCAN_PARAM_BYTES)
+        if host <= 0 or params <= 0 or args <= 0:
+            _free_scan_host(host, bytes, params, args)
+            return _scan_error("cuda-scan-host-allocation-failed", false, false)
+        if rt_write_u32s_to_raw(host, ir.values) != count:
+            _free_scan_host(host, bytes, params, args)
+            return _scan_error("cuda-scan-staging-size-mismatch", false, false)
+        if cuda_memcpy_htod(self.device_input, host, bytes) != CUDA_SUCCESS:
+            _free_scan_host(host, bytes, params, args)
+            return _scan_error("cuda-scan-upload-failed", false, false)
+        val mask_launched = _launch_scan(self.session, "processing_scan_u32", count, params, args,
+            [self.device_input, self.device_output, count, ir.minimum.to_i64(), ir.maximum.to_i64()])
+        val stages_launched = mask_launched and (not strict or self._launch_strict(count, params, args))
+        if not stages_launched or self.session.sync() != CUDA_SUCCESS:
+            self.session.quarantine_completion_unknown()
+            _free_scan_host(host, bytes, params, args)
+            return _scan_error("cuda-scan-completion-unknown", true, true)
+        val result = self._read_scan_result(ir, host, readback)
+        _free_scan_host(host, bytes, params, args)
+        result
+
+    me _launch_strict(count: i64, params: i64, args: i64) -> bool:
+        val layout = _strict_layout(self.strict_scratch, count)
+        val blocks = _scan_blocks(count)
+        val groups = _scan_blocks(blocks)
+        # Scan each level locally. The last level has one block, which
+        # produces both group prefixes and the total compacted length.
+        if not _launch_scan(self.session, "processing_scan_u32_prefix", count, params, args,
+            [self.device_output, layout.local_offsets, layout.block_counts, count]):
+            return false
+        if not _launch_scan(self.session, "processing_scan_u32_prefix", blocks, params, args,
+            [layout.block_counts, layout.block_offsets, layout.group_counts, blocks]):
+            return false
+        if not _launch_scan(self.session, "processing_scan_u32_prefix", groups, params, args,
+            [layout.group_counts, layout.group_offsets, layout.total, groups]):
+            return false
+        _launch_scan(self.session, "processing_scan_u32_scatter", count, params, args,
+            [self.device_output, layout.local_offsets, layout.block_offsets, layout.group_offsets, layout.rows, count])
+
+    fn _read_scan_result(ir: ProcessingDbFilterU32Ir, host: i64, readback: _CudaScanReadback) -> ProcessingDbCudaResult:
+        val count = ir.values.len().to_i64()
+        if readback == _CudaScanReadback.StrictRows:
+            return self._read_strict_rows([], count, host)
+        if cuda_memcpy_dtoh(host, self.device_output, count * 4) != CUDA_SUCCESS:
+            return _scan_error("cuda-scan-readback-failed", true, false)
+        val mask = raw_read_u32s(host, count)
+        if mask.len() != count:
+            return _scan_error("cuda-scan-readback-size-mismatch", true, false)
+        for value in mask:
+            if value > 1u32:
+                return _scan_error("cuda-scan-readback-invalid-mask", true, false)
+        if readback == _CudaScanReadback.StrictWithMask:
+            return self._read_strict_rows(mask, count, host)
+        _scan_success(self.device_identity, mask, processing_db_filter_u32_row_ids(ir, mask))
+
+    fn _read_strict_rows(mask: [u32], count: i64, host: i64) -> ProcessingDbCudaResult:
+        val layout = _strict_layout(self.strict_scratch, count)
+        if cuda_memcpy_dtoh(host, layout.total, 4) != CUDA_SUCCESS:
+            return _scan_error("cuda-scan-strict-count-readback-failed", true, false)
+        val matches = raw_read_i32(host, 0).to_i64()
+        if matches < 0 or matches > count:
+            return _scan_error("cuda-scan-strict-count-invalid", true, false)
+        if matches == 0:
+            return _scan_success(self.device_identity, mask, [])
+        if cuda_memcpy_dtoh(host, layout.rows, matches * 4) != CUDA_SUCCESS:
+            return _scan_error("cuda-scan-strict-rows-readback-failed", true, false)
+        val packed_rows = raw_read_u32s(host, matches)
+        if packed_rows.len().to_i64() != matches:
+            return _scan_error("cuda-scan-strict-rows-size-mismatch", true, false)
+        var rows: [i64] = []
+        var previous: i64 = -1
+        for packed in packed_rows:
+            val row = packed.to_i64()
+            if row <= previous or row >= count:
+                return _scan_error("cuda-scan-strict-row-id-invalid", true, false)
+            rows.push(row)
+            previous = row
+        _scan_success(self.device_identity, mask, rows)
+
+struct CudaScanStrictLayout:
+    local_offsets: i64
+    rows: i64
+    block_counts: i64
+    block_offsets: i64
+    group_counts: i64
+    group_offsets: i64
+    total: i64
+
+fn _scan_blocks(count: i64) -> i64:
+    (count + CUDA_SCAN_THREADS - 1) / CUDA_SCAN_THREADS
+
+fn _strict_layout(base: i64, count: i64) -> CudaScanStrictLayout:
+    val block_bytes = _scan_blocks(count) * 4
+    val group_bytes = _scan_blocks(_scan_blocks(count)) * 4
+    val rows = base + count * 4
+    val block_counts = rows + count * 4
+    val block_offsets = block_counts + block_bytes
+    val group_counts = block_offsets + block_bytes
+    val group_offsets = group_counts + group_bytes
+    CudaScanStrictLayout(local_offsets: base, rows: rows, block_counts: block_counts, block_offsets: block_offsets,
+        group_counts: group_counts, group_offsets: group_offsets, total: group_offsets + group_bytes)
+
+fn _launch_scan(session: CudaSession, entry: text, count: i64, params: i64, args: i64, values: [i64]) -> bool:
+    var index: i64 = 0
+    for value in values:
+        val offset = index * 8
+        raw_write_i64(params, offset, value)
+        raw_write_i64(args, offset, params + offset)
+        index = index + 1
+    session.launch_kernel_args(entry, _scan_blocks(count), 1, 1, CUDA_SCAN_THREADS, 1, 1, args) == CUDA_SUCCESS
+
+fn _scan_success(identity: i64, mask: [u32], rows: [i64]) -> ProcessingDbCudaResult:
+    ProcessingDbCudaResult(completed: true, submitted: true, completion_unknown: false,
+        reason: "ok", device_identity: identity, mask: mask, row_ids: rows)
+
+fn _free_scan_host(host: i64, bytes: i64, params: i64, args: i64):
+    if host > 0:
+        raw_free(host, bytes)
+    if params > 0:
+        raw_free(params, CUDA_SCAN_PARAM_BYTES)
+    if args > 0:
+        raw_free(args, CUDA_SCAN_PARAM_BYTES)
+
+fn processing_db_filter_u32_execute_cuda_with_executor(
+    executor: ProcessingDbCudaExecutor, ir: ProcessingDbFilterU32Ir
+) -> ProcessingDbCudaResult:
+    executor.execute(ir)
+
+fn processing_db_filter_u32_execute_cuda_strict_with_executor(
+    executor: ProcessingDbCudaExecutor, ir: ProcessingDbFilterU32Ir
+) -> ProcessingDbCudaResult:
+    executor.execute_strict(ir)
+
+export ProcessingDbCudaExecutor, ProcessingDbCudaResult
+export processing_db_filter_u32_execute_cuda_with_executor, processing_db_filter_u32_execute_cuda_strict_with_executor

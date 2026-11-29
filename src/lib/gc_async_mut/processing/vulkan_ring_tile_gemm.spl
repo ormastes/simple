@@ -1,0 +1,92 @@
+"""Typed binary16-to-binary32 Tile GEMM on the leased Vulkan ring."""
+
+use std.common.binary_io.{f32_from_bits}
+use std.common.processing.tile_ir.{
+    ProcessingTileGemmIr, ProcessingTileGemmResult, processing_tile_gemm_validate,
+    processing_tile_pack_f16_view_words
+}
+use std.gc_async_mut.processing.vulkan_ring_dispatch.{
+    ProcessingVulkanProgramKey, ProcessingVulkanRingDispatch, ProcessingVulkanRingDispatchOutcome
+}
+
+struct ProcessingVulkanTileOutput:
+    device_uuid: text
+    driver_uuid: text
+    tile: ProcessingTileGemmResult
+
+enum ProcessingVulkanRingTileOutcome:
+    Rejected(text)
+    Pending(i64)
+    Unknown(i64)
+    Failed(text)
+    NoWork(ProcessingTileGemmResult)
+    Completed(ProcessingVulkanTileOutput)
+
+class ProcessingVulkanRingTile:
+    dispatch: ProcessingVulkanRingDispatch
+    rows: i64
+    columns: i64
+
+    static fn open() -> ProcessingVulkanRingTile:
+        ProcessingVulkanRingTile(dispatch: ProcessingVulkanRingDispatch.open(ProcessingVulkanProgramKey.Tile), rows: 0, columns: 0)
+
+    me prepare(expected_device_token: i64) -> Result<bool, text>:
+        self.dispatch.prepare(expected_device_token, ProcessingVulkanProgramKey.Tile)
+
+    me submit(ir: ProcessingTileGemmIr) -> ProcessingVulkanRingTileOutcome:
+        val valid = processing_tile_gemm_validate(ir)
+        if not valid.valid:
+            return ProcessingVulkanRingTileOutcome.Rejected(valid.reason)
+        if not self.dispatch.is_ready(ProcessingVulkanProgramKey.Tile):
+            return ProcessingVulkanRingTileOutcome.Rejected("vulkan-ring-tile-not-ready")
+        val rows = ir.left.rows
+        val cols = ir.right.cols
+        val inner = ir.left.cols
+        if rows == 0 or cols == 0:
+            return ProcessingVulkanRingTileOutcome.NoWork(
+                ProcessingTileGemmResult(valid: true, reason: "no-work", rows: rows, cols: cols, values: []))
+        val left = match processing_tile_pack_f16_view_words(ir.left):
+            case Ok(words): words
+            case Err(reason): return ProcessingVulkanRingTileOutcome.Rejected(reason)
+        val right = match processing_tile_pack_f16_view_words(ir.right):
+            case Ok(words): words
+            case Err(reason): return ProcessingVulkanRingTileOutcome.Rejected(reason)
+        val tile_rows = if ir.tile_rows < rows: ir.tile_rows else: rows
+        val tile_cols = if ir.tile_cols < cols: ir.tile_cols else: cols
+        val step = if inner == 0: 1 else: if ir.inner_step < inner: ir.inner_step else: inner
+        val relu_word = if ir.relu: 1u32 else: 0u32
+        val push = [
+            rows.to_u32(), cols.to_u32(), inner.to_u32(), left.len().to_u32(),
+            (left.len() + right.len()).to_u32(), step.to_u32(), relu_word,
+            tile_rows.to_u32(), tile_cols.to_u32()
+        ]
+        self.rows = rows
+        self.columns = cols
+        self._tile_outcome(self.dispatch.submit(ProcessingVulkanProgramKey.Tile, left, right, push, rows * cols, false))
+
+    me observe(token: i64) -> ProcessingVulkanRingTileOutcome:
+        self._tile_outcome(self.dispatch.observe(token))
+
+    me shutdown() -> bool:
+        self.dispatch.shutdown()
+
+    fn _tile_outcome(outcome: ProcessingVulkanRingDispatchOutcome) -> ProcessingVulkanRingTileOutcome:
+        match outcome:
+            case ProcessingVulkanRingDispatchOutcome.Rejected(reason):
+                ProcessingVulkanRingTileOutcome.Rejected(reason)
+            case ProcessingVulkanRingDispatchOutcome.Pending(token):
+                ProcessingVulkanRingTileOutcome.Pending(token)
+            case ProcessingVulkanRingDispatchOutcome.Unknown(token):
+                ProcessingVulkanRingTileOutcome.Unknown(token)
+            case ProcessingVulkanRingDispatchOutcome.Failed(reason):
+                ProcessingVulkanRingTileOutcome.Failed(reason)
+            case ProcessingVulkanRingDispatchOutcome.Completed(output):
+                var values: [f32] = []
+                for word in output.words:
+                    values.push(f32_from_bits(word))
+                ProcessingVulkanRingTileOutcome.Completed(ProcessingVulkanTileOutput(
+                    device_uuid: output.device_uuid, driver_uuid: output.driver_uuid,
+                    tile: ProcessingTileGemmResult(valid: true, reason: "ok", rows: self.rows,
+                        cols: self.columns, values: values)))
+
+export ProcessingVulkanRingTile, ProcessingVulkanRingTileOutcome, ProcessingVulkanTileOutput

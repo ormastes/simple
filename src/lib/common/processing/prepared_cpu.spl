@@ -1,0 +1,140 @@
+"""Synchronous host provider binding for supported ProcessingIR operations.
+
+The caller owns one SOSIX operation slot and serializes updates to that slot.
+Host execution has returned before release and writes only privately owned
+result buffers. Device providers use their own queue and retirement authority.
+"""
+
+use std.common.contracts.sosix.operation_v1.{
+    SosixOperationSlot, sosix_operation_begin, sosix_operation_complete,
+    sosix_operation_release
+}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingBinding, ProcessingCompletion, ProcessingObservation, processing_binding_snapshot,
+    ProcessingTicket, processing_binding_is_valid,
+    processing_observe_owned_slot
+}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.db_filter_u32_ir.{
+    ProcessingDbFilterU32Ir, processing_db_filter_u32_validate_plan,
+    processing_db_filter_u32_cpu_row_ids
+}
+use std.common.processing.processing_ir.{
+    ProcessingIr, processing_ir_cpu_execute, processing_ir_validate
+}
+use std.common.processing.tile_ir.{
+    ProcessingTileF16View, ProcessingTileGemmIr, ProcessingTileGemmResult, processing_tile_gemm_validate,
+    processing_tile_gemm_cpu_execute
+}
+
+pub enum ProcessingCpuOperation:
+    Legacy(ProcessingIr)
+    FilterU32(ProcessingDbFilterU32Ir)
+    TileGemm(ProcessingTileGemmIr)
+
+fn _snapshot_tile_view(view: ProcessingTileF16View) -> ProcessingTileF16View:
+    ProcessingTileF16View(values: view.values, rows: view.rows, cols: view.cols,
+        offset: view.offset, row_stride: view.row_stride)
+
+pub fn processing_operation_metadata_snapshot(operation: ProcessingCpuOperation) -> ProcessingCpuOperation:
+    """Detach the prepared descriptor and retain its original payload buffers for submission."""
+    match operation:
+        case ProcessingCpuOperation.Legacy(ir):
+            ProcessingCpuOperation.Legacy(ProcessingIr(op: ir.op, element_count: ir.element_count,
+                value: ir.value, width: ir.width, height: ir.height, stride: ir.stride,
+                x: ir.x, y: ir.y, rect_width: ir.rect_width, rect_height: ir.rect_height))
+        case ProcessingCpuOperation.FilterU32(ir):
+            ProcessingCpuOperation.FilterU32(ProcessingDbFilterU32Ir(values: ir.values,
+                minimum: ir.minimum, maximum: ir.maximum))
+        case ProcessingCpuOperation.TileGemm(ir):
+            ProcessingCpuOperation.TileGemm(ProcessingTileGemmIr(left: _snapshot_tile_view(ir.left),
+                right: _snapshot_tile_view(ir.right), tile_rows: ir.tile_rows,
+                tile_cols: ir.tile_cols, inner_step: ir.inner_step, relu: ir.relu))
+
+pub enum ProcessingCpuOutput:
+    Legacy([u32])
+    FilterU32([i64])
+    TileGemm(ProcessingTileGemmResult)
+
+pub struct PreparedProcessingCpuPlan:
+    binding: ProcessingBinding
+    operation: ProcessingCpuOperation
+
+pub struct ProcessingCpuSubmission:
+    slot: SosixOperationSlot
+    completion: ProcessingCompletion
+    output: ProcessingCpuOutput
+
+pub fn processing_prepare_cpu(
+    binding: ProcessingBinding, operation: ProcessingCpuOperation
+) -> Result<PreparedProcessingCpuPlan, text>:
+    if not processing_binding_is_valid(binding):
+        return Err("invalid-processing-binding")
+    val reason = match operation:
+        ProcessingCpuOperation.Legacy(ir): processing_ir_validate(ir).reason
+        ProcessingCpuOperation.FilterU32(ir): processing_db_filter_u32_validate_plan(ir).reason
+        ProcessingCpuOperation.TileGemm(ir): processing_tile_gemm_validate(ir).reason
+    if reason != "ok":
+        return Err(reason)
+    Ok(PreparedProcessingCpuPlan(binding: processing_binding_snapshot(binding), operation: processing_operation_metadata_snapshot(operation)))
+
+# @allow(primitive_api) slot_index is the index passed to the canonical SOSIX operation owner.
+pub fn processing_complete_cpu(
+    plan: PreparedProcessingCpuPlan, active_binding: ProcessingBinding,
+    slot_index: u32, slot: SosixOperationSlot
+) -> Result<ProcessingCpuSubmission, text>:
+    val begun = sosix_operation_begin(slot_index, slot, 0)
+    if not begun.accepted:
+        return Err(begun.reason)
+    val ticket = ProcessingTicket(
+        binding: plan.binding, operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE)
+    match processing_observe_owned_slot(ticket, active_binding, slot_index, begun.slot, true):
+        Err(reason): return Err(reason)
+        Ok(_): pass
+
+    var length: u64 = 0
+    val output = match plan.operation:
+        ProcessingCpuOperation.Legacy(ir):
+            val validation = processing_ir_validate(ir)
+            if not validation.valid:
+                return Err(validation.reason)
+            val values = processing_ir_cpu_execute(ir)
+            length = values.len().to_u64() * 4u64
+            ProcessingCpuOutput.Legacy(values)
+        ProcessingCpuOperation.FilterU32(ir):
+            val validation = processing_db_filter_u32_validate_plan(ir)
+            if not validation.valid:
+                return Err(validation.reason)
+            val rows = processing_db_filter_u32_cpu_row_ids(ir)
+            length = rows.len().to_u64() * 8u64
+            ProcessingCpuOutput.FilterU32(rows)
+        ProcessingCpuOperation.TileGemm(ir):
+            val result = processing_tile_gemm_cpu_execute(ir)
+            if not result.valid:
+                return Err(result.reason)
+            length = result.values.len().to_u64() * 4u64
+            ProcessingCpuOutput.TileGemm(result)
+    val finished = sosix_operation_complete(begun.slot, ticket.operation, 0, length, length)
+    if not finished.accepted:
+        return Err(finished.reason)
+    match processing_observe_owned_slot(ticket, active_binding, slot_index, finished.slot, true):
+        Ok(ProcessingObservation.Terminal(completion)):
+            Ok(ProcessingCpuSubmission(slot: finished.slot, completion: completion, output: output))
+        Ok(_): Err("processing-cpu-did-not-complete")
+        Err(reason): Err(reason)
+
+# @allow(primitive_api) slot_index is the index passed to the canonical SOSIX operation owner.
+pub fn processing_submit_cpu(
+    plan: PreparedProcessingCpuPlan, active_binding: ProcessingBinding,
+    slot_index: u32, slot: SosixOperationSlot
+) -> Result<ProcessingCpuSubmission, text>:
+    match processing_complete_cpu(plan, active_binding, slot_index, slot):
+        case Ok(result):
+            val released = sosix_operation_release(result.slot, result.completion.ticket.operation)
+            # SOSIX retains a terminal slot when its generation is exhausted.
+            Ok(ProcessingCpuSubmission(
+                slot: released.slot, completion: result.completion, output: result.output))
+        case Err(reason): Err(reason)
+
+export ProcessingCpuOperation, ProcessingCpuOutput, PreparedProcessingCpuPlan, ProcessingCpuSubmission
+export processing_prepare_cpu, processing_complete_cpu, processing_submit_cpu
