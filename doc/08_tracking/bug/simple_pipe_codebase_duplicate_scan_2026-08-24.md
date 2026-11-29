@@ -85,3 +85,14 @@ prefixes. This reduces parent allocation traffic but does not close this bug.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 compatibility design complete, implementation blocked per in-file status; owner: simple_pipe lane.
+
+
+## Update 2026-11-29
+
+Inspected `handle_simple_pipe_codebase` in `src/app/mcp/main_lazy_query_tools.spl` and `src/lib/nogc_async_mut/mcp/main_lazy_query_tools.spl`: both still execute `_simple_pipe_search_text` (`rg`) plus `_simple_pipe_workspace_symbols` (spawning `bin/simple run src/app/cli/query.spl lsp-workspace-symbols-json`). Implementing the target architecture remains BIG and blocked on the shared filesystem watcher/change-journal freshness contract and MCP declaration index with parity across `src/app/mcp` and `src/lib/nogc_async_mut/mcp`.
+
+Existing spec runs on Linux (Rust seed `f43f68c218e`, `--mode=interpreter`):
+- `test/02_integration/app/mcp_simple_pipe_codebase_spec.spl`: `1/2` passed, `1` failed
+- `test/01_unit/app/mcp/pipe_surfaces_spec.spl`: `4/6` passed, `2` failed
+
+Status remains `open` in `doc/08_tracking/bug/db/simple_pipe_codebase_duplicate_scan_2026-08-24.sdn`.

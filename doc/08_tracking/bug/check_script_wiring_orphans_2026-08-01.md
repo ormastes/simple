@@ -506,3 +506,12 @@ base `origin/release/1.0.0`):
 Status stays OPEN: the remaining debt recorded above (orphan-list shrinkage,
 the 171 dangling references program) is real and explicitly owned; nothing in
 this note changes it.
+
+
+## Update 2026-11-29
+
+- **Lane 1C (`check-scripts`) live wiring & orphan re-measurement:**
+  - Repaired the live `check-guard-wiring.shs` failures (10 NEW unwired, 3 stale opt-outs, 2 stale unwired-baseline entries) across `.github/workflows/repo-hygiene.yml`, `scripts/check/guard_wiring_optout.txt`, and `scripts/check/guard_wiring_unwired_baseline.txt`.
+  - `sh scripts/check/check-guard-wiring.shs` now passes: `PASS — 2128 guard(s) checked, 941 invoked, 1165 orphaned (587 baselined as known unwired debt, rest justified), 0 NEW unwired, 0 copied hook(s)` (exit 0, selftest 43/43).
+  - Re-measured sibling backlogs: `sh scripts/check/check-extern-registration.shs` exits 0 in report-only mode (`extern_decl_total=14735`, `extern_registered=3615`, `extern_bare_exempt=29`, `extern_unregistered=1465`); `sh scripts/check/check-dangling-references.shs --quiet` reports `FAIL -- 1384 dangling reference(s) in 20148 file(s)` (exit 1).
+  - Status remains `open` for the 587 baselined orphan entries and 1384 dangling references.

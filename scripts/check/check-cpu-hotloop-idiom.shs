@@ -312,14 +312,38 @@ collect "CHAIN" "$chain_hits"
 # i.e. only when it is real code. Zero real calls are lost — a genuine
 # `props.substring(pos, line_end)` sanitizes to itself and still matches.
 #
-# LOOP is deliberately NOT re-tested here: it is already line-start anchored
-# (`^[[:space:]]*(while|for)\b`), so a comment can never produce a LOOP hit
-# (verified: `# while comment_only_i < n:` is correctly ignored). Re-running the
-# sanitizer over LOOP is a no-op that would only risk perturbing its 363 hits.
-# Loop headers inside a triple-quoted multi-line string remain out of scope for
-# a line-local filter; that is the same documented grep limitation as recursion.
+# LOOP is NOT re-tested by code_only because it is already line-start anchored
+# (`^[[:space:]]*(while|for)\b`), so a `#` comment can never produce a LOOP hit
+# (verified: `# while comment_only_i < n:` is ignored). However, lines inside a
+# triple-quoted `"""..."""` docstring can begin with `for ...:` or `while ...`
+# in English prose (e.g. `simple_web_html_layout_renderer_core.spl:27-34`), so
+# we also index `"""..."""` docstring lines per designated file and drop hits
+# inside them for all classes.
+doclines="$tmp_dir/doclines.txt"
+: >"$doclines"
+if [ -s "$existing" ]; then
+    xargs awk '
+        FNR == 1 { indoc = 0; f = FILENAME }
+        {
+            if (!indoc && $0 ~ /^[ \t]*#/) next
+            dq = $0
+            nq = gsub(/"""/, "", dq)
+            if (indoc) {
+                print f "\t" FNR
+                if (nq % 2 == 1) indoc = 0
+                next
+            }
+            if (nq % 2 == 1) {
+                if ($0 ~ /^[ \t]*"""/) print f "\t" FNR
+                indoc = 1
+                next
+            }
+        }
+    ' <"$existing" >"$doclines"
+fi
+
 filtered_code="$tmp_dir/filtered_code.txt"
-awk -F'\t' '
+awk -F'\t' -v DL="$doclines" '
     # Strip trailing comment and blank out string contents, so what remains is
     # the code portion of the line. Quote state is tracked so a `#` inside a
     # string is not treated as a comment start.
@@ -338,14 +362,16 @@ awk -F'\t' '
         }
         return out;
     }
+    FILENAME==DL { doc[$1 SUBSEP $2] = 1; next }
     {
+        if (($2 SUBSEP $3) in doc) next
         cls = $1; code = code_only($4);
         if (cls == "LOOP") { print; next }
         if (cls == "CHAIN"  && code ~ /\.(for_each|map|each)[ \t]*\(/) { print; next }
         if (cls == "SUBSTR" && code ~ /\.substring\((pos|i|idx|j)[ \t]*[,+]/) { print; next }
         if (cls == "BYTE"   && code ~ /\[/) { print; next }
     }
-' "$filtered" >"$filtered_code"
+' "$doclines" "$filtered" >"$filtered_code"
 mv "$filtered_code" "$filtered"
 
 # Content-key: trim each rawcontent CONSISTENTLY (expand tabs -> single space,

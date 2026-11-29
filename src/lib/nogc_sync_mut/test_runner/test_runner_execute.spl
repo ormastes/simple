@@ -45,7 +45,7 @@ use std.nogc_sync_mut.test_runner.native_test_source_stage.{NativeTestSourceStag
     native_test_stage_source_v1, native_test_cleanup_source_v1}
 use std.nogc_sync_mut.io.file_ops.{file_size_raw, file_modified_time}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
-use std.nogc_sync_mut.io.process_ops.{ProcessResult, process_run_bounded, SIMPLE_TEST_CHILD_ENV_SCRUB_ENV}
+use std.nogc_sync_mut.io.process_ops.{ProcessResult, process_run_bounded, process_run_bounded_spec_child, SIMPLE_TEST_CHILD_ENV_SCRUB_ENV}
 use std.nogc_sync_mut.io.resource_scope.{ExecutionResourceClass, standard_resource_budget, execution_resource_scope_with_budget, run_in_execution_resource_scope, run_in_owned_test_resource_scope}
 use std.nogc_sync_mut.io.process_completion.{ProcessCompletionV1}
 use std.common.perf.execution_metrics.{ResourceUsage, MetricDurationMs, MetricByteCount, MetricProcessCount, MetricSignalNumber, MetricExitCode, ResourceEvidenceQuality, ResourceBudget, DecisionStatus, TerminationCause, evaluate_resource_budget, decision_status_name}
@@ -74,11 +74,23 @@ export use nogc_sync_mut.test_runner.test_executor_parsing.{
 }
 
 
+fn _resolved_peak_rss_kib(recorded_kib: i64, usage: ResourceUsage?) -> i64:
+    if recorded_kib >= 0:
+        return recorded_kib
+    match usage:
+        case Some(u):
+            if u.peak_tree_charge_bytes.value > 0:
+                return u.peak_tree_charge_bytes.value / 1024
+            if u.peak_direct_child_rss_bytes.value > 0:
+                return u.peak_direct_child_rss_bytes.value / 1024
+            -1
+        case None: -1
+
 fn _attach_scope_evidence(result: TestFileResult, usage: ResourceUsage?, budget_status: text, file_path: text, options: TestOptions, compile_ms: i64 = 0, execution_ms: i64 = 0, completion: Option<ProcessCompletionV1> = None) -> TestFileResult:
     TestFileResult(
         path: result.path, passed: result.passed, failed: result.failed,
         skipped: result.skipped, pending: result.pending,
-        duration_ms: result.duration_ms, peak_rss_kib: result.peak_rss_kib, setup_ms: result.setup_ms,
+        duration_ms: result.duration_ms, peak_rss_kib: _resolved_peak_rss_kib(result.peak_rss_kib, usage), setup_ms: result.setup_ms,
         error: result.error, timed_out: result.timed_out, cached: result.cached,
         compile_ms: compile_ms, execution_ms: execution_ms,
         resource_usage: usage,
@@ -310,7 +322,10 @@ fn preprocess_boundary_failure(binary: text, file_path: text) -> text:
     if probe == "":
         # Fail closed: a spec that needs isolation must not be lexed in-process.
         return "spec needs isolated preprocessing but preprocess_probe.spl was not found (set SIMPLE_REPO_ROOT)"
-    val (stdout, _stderr, code) = process_run_bounded(binary, ["run", probe, "--file=" + file_path], 120000, 65536)
+    # Use the non-scrubbing spec-child spawn so the probe keeps the caller's
+    # SIMPLE_EXECUTION_MODE (e.g. interpret) even after
+    # SIMPLE_TEST_CHILD_ENV_SCRUB_ENV is armed for the spec's own grandchildren.
+    val (stdout, _stderr, code) = process_run_bounded_spec_child(binary, ["run", probe, "--file=" + file_path], 120000, 65536)
     preprocess_probe_verdict(code, stdout)
 
 fn run_test_file_interpreter(file_path: text, options: TestOptions) -> TestFileResult:
@@ -466,7 +481,7 @@ fn run_test_file_interpreter(file_path: text, options: TestOptions) -> TestFileR
     TestFileResult(
         path: result.path, passed: result.passed, failed: result.failed,
         skipped: result.skipped, pending: result.pending,
-        duration_ms: result.duration_ms, peak_rss_kib: result.peak_rss_kib, setup_ms: setup_ms,
+        duration_ms: result.duration_ms, peak_rss_kib: _resolved_peak_rss_kib(result.peak_rss_kib, observed_usage), setup_ms: setup_ms,
         error: result.error, timed_out: result.timed_out, cached: result.cached,
         mcdc_evidence_v1: result.mcdc_evidence_v1,
         blocked: result.blocked, unsupported: result.unsupported,
@@ -645,23 +660,19 @@ fn preprocess_infix_matchers_only(file_path: text) -> text:
     if not file_path.ends_with("_spec.spl"):
         return file_path
     val content = read_file_content(file_path)
-    if content == "":
+    if content == "" or not content.contains("expect "):
         return file_path
     val lines = content.split("\n")
-    var joined = ""
-    var first = true
+    var rewritten_lines: [text] = []
     var changed = false
     for raw_line in lines:
         val rewritten = spipe_rewrite_infix_expect_line(raw_line)
         if rewritten != raw_line:
             changed = true
-        if first:
-            joined = rewritten
-            first = false
-        else:
-            joined = joined + "\n" + rewritten
+        rewritten_lines.push(rewritten)
     if not changed:
         return file_path
+    val joined = rewritten_lines.join("\n")
     val slash = spipe_last_index_of(file_path, "/")
     val dir = if slash >= 0: file_path.substring(0, slash + 1) else: ""
     val base = if slash >= 0: file_path.substring(slash + 1) else: file_path

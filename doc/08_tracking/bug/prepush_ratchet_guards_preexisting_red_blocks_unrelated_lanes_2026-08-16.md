@@ -105,3 +105,13 @@ with no delta mode converts one lane's red into a repository-wide push freeze.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 step-over recorded in-file; guard debt belongs to the ratchet/guard owners.
+
+
+## Update 2026-11-29
+
+- **Lane 1C (`check-scripts`) verification — RESOLVED (`closed`):**
+  - Pre-push hooks no longer run full-scan working-tree ratchets or missing-binary compiler probes:
+    1. `check-engine-claiming-specs-use-probe.shs` now supports `--ref` committed-content scanning and has a range-delta companion `scripts/check/check-engine-claiming-specs-use-probe-delta.shs` (`--selftest`: `PASS — 7 selftest fixtures checked`, exit 0), and is not a push-blocking gate in `config/check/must_check_gates.sdn`.
+    2. `engine-differential` and `native-trailing-defaults` are `tier=bootstrap, push_blocking=false` in `config/check/must_check_gates.sdn` (ledger-verified only, never executed in pre-push).
+    3. Simulated pre-push invocation (`sh scripts/check/check-push-must-pass.shs --from-pre-push-hook` over `HEAD~1..HEAD`) passed cleanly: `PASS — 1 ref(s) range-gated: 16 blocking gate(s) checked in 2165ms total, bootstrap ledger validated` (296 advisory gates skipped, exit 0), alongside `check-push-must-pass.shs --self-test` (`PASS — 34 ... fixtures`, exit 0) and `check-hook-installation.shs` (`PASS — 12 check(s) performed`, exit 0).
+  - Status updated to `closed` in `doc/08_tracking/bug/db/prepush_ratchet_guards_preexisting_red_blocks_unrelated_lanes_2026-08-16.sdn`.
