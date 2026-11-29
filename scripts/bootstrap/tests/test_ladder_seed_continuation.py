@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Checker-only synthetic inputs; these tests never admit native artifacts."""
 import importlib.util
+import hashlib
+import json
 import struct
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -182,6 +185,74 @@ class ContinuationInputs(unittest.TestCase):
         with mock.patch.dict(owner.os.environ, {"SIMPLE_RUNTIME_PATH": "unowned-runtime"}):
             with self.assertRaisesRegex(RuntimeError, "ambient SIMPLE_RUNTIME_PATH"):
                 owner.check_ambient_runtime()
+
+    def materialized_checkout(self):
+        workspace = self.root / "source checkout"
+        workspace.mkdir()
+        repository = OWNER.parents[3]
+        for relative in ("scripts/bootstrap/product-overlay.pl", "scripts/bootstrap/lib/BootstrapProductOverlay.pm",
+                         "scripts/bootstrap/collect-windows-phase2-objects.py"):
+            result = subprocess.run(["git", "show", "HEAD:" + relative], cwd=repository, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            path = workspace / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(result.stdout)
+        (workspace / "src/app").mkdir(parents=True)
+        body = b'fn main():\n    print "checker-only source fixture"\n'
+        (workspace / "src/app/main.spl").write_bytes(body)
+        (workspace / "src/lib").mkdir()
+        alias = workspace / "src/lib/alias.spl"
+        alias.write_bytes(b"../app/main.spl")
+        (workspace / ".gitignore").write_text("__pycache__/\nsrc/lib/hidden.spl\n")
+        def git_read(*args, payload=None):
+            result = subprocess.run(["git", *args], cwd=workspace, input=payload, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.decode().strip()
+        git_read("init", "-q")
+        git_read("config", "core.symlinks", "false")
+        git_read("add", "--", ".")
+        link_blob = git_read("hash-object", "-w", "--stdin", payload=b"../app/main.spl")
+        git_read("update-index", "--add", "--cacheinfo", "120000," + link_blob + ",src/lib/alias.spl")
+        git_read("-c", "user.name=Checker fixture", "-c", "user.email=checker@example.invalid", "commit", "-qm", "source guard fixture")
+        alias.write_bytes(body)
+        revision = git_read("rev-parse", "HEAD")
+        receipt = workspace / "receipt.sdn"
+        # Synthetic checker receipt, never a product/source admission claim.
+        # Keep it ignored like the actual build/ladder evidence directory.
+        with (workspace / ".git/info/exclude").open("a") as stream:
+            stream.write("\n/receipt.sdn\n")
+        receipt.write_text(f"root={workspace.as_posix()}\nhead={revision}\nresult=complete\nfailed=0\nrecord_count=0\nrecords_begin\nrecords_end\n")
+        return workspace, receipt, revision, git_read
+
+    def test_real_materialized_alias_owner_transports_checkout_with_spaces(self):
+        workspace, receipt, revision, git_read = self.materialized_checkout()
+        self.assertEqual(owner.materialized_source_binding(workspace, receipt, revision, git_read), owner.digest(receipt))
+
+    def test_real_alias_owner_rejects_ignored_unowned_source(self):
+        workspace, receipt, revision, git_read = self.materialized_checkout()
+        (workspace / "src/lib/hidden.spl").write_text("fn hidden():\n    0\n")
+        with self.assertRaisesRegex(RuntimeError, "undeclared ignored"):
+            owner.materialized_source_binding(workspace, receipt, revision, git_read)
+
+    def test_early_command_failure_retains_bounded_original_stream_identities(self):
+        logs = self.root / "commands"
+        logs.mkdir()
+        stdout = b"original controller stdout" * 500
+        stderr = b"original controller stderr" * 500
+        result = subprocess.CompletedProcess(["perl", "fixture"], 2, stdout, stderr)
+        with mock.patch.object(owner, "COMMAND_LOG_ROOT", logs), mock.patch.object(owner, "COMMAND_INDEX", 0), \
+                mock.patch.object(owner.subprocess, "run", return_value=result):
+            with self.assertRaisesRegex(RuntimeError, "operation failed with exit 2"):
+                owner.run(["perl", "fixture"], self.root)
+        fields = {key: json.loads(value) for key, value in
+                  (line.split(": ", 1) for line in (logs / "001.sdn").read_text().splitlines())}
+        self.assertEqual(fields["stdout_bytes"], len(stdout))
+        self.assertEqual(fields["stderr_bytes"], len(stderr))
+        self.assertEqual(fields["stdout_sha256"], hashlib.sha256(stdout).hexdigest())
+        self.assertEqual(fields["stderr_sha256"], hashlib.sha256(stderr).hexdigest())
+        self.assertEqual(fields["stderr_head_hex"], stderr[:2048].hex())
+        self.assertEqual(fields["stderr_tail_hex"], stderr[-2048:].hex())
+        self.assertEqual(fields["cwd"], str(self.root))
 
     def runtime_fixture(self):
         runtime = self.root / "producer/runtime"

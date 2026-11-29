@@ -17,6 +17,9 @@ import subprocess
 import sys
 import zipfile
 
+COMMAND_LOG_ROOT = None
+COMMAND_INDEX = 0
+
 
 def require(condition, message):
     if not condition:
@@ -33,6 +36,24 @@ def digest(path):
 
 def record(path, fields):
     path.write_text("".join(f"{key}: {json.dumps(value)}\n" for key, value in fields.items()), encoding="utf-8")
+
+
+def command_evidence(command, result, cwd, timed_out=False):
+    global COMMAND_INDEX
+    if COMMAND_LOG_ROOT is None:
+        return
+    COMMAND_INDEX += 1
+    fields = {"argv": list(map(str, command)), "cwd": str(cwd),
+              "exit_status": getattr(result, "returncode", None), "timed_out": timed_out}
+    for name in ("stdout", "stderr"):
+        body = getattr(result, name, None) or b""
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        fields[name + "_bytes"] = len(body)
+        fields[name + "_sha256"] = hashlib.sha256(body).hexdigest()
+        fields[name + "_head_hex"] = body[:2048].hex()
+        fields[name + "_tail_hex"] = body[-2048:].hex()
+    record(COMMAND_LOG_ROOT / f"{COMMAND_INDEX:03d}.sdn", fields)
 
 
 def read_plan(path):
@@ -70,8 +91,19 @@ def read_plan(path):
 
 
 def run(command, cwd, timeout=60):
-    result = subprocess.run(command, cwd=cwd, capture_output=True, timeout=timeout)
-    require(result.returncode == 0, f"{command[0]} operation failed with exit {result.returncode}")
+    try:
+        result = subprocess.run(command, cwd=cwd, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        command_evidence(command, error, cwd, timed_out=True)
+        raise
+    command_evidence(command, result, cwd)
+    if result.returncode != 0:
+        # Local Git/Perl diagnostics contain the failed owner/path, not tokens.
+        # Preserve bounded details in the canonical step log instead of losing
+        # the actual controller error behind an exit number.
+        detail = (result.stderr.decode("utf-8", errors="replace")[-2048:]
+                  if Path(command[0]).stem.lower() in ("git", "perl") else "")
+        raise RuntimeError(f"{command[0]} operation failed with exit {result.returncode}: {detail}")
     return result.stdout.decode("utf-8").strip()
 
 
@@ -127,11 +159,11 @@ def materialized_source_binding(workspace, receipt, revision, git_read):
     receipt_sha, records = reader.parse_materialization(receipt, workspace, revision)
     perl = shutil.which("perl")
     require(perl is not None, "source alias owner requires Perl")
-    run([perl, str(workspace / "scripts/bootstrap/product-overlay.pl"), "source-check", str(workspace)], workspace)
+    run([perl, (workspace / "scripts/bootstrap/product-overlay.pl").as_posix(), "source-check", workspace.as_posix()], workspace)
     # The existing alias owner supplies exact permitted descendants. Also check
     # ignored physical SPL files, which ordinary Git status intentionally omits.
-    catalog = run([perl, "-I" + str(workspace / "scripts/bootstrap/lib"), "-MBootstrapProductOverlay", "-e",
-                   "print BootstrapProductOverlay::encoded(BootstrapProductOverlay::plan($ARGV[0],1));", str(workspace)], workspace)
+    catalog = run([perl, "-I" + (workspace / "scripts/bootstrap/lib").as_posix(), "-MBootstrapProductOverlay", "-e",
+                   "print BootstrapProductOverlay::encoded(BootstrapProductOverlay::plan($ARGV[0],1));", workspace.as_posix()], workspace)
     ignored = git_read("ls-files", "--others", "--ignored", "--exclude-standard", "--", ":(glob)**/*.spl").splitlines()
     validate_ignored_sources(catalog, ignored)
     require(digest(receipt) == receipt_sha, "materialization receipt changed during binding")
@@ -282,9 +314,18 @@ def verify_origin(plan, origin, job, artifact):
 
 
 def admit(args):
+    global COMMAND_LOG_ROOT, COMMAND_INDEX
     workspace = args.workspace.resolve(strict=True)
     plan_path = args.plan.resolve(strict=True)
     require(plan_path.is_relative_to(workspace) and not args.plan.is_symlink(), "plan must belong to checkout")
+    # Establish a contained, exclusively owned evidence destination before any
+    # local source/history command, including commands that can fail early.
+    for destination in (args.producer_destination, args.cache_destination, args.evidence):
+        private_destination(destination, workspace)
+    args.evidence.mkdir(parents=True)
+    COMMAND_LOG_ROOT = args.evidence / "commands"
+    COMMAND_LOG_ROOT.mkdir()
+    COMMAND_INDEX = 0
     plan = read_plan(plan_path)
     check_ambient_runtime()
     require(args.platform == plan["platform"] and args.threads == plan["threads"], "invocation differs from reviewed plan")
@@ -322,14 +363,15 @@ def admit(args):
     job = api(f"actions/jobs/{plan['origin_job']}")
     artifact = api(f"actions/artifacts/{plan['origin_artifact']}")
     verify_origin(plan, origin, job, artifact)
-    for destination in (args.producer_destination, args.cache_destination, args.evidence):
-        private_destination(destination, workspace)
-    args.evidence.mkdir(parents=True)
     downloaded = args.evidence / "origin-artifact"
     archive = args.evidence / "origin-artifact.zip"
     with archive.open("xb") as output:
         result = subprocess.run([gh, "api", "--allow-escape-sequences", f"repos/{repo}/actions/artifacts/{plan['origin_artifact']}/zip"],
                                 cwd=workspace, stdout=output, stderr=subprocess.PIPE, timeout=300)
+    record(args.evidence / "zip-download.sdn", {"exit_status": result.returncode, "stdout_zip_bytes": archive.stat().st_size,
+           "stdout_zip_sha256": digest(archive), "stderr_bytes": len(result.stderr),
+           "stderr_sha256": hashlib.sha256(result.stderr).hexdigest(),
+           "stderr_head_hex": result.stderr[:2048].hex(), "stderr_tail_hex": result.stderr[-2048:].hex()})
     require(result.returncode == 0, "exact artifact ZIP download failed")
     extract_verified_zip(archive, downloaded, plan["origin_artifact_digest"])
     seed, cache, rows = inspect_artifact(downloaded, plan)
@@ -375,6 +417,9 @@ def main():
     try:
         admit(parser.parse_args())
     except Exception as error:
+        if COMMAND_LOG_ROOT is not None:
+            record(COMMAND_LOG_ROOT.parent / "refusal.sdn", {"status": "REFUSED", "cause_class": type(error).__name__,
+                   "error": str(error)[:4096], "compiler_verdict": "none"})
         print(f"diagnostic seed continuation refused: {error}", file=sys.stderr)
         return 1
     return 0
