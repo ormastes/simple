@@ -60,3 +60,66 @@ outputs under build/phase4-msvc. Shared root dirty files remain excluded.
 Stop each repair cause after six changed attempts; preserve terminal failures.
 Complete only after requested binary inventory, full acceptance and fixes have
 current authoritative evidence, and finished changes land by reviewed PR.
+
+## GitHub attempt 46254367933 and first repair
+
+PR #12696 landed the strict six-tool machinery. The first Linux job
+141319529656 passed all six checker regressions, then failed the preserved
+CMM plugin validation before compiler selection: the source plugin moved to
+tools/claude-plugin/marketplace/plugins/cmm-lsp, but both the workflow and
+package_release_plugins.shs still used the removed examples path.
+
+Repair cycle 2 updates both source copies, validates the actual generated
+tarball (version 0.1.2, command [cmm-lsp], README present, no source paths in
+the generated LSP command), and moves plugin validation into its own parallel
+job. Binary builds continue independently; the overall workflow still fails
+when either job fails. An attempt SDN file is created before build setup so
+early failures retain evidence instead of causing an empty upload failure.
+
+Checkout now fetches only the selected revision: phase-ladder-resume uses the
+GitHub compare API for producer ancestry and does not need every work branch's
+history. The initial Windows checkout spent multiple minutes fetching these
+unneeded refs. No compiler, producer qualification, or acceptance gate is relaxed.
+
+MSVC follow-up remains distinct: the RC68 reserve refuses the local Hello
+attempt, and a hosted Windows runner cannot satisfy a 24 GiB free-physical-RAM
+floor. A monitored lower-reserve diagnostic was requested separately; it has
+not been executed and is not release admission evidence.
+
+The first Windows job 141319529444 also passed the six checker tests, then
+installed the checksum-verified LLVM-MinGW toolchain successfully. Its next
+step failed because the materializer receipt used build/phase4-tools without
+declaring that dedicated output root. The workflow now supplies the existing
+--allow-receipt-root option for that exact private build directory; materializer
+source and pathname protections remain unchanged.
+
+## Acceptance implementation beyond startup
+
+The checker now selects a source-backed acceptance profile per executable:
+
+| Binary | Offline implementation exercised |
+| --- | --- |
+| cmm_lsp | didOpen + documentSymbol resolve `entry:` as a function symbol |
+| t32_lsp_mcp | cmm_parse yields syntax nodes with no errors; missing source is a -32602 tool error |
+| t32_mcp | command lookup returns ENDDO; DIALOG.OK validator returns a BLOCK finding |
+| t32_cli | cmm-commands lookup returns ENDDO |
+| simple_mcp_server | source_open raw mode reads the exact temporary workspace fixture with snapshot/provider identity |
+| simple_lsp_mcp_server | lsp_type_at resolves a temporary function's i64 return type |
+
+These add real implementation calls to the existing initialize/list/protocol
+negative tests. Checker subprocess regressions include rejection of empty
+syntax trees, tool errors, truncated source content, incorrect return types,
+and missing document symbols. Checker PASS is still distinct from product PASS.
+
+Remaining full objective coverage includes canonical Phase 4 full/bootstrap CLI,
+interpreter, test runner and build runner, plus serial MCP, MCPGDB and the
+distinct src/app/t32_mcp_server executable. The six-tool lane alone cannot
+prove all of these. Existing native protocol gates also exercise both JSONL and
+Content-Length framing and remain required for MCP/LSP qualification.
+
+Hardware verification requires real TRACE32/RCL + relay, serial loopback/device,
+or a GDB target. test/02_integration/t32_hw/00_preflight_spec.spl binds
+T32_HW_HOST/T32_HW_PORT. Parameter-only ssh_serial_connect is not serial IO
+evidence. Known six CMM MCP calls run in-process; unknown-tool fallback in the
+T32 LSP MCP owner still uses /tmp and /usr/bin/timeout and is an unresolved
+Windows portability concern, not an accepted exclusion.

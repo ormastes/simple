@@ -8,6 +8,8 @@ on:
       - 'src/app/mcp/**'
       - 'src/app/simple_lsp_mcp/**'
       - 'scripts/check/phase4-tool-binary-acceptance.py'
+      - 'tools/claude-plugin/package_release_plugins.shs'
+      - 'tools/claude-plugin/marketplace/plugins/cmm-lsp/**'
       - '.github/workflows/t32-tools-build.yml'
   pull_request:
     types: [labeled]
@@ -16,6 +18,8 @@ on:
       - 'src/app/mcp/**'
       - 'src/app/simple_lsp_mcp/**'
       - 'scripts/check/phase4-tool-binary-acceptance.py'
+      - 'tools/claude-plugin/package_release_plugins.shs'
+      - 'tools/claude-plugin/marketplace/plugins/cmm-lsp/**'
       - '.github/workflows/t32-tools-build.yml'
   workflow_dispatch:
     inputs:
@@ -33,6 +37,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  plugin-bundle:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
+    name: CMM LSP plugin bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Validate CMM LSP plugin bundle
+        shell: bash
+        run: |
+          test -f tools/claude-plugin/marketplace/plugins/cmm-lsp/.claude-plugin/plugin.json
+          test -f tools/claude-plugin/marketplace/plugins/cmm-lsp/.lsp.json
+          test -f tools/claude-plugin/marketplace/plugins/cmm-lsp/README.md
+          sh tools/claude-plugin/package_release_plugins.shs --plugin cmm-lsp --version 0.1.2 --output-dir build/release-plugins
+          tar -xOf build/release-plugins/cmm-lsp-claude-plugin-0.1.2.tar.gz cmm-lsp/.lsp.json > build/release-plugins/cmm-lsp.config.json
+          grep -q '"command": \["cmm-lsp"\]' build/release-plugins/cmm-lsp.config.json
+          ! grep -q 'examples/' build/release-plugins/cmm-lsp.config.json
+          ! grep -q 'src/' build/release-plugins/cmm-lsp.config.json
   tools:
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
     name: Phase 4 tools — ${{ matrix.platform }}
@@ -61,23 +82,20 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          fetch-depth: 0
+          # Resume ancestry is checked by GitHub's compare API; fetching every
+          # historical work branch adds no qualification evidence.
+          fetch-depth: 1
           submodules: recursive
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Initialize retained build evidence
+        run: |
+          mkdir -p build/phase4-tools/{in,lane,evidence,artifacts}
+          printf 'schema: phase4-tool-attempt-v1\nsource_revision: %s\nplatform: %s\n' \
+            "$GITHUB_SHA" '${{ matrix.platform }}' > build/phase4-tools/evidence/attempt.sdn
       - name: Verify binary acceptance harness
         run: python -m unittest discover -s scripts/check -p test_phase4_tool_binary_acceptance.py
-      - name: Validate CMM LSP plugin bundle
-        if: runner.os == 'Linux'
-        run: |
-          test -f examples/10_tooling/trace32_tools/claude-plugin/cmm-lsp/.claude-plugin/plugin.json
-          test -f examples/10_tooling/trace32_tools/claude-plugin/cmm-lsp/.lsp.json
-          test -f examples/10_tooling/trace32_tools/claude-plugin/cmm-lsp/README.md
-          sh tools/claude-plugin/package_release_plugins.shs --plugin cmm-lsp --version 0.1.2 --output-dir build/release-plugins
-          tar -xOf build/release-plugins/cmm-lsp-claude-plugin-0.1.2.tar.gz cmm-lsp/.lsp.json | grep -q '"command": \["cmm-lsp"\]'
-          ! tar -xOf build/release-plugins/cmm-lsp-claude-plugin-0.1.2.tar.gz cmm-lsp/.lsp.json | grep -q 'examples/'
-          ! tar -xOf build/release-plugins/cmm-lsp-claude-plugin-0.1.2.tar.gz cmm-lsp/.lsp.json | grep -q 'src/'
       - name: Install native LLVM tools (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -89,6 +107,7 @@ jobs:
           sh scripts/setup/bootstrap-prereqs.shs install-llvm-mingw
           mkdir -p build/phase4-tools/evidence
           bash scripts/setup/materialize-symlinks-windows.shs \
+            --allow-receipt-root "$PWD/build/phase4-tools" \
             --receipt "$PWD/build/phase4-tools/evidence/symlinks.sdn" "$PWD"
       - name: Resolve a qualified Phase 3 or newer producer
         env:
@@ -157,7 +176,7 @@ jobs:
             fi
             chmod +x "$output"
             if python scripts/check/phase4-tool-binary-acceptance.py --kind "$kind" \
-                --binary "$output" --evidence "build/phase4-tools/evidence/$name.acceptance.sdn" \
+                --profile "$name" --binary "$output" --evidence "build/phase4-tools/evidence/$name.acceptance.sdn" \
                 > "build/phase4-tools/evidence/$name.acceptance.log" 2>&1; then
               printf '%s=PASS\n' "$name" >> build/phase4-tools/evidence/STATUS
             else
