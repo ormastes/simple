@@ -11,7 +11,7 @@ use compiler.frontend.parser_types.*
 use compiler.frontend.parser_types_expr.*
 use compiler.frontend.parser_types_expr.{StmtKind, Expr}  # explicit: a glob is not an import-origin for surface projection
 use compiler.common.diagnostics.span.{Span}
-use compiler.hir.hir_lowering.types.{HirLowering, hir_type_kind_disc, hir_type_env_get, is_read_only_handle_name}
+use compiler.hir.hir_lowering.types.{HirLowering, hir_type_kind_disc, hir_type_env_get, is_read_only_handle_name, read_only_handle_inner_type_name}
 use compiler.hir.hir_lowering.expressions.*
 use compiler.hir.hir_lowering._Expressions.expression_support.{hir_expr_kind_disc, _hir_expr_symbol_or_invalid}
 use compiler.hir.exhaustiveness.char_condition.{cc_message, cc_env_name, cc_mode_resolve, cc_is_char_type}
@@ -570,6 +570,33 @@ impl HirLowering:
                         self.error("E_FROZEN_ALIAS: cannot bind a mutable alias to `{aname}: {handle}<T>`; copy it into a fresh value instead", span)
             case _:
                 return
+
+    me propagate_immutable_view_alias(sym_id: i64, init: HirExpr):
+        if self.immutable_view_symbols.len() == 0:
+            return
+        var cursor = init
+        var steps = 0
+        while steps < 16:
+            steps = steps + 1
+            match cursor.kind:
+                case HirExprKind.NamedVar(asym, _):
+                    if self.immutable_view_symbols.contains_key(asym.id):
+                        self.immutable_view_symbols[sym_id] = self.immutable_view_symbols[asym.id]
+                        if self.immutable_view_inner_types.contains_key(asym.id):
+                            self.immutable_view_inner_types[sym_id] = self.immutable_view_inner_types[asym.id]
+                    return
+                case HirExprKind.Var(asym2):
+                    if self.immutable_view_symbols.contains_key(asym2.id):
+                        self.immutable_view_symbols[sym_id] = self.immutable_view_symbols[asym2.id]
+                        if self.immutable_view_inner_types.contains_key(asym2.id):
+                            self.immutable_view_inner_types[sym_id] = self.immutable_view_inner_types[asym2.id]
+                    return
+                case HirExprKind.Field(fbase, _, _):
+                    cursor = fbase
+                case HirExprKind.Index(ibase, _):
+                    cursor = ibase
+                case _:
+                    return
 
     me lower_hir_assignment_kind(target: Expr, op: AssignOp?, value: Expr, span: Span) -> HirStmtKind:
         val discard = match target.kind:
@@ -1156,6 +1183,11 @@ impl HirLowering:
             self.local_annotation_provenance[v_symbol.id] = v_has_annotation
             if v_has_annotation and is_read_only_handle_name(parser_type_kind_named_name(v_ast_type.kind)):
                 self.immutable_view_symbols[v_symbol.id] = parser_type_kind_named_name(v_ast_type.kind)
+                val v_inner = read_only_handle_inner_type_name(v_ast_type.kind)
+                if v_inner != "":
+                    self.immutable_view_inner_types[v_symbol.id] = v_inner
+            else:
+                self.propagate_immutable_view_alias(v_symbol.id, v_hir_init)
             self.mark_optional_call_init(v_symbol.id, v_init, v_has_annotation, s.bind_optional_payload, v_sym_type)
             self.try_register_local_struct_type(v_symbol, v_init)
             self.try_register_local_tuple_type(v_symbol, v_init)
@@ -1217,6 +1249,9 @@ impl HirLowering:
             self.local_annotation_provenance[vr_symbol.id] = vr_has_annotation
             if vr_has_annotation and is_read_only_handle_name(parser_type_kind_named_name(vr_ast_type.kind)):
                 self.immutable_view_symbols[vr_symbol.id] = parser_type_kind_named_name(vr_ast_type.kind)
+                val vr_inner = read_only_handle_inner_type_name(vr_ast_type.kind)
+                if vr_inner != "":
+                    self.immutable_view_inner_types[vr_symbol.id] = vr_inner
             if not is_read_only_handle_name(parser_type_kind_named_name(vr_ast_type.kind)):
                 self.flag_frozen_alias(vr_hir_init, s.span)
             if vr_init.?:

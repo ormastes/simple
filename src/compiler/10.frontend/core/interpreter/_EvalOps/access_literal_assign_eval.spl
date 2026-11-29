@@ -1,4 +1,4 @@
-use compiler.core.interpreter._EvalOps.call_method_eval.{bdd_nil_matcher_receiver, eval_bdd_nil_matcher}
+use compiler.core.interpreter._EvalOps.call_method_eval.{bdd_nil_matcher_receiver, eval_bdd_nil_matcher, eval_forward_struct_field_read, eval_forward_struct_field_read_at_place, eval_forward_struct_field_write}
 # Interpreter eval: field/index/slice access, literals, assignment, comprehensions.
 # Explicit owners for names the seed resolved through its flat namespace;
 # the pure-Simple HIR resolves per module and reported them as unresolved.
@@ -464,6 +464,9 @@ pub fn eval_field_access(eid: i64) -> i64:
         if fi >= 0:
             expr_owner_int_set(eid, fi)
             return val_struct_get_field_idx(base_val, fi)
+        val fwd = eval_forward_struct_field_read(base_val, field_name)
+        if fwd != -2:
+            return fwd
         eval_set_error("no field '" + field_name + "' on struct " + val_get_struct_name(base_val))
         return -1
 
@@ -710,7 +713,9 @@ pub fn eval_assign_expr(eid: i64) -> i64:
     if target_tag == EXPR_FIELD_ACCESS:
         val base_eid2 = target_node.left
         val field_name = target_node.s_val
-        val base_val = eval_mutable_value_place(base_eid2)
+        val base_place2 = eval_prepare_value_place(base_eid2)
+        if eval_had_error: return -1
+        val base_val = base_place2.mutable_value()
         if eval_had_error: return -1
         if val_is_struct(base_val):
             # S1 copy-site 4 (struct field store). THIS is the live path for
@@ -733,6 +738,9 @@ pub fn eval_assign_expr(eid: i64) -> i64:
                 val_struct_set_field_idx(base_val, fi, store_val)
                 expr_owner_int_set(target_eid, fi)
                 return store_val
+            val fwd_w = eval_forward_struct_field_write(base_place2, base_val, field_name, store_val)
+            if fwd_w != -2:
+                return fwd_w
             eval_set_error("no field '" + field_name + "' on struct " + val_get_struct_name(base_val))
             return -1
         eval_set_error("cannot set field on " + val_kind_name(val_get_kind(base_val)))
@@ -806,13 +814,27 @@ pub fn eval_compound_assign_expr(eid: i64) -> i64:
     if target_tag == EXPR_FIELD_ACCESS:
         val fa_base_eid = target_node.left
         val fa_field = target_node.s_val
-        val fa_base = eval_mutable_value_place(fa_base_eid)
+        val fa_base_place = eval_prepare_value_place(fa_base_eid)
+        if eval_had_error: return -1
+        val fa_base = fa_base_place.mutable_value()
         if eval_had_error: return -1
         if val_is_struct(fa_base) == false:
             eval_set_error("cannot compound-assign field on " + val_kind_name(val_get_kind(fa_base)))
             return -1
         val fa_idx = val_struct_find_field_idx(fa_base, fa_field)
         if fa_idx < 0:
+            val fa_old_fwd = eval_forward_struct_field_read_at_place(fa_base_place, fa_base, fa_field)
+            if eval_had_error: return -1
+            if fa_old_fwd != -2:
+                val fa_fwd_new = val_compound_op(op, fa_old_fwd, rhs_val)
+                if fa_fwd_new < 0:
+                    val fa_fwd_err = ops_get_error()
+                    if fa_fwd_err != "":
+                        eval_set_error(fa_fwd_err)
+                    return -1
+                val fa_set_res = eval_forward_struct_field_write(fa_base_place, fa_base_place.mutable_value(), fa_field, fa_fwd_new)
+                if fa_set_res != -2:
+                    return fa_set_res
             eval_set_error("no field '" + fa_field + "' on struct " + val_get_struct_name(fa_base))
             return -1
         val fa_old = val_struct_get_field_idx(fa_base, fa_idx)

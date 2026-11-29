@@ -314,6 +314,54 @@ impl HirLowering:
         if self.symbols.record_instance_method_scalar_raw(owner_raw, method) < 0: return -1
         owner_raw
 
+    me flag_immutable_view_method_call(recv: HirExpr, method_name: text, resolution: MethodResolution, span: Span):
+        if self.immutable_view_symbols.len() == 0:
+            return
+        var cursor = recv
+        var through_member = false
+        var root_sym_id: i64 = -1
+        var root_name = ""
+        var steps = 0
+        while steps < 64:
+            steps = steps + 1
+            match cursor.kind:
+                case HirExprKind.Field(fbase, _, _):
+                    cursor = fbase
+                    through_member = true
+                case HirExprKind.Index(ibase, _):
+                    cursor = ibase
+                    through_member = true
+                case HirExprKind.NamedVar(rsym, rname):
+                    root_sym_id = rsym.id
+                    root_name = rname
+                    break
+                case HirExprKind.Var(rsym2):
+                    root_sym_id = rsym2.id
+                    root_name = ""
+                    break
+                case _:
+                    return
+        if root_sym_id < 0 or not self.immutable_view_symbols.contains_key(root_sym_id):
+            return
+        var is_mutable_call = false
+        match resolution:
+            case MethodResolution.InstanceMethod(_, m_sym):
+                if self.mutable_method_symbols.contains_key(m_sym.id):
+                    is_mutable_call = true
+            case MethodResolution.StaticMethod(_, m_sym2):
+                if self.mutable_method_symbols.contains_key(m_sym2.id):
+                    is_mutable_call = true
+            case _: ()
+        if not is_mutable_call and not through_member and self.immutable_view_inner_types.contains_key(root_sym_id):
+            val inner_name = self.immutable_view_inner_types[root_sym_id]
+            if self.mutable_method_keys.contains_key(inner_name + "::" + method_name):
+                is_mutable_call = true
+        if not is_mutable_call:
+            return
+        val handle = self.immutable_view_symbols[root_sym_id]
+        val subj = if root_name != "": "`{root_name}: {handle}<T>`" else: "a `{handle}<T>` handle"
+        self.error("E_IMMUTABLE_WRITE: cannot call mutable `me` method `{method_name}` on read-only view {subj}; use a `fn` method or `->` update instead", span)
+
     me lower_static_owner_receiver(receiver: Expr) -> HirExpr:
         var lowered = self.lower_hir_expr(receiver)
         if receiver.explicit_call_types.len() == 0:
@@ -1118,6 +1166,7 @@ impl HirLowering:
                                     case _:
                                         ()
                     self.check_call_arity_by_symbol_id(self.resolve_method_call_arity_symbol_id(mc_resolution, mc_lowered_receiver, method_name_t), hir_args, e.span)
+                    self.flag_immutable_view_method_call(mc_lowered_receiver, method_name_t, mc_resolution, e.span)
                     # Type `Dict<K,V>.keys()` as `[K]` and `.values()` as `[V]`
                     # while the freshly lowered receiver is still local. The
                     # pure-Simple layer had NO per-method result-type table at
@@ -1778,6 +1827,7 @@ impl HirLowering:
                 if val enum_constructor = self.declared_enum_constructor_expr(fallback_enum_owner, method_name_t, hir_args, e.span):
                     return enum_constructor
                 self.check_call_arity_by_symbol_id(self.resolve_method_call_arity_symbol_id(fallback_resolution, lowered_method_receiver, method_name_t), hir_args, e.span)
+                self.flag_immutable_view_method_call(lowered_method_receiver, method_name_t, fallback_resolution, e.span)
                 # Same Dict<K,V>.keys()/.values() typing as the pre-dispatch
                 # MethodCall arm above -- see the full rationale there. Both
                 # arms are patched because the discriminant-gated pre-dispatch
