@@ -74,3 +74,7 @@ Run the prepared column scenario alongside a source-level test that distinguishe
 The [prepared DataFrame column receipt](evidence/prepared_dataframe_column_2026-11-29.sdn) records native CPU and physical Vulkan execution of the same frozen U32 batch. Both returned source ordinals 901 and 903. Ordinary bracket syntax still requires the compiler-to-column binding described above.
 
 The combined CUDA/Vulkan native archive runs the same prepared DataFrame fixture on CPU, strict CUDA and physical Vulkan in one executable. CUDA compacts stable row IDs on device. Vulkan executes the predicate on device and compacts on the host. The fixture asserts the output ordinals, transferred bytes and physical device evidence for each admitted route.
+
+The [whole-record gather receipt](evidence/configured_source_record_gather_2026-11-29.sdn) uses two different U32 members with discriminating values and gathers the original records, including their payloads, on CPU, strict CUDA and physical Vulkan. The fixture binds members explicitly. The normal bracket path still needs automatic compiler binding to the captured receiver.
+
+The [Vulkan Tile receipt](evidence/vulkan_tile_gemm_provider_2026-11-29.sdn) covers Scan → strided Tile GEMM → empty Tile → Scan through one configured owner and one lease. It checks the native device UUIDs, passive consumption, cross-program rejection while work is live, and teardown. The current Vulkan ring retains one prepared program, so switching operation kinds can create a pipeline after retirement.
