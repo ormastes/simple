@@ -18,6 +18,7 @@ use std.nogc_sync_mut.io.file_ops.{file_delete, file_exists,
     file_is_regular_no_follow, file_size_raw, file_read_text}
 use std.nogc_sync_mut.io_runtime.{file_write_bytes}
 use std.common.text_bytes.{text_to_bytes}
+use std.nogc_sync_mut.fs.host_path.{host_path_native}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
 use std.nogc_sync_mut.path.{dirname}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
@@ -31,6 +32,12 @@ extern fn rt_env_get(key: text) -> text?  # nil when unset; callers here use `??
 extern fn rt_file_write_text_at(path: text, offset: i64, data: text) -> i64
 extern fn rt_secure_temp_dir(parent: text, prefix: text) -> text
 extern fn rt_file_publish_noreplace(staged_path: text, destination: text) -> i64
+
+fn _llvm_bootstrap_write_ir_v1(path: text, llvm_ir: text) -> bool:
+    # The bootstrap runtime keys its cached writer by path spelling. Use the
+    # same host path as file_delete so a reused Windows path gets a new file.
+    val written = rt_file_write_text_at(host_path_native(path), 0, llvm_ir)
+    written > 0 and file_size_raw(path) == written
 
 fn llvm_bootstrap_last_object_path() -> text:
     "{_get_temp_dir()}/simple_llvm_{getpid()}.o"
@@ -444,9 +451,8 @@ pub fn compile_ir_to_object(llvm_ir: text, config: LlvmTargetConfig, opt_level: 
         if file_exists(ir_path):
             val _deleted_stale_ir = file_delete(ir_path)
         print "[llvm-tools] write-at:start"
-        rt_file_write_text_at(ir_path, 0, llvm_ir)
+        wrote_ir = _llvm_bootstrap_write_ir_v1(ir_path, llvm_ir)
         print "[llvm-tools] write-at:done"
-        wrote_ir = file_exists(ir_path)
     else:
         wrote_ir = file_write_bytes(ir_path, text_to_bytes(llvm_ir))
     if not wrote_ir:
@@ -665,8 +671,7 @@ pub fn compile_ir_to_object_path(
     # exceeds it and the session encode refuses, surfacing as "Failed to write
     # LLVM IR to private staging". The bytes writer has no text-session cap.
     val wrote_ir = if bootstrap_io:
-        rt_file_write_text_at(ir_path, 0, llvm_ir)
-        file_exists(ir_path)
+        _llvm_bootstrap_write_ir_v1(ir_path, llvm_ir)
     else:
         file_write_bytes(ir_path, text_to_bytes(llvm_ir))
     if not wrote_ir:
