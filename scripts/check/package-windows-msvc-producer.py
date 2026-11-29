@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Qualify and retain the canonical MSVC bootstrap product, not a ladder handoff."""
 import hashlib
+import argparse
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,39 @@ def fields(path):
 def require(actual, expected, label):
     if actual != expected:
         raise ValueError(f"{label}: expected {expected!r}, observed {actual!r}")
+
+
+def native_path(value):
+    if os.name == "nt" and value.startswith("/"):
+        value = subprocess.check_output(["cygpath", "-m", value], text=True).strip()
+    return Path(value).resolve(strict=True)
+
+
+def storage_context(source_root, storage_receipt, expected_build_root, revision):
+    source_root = source_root.resolve(strict=True)
+    require((source_root / ".bootstrap-pinned-sha").read_text().strip(), revision, "canonical source pin")
+    row = fields(storage_receipt)
+    require(row.get("schema"), "simple-bootstrap-storage-v1", "canonical storage schema")
+    require(row.get("output_source"), "centralized-default", "canonical default output selection")
+    require(row.get("legacy_override"), "false", "no legacy output override")
+    output = native_path(row["output_root"])
+    require(output, expected_build_root.resolve(strict=True), "canonical projected output root")
+    storage = native_path(row["worktree_root"])
+    if not output.is_relative_to(storage):
+        raise ValueError("canonical bootstrap output escapes its storage authority")
+    return output
+
+
+def stage3_location(output):
+    # The canonical resume owner publishes this manifest under output/stage3;
+    # the executable location comes from its receipt, not a controller guess.
+    stage = output / "stage3/x86_64-pc-windows-msvc"
+    row = fields(stage / "provenance.env")
+    if not row.get("stage3_path"):
+        raise ValueError("canonical stage3 path is missing")
+    candidate = native_path(row["stage3_path"])
+    require(candidate, (stage / "simple.exe").resolve(strict=True), "canonical stage3 executable path")
+    return stage
 
 
 def validate_admission(stage):
@@ -67,15 +101,30 @@ def copy_product(stage, output, binary_sha):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source-root", type=Path, required=True)
+    parser.add_argument("--storage-receipt", type=Path, required=True)
+    parser.add_argument("--expected-build-root", type=Path, required=True)
+    parser.add_argument("--resolve-storage", action="store_true")
+    args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     os.chdir(root)
     source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     require(source, os.environ["GITHUB_SHA"], "source revision")
-    stage = root / "build/bootstrap/stage3/x86_64-pc-windows-msvc"
+    source_root = args.source_root.resolve(strict=True)
+    pinned_head = subprocess.check_output(["git", "-C", str(source_root), "rev-parse", "HEAD"], text=True).strip()
+    require(pinned_head, source, "pinned source HEAD")
+    build_root = storage_context(source_root, args.storage_receipt, args.expected_build_root, source)
+    if args.resolve_storage:
+        print(build_root)
+        return
+    stage = stage3_location(build_root)
     candidate = stage / "simple.exe"
     provenance, binary_sha = validate_admission(stage)
     output = root / "build/msvc-producer/windows-x86_64-msvc-p3"
     packaged = copy_product(stage, output, binary_sha)
+    os.environ.update(SIMPLE_NO_STUB_FALLBACK="1", SIMPLE_LIB=str(source_root / "src"),
+                      SIMPLE_PROJECT_ROOT=str(source_root))
     os.environ["PATH"] = str(output) + os.pathsep + os.environ["PATH"]
     evidence = output / "hello"
     evidence.mkdir()
@@ -119,7 +168,8 @@ def main():
 
     # Preserve original authority receipts as historical build evidence, including
     # their original paths. They are not portable claims of re-admission.
-    shutil.copy2(root / "build/bootstrap/windows-stage3-planner-admission-v2.env", output)
+    shutil.copy2(build_root / "windows-stage3-planner-admission-v2.env", output)
+    shutil.copy2(args.storage_receipt, output / "canonical-storage-authority.sdn")
     inventory = "runtime_files:\n" + "".join(
         f"  - path: {json.dumps(path.relative_to(output).as_posix())}\n    sha256: {json.dumps(sha(path))}\n"
         for path in sorted(output.rglob("*")) if path.is_file() and evidence not in path.parents)
@@ -130,6 +180,8 @@ def main():
         "schema": "simple-approved-producer-v1", "platform": "windows-x86_64-msvc",
         "target": "x86_64-pc-windows-msvc", "phase": "3", "cli_role": "bootstrap_only",
         "source_revision": source, "binary_sha256": binary_sha,
+        "pinned_source_root": str(source_root), "canonical_build_root": str(build_root),
+        "canonical_storage_receipt_sha256": sha(args.storage_receipt), "hello_no_stub_fallback": "1",
         "workflow": ".github/workflows/windows-build.yml", "run_id": os.environ["GITHUB_RUN_ID"],
         "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"], "canonical_admission_sha256": sha(stage / "provenance.env"),
         "hello_compile_receipt_sha256": sha(evidence / "compile.env"),

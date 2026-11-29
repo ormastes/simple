@@ -82,5 +82,57 @@ class PackageGuards(unittest.TestCase):
             owner.copy_product(self.stage, self.root / "package", self.binary_sha)
 
 
+class CanonicalStorageBoundary(unittest.TestCase):
+    """New storage/receipt boundary only; no compiler or old guard replay."""
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="msvc-storage-boundary-")
+        self.root = Path(self.temp.name).resolve()
+        self.assertEqual(self.root.parent, Path(tempfile.gettempdir()).resolve())
+        self.assertTrue(self.root.name.startswith("msvc-storage-boundary-"))
+        self.addCleanup(self.temp.cleanup)
+        self.source = self.root / "pinned-source"
+        self.source.mkdir()
+        self.revision = "a" * 40
+        (self.source / ".bootstrap-pinned-sha").write_text(self.revision + "\n")
+        self.storage = self.source / ".simple/storage"
+        self.output = self.storage / "build/bootstrap"
+        self.output.mkdir(parents=True)
+        self.receipt = self.root / "canonical-storage.sdn"
+        self.row = {"schema": "simple-bootstrap-storage-v1", "worktree_root": str(self.storage),
+                    "output_root": str(self.output), "output_source": "centralized-default", "legacy_override": "false"}
+        self.write_receipt()
+
+    def write_receipt(self):
+        self.receipt.write_text("".join(f"{key}={value}\n" for key, value in self.row.items()))
+
+    def test_pinned_storage_differs_from_controller_legacy_path(self):
+        resolved = owner.storage_context(self.source, self.receipt, self.output, self.revision)
+        self.assertEqual(resolved, self.output)
+        self.assertNotEqual(resolved, self.root / "build/bootstrap")
+
+    def test_other_output_cannot_masquerade_as_projection(self):
+        other = self.root / "wrong-output"
+        other.mkdir()
+        with self.assertRaisesRegex(ValueError, "projected output root"):
+            owner.storage_context(self.source, self.receipt, other, self.revision)
+
+    def test_source_pin_must_match(self):
+        with self.assertRaisesRegex(ValueError, "canonical source pin"):
+            owner.storage_context(self.source, self.receipt, self.output, "b" * 40)
+
+    def test_stage3_candidate_comes_from_canonical_receipt(self):
+        stage = self.output / "stage3/x86_64-pc-windows-msvc"
+        stage.mkdir(parents=True)
+        candidate = stage / "simple.exe"
+        candidate.write_bytes(b"non-executable receipt fixture")
+        (stage / "provenance.env").write_text("stage3_path=" + str(candidate) + "\n")
+        self.assertEqual(owner.stage3_location(self.output), stage)
+        other = self.root / "wrong.exe"
+        other.write_bytes(b"unadmitted fixture")
+        (stage / "provenance.env").write_text("stage3_path=" + str(other) + "\n")
+        with self.assertRaisesRegex(ValueError, "canonical stage3 executable path"):
+            owner.stage3_location(self.output)
+
+
 if __name__ == "__main__":
     unittest.main()
