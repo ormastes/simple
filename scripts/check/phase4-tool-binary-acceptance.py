@@ -41,11 +41,11 @@ def read_messages(stream, messages, require_framing):
         messages.put(error)
 
 
-def tool_text(reply):
+def tool_text(reply, *, expected_error=False):
     require("error" not in reply, "tools/call returned a protocol error")
     result = reply.get("result")
-    require(isinstance(result, dict) and result.get("isError") is not True,
-            "tools/call returned a tool error")
+    require(isinstance(result, dict) and (result.get("isError") is True) == expected_error,
+            "tools/call tool error flag did not match expectation")
     content = result.get("content")
     require(isinstance(content, list) and content, "tools/call missing content")
     text = "\n".join(item["text"] for item in content
@@ -200,12 +200,54 @@ def protocol(binary, kind, timeout, profile="baseline"):
                                 "raw source_open changed or truncated fixture content")
                         require(opened.get("provider_level") == "L0" and opened.get("snapshot_id"),
                                 "source_open missing provider identity or snapshot")
+                        send("tools/call", {"name": "source_open", "arguments": {
+                            "path": relative + ".missing", "mode": "raw"}}, 5)
+                        missing = json.loads(tool_text(receive(5), expected_error=True))
+                        require(missing.get("status") == "error" and
+                                missing.get("reason") == "bounded_regular_file_read_failed",
+                                "missing source path did not report the bounded read failure")
+                        rewritten = 'fn acceptance_probe() -> text:\n    "updated"\n'
+                        fixture.write_text(rewritten, encoding="utf-8", newline="\n")
+                        send("tools/call", {"name": "source_open", "arguments": {
+                            "path": relative, "mode": "raw",
+                            "snapshot_id": opened["snapshot_id"]}}, 6)
+                        stale = json.loads(tool_text(receive(6), expected_error=True))
+                        require(stale.get("status") == "stale" and
+                                stale.get("reason") == "source_snapshot_changed",
+                                "rewritten source accepted the previous snapshot identity")
+                        send("tools/call", {"name": "source_open", "arguments": {
+                            "path": relative, "mode": "raw", "max_bytes": 4096}}, 7)
+                        refreshed = tool_payload(receive(7))
+                        require(refreshed.get("status") == "ok" and
+                                refreshed.get("source_text") == rewritten and
+                                refreshed.get("snapshot_id") and
+                                refreshed["snapshot_id"] != opened["snapshot_id"],
+                                "source requery did not expose the new text and snapshot")
+                        checks += 3
                     else:
                         require("lsp_type_at" in names, "lsp_type_at missing from inventory")
                         send("tools/call", {"name": "lsp_type_at", "arguments": {
                             "file": fixture.resolve().as_posix(), "line": 0, "character": 4}}, 4)
                         queried = tool_text(receive(4))
                         require("Type: i64" in queried, "language query did not resolve i64 return type")
+                        # Missing-file queries decline to a worker. They require a
+                        # separately pinned qualified worker before acceptance can
+                        # exercise that boundary without ambient runtime selection.
+                        for request_id, position in ((6, {"line": -1, "character": 4}),
+                                                     (7, {"line": 0, "character": "invalid"})):
+                            send("tools/call", {"name": "lsp_type_at", "arguments": {
+                                "file": fixture.resolve().as_posix(), **position}}, request_id)
+                            rejected = tool_text(receive(request_id), expected_error=True)
+                            require(rejected == "Missing required argument: file/line/character",
+                                    "malformed language-query position was not rejected")
+                        fixture.write_text('fn acceptance_probe() -> text:\n    "updated"\n',
+                                           encoding="utf-8", newline="\n")
+                        send("tools/call", {"name": "lsp_type_at", "arguments": {
+                            "file": fixture.resolve().as_posix(), "line": 0, "character": 4}}, 8)
+                        refreshed = tool_text(receive(8))
+                        require("Type: text" in refreshed and "Type: i64" not in refreshed,
+                                "same-file type requery retained the previous source snapshot")
+                        checks += 3
                 checks += 1
             send("phase4/unknown-method", {}, 3)
             negative = receive(3)
