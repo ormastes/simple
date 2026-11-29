@@ -20,7 +20,7 @@ Node-storage footprint probe (node-tree storage design, phase B): for a fixed
 | Category | Compiler |
 | Status | Active |
 | Source | `test/05_perf/compiler/data/node_storage_footprint_probe_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience

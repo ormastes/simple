@@ -20,7 +20,7 @@ Node-storage phase C (AST): a module's parsed AST is retained as one compact,
 | Category | Compiler |
 | Status | Active |
 | Source | `test/02_integration/compiler/data/ast_pool_snapshot_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -76,7 +76,7 @@ Runnable source: 18 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-ATTR-04
+# @req REQ-001
 step("No rule: boxed tree, from the versioned default")
 expect(ast_tree_storage_code_v1(ast_tree_storage_resolve_v1([]).unwrap())).to_equal(1)  # oracle: ast_tree_storage_code_v1 maps Boxed to code 1
 step("SDN module rule for compiler.ast, layout column: pool snapshot")
@@ -119,7 +119,7 @@ Runnable source: 20 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-ATTR-25
+# @req REQ-006
 for path in ROUNDTRIP_MODULES:
     val oracle_hir = cache_hit_hir(path)
     val (fresh, snap) = snapshot_of(path)
@@ -157,7 +157,7 @@ Runnable source: 11 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-ATTR-25
+# @req REQ-006
 step("Snapshot two different compiler files and materialise the first one")
 val path_a = ROUNDTRIP_MODULES[0]
 val path_b = ROUNDTRIP_MODULES[1]
@@ -187,7 +187,7 @@ Runnable source: 10 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-ATTR-19
+# @req REQ-004
 step("Snapshot one compiler file, then tamper with the retained source text")
 val (_fresh, snap) = snapshot_of(ROUNDTRIP_MODULES[1])
 val tampered = AstPoolSnapshotV1(module: snap.module, path: snap.path, source: snap.source + "\n# edit\n",
@@ -222,7 +222,7 @@ Runnable source: 16 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-ATTR-24
+# @req REQ-005
 val (_fresh, snap) = snapshot_of(ROUNDTRIP_MODULES[1])
 step("Check an empty store has no entry for the module, then publish its snapshot")
 val store = ast_snapshot_store_new_v1()
@@ -260,24 +260,24 @@ expect(ast_snapshot_cell_key_v1(snap.module)).to_equal("ast:" + snap.module)
 
 Requirements covered by the scenarios in this manual:
 
-- `REQ-ATTR-04`
-- `REQ-ATTR-25`
-- `REQ-ATTR-19`
-- `REQ-ATTR-24`
+- `REQ-001`
+- `REQ-006`
+- `REQ-004`
+- `REQ-005`
 <!-- sspec-maintain:traceability:end -->
 
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `199e24da78c39d1a9f2a26f8a448ebfce2512709a4c707e6ec0742eb4ea6e375`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `590262f19e04fa33a22ae631de9a9737a4c04ec4041444d3d46aa311951362bb`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `199e24da78c39d1a9f2a26f8a448ebfce2512709a4c707e6ec0742eb4ea6e375`.
+Source SHA-256: `590262f19e04fa33a22ae631de9a9737a4c04ec4041444d3d46aa311951362bb`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `199e24da78c39d1a9f2a26f8a448ebfce2512709a4c707e6ec0742eb4ea6e375`  
+Source SHA-256: `590262f19e04fa33a22ae631de9a9737a4c04ec4041444d3d46aa311951362bb`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **93/100**; effective score: **93/100**; blockers: **0**.
 

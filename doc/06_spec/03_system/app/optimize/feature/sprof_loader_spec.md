@@ -20,7 +20,7 @@ Executable contract of the persistent `.sprof` profile loader for the optimizer
 | Category | Application |
 | Status | Active |
 | Source | `test/03_system/app/optimize/feature/sprof_loader_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience

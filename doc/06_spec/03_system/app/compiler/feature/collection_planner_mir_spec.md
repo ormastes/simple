@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 5 | 5 | 0 | 0 |
+| 6 | 6 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -20,7 +20,7 @@ Reuse legality of collection queries at the production MIR block-pass boundary
 | Category | Application |
 | Status | Active |
 | Source | `test/03_system/app/compiler/feature/collection_planner_mir_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -68,7 +68,7 @@ Runnable source: 8 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-008
+# @req REQ-008
 step("prepare MIR query fixtures")
 var optimizer = create_collection_opt_pass()
 val block = planner_mir_block([planner_mir_read("rt_array_get", 10), planner_mir_read("rt_array_get", 11)])
@@ -95,7 +95,7 @@ Runnable source: 9 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-008
+# @req REQ-008
 step("prepare MIR query fixtures")
 var optimizer = create_collection_opt_pass()
 optimizer.admit_collection_runtime_reads(["get"])
@@ -126,7 +126,7 @@ Runnable source: 16 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-008
+# @req REQ-008
 step("prepare MIR query fixtures")
 var optimizer = create_collection_opt_pass()
 optimizer.admit_collection_runtime_reads(["rt_array_get"])
@@ -161,7 +161,7 @@ Runnable source: 10 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-008
+# @req REQ-008
 step("prepare MIR query fixtures")
 var optimizer = create_collection_opt_pass()
 optimizer.admit_collection_runtime_reads(["rt_array_get"])
@@ -190,7 +190,7 @@ Runnable source: 10 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-008
+# @req REQ-008
 step("prepare MIR query fixtures")
 var optimizer = create_collection_opt_pass()
 optimizer.admit_collection_runtime_reads(["rt_array_get"])
@@ -204,12 +204,43 @@ expect(optimizer.pure_queries_reused).to_equal(0)  # oracle: no read was reused
 
 </details>
 
+#### CP-MIR-06 refuses non-runtime call origin even when runtime read is admitted
+
+- prepare MIR query fixtures with unknown call origin
+- apply the production MIR query pass
+   - Expected: planner_mir_call_count(result) equals `2)  # oracle: both reads survive, so two calls remain`
+   - Expected: optimizer.pure_queries_reused equals `0)  # oracle: no read was reused`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 12 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-008
+step("prepare MIR query fixtures with unknown call origin")
+var optimizer = create_collection_opt_pass()
+optimizer.admit_collection_runtime_reads(["rt_array_get"])
+val block = planner_mir_block([
+    planner_mir_read_with_origin("rt_array_get", 10, MirCallOrigin.Unknown),
+    planner_mir_read_with_origin("rt_array_get", 11, MirCallOrigin.Unknown)
+])
+step("apply the production MIR query pass")
+val result = optimizer.canonicalize_collection_pure_queries_block(block)
+expect(planner_mir_call_count(result)).to_equal(2)  # oracle: both reads survive, so two calls remain
+expect(optimizer.pure_queries_reused).to_equal(0)  # oracle: no read was reused
+```
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 5 |
-| Active scenarios | 5 |
+| Total scenarios | 6 |
+| Active scenarios | 6 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -228,15 +259,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `fcce7eb7119e8bc1bb48791da50736be499660aa5f43ae1b821a20139d0c0576`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `82a8a7c25c2b4b333f2c8563764cbba54daee674d554d2fbd72a981e52c562c3`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `fcce7eb7119e8bc1bb48791da50736be499660aa5f43ae1b821a20139d0c0576`.
+Source SHA-256: `82a8a7c25c2b4b333f2c8563764cbba54daee674d554d2fbd72a981e52c562c3`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `fcce7eb7119e8bc1bb48791da50736be499660aa5f43ae1b821a20139d0c0576`  
+Source SHA-256: `82a8a7c25c2b4b333f2c8563764cbba54daee674d554d2fbd72a981e52c562c3`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **93/100**; effective score: **93/100**; blockers: **0**.
 
@@ -248,13 +279,13 @@ findings: 4 blockers: 0
   traceability=100 evidence=70 coverage=100 maintainability=80
   cache=not-used suppressed=0
   lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
-03_system/app/compiler/feature/collection_planner_mir_spec.spl:64:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'CP-MIR-01 retains runtime-looking calls without ownership proof' has no retained capture or evidence
+03_system/app/compiler/feature/collection_planner_mir_spec.spl:68:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'CP-MIR-01 retains runtime-looking calls without ownership proof' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-03_system/app/compiler/feature/collection_planner_mir_spec.spl:74:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'CP-MIR-02 refuses generic method names even when submitted for admission' has no retained capture or evidence
+03_system/app/compiler/feature/collection_planner_mir_spec.spl:78:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'CP-MIR-02 refuses generic method names even when submitted for admission' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-03_system/app/compiler/feature/collection_planner_mir_spec.spl:85:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'CP-MIR-03 reuses an admitted read with stable inputs and result' has no retained capture or evidence
+03_system/app/compiler/feature/collection_planner_mir_spec.spl:89:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'CP-MIR-03 reuses an admitted read with stable inputs and result' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
 doc/06_spec/03_system/app/compiler/feature/collection_planner_mir_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: scope, evidence

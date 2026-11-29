@@ -20,7 +20,7 @@ Executable spec of the compiler memory-efficiency building blocks for the
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/pure_simple_memory_embed_and_retention_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience

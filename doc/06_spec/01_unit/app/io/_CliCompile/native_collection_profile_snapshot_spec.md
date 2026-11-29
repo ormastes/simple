@@ -20,7 +20,7 @@ Executable spec of snapshot admission for native collection profiles. Owners
 | Category | Application |
 | Status | Active |
 | Source | `test/01_unit/app/io/_CliCompile/native_collection_profile_snapshot_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -66,7 +66,7 @@ Runnable source: 26 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-004
+# @req REQ-PSC-004
 step("Serialize two profile bodies that differ only in the measured size and hash the first one")
 val first = snapshot_profile_body(8)
 val changed = snapshot_profile_body(64)
@@ -120,15 +120,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `3b06f99573af23d0cce0f024193179409438fa22d625cd054e16f8e614da7846`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `f781dc3840d080b21609a9799da3020dff3ac0f44b1c0680c8e9e1cf82e17f43`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `3b06f99573af23d0cce0f024193179409438fa22d625cd054e16f8e614da7846`.
+Source SHA-256: `f781dc3840d080b21609a9799da3020dff3ac0f44b1c0680c8e9e1cf82e17f43`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `3b06f99573af23d0cce0f024193179409438fa22d625cd054e16f8e614da7846`  
+Source SHA-256: `f781dc3840d080b21609a9799da3020dff3ac0f44b1c0680c8e9e1cf82e17f43`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **96/100**; effective score: **96/100**; blockers: **0**.
 

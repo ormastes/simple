@@ -20,7 +20,7 @@ Executable contract of `adaptive_set_for_each_observed`, the caller-owned loop
 | Category | Standard Library |
 | Status | Active |
 | Source | `test/01_unit/lib/collections/adaptive_set_loop_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience

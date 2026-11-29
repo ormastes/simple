@@ -1,6 +1,6 @@
-# Profile Switchable Hash Probe Specification
+# Profile-switchable hash probe counts
 
-> Tests covering profile-switchable hash probe counts.
+> For the collection owners of the adaptive set and map containers under
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
@@ -9,7 +9,50 @@
 <details>
 <summary>Full Scenario Manual</summary>
 
-# Profile Switchable Hash Probe Specification
+# Profile-switchable hash probe counts
+
+For the collection owners of the adaptive set and map containers under
+
+## At a Glance
+
+| Field | Value |
+|-------|-------|
+| Category | Other |
+| Status | Active |
+| Source | `test/05_perf/collections/profile_switchable_hash_probe_spec.spl` |
+| Updated | 2026-11-29 |
+| Generator | `simple spipe-docgen` (Simple) |
+
+## Purpose and audience
+For the collection owners of the adaptive set and map containers under
+`src/lib/nogc_sync_mut/src/collections` and of the bounded capture in
+`sffi/collection_capture.spl`. Performance requirement REQ-PSC-008 asks for
+scaling evidence before production readiness; this spec supplies the hash
+probe part (NFR-PSC-002 and NFR-PSC-003).
+
+At 32, 64, 128 and 256 entries it forces hash storage in the text set, text
+map, generic map and delegated generic set. Each container gets a distinct
+`ast://` site and runs n successful plus n unsuccessful lookups. It checks the
+results and that the captured per-site `lookup_count` is exactly 2n, the probe
+total lies from 2n through 16n, and collisions do not exceed probes.
+
+## Operator workflow
+Run `bin/simple test test/05_perf/collections/profile_switchable_hash_probe_spec.spl`.
+The metric rows come from the existing bounded execution-owned capture path.
+
+## Compatibility and limitations
+The upper probe bound is a fixture-specific scaling guard for these keys, not a
+deterministic worst-case guarantee for hash tables. The spec does not measure
+insertion or removal probes, allocations, copied bytes, RSS, warm latency or
+adversarial collision distributions. Robust and critical policies must keep
+rejecting unbounded hash selection independently. Tagged in-development, so
+no performance PASS is claimed until an admitted source-matched pure-Simple
+runtime has run it.
+
+## Verification guidance and troubleshooting
+A failure means a hash container returned a wrong membership result or a false
+positive, the captured lookup count differs from 2n, or probes or collisions
+left their bound. Read the captured site rows for the failing size first.
 
 ## Scenarios
 
@@ -17,14 +60,31 @@
 
 #### records bounded probes and collisions at n, 2n, 4n, and 8n
 
+- Configure a policy that allows hash storage
+- Build four containers forced to hash storage at distinct sites
+   - Expected: text_set.selected_algorithm() equals `AdaptiveSetAlgorithm.Hash`
+   - Expected: text_map.selected_algorithm() equals `AdaptiveSetAlgorithm.Hash`
+   - Expected: generic_map.selected_algorithm() equals `AdaptiveSetAlgorithm.Hash`
+   - Expected: generic_set.selected_algorithm() equals `AdaptiveSetAlgorithm.Hash`
+- Run n successful and n unsuccessful lookups on every container
+   - Expected: text_set_hits equals `size`
+   - Expected: text_map_hits equals `size`
+   - Expected: generic_map_hits equals `size`
+   - Expected: generic_set_hits equals `size`
+   - Expected: false_positives equals `0)  # oracle: every probed key was absent, so no lookup may report membership`
+- Finish the capture and check lookup, probe and collision rows for each site
+
+
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 61 lines folded for reproduction.
+Runnable source: 66 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
+# REQ-PSC-008: hash probe scaling is verified before production readiness
 val target = "x86_64-v3"
+step("Configure a policy that allows hash storage")
 val policy = AdaptiveSetProfile(
     linear_size_limit: 8, lookup_promotion_count: 32, allow_hash: true)
 for size in [32, 64, 128, 256]:
@@ -33,6 +93,7 @@ for size in [32, 64, 128, 256]:
     val text_map_site = "ast://perf/hash/text-map/{size}#stable"
     val generic_map_site = "ast://perf/hash/generic-map/{size}#stable"
     val generic_set_site = "ast://perf/hash/generic-set/{size}#stable"
+    step("Build four containers forced to hash storage at distinct sites")
     var text_set = AdaptiveTextSet.with_site_and_target(policy, text_set_site, target)
     var text_map = AdaptiveTextMap.with_site_and_target(policy, text_map_site, target)
     var generic_map: AdaptiveMap<i64, i64> = AdaptiveMap.with_site_and_target(
@@ -52,6 +113,7 @@ for size in [32, 64, 128, 256]:
     expect(text_map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
     expect(generic_map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
     expect(generic_set.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
+    step("Run n successful and n unsuccessful lookups on every container")
     var text_set_hits: i64 = 0
     var text_map_hits: i64 = 0
     var generic_map_hits: i64 = 0
@@ -78,7 +140,8 @@ for size in [32, 64, 128, 256]:
     expect(text_map_hits).to_equal(size)
     expect(generic_map_hits).to_equal(size)
     expect(generic_set_hits).to_equal(size)
-    expect(false_positives).to_equal(0)
+    expect(false_positives).to_equal(0)  # oracle: every probed key was absent, so no lookup may report membership
+    step("Finish the capture and check lookup, probe and collision rows for each site")
     val body = collection_capture_finish() ?? ""
     val lookups = 2 * size
     require_hash_site(body, text_set_site, lookups)
@@ -88,21 +151,6 @@ for size in [32, 64, 128, 256]:
 ```
 
 </details>
-
-## At a Glance
-
-| Field | Value |
-|-------|-------|
-| Category | Other |
-| Status | Active |
-| Source | `test/05_perf/collections/profile_switchable_hash_probe_spec.spl` |
-| Updated | 2026-11-28 |
-| Generator | `simple spipe-docgen` (Simple) |
-
-## Overview
-
-Tests covering profile-switchable hash probe counts.
-- profile-switchable hash probe counts
 
 ## Scenario Summary
 
@@ -117,51 +165,39 @@ Tests covering profile-switchable hash probe counts.
 
 </details>
 
+<!-- sspec-maintain:traceability:start -->
+## Traceability
+
+Requirements covered by the scenarios in this manual:
+
+- `REQ-PSC-008`
+- `REQ-PSC-008:`
+<!-- sspec-maintain:traceability:end -->
+
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `de640824ff14e2326db3ce9c0ad97bb3996c6e190f3d7b35f90d70f288f51275`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `e38ea541be482fc448e10f6479114c443f112083b1ce3eb7600acfc3d5768378`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `de640824ff14e2326db3ce9c0ad97bb3996c6e190f3d7b35f90d70f288f51275`.
+Source SHA-256: `e38ea541be482fc448e10f6479114c443f112083b1ce3eb7600acfc3d5768378`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `de640824ff14e2326db3ce9c0ad97bb3996c6e190f3d7b35f90d70f288f51275`  
+Source SHA-256: `e38ea541be482fc448e10f6479114c443f112083b1ce3eb7600acfc3d5768378`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
-Raw score: **84/100**; effective score: **84/100**; blockers: **0**.
+Raw score: **98/100**; effective score: **98/100**; blockers: **0**.
 
-SSpec documentization score: 84/100
+SSpec documentization score: 98/100
 source: 05_perf/collections/profile_switchable_hash_probe_spec.spl
 mirror: doc/06_spec/05_perf/collections/profile_switchable_hash_probe_spec.md (current)
-findings: 8 blockers: 0
-  narrative=80 structure=90 oracle=90
-  traceability=80 evidence=85 coverage=100 maintainability=60
+findings: 1 blockers: 0
+  narrative=100 structure=100 oracle=100
+  traceability=100 evidence=100 coverage=100 maintainability=80
   cache=not-used suppressed=0
   lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
-05_perf/collections/profile_switchable_hash_probe_spec.spl:1:1: advice SSDOC-MNT-007 [maintainability] (-10): research, plan, architecture, or design metadata links are incomplete
-  why: Reviewers need selected lifecycle evidence, not inferred project state.
-  improve: Link the selected lifecycle artifacts or configure a reasoned scope suppression.
-05_perf/collections/profile_switchable_hash_probe_spec.spl:1:1: warning SSDOC-NAR-001 [narrative] (-20): missing authored purpose and audience
-  why: Readers need scope, audience, and intent before executable detail.
-  improve: Add authored purpose, scope, and audience facts.
-05_perf/collections/profile_switchable_hash_probe_spec.spl:1:1: advice SSDOC-ORA-003 [oracle] (-10): 1 unexplained numeric expected value(s)
-  why: Reviewers need to know why a magic expected value is authoritative.
-  improve: Name the authoritative expected value or add a '# oracle:' explanation.
-05_perf/collections/profile_switchable_hash_probe_spec.spl:1:1: warning SSDOC-TRC-001 [traceability] (-20): no implemented requirement identity
-  why: Stable requirement identity connects intent, implementation, and evidence.
-  improve: Bind scenarios to stable selected REQ identities.
-05_perf/collections/profile_switchable_hash_probe_spec.spl:35:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'records bounded probes and collisions at n, 2n, 4n, and 8n' has no visible step flow
-  why: Ordered visible actions make the manual operable.
-  improve: Add ordered step("...") calls for meaningful actions.
-doc/06_spec/05_perf/collections/profile_switchable_hash_probe_spec.md:1:1: warning SSDOC-EVD-003 [evidence] (-15): source captures are not rendered as manual evidence
-  why: Retained evidence must be visible or linked from the professional manual.
-  improve: Select a supported evidence display and regenerate.
-doc/06_spec/05_perf/collections/profile_switchable_hash_probe_spec.md:1:1: advice SSDOC-MNT-005 [maintainability] (-10): generated manual lacks verification or troubleshooting guidance
-  why: Operators need recovery and evidence interpretation guidance.
-  improve: Author verification and recovery facts in SSpec and regenerate.
-doc/06_spec/05_perf/collections/profile_switchable_hash_probe_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: purpose, audience, scope, assumptions/preconditions, primary workflow, traceability, unsupported/limitations, recovery/troubleshooting
+doc/06_spec/05_perf/collections/profile_switchable_hash_probe_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: scope, assumptions/preconditions
   why: A test dump is not a complete professional specification manual.
   improve: Author the missing facts in SSpec and regenerate through canonical SPipe docgen.
 <!-- sspec-maintain:scorecard:end -->

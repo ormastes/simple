@@ -20,7 +20,7 @@ Executable spec of `.sprof` v2 collection feedback and the bridge from that
 | Category | Application |
 | Status | Active |
 | Source | `test/01_unit/app/optimize/sprof_collection_profile_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -92,7 +92,7 @@ Runnable source: 11 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-004
+# @req REQ-PSC-004
 step("Start parsing one source, compute the source identity of another text, then resume the first parse")
 parser_init("val first = 1\nval second = 2\n")
 expect(stmt_get_name(parse_statement())).to_equal("first")
@@ -163,7 +163,7 @@ Runnable source: 19 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-003
+# @req REQ-PSC-003
 step("Build an integer-key map and set at named sites, exercise them once, and capture their samples and metrics")
 val policy = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 32, allow_hash: true)
 var map: AdaptiveMap<i64, text> = AdaptiveMap.with_site_and_target(policy, "ast://module/int-map#stable", "x86_64-v3")
@@ -244,7 +244,7 @@ Runnable source: 26 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-004
+# @req REQ-PSC-004
 step("Serialize a hot site profile, install it as feedback, and construct auto, cold and explicit instances at the sites")
 val prior = AdaptiveSetWorkloadProfile(site_id: "ast://module/hot#stable", target_profile_id: "x86_64-v3", sample_count: 1, size_p95: 100, lookup_count_p95: 500, hit_count_p95: 250, miss_count_p95: 250)
 val body = sprof_serialize_collection_profile("module-hash", "lookup-workload", [], [prior])
@@ -374,7 +374,7 @@ Runnable source: 24 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-004
+# @req REQ-PSC-004
 step("Measure lookups on a text set, serialize them with a function counter, then load and apply the profile to the exact site")
 val policy = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 2, allow_hash: true)
 var measured = AdaptiveTextSet.with_site_and_target(policy, "ast://module/lookup#stable", "x86_64-v3")
@@ -610,7 +610,7 @@ Runnable source: 24 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-004
+# @req REQ-PSC-004
 step("Load profile texts with duplicate, zero-sample, inconsistent, malformed, duplicate-field and wrong-schema records")
 val header = "header;schema=sprof-v2;module=module-hash;workload=lookup-workload"
 val record = "collection;sample=0;site=ast://module/lookup#stable;target=x86_64-v3;samples=1;size_p95=1;lookup_p95=40;hits_p95=0;misses_p95=40"
@@ -706,7 +706,7 @@ Runnable source: 45 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-005
+# @req REQ-PSC-005
 step("Build a fully proved fact set and ask the plan selector with a matching and a different target profile")
 val sample = AdaptiveSetWorkloadProfile(site_id: "ast://module/lookup#stable", target_profile_id: "x86_64-v3", sample_count: 1, size_p95: 100, lookup_count_p95: 1000, hit_count_p95: 500, miss_count_p95: 500)
 val body = sprof_serialize_collection_profile("module-hash", "lookup-workload", [], [sample])
@@ -787,7 +787,7 @@ Runnable source: 116 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-005
+# @req REQ-PSC-005
 step("Serialize a profile whose site measured 100 hash probes and 40 collisions and load it into both index forms")
 val site = "ast://module/collision#stable"
 val target = "x86_64-v3"
@@ -926,7 +926,7 @@ Runnable source: 23 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-005
+# @req REQ-PSC-005
 step("Load an admitted profile and ask all three selectors with an unknown memory budget")
 val site = "ast://module/memory#stable"
 val target = "x86_64-v3"
@@ -982,7 +982,7 @@ Runnable source: 39 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-005
+# @req REQ-PSC-005
 step("Ask the selectors with a budget that fits the hash cost exactly and then one byte below it")
 val site = "ast://module/memory#stable"
 val target = "x86_64-v3"
@@ -1046,7 +1046,7 @@ Runnable source: 28 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-005
+# @req REQ-PSC-005
 step("Ask the selectors for an explicit hash with an unknown and then a malformed hash memory cost")
 val site = "ast://module/memory#stable"
 val target = "x86_64-v3"
@@ -1104,7 +1104,7 @@ Runnable source: 37 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-003
+# @req REQ-PSC-003
 step("Persist 20 join_output_count samples and compute their statistics directly, through an index and through a stale module")
 var metrics: [SprofCollectionMetric] = []
 for value in 0..20:
@@ -1161,7 +1161,7 @@ Runnable source: 11 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-004
+# @req REQ-PSC-004
 step("Load metric texts with a duplicate identity, a clashing set record, a changed value and an unknown name")
 val header = "header;schema=sprof-v2;module=module-hash;workload=join-workload"
 val metric = "metric;sample=0;site=ast://module/join#stable;target=x86_64-v3;name=hash_probe_count;value=7"
@@ -1202,15 +1202,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `ebcf3ceaa8190ea9f54318ed41e33fe2371d21aed1eb707b8dc285c4a9ecee77`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `2089e039685fbaafb280241eeee0828e339bea5bb06ba6750d4114c117d61707`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `ebcf3ceaa8190ea9f54318ed41e33fe2371d21aed1eb707b8dc285c4a9ecee77`.
+Source SHA-256: `2089e039685fbaafb280241eeee0828e339bea5bb06ba6750d4114c117d61707`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `ebcf3ceaa8190ea9f54318ed41e33fe2371d21aed1eb707b8dc285c4a9ecee77`  
+Source SHA-256: `2089e039685fbaafb280241eeee0828e339bea5bb06ba6750d4114c117d61707`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **93/100**; effective score: **93/100**; blockers: **0**.
 
@@ -1222,13 +1222,13 @@ findings: 4 blockers: 0
   traceability=100 evidence=70 coverage=100 maintainability=80
   cache=not-used suppressed=0
   lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
-01_unit/app/optimize/sprof_collection_profile_spec.spl:132:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'computes source identity without changing an active parser' has no retained capture or evidence
+01_unit/app/optimize/sprof_collection_profile_spec.spl:131:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'computes source identity without changing an active parser' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/app/optimize/sprof_collection_profile_spec.spl:145:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'admits an attribute switch while retaining code and path identity checks' has no retained capture or evidence
+01_unit/app/optimize/sprof_collection_profile_spec.spl:144:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'admits an attribute switch while retaining code and path identity checks' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/app/optimize/sprof_collection_profile_spec.spl:166:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'persists typed integer-key map and set observations together' has no retained capture or evidence
+01_unit/app/optimize/sprof_collection_profile_spec.spl:165:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'persists typed integer-key map and set observations together' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
 doc/06_spec/01_unit/app/optimize/sprof_collection_profile_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: scope, assumptions/preconditions

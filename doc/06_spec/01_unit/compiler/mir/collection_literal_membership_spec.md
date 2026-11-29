@@ -20,7 +20,7 @@ Executable spec of the parsed builtin collection membership consumer for the
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/mir/collection_literal_membership_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience

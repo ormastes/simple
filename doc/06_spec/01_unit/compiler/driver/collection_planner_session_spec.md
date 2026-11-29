@@ -20,7 +20,7 @@ Driver-owned collection registry lifecycle and pre-MIR analysis. The compiler
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/driver/collection_planner_session_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -101,7 +101,7 @@ Runnable source: 12 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-003
+# @req REQ-003
 step("Configure a valid empty registry, retain two HIR modules and run the pre-MIR analysis")
 var driver = CompilerDriver.create(driver_core_compile_options_default())
 expect(driver.configure_collection_registry(collection_session_source("session-v1"), []).is_ok()).to_equal(true)
@@ -220,7 +220,7 @@ Runnable source: 9 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-007
+# @req REQ-007
 step("Retain one HIR module while the recorded module count is two, then run the pre-MIR analysis")
 var driver = CompilerDriver.create(driver_core_compile_options_default())
 expect(driver.configure_collection_registry(collection_session_source("valid"), []).is_ok()).to_equal(true)
@@ -258,15 +258,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `2f03eba97ac06282462551a74c0d23e2695946de0f2cd3bbc1e97296fb9be3b5`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `5c8710f1acfb68c213f08b8d440f1f3337ac06fda080e2310052cc7c1040da59`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `2f03eba97ac06282462551a74c0d23e2695946de0f2cd3bbc1e97296fb9be3b5`.
+Source SHA-256: `5c8710f1acfb68c213f08b8d440f1f3337ac06fda080e2310052cc7c1040da59`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `2f03eba97ac06282462551a74c0d23e2695946de0f2cd3bbc1e97296fb9be3b5`  
+Source SHA-256: `5c8710f1acfb68c213f08b8d440f1f3337ac06fda080e2310052cc7c1040da59`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **93/100**; effective score: **93/100**; blockers: **0**.
 

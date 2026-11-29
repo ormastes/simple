@@ -20,7 +20,7 @@ One typed read/write/presence/retire API (`AttributeStoreV1`) over the three nod
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/data/attribute_schema_v1_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -55,7 +55,7 @@ Runnable source: 3 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-006
+# @req REQ-006
 step("Run the shared set, overwrite, retire and absence sequence against a store built from the direct token")
 exercise("direct")
 ```
@@ -282,15 +282,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `29f71e25e83339985cd3bbb73229e2db67a36346d327978ca71cd15eed895474`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `038eb2c684175b71370114ed93a6a135c756dfbd2e53fb01a3014e91cecef37f`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `29f71e25e83339985cd3bbb73229e2db67a36346d327978ca71cd15eed895474`.
+Source SHA-256: `038eb2c684175b71370114ed93a6a135c756dfbd2e53fb01a3014e91cecef37f`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `29f71e25e83339985cd3bbb73229e2db67a36346d327978ca71cd15eed895474`  
+Source SHA-256: `038eb2c684175b71370114ed93a6a135c756dfbd2e53fb01a3014e91cecef37f`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **93/100**; effective score: **93/100**; blockers: **0**.
 

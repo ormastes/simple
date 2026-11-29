@@ -20,7 +20,7 @@ Contract for whole-node construction facts over the one canonical data-schema
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/data/node_lifecycle_contracts_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -74,7 +74,7 @@ Runnable source: 13 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-003
+# @req REQ-003
 step("Build and finalize a typed node")
 val schema = node_lifecycle_test_schema()
 val begin = node_construction_begin_v1(schema, "Binary")
@@ -109,7 +109,7 @@ Runnable source: 15 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-003
+# @req REQ-003
 step("Initialize only left, try to finish, then initialize right and finish again")
 val schema = node_lifecycle_test_schema()
 val begin = node_construction_begin_v1(schema, "Binary")
@@ -402,7 +402,7 @@ Runnable source: 24 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-28
+# @req REQ-003
 step("Declare the HIR cells of two modules and await B's HIR from A before B is published")
 var table = phase_cell_table_new_v1()
 table = phase_cell_declare_v1(table, "hir", "a").unwrap()
@@ -455,7 +455,7 @@ Runnable source: 22 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-28
+# @req REQ-003
 step("Make module A's HIR wait on B's HIR, B's on C's, then let C wait on A")
 var table = phase_cell_table_new_v1()
 for m in ["a", "b", "c"]:
@@ -501,7 +501,7 @@ Runnable source: 14 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-28
+# @req REQ-003
 step("Register two waiters on module B, then fail B's HIR")
 var table = phase_cell_table_new_v1()
 table = phase_cell_declare_v1(table, "hir", "b").unwrap()
@@ -538,21 +538,20 @@ expect(phase_cell_await_v1(failed.0, phase_cell_key_v1("mir", "a"), phase_cell_k
 Requirements covered by the scenarios in this manual:
 
 - `REQ-003`
-- `REQ-ATTR-28`
 <!-- sspec-maintain:traceability:end -->
 
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `20ef34d2e8abd9202e962d9085f5df10325479cac6e1115472104060622207e3`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `c1125327bec44f95dbee0e6788418ede975856fdb0498198fa4de9317e978cef`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `20ef34d2e8abd9202e962d9085f5df10325479cac6e1115472104060622207e3`.
+Source SHA-256: `c1125327bec44f95dbee0e6788418ede975856fdb0498198fa4de9317e978cef`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `20ef34d2e8abd9202e962d9085f5df10325479cac6e1115472104060622207e3`  
+Source SHA-256: `c1125327bec44f95dbee0e6788418ede975856fdb0498198fa4de9317e978cef`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **93/100**; effective score: **93/100**; blockers: **0**.
 

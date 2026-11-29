@@ -20,7 +20,7 @@ Integration contract for the `@collection_algorithm` source attribute (REQ-PSC-0
 | Category | Compiler |
 | Status | Active |
 | Source | `test/02_integration/compiler/profile_switchable_attribute_it_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -68,7 +68,7 @@ Runnable source: 12 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-001
+# @req REQ-PSC-001
 step("Declare one hash-attributed and one plain text map from the same typed factory")
 @collection_algorithm("hash")
 var chosen: AdaptiveTextMap = make_attributed_text_map()
@@ -102,7 +102,7 @@ Runnable source: 12 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-001
+# @req REQ-PSC-001
 step("Create two holders whose field default comes from a typed factory")
 var first = FactoryAttributedHolder()
 var second = FactoryAttributedHolder()
@@ -136,7 +136,7 @@ Runnable source: 14 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-001
+# @req REQ-PSC-001
 step("Declare one ordered-attributed and one plain directly constructed text map")
 @collection_algorithm("ordered")
 var chosen = AdaptiveTextMap.new()
@@ -172,7 +172,7 @@ Runnable source: 12 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-001
+# @req REQ-PSC-001
 step("Create two holders whose map field default carries an ordered attribute")
 var holder = AttributedMapHolder()
 var other = AttributedMapHolder()
@@ -206,7 +206,7 @@ Runnable source: 13 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-001
+# @req REQ-PSC-001
 step("Create two holders whose set field default carries an ordered attribute")
 var holder = AttributedHolder()
 var other_holder = AttributedHolder()
@@ -242,7 +242,7 @@ Runnable source: 17 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-001
+# @req REQ-PSC-001
 step("Declare an ordered-attributed set and a plain set under the same policy with explicit site ids")
 val policy = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 100, allow_hash: true)
 @collection_algorithm("ordered")
@@ -278,7 +278,7 @@ Runnable source: 12 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-001
+# @req REQ-PSC-001
 step("Declare a linear-attributed set under a policy that promotes after one lookup")
 val policy = AdaptiveSetProfile(linear_size_limit: 1, lookup_promotion_count: 1, allow_hash: true)
 @collection_algorithm("linear")
@@ -309,7 +309,7 @@ Runnable source: 14 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-004
+# @req REQ-PSC-004
 step("Serialize admitted feedback that says the site is hot, and load it into a prepared index")
 val prior = AdaptiveSetWorkloadProfile(site_id: "ast://attribute/forced#stable", target_profile_id: "x86_64-v3", sample_count: 1, size_p95: 100, lookup_count_p95: 500, hit_count_p95: 250, miss_count_p95: 250)
 val body = sprof_serialize_collection_profile("module-hash", "lookup-workload", [], [prior])
@@ -352,15 +352,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `6892e989ca4eba27df1dc677aee7d0787b99eeffab39ffcb2df257c67a7c74e9`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `8818fd4737dc8f5c80ff82824f39db7e28dcc40cc5f9ee1b886e5e2e24bc26ea`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `6892e989ca4eba27df1dc677aee7d0787b99eeffab39ffcb2df257c67a7c74e9`.
+Source SHA-256: `8818fd4737dc8f5c80ff82824f39db7e28dcc40cc5f9ee1b886e5e2e24bc26ea`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `6892e989ca4eba27df1dc677aee7d0787b99eeffab39ffcb2df257c67a7c74e9`  
+Source SHA-256: `8818fd4737dc8f5c80ff82824f39db7e28dcc40cc5f9ee1b886e5e2e24bc26ea`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **93/100**; effective score: **93/100**; blockers: **0**.
 

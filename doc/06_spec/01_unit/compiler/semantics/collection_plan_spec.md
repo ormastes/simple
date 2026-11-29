@@ -20,7 +20,7 @@ Executable spec of logical CollectionPlan validation for the compiler engineers
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/semantics/collection_plan_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience

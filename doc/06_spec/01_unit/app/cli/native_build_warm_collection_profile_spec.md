@@ -20,7 +20,7 @@ Executable spec of the collection-profile identity that the native-build warm
 | Category | Application |
 | Status | Active |
 | Source | `test/01_unit/app/cli/native_build_warm_collection_profile_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -66,7 +66,7 @@ Runnable source: 24 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-004
+# @req REQ-PSC-004
 step("Digest a build with no profile option and then with a profile option that has no path")
 val absent = native_build_warm_collection_profile_digest(["--entry=probe.spl"])
 expect(absent[0]).to_be(true)
@@ -118,15 +118,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `c96251007d9e01c3f7a09f4ef2295717ea30165cd6fc376baa917738e30d2613`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `ef465f5f146e464b33a633f86a94c49511968c8848de0ecc791acf684f200f0d`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `c96251007d9e01c3f7a09f4ef2295717ea30165cd6fc376baa917738e30d2613`.
+Source SHA-256: `ef465f5f146e464b33a633f86a94c49511968c8848de0ecc791acf684f200f0d`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `c96251007d9e01c3f7a09f4ef2295717ea30165cd6fc376baa917738e30d2613`  
+Source SHA-256: `ef465f5f146e464b33a633f86a94c49511968c8848de0ecc791acf684f200f0d`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **96/100**; effective score: **96/100**; blockers: **0**.
 

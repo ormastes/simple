@@ -20,7 +20,7 @@ Combination matrix for node attribute backing layouts (`AttributeStoreV1`) and
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/data/attribute_layouts_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -97,7 +97,7 @@ Runnable source: 20 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-006
+# @req REQ-006
 step("Write, overwrite, read, retire and re-retire node ids on each supported layout and compare the answers")
 # @req NODEATTR-LAYOUT-02
 for token in SUPPORTED:
@@ -242,7 +242,7 @@ Runnable source: 12 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-006
+# @req REQ-006
 step("Fill two side-array slots, retire one node, then store a third node and count the slots")
 # @req NODEATTR-LAYOUT-03
 var s = attr_store_indexed_v1<i64>("a", CellsV1.create())
@@ -439,7 +439,7 @@ Runnable source: 27 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-006
+# @req REQ-006
 # @req NODEATTR-LAYOUT-02
 step("Same sequence that the node-attr self-check runs, plus the x8 / div8 shapes")
 for token in ["column", "array_index", "sparse_hash"]:
@@ -514,15 +514,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `e7fec016b69c51a1588c167e9baea2303470cee0f01f0985d06cb637109e53bd`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `74cd11d1847fa1cb72690fc8d3fb93005e16de98949d7d76634c071a01b09db6`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `e7fec016b69c51a1588c167e9baea2303470cee0f01f0985d06cb637109e53bd`.
+Source SHA-256: `74cd11d1847fa1cb72690fc8d3fb93005e16de98949d7d76634c071a01b09db6`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `e7fec016b69c51a1588c167e9baea2303470cee0f01f0985d06cb637109e53bd`  
+Source SHA-256: `74cd11d1847fa1cb72690fc8d3fb93005e16de98949d7d76634c071a01b09db6`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **93/100**; effective score: **93/100**; blockers: **0**.
 

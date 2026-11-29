@@ -20,7 +20,7 @@ The shared data schema resolver turns attribute declarations written in SPL
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/data/data_schema_resolver_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -71,8 +71,8 @@ Runnable source: 22 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-01
-# @req REQ-ATTR-04
+# @req REQ-001
+# @req REQ-001
 step("Declare BinaryNode in SPL, and again in an equivalent SDN document")
 val spl_surface = resolve(binary_node_spl()).unwrap()
 val sdn_decls = data_schema_decls_from_sdn_v1(binary_node_sdn_text(), "config/data_policy.sdn", "compiler.ast").unwrap()
@@ -121,7 +121,7 @@ Runnable source: 25 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-02
+# @req REQ-001
 step("Declare source_span as SourceSpan in SPL and as text in SDN")
 val diag = first_diag(resolve([
     attr("compiler.ast.BinaryNode", "source_span", "compiler.SourceSpan", DataRequirednessV1.Required, spl_at(2)),
@@ -170,7 +170,7 @@ Runnable source: 20 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-03
+# @req REQ-001
 step("Declare owner as RegionId on one view and as ObjId on another")
 val diag = first_diag(resolve([
     attr("compiler.ast.RegionNode", "owner", "compiler.RegionId", DataRequirednessV1.Required, spl_at(2)),
@@ -214,7 +214,7 @@ Runnable source: 15 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-05
+# @req REQ-001
 step("Write two build hints at the same specificity that disagree")
 val hint_a = layout_rule("compiler.ast.BinaryNode", DataRuleSpecificityV1.OwningType, DataRuleStrengthV1.Hint, "soa", false, sdn_at(3))
 val hint_b = layout_rule("compiler.ast.BinaryNode", DataRuleSpecificityV1.OwningType, DataRuleStrengthV1.Hint, "aosoa", false, sdn_at(9))
@@ -256,7 +256,7 @@ Runnable source: 20 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-05
+# @req REQ-001
 step("Combine pins, hints and defaults of different specificity and origin")
 val soft_src = layout_rule("compiler.ast.BinaryNode", DataRuleSpecificityV1.ExactSite, DataRuleStrengthV1.Pin, "aos", true, spl_at(1))
 val build_pin = layout_rule("compiler.ast.BinaryNode", DataRuleSpecificityV1.ExactSite, DataRuleStrengthV1.Pin, "soa", false, sdn_at(20))
@@ -299,7 +299,7 @@ Runnable source: 11 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-04
+# @req REQ-001
 step("Write a collection pin and a layout hint as SDN rule rows")
 val sdn = "data_policy:\n    rules:\n        symbol_map:\n            site: \"compiler.resolve.symbols\"\n            algorithm: \"hash\"\n            pin: true\n        compiler_nodes:\n            module: \"compiler.ast\"\n            layout: \"soa\"\n"
 val rules = data_policy_rules_from_sdn_v1(sdn, "config/data_policy.sdn", "compiler.ast").unwrap()
@@ -348,7 +348,7 @@ Runnable source: 40 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-04
+# @req REQ-001
 step("Load SDN with a duplicate key, a missing type, a missing tree and a non-boolean required")
 val dup = sdn_node("            tree: \"compiler.ast\"\n            view: \"compiler.ast.N\"\n            attributes:\n                a:\n                    type: \"text\"\n                    required: true\n                a:\n                    type: \"i64\"\n                    required: true\n")
 val no_type = sdn_node("            tree: \"compiler.ast\"\n            view: \"compiler.ast.N\"\n            attributes:\n                a:\n                    required: true\n")
@@ -409,7 +409,7 @@ Runnable source: 11 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-04
+# @req REQ-001
 step("Resolve BinaryNode forwards, backwards, and with one attribute made optional")
 val forward = binary_node_spl()
 val a = resolve(forward).unwrap()
@@ -445,7 +445,7 @@ Runnable source: 19 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-06
+# @req REQ-001
 step("Declare a required attribute with a default, and a nested generic argument")
 val required_with_default = data_attr_decl_v1("compiler.ast", "compiler.ast.N", "depth", data_type_ref_v1("i64", []),
     DataRequirednessV1.Required, "0", spl_at(2))
@@ -505,7 +505,7 @@ Runnable source: 42 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-07
+# @req REQ-003
 step("Write storage rules for one attribute: field tag (source pin), class tag (source hint), SDN site/module rows")
 val view = "compiler.ast.BinaryExprView"
 val field_tag = layout_rule(view + ".op", DataRuleSpecificityV1.ExactSite, DataRuleStrengthV1.Pin, "sparse_hash", false, spl_at(12))
@@ -569,27 +569,22 @@ expect(data_attr_storage_resolve_v1("compiler.ast", view, "left", rows, "direct"
 
 Requirements covered by the scenarios in this manual:
 
-- `REQ-ATTR-01`
-- `REQ-ATTR-04`
-- `REQ-ATTR-02`
-- `REQ-ATTR-03`
-- `REQ-ATTR-05`
-- `REQ-ATTR-06`
-- `REQ-ATTR-07`
+- `REQ-001`
+- `REQ-003`
 <!-- sspec-maintain:traceability:end -->
 
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `076653febfbf9dbfc5e770742f1738d0f2d45462c8d2b8963810631f0de9279c`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `00f5cbe7221752ad2df67e326e522111eebe33df0bff9db42c14b138f6d28a52`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `076653febfbf9dbfc5e770742f1738d0f2d45462c8d2b8963810631f0de9279c`.
+Source SHA-256: `00f5cbe7221752ad2df67e326e522111eebe33df0bff9db42c14b138f6d28a52`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `076653febfbf9dbfc5e770742f1738d0f2d45462c8d2b8963810631f0de9279c`  
+Source SHA-256: `00f5cbe7221752ad2df67e326e522111eebe33df0bff9db42c14b138f6d28a52`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **98/100**; effective score: **98/100**; blockers: **0**.
 

@@ -20,7 +20,7 @@ For compiler maintainers who own the collection physical-plan lowering and the
 | Category | Application |
 | Status | Active |
 | Source | `test/03_system/app/compiler/feature/profile_switchable_typed_plan_acceptance_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -54,6 +54,23 @@ explicit x86_64 Linux target. It does not bind the Linux explanation to the
 host native artifact. The profile scenario ends with an explicit failure until
 the artifact-bound physical-decision receipt exists, so the suite cannot be
 reported as PASS.
+
+Partial receipt publication: standalone native builds with an explicit
+collection memory budget now have a `.collection-plan-receipt` publication
+path. It binds current admitted module capsules, report digests, object
+digests, the build request and the final artifact bytes. This is linked-input
+MIR evidence, not proof of runtime equivalence, linker retention or
+profile-driven selection. Zero-report builds are labeled `no-reported-plans`;
+grouped publication remains unsupported. The integrity and ownership unit
+cases are not executed here. The profile scenario still lacks its required
+profile/site/epoch-to-executed-representation evidence and must not be marked
+passing on the strength of this partial receipt.
+
+Mutable link inputs: the October 4 source review found that the linker
+consumes mutable object paths, so before/after digests do not prove which
+bytes it read. Until owned immutable admitted inputs replace those paths, the
+sidecar is diagnostic only. See
+`doc/08_tracking/bug/collection_native_mutable_link_inputs_2026-10-04.md`.
 
 ## Verification guidance and troubleshooting
 A literal-scenario failure means the O0, zero-budget or malformed-target guard
@@ -283,15 +300,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `494bbd2409c71067ec9d1298b00717f960f35a2a5aba9701c371e8405368637c`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `ecfcc47162c676b798ae3f0ce0ce1aec22646efcdb2de6e19a347661635c7148`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `494bbd2409c71067ec9d1298b00717f960f35a2a5aba9701c371e8405368637c`.
+Source SHA-256: `ecfcc47162c676b798ae3f0ce0ce1aec22646efcdb2de6e19a347661635c7148`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `494bbd2409c71067ec9d1298b00717f960f35a2a5aba9701c371e8405368637c`  
+Source SHA-256: `ecfcc47162c676b798ae3f0ce0ce1aec22646efcdb2de6e19a347661635c7148`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **98/100**; effective score: **98/100**; blockers: **0**.
 

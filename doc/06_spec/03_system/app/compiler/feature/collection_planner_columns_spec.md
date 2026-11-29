@@ -20,7 +20,7 @@ Typed-column acceptance subcases CP-001-A, CP-001-B and CP-001-C of the
 | Category | Application |
 | Status | Active |
 | Source | `test/03_system/app/compiler/feature/collection_planner_columns_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -88,12 +88,12 @@ Runnable source: 19 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-001
+# @req REQ-001
 step("Build a masked column whose missing middle value is a poisoned 777")
 val column = TypedSeries<Int64>.from_masked(
     Symbol.from("masked_map"),
     [Int64.new(-7), Int64.new(777), Int64.new(12)],
-    [Bool.new(false), Bool.new(true), Bool.new(false)]).unwrap()
+    [BoolVal.new(false), BoolVal.new(true), BoolVal.new(false)]).unwrap()
 step("Map the column with a callback that panics on 777 and triples every other value")
 val mapped = column.map_values(collection_column_map_trap).unwrap()
 step("Check the tripled values, the unchanged missing payload and mask, and the hidden masked row")
@@ -135,12 +135,12 @@ Runnable source: 22 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-001
+# @req REQ-001
 step("Build a masked column of wide signed integers, a masked 777 and a zero")
 val name = Symbol.from("wide_signed")
 val column = TypedSeries<Int64>.from_masked(name,
     [Int64.new(9007199254740993), Int64.new(-9007199254740993), Int64.new(777), Int64.new(0)],
-    [Bool.new(false), Bool.new(false), Bool.new(true), Bool.new(false)]).unwrap()
+    [BoolVal.new(false), BoolVal.new(false), BoolVal.new(true), BoolVal.new(false)]).unwrap()
 step("Convert the column to a dynamic series, store it in a DataFrame and read it back as a typed column")
 val dynamic = i64_typed_series_into_dynamic(column).unwrap()
 val frame = DataFrame.from_columns([SeriesErased.I64Series(dynamic)]).unwrap()
@@ -179,11 +179,11 @@ Runnable source: 14 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-001
+# @req REQ-001
 step("Build a column whose three rows are all masked")
 val column = TypedSeries<Int64>.from_masked(Symbol.from("all_missing"),
     [Int64.new(4), Int64.new(-8), Int64.new(0)],
-    [Bool.new(true), Bool.new(true), Bool.new(true)]).unwrap()
+    [BoolVal.new(true), BoolVal.new(true), BoolVal.new(true)]).unwrap()
 step("Run any, all and filter over the present rows with a predicate that panics when invoked")
 val any_result = column.any_present(collection_column_predicate_trap).unwrap()
 val all_result = column.all_present(collection_column_predicate_trap).unwrap()
@@ -215,7 +215,7 @@ Runnable source: 12 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-001
+# @req REQ-001
 step("Build a two-row column")
 val column = TypedSeries<Int64>.from_values(Symbol.from("bounds"),
     [Int64.new(-5), Int64.new(8)])
@@ -246,13 +246,13 @@ Runnable source: 10 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-001
+# @req REQ-001
 step("Build one mask shorter and one mask longer than the two values")
 val name = Symbol.from("mask_shape")
 val values = [Int64.new(777), Int64.new(777)]
-val short_mask = TypedSeries<Int64>.from_masked(name, values, [Bool.new(false)])
+val short_mask = TypedSeries<Int64>.from_masked(name, values, [BoolVal.new(false)])
 val long_mask = TypedSeries<Int64>.from_masked(name, values,
-    [Bool.new(false), Bool.new(false), Bool.new(false)])
+    [BoolVal.new(false), BoolVal.new(false), BoolVal.new(false)])
 step("Check both constructions fail")
 expect(short_mask.is_err()).to_equal(true)
 expect(long_mask.is_err()).to_equal(true)
@@ -266,7 +266,7 @@ expect(long_mask.is_err()).to_equal(true)
 - Read, map, filter, query and convert it and check each operation reports an error before any callback runs
    - Expected: column.get(Index.new(0)).is_err() is true
    - Expected: column.map_values(collection_column_map_trap).is_err() is true
-   - Expected: column.filter([Bool.new(true), Bool.new(true)]).is_err() is true
+   - Expected: column.filter([BoolVal.new(true), BoolVal.new(true)]).is_err() is true
    - Expected: column.filter_present(collection_column_predicate_trap).is_err() is true
    - Expected: column.any_present(collection_column_predicate_trap).is_err() is true
    - Expected: column.all_present(collection_column_predicate_trap).is_err() is true
@@ -280,14 +280,14 @@ Runnable source: 12 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-001
+# @req REQ-001
 step("Construct a column directly with two values and one mask bit, bypassing the constructor check")
 val column = TypedSeries<Int64>(name: Symbol.from("malformed"),
-    values: [Int64.new(777), Int64.new(777)], missing: [Bool.new(false)])
+    values: [Int64.new(777), Int64.new(777)], missing: [BoolVal.new(false)])
 step("Read, map, filter, query and convert it and check each operation reports an error before any callback runs")
 expect(column.get(Index.new(0)).is_err()).to_equal(true)
 expect(column.map_values(collection_column_map_trap).is_err()).to_equal(true)
-expect(column.filter([Bool.new(true), Bool.new(true)]).is_err()).to_equal(true)
+expect(column.filter([BoolVal.new(true), BoolVal.new(true)]).is_err()).to_equal(true)
 expect(column.filter_present(collection_column_predicate_trap).is_err()).to_equal(true)
 expect(column.any_present(collection_column_predicate_trap).is_err()).to_equal(true)
 expect(column.all_present(collection_column_predicate_trap).is_err()).to_equal(true)
@@ -314,7 +314,7 @@ Runnable source: 12 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-001
+# @req REQ-001
 step("Build one f64 series and one i64 series")
 var floating = Series.from_f64_values(Symbol.from("float"), [Float64.new(1.25)])
 var integer = Series.from_i64_values(Symbol.from("integer"), [Int64.new(9007199254740993)])
@@ -354,15 +354,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `b6adde2dbaa3b0cdc6e810867d18f52ec62bbd77dfa07b6986bc4313fb32945f`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `da5a1296f64aa70ddd31eff39b0732d0fbdc07152f7030b1e34aa0953d61808b`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `b6adde2dbaa3b0cdc6e810867d18f52ec62bbd77dfa07b6986bc4313fb32945f`.
+Source SHA-256: `da5a1296f64aa70ddd31eff39b0732d0fbdc07152f7030b1e34aa0953d61808b`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `b6adde2dbaa3b0cdc6e810867d18f52ec62bbd77dfa07b6986bc4313fb32945f`  
+Source SHA-256: `da5a1296f64aa70ddd31eff39b0732d0fbdc07152f7030b1e34aa0953d61808b`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **93/100**; effective score: **93/100**; blockers: **0**.
 

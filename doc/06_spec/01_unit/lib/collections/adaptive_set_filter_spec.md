@@ -20,7 +20,7 @@ Executable contract of `adaptive_set_filter_observed`, the caller-owned filter
 | Category | Standard Library |
 | Status | Active |
 | Source | `test/01_unit/lib/collections/adaptive_set_filter_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience

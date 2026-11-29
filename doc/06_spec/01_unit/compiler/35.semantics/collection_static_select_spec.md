@@ -20,7 +20,7 @@ Executable spec of static container selection from SDN `data_policy.rules` (B1).
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/35.semantics/collection_static_select_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -65,7 +65,7 @@ Runnable source: 5 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-001
+# @req REQ-PSC-001
 step("Apply an empty SDN source to a fresh map at the symbols site and read its algorithm attribute")
 val map: AdaptiveMap<text, i64> = AdaptiveMap.new()
 val out = collection_static_select_map_v1(map, site_origin(), "", "config/data_policy.sdn", "compiler.resolve", "next_instance").unwrap()
@@ -171,15 +171,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `c275a4876b11a91013d41fcfb4dee87bdfbb0db62f7e90ffa0f93afadeaf0bcc`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `819a56ad95c2c1c480a6c7f3d1b73672fe3b5562444e830642606c69b9802674`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `c275a4876b11a91013d41fcfb4dee87bdfbb0db62f7e90ffa0f93afadeaf0bcc`.
+Source SHA-256: `819a56ad95c2c1c480a6c7f3d1b73672fe3b5562444e830642606c69b9802674`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `c275a4876b11a91013d41fcfb4dee87bdfbb0db62f7e90ffa0f93afadeaf0bcc`  
+Source SHA-256: `819a56ad95c2c1c480a6c7f3d1b73672fe3b5562444e830642606c69b9802674`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **93/100**; effective score: **93/100**; blockers: **0**.
 

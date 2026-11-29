@@ -20,7 +20,7 @@ ResolvedCollectionPolicyV1 is the collection row of the W1 data-policy
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/35.semantics/resolved_collection_policy_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -66,7 +66,7 @@ Runnable source: 15 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-04
+# @req REQ-001
 step("Resolve a hash pin for the symbols map once from source and once from SDN")
 val from_source = rule_from(data_decl_provenance_v1(DataDeclOriginV1.Spl, "src/compiler/resolve.spl", 12, "compiler.resolve"), "hash")
 val sdn = "data_policy:\n    rules:\n        symbol_map:\n            site: \"compiler.resolve.symbols\"\n            algorithm: \"hash\"\n            pin: true\n"
@@ -108,7 +108,7 @@ Runnable source: 20 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-05
+# @req REQ-001
 step("Pin ordered while only linear and hash are allowed")
 val ordered = rule_from(data_decl_provenance_v1(DataDeclOriginV1.Sdn, "c.sdn", 3, "compiler.resolve"), "ordered")
 val narrow = resolved_collection_policy_v1(symbols_origin(), ordered,
@@ -149,7 +149,7 @@ Runnable source: 11 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-04
+# @req REQ-001
 step("Build records that differ only in hint order, and one with a different origin")
 val auto = data_policy_resolve_rules_v1(DataPolicyKindV1.Collection, [], "auto").unwrap()
 val a = resolved_collection_policy_v1(symbols_origin(), auto, all_three(), ["no_ffi"], ["lookup=heavy", "update=rare"], "next_build", "").unwrap()
@@ -182,22 +182,21 @@ expect(a.canonical_policy_digest == c.canonical_policy_digest).to_equal(false)
 
 Requirements covered by the scenarios in this manual:
 
-- `REQ-ATTR-04`
-- `REQ-ATTR-05`
+- `REQ-001`
 <!-- sspec-maintain:traceability:end -->
 
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `4e8bedcb06e3f045b6d5cf7c9a7b28bdfc1d173be00487689ba4e80be13b39e3`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `97a2d945c21eefb8d38e9b654eea6423c3c59d53319424d9ad68a375c01c3b97`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `4e8bedcb06e3f045b6d5cf7c9a7b28bdfc1d173be00487689ba4e80be13b39e3`.
+Source SHA-256: `97a2d945c21eefb8d38e9b654eea6423c3c59d53319424d9ad68a375c01c3b97`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `4e8bedcb06e3f045b6d5cf7c9a7b28bdfc1d173be00487689ba4e80be13b39e3`  
+Source SHA-256: `97a2d945c21eefb8d38e9b654eea6423c3c59d53319424d9ad68a375c01c3b97`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **98/100**; effective score: **98/100**; blockers: **0**.
 

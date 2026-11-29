@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 13 | 13 | 0 | 0 |
+| 14 | 14 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -20,7 +20,7 @@ The collection policy adapter is the one place where a resolved
 | Category | Standard Library |
 | Status | Active |
 | Source | `test/01_unit/lib/collections/adaptive_policy_adapter_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -620,12 +620,92 @@ expect(set.frozen_lookup().contains("a")).to_equal(false)
 
 </details>
 
+#### handles adversarial equal-hash / ordered collisions and rejects unorderable aggregate keys
+
+- Exercise AdaptiveTextMap frozen lookup, demotion from ordered text set, and OrderedMap delete+compact integrity
+   - Expected: tfrozen.contains_key("k_gamma") is true
+   - Expected: tfrozen.get("k_beta").unwrap() equals `k_beta_val`
+   - Expected: tfrozen.len() equals `4`
+   - Expected: tmap.entries().len() equals `4`
+   - Expected: tmap.entries()[0].key equals `k_alpha`
+- Verify OrderedMap swap-compaction releases slots cleanly across removes and re-inserts
+   - Expected: omap.remove(idx * 3).is_some() is true
+   - Expected: omap.len() equals `10`
+   - Expected: omap.allocated_slots() equals `10`
+   - Expected: omap.get(4 * 3) equals `Some("v_4")`
+   - Expected: omap.get(3 * 3) equals `None`
+   - Expected: omap.get(0) equals `None`
+   - Expected: omap.remove(999) equals `None`
+   - Expected: omap.remove(rem * 3).is_some() is true
+   - Expected: omap.len() equals `0`
+   - Expected: omap.allocated_slots() equals `0`
+- Verify an ordered pin rejects unorderable key NaN/aggregate without native order
+   - Expected: adapter_algorithm_name(amap.selected_algorithm()) equals `ordered`
+   - Expected: sa_ok.is_ok() is true
+   - Expected: sa_bad_key.is_err() is true
+   - Expected: sa_bad_key.unwrap_err() equals `key-without-native-order`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 43 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-COL-05
+# @req REQ-COL-06
+step("Exercise AdaptiveTextMap frozen lookup, demotion from ordered text set, and OrderedMap delete+compact integrity")
+var tmap = AdaptiveTextMap.new()
+for k in ["k_alpha", "k_beta", "k_gamma", "k_delta"]:
+    tmap.put(k, k + "_val")
+val tfrozen = tmap.frozen_lookup()
+expect(tfrozen.contains_key("k_gamma")).to_equal(true)
+expect(tfrozen.get("k_beta").unwrap()).to_equal("k_beta_val")
+expect(tfrozen.len()).to_equal(4)
+expect(tmap.entries().len()).to_equal(4)
+expect(tmap.entries()[0].key).to_equal("k_alpha")
+step("Verify OrderedMap swap-compaction releases slots cleanly across removes and re-inserts")
+var omap: OrderedMap<i64, text> = OrderedMap.new()
+for idx in 0..16:
+    omap.put(idx * 3, "v_{idx}")
+for idx in [0, 3, 5, 9, 12, 15]:
+    expect(omap.remove(idx * 3).is_some()).to_equal(true)
+expect(omap.len()).to_equal(10)
+expect(omap.allocated_slots()).to_equal(10)
+expect(omap.get(4 * 3)).to_equal(Some("v_4"))
+expect(omap.get(3 * 3)).to_equal(None)
+expect(omap.get(0)).to_equal(None)
+expect(omap.remove(999)).to_equal(None)
+for rem in [1, 2, 4, 6, 7, 8, 10, 11, 13, 14]:
+    expect(omap.remove(rem * 3).is_some()).to_equal(true)
+expect(omap.len()).to_equal(0)
+expect(omap.allocated_slots()).to_equal(0)
+step("Verify an ordered pin rejects unorderable key NaN/aggregate without native order")
+var amap: AdaptiveMap<text, i64> = AdaptiveMap.new()
+val ord_dec = collection_policy_decide_v1(adapter_policy("ordered", adapter_all_three(), "next_instance"), adaptive_set_default_profile()).unwrap()
+amap = collection_policy_apply_map_v1(amap, ord_dec).unwrap()
+expect(adapter_algorithm_name(amap.selected_algorithm())).to_equal("ordered")
+var facts = collection_plan_unproven_facts()
+facts.key_orderable = true
+facts.mutation_epoch_stable = true
+facts.static_size = 64
+val sa_ok = collection_policy_sorted_array_admit_v1(facts, [])
+expect(sa_ok.is_ok()).to_equal(true)
+facts.key_orderable = false
+val sa_bad_key = collection_policy_sorted_array_admit_v1(facts, [])
+expect(sa_bad_key.is_err()).to_equal(true)
+expect(sa_bad_key.unwrap_err()).to_equal("key-without-native-order")
+```
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 13 |
-| Active scenarios | 13 |
+| Total scenarios | 14 |
+| Active scenarios | 14 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -640,38 +720,43 @@ Requirements covered by the scenarios in this manual:
 
 - `REQ-PSC-005`
 - `REQ-PSC-002`
+- `REQ-COL-05`
+- `REQ-COL-06`
 <!-- sspec-maintain:traceability:end -->
 
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `1d132e8a5dd48004e42ec595d6f8d75d2ecceb767f28faaa9f41bd4a66a54ed5`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `964870f4aa32e909492f5c62ace1335bfa2367b0728fc3943291656e5468d283`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `1d132e8a5dd48004e42ec595d6f8d75d2ecceb767f28faaa9f41bd4a66a54ed5`.
+Source SHA-256: `964870f4aa32e909492f5c62ace1335bfa2367b0728fc3943291656e5468d283`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `1d132e8a5dd48004e42ec595d6f8d75d2ecceb767f28faaa9f41bd4a66a54ed5`  
+Source SHA-256: `964870f4aa32e909492f5c62ace1335bfa2367b0728fc3943291656e5468d283`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
-Raw score: **93/100**; effective score: **93/100**; blockers: **0**.
+Raw score: **87/100**; effective score: **87/100**; blockers: **0**.
 
-SSpec documentization score: 93/100
+SSpec documentization score: 87/100
 source: 01_unit/lib/collections/adaptive_policy_adapter_spec.spl
 mirror: doc/06_spec/01_unit/lib/collections/adaptive_policy_adapter_spec.md (current)
-findings: 4 blockers: 0
-  narrative=100 structure=100 oracle=100
+findings: 5 blockers: 0
+  narrative=100 structure=100 oracle=70
   traceability=100 evidence=70 coverage=100 maintainability=80
   cache=not-used suppressed=0
   lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
-01_unit/lib/collections/adaptive_policy_adapter_spec.spl:88:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'refuses unproved hard constraints before every active pin or automatic choice' has no retained capture or evidence
+01_unit/lib/collections/adaptive_policy_adapter_spec.spl:1:1: advice SSDOC-ORA-003 [oracle] (-30): 6 unexplained numeric expected value(s)
+  why: Reviewers need to know why a magic expected value is authoritative.
+  improve: Name the authoritative expected value or add a '# oracle:' explanation.
+01_unit/lib/collections/adaptive_policy_adapter_spec.spl:90:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'refuses unproved hard constraints before every active pin or automatic choice' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/lib/collections/adaptive_policy_adapter_spec.spl:102:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'reports unproved hard constraints without changing a populated container or its observations' has no retained capture or evidence
+01_unit/lib/collections/adaptive_policy_adapter_spec.spl:104:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'reports unproved hard constraints without changing a populated container or its observations' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/lib/collections/adaptive_policy_adapter_spec.spl:134:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'never treats workload hints or a permissive profile as proof of opaque constraints' has no retained capture or evidence
+01_unit/lib/collections/adaptive_policy_adapter_spec.spl:136:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'never treats workload hints or a permissive profile as proof of opaque constraints' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
 doc/06_spec/01_unit/lib/collections/adaptive_policy_adapter_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: scope, assumptions/preconditions

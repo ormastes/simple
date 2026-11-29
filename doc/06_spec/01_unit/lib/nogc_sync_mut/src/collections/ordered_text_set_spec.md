@@ -20,7 +20,7 @@ Executable contract for `OrderedTextSet`, the balanced ordered text set (with
 | Category | Standard Library |
 | Status | Active |
 | Source | `test/01_unit/lib/nogc_sync_mut/src/collections/ordered_text_set_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -66,7 +66,7 @@ Runnable source: 10 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-002
+# @req REQ-PSC-002
 step("Insert 1024 ascending text keys, the worst case for an unbalanced tree")
 var tree = OrderedTextSet.new()
 for index in 0..1024:
@@ -95,7 +95,7 @@ Runnable source: 9 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-002
+# @req REQ-PSC-002
 step("Insert nine keys in an order that forces left, right and double rotations")
 var tree = OrderedTextSet.new()
 for key in ["m", "a", "z", "c", "b", "y", "x", "q", "r"]:
@@ -124,7 +124,7 @@ Runnable source: 14 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-002
+# @req REQ-PSC-002
 step("Fill the set with nine keys")
 var tree = OrderedTextSet.new()
 for key in ["m", "a", "z", "c", "b", "y", "x", "q", "r"]:
@@ -159,7 +159,7 @@ Runnable source: 15 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-002
+# @req REQ-PSC-002
 step("Store four keyed values and replace one of them")
 var tree = OrderedTextSet.new()
 expect(tree.put_value("m", "middle")).to_be(true)
@@ -195,7 +195,7 @@ Runnable source: 15 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-002
+# @req REQ-PSC-002
 step("Insert 128 keys and record how many slots the set allocated")
 var tree = OrderedTextSet.new()
 for index in 0..128:
@@ -238,15 +238,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `8ad72e88b4a48b1985449cd49e609bb4b59050231bcafaf463fdb502d57ba4e0`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `18a2037fde937e60568b76912abad5498fc63c1e40bb43900f475724d01f1b69`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `8ad72e88b4a48b1985449cd49e609bb4b59050231bcafaf463fdb502d57ba4e0`.
+Source SHA-256: `18a2037fde937e60568b76912abad5498fc63c1e40bb43900f475724d01f1b69`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `8ad72e88b4a48b1985449cd49e609bb4b59050231bcafaf463fdb502d57ba4e0`  
+Source SHA-256: `18a2037fde937e60568b76912abad5498fc63c1e40bb43900f475724d01f1b69`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **93/100**; effective score: **93/100**; blockers: **0**.
 

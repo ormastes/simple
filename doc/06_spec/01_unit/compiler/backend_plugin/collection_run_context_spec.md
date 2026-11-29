@@ -20,7 +20,7 @@ Executable contract for the per-interpreter run context that owns program
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/backend_plugin/collection_run_context_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -104,7 +104,7 @@ Runnable source: 13 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-003
+# @req REQ-PSC-003
 step("Open a capture for one target on a fresh interpreter")
 val interpreter = InterpreterBackendImpl.new()
 expect(collection_capture_begin("test-target")).to_be(true)
@@ -247,15 +247,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `62cba9f72f857da78988d4087d11fcf7955adba31779cb95aed7a07f46f060bd`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `e0799cf61f7e8926e46f35fa8086762234305acae97b5db6013edf2bd6b67085`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `62cba9f72f857da78988d4087d11fcf7955adba31779cb95aed7a07f46f060bd`.
+Source SHA-256: `e0799cf61f7e8926e46f35fa8086762234305acae97b5db6013edf2bd6b67085`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `62cba9f72f857da78988d4087d11fcf7955adba31779cb95aed7a07f46f060bd`  
+Source SHA-256: `e0799cf61f7e8926e46f35fa8086762234305acae97b5db6013edf2bd6b67085`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **91/100**; effective score: **91/100**; blockers: **0**.
 

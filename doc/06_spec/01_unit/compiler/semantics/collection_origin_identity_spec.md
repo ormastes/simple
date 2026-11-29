@@ -20,7 +20,7 @@ Executable spec of the C1 collection contracts for the owners of
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/semantics/collection_origin_identity_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience

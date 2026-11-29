@@ -20,7 +20,7 @@ Executable spec of the collection explanation command
 | Category | Application |
 | Status | Active |
 | Source | `test/01_unit/app/optimize/collection_plan_cli_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -424,15 +424,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `24eb93aeaed332dc047ac49ebb16316f459e0dea98d45f7277a09e68f7b09ada`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `8cde71a5021ca998679605e72e515c16be723b25e2b65e9ee36879d648a96070`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `24eb93aeaed332dc047ac49ebb16316f459e0dea98d45f7277a09e68f7b09ada`.
+Source SHA-256: `8cde71a5021ca998679605e72e515c16be723b25e2b65e9ee36879d648a96070`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `24eb93aeaed332dc047ac49ebb16316f459e0dea98d45f7277a09e68f7b09ada`  
+Source SHA-256: `8cde71a5021ca998679605e72e515c16be723b25e2b65e9ee36879d648a96070`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **93/100**; effective score: **93/100**; blockers: **0**.
 
@@ -444,13 +444,13 @@ findings: 4 blockers: 0
   traceability=100 evidence=70 coverage=100 maintainability=80
   cache=not-used suppressed=0
   lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
-01_unit/app/optimize/collection_plan_cli_spec.spl:69:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'keeps typed factory and instance new initializers unproved' has no retained capture or evidence
+01_unit/app/optimize/collection_plan_cli_spec.spl:68:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'keeps typed factory and instance new initializers unproved' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/app/optimize/collection_plan_cli_spec.spl:80:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'recognizes the matching zero argument adaptive constructor' has no retained capture or evidence
+01_unit/app/optimize/collection_plan_cli_spec.spl:79:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'recognizes the matching zero argument adaptive constructor' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/app/optimize/collection_plan_cli_spec.spl:89:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'finds each attributed initializer with its source attribute' has no retained capture or evidence
+01_unit/app/optimize/collection_plan_cli_spec.spl:88:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'finds each attributed initializer with its source attribute' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
 doc/06_spec/01_unit/app/optimize/collection_plan_cli_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: scope, assumptions/preconditions

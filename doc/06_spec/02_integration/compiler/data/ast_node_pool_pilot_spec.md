@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 6 | 6 | 0 | 0 |
+| 8 | 8 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -20,7 +20,7 @@ The AST node-pool pilot exposes the binary-expression family of the existing
 | Category | Compiler |
 | Status | Active |
 | Source | `test/02_integration/compiler/data/ast_node_pool_pilot_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -94,7 +94,7 @@ Runnable source: 45 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-25
+# @req REQ-006
 step("Build two binary expressions in the compiler AST pool")
 val inputs = build_nodes()
 step("Fill the reference column and hash-row stores, and the generated op column, from the same attribute values")
@@ -166,7 +166,7 @@ Runnable source: 15 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-26
+# @req REQ-006
 step("Store a type for one node, an explicit None for another, and nothing for a third")
 var store = BinaryExprInferredTypeStore.create()
 store.set(1, Some("i64"))
@@ -202,7 +202,7 @@ Runnable source: 12 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-25
+# @req REQ-006
 step("Generate the view twice from the schema file and read the committed module")
 val schema = file_read(NODE_VIEW_SCHEMA_PATH)
 val first = node_view_generate_text(schema, NODE_VIEW_SCHEMA_PATH).unwrap()
@@ -236,7 +236,7 @@ Runnable source: 12 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-25
+# @req REQ-006
 step("Generate from a schema that maps an accessor for an attribute it does not declare")
 val bad = "data_policy:\n    declarations:\n        binary_expr:\n            tree: \"compiler.ast\"\n            view: \"compiler.ast.BinaryExprView\"\n            attributes:\n                left:\n                    type: \"i64\"\n                    required: true\nnode_views:\n    binary_expr:\n        class: \"BinaryExprView\"\n        owner_import: \"compiler.core.ast\"\n        accessors:\n            left: \"expr_get_left\"\n            right: \"expr_get_right\"\n"
 step("Verify generation fails and names the attribute")
@@ -271,7 +271,7 @@ Runnable source: 17 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-25
+# @req REQ-006
 step("Run the dummy-accessor cleanup over a generated module and over the same text without the marker")
 val body = "class V:\n    x: i64\n    fn get_x() -> i64:\n        self.x\nfn use_it(v: V) -> i64:\n    v.get_x()\n"
 val marked = "# GENERATED — fixture\n# @semantic_artifact node_tree compiler.ast view V\n# schema_digest 00\n" + body
@@ -318,7 +318,7 @@ Runnable source: 49 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-25
+# @req REQ-006
 step("Declare the view in SPL with a class-level tag and per-field tags, and bind the owner accessors and stores in SDN")
 val spl = "@node_tree(\"compiler.ast\")\n@attr_storage(\"direct\")\nclass BinaryExprView:\n    source_span: i64\n    left: i64\n    @attr_storage(\"column\")\n    op: i64\n    @attr_storage(\"sparse_hash\")\n    inferred_type: text?\n"
 val bindings = "node_views:\n    binary_expr:\n        class: \"BinaryExprView\"\n        owner_import: \"compiler.core.ast\"\n        accessors:\n            source_span: \"expr_get_span\"\n            left: \"expr_get_left\"\n            op: \"expr_get_int\"\n        stores:\n            left: \"BinaryExprLeftStore\"\n            op: \"BinaryExprOpColumn\"\n            inferred_type: \"BinaryExprInferredTypeStore\"\n"
@@ -371,12 +371,56 @@ expect(untagged.unwrap_err()).to_contain("no @node_tree")
 
 </details>
 
+### Generated BinaryExprViewBuilder & NotInit/Region integration (REQ-004, REQ-005, REQ-006)
+
+#### enforces required pilot attributes via generated NotInitNodeV1 builder
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 11 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+var builder = BinaryExprViewBuilder.begin()
+expect(builder.missing_attrs()).to_equal(["left", "op", "source_span"])
+expect(builder.check_scope_exit().is_err()).to_equal(true)
+expect(builder.set_attr("left").unwrap()).to_equal(true)
+expect(builder.try_finish(7).is_err()).to_equal(true)
+expect(builder.is_attr_initialized("left")).to_equal(true)
+expect(builder.set_attr("op").unwrap()).to_equal(true)
+expect(builder.set_attr("source_span").unwrap()).to_equal(true)
+val built = builder.try_finish(7).unwrap()
+expect(built.node).to_equal(7)
+expect(builder.check_scope_exit().unwrap()).to_equal(true)
+```
+
+</details>
+
+#### supports discard on abandoned BinaryExprViewBuilder without leaks
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 5 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+var abandoned = BinaryExprViewBuilder.begin()
+expect(abandoned.set_attr("op").unwrap()).to_equal(true)
+expect(abandoned.discard().unwrap()).to_equal(true)
+expect(abandoned.check_scope_exit().unwrap()).to_equal(true)
+expect(abandoned.try_finish(8).is_err()).to_equal(true)
+```
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 6 |
-| Active scenarios | 6 |
+| Total scenarios | 8 |
+| Active scenarios | 8 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -389,34 +433,48 @@ expect(untagged.unwrap_err()).to_contain("no @node_tree")
 
 Requirements covered by the scenarios in this manual:
 
-- `REQ-ATTR-25`
-- `REQ-ATTR-26`
+- `REQ-006`
+- `REQ-005`
+- `REQ-006)":`
 <!-- sspec-maintain:traceability:end -->
 
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `ed30c5712e32792081c6ef4b7d7b67a44e08ddd11dbdd767fc96b392bc00e65b`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `42aac69aa8da1c21bdf6107958880a1021bb32a9012e99c6b0efc15812ff5caf`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `ed30c5712e32792081c6ef4b7d7b67a44e08ddd11dbdd767fc96b392bc00e65b`.
+Source SHA-256: `42aac69aa8da1c21bdf6107958880a1021bb32a9012e99c6b0efc15812ff5caf`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `ed30c5712e32792081c6ef4b7d7b67a44e08ddd11dbdd767fc96b392bc00e65b`  
+Source SHA-256: `42aac69aa8da1c21bdf6107958880a1021bb32a9012e99c6b0efc15812ff5caf`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
-Raw score: **98/100**; effective score: **98/100**; blockers: **0**.
+Raw score: **87/100**; effective score: **49/100**; blockers: **1**.
 
-SSpec documentization score: 98/100
+SSpec documentization score: 49/100
 source: 02_integration/compiler/data/ast_node_pool_pilot_spec.spl
 mirror: doc/06_spec/02_integration/compiler/data/ast_node_pool_pilot_spec.md (current)
-findings: 1 blockers: 0
-  narrative=100 structure=100 oracle=100
-  traceability=100 evidence=100 coverage=100 maintainability=80
+findings: 5 blockers: 1
+  narrative=100 structure=80 oracle=90
+  traceability=60 evidence=100 coverage=100 maintainability=80
   cache=not-used suppressed=0
   lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
-doc/06_spec/02_integration/compiler/data/ast_node_pool_pilot_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: scope, assumptions/preconditions
+  raw=87; blocker cap makes effective=49
+02_integration/compiler/data/ast_node_pool_pilot_spec.spl:1:1: advice SSDOC-ORA-003 [oracle] (-10): 1 unexplained numeric expected value(s)
+  why: Reviewers need to know why a magic expected value is authoritative.
+  improve: Name the authoritative expected value or add a '# oracle:' explanation.
+02_integration/compiler/data/ast_node_pool_pilot_spec.spl:1:1: blocker SSDOC-TRC-003 [traceability] (-40): 2 declared requirement(s) have no scenario binding
+  why: A requirement list without scenario evidence is inventory, not traceability.
+  improve: Bind the stable requirement ID inside its executable scenario or explicit blocked case.
+02_integration/compiler/data/ast_node_pool_pilot_spec.spl:229:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'enforces required pilot attributes via generated NotInitNodeV1 builder' has no visible step flow
+  why: Ordered visible actions make the manual operable.
+  improve: Add ordered step("...") calls for meaningful actions.
+02_integration/compiler/data/ast_node_pool_pilot_spec.spl:242:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'supports discard on abandoned BinaryExprViewBuilder without leaks' has no visible step flow
+  why: Ordered visible actions make the manual operable.
+  improve: Add ordered step("...") calls for meaningful actions.
+doc/06_spec/02_integration/compiler/data/ast_node_pool_pilot_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: assumptions/preconditions
   why: A test dump is not a complete professional specification manual.
   improve: Author the missing facts in SSpec and regenerate through canonical SPipe docgen.
 <!-- sspec-maintain:scorecard:end -->

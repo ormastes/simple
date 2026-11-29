@@ -20,7 +20,7 @@ Executable contract that float keys keep IEEE equality semantics inside the
 | Category | Standard Library |
 | Status | Active |
 | Source | `test/01_unit/lib/nogc_sync_mut/src/collections/adaptive_float_key_equivalence_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience

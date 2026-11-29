@@ -20,7 +20,7 @@ For the collection owners of `src/lib/nogc_sync_mut/src/collections/ordered_map.
 | Category | Other |
 | Status | Active |
 | Source | `test/05_perf/collections/profile_switchable_ordered_operation_count_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -69,7 +69,7 @@ after a remove and reinsert. The height limit is the first value to read.
 - Remove the middle key, then reinsert a key and check node slots are reused
    - Expected: map.remove((size / 2) as i64) ?? -1 equals `size / 2`
    - Expected: map.len() equals `size - 1`
-   - Expected: map.allocated_slots() equals `size`
+   - Expected: map.allocated_slots() equals `size - 1`
    - Expected: map.len() equals `size`
    - Expected: map.allocated_slots() equals `size`
 
@@ -109,7 +109,7 @@ for sample in 0..sizes.len():
     expect(map.update_comparisons()).to_be_less_than(6 * height_limit + 3)
     expect(map.contains_key((size / 2) as i64)).to_be(false)
     expect(map.len()).to_equal(size - 1)
-    expect(map.allocated_slots()).to_equal(size)
+    expect(map.allocated_slots()).to_equal(size - 1)
     expect(map.put(size as i64, size as i64)).to_be(true)
     expect(map.len()).to_equal(size)
     expect(map.allocated_slots()).to_equal(size)
@@ -142,15 +142,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `cfed93d294fe7f16554c46060ae1bb2da4896047091ec01fbd667c7ab5e8de25`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `e2125ff6d0eea80a4aab672ffb4d5430a8063ae29ba2233922a99ceaf9474910`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `cfed93d294fe7f16554c46060ae1bb2da4896047091ec01fbd667c7ab5e8de25`.
+Source SHA-256: `e2125ff6d0eea80a4aab672ffb4d5430a8063ae29ba2233922a99ceaf9474910`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `cfed93d294fe7f16554c46060ae1bb2da4896047091ec01fbd667c7ab5e8de25`  
+Source SHA-256: `e2125ff6d0eea80a4aab672ffb4d5430a8063ae29ba2233922a99ceaf9474910`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **96/100**; effective score: **96/100**; blockers: **0**.
 

@@ -20,7 +20,7 @@ Executable spec of the guarded collection physical plan selector for the MIR
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/mir_opt/collection_plan_selection_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience

@@ -20,7 +20,7 @@ For the collection owners of `src/lib/nogc_sync_mut/sffi/collection_capture.spl`
 | Category | Other |
 | Status | Active |
 | Source | `test/05_perf/collections/profile_switchable_filter_capture_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience

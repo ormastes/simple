@@ -20,7 +20,7 @@ Executable spec of the `run` command's collection capture lifecycle. Owners are
 | Category | Application |
 | Status | Active |
 | Source | `test/01_unit/app/io/collection_profile_run_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -69,7 +69,7 @@ Runnable source: 12 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-003
+# @req REQ-PSC-003
 step("Parse separated and equals option spellings followed by a separator and application arguments")
 val options = collection_run_options([
     "--collection-profile-out=out.sprof", "app.spl",
@@ -379,15 +379,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `28f8afb13d186b8430edef0aada47c38518d27efad8d6f50ed34b8ba597f1aae`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `27827ef72f78f0c082c57baa06f3bb06d1d70f41045ef04367ce9224133d6352`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `28f8afb13d186b8430edef0aada47c38518d27efad8d6f50ed34b8ba597f1aae`.
+Source SHA-256: `27827ef72f78f0c082c57baa06f3bb06d1d70f41045ef04367ce9224133d6352`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `28f8afb13d186b8430edef0aada47c38518d27efad8d6f50ed34b8ba597f1aae`  
+Source SHA-256: `27827ef72f78f0c082c57baa06f3bb06d1d70f41045ef04367ce9224133d6352`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **91/100**; effective score: **91/100**; blockers: **0**.
 

@@ -20,7 +20,7 @@ Contract for the shared SPL and SDN data schema resolver V2: explicit views and
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/data/data_schema_resolver_v2_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -76,7 +76,7 @@ Runnable source: 9 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-001
+# @req REQ-001
 step("Resolve an empty view list and a single explicit fieldless view, then compare the digests")
 val empty = v2_resolve_views([], v2_views([])).unwrap()
 val fieldless = v2_resolve_views([], v2_views(["compiler.ast.Empty"])).unwrap()
@@ -156,7 +156,7 @@ Runnable source: 8 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-013
+# @req REQ-013
 step("Resolve one declaration through the V1 resolver and through the V2 resolver")
 val decl = v2_attr("source_span", v2_stored())
 val v1 = data_schema_resolve_v1(data_schema_authority_v1("compiler.ast", ["compiler.ast"]), [decl.base], []).unwrap()
@@ -748,15 +748,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `7ef0bc923b61ea1768e7b0019f6c5e7b7ad81cf3adf7fca1bffaae2eba4bc0cc`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `a44562626f253cdcbc5a67b0af27aaf9db72d6dd4a711b406fd3408f17308bd1`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `7ef0bc923b61ea1768e7b0019f6c5e7b7ad81cf3adf7fca1bffaae2eba4bc0cc`.
+Source SHA-256: `a44562626f253cdcbc5a67b0af27aaf9db72d6dd4a711b406fd3408f17308bd1`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `7ef0bc923b61ea1768e7b0019f6c5e7b7ad81cf3adf7fca1bffaae2eba4bc0cc`  
+Source SHA-256: `a44562626f253cdcbc5a67b0af27aaf9db72d6dd4a711b406fd3408f17308bd1`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **93/100**; effective score: **93/100**; blockers: **0**.
 

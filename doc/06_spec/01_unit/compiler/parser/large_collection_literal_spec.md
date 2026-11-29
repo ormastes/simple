@@ -20,7 +20,7 @@ Executable spec of the self-hosted parser's array and dict literal parsing, for
 | Category | Syntax / Self-hosted frontend parity |
 | Status | Active |
 | Source | `test/01_unit/compiler/parser/large_collection_literal_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience

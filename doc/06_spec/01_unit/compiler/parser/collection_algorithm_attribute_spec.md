@@ -20,7 +20,7 @@ Executable spec of the `@collection_algorithm` declaration attribute in the
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/parser/collection_algorithm_attribute_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience

@@ -20,7 +20,7 @@ Contract for the V3 data schema resolver, which consumes complete semantic-owner
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/data/data_schema_resolver_v3_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -74,7 +74,7 @@ Runnable source: 8 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-001
+# @req REQ-001
 step("Resolve a nested mutable-reference identity with an explicit view and a stored property contract")
 val key = rich_nested("mutable")
 val surface = rich_resolve([rich_decl("value", key, rich_at())]).unwrap()
@@ -199,7 +199,7 @@ Runnable source: 10 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-013
+# @req REQ-013
 step("Forward an alias to a target with a different qualifier, then with the exact same identity")
 val target = rich_decl("target", rich_nested("immutable"), rich_at())
 var alias = rich_decl("alias", rich_nested("mutable"), rich_at(2))
@@ -362,15 +362,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `6dbe884ea9df7963351bca4eea7a5926452373c975badcc90d8b08647be8f3e7`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `590496b7bfd1fbc33e2afa1349e94eed3176986abcb706fec08886492f1490ea`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `6dbe884ea9df7963351bca4eea7a5926452373c975badcc90d8b08647be8f3e7`.
+Source SHA-256: `590496b7bfd1fbc33e2afa1349e94eed3176986abcb706fec08886492f1490ea`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `6dbe884ea9df7963351bca4eea7a5926452373c975badcc90d8b08647be8f3e7`  
+Source SHA-256: `590496b7bfd1fbc33e2afa1349e94eed3176986abcb706fec08886492f1490ea`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **93/100**; effective score: **93/100**; blockers: **0**.
 

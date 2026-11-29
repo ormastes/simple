@@ -20,7 +20,7 @@ Census of the existing names the data-attribute plan builds on: the frozen
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/data/data_authority_census_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -52,12 +52,14 @@ names; update the plan section that relies on it, then this census.
 - Load a sprof-v2 header through the profile loader
 - Verify every pinned name is unchanged
    - Exec capture: after_step
-   - Evidence: execution result verified by 9 expected checks
+   - Evidence: execution result verified by 11 expected checks
    - Expected: layout_count equals `8)  # oracle: StorageLayoutKind AoS..ExternalFixed`
    - Expected: kinds[i] equals `i)  # oracle: frozen V1 ordinals 0..7 in declaration order`
    - Expected: storage_layout_kind_valid(8) is false
    - Expected: last_code equals `10)  # oracle: Completion is the last frozen V1 kind`
    - Expected: kind_eleven.is_err() is true
+   - Expected: get_sel equals ``
+   - Expected: set_sel equals ``
    - Expected: accepted.len() equals `4)  # oracle: auto, linear, hash, ordered`
    - Expected: accepted[3] equals `ordered`
    - Expected: loaded.schema_version equals `sprof-v2`
@@ -99,8 +101,8 @@ for i in 0..8:
 expect(storage_layout_kind_valid(8)).to_equal(false)
 expect(last_code).to_equal(10)  # oracle: Completion is the last frozen V1 kind
 expect(kind_eleven.is_err()).to_equal(true)
-expect(get_sel).to_start_with("E1507")
-expect(set_sel).to_start_with("E1507")
+expect(get_sel).to_equal("")
+expect(set_sel).to_equal("")
 expect(accepted.len()).to_equal(4)  # oracle: auto, linear, hash, ordered
 expect(accepted[3]).to_equal("ordered")
 expect(loaded.schema_version).to_equal("sprof-v2")
@@ -159,15 +161,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `646108aa6285d25680913457ff435b9f225027404426fd43e4354ccf1be0feb6`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `83307c47a42f08535e65ebc3f8aa853d0e47f4a7707b030c7a47f2a8b4278aa8`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `646108aa6285d25680913457ff435b9f225027404426fd43e4354ccf1be0feb6`.
+Source SHA-256: `83307c47a42f08535e65ebc3f8aa853d0e47f4a7707b030c7a47f2a8b4278aa8`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `646108aa6285d25680913457ff435b9f225027404426fd43e4354ccf1be0feb6`  
+Source SHA-256: `83307c47a42f08535e65ebc3f8aa853d0e47f4a7707b030c7a47f2a8b4278aa8`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **98/100**; effective score: **98/100**; blockers: **0**.
 

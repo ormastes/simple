@@ -20,7 +20,7 @@ Executable contract for `OrderedMap<K, V>`, the generic AVL-backed ordered map
 | Category | Standard Library |
 | Status | Active |
 | Source | `test/01_unit/lib/nogc_sync_mut/src/collections/ordered_map_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -69,7 +69,7 @@ Runnable source: 11 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-002
+# @req REQ-PSC-002
 step("Insert three integer keys out of order into an empty map")
 var map: OrderedMap<i64, text> = OrderedMap.new()
 expect(map.put(18, "eighteen")).to_be(true)
@@ -101,7 +101,7 @@ Runnable source: 14 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-002
+# @req REQ-PSC-002
 step("Insert 1024 ascending keys so every insert may rotate the tree")
 var map: OrderedMap<i64, text> = OrderedMap.new()
 for index in 0..1024:
@@ -134,7 +134,7 @@ Runnable source: 11 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-002
+# @req REQ-PSC-002
 step("Insert 128 keys and bound the comparisons of each insert by the tree height")
 var map: OrderedMap<i64, text> = OrderedMap.new()
 for key in 0..128:
@@ -161,7 +161,7 @@ Runnable source: 17 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-002
+# @req REQ-PSC-002
 val sizes = [16, 32, 64, 128]
 val exclusive_height_limits = [8, 10, 12, 14]
 for sample in 0..sizes.len():
@@ -203,7 +203,7 @@ Runnable source: 18 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-002
+# @req REQ-PSC-002
 step("Insert nine text keys and remove the root, which has two children")
 var map: OrderedMap<text, i64> = OrderedMap.new()
 for key in ["m", "a", "z", "c", "b", "y", "x", "q", "r"]:
@@ -239,7 +239,7 @@ Runnable source: 9 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-002
+# @req REQ-PSC-002
 step("Store a nil optional payload under one key")
 var map: OrderedMap<i64, text?> = OrderedMap.new()
 expect(map.put(7, nil)).to_be(true)
@@ -274,7 +274,7 @@ Runnable source: 18 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-002
+# @req REQ-PSC-002
 step("Insert a negative, a zero and a positive key")
 var map: OrderedMap<i64, i64> = OrderedMap.new()
 expect(map.put(-9, 90)).to_be(true)
@@ -311,7 +311,7 @@ Runnable source: 12 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-002
+# @req REQ-PSC-002
 step("Insert two keys above the inline tagged range and one small key")
 var map: OrderedMap<i64, text> = OrderedMap.new()
 val first: i64 = 1152921504606846976
@@ -341,7 +341,7 @@ Runnable source: 7 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-007
+# @req REQ-PSC-007
 step("Insert two text keys whose first bytes differ by two")
 var map: OrderedMap<text, i64> = OrderedMap.new()
 expect(map.put("c", 3)).to_be(true)
@@ -377,15 +377,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `24e5ca99f69c83e4d82b45e50b56aa744ddabd308d80fa46f1d63b9964572fbe`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `74651aae3e413d6f09447f201036c46282ef0a687b42f9f8cb2db88ff6ba436e`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `24e5ca99f69c83e4d82b45e50b56aa744ddabd308d80fa46f1d63b9964572fbe`.
+Source SHA-256: `74651aae3e413d6f09447f201036c46282ef0a687b42f9f8cb2db88ff6ba436e`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `24e5ca99f69c83e4d82b45e50b56aa744ddabd308d80fa46f1d63b9964572fbe`  
+Source SHA-256: `74651aae3e413d6f09447f201036c46282ef0a687b42f9f8cb2db88ff6ba436e`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **93/100**; effective score: **93/100**; blockers: **0**.
 

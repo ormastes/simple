@@ -20,7 +20,7 @@ Acceptance slice of the collection planner guarded selector and its
 | Category | Application |
 | Status | Active |
 | Source | `test/03_system/app/compiler/feature/collection_planner_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -52,7 +52,9 @@ and missing-value semantics, five-engine parity, registry and cache identity,
 generic collision behaviour, typed diagnostics, logical DAG validation, fusion
 effects, join policies and actual plan execution. Memory values in the fixtures
 are supplied proof-owner bounds on peak extra live bytes above the original,
-not measured allocations or RSS; unknown budget or candidate bounds reject
+not measured allocations or RSS, so the NFR-004 memory-regression target (peak RSS,
+doc/02_requirements/nfr/collection_planner.md) is not measured here; the
+explanation lines pin the reproducible-choice part of NFR-007. Unknown budget or candidate bounds reject
 selection. The two reserved flows, compiling the same program in each engine and
 comparing results and operation counts, are intentionally absent until real
 production execution helpers exist.
@@ -414,15 +416,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `507849a103f27df85649c25c77b5dccc1bc3bc88663a3ca86005ada0bb1c9313`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `2166cbacd2bbfec93dfe396f13b45e590430677a84d35faa9e099bcdcfba3f25`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `507849a103f27df85649c25c77b5dccc1bc3bc88663a3ca86005ada0bb1c9313`.
+Source SHA-256: `2166cbacd2bbfec93dfe396f13b45e590430677a84d35faa9e099bcdcfba3f25`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `507849a103f27df85649c25c77b5dccc1bc3bc88663a3ca86005ada0bb1c9313`  
+Source SHA-256: `2166cbacd2bbfec93dfe396f13b45e590430677a84d35faa9e099bcdcfba3f25`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **93/100**; effective score: **93/100**; blockers: **0**.
 
@@ -434,13 +436,13 @@ findings: 4 blockers: 0
   traceability=100 evidence=70 coverage=100 maintainability=80
   cache=not-used suppressed=0
   lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
-03_system/app/compiler/feature/collection_planner_spec.spl:86:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'CP-GUARD-01 rejects a static size contradicting its hard bound' has no retained capture or evidence
+03_system/app/compiler/feature/collection_planner_spec.spl:88:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'CP-GUARD-01 rejects a static size contradicting its hard bound' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-03_system/app/compiler/feature/collection_planner_spec.spl:103:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'CP-GUARD-02 rejects an admitted profile exceeding its hard bound' has no retained capture or evidence
+03_system/app/compiler/feature/collection_planner_spec.spl:105:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'CP-GUARD-02 rejects an admitted profile exceeding its hard bound' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-03_system/app/compiler/feature/collection_planner_spec.spl:120:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'CP-GUARD-03 accepts a small quiet workload exactly at its bound' has no retained capture or evidence
+03_system/app/compiler/feature/collection_planner_spec.spl:122:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'CP-GUARD-03 accepts a small quiet workload exactly at its bound' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
 doc/06_spec/03_system/app/compiler/feature/collection_planner_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: scope, assumptions/preconditions

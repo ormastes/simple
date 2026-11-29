@@ -20,7 +20,7 @@ Proves the Rust seed accepts the node-attribute surface syntax without a compile
 | Category | Compiler |
 | Status | Active |
 | Source | `test/02_integration/compiler/data/node_attr_seed_acceptance_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -57,7 +57,7 @@ Runnable source: 7 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-ATTR-04
+# @req REQ-001
 step("Construct an instance of a class carrying a class-level storage hint and per-field pins")
 val n = SeedAcceptNode(inferred: "t", span: 3, op: 7)
 step("Read every field back to show the annotations did not change the class layout")
@@ -82,7 +82,7 @@ Runnable source: 5 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-ATTR-25
+# @req REQ-006
 step("Construct the committed generated binary-expression view over node 0")
 val v = BinaryExprView(node: 0)
 step("Read the node id back from the loaded view")
@@ -105,7 +105,7 @@ Runnable source: 9 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-ATTR-04
+# @req REQ-001
 step("Read the committed compiler.ast data-policy rule file")
 val text = file_read("config/data_policy/compiler_ast_binary_expr.sdn")
 step("Parse it with the shared SDN parser and check the data_policy root is present")
@@ -136,22 +136,22 @@ match parse_with_spans_and_issues(text):
 
 Requirements covered by the scenarios in this manual:
 
-- `REQ-ATTR-04`
-- `REQ-ATTR-25`
+- `REQ-001`
+- `REQ-006`
 <!-- sspec-maintain:traceability:end -->
 
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `62d8cb84b75eeaa630181a01f0ba477c855ae4a5d6165ac2375aa8848911a18e`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `33db7c4a4ee4096292723fe957d41075db470b23b4f4d528df7946eab3bdbdf1`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `62d8cb84b75eeaa630181a01f0ba477c855ae4a5d6165ac2375aa8848911a18e`.
+Source SHA-256: `33db7c4a4ee4096292723fe957d41075db470b23b4f4d528df7946eab3bdbdf1`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `62d8cb84b75eeaa630181a01f0ba477c855ae4a5d6165ac2375aa8848911a18e`  
+Source SHA-256: `33db7c4a4ee4096292723fe957d41075db470b23b4f4d528df7946eab3bdbdf1`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **93/100**; effective score: **93/100**; blockers: **0**.
 

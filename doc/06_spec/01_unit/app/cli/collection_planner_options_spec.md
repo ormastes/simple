@@ -20,7 +20,7 @@ Executable spec of how the typed collection planner controls
 | Category | Application |
 | Status | Active |
 | Source | `test/01_unit/app/cli/collection_planner_options_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -71,7 +71,7 @@ Runnable source: 10 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-PSC-005
+# @req REQ-PSC-005
 step("Parse the separated and the equals spelling of the same policy and budget")
 val split = collection_planner_options(["--collection-policy", "critical", "--collection-memory-budget", "4096"])
 val joined = collection_planner_options(["--collection-policy=critical", "--collection-memory-budget=4096"])
@@ -186,15 +186,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `d56895340ece9fe6ec4abc8ec2065320a709f6030b7888d236a2d8290057ee70`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `4847440704fa17d79bdb63c765ca706d0d24b59f0f91400436867901528e96bd`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `d56895340ece9fe6ec4abc8ec2065320a709f6030b7888d236a2d8290057ee70`.
+Source SHA-256: `4847440704fa17d79bdb63c765ca706d0d24b59f0f91400436867901528e96bd`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `d56895340ece9fe6ec4abc8ec2065320a709f6030b7888d236a2d8290057ee70`  
+Source SHA-256: `4847440704fa17d79bdb63c765ca706d0d24b59f0f91400436867901528e96bd`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **93/100**; effective score: **93/100**; blockers: **0**.
 

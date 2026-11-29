@@ -20,7 +20,7 @@ Compatibility contract for the versioned data schema wrappers. The V1 and V2
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/data/data_schema_resolver_compatibility_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -72,7 +72,7 @@ Runnable source: 9 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-001
+# @req REQ-001
 step("Verify canonical identities")
 step("Resolve one span attribute of type compiler.SourceSpan and compare its digest with the frozen V1 serialization")
 val surface = compat_resolve([compat_attr("span", "compiler.SourceSpan", compat_at())]).unwrap()
@@ -191,7 +191,7 @@ Runnable source: 16 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# REQ-013
+# @req REQ-013
 step("Resolve the same declaration through the V1 resolver and the V2 resolver with two explicit views")
 val base = compat_attr("span", "compiler.SourceSpan", compat_at())
 val property = DataPropertyContractV2(kind: DataPropertyKindV2.Stored,
@@ -236,15 +236,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `299c411dabacef49038e4a6c462b4f818c258124ff687f61876e374845efc049`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `aad7822f3add116dd4ac3750823a37fc623166da491003e7b3016462f3915efa`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `299c411dabacef49038e4a6c462b4f818c258124ff687f61876e374845efc049`.
+Source SHA-256: `aad7822f3add116dd4ac3750823a37fc623166da491003e7b3016462f3915efa`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `299c411dabacef49038e4a6c462b4f818c258124ff687f61876e374845efc049`  
+Source SHA-256: `aad7822f3add116dd4ac3750823a37fc623166da491003e7b3016462f3915efa`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **93/100**; effective score: **93/100**; blockers: **0**.
 

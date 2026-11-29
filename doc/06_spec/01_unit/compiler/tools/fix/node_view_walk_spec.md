@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 8 | 8 | 0 | 0 |
+| 9 | 9 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -20,7 +20,7 @@ Executable spec of the NodeView walk, the snapshot-bound AST views that feed the
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/tools/fix/node_view_walk_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -326,6 +326,76 @@ expect(inner.unwrap().text).to_equal("int(x)")
 
 </details>
 
+#### anchors nested callees across the doc's unmatched-site class shapes
+
+- nested class shapes
+   - Expected: src.slice(v.name_start, v.name_end) equals `int`
+   - Expected: int_count equals `5`
+   - Expected: idx_int.unwrap().args_text equals `i`
+   - Expected: m.args_text equals `int(x)`
+   - Expected: m_int.unwrap().name equals `int`
+   - Expected: wrap.args_text equals `deep(x)`
+   - Expected: deep.text equals `deep(x)`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 47 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# closure_views_miss_calls_nested_in_call_args_2026_11_07 — the LSP audit
+# had to sed the 13 `int(text)` sites nested in call args by hand; every
+# one of these shapes must yield an anchored, rename-ready call view.
+step("nested class shapes")
+val src = "fn f(x: i64) -> text:\n    str(int(x) + 1)\n\nfn g(xs: [i64], i: i64) -> i64:\n    xs[int(i)]\n\nclass C:\n    fn m(self, v: i64):\n        pass\n\nfn h(c: C, x: i64):\n    c.m(int(x))\n\nfn k(a: i64, b: i64) -> text:\n    str(int(a)) + str(int(b))\n\nfn n(x: i64) -> i64:\n    wrap(deep(x))\n"
+var all: [NodeView] = []
+match collect_node_views(source_snapshot("src/app/demo/nested_calls.spl", src)):
+    case Ok(views): all = views
+    case Err(_): val _ = 0
+var int_count = 0
+for v in all:
+    if v.kind == "call" and v.name == "int":
+        int_count += 1
+        expect(src.slice(v.name_start, v.name_end)).to_equal("int")
+expect(int_count).to_equal(5)
+# index-bracket arg: xs[int(i)]
+var idx_int: NodeView? = nil
+for v in all:
+    if v.kind == "call" and v.text == "int(i)": idx_int = Some(v)
+expect(idx_int.unwrap().args_text).to_equal("i")
+# method-call arg: c.m(int(x))
+val m = first_named_in(all, "method_call", "m").unwrap()
+expect(m.args_text).to_equal("int(x)")
+var m_int: NodeView? = nil
+for v in all:
+    if v.kind == "call" and v.text == "int(x)" and v.parent_kind == "method_call": m_int = Some(v)
+expect(m_int.unwrap().name).to_equal("int")
+var pos_str_a = -1
+var pos_int_a = -1
+var pos_str_b = -1
+var pos_int_b = -1
+var i = 0
+while i < all.len():
+    val v = all[i]
+    if v.kind == "call" and v.text == "str(int(a))": pos_str_a = i
+    if v.kind == "call" and v.text == "int(a)": pos_int_a = i
+    if v.kind == "call" and v.text == "str(int(b))": pos_str_b = i
+    if v.kind == "call" and v.text == "int(b)": pos_int_b = i
+    i += 1
+expect(pos_str_a).to_be_less_than(pos_int_a)
+expect(pos_int_a).to_be_less_than(pos_str_b)
+expect(pos_str_b).to_be_less_than(pos_int_b)
+# direct arg: wrap(deep(x)) — outer before inner, both anchored
+val wrap = first_named_in(all, "call", "wrap").unwrap()
+val deep = first_named_in(all, "call", "deep").unwrap()
+expect(wrap.args_text).to_equal("deep(x)")
+expect(deep.text).to_equal("deep(x)")
+```
+
+</details>
+
 #### reports parse failure instead of views
 
 **Manual warnings:**
@@ -358,8 +428,8 @@ expect(module_path_for_file("src/lib/nogc_sync_mut/glob.spl")).to_equal("std.glo
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 8 |
-| Active scenarios | 8 |
+| Total scenarios | 9 |
+| Active scenarios | 9 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -378,26 +448,32 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `01fdf594233b440dfe38f448455e9f887030d92a460991d4aadb3268f2a1b592`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `1f37af38b0317cd32135e92a2ecf993d98002ec865095261e46ca1584c52ba83`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `01fdf594233b440dfe38f448455e9f887030d92a460991d4aadb3268f2a1b592`.
+Source SHA-256: `1f37af38b0317cd32135e92a2ecf993d98002ec865095261e46ca1584c52ba83`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `01fdf594233b440dfe38f448455e9f887030d92a460991d4aadb3268f2a1b592`  
+Source SHA-256: `1f37af38b0317cd32135e92a2ecf993d98002ec865095261e46ca1584c52ba83`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
-Raw score: **95/100**; effective score: **95/100**; blockers: **0**.
+Raw score: **92/100**; effective score: **92/100**; blockers: **0**.
 
-SSpec documentization score: 95/100
+SSpec documentization score: 92/100
 source: 01_unit/compiler/tools/fix/node_view_walk_spec.spl
 mirror: doc/06_spec/01_unit/compiler/tools/fix/node_view_walk_spec.md (current)
-findings: 2 blockers: 0
-  narrative=100 structure=100 oracle=100
-  traceability=100 evidence=85 coverage=100 maintainability=80
+findings: 4 blockers: 0
+  narrative=100 structure=100 oracle=90
+  traceability=100 evidence=75 coverage=100 maintainability=80
   cache=not-used suppressed=0
   lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
+01_unit/compiler/tools/fix/node_view_walk_spec.spl:1:1: advice SSDOC-ORA-003 [oracle] (-10): 1 unexplained numeric expected value(s)
+  why: Reviewers need to know why a magic expected value is authoritative.
+  improve: Name the authoritative expected value or add a '# oracle:' explanation.
+01_unit/compiler/tools/fix/node_view_walk_spec.spl:179:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'anchors nested callees across the doc's unmatched-site class shapes' has no retained capture or evidence
+  why: Professional manuals need retained observable evidence.
+  improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
 doc/06_spec/01_unit/compiler/tools/fix/node_view_walk_spec.md:1:1: warning SSDOC-EVD-003 [evidence] (-15): source captures are not rendered as manual evidence
   why: Retained evidence must be visible or linked from the professional manual.
   improve: Select a supported evidence display and regenerate.

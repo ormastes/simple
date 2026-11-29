@@ -20,7 +20,7 @@ Perf probe for node attributes applied to the real AST pool, for the compiler
 | Category | Compiler |
 | Status | Active |
 | Source | `test/05_perf/compiler/data/ast_attr_apply_perf_probe_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience

@@ -20,7 +20,7 @@ The resolved data-policy envelope binds an existing physical plan to the rule
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/35.semantics/resolved_data_policy_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -62,7 +62,7 @@ Runnable source: 14 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-05
+# @req REQ-001
 step("Resolve a soa pin and bind the layout planner's plan to it")
 val choice = data_policy_resolve_rules_v1(DataPolicyKindV1.Layout, [layout_rule("soa")], "auto").unwrap()
 val policy = resolved_data_policy_layout_v1("compiler.ast.BinaryNode", schema_d1(), choice, soa_plan()).unwrap()
@@ -96,7 +96,7 @@ Runnable source: 15 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-05
+# @req REQ-001
 step("Resolve a hash hint and bind the CollectionPlan decision to it")
 val rule = data_policy_rule_v1(DataPolicyKindV1.Collection, "compiler.resolve.symbols", DataRuleSpecificityV1.ExactSite,
     DataRuleStrengthV1.Hint, "hash", false, prov())
@@ -134,7 +134,7 @@ Runnable source: 15 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-04
+# @req REQ-001
 step("Pin soa once in SPL source and once as an SDN rule row")
 val spl_rule = data_policy_rule_v1(DataPolicyKindV1.Layout, "compiler.ast.BinaryNode", DataRuleSpecificityV1.ExactSite,
     DataRuleStrengthV1.Pin, "soa", false, data_decl_provenance_v1(DataDeclOriginV1.Spl, "src/compiler/ast.spl", 7, "compiler.ast"))
@@ -168,7 +168,7 @@ Runnable source: 10 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-ATTR-04
+# @req REQ-001
 step("Build the same envelope twice, then vary the schema digest and the deciding rule")
 val choice = data_policy_resolve_rules_v1(DataPolicyKindV1.Layout, [layout_rule("soa")], "auto").unwrap()
 val a = resolved_data_policy_layout_v1("compiler.ast.BinaryNode", schema_d1(), choice, soa_plan()).unwrap()
@@ -200,22 +200,21 @@ expect(resolved_data_policy_layout_v1("compiler.ast.BinaryNode", "d1", choice, s
 
 Requirements covered by the scenarios in this manual:
 
-- `REQ-ATTR-05`
-- `REQ-ATTR-04`
+- `REQ-001`
 <!-- sspec-maintain:traceability:end -->
 
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `9bc825f8864e1ffb8d6aee802449d9f3560719cc40905314e502d648d9353303`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `b095387bccaaa77fc04314aae9643d5cef1a48882dbf5c0b0514aaf798cf4fcc`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `9bc825f8864e1ffb8d6aee802449d9f3560719cc40905314e502d648d9353303`.
+Source SHA-256: `b095387bccaaa77fc04314aae9643d5cef1a48882dbf5c0b0514aaf798cf4fcc`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `9bc825f8864e1ffb8d6aee802449d9f3560719cc40905314e502d648d9353303`  
+Source SHA-256: `b095387bccaaa77fc04314aae9643d5cef1a48882dbf5c0b0514aaf798cf4fcc`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **98/100**; effective score: **98/100**; blockers: **0**.
 
