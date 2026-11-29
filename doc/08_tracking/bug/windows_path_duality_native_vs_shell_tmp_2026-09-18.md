@@ -91,3 +91,24 @@ Windows lane — remains open. No in-lane change.
 `\tmp\dupprobe.txt` (drive-root `C:\tmp`), while Git Bash `/tmp` is `C:/Users/<u>/AppData/Local/Temp`
 (%TEMP%). Two namespaces confirmed. Fix needs the owner decision on ONE /tmp convention plus an
 audit of all raw rt_file call sites; not changed.
+
+## Owner decision 2026-11-29 and implementation (lane p3-we)
+
+Owner decision 2026-11-29: on Windows, native file APIs / `host_path_native`
+map POSIX `/tmp` and `/tmp/...` to the user temp dir `%TEMP%` (falling back to
+`%TMP%`), matching Git Bash/MSYS, instead of the drive root `C:\tmp`.
+
+- `src/lib/nogc_sync_mut/fs/host_path.spl`: `host_path_native_for` now routes
+  through `host_path_native_windows_tmp(path, temp)` (pure Simple; explicit-temp
+  test seam). Segment-exact (`/tmpfoo` untouched), trailing `\` on TEMP not
+  doubled, empty TEMP falls back to the old drive-root form, non-Windows stays
+  identity.
+- Pinning spec: `test/01_unit/lib/nogc_sync_mut/fs/host_path_spec.spl` (green via
+  `C:/dev/keep/seeds/simple-local-20261127l.exe test`).
+- `scripts/setup/setup.shs` prints a WARNING (never fails) on MINGW/MSYS/CYGWIN
+  when %TEMP% is not `C:\tmp` or `D:\tmp`.
+- Remaining work (status stays open): raw `rt_file_*` callers that do not use
+  `host_path_native` still hand `/tmp/x` to the Win32 API unmapped (resolved
+  against the drive root). Audit list (src/lib + src/app files calling
+  `rt_file_*` without referencing `host_path_native`, 133 files, a superset:
+  many are callers of routed wrappers or non-/tmp paths) follows.
