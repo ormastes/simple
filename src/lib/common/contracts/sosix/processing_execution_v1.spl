@@ -1,0 +1,72 @@
+"""SOSIX identities shared by prepared processing operations and provider adapters.
+
+The provider owns its queue, bindings, and leases. These functions validate the
+binding and interpret the canonical SOSIX operation record without advancing
+device work or inferring retirement from terminal status.
+"""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef, sosix_capability_ref_is_valid}
+use std.common.contracts.sosix.completion_v1.{SosixCompletion, sosix_completion_from_slot}
+use std.common.contracts.sosix.operation_v1.{SOSIX_OPERATION_PENDING, SosixOperationId, SosixOperationSlot, sosix_operation_is_terminal}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+
+# @allow(primitive_api) provider generation uses the canonical generation counter width.
+pub struct ProcessingBinding:
+    session: SosixCapabilityRef
+    provider_generation: u64
+
+# @allow(primitive_api) api_id retains the canonical SOSIX service ID representation.
+pub struct ProcessingTicket:
+    binding: ProcessingBinding
+    operation: SosixOperationId
+    api_id: u32
+
+pub struct ProcessingCompletion:
+    ticket: ProcessingTicket
+    completion: SosixCompletion
+
+pub enum ProcessingObservation:
+    Pending
+    Unknown
+    Terminal(ProcessingCompletion)
+
+# @allow(primitive_api) predicate over a typed binding.
+pub fn processing_binding_is_valid(binding: ProcessingBinding) -> bool:
+    sosix_capability_ref_is_valid(binding.session) and binding.provider_generation != 0
+
+fn _same_binding(a: ProcessingBinding, b: ProcessingBinding) -> bool:
+    (a.session.slot == b.session.slot and
+        a.session.generation == b.session.generation and
+        a.provider_generation == b.provider_generation)
+
+fn _ticket_matches_slot(
+    ticket: ProcessingTicket, binding: ProcessingBinding, slot_index: u32,
+    slot: SosixOperationSlot
+) -> bool:
+    (processing_binding_is_valid(binding) and _same_binding(ticket.binding, binding) and
+        ticket.api_id == SOSIX_ID_PROCESSING_EXECUTE and ticket.operation.generation != 0 and
+        ticket.operation.slot == slot_index and ticket.operation.generation == slot.generation)
+
+# @allow(primitive_api) mirrors the SOSIX slot index and the adapter's acceptance predicate.
+pub fn processing_observe_owned_slot(
+    ticket: ProcessingTicket, binding: ProcessingBinding, slot_index: u32,
+    slot: SosixOperationSlot, acceptance_known: bool
+) -> Result<ProcessingObservation, text>:
+    # The provider must look up the slot in its own session table before
+    # calling this decoder. A caller-supplied snapshot conveys no authority.
+    if not _ticket_matches_slot(ticket, binding, slot_index, slot):
+        return Err("processing-ticket-mismatch")
+    if sosix_operation_is_terminal(slot):
+        val typed = sosix_completion_from_slot(ticket.operation, ticket.api_id, slot)
+        if not typed.accepted:
+            return Err(typed.reason)
+        val terminal = ProcessingCompletion(ticket: ticket, completion: typed.completion)
+        return Ok(ProcessingObservation.Terminal(terminal))
+    if slot.state != SOSIX_OPERATION_PENDING:
+        return Err("processing-operation-not-active")
+    if acceptance_known:
+        return Ok(ProcessingObservation.Pending)
+    Ok(ProcessingObservation.Unknown)
+
+export ProcessingBinding, ProcessingTicket, ProcessingCompletion, ProcessingObservation
+export processing_binding_is_valid, processing_observe_owned_slot
