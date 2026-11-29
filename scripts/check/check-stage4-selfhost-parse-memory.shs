@@ -22,26 +22,59 @@
 # Ceilings are calibrated off the stage3 binary measurement above with
 # generous headroom (not a tight perf budget -- this is a defect-class
 # tripwire, not a benchmark). Override via env for local tuning.
+# STAGE4_PARSE_MEM_PROVENANCE defaults to <binary>.provenance.env.
 set -eu
 
+if [ "${1:-}" = --self-check ]; then
+  fixture=$(mktemp -d "${TMPDIR:-/tmp}/parse-memory-provenance.XXXXXX")
+  trap 'rm -rf "$fixture"' EXIT INT TERM
+  fake_bin="$fixture/fake-simple"
+  printf '#!/bin/sh\nprintf invoked > "%s"\n' "$fixture/invoked" > "$fake_bin"
+  chmod +x "$fake_bin"
+  mkdir "$fixture/evidence"
+  printf '%s\n' prior-evidence > "$fixture/evidence/keep"
+  printf '%s\n' schema=invalid > "$fixture/invalid.env"
+  for receipt in "$fake_bin.provenance.env" "$fixture/invalid.env"; do
+    status=0
+    LC_ALL=C STAGE4_PARSE_MEM_BINARY="$fake_bin" STAGE4_PARSE_MEM_PROVENANCE="$receipt" \
+      STAGE4_PARSE_MEM_FUNCS=1 STAGE4_PARSE_MEM_ROOT="$fixture/evidence" \
+      sh "$0" > "$fixture/log" 2>&1 || status=$?
+    if [ "$status" -ne 2 ] || \
+        ! grep -Fqx "error=invalid_stage4_candidate_provenance:$receipt" "$fixture/log" || \
+        grep -Eq 'bootstrap_stage3_[[:alnum:]_]+: (command )?not found' "$fixture/log" || \
+        ! grep -Fqx prior-evidence "$fixture/evidence/keep" || [ -e "$fixture/invoked" ]; then
+      cat "$fixture/log" >&2
+      echo "parse-memory provenance self-check: rejection failed for $receipt" >&2
+      exit 1
+    fi
+  done
+  echo "parse-memory provenance self-check: PASS"
+  exit 0
+fi
+
+REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 ROOT="${STAGE4_PARSE_MEM_ROOT:-build/check-stage4-parse-memory}"
 FUNCS="${STAGE4_PARSE_MEM_FUNCS:-500}"
 TIME_MAX_S="${STAGE4_PARSE_MEM_TIME_MAX_S:-60}"
 RSS_MAX_KIB="${STAGE4_PARSE_MEM_RSS_MAX_KIB:-524288}"
-# TODO(next session): once bin/simple's ad-hoc `native-build --entry <file>`
-# path is healthy again (currently errors on even a trivial `fn main() ->
-# i64: 0` entry with "function expects 2 argument(s), but more were
-# provided" -- reproduced 2026-07-20, unrelated to this bug, not
-# investigated further here), drop this override and always use bin/simple
-# per repo convention (.claude/rules/bootstrap.md: default tooling is the
-# self-hosted binary, not the seed).
-SIMPLE_BIN="${STAGE4_PARSE_MEM_BINARY:-bin/simple}"
+SIMPLE_BIN="${STAGE4_PARSE_MEM_BINARY:-$REPO_ROOT/bin/simple}"
+PROVENANCE="${STAGE4_PARSE_MEM_PROVENANCE:-${SIMPLE_BIN}.provenance.env}"
+
+BOOTSTRAP_STAGE3_FACADE_PATH="$REPO_ROOT/scripts/check/lib/bootstrap-stage3-provenance.shs"
+STAGE4_PROVENANCE_HELPER_PATH="$REPO_ROOT/scripts/check/lib/stage4-candidate-provenance.shs"
+export BOOTSTRAP_STAGE3_FACADE_PATH STAGE4_PROVENANCE_HELPER_PATH
+. "$BOOTSTRAP_STAGE3_FACADE_PATH"
+. "$STAGE4_PROVENANCE_HELPER_PATH"
 
 case "$FUNCS" in ''|*[!0-9]*) echo "error=invalid_funcs"; echo "ERROR — nothing was checked: invalid STAGE4_PARSE_MEM_FUNCS=$FUNCS"; exit 2 ;; esac
 [ "$FUNCS" -gt 0 ] || { echo "error=invalid_funcs"; echo "ERROR — nothing was checked: STAGE4_PARSE_MEM_FUNCS must be > 0"; exit 2; }
 [ -x /usr/bin/time ] || { echo "error=gnu_time_required"; echo "ERROR — nothing was checked: /usr/bin/time (GNU time) is required and missing"; exit 2; }
 command -v timeout >/dev/null 2>&1 || { echo "error=timeout_required"; echo "ERROR — nothing was checked: 'timeout' is required and missing"; exit 2; }
 [ -x "$SIMPLE_BIN" ] || { echo "error=binary_missing:$SIMPLE_BIN"; echo "ERROR — nothing was checked: compiler binary '$SIMPLE_BIN' not found or not executable"; exit 2; }
+stage4_verify_candidate_provenance "$PROVENANCE" "$SIMPLE_BIN" "$REPO_ROOT" || {
+  echo "error=invalid_stage4_candidate_provenance:$PROVENANCE"
+  exit 2
+}
 
 rm -rf "$ROOT"
 mkdir -p "$ROOT"
@@ -84,6 +117,11 @@ if [ "$status" -ne 0 ]; then
   echo "error=native_build_failed:$status (peak_rss_kib=$max_rss_kib -- if this is a compile error unrelated to memory/time, the guard's synthetic entry may need updating, not the ceilings)"
   tail -n 20 "$ROOT/error.log" || true
   echo "FAIL — native-build of the synthetic $FUNCS-func file exited $status (peak_rss_kib=$max_rss_kib)"
+  exit 1
+fi
+
+if [ ! -s "$ROOT/out" ]; then
+  echo "error=native_output_missing:$ROOT/out"
   exit 1
 fi
 
