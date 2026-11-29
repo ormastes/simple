@@ -1,0 +1,123 @@
+#!/bin/sh
+# Optional private SM121 CUTLASS image. The default runtime build does not invoke this recipe.
+set -eu
+
+fail() { printf 'build_simple_cutlass_aot: %s\n' "$*" >&2; exit 1; }
+
+[ "$#" -eq 3 ] || fail "usage: $0 CUTLASS_CHECKOUT CUDA_TOOLKIT NEW_OUTPUT_DIRECTORY"
+[ "$(uname -s):$(uname -m)" = "Linux:aarch64" ] || fail "the qualified producer requires Linux AArch64"
+
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+source_dir="$repo/src/runtime/sffi/cutlass_aot"
+cutlass=$1
+cuda=$2
+case "$cuda" in /*) ;; *) cuda="$(pwd)/$cuda" ;; esac
+output=$3
+nvcc="$cuda/bin/nvcc"
+cuobjdump="$cuda/bin/cuobjdump"
+cxx=/usr/bin/g++
+artifact=libsimple_cutlass_sm121_aot_v1.so
+cutlass_commit=4faf1a1568cf1e4ad8ff71846a13e16f2a6a6f6b
+cutlass_include_tree=47e73f686caf947b8a7fba00f65809728695c574
+source_sha=a3677c9fe47b8bbd8251807f80f900afefe4182e8f9f4e68f0bb4abc7656f16f
+header_sha=f590cb752e5d52a45ebe190f27de842147b111c1f47a2e3dcd2e08bbfa016e17
+exports_sha=75ce7e98e751783a6012c0a1198d4a5c0c94229d5a7932e4b8564267a387e971
+nvcc_sha=fbb111f057786ddd10ba723d993cc7dd43abf978b6baa32fedd3c9d806dc79e1
+cxx_sha=fc02363794280f404c6ca6f5da1c8fe469be902e9de140d35d8573bb3393f53b
+cuobjdump_sha=b73eed3404e7a2f73f4c5dc30b895876ca42d26be58011b7a1029a4542f011c2
+artifact_sha=a9aeb69982b5573cb1b882db0c514c8700eceb1a5afd224fc31a8fa9bdec72d0
+random_seed=simple-cutlass-aot-v1-sm121
+staging_path=/tmp/simple-cutlass-sm121-aot-v1-build
+
+check_digest() {
+    [ -f "$1" ] || fail "missing $1"
+    digest=$(sha256sum -- "$1")
+    [ "${digest%% *}" = "$2" ] || fail "unqualified SHA-256 for $1"
+}
+
+check_digest "$source_dir/simple_cutlass_aot_v1.cu" "$source_sha"
+check_digest "$source_dir/simple_cutlass_aot_v1.h" "$header_sha"
+check_digest "$source_dir/symbols.map" "$exports_sha"
+check_digest "$nvcc" "$nvcc_sha"
+check_digest "$cxx" "$cxx_sha"
+check_digest "$cuobjdump" "$cuobjdump_sha"
+
+# Archive the local commit rather than using the mutable checkout headers.
+export GIT_NO_LAZY_FETCH=1
+tree=$(git --no-replace-objects -C "$cutlass" rev-parse "$cutlass_commit:include") ||
+    fail "the pinned CUTLASS commit is unavailable locally"
+[ "$tree" = "$cutlass_include_tree" ] || fail "incorrect CUTLASS include tree"
+[ ! -e "$output" ] && [ ! -L "$output" ] || fail "output directory already exists"
+parent=$(dirname -- "$output")
+mkdir -p -- "$parent"
+scratch=$(mktemp -d "$parent/.cutlass-aot.XXXXXX")
+build_root=
+cleanup() {
+    if [ -n "$build_root" ]; then rm -r -- "$build_root"; fi
+    rm -r -- "$scratch"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+# NVCC records the staging path in internal symbols. A fresh, exclusive
+# directory at a fixed path and stable intermediate names reproduce the image.
+mkdir -m 700 -- "$staging_path" || fail "the fixed NVCC staging path is occupied"
+build_root=$staging_path
+mkdir -- "$build_root/source" "$build_root/cutlass" "$build_root/intermediates" "$scratch/bundle"
+cp -- "$source_dir/simple_cutlass_aot_v1.cu" "$source_dir/simple_cutlass_aot_v1.h" \
+    "$source_dir/symbols.map" "$build_root/source/"
+git --no-replace-objects -C "$cutlass" -c protocol.allow=never archive "$cutlass_commit" include > "$scratch/include.tar"
+tar -xf "$scratch/include.tar" -C "$build_root/cutlass"
+
+unset NVCC_APPEND_FLAGS NVCC_PREPEND_FLAGS
+(
+    cd "$build_root"
+    "$nvcc" --compiler-bindir "$cxx" --threads 1 --split-compile 1 --std=c++17 -O2 \
+        --frandom-seed "$random_seed" --keep --keep-dir intermediates \
+        --generate-code arch=compute_121,code=sm_121 --cudart=shared --shared \
+        -Xcompiler -fPIC,-fvisibility=hidden -Xlinker --version-script=source/symbols.map \
+        --include-path cutlass/include -lcuda -o "$artifact" source/simple_cutlass_aot_v1.cu
+)
+image="$build_root/$artifact"
+check_digest "$image" "$artifact_sha"
+
+LC_ALL=C readelf -h "$image" > "$scratch/host"
+grep -Eq 'Type:[[:space:]]+DYN' "$scratch/host" || fail "expected an ELF shared object"
+grep -Eq 'Machine:[[:space:]]+AArch64' "$scratch/host" || fail "expected an AArch64 artifact"
+LC_ALL=C nm -D --defined-only "$image" > "$scratch/exports"
+exports=$(awk '$2 == "T" {print $3}' "$scratch/exports" | sort)
+[ "$exports" = "simple_cutlass_gemm_inspect_v1@@SIMPLE_CUTLASS_AOT_1.0
+simple_cutlass_gemm_submit_v1@@SIMPLE_CUTLASS_AOT_1.0" ] || fail "unexpected public ABI exports"
+"$cuobjdump" --list-elf "$image" > "$scratch/targets"
+awk '/^ELF file/ { count++; if ($0 !~ /\.sm_121\.cubin$/) exit 1 } END { if (count != 2) exit 1 }' \
+    "$scratch/targets" || fail "expected exactly two SM121 cubins"
+"$cuobjdump" --dump-sass "$image" > "$scratch/sass"
+grep -q 'HMMA\.16816\.F32' "$scratch/sass" || fail "missing qualified tensor instruction"
+"$cuobjdump" --all-fatbin --list-ptx "$image" > "$scratch/ptx" 2>&1 || true
+grep -Fq 'No PTX file found' "$scratch/ptx" || fail "expected no PTX payload"
+
+cp -- "$image" "$scratch/bundle/$artifact"
+cat > "$scratch/bundle/production.sdn" <<RECEIPT
+schema: 1
+scope: "Offline compilation and artifact inspection"
+cutlass_commit: "$cutlass_commit"
+cutlass_include_tree: "$cutlass_include_tree"
+nvcc: "13.0.88"
+nvcc_sha256: "$nvcc_sha"
+host_cxx_sha256: "$cxx_sha"
+cuobjdump_sha256: "$cuobjdump_sha"
+source_sha256: "$source_sha"
+header_sha256: "$header_sha"
+exports_sha256: "$exports_sha"
+host: "Linux AArch64"
+nvcc_random_seed: "$random_seed"
+nvcc_staging_path: "$staging_path"
+device_target: "sm_121"
+embedded_ptx: false
+artifact: "$artifact"
+artifact_sha256: "$artifact_sha"
+RECEIPT
+
+mv -nT -- "$scratch/bundle" "$output"
+[ ! -e "$scratch/bundle" ] || fail "output directory appeared during build"
+printf 'Built the pinned CUTLASS image at %s/%s\n' "$output" "$artifact"
