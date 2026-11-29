@@ -5,15 +5,14 @@
 # ==============================================================================
 # Unified Shared Cross-Platform Phased Build Script (Phase 3 & Phase 4)
 # Enforces Carbon ordering:
-#   P3 (P3a -> P3b): host-static CPU backend ONLY (--mode one-binary) + spy debug ONLY
-#   P4a (FIRST):     simple-debug CLI + debug spy backend dynlibs + G-P4A-DYN-SPY-SANITY
-#   P4b (SECOND):    release CLI + Stage-5 tools + release backend dynlibs (zero xray),
+#   P3 (P3a -> P3b): host-static CPU backend ONLY (--mode one-binary) + spy-when-supported debug
+#   P4a (FIRST):     simple-debug CLI + needed debug spy backend dynlibs + P4a sanity gate
+#   P4b (SECOND):    release CLI + Stage-5 tools + needed release backend dynlibs (zero xray),
 #                    strictly blocked if P4a sanity gate fails.
-# Shared across Linux, macOS, FreeBSD/OpenBSD/NetBSD, SimpleOS, and Windows (MSYS2 / Git-Bash).
+# Shared across Linux, macOS, FreeBSD, OpenBSD, NetBSD, SimpleOS, and Windows (MSYS2 / Git-Bash).
 
 set -eu
 
-SELF_PATH=$0
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 DEFAULT_SOURCE_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
 
@@ -26,7 +25,8 @@ PHASE=""
 FORCE_MENU=0
 COMPILE_MODE="${SIMPLE_P3_COMPILE_MODE:-shard}"
 LINK_MODE="${SIMPLE_P3_LINK_MODE:-one-binary}"
-P4_LINK_MODE="${SIMPLE_P4_LINK_MODE:-dynload}"
+P4_LINK_MODE="${SIMPLE_P4_LINK_MODE:-one-binary}"
+P4_NEEDED_BACKENDS="${SIMPLE_P4_NEEDED_BACKENDS:-auto}"
 WIN_CONFIG="${SIMPLE_WIN_CONFIG:-mingw}"
 TARGET_ARG=""
 BACKEND="llvm"
@@ -48,8 +48,7 @@ DRY_RUN=0
 PATH_CHECK=0
 SIMULATE_P4A_FAIL="${SIMPLE_SIMULATE_P4A_FAIL:-0}"
 SELFTEST=0
-
-SCRIPT_LABEL="${BUILD_PHASE34_INVOKED_AS:-build-phase3-phase4.shs}"
+HOST_SPY_SUPPORTED=0
 
 usage() {
   cat <<'EOF'
@@ -63,9 +62,11 @@ Options:
                                  Select phase non-interactively
   --compile-mode=shard|file      Phase 3 compile mode (DEFAULT: shard; optional: file)
   --p3-compile-mode=shard|file   Alias for --compile-mode
-  --link-mode=one-binary|dynlib  Phase 3 unit link mode (DEFAULT: one-binary host-static)
-  --p4-link-mode=dynload|one-binary
-                                 Phase 4 CLI link mode (DEFAULT: dynload)
+  --link-mode=one-binary|dynlib  Phase 3 unit link mode (DEFAULT: one-binary; optional: dynlib + static primitive archive)
+  --p4-link-mode=one-binary|dynload
+                                 Phase 4 CLI link mode (DEFAULT: one-binary static link)
+  --needed-backends=<auto|all|none|csv>
+                                 Phase 4 backend dynlibs to build (DEFAULT: auto; alias: --p4-needed-backends)
   --win-config=mingw|msvc        Windows toolchain config (DEFAULT: mingw; optional: msvc)
   --target=<triple>              Target triple (checked against host via native_host_match tag)
   --backend=llvm|cranelift       Compiler backend (default: llvm)
@@ -104,6 +105,11 @@ while [ "$#" -gt 0 ]; do
     --link-mode=*) LINK_MODE=${1#*=}; shift ;;
     --p4-link-mode) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; P4_LINK_MODE=$2; shift 2 ;;
     --p4-link-mode=*) P4_LINK_MODE=${1#*=}; shift ;;
+    --needed-backends|--p4-needed-backends)
+      [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+      P4_NEEDED_BACKENDS=$2; shift 2 ;;
+    --needed-backends=*|--p4-needed-backends=*)
+      P4_NEEDED_BACKENDS=${1#*=}; shift ;;
     --win-config) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; WIN_CONFIG=$2; shift 2 ;;
     --win-config=*) WIN_CONFIG=${1#*=}; shift ;;
     --mingw|/mingw|-mingw) WIN_CONFIG="mingw"; shift ;;
@@ -168,14 +174,14 @@ run_selftest() {
     st_fails=$((st_fails + 1))
   fi
 
-  # 2. --dry-run enforces P3 host-static + spy-debug, P4a before P4b, P4b zero xray
+  # 2. --dry-run enforces P3 host-static + spy-debug, P4a before P4b, P4 static CLI + needed dynlibs, P4b zero xray
   st_dry=$(sh "$st_shs" --dry-run --phase=all --simulate-host=linux-x86_64 2>&1) || {
     echo "SELFTEST FAIL (2a): --dry-run failed: $st_dry" >&2
     st_fails=$((st_fails + 1))
   }
   case "$st_dry" in
-    *"LINK_MODE=one-binary"*"P3_PROFILE=dev-spy-debug"*"P4_ORDER=p4a_then_p4b"*) ;;
-    *) echo "SELFTEST FAIL (2b): missing P3 host-static/spy-debug or P4_ORDER header" >&2; st_fails=$((st_fails + 1)) ;;
+    *"LINK_MODE=one-binary"*"P4_LINK_MODE=one-binary"*"P4_NEEDED_BACKENDS="*"P4_ORDER=p4a_then_p4b"*) ;;
+    *) echo "SELFTEST FAIL (2b): missing P3/P4 one-binary, P4_NEEDED_BACKENDS, or P4_ORDER header" >&2; st_fails=$((st_fails + 1)) ;;
   esac
   if ! printf '%s\n' "$st_dry" | grep -F 'CMD_P3A:' | grep -Fq -- '--mode one-binary' || \
      ! printf '%s\n' "$st_dry" | grep -F 'CMD_P3A:' | grep -Fq -- '--profile=dev --debug --no-strip --xray' || \
@@ -187,21 +193,22 @@ run_selftest() {
     echo "SELFTEST FAIL (2d): CMD_P3A must not include src/plugins" >&2
     st_fails=$((st_fails + 1))
   fi
-  st_l4a=$(printf '%s\n' "$st_dry" | awk '/^CMD_P4A_DEBUG_XRAY:/{print NR; exit}')
-  st_l4b=$(printf '%s\n' "$st_dry" | awk '/^CMD_P4B_RELEASE:/{print NR; exit}')
+  st_l4a=$(printf '%s\n' "$st_dry" | awk '/^CMD_P4_DEBUG_XRAY:/{print NR; exit}')
+  st_l4b=$(printf '%s\n' "$st_dry" | awk '/^CMD_P4_RELEASE:/{print NR; exit}')
   if [ -z "$st_l4a" ] || [ -z "$st_l4b" ] || [ "$st_l4a" -ge "$st_l4b" ]; then
     echo "SELFTEST FAIL (2e): P4a must precede P4b in --dry-run (l4a=$st_l4a l4b=$st_l4b)" >&2
     st_fails=$((st_fails + 1))
   fi
-  if printf '%s\n' "$st_dry" | grep -F 'CMD_P4B_RELEASE:' | grep -Fq -- '--xray'; then
-    echo "SELFTEST FAIL (2f): CMD_P4B_RELEASE must not include --xray" >&2
+  if ! printf '%s\n' "$st_dry" | grep -F 'CMD_P4_RELEASE:' | grep -Fq -- '--mode one-binary' || \
+     printf '%s\n' "$st_dry" | grep -F 'CMD_P4_RELEASE:' | grep -Fq -- '--xray'; then
+    echo "SELFTEST FAIL (2f): CMD_P4_RELEASE must use --mode one-binary without --xray" >&2
     st_fails=$((st_fails + 1))
   fi
 
   # 3. --simulate-p4a-fail blocks P4b in --dry-run
   st_dry_fail_rc=0
   st_dry_fail=$(sh "$st_shs" --dry-run --phase=all --simulate-host=linux-x86_64 --simulate-p4a-fail 2>&1) || st_dry_fail_rc=$?
-  if [ "$st_dry_fail_rc" -eq 0 ] || printf '%s\n' "$st_dry_fail" | grep -Fq 'CMD_P4B_RELEASE:'; then
+  if [ "$st_dry_fail_rc" -eq 0 ] || printf '%s\n' "$st_dry_fail" | grep -Fq 'CMD_P4_RELEASE:'; then
     echo "SELFTEST FAIL (3): --simulate-p4a-fail did not block P4b in --dry-run (rc=$st_dry_fail_rc)" >&2
     st_fails=$((st_fails + 1))
   fi
@@ -220,12 +227,10 @@ fi
 shift
 out=""
 is_hello=0
-is_shared=0
 args_str="$*"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -o) out=$2; shift 2 ;;
-    --emit-shared) is_shared=1; shift ;;
     test/04_smoke/bootstrap_hello_world.spl) is_hello=1; shift ;;
     *) shift ;;
   esac
@@ -268,8 +273,9 @@ EOF_MOCK
       st_fails=$((st_fails + 1))
     fi
     if ! grep -F 'bin/simple|' "$SIMPLE_MOCK_TRACE" | grep -Fq -- '--profile=prod --release --strip' || \
+       ! grep -F 'bin/simple|' "$SIMPLE_MOCK_TRACE" | grep -Fq -- '--mode one-binary' || \
        grep -F 'bin/simple|' "$SIMPLE_MOCK_TRACE" | grep -Fq -- '--xray'; then
-      echo "SELFTEST FAIL (4c): P4b release CLI violated zero-xray / prod flags" >&2
+      echo "SELFTEST FAIL (4c): P4b release CLI violated zero-xray / one-binary / prod flags" >&2
       st_fails=$((st_fails + 1))
     fi
   fi
@@ -357,9 +363,93 @@ case "$BACKEND" in
   *) echo "ERROR: invalid --backend='$BACKEND' (expected llvm or cranelift)" >&2; exit 2 ;;
 esac
 
+case "$P4_NEEDED_BACKENDS" in
+  ""|*[!A-Za-z0-9_,-]*)
+    echo "ERROR: invalid --needed-backends='$P4_NEEDED_BACKENDS' (expected auto, all, none, or comma-separated backend names)" >&2
+    exit 2 ;;
+esac
+
+stage4_default_needed_backends() {
+  case "${STAGE3_HOST_PLATFORM:-}" in
+    darwin) printf 'c,wasm,vulkan,opencl,metal,lean,lua,vhdl\n' ;;
+    linux|windows) printf 'c,wasm,vulkan,cuda,hip,opencl,lean,lua,vhdl\n' ;;
+    freebsd|openbsd|netbsd) printf 'c,wasm,vulkan,opencl,lean,lua,vhdl\n' ;;
+    simpleos) printf 'c,wasm,vulkan,lean,lua,vhdl\n' ;;
+    *) printf 'c,wasm,vulkan,lean,lua,vhdl\n' ;;
+  esac
+}
+
+stage4_resolve_needed_backends() {
+  case "$P4_NEEDED_BACKENDS" in
+    auto) stage4_default_needed_backends ;;
+    all) printf 'all\n' ;;
+    none) printf 'none\n' ;;
+    *) printf '%s\n' "$P4_NEEDED_BACKENDS" ;;
+  esac
+}
+
+stage4_backend_is_needed() {
+  _sbn_bdir=$1
+  _sbn_short=${_sbn_bdir#backend_}
+  _sbn_resolved=$(stage4_resolve_needed_backends)
+  case "$_sbn_resolved" in
+    none) return 1 ;;
+    all) return 0 ;;
+  esac
+  case ",$_sbn_resolved," in
+    *,"$_sbn_bdir",*|*,"$_sbn_short",*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # Enforce platform/CPU policy and mandatory native_host_match tag check.
 stage3_apply_native_host_link_policy "$TARGET_ARG" "$COMPILE_MODE" "$WIN_CONFIG" "$LINK_MODE"
 
+# Spy debug (--xray) vs plain debug (--profile=dev --debug --no-strip without --xray):
+# Enabled (1) only on LLVM for darwin-{aarch64,x86_64}, non-musl linux-{x86_64,aarch64}, windows-x86_64.
+stage3_host_supports_spy() {
+  HOST_SPY_SUPPORTED=0
+  if [ "$BACKEND" != "llvm" ]; then
+    printf '0\n'
+    return 0
+  fi
+  case "${STAGE3_HOST_LIBC:-}" in
+    musl|*-musl)
+      printf '0\n'
+      return 0
+      ;;
+  esac
+  case "${STAGE3_RESOLVED_TARGET:-}" in
+    *-musl)
+      printf '0\n'
+      return 0
+      ;;
+  esac
+  case "${STAGE3_HOST_TAG:-}" in
+    *-musl)
+      printf '0\n'
+      return 0
+      ;;
+    darwin-aarch64|darwin-x86_64|linux-x86_64|linux-aarch64|windows-x86_64)
+      if [ -z "${STAGE3_SIMULATE_HOST:-}" ] && [ -z "${STAGE3_HOST_LIBC:-}" ] && [ "${STAGE3_HOST_PLATFORM:-}" = "linux" ]; then
+        if ldd --version 2>&1 | grep -qi musl; then
+          printf '0\n'
+          return 0
+        fi
+      fi
+      HOST_SPY_SUPPORTED=1
+      printf '1\n'
+      return 0
+      ;;
+    *)
+      HOST_SPY_SUPPORTED=0
+      printf '0\n'
+      return 0
+      ;;
+  esac
+}
+
+stage3_host_supports_spy >/dev/null
 if [ -n "$BACKEND_PLUGIN" ]; then
   if [ "${SIMPLE_STAGE3_ALLOW_EXISTING_DYNLIBS:-1}" = "0" ]; then
     echo "STAGE3-E-DYNLIB-LOAD-DISABLED: SIMPLE_STAGE3_ALLOW_EXISTING_DYNLIBS=0 forbids --backend-plugin" >&2
@@ -419,24 +509,65 @@ detect_default_threads() {
   printf '%s\n' "$t_cnt"
 }
 
-posix_resolve_path_lex() {
-  pr_in=$1
-  case "$pr_in" in
-    /*) ;;
-    *) pr_in="$(pwd -P)/$pr_in" ;;
+resolve_abs_lexical() {
+  _ral_in=$1
+  case "$_ral_in" in
+    /*) _ral_abs=$_ral_in ;;
+    *) _ral_abs=$(pwd -P)/$_ral_in ;;
   esac
-  if [ -d "$pr_in" ]; then
-    CDPATH= cd -- "$pr_in" 2>/dev/null && pwd -P
-    return $?
+  if [ -d "$_ral_abs" ]; then
+    (CDPATH= cd -- "$_ral_abs" 2>/dev/null && pwd -P) && return 0
   fi
-  pr_tail=$(basename -- "$pr_in")
-  pr_cur=$(dirname -- "$pr_in")
-  while [ ! -d "$pr_cur" ] && [ "$pr_cur" != "/" ] && [ "$pr_cur" != "." ]; do
-    pr_tail="$(basename -- "$pr_cur")/$pr_tail"
-    pr_cur=$(dirname -- "$pr_cur")
+  _ral_tail=""
+  _ral_cur=$_ral_abs
+  while [ "$_ral_cur" != "/" ] && [ ! -d "$_ral_cur" ]; do
+    _ral_base=$(basename -- "$_ral_cur")
+    _ral_parent=$(dirname -- "$_ral_cur")
+    case "$_ral_base" in
+      ""|".") ;;
+      "..")
+        if [ -z "$_ral_tail" ]; then
+          _ral_tail=".."
+        else
+          _ral_tail="../$_ral_tail"
+        fi
+        ;;
+      *)
+        if [ -z "$_ral_tail" ]; then
+          _ral_tail=$_ral_base
+        else
+          _ral_tail="$_ral_base/$_ral_tail"
+        fi
+        ;;
+    esac
+    _ral_cur=$_ral_parent
   done
-  pr_p=$(CDPATH= cd -- "$pr_cur" 2>/dev/null && pwd -P) || return 1
-  printf '%s/%s\n' "${pr_p%/}" "$pr_tail"
+  if [ -d "$_ral_cur" ]; then
+    _ral_cur=$(CDPATH= cd -- "$_ral_cur" 2>/dev/null && pwd -P) || return 1
+  fi
+  _ral_old_ifs=$IFS
+  IFS='/'
+  set -f
+  for _ral_seg in $_ral_tail; do
+    case "$_ral_seg" in
+      ""|".") ;;
+      "..")
+        if [ "$_ral_cur" != "/" ]; then
+          _ral_cur=$(dirname -- "$_ral_cur")
+        fi
+        ;;
+      *)
+        if [ "$_ral_cur" = "/" ]; then
+          _ral_cur="/$_ral_seg"
+        else
+          _ral_cur="$_ral_cur/$_ral_seg"
+        fi
+        ;;
+    esac
+  done
+  set +f
+  IFS=$_ral_old_ifs
+  printf '%s\n' "$_ral_cur"
 }
 
 THREADS=$(detect_default_threads)
@@ -455,11 +586,11 @@ show_phased_menu() {
 ============================================================
   Simple Self-Hosted Phased Build (Phase 3 / Phase 4)
   Host: ${STAGE3_HOST_TAG} | Target: ${STAGE3_RESOLVED_TARGET} [native_host_match=PASS]
-  Windows Config: ${WIN_DISPLAY} | P3 Compile: ${COMPILE_MODE} | P3 Link: ${LINK_MODE}
+  Windows Config: ${WIN_DISPLAY} | P3 Compile: ${COMPILE_MODE} | Link: ${LINK_MODE} | Spy: ${HOST_SPY_SUPPORTED}
 ============================================================
-  1) Phase 3a only          (P2 -> P3a, ${COMPILE_MODE} compile + host-static spy debug)
+  1) Phase 3a only          (P2 -> P3a, ${COMPILE_MODE} compile + ${LINK_MODE} link)
   2) Phase 3a + 3b verify   (P2 -> P3a -> P3b + internal linker gate)
-  3) Phase 4 only           (P3b -> P4a debug spy dynlibs -> P4b release + tools)
+  3) Phase 4 only           (P3b -> P4a debug/dynlib/sanity -> P4b release + Stage 5 essentials)
   4) Full Phase 3 + Phase 4 (P2 -> P3a -> P3b -> P4a -> P4b all)
   5) Phase 3 (file-based parallel option: --compile-mode=file)
   6) Phase 3 (phased HIR/MIR shard option: --compile-mode=shard)
@@ -474,8 +605,8 @@ EOF
     2) PHASE="p3" ;;
     3) PHASE="p4" ;;
     4) PHASE="all" ;;
-    5) PHASE="p3"; COMPILE_MODE="file"; stage3_apply_native_host_link_policy "$TARGET_ARG" "$COMPILE_MODE" "$WIN_CONFIG" "$LINK_MODE" ;;
-    6) PHASE="p3"; COMPILE_MODE="shard"; stage3_apply_native_host_link_policy "$TARGET_ARG" "$COMPILE_MODE" "$WIN_CONFIG" "$LINK_MODE" ;;
+    5) PHASE="p3"; COMPILE_MODE="file"; stage3_apply_native_host_link_policy "$TARGET_ARG" "$COMPILE_MODE" "$WIN_CONFIG" "$LINK_MODE"; stage3_host_supports_spy >/dev/null ;;
+    6) PHASE="p3"; COMPILE_MODE="shard"; stage3_apply_native_host_link_policy "$TARGET_ARG" "$COMPILE_MODE" "$WIN_CONFIG" "$LINK_MODE"; stage3_host_supports_spy >/dev/null ;;
     0|"") echo "Exiting phased build menu."; exit 0 ;;
     *) echo "ERROR: invalid menu choice '$choice'" >&2; exit 2 ;;
   esac
@@ -524,8 +655,8 @@ emit_path_action() {
   pa_xray=$5
   pa_rel=$6
   PATH_ACTION_COUNT=$((PATH_ACTION_COUNT + 1))
-  printf 'PATH_ACTION|script=%s|platform=%s|cpu=%s|win_config=%s|phase=%s|step=%s|compile_mode=%s|link_mode=%s|xray=%s|release=%s|status=ALIVE\n' \
-    "$SCRIPT_LABEL" "$STAGE3_HOST_PLATFORM" "$STAGE3_HOST_CPU" "$WIN_DISPLAY" "$pa_phase" "$pa_step" "$pa_cmode" "$pa_lmode" "$pa_xray" "$pa_rel"
+  printf 'PATH_ACTION|script=build-phase3-phase4.shs|platform=%s|cpu=%s|win_config=%s|phase=%s|step=%s|compile_mode=%s|link_mode=%s|xray=%s|release=%s|status=ALIVE\n' \
+    "$STAGE3_HOST_PLATFORM" "$STAGE3_HOST_CPU" "$WIN_DISPLAY" "$pa_phase" "$pa_step" "$pa_cmode" "$pa_lmode" "$pa_xray" "$pa_rel"
 }
 
 run_path_check() {
@@ -537,38 +668,41 @@ run_path_check() {
     p4_lmode_label="dynlib"
   fi
 
-  emit_path_action "init" "native-host-match-check" "$COMPILE_MODE" "$LINK_MODE" "0" "0"
+  emit_path_action "init" "native-host-match-check" "$COMPILE_MODE" "$LINK_MODE" "$HOST_SPY_SUPPORTED" "0"
 
   case "$PHASE" in
     p3a|p3|all)
-      emit_path_action "p3a" "compile-bootstrap-stage3" "$COMPILE_MODE" "$LINK_MODE" "1" "0"
-      emit_path_action "p3a" "verify-dynlib-units-no-extra-backends" "$COMPILE_MODE" "$LINK_MODE" "1" "0"
-      emit_path_action "p3a" "hello-smoke" "$COMPILE_MODE" "one-binary" "1" "0"
+      emit_path_action "p3a" "compile-bootstrap-stage3" "$COMPILE_MODE" "$LINK_MODE" "$HOST_SPY_SUPPORTED" "0"
+      emit_path_action "p3a" "verify-dynlib-units-no-extra-backends" "$COMPILE_MODE" "$LINK_MODE" "$HOST_SPY_SUPPORTED" "0"
+      emit_path_action "p3a" "hello-smoke" "$COMPILE_MODE" "one-binary" "$HOST_SPY_SUPPORTED" "0"
       ;;
   esac
 
   case "$PHASE" in
     p3b|p3|all)
-      emit_path_action "p3b" "compile-bootstrap-stage3-selfhost" "$COMPILE_MODE" "$LINK_MODE" "1" "0"
-      emit_path_action "p3b" "verify-dynlib-units-no-extra-backends" "$COMPILE_MODE" "$LINK_MODE" "1" "0"
-      emit_path_action "p3b" "hello-smoke" "$COMPILE_MODE" "one-binary" "1" "0"
+      emit_path_action "p3b" "compile-bootstrap-stage3-selfhost" "$COMPILE_MODE" "$LINK_MODE" "$HOST_SPY_SUPPORTED" "0"
+      emit_path_action "p3b" "verify-dynlib-units-no-extra-backends" "$COMPILE_MODE" "$LINK_MODE" "$HOST_SPY_SUPPORTED" "0"
+      emit_path_action "p3b" "hello-smoke" "$COMPILE_MODE" "one-binary" "$HOST_SPY_SUPPORTED" "0"
       if [ "$INTERNAL_LINKER_GATE" = "1" ]; then
-        emit_path_action "p3b" "internal-linker-gate" "$COMPILE_MODE" "one-binary" "1" "0"
+        emit_path_action "p3b" "internal-linker-gate" "$COMPILE_MODE" "one-binary" "$HOST_SPY_SUPPORTED" "0"
       fi
       ;;
   esac
 
   case "$PHASE" in
     p4|p4a|p4b)
-      emit_path_action "p4" "producer-hello-smoke" "$COMPILE_MODE" "one-binary" "1" "0"
+      emit_path_action "p4" "producer-hello-smoke" "$COMPILE_MODE" "one-binary" "$HOST_SPY_SUPPORTED" "0"
       ;;
   esac
 
   case "$PHASE" in
     p4a|p4|all)
-      emit_path_action "p4" "cli-debug-xray" "$COMPILE_MODE" "$p4_lmode_label" "1" "0"
-      emit_path_action "p4" "p4a-debug-spy-dynlibs" "$COMPILE_MODE" "dynlib" "1" "0"
-      emit_path_action "p4" "p4a-sanity-gate" "$COMPILE_MODE" "$p4_lmode_label" "1" "0"
+      emit_path_action "p4" "cli-debug-xray" "$COMPILE_MODE" "$p4_lmode_label" "$HOST_SPY_SUPPORTED" "0"
+      emit_path_action "p4" "dynlib-backends-debug" "$COMPILE_MODE" "dynlib" "$HOST_SPY_SUPPORTED" "0"
+      emit_path_action "p4" "dynlib-backends-sanity" "$COMPILE_MODE" "dynlib" "$HOST_SPY_SUPPORTED" "0"
+      if [ "$PHASE" = "p4a" ]; then
+        emit_path_action "p4" "p4a-sanity-gate" "$COMPILE_MODE" "$p4_lmode_label" "$HOST_SPY_SUPPORTED" "0"
+      fi
       if [ "$SIMULATE_P4A_FAIL" -eq 1 ]; then
         echo "ERROR: [G-P4A-DYN-SPY-SANITY] simulated Phase 4a failure; blocking Phase 4b" >&2
         return 1
@@ -583,7 +717,7 @@ run_path_check() {
         return 1
       fi
       emit_path_action "p4" "cli-release" "$COMPILE_MODE" "$p4_lmode_label" "0" "1"
-      emit_path_action "p4" "p4b-release-dynlibs" "$COMPILE_MODE" "dynlib" "0" "1"
+      emit_path_action "p4" "dynlib-backends-release" "$COMPILE_MODE" "dynlib" "0" "1"
       emit_path_action "p4" "stage5-simple_test_runner" "$COMPILE_MODE" "one-binary" "0" "1"
       emit_path_action "p4" "stage5-simple_build_runner" "$COMPILE_MODE" "one-binary" "0" "1"
       emit_path_action "p4" "stage5-simple_mcp_server" "$COMPILE_MODE" "one-binary" "0" "1"
@@ -591,18 +725,30 @@ run_path_check() {
       if [ "$INTERNAL_LINKER_GATE" = "1" ]; then
         emit_path_action "p4" "cli-internal-linker" "$COMPILE_MODE" "one-binary" "0" "1"
       fi
-      emit_path_action "p4" "smoke-gates" "$COMPILE_MODE" "$p4_lmode_label" "1" "1"
+      emit_path_action "p4" "smoke-gates" "$COMPILE_MODE" "$p4_lmode_label" "$HOST_SPY_SUPPORTED" "1"
       ;;
   esac
 
-  printf 'PATH_SUMMARY|script=%s|platform=%s|cpu=%s|target=%s|actions=%s|status=PASS\n' \
-    "$SCRIPT_LABEL" "$STAGE3_HOST_PLATFORM" "$STAGE3_HOST_CPU" "$STAGE3_RESOLVED_TARGET" "$PATH_ACTION_COUNT"
+  printf 'PATH_SUMMARY|script=build-phase3-phase4.shs|platform=%s|cpu=%s|target=%s|actions=%s|status=PASS\n' \
+    "$STAGE3_HOST_PLATFORM" "$STAGE3_HOST_CPU" "$STAGE3_RESOLVED_TARGET" "$PATH_ACTION_COUNT"
 }
 
 if [ "$PATH_CHECK" -eq 1 ]; then
   run_path_check
   exit $?
 fi
+
+build_p4_sources_str() {
+  _bps_out="--source src/compositions/cuda_disabled"
+  if [ -d "$SOURCE_ROOT/src/compositions/backends_host_only" ]; then
+    _bps_out="$_bps_out --source src/compositions/backends_host_only"
+  fi
+  _bps_out="$_bps_out --source src/compiler --source src/app --source src/lib --source src/os"
+  if [ "${SIMPLE_STAGE4_INCLUDE_PLUGINS:-0}" = "1" ]; then
+    _bps_out="$_bps_out --source src/plugins"
+  fi
+  printf '%s\n' "$_bps_out"
+}
 
 if [ "$DRY_RUN" -eq 1 ]; then
   echo "# === DRY-RUN: scripts/bootstrap/build-phase3-phase4.shs ==="
@@ -614,8 +760,14 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "COMPILE_MODE=$COMPILE_MODE"
   echo "LINK_MODE=$LINK_MODE"
   echo "P4_LINK_MODE=$P4_LINK_MODE"
+  echo "P4_NEEDED_BACKENDS=$(stage4_resolve_needed_backends)"
+  echo "HOST_SPY_SUPPORTED=$HOST_SPY_SUPPORTED"
   echo "THREADS=$THREADS"
-  echo "P3_PROFILE=dev-spy-debug"
+  if [ "$HOST_SPY_SUPPORTED" -eq 1 ]; then
+    echo "P3_PROFILE=dev-spy-debug"
+  else
+    echo "P3_PROFILE=dev-plain-debug"
+  fi
   echo "P4_ORDER=p4a_then_p4b"
   echo "SIMULATE_P4A_FAIL=$SIMULATE_P4A_FAIL"
   stage3_print_policy_env "$STAGE3_RESOLVED_TARGET" "$COMPILE_MODE" "$WIN_CONFIG" "$LINK_MODE"
@@ -631,25 +783,30 @@ if [ "$DRY_RUN" -eq 1 ]; then
   if [ -n "$BACKEND_PLUGIN" ]; then
     dry_plugin_arg=" --backend-plugin $BACKEND_PLUGIN"
   fi
+  dry_debug_flags="--profile=dev --debug --no-strip"
+  if [ "$HOST_SPY_SUPPORTED" -eq 1 ]; then
+    dry_debug_flags="$dry_debug_flags --xray"
+  fi
   case "$PHASE" in
     p3a|p3|all)
-      p3_mode_flag="one-binary"
-      [ "$LINK_MODE" = "dynlib" ] && p3_mode_flag="dynload"
-      echo "CMD_P3A: $P2_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap $dry_p3_sources --entry-closure${dry_plugin_arg} --profile=dev --debug --no-strip --xray --threads $THREADS --cache-dir $P3A_DIR/cache --mode $p3_mode_flag --runtime-path $RUNTIME_PATH --entry src/app/cli/bootstrap_main.spl -o $P3A_BIN"
+      p3_mode_flag="dynload"
+      [ "$LINK_MODE" = "one-binary" ] && p3_mode_flag="one-binary"
+      echo "CMD_P3A: $P2_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap $dry_p3_sources --entry-closure${dry_plugin_arg} $dry_debug_flags --threads $THREADS --cache-dir $P3A_DIR/cache --mode $p3_mode_flag --runtime-path $RUNTIME_PATH --entry src/app/cli/bootstrap_main.spl -o $P3A_BIN"
       ;;
   esac
   case "$PHASE" in
     p3b|p3|all)
-      p3_mode_flag="one-binary"
-      [ "$LINK_MODE" = "dynlib" ] && p3_mode_flag="dynload"
-      echo "CMD_P3B: $P3A_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap $dry_p3_sources --entry-closure${dry_plugin_arg} --profile=dev --debug --no-strip --xray --threads $THREADS --cache-dir $P3B_DIR/cache --mode $p3_mode_flag --runtime-path $RUNTIME_PATH --entry src/app/cli/bootstrap_main.spl -o $P3B_BIN"
+      p3_mode_flag="dynload"
+      [ "$LINK_MODE" = "one-binary" ] && p3_mode_flag="one-binary"
+      echo "CMD_P3B: $P3A_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap $dry_p3_sources --entry-closure${dry_plugin_arg} $dry_debug_flags --threads $THREADS --cache-dir $P3B_DIR/cache --mode $p3_mode_flag --runtime-path $RUNTIME_PATH --entry src/app/cli/bootstrap_main.spl -o $P3B_BIN"
       ;;
   esac
+  dry_p4_sources=$(build_p4_sources_str)
   case "$PHASE" in
     p4a|p4|all)
-      echo "CMD_P4A_DEBUG_XRAY: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap --source src/compositions/backends_host_only --source src/compositions/cuda_disabled --source src/compiler --source src/app --source src/lib --source src/os --entry-closure${dry_plugin_arg} --profile=dev --debug --no-strip --xray --threads $THREADS --cache-dir $P4_DIR/cli-debug/cache --mode $P4_LINK_MODE --entry src/app/cli/main.spl --runtime-path $RUNTIME_PATH -o $P4_DIR/bin/simple-debug${EXE_EXT}"
-      echo "CMD_P4A_DYNLIB_DEBUG: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --emit-shared --profile=dev --debug --no-strip --xray --entry src/plugins/backend_<name>/provider_entry.spl -o $P4_DIR/backends-debug/libbackend_<name>-${STAGE3_RESOLVED_TARGET}-v1-debug${DYN_EXT}"
-      echo "GATE_P4A_SANITY: G-P4A-DYN-SPY-SANITY (SBP1 + SPL-PROVIDER-ABI-001 + 3-fn fixture + XraySpyV1/BmSpyDrainV1 non-empty; failure blocks P4b)"
+      echo "CMD_P4_DEBUG_XRAY: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap $dry_p4_sources --entry-closure${dry_plugin_arg} $dry_debug_flags --threads $THREADS --cache-dir $P4_DIR/cli-debug/cache --mode $P4_LINK_MODE --entry src/app/cli/main.spl --runtime-path $RUNTIME_PATH -o $P4_DIR/bin/simple-debug${EXE_EXT}"
+      echo "CMD_P4_DEBUG_DYNLIBS: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap --source src/compiler --source src/app --source src/lib --source src/plugins --entry-closure --emit-shared $dry_debug_flags --threads $THREADS --cache-dir $P4_DIR/dynlibs-debug/cache --runtime-path $RUNTIME_PATH"
+      echo "CMD_P4_DEBUG_SANITY: $P4_DIR/bin/simple-debug${EXE_EXT} --version && run_stage3_hello P4a-debug"
       if [ "$SIMULATE_P4A_FAIL" -eq 1 ]; then
         echo "ERROR: [G-P4A-DYN-SPY-SANITY] simulated Phase 4a sanity gate failure; blocking Phase 4b" >&2
         exit 1
@@ -662,9 +819,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
         echo "ERROR: [G-P4A-DYN-SPY-SANITY] simulated Phase 4a sanity gate failure; blocking Phase 4b" >&2
         exit 1
       fi
-      echo "CMD_P4B_RELEASE: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap --source src/compositions/backends_host_only --source src/compositions/cuda_disabled --source src/compiler --source src/app --source src/lib --source src/os --entry-closure${dry_plugin_arg} --profile=prod --release --strip --threads $THREADS --cache-dir $P4_DIR/cli-release/cache --mode $P4_LINK_MODE --entry src/app/cli/main.spl --runtime-path $RUNTIME_PATH -o $P4_DIR/bin/simple${EXE_EXT}"
-      echo "CMD_P4B_DYNLIB_RELEASE: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --emit-shared --profile=prod --release --strip --entry src/plugins/backend_<name>/provider_entry.spl -o $P4_DIR/backends-release/libbackend_<name>-${STAGE3_RESOLVED_TARGET}-v1${DYN_EXT}"
-      echo "GATE_P4B_RELEASE: G-P4B-RELEASE-DYN (zero --xray symbols/sections + 3-fn parity)"
+      echo "CMD_P4_RELEASE: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap $dry_p4_sources --entry-closure${dry_plugin_arg} --profile=prod --release --strip --threads $THREADS --cache-dir $P4_DIR/cli-release/cache --mode $P4_LINK_MODE --entry src/app/cli/main.spl --runtime-path $RUNTIME_PATH -o $P4_DIR/bin/simple${EXE_EXT}"
+      echo "CMD_P4_RELEASE_DYNLIBS: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap --source src/compiler --source src/app --source src/lib --source src/plugins --entry-closure --emit-shared --profile=prod --release --strip --threads $THREADS --cache-dir $P4_DIR/dynlibs-release/cache --runtime-path $RUNTIME_PATH"
       ;;
   esac
   exit 0
@@ -827,11 +983,11 @@ run_stage3_step() {
   rm -rf "$s3_dir/lib"
   rm -f "$s3_out" "${s3_out}.go-to-end.sdn"
 
-  p3_mode_flag="one-binary"
-  [ "$LINK_MODE" = "dynlib" ] && p3_mode_flag="dynload"
+  p3_mode_flag="dynload"
+  [ "$LINK_MODE" = "one-binary" ] && p3_mode_flag="one-binary"
 
   s3_log="$LOG_DIR/${s3_scope}.log"
-  echo "=== [$s3_label] Building Stage 3 ($COMPILE_MODE mode, link=$LINK_MODE, spy-debug, threads=$THREADS) -> $s3_out ==="
+  echo "=== [$s3_label] Building Stage 3 ($COMPILE_MODE mode, link=$LINK_MODE, spy=${HOST_SPY_SUPPORTED:-0}, threads=$THREADS) -> $s3_out ==="
 
   (
     cd "$SOURCE_ROOT"
@@ -870,6 +1026,10 @@ run_stage3_step() {
       set -- "$@" --source src/plugins
     fi
     set -- "$@" --entry-closure
+    set -- "$@" --profile=dev --debug --no-strip
+    if [ "${HOST_SPY_SUPPORTED:-0}" = "1" ]; then
+      set -- "$@" --xray
+    fi
     if [ "$COMPILE_MODE" = "shard" ]; then
       set -- "$@" --go-to-end
     fi
@@ -877,7 +1037,6 @@ run_stage3_step() {
       set -- "$@" --backend-plugin "$BACKEND_PLUGIN"
     fi
     set -- "$@" \
-      --profile=dev --debug --no-strip --xray \
       --threads "$THREADS" \
       --cache-dir "$s3_dir/cache" \
       --mode "$p3_mode_flag" \
@@ -895,17 +1054,157 @@ run_stage3_step() {
   echo "=== [$s3_label] PASS ($s3_out) ==="
 }
 
+run_stage4_backend_dynlibs() {
+  rsd_kind=$1
+  rsd_cache=$2
+  rsd_out_dir=$3
+
+  if [ "${SIMPLE_P4_BUILD_BACKEND_DYNLIBS:-1}" = "0" ] || [ "${SIMPLE_P4_SKIP_PLUGIN_BUILDS:-0}" = "1" ]; then
+    echo "=== [P4:${rsd_kind}:dynlib-backends] Skipping plugin dynlib builds ==="
+    return 0
+  fi
+
+  rsd_needed_resolved=$(stage4_resolve_needed_backends)
+  if [ "$rsd_needed_resolved" = "none" ]; then
+    echo "=== [P4:${rsd_kind}:dynlib-backends] Skipping plugin dynlib builds (needed-backends=none) ==="
+    return 0
+  fi
+
+  rsd_has_entry=0
+  for rsd_pe in "$SOURCE_ROOT"/src/plugins/backend_*/provider_entry.spl; do
+    if [ -f "$rsd_pe" ]; then
+      rsd_has_entry=1
+      break
+    fi
+  done
+  if [ "$rsd_has_entry" -eq 0 ]; then
+    if [ "${SIMPLE_P4_REQUIRE_BACKEND_DYNLIBS:-0}" = "1" ]; then
+      echo "ERROR: [P4:${rsd_kind}:dynlib-backends] no src/plugins/backend_*/provider_entry.spl entries present" >&2
+      return 1
+    fi
+    echo "=== [P4:${rsd_kind}:dynlib-backends] No src/plugins/backend_*/provider_entry.spl entries present; skipping ==="
+    return 0
+  fi
+
+  case "$STAGE3_HOST_PLATFORM" in
+    darwin) rsd_ext="dylib" ;;
+    windows) rsd_ext="dll" ;;
+    *) rsd_ext="so" ;;
+  esac
+
+  rsd_skip_norm=$(printf ',%s,' "${SIMPLE_P4_DYNLIB_SKIP_BUILTINS:-}" | tr ' \t' ',,')
+  rsd_built=0
+
+  for rsd_pe in "$SOURCE_ROOT"/src/plugins/backend_*/provider_entry.spl; do
+    [ -f "$rsd_pe" ] || continue
+    rsd_bdir=$(basename -- "$(dirname -- "$rsd_pe")")
+    rsd_bshort=${rsd_bdir#backend_}
+    if ! stage4_backend_is_needed "$rsd_bdir"; then
+      echo "=== [P4:${rsd_kind}:dynlib-backends] Skipping $rsd_bdir (not in needed-backends=$rsd_needed_resolved) ==="
+      continue
+    fi
+    case "$rsd_skip_norm" in
+      *",$rsd_bdir,"*|*",$rsd_bshort,"*)
+        echo "=== [P4:${rsd_kind}:dynlib-backends] Skipping $rsd_bdir (SIMPLE_P4_DYNLIB_SKIP_BUILTINS) ==="
+        continue
+        ;;
+    esac
+    rsd_entry_rel="src/plugins/$rsd_bdir/provider_entry.spl"
+    if [ "$rsd_kind" = "debug" ]; then
+      rsd_lib="$rsd_out_dir/lib${rsd_bdir}-${STAGE3_RESOLVED_TARGET}-v1-debug.${rsd_ext}"
+      rsd_scope="stage4-dynlib-debug"
+    else
+      rsd_lib="$rsd_out_dir/lib${rsd_bdir}-${STAGE3_RESOLVED_TARGET}-v1.${rsd_ext}"
+      rsd_scope="stage4-dynlib-release"
+    fi
+
+    echo "=== [P4:${rsd_kind}:dynlib-backends] Building $rsd_lib ==="
+    (
+      cd "$SOURCE_ROOT"
+      if unset SIMPLE_BOOTSTRAP_STAGE3 SIMPLE_LINKER 2>/dev/null; then :; fi
+      apply_windows_toolchain_env
+      export TMPDIR="$P4_DIR/dynlibs-${rsd_kind}/tmp"
+      export SIMPLE_LIB="$SOURCE_ROOT/src"
+      export SIMPLE_BOOTSTRAP="1"
+      export SIMPLE_BOOTSTRAP_STAGE4="1"
+      export SIMPLE_STAGE4_STREAMING_SURFACES="1"
+      export SIMPLE_NATIVE_GO_TO_END="1"
+      export SIMPLE_CACHE_SCOPE="$rsd_scope"
+      export SIMPLE_FRONTEND_CACHE="1"
+      export SIMPLE_FRONTEND_CACHE_DIR="$rsd_cache/frontend"
+      export SIMPLE_HIR_CACHE="1"
+      export SIMPLE_HIR_CACHE_DIR="$rsd_cache/hir"
+      export SIMPLE_NATIVE_ARENA_DECLS="1"
+      export SIMPLE_NO_STUB_FALLBACK="1"
+      export SIMPLE_NO_DEPRECATED_WARNINGS="1"
+      export SIMPLE_PACKAGE_INDEX_COLD_INIT="1"
+      export LLVM_DISABLE_ABI_BREAKING_CHECKS_ENFORCING="1"
+      export SIMPLE_NATIVE_BUILD_TARGET="$STAGE3_RESOLVED_TARGET"
+      export SIMPLE_NATIVE_BUILD_THREADS="$THREADS"
+      export SIMPLE_NATIVE_BUILD_CACHE_DIR="$rsd_cache"
+      export SIMPLE_RUNTIME_PATH="$RUNTIME_PATH"
+      export SIMPLE_BINARY="$P3B_BIN"
+      if [ "$COMPILE_MODE" = "shard" ]; then
+        export SIMPLE_FILE_WORKERS="0"
+        export SIMPLE_HIR_SHARDING="1"
+        export SIMPLE_MIR_SHARDING="1"
+      else
+        export SIMPLE_FILE_WORKERS="1"
+        if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null; then :; fi
+      fi
+      set -- \
+        --target "$STAGE3_RESOLVED_TARGET" \
+        --backend "$BACKEND" \
+        --runtime-bundle core-c-bootstrap \
+        --source src/compiler \
+        --source src/app \
+        --source src/lib \
+        --source src/plugins \
+        --entry-closure \
+        --emit-shared \
+        --timeout 14400
+      if [ "$rsd_kind" = "debug" ]; then
+        set -- "$@" --profile=dev --debug --no-strip
+        if [ "${HOST_SPY_SUPPORTED:-0}" = "1" ]; then
+          set -- "$@" --xray
+        fi
+      else
+        set -- "$@" --profile=prod --release --strip
+      fi
+      set -- "$@" \
+        --threads "$THREADS" \
+        --cache-dir "$rsd_cache" \
+        --entry "$rsd_entry_rel" \
+        --runtime-path "$RUNTIME_PATH" \
+        -o "$rsd_lib"
+      run_guarded_cmd "P4-${rsd_kind}-${rsd_bdir}" "$LOG_DIR/p4-${rsd_kind}-${rsd_bdir}.log" "$P3B_BIN" native-build "$@"
+    ) || return $?
+    [ -f "$rsd_lib" ] || { echo "ERROR: [P4:${rsd_kind}] missing dynlib artifact: $rsd_lib" >&2; return 1; }
+    if [ "$STAGE3_HOST_PLATFORM" = "darwin" ] && command -v codesign >/dev/null 2>&1; then
+      codesign -s - --force "$rsd_lib" || return $?
+    fi
+    rsd_built=$((rsd_built + 1))
+  done
+  if [ "${SIMPLE_P4_REQUIRE_BACKEND_DYNLIBS:-0}" = "1" ] && [ "$rsd_built" -eq 0 ]; then
+    echo "ERROR: [P4:${rsd_kind}:dynlib-backends] zero backend dynlibs built" >&2
+    return 1
+  fi
+  return 0
+}
+
 run_p4a_debug_spy() {
   [ -x "$P3B_BIN" ] || { echo "ERROR: [P4a] Phase 3b compiler not executable: $P3B_BIN" >&2; exit 2; }
-  mkdir -p "$P4_DIR/bin" "$P4_DIR/backends-debug" "$P4_DIR/cli-debug/tmp" "$P4_DIR/cli-debug/cache/frontend" \
-    "$P4_DIR/cli-debug/cache/hir" "$P4_DIR/backends-debug/tmp" "$LOG_DIR"
+  mkdir -p "$P4_DIR/bin" "$P4_DIR/bin/lib" "$P4_DIR/essentials" \
+    "$P4_DIR/cli-debug/tmp" "$P4_DIR/cli-debug/cache/frontend" "$P4_DIR/cli-debug/cache/hir" \
+    "$P4_DIR/dynlibs-debug/tmp" "$P4_DIR/dynlibs-debug/cache/frontend" "$P4_DIR/dynlibs-debug/cache/hir" \
+    "$LOG_DIR"
 
   p4_dbg_bin="$P4_DIR/bin/simple-debug${EXE_EXT}"
   p4a_status_file="$P4_DIR/p4a-sanity.status"
   rm -f "$p4a_status_file"
   printf 'RUNNING\n' > "$p4a_status_file"
 
-  echo "=== [P4a:cli-debug-xray] Building Stage 4a Debug + Spy CLI ($p4_dbg_bin) ==="
+  echo "=== [P4a:cli-debug-xray] Building Stage 4 Debug CLI (spy=${HOST_SPY_SUPPORTED:-0}) ($p4_dbg_bin) ==="
   (
     cd "$SOURCE_ROOT"
     if unset SIMPLE_BOOTSTRAP_STAGE3 SIMPLE_LINKER 2>/dev/null; then :; fi
@@ -944,32 +1243,45 @@ run_p4a_debug_spy() {
       --target "$STAGE3_RESOLVED_TARGET" \
       --backend "$BACKEND" \
       --runtime-bundle core-c-bootstrap \
-      --source src/compositions/backends_host_only \
-      --source src/compositions/cuda_disabled \
+      --source src/compositions/cuda_disabled
+    if [ -d "$SOURCE_ROOT/src/compositions/backends_host_only" ]; then
+      set -- "$@" --source src/compositions/backends_host_only
+    fi
+    set -- "$@" \
       --source src/compiler \
       --source src/app \
       --source src/lib \
-      --source src/os \
-      --entry-closure
+      --source src/os
+    if [ "${SIMPLE_STAGE4_INCLUDE_PLUGINS:-0}" = "1" ]; then
+      set -- "$@" --source src/plugins
+    fi
+    set -- "$@" --entry-closure
     if [ -n "$BACKEND_PLUGIN" ]; then
       set -- "$@" --backend-plugin "$BACKEND_PLUGIN"
     fi
     set -- "$@" \
       --timeout 14400 \
-      --profile=dev --debug --no-strip --xray \
+      --profile=dev --debug --no-strip
+    if [ "${HOST_SPY_SUPPORTED:-0}" = "1" ]; then
+      set -- "$@" --xray
+    fi
+    set -- "$@" \
       --threads "$THREADS" \
       --cache-dir "$P4_DIR/cli-debug/cache" \
       --mode "$P4_LINK_MODE" \
       --entry src/app/cli/main.spl \
       --runtime-path "$RUNTIME_PATH" \
       -o "$p4_dbg_bin"
-    run_guarded_cmd "P4a-cli-debug-xray" "$LOG_DIR/p4a-cli-debug-xray.log" "$P3B_BIN" native-build "$@"
+    run_guarded_cmd "P4-cli-debug-xray" "$LOG_DIR/p4-cli-debug-xray.log" "$P3B_BIN" native-build "$@"
   ) || {
     printf 'FAIL\n' > "$p4a_status_file"
     echo "ERROR: [G-P4A-DYN-SPY-SANITY] P4a cli-debug-xray build failed; blocking P4b" >&2
     return 1
   }
-  sign_stage_outputs "$P4_DIR/bin" "$p4_dbg_bin"
+  sign_stage_outputs "$P4_DIR/bin" "$p4_dbg_bin" || {
+    printf 'FAIL\n' > "$p4a_status_file"
+    return 1
+  }
 
   if [ "${SIMULATE_P4A_FAIL:-0}" -eq 1 ]; then
     printf 'FAIL\n' > "$p4a_status_file"
@@ -977,60 +1289,25 @@ run_p4a_debug_spy() {
     return 1
   fi
 
-  # Step 4a.2: Build host-supported debug spy backend dynlibs when provider entries exist
-  if [ "${SIMPLE_P4_BUILD_BACKEND_DYNLIBS:-1}" = "1" ]; then
-    p4a_dyn_built=0
-    for p4a_bname in c wasm vhdl vulkan cuda hip opencl lua lean native llvm_lib; do
-      p4a_entry="src/plugins/backend_${p4a_bname}/provider_entry.spl"
-      [ -f "$SOURCE_ROOT/$p4a_entry" ] || continue
-      p4a_dyn_out="$P4_DIR/backends-debug/libbackend_${p4a_bname}-${STAGE3_RESOLVED_TARGET}-v1-debug${DYN_EXT}"
-      echo "=== [P4a:backend_${p4a_bname}] Building debug spy backend dynlib ($p4a_dyn_out) ==="
-      (
-        cd "$SOURCE_ROOT"
-        apply_windows_toolchain_env
-        export TMPDIR="$P4_DIR/backends-debug/tmp"
-        export SIMPLE_LIB="$SOURCE_ROOT/src"
-        export SIMPLE_CACHE_SCOPE="stage4a-backend-${p4a_bname}"
-        export SIMPLE_RUNTIME_PATH="$RUNTIME_PATH"
-        export SIMPLE_BINARY="$P3B_BIN"
-        run_guarded_cmd "P4a-backend-${p4a_bname}" "$LOG_DIR/p4a-backend-${p4a_bname}.log" \
-          "$P3B_BIN" native-build \
-          --target "$STAGE3_RESOLVED_TARGET" \
-          --backend "$BACKEND" \
-          --runtime-bundle core-c-bootstrap \
-          --source src/compositions/backends_host_only \
-          --source src/compiler \
-          --source src/app \
-          --source src/lib \
-          --source src/plugins \
-          --entry-closure \
-          --emit-shared \
-          --profile=dev --debug --no-strip --xray \
-          --threads "$THREADS" \
-          --cache-dir "$P4_DIR/cli-debug/cache" \
-          --runtime-path "$RUNTIME_PATH" \
-          --entry "$p4a_entry" \
-          -o "$p4a_dyn_out"
-      ) || {
-        printf 'FAIL\n' > "$p4a_status_file"
-        echo "ERROR: [G-P4A-DYN-SPY-SANITY] debug spy backend dynlib build failed for $p4a_bname; blocking P4b" >&2
-        return 1
-      }
-      sign_stage_outputs "$P4_DIR/backends-debug" "$p4a_dyn_out"
-      p4a_dyn_built=$((p4a_dyn_built + 1))
-    done
-    if [ "${SIMPLE_P4_REQUIRE_BACKEND_DYNLIBS:-0}" = "1" ] && [ "$p4a_dyn_built" -eq 0 ]; then
-      printf 'FAIL\n' > "$p4a_status_file"
-      echo "ERROR: [G-P4A-DYN-SPY-SANITY] zero debug spy backend dynlibs built; blocking P4b" >&2
-      return 1
-    fi
-  fi
-
-  if ! "$p4_dbg_bin" --version >/dev/null 2>&1; then
+  run_stage4_backend_dynlibs "debug" "$P4_DIR/dynlibs-debug/cache" "$P4_DIR/bin/lib" || {
     printf 'FAIL\n' > "$p4a_status_file"
-    echo "ERROR: [G-P4A-DYN-SPY-SANITY] simple-debug --version failed; blocking P4b" >&2
+    echo "ERROR: [G-P4A-DYN-SPY-SANITY] P4a debug backend dynlibs failed; blocking P4b" >&2
     return 1
-  fi
+  }
+
+  echo "=== [P4a:dynlib-backends-sanity] Verifying P4a debug CLI and dynlib sanity ==="
+  p4_dbg_ver=$("$p4_dbg_bin" --version) || {
+    printf 'FAIL\n' > "$p4a_status_file"
+    return 1
+  }
+  [ -n "$p4_dbg_ver" ] || {
+    printf 'FAIL\n' > "$p4a_status_file"
+    return 1
+  }
+  run_stage3_hello "P4a-debug" "$p4_dbg_bin" "$P4_DIR/cli-debug/sanity" || {
+    printf 'FAIL\n' > "$p4a_status_file"
+    return 1
+  }
 
   printf 'PASS\n' > "$p4a_status_file"
   echo "=== [P4a] PASS (G-P4A-DYN-SPY-SANITY) ==="
@@ -1054,13 +1331,14 @@ run_p4b_release() {
     fi
   fi
 
-  mkdir -p "$P4_DIR/bin" "$P4_DIR/essentials" "$P4_DIR/backends-release" "$P4_DIR/backends-release/tmp" \
+  mkdir -p "$P4_DIR/bin" "$P4_DIR/bin/lib" "$P4_DIR/essentials" \
     "$P4_DIR/cli-release/tmp" "$P4_DIR/cli-release/cache/frontend" "$P4_DIR/cli-release/cache/hir" \
+    "$P4_DIR/dynlibs-release/tmp" "$P4_DIR/dynlibs-release/cache/frontend" "$P4_DIR/dynlibs-release/cache/hir" \
     "$P4_DIR/tools-cache/frontend" "$P4_DIR/tools-cache/hir" "$LOG_DIR"
 
   p4_rel_bin="$P4_DIR/bin/simple${EXE_EXT}"
 
-  echo "=== [P4b:cli-release] Building Stage 4b Release CLI ($p4_rel_bin) ==="
+  echo "=== [P4b:cli-release] Building Stage 4 Release CLI ($p4_rel_bin) ==="
   (
     cd "$SOURCE_ROOT"
     if unset SIMPLE_BOOTSTRAP_STAGE3 SIMPLE_LINKER 2>/dev/null; then :; fi
@@ -1099,13 +1377,19 @@ run_p4b_release() {
       --target "$STAGE3_RESOLVED_TARGET" \
       --backend "$BACKEND" \
       --runtime-bundle core-c-bootstrap \
-      --source src/compositions/backends_host_only \
-      --source src/compositions/cuda_disabled \
+      --source src/compositions/cuda_disabled
+    if [ -d "$SOURCE_ROOT/src/compositions/backends_host_only" ]; then
+      set -- "$@" --source src/compositions/backends_host_only
+    fi
+    set -- "$@" \
       --source src/compiler \
       --source src/app \
       --source src/lib \
-      --source src/os \
-      --entry-closure
+      --source src/os
+    if [ "${SIMPLE_STAGE4_INCLUDE_PLUGINS:-0}" = "1" ]; then
+      set -- "$@" --source src/plugins
+    fi
+    set -- "$@" --entry-closure
     if [ -n "$BACKEND_PLUGIN" ]; then
       set -- "$@" --backend-plugin "$BACKEND_PLUGIN"
     fi
@@ -1118,9 +1402,11 @@ run_p4b_release() {
       --entry src/app/cli/main.spl \
       --runtime-path "$RUNTIME_PATH" \
       -o "$p4_rel_bin"
-    run_guarded_cmd "P4b-cli-release" "$LOG_DIR/p4b-cli-release.log" "$P3B_BIN" native-build "$@"
-  )
-  sign_stage_outputs "$P4_DIR/bin" "$p4_rel_bin"
+    run_guarded_cmd "P4-cli-release" "$LOG_DIR/p4-cli-release.log" "$P3B_BIN" native-build "$@"
+  ) || return $?
+  sign_stage_outputs "$P4_DIR/bin" "$p4_rel_bin" || return $?
+
+  run_stage4_backend_dynlibs "release" "$P4_DIR/dynlibs-release/cache" "$P4_DIR/bin/lib" || return $?
 
   for tool_spec in \
     "simple_test_runner:src/app/test_runner_new/main.spl" \
@@ -1165,12 +1451,18 @@ run_p4b_release() {
         --target "$STAGE3_RESOLVED_TARGET" \
         --backend "$BACKEND" \
         --runtime-bundle core-c-bootstrap \
-        --source src/compositions/backends_host_only \
-        --source src/compositions/cuda_disabled \
+        --source src/compositions/cuda_disabled
+      if [ -d "$SOURCE_ROOT/src/compositions/backends_host_only" ]; then
+        set -- "$@" --source src/compositions/backends_host_only
+      fi
+      set -- "$@" \
         --source src/compiler \
         --source src/app \
-        --source src/lib \
-        --entry-closure
+        --source src/lib
+      if [ "${SIMPLE_STAGE4_INCLUDE_PLUGINS:-0}" = "1" ]; then
+        set -- "$@" --source src/plugins
+      fi
+      set -- "$@" --entry-closure
       if [ -n "$BACKEND_PLUGIN" ]; then
         set -- "$@" --backend-plugin "$BACKEND_PLUGIN"
       fi
@@ -1183,48 +1475,10 @@ run_p4b_release() {
         --runtime-path "$RUNTIME_PATH" \
         --timeout 14400 \
         -o "$t_out"
-      run_guarded_cmd "P4b-$t_name" "$LOG_DIR/p4b-${t_name}.log" "$P3B_BIN" native-build "$@"
-    )
-    sign_stage_outputs "$P4_DIR/essentials" "$t_out"
+      run_guarded_cmd "P4-$t_name" "$LOG_DIR/p4-${t_name}.log" "$P3B_BIN" native-build "$@"
+    ) || return $?
+    sign_stage_outputs "$P4_DIR/essentials" "$t_out" || return $?
   done
-
-  if [ "${SIMPLE_P4_BUILD_BACKEND_DYNLIBS:-1}" = "1" ]; then
-    for p4b_bname in c wasm vhdl vulkan cuda hip opencl lua lean native llvm_lib; do
-      p4b_entry="src/plugins/backend_${p4b_bname}/provider_entry.spl"
-      [ -f "$SOURCE_ROOT/$p4b_entry" ] || continue
-      p4b_dyn_out="$P4_DIR/backends-release/libbackend_${p4b_bname}-${STAGE3_RESOLVED_TARGET}-v1${DYN_EXT}"
-      echo "=== [P4b:backend_${p4b_bname}] Building release backend dynlib ($p4b_dyn_out) ==="
-      (
-        cd "$SOURCE_ROOT"
-        apply_windows_toolchain_env
-        export TMPDIR="$P4_DIR/backends-release/tmp"
-        export SIMPLE_LIB="$SOURCE_ROOT/src"
-        export SIMPLE_CACHE_SCOPE="stage4b-backend-${p4b_bname}"
-        export SIMPLE_RUNTIME_PATH="$RUNTIME_PATH"
-        export SIMPLE_BINARY="$P3B_BIN"
-        run_guarded_cmd "P4b-backend-${p4b_bname}" "$LOG_DIR/p4b-backend-${p4b_bname}.log" \
-          "$P3B_BIN" native-build \
-          --target "$STAGE3_RESOLVED_TARGET" \
-          --backend "$BACKEND" \
-          --runtime-bundle core-c-bootstrap \
-          --source src/compositions/backends_host_only \
-          --source src/compiler \
-          --source src/app \
-          --source src/lib \
-          --source src/plugins \
-          --entry-closure \
-          --emit-shared \
-          --profile=prod --release --strip \
-          --threads "$THREADS" \
-          --cache-dir "$P4_DIR/cli-release/cache" \
-          --runtime-path "$RUNTIME_PATH" \
-          --entry "$p4b_entry" \
-          -o "$p4b_dyn_out"
-      )
-      sign_stage_outputs "$P4_DIR/backends-release" "$p4b_dyn_out"
-    done
-  fi
-
   echo "=== [P4b] PASS ==="
 }
 
@@ -1249,8 +1503,8 @@ case "$PHASE" in
     [ "$P3B_BIN" = "$P3B_DIR/simple${EXE_EXT}" ] || { echo 'ERROR: standalone P3b output must remain in its fresh build root' >&2; exit 2; }
     if [ -n "$P3B_CACHE_FROM" ]; then
       [ -d "$P3B_CACHE_FROM" ] || { echo 'ERROR: P3b cache source must be a directory' >&2; exit 2; }
-      p3b_cache_source=$(CDPATH= cd -- "$P3B_CACHE_FROM" 2>/dev/null && pwd -P) || exit 2
-      p3b_build_root=$(posix_resolve_path_lex "$BUILD_ROOT") || exit 2
+      p3b_cache_source=$(resolve_abs_lexical "$P3B_CACHE_FROM") || exit 2
+      p3b_build_root=$(resolve_abs_lexical "$BUILD_ROOT") || exit 2
       case "$p3b_build_root/" in
         "${p3b_cache_source%/}/"*) echo 'ERROR: P3b build root must be outside the source cache' >&2; exit 2 ;;
       esac
