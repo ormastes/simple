@@ -1154,6 +1154,9 @@ pub fn web_html_layout_tree(nodes: [HNode], styles: [Style], child_index: HtmlCh
     val centred = button_content_centre_pass(nodes, styles, child_index, out_bx, out_by, out_bh)
     out_bx = centred.bx
     out_by = centred.by
+    val fixed_sized = fixed_cb_percent_size_pass(nodes, styles, child_index, out_bw, out_bh)
+    out_bw = fixed_sized[0]
+    out_bh = fixed_sized[1]
     val cb_moved = abspos_containing_block_pass(nodes, styles, child_index, out_bx, out_by, out_bw, out_bh, viewport_w, viewport_h)
     out_bx = cb_moved.bx
     out_by = cb_moved.by
@@ -1295,10 +1298,11 @@ pub fn layout_selected(
                 # Same post-layout pass as `web_html_layout_tree`; it is
                 # idempotent, so retained (already centred) buttons stay put.
                 val centred = button_content_centre_pass(nodes, styles, child_index, sub.bx, sub.by, sub.bh)
-                val cb_moved = abspos_containing_block_pass(nodes, styles, child_index, centred.bx, centred.by, sub.bw, sub.bh, width, viewport_h)
+                val sel_fixed_sized = fixed_cb_percent_size_pass(nodes, styles, child_index, sub.bw, sub.bh)
+                val cb_moved = abspos_containing_block_pass(nodes, styles, child_index, centred.bx, centred.by, sel_fixed_sized[0], sel_fixed_sized[1], width, viewport_h)
                 return LayoutSelectedResult(
                     layout: LayoutResult(
-                        bx: cb_moved.bx, by: cb_moved.by, bw: sub.bw, bh: sub.bh,
+                        bx: cb_moved.bx, by: cb_moved.by, bw: sel_fixed_sized[0], bh: sel_fixed_sized[1],
                         wrap_starts: sub.wrap_starts, wrap_ends: sub.wrap_ends,
                         intrinsic_widths: sub.intrinsic_widths, height: sub.height,
                         trailing_margin_b: sub.trailing_margin_b,
@@ -2238,6 +2242,39 @@ fn abs_fixed_placed_record(n: i32, c: i32, cst: Style, bx: [i32], by: [i32]):
 # transformed ancestor goes back to where it was placed against the viewport.
 # One preorder pass with a per-node ancestor table:
 # O(nodes), plus the subtree each moved box carries. Idempotent.
+# `width:%` / `height:%` of a childless position:fixed box whose containing
+# block is a transformed ancestor (CSS Transforms 1 sec. 2), re-resolved once
+# that ancestor's box is final. In-flow layout sizes the fixed box while the
+# ancestor is still in its own flow: an auto / `%` height is unwritten there
+# (the abs parent stood in, 30px for Chrome's 60px) and an abs ancestor's
+# width was not written yet either (the viewport stood in). Returns [bw, bh].
+fn fixed_cb_percent_size_pass(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, bw: [i32], bh: [i32]) -> [[i32]]:
+    var out_bw = bw
+    var out_bh = bh
+    val n = nodes.len() as i32
+    if n == 0 or bw.len() as i32 != n or bh.len() as i32 != n:
+        return [out_bw, out_bh]
+    var fixed_cb = neg_one_i32_list(n)
+    var i = 0
+    while i < n:  # cpu-lane-loop-ok: one pass per full layout over the node list
+        val p = nodes[i].parent as i32
+        if p >= 0 and p < i:
+            fixed_cb[i] = if style_establishes_fixed_containing_block(styles[p]): p else: fixed_cb[p]
+        val st = styles[i]
+        val a = fixed_cb[i]
+        if a >= 0 and st.position_absolute and st.position_fixed and st.display != "none" and (st.width_px < 0 or st.height_px < 0) and (i >= child_index.child_count.len() as i32 or child_index.child_count[i] == 0):
+            val sa = styles[a]
+            val cw = out_bw[a] - sa.border_l - sa.border_r
+            val ch = out_bh[a] - sa.border_t - sa.border_b
+            val extra_w = if st.border_box: 0 else: st.pad_l + st.pad_r + st.border_l + st.border_r
+            val extra_h = if st.border_box: 0 else: st.pad_t + st.pad_b + st.border_t + st.border_b
+            if st.width_px < 0 and cw > 0:
+                out_bw[i] = cw * (0 - st.width_px) / 100 + extra_w
+            if st.height_px < 0 and ch > 0:
+                out_bh[i] = ch * (0 - st.height_px) / 100 + extra_h
+        i = i + 1
+    [out_bw, out_bh]
+
 fn abspos_containing_block_pass(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, bx: [i32], by: [i32], bw: [i32], bh: [i32], viewport_w: i32, viewport_h: i32) -> PositionOffsetResult:
     var out_bx = bx
     var out_by = by

@@ -1,7 +1,7 @@
 # Native AArch64: ordered compares encode the wrong CSET condition
 
 - Found: 2026-11-06, XRay PR5b in-process e2e (`work/xray-aarch64-runtime-20261106`).
-- Status: fix-implemented-verification-pending (2026-11-26, `work/fix-aarch64-cset-cond-20261126`).
+- Status: closed (2026-11-29, `work/mac-p1-p2-verify-20261129`; previously `fix-implemented-verification-pending` from 2026-11-26).
 
 ## Cause
 
@@ -62,3 +62,12 @@ XRay off-identity baseline must be regenerated in the same change.
     assembled with `clang -target aarch64-apple-darwin`, disassembled (`objdump -d` confirms
     `cset x20, lt` for `scaled` and `eq/ne/lt/le/gt/ge/lo/ls/hi/hs`), and executed natively
     on Apple Silicon ARM64: `ARM64_HW_VERIFY fails=0 scaled(9)=27 scaled(0)=0 scaled(-9)=9`.
+
+## 2026-11-29 macOS arm64 closure verification (`work/mac-p1-p2-verify-20261129`)
+
+- Re-verified all three existing unmodified AArch64 specs on macOS arm64 via `_work_overlay_root`:
+  - `test/01_unit/compiler/backend/native/isel_aarch64_spec.spl`: **10/10 passed**
+  - `test/01_unit/compiler/backend/native/xray_sled_emit_aarch64_spec.spl`: **6/6 passed**
+  - `test/01_unit/compiler/backend/native/emission_order_determinism_spec.spl`: **2/2 passed**
+- Added and executed `test/01_unit/compiler/backend/native/aarch64_cset_darwin_hw_spec.spl` (**1/1 passed**): encodes all 10 `A64_OP_CSET` words via `encode_inst_aarch64`, links into native arm64 Mach-O via `clang`, and runs `ARM64_CSET_HW_PASS scaled=27,0,9` on Apple Silicon hardware.
+- Transitioned `native_aarch64_cset_condition_table_mismatch_2026-11-06` to `closed` with CU-015 reproducer/prevention specs.

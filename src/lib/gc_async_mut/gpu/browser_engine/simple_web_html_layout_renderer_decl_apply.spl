@@ -123,12 +123,14 @@ fn _apply_decls_without_grid_inner(
     var font_family_v = st.font_family
     var line_height_v = st.line_height_px
     var line_height_em_milli_v = st.line_height_em_milli
-    var width_v = st.width_px
+    # A previous block's scale / rotate resize is undone here and re-applied
+    # once below (Style.size_fold_*), so it never compounds.
+    var width_v = if st.size_fold_on: st.size_fold_w else: st.width_px
     # `width_milli` belongs to `width_v` as parsed; any later rewrite of
     # width_v (aspect-ratio, clip, transform scale) drops it to -1 below.
-    var width_parsed_v = st.width_px
+    var width_parsed_v = width_v
     var width_milli_v = st.width_milli
-    var height_v = st.height_px
+    var height_v = if st.size_fold_on: st.size_fold_h else: st.height_px
     var border_box_v = st.border_box
     var border_collapse_v = st.border_collapse
     var min_width_v = st.min_width_px
@@ -1443,22 +1445,22 @@ fn _apply_decls_without_grid_inner(
             top_milli_v = moved[3]
             if not position_absolute_v:
                 position_relative_v = true
-    if transform_decl.len() > 0 and not (position_sticky_v and transform_decl.trim().lower() != "none"):
-        val transform_scale_pct = parse_transform_scale_pct(
-            transform_decl
-        )
-        if transform_scale_pct != 100:
-            if width_v > 0:
-                width_v = (width_v * transform_scale_pct) / 100
-            if height_v > 0:
-                height_v = (height_v * transform_scale_pct) / 100
-        if (
-            parse_transform_rotate_quarter_turn(transform_decl) and
-            width_v > 0 and height_v > 0
-        ):
-            val old_width = width_v
-            width_v = height_v
-            height_v = old_width
+    val size_fold_w_v = width_v
+    val size_fold_h_v = height_v
+    var tscale_v = if transform_decl.len() > 0: parse_transform_scale_pct(transform_decl) else: st.size_fold_tscale
+    var trot_v = if transform_decl.len() > 0: parse_transform_rotate_quarter_turn(transform_decl) else: st.size_fold_trot
+    if position_sticky_v and transform_raw_v != "" and transform_raw_v != "none":
+        tscale_v = 100
+        trot_v = false
+    if tscale_v != 100:
+        if width_v > 0:
+            width_v = (width_v * tscale_v) / 100
+        if height_v > 0:
+            height_v = (height_v * tscale_v) / 100
+    if trot_v and width_v > 0 and height_v > 0:
+        val old_width = width_v
+        width_v = height_v
+        height_v = old_width
     if position_sticky_v:
         if translate_decl.len() > 0 and translate_decl.trim().lower() != "none":
             top_px_v = SIMPLE_WEB_STICKY_TOP_AUTO
@@ -1493,30 +1495,48 @@ fn _apply_decls_without_grid_inner(
             bottom_px_v = 0
             bottom_milli_v = 0
             bottom_pct_v = 0
-    val fold_dx_px_v = if fold_applied_v: left_px_v - fold_left_px0 else: 0
-    val fold_dx_milli_v = if fold_applied_v: left_milli_v - fold_left_milli0 else: 0
-    val fold_dy_px_v = if fold_applied_v: top_px_v - fold_top_px0 else: 0
-    val fold_dy_milli_v = if fold_applied_v: top_milli_v - fold_top_milli0 else: 0
+    var fold_dx_px_v = if fold_applied_v: left_px_v - fold_left_px0 else: 0
+    var fold_dx_milli_v = if fold_applied_v: left_milli_v - fold_left_milli0 else: 0
+    var fold_dy_px_v = if fold_applied_v: top_px_v - fold_top_px0 else: 0
+    var fold_dy_milli_v = if fold_applied_v: top_milli_v - fold_top_milli0 else: 0
     val scale_decl = decl_tbl_get_p(decl_tbl, decl_present, "scale")
     if scale_decl.len() > 0:
         val normalized = scale_decl.trim().lower()
         if normalized != "":
             scale_raw_v = normalized
-        val scale_pct = parse_scale_pct(scale_decl)
-        if scale_pct != 100:
-            if width_v > 0:
-                width_v = (width_v * scale_pct) / 100
-            if height_v > 0:
-                height_v = (height_v * scale_pct) / 100
+    val pscale_v = if scale_decl.len() > 0: parse_scale_pct(scale_decl) else: st.size_fold_pscale
+    if pscale_v != 100:
+        if width_v > 0:
+            width_v = (width_v * pscale_v) / 100
+        if height_v > 0:
+            height_v = (height_v * pscale_v) / 100
     val rotate_decl = decl_tbl_get_p(decl_tbl, decl_present, "rotate")
     if rotate_decl.len() > 0:
         val normalized = rotate_decl.trim().lower()
         if normalized != "":
             rotate_raw_v = normalized
-        if parse_rotate_quarter_turn(rotate_decl) and width_v > 0 and height_v > 0:
-            val old_width = width_v
-            width_v = height_v
-            height_v = old_width
+    val prot_v = if rotate_decl.len() > 0: parse_rotate_quarter_turn(rotate_decl) else: st.size_fold_prot
+    if prot_v and width_v > 0 and height_v > 0:
+        val old_width = width_v
+        width_v = height_v
+        height_v = old_width
+    val size_fold_on_v = tscale_v != 100 or trot_v or pscale_v != 100 or prot_v
+    if (position_absolute_v or position_fixed_v) and not trot_v and not prot_v and (tscale_v != 100 or pscale_v != 100) and width_v > 0 and height_v > 0 and size_fold_w_v > 0 and size_fold_h_v > 0:
+        # Chrome scales about transform-origin 50% 50% without changing
+        # layout: the folded size change is split evenly around the box
+        # (a shrink shifts the other way). Non-default transform-origin and
+        # in-flow boxes are not handled here.
+        val centre_x = -(((width_v - size_fold_w_v) as i64) * 1000) / 2
+        val centre_y = -(((height_v - size_fold_h_v) as i64) * 1000) / 2
+        val centred = _translated_insets(true, left_px_v, left_milli_v, top_px_v, top_milli_v, centre_x, centre_y)
+        left_px_v = centred[0]
+        left_milli_v = centred[1]
+        top_px_v = centred[2]
+        top_milli_v = centred[3]
+        fold_dx_px_v = left_px_v - fold_left_px0
+        fold_dx_milli_v = left_milli_v - fold_left_milli0
+        fold_dy_px_v = top_px_v - fold_top_px0
+        fold_dy_milli_v = top_milli_v - fold_top_milli0
     val transform_origin_decl = decl_tbl_get_p(decl_tbl, decl_present, "transform-origin")
     if transform_origin_decl.len() > 0:
         transform_origin_v = transform_origin_decl.trim().lower()
@@ -2955,6 +2975,13 @@ fn _apply_decls_without_grid_inner(
     applied.transform_fold_ty_milli = transform_ty_v
     applied.translate_fold_tx_milli = translate_tx_v
     applied.translate_fold_ty_milli = translate_ty_v
+    applied.size_fold_on = size_fold_on_v
+    applied.size_fold_w = size_fold_w_v
+    applied.size_fold_h = size_fold_h_v
+    applied.size_fold_tscale = tscale_v
+    applied.size_fold_trot = trot_v
+    applied.size_fold_pscale = pscale_v
+    applied.size_fold_prot = prot_v
     applied
 
 # min-width / max-width in font-relative units (gap C, 2026-10-05). These
