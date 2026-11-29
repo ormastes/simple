@@ -41,6 +41,40 @@ no slowdown, no effect on a running phase-3/stage3. Toolchain clang+lld only
   projection is deleted. Admission (`admission.spl:12`) then checks provider `mir_abi_digest`
   and `targets_wire` against the request — closing the "until v2" gap without bumping the C ABI.
 
+#### Compiler input for a functional provider
+
+The current Windows bridge loads the provider DLL and validates its actual
+role bits, capability bits, and MIR digest before opening a session.
+`provider_entry_v1.c` is useful for testing export resolution and rejection
+because its descriptor advertises zero compiler roles. Build admission for a
+real provider requires both that native descriptor check and a successful
+compile through the DLL.
+
+The bridge currently passes the output of `serialize_mir_module` to the DLL.
+That representation covers functions, collection explanations, and enum
+declarations. A provider reconstructing MIR also needs statics, constants,
+type definitions, and every codegen-relevant instruction field. Callable
+origin distinguishes source, runtime, and foreign symbols. Debug/XRay builds
+also need source positions and the module's ring configuration. The cold
+runtime MIR artifact shows how to bound payload sizes and order symbol
+records. It provides validation and fingerprints for an existing module.
+
+Keep the existing ABI entry point and bind the portable MIR schema to a
+distinct MIR digest. Implement and verify the encoder and decoder together
+before the compiler advertises that digest. A provider must reject malformed,
+unsupported, or trailing records before running codegen and reconstruct
+symbol references within the same admitted module. Keep the existing
+transport working for its current callers while a provider explicitly opts
+into the portable schema.
+
+The C provider is the first end-to-end acceptance case. Round-trip a module
+that reads a static initialized from a constant, uses a declared type, and
+calls a runtime function. Compile the decoded module through the C provider
+DLL, link the emitted C, and verify stdout and exit status. Exercise debug
+source positions and XRay configuration in the round-trip case. The same
+builder and loader must then verify each requested Windows backend in both
+P4 variants.
+
 ### 2.2 Build groups via Simple's build config (targets.sdn)
 - Add two parser directives to `build_targets.spl` (fail-closed, new error codes
   `include-missing`, `include-cycle`, `unknown-group-member`, `duplicate-group`) — **as landed in PR1**:
