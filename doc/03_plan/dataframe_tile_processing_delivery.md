@@ -72,3 +72,5 @@ Compiler integration must derive the schema and member identity from the resolve
 Run the prepared column scenario alongside a source-level test that distinguishes two U32 fields of the same record. The source-level case must assert the full selected records, an unchanged receiver evaluation count, and the actual provider receipt under each tested profile. The prepared column scenario supplies a separately constructed column and exercises the runtime binding and ordinal contract.
 
 The [prepared DataFrame column receipt](evidence/prepared_dataframe_column_2026-11-29.sdn) records native CPU and physical Vulkan execution of the same frozen U32 batch. Both returned source ordinals 901 and 903. Ordinary bracket syntax still requires the compiler-to-column binding described above.
+
+The combined CUDA/Vulkan native archive runs the same prepared DataFrame fixture on CPU, strict CUDA and physical Vulkan in one executable. CUDA compacts stable row IDs on device. Vulkan executes the predicate on device and compacts on the host. The fixture asserts the output ordinals, transferred bytes and physical device evidence for each admitted route.
