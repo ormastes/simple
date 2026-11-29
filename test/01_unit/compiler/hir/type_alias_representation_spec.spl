@@ -264,4 +264,45 @@ describe("HIR alias representation", fn():
         expect(default_text).to_equal(true)
         expect(lowering.errors.len()).to_equal(0)
     )
+
+    it("enforces first-write-wins for TypeAlias in SymbolTable.define and competing imports", fn():
+        val lowering = HirLowering.with_filename("consumer.spl")
+        val first_id = lowering.symbols.define("HandleId", SymbolKind.TypeAlias, nil, Span.empty(), Visibility.Public, false, Some("pkg/first.spl"))
+        val second_id = lowering.symbols.define("HandleId", SymbolKind.TypeAlias, nil, Span.empty(), Visibility.Public, false, Some("pkg/second.spl"))
+        expect(second_id.id).to_equal(first_id.id)
+        expect(lowering.symbols.symbol_defining_module_scalar_raw(first_id.id)).to_equal("pkg/first.spl")
+
+        val first_source = "pub type SharedAlias = Dict<text, i64>\n"
+        val second_source = "pub type SharedAlias = text\n"
+        var modules: {text: ParserModule} = {}
+        modules["pkg.first"] = parse_and_build_module(first_source, "pkg/first.spl")
+        modules["pkg.second"] = parse_and_build_module(second_source, "pkg/second.spl")
+        val registry = module_surfaces_from_modules(modules, [
+            SourceFile(path: "pkg/first.spl", content: first_source, module_name: "pkg.first"),
+            SourceFile(path: "pkg/second.spl", content: second_source, module_name: "pkg.second")
+        ]).unwrap()
+        val import_lowering = hirlowering_for_module("consumer.spl", registry)
+        import_lowering.register_imported_symbol(0, "pkg.first", "SharedAlias", "SharedAlias", Span.empty(), false)
+        import_lowering.register_imported_symbol(1, "pkg.second", "SharedAlias", "SharedAlias", Span.empty(), false)
+        expect(alias_dict_text_i64(import_lowering.lower_named_kind("SharedAlias", [], Span.empty()))).to_equal(true)
+        expect(import_lowering.errors.len()).to_equal(0)
+    )
+
+    it("lets own module TypeAlias shadow a foreign imported TypeAlias", fn():
+        val foreign_source = "pub type LocalFirst = i64\n"
+        val own_source = "type LocalFirst = bool\n"
+        var modules: {text: ParserModule} = {}
+        modules["pkg.foreign"] = parse_and_build_module(foreign_source, "pkg/foreign.spl")
+        val own_module = parse_and_build_module(own_source, "own.spl")
+        modules["own"] = own_module
+        val registry = module_surfaces_from_modules(modules, [
+            SourceFile(path: "pkg/foreign.spl", content: foreign_source, module_name: "pkg.foreign"),
+            SourceFile(path: "own.spl", content: own_source, module_name: "own")
+        ]).unwrap()
+        val lowering = hirlowering_for_module("own.spl", registry)
+        lowering.register_imported_symbol(0, "pkg.foreign", "LocalFirst", "LocalFirst", Span.empty(), false)
+        lowering.declare_module_symbols(own_module)
+        expect(alias_is_bool(lowering.lower_named_kind("LocalFirst", [], Span.empty()))).to_equal(true)
+        expect(lowering.errors.len()).to_equal(0)
+    )
 )
