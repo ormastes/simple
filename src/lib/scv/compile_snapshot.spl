@@ -108,6 +108,12 @@ fn scv_compile_snapshot_bytes_match_v1(path: text, expected: [u8]) -> bool:
     if actual.len() != expected.len(): return false
     actual == expected
 
+fn scv_compile_snapshot_matches_selector_v1(path: text, selectors: [(text, text)]) -> bool:
+    for selector in selectors:
+        if path == selector[0] or path.starts_with(selector[1]):
+            return true
+    false
+
 fn scv_compile_snapshot_logical_member_v1(
     root: text, source_roots: [text], source_identity: text
 ) -> bool:
@@ -116,11 +122,10 @@ fn scv_compile_snapshot_logical_member_v1(
     # physical examples/... owner and silently drops it from the src/app scope.
     if not scv_worktree_path_safe(source_identity):
         return false
-    val logical = root + "/" + source_identity
+    var selectors: [(text, text)] = []
     for source_root in source_roots:
-        if logical == source_root or logical.starts_with(source_root + "/"):
-            return true
-    false
+        selectors.push((source_root, source_root + "/"))
+    scv_compile_snapshot_matches_selector_v1(root + "/" + source_identity, selectors)
 
 fn scv_compile_snapshot_physical_source_owned_v1(root: text, resolved: text) -> bool:
     if resolved == "" or resolved == root or not resolved.starts_with(root + "/"):
@@ -140,7 +145,8 @@ fn scv_compile_snapshot_inventory_entries_v1(
     if not admitted.valid:
         return nil
     val platform = if host_is_windows_host(): "windows" else: "posix"
-    var roots: [text] = []
+    val checkout_prefix = root + "/"
+    var selectors: [(text, text)] = []
     for source_root in source_roots:
         val candidate = scv_compile_snapshot_source_candidate_for_v1(root, source_root, platform)
         if candidate == "": return nil
@@ -154,12 +160,14 @@ fn scv_compile_snapshot_inventory_entries_v1(
         if (absolute == root or absolute.starts_with(root + "/build/scv") or
                 absolute.starts_with(root + "/.simple/scv")):
             return nil
-        roots = roots.push(logical)
+        # The containment check above already established this exact prefix.
+        val relative = logical[checkout_prefix.len():]
+        selectors.push((relative, relative + "/"))
     var entries: [CompileSourceInventoryEntryV1] = []
     for entry in admitted.inventory!.entries:
         if not scv_worktree_path_safe(entry.source_identity):
             return nil
-        if not scv_compile_snapshot_logical_member_v1(root, roots, entry.source_identity):
+        if not scv_compile_snapshot_matches_selector_v1(entry.source_identity, selectors):
             continue
         # Selection is logical; physical containment remains independent and
         # fail-closed. A selected alias may target another owned source root,
