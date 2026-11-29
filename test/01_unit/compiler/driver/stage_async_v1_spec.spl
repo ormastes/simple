@@ -22,6 +22,10 @@ stages on the fiber scheduler.
   scheduler keeps it runnable, so it re-polls.
 - `await_polls(future, max_polls)` is the bounded wait under `await_now`: a
   Future nobody completes ends the wait still pending instead of hanging.
+- `stage_await_lane_v1()` says which lane a production seam takes: under the
+  interpreter it awaits the stage Future; a natively compiled compiler calls
+  the stage directly until native code generation of the awaiting path is
+  verified. `SIMPLE_STAGE_FUTURES=1` forces awaiting, `=0` forces direct.
 
 ## Compatibility and limitations
 Design step: section 19, row S1-1, of
@@ -42,7 +46,9 @@ use std.common.task_runner.fiber_scheduler.{FIBER_STEP_YIELD, FIBER_STEP_PARK, f
 use compiler.common.config.{Logger}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.frontend.parser_types.{ParserModule}
-use compiler.driver.cache.stage_async_v1.{parse_async, future_fiber_step_v1, await_now, await_polls}
+use compiler.driver.cache.stage_async_v1.{parse_async, future_fiber_step_v1, await_now, await_polls,
+    StageAwaitLaneV1, STAGE_FUTURES_ENV_V1, stage_await_lane_v1}
+use std.io_runtime.{env_set}
 use compiler.driver.cache.source_reader_v1.{file_source_reader_v1}
 
 extern fn rt_file_write_text(path: text, content: text) -> bool
@@ -72,6 +78,11 @@ fn ready_value_or(polled: Poll<i64>, absent: i64) -> i64:
     match polled:
         case Poll.Ready(value): value
         case Poll.Pending: absent
+
+fn lane_name(lane: StageAwaitLaneV1) -> text:
+    match lane:
+        case StageAwaitLaneV1.Awaited: "awaited"
+        case StageAwaitLaneV1.Direct: "direct"
 
 fn sync_parse(path: text, module_name: text) -> ParserModule:
     parse_full_frontend(FIXTURE_SOURCE, path, module_name, Logger(level: 0))
@@ -187,3 +198,30 @@ describe "Bounded synchronous wait":
             val got: Poll<i64> = await_polls(late, poll_budget)
             expect(poll_is_ready(got)).to_equal(true)
             expect(ready_value_or(got, NO_VALUE)).to_equal(PUBLISHED_VALUE)
+
+describe "Which lane a production seam takes":
+    # @manual_section("Awaiting lane and direct lane")
+    context "when nothing is forced and the compiler runs under the interpreter":
+        it "the seam awaits the stage Future":
+            step("Clear the override and ask which lane a seam takes")
+            env_set(STAGE_FUTURES_ENV_V1, "")
+            expect(lane_name(stage_await_lane_v1())).to_equal("awaited")
+
+    context "when the direct lane is forced":
+        it "the seam calls the stage directly and the synchronous reader returns the same module":
+            step("Force the direct lane")
+            env_set(STAGE_FUTURES_ENV_V1, "0")
+            expect(lane_name(stage_await_lane_v1())).to_equal("direct")
+            step("Read the fixture through the synchronous reader on the direct lane")
+            expect(rt_dir_create_all(FIXTURE_DIR)).to_equal(true)
+            val source_path = FIXTURE_DIR + "/direct.spl"
+            expect(rt_file_write_text(source_path, FIXTURE_SOURCE)).to_equal(true)
+            val direct = file_source_reader_v1(FIXTURE_DIR + "/tldr").read_src(source_path)
+            step("Force the awaiting lane and read it again")
+            env_set(STAGE_FUTURES_ENV_V1, "1")
+            expect(lane_name(stage_await_lane_v1())).to_equal("awaited")
+            val awaited = file_source_reader_v1(FIXTURE_DIR + "/tldr").read_src(source_path)
+            env_set(STAGE_FUTURES_ENV_V1, "")
+            step("Observe the same module on both lanes")
+            expect(direct.unwrap().function_order).to_equal(awaited.unwrap().function_order)
+            expect(direct.unwrap().function_order).to_equal(["one", "two"])

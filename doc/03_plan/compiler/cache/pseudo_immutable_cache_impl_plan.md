@@ -106,7 +106,24 @@ Landed on release/1.0.0: #12428 S3-F0 generic substitution model public API
 
 In review/fixing, NOT landed:
 - S3-F2 needed-instance: review verdict BLOCK, fixing (args_id binding, lowercase `any`).
-- Engine S1-1, S1-2 (partial), S1-3, S1-5, S2-1: `aot_compile` and main `stage_lower_hir` stay direct; wiring them is next.
+- Engine S1-1, S1-2 (partial), S1-3, S1-5, S2-1 (`work/pi-engine-s1-20261128`):
+  `aot_compile` keeps its direct `stage_lower_mir()` / `stage_emit_object()`
+  composition and the main `stage_lower_hir` its direct `stage_lower_hir_run_v1()`
+  call; wiring them through the stage Futures is the next S1 step. That step must
+  update the source-text pins in `driver_stage_entry_parity_spec.spl`
+  (`match self.stage_lower_mir():`, `match self.stage_lower_hir(compile_mode_text):`)
+  in the same change, and keep the MIR-shard branches of `aot_compile`
+  (`exit()` / `native_mir_fork_exit_v1`) as a documented decision/condition
+  coverage exclusion: they end the process. The parse seam, the check-mode HIR
+  seam and `FileReader.read_src` await only off an AOT-native runtime; a native
+  compiler keeps the direct call (`stage_await_lane_v1()`, bug
+  `native_generic_future_await_refused_2026-11-29`).
+  Spec-only plan nodes and the step that wires them: `lower_hir_async` -> next
+  S1-2 step (main `stage_lower_hir`); `lower_mir_async`, `emit_object_async`,
+  `stage_mir_object_chain_async_v1` -> next S1-2 step (`aot_compile`);
+  `reactor_read_src_async_v1` / `reactor_read_tldr_async_v1`
+  (`source_reader_async_v1`) -> S3-F3 demand closure; `FiberInvoker`,
+  `compile_unit_fiber_step_v1`, `compile_unit_future_v1` -> S3-F4 specialization task.
 
 Owner decisions: engine first (2026-11-28, unchanged); reviews by Opus while
 Fable is rate-limited until Dec 4, Fable re-reviews landed PRs after.

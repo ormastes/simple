@@ -23,6 +23,9 @@ use std.common.task_runner.fiber_scheduler.{FiberStepV1, fiber_step_yield}
 use compiler.common.config.{Logger}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.frontend.parser_types.{ParserModule}
+use std.nogc_sync_mut.io_runtime.{env_get_opt}
+
+extern fn rt_is_interpreter_runtime() -> bool
 
 pub fn parse_async(source: text, file_path: text, module_name: text) -> Future<ParserModule>:
     """The frontend parse of `source` (cached flat-pool AST restored, or parsed
@@ -37,6 +40,29 @@ pub fn future_fiber_step_v1<T>(f: Future<T>, when_pending: FiberStepV1) -> Fiber
         return fiber_step_yield()
     when_pending
 
+
+# Which lane a production seam takes for a stage: await the stage Future, or
+# call the stage directly.
+#
+# @workaround bug=native_generic_future_await_refused_2026-11-29
+# A natively compiled compiler keeps the direct call: native code generation of
+# the generic Future / await_now path is unverified (the seed refuses a native
+# build of it, see doc/08_tracking/bug/native_generic_future_await_refused_2026-11-29.md).
+# Under the interpreter the seam awaits. SIMPLE_STAGE_FUTURES=1 forces the
+# awaiting lane (to verify it on a native build), =0 forces the direct lane.
+pub enum StageAwaitLaneV1:
+    Awaited
+    Direct
+
+val STAGE_FUTURES_ENV_V1: text = "SIMPLE_STAGE_FUTURES"
+
+pub fn stage_await_lane_v1() -> StageAwaitLaneV1:
+    val forced = env_get_opt(STAGE_FUTURES_ENV_V1) ?? ""
+    if forced == "1":
+        return StageAwaitLaneV1.Awaited
+    if forced == "0":
+        return StageAwaitLaneV1.Direct
+    if rt_is_interpreter_runtime(): StageAwaitLaneV1.Awaited else: StageAwaitLaneV1.Direct
 
 val AWAIT_NOW_MAX_POLLS: i64 = 1000000
 
@@ -58,3 +84,4 @@ fn await_now<T>(f: Future<T>) -> T:
         case Poll.Pending: panic("await_now: future still pending after {AWAIT_NOW_MAX_POLLS} polls")
 
 export parse_async, future_fiber_step_v1, await_now, await_polls
+export StageAwaitLaneV1, STAGE_FUTURES_ENV_V1, stage_await_lane_v1
