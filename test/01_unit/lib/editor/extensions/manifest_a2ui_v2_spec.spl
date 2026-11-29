@@ -1,0 +1,267 @@
+# @cover src/lib/editor/extensions/manifest.spl 80%
+# @cover src/lib/editor/extensions/manifest_sdn.spl 80%
+# @cover src/lib/editor/extensions/host.spl 80%
+# @cover src/lib/editor/extensions/a2ui_bridge.spl 80%
+# @req REQ-A2UI-012 REQ-CARET-EXT-001 REQ-CARET-EXT-002 REQ-CARET-EXT-004
+"""
+## Purpose and audience
+Purpose: Unit verification for Schema v2 additive A2UI fields (`a2ui_screens`,
+`authority_policy`), validation diagnostics, v1 rejection/backward compatibility,
+ExtensionHost `a2ui_screen_registry` lifecycle + zero leftover count, and
+`a2ui_bridge` default-deny authority refusal when `default_deny == false`.
+Audience: IDE extension kernel and A2UI bridge engineers.
+"""
+
+use std.spec
+use std.common.app_interface.contracts.{AppOpKind, DraftContract, AppInterfaceRegistry}
+use std.common.app_interface.authority.{
+    AuthorityPolicy,
+    AuthorityGate,
+    authority_parse_regions_sdn
+}
+use std.common.ui.a2ui.types.{A2uiObjectEntry}
+use std.editor.extensions.manifest.*
+use std.editor.extensions.manifest_sdn.*
+use std.editor.extensions.host.{ExtensionHost}
+use std.editor.extensions.a2ui_bridge.{
+    extension_a2ui_can_mount,
+    extension_a2ui_declared_screen,
+    extension_a2ui_mount,
+    extension_a2ui_deactivate
+}
+use std.editor.extensions.builtin.agent_dashboard_ext.{
+    agent_dashboard_ext_load,
+    agent_dashboard_ext_manifest
+}
+use std.editor.extensions.builtin.db_admin_ext.{
+    db_admin_ext_load,
+    db_admin_ext_manifest
+}
+use std.editor.extensions.builtin.caret_workbench_ext.{caret_workbench_ext_load}
+use std.editor.a2ui.ide_a2ui_hotswap_host.{IdeA2uiHost, IdeA2uiHandlerVariant}
+
+fn _issue_mentions(load: ExtensionManifestLoad, needle: text) -> bool:
+    for issue in load.issues:
+        if issue.path.contains(needle) or issue.message.contains(needle):
+            return true
+    false
+
+fn _dummy_handler(_action: text, _args: [A2uiObjectEntry], _now_ms: i64) -> Result<text, text>:
+    Ok("ok")
+
+fn _test_policy_and_registry() -> Result<(AuthorityPolicy, AppInterfaceRegistry), text>:
+    val regions_sdn =
+        "policy:\n" +
+        "    id: test_pol\n" +
+        "    schema_version: 1\n" +
+        "    revision: 1\n" +
+        "    default: deny\n" +
+        "    publisher: test\n" +
+        "regions:\n" +
+        "    workspace:\n" +
+        "        parent: null\n" +
+        "        ceiling: [discover, read, subscribe, invoke, compose]\n"
+    val regions = authority_parse_regions_sdn(regions_sdn)?
+    val pol = AuthorityPolicy(
+        id: "test_pol",
+        schema_version: 1,
+        revision: 1,
+        default_deny: true,
+        publisher: "test",
+        regions: regions,
+        resource_rules: [],
+        operation_rules: [],
+        model_snapshot_release_allowed: false,
+        new_executable_code_allowed: false,
+        policy_changes_allowed: false
+    )
+    val reg = AppInterfaceRegistry.new(
+        "test.ui",
+        "test.ext",
+        DraftContract(owner: "authenticated_surface", writable_paths: [], protected_paths: [], max_bytes_per_field: 1024)
+    )
+    Ok((pol, reg))
+
+fn _minimal_screen_sdn() -> text:
+    "|id, parent, slot, order, region, repeat, key, expression|\n" +
+    "root, null, null, 0, workspace, null, null, \"Column()\"\n" +
+    "lbl, root, children, 0, workspace, null, null, \"Text(text=\\\"Hi\\\")\""
+
+describe "extension manifest v2 A2UI fields and validation":
+
+    it "decodes v2 a2ui_screens and authority_policy cleanly":
+        val src =
+            "extension:\n" +
+            "  schema: simple.ide.extension/2\n" +
+            "  id: demo.a2ui\n" +
+            "  version: 1.0.0\n" +
+            "  host: builtin\n" +
+            "authority_policy:\n" +
+            "  policy_id: demo_ui_policy\n" +
+            "  policy_path: builtin://demo.authority.sdn\n" +
+            "  default_deny: true\n" +
+            "contributes:\n" +
+            '  view_containers: [{id: "demo.box", title: "Demo", location: "sidebar"}]' + "\n" +
+            '  views: [{id: "demo.main", kind: "a2ui", container: "demo.box", provider: "demo.provider"}]' + "\n" +
+            '  a2ui_screens: [{view_id: "demo.main", screen_path: "screens/main.screen.sdn", handler_abi: "ide_a2ui_abi_v1", default_variant: "v1"}]' + "\n"
+        val load = extension_manifest_decode(src)
+        expect(load.ok).to_equal(true)
+        expect(load.issues.len()).to_equal(0)
+        val m = load.manifest
+        expect(m.authority_policy.policy_id).to_equal("demo_ui_policy")
+        expect(m.authority_policy.policy_path).to_equal("builtin://demo.authority.sdn")
+        expect(m.authority_policy.default_deny).to_equal(true)
+        expect(m.contributes_a2ui_screens.len()).to_equal(1)
+        expect(m.contributes_a2ui_screens[0].view_id).to_equal("demo.main")
+        expect(m.contributes_a2ui_screens[0].screen_path).to_equal("screens/main.screen.sdn")
+        expect(m.contributes_a2ui_screens[0].handler_abi).to_equal("ide_a2ui_abi_v1")
+        expect(m.contributes_a2ui_screens[0].default_variant).to_equal("v1")
+
+    it "validates required view_id + screen_path, duplicate view_id, and undeclared views":
+        val src =
+            "extension:\n" +
+            "  schema: simple.ide.extension/2\n" +
+            "  id: demo.bad\n" +
+            "  version: 1.0.0\n" +
+            "contributes:\n" +
+            '  view_containers: [{id: "demo.box", title: "Demo", location: "sidebar"}]' + "\n" +
+            '  views: [{id: "demo.v1", kind: "a2ui", container: "demo.box", provider: "p"}]' + "\n" +
+            '  a2ui_screens: [{view_id: "demo.v1", screen_path: "a.sdn"}, {view_id: "demo.v1", screen_path: "b.sdn"}, {view_id: "demo.missing", screen_path: "c.sdn"}, {view_id: "demo.v1"}, {screen_path: "d.sdn"}]' + "\n"
+        val load = extension_manifest_decode(src)
+        expect(load.manifest.contributes_a2ui_screens.len()).to_equal(1)
+        expect(load.manifest.contributes_a2ui_screens[0].screen_path).to_equal("a.sdn")
+        expect(_issue_mentions(load, "duplicate a2ui screen view_id 'demo.v1'")).to_equal(true)
+        expect(_issue_mentions(load, "undeclared view 'demo.missing'")).to_equal(true)
+        expect(_issue_mentions(load, "screen_path")).to_equal(true)
+        expect(_issue_mentions(load, "view_id")).to_equal(true)
+
+    it "rejects a2ui_screens and authority_policy on schema v1 and keeps backward compatibility":
+        val v1_with_a2ui =
+            "extension:\n" +
+            "  schema: simple.ide.extension/1\n" +
+            "  id: demo.v1bad\n" +
+            "  version: 1.0.0\n" +
+            "authority_policy:\n" +
+            "  policy_id: bad_v1\n" +
+            "  default_deny: true\n" +
+            "contributes:\n" +
+            '  a2ui_screens: [{view_id: "x", screen_path: "x.sdn"}]' + "\n"
+        val bad_load = extension_manifest_decode(v1_with_a2ui)
+        expect(_issue_mentions(bad_load, "contributes.a2ui_screens")).to_equal(true)
+        expect(_issue_mentions(bad_load, "authority_policy")).to_equal(true)
+        expect(bad_load.manifest.contributes_a2ui_screens.len()).to_equal(0)
+        expect(bad_load.manifest.authority_policy.policy_id).to_equal("")
+
+        val v1_clean =
+            "extension:\n" +
+            "  schema: simple.ide.extension/1\n" +
+            "  id: demo.v1ok\n" +
+            "  version: 1.0.0\n"
+        val ok_load = extension_manifest_decode(v1_clean)
+        expect(ok_load.issues.len()).to_equal(0)
+        expect(ok_load.manifest.contributes_a2ui_screens.len()).to_equal(0)
+        expect(ok_load.manifest.authority_policy.policy_id).to_equal("")
+        expect(ok_load.manifest.authority_policy.default_deny).to_equal(true)
+
+    it "decodes upgraded builtin manifests (agent-dashboard, db-admin, caret.workbench) with 0 issues and preserved identity":
+        val ad_load = agent_dashboard_ext_load()
+        expect(ad_load.issues.len()).to_equal(0)
+        val ad = agent_dashboard_ext_manifest()
+        expect(ad.schema_version).to_equal("simple.ide.extension/2")
+        expect(ad.name).to_equal("agent-dashboard")
+        expect(ad.activation_events).to_equal(["onCommand:agent-dashboard.list_tools"])
+        expect(ad.contributes_commands.len()).to_equal(1)
+        expect(ad.contributes_commands[0].id).to_equal("agent-dashboard.list_tools")
+        expect(ad.contributes_languages.len()).to_equal(1)
+        expect(ad.contributes_languages[0].id).to_equal("dashboard")
+        expect(ad.contributes_views.len()).to_equal(1)
+        expect(ad.contributes_views[0].id).to_equal("agent_dashboard.tools")
+        expect(ad.contributes_a2ui_screens.len()).to_equal(1)
+        expect(ad.contributes_a2ui_screens[0].view_id).to_equal("agent_dashboard.tools")
+        expect(ad.authority_policy.default_deny).to_equal(true)
+
+        val db_load = db_admin_ext_load()
+        expect(db_load.issues.len()).to_equal(0)
+        val db = db_admin_ext_manifest()
+        expect(db.schema_version).to_equal("simple.ide.extension/2")
+        expect(db.name).to_equal("db-admin")
+        expect(db.activation_events).to_equal(["onCommand:db-admin.save_state", "onCommand:db-admin.checkpoint"])
+        expect(db.contributes_commands.len()).to_equal(3)
+        expect(db.contributes_languages.len()).to_equal(1)
+        expect(db.contributes_languages[0].id).to_equal("embedded-db")
+        expect(db.contributes_views.len()).to_equal(1)
+        expect(db.contributes_views[0].id).to_equal("db_admin.sessions")
+        expect(db.contributes_a2ui_screens.len()).to_equal(1)
+        expect(db.contributes_a2ui_screens[0].view_id).to_equal("db_admin.sessions")
+        expect(db.authority_policy.default_deny).to_equal(true)
+
+        val cw_load = caret_workbench_ext_load()
+        expect(cw_load.issues.len()).to_equal(0)
+        expect(cw_load.manifest.contributes_a2ui_screens.len()).to_equal(1)
+        expect(cw_load.manifest.contributes_a2ui_screens[0].view_id).to_equal("trace.explorer")
+
+    it "registers and unregisters a2ui_screen_registry with extension_leftover_count == 0":
+        var host = ExtensionHost.new()
+        val m = agent_dashboard_ext_manifest()
+        host.register_manifest(m, "<builtin>")
+        expect(host.a2ui_screen_registered("agent_dashboard.tools")).to_equal(false)
+        expect(host.activate("agent-dashboard")).to_equal(true)
+        expect(host.a2ui_screen_registered("agent_dashboard.tools")).to_equal(true)
+        val found = host.find_a2ui_screen("agent_dashboard.tools")
+        expect(found.extension_name).to_equal("agent-dashboard")
+        expect(found.screen.screen_path).to_equal("builtin://agent_dashboard.tools.screen.sdn")
+        expect(extension_a2ui_declared_screen(host, "agent-dashboard", "agent_dashboard.tools").is_some()).to_equal(true)
+
+        expect(host.deactivate("agent-dashboard")).to_equal(true)
+        expect(host.a2ui_screen_registered("agent_dashboard.tools")).to_equal(false)
+        expect(host.find_a2ui_screen("agent_dashboard.tools").extension_name).to_equal("")
+        expect(extension_a2ui_declared_screen(host, "agent-dashboard", "agent_dashboard.tools").is_none()).to_equal(true)
+        expect(host.extension_leftover_count("agent-dashboard")).to_equal(0)
+
+    it "refuses mount in a2ui_bridge when authority_policy.policy_id != '' and default_deny == false":
+        val src =
+            "extension:\n" +
+            "  schema: simple.ide.extension/2\n" +
+            "  id: demo.permissive\n" +
+            "  version: 1.0.0\n" +
+            "  host: builtin\n" +
+            "authority_policy:\n" +
+            "  policy_id: unsafe_permissive_policy\n" +
+            "  default_deny: false\n" +
+            "contributes:\n" +
+            '  view_containers: [{id: "demo.box", title: "Demo", location: "sidebar"}]' + "\n" +
+            '  views: [{id: "demo.unsafe", kind: "a2ui", container: "demo.box", provider: "demo.p"}]' + "\n" +
+            '  a2ui_screens: [{view_id: "demo.unsafe", screen_path: "builtin://unsafe.screen.sdn"}]' + "\n"
+        val load = extension_manifest_decode(src)
+        expect(load.issues.len()).to_equal(0)
+        expect(load.manifest.authority_policy.policy_id).to_equal("unsafe_permissive_policy")
+        expect(load.manifest.authority_policy.default_deny).to_equal(false)
+
+        var ext_host = ExtensionHost.new()
+        ext_host.register_manifest(load.manifest, "<test>")
+        expect(ext_host.activate("demo.permissive")).to_equal(true)
+        expect(extension_a2ui_can_mount(ext_host, "demo.permissive", "demo.unsafe")).to_equal(false)
+
+        var a2ui_host = IdeA2uiHost.create()
+        val pair = match _test_policy_and_registry():
+            case Ok(p): p
+            case Err(_):
+                expect(false).to_equal(true)
+                return
+        var gate = match AuthorityGate.new(pair.0, "test_secret_12345678"):
+            case Ok(g): g
+            case Err(_):
+                expect(false).to_equal(true)
+                return
+        val grant = match gate.mint_grant("alice", "demo.unsafe", "demo.permissive", [AppOpKind.Compose], ["workspace"], false, "n1", 999999):
+            case Ok(gr): gr
+            case Err(_):
+                expect(false).to_equal(true)
+                return
+        val v1 = IdeA2uiHandlerVariant(variant_label: "v1", abi_tag: "abi_v1", handler: _dummy_handler)
+        val res = extension_a2ui_mount(
+            ext_host, a2ui_host, "demo.permissive", "demo.unsafe",
+            "alice", gate, grant, pair.1, _minimal_screen_sdn(), "abi_v1", v1, 1000
+        )
+        expect(res.is_err()).to_equal(true)
+        expect(a2ui_host.has_surface("demo.unsafe")).to_equal(false)
