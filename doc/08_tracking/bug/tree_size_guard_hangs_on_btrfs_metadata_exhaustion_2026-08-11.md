@@ -182,3 +182,14 @@ push-tier < 20 s target — fork cost of the per-fixture git repos on Windows.
   - `sh scripts/check/check-guard-selftest-repo-isolation.shs`: PASS (`3` guards, `0` repo mutations).
   - `sh scripts/check/check-tree-size-push.shs --push-tip HEAD~1..HEAD`: PASS (`17336 ms`).
 - Remaining verification (`waiting-for`): live run on a Linux btrfs push host confirming `/dev/shm` tmpfs scratch placement and zero `handle_reserve_ticket` stall.
+
+## 2026-11-29 Linux x86_64 verification (ext4 root + /dev/shm tmpfs)
+
+Verified on Linux x86_64 (`yoonnewxeon`; `/` is `ext4`, `/tmp` is `tmpfs`, `/dev/shm` is `tmpfs` with 30 GiB free):
+
+- `sh scripts/check/check-tree-size-push.shs --selftest`: `PASS — 29 fixture(s) checked` (`29/29 fixtures correct`, ~2s)
+- `sh scripts/check/check-tree-size-push.shs --push-tip HEAD~1..HEAD`: `PASS` (0.715s real)
+- `/usr/bin/dash scripts/check/check-tree-size-push.shs HEAD~3..HEAD`: `PASS — 8 commit(s) checked in HEAD~3..HEAD` (5.673s real including 29-fixture selftest)
+- `sh scripts/check/watch-origin-tree-health.shs --selftest`: `selftest: 14/14 cases ok`
+
+Because this host's `/` filesystem is `ext4` rather than `btrfs`, live `btrfs` `handle_reserve_ticket` absence remains unverified on an actual btrfs-backed volume; status stays `fix-implemented-verification-pending`.
