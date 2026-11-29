@@ -26,6 +26,7 @@ require = protocol.require
 WORKSPACE = Path(__file__).resolve().parents[2]
 CREATION_FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 SCOPES = {
+    "simple_interpreter": "standalone forced interpreter product; native execution, mode receipt, conflicts and parser errors; no full CLI or BDD admission",
     "serial_mcp": "JSONL and Content-Length initialize/list, held-open invalid connection arguments; no serial hardware I/O",
     "sj": "native Git identity and isolated repository Git passthrough; JJ and mutations not exercised",
     "simple_test_runner": "canonical green/red/zero calibration using a separate explicit compiler",
@@ -248,6 +249,20 @@ def sj(binary, evidence):
         rc, status = evidence.run("sj-status", [binary, "raw", "git", "status", "--porcelain=v1", "--untracked-files=all"], cwd, env)
         require(rc == 0 and status.strip() == "?? " + name, "SJ did not report the actual isolated repository")
         evidence.checks += 1
+
+
+def simple_interpreter(binary, evidence):
+    shell = shutil.which("sh")
+    require(shell is not None, "canonical interpreter product acceptance requires sh")
+    owner = WORKSPACE / "scripts/bootstrap/tests/canonical-interpreter-product-test.shs"
+    require(owner.is_file(), "canonical interpreter product acceptance owner is missing")
+    retained = evidence.directory / "canonical-product"
+    rc, output = evidence.run("canonical-interpreter-product", [shell, owner.as_posix(),
+        binary.as_posix(), retained.as_posix()])
+    require(rc == 0 and
+            "PASS: canonical interpreter product mode, conflicts, errors and CLI surface" in output,
+            "standalone interpreter failed canonical native product acceptance")
+    evidence.checks += 1
 
 
 def simple_test_runner(binary, evidence, compiler):
