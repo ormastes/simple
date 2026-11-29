@@ -14,6 +14,9 @@ use app.cli.native_build_hir_warmup_outcome.{native_build_hir_warmup_outcome_v1,
 # Lightweight entrypoint for `simple native-build`.
 
 use app.io.env_ops.{env_get, env_set, env_unset, cwd, host_os}
+use app.io.native_build_cache_admission.{native_build_cache_invocation_cwd_v1,
+    native_build_cache_admit_at_v1, native_build_cache_admission_apply_v1,
+    native_build_cache_admission_restore_v1}
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
 use app.io.process_ops.{process_run_timeout, process_run_timeout_live, process_spawn_async, process_wait, process_kill, process_is_running}
 use app.io.process_ops.{PROCESS_PARENT_DEATH_UNSUPPORTED, process_arm_parent_death_kill, process_exists}
@@ -578,6 +581,24 @@ pub fn native_build_frontend_cache_dir_for_v1(args: [text], lane: text) -> text:
             return "{a.substring(12)}/{lane_name}/frontend"
         i = i + 1
     ""
+
+pub fn native_build_cache_flag_positions_v1(args: [text]) -> [i64]:
+    # The CLI owns option grammar. IO admission may rewrite only these actual
+    # flags, never a --source/--output operand which happens to spell a flag.
+    var positions: [i64] = []
+    var index = 0
+    while index < args.len():
+        val arg = args[index]
+        if arg == "--cache-dir":
+            positions = positions.push(index)
+            if index + 1 < args.len():
+                index = index + 1
+        elif arg.starts_with("--cache-dir="):
+            positions = positions.push(index)
+        elif native_build_is_value_consuming_flag(arg) and index + 1 < args.len():
+            index = index + 1
+        index = index + 1
+    positions
 
 pub fn native_build_cache_dir_base_for_v1(args: [text], env_cache_dir: text) -> text:
     var i = 0
@@ -2675,6 +2696,26 @@ pub fn native_build_cache_scope_retention_at_start_v1(args: [text], lease: Nativ
 # ledger (Windows async spawn carries no child stderr; see
 # BUG-WIN-HIR-WORKER-DIAGNOSTICS-20261010).
 pub fn run_native_build_worker(raw_args: [text]) -> i64:
+    val invocation_cwd = match native_build_cache_invocation_cwd_v1():
+        case Ok(value): value
+        case Err(reason):
+            eprint(reason)
+            return 1
+    val plan = match native_build_cache_admit_at_v1(raw_args, native_build_cache_flag_positions_v1(raw_args), invocation_cwd):
+        case Ok(value): value
+        case Err(reason):
+            eprint(reason)
+            return 1
+    if not native_build_cache_admission_apply_v1(plan):
+        eprint("native-build cache admission could not bind admitted paths")
+        return 1
+    val code = run_native_build_worker_admitted_v1(plan.args)
+    if not native_build_cache_admission_restore_v1(plan):
+        eprint("native-build cache admission could not restore parent environment")
+        return 1
+    code
+
+fn run_native_build_worker_admitted_v1(raw_args: [text]) -> i64:
     if not native_build_child_bind_parent_v1():
         val _r = native_file_worker_env_failure_receipt_publish_v1(raw_args, 1, "native-build child failed parent death binding")
         return 1
