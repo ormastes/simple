@@ -1,0 +1,147 @@
+#![allow(primitive_api)] # Native code swap port exposes generation counters, pin IDs, and raw image byte slices
+# IDE A2UI Native Code Swap Port
+#
+# Backend-independent port bridging `IdeA2uiHost` handler generation swaps and
+# request-boundary action dispatch with a native code swap backend (e.g., SMF
+# loader hot-swap slots) without introducing any `compiler.*` dependency in `std.editor`.
+
+use std.common.ui.a2ui.types.{A2uiObjectEntry}
+use std.editor.a2ui.ide_a2ui_hotswap_host.{IdeA2uiHost}
+
+# Candidate code image metadata and bytes for an IDE A2UI surface handler swap.
+pub struct NativeCodeSwapImage:
+    variant_label: text
+    abi_tag: text
+    image_bytes: [u8]
+
+# Opaque reader pin acquired from a native code swap backend for one action dispatch.
+pub struct NativeCodeSwapPin:
+    pin_id: i64
+    module_id: text
+    generation: i64
+    image_bytes: [u8]
+
+# Closure record decoupling `IdeA2uiNativeCodeSwapBridge` from compiler/loader internals.
+pub struct NativeCodeSwapBackend:
+    try_swap: fn(text, i64, NativeCodeSwapImage) -> Result<i64, text>
+    rollback: fn(text, i64) -> Result<i64, text>
+    read_begin: fn(text) -> Result<NativeCodeSwapPin, text>
+    read_end: fn(NativeCodeSwapPin)
+    reclaim: fn(text) -> i64
+    current_generation: fn(text) -> i64
+
+# Association between an IDE A2UI surface `view_id` and a native swap `module_id`.
+pub struct IdeA2uiModuleBinding:
+    view_id: text
+    module_id: text
+
+# Coordinates surface handler swaps and pinned action dispatches across `IdeA2uiHost`
+# and a `NativeCodeSwapBackend`.
+pub class IdeA2uiNativeCodeSwapBridge:
+    bindings: [IdeA2uiModuleBinding]
+
+    static fn create() -> IdeA2uiNativeCodeSwapBridge:
+        IdeA2uiNativeCodeSwapBridge(bindings: [])
+
+    fn _find_binding_index(self, view_id: text) -> i64:
+        var i = 0
+        while i < self.bindings.len():
+            if self.bindings[i].view_id == view_id:
+                return i
+            i = i + 1
+        -1
+
+    fn has_view_binding(self, view_id: text) -> bool:
+        self._find_binding_index(view_id) >= 0
+
+    fn module_for_view(self, view_id: text) -> text:
+        val idx = self._find_binding_index(view_id)
+        if idx < 0:
+            return ""
+        self.bindings[idx].module_id
+
+    me bind_module(view_id: text, module_id: text) -> Result<bool, text>:
+        if view_id == "" or module_id == "":
+            return Err("invalid_native_swap_binding")
+        val idx = self._find_binding_index(view_id)
+        if idx >= 0:
+            self.bindings[idx] = IdeA2uiModuleBinding(view_id: view_id, module_id: module_id)
+            return Ok(true)
+        self.bindings.push(IdeA2uiModuleBinding(view_id: view_id, module_id: module_id))
+        Ok(true)
+
+    me unbind_view(view_id: text) -> bool:
+        val idx = self._find_binding_index(view_id)
+        if idx < 0:
+            return false
+        var kept: [IdeA2uiModuleBinding] = []
+        var i = 0
+        while i < self.bindings.len():
+            if i != idx:
+                kept.push(self.bindings[i])
+            i = i + 1
+        self.bindings = kept
+        true
+
+    # Atomically swap native code in `backend` and switch `host` handler variant;
+    # rolls `backend` back if `host.hot_swap_handler` fails.
+    fn swap_surface_code(
+        self,
+        host: IdeA2uiHost,
+        backend: NativeCodeSwapBackend,
+        view_id: text,
+        image: NativeCodeSwapImage
+    ) -> Result<i64, text>:
+        val idx = self._find_binding_index(view_id)
+        if idx < 0:
+            return Err("unbound_ide_a2ui_native_view:" + view_id)
+        if not host.has_surface(view_id):
+            return Err("unknown_ide_a2ui_surface:" + view_id)
+        val module_id = self.bindings[idx].module_id
+
+        val cur_gen_fn = backend.current_generation
+        val observed = cur_gen_fn(module_id)
+        if observed < 0:
+            return Err("native_code_swap_slot_unavailable:" + module_id)
+
+        val try_swap_fn = backend.try_swap
+        val swapped_gen = try_swap_fn(module_id, observed, image)?
+
+        match host.hot_swap_handler(view_id, image.variant_label, image.abi_tag):
+            case Ok(_host_gen):
+                val reclaim_fn = backend.reclaim
+                val _freed = reclaim_fn(module_id)
+                Ok(swapped_gen)
+            case Err(host_err):
+                val rollback_fn = backend.rollback
+                match rollback_fn(module_id, swapped_gen):
+                    case Ok(_restored):
+                        Err(host_err)
+                    case Err(rb_err):
+                        Err(host_err + ";rollback_failed:" + rb_err)
+
+    # Dispatch a surface action while holding a backend reader pin, always releasing
+    # the pin before returning even when the action handler returns an error.
+    fn dispatch_pinned_action(
+        self,
+        host: IdeA2uiHost,
+        backend: NativeCodeSwapBackend,
+        view_id: text,
+        action_name: text,
+        args: [A2uiObjectEntry],
+        now_ms: i64
+    ) -> Result<text, text>:
+        val idx = self._find_binding_index(view_id)
+        if idx < 0:
+            return Err("unbound_ide_a2ui_native_view:" + view_id)
+        val module_id = self.bindings[idx].module_id
+
+        val read_begin_fn = backend.read_begin
+        val pin = read_begin_fn(module_id)?
+        val dispatch_res = host.dispatch_surface_action(view_id, action_name, args, now_ms)
+        val read_end_fn = backend.read_end
+        read_end_fn(pin)
+        dispatch_res
+
+export NativeCodeSwapImage, NativeCodeSwapPin, NativeCodeSwapBackend
+export IdeA2uiModuleBinding, IdeA2uiNativeCodeSwapBridge
