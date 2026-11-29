@@ -1,0 +1,29 @@
+"""Backend-neutral source operations for typed tile views."""
+
+use std.common.contracts.sosix.operation_v1.{SosixOperationSlot}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation}
+use std.common.processing.tile_ir.{ProcessingTileF16View, ProcessingTileGemmIr}
+use std.gc_async_mut.processing.prepared_backend.{PreparedProcessingExecutor, ProcessingBackendOutcome}
+
+fn matrix_f16_bits(values: [u16], rows: i64, cols: i64) -> ProcessingTileF16View:
+    """Describe a packed row-major matrix of binary16 payloads."""
+    ProcessingTileF16View(values: values, rows: rows, cols: cols, offset: 0, row_stride: cols)
+
+fn gemm(executor: PreparedProcessingExecutor, slot_index: u32, slot: SosixOperationSlot,
+        left: ProcessingTileF16View, right: ProcessingTileF16View,
+        relu: bool = false, tile_rows: i64 = 64, tile_cols: i64 = 64,
+        inner_step: i64 = 32) -> ProcessingBackendOutcome:
+    """Multiply two binary16 views with binary32 accumulation and output.
+
+    Preparation checks both views, shape conformity and tile dimensions before
+    submission. The executor supplies the selected backend and SOSIX binding.
+    """
+    val operation = ProcessingCpuOperation.TileGemm(ProcessingTileGemmIr(
+        left: left, right: right, tile_rows: tile_rows, tile_cols: tile_cols,
+        inner_step: inner_step, relu: relu))
+    match executor.prepare(operation):
+        case Ok(plan): executor.execute(plan, slot_index, slot)
+        case Err(reason): ProcessingBackendOutcome.Rejected(reason)
+
+export matrix_f16_bits, gemm
+export ProcessingTileF16View
