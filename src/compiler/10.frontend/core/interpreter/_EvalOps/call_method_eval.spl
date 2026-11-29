@@ -1334,4 +1334,70 @@ fn eval_int_method(receiver: i64, method_name: text, arg_eids: [i64]) -> i64:
     eval_set_error("no method '" + method_name + "' on int")
     return -1
 
+# ===== Accessor Forwarding (get_/is_/set_) =====
+
+fn _struct_accessor_owner_type(base_val: i64) -> text:
+    if base_val < 0 or val_is_struct(base_val) == false or val_is_boxed_enum(base_val):
+        return ""
+    val stype = val_get_struct_name(base_val)
+    if stype == "" or stype == "__dict":
+        return ""
+    stype
+
+fn _find_struct_accessor_decl(base_val: i64, method_name: text, expected_params: i64) -> i64:
+    val stype = _struct_accessor_owner_type(base_val)
+    if stype == "":
+        return -1
+    val decl_id = struct_member_decl(val_get_struct_decl(base_val), stype, method_name)
+    if decl_id < 0:
+        return -1
+    val d_node = decl_get(decl_id)
+    if d_node.param_names.len() != expected_params:
+        return -1
+    decl_id
+
+fn eval_forward_struct_field_read(base_val: i64, field_name: text) -> i64:
+    if field_name == "" or field_name.starts_with("_"):
+        return -2
+    var decl_id = _find_struct_accessor_decl(base_val, "get_" + field_name, 1)
+    if decl_id < 0:
+        decl_id = _find_struct_accessor_decl(base_val, "is_" + field_name, 1)
+    if decl_id < 0:
+        decl_id = _find_struct_accessor_decl(base_val, field_name, 1)
+    if decl_id < 0:
+        return -2
+    val mutable_recv = decl_get_is_async(decl_id) == 2
+    val recv = if mutable_recv: base_val else: val_copy_if_value_struct(base_val)
+    eval_method_with_cow_args(decl_id, [recv], [], [], [], [])
+
+fn eval_forward_struct_field_read_at_place(base_place: InterpreterValuePlace, base_val: i64, field_name: text) -> i64:
+    if field_name == "" or field_name.starts_with("_"):
+        return -2
+    var decl_id = _find_struct_accessor_decl(base_val, "get_" + field_name, 1)
+    if decl_id < 0:
+        decl_id = _find_struct_accessor_decl(base_val, "is_" + field_name, 1)
+    if decl_id < 0:
+        decl_id = _find_struct_accessor_decl(base_val, field_name, 1)
+    if decl_id < 0:
+        return -2
+    val mutable_recv = decl_get_is_async(decl_id) == 2
+    val recv = if mutable_recv: base_val else: val_copy_if_value_struct(base_val)
+    eval_method_with_cow_args(decl_id, [recv], [], [], [], [base_place])
+
+fn eval_forward_struct_field_write(base_place: InterpreterValuePlace, base_val: i64, field_name: text, store_val: i64) -> i64:
+    if field_name == "" or field_name.starts_with("_"):
+        return -2
+    val decl_id = _find_struct_accessor_decl(base_val, "set_" + field_name, 2)
+    if decl_id < 0:
+        return -2
+    val mutable_recv = decl_get_is_async(decl_id) == 2
+    val recv = if mutable_recv: base_val else: val_copy_if_value_struct(base_val)
+    val arg = val_copy_for_parameter(store_val)
+    val _res = eval_method_with_cow_args(decl_id, [recv, arg], [], [], [], [base_place])
+    if eval_had_error:
+        return -1
+    store_val
+
+export eval_forward_struct_field_read, eval_forward_struct_field_read_at_place, eval_forward_struct_field_write
+
 # ===== Text Methods =====
