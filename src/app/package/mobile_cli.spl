@@ -1,0 +1,345 @@
+#![allow(primitive_api)] # unified mobile packaging CLI argument parser and runner
+# Unified Mobile Packaging CLI
+#
+# Handles:
+#   simple package --target android|ios --gui tauri|native --gpu auto|vulkan|metal
+#                  --release --dry-run --manifest <path> --out-dir <dir>
+#                  --allow-unsigned-dev
+#
+# Uses std.io_runtime facades only (no direct rt_env_get / rt_process_run calls).
+
+use common.ui.embedded_runtime.{
+    MobilePlatformTarget,
+    embedded_execution_mode_label,
+    mobile_platform_target_label,
+    mobile_gui_backend_label
+}
+use std.io_runtime.{dir_create_all, file_exists, file_write, process_run}
+use std.nogc_sync_mut.package.mobile.manifest.{
+    MobilePackageManifest,
+    default_mobile_manifest,
+    parse_mobile_manifest_file
+}
+use std.nogc_sync_mut.package.mobile.planner.{
+    MobileBuildRequest,
+    MobileGuiChoice,
+    MobileGpuChoice,
+    MobilePackagePlan,
+    default_mobile_build_request,
+    parse_gui_choice,
+    parse_gpu_choice,
+    build_mobile_package_plan
+}
+use std.nogc_sync_mut.package.mobile.android_adapter.{
+    plan_android_package,
+    render_android_build_gradle,
+    render_android_bridge_spec
+}
+use std.nogc_sync_mut.package.mobile.ios_adapter.{
+    plan_ios_package,
+    render_ios_project_yml,
+    render_ios_bridge_spec
+}
+use std.nogc_sync_mut.package.mobile.validator.{validate_mobile_package_plan}
+
+struct MobileCliResult:
+    exit_code: i64
+    ok: bool
+    dry_run: bool
+    platform_label: text
+    backend_label: text
+    execution_label: text
+    output_artifact: text
+    generated_files: [text]
+    commands: [text]
+    errors: [text]
+    warnings: [text]
+    summary: text
+
+pub fn parse_mobile_package_args(args: [text]) -> Result<MobileBuildRequest, text>:
+    """Parse CLI arguments for unified mobile packaging into a MobileBuildRequest."""
+    var target_set = false
+    var target = MobilePlatformTarget.Android
+    var gui = MobileGuiChoice.Native
+    var gpu = MobileGpuChoice.Auto
+    var gui_explicit = false
+    var gpu_explicit = false
+    var release = false
+    var dry_run = false
+    var manifest_path = "mobile.sdn"
+    var out_dir = "build/mobile"
+    var allow_unsigned_dev = false
+
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--release":
+            release = true
+            i = i + 1
+            continue
+        if arg == "--dry-run":
+            dry_run = true
+            i = i + 1
+            continue
+        if arg == "--allow-unsigned-dev":
+            allow_unsigned_dev = true
+            i = i + 1
+            continue
+
+        val (matched_kv, flag_name, flag_val, next_i) = _consume_kv_flag(args, i)
+        if not matched_kv:
+            return Err("Unknown mobile package option: {arg}")
+        if flag_val == "":
+            return Err("Missing value for option: {flag_name}")
+        i = next_i
+
+        if flag_name == "--target":
+            val t_low = flag_val.trim().lower()
+            if t_low == "android":
+                target = MobilePlatformTarget.Android
+                target_set = true
+            elif t_low == "ios":
+                target = MobilePlatformTarget.Ios
+                target_set = true
+            else:
+                return Err("Unsupported --target '{flag_val}'; expected 'android' or 'ios'")
+        elif flag_name == "--gui":
+            val gui_res = parse_gui_choice(flag_val)
+            if gui_res.is_err():
+                match gui_res:
+                    Ok(_): return Err("invalid --gui")
+                    Err(e): return Err(e)
+            gui = match gui_res:
+                Ok(v): v
+                Err(e): return Err(e)
+            gui_explicit = true
+        elif flag_name == "--gpu":
+            val gpu_res = parse_gpu_choice(flag_val)
+            if gpu_res.is_err():
+                match gpu_res:
+                    Ok(_): return Err("invalid --gpu")
+                    Err(e): return Err(e)
+            gpu = match gpu_res:
+                Ok(v): v
+                Err(e): return Err(e)
+            gpu_explicit = true
+        elif flag_name == "--manifest":
+            manifest_path = flag_val
+        elif flag_name == "--out-dir":
+            out_dir = flag_val
+        else:
+            return Err("Unknown mobile package option: {flag_name}")
+
+    if not target_set:
+        return Err("Missing required --target <android|ios> flag")
+
+    var req = default_mobile_build_request(target)
+    req.gui = gui
+    req.gpu = gpu
+    req.gui_explicit = gui_explicit
+    req.gpu_explicit = gpu_explicit
+    req.release = release
+    req.dry_run = dry_run
+    req.manifest_path = manifest_path
+    req.out_dir = out_dir
+    req.allow_unsigned_dev = allow_unsigned_dev
+    Ok(req)
+
+pub fn run_mobile_package_cli(args: [text]) -> MobileCliResult:
+    """Execute or dry-run mobile packaging from CLI arguments."""
+    val req_res = parse_mobile_package_args(args)
+    if req_res.is_err():
+        val err_msg = match req_res:
+            Ok(_): "argument parse failed"
+            Err(e): e
+        return _err_result(false, [err_msg])
+    val req = match req_res:
+        Ok(v): v
+        Err(e): return _err_result(false, [e])
+
+    val manifest_res = _load_manifest_for_request(req)
+    if manifest_res.is_err():
+        val err_msg = match manifest_res:
+            Ok(_): "manifest load failed"
+            Err(e): e
+        return _err_result(req.dry_run, [err_msg])
+    val manifest = match manifest_res:
+        Ok(v): v
+        Err(e): return _err_result(req.dry_run, [e])
+
+    val plan_res = build_mobile_package_plan(req, manifest)
+    if plan_res.is_err():
+        val err_msg = match plan_res:
+            Ok(_): "package plan failed"
+            Err(e): e
+        return _err_result(req.dry_run, [err_msg])
+    val plan = match plan_res:
+        Ok(v): v
+        Err(e): return _err_result(req.dry_run, [e])
+
+    val validation = validate_mobile_package_plan(plan)
+    val plat_lbl = mobile_platform_target_label(plan.platform)
+    val backend_lbl = mobile_gui_backend_label(plan.gui_backend)
+    val exec_lbl = embedded_execution_mode_label(plan.execution_mode)
+
+    if not validation.ok:
+        return MobileCliResult(
+            exit_code: 1,
+            ok: false,
+            dry_run: req.dry_run,
+            platform_label: plat_lbl,
+            backend_label: backend_lbl,
+            execution_label: exec_lbl,
+            output_artifact: plan.output_artifact,
+            generated_files: [],
+            commands: [],
+            errors: validation.errors,
+            warnings: validation.warnings,
+            summary: "Mobile package validation failed: " + validation.errors.join("; ")
+        )
+
+    var planned_files: [text] = []
+    var planned_cmds: [text] = []
+    var config_name = ""
+    var config_body = ""
+    var bridge_name = ""
+    var bridge_body = ""
+    var stage_dir = "{req.out_dir}/{plat_lbl}"
+
+    match plan.platform:
+        case MobilePlatformTarget.Android:
+            val a_plan = plan_android_package(plan)
+            config_name = "{stage_dir}/build.gradle.kts"
+            config_body = render_android_build_gradle(a_plan)
+            bridge_name = "{stage_dir}/bridge_spec.txt"
+            bridge_body = render_android_bridge_spec(a_plan)
+            planned_files = [config_name, bridge_name]
+            planned_cmds = a_plan.commands
+        case MobilePlatformTarget.Ios:
+            val i_plan = plan_ios_package(plan)
+            config_name = "{stage_dir}/project.yml"
+            config_body = render_ios_project_yml(i_plan)
+            bridge_name = "{stage_dir}/bridge_spec.txt"
+            bridge_body = render_ios_bridge_spec(i_plan)
+            planned_files = [config_name, bridge_name]
+            planned_cmds = i_plan.commands
+        case _:
+            return _err_result(req.dry_run, ["Unsupported mobile target: {plat_lbl}"])
+
+    val summary = _format_summary(plan, planned_files, planned_cmds)
+    if req.dry_run:
+        return MobileCliResult(
+            exit_code: 0,
+            ok: true,
+            dry_run: true,
+            platform_label: plat_lbl,
+            backend_label: backend_lbl,
+            execution_label: exec_lbl,
+            output_artifact: plan.output_artifact,
+            generated_files: planned_files,
+            commands: planned_cmds,
+            errors: [],
+            warnings: validation.warnings,
+            summary: summary
+        )
+
+    if not dir_create_all(stage_dir):
+        return _err_result(false, ["Failed to create mobile staging directory: {stage_dir}"])
+    if not file_write(config_name, config_body):
+        return _err_result(false, ["Failed to write generated platform spec: {config_name}"])
+    if not file_write(bridge_name, bridge_body):
+        return _err_result(false, ["Failed to write generated bridge spec: {bridge_name}"])
+
+    val exec_err = _execute_platform_build(plan.platform, stage_dir, planned_cmds)
+    if exec_err != "":
+        return MobileCliResult(
+            exit_code: 1,
+            ok: false,
+            dry_run: false,
+            platform_label: plat_lbl,
+            backend_label: backend_lbl,
+            execution_label: exec_lbl,
+            output_artifact: plan.output_artifact,
+            generated_files: planned_files,
+            commands: planned_cmds,
+            errors: [exec_err],
+            warnings: validation.warnings,
+            summary: exec_err
+        )
+
+    MobileCliResult(
+        exit_code: 0,
+        ok: true,
+        dry_run: false,
+        platform_label: plat_lbl,
+        backend_label: backend_lbl,
+        execution_label: exec_lbl,
+        output_artifact: plan.output_artifact,
+        generated_files: planned_files,
+        commands: planned_cmds,
+        errors: [],
+        warnings: validation.warnings,
+        summary: summary
+    )
+
+fn _load_manifest_for_request(req: MobileBuildRequest) -> Result<MobilePackageManifest, text>:
+    if file_exists(req.manifest_path):
+        return parse_mobile_manifest_file(req.manifest_path)
+    if req.manifest_path == "mobile.sdn":
+        return Ok(default_mobile_manifest())
+    Err("Mobile manifest not found: {req.manifest_path}")
+
+fn _execute_platform_build(platform: MobilePlatformTarget, stage_dir: text, cmds: [text]) -> text:
+    val tool = match platform:
+        case MobilePlatformTarget.Android: "gradle"
+        case MobilePlatformTarget.Ios: "xcodebuild"
+        case _: ""
+    if tool == "":
+        return "Unsupported mobile platform for build execution"
+
+    val (_, _, which_code) = process_run("which", [tool])
+    if which_code != 0:
+        return "Required platform toolchain '{tool}' is not installed on this host (staged files in {stage_dir}; run with --dry-run on non-target hosts)"
+
+    val cmd_line = cmds.join(" && ")
+    val (_, stderr, run_code) = process_run("sh", ["-c", cmd_line])
+    if run_code != 0:
+        return "Mobile build command failed (exit={run_code}): {stderr}"
+    ""
+
+fn _format_summary(plan: MobilePackagePlan, files: [text], cmds: [text]) -> text:
+    val plat = mobile_platform_target_label(plan.platform)
+    val backend = mobile_gui_backend_label(plan.gui_backend)
+    val exec_mode = embedded_execution_mode_label(plan.execution_mode)
+    val mode_kind = if plan.request.dry_run then "dry-run" else "build"
+    "mobile-package ({mode_kind}): target={plat} backend={backend} execution={exec_mode} closure={plan.closure.modules.len()} artifact={plan.output_artifact} files={files.len()} commands={cmds.len()}"
+
+fn _consume_kv_flag(args: [text], idx: i64) -> (bool, text, text, i64):
+    val arg = args[idx]
+    val known = ["--target", "--gui", "--gpu", "--manifest", "--out-dir"]
+    for prefix in known:
+        if arg == prefix:
+            if idx + 1 >= args.len():
+                return (true, prefix, "", idx + 1)
+            return (true, prefix, args[idx + 1], idx + 2)
+        val eq_prefix = "{prefix}="
+        if arg.starts_with(eq_prefix):
+            val val_part = arg[eq_prefix.len():]
+            return (true, prefix, val_part, idx + 1)
+    (false, "", "", idx)
+
+fn _err_result(dry_run: bool, errors: [text]) -> MobileCliResult:
+    MobileCliResult(
+        exit_code: 1,
+        ok: false,
+        dry_run: dry_run,
+        platform_label: "",
+        backend_label: "",
+        execution_label: "",
+        output_artifact: "",
+        generated_files: [],
+        commands: [],
+        errors: errors,
+        warnings: [],
+        summary: errors.join("; ")
+    )
