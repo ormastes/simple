@@ -54,14 +54,36 @@ while True:
                        "findings": [{"command": "DIALOG.OK", "severity": "BLOCK"}]}
             result = {"content": [{"type": "text", "text": json.dumps(payload)}]}
         if mode.startswith("source"):
+            import hashlib
             from pathlib import Path
-            source = Path(message["params"]["arguments"]["path"]).read_text(encoding="utf-8")
-            if mode == "source-truncated": source = source[:3]
-            payload = {"status": "ok", "mode": "raw", "source_text": source,
-                       "provider_level": "L0", "snapshot_id": "fixture-snapshot"}
+            arguments = message["params"]["arguments"]
+            path = Path(arguments["path"])
+            rejected = False
+            if not path.exists():
+                payload = {"status": "error", "reason": "bounded_regular_file_read_failed"}
+                rejected = True
+            else:
+                source = path.read_text(encoding="utf-8")
+                snapshot = hashlib.sha256(source.encode()).hexdigest()
+                if arguments.get("snapshot_id") and arguments["snapshot_id"] != snapshot:
+                    payload = {"status": "stale", "reason": "source_snapshot_changed"}
+                    rejected = True
+                else:
+                    if mode == "source-truncated": source = source[:3]
+                    payload = {"status": "ok", "mode": "raw", "source_text": source,
+                               "provider_level": "L0", "snapshot_id": snapshot}
             result = {"content": [{"type": "text", "text": json.dumps(payload)}]}
+            if rejected: result["isError"] = True
         if mode.startswith("query"):
-            result = {"content": [{"type": "text", "text": "Type: " + ("i64" if mode == "query" else "text")}]}
+            from pathlib import Path
+            arguments = message["params"]["arguments"]
+            malformed = arguments["line"] < 0 or not isinstance(arguments["character"], int)
+            if malformed:
+                result = {"isError": True, "content": [{"type": "text", "text": "Missing required argument: file/line/character"}]}
+            else:
+                source = Path(arguments["file"]).read_text(encoding="utf-8")
+                kind = "text" if mode == "query-wrong" or "-> text" in source else "i64"
+                result = {"content": [{"type": "text", "text": "Type: " + kind}]}
     reply = {"jsonrpc": "2.0", "id": message["id"], "result": result}
     if method == "phase4/unknown-method" and mode != "bad-negative":
         reply = {"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32601}}
@@ -129,14 +151,14 @@ class ProtocolAcceptanceTests(unittest.TestCase):
             self.exercise("commands-error", profile="t32_mcp")
 
     def test_source_open_reads_exact_fixture(self):
-        self.assertEqual(self.exercise("source", profile="simple_mcp_server"), 5)
+        self.assertEqual(self.exercise("source", profile="simple_mcp_server"), 8)
 
     def test_source_open_cannot_pass_with_truncated_content(self):
         with self.assertRaisesRegex(AssertionError, "changed or truncated"):
             self.exercise("source-truncated", profile="simple_mcp_server")
 
     def test_language_query_resolves_return_type(self):
-        self.assertEqual(self.exercise("query", profile="simple_lsp_mcp_server"), 5)
+        self.assertEqual(self.exercise("query", profile="simple_lsp_mcp_server"), 8)
 
     def test_language_query_cannot_pass_with_wrong_type(self):
         with self.assertRaisesRegex(AssertionError, "resolve i64"):
