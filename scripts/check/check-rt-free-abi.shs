@@ -1,27 +1,75 @@
 #!/bin/sh
-set -eu
+set -u
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-cd "$ROOT_DIR"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ $# -ge 2 ] || { echo "ERROR — nothing was checked (--root requires a directory)"; exit 2; }
+            ROOT_DIR="$2"; shift 2 ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
 
-bad=$(rg -n '(^|extern |pub extern )fn rt_free\([^\n]*,|rt_free\([^"\n]*,' \
-    src test --glob '*.spl' || true)
-bad=$(printf '%s\n' "$bad" | grep -v 'simple_runtime.contains("void rt_free(void \*ptr, spl_i64 size)")' || true)
-if [ -n "$bad" ]; then
-    printf '%s\n' "$bad" >&2
-    echo "rt_free ABI check failed: pure-Simple declarations/calls must pass one pointer" >&2
-    exit 1
+cd "$ROOT_DIR" 2>/dev/null || { echo "ERROR — nothing was checked (cannot cd to $ROOT_DIR)"; exit 2; }
+command -v rg >/dev/null 2>&1 || { echo "ERROR — nothing was checked (rg not found)"; exit 2; }
+[ -d src ] && [ -d test ] || { echo "ERROR — nothing was checked (src/ or test/ directory missing)"; exit 2; }
+
+tmp_out=$(mktemp) || { echo "ERROR — nothing was checked (mktemp failed)"; exit 2; }
+trap 'rm -f "$tmp_out"' EXIT INT TERM
+
+rg -n '(^|extern |pub extern )fn rt_free\([^)\n]*,|\brt_free\([^")(\n]*,' \
+    src test --glob '*.spl' >"$tmp_out" 2>/dev/null
+rg_rc=$?
+if [ "$rg_rc" -gt 1 ]; then
+    echo "ERROR — nothing was checked (source scan failed rc=$rg_rc)"
+    exit 2
 fi
 
-rg -q 'void[[:space:]]+rt_free\(void\*[[:space:]]+ptr\)' src/runtime/runtime_native.c
-rg -q 'void[[:space:]]+rt_free\(uint8_t\*[[:space:]]+ptr\)' src/runtime/runtime_memory.c
-rg -q 'void rt_free\(void \*ptr\)' src/os/libc/simpleos_simple_runtime.c
-rg -q 'RuntimeFuncSpec::new\("rt_free", &\[I64\], &\[\]\)' \
-    src/compiler_rust/compiler/src/codegen/runtime_sffi.rs
-rg -q 'pub fn rt_free\(ptr: \*mut u8\)' \
-    src/compiler_rust/runtime/src/value/sffi/memory.rs
+if [ -s "$tmp_out" ]; then
+    tmp_bad=$(mktemp) || { echo "ERROR — nothing was checked (mktemp failed)"; exit 2; }
+    grep -v 'simple_runtime.contains("void rt_free(void \*ptr, spl_i64 size)")' "$tmp_out" >"$tmp_bad"
+    gv_rc=$?
+    if [ "$gv_rc" -gt 1 ]; then
+        rm -f "$tmp_bad"
+        echo "ERROR — nothing was checked (filter failed rc=$gv_rc)"
+        exit 2
+    fi
+    if [ -s "$tmp_bad" ]; then
+        cat "$tmp_bad" >&2
+        rm -f "$tmp_bad"
+        echo "FAIL — pure-Simple rt_free declarations/calls must pass one pointer"
+        exit 1
+    fi
+    rm -f "$tmp_bad"
+fi
+
+check_boundary() {
+    _file=$1
+    _pat=$2
+    _label=$3
+    [ -f "$_file" ] || { echo "ERROR — nothing was checked (missing $_file)"; exit 2; }
+    rg -q "$_pat" "$_file" 2>/dev/null
+    _crc=$?
+    if [ "$_crc" -gt 1 ]; then
+        echo "ERROR — nothing was checked (boundary scan failed on $_file rc=$_crc)"
+        exit 2
+    elif [ "$_crc" -ne 0 ]; then
+        echo "FAIL — $_label mismatch in $_file"
+        exit 1
+    fi
+}
+
+check_boundary src/runtime/runtime_native.c 'void[[:space:]]+rt_free\(void\*[[:space:]]+ptr\)' "C runtime_native rt_free ABI"
+check_boundary src/runtime/runtime_memory.c 'void[[:space:]]+rt_free\(uint8_t\*[[:space:]]+ptr\)' "C runtime_memory rt_free ABI"
+check_boundary src/os/libc/simpleos_simple_runtime.c 'void rt_free\(void \*ptr\)' "SimpleOS libc rt_free ABI"
+check_boundary src/compiler_rust/compiler/src/codegen/runtime_sffi.rs 'RuntimeFuncSpec::new\("rt_free", &\[I64\], &\[\]\)' "Rust codegen rt_free RuntimeFuncSpec"
+check_boundary src/compiler_rust/runtime/src/value/sffi/memory.rs 'pub fn rt_free\(ptr: \*mut u8\)' "Rust runtime rt_free ABI"
 
 echo "rt_free_abi=pass"
 echo "hosted_platforms=linux,macos,windows,bsd"
 echo "hosted_cpus=x86_64,aarch64"
 echo "simpleos_boundary=one-pointer-libc-or-documented-bump-arena"
+echo "PASS — 6 rt_free ABI checks passed (0 multi-arg pure-Simple violations, 5 runtime/codegen boundaries verified)"
+exit 0

@@ -194,3 +194,15 @@ compiler front-end lane). First-hand this lane: `sh scripts/check/check-rules-sd
 re-run at this exact base prints `PASS — 10 gates checked, 0 shrank, 0 skipped (ref HEAD)` — the
 committed rules.sdl is digest-consistent here, so the ne4 lane's binding repair stands merged.
 Per-gate owner programs unchanged.
+
+
+## Update 2026-11-29
+
+- **Lane 1C (`check-scripts`) Linux re-measurement:**
+  - `sh scripts/check/check-core-lib-purity.shs`: `FAIL — 1597 file(s) scanned, 43 new violation(s), 1 stale baseline entry(ies)` (exit 1; real host-tier refactor debt).
+  - `sh scripts/check/check-seed-extern-registry.shs`: `FAIL — 2755 extern(s) checked, 64 new unregistered, 168 stale baseline entry(ies)` (exit 1; registration/baseline owner debt).
+  - `sh scripts/check/check-bodyless-block-parity.shs`: `FAIL — 8 case(s) checked, divergent: native-build/shapeB native-build/shapeD` (exit 1; `run/` path green, pure-Simple `native-build` B/D still failing).
+  - `sh scripts/check/check-sffi-v2-authority.shs`: `FAIL — 14 of 44 guard(s) failed` (exit 1; SFFI lane work).
+  - Context gates: `sh scripts/check/check-rules-sdl.shs --group quick` -> `PASS — 10 gates checked, 0 shrank, 0 skipped (ref HEAD, group quick)` (exit 0); `sh scripts/check/check-interpreter-extern-registry-gap.shs` -> `FAIL — 262 symbol(s) checked, 1 new, 10 stale` (new: `rt_actor_try_send`); `sh scripts/check/check-type-walk-constructor-parity.shs` -> `FAIL — 14 constructor(s) checked; unprojected and unallowlisted: Shared Unique; stale allowlist (now projected): Optional Reference` (exit 1).
+  - **Fixed in this lane:** `scripts/check/check-rt-free-abi.shs` was false-RED (`exit 1`) because its regex matched `_insert_free(...)` (missing `\b` word boundary) and `"extern fn rt_free(ptr: i64)",` (trailing comma outside closing `)`), and lacked em-dash verdicts (`rg ... || true`). Fixed the regex, added direct `rg` exit-code handling, and conformed verdicts (`PASS — 6 rt_free ABI checks passed`, `exit 0`; verified with clean/sabotage/error fixtures and `test/01_unit/runtime/rt_free_abi_contract_spec.spl` 1/1 PASS).
+  - Status stays `open` for the remaining real compiler/lib/SFFI debt.
