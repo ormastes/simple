@@ -18,7 +18,12 @@ static void write_file_at(int root,const char* name,const char* bytes) {
 }
 int main(void) {
     alarm(20);
-    char root[]="/tmp/simple-stream-transport-XXXXXX";assert(mkdtemp(root));
+    char root[4096];
+    const char* temp_root=getenv("TMPDIR");
+    if(!temp_root||!*temp_root)temp_root="/tmp";
+    int len=snprintf(root,sizeof(root),"%s/simple-stream-transport-XXXXXX",temp_root);
+    assert(len>0&&(size_t)len<sizeof(root));
+    assert(mkdtemp(root));
     const char* identity="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const char* other="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     int64_t generation=rt_process_stream_reserve_v2();assert(generation>0);
@@ -89,7 +94,7 @@ int main(void) {
     assert(eof&&strcmp(bytes,"streamX")==0);
     int child_status=0;assert(waitpid(child,&child_status,0)==child&&WIFEXITED(child_status)&&WEXITSTATUS(child_status)==0);
     /* A mutable pathname cannot replace the pinned root's proof authority. */
-    char moved[4096];snprintf(moved,sizeof(moved),"%s-pinned",root);assert(rename(root,moved)==0);
+    char moved[sizeof(root)+sizeof("-pinned")];snprintf(moved,sizeof(moved),"%s-pinned",root);assert(rename(root,moved)==0);
     assert(mkdir(root,0700)==0);int replacement=open(root,O_RDONLY|O_DIRECTORY|O_CLOEXEC);assert(replacement>=0);
     const char* forged="SIMPLE-GROUP-STREAM-UNLAUNCHED-2\nforged\n";
     write_file_at(replacement,"broker.stream.unlaunched.sdn",forged);
