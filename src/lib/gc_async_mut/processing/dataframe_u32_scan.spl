@@ -1,0 +1,195 @@
+"""Own a contiguous U32 column snapshot and bind it to prepared processing.
+
+The column owner serializes publication, preparation and submission. The SOSIX
+executor retains accepted work and owns its result and provider retirement.
+"""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingCompletion, ProcessingObservation, ProcessingTicket,
+    processing_ticket_snapshot, processing_tickets_match
+}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_filter_u32_ir.{
+    processing_ir_db_filter_u32, processing_db_filter_u32_validate
+}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.processing.owner_generation.{processing_allocate_owner_generation}
+use std.gc_async_mut.processing.configured_sosix.{
+    ConfiguredSosixProcessingExecutor, PreparedSosixPlan, ProcessingDeviceEvidence
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.processing.backend_selection.{processing_selected_backend}
+
+val MAX_COLUMN_GENERATION: i64 = 9223372036854775807
+
+struct ProcessingU32ColumnSnapshot:
+    owner: i64
+    generation: i64
+    schema: text
+    member: text
+    first_row: i64
+    row_count: i64
+
+struct PreparedU32ColumnScan:
+    snapshot: ProcessingU32ColumnSnapshot
+    sequence: i64
+
+struct ProcessingU32ColumnRows:
+    snapshot: ProcessingU32ColumnSnapshot
+    rows: [i64]
+    completion: ProcessingCompletion
+    origin: ProcessingBackendOrigin
+    device: ProcessingDeviceEvidence
+
+struct AcceptedU32ColumnScan:
+    snapshot: ProcessingU32ColumnSnapshot
+    ticket: ProcessingTicket
+
+fn _copy_snapshot(source: ProcessingU32ColumnSnapshot) -> ProcessingU32ColumnSnapshot:
+    ProcessingU32ColumnSnapshot(owner: source.owner, generation: source.generation,
+        schema: source.schema, member: source.member, first_row: source.first_row,
+        row_count: source.row_count)
+
+fn _same_snapshot(left: ProcessingU32ColumnSnapshot, right: ProcessingU32ColumnSnapshot) -> bool:
+    left.owner == right.owner and left.generation == right.generation and
+        left.schema == right.schema and left.member == right.member and
+        left.first_row == right.first_row and left.row_count == right.row_count
+
+fn _absolute_rows(snapshot: ProcessingU32ColumnSnapshot, offsets: [i64]) -> Result<[i64], text>:
+    var previous: i64 = -1
+    var rows: [i64] = []
+    for offset in offsets:
+        if offset <= previous or offset >= snapshot.row_count:
+            return Err("processing-column-provider-row-order-invalid")
+        rows.push(snapshot.first_row + offset)
+        previous = offset
+    Ok(rows)
+
+class ProcessingU32ColumnScanOwner:
+    executor: ConfiguredSosixProcessingExecutor
+    current: ProcessingU32ColumnSnapshot
+    values: [u32]
+    sequence: i64
+    prepared: PreparedSosixPlan?
+    accepted: AcceptedU32ColumnScan?
+    terminal_observed: bool
+
+    # @allow(primitive_api) slot_index is assigned by the canonical SOSIX owner.
+    static fn open(session: SosixCapabilityRef, profile: ProcessingBackendProfile,
+            slot_index: u32, schema: text, member: text) -> Result<ProcessingU32ColumnScanOwner, text>:
+        if schema == "" or member == "":
+            return Err("processing-column-identity-empty")
+        val owner = processing_allocate_owner_generation()
+        if owner <= 0:
+            return Err("processing-column-owner-exhausted")
+        match ConfiguredSosixProcessingExecutor.open(session, profile, slot_index):
+            case Err(reason): Err(reason)
+            case Ok(executor):
+                val current = ProcessingU32ColumnSnapshot(owner: owner, generation: 0,
+                    schema: schema, member: member, first_row: 0, row_count: 0)
+                Ok(ProcessingU32ColumnScanOwner(executor: executor, current: current,
+                    values: [], sequence: 0, prepared: None, accepted: None, terminal_observed: false))
+
+    # @allow(primitive_api) slot_index is assigned by the canonical SOSIX owner.
+    static fn open_selected(session: SosixCapabilityRef, slot_index: u32,
+            schema: text, member: text) -> Result<ProcessingU32ColumnScanOwner, text>:
+        ProcessingU32ColumnScanOwner.open(session, processing_selected_backend(), slot_index, schema, member)
+
+    # @allow(primitive_api) first_row is the source ordinal of the contiguous batch.
+    me publish(first_row: i64, values: [u32]) -> Result<ProcessingU32ColumnSnapshot, text>:
+        if self.accepted.?:
+            return Err("processing-column-result-outstanding")
+        if self.current.generation == MAX_COLUMN_GENERATION:
+            return Err("processing-column-generation-exhausted")
+        val validation = processing_db_filter_u32_validate(
+            processing_ir_db_filter_u32(values, 0u32, 0xffffffffu32))
+        if not validation.valid:
+            return Err(validation.reason)
+        val count = values.len().to_i64()
+        if first_row < 0 or (count > 0 and first_row > MAX_COLUMN_GENERATION - (count - 1)):
+            return Err("processing-column-row-extent-invalid")
+        # Freeze an independent buffer even if the caller aliases its array.
+        var frozen: [u32] = []
+        for value in values:
+            frozen.push(value)
+        self.values = frozen
+        self.prepared = None
+        val current = self.current
+        val next = ProcessingU32ColumnSnapshot(owner: current.owner,
+            generation: current.generation + 1, schema: current.schema, member: current.member,
+            first_row: first_row, row_count: count)
+        self.current = next
+        Ok(_copy_snapshot(next))
+
+    # @allow(primitive_api) bounds have exactly the U32 ProcessingIR width.
+    me prepare(snapshot: ProcessingU32ColumnSnapshot,
+            minimum: u32, maximum: u32) -> Result<PreparedU32ColumnScan, text>:
+        if self.accepted.?:
+            return Err("processing-column-result-outstanding")
+        if self.current.generation == 0 or not _same_snapshot(self.current, snapshot):
+            return Err("processing-column-snapshot-mismatch")
+        if self.sequence == MAX_COLUMN_GENERATION:
+            return Err("processing-column-preparation-exhausted")
+        val operation = ProcessingCpuOperation.FilterU32(
+            processing_ir_db_filter_u32(self.values, minimum, maximum))
+        match self.executor.prepare(operation):
+            case Err(reason): Err(reason)
+            case Ok(plan):
+                self.sequence = self.sequence + 1
+                self.prepared = Some(plan)
+                Ok(PreparedU32ColumnScan(snapshot: _copy_snapshot(self.current), sequence: self.sequence))
+
+    me submit(scan: PreparedU32ColumnScan) -> Result<ProcessingTicket, text>:
+        if self.accepted.?:
+            return Err("processing-column-result-outstanding")
+        if not _same_snapshot(self.current, scan.snapshot) or scan.sequence != self.sequence:
+            return Err("processing-column-preparation-stale")
+        if val plan = self.prepared:
+            match self.executor.submit(plan):
+                case Err(reason): return Err(reason)
+                case Ok(ticket):
+                    self.accepted = Some(AcceptedU32ColumnScan(snapshot: self.current,
+                        ticket: processing_ticket_snapshot(ticket)))
+                    self.terminal_observed = false
+                    return Ok(ticket)
+        Err("processing-column-preparation-stale")
+
+    me observe(ticket: ProcessingTicket) -> Result<ProcessingObservation, text>:
+        match self.executor.observe(ticket):
+            case Ok(ProcessingObservation.Terminal(receipt)):
+                self.terminal_observed = true
+                Ok(ProcessingObservation.Terminal(receipt))
+            case Ok(ProcessingObservation.Pending): Ok(ProcessingObservation.Pending)
+            case Ok(ProcessingObservation.Unknown): Ok(ProcessingObservation.Unknown)
+            case Err(reason): Err(reason)
+
+    me take_rows(ticket: ProcessingTicket) -> Result<ProcessingU32ColumnRows, text>:
+        if val accepted = self.accepted:
+            if not processing_tickets_match(accepted.ticket, ticket):
+                return Err("processing-column-ticket-mismatch")
+            if not self.terminal_observed:
+                return Err("processing-column-result-unavailable")
+            val result = self.executor.take_result(ticket)
+            self.accepted = None
+            self.prepared = None
+            match result:
+                case Err(reason): return Err(reason)
+                case Ok(completed):
+                    match completed.output:
+                        case ProcessingCpuOutput.FilterU32(offsets):
+                            match _absolute_rows(accepted.snapshot, offsets):
+                                case Err(reason): return Err(reason)
+                                case Ok(rows):
+                                    return Ok(ProcessingU32ColumnRows(snapshot: _copy_snapshot(accepted.snapshot),
+                                        rows: rows, completion: completed.completion,
+                                        origin: completed.origin, device: completed.device))
+                        case _: return Err("processing-column-output-kind-mismatch")
+        Err("processing-column-stale-ticket")
+
+    # @allow(primitive_api) false means provider retirement remains unconfirmed.
+    me shutdown() -> bool:
+        self.executor.shutdown()
+
+export ProcessingU32ColumnSnapshot, PreparedU32ColumnScan, ProcessingU32ColumnRows
+export ProcessingU32ColumnScanOwner
