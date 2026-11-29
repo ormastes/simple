@@ -50,8 +50,8 @@ or change freestanding port behavior.
 ## Correct existing boundary and regression
 
 The production dynlib owner now uses one
-`@when(baremetal or simpleos): ... @else: ... @end` block. Both names and the
-Boolean expression are supported by the existing early branch-selection
+`@when(os="none" or os="simpleos"): ... @else: ... @end` block. These explicit
+OS comparisons and the Boolean expression are supported by the existing early branch-selection
 grammar. The Rust owner is `parser/src/cond_compile.rs::select_branches`, used
 before import parsing; the Pure-Simple owner is
 `src/compiler/10.frontend/core/parser_preprocessor.spl`. Both already share
