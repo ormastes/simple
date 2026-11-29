@@ -182,3 +182,44 @@ returns the strict HWIR provenance for host verification. The public API guard
 passed for the VHDL change. Both provider changes still require runtime DLL
 admission evidence from the native Phase 4 build.
 [Provider validation run](https://github.com/ormastes/simple/actions/runs/46281577734)
+
+### Windows Phase 2 failure evidence
+
+The provider branch at `6949ca75cc7167afdaf8e1bcab40a3ce3b0df1d6`
+passed the hosted Windows Phase 1 job. Its Phase 2 attempt failed on the LLVM
+IR file for `lib.common.io.types` and reported that a file worker could not
+be reaped. Diagnostic artifact `15323477373` records `admission: none`.
+Its `evidence/step.log` SHA-256 is
+`75a69f27558046e99a5b06a9bec65fbb6214590010c798d7f12cb1894c1323b4`.
+[Provider rung 2 job](https://github.com/ormastes/simple/actions/runs/46286169703/job/141444194648)
+
+The writer diagnostic branch at `3cc3ec73691f12b56aafcb878774a048f3a1132a`
+reached the same module. The positional write returned the expected 26,651
+bytes and the next file-size lookup returned `-1` on the reused IR path.
+Diagnostic artifact `15322944065` contains the failure, with
+`evidence/step.log` SHA-256
+`916850655c76c6e0c9ce44c239e9187074163a4c56bed8c93f8ac028b4ebf8cb`.
+[Writer diagnostic job](https://github.com/ormastes/simple/actions/runs/46289828399/job/141439819163)
+
+A local native Windows probe reproduced reuse of a process handle after a
+terminal wait had closed it. A subsequent liveness check treated the reused
+handle as running. The combined candidate at `be1cd6769a070cd8fa3a829849aadd3ae14ca7ae`
+uses the terminal wait result before reclaiming the worker's MIR export.
+The private LLVM staging candidate at `7e83f12d1fc63abe8c518eb9e93ab797d6770769`
+also gives each Windows bootstrap compilation a fresh IR and object path.
+[Combined validation](https://github.com/ormastes/simple/actions/runs/46291539280)
+[Private staging validation](https://github.com/ormastes/simple/actions/runs/46297490793)
+
+A local C provider probe used the Phase 1 artifact from the provider branch
+at `f87df1da9dac6d10ad4f20ede3fa160275ba2dfc`. The compiler SHA-256 was
+`21fda6f0a840e680066383af4026a7f17cd923e78157f4270aab2587d18ac4f7`.
+With a 12 GiB process-tree RSS cap, the worker profile rejected the inherited
+environment and lowering continued serially. The build hit its 1,200-second
+timeout with exit `124` before linking a DLL. The build log SHA-256 is
+`912e2bd833e7f5bf888a227874615f73fc10440efcb96f7cadab66139a9132e3`.
+
+Advance to the host-static Windows Phase 3 debug build after the Phase 2
+producer links and runs its own Hello at the pinned revision. Qualify both
+Phase 3 images with native XRay evidence before using Phase 3b to build
+Phase 4. Phase 4 qualification also requires the provider DLL inventory and
+native loader admission for each backend.
