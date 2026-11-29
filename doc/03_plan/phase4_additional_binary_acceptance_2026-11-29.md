@@ -1,0 +1,99 @@
+# Additional Phase 4 binary acceptance
+
+Status: implementation in progress; no additional artifact is accepted yet.
+This extends the six-tool effort without redefining full Phase 4 completion.
+
+## Producer and build owner
+
+Reuse the workflow's qualified Phase >=3 producer, exact toolchain receipts,
+host and GNU-target Hello gates, normal resource policy, and per-tool caches.
+The canonical P4b owner already builds test/build/MCP/LSP essentials with
+core-c-bootstrap outside strict Stage 4 mode. Eligibility does not prove a
+successful build or execution. Preserve failed attempts and exact hashes.
+
+The additional inventory is:
+
+| Artifact | Source entry | Initial binary gate |
+|---|---|---|
+| simple_test_runner | src/app/test_runner_new/main.spl | Real green/red/zero calibration fixtures with a distinct qualified compiler |
+| simple_build_runner | src/app/buildrunner/main.spl | Environment digest and positive/negative canonical manifest validation |
+| serial_mcp | src/app/serial_mcp/main.spl | Held-open protocol inventory and actual invalid-argument response |
+| sj | src/app/sj/main.spl | Real dependency identity and read-only Git operations in an isolated repository |
+
+Each tool has its own finite matrix job and uniquely named retained artifact;
+the 45-minute compile limit cannot consume the budget of later inventory
+entries. Different jobs use separate runners/caches. A full inventory has ten
+tool rows per selected platform; focused dispatch has one. The codec-only
+diagnostic has one row per selected platform. Source path filters cover all
+four added applications.
+
+The workflow passes explicit artifact and compiler paths to the checker.
+Source-mode wrappers and checker subprocess fixtures are not product evidence.
+Record the executed operations and their coverage limits in SDN receipts.
+
+## Remaining acceptance beyond initial gates
+
+- Test runner: assert body markers, execution counts and expected exit codes,
+  including rejection of no executed assertions. A runner must not select
+  itself as its compiler. Phase >=3 native-build qualification alone does not
+  establish interpreter capability: require actual independent `run FILE`
+  execution before calibration and report failure as a missing prerequisite.
+- Build runner: execute a real settled manifest through the canonical Hello
+  owner and verify its output, target, manager/worker, compiler/runtime,
+  manifest-writer and memory receipts. Offline manifest validation does not
+  establish actual worker execution. The existing Linux cgroup integration
+  fixture is not Windows evidence.
+- Serial MCP: both wire transports and real device or loopback I/O remain
+  necessary. Parameter validation does not establish serial I/O.
+- SJ: preserve installed Git/JJ identities; source-mode logging specs do not
+  establish the packaged executable's process behavior.
+- All binaries: inspect actual imports/dependency closure and run the intended
+  artifact, rather than an installed tool with the same name.
+
+## Full CLI boundary
+
+The canonical full CLI owner sets SIMPLE_BOOTSTRAP_STAGE4=1 for both debug and
+release builds. Changing its link mode does not remove strict capsule
+admission. The first Windows gap is stage4_compiler_backfill_archive_file in
+stage4_symbol_closure.spl, which rejects Windows before archive construction;
+the object-format policy also admits only ELF/Mach-O.
+
+Existing LLVM COFF diagnostics show that symbol renaming leaves definitions
+external, objcopy localization is unsupported, and LLD rejects relocatable
+linking via -r. No equivalent admitted shortcut was found. A real COFF
+relocatable writer needs raw auxiliary-record preservation, section/symbol
+index remapping, relocation rewriting, cross-object reference resolution,
+true private STATIC definitions, COMDAT/weak/bigobj handling, exact public
+manifest admission and unchanged constructor/TLS rejection. The existing PE
+image linker is not that writer.
+
+Do not claim the codec probe, standalone tools, an ordinary main compilation,
+or a linker flag change proves full CLI admission. Once a full CLI exists,
+run the canonical stage4 self-verification, essential-tools smoke, and
+test-runner body-execution checks against that exact artifact.
+
+The exact retained RC68 producer (SHA256
+35ca37211f484d4cc687e0f0242daced83627add92d88a89ffefdcb66cb7c26f)
+confirms this boundary. Its source-bound provenance declares phase 3,
+cli_role bootstrap_only, and bootstrap_main.spl at source 56ad7d154571. Actual
+`--help` exposes compile/native-build only. That exact source's unmarked run
+command is unsupported; marked run is restricted to internal worker entries.
+It is eligible to build the runner, but cannot be its interpreter-calibration
+compiler. Do not interpret that acceptance prerequisite failure as a runner
+regression or bypass it with a seed or worker marker.
+
+## Ownership and checks
+
+Root owns workflow integration and final review/merge. The mingw_triage lane
+owns the additional checker and its focused regressions; msvc_triage reviews
+runtime/COFF boundaries. No release tags or publication are authorized here.
+
+Workflow YAML and all 13 Bash blocks passed syntax validation after the matrix
+scheduling changes; independent wiring review found no remaining substantive
+issues. The updated additional-checker suite passed 20 regressions, including
+the real compiler run preflight's unsupported-command/wrong-output handling
+and prerequisite classification. These subprocess fixtures test the checker;
+they are not native product acceptance evidence.
+No additional native artifact is accepted. Full compiler/lib/MCP verification,
+the source-ledger baseline concern,
+full CLI admission, and all requested binary acceptance remain incomplete.
