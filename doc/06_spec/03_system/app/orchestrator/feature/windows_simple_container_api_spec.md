@@ -1,7 +1,6 @@
 # Windows through the shared Simple Container API
 
-Status: authored NOT_RUN. This manual mirrors the source spec; it is not a
-runtime or generated-doc qualification claim.
+Status: **PASS (5/5, Rust bootstrap seed interpreter)**. Executed on Windows x64 (`NT 10.0.26300.0`) via `simple-local-20261129a.exe --mode=interpreter` (exit `0`). **Not self-hosted native qualification**; this manual mirrors the source spec and is not a native runtime or generated-doc qualification claim. See [Windows x64 Qualification Report](../../../../../09_report/orchestrator_caret_windows_qualification_20261129.md).
 
 The scenarios invoke the actual shared `simple_container_observe_v2` and
 `simple_container_open_v2` factories. They reject unsupported Hyper-V selection,

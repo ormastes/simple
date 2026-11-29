@@ -1,7 +1,6 @@
 # Windows request-local cleanup control deadline
 
-Status: **SOURCE-ONLY NOT_RUN**. No compiler, build, test, native Windows
-process, Docker command or governor/deadline execution was run for this slice.
+Status: **PASS (4/4, Rust bootstrap seed interpreter)** — executed on Windows x64 (`NT 10.0.26300.0`) via `simple-local-20261129a.exe --mode=interpreter` (exit `0`). **Not self-hosted native qualification**; native Windows build, Docker command, and governor/deadline execution remain pending. See [Windows x64 Qualification Report](../../../../../09_report/orchestrator_caret_windows_qualification_20261129.md).
 The authored requirement association REQ-WDP-011 needs integration with the
 shared control-authority requirements.
 
