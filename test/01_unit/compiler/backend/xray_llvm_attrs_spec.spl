@@ -300,6 +300,34 @@ describe "XRay LLVM flag-guard sleds (Windows)":
         val ir = xray_attr_translator("windows").translate_module(xray_attr_module([xray_attr_fn(1, "xr_exit", 1)]))
         expect(ir).to_contain("XRAY-E-UNSUPPORTED-MODE")
 
+    it "rejects 32-bit x86 Windows targets and admits aarch64 Windows targets":
+        val x86_32 = MirToLlvm.create_explicit_target_with_hardening(
+            "probe.attrs", CodegenTarget.X86, "i686", "pc", "windows",
+            "gnu", true, "e-m:x-p:32:32-p270:32:32-p271:32:32-p272:64:64-f64:32:64-f80:32-n8:16:32-a:0:32-S32",
+            false, "hosted").translate_module(xray_attr_module([xray_attr_fn(1, "xr_tail", 2)]))
+        expect(x86_32).to_contain("XRAY-E-UNSUPPORTED-TARGET")
+        val arm64_win = MirToLlvm.create_explicit_target_with_hardening(
+            "probe.attrs", CodegenTarget.AArch64, "aarch64", "pc", "windows",
+            "msvc", true, "e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32",
+            false, "hosted").translate_module(xray_attr_module([xray_attr_fn(1, "xr_tail", 2)]))
+        expect(arm64_win.contains("XRAY-E-")).to_equal(false)
+        expect(arm64_win).to_contain("@__simple_xray_wslot_0 = internal global")
+        expect(arm64_win).to_contain(".section .drectve")
+        expect(arm64_win).to_contain("/EXPORT:__simple_xray_descriptor_v1,DATA")
+
+    it "emits comdat dllexport wrap marker and MSVC export directive when xray_ring_wrap is enabled":
+        var mod_wrap = xray_attr_module([xray_attr_fn(1, "xr_tail", 2)])
+        mod_wrap.xray_ring_wrap = true
+        val gnu_wrap = xray_env_translator("windows", "gnu").translate_module(mod_wrap)
+        expect(gnu_wrap).to_contain("$__simple_xray_ring_wrap_v2 = comdat any")
+        expect(gnu_wrap).to_contain("@__simple_xray_ring_wrap_v2 = linkonce_odr dso_local dllexport constant i64 1, comdat, align 8")
+        expect(gnu_wrap).to_contain("6005640646450433074")
+        expect(gnu_wrap.contains("/EXPORT:__simple_xray_ring_wrap_v2,DATA")).to_equal(false)
+        val msvc_wrap = xray_env_translator("windows", "msvc").translate_module(mod_wrap)
+        expect(msvc_wrap).to_contain("$__simple_xray_ring_wrap_v2 = comdat any")
+        expect(msvc_wrap).to_contain("@__simple_xray_ring_wrap_v2 = linkonce_odr dso_local dllexport constant i64 1, comdat, align 8")
+        expect(msvc_wrap).to_contain("/EXPORT:__simple_xray_ring_wrap_v2,DATA")
+
     it "leaves a windows module with xray off free of any xray text":
         step("Off identity: all xray_mode=0 emits no slot, declaration or edge call")
         val ir = xray_attr_translator("windows").translate_module(xray_attr_module([xray_attr_fn(1, "xr_a", 0)]))
