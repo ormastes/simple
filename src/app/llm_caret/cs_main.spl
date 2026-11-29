@@ -13,14 +13,16 @@ use app.llm_caret.tui_io.{CaretIo, CaretLoopResult, CaretTerminalResult, caret_t
 use std.nogc_sync_mut.io.pipe.{Stdin}
 use std.nogc_sync_mut.tui.terminal.{TerminalSize, terminal_stdin_is_tty,
     terminal_stdout_is_tty, terminal_enter_raw_mode, terminal_exit_raw_mode,
-    terminal_get_size}
+    terminal_get_size, terminal_install_recovery}
+use std.common.layout.text_metrics.{text_cell_width}
 use std.sosix.pty.{sosix_pty_read as pty_read}
 use std.nogc_async_mut.sosix.host_facade.{sosix_platform, sosix_print_raw as print_raw}
 use app.llm_caret.cs_dashboard.{CsAgent, CsDashboard, cs_dashboard_new, cs_refresh,
-    cs_render, cs_handle_command, cs_sub_help_text, cs_shell_words, cs_resolve_exe,
+    cs_render, cs_handle_command, cs_help_text, cs_sub_help_text, cs_shell_words, cs_resolve_exe,
     cs_apply_action, cs_apply_action_with_subscriptions, cs_subscription_env_pairs_v1,
     cs_set_agent_smux_session, cs_frame_rows,
-    cs_poll_screens, cs_resize_agents, cs_agent_area, cs_reap_containers}
+    cs_poll_screens, cs_resize_agents, cs_agent_area, cs_reap_containers,
+    cs_roster_indices, cs_selected_position}
 use app.llm_caret.pane_backend.{pane_send_raw, pane_cleanup_session, pane_spawn_at_env}
 use std.common.contracts.provider_cli.adapter_types_v1.{ProviderCliProviderV1}
 use std.common.contracts.provider_cli.adapter_v1.{decode_provider_cli_provider_v1}
@@ -103,6 +105,23 @@ fn cs_effective_size(cols: i64, rows: i64) -> (i64, i64):
     if r < _CS_MIN_ROWS:
         r = _CS_MIN_ROWS
     (c, r)
+
+fn cs_wants_help(args: [text]) -> bool:
+    for a in args:
+        if a == "-h" or a == "--help":
+            return true
+    false
+
+fn cs_cli_help_text() -> text:
+    "cs - Caret Suite multi-agent dashboard\n\n" +
+    "Usage: cs [session] [options]\n\n" +
+    "Options:\n" +
+    "  --gui               render GUI frame\n" +
+    "  --backend <name>    software | gpu (for GUI frame)\n" +
+    "  --a2ui              render A2UI summary\n" +
+    "  -h, --help          show this help\n\n" +
+    "Dashboard commands:\n" +
+    cs_help_text()
 
 # The session name is the first non-flag argument; flags are reserved for later
 # and are ignored rather than being mistaken for a session.
@@ -1122,12 +1141,6 @@ fn _same_rows(a: [text], b: [text]) -> bool:
         i = i + 1
     true
 
-fn _char_count(s: text) -> i64:
-    var n = 0
-    for _ch in s.chars():
-        n = n + 1
-    n
-
 # The bytes that bring the screen from `prev` to `next`: only changed rows are
 # rewritten (all of them when `full`), with the cursor hidden while drawing and
 # then parked on the input line, inside one synchronized update (DEC 2026) so
@@ -1163,17 +1176,26 @@ fn _cs_char_key(ch: text) -> KeyEvent:
 # Applies a resolved leader route to the dashboard. The live dashboard is a
 # command line (no raw-forward pane), so only agent selection is acted on;
 # every other bound action is reported as not available yet.
-fn _cs_leader_apply(d: CsDashboard, route: KeyRoute) -> CsDashboard:
+# PinnedSlot / NextAgent / PrevAgent resolve against display roster order
+# (pinned first, then MRU, then launch order), not launch-index order.
+fn _cs_leader_apply_via(d: CsDashboard, route: KeyRoute,
+        exec_line: fn(CsDashboard, text) -> (CsDashboard, text, bool)) -> CsDashboard:
     if route.kind != KeyRouteKind.Action:
         return d
-    val n = leader_switch_target(route.action, route.slot, d.selected, d.agents.len())
-    if n > 0:
-        val (next, outcome, _quit) = _cs_step(d, "/switch " + n.to_text())
+    val roster = cs_roster_indices(d)
+    val sel_pos = cs_selected_position(d)
+    val n = leader_switch_target(route.action, route.slot, sel_pos, roster.len())
+    if n > 0 and n <= roster.len():
+        val target_id = d.agents[roster[n - 1]].agent_id
+        val (next, outcome, _quit) = exec_line(d, "/switch " + target_id)
         return _logged_outcome(next, outcome)
     val status = key_route_status(route)
     if status != "":
         return _logged_outcome(d, status)
     _logged_outcome(d, "leader action not available yet")
+
+fn _cs_leader_apply(d: CsDashboard, route: KeyRoute) -> CsDashboard:
+    _cs_leader_apply_via(d, route, _cs_step)
 
 # Pane id of the selected agent, "" when none or unlaunched.
 fn _cs_selected_pane(d: CsDashboard) -> text:
@@ -1266,6 +1288,109 @@ fn cs_terminal_keys_via(d0: CsDashboard, state0: LeaderState, focus0: KeyFocus,
             d = _cs_leader_apply(d, step.route)
     (d, state, focus, "")
 
+struct CsNativeStep:
+    dashboard: CsDashboard
+    state: LeaderState
+    focus: KeyFocus
+    running: bool
+    refreshed: bool
+    replay: text
+
+fn _cs_native_replay_text(keys: [[u8]], start: i64) -> text:
+    var rest: [u8] = []
+    var i = start
+    while i < keys.len():
+        for b in keys[i]:
+            rest.push(b)
+        i = i + 1
+    match bytes_to_text_checked(rest):
+        case Ok(t): t
+        case Err(_): ""
+
+fn cs_native_keys_via(d0: CsDashboard, state0: LeaderState, focus0: KeyFocus,
+        keys: [[u8]], orchestrator_visible: bool,
+        exec_line: fn(CsDashboard, text) -> (CsDashboard, text, bool)) -> CsNativeStep:
+    var d = d0
+    var state = state0
+    var focus = focus0
+    var running = true
+    var refreshed = false
+    # Expand coalesced lone ESC + non-CSI/non-SS3 char (`[27, x]`) into `[27], [x]`.
+    var expanded: [[u8]] = []
+    for k in keys:
+        if k.len() == 2 and k[0] == 27 and k[1] != 91 and k[1] != 79:
+            expanded.push([27])
+            expanded.push([k[1]])
+        else:
+            expanded.push(k)
+    var i = 0
+    while i < expanded.len() and running:
+        val k = expanded[i]
+        i = i + 1
+        if k.len() == 5 and k[0] == 27 and k[1] == 91 and k[2] == 50 and k[3] == 49 and k[4] == 126:
+            val fr = route_workbench_key(state, key_event("f10", k), KeyFocus.NativeView)
+            state = fr.state
+            if fr.route.kind == KeyRouteKind.Action and fr.route.action == LeaderAction.ToggleComposerTerminal:
+                if orchestrator_visible:
+                    d = _logged_outcome(d, "remote pane is read-only")
+                else:
+                    focus = toggle_focus(focus)
+                    d = _logged_outcome(d, _cs_focus_text(d, focus))
+                    return CsNativeStep(dashboard: d, state: state, focus: focus,
+                        running: running, refreshed: refreshed,
+                        replay: _cs_native_replay_text(expanded, i))
+            else:
+                d = _cs_leader_apply_via(d, fr.route, exec_line)
+            continue
+        if k.len() > 1 and k[0] == 27:
+            state = new_leader_state()
+            continue
+        if k.len() == 1 and k[0] == 27:
+            val er = route_workbench_key(state, key_event("esc", k), KeyFocus.NativeView)
+            state = er.state
+            if er.route.kind == KeyRouteKind.Widget:
+                d = _with_input(d, "", d.log)
+            continue
+        match bytes_to_text_checked(k):
+            case Err(_): pass
+            case Ok(ch):
+                val kr = route_workbench_key(state, _cs_char_key(ch), KeyFocus.NativeView)
+                state = kr.state
+                if kr.route.kind != KeyRouteKind.Widget:
+                    if kr.route.kind == KeyRouteKind.Action and kr.route.action == LeaderAction.ToggleComposerTerminal:
+                        if orchestrator_visible:
+                            d = _logged_outcome(d, "remote pane is read-only")
+                            continue
+                        focus = toggle_focus(focus)
+                        d = _logged_outcome(d, _cs_focus_text(d, focus))
+                        return CsNativeStep(dashboard: d, state: state, focus: focus,
+                            running: running, refreshed: refreshed,
+                            replay: _cs_native_replay_text(expanded, i))
+                    d = _cs_leader_apply_via(d, kr.route, exec_line)
+                    continue
+                if ch == "\x03" or ch == "\x04":
+                    running = false
+                elif ch == "\r" or ch == "\n":
+                    val line = d.input
+                    d = _with_input(d, "", d.log)
+                    if line.trim() != "":
+                        val (next, outcome, quit) = exec_line(d, line)
+                        d = _logged_outcome(next, outcome)
+                        refreshed = true
+                        if quit:
+                            running = false
+                elif ch == "\x7f" or ch == "\x08":
+                    d = _with_input(d, _drop_last_char(d.input), d.log)
+                elif ch >= " ":
+                    d = _with_input(d, d.input + ch, d.log)
+    CsNativeStep(dashboard: d, state: state, focus: focus, running: running,
+        refreshed: refreshed, replay: "")
+
+fn _cs_native_keys(d0: CsDashboard, state0: LeaderState, focus0: KeyFocus,
+        keys: [[u8]], session: text) -> CsNativeStep:
+    cs_native_keys_via(d0, state0, focus0, keys,
+        cs_orchestrator_pane_visible_v1(session), _cs_step)
+
 # Requires raw mode to be on already; always leaves it off and the alternate
 # screen closed, whichever way the loop ends.
 fn cs_run_live(session: text) -> CaretLoopResult:
@@ -1332,7 +1457,7 @@ fn cs_run_live(session: text) -> CaretLoopResult:
         if dirty or full:
             val frame = cs_frame_rows(_cs_show_focus(cs_a2ui_status_dashboard(d), focus), cols, rows, clock, true,
                 cs_orchestrator_pane_surface_v1(session) ?? [])
-            var cursor = 3 + _char_count(d.input)
+            var cursor = 3 + text_cell_width(d.input)
             if cursor > cols:
                 cursor = cols
             val paint = cs_live_paint(prev, frame, full, cursor)
@@ -1346,15 +1471,25 @@ fn cs_run_live(session: text) -> CaretLoopResult:
         if chunk == "":
             chunk = pty_read(0, 50)
         if chunk == "":
-            if carry.len() > 0 and focus == KeyFocus.TerminalSurface:
-                # Idle: nothing completed the carried tail (a lone Esc).
+            if carry.len() > 0:
+                # Idle: nothing completed the carried tail (e.g. a lone Esc).
                 val flushed = flush_carry(carry)
                 carry = []
-                val (fd, fs, ff, fr) = _cs_terminal_keys(d, leader_state, focus, flushed, session)
-                d = fd
-                leader_state = fs
-                focus = ff
-                replay = fr
+                if focus == KeyFocus.TerminalSurface:
+                    val (fd, fs, ff, fr) = _cs_terminal_keys(d, leader_state, focus, flushed, session)
+                    d = fd
+                    leader_state = fs
+                    focus = ff
+                    replay = fr
+                else:
+                    val nres = _cs_native_keys(d, leader_state, focus, flushed, session)
+                    d = nres.dashboard
+                    leader_state = nres.state
+                    focus = nres.focus
+                    running = nres.running
+                    replay = nres.replay
+                    if nres.refreshed:
+                        last_refresh = time_now_monotonic_ms()
                 dirty = true
             if time_now_monotonic_ms() - before < 5:
                 instant_empty = instant_empty + 1
@@ -1364,57 +1499,29 @@ fn cs_run_live(session: text) -> CaretLoopResult:
             continue
         instant_empty = 0
         dirty = true
+        # Tokenize both TerminalSurface and NativeView byte-safely so coalesced
+        # ESC sequences and trailing UTF-8 / ESC prefixes never drop or corrupt input.
+        val (keys, rest) = split_complete_keys(carry, chunk.bytes())
+        carry = rest
         if focus == KeyFocus.TerminalSurface:
-            # The whole chunk is resolved byte-safely; a split escape sequence
-            # or UTF-8 character waits in `carry` for the next read.
-            val (keys, rest) = split_complete_keys(carry, chunk.bytes())
-            carry = rest
             val (td, ts, tf, tr) = _cs_terminal_keys(d, leader_state, focus, keys, session)
             d = td
             leader_state = ts
             focus = tf
             replay = tr
-            continue
-        # An escape sequence (arrow, function key) is not text input; only an
-        # F10 leader (CARET_LEADER_KEY=f10) is routed through the resolver.
-        if chunk.starts_with("\x1b") and chunk != "\x1b":
-            if chunk == "\x1b[21~":
-                val fr = route_workbench_key(leader_state, key_event("f10", chunk.bytes()), KeyFocus.NativeView)
-                leader_state = fr.state
-                d = _cs_leader_apply(d, fr.route)
-            continue
-        for ch in chunk.chars():
-            if not running:
-                break
-            val kr = route_workbench_key(leader_state, _cs_char_key(ch), KeyFocus.NativeView)
-            leader_state = kr.state
-            if kr.route.kind != KeyRouteKind.Widget:
-                if kr.route.kind == KeyRouteKind.Action and kr.route.action == LeaderAction.ToggleComposerTerminal:
-                    if cs_orchestrator_pane_visible_v1(session):
-                        d = _logged_outcome(d, "remote pane is read-only")
-                        continue
-                    focus = toggle_focus(focus)
-                    d = _logged_outcome(d, _cs_focus_text(d, focus))
-                    continue
-                d = _cs_leader_apply(d, kr.route)
-                continue
-            if ch == "\x03" or ch == "\x04":
-                running = false
-            elif ch == "\r" or ch == "\n":
-                val line = d.input
-                d = _with_input(d, "", d.log)
-                if line.trim() != "":
-                    val (next, outcome, quit) = _cs_step(d, line)
-                    d = _logged_outcome(next, outcome)
-                    last_refresh = time_now_monotonic_ms()
-                    if quit:
-                        running = false
-            elif ch == "\x7f" or ch == "\x08":
-                d = _with_input(d, _drop_last_char(d.input), d.log)
-            elif ch == "\x1b":
-                d = _with_input(d, "", d.log)
-            elif ch >= " ":
-                d = _with_input(d, d.input + ch, d.log)
+            if tf != KeyFocus.TerminalSurface:
+                carry = []
+        else:
+            val nres = _cs_native_keys(d, leader_state, focus, keys, session)
+            d = nres.dashboard
+            leader_state = nres.state
+            focus = nres.focus
+            running = nres.running
+            replay = nres.replay
+            if nres.refreshed:
+                last_refresh = time_now_monotonic_ms()
+            if focus != KeyFocus.NativeView:
+                carry = []
     _live_end()
     val remote_cleanup = cs_orchestrator_remote_close_v1(session)
     if remote_cleanup != "": print_raw(remote_cleanup + "\n")
@@ -1511,6 +1618,9 @@ fn _cs_backend_from_args(args: [text]) -> text:
 # raw mode, gets the line loop, unless GUI mode is explicitly requested.
 fn main() -> i64:
     val args = get_cli_args()
+    if cs_wants_help(args):
+        print cs_cli_help_text()
+        return 0
     val session = cs_session_from_args(args)
     val ui_mode = cs_resolve_ui_mode(args)
     if ui_mode == "gui_frame_once" or ui_mode == "gui":
@@ -1554,7 +1664,7 @@ fn main() -> i64:
                         else:
                             print host.render_summary_line(tree)
                         return 0
-    if cs_live_input_supported(sosix_platform(), terminal_stdin_is_tty(), terminal_stdout_is_tty()) and terminal_enter_raw_mode():
+    if cs_live_input_supported(sosix_platform(), terminal_stdin_is_tty(), terminal_stdout_is_tty()) and terminal_install_recovery() and terminal_enter_raw_mode():
         if cs_run_live(session).ok:
             return 0
         return 1
@@ -1563,4 +1673,4 @@ fn main() -> i64:
         return 0
     1
 
-export cs_terminal_keys_via, cs_live_input_supported, cs_run, cs_run_live, cs_live_paint, cs_show_focus, cs_session_from_args, cs_effective_size, cs_plain_io, CS_DEFAULT_SESSION, CsGuiFrame, cs_render_gui_html, cs_render_gui_frame, cs_resolve_ui_mode, cs_render_gui_a2ui_html, cs_handle_gui_a2ui_event, cs_a2ui_step, cs_a2ui_tick, cs_a2ui_status_dashboard, cs_a2ui_live_badge, cs_a2ui_reset_store, cs_sub_reset_store, cs_sub_store_snapshot, cs_login_agent_snapshot, cs_auth_a2ui_host_snapshot, cs_sub_step
+export cs_terminal_keys_via, cs_native_keys_via, CsNativeStep, cs_wants_help, cs_cli_help_text, cs_live_input_supported, cs_run, cs_run_live, cs_live_paint, cs_show_focus, cs_session_from_args, cs_effective_size, cs_plain_io, CS_DEFAULT_SESSION, CsGuiFrame, cs_render_gui_html, cs_render_gui_frame, cs_resolve_ui_mode, cs_render_gui_a2ui_html, cs_handle_gui_a2ui_event, cs_a2ui_step, cs_a2ui_tick, cs_a2ui_status_dashboard, cs_a2ui_live_badge, cs_a2ui_reset_store, cs_sub_reset_store, cs_sub_store_snapshot, cs_login_agent_snapshot, cs_auth_a2ui_host_snapshot, cs_sub_step

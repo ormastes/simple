@@ -81,33 +81,37 @@ describe "ANSI raw-key decoding":
         expect(_decode_raw_bytes([27, 79, 70])).to_equal(("end", ""))
         expect(_decode_raw_bytes([27, 79, 72])).to_equal(("home", ""))
 
-    it "should swallow modified and unknown ANSI sequences":
+    it "should decode CSI delete and F5-F8 without mis-decoding as home":
         # @req REQ-SSPEC-APP
-        step("should swallow modified and unknown ANSI sequences")
+        step("should decode CSI delete and F5-F8 without mis-decoding as home")
         expect(_decode_raw_bytes([27, 91, 49, 59, 53, 68])).to_equal(
             ("left", "")
         )
-        expect(_decode_raw_bytes([27, 91, 51, 126])).to_equal(("", ""))
-        expect(_decode_raw_bytes([27, 120])).to_equal(("", ""))
+        expect(_decode_raw_bytes([27, 91, 51, 126])).to_equal(("delete", ""))
+        expect(_decode_raw_bytes([27, 91, 49, 53, 126])).to_equal(("f5", ""))
+        expect(_decode_raw_bytes([27, 91, 49, 55, 126])).to_equal(("f6", ""))
+        expect(_decode_raw_bytes([27, 91, 49, 56, 126])).to_equal(("f7", ""))
+        expect(_decode_raw_bytes([27, 91, 49, 57, 126])).to_equal(("f8", ""))
+        expect(_decode_raw_bytes([27, 120])).to_equal(("", "x"))
 
     it "should preserve ordinary printable input after a completed sequence":
         # @req REQ-SSPEC-APP
         step("should preserve ordinary printable input after a completed sequence")
         expect(_decode_raw_bytes([27, 91, 67, 120])).to_equal(("right", "x"))
 
-    it "should recover after abandoned and unknown escape sequences":
+    it "should recover after abandoned and delete escape sequences":
         # @req REQ-SSPEC-APP
-        step("should recover after abandoned and unknown escape sequences")
+        step("should recover after abandoned and delete escape sequences")
         expect(_decode_raw_bytes(
             [27, 91, 27, 91, 68, 120]
         )).to_equal(("left", "x"))
         expect(_decode_raw_bytes(
             [27, 91, 51, 126, 121]
-        )).to_equal(("", "y"))
+        )).to_equal(("delete", "y"))
 
-    it "should apply decoded cursor keys without inserting escape bytes":
+    it "should apply decoded cursor keys and forward delete without inserting escape bytes":
         # @req REQ-SSPEC-APP
-        step("should apply decoded cursor keys without inserting escape bytes")
+        step("should apply decoded cursor keys and forward delete without inserting escape bytes")
         val edited = _apply_raw_bytes([
             97, 98, 99,
             27, 91, 68, 88,
@@ -115,6 +119,16 @@ describe "ANSI raw-key decoding":
             27, 91, 70, 33
         ])
         expect(edited).to_equal((">abXc!", 6))
+        val deleted = _apply_raw_bytes([
+            97, 98, 99,
+            27, 91, 68, 27, 91, 68,
+            27, 91, 51, 126
+        ])
+        expect(deleted).to_equal(("ac", 1))
+        val after_f5 = _apply_raw_bytes([
+            97, 98, 27, 91, 49, 53, 126, 99
+        ])
+        expect(after_f5).to_equal(("abc", 3))
 
 describe "UTF-8 raw-key decoding":
     it "should insert valid two three and four byte code points":
@@ -263,16 +277,33 @@ describe "Raw-line control reduction":
         expect(step_raw_line_byte(escape, 3).action).to_equal(RAW_LINE_EXIT)
         expect(step_raw_line_byte(utf8, 4).action).to_equal(RAW_LINE_EXIT)
 
-    it "should swallow line controls inside an incomplete ANSI sequence":
+    it "should swallow line controls inside an incomplete CSI ANSI sequence":
         # @req REQ-SSPEC-APP
-        step("should swallow line controls inside an incomplete ANSI sequence")
+        step("should swallow line controls inside an incomplete CSI ANSI sequence")
         val ordinary = make_raw_line_state(make_chat_tui("raw line").input)
         for b in [13, 127, 16, 14]:
-            val escape = step_raw_line_byte(ordinary, 27).state
-            val result = step_raw_line_byte(escape, b)
+            val esc_state = step_raw_line_byte(ordinary, 27).state
+            val csi_state = step_raw_line_byte(esc_state, 91).state
+            val result = step_raw_line_byte(csi_state, b)
             expect(result.action).to_equal(RAW_LINE_CONTINUE)
             expect(result.submitted).to_equal("")
             expect(result.state.input.value).to_equal("")
+
+    it "should not swallow the next keystroke after a lone ESC":
+        # @req REQ-SSPEC-APP
+        step("should not swallow Enter, Backspace, Ctrl-P, or text after lone ESC")
+        var s = make_raw_line_state(make_chat_tui("raw line").input)
+        s = step_raw_line_byte(s, 97).state
+        s = step_raw_line_byte(s, 27).state
+        val text_step = step_raw_line_byte(s, 98)
+        expect(text_step.state.input.value).to_equal("ab")
+        val esc_enter = step_raw_line_byte(step_raw_line_byte(text_step.state, 27).state, 13)
+        expect(esc_enter.action).to_equal(RAW_LINE_SUBMIT)
+        expect(esc_enter.submitted).to_equal("ab")
+        val esc_bs = step_raw_line_byte(step_raw_line_byte(text_step.state, 27).state, 127)
+        expect(esc_bs.state.input.value).to_equal("a")
+        val esc_pgup = step_raw_line_byte(step_raw_line_byte(text_step.state, 27).state, 16)
+        expect(esc_pgup.action).to_equal(RAW_LINE_PAGE_UP)
 
     it "should preserve input while exiting or paging":
         # @req REQ-SSPEC-APP
