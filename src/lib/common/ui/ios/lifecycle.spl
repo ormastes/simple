@@ -1,0 +1,300 @@
+#![allow(primitive_api)] # iOS lifecycle FSM tracks surface generations, memory-warning flags, suspension, and scene restoration
+# Pure iOS UIApplication & UIScene Lifecycle State Machine
+#
+# Models UIApplication/UIScene lifecycle transitions (Active, Inactive,
+# Background, Suspended, Terminated), Metal drawable/layer descriptor validity,
+# surface recreation tracking, memory-warning cache eviction flags, and
+# scene state restoration snapshots.
+#
+# Layering invariant: ZERO I/O, ZERO SFFI/extern fn, ZERO compiler/os/gc_async_mut imports.
+
+use common.ui.ios.types.{
+    IosDisplayMetrics,
+    IosLifecycleState,
+    IosMetalPresentationMode,
+    IosScenePhase,
+    IosSurfaceDescriptor,
+    ios_display_metrics_default,
+    ios_surface_descriptor_new
+}
+
+# Any memory warning level >= 1 triggers cache eviction on iOS.
+pub val IOS_MEMORY_WARNING_RELEASE_THRESHOLD: i64 = 1
+
+# ============================================================================
+# Scene State Restoration & Lifecycle Events
+# ============================================================================
+
+pub struct IosSceneRestorationSnapshot:
+    scene_id: text
+    restoration_key: text
+    revision: i64
+    lifecycle_state: IosLifecycleState
+    scene_phase: IosScenePhase
+    suspended: bool
+    payload: text
+    valid: bool
+
+pub fn ios_scene_restoration_snapshot_empty() -> IosSceneRestorationSnapshot:
+    """Create an empty invalid IosSceneRestorationSnapshot."""
+    IosSceneRestorationSnapshot(
+        scene_id: "",
+        restoration_key: "",
+        revision: 0,
+        lifecycle_state: IosLifecycleState.Uninitialized,
+        scene_phase: IosScenePhase.Background,
+        suspended: false,
+        payload: "",
+        valid: false
+    )
+
+pub fn ios_scene_restoration_snapshot_new(
+    scene_id: text,
+    restoration_key: text,
+    revision: i64,
+    lifecycle_state: IosLifecycleState,
+    scene_phase: IosScenePhase,
+    suspended: bool,
+    payload: text
+) -> IosSceneRestorationSnapshot:
+    """Create a scene restoration snapshot, marked valid when scene_id and key are non-empty."""
+    val is_valid = scene_id != "" and restoration_key != ""
+    IosSceneRestorationSnapshot(
+        scene_id: scene_id,
+        restoration_key: restoration_key,
+        revision: revision,
+        lifecycle_state: lifecycle_state,
+        scene_phase: scene_phase,
+        suspended: suspended,
+        payload: payload,
+        valid: is_valid
+    )
+
+pub enum IosLifecycleEvent:
+    WillFinishLaunching
+    DidFinishLaunching
+    DidBecomeActive
+    WillResignActive
+    DidEnterBackground
+    WillEnterForeground
+    DidSuspend
+    WillTerminate
+    ScenePhaseChanged(phase: IosScenePhase)
+    SurfaceAttached(
+        native_layer_handle: i64,
+        width_px: i64,
+        height_px: i64,
+        scale_factor: i64,
+        presentation_mode: IosMetalPresentationMode
+    )
+    SurfaceResized(width_px: i64, height_px: i64, scale_factor: i64)
+    SurfaceDetached
+    DidReceiveMemoryWarning(level: i64)
+    ClearMemoryWarning
+    DisplayMetricsChanged(metrics: IosDisplayMetrics)
+    SaveSceneRestoration(scene_id: text, restoration_key: text, payload: text)
+    RestoreSceneRestoration(snapshot: IosSceneRestorationSnapshot)
+
+# ============================================================================
+# iOS App & Scene Lifecycle Model
+# ============================================================================
+
+pub class IosAppLifecycleModel:
+    state: IosLifecycleState
+    scene_phase: IosScenePhase
+    suspended: bool
+    terminated: bool
+    surface: IosSurfaceDescriptor
+    surface_generation: i64
+    pending_drawable_recreate: bool
+    memory_warning_active: bool
+    memory_warning_level: i64
+    memory_warning_count: i64
+    display_metrics: IosDisplayMetrics
+    restoration_snapshot: IosSceneRestorationSnapshot
+    restoration_revision: i64
+
+    me apply_event(ev: IosLifecycleEvent):
+        """Advance the iOS UIApplication/UIScene lifecycle and Metal surface state machine."""
+        match ev:
+            case IosLifecycleEvent.WillFinishLaunching:
+                self.state = IosLifecycleState.WillFinishLaunching
+                self.scene_phase = IosScenePhase.Inactive
+                self.suspended = false
+                self.terminated = false
+            case IosLifecycleEvent.DidFinishLaunching:
+                self.state = IosLifecycleState.DidFinishLaunching
+                self.scene_phase = IosScenePhase.Inactive
+                self.suspended = false
+                self.terminated = false
+            case IosLifecycleEvent.DidBecomeActive:
+                if not self.terminated:
+                    self.state = IosLifecycleState.Active
+                    self.scene_phase = IosScenePhase.Active
+                    self.suspended = false
+            case IosLifecycleEvent.WillResignActive:
+                if not self.terminated:
+                    self.state = IosLifecycleState.Inactive
+                    self.scene_phase = IosScenePhase.Inactive
+                    self.suspended = false
+            case IosLifecycleEvent.DidEnterBackground:
+                if not self.terminated:
+                    self.state = IosLifecycleState.Background
+                    self.scene_phase = IosScenePhase.Background
+                    self.suspended = false
+            case IosLifecycleEvent.WillEnterForeground:
+                if not self.terminated:
+                    self.state = IosLifecycleState.Inactive
+                    self.scene_phase = IosScenePhase.Inactive
+                    self.suspended = false
+            case IosLifecycleEvent.DidSuspend:
+                if not self.terminated:
+                    self.state = IosLifecycleState.Background
+                    self.scene_phase = IosScenePhase.Background
+                    self.suspended = true
+            case IosLifecycleEvent.WillTerminate:
+                self.state = IosLifecycleState.Terminated
+                self.scene_phase = IosScenePhase.Background
+                self.suspended = false
+                self.terminated = true
+            case IosLifecycleEvent.ScenePhaseChanged(phase):
+                if not self.terminated:
+                    self.scene_phase = phase
+                    match phase:
+                        case IosScenePhase.Active:
+                            self.state = IosLifecycleState.Active
+                            self.suspended = false
+                        case IosScenePhase.Inactive:
+                            self.state = IosLifecycleState.Inactive
+                            self.suspended = false
+                        case IosScenePhase.Background:
+                            self.state = IosLifecycleState.Background
+            case IosLifecycleEvent.SurfaceAttached(handle, width_px, height_px, scale_factor, mode):
+                self.surface = ios_surface_descriptor_new(
+                    handle,
+                    width_px,
+                    height_px,
+                    scale_factor,
+                    mode
+                )
+                self.surface_generation = self.surface_generation + 1
+                self.pending_drawable_recreate = self.surface.valid
+            case IosLifecycleEvent.SurfaceResized(width_px, height_px, scale_factor):
+                self.surface = ios_surface_descriptor_new(
+                    self.surface.native_layer_handle,
+                    width_px,
+                    height_px,
+                    scale_factor,
+                    self.surface.presentation_mode
+                )
+                self.surface_generation = self.surface_generation + 1
+                self.pending_drawable_recreate = self.surface.valid
+            case IosLifecycleEvent.SurfaceDetached:
+                self.surface = ios_surface_descriptor_new(
+                    0,
+                    0,
+                    0,
+                    self.surface.scale_factor,
+                    self.surface.presentation_mode
+                )
+                self.pending_drawable_recreate = false
+            case IosLifecycleEvent.DidReceiveMemoryWarning(level):
+                self.memory_warning_active = true
+                self.memory_warning_level = level
+                self.memory_warning_count = self.memory_warning_count + 1
+            case IosLifecycleEvent.ClearMemoryWarning:
+                self.memory_warning_active = false
+                self.memory_warning_level = 0
+            case IosLifecycleEvent.DisplayMetricsChanged(metrics):
+                self.display_metrics = metrics
+            case IosLifecycleEvent.SaveSceneRestoration(scene_id, restoration_key, payload):
+                val _snap = self.capture_scene_snapshot(scene_id, restoration_key, payload)
+            case IosLifecycleEvent.RestoreSceneRestoration(snapshot):
+                val _ok = self.restore_scene_snapshot(snapshot)
+
+    fn can_render() -> bool:
+        """True only when Active, non-suspended, non-terminated, and surface is valid with positive dimensions."""
+        val is_active_state = match self.state:
+            case IosLifecycleState.Active: true
+            case _: false
+        val is_active_phase = match self.scene_phase:
+            case IosScenePhase.Active: true
+            case _: false
+        (is_active_state and
+            is_active_phase and
+            not self.suspended and
+            not self.terminated and
+            self.surface.valid and
+            self.surface.width_px > 0 and
+            self.surface.height_px > 0 and
+            self.surface.scale_factor > 0)
+
+    fn is_suspended() -> bool:
+        """True when the app/scene has entered iOS background suspension."""
+        self.suspended
+
+    me consume_recreate_flag() -> bool:
+        """Read and clear the pending Metal drawable/swapchain recreation flag."""
+        val pending = self.pending_drawable_recreate
+        self.pending_drawable_recreate = false
+        pending
+
+    fn should_release_caches() -> bool:
+        """True when an iOS memory warning is active or level meets release threshold."""
+        self.memory_warning_active or self.memory_warning_level >= IOS_MEMORY_WARNING_RELEASE_THRESHOLD
+
+    me capture_scene_snapshot(scene_id: text, restoration_key: text, payload: text) -> IosSceneRestorationSnapshot:
+        """Capture and store an immutable scene state restoration snapshot."""
+        self.restoration_revision = self.restoration_revision + 1
+        val snap = ios_scene_restoration_snapshot_new(
+            scene_id,
+            restoration_key,
+            self.restoration_revision,
+            self.state,
+            self.scene_phase,
+            self.suspended,
+            payload
+        )
+        self.restoration_snapshot = snap
+        snap
+
+    me restore_scene_snapshot(snapshot: IosSceneRestorationSnapshot) -> bool:
+        """Restore lifecycle/scene state from a valid snapshot; returns false if invalid."""
+        if not snapshot.valid:
+            return false
+        self.restoration_snapshot = snapshot
+        if snapshot.revision > self.restoration_revision:
+            self.restoration_revision = snapshot.revision
+        self.state = snapshot.lifecycle_state
+        self.scene_phase = snapshot.scene_phase
+        self.suspended = snapshot.suspended
+        self.terminated = match snapshot.lifecycle_state:
+            case IosLifecycleState.Terminated: true
+            case _: false
+        true
+
+    fn latest_scene_snapshot() -> IosSceneRestorationSnapshot:
+        """Return the latest captured or restored scene snapshot."""
+        self.restoration_snapshot
+
+# ============================================================================
+# Constructor
+# ============================================================================
+
+pub fn ios_lifecycle_new() -> IosAppLifecycleModel:
+    """Create a fresh IosAppLifecycleModel in Uninitialized state with no surface."""
+    IosAppLifecycleModel(
+        state: IosLifecycleState.Uninitialized,
+        scene_phase: IosScenePhase.Inactive,
+        suspended: false,
+        terminated: false,
+        surface: ios_surface_descriptor_new(0, 0, 0, 3, IosMetalPresentationMode.MtkView),
+        surface_generation: 0,
+        pending_drawable_recreate: false,
+        memory_warning_active: false,
+        memory_warning_level: 0,
+        memory_warning_count: 0,
+        display_metrics: ios_display_metrics_default(),
+        restoration_snapshot: ios_scene_restoration_snapshot_empty(),
+        restoration_revision: 0
+    )
