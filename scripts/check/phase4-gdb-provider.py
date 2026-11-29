@@ -130,6 +130,45 @@ def check_mi_results(text):
     require(records == [('1', 'done'), ('2', 'done'), ('3', 'exit')], 'private MI2 token results incomplete/unexpected')
 
 
+PUBLIC_KEYRING_FILES = ('pubring.gpg', 'trustdb.gpg', 'gpg.conf')
+
+
+def copy_public_keyring(source, destination):
+    snapshots = {}
+    for name in PUBLIC_KEYRING_FILES:
+        path = contained(source, name)
+        require(path.is_file(), 'canonical keyring file missing: ' + name)
+        snapshots[name] = sha(path)
+        shutil.copyfile(path, Path(destination) / name)
+        require(sha(path) == snapshots[name] == sha(Path(destination) / name), 'canonical keyring copy changed')
+    # This copy has one owner. Disabling locks satisfies pacman-key's
+    # read-only verification guard; signature/trust checks remain unchanged.
+    with (Path(destination) / 'gpg.conf').open('ab') as config:
+        config.write(b'\nlock-never\nno-auto-key-retrieve\nno-auto-check-trustdb\n')
+    private = {name: sha(Path(destination) / name) for name in PUBLIC_KEYRING_FILES}
+    return snapshots, private
+
+
+def check_keyring_snapshot(directory, snapshots):
+    for name, expected in snapshots.items():
+        require(sha(contained(directory, name)) == expected, 'keyring authority/config changed: ' + name)
+
+
+def verify_signed_package(bash, keyring, authority, archive, out, name):
+    with tempfile.TemporaryDirectory(prefix='phase4-gdb-public-keyring-') as private:
+        snapshots, copied = copy_public_keyring(keyring, private)
+        require(snapshots == authority, 'canonical keyring authority changed between packages')
+        command = [str(bash), '-lc', 'export PATH=/usr/bin:/bin; exec /usr/bin/pacman-key --gpgdir "$(/usr/bin/cygpath -u "$1")" --verify "$(/usr/bin/cygpath -u "$2")" "$(/usr/bin/cygpath -u "$3")"', '--', private, str(archive) + '.sig', str(archive)]
+        context = {f'argv.{i:04d}': value for i, value in enumerate(command)}
+        context.update({'source.' + key.replace('.', '_') + '_sha256': value for key, value in snapshots.items()})
+        context.update({'private.' + key.replace('.', '_') + '_sha256': value for key, value in copied.items()})
+        write_sdn(out / (name + '.context.sdn'), context)
+        native_probe(command, out, name, None, Path.cwd(), max_bytes=1048576, timeout=60)
+        check_keyring_snapshot(keyring, snapshots)
+        check_keyring_snapshot(private, copied)
+        return snapshots, copied
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--msys-root', required=True)
@@ -149,6 +188,19 @@ def main():
     require(any(name == 'mingw-w64-ucrt-x86_64-gdb' and version.startswith('18.1-') for name, version in packages), 'requires native UCRT GDB 18.1')
     fields = dict(schema='phase4-gdb-provider-v1', source=os.environ['GITHUB_SHA'], run=os.environ['GITHUB_RUN_ID'], target='x86_64-pc-windows-gnu', abi='gnu', prefix_relative='prefix/ucrt64', gdb_relative='prefix/ucrt64/bin/gdb.exe', package_count=len(packages))
     fields['provider_helper_sha256'] = sha(__file__)
+    keyring = Path(auxiliary([str(bash), '-lc', '/usr/bin/cygpath -w "$(/usr/bin/pacman-conf GPGDir)"']).strip()).resolve()
+    require(keyring.is_relative_to(root), 'canonical keyring outside owned MSYS2 root')
+    fields['keyring_source_relative'] = keyring.relative_to(root).as_posix()
+    fields['msys_bash_sha256'] = sha(bash)
+    verifier = root / 'usr/bin/pacman-key'
+    fields['pacman_key_sha256'] = sha(verifier)
+    fields['msys_gpg_sha256'] = sha(root / 'usr/bin/gpg.exe')
+    keyring_authority = {name: sha(contained(keyring, name)) for name in PUBLIC_KEYRING_FILES}
+    fields.update({'keyring_source.' + key.replace('.', '_') + '_sha256': value for key, value in keyring_authority.items()})
+    write_sdn(out / 'keyring-context.sdn', {key: value for key, value in fields.items() if key.startswith(('keyring_', 'msys_', 'pacman_'))})
+    verifier_text = verifier.read_text(encoding='utf-8')
+    guard = verifier_text[verifier_text.index('check_keyring()'):verifier_text.index('populate_keyring()')]
+    (out / 'pacman-key-guard.log').write_text(guard, encoding='utf-8')
     for i, (name, version) in enumerate(sorted(packages)):
         archives = list(cache.glob(name + '-' + version + '-*.pkg.tar.zst'))
         require(len(archives) == 1, 'missing/ambiguous signed package archive: ' + name)
@@ -156,7 +208,9 @@ def main():
         require(Path(str(archive) + '.sig').is_file(), 'missing package signature')
         archive_hash, signature_hash = sha(archive), sha(str(archive) + '.sig')
         # Verification is repeated explicitly, independently of pacman installation.
-        auxiliary([str(bash), '-lc', 'pacman-key --verify "$(cygpath -u "$1")" "$(cygpath -u "$2")"', '--', str(archive) + '.sig', str(archive)])
+        authority, copied = verify_signed_package(bash, keyring, keyring_authority, archive, out, f'signature-{i:04d}')
+        for key, value in copied.items():
+            fields[f'package.{i:04d}.keyring_' + key.replace('.', '_') + '_sha256'] = value
         require(sha(archive) == archive_hash and sha(str(archive) + '.sig') == signature_hash, 'signed package changed during verification')
         for key, value in dict(name=name, version=version, payload_sha256=archive_hash, signature_sha256=signature_hash).items():
             fields[f'package.{i:04d}.{key}'] = value
@@ -219,6 +273,8 @@ def main():
     for key, value in dict(path_relative=fields['prefix_relative'] + '/bin', pythonhome_relative=fields['prefix_relative'], python_no_user_site='1', python_dont_write_bytecode='1', clear_pythonpath=True, clear_pythonstartup=True).items():
         fields['environment.' + key] = value
     verify_tree(out, files, fields['tree_sha256'])
+    check_keyring_snapshot(keyring, keyring_authority)
+    require(sha(bash) == fields['msys_bash_sha256'] and sha(verifier) == fields['pacman_key_sha256'] and sha(root / 'usr/bin/gpg.exe') == fields['msys_gpg_sha256'], 'MSYS2 verification tools changed')
     version, fields['probe_helper_sha256'] = native_probe([str(out / fields['gdb_relative']), '--version'], out, 'gdb-version', env, prefix)
     require('18.1' in version, 'unexpected private GDB version')
     mi, helper_hash = native_probe([str(out / fields['gdb_relative']), '--nx', '--quiet', '--interpreter=mi2', '-ex', 'interpreter-exec mi "1-gdb-version"', '-ex', 'interpreter-exec mi "2-list-features"', '-ex', 'interpreter-exec mi "3-gdb-exit"'], out, 'gdb-mi2', env, prefix)
