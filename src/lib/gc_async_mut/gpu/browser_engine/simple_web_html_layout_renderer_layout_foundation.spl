@@ -1499,8 +1499,10 @@ fn style_with_height(st: Style, height_px: i32) -> Style:
     out.display_inline_flex_authored = st.display_inline_flex_authored
     out.contain_size = st.contain_size
     out.contain_layout = st.contain_layout
+    out.contain_paint = st.contain_paint
     out.contain_intrinsic_w_px = st.contain_intrinsic_w_px
     out.contain_intrinsic_h_px = st.contain_intrinsic_h_px
+    out.filter_raw = st.filter_raw
     out.width_zero = st.width_zero
     out
 
@@ -1547,8 +1549,10 @@ fn style_with_width(st: Style, width_px: i32) -> Style:
     out.display_inline_flex_authored = st.display_inline_flex_authored
     out.contain_size = st.contain_size
     out.contain_layout = st.contain_layout
+    out.contain_paint = st.contain_paint
     out.contain_intrinsic_w_px = st.contain_intrinsic_w_px
     out.contain_intrinsic_h_px = st.contain_intrinsic_h_px
+    out.filter_raw = st.filter_raw
     out.width_zero = st.width_zero and width_px == 0
     out
 
@@ -3882,15 +3886,50 @@ pub fn style_establishes_abs_containing_block(st: Style) -> bool:
     style_establishes_fixed_containing_block(st)
 
 # True when `st` establishes the containing block of its `position:fixed`
-# descendants (CSS Transforms 1 sec. 2): a non-`none` transform / translate /
-# scale / rotate. Filter, contain and will-change are not modelled.
+# descendants (CSS Transforms 1 sec. 2, Filter Effects, CSS Contain 2,
+# CSS Will Change): a non-`none` transform / translate / scale / rotate,
+# `contain: paint|content|strict`, non-`none` `filter`, or `will-change`
+# listing a fixed-CB-establishing property.
 # reason: one Style predicate shared by layout_engine's pass and paint's clip cache.
 # @allow(primitive_api)
 pub fn style_establishes_fixed_containing_block(st: Style) -> bool:
-    _transform_raw_set(st.transform_raw) or _transform_raw_set(st.translate_raw) or _transform_raw_set(st.scale_raw) or _transform_raw_set(st.rotate_raw)
+    if _transform_raw_set(st.transform_raw) or _transform_raw_set(st.translate_raw) or _transform_raw_set(st.scale_raw) or _transform_raw_set(st.rotate_raw):
+        return true
+    if st.contain_paint or _transform_raw_set(st.filter_raw):
+        return true
+    _will_change_establishes_fixed_cb(st.will_change)
 
 fn _transform_raw_set(raw: text) -> bool:
     raw != "" and raw != "none"
+
+fn _will_change_token_establishes_fixed_cb(tok: text) -> bool:
+    (
+        tok == "transform" or tok == "translate" or tok == "scale" or
+        tok == "rotate" or tok == "perspective" or tok == "filter" or
+        tok == "backdrop-filter" or tok == "contain"
+    )
+
+fn _will_change_establishes_fixed_cb(raw: text) -> bool:
+    val t = raw.trim().lower()
+    if t == "" or t == "auto" or t == "scroll-position" or t == "contents":
+        return false
+    var start = -1
+    var i = 0
+    val n = t.byte_len()
+    while i < n:
+        val ch = t.substring(i, i + 1)
+        val sep = ch == "," or ch == " " or ch == "\t" or ch == "\n" or ch == "\r"
+        if sep:
+            if start >= 0:
+                if _will_change_token_establishes_fixed_cb(t.substring(start, i)):
+                    return true
+                start = -1
+        elif start < 0:
+            start = i
+        i = i + 1
+    if start >= 0:
+        return _will_change_token_establishes_fixed_cb(t.substring(start, n))
+    false
 
 # True when some ancestor of `node_i` establishes an absolute containing block
 # (style_establishes_abs_containing_block).
