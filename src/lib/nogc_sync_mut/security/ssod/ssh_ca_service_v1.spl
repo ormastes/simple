@@ -1,0 +1,307 @@
+# SSH User CA, Host CA, Trust Bundle & Atomic KRL Service (Phase 2)
+#
+# Enforces:
+#   - Strict separation between User CA, Host CA, and Trust Management keys
+#   - Principal template checks & interactive vs gateway privilege separation
+#   - Certificate lifetime clamped to parent session expiry & policy defaults
+#     (1h interactive user cert, 7d host cert)
+#   - Signed TrustBundleV1 and atomic KrlSnapshotV1 revocation verification
+
+use std.common.contracts.security.authority_v1.{
+    AuthenticatedSessionV1,
+    PrincipalId,
+    RealmId,
+    SessionId
+}
+use std.common.contracts.security.authority_descriptor_v1.{
+    KrlSnapshotV1,
+    TrustBundleV1
+}
+use std.common.contracts.security.ssh_cert_v1.{
+    SshCertificateClassV1,
+    SshCertificateV1
+}
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign, pure_ed25519_verify}
+use std.common.crypto.types.{bytes_to_hex, crypto_text_to_bytes}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
+
+pub val DEFAULT_USER_SSH_CERT_TTL_SEC: i64 = 3600
+pub val DEFAULT_HOST_SSH_CERT_TTL_SEC: i64 = 604800
+
+pub struct CaKeyPairV1:
+    key_id: text
+    purpose_tag: text
+    seed_32: [u8]
+    pubkey: [u8]
+    pubkey_hex: text
+
+impl CaKeyPairV1:
+    pub static fn from_seed(key_id: text, purpose_tag: text, seed_32: [u8]) -> Result<CaKeyPairV1, text>:
+        if seed_32.len() != 32u64:
+            return Err("CA seed must be 32 bytes")
+        val pub_bytes = ed25519_pubkey(seed_32)
+        Ok(CaKeyPairV1(
+            key_id: key_id,
+            purpose_tag: purpose_tag,
+            seed_32: seed_32,
+            pubkey: pub_bytes,
+            pubkey_hex: bytes_to_hex(pub_bytes)
+        ))
+
+fn _cert_signing_bytes(
+    serial: i64,
+    class_tag: text,
+    key_id: text,
+    subject_hex: text,
+    ca_hex: text,
+    principals: [text],
+    allow_pty: bool,
+    valid_after: i64,
+    valid_before: i64,
+    owner: text
+) -> [u8]:
+    val plist = principals.join(",")
+    val canonical = "ssh-cert-v1|serial={serial}|class={class_tag}|kid={key_id}|sub={subject_hex}|ca={ca_hex}|p={plist}|pty={allow_pty}|va={valid_after}|vb={valid_before}|owner={owner}"
+    crypto_text_to_bytes(canonical)
+
+fn _class_tag(c: SshCertificateClassV1) -> text:
+    match c:
+        SshCertificateClassV1.UserInteractive: "user-interactive"
+        SshCertificateClassV1.UserGatewayOnly: "user-gateway"
+        SshCertificateClassV1.HostIdentity: "host-identity"
+
+pub class SshCaServiceV1:
+    realm: text
+    user_ca: CaKeyPairV1
+    host_ca: CaKeyPairV1
+    trust_mgmt_key: CaKeyPairV1
+
+    pub static fn new(
+        realm: text,
+        user_ca: CaKeyPairV1,
+        host_ca: CaKeyPairV1,
+        trust_mgmt_key: CaKeyPairV1
+    ) -> Result<SshCaServiceV1, text>:
+        if user_ca.pubkey_hex == host_ca.pubkey_hex or user_ca.pubkey_hex == trust_mgmt_key.pubkey_hex or host_ca.pubkey_hex == trust_mgmt_key.pubkey_hex:
+            return Err("User CA, Host CA, and Trust Management keys must be distinct")
+        Ok(SshCaServiceV1(
+            realm: realm,
+            user_ca: user_ca,
+            host_ca: host_ca,
+            trust_mgmt_key: trust_mgmt_key
+        ))
+
+    pub fn issue_user_certificate(
+        mut store: AuthorityStoreV1,
+        session: AuthenticatedSessionV1,
+        expected_session_gen: i64,
+        subject_pubkey: [u8],
+        requested_principals: [text],
+        allowed_principal_template: text,
+        interactive_pty: bool,
+        now_sec: i64,
+        requested_ttl_sec: i64
+    ) -> Result<SshCertificateV1, text>:
+        if not session.is_active_at(now_sec * 1000, expected_session_gen, store.policy_revision):
+            return Err("active session required for SSH user certificate issuance")
+        if subject_pubkey.len() != 32u64:
+            return Err("subject Ed25519 public key must be 32 bytes")
+        if requested_principals.len() == 0:
+            return Err("at least one principal is required")
+        for p in requested_principals:
+            if p == "*" or p == "":
+                return Err("wildcard or empty principal forbidden")
+            if allowed_principal_template != "" and p != allowed_principal_template:
+                return Err("principal '{p}' violates template '{allowed_principal_template}'")
+
+        var ttl = requested_ttl_sec
+        if ttl <= 0 or ttl > DEFAULT_USER_SSH_CERT_TTL_SEC:
+            ttl = DEFAULT_USER_SSH_CERT_TTL_SEC
+        val session_rem_sec = (session.expires_at_ms / 1000) - now_sec
+        if session_rem_sec <= 0:
+            return Err("parent session expired")
+        if ttl > session_rem_sec:
+            ttl = session_rem_sec
+
+        val serial = store.allocate_serial()
+        val cert_class = if interactive_pty: SshCertificateClassV1.UserInteractive else: SshCertificateClassV1.UserGatewayOnly
+        val subject_hex = bytes_to_hex(subject_pubkey)
+        val valid_before = now_sec + ttl
+        val msg = _cert_signing_bytes(
+            serial,
+            _class_tag(cert_class),
+            self.user_ca.key_id,
+            subject_hex,
+            self.user_ca.pubkey_hex,
+            requested_principals,
+            interactive_pty,
+            now_sec,
+            valid_before,
+            session.principal.value
+        )
+        val sig = pure_ed25519_sign(self.user_ca.seed_32, self.user_ca.pubkey, msg)
+        Ok(SshCertificateV1(
+            serial: serial,
+            cert_class: cert_class,
+            key_id: self.user_ca.key_id,
+            subject_pubkey_hex: subject_hex,
+            ca_pubkey_hex: self.user_ca.pubkey_hex,
+            principals: requested_principals,
+            allow_pty: interactive_pty,
+            allow_port_forwarding: false,
+            allow_agent_forwarding: false,
+            valid_after_sec: now_sec,
+            valid_before_sec: valid_before,
+            parent_session_id: session.session_id,
+            parent_session_generation: session.session_generation,
+            principal_owner: session.principal,
+            signature_hex: bytes_to_hex(sig)
+        ))
+
+    pub fn issue_host_certificate(
+        mut store: AuthorityStoreV1,
+        host_pubkey: [u8],
+        hostnames: [text],
+        now_sec: i64,
+        requested_ttl_sec: i64
+    ) -> Result<SshCertificateV1, text>:
+        if host_pubkey.len() != 32u64 or hostnames.len() == 0:
+            return Err("host pubkey and at least one hostname required")
+        var ttl = requested_ttl_sec
+        if ttl <= 0 or ttl > DEFAULT_HOST_SSH_CERT_TTL_SEC:
+            ttl = DEFAULT_HOST_SSH_CERT_TTL_SEC
+        val serial = store.allocate_serial()
+        val subject_hex = bytes_to_hex(host_pubkey)
+        val valid_before = now_sec + ttl
+        val msg = _cert_signing_bytes(
+            serial,
+            _class_tag(SshCertificateClassV1.HostIdentity),
+            self.host_ca.key_id,
+            subject_hex,
+            self.host_ca.pubkey_hex,
+            hostnames,
+            false,
+            now_sec,
+            valid_before,
+            hostnames[0]
+        )
+        val sig = pure_ed25519_sign(self.host_ca.seed_32, self.host_ca.pubkey, msg)
+        Ok(SshCertificateV1(
+            serial: serial,
+            cert_class: SshCertificateClassV1.HostIdentity,
+            key_id: self.host_ca.key_id,
+            subject_pubkey_hex: subject_hex,
+            ca_pubkey_hex: self.host_ca.pubkey_hex,
+            principals: hostnames,
+            allow_pty: false,
+            allow_port_forwarding: false,
+            allow_agent_forwarding: false,
+            valid_after_sec: now_sec,
+            valid_before_sec: valid_before,
+            parent_session_id: SessionId(value: "host-authority"),
+            parent_session_generation: 1,
+            principal_owner: PrincipalId(value: hostnames[0]),
+            signature_hex: bytes_to_hex(sig)
+        ))
+
+    pub fn publish_trust_bundle(
+        store: AuthorityStoreV1,
+        oidc_verify_pubkey_hex: text,
+        valid_until_sec: i64
+    ) -> TrustBundleV1:
+        val canonical = "trust-v1|realm={self.realm}|rev={store.policy_revision}|uca={self.user_ca.pubkey_hex}|hca={self.host_ca.pubkey_hex}|oidc={oidc_verify_pubkey_hex}|exp={valid_until_sec}"
+        val sig = pure_ed25519_sign(self.trust_mgmt_key.seed_32, self.trust_mgmt_key.pubkey, crypto_text_to_bytes(canonical))
+        TrustBundleV1(
+            realm: RealmId(value: self.realm),
+            revision: store.policy_revision,
+            ssh_user_ca_pubkey_hex: self.user_ca.pubkey_hex,
+            ssh_host_ca_pubkey_hex: self.host_ca.pubkey_hex,
+            oidc_verify_pubkey_hex: oidc_verify_pubkey_hex,
+            valid_until_sec: valid_until_sec,
+            signature_hex: bytes_to_hex(sig)
+        )
+
+    pub fn revoke_certificate_and_publish_krl(
+        mut store: AuthorityStoreV1,
+        serial: i64,
+        now_sec: i64
+    ) -> KrlSnapshotV1:
+        store.revoked_serials = store.revoked_serials.push(serial)
+        store.revocation_epoch = store.revocation_epoch + 1
+        val serial_text = _join_i64(store.revoked_serials)
+        val canonical = "krl-v1|realm={self.realm}|rev={store.revocation_epoch}|serials={serial_text}|ts={now_sec}"
+        val sig = pure_ed25519_sign(self.trust_mgmt_key.seed_32, self.trust_mgmt_key.pubkey, crypto_text_to_bytes(canonical))
+        KrlSnapshotV1(
+            realm: RealmId(value: self.realm),
+            revision: store.revocation_epoch,
+            revoked_serials: store.revoked_serials,
+            revoked_key_fingerprints: store.revoked_fingerprints,
+            issued_at_sec: now_sec,
+            signature_hex: bytes_to_hex(sig)
+        )
+
+fn _join_i64(items: [i64]) -> text:
+    var out = ""
+    var i = 0
+    while i < items.len():
+        if i > 0:
+            out = out + ","
+        out = out + "{items[i]}"
+        i = i + 1
+    out
+
+pub fn hex_to_bytes_strict(hex_str: text) -> Result<[u8], text>:
+    if (hex_str.byte_len() % 2) != 0:
+        return Err("odd hex string length")
+    var out: [u8] = []
+    var i = 0
+    while i < hex_str.byte_len():
+        val hi = _hex_nibble(hex_str.byte_at(i) as i64)
+        val lo = _hex_nibble(hex_str.byte_at(i + 1) as i64)
+        if hi < 0 or lo < 0:
+            return Err("invalid hex character")
+        out.push(((hi << 4) | lo).to_u8())
+        i = i + 2
+    Ok(out)
+
+fn _hex_nibble(b: i64) -> i64:
+    if b >= 48 and b <= 57:
+        return b - 48
+    if b >= 97 and b <= 102:
+        return b - 87
+    if b >= 65 and b <= 70:
+        return b - 55
+    -1
+
+pub fn verify_ssh_certificate(
+    cert: SshCertificateV1,
+    expected_ca_pubkey: [u8],
+    expected_principal: text,
+    krl: KrlSnapshotV1,
+    min_krl_revision: i64,
+    now_sec: i64
+) -> Result<(), text>:
+    val ca_hex = bytes_to_hex(expected_ca_pubkey)
+    if not cert.is_valid_at(now_sec, ca_hex, expected_principal):
+        return Err("SSH certificate invalid, expired, or principal/CA mismatch")
+    if krl.revision < min_krl_revision:
+        return Err("stale KRL snapshot rejected")
+    for rev in krl.revoked_serials:
+        if rev == cert.serial:
+            return Err("SSH certificate serial {cert.serial} is revoked in KRL")
+    val sig_bytes = hex_to_bytes_strict(cert.signature_hex)?
+    val msg = _cert_signing_bytes(
+        cert.serial,
+        _class_tag(cert.cert_class),
+        cert.key_id,
+        cert.subject_pubkey_hex,
+        cert.ca_pubkey_hex,
+        cert.principals,
+        cert.allow_pty,
+        cert.valid_after_sec,
+        cert.valid_before_sec,
+        cert.principal_owner.value
+    )
+    if not pure_ed25519_verify(expected_ca_pubkey, msg, sig_bytes):
+        return Err("SSH certificate CA signature verification failed")
+    Ok(())

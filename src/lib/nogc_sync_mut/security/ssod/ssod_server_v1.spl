@@ -1,0 +1,383 @@
+# `ssod` — Private Identity Authority & SSO Server (Phase 2 + Phase 3)
+#
+# Provides OIDC Discovery, JWKS publication (EdDSA OKP Ed25519),
+# Authorization Code + S256 PKCE, Token Exchange & Atomic Refresh Rotation,
+# RFC 8628 Device Authorization, Device Enrollment, SSH User/Host CA issuance,
+# Signed Trust Bundles, Atomic KRL Publication, and Session Revocation.
+
+use std.common.contracts.security.authority_v1.{
+    AuthenticatedSessionV1,
+    PrincipalId,
+    RealmId
+}
+use std.common.contracts.security.authority_descriptor_v1.{
+    AuthorityDescriptorV1,
+    EnrollmentChallengeV1,
+    EnrollmentReceiptV1,
+    KrlSnapshotV1,
+    TrustBundleV1
+}
+use std.common.contracts.security.ssh_cert_v1.{SshCertificateV1}
+use std.common.crypto.ed25519.{ed25519_pubkey}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.crypto.types.{bytes_to_hex}
+use std.common.jwt.claims.{get_claim}
+use std.common.jwt.decode.{json_parse_object}
+use std.common.jwt.encode.{base64url_encode_bytes}
+use std.common.jwt.sign.{jwt_sign_eddsa}
+use std.nogc_sync_mut.security.sso.device_flow_v1.{DeviceAuthRecordV1, DeviceFlowStoreV1}
+use std.nogc_sync_mut.security.sso.pkce_v1.{
+    OAuthLoginTransactionV1,
+    validate_loopback_redirect_uri,
+    verify_pkce_s256
+}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{
+    AuthorityStoreV1,
+    RefreshRotationOutcomeV1
+}
+use std.nogc_sync_mut.security.ssod.enrollment_service_v1.{
+    begin_device_enrollment,
+    complete_device_enrollment
+}
+use std.nogc_sync_mut.security.ssod.ssh_ca_service_v1.{
+    CaKeyPairV1,
+    SshCaServiceV1,
+    hex_to_bytes_strict
+}
+use std.nogc_sync_mut.security.web.webauthn_v1.{
+    WebAuthnAssertionResponseV1,
+    WebAuthnCredentialRecordV1,
+    WebAuthnRelyingPartyV1
+}
+
+pub struct SsodClientRegistrationV1:
+    client_id: text
+    redirect_uri: text
+    allowed_scopes: [text]
+    is_public_client: bool
+
+pub struct SsodAuthCodeRecordV1:
+    code: text
+    tx: OAuthLoginTransactionV1
+    principal_id: text
+    session_id: text
+    scope: text
+    used: bool
+
+pub struct SsodTokenResponseV1:
+    access_token: text
+    id_token: text
+    refresh_token: text
+    refresh_family_id: text
+    token_type: text
+    expires_in: i64
+
+pub struct SsodHttpResponseV1:
+    status: i64
+    content_type: text
+    body: text
+
+pub class SsodServerV1:
+    issuer_url: text
+    realm: text
+    oidc_key: CaKeyPairV1
+    store: AuthorityStoreV1
+    ssh_ca: SshCaServiceV1
+    device_flow: DeviceFlowStoreV1
+    webauthn: WebAuthnRelyingPartyV1
+    clients: Dict<text, SsodClientRegistrationV1>
+    auth_codes: Dict<text, SsodAuthCodeRecordV1>
+    next_code_seq: i64
+
+    pub static fn new(
+        realm: text,
+        issuer_url: text,
+        oidc_seed_32: [u8],
+        user_ca_seed_32: [u8],
+        host_ca_seed_32: [u8],
+        trust_mgmt_seed_32: [u8],
+        rp_id: text,
+        allowed_origins: [text]
+    ) -> Result<SsodServerV1, text>:
+        if not issuer_url.starts_with("https://"):
+            return Err("ssod issuer_url must use https://")
+        val oidc_key = CaKeyPairV1.from_seed("ssod-oidc-k1", "oidc-signing", oidc_seed_32)?
+        val user_ca = CaKeyPairV1.from_seed("ssod-uca-1", "ssh-user-ca", user_ca_seed_32)?
+        val host_ca = CaKeyPairV1.from_seed("ssod-hca-1", "ssh-host-ca", host_ca_seed_32)?
+        val trust_key = CaKeyPairV1.from_seed("ssod-trust-1", "trust-mgmt", trust_mgmt_seed_32)?
+        if oidc_key.pubkey_hex == user_ca.pubkey_hex or oidc_key.pubkey_hex == host_ca.pubkey_hex or oidc_key.pubkey_hex == trust_key.pubkey_hex:
+            return Err("OIDC signing key must be distinct from CA and trust keys")
+        val ca_svc = SshCaServiceV1.new(realm, user_ca, host_ca, trust_key)?
+        Ok(SsodServerV1(
+            issuer_url: issuer_url,
+            realm: realm,
+            oidc_key: oidc_key,
+            store: AuthorityStoreV1.new(realm),
+            ssh_ca: ca_svc,
+            device_flow: DeviceFlowStoreV1.new(),
+            webauthn: WebAuthnRelyingPartyV1.new(rp_id, allowed_origins),
+            clients: {},
+            auth_codes: {},
+            next_code_seq: 1
+        ))
+
+    pub fn descriptor(valid_from_sec: i64, valid_until_sec: i64) -> AuthorityDescriptorV1:
+        AuthorityDescriptorV1(
+            realm: RealmId(value: self.realm),
+            issuer_url: self.issuer_url,
+            tls_ca_pem: "-----BEGIN CERTIFICATE-----\nSIMPLE-PRIVATE-CA\n-----END CERTIFICATE-----",
+            policy_verify_pubkey_hex: self.ssh_ca.trust_mgmt_key.pubkey_hex,
+            ssh_user_ca_pubkey_hex: self.ssh_ca.user_ca.pubkey_hex,
+            ssh_host_ca_pubkey_hex: self.ssh_ca.host_ca.pubkey_hex,
+            oidc_verify_pubkey_hex: self.oidc_key.pubkey_hex,
+            trust_mgmt_pubkey_hex: self.ssh_ca.trust_mgmt_key.pubkey_hex,
+            version: self.store.policy_revision,
+            valid_from_sec: valid_from_sec,
+            valid_until_sec: valid_until_sec
+        )
+
+    pub me register_client(reg: SsodClientRegistrationV1):
+        self.clients[reg.client_id] = reg
+
+    pub fn discovery_json() -> text:
+        "{" +
+        "\"issuer\":\"" + self.issuer_url + "\"," +
+        "\"authorization_endpoint\":\"" + self.issuer_url + "/oauth2/authorize\"," +
+        "\"token_endpoint\":\"" + self.issuer_url + "/oauth2/token\"," +
+        "\"device_authorization_endpoint\":\"" + self.issuer_url + "/oauth2/device_authorization\"," +
+        "\"jwks_uri\":\"" + self.issuer_url + "/.well-known/jwks.json\"," +
+        "\"id_token_signing_alg_values_supported\":[\"EdDSA\"]," +
+        "\"code_challenge_methods_supported\":[\"S256\"]" +
+        "}"
+
+    pub fn jwks_json() -> text:
+        val x_b64 = base64url_encode_bytes(self.oidc_key.pubkey)
+        "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"use\":\"sig\",\"alg\":\"EdDSA\",\"kid\":\"" +
+        self.oidc_key.key_id + "\",\"x\":\"" + x_b64 + "\"}]}"
+
+    pub me authorize_pkce(
+        client_id: text,
+        redirect_uri: text,
+        state: text,
+        nonce: text,
+        code_challenge: text,
+        code_challenge_method: text,
+        principal_id: text,
+        scope: text,
+        now_sec: i64
+    ) -> Result<text, text>:
+        if not self.clients.contains_key(client_id):
+            return Err("unregistered client_id")
+        val reg = self.clients[client_id]
+        validate_loopback_redirect_uri(reg.redirect_uri, redirect_uri)?
+        if code_challenge_method != "S256" or code_challenge == "" or nonce == "" or state == "":
+            return Err("S256 code_challenge, state, and nonce are required")
+        val sess = self.store.create_session(principal_id, "browser-or-native", "oidc-pkce", now_sec * 1000, 28800000)?
+        val seq = self.next_code_seq
+        self.next_code_seq = self.next_code_seq + 1
+        val code = sha256_text("authcode|{seq}|{client_id}|{principal_id}|{now_sec}")
+        val tx = OAuthLoginTransactionV1(
+            tx_id: "tx-{seq}",
+            client_id: client_id,
+            redirect_uri: redirect_uri,
+            state: state,
+            nonce: nonce,
+            code_challenge: code_challenge,
+            code_challenge_method: code_challenge_method,
+            expires_at_sec: now_sec + 300,
+            consumed: false
+        )
+        self.auth_codes[code] = SsodAuthCodeRecordV1(
+            code: code,
+            tx: tx,
+            principal_id: principal_id,
+            session_id: sess.session_id.value,
+            scope: scope,
+            used: false
+        )
+        Ok(code)
+
+    fn _mint_token_pair(
+        principal_id: text,
+        client_id: text,
+        session_id: text,
+        nonce: text,
+        scope: text,
+        now_sec: i64,
+        family_id: text,
+        refresh_token: text
+    ) -> Result<SsodTokenResponseV1, text>:
+        val exp_id = now_sec + 900
+        val exp_acc = now_sec + 900
+        val id_payload = "{" +
+            "\"iss\":\"" + self.issuer_url + "\"," +
+            "\"sub\":\"" + principal_id + "\"," +
+            "\"aud\":\"" + client_id + "\"," +
+            "\"nonce\":\"" + nonce + "\"," +
+            "\"sid\":\"" + session_id + "\"," +
+            "\"iat\":" + "{now_sec}" + "," +
+            "\"exp\":" + "{exp_id}" +
+            "}"
+        val acc_payload = "{" +
+            "\"iss\":\"" + self.issuer_url + "\"," +
+            "\"sub\":\"" + principal_id + "\"," +
+            "\"aud\":\"" + client_id + "\"," +
+            "\"scope\":\"" + scope + "\"," +
+            "\"token_use\":\"access\"," +
+            "\"iat\":" + "{now_sec}" + "," +
+            "\"exp\":" + "{exp_acc}" +
+            "}"
+        val id_tok = jwt_sign_eddsa(id_payload, self.oidc_key.seed_32, self.oidc_key.key_id)?
+        val acc_tok = jwt_sign_eddsa(acc_payload, self.oidc_key.seed_32, self.oidc_key.key_id)?
+        Ok(SsodTokenResponseV1(
+            access_token: acc_tok,
+            id_token: id_tok,
+            refresh_token: refresh_token,
+            refresh_family_id: family_id,
+            token_type: "Bearer",
+            expires_in: 900
+        ))
+
+    pub me exchange_authorization_code(
+        client_id: text,
+        redirect_uri: text,
+        code: text,
+        code_verifier: text,
+        now_sec: i64
+    ) -> Result<SsodTokenResponseV1, text>:
+        if not self.auth_codes.contains_key(code):
+            return Err("invalid_grant: unknown authorization code")
+        var rec = self.auth_codes[code]
+        if rec.used:
+            # RFC 9700: replay of authorization code revokes session
+            val _rev = self.store.revoke_session(rec.session_id)
+            return Err("invalid_grant: authorization code replay detected; session revoked")
+        if now_sec >= rec.tx.expires_at_sec:
+            return Err("invalid_grant: authorization code expired")
+        if rec.tx.client_id != client_id or rec.tx.redirect_uri != redirect_uri:
+            return Err("invalid_grant: client_id or redirect_uri mismatch")
+        verify_pkce_s256(code_verifier, rec.tx.code_challenge, rec.tx.code_challenge_method)?
+
+        rec.used = true
+        self.auth_codes[code] = rec
+        val init_rt = sha256_text("rt|{code}|{now_sec}")
+        val fam = self.store.issue_refresh_family(client_id, rec.principal_id, rec.session_id, init_rt)
+        self._mint_token_pair(rec.principal_id, client_id, rec.session_id, rec.tx.nonce, rec.scope, now_sec, fam.family_id, init_rt)
+
+    pub me exchange_refresh_token(
+        client_id: text,
+        family_id: text,
+        refresh_token: text,
+        now_sec: i64
+    ) -> Result<SsodTokenResponseV1, text>:
+        val next_rt = sha256_text("rt-rot|{family_id}|{refresh_token}|{now_sec}")
+        val outcome = self.store.rotate_refresh_token(family_id, client_id, refresh_token, next_rt)
+        match outcome:
+            RefreshRotationOutcomeV1.Rotated(new_tok, fam):
+                self._mint_token_pair(fam.principal_id, client_id, fam.session_id, "refresh", "openid profile", now_sec, fam.family_id, new_tok)
+            RefreshRotationOutcomeV1.ReplayDetectedRevokedFamily(fid):
+                Err("invalid_grant: refresh replay detected; family '{fid}' revoked")
+            RefreshRotationOutcomeV1.Rejected(reason):
+                Err("invalid_grant: {reason}")
+
+    pub me exchange_device_code(
+        client_id: text,
+        device_code: text,
+        now_sec: i64
+    ) -> Result<SsodTokenResponseV1, text>:
+        val principal_id = self.device_flow.poll_device_code(device_code, client_id, now_sec)?
+        val sess = self.store.create_session(principal_id, "headless-cli", "device-code", now_sec * 1000, 28800000)?
+        val init_rt = sha256_text("rt-dev|{device_code}|{now_sec}")
+        val fam = self.store.issue_refresh_family(client_id, principal_id, sess.session_id.value, init_rt)
+        self._mint_token_pair(principal_id, client_id, sess.session_id.value, "device-flow", "openid", now_sec, fam.family_id, init_rt)
+
+    pub me authenticate_webauthn_and_create_session(
+        resp: WebAuthnAssertionResponseV1,
+        now_sec: i64
+    ) -> Result<AuthenticatedSessionV1, text>:
+        val cred = self.webauthn.verify_assertion(resp, now_sec)?
+        self.store.create_session(cred.principal_id, cred.credential_id, "webauthn-level3", now_sec * 1000, 28800000)
+
+    pub me handle_http_request(
+        method: text,
+        path: text,
+        body_json: text,
+        now_sec: i64
+    ) -> SsodHttpResponseV1:
+        if method == "GET" and path == "/.well-known/openid-configuration":
+            return SsodHttpResponseV1(status: 200, content_type: "application/json", body: self.discovery_json())
+        if method == "GET" and path == "/.well-known/jwks.json":
+            return SsodHttpResponseV1(status: 200, content_type: "application/json", body: self.jwks_json())
+        if method == "GET" and path == "/ssod/v1/trust/bundle":
+            val b = self.ssh_ca.publish_trust_bundle(self.store, self.oidc_key.pubkey_hex, now_sec + 86400)
+            val body = "{\"realm\":\"" + b.realm.value + "\",\"revision\":" + "{b.revision}" + ",\"user_ca\":\"" + b.ssh_user_ca_pubkey_hex + "\",\"host_ca\":\"" + b.ssh_host_ca_pubkey_hex + "\",\"oidc_key\":\"" + b.oidc_verify_pubkey_hex + "\",\"sig\":\"" + b.signature_hex + "\"}"
+            return SsodHttpResponseV1(status: 200, content_type: "application/json", body: body)
+        if method == "POST" and path == "/oauth2/authorize":
+            val pairs = json_parse_object(body_json)
+            val res = self.authorize_pkce(
+                get_claim(pairs, "client_id"),
+                get_claim(pairs, "redirect_uri"),
+                get_claim(pairs, "state"),
+                get_claim(pairs, "nonce"),
+                get_claim(pairs, "code_challenge"),
+                get_claim(pairs, "code_challenge_method"),
+                get_claim(pairs, "principal_id"),
+                get_claim(pairs, "scope"),
+                now_sec
+            )
+            return match res:
+                Ok(code): SsodHttpResponseV1(status: 200, content_type: "application/json", body: "{\"code\":\"" + code + "\"}")
+                Err(msg): SsodHttpResponseV1(status: 400, content_type: "application/json", body: "{\"error\":\"" + msg + "\"}")
+        if method == "POST" and path == "/oauth2/token":
+            val pairs = json_parse_object(body_json)
+            val grant_type = get_claim(pairs, "grant_type")
+            val tok_res = if grant_type == "authorization_code":
+                self.exchange_authorization_code(
+                    get_claim(pairs, "client_id"),
+                    get_claim(pairs, "redirect_uri"),
+                    get_claim(pairs, "code"),
+                    get_claim(pairs, "code_verifier"),
+                    now_sec
+                )
+            else if grant_type == "refresh_token":
+                self.exchange_refresh_token(
+                    get_claim(pairs, "client_id"),
+                    get_claim(pairs, "family_id"),
+                    get_claim(pairs, "refresh_token"),
+                    now_sec
+                )
+            else if grant_type == "urn:ietf:params:oauth:grant-type:device_code":
+                self.exchange_device_code(
+                    get_claim(pairs, "client_id"),
+                    get_claim(pairs, "device_code"),
+                    now_sec
+                )
+            else:
+                Err("unsupported_grant_type")
+            return match tok_res:
+                Ok(t):
+                    val body = "{\"access_token\":\"" + t.access_token + "\",\"id_token\":\"" + t.id_token + "\",\"refresh_token\":\"" + t.refresh_token + "\",\"refresh_family_id\":\"" + t.refresh_family_id + "\",\"token_type\":\"Bearer\",\"expires_in\":900}"
+                    SsodHttpResponseV1(status: 200, content_type: "application/json", body: body)
+                Err(msg):
+                    SsodHttpResponseV1(status: 400, content_type: "application/json", body: "{\"error\":\"" + msg + "\"}")
+        if method == "POST" and path == "/oauth2/device_authorization":
+            val pairs = json_parse_object(body_json)
+            val res = self.device_flow.begin_device_authorization(
+                get_claim(pairs, "client_id"),
+                get_claim(pairs, "scope"),
+                self.issuer_url,
+                now_sec,
+                600
+            )
+            return match res:
+                Ok(r):
+                    val body = "{\"device_code\":\"" + r.device_code + "\",\"user_code\":\"" + r.user_code + "\",\"verification_uri\":\"" + r.verification_uri + "\",\"interval\":5}"
+                    SsodHttpResponseV1(status: 200, content_type: "application/json", body: body)
+                Err(msg):
+                    SsodHttpResponseV1(status: 400, content_type: "application/json", body: "{\"error\":\"" + msg + "\"}")
+        if method == "POST" and path == "/ssod/v1/sessions/revoke":
+            val pairs = json_parse_object(body_json)
+            val ok = self.store.revoke_session(get_claim(pairs, "session_id"))
+            return SsodHttpResponseV1(status: if ok: 200 else: 404, content_type: "application/json", body: "{\"revoked\":" + "{ok}" + "}")
+
+        SsodHttpResponseV1(status: 404, content_type: "application/json", body: "{\"error\":\"not_found\"}")

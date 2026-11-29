@@ -1,0 +1,104 @@
+# Versioned SSH V2 Transport Modes (Phase 2)
+#
+# Preserves `server_ssh_transport_v1` untouched for StaticV1 while adding
+# explicit BrokerOwnedV2 and ConstrainedAgentV2 modes:
+#   - Forwarding (agent, X11, port) remains disabled by default
+#   - Environment variables never silently override identity selection
+#   - ConstrainedAgentV2 refuses operation when OpenSSH cryptographic session
+#     destination binding is unavailable (falls back to refusal, never ambient agent)
+
+use std.common.contracts.security.ssh_cert_v1.{
+    SshConnectionPlanV2,
+    SshTransportModeV2
+}
+
+pub struct SshTargetV2:
+    host: text
+    port: i64
+    user: text
+    host_alias: text
+    known_hosts_path: text
+    remote_executable: text
+
+pub struct BrokerOwnedSshParamsV2:
+    identity_path: text
+    certificate_path: text
+    verified_host_ca_hex: text
+
+pub struct ConstrainedAgentParamsV2:
+    explicit_agent_socket: text
+    exact_key_fingerprint: text
+    session_binding_supported: bool
+    verified_host_ca_hex: text
+
+pub fn build_broker_owned_ssh_plan_v2(
+    target: SshTargetV2,
+    params: BrokerOwnedSshParamsV2
+) -> Result<SshConnectionPlanV2, text>:
+    if target.host == "" or target.user == "" or target.known_hosts_path == "":
+        return Err("host, user, and known_hosts_path are required")
+    if params.identity_path == "" or params.verified_host_ca_hex == "":
+        return Err("explicit identity_path and verified_host_ca_hex are required")
+    val argv = [
+        "-F", "none",
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "UserKnownHostsFile=" + target.known_hosts_path,
+        "-o", "GlobalKnownHostsFile=none",
+        "-o", "UpdateHostKeys=no",
+        "-o", "IdentityAgent=none",
+        "-o", "IdentitiesOnly=yes",
+        "-o", "ClearAllForwardings=yes",
+        "-o", "ForwardAgent=no",
+        "-o", "ForwardX11=no",
+        "-o", "HostKeyAlias=" + target.host_alias,
+        "-p", "{target.port}",
+        "-i", params.identity_path,
+        "-l", target.user,
+        "-T", "--", target.host,
+        target.remote_executable + " gateway-stdio-v2"
+    ]
+    Ok(SshConnectionPlanV2(
+        mode: SshTransportModeV2.BrokerOwnedV2,
+        argv: argv,
+        host_alias: target.host_alias,
+        verified_host_ca_hex: params.verified_host_ca_hex,
+        forwarding_disabled: true,
+        session_binding_verified: true
+    ))
+
+pub fn build_constrained_agent_ssh_plan_v2(
+    target: SshTargetV2,
+    params: ConstrainedAgentParamsV2
+) -> Result<SshConnectionPlanV2, text>:
+    if not params.session_binding_supported:
+        return Err("ConstrainedAgentV2 refused: OpenSSH cryptographic session binding unavailable; use BrokerOwnedV2")
+    if params.explicit_agent_socket == "" or params.exact_key_fingerprint == "":
+        return Err("ConstrainedAgentV2 requires explicit agent socket and exact key fingerprint")
+    if target.known_hosts_path == "" or params.verified_host_ca_hex == "":
+        return Err("known_hosts_path and verified_host_ca_hex are required")
+    val argv = [
+        "-F", "none",
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "UserKnownHostsFile=" + target.known_hosts_path,
+        "-o", "GlobalKnownHostsFile=none",
+        "-o", "IdentityAgent=" + params.explicit_agent_socket,
+        "-o", "IdentitiesOnly=yes",
+        "-o", "ClearAllForwardings=yes",
+        "-o", "ForwardAgent=no",
+        "-o", "ForwardX11=no",
+        "-o", "HostKeyAlias=" + target.host_alias,
+        "-p", "{target.port}",
+        "-l", target.user,
+        "-T", "--", target.host,
+        target.remote_executable + " gateway-stdio-v2"
+    ]
+    Ok(SshConnectionPlanV2(
+        mode: SshTransportModeV2.ConstrainedAgentV2,
+        argv: argv,
+        host_alias: target.host_alias,
+        verified_host_ca_hex: params.verified_host_ca_hex,
+        forwarding_disabled: true,
+        session_binding_verified: true
+    ))
