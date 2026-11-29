@@ -1,0 +1,98 @@
+# @cover src/compiler/70.backend/backend/native/isel_aarch64.spl 80%
+# @req REQ-AARCH64-CSET-DARWIN-HW
+
+use std.spec.*
+use std.io_runtime.{file_write, file_delete, process_run, getpid}
+use std.nogc_sync_mut.env.platform.{is_macos}
+use compiler.backend.native.encode_aarch64.{a64_new_encode_context, encode_inst_aarch64}
+use compiler.backend.native.mach_inst.{
+    AARCH64_X0, A64_OP_CSET,
+    A64_COND_EQ, A64_COND_NE, A64_COND_HS, A64_COND_LO,
+    A64_COND_HI, A64_COND_LS, A64_COND_GE, A64_COND_LT, A64_COND_GT, A64_COND_LE,
+    new_mach_inst, op_phys, op_imm
+}
+
+fn cset_x0_word(cond: i64) -> i64:
+    val inst = new_mach_inst(A64_OP_CSET, [op_phys(AARCH64_X0), op_imm(cond)])
+    val enc = encode_inst_aarch64(a64_new_encode_context(), inst)
+    enc.code[0] | (enc.code[1] << 8) | (enc.code[2] << 16) | (enc.code[3] << 24)
+
+describe "AArch64 encoded CSET execution on Apple Silicon Darwin hardware":
+    it "executes encoder-emitted signed, unsigned, and scaled(x) CSET words natively on arm64":
+        val w_lt = cset_x0_word(A64_COND_LT)
+        val w_le = cset_x0_word(A64_COND_LE)
+        val w_gt = cset_x0_word(A64_COND_GT)
+        val w_ge = cset_x0_word(A64_COND_GE)
+        val w_lo = cset_x0_word(A64_COND_LO)
+        val w_ls = cset_x0_word(A64_COND_LS)
+        val w_hi = cset_x0_word(A64_COND_HI)
+        val w_hs = cset_x0_word(A64_COND_HS)
+        val w_eq = cset_x0_word(A64_COND_EQ)
+        val w_ne = cset_x0_word(A64_COND_NE)
+
+        expect(w_lt).to_equal(0x9A9FA7E0)
+        expect(w_lo).to_equal(0x9A9F27E0)
+        expect(w_hs).to_equal(0x9A9F37E0)
+        if not is_macos():
+            return
+
+        val (_, arch_out, _) = process_run("uname", ["-m"])
+        if not arch_out.trim().contains("arm64"):
+            return
+
+        val pid = getpid().to_text()
+        val s_path = "/tmp/a64_cset_" + pid + ".s"
+        val c_path = "/tmp/a64_cset_" + pid + ".c"
+        val bin_path = "/tmp/a64_cset_" + pid
+
+        val asm_src = ".text\n.p2align 2\n" +
+            ".globl _cset_s_lt\n_cset_s_lt:\n  cmp x0, x1\n  .inst " + w_lt.to_text() + "\n  ret\n" +
+            ".globl _cset_s_le\n_cset_s_le:\n  cmp x0, x1\n  .inst " + w_le.to_text() + "\n  ret\n" +
+            ".globl _cset_s_gt\n_cset_s_gt:\n  cmp x0, x1\n  .inst " + w_gt.to_text() + "\n  ret\n" +
+            ".globl _cset_s_ge\n_cset_s_ge:\n  cmp x0, x1\n  .inst " + w_ge.to_text() + "\n  ret\n" +
+            ".globl _cset_u_lo\n_cset_u_lo:\n  cmp x0, x1\n  .inst " + w_lo.to_text() + "\n  ret\n" +
+            ".globl _cset_u_ls\n_cset_u_ls:\n  cmp x0, x1\n  .inst " + w_ls.to_text() + "\n  ret\n" +
+            ".globl _cset_u_hi\n_cset_u_hi:\n  cmp x0, x1\n  .inst " + w_hi.to_text() + "\n  ret\n" +
+            ".globl _cset_u_hs\n_cset_u_hs:\n  cmp x0, x1\n  .inst " + w_hs.to_text() + "\n  ret\n" +
+            ".globl _cset_eq\n_cset_eq:\n  cmp x0, x1\n  .inst " + w_eq.to_text() + "\n  ret\n" +
+            ".globl _cset_ne\n_cset_ne:\n  cmp x0, x1\n  .inst " + w_ne.to_text() + "\n  ret\n" +
+            ".globl _scaled_fn\n_scaled_fn:\n  mov x1, x0\n  cmp x1, #0\n  .inst " + w_lt.to_text() + "\n  cbnz x0, Lneg_" + pid + "\n  add x2, x1, x1\n  add x0, x2, x1\n  ret\nLneg_" + pid + ":\n  neg x0, x1\n  ret\n"
+
+        val c_src = "#include <stdint.h>\n#include <stdio.h>\n" +
+            "extern int64_t cset_s_lt(int64_t a, int64_t b);\n" +
+            "extern int64_t cset_s_le(int64_t a, int64_t b);\n" +
+            "extern int64_t cset_s_gt(int64_t a, int64_t b);\n" +
+            "extern int64_t cset_s_ge(int64_t a, int64_t b);\n" +
+            "extern int64_t cset_u_lo(uint64_t a, uint64_t b);\n" +
+            "extern int64_t cset_u_ls(uint64_t a, uint64_t b);\n" +
+            "extern int64_t cset_u_hi(uint64_t a, uint64_t b);\n" +
+            "extern int64_t cset_u_hs(uint64_t a, uint64_t b);\n" +
+            "extern int64_t cset_eq(int64_t a, int64_t b);\n" +
+            "extern int64_t cset_ne(int64_t a, int64_t b);\n" +
+            "extern int64_t scaled_fn(int64_t x);\n" +
+            "int main(void) {{\n" +
+            "  if (cset_s_lt(-5, 3) != 1 || cset_s_lt(5, -3) != 0 || cset_s_lt(3, 3) != 0) return 1;\n" +
+            "  if (cset_s_le(-5, 3) != 1 || cset_s_le(3, 3) != 1 || cset_s_le(5, -3) != 0) return 2;\n" +
+            "  if (cset_s_gt(5, -3) != 1 || cset_s_gt(-5, 3) != 0 || cset_s_gt(3, 3) != 0) return 3;\n" +
+            "  if (cset_s_ge(5, -3) != 1 || cset_s_ge(3, 3) != 1 || cset_s_ge(-5, 3) != 0) return 4;\n" +
+            "  if (cset_u_lo(3, UINT64_MAX) != 1 || cset_u_lo(UINT64_MAX, 3) != 0 || cset_u_lo(3, 3) != 0) return 5;\n" +
+            "  if (cset_u_ls(3, UINT64_MAX) != 1 || cset_u_ls(3, 3) != 1 || cset_u_ls(UINT64_MAX, 3) != 0) return 6;\n" +
+            "  if (cset_u_hi(UINT64_MAX, 3) != 1 || cset_u_hi(3, UINT64_MAX) != 0 || cset_u_hi(3, 3) != 0) return 7;\n" +
+            "  if (cset_u_hs(UINT64_MAX, 3) != 1 || cset_u_hs(3, 3) != 1 || cset_u_hs(3, UINT64_MAX) != 0) return 8;\n" +
+            "  if (cset_eq(7, 7) != 1 || cset_eq(7, 8) != 0 || cset_ne(7, 8) != 1 || cset_ne(7, 7) != 0) return 9;\n" +
+            "  long long s9 = scaled_fn(9), s0 = scaled_fn(0), sn9 = scaled_fn(-9);\n" +
+            "  if (s9 != 27 || s0 != 0 || sn9 != 9) return 10;\n" +
+            "  printf(\"ARM64_CSET_HW_PASS scaled=%lld,%lld,%lld\\n\", s9, s0, sn9);\n" +
+            "  return 0;\n" +
+            "}}\n"
+
+        expect(file_write(s_path, asm_src)).to_equal(true)
+        expect(file_write(c_path, c_src)).to_equal(true)
+        val (_, _, b_rc) = process_run("clang", ["-O2", s_path, c_path, "-o", bin_path])
+        expect(b_rc).to_equal(0)
+        val (r_out, _, r_rc) = process_run(bin_path, [])
+        val _ = file_delete(s_path)
+        val _ = file_delete(c_path)
+        val _ = file_delete(bin_path)
+        expect(r_rc).to_equal(0)
+        expect(r_out).to_contain("ARM64_CSET_HW_PASS scaled=27,0,9")

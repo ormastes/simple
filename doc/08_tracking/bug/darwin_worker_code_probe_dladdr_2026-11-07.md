@@ -1,6 +1,6 @@
 # Darwin: worker code-address probe also matches DATA (dladdr fallback)
 
-Status: fix-implemented-verification-pending (2026-11-26, branch `work/fix-darwin-code-probe-20261126`). Found 2026-11-07 in review of PR #7420 / #7432.
+Status: closed (2026-11-29, `work/mac-p1-p2-verify-20261129`; C fix from 2026-11-26 + Rust twin `executor.rs` fix verified on macOS arm64). Found 2026-11-07 in review of PR #7420 / #7432.
 
 `src/runtime/runtime_thread.c` `rt_native_address_is_code` has a real
 executable-range test on Windows (`VirtualQuery`) and ELF hosts
@@ -87,3 +87,12 @@ crash for bare entries and leaves the second site exposed.
   Note: the Rust seed twin `native_address_is_code` in
   `src/compiler_rust/runtime/src/executor.rs` still uses `dladdr` on macOS
   (separate Rust runtime scope; untouched by this C runtime fix).
+
+## 2026-11-29 macOS arm64 Rust twin fix & closure (`work/mac-p1-p2-verify-20261129`)
+
+- Implemented the matching macOS `mach_vm_region_recurse` + `VM_PROT_EXECUTE` probe in `src/compiler_rust/runtime/src/executor.rs` (`native_address_is_code`, excluding `macos`/`ios` from the `dladdr` fallback) and added `test_darwin_native_address_is_code_mach_vm_submaps_and_data_rejection` in `src/compiler_rust/runtime/src/executor_tests.rs`.
+- Verified on macOS arm64:
+  - `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-runtime --lib test_darwin_native_address_is_code`: **1 passed, 0 failed**.
+  - `test/01_unit/runtime/darwin_worker_code_probe_reproducer_spec.spl`: **1/1 passed** (executes `darwin_thread_code_dispatch_test.c` -> `darwin_thread_code_dispatch: PASS`).
+  - `test/01_unit/runtime/darwin_worker_code_probe_twin_parity_spec.spl`: **2/2 passed** (verifies C/Rust Mach VM submap parity and `-U__APPLE__` exit 77 skip).
+- Transitioned `darwin_worker_code_probe_dladdr_2026-11-07` to `closed` with CU-015 reproducer/prevention specs.

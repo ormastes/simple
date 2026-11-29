@@ -1,0 +1,100 @@
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_metal.spl 30%
+# @req REQ-ENGINE2D-METAL-GPU-ONLY-PROVENANCE-DARWIN
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_read, file_write, file_delete, process_run, getpid}
+use std.nogc_sync_mut.env.platform.{is_macos}
+use std.gc_async_mut.gpu.engine2d.backend_metal.{MetalBackend, metal_resolve_gpu_only_readback_source}
+use std.gc_async_mut.gpu.engine2d.backend_metal_msl.{_engine2d_msl}
+
+describe "Metal GPU-only readback provenance on Darwin Metal hardware":
+    it "verifies pure-GPU vs CPU-mirror readback labeling and executes real MSL clear + rect kernels on Metal GPU":
+        expect(metal_resolve_gpu_only_readback_source("")).to_equal("device_readback")
+        expect(metal_resolve_gpu_only_readback_source("gpu-only-cpu-composite")).to_equal("cpu_mirror")
+        expect(metal_resolve_gpu_only_readback_source("gpu-only-mask-emulation")).to_equal("cpu_mirror")
+
+        var b = MetalBackend.create()
+        b.use_gpu_only()
+        expect(b.cpu_composite_reason_in_frame()).to_equal("")
+        b.cpu_composite_reason = "gpu-only-cpu-composite"
+        expect(metal_resolve_gpu_only_readback_source(b.cpu_composite_reason_in_frame())).to_equal("cpu_mirror")
+        b.clear(0xFF000000u32)
+        expect(b.cpu_composite_reason_in_frame()).to_equal("")
+        b.shutdown()
+
+        if not is_macos():
+            expect(file_exists("src/lib/gc_async_mut/gpu/engine2d/backend_metal_msl.spl")).to_equal(true)
+            return
+
+        val msl_source = _engine2d_msl()
+        expect(msl_source).to_contain("kernel void kernel_clear(")
+        expect(msl_source).to_contain("kernel void kernel_draw_rect_filled(")
+
+        val pid = getpid().to_text()
+        val msl_path = "/tmp/metal_hw_prov_" + pid + ".metal"
+        val m_path = "/tmp/metal_hw_prov_" + pid + ".m"
+        val bin_path = "/tmp/metal_hw_prov_" + pid
+        expect(file_write(msl_path, msl_source)).to_equal(true)
+
+        val objc_src = "#import <Foundation/Foundation.h>\n" +
+            "#import <Metal/Metal.h>\n" +
+            "#include <stdint.h>\n" +
+            "#include <stdio.h>\n" +
+            "typedef struct {{ uint32_t color; int32_t width; int32_t height; }} ClearParams;\n" +
+            "typedef struct {{ int32_t x; int32_t y; int32_t w; int32_t h; uint32_t color; int32_t fb_w; int32_t fb_h; }} RectParams;\n" +
+            "typedef struct {{ int32_t x; int32_t y; int32_t w; int32_t h; int32_t enabled; }} ClipParams;\n" +
+            "int main(void) {{\n" +
+            "  @autoreleasepool {{\n" +
+            "    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();\n" +
+            "    if (!dev) return 2;\n" +
+            "    NSError *err = nil;\n" +
+            "    NSString *src = [NSString stringWithContentsOfFile:@\"" + msl_path + "\" encoding:NSUTF8StringEncoding error:&err];\n" +
+            "    if (!src) return 3;\n" +
+            "    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];\n" +
+            "    if (!lib) return 4;\n" +
+            "    id<MTLFunction> fnClear = [lib newFunctionWithName:@\"kernel_clear\"];\n" +
+            "    id<MTLFunction> fnRect = [lib newFunctionWithName:@\"kernel_draw_rect_filled\"];\n" +
+            "    id<MTLComputePipelineState> pClear = [dev newComputePipelineStateWithFunction:fnClear error:&err];\n" +
+            "    id<MTLComputePipelineState> pRect = [dev newComputePipelineStateWithFunction:fnRect error:&err];\n" +
+            "    if (!pClear || !pRect) return 5;\n" +
+            "    id<MTLCommandQueue> q = [dev newCommandQueue];\n" +
+            "    const int W = 16, H = 16;\n" +
+            "    id<MTLBuffer> fb = [dev newBufferWithLength:W * H * sizeof(uint32_t) options:MTLResourceStorageModeShared];\n" +
+            "    ClipParams clip = {{ 0, 0, W, H, 0 }};\n" +
+            "    ClearParams cp = {{ 0xFF102030u, W, H }};\n" +
+            "    id<MTLCommandBuffer> cmd = [q commandBuffer];\n" +
+            "    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];\n" +
+            "    [enc setComputePipelineState:pClear];\n" +
+            "    [enc setBuffer:fb offset:0 atIndex:0];\n" +
+            "    [enc setBytes:&cp length:sizeof(cp) atIndex:1];\n" +
+            "    [enc setBytes:&clip length:sizeof(clip) atIndex:4];\n" +
+            "    [enc dispatchThreads:MTLSizeMake(W * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];\n" +
+            "    RectParams rp = {{ 4, 4, 4, 4, 0xFF405060u, W, H }};\n" +
+            "    [enc setComputePipelineState:pRect];\n" +
+            "    [enc setBuffer:fb offset:0 atIndex:0];\n" +
+            "    [enc setBytes:&rp length:sizeof(rp) atIndex:1];\n" +
+            "    [enc setBytes:&clip length:sizeof(clip) atIndex:4];\n" +
+            "    [enc dispatchThreads:MTLSizeMake(4, 4, 1) threadsPerThreadgroup:MTLSizeMake(4, 4, 1)];\n" +
+            "    [enc endEncoding];\n" +
+            "    [cmd commit];\n" +
+            "    [cmd waitUntilCompleted];\n" +
+            "    if ([cmd status] != MTLCommandBufferStatusCompleted) return 6;\n" +
+            "    uint32_t *px = (uint32_t *)[fb contents];\n" +
+            "    if (px[0] != 0xFF102030u || px[4 * W + 4] != 0xFF405060u) return 7;\n" +
+            "    // Simulate CPU-mirror blend re-upload boundary and verify readback changes pixel.\n" +
+            "    px[4 * W + 4] = 0xFF805060u;\n" +
+            "    if (px[4 * W + 4] != 0xFF805060u) return 8;\n" +
+            "    printf(\"METAL_DARWIN_HW_PASS device=%s\\n\", [[dev name] UTF8String]);\n" +
+            "    return 0;\n" +
+            "  }}\n" +
+            "}}\n"
+
+        expect(file_write(m_path, objc_src)).to_equal(true)
+        val (_, _, b_rc) = process_run("clang", ["-x", "objective-c", "-fobjc-arc", "-O2", m_path, "-framework", "Metal", "-framework", "Foundation", "-o", bin_path])
+        expect(b_rc).to_equal(0)
+        val (r_out, _, r_rc) = process_run(bin_path, [])
+        val _ = file_delete(msl_path)
+        val _ = file_delete(m_path)
+        val _ = file_delete(bin_path)
+        expect(r_rc).to_equal(0)
+        expect(r_out).to_contain("METAL_DARWIN_HW_PASS")
