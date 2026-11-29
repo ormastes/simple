@@ -12,7 +12,7 @@
 # Decl identity = (module_id, stable_symbol_id).
 #
 # Wire form:
-#   tldr-summary-v1.3\nmodule: <id>\nsource: sha256:<hex>\ndigest: sha256:<hex>\n
+#   tldr-summary-v1.4\nmodule: <id>\nsource: sha256:<hex>\ndigest: sha256:<hex>\n
 #   <section records, sorted>
 # `digest` is sha256 over the full rendered section body (struct fields,
 # signatures, variants), NOT interface_digest_of_source (under-captures fields).
@@ -25,15 +25,16 @@ use compiler.common.cache_contract.hash_algorithm_registry_v1.{HASH_ALGO_SHA256_
     digest_v1_text, digest_v1_parse, digest_admits_identity_v1}
 use compiler.driver.cache.hash_digest_v1.{digest_v1_of_text}
 use compiler.driver.cache.module_tldr_sections_v1.{module_tldr_sections_of_source_v1,
-    module_tldr_sections_render_v1, module_tldr_sections_parse_v1}
+    module_tldr_sections_render_v1, module_tldr_sections_parse_v1,
+    module_tldr_scan_triple_state_v1 as _tldr_scan_triple_state_v1}
 use compiler.driver.cache.tldr_layout_v1.{tldr_publish_v1}
 use compiler.semantics.symbol_id.stable_id.{SymbolComponents, stable_symbol_id}
 
 
-# v1.3: cleanly closed indented triple-quoted strings inside bodies no
-# longer poison the module with fallback|multiline-string; bump magic so
-# cached v1.2 summaries carrying that false fallback regenerate.
-val TLDR_SUMMARY_MAGIC_V1: text = "tldr-summary-v1.3"
+# v1.4: companion sections exclude multiline-string contents. Reject prior
+# same-source summaries whose verified bodies may contain doc-only layouts;
+# the existing publisher regenerates them without deleting unrelated caches.
+val TLDR_SUMMARY_MAGIC_V1: text = "tldr-summary-v1.4"
 
 var _TLDR_FALLBACKS_V1: i64 = 0
 
@@ -168,59 +169,6 @@ fn _tldr_reexport_names_v1(spec: text) -> [text]?:
     if names.len() == 0: return None
     Some(names)
 
-# Advance `"""` block state across one line; outside `"""` blocks, respect
-# `#` comments and single/double-quoted literals so embedded quotes do not desync.
-fn _tldr_scan_triple_state_v1(line: text, start_in_block: bool) -> bool:
-    var in_block = start_in_block
-    var in_dq = false
-    var in_sq = false
-    var escaped = false
-    var i = 0
-    val n = line.byte_len()
-    while i < n:
-        val b = line.byte_at(i)
-        if in_block:
-            if b == 34 and i + 2 < n and line.byte_at(i + 1) == 34 and line.byte_at(i + 2) == 34:
-                in_block = false
-                i = i + 3
-                continue
-            i = i + 1
-            continue
-        if in_dq:
-            if escaped:
-                escaped = false
-            elif b == 92:
-                escaped = true
-            elif b == 34:
-                in_dq = false
-            i = i + 1
-            continue
-        if in_sq:
-            if escaped:
-                escaped = false
-            elif b == 92:
-                escaped = true
-            elif b == 39:
-                in_sq = false
-            i = i + 1
-            continue
-        if b == 35:
-            break
-        if b == 39:
-            in_sq = true
-            i = i + 1
-            continue
-        if b == 34:
-            if i + 2 < n and line.byte_at(i + 1) == 34 and line.byte_at(i + 2) == 34:
-                in_block = true
-                i = i + 3
-                continue
-            in_dq = true
-            i = i + 1
-            continue
-        i = i + 1
-    in_block
-
 fn _tldr_line_starts_section_v1(word: text, decl: text) -> bool:
     if word == "impl" or word == "extend":
         return true
@@ -255,8 +203,8 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
             in_docstring = _tldr_scan_triple_state_v1(line, true)
             continue
         if in_triple_str:
-            # A column-0 line inside a section's triple-quoted string stops
-            # module_tldr_sections_of_source_v1's block scan early; keep fallback.
+            # Keep the conservative scalar-surface fallback for column-0
+            # literal contents even though section boundaries now preserve them.
             if triple_in_section and not triple_fallback_noted and line != "" and
                     not line.starts_with(" ") and not line.starts_with("\t"):
                 out = _tldr_note_fallback_v1(module_id, "multiline-string", out)
