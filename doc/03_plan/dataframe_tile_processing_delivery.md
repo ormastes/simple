@@ -78,6 +78,8 @@ The [signed CPU claim receipt](evidence/processing_signed_cpu_claimed_owner_2026
 
 The [physical Vulkan claim receipt](evidence/processing_signed_vulkan_claimed_owner_gb10_2026-11-30.sdn) adds missing and foreign deployer claims to the signed GB10 round trip. Both reservation attempts refuse with the CPU generation active and the physical verification slot empty. After rollback, the exact claim admits the Vulkan generation and both departing tickets survive the authorized cutovers.
 
+The [disabled live-services receipt](evidence/processing_vulkan_live_overlay_disabled_2026-11-30.sdn) uses the same application fixture with the default live-service selection. The switch command exited with the expected refusal before signed input handling. The native file trace found no NVIDIA or DRM device path and no Vulkan ICD access.
+
 ### Collection source qualification
 
 Extend the DF operator matrix with arrays, the standard mutable record list, a project class with the same layout, a project source that mirrors a standard-library path, a borrowed view, and a stateful iterator. Check receiver evaluation count, visit order, the declared result schema, diagnostic behavior, and O0 versus optimized parity. Add an iterator trace for the first element, each step, and an explicit bound. Check that inferred field reads on a mutable or borrowed source require proof before the planner may use direct-array recipes.
