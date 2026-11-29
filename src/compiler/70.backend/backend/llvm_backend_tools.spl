@@ -17,8 +17,9 @@ use compiler.backend.io_compat.{backend_shell_tuple}
 use std.nogc_sync_mut.io.file_ops.{file_delete, file_exists,
     file_is_regular_no_follow, file_size_raw, file_read_text}
 use std.nogc_sync_mut.io_runtime.{file_write_bytes}
-use std.common.text_bytes.{text_to_bytes}
+use std.nogc_sync_mut.sffi.io.{file_write as llvm_native_write_text}
 use std.nogc_sync_mut.fs.host_path.{host_path_native}
+use std.common.text_bytes.{text_to_bytes}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
 use std.nogc_sync_mut.path.{dirname}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
@@ -29,15 +30,8 @@ use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_
 # SFFI for reading files (object code + optimized IR)
 extern fn rt_file_read_bytes(path: text) -> [u8]?
 extern fn rt_env_get(key: text) -> text?  # nil when unset; callers here use `?? ""` because unset == empty is the intended semantics
-extern fn rt_file_write_text_at(path: text, offset: i64, data: text) -> i64
 extern fn rt_secure_temp_dir(parent: text, prefix: text) -> text
 extern fn rt_file_publish_noreplace(staged_path: text, destination: text) -> i64
-
-fn _llvm_bootstrap_write_ir_v1(path: text, llvm_ir: text) -> bool:
-    # The bootstrap runtime keys its cached writer by path spelling. Use the
-    # same host path as file_delete so a reused Windows path gets a new file.
-    val written = rt_file_write_text_at(host_path_native(path), 0, llvm_ir)
-    written > 0 and file_size_raw(path) == written
 
 fn llvm_bootstrap_last_object_path() -> text:
     "{_get_temp_dir()}/simple_llvm_{getpid()}.o"
@@ -78,6 +72,29 @@ pub fn llvm_debug_artifact_paths() -> (text, text, text):
     """Current process's textual IR, bitcode, and object artifact paths."""
     val prefix = "{_get_temp_dir()}/simple_llvm_{getpid()}"
     ("{prefix}.ll", "{prefix}.bc", "{prefix}.o")
+
+## Publish complete LLVM IR through one synchronous native file owner.
+##
+## Paths use the host spelling; success requires both the writer's true return
+## and the expected UTF-8 file extent. This is not an atomic or durable write.
+## The empty-path example exercises the error contract without creating a file.
+##
+## ```simple
+## val result = llvm_write_ir_file_v1("", "; doctest\n")
+## assert result.is_err()
+## ```
+pub fn llvm_write_ir_file_v1(path: text, llvm_ir: text) -> Result<(), text>:
+    # LLVM IR can exceed the ordinary file text-session limit. This existing
+    # SFFI owner writes the full UTF-8 extent once, truncates, and closes. It
+    # does not retain write_at's path-keyed descriptor across module cleanup.
+    # Canonicalize at the same host boundary used by file_size_raw/file_delete.
+    val native_path = host_path_native(path)
+    val expected_bytes = llvm_ir.byte_len()
+    val wrote = llvm_native_write_text(native_path, llvm_ir)
+    val actual_bytes = file_size_raw(native_path)
+    if not wrote or actual_bytes != expected_bytes:
+        return Err("Failed to write LLVM IR to {native_path} (write_ok={wrote}, expected_utf8_bytes={expected_bytes}, actual_file_bytes={actual_bytes})")
+    Ok(())
 
 # ============================================================================
 # LLVM IR → Object Code Compilation (via llc CLI)
@@ -446,19 +463,16 @@ pub fn compile_ir_to_object(llvm_ir: text, config: LlvmTargetConfig, opt_level: 
 
     # Write IR to temp file
     val bootstrap_io = (rt_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1"
-    var wrote_ir = false
     if bootstrap_io:
-        if file_exists(ir_path):
-            val _deleted_stale_ir = file_delete(ir_path)
-        print "[llvm-tools] write-at:start"
-        wrote_ir = _llvm_bootstrap_write_ir_v1(ir_path, llvm_ir)
-        print "[llvm-tools] write-at:done"
-    else:
-        wrote_ir = file_write_bytes(ir_path, text_to_bytes(llvm_ir))
-    if not wrote_ir:
-        if bootstrap_io:
-            print "[llvm-tools] write-failed"
-        return Err("Failed to write LLVM IR to {ir_path}")
+        print "[llvm-tools] write-ir:start"
+    match llvm_write_ir_file_v1(ir_path, llvm_ir):
+        case Err(error):
+            if bootstrap_io:
+                print "[llvm-tools] write-failed"
+            return Err(error)
+        case Ok(_): ()
+    if bootstrap_io:
+        print "[llvm-tools] write-ir:done"
 
     # Optional pure-Simple diagnostic pipeline:
     # MIR -> textual .ll -> llvm-as .bc -> opt verify -> llc object.
@@ -664,19 +678,10 @@ pub fn compile_ir_to_object_path(
             stage_dir, diagnostic_path,
             llvm_llc_not_found_message_v1("llc not found", probe_diag),
             1)
-    val bootstrap_io = (rt_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1"
-    # file_write admits only FILE_TEXT_DEFAULT_LIMIT (16 MiB) of UTF-8; a large
-    # module's LLVM IR (e.g. compiler.mir._MirLoweringExpr.expr_dispatch under
-    # the stage2 compiler-test matrix, which does not export SIMPLE_BOOTSTRAP=1)
-    # exceeds it and the session encode refuses, surfacing as "Failed to write
-    # LLVM IR to private staging". The bytes writer has no text-session cap.
-    val wrote_ir = if bootstrap_io:
-        _llvm_bootstrap_write_ir_v1(ir_path, llvm_ir)
-    else:
-        file_write_bytes(ir_path, text_to_bytes(llvm_ir))
-    if not wrote_ir:
-        return llvm_object_stage_fail(stage_dir, diagnostic_path,
-            "Failed to write LLVM IR to private staging", 1)
+    match llvm_write_ir_file_v1(ir_path, llvm_ir):
+        case Err(error):
+            return llvm_object_stage_fail(stage_dir, diagnostic_path, error, 1)
+        case Ok(_): ()
     var compile_input_path = ir_path
     val bitcode_debug = (rt_env_get("SIMPLE_LLVM_BITCODE_DEBUG") ?? "") == "1"
     if bitcode_debug:
