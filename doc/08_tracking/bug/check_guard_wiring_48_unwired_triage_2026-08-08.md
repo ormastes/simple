@@ -174,3 +174,15 @@ currently itself unwired and should be added to a caller when the wiring backlog
 ## Triage 2026-09-13 (BUGFIX-7 lane)
 
 Report-only record by design (no guard wired/deleted/edited per its own header); wiring 48 guards is a large cross-cutting task, not a bounded fix. No change made.
+
+
+## Update 2026-11-29
+
+- **Lane 1C (`check-scripts`) live wiring repair:**
+  - `sh scripts/check/check-guard-wiring.shs` was failing (`exit 1`) with `10 NEW unwired` and `3 stale/bad baseline or opt-out line(s)` (`check-core-runtime-smoke.shs`, `check-cross-compile-matrix.shs`, `check-linux-cross-no-libgcc.shs`).
+  - Wired 7 Linux-verified fast guards into `.github/workflows/repo-hygiene.yml` (`stage3-migration-gates`): `check-bootstrap-planner-admission-producer.shs` (`PASS — 26 fixture(s) checked`), `check-multiarch-bootstrap-arch-dispatch.shs` (`PASS`), `check-multiarch-qemu-nonce-lineage-contract.shs` (`PASS`), `check-qmp-send-virtio-input.shs` (`PASS`, also transitively wiring `qmp-send-virtio-input.shs`), `check-rt-bounded-read-allocation.shs` (`PASS — 42-case bounded read contract + 2 allocation benches`), `check-simpleos-harness-silent-build-contract.shs` (`PASS`), and `rt-binding-index.shs --selftest` (`PASS`).
+  - Wired `check-darwin-worker-bundle-pin.shs` into `.github/workflows/repo-hygiene.yml` (`macos-stage2-shell-contracts`, `runs-on: macos-15`).
+  - Opted out `check-native-float-field-index-mutation.shs` in `scripts/check/guard_wiring_optout.txt` with substantive reason (requires caller-supplied `SIMPLE_BINARY`, `SIMPLE_RUNTIME_PATH`, `BUILD_DIR`, and `TARGET`).
+  - Removed the 3 stale opt-out entries from `scripts/check/guard_wiring_optout.txt` and 2 newly-wired entries (`check-sosix-collector-nonce-readers.shs`, `check-x86-64-collector-nonce.shs`, both invoked by `check-multiarch-qemu-nonce-lineage-contract.shs`) from `scripts/check/guard_wiring_unwired_baseline.txt`.
+  - Verified `sh scripts/check/check-guard-wiring.shs`: `PASS — 2128 guard(s) checked, 941 invoked, 1165 orphaned (587 baselined as known unwired debt, rest justified), 0 NEW unwired, 0 copied hook(s)` (exit 0, selftest 43/43).
+  - Status remains `open` as the 587-entry unwired-baseline shrink backlog remains.

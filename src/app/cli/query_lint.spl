@@ -474,25 +474,218 @@ fn _check_hash_bracket_attribute(trimmed: text, line_num: i64, file: text, forma
         print "{file}:{line_num}: warning[DEPR005]: '#[{attr_name}]' is deprecated, use '@{attr_name}' instead"
     1
 
+struct QueryUnusedDeclaration:
+    name: text
+    line_index: i64
+    declaration_occurrences: i64
+    source_column: i64
+
+struct QueryUnusedFinding:
+    name: text
+    line_index: i64
+    source_column: i64
+
+fn _query_scope_param_names(trimmed: text) -> [text]:
+    var names: [text] = []
+    val open_paren = trimmed.index_of("(")
+    if open_paren < 0:
+        return names
+    var depth = 0
+    var close_paren = -1
+    var pos = open_paren
+    while pos < trimmed.byte_len():
+        val ch = trimmed.substring(pos, pos + 1)
+        if ch == "(" or ch == "[" or ch == "{" or ch == "<":
+            depth = depth + 1
+        elif ch == ")" or ch == "]" or ch == "}" or ch == ">":
+            if ch == ">" and pos > 0 and trimmed.substring(pos - 1, pos) == "-":
+                pos = pos + 1
+                continue
+            depth = depth - 1
+            if ch == ")" and depth == 0:
+                close_paren = pos
+                break
+        pos = pos + 1
+    if close_paren <= open_paren + 1:
+        return names
+    val inner = trimmed.substring(open_paren + 1, close_paren)
+    var part_start = 0
+    var p_depth = 0
+    var i = 0
+    while i <= inner.byte_len():
+        var at_sep = false
+        if i == inner.byte_len():
+            at_sep = true
+        else:
+            val ch = inner.substring(i, i + 1)
+            if ch == "(" or ch == "[" or ch == "{" or ch == "<":
+                p_depth = p_depth + 1
+            elif ch == ")" or ch == "]" or ch == "}" or ch == ">":
+                if not (ch == ">" and i > 0 and inner.substring(i - 1, i) == "-"):
+                    p_depth = p_depth - 1
+            elif ch == "," and p_depth == 0:
+                at_sep = true
+        if at_sep:
+            var seg = inner.substring(part_start, i).trim()
+            val colon = seg.index_of(":")
+            if colon >= 0:
+                seg = seg.substring(0, colon).trim()
+            val eq = seg.index_of("=")
+            if eq >= 0:
+                seg = seg.substring(0, eq).trim()
+            if seg.starts_with("mut "):
+                seg = seg.substring(4).trim()
+            if seg != "" and seg != "self" and seg != "me":
+                names.push(seg)
+            part_start = i + 1
+        i = i + 1
+    names
+
 fn _check_unused_vars_text(lines: [text], file: text, format: text) -> i64:
     """Text-based heuristic for unused variable detection.
 
-    Builds one identifier-frequency table per function, then compares every
-    declaration against that table. The declaration line is excluded exactly
-    as in the compatibility implementation, without rescanning the function
-    for every declaration.
+    Builds an indentation-indexed callable scope tree in one pass so each scope
+    owns only its direct statements while nested callable intervals are
+    analyzed separately. Evaluates scopes bottom-up, propagating only unshadowed
+    free references upward without rescanning descendant bodies.
     """
-    var count = 0
+    var scope_start: [i64] = []
+    var scope_indent: [i64] = []
+    var scope_parent: [i64] = []
+    var scope_head_line: [i64] = []
+    var scope_tail_line: [i64] = []
+    var scope_prop_head: [i64] = []
+    var scope_params: [[text]] = []
+    var next_line_in_scope: [i64] = []
+    var stack: [i64] = []
+
     var line_index = 0
     while line_index < lines.len():
-        val trimmed = lines[line_index].trim()
-        if not _query_unused_function_header(trimmed):
+        next_line_in_scope.push(-1)
+        val line = lines[line_index]
+        val trimmed = line.trim()
+        if trimmed == "":
             line_index = line_index + 1
             continue
-        val function_end = _query_unused_function_end(lines, line_index)
-        count = count + _emit_unused_in_function(
-            lines, line_index, function_end, file, format)
-        line_index = function_end + 1
+        val indent = _count_indent(line)
+        while stack.len() > 0 and indent <= scope_indent[stack[stack.len() - 1]]:
+            stack.pop()
+        var owner = -1
+        if _query_unused_function_header(trimmed):
+            val parent = if stack.len() > 0: stack[stack.len() - 1] else: -1
+            val sid = scope_start.len()
+            scope_start.push(line_index)
+            scope_indent.push(indent)
+            scope_parent.push(parent)
+            scope_head_line.push(-1)
+            scope_tail_line.push(-1)
+            scope_prop_head.push(-1)
+            scope_params.push(_query_scope_param_names(trimmed))
+            stack.push(sid)
+            owner = sid
+        elif stack.len() > 0:
+            owner = stack[stack.len() - 1]
+
+        if owner >= 0:
+            if scope_head_line[owner] < 0:
+                scope_head_line[owner] = line_index
+                scope_tail_line[owner] = line_index
+            else:
+                val prev_tail = scope_tail_line[owner]
+                next_line_in_scope[prev_tail] = line_index
+                scope_tail_line[owner] = line_index
+        line_index = line_index + 1
+
+    var prop_word: [text] = []
+    var prop_next: [i64] = []
+    var findings: [QueryUnusedFinding] = []
+
+    var sid = scope_start.len() - 1
+    while sid >= 0:
+        var word_counts: Dict<text, i64> = {}
+        var declarations: [QueryUnusedDeclaration] = []
+        var bound_names: Dict<text, bool> = {}
+        for pname in scope_params[sid]:
+            bound_names[pname] = true
+
+        var cur = scope_head_line[sid]
+        while cur >= 0:
+            val line = lines[cur]
+            val trimmed = line.trim()
+            if cur == scope_start[sid]:
+                # Scan header from '(' onward (skipping `fn <name>`) so a nested
+                # function's own name does not act as a free ref to an outer var,
+                # while default expressions or inline bodies after ':' still count.
+                val header_paren = line.index_of("(")
+                if header_paren >= 0:
+                    _query_count_line_words(line, header_paren, word_counts)
+            else:
+                _query_count_line_words(line, 0, word_counts)
+                var name = ""
+                var declaration_prefix = ""
+                if trimmed.starts_with("val "):
+                    name = _extract_decl_name(trimmed.substring(4))
+                    declaration_prefix = "val "
+                elif trimmed.starts_with("var "):
+                    name = _extract_decl_name(trimmed.substring(4))
+                    declaration_prefix = "var "
+                if name != "":
+                    bound_names[name] = true
+                    if not name.starts_with("_"):
+                        val prefix_pos = _find_in_line(line, declaration_prefix)
+                        val source_column = _find_in_line_from(
+                            line, name, prefix_pos + declaration_prefix.len()) + 1
+                        declarations.push(QueryUnusedDeclaration(
+                            name, cur, _query_word_count(line, name), source_column))
+            cur = next_line_in_scope[cur]
+
+        var pidx = scope_prop_head[sid]
+        while pidx >= 0:
+            val pword = prop_word[pidx]
+            word_counts[pword] = (word_counts[pword] ?? 0) + 1
+            pidx = prop_next[pidx]
+
+        for declaration in declarations:
+            if (word_counts[declaration.name] ?? 0) > declaration.declaration_occurrences:
+                continue
+            findings.push(QueryUnusedFinding(
+                declaration.name, declaration.line_index, declaration.source_column))
+
+        val parent_sid = scope_parent[sid]
+        if parent_sid >= 0:
+            for (word, wcount) in word_counts:
+                if wcount > 0 and not bound_names.has(word):
+                    val nidx = prop_word.len()
+                    prop_word.push(word)
+                    prop_next.push(scope_prop_head[parent_sid])
+                    scope_prop_head[parent_sid] = nidx
+        sid = sid - 1
+
+    # Emit findings in ascending source line order.
+    var sorted_i = 0
+    while sorted_i < findings.len():
+        var min_i = sorted_i
+        var scan_i = sorted_i + 1
+        while scan_i < findings.len():
+            if findings[scan_i].line_index < findings[min_i].line_index:
+                min_i = scan_i
+            scan_i = scan_i + 1
+        if min_i != sorted_i:
+            val tmp = findings[sorted_i]
+            findings[sorted_i] = findings[min_i]
+            findings[min_i] = tmp
+        sorted_i = sorted_i + 1
+
+    var count = 0
+    for finding in findings:
+        val line_num = finding.line_index + 1
+        if format == "json":
+            val col = finding.source_column
+            val end_col = col + finding.name.len()
+            _diag_emit_or_collect("{\"severity\":2,\"code\":\"UNUSED001\",\"message\":\"variable '{finding.name}' is declared but never used\",\"line\":{line_num},\"col\":{col},\"end_line\":{line_num},\"end_col\":{end_col},\"tags\":[1],\"source\":\"simple-lint\"}")
+        else:
+            print "{file}:{line_num}: warning[UNUSED001]: variable '{finding.name}' is declared but never used"
+        count = count + 1
     count
 
 fn _query_unused_function_header(trimmed: text) -> bool:
@@ -503,27 +696,18 @@ fn _query_unused_function_header(trimmed: text) -> bool:
         trimmed.starts_with("pub async fn ") or
         trimmed.starts_with("me ") or trimmed.starts_with("pub me ")
 
-fn _query_unused_function_end(lines: [text], function_start: i64) -> i64:
-    val function_indent = _count_indent(lines[function_start])
-    var function_end = function_start
-    var line_index = function_start + 1
-    while line_index < lines.len():
-        val trimmed = lines[line_index].trim()
-        # A sibling method is a new function even though both are nested under
-        # the same class. Stop at every nonblank line outside this body, not
-        # only at module indentation.
-        if (trimmed != "" and
-            _count_indent(lines[line_index]) <= function_indent):
-            break
-        if trimmed != "": function_end = line_index
-        line_index = line_index + 1
-    function_end
-
-struct QueryUnusedDeclaration:
-    name: text
-    line_index: i64
-    declaration_occurrences: i64
-    source_column: i64
+fn _query_count_line_words(line: text, start_pos: i64, word_counts: Dict<text, i64>):
+    var word_pos = start_pos
+    while word_pos < line.byte_len():
+        if not _query_word_char(line.substring(word_pos, word_pos + 1)):
+            word_pos = word_pos + 1
+            continue
+        val word_start = word_pos
+        while (word_pos < line.byte_len() and
+            _query_word_char(line.substring(word_pos, word_pos + 1))):
+            word_pos = word_pos + 1
+        val word = line.substring(word_start, word_pos)
+        word_counts[word] = (word_counts[word] ?? 0) + 1
 
 fn _query_word_char(character: text) -> bool:
     (character >= "a" and character <= "z") or
@@ -541,57 +725,6 @@ fn _query_word_count(line: text, target: text) -> i64:
         while pos < line.len() and _query_word_char(line.substring(pos, pos + 1)):
             pos = pos + 1
         if line.substring(start, pos) == target: count = count + 1
-    count
-
-fn _emit_unused_in_function(
-    lines: [text], function_start: i64, function_end: i64,
-    file: text, format: text
-) -> i64:
-    var word_counts: Dict<text, i64> = {}
-    var declarations: [QueryUnusedDeclaration] = []
-    var line_index = function_start
-    while line_index <= function_end:
-        val line = lines[line_index]
-        val trimmed = line.trim()
-        var word_pos = 0
-        while word_pos < line.len():
-            if not _query_word_char(line.substring(word_pos, word_pos + 1)):
-                word_pos = word_pos + 1
-                continue
-            val word_start = word_pos
-            while (word_pos < line.len() and
-                _query_word_char(line.substring(word_pos, word_pos + 1))):
-                word_pos = word_pos + 1
-            val word = line.substring(word_start, word_pos)
-            word_counts[word] = (word_counts[word] ?? 0) + 1
-        var name = ""
-        var declaration_prefix = ""
-        if trimmed.starts_with("val "):
-            name = _extract_decl_name(trimmed.substring(4))
-            declaration_prefix = "val "
-        elif trimmed.starts_with("var "):
-            name = _extract_decl_name(trimmed.substring(4))
-            declaration_prefix = "var "
-        if name != "" and not name.starts_with("_"):
-            val prefix_pos = _find_in_line(line, declaration_prefix)
-            val source_column = _find_in_line_from(
-                line, name, prefix_pos + declaration_prefix.len()) + 1
-            declarations.push(QueryUnusedDeclaration(
-                name, line_index, _query_word_count(line, name), source_column))
-        line_index = line_index + 1
-
-    var count = 0
-    for declaration in declarations:
-        if (word_counts[declaration.name] ?? 0) > declaration.declaration_occurrences:
-            continue
-        val line_num = declaration.line_index + 1
-        if format == "json":
-            val col = declaration.source_column
-            val end_col = col + declaration.name.len()
-            _diag_emit_or_collect("{\"severity\":2,\"code\":\"UNUSED001\",\"message\":\"variable '{declaration.name}' is declared but never used\",\"line\":{line_num},\"col\":{col},\"end_line\":{line_num},\"end_col\":{end_col},\"tags\":[1],\"source\":\"simple-lint\"}")
-        else:
-            print "{file}:{line_num}: warning[UNUSED001]: variable '{declaration.name}' is declared but never used"
-        count = count + 1
     count
 
 struct QueryAstLintLocationIndex:

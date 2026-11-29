@@ -90,3 +90,9 @@ owned by the threads lane), not assertion drift this lane can safely edit — ch
 race-asserting example would un-pin a real behavior. The 7 unimplemented-feature rows
 (mock/before_all/treesitter/codegen) stand as recorded (feature projects, tagging is a
 roadmap-owner call).
+## Update 2026-11-29 (vp-stale-closures) — RE-VERIFIED ON LINUX (fix-implemented-verification-pending)
+
+Re-verified on Linux (`SIMPLE_LIB=src bin/simple test ... --mode=interpreter --no-cache --no-session-daemon`, seed `f43f68c218e`):
+- Passing: `mock_framework_spec.spl` (8/8), `mock_phase5_spec.spl` (28/28), `mock_phase6_spec.spl` (59/59), `mock_simple_spec.spl` (1/1), `spipe_before_all_after_all_spec.spl` (3/3), `spipe_alias_before_after_all_export_spec.spl` (3/3), `feature_validation/codegen_spec.spl` (33/33), `parser/treesitter_facade_compat_spec.spl` (8/8), `no_paren_test.spl` (3/3).
+- Remaining failure: `test/01_unit/std/perf_optimization_spec.spl` 51/54 PASS, 3 FAIL (`reports done immediately for PureStd`, `spawn_isolated2 works in native mode`, `spawns 50 two-arg threads`).
+- Kept `fix-implemented-verification-pending`; repaired malformed CSV quoting and restored `created_at = 2026-09-20` in the shard.

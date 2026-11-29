@@ -27,3 +27,12 @@ partially fixed / stage-4 qualification pending per in-file status; owner: lint 
 
 Remaining work (route wildcard-import/export leaves through the parsed adapter) requires a fresh
 Stage 4 binary qualification, which is unavailable on this host. Status unchanged: open.
+
+## Update 2026-11-29
+
+- **Lane:** `lint-doctest` (`work/p3-app-lint-doctest-20261129`) — **VERIFIED PARTIALLY FIXED / KEPT OPEN**.
+- **Source check (`src/compiler/90.tools/lint/_LintMain/entry_and_fixes.spl`):**
+  - `lint_cli_append_parsed_results` already wires `check_argument_count` (`ARG001`/`ARG002`), `check_collection_patterns` (`COLL001-008`), `check_stub_impl` (`STUB001`/`STUB002`), `check_required_comment` (`REQC00x`), `check_star_export_file` (`W0407`), `check_wide_public_file` (`W0404`), `check_semantic_api_decls_for_package` (`primitive_api`), and `check_option_me_call_source`.
+  - Per `test/01_unit/compiler/lint/lint_cli_star_export_contract_check.spl`, `W0406` (`star_import`) stays owned by the EasyFix rule (`lint_star_import.spl`) rather than adding a duplicate parsed `W0406`.
+- **Blocker:** No Stage 4 `bin/release/` binary is available in this seed-only worktree (`bin/simple` is interim seed `f43f68c218e`; direct `SIMPLE_LIB=src bin/simple test/01_unit/compiler/lint/lint_cli_star_export_contract_check.spl` aborted with `error: called unwrap on None` / exit 134 under seed aggregate typing).
+- **Status:** `open` -> `open` (shard `doc/08_tracking/bug/db/simple_lint_ast_rules_unwired_2026-07-19.sdn` created and sealed; pending Stage 4 binary qualification).
