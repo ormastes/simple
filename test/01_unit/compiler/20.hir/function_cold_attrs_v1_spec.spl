@@ -25,6 +25,9 @@ use compiler.hir.hir_definitions.{FunctionColdAttrsV1, HirContractBlock,
     HirContractOutcome, HirFunction}
 use compiler.hir.hir_codec.{hir_module_encode, hir_module_decode}
 use compiler.mir.mir.*
+use compiler.hir.hir_types.{HirModule, SymbolTable}
+use compiler.semantics.resolve.{MethodResolver}
+use compiler.types.type_infer.typed_module_owner_v1.{hm_infer_owned_typed_module_v1, HmTypedModuleLimitsV1}
 use compiler.hir.function_cold_attrs_v1.{function_cold_attrs_v1,
     cold_hir_vhdl_metadata_v1, cold_has_export_attr_v1, cold_export_attr_v1,
     cold_has_driver_manifest_attr_v1, cold_driver_manifest_attr_v1,
@@ -63,6 +66,15 @@ fn by_name(fns: [HirFunction], name: text) -> HirFunction?:
     for f in fns:
         if f.name == name: return Some(f)
     None
+
+fn typed_fixture(source: text) -> HirModule:
+    val parsed = parse_full_frontend(source, "src/typed.spl", "typed", Logger(level: 0))
+    var lowering = HirLowering.with_filename("src/typed.spl")
+    lowering.use_explicit_semantic_policy()
+    lowering.lower_module(parsed)
+
+fn typed_limits() -> HmTypedModuleLimitsV1:
+    HmTypedModuleLimitsV1(max_functions: 64, max_nodes: 4096, max_depth: 32, max_work: 1000000)
 
 describe "FunctionColdAttrsV1":
     it "builds None when every attribute is absent":
@@ -234,3 +246,54 @@ describe "FunctionColdAttrsV1":
                 drivers = drivers + 1
                 expect(cold_driver_manifest_attr_v1(f.cold).version).to_equal("7.1")
         expect(drivers >= 1).to_equal(true)
+
+    it "keeps attribute presence through semantic resolution":
+        step("MethodResolver.resolve_function rebuilds the function and re-attaches the whole cold record")
+        val filename = "p8_cold_resolve_fixture.spl"
+        val module = parse_full_frontend(fixture(), filename, filename, Logger(level: 0))
+        var lowering = HirLowering.with_filename(filename)
+        val hir = lowering.lower_module(module)
+        val fns = hir.functions.values()
+        var resolver = MethodResolver.new(SymbolTable.new())
+        val exported = resolver.resolve_function(by_name(fns, "p8_exported") ?? fns[0])
+        expect(cold_has_export_attr_v1(exported.cold)).to_equal(true)
+        expect(cold_export_attr_v1(exported.cold).export_name).to_equal("p8_named")
+        val hw = resolver.resolve_function(by_name(fns, "p8_hw") ?? fns[0])
+        expect(cold_has_vhdl_metadata_v1(hw.cold)).to_equal(true)
+        val with_contract = resolver.resolve_function(by_name(fns, "p8_contract") ?? fns[0])
+        expect(cold_verification_contract_v1(with_contract.cold).is_some()).to_equal(true)
+        var with_driver = by_name(fns, "p8_plain") ?? fns[0]
+        with_driver.cold = cold_with_driver_manifest_attr_v1(with_driver.cold, Some(driver("5.5")))
+        val resolved_driver = resolver.resolve_function(with_driver)
+        expect(cold_driver_manifest_attr_v1(resolved_driver.cold).version).to_equal("5.5")
+        val plain = resolver.resolve_function(by_name(fns, "p8_plain") ?? fns[0])
+        expect(plain.cold.is_none()).to_equal(true)
+
+    it "admits a plain function to the typed-module owner fresh and decoded, and rejects each cold attribute":
+        step("A decoded plain function has cold None, exactly like the fresh one, so both are admitted")
+        val module = typed_fixture("fn answer() -> i64:\n    42\n")
+        expect(hm_infer_owned_typed_module_v1(module, typed_limits()).is_ok()).to_equal(true)
+        val back = hir_module_decode(hir_module_encode(module))
+        expect(back.is_some()).to_equal(true)
+        if val decoded = back:
+            expect(hm_infer_owned_typed_module_v1(decoded, typed_limits()).is_ok()).to_equal(true)
+        step("Any present cold attribute is refused before inference")
+        val records = [function_cold_attrs_v1(Some(export_c("e")), None, None, None),
+            function_cold_attrs_v1(None, Some(driver("1")), None, None),
+            function_cold_attrs_v1(None, None, Some(hardware()), None),
+            function_cold_attrs_v1(None, None, None, Some(contract("c")))]
+        for cold in records:
+            var marked = module
+            for key in marked.functions.keys():
+                var f = marked.functions[key]
+                f.cold = cold
+                marked.functions[key] = f
+            val refusal = match hm_infer_owned_typed_module_v1(marked, typed_limits()):
+                case Ok(_): "admitted"
+                case Err(reason): reason
+            expect(refusal).to_equal("hm-typed-function-profile")
+        step("A source @export function is refused fresh and after decode")
+        val exported = typed_fixture("@export(\"C\")\nfn answer() -> i64:\n    42\n")
+        expect(hm_infer_owned_typed_module_v1(exported, typed_limits()).is_ok()).to_equal(false)
+        if val decoded_export = hir_module_decode(hir_module_encode(exported)):
+            expect(hm_infer_owned_typed_module_v1(decoded_export, typed_limits()).is_ok()).to_equal(false)
