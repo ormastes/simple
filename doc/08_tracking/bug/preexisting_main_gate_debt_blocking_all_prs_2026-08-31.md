@@ -137,3 +137,12 @@ risk baselining other sessions' in-flight changes.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 main-gate debt ledger; bookkeeping record, not a per-lane fix.
+
+
+## Update 2026-11-29
+
+- **Lane 1C (`check-scripts`) Linux re-verification:**
+  - **Offender 1 (guard wiring & `check-context-pack-reduces.shs`):** Resolved. `check-context-pack-reduces.shs` is wired in `.github/workflows/aot-lane-fences.yml:159` and passes (`PASS — 5 file(s) packed, worst reduction 88.0%`, exit 0). After clearing 10 unwired guards and 5 stale opt-out/baseline entries in this lane, `sh scripts/check/check-guard-wiring.shs` now passes (`PASS — 2128 guard(s) checked, 941 invoked, 1165 orphaned, 587 baselined, 0 NEW unwired`, exit 0).
+  - **2026-09-01 `push-must-check` ledger staleness:** Resolved. Simulated `sh scripts/check/check-push-must-pass.shs --from-pre-push-hook` over `HEAD~1..HEAD` passes (`PASS — 1 ref(s) range-gated: 16 blocking gate(s) checked in 2165ms total, bootstrap ledger validated`, exit 0).
+  - **Offender 2 (`check-repo-hygiene.shs`):** Still RED with `Violations: 89` (forbidden-extension debt) and 2 numbered artifacts (`sdk-observer-evidence-v1.shs`, `host_acceptance_config_v1.spl`).
+  - Status remains `open` for the remaining repo-hygiene debt.

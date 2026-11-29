@@ -103,6 +103,16 @@ time behind a `--min-free-gb` gate (default 8), uses a per-target
 `SIMPLE_CACHE_SCOPE`, checks arch/class, fails on libgcc, and `--run` uses
 qemu-user only. Do not use the old ad-hoc `xc*.sh` helpers.
 
+## 2026-11-29 Owner Target Architecture (Shipped Today vs. Active Target Plan)
+
+- **Shipped today:** `scripts/bootstrap/build-phase3-phase4.sh` (bash), `build-phase3-phase4.bat`, `stage3-native-host-link-policy.{sdn,shs}`, and `src/compositions/backends_host_only` (note: today's `build-phase3-phase4.sh` still defaults P3 to `dynlib` without `--xray` and runs P4 Release before Debug with `--source src/plugins`).
+- **Active 2026-11-29 target plan (not yet fully implemented/verified):**
+  1. **Unified `.shs` entrypoint (`scripts/bootstrap/build-phase3-phase4.shs`):** Migrates `build-phase3-phase4.sh` + `.bat` to one portable POSIX `#!/bin/sh` `.shs` script across **Windows (`mingw` default / `msvc` optional, `x86_64` & `aarch64`), macOS (`arm64` & `x86_64`), Linux (`x86_64`, `aarch64`, `riscv64`, `gnu`/`musl`), BSD (`FreeBSD`, `OpenBSD`, `NetBSD`), and SimpleOS (`x86_64`, `aarch64`, `riscv64`)**, keeping thin `.sh`/`.bat` shims sealed in `config/check/bootstrap_protected_scripts.sdn`.
+  2. **Phase 3 (`P3a -> P3b`, `G-P3-HOST-SPY`):** Links ONLY the host's main static-lib CPU backend (`native_host_match = true`, `--mode one-binary`, `libsimple-primitive-<os>-<cpu>.a`, `--source src/compositions/backends_host_only`, zero optional `src/plugins`) in **spy debug mode** (`--profile=dev --debug --no-strip --xray` via `XraySpyV1` / `BmSpyDrainV1`); gated on host `Hello` + spy edge smoke (`TraceEventKindV1.Entry`/`Exit` > 0).
+  3. **Phase 4a (`P4a`, FIRST in Phase 4, `G-P4A-DYN-SPY-SANITY`):** Uses admitted `P3b` to build `simple-debug` + core `dynlib`s (`--profile=dev --debug --no-strip --xray --mode dynload --source src/compositions/backends_host_only`) + all supported non-host CPU & optional backend `dynlib`s (`--emit-shared --profile=dev --debug --no-strip --xray`), then runs per-backend `--backend-plugin` load + compile + `XraySpyV1`/`BmSpyDrainV1` trace sanity tests BEFORE Release; any mandatory failure blocks `P4b`.
+  4. **Phase 4b (`P4b`, SECOND in Phase 4, gated on `P4a` PASS, `G-P4B-RELEASE-DYN`):** Builds `simple` release binary + release core `dynlib`s + Stage-5 essentials (`--profile=prod --release --strip --mode dynload --source src/compositions/backends_host_only`, zero `--xray` sleds) + all release backend `dynlib`s (`--emit-shared --profile=prod --release --strip`).
+- **Cross-references & SSpec gates:** `doc/05_design/compiler/backend_dynamic_plugin_build_groups.md` (§9), `doc/03_plan/compiler/phase3_first_dynlib_architecture_bootstrap_2026-11-18.md` (§20), `doc/03_plan/sys_test/backend_host_static_and_dynlib_per_platform.md`, and `test/03_system/app/compiler/feature/backend_host_static_dynlib_{common,linux,windows,macos,bsd,simpleos}_spec.spl`.
+
 ## See Also
 
 - `/release` - Full release guide with rollback procedures

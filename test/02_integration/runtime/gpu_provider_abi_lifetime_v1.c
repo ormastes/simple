@@ -109,11 +109,38 @@ int main(int argc, char **argv) {
     int64_t session, resource, completion;
     uint8_t input[4] = {9, 8, 7, 6}, output[16] = {0}, expected[16];
     uint64_t i;
+    int receipt_mode = 0;
     SimpleGpuReceiptV1 receipt = {.struct_size = sizeof(receipt)};
     SimpleGpuBytesV1 bytes = {.struct_size = sizeof(bytes), .data = output,
         .length = sizeof(output)};
-    if (argc != 3 || setenv("SIMPLE_VULKAN_PROVIDER_PATH", argv[1], 1) ||
-            setenv("SIMPLE_VULKAN_PROVIDER_SHA256", argv[2], 1)) return 2;
+    if (argc == 4 && strcmp(argv[1], "--receipt-refuse") == 0) {
+        if (unsetenv("SIMPLE_VULKAN_PROVIDER_SHA256") ||
+                setenv("SIMPLE_VULKAN_PROVIDER_PATH", argv[2], 1) ||
+                setenv("SIMPLE_VULKAN_PROVIDER_RECEIPT", argv[3], 1)) return 2;
+        if (rt_gpu_provider_loaded(SIMPLE_GPU_BACKEND_VULKAN) != 0) return 9;
+        puts("gpu_provider_abi_lifetime_v1=pass refused=receipt");
+        return 0;
+    }
+    if (argc == 4 && strcmp(argv[1], "--receipt-disagree") == 0) {
+        if (setenv("SIMPLE_VULKAN_PROVIDER_PATH", argv[2], 1) ||
+                setenv("SIMPLE_VULKAN_PROVIDER_RECEIPT", argv[3], 1) ||
+                setenv("SIMPLE_VULKAN_PROVIDER_SHA256",
+                    "0000000000000000000000000000000000000000000000000000000000000000", 1))
+            return 2;
+        if (rt_gpu_provider_loaded(SIMPLE_GPU_BACKEND_VULKAN) != 0) return 9;
+        puts("gpu_provider_abi_lifetime_v1=pass refused=receipt-digest-disagree");
+        return 0;
+    }
+    if (argc == 4 && strcmp(argv[1], "--receipt") == 0) {
+        receipt_mode = 1;
+        if (unsetenv("SIMPLE_VULKAN_PROVIDER_SHA256") ||
+                setenv("SIMPLE_VULKAN_PROVIDER_PATH", argv[2], 1) ||
+                setenv("SIMPLE_VULKAN_PROVIDER_RECEIPT", argv[3], 1)) return 2;
+    } else if (argc != 3 || unsetenv("SIMPLE_VULKAN_PROVIDER_RECEIPT") ||
+            setenv("SIMPLE_VULKAN_PROVIDER_PATH", argv[1], 1) ||
+            setenv("SIMPLE_VULKAN_PROVIDER_SHA256", argv[2], 1)) {
+        return 2;
+    }
     if (!rt_gpu_provider_loaded(SIMPLE_GPU_BACKEND_VULKAN) ||
             rt_gpu_provider_identity(SIMPLE_GPU_BACKEND_VULKAN) != 7001 ||
             rt_gpu_provider_capability_bits(SIMPLE_GPU_BACKEND_VULKAN) != 3 ||
@@ -147,7 +174,9 @@ int main(int argc, char **argv) {
             rt_gpu_provider_resource_release(SIMPLE_GPU_BACKEND_VULKAN, session, resource) ||
             rt_gpu_provider_session_close(SIMPLE_GPU_BACKEND_VULKAN, session) ||
             !rt_gpu_provider_unload(SIMPLE_GPU_BACKEND_VULKAN)) return 7;
-    puts("gpu_provider_abi_lifetime_v1=pass authenticated=true exact_once=true retained_unload=true");
+    puts(receipt_mode
+        ? "gpu_provider_abi_lifetime_v1=pass authenticated=receipt exact_once=true retained_unload=true"
+        : "gpu_provider_abi_lifetime_v1=pass authenticated=true exact_once=true retained_unload=true");
     return 0;
 }
 #endif

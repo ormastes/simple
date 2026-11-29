@@ -1,0 +1,90 @@
+"""SPIPE005 triple-quote scanner regressions (defects A and B)."""
+
+use compiler.tools.lint.main.{Linter}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.spec.step
+
+fn count_spipe005(path: text, source: text) -> i64:
+    var linter = Linter.new()
+    val results = linter.lint_source(path, source)
+    var count = 0
+    for result in results:
+        if result.lint.code == "SPIPE005":
+            count = count + 1
+    count
+
+describe "SPIPE005 triple-quote scanner":
+    it "does not truncate an example body at column-0 lines inside a multiline string":
+        step("Keep collecting statements after closing triple quotes")
+        val q3 = "\"\"\""
+        val source =
+            "describe \"demo\":\n" +
+            "    it \"builds multiline fixture\":\n" +
+            "        val raw = " + q3 + "\n" +
+            "col0_key:\n" +
+            "  nested: value\n" +
+            q3 + "\n" +
+            "        expect(raw.len()).to_be_greater_than(0)\n"
+        expect(count_spipe005("sample_spec.spl", source)).to_equal(0)
+
+    it "still flags a multiline-string example that has no assertion outside the string":
+        step("Ignore assertion-like text inside triple-quoted string literals")
+        val q3 = "\"\"\""
+        val source =
+            "describe \"demo\":\n" +
+            "    it \"never asserts\":\n" +
+            "        val raw = " + q3 + "\n" +
+            "expect(1).to_equal(1)\n" +
+            q3 + "\n" +
+            "        val n = raw.len()\n"
+        expect(count_spipe005("sample_spec.spl", source)).to_equal(1)
+
+    it "ignores illustrative it blocks inside module docstrings":
+        step("Skip triple-quoted module docstrings when scanning for examples")
+        val q3 = "\"\"\""
+        val source =
+            q3 + "\n" +
+            "## Example\n" +
+            "it \"illustrative\":\n" +
+            "check(true)\n" +
+            q3 + "\n" +
+            "describe \"real\":\n" +
+            "    it \"real test\":\n" +
+            "        expect(1 + 1).to_equal(2)\n"
+        expect(count_spipe005("sample_spec.spl", source)).to_equal(0)
+
+    it "keeps single-line triple-quoted strings balanced":
+        step("Do not enter multiline state on same-line opening and closing triple quotes")
+        val q3 = "\"\"\""
+        val source =
+            "describe \"demo\":\n" +
+            "    it \"uses single-line triple quotes\":\n" +
+            "        val s = " + q3 + "hello" + q3 + "\n" +
+            "        expect(s).to_equal(\"hello\")\n" +
+            "    it \"still checks the next example\":\n" +
+            "        val x = 1\n"
+        expect(count_spipe005("sample_spec.spl", source)).to_equal(1)
+
+    it "recognizes asserting helpers that contain multiline docstrings":
+        step("Track triple-quote state while scanning helper bodies")
+        val q3 = "\"\"\""
+        val source =
+            "fn check_pair(a: i64, b: i64):\n" +
+            "    " + q3 + "\n" +
+            "col0 doc line\n" +
+            "    " + q3 + "\n" +
+            "    expect(a).to_equal(b)\n" +
+            "\n" +
+            "describe \"demo\":\n" +
+            "    it \"calls documented helper\":\n" +
+            "        check_pair(2, 2)\n"
+        expect(count_spipe005("sample_spec.spl", source)).to_equal(0)
+
+    it "produces zero SPIPE005 firings on real affected specs":
+        step("Verify minimal_spec.spl and riscv_common_pmp_spec.spl")
+        val minimal = file_read("test/03_system/feature/usage/minimal_spec.spl") ?? ""
+        val pmp = file_read("src/lib/nogc_async_mut_noalloc/baremetal/riscv_common/test/riscv_common_pmp_spec.spl") ?? ""
+        expect(minimal.len()).to_be_greater_than(0)
+        expect(pmp.len()).to_be_greater_than(0)
+        expect(count_spipe005("test/03_system/feature/usage/minimal_spec.spl", minimal)).to_equal(0)
+        expect(count_spipe005("src/lib/nogc_async_mut_noalloc/baremetal/riscv_common/test/riscv_common_pmp_spec.spl", pmp)).to_equal(0)

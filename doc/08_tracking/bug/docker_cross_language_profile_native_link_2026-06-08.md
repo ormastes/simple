@@ -280,3 +280,13 @@ PROFILE_DOCKER_MEMORY=2g PROFILE_DOCKER_CPUS=2.0
 sh scripts/check/check-cross-language-perf.shs` — expecting
 `profile_report_contract=true` or an honest "untestable" marker, never a
 stale-wrapper fallback.
+
+
+## Update 2026-11-29 — Lane 2B (`runtime-tooling-docs`) live check
+
+**Verdict: OPEN (blocked on Docker daemon/image and self-hosted runtime on this host).** Re-checked live at `3a5451c3463` on Linux aarch64:
+
+- `/usr/bin/docker` is present, but `docker info` fails / `simple-cross-language-perf:latest` image is absent (`docker daemon unavailable or image absent`).
+- `scripts/check/check-cross-language-perf.shs` still sources `scripts/check/lib/require-self-hosted.shs` (lines 79, 1572) and rejects Rust bootstrap seeds; `bin/release/` is absent in this worktree (`bin/simple` is seed `f43f68c218ef3d9203de21d1ddaab6efd4a8e953`).
+
+Shard `doc/08_tracking/bug/db/docker_cross_language_profile_native_link_2026-06-08.sdn` created (`status = open`, `updated_at = 2026-11-29`).
