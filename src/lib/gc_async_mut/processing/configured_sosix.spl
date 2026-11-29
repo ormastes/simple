@@ -8,7 +8,7 @@ use std.common.contracts.sosix.processing_execution_v1.{
 use std.common.processing.backend_profile.{ProcessingBackendProfile}
 use std.common.processing.db_filter_u32_ir.{ProcessingDbFilterU32Ir, processing_db_filter_u32_validate_plan}
 use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
-use std.common.processing.tile_ir.{ProcessingTileGemmIr, processing_tile_gemm_validate}
+use std.common.processing.tile_ir.{ProcessingTileGemmIr, processing_tile_gemm_validate, processing_tile_gemm_has_output}
 use std.gc_async_mut.io.vulkan_sffi.{vulkan_get_device}
 use std.gc_async_mut.processing.prepared_backend.{
     PreparedProcessingPlan, ProcessingBackendOrigin
@@ -103,11 +103,12 @@ class ConfiguredSosixProcessingExecutor:
                         val validation = processing_tile_gemm_validate(ir)
                         if not validation.valid:
                             return Err(validation.reason)
-                        match owner.ring.prepare_tile(owner.expected_device_token):
-                            case Err(reason): Err(reason)
-                            case Ok(_):
-                                Ok(PreparedSosixPlan.VulkanTile(_PreparedVulkanTile(
-                                    binding: processing_binding_snapshot(owner.ring.binding), ir: ir)))
+                        if processing_tile_gemm_has_output(ir):
+                            match owner.ring.prepare_tile(owner.expected_device_token):
+                                case Err(reason): return Err(reason)
+                                case Ok(_): pass
+                        Ok(PreparedSosixPlan.VulkanTile(_PreparedVulkanTile(
+                            binding: processing_binding_snapshot(owner.ring.binding), ir: ir)))
                     case _: Err("processing-vulkan-operation-unsupported")
 
     me submit(plan: PreparedSosixPlan) -> Result<ProcessingTicket, text>:
@@ -132,9 +133,11 @@ class ConfiguredSosixProcessingExecutor:
                     case PreparedSosixPlan.VulkanTile(tile_plan):
                         if not processing_bindings_match(tile_plan.binding, owner.ring.binding):
                             return Err("processing-plan-binding-mismatch")
-                        match owner.ring.prepare_tile(owner.expected_device_token):
-                            case Err(reason): Err(reason)
-                            case Ok(_): owner.ring.submit_tile(tile_plan.ir)
+                        if processing_tile_gemm_has_output(tile_plan.ir):
+                            match owner.ring.prepare_tile(owner.expected_device_token):
+                                case Err(reason): return Err(reason)
+                                case Ok(_): pass
+                        owner.ring.submit_tile(tile_plan.ir)
                     case _: Err("processing-plan-profile-mismatch")
 
     me observe(ticket: ProcessingTicket) -> Result<ProcessingObservation, text>:

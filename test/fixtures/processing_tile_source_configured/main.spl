@@ -4,7 +4,7 @@ use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
 use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket}
 use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
 use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
-use std.common.processing.tile_ir.{ProcessingTileOutputRegion}
+use std.common.processing.tile_ir.{ProcessingTileF16View, ProcessingTileOutputRegion}
 use std.gc_async_mut.gpu.tile as gpu
 use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
 use std.gc_async_mut.processing.configured_sosix.*
@@ -44,18 +44,37 @@ fn exact_origin(result: ProcessingSosixResult, profile: ProcessingBackendProfile
         case ProcessingDeviceEvidence.NoDevice:
             profile == ProcessingBackendProfile.CpuReference and result.origin == ProcessingBackendOrigin.Host
 
+fn empty_tile(executor: ConfiguredSosixProcessingExecutor,
+              left: ProcessingTileF16View, right: ProcessingTileF16View,
+              rows: i64, columns: i64, generation: u32) -> bool:
+    val ticket = gpu.gemm(executor, left, right).unwrap()
+    if ticket.operation.generation != generation:
+        return false
+    val result = finish(executor, ticket).unwrap()
+    if result.origin != ProcessingBackendOrigin.NoWork or result.completion.completion.transferred != 0u64:
+        return false
+    match result.device:
+        case ProcessingDeviceEvidence.NoDevice: exact_tile(result, rows, columns, [])
+        case _: false
+
 fn exercise(executor: ConfiguredSosixProcessingExecutor, profile: ProcessingBackendProfile) -> i32:
     val left = gpu.matrix_f16_bits([0x4000u16, 0xbc00u16], rows: 2, cols: 1)
     val right = gpu.matrix_f16_bits([0x4200u16, 0x4400u16, 0xbc00u16], rows: 1, cols: 3)
     val wrong = gpu.matrix_f16_bits([0x4000u16, 0x4200u16], rows: 2, cols: 1)
     if gpu.gemm(executor, left: left, right: wrong).unwrap_err() != "tile-gemm-incompatible-shapes":
         return 1
+    val empty_rows = gpu.matrix_f16_bits([], rows: 0, cols: 1)
+    val empty_cols = gpu.matrix_f16_bits([], rows: 1, cols: 0)
+    if not empty_tile(executor, empty_rows, right, 0, 3, 1u32):
+        return 18
+    if not empty_tile(executor, left, empty_cols, 2, 0, 2u32):
+        return 19
     val ticket = match gpu.gemm(executor, left: left, right: right, relu: true):
         case Ok(value): value
         case Err(reason):
             print(reason)
             return 2
-    if ticket.operation.generation != 1u32:
+    if ticket.operation.generation != 3u32:
         return 3
     val whole = match finish(executor, ticket):
         case Ok(result): result
@@ -70,7 +89,7 @@ fn exercise(executor: ConfiguredSosixProcessingExecutor, profile: ProcessingBack
     val scan = ProcessingCpuOperation.FilterU32(processing_ir_db_filter_u32(
         [0x80000000u32, 7u32, 0xffffffffu32], 0x80000000u32, 0xffffffffu32))
     val scan_ticket = executor.submit(executor.prepare(scan).unwrap()).unwrap()
-    if scan_ticket.operation.generation != 2u32:
+    if scan_ticket.operation.generation != 4u32:
         return 7
     match finish(executor, scan_ticket).unwrap().output:
         case ProcessingCpuOutput.FilterU32(rows):
@@ -82,13 +101,20 @@ fn exercise(executor: ConfiguredSosixProcessingExecutor, profile: ProcessingBack
         return 10
     val region = ProcessingTileOutputRegion(row: 1, col: 1, rows: 1, cols: 2)
     val region_ticket = gpu.gemm_region(executor, left, right, region).unwrap()
-    if region_ticket.operation.generation != 3u32:
+    if region_ticket.operation.generation != 5u32:
         return 11
     val clipped = finish(executor, region_ticket).unwrap()
     if not exact_origin(clipped, profile) or not exact_tile(clipped, 1, 2, [-4.0, 1.0]):
         return 12
     if clipped.completion.completion.transferred != 8u64 or executor.take_result(region_ticket).is_ok():
         return 13
+    val zero_left = gpu.matrix_f16_bits([], rows: 2, cols: 0)
+    val zero_right = gpu.matrix_f16_bits([], rows: 0, cols: 3)
+    val zero_inner = finish(executor, gpu.gemm(executor, zero_left, zero_right, relu: true).unwrap()).unwrap()
+    if not exact_origin(zero_inner, profile) or not exact_tile(zero_inner, 2, 3, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]):
+        return 20
+    if zero_inner.completion.completion.transferred != 24u64:
+        return 21
     0
 
 fn main() -> i32:

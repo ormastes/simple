@@ -16,7 +16,9 @@ use std.common.contracts.sosix.processing_execution_v1.{
     processing_binding_is_valid, processing_binding_snapshot, processing_ticket_snapshot, processing_observe_owned_slot
 }
 use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
-use std.common.processing.tile_ir.{ProcessingTileGemmIr, ProcessingTileGemmResult}
+use std.common.processing.tile_ir.{
+    ProcessingTileGemmIr, ProcessingTileGemmResult, processing_tile_gemm_validate, processing_tile_gemm_has_output
+}
 use std.common.processing.db_filter_u32_ir.{ProcessingDbFilterU32Ir}
 use std.gc_async_mut.processing.vulkan_ring_db_filter_u32.{
     ProcessingVulkanRingScan, ProcessingVulkanRingScanOutcome, ProcessingVulkanScanOutput
@@ -93,6 +95,9 @@ class ProcessingVulkanSosixScan:
     me submit_empty_scan() -> Result<ProcessingTicket, text>:
         if self.closed or not processing_binding_is_valid(self.binding):
             return Err("vulkan-sosix-scan-unavailable")
+        self._complete_no_work(ProcessingVulkanSosixOutput.ScanNoWork)
+
+    me _complete_no_work(output: ProcessingVulkanSosixOutput) -> Result<ProcessingTicket, text>:
         val begun = sosix_operation_begin(self.slot_index, self.slot, 0)
         if not begun.accepted:
             return Err(begun.reason)
@@ -100,19 +105,27 @@ class ProcessingVulkanSosixScan:
         if not completed.accepted:
             return Err(completed.reason)
         self.slot = completed.slot
-        self.active_tile = false
+        self.active_tile = match output:
+            case ProcessingVulkanSosixOutput.TileNoWork(_): true
+            case _: false
         self.unknown = false
-        self.output = Some(ProcessingVulkanSosixOutput.ScanNoWork)
+        self.output = Some(output)
         Ok(processing_ticket_snapshot(ProcessingTicket(
             binding: self.binding, operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE)))
 
     me submit_tile(ir: ProcessingTileGemmIr) -> Result<ProcessingTicket, text>:
         if self.closed or not processing_binding_is_valid(self.binding):
             return Err("vulkan-sosix-tile-unavailable")
+        if not processing_tile_gemm_has_output(ir):
+            val validated = processing_tile_gemm_validate(ir)
+            if not validated.valid:
+                return Err(validated.reason)
+            val result = ProcessingTileGemmResult(valid: true, reason: "no-work",
+                rows: ir.left.rows, cols: ir.right.cols, values: [])
+            return self._complete_no_work(ProcessingVulkanSosixOutput.TileNoWork(result))
         val begun = sosix_operation_begin(self.slot_index, self.slot, 0)
         if not begun.accepted:
             return Err(begun.reason)
-        var slot = begun.slot
         match self.tile.submit(ir):
             case ProcessingVulkanRingTileOutcome.Pending(token):
                 self.native_token = token
@@ -120,17 +133,10 @@ class ProcessingVulkanSosixScan:
             case ProcessingVulkanRingTileOutcome.Unknown(token):
                 self.native_token = token
                 self.unknown = true
-            case ProcessingVulkanRingTileOutcome.NoWork(result):
-                val completed = sosix_operation_complete(slot, begun.operation, 0i32, 0u64, 0u64)
-                if not completed.accepted:
-                    return Err(completed.reason)
-                slot = completed.slot
-                self.unknown = false
-                self.output = Some(ProcessingVulkanSosixOutput.TileNoWork(result))
             case ProcessingVulkanRingTileOutcome.Rejected(reason): return Err(reason)
             case _: return Err("vulkan-ring-tile-invalid-submit-outcome")
         self.active_tile = true
-        self.slot = slot
+        self.slot = begun.slot
         Ok(processing_ticket_snapshot(ProcessingTicket(
             binding: self.binding, operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE)))
 

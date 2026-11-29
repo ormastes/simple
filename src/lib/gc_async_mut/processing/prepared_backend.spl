@@ -19,7 +19,7 @@ use std.common.processing.prepared_cpu.{
     ProcessingCpuOperation, ProcessingCpuOutput, PreparedProcessingCpuPlan,
     processing_prepare_cpu, processing_submit_cpu
 }
-use std.common.processing.tile_ir.{ProcessingTileGemmResult}
+use std.common.processing.tile_ir.{ProcessingTileGemmResult, processing_tile_gemm_has_output}
 use std.gc_async_mut.processing.cuda_db_filter_u32.{ProcessingDbCudaExecutor}
 use std.gc_async_mut.processing.cuda_tile_gemm.{
     ProcessingCudaTileExecutor, processing_tile_gemm_execute_cuda_with_executor
@@ -100,7 +100,7 @@ class PreparedProcessingExecutor:
                         device_context = self.scan.session.ctx
                         device_generation = self.scan.session.generation
                 case ProcessingCpuOperation.TileGemm(ir):
-                    if ir.left.rows > 0 and ir.right.cols > 0:
+                    if processing_tile_gemm_has_output(ir):
                         val reason = self.tile.prepare()
                         if reason != "ok":
                             return Err(reason)
@@ -135,7 +135,10 @@ class PreparedProcessingExecutor:
             case ProcessingCpuOperation.FilterU32(ir): ir.values.len() == 0
             case _: false
         if self.profile == ProcessingBackendProfile.CpuReference or empty_scan:
-            val origin = if empty_scan: ProcessingBackendOrigin.NoWork else: ProcessingBackendOrigin.Host
+            val no_work = match plan.validated.operation:
+                case ProcessingCpuOperation.TileGemm(ir): not processing_tile_gemm_has_output(ir)
+                case _: empty_scan
+            val origin = if no_work: ProcessingBackendOrigin.NoWork else: ProcessingBackendOrigin.Host
             return match processing_submit_cpu(plan.validated, self.binding, slot_index, slot):
                 case Ok(result):
                     ProcessingBackendOutcome.Completed(ProcessingBackendCompleted(
@@ -167,7 +170,7 @@ class PreparedProcessingExecutor:
                 _finish_backend(ticket, self.profile, begun.slot, result.completed,
                     result.reason, length, output, origin, result.device_identity)
             case ProcessingCpuOperation.TileGemm(ir):
-                if ir.left.rows > 0 and ir.right.cols > 0:
+                if processing_tile_gemm_has_output(ir):
                     if not _matches_device(plan, self.device_owner, self.tile.session.ctx, self.tile.session.generation):
                         return ProcessingBackendOutcome.Rejected("processing-device-binding-mismatch")
                 val result = processing_tile_gemm_execute_cuda_with_executor(self.tile, ir)
