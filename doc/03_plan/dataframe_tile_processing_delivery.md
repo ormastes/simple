@@ -2,7 +2,7 @@
 
 **Date:** 2026-11-29  
 **Release baseline:** `release/1.0.0` at `f9adb8aa36d`  
-**Status:** Implementation plan. Each qualification case below is pending executable evidence.
+**Status:** Implementation and qualification plan. Individual receipts define the evidence for each exercised case.
 
 This plan joins the [typed DataFrame design](../01_research/compiler/collection_planner/simple_typed_dataframe_collections_query_optimizer_2026-09-16.md), [Tile DSL design](../05_design/compiler/simple_tile_dsl_2026-11-29.md) and [Processing Execution V1 architecture](../04_architecture/compiler/dataframe_tile_processing_contract.md). The saved reports retain their original research dates and baseline observations.
 
@@ -65,6 +65,10 @@ Extend the DF operator matrix with arrays, the standard mutable record list, a p
 Before admitting the standard List layout shortcut, require positive library-provider evidence from source selection in the normal, streamed, and cached HIR paths. The private List prototype establishes the layout gate and the reference traversal shape. It still needs the provider fact and core interpreter parity. Keep both the bare-name impostor and the mirrored-path impostor as negative source cases.
 
 ## Qualification records and nonfunctional measures
+
+The [reference scan receipt](evidence/processing_reference_scan_fusion_2026-11-29.sdn) covers the native ARM64 CPU candidate that collects matching ordinals in the predicate traversal. The case checks sparse maximum-value matches across two batches, full-range agreement with mask compaction, and empty and invalid input. The released kernel and performance claims require separate evidence.
+
+The [Unknown recovery test plan](sys_test/processing_unknown_lifecycle.md) records the passing injected native owner case and defines the hosted SOSIX acceptance scenario. Physical quiescence and preserved Unknown observation are separate checks. Public Vulkan switching requires exact profile and device admission as well as the hosted lifecycle proof.
 
 The prepared library uses the existing `processing.backend` variant. The default selects the CPU reference. The `processing_cuda_hybrid` and `processing_cuda_strict` profiles in `config/var.sdn` select the same configured executor entry point. Hybrid scans perform the predicate on CUDA and preserve row order through host compaction. Strict CUDA executes the predicate and stable row-ID compaction on the device and admits the native GEMM descriptor. Prepared strict scans transfer the compacted row IDs and leave mask transfer to the diagnostic entry point. The isolated Vulkan scan ring and its SOSIX adapter have passed physical native execution. Configured switching to Vulkan requires the shared owner epoch across providers.
 
