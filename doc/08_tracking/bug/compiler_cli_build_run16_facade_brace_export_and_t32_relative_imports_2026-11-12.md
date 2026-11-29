@@ -133,3 +133,17 @@ the owner without a cycle) and declares `extern fn rt_file_read_text` /
 and a Stage 2 `native-build` of a tiny entry importing
 `app.mcp_t32.protocol` goes from `1 module(s) poisoned, 8 error(s)` to a
 linked binary that emits a framed `initialize` reply.
+
+## Phase 4 TRACE32 MCP recheck (2026-11-29)
+
+The retained Linux ARM64 Phase 3a producer `480241e1fa8d` reproduced a
+relative sibling lookup failure in the Phase 4 tool build on `afedb974589`.
+The closure contained both `src/app/t32_cli/error_codes.spl` and
+`src/app/t32_cli/commands.spl`. HIR still reported a missing surface for
+`.commands` in the symlinked `app.t32_cli.error_codes` module.
+
+The application import now names `app.t32_cli.commands`, the registered
+package. The same producer built the native `t32_mcp` entry on `d63b48f6e6d`
+with this import change. All 115 closure modules completed, and the linked
+ARM64 executable passed the four Phase 4 MCP acceptance checks. This run
+qualifies the application import on the retained producer.
