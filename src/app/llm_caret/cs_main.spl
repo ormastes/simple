@@ -30,7 +30,7 @@ use app.llm_caret.workbench.leader_keys.{new_leader_state, LeaderState, LeaderAc
 use app.llm_caret.workbench.key_chunker.{split_complete_keys, flush_carry, terminal_key_step,
     toggle_focus, focus_label}
 use app.llm_caret.workbench.pane_binding.{PaneBinding, PaneBindingResult, resolve_pane_binding}
-use app.llm_caret.cs_gui.{CsGuiFrame, cs_render_gui_html, cs_render_gui_frame, cs_resolve_ui_mode, cs_dashboard_session_views}
+use app.llm_caret.cs_gui.{CsGuiFrame, cs_render_gui_html, cs_render_gui_frame, cs_resolve_ui_mode, cs_dashboard_session_views, cs_render_gui_a2ui_html, cs_handle_gui_a2ui_event}
 use app.llm_caret.a2ui.cs_live_host.{CaretA2uiHost}
 use app.llm_caret.a2ui.cs_session_store.{CaretA2uiSessionStore}
 use app.llm_caret.workbench.session_contract.{SessionId, new_session_id}
@@ -90,6 +90,51 @@ fn cs_session_from_args(args: [text]) -> text:
 var _cs_a2ui_store_ready: bool = false
 var _cs_a2ui_store: CaretA2uiSessionStore = CaretA2uiSessionStore.new()
 
+fn _cs_ensure_a2ui_store():
+    if not _cs_a2ui_store_ready:
+        _cs_a2ui_store = CaretA2uiSessionStore.new()
+        _cs_a2ui_store_ready = true
+
+fn cs_a2ui_reset_store():
+    _cs_a2ui_store = CaretA2uiSessionStore.new()
+    _cs_a2ui_store_ready = true
+
+fn cs_a2ui_live_badge(session_name: text) -> text:
+    if not _cs_a2ui_store_ready:
+        return ""
+    _cs_a2ui_store.session_live_status_badge(session_name)
+
+fn cs_a2ui_status_dashboard(d: CsDashboard) -> CsDashboard:
+    val badge = cs_a2ui_live_badge(d.session)
+    if badge == "":
+        return d
+    CsDashboard(
+        session: d.session,
+        manager_status: d.manager_status + " · " + badge,
+        agents: d.agents,
+        selected: d.selected,
+        input: d.input,
+        log: d.log,
+        screen: d.screen,
+        pins: d.pins,
+        mru: d.mru
+    )
+
+fn cs_a2ui_tick(d: CsDashboard, now_ms: i64) -> (CsDashboard, bool):
+    if not _cs_a2ui_store_ready:
+        return (d, false)
+    val views = cs_dashboard_session_views(d)
+    match _cs_a2ui_store.poll_watched_screen(d, views, now_ms):
+        case Ok(msg):
+            if msg == "":
+                return (d, false)
+            (_logged_outcome(d, msg), true)
+        case Err(err):
+            (_logged_outcome(d, err), true)
+
+fn cs_a2ui_step(d: CsDashboard, line: text) -> (CsDashboard, text, bool):
+    _cs_step(d, line)
+
 # One submitted line: the command reducer, then its action. Returns the next
 # dashboard, the outcome to show, and whether the operator quit.
 fn _cs_step(d: CsDashboard, line: text) -> (CsDashboard, text, bool):
@@ -97,9 +142,7 @@ fn _cs_step(d: CsDashboard, line: text) -> (CsDashboard, text, bool):
     if trimmed == "/capabilities":
         return (d, capability_lines(capability_rows(capability_probes_live())).join("\n"), false)
     if trimmed == "/a2ui" or trimmed.starts_with("/a2ui "):
-        if not _cs_a2ui_store_ready:
-            _cs_a2ui_store = CaretA2uiSessionStore.new()
-            _cs_a2ui_store_ready = true
+        _cs_ensure_a2ui_store()
         val views = cs_dashboard_session_views(d)
         val now_ms = time_now_monotonic_ms()
         match _cs_a2ui_store.handle_slash(d, views, trimmed, now_ms):
@@ -399,6 +442,10 @@ fn cs_run_live(session: text) -> CaretLoopResult:
             if remote != "":
                 d = _logged_outcome(d, remote)
                 dirty = true
+            val (a2ui_d, a2ui_changed) = cs_a2ui_tick(d, now)
+            if a2ui_changed:
+                d = a2ui_d
+                dirty = true
         if now - last_refresh >= _CS_REFRESH_MS:
             d = cs_refresh(d)
             last_refresh = now
@@ -419,7 +466,7 @@ fn cs_run_live(session: text) -> CaretLoopResult:
             last_clock = clock
             dirty = true
         if dirty or full:
-            val frame = cs_frame_rows(_cs_show_focus(d, focus), cols, rows, clock, true,
+            val frame = cs_frame_rows(_cs_show_focus(cs_a2ui_status_dashboard(d), focus), cols, rows, clock, true,
                 cs_orchestrator_pane_surface_v1(session) ?? [])
             var cursor = 3 + _char_count(d.input)
             if cursor > cols:
@@ -652,4 +699,4 @@ fn main() -> i64:
         return 0
     1
 
-export cs_terminal_keys_via, cs_live_input_supported, cs_run, cs_run_live, cs_live_paint, cs_session_from_args, cs_effective_size, cs_plain_io, CS_DEFAULT_SESSION, CsGuiFrame, cs_render_gui_html, cs_render_gui_frame, cs_resolve_ui_mode
+export cs_terminal_keys_via, cs_live_input_supported, cs_run, cs_run_live, cs_live_paint, cs_session_from_args, cs_effective_size, cs_plain_io, CS_DEFAULT_SESSION, CsGuiFrame, cs_render_gui_html, cs_render_gui_frame, cs_resolve_ui_mode, cs_render_gui_a2ui_html, cs_handle_gui_a2ui_event, cs_a2ui_step, cs_a2ui_tick, cs_a2ui_status_dashboard, cs_a2ui_live_badge, cs_a2ui_reset_store
