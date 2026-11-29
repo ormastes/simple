@@ -45,9 +45,10 @@ or full compiler/library test-suite acceptance.
 
 ## Checker verification
 
-Six real-subprocess harness regressions pass: MCP held-open roundtrip, LSP
-framing/shutdown, empty tools failure, invalid negative response failure,
-server crash failure, and rejection of source wrappers with FAIL evidence.
+Seven real-subprocess harness regressions pass. They cover MCP held-open
+roundtrip, LSP framing/shutdown, rejection of unframed LSP responses, empty
+tools failure, invalid negative response failure, server crash failure, and
+rejection of source wrappers with FAIL evidence.
 Both direct-env runtime guards pass. doc/06_spec contains zero executable
 spec files. This verifies the checker change, not Phase 4 product admission.
 

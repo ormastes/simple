@@ -58,6 +58,10 @@ class ProtocolAcceptanceTests(unittest.TestCase):
     def test_lsp_framing_and_shutdown(self):
         self.assertEqual(self.exercise("lsp", "lsp"), 3)
 
+    def test_lsp_rejects_unframed_responses(self):
+        with self.assertRaisesRegex(AssertionError, "LSP response must be framed"):
+            self.exercise("valid", "lsp")
+
     def test_empty_inventory_fails(self):
         with self.assertRaisesRegex(AssertionError, "tools inventory"):
             self.exercise("empty")
