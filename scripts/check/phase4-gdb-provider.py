@@ -81,10 +81,28 @@ def read_provider(manifest, expected_sha, expected_tree, root=None):
     return flat
 
 
-def run(command, **kwargs):
+def run(command, audit_root):
     with tempfile.TemporaryDirectory(prefix='phase4-gdb-command-') as evidence:
-        output, _ = native_probe(list(map(str, command)), Path(evidence), 'command', dict(os.environ), Path.cwd(), max_bytes=8 * 1024 * 1024, timeout=60)
-        return output
+        try:
+            output, _ = native_probe(list(map(str, command)), Path(evidence), 'command', None, Path.cwd(), max_bytes=8 * 1024 * 1024, timeout=60)
+            return output
+        except Exception:
+            audit_root = Path(audit_root)
+            audit_root.mkdir(parents=True, exist_ok=True)
+            destination = audit_root / Path(evidence).name
+            shutil.copytree(evidence, destination)
+            raise
+
+
+def collector_command(command, helper, helper_hash, out, name, env, max_bytes, timeout):
+    mode = 'inherited' if env is None else 'clean-prefix'
+    argv = [sys.executable, str(helper), '--output-parent', str(out), '--log-leaf', name + '.log', '--receipt-leaf', name + '.receipt.sdn', '--helper-sha256', helper_hash, '--max-bytes', str(max_bytes), '--timeout-seconds', str(timeout), '--term-grace-seconds', '5', '--root-exit-policy', 'wait-job', '--command-environment', mode, '--']
+    if env is not None:
+        allowed = {'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'PATH', 'PYTHONHOME', 'PYTHONNOUSERSITE', 'PYTHONDONTWRITEBYTECODE'}
+        require(set(env) <= allowed and {'PATH', 'PYTHONHOME', 'PYTHONNOUSERSITE', 'PYTHONDONTWRITEBYTECODE'} <= set(env), 'private GDB environment keys invalid')
+        require(all(isinstance(value, str) and '\0' not in value for value in env.values()), 'private GDB environment values invalid')
+        argv += ['env', '-i'] + [key + '=' + value for key, value in sorted(env.items())]
+    return argv + command, mode
 
 
 def native_probe(command, out, name, env, cwd, max_bytes=1048576, timeout=30):
@@ -92,15 +110,16 @@ def native_probe(command, out, name, env, cwd, max_bytes=1048576, timeout=30):
     helper_hash = sha(helper)
     receipt = out / (name + '.receipt.sdn')
     log = out / (name + '.log')
-    command = [sys.executable, str(helper), '--output-parent', str(out), '--log-leaf', log.name, '--receipt-leaf', receipt.name, '--helper-sha256', helper_hash, '--max-bytes', str(max_bytes), '--timeout-seconds', str(timeout), '--term-grace-seconds', '5', '--root-exit-policy', 'wait-job', '--command-environment', 'clean-prefix', '--', 'env', '-i'] + [key + '=' + value for key, value in sorted(env.items())] + command
-    result = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout + 15)
+    command, mode = collector_command(command, helper, helper_hash, out, name, env, max_bytes, timeout)
+    with (out / (name + '.supervisor.stdout')).open('wb') as stdout, (out / (name + '.supervisor.stderr')).open('wb') as stderr:
+        result = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, timeout=timeout + 15)
     require(result.returncode == 0 and receipt.is_file(), 'native probe supervisor failed')
     records = {}
     for line in receipt.read_text(encoding='utf-8').splitlines():
         key, separator, value = line.partition('=')
         require(separator and key not in records, 'invalid native receipt')
         records[key] = value
-    for key, expected in dict(schema='simple-bounded-process-log-v1', status='complete', reason='child-exit', raw_status='0', native_exit_status='0', process_group='windows-job', cleanup_status='not-needed', helper_sha256=helper_hash, log_sha256=sha(log)).items():
+    for key, expected in dict(schema='simple-bounded-process-log-v1', status='complete', reason='child-exit', raw_status='0', native_exit_status='0', process_group='windows-job', cleanup_status='not-needed', helper_sha256=helper_hash, log_sha256=sha(log), command_environment=mode).items():
         require(records.get(key) == expected, 'native probe receipt mismatch: ' + key)
     require(sha(helper) == helper_hash, 'native probe owner changed')
     return log.read_text(encoding='utf-8', errors='strict'), helper_hash
@@ -122,8 +141,10 @@ def main():
     require(not out.exists(), 'output must be new')
     out.mkdir(parents=True)
     bash = root / 'usr/bin/bash.exe'
+    def auxiliary(command):
+        return run(command, audit_root=out / 'audit')
     def pacman(command):
-        return run([str(bash), '-lc', 'LC_ALL=C pacman ' + command])
+        return auxiliary([str(bash), '-lc', 'LC_ALL=C pacman ' + command])
     packages = [line.split() for line in pacman('-Q').splitlines() if line.startswith('mingw-w64-ucrt-x86_64-')]
     require(any(name == 'mingw-w64-ucrt-x86_64-gdb' and version.startswith('18.1-') for name, version in packages), 'requires native UCRT GDB 18.1')
     fields = dict(schema='phase4-gdb-provider-v1', source=os.environ['GITHUB_SHA'], run=os.environ['GITHUB_RUN_ID'], target='x86_64-pc-windows-gnu', abi='gnu', prefix_relative='prefix/ucrt64', gdb_relative='prefix/ucrt64/bin/gdb.exe', package_count=len(packages))
@@ -135,16 +156,16 @@ def main():
         require(Path(str(archive) + '.sig').is_file(), 'missing package signature')
         archive_hash, signature_hash = sha(archive), sha(str(archive) + '.sig')
         # Verification is repeated explicitly, independently of pacman installation.
-        run([str(bash), '-lc', 'pacman-key --verify "$(cygpath -u "$1")" "$(cygpath -u "$2")"', '--', str(archive) + '.sig', str(archive)])
+        auxiliary([str(bash), '-lc', 'pacman-key --verify "$(cygpath -u "$1")" "$(cygpath -u "$2")"', '--', str(archive) + '.sig', str(archive)])
         require(sha(archive) == archive_hash and sha(str(archive) + '.sig') == signature_hash, 'signed package changed during verification')
         for key, value in dict(name=name, version=version, payload_sha256=archive_hash, signature_sha256=signature_hash).items():
             fields[f'package.{i:04d}.{key}'] = value
-        entries = run([str(bash), '-lc', 'tar --zstd -tf "$(cygpath -u "$1")"', '--', str(archive)]).splitlines()
+        entries = auxiliary([str(bash), '-lc', 'tar --zstd -tf "$(cygpath -u "$1")"', '--', str(archive)]).splitlines()
         for entry in entries:
             require(entry.startswith(('ucrt64/', '.')) and not entry.startswith('/') and '..' not in Path(entry).parts and '\\' not in entry and ':' not in entry, 'unsafe package entry')
             require(entry.startswith('ucrt64/') or entry in ('.PKGINFO', '.BUILDINFO', '.MTREE', '.INSTALL'), 'unexpected package entry')
         with tempfile.TemporaryDirectory(prefix='phase4-gdb-payload-') as staging:
-            run([str(bash), '-lc', 'tar --zstd -xf "$(cygpath -u "$1")" --no-same-owner -C "$(cygpath -u "$2")"', '--', str(archive), staging])
+            auxiliary([str(bash), '-lc', 'tar --zstd -xf "$(cygpath -u "$1")" --no-same-owner -C "$(cygpath -u "$2")"', '--', str(archive), staging])
             for source in sorted(Path(staging).rglob('*')):
                 require(not source.is_symlink(), 'package symlink not portable')
                 relative = source.relative_to(staging).as_posix()
@@ -176,7 +197,7 @@ def main():
         if relative in visited:
             continue
         visited.add(relative)
-        description = run([args.readobj, '--file-headers', '--coff-imports', str(out / relative)])
+        description = auxiliary([args.readobj, '--file-headers', '--coff-imports', str(out / relative)])
         require('IMAGE_FILE_MACHINE_AMD64' in description, 'private PE must be x86_64: ' + relative)
         imports = re.findall(r'^\s*Name: (\S+)\s*$', description, re.MULTILINE)
         for name in imports:
