@@ -35,6 +35,10 @@ on:
         description: Build only MinGW tools with the qualified MSVC-hosted producer
         default: false
         type: boolean
+      codec_probe_only:
+        description: Run only the native observer-data link regression after both Hello gates
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -46,7 +50,7 @@ concurrency:
 
 jobs:
   plugin-bundle:
-    if: (!inputs.cross_only) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
+    if: (!inputs.cross_only) && (!inputs.codec_probe_only) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
     name: CMM LSP plugin bundle
     runs-on: ubuntu-latest
     steps:
@@ -68,7 +72,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(inputs.cross_only && '["windows-x86_64-msvc-to-mingw"]' || '["linux-x86_64","windows-x86_64","windows-x86_64-msvc","windows-x86_64-msvc-to-mingw"]') }}
+        platform: ${{ fromJSON((inputs.cross_only || inputs.codec_probe_only) && '["windows-x86_64-msvc-to-mingw"]' || '["linux-x86_64","windows-x86_64","windows-x86_64-msvc","windows-x86_64-msvc-to-mingw"]') }}
     runs-on: ${{ startsWith(matrix.platform, 'windows-') && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 350
     defaults:
@@ -251,7 +255,34 @@ jobs:
           printf 'schema: phase4-cross-target-qualification-v1\nproducer_platform: %s\ntarget: %s\nstatus: PASS\nhello_sha256: %s\nhost_llvm_sha256: %s\ntarget_cc_sha256: %s\n' \
             "$PRODUCER_PLATFORM" "$BUILD_TARGET" "$hello_sha" "$host_llvm_sha" "$target_cc_sha" \
             > build/phase4-tools/evidence/mingw-target/qualification.sdn
+      - name: Compile and execute observer-data native link regression
+        if: inputs.codec_probe_only
+        run: |
+          . scripts/setup/windows-msvc-to-mingw-target-env.shs
+          producer=$(cat build/phase4-tools/evidence/producer-path.txt)
+          if [ -f "$(dirname "$producer")/../PHASE" ]; then
+            export SIMPLE_ASSET_ROOT=$(cd "$(dirname "$producer")/.." && pwd)
+          fi
+          export SIMPLE_LIB="$PWD/src"
+          mkdir -p build/phase4-tools/evidence/observer-data
+          timeout 2700 "$producer" native-build --source src/lib --entry-closure \
+            --entry scripts/check/fixtures/data_observation_reader_native.spl \
+            --target "$BUILD_TARGET" --runtime-bundle core-c-bootstrap --mode one-binary --threads 1 \
+            --cache-dir build/phase4-tools/cache/codec-probe \
+            --output "$PWD/build/phase4-tools/artifacts/data_observation_reader_native.exe" \
+            > build/phase4-tools/evidence/observer-data/build.log 2>&1
+          timeout 30 build/phase4-tools/artifacts/data_observation_reader_native.exe \
+            > build/phase4-tools/evidence/observer-data/run.log 2> build/phase4-tools/evidence/observer-data/run.stderr
+          printf 'PASS observer-data-reader\n' > build/phase4-tools/evidence/observer-data/expected-lf
+          printf 'PASS observer-data-reader\r\n' > build/phase4-tools/evidence/observer-data/expected-crlf
+          cmp -s build/phase4-tools/evidence/observer-data/expected-lf build/phase4-tools/evidence/observer-data/run.log || \
+            cmp -s build/phase4-tools/evidence/observer-data/expected-crlf build/phase4-tools/evidence/observer-data/run.log
+          probe_sha=$(sha256sum build/phase4-tools/artifacts/data_observation_reader_native.exe | cut -d' ' -f1)
+          [[ "$probe_sha" =~ ^[0-9a-f]{64}$ ]]
+          printf 'schema: observer-data-native-regression-v1\nstatus: PASS\ntarget: %s\nsha256: %s\n' \
+            "$BUILD_TARGET" "$probe_sha" > build/phase4-tools/evidence/observer-data/receipt.sdn
       - name: Build and accept every native tool
+        if: '!inputs.codec_probe_only'
         run: |
           if [ "$PRODUCER_PLATFORM" != '${{ matrix.platform }}' ]; then
             . scripts/setup/windows-msvc-to-mingw-target-env.shs

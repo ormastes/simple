@@ -184,3 +184,50 @@ normal pushes retain all existing native lanes plus cross qualification. The
 unchanged plugin gate is skipped only for that explicit target-only invocation.
 The full CLI/core runners remain pending their canonical owner and required
 backfill archive; ordinary core-C objects are not evidence of that archive.
+
+## Windows rung 1 real link failure and repairs
+
+Run 46254142966, Windows job 141318843556, compiled 1680/1680 source files
+(0 failed, 1771.4 seconds), then failed linking eight symbols. Its receipt is
+seed-native, source 42859fcb47f77101fc916a3eca779a4f84aa98c3, admission none.
+The seven rt_port_* names came from accidentally inventorying freestanding
+kernel source via --source src. The seed and essential-tool invocations now
+use the same hosted compiler/app/lib/plugins and composition roots already
+used by build-next-phase-ci.shs/P4b. Demand-resolved OS CLI/type/host-loader
+imports remain supported; no port provider or linker rule changes.
+
+The eighth symbol, data_read_le_v1, was a separate source regression:
+3b704e2dc168 removed the private reader while leaving 15 decoder calls. Restore
+the original typed-u64 little-endian reader only, preserving the optimized
+encoder. Added unit scenarios check independent wire bytes, high-bit/U64MAX
+fields and all truncated lengths; these SSpec scenarios remain unexecuted
+until the full self-hosted test runtime is available.
+
+The source-inventory harness passed 5 seed + 15 essential argv cases, including
+exact receipts and runtime choices. This is orchestration evidence only. A new
+native link regression uses real public decoding with independent bytes and
+negative inputs, with exact success stdout. codec_probe_only selects this
+regression after the existing MSVC-producer and GNU-target Hello gates; it does
+not claim the six-tool suite or full SSpec gate passed. Native execution is
+pending its fresh GitHub attempt. Existing live jobs are left intact.
+
+Run 46260375566 completed successfully on source f05771221e9: both producer
+and GNU Hello gates passed, then the public decoder native regression compiled
+and ran with exact stdout `PASS observer-data-reader`. Its executable SHA-256
+is 0b0976cdce775cdffb75ca8d653f0b1ad6a724cf23a1e901a344cd1d613c749a,
+matching the retained PASS receipt. Full SSpec and compiler/core/MCP gates
+remain pending; this focused proof is not a full release verification.
+
+The native MSVC six-tool job completed with zero accepted tools: cmm_lsp built
+but failed protocol acceptance; five others failed compilation (HIR/MIR errors
+or access violations). Raw local reproduction proved CMM treated argv0 as its
+input file and exited; release commit 679f8a3b9e8 already corrects that source,
+so it needs a rebuild, not a permissive protocol checker. T32 MCP has genuine
+missing imports; MIR/type-loss and access-violation causes remain unproven.
+Detailed source/producer-bound logs and cause matrix are retained in build.
+
+A separate source-only SFFI ledger attempt failed its existing contract
+inventory baseline (source_variants 412/399, migration 4043/3546). No FFI
+declaration/provider was changed by this repair; the audit is not PASS and
+remains a separate release-verification concern. Mandatory claim reaping also
+changed unrelated tracking metadata; those files are excluded from the patch.
