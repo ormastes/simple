@@ -20,7 +20,7 @@ node_view_gen turns a data-policy schema (declarations, storage rules and a node
 | Category | Application |
 | Status | Active |
 | Source | `test/01_unit/app/compiler_schema/coverage/node_view_gen_mcdc_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -110,8 +110,8 @@ step("Generate from broken text and from an SDN document without declarations")
 val broken = gen("data_policy: [unclosed")
 val empty = gen("node_views:\n    v:\n        class: \"V\"\n")
 step("Verify both are errors")
-expect(broken.is_err()).to_be(true)
-expect(empty.is_err()).to_be(true)
+expect(broken.unwrap_err()).to_contain("SDN parse error")
+expect(empty.unwrap_err()).to_contain("needs an identifier class")
 ```
 
 </details>
@@ -135,7 +135,7 @@ val two = gen(base_schema() + "    w:\n        class: \"W\"\n        owner_impor
 val none = gen(base_schema().replace("node_views:\n", "node_views_x:\n"))
 step("Verify the messages")
 expect(two.unwrap_err()).to_contain("exactly one view")
-expect(none.is_err()).to_be(true)
+expect(none.unwrap_err()).to_contain("found 0")
 ```
 
 </details>
@@ -214,10 +214,10 @@ val no_store = mutated("            b: \"VB\"\n", "")
 val optional_column = mutated("\"sparse_hash\"", "\"column\"")
 val unknown_layout = mutated("\"column\"", "\"tiled\"")
 step("Verify each message")
-expect(no_accessor.is_err()).to_be(true)
+expect(no_accessor.unwrap_err()).to_contain("needs an owner accessor")
 expect(no_store.unwrap_err()).to_contain("needs a store class name")
 expect(optional_column.unwrap_err()).to_contain("must not be Option")
-expect(unknown_layout.is_err()).to_be(true)
+expect(unknown_layout.unwrap_err()).to_contain("unknown storage mechanism")
 ```
 
 </details>
@@ -396,7 +396,7 @@ val generic_attr = base_schema().replace("                c:\n", "              
 val bad_tree = mutated("tree: \"compiler.ast\"", "tree: \"compiler..ast\"")
 step("Verify each message")
 expect(gen(generic_attr).unwrap_err()).to_contain("not an identifier path")
-expect(bad_tree.is_err()).to_be(true)
+expect(bad_tree.unwrap_err()).to_contain("must be a dotted identifier path")
 ```
 
 </details>
@@ -419,8 +419,8 @@ step("Add a rule row with an unsupported key, and a second declaration that rety
 val bad_rule = base_schema().replace("node_views:", "        r9:\n            site: \"compiler.ast.V.a\"\n            selector: \"x\"\nnode_views:")
 val retyped = base_schema().replace("    rules:\n", "        w:\n            tree: \"compiler.ast\"\n            view: \"compiler.ast.V\"\n            attributes:\n                a:\n                    type: \"text\"\n                    required: true\n    rules:\n")
 step("Verify both are refused")
-expect(gen(bad_rule).is_err()).to_be(true)
-expect(gen(retyped).is_err()).to_be(true)
+expect(gen(bad_rule).unwrap_err()).to_contain("not supported by the V1 resolver")
+expect(gen(retyped).unwrap_err()).to_contain("conflicts with")
 ```
 
 </details>
@@ -498,15 +498,15 @@ expect(plain.unwrap().decls.len()).to_equal(3)
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `3cd5732161f02b9a82a6707146520c4519209b2907e7786801a7f6404d934418`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `c791fd4b62198bdd4e9b15d070edf33e0186ad7db16ab700555ead6c1360ba4d`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `3cd5732161f02b9a82a6707146520c4519209b2907e7786801a7f6404d934418`.
+Source SHA-256: `c791fd4b62198bdd4e9b15d070edf33e0186ad7db16ab700555ead6c1360ba4d`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `3cd5732161f02b9a82a6707146520c4519209b2907e7786801a7f6404d934418`  
+Source SHA-256: `c791fd4b62198bdd4e9b15d070edf33e0186ad7db16ab700555ead6c1360ba4d`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **85/100**; effective score: **85/100**; blockers: **0**.
 

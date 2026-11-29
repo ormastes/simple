@@ -20,7 +20,7 @@ Second coverage spec for AdaptiveMap: the transitions that need a particular
 | Category | Standard Library |
 | Status | Active |
 | Source | `test/01_unit/lib/nogc_sync_mut/src/collections/coverage/adaptive_map_paths_mcdc_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -500,15 +500,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `7d10c55d4802955402fcd41b0da78648825bc1d87f81b997241ef04b9db4df8b`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `69a6f81b1bc0010d0e4d890e30cc15cf802d57d56cb93c11a76d8960b74c3ed8`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `7d10c55d4802955402fcd41b0da78648825bc1d87f81b997241ef04b9db4df8b`.
+Source SHA-256: `69a6f81b1bc0010d0e4d890e30cc15cf802d57d56cb93c11a76d8960b74c3ed8`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `7d10c55d4802955402fcd41b0da78648825bc1d87f81b997241ef04b9db4df8b`  
+Source SHA-256: `69a6f81b1bc0010d0e4d890e30cc15cf802d57d56cb93c11a76d8960b74c3ed8`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **91/100**; effective score: **91/100**; blockers: **0**.
 

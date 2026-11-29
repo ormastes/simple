@@ -20,7 +20,7 @@ AdaptiveMap keeps one physical copy of its entries in linear, hash or ordered
 | Category | Standard Library |
 | Status | Active |
 | Source | `test/01_unit/lib/nogc_sync_mut/src/collections/coverage/adaptive_map_mcdc_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -33,10 +33,10 @@ Category: Infrastructure.
 ## Operator workflow
 bin/simple test test/01_unit/lib/nogc_sync_mut/src/collections/coverage/adaptive_map_mcdc_spec.spl
 ## Compatibility and limitations
-Panic branches (unknown algorithm name, hash pinned where hashing is disallowed,
-ordered pin on a key without native order, inconsistent fallback order, mismatched
-embedded workload) end the process and cannot be asserted by a spec; they are
-listed as uncovered in the lane report.
+Combined with the paths and unorderable-key specs, adaptive_map measures 82.5% decisions /
+84.1% conditions, below the 95% target. The cap is the panic branches (unknown algorithm name,
+hash pinned where disallowed, ordered pin on an unorderable key, inconsistent fallback order,
+mismatched embedded workload), which need the expect_panic matcher and are written separately.
 ## Verification guidance and troubleshooting
 A RED scenario names the transition it exercises; compare selected_algorithm
 before and after, then check the profile thresholds used by that scenario.
@@ -959,15 +959,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `c09b6d0b33ce338563da63acd1c51fcca2be90c72595e8d0aec6f9c5e39b0fc1`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `eab2e218bd8e3f7911b1cc63fe9b8bc47b0be24a41dc63461f862875b6019c84`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `c09b6d0b33ce338563da63acd1c51fcca2be90c72595e8d0aec6f9c5e39b0fc1`.
+Source SHA-256: `eab2e218bd8e3f7911b1cc63fe9b8bc47b0be24a41dc63461f862875b6019c84`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `c09b6d0b33ce338563da63acd1c51fcca2be90c72595e8d0aec6f9c5e39b0fc1`  
+Source SHA-256: `eab2e218bd8e3f7911b1cc63fe9b8bc47b0be24a41dc63461f862875b6019c84`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **91/100**; effective score: **91/100**; blockers: **0**.
 

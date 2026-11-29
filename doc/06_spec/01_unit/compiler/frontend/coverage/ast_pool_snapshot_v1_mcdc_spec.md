@@ -20,7 +20,7 @@ The AST pool snapshot keeps a parsed module as a packed, digest-checked blob tha
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/frontend/coverage/ast_pool_snapshot_v1_mcdc_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -34,8 +34,9 @@ Category: Infrastructure.
 ## Operator workflow
 bin/simple test test/01_unit/compiler/frontend/coverage/ast_pool_snapshot_v1_mcdc_spec.spl
 ## Compatibility and limitations
-The refusals for a dead pool capture and for an encoder that returns nothing cannot be
-produced from valid source and are not asserted.
+Measured 66.7% decisions / 0% conditions, below the 95% target. Four refusals (a dead pool capture,
+an encoder that returns nothing, an invalid blob, a missing body digest) are not produced by any
+source the parser accepts and are not asserted; whether they are dead code is an open owner question.
 ## Verification guidance and troubleshooting
 A RED materialise scenario names the check that fired: source key, blob validity or body
 digest. A RED rule scenario names the storage token the resolver returned.
@@ -104,8 +105,8 @@ val conflict = ast_tree_storage_resolve_v1([
     data_policy_rule_v1(DataPolicyKindV1.Layout, "compiler.ast.Module.nodes", DataRuleSpecificityV1.ExactSite,
         DataRuleStrengthV1.Pin, "direct", false, at)])
 step("Verify both are errors")
-expect(broken.is_err()).to_be(true)
-expect(conflict.is_err()).to_be(true)
+expect(broken.unwrap_err()).to_contain("SDN parse error")
+expect(conflict.unwrap_err()).to_contain("conflicts with")
 ```
 
 </details>
@@ -253,15 +254,15 @@ expect(phase_await_value_v1(ready.1)).to_equal(snap.digest)
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `3b45c4bfafc50c41a43e80047b72459f51a76c23f5f32220dd043d5199b76d68`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `5f7f80d99c02b37735fe4d979d83dee19569449b3ad056920755e4b9532fe752`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `3b45c4bfafc50c41a43e80047b72459f51a76c23f5f32220dd043d5199b76d68`.
+Source SHA-256: `5f7f80d99c02b37735fe4d979d83dee19569449b3ad056920755e4b9532fe752`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `3b45c4bfafc50c41a43e80047b72459f51a76c23f5f32220dd043d5199b76d68`  
+Source SHA-256: `5f7f80d99c02b37735fe4d979d83dee19569449b3ad056920755e4b9532fe752`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **85/100**; effective score: **85/100**; blockers: **0**.
 

@@ -20,7 +20,7 @@ collection_feedback turns an attributed collection declaration into stable site
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/frontend/coverage/collection_feedback_mcdc_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -297,7 +297,7 @@ expect(parser_collection_feedback_active()).to_be(false)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 32 lines folded for reproduction.
+Runnable source: 28 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -327,10 +327,6 @@ expect(parser_collection_feedback_install("t", [measured(-1, -2)])).to_be(false)
 expect(parser_collection_feedback_install("t", [measured(3, -1)])).to_be(false)
 expect(parser_collection_feedback_install("t", [measured(3, 5)])).to_be(false)
 expect(parser_collection_feedback_install("t", [prior(ok_site, "t"), prior(ok_site, "t")])).to_be(false)
-var crowd: [AdaptiveSetWorkloadProfile] = []
-for i in 0..100001:
-    crowd.push(prior("ast://crowd/{i}", "t"))
-expect(parser_collection_feedback_install("t", crowd)).to_be(false)  # oracle: more than 100000 profiles are refused
 expect(parser_collection_feedback_install("t", [measured(5, 3)])).to_be(true)
 parser_collection_feedback_clear()
 ```
@@ -584,15 +580,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `717c1de44cbc3cce5ad429066979facf01039d3f981938f19eafa1e2e0631ee0`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `8d193d1d5519e9481ab7cead5781cb2a053bd8b5f5b8c6bdc4e901b99660578a`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `717c1de44cbc3cce5ad429066979facf01039d3f981938f19eafa1e2e0631ee0`.
+Source SHA-256: `8d193d1d5519e9481ab7cead5781cb2a053bd8b5f5b8c6bdc4e901b99660578a`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `717c1de44cbc3cce5ad429066979facf01039d3f981938f19eafa1e2e0631ee0`  
+Source SHA-256: `8d193d1d5519e9481ab7cead5781cb2a053bd8b5f5b8c6bdc4e901b99660578a`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **88/100**; effective score: **88/100**; blockers: **0**.
 

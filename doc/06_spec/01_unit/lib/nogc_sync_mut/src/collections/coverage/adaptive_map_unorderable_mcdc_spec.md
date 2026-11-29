@@ -20,7 +20,7 @@ Some keys equal themselves but have no native order: an array of integers, such 
 | Category | Standard Library |
 | Status | Active |
 | Source | `test/01_unit/lib/nogc_sync_mut/src/collections/coverage/adaptive_map_unorderable_mcdc_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -197,15 +197,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `f6dafa9a849efcebf91c7f7bccd7dd4c8eaeaf32ffc61a2cabf1eef128b56a76`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `2cb31c7d07847e22318c1ae33aed8d4fc8fdb1278f9e0e7d94a84e05e0789346`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `f6dafa9a849efcebf91c7f7bccd7dd4c8eaeaf32ffc61a2cabf1eef128b56a76`.
+Source SHA-256: `2cb31c7d07847e22318c1ae33aed8d4fc8fdb1278f9e0e7d94a84e05e0789346`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `f6dafa9a849efcebf91c7f7bccd7dd4c8eaeaf32ffc61a2cabf1eef128b56a76`  
+Source SHA-256: `2cb31c7d07847e22318c1ae33aed8d4fc8fdb1278f9e0e7d94a84e05e0789346`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **90/100**; effective score: **90/100**; blockers: **0**.
 
