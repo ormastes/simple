@@ -236,7 +236,12 @@ class CanonicalInterpreterOwnerTests(unittest.TestCase):
         bash = str(git_bash) if git_bash.is_file() else shutil.which("bash")
         self.assertIsNotNone(bash)
         installed = sorted((Path.home() / ".simple/toolchains").glob("llvm-mingw-*/bin/clang.exe")) if os.name == "nt" else []
-        compiler = str(installed[-1]) if installed else shutil.which("clang")
+        configured_compiler = os.environ.get("CANONICAL_OWNER_CC")
+        compiler = configured_compiler or (str(installed[-1]) if installed else shutil.which("clang"))
+        if configured_compiler:
+            self.assertTrue(Path(configured_compiler).is_file(), "configured native fixture compiler is missing")
+        elif os.name == "nt":
+            self.assertTrue(installed, "Windows native fixture requires CANONICAL_OWNER_CC or installed LLVM-MinGW")
         if not compiler:
             self.skipTest("native harness double requires an already installed clang; no download allowed")
         source_text = r'''#include <stdio.h>
@@ -289,8 +294,17 @@ int main(int argc, char **argv) {
             self.exercise_modes(bash, git_bash, fixture)
 
     def exercise_modes(self, bash, git_bash, fixture):
-        for mode in ("valid", "parser-crash", "missing-parser-diagnostic",
-                     "forced-wrong-output", "forced-extra-output", "empty-help", "wrong-version"):
+        all_modes = ("valid", "parser-crash", "missing-parser-diagnostic",
+                     "forced-wrong-output", "forced-extra-output", "empty-help", "wrong-version")
+        selected = os.environ.get("CANONICAL_OWNER_FIXTURE_MODES")
+        modes = tuple(selected.split(",")) if selected is not None else all_modes
+        self.assertTrue(modes and all(mode in all_modes for mode in modes), "unknown native fixture mode selection")
+        trace = os.environ.get("CANONICAL_OWNER_FIXTURE_TRACE") == "1"
+        retained_root = Path(os.environ.get("CANONICAL_OWNER_EVIDENCE_ROOT",
+            str(acceptance.WORKSPACE / "build/runner-interpreter-review")))
+        if selected is not None:
+            print("DIAGNOSTIC native fixture subset only: " + ",".join(modes), file=sys.stderr)
+        for mode in modes:
             with self.subTest(mode=mode), tempfile.TemporaryDirectory(
                     prefix="canonical-interpreter-owner-" + mode + "-") as directory:
                 root = Path(directory)
@@ -302,7 +316,7 @@ int main(int argc, char **argv) {
                     env["PATH"] = str(git_bash.parent) + os.pathsep + str(git_bash.parents[2] / "bin")
                 evidence = acceptance.Evidence(root / "harness-logs", 120)
                 try:
-                    code, output = evidence.run("canonical-owner", [bash, "--noprofile", "--norc",
+                    code, output = evidence.run("canonical-owner", [bash, "--noprofile", "--norc", *(["-x"] if trace else []),
                         (acceptance.WORKSPACE / "scripts/bootstrap/tests/canonical-interpreter-product-test.shs").as_posix(),
                         fixture.as_posix(), retained.as_posix()], cwd=root, env=env)
                     if mode == "valid":
@@ -335,8 +349,12 @@ int main(int argc, char **argv) {
                             self.assertIn("Simple Language v", (retained / "help.stdout").read_text())
                     self.assertTrue((retained / "stdout").is_file())
                     self.assertTrue((retained / "program.spl").is_file())
+                    if trace:
+                        retained_root.mkdir(parents=True, exist_ok=True)
+                        diagnostic = Path(tempfile.mkdtemp(prefix="native-fixture-diagnostic-" + mode + "-", dir=retained_root))
+                        shutil.copytree(root, diagnostic, dirs_exist_ok=True)
+                        print("Retained diagnostic subset evidence: " + str(diagnostic), file=sys.stderr)
                 except Exception:
-                    retained_root = acceptance.WORKSPACE / "build/runner-interpreter-review"
                     retained_root.mkdir(parents=True, exist_ok=True)
                     failure = Path(tempfile.mkdtemp(prefix="native-fixture-failure-" + mode + "-", dir=retained_root))
                     shutil.copytree(root, failure, dirs_exist_ok=True)
