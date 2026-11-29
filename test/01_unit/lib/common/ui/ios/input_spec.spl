@@ -1,0 +1,195 @@
+# @cover src/lib/common/ui/ios/input.spl 90%
+# @tag: unit, ui, ios, input, touch, ime
+# Pure unit tests for iOS UIKey HID mapping, UITouch gesture recognition, and UITextInput IME events.
+
+use std.spec.{describe, it, expect, step}
+use common.ui.ios.types.{
+    IosImeEvent,
+    IosTouchPhase,
+    ios_touch_point_new
+}
+use common.ui.ios.input.{
+    IosGestureKind,
+    IosImeSession,
+    IosTouchRecognizer,
+    compute_pinch_ratio_permille,
+    ios_ime_session_new,
+    ios_ime_to_ui_events,
+    ios_touch_recognizer_new,
+    ios_uikey_to_canon,
+    touch_distance_pt
+}
+use common.ui.key_code.{
+    CANON_UNKNOWN,
+    CANON_ALT, CANON_BACKSPACE, CANON_CAPSLOCK, CANON_CTRL, CANON_DELETE,
+    CANON_DOWN, CANON_END, CANON_ENTER, CANON_ESCAPE, CANON_HOME,
+    CANON_LEFT, CANON_META, CANON_PAGEDOWN, CANON_PAGEUP, CANON_RIGHT,
+    CANON_SHIFT, CANON_SPACE, CANON_TAB, CANON_UP,
+    CANON_0, CANON_1, CANON_9, CANON_A, CANON_Z, CANON_F1, CANON_F12
+}
+use common.ui.widget.{UIEvent}
+
+describe "ios_uikey_to_canon (UIKeyboardHIDUsage -> CANON_*)":
+    it "maps UIKey letters, digits, function keys, and editing/navigation usages":
+        step("Verify USB HID page 0x07 mappings used by UIKey.keyCode")
+        expect(ios_uikey_to_canon(4)).to_equal(CANON_A)
+        expect(ios_uikey_to_canon(29)).to_equal(CANON_Z)
+        expect(ios_uikey_to_canon(30)).to_equal(CANON_1)
+        expect(ios_uikey_to_canon(38)).to_equal(CANON_9)
+        expect(ios_uikey_to_canon(39)).to_equal(CANON_0)
+        expect(ios_uikey_to_canon(40)).to_equal(CANON_ENTER)
+        expect(ios_uikey_to_canon(41)).to_equal(CANON_ESCAPE)
+        expect(ios_uikey_to_canon(42)).to_equal(CANON_BACKSPACE)
+        expect(ios_uikey_to_canon(43)).to_equal(CANON_TAB)
+        expect(ios_uikey_to_canon(44)).to_equal(CANON_SPACE)
+        expect(ios_uikey_to_canon(57)).to_equal(CANON_CAPSLOCK)
+        expect(ios_uikey_to_canon(58)).to_equal(CANON_F1)
+        expect(ios_uikey_to_canon(69)).to_equal(CANON_F12)
+        expect(ios_uikey_to_canon(74)).to_equal(CANON_HOME)
+        expect(ios_uikey_to_canon(75)).to_equal(CANON_PAGEUP)
+        expect(ios_uikey_to_canon(76)).to_equal(CANON_DELETE)
+        expect(ios_uikey_to_canon(77)).to_equal(CANON_END)
+        expect(ios_uikey_to_canon(78)).to_equal(CANON_PAGEDOWN)
+        expect(ios_uikey_to_canon(79)).to_equal(CANON_RIGHT)
+        expect(ios_uikey_to_canon(80)).to_equal(CANON_LEFT)
+        expect(ios_uikey_to_canon(81)).to_equal(CANON_DOWN)
+        expect(ios_uikey_to_canon(82)).to_equal(CANON_UP)
+        expect(ios_uikey_to_canon(88)).to_equal(CANON_ENTER)
+
+    it "maps iPadOS/iOS modifier keys (Control, Shift, Option, Command) and unknown codes":
+        step("Verify left/right HID modifiers and unmapped HID usage")
+        expect(ios_uikey_to_canon(224)).to_equal(CANON_CTRL)
+        expect(ios_uikey_to_canon(228)).to_equal(CANON_CTRL)
+        expect(ios_uikey_to_canon(225)).to_equal(CANON_SHIFT)
+        expect(ios_uikey_to_canon(229)).to_equal(CANON_SHIFT)
+        expect(ios_uikey_to_canon(226)).to_equal(CANON_ALT)
+        expect(ios_uikey_to_canon(230)).to_equal(CANON_ALT)
+        expect(ios_uikey_to_canon(227)).to_equal(CANON_META)
+        expect(ios_uikey_to_canon(231)).to_equal(CANON_META)
+        expect(ios_uikey_to_canon(9999)).to_equal(CANON_UNKNOWN)
+
+describe "IosTouchRecognizer multi-touch UITouch gestures":
+    it "recognizes Tap within 10pt slop and < 500ms":
+        step("Simulate Began -> slight Moved -> Ended")
+        var rec = ios_touch_recognizer_new()
+        val r1 = rec.handle_touches([ios_touch_point_new(1, 180, 400, IosTouchPhase.Began, 500)], 100)
+        expect(rec.active_touch_count()).to_equal(1)
+        expect(r1.events.len()).to_equal(1)
+        expect(r1.events[0]).to_equal(UIEvent.TouchPress(x: 180, y: 400))
+
+        val r2 = rec.handle_touches([ios_touch_point_new(1, 183, 404, IosTouchPhase.Moved, 500)], 160)
+        expect(r2.events.len()).to_equal(1)
+        expect(r2.events[0]).to_equal(UIEvent.TouchMove(x: 183, y: 404))
+        expect(r2.gestures.len()).to_equal(0)
+
+        val r3 = rec.handle_touches([ios_touch_point_new(1, 183, 404, IosTouchPhase.Ended, 0)], 240)
+        expect(rec.active_touch_count()).to_equal(0)
+        expect(r3.events[0]).to_equal(UIEvent.TouchRelease(x: 183, y: 404))
+        expect(r3.gestures.len()).to_equal(1)
+        expect(r3.gestures[0]).to_equal(IosGestureKind.Tap)
+
+    it "recognizes LongPress when held >= 500ms within slop":
+        step("Simulate Began -> Stationary/Moved within slop at 550ms")
+        var rec = ios_touch_recognizer_new()
+        rec.handle_touches([ios_touch_point_new(2, 200, 320, IosTouchPhase.Began, 400)], 1000)
+        val r_hold = rec.handle_touches([ios_touch_point_new(2, 202, 321, IosTouchPhase.Stationary, 400)], 1550)
+        expect(r_hold.gestures.len()).to_equal(1)
+        expect(r_hold.gestures[0]).to_equal(IosGestureKind.LongPress)
+
+        val r_end = rec.handle_touches([ios_touch_point_new(2, 202, 321, IosTouchPhase.Ended, 0)], 1620)
+        expect(r_end.gestures.len()).to_equal(0)
+        expect(rec.active_touch_count()).to_equal(0)
+
+    it "recognizes Pan and emits ScrollEvent with point deltas":
+        step("Simulate Began -> Moved > 10pt -> Ended")
+        var rec = ios_touch_recognizer_new()
+        rec.handle_touches([ios_touch_point_new(3, 150, 500, IosTouchPhase.Began, 500)], 100)
+        val r_pan = rec.handle_touches([ios_touch_point_new(3, 175, 440, IosTouchPhase.Moved, 500)], 220)
+        expect(r_pan.gestures.len()).to_equal(1)
+        expect(r_pan.gestures[0]).to_equal(IosGestureKind.Pan)
+        expect(r_pan.events.len()).to_equal(2)
+        expect(r_pan.events[0]).to_equal(UIEvent.TouchMove(x: 175, y: 440))
+        expect(r_pan.events[1]).to_equal(UIEvent.ScrollEvent(x: 175.0, y: 440.0, dx: 25.0, dy: -60.0))
+
+        val r_end = rec.handle_touches([ios_touch_point_new(3, 175, 440, IosTouchPhase.Ended, 0)], 300)
+        expect(rec.active_touch_count()).to_equal(0)
+        expect(r_end.events[0]).to_equal(UIEvent.TouchRelease(x: 175, y: 440))
+
+    it "recognizes EdgeBackSwipe from left screen edge":
+        step("Simulate Began near x <= 28pt -> rightward swipe >= 60pt")
+        var rec = ios_touch_recognizer_new()
+        rec.handle_touches([ios_touch_point_new(4, 12, 420, IosTouchPhase.Began, 500)], 100)
+        val r_back = rec.handle_touches([ios_touch_point_new(4, 120, 425, IosTouchPhase.Ended, 0)], 220)
+        expect(r_back.gestures.len()).to_equal(1)
+        expect(r_back.gestures[0]).to_equal(IosGestureKind.EdgeBackSwipe)
+        expect(rec.last_gesture).to_equal(IosGestureKind.EdgeBackSwipe)
+
+    it "recognizes multi-touch Pinch and handles Cancelled":
+        step("Simulate two-finger Began -> Moved apart -> Ended -> Cancelled")
+        val t0_a = ios_touch_point_new(10, 100, 300, IosTouchPhase.Began, 500)
+        val t1_a = ios_touch_point_new(11, 200, 300, IosTouchPhase.Began, 500)
+        expect(touch_distance_pt(t0_a, t1_a)).to_equal(100)
+        expect(compute_pinch_ratio_permille(100, 250)).to_equal(2500)
+
+        var rec = ios_touch_recognizer_new()
+        rec.handle_touches([t0_a], 100)
+        rec.handle_touches([t1_a], 110)
+        expect(rec.active_touch_count()).to_equal(2)
+
+        val t0_b = ios_touch_point_new(10, 25, 300, IosTouchPhase.Moved, 500)
+        val t1_b = ios_touch_point_new(11, 275, 300, IosTouchPhase.Moved, 500)
+        val r_pinch = rec.handle_touches([t0_b, t1_b], 150)
+        expect(r_pinch.gestures.len()).to_equal(1)
+        expect(r_pinch.gestures[0]).to_equal(IosGestureKind.Pinch)
+        expect(rec.pinch_ratio_permille).to_equal(2500)
+
+        val t1_end = ios_touch_point_new(11, 275, 300, IosTouchPhase.Ended, 0)
+        rec.handle_touches([t1_end], 180)
+        expect(rec.active_touch_count()).to_equal(1)
+
+        val t0_cancel = ios_touch_point_new(10, 25, 300, IosTouchPhase.Cancelled, 0)
+        val r_cancel = rec.handle_touches([t0_cancel], 200)
+        expect(rec.active_touch_count()).to_equal(0)
+        expect(r_cancel.events[0]).to_equal(UIEvent.TouchRelease(x: 25, y: 300))
+        expect(rec.last_gesture).to_equal(IosGestureKind.None)
+
+describe "ios_ime_to_ui_events and IosImeSession (UITextInput)":
+    it "translates SetMarkedText, InsertText, UnmarkText, DeleteBackward, and Show/Hide":
+        step("Verify stateless UITextInput translation")
+        expect(ios_ime_to_ui_events(IosImeEvent.Show).len()).to_equal(0)
+        expect(ios_ime_to_ui_events(IosImeEvent.Hide).len()).to_equal(0)
+
+        val ev_mark = ios_ime_to_ui_events(IosImeEvent.SetMarkedText(text_val: "nihon", selected_location: 5, selected_length: 0))
+        expect(ev_mark.len()).to_equal(1)
+        expect(ev_mark[0]).to_equal(UIEvent.CompositionUpdate(text: "nihon"))
+
+        val ev_ins = ios_ime_to_ui_events(IosImeEvent.InsertText(text_val: "日本"))
+        expect(ev_ins.len()).to_equal(1)
+        expect(ev_ins[0]).to_equal(UIEvent.CompositionCommit(text: "日本"))
+
+        val ev_unmark = ios_ime_to_ui_events(IosImeEvent.UnmarkText)
+        expect(ev_unmark.len()).to_equal(1)
+        expect(ev_unmark[0]).to_equal(UIEvent.CompositionCommit(text: ""))
+
+        val ev_del = ios_ime_to_ui_events(IosImeEvent.DeleteBackward)
+        expect(ev_del.len()).to_equal(1)
+        expect(ev_del[0]).to_equal(UIEvent.KeyPress(key: "backspace"))
+
+    it "tracks marked text in IosImeSession so UnmarkText commits active preedit":
+        step("Verify stateful IosImeSession marked-text lifecycle")
+        var session = ios_ime_session_new()
+        expect(session.keyboard_visible).to_equal(false)
+
+        session.apply_event(IosImeEvent.Show)
+        expect(session.keyboard_visible).to_equal(true)
+
+        val ev1 = session.apply_event(IosImeEvent.SetMarkedText(text_val: "kana", selected_location: 4, selected_length: 0))
+        expect(ev1[0]).to_equal(UIEvent.CompositionUpdate(text: "kana"))
+        expect(session.marked_text).to_equal("kana")
+
+        val ev2 = session.apply_event(IosImeEvent.UnmarkText)
+        expect(ev2[0]).to_equal(UIEvent.CompositionCommit(text: "kana"))
+        expect(session.marked_text).to_equal("")
+
+        session.apply_event(IosImeEvent.Hide)
+        expect(session.keyboard_visible).to_equal(false)

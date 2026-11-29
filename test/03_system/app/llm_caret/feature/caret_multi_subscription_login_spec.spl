@@ -1,0 +1,380 @@
+# @cover src/app/llm_caret/auth/__init__.spl 80%
+# @cover src/app/llm_caret/cs_dashboard_model.spl 80%
+# @cover src/app/llm_caret/cs_dashboard.spl 80%
+# @cover src/app/llm_caret/cs_main.spl 80%
+"""
+## Purpose and audience
+Purpose: End-to-end system specification for Caret multi-subscription login
+handoff, isolated environment launch, dedicated `smux` session opening,
+remote SSH callback tunnel + env wrapper planning, and A2UI auth surface
+dispatch across `agy`, `kimi`, `codex`, and `claude`.
+Audience: Caret authentication, CLI harness, and `smux` workbench maintainers.
+"""
+# @req REQ-CARET-SUB-001 REQ-CARET-SUB-002 REQ-CARET-SUB-003 REQ-CARET-SUB-004
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all, is_dir}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_text, file_write, rt_file_mode}
+use std.nogc_sync_mut.io.{thread_sleep_ms}
+use std.nogc_sync_mut.package_sffi.{set_permissions}
+use std.nogc_async_mut.sosix.host_facade.{sosix_platform}
+use app.io.env_ops.{env_get, env_set}
+use app.io.process_ops.{process_run}
+use std.common.contracts.provider_cli.adapter_types_v1.{ProviderCliProviderV1}
+use std.common.contracts.provider_cli.subscription_profile_v1.{
+    SubscriptionAuthModeV1,
+    LoginBrowserBackendV1,
+    LoginHandoffStateV1,
+    subscription_profile_new,
+    subscription_registry_decode_sdn_v1
+}
+use app.llm_caret.auth.{
+    browser_url_is_safe_v1,
+    browser_osc8_link_v1,
+    browser_launch_plan_with_binary_v1,
+    login_browser_hook_create_v1,
+    ssh_callback_tunnel_plan_v1,
+    ssh_target_is_safe_v1,
+    CaretSubscriptionStoreV1,
+    CaretLoginAgentV1
+}
+use app.llm_caret.workbench.remote_subscription_switch_v1.{
+    RemoteHostSubscriptionTableV1,
+    remote_smux_env_command_v1
+}
+use app.llm_caret.cs_dashboard_model.{CsAgent, CsDashboard, cs_dashboard_new}
+use app.llm_caret.cs_dashboard.{
+    cs_handle_command,
+    cs_help_text,
+    cs_sub_help_text,
+    cs_render,
+    cs_agent_smux_session,
+    cs_reap_containers
+}
+use app.llm_caret.cs_main.{
+    cs_sub_reset_store,
+    cs_sub_store_snapshot,
+    cs_login_agent_snapshot,
+    cs_auth_a2ui_host_snapshot,
+    cs_sub_step
+}
+use app.llm_caret.pane_backend.{pane_capture, pane_cleanup_session, pane_list}
+
+fn _write_mock_cli(bin_dir: text, name: text) -> bool:
+    val path = bin_dir + "/" + name
+    val body = (
+        "#!/bin/sh\n" +
+        "if [ \"${{1-}}\" = \"auth\" ] && [ \"${{2-}}\" = \"status\" ]; then\n" +
+        "  printf '{{\"authenticated\":true,\"provider\":\"%s\"}}\\n' \"" + name + "\"\n" +
+        "  exit 0\n" +
+        "fi\n" +
+        "if [ \"${{1-}}\" = \"login\" ] && [ \"${{2-}}\" = \"status\" ]; then\n" +
+        "  printf 'Logged in\\n'\n" +
+        "  exit 0\n" +
+        "fi\n" +
+        "if [ \"${{1-}}\" = \"doctor\" ]; then\n" +
+        "  printf 'doctor ok\\n'\n" +
+        "  exit 0\n" +
+        "fi\n" +
+        "printf 'MOCK_CLI=%s\\n' \"" + name + "\"\n" +
+        "printf 'CLAUDE_CONFIG_DIR=%s\\n' \"${{CLAUDE_CONFIG_DIR-unset}}\"\n" +
+        "printf 'CODEX_HOME=%s\\n' \"${{CODEX_HOME-unset}}\"\n" +
+        "printf 'KIMI_CODE_HOME=%s\\n' \"${{KIMI_CODE_HOME-unset}}\"\n" +
+        "printf 'KIMI_HOME=%s\\n' \"${{KIMI_HOME-unset}}\"\n" +
+        "printf 'HOME=%s\\n' \"${{HOME-unset}}\"\n" +
+        "printf 'XDG_CONFIG_HOME=%s\\n' \"${{XDG_CONFIG_HOME-unset}}\"\n" +
+        "printf 'CARET_SUB_ID=%s\\n' \"${{CARET_SUB_ID-unset}}\"\n" +
+        "printf 'CARET_SUB_PROVIDER=%s\\n' \"${{CARET_SUB_PROVIDER-unset}}\"\n" +
+        "printf 'CARET_SMUX_SESSION=%s\\n' \"${{CARET_SMUX_SESSION-unset}}\"\n" +
+        "sleep 3\n"
+    )
+    if not file_write(path, body):
+        return false
+    set_permissions(path, 0o755)
+
+fn _await_pane_contains(session: text, pane_id: text, needle: text) -> text:
+    var seen = ""
+    var i: i64 = 0
+    while i < 100 and not seen.contains(needle):
+        thread_sleep_ms(100)
+        seen = pane_capture(session, pane_id, 60).join("\n")
+        i = i + 1
+    seen
+
+describe "Caret multi-subscription login and smux E2E":
+    it "exposes /sub and /account help and pure command parsing without mutating state":
+        val d = cs_dashboard_new("caret-sub-help")
+        expect(cs_help_text()).to_contain("/sub")
+        expect(cs_help_text()).to_contain("@sub")
+        expect(cs_sub_help_text()).to_contain("list")
+        expect(cs_sub_help_text()).to_contain("switch")
+        expect(cs_sub_help_text()).to_contain("open")
+        expect(cs_sub_help_text()).to_contain("logout")
+        expect(cs_sub_help_text()).to_contain("remove")
+
+        val (_d1, h1) = cs_handle_command(d, "/sub")
+        expect(h1).to_contain("/sub list")
+        val (_d2, h2) = cs_handle_command(d, "/account help")
+        expect(h2).to_contain("/account")
+        val (_d3, a3) = cs_handle_command(d, "/account use claude-work")
+        expect(a3).to_equal("sub:switch claude-work")
+        val (_d4, bad) = cs_handle_command(d, "/sub unknown_cmd")
+        expect(bad).to_contain("unknown /sub subcommand")
+
+        val (d5, l5) = cs_handle_command(d, "/launch claude@claude-work/opus")
+        expect(l5).to_equal("launch:a1 claude@claude-work/opus")
+        expect(d5.agents.len()).to_equal(1)
+        expect(d5.agents[0].subscription_id).to_equal("claude-work")
+        val rendered = cs_render(d5, 90, 24)
+        expect(rendered).to_contain("claude-work")
+
+    it "drives agy, kimi, codex, and claude login handoffs, A2UI auth surface, and isolated smux launches":
+        val base = "/tmp/caret_sub_l4_e2e"
+        val _clean0 = dir_remove_all(base)
+        expect(dir_create_all(base)).to_equal(true)
+        val store_path = base + "/subscriptions.sdn"
+        val bin_dir = base + "/bin"
+        expect(dir_create_all(bin_dir)).to_equal(true)
+
+        cs_sub_reset_store(store_path)
+        var d = cs_dashboard_new("caret-sub-e2e")
+
+        step("create isolated subscription profiles for claude, codex, kimi, and agy")
+        val (d_a1, out_a1, _) = cs_sub_step(d, "/sub add claude-work claude " + base + "/iso/claude-work --label \"Claude Work\" --mode browser --backend isolated --browser-dir " + base + "/browser/claude-work --default")
+        d = d_a1
+        expect(out_a1).to_contain("added subscription claude-work")
+
+        val (d_a2, out_a2, _) = cs_sub_step(d, "/account add claude-pers claude " + base + "/iso/claude-pers --label \"Claude Personal\" --mode browser --backend system")
+        d = d_a2
+        expect(out_a2).to_contain("added subscription claude-pers")
+
+        val (d_a3, out_a3, _) = cs_sub_step(d, "/sub add codex-main codex " + base + "/iso/codex-main --label \"Codex Main\" --mode device")
+        d = d_a3
+        expect(out_a3).to_contain("added subscription codex-main")
+
+        val (d_a4, out_a4, _) = cs_sub_step(d, "/sub add kimi-cn kimi " + base + "/iso/kimi-cn --label \"Kimi Global\" --mode device --region global")
+        d = d_a4
+        expect(out_a4).to_contain("added subscription kimi-cn")
+
+        val (d_a5, out_a5, _) = cs_sub_step(d, "/sub add agy-corp agy " + base + "/iso/agy-corp --label \"Agy Corp\" --mode browser --backend isolated --browser-dir " + base + "/browser/agy-corp")
+        d = d_a5
+        expect(out_a5).to_contain("added subscription agy-corp")
+
+        val (d_a6, out_a6, _) = cs_sub_step(d, "/sub add codex-env codex " + base + "/iso/codex-env --label \"Codex EnvKey\" --mode api-key --api-key-env OPENAI_API_KEY")
+        d = d_a6
+        expect(out_a6).to_contain("added subscription codex-env")
+
+        expect(file_exists(store_path)).to_equal(true)
+        expect(is_dir(base + "/iso/claude-work")).to_equal(true)
+        expect(is_dir(base + "/browser/agy-corp")).to_equal(true)
+        if sosix_platform() != "windows":
+            expect(rt_file_mode(store_path) & 511).to_equal(384)
+        val raw_sdn = file_read_text(store_path)
+        expect(raw_sdn.contains("sk-")).to_equal(false)
+        expect(raw_sdn.contains("access_token")).to_equal(false)
+        expect(subscription_registry_decode_sdn_v1(raw_sdn).unwrap().profiles.len()).to_equal(6)
+
+        step("plan local and remote login environments without secrets")
+        val (d_l_claude, out_l_claude, _) = cs_sub_step(d, "/sub login claude-work --remote ops@ml-node")
+        d = d_l_claude
+        expect(out_l_claude).to_contain("login[claude-work]")
+        expect(out_l_claude).to_contain("login_argv: claude auth login --claudeai")
+        expect(out_l_claude).to_contain("browser_hook:")
+        val claude_sess = cs_login_agent_snapshot().find_session("claude-work").unwrap()
+        val claude_hook = base + "/iso/claude-work/.login_browser_url.txt.hook.sh"
+        expect(file_exists(claude_hook)).to_equal(true)
+        val oauth_with_amp = "https://claude.ai/oauth/authorize?code=true&client_id=test&state=s1"
+        if sosix_platform() != "windows":
+            val hook_run = process_run(claude_hook, [oauth_with_amp])
+            expect(hook_run.2).to_equal(0)
+            expect(file_read_text(base + "/iso/claude-work/.login_browser_url.txt").trim()).to_equal(oauth_with_amp)
+
+        step("capture oauth url, callback port, device code, and hw-key hint")
+        val (d_l_claude2, out_l_claude2, _) = cs_sub_step(d, "/sub login claude-work --output \"Listening on http://localhost:1455/auth/callback\"")
+        d = d_l_claude2
+        expect(out_l_claude2).to_contain("auth_url: http://localhost:1455/auth/callback")
+        expect(out_l_claude2).to_contain("ssh_tunnel: ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -L 1455:127.0.0.1:1455 -- ops@ml-node")
+
+        val agy_challenge = "Open https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A43210%2Fcb\nTap your FIDO2 security key (WebAuthn) to finish."
+        val (d_l_agy, out_l_agy, _) = cs_sub_step(d, "/account login agy-corp --remote dev@gpu-box-1 --output \"" + agy_challenge + "\"")
+        d = d_l_agy
+        expect(out_l_agy).to_contain("google_oauth:")
+        expect(out_l_agy).to_contain("hw_key_prompt:")
+        expect(out_l_agy).to_contain("ssh_tunnel: ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -L 43210:127.0.0.1:43210 -- dev@gpu-box-1")
+        expect(claude_sess.sub_id).to_equal("claude-work")
+
+        val (d_l_kimi, out_l_kimi, _) = cs_sub_step(d, "/sub login kimi-cn --output \"Open https://kimi.example/device and enter code K1M2-8B4C\"")
+        d = d_l_kimi
+        expect(out_l_kimi).to_contain("device_code: K1M2-8B4C")
+        expect(out_l_kimi).to_contain("login_argv: kimi login --region global")
+        val (d_in_kimi, out_in_kimi, _) = cs_sub_step(d, "/sub input kimi-cn K1M2-8B4C")
+        d = d_in_kimi
+        expect(out_in_kimi).to_contain("queued user input for kimi-cn")
+        expect(out_in_kimi).to_contain("queue_len=1")
+
+        val (d_l_codex, out_l_codex, _) = cs_sub_step(d, "/sub login codex-main --output \"Visit https://auth.openai.com/codex/device code WXYZ-9876\"")
+        d = d_l_codex
+        expect(out_l_codex).to_contain("device_code: WXYZ-9876")
+        expect(out_l_codex).to_contain("login_argv: codex login --device-auth")
+        val (d_cf_fail, out_cf_fail, _) = cs_sub_step(d, "/sub confirm codex-main --exit-code 1")
+        d = d_cf_fail
+        expect(out_cf_fail).to_contain("state=failed")
+        val (d_l_codex2, _out_l_codex2, _) = cs_sub_step(d, "/sub login codex-main --output \"Visit https://auth.openai.com/codex/device code ABCD-1234\"")
+        d = d_l_codex2
+        val (d_cf_codex, out_cf_codex, _) = cs_sub_step(d, "/sub confirm codex-main --exit-code 0")
+        d = d_cf_codex
+        expect(out_cf_codex).to_contain("state=authenticated")
+
+        val (d_cf_kimi, out_cf_kimi, _) = cs_sub_step(d, "/sub confirm kimi-cn --exit-code 0")
+        d = d_cf_kimi
+        expect(out_cf_kimi).to_contain("state=authenticated")
+
+        val (d_cf_agy, out_cf_agy, _) = cs_sub_step(d, "/sub confirm agy-corp --exit-code 0")
+        d = d_cf_agy
+        expect(out_cf_agy).to_contain("state=authenticated")
+
+        step("open isolated browser or dedicated login tunnel without shell split")
+        expect(browser_url_is_safe_v1(oauth_with_amp)).to_equal(true)
+        expect(browser_url_is_safe_v1("javascript:alert(1)")).to_equal(false)
+        expect(browser_osc8_link_v1(oauth_with_amp)).to_contain("\x1b]8;;" + oauth_with_amp + "\x1b\\")
+        val iso_browser = browser_launch_plan_with_binary_v1(
+            LoginBrowserBackendV1.IsolatedCommonBrowser,
+            oauth_with_amp,
+            base + "/browser/claude-work",
+            true,
+            "/usr/bin/chromium"
+        )
+        expect(iso_browser.argv).to_equal([
+            "/usr/bin/chromium",
+            "--user-data-dir=" + base + "/browser/claude-work",
+            "--no-first-run",
+            "--no-default-browser-check",
+            oauth_with_amp
+        ])
+        val tunnel_plan = ssh_callback_tunnel_plan_v1("dev@gpu-box-1", 43210, 43210).unwrap()
+        expect(tunnel_plan.user_command).to_equal("ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -L 43210:127.0.0.1:43210 -- dev@gpu-box-1")
+        expect(ssh_target_is_safe_v1("-oProxyCommand=evil")).to_equal(false)
+
+        step("verify A2UI auth surface mounting, sendDataModel=false, draft edit, and auth.* dispatch")
+        val (d_ui1, out_ui_json, _) = cs_sub_step(d, "/sub a2ui json")
+        d = d_ui1
+        expect(out_ui_json).to_contain("\"sendDataModel\":false")
+        expect(out_ui_json).to_contain("claude-work")
+        expect(out_ui_json).to_contain("agy-corp")
+
+        val (d_ui2, out_ui_html, _) = cs_sub_step(d, "/a2ui auth html")
+        d = d_ui2
+        expect(out_ui_html).to_contain("Caret Multi-Subscription Auth")
+        expect(out_ui_html).to_contain("claude-work")
+        expect(out_ui_html).to_contain("http://localhost:1455/auth/callback")
+        expect(out_ui_html).to_contain("ssh -N -L 127.0.0.1:1455:127.0.0.1:1455 ops@ml-node")
+
+        val (d_ui3, out_draft, _) = cs_sub_step(d, "/sub a2ui draft K1M2-8B4C")
+        d = d_ui3
+        expect(out_draft).to_contain("auth draft_seq=")
+        val auth_host = cs_auth_a2ui_host_snapshot().unwrap()
+        expect(auth_host.edit_surface_draft("caret.auth", "local_operator", "/draft/selected_sub_id", "hijack").is_err()).to_equal(true)
+
+        val (d_ui4, out_disp_sel, _) = cs_sub_step(d, "/sub a2ui dispatch auth.select claude-pers")
+        d = d_ui4
+        expect(out_disp_sel).to_contain("auth.select:claude-pers")
+        val (d_ui5, out_disp_sw, _) = cs_sub_step(d, "/sub a2ui dispatch auth.switch claude-pers")
+        d = d_ui5
+        expect(out_disp_sw).to_contain("auth.switch:claude-pers")
+        expect(cs_sub_store_snapshot().active_subscription("local", ProviderCliProviderV1.Claude).unwrap().sub_id).to_equal("claude-pers")
+
+        step("switch active subscription in cs dashboard and smux multi-launch")
+        if sosix_platform() != "windows":
+            expect(_write_mock_cli(bin_dir, "claude")).to_equal(true)
+            expect(_write_mock_cli(bin_dir, "codex")).to_equal(true)
+            expect(_write_mock_cli(bin_dir, "kimi")).to_equal(true)
+            expect(_write_mock_cli(bin_dir, "agy")).to_equal(true)
+            val prev_path = env_get("PATH") ?? ""
+            val _set_path = env_set("PATH", bin_dir + ":" + prev_path)
+
+            # Confirm claude-work via real mock `claude auth status --json` subprocess!
+            val (d_cf_cl, out_cf_cl, _) = cs_sub_step(d, "/sub confirm claude-work")
+            d = d_cf_cl
+            expect(out_cf_cl).to_contain("state=authenticated")
+
+            # Local + remote multi-subscription switching
+            val (d_sw_local, out_sw_local, _) = cs_sub_step(d, "/sub switch claude-work --scope local")
+            d = d_sw_local
+            expect(out_sw_local).to_contain("switched claude (scope=local) -> claude-work")
+
+            val (d_sw_rem, out_sw_rem, _) = cs_sub_step(d, "/sub switch claude-pers --host gpu-box-1")
+            d = d_sw_rem
+            expect(out_sw_rem).to_contain("switched claude (host=gpu-box-1) -> claude-pers")
+
+            val claude_pers_prof = cs_sub_store_snapshot().find_profile("claude-pers").unwrap()
+            val remote_cmd = remote_smux_env_command_v1(claude_pers_prof, "caret-claude-claude-pers", ["--print", "hi"]).unwrap()
+            expect(remote_cmd).to_contain("'CLAUDE_CONFIG_DIR=" + base + "/iso/claude-pers'")
+            expect(remote_cmd).to_contain("'CARET_SUB_ID=claude-pers'")
+            expect(remote_cmd).to_contain("'CARET_SMUX_SESSION=caret-claude-claude-pers'")
+
+            # Launch local isolated smux panes for all 4 CLIs via /launch and /sub open
+            val (d_l1, out_l1, _) = cs_sub_step(d, "/launch claude@claude-work --smux-session caret-claude-claude-work")
+            d = d_l1
+            expect(out_l1).to_contain("sub=claude-work")
+            expect(out_l1).to_contain("smux=caret-claude-claude-work")
+
+            val (d_l2, out_l2, _) = cs_sub_step(d, "/launch codex@codex-main")
+            d = d_l2
+            expect(out_l2).to_contain("sub=codex-main")
+            expect(out_l2).to_contain("smux=caret-codex-codex-main")
+
+            val (d_l3, out_l3, _) = cs_sub_step(d, "/launch kimi@kimi-cn")
+            d = d_l3
+            expect(out_l3).to_contain("sub=kimi-cn")
+            expect(out_l3).to_contain("smux=caret-kimi-kimi-cn")
+
+            val (d_l4, out_l4, _) = cs_sub_step(d, "/sub open agy-corp --session caret-agy-agy-corp")
+            d = d_l4
+            expect(out_l4).to_contain("opened agy-corp")
+            expect(out_l4).to_contain("smux=caret-agy-agy-corp")
+
+            expect(d.agents.len()).to_equal(4)
+            expect(d.agents[0].subscription_id).to_equal("claude-work")
+            expect(d.agents[1].subscription_id).to_equal("codex-main")
+            expect(d.agents[2].subscription_id).to_equal("kimi-cn")
+            expect(d.agents[3].subscription_id).to_equal("agy-corp")
+
+            val cap_claude = _await_pane_contains("caret-claude-claude-work", d.agents[0].pane_id, "CARET_SMUX_SESSION=caret-claude-claude-work")
+            expect(cap_claude).to_contain("CLAUDE_CONFIG_DIR=" + base + "/iso/claude-work")
+            expect(cap_claude).to_contain("CARET_SUB_ID=claude-work")
+
+            val cap_codex = _await_pane_contains("caret-codex-codex-main", d.agents[1].pane_id, "CARET_SMUX_SESSION=caret-codex-codex-main")
+            expect(cap_codex).to_contain("CODEX_HOME=" + base + "/iso/codex-main")
+            expect(cap_codex).to_contain("CLAUDE_CONFIG_DIR=unset")
+
+            val cap_kimi = _await_pane_contains("caret-kimi-kimi-cn", d.agents[2].pane_id, "CARET_SMUX_SESSION=caret-kimi-kimi-cn")
+            expect(cap_kimi).to_contain("KIMI_CODE_HOME=" + base + "/iso/kimi-cn")
+            expect(cap_kimi).to_contain("KIMI_HOME=" + base + "/iso/kimi-cn")
+            expect(cap_kimi).to_contain("HOME=" + base + "/iso/kimi-cn")
+
+            val cap_agy = _await_pane_contains("caret-agy-agy-corp", d.agents[3].pane_id, "CARET_SMUX_SESSION=caret-agy-agy-corp")
+            expect(cap_agy).to_contain("HOME=" + base + "/iso/agy-corp")
+            expect(cap_agy).to_contain("XDG_CONFIG_HOME=" + base + "/iso/agy-corp/.config")
+
+            # Verify /sub open rejects after /sub logout and profile disappears on /sub remove
+            val (d_lo, out_lo, _) = cs_sub_step(d, "/sub logout kimi-cn")
+            d = d_lo
+            expect(out_lo).to_contain("logged out kimi-cn")
+            val (d_open_denied, out_open_denied, _) = cs_sub_step(d, "/sub open kimi-cn")
+            d = d_open_denied
+            expect(out_open_denied).to_contain("login-not-authenticated:kimi-cn")
+
+            val (d_rm, out_rm, _) = cs_sub_step(d, "/sub remove codex-env")
+            d = d_rm
+            expect(out_rm).to_contain("removed subscription codex-env")
+            expect(cs_sub_store_snapshot().find_profile("codex-env").is_none()).to_equal(true)
+
+            val _reap = cs_reap_containers(d)
+            pane_cleanup_session("caret-claude-claude-work")
+            pane_cleanup_session("caret-codex-codex-main")
+            pane_cleanup_session("caret-kimi-kimi-cn")
+            pane_cleanup_session("caret-agy-agy-corp")
+            pane_cleanup_session("caret-sub-e2e")
+            val _restore_path = env_set("PATH", prev_path)
+
+        val _clean1 = dir_remove_all(base)

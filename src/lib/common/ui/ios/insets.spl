@@ -1,0 +1,284 @@
+#![allow(primitive_api)] # iOS safe-area, DPI scale, Dynamic Type, and keyboard avoidance helpers operate on integer points/pixels
+# Pure iOS SafeAreaInsets, Points/Pixels Scale, Dynamic Type & FormFactor Helpers
+#
+# Computes safe viewport bounds in both points and physical pixels (@1x/@2x/@3x),
+# models Dynamic Island / notch / home-indicator safe-area presets, applies
+# Dynamic Type font scaling, performs keyboard avoidance height adjustment,
+# and derives FormFactorProfile using profile.spl breakpoints (600/840 width,
+# 480/900 height).
+#
+# Layering invariant: ZERO I/O, ZERO SFFI/extern fn, ZERO compiler/os/gc_async_mut imports.
+
+use common.ui.ios.types.{
+    IosDisplayMetrics,
+    IosSafeAreaInsets
+}
+use common.ui.form_factor.{
+    FormFactorProfile,
+    compute_form_factor
+}
+use common.ui.viewport.{new_viewport}
+
+# Baseline iOS scale, HIG 44pt minimum touch target, and 17pt Dynamic Type Large body font.
+pub val IOS_MIN_SCALE_FACTOR: i64 = 1
+pub val IOS_MAX_SCALE_FACTOR: i64 = 3
+pub val IOS_MIN_TOUCH_PT: i64 = 44
+pub val IOS_BASE_BODY_FONT_PT: i64 = 17
+
+# Standard UIKit safe-area inset constants in logical points.
+pub val IOS_STATUS_BAR_CLASSIC_PT: i64 = 20
+pub val IOS_NOTCH_TOP_PT: i64 = 47
+pub val IOS_DYNAMIC_ISLAND_TOP_PT: i64 = 59
+pub val IOS_HOME_INDICATOR_PORTRAIT_BOTTOM_PT: i64 = 34
+pub val IOS_HOME_INDICATOR_LANDSCAPE_BOTTOM_PT: i64 = 21
+pub val IOS_IPAD_TOP_STATUS_PT: i64 = 24
+pub val IOS_IPAD_HOME_INDICATOR_BOTTOM_PT: i64 = 20
+
+# ============================================================================
+# Safe Viewport, Cutout & Dynamic Type Contracts
+# ============================================================================
+
+pub enum IosDeviceCutoutKind:
+    None
+    Notch
+    DynamicIsland
+    HomeIndicatorOnly
+
+pub enum IosDynamicTypeSize:
+    ExtraSmall
+    Small
+    Medium
+    Large
+    ExtraLarge
+    ExtraExtraLarge
+    ExtraExtraExtraLarge
+    AccessibilityMedium
+    AccessibilityLarge
+    AccessibilityExtraLarge
+    AccessibilityExtraExtraLarge
+    AccessibilityExtraExtraExtraLarge
+
+pub struct IosSafeViewport:
+    x_pt: i64
+    y_pt: i64
+    width_pt: i64
+    height_pt: i64
+    x_px: i64
+    y_px: i64
+    width_px: i64
+    height_px: i64
+    scale_factor: i64
+    scale_permille: i64
+    min_touch_pt: i64
+    keyboard_avoidance_pt: i64
+    keyboard_active: bool
+
+fn _max_i64(a: i64, b: i64) -> i64:
+    if a >= b: a else: b
+
+fn _clamp_nonneg(v: i64) -> i64:
+    if v > 0: v else: 0
+
+# ============================================================================
+# Points <-> Physical Pixels (@1x/@2x/@3x)
+# ============================================================================
+
+pub fn ios_clamp_scale_factor(scale_factor: i64) -> i64:
+    """Clamp iOS display scale factor to valid @1x/@2x/@3x bounds."""
+    if scale_factor < IOS_MIN_SCALE_FACTOR:
+        return IOS_MIN_SCALE_FACTOR
+    if scale_factor > IOS_MAX_SCALE_FACTOR:
+        return IOS_MAX_SCALE_FACTOR
+    scale_factor
+
+pub fn ios_scale_to_permille(scale_factor: i64) -> i64:
+    """Convert @1x/@2x/@3x scale factor to integer permille (1000/2000/3000)."""
+    ios_clamp_scale_factor(scale_factor) * 1000
+
+pub fn ios_points_to_pixels(points: i64, scale_factor: i64) -> i64:
+    """Convert logical UIKit points to physical pixels at @1x/@2x/@3x."""
+    points * ios_clamp_scale_factor(scale_factor)
+
+pub fn ios_pixels_to_points(pixels: i64, scale_factor: i64) -> i64:
+    """Convert physical pixels to logical UIKit points at @1x/@2x/@3x."""
+    pixels / ios_clamp_scale_factor(scale_factor)
+
+pub fn ios_metrics_width_px(metrics: IosDisplayMetrics) -> i64:
+    """Compute physical pixel width from IosDisplayMetrics."""
+    ios_points_to_pixels(_clamp_nonneg(metrics.width_pt), metrics.scale_factor)
+
+pub fn ios_metrics_height_px(metrics: IosDisplayMetrics) -> i64:
+    """Compute physical pixel height from IosDisplayMetrics."""
+    ios_points_to_pixels(_clamp_nonneg(metrics.height_pt), metrics.scale_factor)
+
+# ============================================================================
+# Dynamic Island / Notch / Home-Indicator Safe-Area & Keyboard Helpers
+# ============================================================================
+
+pub fn ios_safe_area_insets_for_device(
+    cutout: IosDeviceCutoutKind,
+    landscape: bool,
+    keyboard_bottom_pt: i64
+) -> IosSafeAreaInsets:
+    """Build standard IosSafeAreaInsets in points for notch, Dynamic Island, or iPad."""
+    val kb = _clamp_nonneg(keyboard_bottom_pt)
+    match cutout:
+        case IosDeviceCutoutKind.None:
+            IosSafeAreaInsets(
+                top: IOS_STATUS_BAR_CLASSIC_PT,
+                bottom: 0,
+                left: 0,
+                right: 0,
+                keyboard_bottom: kb
+            )
+        case IosDeviceCutoutKind.Notch:
+            if landscape:
+                return IosSafeAreaInsets(
+                    top: 0,
+                    bottom: IOS_HOME_INDICATOR_LANDSCAPE_BOTTOM_PT,
+                    left: IOS_NOTCH_TOP_PT,
+                    right: IOS_NOTCH_TOP_PT,
+                    keyboard_bottom: kb
+                )
+            IosSafeAreaInsets(
+                top: IOS_NOTCH_TOP_PT,
+                bottom: IOS_HOME_INDICATOR_PORTRAIT_BOTTOM_PT,
+                left: 0,
+                right: 0,
+                keyboard_bottom: kb
+            )
+        case IosDeviceCutoutKind.DynamicIsland:
+            if landscape:
+                return IosSafeAreaInsets(
+                    top: 0,
+                    bottom: IOS_HOME_INDICATOR_LANDSCAPE_BOTTOM_PT,
+                    left: IOS_DYNAMIC_ISLAND_TOP_PT,
+                    right: IOS_DYNAMIC_ISLAND_TOP_PT,
+                    keyboard_bottom: kb
+                )
+            IosSafeAreaInsets(
+                top: IOS_DYNAMIC_ISLAND_TOP_PT,
+                bottom: IOS_HOME_INDICATOR_PORTRAIT_BOTTOM_PT,
+                left: 0,
+                right: 0,
+                keyboard_bottom: kb
+            )
+        case IosDeviceCutoutKind.HomeIndicatorOnly:
+            IosSafeAreaInsets(
+                top: IOS_IPAD_TOP_STATUS_PT,
+                bottom: IOS_IPAD_HOME_INDICATOR_BOTTOM_PT,
+                left: 0,
+                right: 0,
+                keyboard_bottom: kb
+            )
+
+pub fn ios_insets_with_keyboard(insets: IosSafeAreaInsets, keyboard_bottom_pt: i64) -> IosSafeAreaInsets:
+    """Return a copy of IosSafeAreaInsets with updated keyboard_bottom in points."""
+    IosSafeAreaInsets(
+        top: insets.top,
+        bottom: insets.bottom,
+        left: insets.left,
+        right: insets.right,
+        keyboard_bottom: _clamp_nonneg(keyboard_bottom_pt)
+    )
+
+pub fn ios_keyboard_avoidance_offset(insets: IosSafeAreaInsets) -> i64:
+    """Return extra keyboard height in points beyond the bottom home-indicator safe area."""
+    val base_bottom = _clamp_nonneg(insets.bottom)
+    val kb_bottom = _clamp_nonneg(insets.keyboard_bottom)
+    if kb_bottom > base_bottom:
+        return kb_bottom - base_bottom
+    0
+
+pub fn ios_adjust_height_for_keyboard(
+    safe_content_height_pt: i64,
+    bottom_safe_pt: i64,
+    keyboard_height_pt: i64
+) -> i64:
+    """Adjust an already safe-area-inset height by the keyboard overlap above bottom_safe_pt."""
+    val extra_kb = _clamp_nonneg(_clamp_nonneg(keyboard_height_pt) - _clamp_nonneg(bottom_safe_pt))
+    _clamp_nonneg(_clamp_nonneg(safe_content_height_pt) - extra_kb)
+
+# ============================================================================
+# Dynamic Type Font Scaling
+# ============================================================================
+
+pub fn ios_dynamic_type_scale_permille(category: IosDynamicTypeSize) -> i64:
+    """Return UIKit Dynamic Type scale factor in permille relative to Large (1000)."""
+    match category:
+        case IosDynamicTypeSize.ExtraSmall: 820
+        case IosDynamicTypeSize.Small: 880
+        case IosDynamicTypeSize.Medium: 940
+        case IosDynamicTypeSize.Large: 1000
+        case IosDynamicTypeSize.ExtraLarge: 1120
+        case IosDynamicTypeSize.ExtraExtraLarge: 1240
+        case IosDynamicTypeSize.ExtraExtraExtraLarge: 1350
+        case IosDynamicTypeSize.AccessibilityMedium: 1650
+        case IosDynamicTypeSize.AccessibilityLarge: 1940
+        case IosDynamicTypeSize.AccessibilityExtraLarge: 2350
+        case IosDynamicTypeSize.AccessibilityExtraExtraLarge: 2760
+        case IosDynamicTypeSize.AccessibilityExtraExtraExtraLarge: 3120
+
+pub fn ios_scale_font_pt(base_pt: i64, category: IosDynamicTypeSize) -> i64:
+    """Scale a base font point size according to the active iOS Dynamic Type category."""
+    if base_pt <= 0:
+        return 0
+    val permille = ios_dynamic_type_scale_permille(category)
+    val scaled = (base_pt * permille + 500) / 1000
+    if scaled < 1: 1 else: scaled
+
+pub fn ios_dynamic_type_is_accessibility(category: IosDynamicTypeSize) -> bool:
+    """True for accessibility-tier Dynamic Type sizes (AMedium through AXXXLarge)."""
+    match category:
+        case IosDynamicTypeSize.AccessibilityMedium: true
+        case IosDynamicTypeSize.AccessibilityLarge: true
+        case IosDynamicTypeSize.AccessibilityExtraLarge: true
+        case IosDynamicTypeSize.AccessibilityExtraExtraLarge: true
+        case IosDynamicTypeSize.AccessibilityExtraExtraExtraLarge: true
+        case _: false
+
+# ============================================================================
+# FormFactor & Safe Viewport Computation
+# ============================================================================
+
+pub fn ios_form_factor(metrics: IosDisplayMetrics) -> FormFactorProfile:
+    """Compute iOS FormFactorProfile in logical points using profile.spl breakpoints (600/840 width, 480/900 height)."""
+    val w_pt = _clamp_nonneg(metrics.width_pt)
+    val h_pt = _clamp_nonneg(metrics.height_pt)
+    val scale_permille = ios_scale_to_permille(metrics.scale_factor)
+    val vp = new_viewport(w_pt as i32, h_pt as i32, "ios")
+    compute_form_factor(vp, "ios", true, scale_permille as i32)
+
+pub fn compute_safe_viewport(metrics: IosDisplayMetrics, insets: IosSafeAreaInsets) -> IosSafeViewport:
+    """Compute safe content viewport in points and physical pixels after Dynamic Island, home indicator, and keyboard avoidance."""
+    val left_pt = _clamp_nonneg(insets.left)
+    val right_pt = _clamp_nonneg(insets.right)
+    val top_pt = _clamp_nonneg(insets.top)
+    val base_bottom_pt = _clamp_nonneg(insets.bottom)
+    val kb_bottom_pt = _clamp_nonneg(insets.keyboard_bottom)
+    val effective_bottom_pt = _max_i64(base_bottom_pt, kb_bottom_pt)
+
+    val keyboard_active = kb_bottom_pt > base_bottom_pt
+    val keyboard_avoidance_pt = if keyboard_active: kb_bottom_pt - base_bottom_pt else: 0
+
+    val width_pt = _clamp_nonneg(_clamp_nonneg(metrics.width_pt) - left_pt - right_pt)
+    val height_pt = _clamp_nonneg(_clamp_nonneg(metrics.height_pt) - top_pt - effective_bottom_pt)
+
+    val scale = ios_clamp_scale_factor(metrics.scale_factor)
+    val scale_permille = ios_scale_to_permille(scale)
+
+    IosSafeViewport(
+        x_pt: left_pt,
+        y_pt: top_pt,
+        width_pt: width_pt,
+        height_pt: height_pt,
+        x_px: ios_points_to_pixels(left_pt, scale),
+        y_px: ios_points_to_pixels(top_pt, scale),
+        width_px: ios_points_to_pixels(width_pt, scale),
+        height_px: ios_points_to_pixels(height_pt, scale),
+        scale_factor: scale,
+        scale_permille: scale_permille,
+        min_touch_pt: IOS_MIN_TOUCH_PT,
+        keyboard_avoidance_pt: keyboard_avoidance_pt,
+        keyboard_active: keyboard_active
+    )

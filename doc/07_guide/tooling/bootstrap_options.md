@@ -1,12 +1,13 @@
 # Bootstrap options, shard knobs and cache protocol state
 
 Dated 2026-10-25 against `release/1.0.0`, reconciled 2026-11-22 for the unified
-Phase 3 / Phase 4 build architecture. Each item names the PR or file it was
-checked against:
+Phase 3 / Phase 4 build architecture. Stage 3 route notes updated 2026-11-29.
 
-- **Bootstrap scripts (`scripts/bootstrap/build-phase3-phase4.sh`, `.bat`, and `config/bootstrap.sdn`):**
+- **Shared Phase 3/4 builder (`scripts/bootstrap/build-phase3-phase4.sh` and `.bat`):**
   **`--compile-mode=shard` is DEFAULT** (`SIMPLE_FILE_WORKERS=0`, `SIMPLE_HIR_SHARDING=1`,
   `SIMPLE_MIR_SHARDING=1`); **`--compile-mode=file` is optional** (`SIMPLE_FILE_WORKERS=1`).
+- **Tracked Stage 3 route:** `config/bootstrap.sdn` sets `stage3_file_workers: 1` for the native Stage 3
+  path in `bootstrap-from-scratch.sh` and `resume-stage3-from-admitted.sh`.
 - **Standalone direct `simple native-build` (outside bootstrap scripts):** when
   `SIMPLE_FILE_WORKERS` is left unset in the environment, the internal driver constant
   `NATIVE_PER_FILE_PIPELINE_DEFAULT_V1 = "1"` (2026-11-04) selects the per-file worker
@@ -32,8 +33,6 @@ See [phase3_phase4_shared_build.md](phase3_phase4_shared_build.md) for complete 
 
 ## Standalone `native-build` driver mode: file-based src → obj + library link (historical 2026-11-04 note; bootstrap scripts default to `--compile-mode=shard`)
 
-> **Reconciliation note (2026-11-22):** `build-phase3-phase4.sh` and `config/bootstrap.sdn` (`stage3_file_workers: 0`) default Phase 3/4 bootstrap builds to `--compile-mode=shard` (`SIMPLE_FILE_WORKERS=0`), with `--compile-mode=file` (`SIMPLE_FILE_WORKERS=1`) available as an explicit option. The `NATIVE_PER_FILE_PIPELINE_DEFAULT_V1 = "1"` constant below applies only when invoking standalone `simple native-build` directly with `SIMPLE_FILE_WORKERS` unset.
-
 - **Standalone driver default (no flag, no env, outside bootstrap scripts):** each source file goes src → obj in ONE
   process (parse → HIR → MIR → object, like cc1) via the per-file worker
   pool; objects are then linked into the binary. Selected by
@@ -53,14 +52,11 @@ See [phase3_phase4_shared_build.md](phase3_phase4_shared_build.md) for complete 
   non-default mode passes the option at its own call site with a comment
   saying why (note: historical `scripts/bootstrap/p3-entry-groups.shs` is now
   deprecated and delegates migration instructions to `build-phase3-phase4.sh`).
-- **Exception (2026-11-13, owner request): Stage 3 route in tracked config.**
-  While the per-file route still fails on importing units (bug #8504 layers
-  2-3; layer 1 fixed by #8746), `config/bootstrap.sdn` sets
-  `stage3_file_workers: 0`. Precedence: non-empty `SIMPLE_FILE_WORKERS` env >
-  that key > compiler default. Read by `resume-stage3-from-admitted.sh` and
-  the `bootstrap-from-scratch.sh` Stage 3 (`bootstrap_select_stage3_file_workers`,
-  `scripts/bootstrap/bootstrap-jobs.shs`). It is in git so a clean clone
-  behaves like the owner's runs; delete the key once per-file builds Stage 3.
+- **Tracked Stage 3 route:** `bootstrap_select_stage3_file_workers` in
+  `scripts/bootstrap/bootstrap-jobs.shs` checks non-empty `SIMPLE_FILE_WORKERS`,
+  then host config, then `config/bootstrap.sdn`, then leaves the choice to the
+  compiler. The tracked value is `1` (per-file). Set `SIMPLE_FILE_WORKERS=0`
+  to select the two-pass route for a single native Stage 3 invocation.
 - **Gap (not yet default):** per-package/per-layer library archives
   (`.a`) linked into the binary. Today the pool's per-module objects are
   linked from the sealed ledger in one link; package archives exist only on
@@ -237,13 +233,13 @@ Detail and open items:
 
 ### Repo-tracked bootstrap settings (`config/bootstrap.sdn`)
 
-Precedence for every key: CLI flag (where one exists) > env > config > built-in default.
+For `stage3_file_workers`, the native Stage 3 selectors check the environment, host configuration, tracked configuration, then the compiler default. The shared builder resolves its compile mode from `--compile-mode`, `SIMPLE_P3_COMPILE_MODE`, then its shard default.
 
 | Key | Env override | Meaning |
 |---|---|---|
 | `jobs` | `--jobs`, `SIMPLE_NATIVE_BUILD_THREADS` | Build parallelism (`bootstrap-jobs.shs`) |
 | `compiler`, `compiler_release` | `SIMPLE_BOOTSTRAP_COMPILER` | Next-phase compiler (`resolve-bootstrap-compiler.shs`) |
-| `stage3_file_workers` | `SIMPLE_FILE_WORKERS` | Stage 3 route: `0` two-pass phase route (pinned, bug #8504), `1` per-file; absent = compiler default |
+| `stage3_file_workers` | `SIMPLE_FILE_WORKERS` | Stage 3 route: `0` two-pass phase route, `1` per-file (tracked value). If unset at every level, the compiler chooses. |
 
 ### Host settings (`config/host/<hostname>.sdn`, 2026-11-22)
 
@@ -322,7 +318,7 @@ See `doc/08_tracking/bug/hir_cache_selfcheck_nil_in_non_optional_scalar_2026-10-
 Target design: `doc/05_design/compiler/incremental_build/src_based_tldr_build_v1.md`.
 Landed pieces: FileFiber v1 per-file read + TLDR publish (#4453), single-flight
 leaders (#4441), and #4525, which makes per-module lowering the standalone driver default
-(while `scripts/bootstrap/build-phase3-phase4.sh` and `config/bootstrap.sdn` set `--compile-mode=shard` / `SIMPLE_FILE_WORKERS=0` by default and expose per-file workers via `--compile-mode=file`).
+(the shared `scripts/bootstrap/build-phase3-phase4.sh` builder defaults to `--compile-mode=shard` and exposes per-file workers via `--compile-mode=file`).
 
 - `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1` is the only way into the whole-program
   bootstrap-fixed lane (one MirLowering over the closure, flat MIR passes

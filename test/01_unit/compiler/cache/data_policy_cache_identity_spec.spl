@@ -1,0 +1,70 @@
+"""
+## Purpose and audience
+Verifies data-policy cache identity separation (semantic vs physical layout vs
+instrumentation), incomplete `.rr`/corrupt/stale generation fail-closed admission,
+and fresh ownership rebinding on duplicate loads.
+Category: Compiler / Cache Identity.
+"""
+# @cover src/compiler/00.common/cache_contract/data_policy_cache_identity_v1.spl
+# @req REQ-CACHE-01 REQ-CACHE-02 REQ-CACHE-03 REQ-CACHE-04 REQ-CACHE-05 REQ-CACHE-06 REQ-CACHE-07 REQ-CACHE-08 REQ-CACHE-09
+
+use std.spec.*
+use compiler.common.cache_contract.data_policy_cache_identity_v1.*
+
+describe "data-policy cache identity and artifact admission":
+    it "separates semantic, physical layout, and instrumentation digests cleanly":
+        # @req REQ-CACHE-01 REQ-CACHE-02 REQ-CACHE-03
+        step("Compare keys across semantic edit, layout switch, and XRay toggle")
+        val base = data_policy_cache_key_v1("sch1", "exp1", "aos", "linear", false, "", 1)
+        val layout_changed = data_policy_cache_key_v1("sch1", "exp1", "soa", "hash", false, "", 1)
+        val xray_on = data_policy_cache_key_v1("sch1", "exp1", "aos", "linear", true, "x86_64-v1", 2)
+        val sem_changed = data_policy_cache_key_v1("sch2", "exp1", "aos", "linear", false, "", 1)
+
+        expect(layout_changed.semantic_digest).to_equal(base.semantic_digest)
+        expect(layout_changed.physical_digest == base.physical_digest).to_equal(false)
+        expect(layout_changed.combined_cache_key == base.combined_cache_key).to_equal(false)
+
+        expect(xray_on.semantic_digest).to_equal(base.semantic_digest)
+        expect(xray_on.instrumentation_digest == base.instrumentation_digest).to_equal(false)
+        expect(xray_on.combined_cache_key == base.combined_cache_key).to_equal(false)
+
+        expect(sem_changed.semantic_digest == base.semantic_digest).to_equal(false)
+        expect(sem_changed.physical_digest == base.physical_digest).to_equal(false)
+
+    it "fails closed on incomplete rr, corruption, wrong snapshot, and replayed generations":
+        # @req REQ-CACHE-04 REQ-CACHE-05 REQ-CACHE-06 REQ-CACHE-07 REQ-CACHE-08 REQ-CACHE-09
+        step("Admit valid artifact twice for distinct owners, then verify all refusal gates")
+        val key = data_policy_cache_key_v1("sch1", "exp1", "soa", "hash", false, "", 1)
+        val good = DataPolicyArtifactScopeV1(
+            contract_version: DATA_POLICY_CACHE_CONTRACT_V1,
+            snapshot_id: "snap-42",
+            artifact_digest: key.combined_cache_key,
+            rr_complete: true,
+            corrupt: false,
+            generation: 5
+        )
+        val load1 = data_policy_cache_admit_v1(key, "snap-42", 5, good)
+        val load2 = data_policy_cache_admit_v1(key, "snap-42", 5, good)
+        expect(load1.admitted).to_equal(true)
+        expect(load2.admitted).to_equal(true)
+        expect(load2.owner_instance_id > load1.owner_instance_id).to_equal(true)
+
+        val incomplete_rr = DataPolicyArtifactScopeV1(
+            contract_version: 1, snapshot_id: "snap-42", artifact_digest: key.combined_cache_key,
+            rr_complete: false, corrupt: false, generation: 5)
+        expect(data_policy_cache_admit_v1(key, "snap-42", 5, incomplete_rr).reason).to_equal("incomplete-rr-requires-rebuild")
+
+        val corrupt = DataPolicyArtifactScopeV1(
+            contract_version: 1, snapshot_id: "snap-42", artifact_digest: key.combined_cache_key,
+            rr_complete: true, corrupt: true, generation: 5)
+        expect(data_policy_cache_admit_v1(key, "snap-42", 5, corrupt).reason).to_equal("corrupt-artifact-rejected")
+
+        val wrong_snap = DataPolicyArtifactScopeV1(
+            contract_version: 1, snapshot_id: "snap-old", artifact_digest: key.combined_cache_key,
+            rr_complete: true, corrupt: false, generation: 5)
+        expect(data_policy_cache_admit_v1(key, "snap-42", 5, wrong_snap).reason).to_equal("wrong-snapshot-reference")
+
+        val replayed = DataPolicyArtifactScopeV1(
+            contract_version: 1, snapshot_id: "snap-42", artifact_digest: key.combined_cache_key,
+            rr_complete: true, corrupt: false, generation: 4)
+        expect(data_policy_cache_admit_v1(key, "snap-42", 5, replayed).reason).to_equal("replayed-generation-rejected")

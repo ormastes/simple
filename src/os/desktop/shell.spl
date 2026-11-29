@@ -53,9 +53,14 @@ use os.compositor.app_content.{app_state_new}
 use os.desktop.app_manifest.{AppManifest, load_app_manifests, search_apps}
 use nogc_sync_mut.ui.theme_package.{default_theme_id}
 use os.services.wm.wm_service.{WmService, WmAction}
-use common.window_protocol.geometry.{WindowId, ProcessId, Point, Size, Rect, KeyCode, Modifiers}
+use common.window_protocol.geometry.{WindowId, Px, ProcessId, Point, Size, Rect, KeyCode, Modifiers}
 use common.window_protocol.window_protocol.{WM_STATUS_ERROR, WmInputEvent}
+use common.window_protocol.compositor_methods.{COMP_RESIZE_EVENT}
 use common.window_protocol.input_translator.{ascii_code_for_key, pointer_to_wm_mouse_event}
+use os.userlib.ipc_protocol.{COMP_CLOSE_REQUEST, COMP_FOCUS_CHANGED}
+use os.userlib.syscall_raw.{syscall}
+use os.desktop.app_switcher.{AppSwitcher, AppCard}
+use os.desktop.notification_center.{NotificationCenter, Notification}
 use os.services.launcher.launcher.{
     launcher_init, launcher_launch, launcher_shortcut_dispatch, launcher_register, launcher_terminate,
     launcher_get_app_name, launcher_get_process_app_index, launcher_get_process_app_id_for_pid,
@@ -285,6 +290,15 @@ fn _materialize_launch_fallback(shell: DesktopShell, name: text, pid: u64, app_i
 # Desktop Shell
 # ============================================================================
 
+@allow(primitive_api) # wire-level outbound WM IPC trace record matching COMP_* payload fields
+pub struct ShellOutboundWmEvent:
+    method: u32
+    window_id: u64
+    owner_port: u64
+    focused: bool
+    width: i32
+    height: i32
+
 class DesktopShell:
     """Desktop environment providing taskbar, app launcher, and window list.
 
@@ -321,6 +335,15 @@ class DesktopShell:
     # Opaque scalar into the bounded architecture-owned ingress registry.
     # Common shell stores neither trait/class state nor hardware callbacks.
     baremetal_input_handle: i64
+    app_switcher: AppSwitcher
+    notification_center: NotificationCenter
+    last_focused_window_id: u64
+    tracked_window_ids: [u64]
+    tracked_owner_ports: [u64]
+    tracked_process_ids: [u64]
+    tracked_widths: [i32]
+    tracked_heights: [i32]
+    outbound_wm_events: [ShellOutboundWmEvent]
 
 impl DesktopShell:
 
@@ -378,7 +401,21 @@ impl DesktopShell:
             baremetal_web_caches: [],
             last_rendered_scene_revision: 0,
             last_rendered_taskbar_revision: 0,
-            baremetal_input_handle: 0
+            baremetal_input_handle: 0,
+            app_switcher: AppSwitcher.create(
+                Px(value: compositor.screen_width),
+                Px(value: compositor.screen_height)
+            ),
+            notification_center: NotificationCenter.create(
+                Px(value: compositor.screen_width)
+            ),
+            last_focused_window_id: 0u64,
+            tracked_window_ids: [],
+            tracked_owner_ports: [],
+            tracked_process_ids: [],
+            tracked_widths: [],
+            tracked_heights: [],
+            outbound_wm_events: []
         )
 
     me install_baremetal_event_poller(poll_event: fn() -> HostInputEvent?):

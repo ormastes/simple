@@ -1,0 +1,256 @@
+# @cover src/app/ui.ios_metal/backend.spl 80%
+# @cover src/app/ui.ios_metal/native_bridge.spl 80%
+# @cover src/app/ui.ios_metal/app.spl 80%
+# @cover src/app/ui/backend_factory.spl 80%
+# @tag: integration, ui, ios, metal
+
+"""
+# iOS Pure-Simple Metal Host Integration Specification
+
+Verifies `IosMetalBackend` (`RenderBackend` + `ScreenHost`), `backend_factory`
+selection (`"ios_metal"`), `IosNativeBridge` UIKit/`MTKView` event translation,
+`DrawIrV3Scene` presentation, `CADisplayLink` frame pacing, Dynamic Island
+safe-area insets, and honest `IosSurfaceProvenance` reporting on Linux hosts.
+"""
+
+use std.spec.{describe, context, it, expect, step}
+use common.ui.ios.{
+    IOS_EXTERNAL_SURFACE_KIND,
+    IOS_DYNAMIC_ISLAND_TOP_PT,
+    IOS_HOME_INDICATOR_PORTRAIT_BOTTOM_PT,
+    IosDeviceCutoutKind,
+    IosDisplayMetrics,
+    IosGestureKind,
+    IosImeEvent,
+    IosLifecycleEvent,
+    IosLifecycleState,
+    IosMetalPresentationMode,
+    IosSafeAreaInsets,
+    IosScenePhase,
+    IosSurfaceProvenance,
+    IosTouchPhase,
+    compute_safe_viewport,
+    ios_provenance_label,
+    ios_safe_area_insets_for_device,
+    ios_surface_descriptor_new,
+    ios_surface_is_native,
+    ios_touch_point_new
+}
+use common.ui.capability.{Capability, has_capability}
+use common.ui.draw_ir_v3.{
+    DRAW_IR_V3_FLAG_NONE,
+    DRAW_IR_V3_KIND_RECT,
+    DRAW_IR_V3_NO_ID,
+    DrawIrV3Scene,
+    draw_ir_v3_command,
+    draw_ir_v3_empty_scene,
+    draw_ir_v3_geometry_append,
+    draw_ir_v3_paint_append,
+    draw_ir_v3_scene_push_command
+}
+use common.ui.host_input_event.{HostInputEvent, host_pointer_down}
+use common.ui.widget.{UIEvent, UIState, UITree}
+use common.ui.builder.{panel, label, button}
+use app.ui.backend_factory.{create_backend}
+use app.ui.ios_metal.{
+    IosMetalApp,
+    IosMetalBackend,
+    IosNativeBridge,
+    IosNativeEvent,
+    IosScriptedHostHarness,
+    ios_script_parse
+}
+use std.nogc_sync_mut.env.platform.{is_apple_metal_platform}
+use std.nogc_sync_mut.gpu.metal_ios.{
+    CA_DISPLAY_LINK_DEFAULT_HZ,
+    CA_DISPLAY_LINK_PROMOTION_HZ,
+    ca_display_link_pacing_new,
+    ca_display_link_step
+}
+
+fn make_ios_test_ui_state() -> UIState:
+    val root = panel("ios-host-root", "iOS Metal Host Spec", [
+        label("ios-host-lbl", "Metal Integration"),
+        button("ios-host-btn", "Tap Me", "tap_action")
+    ])
+    val tree = UITree.new(root).with_theme("glass_dark")
+    UIState.new(tree)
+
+fn make_ios_v3_rect_scene() -> DrawIrV3Scene:
+    var scene = draw_ir_v3_empty_scene(1u32, 1u32)
+    scene.geometry = draw_ir_v3_geometry_append(scene.geometry, 0, 0, 160, 120, 0)
+    scene.geometry = draw_ir_v3_geometry_append(scene.geometry, 12, 12, 96, 40, 4)
+    scene.paint = draw_ir_v3_paint_append(scene.paint, 0xff161b26u32, 0u32, 0, 1000, 0u16)
+    scene.paint = draw_ir_v3_paint_append(scene.paint, 0xff0a84ffu32, 0u32, 0, 1000, 0u16)
+    val cmd0 = draw_ir_v3_command(
+        DRAW_IR_V3_KIND_RECT, DRAW_IR_V3_FLAG_NONE, 1u32, 1u32, DRAW_IR_V3_NO_ID,
+        0u32, 0u32, DRAW_IR_V3_NO_ID, DRAW_IR_V3_NO_ID, DRAW_IR_V3_NO_ID,
+        DRAW_IR_V3_NO_ID, DRAW_IR_V3_NO_ID, DRAW_IR_V3_NO_ID
+    )
+    val cmd1 = draw_ir_v3_command(
+        DRAW_IR_V3_KIND_RECT, DRAW_IR_V3_FLAG_NONE, 2u32, 1u32, 1u32,
+        1u32, 1u32, DRAW_IR_V3_NO_ID, DRAW_IR_V3_NO_ID, DRAW_IR_V3_NO_ID,
+        DRAW_IR_V3_NO_ID, DRAW_IR_V3_NO_ID, DRAW_IR_V3_NO_ID
+    )
+    scene = draw_ir_v3_scene_push_command(scene, cmd0)
+    draw_ir_v3_scene_push_command(scene, cmd1)
+
+fn linux_ios_provenance_honest(prov: IosSurfaceProvenance, native_metal_executed: bool) -> bool:
+    if not is_apple_metal_platform():
+        return (prov == IosSurfaceProvenance.HostSimulatedNoMetal and
+                not native_metal_executed and
+                not ios_surface_is_native(prov) and
+                ios_provenance_label(prov) == "host-simulated-no-metal")
+    ios_surface_is_native(prov) or prov == IosSurfaceProvenance.HostSimulatedNoMetal
+
+describe "IosMetalBackend RenderBackend and ScreenHost integration":
+
+    context "backend_factory registration and capabilities":
+        it "selects ios_metal mode cleanly and reports touch capabilities":
+            step("Create ios_metal backend through backend_factory")
+            val res = create_backend("ios_metal", 0)
+            expect(res.is_ok()).to_equal(true)
+            val backend = res.unwrap()
+            expect(backend.backend_name()).to_equal("ios_metal")
+            expect(backend.supports_touch()).to_equal(true)
+            expect(backend.supports_color()).to_equal(true)
+            expect(backend.supports_images()).to_equal(true)
+            expect(backend.supports_mouse()).to_equal(false)
+            val caps = backend.capabilities()
+            expect(has_capability(caps, Capability.Touch)).to_equal(true)
+            expect(has_capability(caps, Capability.Color)).to_equal(true)
+            expect(has_capability(caps, Capability.Images)).to_equal(true)
+            expect(has_capability(caps, Capability.ImeCompose)).to_equal(true)
+            backend.shutdown()
+
+    context "RenderBackend and ScreenHost rendering with honest provenance":
+        it "initializes, renders UIState and HTML, presents DrawIrV3Scene, and enforces honest Linux provenance":
+            step("Open IosMetalBackend at 160x120")
+            val opened = IosMetalBackend.open(160, 120, true)
+            expect(opened.is_ok()).to_equal(true)
+            var backend = opened.unwrap()
+            expect(backend.host_name()).to_equal("ios_metal")
+            expect(IOS_EXTERNAL_SURFACE_KIND).to_equal(3)
+            val sz = backend.size()
+            expect(sz.0).to_equal(160)
+            expect(sz.1).to_equal(120)
+
+            step("Render UIState via RenderBackend.render and render_html")
+            val state = make_ios_test_ui_state()
+            val html = backend.render_html(state)
+            expect(html).to_contain("iOS Metal Host Spec")
+            expect(backend.render(state).is_ok()).to_equal(true)
+            expect(backend.render_count()).to_equal(1)
+
+            val r1_opt = backend.last_frame_receipt()
+            expect(r1_opt.is_some()).to_equal(true)
+            val r1 = r1_opt.unwrap()
+            expect(r1.non_empty).to_equal(true)
+            expect(r1.checksum > 0u64).to_equal(true)
+            expect(linux_ios_provenance_honest(r1.provenance, r1.native_metal_executed)).to_equal(true)
+            if not is_apple_metal_platform():
+                expect(r1.provenance == IosSurfaceProvenance.NativeMetalDisplay).to_equal(false)
+                expect(r1.provenance == IosSurfaceProvenance.SimulatorMetalDisplay).to_equal(false)
+
+            step("Present DrawIrV3Scene via ScreenHost.present_scene")
+            val scene = make_ios_v3_rect_scene()
+            expect(backend.present_scene(scene)).to_equal(true)
+            expect(backend.render_count()).to_equal(2)
+            expect(backend.read_pixels().len().to_i64()).to_equal(160 * 120)
+            expect(backend.pixel_checksum() > 0u64).to_equal(true)
+
+            step("Inject UIEvent and HostInputEvent and drain queues")
+            backend.inject_event(UIEvent.TouchPress(x: 24, y: 32))
+            val polled_ui = backend.poll_event(0)
+            expect(polled_ui.is_some()).to_equal(true)
+            val polled_host = backend.poll_input()
+            expect(polled_host.is_some()).to_equal(true)
+            backend.inject_host_input(host_pointer_down(10, 20, 1))
+            expect(backend.poll_input().is_some()).to_equal(true)
+            expect(backend.poll_input().is_none()).to_equal(true)
+
+            backend.shutdown()
+
+    context "CADisplayLink pacing and Dynamic Island safe-area insets":
+        it "tracks CADisplayLink 60Hz/120Hz frame pacing and Dynamic Island + keyboard insets":
+            step("Verify Dynamic Island insets and @3x safe viewport calculation")
+            val di_insets = ios_safe_area_insets_for_device(IosDeviceCutoutKind.DynamicIsland, false, 300)
+            expect(di_insets.top).to_equal(IOS_DYNAMIC_ISLAND_TOP_PT)
+            expect(di_insets.bottom).to_equal(IOS_HOME_INDICATOR_PORTRAIT_BOTTOM_PT)
+            expect(di_insets.keyboard_bottom).to_equal(300)
+
+            val metrics = IosDisplayMetrics(width_pt: 390, height_pt: 844, scale_factor: 3, refresh_hz: 120)
+            val svp = compute_safe_viewport(metrics, di_insets)
+            expect(svp.x_pt).to_equal(0)
+            expect(svp.y_pt).to_equal(59)
+            expect(svp.width_pt).to_equal(390)
+            expect(svp.height_pt).to_equal(844 - 59 - 300)
+            expect(svp.scale_factor).to_equal(3)
+            expect(svp.width_px).to_equal(1170)
+            expect(svp.keyboard_active).to_equal(true)
+            expect(svp.keyboard_avoidance_pt).to_equal(266)
+
+            step("Verify CADisplayLink 60Hz and 120Hz ProMotion stepping")
+            var p60 = ca_display_link_pacing_new(CA_DISPLAY_LINK_DEFAULT_HZ, true)
+            val (p60_1, emit1) = ca_display_link_step(p60, 16666666)
+            expect(emit1).to_equal(true)
+            val (p60_early, emit_early) = ca_display_link_step(p60_1, 20000000)
+            expect(emit_early).to_equal(false)
+            val (p60_2, emit2) = ca_display_link_step(p60_early, 50000000)
+            expect(emit2).to_equal(true)
+            expect(p60_2.missed_vsync_count).to_equal(1)
+
+            val p120 = ca_display_link_pacing_new(CA_DISPLAY_LINK_PROMOTION_HZ, true)
+            expect(p120.frame_interval_ns).to_equal(8333333)
+
+    context "IosNativeBridge and scripted harness":
+        it "dispatches UIKit lifecycle, UITouch gestures, UIKey HID, UITextInput IME, and scripts":
+            step("Enqueue UIKit/MTKView lifecycle and input callbacks")
+            var harness = IosScriptedHostHarness.new()
+            harness.bridge.will_finish_launching()
+            harness.bridge.did_finish_launching()
+            harness.bridge.did_become_active()
+            harness.bridge.on_mtk_view_attached(4096, 160, 120, 1, IosMetalPresentationMode.MtkView)
+            harness.bridge.on_safe_area_insets_changed(59, 34, 0, 0, 0)
+            harness.bridge.on_touches([ios_touch_point_new(1, 80, 60, IosTouchPhase.Began, 500)], 100)
+            harness.bridge.on_touches([ios_touch_point_new(1, 82, 61, IosTouchPhase.Ended, 0)], 150)
+            harness.bridge.on_key(40, true)
+            harness.bridge.on_ime(IosImeEvent.InsertText(text_val: "mtl"))
+            harness.bridge.on_display_link_tick(16666666)
+
+            val events = harness.bridge.drain_events()
+            expect(events.len()).to_equal(10)
+
+            var saw_tap = false
+            var saw_enter = false
+            var saw_commit = false
+            var saw_dl = false
+            for ev in events:
+                val res = harness.bridge.dispatch_event(ev)
+                if res.display_link_emit:
+                    saw_dl = true
+                for g in res.gestures:
+                    if g == IosGestureKind.Tap:
+                        saw_tap = true
+                for uev in res.ui_events:
+                    match uev:
+                        case UIEvent.KeyPress(k):
+                            if k == "enter":
+                                saw_enter = true
+                        case UIEvent.CompositionCommit(t):
+                            if t == "mtl":
+                                saw_commit = true
+                        case _:
+                            pass_do_nothing
+
+            expect(harness.bridge.lifecycle.state).to_equal(IosLifecycleState.Active)
+            expect(harness.bridge.lifecycle.can_render()).to_equal(true)
+            expect(harness.bridge.tick_count).to_equal(1)
+            expect(saw_dl).to_equal(true)
+            expect(saw_tap).to_equal(true)
+            expect(saw_enter).to_equal(true)
+            expect(saw_commit).to_equal(true)
+
+            step("Parse deterministic text script via ios_script_parse")
+            val parsed = ios_script_parse("will_launch;launch;active;surface:attach:10:160:120:1:mtk;ime:insert:ok;tick:16666666;terminate")
+            expect(parsed.len()).to_equal(7)

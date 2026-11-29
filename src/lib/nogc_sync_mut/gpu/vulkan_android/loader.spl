@@ -1,0 +1,274 @@
+#![allow(primitive_api)] # Exposes dynamic libvulkan.so candidate probe and resolved WSI symbol addresses
+# Pure-Simple Dynamic libvulkan.so Loader & WSI Symbol Probe
+#
+# Resolves Android Vulkan loader candidates and probes WSI entry points via
+# std.nogc_sync_mut.sffi.dynamic without fabricating handles when absent.
+#
+# Layering invariant: no gc_async_mut, compiler, or app imports.
+
+use std.nogc_sync_mut.sffi.dynamic.{DynLib, spl_dlsym}
+
+pub fn android_vulkan_library_candidates() -> [text]:
+    """Return ordered Vulkan shared library candidates for Android and Linux host runners."""
+    ["/system/lib64/libvulkan.so", "/system/lib/libvulkan.so", "libvulkan.so", "libvulkan.so.1"]
+
+pub fn android_vulkan_wsi_symbol_names() -> [text]:
+    """Return canonical Vulkan core + WSI entry point names probed by the loader."""
+    [
+        "vkCreateInstance",
+        "vkDestroyInstance",
+        "vkGetInstanceProcAddr",
+        "vkGetDeviceProcAddr",
+        "vkCreateAndroidSurfaceKHR",
+        "vkCreateHeadlessSurfaceEXT",
+        "vkDestroySurfaceKHR",
+        "vkGetPhysicalDeviceSurfaceCapabilitiesKHR",
+        "vkGetPhysicalDeviceSurfaceFormatsKHR",
+        "vkGetPhysicalDeviceSurfacePresentModesKHR",
+        "vkCreateSwapchainKHR",
+        "vkDestroySwapchainKHR",
+        "vkGetSwapchainImagesKHR",
+        "vkAcquireNextImageKHR",
+        "vkQueuePresentKHR"
+    ]
+
+pub struct AndroidVulkanLoaderProbe:
+    available: bool
+    library_path: text
+    handle: i64
+    error: text
+    vk_create_instance: i64
+    vk_destroy_instance: i64
+    vk_get_instance_proc_addr: i64
+    vk_get_device_proc_addr: i64
+    vk_create_android_surface_khr: i64
+    vk_create_headless_surface_ext: i64
+    vk_destroy_surface_khr: i64
+    vk_get_physical_device_surface_capabilities_khr: i64
+    vk_get_physical_device_surface_formats_khr: i64
+    vk_get_physical_device_surface_present_modes_khr: i64
+    vk_create_swapchain_khr: i64
+    vk_destroy_swapchain_khr: i64
+    vk_get_swapchain_images_khr: i64
+    vk_acquire_next_image_khr: i64
+    vk_queue_present_khr: i64
+    resolved_count: i64
+
+fn _empty_probe(library_path: text, error: text) -> AndroidVulkanLoaderProbe:
+    AndroidVulkanLoaderProbe(
+        available: false,
+        library_path: library_path,
+        handle: 0,
+        error: error,
+        vk_create_instance: 0,
+        vk_destroy_instance: 0,
+        vk_get_instance_proc_addr: 0,
+        vk_get_device_proc_addr: 0,
+        vk_create_android_surface_khr: 0,
+        vk_create_headless_surface_ext: 0,
+        vk_destroy_surface_khr: 0,
+        vk_get_physical_device_surface_capabilities_khr: 0,
+        vk_get_physical_device_surface_formats_khr: 0,
+        vk_get_physical_device_surface_present_modes_khr: 0,
+        vk_create_swapchain_khr: 0,
+        vk_destroy_swapchain_khr: 0,
+        vk_get_swapchain_images_khr: 0,
+        vk_acquire_next_image_khr: 0,
+        vk_queue_present_khr: 0,
+        resolved_count: 0
+    )
+
+fn _is_ascii_digits(s: text) -> bool:
+    if s == "":
+        return false
+    var i: i64 = 0
+    while i < s.len():
+        val ch = s[i]
+        if ch < "0" or ch > "9":
+            return false
+        i = i + 1
+    true
+
+fn _parse_nonneg_i64(s: text) -> i64:
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < s.len():
+        val ch = s[i]
+        val d = if ch == "0": 0
+            elif ch == "1": 1
+            elif ch == "2": 2
+            elif ch == "3": 3
+            elif ch == "4": 4
+            elif ch == "5": 5
+            elif ch == "6": 6
+            elif ch == "7": 7
+            elif ch == "8": 8
+            else: 9
+        acc = acc * 10 + d
+        i = i + 1
+    acc
+
+fn _sym_from_dynlib(lib: DynLib, name: text) -> i64:
+    val res = unsafe(capabilities: [ffi, raw_ptr]):
+        lib.sym_checked(name)
+    match res:
+        case Ok(addr):
+            if addr > 0: addr else: 0
+        case Err(_):
+            0
+
+fn _sym_from_raw_handle(handle: i64, name: text) -> i64:
+    if handle <= 0:
+        return 0
+    val addr = unsafe(capabilities: [ffi, raw_ptr]):
+        spl_dlsym(handle, name)
+    if addr > 0: addr else: 0
+
+fn _count_nonzero(vals: [i64]) -> i64:
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < vals.len():
+        if vals[i] > 0:
+            count = count + 1
+        i = i + 1
+    count
+
+fn _build_probe_from_addrs(
+    library_path: text,
+    handle: i64,
+    c_inst: i64,
+    d_inst: i64,
+    get_inst: i64,
+    get_dev: i64,
+    c_and: i64,
+    c_head: i64,
+    d_surf: i64,
+    g_caps: i64,
+    g_fmts: i64,
+    g_modes: i64,
+    c_swap: i64,
+    d_swap: i64,
+    g_imgs: i64,
+    acq: i64,
+    pres: i64
+) -> AndroidVulkanLoaderProbe:
+    val resolved = _count_nonzero([
+        c_inst, d_inst, get_inst, get_dev, c_and, c_head, d_surf,
+        g_caps, g_fmts, g_modes, c_swap, d_swap, g_imgs, acq, pres
+    ])
+    val is_avail = handle > 0 and resolved > 0
+    val err_msg = if is_avail: "" else: "no Vulkan WSI symbols resolved from handle"
+    AndroidVulkanLoaderProbe(
+        available: is_avail,
+        library_path: library_path,
+        handle: handle,
+        error: err_msg,
+        vk_create_instance: c_inst,
+        vk_destroy_instance: d_inst,
+        vk_get_instance_proc_addr: get_inst,
+        vk_get_device_proc_addr: get_dev,
+        vk_create_android_surface_khr: c_and,
+        vk_create_headless_surface_ext: c_head,
+        vk_destroy_surface_khr: d_surf,
+        vk_get_physical_device_surface_capabilities_khr: g_caps,
+        vk_get_physical_device_surface_formats_khr: g_fmts,
+        vk_get_physical_device_surface_present_modes_khr: g_modes,
+        vk_create_swapchain_khr: c_swap,
+        vk_destroy_swapchain_khr: d_swap,
+        vk_get_swapchain_images_khr: g_imgs,
+        vk_acquire_next_image_khr: acq,
+        vk_queue_present_khr: pres,
+        resolved_count: resolved
+    )
+
+pub fn probe_android_vulkan_handle(handle: i64, source_label: text) -> AndroidVulkanLoaderProbe:
+    """Probe Vulkan WSI symbols from an already-opened DynLib/dlopen handle without closing it."""
+    if handle <= 0:
+        return _empty_probe(source_label, "null or invalid Vulkan loader handle")
+    _build_probe_from_addrs(
+        source_label,
+        handle,
+        _sym_from_raw_handle(handle, "vkCreateInstance"),
+        _sym_from_raw_handle(handle, "vkDestroyInstance"),
+        _sym_from_raw_handle(handle, "vkGetInstanceProcAddr"),
+        _sym_from_raw_handle(handle, "vkGetDeviceProcAddr"),
+        _sym_from_raw_handle(handle, "vkCreateAndroidSurfaceKHR"),
+        _sym_from_raw_handle(handle, "vkCreateHeadlessSurfaceEXT"),
+        _sym_from_raw_handle(handle, "vkDestroySurfaceKHR"),
+        _sym_from_raw_handle(handle, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"),
+        _sym_from_raw_handle(handle, "vkGetPhysicalDeviceSurfaceFormatsKHR"),
+        _sym_from_raw_handle(handle, "vkGetPhysicalDeviceSurfacePresentModesKHR"),
+        _sym_from_raw_handle(handle, "vkCreateSwapchainKHR"),
+        _sym_from_raw_handle(handle, "vkDestroySwapchainKHR"),
+        _sym_from_raw_handle(handle, "vkGetSwapchainImagesKHR"),
+        _sym_from_raw_handle(handle, "vkAcquireNextImageKHR"),
+        _sym_from_raw_handle(handle, "vkQueuePresentKHR")
+    )
+
+fn _probe_path(path: text) -> AndroidVulkanLoaderProbe:
+    val loaded = unsafe(capabilities: [ffi]):
+        DynLib.load_checked(path)
+    var lib = match loaded:
+        case Ok(v): v
+        case Err(err):
+            return _empty_probe(path, err)
+
+    val h = lib.handle
+    val probe = _build_probe_from_addrs(
+        path,
+        h,
+        _sym_from_dynlib(lib, "vkCreateInstance"),
+        _sym_from_dynlib(lib, "vkDestroyInstance"),
+        _sym_from_dynlib(lib, "vkGetInstanceProcAddr"),
+        _sym_from_dynlib(lib, "vkGetDeviceProcAddr"),
+        _sym_from_dynlib(lib, "vkCreateAndroidSurfaceKHR"),
+        _sym_from_dynlib(lib, "vkCreateHeadlessSurfaceEXT"),
+        _sym_from_dynlib(lib, "vkDestroySurfaceKHR"),
+        _sym_from_dynlib(lib, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"),
+        _sym_from_dynlib(lib, "vkGetPhysicalDeviceSurfaceFormatsKHR"),
+        _sym_from_dynlib(lib, "vkGetPhysicalDeviceSurfacePresentModesKHR"),
+        _sym_from_dynlib(lib, "vkCreateSwapchainKHR"),
+        _sym_from_dynlib(lib, "vkDestroySwapchainKHR"),
+        _sym_from_dynlib(lib, "vkGetSwapchainImagesKHR"),
+        _sym_from_dynlib(lib, "vkAcquireNextImageKHR"),
+        _sym_from_dynlib(lib, "vkQueuePresentKHR")
+    )
+    unsafe(capabilities: [ffi]):
+        lib.close()
+    probe
+
+pub fn probe_android_vulkan_candidates() -> AndroidVulkanLoaderProbe:
+    """Probe android_vulkan_library_candidates() in order, returning the first available loader."""
+    val candidates = android_vulkan_library_candidates()
+    var errors: [text] = []
+    var i: i64 = 0
+    while i < candidates.len():
+        val cand = candidates[i]
+        val probe = _probe_path(cand)
+        if probe.available:
+            return probe
+        errors.push("{cand}: {probe.error}")
+        i = i + 1
+    _empty_probe("", errors.join("; "))
+
+pub fn probe_android_vulkan_symbols(handle_or_path: text) -> AndroidVulkanLoaderProbe:
+    """Resolve Vulkan WSI symbols from a numeric handle string, explicit path, or candidate list if empty."""
+    if handle_or_path == "":
+        return probe_android_vulkan_candidates()
+    if _is_ascii_digits(handle_or_path):
+        val handle = _parse_nonneg_i64(handle_or_path)
+        return probe_android_vulkan_handle(handle, "handle:{handle_or_path}")
+    _probe_path(handle_or_path)
+
+pub fn android_vulkan_probe_has_core_wsi(probe: AndroidVulkanLoaderProbe) -> bool:
+    """True when core Vulkan instance + KHR swapchain WSI symbols resolved from a loaded library."""
+    probe.available and
+    probe.vk_create_instance > 0 and
+    probe.vk_destroy_surface_khr > 0 and
+    probe.vk_create_swapchain_khr > 0 and
+    probe.vk_acquire_next_image_khr > 0 and
+    probe.vk_queue_present_khr > 0
+
+pub fn android_vulkan_probe_has_android_surface(probe: AndroidVulkanLoaderProbe) -> bool:
+    """True when vkCreateAndroidSurfaceKHR resolved directly from the loader."""
+    probe.available and probe.vk_create_android_surface_khr > 0
