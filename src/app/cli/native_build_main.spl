@@ -22,7 +22,8 @@ use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
 use app.cli.native_build_producer_binding.{bootstrap_native_build_producer_binding}
 use app.cli.bootstrap_native_worker_runtime.{native_build_select_worker_runtime, native_build_worker_preflight_code}
 use app.io.file_ops.{path_absolute, file_size_raw}
-use app.compiler_entrypoint.source_authority.{compiler_source_authority_acquire_v1,
+use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1,
+    compiler_source_authority_acquire_v1,
     compiler_source_authority_publish_v1, compiler_source_authority_clear_v1,
     compiler_source_authority_open_published_v1,
     compiler_source_authority_selected_scope_v1}
@@ -106,6 +107,7 @@ use compiler.driver.driver_tldr_import_route_v1.{tldr_imports_enabled_v1, tldr_c
 use app.cli.native_build_hir_warmup_outcome.{mir_shard_pool_parallel_v1}
 use app.cli.native_build_streaming_request_owner.{native_build_streaming_surfaces}
 use compiler.driver.driver_hir_recovery.{hir_shard_recovery_can_replace, hir_shard_recovery_unclaimed_count, hir_shard_aggregate_exit, hir_shard_recovery_seal, hir_shard_reap_state_v1, hir_shard_reap_deadline_hit_v1, hir_shard_reap_deadline_rearm_v1, hir_shard_recovery_owner_tree_progress_v1, hir_shard_recovery_failure_count, hir_shard_recovery_finished, hir_shard_recovery_block, hir_shard_recovery_blocked, hir_shard_recovery_reap_blocks_ledger_v1, hir_shard_recovery_blocked_reason_v1}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_worker_tail_drained_v1}
 use compiler.driver.driver_hir_recovery.{hir_shard_recovery_close_inventory,
     hir_shard_recovery_failed_rows_v1, hir_shard_recovery_replacements_dispatchable}
 use compiler.driver.driver_build.go_to_end_trial_link_v1.{go_to_end_trial_from_inputs_v1,
@@ -1662,6 +1664,10 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                     next_pending = pending.len()
             else:
                 done = done + 1
+                if label == "file-worker" and failed_workers == 0 and
+                        hir_shard_recovery_worker_tail_drained_v1(queue_dir, pids.len(),
+                            pending.len() - next_pending, progress):
+                    next_pending = pending.len()
             if fail_fast and failed_workers > 0:
                 # Start cancellation for every retained owner before waiting;
                 # no per-owner restart of the overall retirement budget.
@@ -2766,6 +2772,7 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     if request.refresh and not compiler_source_authority_clear_v1():
         eprint "SCV-E-ADMISSION: snapshot-authority-env-clear-failed"
         return 1
+    var coordinator_authority: CompilerSourceAuthorityV1? = None
     if request.refresh or (env_get("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "") == "":
         val scv_root = compile_source_inventory_plain_checkout_v1(path_absolute("."))
         val source_roots = native_build_authority_source_roots_v1(args, scv_root)
@@ -2788,6 +2795,7 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
         if not compiler_source_authority_publish_v1(authority):
             eprint "SCV-E-ADMISSION: snapshot-authority-env-publish-failed"
             return 1
+        coordinator_authority = Some(authority)
     var worker_args = ["run", "src/app/cli/native_build_worker.spl"]
     if build_trace_enabled():
         log_build_trace("coordinator:worker:select bin={simple_bin} compiled_route={compiled_bootstrap_route} output={output_path_arg(args)} timeout_ms={native_build_timeout_ms(args)}")
@@ -2848,7 +2856,7 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
             output_path: "", args: [], closure_count: 0)
     else:
         native_build_warm_receipt_prepare(
-            args, simple_bin, policy.handoff.cache_identity)
+            args, simple_bin, policy.handoff.cache_identity, coordinator_authority)
     if warm_receipt.hit:
         if native_build_warm_artifact_restore(warm_receipt):
             print "[native-build-warm] exact final artifact restored; worker skipped"

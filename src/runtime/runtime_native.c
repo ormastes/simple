@@ -6547,11 +6547,34 @@ int64_t rt_string_to_float(int64_t value) {
     return rt_value_float(parsed);
 }
 
+static int64_t rt_string_split_byte(const RtCoreString* s, uint8_t delimiter) {
+    const uint8_t* begin = (const uint8_t*)s->data;
+    const uint8_t* end = begin + s->len;
+    const uint8_t* start = begin;
+    const uint8_t* found;
+    uint64_t count = 1;
+    while ((found = memchr(start, delimiter, (size_t)(end - start))) != NULL) {
+        count++;
+        start = found + 1;
+    }
+
+    SplArray* parts = rt_array_new((int64_t)count);
+    if (!parts) return rt_core_nil();
+    start = begin;
+    while ((found = memchr(start, delimiter, (size_t)(end - start))) != NULL) {
+        rt_array_push(parts, rt_string_new(start, (size_t)(found - start)));
+        start = found + 1;
+    }
+    rt_array_push(parts, rt_string_new(start, (size_t)(end - start)));
+    return (int64_t)(uintptr_t)parts;
+}
+
 int64_t rt_string_split(int64_t value, int64_t delimiter) {
     RtCoreString* s = rt_core_as_string_or_data(value);
     RtCoreString* d = rt_core_as_string_or_data(delimiter);
     if (!s || !d) return rt_core_nil();
     if (d->len == 0) return rt_string_chars(value);
+    if (d->len == 1) return rt_string_split_byte(s, (uint8_t)d->data[0]);
 
     uint64_t count = 1;
     for (uint64_t i = 0; i + d->len <= s->len;) {

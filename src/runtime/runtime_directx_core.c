@@ -185,6 +185,26 @@ static int rt_directx_submission_poll_locked(RtDirectXSubmission *submission) {
     return submission->phase;
 }
 
+static INIT_ONCE rt_directx_driver_once = INIT_ONCE_STATIC_INIT;
+static PFN_D3D11_CREATE_DEVICE rt_directx_create_device;
+
+static BOOL CALLBACK rt_directx_load_driver(PINIT_ONCE once, PVOID parameter, PVOID *context) {
+    (void)once;
+    (void)parameter;
+    (void)context;
+    HMODULE library = LoadLibraryExW(L"d3d11.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!library) return FALSE;
+    FARPROC entry = GetProcAddress(library, "D3D11CreateDevice");
+    if (!entry) {
+        FreeLibrary(library);
+        return FALSE;
+    }
+    _Static_assert(sizeof(entry) == sizeof(rt_directx_create_device), "DirectX entry pointer size");
+    memcpy(&rt_directx_create_device, &entry, sizeof(entry));
+    /* Keep the module loaded for the lifetime of the device factory. */
+    return TRUE;
+}
+
 static int rt_directx_open_device(RtDirectXDevice *state) {
     static const D3D_FEATURE_LEVEL levels[] = {
         D3D_FEATURE_LEVEL_11_1,
@@ -194,15 +214,16 @@ static int rt_directx_open_device(RtDirectXDevice *state) {
     HRESULT hr;
 
     memset(state, 0, sizeof(*state));
-    hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
-                           D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                           levels, 2, D3D11_SDK_VERSION,
-                           &state->device, &selected, &state->context);
+    if (!InitOnceExecuteOnce(&rt_directx_driver_once, rt_directx_load_driver, NULL, NULL)) return 0;
+    hr = rt_directx_create_device(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
+                                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                 levels, 2, D3D11_SDK_VERSION,
+                                 &state->device, &selected, &state->context);
     if (hr == E_INVALIDARG) {
-        hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
-                               D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                               &levels[1], 1, D3D11_SDK_VERSION,
-                               &state->device, &selected, &state->context);
+        hr = rt_directx_create_device(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
+                                     D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                     &levels[1], 1, D3D11_SDK_VERSION,
+                                     &state->device, &selected, &state->context);
     }
     if (FAILED(hr) || !state->device || !state->context || selected < D3D_FEATURE_LEVEL_11_0) goto fail;
     hr = ID3D11DeviceContext_QueryInterface(state->context, &IID_ID3D11DeviceContext1,
