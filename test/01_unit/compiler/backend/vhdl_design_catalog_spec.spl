@@ -19,7 +19,8 @@ use compiler.common.attributes.{VhdlHardwareMetadataFlatRow, VhdlResetPolarity,
     VhdlResetSynchrony, vhdl_hardware_metadata_default}
 use compiler.common.dependency.visibility.Visibility
 use compiler.common.diagnostics.span.Span
-use compiler.hir.function_cold_attrs_v1.{function_cold_attrs_v1, cold_has_vhdl_metadata_v1, cold_vhdl_metadata_v1, cold_with_vhdl_metadata_v1}
+use compiler.hir.function_cold_attrs_v1.{function_cold_attrs_v1, cold_has_vhdl_metadata_v1, cold_vhdl_metadata_v1, cold_with_vhdl_metadata_v1, cold_with_verification_contract_v1, cold_verification_contract_v1}
+use compiler.hir.hir_definitions.{HirContractBlock, HirContractOutcome}
 use compiler.hir.hir_types.{SymbolId, HirModule, SymbolTable, SymbolKind}
 use compiler.mir.mir_data.*
 
@@ -368,6 +369,27 @@ describe "VHDL design-wide catalog":
             if func.name == "direct_mir_entry":
                 preserved = cold_has_vhdl_metadata_v1(func.cold) and cold_vhdl_metadata_v1(func.cold).is_hardware
         expect(preserved).to_equal(true)
+
+    it "keeps the verification contract when cataloging a direct MIR hardware entry":
+        # @req REQ-SSPEC-COMPILER
+        step("The catalog copies the whole cold record, so a contract on a hardware entry survives")
+        var helper = catalog_function(1, "contract_hw_entry", true)
+        helper.cold = cold_with_verification_contract_v1(helper.cold, Some(HirContractBlock(
+            clauses: [], proof_uses: "CatalogProof.kept", outcome: HirContractOutcome.Plain)))
+        var functions: Dict<SymbolId, MirFunction> = {}
+        functions[helper.symbol] = helper
+        var modules: Dict<text, MirModule> = {}
+        modules["b"] = MirModule(name: "b", functions: functions, statics: {}, constants: {}, types: {})
+        val result = vhdl_build_design_catalog(modules, "contract_catalog")
+        expect(result.is_ok()).to_equal(true)
+        val catalog = result.unwrap()
+        var kept = ""
+        for symbol in catalog.design.functions.keys():
+            val func = catalog.design.functions[symbol]
+            if func.name == "contract_hw_entry":
+                if val contract = cold_verification_contract_v1(func.cold):
+                    kept = contract.proof_uses
+        expect(kept).to_equal("CatalogProof.kept")
 
     it "rejects a generic direct MIR hardware entry before VHDL emission":
         # @req REQ-SSPEC-COMPILER
