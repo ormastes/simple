@@ -1,0 +1,163 @@
+"""
+## Purpose and audience
+Purpose: an element's overflow clip (`hidden`, `auto`, `scroll`) applies
+to descendants whose containing block is that element or one of its
+descendants (CSS 2.2 11.1.1). An absolutely positioned box whose containing
+block is an ANCESTOR of a static clipping box is not clipped by it; one
+inside a positioned clipping box is; a `position:fixed` box is clipped by no
+non-transformed ancestor; a nested chain clips only along the containing
+block chain. Companion of `abspos_containing_block_ancestor_chrome159_spec.spl`
+(placement against the same containing block).
+Audience: paint (`simple_web_html_layout_renderer_paint_raster.spl`
+`build_ancestor_clip_cache`, the shared per-node clip used by Draw IR,
+raster and hit testing).
+
+Chrome oracle: Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --window-size=400,300`, screenshots at
+device scale 1 and 4, measured 2026-11-29: the device bounding box of the
+#aa0000 pixels in each 200x75 CSS cell (row-major). Every cell is a
+`position:absolute` 180x65 box at (X, Y); its clipper is a 60x30 child at
+margin (60, 25); the red box is 60x30 at (X+30, Y+10), overflowing the
+clipper's left and top only (no scrollable overflow, so no scrollbar
+covers it).
+
+| case | Chrome CSS bbox |
+|------|-----------------|
+| A static hidden clipper, CB the outer box: not clipped | 35..94 15..44 |
+| B relative hidden clipper, CB the clipper: clipped | 265..294 30..44 |
+| C fixed inside a relative hidden clipper: not clipped | 35..94 90..119 |
+| D static hidden > relative > static hidden > abs 200x100: clipped by the outer hidden box only | 225..374 80..134 |
+| E like A with overflow:auto | 35..94 165..194 |
+| F like B with overflow:auto | 265..294 180..194 |
+| G like A with overflow:scroll | 35..94 240..269 |
+| H like B with overflow:scroll | 265..294 255..269 |
+"""
+
+"""
+Traceability: REQ-WEB-001 — overflow clipping follows the containing-block chain, not the DOM-parent chain (CSS 2.2 11.1.1).
+"""
+# @tag: unit, browser_engine, device_scale, paint, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_raster.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 400
+val CSS_H: i32 = 300
+
+val PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}}.o{{position:absolute;width:180px;height:65px}}.k{{margin-left:60px;margin-top:25px;width:60px;height:30px}}.a{{position:absolute;left:30px;top:10px;width:60px;height:30px;background:#aa0000}}.p{{position:relative}}.n{{left:-30px;top:-15px}}</style></head><body><div class=\"o\" style=\"left:5px;top:5px\"><div class=\"k\" style=\"overflow:hidden\"><div class=\"a\"></div></div></div><div class=\"o\" style=\"left:205px;top:5px\"><div class=\"k p\" style=\"overflow:hidden\"><div class=\"a n\"></div></div></div><div class=\"o\" style=\"left:5px;top:80px\"><div class=\"k p\" style=\"overflow:hidden\"><div style=\"position:fixed;left:35px;top:90px;width:60px;height:30px;background:#aa0000\"></div></div></div><div class=\"o\" style=\"left:205px;top:80px\"><div style=\"margin-left:20px;width:150px;height:55px;overflow:hidden\"><div style=\"position:relative;margin-left:20px;margin-top:10px;width:100px;height:40px\"><div style=\"width:20px;height:10px;overflow:hidden\"><div style=\"position:absolute;left:-30px;top:-20px;width:200px;height:100px;background:#aa0000\"></div></div></div></div></div><div class=\"o\" style=\"left:5px;top:155px\"><div class=\"k\" style=\"overflow:auto\"><div class=\"a\"></div></div></div><div class=\"o\" style=\"left:205px;top:155px\"><div class=\"k p\" style=\"overflow:auto\"><div class=\"a n\"></div></div></div><div class=\"o\" style=\"left:5px;top:230px\"><div class=\"k\" style=\"overflow:scroll\"><div class=\"a\"></div></div></div><div class=\"o\" style=\"left:205px;top:230px\"><div class=\"k p\" style=\"overflow:scroll\"><div class=\"a n\"></div></div></div></body></html>"
+
+var g_p4: [u32] = []
+var g_p1: [u32] = []
+
+fn _pp(k: i32) -> [u32]:
+    if k == 4:
+        if g_p4.len() == 0:
+            g_p4 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 4, "cpu_simd")
+        return g_p4
+    if g_p1.len() == 0:
+        g_p1 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 1, "cpu_simd")
+    g_p1
+
+# "x0..x1 y0..y1" device bounding box of #aa0000 in a CSS rect.
+fn _bbox_in(px: [u32], k: i32, x0: i32, y0: i32, x1: i32, y1: i32) -> text:
+    val w = CSS_W * k
+    var a = 1000000
+    var b = -1
+    var e = 1000000
+    var f = -1
+    var y = y0 * k
+    while y < y1 * k:
+        var x = x0 * k
+        while x < x1 * k:
+            if (px[y * w + x] & 0xFFFFFFu32) == 0xAA0000u32:
+                if x < a:
+                    a = x
+                if x > b:
+                    b = x
+                if y < e:
+                    e = y
+                if y > f:
+                    f = y
+            x = x + 1
+        y = y + 1
+    "{a}..{b} {e}..{f}"
+
+fn _cases(k: i32) -> text:
+    var out: [text] = []
+    var r = 0
+    while r < 4:
+        var c = 0
+        while c < 2:
+            out.push(_bbox_in(_pp(k), k, c * 200, r * 75, c * 200 + 200, r * 75 + 75))
+            c = c + 1
+        r = r + 1
+    out.join(" | ")
+
+describe "Overflow clip follows the containing-block chain (Chrome 159)":
+    it "AC-1: k=4":
+        expect(_cases(4)).to_equal("140..379 60..179 | 1060..1179 120..179 | 140..379 360..479 | 900..1499 320..539 | 140..379 660..779 | 1060..1179 720..779 | 140..379 960..1079 | 1060..1179 1020..1079")
+    it "AC-2: k=1":
+        expect(_cases(1)).to_equal("35..94 15..44 | 265..294 30..44 | 35..94 90..119 | 225..374 80..134 | 35..94 165..194 | 265..294 180..194 | 35..94 240..269 | 265..294 255..269")
+
+# The reviewer's controls, same oracle and cell layout: (a) abs -> static
+# hidden clipper -> a truly RELATIVE containing block 180x65 (a
+# flow-root, so the clipper's margin-top does not collapse through it): not
+# clipped, 35..94 15..44; (f) an in-flow 100x50 child of a static hidden clipper: clipped,
+# 265..324 30..59; (g) a relative child at -30,-15 of a static hidden
+# clipper: clipped, 65..94 105..119; (d) abs 200x100 inside a static 20x10
+# hidden box inside a RELATIVE hidden clipper: clipped to the relative box
+# only, 265..324 105..134.
+val PAGE2: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}}.o{{position:absolute;width:180px;height:65px}}.k{{margin-left:60px;margin-top:25px;width:60px;height:30px}}.a{{position:absolute;left:30px;top:10px;width:60px;height:30px;background:#aa0000}}.p{{position:relative}}.n{{left:-30px;top:-15px}}</style></head><body><div class=\"o\" style=\"left:5px;top:5px\"><div class=\"p\" style=\"display:flow-root;width:180px;height:65px\"><div class=\"k\" style=\"overflow:hidden\"><div class=\"a\"></div></div></div></div><div class=\"o\" style=\"left:205px;top:5px\"><div class=\"k\" style=\"overflow:hidden\"><div style=\"width:100px;height:50px;background:#aa0000\"></div></div></div><div class=\"o\" style=\"left:5px;top:80px\"><div class=\"k\" style=\"overflow:hidden\"><div class=\"p n\" style=\"width:60px;height:30px;background:#aa0000\"></div></div></div><div class=\"o\" style=\"left:205px;top:80px\"><div class=\"k p\" style=\"overflow:hidden\"><div style=\"width:20px;height:10px;overflow:hidden\"><div style=\"position:absolute;left:-30px;top:-15px;width:200px;height:100px;background:#aa0000\"></div></div></div></div></body></html>"
+
+var g_q4: [u32] = []
+var g_q1: [u32] = []
+
+fn _pq(k: i32) -> [u32]:
+    if k == 4:
+        if g_q4.len() == 0:
+            g_q4 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE2, CSS_W, CSS_H, 4, "cpu_simd")
+        return g_q4
+    if g_q1.len() == 0:
+        g_q1 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE2, CSS_W, CSS_H, 1, "cpu_simd")
+    g_q1
+
+fn _controls(k: i32) -> text:
+    val px = _pq(k)
+    val a = _bbox_in(px, k, 0, 0, 200, 75)
+    val f = _bbox_in(px, k, 200, 0, 400, 75)
+    val g = _bbox_in(px, k, 0, 75, 200, 150)
+    val d = _bbox_in(px, k, 200, 75, 400, 150)
+    "{a} | {f} | {g} | {d}"
+
+describe "Overflow clip controls: relative CB, in-flow and relative children (Chrome 159)":
+    it "AC-3: k=4":
+        expect(_controls(4)).to_equal("140..379 60..179 | 1060..1299 120..239 | 260..379 420..479 | 1060..1299 420..539")
+    it "AC-4: k=1":
+        expect(_controls(1)).to_equal("35..94 15..44 | 265..324 30..59 | 65..94 105..119 | 265..324 105..134")
+
+# A fixed 20x20 box inside a transformed 50x50 overflow:hidden box at
+# (100, 100). Chrome 159 (same oracle) paints all of it, 400 px at k=1 (6400
+# at k=4), at 110..129 110..129: the transformed box is its containing
+# block. Layout places it against that box and paint clips it to it (bug
+# web_render_fixed_in_transformed_box_layout_uses_viewport_2026-11-29): the
+# box must still paint in full. Only the ink count is pinned here; the
+# position is pinned by fixed_in_transformed_containing_block_chrome159_spec.spl.
+val PAGE3: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff}}</style></head><body><div style='margin-left:100px;margin-top:100px;width:50px;height:50px;transform:translateX(0);overflow:hidden'><div style='position:fixed;left:10px;top:10px;width:20px;height:20px;background:#aa0000'></div></div></body></html>"
+
+fn _fixed_ink(k: i32) -> i32:
+    val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE3, CSS_W, CSS_H, k, "cpu_simd")
+    var n = 0
+    var j = 0
+    while j < px.len():
+        if (px[j] & 0xFFFFFFu32) == 0xAA0000u32:
+            n = n + 1
+        j = j + 1
+    n
+
+describe "A fixed box inside a transformed overflow:hidden box still paints (Chrome 159 ink)":
+    it "AC-5: k=4":
+        expect(_fixed_ink(4)).to_equal(6400)
+    it "AC-6: k=1":
+        expect(_fixed_ink(1)).to_equal(400)

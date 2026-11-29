@@ -147,3 +147,9 @@ the light daemon is bypassed on non-Linux, so nothing on this Windows lane
 can exercise the code path. Routed to the test-runner owner. The
 high-queue-depth empty-read sub-question remains unexplained; do not close
 without it once the pool lands. No source change.
+
+
+## 2026-11-29 p3we lane — BLOCKED (Linux-only)
+
+Re-confirmed: worker pool is Linux-only code path (daemon bypassed on non-linux); cannot be
+authored or measured on this Windows host. Status unchanged: open.

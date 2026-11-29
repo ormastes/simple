@@ -197,3 +197,10 @@ pattern from the 2026-08-18 body is gone in current source.
 Disposition unchanged: OPEN for the Linux-seed re-probe
 (`timeout 1800 bin/simple test test/fixtures/_accept_run --unstable`,
 watch the post-summary DB/report phase and the +693 s residual spin).
+
+
+## 2026-11-29 p3we lane — inconclusive on Windows
+
+`simple-local-20261127l.exe test test/fixtures/_accept_run --unstable`: pass_a/pass_b PASS, crash
+fixture produced `.crashed`; run was still inside timeout_spec (no summary) at ~10 min, so the
+post-summary phase was not reached. Linux re-probe still required. Status unchanged: open.

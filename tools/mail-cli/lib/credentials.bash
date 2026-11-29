@@ -67,14 +67,14 @@ _mail_password_override() {
 }
 
 _mail_resolve_password() {
-  local acc="$1" stored password_cmd override_rc=0
+  local acc="$1" stored="${3:-}" password_cmd="${2:-}" override_rc=0
   _mail_password_override || override_rc=$?
   if [ "$override_rc" != 3 ]; then return "$override_rc"; fi
-  password_cmd=$(printf '%s' "$acc" | jq -r '.password_cmd // empty')
+  [ -z "$acc" ] || password_cmd=$(printf %s "$acc" | jq -r ".password_cmd // empty")
   if [ -n "$password_cmd" ]; then
     MAIL_ACCT_PASSWORD=$(bash -c "$password_cmd" 2>/dev/null) || return 1
   else
-    stored=$(printf '%s' "$acc" | jq -r '.password // empty')
+    [ -z "$acc" ] || stored=$(printf %s "$acc" | jq -r ".password // empty")
     case "$stored" in
       encrypted:*) MAIL_ACCT_PASSWORD=$(printf '%s\n' "$stored" | _mail_credential_helper decrypt) || return 1 ;;
       *) MAIL_ACCT_PASSWORD="$stored" ;; # legacy read compatibility only

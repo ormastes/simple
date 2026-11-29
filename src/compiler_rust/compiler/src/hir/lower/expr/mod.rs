@@ -218,7 +218,7 @@ impl Lowerer {
         let Some(ty) = self.module.types.get(receiver.ty) else {
             return Ok(());
         };
-        self.validate_option_method_hir_type(ty, method)
+        self.locate_in_function(self.validate_option_method_hir_type(ty, method))
     }
 
     fn validate_option_method_hir_type(&self, ty: &HirType, method: &str) -> LowerResult<()> {
