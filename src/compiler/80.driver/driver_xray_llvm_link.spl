@@ -1,9 +1,12 @@
-# Linux and Darwin LLVM-XRay executable runtime inputs. No public profile admission here.
+# Linux, Darwin, and Windows LLVM-XRay executable runtime inputs. No public profile admission here.
 # On Linux, compiler-rt is materialized as a relocatable resident object: the final
 # hosted linker may be ld/lld, so no Clang-only -fxray flag escapes this owner.
 # On Darwin, Apple CommandLineTools/Xcode clang does not ship libclang_rt.xray_osx.a,
 # so our self-contained Mach-O runtime (xray_llvm_runtime_darwin.c) is compiled to a
 # private relocatable object and linked into the executable.
+# On Windows, our self-contained COFF runtime (xray_llvm_runtime_windows.c) bounds
+# all per-module `.xray$m` slots via `.xray$a`/`.xray$z` sentinels and provides the
+# single executable definition of `__simple_xray_win_edge_v1` and `__xray_*`.
 # Both resident object bytes and explicit libraries enter the normal link key.
 use std.nogc_sync_mut.io_runtime.{dir_create_all, is_file, process_run_timeout}
 use std.nogc_sync_mut.io.env_ops.{host_os}
@@ -21,6 +24,11 @@ fn _xray_llvm_target_is_darwin_x86_64_v1(target: text) -> bool:
 fn xray_llvm_target_is_darwin_v1(target: text) -> bool:
     _xray_llvm_target_is_darwin_arm64_v1(target) or _xray_llvm_target_is_darwin_x86_64_v1(target)
 
+# reason: boolean target-triple classifier matching xray_llvm_target_is_darwin_v1
+@allow(primitive_api)
+pub fn xray_llvm_target_is_windows_v1(target: text) -> bool:
+    target.contains("-windows") or target.contains("-mingw") or target.contains("-msvc")
+
 pub fn xray_llvm_link_needed_v1(enabled: bool, backend: text, target: text,
         shared: bool) -> Result<bool, text>:
     if not enabled or (backend != "llvm" and backend != "llvm-lib"):
@@ -33,7 +41,11 @@ pub fn xray_llvm_link_needed_v1(enabled: bool, backend: text, target: text,
         if shared:
             return Err("XRAY-E-LLVM-IMAGE: LLVM observer supports the main executable only")
         return Ok(true)
-    # Other platform owners, including the Windows IR-slot lane, are unchanged.
+    if xray_llvm_target_is_windows_v1(target):
+        if shared:
+            return Ok(false)
+        return Ok(true)
+    # Other platform owners are unchanged.
     if not target.contains("-linux"):
         return Ok(false)
     if target != "aarch64-unknown-linux-gnu" and target != "x86_64-unknown-linux-gnu":
@@ -58,7 +70,7 @@ pub fn xray_llvm_link_libraries_v1(libraries: [text]) -> [text]:
     result
 
 pub fn xray_llvm_link_libraries_for_target_v1(libraries: [text], target: text) -> [text]:
-    if xray_llvm_target_is_darwin_v1(target):
+    if xray_llvm_target_is_darwin_v1(target) or xray_llvm_target_is_windows_v1(target):
         var copy: [text] = []
         for library in libraries: copy.push(library)
         return copy
@@ -91,7 +103,7 @@ pub fn xray_llvm_semantic_link_flags_v1(flags: [text]) -> Result<[text], text>:
     Ok(result)
 
 pub fn xray_llvm_semantic_link_flags_for_target_v1(flags: [text], target: text) -> Result<[text], text>:
-    if xray_llvm_target_is_darwin_v1(target):
+    if xray_llvm_target_is_darwin_v1(target) or xray_llvm_target_is_windows_v1(target):
         var copy: [text] = []
         for flag in flags: copy.push(flag)
         return Ok(copy)
@@ -147,10 +159,32 @@ pub fn xray_llvm_link_objects_v1(objects: [text], enabled: bool, backend: text,
     if xray_llvm_target_is_darwin_v1(target):
         return xray_llvm_materialize_darwin_runtime_v1(objects, target, compiler,
             "{runtime_source}/xray/xray_llvm_runtime_darwin.c", "build/xray")
+    if xray_llvm_target_is_windows_v1(target):
+        return xray_llvm_materialize_windows_runtime_v1(objects, target, compiler,
+            "{runtime_source}/xray/xray_llvm_runtime_windows.c", "build/xray")
     xray_llvm_materialize_runtime_v1(objects, target, compiler,
         "{runtime_source}/xray/xray_llvm_adapter_linux.c",
         "{runtime_source}/xray/xray_llvm_image_linux.c",
         "{runtime_source}/xray/xray_qualification_profile_linux.c", "build/xray")
+
+fn xray_llvm_materialize_windows_runtime_v1(objects: [text], target: text, compiler: text,
+        source: text, output_root: text) -> Result<[text], text>:
+    if not is_file(source):
+        return Err("XRAY-E-LLVM-SOURCE: {source} not found")
+    if not dir_create_all(output_root):
+        return Err("XRAY-E-LLVM-OUTPUT: cannot create runtime output root")
+    val directory = secure_temp_dir_raw(output_root, "llvm-windows-runtime")
+    if directory.byte_len() <= 0:
+        return Err("XRAY-E-LLVM-OUTPUT: cannot create private runtime directory")
+    val runtime_obj = "{directory}/windows_xray_runtime.o"
+    val compile_args = ["--target={target}", "-O2", "-c", source, "-o", runtime_obj]
+    val (_out, compile_error, compile_code) = process_run_timeout(compiler, compile_args, 120000)
+    if compile_code != 0 or not is_file(runtime_obj):
+        return Err("XRAY-E-LLVM-ADAPTER: Windows XRay runtime compile failed ({compile_code}): {compile_error}")
+    var result: [text] = []
+    for object in objects: result.push(object)
+    result.push(runtime_obj)
+    Ok(result)
 
 fn _xray_llvm_darwin_sdk_path_v1() -> text:
     val pinned = env_get_opt("SDKROOT") ?? ""
