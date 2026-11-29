@@ -13,6 +13,8 @@ pub fn decode_provider_cli_provider_v1(name: text) -> Result<ProviderCliProvider
         case "gemini_cli": Ok(ProviderCliProviderV1.Gemini)
         case "kimi": Ok(ProviderCliProviderV1.Kimi)
         case "kimi_cli": Ok(ProviderCliProviderV1.Kimi)
+        case "agy": Ok(ProviderCliProviderV1.Agy)
+        case "agy_cli": Ok(ProviderCliProviderV1.Agy)
         case _: Err("provider-cli-unknown-provider")
 
 pub fn provider_cli_expected_version_v1(provider: ProviderCliProviderV1) -> text:
@@ -21,6 +23,7 @@ pub fn provider_cli_expected_version_v1(provider: ProviderCliProviderV1) -> text
         case ProviderCliProviderV1.Claude: "2.1.325"
         case ProviderCliProviderV1.Gemini: "0.68.0"
         case ProviderCliProviderV1.Kimi: "2.5.3"
+        case ProviderCliProviderV1.Agy: "1.5.19"
 
 fn provider_cli_version_match_v1(version: ProviderCliVersionDataV1) -> Result<(), text>:
     if version.version != provider_cli_expected_version_v1(version.provider):
@@ -79,6 +82,8 @@ pub fn decode_provider_cli_help_v1(version: ProviderCliVersionDataV1, index: i64
             tokens = ["Usage: gemini ", "--prompt", "--output-format", "--resume", "--model"]
         case ProviderCliProviderV1.Kimi:
             tokens = ["Usage: kimi ", "--prompt", "--output-format", "--session", "--model"]
+        case ProviderCliProviderV1.Agy:
+            tokens = ["Usage of agy:", "--print", "--output-format", "--conversation", "--model"]
     for token in tokens:
         if not stdout.contains(token): return Err("provider-cli-help-shape-unsupported")
     Ok(ProviderCliHelpDataV1(provider: version.provider, version: version.version,
@@ -145,14 +150,116 @@ fn provider_cli_auth_plan_v1(version: ProviderCliVersionDataV1) -> ProviderCliPl
             names = ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"]
         case ProviderCliProviderV1.Kimi:
             mechanism = "provider-managed-existing-login-no-readonly-status-command"
+        case ProviderCliProviderV1.Agy:
+            mechanism = "existing-agy-oauth-or-google-adc"
+            names = ["GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_LOCATION"]
     ProviderCliPlanDataV1(provider: version.provider, version: version.version,
         action: ProviderCliActionV1.AuthInspect, control: control, argv: argv,
         stdin_text: "", output: output, requires_external_containment: false,
         auth_mechanism: mechanism, credential_environment_names: names)
 
+fn provider_cli_login_options_v1(provider: ProviderCliProviderV1, extra_args: [text]) -> Result<[text], text>:
+    if extra_args.len() == 0:
+        if provider == ProviderCliProviderV1.Claude: return Ok(["--claudeai"])
+        return Ok([])
+    if provider == ProviderCliProviderV1.Claude:
+        if extra_args == ["--claudeai"] or extra_args == ["--console"] or extra_args == ["--sso"]:
+            return Ok(extra_args)
+        if extra_args.len() == 2 and extra_args[0] == "--email" and provider_cli_scalar_v1(extra_args[1], 256):
+            return Ok(extra_args)
+    elif provider == ProviderCliProviderV1.Codex:
+        if extra_args == ["--device-auth"]:
+            return Ok(["--device-auth"])
+    elif provider == ProviderCliProviderV1.Kimi:
+        if extra_args.len() == 2 and extra_args[0] == "--region" and (extra_args[1] == "mainland-cn" or extra_args[1] == "global"):
+            return Ok(extra_args)
+    Err("provider-cli-login-options-not-allowlisted")
+
+pub fn provider_cli_login_plan_v1(version: ProviderCliVersionDataV1,
+        request: ProviderCliRequestDataV1) -> Result<ProviderCliPlanDataV1, text>:
+    provider_cli_version_match_v1(version)?
+    if request.prompt != "" or request.model != "" or request.session_id != "":
+        return Err("provider-cli-control-action-fields")
+    val opts = provider_cli_login_options_v1(version.provider, request.extra_args)?
+    var argv: [text] = []
+    var control = ProviderCliControlDataV1.Argv
+    var output = ProviderCliOutputDataV1.Text
+    var mechanism = ""
+    var names: [text] = []
+    match version.provider:
+        case ProviderCliProviderV1.Claude:
+            argv = ["auth", "login"] + opts
+            mechanism = "claude-auth-login"
+            names = ["CLAUDE_CONFIG_DIR"]
+        case ProviderCliProviderV1.Codex:
+            argv = ["login"] + opts
+            mechanism = if opts == ["--device-auth"]: "codex-device-auth-login" else: "codex-browser-oauth-login"
+            names = ["CODEX_HOME"]
+        case ProviderCliProviderV1.Kimi:
+            argv = ["login"] + opts
+            mechanism = "kimi-device-code-login"
+            names = ["KIMI_CODE_HOME", "KIMI_HOME", "HOME"]
+        case ProviderCliProviderV1.Agy:
+            control = ProviderCliControlDataV1.ExternalCredentialInspectionRequired
+            output = ProviderCliOutputDataV1.None
+            mechanism = "agy-interactive-oauth-or-google-adc"
+            names = ["HOME", "XDG_CONFIG_HOME", "GOOGLE_APPLICATION_CREDENTIALS"]
+        case ProviderCliProviderV1.Gemini:
+            control = ProviderCliControlDataV1.ExternalCredentialInspectionRequired
+            output = ProviderCliOutputDataV1.None
+            mechanism = "gemini-interactive-oauth-or-api-key-env"
+            names = ["HOME", "XDG_CONFIG_HOME", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"]
+    Ok(ProviderCliPlanDataV1(provider: version.provider, version: version.version,
+        action: ProviderCliActionV1.Login, control: control, argv: argv,
+        stdin_text: "", output: output, requires_external_containment: false,
+        auth_mechanism: mechanism, credential_environment_names: names))
+
+pub fn provider_cli_logout_plan_v1(version: ProviderCliVersionDataV1,
+        request: ProviderCliRequestDataV1) -> Result<ProviderCliPlanDataV1, text>:
+    provider_cli_version_match_v1(version)?
+    if request.prompt != "" or request.model != "" or request.session_id != "" or request.extra_args.len() != 0:
+        return Err("provider-cli-control-action-fields")
+    var argv: [text] = []
+    var control = ProviderCliControlDataV1.Argv
+    var output = ProviderCliOutputDataV1.Text
+    var mechanism = ""
+    var names: [text] = []
+    match version.provider:
+        case ProviderCliProviderV1.Claude:
+            argv = ["auth", "logout"]
+            mechanism = "claude-auth-logout"
+            names = ["CLAUDE_CONFIG_DIR"]
+        case ProviderCliProviderV1.Codex:
+            argv = ["logout"]
+            mechanism = "codex-logout"
+            names = ["CODEX_HOME"]
+        case ProviderCliProviderV1.Kimi:
+            control = ProviderCliControlDataV1.ExternalCredentialInspectionRequired
+            output = ProviderCliOutputDataV1.None
+            mechanism = "kimi-isolated-credential-dir-removal"
+            names = ["KIMI_CODE_HOME", "KIMI_HOME", "HOME"]
+        case ProviderCliProviderV1.Agy:
+            control = ProviderCliControlDataV1.ExternalCredentialInspectionRequired
+            output = ProviderCliOutputDataV1.None
+            mechanism = "agy-isolated-credential-dir-removal"
+            names = ["HOME", "XDG_CONFIG_HOME"]
+        case ProviderCliProviderV1.Gemini:
+            control = ProviderCliControlDataV1.ExternalCredentialInspectionRequired
+            output = ProviderCliOutputDataV1.None
+            mechanism = "gemini-isolated-credential-dir-removal"
+            names = ["HOME", "XDG_CONFIG_HOME"]
+    Ok(ProviderCliPlanDataV1(provider: version.provider, version: version.version,
+        action: ProviderCliActionV1.Logout, control: control, argv: argv,
+        stdin_text: "", output: output, requires_external_containment: false,
+        auth_mechanism: mechanism, credential_environment_names: names))
+
 pub fn plan_provider_cli_action_v1(version: ProviderCliVersionDataV1,
         request: ProviderCliRequestDataV1) -> Result<ProviderCliPlanDataV1, text>:
     provider_cli_version_match_v1(version)?
+    if request.action == ProviderCliActionV1.Login:
+        return provider_cli_login_plan_v1(version, request)
+    if request.action == ProviderCliActionV1.Logout:
+        return provider_cli_logout_plan_v1(version, request)
     if request.action == ProviderCliActionV1.AuthInspect or request.action == ProviderCliActionV1.Interrupt:
         if request.prompt != "" or request.model != "" or request.session_id != "" or request.extra_args.len() != 0:
             return Err("provider-cli-control-action-fields")
@@ -203,6 +310,11 @@ pub fn plan_provider_cli_action_v1(version: ProviderCliVersionDataV1,
             if request.model != "": argv = argv + ["--model", request.model]
             if request.action == ProviderCliActionV1.Resume: argv = argv + ["--session", request.session_id]
             output = ProviderCliOutputDataV1.JsonLines
+        case ProviderCliProviderV1.Agy:
+            argv = ["--print", "--output-format", "json"]
+            if request.model != "": argv = argv + ["--model", request.model]
+            if request.action == ProviderCliActionV1.Resume: argv = argv + ["--conversation", request.session_id]
+            argv = argv + ["--", request.prompt]
     Ok(ProviderCliPlanDataV1(provider: version.provider, version: version.version,
         action: request.action, control: ProviderCliControlDataV1.Argv, argv: argv,
         stdin_text: stdin_text, output: output,
