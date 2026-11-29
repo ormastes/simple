@@ -4,8 +4,8 @@
 Registered async initialization (immutable-views plan section 3.3-3.4, phase
 P3): a per-(arena, generation, node, attr) once-only gate over the existing
 write-once `phase_cell_*_v1` cells. The registry adds only what the cells lack:
-a producer/declared type check, an epoch fence so a stale build attempt cannot
-publish, and the zero-slot guarantee for nodes with no pending field. Readers
+a producer/declared type check, producer-attempt and lifecycle-epoch fences,
+and the zero-slot guarantee for nodes with no pending field. Readers
 are compiler authors.
 Plan: doc/03_plan/compiler/data/immutable_views_async_init_revisions_2026-11-13.md
 (ASY-01, ASY-02, ASY-06, ASY-07, ASY-08). Category: Language.
@@ -109,3 +109,32 @@ describe "ASY-07 cycle and stale attempt":
         val reg = decl(async_init_registry_new_v1(3), 42, "inferred_type")
         val key = async_init_key_v1(1, 7, 42, "inferred_type")
         expect(async_init_fail_v1(reg, key, 4, "late").is_err()).to_equal(true)
+
+    it "settles a claimed cell only for the matching attempt, incarnation and epoch":
+        val key = async_init_key_v1(1, 7, 42, "inferred_type")
+        val current = async_init_claim_v1(async_init_registry_new_v1(3), 1, 7, 42, "inferred_type", "TypeId", "TypeId", 10).unwrap()
+        val pending = async_init_await_v1(current.0, "reader:1", key).unwrap().0
+        val old_attempt = async_init_claim_v1(async_init_registry_new_v1(3), 1, 7, 42, "inferred_type", "TypeId", "TypeId", 9).unwrap().1
+        val old_incarnation = async_init_claim_v1(async_init_registry_new_v1(3), 1, 6, 42, "inferred_type", "TypeId", "TypeId", 10).unwrap().1
+        val old_epoch = async_init_claim_v1(async_init_registry_new_v1(2), 1, 7, 42, "inferred_type", "TypeId", "TypeId", 10).unwrap().1
+        expect(async_init_publish_claimed_v1(pending, old_attempt, "stale").unwrap_err()).to_start_with("E_ASYNC_INIT_STALE")
+        expect(async_init_fail_claimed_v1(pending, old_incarnation, "stale").unwrap_err()).to_start_with("E_ASYNC_INIT_STALE")
+        expect(async_init_cancel_claimed_v1(pending, old_epoch).unwrap_err()).to_start_with("E_ASYNC_INIT_STALE")
+        expect(async_init_publish_v1(pending, key, 3, "unclaimed").unwrap_err()).to_start_with("E_ASYNC_INIT_STALE")
+        expect(async_init_cancel_v1(pending, key, 3).unwrap_err()).to_start_with("E_ASYNC_INIT_STALE")
+        val settled = async_init_publish_claimed_v1(pending, current.1, "type:i64").unwrap()
+        expect(settled.1).to_equal(["reader:1"])
+        expect(async_init_publish_claimed_v1(settled.0, current.1, "duplicate").is_err()).to_equal(true)
+        val ready = async_init_await_v1(settled.0, "reader:2", key).unwrap()
+        expect(phase_await_value_v1(ready.1)).to_equal("type:i64")
+
+    it "cancels through the claimed permit and releases the readers once":
+        val key = async_init_key_v1(1, 7, 42, "inferred_type")
+        val claimed = async_init_claim_v1(async_init_registry_new_v1(3), 1, 7, 42, "inferred_type", "TypeId", "TypeId", 10).unwrap()
+        val pending = async_init_await_v1(claimed.0, "reader:1", key).unwrap().0
+        val cancelled = async_init_cancel_claimed_v1(pending, claimed.1).unwrap()
+        expect(cancelled.1).to_equal(["reader:1"])
+        expect(async_init_cancel_claimed_v1(cancelled.0, claimed.1).is_err()).to_equal(true)
+        val seen = async_init_await_v1(cancelled.0, "reader:2", key).unwrap()
+        expect(phase_await_outcome_code_v1(seen.1)).to_equal(3)
+        expect(phase_await_value_v1(seen.1)).to_equal("cancelled")

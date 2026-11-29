@@ -5,8 +5,8 @@
 # attr)`. The once-only state machine, waiter release, failure propagation and
 # cycle check are the existing `phase_cell_*_v1` cells in
 # node_lifecycle_contracts.spl; this module adds only the checks they lack: a
-# producer/declared type match (E_ASYNC_INIT_TYPE), an epoch fence so a task of
-# a superseded build attempt cannot publish (E_ASYNC_INIT_STALE), and the
+# producer/declared type match (E_ASYNC_INIT_TYPE), a producer-attempt and
+# lifecycle-epoch fence against stale completion (E_ASYNC_INIT_STALE), and the
 # guarantee that a node with no registered producer owns no slot at all.
 # Values are state-machine transitions returning a new registry (lockless); the
 # runtime binding must agree with these outcomes.
@@ -15,9 +15,18 @@ use compiler.common.data.node_lifecycle_contracts.*
 pub struct AsyncInitRegistryV1:
     cells: PhaseCellTableV1
     epoch: i64
+    producer_attempts: Dict<text, i64>
+
+pub struct AsyncInitProducerPermitV1:
+    key: text
+    epoch: i64
+    attempt: i64
 
 pub fn async_init_registry_new_v1(epoch: i64) -> AsyncInitRegistryV1:
-    AsyncInitRegistryV1(cells: phase_cell_table_new_v1(), epoch: epoch)
+    AsyncInitRegistryV1(cells: phase_cell_table_new_v1(), epoch: epoch, producer_attempts: {})
+
+fn async_init_with_cells_v1(reg: AsyncInitRegistryV1, cells: PhaseCellTableV1) -> AsyncInitRegistryV1:
+    AsyncInitRegistryV1(cells: cells, epoch: reg.epoch, producer_attempts: reg.producer_attempts)
 
 pub fn async_init_key_v1(arena: i64, generation: i64, node: i64, attr: text) -> text:
     phase_cell_key_v1("{arena}:{generation}", "{node}:{attr}")
@@ -33,8 +42,19 @@ pub fn async_init_declare_v1(reg: AsyncInitRegistryV1, arena: i64, generation: i
         return Err("E_ASYNC_INIT_TYPE: producer yields `{producer_type}` but attribute `{attr}` is `{declared_type}`")
     val declared = phase_cell_declare_v1(reg.cells, "{arena}:{generation}", "{node}:{attr}")
     match declared:
-        case Ok(table): Ok(AsyncInitRegistryV1(cells: table, epoch: reg.epoch))
+        case Ok(table): Ok(async_init_with_cells_v1(reg, table))
         case Err(why): Err("E_ASYNC_INIT_DUPLICATE: " + why)
+
+pub fn async_init_claim_v1(reg: AsyncInitRegistryV1, arena: i64, generation: i64, node: i64, attr: text,
+                           declared_type: text, producer_type: text, attempt: i64) -> Result<(AsyncInitRegistryV1, AsyncInitProducerPermitV1), text>:
+    if attempt < 0:
+        return Err("E_ASYNC_INIT_STALE: invalid producer attempt {attempt}")
+    val declared = async_init_declare_v1(reg, arena, generation, node, attr, declared_type, producer_type)?
+    val key = async_init_key_v1(arena, generation, node, attr)
+    var attempts = reg.producer_attempts
+    attempts[key] = attempt
+    val claimed = AsyncInitRegistryV1(cells: declared.cells, epoch: reg.epoch, producer_attempts: attempts)
+    Ok((claimed, AsyncInitProducerPermitV1(key: key, epoch: reg.epoch, attempt: attempt)))
 
 fn async_init_fence_v1(reg: AsyncInitRegistryV1, key: text, epoch: i64) -> Result<bool, text>:
     if epoch != reg.epoch:
@@ -43,13 +63,36 @@ fn async_init_fence_v1(reg: AsyncInitRegistryV1, key: text, epoch: i64) -> Resul
 
 pub fn async_init_publish_v1(reg: AsyncInitRegistryV1, key: text, epoch: i64, value: text) -> Result<(AsyncInitRegistryV1, [text]), text>:
     async_init_fence_v1(reg, key, epoch)?
+    if reg.producer_attempts.contains_key(key):
+        return Err("E_ASYNC_INIT_STALE: '{key}' requires its claimed producer permit")
     val settled = phase_cell_publish_v1(reg.cells, key, value)?
-    Ok((AsyncInitRegistryV1(cells: settled.0, epoch: reg.epoch), settled.1))
+    Ok((async_init_with_cells_v1(reg, settled.0), settled.1))
 
 pub fn async_init_fail_v1(reg: AsyncInitRegistryV1, key: text, epoch: i64, reason: text) -> Result<(AsyncInitRegistryV1, [text]), text>:
     async_init_fence_v1(reg, key, epoch)?
+    if reg.producer_attempts.contains_key(key):
+        return Err("E_ASYNC_INIT_STALE: '{key}' requires its claimed producer permit")
     val settled = phase_cell_fail_v1(reg.cells, key, reason)?
-    Ok((AsyncInitRegistryV1(cells: settled.0, epoch: reg.epoch), settled.1))
+    Ok((async_init_with_cells_v1(reg, settled.0), settled.1))
+
+fn async_init_check_permit_v1(reg: AsyncInitRegistryV1, permit: AsyncInitProducerPermitV1) -> Result<bool, text>:
+    async_init_fence_v1(reg, permit.key, permit.epoch)?
+    if not reg.producer_attempts.contains_key(permit.key) or reg.producer_attempts[permit.key] != permit.attempt:
+        return Err("E_ASYNC_INIT_STALE: '{permit.key}' does not have producer attempt {permit.attempt}")
+    Ok(true)
+
+pub fn async_init_publish_claimed_v1(reg: AsyncInitRegistryV1, permit: AsyncInitProducerPermitV1, value: text) -> Result<(AsyncInitRegistryV1, [text]), text>:
+    async_init_check_permit_v1(reg, permit)?
+    val settled = phase_cell_publish_v1(reg.cells, permit.key, value)?
+    Ok((async_init_with_cells_v1(reg, settled.0), settled.1))
+
+pub fn async_init_fail_claimed_v1(reg: AsyncInitRegistryV1, permit: AsyncInitProducerPermitV1, reason: text) -> Result<(AsyncInitRegistryV1, [text]), text>:
+    async_init_check_permit_v1(reg, permit)?
+    val settled = phase_cell_fail_v1(reg.cells, permit.key, reason)?
+    Ok((async_init_with_cells_v1(reg, settled.0), settled.1))
+
+pub fn async_init_cancel_claimed_v1(reg: AsyncInitRegistryV1, permit: AsyncInitProducerPermitV1) -> Result<(AsyncInitRegistryV1, [text]), text>:
+    async_init_fail_claimed_v1(reg, permit, "cancelled")
 
 # Cancellation is a terminal failure with the reason "cancelled"; waiters are
 # released exactly as for any other failure.
@@ -58,4 +101,4 @@ pub fn async_init_cancel_v1(reg: AsyncInitRegistryV1, key: text, epoch: i64) -> 
 
 pub fn async_init_await_v1(reg: AsyncInitRegistryV1, consumer: text, producer: text) -> Result<(AsyncInitRegistryV1, PhaseAwaitOutcomeV1), text>:
     val waited = phase_cell_await_v1(reg.cells, consumer, producer)?
-    Ok((AsyncInitRegistryV1(cells: waited.0, epoch: reg.epoch), waited.1))
+    Ok((async_init_with_cells_v1(reg, waited.0), waited.1))
