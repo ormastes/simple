@@ -54,7 +54,4 @@ int64_t rt_privspawn_free_v1(int64_t spawn);
 /* Reap a pid returned by rt_privspawn_run_v1: blocking waitpid, raw status. */
 int64_t rt_privspawn_wait_v1(int64_t pid);
 
-#ifdef SIMPLE_PRIVDROP_V1_IMPLEMENTATION
-#include "runtime_privdrop_v1.c"
-#endif
 #endif
