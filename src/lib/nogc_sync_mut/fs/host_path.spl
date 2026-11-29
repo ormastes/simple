@@ -35,6 +35,7 @@
 # std.sffi.platform (the ONLY file that still declares the extern) so no two
 # call sites can ever disagree on its signature again.
 use std.sffi.platform.{platform_name_raw}
+use std.nogc_sync_mut.sffi.system_env_core.{env_get_nilable}
 
 fn _host_is_windows(platform: text) -> bool:
     # Fast exact-match arm for the three names the runtime actually emits, so
@@ -102,8 +103,31 @@ pub fn host_path_native_for(path: text, platform: text) -> text:
     runs before it.
     """
     if not _host_is_windows(platform): return path
-    val native = _mingw_drive_to_windows(path.replace("\\", "/")).replace("/", "\\")
+    host_path_native_windows_tmp(path, _host_user_temp())
+
+pub fn host_path_native_windows_tmp(path: text, temp: text) -> text:
+    """Windows conversion with an EXPLICIT user temp dir (the test seam).
+
+    Owner decision 2026-11-29: POSIX `/tmp` and `/tmp/...` map to the user temp
+    dir (`%TEMP%`), matching Git Bash/MSYS, NOT the drive root `C:\\tmp`. An
+    empty `temp` leaves `/tmp` to the drive-root fallback. `/tmpfoo` is not `/tmp`.
+    """
+    var canonical = path.replace("\\", "/")
+    if temp != "":
+        var base = temp.replace("\\", "/")
+        while base.ends_with("/") and base.byte_len() > 1:
+            base = base.slice(0, base.byte_len() - 1)
+        if canonical == "/tmp":
+            canonical = base
+        elif canonical.starts_with("/tmp/"):
+            canonical = base + canonical.slice(4, canonical.byte_len())
+    val native = _mingw_drive_to_windows(canonical).replace("/", "\\")
     _host_long_path(native)
+
+fn _host_user_temp() -> text:
+    val temp = env_get_nilable("TEMP") ?? ""
+    if temp != "": return temp
+    env_get_nilable("TMP") ?? ""
 
 fn _host_long_path(native: text) -> text:
     """Prefix an over-long absolute Windows path so the ANSI file APIs accept it.
