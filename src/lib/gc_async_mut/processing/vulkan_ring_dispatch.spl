@@ -8,6 +8,8 @@ descriptor and storage allocation. Two idle programs can share the lease.
 use std.gc_async_mut.gpu.engine2d.vulkan_async_submission.{
     VulkanAsyncSubmissionSession, VULKAN_ASYNC_PENDING, VULKAN_ASYNC_RETIRED, VULKAN_ASYNC_UNKNOWN
 }
+use std.gc_async_mut.processing.vulkan_db_filter_u32.{processing_scan_vulkan_shader_words}
+use std.gc_async_mut.processing.vulkan_tile_shader.{processing_vulkan_tile_shader_words}
 use std.nogc_sync_mut.gpu.engine2d.vulkan_word_io.{vulkan_compile_words, vulkan_upload_words_at, vulkan_push_words, vulkan_read_words_at,
     VULKAN_WORD_TRANSFER_LIMIT, VULKAN_STORAGE_WORD_LIMIT}
 use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
@@ -31,8 +33,14 @@ enum ProcessingVulkanRingDispatchOutcome:
     Failed(text)
     Completed(ProcessingVulkanRingWords)
 
+# The key selects the artifact and its ABI exclusively inside this owner.
+# Callers cannot pair externally supplied shader bytes with a cache key.
+enum ProcessingVulkanProgramKey:
+    Scan
+    Tile
+
 class _VulkanRingProgram:
-    operation: text
+    operation: ProcessingVulkanProgramKey
     push_word_count: i64
     pipeline: i64
     shader: i64
@@ -50,7 +58,7 @@ class _VulkanRingProgram:
 
 class ProcessingVulkanRingDispatch:
     ring: VulkanAsyncSubmissionSession
-    operation: text
+    operation: ProcessingVulkanProgramKey
     device_uuid: text
     driver_uuid: text
     active: _VulkanRingProgram?
@@ -67,42 +75,33 @@ class ProcessingVulkanRingDispatch:
 
     # On preparation failure return the owner so it can retry cleanup while
     # retaining its lease. No work can be offered until prepare succeeds.
-    static fn open(operation: text, retain_standby: bool = true) -> ProcessingVulkanRingDispatch:
+    static fn open(operation: ProcessingVulkanProgramKey, retain_standby: bool = true) -> ProcessingVulkanRingDispatch:
         ProcessingVulkanRingDispatch(ring: VulkanAsyncSubmissionSession.open(3),
             operation: operation, device_uuid: "", driver_uuid: "", active: None, standby: None,
             retain_standby: retain_standby, program_creations: 0, descriptor: 0, buffer: 0, token: 0, count: 0, output_offset: 0, poisoned: false, closing: false)
 
-    me prepare(expected_device_token: i64, operation: text, shader_words: [u32],
-            push_word_count: i64, require_fp32: bool) -> Result<bool, text>:
+    me prepare(expected_device_token: i64, operation: ProcessingVulkanProgramKey) -> Result<bool, text>:
         if not self.ring.is_open() or self.closing or self.poisoned:
             return Err("vulkan-ring-unavailable")
         val identity = match vulkan_sffi_selected_device_identity_v1(expected_device_token):
             case Ok(physical): physical
             case Err(_): return Err("vulkan-ring-bound-physical-device-required")
-        if require_fp32 and not vulkan_sffi_selected_device_tile_fp32_admitted_v1(expected_device_token):
+        if operation == ProcessingVulkanProgramKey.Tile and not vulkan_sffi_selected_device_tile_fp32_admitted_v1(expected_device_token):
             return Err("vulkan-ring-tile-fp32-controls-unavailable")
-        if push_word_count <= 0 or push_word_count > 32:
-            return Err(self._reason("invalid-push-count"))
         if self.active.is_some():
             val active = self.active.unwrap()
             if active.pipeline > 0 and active.operation == operation:
-                return self._check_push_abi(active, push_word_count)
+                return Ok(true)
         if self.token != 0:
             return Err("vulkan-ring-pipeline-in-flight")
         if self.standby.is_some():
             val standby = self.standby.unwrap()
-            if standby.operation == operation:
-                val checked = self._check_push_abi(standby, push_word_count)
-                if checked.is_err():
-                    return checked
-                self.standby = self.active
-                self.active = Some(standby)
-                self.operation = operation
-                return checked
-            if not standby.retire():
-                self.poisoned = true
-                return Err(self._reason("program-release-failed"))
-            self.standby = None
+            if standby.operation != operation:
+                return Err(self._reason("program-identity-invariant"))
+            self.standby = self.active
+            self.active = Some(standby)
+            self.operation = operation
+            return Ok(true)
         if self.retain_standby and self.active.is_some() and self.active.unwrap().pipeline > 0:
             self.standby = self.active
             self.active = None
@@ -112,7 +111,7 @@ class ProcessingVulkanRingDispatch:
         self.operation = operation
         self.device_uuid = identity.device_uuid
         self.driver_uuid = identity.driver_uuid
-        val attempted = self._create_active_program(operation, shader_words, push_word_count)
+        val attempted = self._create_active_program(operation)
         if attempted.is_ok():
             return attempted
         if self.standby.is_none():
@@ -124,18 +123,18 @@ class ProcessingVulkanRingDispatch:
             self.poisoned = true
             return Err(self._reason("program-release-failed"))
         self.retain_standby = false
-        val fallback = self._create_active_program(operation, shader_words, push_word_count)
+        val fallback = self._create_active_program(operation)
         if fallback.is_err():
             self.poisoned = self.active.unwrap().shader > 0
         fallback
 
-    fn _check_push_abi(program: _VulkanRingProgram, push_word_count: i64) -> Result<bool, text>:
-        if program.push_word_count != push_word_count:
-            return Err(self._reason("invalid-push-count"))
-        Ok(true)
-
-    me _create_active_program(operation: text, shader_words: [u32],
-                              push_word_count: i64) -> Result<bool, text>:
+    me _create_active_program(operation: ProcessingVulkanProgramKey) -> Result<bool, text>:
+        val push_word_count = match operation:
+            case ProcessingVulkanProgramKey.Scan: 3
+            case ProcessingVulkanProgramKey.Tile: 9
+        val shader_words = match operation:
+            case ProcessingVulkanProgramKey.Scan: processing_scan_vulkan_shader_words()
+            case ProcessingVulkanProgramKey.Tile: processing_vulkan_tile_shader_words()
         val program = _VulkanRingProgram(operation: operation, push_word_count: push_word_count,
             pipeline: 0, shader: 0)
         self.active = Some(program)
@@ -148,14 +147,17 @@ class ProcessingVulkanRingDispatch:
         self.program_creations = self.program_creations + 1
         Ok(true)
 
-    fn is_ready(operation: text) -> bool:
+    fn is_ready(operation: ProcessingVulkanProgramKey) -> bool:
         if self.active.is_none() or self.token != 0 or self.closing or self.poisoned:
             return false
         val active = self.active.unwrap()
         active.operation == operation and active.pipeline > 0
 
     fn _reason(suffix: text) -> text:
-        "vulkan-ring-{self.operation}-{suffix}"
+        val label = match self.operation:
+            case ProcessingVulkanProgramKey.Scan: "scan"
+            case ProcessingVulkanProgramKey.Tile: "tile"
+        "vulkan-ring-{label}-{suffix}"
 
     me _drop_payload() -> bool:
         if self.descriptor > 0:
@@ -173,7 +175,7 @@ class ProcessingVulkanRingDispatch:
             self.poisoned = true
         ProcessingVulkanRingDispatchOutcome.Rejected(reason)
 
-    me submit(operation: text, first: [u32], second: [u32], push: [u32],
+    me submit(operation: ProcessingVulkanProgramKey, first: [u32], second: [u32], push: [u32],
               count: i64, overwrite_first: bool) -> ProcessingVulkanRingDispatchOutcome:
         if not self.is_ready(operation):
             return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("not-ready"))
@@ -269,4 +271,4 @@ class ProcessingVulkanRingDispatch:
         self.standby = None
         true
 
-export ProcessingVulkanRingDispatch, ProcessingVulkanRingDispatchOutcome, ProcessingVulkanRingWords
+export ProcessingVulkanProgramKey, ProcessingVulkanRingDispatch, ProcessingVulkanRingDispatchOutcome, ProcessingVulkanRingWords
