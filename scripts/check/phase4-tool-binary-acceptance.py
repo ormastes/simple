@@ -182,7 +182,9 @@ def lsp_worker_prerequisite(binary, expected_hash, timeout, directory):
             os.close(descriptor)
         require(hashlib.sha256(binary.read_bytes()).hexdigest() == expected_hash, "LSP worker image bytes changed")
         require(hashlib.sha256(helper.read_bytes()).hexdigest() == helper_hash, "bounded LSP worker owner changed")
-    (directory / "worker-binding.sdn").write_text("schema: same-image-lsp-worker-prerequisite-v1\nimage: "
+    (directory / "worker-binding.sdn").write_text("schema: same-image-lsp-worker-prerequisite-v1\n"
+        "scope: direct-worker-prerequisites-only-protocol-checks-reported-separately\nchecks: 2\n"
+        "probes: [worker-positive, worker-missing]\nimage: "
         + json.dumps(str(binary)) + "\nsha256: " + expected_hash + "\nhelper_sha256: " + helper_hash + "\n")
     return dict(os.environ, SIMPLE_BINARY=str(binary)), missing.resolve()
 
