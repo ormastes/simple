@@ -1,6 +1,8 @@
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use compiler.common.driver_core_types.{CompileResult}
-use std.io_runtime.{file_read_nullable, env_get_nullable, env_set, process_run}
+use compiler.driver.driver_public_header_parse.{find_matching_close_paren, split_top_level_params}
+use compiler.backend.callback_trampoline.{is_callback_type, build_callback_typedef, emit_callback_typedef, CallbackTypedef}
+use std.io_runtime.{file_read_nullable, env_get_nullable, env_set, process_run, get_args}
 use std.nogc_sync_mut.spec.engine_probe.{self_exe_path}
 
 extern fn rt_file_exists(path: text) -> bool
@@ -90,8 +92,10 @@ fn _build_native_shared_library(path: text, output: text) -> CompileResult:
     val guard_error = check_compile_delegation_guard("shared library build", simple_bin)
     if guard_error != "":
         return CompileResult.RuntimeError(guard_error)
+    val prev_marker = env_get_nullable("SIMPLE_COMPILE_DELEGATED") ?? ""
     mark_compile_delegated()
     val (stdout, stderr, exit_code) = process_run(simple_bin, ["compile", path, "--native", "--shared", "--strip", "-o", output])
+    env_set("SIMPLE_COMPILE_DELEGATED", prev_marker)
     val combined = clean_child_output(stdout, stderr)
     if exit_code == 0 and rt_file_exists(output):
         return CompileResult.Success(combined)
@@ -140,7 +144,7 @@ fn _parse_exports(source: text) -> SharedExports:
 
     var needs_wrapper = classes.len() > 0
     for fn_item in functions:
-        if _is_result_type(fn_item.return_type):
+        if _is_result_type(fn_item.return_type) or _has_callback_param(fn_item.params):
             needs_wrapper = true
     SharedExports(classes: classes, functions: functions, needs_wrapper: needs_wrapper, error: "")
 
@@ -259,14 +263,19 @@ fn _parse_signature(line: text) -> SharedItemParse:
     val open = line.find("(")
     if open < 0:
         return SharedItemParse(item: _empty_fn(), next_index: 0, error: "failed to parse signature: {line}")
-    val close = line.find(")")
+    val close = find_matching_close_paren(line, open)
     if close < 0:
         return SharedItemParse(item: _empty_fn(), next_index: 0, error: "failed to parse signature: {line}")
     val name_part = line.substring(0, open)
     val params_part = line.substring(open + 1, close)
     var return_type = "void"
-    if line.contains("->"):
-        return_type = line.split("->")[1].trim()
+    val tail = line.substring(close + 1).trim()
+    if tail.starts_with("->"):
+        var suffix = tail.substring(2).trim()
+        if suffix.ends_with(":"):
+            suffix = suffix.substring(0, suffix.byte_len() - 1).trim()
+        if suffix != "":
+            return_type = suffix
     SharedItemParse(
         item: SharedFn(
             name: name_part.trim(),
@@ -285,17 +294,23 @@ fn _parse_signature(line: text) -> SharedItemParse:
 fn _parse_params(params_text: text) -> [SharedParam]:
     if params_text == "" or params_text == "self":
         return []
-    val raw_parts = params_text.split(",")
+    val raw_parts = split_top_level_params(params_text)
     var params: [SharedParam] = []
     for raw_part in raw_parts:
         val part = raw_part.trim()
         if part == "" or part == "self":
             continue
-        val pair = part.split(":")
-        if pair.len() < 2:
+        val colon = part.find(":")
+        if colon < 0:
             continue
-        params = params.push(SharedParam(name: pair[0].trim(), type_name: pair[1].trim()))
+        params = params.push(SharedParam(name: part.substring(0, colon).trim(), type_name: part.substring(colon + 1).trim()))
     params
+
+fn _has_callback_param(params: [SharedParam]) -> bool:
+    for param in params:
+        if is_callback_type(param.type_name.trim()):
+            return true
+    false
 
 fn _parse_result_pattern(lines: [text], start_index: i64) -> SharedItemParse:
     if start_index + 3 >= lines.len():
@@ -375,6 +390,12 @@ fn _emit_wrapper_cpp(parsed: SharedExports) -> text:
     lines = lines.push("void spl_library_shutdown(void) {}")
     lines = lines.push("")
 
+    val callback_typedefs = _collect_shared_callback_typedefs(parsed)
+    for cb in callback_typedefs:
+        lines = lines.push(emit_callback_typedef(cb))
+    if callback_typedefs.len() > 0:
+        lines = lines.push("")
+
     for class_item in parsed.classes:
         for method in class_item.methods:
             val symbol = class_item.name + "_dot_" + method.name
@@ -403,10 +424,36 @@ fn _emit_core_alias_decl(alias_name: text, symbol_name: text, return_type: text,
     val param_text = if cpp_params.len() == 0: "void" else: cpp_params.join(", ")
     "extern \"C\" " + _cpp_type(return_type) + " " + alias_name + "(" + param_text + ") asm(\"" + symbol_name + "\");"
 
+fn _collect_shared_callback_typedefs(parsed: SharedExports) -> [CallbackTypedef]:
+    var typedefs: [CallbackTypedef] = []
+    var seen_names: [text] = []
+    for fn_item in parsed.functions:
+        for param in fn_item.params:
+            val pt = param.type_name.trim()
+            if is_callback_type(pt):
+                val cb = build_callback_typedef(pt)
+                if not seen_names.contains(cb.name):
+                    seen_names = seen_names.push(cb.name)
+                    typedefs = typedefs.push(cb)
+    for class_item in parsed.classes:
+        for method in class_item.methods:
+            for param in method.params:
+                val pt = param.type_name.trim()
+                if is_callback_type(pt):
+                    val cb = build_callback_typedef(pt)
+                    if not seen_names.contains(cb.name):
+                        seen_names = seen_names.push(cb.name)
+                        typedefs = typedefs.push(cb)
+    typedefs
+
 fn _emit_forward_wrapper(lines: [text], fn_item: SharedFn) -> [text]:
     val ret_ty = _cpp_type(fn_item.return_type)
     val params_text = _named_param_text(fn_item.params, false)
-    lines = lines.push(ret_ty + " " + fn_item.name + "(" + params_text + ") {")
+    val export_name = if _has_callback_param(fn_item.params) and not fn_item.name.starts_with("spl_"):
+        "spl_" + fn_item.name
+    else:
+        fn_item.name
+    lines = lines.push(ret_ty + " " + export_name + "(" + params_text + ") {")
     if ret_ty == "void":
         if fn_item.body_expr != "":
             lines = lines.push("  " + fn_item.body_expr + ";")
@@ -493,7 +540,10 @@ fn _arg_names(params: [SharedParam], include_self: bool) -> text:
     parts.join(", ")
 
 fn _cpp_type(type_name: text) -> text:
-    match type_name:
+    val trimmed = type_name.trim()
+    if is_callback_type(trimmed):
+        return build_callback_typedef(trimmed).name
+    match trimmed:
         case "i64": "int64_t"
         case "text": "const char*"
         case "str": "const char*"
@@ -629,13 +679,31 @@ pub fn is_release_wrapper_self_delegation(resolved_bin: text, current_exe: text)
         return false
     current_exe.contains("/bin/release/") or current_exe.contains("/bootstrap/")
 
-pub fn compile_delegation_guard_decision(op_desc: text, marker: text, resolved_bin: text, current_exe: text) -> text:
+pub fn compile_delegation_guard_decision_for_mode(op_desc: text, marker: text, resolved_bin: text, current_exe: text, caller_subcommand: text) -> text:
     if marker == "1":
-        return compile_delegation_guard_message(op_desc)
-    if is_same_binary_path(resolved_bin, current_exe):
         return compile_delegation_guard_message(op_desc)
     if is_release_wrapper_self_delegation(resolved_bin, current_exe):
         return compile_delegation_guard_message(op_desc)
+    if is_same_binary_path(resolved_bin, current_exe):
+        if caller_subcommand == "run" or caller_subcommand == "test":
+            return ""
+        return compile_delegation_guard_message(op_desc)
+    ""
+
+pub fn compile_delegation_guard_decision(op_desc: text, marker: text, resolved_bin: text, current_exe: text) -> text:
+    compile_delegation_guard_decision_for_mode(op_desc, marker, resolved_bin, current_exe, "")
+
+fn _caller_subcommand() -> text:
+    val args = get_args()
+    if args.len() == 0:
+        return ""
+    val first = args[0]
+    if first == "run" or first == "test":
+        return first
+    if args.len() >= 2 and (args[1] == "run" or args[1] == "test"):
+        return args[1]
+    if first.ends_with(".spl"):
+        return "run"
     ""
 
 fn _current_exe_path_for_guard() -> text:
@@ -657,7 +725,7 @@ fn _current_exe_path_for_guard() -> text:
 pub fn check_compile_delegation_guard(op_desc: text, resolved_bin: text) -> text:
     val marker = env_get_nullable("SIMPLE_COMPILE_DELEGATED") ?? ""
     val current_exe = _current_exe_path_for_guard()
-    compile_delegation_guard_decision(op_desc, marker, resolved_bin, current_exe)
+    compile_delegation_guard_decision_for_mode(op_desc, marker, resolved_bin, current_exe, _caller_subcommand())
 
 # Call right before every legitimate external-compile spawn so a re-entrant
 # child refuses to delegate again instead of forking without bound.
