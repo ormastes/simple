@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 18 | 18 | 0 | 0 |
+| 19 | 19 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -24,7 +24,7 @@ The sibling spec proves the rule fires on the three measured shapes. A lint that
 | Design | doc/05_design/compiler/simd/simd_lint_design.md (line-oriented lint style) |
 | Research | doc/01_research/local/2d_rendering_perf_dma_alignment_soa_async.md |
 | Source | `test/01_unit/compiler/lint/gpu_2d_perf_edges_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -433,6 +433,28 @@ expect(gpu_2d_perf_codes(LANE, src)).to_equal(["G2DP003"])
 
 </details>
 
+#### reports nothing for a header whose return type is a plain scalar
+
+- scalar and bare-array return types reach the tuple predicate and are rejected
+   - Expected: gpu_2d_perf_codes(LANE, "fn f() -> i64:\n") equals `[]`
+   - Expected: gpu_2d_perf_codes(LANE, "fn f() -> [u32]:\n") equals `[]`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 4 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req NFR-2DP-001
+step("scalar and bare-array return types reach the tuple predicate and are rejected")
+expect(gpu_2d_perf_codes(LANE, "fn f() -> i64:\n")).to_equal([])
+expect(gpu_2d_perf_codes(LANE, "fn f() -> [u32]:\n")).to_equal([])
+```
+
+</details>
+
 #### returns nothing outside the lane even for offending text
 
 - same offending lines under a non-lane path
@@ -488,8 +510,8 @@ expect(summary).to_equal(["G2DP001@1", "G2DP002@3", "G2DP003@4"])
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 18 |
-| Active scenarios | 18 |
+| Total scenarios | 19 |
+| Active scenarios | 19 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -507,15 +529,15 @@ expect(summary).to_equal(["G2DP001@1", "G2DP002@3", "G2DP003@4"])
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `1fc8accf1349385c3c114bf62cb181a3c8c605377bf007554df277e14bf60072`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `f44ea5eca206077d06a751554703dc7101d38c055be0cd04738c7f06430d6d39`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `1fc8accf1349385c3c114bf62cb181a3c8c605377bf007554df277e14bf60072`.
+Source SHA-256: `f44ea5eca206077d06a751554703dc7101d38c055be0cd04738c7f06430d6d39`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `1fc8accf1349385c3c114bf62cb181a3c8c605377bf007554df277e14bf60072`  
+Source SHA-256: `f44ea5eca206077d06a751554703dc7101d38c055be0cd04738c7f06430d6d39`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **79/100**; effective score: **79/100**; blockers: **0**.
 

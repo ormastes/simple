@@ -24,7 +24,7 @@ The sibling spec shows each of the fourteen L-SIMD rules firing on its target
 | Design | doc/05_design/compiler/simd/simd_lint_design.md |
 | Research | doc/03_plan/compiler/simd_opt/simd_fixed_and_scalable_vectors.md |
 | Source | `test/01_unit/compiler/lint/simd_opportunity_lint_edges_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -1110,12 +1110,14 @@ expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]:\
    - Expected: stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != f(b[i]):\n        break\n", "t.spl")) equals `[]`
    - Expected: stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]:\n        break\n    print(i)\n", "t.spl")) equals `[]`
    - Expected: stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]:\n        x = 1\n", "t.spl")) equals `[]`
+- one-line if followed by an unconditional break at body level
+   - Expected: stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]: x = 1\n    break\n", "t.spl")) equals `[]`
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 5 lines folded for reproduction.
+Runnable source: 7 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -1124,6 +1126,8 @@ step("call in the if line, print after the break, no break on the next line")
 expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != f(b[i]):\n        break\n", "t.spl"))).to_equal([])
 expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]:\n        break\n    print(i)\n", "t.spl"))).to_equal([])
 expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]:\n        x = 1\n", "t.spl"))).to_equal([])
+step("one-line if followed by an unconditional break at body level")
+expect(stamp(lint_simd_byte_mismatch_scan("for i in 0..n:\n    if a[i] != b[i]: x = 1\n    break\n", "t.spl"))).to_equal([])
 ```
 
 </details>
@@ -1891,15 +1895,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `f2af30a14bc8f893680d21b44d559fa37084fa7a9fb8c58d1292fbc200b0804e`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `bcdb647450d271a85cab708b021511669a3ba9e172b701163d7f73f8d9f11574`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `f2af30a14bc8f893680d21b44d559fa37084fa7a9fb8c58d1292fbc200b0804e`.
+Source SHA-256: `bcdb647450d271a85cab708b021511669a3ba9e172b701163d7f73f8d9f11574`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `f2af30a14bc8f893680d21b44d559fa37084fa7a9fb8c58d1292fbc200b0804e`  
+Source SHA-256: `bcdb647450d271a85cab708b021511669a3ba9e172b701163d7f73f8d9f11574`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **84/100**; effective score: **84/100**; blockers: **0**.
 
