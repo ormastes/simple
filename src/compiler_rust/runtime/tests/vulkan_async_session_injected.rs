@@ -494,3 +494,28 @@ fn z_injected_failed_recovery_quarantines_without_fabricated_release() {
     assert_eq!(rt_vulkan_async_session_create(3), 0);
     assert_eq!(rt_vulkan_async_session_receipt(session, 1), 0);
 }
+
+#[cfg(simple_hosted_vulkan_unknown_fixture)]
+mod hosted_unknown {
+    use super::*;
+
+    #[no_mangle]
+    pub extern "C" fn rt_simple_gpu_provider_abi_version() -> i64 {
+        1
+    }
+
+    #[no_mangle]
+    pub extern "C" fn rt_simple_gpu_provider_backend_bits() -> i64 {
+        2
+    }
+
+    /// Test-only boundary. Native ownership and all session operations below
+    /// the boundary remain the real async implementation included above.
+    #[no_mangle]
+    pub extern "C" fn simple_test_vulkan_install_unknown_device() {
+        let device = Arc::new(VulkanDevice::default());
+        device.submit_outcome.store(2, Ordering::SeqCst);
+        *STATE.lock() = VulkanState::new();
+        STATE.lock().device = Some(device);
+    }
+}
