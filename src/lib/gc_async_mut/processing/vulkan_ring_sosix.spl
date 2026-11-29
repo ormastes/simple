@@ -1,0 +1,121 @@
+"""Single-slot SOSIX execution owner for the leased Vulkan U32 scan.
+
+The ring session handle is unique across reopen. The adapter owns its SOSIX
+slot and keeps the associated ring token private to the provider. Callers
+serialize access; observe advances at most one nonblocking provider poll.
+"""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.operation_v1.{
+    SosixOperationSlot, sosix_operation_slot_new, sosix_operation_begin,
+    sosix_operation_complete, sosix_operation_release, sosix_operation_is_terminal
+}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingBinding, ProcessingTicket, ProcessingObservation,
+    processing_binding_is_valid, processing_observe_owned_slot
+}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.db_filter_u32_ir.{ProcessingDbFilterU32Ir}
+use std.gc_async_mut.processing.vulkan_ring_db_filter_u32.{
+    ProcessingVulkanRingScan, ProcessingVulkanRingScanOutcome, ProcessingVulkanScanOutput
+}
+
+class ProcessingVulkanSosixScan:
+    scan: ProcessingVulkanRingScan
+    binding: ProcessingBinding
+    slot_index: u32
+    slot: SosixOperationSlot
+    native_token: i64
+    unknown: bool
+    closed: bool
+    output: ProcessingVulkanScanOutput?
+    failure: text
+
+    static fn open(session: SosixCapabilityRef, slot_index: u32) -> ProcessingVulkanSosixScan:
+        val scan = ProcessingVulkanRingScan.open()
+        val generation = if scan.ring.is_open(): scan.ring.handle.to_u64() else: 0u64
+        ProcessingVulkanSosixScan(scan: scan,
+            binding: ProcessingBinding(session: session, provider_generation: generation),
+            slot_index: slot_index, slot: sosix_operation_slot_new(),
+            native_token: 0, unknown: false, closed: false, output: nil, failure: "")
+
+    me prepare(expected_device_token: i64) -> Result<bool, text>:
+        if not processing_binding_is_valid(self.binding) or self.closed:
+            return Err("invalid-processing-binding")
+        self.scan.prepare(expected_device_token)
+
+    me submit(ir: ProcessingDbFilterU32Ir) -> Result<ProcessingTicket, text>:
+        if self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-scan-unavailable")
+        val begun = sosix_operation_begin(self.slot_index, self.slot, 0)
+        if not begun.accepted:
+            return Err(begun.reason)
+        match self.scan.submit(ir):
+            case ProcessingVulkanRingScanOutcome.Pending(token):
+                self.native_token = token
+                self.unknown = false
+            case ProcessingVulkanRingScanOutcome.Unknown(token):
+                self.native_token = token
+                self.unknown = true
+            case ProcessingVulkanRingScanOutcome.Rejected(reason): return Err(reason)
+            case _: return Err("vulkan-ring-scan-invalid-submit-outcome")
+        self.slot = begun.slot
+        Ok(ProcessingTicket(binding: self.binding, operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE))
+
+    me observe(ticket: ProcessingTicket) -> Result<ProcessingObservation, text>:
+        val observation = match processing_observe_owned_slot(
+            ticket, self.binding, self.slot_index, self.slot, not self.unknown):
+            case Ok(value): value
+            case Err(reason): return Err(reason)
+        if self.closed or self.unknown or sosix_operation_is_terminal(self.slot):
+            return Ok(observation)
+        var status = 0i32
+        var size = 0u64
+        match self.scan.observe(self.native_token):
+            case ProcessingVulkanRingScanOutcome.Pending(_): return Ok(ProcessingObservation.Pending)
+            case ProcessingVulkanRingScanOutcome.Completed(result):
+                self.output = Some(result)
+                size = result.row_ids.len().to_u64() * 8u64
+            case ProcessingVulkanRingScanOutcome.Failed(reason):
+                self.failure = reason
+                status = -5i32
+            case _:
+                self.unknown = true
+                return Ok(ProcessingObservation.Unknown)
+        val completed = sosix_operation_complete(self.slot, ticket.operation, status, size, size)
+        if not completed.accepted:
+            self.unknown = true
+            return Ok(ProcessingObservation.Unknown)
+        self.slot = completed.slot
+        self.native_token = 0
+        processing_observe_owned_slot(ticket, self.binding, self.slot_index, self.slot, true)
+
+    # Transfer the result exactly once and recycle only the retired slot.
+    me take_result(ticket: ProcessingTicket) -> Result<ProcessingVulkanScanOutput, text>:
+        match processing_observe_owned_slot(ticket, self.binding, self.slot_index, self.slot, not self.unknown):
+            case Err(reason): return Err(reason)
+            case Ok(ProcessingObservation.Terminal(_)): pass
+            case _: return Err("vulkan-sosix-scan-result-unavailable")
+        if self.native_token != 0:
+            return Err("vulkan-sosix-scan-not-retired")
+        val released = sosix_operation_release(self.slot, ticket.operation)
+        self.slot = released.slot
+        if self.output.is_some():
+            val result = self.output.unwrap()
+            self.output = nil
+            return Ok(result)
+        val reason = self.failure
+        self.failure = ""
+        if reason == "":
+            return Err("vulkan-sosix-scan-result-unavailable")
+        Err(reason)
+
+    # After forced quiescence a missing completion stays unknown. No terminal
+    # record or result is synthesized. Reopening creates a new binding.
+    me shutdown() -> bool:
+        self.closed = true
+        if self.native_token > 0:
+            self.unknown = true
+        self.scan.shutdown()
+
+export ProcessingVulkanSosixScan
