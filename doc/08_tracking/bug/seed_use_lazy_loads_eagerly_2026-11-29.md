@@ -159,11 +159,59 @@ Behaviour, base seed against fixed seed (interpreter lane):
 
 Tests:
 
-- `src/compiler_rust/driver/tests/interpreter_use_lazy_tests.rs`: 10 tests.
+- `src/compiler_rust/driver/tests/interpreter_use_lazy_tests.rs`: 15 tests (5 added by the review fix: init error at first use, top-level statements, same error at every use, worker first use, importer-scoped fallback).
 - `pipeline::module_loader::tests::use_lazy_target_is_not_parsed_on_the_interpreter_lane`.
 - `test/01_unit/compiler/95.interp/use_lazy_first_use_spec.spl` (SSpec), with
-  fixtures in `test/fixtures/compiler/use_lazy/`. It passes 5/5 on the fixed
+  fixtures in `test/fixtures/compiler/use_lazy/`. 7 examples after the review fix (7/7 on `-lazy2`, 5/7 on `-lazy`); it passed 5/5 on the fixed
   seed and 2/5 on the base seed.
+
+## Review fix (2026-11-30)
+
+An Opus review blocked the first version. Fixed in the seed:
+
+- **Failed loads.** Each lazy entry has a state: Pending, Loading, Loaded or
+  Failed(error). A failed load keeps its error. Every later use of a name it
+  binds returns that same error, including a failed glob, whose names were
+  registered before its init failed. A second importer of the same module
+  path also gets the stored error (`FAILED_MODULES`), so the half-finished
+  init never runs again.
+- **Top-level code.** A first-use load runs under `LazyInitGuard`. While the
+  guard is set, the per-module evaluator executes top-level statements
+  (`print`, `if`, loops) and propagates `val`/assignment initializer errors,
+  as the eager flattened lane does. Nested eager loads inside the lazy load
+  get the same treatment. A module shared with an eager importer still runs
+  its init once (`p_shared`: one `S INIT RAN`).
+- **Workers.** `InterpreterThreadState` now carries a copy of the lazy
+  table. The worker runs the closure body under `ClosureOriginGuard`, so the
+  closure's module owns the lookup. Before this, the copied
+  `CURRENT_EXEC_MODULE` named `std.concurrent.thread`.
+- **Scope.** Both triggers are per importer. An unknown name loads only the
+  executing importer's own globs.
+
+Probes, interpreter lane, base seed `-20261129-lazy.exe` against fixed seed
+`-20261129-lazy2.exe`:
+
+| probe | base | fixed |
+|---|---|---|
+| `use lazy lm_broken.{bf}`, then `bf()` (init `BX = undefined_thing_zz()`) | `a=1` (error swallowed) | `function undefined_thing_zz not found` |
+| `use lazy lm_broken.{bf, BX}`, then `BX` | `variable BX not found` | init error |
+| spec: second use of a parse-bad / missing / init-failed module | `pb not found` | same error as the first use (named and glob forms) |
+| `use lazy lm_glob.*` whose module has a top-level `print` | print never runs | `start`, init line, `g=7` |
+| typo in the entry while another module has a pending glob | n/a | not found, and the glob does not load |
+| first use on an isolated worker | `function lf not found` | `worker=23` |
+| cycle `a -> b -> a` | 111 | 111 |
+
+Peak working set / peak commit, same session, fixture as above:
+
+| seed | no import | `use` | `use lazy` (unused) |
+|---|---|---|---|
+| base | 16.8 MB / 45.3 MB | 192.5 MB / 230.2 MB | 16.6-16.9 MB / 45.3 MB |
+| fixed | 18.5 MB / 45.4 MB | 192.5 MB / 230.2 MB | 17.5-18.0 MB / 45.5 MB |
+
+Known cosmetic gap: the error location prefix for a lazy init failure takes
+the importer's call-site line with the module's file name, for example
+`lm_broken.spl:4:5` where eager prints `lm_broken.spl:3:5`. The message text
+is the real one.
 
 ## Still open
 
