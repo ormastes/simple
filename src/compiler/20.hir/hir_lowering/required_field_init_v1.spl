@@ -18,11 +18,9 @@
 # fields) is the per-class opt-in to async initialization. It never excuses an
 # omission: an authorized field still needs a bound producer.
 #
-# Imported layouts carry `has_default: false` for every field
-# (_Items/module_import_registration.spl:61), so a construction of an imported
-# type cannot be judged without false positives; it is counted in
-# `sites_unjudged` instead of reported. Every diagnostic is a DiagnosticV1 with
-# fix suggestions; no suggestion ever inserts nil/None.
+# The module surface supplies the owner contract for async-managed imports.
+# Constructors without an available contract are counted in sites_unjudged.
+# Each DiagnosticV1 includes fix suggestions that supply a value or a producer.
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
 use compiler.hir.generated.hir_visit.{HirVisitor, hir_visit_block, hir_visit_expr, hir_visit_stmt}
@@ -115,6 +113,7 @@ pub struct RequiredInitDiagnosticV1:
     span: Span
     message: text
     diagnostic: DiagnosticV1
+    async_managed: bool = false
 
 pub struct RequiredInitReportV1:
     rows: [RequiredInitDiagnosticV1]
@@ -170,12 +169,16 @@ fn required_init_is_optional_v1(ty: HirType) -> bool:
         case HirTypeKind.Optional(_): true
         case _: false
 
+pub fn hir_required_init_field_v1(symbols: SymbolTable, name: text, type_: HirType,
+                                  has_default: bool) -> RequiredInitFieldV1:
+    RequiredInitFieldV1(name: name,
+        required: (not has_default) and (not required_init_is_optional_v1(type_)),
+        type_key: required_init_type_key_v1(symbols, type_), span: type_.span)
+
 fn required_init_fields_v1(symbols: SymbolTable, fields: [HirField]) -> [RequiredInitFieldV1]:
     var out: [RequiredInitFieldV1] = []
     for f in fields:
-        out.push(RequiredInitFieldV1(name: f.name,
-            required: (not f.has_default) and (not required_init_is_optional_v1(f.type_)),
-            type_key: required_init_type_key_v1(symbols, f.type_), span: f.type_.span))
+        out.push(hir_required_init_field_v1(symbols, f.name, f.type_, f.has_default))
     out
 
 fn required_init_contains_v1(names: [text], name: text) -> bool:
@@ -316,7 +319,8 @@ class RequiredInitCollectorV1:
         val diag = DiagnosticV1.new(Severity.Error, code, message)
             .with_file(self.module_path).with_span(span).with_fixes(fixes)
         self.rows.push(RequiredInitDiagnosticV1(code: code, class_name: cls.name, field: field,
-            public: cls.public, span: span, message: message, diagnostic: diag))
+            public: cls.public, span: span, message: message, diagnostic: diag,
+            async_managed: cls.async_enabled))
 
     fn async_authorized(cls: RequiredInitClassV1, field: text) -> bool:
         cls.async_enabled and (cls.async_fields.len() == 0 or required_init_contains_v1(cls.async_fields, field))
@@ -556,14 +560,25 @@ fn required_init_tree_conflicts_v1(module_path: text, classes: [RequiredInitClas
                 seen_class[key] = cls
                 seen_span[key] = f.span
 
-# Verifier entry: classes and structs declared in this module, every function
-# body, deterministic function order (name, symbol id) like attr_access_sites.
+# Local-only verifier entry used by focused callers without module surfaces.
 pub fn hir_required_field_init_check_v1(module_name: text, module_path: text, symbols: SymbolTable,
                                         parser_classes: Dict<text, ParserClass>,
                                         classes: Dict<SymbolId, HirClass>,
                                         structs: Dict<SymbolId, HirStruct>,
                                         functions: Dict<SymbolId, HirFunction>) -> RequiredInitReportV1:
+    val imported_classes: Dict<i64, RequiredInitClassV1> = {}
+    hir_required_field_init_check_with_imports_v1(module_name, module_path, symbols,
+        parser_classes, classes, structs, functions, imported_classes)
+
+# Walk function bodies in name and symbol order, as in attr_access_sites.
+pub fn hir_required_field_init_check_with_imports_v1(module_name: text, module_path: text,
+        symbols: SymbolTable, parser_classes: Dict<text, ParserClass>,
+        classes: Dict<SymbolId, HirClass>, structs: Dict<SymbolId, HirStruct>,
+        functions: Dict<SymbolId, HirFunction>,
+        imported_classes: Dict<i64, RequiredInitClassV1>) -> RequiredInitReportV1:
     var class_of_symbol: Dict<i64, RequiredInitClassV1> = {}
+    for symbol_id in imported_classes.keys():
+        class_of_symbol[symbol_id] = imported_classes[symbol_id]
     var declared: [RequiredInitClassV1] = []
     for cls in classes.values():
         var async_enabled = false
