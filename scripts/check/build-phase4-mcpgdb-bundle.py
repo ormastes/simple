@@ -74,7 +74,7 @@ def bounded(root, evidence, name, argv, seconds, env, expected_status=0, cwd=Non
         helper = root / "scripts/bootstrap/run-process-group-bounded-log.pl"
         descriptor = os.open(evidence, os.O_RDONLY | os.O_DIRECTORY)
         common["output-parent"] = f"/proc/{os.getpid()}/fd/{descriptor}"
-        command = ["perl", str(helper)]
+        command = ["perl", helper.as_posix()]
     helper_sha = digest(helper)
     (evidence / (name + ".argv.sdn")).write_text("argv:\n" + "".join(
         "  - " + json.dumps(str(arg)) + "\n" for arg in argv), encoding="utf-8")
@@ -128,7 +128,7 @@ def source_pool(root):
     return rows
 
 
-def source_binding(root, revision, materialization):
+def source_binding(root, revision, materialization, evidence, label, environment):
     require(re.fullmatch("[0-9a-f]{40}", revision), "source revision must be an immutable Git SHA")
     observed = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
     require(observed == revision, "source HEAD differs from pinned revision")
@@ -142,11 +142,14 @@ def source_binding(root, revision, materialization):
         reader = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(reader)
         alias_sha, _ = reader.parse_materialization(materialization, root, revision)
-    subprocess.run(["perl", str(root / "scripts/bootstrap/product-overlay.pl"), "source-check", str(root)],
-                   cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                   timeout=30, check=True)
+    # Git/MSYS Perl's FindBin rejects native backslash script/root arguments.
+    # Keep the existing process owner so an early refusal retains bounded output.
+    bounded(root, evidence, label, ["perl", "-I", (root / "scripts/bootstrap/lib").as_posix(),
+                                   (root / "scripts/bootstrap/product-overlay.pl").as_posix(),
+                                   "source-check", root.as_posix()], 30, environment)
     owners = ["scripts/check/build-phase4-mcpgdb-bundle.py", "scripts/check/phase4-tool-binary-acceptance.py",
-              "scripts/bootstrap/product-overlay.pl", "scripts/bootstrap/collect-windows-phase2-objects.py"]
+              "scripts/bootstrap/product-overlay.pl", "scripts/bootstrap/lib/BootstrapProductOverlay.pm",
+              "scripts/bootstrap/collect-windows-phase2-objects.py"]
     for relative in owners:
         expected = subprocess.check_output(["git", "rev-parse", "HEAD:" + relative], cwd=root, text=True).strip()
         actual = subprocess.check_output(["git", "hash-object", "--", relative], cwd=root, text=True).strip()
@@ -230,7 +233,8 @@ def main():
     evidence = output / "evidence"
     evidence.mkdir()
     environment = os.environ.copy()
-    before = source_binding(root, args.source_revision, args.materialization_receipt)
+    before = source_binding(root, args.source_revision, args.materialization_receipt,
+                            evidence, "source-before-overlay", environment)
     cc = environment.get("CC") or environment.get("SIMPLE_CC")
     require(bool(cc), "explicit target C compiler environment is required")
     cc_path = Path(shutil.which(cc) or cc).resolve(strict=True)
@@ -302,7 +306,8 @@ def main():
     (evidence / "build-failures.sdn").write_text("failures:\n" + "".join(
         f"  - role: {json.dumps(role)}\n    error: {json.dumps(error)}\n" for role, error in build_failures), encoding="utf-8")
     require(not build_failures, "one or more native bundle entries failed; independent logs retained")
-    require(source_binding(root, args.source_revision, args.materialization_receipt) == before,
+    require(source_binding(root, args.source_revision, args.materialization_receipt,
+                           evidence, "source-after-overlay", environment) == before,
             "consumed source/materialization binding changed during six builds")
     require(digest(cc_path) == cc_sha, "target C compiler changed during six builds")
     runtime_input = output / "runtime-input.sdn"
