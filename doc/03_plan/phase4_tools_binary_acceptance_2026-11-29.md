@@ -262,3 +262,27 @@ diagnostic lane flags in that group so different selections run independently
 while duplicate selections still supersede stale runs. Run 46264359337 (T32
 LSP MCP) was queued at observation; the older all-tools run 46258674576 and
 bounded compiler rung 46263409535 remained live.
+
+## First actual MinGW tool verdicts
+
+Run 46258674576 completed with two accepted native binaries at source
+30ed3fe086ec using the qualified MSVC Phase 3 producer. CMM LSP passed four
+protocol/document-symbol checks; T32 LSP MCP passed six protocol/parser checks.
+Retained SHA256 values are respectively
+2497cd6868685bef63582ee9b7b74669859f2e9875b65b58472e5c0191af766e and
+abaa338cc7a77d811818493a793faf39ca5c9c97bb9cb254d72da66fb334feef.
+The exact downloaded bytes match. These verify the already-merged CMM argv
+and T32 LSP environment-facade repairs on real GNU-target PE executables.
+
+T32 MCP failed the already-diagnosed missing imports; its current-source
+repair attempt remains live. The generic MCP/LSP builds hit the same RC68
+frontend access violation as native MSVC, with zero claimed/sealed modules.
+The per-file route attempt remains necessary; no unbounded fallback is used.
+
+T32 CLI compiled, then --help failed. Local diagnostic execution of the
+retained native artifact (SHA256 8a8308773b13c74a2bcbbdee11b55c3eb6f770af335c331b79ca1005d6bef5c5)
+proved exit 1 and T4001 identifying argv0 as the unknown command. The workflow
+used legacy mod.spl instead of the existing standalone main.spl entry, which
+already normalizes argv through get_cli_args. Correct that entry and preserve
+command failure exit codes; require native help, offline lookup and negative
+command evidence after rebuilding. No full-inventory PASS is claimed.
