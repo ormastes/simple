@@ -1,4 +1,4 @@
-use app.buildrunner.stage_trace_v1.{build_runner_stage_trace_v1}
+use app.buildrunner.stage_trace_v1.{build_runner_journal_trace_encode_v1, build_runner_stage_trace_v1}
 use app.buildrunner.scv_cli_options_v1.{build_runner_scv_options_v1}
 use app.buildrunner.scv_session_v1.{BuildRunnerScvSessionV1, build_runner_scv_session_open_v1,
     build_runner_scv_task_root_v1, build_runner_scv_source_paths_v1}
@@ -16,6 +16,7 @@ use std.nogc_sync_mut.io_runtime.{dir_exists, dir_remove}
 use app.io.process_ops.{process_run_timeout}
 use app.io.dir_ops.{dir_create_all}
 use app.io.time_ops.{sleep_ms}
+use std.nogc_sync_mut.io.time_ops.{time_sample_monotonic_nanos_or_failure}
 use app.bootstrap_builder.cli_args.{BuilderCliV1, builder_cli_parse_v1}
 use app.bootstrap_builder.process_port.{BuilderProcessPortV1, builder_process_portable_v1}
 use app.bootstrap_builder.contracts.{BuildInputV1, BuildTaskV1, BuildResultV1, BuildRunV1, builder_task_identity_v1, builder_validate_result_v1}
@@ -34,9 +35,15 @@ use app.bootstrap_builder.transport.{BuilderAttemptV1, builder_transport_start_v
     builder_transport_prune_terminal_inputs_v1,
     builder_transport_prune_failed_inputs_v1}
 
-fn builder_cli_persist_v1(state: BuildRunnerV1, directory: text) -> bool:
+fn builder_cli_persist_v1(state: BuildRunnerV1, directory: text, trace_stages: bool, reason: text) -> bool:
+    val started = if trace_stages: time_sample_monotonic_nanos_or_failure() else: -1
     val payload = build_runner_encode_v1(state)
-    payload != "" and file_atomic_write(directory + "/journal.sdn", payload)
+    val encoded = if trace_stages: time_sample_monotonic_nanos_or_failure() else: -1
+    val saved = payload != "" and file_atomic_write(directory + "/journal.sdn", payload)
+    if trace_stages:
+        val written = if payload != "": time_sample_monotonic_nanos_or_failure() else: -1
+        print build_runner_journal_trace_encode_v1(reason, payload.byte_len(), started, encoded, written, saved)
+    saved
 
 fn builder_cli_restore_v1(task: BuildTaskV1, cached: BuildResultV1, run: BuildRunV1,
         directory: text, source_root: text, output_root: text, process: BuilderProcessPortV1,
@@ -242,7 +249,7 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                 val cleaned = builder_cli_cancel_v1(active)
                 print "builder: recovered task has unverified dependencies; cleanup={cleaned}"
                 return 2
-    if not builder_cli_persist_v1(state, config.state):
+    if not builder_cli_persist_v1(state, config.state, config.trace_stages, "initialize"):
         val cleaned = builder_cli_cancel_v1(active)
         print "builder: recovery journal write failed; cleanup={cleaned}"
         return 2
@@ -337,7 +344,7 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
         if state.error != "":
             val cleaned = builder_cli_cancel_v1(active)
             val unknown_cleaned = builder_cli_cancel_v1(unknown)
-            val saved = builder_cli_persist_v1(state, config.state)
+            val saved = builder_cli_persist_v1(state, config.state, config.trace_stages, "cleanup")
             print "builder: {state.error}; cleanup={cleaned}; unknown cleanup={unknown_cleaned}; journal={saved}"
             return 2
         # Dispatch only after dependencies have been admitted and published.
@@ -383,7 +390,7 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                         state = build_runner_dispatch(state, index, host.id)
                         # Journal BEFORE spawning. An interrupted dispatch is
                         # never silently retried without process ownership.
-                        if not builder_cli_persist_v1(state, config.state):
+                        if not builder_cli_persist_v1(state, config.state, config.trace_stages, "dispatch-intent"):
                             state.error = "cannot persist dispatch intent"
                             break
                         build_runner_stage_trace_v1(config.trace_stages, "manager", "dispatch", "begin", task)
@@ -414,10 +421,10 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
             if state.error != "": break
         if state.error != "":
             val cleaned = builder_cli_cancel_v1(active)
-            val saved = builder_cli_persist_v1(state, config.state)
+            val saved = builder_cli_persist_v1(state, config.state, config.trace_stages, "cleanup")
             print "builder: {state.error}; cleanup={cleaned}; journal={saved}"
             return 2
-        if changed and not builder_cli_persist_v1(state, config.state):
+        if changed and not builder_cli_persist_v1(state, config.state, config.trace_stages, "checkpoint"):
             val cleaned = builder_cli_cancel_v1(active)
             print "builder: journal write failed; cleanup={cleaned}"
             return 2
