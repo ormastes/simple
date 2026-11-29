@@ -60,8 +60,7 @@ use compiler.semantics.perf.cost_summary_v1.{
 }
 use compiler.semantics.perf.perf_hir_pipeline_v1.{
     HirPerfModuleFunctionV1, HirPerfModuleRequestV1, HirPerfModuleResultV1,
-    HirPerfModuleSnapshotV1, run_hir_perf_module_propagation_v1,
-    hir_perf_module_summary_for_v1
+    HirPerfModuleSnapshotV1, run_hir_perf_module_propagation_v1
 }
 use compiler.tools.lint.main.{LintConfig, LintLevel, Linter, PerfLintProfile, lint_cli_source}
 use compiler.tools.lint._LintMain.rule_cost_tier.{lint_apply_perf_profile}
@@ -138,6 +137,19 @@ fn pw_module_functions(path: text, src: text) -> [HirPerfModuleFunctionV1]:
             function: fn_hir, source_text: src.slice(fn_hir.span.start, fn_hir.span.end).trim()))
     out
 
+# HIR symbol id to name for `src`, built the way the lint rule builds it.
+fn pw_known_symbols(path: text, src: text) -> Dict<i64, text>:
+    val parsed = parse_and_build_module(src, path)
+    var lowering = HirLowering.with_filename(path)
+    val hir_mod = lowering.lower_module(parsed)
+    var names: Dict<i64, text> = {}
+    for sym in hir_mod.symbols.symbols.values():
+        names[sym.id.id] = sym.name
+    for fn_hir in hir_mod.functions.values():
+        if not fn_hir.is_extern:
+            names[fn_hir.symbol.id] = fn_hir.name
+    names
+
 fn pw_propagate(
     src: text, config: PerfSummarizerConfigV1, previous: Option<HirPerfModuleSnapshotV1>
 ) -> HirPerfModuleResultV1:
@@ -145,6 +157,7 @@ fn pw_propagate(
         file: "pw_module.spl",
         functions: pw_module_functions("pw_module.spl", src),
         registry: default_perf_lint_registry_v1(),
+        known_symbols: pw_known_symbols("pw_module.spl", src),
         library_implementation_identity: "stdlib-perf-v1",
         summarizer_config: config,
         analysis_profile: "T2",
@@ -152,13 +165,12 @@ fn pw_propagate(
     ))
 
 fn pw_work_bound(result: HirPerfModuleResultV1, function_id: text) -> text:
-    match hir_perf_module_summary_for_v1(result.snapshot, function_id):
-        case Some(done):
-            match find_resource_bound_v1(done.summary, PerfResourceDimension.Work):
-                case Some(bound): bound.rendered_expression
-                case None: "<no work bound>"
-        case None: "<no summary>"
-
+    val summaries = result.snapshot.propagation.summaries
+    if not summaries.contains_key(function_id):
+        return "<no summary>"
+    match find_resource_bound_v1(summaries[function_id], PerfResourceDimension.Work):
+        case Some(bound): bound.rendered_expression
+        case None: "<no work bound>"
 describe "caller cost propagation in the perf lint profile":
     it "reports the helper scan repeated by the caller loop, with its cause chain":
         # @req REQ-PA-C07
@@ -387,12 +399,12 @@ describe "call shapes lowered for caller propagation":
                 doubled.push(mf)
         val result = run_hir_perf_module_propagation_v1(HirPerfModuleRequestV1(
             file: "pw_module.spl", functions: doubled,
-            registry: default_perf_lint_registry_v1(),
+            registry: default_perf_lint_registry_v1(), known_symbols: {},
             library_implementation_identity: "stdlib-perf-v1",
             summarizer_config: default_perf_summarizer_config_v1(),
             analysis_profile: "T2", previous: None))
-        expect(hir_perf_module_summary_for_v1(result.snapshot, "count_matches").?).to_equal(false)
-        expect(hir_perf_module_summary_for_v1(result.snapshot, "unrelated").?).to_equal(true)
+        expect(result.snapshot.propagation.summaries.contains_key("count_matches")).to_equal(false)
+        expect(result.snapshot.propagation.summaries.contains_key("unrelated")).to_equal(true)
         expect(pw_work_bound(result, "count_for_all").contains("records.length")).to_equal(false)
 
 describe "perf profile output next to the default lint":
@@ -517,7 +529,7 @@ fn pw_functions_with_body(tail: HirExpr) -> [HirPerfModuleFunctionV1]:
 fn pw_bound_with_body(tail: HirExpr, registry: CollectionOperationRegistry) -> text:
     val result = run_hir_perf_module_propagation_v1(HirPerfModuleRequestV1(
         file: "pw_module.spl", functions: pw_functions_with_body(tail),
-        registry: registry, library_implementation_identity: "pw-registry",
+        registry: registry, known_symbols: {}, library_implementation_identity: "pw-registry",
         summarizer_config: default_perf_summarizer_config_v1(),
         analysis_profile: "T2", previous: None))
     pw_work_bound(result, "unrelated")
@@ -584,8 +596,8 @@ describe "remaining lowering shapes for caller propagation":
         val result = pw_propagate(src, default_perf_summarizer_config_v1(), None)
         expect(pw_work_bound(result, "shapes")).to_contain("items.length")
         expect(pw_work_bound(result, "stop_early")).to_contain("items.length")
-        val shapes = hir_perf_module_summary_for_v1(result.snapshot, "shapes").unwrap()
-        expect(shapes.summary.callback_cost_parameters).to_equal(["f"])
+        val shapes = result.snapshot.propagation.summaries["shapes"]
+        expect(shapes.callback_cost_parameters).to_equal(["f"])
 
     it "ignores arguments beyond the parameter list of the helper":
         # @req REQ-PA-C07
@@ -679,7 +691,7 @@ describe "remaining lowering shapes for caller propagation":
         expect(pw_bound_with_body(pw_contains_call(pw_array_type()), pw_registry(300, 2))).to_contain("unknown(method_contract_mismatch_contains)")
         step("Resolve it on a receiver that is not an array")
         expect(pw_bound_with_body(pw_contains_call(pw_int_type()), pw_registry(300, 1))).to_contain("unknown(method_contract_mismatch_contains)")
-        step("Resolve it against a registry that has no row for the method")
-        expect(pw_bound_with_body(pw_contains_call(pw_array_type()), pw_registry(301, 1))).to_contain("unknown(unregistered_method_contains)")
-        step("Resolve it against a registry that holds an invalid row")
-        expect(pw_bound_with_body(pw_contains_call(pw_array_type()), pw_registry(-1, 1))).to_contain("unknown(unresolved_method_contains)")
+        step("Resolve it against a registry that has no row for the method: the array fallback charges the receiver")
+        expect(pw_bound_with_body(pw_contains_call(pw_array_type()), pw_registry(301, 1))).to_contain("pool.length")
+        step("Resolve it against a registry that holds an invalid row: the same fallback applies")
+        expect(pw_bound_with_body(pw_contains_call(pw_array_type()), pw_registry(-1, 1))).to_contain("pool.length")

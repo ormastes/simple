@@ -18,7 +18,7 @@ use compiler.semantics.perf.perf_analysis_contracts_v1.{
     ContractVerificationVerdict, ResourceContractCheckV1, PerfFindingRecordV1
 }
 use compiler.semantics.perf.cost_summary_v1.{
-    PerfSummarizerConfigV1, PerfFunctionModelV1, summarize_hir_function_v1,
+    PerfSummarizerConfigV1, PerfFunctionModelV1, PerfSummaryResultV1, summarize_hir_function_v1,
     build_hir_perf_function_model_with_symbols_v1
 }
 use compiler.semantics.perf.caller_propagation_v1.{
@@ -61,6 +61,11 @@ struct HirPerfPipelineRequestV1:
     deep_budget_ms: i64
     deep_max_steps: i64
     cancelled: bool
+    # Summary and findings already produced for this function by
+    # `run_hir_perf_module_propagation_v1`. When present, T2 uses them instead
+    # of summarizing the function again without its callees' formal names,
+    # which would read a callee formal as a same-named caller variable.
+    propagated: Option<PerfSummaryResultV1> = None
 
 struct HirPerfPipelineResultV1:
     tier: PerfAnalysisTier
@@ -122,10 +127,12 @@ pub fn run_hir_perf_analysis_pipeline_v1(req: HirPerfPipelineRequestV1) -> HirPe
 
     # T2+: Parameterized function cost summary, nested join redesign, and @cost contracts
     if rank >= 2:
-        val sum_res = summarize_hir_function_v1(
-            req.function, req.file, req.semantic_revision,
-            req.registry, req.callee_summaries, req.summarizer_config
-        )
+        val sum_res = match req.propagated:
+            case Some(done): done
+            case None: summarize_hir_function_v1(
+                req.function, req.file, req.semantic_revision,
+                req.registry, req.callee_summaries, req.summarizer_config
+            )
         var active_summary = sum_res.summary
         for sf in sum_res.findings:
             findings.push(sf)
@@ -251,6 +258,20 @@ fn _span_rebased(
         if span.start >= old_span.start and span.start < old_span.end:
             return _span_shifted(span, old_span, new_spans[fn_id])
     span
+
+# reason: function_id is the function name the module snapshot is keyed by
+@allow(primitive_api)
+pub fn hir_perf_module_summary_for_v1(
+    snapshot: HirPerfModuleSnapshotV1, function_id: text
+) -> Option<PerfSummaryResultV1>:
+    val propagation = snapshot.propagation
+    if not propagation.summaries.contains_key(function_id):
+        return None
+    var own: [PerfFindingRecordV1] = []
+    for f in propagation.findings:
+        if f.function_id == function_id:
+            own.push(f)
+    Some(PerfSummaryResultV1(summary: propagation.summaries[function_id], findings: own, nodes_visited: 0))
 
 pub fn run_hir_perf_module_propagation_v1(req: HirPerfModuleRequestV1) -> HirPerfModuleResultV1:
     val cfg = req.summarizer_config
@@ -395,4 +416,4 @@ export HirPerfPipelineRequestV1, HirPerfPipelineResultV1
 export run_hir_perf_analysis_pipeline_v1
 export HirPerfModuleFunctionV1, HirPerfModuleSnapshotV1
 export HirPerfModuleRequestV1, HirPerfModuleResultV1
-export run_hir_perf_module_propagation_v1
+export run_hir_perf_module_propagation_v1, hir_perf_module_summary_for_v1

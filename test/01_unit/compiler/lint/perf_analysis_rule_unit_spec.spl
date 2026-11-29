@@ -28,10 +28,10 @@ docstring lines and whole-line comments are empty. The typed-HIR site check
 finds a builder and loop pair by the builder and loop-variable names and the
 line of the `for`, so a second loop on a shadowed builder of the same name is
 judged on its own; one inside an `if` arm is not visited and is refused as an
-unknown effect. The HIR pipeline is called
-without contracts and without a deep analyzer plugin, so it never reports
-PERF-CONTRACT findings and never marks a coverage note as coming from a deep
-plugin. The snapshot store keeps at most 64 files and is emptied when a 65th
+unknown effect. The HIR pipeline gets the contracts parsed from `@cost(...)`
+lines; the lint entry passes no deep analyzer plugin, and the deep-plugin
+scenario passes one through `collect_perf_profile_findings_with_hook_v1`.
+The snapshot store keeps at most 64 files and is emptied when a 65th
 file arrives.
 ## Verification guidance and troubleshooting
 A PERF-ANALYSIS-001 where a map idiom was expected means the fixture stopped
@@ -55,12 +55,17 @@ use compiler.common.diagnostics.span.{Span}
 use compiler.semantics.perf.perf_analysis_contracts_v1.{
     PerfAnalysisTier, PerfFindingRecordV1, PerfFixApplicability
 }
+use compiler.semantics.perf.cost_summary_v1.{default_perf_summarizer_config_v1}
+use compiler.semantics.perf.deep_analyzer_hook_v1.{
+    DeepAnalyzerPluginV1, DeepPluginPackagingKindV1, DeepSolverKindV1
+}
 use compiler.tools.lint.main.{LintConfig, LintLevel, PerfLintProfile}
 use compiler.tools.lint._LintMain.config_and_model.{LintEvidenceTier, LintRunResult}
 use compiler.tools.lint._LintMain.rule_cost_tier.{lint_apply_perf_profile, lint_perf_rule_names}
 use compiler.tools.lint.rules.perf_analysis_rule.{
     PerfProfileScanRequestV1, clear_perf_finding_providers_v1,
     clear_perf_module_snapshots_v1, collect_perf_profile_findings_v1,
+    collect_perf_profile_findings_with_hook_v1,
     format_perf_rule_explanation_json_v1, format_perf_rule_explanation_text_v1,
     max_tier_for_perf_profile_v1, parse_git_status_changed_spl_files_v1,
     perf_function_identity_text_v1, perf_last_module_recomputed_ids_v1,
@@ -317,6 +322,50 @@ fn pa_code_src() -> text:
         ""
     ].join("\n")
 
+# Each function has a clean map loop (lines 5 and 15) followed by a second map
+# loop on a shadowed `out` whose push calls `side` (lines 9 and 19): in the
+# same block in `same_block`, inside an `if` arm in `in_arm`.
+fn pa_shadow_src() -> text:
+    [
+        "fn side(x: i64) -> i64:",
+        "    x + 1",
+        "",
+        "fn same_block(items: [i64]) -> [i64]:",
+        "    var out: [i64] = []",
+        "    for x in items:",
+        "        out.push(x)",
+        "    print(out)",
+        "    var out: [i64] = []",
+        "    for x in items:",
+        "        out.push(side(x))",
+        "    out",
+        "",
+        "fn in_arm(items: [i64], again: bool) -> [i64]:",
+        "    var out: [i64] = []",
+        "    for x in items:",
+        "        out.push(x)",
+        "    if again:",
+        "        var out: [i64] = []",
+        "        for x in items:",
+        "            out.push(side(x))",
+        "        print(out)",
+        "    out",
+        ""
+    ].join("\n")
+
+# Line 1 opens a docstring, line 2 holds a chain before the closing `"""`.
+# Line 4 is a function header without parentheses; line 6 is a chain in it.
+fn pa_close_src() -> text:
+    [
+        "\"\"\"Notes for the scanner",
+        "    val ys = xs.iter().collect().map(f)\"\"\"",
+        "",
+        "fn pa_np -> [i64]:",
+        "    val xs: [i64] = [1, 2]",
+        "    xs.iter().collect().map(\\x: x + 1)",
+        ""
+    ].join("\n")
+
 # One function `g` and top-level statements; `last` is the final statement.
 fn pa_top_src(last: text) -> text:
     [
@@ -376,6 +425,13 @@ fn pa_alloc_lines(findings: [PerfFindingRecordV1]) -> [i64]:
         if f.rule_code == "PERF-ALLOC-001" and f.stable_occurrence_id.starts_with("PERF-ALLOC-001@"):
             lines.push(f.primary_span.line)
     lines
+
+fn pa_alg_ids(findings: [PerfFindingRecordV1]) -> [text]:
+    var ids: [text] = []
+    for f in findings:
+        if f.rule_code == "PERF-ALG-001":
+            ids.push(f.stable_occurrence_id)
+    ids
 
 fn pa_cost_ids(findings: [PerfFindingRecordV1]) -> [text]:
     var ids: [text] = []
@@ -454,9 +510,10 @@ describe "tier gating by perf profile":
         step("Analyse the same source under perf")
         clear_perf_module_snapshots_v1()
         val std_run = collect_perf_profile_findings_v1("pa_scan.spl", pa_scan_src(), PerfLintProfile.Perf)
-        val cost = pa_find(std_run, "PERF-COST-001@pa_scan.spl#lookup/4")
+        val cost = pa_find(std_run, "lookup:PERF-COST-001")
         expect(cost.?).to_equal(true)
-        expect(cost.unwrap().message).to_contain("length(keys) * length(records)")
+        expect(cost.unwrap().message).to_contain("O(keys.length*records.length)")
+        expect(pa_cost_ids(std_run)).to_equal(["lookup:PERF-COST-001"])  # oracle: the typed-HIR finding replaces the line-scan one
         expect(pa_find(std_run, "PERF-ALG-001@pa_scan.spl#lookup/4").?).to_equal(true)
 
 describe "parse-failure preflight":
@@ -485,7 +542,8 @@ describe "docstrings and comments are not code":
         clear_perf_module_snapshots_v1()
         val code = collect_perf_profile_findings_v1("pa_code.spl", pa_code_src(), PerfLintProfile.Perf)
         expect(pa_idiom_ids_in(code, "as_code")).to_equal(["PERF-STYLE-001:as_code:2"])
-        expect(pa_find(code, "PERF-COST-001@pa_code.spl#as_code/6").?).to_equal(true)
+        expect(pa_find(code, "as_code:PERF-COST-001").?).to_equal(true)
+        expect(pa_find(code, "PERF-ALG-001@pa_code.spl#as_code/6").?).to_equal(true)
         expect(pa_alloc_lines(code)).to_equal([8])  # oracle: line 8 of pa_code_src holds the chain
 
     it "keeps one entry per source line and empties only docstring and comment lines":
@@ -498,6 +556,17 @@ describe "docstrings and comments are not code":
         expect(lines[24]).to_equal("    items")
         step("Split the code file, which has no docstring and no comment")
         expect(perf_scan_code_lines_v1(pa_code_src())).to_equal(pa_code_src().split("\n"))
+
+    it "blanks code-like text before a closing triple quote and names a function declared without parentheses":
+        # @req REQ-PA-6-1
+        # @capture(statistics): kept line numbers and the function of each allocation finding
+        step("Split a file whose docstring closes on a line that also holds a chain")
+        expect(pa_kept_line_numbers(perf_scan_code_lines_v1(pa_close_src()))).to_equal([4, 5, 6])  # oracle: only the code of pa_np
+        step("Analyse it and read the allocation findings")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pa_close.spl", pa_close_src(), PerfLintProfile.Perf)
+        expect(pa_alloc_lines(findings)).to_equal([6])  # oracle: the docstring chain on line 2 is not reported
+        expect(pa_find(findings, "PERF-ALLOC-001@pa_close.spl#pa_np/6").?).to_equal(true)
 
 describe "function identity text for summary reuse":
     it "uses the function's own trimmed slice, or the whole file for the module-level function":
@@ -591,12 +660,12 @@ describe "repeated linear lookup inside a traversal":
         step("Analyse lookups, whose loop over keys mixes linear lookups with receivers the check rejects")
         clear_perf_module_snapshots_v1()
         val findings = collect_perf_profile_findings_v1("pa_lookups.spl", pa_lookups_src(), PerfLintProfile.Perf)
-        expect(pa_cost_ids(findings)).to_equal([
-            "PERF-COST-001@pa_lookups.spl#lookups/13",
-            "PERF-COST-001@pa_lookups.spl#lookups/19",
-            "PERF-COST-001@pa_lookups.spl#lookups/20"
+        expect(pa_cost_ids(findings)).to_equal(["lookups:PERF-COST-001"])  # oracle: one typed-HIR finding for the function
+        expect(pa_alg_ids(findings)).to_equal([
+            "PERF-ALG-001@pa_lookups.spl#lookups/13",
+            "PERF-ALG-001@pa_lookups.spl#lookups/19",
+            "PERF-ALG-001@pa_lookups.spl#lookups/20"
         ])
-        expect(pa_find(findings, "PERF-ALG-001@pa_lookups.spl#lookups/19").?).to_equal(true)
 
 describe "map idiom safety obligations from the typed-HIR site":
     it "refuses the rewrite when the HIR loop iterates its own builder":
@@ -630,15 +699,54 @@ describe "map idiom safety obligations from the typed-HIR site":
         expect(pa_find(findings, "PERF-FIX-001:body_not_push:22").?).to_equal(false)
         expect(pa_find(findings, "PERF-FIX-001:seeded_builder:32").?).to_equal(false)
 
+    it "judges a second loop on a shadowed builder by its own loop, never by the first pair":
+        # @req REQ-PA-S11
+        # @capture(statistics): map-idiom finding ids and messages per function
+        step("Analyse same_block and in_arm, each a clean loop then a shadowed builder pushing side(x)")
+        clear_perf_module_snapshots_v1()
+        val findings = collect_perf_profile_findings_v1("pa_shadow.spl", pa_shadow_src(), PerfLintProfile.Perf)
+        expect(pa_idiom_ids_in(findings, "same_block")).to_contain("PERF-FIX-001:same_block:9")
+        expect(pa_idiom_ids_in(findings, "in_arm")).to_contain("PERF-FIX-001:in_arm:19")
+        expect(pa_find(findings, "PERF-STYLE-001:same_block:9").?).to_equal(false)
+        expect(pa_find(findings, "PERF-STYLE-001:in_arm:19").?).to_equal(false)
+        expect(pa_find(findings, "PERF-FIX-001:same_block:9").unwrap().message).to_contain("(S11)")
+        expect(pa_find(findings, "PERF-FIX-001:in_arm:19").unwrap().message).to_contain("(S11)")
+        step("Read the first, clean loop of each function")
+        expect(pa_find(findings, "PERF-FIX-001:in_arm:15").?).to_equal(false)
+        expect(pa_find(findings, "PERF-STYLE-001:in_arm:15").?).to_equal(true)
+
 describe "findings kept from the HIR pipeline":
-    it "keeps the lazy-view allocation finding and drops the lazy-view cost finding":
+    it "keeps the deep plugin's coverage note only when a deep plugin ran":
+        # @req REQ-PA-I06
+        # @capture(statistics): PERF-ANALYSIS-001 occurrence ids with and without a plugin
+        val cfg = default_perf_summarizer_config_v1()
+        val plugin = DeepAnalyzerPluginV1(
+            plugin_id: "pa_slow_v1",
+            packaging: DeepPluginPackagingKindV1.StaticLinked,
+            analyzer_version: cfg.analyzer_version,
+            model_version: cfg.model_version,
+            supported_config_fingerprint: cfg.configuration_fingerprint,
+            implementation_identity: "pa-impl-1",
+            solver_kind: DeepSolverKindV1.DifferenceConstraintLoopBound,
+            simulated_step_cost_ms: 50
+        )
+        step("Analyse the tiny file under perf-deep with a plugin whose step costs more than the 25 ms budget")
+        clear_perf_module_snapshots_v1()
+        val with_plugin = collect_perf_profile_findings_with_hook_v1("pa_deep.spl", pa_tiny_src(), PerfLintProfile.PerfDeep, Some(plugin))
+        expect(pa_codes(with_plugin)).to_contain("PERF-ANALYSIS-001")
+        step("Analyse it again with no plugin")
+        clear_perf_module_snapshots_v1()
+        val without = collect_perf_profile_findings_with_hook_v1("pa_deep.spl", pa_tiny_src(), PerfLintProfile.PerfDeep, None)
+        expect(pa_codes(without).contains("PERF-ANALYSIS-001")).to_equal(false)
+
+    it "keeps both the lazy-view allocation and cost findings":
         # @req REQ-PA-C11
         # @capture(statistics): rule codes of views under perf-fast
         step("Analyse views, which enumerates one lazy view twice, under perf-fast")
         clear_perf_module_snapshots_v1()
         val findings = collect_perf_profile_findings_v1("pa_pipeline.spl", pa_pipeline_src(), PerfLintProfile.PerfFast)
         expect(pa_codes_for(findings, "views")).to_contain("PERF-ALLOC-001")
-        expect(pa_codes_for(findings, "views").contains("PERF-COST-001")).to_equal(false)
+        expect(pa_codes_for(findings, "views")).to_contain("PERF-COST-001")
 
 describe "per-file snapshot store":
     it "empties the store when a 65th file is analysed":

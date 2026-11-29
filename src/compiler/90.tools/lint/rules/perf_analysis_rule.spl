@@ -13,7 +13,7 @@ use compiler.frontend.flat_ast_bridge.{parse_and_build_module_with_scope_owner}
 use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.semantics.perf.cost_summary_v1.{
-    default_perf_summarizer_config_v1
+    PerfSummaryResultV1, default_perf_summarizer_config_v1
 }
 use compiler.semantics.perf.deep_analyzer_hook_v1.{DeepAnalyzerPluginV1, default_deep_analyzer_hook_v1}
 use compiler.semantics.perf.loop_idiom_recognizer_v1.{RecognizedLoopIdiomV1}
@@ -29,7 +29,7 @@ use compiler.semantics.perf.perf_analysis_contracts_v1.{
 use compiler.semantics.perf.perf_hir_pipeline_v1.{
     HirPerfPipelineRequestV1, run_hir_perf_analysis_pipeline_v1,
     HirPerfModuleFunctionV1, HirPerfModuleRequestV1, HirPerfModuleSnapshotV1,
-    run_hir_perf_module_propagation_v1
+    run_hir_perf_module_propagation_v1, hir_perf_module_summary_for_v1
 }
 use compiler.semantics.perf.resource_contract_verifier_v1.{DeclaredResourceContractV1}
 use compiler.semantics.perf_facts.types.{HirPerfCostClass}
@@ -406,51 +406,51 @@ pub fn collect_perf_profile_findings_with_hook_v1(
     val sum_cfg = default_perf_summarizer_config_v1()
     var fn_contexts: Dict<text, HirFnPerfContextV1> = {}
     var hir_sym_names: Dict<i64, text> = {}
-    var hir_fn_params: Dict<text, [text]> = {}
     for sym in hir_mod.symbols.symbols.values():
         hir_sym_names[sym.id.id] = sym.name
     for fn_h in hir_mod.functions.values():
         if not fn_h.is_extern:
             hir_sym_names[fn_h.symbol.id] = fn_h.name
-            var pnames: [text] = []
-            for p in fn_h.params:
-                pnames.push(p.name)
-            hir_fn_params[fn_h.name] = pnames
 
-    # One caller-propagation pass over the whole file, callee-first. The
+    # T2: one caller-propagation pass over the whole file, callee-first. The
     # snapshot of the previous analysis of the same path is handed back, so
     # only functions whose own text changed and callers of a callee whose
-    # exported cost changed are recomputed (I03, I04).
-    var module_fns: [HirPerfModuleFunctionV1] = []
-    for fn_h in hir_mod.functions.values():
-        if not fn_h.is_extern:
-            module_fns.push(HirPerfModuleFunctionV1(
-                function: fn_h, source_text: perf_function_identity_text_v1(content, fn_h.span)))
-    val prev_snapshot: Option<HirPerfModuleSnapshotV1> = if _PERF_MODULE_SNAPSHOTS_V1.contains_key(path):
-        Some(_PERF_MODULE_SNAPSHOTS_V1[path])
-    else:
-        None
-    val module_prop = run_hir_perf_module_propagation_v1(HirPerfModuleRequestV1(
-        file: path,
-        functions: module_fns,
-        registry: perf_reg,
-        known_symbols: hir_sym_names,
-        library_implementation_identity: perf_reg.metadata_version,
-        summarizer_config: sum_cfg,
-        analysis_profile: max_tier.name(),
-        previous: prev_snapshot
-    ))
-    if not _PERF_MODULE_SNAPSHOTS_V1.contains_key(path) and _PERF_MODULE_SNAPSHOTS_V1.keys().len() >= PERF_MODULE_SNAPSHOT_FILE_LIMIT_V1:
-        _PERF_MODULE_SNAPSHOTS_V1 = {}
-    _PERF_MODULE_SNAPSHOTS_V1[path] = module_prop.snapshot
-    _PERF_LAST_MODULE_REUSED_IDS_V1 = module_prop.reused_ids
-    _PERF_LAST_MODULE_RECOMPUTED_IDS_V1 = module_prop.recomputed_ids
-    val prop_res = module_prop.snapshot.propagation
+    # exported cost changed are recomputed (I03, I04). Below T2 no propagated
+    # finding is kept, so the pass is skipped.
+    var prop_findings: [PerfFindingRecordV1] = []
+    var module_snapshot: Option<HirPerfModuleSnapshotV1> = None
+    if max_rank >= 2:
+        var module_fns: [HirPerfModuleFunctionV1] = []
+        for fn_h in hir_mod.functions.values():
+            if not fn_h.is_extern:
+                module_fns.push(HirPerfModuleFunctionV1(
+                    function: fn_h, source_text: perf_function_identity_text_v1(content, fn_h.span)))
+        val prev_snapshot: Option<HirPerfModuleSnapshotV1> = if _PERF_MODULE_SNAPSHOTS_V1.contains_key(path):
+            Some(_PERF_MODULE_SNAPSHOTS_V1[path])
+        else:
+            None
+        val module_prop = run_hir_perf_module_propagation_v1(HirPerfModuleRequestV1(
+            file: path,
+            functions: module_fns,
+            registry: perf_reg,
+            known_symbols: hir_sym_names,
+            library_implementation_identity: perf_reg.metadata_version,
+            summarizer_config: sum_cfg,
+            analysis_profile: max_tier.name(),
+            previous: prev_snapshot
+        ))
+        if not _PERF_MODULE_SNAPSHOTS_V1.contains_key(path) and _PERF_MODULE_SNAPSHOTS_V1.keys().len() >= PERF_MODULE_SNAPSHOT_FILE_LIMIT_V1:
+            _PERF_MODULE_SNAPSHOTS_V1 = {}
+        _PERF_MODULE_SNAPSHOTS_V1[path] = module_prop.snapshot
+        _PERF_LAST_MODULE_REUSED_IDS_V1 = module_prop.reused_ids
+        _PERF_LAST_MODULE_RECOMPUTED_IDS_V1 = module_prop.recomputed_ids
+        prop_findings = module_prop.snapshot.propagation.findings
+        module_snapshot = Some(module_prop.snapshot)
     var hir_cost001_fns: Dict<text, bool> = {}
-    for pf in prop_res.findings:
+    for pf in prop_findings:
         val keep_prop = (
             pf.rule_code == "PERF-COST-001" or
-            (pf.rule_code == "PERF-ANALYSIS-001" and max_rank >= 2 and pf.stable_occurrence_id.ends_with(":recursive_scc"))
+            (pf.rule_code == "PERF-ANALYSIS-001" and pf.stable_occurrence_id.ends_with(":recursive_scc"))
         )
         if keep_prop and _tier_rank(pf.tier) <= max_rank:
             val f_occ = pf.stable_occurrence_id
@@ -471,6 +471,9 @@ pub fn collect_perf_profile_findings_with_hook_v1(
                 contracts_by_fn[fn_hir.name]
             else:
                 []
+            val propagated: Option<PerfSummaryResultV1> = match module_snapshot:
+                case Some(snap): hir_perf_module_summary_for_v1(snap, fn_hir.name)
+                case None: None
             val pipe_res = run_hir_perf_analysis_pipeline_v1(HirPerfPipelineRequestV1(
                 function: fn_hir,
                 file: path,
@@ -479,14 +482,15 @@ pub fn collect_perf_profile_findings_with_hook_v1(
                 tier: max_tier,
                 complexity_policy: "default",
                 registry: perf_reg,
-                callee_summaries: prop_res.summaries,
+                callee_summaries: {},
                 summarizer_config: sum_cfg,
                 contracts: fn_contracts,
                 empirical_samples: [],
                 deep_hook: deep_hook,
                 deep_budget_ms: 25,
                 deep_max_steps: 16,
-                cancelled: false
+                cancelled: false,
+                propagated: propagated
             ))
             for pf in pipe_res.findings:
                 val keep_pf = (
