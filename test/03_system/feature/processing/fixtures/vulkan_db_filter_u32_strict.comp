@@ -1,0 +1,54 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(std430, set = 0, binding = 0) buffer ScanWords { uint words[]; };
+layout(push_constant) uniform ScanBounds {
+    uint count;
+    uint minimum;
+    uint maximum;
+} bounds;
+
+// One workgroup owns the output cursor. Each chunk contributes an inclusive
+// prefix of the predicate, so matching lanes receive unique stable offsets.
+shared uint prefix[128];
+shared uint written;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    if (lane == 0u) {
+        written = 0u;
+    }
+    barrier();
+
+    for (uint chunk = 0u; chunk < bounds.count; chunk += 128u) {
+        uint row = chunk + lane;
+        uint selected = 0u;
+        if (row < bounds.count) {
+            uint value = words[row];
+            selected = uint(value >= bounds.minimum && value <= bounds.maximum);
+        }
+        prefix[lane] = selected;
+        barrier();
+
+        for (uint step = 1u; step < 128u; step <<= 1u) {
+            uint prior = lane >= step ? prefix[lane - step] : 0u;
+            barrier();
+            prefix[lane] += prior;
+            barrier();
+        }
+
+        if (selected != 0u) {
+            // The first output word carries the total count.
+            words[bounds.count + written + prefix[lane]] = row;
+        }
+        barrier();
+        if (lane == 0u) {
+            written += prefix[127u];
+        }
+        barrier();
+    }
+
+    if (lane == 0u) {
+        words[bounds.count] = written;
+    }
+}

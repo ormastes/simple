@@ -42,6 +42,7 @@ class ProcessingVulkanSosixScan:
     scan: ProcessingVulkanRingScan
     tile: ProcessingVulkanRingTile
     active_tile: bool
+    strict_scan: bool
     binding: ProcessingBinding
     slot_index: u32
     slot: SosixOperationSlot
@@ -51,17 +52,17 @@ class ProcessingVulkanSosixScan:
     output: ProcessingVulkanSosixOutput?
     failure: text
 
-    static fn open(session: SosixCapabilityRef, slot_index: u32) -> Result<ProcessingVulkanSosixScan, text>:
+    static fn open(session: SosixCapabilityRef, slot_index: u32, strict_scan: bool = false) -> Result<ProcessingVulkanSosixScan, text>:
         if not sosix_capability_ref_is_valid(session):
             return Err("invalid-processing-binding")
         val generation = processing_allocate_owner_generation()
         if generation <= 0:
             return Err("processing-owner-generation-exhausted")
-        val scan = ProcessingVulkanRingScan.open()
+        val scan = ProcessingVulkanRingScan.open(strict_scan)
         if not scan.dispatch.ring.is_open():
             return Err("vulkan-ring-unavailable")
         val tile = ProcessingVulkanRingTile(dispatch: scan.dispatch, rows: 0, columns: 0)
-        Ok(ProcessingVulkanSosixScan(scan: scan, tile: tile, active_tile: false,
+        Ok(ProcessingVulkanSosixScan(scan: scan, tile: tile, active_tile: false, strict_scan: strict_scan,
             binding: processing_binding_snapshot(ProcessingBinding(session: session, provider_generation: generation.to_u64())),
             slot_index: slot_index, slot: sosix_operation_slot_new(),
             native_token: 0, unknown: false, closed: false, output: None, failure: ""))
@@ -69,7 +70,7 @@ class ProcessingVulkanSosixScan:
     me prepare(expected_device_token: i64) -> Result<bool, text>:
         if not processing_binding_is_valid(self.binding) or self.closed:
             return Err("invalid-processing-binding")
-        self.scan.prepare(expected_device_token)
+        self.scan.prepare(expected_device_token, self.strict_scan)
 
     me prepare_tile(expected_device_token: i64) -> Result<bool, text>:
         if not processing_binding_is_valid(self.binding) or self.closed:
@@ -82,7 +83,7 @@ class ProcessingVulkanSosixScan:
         val begun = sosix_operation_begin(self.slot_index, self.slot, 0)
         if not begun.accepted:
             return Err(begun.reason)
-        match self.scan.submit(ir):
+        match self.scan.submit(ir, self.strict_scan):
             case ProcessingVulkanRingScanOutcome.Pending(token):
                 self.native_token = token
                 self.unknown = false
@@ -223,7 +224,8 @@ class ProcessingVulkanSosixScan:
         match self.take_output(ticket):
             case Ok(ProcessingVulkanSosixOutput.Scan(result)): Ok(result)
             case Ok(ProcessingVulkanSosixOutput.ScanNoWork):
-                Ok(ProcessingVulkanScanOutput(device_uuid: "", driver_uuid: "", row_ids: []))
+                Ok(ProcessingVulkanScanOutput(device_uuid: "", driver_uuid: "", row_ids: [], readback_bytes: 0u64,
+                    strict: self.strict_scan))
             case Err(reason): Err(reason)
             case _: Err("vulkan-sosix-scan-result-unavailable")
 
