@@ -62,6 +62,8 @@ Under an admitted live policy, switch in both directions while the previous prof
 
 Extend the DF operator matrix with arrays, the standard mutable record list, a project class with the same layout, a project source that mirrors a standard-library path, a borrowed view, and a stateful iterator. Check receiver evaluation count, visit order, the declared result schema, diagnostic behavior, and O0 versus optimized parity. Add an iterator trace for the first element, each step, and an explicit bound. Check that inferred field reads on a mutable or borrowed source require proof before the planner may use direct-array recipes.
 
+For a range filter that reads `points` twice and a following projection of `rank`, require original-source paths `[points, rank]` in first-read order. Require `[points]` plus the whole-row forwarding flag for the filter result alone. Use two paths with the same nested terminal declaration to detect incorrect deduplication. Replacing the live record declaration or introducing an opaque stage must suppress the source-read summary. Compare optimized results and source reads before using these facts for scan pruning or device transfer.
+
 Before admitting the standard List layout shortcut, require positive library-provider evidence from source selection in the normal, streamed, and cached HIR paths. The private List prototype establishes the layout gate and the reference traversal shape. It still needs the provider fact and core interpreter parity. Keep both the bare-name impostor and the mirrored-path impostor as negative source cases.
 
 ### Typed DataFrame parity cases
