@@ -355,7 +355,15 @@ def main():
                    "--threads", "2", "--cache-dir", cache, "--output", binary]
         commands.append([str(value) for value in command])
         local_env = dict(environment, TMPDIR=str(temporary), TMP=str(temporary), TEMP=str(temporary),
-                         SIMPLE_FILE_WORKERS="1", SIMPLE_RT_OBJ_CACHE_DIR=str(cache / "rt-obj"))
+                         SIMPLE_FILE_WORKERS="1", SIMPLE_NATIVE_BUILD_CACHE_DIR=str(cache),
+                         SIMPLE_FRONTEND_CACHE_DIR=str(cache / "frontend"),
+                         SIMPLE_HIR_CACHE_DIR=str(cache / "hir"),
+                         SIMPLE_RT_OBJ_CACHE_DIR=str(cache / "rt-obj"))
+        (evidence / (role + ".cache-roots.sdn")).write_text(
+            'schema: "mcpgdb-owned-cache-roots-v1"\n' + "".join(
+                key.lower() + ": " + json.dumps(local_env[key]) + "\n" for key in
+                ("SIMPLE_NATIVE_BUILD_CACHE_DIR", "SIMPLE_FRONTEND_CACHE_DIR", "SIMPLE_HIR_CACHE_DIR", "SIMPLE_RT_OBJ_CACHE_DIR")),
+            encoding="utf-8")
         try:
             bounded(root, evidence, role, command, 2700, local_env)
             require(binary.is_file() and binary.stat().st_size > 0, "native output missing: " + role)
