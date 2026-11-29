@@ -72,6 +72,8 @@ The [signed physical round-trip receipt](evidence/processing_signed_cpu_vulkan_c
 
 The [native profile resolver receipt](evidence/processing_live_services_named_profile_native_2026-11-30.sdn) verifies that the named profile selects the added signed-service overlay while keeping the ordinary CPU default. An explicit CLI selection of `default` removes that overlay. This fixture executes the shared resolver in isolation and leaves the full native-build CLI and disabled-image execution as separate gates.
 
+The [compiled allowlist receipt](evidence/processing_compiled_live_services_allowlist_2026-11-30.sdn) checks the same native policy across five configurations. CPU default admits signed CPU only, the explicit live-services overlay admits CPU and strict Vulkan, and strict Vulkan default admits only strict Vulkan. Required AOT and a CUDA default both close this CPU/Vulkan service path. The isolated policy test leaves application-level refusal and claim handling as separate gates.
+
 ### Collection source qualification
 
 Extend the DF operator matrix with arrays, the standard mutable record list, a project class with the same layout, a project source that mirrors a standard-library path, a borrowed view, and a stateful iterator. Check receiver evaluation count, visit order, the declared result schema, diagnostic behavior, and O0 versus optimized parity. Add an iterator trace for the first element, each step, and an explicit bound. Check that inferred field reads on a mutable or borrowed source require proof before the planner may use direct-array recipes.
