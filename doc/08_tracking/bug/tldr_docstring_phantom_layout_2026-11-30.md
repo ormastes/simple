@@ -45,9 +45,12 @@ byte strings. These are header/byte observations, not a native decoded HIR
 inventory. No matching path-key sidecar was retained; this does not prove that
 publication never happened. The worker stderr middles were omitted, so neither
 a full hit/miss sequence nor an unrelated parser crash is inferred. An
-append-only correction to the sealed central claim description is queued for
-the next canonical owned lease/write, before landing if earlier; the sealed
-initial claim is preserved meanwhile.
+append-only correction was published through the canonical owned global
+lease/write with heartbeat `2026-11-29T23:09:38Z` (terminal exit 0). Description
+line 2 corrects line 1 while preserving the initial description and claim
+history. Publication matched the prepared correction, and canonical cleanup
+removed the owned token and global lease. Receipts are retained under
+`C:/dev/phase4-checker-evidence/tldr-phantom-layout-amendment-20261130/`.
 
 Raw evidence remains outside sparse worktrees under
 `C:/dev/lanes/phase4-bootstrap-8012-evidence-20261130/run46314451239/`;
