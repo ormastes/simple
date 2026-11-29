@@ -294,7 +294,7 @@ just written (`test-daemon ...`, `test daemon child runs ...`), and a third
 (`depgraph app path`) asserted the same of `src/app/depgraph/main.spl`, which
 does not exist and is not a dispatched command (no `depgraph` entry in
 `src/app/cli/command_registry.spl` or the CLI main). The first two now call
-`rt_file_exists_str(path)`; the third is replaced by a negative control that
+`rt_file_exists_str(path)`; the third is replaced by a negative control (`src/app/__no_such_app__/main.spl`) that
 must answer `false` for that missing path.
 
 - Clean run (`C:/dev/keep/seeds/simple-local-20261127l.exe test test/01_unit/app/tooling/command_dispatch_spec.spl`):
@@ -325,10 +325,16 @@ because the two predicates disagree almost completely:
 | V0 but not baselined | 553 (incl. `test/01_unit/app/complete/*_complete_spec.spl`, `src/lib/*/test/{coverage,mcdc}_spec.spl`, `scripts/check/fixtures/*`) |
 | baselined but not V0 | 41 |
 
-The baseline is a runtime list ("evaluated zero expectations"). V0 is a
-syntactic one ("no assertion token in the file"). Reusing the baseline for V0
-would be RED on 553 files. Adding a second frozen V0 list would also be a new
-policy artefact. Either choice is for the owner. Remaining work, still open:
+The baseline's header says each listed file "contains no assertion call of any
+kind". Yet 41 of its 44 entries are not V0, and two sampled entries are full of
+assertions: `grep -cE "expect|assert|check\("` gives 56 for
+`test/01_unit/compiler/backend/avx2_cmp_emit_spec.spl` and 176 for
+`test/01_unit/compiler/hir/hir_eval_spec.spl`. Those lines are probably stale:
+the specs were fixed but their lines were never deleted. The runner, which only
+consults the list under `SIMPLE_TEST_VACUOUS_STRICT=1`, cannot notice that.
+They were not deleted here, because each needs a strict-mode run to confirm.
+Reusing the baseline for V0 would be RED on 553 files, and a second frozen V0
+list would be a new policy artefact. That choice is for the owner. Remaining work, still open:
 (a) give the guard a failing verdict (V0 ratchet with its own reviewed list, or
 a scoped `test/` corpus) and then wire it into `code-idiom-gates.yml`;
 (b) the ~100 literal-only blocks in sections 2+ of `command_dispatch_spec.spl`;
