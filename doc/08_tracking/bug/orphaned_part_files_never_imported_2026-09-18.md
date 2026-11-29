@@ -1,6 +1,10 @@
 # Six part-files under `_<Name>/` split directories are never imported, so nothing compiles them
 
 - **id:** orphaned_part_files_never_imported_2026-09-18
+- **status:** FIX-IMPLEMENTED-VERIFICATION-PENDING
+
+The shell regression passed. Formal closure still requires separate executable
+reproducer and prevention specs.
 - **status:** PARTIAL 2026-11-09: four more deleted (_scratch_ed/main.spl, the two gc_sync_mut/tls/_TlsUtilities facades, _initramfs_pack/archive.spl) with their baseline rows; `_CliCompile/native_build.spl` stays baselined because three specs read it as source (stage4_smoke_gate_spec, native_build_cache_plumbing_spec, fs_extern_optional_spec); `verifier_transactions.spl` is now imported by umbrella_admission.spl so it is no longer an orphan. `_initramfs_pack/support.spl` is now dead too (not flagged by the ratchet).
 - **status:** 2026-11-25 correction + cleanup: the 2026-11-09 archive.spl deletion had not landed — the file was still in the tree. Re-verified with exact module-path scans over src, test and config: nothing imports `os.port._initramfs_pack.archive` (the parent's `export use os.port._initramfs_pack.support.*` covers support only), so archive.spl is deleted again here. The "support.spl is now dead too" note above is WRONG for the current tree: `src/os/port/initramfs_pack.spl:35` re-exports it (`export use os.port._initramfs_pack.support.*`), so support.spl is live and stays. Parent and support parse clean after the deletion. Remaining: `_CliCompile/native_build.spl` stays intentionally baselined (three specs read it as source).
 - **status:** 2026-11-27 FIXED (work/bug-orphan-part-gate-20261127): gate PASS, 301 part-files, 0 new, 0 baselined. See "2026-11-27" below.
@@ -243,3 +247,20 @@ Found on the way and filed separately:
 `seed_jit_u8_array_into_i64_array_param_reads_zero_2026-11-27`. The JIT gives
 `bytes_to_hex([1u8, 255u8])` = `0100`, while the interpreter gives `01ff`. It
 reproduces identically on an untouched origin tree.
+
+## 2026-11-29 release verification
+
+On WSL Linux, the gate checked the complete release tree at
+be0ec10409a17cf5f29d15aea3b1b573ed22c8af.
+
+    sh scripts/check/check-orphan-part-files.shs --rev be0ec10409a17cf5f29d15aea3b1b573ed22c8af
+
+The command returned 0. All 9 controls passed, including the collapsed
+compiler tier and the control that rejects unmapped tiers. The committed
+tree scan checked 302 part-files with 0 new orphans and 0 baseline entries.
+The source repair landed in PR #12102 (95d24e7574a8405d461d22d3245aba334bca0bee).
+
+Provider-reported token counts are unavailable for this verification.
+The comparable BugDB token category is other. The release snapshot has no
+structured token receipts for that category, so the average and ratio are
+unavailable.
