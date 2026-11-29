@@ -294,11 +294,30 @@ fn failed_lazy_load_reports_the_same_error_at_every_use() {
     let spec = write(
         dir.path(),
         "twice_spec.spl",
-        "use std.spec.*\nuse lazy lm_parsebad.{pb}\nuse lazy lm_broken.{bf, BX}\nuse lazy lm_broken_glob.*\n\n\
-describe \"fail twice\":\n    it \"pb one\":\n        expect(pb()).to_equal(1)\n    it \"pb two\":\n        expect(pb()).to_equal(1)\n\
-    it \"bf one\":\n        expect(bf()).to_equal(1)\n    it \"bf two\":\n        expect(bf()).to_equal(1)\n\
-    it \"bx\":\n        expect(BX).to_equal(1)\n    it \"glob one\":\n        expect(gbf()).to_equal(1)\n\
-    it \"glob two\":\n        expect(gbf()).to_equal(1)\n",
+        &[
+            "use std.spec.*",
+            "use lazy lm_parsebad.{pb}",
+            "use lazy lm_broken.{bf, BX}",
+            "use lazy lm_broken_glob.*",
+            "",
+            "describe \"fail twice\":",
+            "    it \"pb one\":",
+            "        expect(pb()).to_equal(1)",
+            "    it \"pb two\":",
+            "        expect(pb()).to_equal(1)",
+            "    it \"bf one\":",
+            "        expect(bf()).to_equal(1)",
+            "    it \"bf two\":",
+            "        expect(bf()).to_equal(1)",
+            "    it \"bx\":",
+            "        expect(BX).to_equal(1)",
+            "    it \"glob one\":",
+            "        expect(gbf()).to_equal(1)",
+            "    it \"glob two\":",
+            "        expect(gbf()).to_equal(1)",
+            "",
+        ]
+        .join("\n"),
     );
     write(dir.path(), "lm_broken_glob.spl", "pub fn gbf() -> i64:\n    1\npub val GX = undefined_glob_zz()\n");
     let output = std::process::Command::new(assert_cmd::cargo::cargo_bin!("simple"))
@@ -332,7 +351,7 @@ fn lazy_first_use_on_isolated_worker() {
         "entry.spl",
         "use lazy lm_helper.{lf}\nextern fn rt_thread_spawn_isolated<F, D>(closure: F, data: D) -> i64\n\
 extern fn rt_thread_join(handle: i64) -> i64?\n\nfn main() -> i64:\n    \
-val h = rt_thread_spawn_isolated(\x: lf() + x, 3)\n    rt_thread_join(h) ?? -1\n",
+val h = rt_thread_spawn_isolated(\\x: lf() + x, 3)\n    rt_thread_join(h) ?? -1\n",
     );
     assert_eq!(run_interpreted(&entry), Ok(23));
 }
