@@ -262,11 +262,18 @@ use lazy app.tools.heavy.*          # glob
   at import time. It loads on the first use of a name the import binds: a
   call, a constructor, `Type.new()`, `Enum.Variant`, a constant read, or
   `ns.f()`.
-- Its top-level initializers run once, at that first use. Before first use it
-  costs nothing (no parse, no RSS), and an unused lazy import of a broken
+- Its top-level code (initializers and statements such as `print`) runs once,
+  at that first use, exactly as an eager import would run it. Before first use
+  it costs nothing (no parse, no RSS), and an unused lazy import of a broken
   module never fails.
-- A load failure (missing file, parse error, unprovided name) is reported at
-  first use.
+- A load failure (missing file, parse error, unprovided name, a failing
+  top-level initializer) is reported at first use, and the same error is
+  reported at every later use; the failed initialization is never re-run.
+- A name resolves only through the lazy imports of the module that uses it:
+  another module's `use lazy` does not make a name visible here, and an
+  unknown name never loads another module's pending glob.
+- An isolated worker thread (`thread_spawn`) gets a copy of the pending lazy
+  imports and loads the module on its own first use.
 - Once loaded it behaves like an eager `use` (same bindings, same globals).
 - Native, JIT and compile lanes need the whole closure up front and still load
   `use lazy` eagerly.

@@ -188,10 +188,18 @@ Tests:
   - A method found only through an impl block of the lazy module needs an
     instance, and an instance can only come from a constructor, which does
     trigger the load.
-  - A pending `use lazy m.*` is forced by **any** unresolved name, so prefer
-    named groups when zero cost matters.
-- **Fallback scope.** Binding-first matching is per importing module, as in
-  the pure-Simple implementation. The miss-triggered fallback is thread-wide.
+  - A pending `use lazy m.*` is forced by any unresolved name used IN ITS
+    OWN importer (not by other modules), so prefer named groups when zero
+    cost matters.
+- **Fallback scope (changed in the review fix).** Both triggers are per
+  importing module (`current_importer_owner`), as in the pure-Simple
+  implementation and as eager LOADING is: a module's import is loaded only by
+  that module's own use. Visible behaviour change: with `x.spl` holding
+  `use lazy lm_helper.{lf}` and the entry only `use x.{xf}`, calling `lf()`
+  from the entry was `r=20` (the old thread-wide fallback loaded x's import)
+  and is now "function `lf` not found" until `x` itself uses `lf`. The eager
+  control (`use lm_helper.{lf}` in `x`) still gives `r=20`, because the seed's
+  function table is flat once a module is loaded.
   Lazily imported names are not part of the importer's transitive export
   surface.
 - Test harness: running a second entry through `Runner::run_file_interpreted`
@@ -199,8 +207,6 @@ Tests:
   written to disk AFTER the first run. The driver tests write every module
   first. This looks like a per-thread resolution cache. It is not caused by
   `use lazy`, but it was not checked on base.
-- A failed load stays marked loaded, so a second use reports a plain
-  not-found error instead of the load error.
 - Two groups of existing `simple-compiler` lib tests fail in this worktree:
   - `module_tests`: 6 in-memory tests fail with "Cannot resolve module: core".
     Not checked on base.
