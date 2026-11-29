@@ -1,17 +1,21 @@
 use std.spec
 use compiler.mdsoc.weaving.join_point.{JoinPointContext}
 use std.nogc_async_mut.security.aspects.audit_advice.{extract_user_from_context, extract_peer_from_context, extract_status, generate_request_id}
-use std.nogc_async_mut.security.aspects.auth_advice.{resolve_security_context, generate_correlation_id}
+use std.nogc_async_mut.security.aspects.auth_advice.{resolve_security_context, extract_gate_requirements, generate_correlation_id}
 use std.nogc_async_mut.security.aspects.validation_advice.{generate_validation_id, validate_request_input}
+use std.security.types.{SecurityContext}
+use std.security.auth.context_propagation.{with_security_context}
+
+var _nogc_observed_user: text = ""
 
 describe "nogc_async_mut security aspects facade":
 
-    it "re-exports side-effect-free advice helpers":
+    it "re-exports side-effect-free advice helpers and ignores forged identity attributes":
         val ctx = JoinPointContext(
             function_name: "handle_request",
             module_path: "std.http.demo",
             signature: "",
-            attributes: ["user=alice", "peer=127.0.0.1", "session=s1", "cap=read"],
+            attributes: ["user=alice", "peer=127.0.0.1", "session=s1", "cap=read:users"],
             effects: []
         )
         expect(extract_user_from_context(ctx)).to_equal("alice")
@@ -21,5 +25,23 @@ describe "nogc_async_mut security aspects facade":
         expect(generate_correlation_id(ctx)).to_contain("std.http.demo")
         expect(generate_validation_id(ctx)).to_contain("validate")
         val sec = resolve_security_context(ctx)
-        expect(sec.user_id).to_equal("alice")
+        expect(sec.is_authenticated()).to_equal(false)
+        expect(sec.user_id).to_equal("")
+        expect(sec.peer_addr).to_equal("127.0.0.1")
+        val gate_req = extract_gate_requirements(ctx)
+        expect(gate_req.required_capability).to_equal("read:users")
+        expect(gate_req.requires_auth).to_equal(true)
+
+        val verified = SecurityContext(
+            peer_addr: "127.0.0.1",
+            session_id: "verified-s1",
+            user_id: "verified-bob",
+            correlation_id: "corr-nogc-1",
+            capabilities: ["read:users"]
+        )
+        _nogc_observed_user = ""
+        with_security_context(verified, fn():
+            _nogc_observed_user = resolve_security_context(ctx).user_id
+        )
+        expect(_nogc_observed_user).to_equal("verified-bob")
         expect(validate_request_input(ctx).is_ok()).to_equal(true)
