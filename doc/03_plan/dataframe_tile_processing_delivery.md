@@ -74,6 +74,8 @@ For a range filter that reads `points` twice and a following projection of `rank
 
 Before admitting the standard List layout shortcut, require positive library-provider evidence from source selection in the normal, streamed, and cached HIR paths. The private List prototype establishes the layout gate and the reference traversal shape. It still needs the provider fact and core interpreter parity. Keep both the bare-name impostor and the mirrored-path impostor as negative source cases.
 
+The [core interpreter receipt](evidence/typed_bracket_named_projection_interpreter_2026-11-30.sdn) verifies authored filter and nested named projection through a native ARM64 harness. The fixture checks one receiver evaluation, selector order, copied row values, empty input, and missing-member diagnostics. The executable matched its successful link receipt after the outer build command timed out. Native HIR and archive parity remain separate.
+
 ### Typed DataFrame parity cases
 
 In the DF-01–12 matrix, feed ordered left keys `[Some(7), None, Some(7), Some(9)]` and right keys `[Some(7), None, Some(7), Some(8)]`. With the standard optional-key policy, require inner pairs `(0,0), (0,2), (1,1), (2,0), (2,2)` in that order. Full join appends `(3,None)` and `(None,3)`. Semi returns left ordinals `[0,1,2]` and anti returns `[3]`. With explicit missing-key exclusion, the two absent keys never form a pair. Assert full output rows and schema, including absent sides of outer joins.
