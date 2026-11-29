@@ -1,0 +1,351 @@
+# @cover src/lib/nogc_sync_mut/container/pure_appcontainer_runtime_v1.spl 60%
+# @cover src/lib/nogc_async_mut/container/providers/windows/docker_runtime_v1.spl 60%
+# codex-system-test
+# @manual: primary
+# Phase 5 Windows Benchmark: Pure-Simple (`pure_appcontainer_run_v1`,
+# windows-appcontainer+job with staged KERNEL32 probe.exe over an immutable-store
+# StorageViewV1) vs Native Windows Docker (`WindowsDockerRuntimeProviderV1`,
+# nanoserver:ltsc2025, `--isolation=process`).
+# Runs 3 timed iterations each on the Windows host using monotonic ms
+# (`sosix_time_now_monotonic_ms`), asserts exit 0 and positive durations on all
+# 6 runs, prints per-iteration and min/median/max ms, and verifies zero residue.
+# Run:
+#   SIMPLE_LIB=<worktree>/src C:/dev/keep/seeds/simple-local-20261129a.exe test test/03_system/app/container/feature/windows_container_benchmark_v1_spec.spl
+use std.spec.*
+use std.nogc_sync_mut.container.pure_appcontainer_runtime_v1.{
+    PURE_APPCONTAINER_MECHANISM_V1,
+    PureAppContainerQualifyRequestV1, PureAppContainerRunSpecV1, PureAppContainerRunResultV1,
+    pure_appcontainer_support_v1, pure_appcontainer_qualify_v1, pure_appcontainer_run_v1}
+use std.platform.{is_windows, get_current_dir, get_temp_dir}
+use std.nogc_sync_mut.io_runtime.{file_exists, file_copy, file_write, getpid, time_now_monotonic_ms}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all, dir_walk, is_dir}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.io.time_ops.{time_sample_unix_micros_or_failure}
+use std.nogc_sync_mut.io.windows_process_owner_abi.{windows_abi_get_module_file_name_w}
+use std.common.char_from_code_pure.{char_from_code}
+use std.nogc_sync_mut.sosix.time.{sosix_time_now_monotonic_ms}
+use std.nogc_sync_mut.sosix.host.{env_get, sosix_env_set, secure_temp_dir, file_is_regular_no_follow}
+use std.nogc_sync_mut.sosix.process.{sosix_process_run_bounded}
+use std.nogc_sync_mut.sosix.windows.security_abi_v1.{
+    sec_alloc_v1, sec_free_v1, sec_local_free_v1, sec_read_ptr_v1, sec_u16_v1,
+    sec_get_dacl_v1, sec_set_entries_v1, sec_set_dacl_v1, sec_access_entry_v1,
+    sec_sid_from_text_v1}
+use std.nogc_sync_mut.sosix.windows.app_container_confinement_probe_v1.{
+    WindowsAppContainerConfinementRequestV1}
+use std.nogc_sync_mut.storage.storage_view_v1.{
+    ViewBytesV1, storage_view_v1_create, storage_view_v1_write, storage_view_v1_save}
+use std.nogc_sync_mut.storage.immutable_store_v1.{
+    immutable_store_v1_init, StoreGenerationV1}
+use std.common.contracts.sosix.containment_v1.{SosixContainMillisV1}
+use std.common.contracts.container.capability_report_v1.{
+    ContainerCapabilityFlagV1, ContainerCapabilityRequirementV1,
+    container_capability_requirement_v1_empty, CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1}
+use std.common.contracts.container.pure_backend_v1.{
+    PureContainerEvidenceV1, PURE_CONTAINER_ROOT_VIEW_SPLIT_V1}
+use std.common.contracts.container.effect_deadline_v1.{container_effect_deadline_v1}
+use std.nogc_async_mut.container.providers.windows.docker_contract_v1.*
+use std.nogc_async_mut.container.providers.windows.docker_runtime_v1.{WindowsDockerRuntimeProviderV1}
+
+val LIVE_DOCKER = "C:\\Program Files\\Docker\\docker.exe"
+val LIVE_PIPE = "npipe:////./pipe/docker_engine"
+val RUN_TAG = getpid().to_string() + "_" + time_now_monotonic_ms().to_string()
+
+fn running_binary() -> text:
+    if not is_windows(): return ""
+    val buffer = sec_alloc_v1(1040)
+    if buffer == 0: return ""
+    val count = windows_abi_get_module_file_name_w(0, buffer, 520)
+    var out = ""
+    var index = 0
+    while index < count and index < 520:
+        val unit = sec_u16_v1(buffer + index * 2)
+        if unit == 0 or unit > 127: break
+        out = out + char_from_code(unit)
+        index = index + 1
+    sec_free_v1(buffer)
+    out.replace("\\", "/")
+
+val SEED = running_binary()
+val BASE = get_temp_dir().replace("\\", "/") + "/pure_bench_" + RUN_TAG
+val STAGE = BASE + "/stage"
+val QUALIFY_WORK = BASE + "/qualify_work"
+val OUTSIDE = BASE + "/outside"
+val STORE = BASE + "/store"
+val VIEW_ROOT = BASE + "/views"
+val SEED_VIEWS = BASE + "/seedviews"
+
+fn ready() -> bool:
+    is_windows() and file_exists(SEED)
+
+fn grant_everyone_read(path: text) -> bool:
+    val sid = sec_sid_from_text_v1("S-1-1-0")
+    val slot = sec_alloc_v1(8)
+    val entries = sec_alloc_v1(48)
+    var done = false
+    if sid != 0 and slot != 0 and entries != 0:
+        val native = path.replace("/", "\\")
+        val descriptor = sec_get_dacl_v1(native, slot)
+        if descriptor != 0:
+            sec_access_entry_v1(entries, 0, 0x1200A9, 3, sid)
+            val merged = sec_set_entries_v1(1, entries, sec_read_ptr_v1(slot))
+            if merged != 0: done = sec_set_dacl_v1(native, merged)
+            sec_local_free_v1(merged)
+        sec_local_free_v1(descriptor)
+    sec_free_v1(entries)
+    sec_free_v1(slot)
+    sec_local_free_v1(sid)
+    done
+
+fn _find_c_compiler() -> text:
+    val home = env_get("USERPROFILE").replace("\\", "/")
+    if home != "":
+        val bundled = home + "/.simple/toolchains/llvm-mingw-20260922-ucrt-x86_64/bin/clang.exe"
+        if file_exists(bundled): return bundled
+    for tool in ["clang", "gcc"]:
+        val found = process_run("where", [tool])
+        if found.2 == 0:
+            val first = found.0.trim().split("\n")[0].trim().replace("\\", "/")
+            if first != "" and file_exists(first): return first
+    ""
+
+fn _probe_c_source() -> text:
+    "#include <windows.h>\n#include <stdio.h>\n#include <string.h>\nint main(int argc, char** argv) {\n    if (argc < 3) return 2;\n    const char* mode = argv[1];\n    const char* path = argv[2];\n    if (strcmp(mode, \"open\") == 0) {\n        HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);\n        if (h == INVALID_HANDLE_VALUE) return 5;\n        char buf[64]; DWORD n = 0;\n        BOOL ok = ReadFile(h, buf, sizeof(buf), &n, NULL);\n        CloseHandle(h);\n        if (!ok || n == 0) return 5;\n        return 0;\n    }\n    if (strcmp(mode, \"write\") == 0) {\n        HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);\n        if (h == INVALID_HANDLE_VALUE) { printf(\"TARGET deny\\n\"); return 1; }\n        DWORD n = 0;\n        BOOL ok = WriteFile(h, \"app-sandbox-probe\", 17, &n, NULL);\n        CloseHandle(h);\n        printf(ok ? \"TARGET allow\\n\" : \"TARGET deny\\n\");\n        return ok ? 0 : 1;\n    }\n    return 2;\n}\n"
+
+fn _stage_probe() -> bool:
+    val cc = _find_c_compiler()
+    if cc != "":
+        val c_path = STAGE + "/probe.c"
+        val exe_path = STAGE + "/probe.exe"
+        if file_write(c_path, _probe_c_source()):
+            val compiled = process_run(cc, ["-O2", c_path.replace("/", "\\"), "-o", exe_path.replace("/", "\\")])
+            if compiled.2 == 0 and file_exists(exe_path):
+                return true
+    val probe = get_current_dir().replace("\\", "/") + "/test/fixtures/container/app_sandbox_probe.spl"
+    file_copy(SEED, STAGE + "/seed.exe") and file_copy(probe, STAGE + "/probe.spl")
+
+fn setup() -> bool:
+    if not ready(): return false
+    val made = dir_create_all(STAGE) and dir_create_all(QUALIFY_WORK) and dir_create_all(OUTSIDE) and dir_create_all(VIEW_ROOT)
+    if not made: return false
+    val staged = _stage_probe()
+    val files = file_write(OUTSIDE + "/user.txt", "user-private-readable") and file_write(QUALIFY_WORK + "/inside.txt", "inside-readable")
+    if not (staged and files and grant_everyone_read(OUTSIDE)): return false
+    if immutable_store_v1_init(STORE) != "": return false
+    val seeded = storage_view_v1_create(STORE, SEED_VIEWS, "seed", "", StoreGenerationV1(0), ViewBytesV1(100000))
+    if seeded.status != "ok": return false
+    if storage_view_v1_write(seeded.view, "inside.txt", "store-inside-bytes".bytes()).status != "ok": return false
+    storage_view_v1_save(seeded.view, "main", StoreGenerationV1(0)).status == "ok"
+
+val SETUP_OK = setup()
+val USE_NATIVE_PROBE = SETUP_OK and file_exists(STAGE + "/probe.exe")
+val PROBE_PROGRAM = if USE_NATIVE_PROBE: STAGE + "/probe.exe" else: STAGE + "/seed.exe"
+val PROBE_PREFIX = if USE_NATIVE_PROBE: [] else: ["run", STAGE + "/probe.spl", "args:"]
+
+fn probe_args(op_args: [text]) -> [text]:
+    PROBE_PREFIX + op_args
+
+fn empty_evidence() -> PureContainerEvidenceV1:
+    val no = ContainerCapabilityFlagV1(false)
+    PureContainerEvidenceV1(
+        host_os: "windows",
+        host_arch: "x86_64",
+        guest_abi: "windows",
+        root_view_kind: PURE_CONTAINER_ROOT_VIEW_SPLIT_V1,
+        memory_cap_enforced: no,
+        write_confinement_observed: no,
+        base_fully_linked: no,
+        launch_observed: no,
+        cleanup_observed: no,
+        roots_digest: "",
+        evidence_revision: "",
+        read_confinement_observed: no)
+
+fn qualify_request() -> PureAppContainerQualifyRequestV1:
+    PureAppContainerQualifyRequestV1(
+        probe_request: WindowsAppContainerConfinementRequestV1(
+            scope: "bench-appc-qualify",
+            program: PROBE_PROGRAM,
+            program_args_prefix: PROBE_PREFIX,
+            stage_dir: STAGE,
+            view_dir: QUALIFY_WORK,
+            out_dir: BASE,
+            inside_path: QUALIFY_WORK + "/inside.txt",
+            outside_path: OUTSIDE + "/user.txt"),
+        root_view_kind: PURE_CONTAINER_ROOT_VIEW_SPLIT_V1,
+        roots_digest: "bench-appc-roots")
+
+val QUALIFIED_EVIDENCE = if SETUP_OK: pure_appcontainer_qualify_v1(qualify_request()) else: empty_evidence()
+
+fn requirement_confined() -> ContainerCapabilityRequirementV1:
+    var req = container_capability_requirement_v1_empty()
+    req.required_host_os = "windows"
+    req.required_isolation_kind = CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1
+    req.required_launch_qualified = ContainerCapabilityFlagV1(true)
+    req.required_filesystem_confinement = ContainerCapabilityFlagV1(true)
+    req.required_ephemeral_cleanup = ContainerCapabilityFlagV1(true)
+    req.required_readonly_file_backing_reuse = ContainerCapabilityFlagV1(true)
+    req.required_root_view_kind = PURE_CONTAINER_ROOT_VIEW_SPLIT_V1
+    req
+
+fn pure_bench_spec(id: text) -> PureAppContainerRunSpecV1:
+    PureAppContainerRunSpecV1(
+        container_id: id,
+        store: STORE,
+        view_root: VIEW_ROOT,
+        base_root: "main",
+        quota: ViewBytesV1(1048576),
+        stage_dir: STAGE,
+        program: PROBE_PROGRAM,
+        args: probe_args(["open", VIEW_ROOT + "/" + id + "/lower/inside.txt"]),
+        wall: SosixContainMillisV1(120000),
+        requirement: requirement_confined(),
+        evidence: QUALIFIED_EVIDENCE)
+
+fn tree_entries(path: text) -> i64:
+    if not is_dir(path): return 0
+    dir_walk(path).len()
+
+fn sort_samples(samples: [i64]) -> [i64]:
+    var out: [i64] = []
+    for item in samples:
+        out.push(item)
+    var i = 0
+    while i < out.len():
+        var j = i + 1
+        while j < out.len():
+            if out[j] < out[i]:
+                val tmp = out[i]
+                out[i] = out[j]
+                out[j] = tmp
+            j = j + 1
+        i = i + 1
+    out
+
+fn report_metric(label: text, samples: [i64]):
+    val sorted = sort_samples(samples)
+    val line = label + " samples_ms=[" + samples[0].to_text() + ", " + samples[1].to_text() + ", " + samples[2].to_text() + "] min_ms=" + sorted[0].to_text() + " median_ms=" + sorted[1].to_text() + " max_ms=" + sorted[2].to_text()
+    step(line)
+    print(line)
+
+fn live_policy(engine_id: text) -> WindowsDockerPolicyV1:
+    val temp = env_get("TEMP")
+    val root = env_get("SystemRoot")
+    WindowsDockerPolicyV1(docker_executable: LIVE_DOCKER,
+        endpoint: LIVE_PIPE, engine_id: engine_id,
+        node_boot_id: "bench-boot", provider_generation: 1,
+        expected_kernel_version: "10.0 26300 (26100.1.amd64fre.ge_release.240331-1435)",
+        image_os_version: WINDOWS_DOCKER_PINNED_IMAGE_OS_VERSION_V1, expected_image_id: WINDOWS_DOCKER_PINNED_IMAGE_ID_V1,
+        timeout_ms: 120000, max_output_bytes: 65536,
+        system_root: if root != "": root else: "C:\\Windows",
+        temp_directory: if temp != "": temp else: "C:\\Windows\\Temp")
+
+fn bench_docker_request(iteration: i64) -> WindowsDockerRequestV1:
+    val tag = iteration.to_text()
+    WindowsDockerRequestV1(pod_uid: "bench-win-docker-" + tag, attempt: 1, operation_id: "bench-win-docker-op-" + tag,
+        image: WINDOWS_DOCKER_PINNED_IMAGE_REF_V1, command: ["cmd", "/c", "echo", "bench-ok"], args: [],
+        cpu_count: 1, memory_limit_bytes: 536870912, network: "none")
+
+describe "Windows container benchmark: Pure-Simple vs Native Windows Docker":
+    it "qualifies Pure-Simple AppContainer runtime and prepares the base store":
+        if not ready():
+            print("SKIP: Windows container benchmark requires Windows")
+            return
+        expect(SETUP_OK).to_equal(true)
+        expect(USE_NATIVE_PROBE).to_equal(true)
+        expect(pure_appcontainer_support_v1().mechanism).to_equal(PURE_APPCONTAINER_MECHANISM_V1)
+        expect(QUALIFIED_EVIDENCE.evidence_revision.starts_with("pure:")).to_equal(true)
+        expect(QUALIFIED_EVIDENCE.launch_observed.value).to_equal(true)
+        expect(QUALIFIED_EVIDENCE.cleanup_observed.value).to_equal(true)
+        expect(QUALIFIED_EVIDENCE.write_confinement_observed.value).to_equal(true)
+        expect(QUALIFIED_EVIDENCE.read_confinement_observed.value).to_equal(true)
+
+    it "benchmarks Pure-Simple AppContainer one-shot lifecycle across 3 iterations":
+        if not ready(): return
+        var samples: [i64] = []
+        var iter = 1
+        while iter <= 3:
+            val spec = pure_bench_spec("bench-appc-" + iter.to_text())
+            val t0 = sosix_time_now_monotonic_ms()
+            val run = pure_appcontainer_run_v1(spec)
+            val t1 = sosix_time_now_monotonic_ms()
+            val elapsed = t1 - t0
+            expect(run.reason).to_equal("")
+            expect(run.status).to_equal("exited")
+            expect(run.exit_code.value).to_equal(0)
+            expect(run.cleanup_ok.value).to_equal(true)
+            expect(run.report.filesystem_confinement.value).to_equal(true)
+            expect(run.report.readonly_file_backing_reuse.value).to_equal(true)
+            expect(elapsed > 0).to_equal(true)
+            expect(tree_entries(VIEW_ROOT)).to_equal(0)
+            samples.push(elapsed)
+            iter = iter + 1
+        report_metric("BENCHMARK pure_appcontainer_v1", samples)
+
+    it "benchmarks Native Windows Docker process-isolation lifecycle across 3 iterations":
+        val previous = env_get("SIMPLE_DOCKER_HOSTED_LIVE")
+        sosix_env_set("SIMPLE_DOCKER_HOSTED_LIVE", "1")
+        val have_docker = is_windows() and file_is_regular_no_follow(LIVE_DOCKER)
+        val temp = env_get("TEMP")
+        val probe_config = secure_temp_dir(if temp != "": temp else: "C:\\Windows\\Temp", "simple-docker-bench-probe-")
+        val info = if have_docker and probe_config.is_ok():
+            sosix_process_run_bounded(LIVE_DOCKER, ["--host", LIVE_PIPE, "--config", probe_config.unwrap(), "info", "--format", "{{{{.ID}}}}"], 60000, 65536)
+        else: ("", "docker.exe missing or no probe config dir", -2)
+        if probe_config.is_ok():
+            val _cleaned = dir_remove_all(probe_config.unwrap())
+        val unreachable = not have_docker or (info.2 != 0 and (info.1.contains("//./pipe/docker_engine") or info.1.contains("The system cannot find the file specified")))
+        if unreachable:
+            step("SKIP: Windows Docker engine pipe unreachable")
+            print("SKIP: Windows Docker engine pipe unreachable")
+            sosix_env_set("SIMPLE_DOCKER_HOSTED_LIVE", previous)
+            skip("windows-docker-benchmark", "docker engine pipe unreachable")
+            return
+        if info.2 != 0:
+            sosix_env_set("SIMPLE_DOCKER_HOSTED_LIVE", previous)
+        expect(info.2).to_equal(0)
+        val policy = live_policy(info.0.trim())
+        var samples: [i64] = []
+        var iter = 1
+        while iter <= 3:
+            var provider = WindowsDockerRuntimeProviderV1.new(policy)
+            val request = bench_docker_request(iter)
+            val digest = windows_docker_request_digest_v1(policy, request).unwrap()
+            val now_ms = time_sample_unix_micros_or_failure() / 1000
+            val deadline = container_effect_deadline_v1(digest, request.operation_id, ["create", "start"], now_ms + 120000).unwrap()
+            expect(provider.set_launch_deadline_v1(deadline).unwrap()).to_equal(true)
+            val t0 = sosix_time_now_monotonic_ms()
+            val prepared = provider.prepare_pod(request)
+            val created = if prepared.status == "ok": provider.create(request) else: prepared
+            val started = if created.status == "ok": provider.start(request) else: created
+            val waited = if started.status == "ok": provider.wait(request) else: started
+            val destroyed = if created.status == "ok": provider.destroy(request, true) else: created
+            val t1 = sosix_time_now_monotonic_ms()
+            val elapsed = t1 - t0
+            if prepared.status != "ok" or created.status != "ok" or started.status != "ok" or waited.status != "ok" or destroyed.status != "ok":
+                sosix_env_set("SIMPLE_DOCKER_HOSTED_LIVE", previous)
+            expect(prepared.status).to_equal("ok")
+            expect(created.status).to_equal("ok")
+            expect(started.status).to_equal("ok")
+            expect(waited.status).to_equal("ok")
+            expect(waited.exit_code).to_equal(0)
+            expect(destroyed.status).to_equal("ok")
+            expect(destroyed.state.phase).to_equal("destroyed")
+            expect(destroyed.state.reason).to_equal("docker-exact-id-absence-confirmed")
+            expect(elapsed > 0).to_equal(true)
+            samples.push(elapsed)
+            iter = iter + 1
+        sosix_env_set("SIMPLE_DOCKER_HOSTED_LIVE", previous)
+        report_metric("BENCHMARK windows_docker_process_v1", samples)
+
+    it "leaves zero container or temporary directory residue":
+        if not ready(): return
+        expect(tree_entries(VIEW_ROOT)).to_equal(0)
+        expect(dir_remove_all(BASE)).to_equal(true)
+        expect(is_dir(BASE)).to_equal(false)
+        if file_is_regular_no_follow(LIVE_DOCKER):
+            val temp = env_get("TEMP")
+            val check_cfg = secure_temp_dir(if temp != "": temp else: "C:\\Windows\\Temp", "simple-docker-bench-ps-")
+            expect(check_cfg.is_ok()).to_equal(true)
+            val ps = sosix_process_run_bounded(LIVE_DOCKER, ["--host", LIVE_PIPE, "--config", check_cfg.unwrap(), "ps", "-a", "--format", "{{{{.ID}}}}"], 60000, 65536)
+            val _cleaned = dir_remove_all(check_cfg.unwrap())
+            expect(ps.2).to_equal(0)
+            expect(ps.0.trim()).to_equal("")
