@@ -709,3 +709,129 @@ fn caller() -> i64:
     let status = unsafe { jit.call_i64_void("caller").expect("execute caller in JIT") };
     assert_eq!(status, -1, "negative timeout_ms must return early with exit code -1");
 }
+
+#[test]
+fn test_jit_class_array_field_store_across_me_method() {
+    let source = r#"
+struct Vec3:
+    x: i64
+    y: i64
+    z: i64
+
+class Node3D:
+    id: i64
+    position: Vec3
+
+class NodeStore3D:
+    nodes: [Node3D?]
+    generations: [i64]
+
+    static fn create() -> NodeStore3D:
+        NodeStore3D(nodes: [], generations: [])
+
+    me create_node() -> i64:
+        val idx = self.nodes.len()
+        self.nodes.push(Node3D(id: idx, position: Vec3(x: 0, y: 0, z: 0)))
+        self.generations.push(1)
+        idx
+
+    fn get_node(idx: i64) -> Node3D?:
+        if idx < 0 or idx >= self.nodes.len():
+            return None
+        self.nodes[idx]
+
+    me set_position(idx: i64, pos: Vec3) -> bool:
+        val maybe_node = self.get_node(idx)
+        if maybe_node == nil:
+            return false
+        if val Some(node) = maybe_node:
+            val updated = Node3D(id: node.id, position: pos)
+            self.nodes[idx] = updated
+            return true
+        false
+
+fn probe() -> i64:
+    var store = NodeStore3D.create()
+    val idx = store.create_node()
+    val x0 = match store.get_node(idx):
+        case Some(node): node.position.x
+        case None: -99
+    val ok = store.set_position(idx, Vec3(x: 42, y: 7, z: 9))
+    if not ok or x0 != 0:
+        return -1
+    val n = store.nodes[idx]
+    val x1 = if val Some(node) = n:
+        node.position.x
+    else:
+        -2
+    val x2 = match store.get_node(idx):
+        case Some(node): node.position.x
+        case None: -3
+    if x1 != 42:
+        return -4
+    x2
+"#;
+    let jit = jit_compile(source).expect("compile NodeStore3D fixture");
+    let x = unsafe { jit.call_i64_void("probe").expect("run NodeStore3D probe") };
+    assert_eq!(x, 42, "NodeStore3D.set_position write must be visible across method call");
+}
+
+#[test]
+fn test_jit_list_index_assignment_untyped_param() {
+    let source = r#"
+fn mutate(mut s: any) -> any:
+    s[2] = s[0] ^ s[1]
+    s
+
+fn probe() -> i64:
+    var s = [3, 5, 0]
+    val out = mutate(s)
+    val direct = out[2]
+    val got = match out.get(2):
+        case Some(v): v
+        case None: -1
+    direct * 100 + got
+"#;
+    let jit = jit_compile(source).expect("compile untyped list index assignment");
+    let v = unsafe { jit.call_i64_void("probe").expect("run untyped list index assignment") };
+    assert_eq!(v, 606, "3 ^ 5 == 6 via both out[2] and out.get(2) Option unwrap");
+}
+
+#[test]
+fn test_jit_text_to_bytes_elements() {
+    let source = r#"
+fn probe() -> i64:
+    val s = "abc"
+    val b = s.to_bytes()
+    b[0] * 10000 + b[1] * 100 + b[2]
+"#;
+    let jit = jit_compile(source).expect("compile text.to_bytes fixture");
+    let v = unsafe { jit.call_i64_void("probe").expect("run text.to_bytes") };
+    assert_eq!(v, 97 * 10000 + 98 * 100 + 99);
+}
+
+#[test]
+fn test_jit_f64_option_some_print_sink_and_user_none_arm() {
+    let source = r#"
+enum Q:
+    Val(v: i64)
+    None
+
+fn classify(q: Q?) -> i64:
+    match q:
+        case None: 10
+        case Some(_): 20
+
+fn probe() -> i64:
+    val a: Q? = Q.None
+    val b: Q? = Some(Q.Val(7))
+    val o: f64? = Some(1.5)
+    val s = "{o}"
+    if s.contains("1.5"):
+        return classify(a) * 100 + classify(b)
+    -1
+"#;
+    let jit = jit_compile(source).expect("compile f64 option print & user None arm");
+    let v = unsafe { jit.call_i64_void("probe").expect("run f64 option & user None arm") };
+    assert_eq!(v, 1020);
+}

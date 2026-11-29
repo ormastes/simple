@@ -19,6 +19,23 @@ impl MirInst {
         self.effect().is_nogc()
     }
 
+    /// Visit every register this instruction defines without allocating.
+    #[inline]
+    pub fn for_each_def(&self, mut f: impl FnMut(VReg)) {
+        match self {
+            MirInst::InlineAsm { outputs, .. } => {
+                for (v, _) in outputs {
+                    f(*v);
+                }
+            }
+            _ => {
+                if let Some(d) = self.dest() {
+                    f(d);
+                }
+            }
+        }
+    }
+
     /// Every register this instruction defines. `dest()` covers the
     /// single-result instructions; `InlineAsm` is the one instruction that can
     /// define several (one per `out(reg)` operand).
@@ -392,6 +409,331 @@ impl MirInst {
             MirInst::BoxFloat { value, .. } => vec![*value],
             MirInst::UnboxInt { value, .. } => vec![*value],
             MirInst::UnboxFloat { value, .. } => vec![*value],
+        }
+    }
+
+    /// Visit every register used by this instruction (excluding destination) without allocating.
+    pub fn for_each_use(&self, mut f: impl FnMut(VReg)) {
+        match self {
+            MirInst::ConstInt { .. }
+            | MirInst::ConstFloat { .. }
+            | MirInst::ConstBool { .. }
+            | MirInst::ConstString { .. }
+            | MirInst::ConstSymbol { .. }
+            | MirInst::GcAlloc { .. }
+            | MirInst::GlobalLoad { .. }
+            | MirInst::LocalAddr { .. }
+            | MirInst::EnumUnit { .. }
+            | MirInst::FutureCreate { .. }
+            | MirInst::ActorSpawn { .. }
+            | MirInst::ActorRecv { .. }
+            | MirInst::GeneratorCreate { .. }
+            | MirInst::OptionNone { .. }
+            | MirInst::InterpEval { .. }
+            | MirInst::PathProbe { .. }
+            | MirInst::GpuGlobalId { .. }
+            | MirInst::GpuLocalId { .. }
+            | MirInst::GpuGroupId { .. }
+            | MirInst::GpuGlobalSize { .. }
+            | MirInst::GpuLocalSize { .. }
+            | MirInst::GpuNumGroups { .. }
+            | MirInst::GpuBarrier
+            | MirInst::GpuMemFence { .. }
+            | MirInst::GpuSharedAlloc { .. }
+            | MirInst::EndScope { .. } => {}
+            MirInst::InlineAsm { inputs, .. } => {
+                for r in inputs {
+                    f(*r);
+                }
+            }
+            MirInst::Copy { src, .. }
+            | MirInst::AggregateCopy { src, .. }
+            | MirInst::Spread { source: src, .. } => f(*src),
+            MirInst::BinOp { left, right, .. } => {
+                f(*left);
+                f(*right);
+            }
+            MirInst::UnaryOp { operand, .. } => f(*operand),
+            MirInst::Cast { source, .. } => f(*source),
+            MirInst::Load { addr, .. } => f(*addr),
+            MirInst::Store { addr, value, .. } => {
+                f(*addr);
+                f(*value);
+            }
+            MirInst::GlobalStore { value, .. } => f(*value),
+            MirInst::GetElementPtr { base, index, .. } => {
+                f(*base);
+                f(*index);
+            }
+            MirInst::Call { args, .. } | MirInst::InterpCall { args, .. } => {
+                for r in args {
+                    f(*r);
+                }
+            }
+            MirInst::IndirectCall { callee, args, .. } => {
+                f(*callee);
+                for r in args {
+                    f(*r);
+                }
+            }
+            MirInst::Wait { target, .. } => f(*target),
+            MirInst::PatternTest { subject, .. } | MirInst::PatternBind { subject, .. } => f(*subject),
+            MirInst::EnumDiscriminant { value, .. }
+            | MirInst::EnumPayload { value, .. }
+            | MirInst::UnionDiscriminant { value, .. }
+            | MirInst::UnionPayload { value, .. }
+            | MirInst::UnionWrap { value, .. }
+            | MirInst::OptionSome { value, .. }
+            | MirInst::ResultOk { value, .. }
+            | MirInst::ResultErr { value, .. }
+            | MirInst::Yield { value }
+            | MirInst::ContractOldCapture { value, .. }
+            | MirInst::UnitBoundCheck { value, .. }
+            | MirInst::UnitWiden { value, .. }
+            | MirInst::UnitNarrow { value, .. }
+            | MirInst::UnitSaturate { value, .. }
+            | MirInst::PointerNew { value, .. }
+            | MirInst::BoxInt { value, .. }
+            | MirInst::BoxFloat { value, .. }
+            | MirInst::UnboxInt { value, .. }
+            | MirInst::UnboxFloat { value, .. }
+            | MirInst::Drop { value, .. } => f(*value),
+            MirInst::EnumWith { payload, .. } => f(*payload),
+            MirInst::Await { future, .. } => f(*future),
+            MirInst::ActorSend { actor, message } => {
+                f(*actor);
+                f(*message);
+            }
+            MirInst::ActorJoin { actor, .. } => f(*actor),
+            MirInst::ActorReply { message } => f(*message),
+            MirInst::GeneratorNext { generator, .. } => f(*generator),
+            MirInst::TryUnwrap {
+                value, error_dest, ..
+            } => {
+                f(*value);
+                f(*error_dest);
+            }
+            MirInst::TupleLit { elements, .. }
+            | MirInst::ArrayLit { elements, .. }
+            | MirInst::VecLit { elements, .. } => {
+                for r in elements {
+                    f(*r);
+                }
+            }
+            MirInst::VecSum { source, .. }
+            | MirInst::VecProduct { source, .. }
+            | MirInst::VecMin { source, .. }
+            | MirInst::VecMax { source, .. }
+            | MirInst::VecAll { source, .. }
+            | MirInst::VecAny { source, .. }
+            | MirInst::VecSqrt { source, .. }
+            | MirInst::VecAbs { source, .. }
+            | MirInst::VecFloor { source, .. }
+            | MirInst::VecCeil { source, .. }
+            | MirInst::VecRound { source, .. }
+            | MirInst::VecRecip { source, .. } => f(*source),
+            MirInst::VecExtract { vector, index, .. } => {
+                f(*vector);
+                f(*index);
+            }
+            MirInst::VecWith {
+                vector, index, value, ..
+            } => {
+                f(*vector);
+                f(*index);
+                f(*value);
+            }
+            MirInst::VecShuffle { source, indices, .. } => {
+                f(*source);
+                f(*indices);
+            }
+            MirInst::VecBlend {
+                first, second, indices, ..
+            } => {
+                f(*first);
+                f(*second);
+                f(*indices);
+            }
+            MirInst::VecSelect {
+                mask, if_true, if_false, ..
+            } => {
+                f(*mask);
+                f(*if_true);
+                f(*if_false);
+            }
+            MirInst::VecLoad { array, offset, .. } => {
+                f(*array);
+                f(*offset);
+            }
+            MirInst::VecStore { source, array, offset } => {
+                f(*source);
+                f(*array);
+                f(*offset);
+            }
+            MirInst::VecGather { array, indices, .. } => {
+                f(*array);
+                f(*indices);
+            }
+            MirInst::VecScatter {
+                source, array, indices,
+            } => {
+                f(*source);
+                f(*array);
+                f(*indices);
+            }
+            MirInst::VecFma { a, b, c, .. } => {
+                f(*a);
+                f(*b);
+                f(*c);
+            }
+            MirInst::VecMaskedLoad {
+                array,
+                offset,
+                mask,
+                default,
+                ..
+            } => {
+                f(*array);
+                f(*offset);
+                f(*mask);
+                f(*default);
+            }
+            MirInst::VecMaskedStore {
+                source,
+                array,
+                offset,
+                mask,
+            } => {
+                f(*source);
+                f(*array);
+                f(*offset);
+                f(*mask);
+            }
+            MirInst::VecMinVec { a, b, .. } | MirInst::VecMaxVec { a, b, .. } => {
+                f(*a);
+                f(*b);
+            }
+            MirInst::VecClamp { source, lo, hi, .. } => {
+                f(*source);
+                f(*lo);
+                f(*hi);
+            }
+            MirInst::GpuAtomic { ptr, value, .. } => {
+                f(*ptr);
+                f(*value);
+            }
+            MirInst::GpuAtomicCmpXchg {
+                ptr, expected, desired, ..
+            } => {
+                f(*ptr);
+                f(*expected);
+                f(*desired);
+            }
+            MirInst::DictLit { keys, values, .. } => {
+                for r in keys {
+                    f(*r);
+                }
+                for r in values {
+                    f(*r);
+                }
+            }
+            MirInst::IndexGet { collection, index, .. } => {
+                f(*collection);
+                f(*index);
+            }
+            MirInst::IndexSet {
+                collection, index, value,
+            } => {
+                f(*collection);
+                f(*index);
+                f(*value);
+            }
+            MirInst::SliceOp {
+                collection,
+                start,
+                end,
+                step,
+                ..
+            } => {
+                f(*collection);
+                if let Some(s) = start {
+                    f(*s);
+                }
+                if let Some(e) = end {
+                    f(*e);
+                }
+                if let Some(s) = step {
+                    f(*s);
+                }
+            }
+            MirInst::StructInit { field_values, .. } => {
+                for r in field_values {
+                    f(*r);
+                }
+            }
+            MirInst::FieldGet { object, .. } => f(*object),
+            MirInst::FieldSet { object, value, .. } => {
+                f(*object);
+                f(*value);
+            }
+            MirInst::MethodCallStatic { receiver, args, .. }
+            | MirInst::MethodCallVirtual { receiver, args, .. }
+            | MirInst::BuiltinMethod { receiver, args, .. } => {
+                f(*receiver);
+                for r in args {
+                    f(*r);
+                }
+            }
+            MirInst::ExternMethodCall { receiver, args, .. } => {
+                if let Some(r) = receiver {
+                    f(*r);
+                }
+                for r in args {
+                    f(*r);
+                }
+            }
+            MirInst::FStringFormat { parts, .. } => {
+                for part in parts {
+                    match part {
+                        FStringPart::Literal(_) => {}
+                        FStringPart::Expr(reg) | FStringPart::ExprWithFormat(reg, _) => f(*reg),
+                    }
+                }
+            }
+            MirInst::ClosureCreate { captures, .. } => {
+                for r in captures {
+                    f(*r);
+                }
+            }
+            MirInst::ContractCheck { condition, .. } => f(*condition),
+            MirInst::DecisionProbe { result, .. } | MirInst::ConditionProbe { result, .. } => f(*result),
+            MirInst::PointerRef { source, .. } => f(*source),
+            MirInst::PointerDeref { pointer, .. } => f(*pointer),
+            MirInst::GpuLoadF64 { ptr, index, .. } | MirInst::GpuLoadI64 { ptr, index, .. } => {
+                f(*ptr);
+                f(*index);
+            }
+            MirInst::GpuStoreF64 { ptr, index, value } | MirInst::GpuStoreI64 { ptr, index, value } => {
+                f(*ptr);
+                f(*index);
+                f(*value);
+            }
+            MirInst::NeighborLoad { array, .. } => f(*array),
+            MirInst::ParMap { input, closure, .. } | MirInst::ParForEach { input, closure, .. } => {
+                f(*input);
+                f(*closure);
+            }
+            MirInst::ParReduce {
+                input, initial, closure, ..
+            } => {
+                f(*input);
+                f(*initial);
+                f(*closure);
+            }
+            MirInst::ParFilter { input, predicate, .. } => {
+                f(*input);
+                f(*predicate);
+            }
         }
     }
 }

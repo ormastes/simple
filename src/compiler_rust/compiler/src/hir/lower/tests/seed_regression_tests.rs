@@ -1195,3 +1195,11 @@ fn flattened_out_of_scope_free_byte_len_leaves_text_builtin_on_untyped_receiver(
         "no candidate to guard against, got {count}"
     );
 }
+
+#[test]
+fn text_to_bytes_returns_i64_array() {
+    let module = parse_and_lower("fn probe(s: text) -> [i64]:\n    s.to_bytes()\n").unwrap();
+    let f = module.functions.iter().find(|f| f.name == "probe").unwrap();
+    let body = format!("{:?}", f.body);
+    assert!(body.contains("to_bytes"), "expected to_bytes call, got {body}");
+}

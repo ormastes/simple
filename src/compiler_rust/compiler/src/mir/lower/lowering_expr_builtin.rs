@@ -656,13 +656,18 @@ impl<'a> MirLowerer<'a> {
             // TAGGED RuntimeValue (measured: stored 3 arrives as word 24), so
             // the raw-payload rt_opt_* helpers do not apply. Bug:
             // doc/08_tracking/bug/parse_family_strips_option_jit_native_2026-08-02.md
-            if self.flat_opt_to_string_fn(arg.ty).is_some() {
+            if let Some(raw_fn) = self.flat_opt_to_string_fn(arg.ty) {
+                let target_name = if raw_fn == "rt_opt_f64_to_string" {
+                    "rt_opt_f64_value_to_string"
+                } else {
+                    "rt_opt_value_to_string"
+                };
                 return self.with_func(|func, current_block| {
                     let dest = func.new_vreg();
                     let block = func.block_mut(current_block).unwrap();
                     block.instructions.push(MirInst::Call {
                         dest: Some(dest),
-                        target: CallTarget::from_name("rt_opt_value_to_string"),
+                        target: CallTarget::from_name(target_name),
                         args: vec![arg_reg],
                     });
                     dest

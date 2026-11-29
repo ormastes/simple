@@ -2092,8 +2092,6 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_mutex_new",
     "rt_mutex_try_lock",
     "rt_mutex_unlock",
-    "rt_native_profile_count",
-    "rt_native_profile_event",
     "rt_net_free_addr_string",
     "rt_object_class_id",
     "rt_object_field_count",
