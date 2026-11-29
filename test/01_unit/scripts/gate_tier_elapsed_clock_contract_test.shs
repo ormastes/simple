@@ -1,0 +1,66 @@
+#!/bin/sh
+# Run the real tier scheduler against a controlled Bash realtime correction.
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+cat > realtime.sh <<'EOF'
+unset EPOCHREALTIME
+EPOCHREALTIME=2000000000.000000
+sleep() {
+    EPOCHREALTIME=1999999991.000000
+    command sleep "$@"
+}
+EOF
+cat > slow.sh <<'EOF'
+printf '%s\n' "$$" > slow-pid
+sleep 3
+printf 'finished\n' > slow-finished
+EOF
+cat > next.sh <<'EOF'
+printf 'started\n' > next-started
+EOF
+cat > quick.sh <<'EOF'
+sleep 0.15
+EOF
+cat > over-budget.sdn <<'EOF'
+must_check_gates |id, tier, push_blocking, mode, command, ci_job, inputs, description|
+    slow-clock-fixture, local, false, tree, "sh slow.sh", -, -, "sleeping row"
+    next-clock-fixture, local, false, tree, "sh next.sh", -, -, "next row"
+EOF
+cat > within-budget.sdn <<'EOF'
+must_check_gates |id, tier, push_blocking, mode, command, ci_job, inputs, description|
+    quick-clock-fixture, local, false, tree, "sh quick.sh", -, -, "quick row"
+EOF
+
+runner="$root/scripts/check/run-gate-tier.shs"
+timer=$(command -v gtimeout || command -v timeout)
+run_tier() {
+    RUN_GATE_TIER_ROOT="$work" BASH_ENV="$work/realtime.sh" \
+        "$timer" 15 bash "$runner" --tier local --jobs 1 --budget "$1" \
+        --results "$work/results" --manifest-file "$work/$2" > stdout 2> stderr
+}
+
+rc=0
+run_tier 1 over-budget.sdn || rc=$?
+if [ "$rc" -ne 2 ] ||
+    ! grep -Fxq 'slow-clock-fixture error' results ||
+    ! grep -Fxq 'next-clock-fixture error' results ||
+    ! grep -Fq 'exceeded its 1s budget' stderr ||
+    [ ! -s slow-pid ] || [ -e slow-finished ] || [ -e next-started ] ||
+    kill -0 "$(cat slow-pid)" 2>/dev/null; then
+    echo "FAIL — backwards realtime extended the tier deadline (exit $rc)" >&2
+    cat results stdout stderr >&2
+    exit 1
+fi
+
+run_tier 2 within-budget.sdn
+grep -Fxq 'quick-clock-fixture pass' results
+grep -Fq 'PASS — 1 row(s) checked, 0 failed' stdout
+if grep -E 'quick-clock-fixture=-[0-9]+ms' stderr; then
+    exit 1
+fi
+
+echo 'PASS — backwards realtime preserves tier deadline, worker reap, and passing rows'

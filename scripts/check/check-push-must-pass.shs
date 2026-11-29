@@ -343,60 +343,19 @@ ledger_is_unpromoted_at_rev() {
 # with whatever budget is left. An overrun is NEVER a pass: the gate is killed,
 # MUST_CHECK_BUDGET_OVERRUN is set, and the caller exits 2 with an ERROR verdict.
 # Slower gates live in the `local` tier of config/check/must_check_gates.sdn.
-# Select once: subtracting samples from different clock domains is invalid.
-# Linux/WSL and Git Bash expose uptime without a helper process. Other hosts
-# can use Perl's monotonic clock when available and keep the legacy wall fallback.
-push_now_ms() {
-    PUSH_NOW_MS=
-    case "$PUSH_CLOCK_BACKEND" in
-        uptime)
-            IFS=' ' read -r _pn_uptime _pn_idle < /proc/uptime || return 1
-            case "$_pn_uptime" in
-                *.*) _pn_secs=${_pn_uptime%.*}; _pn_frac=${_pn_uptime#*.} ;;
-                *) return 1 ;;
-            esac
-            case "$_pn_secs:$_pn_frac" in
-                :*|*:|*[!0-9:]*) return 1 ;;
-            esac
-            _pn_ms=${_pn_frac}000
-            _pn_ms=${_pn_ms%"${_pn_ms#???}"}
-            PUSH_NOW_MS=$(( _pn_secs * 1000 + 1$_pn_ms - 1000 ))
-            ;;
-        perl)
-            PUSH_NOW_MS=$(perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'print int(clock_gettime(CLOCK_MONOTONIC) * 1000), "\n"')
-            ;;
-        wall)
-            _pn_wall=$(date +%s%N 2>/dev/null)
-            case "$_pn_wall" in
-                *[!0-9]*|'')
-                    _pn_wall=$(date +%s) || return 1
-                    case "$_pn_wall" in *[!0-9]*|'') return 1 ;; esac
-                    PUSH_NOW_MS=$(( _pn_wall * 1000 ))
-                    ;;
-                *) PUSH_NOW_MS=$(( _pn_wall / 1000000 )) ;;
-            esac
-            ;;
-    esac
-}
-
-push_clock_init() {
-    PUSH_CLOCK_BACKEND=uptime
-    if [ -r /proc/uptime ] && push_now_ms >/dev/null 2>&1; then
-        return 0
-    fi
-    PUSH_CLOCK_BACKEND=perl
-    if command -v perl >/dev/null 2>&1 && push_now_ms >/dev/null 2>&1; then
-        return 0
-    fi
-    PUSH_CLOCK_BACKEND=wall
-}
+_clock_lib="$ROOT/scripts/check/lib/gate-clock.shs"
+if [ ! -r "$_clock_lib" ]; then
+    echo "push-must-check: ERROR — nothing was checked (missing elapsed clock helper)" >&2
+    exit 2
+fi
+. "$_clock_lib"
 
 push_elapsed_ms() {
-    if push_now_ms && [ -n "$1" ] && [ -n "$PUSH_NOW_MS" ] && [ "$PUSH_NOW_MS" -ge "$1" ]; then
-        PUSH_ELAPSED_MS=$(( PUSH_NOW_MS - $1 ))
+    if gate_clock_read_ms && [ -n "$1" ] && [ -n "$GATE_CLOCK_MS" ] && [ "$GATE_CLOCK_MS" -ge "$1" ]; then
+        PUSH_ELAPSED_MS=$(( GATE_CLOCK_MS - $1 ))
         # Both proc samples are truncated to centiseconds. Charge the possible
         # rounding loss so consecutive gates cannot gain time from truncation.
-        [ "$PUSH_CLOCK_BACKEND" != uptime ] || PUSH_ELAPSED_MS=$(( PUSH_ELAPSED_MS + 9 ))
+        [ "$GATE_CLOCK_BACKEND" != uptime ] || PUSH_ELAPSED_MS=$(( PUSH_ELAPSED_MS + 9 ))
     else
         # No elapsed measurement can restore budget. A blocking gate already
         # ran under timeout; reserve the remaining budget before any next gate.
@@ -421,8 +380,8 @@ push_gate_defer_begin() {
     PUSH_PAR_DIR=""
     [ "${SIMPLE_PUSH_SEQUENTIAL_GATES:-0}" = 1 ] && return 0
     PUSH_PAR_DIR=$(mktemp -d) || { PUSH_PAR_DIR=""; return 0; }
-    push_now_ms || :
-    PUSH_PAR_T0=$PUSH_NOW_MS
+    gate_clock_read_ms || :
+    PUSH_PAR_T0=$GATE_CLOCK_MS
     PUSH_PAR_LEFT=$(( MUST_CHECK_BUDGET_MS - MUST_CHECK_BUDGET_SPENT_MS ))
     PUSH_PAR_N=0
     : > "$PUSH_PAR_DIR/jobs"
@@ -496,8 +455,8 @@ run_push_gate() {
         push_gate_defer_launch "$_gate_id" "$@"
         return 0
     fi
-    push_now_ms || :
-    _gate_t0=$PUSH_NOW_MS
+    gate_clock_read_ms || :
+    _gate_t0=$GATE_CLOCK_MS
     if [ "$_gate_blocking" = true ]; then
         _left=$(( MUST_CHECK_BUDGET_MS - MUST_CHECK_BUDGET_SPENT_MS ))
         if [ "$_left" -le 0 ]; then
@@ -562,8 +521,8 @@ run_three_push_gates_parallel() {
     fi
     _left_s="$(( _left / 1000 )).$(printf '%03d' $(( _left % 1000 )))"
     _pw=$(mktemp -d) || return 1
-    push_now_ms || :
-    _t0=$PUSH_NOW_MS
+    gate_clock_read_ms || :
+    _t0=$GATE_CLOCK_MS
 
     "$TIMEOUT_BIN" -k 2 "$_left_s" sh "$ROOT/scripts/check/check-tree-size-push.shs" --push-tip "$_p_range" \
         >"$_pw/tree-size.out" 2>&1 &
@@ -2091,7 +2050,7 @@ else
     exit 2
 fi
 
-push_clock_init
+gate_clock_init
 
 # A separate union fixture checks the real 64-commit gate using a local bare
 # remote. No production hooks, refs or gate limits are changed by the fixture.
