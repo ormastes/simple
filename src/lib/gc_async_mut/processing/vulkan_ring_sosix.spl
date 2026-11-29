@@ -1,4 +1,4 @@
-"""Single-slot SOSIX execution owner for the leased Vulkan U32 scan.
+"""Single-slot SOSIX execution owner for the leased Vulkan processing ring.
 
 Every provider uses the process-wide generation allocator for public tickets.
 The adapter owns its SOSIX slot; the Vulkan ring and its tokens remain private. Callers
@@ -16,20 +16,32 @@ use std.common.contracts.sosix.processing_execution_v1.{
     processing_binding_is_valid, processing_binding_snapshot, processing_ticket_snapshot, processing_observe_owned_slot
 }
 use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.tile_ir.{ProcessingTileGemmIr, ProcessingTileGemmResult}
 use std.common.processing.db_filter_u32_ir.{ProcessingDbFilterU32Ir}
 use std.gc_async_mut.processing.vulkan_ring_db_filter_u32.{
     ProcessingVulkanRingScan, ProcessingVulkanRingScanOutcome, ProcessingVulkanScanOutput
 }
 
+use std.gc_async_mut.processing.vulkan_ring_tile_gemm.{
+    ProcessingVulkanRingTile, ProcessingVulkanRingTileOutcome, ProcessingVulkanTileOutput
+}
+
+enum ProcessingVulkanSosixOutput:
+    Scan(ProcessingVulkanScanOutput)
+    Tile(ProcessingVulkanTileOutput)
+    TileNoWork(ProcessingTileGemmResult)
+
 class ProcessingVulkanSosixScan:
     scan: ProcessingVulkanRingScan
+    tile: ProcessingVulkanRingTile
+    active_tile: bool
     binding: ProcessingBinding
     slot_index: u32
     slot: SosixOperationSlot
     native_token: i64
     unknown: bool
     closed: bool
-    output: ProcessingVulkanScanOutput?
+    output: ProcessingVulkanSosixOutput?
     failure: text
 
     static fn open(session: SosixCapabilityRef, slot_index: u32) -> Result<ProcessingVulkanSosixScan, text>:
@@ -41,7 +53,8 @@ class ProcessingVulkanSosixScan:
         val scan = ProcessingVulkanRingScan.open()
         if not scan.dispatch.ring.is_open():
             return Err("vulkan-ring-unavailable")
-        Ok(ProcessingVulkanSosixScan(scan: scan,
+        val tile = ProcessingVulkanRingTile(dispatch: scan.dispatch, rows: 0, columns: 0)
+        Ok(ProcessingVulkanSosixScan(scan: scan, tile: tile, active_tile: false,
             binding: processing_binding_snapshot(ProcessingBinding(session: session, provider_generation: generation.to_u64())),
             slot_index: slot_index, slot: sosix_operation_slot_new(),
             native_token: 0, unknown: false, closed: false, output: None, failure: ""))
@@ -50,6 +63,11 @@ class ProcessingVulkanSosixScan:
         if not processing_binding_is_valid(self.binding) or self.closed:
             return Err("invalid-processing-binding")
         self.scan.prepare(expected_device_token)
+
+    me prepare_tile(expected_device_token: i64) -> Result<bool, text>:
+        if not processing_binding_is_valid(self.binding) or self.closed:
+            return Err("invalid-processing-binding")
+        self.tile.prepare(expected_device_token)
 
     me submit(ir: ProcessingDbFilterU32Ir) -> Result<ProcessingTicket, text>:
         if self.closed or not processing_binding_is_valid(self.binding):
@@ -66,7 +84,36 @@ class ProcessingVulkanSosixScan:
                 self.unknown = true
             case ProcessingVulkanRingScanOutcome.Rejected(reason): return Err(reason)
             case _: return Err("vulkan-ring-scan-invalid-submit-outcome")
+        self.active_tile = false
         self.slot = begun.slot
+        Ok(processing_ticket_snapshot(ProcessingTicket(
+            binding: self.binding, operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE)))
+
+    me submit_tile(ir: ProcessingTileGemmIr) -> Result<ProcessingTicket, text>:
+        if self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-tile-unavailable")
+        val begun = sosix_operation_begin(self.slot_index, self.slot, 0)
+        if not begun.accepted:
+            return Err(begun.reason)
+        var slot = begun.slot
+        match self.tile.submit(ir):
+            case ProcessingVulkanRingTileOutcome.Pending(token):
+                self.native_token = token
+                self.unknown = false
+            case ProcessingVulkanRingTileOutcome.Unknown(token):
+                self.native_token = token
+                self.unknown = true
+            case ProcessingVulkanRingTileOutcome.NoWork(result):
+                val completed = sosix_operation_complete(slot, begun.operation, 0i32, 0u64, 0u64)
+                if not completed.accepted:
+                    return Err(completed.reason)
+                slot = completed.slot
+                self.unknown = false
+                self.output = Some(ProcessingVulkanSosixOutput.TileNoWork(result))
+            case ProcessingVulkanRingTileOutcome.Rejected(reason): return Err(reason)
+            case _: return Err("vulkan-ring-tile-invalid-submit-outcome")
+        self.active_tile = true
+        self.slot = slot
         Ok(processing_ticket_snapshot(ProcessingTicket(
             binding: self.binding, operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE)))
 
@@ -79,17 +126,30 @@ class ProcessingVulkanSosixScan:
             return Ok(observation)
         var status = 0i32
         var size = 0u64
-        match self.scan.observe(self.native_token):
-            case ProcessingVulkanRingScanOutcome.Pending(_): return Ok(ProcessingObservation.Pending)
-            case ProcessingVulkanRingScanOutcome.Completed(result):
-                self.output = Some(result)
-                size = result.row_ids.len().to_u64() * 8u64
-            case ProcessingVulkanRingScanOutcome.Failed(reason):
-                self.failure = reason
-                status = -5i32
-            case _:
-                self.unknown = true
-                return Ok(ProcessingObservation.Unknown)
+        if self.active_tile:
+            match self.tile.observe(self.native_token):
+                case ProcessingVulkanRingTileOutcome.Pending(_): return Ok(ProcessingObservation.Pending)
+                case ProcessingVulkanRingTileOutcome.Completed(result):
+                    self.output = Some(ProcessingVulkanSosixOutput.Tile(result))
+                    size = result.tile.values.len().to_u64() * 4u64
+                case ProcessingVulkanRingTileOutcome.Failed(reason):
+                    self.failure = reason
+                    status = -5i32
+                case _:
+                    self.unknown = true
+                    return Ok(ProcessingObservation.Unknown)
+        else:
+            match self.scan.observe(self.native_token):
+                case ProcessingVulkanRingScanOutcome.Pending(_): return Ok(ProcessingObservation.Pending)
+                case ProcessingVulkanRingScanOutcome.Completed(result):
+                    self.output = Some(ProcessingVulkanSosixOutput.Scan(result))
+                    size = result.row_ids.len().to_u64() * 8u64
+                case ProcessingVulkanRingScanOutcome.Failed(reason):
+                    self.failure = reason
+                    status = -5i32
+                case _:
+                    self.unknown = true
+                    return Ok(ProcessingObservation.Unknown)
         val completed = sosix_operation_complete(self.slot, ticket.operation, status, size, size)
         if not completed.accepted:
             self.unknown = true
@@ -109,6 +169,14 @@ class ProcessingVulkanSosixScan:
 
     # Transfer the result exactly once and recycle only the retired slot.
     me take_result(ticket: ProcessingTicket) -> Result<ProcessingVulkanScanOutput, text>:
+        if self.active_tile:
+            return Err("vulkan-sosix-scan-result-unavailable")
+        match self.take_output(ticket):
+            case Ok(ProcessingVulkanSosixOutput.Scan(result)): Ok(result)
+            case Err(reason): Err(reason)
+            case _: Err("vulkan-sosix-scan-result-unavailable")
+
+    me take_output(ticket: ProcessingTicket) -> Result<ProcessingVulkanSosixOutput, text>:
         match self.completion(ticket):
             case Err(reason): return Err(reason)
             case Ok(_): pass
@@ -132,4 +200,4 @@ class ProcessingVulkanSosixScan:
             self.unknown = true
         self.scan.shutdown()
 
-export ProcessingVulkanSosixScan
+export ProcessingVulkanSosixScan, ProcessingVulkanSosixOutput

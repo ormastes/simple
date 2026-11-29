@@ -54,7 +54,7 @@ class ProcessingVulkanRingDispatch:
             operation: operation, push_word_count: 0, device_uuid: "", driver_uuid: "", pipeline: 0, shader: 0, descriptor: 0,
             buffer: 0, token: 0, count: 0, output_offset: 0, poisoned: false, closing: false)
 
-    me prepare(expected_device_token: i64, shader_words: [u32],
+    me prepare(expected_device_token: i64, operation: text, shader_words: [u32],
             push_word_count: i64, require_fp32: bool) -> Result<bool, text>:
         if not self.ring.is_open() or self.closing or self.poisoned:
             return Err("vulkan-ring-unavailable")
@@ -65,8 +65,16 @@ class ProcessingVulkanRingDispatch:
             return Err("vulkan-ring-tile-fp32-controls-unavailable")
         if push_word_count <= 0 or push_word_count > 32:
             return Err(self._reason("invalid-push-count"))
-        if self.pipeline > 0:
-            return Ok(self.push_word_count == push_word_count)
+        if self.pipeline > 0 and self.operation == operation:
+            if self.push_word_count != push_word_count:
+                return Err(self._reason("invalid-push-count"))
+            return Ok(true)
+        if self.token != 0:
+            return Err("vulkan-ring-pipeline-in-flight")
+        if not self._drop_program():
+            self.poisoned = true
+            return Err(self._reason("program-release-failed"))
+        self.operation = operation
         self.device_uuid = identity.device_uuid
         self.driver_uuid = identity.driver_uuid
         self.shader = vulkan_compile_words(shader_words)
@@ -79,8 +87,8 @@ class ProcessingVulkanRingDispatch:
         self.push_word_count = push_word_count
         Ok(true)
 
-    fn is_ready() -> bool:
-        self.pipeline > 0 and self.token == 0 and not self.closing and not self.poisoned
+    fn is_ready(operation: text) -> bool:
+        self.operation == operation and self.pipeline > 0 and self.token == 0 and not self.closing and not self.poisoned
 
     fn _reason(suffix: text) -> text:
         "vulkan-ring-{self.operation}-{suffix}"
@@ -101,9 +109,9 @@ class ProcessingVulkanRingDispatch:
             self.poisoned = true
         ProcessingVulkanRingDispatchOutcome.Rejected(reason)
 
-    me submit(first: [u32], second: [u32], push: [u32],
+    me submit(operation: text, first: [u32], second: [u32], push: [u32],
               count: i64, overwrite_first: bool) -> ProcessingVulkanRingDispatchOutcome:
-        if not self.is_ready():
+        if not self.is_ready(operation):
             return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("not-ready"))
         val first_count = first.len().to_i64()
         val second_count = second.len().to_i64()
@@ -180,8 +188,11 @@ class ProcessingVulkanRingDispatch:
             if self.ring.recover() != VULKAN_ASYNC_RETIRED:
                 return false
             self.token = 0
-        if not self._drop_payload():
+        if not self._drop_payload() or not self._drop_program():
             return false
+        self.ring.close() == VULKAN_ASYNC_RETIRED
+
+    me _drop_program() -> bool:
         if self.pipeline > 0:
             if not vulkan_sffi_destroy_pipeline(self.pipeline):
                 return false
@@ -190,6 +201,6 @@ class ProcessingVulkanRingDispatch:
             if not vulkan_sffi_destroy_shader(self.shader):
                 return false
             self.shader = 0
-        self.ring.close() == VULKAN_ASYNC_RETIRED
+        true
 
 export ProcessingVulkanRingDispatch, ProcessingVulkanRingDispatchOutcome, ProcessingVulkanRingWords

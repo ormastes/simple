@@ -8,12 +8,13 @@ use std.common.contracts.sosix.processing_execution_v1.{
 use std.common.processing.backend_profile.{ProcessingBackendProfile}
 use std.common.processing.db_filter_u32_ir.{ProcessingDbFilterU32Ir, processing_db_filter_u32_validate}
 use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.tile_ir.{ProcessingTileGemmIr, processing_tile_gemm_validate}
 use std.gc_async_mut.io.vulkan_sffi.{vulkan_get_device}
 use std.gc_async_mut.processing.prepared_backend.{
     PreparedProcessingPlan, ProcessingBackendOrigin
 }
 use std.gc_async_mut.processing.sosix_backend.{ProcessingSosixExecutor}
-use std.gc_async_mut.processing.vulkan_ring_sosix.{ProcessingVulkanSosixScan}
+use std.gc_async_mut.processing.vulkan_ring_sosix.{ProcessingVulkanSosixScan, ProcessingVulkanSosixOutput}
 use std.processing.backend_selection.{processing_selected_backend}
 
 struct ProcessingVulkanPhysicalDevice:
@@ -36,12 +37,17 @@ struct _PreparedVulkanScan:
     binding: ProcessingBinding
     ir: ProcessingDbFilterU32Ir
 
+struct _PreparedVulkanTile:
+    binding: ProcessingBinding
+    ir: ProcessingTileGemmIr
+
 enum PreparedSosixPlan:
     Synchronous(PreparedProcessingPlan)
     VulkanScan(_PreparedVulkanScan)
+    VulkanTile(_PreparedVulkanTile)
 
 struct _VulkanProfileOwner:
-    scan: ProcessingVulkanSosixScan
+    ring: ProcessingVulkanSosixScan
     expected_device_token: i64
 
 enum _SosixProfileOwner:
@@ -63,10 +69,10 @@ class ConfiguredSosixProcessingExecutor:
             val device_token = vulkan_get_device()
             if device_token <= 0:
                 return Err("vulkan-ring-bound-physical-device-required")
-            val scan = match ProcessingVulkanSosixScan.open(session, slot_index):
+            val ring = match ProcessingVulkanSosixScan.open(session, slot_index):
                 case Ok(owner): owner
                 case Err(reason): return Err(reason)
-            val owner = _VulkanProfileOwner(scan: scan, expected_device_token: device_token)
+            val owner = _VulkanProfileOwner(ring: ring, expected_device_token: device_token)
             return Ok(ConfiguredSosixProcessingExecutor(provider: _SosixProfileOwner.Vulkan(owner)))
         match ProcessingSosixExecutor.open(session, profile, slot_index):
             case Ok(owner):
@@ -85,11 +91,20 @@ class ConfiguredSosixProcessingExecutor:
                         val validation = processing_db_filter_u32_validate(ir)
                         if not validation.valid:
                             return Err(validation.reason)
-                        match owner.scan.prepare(owner.expected_device_token):
+                        match owner.ring.prepare(owner.expected_device_token):
                             case Err(reason): Err(reason)
                             case Ok(_):
                                 Ok(PreparedSosixPlan.VulkanScan(_PreparedVulkanScan(
-                                    binding: processing_binding_snapshot(owner.scan.binding), ir: ir)))
+                                    binding: processing_binding_snapshot(owner.ring.binding), ir: ir)))
+                    case ProcessingCpuOperation.TileGemm(ir):
+                        val validation = processing_tile_gemm_validate(ir)
+                        if not validation.valid:
+                            return Err(validation.reason)
+                        match owner.ring.prepare_tile(owner.expected_device_token):
+                            case Err(reason): Err(reason)
+                            case Ok(_):
+                                Ok(PreparedSosixPlan.VulkanTile(_PreparedVulkanTile(
+                                    binding: processing_binding_snapshot(owner.ring.binding), ir: ir)))
                     case _: Err("processing-vulkan-operation-unsupported")
 
     me submit(plan: PreparedSosixPlan) -> Result<ProcessingTicket, text>:
@@ -101,15 +116,23 @@ class ConfiguredSosixProcessingExecutor:
             case _SosixProfileOwner.Vulkan(owner):
                 match plan:
                     case PreparedSosixPlan.VulkanScan(scan_plan):
-                        if not processing_bindings_match(scan_plan.binding, owner.scan.binding):
+                        if not processing_bindings_match(scan_plan.binding, owner.ring.binding):
                             return Err("processing-plan-binding-mismatch")
-                        owner.scan.submit(scan_plan.ir)
+                        match owner.ring.prepare(owner.expected_device_token):
+                            case Err(reason): Err(reason)
+                            case Ok(_): owner.ring.submit(scan_plan.ir)
+                    case PreparedSosixPlan.VulkanTile(tile_plan):
+                        if not processing_bindings_match(tile_plan.binding, owner.ring.binding):
+                            return Err("processing-plan-binding-mismatch")
+                        match owner.ring.prepare_tile(owner.expected_device_token):
+                            case Err(reason): Err(reason)
+                            case Ok(_): owner.ring.submit_tile(tile_plan.ir)
                     case _: Err("processing-plan-profile-mismatch")
 
     me observe(ticket: ProcessingTicket) -> Result<ProcessingObservation, text>:
         match self.provider:
             case _SosixProfileOwner.Synchronous(owner): owner.observe(ticket)
-            case _SosixProfileOwner.Vulkan(owner): owner.scan.observe(ticket)
+            case _SosixProfileOwner.Vulkan(owner): owner.ring.observe(ticket)
 
     me take_result(ticket: ProcessingTicket) -> Result<ProcessingSosixResult, text>:
         match self.provider:
@@ -124,12 +147,12 @@ class ConfiguredSosixProcessingExecutor:
                         Ok(ProcessingSosixResult(completion: result.completion, output: result.output,
                             origin: result.origin, device: device))
             case _SosixProfileOwner.Vulkan(owner):
-                val completion = match owner.scan.completion(ticket):
+                val completion = match owner.ring.completion(ticket):
                     case Ok(result): result
                     case Err(reason): return Err(reason)
-                match owner.scan.take_result(ticket):
+                match owner.ring.take_output(ticket):
                     case Err(reason): Err(reason)
-                    case Ok(result):
+                    case Ok(ProcessingVulkanSosixOutput.Scan(result)):
                         val identity = ProcessingVulkanPhysicalDevice(
                             device_uuid: result.device_uuid, driver_uuid: result.driver_uuid)
                         Ok(ProcessingSosixResult(completion: completion,
@@ -137,11 +160,24 @@ class ConfiguredSosixProcessingExecutor:
                             origin: ProcessingBackendOrigin.VulkanThenHost,
                             device: ProcessingDeviceEvidence.Vulkan(identity)))
 
+                    case Ok(ProcessingVulkanSosixOutput.Tile(result)):
+                        val identity = ProcessingVulkanPhysicalDevice(
+                            device_uuid: result.device_uuid, driver_uuid: result.driver_uuid)
+                        Ok(ProcessingSosixResult(completion: completion,
+                            output: ProcessingCpuOutput.TileGemm(result.tile),
+                            origin: ProcessingBackendOrigin.Vulkan,
+                            device: ProcessingDeviceEvidence.Vulkan(identity)))
+                    case Ok(ProcessingVulkanSosixOutput.TileNoWork(result)):
+                        Ok(ProcessingSosixResult(completion: completion,
+                            output: ProcessingCpuOutput.TileGemm(result),
+                            origin: ProcessingBackendOrigin.NoWork,
+                            device: ProcessingDeviceEvidence.NoDevice))
+
     # @allow(primitive_api) false means the active provider still owns resources.
     me shutdown() -> bool:
         match self.provider:
             case _SosixProfileOwner.Synchronous(owner): owner.shutdown()
-            case _SosixProfileOwner.Vulkan(owner): owner.scan.shutdown()
+            case _SosixProfileOwner.Vulkan(owner): owner.ring.shutdown()
 
 # @allow(primitive_api) slot_index is allocated by the SOSIX operation owner.
 fn processing_open_configured_sosix(session: SosixCapabilityRef,

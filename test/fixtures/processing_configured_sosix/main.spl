@@ -1,3 +1,4 @@
+use std.common.binary_io.{f32_to_bits}
 use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
 use std.common.contracts.sosix.processing_execution_v1.{
     ProcessingObservation, ProcessingTicket, processing_ticket_snapshot, processing_tickets_match
@@ -5,6 +6,9 @@ use std.common.contracts.sosix.processing_execution_v1.{
 use std.common.processing.backend_profile.{ProcessingBackendProfile}
 use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
 use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.tile_ir.{
+    ProcessingTileF16View, ProcessingTileGemmIr, processing_tile_gemm_cpu_execute
+}
 use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
 use std.gc_async_mut.processing.configured_sosix.*
 use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
@@ -24,6 +28,24 @@ fn observe_terminal(executor: ConfiguredSosixProcessingExecutor, ticket: Process
             case _: return false
         attempts = attempts + 1
     false
+
+fn tile_matches(result: ProcessingSosixResult, ir: ProcessingTileGemmIr) -> bool:
+    val scalar = processing_tile_gemm_cpu_execute(ir)
+    match result.output:
+        case ProcessingCpuOutput.TileGemm(tile):
+            if tile.rows != scalar.rows or tile.cols != scalar.cols or tile.values.len() != scalar.values.len():
+                return false
+            for i in 0..tile.values.len():
+                val actual = f32_to_bits(tile.values[i])
+                val expected = f32_to_bits(scalar.values[i])
+                val expected_nan = (expected & 0x7FFFFFFFu32) > 0x7F800000u32
+                if expected_nan:
+                    if (actual & 0x7FFFFFFFu32) <= 0x7F800000u32:
+                        return false
+                elif actual != expected:
+                    return false
+            true
+        case _: false
 
 fn main() -> i32:
     var session = SosixCapabilityRef(slot: 17, generation: 1)
@@ -90,7 +112,51 @@ fn main() -> i32:
         case _: return 13
     if not device.take_result(device_ticket).is_err():
         return 14
+    val left = ProcessingTileF16View(values: [0x7E00u16, 0xBC00u16, 0x4000u16, 0x7E00u16,
+        0x4200u16, 0x7E00u16], rows: 2, cols: 2, offset: 1, row_stride: 3)
+    val right = ProcessingTileF16View(values: [0x7E00u16, 0x3C00u16, 0x4000u16, 0x4200u16,
+        0x7E00u16, 0u16, 0x3C00u16, 0x4000u16], rows: 2, cols: 3, offset: 1, row_stride: 4)
+    val ir = ProcessingTileGemmIr(left: left, right: right, tile_rows: 3, tile_cols: 2, inner_step: 1, relu: true)
+    val tile_plan = device.prepare(ProcessingCpuOperation.TileGemm(ir)).unwrap()
+    val tile_ticket = device.submit(tile_plan).unwrap()
+    if tile_ticket.binding.provider_generation != device_ticket.binding.provider_generation:
+        return 21
+    if not device.take_result(tile_ticket).is_err() or not device.observe(device_ticket).is_err():
+        return 22
+    if device.submit(device_plan).unwrap_err() != "vulkan-ring-pipeline-in-flight":
+        return 23
+    if not observe_terminal(device, tile_ticket):
+        return 24
+    val tile = device.take_result(tile_ticket).unwrap()
+    if tile.origin != ProcessingBackendOrigin.Vulkan or tile.completion.completion.transferred != 24u64:
+        return 25
+    if not tile_matches(tile, ir) or not device.take_result(tile_ticket).is_err():
+        return 26
+    match tile.device:
+        case ProcessingDeviceEvidence.Vulkan(identity):
+            match result.device:
+                case ProcessingDeviceEvidence.Vulkan(previous):
+                    if identity.device_uuid != previous.device_uuid or identity.driver_uuid != previous.driver_uuid:
+                        return 27
+                case _: return 28
+        case _: return 29
+    val empty_left = ProcessingTileF16View(values: [], rows: 0, cols: 2, offset: 0, row_stride: 2)
+    val empty_ir = ProcessingTileGemmIr(
+        left: empty_left, right: right, tile_rows: 3, tile_cols: 2, inner_step: 1, relu: false)
+    val empty_plan = device.prepare(ProcessingCpuOperation.TileGemm(empty_ir)).unwrap()
+    val empty_ticket = device.submit(empty_plan).unwrap()
+    val empty = device.take_result(empty_ticket).unwrap()
+    if empty.origin != ProcessingBackendOrigin.NoWork or empty.completion.completion.transferred != 0u64:
+        return 30
+    match empty.device:
+        case ProcessingDeviceEvidence.NoDevice: pass
+        case _: return 31
+    if not tile_matches(empty, empty_ir):
+        return 32
+    val again = device.submit(device_plan).unwrap()
+    if not observe_terminal(device, again) or not assert_rows(device.take_result(again).unwrap()):
+        return 33
     if not device.shutdown() or not vulkan_shutdown():
         return 15
-    print("One configured SOSIX executor switched CPU and physical Vulkan scan outcomes")
+    print("Configured SOSIX CPU and same-lease Vulkan scan, Tile GEMM and no-work parity passed")
     0
