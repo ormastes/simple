@@ -1,0 +1,35 @@
+#!/bin/sh
+# Linux component checks for group-stream classification, profile decoding,
+# and piped transport, using the production CoreC value and origin providers.
+set -eu
+if [ "$(uname -s)" != Linux ]; then
+    echo 'process group stream selfchecks: requires Linux' >&2
+    exit 77
+fi
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+runtime="$root/src/runtime"
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/process-group-stream.XXXXXX")
+trap 'rm -rf "$scratch"' EXIT HUP INT TERM
+cc=${CC:-clang}
+
+"$cc" -std=c11 -O1 -pthread -ffunction-sections -fdata-sections \
+    -DSIMPLE_RUNTIME_MEMORY_OWNER=1 -c "$runtime/runtime_native.c" -o "$scratch/runtime_native.o"
+
+for name in group_stream_no_child_scope_v2 group_stream_profile_v3 piped_group_stream_v2; do
+    case "$name" in
+        piped_group_stream_v2) provider="$runtime/runtime_socket_nonblock.c" ;;
+        *) provider="$runtime/runtime_process_tree.c" ;;
+    esac
+    "$cc" -std=c11 -O1 -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections \
+        -I"$runtime" "$runtime/test/${name}_selfcheck.c" "$scratch/runtime_native.o" \
+        "$provider" -o "$scratch/$name"
+    TMPDIR="$scratch" timeout 30 "$scratch/$name"
+done
+# The legacy population fixture includes the real process owner and therefore
+# also needs its process-stream and local Unix transport providers.
+"$cc" -std=c11 -O1 -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    -I"$runtime" "$runtime/test/runtime_linux_group_owner_unavailable_selfcheck.c" \
+    "$scratch/runtime_native.o" "$runtime/runtime_process.c" "$runtime/runtime_socket_nonblock.c" \
+    "$runtime/runtime_process_tree.c" -o "$scratch/group-population"
+TMPDIR="$scratch" timeout 10 "$scratch/group-population" --population-only
