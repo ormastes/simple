@@ -1,0 +1,50 @@
+# `simple lint --mcp-perf` driver, shared by `simple lint` (run_lint_command)
+# and `simple build lint` (cli_run_lint).
+#
+# Resolves the scan set, reads each file and hands (path, source) pairs to the
+# pure-Simple MCP001-MCP004 rules in compiler.semantics.lint.mcp_perf_lint.
+# With targets, a directory contributes its .spl files and a plain file is
+# scanned as given (so a wrapper script can be named explicitly); with no
+# targets, mcp_perf_default_targets() is used. Only paths inside the MCP
+# scope produce findings; everything read is counted in the summary line.
+
+use compiler.semantics.lint.mcp_perf_lint.{McpPerfLintReport, mcp_perf_default_targets, mcp_perf_lint_sources}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
+use std.nogc_sync_mut.io.mod_stub.{is_dir}
+use app.io.source_discovery.{discover_spl_files}
+
+# Expand targets (or the default MCP scan set) into the files to read.
+pub fn cli_mcp_perf_collect_files(targets: [text]) -> [text]:
+    val roots = if targets.len() == 0: mcp_perf_default_targets() else: targets
+    var files: [text] = []
+    for root in roots:
+        if is_dir(root):
+            for path in discover_spl_files(root):
+                files.push(path)
+        elif file_exists(root):
+            files.push(root)
+    files
+
+# Read and lint the collected files.
+pub fn cli_mcp_perf_scan(targets: [text]) -> McpPerfLintReport:
+    val files = cli_mcp_perf_collect_files(targets)
+    var sources: [text] = []
+    for path in files:
+        sources.push(file_read(path))
+    mcp_perf_lint_sources(files, sources)
+
+# Print the report and return how many MCP001-MCP004 warnings it holds, so
+# `simple lint` can fold them into its run receipt (summary + exit agree).
+# reason: warning count crosses into the lint receipt's u32 count fields
+@allow(primitive_api)
+pub fn cli_run_mcp_perf_lint_warnings(targets: [text]) -> u32:
+    val report = cli_mcp_perf_scan(targets)
+    for line in report.lines():
+        print line
+    report.warnings.len() as u32
+
+# Print the report; the process exit code is 1 when any warning was found.
+# reason: process exit code at the CLI command boundary
+@allow(primitive_api)
+pub fn cli_run_mcp_perf_lint(targets: [text]) -> i64:
+    if cli_run_mcp_perf_lint_warnings(targets) > 0u32: 1 else: 0
