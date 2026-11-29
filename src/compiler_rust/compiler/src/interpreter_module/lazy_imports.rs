@@ -105,6 +105,13 @@ impl LazyImport {
     fn owned_by(&self, owner: &Arc<str>) -> bool {
         self.importer_owner.as_ref().map_or(true, |o| o == owner)
     }
+
+    /// Reached by the binding-first hook through `PENDING_NAMES`: named
+    /// imports, and a failed glob (its `provides` then lists the names its
+    /// failed load registered, so their use reports the load error).
+    fn binds_by_name(&self) -> bool {
+        !self.glob || matches!(self.state, LoadState::Failed(_))
+    }
 }
 
 thread_local! {
@@ -179,7 +186,7 @@ fn provided_names(use_stmt: &UseStmt) -> Vec<String> {
 }
 
 fn count_names(entry: &LazyImport, names: &mut HashMap<String, usize>) {
-    if !entry.glob {
+    if entry.binds_by_name() {
         for provided in &entry.provides {
             *names.entry(provided.clone()).or_insert(0) += 1;
         }
@@ -299,7 +306,7 @@ fn claim(matches: impl Fn(&LazyImport) -> bool) -> Option<Claim> {
 
 /// Settle a claimed entry: `Loaded` releases its fast-path counts; `Failed`
 /// keeps them, so a later use still reaches the entry and its error.
-fn finish_claim(index: usize, use_stmt: &UseStmt, failure: Option<&CompileError>) {
+fn finish_claim(index: usize, use_stmt: &UseStmt, failure: Option<(&CompileError, Vec<String>)>) {
     LAZY_IMPORTS.with(|cell| {
         let mut entries = cell.borrow_mut();
         // `clear_lazy_imports` during the load would invalidate the index.
@@ -309,7 +316,21 @@ fn finish_claim(index: usize, use_stmt: &UseStmt, failure: Option<&CompileError>
             return;
         };
         match failure {
-            Some(err) => entry.state = LoadState::Failed(replay_error(err)),
+            Some((err, registered)) => {
+                entry.state = LoadState::Failed(replay_error(err));
+                if entry.glob {
+                    // The module registered these names before its init failed:
+                    // they resolve by ordinary lookup now, so the binding-first
+                    // hook must see them to report the load error.
+                    PENDING_NAMES.with(|names| {
+                        let mut names = names.borrow_mut();
+                        for name in registered {
+                            *names.entry(name.clone()).or_insert(0) += 1;
+                            entry.provides.push(name);
+                        }
+                    });
+                }
+            }
             None => {
                 entry.state = LoadState::Loaded;
                 LAZY_ACTIVE.with(|active| active.set(active.get().saturating_sub(1)));
@@ -500,6 +521,9 @@ fn run_claim(
     functions: &mut HashMap<String, Arc<FunctionDef>>,
     classes: &mut HashMap<String, Arc<ClassDef>>,
 ) -> Result<(), CompileError> {
+    let is_glob = matches!(use_stmt.target, ImportTarget::Glob);
+    let before: Option<(std::collections::HashSet<String>, std::collections::HashSet<String>)> =
+        is_glob.then(|| (functions.keys().cloned().collect(), classes.keys().cloned().collect()));
     match load_claimed(&use_stmt, importer.as_deref(), importer_owner.as_deref(), functions, classes) {
         Ok(bound) => {
             finish_claim(index, &use_stmt, None);
@@ -509,7 +533,14 @@ fn run_claim(
             Ok(())
         }
         Err(err) => {
-            finish_claim(index, &use_stmt, Some(&err));
+            let registered = before
+                .map(|(fns, cls)| {
+                    let mut added: Vec<String> = functions.keys().filter(|k| !fns.contains(*k)).cloned().collect();
+                    added.extend(classes.keys().filter(|k| !cls.contains(*k)).cloned());
+                    added
+                })
+                .unwrap_or_default();
+            finish_claim(index, &use_stmt, Some((&err, registered)));
             Err(err)
         }
     }
@@ -641,7 +672,7 @@ pub(crate) fn force_lazy_import_bound_here(
     }
     let owner = current_importer_owner();
     while let Some(claimed) = claim(|entry| {
-        !entry.glob && entry.owned_by(&owner) && entry.provides.iter().any(|provided| provided == name)
+        entry.binds_by_name() && entry.owned_by(&owner) && entry.provides.iter().any(|provided| provided == name)
     }) {
         match claimed {
             Claim::Failed(err) => return Err(err),

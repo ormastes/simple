@@ -239,3 +239,120 @@ fn main() -> i64:\n    add_item(1)\n    bump()\n    sec()\n    probe()\n"
         assert_eq!(run_interpreted(&entry), Ok(expected), "{body}");
     }
 }
+
+/// `lm_broken`: its functions register, then its top-level initializer fails.
+const BROKEN_INIT: &str = "print(\"broken-init\")\npub fn bf() -> i64:\n    1\npub val BX = undefined_thing_zz()\n";
+
+/// A failing top-level initializer fails the first use with the real error,
+/// as the eager import fails the run; its top-level statements run first.
+#[test]
+fn lazy_top_level_init_error_fails_at_first_use() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "lm_broken.spl", BROKEN_INIT);
+    let entry = write(
+        dir.path(),
+        "entry.spl",
+        "use lazy lm_broken.{bf}\n\nfn main() -> i64:\n    print(\"first\")\n    bf()\n",
+    );
+    let eager = write(dir.path(), "eager.spl", "use lm_broken.{bf}\n\nfn main() -> i64:\n    bf()\n");
+    rt_capture_stdout_start();
+    let lazy = run_interpreted(&entry);
+    let out = rt_capture_stdout_stop();
+    let err = lazy.expect_err("a failing lazy initializer must fail the first use");
+    assert!(err.contains("undefined_thing_zz"), "real init error, got {err:?}");
+    let lines: Vec<&str> = out.lines().filter(|l| ["first", "broken-init"].contains(l)).collect();
+    assert_eq!(lines, vec!["first", "broken-init"], "top-level code runs at first use; got {out:?}");
+    let eager_err = run_interpreted(&eager).expect_err("eager import of the same module fails");
+    assert!(eager_err.contains("undefined_thing_zz"), "eager control, got {eager_err:?}");
+}
+
+/// Top-level statements of a lazily imported module run at first use, once.
+#[test]
+fn lazy_top_level_statements_run_once_at_first_use() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "lm_glob.spl", "print(\"glob-init\")\npub fn gfn() -> i64:\n    7\n");
+    let entry = write(
+        dir.path(),
+        "entry.spl",
+        "use lazy lm_glob.*\n\nfn main() -> i64:\n    print(\"start\")\n    val a = gfn()\n    gfn() + a\n",
+    );
+    rt_capture_stdout_start();
+    let result = run_interpreted(&entry);
+    let out = rt_capture_stdout_stop();
+    assert_eq!(result, Ok(14));
+    let lines: Vec<&str> = out.lines().filter(|l| ["start", "glob-init"].contains(l)).collect();
+    assert_eq!(lines, vec!["start", "glob-init"], "got {out:?}");
+}
+
+/// Every later use of a name whose lazy load failed reports the SAME error
+/// (named and glob forms), never "not found" and never a silent success.
+#[test]
+fn failed_lazy_load_reports_the_same_error_at_every_use() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "lm_broken.spl", BROKEN_INIT);
+    write(dir.path(), "lm_parsebad.spl", "pub fn pb() -> i64:\n    1 +\n");
+    let spec = write(
+        dir.path(),
+        "twice_spec.spl",
+        "use std.spec.*\nuse lazy lm_parsebad.{pb}\nuse lazy lm_broken.{bf, BX}\nuse lazy lm_broken_glob.*\n\n\
+describe \"fail twice\":\n    it \"pb one\":\n        expect(pb()).to_equal(1)\n    it \"pb two\":\n        expect(pb()).to_equal(1)\n\
+    it \"bf one\":\n        expect(bf()).to_equal(1)\n    it \"bf two\":\n        expect(bf()).to_equal(1)\n\
+    it \"bx\":\n        expect(BX).to_equal(1)\n    it \"glob one\":\n        expect(gbf()).to_equal(1)\n\
+    it \"glob two\":\n        expect(gbf()).to_equal(1)\n",
+    );
+    write(dir.path(), "lm_broken_glob.spl", "pub fn gbf() -> i64:\n    1\npub val GX = undefined_glob_zz()\n");
+    let output = std::process::Command::new(assert_cmd::cargo::cargo_bin!("simple"))
+        .current_dir(project_root())
+        .env("SIMPLE_EXECUTION_MODE", "interpret")
+        .arg("run")
+        .arg(&spec)
+        .output()
+        .expect("spawn simple run");
+    let out = String::from_utf8_lossy(&output.stdout).to_string() + &String::from_utf8_lossy(&output.stderr);
+    assert!(out.contains("7 examples, 7 failures"), "every use fails; got {out}");
+    assert_eq!(out.matches("Cannot parse module").count(), 2, "parse error twice; got {out}");
+    assert_eq!(out.matches("`undefined_thing_zz` not found").count(), 3, "init error thrice; got {out}");
+    assert_eq!(out.matches("`undefined_glob_zz` not found").count(), 2, "glob init error twice; got {out}");
+    assert!(!out.contains("`pb` not found") && !out.contains("`BX` not found"), "got {out}");
+    assert_eq!(out.matches("broken-init").count(), 1, "half-finished init never re-runs; got {out}");
+}
+
+fn project_root() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap()
+}
+
+/// An isolated worker thread gets the pending lazy table, so a first use on
+/// the worker loads the module there.
+#[test]
+fn lazy_first_use_on_isolated_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "lm_helper.spl", "fn helper() -> i64:\n    2\npub fn lf() -> i64:\n    helper() * 10\n");
+    let entry = write(
+        dir.path(),
+        "entry.spl",
+        "use lazy lm_helper.{lf}\nextern fn rt_thread_spawn_isolated<F, D>(closure: F, data: D) -> i64\n\
+extern fn rt_thread_join(handle: i64) -> i64?\n\nfn main() -> i64:\n    \
+val h = rt_thread_spawn_isolated(\x: lf() + x, 3)\n    rt_thread_join(h) ?? -1\n",
+    );
+    assert_eq!(run_interpreted(&entry), Ok(23));
+}
+
+/// The miss-triggered fallback only consults the executing importer's own
+/// lazy imports: a typo does not load (and initialize) another module's
+/// pending glob, and a name another module imports lazily is not visible.
+#[test]
+fn lazy_fallback_is_scoped_to_the_importer() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "lm_glob.spl", "print(\"glob-init\")\npub fn gfn() -> i64:\n    7\n");
+    write(dir.path(), "lm_helper.spl", "pub fn lf() -> i64:\n    20\n");
+    write(dir.path(), "x_glob.spl", "use lazy lm_glob.*\n\npub fn xg() -> i64:\n    1\n");
+    write(dir.path(), "x_named.spl", "use lazy lm_helper.{lf}\n\npub fn xf() -> i64:\n    1\n");
+    let typo = write(dir.path(), "typo.spl", "use x_glob.{xg}\n\nfn main() -> i64:\n    gfx()\n");
+    let cross = write(dir.path(), "cross.spl", "use x_named.{xf}\n\nfn main() -> i64:\n    lf()\n");
+    rt_capture_stdout_start();
+    let typo_result = run_interpreted(&typo);
+    let out = rt_capture_stdout_stop();
+    assert!(typo_result.expect_err("typo").contains("gfx"));
+    assert!(!out.contains("glob-init"), "another importer's glob must not load; got {out:?}");
+    assert!(run_interpreted(&cross).expect_err("not imported here").contains("lf"));
+}
