@@ -1,84 +1,606 @@
-describe "Collection Patterns Lint":
-    it "skipped":
-        val pending_reason = "pre-existing test failures - functions/imports not available"
-        expect(pending_reason.len()).to_be_greater_than(0)
+"""
+## Purpose and audience
+Executable specification of the collection-efficiency lint
+(`src/compiler/35.semantics/lint/collection_patterns.spl`, codes COLL001-COLL008
+and COLL019) for compiler-tooling maintainers. Scope: which source shapes each
+code reports, which look-alike shapes it must stay silent on, that a statement
+nested below the loop header in an if / elif / else branch is still loop work,
+and the AST facts each detector relies on. Out of scope: how the CLI maps a
+finding to a line and a level (that is `entry_and_fixes.spl`), and the typed
+collection planner that will replace this AST fallback.
+## Operator workflow
+Run: `<seed> test test/01_unit/compiler/semantics/collection_patterns_lint_spec.spl`.
+Most scenarios parse a short fixture with the real parser, run
+`check_collection_patterns` over the module declarations and assert the number
+of findings for one code. Exact counts are used, not presence, so a statement
+reported twice is a failure. The "detector contracts" group calls the shape
+matchers directly on hand-built AST nodes, for inputs the parser never emits
+(a missing child, an expression-level loop).
+## Compatibility and limitations
+The lint runs on the parsed arena AST before type inference. Receiver type,
+effects and aliasing are unresolved; the CLI attaches that uncertainty to
+every COLL finding and caps it at warning level. Text evidence for COLL006 and
+dict evidence for COLL019 are syntactic only (an annotation or an
+initializer). The parser builds `name = value` as a statement assignment
+(target in the statement expression, value in its body) and every other
+assignment as an expression statement; both forms are exercised.
+## Verification guidance and troubleshooting
+A failure names one contract: the loop walker missed a statement (count 0 on a
+positive fixture), reported it twice (count 2), or a look-alike shape fired
+(count above 0 on a negative fixture). For the detector-contract group a
+failure means a matcher accepted a node it must reject, or the reverse.
+"""
+# Lifecycle: research doc/01_research/local/simple_compiler_linter_performance_memory_bug_detection.md ;
+# requirements doc/02_requirements/feature/simple_compiler_performance_memory_efficiency.md ;
+# plan doc/03_plan/compiler/performance_analysis_and_collection_refactoring_2026-11-18.md ;
+# architecture doc/04_architecture/compiler/00_compiler_architecture.md ;
+# design doc/05_design/compiler/lint_suppression_profile.md
+# @manual_section: collection-patterns-lint
 
-# Collection Patterns Lint Specification
-#
-# Tests for COLL001-COLL005 collection efficiency anti-pattern detection.
-
-use compiler.core.ast.{ast_reset, module_get_decls}
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{env_get, env_set}
+use compiler.core.ast.{ast_reset, module_get_decls, stmt_expr_stmt, stmt_block_stmt, stmt_assign_stmt, stmt_val_decl, stmt_var_decl, stmt_if_stmt, stmt_return_stmt}
+use compiler.core.ast_expr.{expr_ident, expr_int_lit, expr_string_lit, expr_binary, expr_array_lit, expr_method_call, expr_assign, expr_compound_assign, expr_for_expr, expr_while_expr, expr_call, expr_slice, expr_field_access, expr_index}
 use compiler.core.parser.{parse_module}
-use compiler.semantics.lint.collection_patterns.{check_collection_patterns, CollectionLintWarning}
+use compiler.core.tokens.{TOK_PLUS, TOK_GT_EQ}
+use compiler.core.types.{TYPE_DICT, TYPE_DICT_BASE, TYPE_TUPLE_BASE, TYPE_TEXT}
+use compiler.semantics.lint.collection_patterns.{
+    check_collection_patterns, CollectionLintWarning,
+    check_fn_body, check_loop_body, check_expr_for_loops,
+    is_concat_assign_expr, is_contains_call, is_remove_zero_call,
+    is_loop_invariant_call, is_text_returning_method, is_text_valued_expr,
+    is_string_concat_target_value, is_string_concat_assign_expr,
+    is_array_rebuild_pop, is_array_rebuild_target_value, is_self_concat_init,
+    coll006_severity_for_profile, expr_names_builder,
+    collect_text_var_names, collect_nontext_var_names, collect_dict_var_names,
+    is_chained_filter, check_stmts_for_chained_filter,
+    is_mutating_collection_method, is_dict_type_tag, index_mutation_kind,
+    check_stmts_for_index_mutation, body_returns, is_capacity_return_guard,
+    is_push_of_global, is_len_call_for, has_bounded_push,
+    find_pushed_globals, find_reset_globals, name_in_list,
+    assign_stmt_value, assign_stmt_target_name, is_concat_assign_target_value
+}
+
+fn src(lines: [text]) -> text:
+    lines.join("\n") + "\n"
 
 fn analyze(code: text) -> [CollectionLintWarning]:
     ast_reset()
     parse_module(code, "test.spl")
-    val decls = module_get_decls()
-    check_collection_patterns(decls)
+    check_collection_patterns(module_get_decls())
 
-fn has_code(warnings: [CollectionLintWarning], code: text) -> bool:
+fn count_code(warnings: [CollectionLintWarning], code: text) -> i64:
+    var n = 0
     for w in warnings:
         if w.code == code:
-            return true
-    false
+            n = n + 1
+    n
 
-describe "COLL001 - Array concat in loop":
-    it "warns on arr = arr + [x] in while loop":
-        val code = "fn process():\n    var items = []\n    var i = 0\n    while i < 10:\n        items = items + [i]\n        i = i + 1\n"
-        val warnings = analyze(code)
-        expect(has_code(warnings, "COLL001")).to_equal(true)
+fn count_of(code: text, lines: [text]) -> i64:
+    count_code(analyze(src(lines)), code)
 
-    it "warns on arr = arr + [x] in for loop":
-        val code = "fn build():\n    var result = []\n    for x in 0..10:\n        result = result + [x]\n"
-        val warnings = analyze(code)
-        expect(has_code(warnings, "COLL001")).to_equal(true)
+describe "Collection patterns lint":
 
-    it "does not warn outside loop":
-        val code = "fn once():\n    var items = []\n    items = items + [1]\n"
-        val warnings = analyze(code)
-        expect(has_code(warnings, "COLL001")).to_equal(false)
+    context "COLL001 array concat in a loop":
+        it "reports arr = arr + [x] in a while loop":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse a while loop that rebuilds the array on every step")
+            val n = count_of("COLL001", ["fn process():", "    var items = []", "    var i = 0", "    while i < 10:", "        items = items + [i]", "        i = i + 1"])
+            expect(n).to_equal(1)  # oracle: one concat statement in the loop
 
-describe "COLL002 - .contains() on array in loop":
-    it "warns on .contains() inside while loop":
-        val code = "fn search(data: [i64]):\n    var i = 0\n    while i < 100:\n        data.contains(i)\n        i = i + 1\n"
-        val warnings = analyze(code)
-        expect(has_code(warnings, "COLL002")).to_equal(true)
+        it "reports arr = arr + [x] in a for loop":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse a for loop that rebuilds the array on every item")
+            expect(count_of("COLL001", ["fn build():", "    var result = []", "    for x in 0..10:", "        result = result + [x]"])).to_equal(1)  # oracle: one concat statement
 
-    it "does not warn on .contains() outside loop":
-        val code = "fn check(data: [i64]):\n    data.contains(5)\n"
-        val warnings = analyze(code)
-        expect(has_code(warnings, "COLL002")).to_equal(false)
+        it "reports the compound form arr += [x]":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse a loop that appends with a compound assignment")
+            expect(count_of("COLL001", ["fn build(xs: [i64]):", "    var out = []", "    for x in xs:", "        out += [x]"])).to_equal(1)  # oracle: += with an array literal copies too
 
-describe "COLL003 - .remove(0) queue drain":
-    it "warns on .remove(0) in while loop":
-        val code = "fn drain(queue: [i64]):\n    while queue.len() > 0:\n        queue.remove(0)\n"
-        val warnings = analyze(code)
-        expect(has_code(warnings, "COLL003")).to_equal(true)
+        it "reports a per-iteration re-declaration var acc = acc + [x]":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse a loop that shadows the accumulator with its own concat")
+            expect(count_of("COLL001", ["fn build(xs: [i64]):", "    for x in xs:", "        var acc = acc + [x]"])).to_equal(1)  # oracle: the declaration form is the same copy
 
-    it "does not warn on .remove(1)":
-        val code = "fn drain(queue: [i64]):\n    while queue.len() > 0:\n        queue.remove(1)\n"
-        val warnings = analyze(code)
-        expect(has_code(warnings, "COLL003")).to_equal(false)
+        it "stays silent on the same concat outside any loop":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse a single concat with no enclosing loop")
+            expect(count_of("COLL001", ["fn once():", "    var items = []", "    items = items + [1]"])).to_equal(0)  # oracle: a one-off concat is not O(n^2)
 
-describe "COLL004 - Loop-invariant method call":
-    it "warns on external .len() call in for loop":
-        val code = "fn process(data: [i64]):\n    for x in 0..100:\n        data.len()\n"
-        val warnings = analyze(code)
-        expect(has_code(warnings, "COLL004")).to_equal(true)
+        it "stays silent when the concat builds a different variable":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse a loop that assigns b = a + [x] and declares c = d + [x]")
+            val n = count_of("COLL001", ["fn copy(a: [i64]):", "    var b = []", "    for x in a:", "        b = a + [x]", "        val c = a + [x]", "        val d = x + 1", "        val e = a.len()"])
+            expect(n).to_equal(0)  # oracle: only a self-referencing rebuild grows quadratically
 
-    it "does not warn when receiver is loop variable":
-        val code = "fn process(items: [[i64]]):\n    for item in items:\n        item.len()\n"
-        val warnings = analyze(code)
-        expect(has_code(warnings, "COLL004")).to_equal(false)
+    context "Statements nested in a branch below the loop header":
+        it "reports a concat and a string append inside an if in the loop body":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse the audit fixture: both appends sit one block below the loop")
+            val warnings = analyze(src(["fn build(items: [i64]) -> [i64]:", "    var out: [i64] = []", "    var s = \"\"", "    for x in items:", "        if x > 0:", "            out = out + [x]", "            s = s + \"a\"", "    out"]))
+            step("Expect each append reported exactly once")
+            expect(count_code(warnings, "COLL001")).to_equal(1)  # oracle: one array concat in the then-branch
+            expect(count_code(warnings, "COLL006")).to_equal(1)  # oracle: one text append in the then-branch
 
-describe "COLL005 - Chained .filter().filter()":
-    it "warns on .filter().filter() chain":
-        val code = "fn process(data: [i64]):\n    val result = data.filter(\\x: x > 0).filter(\\x: x < 100)\n"
-        val warnings = analyze(code)
-        expect(has_code(warnings, "COLL005")).to_equal(true)
+        it "reports a concat that sits in the else branch":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse a loop whose only concat is in the else branch")
+            expect(count_of("COLL001", ["fn split(items: [i64]) -> [i64]:", "    var out: [i64] = []", "    for x in items:", "        if x > 0:", "            pass", "        else:", "            out = out + [x]", "    out"])).to_equal(1)  # oracle: the else-branch concat runs per iteration
 
-    it "does not warn on single .filter()":
-        val code = "fn process(data: [i64]):\n    val result = data.filter(\\x: x > 0)\n"
-        val warnings = analyze(code)
-        expect(has_code(warnings, "COLL005")).to_equal(false)
+        it "reports a string append that sits in an elif branch":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse a loop whose only text append is in the elif branch")
+            expect(count_of("COLL006", ["fn label(items: [i64]) -> text:", "    var s = \"\"", "    for x in items:", "        if x > 10:", "            pass", "        elif x > 0:", "            s = s + \"p\"", "    s"])).to_equal(1)  # oracle: the elif-branch append runs per iteration
+
+        it "reports a concat two branches deep exactly once":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse a loop with an if nested inside an if")
+            expect(count_of("COLL001", ["fn deep(items: [i64]) -> [i64]:", "    var out: [i64] = []", "    for x in items:", "        if x > 0:", "            if x < 9:", "                out = out + [x]", "    out"])).to_equal(1)  # oracle: one statement, reported once
+
+        it "reports a concat inside an inner loop once, not once per enclosing loop":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse an if that holds a nested loop with a concat")
+            expect(count_of("COLL001", ["fn grid(rows: [[i64]]) -> [i64]:", "    var out: [i64] = []", "    for row in rows:", "        if row.len() > 0:", "            for x in row:", "                out = out + [x]", "    out"])).to_equal(1)  # oracle: the inner loop owns the finding
+
+        it "reports a concat in a loop nested in a while loop":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse a while loop that holds a for loop with a concat")
+            expect(count_of("COLL001", ["fn grid(rows: [[i64]]) -> [i64]:", "    var out: [i64] = []", "    var i = 0", "    while i < rows.len():", "        for x in rows[i]:", "            out = out + [x]", "        i = i + 1", "    out"])).to_equal(1)  # oracle: the for loop owns the finding
+
+        it "reports a concat in a loop that is nested in a top-level if":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse an if at function level that holds the loop")
+            expect(count_of("COLL001", ["fn maybe(flag: bool, xs: [i64]) -> [i64]:", "    var out: [i64] = []", "    if flag:", "        for x in xs:", "            out = out + [x]", "    out"])).to_equal(1)  # oracle: the walker descends into function-level branches
+
+        it "stays silent on a branch concat when no loop encloses the if":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse an if with a concat and no loop")
+            expect(count_of("COLL001", ["fn maybe(flag: bool) -> [i64]:", "    var out: [i64] = []", "    if flag:", "        out = out + [1]", "    out"])).to_equal(0)  # oracle: one conditional concat is not O(n^2)
+
+    context "COLL002 array membership test in a loop":
+        it "reports .contains() as a statement inside a while loop":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse a while loop that probes an array each step")
+            expect(count_of("COLL002", ["fn search(data: [i64]):", "    var i = 0", "    while i < 100:", "        data.contains(i)", "        i = i + 1"])).to_equal(1)  # oracle: one probe per iteration
+
+        it "reports .contains() used as an if condition in a loop":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse a loop that branches on a membership test")
+            expect(count_of("COLL002", ["fn dedup(xs: [i64], seen: [i64]):", "    for x in xs:", "        if seen.contains(x):", "            pass"])).to_equal(1)  # oracle: the condition runs per iteration
+
+        it "stays silent on .contains() outside any loop":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse a single membership test")
+            expect(count_of("COLL002", ["fn check(data: [i64]):", "    data.contains(5)"])).to_equal(0)  # oracle: a single probe is O(n) once
+
+    context "COLL003 queue drain with remove(0)":
+        it "reports .remove(0) inside a while loop":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse a drain loop that shifts the array every step")
+            expect(count_of("COLL003", ["fn drain(queue: [i64]):", "    while queue.len() > 0:", "        queue.remove(0)"])).to_equal(1)  # oracle: one front removal per iteration
+
+        it "stays silent on other remove calls":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse removals by a non-zero literal, by a variable, and with two arguments")
+            val n = count_of("COLL003", ["fn drain(queue: [i64], i: i64):", "    while queue.len() > 0:", "        queue.remove(1)", "        queue.remove(i)", "        queue.remove(0, 1)", "        queue.pop()"])
+            expect(n).to_equal(0)  # oracle: only a single literal index 0 is the drain shape
+
+    context "COLL004 loop-invariant accessor":
+        it "reports external len, is_empty, first and last statements in a for loop":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse a loop that re-reads four accessors of another array")
+            val n = count_of("COLL004", ["fn process(data: [i64]):", "    for x in 0..100:", "        data.len()", "        data.is_empty()", "        data.first()", "        data.last()"])
+            expect(n).to_equal(4)  # oracle: each accessor has a receiver that does not change per iteration
+
+        it "stays silent on the loop variable, a non-accessor, a field receiver and a while loop":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse the look-alike accessor shapes")
+            val n = count_of("COLL004", ["fn process(items: [[i64]], data: [i64]):", "    for item in items:", "        item.len()", "        data.push(1)", "        self.data.len()", "    while true:", "        data.len()"])
+            expect(n).to_equal(0)  # oracle: a while loop has no loop variable to compare against
+
+    context "COLL005 chained filters":
+        it "reports .filter().filter() as a declaration and as a statement":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse two filter chains, one bound and one discarded")
+            val n = count_of("COLL005", ["fn process(data: [i64]):", "    val result = data.filter(\\x: x > 0).filter(\\x: x < 100)", "    data.filter(\\x: x > 0).filter(\\x: x < 9)"])
+            expect(n).to_equal(2)  # oracle: two passes where one suffices, twice
+
+        it "reports chained filters inside a loop, an if and a block":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse chains nested below for, while and if statements")
+            val n = count_of("COLL005", ["fn process(data: [i64], flag: bool):", "    for x in data:", "        val a = data.filter(\\y: y > x).filter(\\y: y < 9)", "    while flag:", "        val b = data.filter(\\y: y > 0).filter(\\y: y < 9)", "    if flag:", "        val c = data.filter(\\y: y > 0).filter(\\y: y < 9)"])
+            expect(n).to_equal(3)  # oracle: COLL005 is reported wherever the chain sits
+
+        it "stays silent on a single filter and on map then filter":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse one filter and a map followed by a filter")
+            val n = count_of("COLL005", ["fn process(data: [i64]):", "    val result = data.filter(\\x: x > 0)", "    val other = data.map(\\x: x + 1).filter(\\x: x > 0)", "    data.len()"])
+            expect(n).to_equal(0)  # oracle: only filter-on-filter is the merge candidate
+
+    context "COLL006 text append in a loop":
+        it "reports append, prepend and compound forms on a text target":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse a loop over a text parameter with three append shapes")
+            val n = count_of("COLL006", ["fn render(s: text, xs: [i64]) -> text:", "    var out: text = \"\"", "    for x in xs:", "        out = out + s", "        out = s + out", "        out += s", "    out"])
+            expect(n).to_equal(3)  # oracle: each shape copies the whole accumulated text
+
+        it "uses a text-valued right-hand side as evidence for an unannotated target":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse appends whose only text evidence is the appended value")
+            val n = count_of("COLL006", ["fn render(xs: [i64]):", "    for x in xs:", "        acc = acc + x.to_text()", "        acc2 = \"{{x}}\" + acc2", "        acc3 += \"x\""])
+            expect(n).to_equal(3)  # oracle: a text-valued operand proves the target is text
+
+        it "uses assignment and initializer text evidence collected anywhere in the function":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse a body where the text evidence sits in nested statements")
+            val n = count_of("COLL006", ["fn render(xs: [i64], flag: bool):", "    if flag:", "        label = \"a\"", "    for x in xs:", "        val name = x.to_text()", "        label = label + name", "        while flag:", "            other = \"b\"", "    for y in xs:", "        other = other + other"])
+            expect(n).to_equal(2)  # oracle: both targets have text evidence from an assignment
+
+        it "stays silent on numeric accumulation and on builder appends":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse integer accumulators and builder-typed targets")
+            val n = count_of("COLL006", ["fn sum(xs: [i64]) -> i64:", "    var total = 0", "    var n: i64 = 0", "    var sb = StringBuilder.new()", "    var buf = text_buffer()", "    for x in xs:", "        total = total + x", "        n += 1", "        sb = sb + \"a\"", "        buf += \"b\"", "        self.s += \"c\"", "        s = s + [x]", "        t += [x]", "    total"])
+            expect(n).to_equal(0)  # oracle: no target has text evidence, or it is provably not text
+
+        it "stays silent when neither operand is the target":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse text assignments that do not reuse the target")
+            val n = count_of("COLL006", ["fn render(a: text, b: text, xs: [i64]):", "    for x in xs:", "        a = b + \"x\"", "        a = b * 2"])
+            expect(n).to_equal(0)  # oracle: a fresh value is not an accumulating copy
+
+        it "raises COLL006 to ERROR under robust and stricter safety profiles":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Map each safety profile name to the reported severity")
+            expect(coll006_severity_for_profile("robust")).to_equal("ERROR")  # oracle: owner decision 2026-11-07
+            expect(coll006_severity_for_profile("critical")).to_equal("ERROR")  # oracle: critical is stricter than robust
+            expect(coll006_severity_for_profile("verified")).to_equal("ERROR")  # oracle: verified is the strictest profile
+            expect(coll006_severity_for_profile("")).to_equal("WARN")  # oracle: no profile keeps the default
+            step("Read the profile from SIMPLE_SAFETY_PROFILE when a finding is built")
+            val saved = env_get("SIMPLE_SAFETY_PROFILE")
+            env_set("SIMPLE_SAFETY_PROFILE", "robust")
+            val warnings = analyze(src(["fn f(s: text, xs: [i64]):", "    for x in xs:", "        s = s + \"a\""]))
+            env_set("SIMPLE_SAFETY_PROFILE", saved)
+            expect(warnings.len()).to_equal(1)  # oracle: one append in the fixture
+            expect(warnings[0].severity).to_equal("ERROR")  # oracle: the environment profile reaches the finding
+
+    context "COLL007 array rebuilt to drop its last element":
+        it "reports arr = arr[0:n] as a statement and as an expression":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse a loop that rebuilds the array with a slice of itself")
+            expect(count_of("COLL007", ["fn trim(arr: [i64]):", "    while arr.len() > 1:", "        arr = arr[0:arr.len() - 1]"])).to_equal(1)  # oracle: the statement form copies the array
+            step("Build the expression form `arr = arr[0:1]` directly")
+            ast_reset()
+            val target = expr_ident("arr", 0)
+            val rebuild = expr_assign(target, expr_slice(expr_ident("arr", 0), expr_int_lit(0, 0), expr_int_lit(1, 0), 0), 0)
+            expect(is_array_rebuild_pop(rebuild)).to_equal(true)  # oracle: the expression form is the same rebuild
+            expect(is_array_rebuild_pop(target)).to_equal(false)  # oracle: a bare name is not an assignment
+            expect(is_array_rebuild_target_value(target, -1)).to_equal(false)  # oracle: a missing value is not a rebuild
+
+        it "stays silent on a slice of another array and on a non-slice value":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse assignments that slice a different array or assign a literal")
+            val n = count_of("COLL007", ["fn trim(a: [i64], b: [i64]):", "    for x in a:", "        a = b[0:2]", "        a = [1]", "        a = f()[0:1]"])
+            expect(n).to_equal(0)  # oracle: only a self-slice is the pop shape
+
+    context "COLL008 unbounded module-level array growth":
+        it "reports a push to a module var that the function never resets":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse a module var and a function that only pushes to it")
+            val n = count_of("COLL008", ["struct Point:", "    x: i64", "var log_lines = []", "fn record(x: text):", "    log_lines.push(x)", "    other.push(x)", "    log_lines.push(x)"])
+            expect(n).to_equal(1)  # oracle: one global, reported once however many pushes
+
+        it "reports pushes nested in loops and branches":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse pushes below for, while and if statements")
+            val n = count_of("COLL008", ["var events = []", "var spans = []", "fn record(xs: [i64], flag: bool):", "    for x in xs:", "        events.push(x)", "    while flag:", "        spans.push(1)", "    if flag:", "        events.push(2)"])
+            expect(n).to_equal(2)  # oracle: two distinct globals grow
+
+        it "stays silent when the function resets the global":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse functions that reassign, clear, reset or trim the global")
+            val n = count_of("COLL008", ["var a = []", "var b = []", "var c = []", "var d = []", "fn f(x: i64, flag: bool):", "    a.push(x)", "    a = []", "    b.push(x)", "    b.clear()", "    c.push(x)", "    if flag:", "        c.reset()", "    d.push(x)", "    for y in [1]:", "        d.trim()", "    d.len()"])
+            expect(n).to_equal(0)  # oracle: a reset bounds the growth
+
+        it "stays silent when a capacity guard returns before the push":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse a len >= capacity guard whose branch returns, then the push")
+            val n = count_of("COLL008", ["var ring = []", "fn add(x: i64):", "    if ring.len() >= 64:", "        if true:", "            return", "    ring.push(x)"])
+            expect(n).to_equal(0)  # oracle: the dominating guard bounds the array
+
+        it "still reports when the guard does not bound this push":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse guards with the wrong operator, a non-returning body, another array, and a push before the guard")
+            val n = count_of("COLL008", ["var a = []", "var b = []", "var c = []", "var d = []", "fn f(x: i64, other: [i64]):", "    if a.len() > 64:", "        return", "    a.push(x)", "    if b.len() >= 64:", "        x = 1", "    b.push(x)", "    if other.len() >= 64:", "        return", "    c.push(x)", "    if d.len():", "        return", "    d.push(x)", "    if x >= 1:", "        return"])
+            expect(n).to_equal(4)  # oracle: none of the four guards bounds its push
+
+        it "reports nothing when the module has no module-level vars":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse a function that pushes to a local")
+            expect(count_of("COLL008", ["fn f(x: i64):", "    var local = []", "    local.push(x)"])).to_equal(0)  # oracle: only module-level storage outlives the call
+
+    context "COLL019 mutation through indexed access":
+        it "reports a mutating call on a dict index and on a field of an indexed element":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse dict-typed parameters and locals, and a field through an index")
+            val n = count_of("COLL019", ["fn f(d: {{text: [i64]}}, a: [Pair], k: text):", "    var m = {{}}", "    var typed: {{text: [i64]}} = {{}}", "    d[k].push(1)", "    m[k].insert(0, 1)", "    typed[k].clear()", "    a[0].items.push(2)", "    for x in [1]:", "        m[k].sort()", "    while false:", "        m[k].pop()", "    if true:", "        d[k].remove(0)"])
+            expect(n).to_equal(7)  # oracle: seven mutations, each updates a discarded copy
+
+        it "stays silent on reads, on arrays of arrays and on plain receivers":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse read-only calls and in-place mutations")
+            val n = count_of("COLL019", ["fn f(d: {{text: [i64]}}, b: [[i64]], k: text):", "    d[k].len()", "    b[0].push(1)", "    d.push(1)", "    self.rows[0].push(1)", "    a.b.push(1)", "    d[k] = [1]"])
+            expect(n).to_equal(0)  # oracle: only a copy-producing receiver loses the write
+
+        it "classifies the mutating method names and the dict type tags":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Check each method name the rule treats as mutating")
+            for name in ["push", "pop", "insert", "remove", "clear", "sort", "append", "extend", "push_front", "push_back", "enqueue", "dequeue"]:
+                expect(is_mutating_collection_method(name)).to_equal(true)  # oracle: listed in the rule's mutating set
+            expect(is_mutating_collection_method("len")).to_equal(false)  # oracle: a read-only method is fine on a copy
+            step("Check the dict type tag range")
+            expect(is_dict_type_tag(TYPE_DICT)).to_equal(true)  # oracle: the bare dict tag
+            expect(is_dict_type_tag(TYPE_DICT_BASE + 3)).to_equal(true)  # oracle: a dict specialization
+            expect(is_dict_type_tag(TYPE_TUPLE_BASE)).to_equal(false)  # oracle: the range ends at the tuple base
+            expect(is_dict_type_tag(TYPE_TEXT)).to_equal(false)  # oracle: text is not a dict
+
+    context "Detector contracts on hand-built nodes":
+        it "rejects a missing node in every shape matcher":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Pass index -1 to each matcher")
+            ast_reset()
+            expect(is_concat_assign_expr(-1)).to_equal(false)  # oracle: no node, no shape
+            expect(is_contains_call(-1)).to_equal(false)  # oracle: no node, no shape
+            expect(is_remove_zero_call(-1)).to_equal(false)  # oracle: no node, no shape
+            expect(is_loop_invariant_call(-1, "x")).to_equal(false)  # oracle: no node, no shape
+            expect(is_text_valued_expr(-1)).to_equal(false)  # oracle: no node, no text
+            expect(is_string_concat_target_value(-1, -1, [], [])).to_equal(false)  # oracle: no node, no shape
+            expect(is_string_concat_assign_expr(-1, [], [])).to_equal(false)  # oracle: no node, no shape
+            expect(is_array_rebuild_pop(-1)).to_equal(false)  # oracle: no node, no shape
+            expect(is_self_concat_init("x", -1)).to_equal(false)  # oracle: a declaration without initializer
+            expect(is_chained_filter(-1)).to_equal(false)  # oracle: no node, no shape
+            expect(index_mutation_kind(-1, [])).to_equal(0)  # oracle: no node, no mutation
+            expect(expr_names_builder(-1)).to_equal(false)  # oracle: no node, no builder
+            expect(is_len_call_for(-1, "g")).to_equal(false)  # oracle: no node, no len call
+            expect(is_capacity_return_guard(-1, "g")).to_equal(false)  # oracle: no statement, no guard
+            expect(is_push_of_global(-1, "g")).to_equal(false)  # oracle: no statement, no push
+            step("Pass a list holding -1 to each statement walker")
+            expect(check_fn_body([-1], "f", [], []).len()).to_equal(0)  # oracle: a missing statement is skipped
+            expect(check_loop_body([-1], "f", "x", [], []).len()).to_equal(0)  # oracle: a missing statement is skipped
+            expect(check_expr_for_loops(-1, "f", [], []).len()).to_equal(0)  # oracle: no expression, no loop
+            expect(collect_text_var_names([-1], []).len()).to_equal(0)  # oracle: nothing to collect
+            expect(collect_nontext_var_names([-1]).len()).to_equal(0)  # oracle: nothing to collect
+            expect(collect_dict_var_names([-1], []).len()).to_equal(0)  # oracle: nothing to collect
+            expect(find_pushed_globals([-1], ["g"]).len()).to_equal(0)  # oracle: nothing pushed
+            expect(find_reset_globals([-1], ["g"]).len()).to_equal(0)  # oracle: nothing reset
+            expect(has_bounded_push([-1], "g")).to_equal(false)  # oracle: nothing bounded
+            expect(body_returns([-1])).to_equal(false)  # oracle: nothing returns
+            expect(check_stmts_for_chained_filter([-1], "f").len()).to_equal(0)  # oracle: nothing chained
+            expect(check_stmts_for_index_mutation([-1], "f", []).len()).to_equal(0)  # oracle: nothing mutated
+            expect(name_in_list(["a"], "")).to_equal(false)  # oracle: the empty name is never a member
+            expect(assign_stmt_value(stmt_block_stmt([], 0))).to_equal(-1)  # oracle: a statement without a value
+
+        it "walks an expression-level for and while loop":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Build `for x in xs: out = out + [x]` as an expression statement")
+            ast_reset()
+            val concat = expr_assign(expr_ident("out", 0), expr_binary(TOK_PLUS, expr_ident("out", 0), expr_array_lit([expr_ident("x", 0)], 0), 0), 0)
+            val for_loop = expr_for_expr("x", expr_ident("xs", 0), [stmt_expr_stmt(concat, 0)], 0)
+            val fw = check_fn_body([stmt_expr_stmt(for_loop, 0)], "f", [], [])
+            expect(count_code(fw, "COLL001")).to_equal(1)  # oracle: the expression loop body is loop work
+            step("Build the same body under an expression-level while loop")
+            val while_loop = expr_while_expr(expr_ident("go", 0), [stmt_expr_stmt(concat, 0)], 0)
+            val ww = check_fn_body([stmt_expr_stmt(while_loop, 0)], "f", [], [])
+            expect(count_code(ww, "COLL001")).to_equal(1)  # oracle: the while body is loop work too
+            step("Walk an expression statement that is not a loop")
+            expect(check_expr_for_loops(expr_ident("y", 0), "f", [], []).len()).to_equal(0)  # oracle: no loop, no finding
+            step("Walk dict mutations under both expression-level loops")
+            val mutation = expr_method_call(expr_call(expr_ident("f", 0), [], 0), "push", [expr_int_lit(1, 0)], 0)
+            val loops = [stmt_expr_stmt(expr_for_expr("x", expr_ident("xs", 0), [stmt_expr_stmt(mutation, 0)], 0), 0), stmt_expr_stmt(expr_while_expr(expr_ident("go", 0), [], 0), 0)]
+            expect(check_stmts_for_index_mutation(loops, "f", []).len()).to_equal(0)  # oracle: a call receiver is not an index
+
+        it "accepts only text evidence it can see in the syntax":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Classify the text-returning method names")
+            for name in ["to_text", "to_string", "to_str", "fmt", "format", "join", "trim", "trim_start", "trim_end", "to_upper", "to_lower", "to_uppercase", "to_lowercase", "substring", "substr", "replace", "pad_left", "pad_right"]:
+                expect(is_text_returning_method(name)).to_equal(true)  # oracle: the name cannot return a collection
+            expect(is_text_returning_method("split")).to_equal(false)  # oracle: split returns an array
+            step("Classify expression shapes")
+            ast_reset()
+            expect(is_text_valued_expr(expr_string_lit("a", 0))).to_equal(true)  # oracle: a string literal is text
+            expect(is_text_valued_expr(expr_binary(TOK_PLUS, expr_ident("a", 0), expr_string_lit("b", 0), 0))).to_equal(true)  # oracle: a text operand makes the sum text
+            expect(is_text_valued_expr(expr_binary(TOK_PLUS, expr_ident("a", 0), expr_ident("b", 0), 0))).to_equal(false)  # oracle: two names prove nothing
+            expect(is_text_valued_expr(expr_binary(TOK_PLUS + 1, expr_string_lit("a", 0), expr_ident("b", 0), 0))).to_equal(false)  # oracle: only + concatenates
+            expect(is_text_valued_expr(expr_int_lit(1, 0))).to_equal(false)  # oracle: an integer is not text
+            step("Classify builder-shaped initializers")
+            expect(expr_names_builder(expr_call(expr_ident("make_buffer", 0), [], 0))).to_equal(true)  # oracle: a callee named buffer
+            expect(expr_names_builder(expr_int_lit(1, 0))).to_equal(false)  # oracle: a literal names nothing
+            expect(expr_names_builder(expr_call(expr_ident("make", 0), [], 0))).to_equal(false)  # oracle: an unrelated callee
+
+        it "rejects a node whose children are missing or of the wrong kind":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            ast_reset()
+            val x = expr_ident("x", 0)
+            val arr = expr_array_lit([x], 0)
+            val call = expr_call(expr_ident("f", 0), [], 0)
+            step("COLL001 matchers: a missing target, value or operand, a non-name target")
+            expect(is_concat_assign_target_value(-1, arr)).to_equal(false)  # oracle: no target
+            expect(is_concat_assign_target_value(x, -1)).to_equal(false)  # oracle: no value
+            expect(is_concat_assign_target_value(x, expr_binary(TOK_PLUS, x, -1, 0))).to_equal(false)  # oracle: no right operand
+            expect(is_concat_assign_target_value(x, expr_binary(TOK_PLUS, -1, arr, 0))).to_equal(false)  # oracle: no left operand
+            expect(is_concat_assign_target_value(call, expr_binary(TOK_PLUS, x, arr, 0))).to_equal(false)  # oracle: a call is not a rebuilt name
+            expect(is_concat_assign_expr(expr_assign(x, expr_int_lit(1, 0), 0))).to_equal(false)  # oracle: a plain store
+            expect(is_concat_assign_expr(expr_compound_assign(TOK_PLUS, x, -1, 0))).to_equal(false)  # oracle: += without a value
+            expect(is_self_concat_init("x", expr_binary(TOK_PLUS + 1, x, arr, 0))).to_equal(false)  # oracle: only + concatenates
+            expect(is_self_concat_init("x", expr_binary(TOK_PLUS, call, arr, 0))).to_equal(false)  # oracle: the left operand is not the name
+            expect(is_self_concat_init("x", expr_int_lit(1, 0))).to_equal(false)  # oracle: not a binary expression
+            step("COLL002-COLL004 matchers: a missing argument or receiver")
+            expect(is_remove_zero_call(expr_method_call(x, "remove", [-1], 0))).to_equal(false)  # oracle: no argument node
+            expect(is_loop_invariant_call(expr_method_call(-1, "len", [], 0), "y")).to_equal(false)  # oracle: no receiver node
+            expect(is_chained_filter(expr_method_call(-1, "filter", [], 0))).to_equal(false)  # oracle: no receiver node
+            step("COLL006 matchers: missing pieces, non-name targets, array operands, non-plus compounds")
+            val s = expr_ident("s", 0)
+            expect(is_text_valued_expr(expr_binary(TOK_PLUS, expr_string_lit("a", 0), x, 0))).to_equal(true)  # oracle: a text left operand makes the sum text
+            expect(is_string_concat_target_value(-1, x, [], [])).to_equal(false)  # oracle: no target
+            expect(is_string_concat_target_value(s, -1, [], [])).to_equal(false)  # oracle: no value
+            expect(is_string_concat_target_value(call, expr_binary(TOK_PLUS, call, x, 0), [], [])).to_equal(false)  # oracle: a call target
+            expect(is_string_concat_target_value(s, expr_binary(TOK_PLUS, -1, s, 0), ["s"], [])).to_equal(false)  # oracle: no left operand
+            expect(is_string_concat_target_value(s, expr_binary(TOK_PLUS, s, arr, 0), ["s"], [])).to_equal(false)  # oracle: an array operand is COLL001
+            expect(is_string_concat_target_value(s, expr_binary(TOK_PLUS, arr, s, 0), ["s"], [])).to_equal(false)  # oracle: an array operand is COLL001
+            expect(is_string_concat_assign_expr(expr_compound_assign(TOK_PLUS, s, -1, 0), ["s"], [])).to_equal(false)  # oracle: += without a value
+            expect(is_string_concat_assign_expr(expr_compound_assign(TOK_PLUS, -1, expr_string_lit("a", 0), 0), [], [])).to_equal(false)  # oracle: += without a target
+            expect(is_string_concat_assign_expr(expr_compound_assign(TOK_PLUS + 1, s, x, 0), ["s"], [])).to_equal(false)  # oracle: -= does not concatenate
+            step("COLL007 matcher: a missing or foreign slice receiver")
+            expect(is_array_rebuild_target_value(-1, x)).to_equal(false)  # oracle: no target
+            expect(is_array_rebuild_target_value(call, expr_slice(x, -1, -1, 0))).to_equal(false)  # oracle: a call target
+            expect(is_array_rebuild_target_value(x, expr_slice(-1, -1, -1, 0))).to_equal(false)  # oracle: no slice receiver
+            expect(is_array_rebuild_target_value(x, expr_slice(call, -1, -1, 0))).to_equal(false)  # oracle: a call receiver
+            step("Statement-assignment readers: a missing or non-name target")
+            expect(assign_stmt_target_name(stmt_assign_stmt(-1, x, 0))).to_equal("")  # oracle: no target
+            expect(assign_stmt_target_name(stmt_assign_stmt(call, x, 0))).to_equal("")  # oracle: a call target has no name
+
+        it "rejects COLL008 and COLL019 nodes with missing parts":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            ast_reset()
+            val g = expr_ident("g", 0)
+            val call = expr_call(expr_ident("f", 0), [], 0)
+            step("len-call and push matchers")
+            expect(is_len_call_for(g, "g")).to_equal(false)  # oracle: a name is not a call
+            expect(is_len_call_for(expr_method_call(g, "size", [], 0), "g")).to_equal(false)  # oracle: only len
+            expect(is_len_call_for(expr_method_call(-1, "len", [], 0), "g")).to_equal(false)  # oracle: no receiver
+            expect(is_push_of_global(stmt_val_decl("v", 0, -1, 0), "g")).to_equal(false)  # oracle: a declaration is not a push
+            expect(is_push_of_global(stmt_expr_stmt(-1, 0), "g")).to_equal(false)  # oracle: no expression
+            expect(is_push_of_global(stmt_expr_stmt(expr_method_call(-1, "push", [], 0), 0), "g")).to_equal(false)  # oracle: no receiver
+            expect(is_capacity_return_guard(stmt_if_stmt(-1, [], -1, 0), "g")).to_equal(false)  # oracle: no condition
+            step("Guard and return walkers over a statement block")
+            val guard = stmt_if_stmt(expr_binary(TOK_GT_EQ, expr_method_call(g, "len", [], 0), expr_int_lit(4, 0), 0), [stmt_return_stmt(-1, 0)], -1, 0)
+            val push = stmt_expr_stmt(expr_method_call(g, "push", [expr_int_lit(1, 0)], 0), 0)
+            expect(has_bounded_push([stmt_block_stmt([guard, push], 0)], "g")).to_equal(true)  # oracle: the guard dominates the push inside the block
+            expect(body_returns([stmt_block_stmt([stmt_return_stmt(-1, 0)], 0)])).to_equal(true)  # oracle: a return inside a block
+            expect(body_returns([stmt_if_stmt(g, [push], -1, 0)])).to_equal(false)  # oracle: a branch without a return
+            step("Push and reset collectors over partial statements and a block")
+            val bad = [stmt_expr_stmt(-1, 0), stmt_expr_stmt(expr_method_call(-1, "push", [], 0), 0), stmt_expr_stmt(expr_method_call(call, "push", [], 0), 0)]
+            expect(find_pushed_globals(bad + [stmt_block_stmt([push], 0)], ["g"])).to_equal(["g"])  # oracle: only the block's push names a global
+            val clear = stmt_expr_stmt(expr_method_call(g, "clear", [], 0), 0)
+            val bad_clear = [stmt_expr_stmt(-1, 0), stmt_expr_stmt(expr_method_call(-1, "clear", [], 0), 0), stmt_expr_stmt(expr_method_call(call, "clear", [], 0), 0)]
+            expect(find_reset_globals(bad_clear + [stmt_block_stmt([clear], 0)], ["g"])).to_equal(["g"])  # oracle: only the block's clear names a global
+            step("COLL019 kind matcher on partial receivers")
+            expect(index_mutation_kind(expr_method_call(-1, "push", [], 0), ["d"])).to_equal(0)  # oracle: no receiver
+            expect(index_mutation_kind(expr_method_call(expr_index(-1, g, 0), "push", [], 0), ["d"])).to_equal(0)  # oracle: no indexed base
+            expect(index_mutation_kind(expr_method_call(expr_field_access(-1, "f", 0), "push", [], 0), ["d"])).to_equal(0)  # oracle: no field base
+            expect(index_mutation_kind(expr_method_call(expr_index(call, g, 0), "push", [], 0), ["d"])).to_equal(0)  # oracle: an indexed call is not a dict name
+
+        it "walks statement blocks and partial statements in every collector":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            ast_reset()
+            val x = expr_ident("x", 0)
+            val concat = expr_assign(expr_ident("out", 0), expr_binary(TOK_PLUS, expr_ident("out", 0), expr_array_lit([x], 0), 0), 0)
+            val rebuild = expr_assign(expr_ident("arr", 0), expr_slice(expr_ident("arr", 0), expr_int_lit(0, 0), expr_int_lit(1, 0), 0), 0)
+            val chain = expr_method_call(expr_method_call(x, "filter", [], 0), "filter", [], 0)
+            step("Function walker: an empty expression statement and a block that holds a loop")
+            val loop = expr_for_expr("x", expr_ident("xs", 0), [stmt_expr_stmt(concat, 0)], 0)
+            val fw = check_fn_body([stmt_expr_stmt(-1, 0), stmt_block_stmt([stmt_expr_stmt(loop, 0)], 0)], "f", [], [])
+            expect(count_code(fw, "COLL001")).to_equal(1)  # oracle: the loop inside the block is found
+            step("Loop-body walker: an expression rebuild and a concat inside a block")
+            val lw = check_loop_body([stmt_expr_stmt(rebuild, 0), stmt_block_stmt([stmt_expr_stmt(concat, 0)], 0)], "f", "x", [], [])
+            expect(count_code(lw, "COLL007")).to_equal(1)  # oracle: the expression-form rebuild
+            expect(count_code(lw, "COLL001")).to_equal(1)  # oracle: the concat one block down
+            step("Evidence collectors: empty names, missing initializers, blocks")
+            val decls = [stmt_val_decl("", TYPE_TEXT, -1, 0), stmt_assign_stmt(expr_call(x, [], 0), expr_string_lit("a", 0), 0), stmt_block_stmt([stmt_val_decl("t", TYPE_TEXT, -1, 0)], 0)]
+            expect(collect_text_var_names(decls, [])).to_equal(["t"])  # oracle: only the named text declaration counts
+            expect(collect_nontext_var_names([stmt_var_decl("", 7, -1, 0), stmt_block_stmt([stmt_var_decl("n", 7, -1, 0)], 0)])).to_equal(["n"])  # oracle: only the named typed declaration counts
+            expect(collect_dict_var_names([stmt_var_decl("m", 0, -1, 0), stmt_var_decl("", TYPE_DICT, -1, 0), stmt_block_stmt([stmt_var_decl("d", TYPE_DICT, -1, 0)], 0)], [])).to_equal(["d"])  # oracle: only the named dict declaration counts
+            step("Builder evidence through field access and a method receiver")
+            expect(expr_names_builder(expr_field_access(x, "out_buffer", 0))).to_equal(true)  # oracle: the field is named buffer
+            expect(expr_names_builder(expr_field_access(expr_call(expr_ident("make_builder", 0), [], 0), "data", 0))).to_equal(true)  # oracle: the base names a builder
+            expect(expr_names_builder(expr_method_call(expr_ident("sb_builder", 0), "get", [], 0))).to_equal(true)  # oracle: the receiver names a builder
+            step("COLL005 and COLL019 walkers over partial statements and a block")
+            val filters = [stmt_expr_stmt(-1, 0), stmt_val_decl("v", 0, -1, 0), stmt_block_stmt([stmt_val_decl("w", 0, chain, 0)], 0)]
+            expect(check_stmts_for_chained_filter(filters, "f").len()).to_equal(1)  # oracle: the chain inside the block
+            val mutation = expr_method_call(expr_index(expr_ident("d", 0), x, 0), "push", [], 0)
+            val mutations = [stmt_expr_stmt(-1, 0), stmt_block_stmt([stmt_expr_stmt(mutation, 0)], 0)]
+            expect(check_stmts_for_index_mutation(mutations, "f", ["d"]).len()).to_equal(1)  # oracle: the mutation inside the block
+
+    context "Shapes produced by if-val bindings and non-plus operators":
+        it "reports loop work below an if-val binding":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse a loop body whose statements sit under an if-val binding")
+            val code = src(["var events = []", "fn f(xs: [i64], d: {{text: [i64]}}, k: text) -> [i64]:", "    var out: [i64] = []", "    var s: text = \"\"", "    for x in xs:", "        if val v = lookup(x):", "            out = out + [v]", "            s = s + \"a\"", "            val c = xs.filter(\\y: y > 0).filter(\\y: y < 9)", "            d[k].push(v)", "            events.push(v)", "            val note: text = \"n\"", "            var m = {{}}", "    out"])
+            val warnings = analyze(code)
+            step("Expect one finding per rule")
+            expect(count_code(warnings, "COLL001")).to_equal(1)  # oracle: the concat under the binding
+            expect(count_code(warnings, "COLL006")).to_equal(1)  # oracle: the text append under the binding
+            expect(count_code(warnings, "COLL005")).to_equal(1)  # oracle: the filter chain under the binding
+            expect(count_code(warnings, "COLL019")).to_equal(1)  # oracle: the dict mutation under the binding
+            expect(count_code(warnings, "COLL008")).to_equal(1)  # oracle: the global push under the binding
+
+        it "stays silent on non-plus updates and repeated declarations":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse a loop with -=, a non-plus declaration and a re-declared text name")
+            val n = count_of("COLL001", ["fn f(xs: [i64]):", "    val s: text = \"\"", "    val s: text = \"b\"", "    var t = \"a\"", "    var t = \"b\"", "    for x in xs:", "        x -= 1", "        var acc = acc - [x]", "        var acc2 = g() + [x]"])
+            expect(n).to_equal(0)  # oracle: only a self + concat grows quadratically
+
+        it "keeps a guard nested in a loop bounding the push that follows it":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse a loop whose guard and push sit in the loop body after other statements")
+            val n = count_of("COLL008", ["var ring = []", "fn add(xs: [i64]):", "    x = 0", "    for x in xs:", "        if ring.len() >= 8:", "            return", "        val z = 1", "        f()", "        ring.len()", "        f().push(x)", "        other.push(x)", "        ring.push(x)"])
+            expect(n).to_equal(0)  # oracle: the guard dominates the push in the same block
+            step("Parse a guard whose length receiver is a call")
+            val m = count_of("COLL008", ["var ring = []", "fn add(x: i64):", "    if f().len() >= 8:", "        return", "    f().clear()", "    ring.push(x)"])
+            expect(m).to_equal(1)  # oracle: a call receiver is not the global
+
+        it "reports a dict declared inside the loop body":
+            # @req REQ-008
+            # @capture(statistics): per-code finding counts returned for this fixture
+            step("Parse a loop that declares a dict and mutates through its index")
+            expect(count_of("COLL019", ["fn f(xs: [i64], k: text):", "    for x in xs:", "        var m = {{}}", "        m[k].push(x)"])).to_equal(1)  # oracle: the nested declaration is dict evidence
