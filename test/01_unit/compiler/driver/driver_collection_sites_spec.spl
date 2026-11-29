@@ -16,8 +16,9 @@ both on the builtin Dict.
 ## Compatibility and limitations
 Interpreter lane. The two driver methods are called directly on a fresh
 driver; no source is compiled. The third use site, the frozen-objectless check
-inside the native object loop of `driver_aot_native_output.spl`, needs a full
-native build and is not reached here.
+inside the native object loop of `driver_aot_native_output.spl`, reads through
+`driver_native_parsed_objectless_proof_stored_v1`, which is called directly;
+the loop itself needs a full native build and is not reached here.
 ## Verification guidance and troubleshooting
 A record that differs between "off" and a selected algorithm means a use site
 reads one store and writes the other: check that every site of the table tests
@@ -31,6 +32,7 @@ the same `*_alt` handle.
 
 use std.spec.*
 use compiler.driver.driver.{CompilerDriver}
+use compiler.driver.driver_types.{driver_native_parsed_objectless_proof_stored_v1}
 use compiler.common.driver_core_types.{driver_core_compile_options_default}
 use compiler.common.driver_source_file.{SourceFile}
 use compiler.common.data.collection_site_select_v1.{collection_site_select_install_v1, collection_site_select_clear_v1, COLLECTION_SITE_DRIVER_PARSED_CLASSIFICATIONS, COLLECTION_SITE_DRIVER_PARSED_OBJECTLESS_PROOFS}
@@ -131,4 +133,21 @@ describe "driver module tables as selected collection sites":
             val alt = driver.ctx.native_parsed_objectless_proofs_alt
             val proofs = if alt < 0: driver.ctx.native_parsed_objectless_proofs.len() else: site_alt_text_text_len_v1(alt)
             expect(proofs).to_equal(0)  # oracle: the only recorded module produced no proof
+            collection_site_select_clear_v1()
+
+    it "answers the stored proof that the native object loop reads, from either store":
+        # @req REQ-COLLDRV-02
+        for algorithm in ["off", "hash"]:
+            step("The native object loop reads a module's proof through one lookup ({algorithm})")
+            collection_site_select_clear_v1()
+            if algorithm != "off":
+                val installed = collection_site_select_install_v1([COLLECTION_SITE_DRIVER_PARSED_OBJECTLESS_PROOFS], [algorithm])
+                expect(installed.is_ok()).to_equal(true)
+            var driver = CompilerDriver.create(driver_core_compile_options_default())
+            driver.capture_native_parsed_objectless_v1(true, facade())
+            driver.capture_native_parsed_objectless_v1(false, bodyful())
+            val stored = driver_native_parsed_objectless_proof_stored_v1(driver.ctx, "sites.facade")
+            expect(stored.is_some()).to_equal(true)
+            expect(stored.unwrap().len()).to_equal(64)  # oracle: a proof is a sha256 hex digest
+            expect(driver_native_parsed_objectless_proof_stored_v1(driver.ctx, "sites.impl").is_some()).to_equal(false)  # oracle: a bodyful module has no proof
             collection_site_select_clear_v1()

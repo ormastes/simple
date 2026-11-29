@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 3 | 3 | 0 | 0 |
+| 5 | 5 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -20,7 +20,7 @@ Two driver module tables, `native_parsed_classifications` (module name ->
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/driver/driver_collection_sites_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -39,8 +39,9 @@ both on the builtin Dict.
 ## Compatibility and limitations
 Interpreter lane. The two driver methods are called directly on a fresh
 driver; no source is compiled. The third use site, the frozen-objectless check
-inside the native object loop of `driver_aot_native_output.spl`, needs a full
-native build and is not reached here.
+inside the native object loop of `driver_aot_native_output.spl`, reads through
+`driver_native_parsed_objectless_proof_stored_v1`, which is called directly;
+the loop itself needs a full native build and is not reached here.
 ## Verification guidance and troubleshooting
 A record that differs between "off" and a selected algorithm means a use site
 reads one store and writes the other: check that every site of the table tests
@@ -155,12 +156,84 @@ for algorithm in ["off", "hash"]:
 
 </details>
 
+#### writes no proof for an objectless module whose source has no path
+
+- A proof needs a module name, a path and a source digest; without a path none is stored ({algorithm})
+   - Expected: installed.is_ok() is true
+   - Expected: proofs equals `0)  # oracle: the only recorded module produced no proof`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 13 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-COLLDRV-02
+for algorithm in ["off", "ordered"]:
+    step("A proof needs a module name, a path and a source digest; without a path none is stored ({algorithm})")
+    collection_site_select_clear_v1()
+    if algorithm != "off":
+        val installed = collection_site_select_install_v1([COLLECTION_SITE_DRIVER_PARSED_OBJECTLESS_PROOFS], [algorithm])
+        expect(installed.is_ok()).to_equal(true)
+    var driver = CompilerDriver.create(driver_core_compile_options_default())
+    driver.capture_native_parsed_objectless_v1(true, SourceFile(path: "", content: "", module_name: "sites.pathless"))
+    val alt = driver.ctx.native_parsed_objectless_proofs_alt
+    val proofs = if alt < 0: driver.ctx.native_parsed_objectless_proofs.len() else: site_alt_text_text_len_v1(alt)
+    expect(proofs).to_equal(0)  # oracle: the only recorded module produced no proof
+    collection_site_select_clear_v1()
+```
+
+</details>
+
+<details>
+<summary>Advanced: answers the stored proof that the native object loop reads, from either store</summary>
+
+#### answers the stored proof that the native object loop reads, from either store
+
+- The native object loop reads a module's proof through one lookup ({algorithm})
+   - Expected: installed.is_ok() is true
+   - Expected: stored.is_some() is true
+   - Expected: stored.unwrap().len() equals `64)  # oracle: a proof is a sha256 hex digest`
+   - Expected: driver_native_parsed_objectless_proof_stored_v1(driver.ctx, "sites.impl").is_some() is false
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 15 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-COLLDRV-02
+for algorithm in ["off", "hash"]:
+    step("The native object loop reads a module's proof through one lookup ({algorithm})")
+    collection_site_select_clear_v1()
+    if algorithm != "off":
+        val installed = collection_site_select_install_v1([COLLECTION_SITE_DRIVER_PARSED_OBJECTLESS_PROOFS], [algorithm])
+        expect(installed.is_ok()).to_equal(true)
+    var driver = CompilerDriver.create(driver_core_compile_options_default())
+    driver.capture_native_parsed_objectless_v1(true, facade())
+    driver.capture_native_parsed_objectless_v1(false, bodyful())
+    val stored = driver_native_parsed_objectless_proof_stored_v1(driver.ctx, "sites.facade")
+    expect(stored.is_some()).to_equal(true)
+    expect(stored.unwrap().len()).to_equal(64)  # oracle: a proof is a sha256 hex digest
+    expect(driver_native_parsed_objectless_proof_stored_v1(driver.ctx, "sites.impl").is_some()).to_equal(false)  # oracle: a bodyful module has no proof
+    collection_site_select_clear_v1()
+```
+
+</details>
+
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 3 |
-| Active scenarios | 3 |
+| Total scenarios | 5 |
+| Active scenarios | 5 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -180,15 +253,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `e0125d7aa4682b43ec65a829b90e33ddff8d0f02092dbde6c1d0cf7427adaef1`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `3158c177f2a61383456fb0d6d12655dbeb50f4d445b0c55958c47cbf212b9f58`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `e0125d7aa4682b43ec65a829b90e33ddff8d0f02092dbde6c1d0cf7427adaef1`.
+Source SHA-256: `3158c177f2a61383456fb0d6d12655dbeb50f4d445b0c55958c47cbf212b9f58`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `e0125d7aa4682b43ec65a829b90e33ddff8d0f02092dbde6c1d0cf7427adaef1`  
+Source SHA-256: `3158c177f2a61383456fb0d6d12655dbeb50f4d445b0c55958c47cbf212b9f58`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **91/100**; effective score: **91/100**; blockers: **0**.
 
@@ -203,10 +276,10 @@ findings: 5 blockers: 0
 01_unit/compiler/driver/driver_collection_sites_spec.spl:1:1: advice SSDOC-MNT-007 [maintainability] (-10): research, plan, architecture, or design metadata links are incomplete
   why: Reviewers need selected lifecycle evidence, not inferred project state.
   improve: Link the selected lifecycle artifacts or configure a reasoned scope suppression.
-01_unit/compiler/driver/driver_collection_sites_spec.spl:75:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'records a module as objectless or bodyful and answers nothing for an unrecorded one' has no retained capture or evidence
+01_unit/compiler/driver/driver_collection_sites_spec.spl:77:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'records a module as objectless or bodyful and answers nothing for an unrecorded one' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/compiler/driver/driver_collection_sites_spec.spl:86:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'answers the same records from a linear, hash or ordered table' has no retained capture or evidence
+01_unit/compiler/driver/driver_collection_sites_spec.spl:88:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'answers the same records from a linear, hash or ordered table' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
 doc/06_spec/01_unit/compiler/driver/driver_collection_sites_spec.md:1:1: warning SSDOC-EVD-003 [evidence] (-15): source captures are not rendered as manual evidence
