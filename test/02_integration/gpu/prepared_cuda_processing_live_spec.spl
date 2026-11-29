@@ -28,16 +28,13 @@ fn cuda_profile_values(output: ProcessingCpuOutput) -> [f32]:
             []
 
 describe "Prepared CUDA processing profiles":
-    it "switches one range descriptor from reference to CUDA predicate with host compaction":
+    it "switches one range descriptor across reference, hybrid CUDA and strict CUDA":
         # @req PX-02 PX-07 PX-09 DF-09
         step("Prepare one unsigned range filter under independent profiles")
         val ir = processing_ir_db_filter_u32(
             [4294967295u32, 1u32, 4294967295u32], 4294967295u32, 4294967295u32)
         val operation = ProcessingCpuOperation.FilterU32(ir)
         var reference = PreparedProcessingExecutor.create(cuda_profile_binding(10), ProcessingBackendProfile.CpuReference)
-        var strict = PreparedProcessingExecutor.create(cuda_profile_binding(11), ProcessingBackendProfile.CudaStrict)
-        val disallowed = strict.prepare(operation)
-        expect(disallowed.unwrap_err()).to_equal("processing-cuda-scan-requires-host-compaction")
         val plan = reference.prepare(operation).unwrap()
         var hybrid = PreparedProcessingExecutor.create(cuda_profile_binding(12), ProcessingBackendProfile.CudaHybrid)
         val hybrid_plan = hybrid.prepare(operation).unwrap()
@@ -49,9 +46,16 @@ describe "Prepared CUDA processing profiles":
                 expect(reason).to_equal("processing-profile-mismatch")
             case _:
                 fail("a plan prepared on another profile was accepted")
+        var unbound = PreparedProcessingExecutor.create(cuda_profile_binding(12), ProcessingBackendProfile.CudaHybrid)
+        match unbound.execute(hybrid_plan, 8, slot):
+            case ProcessingBackendOutcome.Rejected(reason):
+                expect(reason).to_equal("processing-device-binding-mismatch")
+            case _:
+                fail("an executor without the prepared CUDA context accepted a plan")
+        expect(unbound.shutdown()).to_equal(true)
 
         step("Verify stable row order and actual hybrid execution")
-        match reference.execute(plan, 8, slot):
+        val next_slot = match reference.execute(plan, 8, slot):
             case ProcessingBackendOutcome.Completed(cpu):
                 expect(cpu.origin).to_equal(ProcessingBackendOrigin.Host)
                 expect(cuda_profile_rows(cpu.output)).to_equal([0, 2])
@@ -61,13 +65,39 @@ describe "Prepared CUDA processing profiles":
                         expect(gpu.device_identity).to_be_greater_than(0)
                         expect(cuda_profile_rows(gpu.output)).to_equal(cuda_profile_rows(cpu.output))
                         expect(gpu.completion.ticket.operation.generation).to_equal(2u32)
+                        gpu.slot
                     case _:
                         fail("CUDA predicate did not produce device readback")
+                        slot
             case _:
                 fail("CPU reference scan did not complete")
+                slot
         expect(hybrid.shutdown()).to_equal(true)
         expect(reference.shutdown()).to_equal(true)
+
+        step("Require the same row IDs from strict device compaction")
+        var strict = PreparedProcessingExecutor.create(cuda_profile_binding(11), ProcessingBackendProfile.CudaStrict)
+        val strict_plan = strict.prepare(operation).unwrap()
+        match strict.execute(strict_plan, 8, next_slot):
+            case ProcessingBackendOutcome.Completed(gpu):
+                expect(gpu.origin).to_equal(ProcessingBackendOrigin.Cuda)
+                expect(gpu.device_identity).to_be_greater_than(0)
+                expect(cuda_profile_rows(gpu.output)).to_equal([0, 2])
+                expect(gpu.completion.ticket.operation.generation).to_equal(3u32)
+            case _:
+                fail("strict CUDA scan did not produce device row IDs")
         expect(strict.shutdown()).to_equal(true)
+
+        step("Reject a plan from a retired CUDA owner after reopening the same binding")
+        var reopened = PreparedProcessingExecutor.create(cuda_profile_binding(11), ProcessingBackendProfile.CudaStrict)
+        val reopened_plan = reopened.prepare(operation).unwrap()
+        expect(reopened_plan.device_owner).to_be_greater_than(strict_plan.device_owner)
+        match reopened.execute(strict_plan, 8, sosix_operation_slot_new()):
+            case ProcessingBackendOutcome.Rejected(reason):
+                expect(reason).to_equal("processing-device-binding-mismatch")
+            case _:
+                fail("a reopened CUDA owner accepted the retired plan")
+        expect(reopened.shutdown()).to_equal(true)
 
     it "runs the same binary16 GEMM on reference and strict CUDA":
         # @req PX-07 PX-09 TILE-03 TILE-08
