@@ -170,3 +170,18 @@ was discarded. The resolver now retains bounded redacted operation/exit
 records without changing selection, floor, provenance, Hello or fallback
 rules. Its existing shell fixture passed all 15 checks. The previously
 accepted CMM binary is not being rebuilt merely to repeat that green gate.
+
+The hosted dynlib repair is committed as 84283edff6d. It uses the existing
+early @when branch selection with the same baremetal-or-SimpleOS predicate,
+preserving the original kernel import and hosted fallback implementations.
+The non-arch @cfg discovery limitation is explicitly recorded. One canonical
+selector boundary test passed 18 production-source OS/architecture cases;
+full parser/SSpec execution remains pending. Bounded unpublished Windows rung
+46269026948 is now checking the actual native link and Hello qualification.
+
+The ledger probe runs separately on native MSVC and MSVC-hosted MinGW rows.
+This tests the failing producer's host ABI and the GNU runtime independently;
+the cross-target environment transition is applied only to the latter. Both
+rows retain actual claim and marker observations with distinct artifacts.
+No result is inferred across CRTs, and no diagnostic flag admits a compiler
+or a Stage 4 capsule.
