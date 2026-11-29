@@ -12,7 +12,7 @@
 #   filling the disk.
 
 use std.nogc_sync_mut.io_runtime.{file_exists, file_size_signed,
-    file_read_nullable, file_delete, dir_create}
+    file_read_nullable, file_delete, dir_create, dir_exists}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_lock, file_unlock}
 use std.nogc_sync_mut.io.disk_bound.{disk_bound_dir_bytes, disk_bound_sweep,
     disk_bound_forget, disk_bound_measure_and_reap_v1}
@@ -44,35 +44,45 @@ fn disk_cache_source_record_v1(dir: text, tag: text, entry: text,
         limits: CacheRetentionLimitsV1) -> i64:
     if tag == "" or entry == "":
         return 0
-    val _made = dir_create("{dir}/.by-source", true)
+    val by_source_dir = "{dir}/.by-source"
+    if not dir_exists(by_source_dir):
+        val _made = dir_create(by_source_dir, true)
     val index_path = _dcb_index_path(dir, tag)
     val lock_handle = file_lock(index_path + ".lock", 5)
     if lock_handle < 0:
         return 0
     var entries: [text] = []
+    var sizes: [i64] = []
+    var bytes: i64 = 0
     val existing = file_read_nullable(index_path) ?? ""
     if existing != "":
         for line in existing.split("\n"):
             val name = line.trim()
-            if name != "" and name != entry and file_exists("{dir}/{name}"):
-                entries.push(name)
+            if name != "" and name != entry:
+                # file_size_signed returns >= 0 when present (0 for empty files)
+                # and -1 when missing/unreadable, avoiding separate file_exists.
+                val size = file_size_signed("{dir}/{name}")
+                if size >= 0:
+                    entries.push(name)
+                    sizes.push(size)
+                    if size > 0:
+                        bytes = bytes + size
+    val entry_size = file_size_signed("{dir}/{entry}")
     entries.push(entry)
-    var bytes: i64 = 0
-    for name in entries:
-        val size = file_size_signed("{dir}/{name}")
-        if size > 0:
-            bytes = bytes + size
+    sizes.push(entry_size)
+    if entry_size > 0:
+        bytes = bytes + entry_size
     var removed = 0
     var kept: [text] = []
     var remaining = entries.len()
     var index = 0
     while index < entries.len():
         val candidate = entries[index]
+        val size = sizes[index]
         val is_last = index == entries.len() - 1
         var evicted = false
         if not is_last and (remaining > limits.versions_per_source or bytes > limits.per_source_max_disk_bytes):
             val victim = "{dir}/{candidate}"
-            val size = file_size_signed(victim)
             if file_delete(victim):
                 disk_bound_forget(dir, victim)
                 removed = removed + 1
@@ -89,7 +99,9 @@ fn disk_cache_source_record_v1(dir: text, tag: text, entry: text,
         if not evicted:
             kept.push(candidate)
         index = index + 1
-    val _written = file_atomic_write(index_path, kept.join("\n") + "\n")
+    val new_content = kept.join("\n") + "\n"
+    if existing != new_content:
+        val _written = file_atomic_write(index_path, new_content)
     val _unlocked = file_unlock(lock_handle)
     removed
 
@@ -106,7 +118,10 @@ fn disk_cache_admit_v1(dir: text, write_bytes: i64, known_total: i64,
     var evicted = 0
     if total + write_bytes > cap:
         evicted = disk_cache_sweep_v1(dir, cap * 3 / 4)
-        total = disk_cache_dir_bytes_v1(dir)
+        # Skip a second full dir_walk when we just measured total (known_total < 0)
+        # and the sweep found nothing to evict.
+        if evicted > 0 or known_total >= 0:
+            total = disk_cache_dir_bytes_v1(dir)
     val hard = cap + cap / 20
     if total + write_bytes > hard:
         if not _dcb_refusal_noted:
