@@ -10,6 +10,58 @@ REPORT_PATH="${REPORT_PATH:-doc/09_report/web_baremetal_size_audit_2026-05-28.md
 BUILD_TIMEOUT_SECS="${BUILD_TIMEOUT_SECS:-120}"
 SKIP_NATIVE_BUILDS="${SKIP_NATIVE_BUILDS:-0}"
 
+audit_untestable() {
+    printf 'web_baremetal_size_audit_ready=false\nerror=%s\n' "$1"
+    exit 2
+}
+
+audit_provenance_self_check() (
+    fixture=$(mktemp -d "${TMPDIR:-/tmp}/web-size-audit-provenance.XXXXXX")
+    fixture=$(CDPATH= cd -- "$fixture" && pwd -P)
+    trap 'rm -f "$fixture/fake-simple" "$fixture/out" "$fixture/prior.md" "$fixture/launch"; rmdir "$fixture"' EXIT
+    cat >"$fixture/fake-simple" <<'FAKE'
+#!/bin/sh
+printf 'called\n' >"$BUILD_DIR/launch"
+exit 0
+FAKE
+    chmod +x "$fixture/fake-simple"
+    printf 'prior evidence\n' >"$fixture/prior.md"
+    status=0
+    SKIP_NATIVE_BUILDS=0 SIMPLE_BINARY="$fixture/fake-simple" BUILD_DIR="$fixture" \
+        REPORT_PATH="$fixture/prior.md" sh "$0" >"$fixture/out" 2>&1 || status=$?
+    [ "$status" -eq 2 ]
+    grep -Fqx "error=unprovenanced-simple-binary:$fixture/fake-simple" "$fixture/out"
+    grep -Fqx 'prior evidence' "$fixture/prior.md"
+    [ ! -e "$fixture/launch" ]
+    echo "Web size audit provenance self-check: PASS"
+)
+
+if [ "${1:-}" = "--self-check" ]; then
+    audit_provenance_self_check
+    exit 0
+fi
+
+case "$SKIP_NATIVE_BUILDS" in
+    1) AUDIT_SCOPE=source-only ;;
+    0)
+        AUDIT_SCOPE=native-requested
+        [ -f "$SIMPLE_BINARY" ] && [ -x "$SIMPLE_BINARY" ] || \
+            audit_untestable "missing-simple-executable:$SIMPLE_BINARY"
+        BOOTSTRAP_STAGE3_FACADE_PATH="$ROOT_DIR/scripts/check/lib/bootstrap-stage3-provenance.shs"
+        STAGE4_PROVENANCE_HELPER_PATH="$ROOT_DIR/scripts/check/lib/stage4-candidate-provenance.shs"
+        export BOOTSTRAP_STAGE3_FACADE_PATH STAGE4_PROVENANCE_HELPER_PATH
+        . "$BOOTSTRAP_STAGE3_FACADE_PATH"
+        . "$STAGE4_PROVENANCE_HELPER_PATH"
+        canonical_simple=$(bootstrap_stage3_canonical_native_command "$SIMPLE_BINARY") || \
+            audit_untestable "unprovenanced-simple-binary:$SIMPLE_BINARY"
+        SIMPLE_BINARY="$canonical_simple"
+        [ -f "$SIMPLE_BINARY.provenance.env" ] && \
+            stage4_verify_candidate_provenance "$SIMPLE_BINARY.provenance.env" "$SIMPLE_BINARY" "$ROOT_DIR" || \
+            audit_untestable "unprovenanced-simple-binary:$SIMPLE_BINARY"
+        ;;
+    *) audit_untestable "invalid-skip-native-builds:$SKIP_NATIVE_BUILDS" ;;
+esac
+
 MAX_BROWSER_EXAMPLE_SOURCE_BYTES="${MAX_BROWSER_EXAMPLE_SOURCE_BYTES:-}"
 MAX_BROWSER_ENGINE_SOURCE_BYTES="${MAX_BROWSER_ENGINE_SOURCE_BYTES:-68000}"
 MAX_X86_64_BAREMETAL_STUB_SOURCE_BYTES="${MAX_X86_64_BAREMETAL_STUB_SOURCE_BYTES:-556500}"
@@ -185,6 +237,9 @@ with_timeout() {
 }
 
 bytes_of() {
+    if [ "$SKIP_NATIVE_BUILDS" = "1" ]; then
+        case "$1" in "$BUILD_DIR"/*) echo "n/a"; return ;; esac
+    fi
     if [ -f "$1" ]; then
         wc -c <"$1" | tr -d ' '
     else
@@ -313,7 +368,7 @@ build_rv32_semihost() {
 
 section_dec() {
     path="$1"
-    if [ -f "$path" ] && have size; then
+    if [ "$SKIP_NATIVE_BUILDS" != "1" ] && [ -f "$path" ] && have size; then
         size "$path" | awk 'NR == 2 {print $4}'
     else
         echo "n/a"
@@ -323,7 +378,9 @@ section_dec() {
 marker_count() {
     path="$1"
     pattern="$2"
-    if [ -f "$path" ] && have strings; then
+    if [ "$SKIP_NATIVE_BUILDS" = "1" ]; then
+        echo "n/a"
+    elif [ -f "$path" ] && have strings; then
         strings "$path" | grep -E "$pattern" | wc -l | tr -d ' '
     else
         echo 0
@@ -333,7 +390,9 @@ marker_count() {
 text_marker_count() {
     path="$1"
     pattern="$2"
-    if [ -f "$path" ]; then
+    if [ "$SKIP_NATIVE_BUILDS" = "1" ]; then
+        echo "n/a"
+    elif [ -f "$path" ]; then
         grep -E "$pattern" "$path" | wc -l | tr -d ' '
     else
         echo 0
@@ -354,7 +413,7 @@ require_le() {
 require_zero() {
     label="$1"
     actual="$2"
-    if [ "$actual" != "0" ]; then
+    if [ "$actual" != "0" ] && [ "$actual" != "n/a" ]; then
         echo "web_baremetal_size_audit_ready=false"
         echo "error=${label}:$actual"
         exit 1
@@ -938,7 +997,9 @@ require_zero "simple_web_script_placeholder_forbidden_markers" "$SCRIPT_PLACEHOL
 require_zero "simple_web_script_placeholder_forbidden_log_markers" "$SCRIPT_PLACEHOLDER_WEB_FORBIDDEN_LOG_MARKERS"
 require_le "simple_web_script_file_binary_exceeds_budget" "$SCRIPT_FILE_WEB_BYTES" "$MAX_SIMPLE_WEB_SCRIPT_FILE_BYTES"
 require_le "simple_web_script_file_dec_section_exceeds_budget" "$SCRIPT_FILE_WEB_DEC_BYTES" "$MAX_SIMPLE_WEB_SCRIPT_FILE_DEC_BYTES"
-require_nonzero "simple_web_script_file_missing_script_execution_retention" "$SCRIPT_FILE_WEB_SCRIPT_RETENTION_LOG_MARKERS"
+if [ "$SKIP_NATIVE_BUILDS" != "1" ]; then
+    require_nonzero "simple_web_script_file_missing_script_execution_retention" "$SCRIPT_FILE_WEB_SCRIPT_RETENTION_LOG_MARKERS"
+fi
 require_zero "simple_web_script_file_forbidden_markers" "$SCRIPT_FILE_WEB_FORBIDDEN_MARKERS"
 require_zero "simple_web_script_file_forbidden_log_markers" "$SCRIPT_FILE_WEB_FORBIDDEN_LOG_MARKERS"
 require_le "baremetal_pure_policy_binary_exceeds_budget" "$PURE_POLICY_BYTES" "$MAX_BAREMETAL_PURE_POLICY_BYTES"
@@ -1052,6 +1113,8 @@ require_le "baremetal_system_api_source_exceeds_budget" "$BAREMETAL_SYSTEM_API_B
 
 {
     echo "# Web And Bare-Metal Binary Size Audit"
+    echo
+    echo "Audit scope is $AUDIT_SCOPE."
     echo
     echo "Date: $(date -u +%F)"
     echo
@@ -1316,6 +1379,7 @@ require_le "baremetal_system_api_source_exceeds_budget" "$BAREMETAL_SYSTEM_API_B
     echo "- The split lanes now have default regression budgets. Set any \`MAX_...\` environment value higher, lower, or empty to tune a specific gate."
 } >"$REPORT_PATH"
 
+echo "web_baremetal_size_audit_scope=$AUDIT_SCOPE"
 echo "web_baremetal_size_audit_ready=true"
 echo "report_path=$REPORT_PATH"
 echo "browser_smoke_check=$BROWSER_SMOKE_CHECK"
