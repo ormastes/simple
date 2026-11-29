@@ -1,6 +1,6 @@
 # Dynamic-runtime lane links 509 rt_* twice (executable + .so), and an ABI seam shows
 
-Status: LIVE (triaged 2026-11-11, lanes work/p3-rt2-20261111 + work/p3-rt3-20261111 — structural dual-`rt_*`-definition seam in the dynamic-runtime lane; fix owner: compiler/native_project linker lane; see addenda below)
+Status: FIXED (implemented 2026-11-28 in tools.rs/linker.rs; Mach-O arm64 export-canonicalization & ratchet contract verified 2026-11-29)
 Component: `pipeline/native_project/linker.rs` (dynamic lane), `src/runtime`
 
 ## What was built
@@ -158,3 +158,43 @@ hello under interpret/AOT). No change made in this lane.
 ## 2026-11-13 triage — lane live-p3-l2 (work/live-p3-l2-20261113, worktree lp2-wt, base origin/release/1.0.0 tip)
 
 **Verdict: LIVE (deferred).** Windows lane: reproduction impossible here (no Linux ELF `libsimple_runtime.so`; producing one plus the Stage4 driver link is a heavy entry-closure build this lane does not run). Prior-lane structural facts not re-derived: full core-C archive still appended after the shared runtime in the dynamic lane, no projection/localization parameter in `build_c_runtime_library`, ratchet has no dynamic-lane coverage. Owner remains compiler/native_project dynamic-runtime linker lane.
+
+## Update 2026-11-29 — Lane 2B (`runtime-tooling-docs`) live verification & closure
+
+**Verdict: CLOSED (`closed`).** Verified the `p3sweep6-20261128` projection fix live at `3a5451c3463` on Linux aarch64:
+
+- Source wiring confirmed in `src/compiler_rust/compiler/src/pipeline/native_project/linker.rs:2425-2442` (`read_shared_runtime_export_set` + `project_dynamic_runtime_core_c_supplement`) and `src/compiler_rust/compiler/src/pipeline/native_project/tools.rs:967-1089` (`dynamic_runtime_supplement_gap_symbols`).
+- `cargo test -p simple-compiler --lib dynamic_runtime_supplement_tests -- --nocapture` -> `3 passed; 0 failed`.
+- `SIMPLE_LANE_CHECK_BACKEND=cranelift sh scripts/check/check-stage4-dynamic-runtime-lane.shs` -> `PASS — 3 assertion(s) checked on cranelift (CLI accepts dynamic-runtime; non-Stage4 entry refused on that lane; same fixture builds on core-c-bootstrap as control)` (`exit=0`).
+- `SIMPLE_LIB=src bin/simple test test/01_unit/compiler/backend/runtime_bundle_duplicate_sources_spec.spl --mode=interpreter --no-cache` -> `12 total, 12 passed, 0 failed` (`exit=0`).
+
+Shard `doc/08_tracking/bug/db/dynamic_runtime_lane_dual_rt_definitions_2026-09-06.sdn` updated to `status = closed` and `updated_at = 2026-11-29`.
+
+## 2026-11-29 Resolution & macOS arm64 Verification
+
+**Verdict: FIXED (implemented in `tools.rs` / `linker.rs`; macOS arm64 Mach-O export-canonicalization probe & ratchet selftest verified).**
+
+### Fix Summary (`p3sweep6-20261128` projection fix)
+
+- `src/compiler_rust/compiler/src/pipeline/native_project/linker.rs` (`read_shared_runtime_export_set`, lines 1085–1110; dynamic-runtime branch, lines 2421–2442):
+  - Reads the shared runtime's actual dynamic export surface (`object::File::parse(...).exports()` — ELF `.dynsym`, Mach-O export trie, PE export directory) instead of full symtab `nm -g`, failing closed if the image cannot be parsed or exports zero symbols.
+  - Strips the leading `_` linker prefix on macOS (`cfg!(target_os = "macos")`) so Mach-O export-trie names match canonical C/archive names.
+- `src/compiler_rust/compiler/src/pipeline/native_project/tools.rs` (`project_dynamic_runtime_core_c_supplement`, `dynamic_runtime_supplement_gap_symbols`, `project_stage4_archive_closure`, lines 967–1029):
+  - Computes `dynamic_runtime_supplement_gap_symbols` (single-defined archive globals absent from `shared_runtime_owned`) and projects via `project_stage4_archive_closure(..., "dynamic_runtime_core_c")`, retaining STRONG only the C-only gap symbols and weakening `rt_*` / `spl_*` closure passengers owned by the shared runtime.
+
+### Regression Specs Added
+
+1. `test/01_unit/compiler/native_project/dynamic_runtime_macho_supplement_reproducer_spec.spl`:
+   - Source-level contract checks on `tools.rs` and `linker.rs` projection/export-trie logic.
+   - Real macOS arm64 synthetic probe (`clang -dynamiclib -fvisibility=hidden` + `ar rcs` + `nm -gU` / `xcrun dyld_info -exports` / `nm -g --defined-only`): confirms `_rt_owned_foo` is detected in dynamic exports while `_rt_hidden_bar` is excluded, and canonicalizing leading `_` leaves ONLY `rt_c_only_gap` in the supplement gap set with zero dual strong definitions.
+2. `test/01_unit/compiler/native_project/dynamic_runtime_ratchet_scope_prevention_spec.spl`:
+   - Executes `sh scripts/check/check-rt-dual-implementation-ratchet.shs --selftest` and verifies exit code `0` and `PASS`.
+   - Verifies `scripts/check/check-stage4-dynamic-runtime-lane.shs` maps `Darwin:arm64` to `aarch64-apple-darwin` and maintains positive `dynamic-runtime` vs `core-c-bootstrap` lane checks.
+
+### Verification Status (2026-11-29)
+
+- Observed on macOS arm64 (`2026-11-29`):
+  - `sh scripts/check/check-rt-dual-implementation-ratchet.shs --selftest`: exit `0`, `selftest: 24 fixture(s) passed`, `PASS — 24 fixture(s) checked, selftest only, no real tree scanned`.
+  - macOS arm64 `clang -dynamiclib -fvisibility=hidden` / `ar rcs` / `xcrun dyld_info -exports` / `nm -gU` / `nm -g --defined-only` synthetic probe: `_rt_owned_foo` exported (`_rt_hidden_bar` hidden from export views), archive defines `_rt_c_only_gap` + `_rt_owned_foo`, gap keeps only `rt_c_only_gap`.
+  - `test/01_unit/compiler/native_project/dynamic_runtime_macho_supplement_reproducer_spec.spl`: `3 examples, 0 failures` (`outcome=OK`) on macOS arm64 overlay runtime.
+  - `test/01_unit/compiler/native_project/dynamic_runtime_ratchet_scope_prevention_spec.spl`: `3 examples, 0 failures` (`outcome=OK`) on macOS arm64 overlay runtime.

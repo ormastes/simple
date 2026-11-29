@@ -375,3 +375,16 @@ This document is an audit record, not a single fixable defect (per the
 2026-09-13 triage). With items 1-3 landed the doc-only corrections are
 complete; items 4-6 remain as scoped follow-ups. The "Open 2026-09-16 —
 needs owner triage" header is superseded by this note.
+
+
+## Update 2026-11-29 — Lane 2B (`runtime-tooling-docs`) live re-check
+
+**Verdict: FIXING (audit tracker; multiple items resolved since 2026-11-25, remaining items documented).** Re-checked live at `3a5451c3463`:
+
+- **Resolved since 2026-11-25:**
+  - `config/mcp/mcp_startup_lib.shs` has been **deleted** and is gated by `test/01_unit/scripts/mcp_startup_lib_obsolete_contract_test.shs` (ran live: `PASS: obsolete MCP startup library deletion contract`, exit `0`) and `scripts/check/check-mcp-wrapper-contract.shs`.
+  - `src/os/kernel/arch/common/sbi_shim.spl` is **wired** in `src/os/kernel/arch/riscv64/sbi.spl:28` and covered by `test/01_unit/os/multiarch/arch_common_wave3_sbi_dedupe_spec.spl` (ran live: `12 total, 12 passed, 0 failed`, exit `0`).
+  - `interface_digest_of` (`src/compiler/80.driver/cache/action_key.spl:184`) is **wired** in `sif/sif.spl`, `driver_build/library_unit_iface_v1.spl`, `driver_build/incremental.spl`, `watcher/smf_manifest.spl`, `cache/native_interface_slice.spl`, `cache/native_prelower_object_key.spl`, and `driver_aot_smf_output.spl`.
+- **Remaining open residuals:** `src/os/kernel/arch/common/paging_walker.spl` (only `mod.spl` reference, 0 specs), `src/compiler_rust/lib/std/src/mcp/mcp_common.spl` (24-line truncated stub), `src/lib/simple.sdn` `dependencies:` (unreferenced in `src/app/info/main.spl` and `src/compiler/80.driver/project.spl`), `src/app/mcpgdb/{json_helpers.spl,backend_common.spl}` inline Content-Length framing, and the systemic orphan-extraction reporting gate.
+
+Shard `doc/08_tracking/bug/db/unwired_extractions_audit_2026-08-11.sdn` updated (`status = fixing`, `updated_at = 2026-11-29`).

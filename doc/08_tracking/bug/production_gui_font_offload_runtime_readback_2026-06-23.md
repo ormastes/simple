@@ -74,3 +74,17 @@ Blocked on this host: check-production-gui-font-offload-evidence.shs refuses the
   - `test/01_unit/lib/gpu/engine2d/bitmap_font_offload_spec.spl`: PASS (`7 passed, 0 failed`).
   - `test/01_unit/lib/gc_async_mut/gpu/engine2d/font_offload_preference_smoke_spec.spl`: PASS (`2 passed, 0 failed`).
 - Remaining verification (`waiting-for`): live Linux GPU + self-hosted runtime execution of `scripts/check/check-production-gui-font-offload-evidence.shs`.
+
+## Update 2026-11-29 (Lane 2C vp-linux-scripts)
+
+Re-verified on Linux aarch64 (`NVIDIA GB10`, driver `580.173.02`):
+- `sh test/01_unit/scripts/production_gui_font_offload_runtime_provenance_contract.shs`: PASS (exit 0).
+- `sh scripts/check/check-cuda-generated-2d-readback.shs --self-test`: PASS (`self_test_status=pass`, `self_test_reason=cuda-submit-readback-identity-checksum-font-gate`, exit 0).
+- `SIMPLE_LIB=src bin/simple test` (`--mode=interpreter --clean --fail-fast`) on unit specs:
+  - `test/01_unit/lib/gpu/engine2d/font_offload_runtime_readback_spec.spl`: 4/4 PASS
+  - `test/01_unit/lib/gpu/engine2d/vector_font_offload_spec.spl`: 8/8 PASS
+  - `test/01_unit/lib/gpu/engine2d/bitmap_font_offload_spec.spl`: 7/7 PASS
+  - `test/01_unit/lib/gc_async_mut/gpu/engine2d/font_offload_preference_smoke_spec.spl`: 2/2 PASS
+- `sh scripts/check/check-cuda-generated-2d-readback.shs` (live): exit 1 (`cuda_generated_2d_readback_status=unavailable`, `reason=cuda-driver-compile-failed`; PTX artifact compiled & verified via `nvcc`).
+- `sh scripts/check/check-production-gui-font-offload-evidence.shs`: exit 1 (`production_gui_font_offload_status=unavailable`, `reason=simple-bin-forbidden`, `simple_bin_source=repo-self-hosted-fallback-rust-seed-forbidden`).
+- Status remains `fix-implemented-verification-pending` (requires deployed pure-Simple self-hosted binary + live GPU CUDA driver compile/readback).

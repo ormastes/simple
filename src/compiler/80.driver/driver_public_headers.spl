@@ -1,5 +1,6 @@
 use compiler.common.driver_core_types.{CompileResult}
 use compiler.driver.driver_public_header_parse.{PublicExportField, PublicExportClass, PublicExportFunction, PublicExportMethod, parse_public_exports}
+use compiler.backend.callback_trampoline.{is_callback_type, build_callback_typedef, emit_callback_typedef, CallbackTypedef}
 use std.nogc_sync_mut.io_runtime.{process_run, file_exists, file_read_nullable}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.nogc_sync_mut.io.dir_ops.{dir_create}
@@ -103,6 +104,11 @@ fn _emit_public_c_header(lib_name: text, functions: [PublicExportFunction], clas
         lines.push("typedef struct spl_error_t spl_error_t;")
         lines.push("const char* spl_error_message(const spl_error_t* err);")
         lines.push("void spl_error_free(spl_error_t* err);")
+    val callback_typedefs = _public_collect_callback_typedefs(functions, classes)
+    if callback_typedefs.len() > 0:
+        lines.push("")
+        for cb in callback_typedefs:
+            lines.push(emit_callback_typedef(cb))
     lines.push("")
 
     var ci = 0
@@ -286,8 +292,39 @@ fn _public_c_field_decl(field: PublicExportField) -> text:
         return "{c_type} {field.name} : {field.bits_width};"
     "{c_type} {field.name};"
 
+fn _public_fn_has_callback(func: PublicExportFunction) -> bool:
+    for p in func.params:
+        if is_callback_type(p.trim()):
+            return true
+    false
+
+fn _public_collect_callback_typedefs(functions: [PublicExportFunction], classes: [PublicExportClass]) -> [CallbackTypedef]:
+    var typedefs: [CallbackTypedef] = []
+    var seen_names: [text] = []
+    for func in functions:
+        for p in func.params:
+            val pt = p.trim()
+            if is_callback_type(pt):
+                val cb = build_callback_typedef(pt)
+                if not seen_names.contains(cb.name):
+                    seen_names = seen_names.push(cb.name)
+                    typedefs = typedefs.push(cb)
+    for class_ in classes:
+        for method in class_.methods:
+            for p in method.params:
+                val pt = p.trim()
+                if is_callback_type(pt):
+                    val cb = build_callback_typedef(pt)
+                    if not seen_names.contains(cb.name):
+                        seen_names = seen_names.push(cb.name)
+                        typedefs = typedefs.push(cb)
+    typedefs
+
 fn _public_c_fn_decl(func: PublicExportFunction) -> text:
-    val export_name = func.name
+    val export_name = if _public_fn_has_callback(func) and not func.name.starts_with("spl_"):
+        "spl_" + func.name
+    else:
+        func.name
     if _public_is_result_type(func.return_type):
         val ok_type = _public_result_ok_type(func.return_type)
         val base = _public_c_fn_param_list(func.params)
@@ -460,6 +497,8 @@ fn _public_has_result_functions(functions: [PublicExportFunction]) -> bool:
 
 fn _public_c_type(type_name: text) -> text:
     val normalized = type_name.trim()
+    if is_callback_type(normalized):
+        return build_callback_typedef(normalized).name
     if normalized.starts_with("i8"):
         return "int8_t"
     if normalized.starts_with("i16"):

@@ -2426,3 +2426,37 @@ fn record_unit_spl_unit_002_ambiguous_signature_is_unchecked() {
     lowerer.register_unit_sig("g".to_string(), &b);
     assert_eq!(lowerer.fn_sig_type_names["g"], (Vec::new(), None));
 }
+
+// method_call_on_result_returns_garbage_sentinel_2026-09-06: a method that is
+// not a member of `Result` and is declared nowhere must be a strict lowering
+// error naming the unwrap/match remedy, not `<value:0xffffffffffffffff>`.
+#[test]
+fn unknown_method_on_result_is_rejected() {
+    let mk = "fn mk(ok: bool) -> Result<i64, text>:\n    if ok:\n        Ok(42)\n    else:\n        Err(\"nope\")\n\n";
+
+    let err = parse_and_lower(&format!("{mk}fn bad() -> i64:\n    val r = mk(true)\n    return r.len()\n"))
+        .expect_err("`.len()` on a Result must not lower");
+    let msg = format!("{err}");
+    assert!(msg.contains("SIMPLE_JIT_STRICT:"), "must not be demotable to the interpreter: {msg}");
+    assert!(msg.contains("no method `len`") && msg.contains("unwrap or match"), "{msg}");
+
+    // Real Result members and the unwrap-then-call form stay admitted.
+    for body in [
+        "return mk(true).unwrap()",
+        "return mk(true).unwrap_or(0)",
+        "if mk(true).is_ok():\n        return 1\n    return 0",
+        "if mk(true).is_err():\n        return 1\n    return 0",
+        "return mk(true).map(\\x: x + 1).unwrap_or(0)",
+    ] {
+        parse_and_lower(&format!("{mk}fn ok() -> i64:\n    {body}\n"))
+            .unwrap_or_else(|e| panic!("`{body}` must lower: {e}"));
+    }
+}
+
+// A free function taking a Result as its first parameter is reachable through
+// UFCS (`r.describe()`); the unknown-method check must admit its bare name.
+#[test]
+fn ufcs_free_function_on_result_is_not_rejected() {
+    let src = "fn mk(ok: bool) -> Result<i64, text>:\n    if ok:\n        Ok(42)\n    else:\n        Err(\"nope\")\n\nfn describe(r: Result<i64, text>) -> text:\n    \"result\"\n\nfn use_it() -> text:\n    val r = mk(true)\n    return r.describe()\n";
+    parse_and_lower(src).unwrap_or_else(|e| panic!("UFCS free function on a Result must lower: {e}"));
+}
