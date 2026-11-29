@@ -25,6 +25,8 @@ Audience: build-runner and cache-daemon engineers.
   way; that reply is also kept until it can be written.
 - A request that reuses the id of a waiter that is still parked is refused
   with `duplicate-id`; the first waiter keeps its place and is still answered.
+  So is a request that reuses the id of a woken waiter whose reply is still
+  kept: it is never handed that stale reply.
 - The daemon loop does not shut down while a reply is still waiting to be
   written.
 
@@ -234,6 +236,31 @@ describe "Waking parked waiters when the leader publishes":
             step("Observe that the first waiter was answered")
             expect(reply_status(dir + "/first")).to_equal("failed")
             expect(host.parked_waiters.len()).to_equal(0)  # oracle: no waiter is still parked
+
+    context "when a woken waiter whose reply is still kept joins again with the same id":
+        it "rejects the rejoin, which never gets the stale reply":
+            step("A leader joins, and a waiter whose reply file is blocked")
+            val dir = scenario_dir("rejoin_kept")
+            val host = admitted_host()
+            val _lead = join(host, "sha256:e2", "lead", dir + "/lead", T_LEADER_JOIN)
+            val first_reply = dir + "/first"
+            expect(join(host, "sha256:e2", "waiter", first_reply, T_WAITER_JOIN)).to_equal("")
+            expect(block_reply(first_reply)).to_equal(true)
+            step("The leader completes without an artifact; the waiter's reply is kept")
+            val _done = complete(host, "sha256:e2", "lead", "", dir + "/done", T_COMPLETE)
+            expect(host.undelivered_replies.len()).to_equal(1)  # oracle: the one waiter's reply is kept
+            step("The woken waiter joins again with the same id")
+            val rejoin_reply = dir + "/rejoin"
+            val rejoin = join(host, "sha256:e2", "waiter", rejoin_reply, T_NEXT_PASS)
+            expect(cache_queue_field_v1(rejoin, "reason")).to_equal("duplicate-id")
+            expect(host.parked_waiters.len()).to_equal(0)  # oracle: the rejoin was not parked
+            step("The block is removed and the request loop makes its next pass")
+            expect(unblock_reply(first_reply)).to_equal(true)
+            val _served = cache_daemon_serve_queue_once_v1(host, dir, T_NEXT_PASS)
+            step("Observe the kept reply reached the first reply path only")
+            expect(reply_status(first_reply)).to_equal("failed")
+            expect(reply_written(rejoin_reply)).to_equal(false)
+            expect(host.undelivered_replies.len()).to_equal(0)  # oracle: the kept reply was delivered
 
     context "when a waiter's bytes cannot be written":
         it "fails to deliver the bytes at first, keeps the reply, and delivers both once they can be written":

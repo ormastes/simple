@@ -44,7 +44,7 @@ use compiler.common.driver_core_modes.{CompileMode}
 use compiler.common.driver_core_types.{CompileResult}
 use compiler.driver.driver_stage_hir_v1.*
 use compiler.driver.driver_aot_pipeline.*
-use compiler.driver.cache.stage_async_v1.{await_now}
+use compiler.driver.cache.stage_async_v1.{await_now, STAGE_FUTURES_ENV_V1, stage_await_lane_reset_v1}
 
 val FIXTURE_DIR: text = "build/test_tmp/driver_stage_async_v1"
 # A module that lowers and type-checks.
@@ -57,10 +57,13 @@ val SHARD_WORKER_ENV: text = "SIMPLE_MIR_SHARD"
 val SHARD_QUEUE_ENV: text = "SIMPLE_MIR_SHARD_QUEUE"
 val SHARD_LINK_ENV: text = "SIMPLE_MIR_SHARD_LINK"
 val SHARD_EXPORT_WRITE_ENV: text = "SIMPLE_MIR_SHARD_EXPORT_WRITE"
-# Override that forces a production seam onto the awaiting (1) or direct (0) lane.
-val STAGE_FUTURES_ENV: text = "SIMPLE_STAGE_FUTURES"
 # Diagnostic code of the ownership-policy refusal the fixture driver triggers.
 val OWNERSHIP_POLICY_CODE: text = "NOGC-POLICY-002"
+
+# Sets the lane override and drops the cached lane, so the next seam reads it.
+fn force_stage_lane(value: text):
+    env_set(STAGE_FUTURES_ENV_V1, value)
+    stage_await_lane_reset_v1()
 
 fn fixture(name: text, code: text) -> text:
     dir_create_all(FIXTURE_DIR)
@@ -194,12 +197,12 @@ describe "Check-mode HIR stage on the direct lane":
     context "when the direct lane is forced":
         it "the check stage gives the same continue and stop results without awaiting":
             step("Force the direct lane and run the check stage on an admitted and a rejected module")
-            env_set(STAGE_FUTURES_ENV, "0")
+            force_stage_lane("0")
             var admitted = parsed_driver(fixture("admitted_direct_lane", ADMITTED_SOURCE))
             var rejected = parsed_driver(fixture("rejected_direct_lane", REJECTED_SOURCE))
             val admitted_stop = admitted.stage_lower_hir_check_v1()
             val rejected_stop = rejected.stage_lower_hir_check_v1()
-            env_set(STAGE_FUTURES_ENV, "")
+            force_stage_lane("")
             step("Observe that the admitted module continues and the rejected one stops")
             expect(admitted_stop.is_none()).to_equal(true)
             expect(rejected_stop.is_some()).to_equal(true)

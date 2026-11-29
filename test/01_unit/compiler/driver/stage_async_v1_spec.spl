@@ -25,7 +25,11 @@ stages on the fiber scheduler.
 - `stage_await_lane_v1()` says which lane a production seam takes: under the
   interpreter it awaits the stage Future; a natively compiled compiler calls
   the stage directly until native code generation of the awaiting path is
-  verified. `SIMPLE_STAGE_FUTURES=1` forces awaiting, `=0` forces direct.
+  verified. `SIMPLE_STAGE_FUTURES=0` forces direct; `=1` forces awaiting, but on
+  a natively compiled compiler only together with
+  `SIMPLE_STAGE_FUTURES_NATIVE_VERIFY=1`; otherwise the override is refused
+  and the seam stays direct. The environment is read once per process
+  (`stage_await_lane_reset_v1()` drops the cached lane).
 
 ## Compatibility and limitations
 Design step: section 19, row S1-1, of
@@ -47,7 +51,8 @@ use compiler.common.config.{Logger}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.frontend.parser_types.{ParserModule}
 use compiler.driver.cache.stage_async_v1.{parse_async, future_fiber_step_v1, await_now, await_polls,
-    StageAwaitLaneV1, STAGE_FUTURES_ENV_V1, stage_await_lane_v1}
+    StageAwaitLaneV1, STAGE_FUTURES_ENV_V1,
+    stage_await_lane_decide_v1, stage_await_lane_v1, stage_await_lane_reset_v1}
 use std.io_runtime.{env_set}
 use compiler.driver.cache.source_reader_v1.{file_source_reader_v1}
 
@@ -83,6 +88,15 @@ fn lane_name(lane: StageAwaitLaneV1) -> text:
     match lane:
         case StageAwaitLaneV1.Awaited: "awaited"
         case StageAwaitLaneV1.Direct: "direct"
+
+# Sets the lane override and drops the cached lane, so the next seam reads it.
+fn force_stage_lane(value: text):
+    env_set(STAGE_FUTURES_ENV_V1, value)
+    stage_await_lane_reset_v1()
+
+fn decision_name(decision: (StageAwaitLaneV1, bool)) -> text:
+    val (lane, refused) = decision
+    if refused: lane_name(lane) + " refused" else: lane_name(lane)
 
 fn sync_parse(path: text, module_name: text) -> ParserModule:
     parse_full_frontend(FIXTURE_SOURCE, path, module_name, Logger(level: 0))
@@ -204,13 +218,13 @@ describe "Which lane a production seam takes":
     context "when nothing is forced and the compiler runs under the interpreter":
         it "the seam awaits the stage Future":
             step("Clear the override and ask which lane a seam takes")
-            env_set(STAGE_FUTURES_ENV_V1, "")
+            force_stage_lane("")
             expect(lane_name(stage_await_lane_v1())).to_equal("awaited")
 
     context "when the direct lane is forced":
         it "the seam calls the stage directly and the synchronous reader returns the same module":
             step("Force the direct lane")
-            env_set(STAGE_FUTURES_ENV_V1, "0")
+            force_stage_lane("0")
             expect(lane_name(stage_await_lane_v1())).to_equal("direct")
             step("Read the fixture through the synchronous reader on the direct lane")
             expect(rt_dir_create_all(FIXTURE_DIR)).to_equal(true)
@@ -218,10 +232,43 @@ describe "Which lane a production seam takes":
             expect(rt_file_write_text(source_path, FIXTURE_SOURCE)).to_equal(true)
             val direct = file_source_reader_v1(FIXTURE_DIR + "/tldr").read_src(source_path)
             step("Force the awaiting lane and read it again")
-            env_set(STAGE_FUTURES_ENV_V1, "1")
+            force_stage_lane("1")
             expect(lane_name(stage_await_lane_v1())).to_equal("awaited")
             val awaited = file_source_reader_v1(FIXTURE_DIR + "/tldr").read_src(source_path)
-            env_set(STAGE_FUTURES_ENV_V1, "")
+            force_stage_lane("")
             step("Observe the same module on both lanes")
             expect(direct.unwrap().function_order).to_equal(awaited.unwrap().function_order)
             expect(direct.unwrap().function_order).to_equal(["one", "two"])
+
+    context "when the override changes after a seam has asked":
+        it "keeps the lane it read first until the cached lane is dropped":
+            step("Ask once with nothing forced, then force the direct lane without dropping the cache")
+            force_stage_lane("")
+            expect(lane_name(stage_await_lane_v1())).to_equal("awaited")
+            env_set(STAGE_FUTURES_ENV_V1, "0")
+            expect(lane_name(stage_await_lane_v1())).to_equal("awaited")
+            step("Drop the cached lane and ask again")
+            stage_await_lane_reset_v1()
+            expect(lane_name(stage_await_lane_v1())).to_equal("direct")
+            force_stage_lane("")
+
+describe "Lane on a natively compiled compiler":
+    # @manual_section("Awaiting lane and direct lane")
+    context "when the compiler runs as an AOT-native image":
+        it "keeps the direct lane unless both overrides ask for the awaiting lane":
+            step("Decide the lane for an AOT-native runtime with each override")
+            expect(decision_name(stage_await_lane_decide_v1("", "", true))).to_equal("direct")
+            expect(decision_name(stage_await_lane_decide_v1("0", "1", true))).to_equal("direct")
+            expect(decision_name(stage_await_lane_decide_v1("1", "1", true))).to_equal("awaited")
+
+        it "refuses the awaiting override without the native verification override":
+            step("Force the awaiting lane on an AOT-native runtime, without and with a wrong verification value")
+            expect(decision_name(stage_await_lane_decide_v1("1", "", true))).to_equal("direct refused")
+            expect(decision_name(stage_await_lane_decide_v1("1", "0", true))).to_equal("direct refused")
+
+    context "when the compiler does not run as an AOT-native image":
+        it "honours the awaiting override without the native verification override":
+            step("Decide the lane off an AOT-native runtime")
+            expect(decision_name(stage_await_lane_decide_v1("1", "", false))).to_equal("awaited")
+            expect(decision_name(stage_await_lane_decide_v1("", "", false))).to_equal("awaited")
+            expect(decision_name(stage_await_lane_decide_v1("0", "", false))).to_equal("direct")

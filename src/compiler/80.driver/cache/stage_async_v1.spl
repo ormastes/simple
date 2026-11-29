@@ -24,8 +24,7 @@ use compiler.common.config.{Logger}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.frontend.parser_types.{ParserModule}
 use std.nogc_sync_mut.io_runtime.{env_get_opt}
-
-extern fn rt_is_interpreter_runtime() -> bool
+use std.nogc_sync_mut.io.process_ops.{eprint, process_runtime_is_aot_native_v1}
 
 pub fn parse_async(source: text, file_path: text, module_name: text) -> Future<ParserModule>:
     """The frontend parse of `source` (cached flat-pool AST restored, or parsed
@@ -45,24 +44,57 @@ pub fn future_fiber_step_v1<T>(f: Future<T>, when_pending: FiberStepV1) -> Fiber
 # call the stage directly.
 #
 # @workaround bug=native_generic_future_await_refused_2026-11-29
-# A natively compiled compiler keeps the direct call: native code generation of
-# the generic Future / await_now path is unverified (the seed refuses a native
-# build of it, see doc/08_tracking/bug/native_generic_future_await_refused_2026-11-29.md).
-# Under the interpreter the seam awaits. SIMPLE_STAGE_FUTURES=1 forces the
-# awaiting lane (to verify it on a native build), =0 forces the direct lane.
+# A natively compiled (AOT) compiler keeps the direct call: native code
+# generation of the generic Future / await_now path is unverified and a native
+# generic Future is known to return wrong values (see
+# doc/08_tracking/bug/native_generic_future_await_refused_2026-11-29.md).
+# Off an AOT-native runtime (interpreter, seed JIT) the seam awaits.
+# SIMPLE_STAGE_FUTURES=0 forces the direct lane. SIMPLE_STAGE_FUTURES=1 forces
+# the awaiting lane, but on an AOT-native runtime only together with
+# SIMPLE_STAGE_FUTURES_NATIVE_VERIFY=1 (the native verification run); without
+# it the override is refused, the seam stays direct, and the refusal is
+# reported once on stderr.
 pub enum StageAwaitLaneV1:
     Awaited
     Direct
 
 val STAGE_FUTURES_ENV_V1: text = "SIMPLE_STAGE_FUTURES"
+val STAGE_FUTURES_NATIVE_VERIFY_ENV_V1: text = "SIMPLE_STAGE_FUTURES_NATIVE_VERIFY"
+
+# The lane decided from the two override values and the runtime kind, and
+# whether a native-runtime override was refused.
+pub fn stage_await_lane_decide_v1(forced: text, native_verify: text, aot_native: bool
+) -> (StageAwaitLaneV1, bool):
+    if forced == "0":
+        return (StageAwaitLaneV1.Direct, false)
+    if forced == "1":
+        if not aot_native or native_verify == "1":
+            return (StageAwaitLaneV1.Awaited, false)
+        return (StageAwaitLaneV1.Direct, true)
+    if aot_native: (StageAwaitLaneV1.Direct, false) else: (StageAwaitLaneV1.Awaited, false)
+
+# The environment is read once per process; stage_await_lane_reset_v1 drops
+# the cached lane so the next seam reads it again (a process that changes the
+# overrides, such as a spec).
+var _stage_await_lane_cached_v1: StageAwaitLaneV1? = None
 
 pub fn stage_await_lane_v1() -> StageAwaitLaneV1:
-    val forced = env_get_opt(STAGE_FUTURES_ENV_V1) ?? ""
-    if forced == "1":
-        return StageAwaitLaneV1.Awaited
-    if forced == "0":
-        return StageAwaitLaneV1.Direct
-    if rt_is_interpreter_runtime(): StageAwaitLaneV1.Awaited else: StageAwaitLaneV1.Direct
+    match _stage_await_lane_cached_v1:
+        case Some(lane): lane
+        case None:
+            val (lane, refused) = stage_await_lane_decide_v1(
+                env_get_opt(STAGE_FUTURES_ENV_V1) ?? "",
+                env_get_opt(STAGE_FUTURES_NATIVE_VERIFY_ENV_V1) ?? "",
+                process_runtime_is_aot_native_v1())
+            if refused:
+                eprint("{STAGE_FUTURES_ENV_V1}=1 refused on a native runtime without " +
+                    "{STAGE_FUTURES_NATIVE_VERIFY_ENV_V1}=1; stage seams stay direct " +
+                    "(bug native_generic_future_await_refused_2026-11-29)")
+            _stage_await_lane_cached_v1 = Some(lane)
+            lane
+
+pub fn stage_await_lane_reset_v1():
+    _stage_await_lane_cached_v1 = None
 
 val AWAIT_NOW_MAX_POLLS: i64 = 1000000
 
@@ -84,4 +116,5 @@ fn await_now<T>(f: Future<T>) -> T:
         case Poll.Pending: panic("await_now: future still pending after {AWAIT_NOW_MAX_POLLS} polls")
 
 export parse_async, future_fiber_step_v1, await_now, await_polls
-export StageAwaitLaneV1, STAGE_FUTURES_ENV_V1, stage_await_lane_v1
+export StageAwaitLaneV1, STAGE_FUTURES_ENV_V1, STAGE_FUTURES_NATIVE_VERIFY_ENV_V1
+export stage_await_lane_decide_v1, stage_await_lane_v1, stage_await_lane_reset_v1

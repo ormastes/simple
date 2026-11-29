@@ -2,7 +2,8 @@
 
 - **ID:** native_generic_future_await_refused_2026-11-29
 - **Priority:** P2 (blocks turning on the awaiting lane in a natively built compiler)
-- **Status:** open; production seams gated (native keeps the direct call). Native
+- **Status:** open; production seams gated (native keeps the direct call; the `=1`
+  override is refused on native without the verification override). Native
   verification **pending**: this Windows host has no native link lane.
 - **Owner area:** seed compilability analysis
   (`src/compiler_rust/compiler/src/compilability.rs`, refusal at
@@ -70,18 +71,45 @@ compiler's import closure already contained `std.async.future` before S1
 ## Workaround in place
 
 `stage_await_lane_v1()` (`src/compiler/80.driver/cache/stage_async_v1.spl`)
-selects the lane per call:
+decides the lane once per process (cached; `stage_await_lane_reset_v1()`
+drops it) through `stage_await_lane_decide_v1`:
 
-- interpreter runtime (`rt_is_interpreter_runtime()` true) -> `Awaited`;
-- natively compiled compiler (and seed JIT) -> `Direct`, the pre-S1 direct
-  stage call;
-- `SIMPLE_STAGE_FUTURES=1` forces `Awaited` (to verify on a native build),
-  `=0` forces `Direct`.
+- AOT-native runtime (`process_runtime_is_aot_native_v1()` true) -> `Direct`,
+  the pre-S1 direct stage call;
+- interpreter or seed JIT -> `Awaited`;
+- `SIMPLE_STAGE_FUTURES=0` forces `Direct`;
+- `SIMPLE_STAGE_FUTURES=1` forces `Awaited`, except on an AOT-native runtime,
+  where it is honoured only with `SIMPLE_STAGE_FUTURES_NATIVE_VERIFY=1` (the
+  native verification run). Without it the override is **refused**: the seams
+  stay direct and the refusal is reported once on stderr, so a native build
+  never runs the generic Future path by accident.
 
 The selector carries the tag `@workaround bug=native_generic_future_await_refused_2026-11-29`;
-the seams branch on it. Both lanes are covered by
-`stage_async_v1_spec`, `driver_parse_async_v1_spec` and
-`driver_stage_async_v1_spec` (direct lane forced, results equal to the awaiting lane).
+the seams branch on it. Both lanes are covered by `stage_async_v1_spec`
+(including the native decisions and the refusal), `driver_parse_async_v1_spec`
+and `driver_stage_async_v1_spec` (direct lane forced, results equal to the
+awaiting lane).
+
+## Accepted risk (owner decision 2026-11-29: land with the risk recorded)
+
+The awaiting seams are the first generic `await_now<T>` call sites on the
+compiler's default path. Under the gate a native compiler never executes
+them, but it still has to **compile** them: whether a Linux or macOS native
+build of the compiler admits and correctly lowers these `await_now<T>` sites is
+**not yet verified** (this host has no native lane). If that build refuses or
+mis-lowers them, the fix is in native generic specialization (or the sites
+move behind a non-generic bridge), not in the gate.
+
+## Follow-ups noticed in review (pre-existing, not changed here)
+
+- Cache daemon trash-name collision: `_evict_file_v1`
+  (`cache_daemon_queue_v1.spl`) names the trashed file `<name>.<pid>`, so two
+  evictions of same-named files from one directory in one daemon process
+  collide in `.trash`.
+- Cache daemon give-up orphan: `_give_up_reply_v1` (`cache_daemon_queue_v1.spl`)
+  writes nothing for a given-up reply that carries no bytes, so that waiter is
+  never answered; and for a reply whose `.blob` was written but whose `.resp`
+  never was, the `.blob` file stays behind with nothing naming it.
 
 ## Exit criteria
 
@@ -91,6 +119,7 @@ the seams branch on it. Both lanes are covered by
 2. The ready/pending value fixture of
    `native_generic_future_value_erasure_2026_08_03.md` returns the published value.
 3. A natively built compiler run with `SIMPLE_STAGE_FUTURES=1` produces the same
-   parse / check-mode results as `SIMPLE_STAGE_FUTURES=0` on the three seams.
+   parse / check-mode results as `SIMPLE_STAGE_FUTURES=0` on the three seams
+   (run with `SIMPLE_STAGE_FUTURES_NATIVE_VERIFY=1`).
 
 Then make `Awaited` the native default and delete `StageAwaitLaneV1`.

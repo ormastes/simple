@@ -26,10 +26,12 @@ Plan: doc/03_plan/compiler/cache/pseudo_immutable_cache_impl_plan.md.
 Concurrency rule: doc/04_architecture/language/concurrency/concurrency_architecture.md.
 A row is evicted here by recording two versions of one source while the daemon
 is limited to one version per source. One scenario evicts a file named without
-a directory, so it writes that file into the working directory and removes it.
+a directory: it makes a scenario directory under the test root the working
+directory for that one eviction and returns to the original directory after.
 """
 use std.spec
 use std.io_runtime.{env_set, file_exists, getpid}
+use std.sffi.env.{env_cwd_raw, env_set_cwd_raw}
 use std.nogc_sync_mut.io_runtime.{dir_create_all, dir_exists, dir_remove}
 use std.service.daemon_base.{daemon_config_new}
 use compiler.driver.cache.daemon.cache_daemon_main.{CacheDaemonHost}
@@ -103,14 +105,22 @@ describe "Evicting an artifact file":
     # @manual: folded
     context "when the evicted file is named without a directory":
         it "the file is trashed beside the working directory":
+            step("Make a scenario directory under the test root the working directory")
+            val start_cwd = env_cwd_raw()
+            val bare_dir = start_cwd + "/" + scenario_dir("bare")
+            expect(env_set_cwd_raw(bare_dir)).to_equal(true)
             step("Record a bare file name in the working directory as the older version")
-            val bare = "cache_daemon_eviction_spec_{getpid()}.bin"
-            expect(write_artifact(bare)).to_equal(true)
+            val bare = "old.bin"
+            val written = write_artifact(bare)
             val reply = evict_older_version(["path: " + bare])
+            val still_there = file_exists(bare)
+            step("Return to the original working directory")
+            expect(env_set_cwd_raw(start_cwd)).to_equal(true)
+            step("Observe the file named in the reply, gone, with the trash directory in the scenario directory")
+            expect(written).to_equal(true)
             expect(cache_queue_field_v1(reply, "evicted")).to_equal(bare)
-            expect(file_exists(bare)).to_equal(false)
-            step("Remove the trash directory the eviction created here, if it is empty")
-            val _cleaned = dir_remove(".trash", false)
+            expect(still_there).to_equal(false)
+            expect(dir_exists(bare_dir + "/.trash")).to_equal(true)
 
     context "when the row has no file to remove":
         it "rejects no request: a row without a path and a row whose file is gone both evict":

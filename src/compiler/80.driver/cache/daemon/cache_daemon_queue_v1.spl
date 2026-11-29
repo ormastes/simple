@@ -26,8 +26,10 @@
 # is kept on the host and written again on every later pass until it succeeds
 # or the flight timeout has elapsed since it was first owed; a waiter whose
 # bytes never became writable is then told `blob-write-failed`. A join that
-# reuses the id of a still-parked waiter is refused (`duplicate-id`): parking
-# it would replace the first waiter's reply path and leave that waiter unwoken.
+# reuses the id of a still-parked waiter, or of a waiter whose reply is still
+# kept, is refused (`duplicate-id`): parking it would replace the first
+# waiter's reply path (or let the new request be handed the old, stale reply)
+# and leave that waiter unwoken.
 # Hash agility: every digest is algorithm-tagged `<algo>:<hex>` and the algo
 # namespaces the key; an untagged digest or an unknown algo is refused (a miss
 # for the client), never guessed.
@@ -95,6 +97,13 @@ fn _give_up_reply_v1(reply: CacheDaemonReplyV1):
         case None:
             pass_do_nothing
 
+# True while a reply owed to the waiter `request_id` is still kept.
+fn _reply_kept_for_v1(host: CacheDaemonHost, request_id: text) -> bool:
+    for reply in host.undelivered_replies:
+        if reply.request_id == request_id:
+            return true
+    false
+
 # Retry every kept reply; one that has stayed unwritable for `timeout_ms`
 # since it was first owed is given up (its requester is gone).
 fn _retry_undelivered_replies_v1(host: CacheDaemonHost, now_ms: i64, timeout_ms: i64):
@@ -110,12 +119,12 @@ fn _retry_undelivered_replies_v1(host: CacheDaemonHost, now_ms: i64, timeout_ms:
 # Answer every parked waiter of a completed flight exactly once.
 fn _wake_waiters_v1(host: CacheDaemonHost, flight: i64, now_ms: i64):
     val (replies, blob) = host.take_woken_replies(flight)
-    for reply_to in replies:
+    for waiter in replies:
         val response = match blob:
-            case Some(_): _response_v1(["status: ready", "blob_path: " + reply_to + ".blob"])
+            case Some(_): _response_v1(["status: ready", "blob_path: " + waiter.reply_to + ".blob"])
             case None: _response_v1(["status: failed"])
-        _send_or_keep_reply_v1(host, CacheDaemonReplyV1(reply_to: reply_to, response: response,
-            blob: blob, queued_ms: now_ms))
+        _send_or_keep_reply_v1(host, CacheDaemonReplyV1(request_id: waiter.request_id,
+            reply_to: waiter.reply_to, response: response, blob: blob, queued_ms: now_ms))
 
 # Eviction never unlinks in place: rename into `<dir>/.trash/` first (atomic,
 # and on Windows a rename of a file open with share-delete succeeds), then
@@ -162,7 +171,7 @@ pub fn cache_daemon_handle_request_v1(host: CacheDaemonHost, request: text,
         val kind = cache_queue_field_v1(request, "kind")
         val digest = cache_queue_field_v1(request, "digest")
         val request_id = cache_queue_field_v1(request, "id")
-        if host.parked_waiters.contains_key(request_id):
+        if host.parked_waiters.contains_key(request_id) or _reply_kept_for_v1(host, request_id):
             return _error_v1("duplicate-id")
         val branch = cache_queue_field_v1(request, "branch")
         var role: i64 = -1
@@ -254,9 +263,9 @@ pub fn cache_daemon_serve_queue_once_v1(host: CacheDaemonHost, queue_dir: text, 
             val _consumed = file_delete(request_path)
             served = served + 1
     for promoted in host.redrive_artifacts(now_ms, flight_timeout_ms):
-        val sep = promoted.index_of("\u0000")
-        _send_or_keep_reply_v1(host, CacheDaemonReplyV1(reply_to: promoted.substring(sep + 1),
-            response: _response_v1(["status: ok", "role: 1", "flight: " + promoted.substring(0, sep)]),
+        _send_or_keep_reply_v1(host, CacheDaemonReplyV1(request_id: promoted.request_id,
+            reply_to: promoted.reply_to,
+            response: _response_v1(["status: ok", "role: 1", "flight: " + promoted.flight]),
             blob: None, queued_ms: now_ms))
     served
 
