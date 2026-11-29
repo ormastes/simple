@@ -101,3 +101,10 @@ runner forwarding; the print line remains a diagnostic nice-to-have.
 Verdict: SUPERSEDED — runner fix in test_runner_client.spl, verified on the
 refreshed seed in both runner modes.
 
+
+
+## Update 2026-11-29 — Lane 1D (Linux aarch64 seed `f43f68c218e`)
+
+- Status: `fix-implemented-verification-pending` -> **`closed`**.
+- Verified on Linux (`bin/simple` interim seed `f43f68c218e`) that `SIMPLE_PERF_SELF_BIN` propagates to child specs in both single-file (`1 total, 1 passed`) and directory mode (`1 total, 1 passed`).
+- Closed the remaining diagnostic gap in `test/05_perf/interp/while_loop_shape_parity_spec.spl` by adding `print "[perf] binary={binary}"` to all 7 scenarios (verified `[perf] binary=/home/yoon/.cache/simple-interim-seed/f43f68c218e/simple` emitted under `SIMPLE_PERF_SELF_BIN`).
