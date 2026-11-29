@@ -47,14 +47,19 @@ def parse_observation(output):
     return result
 
 
-def verify_admission_transition(admitted, claimed, root, child_cwd):
-    require(admitted.get("case") == "admit" and claimed.get("case") == "claim", "native admission case mismatch")
+def verify_admitted_root(admitted, root):
+    require(admitted.get("case") == "admit", "native admission case mismatch")
     require(admitted.get("applied") is True and admitted.get("restored") is True,
             "native admission did not apply and exactly restore its environment")
     for field in ("root", "argument_root"):
         require(Path(admitted.get(field, "")).is_absolute()
                 and Path(admitted[field]).resolve() == root.resolve(), "explicit CLI root was not admitted absolutely: " + field)
     require(Path(admitted.get("cwd", "")).resolve() == WORKSPACE.resolve(), "admission invocation cwd mismatch")
+
+
+def verify_admission_transition(admitted, claimed, root, child_cwd):
+    verify_admitted_root(admitted, root)
+    require(claimed.get("case") == "claim", "native admission case mismatch")
     require(Path(claimed.get("cwd", "")).resolve() == child_cwd.resolve()
             and child_cwd.resolve() != WORKSPACE.resolve(), "claim did not run in the distinct child cwd")
     require(admitted["pid"] != claimed["pid"], "admission and claim did not cross a real process boundary")
@@ -180,6 +185,7 @@ def run_cache_admission(args):
                 admitted = parse_fields(output, "native-build-cache-admission-observation-v1")
                 case["admission"] = admitted
                 require(rc == 0, "native CLI cache admission failed")
+                verify_admitted_root(admitted, root)
                 # Pass the actual native result unchanged; never compute the
                 # child's cache operand using a Python copy of admission.
                 rc, output = evidence.run(name + "-claim", [binary, "--case", "claim", "--root", admitted["root"],
