@@ -22,9 +22,9 @@ use std.gc_async_mut.gpu.engine2d.backend.{
 }
 use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
     Engine2dResolvedDrawIrImage,
+    Engine2dDrawIrAdvResult,
     Engine2dDrawIrTileOutcome,
     engine2d_draw_ir_adv_batch_owner_with_images,
-    engine2d_draw_ir_adv_composition_with_images,
     engine2d_draw_ir_command_samples_parent,
     engine2d_draw_ir_render_composition_damaged,
     engine2d_draw_ir_adv_composition_owner_with_images,
@@ -160,8 +160,9 @@ class GuiRetainedRenderSession:
             width: width, height: height, backend: backend, seeded: false)
 
     me seed(session: UISession) -> bool:
+        val resolved_init = self.engine.backend_name()
         val composition = session.submit_widget_draw_ir(
-            self.width, self.height, self.backend)
+            self.width, self.height, resolved_init)
         self.engine.clear(gui_content_frame_clear_color())
         # Seed through the ORDERED composition executor, the same one the
         # one-shot `gui_session_content_frame` uses. The tiled damage executor
@@ -171,12 +172,14 @@ class GuiRetainedRenderSession:
         # glass), which is the default theme. The owner form returns the
         # mutated Engine2D that a later LOCAL damage replay continues from; the
         # plain convenience form returns only a readback receipt.
+        val cpu_lane = _gui_is_cpu_lane(self.backend)
+        val use_gpu = not cpu_lane and not _gui_is_cpu_lane(resolved_init)
         val owned = engine2d_draw_ir_adv_composition_owner_with_images(
-            self.engine, composition,
-            self.backend != "cpu" and self.backend != "software", [])
+            self.engine, composition, use_gpu, [])
         self.engine = owned.engine
         val rendered = owned.result
-        if (rendered.fallback_required or rendered.rendered_command_count <= 0 or
+        val gpu_fail = if not cpu_lane: _gui_gpu_lane_failure_reason(self.engine, rendered, true) else: ""
+        if (gpu_fail != "" or rendered.fallback_required or rendered.rendered_command_count <= 0 or
             rendered.skipped_command_count != rendered.occluded_command_count or
             rendered.pixels.len() != self.width * self.height):
             self.seeded = false
@@ -186,15 +189,25 @@ class GuiRetainedRenderSession:
 
     me _full_ordered_replay(composition: DrawIrComposition,
                             readback_frame: bool) -> Engine2dDrawIrTileOutcome:
-        val use_gpu = self.backend != "cpu" and self.backend != "software"
+        val cpu_lane = _gui_is_cpu_lane(self.backend)
+        val use_gpu = not cpu_lane and not _gui_is_cpu_lane(self.engine.backend_name())
         self.engine.clear(gui_content_frame_clear_color())
         val owned = engine2d_draw_ir_adv_composition_owner_with_images(
             self.engine, composition, use_gpu, [])
         self.engine = owned.engine
         val rendered = owned.result
-        if (rendered.fallback_required or rendered.rendered_command_count <= 0 or
-            rendered.skipped_command_count != rendered.occluded_command_count):
-            val reason = if rendered.fallback_reason != "": rendered.fallback_reason else: "retained-full-replay-failed"
+        val gpu_fail = if not cpu_lane: _gui_gpu_lane_failure_reason(self.engine, rendered, readback_frame) else: ""
+        val bad_pixels = readback_frame and rendered.pixels.len() != self.width * self.height
+        if (gpu_fail != "" or rendered.fallback_required or rendered.rendered_command_count <= 0 or
+            rendered.skipped_command_count != rendered.occluded_command_count or bad_pixels):
+            val reason = if gpu_fail != "":
+                gpu_fail
+            elif rendered.fallback_reason != "":
+                rendered.fallback_reason
+            elif rendered.readback_source == "completion_unknown":
+                "completion_unknown"
+            else:
+                "retained-full-replay-failed"
             return engine2d_draw_ir_retained_rejected(self.engine, reason)
         # Keep the producing device's handle and identity on the receipt: a
         # Vulkan full replay is only provable as device work with both.
@@ -417,6 +430,46 @@ fn _gui_empty_backend_frame(
         font_identity: "",
         fallback_reason: reason)
 
+fn _gui_is_cpu_lane(backend: text) -> bool:
+    val b = backend.trim().lower()
+    (b == "cpu" or b == "software" or b == "cpu_simd" or
+        b == "cpu-simd" or b == "simd_cpu" or b == "simd-cpu")
+
+fn _gui_gpu_lane_failure_reason(engine: Engine2D, rendered: Engine2dDrawIrAdvResult, check_readback: bool) -> text:
+    var eng = engine
+    if eng.vulkan_font_poisoned():
+        return "vulkan-font-poisoned"
+    val resolved = eng.backend_name()
+    if _gui_is_cpu_lane(resolved) or resolved == "vulkan-poisoned-software":
+        return "demoted-to-" + resolved
+    if val Some(vulkan) = eng.vulkan_backend:
+        if vulkan.completion_unknown:
+            return "completion_unknown"
+        if vulkan.cpu_fallback_used:
+            return if vulkan.cpu_fallback_reason != "": "cpu-fallback:" + vulkan.cpu_fallback_reason else: "cpu-fallback"
+        if not vulkan.initialized:
+            return "vulkan-uninitialized"
+    if val Some(cv) = eng.cuda_vulkan_backend:
+        if cv.frame_poisoned:
+            return if cv.poison_reason != "": cv.poison_reason else: "cuda_vulkan-frame-poisoned"
+        if not cv.initialized or not cv.vk.initialized or cv.vk.completion_unknown:
+            return "completion_unknown"
+        if cv.vk.cpu_fallback_used or cv.cuda.cpu_fallback_used or cv.cuda.completion_unknown or cv.cuda.session.completion_unknown:
+            return "cuda_vulkan-cpu-fallback"
+    if val Some(cuda) = eng.cuda_backend:
+        if cuda.completion_unknown:
+            return "completion_unknown"
+        if cuda.cpu_fallback_used:
+            return "cuda-cpu-fallback"
+        if not cuda.initialized:
+            return "cuda-uninitialized"
+    if check_readback:
+        if rendered.readback_source == "completion_unknown":
+            return "completion_unknown"
+        if rendered.readback_source != "device_readback" or rendered.backend_handle <= 0 or rendered.device_identity <= 0:
+            return "unproven-readback:" + rendered.readback_source
+    ""
+
 fn _gui_create_content_engine(width: i32, height: i32, backend: text,
                               cpu_lane: bool) -> Result<Engine2D, text>:
     if cpu_lane:
@@ -448,7 +501,7 @@ pub fn gui_session_content_frame_on_backend(
         return _gui_empty_backend_frame(
             window_id, parent_window_id, offset_x, offset_y, width, height,
             scene_revision, content_revision, backend, "", "empty-target")
-    val cpu_lane = backend == "cpu" or backend == "software"
+    val cpu_lane = _gui_is_cpu_lane(backend)
     var engine = match _gui_create_content_engine(width, height, backend, cpu_lane):
         Ok(created): created
         Err(reason):
@@ -456,19 +509,30 @@ pub fn gui_session_content_frame_on_backend(
                 window_id, parent_window_id, offset_x, offset_y, width, height,
                 scene_revision, content_revision, backend, "",
                 "backend-unavailable: " + reason)
-    val resolved = engine.backend_name()
-    val composition = session.submit_widget_draw_ir(width, height, backend)
+    val initial_resolved = engine.backend_name()
+    val composition = session.submit_widget_draw_ir(width, height, initial_resolved)
     # The canonical widget Draw IR begins with its package-derived opaque
     # surface initializer. Keep the renderer neutral so it cannot shadow or
     # compete with the selected ThemeRenderSnapshot.
     engine.clear(gui_content_frame_clear_color())
-    val rendered = engine2d_draw_ir_adv_composition_with_images(
+    val owned = engine2d_draw_ir_adv_composition_owner_with_images(
         engine, composition, not cpu_lane, images
     )
+    engine = owned.engine
+    val rendered = owned.result
+    val resolved = engine.backend_name()
+    val gpu_fail = if not cpu_lane: _gui_gpu_lane_failure_reason(engine, rendered, true) else: ""
     engine.shutdown()
-    if (rendered.fallback_required or rendered.skipped_command_count != rendered.occluded_command_count or
+    if (gpu_fail != "" or rendered.fallback_required or rendered.skipped_command_count != rendered.occluded_command_count or
         rendered.pixels.len() != width * height):
-        val reason = if rendered.fallback_reason != "": rendered.fallback_reason else: "render-incomplete"
+        val reason = if gpu_fail != "":
+            gpu_fail
+        elif rendered.fallback_reason != "":
+            rendered.fallback_reason
+        elif rendered.readback_source == "completion_unknown":
+            "completion_unknown"
+        else:
+            "render-incomplete"
         return _gui_empty_backend_frame(
             window_id, parent_window_id, offset_x, offset_y, width, height,
             scene_revision, content_revision, backend, resolved, reason)

@@ -29,9 +29,11 @@ use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
     vulkan_sffi_create_external_semaphore, vulkan_sffi_export_semaphore_fd,
     vulkan_sffi_destroy_semaphore, vulkan_sffi_begin_compute,
     vulkan_sffi_cmd_compute_barrier, vulkan_sffi_end_compute,
+    vulkan_sffi_discard_command,
     vulkan_sffi_submit_with_semaphores, vulkan_sffi_wait_fence,
     vulkan_sffi_destroy_fence, vulkan_sffi_wait_idle, vulkan_sffi_last_error
 }
+use std.nogc_sync_mut.sffi.fs.{io_file_close}
 use std.nogc_sync_mut.gpu.engine2d.sffi_cuda.{
     cuda_sffi_vulkan_interop_supported, cuda_sffi_import_external_memory_fd,
     cuda_sffi_external_memory_devptr, cuda_sffi_destroy_external_memory,
@@ -131,17 +133,17 @@ pub class CudaVulkanBackend:
         )
 
     me _release_interop_handles():
-        if self.cuda_sem_vk_to_cuda != 0:
+        if self.cuda_sem_vk_to_cuda > 0:
             val _d1 = cuda_sffi_destroy_external_semaphore(self.cuda_sem_vk_to_cuda)
-            self.cuda_sem_vk_to_cuda = 0
-        if self.cuda_sem_cuda_to_vk != 0:
+        self.cuda_sem_vk_to_cuda = 0
+        if self.cuda_sem_cuda_to_vk > 0:
             val _d2 = cuda_sffi_destroy_external_semaphore(self.cuda_sem_cuda_to_vk)
-            self.cuda_sem_cuda_to_vk = 0
+        self.cuda_sem_cuda_to_vk = 0
         if self.cuda.initialized or self.cuda.owns_session:
             self.cuda.shutdown()
-        if self.cuda_ext_mem != 0:
+        if self.cuda_ext_mem > 0:
             val _dm = cuda_sffi_destroy_external_memory(self.cuda_ext_mem)
-            self.cuda_ext_mem = 0
+        self.cuda_ext_mem = 0
         self.cuda_devptr = 0
         if self.vk.initialized or self.vk.owns_session:
             self.vk.shutdown()
@@ -209,9 +211,39 @@ pub class CudaVulkanBackend:
         self.handoff_count = self.handoff_count + 1
         self.frame_handoffs = self.frame_handoffs + 1
 
+    me _check_cuda_health(site: text) -> bool:
+        """Poison the hybrid frame if CUDA hit a host fallback or lost completion."""
+        if self.cuda.cpu_fallback_used:
+            self._poison_frame(site + ":cuda-host-fallback:" + self.cuda.cpu_fallback_ops)
+            return false
+        if self.cuda.completion_unknown or self.cuda.session.completion_unknown:
+            self._poison_frame(site + ":cuda-completion-unknown")
+            return false
+        true
+
+    me _classify_handoff_submit_failure(fence: i64, pending_wait: i64, wait_idle_ok: bool) -> bool:
+        """Classify a non-positive fence on Vulkan->CUDA handoff.
+
+        A negative fence (`-1`, CompletionUnknown) means GPU work may still be
+        in flight and ALWAYS poisons, even when `pending_wait == 0`. Any pending
+        CUDA->Vulkan wait semaphore or failed `wait_idle` also poisons.
+        """
+        if fence < 0:
+            self._poison_frame("cuda_vulkan.handoff-to-cuda:submit-completion-unknown")
+            return false
+        if pending_wait > 0:
+            self._poison_frame("cuda_vulkan.handoff-to-cuda:submit-failed")
+            return false
+        if not wait_idle_ok:
+            self._poison_frame("cuda_vulkan.handoff-to-cuda:wait-idle-failed")
+            return false
+        true
+
     me _acquire_for_cuda() -> bool:
         """Hand the shared buffer to CUDA. False: skip the draw (poisoned/uninit)."""
         if not self.initialized or self.frame_poisoned:
+            return false
+        if not self._check_cuda_health("cuda_vulkan.acquire-cuda"):
             return false
         if self.owner == 1:
             if not self._flush_vk("cuda_vulkan.handoff-to-cuda"):
@@ -219,13 +251,14 @@ pub class CudaVulkanBackend:
             self._retire_pending_vk_fence()
             val pending_wait = vulkan_take_pending_wait_semaphore()
             var handed_off = false
+            var submit_fence: i64 = 0
             val cmd = vulkan_sffi_begin_compute()
             if cmd > 0:
                 val _bar = vulkan_sffi_cmd_compute_barrier(cmd)
                 if vulkan_sffi_end_compute(cmd):
-                    val fence = vulkan_sffi_submit_with_semaphores(cmd, pending_wait, self.vk_sem_vk_to_cuda)
-                    if fence > 0:
-                        self.pending_vk_fence = fence
+                    submit_fence = vulkan_sffi_submit_with_semaphores(cmd, pending_wait, self.vk_sem_vk_to_cuda)
+                    if submit_fence > 0:
+                        self.pending_vk_fence = submit_fence
                         if not cuda_sffi_wait_external_semaphore(self.cuda_sem_vk_to_cuda, 0):
                             # The Vulkan->CUDA semaphore stays signaled with no
                             # waiter; its next signal is invalid usage.
@@ -234,12 +267,15 @@ pub class CudaVulkanBackend:
                         self._count_handoff()
                         self.vk_to_cuda_handoffs = self.vk_to_cuda_handoffs + 1
                         handed_off = true
+                else:
+                    val _dc = vulkan_sffi_discard_command(cmd)
             if not handed_off:
-                if pending_wait > 0:
-                    # The CUDA->Vulkan signal was never consumed by a submit.
-                    self._poison_frame("cuda_vulkan.handoff-to-cuda:submit-failed")
+                val wait_idle_ok = if submit_fence >= 0 and pending_wait <= 0:
+                    vulkan_sffi_wait_idle()
+                else:
+                    false
+                if not self._classify_handoff_submit_failure(submit_fence, pending_wait, wait_idle_ok):
                     return false
-                val _wi = vulkan_sffi_wait_idle()
         self.owner = 2
         self.cuda_dirty = true
         self.cuda.device_current = true
@@ -253,13 +289,18 @@ pub class CudaVulkanBackend:
         """Hand the shared buffer to Vulkan. False: skip the draw (poisoned/uninit)."""
         if not self.initialized or self.frame_poisoned:
             return false
+        if not self._check_cuda_health("cuda_vulkan.acquire-vk"):
+            return false
         if self.owner == 2:
             if cuda_sffi_signal_external_semaphore(self.cuda_sem_cuda_to_vk, 0):
                 vulkan_set_pending_wait_semaphore(self.vk_sem_cuda_to_vk)
                 self._count_handoff()
                 self.cuda_to_vk_handoffs = self.cuda_to_vk_handoffs + 1
             else:
-                self.cuda.session.sync()
+                val sync_rc = self.cuda.session.sync()
+                if sync_rc != 0:
+                    self._poison_frame("cuda_vulkan.handoff-to-vk:cuda-sync-failed")
+                    return false
         self.owner = 1
         self.vk.dirty = true
         self.vk.host_mirror_valid = false
@@ -293,23 +334,27 @@ pub class CudaVulkanBackend:
                         if self._note_fence_wait(waited, "cuda_vulkan.drain"):
                             val _df = vulkan_sffi_destroy_fence(fence)
                         consumed = true
+                else:
+                    val _dc = vulkan_sffi_discard_command(cmd)
             if not consumed:
                 val _wi = vulkan_sffi_wait_idle()
                 self._poison_frame("cuda_vulkan.drain:wait-submit-failed")
         self._retire_pending_vk_fence()
         if self.cuda.session.is_valid():
-            self.cuda.session.sync()
+            val sync_rc = self.cuda.session.sync()
+            if sync_rc != 0:
+                self._poison_frame("cuda_vulkan.drain:cuda-sync-failed")
         if self.cuda_dirty:
             self.vk.dirty = true
             self.vk.host_mirror_valid = false
             self.vk.host_mirror_frame_fresh = false
             self.vk.present_damage_valid = false
             self.cuda_dirty = false
-        # A Vulkan view that mutated its host copy (engine glass fallback, an
-        # ineligible dispatch) downloads the shared buffer without consuming
-        # the pending CUDA->Vulkan handoff: never attestable on this lane.
+        # A Vulkan or CUDA view that mutated its host copy (engine fallback, an
+        # ineligible dispatch) or lost completion is never attestable on this lane.
         if self.vk.cpu_fallback_used:
             self._poison_frame("cuda_vulkan.vk-host-fallback:" + self.vk.cpu_fallback_reason)
+        val _cuda_ok = self._check_cuda_health("cuda_vulkan.drain")
         self.owner = 0
         not self.frame_poisoned
 
@@ -324,6 +369,7 @@ pub class CudaVulkanBackend:
         """
         if self.vk.cpu_fallback_used:
             self._poison_frame("cuda_vulkan.vk-host-fallback:" + self.vk.cpu_fallback_reason)
+        val _cuda_ok = self._check_cuda_health("cuda_vulkan.readback")
         if self.frame_poisoned:
             return engine2d_readback([], "completion_unknown")
         if rb.source == "device_readback":
@@ -387,9 +433,9 @@ pub class CudaVulkanBackend:
         """Drained shared buffer handle for device-side layer composition.
 
         0 unless every CUDA and Vulkan write has landed in `vk_ext_fb` and
-        the Vulkan view never fell back to host mutation.
+        neither side fell back to host mutation.
         """
-        if not self._drain_for_readback() or self.vk.cpu_fallback_used:
+        if not self._drain_for_readback() or self.vk.cpu_fallback_used or self.cuda.cpu_fallback_used:
             return 0
         self.vk_ext_fb
 
@@ -478,6 +524,7 @@ impl RenderBackend for CudaVulkanBackend:
         val byte_size = (width as i64) * (height as i64) * 4
         self.vk_ext_fb = vulkan_sffi_alloc_external_buffer(byte_size, _VK_EXTERNAL_FB_USAGE)
         if self.vk_ext_fb <= 0:
+            self.vk_ext_fb = 0
             self.last_error = "vulkan external buffer alloc failed: " + vulkan_sffi_last_error()
             self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
             return false
@@ -488,7 +535,9 @@ impl RenderBackend for CudaVulkanBackend:
             self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
             return false
         self.cuda_ext_mem = cuda_sffi_import_external_memory_fd(mem_fd, byte_size)
-        if self.cuda_ext_mem == 0:
+        if self.cuda_ext_mem <= 0:
+            self.cuda_ext_mem = 0
+            val _cm = io_file_close(mem_fd)
             self.last_error = "cuda import external memory fd failed"
             self._release_interop_handles()
             self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
@@ -509,13 +558,27 @@ impl RenderBackend for CudaVulkanBackend:
         val fd_v2c = vulkan_sffi_export_semaphore_fd(self.vk_sem_vk_to_cuda)
         val fd_c2v = vulkan_sffi_export_semaphore_fd(self.vk_sem_cuda_to_vk)
         if fd_v2c < 0 or fd_c2v < 0:
+            if fd_v2c >= 0:
+                val _cv = io_file_close(fd_v2c)
+            if fd_c2v >= 0:
+                val _cc = io_file_close(fd_c2v)
             self.last_error = "vulkan external semaphore export fd failed"
             self._release_interop_handles()
             self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
             return false
         self.cuda_sem_vk_to_cuda = cuda_sffi_import_external_semaphore_fd(fd_v2c)
+        if self.cuda_sem_vk_to_cuda <= 0:
+            self.cuda_sem_vk_to_cuda = 0
+            val _cv = io_file_close(fd_v2c)
+            val _cc = io_file_close(fd_c2v)
+            self.last_error = "cuda external semaphore import fd failed"
+            self._release_interop_handles()
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
         self.cuda_sem_cuda_to_vk = cuda_sffi_import_external_semaphore_fd(fd_c2v)
-        if self.cuda_sem_vk_to_cuda == 0 or self.cuda_sem_cuda_to_vk == 0:
+        if self.cuda_sem_cuda_to_vk <= 0:
+            self.cuda_sem_cuda_to_vk = 0
+            val _cc = io_file_close(fd_c2v)
             self.last_error = "cuda external semaphore import fd failed"
             self._release_interop_handles()
             self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
@@ -679,7 +742,7 @@ impl RenderBackend for CudaVulkanBackend:
             self.vk.present()
 
     me read_pixels() -> [u32]:
-        if not self._drain_for_readback() or self.vk.cpu_fallback_used:
+        if not self._drain_for_readback() or self.vk.cpu_fallback_used or self.cuda.cpu_fallback_used:
             return []
         self.vk.read_pixels()
 
