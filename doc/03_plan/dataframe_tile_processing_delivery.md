@@ -135,6 +135,8 @@ The [native Arrow slice receipt](evidence/processing_arrow_primitive_slice_cpu_n
 
 The [native Arrow schema receipt](evidence/processing_arrow_record_schema_cpu_native_2026-11-30.sdn) binds copied named Struct metadata to optional U32 and the existing non-nullable SelectionTile input. The fixture exercises different column offsets and schema order, parent validity, ambiguous names, missing and mistyped fields, dictionary refusal, and nullable or invalid values. Foreign stream acquisition, ownership and device import still need qualification.
 
+The [owned Arrow stream receipt](evidence/processing_arrow_owned_stream_cpu_native_2026-11-30.sdn) verifies independent schema, batch and stream release obligations through a native callback fixture. A copied batch survives stream close, a published field array cannot alter later schema binding, and acquisition, copy or shape failure closes the stream. The foreign Arrow C bridge must supply bounds-checked owned snapshots and normalize errors that retain partial objects before entering this port. Device leases remain a separate import path.
+
 ### Typed DataFrame parity cases
 
 In the DF-01–12 matrix, feed ordered left keys `[Some(7), None, Some(7), Some(9)]` and right keys `[Some(7), None, Some(7), Some(8)]`. With the standard optional-key policy, require inner pairs `(0,0), (0,2), (1,1), (2,0), (2,2)` in that order. Full join appends `(3,None)` and `(None,3)`. Semi returns left ordinals `[0,1,2]` and anti returns `[3]`. With explicit missing-key exclusion, the two absent keys never form a pair. Assert full output rows and schema, including absent sides of outer joins.
@@ -292,6 +294,8 @@ Each lane scans one nominal row, writes an absent sentinel at holes and padded p
 The [software Vulkan row-prefix receipt](evidence/vulkan_tile_row_prefix_shader_2026-11-30.sdn) verifies eight bit-exact valid cases and ten malformed packets that left storage untouched. The check covers signed zero, ordered carry, mask holes, canonical NaN and packet bounds. Configured physical qualification remains open.
 
 The [Tile extrema receipt](evidence/processing_tile_extrema_cpu_native_2026-11-30.sdn) verifies that finite minima, maxima and prefix maxima are exact binary16 widenings. Ordered sums preserve full binary32. The [Vulkan prefix admission receipt](evidence/processing_vulkan_prefix_admission_static_2026-11-30.sdn) verifies that both SPIR-V 1.5 modules require usable Vulkan 1.2 and that Sum alone requires FP32 controls. The preparation route checks the actual workgroup, dispatch, push-constant and storage limits before pipeline creation. Configured device parity remains open.
+
+The [ordered Tile prefix receipt](evidence/processing_tile_prefix_order_cpu_native_2026-11-30.sdn) checks monotonic maxima, earliest signed-zero ties and a sticky NaN across masked positions. The [Vulkan reducer API receipt](evidence/processing_vulkan_reducer_api_floor_static_2026-11-30.sdn) verifies usable Vulkan 1.2 admission for both reducer modules and the distinct FP32 requirement of Maximum and Sum. Configured execution of the updated routes remains open.
 
 ## Qualification records and nonfunctional measures
 
