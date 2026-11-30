@@ -21,13 +21,69 @@ use std.gpu.engine2d.backend_cuda_launch_args.{
     _write_font_atlas_composite_launch_args, _write_u32_pixels_to_host
 }
 use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaSession}
+use std.gpu.engine2d.backend_cuda_lcd.{CudaFontLcdState, CUDA_FONT_LCD_ARTIFACT_IDENTITY}
 use std.gc_async_mut.cuda.{cuda_available, cuda_init, cuda_device_count, cuda_device_name, cuda_memcpy_htod, cuda_memcpy_dtoh, cuda_launch_kernel, CUDA_SUCCESS}
 use std.common.gpu.font_atlas_composite.{font_atlas_composite_program_version_valid, font_atlas_composite_cache_identity, font_atlas_subrect_pixels, font_destination_origin}
 use std.gpu.engine2d.helpers_text.{text_transparent_blit_buffer}
+use std.gpu.engine2d.backend_emu.{emu_draw_gradient_rect}
 use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch, font_render_batch_atlas_owner_identity}
+use std.gc_async_mut.gpu.engine2d_host_clock.{time_now_unix_micros}
 
 extern fn rt_alloc(size: i64) -> i64
 extern fn rt_free(ptr: i64)
+
+# Region readbacks served by any CudaBackend in this process. The host LCD
+# text composite asked for one per glyph; spec evidence that text now
+# composites on the device.
+var _cuda_region_readbacks: i64 = 0
+
+fn cuda_region_readback_count() -> i64:
+    _cuda_region_readbacks
+
+# Per-op host wall time of the CUDA surface (micros, calls), reset per frame
+# by the caller: where a frame's time goes once text is on the device. Off
+# unless a caller turns it on: then each op reads no clock and its deferred
+# end returns at once.
+var _cuda_timing_on: bool = false
+var _cuda_timing_ops: [text] = []
+var _cuda_timing_us: [i64] = []
+var _cuda_timing_calls: [i64] = []
+
+fn cuda_timing_enable(on: bool):
+    _cuda_timing_on = on
+
+fn cuda_timing_start() -> i64:
+    if _cuda_timing_on: time_now_unix_micros() else: 0
+
+fn cuda_timing_end(op: text, t0: i64):
+    if t0 == 0:
+        return
+    val us = time_now_unix_micros() - t0
+    var i: i64 = 0
+    while i < _cuda_timing_ops.len():
+        if _cuda_timing_ops[i] == op:
+            _cuda_timing_us[i] = _cuda_timing_us[i] + us
+            _cuda_timing_calls[i] = _cuda_timing_calls[i] + 1
+            return
+        i = i + 1
+    _cuda_timing_ops.push(op)
+    _cuda_timing_us.push(us)
+    _cuda_timing_calls.push(1)
+
+fn cuda_timing_reset():
+    _cuda_timing_ops = []
+    _cuda_timing_us = []
+    _cuda_timing_calls = []
+
+fn cuda_timing_table() -> text:
+    """`op=<ms>ms/<calls>` per op, in first-use order."""
+    var out = ""
+    var i: i64 = 0
+    while i < _cuda_timing_ops.len():
+        val ms = _cuda_timing_us[i] / 1000
+        out = out + (if out == "": "" else: " ") + _cuda_timing_ops[i] + "=" + ms.to_text() + "ms/" + _cuda_timing_calls[i].to_text()
+        i = i + 1
+    out
 
 fn cuda_backend_alloc(size: i64) -> i64:
     rt_alloc(size)
@@ -413,9 +469,18 @@ class CudaBackend:
     font_atlas_bytes: i64
     font_atlas_generation: i64
     font_atlas_owner_identity: text
+    font_lcd: CudaFontLcdState
     readback_ptr: i64
     last_image_kernel: text
     cpu_fallback_used: bool
+    # Per-op fallback census for the current frame: distinct op names that ran
+    # on the host mirror, and how many host-mirror ops ran in total.
+    cpu_fallback_ops: text
+    cpu_fallback_op_count: i64
+    cpu_fallback_pending_op: text
+    # Full-framebuffer host<->device transfers forced by CPU-path ops.
+    mirror_uploads: i64
+    mirror_downloads: i64
     completion_unknown: bool
     device_current: bool
     mirror_current: bool
@@ -451,9 +516,15 @@ class CudaBackend:
             font_atlas_bytes: 0,
             font_atlas_generation: -1,
             font_atlas_owner_identity: "",
+            font_lcd: CudaFontLcdState.create(),
             readback_ptr: 0,
             last_image_kernel: "",
             cpu_fallback_used: false,
+            cpu_fallback_ops: "",
+            cpu_fallback_op_count: 0,
+            cpu_fallback_pending_op: "",
+            mirror_uploads: 0,
+            mirror_downloads: 0,
             completion_unknown: false,
             device_current: false,
             mirror_current: true,
@@ -682,8 +753,14 @@ class CudaBackend:
         self.completion_unknown = false
         self.device_current = false
         self.mirror_current = false
+        self.cpu_fallback_ops = ""
+        self.cpu_fallback_op_count = 0
+        self.cpu_fallback_pending_op = ""
+        self.mirror_uploads = 0
+        self.mirror_downloads = 0
         self.mirror_initialized = false
         self.last_image_kernel = ""
+        self.font_lcd.release(self.session)
         self._free_launch_buffers()
         if self.d_font_atlas != 0:
             self.session.free(self.d_font_atlas)
@@ -722,6 +799,7 @@ class CudaBackend:
         val upload_rc = cuda_memcpy_htod(self.d_framebuffer, host_pixels, self.framebuffer_bytes)
         cuda_backend_free(host_pixels, self.framebuffer_bytes)
         if upload_rc == CUDA_SUCCESS:
+            self.mirror_uploads = self.mirror_uploads + 1
             self.device_current = true
             return true
         false
@@ -749,6 +827,7 @@ class CudaBackend:
         self.mirror.buf = pixels
         self.mirror_initialized = true
         self.mirror_current = true
+        self.mirror_downloads = self.mirror_downloads + 1
         true
 
     me _ensure_device_current() -> bool:
@@ -772,6 +851,21 @@ class CudaBackend:
         self.cpu_fallback_used = true
         self.mirror_current = true
         self.device_current = false
+        self._record_cpu_fallback_op()
+
+    me _finish_cpu_path_op(op: text):
+        self.cpu_fallback_pending_op = op
+        self._finish_cpu_path()
+
+    me _record_cpu_fallback_op():
+        """Per-frame census: which op ran on the host mirror, and why."""
+        val op = if self.cpu_fallback_pending_op == "": "unattributed" else: self.cpu_fallback_pending_op
+        self.cpu_fallback_pending_op = ""
+        self.cpu_fallback_op_count = self.cpu_fallback_op_count + 1
+        val reason = if self.has_mask: "+mask" elif self.clip_enabled: "+clip" elif not self.initialized: "+uninit" else: "+device"
+        val entry = op + reason
+        if not ("," + self.cpu_fallback_ops + ",").contains("," + entry + ","):
+            self.cpu_fallback_ops = if self.cpu_fallback_ops == "": entry else: self.cpu_fallback_ops + "," + entry
 
     me _mark_device_mutation():
         self.device_current = true
@@ -788,6 +882,49 @@ class CudaBackend:
         if (not self.initialized or not self.session.is_valid() or
                 self.mirror.clip_enabled or self.mirror.mask_buf.len() != 0):
             return false
+        self._launch_image_kernel(kernel_name, x, y, w, h, pixels)
+
+    me _draw_image_kernel_in_clip(kernel_name: text, x: i32, y: i32, w: i32, h: i32, pixels: [u32]) -> bool:
+        """Run a per-pixel image kernel under the active clip rect.
+
+        `kernel_draw_image` / `kernel_draw_image_nonzero` write each source
+        pixel independently, so cropping the source to clip and surface on
+        the host and launching the unclipped kernel on the crop writes
+        exactly the pixels SoftwareBackend writes inside the clip.
+        """
+        self.last_image_kernel = ""
+        if not self.initialized or not self.session.is_valid() or self.has_mask:
+            return false
+        if not self.clip_enabled:
+            return self._draw_image_kernel(kernel_name, x, y, w, h, pixels)
+        if w <= 0 or h <= 0 or pixels.len() < _i64(w) * _i64(h):
+            return false
+        var x0 = _i64(x)
+        var y0 = _i64(y)
+        var x1 = _i64(x) + _i64(w)
+        var y1 = _i64(y) + _i64(h)
+        if x0 < _i64(self.clip_x): x0 = _i64(self.clip_x)
+        if y0 < _i64(self.clip_y): y0 = _i64(self.clip_y)
+        if x1 > _i64(self.clip_x) + _i64(self.clip_w): x1 = _i64(self.clip_x) + _i64(self.clip_w)
+        if y1 > _i64(self.clip_y) + _i64(self.clip_h): y1 = _i64(self.clip_y) + _i64(self.clip_h)
+        if x0 < 0: x0 = 0
+        if y0 < 0: y0 = 0
+        if x1 > _i64(self.w): x1 = _i64(self.w)
+        if y1 > _i64(self.h): y1 = _i64(self.h)
+        if x1 <= x0 or y1 <= y0:
+            # Entirely outside the clip: SoftwareBackend writes nothing either.
+            return true
+        val cw = x1 - x0
+        val ch = y1 - y0
+        var cropped: [u32] = [0u32; cw * ch]
+        var row: i64 = 0
+        while row < ch:
+            val src = (y0 - _i64(y) + row) * _i64(w) + (x0 - _i64(x))
+            cropped.write_span(pixels, row * cw, src, cw)
+            row = row + 1
+        self._launch_image_kernel(kernel_name, x0 as i32, y0 as i32, cw as i32, ch as i32, cropped)
+
+    me _launch_image_kernel(kernel_name: text, x: i32, y: i32, w: i32, h: i32, pixels: [u32]) -> bool:
         if w <= 0 or h <= 0:
             return true
         val pixel_count = w * h
@@ -820,6 +957,7 @@ class CudaBackend:
                         self.session.free(d_pixels)
                         return true
                     cuda_backend_free(host_pixels, image_bytes)
+                    self.session.free(d_pixels)
                     self._quarantine_completion_unknown()
                     return false
             cuda_backend_free(host_pixels, image_bytes)
@@ -843,7 +981,7 @@ class CudaBackend:
         if not self._begin_cpu_path():
             return
         self.mirror.draw_image_blend(x, y, w, h, pixels)
-        self._finish_cpu_path()
+        self._finish_cpu_path_op("draw_image_blend_or_fallback")
 
     me _draw_image_blend_ext_kernel(x: i32, y: i32, w: i32, h: i32, pixels: [u32]) -> bool:
         if not self.initialized or not self.session.is_valid() or self.d_framebuffer == 0:
@@ -890,6 +1028,11 @@ class CudaBackend:
         false
 
     me _upload_font_atlas(batch: FontRenderBatch) -> bool:
+        self._upload_font_atlas_for(batch, self.session.font_module_identity)
+
+    me _upload_font_atlas_for(batch: FontRenderBatch, artifact_identity: text) -> bool:
+        """Upload the batch atlas unless the device copy already matches it;
+        `artifact_identity` names the kernel module that will read it."""
         if not self.initialized or not self.session.is_valid() or not batch.valid or batch.atlas_width <= 0 or batch.atlas_height <= 0:
             return false
         val pixel_count = _i64(batch.atlas_width) * _i64(batch.atlas_height)
@@ -904,7 +1047,7 @@ class CudaBackend:
         else: ""
         val owner_identity = font_atlas_composite_cache_identity(
             font_render_batch_atlas_owner_identity(batch), "cuda", device_features,
-            self.session.font_module_identity, dependency_identity)
+            artifact_identity, dependency_identity)
         if owner_identity == "":
             return false
         if self.d_font_atlas == 0 or self.font_atlas_bytes != required_bytes:
@@ -912,6 +1055,8 @@ class CudaBackend:
             if new_atlas == 0:
                 return false
             if self.d_font_atlas != 0:
+                # A font batch launch may still read it (no per-launch sync).
+                _ = self.session.sync()
                 self.session.free(self.d_font_atlas)
             self.d_font_atlas = new_atlas
             self.font_atlas_bytes = required_bytes
@@ -1007,6 +1152,43 @@ class CudaBackend:
             return engine2d_readback([], "font_batch_submit_incomplete")
         self.read_pixels_with_source()
 
+    me draw_font_batch_ordered(origin_x: i32, origin_y: i32, batch: FontRenderBatch) -> i64:
+        """Gray + LCD composite of the whole batch in painter order: one quad
+        upload, one launch, no sync (backend_cuda_lcd.spl). Pixels are the CPU
+        lane's `_draw_font_batch_cpu_suffix`. Returns batch.quads.len(), or 0
+        when nothing was launched (the caller keeps its host path)."""
+        val timing_t0 = cuda_timing_start()
+        defer cuda_timing_end("font_batch_ordered", timing_t0)
+        val n = batch.quads.len()
+        if n == 0 or not self.initialized:
+            return self._font_ordered_decline("not-ready")
+        if self.has_mask:
+            return self._font_ordered_decline("mask")
+        if not font_atlas_composite_program_version_valid(batch.program_version):
+            return self._font_ordered_decline("program-version")
+        if self.completion_unknown or self.session.completion_unknown:
+            return self._font_ordered_decline("completion-unknown")
+        if not self.font_lcd.ensure_module(self.session):
+            return 0
+        if not self._ensure_device_current():
+            return self._font_ordered_decline("device-not-current")
+        if not self._upload_font_atlas_for(batch, CUDA_FONT_LCD_ARTIFACT_IDENTITY):
+            return self._font_ordered_decline("atlas-upload")
+        val cx0 = if self.clip_enabled: self.clip_x else: 0
+        val cy0 = if self.clip_enabled: self.clip_y else: 0
+        val cx1 = if self.clip_enabled: self.clip_x + self.clip_w else: self.w
+        val cy1 = if self.clip_enabled: self.clip_y + self.clip_h else: self.h
+        if not self.font_lcd.launch(self.session, batch, origin_x, origin_y,
+                self.d_font_atlas, self.d_framebuffer, self.w, self.h,
+                cx0, cy0, cx1, cy1, self.font_val_ptr, self.font_args_ptr):
+            return 0
+        self._mark_device_mutation()
+        n
+
+    me _font_ordered_decline(reason: text) -> i64:
+        self.font_lcd.decline_reason = reason
+        0
+
 impl RenderBackend for CudaBackend:
     fn name() -> text:
         "cuda"
@@ -1037,17 +1219,32 @@ impl RenderBackend for CudaBackend:
         self.initialized = false
 
     me clear(color: u32):
+        val timing_t0 = cuda_timing_start()
+        defer cuda_timing_end("clear", timing_t0)
         if self.initialized:
             _write_clear_launch_args(self.clear_val_ptr, self.clear_args_ptr, self.d_framebuffer, color, self.width(), self.height())
             val rc = self.session.fill_kernel(_i64(self.width()), _i64(self.height()), self.clear_args_ptr)
             if rc == CUDA_SUCCESS:
                 self._mark_device_mutation()
+                # A device clear with no clip and no mask rewrites every pixel,
+                # so no host-mirror op of an earlier frame survives it: the
+                # fallback census restarts here. A CPU op later in this frame
+                # latches it again, so a demoted frame still reports it.
+                if not self.clip_enabled and not self.has_mask:
+                    self.cpu_fallback_used = false
+                    self.cpu_fallback_ops = ""
+                    self.cpu_fallback_op_count = 0
+                    self.mirror_uploads = 0
+                    self.mirror_downloads = 0
                 return
+        self.cpu_fallback_pending_op = "clear"
         if not self._begin_cpu_path():
             return
         self.mirror.clear(color)
         self._finish_cpu_path()
     me draw_rect(x: i32, y: i32, w: i32, h: i32, color: u32):
+        val timing_t0 = cuda_timing_start()
+        defer cuda_timing_end("draw_rect", timing_t0)
         if (self.initialized and not self.clip_enabled and
                 not self.has_mask and self._ensure_device_current()):
             if w <= 0 or h <= 0:
@@ -1069,8 +1266,10 @@ impl RenderBackend for CudaBackend:
         if not self._begin_cpu_path():
             return
         self.mirror.draw_rect(x, y, w, h, color)
-        self._finish_cpu_path()
+        self._finish_cpu_path_op("draw_rect")
     me draw_rect_filled(x: i32, y: i32, w: i32, h: i32, color: u32):
+        val timing_t0 = cuda_timing_start()
+        defer cuda_timing_end("draw_rect_filled", timing_t0)
         if w <= 0 or h <= 0 or (((color >> 24) & 0xFFu32) == 0u32):
             return
         if self.initialized and not self.has_mask and self._ensure_device_current():
@@ -1089,8 +1288,10 @@ impl RenderBackend for CudaBackend:
         if not self._begin_cpu_path():
             return
         self.mirror.draw_rect_filled(x, y, w, h, color)
-        self._finish_cpu_path()
+        self._finish_cpu_path_op("draw_rect_filled")
     me draw_line(x1: i32, y1: i32, x2: i32, y2: i32, color: u32, thickness: i32):
+        val timing_t0 = cuda_timing_start()
+        defer cuda_timing_end("draw_line", timing_t0)
         if (self.initialized and thickness > 0 and
                 not self.clip_enabled and not self.has_mask and self._ensure_device_current()):
             _write_line_launch_args(self.rect_val_ptr, self.rect_args_ptr, self.d_framebuffer, x1, y1, x2, y2, color, thickness, self.width(), self.height())
@@ -1110,8 +1311,10 @@ impl RenderBackend for CudaBackend:
         if not self._begin_cpu_path():
             return
         self.mirror.draw_line(x1, y1, x2, y2, color, thickness)
-        self._finish_cpu_path()
+        self._finish_cpu_path_op("draw_line")
     me draw_circle(cx: i32, cy: i32, r: i32, color: u32):
+        val timing_t0 = cuda_timing_start()
+        defer cuda_timing_end("draw_circle", timing_t0)
         if r == 0:
             self.draw_rect_filled(cx, cy, 1, 1, color)
             return
@@ -1131,8 +1334,10 @@ impl RenderBackend for CudaBackend:
         if not self._begin_cpu_path():
             return
         self.mirror.draw_circle(cx, cy, r, color)
-        self._finish_cpu_path()
+        self._finish_cpu_path_op("draw_circle")
     me draw_circle_filled(cx: i32, cy: i32, r: i32, color: u32):
+        val timing_t0 = cuda_timing_start()
+        defer cuda_timing_end("draw_circle_filled", timing_t0)
         if r == 0:
             self.draw_rect_filled(cx, cy, 1, 1, color)
             return
@@ -1152,8 +1357,10 @@ impl RenderBackend for CudaBackend:
         if not self._begin_cpu_path():
             return
         self.mirror.draw_circle_filled(cx, cy, r, color)
-        self._finish_cpu_path()
+        self._finish_cpu_path_op("draw_circle_filled")
     me draw_rounded_rect(x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32):
+        val timing_t0 = cuda_timing_start()
+        defer cuda_timing_end("draw_rounded_rect", timing_t0)
         if w <= 0 or h <= 0 or (((color >> 24) & 0xFFu32) == 0u32):
             return
         var r = radius
@@ -1179,8 +1386,10 @@ impl RenderBackend for CudaBackend:
         if not self._begin_cpu_path():
             return
         self.mirror.draw_rounded_rect(x, y, w, h, radius, color)
-        self._finish_cpu_path()
+        self._finish_cpu_path_op("draw_rounded_rect")
     me draw_triangle_filled(x1: i32, y1: i32, x2: i32, y2: i32, x3: i32, y3: i32, color: u32):
+        val timing_t0 = cuda_timing_start()
+        defer cuda_timing_end("draw_triangle_filled", timing_t0)
         if (((color >> 24) & 0xFFu32) == 0u32):
             return
         var min_x = x1
@@ -1213,8 +1422,10 @@ impl RenderBackend for CudaBackend:
         if not self._begin_cpu_path():
             return
         self.mirror.draw_triangle_filled(x1, y1, x2, y2, x3, y3, color)
-        self._finish_cpu_path()
+        self._finish_cpu_path_op("draw_triangle_filled")
     me draw_gradient_rect(x: i32, y: i32, w: i32, h: i32, top_color: u32, bottom_color: u32):
+        val timing_t0 = cuda_timing_start()
+        defer cuda_timing_end("draw_gradient_rect", timing_t0)
         if (self.initialized and not self.clip_enabled and
                 not self.has_mask and self._ensure_device_current()):
             if w <= 0 or h <= 0:
@@ -1226,29 +1437,45 @@ impl RenderBackend for CudaBackend:
             if rc == CUDA_SUCCESS:
                 self._mark_device_mutation()
                 return
+        if self.initialized and self.clip_enabled and not self.has_mask and self._ensure_device_current():
+            # Under a clip, compose the gradient exactly as SoftwareBackend
+            # does (emu_draw_gradient_rect: one draw_rect_filled per row) so
+            # every row runs through the clip-aware device rect kernel.
+            emu_draw_gradient_rect(self, x, y, w, h, top_color, bottom_color)
+            return
         if not self._begin_cpu_path():
             return
         self.mirror.draw_gradient_rect(x, y, w, h, top_color, bottom_color)
-        self._finish_cpu_path()
+        self._finish_cpu_path_op("draw_gradient_rect")
     me draw_text(x: i32, y: i32, text_val: text, color: u32, font_size: i32):
+        val timing_t0 = cuda_timing_start()
+        defer cuda_timing_end("draw_text", timing_t0)
         if not self.initialized:
             if not self._begin_cpu_path():
                 return
             self.mirror.draw_text(x, y, text_val, color, font_size)
-            self._finish_cpu_path()
+            self._finish_cpu_path_op("draw_text")
             return
         val text_buf = text_transparent_blit_buffer(text_val, color, font_size)
         if text_buf.is_empty():
             return
-        if not self.clip_enabled and not self.has_mask and self._draw_image_kernel("kernel_draw_image_nonzero", x, y, text_buf.width, text_buf.height, text_buf.pixels):
+        # The nonzero kernel copies glyph pixels; SoftwareBackend blends a
+        # translucent text colour, clipped or not. Only an opaque colour
+        # (alpha 0xFF, or 0 = packed without alpha) is a copy, so only that
+        # takes the device copy route; translucent text goes to the mirror.
+        val text_alpha = (color >> 24) & 0xFFu32
+        val text_copy_ok = text_alpha == 0xFFu32 or text_alpha == 0u32
+        if not self.has_mask and text_copy_ok and self._draw_image_kernel_in_clip("kernel_draw_image_nonzero", x, y, text_buf.width, text_buf.height, text_buf.pixels):
             return
         if self.completion_unknown:
             return
         if not self._begin_cpu_path():
             return
         self.mirror.draw_text(x, y, text_val, color, font_size)
-        self._finish_cpu_path()
+        self._finish_cpu_path_op("draw_text")
     me draw_image(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
+        val timing_t0 = cuda_timing_start()
+        defer cuda_timing_end("draw_image", timing_t0)
         if w <= 0 or h <= 0:
             return
         val full_frame = (
@@ -1256,22 +1483,24 @@ impl RenderBackend for CudaBackend:
             not self.clip_enabled and not self.has_mask
         )
         val kernel_name = if full_frame: "simple_2d_copy_u32" else: "kernel_draw_image"
-        if not self.clip_enabled and not self.has_mask and self._draw_image_kernel(kernel_name, x, y, w, h, pixels):
+        if not self.has_mask and self._draw_image_kernel_in_clip(kernel_name, x, y, w, h, pixels):
             return
         if self.completion_unknown:
             return
         if not self._begin_cpu_path():
             return
         self.mirror.draw_image(x, y, w, h, pixels)
-        self._finish_cpu_path()
+        self._finish_cpu_path_op("draw_image")
     me draw_image_blend(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
+        val timing_t0 = cuda_timing_start()
+        defer cuda_timing_end("draw_image_blend", timing_t0)
         if not self.has_mask:
             self._draw_image_blend_or_fallback(x, y, w, h, pixels)
             return
         if self.completion_unknown or not self._begin_cpu_path():
             return
         self.mirror.draw_image_blend(x, y, w, h, pixels)
-        self._finish_cpu_path()
+        self._finish_cpu_path_op("draw_image_blend")
     me set_clip(x: i32, y: i32, w: i32, h: i32):
         self.clip_x = x
         self.clip_y = y
@@ -1301,6 +1530,8 @@ impl RenderBackend for CudaBackend:
         true
 
     me present():
+        val timing_t0 = cuda_timing_start()
+        defer cuda_timing_end("present", timing_t0)
         if self.session.completion_unknown:
             self._quarantine_completion_unknown()
         if self.initialized and self.device_current and not self.completion_unknown:
@@ -1312,6 +1543,8 @@ impl RenderBackend for CudaBackend:
         self.read_pixels_with_source().pixels
 
     me read_pixels_with_source() -> Engine2DReadback:
+        val timing_t0 = cuda_timing_start()
+        defer cuda_timing_end("read_pixels_with_source", timing_t0)
         if self.session.completion_unknown:
             self._quarantine_completion_unknown()
         if self.completion_unknown:
@@ -1350,9 +1583,63 @@ impl RenderBackend for CudaBackend:
             val blank: [u32] = [0u32; self.w * self.h]
             return engine2d_readback(blank, "cpu_mirror")
         engine2d_readback([], "readback_failed")
+    me read_pixels_region(x: i32, y: i32, width: i32, height: i32) -> Engine2DReadback:
+        """Device region read: copy only the requested rows off the device.
+
+        The trait default reads the WHOLE framebuffer back (one interpreted
+        loop over every pixel) to crop a glyph-sized region; the host LCD text
+        composite asks for one region per glyph. Off-surface regions, and a
+        surface whose pixels currently live on the host mirror, keep the
+        default crop.
+        """
+        val timing_t0 = cuda_timing_start()
+        defer cuda_timing_end("read_pixels_region", timing_t0)
+        _cuda_region_readbacks = _cuda_region_readbacks + 1
+        val inside = (width > 0 and height > 0 and x >= 0 and y >= 0 and
+            _i64(x) + _i64(width) <= _i64(self.w) and _i64(y) + _i64(height) <= _i64(self.h))
+        if (not inside or not self.device_current or not self.initialized or
+                self.d_framebuffer <= 0 or self.completion_unknown or self.session.completion_unknown):
+            val full = self.read_pixels_with_source()
+            var cropped: [u32] = []
+            if full.pixels.len() == _i64(self.w) * _i64(self.h) and width > 0 and height > 0:
+                cropped = [0u32; _i64(width) * _i64(height)]
+                val c0 = if x < 0: 0 - x else: 0
+                val c1 = if x + width > self.w: self.w - x else: width
+                var row = 0
+                while row < height:
+                    val sy = y + row
+                    if c1 > c0 and sy >= 0 and sy < self.h:
+                        cropped.write_span(full.pixels, _i64(row) * _i64(width) + _i64(c0),
+                            _i64(sy) * _i64(self.w) + _i64(x + c0), _i64(c1 - c0))
+                    row = row + 1
+            return engine2d_readback_with_identity(cropped, full.source, full.backend_handle, full.device_identity)
+        if self.session.sync() != CUDA_SUCCESS:
+            self._quarantine_completion_unknown()
+            return engine2d_readback([], "completion_unknown")
+        val row_bytes = _i64(width) * 4
+        val region_bytes = row_bytes * _i64(height)
+        val host = cuda_backend_alloc(region_bytes)
+        if host == 0:
+            return engine2d_readback([], "readback_failed")
+        var row = 0
+        while row < height:
+            val src = self.d_framebuffer + ((_i64(y + row) * _i64(self.w)) + _i64(x)) * 4
+            if cuda_memcpy_dtoh(host + _i64(row) * row_bytes, src, row_bytes) != CUDA_SUCCESS:
+                cuda_backend_free(host, region_bytes)
+                return engine2d_readback([], "readback_failed")
+            row = row + 1
+        val pixels = _read_u32_pixels_from_host(host, width * height)
+        cuda_backend_free(host, region_bytes)
+        if self.cpu_fallback_used:
+            return engine2d_readback_with_identity(pixels, "cpu_fallback", 0, 0)
+        val device_identity = cuda_device_identity(self.session.device)
+        if device_identity <= 0:
+            return engine2d_readback([], "device_identity_unknown")
+        engine2d_readback_with_identity(pixels, "device_readback", self.d_framebuffer, device_identity)
     fn width() -> i32:
         self.w
     fn height() -> i32:
         self.h
 
-export cuda_2d_ptx_source, cuda_2d_ext_ptx_source, cuda_shared_session
+export cuda_2d_ptx_source, cuda_2d_ext_ptx_source, cuda_shared_session, cuda_region_readback_count
+export cuda_timing_enable, cuda_timing_reset, cuda_timing_table

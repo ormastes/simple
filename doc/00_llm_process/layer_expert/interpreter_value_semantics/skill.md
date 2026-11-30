@@ -47,3 +47,11 @@ matches only when the scope resolves the name to the bare class. Known gaps
 (`jit_pattern_same_name_class_identity_unchecked_2026_11_27`); the no-scope
 fallback accepts by source name
 (`interpreter_class_identity_no_scope_fallback_fail_open_2026_11_27`).
+
+## Desugared `+` (2026-12-01)
+
+`x.__plus_merge__(y)` is the frontend's typeless spelling of `x = x + y`.
+`eval_desugared_plus_merge` applies `eval_binop(Add)` (or `Type::__add__` for
+Object/Struct) and `store_place`s the result. Plain `a + b` on a class still
+has no `__add__` dispatch in `eval_binop` — a known gap. Bug:
+`doc/08_tracking/bug/hir_interp_desugared_merge_unresolved_2026-12-01.md`.

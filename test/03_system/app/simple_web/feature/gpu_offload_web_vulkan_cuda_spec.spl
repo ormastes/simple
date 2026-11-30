@@ -1,0 +1,148 @@
+# @req REQ-WEB-OFFLOAD-001 REQ-WEB-OFFLOAD-002 REQ-WEB-OFFLOAD-003
+# @cover src/app/html_layout_compare/parity_gate.spl 90%
+# @tag: system, simple_web, vulkan, cuda, cuda_vulkan, gpu_offload
+"""
+## Purpose and audience
+The Chrome vs Simple Web compare app (`src/app/html_layout_compare/main.spl`)
+scores Simple Web GPU lanes (vulkan, cuda, cuda_vulkan) against the CPU
+software oracle and Chrome goldens. This manual is for anyone reading its
+reports: it states when a GPU lane counts as exercised, when parity, the
+click-event check and the animation check fail, and when the app exits
+non-zero. Category: Testing.
+## Operator workflow
+bin/simple test test/03_system/app/simple_web/feature/gpu_offload_web_vulkan_cuda_spec.spl
+bin/simple run src/app/html_layout_compare/main.spl -- --compare-backends software,vulkan,cuda_vulkan --suite all
+## Compatibility and limitations
+The gate logic needs no GPU, so this spec runs on any host under the
+interpreter. Lanes that the host cannot run print as "not exercised"; they
+never pass silently. Chrome event/animation goldens are not captured yet, so
+`chrome_present` stays false for those suites.
+## Verification guidance and troubleshooting
+A RED here means the gate trusts a frame without device provenance, accepts an
+empty or short frame, accepts a frozen animation or a click with no repaint, or
+lets the app exit 0 after a failure.
+"""
+# @manual_section: primary
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use app.html_layout_compare.parity_gate.{
+    LaneProvenance, LaneVerdict,
+    gate_cpu_provenance, gate_unproven_provenance, gate_lane_verdict,
+    gate_lane_line, gate_lane_failure, gate_pixel_mismatches,
+    gate_gpu_vs_cpu_failure, gate_animation_failure, gate_event_failure,
+    gate_push_failure, gate_exit_code, gate_verdict_line
+}
+
+fn gpu_frame(backend: text, source: text, handle: i64, identity: i64, count: i64) -> LaneProvenance:
+    LaneProvenance(
+        backend: backend, resolved_backend: backend, source: source,
+        backend_handle: handle, device_identity: identity, pixel_count: count,
+        expected_pixel_count: 16, degraded: false
+    )
+
+fn solid(n: i64, color: u32) -> [u32]:
+    var px: [u32] = []
+    var i: i64 = 0
+    while i < n:
+        px.push(color)
+        i = i + 1
+    px
+
+describe "Simple Web GPU offload compare gate":
+    it "counts a GPU lane as exercised only with device readback provenance":
+        # @req REQ-WEB-OFFLOAD-001
+        step("A vulkan frame read back from the device with a live handle and device identity is exercised")
+        val ok = gate_lane_verdict(gpu_frame("vulkan", "device_readback", 77, 9, 16))
+        expect(ok.exercised).to_equal(true)
+        expect(gate_lane_line("v01", ok)).to_contain("exercised")
+        expect(gate_lane_failure("v01", ok, true)).to_equal("")
+
+        step("A cuda frame served by the CPU fallback is not exercised and fails when requested")
+        val fb = gate_lane_verdict(gpu_frame("cuda", "cpu_fallback", 0, 0, 16))
+        expect(fb.exercised).to_equal(false)
+        expect(gate_lane_line("v01", fb)).to_contain("not exercised")
+        expect(gate_lane_line("v01", fb)).to_contain("cpu_fallback")
+        expect(gate_lane_failure("v01", fb, true)).to_start_with("FAIL")
+
+        step("A device_readback claim with no backend handle or no device identity is not exercised")
+        expect(gate_lane_verdict(gpu_frame("vulkan", "device_readback", 0, 9, 16)).exercised).to_equal(false)
+        expect(gate_lane_verdict(gpu_frame("cuda_vulkan", "device_readback", 5, 0, 16)).exercised).to_equal(false)
+
+        step("A short or empty GPU frame is not exercised")
+        expect(gate_lane_verdict(gpu_frame("vulkan", "device_readback", 77, 9, 0)).exercised).to_equal(false)
+        expect(gate_lane_verdict(gpu_frame("vulkan", "device_readback", 77, 9, 15)).exercised).to_equal(false)
+
+        step("A degraded render and a pixel API with no readback record are not exercised")
+        val degraded = LaneProvenance(
+            backend: "vulkan", resolved_backend: "vulkan", source: "device_readback",
+            backend_handle: 77, device_identity: 9, pixel_count: 16,
+            expected_pixel_count: 16, degraded: true
+        )
+        expect(gate_lane_verdict(degraded).exercised).to_equal(false)
+        val no_api = gate_lane_verdict(gate_unproven_provenance("vulkan", "no_readback_api", 16, 16))
+        expect(no_api.exercised).to_equal(false)
+        expect(gate_lane_failure("ev01_scroll_120", no_api, true)).to_contain("no_readback_api")
+
+        step("The CPU oracle lane is exercised when its frame is full length")
+        expect(gate_lane_verdict(gate_cpu_provenance("software", 16, 16)).exercised).to_equal(true)
+        expect(gate_lane_verdict(gate_cpu_provenance("software", 0, 16)).exercised).to_equal(false)
+        step("A budget-degraded CPU oracle is not trusted")
+        var degraded_oracle = gate_cpu_provenance("software", 16, 16)
+        degraded_oracle.degraded = true
+        expect(gate_lane_verdict(degraded_oracle).exercised).to_equal(false)
+        expect(gate_lane_verdict(degraded_oracle).reason).to_equal("degraded_render")
+
+    it "requires exact GPU vs CPU parity and never matches an empty frame":
+        # @req REQ-WEB-OFFLOAD-002
+        step("Identical frames match exactly")
+        val cpu = solid(16, 0xFF112233u32)
+        expect(gate_pixel_mismatches(cpu, solid(16, 0xFF112233u32))).to_equal(0)
+        expect(gate_gpu_vs_cpu_failure("v01", "vulkan", cpu, solid(16, 0xFF112233u32))).to_equal("")
+
+        step("An empty or short GPU frame is a parity failure, not a 100% match")
+        expect(gate_pixel_mismatches(cpu, [])).to_equal(-1)
+        expect(gate_pixel_mismatches(cpu, solid(8, 0xFF112233u32))).to_equal(-1)
+        expect(gate_gpu_vs_cpu_failure("v01", "cuda", cpu, [])).to_start_with("FAIL")
+
+        step("A single differing pixel fails parity")
+        var off = solid(16, 0xFF112233u32)
+        off[3] = 0xFF112234u32
+        expect(gate_pixel_mismatches(cpu, off)).to_equal(1)
+        expect(gate_gpu_vs_cpu_failure("v01", "cuda_vulkan", cpu, off)).to_contain("1 pixel(s)")
+
+    it "fails a frozen animation and a click that does not repaint":
+        # @req REQ-WEB-OFFLOAD-003
+        step("anim01_keyframes: t = 0 is the reference; every later frame must differ from it")
+        expect(gate_animation_failure("vulkan", 0, 0)).to_equal("")
+        expect(gate_animation_failure("vulkan", 150, 420)).to_equal("")
+        expect(gate_animation_failure("vulkan", 150, 0)).to_contain("frozen")
+        expect(gate_animation_failure("software", 500, 0)).to_start_with("FAIL")
+
+        step("ev01_click_mutation: the click must change the frame and the GPU after-frame must equal the CPU after-frame")
+        val before = solid(16, 0xFF000000u32)
+        val after = solid(16, 0xFF00FF00u32)
+        expect(gate_event_failure("vulkan", before, after, after)).to_equal("")
+        expect(gate_event_failure("vulkan", before, before, before)).to_contain("did not change")
+        var gpu_after = solid(16, 0xFF00FF00u32)
+        gpu_after[0] = 0xFF00FE00u32
+        expect(gate_event_failure("cuda_vulkan", before, gpu_after, after)).to_contain("differ")
+        expect(gate_event_failure("cuda", before, [], after)).to_start_with("FAIL")
+
+    it "exits non-zero on any failure and states what was checked":
+        # @req REQ-WEB-OFFLOAD-001
+        step("No failures exits 0 with a PASS verdict")
+        var failures: [text] = []
+        failures = gate_push_failure(failures, "")
+        expect(gate_exit_code(failures)).to_equal(0)
+        expect(gate_verdict_line(6, 0, failures)).to_start_with("PASS")
+
+        step("One not-exercised requested lane makes the run exit 1 with a FAIL verdict")
+        val fb = gate_lane_verdict(gpu_frame("cuda", "cpu_fallback", 0, 0, 16))
+        failures = gate_push_failure(failures, gate_lane_failure("v01", fb, true))
+        expect(failures.len()).to_equal(1)
+        expect(gate_exit_code(failures)).to_equal(1)
+        expect(gate_verdict_line(6, 1, failures)).to_start_with("FAIL")
+
+        step("A run that checked nothing is an error, never a pass")
+        expect(gate_verdict_line(0, 0, [])).to_start_with("ERROR")

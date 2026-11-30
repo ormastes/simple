@@ -690,3 +690,346 @@ Sites that carry a `recover=` sha lead each tier.
 
 Verified removable on release today: **0**. Every release-branch fix is either
 recorded as verification-pending or gated on a pre-fix binary being superseded.
+
+## Status — 2026-11-30 evening (P4 lane: run 12 result, hand compiles, run 13 resume)
+
+Continues "Status — 2026-11-30 (P4 lane, in progress)" above. Producer is still
+P3a (`480241e1fa8d…`, pure Simple), and the tree is still frozen `be698e8279c`
+plus the lane patch. Every P4 object comes from P3a. The Rust seed is used once,
+as an interpreter for the hand packager, and that step is labelled
+**Rust seed interpreter, diagnostic**. It produces no P4 object.
+
+**Measured** means read from a log, ledger, kernel log or `time -v` in lane
+`/home/yoon/dev/p4-lane-20261130`. **Inferred** means reasoned from those, and
+not observed.
+
+### Run 12 (12:03–18:18)
+
+Measured:
+
+- **Worker 1** (owner 0/2) sealed its share at 15:30 with `claimed=2113`:
+  2,105 PASS and 8 FAILED. Six of the failures were the skip list as intended
+  (`engine2d.engine` and five SPIR-V blob modules). Two were genuine P3a MIR
+  failures:
+  - `lifecycle_journal_v1`: `p3a_unit_comparison_no_operator_impl_2026-11-30`.
+  - `os.compositor.host_compositor_core`: `incompatible native trait object
+    signature … blit_pixels parameter 5 … expected=array[222180223077425]
+    actual=array[3]`; see `native_trait_array_size_key_prints_option_word_2026-11-30`,
+    fixed on release by #13032.
+  MIR ran 12:43–15:30, 66 batches. Peak worker RSS was 72.0 GB (batch 65), up
+  from a 47 GB baseline.
+- **Worker 2** (owner 1/2) was killed at 18:18:49 by the lane's own memguard
+  (host MemAvailable 2 GB), at 1,501 of its 2,112 modules. The cause was the
+  lane's own error: orphaned hand-compile scopes, see
+  `lane_queue_unit_stop_leaves_systemd_run_scope_children_2026-11-30`.
+  **Lesson: stopping a queue unit does not stop its `systemd-run --scope`
+  children. Stop the scope.**
+- Kept: the object cache and `build_cache.sdn` (3,302 rows from both workers).
+  Worker 2's 1,504 claims got no ledger terminals.
+
+### Hand compiles by P3a
+
+Each module was compiled by P3a on the positional per-file route
+(`native-build <file> --profile=prod --release --strip --mode one-binary`), in
+the hand-compile tree `/home/yoon/dev/simple-p4-spabtest-20261130`, which is
+frozen + lane patch + tagged backports. Settings: `SIMPLE_FRONTEND_SPAB=0`, and
+each compile in its own `MemoryMax` scope. The final link of each per-file
+build fails on `__simple_main`, which is expected because a library module has
+no main. The objects are stored anyway.
+
+| Module | Route / workaround | Measured result |
+|---|---|---|
+| `lifecycle_journal_v1` | per-file, backport of `ce78c7d700d` | 7 objects, module init symbol defined |
+| `host_compositor_core` | **"HIR cache off + whole-program, SPIR-V skipped"**: `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 SIMPLE_HIR_CACHE=0` + `SIMPLE_ICE_SKIP_MODULES` for the six SPIR-V modules. No source change. | 2,242 s, peak 15.0 GiB, 441 objects, 0 trait-signature errors |
+| `engine2d.engine`, `engine2d.backend_vulkan` | produced by the same compositor build | engine object 934 KB, 718 defined symbols |
+| `shadow_rect_spirv` / `affine_coverage_spirv` / `font_spirv` / `spirv_raster_blobs` | per-file, 30G cap | peaks 11.4 / 18.1 / 19.7 / 28.4 GiB; objects stored |
+| `gradient_layer_spirv`, `glass_material_spirv` | per-file, 30G cap | cgroup OOM at the 30G (GiB) cap, no object; re-run under 60G (below) |
+
+Further compile facts:
+
+- The per-file route with `SIMPLE_HIR_CACHE=0` alone is refused: "HIR
+  sharding is disabled". The whole-program build with the HIR cache off and
+  without the skip list hit a cgroup OOM at 30 GB, because its 513-module
+  closure pulls in the SPIR-V modules.
+- Inferred: the compositor workaround works because both the trait side and
+  the impl side are lowered fresh in one process, so neither side is decoded
+  from a provider. The real fix is #13032.
+- SPIR-V memory: `p3a_spirv_blob_module_compile_peak_rss_12_to_30gb_2026-11-30`.
+  Peak RSS is 135–255 MB per KB of source, and it is not a function of
+  source size alone.
+
+### Run 13 (resume, launched 18:36)
+
+Run 13 is a resume, not a restart. It has the same tree and build root, 1 MIR
+shard, and `SIMPLE_MIR_SHARD_ONLY_PATHS` set to 676 snapshot-absolute paths:
+the 643 modules no worker claimed, plus 33 of worker 2's claims that have no
+object row.
+
+Measured:
+
+- The restriction is honoured. The ledger inventory is the full 4,225
+  modules, but every claim maps exactly to `only_paths.txt`: 108 of 108 at
+  19:15, checked by exact module name.
+- The progress line still prints `total=4225`. Its `done` counter includes
+  the excluded modules.
+- About 1.6 min per 32-module batch, with peak worker RSS 45–48 GB.
+- One genuine P3a MIR failure:
+  `lib.nogc_async_mut.container.pure_adapter_v1`. See
+  `p3a_untyped_option_local_method_unresolved_2026-11-30`, fixed on release
+  by `83f01779b32`, which is backported in the hand tree.
+
+Run 13 ended at 19:56 (measured): `[mir-shard] owner=0/1@0 status=FAILED exit=1
+claimed=676 finished=true`. That was 21 batches in 45 minutes, peak worker RSS
+46.2 GB. The aggregate reports `failed_modules=3550`: the 3,549 excluded
+modules plus `pure_adapter_v1`. So the pool's link step is blocked, as
+expected, and P4 is linked by hand.
+
+`build_cache.sdn` grew from 3,302 to 3,857 rows, which is exactly the 555
+modules the log reports as `uncached` codegen. The other 121 of the 676
+modules have no row. Each was classified two ways: by its top-level
+declarations, and by a binary search of all 4,164 pool objects for its dotted
+symbol prefix. Pool objects name symbols `<module>.<item>` and have no
+module-init symbol.
+
+| Class | Count | Evidence (measured) |
+|---|---|---|
+| Facade | 103 | only `use` / `export` / `mod` lines and docstrings; no `fn` or declaration |
+| Objectless types | 17 | trait signatures, structs, enums, `extern` blocks, a class with no methods, and the `MirTextCodegen` trait, which has 48 default bodies. No object defines or references any of their symbols. |
+| Real gap | 1 | `pure_adapter_v1`: one object references it; it is in the hand-compile queue |
+
+Inferred, to be confirmed by the hand link: none of the 120 non-gap modules
+needs an object.
+
+
+### Hand-link recipe
+
+P3a cannot package library units itself: the lambda text-param miscompile
+that failed P3b packaging also hits here. So P4 is packaged and linked by
+hand. Scripts are in `<lane>/handlink/`.
+
+1. `merge_rows.sh <work>`: the pool's `build_cache.sdn` plus one row per
+   hand-compiled module. Hand rows keep their object paths; their source paths
+   are rewritten to the run-12 snapshot root.
+2. `run_handpkg.sh <work>`: `p4_hand_packager.spl` (from the P3b lane),
+   interpreted by the interim Rust seed. **Rust seed interpreter,
+   diagnostic.** It writes the `libsimple-*.so` units and `plan.txt`. Every
+   object it packages was produced by P3a.
+3. `hand_link.sh <work>/plan.txt <work>/out/simple`: clang + lld. The link
+   command follows P3a's own `simple.link-command.txt`, and the runtime
+   objects are P3a's `simple-rt-objcache`.
+
+Rehearsal on the partial pool (measured, 17:54): packager rc=0 in about 8 min
+under 16G (`units=4 entry_objects=2 inits=436 retained=1173`). The link
+failed with `undefined reference` errors. Correction (2026-11-30 21:00): lld
+stops at 20 errors by default, so the rehearsal saw only the first 20, all
+module symbols. The full list is in the section below.
+
+### Remaining work at 20:35 (measured state)
+
+- `pure_adapter_v1` was compiled by P3a on the compositor's whole-program
+  route (HIR cache off, SPIR-V skip list, 30G): measured 1,563 s, peak 10.9 GiB,
+  525 objects, 0 MIR failures, module object stored. The per-file route was too
+  slow for its 346-file closure: about 19 s per module, so it would have
+  exceeded the 3,600 s timeout. It was stopped together with its scope.
+- `glass_material_spirv` and `gradient_layer_spirv` come next, one at a time
+  under 60G, each gated on MemAvailable >= 100 GB.
+- Then `merge_rows.sh`, the hand packager, `hand_link.sh`, and the sanity
+  checks: `--version`, hello, and a small `test` run that must report
+  `executed>0 failed=0`; then record the sha256.
+- After that, P3b is released.
+
+
+## Status — 2026-11-30 night (P4 lane: hand link, K1 binding, runtime symbols)
+
+Continues the evening section. The producer is still P3a (`480241e1…`); the
+hand tree carries tagged `@workaround` backports only, and nothing on release
+changes. "Measured" and "inferred" are used as in the sections above.
+
+### Last hand compiles (measured)
+
+| Module | Route | Result |
+|---|---|---|
+| `backend_vulkan_glass_material_spirv` | per-file, 60G cap, gate MemAvailable >= 100 GB | 213 s, peak 57.8 GiB, object stored |
+| `backend_vulkan_gradient_layer_spirv` | same | 141 s, peak 33.9 GiB, object stored |
+| `app.orchestrator.host_identity_profile_template_v2` | whole-program, HIR cache off, skip list; tagged import workaround for `p3a_rti_004_nominal_type_through_unbraced_pub_use_reexport_2026-11-30` | 172 s, peak 2.1 GiB, 91 objects, both missing symbols defined |
+
+`host_identity_profile_template_v2` was a real gap: a run-12 worker-2 MIR
+failure (E-RTI-004) that was never sealed, because worker 2 died before it
+wrote terminals. It was then excluded from run 13 as a presumed objectless
+module. The archived run-12 log has no other unhandled MIR failure. In the
+full link the only Simple-module symbols left undefined were its two
+functions, so none of the 120 other no-row modules was a gap.
+
+Merged rows: 3,867 (3,857 pool + 10 hand). Hand packager (**Rust seed
+interpreter, diagnostic**): rc=0 in about 13 min, `units=4 entry_objects=2
+inits=581 retained=1644`.
+
+### First full link (measured)
+
+With `-Wl,--error-limit=0`, the executable link reports 283 undefined
+references from the staged `.so` units. The units themselves are linked with
+`--allow-shlib-undefined` (`library_unit_dynlib_link_flags_v1`); the
+executable is not.
+
+- 2 Simple-module symbols (`host_identity_profile_template_v2`, above).
+- 238 `rt_*`. The core-C bundle (P3a's 48 `simple-rt-objcache` objects plus
+  the primitive archive, the same set the P3 hand link used) defines none of
+  them. Classification (`handlink/final/rt_classification.txt` in the lane):
+  - 17 are baremetal C only (`src/runtime/startup/baremetal/`);
+  - 6 `rt_retained_private_credential_*` have Linux C source in
+    `src/runtime/runtime_retained_private_credential_v1.c`, but that file is in
+    no core-C bundle source list, frozen or release;
+  - 3 are pure-Simple runtime functions in `src/runtime/simple_core/`
+    (`rt_term_poll`, `rt_term_read_timeout`, `rt_write_u32s_strided_to_raw`)
+    that this route does not link;
+  - 212 have no C source in the tree: vulkan 66, metal 34, the 33 seed Rust
+    CLI handlers `rt_cli_*` (the bare `rt_cli` has baremetal C only and is counted in the 17; the second link below groups all 34, `rt_cli` + 33 `rt_cli_*`), winit 10, oneapi 10, intel 10, arm 8, mmio 5,
+    engine2d 5, cuda 4, webgpu 3, virtio 5, and a hosted tail (`rt_mlock`,
+    `rt_munlock`, `rt_msync_flags`, `rt_madvise_raw`, `rt_compile_to_native*`,
+    `rt_font_load_array`, `rt_gui_blend_span8`, `rt_cpu_arch_name`, …).
+- 43 platform externs: `sd_bus_*` (31), `pmm_*` (6), Win32 (`HeapAlloc`,
+  `HeapFree`, `GetProcessHeap`, `GetModuleFileNameW`,
+  `UpdateProcThreadAttribute`), and `simpleos_syscall`.
+
+`libsimple_native_all.a` from the Stage 2 runtime path would cover 135 of the
+283. It was **not** used: it is the Rust runtime, and its `rt_cli_*` are
+seed-delegating.
+
+### K1 composition (measured; wrapper cause filed)
+
+A **diagnostic probe**, not the product, linked with `--allow-shlib-undefined`
+on the executable. It loaded, but every command, `--version` included, exited
+1 with `PLUG-E-K1-POLICY: binary composition does not match requested policy`.
+The P4 build cache holds the fail-closed stub
+`src/compiler/80.driver/bootstrap_k1_selected.spl` (policy `"unselected"`) and
+zero rows under `src/compositions/`. The wrapper cause is
+`build_phase3_phase4_p4_commands_bind_no_k1_composition_2026-11-30`, now fixed
+on release by PR #13138 (`08a12e572cc`).
+
+Lane fix, coordinator decision (a). P3a compiles
+`src/compositions/kernel_llvm_cranelift/compiler/driver/bootstrap_k1_selected.spl`
+(the K1 that P3a itself was built with) in the hand tree. The entry is a
+lane-only, untracked file that imports `compiler.driver.bootstrap_k1_selected`,
+with the K1 root first, as in the P3 command. The build is whole-program with
+the HIR cache off and a closure of 1,209 modules. It took 5,027 s, peaked at
+21.3 GiB and produced 1,108 objects. Its own test binary prints
+`llvm-cranelift`.
+
+Two earlier attempts failed, and both are recorded in the lane notes.
+
+- **Stopped build left ICE attributions.** A whole-program build that is
+  stopped leaves "worker died" ICE attributions in its cache directory. A
+  relaunch must use a fresh label.
+- **Large skip list aborted the build.** A MIR skip list covering every
+  already-pooled module empties whole-program batches, and `empty mir_modules`
+  then aborts the build.
+
+P3a names the composition's symbols
+`compositions.kernel_llvm_cranelift.compiler.driver.bootstrap_k1_selected.*`.
+P4 callers reference `compiler.driver.bootstrap_k1_selected.*`. This is filed
+as `p3a_k1_composition_symbols_keep_composition_path_prefix_2026-11-30`.
+
+`handlink/merge_k1.sh` (tagged workaround) does four things:
+
+1. It drops the stub row.
+2. It adds the composition row under the stub's snapshot path.
+3. It adds only the K1-closure rows that have no pool or hand row. There are
+   27 of them, including `static_backend_{cranelift,interpreter,llvm}_port`,
+   `static_backend_cranelift_jit_lane`, `driver_bootstrap`, and the
+   cranelift and interpreter adapters.
+4. It copies each added object and renames six symbols with `llvm-objcopy-23
+   --redefine-syms`. Only symbol names change, not code.
+
+The six renamed symbols are `bootstrap_compile_context_to_native_local`,
+`bootstrap_compile_to_native_local`, `install_selected_k1_backend_table_v1`,
+`selected_k1_backend_policy_v1`, `selected_k1_backend_table_diagnostic_v1` and
+`selected_k1_backend_table_v1`. Each goes from the `compositions.…` prefix to
+`compiler.driver.bootstrap_k1_selected.`.
+
+Existing pool objects are reused. The merged cache is recorded as having 3,895 rows (note: arithmetic from `3,867 - 1 + 1 + 27` above yields `3,894`; the 1-row difference vs `3,895` is unresolved against the offline lane log).
+
+Executable link policy, coordinator decision, narrow (b):
+`--allow-shlib-undefined` is allowed on the executable only when both of
+these hold:
+
+- zero Simple-module symbols are unresolved;
+- zero unresolved `rt_*` symbols are ones the C runtime should provide.
+
+The remainder must be platform externs that are unreachable on Linux. The
+exact list goes into the link log.
+
+### Second full link (measured, 2026-12-01 00:0x)
+
+The hand packager (**Rust seed interpreter, diagnostic**) ran on the
+3,895 rows with rc=0: `units=4 inits=583 retained=1722`. One extra object went
+into the link. It is `runtime_retained_private_credential_v1.c`, compiled with
+clang using the core-C flags of `runtime_compiler.spl`. It is filed as
+`core_c_bundle_omits_retained_private_credential_runtime_2026-11-30`.
+
+**Strict link** (no `--allow-shlib-undefined`): rc=1 with 275 undefined
+references.
+
+- **Simple-module symbols: 0.**
+- **Symbols that core-C defines: 0.** The credential six are resolved.
+- The remainder is classified in the lane, in `handlink/final2/strict/rt_class2.txt`:
+
+| Class | Count | Disposition |
+|---|---|---|
+| GPU/platform Rust-only (vulkan, metal, winit, oneapi, intel, arm, mmio, engine2d, cuda, webgpu, virtio) | 163 | may stay unresolved |
+| baremetal C only (`rt_hlt`, `rt_lgdt`, `rt_port_*`, `rt_*_msr`, …) | 15 | may stay unresolved |
+| `sd_bus_*` 31, `pmm_*` 6, Win32 4, `UpdateProcThreadAttribute`, `simpleos_syscall` | 43 | may stay unresolved |
+| `rt_cli` + 33 `rt_cli_*` (seed Rust CLI handlers) | 34 | full-CLI qualification **blocker** |
+| hosted, no core-C owner (`rt_mlock`, `rt_compile_to_native*`, …) | 13 | **blocker** |
+| `simple_core` only (`rt_term_poll`, `rt_term_read_timeout`, `rt_write_u32s_strided_to_raw`) | 3 | **blocker**; no C twin added |
+| platform/hardware, coordinator-approved 00:2x: `rt_dma_bytes_to_array`, `rt_ghdl_verify_return_zero_contract`, `rt_ghdl_verify_vhdl_constraints`, `rt_opengl_get_last_error` | 4 | may stay unresolved |
+
+`rt_class2.txt` still labels the 4 approved symbols `UNAPPROVED_*`; the
+approval is recorded in the lane at `LANE_NOTES.txt` 00:14.
+The exact allow list, all 275 names, is `handlink/final2/strict/rt_class2.txt`
+for the `rt_*` names and `strict/undef_names.txt` for the rest. It is the
+`--allow-shlib-undefined` scope of this link (tagged workaround).
+
+The blockers are filed as
+`full_cli_unresolved_rt_cli_and_hosted_runtime_symbols_2026-11-30`, with the
+exact symbol lists. That doc also gives the measured ABI reason why P3a's
+`simple_core` objects cannot join a core-C link.
+
+**Allow-shlib link** (tagged workaround, narrow (b)): rc=0.
+
+| Artifact | sha256 |
+|---|---|
+| `p4-lane-20261130/handlink/final2/rel/simple` | `0a54f2dceaa0750736108a4ad09e73c7346f9645977f8ea84758b1501c4efca7` |
+| `lib/libsimple-app.so` | `29b998a2bf2e49696b7946607075a77b802962c2251c565c5203388a1a6e4f76` |
+| `lib/libsimple-compiler.so` | `f97a2f444531d7e571a8d774f231d78394764004843b1fbe5ec275fc9b3d6382` |
+| `lib/libsimple-compiler-common.so` | `9fbd0196725ef1aadfab36cbfca75807f8795267dd5a9a1cb70ff8efb748cb90` |
+| `lib/libsimple-std.so` | `849e5277f03bb5f9d9854dcb67e2521afaf8b8410119b0158eab652dadb19b40` |
+
+### Sanity (measured)
+
+| Check | Result |
+|---|---|
+| `--version` | rc=0, `Simple v1.0.0-rc.1`, **no PLUG-E-K1-POLICY** |
+| hello (`print "hello from p4"`) | rc=0, prints `hello from p4` |
+| `run` of a small program | **fails**: `var u = 0; val k = 2; u = u + k` gives `unresolved method call: merge (receiver kind i64)` |
+| `test` of a 2-`it` spec | **fails**: `executed=1 passed=0 failed=1`, `Interpret error in app.test_runner_new.test_db_lane_main: invalid operands for <=` |
+
+These `run` forms pass: `t = t + 5`, `val c = a + b`, `u += i`, a `while`
+counter, and `for` with `print`. The test failure is not an unresolved
+`rt_cli_*` symbol. The failures are filed as
+`hir_interpreter_no_merge_arm_for_desugared_scalar_add_2026-12-01`.
+
+It is a **source bug, not a P3a miscompile**. Three producers were measured:
+
+- P3a `native-build` of the reducer prints `u=2`;
+- the Rust seed `run` (diagnostic) prints `u=2`;
+- only the pure-Simple HIR interpreter fails.
+
+The mechanism: `collection_desugar` Pattern B turns `u = u + k` (an
+identifier addend) into `u.merge(k)`. MIR lowers scalar `merge`, but the HIR
+interpreter backend has no `merge` arm. The `<=` failure under `test` is not
+yet triaged.
+
+**The P4 is a diagnostic binary, not released** (coordinator decision (a)).
+`P4_RELEASED` is not written; the sha256 sums above are recorded as
+diagnostic only. The coordinator releases P3b directly, since P3b does not
+consume P4.

@@ -2378,6 +2378,14 @@ RuntimeValue rt_mmio_write_u16(RuntimeValue, RuntimeValue)
 RuntimeValue rt_mmio_write_u32(RuntimeValue, RuntimeValue)
     __attribute__((alias("rt_mmio_write_u32_real")));
 
+RuntimeValue rt_volatile_read_u8_real(RuntimeValue addr)
+{
+    return (RuntimeValue)(uint32_t)*(volatile uint8_t *)(uintptr_t)(uint32_t)addr;
+}
+
+RuntimeValue rt_volatile_read_u8(RuntimeValue)
+    __attribute__((alias("rt_volatile_read_u8_real")));
+
 /* --- CPU: real x86_32 implementations --- */
 
 RuntimeValue rt_hlt_real(void)

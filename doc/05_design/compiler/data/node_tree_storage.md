@@ -373,6 +373,126 @@ shared read-only by every MIR shard worker, instead of N decoded copies.
    lowering wall time within 2 %. Expect the interpreter lane to repeat the
    §7.1 lesson (decode/restore cost dominates); measure it, do not assume.
 
+### 7.6 Container wiring pass of 2026-11-28: open items
+
+Recorded by the container-wire lane (`work/container-wire-20261128`). Measured on
+the Rust seed `simple-local-20261128f.exe`, interpreter lane, Windows.
+
+**P8, cold function metadata: option (b) chosen 2026-11-28, landed in #12925.** Before
+P8 the four cold fields were not `Option`s. On `HirFunction` (`20.hir/hir_definitions.spl`) and
+`MirFunction` they were desugared to `has_x: bool` plus a full struct value
+(`export_attr`, `driver_manifest_attr`, `vhdl_metadata`); only
+`verification_contract` was `HirContractBlock?`. Both are value types that are
+serialized into HIR/MIR blobs and cross process boundaries (shard workers, native
+cache). At `4a0811e50b3`, `vhdl_metadata` is named in 77 source lines over 33
+files (29 constructors) and in 172 test files; `verification_contract` in 37
+lines over 25 files (22 constructors) and 65 test files. "Wire to `sparse_hash`
+behind the latch" therefore cannot keep its acceptance (value and presence
+parity, identical MIR dump) without one of:
+
+- **(a) Side table keyed by function id, rebuilt on blob load.** The fields leave
+  the struct; a process table `symbol id -> record` holds them; the blob codec
+  writes the record next to the function and re-inserts it on load. Cost: every
+  constructor and reader changes (about 50 source sites and up to 172 + 65 test
+  files that build the structs by field name); the table is process state, so
+  every path that copies, clones or ships a function (JIT clone, shard worker,
+  cache hit) must carry it or values are silently lost; symbol ids must be unique
+  across the modules alive in one process. Saving: the three default structs per
+  function, only while the store is on.
+- **(b) Compact sparse record inside the serialized value.** One field
+  `cold: FunctionColdAttrsV1?` (`None` for almost every function) replaces the
+  seven `has_x` / value fields; readers go through four accessors that answer the
+  default when it is `None`. Cost: the same constructor and reader edits as (a),
+  but no process state, no codec side channel and no lifetime rule, so parity is
+  local to the struct. Saving: the same default structs, always, with no config.
+  It is not a config-selected placement, so `compiler_function_attrs_v1.sdn`
+  would describe the layout rather than select it.
+
+Either way the test-file churn is the real cost, and most of those files belong
+to other lanes. A zero-churn first step exists and proves nothing about
+switching: build the default `VhdlHardwareMetadata` / `ExportAttr` /
+`DriverManifestAttr` once and share it, if the three types are never mutated in
+place (unverified).
+
+**Owner decision (2026-11-28): option (b)**, the compact optional record
+`cold: FunctionColdAttrsV1?` inside `HirFunction` / `MirFunction`, with the four
+default-answering accessors. Option (a) is not pursued: its process side table is
+the silent-loss risk named above. It landed in #12925 (`20.hir/function_cold_attrs_v1.spl`:
+`cold_with_*_v1` writers, `cold_has_*_v1` / `cold_*_v1` readers).
+
+**BLOCKED: native-lane measurement.** No native lane exists on the Windows dev
+host. `C:/dev/keep/p3/bin/simple.exe` and `p4/bin/simple.exe` are Rust seeds (they
+print the seed banner), `bin/release/x86_64-pc-windows-msvc/` holds only the MCP
+servers, and the seed's `compile --native` rejects any program that pulls the
+stdlib ("25 function(s) contain constructs that require the interpreter"). The
+remaining AST attributes (7.4), the pointer layouts (`array_ptr` / `hash_ptr`,
+still `TODO(node-attr-pointer-layouts)` in `attribute_schema_v1.spl`) and the
+`.sprof` -> static selection -> runtime switch join wait on it, per the owner
+decision of 2026-11-28 (measure native before applying more attributes).
+
+**Off-path peak RSS of the collection sites: resolved by the seed `use lazy` fix
+(#12957).** On the 28f seed, which loaded `use lazy` modules eagerly, the sites
+cost +9 MB on a MIR lowering probe (1312-1313 MB -> 1321-1325 MB) and +14 MB on
+loading the driver closure (2009-2010 MB -> 2024 MB) with
+`SIMPLE_COLLECTION_POLICY_SDN` unset. Re-measured on the lazy-deferring seed
+`simple-local-20261130-lazy5` against base `9d5986d4d96`, same fixtures, base and
+lane alternated, peak working set:
+
+| probe | pair | base | lane | delta |
+|---|---|---|---|---|
+| MIR lowering (`p7_mir_off.spl`) | 1 | 1295.3 MB | 1297.9 MB | +2.6 MB |
+| MIR lowering | 2 | 1296.6 MB | 1297.2 MB | +0.6 MB |
+| MIR lowering | 3 | 1294.9 MB | 1296.9 MB | +2.0 MB |
+| driver closure (`CompilerDriver.create`) | 1 | 2022.0 MB | 1994.3 MB | -27.7 MB |
+| driver closure | 2 | 2021.0 MB | 1997.5 MB | -23.5 MB |
+| MIR lowering, seed `argfast` (#13074) | 1 | 1295.3 MB | 1296.3 MB | +1.0 MB |
+
+MIR output is identical on every run (24 functions, 40814 bytes, same hash, 0
+errors). The MIR residue is within 1-3 MB; the driver closure is lower on the
+lane, not higher. `AdaptiveMap` stays at these sites. The box ran another
+session's 22 GB native build during these runs, so Windows may have trimmed
+working sets; treat single-MB differences as noise.
+
+**Seed perf issue, fixed: about 18x interpreter CPU from seed commit
+`3f3f306e454`, fixed by #13074.** That commit's option-shape pre-check cloned its
+scope map on every scope. It is not the arg-once change (#12941); the bisect below
+first pointed at the arg-once seed only because `argonce3` was built after
+`3f3f306e454`. Base `9d5986d4d96`, MIR probe, one run per seed, same box (CPU
+load 21 %, about 42 GB free, 13-14 `simple` processes):
+
+| seed | CPU | wall | peak RSS |
+|---|---|---|---|
+| `simple-local-20261128f` (before `3f3f306e454`) | 61 s | 69 s | 1319.7 MB |
+| `simple-local-20261130-argonce3` (after) | 1082 s | 1104 s | 1295.6 MB |
+| `simple-local-20261130-lazy5` (after, with use-lazy) | 541-1063 s | 550-1077 s | 1294.9-1296.6 MB |
+
+The probe body itself is unchanged (HIR 12 s, MIR 5 s on every seed); the extra
+time is outside it. The fixed seed `simple-local-20261130-argfast` (use-lazy,
+arg-once and #13074) runs the probe in about 34 s CPU. The RSS tables above were
+taken on lazy5: same code, only slower, so they stand; the driver-probe CPU
+numbers from those runs are not comparable across rows.
+**Open seed issue: generic call rejected in `lower_module_transient_scoped`.** On the
+lazy5 and argfast seeds, base `9d5986d4d96` fails the semantic check at
+`50.mir/_MirLowering/module_lowering.spl:3070`: "ambiguous call to
+`transient_heap_promote_v1`: argument of class `MirModule` selects none of the
+overloads" (there is a single generic `fn transient_heap_promote_v1<T>`). 28f
+accepts it. This is base code, not this lane, and it fails the arena-reclaiming
+example of `mir_extern_fn_symbols_site_spec` on those seeds (3/3 on 28f, 2/3 on
+argfast).
+
+**Selected-site cost, interpreter lane (after the rework).** Microseconds per
+operation, 8 and 300 entries, i64 keys / text keys, over three runs (one before
+and two after the rebase onto `3769c620614`; the box ran 20-25 other `simple`
+processes): builtin Dict 8-11 / 8-11; linear 146-563 / 189-470; hash 296-351 /
+816-1002; ordered 840-2104 / 977-2888. A fourth run under heavier load measured
+about 2x these (hash text 1718-1825, ordered text up to 5087) and is not used.
+A selected site is 20x to 300x slower than the Dict on this lane, so selection
+is for experiments until a native lane measures it.
+
+**Expression switch after the rework.** Default-off read loop: 133.6 us per read
+on base, 131.8 us with the switch extracted (median of 5 alternating pairs);
+peak RSS 254-256 MB on both.
+
 ## 8. Non-goals and risks
 
 - No per-node futures, no locks (repo rule: immutable values, CAS, messages).

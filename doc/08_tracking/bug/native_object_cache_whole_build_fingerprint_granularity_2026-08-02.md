@@ -203,3 +203,32 @@ Skipped from this row-order pass: primary file/fix surface is the Rust seed
 (`src/compiler_rust/**`) or otherwise not exercisable/fixable from this
 pure-Simple, non-Codex lane within the triage budget. Not reproduced or
 re-diagnosed this pass; left OPEN as-is.
+
+## 2026-11-30 (lane p3-w2, base `3c31accdba0`) — CLOSED: the two-level key landed
+
+The "Required safe fix" above is in source. `compile_to_native`
+(`src/compiler/80.driver/driver_aot_native_output.spl:2711`) keeps
+`cache_scope_root = base_cache_scope_root` — no `sources-{fingerprint}`
+partition; the closure digest is only `closure-comparison-only=` receipt
+metadata. Every hit is admitted by the per-module complete witness (own MIR
+identity, ordered dependency interface digests, resolutions, external
+layouts, config, provider), `decision-authority=per-module-complete-witness`.
+The witness compiler identity is `native_build_object_producer_identity`,
+which drops the cwd tree hash in linked AOT workers (`8d4b4838af2`). The
+canary script was already promoted to expect exactly 2/3 hits.
+
+Verified with `C:/dev/keep/seeds/simple-local-20261127l.exe test <spec>`:
+
+| spec | result |
+|---|---|
+| `test/03_system/app/compiler/feature/native_module_cache_invalidation_spec.spl` (behavioural witness: body-only dependency edit preserves the consumer, signature/layout/resolution edits invalidate) | 10/10 |
+| `test/01_unit/compiler/driver/native_object_producer_identity_spec.spl` | 16/16 |
+| `test/01_unit/compiler/driver/native_module_cross_revision_cache_root_spec.spl` | 1/1 (was 0/1: stale `provider_identity` oracle, refreshed) |
+| `test/01_unit/compiler/driver/native_cache_granularity_contract_spec.spl` | 3/3 (was 2/3: stale `_driver_native_capsule_result_bytes_impl_v1` oracle, refreshed) |
+
+Residual by design, not this defect: interpreted/JIT producers (and any
+process that is not a linked AOT worker) still fold the `src/compiler` +
+`src/lib` tree hash into the producer identity, because there the tree IS the
+producer. The interpreted-seed lane this row was originally measured on
+therefore still refreshes the whole scope after a compiler edit. Not run: the
+canary script (needs native builds, refused on this host).

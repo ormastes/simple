@@ -567,3 +567,24 @@ v1.0.0-rc.1):
 - No source change made: applying a LUT to src/lib/common/ctype.spl remains
   explicitly forbidden by this tracker; the throughput comparison stays open
   (out of scope for the attempting lane).
+
+## 2026-11-30 p3-w3 lane — pure-Simple range-check rewrite measured, no gain (still OPEN)
+
+Windows x86_64, seed `C:/dev/keep/seeds/simple-local-20261127l.exe`,
+`SIMPLE_EXECUTION_MODE=interpreter` (default `run` JITs this loop in under
+0.1 s CPU, so the interpreter is forced). CPU = process `TotalProcessorTime`
+(PowerShell; no child processes were spawned). Loop: 3000 x 128 chars, two
+predicate calls per char; zero-iteration baseline 0.11 s.
+
+| variant | CPU s (3 alternating runs) |
+|---|---|
+| current `space` + `alpha` | 8.14 / 8.50 / 7.98 |
+| `space` = `ch == 32 or (ch >= 9 and ch <= 13)`, `alpha` = `(ch \| 32)` in 97..122 | 9.14 / 8.81 / 8.59 |
+| current (second set) | 8.03 / 9.09 / 8.39 |
+| `space` rewrite only | 8.08 / 10.48 / 8.33 |
+
+Checksums are identical (174000) in every run. Neither rewrite is a
+reproducible gain: per-call interpreter overhead dominates the predicate
+body. `src/lib/common/ctype.spl` is left unchanged. Native AOT measurement is
+still pending (no native lane on this host), and the open work is still
+backend static-data and branch codegen, as recorded above.

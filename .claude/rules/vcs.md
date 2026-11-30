@@ -398,7 +398,9 @@ prefetches its blobs in one batch. The extended job runs it too (`--range`, in t
 (since 2026-09-27 every non-required PR workflow triggers only on the
 `labeled` event and runs only for `ci:full`, so a plain PR push starts just
 "Required Gates" and the admission broker; see `doc/07_guide/infra/vcs/pr_landing_timing_race.md`
-§ "PR-path CI is required checks only"), including the FROZEN
+§ "PR-path CI is required checks only"; enforced since 2026-11-30 by
+`check-pr-workflow-label-gate.shs`, row `local-pr-workflow-label-gate`, after
+13 workflows had drifted back to plain `pull_request`), including the FROZEN
 rt-dual comparison so main's own single-lane debt stays a red verdict there.
 Local-CI receipts now only affect the extended job. Classes that moved
 out of the blocking push tier (C runtime compile, whole-tree guard wiring,

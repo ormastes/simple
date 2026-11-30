@@ -949,3 +949,14 @@ boxed float; presence = `tag & 3`) and `<name>$bits: f64`.
 - Tests: `mir::float_option_inline::tests`,
   `native_inline_f64_option_carriers_and_readers_are_exact_against_c_runtime`,
   `test/01_unit/language/f64_option_inline_layout_spec.spl`.
+
+## 2026-12-01 — desugared `x = x + y` is `__plus_merge__`, not `merge`
+
+`collection_desugar` Pattern B now emits the reserved `x.__plus_merge__(y)`;
+a user type's `merge` (method or UFCS free fn) can no longer capture `+`.
+`lower_desugared_plus_merge_v1` keeps the array/text/scalar
+`lower_unresolved_array_merge` lowering and sends a record receiver through the
+ordinary binary `+` (`__add__`). Any new "is this mutating" list that names
+`merge` must also name `__plus_merge__`. Pattern E (drop `x = x.merge(..)`)
+was removed: it discarded value-returning `merge` results. Bug:
+`doc/08_tracking/bug/hir_interp_desugared_merge_unresolved_2026-12-01.md`.

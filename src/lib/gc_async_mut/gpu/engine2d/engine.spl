@@ -112,6 +112,27 @@ use std.common.encoding.sfnt_glyf.{
 }
 use std.common.encoding.utf8.{text_codepoints}
 
+# @allow(primitive_api): shared destructive-failure predicate for the vulkan and cuda_vulkan font arms
+pub fn engine2d_vulkan_font_evidence_destructive(evidence: VulkanFontCompositeEvidence) -> bool:
+    """True when a Vulkan font attempt left the framebuffer state unknown.
+
+    Shared by the Vulkan and cuda_vulkan font arms: either one must then
+    poison the lane (`_poison_vulkan_font_surface`) instead of publishing a
+    partially composited frame (run-lane truncation, 2026-08-02).
+    """
+    (evidence.reason == "partial-framebuffer-restore-failed" or
+        evidence.reason == "missing-command-cleanup-capability" or
+        evidence.reason == "descriptor-cleanup-failed" or
+        evidence.reason == "params-cleanup-failed" or
+        evidence.reason == "font-batch-record-failed" or
+        evidence.reason == "font-atlas-transition-completion-unknown" or
+        evidence.reason == "atlas-cleanup-failed" or
+        evidence.reason == "fence-completion-unknown" or
+        evidence.reason == "device-lost" or
+        evidence.reason == "fence-cleanup-failed" or
+        evidence.reason == "fence-wait-evidence-failed" or
+        evidence.reason == "cleanup-failed")
+
 # ============================================================================
 # Config / environment backend selection
 # ============================================================================
@@ -309,6 +330,14 @@ fn engine2d_lcd_quad_has_lcd_cell(atlas_pixels: [u32], atlas_width: i32, atlas_x
             if (((atlas_pixels[i] as i64) + 1) & 0xFFFFFF) > 1:
                 return true
         row = row + 1
+    false
+
+fn _engine2d_font_batch_has_lcd_cell(batch: FontRenderBatch) -> bool:
+    for quad in batch.quads:
+        if quad.width > 0 and quad.height > 0 and engine2d_lcd_quad_has_lcd_cell(
+                batch.atlas_pixels, batch.atlas_width, quad.atlas_x, quad.atlas_y,
+                quad.width, quad.height):
+            return true
     false
 
 fn engine2d_lcd_quad_composite(atlas_pixels: [u32], atlas_width: i32, atlas_x: i32, atlas_y: i32,
@@ -1508,6 +1537,12 @@ class Engine2D with DrawIrRenderTarget:
         if val Some(vulkan) = self.vulkan_backend:
             vulkan.mark_completion_unknown()
             self.vulkan_backend = Some(vulkan)
+        # The hybrid lane keeps its handle (shutdown releases the interop
+        # buffers and semaphores) but its borrowed Vulkan view is dead too.
+        if val Some(cv) = self.cuda_vulkan_backend:
+            var cv_typed: CudaVulkanBackend = cv
+            cv_typed._poison_frame("font-surface-poisoned")
+            self.cuda_vulkan_backend = Some(cv_typed)
         var software = SoftwareBackend.create()
         if fallback_pixels.len() == self.w.to_i64() * self.h.to_i64():
             # Adopt the caller's restore buffer directly. The previous shape
@@ -1575,6 +1610,52 @@ class Engine2D with DrawIrRenderTarget:
             if not vulkan.initialized:
                 return None
         self.vulkan_backend
+
+    me _cuda_vulkan_primitive_target() -> CudaVulkanBackend?:
+        """Hybrid CUDA/Vulkan twin of `_vulkan_primitive_target`.
+
+        None unless the `cuda_vulkan` lane is selected, its font state is
+        known, and the backend is initialized and unpoisoned. A poisoned or
+        never-initialized hybrid backend paints nothing, so a router that
+        reached it would publish a truncated frame (run-lane truncation,
+        2026-08-02); routers fall through to `self.backend` instead.
+        """
+        if self.selected_backend_name != "cuda_vulkan" or self.vulkan_font_state_unknown:
+            return None
+        if val Some(cv) = self.cuda_vulkan_backend:
+            if not cv.initialized or cv.frame_poisoned:
+                return None
+        self.cuda_vulkan_backend
+
+    me _store_cuda_vulkan(cv: CudaVulkanBackend):
+        self.cuda_vulkan_backend = Some(cv)
+        self.backend = cv
+
+    # @allow(primitive_api): diagnostic counters/predicates for the cuda_vulkan lane, same shape as existing Engine2D diagnostics
+    fn cuda_vulkan_frame_poisoned() -> bool:
+        """True once a failed submit or font failure poisoned the hybrid frame."""
+        if val Some(cv) = self.cuda_vulkan_backend:
+            return cv.frame_poisoned
+        false
+
+    fn _cuda_vulkan_frame_lost() -> bool:
+        # A font poison installed a painted CPU fallback surface; any other
+        # hybrid poison left no surface whose content is attestable.
+        self.cuda_vulkan_frame_poisoned() and not self.vulkan_font_state_unknown
+
+    # @allow(primitive_api): diagnostic counters/predicates for the cuda_vulkan lane, same shape as existing Engine2D diagnostics
+    fn cuda_vulkan_frame_handoffs() -> i64:
+        """Vulkan<->CUDA ownership switches in the current hybrid frame."""
+        if val Some(cv) = self.cuda_vulkan_backend:
+            return cv.frame_handoffs
+        0
+
+    # @allow(primitive_api): diagnostic counters/predicates for the cuda_vulkan lane, same shape as existing Engine2D diagnostics
+    fn cuda_vulkan_last_frame_handoffs() -> i64:
+        """Handoffs latched at the last hybrid present/finalize."""
+        if val Some(cv) = self.cuda_vulkan_backend:
+            return cv.last_frame_handoffs
+        0
 
     # ========================================================================
     # Constructors
@@ -1806,6 +1887,32 @@ class Engine2D with DrawIrRenderTarget:
                 val _flushed = lvk._flush_pending_compute_at("release-pooled-offscreen")
                 lvk.d_framebuffer = 0
         layer.shutdown()
+
+    me create_shared_cuda_vulkan_offscreen(width: i32, height: i32) -> Result<Engine2D, text>:
+        """Create one transparent child framebuffer on the shared cuda_vulkan sessions."""
+        val pixel_count = width.to_i64() * height.to_i64()
+        if width <= 0 or height <= 0 or pixel_count <= 0 or pixel_count > 2147483647:
+            return Err("invalid-shared-cuda-vulkan-surface-size")
+        if val Some(parent_found) = self.cuda_vulkan_backend:
+            var parent: CudaVulkanBackend = parent_found
+            if not parent.initialized or parent.frame_poisoned:
+                return Err("shared-cuda-vulkan-session-required")
+            # Drain any pending Vulkan/CUDA work and consume any process-global
+            # `_vk_pending_wait_semaphore` owned by `parent` before the child
+            # acquires or signals interop semaphores on the shared queue.
+            if not parent._drain_for_readback():
+                self._store_cuda_vulkan(parent)
+                return Err("shared-cuda-vulkan-parent-drain-failed")
+            self._store_cuda_vulkan(parent)
+        else:
+            return Err("shared-cuda-vulkan-parent-required")
+        val created = Engine2D.create_cuda_vulkan_backend(width, height)
+        match created:
+            Err(reason): Err(reason)
+            Ok(child):
+                var out = child
+                out.clear(0x00000000u32)
+                Ok(out)
 
     me create_shared_metal_offscreen(width: i32, height: i32) -> Result<Engine2D, text>:
         """Create one transparent child framebuffer on this engine's Metal session."""
@@ -2583,6 +2690,10 @@ class Engine2D with DrawIrRenderTarget:
         """
         if val Some(vulkan) = self._vulkan_primitive_target():
             return vulkan_submitted_framebuffer_handle(vulkan)
+        if val Some(cv) = self._cuda_vulkan_primitive_target():
+            # Only a buffer CUDA does not currently own is fenced for Vulkan.
+            if cv.owner != 2:
+                return vulkan_submitted_framebuffer_handle(cv.vk)
         0
 
     fn vulkan_ownership_framebuffer_handle() -> i64:
@@ -2593,6 +2704,9 @@ class Engine2D with DrawIrRenderTarget:
     fn vulkan_device_identity() -> i64:
         if val Some(vulkan) = self._vulkan_primitive_target():
             return vulkan_submitted_device_identity(vulkan)
+        if val Some(cv) = self._cuda_vulkan_primitive_target():
+            if cv.owner != 2:
+                return vulkan_submitted_device_identity(cv.vk)
         0
 
     fn vulkan_device_name() -> text:
@@ -2752,6 +2866,27 @@ class Engine2D with DrawIrRenderTarget:
                 return engine2d_glass_execution_unavailable(
                     "device-glass-state-unknown")
             return engine2d_glass_execution_unavailable(reason)
+        if val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv_typed: CudaVulkanBackend = cv_found
+            val identity = cv_typed.vk.session.device
+            if identity <= 0 or cv_typed.vk_ext_fb <= 0:
+                self.cuda_vulkan_backend = Some(cv_typed)
+                return engine2d_glass_execution_unavailable(
+                    "cuda-vulkan-device-identity-unavailable")
+            val applied = cv_typed.draw_ir_apply_glass_material_device(config)
+            val handle = cv_typed.vk_ext_fb
+            val reason = cv_typed.vk.last_error
+            # No mark_cpu_fallback here (unlike the Vulkan arm): the hybrid
+            # host twin reads back through the drained shared buffer and
+            # re-uploads via draw_image, never mutating the Vulkan host copy,
+            # and a marked host fallback poisons the hybrid frame.
+            self._store_cuda_vulkan(cv_typed)
+            if applied:
+                return engine2d_glass_execution_vulkan(handle, identity)
+            if not cv_typed.initialized:
+                return engine2d_glass_execution_unavailable(
+                    "device-glass-state-unknown")
+            return engine2d_glass_execution_unavailable(reason)
         engine2d_glass_execution_unavailable(
             "device-glass-dispatch-not-supported")
 
@@ -2770,6 +2905,10 @@ class Engine2D with DrawIrRenderTarget:
             cuda.clear(color)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            cv.clear(color)
+            self._store_cuda_vulkan(cv)
         elif val Some(vulkan) = self._vulkan_primitive_target():
             vulkan.clear(color)
             self.vulkan_backend = Some(vulkan)
@@ -2788,6 +2927,10 @@ class Engine2D with DrawIrRenderTarget:
             cuda.draw_rect(x, y, w, h, color)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            cv.draw_rect(x, y, w, h, color)
+            self._store_cuda_vulkan(cv)
         elif val Some(vulkan) = self._vulkan_primitive_target():
             vulkan.draw_rect(x, y, w, h, color)
             self.vulkan_backend = Some(vulkan)
@@ -2806,6 +2949,10 @@ class Engine2D with DrawIrRenderTarget:
             cuda.draw_rect_filled(x, y, w, h, color)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            cv.draw_rect_filled(x, y, w, h, color)
+            self._store_cuda_vulkan(cv)
         elif val Some(vulkan) = self._vulkan_primitive_target():
             vulkan.draw_rect_filled(x, y, w, h, color)
             self.vulkan_backend = Some(vulkan)
@@ -2853,6 +3000,10 @@ class Engine2D with DrawIrRenderTarget:
             self._draw_rect_list_loop(rects, colors, count)
         elif self.selected_backend_name == "cuda":
             self._draw_rect_list_loop(rects, colors, count)
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            cv.draw_rect_list_filled(rects, colors)
+            self._store_cuda_vulkan(cv)
         elif val Some(vulkan) = self._vulkan_primitive_target():
             vulkan.draw_rect_list_filled(rects, colors)
             self.vulkan_backend = Some(vulkan)
@@ -2880,6 +3031,10 @@ class Engine2D with DrawIrRenderTarget:
             cuda.draw_line(x1, y1, x2, y2, color, thickness)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            cv.draw_line(x1, y1, x2, y2, color, thickness)
+            self._store_cuda_vulkan(cv)
         elif val Some(vulkan) = self._vulkan_primitive_target():
             vulkan.draw_line(x1, y1, x2, y2, color, thickness)
             self.vulkan_backend = Some(vulkan)
@@ -2898,6 +3053,10 @@ class Engine2D with DrawIrRenderTarget:
             cuda.draw_circle(cx, cy, r, color)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            cv.draw_circle(cx, cy, r, color)
+            self._store_cuda_vulkan(cv)
         elif val Some(vulkan) = self._vulkan_primitive_target():
             vulkan.draw_circle(cx, cy, r, color)
             self.vulkan_backend = Some(vulkan)
@@ -2916,6 +3075,10 @@ class Engine2D with DrawIrRenderTarget:
             cuda.draw_circle_filled(cx, cy, r, color)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            cv.draw_circle_filled(cx, cy, r, color)
+            self._store_cuda_vulkan(cv)
         elif val Some(vulkan) = self._vulkan_primitive_target():
             vulkan.draw_circle_filled(cx, cy, r, color)
             self.vulkan_backend = Some(vulkan)
@@ -2934,6 +3097,10 @@ class Engine2D with DrawIrRenderTarget:
             cuda.draw_rounded_rect(x, y, w, h, radius, color)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            cv.draw_rounded_rect(x, y, w, h, radius, color)
+            self._store_cuda_vulkan(cv)
         elif val Some(vulkan) = self._vulkan_primitive_target():
             vulkan.draw_rounded_rect(x, y, w, h, radius, color)
             self.vulkan_backend = Some(vulkan)
@@ -2952,6 +3119,10 @@ class Engine2D with DrawIrRenderTarget:
             cuda.draw_triangle_filled(x1, y1, x2, y2, x3, y3, color)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            cv.draw_triangle_filled(x1, y1, x2, y2, x3, y3, color)
+            self._store_cuda_vulkan(cv)
         elif val Some(vulkan) = self._vulkan_primitive_target():
             vulkan.draw_triangle_filled(x1, y1, x2, y2, x3, y3, color)
             self.vulkan_backend = Some(vulkan)
@@ -2970,6 +3141,10 @@ class Engine2D with DrawIrRenderTarget:
             cuda.draw_gradient_rect(x, y, w, h, top_color, bottom_color)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            cv.draw_gradient_rect(x, y, w, h, top_color, bottom_color)
+            self._store_cuda_vulkan(cv)
         elif val Some(vulkan) = self._vulkan_primitive_target():
             vulkan.draw_gradient_rect(x, y, w, h, top_color, bottom_color)
             self.vulkan_backend = Some(vulkan)
@@ -3198,7 +3373,7 @@ class Engine2D with DrawIrRenderTarget:
         if not self.lcd_text:
             return false
         val name = self.selected_backend_name
-        name == "cpu" or name == "cpu_simd" or name == "software" or name == "vulkan" or name == "cuda_vulkan"
+        name == "cpu" or name == "cpu_simd" or name == "software" or name == "vulkan" or name == "cuda_vulkan" or name == "cuda"
 
     me _font_batch_receipt(source: text, content_count: i64):
         """Print only when a staged batch lost its payload (see _font_batch_receipt_count)."""
@@ -3353,6 +3528,37 @@ class Engine2D with DrawIrRenderTarget:
                 val active = self.cuda_backend
                 if active.is_none():
                     attempts.push("cuda:unavailable")
+                elif self._lcd_text_active() and self.selected_backend_name == "cuda":
+                    # LCD text on the CUDA surface: the ordered gray + LCD
+                    # batch kernel composites the whole batch on the device in
+                    # one launch, with the CPU lane's per-quad rules (it finds
+                    # the LCD cells itself, so no host prescan). When it cannot
+                    # launch, the composite below reads each glyph back and
+                    # blends it on the host.
+                    val cuda = active.unwrap()
+                    self.font_backend_dispatches = self.font_backend_dispatches + 1
+                    quad_index = cuda.draw_font_batch_ordered(x, y, batch)
+                    self.cuda_backend = cuda
+                    self.backend = cuda
+                    if quad_index == batch.quads.len():
+                        attempts.push("cuda:success")
+                        winner = "cuda"
+                    elif not _engine2d_font_batch_has_lcd_cell(batch):
+                        # Declined, but gray only: the per-quad font kernel
+                        # still draws it on the device.
+                        attempts.push("cuda:ordered-declined-" + cuda.font_lcd.decline_reason)
+                        quad_index = cuda.draw_font_batch(x, y, batch)
+                        self.cuda_backend = cuda
+                        if quad_index < 0 or quad_index > batch.quads.len(): quad_index = 0
+                        attempts.push(if quad_index == batch.quads.len(): "cuda:success" else: "cuda:failed")
+                        if quad_index == batch.quads.len(): winner = "cuda"
+                    else:
+                        quad_index = 0
+                        attempts.push("cuda:lcd-host-composite-" + cuda.font_lcd.decline_reason)
+                elif self._lcd_text_active() and _engine2d_font_batch_has_lcd_cell(batch):
+                    # Another surface is selected: the CUDA font kernel is
+                    # grayscale, so an LCD batch takes the composite below.
+                    attempts.push("cuda:lcd-host-composite")
                 else:
                     val cuda = active.unwrap()
                     self.font_backend_dispatches = self.font_backend_dispatches + 1
@@ -3404,18 +3610,7 @@ class Engine2D with DrawIrRenderTarget:
                     self.last_vulkan_font_evidence = evidence
                     self.vulkan_backend = Some(vulkan)
                     attempts.push("vulkan:" + evidence.reason)
-                    if (evidence.reason == "partial-framebuffer-restore-failed" or
-                        evidence.reason == "missing-command-cleanup-capability" or
-                        evidence.reason == "descriptor-cleanup-failed" or
-                        evidence.reason == "params-cleanup-failed" or
-                        evidence.reason == "font-batch-record-failed" or
-                        evidence.reason == "font-atlas-transition-completion-unknown" or
-                        evidence.reason == "atlas-cleanup-failed" or
-                        evidence.reason == "fence-completion-unknown" or
-                        evidence.reason == "device-lost" or
-                        evidence.reason == "fence-cleanup-failed" or
-                        evidence.reason == "fence-wait-evidence-failed" or
-                        evidence.reason == "cleanup-failed"):
+                    if engine2d_vulkan_font_evidence_destructive(evidence):
                         self.last_font_execution_attempts = attempts
                         self.last_font_execution_target = ""
                         self._poison_vulkan_font_surface(evidence.fallback_pixels)
@@ -3427,12 +3622,23 @@ class Engine2D with DrawIrRenderTarget:
                                 evidence.quad_count, evidence.dispatch_count, batch.quads.len()):
                         quad_index = batch.quads.len()
                         winner = "vulkan"
-                elif val Some(cv) = self.cuda_vulkan_backend:
+                elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+                    # Same destructive-failure poisoning as the Vulkan arm: the
+                    # hybrid lane composites through its borrowed Vulkan view.
+                    var cv: CudaVulkanBackend = cv_found
                     self.font_backend_dispatches = self.font_backend_dispatches + 1
                     var evidence = cv.composite_font_batch(x, y, batch)
                     self.last_vulkan_font_evidence = evidence
-                    self.cuda_vulkan_backend = Some(cv)
+                    self._store_cuda_vulkan(cv)
                     attempts.push("cuda_vulkan:" + evidence.reason)
+                    if engine2d_vulkan_font_evidence_destructive(evidence):
+                        self.last_font_execution_attempts = attempts
+                        self.last_font_execution_target = ""
+                        self._poison_vulkan_font_surface(evidence.fallback_pixels)
+                        evidence.fallback_pixels = []
+                        self.last_vulkan_font_evidence = evidence
+                        quad_index = 0
+                        continue
                     if engine2d_vulkan_font_batch_admits(evidence.status,
                                 evidence.quad_count, evidence.dispatch_count, batch.quads.len()):
                         quad_index = batch.quads.len()
@@ -3535,6 +3741,10 @@ class Engine2D with DrawIrRenderTarget:
             cuda.draw_text(x, y, text_val, color, font_size)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            cv.draw_text(x, y, text_val, color, font_size)
+            self._store_cuda_vulkan(cv)
         elif val Some(vulkan) = self._vulkan_primitive_target():
             var vulkan_typed: VulkanBackend = vulkan
             vulkan_typed.draw_text(x, y, text_val, color, font_size)
@@ -4132,6 +4342,10 @@ class Engine2D with DrawIrRenderTarget:
             cuda.draw_text_bg(x, y, text_val, fg, bg, font_size)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            cv.draw_text_bg(x, y, text_val, fg, bg, font_size)
+            self._store_cuda_vulkan(cv)
         elif val Some(vulkan) = self._vulkan_primitive_target():
             # Keep the canonical software-AA payload byte-for-byte; only the
             # final copy is routed through the canonical typed Vulkan state.
@@ -4157,6 +4371,10 @@ class Engine2D with DrawIrRenderTarget:
             cuda.draw_image(x, y, w, h, pixels)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            cv.draw_image(x, y, w, h, pixels)
+            self._store_cuda_vulkan(cv)
         elif val Some(vulkan) = self._vulkan_primitive_target():
             vulkan.draw_image(x, y, w, h, pixels)
             self.vulkan_backend = Some(vulkan)
@@ -4174,6 +4392,10 @@ class Engine2D with DrawIrRenderTarget:
             emu_draw_ellipse(cuda, cx, cy, rx, ry, color)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            emu_draw_ellipse(cv, cx, cy, rx, ry, color)
+            self._store_cuda_vulkan(cv)
         else:
             emu_draw_ellipse(self.backend, cx, cy, rx, ry, color)
 
@@ -4187,6 +4409,10 @@ class Engine2D with DrawIrRenderTarget:
             emu_draw_ellipse_filled(cuda, cx, cy, rx, ry, color)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            emu_draw_ellipse_filled(cv, cx, cy, rx, ry, color)
+            self._store_cuda_vulkan(cv)
         else:
             emu_draw_ellipse_filled(self.backend, cx, cy, rx, ry, color)
 
@@ -4200,6 +4426,10 @@ class Engine2D with DrawIrRenderTarget:
             emu_draw_arc(cuda, cx, cy, r, start_deg, end_deg, color, thickness)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            emu_draw_arc(cv, cx, cy, r, start_deg, end_deg, color, thickness)
+            self._store_cuda_vulkan(cv)
         else:
             emu_draw_arc(self.backend, cx, cy, r, start_deg, end_deg, color, thickness)
 
@@ -4213,6 +4443,10 @@ class Engine2D with DrawIrRenderTarget:
             emu_draw_bezier(cuda, x1, y1, cx1, cy1, cx2, cy2, x2, y2, color, thickness)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            emu_draw_bezier(cv, x1, y1, cx1, cy1, cx2, cy2, x2, y2, color, thickness)
+            self._store_cuda_vulkan(cv)
         else:
             emu_draw_bezier(self.backend, x1, y1, cx1, cy1, cx2, cy2, x2, y2, color, thickness)
 
@@ -4226,6 +4460,10 @@ class Engine2D with DrawIrRenderTarget:
             emu_draw_polygon_filled(cuda, xs, ys, count, color)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            emu_draw_polygon_filled(cv, xs, ys, count, color)
+            self._store_cuda_vulkan(cv)
         else:
             emu_draw_polygon_filled(self.backend, xs, ys, count, color)
 
@@ -4239,6 +4477,10 @@ class Engine2D with DrawIrRenderTarget:
             emu_draw_polyline(cuda, xs, ys, count, color, thickness)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            emu_draw_polyline(cv, xs, ys, count, color, thickness)
+            self._store_cuda_vulkan(cv)
         else:
             emu_draw_polyline(self.backend, xs, ys, count, color, thickness)
 
@@ -4252,6 +4494,10 @@ class Engine2D with DrawIrRenderTarget:
             emu_draw_rect_thick(cuda, x, y, w, h, color, thickness)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            emu_draw_rect_thick(cv, x, y, w, h, color, thickness)
+            self._store_cuda_vulkan(cv)
         else:
             emu_draw_rect_thick(self.backend, x, y, w, h, color, thickness)
 
@@ -4265,6 +4511,10 @@ class Engine2D with DrawIrRenderTarget:
             emu_draw_circle_thick(cuda, cx, cy, r, color, thickness)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            emu_draw_circle_thick(cv, cx, cy, r, color, thickness)
+            self._store_cuda_vulkan(cv)
         else:
             emu_draw_circle_thick(self.backend, cx, cy, r, color, thickness)
 
@@ -4278,6 +4528,10 @@ class Engine2D with DrawIrRenderTarget:
             emu_draw_rounded_rect_outline(cuda, x, y, w, h, radius, color, thickness)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            emu_draw_rounded_rect_outline(cv, x, y, w, h, radius, color, thickness)
+            self._store_cuda_vulkan(cv)
         else:
             emu_draw_rounded_rect_outline(self.backend, x, y, w, h, radius, color, thickness)
 
@@ -4291,6 +4545,10 @@ class Engine2D with DrawIrRenderTarget:
             emu_draw_gradient_rect_h(cuda, x, y, w, h, left_color, right_color)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            cv.draw_gradient_rect_h(x, y, w, h, left_color, right_color)
+            self._store_cuda_vulkan(cv)
         elif val Some(vulkan) = self._vulkan_primitive_target():
             var vulkan_typed: VulkanBackend = vulkan
             vulkan_typed.draw_gradient_rect_h(
@@ -4310,6 +4568,10 @@ class Engine2D with DrawIrRenderTarget:
             emu_draw_radial_gradient(cuda, cx, cy, r, center_color, edge_color)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            emu_draw_radial_gradient(cv, cx, cy, r, center_color, edge_color)
+            self._store_cuda_vulkan(cv)
         else:
             emu_draw_radial_gradient(self.backend, cx, cy, r, center_color, edge_color)
 
@@ -4323,6 +4585,10 @@ class Engine2D with DrawIrRenderTarget:
             emu_draw_linear_gradient_stops(cuda, x, y, w, h, stop_colors, stop_positions, angle_deg)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            emu_draw_linear_gradient_stops(cv, x, y, w, h, stop_colors, stop_positions, angle_deg)
+            self._store_cuda_vulkan(cv)
         else:
             emu_draw_linear_gradient_stops(self.backend, x, y, w, h, stop_colors, stop_positions, angle_deg)
 
@@ -4336,6 +4602,10 @@ class Engine2D with DrawIrRenderTarget:
             emu_draw_radial_gradient_stops(cuda, cx, cy, r, stop_colors, stop_positions)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            emu_draw_radial_gradient_stops(cv, cx, cy, r, stop_colors, stop_positions)
+            self._store_cuda_vulkan(cv)
         else:
             emu_draw_radial_gradient_stops(self.backend, cx, cy, r, stop_colors, stop_positions)
 
@@ -4352,6 +4622,11 @@ class Engine2D with DrawIrRenderTarget:
             self.vulkan_backend = Some(vulkan_typed)
             self.backend = vulkan_typed
             return done
+        if val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv_typed: CudaVulkanBackend = cv_found
+            val done = cv_typed.draw_gradient_layer_device(x0, y0, w, h, mode, tables)
+            self._store_cuda_vulkan(cv_typed)
+            return done
         false
 
     # True when gradient layers should try the Vulkan device kernel: the same
@@ -4364,6 +4639,8 @@ class Engine2D with DrawIrRenderTarget:
             return false
         if self.selected_backend_name == "cuda":
             return false
+        if val Some(cv) = self._cuda_vulkan_primitive_target():
+            return true
         if val Some(vulkan) = self._vulkan_primitive_target():
             return true
         false
@@ -4429,6 +4706,10 @@ class Engine2D with DrawIrRenderTarget:
             emu_draw_rect_blend(cuda, x, y, w, h, color)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            cv.draw_rect_blend(x, y, w, h, color)
+            self._store_cuda_vulkan(cv)
         elif val Some(vulkan) = self._vulkan_primitive_target():
             var vulkan_typed: VulkanBackend = vulkan
             vulkan_typed.draw_rect_blend(x, y, w, h, color)
@@ -4453,6 +4734,10 @@ class Engine2D with DrawIrRenderTarget:
             cuda.draw_image_blend(x, y, w, h, pixels)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            cv.draw_image_blend(x, y, w, h, pixels)
+            self._store_cuda_vulkan(cv)
         elif val Some(vulkan) = self._vulkan_primitive_target():
             var vulkan_typed: VulkanBackend = vulkan
             vulkan_typed.draw_image_blend(x, y, w, h, pixels)
@@ -4473,6 +4758,10 @@ class Engine2D with DrawIrRenderTarget:
             vulkan_typed.hint_image_key(key)
             self.vulkan_backend = Some(vulkan_typed)
             self.backend = vulkan_typed
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv_typed: CudaVulkanBackend = cv_found
+            cv_typed.hint_image_key(key)
+            self._store_cuda_vulkan(cv_typed)
 
     me draw_engine(dst_x: i32, dst_y: i32, src: Engine2D):
         """Composite an embedded render target (typically an offscreen Engine2D
@@ -4564,6 +4853,11 @@ class Engine2D with DrawIrRenderTarget:
             match created:
                 Err(reason): Err(reason)
                 Ok(target): Ok(target)
+        elif self.backend_name() == "cuda_vulkan":
+            val created = self.create_shared_cuda_vulkan_offscreen(width, height)
+            match created:
+                Err(reason): Err(reason)
+                Ok(target): Ok(target)
         elif self.backend_name() == "metal":
             val created = self.create_shared_metal_offscreen(width, height)
             match created:
@@ -4621,6 +4915,8 @@ class Engine2D with DrawIrRenderTarget:
         the readback path, which paints the same pixels."""
         if width <= 0 or height <= 0 or opacity_milli <= 0 or opacity_milli > 1000:
             return false
+        if self._cuda_vulkan_primitive_target().is_some():
+            return self._cuda_vulkan_composite_layer(layer, dst_x, dst_y, width, height, opacity_milli, true)
         if self.backend_name() != "vulkan" or layer.backend_name() != "vulkan":
             return false
         if self.vulkan_font_state_unknown or layer.vulkan_font_state_unknown:
@@ -4649,6 +4945,8 @@ class Engine2D with DrawIrRenderTarget:
         """Composite a rendered Vulkan offscreen layer directly onto this surface on the device."""
         if width <= 0 or height <= 0 or opacity_milli <= 0 or opacity_milli > 1000:
             return false
+        if self._cuda_vulkan_primitive_target().is_some():
+            return self._cuda_vulkan_composite_layer(layer, dst_x, dst_y, width, height, opacity_milli, false)
         if self.backend_name() != "vulkan" or layer.backend_name() != "vulkan":
             return false
         if self.vulkan_font_state_unknown or layer.vulkan_font_state_unknown:
@@ -4666,6 +4964,30 @@ class Engine2D with DrawIrRenderTarget:
                     lvk.d_framebuffer, dst_x, dst_y, width, height, opacity_milli)
                 self.vulkan_backend = Some(vk)
                 self.backend = vk
+                return restored
+        false
+
+    me _cuda_vulkan_composite_layer(layer: Engine2D, dst_x: i32, dst_y: i32, width: i32, height: i32, opacity_milli: i32, css_group: bool) -> bool:
+        """Hybrid twin of the two device layer composites above: the layer's
+        shared buffer is drained (every CUDA and Vulkan write landed) before
+        the Vulkan kernel reads it. False leaves the framebuffer untouched."""
+        if val Some(lcv_found) = layer._cuda_vulkan_primitive_target():
+            var lcv: CudaVulkanBackend = lcv_found
+            if lcv.w != width or lcv.h != height:
+                return false
+            val layer_fb = lcv.device_layer_handle()
+            layer._store_cuda_vulkan(lcv)
+            if layer_fb <= 0:
+                return false
+            if val Some(cv_found) = self._cuda_vulkan_primitive_target():
+                var cv: CudaVulkanBackend = cv_found
+                var restored = false
+                if css_group:
+                    restored = cv.draw_css_group_restore_device(layer_fb, dst_x, dst_y, width, height,
+                        css_opacity_group_alpha8_milli(opacity_milli))
+                else:
+                    restored = cv.draw_image_layer_device(layer_fb, dst_x, dst_y, width, height, opacity_milli)
+                self._store_cuda_vulkan(cv)
                 return restored
         false
 
@@ -4699,6 +5021,10 @@ class Engine2D with DrawIrRenderTarget:
             emu_draw_image_scaled(cuda, dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            cv.draw_image_scaled(dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
+            self._store_cuda_vulkan(cv)
         elif val Some(vulkan) = self._vulkan_primitive_target():
             # Typed receiver: the if-val binding is type-erased and the AOT
             # codegen's ambiguous-method guard refuses a bare
@@ -4724,6 +5050,10 @@ class Engine2D with DrawIrRenderTarget:
             emu_draw_image_scaled_blend(cuda, dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            cv.draw_image_scaled_blend(dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
+            self._store_cuda_vulkan(cv)
         elif val Some(vulkan) = self._vulkan_primitive_target():
             var vulkan_typed: VulkanBackend = vulkan
             vulkan_typed.draw_image_scaled_blend(
@@ -4743,6 +5073,10 @@ class Engine2D with DrawIrRenderTarget:
             emu_draw_triangle_outline(cuda, x1, y1, x2, y2, x3, y3, color, thickness)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            emu_draw_triangle_outline(cv, x1, y1, x2, y2, x3, y3, color, thickness)
+            self._store_cuda_vulkan(cv)
         else:
             emu_draw_triangle_outline(self.backend, x1, y1, x2, y2, x3, y3, color, thickness)
 
@@ -4761,6 +5095,10 @@ class Engine2D with DrawIrRenderTarget:
             vulkan_typed.draw_blur_rect(x, y, w, h, radius)
             self.vulkan_backend = Some(vulkan_typed)
             self.backend = vulkan_typed
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv_typed: CudaVulkanBackend = cv_found
+            cv_typed.draw_blur_rect(x, y, w, h, radius)
+            self._store_cuda_vulkan(cv_typed)
         else:
             emu_draw_blur_rect(self.backend, x, y, w, h, radius)
 
@@ -4780,6 +5118,11 @@ class Engine2D with DrawIrRenderTarget:
                 x, y, w, h, offset_x, offset_y, blur_r, color)
             self.vulkan_backend = Some(vulkan_typed)
             self.backend = vulkan_typed
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv_typed: CudaVulkanBackend = cv_found
+            cv_typed.draw_shadow_rect(
+                x, y, w, h, offset_x, offset_y, blur_r, color)
+            self._store_cuda_vulkan(cv_typed)
         else:
             emu_draw_shadow_rect(self.backend, x, y, w, h, offset_x, offset_y, blur_r, color)
 
@@ -4795,6 +5138,8 @@ class Engine2D with DrawIrRenderTarget:
         elif self.selected_backend_name == "cuda":
             self.draw_shadow_rect(x, y, w, h, offset_x, offset_y, blur_r, color)
         elif val Some(vulkan) = self._vulkan_primitive_target():
+            self.draw_shadow_rect(x, y, w, h, offset_x, offset_y, blur_r, color)
+        elif val Some(cv) = self._cuda_vulkan_primitive_target():
             self.draw_shadow_rect(x, y, w, h, offset_x, offset_y, blur_r, color)
         else:
             emu_draw_shadow_rect_outside(self.backend, x, y, w, h, offset_x, offset_y, blur_r, color, hx, hy, hw, hh)
@@ -4816,6 +5161,11 @@ class Engine2D with DrawIrRenderTarget:
                 dst_x, dst_y, src_w, src_h, a, b, c, d, tx, ty, pixels)
             self.vulkan_backend = Some(vulkan_typed)
             self.backend = vulkan_typed
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv_typed: CudaVulkanBackend = cv_found
+            cv_typed.draw_image_transform(
+                dst_x, dst_y, src_w, src_h, a, b, c, d, tx, ty, pixels)
+            self._store_cuda_vulkan(cv_typed)
         else:
             emu_draw_image_transform(self.backend, dst_x, dst_y, src_w, src_h, a, b, c, d, tx, ty, pixels)
 
@@ -4829,6 +5179,10 @@ class Engine2D with DrawIrRenderTarget:
             emu_draw_rect_blend_mode(cuda, x, y, w, h, color, mode)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            cv.draw_rect_blend_mode(x, y, w, h, color, mode)
+            self._store_cuda_vulkan(cv)
         elif val Some(vulkan) = self._vulkan_primitive_target():
             var vulkan_typed: VulkanBackend = vulkan
             vulkan_typed.draw_rect_blend_mode(x, y, w, h, color, mode)
@@ -4848,6 +5202,10 @@ class Engine2D with DrawIrRenderTarget:
             cuda.set_mask(mask_pixels, w, h)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            cv.set_mask(mask_pixels, w, h)
+            self._store_cuda_vulkan(cv)
         elif val Some(vulkan) = self._vulkan_primitive_target():
             var vulkan_typed: VulkanBackend = vulkan
             vulkan_typed.set_mask(mask_pixels, w, h)
@@ -4867,6 +5225,10 @@ class Engine2D with DrawIrRenderTarget:
             cuda.clear_mask()
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            cv.clear_mask()
+            self._store_cuda_vulkan(cv)
         elif val Some(vulkan) = self._vulkan_primitive_target():
             var vulkan_typed: VulkanBackend = vulkan
             vulkan_typed.clear_mask()
@@ -4886,6 +5248,10 @@ class Engine2D with DrawIrRenderTarget:
             cuda.set_clip(x, y, w, h)
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            cv.set_clip(x, y, w, h)
+            self._store_cuda_vulkan(cv)
         elif val Some(vulkan) = self._vulkan_primitive_target():
             var vulkan_typed: VulkanBackend = vulkan
             vulkan_typed.set_clip(x, y, w, h)
@@ -4905,6 +5271,10 @@ class Engine2D with DrawIrRenderTarget:
             cuda.clear_clip()
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            cv.clear_clip()
+            self._store_cuda_vulkan(cv)
         elif val Some(vulkan) = self._vulkan_primitive_target():
             var vulkan_typed: VulkanBackend = vulkan
             vulkan_typed.clear_clip()
@@ -4924,6 +5294,10 @@ class Engine2D with DrawIrRenderTarget:
             cuda.present()
             self.cuda_backend = cuda
             self.backend = cuda
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            cv.present()
+            self._store_cuda_vulkan(cv)
         elif val Some(vulkan) = self._vulkan_primitive_target():
             vulkan.present()
             self.vulkan_backend = Some(vulkan)
@@ -4943,6 +5317,11 @@ class Engine2D with DrawIrRenderTarget:
             self.vulkan_backend = Some(vulkan)
             self.backend = vulkan
             return dropped
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            val dropped = cv.vk.discard_stale_pending_compute()
+            self._store_cuda_vulkan(cv)
+            return dropped
         false
 
     fn window_present_enabled() -> bool:
@@ -4954,6 +5333,8 @@ class Engine2D with DrawIrRenderTarget:
         """Flush any backend-buffered draw calls for this frame into one
         fenced submission. No-op (returns true) on backends that dispatch
         immediately per primitive."""
+        if self._cuda_vulkan_frame_lost():
+            return false
         if val Some(vg) = self.virtio_gpu_backend:
             return vg.submit_batch()
         elif val Some(bm) = self.baremetal_backend:
@@ -4963,6 +5344,11 @@ class Engine2D with DrawIrRenderTarget:
             val ok = cuda.submit_batch()
             self.cuda_backend = cuda
             self.backend = cuda
+            return ok
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            val ok = cv.submit_batch()
+            self._store_cuda_vulkan(cv)
             return ok
         elif val Some(vulkan) = self._vulkan_primitive_target():
             val ok = vulkan.submit_batch()
@@ -4978,6 +5364,8 @@ class Engine2D with DrawIrRenderTarget:
         # returning the [u32] framebuffer). read_pixels_with_source() still
         # computes the O(n) Simple checksum for evidence rows; callers that only
         # need pixels avoid that cost here.
+        if self._cuda_vulkan_frame_lost():
+            return []
         if val Some(vg) = self.virtio_gpu_backend:
             return vg.read_pixels()
         elif val Some(bm) = self.baremetal_backend:
@@ -4987,6 +5375,11 @@ class Engine2D with DrawIrRenderTarget:
             val pixels = cuda.read_pixels()
             self.cuda_backend = cuda
             self.backend = cuda
+            return pixels
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            val pixels = cv.read_pixels()
+            self._store_cuda_vulkan(cv)
             return pixels
         elif val Some(vulkan) = self._vulkan_primitive_target():
             val pending_status = vulkan._flush_pending_compute_at("engine.read_pixels")
@@ -5010,6 +5403,10 @@ class Engine2D with DrawIrRenderTarget:
             # actually painted, with honest provenance -- never
             # `device_readback` (run-lane truncation, 2026-08-02).
             return engine2d_readback(self.backend.read_pixels(), "cpu_fallback")
+        if self._cuda_vulkan_frame_lost():
+            # A failed hybrid submit lost batched draws: never publish the
+            # partial shared buffer (run-lane truncation, 2026-08-02).
+            return engine2d_readback([], "completion_unknown")
         if val Some(vg) = self.virtio_gpu_backend:
             vg.read_pixels_with_source()
         elif val Some(bm) = self.baremetal_backend:
@@ -5019,6 +5416,11 @@ class Engine2D with DrawIrRenderTarget:
             val readback = cuda.read_pixels_with_source()
             self.cuda_backend = cuda
             self.backend = cuda
+            readback
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            val readback = cv.read_pixels_with_source()
+            self._store_cuda_vulkan(cv)
             readback
         elif val Some(vulkan) = self._vulkan_primitive_target():
             val pending_status = vulkan._flush_pending_compute_at("engine.read_pixels_with_source")
@@ -5065,6 +5467,8 @@ class Engine2D with DrawIrRenderTarget:
             val rb = self.backend.read_pixels_region(x, y, width, height)
             return engine2d_readback_with_identity(
                 rb.pixels, "cpu_fallback", rb.backend_handle, rb.device_identity)
+        if self._cuda_vulkan_frame_lost():
+            return engine2d_readback([], "completion_unknown")
         if val Some(vg) = self.virtio_gpu_backend:
             vg.read_pixels_region(x, y, width, height)
         elif val Some(bm) = self.baremetal_backend:
@@ -5074,6 +5478,11 @@ class Engine2D with DrawIrRenderTarget:
             val readback = cuda.read_pixels_region(x, y, width, height)
             self.cuda_backend = cuda
             self.backend = cuda
+            readback
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            val readback = cv.read_pixels_region(x, y, width, height)
+            self._store_cuda_vulkan(cv)
             readback
         elif val Some(vulkan) = self._vulkan_primitive_target():
             val pending_status = vulkan._flush_pending_compute_at("engine.read_pixels_region")
@@ -5094,6 +5503,8 @@ class Engine2D with DrawIrRenderTarget:
         Backends without a retained mirror fall back to a full read via the
         RenderBackend trait default. Callers must not retain the returned
         array across another damaged read."""
+        if self._cuda_vulkan_frame_lost():
+            return []
         if val Some(vg) = self.virtio_gpu_backend:
             return vg.read_pixels()
         elif val Some(bm) = self.baremetal_backend:
@@ -5103,6 +5514,11 @@ class Engine2D with DrawIrRenderTarget:
             val pixels = cuda.read_pixels()
             self.cuda_backend = cuda
             self.backend = cuda
+            return pixels
+        elif val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            val pixels = cv.read_pixels()
+            self._store_cuda_vulkan(cv)
             return pixels
         elif val Some(vulkan) = self._vulkan_primitive_target():
             val pixels = vulkan.read_pixels_damaged(max_rects)
@@ -5162,6 +5578,11 @@ class Engine2D with DrawIrRenderTarget:
             self.vulkan_backend = Some(vulkan)
             self.backend = vulkan
             return ok
+        if val Some(cv_found) = self._cuda_vulkan_primitive_target():
+            var cv: CudaVulkanBackend = cv_found
+            val ok = cv.finalize_compute_frame_no_readback()
+            self._store_cuda_vulkan(cv)
+            return ok
         false
 
     me vulkan_present_readback_bytes() -> i64:
@@ -5190,6 +5611,9 @@ class Engine2D with DrawIrRenderTarget:
                     self.vulkan_backend = Some(vulkan)
                 else:
                     self.vulkan_backend = None
+            if val Some(cv) = self.cuda_vulkan_backend:
+                cv.shutdown()
+                self.cuda_vulkan_backend = if cv.interop_quarantined: Some(cv) else: None
             if val Some(software) = self.software_backend:
                 software.shutdown()
             return
@@ -5208,7 +5632,7 @@ class Engine2D with DrawIrRenderTarget:
         if self.selected_backend_name == "cuda_vulkan":
             if val Some(cv) = self.cuda_vulkan_backend:
                 cv.shutdown()
-                self.cuda_vulkan_backend = None
+                self.cuda_vulkan_backend = if cv.interop_quarantined: Some(cv) else: None
                 return
         if self.selected_backend_name == "metal":
             if val Some(metal) = self.metal_backend:

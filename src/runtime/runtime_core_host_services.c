@@ -1658,3 +1658,10 @@ void rt_port_outw(uint16_t port, uint16_t value) { (void)port; (void)value; }
 uint32_t rt_port_inl(uint16_t port) { (void)port; return 0; }
 void rt_port_outl(uint16_t port, uint32_t value) { (void)port; (void)value; }
 void rt_port_io_wait(void) {}
+
+/* Portable opt-in RDMA verbs provider (dlopen libibverbs on POSIX, software
+ * zero-copy loopback on Windows/non-HCA hosts). Owned by the core-C host
+ * services unit so every core-C bootstrap lane (Linux, macOS, Windows, and
+ * frozen bootstrap producers) resolves spl_rdma_* without duplicating a
+ * separate platform/rdma_verbs object. */
+#include "platform/rdma_verbs_impl.h"

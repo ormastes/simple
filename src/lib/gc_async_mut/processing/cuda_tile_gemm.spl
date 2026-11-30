@@ -8,6 +8,9 @@ use std.common.processing.tile_ir.{
 }
 use std.gc_async_mut.cuda.{CUDA_SUCCESS, cuda_memcpy_dtoh, cuda_memcpy_htod}
 use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaSession}
+use std.gc_async_mut.processing.cuda_tile_outer_product_kernel.{
+    TILE_CUDA_OUTER_PRODUCT_PTX_BODY, processing_cuda_tile_outer_product_eligible
+}
 use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
 use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, raw_read_u32s, raw_write_i64, rt_write_u32s_to_raw}
 
@@ -151,8 +154,9 @@ class ProcessingCudaTileExecutor:
             return "cuda-tile-init-failed"
         if self.session.activate() != CUDA_SUCCESS:
             return "cuda-tile-context-activate-failed"
-        if self.session.module_cache <= 0 and self.session.load_module(TILE_CUDA_GEMM_PTX) <= 0:
-            return "cuda-tile-module-load-failed"
+        if self.session.module_cache <= 0:
+            if self.session.load_module(TILE_CUDA_GEMM_PTX + TILE_CUDA_OUTER_PRODUCT_PTX_BODY) <= 0:
+                return "cuda-tile-module-load-failed"
         "ok"
 
     me shutdown() -> bool:
@@ -228,12 +232,16 @@ fn tile_cuda_dispatch(session: CudaSession, ir: ProcessingTileGemmIr,
     val cols = ir.right.cols
     val tile_rows = if ir.tile_rows > rows: rows else: ir.tile_rows
     val tile_cols = if ir.tile_cols > cols: cols else: ir.tile_cols
-    val grid = ((rows + tile_rows - 1) / tile_rows) * ((cols + tile_cols - 1) / tile_cols)
     val relu = if ir.relu: 1 else: 0
     tile_cuda_args(values_ptr, args_ptr,
         [output, left, right, rows, cols, ir.left.cols, tile_rows, tile_cols, ir.inner_step, relu])
-    val launched = session.launch_kernel_args(
-        "processing_tile_gemm", grid, 1, 1, TILE_CUDA_THREADS, 1, 1, args_ptr) == CUDA_SUCCESS
+    val launch_status = if processing_cuda_tile_outer_product_eligible(
+            rows, cols, ir.left.cols, tile_rows, tile_cols):
+        session.launch_kernel_args("processing_tile_gemm_outer_product_f16", 1, 1, 1, cols, rows, 1, args_ptr)
+    else:
+        val grid = ((rows + tile_rows - 1) / tile_rows) * ((cols + tile_cols - 1) / tile_cols)
+        session.launch_kernel_args("processing_tile_gemm", grid, 1, 1, TILE_CUDA_THREADS, 1, 1, args_ptr)
+    val launched = launch_status == CUDA_SUCCESS
     raw_free(values_ptr, TILE_CUDA_ARG_BYTES)
     raw_free(args_ptr, TILE_CUDA_ARG_BYTES)
     if not launched:

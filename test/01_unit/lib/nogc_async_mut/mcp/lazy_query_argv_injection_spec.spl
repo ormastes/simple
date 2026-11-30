@@ -1,0 +1,121 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+# bug: doc/08_tracking/bug/mcp_lazy_query_tools_shell_injection_2026-11-30.md
+
+# @cover src/lib/nogc_async_mut/mcp/main_lazy_query_tools.spl
+"""
+# MCP lazy query tools — client fields are literal argv
+
+`simple_pipe` (codebase/search surfaces) and `simple_search` take `query`,
+`file` and `requester` from the MCP client. They must reach `rg`/`grep`/the
+`simple run` child as single literal argv elements, never as shell text.
+"""
+use std.spec.step
+use std.nogc_async_mut.io.file_ops.{file_exists, file_write, file_delete}
+use std.nogc_async_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_async_mut.io.time_ops.{time_now_unix_micros}
+use std.nogc_sync_mut.env.variables.{env_get}
+use std.nogc_async_mut.io.process_ops.{process_run_bounded}
+use std.nogc_async_mut.mcp.main_lazy_query_tools.{_simple_pipe_search_text, _simple_pipe_search_argv, _simple_search_grep_argv, _simple_pipe_workspace_symbols_argv}
+use std.nogc_async_mut.mcp.main_lazy_query_tools.{_lazy_query_matching_lines, _lazy_query_numbered_matches, _lazy_query_module_name, _lazy_query_rev_deps_argv, _lazy_query_git_show_argv, _lazy_query_api_line_diff}
+
+fn _spec_dir() -> text:
+    val tmp = env_get("TEMP") ?? ""
+    val base = if tmp == "": "/tmp" else: tmp.replace("\\", "/")
+    val sub = base + "/simple_mcpq_" + str(time_now_unix_micros())
+    val _mk = dir_create_all(sub)
+    sub
+
+fn _payloads(dir: text) -> [text]:
+    [
+        "needle'; touch " + dir + "/simple_mcpq_PWNED1; '",
+        "needle$(touch " + dir + "/simple_mcpq_PWNED2)",
+        "needle`touch " + dir + "/simple_mcpq_PWNED3`",
+        "needle\ntouch " + dir + "/simple_mcpq_PWNED4\n"
+    ]
+
+fn _any_sentinel(dir: text) -> bool:
+    file_exists(dir + "/simple_mcpq_PWNED1") or file_exists(dir + "/simple_mcpq_PWNED2") or file_exists(dir + "/simple_mcpq_PWNED3") or file_exists(dir + "/simple_mcpq_PWNED4")
+
+describe "MCP lazy query tools argv contract":
+    it "passes each hostile query as exactly one unchanged argv element":
+        # @req REQ-SSPEC-UNIT
+        step("passes each hostile query as exactly one unchanged argv element")
+        for q in _payloads("/x"):
+            val file_args = _simple_pipe_search_argv(q, "", "src/", "some file.spl")
+            expect(file_args).to_equal(["-n", "--", q, "some file.spl"])
+            val dir_args = _simple_pipe_search_argv(q, "", "src/", "")
+            expect(dir_args).to_equal(["-n", "--glob", "*.spl", "--", q, "src/"])
+            val fn_args = _simple_pipe_search_argv(q, "fn", "src/", "")
+            expect(fn_args[4]).to_equal("^ *fn " + q)
+            val grep_args = _simple_search_grep_argv(q, "", "src/", "")
+            expect(grep_args).to_equal(["-rn", "--include=*.spl", "--", q, "src/"])
+            val ws_args = _simple_pipe_workspace_symbols_argv(q, "a; touch b")
+            expect(ws_args).to_equal(["run", "src/app/cli/query.spl", "lsp-workspace-symbols-json", "--query", q, "--requester", "a; touch b"])
+
+    it "finds a literal hit for a normal query (positive control)":
+        # @req REQ-SSPEC-UNIT
+        step("finds a literal hit for a normal query (positive control)")
+        val dir = _spec_dir()
+        val fixture = dir + "/simple_mcpq_fixture.spl"
+        val _w = file_write(fixture, "fn alpha_needle_probe():\n    0\n")
+        val out = _simple_pipe_search_text("alpha_needle_probe", "", "", fixture)
+        expect(out).to_contain("1:fn alpha_needle_probe():")
+        val (grep_out, _e, _c) = process_run_bounded("grep", _simple_search_grep_argv("alpha_needle_probe", "", "", fixture), 15000, 262144)
+        expect(grep_out).to_contain("1:fn alpha_needle_probe():")
+        val (grep_bad, _e2, _c2) = process_run_bounded("grep", _simple_search_grep_argv(_payloads(dir)[0], "", "", fixture), 15000, 262144)
+        expect(grep_bad).to_equal("")
+        val _rm = dir_remove_all(dir)
+
+    it "runs no injected command for quote, $(), backtick and newline payloads":
+        # @req REQ-SSPEC-UNIT
+        step("runs no injected command for quote, $(), backtick and newline payloads")
+        val dir = _spec_dir()
+        val fixture = dir + "/simple_mcpq_fixture.spl"
+        val _w = file_write(fixture, "fn alpha_needle_probe():\n    0\n")
+        for name in ["simple_mcpq_PWNED1", "simple_mcpq_PWNED2", "simple_mcpq_PWNED3", "simple_mcpq_PWNED4"]:
+            val _d = file_delete(dir + "/" + name)
+        for q in _payloads(dir):
+            val out = _simple_pipe_search_text(q, "", "", fixture)
+            expect(out).to_equal("")
+        expect(_any_sentinel(dir)).to_equal(false)
+        val _rm = dir_remove_all(dir)
+
+describe "MCP lazy query tools dependency/api-diff argv contract":
+    it "keeps hostile file/revision values out of git and grep options":
+        # @req REQ-SSPEC-UNIT
+        step("keeps hostile file/revision values out of git and grep options")
+        val dir = _spec_dir()
+        val sentinel = dir + "/simple_mcpq_PWNED_GIT"
+        val _d = file_delete(sentinel)
+        val rev = "--output=" + sentinel
+        val args = _lazy_query_git_show_argv(rev, "x.spl")
+        expect(args).to_equal(["show", "--end-of-options", rev + ":x.spl"])
+        val (_o, _e, code) = process_run_bounded("git", args, 15000, 262144)
+        expect(code == 0).to_equal(false)
+        expect(file_exists(sentinel)).to_equal(false)
+        for q in _payloads(dir):
+            val mod_name = _lazy_query_module_name(q)
+            val rd = _lazy_query_rev_deps_argv(mod_name)
+            expect(rd.len()).to_equal(5)
+            expect(rd[2]).to_equal("--")
+            val (g_out, _ge, _gc) = process_run_bounded("grep", ["-n", "--", rd[3], dir + "/simple_mcpq_no_such_file.spl"], 15000, 262144)
+            expect(g_out).to_equal("")
+        expect(_any_sentinel(dir)).to_equal(false)
+        val _rm = dir_remove_all(dir)
+
+    it "keeps the old sed/grep/diff results for normal inputs":
+        # @req REQ-SSPEC-UNIT
+        step("keeps the old sed/grep/diff results for normal inputs")
+        expect(_lazy_query_module_name("src/lib/common/text/mod.spl")).to_equal("common.text")
+        expect(_lazy_query_module_name("src/app/cli/query.spl")).to_equal("app.cli.query")
+        val src = "use std.a\nfn alpha():\n    0\nexport alpha\n"
+        expect(_lazy_query_numbered_matches(src, ["fn ", "export "])).to_equal("2:fn alpha():\n4:export alpha\n")
+        expect(_lazy_query_matching_lines(src, ["use "])).to_equal(["use std.a"])
+        expect(_lazy_query_api_line_diff(["fn a()", "fn b()"], ["fn a()", "fn b()"])).to_equal("")
+        val d = _lazy_query_api_line_diff(["fn a()", "fn b()"], ["fn a()", "fn c()"])
+        expect(d).to_contain("< fn b()")
+        expect(d).to_contain("> fn c()")
+        val (show_out, _se, show_code) = process_run_bounded("git", _lazy_query_git_show_argv("HEAD", "CLAUDE.md"), 15000, 262144)
+        expect(show_code).to_equal(0)
+        expect(show_out).to_contain("Simple")

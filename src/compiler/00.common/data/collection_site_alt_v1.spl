@@ -1,0 +1,179 @@
+# Alternative maps for selected compiler collection sites (plan P7).
+#
+# A selected site (see collection_site_select_v1.spl) does not use its builtin
+# Dict. It opens one `AdaptiveMap` here, pinned to the selected algorithm, and
+# keeps the handle in a plain i64 field. An unselected site gets handle -1 and
+# never calls into this module again: its use sites test `handle < 0` inline and
+# run the original Dict code.
+#
+# The maps live in this module, one pool per key/value shape, because a struct
+# that held them would have to import the container code and pay for it even
+# when nothing is selected. Handles are indexes into a pool; a pool only grows.
+# A site that is rebuilt often clears its map (`*_clear_v1`) and keeps the handle.
+#
+# Only point operations exist. A site that iterates its Dict depends on
+# insertion order, which the algorithms do not all keep, so it must not be
+# converted.
+
+use std.nogc_sync_mut.src.collections.adaptive_map.AdaptiveMap
+use std.nogc_sync_mut.sffi.transient.{transient_promote}
+use compiler.common.data.collection_site_select_v1.{collection_site_token_v1}
+
+var site_alt_i64_bool_maps: [AdaptiveMap<i64, bool>] = []
+var site_alt_text_bool_maps: [AdaptiveMap<text, bool>] = []
+var site_alt_text_text_maps: [AdaptiveMap<text, text>] = []
+# Algorithm token per handle, per pool (same index as the map).
+var site_alt_i64_bool_tokens: [text] = []
+var site_alt_text_bool_tokens: [text] = []
+var site_alt_text_text_tokens: [text] = []
+
+fn site_alt_pinned_v1<K, V>(token: text) -> AdaptiveMap<K, V>:
+    var map: AdaptiveMap<K, V> = AdaptiveMap.attributed(AdaptiveMap.new(), token)
+    # Statically selected: no live promotion bookkeeping is wanted.
+    map.set_profiling(false)
+    map
+
+# Publish point for a transient arena scope, called with the scope PAUSED. A
+# map opened, cleared or grown inside the scope was allocated in its arena, and
+# these pools are module globals that no owner root reaches, so they must be
+# promoted here or the scope end frees maps the next module still reads.
+# Promotes every pool: a handle is only an index, the maps are the payload.
+# reason: runtime ABI success flag from rt_transient_heap_promote, not a domain quantity
+# @allow(primitive_api)
+pub fn site_alt_pools_promote_v1() -> bool:
+    val i64_bool_ok = transient_promote(site_alt_i64_bool_maps)
+    val text_bool_ok = transient_promote(site_alt_text_bool_maps)
+    val text_text_ok = transient_promote(site_alt_text_text_maps)
+    val i64_bool_tokens_ok = transient_promote(site_alt_i64_bool_tokens)
+    val text_bool_tokens_ok = transient_promote(site_alt_text_bool_tokens)
+    val text_text_tokens_ok = transient_promote(site_alt_text_text_tokens)
+    i64_bool_ok and text_bool_ok and text_text_ok and i64_bool_tokens_ok and text_bool_tokens_ok and text_text_tokens_ok
+
+# --- i64 -> bool -----------------------------------------------------------
+
+# Handle of a new empty map for `site`; -1 when the site is not selected.
+# reason: the handle is stored unboxed in hot compiler structs so an unselected site allocates nothing
+# @allow(primitive_api)
+pub fn site_alt_i64_bool_open_v1(site: text) -> i64:
+    val token = collection_site_token_v1(site)
+    if token == "":
+        return -1
+    val fresh: AdaptiveMap<i64, bool> = site_alt_pinned_v1(token)
+    site_alt_i64_bool_maps.push(fresh)
+    site_alt_i64_bool_tokens.push(token)
+    site_alt_i64_bool_maps.len() - 1
+
+# reason: raw handle and symbol id, as held by the MIR lowering site
+# @allow(primitive_api)
+pub fn site_alt_i64_bool_has_v1(handle: i64, key: i64) -> bool:
+    site_alt_i64_bool_maps[handle].contains_key(key)
+
+# reason: raw handle and symbol id, as held by the MIR lowering site
+# @allow(primitive_api)
+pub fn site_alt_i64_bool_set_v1(handle: i64, key: i64, value: bool):
+    site_alt_i64_bool_maps[handle].put(key, value)
+
+# Empty the map and keep the handle and its algorithm.
+# reason: raw handle, as held by the MIR lowering site
+# @allow(primitive_api)
+pub fn site_alt_i64_bool_clear_v1(handle: i64):
+    val fresh: AdaptiveMap<i64, bool> = site_alt_pinned_v1(site_alt_i64_bool_tokens[handle])
+    site_alt_i64_bool_maps[handle] = fresh
+
+# Deliberate test seam: no compiler site calls this; specs read state no production API exposes.
+# reason: raw handle in, plain entry count out
+# @allow(primitive_api)
+pub fn site_alt_i64_bool_len_v1(handle: i64) -> i64:
+    site_alt_i64_bool_maps[handle].len()
+
+# Deliberate test seam: no compiler site calls this; specs read state no production API exposes.
+# reason: raw handle, as held by the MIR lowering site
+# @allow(primitive_api)
+pub fn site_alt_i64_bool_algorithm_v1(handle: i64) -> text:
+    site_alt_i64_bool_tokens[handle]
+
+# --- text -> bool ----------------------------------------------------------
+
+# reason: the handle is stored unboxed in the driver context so an unselected site allocates nothing
+# @allow(primitive_api)
+pub fn site_alt_text_bool_open_v1(site: text) -> i64:
+    val token = collection_site_token_v1(site)
+    if token == "":
+        return -1
+    val fresh: AdaptiveMap<text, bool> = site_alt_pinned_v1(token)
+    site_alt_text_bool_maps.push(fresh)
+    site_alt_text_bool_tokens.push(token)
+    site_alt_text_bool_maps.len() - 1
+
+# reason: raw handle, as held by the driver context
+# @allow(primitive_api)
+pub fn site_alt_text_bool_has_v1(handle: i64, key: text) -> bool:
+    site_alt_text_bool_maps[handle].contains_key(key)
+
+# reason: raw handle, as held by the driver context
+# @allow(primitive_api)
+pub fn site_alt_text_bool_get_v1(handle: i64, key: text) -> bool?:
+    site_alt_text_bool_maps[handle].get(key)
+
+# reason: raw handle, as held by the driver context
+# @allow(primitive_api)
+pub fn site_alt_text_bool_set_v1(handle: i64, key: text, value: bool):
+    site_alt_text_bool_maps[handle].put(key, value)
+
+# Deliberate test seam: no compiler site calls this; specs read state no production API exposes.
+# reason: raw handle in, plain entry count out
+# @allow(primitive_api)
+pub fn site_alt_text_bool_len_v1(handle: i64) -> i64:
+    site_alt_text_bool_maps[handle].len()
+
+# Deliberate test seam: no compiler site calls this; specs read state no production API exposes.
+# reason: raw handle, as held by the driver context
+# @allow(primitive_api)
+pub fn site_alt_text_bool_algorithm_v1(handle: i64) -> text:
+    site_alt_text_bool_tokens[handle]
+
+# --- text -> text ----------------------------------------------------------
+
+# reason: the handle is stored unboxed in the driver context so an unselected site allocates nothing
+# @allow(primitive_api)
+pub fn site_alt_text_text_open_v1(site: text) -> i64:
+    val token = collection_site_token_v1(site)
+    if token == "":
+        return -1
+    val fresh: AdaptiveMap<text, text> = site_alt_pinned_v1(token)
+    site_alt_text_text_maps.push(fresh)
+    site_alt_text_text_tokens.push(token)
+    site_alt_text_text_maps.len() - 1
+
+# Deliberate test seam: no compiler site calls this; specs read state no production API exposes.
+# reason: raw handle, as held by the driver context
+# @allow(primitive_api)
+pub fn site_alt_text_text_has_v1(handle: i64, key: text) -> bool:
+    site_alt_text_text_maps[handle].contains_key(key)
+
+# reason: raw handle, as held by the driver context
+# @allow(primitive_api)
+pub fn site_alt_text_text_get_v1(handle: i64, key: text) -> text?:
+    site_alt_text_text_maps[handle].get(key)
+
+# reason: raw handle, as held by the driver context
+# @allow(primitive_api)
+pub fn site_alt_text_text_set_v1(handle: i64, key: text, value: text):
+    site_alt_text_text_maps[handle].put(key, value)
+
+# reason: raw handle, as held by the driver context
+# @allow(primitive_api)
+pub fn site_alt_text_text_remove_v1(handle: i64, key: text):
+    site_alt_text_text_maps[handle].remove(key)
+
+# Deliberate test seam: no compiler site calls this; specs read state no production API exposes.
+# reason: raw handle in, plain entry count out
+# @allow(primitive_api)
+pub fn site_alt_text_text_len_v1(handle: i64) -> i64:
+    site_alt_text_text_maps[handle].len()
+
+# Deliberate test seam: no compiler site calls this; specs read state no production API exposes.
+# reason: raw handle, as held by the driver context
+# @allow(primitive_api)
+pub fn site_alt_text_text_algorithm_v1(handle: i64) -> text:
+    site_alt_text_text_tokens[handle]

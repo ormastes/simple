@@ -1,0 +1,607 @@
+# Storage switch for AST expression node attributes (data plan W3b, owner goal 3).
+#
+# An attribute of an expression node lives either in the owner array of
+# `_AstExpr/nodes.spl` (direct, the default) or in an `AttributeStoreV1` held
+# here (column, array_index or sparse_hash). This module owns the switch: the
+# per-attribute mode, the stores, the access counters, the driver latch and the
+# config readers. `nodes.spl` owns the arrays and asks this module, through
+# functions only, which side holds a value. The state is never imported as a
+# variable: a module that imports another module's array gets a private copy in
+# self-hosted native builds.
+#
+# Attributes: `extra` (0.4% populated in real parses), `s_val`, and `op` (the
+# `i_val` slot of BINARY, UNARY and COMPOUND_ASSIGN nodes, 7.9% of the ids).
+# Default OFF: every mode is 0, no store is built and every accessor in
+# `nodes.spl` takes the array path.
+#
+# Config sources, resolved once per `expr_reset`:
+#   SIMPLE_NODE_ATTR        comma list `<attr>=<direct|column|array_index|sparse_hash>`,
+#                           plus `layout=<aos|soa>` for multi-field side arrays
+#   SIMPLE_NODE_ATTR_SDN    path of an SDN file with `data_policy.rules` layout rows
+#   SIMPLE_NODE_ATTR_COUNT  `1` turns the access counters on
+
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use std.nogc_sync_mut.io_runtime.{env_get_nullable, file_read_nullable}
+use compiler.common.data.attribute_schema_v1.{AttributeStoreV1, AttrPlacementV1, attr_placement_from_token_v1, attr_placement_token_v1, attr_layout_from_token_v1, attr_store_detached_v1}
+use compiler.common.data.data_schema_resolver.{data_attr_storage_resolve_v1, data_policy_rules_from_sdn_v1}
+
+# Mode per attribute: 0 direct, 1 column, 2 sparse_hash, 3 array_index. Held in an
+# array slot so the value persists across interpreter calls.
+var expr_attr_extra_mode: [i64] = [0]
+var expr_attr_extra_stores: [AttributeStoreV1<i64>] = []
+var expr_attr_s_val_mode: [i64] = [0]
+var expr_attr_s_val_stores: [AttributeStoreV1<text>] = []
+var expr_attr_op_mode: [i64] = [0]
+var expr_attr_op_stores: [AttributeStoreV1<i64>] = []
+# 1 when op is placed off the array or access counting is on: the only extra
+# per-read cost of `expr_owner_int` on the default path is this slot read.
+var expr_attr_int_route: [i64] = [0]
+# Access counters. Slots: extra reads, extra writes, s_val reads, s_val writes,
+# op reads, op writes. Cumulative for the process while on; zeroed when switched on.
+var expr_attr_count_on: [i64] = [0]
+var expr_attr_counts: [i64] = [0, 0, 0, 0, 0, 0]
+# Driver latch: [SIMPLE_NODE_ATTR, SIMPLE_NODE_ATTR_SDN, SIMPLE_NODE_ATTR_COUNT]
+# captured once by expr_attr_switch_driver_latch; empty = read the env at each expr_reset.
+var expr_attr_latch: [text] = []
+# Side-array data layout (0 = soa, 1 = aos) from `layout=`; single-field stores
+# answer identically in both, multi-field AttrGroupStoreV1 stores honour it.
+var expr_attr_side_layout_mode: [i64] = [0]
+
+pub val EXPR_ATTR_TREE: text = "compiler.ast"
+pub val EXPR_ATTR_VIEW: text = "compiler.ast.Expr"
+
+# reason: the Ok value only says the config was applied (or which store mode a token names)
+# @allow(primitive_api)
+pub fn expr_attr_mode_of(token: text) -> Result<i64, text>:
+    match attr_placement_from_token_v1(token):
+        case Ok(p):
+            match p:
+                case Embedded: Ok(0)
+                case Column: Ok(1)
+                case SparseHash: Ok(2)
+                case ArrayIndex: Ok(3)
+                case _: Err("node-attr: {token} is unsupported: no safe element reference survives side-array growth or hash rehash")
+        case Err(e): Err(e)
+
+# reason: the Ok value only says the config was applied (or which store mode a token names)
+# @allow(primitive_api)
+pub fn expr_attr_layout_mode_of(token: text) -> Result<i64, text>:
+    match attr_layout_from_token_v1(token):
+        case Ok(l):
+            match l:
+                case Soa: Ok(0)
+                case Aos: Ok(1)
+        case Err(e): Err(e)
+
+# Side-array data layout selected by `layout=` (aos | soa); soa when unset.
+pub fn expr_attr_side_layout() -> text:
+    if expr_attr_side_layout_mode[0] == 1: return "aos"
+    "soa"
+
+# A module array that a native build left unset reads as nil, and a slot array of
+# the wrong width cannot be indexed: both are replaced by `width` zero slots.
+# reason: self-check inputs and verdicts over raw store values; internal to the fail-closed gate
+# @allow(primitive_api)
+pub fn expr_attr_slots_ready(slots: [i64], width: i64) -> [i64]:
+    unsafe:
+        if slots == nil:
+            return expr_attr_zero_slots(width)
+    if slots.len() != width:
+        return expr_attr_zero_slots(width)
+    slots
+
+fn expr_attr_zero_slots(width: i64) -> [i64]:
+    var out: [i64] = []
+    while out.len() < width:
+        out.push(0)
+    out
+
+# Same guard for the latch, which is empty until the driver captures the env.
+pub fn expr_attr_texts_ready(values: [text]) -> [text]:
+    unsafe:
+        if values == nil:
+            return []
+    values
+
+# The store lists need no guard: a store list is only read while its mode is
+# non-zero, and a mode becomes non-zero only after a fresh list was assigned.
+fn expr_attr_nil_guard():
+    expr_attr_extra_mode = expr_attr_slots_ready(expr_attr_extra_mode, 1)
+    expr_attr_s_val_mode = expr_attr_slots_ready(expr_attr_s_val_mode, 1)
+    expr_attr_op_mode = expr_attr_slots_ready(expr_attr_op_mode, 1)
+    expr_attr_int_route = expr_attr_slots_ready(expr_attr_int_route, 1)
+    expr_attr_count_on = expr_attr_slots_ready(expr_attr_count_on, 1)
+    expr_attr_counts = expr_attr_slots_ready(expr_attr_counts, 6)
+    expr_attr_side_layout_mode = expr_attr_slots_ready(expr_attr_side_layout_mode, 1)
+    expr_attr_latch = expr_attr_texts_ready(expr_attr_latch)
+
+# Placement of a store mode. A mode outside 1..3 has no detached store, so it
+# maps to Embedded, whose detached construction fails.
+# reason: node ids, store modes and attribute values are the raw i64 of the AST pool owner arrays (same shape as nodes.spl)
+# @allow(primitive_api)
+pub fn expr_attr_placement_of(mode: i64) -> AttrPlacementV1:
+    if mode == 1: return AttrPlacementV1.Column
+    if mode == 2: return AttrPlacementV1.SparseHash
+    if mode == 3: return AttrPlacementV1.ArrayIndex
+    AttrPlacementV1.Embedded
+
+fn expr_attr_mode_token(mode: i64) -> text:
+    attr_placement_token_v1(expr_attr_placement_of(mode))
+
+# True when the store answers `expected` for `node`.
+# reason: self-check inputs and verdicts over raw store values; internal to the fail-closed gate
+# @allow(primitive_api)
+pub fn expr_attr_i64_slot_is(store: AttributeStoreV1<i64>, node: i64, expected: i64) -> bool:
+    val got: Result<i64, text> = store.get(node)
+    match got:
+        case Ok(v): v == expected
+        case Err(_): false
+
+# How many of `nodes` the store answers with the value at the same position.
+# reason: self-check inputs and verdicts over raw store values; internal to the fail-closed gate
+# @allow(primitive_api)
+pub fn expr_attr_i64_slots_held(store: AttributeStoreV1<i64>, nodes: [i64], values: [i64]) -> i64:
+    var held = 0
+    var i = 0
+    while i < nodes.len():
+        if expr_attr_i64_slot_is(store, nodes[i], values[i]):
+            held = held + 1
+        i = i + 1
+    held
+
+# The self-check verdict: every probe value read back, the count matched, and
+# the retired entry is gone.
+# reason: self-check inputs and verdicts over raw store values; internal to the fail-closed gate
+# @allow(primitive_api)
+pub fn expr_attr_round_trip_ok(held: i64, wanted: i64, counted: i64, retired: bool, gone: bool) -> bool:
+    held == wanted and counted == wanted and retired and gone
+
+# True when the store holds exactly `count` entries and answers `expected` for `node`.
+# reason: self-check inputs and verdicts over raw store values; internal to the fail-closed gate
+# @allow(primitive_api)
+pub fn expr_attr_text_slot_is(store: AttributeStoreV1<text>, node: i64, expected: text, count: i64) -> bool:
+    val got: Result<text, text> = store.get(node)
+    match got:
+        case Ok(v): v == expected and store.len() == count
+        case Err(_): false
+
+# Fail-closed gate: a pre-fix native build can corrupt generic store payloads
+# (doc/08_tracking/bug/native_erased_generic_optional_return_2026-11-15.md),
+# so a non-direct placement is used only after a fresh store round-trips
+# wide, small, negative, 3 (nil-sentinel collision check), and zero values.
+# reason: self-check inputs and verdicts over raw store values; internal to the fail-closed gate
+# @allow(primitive_api)
+pub fn expr_attr_i64_round_trips(placement: AttrPlacementV1) -> bool:
+    match attr_store_detached_v1<i64>("self_check", placement):
+        case Ok(s):
+            var store = s
+            val nodes = [3, 5, 8, 9, 0]
+            val values = [9000000000, 7, -5, 3, 0]
+            var i = 0
+            while i < nodes.len():
+                val _set = store.set(nodes[i], values[i])
+                i = i + 1
+            val held = expr_attr_i64_slots_held(store, nodes, values)
+            val counted = store.len()
+            val retired = store.retire(9)
+            expr_attr_round_trip_ok(held, nodes.len(), counted, retired, not store.has(9))
+        case Err(_): false
+
+# reason: self-check inputs and verdicts over raw store values; internal to the fail-closed gate
+# @allow(primitive_api)
+pub fn expr_attr_text_round_trips(placement: AttrPlacementV1) -> bool:
+    match attr_store_detached_v1<text>("self_check", placement):
+        case Ok(s):
+            var store = s
+            val _a = store.set(3, "round-trip")
+            expr_attr_text_slot_is(store, 3, "round-trip", 1)
+        case Err(_): false
+
+# The requested mode when its store passes the self-check, else 0 (direct) with
+# one diagnostic line.
+# reason: self-check inputs and verdicts over raw store values; internal to the fail-closed gate
+# @allow(primitive_api)
+pub fn expr_attr_checked_mode(mode: i64, is_text: bool) -> i64:
+    if mode == 0:
+        return 0
+    var usable = false
+    if is_text:
+        usable = expr_attr_text_round_trips(expr_attr_placement_of(mode))
+    else:
+        usable = expr_attr_i64_round_trips(expr_attr_placement_of(mode))
+    if usable:
+        return mode
+    eprint("node-attr: {expr_attr_mode_token(mode)} store failed its round-trip self-check on this build; staying on direct storage (see doc/08_tracking/bug/native_erased_generic_optional_return_2026-11-15.md)")
+    0
+
+# Everything direct, no store held. Counting keeps its state.
+fn expr_attr_all_direct():
+    expr_attr_side_layout_mode[0] = 0
+    expr_attr_extra_mode[0] = 0
+    expr_attr_s_val_mode[0] = 0
+    expr_attr_op_mode[0] = 0
+    expr_attr_int_route[0] = expr_attr_count_on[0]
+    expr_attr_extra_stores = []
+    expr_attr_s_val_stores = []
+    expr_attr_op_stores = []
+
+# Config text: comma list of `<attr>=<direct|column|array_index|sparse_hash>` for
+# attr in extra, s_val, op, plus `layout=<aos|soa>` for multi-field side arrays
+# (default soa). Unknown attrs are ignored; an unknown or unsupported token
+# (array_ptr, hash_ptr) turns everything off.
+# reason: the Ok value only says the config was applied (or which store mode a token names)
+# @allow(primitive_api)
+pub fn expr_attr_switch_apply_config(spec: text) -> Result<bool, text>:
+    expr_attr_nil_guard()
+    var extra_mode = 0
+    var s_mode = 0
+    var op_mode = 0
+    var layout_mode = 0
+    for part in spec.split(","):
+        val kv = part.trim().split("=")
+        if kv.len() != 2:
+            continue
+        val key = kv[0].trim()
+        if key != "extra" and key != "s_val" and key != "op" and key != "layout":
+            continue
+        val parsed = if key == "layout": expr_attr_layout_mode_of(kv[1].trim()) else: expr_attr_mode_of(kv[1].trim())
+        match parsed:
+            case Ok(m):
+                if key == "layout":
+                    layout_mode = m
+                elif key == "extra":
+                    extra_mode = m
+                elif key == "op":
+                    op_mode = m
+                else:
+                    s_mode = m
+            case Err(e):
+                expr_attr_all_direct()
+                return Err(e)
+    op_mode = expr_attr_checked_mode(op_mode, false)
+    extra_mode = expr_attr_checked_mode(extra_mode, false)
+    s_mode = expr_attr_checked_mode(s_mode, true)
+    # Store first, then mode + route: a failed store must never leave mode != 0
+    # with an empty store list (the next [0] access would be out of bounds).
+    expr_attr_all_direct()
+    if op_mode != 0:
+        match attr_store_detached_v1<i64>("op", expr_attr_placement_of(op_mode)):
+            case Ok(store): expr_attr_op_stores.push(store)
+            case Err(e): return Err(e)
+        expr_attr_op_mode[0] = op_mode
+        expr_attr_int_route[0] = 1
+    if extra_mode != 0:
+        match attr_store_detached_v1<i64>("extra", expr_attr_placement_of(extra_mode)):
+            case Ok(store): expr_attr_extra_stores.push(store)
+            case Err(e): return Err(e)
+        expr_attr_extra_mode[0] = extra_mode
+    if s_mode != 0:
+        match attr_store_detached_v1("s_val", expr_attr_placement_of(s_mode)):
+            case Ok(store): expr_attr_s_val_stores.push(store)
+            case Err(e): return Err(e)
+        expr_attr_s_val_mode[0] = s_mode
+    expr_attr_side_layout_mode[0] = layout_mode
+    Ok(true)
+
+# Placement selected by SDN `data_policy.rules` layout rows (subject
+# `compiler.ast.Expr.<attr>` site, `compiler.ast.Expr` type, `compiler.ast`
+# module or project), resolved through data_attr_storage_resolve_v1. The
+# `override_spec` (env SIMPLE_NODE_ATTR text) is applied after the rules, so it wins.
+# No rules and an empty override is the off identity. Any error leaves the switch off.
+# reason: the Ok value only says the config was applied (or which store mode a token names)
+# @allow(primitive_api)
+pub fn expr_attr_switch_apply_sdn(source: text, path: text, override_spec: text) -> Result<bool, text>:
+    var spec = ""
+    if source.trim() != "":
+        match data_policy_rules_from_sdn_v1(source, path, EXPR_ATTR_TREE):
+            case Ok(rules):
+                for attr in ["extra", "s_val", "op"]:
+                    match data_attr_storage_resolve_v1(EXPR_ATTR_TREE, EXPR_ATTR_VIEW, attr, rules, "direct"):
+                        case Ok(choice): spec = spec + attr + "=" + choice.choice + ","
+                        case Err(d):
+                            expr_attr_switch_apply_config("")
+                            return Err("{d.subject}: {d.message}")
+            case Err(diags):
+                expr_attr_switch_apply_config("")
+                var parts: [text] = []
+                for d in diags:
+                    parts.push("{d.subject}: {d.message}")
+                return Err(parts.join("; "))
+    expr_attr_switch_apply_config(spec + override_spec)
+
+# One setting: the latched value when the driver has latched, else the env.
+# reason: node ids, store modes and attribute values are the raw i64 of the AST pool owner arrays (same shape as nodes.spl)
+# @allow(primitive_api)
+pub fn expr_attr_setting(slot: i64, name: text) -> text:
+    if expr_attr_latch.len() == 3:
+        return expr_attr_latch[slot]
+    env_get_nullable(name) ?? ""
+
+# expr_reset entry: rule file from SIMPLE_NODE_ATTR_SDN (optional), then the
+# SIMPLE_NODE_ATTR override. Both unset is the off identity.
+# reason: the Ok value only says the config was applied (or which store mode a token names)
+# @allow(primitive_api)
+pub fn expr_attr_switch_apply_env() -> Result<bool, text>:
+    expr_attr_nil_guard()
+    val override_spec = expr_attr_setting(0, "SIMPLE_NODE_ATTR")
+    val sdn_path = expr_attr_setting(1, "SIMPLE_NODE_ATTR_SDN")
+    val count_on = if expr_attr_setting(2, "SIMPLE_NODE_ATTR_COUNT") == "1": 1 else: 0
+    if count_on == 1 and expr_attr_count_on[0] == 0:
+        var i = 0
+        while i < 6:
+            expr_attr_counts[i] = 0
+            i = i + 1
+    expr_attr_count_on[0] = count_on
+    if sdn_path == "":
+        return expr_attr_switch_apply_config(override_spec)
+    match file_read_nullable(sdn_path):
+        case Some(source): expr_attr_switch_apply_sdn(source, sdn_path, override_spec)
+        case None:
+            expr_attr_switch_apply_config("")
+            Err("SIMPLE_NODE_ATTR_SDN file not readable: {sdn_path}")
+
+# C.2 driver adoption: capture SIMPLE_NODE_ATTR / SIMPLE_NODE_ATTR_SDN /
+# SIMPLE_NODE_ATTR_COUNT once (first call wins) and apply them; later expr_reset
+# calls reuse the latched values. A bad config is reported once and leaves it off.
+# reason: the Ok value only says the config was applied (or which store mode a token names)
+# @allow(primitive_api)
+pub fn expr_attr_switch_driver_latch() -> Result<bool, text>:
+    expr_attr_nil_guard()
+    if expr_attr_latch.len() == 3:
+        return Ok(true)
+    expr_attr_latch.push(env_get_nullable("SIMPLE_NODE_ATTR") ?? "")
+    expr_attr_latch.push(env_get_nullable("SIMPLE_NODE_ATTR_SDN") ?? "")
+    expr_attr_latch.push(env_get_nullable("SIMPLE_NODE_ATTR_COUNT") ?? "")
+    val r = expr_attr_switch_apply_env()
+    match r:
+        case Ok(_): pass
+        case Err(e):
+            eprint("node-attr: config rejected, staying on direct storage: {e}")
+            expr_attr_latch[0] = ""
+            expr_attr_latch[1] = ""
+    r
+
+# Drop the driver latch so expr_reset reads the env again (tests, tool reuse).
+pub fn expr_attr_latch_clear():
+    expr_attr_nil_guard()
+    expr_attr_latch.clear()
+
+# [reads, writes] for attr extra / s_val / op; [-1, -1] when counting is off.
+# reason: plain entry or access counts reported to specs and the perf probe
+# @allow(primitive_api)
+pub fn expr_attr_access_counts(attr: text) -> [i64]:
+    expr_attr_nil_guard()
+    if expr_attr_count_on[0] == 0:
+        return [-1, -1]
+    var base = 4
+    if attr == "extra":
+        base = 0
+    if attr == "s_val":
+        base = 2
+    [expr_attr_counts[base], expr_attr_counts[base + 1]]
+
+# One line per process for placement decisions; "" when counting is off.
+pub fn expr_attr_access_summary() -> text:
+    expr_attr_nil_guard()
+    if expr_attr_count_on[0] == 0:
+        return ""
+    var parts: [text] = []
+    for attr in ["extra", "s_val", "op"]:
+        val c = expr_attr_access_counts(attr)
+        parts.push("{attr} reads={c[0]} writes={c[1]}")
+    "node-attr access: " + parts.join("; ")
+
+fn expr_attr_placement_text(mode: i64) -> text:
+    if mode == 0: return "direct"
+    expr_attr_mode_token(mode)
+
+# --- extra ---------------------------------------------------------------
+
+pub fn expr_attr_extra_placement() -> text:
+    expr_attr_placement_text(expr_attr_extra_mode[0])
+
+# Entries held by the extra store; -1 when the switch is off (no store exists).
+# reason: plain entry or access counts reported to specs and the perf probe
+# @allow(primitive_api)
+pub fn expr_attr_extra_present() -> i64:
+    if expr_attr_extra_mode[0] == 0: return -1
+    expr_attr_extra_stores[0].len()
+
+# True when `extra` lives in the store (uncounted; allocation and codec paths).
+# reason: a yes/no routing answer read on the pool hot path; a wrapper type would allocate per read
+# @allow(primitive_api)
+pub fn expr_attr_extra_on() -> bool:
+    expr_attr_extra_mode[0] != 0
+
+# Counts one read; true when the read must go to the store.
+# reason: a yes/no routing answer read on the pool hot path; a wrapper type would allocate per read
+# @allow(primitive_api)
+pub fn expr_attr_extra_read_routed() -> bool:
+    if expr_attr_count_on[0] != 0:
+        expr_attr_counts[0] = expr_attr_counts[0] + 1
+    expr_attr_extra_mode[0] != 0
+
+# Counts one write; true when the write must go to the store.
+# reason: a yes/no routing answer read on the pool hot path; a wrapper type would allocate per read
+# @allow(primitive_api)
+pub fn expr_attr_extra_write_routed() -> bool:
+    if expr_attr_count_on[0] != 0:
+        expr_attr_counts[1] = expr_attr_counts[1] + 1
+    expr_attr_extra_mode[0] != 0
+
+# reason: node ids, store modes and attribute values are the raw i64 of the AST pool owner arrays (same shape as nodes.spl)
+# @allow(primitive_api)
+pub fn expr_attr_extra_read(idx: i64) -> i64:
+    match expr_attr_extra_stores[0].get(idx):
+        case Ok(v): v
+        case Err(_): -1
+
+# -1 is the absent value, so writing it retires the entry.
+# reason: node ids, store modes and attribute values are the raw i64 of the AST pool owner arrays (same shape as nodes.spl)
+# @allow(primitive_api)
+pub fn expr_attr_extra_write(idx: i64, value: i64):
+    if value == -1:
+        expr_attr_extra_stores[0].retire(idx)
+    else:
+        expr_attr_extra_stores[0].set(idx, value)
+
+# Rebuild the store from a dense array. False = `extra` is direct (off, or the
+# store could not be built) and the caller installs `values` as the owner array.
+# reason: node ids, store modes and attribute values are the raw i64 of the AST pool owner arrays (same shape as nodes.spl)
+# @allow(primitive_api)
+pub fn expr_attr_extra_rebuild(values: [i64]) -> bool:
+    expr_attr_nil_guard()
+    if expr_attr_extra_mode[0] == 0:
+        return false
+    expr_attr_extra_stores = []
+    match attr_store_detached_v1<i64>("extra", expr_attr_placement_of(expr_attr_extra_mode[0])):
+        case Ok(store): expr_attr_extra_stores.push(store)
+        case Err(_):
+            expr_attr_extra_mode[0] = 0
+            return false
+    var i = 0
+    while i < values.len():
+        if values[i] != -1:
+            expr_attr_extra_stores[0].set(i, values[i])
+        i = i + 1
+    true
+
+# --- s_val ---------------------------------------------------------------
+
+pub fn expr_attr_s_val_placement() -> text:
+    expr_attr_placement_text(expr_attr_s_val_mode[0])
+
+# reason: plain entry or access counts reported to specs and the perf probe
+# @allow(primitive_api)
+pub fn expr_attr_s_val_present() -> i64:
+    if expr_attr_s_val_mode[0] == 0: return -1
+    expr_attr_s_val_stores[0].len()
+
+# reason: a yes/no routing answer read on the pool hot path; a wrapper type would allocate per read
+# @allow(primitive_api)
+pub fn expr_attr_s_val_on() -> bool:
+    expr_attr_s_val_mode[0] != 0
+
+# reason: a yes/no routing answer read on the pool hot path; a wrapper type would allocate per read
+# @allow(primitive_api)
+pub fn expr_attr_s_val_read_routed() -> bool:
+    if expr_attr_count_on[0] != 0:
+        expr_attr_counts[2] = expr_attr_counts[2] + 1
+    expr_attr_s_val_mode[0] != 0
+
+# reason: a yes/no routing answer read on the pool hot path; a wrapper type would allocate per read
+# @allow(primitive_api)
+pub fn expr_attr_s_val_write_routed() -> bool:
+    if expr_attr_count_on[0] != 0:
+        expr_attr_counts[3] = expr_attr_counts[3] + 1
+    expr_attr_s_val_mode[0] != 0
+
+# reason: node ids, store modes and attribute values are the raw i64 of the AST pool owner arrays (same shape as nodes.spl)
+# @allow(primitive_api)
+pub fn expr_attr_s_val_read(idx: i64) -> text:
+    match expr_attr_s_val_stores[0].get(idx):
+        case Ok(v): v
+        case Err(_): ""
+
+# "" is the absent value, so writing it retires the entry.
+# reason: node ids, store modes and attribute values are the raw i64 of the AST pool owner arrays (same shape as nodes.spl)
+# @allow(primitive_api)
+pub fn expr_attr_s_val_write(idx: i64, value: text):
+    if value == "":
+        expr_attr_s_val_stores[0].retire(idx)
+    else:
+        expr_attr_s_val_stores[0].set(idx, value)
+
+# reason: node ids, store modes and attribute values are the raw i64 of the AST pool owner arrays (same shape as nodes.spl)
+# @allow(primitive_api)
+pub fn expr_attr_s_val_rebuild(values: [text]) -> bool:
+    expr_attr_nil_guard()
+    if expr_attr_s_val_mode[0] == 0:
+        return false
+    expr_attr_s_val_stores = []
+    match attr_store_detached_v1("s_val", expr_attr_placement_of(expr_attr_s_val_mode[0])):
+        case Ok(store): expr_attr_s_val_stores.push(store)
+        case Err(_):
+            expr_attr_s_val_mode[0] = 0
+            return false
+    var i = 0
+    while i < values.len():
+        if values[i] != "":
+            expr_attr_s_val_stores[0].set(i, values[i])
+        i = i + 1
+    true
+
+# --- op ------------------------------------------------------------------
+# `nodes.spl` decides which nodes are op-family (it owns the tag array); this
+# module holds the values of those nodes while op is placed off the array.
+
+pub fn expr_attr_op_placement() -> text:
+    expr_attr_placement_text(expr_attr_op_mode[0])
+
+# Entries held by the op store (one per op-family node); -1 when op is direct.
+# reason: plain entry or access counts reported to specs and the perf probe
+# @allow(primitive_api)
+pub fn expr_attr_op_present() -> i64:
+    if expr_attr_op_mode[0] == 0: return -1
+    expr_attr_op_stores[0].len()
+
+# reason: a yes/no routing answer read on the pool hot path; a wrapper type would allocate per read
+# @allow(primitive_api)
+pub fn expr_attr_op_on() -> bool:
+    expr_attr_op_mode[0] != 0
+
+# True when `i_val` access must take the routed path (op off the array, or counting).
+# reason: a yes/no routing answer read on the pool hot path; a wrapper type would allocate per read
+# @allow(primitive_api)
+pub fn expr_attr_int_routed() -> bool:
+    expr_attr_int_route[0] != 0
+
+pub fn expr_attr_op_note_read():
+    if expr_attr_count_on[0] != 0:
+        expr_attr_counts[4] = expr_attr_counts[4] + 1
+
+pub fn expr_attr_op_note_write():
+    if expr_attr_count_on[0] != 0:
+        expr_attr_counts[5] = expr_attr_counts[5] + 1
+
+# reason: node ids, store modes and attribute values are the raw i64 of the AST pool owner arrays (same shape as nodes.spl)
+# @allow(primitive_api)
+pub fn expr_attr_op_read(idx: i64) -> i64:
+    match expr_attr_op_stores[0].get(idx):
+        case Ok(v): v
+        case Err(_): 0
+
+# reason: node ids, store modes and attribute values are the raw i64 of the AST pool owner arrays (same shape as nodes.spl)
+# @allow(primitive_api)
+pub fn expr_attr_op_write(idx: i64, value: i64):
+    expr_attr_op_stores[0].set(idx, value)
+
+# reason: node ids, store modes and attribute values are the raw i64 of the AST pool owner arrays (same shape as nodes.spl)
+# @allow(primitive_api)
+pub fn expr_attr_op_retire(idx: i64):
+    expr_attr_op_stores[0].retire(idx)
+
+# Fresh empty op store for a pool reload. False = op is direct (off, or the store
+# could not be built); the dense `i_val` the caller installed is then complete.
+# reason: node ids, store modes and attribute values are the raw i64 of the AST pool owner arrays (same shape as nodes.spl)
+# @allow(primitive_api)
+pub fn expr_attr_op_rebuild_begin() -> bool:
+    expr_attr_nil_guard()
+    if expr_attr_op_mode[0] == 0:
+        return false
+    expr_attr_op_stores = []
+    match attr_store_detached_v1<i64>("op", expr_attr_placement_of(expr_attr_op_mode[0])):
+        case Ok(store): expr_attr_op_stores.push(store)
+        case Err(_):
+            expr_attr_op_mode[0] = 0
+            expr_attr_int_route[0] = expr_attr_count_on[0]
+            return false
+    true
+
+# True when any attribute lives in a store or counting is on (counting always
+# raises the int route). `nodes.spl` caches
+# this in its own slot, so the default path never calls into this module.
+# reason: a yes/no routing answer read on the pool hot path; a wrapper type would allocate per read
+# @allow(primitive_api)
+pub fn expr_attr_any_active() -> bool:
+    expr_attr_extra_mode[0] != 0 or expr_attr_s_val_mode[0] != 0 or expr_attr_int_route[0] != 0

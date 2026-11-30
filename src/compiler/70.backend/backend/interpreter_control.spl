@@ -14,7 +14,7 @@ use compiler.hir.hir.*
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext}
-use compiler.backend.interpreter.{InterpreterBackendImpl, resolve_sym_name}
+use compiler.backend.interpreter.{InterpreterBackendImpl, interp_hir_expr_unsigned, resolve_sym_name}
 
 var _interp_range_array_alloc_count: i64 = 0
 
@@ -226,6 +226,17 @@ impl InterpreterBackendImpl:
     fn eval_builtin_method(receiver: HirExpr, method_name: text, args: [HirCallArg], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         """Receiver methods the frontend leaves Unresolved: dispatch on the runtime value kind."""
         val recv = self.eval_expr(receiver, ctx)?
+        # Checked before the argument array below is built, so the desugared
+        # `x = x + y` costs no allocation beyond what `+` itself makes.
+        if args.len() == 1:
+            if method_name == "__plus_merge__":
+                return self.eval_desugared_plus_merge(receiver, recv, args[0].value, ctx, span)
+            if method_name == "merge":
+                match recv:
+                    case Value.Array(_):
+                        # A user-written array `xs.merge(ys)`: extend, as MIR does.
+                        return self.eval_desugared_plus_merge(receiver, recv, args[0].value, ctx, span)
+                    case _: ()
         var a: [Value] = []
         for arg in args:
             val arg_t: HirCallArg = arg
@@ -455,6 +466,34 @@ impl InterpreterBackendImpl:
                         near = near + " " + nm.name + ":" + nf.name
                         near_n = near_n + 1
         Err(BackendError.runtime_error("unresolved method call: {method_name} (receiver kind {recv.type_name()}) at {span.file}:{span.line}:{span.col}; candidates:{near}", Some(span)))
+
+    fn eval_desugared_plus_merge(receiver: HirExpr, recv: Value, addend: HirExpr, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+        """`x.__plus_merge__(y)` is collection_desugar's Pattern B spelling of
+        `x = x + y` (the frontend has no types, so it cannot tell an array
+        extend from arithmetic). Apply `+` by the receiver's runtime value,
+        exactly as a plain `x + y` evaluates here -- int/float widening, text
+        concat, array concat -- or the receiver type's user `__add__` for a
+        class/struct, then store the sum back into the same place (variable,
+        field or index) and return it. Mirrors MIR lower_desugared_plus_merge_v1.
+        A Dict receiver has no `+` and fails as `invalid operands for +`.
+        Bug: doc/08_tracking/bug/hir_interp_desugared_merge_unresolved_2026-12-01.md"""
+        val other = self.eval_expr(addend, ctx)?
+        var add_owner = ""
+        match recv:
+            case Value.Object(ov): add_owner = ctx.env.store.class_name_of(ov.handle)
+            case Value.Struct(stype, _): add_owner = stype
+            case _: ()
+        var sum = recv
+        if add_owner != "":
+            val add_args: [Value] = [recv, other]
+            if val add_res = self.call_method_by_key("{add_owner}::__add__", add_args, ctx):
+                sum = add_res?
+            else:
+                return Err(BackendError.type_error("invalid operands for + ({add_owner} has no __add__)", Some(span)))
+        else:
+            sum = self.eval_binop(HirBinOp.Add, recv, other, span, interp_hir_expr_unsigned(receiver), interp_hir_expr_unsigned(addend))?
+        self.store_place(receiver, sum, ctx, span)?
+        Ok(sum)
 
     fn write_back(target: HirExpr, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
         """Store a mutated value back into the variable a mutating method was called on."""

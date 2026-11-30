@@ -770,6 +770,40 @@ fn tier_shim_family_equivalent(instance_class: &str) -> bool {
         .all(|(owner, def)| is_runtime_tier_owner(owner) && same_class_layout(def, instance_def))
 }
 
+/// Whether `ty` names one of `params` (a function's own type parameters)
+/// anywhere inside it: `T`, `Option<T>`, `[T]`, `Dict<K, V>`, `T?`, `(T, i64)`,
+/// `fn(T) -> U`, ... Such a parameter cannot prove a class mismatch, since
+/// `value_matches_type` compares only the outer name. Exhaustive on purpose:
+/// a new `Type` variant must decide here whether it can carry a parameter.
+fn type_mentions_param(ty: &Type, params: &[String]) -> bool {
+    if params.is_empty() {
+        return false;
+    }
+    let any = |types: &[Type]| types.iter().any(|t| type_mentions_param(t, params));
+    match ty {
+        Type::Simple(name) => params.iter().any(|p| p == name),
+        Type::Generic { name, args } => params.iter().any(|p| p == name) || any(args),
+        Type::Capability { inner, .. } | Type::Pointer { inner, .. } | Type::Optional(inner) => {
+            type_mentions_param(inner, params)
+        }
+        Type::Tuple(items) | Type::Union(items) => any(items),
+        Type::LabeledTuple(fields) => fields.iter().any(|f| type_mentions_param(&f.ty, params)),
+        Type::Array { element, .. } | Type::Simd { element, .. } => type_mentions_param(element, params),
+        Type::Function { params: fn_params, ret } => {
+            any(fn_params) || ret.as_deref().is_some_and(|r| type_mentions_param(r, params))
+        }
+        Type::Constructor { target, args } => {
+            type_mentions_param(target, params) || args.as_deref().is_some_and(any)
+        }
+        Type::TypeBinding { value, .. } => type_mentions_param(value, params),
+        Type::DynTrait(name) => params.iter().any(|p| p == name),
+        Type::UnitWithRepr { .. }
+        | Type::SelfType
+        | Type::ConstKeySet { .. }
+        | Type::DependentKeys { .. } => false,
+    }
+}
+
 /// A discriminating class-argument position where every arity-compatible
 /// candidate declares a typed parameter that rejects the value. Returns the
 /// demangled class name only when the mismatch is provable at runtime: the
@@ -813,6 +847,16 @@ fn provable_class_rejection(candidates: &[Arc<FunctionDef>], values: &[Value]) -
                 accepted = true;
                 break;
             };
+            // A parameter whose type mentions one of the candidate's own type
+            // parameters (`fn f<T>(value: T)`, `Option<T>`, `[T]`, ...) cannot
+            // prove a mismatch, exactly like an untyped one;
+            // `value_matches_type` compares `T` (or `Option`) as a class name
+            // and would turn every class argument into a rejection.
+            // Regression of interpreter_wrong_owner_arg_overload_fallthrough_2026_11_27.
+            if type_mentions_param(ty, &func.generic_params) {
+                accepted = true;
+                break;
+            }
             saw_typed = true;
             if !saw_same_name {
                 if let Type::Simple(ty_name) | Type::Generic { name: ty_name, .. } = ty {

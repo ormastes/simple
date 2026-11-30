@@ -104,6 +104,26 @@ pub fn browser_cpu_raster_css_overrides(theme_id: text) -> text:
             css = "{css}.widget-panel, .widget-card, .widget-menubar, .widget-statusbar {{ border-top-color: rgba(255,255,255,0.22) !important; }}\n"
     css
 
+fn browser_frame_request(tree: UITree, state: UIState, width: i32, height: i32, scroll_y: i32, cpu_fast_css: bool) -> WebRenderRequest:
+    """Build the Web render request BrowserBackend paints for one frame."""
+    val raw_body = render_html_tree(tree.root_node(), state)
+    val body = if scroll_y > 0:
+        "<div id=\"browser_scroll_plane\" style=\"margin-top: -{scroll_y}px;\">{raw_body}</div>"
+    else:
+        raw_body
+    val theme = state.tree.theme_name()
+    val base_css = browser_theme_composed_css(theme)
+    val effective_css = if cpu_fast_css: base_css + "\n" + browser_cpu_raster_css_overrides(theme) else: base_css
+    web_render_adapter_request(WEB_RENDER_TARGET_PURE_SIMPLE, "", "", body, effective_css, "", width, height).with_root_attrs(wm_root_data_attrs(theme))
+
+# reason: Viewport size is the Web render request's own i32 contract.
+@allow(primitive_api)
+pub fn browser_full_css_document_html(tree: UITree, state: UIState, width: i32, height: i32) -> text:
+    """Return the full-CSS HTML document a GPU BrowserBackend paints for this
+    frame, without rendering it and without the CPU-raster CSS overrides, so a
+    caller can feed one document to every backend lane."""
+    web_render_full_html(browser_frame_request(tree, state, width, height, 0, false))
+
 pub fn web_render_engine_is_known(name: text) -> bool:
     """Loud-fail gate for `--web-engine`: only the two real WebRenderBackend
     engines are accepted here (no silent alias-to-default normalization like
@@ -558,16 +578,8 @@ class BrowserBackend:
             self.finish_event_render_roundtrip()
             return
 
-        val raw_body = render_html_tree(tree.root_node(), state)
-        val body = if self.scroll_y > 0:
-            "<div id=\"browser_scroll_plane\" style=\"margin-top: -{self.scroll_y}px;\">{raw_body}</div>"
-        else:
-            raw_body
-        val theme = state.tree.theme_name()
-        val base_css = browser_theme_composed_css(theme)
         val use_cpu_fast = browser_backend_is_cpu_raster(self.gpu_backend_name) and env_get("SIMPLE_BROWSER_CPU_FULL_GLASS") != "1"
-        val effective_css = if use_cpu_fast: base_css + "\n" + browser_cpu_raster_css_overrides(theme) else: base_css
-        val req = web_render_adapter_request(WEB_RENDER_TARGET_PURE_SIMPLE, "", "", body, effective_css, "", self.width, self.height).with_root_attrs(wm_root_data_attrs(theme))
+        val req = browser_frame_request(tree, state, self.width, self.height, self.scroll_y, use_cpu_fast)
         self.last_semantic_snapshot_json = semantic_ui_snapshot_to_json(browser_semantic_snapshot(state))
         val profile = web_render_optimization_profile(req)
         val themed_cache_key = browser_theme_cache_key(

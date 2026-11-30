@@ -149,6 +149,50 @@ fanned out to ~35 heavy workflows. Now:
   writers (`cache-main-writer`, `cache-promotion`, `release`,
   `t32-tools-release`, `candidate`, `macos-phase23-evidence`) keep `false`.
 
+
+### Drift and the guard (2026-11-30)
+
+Nothing enforced the rule above, and by 2026-11-30 thirteen workflows listened
+for plain `pull_request` again. Measured on `release/1.0.0` PRs, 06:47-09:20
+UTC, 40 completed runs of the required job (GitHub-hosted `ubuntu-24.04`; no
+self-hosted runner is registered):
+
+| part | median | max |
+|---|---|---|
+| queue wait (job created -> started) | 1144 s | 3307 s |
+| job (started -> completed) | 145 s | 174 s |
+| - checkout (sparse) | 23 s | 33 s |
+| - xxhsum/LLVM provision + PR endpoint fetch | 14 s | 29 s |
+| - gate step (84-row local tier, `--jobs 8` on 4 vCPU) | 95 s | 137 s |
+
+The wait is the hosted-runner pool, not the job. In the same window 485 hosted
+jobs started for 1137 runner-minutes: 152 jobs / 386 min were PR-event runs of
+non-required workflows (Bootstrap Scripts Contract 244 min, Runtime Link
+Completeness 112, Runtime File Copy Mode 17, Component Builds 8, XRay 5), 55
+jobs / 130 min were the required job itself, and six Phase Ladder rung jobs
+(five `workflow_dispatch`, one push; 340-minute timeout) held six slots for the
+whole window. Live samples showed 8-10 jobs running while 5-7 required-gate
+jobs sat queued.
+
+- Seven of the thirteen have a push lane and are label-gated again:
+  bootstrap-sanity-evidence, bootstrap-scripts-contract, component-build,
+  macos-stage3-hir-memory, riscv-rtl-truth, runtime-file-copy-mode,
+  runtime-link-completeness-platforms. A push lane is bounded to one run per
+  workflow per ref by `cancel-in-progress`; a PR lane scales with the number of
+  open PRs.
+- Six are PR-only with narrow `paths:` and stay as they are, listed in
+  `scripts/check/pr_workflow_label_gate_exempt.txt`: gating them on `ci:full`
+  would leave them with no automatic run. Give one a push trigger, then gate it
+  and drop its entry.
+- `sh scripts/check/check-pr-workflow-label-gate.shs` (manifest row
+  `local-pr-workflow-label-gate`, run by the required job) fails a PR that adds
+  an ungated `pull_request` / `pull_request_target` workflow or a job that runs
+  for any label. The job check is a presence check on the job-level `if:`.
+
+Not fixed by this: the required job is still about 145 s of work once it has
+a runner (the local tier grew from 10 rows to 84), and long
+`workflow_dispatch` runs share the same pool as the required check.
+
 ## Notes
 
 - Run the loop detached from anything slow. Every minute spent between step 3

@@ -296,3 +296,27 @@ term 1 (fixed ~2.7 GB import-closure load intrinsic to the interpreted-worker
 spawn) and term 2 (unbounded creep inside the interpreted `parse` step,
 unattributed) both stand, same owner split (seed-fix lane for term 2 with a
 Linux gdb/sampler grant; bootstrap redesign for term 1). Not attempted here.
+
+## Addendum 2026-11-30 (lane p3-w2, base `3c31accdba0` = origin/release/1.0.0) — BLOCKED, status OPEN
+
+Source re-check of the two terms:
+
+- **Term 1** (fixed ~2.7-3.1 GB) — the interpreted worker still loads the
+  whole driver + LLVM import closure before any `[build]` step:
+  `src/app/cli/bootstrap_main.spl:197` `run_native_build_worker(worker_args)`;
+  `src/compiler_rust/compiler/src/module_cache.rs` still has 9
+  `thread_local` process-lifetime retention sites. Intrinsic to the
+  interpreted-worker spawn shape — the redesign item, not contained.
+- **Term 2** (creep while `parse 0/2`) — still unattributed. The parse loop
+  in `src/compiler/80.driver/driver_source_parse_retained.spl:218-302` now
+  emits an in-flight receipt per file and no longer publishes resolver
+  aliases (the 1.5 GiB/30 s staged-codegen copy noted there); the producer
+  tree fingerprints in `driver_build/incremental.spl` are per-process
+  memoised. None of these is shown to be the creep, and no 2^31 backtrace
+  exists, so no fix is claimed. A "fix" chosen from source reading alone
+  would be unverifiable here.
+
+Not run: this host's memory-reserve guard refuses native builds (and this
+lane is forbidden to run them), so `parse` cannot be reached. Exact
+attribution command is unchanged from the 2026-11-10 addendum (Linux,
+>= 8 GB free, `break abort`, `bt 60`, or `SIMPLE_INTERP_SAMPLE=1`).
