@@ -126,6 +126,23 @@ this result. No registration request ID was produced. This successful SDN
 probe covers the two-key reproducer. Full encoder, core/MCP, package and
 manual qualification are still pending.
 
+The independent `test/diagnostic/interpreter_indexed_array_write_probe.spl`
+fixture reproduced numeric array corruption on rc.71. Starting from
+`[11, 22, 33]`, a plain write of `255` to slot 1 produced three unknown values.
+The script printed FAIL even though direct script dispatch returned exit 0.
+The logs use `array-write-` in the registration diagnostic directory. This is
+the same class of corruption observed during SDN sorting and a concrete
+reproduction of a failure that can poison the SHA-256 working arrays. The
+registration error had no source location, so its exact first failed write
+remains unconfirmed.
+
+The interpreter source now builds replacement arrays using explicit branches
+and the existing `backend_value_array_v1` constructor used for array methods.
+The fixture also covers compound assignment once plain assignment succeeds.
+The rc.71 candidate embeds the old interpreter, so verifying this change
+requires a rebuilt producer. Check the explicit PASS marker as well as the
+exit code, then run the SHA and registration probes and compiler/core gates.
+
 ## Bounded source-path audit and unblock requirement
 
 The follow-up audit found no demonstrated narrow test route for this candidate.
