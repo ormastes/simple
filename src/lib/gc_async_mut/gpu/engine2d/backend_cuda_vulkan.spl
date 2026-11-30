@@ -90,6 +90,7 @@ pub class CudaVulkanBackend:
     last_frame_handoffs: i64
     frame_poisoned: bool
     poison_reason: text
+    interop_quarantined: bool
     w: i32
     h: i32
     clip_enabled: bool
@@ -119,6 +120,7 @@ pub class CudaVulkanBackend:
             last_frame_handoffs: 0,
             frame_poisoned: false,
             poison_reason: "",
+            interop_quarantined: false,
             w: 0,
             h: 0,
             clip_enabled: false,
@@ -153,10 +155,20 @@ pub class CudaVulkanBackend:
             val _sv2 = vulkan_sffi_destroy_semaphore(self.vk_sem_cuda_to_vk)
             self.vk_sem_cuda_to_vk = 0
 
+    me _note_fence_wait(waited: bool, site: text) -> bool:
+        """Classify one host fence wait. A timed-out wait leaves the GPU still
+        writing the shared buffer, so the frame is poisoned, never published."""
+        if waited:
+            return true
+        self._poison_frame(site + ":fence-timeout")
+        false
+
     me _retire_pending_vk_fence():
         if self.pending_vk_fence > 0:
-            val _w = vulkan_sffi_wait_fence(self.pending_vk_fence, _VK_FENCE_TIMEOUT_NS)
-            val _d = vulkan_sffi_destroy_fence(self.pending_vk_fence)
+            val waited = vulkan_sffi_wait_fence(self.pending_vk_fence, _VK_FENCE_TIMEOUT_NS)
+            # A fence still in flight must not be destroyed; leak it (quarantine).
+            if self._note_fence_wait(waited, "cuda_vulkan.retire"):
+                val _d = vulkan_sffi_destroy_fence(self.pending_vk_fence)
             self.pending_vk_fence = 0
 
     me _poison_frame(reason: text):
@@ -277,8 +289,9 @@ pub class CudaVulkanBackend:
                 if vulkan_sffi_end_compute(cmd):
                     val fence = vulkan_sffi_submit_with_semaphores(cmd, rem_wait, 0)
                     if fence > 0:
-                        val _wf = vulkan_sffi_wait_fence(fence, _VK_FENCE_TIMEOUT_NS)
-                        val _df = vulkan_sffi_destroy_fence(fence)
+                        val waited = vulkan_sffi_wait_fence(fence, _VK_FENCE_TIMEOUT_NS)
+                        if self._note_fence_wait(waited, "cuda_vulkan.drain"):
+                            val _df = vulkan_sffi_destroy_fence(fence)
                         consumed = true
             if not consumed:
                 val _wi = vulkan_sffi_wait_idle()
@@ -292,6 +305,11 @@ pub class CudaVulkanBackend:
             self.vk.host_mirror_frame_fresh = false
             self.vk.present_damage_valid = false
             self.cuda_dirty = false
+        # A Vulkan view that mutated its host copy (engine glass fallback, an
+        # ineligible dispatch) downloads the shared buffer without consuming
+        # the pending CUDA->Vulkan handoff: never attestable on this lane.
+        if self.vk.cpu_fallback_used:
+            self._poison_frame("cuda_vulkan.vk-host-fallback:" + self.vk.cpu_fallback_reason)
         self.owner = 0
         not self.frame_poisoned
 
@@ -304,6 +322,8 @@ pub class CudaVulkanBackend:
         carries handle 0 and identity 0, and a poisoned frame reads as
         `completion_unknown` with no pixels.
         """
+        if self.vk.cpu_fallback_used:
+            self._poison_frame("cuda_vulkan.vk-host-fallback:" + self.vk.cpu_fallback_reason)
         if self.frame_poisoned:
             return engine2d_readback([], "completion_unknown")
         if rb.source == "device_readback":
@@ -536,6 +556,15 @@ impl RenderBackend for CudaVulkanBackend:
             return
         val _drained = self._drain_for_readback()
         val _rem = vulkan_take_pending_wait_semaphore()
+        if self.frame_poisoned and not vulkan_sffi_wait_idle():
+            # Completion still unknown: the device may be using the shared
+            # buffer and semaphores. Keep them alive (mirrors the Vulkan
+            # lane keeping a completion_unknown backend) instead of freeing.
+            # After a successful device wait-idle nothing can reference
+            # them, so the release below is safe.
+            self.interop_quarantined = true
+            self.initialized = false
+            return
         self._release_interop_handles()
         self.initialized = false
         self.w = 0
@@ -650,7 +679,7 @@ impl RenderBackend for CudaVulkanBackend:
             self.vk.present()
 
     me read_pixels() -> [u32]:
-        if not self._drain_for_readback():
+        if not self._drain_for_readback() or self.vk.cpu_fallback_used:
             return []
         self.vk.read_pixels()
 
