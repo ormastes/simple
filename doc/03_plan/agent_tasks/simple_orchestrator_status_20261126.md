@@ -470,8 +470,10 @@ There is no run 4: the 03:32 run is numbered 5 after its archived log,
 ## Status — 2026-11-30 (P3 → P3 lane, interim, on hold behind P4)
 
 Lane `/home/yoon/dev/p3p3-lane-20261128`. There is **no P3b binary yet**. The
-compile is 260 of about 1648 modules in and is held until P4 finishes
-(coordinator decision); everything after the compile has been rehearsed.
+compile has 220 modules recorded in `build_cache.sdn` (237 published object
+files; run 6 left 23 more unpublished in its codegen pool, 260 files in all)
+out of 1522 that produce an object. It is held until P4 finishes (coordinator
+decision); everything after the compile has been rehearsed.
 
 ### Route
 
@@ -499,15 +501,16 @@ compile is 260 of about 1648 modules in and is held until P4 finishes
 
 | Run | Window | Result |
 |---|---|---|
-| 5 (`build-p3b5`) | 03:22 – 04:16 | Stopped by the lane guard. 237 objects, 220 of them recorded in `build_cache.sdn`. cgroup peak 40.0 GB, during the parse shards. |
-| 6 (`build-p3b6`, `--p3b-cache-from` run 5) | 04:21 – 04:42 | Stopped by the lane guard. 260 objects. cgroup peak 27.8 GB. |
+| 5 (`build-p3b5`) | 03:22 – 04:16 | Stopped by the lane guard. 237 published objects, 220 of them recorded in `build_cache.sdn`. cgroup peak 37.2G (unit journal), during the parse shards. |
+| 6 (`build-p3b6`, `--p3b-cache-from` run 5) | 04:21 – 04:42 | Stopped by the lane guard in its first codegen batch (`done=5 total=48`). No new published object; 23 unpublished pool objects. cgroup peak 27.8G (unit journal). |
 
 - Guard `p3p3-guard5` (`guard5.sh`): when host MemAvailable is below 15 GB it
   stops the packager unit `p3p3-pkg` first and `p3p3-p3b` on the next check; it
   also stops `p3p3-pkg` below 4 GB of free disk. It only stops units. It fired
   at 04:09:34 and 04:15:04 (packager) and at 04:16:09 and 04:42:43 (P3b).
-- At both P3b stops P3b held 20–22 GB and P4 24–34 GB. The rest of the host
-  was other sessions' builds, about 37–57 GB.
+- At both P3b stops P3b held about 22 GB and P4 22–33 GB (`mem.log`, 04:06
+  and 04:42). The rest of the host was other sessions' builds: about 37–57 GB,
+  inferred as `free` "used" (101 and 92 GB) minus the two units.
 - P3b was not running when the host OOM killed P4's MIR worker at 05:28. The
   `p3b=` values for 05:26–05:28 in the lane's `mem.log` are from 2026-11-29:
   that log records times without dates.
@@ -519,11 +522,25 @@ compile is 260 of about 1648 modules in and is held until P4 finishes
 | Cache | Reused | Rebuilt |
 |---|---|---|
 | HIR | 1648 of 1648 (`[hir-cache] hits=1648 misses=0`) | 0 |
-| Objects | 220, the rows run 5 had recorded (the first staged batch reported 46 cached of 49) | 23 modules, all built by run 5 in its last, unrecorded partial batch |
+| Objects | 0 observed | 23 of the first batch's 43, all already recorded by run 5 — object reuse via `--p3b-cache-from` NOT demonstrated |
 
-A stop costs about 15 minutes of restart (parse and HIR load) plus one partial
-batch. The run scripts now export `SIMPLE_CACHE_MAX_BYTES=8589934592`, because
-the default HIR and frontend cache caps evict entries between launches.
+Run 6's only codegen batch logged `43 uncached module(s)`, the same count as
+run 5's first batch, and reached `done=5 total=48` before the stop. A restart
+took 17.6 minutes to reach codegen (`elapsed_ms=1059059`). Until object reuse
+is shown, a stop costs that restart plus, in the worst case, every object
+built so far.
+
+Why the objects missed is not established. Observed: each
+`aot-*.o.capsule-receipt` and each `build_cache.sdn` row carries the absolute
+object path under the run 5 build root, and `--p3b-cache-from` copies them
+unchanged into a root with a different path. Hypothesis (inferred, untested):
+the lookup rejects a receipt whose path is not the current cache path. The next
+resume tests it without editing any cache file: the stopped root is renamed
+and the new run is given the original root path, so the copied paths are valid
+again. The result will be recorded either way.
+
+The run scripts now export `SIMPLE_CACHE_MAX_BYTES=8589934592`, because the
+default HIR and frontend cache caps evict entries between launches.
 
 ### Hand-packaging recipe (rehearsed on P3a's objects)
 
@@ -557,17 +574,23 @@ Rehearsal over a copy of P3a's cache index (1522 rows), in `rehearse5/`:
   hello prints `hello`, `mini_check` prints `executed=3 failed=0`.
 - P3a baseline with the same script: `mini_check` prints
   `executed=3 failed=0`; the lambda probe prints
-  `lambda_text=[193849525007041/a/x]` where `r/a/x` is expected. That is the
+  a raw integer in place of the captured text, e.g.
+  `lambda_text=[193849525007041/a/x]`, where `r/a/x` is expected. That is the
   recorded lambda text-capture bug showing in P3a's output.
 
-Compiling the packager with Stage 2 instead was dropped: it produced 44
-objects of 786 modules in 34 minutes. Stage 2 has no `run` command, which is
+Compiling the packager with Stage 2 instead was dropped: when the guard
+stopped it, its cache held 44 objects (`find`) against `total=786` in its
+build log, after 34 minutes of CPU time (unit journal). Stage 2 has no `run`
+command, which is
 why the seed interprets it.
 
 ### Left for P3b
 
-1. After P4 finishes: run 7 from the `build-p3b6` cache (about 1400 modules,
-   roughly 2 hours at the 2026-11-29 rate; that run peaked at 38.3 GB).
+1. After P4 finishes: run 7, resumed at the original run 5 root path (see
+   the hypothesis above). Plan for the worst case: no object reuse, all 1522
+   objects, up to about 3 hours (inferred from run 2 on 2026-11-29, which took
+   10,598 s for all 1648 modules and peaked at 38,343 MB in `mem.log`). If the
+   220 recorded objects are reused, about 1300 remain (inferred).
 2. Package, link and sanity-check with the recipe above; record sha256.
 3. Run the lambda probe on P3b's output to see whether the backported
    `5c1fcf2254a` took.
