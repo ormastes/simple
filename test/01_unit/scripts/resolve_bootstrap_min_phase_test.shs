@@ -208,14 +208,27 @@ fi
 if [ "\${1:-}" = "release" ] && [ "\${2:-}" = "download" ]; then
   tag=\$3
   dir=
+  triple="simple-bootstrap-\${tag#rc-}-x86_64-pc-windows-msvc.spk"
+  triple_matches=0
   shift 3
   while [ \$# -gt 0 ]; do
     case "\$1" in
+      --pattern)
+        case "\$triple" in \$2) triple_matches=1 ;; esac
+        shift 2 ;;
       -D) dir=\$2; shift 2 ;;
       *) shift ;;
     esac
   done
-  cp "$fx/spks/\${tag}.spk" "\$dir/simple-bootstrap-\${tag#rc-}-windows-x86_64.spk"
+  case "\${FIXTURE_RELEASE_NAMING:-legacy}" in
+    triple|ambiguous)
+      [ "\$triple_matches" -eq 1 ] || exit 1
+      cp "$fx/spks/\${tag}.spk" "\$dir/\$triple"
+      if [ "\$FIXTURE_RELEASE_NAMING" = ambiguous ]; then
+        cp "$fx/spks/\${tag}.spk" "\$dir/simple-bootstrap-\${tag#rc-}-windows-x86_64-msvc.spk"
+      fi ;;
+    *) cp "$fx/spks/\${tag}.spk" "\$dir/simple-bootstrap-\${tag#rc-}-windows-x86_64.spk" ;;
+  esac
   exit 0
 fi
 exit 1
@@ -235,7 +248,37 @@ grep -Fq "rel-phase3" "$fx/invoked.log" || fail "expected release phase 3 probed
 if grep -Fq "rel-phase2" "$fx/invoked.log"; then fail "release phase 2 must be skipped before probing"; fi
 grep -Fq "phase 2 < min_phase 3" "$fx/err12" || fail "expected phase 2 skip diagnostic"
 
-# 13-15. Operational failures remain distinct, redacted and never qualify.
+# 13. A published target-triple spelling still passes the original phase/Hello gates.
+: > "$fx/invoked.log"
+out=$(cd "$fx/repo" && PATH="$fx/fakebin:$PATH" FIXTURE_RELEASE_NAMING=triple \
+  SIMPLE_BOOTSTRAP_COMPILER=release \
+  sh "$resolver" --platform windows-x86_64-msvc --config config/bootstrap/windows-msvc.sdn \
+  --work-dir "$fx/work-triple" 2>"$fx/err-triple")
+case "$out" in
+  *"/release-rc-1.0.0-rc.3/"*" 3") ;;
+  *) fail "expected target-triple release phase 3, got '$out'" ;;
+esac
+[ -f "$fx/work-triple/release-rc-1.0.0-rc.3/simple-bootstrap-1.0.0-rc.3-x86_64-pc-windows-msvc.spk" ] || fail "target-triple SPK missing"
+grep -Fq "rel-phase3" "$fx/invoked.log" || fail "target-triple compiler never probed"
+if grep -Fq "rel-phase2" "$fx/invoked.log"; then fail "target-triple phase 2 compiler was probed"; fi
+
+# 14-15. A different ABI and two matching archives must both be refused.
+for naming in triple ambiguous; do
+  platform=windows-x86_64
+  if [ "$naming" = ambiguous ]; then platform=windows-x86_64-msvc; fi
+  : > "$fx/invoked.log"
+  set +e
+  out=$(cd "$fx/repo" && PATH="$fx/fakebin:$PATH" FIXTURE_RELEASE_NAMING="$naming" \
+    SIMPLE_BOOTSTRAP_COMPILER=release sh "$resolver" --platform "$platform" \
+    --config config/bootstrap/windows-msvc.sdn --work-dir "$fx/refused-$naming" 2>"$fx/error-$naming")
+  rc=$?
+  set -e
+  [ "$rc" -eq 1 ] && [ -z "$out" ] || fail "$naming archive falsely qualified"
+  [ ! -s "$fx/invoked.log" ] || fail "$naming archive reached the compiler probe"
+done
+grep -Fq 'expected one SPK' "$fx/error-ambiguous" || fail "missing ambiguous package diagnostic"
+
+# 16-18. Operational failures remain distinct, redacted and never qualify.
 # These are resolver fixtures, not actual compiler/release admission evidence.
 cat > "$fx/fakebin/gh" <<'GH_FAILURE'
 #!/bin/sh
@@ -288,4 +331,4 @@ grep -Rq 'missing runtime DLL' "$fx/failure-version" || fail "missing decisive v
 if grep -Rq 'secret-version' "$fx/error-version" "$fx/failure-version"; then fail "version URL credential leaked"; fi
 [ -z "$(find "$fx/failure-version" -name 'build.log' -print)" ] || fail "version failure reached Hello compile"
 
-echo "PASS — resolver floor, release qualification and operational diagnostic contracts verified (15 checks)"
+echo "PASS — resolver floor, release qualification and operational diagnostic contracts verified (18 checks)"
