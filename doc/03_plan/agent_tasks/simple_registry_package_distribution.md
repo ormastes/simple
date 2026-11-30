@@ -99,6 +99,16 @@ shared directory, UTF-8 preservation across ASCII folding, and the `LPT²`
 alias. Logs use `package-path-utf8-`. Full Unicode host normalization and
 handle-relative staging still need verification. The preflight itself does
 not create files or establish filesystem containment.
+
+The verified archive staging API now creates a fresh private directory,
+writes and rereads each validated member through the host's root-relative
+no-follow binary operations, and records the requested file modes. It leaves
+activation to a later step. `package_archive_stage_probe.spl` passed the
+pre-I/O unsafe-path refusal case. The rc.71 provider first returned a nil
+platform name. With the nil guard in place, it refused the known fixture
+parent at the real-directory check, leaving valid writes unverified. Logs
+use `package-stage-` and `package-stage-platform-`. Full Unicode host alias
+handling, mode application, descriptor validation, and activation remain open.
 The package descriptor bytes still need schema and trusted digest validation
 before filesystem writes. PACK-01 through PACK-04 stay pending.
 

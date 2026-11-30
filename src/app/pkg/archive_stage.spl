@@ -1,0 +1,59 @@
+# Materialize archive bytes into a fresh private staging directory. A staged
+# tree cannot be activated until descriptor, platform modes and policy pass.
+use app.pkg.archive.{PackageArchiveLimits, decode_verified_package_archive}
+use app.pkg.archive_paths.{validate_package_archive_paths}
+use std.common.archive.ustar.{UstarFile}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_write_bytes_under_root, file_read_under_root_bytes}
+
+pub struct StagedPackageMember:
+    path: text
+    requested_mode: i64
+    size: i64
+
+pub struct StagedPackageArchive:
+    root: text
+    archive_sha256: text
+    members: [StagedPackageMember]
+
+pub fn stage_verified_package_archive(data: [u8], expected_sha256: text, limits: PackageArchiveLimits,
+        owned_parent: text) -> Result<StagedPackageArchive, text>:
+    val files = decode_verified_package_archive(data, expected_sha256, limits)?
+    val stage = stage_package_members(files, owned_parent)?
+    Ok(StagedPackageArchive(root: stage.root, archive_sha256: expected_sha256, members: stage.members))
+
+struct PackageMemberStage:
+    root: text
+    members: [StagedPackageMember]
+
+# Host I/O seam shared by archive staging and its filesystem fixture.
+fn stage_package_members(files: [UstarFile], owned_parent: text) -> Result<PackageMemberStage, text>:
+    validate_package_archive_paths(files)?
+    if not dir_is_real_no_follow(owned_parent):
+        return Err("Package stage parent must be an owned real directory")
+    val stage_root = secure_temp_dir(owned_parent, ".simple-package-stage-")?
+    var members: [StagedPackageMember] = []
+    for file in files:
+        val relative = file.path
+        if not file_write_bytes_under_root(stage_root, relative, file.data):
+            return Err("Package staging write failed for '{relative}'; retained stage: {stage_root}")
+        val size = file.data.len() as i64
+        val read_limit = if size == 0: 1 else: size
+        val observed = match file_read_under_root_bytes(stage_root, relative, read_limit):
+            case Ok(bytes): bytes
+            case Err(reason):
+                return Err("Package staging readback failed for '{relative}': {reason}; retained stage: {stage_root}")
+        if not _package_stage_bytes_equal(file.data, observed):
+            return Err("Package staging readback differs for '{relative}'; retained stage: {stage_root}")
+        members.push(StagedPackageMember(path: relative, requested_mode: file.mode, size: size))
+    Ok(PackageMemberStage(root: stage_root, members: members))
+
+fn _package_stage_bytes_equal(expected: [u8], observed: [u8]) -> bool:
+    if expected.len() != observed.len():
+        return false
+    var index = 0
+    while index < expected.len():
+        if expected[index] != observed[index]:
+            return false
+        index = index + 1
+    true
