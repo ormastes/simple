@@ -1,0 +1,127 @@
+#!/bin/sh
+# Matched physical comparisons use the same lock as other Processing proofs.
+set -eu
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+output=${SIMPLE_TILE_PERF_OUTPUT_DIR:-}
+uuid=${SIMPLE_TILE_PERF_DEVICE_UUID:-}
+cutlass=${SIMPLE_TILE_PERF_CUTLASS_AOT:-}
+tilelang=${SIMPLE_TILE_PERF_TILELANG_AOT:-}
+cute=${SIMPLE_TILE_PERF_CUTE_AOT:-}
+lock=${SIMPLE_TILE_PERF_DEVICE_LOCK:-/tmp/simple-processing-device-qualification.lock}
+context=${SIMPLE_TILE_PERF_CONTEXT:-isolated}
+mode=benchmark
+quick=false
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        --output-dir) test "$#" -ge 2 || exit 64; output=$2; shift ;;
+        --uuid) test "$#" -ge 2 || exit 64; uuid=$2; shift ;;
+        --cutlass-aot) test "$#" -ge 2 || exit 64; cutlass=$2; shift ;;
+        --tilelang-aot) test "$#" -ge 2 || exit 64; tilelang=$2; shift ;;
+        --cute-aot) test "$#" -ge 2 || exit 64; cute=$2; shift ;;
+        --context-only) mode=context ;;
+        --host-only) mode=host ;;
+        --primary-context) context=primary ;;
+        --quick) quick=true ;;
+        *) echo "unknown CUDA Tile benchmark option: $1" >&2; exit 64 ;;
+    esac
+    shift
+done
+case $context in
+    isolated|primary) ;;
+    *) echo "invalid CUDA context mode: $context" >&2; exit 64 ;;
+esac
+if [ -z "$output" ]; then
+    output=$(mktemp -d "${TMPDIR:-/tmp}/simple-cuda-tile-libraries.XXXXXX")
+else
+    mkdir -p "$output"
+    output=$(CDPATH= cd -- "$output" && pwd)
+fi
+if [ -e "$output/build.stdout" ] || [ -e "$output/results.csv" ]; then
+    echo "CUDA Tile benchmark evidence already exists in $output" >&2
+    exit 73
+fi
+printf 'CUDA Tile benchmark evidence directory: %s\n' "$output" >&2
+build_status=0
+timeout --kill-after=5s "${SIMPLE_TILE_PERF_BUILD_TIMEOUT:-120s}" \
+    sh "$here/prepare_cuda_tile_gemm_cublas.shs" "$output" \
+    >"$output/build.stdout" 2>"$output/build.stderr" || build_status=$?
+if [ "$build_status" -ne 0 ]; then
+    printf 'stage: build\nexit: %s\n' "$build_status" >"$output/outcome.sdn"
+    cat "$output/build.stderr" >&2
+    exit "$build_status"
+fi
+cat "$output/build.stderr" >&2
+record_image() {
+    image=$(realpath -- "$1")
+    if [ ! -f "$image" ] || [ ! -r "$image" ]; then
+        echo "CUDA Tile $2 artifact is unavailable: $image" >&2
+        return 1
+    fi
+    retained=$(mktemp "$output/$2-XXXXXX.so")
+    cp --reflink=auto -- "$image" "$retained"
+    chmod a-w "$retained"
+    printf '%s\n' "$image" >"$output/$2.source-path"
+    sha256sum "$retained" >"$output/$2.sha256"
+    printf '%s\n' "$retained"
+}
+if [ -n "$cutlass" ]; then cutlass=$(record_image "$cutlass" cutlass); fi
+if [ -n "$tilelang" ]; then tilelang=$(record_image "$tilelang" tilelang); fi
+if [ -n "$cute" ]; then cute=$(record_image "$cute" cute); fi
+if [ "$mode" = host ]; then
+    cat "$output/build.stdout"
+    set -- --inspect-only
+    if [ -n "$cutlass" ]; then set -- "$@" --cutlass-aot "$cutlass"; fi
+    if [ -n "$tilelang" ]; then set -- "$@" --tilelang-aot "$tilelang"; fi
+    if [ -n "$cute" ]; then set -- "$@" --cute-aot "$cute"; fi
+    if [ "$#" -gt 1 ]; then
+        status=0
+        env -u LD_PRELOAD -u LD_AUDIT timeout --kill-after=5s "${SIMPLE_TILE_PERF_INSPECT_TIMEOUT:-30s}" "$output/bench" "$@" \
+            >"$output/inspect.stdout" 2>"$output/inspect.stderr" || status=$?
+        printf 'stage: host-inspect\nexit: %s\n' "$status" >"$output/outcome.sdn"
+        cat "$output/inspect.stderr" >&2
+        cat "$output/inspect.stdout"
+        exit "$status"
+    fi
+    exit 0
+fi
+
+exec 9>>"$lock"
+if ! flock -w "${SIMPLE_TILE_PERF_LOCK_WAIT:-60}" 9; then
+    echo "CUDA Tile device qualification lock unavailable" >&2
+    exit 75
+fi
+nvidia-smi --query-gpu=name,uuid,driver_version --format=csv,noheader >"$output/devices.csv"
+uuid=$(awk -F ', *' -v requested="$uuid" '
+    /GB10/ && (requested == "" || $2 == requested) { chosen=$2; count++ }
+    END { if (count != 1 || chosen !~ /^GPU-[0-9a-f-]+$/) exit 1; print chosen }
+' "$output/devices.csv") || {
+    echo "select exactly one visible GB10 using --uuid GPU-..." >&2
+    exit 69
+}
+printf 'cuda_uuid: "%s"\ncontext: %s\nmode: %s\n' "$uuid" "$context" "$mode" > "$output/target.sdn"
+nvidia-smi -i "$uuid" --query-compute-apps=pid,used_memory --format=csv,noheader >"$output/compute-processes.csv"
+if [ -s "$output/compute-processes.csv" ]; then
+    printf 'exit: 75\nreason: "selected CUDA device is busy"\n' >"$output/outcome.sdn"
+    echo "selected CUDA device already has compute processes" >&2
+    exit 75
+fi
+set -- "$output/exact.ptx"
+if [ "$mode" = context ]; then
+    set -- --context-only
+else
+    if [ "$quick" = true ]; then set -- "$@" --quick; fi
+    if [ -n "$cutlass" ]; then set -- "$@" --cutlass-aot "$cutlass"; fi
+    if [ -n "$tilelang" ]; then set -- "$@" --tilelang-aot "$tilelang"; fi
+    if [ -n "$cute" ]; then set -- "$@" --cute-aot "$cute"; fi
+fi
+if [ "$context" = primary ]; then set -- "$@" --primary-context; fi
+
+status=0
+env -u LD_PRELOAD -u LD_AUDIT CUDA_VISIBLE_DEVICES="$uuid" SIMPLE_TILE_PERF_EXPECTED_UUID="$uuid" \
+    timeout --kill-after=5s "${SIMPLE_TILE_PERF_TIMEOUT:-180s}" "$output/bench" "$@" \
+    >"$output/results.csv" 2>"$output/run.stderr" || status=$?
+printf 'exit: %s\n' "$status" >"$output/outcome.sdn"
+cat "$output/run.stderr" >&2
+cat "$output/results.csv"
+exit "$status"
