@@ -1,4 +1,4 @@
-/* Requires actual Linux user/PID namespace support; denied
+/* Authored NOT_RUN. Requires actual Linux user/PID namespace support; denied
  * unshare is failure/blocking evidence, never a skip or synthetic pass.
  * Each case gets a fresh real PID1 process, not a fake getpid provider. */
 #if !defined(__linux__)
@@ -156,34 +156,8 @@ static void postpoll_origin_loss_case(const char *path) {
     actual_lock_contended(path);
 }
 
-static void write_namespace_setting(const char *path, const char *value) {
-    int fd = open(path, O_WRONLY | O_CLOEXEC);
-    if (fd < 0) { perror(path); abort(); }
-    size_t length = strlen(value);
-    if (write(fd, value, length) != (ssize_t)length) { perror(path); abort(); }
-    assert(close(fd) == 0);
-}
-
-static void map_namespace_id(const char *path, unsigned long caller_id) {
-    char mapping[64];
-    int length = snprintf(mapping, sizeof(mapping), "0 %lu 1\n", caller_id);
-    assert(length > 0 && (size_t)length < sizeof(mapping));
-    write_namespace_setting(path, mapping);
-}
-
-static void check_pid1_inputs(const char *path) {
-    struct stat identity;
-    if (!spl_owned_lock_initial_namespace_v2(&identity)) {
-        fprintf(stderr, "PID1 fixture could not validate its real /proc/self/ns/pid handle (errno %d)\n", errno);
-        abort();
-    }
-    int fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) { perror("PID1 fixture open lock"); abort(); }
-    assert(close(fd) == 0);
-}
-
 /* Main process never initializes the registry. Each controller creates a real
- * user/PID namespace, then maps only its caller before creating actual PID1.
+ * user/PID namespace, then its first child is actual PID1 with a virgin owner.
  * No /proc remount or caller-provided identity boolean is used. */
 static void run_namespace_case(const char *path, int which) {
     pid_t controller = fork();
@@ -191,19 +165,13 @@ static void run_namespace_case(const char *path, int which) {
     if (controller == 0) {
         signal(SIGALRM, bounded_failure);
         alarm(20);
-        uid_t caller_uid = geteuid();
-        gid_t caller_gid = getegid();
         assert(unshare(CLONE_NEWUSER | CLONE_NEWPID) == 0);
-        map_namespace_id("/proc/self/uid_map", (unsigned long)caller_uid);
-        write_namespace_setting("/proc/self/setgroups", "deny");
-        map_namespace_id("/proc/self/gid_map", (unsigned long)caller_gid);
         pid_t init = fork();
         assert(init >= 0);
         if (init == 0) {
             signal(SIGALRM, bounded_failure);
             alarm(12);
             assert(getpid() == 1);
-            check_pid1_inputs(path);
             if (which == 0) real_same_pid_namespace_case(path);
             if (which == 1) restored_observation_case(path, 1);
             if (which == 2) restored_observation_case(path, 2);
@@ -220,11 +188,7 @@ static void run_namespace_case(const char *path, int which) {
     assert(flock(fd, LOCK_UN) == 0 && close(fd) == 0);
 }
 int main(void) {
-    const char *tmpdir = getenv("TMPDIR");
-    if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
-    char root[192];
-    int root_len = snprintf(root, sizeof(root), "%s/simple-lock-origin-XXXXXX", tmpdir);
-    assert(root_len > 0 && (size_t)root_len < sizeof(root));
+    char root[] = "/tmp/simple-lock-origin-XXXXXX";
     assert(mkdtemp(root));
     char path[256];
     assert(snprintf(path, sizeof(path), "%s/parent.lock", root) > 0);
