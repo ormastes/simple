@@ -375,6 +375,36 @@ fn engine2d_lcd_quad_composite(atlas_pixels: [u32], atlas_width: i32, atlas_x: i
         return []
     out
 
+# The part of `quad` (drawn at origin x, y) inside a surface_w x surface_h
+# surface, with its atlas origin moved by the same amount. A quad with no
+# part inside comes back 0 wide, which every draw path skips.
+fn engine2d_font_quad_clip_to_surface(quad: FontRenderQuad, x: i32, y: i32,
+                                      surface_w: i32, surface_h: i32) -> FontRenderQuad:
+    val x0 = x.to_i64() + quad.dst_x.to_i64()
+    val y0 = y.to_i64() + quad.dst_y.to_i64()
+    val x1 = x0 + quad.width.to_i64()
+    val y1 = y0 + quad.height.to_i64()
+    if quad.width <= 0 or quad.height <= 0 or
+            (x0 >= 0 and y0 >= 0 and x1 <= surface_w.to_i64() and y1 <= surface_h.to_i64()):
+        return quad
+    val cx0 = if x0 < 0: 0 else: x0
+    val cy0 = if y0 < 0: 0 else: y0
+    val cx1 = if x1 > surface_w.to_i64(): surface_w.to_i64() else: x1
+    val cy1 = if y1 > surface_h.to_i64(): surface_h.to_i64() else: y1
+    val w = if cx1 > cx0 and cy1 > cy0: cx1 - cx0 else: 0
+    val h = if w > 0: cy1 - cy0 else: 0
+    FontRenderQuad(
+        codepoint: quad.codepoint,
+        byte_offset: quad.byte_offset,
+        dst_x: (quad.dst_x.to_i64() + cx0 - x0) as i32,
+        dst_y: (quad.dst_y.to_i64() + cy0 - y0) as i32,
+        width: w as i32,
+        height: h as i32,
+        atlas_x: (quad.atlas_x.to_i64() + cx0 - x0) as i32,
+        atlas_y: (quad.atlas_y.to_i64() + cy0 - y0) as i32,
+        color: quad.color,
+        cluster: quad.cluster)
+
 fn engine2d_font_atlas_subrect_pixels(atlas_pixels: [u32], atlas_width: i32, atlas_height: i32,
                                       atlas_x: i32, atlas_y: i32, width: i32, height: i32,
                                       color: u32) -> [u32]:
@@ -3072,7 +3102,11 @@ class Engine2D with DrawIrRenderTarget:
         val memo_ok = self._glyph_quad_memo_eligible()
         val lcd_active = self._lcd_text_active()
         while quad_index < batch.quads.len():
-            val quad = batch.quads[quad_index]
+            # Clipped to the surface: the off-surface part of a quad would read
+            # back as 0x00000000, look translucent and push the whole glyph off
+            # the LCD composite to gray (html.html's bottom row, 107 px vs
+            # Chrome; engine_lcd_text_surface_edge_spec).
+            val quad = engine2d_font_quad_clip_to_surface(batch.quads[quad_index], x, y, self.w, self.h)
             # See doc/08_tracking/bug/font_render_batch_transform_identity_default_not_applied_2026-07-19.md
             # (BLOCKER B): the Option<i32>-returning font_destination_origin(...).?
             # round-trip decoded to a CONSTANT (1, 1) for every quad of every
