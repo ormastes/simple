@@ -156,10 +156,11 @@ impl JsInterpreter:
                 if is_truthy(cond_val):
                     return self._nest_out(self.eval_expression(consequent, env), 2)
                 return self._nest_out(self.eval_expression(alternate, env), 2)
-            JsExpression.ArrowFunction(params, body):
-                # Register arrow as a function
+            JsExpression.ArrowFunction(params, body, is_arrow):
+                # Register an arrow or function expression as a function;
+                # the parser sets is_arrow only for `=>` (no `prototype`).
                 val fn_id = self.functions.len()
-                val js_fn = JsFunction(name: "__arrow__", params: params, body: body, closure_env: env, is_arrow: false)
+                val js_fn = JsFunction(name: "__arrow__", params: params, body: body, closure_env: env, is_arrow: is_arrow)
                 self.functions.push(js_fn)
                 return self._nest_out(Ok(JsValue.Function(id: fn_id)), 2)
             JsExpression.SpreadElement(argument):
@@ -344,6 +345,27 @@ impl JsInterpreter:
                     self.set_object_property(obj_id, "__proto__", JsValue.Object(id: proto_id))
                 if fn_id >= 0 and fn_id < self.functions.len():
                     val js_fn = self.functions[fn_id]
+                    # The builtin Error family (setup_globals: body-less, no
+                    # closure) gets own NON-enumerable `message` and `name`
+                    # (the spec keeps `name` on the prototype; this engine
+                    # has no Error prototype, so it is an own hidden slot).
+                    if js_fn.name == "Error" and js_fn.closure_env == -1 and js_fn.body.len() == 0:
+                        var err_name = "Error"
+                        match callee:
+                            JsExpression.Identifier(n):
+                                if n.ends_with("Error"):
+                                    err_name = n
+                            _: pass_dn
+                        var msg = ""
+                        if arg_vals.len() > 0:
+                            match arg_vals[0]:
+                                JsValue.Undefined: pass_dn
+                                _: msg = js_to_string(arg_vals[0])
+                        self.object_store.sync_prop_slots()
+                        self.object_store.append_hidden_slot(obj_id, "message", JsValue.String(v: msg))
+                        self.object_store.append_hidden_slot(obj_id, "name", JsValue.String(v: err_name))
+                        self.object_store.sync_prop_slots()
+                        return Ok(this_val)
                     val params = js_fn.params
                     val fn_env = self.env_stack.create_env(js_fn.closure_env)
                     var pi = 0
@@ -1233,7 +1255,7 @@ impl JsInterpreter:
                     val arg = self.eval_expression(args[0], env)?
                     val arg_id = _get_obj_id(arg)
                     if arg_id >= 0:
-                        val obj = self.object_store.get_object(arg_id)
+                        val obj = self.object_store.get_enumerable_object(arg_id)
                         val result_id = self.create_object()
                         var ki = 0
                         while ki < obj.properties.len():
@@ -1251,7 +1273,7 @@ impl JsInterpreter:
                     val arg = self.eval_expression(args[0], env)?
                     val arg_id = _get_obj_id(arg)
                     if arg_id >= 0:
-                        val obj = self.object_store.get_object(arg_id)
+                        val obj = self.object_store.get_enumerable_object(arg_id)
                         val result_id = self.create_object()
                         var ki = 0
                         while ki < obj.properties.len():
@@ -1269,7 +1291,7 @@ impl JsInterpreter:
                     val arg = self.eval_expression(args[0], env)?
                     val arg_id = _get_obj_id(arg)
                     if arg_id >= 0:
-                        val obj = self.object_store.get_object(arg_id)
+                        val obj = self.object_store.get_enumerable_object(arg_id)
                         val result_id = self.create_object()
                         var ki = 0
                         while ki < obj.properties.len():
@@ -1297,7 +1319,7 @@ impl JsInterpreter:
                             val source = self.eval_expression(args[ai], env)?
                             val source_id = _get_obj_id(source)
                             if source_id >= 0:
-                                val src_obj = self.object_store.get_object(source_id)
+                                val src_obj = self.object_store.get_enumerable_object(source_id)
                                 var pi = 0
                                 while pi < src_obj.properties.len():
                                     val prop = src_obj.properties[pi]

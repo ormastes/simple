@@ -687,7 +687,7 @@ fn _js_parser_expression(ps: JsParseState, d: i64, raw: text) -> JsExpression:
     if (mask & (4095 | 65536)) != 0 or rel_word:
         val arrow = if (mask & 72) == 72: _js_parser_find_top_level(expr, "=>") else: -1
         val assign = if (mask & 8) != 0: _js_parser_find_top_level_assignment(expr) else: -1
-        val compound = if (mask & 8) != 0 and (mask & 3968) != 0: _js_parser_find_top_level_compound_assignment(expr) else: -1
+        val compound = if (mask & 8) != 0 and (mask & (3968 | 103 | 65536)) != 0: _js_parser_find_top_level_compound_assignment(expr) else: -1
         val question = if (mask & 1) != 0: _js_parser_find_ternary_question(expr) else: -1
         val colon = if question >= 0: _js_parser_find_ternary_colon(expr, question) else: -1
         val ternary = if question >= 0 and colon > question: question else: -1
@@ -717,8 +717,9 @@ fn _js_parser_expression(ps: JsParseState, d: i64, raw: text) -> JsExpression:
             )
         if best_kind == 4:
             val lhs_expr = _js_parser_expression(ps, d + 1, expr.slice(0, compound))
-            val op_ch = expr.slice(compound, compound + 1)
-            val rhs_expr = _js_parser_expression(ps, d + 1, expr.slice(compound + 2, elen))
+            val op_len = _js_compound_op_len(expr, compound, elen)
+            val op_ch = expr.slice(compound, compound + op_len)
+            val rhs_expr = _js_parser_expression(ps, d + 1, expr.slice(compound + op_len + 1, elen))
             return JsExpression.Assignment(
                 target: lhs_expr,
                 value: JsExpression.Binary(op: op_ch, left: lhs_expr, right: rhs_expr)
@@ -923,9 +924,9 @@ fn _js_parser_arrow_expression(ps: JsParseState, d: i64, expr: text, arrow: i64)
     if body_text.starts_with("{"):
         val body_end = _js_need_close(ps, _js_parser_matching_brace(body_text, 0))
         if body_end >= 0:
-            return JsExpression.ArrowFunction(params: params, body: _js_parse_program_at(ps, d + 1, body_text.slice(1, body_end)))
-        return JsExpression.ArrowFunction(params: params, body: [])
-    JsExpression.ArrowFunction(params: params, body: [JsStatement.Return(value: _js_parser_expression(ps, d + 1, body_text))])
+            return JsExpression.ArrowFunction(params: params, body: _js_parse_program_at(ps, d + 1, body_text.slice(1, body_end)), is_arrow: true)
+        return JsExpression.ArrowFunction(params: params, body: [], is_arrow: true)
+    JsExpression.ArrowFunction(params: params, body: [JsStatement.Return(value: _js_parser_expression(ps, d + 1, body_text))], is_arrow: true)
 
 fn _js_parser_postfix(ps: JsParseState, d: i64, expr: text) -> JsExpression:
     val n = expr.byte_len()
@@ -1128,7 +1129,7 @@ fn _js_parser_class_expression(ps: JsParseState, d: i64, expr: text, pos: i64) -
         decl_text = "class " + class_name + " " + expr.slice(pos + 5, end + 1)
     val decl = _js_parser_class_statement(ps, d + 1, decl_text)
     JsExpression.Call(
-        callee: JsExpression.ArrowFunction(params: [], body: [decl, JsStatement.Return(value: JsExpression.Identifier(name: class_name))]),
+        callee: JsExpression.ArrowFunction(params: [], body: [decl, JsStatement.Return(value: JsExpression.Identifier(name: class_name))], is_arrow: false),
         args: []
     )
 
@@ -1181,12 +1182,12 @@ fn _js_parser_function_expression(ps: JsParseState, d: i64, expr: text, pos: i64
         pi = pi + 1
     val body_start = _js_parser_find_function_body_start(expr, pos)
     if body_start < 0:
-        return JsExpression.ArrowFunction(params: params, body: [])
+        return JsExpression.ArrowFunction(params: params, body: [], is_arrow: false)
     val body_end = _js_need_close(ps, _js_parser_matching_brace(expr, body_start))
     if body_end < 0:
-        return JsExpression.ArrowFunction(params: params, body: [])
+        return JsExpression.ArrowFunction(params: params, body: [], is_arrow: false)
     val body_text = expr.slice(body_start + 1, body_end)
-    JsExpression.ArrowFunction(params: params, body: _js_parse_program_at(ps, d, body_text))
+    JsExpression.ArrowFunction(params: params, body: _js_parse_program_at(ps, d, body_text), is_arrow: false)
 
 fn _js_parser_is_digit(ch: text) -> bool:
     ch >= "0" and ch <= "9"
@@ -1592,12 +1593,16 @@ fn _js_parser_find_top_level_assignment(expr: text) -> i64:
                 if (
                     prev != 61 and prev != 33 and prev != 60 and prev != 62 and
                     prev != 43 and prev != 45 and prev != 42 and prev != 47 and prev != 37 and
+                    prev != 124 and prev != 38 and prev != 94 and prev != 63 and
                     next != 61 and next != 62
                 ):
                     return i
         i = i + 1
     -1
 
+# Leftmost top-level compound assignment operator (`+=` ... `>>>=`, `**=`,
+# `&&=`, `||=`, `??=`). Returns the operator's start offset; the operator
+# text runs from there to the next `=`.
 fn _js_parser_find_top_level_compound_assignment(expr: text) -> i64:
     val n = expr.byte_len()
     var depth = 0
@@ -1620,13 +1625,36 @@ fn _js_parser_find_top_level_compound_assignment(expr: text) -> i64:
                 depth = depth + 1
             elif b == 41 or b == 93 or b == 125:
                 depth = depth - 1
-            elif depth == 0 and (b == 43 or b == 45 or b == 42 or b == 47 or b == 37):
-                val next = expr.byte_at(i + 1)
-                val after = if i + 2 < n: expr.byte_at(i + 2) else: 0
-                if next == 61 and after != 61:
+            elif depth == 0:
+                val oplen = _js_compound_op_len(expr, i, n)
+                if oplen > 0:
                     return i
+                # Skip the rest of a non-assigning operator run (`<=`, `>>`,
+                # `===`, `!==`, `=>`) so its tail is not re-read as an operator.
+                if b == 60 or b == 62 or b == 61 or b == 33:
+                    while i + 1 < n and (expr.byte_at(i + 1) == b or expr.byte_at(i + 1) == 61):
+                        i = i + 1
         i = i + 1
     -1
+
+# Length (excluding the trailing `=`) of the compound assignment operator
+# starting at `i`, or 0.
+fn _js_compound_op_len(expr: text, i: i64, n: i64) -> i64:
+    val b = expr.byte_at(i)
+    val b1 = if i + 1 < n: expr.byte_at(i + 1) else: 0
+    val b2 = if i + 2 < n: expr.byte_at(i + 2) else: 0
+    val b3 = if i + 3 < n: expr.byte_at(i + 3) else: 0
+    # Three-character operators before their one-character prefixes.
+    if b == 62 and b1 == 62 and b2 == 62 and b3 == 61:
+        return 3
+    val doubled = b == 60 or b == 62 or b == 42 or b == 38 or b == 124 or b == 63
+    if doubled and b1 == b and b2 == 61 and b3 != 61:
+        return 2
+    val single = (b == 43 or b == 45 or b == 42 or b == 47 or b == 37 or
+                  b == 124 or b == 38 or b == 94)
+    if single and b1 == 61 and b2 != 61:
+        return 1
+    0
 
 fn _js_parser_split_top_level(expr: text, sep: text) -> [text]:
     val n = expr.byte_len()
