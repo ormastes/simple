@@ -8,6 +8,7 @@ use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.sdn.value.{SdnValue}
 use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
 use std.log.{error}
+use std.cli.log_modes.{parse_log_options, log_option_argument_width}
 
 pub struct PackagePublishArguments:
     archive: text
@@ -66,14 +67,37 @@ fn _publication_report(report: PackagePublishPreflight, as_json: bool) -> text:
         "profile": SdnValue.String(artifact.variant.profile), "members": SdnValue.Int(report.members),
         "dependencies": SdnValue.Int(report.dependencies)}))
 
+fn _publication_error(reason: text, as_json: bool) -> i64:
+    if as_json:
+        print json_value_serialize(json_value_object_from([("status", JsonValue.Str("rejected")),
+            ("reason", JsonValue.Str(reason))]))
+    else:
+        error("publish", reason)
+    1
+
 fn run_package_publish_command(args: [text], as_json: bool) -> i64:
-    val outcome = match parse_package_publish_arguments(args):
-        case Ok(options): preflight_local_package_publication(options)
+    val options = parse_log_options(args)
+    val json = as_json or options.log_mode == "json"
+    if not options.valid:
+        return _publication_error(options.error, json)
+    var arguments: [text] = []
+    var index = 0
+    while index < args.len():
+        val arg = args[index]
+        val width = log_option_argument_width(arg)
+        if width != 0:
+            index = index + width
+        else:
+            if arg == "--help" or arg == "-h":
+                print "publish --dry-run --archive=FILE --sidecar=FILE --registry=ID --package=@scope/name --version=EXACT --kind=KIND"
+                return 0
+            arguments.push(arg)
+            index = index + 1
+    val outcome = match parse_package_publish_arguments(arguments):
+        case Ok(request): preflight_local_package_publication(request)
         case Err(reason): Err(reason)
     match outcome:
-        case Err(reason):
-            error("pkg", "pkg publish: " + reason)
-            1
+        case Err(reason): _publication_error(reason, json)
         case Ok(report):
-            print _publication_report(report, as_json)
+            print _publication_report(report, json)
             0

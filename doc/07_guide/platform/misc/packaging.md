@@ -204,10 +204,10 @@ SDN output reports `status: validated` and readiness
 buffered limits still apply. Cross-target archives can be checked on the publisher
 host without claiming runtime qualification for that target.
 
-This operation does not rebuild, write a receipt, contact a registry, authenticate
-a publisher, or admit a release. Locally computed digests establish consistency,
-not trust. Publication without `--dry-run` is refused until real submission and
-admission are implemented. Retain the exact validated files for that later step.
+The filesystem operations are read-only. The report proves consistency of the
+local inputs. Registry submission and admission are separate operations. Keep
+the exact validated files for submission. `simple publish` and
+`simple snpm publish` accept the same options and require `--dry-run`.
 
 ## Troubleshooting
 
