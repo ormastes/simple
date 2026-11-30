@@ -77,6 +77,23 @@ int64_t simple_arrow_array_snapshot(const struct ArrowSchema *schema,
                                     const struct SimpleArrowBufferCapacity *children,
                                     size_t n_children, uint8_t *output, size_t capacity);
 
+typedef int32_t (*SimpleArrowBatchCapacities)(void *context, const struct ArrowArray *batch,
+    size_t *root_validity_size, struct SimpleArrowBufferCapacity *children, size_t n_children);
+
+/*
+ * Pull one batch through an already acquired schema from this stream. The
+ * trusted capacity callback describes the acquired batch's original buffers
+ * in schema order. The caller serializes reads and retains schema and stream
+ * ownership. The batch is released before this call returns on every path.
+ * With an initially NULL output, return the owned packet byte count, zero at
+ * EOF, or -errno on failure. Release a packet with the paired free function.
+ */
+int64_t simple_arrow_stream_snapshot_next(struct ArrowArrayStream *stream,
+                                          const struct ArrowSchema *schema,
+                                          SimpleArrowBatchCapacities capacities,
+                                          void *context, uint8_t **output);
+void simple_arrow_stream_snapshot_free(uint8_t *packet);
+
 #ifdef __cplusplus
 }
 #endif
