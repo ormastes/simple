@@ -59,6 +59,39 @@ with the closure, as expected when nothing is freed.
 3. **The HIR shard pool cannot start for a dynlib producer** (RUNPATH pin
    refusal): `p3_dynlib_stage3_unpinnable_runpath_blocks_p3b_hir_shards_2026-11-29.md`.
 
+## Second failure mode: a sudden spike in one staged batch (run 7)
+
+Under an 80G cap, run 7 passed the first-batch point and its worker stayed at
+49.4–49.6 GB through ten staged batches (320 modules, 25 minutes). At the start
+of the native-cache step of batch 11 it went from 49.6 GB to 82.2 GB anon in
+about 13 seconds and was killed by the cgroup (kernel log 10:44:34,
+`CONSTRAINT_MEMCG`). The 2026-11-29 worker died at the same log position
+(`phase=native_cache state=running done=0 ... current=pending`) in batch 1.
+
+The spiking module is not isolated. Batch 11 (the last 32 claims of the run 7
+ledger) includes, by source size:
+
+| Module | Source |
+|---|---|
+| `lib.gc_async_mut.gpu.engine2d.engine` | 266 KB |
+| `lib.gc_async_mut.gpu.engine2d.backend_vulkan_glass_material_spirv` | 140 KB |
+| `lib.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer` | 124 KB |
+| `lib.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_draw_ir` | 121 KB |
+| `lib.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_declarations` | 92 KB |
+| `lib.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast` | 84 KB |
+
+`backend_vulkan_glass_material_spirv` is the only one of the six engine2d
+SPIR-V blob modules that run 7 had reached. That is the reason it is the first
+suspect; it is not proof.
+
+Run 12 steps over the six SPIR-V blob modules and `engine2d.engine` at MIR
+(`SIMPLE_ICE_SKIP_MODULES=mir_lower:<module>`), to compile them one at a time
+afterwards under a capped scope. Its first two batches peaked at 51.1 GB and
+48.3 GB. The result of the isolated compiles is not yet available.
+
+A death in one batch costs the whole share:
+`mir_shard_ledger_seals_finished_claims_as_crash_on_worker_death_2026-11-30.md`.
+
 ## Impact
 
 A P3a-built full CLI needs a host with about 80 GB free for one process, and
@@ -68,7 +101,8 @@ dispatching` the other seven owners.
 
 ## Not yet known
 
-- The peak over the whole MIR phase; no run has passed the first batch.
+- The peak over the whole MIR phase. Run 7 passed ten batches at a flat
+  49.6 GB before the spike described above; no run has finished MIR.
 - Which of the four identity fields (source root, entry, roots, producer
   digest) mismatches in item 2. The published request lists roots `src/app,
   src/lib, src/compiler, src/os, src/plugins, src/app/cli/main.spl`; the
@@ -90,5 +124,8 @@ dispatching` the other seven owners.
 ## Evidence
 
 Lane `/home/yoon/dev/p4-lane-20261130`: `LANE_NOTES.txt`, `rss.log` (per-PID
-RSS each minute), `p4-cli-release.run5.log` (the fork-worker run); kernel log 2026-11-29 08:19:06 and
-2026-11-30 05:28:44.
+RSS each minute), `batch_peaks.log` (peak per staged batch, run 12 on),
+`batch11_modules.txt`, `p4-cli-release.run5.log` (the fork-worker run). The run 7
+build log was lost to a lane scripting error; its figures rest on
+`LANE_NOTES.txt`, `rss.log`, the kernel log and the run 7 MIR ledger. Kernel log 2026-11-29 08:19:06,
+2026-11-30 05:28:44 and 10:44:34.

@@ -120,6 +120,25 @@ Before admitting the standard List layout shortcut, require positive library-pro
 
 The [core interpreter receipt](evidence/typed_bracket_named_projection_interpreter_2026-11-30.sdn) verifies authored filter and nested named projection through a native ARM64 harness. The fixture checks one receiver evaluation, selector order, copied row values, empty input, and missing-member diagnostics. The executable matched its successful link receipt after the outer build command timed out. Native HIR and archive parity remain separate.
 
+#### Arrow connector and Tile import qualification
+
+| Gate | Portable and optional device evidence |
+|---|---|
+| DF-06 and PX-02 | Validate an Arrow schema before acquiring the batch for execution. Compare the same typed query with a plain record collection. Include a non-zero slice beginning in the middle of a validity byte, an unknown null count with a real bitmap, an absent bitmap for a known all-present column, and a nulled struct parent over a physically present child. Preserve logical row order and reject a schema with incompatible type or optionality. |
+| DF-08, PX-03 and PX-06 | Pass sliced numeric values through the same DataFrame → Tile → DataFrame fixture with canonical materialization and an admitted device import. Use distinct payloads at valid positions and conspicuous payloads at masked positions. Verify exact row identity and numerical results against the owned scalar oracle. Check byte intervals, allocation identity, layout, alignment and the actual device. A release callback counts one retirement per batch. |
+| DF-07, DF-08, PX-04, PX-05 and PX-07 | Hold a consumer pending across stream release and provider switch. An unknown completion retains the batch and visibility lease. Verify release ordering and that the new binding can progress independently. Refuse a foreign or unavailable sync event before access. |
+| DF-09, PX-08, PX-09 and PX-10 | Compare acceleration off and on with the same source digest and semantic result. Record logical length, materialized or transferred bytes, actual device origin, and invalidation when schema, layout or device generation changes. Report unavailable import separately from invalid external input. |
+
+Qualify the canonical read before enabling optional import. A compile receipt or a copied result provides no zero-copy evidence. [Typed Arrow batch contract](../04_architecture/compiler/dataframe_tile_processing_contract.md#arrow-typed-batches-through-the-common-contract)
+
+The [native Arrow slice receipt](evidence/processing_arrow_primitive_slice_cpu_native_2026-11-30.sdn) verifies the owned fixed-width reader candidate on CPU. It crosses a validity byte, applies a distinct ancestor offset, preserves stable optional U32 join ordinals and feeds present binary16 words into the canonical SelectionTile calculation. Invalid ranges, missing or inconsistent validity, and masked Tile data are refused. Arrow schema and stream adaptation and SOSIX device import remain open.
+
+The [native Arrow schema receipt](evidence/processing_arrow_record_schema_cpu_native_2026-11-30.sdn) binds copied named Struct metadata to optional U32 and the existing non-nullable SelectionTile input. The fixture exercises different column offsets and schema order, parent validity, ambiguous names, missing and mistyped fields, dictionary refusal, and nullable or invalid values. Foreign stream acquisition, ownership and device import still need qualification.
+
+The [owned Arrow stream receipt](evidence/processing_arrow_owned_stream_cpu_native_2026-11-30.sdn) verifies independent schema, batch and stream release obligations through a native callback fixture. A copied batch survives stream close, a published field array cannot alter later schema binding, and acquisition, copy or shape failure closes the stream. The foreign Arrow C bridge must supply bounds-checked owned snapshots and normalize errors that retain partial objects before entering this port. Device leases remain a separate import path.
+
+The [Arrow C bridge receipt](evidence/processing_arrow_c_bridge_hosted_2026-11-30.sdn) verifies real C callback acquisition, partial rollback, independent releases and bounds on fixed-width CPU buffers. It uses capacities supplied by a trusted producer alongside the Arrow pointers. A separate native Simple fixture accepts logically aligned value and validity ranges with different physical origins. The adapter still needs to connect these two routes with schema and capacity marshaling.
+
 ### Typed DataFrame parity cases
 
 In the DF-01–12 matrix, feed ordered left keys `[Some(7), None, Some(7), Some(9)]` and right keys `[Some(7), None, Some(7), Some(8)]`. With the standard optional-key policy, require inner pairs `(0,0), (0,2), (1,1), (2,0), (2,2)` in that order. Full join appends `(3,None)` and `(None,3)`. Semi returns left ordinals `[0,1,2]` and anti returns `[3]`. With explicit missing-key exclusion, the two absent keys never form a pair. Assert full output rows and schema, including absent sides of outer joins.
@@ -276,6 +295,10 @@ Each lane scans one nominal row, writes an absent sentinel at holes and padded p
 
 The [software Vulkan row-prefix receipt](evidence/vulkan_tile_row_prefix_shader_2026-11-30.sdn) verifies eight bit-exact valid cases and ten malformed packets that left storage untouched. The check covers signed zero, ordered carry, mask holes, canonical NaN and packet bounds. Configured physical qualification remains open.
 
+The [Tile extrema receipt](evidence/processing_tile_extrema_cpu_native_2026-11-30.sdn) verifies that finite minima, maxima and prefix maxima are exact binary16 widenings. Ordered sums preserve full binary32. The [Vulkan prefix admission receipt](evidence/processing_vulkan_prefix_admission_static_2026-11-30.sdn) verifies that both SPIR-V 1.5 modules require usable Vulkan 1.2 and that Sum alone requires FP32 controls. The preparation route checks the actual workgroup, dispatch, push-constant and storage limits before pipeline creation. Configured device parity remains open.
+
+The [ordered Tile prefix receipt](evidence/processing_tile_prefix_order_cpu_native_2026-11-30.sdn) checks monotonic maxima, earliest signed-zero ties and a sticky NaN across masked positions. The [Vulkan reducer API receipt](evidence/processing_vulkan_reducer_api_floor_static_2026-11-30.sdn) verifies usable Vulkan 1.2 admission for both reducer modules and the distinct FP32 requirement of Maximum and Sum. Configured execution of the updated routes remains open.
+
 ## Qualification records and nonfunctional measures
 
 The [reference scan receipt](evidence/processing_reference_scan_fusion_2026-11-29.sdn) covers the native ARM64 CPU candidate that collects matching ordinals in the predicate traversal. The case checks sparse maximum-value matches across two batches, full-range agreement with mask compaction, and empty and invalid input. The released kernel and performance claims require separate evidence.
@@ -378,3 +401,5 @@ The [physical native-origin receipt](evidence/processing_vulkan_native_static_or
 The [configured signed Tile receipt](evidence/configured_signed_tile_gb10_2026-11-29.sdn) records an isolated candidate running the previously qualified SM121 image through an explicit required provider binding on GB10. The run observed both exact signed export addresses, zero direct PTX dispatches, and 24 bit-exact FP32 outputs from a compact FP16 GEMM without ReLU. SOSIX published one terminal result and retired the provider pin after readback. The code candidate still requires full CLI and SPipe verification. Public SDN selection, production trust, and physical unknown-completion coverage remain open.
 
 The [configured CUDA wide Tile receipt](evidence/cuda_two_slot_tile_16x16x8_ready_gb10_2026-11-30.sdn) records both staged schedules, 16×16×8 and 2×2×2, and their owned stores on GB10 under the same strict selector. Configured Vulkan and authored frontend qualification remain open.
+
+The [strict CUDA SelectionTile copy receipt](evidence/cuda_selection_tile_copy_strict_gb10_2026-11-30.sdn) verifies native scan and Tile arithmetic with a host gather, empty selections, zero output width, capacity refusal and retry. It compares logical results with CUDA Hybrid and checks actual byte counts, ticket generations and one-time consumption. Vulkan copy and resident qualification are separate.

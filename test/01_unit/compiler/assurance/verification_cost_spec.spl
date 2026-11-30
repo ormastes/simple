@@ -1,0 +1,56 @@
+# Purpose and audience: executable specification for C0-C4 cost classes, analytic/diagnostic build config, and normal-build isolation.
+# @req REQ-DET-ARCH-PROF-01 REQ-DET-ARCH-PROF-02
+# architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md
+
+use std.spec
+use std.spec.step
+use compiler.common.verification_cost.{
+    CostClass, AnalysisProfile, AnalysisBudget,
+    parse_analysis_profile, select_cost_classes_for_profile, profile_admits_cost_class
+}
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+
+describe "Unified C0-C4 verification cost policy & analytic build config (PROF-01..PROF-02)":
+    it "guarantees Fast normal builds run only C0/C1 and never C2/C3/C4 or full runtime scans":
+        step("check Fast and LintQuick cost class admission")
+        val fast = select_cost_classes_for_profile(AnalysisProfile.Fast)
+        expect(fast.run_c0).to_equal(true)
+        expect(fast.run_c1).to_equal(true)
+        expect(fast.run_c2_affected).to_equal(false)
+        expect(fast.run_c3_budgeted).to_equal(false)
+        expect(fast.run_c4_risk_selected).to_equal(false)
+        expect(fast.full_runtime_scans_enabled).to_equal(false)
+
+        val quick = select_cost_classes_for_profile(AnalysisProfile.LintQuick)
+        expect(quick.run_c2_affected).to_equal(false)
+        expect(quick.run_c3_budgeted).to_equal(false)
+
+        step("default CompileOptions uses fast analysis and fast runtime invariants")
+        val opts = driver_core_compile_options_default()
+        expect(opts.analysis_profile_text).to_equal("fast")
+        expect(opts.runtime_invariants_mode).to_equal("fast")
+
+    it "enables affected C2 and budgeted C3 automatically in Diagnostic, Analytic, and LintDefault (PROF-01)":
+        step("verify Diagnostic and Analytic profiles admit C2 and C3 within budget")
+        val diag = select_cost_classes_for_profile(AnalysisProfile.Diagnostic)
+        expect(diag.run_c2_affected).to_equal(true)
+        expect(diag.run_c3_budgeted).to_equal(true)
+        expect(diag.full_runtime_scans_enabled).to_equal(true)
+
+        val analytic = select_cost_classes_for_profile(AnalysisProfile.Analytic)
+        expect(analytic.run_c2_affected).to_equal(true)
+        expect(analytic.run_c3_budgeted).to_equal(true)
+        expect(analytic.full_runtime_scans_enabled).to_equal(false)
+
+        expect(profile_admits_cost_class(AnalysisProfile.LintDefault, CostClass.C2Medium)).to_equal(true)
+        expect(profile_admits_cost_class(AnalysisProfile.LintDefault, CostClass.C3High)).to_equal(true)
+        expect(profile_admits_cost_class(AnalysisProfile.Fast, CostClass.C2Medium)).to_equal(false)
+        expect(profile_admits_cost_class(AnalysisProfile.Fast, CostClass.C3High)).to_equal(false)
+
+        step("parse CLI spelling variants")
+        expect(parse_analysis_profile("analytic").is_some()).to_equal(true)
+        expect(parse_analysis_profile("diagnostic").is_some()).to_equal(true)
+        expect(parse_analysis_profile("quick").is_some()).to_equal(true)
+        val b = AnalysisBudget.defaults()
+        expect(b.pool_memory_mib).to_equal(2048)
+        expect(b.max_workers).to_equal(2)
