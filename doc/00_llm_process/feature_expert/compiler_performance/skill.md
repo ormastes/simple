@@ -218,5 +218,22 @@ read receipts, never run a benchmark themselves, and are red with
     across runs, so the hello profile gives each run a fresh cache dir.
   - Ms-scale workloads swing about 2x at load 10-17. Rerun once before treating
     a small excess as a regression.
+  - **big.LITTLE placement.** The host has ten 3.9 GHz and ten 2.8 GHz cores.
+    Unpinned, json_parse_serialize is bimodal (22 ms and 37-40 ms from one
+    binary): the "23.3 -> 39.3 ms regression" of 2026-12-01 was placement.
+    A/B a small change under `taskset -c 15-19` on both sides, and quote the
+    unpinned suite number separately.
+  - **A failed runtime compile still links.** `compile --native` rebuilds the C
+    runtime from cwd-relative `src/runtime` into `build/simple-core/`; when a
+    source no longer compiles it prints the error and links the previous
+    archive, and `run_suite.shs` discards that output. Delete
+    `build/simple-core`, grep the build log for `error`, and record the
+    archive sha with every "after" number.
+  - **Sampling without perf.** `--no-strip` keeps symbols. A gdb Python script
+    that runs the program as its child and sends it SIGINT every 1 ms gives
+    about 60 stacks per 25 ms run; loop it over 60 runs. Do not lengthen the
+    workload instead: 1000 json rounds grow the immortal registry to millions
+    of entries and the profile becomes cache misses the real run never has.
+    `strace -f -c` found the tcp gap (128,003 one-byte reads) in one command.
   - Never edit a harness `.shs` while a run of it is in flight: sh reads the
     script lazily, and a mid-run edit corrupted the tail of one run.
