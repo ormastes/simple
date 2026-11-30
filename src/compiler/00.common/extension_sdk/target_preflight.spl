@@ -213,3 +213,82 @@ fn preflight_abi_layout(
         )
         return PreflightReport(admitted: false, source_only_valid: true, target_checked: true, diagnostics: [diag])
     PreflightReport(admitted: true, source_only_valid: true, target_checked: true, diagnostics: [])
+
+pub struct PreclosedInventoryRequest:
+    required_modules: [text]
+    inventory_modules: [text]
+    producer_label: text
+    source_span: text
+
+pub fn preflight_preclosed_source_inventory(req: PreclosedInventoryRequest) -> PreflightReport:
+    """Fail early on missing required modules in a preclosed source inventory (E-INV-001)."""
+    if req.required_modules.is_empty():
+        return PreflightReport(admitted: true, source_only_valid: true, target_checked: true, diagnostics: [])
+
+    var diags: [DiagnosticContractV1] = []
+    for mod_name in req.required_modules:
+        if not _has_text(req.inventory_modules, mod_name):
+            diags.push(DiagnosticContractV1(
+                code: "E-INV-001",
+                stage: ValidationStage.V0Package,
+                source_span: req.source_span,
+                domain_id: "",
+                extension_id: "",
+                operation_or_rule: mod_name,
+                target_provider: req.producer_label,
+                reason: "required module '" + mod_name + "' missing from preclosed source inventory",
+                status: "target admission blocked",
+                is_advisory: false,
+                verification_command: "simple arch check --affected"
+            ))
+
+    val ok = diags.is_empty()
+    PreflightReport(
+        admitted: ok,
+        source_only_valid: ok,
+        target_checked: true,
+        diagnostics: diags
+    )
+
+# @allow(primitive_api) capacity probe DTO carries raw byte counts reported by OS/storage probes
+pub struct CapacityProbeRequest:
+    probe_name: text
+    reported_bytes: i64
+    required_bytes: i64
+    source_span: text
+
+pub fn preflight_capacity_probe_fail_closed(req: CapacityProbeRequest) -> PreflightReport:
+    """Fail closed when capacity probe returns non-positive bytes or insufficient headroom (E-CAP-001)."""
+    if req.reported_bytes <= 0:
+        val diag = DiagnosticContractV1(
+            code: "E-CAP-001",
+            stage: ValidationStage.V4Admission,
+            source_span: req.source_span,
+            domain_id: "",
+            extension_id: "",
+            operation_or_rule: req.probe_name,
+            target_provider: "",
+            reason: "capacity probe '" + req.probe_name + "' returned non-positive bytes (" + "{req.reported_bytes}" + "); fail-closed instead of admitting",
+            status: "target admission blocked",
+            is_advisory: false,
+            verification_command: "simple verify --affected"
+        )
+        return PreflightReport(admitted: false, source_only_valid: true, target_checked: true, diagnostics: [diag])
+
+    if req.reported_bytes < req.required_bytes:
+        val diag = DiagnosticContractV1(
+            code: "E-CAP-001",
+            stage: ValidationStage.V4Admission,
+            source_span: req.source_span,
+            domain_id: "",
+            extension_id: "",
+            operation_or_rule: req.probe_name,
+            target_provider: "",
+            reason: "capacity probe '" + req.probe_name + "' reported " + "{req.reported_bytes}" + " bytes, insufficient headroom vs required " + "{req.required_bytes}" + " bytes",
+            status: "target admission blocked",
+            is_advisory: false,
+            verification_command: "simple verify --affected"
+        )
+        return PreflightReport(admitted: false, source_only_valid: true, target_checked: true, diagnostics: [diag])
+
+    PreflightReport(admitted: true, source_only_valid: true, target_checked: true, diagnostics: [])

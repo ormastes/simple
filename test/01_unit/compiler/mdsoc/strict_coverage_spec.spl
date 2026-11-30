@@ -9,7 +9,8 @@ use compiler.mdsoc.types.layer_direction.{LayerDirection}
 use compiler.mdsoc.layer_checker.{LayerChecker, check_numbered_layer_dep_strict}
 use compiler.mdsoc.strict_coverage.{
     CoverageStatus, EdgeOrigin, StrictDependencyEdge, EadrException,
-    EadrRecord, StrictManagedScopePolicy, check_strict_managed_scope, check_eadr_drift
+    EadrRecord, StrictManagedScopePolicy, BaselineRatchetRequest,
+    check_strict_managed_scope, check_eadr_drift, check_baseline_ratchet
 }
 
 fn _sample_checker() -> LayerChecker:
@@ -89,3 +90,46 @@ describe "Strict MDSOC+ managed coverage & priority rules (ARCH-01..ARCH-04)":
         val a1 = EadrRecord("ADR-BACKEND-001", "compiler.backend", "frontend_isolated", ["ARCH-BE-001"], ["abi"], "fp-1")
         val a2 = EadrRecord("ADR-BACKEND-001", "compiler.backend", "frontend_isolated", ["ARCH-BE-001"], ["abi"], "fp-2")
         expect(check_eadr_drift(a1, a2)).to_equal(true)
+
+    it "enforces ARCH-04 baseline ratchet when observed count exceeds frozen baseline":
+        step("pass when observed count is below or equal to frozen baseline")
+        val below_req = BaselineRatchetRequest(
+            gate_name: "no_direct_rt_frozen_baseline",
+            frozen_baseline: 12,
+            observed_count: 10,
+            source_scope: "src/app"
+        )
+        val r_below = check_baseline_ratchet(below_req)
+        expect(r_below.status.name()).to_equal("no_violation")
+        expect(r_below.status.is_green()).to_equal(true)
+        expect(r_below.violations.len()).to_equal(0)
+        expect(r_below.baseline_expanded).to_equal(false)
+
+        val equal_req = BaselineRatchetRequest("no_direct_rt_frozen_baseline", 12, 12, "src/app")
+        val r_equal = check_baseline_ratchet(equal_req)
+        expect(r_equal.status.name()).to_equal("no_violation")
+        expect(r_equal.status.is_green()).to_equal(true)
+
+        step("fail with ARCH-RATCHET-001 when observed count exceeds frozen baseline")
+        val exceeded_req = BaselineRatchetRequest(
+            gate_name: "no_direct_rt_frozen_baseline",
+            frozen_baseline: 12,
+            observed_count: 13,
+            source_scope: "src/app"
+        )
+        val r_exceeded = check_baseline_ratchet(exceeded_req)
+        expect(r_exceeded.status.name()).to_equal("violations_found")
+        expect(r_exceeded.status.is_green()).to_equal(false)
+        expect(r_exceeded.baseline_expanded).to_equal(true)
+        expect(r_exceeded.violations.len()).to_equal(1)
+        expect(r_exceeded.violations[0].rule_id).to_equal("ARCH-RATCHET-001")
+        expect(r_exceeded.violations[0].from_module).to_equal("src/app")
+        expect(r_exceeded.violations[0].to_module).to_equal("no_direct_rt_frozen_baseline")
+        expect(r_exceeded.violations[0].reason).to_contain("13")
+        expect(r_exceeded.violations[0].reason).to_contain("12")
+
+        step("fail closed when frozen baseline is negative")
+        val neg_req = BaselineRatchetRequest("no_direct_rt_frozen_baseline", -1, 0, "src/app")
+        val r_neg = check_baseline_ratchet(neg_req)
+        expect(r_neg.status.name()).to_equal("violations_found")
+        expect(r_neg.violations[0].rule_id).to_equal("ARCH-RATCHET-001")
