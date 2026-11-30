@@ -21,7 +21,7 @@ const VULKAN_LIB_CANDIDATES: &[&str] = &[
     "/usr/local/lib/libvulkan.dylib",
 ];
 
-pub use crate::vulkan_graphics_runtime::ensure_macos_moltenvk_icd_env;
+pub use crate::vulkan_graphics_runtime::{ensure_linux_nvidia_icd_env, ensure_macos_moltenvk_icd_env};
 #[cfg(all(unix, not(target_os = "macos")))]
 const VULKAN_LIB_CANDIDATES: &[&str] = &["libvulkan.so.1", "libvulkan.so"];
 #[cfg(windows)]
@@ -57,6 +57,7 @@ impl VulkanInstance {
     /// Check if Vulkan is available on this system
     pub fn is_available() -> bool {
         ensure_macos_moltenvk_icd_env();
+        ensure_linux_nvidia_icd_env();
         if unsafe { ash::Entry::load() }.is_ok() {
             return true;
         }
@@ -73,6 +74,7 @@ impl VulkanInstance {
     /// Homebrew installs to /opt/homebrew/lib, which `ash::Entry::load` misses).
     fn load_entry() -> VulkanResult<ash::Entry> {
         ensure_macos_moltenvk_icd_env();
+        ensure_linux_nvidia_icd_env();
 
         if let Ok(entry) = unsafe { ash::Entry::load() } {
             return Ok(entry);
@@ -172,6 +174,18 @@ impl VulkanInstance {
                 .unwrap_or_default()
         };
         let has_ext = |name: &CStr| available_exts.iter().any(|e| e.as_c_str() == name);
+
+        for ext_bytes in [
+            b"VK_KHR_get_physical_device_properties2\0" as &[u8],
+            b"VK_KHR_external_memory_capabilities\0",
+            b"VK_KHR_external_semaphore_capabilities\0",
+        ] {
+            if let Ok(ext_name) = CStr::from_bytes_with_nul(ext_bytes) {
+                if has_ext(ext_name) {
+                    extension_names_raw.push(ext_name.to_owned());
+                }
+            }
+        }
 
         // Surface extensions for windowing
         #[cfg(feature = "vulkan")]
@@ -406,6 +420,23 @@ impl VulkanPhysicalDevice {
         let name_bytes = &self.properties.device_name;
         let len = name_bytes.iter().position(|&c| c == 0).unwrap_or(name_bytes.len());
         String::from_utf8_lossy(&name_bytes[..len].iter().map(|&c| c as u8).collect::<Vec<_>>()).to_string()
+    }
+
+    /// Query the physical device's 16-byte Vulkan UUID (`VkPhysicalDeviceIDProperties`).
+    pub fn device_uuid(&self, instance: &ash::Instance) -> Option<[u8; 16]> {
+        if self.properties.api_version < vk::API_VERSION_1_1 {
+            return None;
+        }
+        let mut ids = vk::PhysicalDeviceIDProperties::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut ids);
+        unsafe {
+            instance.get_physical_device_properties2(self.handle, &mut props2);
+        }
+        if ids.device_uuid.iter().all(|b| *b == 0) {
+            None
+        } else {
+            Some(ids.device_uuid)
+        }
     }
 
     /// Score device for compute workloads (higher is better)

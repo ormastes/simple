@@ -246,6 +246,7 @@ pub struct VulkanBuffer {
     lifetime: Arc<DeviceLifetime>,
     buffer: vk::Buffer,
     allocation: Option<Allocation>,
+    external_memory: Option<vk::DeviceMemory>,
     size: u64,
     usage: BufferUsage,
     /// Staging buffer retained across downloads from THIS buffer.
@@ -263,6 +264,8 @@ pub struct VulkanBuffer {
     /// default and smaller framebuffers simply retain a smaller buffer. It
     /// grows on demand and is never capped, so higher resolutions keep working.
     download_staging: Mutex<Option<StagingBuffer>>,
+    /// Staging buffer retained across uploads into THIS buffer.
+    upload_staging: Mutex<Option<StagingBuffer>>,
 }
 
 impl VulkanBuffer {
@@ -308,10 +311,113 @@ impl VulkanBuffer {
             lifetime: device.lifetime(),
             buffer,
             allocation: Some(allocation),
+            external_memory: None,
             size,
             usage,
             download_staging: Mutex::new(None),
+            upload_staging: Mutex::new(None),
         })
+    }
+
+    /// Create a device-local buffer backed by exportable OPAQUE_FD Vulkan device memory
+    /// for zero-copy CUDA/external interop.
+    #[cfg(all(feature = "vulkan", unix))]
+    pub fn new_external_opaque_fd(device: Arc<VulkanDevice>, size: u64, usage: BufferUsage) -> VulkanResult<Self> {
+        if !device.supports_external_memory_fd() {
+            return Err(VulkanError::BufferError(
+                "VK_KHR_external_memory_fd is not supported on this device".to_string(),
+            ));
+        }
+        let mut ext_buf_info = vk::ExternalMemoryBufferCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        let buffer_info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(usage.to_vk_usage())
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .push_next(&mut ext_buf_info);
+
+        let buffer = unsafe {
+            device
+                .handle()
+                .create_buffer(&buffer_info, None)
+                .map_err(|e| VulkanError::BufferError(format!("Create external buffer: {:?}", e)))?
+        };
+
+        let requirements = unsafe { device.handle().get_buffer_memory_requirements(buffer) };
+        let mem_props = &device.physical_device().memory_properties;
+        let memory_type_index = (0..mem_props.memory_type_count)
+            .find(|&idx| {
+                let supported = (requirements.memory_type_bits & (1u32 << idx)) != 0;
+                let flags = mem_props.memory_types[idx as usize].property_flags;
+                supported && flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            })
+            .or_else(|| {
+                (0..mem_props.memory_type_count)
+                    .find(|&idx| (requirements.memory_type_bits & (1u32 << idx)) != 0)
+            })
+            .ok_or_else(|| VulkanError::AllocationFailed("No compatible memory type for external buffer".to_string()))?;
+
+        let mut export_alloc_info = vk::ExportMemoryAllocateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(memory_type_index)
+            .push_next(&mut export_alloc_info)
+            .push_next(&mut dedicated_info);
+
+        let memory = unsafe {
+            match device.handle().allocate_memory(&alloc_info, None) {
+                Ok(mem) => mem,
+                Err(e) => {
+                    device.handle().destroy_buffer(buffer, None);
+                    return Err(VulkanError::AllocationFailed(format!("External alloc: {e:?}")));
+                }
+            }
+        };
+
+        if let Err(e) = unsafe { device.handle().bind_buffer_memory(buffer, memory, 0) } {
+            unsafe {
+                device.handle().destroy_buffer(buffer, None);
+                device.handle().free_memory(memory, None);
+            }
+            return Err(VulkanError::BufferError(format!("Bind external buffer: {e:?}")));
+        }
+
+        Ok(Self {
+            device: Arc::downgrade(&device),
+            lifetime: device.lifetime(),
+            buffer,
+            allocation: None,
+            external_memory: Some(memory),
+            size,
+            usage,
+            download_staging: Mutex::new(None),
+            upload_staging: Mutex::new(None),
+        })
+    }
+
+    #[cfg(all(feature = "vulkan", unix))]
+    pub fn export_opaque_fd(&self) -> VulkanResult<i32> {
+        let memory = self
+            .external_memory
+            .ok_or_else(|| VulkanError::BufferError("Buffer does not own exportable external memory".to_string()))?;
+        let device = self.device()?;
+        let loader = device
+            .external_memory_fd_loader()
+            .ok_or_else(|| VulkanError::BufferError("VK_KHR_external_memory_fd unavailable".to_string()))?;
+        let get_fd_info = vk::MemoryGetFdInfoKHR::default()
+            .memory(memory)
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        unsafe {
+            loader
+                .get_memory_fd(&get_fd_info)
+                .map_err(|e| VulkanError::BufferError(format!("vkGetMemoryFdKHR: {e:?}")))
+        }
+    }
+
+    pub fn is_external(&self) -> bool {
+        self.external_memory.is_some()
     }
 
     /// Get buffer handle
@@ -335,22 +441,43 @@ impl VulkanBuffer {
         self.upload_at(data, 0)
     }
 
-    /// Upload data at a byte offset (creates staging buffer internally).
+    /// Upload data at a byte offset reusing this buffer's cached staging allocation.
     pub fn upload_at(&self, data: &[u8], offset: u64) -> VulkanResult<()> {
-        checked_upload_end(self.size, data.len(), offset)?;
+        self.upload_with_at(data.len() as u64, offset, |dst| {
+            dst.copy_from_slice(data);
+            Ok(())
+        })
+    }
+
+    /// Populate mapped staging memory in-place and copy `byte_len` bytes into this buffer at `offset`.
+    pub fn upload_with_at(
+        &self,
+        byte_len: u64,
+        offset: u64,
+        fill: impl FnOnce(&mut [u8]) -> VulkanResult<()>,
+    ) -> VulkanResult<()> {
+        let len_usize = usize::try_from(byte_len).map_err(|_| VulkanError::BufferTooSmall)?;
+        checked_upload_end(self.size, len_usize, offset)?;
+        if byte_len == 0 {
+            return Ok(());
+        }
         let device = self.device()?;
         let _direct_compute = device.direct_compute_gate().lock();
         device.ensure_buffer_io_available()?;
-        if data.is_empty() {
-            return Ok(());
+        let mut cache = self
+            .upload_staging
+            .lock()
+            .map_err(|_| VulkanError::SyncError("upload staging cache poisoned".to_string()))?;
+        let reused = matches!(cache.as_ref(), Some(existing) if existing.size >= byte_len);
+        if !reused {
+            *cache = Some(StagingBuffer::new(Arc::clone(&device), byte_len)?);
         }
-        // Create staging buffer
-        let staging = StagingBuffer::new(Arc::clone(&device), data.len() as u64)?;
-        staging.write(data)?;
-
-        // Copy from staging to device buffer
-        self.copy_from_staging(&device, &staging, data.len() as u64, offset)?;
-
+        let staging = cache
+            .as_ref()
+            .ok_or_else(|| VulkanError::SyncError("upload staging cache empty".to_string()))?;
+        let mapped = staging.mapped_mut_slice(len_usize)?;
+        fill(mapped)?;
+        self.copy_from_staging(&device, staging, byte_len, offset)?;
         Ok(())
     }
 
@@ -674,9 +801,16 @@ impl VulkanBuffer {
 
 impl Drop for VulkanBuffer {
     fn drop(&mut self) {
-        let owner = TransferOwner::Buffer {
-            buffer: self.buffer,
-            allocation: self.allocation.take(),
+        let owner = if let Some(memory) = self.external_memory.take() {
+            TransferOwner::ExternalBuffer {
+                buffer: self.buffer,
+                memory,
+            }
+        } else {
+            TransferOwner::Buffer {
+                buffer: self.buffer,
+                allocation: self.allocation.take(),
+            }
         };
         self.lifetime.admit_or_release_resource(owner);
     }
@@ -765,6 +899,19 @@ impl StagingBuffer {
             return Err(VulkanError::NotMapped);
         };
         Ok(unsafe { std::slice::from_raw_parts(ptr.as_ptr() as *const u8, size) })
+    }
+
+    pub fn mapped_mut_slice(&self, size: usize) -> VulkanResult<&mut [u8]> {
+        if size as u64 > self.size {
+            return Err(VulkanError::NotMapped);
+        }
+        let Some(allocation) = &self.allocation else {
+            return Err(VulkanError::NotMapped);
+        };
+        let Some(ptr) = allocation.mapped_ptr() else {
+            return Err(VulkanError::NotMapped);
+        };
+        Ok(unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr() as *mut u8, size) })
     }
 
     /// Read data from staging buffer

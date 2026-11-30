@@ -529,6 +529,12 @@ use simple_runtime::value::gpu_vulkan::{
     rt_vk_kernel_free, rt_vk_kernel_launch, rt_vk_kernel_launch_1d,
 };
 
+use simple_runtime::cuda_runtime::{
+    rt_cuda_destroy_external_memory, rt_cuda_destroy_external_semaphore, rt_cuda_external_memory_devptr,
+    rt_cuda_import_external_memory_fd, rt_cuda_import_external_semaphore_fd, rt_cuda_signal_external_semaphore,
+    rt_cuda_vulkan_interop_supported, rt_cuda_wait_external_semaphore,
+};
+
 #[cfg(feature = "cuda")]
 use simple_runtime::cuda_runtime::{
     rt_cuda_available, rt_cuda_ctx_create, rt_cuda_ctx_destroy, rt_cuda_ctx_set_current, rt_cuda_ctx_synchronize,
@@ -2843,6 +2849,49 @@ pub fn rt_cuda_sync_fn(_args: &[Value]) -> Result<Value, CompileError> {
         }
         Ok(Value::Int(-3))
     }
+}
+
+pub fn rt_cuda_vulkan_interop_supported_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let cuda_dev = arg_i64(args, 0, "rt_cuda_vulkan_interop_supported", 1)?;
+    Ok(Value::Int(rt_cuda_vulkan_interop_supported(cuda_dev)))
+}
+
+pub fn rt_cuda_import_external_memory_fd_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let fd = arg_i64(args, 0, "rt_cuda_import_external_memory_fd", 2)?;
+    let size = arg_i64(args, 1, "rt_cuda_import_external_memory_fd", 2)?;
+    Ok(Value::Int(rt_cuda_import_external_memory_fd(fd, size)))
+}
+
+pub fn rt_cuda_external_memory_devptr_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let handle = arg_i64(args, 0, "rt_cuda_external_memory_devptr", 1)?;
+    Ok(Value::Int(rt_cuda_external_memory_devptr(handle)))
+}
+
+pub fn rt_cuda_destroy_external_memory_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let handle = arg_i64(args, 0, "rt_cuda_destroy_external_memory", 1)?;
+    Ok(Value::Int(rt_cuda_destroy_external_memory(handle)))
+}
+
+pub fn rt_cuda_import_external_semaphore_fd_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let fd = arg_i64(args, 0, "rt_cuda_import_external_semaphore_fd", 1)?;
+    Ok(Value::Int(rt_cuda_import_external_semaphore_fd(fd)))
+}
+
+pub fn rt_cuda_wait_external_semaphore_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let sem_handle = arg_i64(args, 0, "rt_cuda_wait_external_semaphore", 2)?;
+    let stream = arg_i64(args, 1, "rt_cuda_wait_external_semaphore", 2)?;
+    Ok(Value::Int(rt_cuda_wait_external_semaphore(sem_handle, stream)))
+}
+
+pub fn rt_cuda_signal_external_semaphore_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let sem_handle = arg_i64(args, 0, "rt_cuda_signal_external_semaphore", 2)?;
+    let stream = arg_i64(args, 1, "rt_cuda_signal_external_semaphore", 2)?;
+    Ok(Value::Int(rt_cuda_signal_external_semaphore(sem_handle, stream)))
+}
+
+pub fn rt_cuda_destroy_external_semaphore_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let sem_handle = arg_i64(args, 0, "rt_cuda_destroy_external_semaphore", 1)?;
+    Ok(Value::Int(rt_cuda_destroy_external_semaphore(sem_handle)))
 }
 
 pub fn rt_cuda_get_error_string_fn(args: &[Value]) -> Result<Value, CompileError> {
