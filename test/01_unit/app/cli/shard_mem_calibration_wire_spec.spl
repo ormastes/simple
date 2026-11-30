@@ -1,0 +1,43 @@
+use std.spec
+use app.cli.shard_mem_clamp.{shard_mem_calibrate_worker_budget_v1}
+use compiler.common.verification_cost.{WorkerCalibrationInput}
+use compiler.driver.driver_hir_cache.{hir_cache_canonical_path_key_v1, hir_cache_eviction_guard_v1, hir_cache_equivalence_check_v1}
+use std.common.verification.cache_equivalence.{PathCanonicalRequest, CacheEvictionCheck, CacheEquivalenceInput}
+
+# Wire pins: shard memory calibration and HIR cache verification guards are
+# reachable through their struct-typed driver/CLI entry points.
+
+describe "shard memory calibration wire":
+    it "rejects a worker whose measured peak exceeds the host cap":
+        step("Verify: measured peak 62000 MiB over a 61440 MiB cap is refused")
+        val d = shard_mem_calibrate_worker_budget_v1(WorkerCalibrationInput(20000, 62000, 61440, 8))
+        expect(d.admitted).to_equal(false)
+        expect(d.code).to_equal("E-MEM-001")
+
+    it "clamps requested workers to what fits under the host cap":
+        step("Verify: 15000 MiB workers under a 65536 MiB cap admit 4 of 8")
+        val d = shard_mem_calibrate_worker_budget_v1(WorkerCalibrationInput(8000, 15000, 65536, 8))
+        expect(d.admitted).to_equal(true)
+        expect(d.safe_parallel_workers).to_equal(4)
+
+describe "hir cache verification guard wires":
+    it "canonicalizes a windows cache path key":
+        step("Verify: drive letter, separators, and dot segments normalize")
+        val r = hir_cache_canonical_path_key_v1(PathCanonicalRequest(raw_path: "C:\\Work\\./a\\..\\b.spl", is_windows: true))
+        expect(r.canonical_path).to_equal("c:/work/b.spl")
+
+    it "refuses to evict an entry owned by the active session":
+        step("Verify: same-session eviction is blocked with E-CACHE-003")
+        val d = hir_cache_eviction_guard_v1(CacheEvictionCheck("s1", "s1", "k"))
+        expect(d.code).to_equal("E-CACHE-003")
+        expect(d.allow_evict).to_equal(false)
+
+    it "allows evicting an entry from a prior session":
+        step("Verify: a stale-session entry may be evicted")
+        val d = hir_cache_eviction_guard_v1(CacheEvictionCheck("s0", "s1", "k"))
+        expect(d.allow_evict).to_equal(true)
+
+    it "flags a cached unit missing symbols of the clean unit":
+        step("Verify: symbol mismatch reports E-CACHE-002")
+        val r = hir_cache_equivalence_check_v1(CacheEquivalenceInput("lib.common.types", ["ByteSize"], [], 1, 0))
+        expect(r.code).to_equal("E-CACHE-002")
