@@ -116,6 +116,7 @@ typedef SSIZE_T ssize_t;
 #include <process.h>
 #include <malloc.h>
 #include <windows.h>
+#include <bcrypt.h>
 #include <psapi.h>
 #include "platform/windows_raw_mapping.h"
 #include "platform/spl_win_utf16_private.h"
@@ -2184,6 +2185,7 @@ static RtCoreClosurePin* spl_closure_pin_find_locked(const void* closure) {
 typedef struct RtCoreImmortalShard {
     _Alignas(128) atomic_flag lock;
     uintptr_t* _Atomic published; /* == registry, for lock-free readers */
+    _Atomic uint64_t erase_epoch;
     uintptr_t* registry;          /* open-addressing table, 0 = empty; slots[-1] = cap */
     size_t cap;                   /* power of two, or 0 */
     size_t len;
@@ -2201,6 +2203,13 @@ typedef struct RtCoreImmortalShard {
 } RtCoreImmortalShard;
 
 static RtCoreImmortalShard rt_core_immortal_shards[RT_CORE_IMMORTAL_SHARDS];
+/* A positive membership check may be reused until the shard removes an
+ * address. This stores no table pointer or object lifetime reference. */
+static _Thread_local struct {
+    uintptr_t ptr;
+    RtCoreImmortalShard* shard;
+    uint64_t erase_epoch;
+} rt_core_immortal_last_member;
 /* Set once any shard publishes a table or is frozen: cheap "registry empty" reject. */
 static atomic_int rt_core_immortal_nonempty = 0;
 /* Shard 0's writer lock. Kept under the old name for the try-lock gate of the
@@ -2593,6 +2602,349 @@ void spl_immortal_registry_freeze_for_fork_child_v1(void) {
     }
 }
 
+/* ---- Float slab -------------------------------------------------------
+ * Permanent (scope 0) float boxes do not go through malloc and the immortal
+ * registry. They are 16-byte slots in 4 MiB chunk-aligned, zero-filled
+ * regions, and "is this a registered heap object" is answered for them by
+ * address arithmetic: the chunk base is in the directory, the slot is
+ * aligned past the header, and its kind word is the FLT1 magic. A never
+ * allocated or released slot has kind 0, so no per-chunk cursor is read and a
+ * stray word that aliases TAG_HEAP is rejected exactly as before - an address
+ * whose chunk is not in the directory is never dereferenced.
+ *
+ * Lockless: threads carve 256-slot blocks from the current chunk with one CAS
+ * and bump inside their block; chunks are published to the insert-only
+ * directory before they can hand out a slot and are never unmapped. Growth is
+ * one chunk at a time, up to RT_CORE_FLOAT_SLAB_MAX_CHUNKS (8 GiB of boxes);
+ * past that, or when mmap fails, rt_value_float uses the malloc + registry
+ * path, which also still serves every float boxed inside a transient or
+ * session scope.
+ *
+ * Released slots (rt_rc_release of a claimed box) are recycled process-wide,
+ * like free() did: the releasing thread keeps up to 255 on its own list and
+ * hands every 256th-long list to a shared stack of batches; a thread whose
+ * block is used up takes a batch from that stack before it carves a new
+ * block, so a producer thread reuses what a consumer thread released. The
+ * stack is a versioned Treiber stack (32-bit pop counter + 32-bit slot
+ * reference in one word): slots are never unmapped, a stale pop reads only
+ * the batch head's value word with an atomic load, and its CAS then fails on
+ * the version. A thread that exits hands back its free list and the unused
+ * rest of its block (pthread key destructor; the main thread has none and
+ * needs none). A chunk mapped by the loser of a growth race is parked as the
+ * next chunk instead of being used for a single block.
+ * fork(): chunks are private mappings and the directory is plain memory, so
+ * the child inherits membership with nothing to freeze.
+ * Not built for Windows or SimpleOS (no aligned anonymous mapping here).
+ * Selfcheck: src/runtime/test/rt_float_slab_selfcheck.c */
+#if !defined(_WIN32) && !defined(__simpleos__) && UINTPTR_MAX > 0xffffffffu && \
+    (defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__))
+#define RT_CORE_FLOAT_SLAB_CHUNK_BYTES ((size_t)4 << 20)
+#ifndef RT_CORE_FLOAT_SLAB_MAX_CHUNKS
+#define RT_CORE_FLOAT_SLAB_MAX_CHUNKS 2048
+#endif
+#define RT_CORE_FLOAT_SLAB_DIR_SLOTS 4096 /* power of two, >= 2 * MAX_CHUNKS */
+#define RT_CORE_FLOAT_SLAB_HEADER_BYTES ((size_t)64)
+#define RT_CORE_FLOAT_SLAB_BLOCK_BYTES ((size_t)256 * sizeof(RtCoreFloat))
+#if !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+_Static_assert(sizeof(RtCoreFloat) == 16, "float slab slot size");
+_Static_assert(RT_CORE_FLOAT_SLAB_MAX_CHUNKS * 2 <= RT_CORE_FLOAT_SLAB_DIR_SLOTS,
+    "float slab directory must stay at most half full");
+
+static _Atomic uintptr_t core_float_slab_dir[RT_CORE_FLOAT_SLAB_DIR_SLOTS];
+static _Atomic size_t core_float_slab_chunk_count = 0;
+/* [lo, hi) covers every published chunk; widened before the chunk is used. */
+static _Atomic uintptr_t core_float_slab_lo = UINTPTR_MAX;
+static _Atomic uintptr_t core_float_slab_hi = 0;
+/* Base of the chunk blocks are carved from; its first word is the carve offset. */
+static _Atomic uintptr_t core_float_slab_current = 0;
+static _Thread_local RtCoreFloat* core_float_slab_tls_next = NULL;
+static _Thread_local RtCoreFloat* core_float_slab_tls_end = NULL;
+/* A chunk mapped by the loser of a growth race, waiting to become current. */
+static _Atomic uintptr_t core_float_slab_spare = 0;
+/* Released slots this thread can reuse, linked through the dead slot's
+ * transient_scope_id as slot references; at most BATCH_SLOTS - 1 long. */
+static _Thread_local RtCoreFloat* core_float_slab_tls_free = NULL;
+static _Thread_local uint32_t core_float_slab_tls_free_count = 0;
+static _Thread_local int core_float_slab_tls_exit_armed = 0;
+/* Shared stack of released batches: (pop counter << 32) | head slot reference.
+ * A batch head's value word holds (slot count << 32) | next batch reference. */
+static _Atomic uint64_t core_float_slab_shared = 0;
+#define RT_CORE_FLOAT_SLAB_BATCH_SLOTS 256u
+#define RT_CORE_FLOAT_SLAB_REF_SLOT_BITS 18 /* 4 MiB / 16 B slots per chunk */
+_Static_assert(RT_CORE_FLOAT_SLAB_CHUNK_BYTES / sizeof(RtCoreFloat) == ((size_t)1 << RT_CORE_FLOAT_SLAB_REF_SLOT_BITS) &&
+    RT_CORE_FLOAT_SLAB_DIR_SLOTS <= ((size_t)1 << (31 - RT_CORE_FLOAT_SLAB_REF_SLOT_BITS)),
+    "a slot reference (directory slot, slot number) + 1 must fit in 32 bits");
+
+static inline size_t core_float_slab_dir_index(uintptr_t base) {
+    return (size_t)(((uint64_t)(base >> 22) * 0x9e3779b97f4a7c15ULL) >> 52) &
+        (RT_CORE_FLOAT_SLAB_DIR_SLOTS - 1);
+}
+
+/* Directory slot of the chunk that contains ptr, or -1. Reads no memory at ptr. */
+static inline int core_float_slab_dir_slot(const void* ptr) {
+    uintptr_t p = (uintptr_t)ptr;
+    uintptr_t lo = atomic_load_explicit(&core_float_slab_lo, memory_order_relaxed);
+    uintptr_t hi = atomic_load_explicit(&core_float_slab_hi, memory_order_relaxed);
+    if (p < lo || p >= hi) return -1;
+    uintptr_t base = p & ~((uintptr_t)RT_CORE_FLOAT_SLAB_CHUNK_BYTES - 1);
+    size_t i = core_float_slab_dir_index(base);
+    for (;;) {
+        uintptr_t e = atomic_load_explicit(&core_float_slab_dir[i], memory_order_relaxed);
+        if (e == base) return (int)i;
+        if (e == 0) return -1;
+        i = (i + 1) & (RT_CORE_FLOAT_SLAB_DIR_SLOTS - 1);
+    }
+}
+
+/* 1 when ptr lies inside a slab chunk. Reads no memory at ptr. */
+static inline int core_float_slab_owns(const void* ptr) {
+    return core_float_slab_dir_slot(ptr) >= 0;
+}
+
+/* 32-bit name of a slab slot (0 = none): free lists and the shared stack link
+ * through these, so a link fits in the 4-byte scope field of a dead slot. */
+static inline uint32_t core_float_slab_ref(const RtCoreFloat* slot) {
+    if (!slot) return 0;
+    uint32_t dir = (uint32_t)core_float_slab_dir_slot(slot);
+    uint32_t number = (uint32_t)(((uintptr_t)slot & ((uintptr_t)RT_CORE_FLOAT_SLAB_CHUNK_BYTES - 1)) /
+        sizeof(RtCoreFloat));
+    return ((dir << RT_CORE_FLOAT_SLAB_REF_SLOT_BITS) | number) + 1;
+}
+
+static inline RtCoreFloat* core_float_slab_deref(uint32_t ref) {
+    if (!ref) return NULL;
+    ref -= 1;
+    uintptr_t base = atomic_load_explicit(
+        &core_float_slab_dir[ref >> RT_CORE_FLOAT_SLAB_REF_SLOT_BITS], memory_order_relaxed);
+    return (RtCoreFloat*)(base + (uintptr_t)(ref & (((uint32_t)1 << RT_CORE_FLOAT_SLAB_REF_SLOT_BITS) - 1)) *
+        sizeof(RtCoreFloat));
+}
+
+/* Put a list of `count` dead slots (linked through transient_scope_id,
+ * exclusively owned by the caller) on the shared stack. */
+static void core_float_slab_share_batch(RtCoreFloat* head, uint32_t count) {
+    const uint64_t head_ref = core_float_slab_ref(head);
+    uint64_t top = atomic_load_explicit(&core_float_slab_shared, memory_order_relaxed);
+    for (;;) {
+        uint64_t word = ((uint64_t)count << 32) | (top & 0xffffffffu);
+        double bits;
+        memcpy(&bits, &word, sizeof(bits));
+        __atomic_store(&head->value, &bits, __ATOMIC_RELAXED);
+        if (atomic_compare_exchange_weak_explicit(&core_float_slab_shared, &top,
+                (top & ~(uint64_t)0xffffffffu) | head_ref,
+                memory_order_release, memory_order_relaxed)) {
+            return;
+        }
+    }
+}
+
+/* Take one batch from the shared stack as this thread's free list; 0 if empty. */
+static int core_float_slab_take_batch(void) {
+    uint64_t top = atomic_load_explicit(&core_float_slab_shared, memory_order_acquire);
+    for (;;) {
+        RtCoreFloat* head = core_float_slab_deref((uint32_t)top);
+        if (!head) return 0;
+        /* `head` may have been taken and reboxed by another thread already:
+         * the load is atomic, and the version CAS below then fails. */
+        double bits;
+        uint64_t word;
+        __atomic_load(&head->value, &bits, __ATOMIC_RELAXED);
+        memcpy(&word, &bits, sizeof(word));
+        uint64_t next = (((top >> 32) + 1) << 32) | (word & 0xffffffffu);
+        if (atomic_compare_exchange_weak_explicit(&core_float_slab_shared, &top, next,
+                memory_order_acquire, memory_order_acquire)) {
+            core_float_slab_tls_free = head;
+            core_float_slab_tls_free_count = (uint32_t)(word >> 32);
+            return 1;
+        }
+    }
+}
+
+/* Thread exit: hand back the free list and the unused rest of the block. */
+static void core_float_slab_thread_exit(void* armed) {
+    (void)armed;
+    core_float_slab_tls_exit_armed = 0;
+    if (core_float_slab_tls_free) {
+        core_float_slab_share_batch(core_float_slab_tls_free, core_float_slab_tls_free_count);
+        core_float_slab_tls_free = NULL;
+        core_float_slab_tls_free_count = 0;
+    }
+    RtCoreFloat* first = core_float_slab_tls_next;
+    RtCoreFloat* end = core_float_slab_tls_end;
+    core_float_slab_tls_next = NULL;
+    core_float_slab_tls_end = NULL;
+    if (first != end) {
+        uint32_t ref = core_float_slab_ref(first);
+        for (RtCoreFloat* slot = first; slot != end; slot++) {
+            slot->transient_scope_id = slot + 1 != end ? ++ref : 0;
+        }
+        core_float_slab_share_batch(first, (uint32_t)(end - first));
+    }
+}
+
+static _Atomic int core_float_slab_exit_key_state = 0; /* 0 none, 1 creating, 2 ready, 3 unavailable */
+static pthread_key_t core_float_slab_exit_key;
+
+/* Make this thread run core_float_slab_thread_exit. A thread that finds the
+ * key still being created just tries again at its next refill or release. */
+static void core_float_slab_arm_thread_exit(void) {
+    int state = atomic_load_explicit(&core_float_slab_exit_key_state, memory_order_acquire);
+    if (state == 0 && atomic_compare_exchange_strong_explicit(&core_float_slab_exit_key_state, &state, 1,
+            memory_order_acquire, memory_order_acquire)) {
+        state = pthread_key_create(&core_float_slab_exit_key, core_float_slab_thread_exit) == 0 ? 2 : 3;
+        atomic_store_explicit(&core_float_slab_exit_key_state, state, memory_order_release);
+    }
+    if (state == 2 && pthread_setspecific(core_float_slab_exit_key, &core_float_slab_exit_key_state) == 0) {
+        core_float_slab_tls_exit_armed = 1;
+    }
+}
+
+/* 1 when ptr is a live slab float box: the registry-membership answer. */
+static inline int core_float_slab_live(const void* ptr) {
+    uintptr_t off = (uintptr_t)ptr & ((uintptr_t)RT_CORE_FLOAT_SLAB_CHUNK_BYTES - 1);
+    if ((off & (sizeof(RtCoreFloat) - 1)) != 0 || off < RT_CORE_FLOAT_SLAB_HEADER_BYTES) return 0;
+    if (!core_float_slab_owns(ptr)) return 0;
+    return __atomic_load_n(&((const RtCoreFloat*)ptr)->kind, __ATOMIC_RELAXED) == RT_VALUE_HEAP_FLOAT;
+}
+
+/* Map one aligned chunk and publish it; 0 when the cap is reached or mmap fails. */
+static uintptr_t core_float_slab_map_chunk(void) {
+    size_t count = atomic_load_explicit(&core_float_slab_chunk_count, memory_order_relaxed);
+    do {
+        if (count >= RT_CORE_FLOAT_SLAB_MAX_CHUNKS) return 0;
+    } while (!atomic_compare_exchange_weak_explicit(&core_float_slab_chunk_count, &count, count + 1,
+        memory_order_relaxed, memory_order_relaxed));
+    const size_t chunk = RT_CORE_FLOAT_SLAB_CHUNK_BYTES;
+    void* raw = mmap(NULL, chunk * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) {
+        atomic_fetch_sub_explicit(&core_float_slab_chunk_count, 1, memory_order_relaxed);
+        return 0;
+    }
+    uintptr_t start = (uintptr_t)raw;
+    uintptr_t base = (start + chunk - 1) & ~((uintptr_t)chunk - 1);
+    if (base > start) munmap(raw, base - start);
+    if (start + chunk * 2 > base + chunk) {
+        munmap((void*)(base + chunk), start + chunk * 2 - (base + chunk));
+    }
+#if defined(MADV_NOHUGEPAGE)
+    /* A first box must cost one page, not a 2 MiB huge page. */
+    madvise((void*)base, chunk, MADV_NOHUGEPAGE);
+#endif
+    atomic_store_explicit((_Atomic size_t*)base, RT_CORE_FLOAT_SLAB_HEADER_BYTES, memory_order_relaxed);
+    uintptr_t lo = atomic_load_explicit(&core_float_slab_lo, memory_order_relaxed);
+    while (base < lo && !atomic_compare_exchange_weak_explicit(&core_float_slab_lo, &lo, base,
+        memory_order_release, memory_order_relaxed)) {}
+    uintptr_t hi = atomic_load_explicit(&core_float_slab_hi, memory_order_relaxed);
+    while (base + chunk > hi && !atomic_compare_exchange_weak_explicit(&core_float_slab_hi, &hi,
+        base + chunk, memory_order_release, memory_order_relaxed)) {}
+    size_t i = core_float_slab_dir_index(base);
+    for (;;) {
+        uintptr_t empty = 0;
+        if (atomic_compare_exchange_strong_explicit(&core_float_slab_dir[i], &empty, base,
+                memory_order_release, memory_order_relaxed)) {
+            break;
+        }
+        i = (i + 1) & (RT_CORE_FLOAT_SLAB_DIR_SLOTS - 1);
+    }
+    return base;
+}
+
+/* Give the calling thread a fresh block; 0 when the slab cannot grow. */
+static int core_float_slab_refill(void) {
+    for (;;) {
+        uintptr_t base = atomic_load_explicit(&core_float_slab_current, memory_order_acquire);
+        if (base) {
+            _Atomic size_t* carve = (_Atomic size_t*)base;
+            size_t off = atomic_load_explicit(carve, memory_order_relaxed);
+            while (off + RT_CORE_FLOAT_SLAB_BLOCK_BYTES <= RT_CORE_FLOAT_SLAB_CHUNK_BYTES) {
+                if (atomic_compare_exchange_weak_explicit(carve, &off,
+                        off + RT_CORE_FLOAT_SLAB_BLOCK_BYTES,
+                        memory_order_relaxed, memory_order_relaxed)) {
+                    core_float_slab_tls_next = (RtCoreFloat*)(base + off);
+                    core_float_slab_tls_end = (RtCoreFloat*)(base + off + RT_CORE_FLOAT_SLAB_BLOCK_BYTES);
+                    return 1;
+                }
+            }
+        }
+        uintptr_t fresh = atomic_exchange_explicit(&core_float_slab_spare, 0, memory_order_acquire);
+        if (!fresh) fresh = core_float_slab_map_chunk();
+        if (!fresh) {
+            if (atomic_load_explicit(&core_float_slab_current, memory_order_acquire) != base) continue;
+            return 0;
+        }
+        if (atomic_compare_exchange_strong_explicit(&core_float_slab_current, &base, fresh,
+                memory_order_release, memory_order_relaxed)) {
+            continue;
+        }
+        /* Another thread installed its chunk first: park this one (never
+         * carved) as the next chunk. */
+        uintptr_t none = 0;
+        if (atomic_compare_exchange_strong_explicit(&core_float_slab_spare, &none, fresh,
+                memory_order_release, memory_order_relaxed)) {
+            continue;
+        }
+        /* A spare is already parked: take this chunk's first block and leave
+         * the rest (untouched pages) unused. */
+        atomic_store_explicit((_Atomic size_t*)fresh,
+            RT_CORE_FLOAT_SLAB_HEADER_BYTES + RT_CORE_FLOAT_SLAB_BLOCK_BYTES, memory_order_relaxed);
+        core_float_slab_tls_next = (RtCoreFloat*)(fresh + RT_CORE_FLOAT_SLAB_HEADER_BYTES);
+        core_float_slab_tls_end = (RtCoreFloat*)(fresh + RT_CORE_FLOAT_SLAB_HEADER_BYTES +
+            RT_CORE_FLOAT_SLAB_BLOCK_BYTES);
+        return 1;
+    }
+}
+
+/* The block is used up: reuse a released batch if there is one, else carve. */
+static int core_float_slab_restock(void) {
+    if (!core_float_slab_tls_exit_armed) core_float_slab_arm_thread_exit();
+    return core_float_slab_take_batch() || core_float_slab_refill();
+}
+
+/* A slot with kind 0, or NULL when the slab cannot serve it. */
+static inline RtCoreFloat* core_float_slab_alloc(void) {
+    for (;;) {
+        RtCoreFloat* f = core_float_slab_tls_free;
+        if (f) {
+            core_float_slab_tls_free = core_float_slab_deref(f->transient_scope_id);
+            core_float_slab_tls_free_count--;
+            return f;
+        }
+        if (core_float_slab_tls_next != core_float_slab_tls_end) return core_float_slab_tls_next++;
+        if (!core_float_slab_restock()) return NULL;
+    }
+}
+
+/* Unregister a live slab box; 1 when this call released it. The slot's kind
+ * drops to 0 first, so a second release or a stale tagged word is rejected. */
+static int core_float_slab_release(void* ptr) {
+    RtCoreFloat* f = (RtCoreFloat*)ptr;
+    uint32_t live = RT_VALUE_HEAP_FLOAT;
+    if (!__atomic_compare_exchange_n(&f->kind, &live, 0, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return 0;
+    f->transient_scope_id = core_float_slab_ref(core_float_slab_tls_free);
+    core_float_slab_tls_free = f;
+    if (++core_float_slab_tls_free_count >= RT_CORE_FLOAT_SLAB_BATCH_SLOTS) {
+        core_float_slab_share_batch(f, core_float_slab_tls_free_count);
+        core_float_slab_tls_free = NULL;
+        core_float_slab_tls_free_count = 0;
+    } else if (!core_float_slab_tls_exit_armed) {
+        core_float_slab_arm_thread_exit();
+    }
+    return 1;
+}
+#else
+static inline int core_float_slab_owns(const void* ptr) { (void)ptr; return 0; }
+static inline int core_float_slab_live(const void* ptr) { (void)ptr; return 0; }
+static inline int core_float_slab_release(void* ptr) { (void)ptr; return 0; }
+#endif
+
+/* free() for an object whose registry entry was just erased: a slab box was
+ * already returned to its slab by the erase. */
+static inline void core_registered_object_free(void* ptr) {
+    if (!core_float_slab_owns(ptr)) free(ptr);
+}
+
 /* caller holds s->lock */
 static int core_immortal_live_erase_raw(RtCoreImmortalShard* s, uintptr_t p) {
     if (s->cap == 0) return 0;
@@ -2613,6 +2965,7 @@ static int core_immortal_live_erase_raw(RtCoreImmortalShard* s, uintptr_t p) {
 
 /* Erase p from its shard; returns 1 if an entry was erased. */
 static int rt_core_immortal_registry_erase(uintptr_t p) {
+    if (core_float_slab_live((void*)p)) return core_float_slab_release((void*)p);
     RtCoreImmortalShard* s = core_immortal_shard(p);
     core_immortal_shard_acquire(s);
     int erased = core_immortal_live_erase_raw(s, p);
@@ -2620,6 +2973,12 @@ static int rt_core_immortal_registry_erase(uintptr_t p) {
      * allocated) rather than report a pointer both live and freed. */
     if (!erased && atomic_load_explicit(&s->frozen, memory_order_relaxed) && core_immortal_frozen_live(s, p)) {
         erased = core_immortal_erased_add(s, p);
+    }
+    if (erased) {
+        /* The writer lock serializes updates. Publish invalidation before the
+         * caller can free the object, on both live and inherited removals. */
+        uint64_t epoch = atomic_load_explicit(&s->erase_epoch, memory_order_relaxed);
+        atomic_store_explicit(&s->erase_epoch, epoch + 1, memory_order_release);
     }
     core_immortal_shard_release(s);
     return erased;
@@ -2688,36 +3047,19 @@ static int rt_core_register_immortal_ptr(void* ptr) {
     return 1;
 }
 
-static int rt_core_is_registered_immortal_ptr(void* ptr) {
-    if (!ptr) return 0;
-    uintptr_t p = (uintptr_t)ptr;
-    uint64_t h = rt_core_immortal_hash64(p);
-    RtCoreImmortalShard* s = &rt_core_immortal_shards[h >> (64 - RT_CORE_IMMORTAL_SHARD_BITS)];
+/* Multi-threaded membership read. Kept out of line so the single-threaded
+ * probe in rt_core_is_registered_immortal_ptr carries no thread-local setup. */
+static __attribute__((noinline)) int rt_core_is_registered_immortal_ptr_shared(
+        uintptr_t p, uint64_t h, RtCoreImmortalShard* s) {
     int found = 0;
-#if defined(RT_HAVE_LIBC_SINGLE_THREADED)
-    /* Single-threaded fast path: glibc clears __libc_single_threaded before any
-     * child thread starts (even via raw pthread_create), so no concurrent
-     * table resize or retire can occur and we can skip seq_cst RMWs. */
-    if (__builtin_expect(__libc_single_threaded != 0, 1)) {
-        uintptr_t* slots = atomic_load_explicit(&s->published, memory_order_relaxed);
-        if (slots) {
-            size_t mask = (size_t)slots[-1] - 1;
-            size_t i = (size_t)h & mask;
-            for (;;) {
-                uintptr_t e = __atomic_load_n(&slots[i], __ATOMIC_RELAXED);
-                if (e == 0) break;
-                if (e == p) { found = 1; break; }
-                i = (i + 1) & mask;
-            }
-        }
-        if (!found && __builtin_expect(atomic_load_explicit(&s->frozen, memory_order_relaxed) != 0, 0)) {
-            core_immortal_shard_acquire(s);
-            found = core_immortal_frozen_live(s, p);
-            core_immortal_shard_release(s);
-        }
-        return found;
+    if (rt_core_immortal_last_member.ptr == p &&
+        atomic_load_explicit(&rt_core_immortal_last_member.shard->erase_epoch,
+            memory_order_acquire) == rt_core_immortal_last_member.erase_epoch) {
+        return 1;
     }
-#endif
+    /* Record the epoch before probing. An overlapping removal cannot stamp
+     * an older positive result with the new epoch. */
+    uint64_t epoch = atomic_load_explicit(&s->erase_epoch, memory_order_acquire);
     RtCoreImmortalReaderStripe* stripe = core_immortal_reader_stripe();
     atomic_fetch_add_explicit(&stripe->active, 1, memory_order_seq_cst);
     uintptr_t* slots = atomic_load_explicit(&s->published, memory_order_acquire);
@@ -2738,7 +3080,54 @@ static int rt_core_is_registered_immortal_ptr(void* ptr) {
         found = core_immortal_frozen_live(s, p);
         core_immortal_shard_release(s);
     }
+    if (found) {
+        rt_core_immortal_last_member.ptr = p;
+        rt_core_immortal_last_member.shard = s;
+        rt_core_immortal_last_member.erase_epoch = epoch;
+    }
     return found;
+}
+
+/* Hash-registry membership only; slab float boxes are not in these tables. */
+static int core_immortal_table_has_ptr(void* ptr) {
+    if (!ptr) return 0;
+    uintptr_t p = (uintptr_t)ptr;
+    uint64_t h = rt_core_immortal_hash64(p);
+    RtCoreImmortalShard* s = &rt_core_immortal_shards[h >> (64 - RT_CORE_IMMORTAL_SHARD_BITS)];
+    int found = 0;
+#if defined(RT_HAVE_LIBC_SINGLE_THREADED)
+    /* Single-threaded fast path: glibc clears __libc_single_threaded before any
+     * child thread starts (even via raw pthread_create), so no concurrent
+     * table resize or retire can occur and we can skip seq_cst RMWs. The
+     * probe is already cheaper than the last-member cache below, so this
+     * path does not consult or fill it. */
+    if (__builtin_expect(__libc_single_threaded != 0, 1)) {
+        uintptr_t* slots = atomic_load_explicit(&s->published, memory_order_relaxed);
+        if (slots) {
+            size_t mask = (size_t)slots[-1] - 1;
+            size_t i = (size_t)h & mask;
+            for (;;) {
+                uintptr_t e = __atomic_load_n(&slots[i], __ATOMIC_RELAXED);
+                if (e == 0) break;
+                if (e == p) { found = 1; break; }
+                i = (i + 1) & mask;
+            }
+        }
+        if (!found && __builtin_expect(atomic_load_explicit(&s->frozen, memory_order_relaxed) != 0, 0)) {
+            core_immortal_shard_acquire(s);
+            found = core_immortal_frozen_live(s, p);
+            core_immortal_shard_release(s);
+        }
+        return found;
+    }
+#endif
+    return rt_core_is_registered_immortal_ptr_shared(p, h, s);
+}
+
+/* The hash tables are probed first so registered non-float objects pay
+ * nothing for the slab; a miss costs two compares unless ptr is in a chunk. */
+static int rt_core_is_registered_immortal_ptr(void* ptr) {
+    return core_immortal_table_has_ptr(ptr) || core_float_slab_live(ptr);
 }
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -2828,7 +3217,7 @@ static void core_reclaim_tracked_object_locked(void* ptr, uint32_t scope_id, int
         default:
             break;
     }
-    free(ptr);
+    core_registered_object_free(ptr);
 }
 
 static void rt_core_reclaim_transient_immortal(uint32_t scope_id) {
@@ -2887,6 +3276,8 @@ static inline RtCoreFloat* rt_core_as_heap_float(int64_t value) {
     if ((((uint64_t)value) & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_HEAP) return NULL;
     RtCoreFloat* f = (RtCoreFloat*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
     if (!f) return NULL;
+    /* Slab first: a permanent box is proven by address + kind, no hash probe. */
+    if (core_float_slab_live(f)) return f;
     if (!rt_core_is_registered_float(f)) return NULL;
     if (f->kind != RT_VALUE_HEAP_FLOAT) return NULL;
     return f;
@@ -4455,6 +4846,22 @@ int64_t rt_value_as_int(int64_t value) {
 int64_t rt_value_float(double value_f64) {
     int64_t raw_bits = 0;
     memcpy(&raw_bits, &value_f64, sizeof(raw_bits));
+#if defined(RT_CORE_FLOAT_SLAB_CHUNK_BYTES)
+    if (rt_core_transient_scope_for_new_object() == 0) {
+        RtCoreFloat* slot = core_float_slab_alloc();
+        if (slot) {
+            slot->transient_scope_id = 0;
+            /* Atomic store: a stale shared-stack pop may still be reading this word. */
+            __atomic_store(&slot->value, &value_f64, __ATOMIC_RELAXED);
+            /* kind last: the slot is a registered object from this store on. */
+            __atomic_store_n(&slot->kind, RT_VALUE_HEAP_FLOAT, __ATOMIC_RELEASE);
+            atomic_fetch_add_explicit(&rt_core_heap_registry_count, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&rt_core_heap_total_allocs, 1, memory_order_relaxed);
+            rt_alloc_observer_success_v1();
+            return (int64_t)(((uint64_t)(uintptr_t)slot) | RT_VALUE_TAG_HEAP);
+        }
+    }
+#endif
     RtCoreFloat* f = (RtCoreFloat*)rt_observed_malloc_v1(sizeof(RtCoreFloat));
     if (!f) {
         /* OOM: fall back to the legacy lossy inline form rather than crash. */
@@ -4824,19 +5231,21 @@ const uint8_t* rt_string_data(int64_t string) {
     return string >= 0x10000 ? (const uint8_t*)(uintptr_t)string : NULL;
 }
 
+static SplArray* rt_core_array_new_fill(int64_t cap, uint8_t flags, int zero_items);
+
 int64_t rt_string_bytes(int64_t string) {
     RtCoreString* s = rt_core_as_string_or_data(string);
-    SplArray* bytes = rt_array_new(s ? (int64_t)s->len : 0);
-    if (!bytes) return rt_core_nil();
-    if (s) {
-        for (uint64_t i = 0; i < s->len; i++) {
-            /* rt_array_new creates word slots. Both generic integer reads and
-             * typed byte accessors decode tagged word values; packed byte
-             * arrays are distinguished by RT_CORE_ARRAY_FLAG_BYTES. Keep this
-             * producer aligned with the Rust runtime and core_string.spl. */
-            rt_array_push(bytes, rt_value_int((uint8_t)s->data[i]));
-        }
+    int64_t len = s ? (int64_t)s->len : 0;
+    SplArray* bytes = rt_core_array_new_fill(len, 0, 0);
+    RtCoreArray* array = rt_core_array_ptr(bytes);
+    if (!array) return rt_core_nil();
+    /* Keep the tagged word representation used by generic integer callers.
+     * This fresh array owns its slots, so fill them before publishing len. */
+    int64_t* values = (int64_t*)array->data;
+    for (int64_t i = 0; i < len; i++) {
+        values[i] = rt_value_int((uint8_t)s->data[i]);
     }
+    array->len = len;
     return (int64_t)(uintptr_t)bytes;
 }
 
@@ -6385,21 +6794,44 @@ int64_t text_dot_from_char_code(int64_t code) {
     return rt_char_from_code(code);
 }
 
-int64_t rt_string_find(int64_t value, int64_t needle) {
+/* Callers pass a nonempty pattern. */
+static const uint8_t* rt_string_find_bytes(const uint8_t* bytes, size_t size,
+                                           const uint8_t* needle, size_t length) {
+    if (length > size) return NULL;
+    /* Skip ranges that cannot start a match. Check the current byte first so
+     * runs of matching first bytes avoid an extra memchr call per position. */
+    if (length == 1) {
+        if (bytes[0] == needle[0]) return bytes;
+        return memchr(bytes + 1, needle[0], size - 1);
+    }
+    const uint8_t* last = bytes + size - length;
+    const uint8_t* cursor = bytes;
+    while (cursor <= last) {
+        if (*cursor != needle[0]) {
+            cursor = memchr(cursor + 1, needle[0], (size_t)(last - cursor));
+            if (cursor == NULL) return NULL;
+        }
+        if (cursor[length - 1] == needle[length - 1] &&
+                (length == 2 || memcmp(cursor + 1, needle + 1, length - 2) == 0)) {
+            return cursor;
+        }
+        ++cursor;
+    }
+    return NULL;
+}
+
+int64_t rt_string_find(int64_t value, int64_t needle_value) {
     RtCoreString* s = rt_core_as_string_or_data(value);
-    RtCoreString* n = rt_core_as_string_or_data(needle);
+    RtCoreString* n = rt_core_as_string_or_data(needle_value);
     if (!s || !n) return -1;
     if (n->len == 0) return 0;
-    if (n->len > s->len) return -1;
     /* BYTE offset (owner decision 2026-11-13, ADR-005 "Staging"): index_of is
      * in the byte family with substring/slice(a, b)/byte_at, bounded by
      * byte_len(). Matches the Rust runtime rt_string_find. */
-    for (uint64_t i = 0; i + n->len <= s->len; i++) {
-        if (memcmp(s->data + i, n->data, (size_t)n->len) == 0) {
-            return (int64_t)i;
-        }
-    }
-    return -1;
+    const uint8_t* bytes = (const uint8_t*)s->data;
+    const uint8_t* match = rt_string_find_bytes(bytes, (size_t)s->len,
+        (const uint8_t*)n->data, (size_t)n->len);
+    return match == NULL ? -1 : (int64_t)(match - bytes);
 }
 
 /* Self-hosted Simple declares index_of as a raw i64 result.  Its historical
@@ -8159,44 +8591,80 @@ int64_t rt_string_replace_first(int64_t value, int64_t pattern, int64_t replacem
     return value;
 }
 
+/* Group adjacent non-overlapping matches, including deletion runs that
+ * produce no output. The supplied first match is already verified. */
+static inline const uint8_t* rt_string_replace_run_end(const uint8_t* first,
+        const uint8_t* end, const uint8_t* needle, size_t length) {
+    const uint8_t* read = first + length;
+    while (length <= (size_t)(end - read) && memcmp(read, needle, length) == 0) {
+        read += length;
+    }
+    return read;
+}
+
 int64_t rt_string_replace(int64_t value, int64_t old_value, int64_t new_value) {
     RtCoreString* s = rt_core_as_string_or_data(value);
     RtCoreString* old_s = rt_core_as_string_or_data(old_value);
     RtCoreString* new_s = rt_core_as_string_or_data(new_value);
-    if (!s || !old_s || !new_s) return value;
-    if (old_s->len == 0) return value;
+    if (!s || !old_s || !new_s || old_s->len == 0) return value;
+
+    const uint8_t* bytes = (const uint8_t*)s->data;
+    const uint8_t* end = bytes + s->len;
+    const uint8_t* needle = (const uint8_t*)old_s->data;
+    size_t needle_size = (size_t)old_s->len;
+    const uint8_t* first = rt_string_find_bytes(bytes, (size_t)s->len, needle, needle_size);
+    if (!first) return value;
 
     uint64_t count = 0;
-    for (uint64_t i = 0; old_s->len <= s->len - i;) {
-        if (memcmp(s->data + i, old_s->data, (size_t)old_s->len) == 0) {
-            count++;
-            i += old_s->len;
-        } else {
-            i++;
-        }
-    }
-    if (count == 0) return value;
+    const uint8_t* read;
+    const uint8_t* match = first;
+    do {
+        read = rt_string_replace_run_end(match, end, needle, needle_size);
+        count += (size_t)(read - match) / needle_size;
+        match = rt_string_find_bytes(read, (size_t)(end - read), needle, needle_size);
+    } while (match != NULL);
+
     uint64_t out_len = s->len;
     if (new_s->len >= old_s->len) {
-        out_len += count * (new_s->len - old_s->len);
+        uint64_t growth = new_s->len - old_s->len;
+        if (growth > (UINT64_MAX - out_len) / count) return rt_core_nil();
+        out_len += count * growth;
     } else {
         out_len -= count * (old_s->len - new_s->len);
     }
+    if (out_len > SIZE_MAX - sizeof(RtCoreString) - 1) return rt_core_nil();
     RtCoreString* out = (RtCoreString*)rt_observed_malloc_v1(sizeof(RtCoreString) + (size_t)out_len + 1);
     if (!out) return rt_core_nil();
     out->kind = RT_VALUE_HEAP_STRING;
     out->reserved = 0;
     out->len = out_len;
-    uint64_t in_i = 0;
-    uint64_t out_i = 0;
-    while (in_i < s->len) {
-        if (old_s->len <= s->len - in_i && memcmp(s->data + in_i, old_s->data, (size_t)old_s->len) == 0) {
-            if (new_s->len > 0) memcpy(out->data + out_i, new_s->data, (size_t)new_s->len);
-            out_i += new_s->len;
-            in_i += old_s->len;
-        } else {
-            out->data[out_i++] = s->data[in_i++];
-        }
+
+    /* Copy spans and fill runs while retaining the exact output allocation,
+     * including when nearly every source byte is deleted. */
+    if (out_len > 0) {
+        size_t written = 0;
+        read = bytes;
+        match = first;
+        do {
+            size_t span = (size_t)(match - read);
+            if (span > 0) memcpy(out->data + written, read, span);
+            written += span;
+            read = rt_string_replace_run_end(match, end, needle, needle_size);
+            if (new_s->len > 0) {
+                size_t copies = (size_t)(read - match) / needle_size;
+                if (new_s->len == 1) {
+                    memset(out->data + written, (uint8_t)new_s->data[0], copies);
+                    written += copies;
+                } else {
+                    for (size_t i = 0; i < copies; ++i) {
+                        memcpy(out->data + written, new_s->data, (size_t)new_s->len);
+                        written += (size_t)new_s->len;
+                    }
+                }
+            }
+            match = rt_string_find_bytes(read, (size_t)(end - read), needle, needle_size);
+        } while (match != NULL);
+        if (read != end) memcpy(out->data + written, read, (size_t)(end - read));
     }
     out->data[out_len] = '\0';
     return rt_core_string_publish_or_nil(out);
@@ -10462,7 +10930,7 @@ static void core_rc_free_node(RtCoreRcNode n) {
     core_transient_share_forget((uintptr_t)n.ptr);
     if (n.kind == RT_VALUE_HEAP_ARRAY) core_aux_array_data_free((RtCoreArray*)n.ptr);
     else if (n.kind == RT_VALUE_HEAP_DICT) core_aux_dict_entries_free((RtCoreDict*)n.ptr);
-    free(n.ptr);
+    core_registered_object_free(n.ptr);
 }
 
 static uint32_t core_rc_active_scope(void) {
@@ -12375,7 +12843,69 @@ typedef struct RtEnumInternEntry {
     int64_t value;
 } RtEnumInternEntry;
 static RtEnumInternEntry rt_enum_intern_table[RT_ENUM_INTERN_MAX];
-static int rt_enum_intern_count = 0;
+/* Entries reserved so far; an entry is visible only through the index. */
+static _Atomic int rt_enum_intern_count = 0;
+/* Open-addressing index over the table: entry number + 1, 0 = empty. The
+ * table used to be searched linearly, so once it was full every box with a
+ * fresh payload (`Some(ptr)`) compared all 4096 entries before allocating.
+ * A slot is written once, by CAS, after its entry is complete: lookups take
+ * no lock and never see a partial entry. Two threads that miss the same key
+ * at the same instant may both add it; the one earlier in probe order wins
+ * every later lookup. Selfcheck: test/rt_enum_intern_index_selfcheck.c */
+#define RT_ENUM_INTERN_INDEX_SLOTS (RT_ENUM_INTERN_MAX * 2) /* at most half full */
+_Static_assert((RT_ENUM_INTERN_INDEX_SLOTS & (RT_ENUM_INTERN_INDEX_SLOTS - 1)) == 0 &&
+    RT_ENUM_INTERN_MAX < 65535, "enum intern index: power-of-two slots, 16-bit entry numbers");
+static _Atomic uint16_t rt_enum_intern_index[RT_ENUM_INTERN_INDEX_SLOTS];
+
+static inline size_t enum_intern_slot(int32_t enum_id, int32_t discriminant, int64_t payload) {
+    uint64_t h = (uint64_t)payload ^ ((uint64_t)(uint32_t)enum_id << 32) ^
+        ((uint64_t)(uint32_t)discriminant << 17);
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return (size_t)h & (RT_ENUM_INTERN_INDEX_SLOTS - 1);
+}
+
+#if defined(RT_ENUM_INTERN_PROBE_COUNTER)
+/* Selfcheck only: index slots visited by enum_intern_find. */
+static _Atomic uint64_t enum_intern_probe_count = 0;
+#endif
+
+/* The interned object for the key, or 0. */
+static int64_t enum_intern_find(int32_t enum_id, int32_t discriminant, int64_t payload) {
+    size_t i = enum_intern_slot(enum_id, discriminant, payload);
+    for (;;) {
+#if defined(RT_ENUM_INTERN_PROBE_COUNTER)
+        atomic_fetch_add_explicit(&enum_intern_probe_count, 1, memory_order_relaxed);
+#endif
+        uint16_t n = atomic_load_explicit(&rt_enum_intern_index[i], memory_order_acquire);
+        if (n == 0) return 0;
+        const RtEnumInternEntry* e = &rt_enum_intern_table[n - 1];
+        if (e->enum_id == enum_id && e->discriminant == discriminant && e->payload == payload) {
+            return e->value;
+        }
+        i = (i + 1) & (RT_ENUM_INTERN_INDEX_SLOTS - 1);
+    }
+}
+
+/* Intern `value` under the key while the table has room. */
+static void enum_intern_add(int32_t enum_id, int32_t discriminant, int64_t payload, int64_t value) {
+    int n = atomic_load_explicit(&rt_enum_intern_count, memory_order_relaxed);
+    do {
+        if (n >= RT_ENUM_INTERN_MAX) return;
+    } while (!atomic_compare_exchange_weak_explicit(&rt_enum_intern_count, &n, n + 1,
+        memory_order_relaxed, memory_order_relaxed));
+    rt_enum_intern_table[n] = (RtEnumInternEntry){enum_id, discriminant, payload, value};
+    size_t i = enum_intern_slot(enum_id, discriminant, payload);
+    for (;;) {
+        uint16_t empty = 0;
+        if (atomic_compare_exchange_strong_explicit(&rt_enum_intern_index[i], &empty, (uint16_t)(n + 1),
+                memory_order_release, memory_order_relaxed)) {
+            return;
+        }
+        i = (i + 1) & (RT_ENUM_INTERN_INDEX_SLOTS - 1);
+    }
+}
 
 /* Payload-less variants are process-lifetime singletons, even inside a
  * transient scope (bug option_struct_none_box_freed_by_transient_scope_2026_11_09).
@@ -12507,13 +13037,8 @@ int64_t rt_enum_new(int32_t enum_id, int32_t discriminant, int64_t payload) {
     }
     const int transient = rt_core_transient_scope_for_new_object() != 0;
     if (!transient) {
-        for (int i = 0; i < rt_enum_intern_count; i++) {
-            if (rt_enum_intern_table[i].enum_id == enum_id &&
-                rt_enum_intern_table[i].discriminant == discriminant &&
-                rt_enum_intern_table[i].payload == payload) {
-                return rt_enum_intern_table[i].value;
-            }
-        }
+        int64_t interned = enum_intern_find(enum_id, discriminant, payload);
+        if (interned) return interned;
     }
     RtCoreEnum* value = (RtCoreEnum*)rt_observed_calloc_v1(1, sizeof(RtCoreEnum));
     if (!value) return rt_core_nil();
@@ -12526,13 +13051,7 @@ int64_t rt_enum_new(int32_t enum_id, int32_t discriminant, int64_t payload) {
         return rt_core_nil();
     }
     int64_t tagged = (int64_t)(((uint64_t)(uintptr_t)value) | RT_VALUE_TAG_HEAP);
-    if (!transient && rt_enum_intern_count < RT_ENUM_INTERN_MAX) {
-        rt_enum_intern_table[rt_enum_intern_count].enum_id = enum_id;
-        rt_enum_intern_table[rt_enum_intern_count].discriminant = discriminant;
-        rt_enum_intern_table[rt_enum_intern_count].payload = payload;
-        rt_enum_intern_table[rt_enum_intern_count].value = tagged;
-        rt_enum_intern_count++;
-    }
+    if (!transient) enum_intern_add(enum_id, discriminant, payload, tagged);
     return tagged;
 }
 
@@ -15948,6 +16467,36 @@ int64_t rt_path_dirname(const uint8_t* path_ptr, uint64_t path_len) {
     return rt_string_new(NULL, 0);
 }
 
+#if defined(__linux__) && defined(SYS_openat2) && defined(O_PATH) && defined(RESOLVE_NO_SYMLINKS)
+/* A successful link-free lookup proves an already-normalized absolute
+ * spelling needs no realpath traversal. Other spellings remain on realpath. */
+static bool rt_linux_absolute_path_is_canonical(const char* path, size_t length) {
+    static atomic_bool unavailable;
+    if (length < 2 || path[0] != '/' || path[length - 1] == '/' ||
+        atomic_load_explicit(&unavailable, memory_order_relaxed)) return false;
+    size_t component = 1;
+    for (size_t i = 1; i <= length; ++i) {
+        if (i != length && path[i] == '\0') return false;
+        if (i != length && path[i] != '/') continue;
+        size_t size = i - component;
+        if (size == 0 || (path[component] == '.' &&
+            (size == 1 || (size == 2 && path[component + 1] == '.')))) return false;
+        component = i + 1;
+    }
+    struct open_how how = {
+        .flags = O_PATH | O_CLOEXEC,
+        .resolve = RESOLVE_NO_SYMLINKS,
+    };
+    int fd = (int)syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how));
+    if (fd < 0) {
+        if (errno == ENOSYS) atomic_store_explicit(&unavailable, true, memory_order_relaxed);
+        return false;
+    }
+    close(fd);
+    return true;
+}
+#endif
+
 int64_t rt_path_absolute(const uint8_t* path_ptr, uint64_t path_len) {
     if (!path_ptr || path_len > (uint64_t)SIZE_MAX - 1) {
         return rt_string_new(NULL, 0);
@@ -15957,6 +16506,13 @@ int64_t rt_path_absolute(const uint8_t* path_ptr, uint64_t path_len) {
     memcpy(path, path_ptr, (size_t)path_len);
     path[(size_t)path_len] = '\0';
 
+#if defined(__linux__) && defined(SYS_openat2) && defined(O_PATH) && defined(RESOLVE_NO_SYMLINKS)
+    if (rt_linux_absolute_path_is_canonical(path, (size_t)path_len)) {
+        int64_t result = rt_string_new((const uint8_t*)path, path_len);
+        free(path);
+        return result;
+    }
+#endif
 #if defined(_WIN32)
     char* absolute = _fullpath(NULL, path, 0);
 #else
@@ -18875,11 +19431,10 @@ int64_t rt_file_read_text_at_checked(int64_t path_value, int64_t offset, int64_t
     return result;
 }
 
-int64_t rt_file_write_text_at(int64_t path_value, int64_t offset_value, int64_t data_value) {
+int64_t rt_file_write_text_at(int64_t path_value, int64_t offset, int64_t data_value) {
     char* path = rt_core_string_to_cpath(path_value);
     uint64_t data_len = 0;
     const uint8_t* data = rt_core_string_bytes(data_value, &data_len);
-    int64_t offset = rt_core_is_int(offset_value) ? rt_core_as_int(offset_value) : offset_value;
     if (!path || !data || offset < 0) {
         if (path) free(path);
         return -1;
@@ -20230,6 +20785,54 @@ int rt_file_link_create_excl_no_follow(
 #endif
 }
 
+#if defined(_WIN32) && defined(LOAD_LIBRARY_SEARCH_SYSTEM32)
+/* Large compiler artifacts benefit from CNG. Load it on demand so programs
+ * that never hash an artifact incur no extra DLL load at startup. */
+static int rt_win_file_sha256(FILE* in, uint8_t out[32]) {
+    intptr_t os_handle = _get_osfhandle(_fileno(in));
+    LARGE_INTEGER size;
+    if (os_handle == -1 || GetFileType((HANDLE)os_handle) != FILE_TYPE_DISK ||
+        !GetFileSizeEx((HANDLE)os_handle, &size) || size.QuadPart < 1048576) return 0;
+    HMODULE library = LoadLibraryExW(L"bcrypt.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!library) return 0;
+    typedef NTSTATUS (WINAPI *OpenProvider)(BCRYPT_ALG_HANDLE*, LPCWSTR, LPCWSTR, ULONG);
+    typedef NTSTATUS (WINAPI *CloseProvider)(BCRYPT_ALG_HANDLE, ULONG);
+    typedef NTSTATUS (WINAPI *CreateHash)(BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE*, PUCHAR,
+                                           ULONG, PUCHAR, ULONG, ULONG);
+    typedef NTSTATUS (WINAPI *HashData)(BCRYPT_HASH_HANDLE, PUCHAR, ULONG, ULONG);
+    typedef NTSTATUS (WINAPI *DestroyHash)(BCRYPT_HASH_HANDLE);
+    OpenProvider open = (OpenProvider)GetProcAddress(library, "BCryptOpenAlgorithmProvider");
+    CloseProvider close = (CloseProvider)GetProcAddress(library, "BCryptCloseAlgorithmProvider");
+    CreateHash create = (CreateHash)GetProcAddress(library, "BCryptCreateHash");
+    HashData update = (HashData)GetProcAddress(library, "BCryptHashData");
+    HashData finish = (HashData)GetProcAddress(library, "BCryptFinishHash");
+    DestroyHash destroy = (DestroyHash)GetProcAddress(library, "BCryptDestroyHash");
+    BCRYPT_ALG_HANDLE algorithm = NULL;
+    BCRYPT_HASH_HANDLE hash = NULL;
+    int result = 0;
+    if (open && close && create && update && finish && destroy &&
+        open(&algorithm, BCRYPT_SHA256_ALGORITHM, NULL, 0) == 0 &&
+        create(algorithm, &hash, NULL, 0, NULL, 0, 0) == 0) {
+        uint8_t input[16384];
+        size_t count;
+        while ((count = fread(input, 1, sizeof(input), in)) > 0) {
+            if (update(hash, input, (ULONG)count, 0) != 0) break;
+        }
+        if (ferror(in)) {
+            result = -1;
+        } else if (count == 0 && finish(hash, out, 32, 0) == 0) {
+            result = 1;
+        } else if (_fseeki64(in, 0, SEEK_SET) != 0) {
+            result = -1;
+        }
+        destroy(hash);
+    }
+    if (algorithm) close(algorithm, 0);
+    FreeLibrary(library);
+    return result;
+}
+#endif
+
 /* Raw owner-facing form used by authenticated native artifact loaders. */
 int rt_sha256_file_raw_v1(const char *path, uint8_t out[32]) {
     if (!path || !path[0] || !out) return 0;
@@ -20242,24 +20845,37 @@ int rt_sha256_file_raw_v1(const char *path, uint8_t out[32]) {
     FILE* in = fopen(path, "rb");
 #endif
     if (!in) return 0;
+#if defined(_WIN32) && defined(LOAD_LIBRARY_SEARCH_SYSTEM32)
+    int accelerated = rt_win_file_sha256(in, out);
+    if (accelerated != 0) {
+        fclose(in);
+        return accelerated > 0;
+    }
+#endif
     uint32_t state[8] = {
         0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
         0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
     };
+    uint8_t input[4096];
     uint8_t block[128];
     size_t pending = 0;
     uint64_t total = 0;
     size_t got;
-    while ((got = fread(block + pending, 1, 64u - pending, in)) > 0) {
-        pending += got;
+    while ((got = fread(input + pending, 1, sizeof(input) - pending, in)) > 0) {
         total += got;
-        if (pending == 64u) {
-            rt_sha256_compress(state, block);
-            pending = 0;
+        size_t bytes = pending + got;
+        size_t complete = bytes - bytes % 64u;
+        for (size_t offset = 0; offset < complete; offset += 64u) {
+            rt_sha256_compress(state, input + offset);
+        }
+        pending = bytes - complete;
+        if (pending > 0 && complete > 0) {
+            memmove(input, input + complete, pending);
         }
     }
     if (ferror(in)) { fclose(in); return 0; }
     fclose(in);
+    memcpy(block, input, pending);
     memset(block + pending, 0, sizeof(block) - pending);
     block[pending] = 0x80u;
     size_t final_bytes = pending < 56u ? 64u : 128u;
@@ -20279,8 +20895,7 @@ int rt_sha256_file_raw_v1(const char *path, uint8_t out[32]) {
 }
 
 /* Lower-case hex SHA-256 of the file's bytes as a runtime string; nil when
- * the file cannot be read (Rust: `format!("{:x}", digest)`). Streams the file
- * through the same compressor rt_tls13_sha256 uses. */
+ * the file cannot be read (Rust: `format!("{:x}", digest)`). */
 int64_t rt_file_hash_sha256(const uint8_t* path_ptr, uint64_t path_len) {
     char path[RT_TEXT_PATH_MAX];
     uint8_t digest[32];

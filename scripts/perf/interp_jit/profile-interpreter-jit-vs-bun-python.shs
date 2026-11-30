@@ -213,6 +213,12 @@ target_rt_bytes() {
     awk -F '\t' -v l="$1" '$1==l {print $7; exit}' "$TOOL_TSV"
 }
 
+if [ "$IS_WINDOWS" != 1 ]; then
+    case "$(date +%N)" in
+        *N*|"") echo "error=no_nanosecond_clock: date +%N is unsupported; POSIX rows need it" >&2; exit 2 ;;
+    esac
+fi
+
 run_posix_timed_samples() {
     _exe=$1; _args_str=$2; _expected=$3; _warmups=$4; _runs=$5; _cwd=$6; _env_kv=$7; _forbid_demote=$8
     _samples="$SCRATCH/posix.samples"
@@ -224,13 +230,19 @@ run_posix_timed_samples() {
         _of="$SCRATCH/posix.out"
         _ef="$SCRATCH/posix.err"
         _rc=0
+        # Wall time comes from a nanosecond clock around the run: GNU time's %e
+        # has 10 ms resolution, which recorded p50=0 for bun and rounded every
+        # interpreter row to a 10 ms step (measured 2026-11-30). %M stays the
+        # peak-RSS source.
+        _t0=$(date +%s%N)
         (
             cd "$_cwd"
             if [ -n "$_env_kv" ]; then
                 OLDIFS=$IFS; IFS=';'; for _p in $_env_kv; do [ -n "$_p" ] && export "$_p"; done; IFS=$OLDIFS
             fi
-            /usr/bin/time -f '%e %M' -o "$_tf" sh -c "exec \"$_exe\" $_args_str" >"$_of" 2>"$_ef"
+            /usr/bin/time -f '%M' -o "$_tf" sh -c "exec \"$_exe\" $_args_str" >"$_of" 2>"$_ef"
         ) || _rc=$?
+        _t1=$(date +%s%N)
         if [ "$_rc" -ne 0 ]; then
             echo "FAIL|exit_$_rc"; return 0
         fi
@@ -243,9 +255,8 @@ run_posix_timed_samples() {
         elif [ "$_expected" != "__ANY__" ] && [ "$_expected" != "__EMPTY__" ] && [ "$_got" != "$_expected" ]; then
             echo "FAIL|checksum_mismatch"; return 0
         fi
-        set -- $(cat "$_tf")
-        _us=$(awk -v s="$1" 'BEGIN{printf "%.0f", s*1000000}')
-        _kib="$2"
+        _us=$(( (_t1 - _t0) / 1000 ))
+        _kib=$(tail -n 1 "$_tf" | tr -d ' \r')
         [ "$_cold" -eq 0 ] && _cold=$_us
         [ "$_kib" -gt "$_max_kib" ] && _max_kib=$_kib
         if [ "$_i" -ge "$_warmups" ]; then

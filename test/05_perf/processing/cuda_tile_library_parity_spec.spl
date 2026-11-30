@@ -103,20 +103,21 @@ fn collect_cuda_tile_physical_rows(stdout: text, selected_simple: text,
         return Err("cuBLAS-backed comparison is missing the exact-integral input contract")
     val rows = collect_cuda_tile_rows(stdout)?
     var seen_shapes: Dict<text, bool> = {}
-    var seen_routes: Dict<text, bool> = {}
-    var cute_fixed_shape = false
+    var measured: Dict<text, bool> = {}
     for row in rows:
         if not cuda_tile_full_timing_plan(row):
             return Err("CUDA Tile timing plan mismatch at {row.shape} for {row.route}. Expected {CUDA_TILE_PARITY_LAUNCHES} launches and {CUDA_TILE_PARITY_SAMPLES} samples")
         seen_shapes[row.shape] = true
-        seen_routes[row.route] = true
-        if row.route == "cute_aot" and row.shape == "5x3x1": cute_fixed_shape = true
-    for shape in ["33x47x29", "128x128x128", "256x256x256", "512x512x512", "257x769x511", "1024x1024x1024"]:
+        measured[row.shape + ":" + row.route] = true
+    var required_shapes = ["33x47x29", "128x128x128", "256x256x256", "512x512x512", "257x769x511", "1024x1024x1024"]
+    if expected_artifact_routes.contains("cute_aot"): required_shapes.push("5x3x1")
+    for shape in required_shapes:
+        if shape == "5x3x1" and not measured.has("5x3x1:cute_aot"):
+            return Err("CuTe omitted the qualified 5x3x1 benchmark shape")
         if not seen_shapes.has(shape): return Err("CUDA Tile harness omitted required shape {shape}")
-    for route in expected_artifact_routes:
-        if not seen_routes.has(route): return Err("CUDA Tile harness omitted requested route {route}")
-    if expected_artifact_routes.contains("cute_aot") and not cute_fixed_shape:
-        return Err("CuTe omitted the qualified 5x3x1 benchmark shape")
+        for route in expected_artifact_routes:
+            if route != "cute_aot" and not measured.has(shape + ":" + route):
+                return Err("CUDA Tile harness omitted requested route {route} at {shape}")
     Ok(rows)
 
 fn print_cuda_tile_comparison(simple: CudaTileLibraryRow, baseline: CudaTileLibraryRow) -> f64:
@@ -230,7 +231,17 @@ describe "CUDA Tile library performance":
         expect(collect_cuda_tile_physical_rows(timing + contract + short, "simple_cublas_aot", []).unwrap_err()).to_start_with(
             "CUDA Tile timing plan mismatch")
         expect(collect_cuda_tile_physical_rows(timing + contract + rows, "simple_cublas_aot", ["cute_aot"]).unwrap_err()).to_equal(
-            "CUDA Tile harness omitted requested route cute_aot")
+            "CuTe omitted the qualified 5x3x1 benchmark shape")
+        val only_one_tilelang = "\n33,47,29,tilelang_aot,256,24,4.0,3.9,4.1,62.5,5.0,true,abcd"
+        expect(collect_cuda_tile_physical_rows(timing + contract + rows + only_one_tilelang,
+            "simple_cublas_aot", ["tilelang_aot"]).unwrap_err()).to_equal(
+            "CUDA Tile harness omitted requested route tilelang_aot at 128x128x128")
+        val cute = "\n5,3,1,cute_aot,256,24,4.0,3.9,4.1,62.5,5.0,true,abcd"
+        expect(collect_cuda_tile_physical_rows(timing + contract + rows + cute,
+            "simple_cublas_aot", ["cute_aot"]).unwrap().len()).to_equal(7)
+        expect(collect_cuda_tile_physical_rows(timing + contract + rows + cute,
+            "simple_cublas_aot", ["simple_cublas_aot", "cute_aot"]).unwrap_err()).to_equal(
+            "CUDA Tile harness omitted requested route simple_cublas_aot at 5x3x1")
 
     # @manual scenario evidence
     it "meets the device-resident NVIDIA library medians on matched matrices":

@@ -73,6 +73,65 @@ static void check_counted_and_foreign(void) {
     assert(rt_string_free(owned) == 1);
 }
 
+static void check_counted_find(void) {
+    static const uint8_t bytes[] = {'a', 0, 0xc3, 0xa9, 'z'};
+    int64_t owned = rt_string_new(bytes, sizeof(bytes));
+    int64_t raw = (int64_t)(uintptr_t)rt_string_data(owned);
+    const struct {
+        const uint8_t *pattern;
+        size_t length;
+        int64_t expected;
+    } cases[] = {
+        {bytes, 0, 0},          /* Empty pattern. */
+        {bytes + 1, 1, 1},      /* Embedded NUL. */
+        {bytes + 1, 3, 1},      /* NUL followed by UTF-8. */
+        {bytes + 3, 2, 3},      /* Last valid starting byte. */
+        {bytes, sizeof(bytes), 0},
+        {(const uint8_t*)"abcdef", 6, -1},
+        {(const uint8_t*)"az", 2, -1},
+        {(const uint8_t*)"z!", 2, -1}
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        int64_t needle = rt_string_new(cases[i].pattern, cases[i].length);
+        assert(rt_string_find(owned, needle) == cases[i].expected);
+        assert(rt_string_find(raw, needle) == cases[i].expected);
+        (void)rt_string_free(needle);
+    }
+    assert(rt_string_free(owned) == 1);
+}
+
+static void check_counted_replace(void) {
+    static const uint8_t input[] = {'a', 0, 'a', 0, 'a', 0, 'b', 'a', 0};
+    static const uint8_t pattern[] = {'a', 0};
+    static const uint8_t shorter_output[] = {'z', 'z', 'z', 'b', 'z'};
+    static const uint8_t longer[] = {'x', 0, 'y'};
+    static const uint8_t longer_output[] = {'x', 0, 'y', 'x', 0, 'y', 'x', 0, 'y', 'b', 'x', 0, 'y'};
+    int64_t source = rt_string_new(input, sizeof(input));
+    int64_t raw = (int64_t)(uintptr_t)rt_string_data(source);
+    int64_t needle = rt_string_new(pattern, sizeof(pattern));
+    int64_t shorter = rt_string_new(shorter_output, 1);
+    int64_t longer_value = rt_string_new(longer, sizeof(longer));
+    int64_t empty = rt_string_new(NULL, 0);
+    int64_t removed = rt_string_replace(raw, needle, empty);
+    int64_t shrunk = rt_string_replace(raw, needle, shorter);
+    int64_t grown = rt_string_replace(source, needle, longer_value);
+    assert(rt_string_len(removed) == 1 && rt_string_data(removed)[0] == 'b');
+    assert(rt_string_len(shrunk) == sizeof(shorter_output));
+    assert(memcmp(rt_string_data(shrunk), shorter_output, sizeof(shorter_output)) == 0);
+    assert(rt_string_len(grown) == sizeof(longer_output));
+    assert(memcmp(rt_string_data(grown), longer_output, sizeof(longer_output)) == 0);
+    assert(rt_string_replace(raw, empty, shorter) == raw);
+    assert(rt_string_replace(raw, longer_value, shorter) == raw);
+    (void)rt_string_free(empty);
+    assert(rt_string_free(removed) == 1);
+    assert(rt_string_free(shrunk) == 1);
+    assert(rt_string_free(grown) == 1);
+    (void)rt_string_free(shorter);
+    assert(rt_string_free(longer_value) == 1);
+    assert(rt_string_free(needle) == 1);
+    assert(rt_string_free(source) == 1);
+}
+
 #ifndef _WIN32
 static uint64_t monotonic_ns(void) {
     struct timespec ts;
@@ -117,6 +176,8 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--bench") == 0) { benchmark(); return 0; }
 #endif
     check_counted_and_foreign();
+    check_counted_find();
+    check_counted_replace();
     puts("PASS rt_string_byte_at counted owner, ABI wrapper, bounds, foreign mutation and retirement");
     return 0;
 }

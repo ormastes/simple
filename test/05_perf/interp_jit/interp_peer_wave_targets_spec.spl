@@ -1,0 +1,64 @@
+# @tag:in-development
+"""
+## Purpose and audience
+JIT targets that are red on 2026-11-30: with the default JIT
+(`<seed> run file`), Simple loses to CPython on run_array_sum and
+run_string_build. Most of each gap is the ~30-45 ms process start-up of the
+seed (startup_hello alone is 2.3-2.4x CPython), and string_build also pays for
+immortal string concatenation results in the C runtime.
+Category: Testing. Audience: interpreter, JIT and runtime maintainers.
+
+Waiting on: no lane in the 2026-11-30 perf wave. The interpreter measured here
+is Rust seed code (bootstrap-only by policy); a pure-Simple interpreter binary
+does not exist yet, and string reclamation is a runtime layout change listed
+as "not this wave". When either lands and these go green, they move into
+`interp_peer_ratio_spec.spl` and leave its `matrix_jit_exceptions` table.
+
+Measured (three receipts, same seed f43f68c218e): run_array_sum 1.83x /
+1.15x / 1.14x CPython; run_string_build 2.15x / 2.29x / 8.23x CPython.
+
+## Operator workflow
+`FULL_MATRIX_RECEIPT=<receipt> SIMPLE_LIB=$PWD/src <simple> test test/05_perf/interp_jit/interp_peer_wave_targets_spec.spl`
+
+## Compatibility and limitations
+Whole-suite runs skip this file by its line-1 tag and count it as pending.
+
+## Verification guidance and troubleshooting
+Reads the `simple_interp` and `python` rows of the full-matrix receipt.
+"""
+# @manual_section: Interpreter and JIT wave targets
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_read, env_get}
+use std.common.spec.evidence.format.peer_receipt.{peer_receipt_parse, peer_ratio_p50}
+
+val DEFAULT_MATRIX = "build/test-artifacts/05_perf/cross_language_full_matrix/receipt.sdn"
+
+fn permille_vs_python(workload: text) -> i64:
+    var path = env_get("FULL_MATRIX_RECEIPT")
+    if path == "":
+        path = DEFAULT_MATRIX
+    if not file_exists(path):
+        return -1
+    val ratio = peer_ratio_p50(peer_receipt_parse(file_read(path)), workload, "simple_interp", "python", "run")
+    if ratio.error != "":
+        return -1
+    ratio.permille
+
+# "" when 0 <= value <= max, else a message naming the measured value; the
+# readers return -1 for a missing or unusable row.
+fn at_most(name: text, value: i64, max: i64) -> text:
+    if value < 0:
+        return name + ": no usable sample in the receipt"
+    if value > max:
+        return name + "=" + value.to_string() + " exceeds target " + max.to_string()
+    ""
+
+describe "JIT workloads that still lose to CPython":
+    it "is not slower than CPython on run_array_sum":
+        val p = permille_vs_python("run_array_sum")
+        expect(at_most("run_array_sum vs python permille", p, 1000)).to_equal("")
+
+    it "is not slower than CPython on run_string_build":
+        val p = permille_vs_python("run_string_build")
+        expect(at_most("run_string_build vs python permille", p, 1000)).to_equal("")

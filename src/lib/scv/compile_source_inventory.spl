@@ -859,6 +859,19 @@ fn compile_source_inventory_revalidate_verified_pointer_v1(
     CURRENT is compared as a complete record and the generation is immutable.
     Empty result means success; other results preserve the rejection reason.
     """
+    val pointer_error = compile_source_inventory_revalidate_pointer_content_v1(
+        cache_root, expected_pointer_content, verified_digest)
+    if pointer_error != "": return pointer_error
+    if not compile_source_inventory_publication_bytes_match_v1(
+            compile_source_inventory_storage_v1(cache_root), verified_digest):
+        return "inventory-generation-invalid"
+    ""
+
+fn compile_source_inventory_revalidate_pointer_content_v1(
+    cache_root: text, expected_pointer_content: text, verified_digest: text
+) -> text:
+    # This only checks CURRENT. Snapshot preparation follows with a fresh
+    # verification and decode of the named immutable generation.
     if not compile_source_inventory_cache_root_valid_v1(cache_root):
         return "publish-cache-root-invalid"
     val separator = expected_pointer_content.index_of("\n")
@@ -870,14 +883,9 @@ fn compile_source_inventory_revalidate_verified_pointer_v1(
             not compile_source_inventory_digest_valid_v1(pointer) or
             pointer != verified_digest:
         return "inventory-pointer-invalid"
-    val root = compile_source_inventory_storage_v1(cache_root)
     val current_pointer = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
-    if sha256_text(current_pointer) != sha256_text(expected_pointer_content):
+    if current_pointer != expected_pointer_content:
         return "publish-cursor-superseded"
-    val content = compile_source_inventory_read_text_v1(
-        "{root}/generations/{verified_digest}.inventory") ?? ""
-    if content == "" or sha256_text(content) != verified_digest:
-        return "inventory-generation-invalid"
     ""
 
 fn compile_source_inventory_revalidate_pointer_v1(
@@ -943,7 +951,7 @@ var _admitted_generation_memo_v1: CompileSourceInventoryReadV1 = CompileSourceIn
     false, "", "", None)
 
 fn compile_source_inventory_read_admitted_digest_v1(
-    cache_root: text, digest: text
+    cache_root: text, digest: text, fresh: bool = false
 ) -> CompileSourceInventoryReadV1:
     """Read the generation a caller already holds as an admitted digest.
 
@@ -959,6 +967,9 @@ fn compile_source_inventory_read_admitted_digest_v1(
     after its own preparation) keep compile_source_inventory_read_at_pointer_v1
     / _revalidate_pointer_v1, which re-read every time.
 
+    A snapshot owner may request fresh byte verification when refresh only
+    checked CURRENT. A matching memo can still supply the decoded rows.
+
     Single-threaded by construction: callers are the sequential driver and
     entrypoint phases (source authority, HIR lowering, cold-HIR seed); the
     only in-process threads in a native build are the backend group-native
@@ -966,6 +977,8 @@ fn compile_source_inventory_read_admitted_digest_v1(
     """
     if _admitted_generation_memo_v1.valid and _admitted_generation_memo_root_v1 == cache_root and
             _admitted_generation_memo_v1.digest == digest:
+        if fresh and not compile_source_inventory_admitted_bytes_match_v1(cache_root, digest):
+            return CompileSourceInventoryReadV1(false, "inventory-generation-invalid", "", None)
         return _admitted_generation_memo_v1
     # A result read under a caller-owned transient scope dies with that scope;
     # only a result this reader promoted itself may outlive the call. Under a
@@ -1093,3 +1106,4 @@ export compile_source_inventory_publish_blob_v1, compile_source_inventory_gc_gen
 export compile_source_inventory_snapshot_rows_v1
 
 export compile_source_inventory_revalidate_verified_pointer_v1
+export compile_source_inventory_revalidate_pointer_content_v1
