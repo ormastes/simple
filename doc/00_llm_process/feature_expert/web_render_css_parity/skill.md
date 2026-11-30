@@ -6801,3 +6801,35 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
 - **Trap:** the pixel lane's vulkan renders hit `vkCreateDevice
   VK_ERROR_INITIALIZATION_FAILED` under contention (animation needed 4
   attempts); the pixel script retries the strict failure, never falls back.
+
+## 2026-12-01: Chrome event/animation goldens in the compare app (dpr4, per GPU lane)
+
+- **Chrome side.** Capture with
+  `tools/electron-shell/html_layout_compare_app.js --capture-chrome <out> --suites events,animation --device-scale 4`.
+  - It runs on Electron 42.5.0 (Chromium 148) and needs `--no-sandbox` plus
+    an X display (rootless Xvfb `:99`).
+  - Install: `npm ci`, then `node node_modules/electron/install.js` in
+    `tools/electron-shell`.
+  - ev01 is clicked with `sendInputEvent`. anim01 is frozen per frame with
+    `getAnimations()` pause plus `currentTime = t`.
+  - The run passes `--hide-scrollbars`, the same switch the catalog gate uses.
+    Simple paints no viewport scrollbars.
+- **Simple side.** Run
+  `html_layout_compare --suite events,animation --device-scale 4 --require-chrome --chrome-baseline <file>`.
+  - Every lane, the CPU oracle included, renders through
+    `simple_web_layout_render_html_readback_engine2d_result_at_device_scale`
+    (time + scroll + device scale), so GPU frames keep device provenance.
+- **Trap: the test runner interprets specs.** It sets
+  `SIMPLE_EXECUTION_MODE=interpret` and `SIMPLE_MCDC_MODE=on`.
+  - A dpr4 render in-process wrote no frame in 10 minutes. Under JIT a frame
+    takes 9-75 ms.
+  - Heavy renders therefore run as a JIT child:
+    `env -u SIMPLE_EXECUTION_MODE -u SIMPLE_RUNTIME_MODE -u SIMPLE_MCDC_MODE <bin> run ...`.
+  - Probe GPU lanes in that child too, not in the spec process.
+- **Measured** (seed `cargo-target-gpu-w4`, 63259176 bytes):
+  - anim01 near12 is 99.76% on every frame and lane, with 0 px GPU vs
+    software.
+  - ev01 near12 (scored offline) is 99.87 before, 99.85 after the click and
+    99.92 scrolled.
+  - Events abort under JIT in `BrowserSession.open_html`; see
+    `doc/08_tracking/bug/compare_app_events_jit_loglevel_abort_2026-11-30.md`.

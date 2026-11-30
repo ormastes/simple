@@ -12,13 +12,9 @@ use std.common.gpu.simpleos_host_gpu_draw_ir.{
 }
 use std.common.image.png_decode.{decode_png_to_argb}
 use std.common.image.png_encode.{encode_argb_to_png, encode_argb_to_png_rgb}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
-    simple_web_layout_render_html_software_pixels_at_scroll
-}
 use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
-    simple_web_layout_render_html_pixels_engine2d_at_scroll,
     simple_web_layout_render_html_readback_engine2d_result_with_images,
-    simple_web_layout_render_html_readback_engine2d_result_at_time_with_images,
+    simple_web_layout_render_html_readback_engine2d_result_at_device_scale,
     SimpleWebLayoutEngine2DReadbackResult,
     web_draw_ir_engine_cache_reuse_count
 }
@@ -506,12 +502,6 @@ fn _is_cpu_backend_name(backend_name: text) -> bool:
 fn _expected_px(width: i32, height: i32) -> i64:
     (width as i64) * (height as i64)
 
-fn _cpu_lane_frame(backend_name: text, px: [u32], width: i32, height: i32) -> CompareLaneFrame:
-    CompareLaneFrame(
-        pixels: px,
-        provenance: gate_cpu_provenance(backend_name, px.len() as i64, _expected_px(width, height))
-    )
-
 fn _cpu_oracle_frame(
     backend_name: text, r: SimpleWebLayoutEngine2DReadbackResult, width: i32, height: i32
 ) -> CompareLaneFrame:
@@ -574,37 +564,6 @@ fn _gpu_lane_frame(
             degraded: r.render_degraded or _material_host_roundtrip(r)
         )
     )
-
-fn _compare_render_html_lane_at_time(
-    html: text,
-    width: i32,
-    height: i32,
-    backend_name: text,
-    time_ms: i64,
-    resources: [SimpleOsHostGpuImageResource]
-) -> CompareLaneFrame:
-    val canon = if _is_cpu_backend_name(backend_name): "software" else: backend_name
-    val r = simple_web_layout_render_html_readback_engine2d_result_at_time_with_images(
-        html, width, height, canon, time_ms, resources
-    )
-    if _is_cpu_backend_name(backend_name):
-        return _cpu_oracle_frame(backend_name, r, width, height)
-    _gpu_lane_frame(backend_name, r, width, height)
-
-fn _compare_render_html_lane_at_scroll(
-    html: text,
-    width: i32,
-    height: i32,
-    backend_name: text,
-    scroll_y: i32
-) -> CompareLaneFrame:
-    if _is_cpu_backend_name(backend_name):
-        val cpu_px = simple_web_layout_render_html_software_pixels_at_scroll(html, width, height, scroll_y)
-        return _cpu_lane_frame(backend_name, cpu_px, width, height)
-    # No readback-result entry exists for the page-scroll path (open contract gap,
-    # gpu_web_offload_wave3_followups_2026-11-30.md), so this GPU frame cannot prove device execution.
-    val px = simple_web_layout_render_html_pixels_engine2d_at_scroll(html, width, height, scroll_y, backend_name)
-    _unproven_lane_frame(backend_name, "no_readback_api_at_scroll", px, width, height)
 
 fn _tally_new() -> CompareGateTally:
     CompareGateTally(failures: [], checked: 0, not_exercised: 0)
@@ -908,6 +867,13 @@ fn _format_all_suites_json(records: [CompareRecord]) -> text:
     out = out + "  \"js_ss\": " + _format_record_array_json(js_ss_recs, true, "    ") + "\n"
     out + "}}\n"
 
+fn _suite_list_has(suite_mode: text, name: text) -> bool:
+    # --suite takes one name or a comma list (events,animation).
+    for part in suite_mode.split(","):
+        if part.trim() == name:
+            return true
+    false
+
 fn _print_usage():
     print "Usage: simple run src/app/html_layout_compare/main.spl [options]"
     print "  --out-dir <dir>            Output directory (default: build/html_layout_compare)"
@@ -917,8 +883,11 @@ fn _print_usage():
     print "  --filter <tag>             Filter variations by id, comma-list, category, or tag"
     print "  --backend <name>           Render backend: software, vulkan, cuda, cuda_vulkan (default: software)"
     print "  --compare-backends <csv>   Compare comma-separated backends (e.g. software,vulkan,cuda_vulkan)"
-    print "  --suite <mode>             Suite: layout, events, animation, all (default: layout)"
+    print "  --suite <mode>             Suite: layout, events, animation, all, or a comma list (default: layout)"
+    print "  --require-chrome           Fail when an event/animation frame has no Chrome golden"
+    print "  --chrome-baseline <file>   Fail when a Chrome near12 (frame@lane) falls below its baseline row"
     print "  --json                     Also export compare_manifest.json and compare_manifest.js for Electron viewer"
+    print "  --device-scale <k>         Event + animation frames at k device px per CSS px (Chrome goldens: --suites events,animation --device-scale k)"
 
 fn _chrome_parity_for_path(
     chrome_path: text,
@@ -1017,12 +986,46 @@ fn _find_page_button_id(session: BrowserSession) -> text:
                     return node.canonical_id
     ""
 
-fn _run_event_suite(
+fn _compare_render_lane_scaled(
+    html: text,
+    css_width: i32,
+    css_height: i32,
+    device_scale: i32,
+    backend_name: text,
+    time_ms: i64,
+    scroll_y: i32,
+    resources: [SimpleOsHostGpuImageResource]
+) -> CompareLaneFrame:
+    # One entry for every event/animation frame and every lane, CPU oracle
+    # included (engine2d software through the same entry), so a GPU frame is
+    # compared with the pipeline it offloads at the same device scale.
+    val canon = if _is_cpu_backend_name(backend_name): "software" else: backend_name
+    val r = simple_web_layout_render_html_readback_engine2d_result_at_device_scale(
+        html, css_width, css_height, device_scale, canon, time_ms, scroll_y, resources
+    )
+    val w = css_width * device_scale
+    val h = css_height * device_scale
+    if _is_cpu_backend_name(backend_name):
+        return _cpu_oracle_frame(backend_name, r, w, h)
+    _gpu_lane_frame(backend_name, r, w, h)
+
+fn _chrome_parity_checked(
+    tally: CompareGateTally, chrome_path: text, width: i32, height: i32, simple_px: [u32]
+) -> (CompareGateTally, bool, CompareParityResult):
+    # A golden that exists but cannot be compared (wrong size, bad PNG) is a
+    # harness failure, not an absent golden.
+    val (ok, par) = _chrome_parity_for_path(chrome_path, width, height, simple_px)
+    if not ok and file_exists(chrome_path):
+        return (_tally_fail(tally, "FAIL chrome golden {chrome_path} is not a {width}x{height} PNG"), false, par)
+    (tally, ok, par)
+
+fn compare_run_event_suite(
     pages_dir: text,
     out_dir: text,
     chrome_dir: text,
     backends: [text],
-    resources: [SimpleOsHostGpuImageResource]
+    resources: [SimpleOsHostGpuImageResource],
+    device_scale: i32
 ) -> ([CompareEventRow], CompareGateTally):
     var rows: [CompareEventRow] = []
     var tally = _tally_new()
@@ -1030,8 +1033,10 @@ fn _run_event_suite(
     if not file_exists(ev_path):
         return (rows, _tally_fail(tally, "FAIL event fixture missing: {ev_path}"))
     val raw_html = file_read(ev_path)
-    val w: i32 = 520
-    val h: i32 = 340
+    val css_w: i32 = 520
+    val css_h: i32 = 340
+    val w = css_w * device_scale
+    val h = css_h * device_scale
     val total_px = (w as i64) * (h as i64)
 
     var session = BrowserSession.new()
@@ -1055,21 +1060,22 @@ fn _run_event_suite(
     for b in ordered:
         _ = dir_create_all("{out_dir}/events_{b}")
         val t0_b = time_now_unix_micros()
-        val f_before = _compare_render_html_lane(html_before, w, h, b, resources)
+        val f_before = _compare_render_lane_scaled(html_before, css_w, css_h, device_scale, b, -1, 0, resources)
         val t1_b = time_now_unix_micros()
         _ = file_write_bytes("{out_dir}/events_{b}/ev01_before.png", encode_argb_to_png_rgb(f_before.pixels, w, h))
 
         val t0_a = time_now_unix_micros()
-        val f_after = _compare_render_html_lane(html_after, w, h, b, resources)
+        val f_after = _compare_render_lane_scaled(html_after, css_w, css_h, device_scale, b, -1, 0, resources)
         val t1_a = time_now_unix_micros()
         _ = file_write_bytes("{out_dir}/events_{b}/ev01_after.png", encode_argb_to_png_rgb(f_after.pixels, w, h))
 
+        # Scroll frames come from the pre-click document, like Chrome's capture.
         val t0_s0 = time_now_unix_micros()
-        val f_s0 = _compare_render_html_lane_at_scroll(raw_html, w, h, b, 0)
+        val f_s0 = _compare_render_lane_scaled(raw_html, css_w, css_h, device_scale, b, -1, 0, resources)
         val t1_s0 = time_now_unix_micros()
 
         val t0_s1 = time_now_unix_micros()
-        val f_s1 = _compare_render_html_lane_at_scroll(raw_html, w, h, b, 120)
+        val f_s1 = _compare_render_lane_scaled(raw_html, css_w, css_h, device_scale, b, -1, 120, resources)
         val t1_s1 = time_now_unix_micros()
         _ = file_write_bytes("{out_dir}/events_{b}/ev01_scroll120.png", encode_argb_to_png_rgb(f_s1.pixels, w, h))
 
@@ -1080,9 +1086,10 @@ fn _run_event_suite(
             cpu_scroll0 = f_s0.pixels
             cpu_scroll120 = f_s1.pixels
 
-        val (cb_ok, cb_par) = _chrome_parity_for_path("{chrome_dir}/ev01_before.png", w, h, f_before.pixels)
-        val (ca_ok, ca_par) = _chrome_parity_for_path("{chrome_dir}/ev01_after.png", w, h, f_after.pixels)
-        val (cs_ok, cs_par) = _chrome_parity_for_path("{chrome_dir}/ev01_scroll120.png", w, h, f_s1.pixels)
+        val (tc_b, cb_ok, cb_par) = _chrome_parity_checked(tally, "{chrome_dir}/ev01_before.png", w, h, f_before.pixels)
+        val (tc_a, ca_ok, ca_par) = _chrome_parity_checked(tc_b, "{chrome_dir}/ev01_after.png", w, h, f_after.pixels)
+        val (tc_s, cs_ok, cs_par) = _chrome_parity_checked(tc_a, "{chrome_dir}/ev01_scroll120.png", w, h, f_s1.pixels)
+        tally = tc_s
 
         val click_changed = gate_pixel_mismatches(f_before.pixels, f_after.pixels)
         val scroll_changed = gate_pixel_mismatches(f_s0.pixels, f_s1.pixels)
@@ -1136,12 +1143,13 @@ fn _format_events_report_sdn(rows: [CompareEventRow]) -> text:
             "{_x100_str(r.chrome_parity.near12_pct_x100)}, {r.cpu_mismatches}, {_x100_str(r.cpu_parity.exact_pct_x100)}, {_x100_str(r.cpu_parity.near12_pct_x100)}, {r.render_ms}\n"
     out
 
-fn _run_animation_suite(
+fn compare_run_animation_suite(
     pages_dir: text,
     out_dir: text,
     chrome_dir: text,
     backends: [text],
-    resources: [SimpleOsHostGpuImageResource]
+    resources: [SimpleOsHostGpuImageResource],
+    device_scale: i32
 ) -> ([CompareAnimRow], CompareGateTally):
     var rows: [CompareAnimRow] = []
     var tally = _tally_new()
@@ -1149,8 +1157,11 @@ fn _run_animation_suite(
     if not file_exists(anim_path):
         return (rows, _tally_fail(tally, "FAIL animation fixture missing: {anim_path}"))
     val html = file_read(anim_path)
-    val w: i32 = 520
-    val h: i32 = 340
+    val css_w: i32 = 520
+    val css_h: i32 = 340
+    val w = css_w * device_scale
+    val h = css_h * device_scale
+    # Same times as ANIM_TIMES_MS in tools/electron-shell/html_layout_compare_app.js.
     val times: [i64] = [0, 150, 300, 500]
     val ordered = _ordered_backends_with_cpu_first(backends)
 
@@ -1163,7 +1174,7 @@ fn _run_animation_suite(
         while ti < times.len():
             val t_ms = times[ti]
             val t0 = time_now_unix_micros()
-            val frame = _compare_render_html_lane_at_time(html, w, h, b, t_ms, resources)
+            val frame = _compare_render_lane_scaled(html, css_w, css_h, device_scale, b, t_ms, 0, resources)
             val t1 = time_now_unix_micros()
             val px = frame.pixels
             _ = file_write_bytes("{out_dir}/anim_{b}/anim01_t{t_ms}.png", encode_argb_to_png_rgb(px, w, h))
@@ -1172,9 +1183,9 @@ fn _run_animation_suite(
             if _is_cpu_backend_name(b) and cpu_frames.len() <= ti:
                 cpu_frames.push(px)
             val diff0 = if ti == 0: 0 else: gate_pixel_mismatches(frame_t0, px)
-            val (cp_ok, cp_par) = _chrome_parity_for_path("{chrome_dir}/anim01_t{t_ms}.png", w, h, px)
+            val (tc, cp_ok, cp_par) = _chrome_parity_checked(tally, "{chrome_dir}/anim01_t{t_ms}.png", w, h, px)
             val cpu_ref: [u32] = if ti < cpu_frames.len(): cpu_frames[ti] else: []
-            val (t_next, v, mism) = _tally_lane(tally, "anim01_t{t_ms}", frame, cpu_ref)
+            val (t_next, v, mism) = _tally_lane(tc, "anim01_t{t_ms}", frame, cpu_ref)
             # A frozen animation (t>0 frame == t0 frame) fails on every lane.
             tally = _tally_fail(t_next, gate_animation_failure(b, t_ms, diff0))
             rows.push(CompareAnimRow(
@@ -1190,6 +1201,91 @@ fn _run_animation_suite(
             ))
             ti = ti + 1
     (rows, tally)
+
+# Chrome event/animation goldens written by
+# `html_layout_compare_app.js --capture-chrome <out> --suites events,animation`.
+val COMPARE_CHROME_SUITE_GOLDENS: [text] = [
+    "ev01_before.png", "ev01_after.png", "ev01_scroll120.png",
+    "anim01_t0.png", "anim01_t150.png", "anim01_t300.png", "anim01_t500.png"
+]
+
+# reason: CSS size + device scale mirror the readback entry ints; the dir is a filesystem path
+# @allow(primitive_api)
+pub fn compare_chrome_capture_failures(
+    chrome_dir: text, css_width: i32, css_height: i32, device_scale: i32
+) -> [text]:
+    """Every golden is present, and the capture manifest records it at the
+    device size, the same device scale, and the Chrome-side event check.
+    Pixel sizes are re-checked when the app decodes each golden."""
+    var failures: [text] = []
+    val manifest_path = "{chrome_dir}/ev_anim_capture.json"
+    if not file_exists(manifest_path):
+        failures.push("FAIL chrome capture manifest missing: {manifest_path}")
+        return failures
+    val manifest = file_read(manifest_path)
+    if not manifest.contains("\"device_scale\": {device_scale},"):
+        failures.push("FAIL chrome capture manifest is not at device_scale {device_scale}")
+    if not manifest.contains("\"ev01_banner_after\": \"GPU OFFLOAD ACTIVE\""):
+        failures.push("FAIL chrome capture: the ev01 click did not run its handler")
+    val w = css_width * device_scale
+    val h = css_height * device_scale
+    for name in COMPARE_CHROME_SUITE_GOLDENS:
+        val p = "{chrome_dir}/{name}"
+        if not file_exists(p):
+            failures.push("FAIL chrome golden missing: {p}")
+        elif not manifest.contains("\"name\": \"{name}\",\n      \"width\": {w},\n      \"height\": {h},"):
+            failures.push("FAIL chrome capture manifest has no {w}x{h} entry for {name}")
+    failures
+
+# reason: frame and lane ids are the report's plain-text row keys
+# @allow(primitive_api)
+pub fn compare_chrome_near12_key(case_id: text, backend: text) -> text:
+    "{case_id}@{backend}"
+
+fn _parse_pct_x100(raw: text) -> i64:
+    # "93.12" -> 9312; -1 when the text is not a non-negative 2-decimal number.
+    val parts = raw.trim().split(".")
+    if parts.len() != 2 or parts[1].len() != 2:
+        return -1
+    val whole = parts[0].parse_i64() ?? -1
+    val frac = parts[1].parse_i64() ?? -1
+    if whole < 0 or frac < 0:
+        return -1
+    whole * 100 + frac
+
+# reason: baseline file text and x100 percentages, the report's own units
+# @allow(primitive_api)
+pub fn compare_chrome_near12_ratchet_failures(baseline: text, keys: [text], values: [i64]) -> [text]:
+    """Ratchet: each measured Chrome near12 (x100) must be at least its
+    baseline row minus 0.05 percentage points. Rows are `<case>@<lane> <pct>`;
+    `#` lines are comments. A measured key with no row is a failure."""
+    var failures: [text] = []
+    var base_keys: [text] = []
+    var base_vals: [i64] = []
+    for raw_line in baseline.split("\n"):
+        val line = raw_line.trim()
+        if line != "" and not line.starts_with("#"):
+            val fields = line.split(" ")
+            val v = if fields.len() == 2: _parse_pct_x100(fields[1]) else: -1
+            if v < 0:
+                failures.push("FAIL near12 baseline row unreadable: '{line}'")
+            else:
+                base_keys.push(fields[0])
+                base_vals.push(v)
+    var i: i64 = 0
+    while i < keys.len():
+        var found: i64 = -1
+        var j: i64 = 0
+        while j < base_keys.len():
+            if base_keys[j] == keys[i]:
+                found = j
+            j = j + 1
+        if found < 0:
+            failures.push("FAIL near12 {keys[i]} = {_x100_str(values[i])}% has no baseline row")
+        elif values[i] < base_vals[found] - 5:
+            failures.push("FAIL near12 {keys[i]} regressed: {_x100_str(values[i])}% < baseline {_x100_str(base_vals[found])}%")
+        i = i + 1
+    failures
 
 fn _format_animation_report_sdn(rows: [CompareAnimRow]) -> text:
     var out = "# Chrome + Multi-Backend Web CSS @keyframes Animation Report\n\n"
@@ -1211,6 +1307,9 @@ fn main() -> i64:
     var compare_backends_csv = ""
     var suite_mode = "layout"
     var emit_json = false
+    var device_scale: i32 = 1
+    var chrome_baseline = ""
+    var require_chrome = false
 
     var i: i64 = 0
     while i < args.len():
@@ -1241,11 +1340,22 @@ fn main() -> i64:
         elif a == "--compare-backends" and i + 1 < args.len():
             i = i + 1
             compare_backends_csv = args[i]
+        elif a == "--require-chrome":
+            require_chrome = true
+        elif a == "--chrome-baseline" and i + 1 < args.len():
+            i = i + 1
+            chrome_baseline = args[i]
+        elif a == "--device-scale" and i + 1 < args.len():
+            i = i + 1
+            device_scale = (args[i].parse_i64() ?? 0) as i32
         elif a == "--suite" and i + 1 < args.len():
             i = i + 1
             suite_mode = args[i].trim().to_lower()
         i = i + 1
 
+    if device_scale < 1:
+        print "[html_layout_compare] --device-scale must be an integer >= 1"
+        return 2
     if chrome_dir == "":
         chrome_dir = "{out_dir}/chrome"
     _ = dir_create_all(out_dir)
@@ -1260,9 +1370,9 @@ fn main() -> i64:
     else:
         [backend_name]
 
-    val run_layout = suite_mode == "layout" or suite_mode == "all" or suite_mode == ""
-    val run_events = suite_mode == "events" or suite_mode == "all"
-    val run_anim = suite_mode == "animation" or suite_mode == "all"
+    val run_layout = suite_mode == "all" or suite_mode == "" or _suite_list_has(suite_mode, "layout")
+    val run_events = suite_mode == "all" or _suite_list_has(suite_mode, "events")
+    val run_anim = suite_mode == "all" or _suite_list_has(suite_mode, "animation")
 
     var primary_records: [CompareRecord] = []
     var gate = _tally_new()
@@ -1314,21 +1424,53 @@ fn main() -> i64:
             return 1
         print "[html_layout_compare] wrote {out_dir}/compare_report.sdn (variations_sdn={variations_path})"
 
+    # Chrome near12 per (frame, lane), for the --chrome-baseline ratchet.
+    var near12_keys: [text] = []
+    var near12_values: [i64] = []
+    var chrome_missing: i64 = 0
     if run_events:
-        val (ev_rows, ev_gate) = _run_event_suite(pages_dir, out_dir, chrome_dir, backends, resources)
+        val (ev_rows, ev_gate) = compare_run_event_suite(pages_dir, out_dir, chrome_dir, backends, resources, device_scale)
         gate = _tally_merge(gate, ev_gate)
         for er in ev_rows:
-            print "[html_layout_compare] event={er.case_id} backend={er.backend} exercised={er.verdict.exercised} changed={er.changed_pixels} render_ms={er.render_ms} chrome={er.chrome_present} gpu_vs_cpu_mismatches={er.cpu_mismatches}"
+            print "[html_layout_compare] event={er.case_id} backend={er.backend} exercised={er.verdict.exercised} source={er.verdict.source} changed={er.changed_pixels} render_ms={er.render_ms} chrome={er.chrome_present} chrome_near12={_x100_str(er.chrome_parity.near12_pct_x100)}% gpu_vs_cpu_mismatches={er.cpu_mismatches}"
+            # ev01_scroll_0 has no Chrome golden of its own (it is ev01_before).
+            if er.case_id != "ev01_scroll_0":
+                if er.chrome_present:
+                    near12_keys.push(compare_chrome_near12_key(er.case_id, er.backend))
+                    near12_values.push(er.chrome_parity.near12_pct_x100)
+                else:
+                    chrome_missing = chrome_missing + 1
         _ = file_write("{out_dir}/compare_events_report.sdn", _format_events_report_sdn(ev_rows))
         print "[html_layout_compare] wrote {out_dir}/compare_events_report.sdn"
 
     if run_anim:
-        val (anim_rows, anim_gate) = _run_animation_suite(pages_dir, out_dir, chrome_dir, backends, resources)
+        val (anim_rows, anim_gate) = compare_run_animation_suite(pages_dir, out_dir, chrome_dir, backends, resources, device_scale)
         gate = _tally_merge(gate, anim_gate)
         for ar in anim_rows:
-            print "[html_layout_compare] anim t={ar.time_ms}ms backend={ar.backend} exercised={ar.verdict.exercised} diff0={ar.diff_from_t0} render_ms={ar.render_ms} chrome={ar.chrome_present} gpu_vs_cpu_mismatches={ar.cpu_mismatches}"
+            print "[html_layout_compare] anim t={ar.time_ms}ms backend={ar.backend} exercised={ar.verdict.exercised} source={ar.verdict.source} diff0={ar.diff_from_t0} render_ms={ar.render_ms} chrome={ar.chrome_present} chrome_near12={_x100_str(ar.chrome_parity.near12_pct_x100)}% gpu_vs_cpu_mismatches={ar.cpu_mismatches}"
+            if ar.chrome_present:
+                near12_keys.push(compare_chrome_near12_key("anim01_t{ar.time_ms}", ar.backend))
+                near12_values.push(ar.chrome_parity.near12_pct_x100)
+            else:
+                chrome_missing = chrome_missing + 1
         _ = file_write("{out_dir}/compare_animation_report.sdn", _format_animation_report_sdn(anim_rows))
         print "[html_layout_compare] wrote {out_dir}/compare_animation_report.sdn"
+
+    if run_events or run_anim:
+        if chrome_missing > 0:
+            if require_chrome:
+                gate = _tally_fail(gate, "FAIL chrome: {chrome_missing} event/animation frame(s) have no Chrome golden in {chrome_dir} (--require-chrome)")
+            else:
+                print "[html_layout_compare] chrome: not exercised for {chrome_missing} event/animation frame(s) (no golden in {chrome_dir})"
+        if chrome_baseline != "":
+            if not file_exists(chrome_baseline):
+                gate = _tally_fail(gate, "FAIL chrome near12 baseline missing: {chrome_baseline}")
+            elif near12_keys.len() == 0:
+                print "[html_layout_compare] chrome near12 ratchet: not exercised (no Chrome frame compared)"
+            else:
+                for f in compare_chrome_near12_ratchet_failures(file_read(chrome_baseline), near12_keys, near12_values):
+                    gate = _tally_fail(gate, f)
+                print "[html_layout_compare] chrome near12 ratchet: {near12_keys.len()} row(s) compared against {chrome_baseline}"
 
     if emit_json and run_layout:
         val json_txt = _format_manifest_json(primary_records)
@@ -1348,3 +1490,4 @@ fn main() -> i64:
 
 export CompareVariationSpec, CompareParityRequest, CompareParityResult, CompareRecord
 export compare_default_resources, compare_compute_parity, compare_render_variation, compare_format_report_sdn
+export compare_chrome_capture_failures, compare_chrome_near12_key, compare_chrome_near12_ratchet_failures
