@@ -558,3 +558,24 @@ fn lazy_import_of_fix_main_matches_eager() {
     assert_eq!(run_exit_code(&eager), Some(100));
     assert_eq!(run_exit_code(&lazy), Some(100));
 }
+
+/// A lazily imported callee's first call loads the module and dispatches
+/// again; a side-effecting argument (`xs[c.next_byte() - 6]`) still runs
+/// exactly once (seed_call_arg_double_eval_after_overload_probe_2026-11-28).
+#[test]
+fn lazy_callee_first_call_evaluates_a_side_effecting_argument_once() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "lm_ctr.spl",
+        "pub class Ctr:\n    calls: i64\n\n    me fn next_byte() -> i64:\n        self.calls = self.calls + 1\n        val b: u8 = 7\n        b\n",
+    );
+    write(dir.path(), "lm_take.spl", "pub fn take_tag(tag: i64) -> i64:\n    tag\n");
+    let entry = write(
+        dir.path(),
+        "entry.spl",
+        "use lm_ctr.{Ctr}\nuse lazy lm_take.{take_tag}\n\nfn main() -> i64:\n    val c = Ctr(calls: 0)\n    val xs: [i64] = [5, 6, 7]\n    val got = take_tag(xs[c.next_byte() - 6])\n    c.calls * 100 + got\n",
+    );
+    // calls == 1 and got == 6.
+    assert_eq!(run_interpreted(&entry), Ok(106));
+}
