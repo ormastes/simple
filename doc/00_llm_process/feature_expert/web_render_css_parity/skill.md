@@ -6831,5 +6831,12 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
     software.
   - ev01 near12 (scored offline) is 99.87 before, 99.85 after the click and
     99.92 scrolled.
-  - Events abort under JIT in `BrowserSession.open_html`; see
-    `doc/08_tracking/bug/compare_app_events_jit_loglevel_abort_2026-11-30.md`.
+  - ev01 from the committed JIT path matches those values.
+- **Trap: JS engine module identity.** `JsRuntime` is the nogc engine.
+  - Hand it `JsLogger`/`JsError` from `std.nogc_sync_mut.js.engine.js_error`,
+    never `std.common...`: a mixed `LogLevel` aborts a JIT `match`.
+  - The seed JIT misses nested `Ok(JsValue.X(..))` patterns. Bind the payload
+    first (`doc/08_tracking/bug/seed_jit_nested_enum_pattern_miss_2026-12-01.md`).
+- **GPU lane refusals** print `[engine2d] backend <b> unavailable, using cpu:
+  <reason>`. Inside the spec, CUDA context creation is refused
+  intermittently; that lane is reported `not exercised in this run`.

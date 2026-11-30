@@ -115,7 +115,7 @@ Files: `src/lib/gc_async_mut/gpu/engine2d/backend_metal*.spl`
     when Metal is requested. This is the board-runnable rule applied: no
     claimed Metal parity without a macOS transcript.
 
-## 3. Chrome event/animation goldens — animation DONE, events BLOCKED (2026-11-30, work/gpu-w5-chrome-20261130)
+## 3. Chrome event/animation goldens — DONE (2026-12-01, work/gpu-w5-chrome-20261130)
 
 File: `tools/electron-shell/html_layout_compare_app.js`.
 
@@ -146,20 +146,35 @@ File: `tools/electron-shell/html_layout_compare_app.js`.
   - GPU vs oracle: 0 px mismatch on every frame.
   - Baseline:
     `examples/browser/html_layout_compare/chrome_event_animation_near12_baseline.Linux-aarch64.dpr4.txt`.
-- BLOCKED: the events suite aborts under JIT in `BrowserSession.open_html`.
-  See `doc/08_tracking/bug/compare_app_events_jit_loglevel_abort_2026-11-30.md`.
-  The ev01 rows were scored offline from interpreter-fallback frames:
-  near12 is 99.87 before, 99.85 after the click and 99.92 scrolled, and
-  every lane is 0 px from software. They are in the baseline, so the JIT path
-  must meet them.
-- OPEN, flaky: the dpr4 cuda lane is intermittently `demoted_to=cpu` /
-  `cpu_mirror`.
-  - Measured 2026-11-30/12-01: 3 of 10 dpr4 animation runs were demoted
-    (FINAL, FINAL2, FINAL4).
-  - The demotion happened both with the lane probe in the spec process and
-    with it in a child process.
-  - The cause is unknown. The cuda gate therefore fails intermittently
-    instead of passing silently.
+- DONE: the events suite runs under JIT.
+  - The abort was a JsLogger/LogLevel module split.
+  - The empty document was a seed JIT nested-pattern miss, worked around.
+  - See `doc/08_tracking/bug/compare_app_events_jit_loglevel_abort_2026-11-30.md`
+    and `doc/08_tracking/bug/seed_jit_nested_enum_pattern_miss_2026-12-01.md`.
+  - Committed-path ev01 near12 on all three lanes: 99.87 before, 99.85 after
+    the click, 99.92 scrolled. Every lane is 0 px from the oracle.
+- OPEN, unexplained: GPU engine creation is refused intermittently inside the
+  spec.
+  - Engine2D now prints `[engine2d] backend <b> unavailable, using cpu:
+    <reason>`.
+  - The spec reports such a lane as `not exercised in this run (<reason>)`.
+    It never passes it as compared.
+  - Final 10 runs on 05c8d6904ae: the spec passed 10/10.
+    - cuda: `CUDA context creation failed before 2D render kernel load` in
+      6/10 runs.
+    - vulkan: `vkCreateDevice ... 5 attempt(s): VK_ERROR_INITIALIZATION_FAILED`
+      once (first frame only).
+    - vulkan probe child: failed once.
+  - Not reproduced in 38 direct runs. Those runs used the same binary,
+    sequence, env and dpr4, and ran under 12G and 24G cgroups, after
+    Electron, and as children of a JIT `process_run_bounded` parent.
+  - So far the refusals happen only for children of the interpreted spec
+    process under `test`. That parent holds no nvidia fds.
+  - There is no Simple-side CUDA retry pattern to mirror; the vkCreateDevice
+    retry lives in the Rust seed. Some failures persist for the whole
+    process, so no retry was added.
+- OPEN: the first Vulkan dpr4 frame once differed from the oracle by 96 px.
+  See `doc/08_tracking/bug/vulkan_first_frame_96px_parity_flake_2026-12-01.md`.
 - Spec:
   `test/03_system/app/simple_web/feature/chrome_event_animation_gpu_compare_spec.spl`.
   - It runs the app as a JIT child process, one child per suite.
