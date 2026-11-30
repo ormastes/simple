@@ -7,7 +7,8 @@ use std.async_core.{AsyncError, CancellationToken, Poll, Priority, TaskState}
 use std.async_host.scheduler.{HostScheduler}
 use std.async_host.handle.{HostTaskHandle}
 use std.async_host.joinset.{HostJoinSet}
-use std.thread_sffi.{thread_cpu_count}
+use std.async_host.waker.{Waker, Context}
+use std.thread_sffi.{thread_cpu_count, thread_yield, thread_sleep}
 
 enum RuntimeMode:
     """Runtime execution mode."""
@@ -171,15 +172,31 @@ class HostRuntime:
                 handle
 
     me block_on<T>(future: HostFuture<T>) -> T:
-        """Block until future completes."""
+        """Block until future completes, parking briefly when no tasks are runnable."""
+        val cx = Context.from_waker(Waker.new(0, 0))
+        var idle_spins: i64 = 0
         while true:
             while not future.is_ready():
-                self.scheduler.run_one()
-            match future.poll():
+                if self.scheduler.run_one():
+                    idle_spins = 0
+                else:
+                    if idle_spins < 8:
+                        thread_yield()
+                        idle_spins = idle_spins + 1
+                    else:
+                        thread_sleep(1)
+            match future.poll(cx):
                 case Poll.Ready(value):
                     return value
                 case Poll.Pending:
-                    self.scheduler.run_one()
+                    if self.scheduler.run_one():
+                        idle_spins = 0
+                    else:
+                        if idle_spins < 8:
+                            thread_yield()
+                            idle_spins = idle_spins + 1
+                        else:
+                            thread_sleep(1)
 
     me run():
         """Run all pending tasks."""
