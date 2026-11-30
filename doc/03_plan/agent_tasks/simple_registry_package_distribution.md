@@ -124,10 +124,16 @@ verification still require execution of the rebuilt fixture.
 Generation preparation now requires a stage directly under its owned parent,
 the exact selected archive digest, and a still-valid policy. It writes a
 canonical SDN receipt beside the payload using readback and a no-replace
-publish. Identical retries reuse that receipt. Active-pointer switching,
-directory durability, and recovery still require implementation and tests.
-The rc.71 probe verified receipt fields, direct-child validation and expired
-policy refusal. File-backed publication has yet to run on a qualified runtime.
+publish. Identical retries reuse that receipt. The activation transaction
+takes an exclusive package lock, requires the expected previous pointer digest
+for an update, refuses registry rollback and same-generation substitution, and
+publishes `active.sdn` with the prepared generation's receipt digest. First
+activation uses no-replace publication. The result reports pointer directory
+sync and lock release separately. Crash recovery and full directory durability
+remain unqualified.
+The rc.71 probe verified receipt fields, direct-child validation, expired
+policy refusal, active pointer encoding, and rollback/equivocation refusals.
+File-backed publication has yet to run on a qualified runtime.
 
 Staging now requires the first member to be `metadata/package.sdn` and checks
 its package schema, registry, name, version, kind, and archive profile against

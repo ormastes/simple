@@ -1,6 +1,7 @@
 use app.pkg.archive.{PackageArchiveLimits}
+use app.pkg.archive_activation.{_package_active_pointer_source, _require_monotonic_package_pointer}
 use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorPhase, PackageDescriptorVariant}
-use app.pkg.archive_generation.{_package_generation_receipt, _package_stage_generation}
+use app.pkg.archive_generation.{PreparedPackageGeneration, _package_generation_receipt, _package_stage_generation}
 use app.pkg.archive_host.{PackageArchiveHost}
 use app.pkg.archive_selection.{PackageArchiveCandidate, PackageArchiveRequest, PackageArchiveSelection, PackageReleaseArtifacts, select_package_archive}
 use app.pkg.archive_stage.{StagedPackageArchive, StagedPackageMember, stage_registry_install_plan}
@@ -9,6 +10,7 @@ use app.pkg.registry_policy.{PackageInstallDenial, PackageInstallPolicyContext, 
 use app.pkg.registry_release_shard.{PackageReleaseShardReference}
 use app.pkg.release_sidecar.{PackageReleaseSidecarBinding}
 use std.nogc_sync_mut.io.file_ops.{StagedFileMode}
+use std.common.sdn.value.{SdnValue}
 
 fn main() -> i64:
     val host = PackageArchiveHost(triple: "x86_64-pc-windows-msvc", cpu_baselines: ["x86-64-v2", "x86-64"],
@@ -93,7 +95,46 @@ fn main() -> i64:
     print "PASS install plan rejects a clock rollback at staging"
     if not _probe_generation_receipt(plan):
         return 1
+    if not _probe_activation_pointer(plan):
+        return 1
     0
+
+fn _probe_activation_pointer(plan: PackageRegistryInstallPlan) -> bool:
+    val digest = plan.selection.artifact.sha256
+    val prepared = PreparedPackageGeneration(generation: ".simple-package-stage-fixture", payload_root: "D:/owned/fixture",
+        receipt_path: "D:/owned/fixture.sdn", archive_sha256: digest, receipt_sha256: digest)
+    val pointer = match _package_active_pointer_source(prepared, plan, 100):
+        case Ok(value): value
+        case Err(reason):
+            print "FAIL could not encode active package pointer: {reason}"
+            return false
+    if not pointer.contains("simple-package-active/1") or not pointer.contains("receipt_sha256") or not pointer.contains(prepared.generation):
+        print "FAIL active package pointer lost its generation receipt binding"
+        return false
+    if not _probe_pointer_refusal(plan, 9, 3, digest, "roll back"):
+        return false
+    if not _probe_pointer_refusal(plan, 8, 4, digest, "roll back"):
+        return false
+    val changed = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    if not _probe_pointer_refusal(plan, 8, 3, changed, "same generation"):
+        return false
+    print "PASS active pointer binds generation receipt and refuses registry rollback or equivocation"
+    true
+
+fn _probe_pointer_refusal(plan: PackageRegistryInstallPlan, generation: i64, revision: i64, snapshot_digest: text,
+        diagnostic: text) -> bool:
+    val identity = plan.selection.identity
+    val pointer = SdnValue.Dict({"schema": SdnValue.String("simple-package-active/1"),
+        "registry": SdnValue.String(identity.registry), "package": SdnValue.String(identity.name),
+        "snapshot_generation": SdnValue.Int(generation), "policy_revision": SdnValue.Int(revision),
+        "snapshot_sha256": SdnValue.String(snapshot_digest)})
+    match _require_monotonic_package_pointer(pointer, plan):
+        case Ok(_): print "FAIL accepted invalid active pointer: {diagnostic}"
+        case Err(reason):
+            if reason.contains(diagnostic):
+                return true
+            print "FAIL unexpected pointer verdict: {reason}"
+    false
 
 fn _probe_generation_receipt(plan: PackageRegistryInstallPlan) -> bool:
     val parent = "D:/owned"
