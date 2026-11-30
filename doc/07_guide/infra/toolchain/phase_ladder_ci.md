@@ -39,6 +39,22 @@ Two workflows implement the first slice of
 A lane that fails one rung is retried by the next rung from the same input.
 Other lanes keep climbing.
 
+For repair runs, dispatch a single rung, retain its evidence, and retry a failed
+boundary only after a reviewed implementation or evidence change. Retain
+matching passing receipts instead of replaying them.
+
+### Numbering across bootstrap routes
+
+GNU ladder phases count `seed -> P1 -> P2 -> P3` (then P4). The managed
+bootstrap counts `Stage1` as the Rust seed, `Stage2` as the seed-built bootstrap
+compiler, and `Stage3` as its successor. These are different numbering
+conventions; similar generation shapes define no admission equivalence.
+The GNU tool consumer still requires a qualified ladder P3 or P4.
+
+Ladder P4 builds `src/app/cli/bootstrap_main.spl`; it is not the managed
+full-CLI Stage4 built from `src/app/cli/main.spl`. Ordinary tests and docgen
+still require an admitted final CLI. A phase label alone does not supply it.
+
 ### Release producer selection
 
 For release qualification, choose the highest phase whose **actual compiler
