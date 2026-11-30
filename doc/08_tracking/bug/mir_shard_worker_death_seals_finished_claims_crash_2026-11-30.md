@@ -30,7 +30,9 @@ records (the terminal publish is idempotent).
 Behaviour change on the error path: when a worker fails after earlier clean
 batches, those batches now stay PASS, where they used to seal FAILED with the
 rest. The build still fails: the failed rows are counted by
-`native_mir_shard_outcome_v1` as before.
+`native_mir_shard_outcome_v1` as before. One consequence: a resumed run
+(`run_mir_shards_resume_v1`) now adopts the clean-batch PASS rows of a worker
+that later exited 1, instead of lowering those modules again.
 
 ## 2. SIMPLE_MIR_FORK_WORKERS ignored on the Stage 4 capsule route
 

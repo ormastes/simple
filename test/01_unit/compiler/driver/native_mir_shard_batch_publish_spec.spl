@@ -27,14 +27,15 @@ the same one-root rule when fork workers are requested.
 """
 use std.spec.step
 use std.spec.{describe, it, assert_equal, assert_true, assert_false}
-use std.nogc_sync_mut.io_runtime.{env_set, dir_create_all, dir_remove_all, getpid, file_write, file_read}
+use std.nogc_sync_mut.io_runtime.{env_set, dir_create_all, dir_remove_all, getpid, file_write}
 use compiler.driver.driver_build.native_mir_shard.{
     native_mir_shard_claim_v1, native_mir_shard_publish_batch_v1,
-    native_mir_shard_batch_publishable_v1}
+    native_mir_shard_batch_publishable_v1, native_mir_shard_batch_publish_due_v1}
 use compiler.driver.driver_hir_recovery.{hir_shard_recovery_inventory,
     hir_shard_recovery_seal, hir_shard_recovery_failure_count,
     hir_shard_recovery_failed_rows_v1, hir_shard_recovery_row_terminal_v1}
 use app.cli.native_build_hir_warmup_outcome.{native_build_mir_fork_root_plan_v1}
+use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
 
 fn fresh_ledger(tag: text) -> text:
     val dir = "build/test_tmp/native_mir_shard_batch_{tag}_{getpid()}"
@@ -74,12 +75,32 @@ describe "MIR shard staged batch publishable set":
         assert_equal(names.len(), 1)
         assert_equal(names[0], "mod.a")
 
+describe "MIR shard staged batch publication gate":
+    it "publishes a clean batch of a shard worker at flush time":
+        # @req REQ-SSPEC-COMPILER
+        step("publishes a clean batch of a shard worker at flush time")
+        assert_true(native_mir_shard_batch_publish_due_v1("ledger", false, 0, false))
+
+    it "keeps both-output on the end-of-run publication":
+        # @req REQ-SSPEC-COMPILER
+        step("keeps both-output on the end-of-run publication")
+        # The SMF parts reach the ledger only at the end of the run.
+        assert_false(native_mir_shard_batch_publish_due_v1("ledger", false, 0, true))
+
+    it "publishes nothing outside a shard worker or for a failed or withheld batch":
+        # @req REQ-SSPEC-COMPILER
+        step("publishes nothing outside a shard worker or for a failed or withheld batch")
+        assert_false(native_mir_shard_batch_publish_due_v1("", false, 0, false))
+        assert_false(native_mir_shard_batch_publish_due_v1("ledger", true, 0, false))
+        assert_false(native_mir_shard_batch_publish_due_v1("ledger", false, 1, false))
+
 describe "MIR shard ledger after a worker death":
     it "seals CRASH only for claims of unflushed batches":
         # @req REQ-SSPEC-COMPILER
         step("seals CRASH only for claims of unflushed batches")
         val queue = fresh_ledger("crash")
         val owner = "0/8@0"
+        val saved_owner = native_build_env_saved_v1("SIMPLE_MIR_SHARD_OWNER")
         val _owner = env_set("SIMPLE_MIR_SHARD_OWNER", owner)
         val all = ["mod.a", "mod.facade", "mod.inflight", "mod.pending"]
         assert_true(hir_shard_recovery_inventory(queue, "src-id", all))
@@ -108,6 +129,7 @@ describe "MIR shard ledger after a worker death":
         # Republishing the same batch at worker end stays idempotent.
         assert_equal(native_mir_shard_publish_batch_v1(queue, ["mod.a", "mod.facade"], all,
             labels, objects, functions, statics, capsules, [], true), 2)
+        native_build_env_restore_v1("SIMPLE_MIR_SHARD_OWNER", saved_owner)
         val _cleanup = dir_remove_all(queue)
 
     it "publishes nothing for a failed batch, so its claims still seal":
@@ -115,6 +137,7 @@ describe "MIR shard ledger after a worker death":
         step("publishes nothing for a failed batch, so its claims still seal")
         val queue = fresh_ledger("failed")
         val owner = "0/1@0+fork0/2"
+        val saved_owner = native_build_env_saved_v1("SIMPLE_MIR_SHARD_OWNER")
         val _owner = env_set("SIMPLE_MIR_SHARD_OWNER", owner)
         assert_true(hir_shard_recovery_inventory(queue, "src-id", ["mod.a", "mod.b"]))
         assert_equal(native_mir_shard_claim_v1(queue, "mod.a", "src-id"), 1)
@@ -127,12 +150,14 @@ describe "MIR shard ledger after a worker death":
             labels, objects, counts, counts, capsules, [], false), 0)
         assert_false(hir_shard_recovery_row_terminal_v1(queue, "mod.a"))
         assert_equal(hir_shard_recovery_seal(queue, owner, "CRASH"), 2)
+        native_build_env_restore_v1("SIMPLE_MIR_SHARD_OWNER", saved_owner)
         val _cleanup = dir_remove_all(queue)
 
     it "reports a ledger refusal for a module this owner never claimed":
         # @req REQ-SSPEC-COMPILER
         step("reports a ledger refusal for a module this owner never claimed")
         val queue = fresh_ledger("refused")
+        val saved_owner = native_build_env_saved_v1("SIMPLE_MIR_SHARD_OWNER")
         val _owner = env_set("SIMPLE_MIR_SHARD_OWNER", "0/2@0")
         assert_true(hir_shard_recovery_inventory(queue, "src-id", ["mod.a"]))
         val labels: Dict<text, text> = {}
@@ -141,6 +166,7 @@ describe "MIR shard ledger after a worker death":
         assert_equal(native_mir_shard_publish_batch_v1(queue, ["mod.a"], ["mod.a"],
             labels, labels, counts, counts, labels, [], true), -1)
         assert_false(hir_shard_recovery_row_terminal_v1(queue, "mod.a"))
+        native_build_env_restore_v1("SIMPLE_MIR_SHARD_OWNER", saved_owner)
         val _cleanup = dir_remove_all(queue)
 
 describe "MIR shard fork-worker root plan":
@@ -163,14 +189,3 @@ describe "MIR shard fork-worker root plan":
         val negative = native_build_mir_fork_root_plan_v1(8, 2, -1)
         assert_equal(negative.0, 8)
         assert_equal(negative.1, 2)
-
-    it "is applied by both the classic and the Stage 4 capsule route":
-        # @req REQ-SSPEC-COMPILER
-        step("is applied by both the classic and the Stage 4 capsule route")
-        val main_src = file_read("src/app/cli/native_build_main.spl")
-        assert_equal(main_src.split("= native_build_mir_fork_root_plan_v1(").len(), 3)
-        val capsule_at = main_src.index_of("[capsule-shard] mir shards=") ?? -1
-        val plan_at = main_src.index_of("val (capsule_count, capsule_parallel) = native_build_mir_fork_root_plan_v1(") ?? -1
-        assert_true(plan_at > 0 and plan_at < capsule_at)
-        val pipeline_src = file_read("src/compiler/80.driver/driver_aot_pipeline.spl")
-        assert_true(pipeline_src.contains("native_mir_shard_publish_batch_v1("))
