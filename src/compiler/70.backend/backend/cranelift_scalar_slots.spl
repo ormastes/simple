@@ -1,0 +1,90 @@
+# Cranelift clears its temporary value map on each block boundary. Keep a
+# scalar there only when its sole definition and every read share a block.
+use compiler.mir.mir_types.{MirLocal, LocalKind, MirTypeKind}
+use compiler.mir.mir_instructions.{MirBlock, MirOperand}
+use compiler.mir.mir_instruction_support.{mir_operand_const_int}
+
+fn scalar_slot_read(mut definitions: Dict<i64, i64>, local: i64, block: i64):
+    if definitions.has(local) and definitions[local] != block:
+        definitions.remove(local)
+
+fn scalar_slot_operand(mut definitions: Dict<i64, i64>, operand: MirOperand, block: i64):
+    match operand.kind:
+        case Copy(local): scalar_slot_read(definitions, local.id, block)
+        case Move(local): scalar_slot_read(definitions, local.id, block)
+        case Const(_, _): ()
+
+pub fn cranelift_block_local_scalars_v1(locals: [MirLocal], blocks: [MirBlock]) -> Dict<i64, bool>:
+    var definitions: Dict<i64, i64> = {}
+    for local in locals:
+        if local.kind != LocalKind.Temp: continue
+        match local.type_.kind:
+            case I64 | U64 | Bool:
+                definitions[local.id.id] = -1
+            case _: ()
+    if definitions.len() == 0: return {}
+    for index in 0..blocks.len():
+        val block = blocks[index]
+        for instruction in block.instructions:
+            var dest = -1
+            match instruction.kind:
+                case Const(local, _, _):
+                    dest = local.id
+                case Copy(local, source) | Move(local, source):
+                    scalar_slot_read(definitions, source.id, index)
+                    dest = local.id
+                case BinOp(local, _, left, right) | CheckedBinOp(local, _, left, right):
+                    scalar_slot_operand(definitions, left, index)
+                    scalar_slot_operand(definitions, right, index)
+                    dest = local.id
+                case UnaryOp(local, _, operand) | Cast(local, operand, _) | Bitcast(local, operand, _):
+                    scalar_slot_operand(definitions, operand, index)
+                    dest = local.id
+                case Call(local, callee, args) | CallIndirect(local, callee, args, _):
+                    scalar_slot_operand(definitions, callee, index)
+                    for arg in args:
+                        scalar_slot_operand(definitions, arg, index)
+                    if val call_result = local:
+                        dest = call_result.id
+                case Load(local, address):
+                    scalar_slot_operand(definitions, address, index)
+                    dest = local.id
+                case Store(address, value):
+                    scalar_slot_operand(definitions, address, index)
+                    scalar_slot_operand(definitions, value, index)
+                case Alloc(local, _):
+                    definitions.remove(local.id)
+                case Intrinsic(local, name, args):
+                    if name != "__simple_ssa_phi": return {}
+                    # Phi uses are lowered in their predecessor, regardless
+                    # of which block contains the phi instruction.
+                    if val result = local:
+                        definitions.remove(result.id)
+                    for arg in args:
+                        scalar_slot_operand(definitions, arg, -2)
+                case Nop | DebugValue(_, _) | ResultMatchSemantic(_, _, _, _, _, _, _):
+                    ()
+                case _:
+                    # Address-taking and unmodeled instructions retain the
+                    # original layout until their operand rules are proven.
+                    return {}
+            if definitions.has(dest):
+                if definitions[dest] == -1:
+                    definitions[dest] = index
+                else:
+                    definitions.remove(dest)
+        match block.terminator:
+            case Ret(value):
+                if value.?:
+                    scalar_slot_operand(definitions, value ?? mir_operand_const_int(0), index)
+            case If(value, _, _) | Switch(value, _, _):
+                scalar_slot_operand(definitions, value, index)
+            case Goto(_) | Unreachable | Abort(_):
+                ()
+            case _:
+                return {}
+    var register_only: Dict<i64, bool> = {}
+    for local in definitions.keys():
+        if definitions[local] >= 0:
+            register_only[local] = true
+    register_only
