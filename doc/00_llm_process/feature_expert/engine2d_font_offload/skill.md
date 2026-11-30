@@ -157,3 +157,21 @@ Pins: `vulkan_font_lcd_packed_params_spec.spl` (across-frames rows),
 cpu_simd, zero warm serialisations). Next bucket in `font_composite`: the
 O(n^2) `vulkan_font_partition_quads` + `vulkan_font_chain_ids` /
 `vulkan_font_lcd_color_count` in `composite_font_batch` (~475 ms / 4 frames).
+
+## CUDA LCD text on the device (2026-11-30, lane W4)
+
+- LCD batches on a selected `cuda` surface go to `CudaBackend.draw_font_batch_ordered`
+  (`backend_cuda_lcd.spl`): one block walks the quads in painter order with the
+  CPU lane's rules (surface clip, LCD cell + opaque-destination gate, gray
+  subrect + color.spl `blend()`, writes inside the clip). One quad upload, one
+  launch, no sync; s32 tables resident per colour. CUDA C source sits in the
+  file header; regenerate the PTX with nvcc `--ptx -arch=compute_75`.
+- Trap: the device atlas cache identity needs a non-empty artifact name.
+  `_upload_font_atlas` used `session.font_module_identity`, which is empty when
+  only the LCD module is loaded, so every upload refused. `_upload_font_atlas_for`
+  takes the kernel's own identity.
+- Trap: `_read_u32_pixels_from_host` was one interpreted FFI call per pixel,
+  1.3 s per 520x340 readback, which dwarfed every device op. It is now one
+  `rt_u32s_from_raw`. `cuda_timing_table()` shows the per-op host time.
+- Evidence: `gpu_offload_web_cuda_device_spec` asserts 0 region readbacks per
+  frame (was 180-565) and 0 px vs software.

@@ -3528,11 +3528,36 @@ class Engine2D with DrawIrRenderTarget:
                 val active = self.cuda_backend
                 if active.is_none():
                     attempts.push("cuda:unavailable")
+                elif self._lcd_text_active() and self.selected_backend_name == "cuda":
+                    # LCD text on the CUDA surface: the ordered gray + LCD
+                    # batch kernel composites the whole batch on the device in
+                    # one launch, with the CPU lane's per-quad rules (it finds
+                    # the LCD cells itself, so no host prescan). When it cannot
+                    # launch, the composite below reads each glyph back and
+                    # blends it on the host.
+                    val cuda = active.unwrap()
+                    self.font_backend_dispatches = self.font_backend_dispatches + 1
+                    quad_index = cuda.draw_font_batch_ordered(x, y, batch)
+                    self.cuda_backend = cuda
+                    self.backend = cuda
+                    if quad_index == batch.quads.len():
+                        attempts.push("cuda:success")
+                        winner = "cuda"
+                    elif not _engine2d_font_batch_has_lcd_cell(batch):
+                        # Declined, but gray only: the per-quad font kernel
+                        # still draws it on the device.
+                        attempts.push("cuda:ordered-declined-" + cuda.font_lcd.decline_reason)
+                        quad_index = cuda.draw_font_batch(x, y, batch)
+                        self.cuda_backend = cuda
+                        if quad_index < 0 or quad_index > batch.quads.len(): quad_index = 0
+                        attempts.push(if quad_index == batch.quads.len(): "cuda:success" else: "cuda:failed")
+                        if quad_index == batch.quads.len(): winner = "cuda"
+                    else:
+                        quad_index = 0
+                        attempts.push("cuda:lcd-host-composite-" + cuda.font_lcd.decline_reason)
                 elif self._lcd_text_active() and _engine2d_font_batch_has_lcd_cell(batch):
-                    # The CUDA font kernel composites one coverage alpha per
-                    # cell (grayscale). An LCD batch goes to the composite
-                    # below, which reads the destination back from the device
-                    # region and blends the LCD result on the device.
+                    # Another surface is selected: the CUDA font kernel is
+                    # grayscale, so an LCD batch takes the composite below.
                     attempts.push("cuda:lcd-host-composite")
                 else:
                     val cuda = active.unwrap()
