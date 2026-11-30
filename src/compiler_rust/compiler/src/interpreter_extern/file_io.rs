@@ -4832,3 +4832,12 @@ pub fn rt_file_lock_owned_release_v2(args: &[Value]) -> Result<Value, CompileErr
         simple_runtime::value::sffi::file_lock_owned_v2::rt_file_lock_owned_release_v2(token)
     }))
 }
+
+pub fn rt_file_open_under_root_read_v1(args: &[Value]) -> Result<Value, CompileError> {
+    if args.len() != 4 { return Ok(Value::Int(-1)); }
+    let values: Option<Vec<i64>> = args.iter().map(|arg| if let Value::Int(value) = arg { Some(*value) } else { None }).collect();
+    let Some(values) = values else { return Ok(Value::Int(-1)); };
+    let result = unsafe { simple_runtime::value::rt_file_open_under_root_read_v1(
+        values[0] as *const u8, values[1], values[2] as *const u8, values[3]) };
+    Ok(Value::Int(result))
+}

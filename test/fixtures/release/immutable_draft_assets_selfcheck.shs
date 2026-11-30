@@ -1,0 +1,101 @@
+#!/bin/sh
+# Local mocked provider contract; never calls real GitHub or remote Git.
+set -eu
+root=$(pwd)
+case "$root" in /*) :;; *) root=$(cygpath -u "$root");; esac
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT HUP INT TERM
+mkdir "$scratch/bin" "$scratch/state" "$scratch/assets"
+printf 'exact output\n' > "$scratch/assets/tool.spk"
+printf 'notes\n' > "$scratch/notes"
+export MOCK_STATE="$scratch/state"
+export MOCK_COMMIT=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+cat > "$scratch/bin/git" <<'MOCK_GIT'
+#!/bin/sh
+set -eu
+case "$1" in
+ rev-parse)
+  case "$2" in
+   HEAD*) echo "$MOCK_COMMIT";;
+   FETCH_HEAD*) cat "$MOCK_STATE/remote";;
+   --verify) test -f "$MOCK_STATE/local" && cat "$MOCK_STATE/local";;
+   refs/*) cat "$MOCK_STATE/local";;
+   *) exit 99;;
+  esac;;
+ ls-remote) if test -f "$MOCK_STATE/remote"; then cat "$MOCK_STATE/remote"; else exit 2; fi;;
+ tag) printf '%s\n' "$3" > "$MOCK_STATE/local";;
+ push) cp "$MOCK_STATE/local" "$MOCK_STATE/remote";;
+ fetch) test -f "$MOCK_STATE/remote";;
+ *) exit 99;;
+esac
+MOCK_GIT
+cat > "$scratch/bin/gh" <<'MOCK_GH'
+#!/bin/sh
+set -eu
+test "$1" = release || exit 99
+command=$2
+shift 2
+case "$command" in
+ view)
+  test -f "$MOCK_STATE/draft" || exit 1
+  case " $* " in
+   *" --json assets "*)
+    if test -f "$MOCK_STATE/publish_on_assets"; then
+     echo false > "$MOCK_STATE/draft"
+     rm "$MOCK_STATE/publish_on_assets"
+    fi
+    for path in "$MOCK_STATE/objects"/*; do test ! -f "$path" || basename "$path"; done;;
+   *" --jq .isDraft "*) cat "$MOCK_STATE/draft";;
+   *) echo '{}';;
+  esac;;
+ create) test ! -f "$MOCK_STATE/draft"; echo true > "$MOCK_STATE/draft"; mkdir "$MOCK_STATE/objects";;
+ upload)
+  for argument do asset=$argument; done
+  name=${asset##*/}
+  test ! -e "$MOCK_STATE/objects/$name"
+  cp "$asset" "$MOCK_STATE/objects/$name"
+  echo upload >> "$MOCK_STATE/uploads";;
+ download)
+  name= dir=
+  while test "$#" -gt 0; do
+   case "$1" in --pattern) shift; name=$1;; --dir) shift; dir=$1;; esac
+   shift
+  done
+  cp "$MOCK_STATE/objects/$name" "$dir/$name";;
+ *) exit 99;;
+esac
+MOCK_GH
+chmod +x "$scratch/bin/git" "$scratch/bin/gh"
+export PATH="$scratch/bin:$PATH"
+run_stage() {
+ sh "$root/scripts/release/stage-immutable-draft-assets.shs" fixture/repository t32-v1.2.3 "$MOCK_COMMIT" "$scratch/assets" title "$scratch/notes"
+}
+run_stage > "$scratch/first.log" 2>&1
+run_stage > "$scratch/retry.log" 2>&1
+test "$(wc -l < "$MOCK_STATE/uploads" | tr -d ' ')" = 1
+printf 'PASS fresh draft and same-byte retry without duplicate upload\n'
+printf divergent > "$scratch/assets/tool.spk"
+if run_stage > "$scratch/divergent.log" 2>&1; then echo 'divergent bytes accepted' >&2; exit 1; fi
+printf 'exact output\n' > "$scratch/assets/tool.spk"
+printf foreign > "$MOCK_STATE/objects/foreign.spk"
+if run_stage > "$scratch/foreign.log" 2>&1; then echo 'foreign asset accepted' >&2; exit 1; fi
+rm "$MOCK_STATE/objects/foreign.spk"
+printf 'PASS divergent bytes and foreign asset refused\n'
+printf bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb > "$MOCK_STATE/remote"
+if run_stage > "$scratch/tag.log" 2>&1; then echo 'divergent tag accepted' >&2; exit 1; fi
+printf '%s\n' "$MOCK_COMMIT" > "$MOCK_STATE/remote"
+echo false > "$MOCK_STATE/draft"
+run_stage > "$scratch/published.log" 2>&1
+rm "$MOCK_STATE/objects/tool.spk"
+if run_stage > "$scratch/missing.log" 2>&1; then echo 'published missing asset mutated' >&2; exit 1; fi
+test "$(wc -l < "$MOCK_STATE/uploads" | tr -d ' ')" = 1
+printf 'PASS tag conflict refused and published release verified without mutation\n'
+
+# Model another writer publishing between the initial draft read and upload.
+export MOCK_STATE="$scratch/transition"
+mkdir "$MOCK_STATE"
+touch "$MOCK_STATE/publish_on_assets"
+if run_stage > "$scratch/transition.log" 2>&1; then echo 'published transition accepted upload' >&2; exit 1; fi
+test ! -f "$MOCK_STATE/uploads"
+test ! -f "$MOCK_STATE/objects/tool.spk"
+printf 'PASS draft-to-published transition refused before upload\n'

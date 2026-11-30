@@ -1,0 +1,75 @@
+# Bounded USTAR producer for regular files with known lengths. The caller
+# owns output I/O and abandons partial output if any step fails.
+use std.common.archive.ustar.{UstarEntryHeader, ustar_encode_header}
+
+enum UstarStreamWritePhase:
+    BetweenEntries
+    Payload
+    Finished
+
+# reason: all numeric state counts bounded container wire bytes or members.
+@allow(primitive_api)
+pub class UstarStreamWriter:
+    maximum_files: i64
+    maximum_chunk: i64
+    var archive_remaining: i64
+    var payload_remaining: i64
+    var padding: i64
+    var files: i64
+    var paths: Dict<text, bool>
+    var phase: UstarStreamWritePhase
+
+    static fn create(maximum_bytes: i64, maximum_files: i64, maximum_chunk: i64) -> Result<UstarStreamWriter, text>:
+        if maximum_bytes < 1024 or maximum_files < 0 or maximum_chunk < 1 or maximum_chunk > 8192:
+            return Err("Invalid USTAR stream writer limits")
+        Ok(UstarStreamWriter(maximum_files: maximum_files, maximum_chunk: maximum_chunk,
+            archive_remaining: maximum_bytes - 1024, payload_remaining: 0, padding: 0,
+            files: 0, paths: {}, phase: UstarStreamWritePhase.BetweenEntries))
+
+    me begin_entry(entry: UstarEntryHeader) -> Result<[u8], text>:
+        if self.phase != UstarStreamWritePhase.BetweenEntries:
+            return Err("USTAR stream writer cannot start another member")
+        if self.files >= self.maximum_files:
+            return Err("USTAR member limit exceeded")
+        if self.paths.contains_key(entry.path):
+            return Err("Duplicate USTAR path: {entry.path}")
+        val header = ustar_encode_header(entry)?
+        val padding = (512 - entry.size % 512) % 512
+        val member_bytes = 512 + entry.size + padding
+        if member_bytes > self.archive_remaining:
+            return Err("USTAR output limit exceeded")
+        self.paths[entry.path] = true
+        self.files = self.files + 1
+        self.archive_remaining = self.archive_remaining - member_bytes
+        self.payload_remaining = entry.size
+        self.padding = padding
+        self.phase = UstarStreamWritePhase.Payload
+        Ok(header)
+
+    me append(bytes: [u8]) -> Result<[u8], text>:
+        if self.phase != UstarStreamWritePhase.Payload:
+            return Err("USTAR stream writer has no active payload")
+        if bytes.len() > self.maximum_chunk or bytes.len() > self.payload_remaining:
+            return Err("USTAR payload exceeds its declared length or chunk limit")
+        self.payload_remaining = self.payload_remaining - bytes.len()
+        Ok(bytes)
+
+    me end_entry() -> Result<[u8], text>:
+        if self.phase != UstarStreamWritePhase.Payload or self.payload_remaining != 0:
+            return Err("USTAR member payload is incomplete")
+        val padding = _ustar_stream_zeroes(self.padding)
+        self.padding = 0
+        self.phase = UstarStreamWritePhase.BetweenEntries
+        Ok(padding)
+
+    me finish() -> Result<[u8], text>:
+        if self.phase != UstarStreamWritePhase.BetweenEntries:
+            return Err("USTAR stream writer cannot finish in its current state")
+        self.phase = UstarStreamWritePhase.Finished
+        Ok(_ustar_stream_zeroes(1024))
+
+fn _ustar_stream_zeroes(length: i64) -> [u8]:
+    var output: [u8] = []
+    for _ in 0..length:
+        output.push(0u8)
+    output

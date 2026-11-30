@@ -1,0 +1,47 @@
+use app.pkg.archive_stage.{stage_package_members}
+use std.common.archive.ustar.{UstarFile}
+use std.nogc_sync_mut.io.file_ops.{StagedFileMode, file_apply_staged_mode_under_root}
+
+fn main() -> i64:
+    val parent = "build/pkg-registration-hash-diagnostic"
+    val invalid = UstarFile(path: "bin/NUL.txt", mode: 420, data: [])
+    match stage_package_members([invalid], parent):
+        case Ok(_):
+            print "FAIL invalid stage input"
+            return 1
+        case Err(reason):
+            if not reason.starts_with("Invalid package archive path"):
+                print "FAIL stage path verdict: {reason}"
+                return 1
+    print "PASS staging refuses unsafe path before host I/O"
+    val files = [UstarFile(path: "bin/nested/tool", mode: 493, data: [0u8, 128u8, 255u8]),
+        UstarFile(path: "share/empty", mode: 420, data: [])]
+    val staged = match stage_package_members(files, parent):
+        case Ok(value): value
+        case Err(reason):
+            print "FAIL stage write: {reason}"
+            return 1
+    val members = staged.members
+    if members.len() != 2:
+        print "FAIL stage receipt member count"
+        return 1
+    val tool = members[0]
+    if tool.requested_mode != 493 or tool.size != 3:
+        print "FAIL stage receipt lost mode or length"
+        return 1
+    val root = staged.root
+    match tool.applied_mode:
+        case StagedFileMode.PosixVerified: print "PASS stage verified actual POSIX permission bits"
+        case StagedFileMode.WindowsNative: print "PASS stage recorded the Windows file mode model"
+    match file_apply_staged_mode_under_root(root, "bin/nested/tool", 2541):
+        case Ok(_):
+            print "FAIL staging accepted special permission bits"
+            return 1
+        case Err(_): ()
+    match file_apply_staged_mode_under_root(root, "bin/absent", 493):
+        case Ok(_):
+            print "FAIL staging reported mode success for a missing file"
+            return 1
+        case Err(_): ()
+    print "STAGE_ROOT={root}"
+    0

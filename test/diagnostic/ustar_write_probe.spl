@@ -1,0 +1,45 @@
+use std.common.archive.ustar.{UstarFile, ustar_write}
+
+fn main() -> i64:
+    val member = UstarFile(path: "bin/tool", mode: 493, data: [0u8, 128u8, 255u8])
+    val bytes = match ustar_write([member], 2048):
+        case Ok(data): data
+        case Err(reason):
+            print "FAIL archive writer: {reason}"
+            return 1
+    if bytes.len() != 2048 or bytes[512] != 0u8 or bytes[513] != 128u8 or bytes[514] != 255u8:
+        print "FAIL payload or archive length"
+        return 1
+    # Independent Python tarfile USTAR_FORMAT header for this entry.
+    val magic = [117u8, 115u8, 116u8, 97u8, 114u8, 0u8, 48u8, 48u8]
+    val checksum = [48u8, 48u8, 55u8, 52u8, 49u8, 49u8, 0u8, 32u8]
+    var i = 0
+    while i < 8:
+        if bytes[257 + i] != magic[i] or bytes[148 + i] != checksum[i]:
+            print "FAIL header oracle at offset {i}"
+            return 1
+        i = i + 1
+    i = 515
+    while i < 2048:
+        if bytes[i] != 0u8:
+            print "FAIL padding and terminator"
+            return 1
+        i = i + 1
+    match ustar_write([member], 2047):
+        case Err(_): pass
+        case Ok(_):
+            print "FAIL oversized archive accepted"
+            return 1
+    match ustar_write([member, member], 4096):
+        case Err(_): pass
+        case Ok(_):
+            print "FAIL duplicate path accepted"
+            return 1
+    val traversal = UstarFile(path: "../outside", mode: 420, data: [])
+    match ustar_write([traversal], 1536):
+        case Err(_): pass
+        case Ok(_):
+            print "FAIL unsafe archive path accepted"
+            return 1
+    print "PASS USTAR header oracle, binary payload, padding, and rejection cases"
+    0

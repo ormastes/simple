@@ -13,17 +13,23 @@ Those pins describe the supplied audit, not current execution results. Current
 adoption targets `release/1.0.0` through a reviewed work branch under explicit
 user authorization; this does not widen general maintenance-backport policy.
 
-The new public `ormastes/simple_registry` repository has a scaffold at
-`ff0d876`. Submodule integration landed on `release/1.0.0` through PR #13033,
-merge `0192dd93af28dfede96f84a99b0bfc008bcb3dd4` (integration-owner evidence).
-A scaffold, submodule pin, configuration profile, or source file is
-not a deployed registry, working package-manager feature, benchmark, TUF
-conformance result, or release qualification receipt. No such claim is made.
+The public [registry repository](https://github.com/ormastes/simple_registry)
+and development submodule landed through [release-line PR #13033](https://github.com/ormastes/simple/pull/13033).
+GitHub validated the [sample registration submission](https://github.com/ormastes/simple_registry/pull/2).
+The protected-main namespace workflow verified its exact bytes and publisher,
+then the registry approved the [greeting namespace](https://github.com/ormastes/simple_registry/pull/4).
+The updated registry pin landed through [release-line PR #13116](https://github.com/ormastes/simple/pull/13116).
+The sample's public artifact release, signed official catalog and production
+distribution are separate gates.
 
-The modern `package_manager_manual_spec.spl` and mirrored manual are authored
-but unrun (`AUTHORED_UNRUN`); their registration gate deliberately fails while
-the CLI capability is absent. Main runtime qualification is blocked. A root
-executable's presence does not qualify it for SSpec/manual execution.
+The Windows native preview packed and independently verified a real archive,
+bound its digest and length in a release sidecar, and reproduced the reviewed
+GitHub registration. A signed offline install activated the exact payload
+in a clean store. A repeat preserved the active pointer bytes and write time.
+Tampered inputs, signed denials and expired snapshots failed with no active
+pointer. The executable manual's interpreter child exited before reporting
+passing scenarios. See the
+[candidate execution record](../../bug_report/package_manager_candidate_execution_2026_11_30.md).
 
 ## 1. Selected decisions and evidence boundaries
 
@@ -152,6 +158,125 @@ qualification); signed mutable same-byte locations; append-only moderation.
 Official release variant sets freeze at admission; later platform additions need
 explicit supplemental admission or a new release, never digest replacement.
 
+The artifact projection of `simple-registry-release/1` contains a `package`
+mapping with `registry`, `name`, `version`, and `kind`, and an `artifacts` list.
+Each entry carries `sha256`, byte `length`, and the same `artifact`, `platform`,
+and `compatibility` groups used by the archive descriptor. The client checks the
+sidecar's exact byte length and SHA-256 against the trusted snapshot reference
+before decoding. The first reader caps metadata at 1 MiB and 256 artifacts.
+The explicit `dependencies` array contains declarations with `registry`,
+`name`, `constraint`, `kind`, and `role`. An optional `hosts` list narrows an
+edge to exact compatible host triples. An absent list applies to every host.
+An empty dependency array represents a leaf. The same metadata decoder
+produces typed edges for solving and validates the dependency projection
+emitted by the packer. A signed sidecar can declare an edge to another
+registry. The solver must independently authorize that registry binding.
+Provenance and locations keep their separate record authorities.
+
+The release-shard reader accepts exact signed SDN bytes and a detached Ed25519
+signature. Its caller supplies the delegated key, registry/shard identity, and
+exact digest from the trusted parent snapshot, plus the recorded generation,
+policy floor, and clock. The `simple-registry-release-shard/1` document carries
+`registry`, `shard`, `generation`, `policy_revision`, `issued_unix_seconds`,
+`expires_unix_seconds`, and up to 512 `releases`. Each release binds its `package`
+identity and stable `publisher_id` to the sidecar `sha256` and byte `length`. The reader refuses stale
+revisions, changed bytes at the accepted generation, expired documents, and
+duplicate references to the requested release. Version enumeration uses the
+same signature, digest, rollback and policy-window checks. It filters by exact
+package name, requires consistent registry and kind, and rejects repeated
+exact versions. This supplies authenticated metadata candidates before any
+archive download. A separate resolver applies deterministic SemVer ordering
+and compatibility preferences. The signed shard also carries
+the mutable `locations` projection per release. Its keys are exact archive
+SHA-256 strings and each value supplies the archive byte `length` and an
+`https` endpoint. A planned install requires a location for its selected
+digest and verifies that the signed lengths agree. During download the
+network provider supplies only the connection address. The signed endpoint
+determines the TLS hostname, port and request path. A newer signed shard
+can move an artifact while preserving its immutable sidecar. The first
+transport takes a numeric IPv4 address and uses a single location per
+artifact. The parent
+`simple-registry-snapshot/1` document uses a separately configured snapshot key.
+It carries the registry identity, generation, policy revision, issued and expiry
+times, a `shards` mapping of IDs to SHA-256 digests, and a `policy` mapping with
+SHA-256 and length. Each child repeats the same generation and policy revision
+and expires within the parent window. Authenticate the snapshot once and
+resolve each required shard from that pinned map. The client records the
+authenticated snapshot and policy revision before looking up the requested
+shard, so a missing shard cannot permit a retry against an older generation.
+
+The initial static HTTPS reader uses a configured metadata origin and path
+prefix. It fetches `snapshot.sdn` and its 64-byte detached
+`snapshot.ed25519` signature, then reads policy, shard and sidecar documents
+from `objects/sha256/<digest>.sdn`. The shard signature is served as
+`objects/sha256/<shard-digest>.ed25519`. The reader verifies each parent
+before using its object references and selects an archive only after checking
+the policy and sidecar. Metadata requests require an exact-length HTTP response
+framing, with `application/sdn` for documents and `application/octet-stream`
+for signatures. Snapshot signature and snapshot bytes must agree even during
+deployment of a new generation.
+
+A trusted HTTPS binding can set `metadata.snapshot_signature_route:
+content-addressed`. The reader takes SHA-256 over the exact fetched
+`snapshot.sdn` and requests its detached signature from
+`objects/sha256/<snapshot-digest>.ed25519`. The binding's snapshot key still
+authenticates the bytes. The digest only selects a path. This mode has no
+fallback to the fixed signature. Existing bindings default to `fixed`, and
+offline snapshots retain their two fixed local filenames.
+
+Windows uses the native WinHTTP provider for this bounded GET contract.
+The HTTP hostname remains the certificate identity, and the numeric address
+is passed as the resolution override. WinHTTP verifies certificates and
+disables redirects. It applies request-specific header and byte caps before
+the Simple framing reader checks status, media and exact length. The
+non-Windows client continues to use the existing pinned-address TLS stream.
+[WinHTTP option flags](https://learn.microsoft.com/en-us/windows/win32/winhttp/option-flags)
+
+The initial protocol-1 operator binding is a bounded SDN document with schema
+`simple-registry-client-binding/1`. It binds `registry` and `protocol`
+to `metadata.endpoint`, `metadata.connection_ipv4`, and separate
+`trust.snapshot_ed25519` and `trust.release_shard_ed25519` public keys.
+The parser requires lowercase hex for the 32-byte keys. When loading a file,
+the caller supplies an explicit absolute path to trusted configuration. The
+workspace manifest can select a package source by identity and cannot supply
+its trust binding. The HTTPS planner reads the accepted generation, snapshot
+digest and policy floor from the managed package state for that registry.
+After verifying the snapshot and policy, the planner records the floor before
+looking up the specific release. A stale in-flight plan must match the floor
+before downloading or reporting that it is already active. Final activation
+holds the registry state lock through active-pointer publication. This
+serializes activation with acceptance of newer policy. Installed defaults and
+automatic address resolution remain integration work. Crash durability of the
+state record requires platform qualification.
+
+An explicit absolute `--registry-snapshot-dir=DIR` selects the offline byte
+provider with the same trusted binding. It reads the fixed `snapshot.sdn` and
+`snapshot.ed25519` files, then selects authenticated metadata and the archive
+by digest under `objects/sha256/`. The archive filename is
+`<archive-sha256>.spk`. Rooted bounded reads enforce file and path limits.
+Snapshot and shard signatures, policy expiry, the persisted rollback floor,
+platform compatibility, and the activation transaction apply in both modes.
+Missing or expired offline inputs fail locally. An offline client can enforce
+known policy only through its current signed lease.
+
+The exact install CLI entry is
+`simple pkg install @namespace/name@version --registry=ID --registry-binding=FILE --toolchain-version=FILE`.
+The binding and installed toolchain version manifest are explicit absolute
+operator inputs. The toolchain manifest provides the compiler ABI and package
+epoch. The runtime provides host architecture and libc evidence. The client
+hashes the canonical scoped package name and uses the first two hexadecimal
+digits for the shard. The default variant is an app distribution with the
+release profile. Compiler installs use `--kind=compiler --phase=N`.
+The signed sidecar declares dependencies explicitly. The scoped installer
+plans a graph against one pinned snapshot when dependencies are present.
+`--registry-lock=FILE` records and replays the selected graph.
+`--frozen` requires that absolute lock path before snapshot discovery and uses
+the locked variants under the applicable signed policy. The managed activation
+receipt records the selected archive digests.
+After metadata and policy checks, the artifact TLS host is resolved through
+the hosted DNS facade when the selected location uses a hostname. This first
+path requires a compatible direct HTTPS response and supports IPv4.
+
 Public read resources are bounded HTTPS GETs: small descriptor, authenticated
 trust/snapshot, sparse version shards, complete dependency/target sidecars,
 revisioned expiring policy, optional non-authoritative search, immutable artifacts.
@@ -173,6 +298,45 @@ objects, verifies uploads, then advances the signed snapshot/timestamp. Delayed
 jobs cannot roll back snapshots or bans. Retain old referenced objects while
 valid clients need them. Actions concurrency is not a durable queue/CAS; canceled
 intermediate jobs require authoritative reconciliation of every accepted record.
+
+### Release admission and snapshot assembly
+
+A publisher request supplies immutable sidecar bytes and proposed asset
+locations. Review binds it to the namespace ledger, stable provider IDs, and an
+independently approved source revision. A GitHub response can establish
+immutable release, tag and asset metadata. The trusted verification job must
+also retrieve and hash the exact bytes, validate the package contents against
+the sidecar, and associate qualification evidence with each selected variant's
+archive digest and host. An administrator's approval binds the same reviewed
+request and verification receipts.
+
+The admission writer loads current namespace and moderation state within its
+expected source revision. It compares the complete release identity and
+variant digest bindings with existing admitted records. An identical retry
+returns the existing admission. A conflicting binding fails before committing,
+and an intervening policy or namespace decision requires revalidation. The
+registry source ledger stores accepted records separately from submissions.
+The [release admission evidence adapter](registry_release_admission_evidence_v1.md)
+prepares the canonical proposal against those trusted inputs.
+
+The catalog assembler reads one complete admitted revision, preserves earlier
+identities and current policy, and projects the accepted sidecars and approved
+locations into the existing unsigned exporter. Protected signing independently
+approves the export digest and binds both signing roles to that export. The
+deployment authority verifies referenced objects and signatures before it
+changes the public snapshot. For content-addressed bindings, deploy the signed
+export's detached snapshot signature under the digest of its exact document
+before replacing `snapshot.sdn`. Retain earlier digest-addressed signatures and
+referenced objects through their validity window. This lets a client finish
+authenticating the document it already fetched when a publication overlaps its
+request. Legacy clients pair two independently fetched fixed resources and
+reject any transient mismatch.
+The [publication planner](registry_snapshot_publication_v1.md) verifies detached
+signatures and supplies the ordered object writes and compare-and-swap inputs
+for a protected publisher.
+The [Linux filesystem writer](registry_local_publication_v1.md) applies that plan
+under an operator-owned lock. It stages immutable dependencies before the atomic
+snapshot update. Linux runtime qualification and hosting integration are pending.
 
 ## 5. Settings, deployment profiles, publication and governance
 
@@ -203,11 +367,33 @@ integration or explicit provider credential. A publisher workflow token does not
 grant separate-registry writes: metadata PRs, restricted App or authorized
 submission credentials bridge the boundary.
 
+The public registry's `main` branch now requires one approving review and
+dismisses stale reviews. Force pushes and deletions are disabled. The owner
+retains the administrator merge path. The read-only intake workflow reports
+review evidence before namespace admission. A deployment branch and signing
+environment still need their own policies.
+[GitHub branch protection API](https://docs.github.com/en/rest/branches/branch-protection)
+
 Registration proves namespace/repository authority via authenticated provider
 evidence or challenge bound to registry/package/stable repo ID, key, nonce and
 expiry. Organizations need explicit publish permission. Publisher CI uploads
 immutable assets and submits data; trusted validation admits before signed
 availability. Identical retry is idempotent; same identity/different bytes conflicts.
+
+The publisher-side GitHub preview prepares a data-only registration record
+using an explicitly selected GitHub CLI and registry checkout. It checks the
+authenticated user ID against the current personal repository owner, requires a
+canonical public repository and administrator access, and matches the initial
+namespace to the owner's login. The record carries stable owner and repository
+IDs. The SHA-256 of its canonical bytes determines its submission filename.
+An identical retry reuses the record. The publisher can submit it in a
+data-only PR. The registry intake workflow uses a read-only GitHub token and
+the trusted base commit. It accepts one new submission file, verifies its
+canonical record and exact blob, and looks up the stable GitHub repository
+ID independently. The PR author's stable account ID must match the current
+public repository owner. A successful run passes the request to moderators.
+Organization delegation and admission remain separate work.
+[GitHub repository REST API](https://docs.github.com/en/rest/repos/repos#get-a-repository)
 
 CLI target contract (new/extended unless already proved): existing `simple pkg`,
 `simple snpm`, top-level aliases; `pkg login --provider github`, `register
@@ -241,6 +427,14 @@ snapshots enforce known policy with explicit expiry rules and cannot learn new
 bans. Signed expiry, not HTTP TTL, bounds adversarial freshness. Scheduled CI
 delay can cause expiry; no real-time ban SLA is promised.
 
+The client-side `simple-registry-policy/1` projection carries `registry`,
+`revision`, `expires_unix_seconds`, and `install_denials`. Entries identify a
+`kind` (`package`, `publisher`, `version`, or `digest`), exact `subject`, and
+`reason`. Version denials also require `version`. This is the active denial
+projection of the moderation ledger, including resolved restoration decisions.
+Staging checks that policy, publisher binding and selected sidecar belong to
+the same snapshot, then checks denials before hashing or writing archive bytes.
+
 Untrusted PRs parse bounded declarative records only. They cannot execute app
 hooks/generators/expressions, replace validators/workflows/admin/trust data, or
 feed privileged jobs executable artifacts. Trusted post-admission validation
@@ -264,6 +458,12 @@ host/CPU/libc/minimum-platform/profile, compatibility epochs, source commit,
 candidate attempt and producer compiler digest. Never publish placeholder values.
 External trusted records carry archive SHA-256 and length; inner integrity tables
 hash entries, avoiding an impossible self-containing whole-archive digest.
+`metadata/integrity.sdn` is the second member. Its `simple-package-integrity/1`
+schema has a `files` mapping from each exact payload path to its lowercase
+SHA-256 hex digest. The mapping excludes the two metadata members and must match
+the payload's exact path set. The regular-file profile currently limits that
+mapping to 8,192 entries and the SDN document to 4 MiB. Staging checks every
+digest before creating the private directory.
 
 Implement byte-oriented USTAR and a specified bounded PAX subset; unsupported
 records fail. Reuse pure Simple incremental gzip/DEFLATE and SHA-256 candidates
@@ -279,6 +479,24 @@ guessing. Determinism fixes metadata order, per-entry PAX placement, path sort,
 uid/gid/time/modes, canonical SDN, gzip settings/headers/packer version. Volatile
 machine paths/times belong in non-identity diagnostics. Deterministic packing
 does not prove reproducible compiler binaries. Sign/notarize payloads before pack.
+
+The bounded CLI uses `simple pkg pack --plan=FILE --payload-root=DIR
+--output=FILE [--target=TRIPLE]`. A `simple-package-pack-plan/1` document
+contains the archive `descriptor` and an explicit `entries` array of
+relative paths and numeric permission modes. The packer checks the target
+against the descriptor, reads the declared regular files beneath the payload
+root, writes the descriptor and generated integrity table first, and
+publishes one new archive without replacing an existing file. The result
+includes its exact SHA-256 and byte length. This implementation has bounded
+buffers and uses USTAR regular members. Streaming and PAX remain rollout work.
+
+With `--release-sidecar`, the same pack command emits a canonical
+`simple-registry-release/1` record on stdout after archive creation. It
+binds the exact compressed bytes and repeats the descriptor's package
+identity, target and compatibility. The descriptor must declare a
+`dependencies` array. A dependency-free package declares `dependencies: []`.
+The output is the metadata for one packed variant. Registry admission
+still authenticates the publisher and verifies the offered bytes.
 
 Extraction rejects absolute/traversing/NUL/ambiguous paths, duplicate destinations,
 Windows devices/alternate streams/case collisions, escaping links, device/special
@@ -302,6 +520,13 @@ OS/architecture from ABI/libc/CPU/minimum platform; runtime/compiler/plugin ABI;
 profile/role/accelerator from default payload. Evidence is native, emulated,
 build-only or untested; policy decides support. Source-only packages still declare
 target dependencies. Mobile/web distribution retains vendor signing/store rules.
+
+For an exact admitted release, select the requested role, profile, and compiler
+phase. Filter candidates against the host triple and verified CPU/libc/ABI
+capabilities. Prefer explicitly supported CPU baselines in host preference
+order, with generic artifacts last. Equal-priority candidates fail selection
+with an ambiguity error. Carry the exact identity,
+variant, SHA-256, and byte length from selection through staging.
 
 Generate asset names from records, e.g.
 `simple-1.0.0-rc.1-phase4-x86_64-pc-windows-msvc-release.spk` and
@@ -479,6 +704,21 @@ payload closure/settings, compatibility and real qualification receipt. Preserve
 npm `@simple-lang/mcp-server` and `@simple-lang/lsp-mcp-server`, T32 versions and
 external TRACE32 requirements. Modelable platforms are not supported platforms.
 MCP requires actual initialize/tools/list and full relocated resource closure.
+
+The published Windows RC.71 legacy bootstrap asset, SHA-256
+`805385cfe6000850f00d4a0c9e9d787d59317b0a7c56ec3283882e23146da545`,
+contains 68,020 regular files occupying 1,806,153,700 expanded bytes. Source
+alone accounts for 65,993 files. Preserve this artifact's legacy identity.
+Create a declared compiler runtime payload for the canonical archive and
+distribute development sources through their own qualified product closure
+instead of importing the full bootstrap tree under the canonical limits.
+
+The independently relocated Phase 4 executable from that release reports
+`Simple v1.0.0-rc.1`. It ran Hello from a fresh Git project's committed
+`src/` directory. A non-Git launch refused at source admission and a root-level
+script in a Git project without admitted source files also refused. The
+standalone launch route needs runtime proof before it supplies a portable release
+qualification receipt.
 
 Promotion order: freeze source/version/support/attempt; build required targets;
 finish payload signing/notarization; pure-pack `.spk` and build/sign ecosystem

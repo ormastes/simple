@@ -1,0 +1,108 @@
+# Focused registry-version and constraint conformance cases.
+use std.spec.*
+use app.pkg.registry_version.{parse_registry_version, parse_registry_version_constraint,
+    compare_registry_versions, registry_version_satisfies, RegistryVersion, RegistryVersionConstraint}
+
+fn registry_version_or_fail(source: text) -> RegistryVersion:
+    match parse_registry_version(source):
+        case Ok(version): version
+        case Err(reason): panic("Cannot parse test version " + source + ": " + reason)
+
+fn registry_constraint_or_fail(source: text) -> RegistryVersionConstraint:
+    match parse_registry_version_constraint(source):
+        case Ok(constraint): constraint
+        case Err(reason): panic("Cannot parse test constraint " + source + ": " + reason)
+
+fn registry_version_valid(source: text) -> bool:
+    match parse_registry_version(source):
+        case Ok(_): true
+        case Err(_): false
+
+fn registry_constraint_valid(source: text) -> bool:
+    match parse_registry_version_constraint(source):
+        case Ok(_): true
+        case Err(_): false
+
+fn registry_range_matches(version: text, constraint: text) -> bool:
+    registry_version_satisfies(registry_version_or_fail(version), registry_constraint_or_fail(constraint))
+
+describe "strict registry SemVer and ranges":
+    it "rejects ambiguous, malformed and oversized exact versions":
+        for source in ["", "v1.2.3", "1", "1.2", "01.2.3", "1.02.3", "1.2.03",
+                "1.2.3-01", "1.2.3-a..b", "1.2.3+", "1.2.3+a+b", " 1.2.3", "1.2.3 "]:
+            expect(not registry_version_valid(source)).to_be(true)
+        var oversized = "1.2.3+"
+        for index in 0..257:
+            oversized = oversized + "a"
+        expect(not registry_version_valid(oversized)).to_be(true)
+        expect(registry_version_valid("1.2.3-00alpha+000")).to_be(true)
+
+    it "implements every precedence transition in the SemVer example chain":
+        val chain = ["1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta",
+            "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0"]
+        for index in 0..chain.len():
+            val current = registry_version_or_fail(chain[index])
+            expect(compare_registry_versions(current, current)).to_equal(0)
+            for later in (index + 1)..chain.len():
+                val next = registry_version_or_fail(chain[later])
+                expect(compare_registry_versions(current, next)).to_equal(-1)
+                expect(compare_registry_versions(next, current)).to_equal(1)
+
+    it "ignores build metadata and handles numeric identifiers beyond i64":
+        val left = registry_version_or_fail("1.2.3+one")
+        val right = registry_version_or_fail("1.2.3+two")
+        expect(compare_registry_versions(left, right)).to_equal(0)
+        expect(registry_range_matches("1.2.3+two", "1.2.3+one")).to_be(true)
+        val large = registry_version_or_fail("999999999999999999999999999999.0.0")
+        val small = registry_version_or_fail("99999999999999999999999999999.0.0")
+        expect(compare_registry_versions(large, small)).to_equal(1)
+        val numeric = registry_version_or_fail("1.0.0-999999999999999999999999999999")
+        val text_id = registry_version_or_fail("1.0.0-alpha")
+        expect(compare_registry_versions(numeric, text_id)).to_equal(-1)
+
+    it "uses exact bare versions and conjunctions and alternatives":
+        expect(registry_range_matches("1.2.4", "1.2.3")).to_be(false)
+        expect(registry_range_matches("1.2.3", "=1.2.3")).to_be(true)
+        expect(registry_range_matches("1.9.9", ">=1.2.3 <2.0.0 || =3.0.0")).to_be(true)
+        expect(registry_range_matches("2.0.0", ">=1.2.3 <2.0.0 || =3.0.0")).to_be(false)
+        expect(registry_range_matches("3.0.0", ">=1.2.3 <2.0.0 || =3.0.0")).to_be(true)
+        expect(registry_range_matches("1.2.3", ">1.2.3")).to_be(false)
+        expect(registry_range_matches("1.2.3", "<=1.2.3")).to_be(true)
+        expect(registry_range_matches("1.2.3", "<1.2.3")).to_be(false)
+        expect(registry_range_matches("1.2.3", " >=1.0.0   <=1.2.3 ")).to_be(true)
+
+    it "implements zero-major caret and exact patch tilde boundaries":
+        expect(registry_range_matches("1.9.0", "^1.2.3")).to_be(true)
+        expect(registry_range_matches("2.0.0", "^1.2.3")).to_be(false)
+        expect(registry_range_matches("0.2.9", "^0.2.3")).to_be(true)
+        expect(registry_range_matches("0.3.0", "^0.2.3")).to_be(false)
+        expect(registry_range_matches("0.0.3", "^0.0.3")).to_be(true)
+        expect(registry_range_matches("0.0.4", "^0.0.3")).to_be(false)
+        expect(registry_range_matches("1.2.9", "~1.2.3")).to_be(true)
+        expect(registry_range_matches("1.3.0", "~1.2.3")).to_be(false)
+        expect(registry_range_matches("1.2.2", "~1.2.3")).to_be(false)
+
+    it "requires explicit prerelease opt-in on the same core in each alternative":
+        expect(registry_range_matches("1.3.0-rc.1", "*")).to_be(false)
+        expect(registry_range_matches("1.3.0-rc.2", ">=1.3.0-rc.1 <2.0.0")).to_be(true)
+        expect(registry_range_matches("1.4.0-rc.1", ">=1.3.0-rc.1 <2.0.0")).to_be(false)
+        expect(registry_range_matches("1.3.0-rc.2", ">=1.3.0 || <1.3.0-rc.1")).to_be(false)
+        expect(registry_range_matches("1.3.0", "^1.3.0-rc.1")).to_be(true)
+        expect(registry_range_matches("1.3.0-rc.2", "1.3.0-rc.2+build")).to_be(true)
+
+    it "rejects unsupported ranges and malformed comparator sets":
+        for source in ["", " ", "1.2", "1.x", "^", ">=", "1.0.0 - 2.0.0", "1.0.0,2.0.0",
+                "||1.0.0", "1.0.0||", "1.0.0|||2.0.0", "1.0.0\n2.0.0", ">= 1.0.0"]:
+            expect(not registry_constraint_valid(source)).to_be(true)
+        var alternatives = "1.0.0"
+        for index in 0..16:
+            alternatives = alternatives + " || 1.0.0"
+        expect(not registry_constraint_valid(alternatives)).to_be(true)
+        var comparators = "1.0.0"
+        for index in 0..32:
+            comparators = comparators + " 1.0.0"
+        expect(not registry_constraint_valid(comparators)).to_be(true)
+        var oversized = "*"
+        for index in 0..4096:
+            oversized = oversized + " "
+        expect(not registry_constraint_valid(oversized)).to_be(true)

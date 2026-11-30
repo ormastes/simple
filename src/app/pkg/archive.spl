@@ -1,0 +1,76 @@
+# Transport composition for the package archive. Install callers supply a
+# digest obtained from trusted metadata before the bytes are decompressed.
+use std.common.archive.ustar.{UstarFile, ustar_read, ustar_write}
+use std.common.compress.gzip.{gzip_compress}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.nogc_sync_mut.compression.gzip.decompress.{gzip_decompress_single_bounded}
+use app.pkg.archive_paths.{validate_package_archive_paths}
+use app.pkg.archive_integrity.{package_bytes_sha256, package_members_with_integrity}
+
+pub struct PackageArchiveLimits:
+    @allow(primitive_api) # reason: compressed archive byte ceiling passed unchanged to the gzip and transport byte APIs
+    compressed_bytes: i64
+    @allow(primitive_api) # reason: expanded archive byte ceiling passed unchanged to the bounded gzip and USTAR readers
+    expanded_bytes: i64
+    @allow(primitive_api) # reason: USTAR entry-count ceiling shared with the archive reader and generated integrity entry
+    files: i64
+
+# Shared by local pack, inspect, and offline install.
+pub fn package_buffered_archive_limits() -> PackageArchiveLimits:
+    PackageArchiveLimits(compressed_bytes: 16777216, expanded_bytes: 67108864, files: 8194)
+
+# Large online artifacts use disk staging. The buffered branch keeps its
+# smaller expansion cap even when the install plan allows this disk budget.
+pub fn package_online_archive_limits() -> PackageArchiveLimits:
+    PackageArchiveLimits(compressed_bytes: 536870912, expanded_bytes: 1073741824, files: 8194)
+
+fn require_package_descriptor_first(files: [UstarFile], limit: i64) -> Result<bool, text>:
+    if files.len() == 0 or files.len() > limit:
+        return Err("Invalid package archive member count")
+    val descriptor: UstarFile = files[0]
+    if descriptor.path != "metadata/package.sdn" or descriptor.data.len() == 0:
+        return Err("Package archive requires metadata/package.sdn as its first member")
+    Ok(true)
+
+pub fn encode_package_archive(files: [UstarFile], limits: PackageArchiveLimits) -> Result<[u8], text>:
+    require_package_descriptor_first(files, limits.files)?
+    validate_package_archive_paths(files)?
+    if limits.compressed_bytes < 18:
+        return Err("Invalid package compressed size limit")
+    if files.len() >= limits.files:
+        return Err("Package archive member limit must include generated integrity metadata")
+    val canonical_files = package_members_with_integrity(files)?
+    validate_package_archive_paths(canonical_files)?
+    val tar = ustar_write(canonical_files, limits.expanded_bytes)?
+    val compressed = gzip_compress(tar)
+    if compressed.len() < 18 or compressed.len() > limits.compressed_bytes:
+        return Err("Package compressed size limit exceeded or gzip encoding failed")
+    Ok(compressed)
+
+fn check_package_archive_limits(data: [u8], limits: PackageArchiveLimits) -> Result<bool, text>:
+    if data.len() < 18 or data.len() > limits.compressed_bytes or limits.expanded_bytes < 1024 or limits.files < 1:
+        return Err("Package archive limits exceeded or invalid")
+    Ok(true)
+
+# For diagnostics and archive tooling. Installation uses the verified entrypoint.
+pub fn inspect_package_archive(data: [u8], limits: PackageArchiveLimits) -> Result<[UstarFile], text>:
+    check_package_archive_limits(data, limits)?
+    _decode_package_archive(data, limits)
+
+# Size and digest policy precede inflate and file parsing. The caller must
+# obtain the expected digest from authority outside the supplied archive.
+pub fn decode_verified_package_archive(data: [u8], expected_sha256: text, limits: PackageArchiveLimits) -> Result<[UstarFile], text>:
+    check_package_archive_limits(data, limits)?
+    if not sha256_lower_hex_valid(expected_sha256):
+        return Err("Package archive requires a trusted lowercase SHA-256 digest")
+    val digest = package_bytes_sha256(data)?
+    if digest != expected_sha256:
+        return Err("Package archive SHA-256 mismatch")
+    _decode_package_archive(data, limits)
+
+fn _decode_package_archive(data: [u8], limits: PackageArchiveLimits) -> Result<[UstarFile], text>:
+    val tar = gzip_decompress_single_bounded(data, limits.expanded_bytes)?
+    val files = ustar_read(tar, limits.expanded_bytes, limits.files)?
+    require_package_descriptor_first(files, limits.files)?
+    validate_package_archive_paths(files)?
+    Ok(files)

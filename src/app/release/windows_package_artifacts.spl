@@ -1,0 +1,180 @@
+# Additive read-only RC1 package evidence profile. Does not build, extract,
+# qualify, admit, activate or publish. A prior trusted persisted admission must
+# already bind the exact physical manifest and Windows qualification receipt.
+use app.release.policy.{ReleaseCheck}
+use app.release.candidate_authority.{load_candidate_status, plan_persisted_candidate_promotion}
+use app.release.support_policy.{parse_support_policy, check_single_job_coverage}
+use app.release.windows_local_artifacts.{windows_rc1_artifact_names, check_windows_rc1_checksum_records}
+use app.devhub.version_manifest.{VersionManifest, parse_version_manifest}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.release_sidecar.{PackageReleaseSidecarBinding, decode_package_release_sidecar, PACKAGE_RELEASE_SIDECAR_MAX_BYTES}
+use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
+use std.common.crypto.sha256.{sha256_stream_v1_new}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.nogc_sync_mut.io.file_ops.{file_hash_sha256, file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_open, retained_file_read_at, retained_file_identity_unchanged}
+
+pub val WINDOWS_RC1_PACKAGE_NAME = "simple-1.0.0-rc.1-phase4-x86_64-pc-windows-msvc-release.spk"
+pub val WINDOWS_RC1_SIDECAR_NAME = "simple-1.0.0-rc.1-phase4-x86_64-pc-windows-msvc-release.spk.release.sdn"
+
+pub struct WindowsRc1PackageFileEvidence:
+    sha256: text
+    @allow(primitive_api) # reason: exact retained artifact byte length checked against the admitted release sidecar
+    length: i64
+
+pub fn windows_rc1_package_artifact_names() -> [text]:
+    var names = windows_rc1_artifact_names()
+    names.push(WINDOWS_RC1_PACKAGE_NAME)
+    names.push(WINDOWS_RC1_SIDECAR_NAME)
+    names
+
+fn _package_check(validity: Result<(), text>) -> ReleaseCheck:
+    match validity:
+        case Ok(_): ReleaseCheck(valid: true, reason: "")
+        case Err(reason): ReleaseCheck(valid: false, reason: reason)
+
+pub fn check_windows_rc1_package_checksum_records(manifest: text, digests: [text]) -> ReleaseCheck:
+    _package_check(_check_package_records(manifest, digests))
+
+fn _check_package_records(manifest: text, digests: [text]) -> Result<(), text>:
+    val names = windows_rc1_package_artifact_names()
+    val rows = manifest.split("\n")
+    if digests.len() != 8 or rows.len() != 9:
+        return Err("Windows RC1 package profile requires exactly eight ordered checksum records")
+    if rows[8] != "":
+        return Err("Windows RC1 package profile requires exactly eight ordered checksum records")
+    var legacy_source = ""
+    var legacy_digests: [text] = []
+    for index in 0..6:
+        legacy_source = legacy_source + rows[index] + "\n"
+        legacy_digests.push(digests[index])
+    val legacy = check_windows_rc1_checksum_records(legacy_source, legacy_digests)
+    if not legacy.valid: return Err(legacy.reason)
+    for index in 6..8:
+        if not sha256_lower_hex_valid(digests[index]) or rows[index] != digests[index] + "  " + names[index]:
+            return Err("Windows RC1 package checksum records differ from the selected artifact bytes")
+    Ok(())
+
+# Binding-only pure seam for focused regressions. It does not establish that the
+# supplied bytes, version model or file evidence were admitted or runtime-tested.
+pub fn check_windows_rc1_package_sidecar_bytes(data: [u8], sidecar_sha256: text,
+        archive: WindowsRc1PackageFileEvidence, version: VersionManifest) -> ReleaseCheck:
+    _package_check(_check_package_sidecar(data, sidecar_sha256, archive, version))
+
+fn _check_package_sidecar(data: [u8], sidecar_sha256: text,
+        archive: WindowsRc1PackageFileEvidence, version: VersionManifest) -> Result<(), text>:
+    if not version.valid or version.schema != "simple-release-version/1" or version.product != "simple" or
+            version.semver != "1.0.0-rc.1" or version.channel != "rc" or
+            version.package_format < 1 or version.compiler_abi < 0:
+        return Err("Windows RC1 package requires the canonical RC1 version and compatibility authority")
+    if not sha256_lower_hex_valid(archive.sha256) or archive.length < 18 or archive.length > 1099511627776:
+        return Err("Windows RC1 package archive evidence is invalid")
+    val identity = PackageDescriptorIdentity(registry: "simple.official", name: "@simple/compiler", version: version.semver, kind: "compiler")
+    val sidecar = decode_package_release_sidecar(data,
+        PackageReleaseSidecarBinding(identity: identity, sha256: sidecar_sha256, length: data.len()))?
+    if sidecar.artifacts.candidates.len() != 1:
+        return Err("Windows RC1 package sidecar must describe exactly its admitted Windows artifact")
+    val artifact = sidecar.artifacts.candidates[0]
+    if artifact.sha256 != archive.sha256 or artifact.length != archive.length:
+        return Err("Windows RC1 package sidecar differs from the admitted archive digest or length")
+    val variant = artifact.variant
+    if variant.role != "distribution" or variant.host != "x86_64-pc-windows-msvc" or variant.profile != "release" or
+            variant.package_epoch != version.package_format:
+        return Err("Windows RC1 package sidecar variant differs from the selected release profile")
+    match variant.compiler_abi:
+        case Some(value):
+            if value != version.compiler_abi: return Err("Windows RC1 package compiler ABI differs from version authority")
+        case None: return Err("Windows RC1 package sidecar requires the canonical compiler ABI")
+    match variant.cpu_baseline:
+        case Some(value):
+            if value != "x86_64": return Err("Windows RC1 package CPU baseline differs from its profile")
+        case None: return Err("Windows RC1 package requires an explicit x86_64 CPU baseline")
+    if variant.libc.? or variant.minimum_libc.? or variant.runtime_abi.? or variant.plugin_abi.?:
+        return Err("Windows RC1 package sidecar contains an unselected compatibility dimension")
+    match variant.phase:
+        case Some(phase):
+            if phase.schema != "simple-bootstrap-phase/1" or phase.number != 4:
+                return Err("Windows RC1 package requires the selected Phase4 schema and phase")
+        case None: return Err("Windows RC1 package sidecar requires Phase4")
+    Ok(())
+
+@allow(primitive_api) # reason: immutable candidate attempt number preserves existing persisted release lookup protocol
+pub fn check_windows_rc1_packaged_local_artifacts(root: text, version: text, attempt: i64,
+        state_digest: text, target: text, artifact_dir: text) -> ReleaseCheck:
+    _package_check(_check_packaged_local_artifacts(root, version, attempt, state_digest, target, artifact_dir))
+
+@allow(primitive_api) # reason: exact persisted candidate attempt counter, not new admission authority
+fn _check_packaged_local_artifacts(root: text, version: text, attempt: i64,
+        state_digest: text, target: text, artifact_dir: text) -> Result<(), text>:
+    if version != "1.0.0-rc.1" or target != "x86_64-pc-windows-msvc" or artifact_dir == "":
+        return Err("Windows RC1 package profile requires RC1, Windows MSVC and an artifact directory")
+    val promotion = plan_persisted_candidate_promotion(root, version, attempt, state_digest)
+    if not promotion.valid: return Err(promotion.reason)
+    val status = load_candidate_status(root, version, attempt)
+    if not status.valid or not status.admission_present or status.state_digest != state_digest:
+        return Err("Windows RC1 persisted admission changed during package preflight")
+    val support_path = root + "/release/support.sdn"
+    val support_bytes = file_read_regular_no_follow_bounded_bytes(support_path, 1048576)?
+    if package_bytes_sha256(support_bytes)? != status.admission.support_manifest_sha256:
+        return Err("Windows RC1 support policy differs from admitted policy")
+    val policy = parse_support_policy(validated_utf8_bytes_to_text_linear(support_bytes)?)
+    val coverage = check_single_job_coverage(policy, "rc", target)
+    if coverage != "": return Err(coverage)
+    val manifest_path = artifact_dir + "/artifacts.sha256"
+    val checksum_bytes = file_read_regular_no_follow_bounded_bytes(manifest_path, 16384)?
+    if package_bytes_sha256(checksum_bytes)? != status.admission.artifact_manifest_sha256:
+        return Err("Windows RC1 package manifest differs from persisted admission")
+    val checksum_source = validated_utf8_bytes_to_text_linear(checksum_bytes)?
+    var digests: [text] = []
+    for name in windows_rc1_artifact_names():
+        match file_hash_sha256(artifact_dir + "/" + name):
+            case Some(value): digests.push(value)
+            case None: return Err("Windows RC1 required artifact could not be hashed: " + name)
+    val archive = _observe_package_file(artifact_dir + "/" + WINDOWS_RC1_PACKAGE_NAME)?
+    digests.push(archive.sha256)
+    val sidecar = file_read_regular_no_follow_bounded_bytes(artifact_dir + "/" + WINDOWS_RC1_SIDECAR_NAME, PACKAGE_RELEASE_SIDECAR_MAX_BYTES)?
+    val sidecar_sha256 = package_bytes_sha256(sidecar)?
+    digests.push(sidecar_sha256)
+    _check_package_records(checksum_source, digests)?
+    if digests[3] != status.admission.support_manifest_sha256:
+        return Err("Windows RC1 packaged support policy differs from admission")
+    match file_hash_sha256(artifact_dir + "/qualification.json"):
+        case Some(value):
+            if value != status.admission.qualification_receipt_sha256:
+                return Err("Windows RC1 qualification receipt differs from admission")
+        case None: return Err("Windows RC1 qualification receipt could not be hashed")
+    # Read, hash and parse the SAME bounded version bytes through the existing
+    # version parser used by release.version_authority.load_repository_version.
+    val version_bytes = file_read_regular_no_follow_bounded_bytes(root + "/release/version.sdn", 1048576)?
+    if package_bytes_sha256(version_bytes)? != status.admission.version_manifest_sha256:
+        return Err("Windows RC1 version authority differs from persisted admission")
+    val manifest = parse_version_manifest(validated_utf8_bytes_to_text_linear(version_bytes)?)
+    _check_package_sidecar(sidecar, sidecar_sha256, archive, manifest)?
+    val final_plan = plan_persisted_candidate_promotion(root, version, attempt, state_digest)
+    if not final_plan.valid: return Err(final_plan.reason)
+    Ok(())
+
+fn _observe_package_file(path: text) -> Result<WindowsRc1PackageFileEvidence, text>:
+    var owner = retained_file_open(path, 1099511627776u64, false)?
+    val observed = _hash_package_file(owner)
+    if not owner.close(): return Err("Cannot close the retained Windows package archive")
+    observed
+
+fn _hash_package_file(owner: RetainedFile) -> Result<WindowsRc1PackageFileEvidence, text>:
+    if owner.size < 18u64: return Err("Windows package archive is empty or truncated")
+    var hash = sha256_stream_v1_new()
+    var offset = 0u64
+    while offset < owner.size:
+        val remaining = owner.size - offset
+        val count = if remaining < 65536u64: remaining as i64 else: 65536
+        val bytes = retained_file_read_at(owner, offset, count)?
+        if bytes.len() != count or not hash.update(bytes): return Err("Cannot hash retained Windows package archive")
+        offset = offset + (count as u64)
+    retained_file_identity_unchanged(owner)?
+    match hash.finish_hex():
+        case Some(value): Ok(WindowsRc1PackageFileEvidence(sha256: value, length: owner.size as i64))
+        case None: Err("Cannot finalize Windows package archive SHA-256")
+
+export windows_rc1_package_artifact_names, check_windows_rc1_package_checksum_records
+export check_windows_rc1_package_sidecar_bytes, check_windows_rc1_packaged_local_artifacts

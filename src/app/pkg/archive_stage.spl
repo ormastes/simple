@@ -1,0 +1,96 @@
+# Materialize archive bytes into a fresh private staging directory. A staged
+# tree needs a fresh policy check before activation.
+use app.pkg.archive.{PackageArchiveLimits, decode_verified_package_archive}
+use app.pkg.archive_descriptor.{validate_package_archive_descriptor}
+use app.pkg.archive_host.{PackageArchiveHost, require_package_variant_host}
+use app.pkg.archive_integrity.{package_bytes_sha256, verified_package_payload_digests}
+use app.pkg.archive_paths.{validate_package_archive_paths}
+use app.pkg.archive_selection.{PackageArchiveSelection}
+use app.pkg.registry_install.{PackageRegistryInstallPlan}
+use app.pkg.registry_policy.{PackageInstallPolicyContext, require_registry_install_policy}
+use std.common.archive.ustar.{UstarFile}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{StagedFileMode, secure_temp_dir, file_write_bytes_under_root, file_read_under_root_bytes,
+    file_apply_staged_mode_under_root}
+
+pub struct StagedPackageMember:
+    path: text
+    sha256: text
+    @allow(primitive_api) # reason: exact USTAR mode bits are retained as requested-mode receipt evidence before host permission application
+    requested_mode: i64
+    applied_mode: StagedFileMode
+    @allow(primitive_api) # reason: exact extracted file byte length is retained in the generation receipt integrity inventory
+    size: i64
+
+pub struct StagedPackageArchive:
+    root: text
+    archive_sha256: text
+    members: [StagedPackageMember]
+
+@allow(primitive_api) # reason: UTC Unix seconds cross the signed-policy expiry boundary immediately before staging untrusted archive bytes
+pub fn stage_registry_install_plan(data: [u8], plan: PackageRegistryInstallPlan, limits: PackageArchiveLimits,
+        host: PackageArchiveHost, now_unix_seconds: i64, owned_parent: text) -> Result<StagedPackageArchive, text>:
+    val prior = plan.policy_context
+    if now_unix_seconds < prior.now_unix_seconds:
+        return Err("Registry install clock moved backwards since package planning")
+    val current = PackageInstallPolicyContext(policy: prior.policy, release: prior.release, now_unix_seconds: now_unix_seconds)
+    stage_verified_package_archive(data, plan.selection, limits, host, current, owned_parent)
+
+fn stage_verified_package_archive(data: [u8], selection: PackageArchiveSelection, limits: PackageArchiveLimits,
+        host: PackageArchiveHost, policy: PackageInstallPolicyContext, owned_parent: text) -> Result<StagedPackageArchive, text>:
+    val artifact = selection.artifact
+    require_package_variant_host(artifact.variant, host)?
+    if data.len() != artifact.length:
+        return Err("Package archive length differs from the selected artifact")
+    require_registry_install_policy(selection, policy)?
+    val files = decode_verified_package_archive(data, artifact.sha256, limits)?
+    validate_package_archive_descriptor(files, selection.identity, artifact.variant)?
+    val payload_digests = verified_package_payload_digests(files)?
+    val stage = stage_package_members(files, owned_parent, payload_digests)?
+    Ok(StagedPackageArchive(root: stage.root, archive_sha256: artifact.sha256, members: stage.members))
+
+struct PackageMemberStage:
+    root: text
+    members: [StagedPackageMember]
+
+# Host I/O seam shared by archive staging and its filesystem fixture.
+fn stage_package_members(files: [UstarFile], owned_parent: text,
+        payload_digests: [text] = []) -> Result<PackageMemberStage, text>:
+    validate_package_archive_paths(files)?
+    if payload_digests.len() != 0 and payload_digests.len() != files.len() - 2:
+        return Err("Package staging digests do not match the archive inventory")
+    if not dir_is_real_no_follow(owned_parent):
+        return Err("Package stage parent must be an owned real directory")
+    val stage_root = secure_temp_dir(owned_parent, ".simple-package-stage-")?
+    var members: [StagedPackageMember] = []
+    for index in 0..files.len():
+        val file = files[index]
+        val relative = file.path
+        if not file_write_bytes_under_root(stage_root, relative, file.data):
+            return Err("Package staging write failed for '{relative}'; retained stage: {stage_root}")
+        val size = file.data.len() as i64
+        val read_limit = if size == 0: 1 else: size
+        val observed = match file_read_under_root_bytes(stage_root, relative, read_limit):
+            case Ok(bytes): bytes
+            case Err(reason):
+                return Err("Package staging readback failed for '{relative}': {reason}; retained stage: {stage_root}")
+        if not _package_stage_bytes_equal(file.data, observed):
+            return Err("Package staging readback differs for '{relative}'; retained stage: {stage_root}")
+        val applied_mode = match file_apply_staged_mode_under_root(stage_root, relative, file.mode):
+            case Ok(mode): mode
+            case Err(reason):
+                return Err("Package staging mode failed for '{relative}': {reason}; retained stage: {stage_root}")
+        val digest = if index >= 2 and payload_digests.len() != 0: payload_digests[index - 2] else: package_bytes_sha256(observed)?
+        members.push(StagedPackageMember(path: relative, sha256: digest,
+            requested_mode: file.mode, applied_mode: applied_mode, size: size))
+    Ok(PackageMemberStage(root: stage_root, members: members))
+
+fn _package_stage_bytes_equal(expected: [u8], observed: [u8]) -> bool:
+    if expected.len() != observed.len():
+        return false
+    var index = 0
+    while index < expected.len():
+        if expected[index] != observed[index]:
+            return false
+        index = index + 1
+    true

@@ -1624,6 +1624,10 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("native_http_send", &[I64, I64], &[I64, I64]),
     // Lossless runtime-value tuple: status, reason, raw headers, body bytes, transport error.
     RuntimeFuncSpec::new("rt_http_request_v2", &[I64, I64, I64, I64, I64], &[I64]),
+    // Retained WinHTTP stream: raw tuple carriers, unboxed scalar lease/counts.
+    RuntimeFuncSpec::new("rt_win_https_stream_open_v1", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_win_https_stream_read_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_win_https_stream_close_v1", &[I64], &[I8]),
     // =========================================================================
     // Coverage instrumentation operations
     // =========================================================================
@@ -2324,6 +2328,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_dir_sync", &[I64, I64], &[I8]),                  // dir path -> bool (fsync the directory)
     RuntimeFuncSpec::new("rt_file_read_under_root_bytes", &[I64, I64, I64, I64, I64], &[I64]), // root_ptr, root_len, rel_ptr, rel_len, max_bytes -> RuntimeValue ([u8])
     RuntimeFuncSpec::new("rt_file_write_under_root_bytes", &[I64, I64, I64], &[I8]), // root/rel/data RuntimeValues -> bool
+    RuntimeFuncSpec::new("rt_file_apply_under_root_mode_tagged_v1", &[I64, I64, I64], &[I64]), // root/rel RuntimeValues + mode -> same receipt
     RuntimeFuncSpec::new("rt_file_create_excl", &[I64, I64, I64, I64], &[I8]), // path, content -> bool (O_EXCL)
     // Descriptor-pinned file views use tagged text values for root/path; they
     // are deliberately not part of the legacy ptr/len text-argument map.
@@ -2904,6 +2909,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_privspawn_run_v1", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_privspawn_free_v1", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_privspawn_wait_v1", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_file_open_under_root_read_v1", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_retained_private_credential_open_v1", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_retained_private_credential_state_v1", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_retained_private_credential_error_v1", &[I64], &[I64]),

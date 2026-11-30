@@ -1,0 +1,47 @@
+use std.spec.*
+use app.pkg.archive.{PackageArchiveLimits, decode_verified_package_archive}
+use app.pkg.archive_integrity.{package_bytes_sha256, package_members_with_integrity, validate_package_archive_integrity}
+use app.pkg.archive_stream_writer.{PackageStoredArchiveWriterV1, PackageStoredArchiveReceiptV1}
+use std.common.archive.ustar.{UstarFile, UstarEntryHeader}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.simd_scan.{scalar_bytes_equal}
+
+fn stored_archive_fixture_limits() -> PackageArchiveLimits:
+    PackageArchiveLimits(compressed_bytes: 16384, expanded_bytes: 16384, files: 4)
+
+fn encode_stored_archive_fixture(files: [UstarFile], fragmented: bool) -> Result<([u8], PackageStoredArchiveReceiptV1), text>:
+    var writer: PackageStoredArchiveWriterV1 = PackageStoredArchiveWriterV1.create(stored_archive_fixture_limits())?
+    var output = writer.start()?
+    for file in files:
+        output = output + writer.begin_entry(UstarEntryHeader(path: file.path, mode: file.mode, size: file.data.len()))?
+        if fragmented:
+            for byte in file.data: output = output + writer.append([byte])?
+        else:
+            output = output + writer.append(file.data)?
+        output = output + writer.end_entry()?
+    val end = writer.finish()?
+    output = output + end.before_footer
+    output = output + end.final_chunk
+    Ok((output, end.receipt))
+
+describe "stored-gzip package archive producer":
+    it "emits exact deterministic bytes and a complete verified archive on different input splits":
+        val files = package_members_with_integrity([
+            UstarFile(path: "metadata/package.sdn", mode: 420, data: text_to_bytes_linear("schema: package-fixture\n")),
+            UstarFile(path: "lib/payload.bin", mode: 493, data: [0u8, 128u8, 255u8])]).unwrap()
+        val whole = encode_stored_archive_fixture(files, false).unwrap()
+        val split = encode_stored_archive_fixture(files, true).unwrap()
+        expect(whole.0.len()).to_equal(split.0.len())
+        expect(scalar_bytes_equal(whole.0, 0, split.0, 0, whole.0.len())).to_equal(true)
+        expect(whole.1).to_equal(split.1)
+        expect(whole.1.length).to_equal(whole.0.len())
+        expect(whole.1.sha256).to_equal(package_bytes_sha256(whole.0).unwrap())
+        val decoded = decode_verified_package_archive(whole.0, whole.1.sha256, stored_archive_fixture_limits()).unwrap()
+        expect(validate_package_archive_integrity(decoded).is_ok()).to_equal(true)
+        expect(decoded[2].data).to_equal([0u8, 128u8, 255u8])
+
+    it "refuses a payload before metadata and withholds a completed receipt after refusal":
+        var writer: PackageStoredArchiveWriterV1 = PackageStoredArchiveWriterV1.create(stored_archive_fixture_limits()).unwrap()
+        expect(writer.start().unwrap().len()).to_equal(10)
+        expect(writer.begin_entry(UstarEntryHeader(path: "lib/payload.bin", mode: 420, size: 1)).is_err()).to_equal(true)
+        expect(writer.finish().is_err()).to_equal(true)
