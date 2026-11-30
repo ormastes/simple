@@ -140,7 +140,14 @@ and package epoch, explicit supported CPU baseline and ABI evidence when
 required, and a numeric libc version that meets the specified minimum.
 `package_archive_host_probe.spl` passed on rc.71 for the version boundary,
 malformed version, and missing CPU/ABI evidence. Actual host evidence
-collection, registry-side selection, and installation are still open.
+collection and installation are still open.
+
+An exact release record can now be passed to the variant selector. It matches
+the requested role, profile and phase, filters incompatible hosts, prefers the
+host's highest available CPU baseline, and rejects a tie. Staging consumes the
+selected release identity, variant, SHA-256 and byte length together. The rc.71
+selection probe passed selection and wrong-length refusal before hashing.
+Authenticating and decoding registry metadata into release records remains open.
 
 The writer now generates `metadata/integrity.sdn` from the payload, and staging
 requires the exact same member set and per-file SHA-256 digests before writing

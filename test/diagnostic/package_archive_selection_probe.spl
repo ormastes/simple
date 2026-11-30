@@ -1,0 +1,61 @@
+use app.pkg.archive.{PackageArchiveLimits}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorPhase, PackageDescriptorVariant}
+use app.pkg.archive_host.{PackageArchiveHost}
+use app.pkg.archive_selection.{PackageArchiveCandidate, PackageArchiveRequest, select_package_archive}
+use app.pkg.archive_stage.{stage_verified_package_archive}
+
+fn main() -> i64:
+    val host = PackageArchiveHost(triple: "x86_64-pc-windows-msvc", cpu_baselines: ["x86-64-v2", "x86-64"],
+        libc: None, libc_version: None, package_epoch: 3, compiler_abi: Some(7), runtime_abi: None, plugin_abi: None)
+    val identity = PackageDescriptorIdentity(registry: "simple.official", name: "@simple/compiler", version: "1.0.0-rc.1", kind: "compiler")
+    val request = PackageArchiveRequest(role: "distribution", profile: "release", phase: Some(_probe_phase(4)))
+    val digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    val generic = _probe_artifact(host.triple, None, 4, digest)
+    val incompatible = _probe_artifact("x86_64-pc-windows-gnu", Some("x86-64-v2"), 4, digest)
+    val earlier_phase = _probe_artifact(host.triple, Some("x86-64-v2"), 3, digest)
+    val preferred = _probe_artifact(host.triple, Some("x86-64-v2"), 4, digest)
+    val picked = match select_package_archive(identity, [generic, earlier_phase, incompatible, preferred], request, host):
+        case Ok(selection): selection
+        case Err(reason):
+            print "FAIL expected a selected archive: {reason}"
+            return 1
+    if (picked.artifact.variant.cpu_baseline ?? "") != "x86-64-v2" or picked.artifact.sha256 != digest or picked.artifact.length != 128:
+        print "FAIL selected archive differs from its release record"
+        return 1
+    if not _expect_selection_refusal(identity, [generic, preferred, preferred], request, host, "Multiple compatible"):
+        return 1
+    if not _expect_selection_refusal(identity, [incompatible, earlier_phase], request, host, "No compatible"):
+        return 1
+    if not _expect_selection_refusal(identity, [_probe_artifact(host.triple, None, 4, "")], request, host, "valid digest"):
+        return 1
+    print "PASS variant selection filters host and phase, prefers a supported CPU baseline, and rejects ties"
+    val limits = PackageArchiveLimits(compressed_bytes: 4096, expanded_bytes: 4096, files: 10)
+    match stage_verified_package_archive([0u8], picked, limits, host, ""):
+        case Ok(_):
+            print "FAIL staging accepted a body shorter than the selected artifact"
+            return 1
+        case Err(reason):
+            if not reason.contains("length differs"):
+                print "FAIL staging should reject archive length before hashing: {reason}"
+                return 1
+    print "PASS staging enforces selected artifact length before hashing"
+    0
+
+fn _probe_phase(number: i64) -> PackageDescriptorPhase:
+    PackageDescriptorPhase(schema: "simple-bootstrap-phase/1", number: number)
+
+fn _probe_artifact(triple: text, baseline: text?, phase: i64, digest: text) -> PackageArchiveCandidate:
+    val variant = PackageDescriptorVariant(role: "distribution", host: triple, profile: "release", package_epoch: 3,
+        cpu_baseline: baseline, libc: None, minimum_libc: None, compiler_abi: Some(7), runtime_abi: None, plugin_abi: None,
+        phase: Some(_probe_phase(phase)))
+    PackageArchiveCandidate(variant: variant, sha256: digest, length: 128)
+
+fn _expect_selection_refusal(identity: PackageDescriptorIdentity, candidates: [PackageArchiveCandidate],
+        request: PackageArchiveRequest, host: PackageArchiveHost, diagnostic: text) -> bool:
+    match select_package_archive(identity, candidates, request, host):
+        case Ok(_): print "FAIL expected rejected selection: {diagnostic}"
+        case Err(reason):
+            if reason.contains(diagnostic):
+                return true
+            print "FAIL unexpected selection verdict: {reason}"
+    false

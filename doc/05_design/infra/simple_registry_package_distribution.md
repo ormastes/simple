@@ -309,6 +309,13 @@ profile/role/accelerator from default payload. Evidence is native, emulated,
 build-only or untested; policy decides support. Source-only packages still declare
 target dependencies. Mobile/web distribution retains vendor signing/store rules.
 
+For an exact admitted release, select the requested role, profile, and compiler
+phase. Filter candidates against the host triple and verified CPU/libc/ABI
+capabilities. Prefer explicitly supported CPU baselines in host preference
+order, with generic artifacts last. Equal-priority candidates fail selection
+with an ambiguity error. Carry the exact identity,
+variant, SHA-256, and byte length from selection through staging.
+
 Generate asset names from records, e.g.
 `simple-1.0.0-rc.1-phase4-x86_64-pc-windows-msvc-release.spk` and
 `simple-mcp-1.0.0-rc.1-stage5-x86_64-unknown-linux-gnu-release.spk`; filenames do
