@@ -579,7 +579,7 @@ predicate calls per char; zero-iteration baseline 0.11 s.
 | variant | CPU s (3 alternating runs) |
 |---|---|
 | current `space` + `alpha` | 8.14 / 8.50 / 7.98 |
-| `space` = `ch == 32 or (ch >= 9 and ch <= 13)`, `alpha` = `(ch | 32)` in 97..122 | 9.14 / 8.81 / 8.59 |
+| `space` = `ch == 32 or (ch >= 9 and ch <= 13)`, `alpha` = `(ch \| 32)` in 97..122 | 9.14 / 8.81 / 8.59 |
 | current (second set) | 8.03 / 9.09 / 8.39 |
 | `space` rewrite only | 8.08 / 10.48 / 8.33 |
 
