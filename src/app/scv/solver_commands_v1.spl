@@ -1,0 +1,577 @@
+# Registered solver and durable conflict-store CLI owner.
+# All results carry publication_authorized: false and fail closed on missing
+# provider lock pins or invalid input bindings.
+
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.strict_types_v1.{sdn_strict_limits_v1}
+use std.common.crypto.sha256.{sha256_u8_hex, sha256_text}
+use app.io.mod.{file_exists, file_read_regular_no_follow_bounded, file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_list, is_dir}
+use std.scv.solver_contract_v1.{
+    SolveBindingV1, SolveRequestV1, SolverHostPolicyV1, SolveResultV1, SolverConflictV1,
+    ParserProvider, DomainModelProvider, SolverProvider, Publisher
+}
+use std.scv.solver_host_v1.{solver_builtin_ids_v1}
+use std.scv.solver_provider_registry_v1.{
+    SolverProviderArtifactV1,
+    solver_provider_registry_load_budgeted_v1
+}
+use std.scv.solver_source_v1.{
+    SourceFileV1, SourceMergeInputV1,
+    source_file_digest_v1, source_operations_digest_v1
+}
+use std.scv.solver_simple_v1.{SourceSimpleMergeInputV1, source_simple_operations_digest_v1}
+use std.scv.solver_registered_host_v1.{
+    solve_registered_source_v1, solve_registered_simple_source_v1,
+    solve_registered_db_schema_v1, solve_registered_db_rows_v1,
+    solve_registered_config_v1, solve_registered_config_validated_v1,
+    solve_registered_validated_v1
+}
+use std.scv.solver_conflict_store_v1.{
+    scv_conflict_binding_key_v1, scv_conflict_store_save_v1,
+    scv_conflict_store_save_bound_v1, scv_conflict_store_load_v1,
+    scv_conflict_resolve_v1, scv_conflict_reuse_guarded_v1
+}
+use std.scv.db_snapshot.{db_snapshot_decode, db_snapshot_encode}
+use std.scv.db_patch_codec.{db_patch_decode, db_patch_encode}
+use std.scv.db_policy_codec.{db_policy_decode, db_policy_digest}
+use std.scv.db_schema_identity_v2.{
+    DbSchemaV2, DbColumnDefinitionV2, DbDefaultRuleV2
+}
+use std.scv.db_schema_codec_v2.{db_schema_seal_v2}
+use std.scv.solver_db_adapters_v1.{solver_db_schema_model_id_v1}
+use std.scv.distributed_identity.{ActorIncarnation, EntityUid}
+use std.scv.scv_config_fields_v1.{
+    scv_config_dict_v1, scv_config_text_v1, scv_config_bool_v1, scv_config_int_v1
+}
+
+val SOLVER_CLI_MAX_FILE_BYTES_V1: i64 = 16777216
+
+@allow(primitive_api)  # Solver command exit code result struct
+pub struct ScvSolverCommandResultV1:
+    exit_code: i64
+    output: text
+
+pub fn scv_solver_command_help_v1() -> text:
+    "scv solve <source|simple|config|db-schema|db-rows|conflicts|resolve> [options]"
+
+fn _solver_result_v1(code: i64, subcmd: text, status: text, detail: text,
+        result_key: text = "", validation_status: text = "",
+        execution_status: text = "unqualified-builtin-execution") -> ScvSolverCommandResultV1:
+    val fields: Dict<text, SdnValue> = {
+        "schema_version": SdnValue.Int(1),
+        "command": SdnValue.String("scv.solve." + subcmd),
+        "status": SdnValue.String(status),
+        "detail": SdnValue.String(detail),
+        "deterministic_result_key": SdnValue.String(result_key),
+        "validation_status": SdnValue.String(validation_status),
+        "execution_status": SdnValue.String(execution_status),
+        "publication_authorized": SdnValue.Bool(false)
+    }
+    ScvSolverCommandResultV1(exit_code: code,
+        output: sdn_encode_canonical(SdnValue.Dict(fields)))
+
+fn _solver_status_exit_code_v1(status: text) -> i64:
+    if status == "proposed" or status == "reused":
+        0
+    else:
+        1
+
+fn _solver_find_lock_digest_v1(providers: [SolverProviderArtifactV1], provider_id: text) -> text:
+    for p in providers:
+        if p.provider_id == provider_id:
+            return p.lock_digest
+    ""
+
+fn _solver_resolve_locks_v1(root: text, lock_sha256: text, domain: text,
+        parser_lock: text, model_lock: text, solver_lock: text,
+        work_budget: i64, mem_budget: i64) -> (text, text, text):
+    var p_lock = parser_lock
+    var m_lock = model_lock
+    var s_lock = solver_lock
+    if lock_sha256 != "" and (p_lock == "" or m_lock == "" or s_lock == ""):
+        match solver_provider_registry_load_budgeted_v1(root, lock_sha256, sdn_strict_limits_v1(), mem_budget, work_budget):
+            case Ok(reg):
+                val ids = solver_builtin_ids_v1(domain)
+                if ids.len() == 3:
+                    if p_lock == "": p_lock = _solver_find_lock_digest_v1(reg.providers, ids[0])
+                    if m_lock == "": m_lock = _solver_find_lock_digest_v1(reg.providers, ids[1])
+                    if s_lock == "": s_lock = _solver_find_lock_digest_v1(reg.providers, ids[2])
+            case Err(_): ()
+    (p_lock, m_lock, s_lock)
+
+fn _solver_build_req_policy_v1(request_id: text, repository: text, namespace: text,
+        domain: text, base_rev: text, left_rev: text, right_rev: text,
+        base_id: text, left_id: text, right_id: text, expected_root: text,
+        schema_rev: text, policy_rev: text, id_map_rev: text,
+        p_lock: text, m_lock: text, s_lock: text, cfg_digest: text,
+        ops_digest: text, work_budget: i64, mem_budget: i64) -> (SolveRequestV1, SolverHostPolicyV1):
+    val binding = SolveBindingV1(
+        repository: repository,
+        namespace: namespace,
+        domain: domain,
+        base_revision: base_rev,
+        left_revision: left_rev,
+        right_revision: right_rev,
+        base_model_id: base_id,
+        left_model_id: left_id,
+        right_model_id: right_id,
+        expected_root: expected_root,
+        schema_revision: schema_rev,
+        policy_revision: policy_rev,
+        routing_revision: "route-v1",
+        identity_map_revision: id_map_rev,
+        parser_lock_digest: p_lock,
+        solver_lock_digest: s_lock,
+        profile_digest: "profile-v1",
+        configuration_digest: cfg_digest,
+        operation_bundle_digest: ops_digest,
+        authorization_scope: "solve-cli"
+    )
+    val ids = solver_builtin_ids_v1(domain)
+    val p_id = if ids.len() == 3: ids[0] else: "unavailable"
+    val m_id = if ids.len() == 3: ids[1] else: "unavailable"
+    val s_id = if ids.len() == 3: ids[2] else: "unavailable"
+    val policy = SolverHostPolicyV1(
+        expected: binding,
+        parser: ParserProvider(provider_id: p_id, lock_digest: p_lock),
+        model: DomainModelProvider(provider_id: m_id, lock_digest: m_lock),
+        solver: SolverProvider(provider_id: s_id, lock_digest: s_lock),
+        validators: [],
+        publisher: Publisher(provider_id: "unavailable", lock_digest: "")
+    )
+    val request = SolveRequestV1(
+        request_id: request_id,
+        binding: binding,
+        logical_work_budget: work_budget,
+        memory_budget: mem_budget,
+        cancelled: false
+    )
+    (request, policy)
+
+fn _solver_parse_common_flags_v1(args: [text], start: i64) -> Result<(Dict<text, text>, Dict<text, bool>), text>:
+    var values: Dict<text, text> = {}
+    var flags: Dict<text, bool> = {}
+    val valued = [
+        "--base", "--left", "--right", "--base-sdn", "--left-sdn", "--right-sdn",
+        "--lock-sha256", "--policy-revision", "--parser-lock", "--model-lock",
+        "--solver-lock", "--request-id", "--repository", "--namespace",
+        "--domain", "--file-uid", "--path", "--identity-map-revision",
+        "--work-budget", "--memory-budget", "--out", "--state", "--patch",
+        "--policy", "--policy-pin", "--key", "--resolution-root", "--resolver",
+        "--code", "--subject"
+    ]
+    val bool_flags = ["--validate", "--save-conflicts", "--reuse-conflicts", "--save"]
+    var i = start
+    while i < args.len():
+        val arg = args[i]
+        if bool_flags.contains(arg):
+            flags[arg] = true
+            i = i + 1
+        elif valued.contains(arg) and not values.contains_key(arg) and i + 1 < args.len():
+            values[arg] = args[i + 1]
+            i = i + 2
+        else:
+            return Err("Unknown, missing, or duplicate solver argument: " + arg)
+    Ok((values, flags))
+
+fn _solver_save_conflicts_v1(root: text, request: SolveRequestV1, conflicts: [SolverConflictV1], policy_rev: text) -> [text]:
+    var saved: [text] = []
+    for c in conflicts:
+        saved.push(scv_conflict_store_save_bound_v1(root, request, c, "", policy_rev))
+    saved
+
+fn _solver_format_conflicts_v1(conflicts: [SolverConflictV1]) -> text:
+    var parts: [text] = []
+    for c in conflicts:
+        parts.push(c.code + ":" + c.subject)
+    parts.join(";")
+
+fn _solve_config_cmd_v1(root: text, args: [text]) -> ScvSolverCommandResultV1:
+    val parsed = match _solver_parse_common_flags_v1(args, 1):
+        case Ok(v): v
+        case Err(msg): return _solver_result_v1(1, "config", "invalid_request", msg)
+    val (values, flags) = parsed
+    val base_sdn = if values.contains_key("--base-sdn"): values["--base-sdn"]
+        elif values.contains_key("--base"):
+            match file_read_regular_no_follow_bounded(values["--base"], SOLVER_CLI_MAX_FILE_BYTES_V1):
+                case Ok(t): t
+                case Err(e): return _solver_result_v1(1, "config", "input_rejected", "Cannot read --base: " + e)
+        else: return _solver_result_v1(1, "config", "invalid_request", "solve config requires --base or --base-sdn")
+    val left_sdn = if values.contains_key("--left-sdn"): values["--left-sdn"]
+        elif values.contains_key("--left"):
+            match file_read_regular_no_follow_bounded(values["--left"], SOLVER_CLI_MAX_FILE_BYTES_V1):
+                case Ok(t): t
+                case Err(e): return _solver_result_v1(1, "config", "input_rejected", "Cannot read --left: " + e)
+        else: base_sdn
+    val right_sdn = if values.contains_key("--right-sdn"): values["--right-sdn"]
+        elif values.contains_key("--right"):
+            match file_read_regular_no_follow_bounded(values["--right"], SOLVER_CLI_MAX_FILE_BYTES_V1):
+                case Ok(t): t
+                case Err(e): return _solver_result_v1(1, "config", "input_rejected", "Cannot read --right: " + e)
+        else: base_sdn
+    val lock_sha = values["--lock-sha256"] ?? ""
+    val domain = values["--domain"] ?? "config.sdn"
+    val policy_rev = values["--policy-revision"] ?? "policy-v1"
+    val work_budget = (values["--work-budget"] ?? "10000000").to_i64() ?? -1
+    val mem_budget = (values["--memory-budget"] ?? "10000000").to_i64() ?? -1
+    val (p_lock, m_lock, s_lock) = _solver_resolve_locks_v1(root, lock_sha, domain,
+        values["--parser-lock"] ?? "", values["--model-lock"] ?? "", values["--solver-lock"] ?? "",
+        work_budget, mem_budget)
+    val base_id = sha256_u8_hex(base_sdn.bytes())
+    val left_id = sha256_u8_hex(left_sdn.bytes())
+    val right_id = sha256_u8_hex(right_sdn.bytes())
+    val (request, policy) = _solver_build_req_policy_v1(
+        values["--request-id"] ?? "solve-config-1",
+        values["--repository"] ?? "local",
+        values["--namespace"] ?? "default",
+        domain, "base", "left", "right", base_id, left_id, right_id, base_id,
+        "scv-config-v1", policy_rev, "id-v1", p_lock, m_lock, s_lock,
+        base_id, "config-ops-v1", work_budget, mem_budget
+    )
+    if flags.contains_key("--reuse-conflicts"):
+        val reused = scv_conflict_reuse_guarded_v1(root, request, policy_rev)
+        if reused != "":
+            return _solver_result_v1(0, "config", "reused", "resolution_root=" + reused, "", "reused", "conflict-store-guarded-v1")
+    val solved = if flags.contains_key("--validate"):
+        solve_registered_config_validated_v1(root, lock_sha, request, policy, base_sdn, left_sdn, right_sdn, sdn_strict_limits_v1())
+    else:
+        solve_registered_config_v1(root, lock_sha, request, policy, base_sdn, left_sdn, right_sdn, sdn_strict_limits_v1())
+    if flags.contains_key("--save-conflicts") and solved.result.conflicts.len() > 0:
+        val _saved = _solver_save_conflicts_v1(root, request, solved.result.conflicts, policy_rev)
+    if values.contains_key("--out") and solved.candidate_sdn != "":
+        val _wrote = file_atomic_write(values["--out"], solved.candidate_sdn)
+    val detail = if solved.result.conflicts.len() > 0:
+        "conflicts=" + _solver_format_conflicts_v1(solved.result.conflicts)
+    elif solved.candidate_sdn != "":
+        "candidate_sha256=" + sha256_u8_hex(solved.candidate_sdn.bytes()) + " candidate_bytes=" + solved.candidate_sdn.byte_len().to_text()
+    else:
+        "status=" + solved.result.status
+    _solver_result_v1(_solver_status_exit_code_v1(solved.result.status), "config",
+        solved.result.status, detail, solved.result.deterministic_result_key,
+        solved.result.validation_status, solved.result.execution_status)
+
+fn _solve_source_like_cmd_v1(root: text, args: [text], simple_mode: bool) -> ScvSolverCommandResultV1:
+    val sub = if simple_mode: "simple" else: "source"
+    val domain = if simple_mode: "source.simple" else: "source.bytes"
+    val parsed = match _solver_parse_common_flags_v1(args, 1):
+        case Ok(v): v
+        case Err(msg): return _solver_result_v1(1, sub, "invalid_request", msg)
+    val (values, flags) = parsed
+    if not values.contains_key("--base") or not values.contains_key("--left") or not values.contains_key("--right"):
+        return _solver_result_v1(1, sub, "invalid_request", "solve {sub} requires --base <file> --left <file> --right <file>")
+    val base_bytes = match file_read_regular_no_follow_bounded_bytes(values["--base"], SOLVER_CLI_MAX_FILE_BYTES_V1):
+        case Ok(b): b
+        case Err(e): return _solver_result_v1(1, sub, "input_rejected", "Cannot read --base: " + e)
+    val left_bytes = match file_read_regular_no_follow_bounded_bytes(values["--left"], SOLVER_CLI_MAX_FILE_BYTES_V1):
+        case Ok(b): b
+        case Err(e): return _solver_result_v1(1, sub, "input_rejected", "Cannot read --left: " + e)
+    val right_bytes = match file_read_regular_no_follow_bounded_bytes(values["--right"], SOLVER_CLI_MAX_FILE_BYTES_V1):
+        case Ok(b): b
+        case Err(e): return _solver_result_v1(1, sub, "input_rejected", "Cannot read --right: " + e)
+    val file_uid = values["--file-uid"] ?? "file_cli_1"
+    val rel_path = values["--path"] ?? (if simple_mode: "src/target.spl" else: "target.txt")
+    val base_file = SourceFileV1(file_uid: file_uid, revision: "base-r1", path: rel_path, kind: "regular", mode: "0644", bytes: base_bytes)
+    val left_file = SourceFileV1(file_uid: file_uid, revision: "left-r2", path: rel_path, kind: "regular", mode: "0644", bytes: left_bytes)
+    val right_file = SourceFileV1(file_uid: file_uid, revision: "right-r2", path: rel_path, kind: "regular", mode: "0644", bytes: right_bytes)
+    val raw_input = SourceMergeInputV1(base: base_file, left: left_file, right: right_file, moves: [])
+    val lock_sha = values["--lock-sha256"] ?? ""
+    val policy_rev = values["--policy-revision"] ?? "policy-v1"
+    val id_map_rev = values["--identity-map-revision"] ?? "id-v1"
+    val work_budget = (values["--work-budget"] ?? "10000000").to_i64() ?? -1
+    val mem_budget = (values["--memory-budget"] ?? "10000000").to_i64() ?? -1
+    val (p_lock, m_lock, s_lock) = _solver_resolve_locks_v1(root, lock_sha, domain,
+        values["--parser-lock"] ?? "", values["--model-lock"] ?? "", values["--solver-lock"] ?? "",
+        work_budget, mem_budget)
+    val base_id = source_file_digest_v1(base_file)
+    val left_id = source_file_digest_v1(left_file)
+    val right_id = source_file_digest_v1(right_file)
+    val simple_input = SourceSimpleMergeInputV1(raw: raw_input, edits: [])
+    val ops_digest = if simple_mode: source_simple_operations_digest_v1(simple_input) else: source_operations_digest_v1([])
+    val schema_rev = if simple_mode: "simple-entity-edits-v1" else: "raw-bytes-v1"
+    val (request, policy) = _solver_build_req_policy_v1(
+        values["--request-id"] ?? "solve-{sub}-1",
+        values["--repository"] ?? "local",
+        values["--namespace"] ?? "default",
+        domain, base_file.revision, left_file.revision, right_file.revision,
+        base_id, left_id, right_id, base_id, schema_rev, policy_rev, id_map_rev,
+        p_lock, m_lock, s_lock, base_id, ops_digest, work_budget, mem_budget
+    )
+    var res = SolveResultV1(
+        request_id: request.request_id, status: "needs_inputs", candidate_root: None,
+        conflicts: [], required_checks: [], input_binding: request.binding,
+        input_binding_key: "", deterministic_result_key: "", logical_work: 0,
+        retained_input_bytes: 0, complete_proposal: false,
+        validation_status: "", execution_status: "unqualified-builtin-execution"
+    )
+    var candidate_text = ""
+    if simple_mode:
+        val solved = solve_registered_simple_source_v1(root, lock_sha, request, policy, simple_input, sdn_strict_limits_v1())
+        res = solved.result
+        if val cand = solved.candidate:
+            for b in cand.bytes:
+                candidate_text = candidate_text + char_from_code(b as i64)
+    else:
+        val solved = solve_registered_source_v1(root, lock_sha, request, policy, raw_input, sdn_strict_limits_v1())
+        res = solved.result
+        if val cand = solved.candidate:
+            for b in cand.bytes:
+                candidate_text = candidate_text + char_from_code(b as i64)
+    if flags.contains_key("--validate") and res.status == "needs_inputs" and candidate_text != "":
+        var base_text = ""
+        for b in base_bytes:
+            base_text = base_text + char_from_code(b as i64)
+        res = solve_registered_validated_v1(root, lock_sha, request, policy, base_text, candidate_text, res.conflicts, sdn_strict_limits_v1())
+    if flags.contains_key("--save-conflicts") and res.conflicts.len() > 0:
+        val _saved = _solver_save_conflicts_v1(root, request, res.conflicts, policy_rev)
+    if values.contains_key("--out") and candidate_text != "":
+        val _wrote = file_atomic_write(values["--out"], candidate_text)
+    val detail = if res.conflicts.len() > 0:
+        "conflicts=" + _solver_format_conflicts_v1(res.conflicts)
+    elif val cr = res.candidate_root:
+        "candidate_root=" + cr
+    else:
+        "status=" + res.status
+    _solver_result_v1(_solver_status_exit_code_v1(res.status), sub, res.status, detail,
+        res.deterministic_result_key, res.validation_status, res.execution_status)
+
+fn _solver_load_schema_sdn_v1(path: text) -> Result<DbSchemaV2, text>:
+    val bytes = file_read_regular_no_follow_bounded_bytes(path, SOLVER_CLI_MAX_FILE_BYTES_V1)?
+    val doc = match sdn_parse_strict_bytes_v1(bytes, sdn_strict_limits_v1()):
+        case Ok(d): d
+        case Err(issue): return Err(issue.code + ": " + issue.message)
+    val root = scv_config_dict_v1(doc.value, "db_schema", ["schema_version", "namespace", "table_name", "actor", "counter", "columns"])?
+    scv_config_int_v1(root["schema_version"], "schema_version", 1, 1)?
+    val ns = scv_config_text_v1(root["namespace"], "namespace")?
+    val table_name = scv_config_text_v1(root["table_name"], "table_name")?
+    val actor_hex = scv_config_text_v1(root["actor"], "actor")?
+    val t_counter = scv_config_int_v1(root["counter"], "counter", 1, 1000000)? as u64
+    val actor = ActorIncarnation(hex: actor_hex)
+    val table_uid = EntityUid(database_namespace: ns, entity_kind: "table", actor: actor, counter: t_counter)
+    var cols: [DbColumnDefinitionV2] = []
+    match root["columns"]:
+        case Array(items):
+            var idx: u64 = 1u64
+            for item in items:
+                val cf = scv_config_dict_v1(item, "column", ["name", "logical_type", "nullable", "counter"])?
+                val c_counter = scv_config_int_v1(cf["counter"], "column.counter", 1, 1000000)? as u64
+                val col_uid = EntityUid(database_namespace: ns, entity_kind: "column", actor: actor, counter: c_counter)
+                val mig_uid = EntityUid(database_namespace: ns, entity_kind: "migration", actor: actor, counter: c_counter)
+                cols.push(DbColumnDefinitionV2(
+                    column_uid: col_uid,
+                    name: scv_config_text_v1(cf["name"], "column.name")?,
+                    logical_type: scv_config_text_v1(cf["logical_type"], "column.logical_type")?,
+                    nullable: scv_config_bool_v1(cf["nullable"], "column.nullable")?,
+                    default_rule: DbDefaultRuleV2.NoDefault,
+                    introduction_default: DbDefaultRuleV2.NoDefault,
+                    introduction_revision: "init",
+                    introduction_migration: mig_uid,
+                    constraints: [],
+                    merge_policy: "scalar",
+                    visibility: "public",
+                    presentation_order: idx,
+                    tombstone: false
+                ))
+                idx = idx + 1u64
+        case _: return Err("wrong_type: columns requires array")
+    db_schema_seal_v2(DbSchemaV2(
+        table_uid: table_uid,
+        table_name: table_name,
+        parent_revision: "",
+        merge_parent_revision: "",
+        revision: "",
+        columns: cols,
+        applied_operations: [],
+        tombstone: false
+    ))
+
+fn _solve_db_schema_cmd_v1(root: text, args: [text]) -> ScvSolverCommandResultV1:
+    val parsed = match _solver_parse_common_flags_v1(args, 1):
+        case Ok(v): v
+        case Err(msg): return _solver_result_v1(1, "db-schema", "invalid_request", msg)
+    val (values, flags) = parsed
+    if not values.contains_key("--base") or not values.contains_key("--left") or not values.contains_key("--right"):
+        return _solver_result_v1(1, "db-schema", "invalid_request", "solve db-schema requires --base <sdn> --left <sdn> --right <sdn>")
+    val base = match _solver_load_schema_sdn_v1(values["--base"]):
+        case Ok(s): s
+        case Err(e): return _solver_result_v1(1, "db-schema", "input_rejected", "Invalid --base schema: " + e)
+    val left = match _solver_load_schema_sdn_v1(values["--left"]):
+        case Ok(s): s
+        case Err(e): return _solver_result_v1(1, "db-schema", "input_rejected", "Invalid --left schema: " + e)
+    val right = match _solver_load_schema_sdn_v1(values["--right"]):
+        case Ok(s): s
+        case Err(e): return _solver_result_v1(1, "db-schema", "input_rejected", "Invalid --right schema: " + e)
+    val base_id = solver_db_schema_model_id_v1(base).unwrap_or("")
+    val left_id = solver_db_schema_model_id_v1(left).unwrap_or("")
+    val right_id = solver_db_schema_model_id_v1(right).unwrap_or("")
+    val lock_sha = values["--lock-sha256"] ?? ""
+    val policy_rev = values["--policy-revision"] ?? "policy-v1"
+    val work_budget = (values["--work-budget"] ?? "10000000").to_i64() ?? -1
+    val mem_budget = (values["--memory-budget"] ?? "10000000").to_i64() ?? -1
+    val (p_lock, m_lock, s_lock) = _solver_resolve_locks_v1(root, lock_sha, "db.schema",
+        values["--parser-lock"] ?? "", values["--model-lock"] ?? "", values["--solver-lock"] ?? "",
+        work_budget, mem_budget)
+    val (request, policy) = _solver_build_req_policy_v1(
+        values["--request-id"] ?? "solve-db-schema-1",
+        values["--repository"] ?? "local",
+        base.table_uid.database_namespace,
+        "db.schema", base.revision, left.revision, right.revision,
+        base_id, left_id, right_id, base_id,
+        base.revision, policy_rev, "id-v1", p_lock, m_lock, s_lock,
+        base_id, "schema-applied-operation-receipts-v2", work_budget, mem_budget
+    )
+    match solve_registered_db_schema_v1(root, lock_sha, request, policy, base, left, right, sdn_strict_limits_v1()):
+        case Err(reason):
+            _solver_result_v1(1, "db-schema", "failed", reason)
+        case Ok(solved):
+            if flags.contains_key("--save-conflicts") and solved.result.conflicts.len() > 0:
+                val _saved = _solver_save_conflicts_v1(root, request, solved.result.conflicts, policy_rev)
+            val detail = if solved.result.conflicts.len() > 0:
+                "conflicts=" + _solver_format_conflicts_v1(solved.result.conflicts)
+            elif val cr = solved.result.candidate_root:
+                "candidate_root=" + cr
+            else:
+                "status=" + solved.result.status
+            _solver_result_v1(_solver_status_exit_code_v1(solved.result.status), "db-schema",
+                solved.result.status, detail, solved.result.deterministic_result_key,
+                solved.result.validation_status, solved.result.execution_status)
+
+fn _solve_db_rows_cmd_v1(root: text, args: [text]) -> ScvSolverCommandResultV1:
+    val parsed = match _solver_parse_common_flags_v1(args, 1):
+        case Ok(v): v
+        case Err(msg): return _solver_result_v1(1, "db-rows", "invalid_request", msg)
+    val (values, flags) = parsed
+    if not values.contains_key("--state") or not values.contains_key("--patch") or not values.contains_key("--policy") or not values.contains_key("--policy-pin"):
+        return _solver_result_v1(1, "db-rows", "invalid_request", "solve db-rows requires --state <file> --patch <file> --policy <file> --policy-pin <sha256>")
+    val state_text = match file_read_regular_no_follow_bounded(values["--state"], SOLVER_CLI_MAX_FILE_BYTES_V1):
+        case Ok(t): t
+        case Err(e): return _solver_result_v1(1, "db-rows", "input_rejected", "Cannot read --state: " + e)
+    val patch_text = match file_read_regular_no_follow_bounded(values["--patch"], SOLVER_CLI_MAX_FILE_BYTES_V1):
+        case Ok(t): t
+        case Err(e): return _solver_result_v1(1, "db-rows", "input_rejected", "Cannot read --patch: " + e)
+    val policy_text = match file_read_regular_no_follow_bounded(values["--policy"], SOLVER_CLI_MAX_FILE_BYTES_V1):
+        case Ok(t): t
+        case Err(e): return _solver_result_v1(1, "db-rows", "input_rejected", "Cannot read --policy: " + e)
+    val state = match db_snapshot_decode(state_text):
+        case Ok(v): v
+        case Err(e): return _solver_result_v1(1, "db-rows", "input_rejected", "Invalid snapshot: " + e)
+    val patch = match db_patch_decode(patch_text):
+        case Ok(v): v
+        case Err(e): return _solver_result_v1(1, "db-rows", "input_rejected", "Invalid patch: " + e)
+    val db_policy = match db_policy_decode(policy_text, values["--policy-pin"]):
+        case Ok(v): v
+        case Err(e): return _solver_result_v1(1, "db-rows", "input_rejected", "Invalid db policy: " + e)
+    val state_wire = db_snapshot_encode(state).unwrap_or("")
+    val patch_wire = db_patch_encode(patch).unwrap_or("")
+    val cfg_digest = db_policy_digest(db_policy).unwrap_or("")
+    val state_id = sha256_text(state_wire)
+    val patch_id = sha256_text(patch_wire)
+    val lock_sha = values["--lock-sha256"] ?? ""
+    val work_budget = (values["--work-budget"] ?? "10000000").to_i64() ?? -1
+    val mem_budget = (values["--memory-budget"] ?? "10000000").to_i64() ?? -1
+    val (p_lock, m_lock, s_lock) = _solver_resolve_locks_v1(root, lock_sha, "db.rows",
+        values["--parser-lock"] ?? "", values["--model-lock"] ?? "", values["--solver-lock"] ?? "",
+        work_budget, mem_budget)
+    val (request, policy) = _solver_build_req_policy_v1(
+        values["--request-id"] ?? "solve-db-rows-1",
+        db_policy.merge.repository,
+        db_policy.merge.namespace,
+        "db.rows", state.revision, patch.payload_digest, cfg_digest,
+        state_id, patch_id, cfg_digest, state_id,
+        db_policy.merge.schema_revision, cfg_digest, "id-v1",
+        p_lock, m_lock, s_lock, cfg_digest, patch.payload_digest, work_budget, mem_budget
+    )
+    match solve_registered_db_rows_v1(root, lock_sha, request, policy, state, patch, db_policy, sdn_strict_limits_v1()):
+        case Err(reason):
+            _solver_result_v1(1, "db-rows", "failed", reason)
+        case Ok(solved):
+            if flags.contains_key("--save-conflicts") and solved.result.conflicts.len() > 0:
+                val _saved = _solver_save_conflicts_v1(root, request, solved.result.conflicts, cfg_digest)
+            val detail = if solved.result.conflicts.len() > 0:
+                "conflicts=" + _solver_format_conflicts_v1(solved.result.conflicts)
+            elif val cr = solved.result.candidate_root:
+                "candidate_root=" + cr
+            else:
+                "status=" + solved.result.status
+            _solver_result_v1(_solver_status_exit_code_v1(solved.result.status), "db-rows",
+                solved.result.status, detail, solved.result.deterministic_result_key,
+                solved.result.validation_status, solved.result.execution_status)
+
+fn _solve_conflicts_cmd_v1(root: text, args: [text]) -> ScvSolverCommandResultV1:
+    val parsed = match _solver_parse_common_flags_v1(args, 1):
+        case Ok(v): v
+        case Err(msg): return _solver_result_v1(1, "conflicts", "invalid_request", msg)
+    val (values, flags) = parsed
+    if flags.contains_key("--save"):
+        val key = values["--key"] ?? ""
+        val domain = values["--domain"] ?? ""
+        val code = values["--code"] ?? ""
+        val subject = values["--subject"] ?? ""
+        val policy_rev = values["--policy-revision"] ?? ""
+        val res_root = values["--resolution-root"] ?? ""
+        if key == "" or domain == "" or code == "" or policy_rev == "":
+            return _solver_result_v1(1, "conflicts", "invalid_request", "--save requires --key --domain --code --policy-revision")
+        val saved = scv_conflict_store_save_v1(root, SolverConflictV1(
+            domain: domain, code: code, subject: subject, input_key: key), res_root, policy_rev)
+        if saved.starts_with("ERROR:"):
+            return _solver_result_v1(1, "conflicts", "conflict_save_failed", saved)
+        return _solver_result_v1(0, "conflicts", "conflict_saved", saved, "", "recorded", "conflict-store-v1")
+    if values.contains_key("--key"):
+        val key = values["--key"]
+        val loaded = scv_conflict_store_load_v1(root, key)
+        if loaded == "":
+            return _solver_result_v1(1, "conflicts", "conflict_not_found", "Conflict not found or digest invalid: " + key)
+        return _solver_result_v1(0, "conflicts", "conflict_loaded", loaded, "", "verified", "conflict-store-v1")
+    val cdir = root + "/.scv/conflicts"
+    if not is_dir(cdir):
+        return _solver_result_v1(0, "conflicts", "conflicts_empty", "count=0", "", "none", "conflict-store-v1")
+    var keys: [text] = []
+    for entry in dir_list(cdir):
+        val norm = entry.replace("\\", "/")
+        var name = norm
+        val slash = norm.rfind("/")
+        if slash >= 0:
+            name = norm[slash + 1:]
+        if not name.ends_with(".sdn"):
+            continue
+        val key = name[0:name.len() - 4]
+        if scv_conflict_store_load_v1(root, key) != "":
+            keys.push(key)
+    _solver_result_v1(0, "conflicts", "conflicts_listed",
+        "count=" + keys.len().to_text() + " keys=" + keys.join(","),
+        "", "verified", "conflict-store-v1")
+
+fn _solve_resolve_cmd_v1(root: text, args: [text]) -> ScvSolverCommandResultV1:
+    val parsed = match _solver_parse_common_flags_v1(args, 1):
+        case Ok(v): v
+        case Err(msg): return _solver_result_v1(1, "resolve", "invalid_request", msg)
+    val (values, _flags) = parsed
+    val key = values["--key"] ?? ""
+    val res_root = values["--resolution-root"] ?? ""
+    val resolver = values["--resolver"] ?? ""
+    if key == "" or res_root == "" or resolver == "":
+        return _solver_result_v1(1, "resolve", "invalid_request", "solve resolve requires --key <id> --resolution-root <digest> --resolver <id>")
+    val out = scv_conflict_resolve_v1(root, key, res_root, resolver)
+    if out.starts_with("ERROR:"):
+        return _solver_result_v1(1, "resolve", "conflict_resolve_failed", out)
+    _solver_result_v1(0, "resolve", "conflict_resolved", "receipt_digest=" + out, out, "resolved", "conflict-store-v1")
+
+pub fn scv_solver_command_v1(root: text, args: [text]) -> ScvSolverCommandResultV1:
+    if args.len() == 0 or args[0] == "--help" or args[0] == "help":
+        return _solver_result_v1(0, "usage", "usage", scv_solver_command_help_v1())
+    val sub = args[0]
+    match sub:
+        case "config": _solve_config_cmd_v1(root, args)
+        case "source": _solve_source_like_cmd_v1(root, args, false)
+        case "simple": _solve_source_like_cmd_v1(root, args, true)
+        case "db-schema": _solve_db_schema_cmd_v1(root, args)
+        case "db-rows": _solve_db_rows_cmd_v1(root, args)
+        case "conflicts": _solve_conflicts_cmd_v1(root, args)
+        case "resolve": _solve_resolve_cmd_v1(root, args)
+        case _:
+            _solver_result_v1(1, "usage", "invalid_request", "Unknown solve subcommand: {sub}; use source|simple|config|db-schema|db-rows|conflicts|resolve")
+
+export ScvSolverCommandResultV1, scv_solver_command_help_v1, scv_solver_command_v1

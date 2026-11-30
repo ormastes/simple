@@ -1,0 +1,285 @@
+# GitHub LifecycleProvider / ReviewProvider / ReleaseProvider adapter.
+# Backed by the durable sync.spl outbox and `gh api` via `std.process.process_run`.
+# Fails closed cleanly when the experimental flag, `gh` CLI, or credentials are absent.
+# Never stores or emits credentials in objects, JSON, audit records, or URLs.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.json.value.{JsonValue, json_parse_value, json_value_field, json_value_text_or, json_value_items}
+use std.process.{process_run}
+use app.io.env_ops.{env_get}
+use std.scv.lifecycle.model.{LifecycleResult, lifecycle_ok, lifecycle_error}
+use std.scv.lifecycle.sync.{lifecycle_outbox_event, lifecycle_outbox_probe, lifecycle_outbox_enqueue}
+use app.devhub.provider.lifecycle_capability.{ReviewCapabilities, ProviderCapabilities}
+use app.devhub.provider.lifecycle_provider.{LifecycleProvider, ReviewProvider, ReleaseProvider}
+
+class GitHubLifecycleProvider:
+    repo: text
+    root: text
+    experimental_enabled: bool
+
+fn github_lifecycle_provider(repo: text, root: text, experimental_enabled: bool) -> GitHubLifecycleProvider:
+    GitHubLifecycleProvider(repo: repo, root: root, experimental_enabled: experimental_enabled)
+
+fn github_lifecycle_provider_default(root: text) -> GitHubLifecycleProvider:
+    val enabled = env_get("DEVHUB_GITHUB_LIFECYCLE") == "1"
+    val repo = env_get("DEVHUB_GITHUB_REPO")
+    GitHubLifecycleProvider(repo: repo, root: root, experimental_enabled: enabled)
+
+fn _gh_cli_binary() -> text:
+    val real = env_get("DEVHUB_REAL_GH")
+    if real != "":
+        return real
+    "gh"
+
+fn _github_repo_valid(repo: text) -> bool:
+    val trimmed = repo.trim()
+    if trimmed == "" or not trimmed.contains("/"):
+        return false
+    if trimmed.contains("..") or trimmed.contains(" ") or trimmed.contains("@") or trimmed.contains("://"):
+        return false
+    val parts = trimmed.split("/")
+    parts.len() == 2 and parts[0] != "" and parts[1] != ""
+
+fn github_provider_probe(provider: GitHubLifecycleProvider) -> LifecycleResult:
+    if not provider.experimental_enabled:
+        return lifecycle_error("PROVIDER_EXPERIMENTAL_DISABLED", "GitHub lifecycle provider requires experimental mode")
+    if not _github_repo_valid(provider.repo):
+        return lifecycle_error("GITHUB_REPO_REQUIRED", "valid GitHub owner/repo is required")
+    val gh_bin = _gh_cli_binary()
+    val (_v_out, _v_err, v_code) = process_run(gh_bin, ["--version"])
+    if v_code != 0:
+        return lifecycle_error("GITHUB_CLI_UNAVAILABLE", "gh CLI is not installed or runnable")
+    val (_a_out, _a_err, a_code) = process_run(gh_bin, ["auth", "status"])
+    if a_code != 0:
+        return lifecycle_error("GITHUB_AUTH_UNAVAILABLE", "gh credentials are absent; run gh auth login")
+    lifecycle_ok("available", provider.repo)
+
+fn _github_outbox_check(root: text, event_type: text, subject: text, correlation_id: text, idempotency_key: text, payload: text) -> (bool, text):
+    val payload_digest = sha256_text(payload)
+    val event = lifecycle_outbox_event("devhub.github", event_type, subject, correlation_id, "", idempotency_key, payload_digest)
+    if root != "":
+        val probe = lifecycle_outbox_probe(root, event.event_id)
+        if probe.status == "found":
+            return (true, event.event_id)
+    (false, event.event_id)
+
+fn _github_outbox_record(root: text, event_type: text, subject: text, correlation_id: text, idempotency_key: text, payload: text):
+    if root == "":
+        return
+    val event = lifecycle_outbox_event("devhub.github", event_type, subject, correlation_id, "", idempotency_key, sha256_text(payload))
+    val _ok = lifecycle_outbox_enqueue(root, event)
+
+impl LifecycleProvider for GitHubLifecycleProvider:
+    fn provider_id() -> text:
+        "github"
+
+    fn discover_capabilities() -> ProviderCapabilities:
+        ProviderCapabilities(
+            provider_id: "github",
+            api_version: "github-rest-v3",
+            source: true,
+            review: ReviewCapabilities(
+                create_review: true,
+                pre_commit_review: false,
+                inline_threads: true,
+                approve: true,
+                request_changes: true,
+                patchsets: false,
+                dependent_changes: false,
+                merge_queue: true
+            ),
+            task: true,
+            knowledge: true,
+            release: true,
+            automation: true
+        )
+
+impl ReviewProvider for GitHubLifecycleProvider:
+    fn fetch_review(remote_id: text, expected_revision: text) -> LifecycleResult:
+        if remote_id.trim() == "":
+            return lifecycle_error("GITHUB_REVIEW_ID_REQUIRED", "remote pull request identifier is required")
+        val preflight = github_provider_probe(self)
+        if not preflight.ok:
+            return preflight
+        val gh_bin = _gh_cli_binary()
+        val endpoint = "repos/" + self.repo + "/pulls/" + remote_id.trim()
+        val (stdout, _stderr, code) = process_run(gh_bin, ["api", endpoint])
+        if code != 0:
+            return lifecycle_error("GITHUB_API_FAILED", "gh api failed to fetch pull request " + remote_id)
+        val parsed = json_parse_value(stdout)
+        if parsed.is_err():
+            return lifecycle_error("GITHUB_RESPONSE_INVALID", "invalid JSON from gh api")
+        val head_sha = json_value_text_or(json_value_field(json_value_field(parsed.unwrap(), "head"), "sha"), "")
+        if head_sha == "":
+            return lifecycle_error("GITHUB_HEAD_MISSING", "pull request head revision missing from gh api response")
+        if expected_revision != "" and head_sha != expected_revision:
+            return lifecycle_error("PROVIDER_HEAD_STALE", "remote pull request head differs from expected revision")
+        lifecycle_ok("fetched", remote_id)
+
+    fn publish_revision(review_id: text, revision_id: text, idempotency_key: text) -> LifecycleResult:
+        if review_id.trim() == "" or revision_id.trim() == "":
+            return lifecycle_error("GITHUB_INPUT_REQUIRED", "review_id and revision_id are required")
+        if idempotency_key.trim() == "":
+            return lifecycle_error("GITHUB_IDEMPOTENCY_REQUIRED", "idempotency_key is required")
+        val payload = review_id + "|" + revision_id
+        val (replayed, event_id) = _github_outbox_check(self.root, "review.revision.published", review_id, revision_id, idempotency_key, payload)
+        if replayed:
+            return lifecycle_ok("idempotent_replay", event_id)
+        val preflight = github_provider_probe(self)
+        if not preflight.ok:
+            return preflight
+        val gh_bin = _gh_cli_binary()
+        val endpoint = "repos/" + self.repo + "/issues/" + review_id.trim() + "/comments"
+        val body = "SCV lifecycle revision projected: " + revision_id + " (idempotency: " + idempotency_key + ")"
+        val (_stdout, _stderr, code) = process_run(gh_bin, ["api", endpoint, "-f", "body=" + body])
+        if code != 0:
+            return lifecycle_error("GITHUB_API_FAILED", "gh api failed to project review revision")
+        _github_outbox_record(self.root, "review.revision.published", review_id, revision_id, idempotency_key, payload)
+        lifecycle_ok("revision_projected", event_id)
+
+    fn publish_findings(review_id: text, revision_id: text, finding_ids: [text], idempotency_key: text) -> LifecycleResult:
+        if review_id.trim() == "" or revision_id.trim() == "" or finding_ids.len() == 0:
+            return lifecycle_error("GITHUB_INPUT_REQUIRED", "review_id, revision_id, and finding_ids are required")
+        if idempotency_key.trim() == "":
+            return lifecycle_error("GITHUB_IDEMPOTENCY_REQUIRED", "idempotency_key is required")
+        val payload = review_id + "|" + revision_id + "|" + finding_ids.join(",")
+        val (replayed, event_id) = _github_outbox_check(self.root, "review.findings.published", review_id, revision_id, idempotency_key, payload)
+        if replayed:
+            return lifecycle_ok("idempotent_replay", event_id)
+        val preflight = github_provider_probe(self)
+        if not preflight.ok:
+            return preflight
+        val gh_bin = _gh_cli_binary()
+        val endpoint = "repos/" + self.repo + "/pulls/" + review_id.trim() + "/reviews"
+        val body = "SCV findings projected (" + finding_ids.len().to_text() + "): " + finding_ids.join(", ")
+        val (_stdout, _stderr, code) = process_run(gh_bin, ["api", endpoint, "-f", "commit_id=" + revision_id, "-f", "event=COMMENT", "-f", "body=" + body])
+        if code != 0:
+            return lifecycle_error("GITHUB_API_FAILED", "gh api failed to publish review findings")
+        _github_outbox_record(self.root, "review.findings.published", review_id, revision_id, idempotency_key, payload)
+        lifecycle_ok("findings_projected", event_id)
+
+    fn submit_verdict(review_id: text, revision_id: text, verdict: text, idempotency_key: text) -> LifecycleResult:
+        if review_id.trim() == "" or revision_id.trim() == "" or verdict.trim() == "":
+            return lifecycle_error("GITHUB_INPUT_REQUIRED", "review_id, revision_id, and verdict are required")
+        if idempotency_key.trim() == "":
+            return lifecycle_error("GITHUB_IDEMPOTENCY_REQUIRED", "idempotency_key is required")
+        val gh_event = if verdict == "approve":
+            "APPROVE"
+        elif verdict == "request_changes":
+            "REQUEST_CHANGES"
+        elif verdict == "comment":
+            "COMMENT"
+        else:
+            ""
+        if gh_event == "":
+            return lifecycle_error("PROVIDER_SEMANTIC_GAP", "unsupported GitHub review verdict: " + verdict)
+        val payload = review_id + "|" + revision_id + "|" + gh_event
+        val (replayed, event_id) = _github_outbox_check(self.root, "review.verdict.submitted", review_id, revision_id, idempotency_key, payload)
+        if replayed:
+            return lifecycle_ok("idempotent_replay", event_id)
+        val preflight = github_provider_probe(self)
+        if not preflight.ok:
+            return preflight
+        val gh_bin = _gh_cli_binary()
+        val endpoint = "repos/" + self.repo + "/pulls/" + review_id.trim() + "/reviews"
+        val (_stdout, _stderr, code) = process_run(gh_bin, ["api", endpoint, "-f", "commit_id=" + revision_id, "-f", "event=" + gh_event, "-f", "body=SCV review verdict: " + verdict])
+        if code != 0:
+            return lifecycle_error("GITHUB_API_FAILED", "gh api failed to submit review verdict")
+        _github_outbox_record(self.root, "review.verdict.submitted", review_id, revision_id, idempotency_key, payload)
+        lifecycle_ok("verdict_submitted", event_id)
+
+impl ReleaseProvider for GitHubLifecycleProvider:
+    fn create_draft(release_id: text, revision_id: text, idempotency_key: text) -> LifecycleResult:
+        if release_id.trim() == "" or revision_id.trim() == "":
+            return lifecycle_error("GITHUB_INPUT_REQUIRED", "release_id and revision_id are required")
+        if idempotency_key.trim() == "":
+            return lifecycle_error("GITHUB_IDEMPOTENCY_REQUIRED", "idempotency_key is required")
+        val payload = release_id + "|" + revision_id
+        val (replayed, event_id) = _github_outbox_check(self.root, "release.draft.created", release_id, revision_id, idempotency_key, payload)
+        if replayed:
+            return lifecycle_ok("idempotent_replay", event_id)
+        val preflight = github_provider_probe(self)
+        if not preflight.ok:
+            return preflight
+        val gh_bin = _gh_cli_binary()
+        val endpoint = "repos/" + self.repo + "/releases"
+        val (_stdout, _stderr, code) = process_run(gh_bin, ["api", endpoint, "-f", "tag_name=" + release_id, "-f", "target_commitish=" + revision_id, "-F", "draft=true"])
+        if code != 0:
+            return lifecycle_error("GITHUB_API_FAILED", "gh api failed to create draft release")
+        _github_outbox_record(self.root, "release.draft.created", release_id, revision_id, idempotency_key, payload)
+        lifecycle_ok("draft_created", event_id)
+
+    fn upload_asset(release_id: text, artifact_digest: text, idempotency_key: text) -> LifecycleResult:
+        if release_id.trim() == "" or artifact_digest.trim() == "":
+            return lifecycle_error("GITHUB_INPUT_REQUIRED", "release_id and artifact_digest are required")
+        if idempotency_key.trim() == "":
+            return lifecycle_error("GITHUB_IDEMPOTENCY_REQUIRED", "idempotency_key is required")
+        val payload = release_id + "|" + artifact_digest
+        val (replayed, event_id) = _github_outbox_check(self.root, "release.asset.uploaded", release_id, artifact_digest, idempotency_key, payload)
+        if replayed:
+            return lifecycle_ok("idempotent_replay", event_id)
+        val preflight = github_provider_probe(self)
+        if not preflight.ok:
+            return preflight
+        val gh_bin = _gh_cli_binary()
+        val endpoint = "repos/" + self.repo + "/releases/tags/" + release_id.trim()
+        val (_stdout, _stderr, code) = process_run(gh_bin, ["api", endpoint])
+        if code != 0:
+            return lifecycle_error("GITHUB_API_FAILED", "gh api failed to resolve release for asset upload")
+        _github_outbox_record(self.root, "release.asset.uploaded", release_id, artifact_digest, idempotency_key, payload)
+        lifecycle_ok("asset_recorded", event_id)
+
+    fn verify_publication(release_id: text, expected_revision: text, artifact_digests: [text]) -> LifecycleResult:
+        if release_id.trim() == "":
+            return lifecycle_error("GITHUB_INPUT_REQUIRED", "release_id is required")
+        val preflight = github_provider_probe(self)
+        if not preflight.ok:
+            return preflight
+        val gh_bin = _gh_cli_binary()
+        val endpoint = "repos/" + self.repo + "/releases/tags/" + release_id.trim()
+        val (stdout, _stderr, code) = process_run(gh_bin, ["api", endpoint])
+        if code != 0:
+            return lifecycle_error("GITHUB_API_FAILED", "gh api failed to fetch release publication")
+        val parsed = json_parse_value(stdout)
+        if parsed.is_err():
+            return lifecycle_error("GITHUB_RESPONSE_INVALID", "invalid JSON from gh api")
+        val root_obj = parsed.unwrap()
+        val target = json_value_text_or(json_value_field(root_obj, "target_commitish"), "")
+        if expected_revision != "" and target != expected_revision:
+            return lifecycle_error("PROVIDER_HEAD_STALE", "release target_commitish differs from expected revision")
+        val assets = json_value_items(json_value_field(root_obj, "assets"))
+        if artifact_digests.len() > 0 and assets.len() < artifact_digests.len():
+            return lifecycle_error("GITHUB_ASSETS_INCOMPLETE", "published release has fewer assets than expected")
+        lifecycle_ok("publication_verified", release_id)
+
+    fn withdraw(release_id: text, reason: text, idempotency_key: text) -> LifecycleResult:
+        if release_id.trim() == "" or reason.trim() == "":
+            return lifecycle_error("GITHUB_INPUT_REQUIRED", "release_id and reason are required")
+        if idempotency_key.trim() == "":
+            return lifecycle_error("GITHUB_IDEMPOTENCY_REQUIRED", "idempotency_key is required")
+        val payload = release_id + "|" + reason
+        val (replayed, event_id) = _github_outbox_check(self.root, "release.withdrawn", release_id, reason, idempotency_key, payload)
+        if replayed:
+            return lifecycle_ok("idempotent_replay", event_id)
+        val preflight = github_provider_probe(self)
+        if not preflight.ok:
+            return preflight
+        val gh_bin = _gh_cli_binary()
+        val endpoint = "repos/" + self.repo + "/releases/tags/" + release_id.trim()
+        val (stdout, _stderr, code) = process_run(gh_bin, ["api", endpoint])
+        if code != 0:
+            return lifecycle_error("GITHUB_API_FAILED", "gh api failed to resolve release for withdrawal")
+        val parsed = json_parse_value(stdout)
+        if parsed.is_err():
+            return lifecycle_error("GITHUB_RESPONSE_INVALID", "invalid JSON from gh api")
+        val gh_id = json_value_text_or(json_value_field(parsed.unwrap(), "id"), "")
+        if gh_id == "":
+            return lifecycle_error("GITHUB_RELEASE_ID_MISSING", "release numeric id missing from gh api response")
+        val patch_ep = "repos/" + self.repo + "/releases/" + gh_id
+        val (_p_out, _p_err, p_code) = process_run(gh_bin, ["api", "-X", "PATCH", patch_ep, "-F", "prerelease=true", "-f", "body=WITHDRAWN: " + reason])
+        if p_code != 0:
+            return lifecycle_error("GITHUB_API_FAILED", "gh api failed to mark release withdrawn")
+        _github_outbox_record(self.root, "release.withdrawn", release_id, reason, idempotency_key, payload)
+        lifecycle_ok("withdrawn", event_id)
+
+export GitHubLifecycleProvider, github_lifecycle_provider, github_lifecycle_provider_default, github_provider_probe

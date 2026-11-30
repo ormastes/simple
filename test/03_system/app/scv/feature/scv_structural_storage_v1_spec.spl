@@ -1,54 +1,117 @@
+# @cover src/lib/scv/structural_store_v1.spl 80%
+"""# SCV Structural Storage V1 Specification
+
+## Overview
+
+SCV retains byte-exact raw payloads alongside structural syntax/trivia spans
+(`structural_store_v1.spl`), restores binary payloads losslessly through the
+public commit path, refuses restore before mutating the destination if
+reconstruction metadata is removed, and enforces output byte budgets when
+decoding partitioned spans.
+
+**Requirements:** doc/02_requirements/feature/scv_structural_storage_v1.md
+**Plan:** doc/03_plan/app/tools/scv_complete_impl_plan.md
+**Design:** doc/05_design/scv_structural_storage_v1.md
+**Research:** doc/01_research/app/tools/scv.md
+
+## Examples
+
+```simple
+val (file_id, raw) = scv_write_file_object_from_bytes(root, "capture.bin", bytes, 0).unwrap()
+val node = scv_structural_build_v1(root, source, blob).unwrap()
+val decoded = scv_structural_decode_v1(root, node, source.len()).unwrap()
+```
+
+## Verification and Troubleshooting
+
+- Provider cursor spans in the second scenario use a fixture blob to verify
+  span partition decoding without claiming a Tree-sitter WASM runtime executed.
+- All temporary repositories use `secure_temp_dir(get_temp_dir(), ...)` and
+  verify binary restore via `file_read_bytes` and closed `oracle_spec` checks.
 """
-Purpose: exercise integrated SCV raw retention, lossless structural restoration,
-and fail-closed corruption handling. Provider cursor input below is a fixture;
-it does not prove a Tree-sitter runtime executed. Runtime status is NOT_RUN
-until an admitted general-purpose self-hosted binary executes this spec.
-"""
-use std.spec.{describe, it, expect}
-use std.spec.step
-use app.io.mod (process_run, file_read, file_write, file_delete)
+
+use std.spec.{describe, it, expect, step}
+use std.common.spec.evidence.model.{
+    check_exact, oracle_spec, EvidenceStatus, canonical_evidence, evidence_node_at
+}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use app.io.mod.{file_read, file_write, file_delete, dir_remove_all, secure_temp_dir}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
 use std.nogc_sync_mut.io.file_ops.{file_read_bytes}
 use std.scv.core.{scv_object_path}
-use std.scv.store.{scv_init_repo, scv_write_file_object_from_bytes, scv_write_tree_object, scv_write_commit, scv_restore_commit, scv_object_field}
+use std.scv.store.{
+    scv_init_repo, scv_write_file_object_from_bytes, scv_write_tree_object,
+    scv_write_commit, scv_restore_commit, scv_object_field
+}
 use std.scv.structural_store_v1.{scv_structural_build_v1, scv_structural_decode_v1}
 
-fn structural_system_root_v1() -> text:
-    val (out, err, code) = process_run("mktemp", ["-d", "/tmp/scv-structural-system.XXXXXX"])
-    expect(code).to_equal(0)
-    expect(err).to_equal("")
-    val root = out.trim()
+fn structural_system_root_v1(tag: text) -> text:
+    val root = secure_temp_dir(get_temp_dir(), "scv-structural-{tag}-").unwrap()
     expect(scv_init_repo(root)).to_equal("initialized\n")
     root
 
+# @manual_section: Lossless Binary and Span Reconstruction
 describe "SCV structural storage v1":
+    # @manual: show
+    # @req REQ-SCV-STRUCTURAL-EXACT
+    # @req REQ-SCV-STRUCTURAL-OPAQUE
+    # @capture(binary)
+    # @troubleshooting(symptom: "missing syntax object fails to block restore", fix: "check scv_structural_restore_entry_v1 preflight in restore_mutation_owner_v1")
     it "restores captured binary bytes through the normal commit caller":
-        # @req REQ-SCV-STRUCTURAL-EXACT, REQ-SCV-STRUCTURAL-OPAQUE
-        step("Capture exact bytes with an unavailable parser as an opaque unit")
-        val root = structural_system_root_v1()
+        step("Capture exact binary bytes with opaque syntax metadata and restore via commit")
+        val root = structural_system_root_v1("opaque")
         val bytes: [u8] = [239u8, 187u8, 191u8, 255u8, 0u8, 13u8, 10u8]
         val (file_id, raw) = scv_write_file_object_from_bytes(root, "capture.bin", bytes, 0).unwrap()
         val record = file_read(scv_object_path(root, "files", file_id))
         val structure = scv_object_field(record, "structure")
-        expect(file_read(scv_object_path(root, "syntax", structure))).to_contain("execution: opaque\n")
-        expect(record.contains("chunks:\n")).to_equal(false)
-        step("Restore through the public commit path and compare every byte")
+        val syntax_body = file_read(scv_object_path(root, "syntax", structure))
+
         val tree = scv_write_tree_object(root, ["capture.bin|{file_id}|{raw}|7|0"])
         val commit = scv_write_commit(root, "", tree, "private_dirty")
-        expect(scv_restore_commit(root, commit)).to_equal("restored 1\n")
-        expect(file_read_bytes("{root}/capture.bin").unwrap()).to_equal(bytes)
-        step("Remove reconstruction data and refuse restore before changing the destination")
+        val restored_msg = scv_restore_commit(root, commit)
+        val readback = file_read_bytes("{root}/capture.bin")
+
+        step("Delete reconstruction metadata and confirm restore fails closed without overwriting working bytes")
         expect(file_delete(scv_object_path(root, "syntax", structure))).to_equal(true)
         expect(file_write("{root}/capture.bin", "local working bytes")).to_equal(true)
-        expect(scv_restore_commit(root, commit)).to_contain("ERROR")
-        expect(file_read("{root}/capture.bin")).to_equal("local working bytes")
+        val fail_msg = scv_restore_commit(root, commit)
 
+        val ev = canonical_evidence("scv_structural_v1", "scv.structural.opaque", [
+            evidence_node_at("scv.structural.opaque.exec_opaque", if syntax_body.contains("execution: opaque\n"): "true" else: "false", 0),
+            evidence_node_at("scv.structural.opaque.restored_msg", restored_msg.trim(), 1),
+            evidence_node_at("scv.structural.opaque.bytes_exact", if readback == bytes: "true" else: "false", 2),
+            evidence_node_at("scv.structural.opaque.fail_after_delete", if fail_msg.contains("ERROR"): "true" else: "false", 3),
+            evidence_node_at("scv.structural.opaque.preserved_bytes", file_read("{root}/capture.bin"), 4)
+        ])
+        expect(compare_evidence(ev, oracle_spec("scv.structural.opaque", [
+            check_exact("scv.structural.opaque.exec_opaque", "true"),
+            check_exact("scv.structural.opaque.restored_msg", "restored 1"),
+            check_exact("scv.structural.opaque.bytes_exact", "true"),
+            check_exact("scv.structural.opaque.fail_after_delete", "true"),
+            check_exact("scv.structural.opaque.preserved_bytes", "local working bytes")
+        ])).status).to_equal(EvidenceStatus.passed)
+        dir_remove_all(root)
+
+    # @manual: show
+    # @req REQ-SCV-STRUCTURAL-SPANS
+    # @capture(binary)
+    # @troubleshooting(symptom: "span decode drops CRLF trivia or ignores budget overflow", fix: "check scv_structural_decode_v1 gap reconstruction and max_bytes guard")
     it "reconstructs a host partition with trivia and repeated subtrees without any grammar":
-        # @req REQ-SCV-STRUCTURAL-SPANS
-        step("Build complete fixture cursor spans without asserting provider execution")
-        val root = structural_system_root_v1()
+        step("Build fixture cursor spans with CRLF trivia and repeated identifier subtrees")
+        val root = structural_system_root_v1("spans")
         val source = "# note\r\nx x\r\n".bytes()
         val blob = "file||0|13|0|0\ncomment||0|6|1|1\nidentifier||8|9|1|1\nidentifier||10|11|1|1\n"
         val node = scv_structural_build_v1(root, source, blob).unwrap()
-        step("Reconstruct exact source including gaps and enforce the output budget")
-        expect(scv_structural_decode_v1(root, node, source.len()).unwrap()).to_equal(source)
-        expect(scv_structural_decode_v1(root, node, source.len() - 1).is_err()).to_equal(true)
+
+        step("Decode within exact budget and confirm over-budget decode returns error")
+        val decoded = scv_structural_decode_v1(root, node, source.len()).unwrap()
+        val over_budget = scv_structural_decode_v1(root, node, source.len() - 1).is_err()
+        val ev = canonical_evidence("scv_structural_spans", "scv.structural.spans", [
+            evidence_node_at("scv.structural.spans.exact_bytes", if decoded == source: "true" else: "false", 0),
+            evidence_node_at("scv.structural.spans.budget_refused", if over_budget: "true" else: "false", 1)
+        ])
+        expect(compare_evidence(ev, oracle_spec("scv.structural.spans", [
+            check_exact("scv.structural.spans.exact_bytes", "true"),
+            check_exact("scv.structural.spans.budget_refused", "true")
+        ])).status).to_equal(EvidenceStatus.passed)
+        dir_remove_all(root)

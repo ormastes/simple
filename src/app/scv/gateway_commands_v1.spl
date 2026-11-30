@@ -2,7 +2,9 @@
 use std.common.sdn.value.{SdnValue}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use app.scv.gateway_config_v1.{scv_gateway_config_load_v1, scv_gateway_bearer_load_v1}
-use app.scv.gateway_service_v1.{scv_gateway_serve_v1}
+use app.scv.gateway_service_v1.{scv_gateway_serve_v1, scv_gateway_serve_with_mode_v1, scv_gateway_tls_server_supported_v1}
+use app.scv.gateway_publish_client_v2.{scv_gateway_publish_client_command_v2}
+use app.scv.gateway_publish_commands_v2.{scv_gateway_publish_command_v2}
 use app.scv.gateway_config_v1.{scv_gateway_env_name_valid_v1, scv_gateway_bearer_valid_v1}
 use app.scv.gateway_client_v1.{ScvGatewayClientConfigV1, scv_gateway_client_call_v1}
 use std.scv.gateway_protocol_v1.{ScvGatewayRequestV1, scv_gateway_response_encode_v1}
@@ -38,7 +40,7 @@ struct ScvGatewaySnapshotPackageV1:
     objects: Dict<text, [u8]>
 
 fn scv_gateway_command_help_v1() -> text:
-    "scv gateway serve --config <native.sdn> --development-loopback --reason <audit reason> (read-only loopback); scv gateway read --endpoint <URI/scv/v1> --repository <logical-id> --method <capabilities|read_ref|read_commit|read_blob> --id <request-id> --token-env <name> [--selector <ref-or-oid>] [--tls-address <IPv4>] [--development-loopback]; scv gateway draft serve --config <native.sdn> --development-loopback --reason <audit reason>; scv gateway draft put|get --endpoint <URI/scv/draft/v1> --repository <id> --principal <id> --request-id <id> --token-env <name> --file <path>|--digest <sha256> --output <absolute-new-path> [--tls-address <IPv4>] [--development-loopback]; scv gateway snapshot replicate --endpoint <URI/scv/snapshot/v1> --repository <id> --principal <id> --request-id <id> --token-env <name> --snapshot-root <frozen-dir> --config-digest <sha256>; scv gateway snapshot fetch --endpoint <URI/scv/snapshot/v1> --repository <id> --principal <id> --request-id <id> --token-env <name> --snapshot-id <pin-id> --store-root <private-preprovisioned-dir>"
+    "scv gateway serve --config <native.sdn> (--development-loopback | --tls-terminated-proxy) --reason <audit reason> (read-only loopback); scv gateway read --endpoint <URI/scv/v1> --repository <logical-id> --method <capabilities|read_ref|read_commit|read_blob> --id <request-id> --token-env <name> [--selector <ref-or-oid>] [--tls-address <IPv4>] [--development-loopback]; scv gateway publish <prepare|reconcile|topic|landing-reconcile> ...; scv gateway draft serve --config <native.sdn> --development-loopback --reason <audit reason>; scv gateway draft put|get --endpoint <URI/scv/draft/v1> --repository <id> --principal <id> --request-id <id> --token-env <name> --file <path>|--digest <sha256> --output <absolute-new-path> [--tls-address <IPv4>] [--development-loopback]; scv gateway snapshot replicate --endpoint <URI/scv/snapshot/v1> --repository <id> --principal <id> --request-id <id> --token-env <name> --snapshot-root <frozen-dir> --config-digest <sha256>; scv gateway snapshot fetch --endpoint <URI/scv/snapshot/v1> --repository <id> --principal <id> --request-id <id> --token-env <name> --snapshot-id <pin-id> --store-root <private-preprovisioned-dir>"
 
 fn _gateway_snapshot_provenance_value_v1(lines: [text], index: i64, prefix: text) -> Result<text, text>:
     if index >= lines.len() or not lines[index].starts_with(prefix): return Err("snapshot_provenance_invalid")
@@ -198,6 +200,12 @@ pub fn scv_gateway_draft_write_output_noreplace_v1(path: text, bytes: [u8]) -> R
 fn scv_gateway_command_v1(args: [text]) -> ScvGatewayCommandResultV1:
     if args.len() == 0 or (args.len() == 1 and args[0] == "--help"):
         return _gateway_command_result_v1(0, "usage", scv_gateway_command_help_v1())
+    if args[0] == "publish":
+        if args.len() > 1 and args[1] == "serve":
+            val pub_srv = scv_gateway_publish_command_v2(args[1:])
+            return ScvGatewayCommandResultV1(exit_code: pub_srv.exit_code, output: pub_srv.output)
+        val pub_cli = scv_gateway_publish_client_command_v2(args[1:])
+        return ScvGatewayCommandResultV1(exit_code: pub_cli.exit_code, output: pub_cli.output)
     if args[0] == "draft": return scv_gateway_draft_command_v1(args[1:])
     if args[0] == "snapshot": return scv_gateway_snapshot_command_v1(args[1:])
     if args[0] == "read": return scv_gateway_read_command_v1(args[1:])
@@ -205,7 +213,10 @@ fn scv_gateway_command_v1(args: [text]) -> ScvGatewayCommandResultV1:
         return _gateway_command_result_v1(1, "invalid_request", scv_gateway_command_help_v1())
     var config_path = ""
     var reason = ""
+    var tls_cert = ""
+    var tls_key = ""
     var development = false
+    var tls_proxy = false
     var index = 1
     while index < args.len():
         if args[index] == "--config" and config_path == "" and index + 1 < args.len():
@@ -214,13 +225,24 @@ fn scv_gateway_command_v1(args: [text]) -> ScvGatewayCommandResultV1:
         elif args[index] == "--reason" and reason == "" and index + 1 < args.len():
             reason = args[index + 1]
             index = index + 2
+        elif args[index] == "--tls-cert" and tls_cert == "" and index + 1 < args.len():
+            tls_cert = args[index + 1]
+            index = index + 2
+        elif args[index] == "--tls-key" and tls_key == "" and index + 1 < args.len():
+            tls_key = args[index + 1]
+            index = index + 2
         elif args[index] == "--development-loopback" and not development:
             development = true
             index = index + 1
+        elif args[index] == "--tls-terminated-proxy" and not tls_proxy:
+            tls_proxy = true
+            index = index + 1
         else:
             return _gateway_command_result_v1(1, "invalid_request", "Unknown, missing or duplicate gateway argument")
-    if not development:
-        return _gateway_command_result_v1(1, "tls_unavailable", "Production service refused: native TLS owner is not qualified. Development requires --development-loopback and --reason.")
+    if (tls_cert != "" or tls_key != "") and not scv_gateway_tls_server_supported_v1():
+        return _gateway_command_result_v1(1, "tls_unavailable", "Production service refused: native TLS server stream is unavailable (GAP-TLS-3). Use --tls-terminated-proxy on 127.0.0.1 with --reason or --development-loopback.")
+    if not development and not tls_proxy:
+        return _gateway_command_result_v1(1, "tls_unavailable", "Production service refused: native TLS owner is not qualified. Development requires --development-loopback and --reason, or --tls-terminated-proxy on 127.0.0.1 with --reason.")
     if config_path == "" or reason == "":
         return _gateway_command_result_v1(1, "invalid_request", scv_gateway_command_help_v1())
     val config = match scv_gateway_config_load_v1(config_path):
@@ -229,7 +251,7 @@ fn scv_gateway_command_v1(args: [text]) -> ScvGatewayCommandResultV1:
     val token = match scv_gateway_bearer_load_v1(config):
         case Err(_): return _gateway_command_result_v1(1, "credential_unavailable", "Gateway bearer environment reference is unset or invalid")
         case Ok(value): value
-    match scv_gateway_serve_v1(config, token, development, reason):
+    match scv_gateway_serve_with_mode_v1(config, token, development, tls_proxy, reason):
         case Err(_): _gateway_command_result_v1(1, "service_refused", "Loopback development listener could not start; production remains unavailable")
         case Ok(_): _gateway_command_result_v1(0, "stopped", "Read-only loopback development service stopped")
 

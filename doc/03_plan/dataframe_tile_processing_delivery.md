@@ -168,6 +168,10 @@ For PX-06, use both a present zero and a missing record value, then request a pa
 
 The [typed ready group-count receipt](evidence/processing_ready_u32_group_count_cpu_hybrid_2026-11-30.sdn) checks stable groups, exactly-once selectors and separate present-value counts on the native CPU and CUDA Hybrid Host routes. A present empty string counts as present. The first valid ticket still uses the original generation after an output-limit refusal. Strict CUDA rejects the Host-only route before accepting a ticket.
 
+### Tile panel slot qualification
+
+Use a two-slot CPU reference before admitting nested `gpu.pipeline` to authored native lowering. The first trace fixture uses odd M and N and K=5 with step 2. Require retirements 0:0, 1:0, 0:1 with widths 2, 2, 1, correct output for strided inputs and destinations, and bit parity with the scalar implementation. Exercise zero output extent, K zero, invalid or stale generations, and storage capacity refusal. Once the reference passes, connect source lowering with a separate target-scoped schedule and qualify both CUDA and Vulkan device readback. Evidence must distinguish bounded slot reuse from measured physical overlap.
+
 ### Strict GPU optional-U32 pair join
 
 Start device qualification with duplicate-preserving inner joins on CUDA and Vulkan. Use the same typed ready submission, bindings and result consumed by the CPU scope. Keep both optional-key policies and emit pairs ordered by left source ordinal, then right source ordinal. None matches only under `match_missing`, and an absent row's payload has no effect. Record support for each of the six join kinds as its differential tests pass.
@@ -186,6 +190,8 @@ The [software Vulkan join receipt](evidence/vulkan_inner_join_u32_software_ring_
 
 The [configured CUDA Inner join receipt](evidence/cuda_inner_join_u32_public_ready_gb10_2026-11-30.sdn) verifies the public strict scope on GB10 with exact frozen pairs and ticket consumption. The capped 16,384-pair result read 131,076 physical bytes. Nonempty disjoint input read four bytes and empty input returned NoWork.
 
+The [configured Vulkan Inner join receipt](evidence/vulkan_inner_join_u32_public_ready_gb10_2026-11-30.sdn) verifies the same public SOSIX boundary on physical GB10. It matches the CPU oracle and checks stable 16,384-pair output, device and driver identity, and exact readback accounting. It also distinguishes an empty input from a nonempty disjoint join.
+
 Qualify one authored bracket-key query under the default CPU selection, `processing_cuda_strict`, and `processing_vulkan_strict`. Verify both missing policies after observing completion under the same ticket. The five-pair and four-pair cases transfer 80 and 64 logical bytes. Strict device receipts read 44 and 36 physical bytes. Host receipts read zero. The authored operand order, exact gathered record fields and output-limit refusal must agree across selections. Inspect the entry MIR for the authenticated projection helper and require the native linked artifact to return the profile-specific origin.
 
 Extend the strict join lane with Left and Right under the same `JoinU32` ticket. Use the left side as probe for Left and the right side as probe for Right. Emit rows in probe source order, with matching build rows in original ordinal order. Both routes return pairs in left/right field order. The wire sentinel `0xffffffff` represents an absent output ordinal. Every U32 is still a valid input key.
@@ -199,6 +205,8 @@ Semi and Anti retain the same rank layout and flag bits and use three existence 
 Full join uses the verified left-major prefix and a stable suffix of unmatched right ordinals. During the prefix scatter, mark each matched right ordinal in private U32 storage. Scan the unmatched marks in the right input's original order. Keep the exact prefix count in a separate word before the public count header and reuse group scratch after the prefix scatter retires. The final count covers both segments. One empty side still produces its unmatched records. Both sides empty are NoWork.
 
 Use six Full phases in the shared join program. Phases 7–9 initialize marks, publish the left count and emit its pairs. Phases 10–12 scan unmatched right rows, publish the combined count and append their pairs. Keep both operand row counts in the original 13-word dispatch and supply the expected prefix count to phases 7–9 and the expected total to phases 10–12. Rank the right input only when both sides have rows. Validate the exact prefix, suffix order, nullable sides, duplicate multiplicities, both missing policies and the combined output cap. A physical result reads `4 + 8 × pairs` bytes and reports `16 × pairs` logical bytes.
+
+The [software Vulkan Full join receipt](evidence/vulkan_full_join_u32_software_ring_2026-11-30.sdn) verifies 74 raw ring cases, including both rank-free one-sided inputs, separate prefix and total count failures, exact-cap output, and all previous join modes on the expanded program. Configured physical qualification uses separate receipts.
 
 ### Strict GPU group and window qualification
 
@@ -243,6 +251,8 @@ The [native CPU Tile row-sum receipt](evidence/processing_inner_join_and_tile_su
 Use a separate strict Tile row-prefix device program under the existing Tile session and ring. Its seven U32 arguments carry nominal and valid extents, a mask flag, and offsets for packed binary16 and output words. The storage is the compact valid rectangle followed by optional participation bits and one poisoned output word per nominal position. Qualify positive areas up to 65,536 rows and 4,096 columns while the entire packet fits 16,777,216 U32 words. The zero-area path preserves typed dimensions and enters NoWork before allocating or preparing the device program.
 
 Each lane scans one nominal row, writes an absent sentinel at holes and padded positions, and resumes the running sum at the next participating lane. Verify ascending-column FP32 rounding, first-seed signed zero and canonical NaN against the reference. An all-masked positive area still completes the native operation and returns its full shape. Account for four physical bytes and five logical bytes per nominal position. Keep CPU and Hybrid Host results at zero physical readback.
+
+The [software Vulkan row-prefix receipt](evidence/vulkan_tile_row_prefix_shader_2026-11-30.sdn) verifies eight bit-exact valid cases and ten malformed packets that left storage untouched. The check covers signed zero, ordered carry, mask holes, canonical NaN and packet bounds. Configured physical qualification remains open.
 
 ## Qualification records and nonfunctional measures
 
@@ -306,6 +316,10 @@ The [Tile source receipt](evidence/configured_tile_source_2026-11-29.sdn) record
 The [profile admission receipt](evidence/native_processing_profile_admission_2026-11-29.sdn) verifies named Vulkan profile normalization and the existing CUDA environment override in a native helper fixture. Ordered source selectors retain the selected overlay, explicit source order and exterior entry before the worker handoff. Full CLI qualification still has to cover named selection through ordinary source admission and device execution.
 
 The [cross-domain dataflow receipt](evidence/dataframe_tile_dataflow_2026-11-29.sdn) verifies the canonical-copy portion of PX-06. One configured owner scans source records, gathers the selected values into a binary16 operand, runs GEMM and scans the completed scores back to original record 30. The same executable passes on CPU, strict CUDA and physical Vulkan. Compatible zero-copy import and compiler-generated cross-domain edges have separate acceptance cases.
+
+Qualify an optional resident Selection-to-Tile plan beside that copy fixture. Start with a U32 range filter over one captured batch and a distinct present binary16 value member. Prepare K=1 with one to 256 output columns and up to 65,536 source rows, subject to the provider's validated arena capacity. Keep the stable scan count and ordinals on the device through the indirect Tile consumer. Preserve the final ordinals, result values and explicit ReLU choice. Empty shapes and incompatible inputs can use the canonical route during preparation. This is a bounded native optimization for a compound request.
+
+Run the same qualified inputs with the extension disabled and enabled across strict CUDA and Vulkan. Include discontiguous selection, zero matches, signed zero, negative values, non-finite values, odd operand packing, ordinal bounds, and explicit missing-value conversion. Record ingress, intermediate and final transfer bytes independently. Require zero intermediate reads and zero repeated operand uploads. Assert one terminal ticket, descriptor and allocation retention through cancellation or unknown completion, no partial publication, and release only after verified retirement. Independent cross-ticket or cross-provider imports remain a later qualification case.
 
 The Tile fixture also qualifies empty output rows and columns as zero-byte NoWork through all three configured profiles. A zero inner dimension still writes a nonempty output with the declared shape, including the expected zero values and the selected execution origin.
 
