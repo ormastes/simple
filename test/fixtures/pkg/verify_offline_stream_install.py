@@ -22,6 +22,7 @@ def main():
     parser.add_argument("archive", type=Path)
     parser.add_argument("--target", required=True)
     parser.add_argument("--temp-parent", type=Path)
+    parser.add_argument("--verify-members", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     source = args.archive.resolve(strict=True)
@@ -60,6 +61,38 @@ def main():
         assert digest_stream(payload) == expected
     (pointer,) = long_path(store).rglob("active.sdn")
     pointer_before = pointer.read_bytes(), pointer.stat().st_mtime_ns
+
+    if args.verify_members:
+        generation_parent = str(pointer.parent).removeprefix("\\\\?\\")
+        verify_command = [str(binary), "pkg", "verify", package, f"--registry={fixture.REGISTRY}",
+                          f"--generation-parent={generation_parent}", "--json"]
+        verify_env = dict(os.environ, SIMPLE_USER_STORAGE_ROOT=str(store),
+                          SIMPLE_WORKTREE_STORAGE_ROOT=str(root / "verify-worktree-state"))
+
+        def verify(label):
+            checked = subprocess.run(verify_command, cwd=root, env=verify_env,
+                                     capture_output=True, text=True, timeout=120)
+            (root / (label + ".log")).write_text(checked.stdout + checked.stderr, encoding="utf-8")
+            return checked
+
+        healthy = verify("verify-members")
+        assert healthy.returncode == 0, root
+        report = json.loads(healthy.stdout)
+        assert report["status"] == "member_bytes_verified" and report["packages"] == 1
+        assert report["files"] == 4 and report["pointer_sha256"] == fixture.digest(pointer_before[0])
+        with payloads[0].open("r+b") as payload:
+            byte = payload.read(1)
+            payload.seek(0)
+            payload.write(bytes([byte[0] ^ 1]))
+        try:
+            tampered = verify("verify-tampered-member")
+            assert tampered.returncode != 0, root
+            assert "SHA-256 differs" in json.loads(tampered.stdout)["reason"], root
+        finally:
+            with payloads[0].open("r+b") as payload:
+                payload.seek(0)
+                payload.write(byte)
+        assert (pointer.read_bytes(), pointer.stat().st_mtime_ns) == pointer_before
 
     raw = snapshot / "objects" / "sha256" / f"{digest}.spk"
     held = raw.with_suffix(".held")

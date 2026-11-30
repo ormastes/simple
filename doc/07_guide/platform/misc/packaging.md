@@ -50,6 +50,21 @@ New lock writes replace the file atomically and store Git URLs and commit IDs
 in separate SDN fields. The reader accepts the older combined source field
 and refuses duplicate package entries or unsupported schema versions.
 
+Use `simple pkg list` to inspect dependencies declared by the workspace
+manifest and their lock and view state. Add `--dev` to include development
+dependencies. `simple pkg verify NAME` checks a workspace Git view against
+its locked source and commit and observes Git's clean-tree status.
+For a path dependency it verifies the view target, whose contents can change.
+
+Use `simple pkg verify @scope/name --registry=ID --generation-parent=DIR` to
+stream and check the files listed in an active managed registry receipt.
+Supply the absolute path to the owned installed package slot. A graph check
+covers the receipt-listed files of each node. The command checks exact
+lengths and SHA-256 without fetching anything. It reports byte integrity for
+listed members under the managed-store ownership model. Policy freshness,
+file modes and extra files are outside this check. Older receipts remain
+readable for activation and need a new generation for per-member proof.
+
 ---
 
 ## Building Distribution Packages

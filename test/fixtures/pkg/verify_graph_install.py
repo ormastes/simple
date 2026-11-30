@@ -5,6 +5,7 @@ from io import BytesIO
 import gzip
 import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -16,6 +17,7 @@ arguments = argparse.ArgumentParser(description=__doc__)
 arguments.add_argument("binary", type=Path, help="Native Simple package client")
 arguments.add_argument("--target", required=True, help="Canonical execution host triple")
 arguments.add_argument("--frozen-contract", action="store_true", help="Run the separate exact registry lock regression")
+arguments.add_argument("--verify-members", action="store_true", help="Verify receipt-bound graph members and refuse a same-size change")
 arguments.add_argument("--temp-parent", type=Path, help="Existing directory for retained diagnostic fixtures")
 options = arguments.parse_args()
 repo = Path(__file__).resolve().parents[3]
@@ -206,6 +208,29 @@ for name in names:
     payloads = list(store.rglob(name.split("/")[-1] + ".txt"))
     expected = f"{name}@1.0.0\n".encode("ascii")
     assert sum(blob.read_bytes() == expected for blob in payloads) == 1
+if options.verify_members:
+    verify_args = [str(binary), "pkg", "verify", root_name, f"--registry={registry}",
+                   f"--generation-parent={pointer.parent}", "--json"]
+
+    def verify_graph(label):
+        result = subprocess.run(verify_args, cwd=root, capture_output=True, timeout=120)
+        (root / f"{label}.log").write_bytes(result.stdout + result.stderr)
+        return result, json.loads(result.stdout)
+
+    result, result_report = verify_graph("verify-graph-members")
+    assert result.returncode == 0, root
+    assert result_report["status"] == "member_bytes_verified"
+    assert result_report["packages"] == len(names)
+    assert result_report["pointer_sha256"] == sha(initial[0])
+    core, = store.rglob("core.txt")
+    original = core.read_bytes()
+    core.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+    try:
+        result, result_report = verify_graph("verify-tampered-graph-member")
+        assert result.returncode != 0 and "SHA-256 differs" in result_report["reason"], root
+    finally:
+        core.write_bytes(original)
+    assert (pointer.read_bytes(), pointer.stat().st_mtime_ns) == initial
 stages = set(store.rglob(".simple-package-stage-*"))
 install(first, 0, "already_active")
 assert (pointer.read_bytes(), pointer.stat().st_mtime_ns) == initial and set(store.rglob(".simple-package-stage-*")) == stages

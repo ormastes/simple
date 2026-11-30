@@ -1,6 +1,7 @@
 # Resolve a committed pointer only through its exact generation receipt.
 use app.pkg.archive_activation.{PACKAGE_ACTIVE_POINTER, PACKAGE_ACTIVE_POINTER_MAX, _parse_package_active_pointer}
 use app.pkg.archive_generation.{_package_stage_generation}
+use app.pkg.archive_generation_verify.{PackageGenerationByteProof, verify_bound_generation_member_bytes}
 use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.pkg.registry_install.{PackageRegistryInstallPlan}
 use app.pkg.registry_policy.{PackageInstallPolicyContext, require_registry_install_policy}
@@ -31,6 +32,22 @@ pub struct ActivePackageGeneration:
     pointer_sha256: text
 
 pub fn read_active_package_generation(parent: text, registry: text, package_name: text) -> Result<ActivePackageGeneration, text>:
+    val (active, _) = _read_active_package_generation_and_receipt(parent, registry, package_name)?
+    Ok(active)
+
+pub struct VerifiedActivePackageBytes:
+    active: ActivePackageGeneration
+    proof: PackageGenerationByteProof
+
+pub fn verify_active_package_member_bytes(parent: text, registry: text, package_name: text) -> Result<VerifiedActivePackageBytes, text>:
+    val (active, receipt) = _read_active_package_generation_and_receipt(parent, registry, package_name)?
+    val proof = verify_bound_generation_member_bytes(active.payload_root, receipt)?
+    val pointer_bytes = file_read_under_root_bytes(parent, PACKAGE_ACTIVE_POINTER, PACKAGE_ACTIVE_POINTER_MAX)?
+    if package_bytes_sha256(pointer_bytes)? != active.pointer_sha256:
+        return Err("Active package pointer changed during verification")
+    Ok(VerifiedActivePackageBytes(active: active, proof: proof))
+
+fn _read_active_package_generation_and_receipt(parent: text, registry: text, package_name: text) -> Result<(ActivePackageGeneration, SdnValue), text>:
     if not dir_is_real_no_follow(parent):
         return Err("Package activation requires an owned real generation parent")
     val pointer_bytes = file_read_under_root_bytes(parent, PACKAGE_ACTIVE_POINTER, PACKAGE_ACTIVE_POINTER_MAX)?
@@ -42,14 +59,17 @@ pub fn read_active_package_generation(parent: text, registry: text, package_name
     val receipt_bytes = file_read_under_root_bytes(parent, pointer.generation + ".sdn", 4194304)?
     if package_bytes_sha256(receipt_bytes)? != pointer.receipt_sha256:
         return Err("Active package generation receipt digest differs from its pointer")
-    val limits = SdnStrictLimitsV1(max_source_bytes: 4194304, max_depth: 8, max_nodes: 131072,
-        max_rows: 0, max_cells: 0, max_columns: 0)
-    val receipt = match sdn_parse_strict_bytes_v1(receipt_bytes, limits):
-        case Ok(document): document.value
-        case Err(issue): return Err("Invalid active package generation receipt ({issue.code})")
+    val receipt = decode_installed_generation_receipt(receipt_bytes)?
     _require_active_package_receipt_fields(receipt, pointer)?
     val digest = package_bytes_sha256(pointer_bytes)?
-    Ok(ActivePackageGeneration(pointer: pointer, payload_root: payload_root, pointer_sha256: digest))
+    Ok((ActivePackageGeneration(pointer: pointer, payload_root: payload_root, pointer_sha256: digest), receipt))
+
+fn decode_installed_generation_receipt(bytes: [u8]) -> Result<SdnValue, text>:
+    val limits = SdnStrictLimitsV1(max_source_bytes: 4194304, max_depth: 8, max_nodes: 131072,
+        max_rows: 0, max_cells: 0, max_columns: 0)
+    match sdn_parse_strict_bytes_v1(bytes, limits):
+        case Ok(document): Ok(document.value)
+        case Err(issue): Err("Invalid active package generation receipt ({issue.code})")
 
 fn _read_active_package_pointer_fields(value: SdnValue, parent: text, registry: text, package_name: text) -> Result<ActivePackagePointer, text>:
     if _release_text(value, "schema")? != "simple-package-active/1" or _release_text(value, "registry")? != registry or

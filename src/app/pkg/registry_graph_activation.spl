@@ -1,9 +1,10 @@
 # One atomic graph pointer; preparation never writes individual active pointers.
 # Caller supplies a complete solver graph, authenticated plans and durable owned
 # generation roots. No GC may reclaim these roots: this owner creates no leases.
-use app.pkg.archive_active_state.{read_active_package_generation}
+use app.pkg.archive_active_state.{decode_installed_generation_receipt, read_active_package_generation}
 use app.pkg.archive_files.{publish_package_bytes_noreplace}
 use app.pkg.archive_generation.{PreparedPackageGeneration, _package_stage_generation}
+use app.pkg.archive_generation_verify.{PackageGenerationByteProof, verify_bound_generation_member_bytes}
 use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.pkg.archive_selection.{PackageArchiveSelection}
 use app.pkg.archive_stage.{_package_stage_bytes_equal}
@@ -14,6 +15,7 @@ use app.pkg.registry_state.{lock_current_registry_snapshot, require_current_regi
 use app.pkg.release_sidecar.{_release_text, _release_integer}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.path_pure.{path_basename, path_dirname}
 use std.common.sdn.encode.{sdn_encode_canonical, sdn_canonical_key_order}
 use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
 use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
@@ -22,6 +24,7 @@ use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
 use std.nogc_sync_mut.io.file_ops.{file_read_under_root_bytes, file_write_bytes_under_root,
     file_lock, file_unlock, directory_fsync, file_exists}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.nogc_sync_mut.fs.host_path.{host_path_canonical}
 
 val REGISTRY_GRAPH_POINTER = "active.sdn"
 val REGISTRY_GRAPH_RECEIPT_MAX = 1048576
@@ -334,3 +337,83 @@ fn _validate_registry_root_pointer(parent: text, record: SdnValue) -> Result<(),
             _release_text(receipt, "root_package")? != _release_text(record, "root_package")?:
         return Err("Registry root graph receipt identity mismatch")
     Ok(())
+
+pub struct VerifiedRegistryGraphBytes:
+    pointer_sha256: text
+    @allow(primitive_api) # reason: bounded count of verified graph package nodes
+    packages: i64
+    proof: PackageGenerationByteProof
+
+pub fn verify_active_registry_graph_bytes(parent: text, registry: text,
+        root_package: text) -> Result<VerifiedRegistryGraphBytes, text>:
+    if not dir_is_real_no_follow(parent):
+        return Err("Graph verification requires an owned real parent")
+    val pointer_bytes = file_read_under_root_bytes(parent, REGISTRY_GRAPH_POINTER, 8192)?
+    val pointer = _graph_parse_record(pointer_bytes)?
+    if _release_text(pointer, "schema")? != "simple-registry-graph-active/1" or
+            _release_text(pointer, "registry")? != registry or _release_text(pointer, "root_package")? != root_package:
+        return Err("Active graph belongs to a different package authority")
+    val receipt_digest = _release_text(pointer, "receipt_sha256")?
+    if not sha256_lower_hex_valid(receipt_digest):
+        return Err("Invalid active graph receipt digest")
+    val file = file_read_under_root_bytes(parent, "graph-" + receipt_digest + ".sdn", REGISTRY_GRAPH_RECEIPT_MAX)?
+    if package_bytes_sha256(file)? != receipt_digest:
+        return Err("Active graph receipt digest mismatch")
+    val receipt = _graph_parse_record(file)?
+    if _release_text(receipt, "schema")? != "simple-registry-graph-generation/1" or
+            _release_text(receipt, "registry")? != registry or _release_text(receipt, "root_package")? != root_package:
+        return Err("Active graph receipt identity mismatch")
+    val nodes = match receipt.get("nodes"):
+        case Some(SdnValue.Array(values)): values
+        case _: return Err("Missing active graph node inventory")
+    if nodes.len() < 1 or nodes.len() > 128:
+        return Err("Active graph node count outside verification bounds")
+    val root = host_path_canonical(parent)
+    if not sha256_lower_hex_valid(path_basename(root)):
+        return Err("Graph verification requires the owned package slot")
+    val directory = path_dirname(root)
+    var seen: Dict<text, text> = {}
+    var files = 0
+    var bytes = 0
+    for node in nodes:
+        val name = _release_text(node, "package")?
+        val location = host_path_canonical(_release_text(node, "owned_parent")?)
+        if seen.contains_key(name):
+            return Err("Active graph contains duplicate package nodes")
+        if path_dirname(location) != directory or not sha256_lower_hex_valid(path_basename(location)) or
+                (name == root_package and location != root):
+            return Err("Graph node generation lies outside the owned slot directory")
+        seen[name] = location
+        val proof = _verify_active_registry_graph_node(node, registry, name, location)?
+        files = proof.file_count + files
+        bytes = proof.bytes + bytes
+    if not seen.contains_key(root_package):
+        return Err("Active graph is missing its root package")
+    val pointer_digest = package_bytes_sha256(pointer_bytes)?
+    val current = file_read_under_root_bytes(parent, REGISTRY_GRAPH_POINTER, 8192)?
+    if package_bytes_sha256(current)? != pointer_digest:
+        return Err("Active graph pointer changed during verification")
+    Ok(VerifiedRegistryGraphBytes(pointer_sha256: pointer_digest, packages: nodes.len(),
+        proof: PackageGenerationByteProof(file_count: files, bytes: bytes)))
+
+fn _verify_active_registry_graph_node(node: SdnValue, registry: text, name: text,
+        parent: text) -> Result<PackageGenerationByteProof, text>:
+    val generation = _release_text(node, "generation")?
+    val payload = parent + "/" + generation
+    _package_stage_generation(parent, payload)?
+    if not dir_is_real_no_follow(parent) or not dir_is_real_no_follow(payload):
+        return Err("Active graph node payload is unavailable")
+    val expected = _release_text(node, "receipt_sha256")?
+    val file = file_read_under_root_bytes(parent, generation + ".sdn", 4194304)?
+    if package_bytes_sha256(file)? != expected:
+        return Err("Active graph node receipt digest mismatch")
+    val receipt = decode_installed_generation_receipt(file)?
+    if _release_text(receipt, "schema")? != "simple-package-generation/1" or
+            _release_text(receipt, "generation")? != generation or
+            _release_text(receipt, "registry")? != registry or
+            _release_text(receipt, "package")? != name or
+            _release_text(receipt, "version")? != _release_text(node, "version")? or
+            _release_text(receipt, "archive_sha256")? != _release_text(node, "archive_sha256")? or
+            _release_text(receipt, "sidecar_sha256")? != _release_text(node, "sidecar_sha256")?:
+        return Err("Active graph node receipt identity mismatch")
+    verify_bound_generation_member_bytes(payload, receipt)
