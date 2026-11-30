@@ -1,4 +1,5 @@
 use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.registry_policy.{_decode_package_install_policy_fields}
 use app.pkg.registry_release_shard.{PackageReleaseShardTrust, verify_package_release_shard, _bind_release_shard_reference}
 use app.pkg.registry_snapshot.{PackageShardRequest, PackageSnapshotTrust, verify_package_snapshot, _bind_package_snapshot}
 use std.common.sdn.value.{SdnValue}
@@ -30,6 +31,18 @@ fn main() -> i64:
     if reference.shard.expected_sha256 != digest or reference.policy_sha256 != digest or reference.policy_length != 700:
         print "FAIL snapshot reference changed the policy or shard binding"
         return 1
+    val projected = SdnValue.Dict({"schema": SdnValue.String("simple-registry-policy/1"), "registry": SdnValue.String(identity.registry),
+        "revision": SdnValue.Int(3), "expires_unix_seconds": SdnValue.Int(122), "install_denials": SdnValue.Array([
+            SdnValue.Dict({"kind": SdnValue.String("digest"), "subject": SdnValue.String(digest), "reason": SdnValue.String("fixture-deny")})])})
+    match _decode_package_install_policy_fields(projected, reference):
+        case Ok(policy):
+            if policy.revision != 3 or policy.denials.len() != 1 or policy.denials[0].subject != digest:
+                print "FAIL decoded policy changed the signed denial projection"
+                return 1
+        case Err(reason):
+            print "FAIL rejected a matching registry policy projection: {reason}"
+            return 1
+    print "PASS decoded moderation projection binds the parent's policy revision"
     val trust = reference.shard
     match verify_package_release_shard([97u8], [], trust, identity):
         case Ok(_):
@@ -39,13 +52,13 @@ fn main() -> i64:
             if not reason.contains("detached Ed25519"):
                 print "FAIL unexpected unsigned shard verdict: {reason}"
                 return 1
-    val release = SdnValue.Dict({"length": SdnValue.Int(1234), "sha256": SdnValue.String(digest),
+    val release = SdnValue.Dict({"length": SdnValue.Int(1234), "sha256": SdnValue.String(digest), "publisher_id": SdnValue.String("publisher-42"),
         "package": SdnValue.Dict({"registry": SdnValue.String(identity.registry), "name": SdnValue.String(identity.name),
             "version": SdnValue.String(identity.version), "kind": SdnValue.String(identity.kind)})})
     val accepted = _probe_release_shard(8, 3, 120, [release])
     match _bind_release_shard_reference(accepted, digest, trust, identity):
         case Ok(reference):
-            if reference.generation != 8 or reference.policy_revision != 3 or reference.sidecar.length != 1234:
+            if reference.generation != 8 or reference.policy_revision != 3 or reference.sidecar.length != 1234 or reference.publisher_id != "publisher-42":
                 print "FAIL signed shard fields changed during binding"
                 return 1
         case Err(reason):

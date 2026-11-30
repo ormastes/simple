@@ -1,0 +1,104 @@
+# Decode and apply active install denials from the accepted registry snapshot.
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.archive_selection.{PackageArchiveSelection}
+use app.pkg.registry_release_shard.{PackageReleaseShardReference}
+use app.pkg.registry_snapshot.{PackageSnapshotReference}
+use app.pkg.release_sidecar.{_release_integer, _release_text, _release_optional_text}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+
+pub struct PackageInstallDenial:
+    kind: text
+    subject: text
+    version: text?
+    reason: text
+
+pub struct PackageRegistryPolicy:
+    registry: text
+    snapshot_sha256: text
+    generation: i64
+    revision: i64
+    expires_unix_seconds: i64
+    denials: [PackageInstallDenial]
+
+pub struct PackageInstallPolicyContext:
+    policy: PackageRegistryPolicy
+    release: PackageReleaseShardReference
+    now_unix_seconds: i64
+
+pub fn decode_package_registry_policy(data: [u8], snapshot: PackageSnapshotReference) -> Result<PackageRegistryPolicy, text>:
+    if data.len() < 1 or data.len() > 1048576 or data.len() != snapshot.policy_length:
+        return Err("Registry policy length differs from the snapshot binding or exceeds its limit")
+    if not sha256_lower_hex_valid(snapshot.policy_sha256):
+        return Err("Registry policy requires the snapshot's trusted SHA-256 digest")
+    val digest = package_bytes_sha256(data)?
+    if digest != snapshot.policy_sha256:
+        return Err("Registry policy SHA-256 differs from the snapshot binding")
+    val limits = SdnStrictLimitsV1(max_source_bytes: 1048576, max_depth: 8, max_nodes: 32768,
+        max_rows: 0, max_cells: 0, max_columns: 0)
+    val record = match sdn_parse_strict_bytes_v1(data, limits):
+        case Ok(document): document.value
+        case Err(issue): return Err("Invalid registry policy ({issue.code}) at line {issue.line}: {issue.message}")
+    _decode_package_install_policy_fields(record, snapshot)
+
+fn _decode_package_install_policy_fields(record: SdnValue, snapshot: PackageSnapshotReference) -> Result<PackageRegistryPolicy, text>:
+    if _release_text(record, "schema")? != "simple-registry-policy/1" or _release_text(record, "registry")? != snapshot.shard.registry:
+        return Err("Registry policy schema or authority differs from the snapshot binding")
+    val revision = _release_integer(record, "revision")?
+    val expires = _release_integer(record, "expires_unix_seconds")?
+    if revision != snapshot.policy_revision or expires > snapshot.expires_unix_seconds:
+        return Err("Registry policy revision or expiry differs from the snapshot binding")
+    if expires <= snapshot.shard.now_unix_seconds:
+        return Err("Registry policy is expired")
+    val values = match record.get("install_denials"):
+        case Some(SdnValue.Array(items)): items
+        case _: return Err("Registry policy requires an install_denials list")
+    if values.len() > 2048:
+        return Err("Registry policy exceeds the install denial limit")
+    var denials: [PackageInstallDenial] = []
+    for item in values:
+        val kind = _release_text(item, "kind")?
+        val subject = _release_text(item, "subject")?
+        val version = _release_optional_text(item, "version")?
+        val reason = _release_text(item, "reason")?
+        if kind == "version":
+            if not version.?:
+                return Err("Registry version denial requires an exact version")
+        else:
+            if version.?:
+                return Err("Registry version scope is valid only for a version denial")
+            if kind == "digest":
+                if not sha256_lower_hex_valid(subject):
+                    return Err("Registry digest denial requires lowercase SHA-256")
+            elif kind != "package" and kind != "publisher":
+                return Err("Unsupported registry install denial kind")
+        denials.push(PackageInstallDenial(kind: kind, subject: subject, version: version, reason: reason))
+    Ok(PackageRegistryPolicy(registry: snapshot.shard.registry, snapshot_sha256: snapshot.sha256,
+        generation: snapshot.generation, revision: revision, expires_unix_seconds: expires, denials: denials))
+
+pub fn require_registry_install_policy(selection: PackageArchiveSelection, context: PackageInstallPolicyContext) -> Result<(), text>:
+    val identity = selection.identity
+    val policy = context.policy
+    val release = context.release
+    val source = release.sidecar.identity
+    val now = context.now_unix_seconds
+    if now <= 0 or now >= policy.expires_unix_seconds or now >= release.expires_unix_seconds:
+        return Err("Registry install policy or release authorization is expired")
+    if policy.registry != identity.registry or policy.snapshot_sha256 != release.snapshot_sha256 or
+            policy.generation != release.generation or policy.revision != release.policy_revision:
+        return Err("Registry install policy and release must come from the same snapshot")
+    if identity.registry != source.registry or identity.name != source.name or identity.version != source.version or
+            identity.kind != source.kind or selection.sidecar_sha256 != release.sidecar.sha256 or release.publisher_id == "":
+        return Err("Registry install policy requires the authenticated selected release")
+    for denial in policy.denials:
+        val denied = match denial.kind:
+            case "package": denial.subject == identity.name
+            case "publisher": denial.subject == release.publisher_id
+            case "version": denial.subject == identity.name and (denial.version ?? "") == identity.version
+            case "digest": denial.subject == selection.artifact.sha256
+            case _: return Err("Registry install policy contains an unsupported denial")
+        if denied:
+            return Err("Registry policy denies this {denial.kind}: {denial.reason}")
+    Ok(())

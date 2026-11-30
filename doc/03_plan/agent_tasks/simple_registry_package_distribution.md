@@ -163,7 +163,14 @@ The fixture passed the decoded parent-to-shard binding and mismatched policy
 revision refusal. OpenSSL verified the independent signed-byte fixture. The
 rc.71 Simple runner reported its Ed25519 provider unavailable through the
 checked wrapper, leaving successful signed-byte execution, durable revision
-state, and applicable moderation open.
+state, and end-to-end moderation open.
+
+The staging entrypoint now requires a fresh moderation projection from the
+same snapshot as the publisher binding and selected sidecar. The Windows probe
+accepted matching policy and rejected digests, publishers and expired contexts
+before archive hashing. The parsed projection probe passed the policy revision
+binding. Signed-byte verification, before-resolution moderation, durable offline
+denials, and activation-time refresh remain open.
 
 The writer now generates `metadata/integrity.sdn` from the payload, and staging
 requires the exact same member set and per-file SHA-256 digests before writing

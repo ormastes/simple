@@ -1,8 +1,11 @@
 use app.pkg.archive.{PackageArchiveLimits}
 use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorPhase, PackageDescriptorVariant}
 use app.pkg.archive_host.{PackageArchiveHost}
-use app.pkg.archive_selection.{PackageArchiveCandidate, PackageArchiveRequest, PackageReleaseArtifacts, select_package_archive}
+use app.pkg.archive_selection.{PackageArchiveCandidate, PackageArchiveRequest, PackageArchiveSelection, PackageReleaseArtifacts, select_package_archive}
 use app.pkg.archive_stage.{stage_verified_package_archive}
+use app.pkg.registry_policy.{PackageInstallDenial, PackageInstallPolicyContext, PackageRegistryPolicy, require_registry_install_policy}
+use app.pkg.registry_release_shard.{PackageReleaseShardReference}
+use app.pkg.release_sidecar.{PackageReleaseSidecarBinding}
 
 fn main() -> i64:
     val host = PackageArchiveHost(triple: "x86_64-pc-windows-msvc", cpu_baselines: ["x86-64-v2", "x86-64"],
@@ -14,7 +17,7 @@ fn main() -> i64:
     val incompatible = _probe_artifact("x86_64-pc-windows-gnu", Some("x86-64-v2"), 4, digest)
     val earlier_phase = _probe_artifact(host.triple, Some("x86-64-v2"), 3, digest)
     val preferred = _probe_artifact(host.triple, Some("x86-64-v2"), 4, digest)
-    val release = PackageReleaseArtifacts(identity: identity, candidates: [generic, earlier_phase, incompatible, preferred])
+    val release = PackageReleaseArtifacts(identity: identity, sidecar_sha256: digest, candidates: [generic, earlier_phase, incompatible, preferred])
     val picked = match select_package_archive(release, request, host):
         case Ok(selection): selection
         case Err(reason):
@@ -31,7 +34,8 @@ fn main() -> i64:
         return 1
     print "PASS variant selection filters host and phase, prefers a supported CPU baseline, and rejects ties"
     val limits = PackageArchiveLimits(compressed_bytes: 4096, expanded_bytes: 4096, files: 10)
-    match stage_verified_package_archive([0u8], picked, limits, host, ""):
+    val allowed = _probe_policy_context(picked, [], 100)
+    match stage_verified_package_archive([0u8], picked, limits, host, allowed, ""):
         case Ok(_):
             print "FAIL staging accepted a body shorter than the selected artifact"
             return 1
@@ -40,7 +44,49 @@ fn main() -> i64:
                 print "FAIL staging should reject archive length before hashing: {reason}"
                 return 1
     print "PASS staging enforces selected artifact length before hashing"
+    match require_registry_install_policy(picked, allowed):
+        case Ok(_): ()
+        case Err(reason):
+            print "FAIL refused matching current policy: {reason}"
+            return 1
+    val deny = PackageInstallDenial(kind: "digest", subject: digest, version: None, reason: "fixture-deny")
+    val forbidden = _probe_policy_context(picked, [deny], 100)
+    match stage_verified_package_archive([0u8; 128], picked, limits, host, forbidden, ""):
+        case Ok(_):
+            print "FAIL staging accepted denied package bytes"
+            return 1
+        case Err(reason):
+            if not reason.contains("denies this digest"):
+                print "FAIL staging should reject the digest denial before hashing: {reason}"
+                return 1
+    val ban = PackageInstallDenial(kind: "publisher", subject: "publisher-42", version: None, reason: "fixture-ban")
+    match require_registry_install_policy(picked, _probe_policy_context(picked, [ban], 100)):
+        case Ok(_):
+            print "FAIL accepted banned publisher"
+            return 1
+        case Err(reason):
+            if not reason.contains("denies this publisher"):
+                print "FAIL unexpected publisher verdict: {reason}"
+                return 1
+    match require_registry_install_policy(picked, _probe_policy_context(picked, [], 120)):
+        case Ok(_):
+            print "FAIL accepted expired policy"
+            return 1
+        case Err(reason):
+            if not reason.contains("expired"):
+                print "FAIL unexpected policy expiry verdict: {reason}"
+                return 1
+    print "PASS current policy accepts the bound release and refuses digest, publisher and expired authorization"
     0
+
+fn _probe_policy_context(selection: PackageArchiveSelection, denials: [PackageInstallDenial], now: i64) -> PackageInstallPolicyContext:
+    val policy = PackageRegistryPolicy(registry: selection.identity.registry, snapshot_sha256: selection.sidecar_sha256,
+        generation: 8, revision: 3, expires_unix_seconds: 120, denials: denials)
+    val sidecar = PackageReleaseSidecarBinding(identity: selection.identity, sha256: selection.sidecar_sha256, length: 500)
+    val release = PackageReleaseShardReference(generation: 8, shard_sha256: selection.sidecar_sha256,
+        snapshot_sha256: selection.sidecar_sha256, publisher_id: "publisher-42", policy_revision: 3,
+        expires_unix_seconds: 121, sidecar: sidecar)
+    PackageInstallPolicyContext(policy: policy, release: release, now_unix_seconds: now)
 
 fn _probe_phase(number: i64) -> PackageDescriptorPhase:
     PackageDescriptorPhase(schema: "simple-bootstrap-phase/1", number: number)
@@ -53,7 +99,8 @@ fn _probe_artifact(triple: text, baseline: text?, phase: i64, digest: text) -> P
 
 fn _expect_selection_refusal(identity: PackageDescriptorIdentity, candidates: [PackageArchiveCandidate],
         request: PackageArchiveRequest, host: PackageArchiveHost, diagnostic: text) -> bool:
-    val release = PackageReleaseArtifacts(identity: identity, candidates: candidates)
+    val release = PackageReleaseArtifacts(identity: identity, candidates: candidates,
+        sidecar_sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
     match select_package_archive(release, request, host):
         case Ok(_): print "FAIL expected rejected selection: {diagnostic}"
         case Err(reason):

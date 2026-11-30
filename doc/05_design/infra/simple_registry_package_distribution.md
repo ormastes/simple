@@ -167,7 +167,7 @@ exact digest from the trusted parent snapshot, plus the recorded generation,
 policy floor, and clock. The `simple-registry-release-shard/1` document carries
 `registry`, `shard`, `generation`, `policy_revision`, `issued_unix_seconds`,
 `expires_unix_seconds`, and up to 512 `releases`. Each release binds its `package`
-identity to the sidecar `sha256` and byte `length`. The reader refuses stale
+identity and stable `publisher_id` to the sidecar `sha256` and byte `length`. The reader refuses stale
 revisions, changed bytes at the accepted generation, expired documents, and
 duplicate references to the requested release. The parent
 `simple-registry-snapshot/1` document uses a separately configured snapshot key.
@@ -265,6 +265,14 @@ rollback. Strict new installs refuse expired metadata/unsafe clocks. Offline
 snapshots enforce known policy with explicit expiry rules and cannot learn new
 bans. Signed expiry, not HTTP TTL, bounds adversarial freshness. Scheduled CI
 delay can cause expiry; no real-time ban SLA is promised.
+
+The client-side `simple-registry-policy/1` projection carries `registry`,
+`revision`, `expires_unix_seconds`, and `install_denials`. Entries identify a
+`kind` (`package`, `publisher`, `version`, or `digest`), exact `subject`, and
+`reason`. Version denials also require `version`. This is the active denial
+projection of the moderation ledger, including resolved restoration decisions.
+Staging checks that policy, publisher binding and selected sidecar belong to
+the same snapshot, then checks denials before hashing or writing archive bytes.
 
 Untrusted PRs parse bounded declarative records only. They cannot execute app
 hooks/generators/expressions, replace validators/workflows/admin/trust data, or
