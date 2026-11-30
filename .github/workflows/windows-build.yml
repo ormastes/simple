@@ -247,7 +247,25 @@ jobs:
           target_libdir=$(rustc --target "${{ matrix.rust-target }}" --print target-libdir)
           test -d "$target_libdir"
 
+      - name: Project producer Cargo cache authority
+        if: github.event_name == 'workflow_dispatch' && inputs.producer_only
+        shell: bash
+        run: sh scripts/check/windows-msvc-producer-controller.shs cargo
+
+      - name: Restore canonical producer Cargo cache
+        if: github.event_name == 'workflow_dispatch' && inputs.producer_only
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ env.CARGO_HOME }}/registry
+            ${{ env.CARGO_HOME }}/git
+            ${{ env.CARGO_TARGET_DIR }}
+          key: msvc-producer-cargo-nightly-2026-09-15-${{ hashFiles('src/compiler_rust/Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            msvc-producer-cargo-nightly-2026-09-15-${{ hashFiles('src/compiler_rust/Cargo.lock') }}-
+
       - name: Cache Cargo
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.producer_only) }}
         uses: actions/cache@v4
         with:
           path: |
@@ -318,13 +336,16 @@ jobs:
         shell: bash
         run: |
           SEED="src/compiler_rust/target/${{ matrix.rust-target }}/bootstrap/simple.exe"
+          if [ "${{ github.event_name == 'workflow_dispatch' && inputs.producer_only }}" = true ]; then
+            SEED="$(cygpath -u "$CARGO_TARGET_DIR")/${{ matrix.rust-target }}/bootstrap/simple.exe"
+          fi
           if [ ! -f "$SEED" ]; then
             echo "::error::Seed binary not found at $SEED"
             exit 1
           fi
           echo "Seed binary size: $(wc -c < "$SEED") bytes"
           "$SEED" --version
-          SIMPLE_BIN="$PWD/$SEED" sh scripts/check/fast-verify-bootstrap-scripts.shs
+          SIMPLE_BIN="$(cygpath -am "$SEED")" sh scripts/check/fast-verify-bootstrap-scripts.shs
 
       - name: Project canonical MSVC source and storage authorities
         if: github.event_name == 'workflow_dispatch' && inputs.producer_only
@@ -397,40 +418,67 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Retain MSVC producer qualification diagnostics
-        if: always() && github.event_name == 'workflow_dispatch' && inputs.producer_only
+      - name: Capture critical canonical MSVC failure evidence first
+        id: critical-retention
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.producer_only && env.CARGO_TARGET_DIR != ''
+        continue-on-error: true
+        shell: pwsh
+        run: >-
+          python scripts/check/retain-windows-msvc-bootstrap.py collect
+          --workspace "${{ github.workspace }}" --source "${{ github.sha }}"
+          --descriptor build/msvc-producer-controller/retention-roots.sdn --mode critical
+          --fallback-descriptor build/msvc-producer-controller/cargo-retention-roots.sdn
+          --github-output "$env:GITHUB_OUTPUT"
+
+      - name: Upload critical canonical MSVC evidence independently
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.producer_only && steps.critical-retention.outputs.safe == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: msvc-producer-diagnostics-${{ github.sha }}
-          path: |
-            build/msvc-producer/**
-            build/msvc-producer-controller/**
-            build/msvc-producer-hello-cache/**
-            src/compiler_rust/target/${{ matrix.rust-target }}/bootstrap/*.exe
-            src/compiler_rust/target/${{ matrix.rust-target }}/bootstrap/*.lib
-          if-no-files-found: warn
+          name: msvc-bootstrap-critical-${{ github.sha }}
+          path: .msvc-retention/critical/
+          include-hidden-files: true
+          if-no-files-found: error
           retention-days: 14
 
-      - name: Retain actual canonical MSVC bootstrap outputs and caches
-        if: >-
-          always() && github.event_name == 'workflow_dispatch' && inputs.producer_only &&
-          env.MSVC_CANONICAL_BUILD_ROOT != '' && env.MSVC_CANONICAL_EVIDENCE_ROOT != '' &&
-          env.MSVC_PINNED_ROOT != '' && env.MSVC_CARGO_TARGET_ROOT != '' &&
-          env.MSVC_BOOTSTRAP_CACHE_ROOT != '' && env.MSVC_NATIVE_CACHE_ROOT != ''
+      - name: Package declared canonical MSVC bytes
+        id: payload-retention
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.producer_only && env.CARGO_TARGET_DIR != ''
+        continue-on-error: true
+        shell: pwsh
+        run: >-
+          python scripts/check/retain-windows-msvc-bootstrap.py collect
+          --workspace "${{ github.workspace }}" --source "${{ github.sha }}"
+          --descriptor build/msvc-producer-controller/retention-roots.sdn --mode payload
+          --fallback-descriptor build/msvc-producer-controller/cargo-retention-roots.sdn
+          --github-output "$env:GITHUB_OUTPUT"
+
+      - name: Upload regular-byte canonical MSVC package
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.producer_only && steps.payload-retention.outputs.safe == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: msvc-bootstrap-retained-${{ github.sha }}
-          path: |
-            ${{ env.MSVC_CANONICAL_BUILD_ROOT }}/**
-            ${{ env.MSVC_CANONICAL_EVIDENCE_ROOT }}/**
-            ${{ env.MSVC_BOOTSTRAP_CACHE_ROOT }}/**
-            ${{ env.MSVC_NATIVE_CACHE_ROOT }}/**
-            ${{ env.MSVC_PINNED_ROOT }}/build/phase_snapshots/**
-            ${{ env.MSVC_CARGO_TARGET_ROOT }}/${{ matrix.rust-target }}/bootstrap/*.exe
-            ${{ env.MSVC_CARGO_TARGET_ROOT }}/${{ matrix.rust-target }}/bootstrap/*.lib
-            ${{ env.MSVC_CARGO_TARGET_ROOT }}/${{ matrix.rust-target }}/bootstrap/*.sha256
-          if-no-files-found: warn
+          path: .msvc-retention/payload/
+          include-hidden-files: true
+          if-no-files-found: error
           retention-days: 14
+
+      - name: Save canonical producer Cargo work after failure
+        id: producer-cargo-save
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.producer_only && env.CARGO_TARGET_DIR != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ env.CARGO_HOME }}/registry
+            ${{ env.CARGO_HOME }}/git
+            ${{ env.CARGO_TARGET_DIR }}
+          key: msvc-producer-cargo-nightly-2026-09-15-${{ hashFiles('src/compiler_rust/Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Record actual Cargo save action outcome
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.producer_only
+        shell: bash
+        run: |
+          printf 'Canonical Cargo cache save action outcome: %s\n' '${{ steps.producer-cargo-save.outcome }}' >> "$GITHUB_STEP_SUMMARY"
 
       # Stage 2: compile Simple compiler from source using the seed
       - name: Stage 2 compile
