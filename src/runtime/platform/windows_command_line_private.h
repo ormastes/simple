@@ -6,10 +6,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "windows_batch_args_private.h"
+
+/* CommandLineToArgvW / MSVCRT argv quoting: an argument is wrapped in quotes
+ * when it is empty or holds whitespace or a quote; inside quotes a run of N
+ * backslashes followed by `"` becomes 2N+1 backslashes plus `"`, and a run at
+ * the closing quote becomes 2N. Backslashes elsewhere are literal. Pinned by
+ * src/runtime/test/rt_windows_command_line_quoting_selfcheck.c against the
+ * real CommandLineToArgvW. */
 static bool win_cmd_needs_quotes(const char* s) {
     if (!s || s[0] == '\0') return true;
     for (const char* p = s; *p; p++) {
-        if (*p == ' ' || *p == '\t' || *p == '"') return true;
+        if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\v' || *p == '"') return true;
     }
     return false;
 }
@@ -151,6 +159,10 @@ static char* win_cmd_build_line(const char* cmd, const char** args, int64_t arg_
         if (!win_cmd_shell_payload_single_line(args[1])) return NULL;
         return win_cmd_build_shell_line(cmd, args[0], args[1]);
     }
+
+    /* A .bat/.cmd target is re-parsed by cmd.exe: refuse metacharacters
+     * instead of guessing an escaping (windows_batch_args_private.h). */
+    if (!win_cmd_batch_args_allowed(cmd, (const char* const*)args, args ? arg_count : 0)) return NULL;
 
     size_t cmd_len = strlen(cmd);
     if (cmd_len > (SIZE_MAX - 4) / 2) return NULL;

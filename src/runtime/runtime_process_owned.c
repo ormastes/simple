@@ -6381,6 +6381,7 @@ static int rt_pin_launch_libs_for_fd(int executable_fd, RtPinLaunchLibs* out) {
 #endif
 #include <windows.h>
 #include "platform/spl_win_utf16_private.h"
+#include "platform/windows_batch_args_private.h"
 #include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -6657,6 +6658,9 @@ static bool owned_win_run_bounded_impl(const char* cmd, const char* const* argv,
         goto done;
     }
 
+    /* .bat/.cmd targets are re-parsed by cmd.exe: refuse metacharacters
+     * (platform/windows_batch_args_private.h). */
+    if (!win_cmd_batch_args_allowed(cmd, argv, -1)) { rt_err = EINVAL; goto done; }
     cmdline = owned_win_build_cmdline(argv);
     if (!cmdline) { rt_err = ENOMEM; goto done; }
     wcmdline = owned_win_widen(cmdline);

@@ -221,6 +221,8 @@ static bool owned_win_start(const char* cmd, const char* const* argv,
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if (!slot->job || !SetInformationJobObject(slot->job, JobObjectExtendedLimitInformation,
         &limits, sizeof(limits))) { error = EIO; goto done; }
+    /* .bat/.cmd targets are re-parsed by cmd.exe: refuse metacharacters. */
+    if (!win_cmd_batch_args_allowed(cmd, argv, -1)) { error = EINVAL; goto done; }
     command = owned_win_build_cmdline(argv);
     if (!command || !(wide_command = owned_win_widen(command))) { error = ENOMEM; goto done; }
     application = owned_win_resolve_exe(cmd);
