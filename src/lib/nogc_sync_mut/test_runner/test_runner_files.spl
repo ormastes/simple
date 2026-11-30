@@ -10,6 +10,7 @@ use std.io_runtime.{dir_walk}
 use std.spec.platform_os.{is_os_platform_tag}
 use std.nogc_sync_mut.path.{normalize_path}
 use std.common.path_pure.{to_slash}
+use std.test_runner.fixture_discovery.{fixture_directory_is_selected, fixture_path_is_excluded}
 use std.test_runner.test_manifest.{
     TestManifest, TestManifestEntry,
     MANIFEST_PATH, manifest_load, manifest_save, manifest_is_fresh, manifest_covers
@@ -508,7 +509,9 @@ pub fn discover_test_files_fast_with_manifest_path(
     # Fast path: filter manifest entries in-memory
     val start = time_now_unix_micros()
     val keep_legacy_mirror = targets_legacy_mirror(base_path)
+    val fixture_directory_selected = fixture_directory_is_selected(base_path)
     var test_files: [text] = []
+    var excluded_fixtures = 0
     var ex_fuzz = 0
     var ex_chaos = 0
     var ex_deploy = 0
@@ -527,6 +530,10 @@ pub fn discover_test_files_fast_with_manifest_path(
 
         # Level filter
         if not manifest_entry_matches_level(entry, options.level):
+            continue
+
+        if fixture_path_is_excluded(entry.path, fixture_directory_selected):
+            excluded_fixtures = excluded_fixtures + 1
             continue
 
         # Skip @skip/@pending unless --only-skipped
@@ -613,6 +620,8 @@ pub fn discover_test_files_fast_with_manifest_path(
         return verified
 
     print "  Discovery: {elapsed_ms}ms (from manifest, {manifest.entries.len()} indexed)"
+    if excluded_fixtures > 0:
+        print "  Excluded by directory convention, NOT run: fixtures={excluded_fixtures} file(s) (name the fixtures directory or file to run controls)"
     print_convention_exclusions(ex_fuzz, ex_chaos, ex_deploy, ex_security, ex_remote, ex_baremetal)
 
     test_files
@@ -685,7 +694,9 @@ pub fn discover_test_files_slow(base_path: text, options: TestOptions) -> [text]
     # Always need content if filtering slow tests (default behavior)
     val needs_content = options.list_ignored or options.only_slow or options.only_skipped or options.tag != "" or not options.run_all
     val keep_legacy_mirror = targets_legacy_mirror(base_path)
+    val fixture_directory_selected = fixture_directory_is_selected(base_path)
     var test_files: [text] = []
+    var excluded_fixtures = 0
     var ex_fuzz = 0
     var ex_chaos = 0
     var ex_deploy = 0
@@ -701,6 +712,9 @@ pub fn discover_test_files_slow(base_path: text, options: TestOptions) -> [text]
             continue
 
         if not matches_level(f, options.level):
+            continue
+        if fixture_path_is_excluded(f, fixture_directory_selected):
+            excluded_fixtures = excluded_fixtures + 1
             continue
         # Read file content once for @skip check and content-based filters
         val content = read_file_content(f)
@@ -784,6 +798,8 @@ pub fn discover_test_files_slow(base_path: text, options: TestOptions) -> [text]
     if options.seed_set:
         test_files = shuffle_files(test_files, options.seed)
 
+    if excluded_fixtures > 0:
+        print "  Excluded by directory convention, NOT run: fixtures={excluded_fixtures} file(s) (name the fixtures directory or file to run controls)"
     print_convention_exclusions(ex_fuzz, ex_chaos, ex_deploy, ex_security, ex_remote, ex_baremetal)
     test_files
 
