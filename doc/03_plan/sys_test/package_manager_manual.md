@@ -132,7 +132,7 @@ The variable must be an absolute, explicitly selected fixture directory:
 ```
 
 `expected.sdn` has schema `simple-package-signed-manual-fixture/1` and quoted
-text fields `archive_sha256`, `payload_sha256`, and `payload_relative_path`.
+text fields `archive_sha256`, `payload_sha256`, `payload_relative_path`, and `generation_slot`.
 The expected payload is the original publisher file, not extracted or read
 back from the installation. `fixture-export.json` is the existing Python
 fixture tool's explicit interoperability receipt; the SSpec does not trust
@@ -156,6 +156,9 @@ info = json.loads(export.stdout)
 archive_hash = hashlib.sha256(archive.read_bytes()).hexdigest()
 assert info["archive_sha256"] == archive_hash
 payload_hash = hashlib.sha256(payload.read_bytes()).hexdigest()
+slot_source = ('{host: x86_64-pc-windows-msvc, package: "@ormastes/greeting", phase: null, '
+               'profile: release, registry: simple.fixture, role: distribution}')
+generation_slot = hashlib.sha256(slot_source.encode("ascii")).hexdigest()
 (root / "fixture-export.json").write_text(export.stdout, encoding="utf-8")
 shutil.copyfile(payload, root / "expected-payload.bin")
 shutil.copyfile("release/version.sdn", root / "toolchain-version.sdn")
@@ -163,6 +166,7 @@ shutil.copyfile("release/version.sdn", root / "toolchain-version.sdn")
     'schema: simple-package-signed-manual-fixture/1\n'
     f'archive_sha256: "{archive_hash}"\n'
     f'payload_sha256: "{payload_hash}"\n'
+    f'generation_slot: "{generation_slot}"\n'
     'payload_relative_path: "lib/greeting/greeting.spl"\n', encoding="utf-8")
 print(root)
 '@ | python - C:/absolute/greeting.spk C:/absolute/publisher/payload/lib/greeting/greeting.spl C:/absolute/fresh-signed-fixture

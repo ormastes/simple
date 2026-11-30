@@ -610,7 +610,7 @@ repeat returned `already_active` and retained the exact publisher payload,
 `active.sdn` bytes, and modification time on a 288-character pointer path.
 The first scenario run had revealed rejection of the extended-length staging
 path. Its subsequent run reached activation and then failed its recursive
-receipt lookup. The updated manual uses direct slot listing and rooted reads.
+receipt lookup. The updated manual uses an independently calculated slot and rooted reads.
 
 ## Rollout and bounded verification
 

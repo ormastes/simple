@@ -5,8 +5,10 @@ compiled scenario activated the signed package with the `515ecb333b3` client.
 Its recursive lookup failed to find the committed receipt on the long path.
 A separate direct check confirmed the exact installed bytes and that a second
 install preserved the bytes and modification time of the 288-character
-`active.sdn` path. The scenario now lists the one generation slot and uses
-root-relative reads. The updated scenario still requires a native run.
+`active.sdn` path. The fixture now declares the independently calculated
+generation slot for root-relative reads. It uses the Windows file timestamp
+to check that the pointer remains untouched. The updated scenario still
+requires a native run.
 
 Scenario source
 [`package_manager_signed_offline_manual_spec.spl`](../../../../../../test/03_system/app/pkg/feature/package_manager_signed_offline_manual_spec.spl).
