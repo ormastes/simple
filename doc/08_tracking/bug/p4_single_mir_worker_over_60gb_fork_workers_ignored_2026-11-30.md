@@ -81,8 +81,11 @@ dispatching` the other seven owners.
    worker disagree about it.
 2. Fix the closure-request identity comparison for the HIR warm-up child so
    interface-only HIR can arm.
-3. Feed the measured peak commit back into worker admission (the coordinator
-   already prints it).
+3. Make the recorded-peak refusal actionable. The next launch read the recorded
+   60.4 GB peak, scaled it to a 75,472,840 kB worker estimate, and exited with
+   `memory budget cannot fit an explicitly requested MIR worker alongside the
+   coordinator` (`threads=0`) against the declared 29 GB tree budget; it does
+   not say which budget to raise.
 
 ## Evidence
 
