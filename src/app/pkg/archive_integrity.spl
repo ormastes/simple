@@ -3,7 +3,7 @@ use std.common.archive.ustar.{UstarFile}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use std.common.crypto.sha256.{sha256_stream_v1_new}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
-use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.encode.{sdn_canonical_key_order, sdn_encode_canonical}
 use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
 use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
 use std.common.sdn.value.{SdnValue}
@@ -28,25 +28,35 @@ fn package_bytes_sha256(data: [u8]) -> Result<text, text>:
 fn package_members_with_integrity(files: [UstarFile]) -> Result<[UstarFile], text>:
     if files.len() < 1 or files.len() - 1 > INTEGRITY_MAX_PAYLOAD_FILES:
         return Err("Package integrity payload member limit exceeded")
+    val payload = package_payload_in_canonical_order(files)?
     var entries: Dict<text, SdnValue> = {}
-    var index = 1
-    while index < files.len():
-        val file = files[index]
-        if file.path == INTEGRITY_METADATA_PATH:
-            return Err("Package payload cannot supply its own integrity metadata")
+    for file in payload:
         entries[file.path] = SdnValue.String(package_bytes_sha256(file.data)?)
-        index = index + 1
     val table = SdnValue.Dict({"schema": SdnValue.String(INTEGRITY_SCHEMA), "files": SdnValue.Dict(entries)})
     val source = sdn_encode_canonical(table)
     if source.byte_len() > INTEGRITY_MAX_BYTES:
         return Err("Package integrity metadata exceeds its byte limit")
     val metadata = UstarFile(path: INTEGRITY_METADATA_PATH, mode: 420, data: text_to_bytes_linear(source))
     var result = [files[0], metadata]
-    index = 1
-    while index < files.len():
-        result.push(files[index])
-        index = index + 1
+    for file in payload:
+        result.push(file)
     Ok(result)
+
+fn package_payload_in_canonical_order(files: [UstarFile]) -> Result<[UstarFile], text>:
+    var by_path: Dict<text, UstarFile> = {}
+    var index = 1
+    while index < files.len():
+        val file = files[index]
+        if file.path == INTEGRITY_METADATA_PATH:
+            return Err("Package payload cannot supply its own integrity metadata")
+        if by_path.contains_key(file.path):
+            return Err("Duplicate package payload path '{file.path}'")
+        by_path[file.path] = file
+        index = index + 1
+    var payload: [UstarFile] = []
+    for path in sdn_canonical_key_order(by_path.keys()):
+        payload.push(by_path[path])
+    Ok(payload)
 
 fn validate_package_archive_integrity(files: [UstarFile]) -> Result<(), text>:
     if files.len() < 2:

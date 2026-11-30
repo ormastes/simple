@@ -130,9 +130,12 @@ a rebuilt producer for execution evidence.
 
 The writer now generates `metadata/integrity.sdn` from the payload, and staging
 requires the exact same member set and per-file SHA-256 digests before writing
-files. `package_archive_integrity_probe.spl` passed metadata order, coverage,
-and digest spelling checks on rc.71. Canonical SDN round trip, per-file hash
-verification, and full archive encoding still need producer evidence.
+files. The writer uses the SDN serializer's UTF-8 key ordering to sort payload
+paths independently of input order. `package_archive_integrity_probe.spl`
+passed metadata order, coverage, digest spelling, and canonical payload ordering
+with preserved binary data and modes on rc.71. Canonical SDN round trip,
+per-file hash verification, and full archive encoding still need producer
+evidence.
 PACK-01 through PACK-04 stay pending.
 
 ## Ordered packages and completion evidence
