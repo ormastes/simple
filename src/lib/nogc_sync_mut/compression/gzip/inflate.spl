@@ -66,82 +66,75 @@ pub struct InflateOut:
 # symbols = symbol values sorted by (length, symbol) -- the puff layout; fast is a
 # 2^FAST_BITS table indexed by the next FAST_BITS input bits (LSB-first) holding
 # (symbol << 4) | code_length, or 0 when the code is longer than FAST_BITS.
-fn huffman_build(lengths: [i64]) -> HuffTable:
-    var counts: [i64] = []
-    var offs: [i64] = []
-    var i = 0
-    while i <= 15:
-        counts.push(0)
-        offs.push(0)
-        i = i + 1
-    for l in lengths:
-        if l > 0:
-            counts[l] = counts[l] + 1
-    var len_i = 1
-    while len_i < 15:
-        offs[len_i + 1] = offs[len_i] + counts[len_i]
-        len_i = len_i + 1
+fn huffman_build(lengths: [i64], counts: [i64]) -> HuffTable:
     var symbols: [i64] = []
-    for _l in lengths:
-        symbols.push(0)
-    i = 0
-    while i < lengths.len():
-        val l = lengths[i]
-        if l > 0:
-            symbols[offs[l]] = i
-            offs[l] = offs[l] + 1
-        i = i + 1
+    var width = 1
+    while width <= 15:
+        if counts[width] > 0:
+            var symbol = 0
+            while symbol < lengths.len():
+                if lengths[symbol] == width:
+                    symbols.push(symbol)
+                symbol = symbol + 1
+        width = width + 1
     var fast: [i64] = []
-    i = 0
+    var i = 0
+    var reversed = 0
     while i < (1 << FAST_BITS):
-        fast.push(0)
+        var first = 0
+        var offset = 0
+        var packed = 0
+        width = 1
+        while width <= FAST_BITS:
+            val count = counts[width]
+            val delta = (reversed >> (FAST_BITS - width)) - first
+            if delta >= 0 and delta < count:
+                packed = (symbols[offset + delta] << 4) | width
+                break
+            first = (first + count) << 1
+            offset = count + offset
+            width = width + 1
+        fast.push(packed)
+        reversed = _next_reversed_prefix(reversed)
         i = i + 1
-    var code = 0
-    var index = 0
-    var l = 1
-    while l <= FAST_BITS:
-        var n = 0
-        while n < counts[l]:
-            # Codes are sent MSB-first, so the table is indexed by the bit-reversed code.
-            var rev = 0
-            var b = 0
-            while b < l:
-                rev = (rev << 1) | ((code >> b) & 1)
-                b = b + 1
-            var f = rev
-            while f < (1 << FAST_BITS):
-                fast[f] = (symbols[index] << 4) | l
-                f = f + (1 << l)
-            index = index + 1
-            code = code + 1
-            n = n + 1
-        code = code << 1
-        l = l + 1
     return HuffTable(counts: counts, symbols: symbols, fast: fast)
+
+fn _next_reversed_prefix(current: i64) -> i64:
+    var reversed = current
+    var bit = 1 << (FAST_BITS - 1)
+    while bit != 0 and (reversed & bit) != 0:
+        reversed = reversed ^ bit
+        bit = bit >> 1
+    reversed ^ bit
+
+fn _huffman_counts(lengths: [i64]) -> [i64]:
+    var counts: [i64] = [0]
+    var width = 1
+    while width <= 15:
+        var count = 0
+        for length in lengths:
+            if length == width:
+                count = count + 1
+        counts.push(count)
+        width = width + 1
+    counts
 
 # RFC 1951 3.2.2: a code must not be over-subscribed. An incomplete code is
 # only tolerated as the single one-bit code that zlib also accepts
 # (`allow_single`); an empty code only where `allow_empty` (no distances).
-fn _huffman_lengths_valid(lengths: [i64], allow_empty: bool, allow_single: bool) -> bool:
-    var counts: [i64] = []
-    var i: i64 = 0
-    while i <= 15:
-        counts.push(0)
-        i = i + 1
+fn _huffman_counts_valid(counts: [i64], allow_empty: bool, allow_single: bool) -> bool:
     var used: i64 = 0
-    for length in lengths:
-        if length > 0:
-            counts[length] = counts[length] + 1
-            used = used + 1
-    if used == 0:
-        return allow_empty
     var remaining: i64 = 1
-    i = 1
+    var i = 1
     while i <= 15:
-        remaining = (remaining << 1) - counts[i]
+        val count = counts[i]
+        used = count + used
+        remaining = (remaining << 1) - count
         if remaining < 0:
             return false
         i = i + 1
+    if used == 0:
+        return allow_empty
     if remaining > 0:
         return allow_single and used == 1 and counts[1] == 1
     true
@@ -337,11 +330,7 @@ fn _fixed_tables() -> [HuffTable]:
         distance.push(((reversed >> 4) << 4) | 5)
 
         # Increment a bit-reversed index by carrying from the high bit.
-        var bit = 1 << (FAST_BITS - 1)
-        while bit != 0 and (reversed & bit) != 0:
-            reversed = reversed ^ bit
-            bit = bit >> 1
-        reversed = reversed ^ bit
+        reversed = _next_reversed_prefix(reversed)
         index = index + 1
     val lit = HuffTable(counts: [], symbols: [], fast: literal)
     val dist = HuffTable(counts: [], symbols: [], fast: distance)
@@ -360,24 +349,23 @@ fn _inflate_dynamic(data: [u8], bp0: i64, total: i64, history: [u8], max_output:
         return None
 
     # Code-length alphabet lengths, in the RFC's permuted order
-    val order: [i64] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    val order_slot: [i64] = [3, 17, 15, 13, 11, 9, 7, 5, 4, 6, 8, 10, 12, 14, 16, 18, 0, 1, 2]
     var clen_lengths: [i64] = []
     var i = 0
-    while i < 19:
-        clen_lengths.push(0)
-        i = i + 1
     if bp + hclen * 3 > total:
         return None
-    i = 0
-    while i < hclen:
-        val ord_idx: i64 = order[i]
-        clen_lengths[ord_idx] = _bits(data, bp, 3)
-        bp = bp + 3
+    while i < 19:
+        val slot: i64 = order_slot[i]
+        if slot < hclen:
+            clen_lengths.push(_bits(data, bp + slot * 3, 3))
+        else:
+            clen_lengths.push(0)
         i = i + 1
-    if not _huffman_lengths_valid(clen_lengths, false, false):
+    bp = bp + hclen * 3
+    val clen_counts = _huffman_counts(clen_lengths)
+    if not _huffman_counts_valid(clen_counts, false, false):
         return None
-    val clen_huff = huffman_build(clen_lengths)
-    val clen_counts: [i64] = clen_huff.counts
+    val clen_huff = huffman_build(clen_lengths, clen_counts)
     val clen_symbols: [i64] = clen_huff.symbols
     val clen_fast: [i64] = clen_huff.fast
 
@@ -399,7 +387,7 @@ fn _inflate_dynamic(data: [u8], bp0: i64, total: i64, history: [u8], max_output:
                 return None
             val rep_base = if sym == 18: 11 else: 3
             val rep = rep_base + _bits(data, bp, bits_n)
-            bp = bp + bits_n
+            bp = bits_n + bp
             if sym == 16 and lengths.len() == 0:
                 return None
             if lengths.len() + rep > want:
@@ -420,12 +408,14 @@ fn _inflate_dynamic(data: [u8], bp0: i64, total: i64, history: [u8], max_output:
         dist_lengths.push(lengths[i])
         i = i + 1
     # hlit >= 257, so symbol 256 (end-of-block) is always inside the table; it must be coded.
-    if (not _huffman_lengths_valid(litlen_lengths, false, true) or
+    val lit_counts = _huffman_counts(litlen_lengths)
+    val dist_counts = _huffman_counts(dist_lengths)
+    if (not _huffman_counts_valid(lit_counts, false, true) or
         litlen_lengths[256] == 0 or
-        not _huffman_lengths_valid(dist_lengths, true, true)):
+        not _huffman_counts_valid(dist_counts, true, true)):
         return nil
-    val lit = huffman_build(litlen_lengths)
-    val dist = huffman_build(dist_lengths)
+    val lit = huffman_build(litlen_lengths, lit_counts)
+    val dist = huffman_build(dist_lengths, dist_counts)
     return _inflate_codes(data, bp, total, history, max_output, lit, dist)
 
 # =============================================================================

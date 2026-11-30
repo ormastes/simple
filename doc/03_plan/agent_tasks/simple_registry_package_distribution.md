@@ -51,8 +51,12 @@ back-reference copying avoids its unavailable array slice. With those changes
 the independent fixture passed on rc.71. It recovered both members and the
 binary payload at a 3,072-byte expansion limit, and refused a 3,071-byte limit.
 Logs use `gzip-limit-portable-crc-` and `package-fixed-block-` under the same
-diagnostic directory. Dynamic-Huffman qualification and performance comparison
-of the back-reference copy remain open.
+diagnostic directory. Dynamic codebook construction now appends its canonical
+tables, and `gzip_dynamic_huffman_probe.spl` passed against a Python-produced
+dynamic-Huffman frame. It checked all 3,615 decoded bytes and rejection at
+3,614 bytes. The fixed-Huffman package fixture passed again with the shared
+table helper. Logs use `gzip-dynamic-` and `package-after-dynamic-`.
+Performance comparison and broader malformed-codebook coverage remain open.
 The package descriptor bytes still need schema and trusted digest validation
 before filesystem writes. PACK-01 through PACK-04 stay pending.
 
