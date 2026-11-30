@@ -1435,7 +1435,6 @@ domain resolves semantics. See `doc/05_design/compiler/simple_tile_dsl_2026-11-2
 
 ---
 
-
 ## Ranges
 
 ### Exclusive Range (`..`)

@@ -28,7 +28,7 @@ Statuses: **done** = exists and tested at the baseline; **partial** = a subset e
 | R09 | MIR symbol writes still allocate in the live table | current | `mir_target_hir_symbol_writes.spl` header: eight writer rows "still allocate", base/overlay split "not yet". |
 | R10 | Syntax quick reference governs grammar | current | — |
 | R11 | Arrow update has a seed/self-host parity gap | partial | HIR `MethodCall.arrow_update: bool` + `E-ARROW-UPDATE-MISMATCH` checker exist. Keep `acc = acc.mma(x, y)` as the baseline form. |
-| §2.2-2 | `@simd` meaning not reconciled | missing | Only `case Simd: "simd"` in `src/compiler/50.mir/_MirLowering/function_lowering.spl`. |
+| §2.2-2 | `@simd` meaning | decided 2026-11-30 (owner); classifier pending TL1-H | Only `case Simd: "simd"` in `src/compiler/50.mir/_MirLowering/function_lowering.spl`. |
 | §2.2-1 | `gpu.tiles/fragment/pipeline` not implemented | current | `gpu_intrinsics.spl` has no tile/MMA/fragment identity. Easy form exists as library: `std.gc_async_mut.gpu.tile` (`matrix_f16_bits`, `gemm`, `gemm_region`), spec `test/03_system/feature/processing/tile_source_gemm_spec.spl` (TILE-01..03, PX-01, PX-07). |
 
 ### 1.2 §17.1 existing owners to extend
@@ -69,7 +69,7 @@ Statuses: **done** = exists and tested at the baseline; **partial** = a subset e
 
 | Phase | Status | Delivered | Open |
 |---|---|---|---|
-| TL0 | partial | GEMM+ReLU semantics and legacy baseline frozen in code and specs | `@simd` decision, public API beyond `gemm`, tail/alias/cooperative spec, schema migration design, parser parity inventory |
+| TL0 | partial | GEMM+ReLU semantics and legacy baseline frozen in code and specs | public API beyond `gemm`, tail/alias/cooperative spec, schema migration design, parser parity inventory |
 | TL1 | partial | views, output regions, validation, CPU oracle, `gpu.gemm` library form, legacy routes | versioned IR, fragments/masks/MMA/store, bounded loops, canonical pipeline verifier |
 | TL2 | partial (native route, not TileLang) | CUDA sync executor, Vulkan ring GEMM, CUTLASS AOT offline producer with GB10 receipts, origin/unknown-completion states | TileLang adapter, SDN producer selection, artifact manifest/source map, easy-vs-explicit parity, typed SFFI binding for CUTLASS image |
 | TL3 | partial | standalone CUTLASS SM121 operator qualified on a Linux GB10 host | Simple-side adapter, AOT/warm cache, LOC/perf harness |

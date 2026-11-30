@@ -1468,7 +1468,7 @@ These are **tile work packages under the existing processing/variation plan**, n
 
 ### TL0 — Freeze contracts and establish executable evidence
 
-*Fable revision 1.2 status (`release/1.0.0`): **partial.*** FP16→FP32 GEMM+ReLU semantics and the legacy fill/rect baseline are frozen in code (`tile_ir.spl`, `processing_ir.spl`, their specs); the `@simd` decision, public API declarations beyond `gemm`, the tail/alias/cooperative specification, and the schema migration design are still open.
+*Fable revision 1.2 status (`release/1.0.0`): **partial.*** FP16→FP32 GEMM+ReLU semantics and the legacy fill/rect baseline are frozen in code (`tile_ir.spl`, `processing_ir.spl`, their specs); public API declarations beyond `gemm`, the tail/alias/cooperative specification, and the schema migration design are still open.
 
 Deliver:
 
@@ -1726,7 +1726,7 @@ The existing drawing/ProcessingIR readback test is useful for evidence disciplin
 
 ### 20.2 Decisions requiring implementation qualification
 
-- Exact annotation migration details for `@simd`.
+- Exact annotation migration details for `@simd` (decision itself settled in section 2.2; classifier lands with TL1-H).
 - The smallest sufficient public type signatures.
 - Full supported layout algebra.
 - Initial supported device/driver/toolchain combinations.
