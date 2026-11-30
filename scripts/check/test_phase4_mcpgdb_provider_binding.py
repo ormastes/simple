@@ -117,7 +117,7 @@ class ChildEnvironment(unittest.TestCase):
     def test_private_python_environment_only_forwarded_to_native_protocol(self):
         status, call, _ = self.invoke(["PYTHONHOME=C:/private GDB/prefix", "PATH=C:/private GDB/bin"])
         self.assertEqual(status, 0)
-        self.assertEqual(call.args[-1], {"PYTHONHOME": "C:/private GDB/prefix", "PATH": "C:/private GDB/bin"})
+        self.assertEqual(call.args[4], {"PYTHONHOME": "C:/private GDB/prefix", "PATH": "C:/private GDB/bin"})
 
     def test_duplicate_case_insensitive_names_rejected_before_launch(self):
         status, call, evidence = self.invoke(["PATH=private", "Path=ambient"])
