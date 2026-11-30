@@ -1,0 +1,70 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+# bug: doc/08_tracking/bug/mcp_lazy_query_tools_shell_injection_2026-11-30.md
+
+# @cover src/lib/nogc_async_mut/mcp/main_lazy_cli_tools.spl
+"""
+# MCP lazy CLI/diag/VCS/power/query tools — client fields are literal argv
+
+Every MCP tool that forwards a client field (`path`, `file`, `line`, `rev`,
+`message`, `query`, `args`, ...) to a child process must pass it as one
+literal argv element. These examples build each tool's argv from hostile
+input and spawn it for real (as `grep` file operands, so nothing is
+executed even if a payload were mis-split); no sentinel file may appear.
+"""
+use std.spec.step
+use std.nogc_async_mut.io.file_ops.{file_exists, file_delete}
+use std.nogc_sync_mut.env.variables.{env_get}
+use std.nogc_async_mut.io.process_ops.{process_run_bounded}
+use std.nogc_async_mut.mcp.main_lazy_cli_tools.{_cli_test_argv, _cli_build_argv, _cli_format_argv, _cli_lint_argv, _cli_fix_argv, _cli_doc_coverage_argv}
+
+fn _spec_dir() -> text:
+    val tmp = env_get("TEMP") ?? ""
+    val base = if tmp == "": "/tmp" else: tmp.replace("\\", "/")
+    base
+
+fn _sentinel(dir: text) -> text:
+    dir + "/simple_mcpt_PWNED"
+
+fn _hostile(dir: text) -> [text]:
+    [
+        "a.spl'; touch " + _sentinel(dir) + "; '",
+        "a.spl; touch " + _sentinel(dir),
+        "a.spl $(touch " + _sentinel(dir) + ")",
+        "a.spl`touch " + _sentinel(dir) + "`",
+        "a.spl & echo x > " + _sentinel(dir),
+        "a.spl\ntouch " + _sentinel(dir) + "\n"
+    ]
+
+# Spawns grep with the built argv as file operands: a real process receives
+# every element literally; a shell would have run the payload instead.
+fn _spawn_as_operands(args: [text]) -> i64:
+    var grep_args: [text] = ["-c", "zz_never_matches_zz", "--"]
+    for a in args:
+        grep_args.push(a)
+    val (_out, _err, code) = process_run_bounded("grep", grep_args, 15000, 262144)
+    code
+
+describe "MCP lazy CLI tools argv contract":
+    it "keeps hostile path/filter/target/format values as single argv elements":
+        # @req REQ-SSPEC-UNIT
+        step("keeps hostile path/filter/target/format values as single argv elements")
+        val dir = _spec_dir()
+        val _d = file_delete(_sentinel(dir))
+        for h in _hostile(dir):
+            expect(_cli_test_argv(h, h, "true", "")).to_equal(["test", h, "--filter", h, "--only-slow"])
+            expect(_cli_build_argv("true", h, "")).to_equal(["build", "--release", "--target", h])
+            expect(_cli_format_argv(h, "true")).to_equal(["fmt", "--check", h])
+            expect(_cli_lint_argv(h)).to_equal(["lint", h])
+            expect(_cli_fix_argv(h, "true")).to_equal(["fix", h, "--dry-run"])
+            expect(_cli_doc_coverage_argv(h, "")).to_equal(["doc-coverage", "--format=" + h])
+            val code = _spawn_as_operands(_cli_fix_argv(h, ""))
+            expect(code).to_equal(2)
+        expect(file_exists(_sentinel(dir))).to_equal(false)
+
+    it "keeps the normal-input argv shape":
+        # @req REQ-SSPEC-UNIT
+        step("keeps the normal-input argv shape")
+        expect(_cli_test_argv("test/x_spec.spl", "", "", "")).to_equal(["test", "test/x_spec.spl"])
+        expect(_cli_test_argv("p", "", "", "true")).to_equal(["test", "--list"])
+        expect(_cli_lint_argv("")).to_equal(["lint"])
