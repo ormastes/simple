@@ -20,7 +20,7 @@ Executable spec of the perf safe edit service
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/lint/perf_safe_edit_service_unit_spec.spl` |
-| Updated | 2026-11-29 |
+| Updated | 2026-11-30 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -928,17 +928,21 @@ expect(res.final_documents[0].body).to_equal(body)
 - Apply an edit whose own text has no suppression but whose result does
    - Expected: rec.status.name() equals `suppression_rejected`
    - Expected: rec.reached_stage == PerfEditLifecycleStage.Recover is true
-   - Expected: rec.reason equals `edited text contains an @allow suppression the original did not; transaction ... (full value in folded executable source)`
+   - Expected: rec.reason equals `edited text adds an @allow suppression beyond those in the original; transact... (full value in folded executable source)`
    - Expected: rec.rolled_back is true
    - Expected: res.final_documents[0].body equals `split`
 - Apply an ordinary edit to a document that already carries a suppression
    - Expected: se_record(kept, "rb-kept").status.name() equals `applied`
+- Apply an edit that assembles a second suppression in a document that already carries one
+   - Expected: se_record(again, "rb-second").status.name() equals `suppression_rejected`
+   - Expected: se_record(again, "rb-second").rolled_back is true
+   - Expected: again.final_documents[0].body equals `one_more`
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 28 lines folded for reproduction.
+Runnable source: 41 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -956,7 +960,7 @@ val res = se_apply_one(SE_FILE, split, [cand])
 val rec = se_record(res, "rb-allow")
 expect(rec.status.name()).to_equal("suppression_rejected")
 expect(rec.reached_stage == PerfEditLifecycleStage.Recover).to_equal(true)
-expect(rec.reason).to_equal("edited text contains an @allow suppression the original did not; transaction rolled back to original snapshot")
+expect(rec.reason).to_equal("edited text adds an @allow suppression beyond those in the original; transaction rolled back to original snapshot")
 expect(rec.rolled_back).to_equal(true)
 expect(res.final_documents[0].body).to_equal(split)
 step("Apply an ordinary edit to a document that already carries a suppression")
@@ -970,6 +974,19 @@ val existing = [
 val kept = se_apply_one(SE_FILE, existing, [se_safe(SE_FILE, existing, "rb-kept", "val a = 1", "val a = 3")])
 expect(se_record(kept, "rb-kept").status.name()).to_equal("applied")
 expect(kept.final_documents[0].body).to_contain("# @allow(perf_loop_idiom_style) kept by the author")
+step("Apply an edit that assembles a second suppression in a document that already carries one")
+val one_more = [
+    "fn alpha() -> i64:",
+    "    # @allow(perf_loop_idiom_style) kept by the author",
+    "    # @al_low(perf_loop_idiom_style)",
+    "    val a = 1",
+    "    a",
+    ""
+].join("\n")
+val again = se_apply_one(SE_FILE, one_more, [se_safe(SE_FILE, one_more, "rb-second", "l_l", "ll")])
+expect(se_record(again, "rb-second").status.name()).to_equal("suppression_rejected")
+expect(se_record(again, "rb-second").rolled_back).to_equal(true)
+expect(again.final_documents[0].body).to_equal(one_more)
 ```
 
 </details>
@@ -1032,12 +1049,15 @@ expect(cands.len()).to_equal(0)  # oracle: same, nothing to project
    - Expected: batch.diagnostics[4].diagnostic.severity == Severity.Warning is true
    - Expected: batch.diagnostics[0].diagnostic.fixes[0].applicability == FixApplicability.Automatic is true
    - Expected: index.compat_fix_for("PERF-STYLE-001@occ-PERF-STYLE-001").? is true
+- Build the batch for a source with parse errors
+   - Expected: broken.status == BatchStatus.PartialRecovery is true
+   - Expected: broken.diagnostics.len() equals `5)  # oracle: findings are still reported, only fixes are withheld`
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 23 lines folded for reproduction.
+Runnable source: 28 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -1064,6 +1084,11 @@ expect(batch.diagnostics[3].diagnostic.severity == Severity.Info).to_equal(true)
 expect(batch.diagnostics[4].diagnostic.severity == Severity.Warning).to_equal(true)
 expect(batch.diagnostics[0].diagnostic.fixes[0].applicability == FixApplicability.Automatic).to_equal(true)
 expect(index.compat_fix_for("PERF-STYLE-001@occ-PERF-STYLE-001").?).to_equal(true)
+step("Build the batch for a source with parse errors")
+val (broken, _broken_index) = build_perf_diagnostic_batch_v1(
+    "simple-perf-lint", SE_FILE, "file:///ws/src/alpha.spl", 7, sha256_text(body), findings, true)
+expect(broken.status == BatchStatus.PartialRecovery).to_equal(true)
+expect(broken.diagnostics.len()).to_equal(5)  # oracle: findings are still reported, only fixes are withheld
 ```
 
 </details>

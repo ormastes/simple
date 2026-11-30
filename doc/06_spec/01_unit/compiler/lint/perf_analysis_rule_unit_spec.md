@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 33 | 33 | 0 | 0 |
+| 34 | 34 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -20,7 +20,7 @@ Executable spec of the perf lint rule owner
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/lint/perf_analysis_rule_unit_spec.spl` |
-| Updated | 2026-11-29 |
+| Updated | 2026-11-30 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -837,6 +837,45 @@ expect(pa_cost_ids(findings)).to_equal(["t2:PERF-COST-001", "PERF-COST-001@pa_co
 
 </details>
 
+#### gives every finding a non-empty occurrence id
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Analyse every fixture under perf-deep and look for an empty stable_occurrence_id
+   - Expected: total > 0 is true
+   - Expected: empty equals `0)  # oracle: the rule de-duplicates by this id, so no producer may leave it ... (full value in folded executable source)`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 17 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PA-C03
+step("Analyse every fixture under perf-deep and look for an empty stable_occurrence_id")
+val fixtures = [
+    pa_scan_src(), pa_tiny_src(), pa_shapes_src(), pa_lookups_src(), pa_sites_src(), pa_prose_src(),
+    pa_code_src(), pa_shadow_src(), pa_close_src(), pa_cost_src(), pa_cost2_src(), pa_named_src(),
+    pa_pipeline_src(), pa_top_src("print(PA_LIMIT)")
+]
+var total = 0
+var empty = 0
+for src in fixtures:
+    clear_perf_module_snapshots_v1()
+    for f in collect_perf_profile_findings_v1("pa_ids.spl", src, PerfLintProfile.PerfDeep):
+        total = total + 1
+        if f.stable_occurrence_id == "":
+            empty = empty + 1
+expect(total > 0).to_equal(true)
+expect(empty).to_equal(0)  # oracle: the rule de-duplicates by this id, so no producer may leave it empty
+```
+
+</details>
+
 #### keeps both the lazy-view allocation and cost findings
 
 **Manual warnings:**
@@ -1244,8 +1283,8 @@ expect(parse_git_status_changed_spl_files_v1(porcelain)).to_equal([
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 33 |
-| Active scenarios | 33 |
+| Total scenarios | 34 |
+| Active scenarios | 34 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

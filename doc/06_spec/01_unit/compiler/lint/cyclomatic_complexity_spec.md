@@ -20,7 +20,7 @@ Executable definition of the `cyclomatic_complexity` lint rule (CPLX001,
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/lint/cyclomatic_complexity_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-30 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -363,19 +363,19 @@ expect(measure_function_complexity(src)[0].cyclomatic).to_equal(1)  # oracle: th
 - invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
 
 
-- Measure a file with pub, static, me, generic and extern forms next to look-alike lines
-   - Expected: names equals `["alpha", "beta", "gamma", "delta", "epsilon"]`
+- Measure a file with pub, static, me, generic, extern and paren-less forms next to look-alike lines
+   - Expected: names equals `["alpha", "beta", "gamma", "zeta", "delta", "epsilon"]`
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 24 lines folded for reproduction.
+Runnable source: 26 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-CPLX-003
-step("Measure a file with pub, static, me, generic and extern forms next to look-alike lines")
+step("Measure a file with pub, static, me, generic, extern and paren-less forms next to look-alike lines")
 val src = [
     "pub fn alpha(n: i64) -> i64:",
     "    n",
@@ -386,6 +386,8 @@ val src = [
     "fn",
     "fn broken:",
     "fn bare",
+    "fn zeta -> i64:",
+    "    1",
     "fn (n)",
     "class Box:",
     "    pub me delta(n: i64):",
@@ -397,7 +399,7 @@ val src = [
 var names: [text] = []
 for f in measure_function_complexity(src):
     names.push(f.name)
-expect(names).to_equal(["alpha", "beta", "gamma", "delta", "epsilon"])
+expect(names).to_equal(["alpha", "beta", "gamma", "zeta", "delta", "epsilon"])
 ```
 
 </details>
@@ -630,6 +632,7 @@ expect(f.cyclomatic).to_equal(2)  # oracle: 1 + the if
    - Expected: complexity_limit_from_text("many", 15) equals `15)  # oracle: not a number`
    - Expected: complexity_limit_from_text("-3", 15) equals `15)  # oracle: a sign is not a digit`
    - Expected: complexity_limit_from_text("0", 15) equals `15)  # oracle: zero is not a usable limit`
+   - Expected: complexity_limit_from_text("99999999999999999999999", 15) equals `1000000)  # oracle: a huge value saturates at the ceiling instead of overflowing`
    - Expected: CYCLOMATIC_DEFAULT_MAX equals `15)  # oracle: the documented default`
    - Expected: NESTING_DEFAULT_MAX equals `4)  # oracle: the documented default`
 
@@ -637,7 +640,7 @@ expect(f.cyclomatic).to_equal(2)  # oracle: 1 + the if
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 10 lines folded for reproduction.
+Runnable source: 11 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -649,6 +652,7 @@ expect(complexity_limit_from_text(" 7 ", 15)).to_equal(7)  # oracle: surrounding
 expect(complexity_limit_from_text("many", 15)).to_equal(15)  # oracle: not a number
 expect(complexity_limit_from_text("-3", 15)).to_equal(15)  # oracle: a sign is not a digit
 expect(complexity_limit_from_text("0", 15)).to_equal(15)  # oracle: zero is not a usable limit
+expect(complexity_limit_from_text("99999999999999999999999", 15)).to_equal(1000000)  # oracle: a huge value saturates at the ceiling instead of overflowing
 expect(CYCLOMATIC_DEFAULT_MAX).to_equal(15)  # oracle: the documented default
 expect(NESTING_DEFAULT_MAX).to_equal(4)  # oracle: the documented default
 ```
@@ -811,43 +815,3 @@ expect(lint_rule_cost_tier("cyclomatic_complexity") == LintCostTier.Low).to_equa
 
 
 </details>
-
-<!-- sspec-maintain:traceability:start -->
-## Traceability
-
-Requirements covered by the scenarios in this manual:
-
-- `REQ-CPLX-001`
-- `REQ-CPLX-002`
-- `REQ-CPLX-003`
-- `REQ-CPLX-004`
-- `REQ-CPLX-005`
-<!-- sspec-maintain:traceability:end -->
-
-<!-- sspec-maintain:provenance:start -->
-## Generation history
-
-- Canonical SPipe generation for source `b0715f9f022d6ae73171582c768260b71c38a07b1096c0c6682e6e5277117e5b`; maintenance tool `1`, rules `ssdoc-rules/1`.
-
-Source SHA-256: `b0715f9f022d6ae73171582c768260b71c38a07b1096c0c6682e6e5277117e5b`.
-<!-- sspec-maintain:provenance:end -->
-
-<!-- sspec-maintain:scorecard:start -->
-## SSpec documentization scorecard
-
-Source SHA-256: `b0715f9f022d6ae73171582c768260b71c38a07b1096c0c6682e6e5277117e5b`  
-Analyzer: `1`; rules: `ssdoc-rules/1`  
-Raw score: **98/100**; effective score: **98/100**; blockers: **0**.
-
-SSpec documentization score: 98/100
-source: 01_unit/compiler/lint/cyclomatic_complexity_spec.spl
-mirror: doc/06_spec/01_unit/compiler/lint/cyclomatic_complexity_spec.md (current)
-findings: 1 blockers: 0
-  narrative=100 structure=100 oracle=100
-  traceability=100 evidence=100 coverage=100 maintainability=80
-  cache=not-used suppressed=0
-  lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
-doc/06_spec/01_unit/compiler/lint/cyclomatic_complexity_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: scope, assumptions/preconditions
-  why: A test dump is not a complete professional specification manual.
-  improve: Author the missing facts in SSpec and regenerate through canonical SPipe docgen.
-<!-- sspec-maintain:scorecard:end -->

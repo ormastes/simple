@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 26 | 26 | 0 | 0 |
+| 28 | 28 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -20,7 +20,7 @@ Executable spec of the caller-propagation wiring in `lint --profile=perf`, for
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/lint/perf_caller_propagation_wiring_spec.spl` |
-| Updated | 2026-11-29 |
+| Updated | 2026-11-30 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -263,6 +263,78 @@ expect(perf_last_module_recomputed_ids_v1()).to_contain("count_matches")
 expect(perf_last_module_recomputed_ids_v1()).to_contain("count_for_all")
 expect(perf_last_module_reused_ids_v1()).to_equal(["unrelated"])
 expect(pw_cost_finding(second).?).to_equal(false)
+```
+
+</details>
+
+#### recomputes the caller when its callee is deleted
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Analyse, delete the helper, analyse again
+   - Expected: perf_last_module_reused_ids_v1() equals `["unrelated"]`
+   - Expected: pw_cost_finding(second).? is false
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 9 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PA-I04
+step("Analyse, delete the helper, analyse again")
+clear_perf_module_snapshots_v1()
+val _first = collect_perf_profile_findings_v1("pw_gone.spl", pw_flagship_src(), PerfLintProfile.Perf)
+val edited = pw_caller_src() + "\n" + pw_unrelated_src("1")
+val second = collect_perf_profile_findings_v1("pw_gone.spl", edited, PerfLintProfile.Perf)
+expect(perf_last_module_recomputed_ids_v1()).to_contain("count_for_all")
+expect(perf_last_module_reused_ids_v1()).to_equal(["unrelated"])
+expect(pw_cost_finding(second).?).to_equal(false)
+```
+
+</details>
+
+#### recomputes every function when a struct field or an alias changes
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Analyse the flagship file under a struct and an alias, change the field type, analyse again
+   - Expected: perf_last_module_reused_ids_v1() equals `[]`
+- Change only the alias target and analyse again
+   - Expected: perf_last_module_reused_ids_v1() equals `[]`
+- Analyse the same text once more: nothing changed, so everything is reused
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 17 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PA-I04
+step("Analyse the flagship file under a struct and an alias, change the field type, analyse again")
+clear_perf_module_snapshots_v1()
+val decls_a = "struct Box:\n    items: [i64]\n\nalias Ids = [i64]\n\n"
+val decls_b = "struct Box:\n    items: [text]\n\nalias Ids = [i64]\n\n"
+val decls_c = "struct Box:\n    items: [text]\n\nalias Ids = [text]\n\n"
+val _first = collect_perf_profile_findings_v1("pw_decl.spl", decls_a + pw_flagship_src(), PerfLintProfile.Perf)
+val _second = collect_perf_profile_findings_v1("pw_decl.spl", decls_b + pw_flagship_src(), PerfLintProfile.Perf)
+expect(perf_last_module_recomputed_ids_v1()).to_contain("count_for_all")
+expect(perf_last_module_reused_ids_v1()).to_equal([])
+step("Change only the alias target and analyse again")
+val _third = collect_perf_profile_findings_v1("pw_decl.spl", decls_c + pw_flagship_src(), PerfLintProfile.Perf)
+expect(perf_last_module_recomputed_ids_v1()).to_contain("count_for_all")
+expect(perf_last_module_reused_ids_v1()).to_equal([])
+step("Analyse the same text once more: nothing changed, so everything is reused")
+val _fourth = collect_perf_profile_findings_v1("pw_decl.spl", decls_c + pw_flagship_src(), PerfLintProfile.Perf)
+expect(perf_last_module_reused_ids_v1()).to_contain("count_for_all")
 ```
 
 </details>
@@ -573,7 +645,7 @@ for mf in fns:
         doubled.push(mf)
 val result = run_hir_perf_module_propagation_v1(HirPerfModuleRequestV1(
     file: "pw_module.spl", functions: doubled,
-    registry: default_perf_lint_registry_v1(), known_symbols: {},
+    registry: default_perf_lint_registry_v1(), known_symbols: {}, context_text: "",
     library_implementation_identity: "stdlib-perf-v1",
     summarizer_config: default_perf_summarizer_config_v1(),
     analysis_profile: "T2", previous: None))
@@ -1011,8 +1083,8 @@ expect(pw_bound_with_body(pw_contains_call(pw_array_type()), pw_registry(-1, 1))
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 26 |
-| Active scenarios | 26 |
+| Total scenarios | 28 |
+| Active scenarios | 28 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
