@@ -1,0 +1,74 @@
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.release.archived_candidate_preflight.{ArchivedCandidateIdentity, ArchivedCandidateAcquisition, check_archived_candidate_identity, check_archived_candidate_qualification}
+use app.release.policy.{CandidateManifest, ReleaseAdmission, candidate_identity}
+use app.release.support_policy.{parse_support_policy, required_support_json}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+
+val WINDOWS = "x86_64-pc-windows-msvc"
+val LINUX = "x86_64-unknown-linux-gnu"
+val COMMIT = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+val ARTIFACTS = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+val EVIDENCE = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+val ARCHIVE = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+val SUPPORT = "support:\nschema: simple-release-support/2\nrc:\n- target: x86_64-pc-windows-msvc\n  tier: tier_1\n  runner: self-hosted\n  required: true\n  availability: supported\n  bootstrap: full\n  whole_tests: required\n"
+
+fn _sha(value: text) -> text:
+    package_bytes_sha256(text_to_bytes_linear(value)).unwrap()
+
+fn _candidate() -> CandidateManifest:
+    CandidateManifest(version: "1.0.0-rc.1", attempt: 2, candidate_ref: "candidate/v1.0.0-rc.1/a002",
+        commit_sha: COMMIT, source_tree_sha256: EVIDENCE, policy_sha256: EVIDENCE, version_manifest_sha256: EVIDENCE,
+        toolchain_manifest_sha256: EVIDENCE, support_manifest_sha256: _sha(SUPPORT), build_graph_sha256: EVIDENCE,
+        creator_identity: "windows-fixture", evidence_manifest_sha256: EVIDENCE)
+
+fn _pins(artifact_id: text) -> ArchivedCandidateIdentity:
+    ArchivedCandidateIdentity(repository: "ormastes/simple", workflow: ".github/workflows/windows-candidate.yml",
+        run_id: "42", run_attempt: "2", artifact_id: artifact_id,
+        artifact_name: "candidate-1.0.0-rc.1-a002-" + COMMIT, candidate_ref: "candidate/v1.0.0-rc.1/a002",
+        commit_sha: COMMIT, archive_sha256: ARCHIVE, archive_bytes: 120u64)
+
+fn _acquisition(artifact_id: text, target: text, extraction_digest: text, receipt_digest: text) -> ArchivedCandidateAcquisition:
+    ArchivedCandidateAcquisition(observation: _pins(artifact_id), conclusion: "success", target: target,
+        extracted_archive_sha256: extraction_digest, artifact_manifest_sha256: ARTIFACTS, qualification_sha256: receipt_digest)
+
+fn _receipt(candidate: CandidateManifest, rows: text, passed: text) -> text:
+    val expected_rows = required_support_json(parse_support_policy(SUPPORT), "rc")
+    "{\"schema\":\"simple-release-qualification/1\",\"candidate_identity\":\"" + candidate_identity(candidate) +
+        "\",\"candidate_commit_sha\":\"" + candidate.commit_sha + "\",\"build_graph_sha256\":\"" + candidate.build_graph_sha256 +
+        "\",\"artifact_manifest_sha256\":\"" + ARTIFACTS + "\",\"evidence_manifest_sha256\":\"" + EVIDENCE +
+        "\",\"required_support_sha256\":\"" + _sha(expected_rows) + "\",\"required_support_passed\":" + passed +
+        ",\"required_support\":" + rows + "}"
+
+fn _admission(candidate: CandidateManifest, qualification_digest: text) -> ReleaseAdmission:
+    ReleaseAdmission(candidate_version: candidate.version, candidate_attempt: candidate.attempt,
+        candidate_ref: candidate.candidate_ref, candidate_identity: candidate_identity(candidate), candidate_commit_sha: candidate.commit_sha,
+        source_tree_sha256: candidate.source_tree_sha256, policy_sha256: candidate.policy_sha256,
+        version_manifest_sha256: candidate.version_manifest_sha256, toolchain_manifest_sha256: candidate.toolchain_manifest_sha256,
+        support_manifest_sha256: candidate.support_manifest_sha256, build_graph_sha256: candidate.build_graph_sha256,
+        creator_identity: candidate.creator_identity, artifact_manifest_sha256: ARTIFACTS, evidence_manifest_sha256: EVIDENCE,
+        qualification_receipt_sha256: qualification_digest, admission_receipt_schema: "simple-release-admission/1", admission_receipt_sha256: EVIDENCE)
+
+fn _check_receipt(candidate: CandidateManifest, receipt: text) -> bool:
+    val digest = _sha(receipt)
+    check_archived_candidate_qualification(candidate, _admission(candidate, digest),
+        _acquisition("7", WINDOWS, ARCHIVE, digest), text_to_bytes_linear(SUPPORT), text_to_bytes_linear(receipt)).is_ok()
+
+describe "Archived Windows candidate preflight":
+    it "binds the immutable provider artifact to the independently approved pins":
+        val candidate = _candidate()
+        expect(check_archived_candidate_identity(candidate, _pins("7"), _acquisition("7", WINDOWS, ARCHIVE, EVIDENCE)).is_ok()).to_equal(true)
+        expect(check_archived_candidate_identity(candidate, _pins("7"), _acquisition("8", WINDOWS, ARCHIVE, EVIDENCE)).is_ok()).to_equal(false)
+        expect(check_archived_candidate_identity(candidate, _pins("7"), _acquisition("7", WINDOWS, EVIDENCE, EVIDENCE)).is_ok()).to_equal(false)
+        expect(check_archived_candidate_identity(candidate, _pins("7"), _acquisition("7", LINUX, ARCHIVE, EVIDENCE)).is_ok()).to_equal(false)
+
+    it "checks the exact qualification bytes and required Windows support row":
+        val candidate = _candidate()
+        val rows = required_support_json(parse_support_policy(SUPPORT), "rc")
+        val receipt = _receipt(candidate, rows, "true")
+        expect(_check_receipt(candidate, receipt)).to_equal(true)
+        expect(_check_receipt(candidate, _receipt(candidate, rows.replace(WINDOWS, LINUX), "true"))).to_equal(false)
+        expect(_check_receipt(candidate, _receipt(candidate, rows, "\"true\""))).to_equal(false)
+        val digest = _sha(receipt)
+        val altered = text_to_bytes_linear(receipt + "\n")
+        expect(check_archived_candidate_qualification(candidate, _admission(candidate, digest),
+            _acquisition("7", WINDOWS, ARCHIVE, digest), text_to_bytes_linear(SUPPORT), altered).is_ok()).to_equal(false)
