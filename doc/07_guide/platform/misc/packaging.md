@@ -243,6 +243,12 @@ caps output at 512 MiB and expanded archive input at 1 GiB. Supply a stable,
 owned payload root and destination parent. The input reader opens each planned
 file beneath that root and refuses symlinks or reparse points in the path.
 
+Select `--streaming-fixed` to use deterministic 32 KiB DEFLATE blocks. Each
+block uses fixed Huffman compression when it takes fewer bytes and stored
+encoding otherwise. Both options produce the same tar/gzip package format.
+The packer reports the exact compressed length and digest for either option.
+The fixed profile's native interoperability fixture is pending.
+
 The packer hashes the planned files before building the integrity table. It
 checks the hashes again while writing the archive to a private stage. It then
 syncs and independently reads back the staged bytes before publishing the

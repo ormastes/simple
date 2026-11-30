@@ -17,6 +17,7 @@ use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
 use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
 use std.common.sdn.value.{SdnValue}
 use std.common.string_core.{str_to_lower}
+use std.nogc_sync_mut.compression.gzip.package_fixed_encoder_v1.{gzip_fixed_encoded_upper_bound_v1}
 use std.nogc_sync_mut.compression.gzip.package_stored_encoder_v1.{gzip_stored_encoded_size_v1}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
 use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes, file_read_under_root_bytes}
@@ -46,7 +47,8 @@ struct PackedPackageArchive:
 
 fn pack_package_archive(plan_path: text, payload_root: text, output: text,
         target: text, limits: PackageArchiveLimits, emit_release_sidecar: bool,
-        streaming_stored: bool = false) -> Result<PackedPackageArchive, text>:
+        streaming_stored: bool = false, streaming_fixed: bool = false) -> Result<PackedPackageArchive, text>:
+    if streaming_stored and streaming_fixed: return Err("Select only one streaming gzip profile")
     if not is_absolute_path(plan_path) or not is_absolute_path(payload_root) or not is_absolute_path(output):
         return Err("Package packing requires absolute plan, payload and output paths")
     if not dir_is_real_no_follow(payload_root):
@@ -60,8 +62,8 @@ fn pack_package_archive(plan_path: text, payload_root: text, output: text,
         return Err("Package output parent must be an existing real directory")
     val plan_bytes = file_read_regular_no_follow_bounded_bytes(plan_path, PACKAGE_PACK_PLAN_LIMIT)?
     val plan = _decode_package_pack_plan(plan_bytes, limits.files, target)?
-    if streaming_stored:
-        return _pack_streamed_declared_archive_v1(plan, payload_root, parent, filename, output, limits, emit_release_sidecar)
+    if streaming_stored or streaming_fixed:
+        return _pack_streamed_declared_archive_v1(plan, payload_root, parent, filename, output, limits, emit_release_sidecar, streaming_fixed)
     val files = _read_package_pack_payload(plan, payload_root, limits.expanded_bytes)?
     val bytes = encode_package_archive(files, limits)?
     val digest = package_bytes_sha256(bytes)?
@@ -159,7 +161,7 @@ fn _measure_streamed_package_input_v1(owner: RetainedFile, input: PackagePackInp
         case Some(value): Ok(StreamedPackageInputV1(path: input.path, mode: input.mode, size: size, sha256: value))
         case None: Err("Cannot finalize package input hash: " + input.path)
 
-fn _prepare_streamed_package_plan_v1(plan: PackagePackPlan, root: text, limits: PackageArchiveLimits) -> Result<StreamedPackagePlanV1, text>:
+fn _prepare_streamed_package_plan_v1(plan: PackagePackPlan, root: text, limits: PackageArchiveLimits, fixed: bool) -> Result<StreamedPackagePlanV1, text>:
     val descriptor = text_to_bytes_linear(plan.descriptor)
     var remaining = limits.expanded_bytes - 1024 - _package_ustar_member_length_v1(descriptor.len())
     if remaining < 0: return Err("Package descriptor exceeds the streamed archive budget")
@@ -184,12 +186,18 @@ fn _prepare_streamed_package_plan_v1(plan: PackagePackPlan, root: text, limits: 
     if integrity.len() > INTEGRITY_MAX_BYTES or table_length > remaining:
         return Err("Package integrity table exceeds the streamed archive budget")
     val archive_length = limits.expanded_bytes - remaining + table_length
-    val encoded_length = match gzip_stored_encoded_size_v1(archive_length):
-        case Ok(value): value
-        case Err(_): return Err("Package exceeds the stored gzip format limit")
-    if encoded_length > limits.compressed_bytes:
+    val encoded_length = if fixed:
+        match gzip_fixed_encoded_upper_bound_v1(archive_length):
+            case Ok(value): value
+            case Err(_): return Err("Package exceeds the fixed gzip format limit")
+    else:
+        match gzip_stored_encoded_size_v1(archive_length):
+            case Ok(value): value
+            case Err(_): return Err("Package exceeds the stored gzip format limit")
+    if not fixed and encoded_length > limits.compressed_bytes:
         return Err("Package exceeds the stored gzip output byte limit")
-    Ok(StreamedPackagePlanV1(inputs: inputs, descriptor: descriptor, integrity: integrity, encoded_length: encoded_length))
+    val sink_limit = if encoded_length < limits.compressed_bytes: encoded_length else: limits.compressed_bytes
+    Ok(StreamedPackagePlanV1(inputs: inputs, descriptor: descriptor, integrity: integrity, encoded_length: sink_limit))
 
 class StreamedPackagePackV1:
     var encoder: PackageStoredArchiveWriterV1
@@ -251,7 +259,7 @@ class StreamedPackagePackV1:
         self.end_entry()
 
     me pack(plan: PackagePackPlan, stream: StreamedPackagePlanV1, root: text,
-            output: text, emit_release_sidecar: bool) -> Result<PackedPackageArchive, text>:
+            output: text, emit_release_sidecar: bool, fixed: bool) -> Result<PackedPackageArchive, text>:
         var encoder: PackageStoredArchiveWriterV1 = self.encoder
         val started = encoder.start()
         self.encoder = encoder
@@ -267,7 +275,7 @@ class StreamedPackagePackV1:
         val completed = encoder.finish()
         self.encoder = encoder
         val encoded = completed?
-        if encoded.receipt.length != stream.encoded_length: return Err("Package stream length differs from its plan")
+        if encoded.receipt.length > stream.encoded_length or (not fixed and encoded.receipt.length != stream.encoded_length): return Err("Package stream length differs from its plan")
         self.emit(encoded.before_footer)?
         self.emit(encoded.final_chunk)?
         var sidecar: text? = None
@@ -288,12 +296,12 @@ class StreamedPackagePackV1:
         closed
 
 fn _pack_streamed_declared_archive_v1(plan: PackagePackPlan, root: text, parent: text, filename: text,
-        output: text, limits: PackageArchiveLimits, emit_release_sidecar: bool) -> Result<PackedPackageArchive, text>:
-    val stream = _prepare_streamed_package_plan_v1(plan, root, limits)?
-    val encoder = PackageStoredArchiveWriterV1.create(limits)?
+        output: text, limits: PackageArchiveLimits, emit_release_sidecar: bool, fixed: bool) -> Result<PackedPackageArchive, text>:
+    val stream = _prepare_streamed_package_plan_v1(plan, root, limits, fixed)?
+    val encoder = if fixed: PackageStoredArchiveWriterV1.create_fixed(limits)? else: PackageStoredArchiveWriterV1.create(limits)?
     val stage = PackageArchiveOutputStageV1.create(parent, filename, stream.encoded_length)?
     var transaction = StreamedPackagePackV1(encoder: encoder, stage: stage)
-    val packed = transaction.pack(plan, stream, root, output, emit_release_sidecar)
+    val packed = transaction.pack(plan, stream, root, output, emit_release_sidecar, fixed)
     val cleanup = transaction.close()
     match packed:
         case Ok(value):
