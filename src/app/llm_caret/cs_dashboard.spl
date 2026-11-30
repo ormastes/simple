@@ -35,6 +35,7 @@ use app.llm_caret.cs_container_lifecycle_v1.{CsContainerSessionRecordV1,
     cs_worktree_extract_flag_v1, cs_strip_workspace_for_cli_harness_v1,
     cs_worktree_create_v1, cs_worktree_remove_owned_v1,
     cs_container_record_save_v1, cs_container_write_runner_for_os_v1, cs_container_write_runner_v1, cs_container_prepare_macos_seatbelt_v1,
+    cs_container_podman_record_v1,
     cs_container_records_load_v1, cs_container_reconcile_v1, cs_container_session_store_root_v1,
     cs_container_close_record_v1, cs_container_crashed_records_v1, cs_container_cleanup_old_v1,
     cs_container_prepare_relaunch_v1}
@@ -1147,29 +1148,50 @@ fn _cs_launch_in_container(d: CsDashboard, agent_id: text, spec_shown: text, exe
         if worktree_owned and worktree_path != "":
             val _rm = cs_worktree_remove_owned_v1(repo_root, worktree_path)
         return (d, "cannot launch " + agent_id + ": container state unknown: " + present)
-    var engine_args: [text] = []
+    var engine_cmd: [text] = [engine]
     var i = 1
     while i < engine_argv.len():
-        engine_args = engine_args + [engine_argv[i]]
+        engine_cmd = engine_cmd + [engine_argv[i]]
         i = i + 1
-    val pane = pane_spawn_at(d.session, agent_id, engine, engine_args, _cs_pane_cols,
-        _cs_pane_rows, cs_stderr_path(d.session, agent_id))
-    if pane.pane_id == "":
+    # The session record is what the orchestrator replies, /containers, crash
+    # listing and shutdown cleanup read; the pane runs the engine client through
+    # the record's runner so its exit status outlives the `--rm` container.
+    val stderr_path = cs_stderr_path(d.session, agent_id)
+    var rec = cs_container_podman_record_v1(d.session, agent_id, spec_shown, real_exe, args,
+        repo_root, worktree_path, stderr_path, cs_container_instance(), container)
+    rec.worktree_owned = worktree_owned
+    val runner = cs_container_write_runner_v1(rec, engine_cmd)
+    if runner.is_err() or not cs_container_record_save_v1(rec):
         if worktree_owned and worktree_path != "":
             val _rm = cs_worktree_remove_owned_v1(repo_root, worktree_path)
+        val _attempt = dir_remove_all(rec.attempt_dir)
+        return (d, "cannot launch " + agent_id + ": could not prepare container session record")
+    val pane = pane_spawn_at(d.session, agent_id, "/bin/sh", [runner.unwrap()], _cs_pane_cols,
+        _cs_pane_rows, stderr_path)
+    if pane.pane_id == "":
+        val _closed = cs_container_close_record_v1(d.session, agent_id, [], true)
         return (d, "pane backend could not spawn a pane for " + agent_id)
     cs_container_mark_launched(d.session, agent_id)
+    rec.pane_id = pane.pane_id
+    rec.pid = pane.pid
+    if not cs_container_record_save_v1(rec):
+        val _k = pane_kill(d.session, pane.pane_id)
+        val _closed = cs_container_close_record_v1(d.session, agent_id, [], true)
+        return (d, "cannot launch " + agent_id + ": could not save container pane")
     (_attach(d, agent_id, pane), "launched " + agent_id + " in pane " + pane.pane_id +
-        " inside container " + cs_container_name(d.session, agent_id))
+        " inside container " + rec.name)
 
 # Removes every non-crashed container and its worktree/temp files when a cs
 # loop ends cleanly; crashed containers and their worktrees remain preserved
 # on disk for `/containers` and `/relaunch`.
 fn cs_reap_containers(d: CsDashboard) -> text:
     var note = ""
+    # A preserved crashed session keeps its stderr spool: it is the evidence.
+    var preserved: [text] = []
     val live_ids = _live_pane_ids_for(d.session)
     for rec in cs_container_reconcile_v1(d.session, live_ids):
         if rec.state == "crashed":
+            preserved.push(rec.agent_id)
             note = note + "preserved crashed container " + rec.name + " worktree " + rec.worktree_path + "\n"
         else:
             if rec.state == "running" and rec.pane_id != "" and live_ids.contains(rec.pane_id):
@@ -1188,7 +1210,7 @@ fn cs_reap_containers(d: CsDashboard) -> text:
             val reap_error = cs_container_reap(d.session, a.agent_id)
             if reap_error != "":
                 note = note + "container " + cs_container_name(d.session, a.agent_id) + " NOT removed: " + reap_error + "\n"
-            else:
+            elif not preserved.contains(a.agent_id):
                 val _spool = file_remove(cs_stderr_path(d.session, a.agent_id))
         elif a.status != "crashed" and not a.status.starts_with("crashed:"):
             val _spool2 = file_remove(cs_stderr_path(d.session, a.agent_id))
