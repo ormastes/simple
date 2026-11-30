@@ -443,6 +443,28 @@ jobs:
           attempted=0
           printf 'schema: phase4-tool-selection-v1\nselected_tool: %s\nrequested_file_workers: 1\nrequested_workers: 2\n' \
             "$SELECTED_TOOL" > build/phase4-tools/evidence/tool-selection.sdn
+          mkdir -p "$PWD/build/phase4-tools/tmp"
+          phase4_native_attempt() {
+            local artifact=$1 tmp_root attempt build_log status=0
+            shift
+            tmp_root=$(mktemp -d "$PWD/build/phase4-tools/tmp/$artifact.XXXXXXXX") || return 125
+            attempt=${tmp_root##*/}
+            build_log="$PWD/build/phase4-tools/evidence/$artifact.build.log"
+            if [ -e "$build_log" ] || [ -L "$build_log" ]; then
+              build_log="$PWD/build/phase4-tools/evidence/$attempt.build.log"
+            fi
+            if [ "$RUNNER_OS" = Windows ]; then
+              tmp_root=$(cygpath -m "$tmp_root") || return 125
+            fi
+            printf 'diagnostic_temp_root_%s: "%s"\n' "$artifact" "$tmp_root" >> build/phase4-tools/evidence/tool-selection.sdn
+            TMPDIR="$tmp_root" TEMP="$tmp_root" TMP="$tmp_root" timeout 2700 "$producer" native-build "$@" \
+              > "$build_log" 2>&1 || status=$?
+            if ! python scripts/check/phase4-stderr-retention.py "$tmp_root" "$build_log" \
+                "$PWD/build/phase4-tools/evidence/$artifact.stderr-spills/$attempt" "$status"; then
+              echo "::warning::Native build stderr retention failed for $artifact ($attempt)"
+            fi
+            return "$status"
+          }
           for spec in \
             cmm_lsp:lsp:examples/10_tooling/trace32_tools/cmm_lsp/mod.spl \
             t32_mcp:mcp:examples/10_tooling/trace32_tools/t32_mcp/main.spl \
@@ -472,14 +494,13 @@ jobs:
               printf 'interpreter_role: standalone-interpreter-prerequisite\ncache_root_interpreter: "%s"\n' \
                 "$interpreter_cache_root" >> build/phase4-tools/evidence/tool-selection.sdn
               interpreter_rc=0
-              timeout 2700 "$producer" native-build \
+              SIMPLE_COMPILER_PHASE_PROFILE=1 phase4_native_attempt simple_interpreter \
                 --source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled \
                 --source src/compiler --source src/app --source src/lib --source src/os \
                 --source src/plugins --source src/package_ownership --source src/compositions \
                 --entry-closure --entry src/app/cli/interpreter_main.spl --target "$BUILD_TARGET" \
                 --mode one-binary --runtime-bundle core-c-bootstrap --threads 2 \
-                --cache-dir "$interpreter_cache_root" --output "$interpreter" \
-                > build/phase4-tools/evidence/simple_interpreter.build.log 2>&1 || interpreter_rc=$?
+                --cache-dir "$interpreter_cache_root" --output "$interpreter" || interpreter_rc=$?
               if [ "$interpreter_rc" -ne 0 ] || [ ! -s "$interpreter" ]; then
                 printf 'simple_interpreter=BUILD_FAILED:%s\nsimple_test_runner=PREREQUISITE_FAILED:interpreter-build\n' \
                   "$interpreter_rc" >> build/phase4-tools/evidence/STATUS
@@ -501,32 +522,19 @@ jobs:
             fi
             output="$PWD/build/phase4-tools/artifacts/$name$EXE_SUFFIX"
             tool_cache_root="$PWD/build/phase4-tools/cache/$name"
-            mkdir -p "$PWD/build/phase4-tools/tmp"
-            tool_tmp_root=$(mktemp -d "$PWD/build/phase4-tools/tmp/$name.XXXXXXXX")
-            tool_attempt=${tool_tmp_root##*/}
-            tool_build_log="$PWD/build/phase4-tools/evidence/$name.build.log"
-            if [ -e "$tool_build_log" ] || [ -L "$tool_build_log" ]; then
-              tool_build_log="$PWD/build/phase4-tools/evidence/$tool_attempt.build.log"
-            fi
             if [ "$RUNNER_OS" = Windows ]; then
               tool_cache_root=$(cygpath -m "$tool_cache_root")
-              tool_tmp_root=$(cygpath -m "$tool_tmp_root")
             fi
             printf 'cache_root_%s: "%s"\n' "$name" "$tool_cache_root" >> build/phase4-tools/evidence/tool-selection.sdn
-            printf 'diagnostic_temp_root_%s: "%s"\n' "$name" "$tool_tmp_root" >> build/phase4-tools/evidence/tool-selection.sdn
             rc=0
-            TMPDIR="$tool_tmp_root" TEMP="$tool_tmp_root" TMP="$tool_tmp_root" timeout 2700 "$producer" native-build \
+            phase4_native_attempt "$name" \
               --source src/compositions/kernel_llvm_cranelift \
               --source src/compiler --source src/app --source src/lib \
               --source examples/10_tooling/trace32_tools \
               --source "$(dirname "$entry")" \
               --entry-closure --entry "$entry" --target "$BUILD_TARGET" \
               --mode one-binary --runtime-bundle core-c-bootstrap --threads 2 --cache-dir "$tool_cache_root" \
-              --output "$output" > "$tool_build_log" 2>&1 || rc=$?
-            if ! python scripts/check/phase4-stderr-retention.py "$tool_tmp_root" "$tool_build_log" \
-                "$PWD/build/phase4-tools/evidence/$name.stderr-spills/$tool_attempt" "$rc"; then
-              echo "::warning::Native build stderr retention failed for $name ($tool_attempt)"
-            fi
+              --output "$output" || rc=$?
             if [ "$rc" -ne 0 ] || [ ! -s "$output" ]; then
               printf '%s=BUILD_FAILED:%s\n' "$name" "$rc" >> build/phase4-tools/evidence/STATUS
               failures=$((failures + 1))

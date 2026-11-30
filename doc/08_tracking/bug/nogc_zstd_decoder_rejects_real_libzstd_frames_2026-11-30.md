@@ -39,3 +39,33 @@ Either delete the duplicate decoder and point its callers at
 `std.common.compress.zstd`, or fix its Huffman weight and FSE-count parsing
 against the libzstd fixtures. This needs an owner decision on which decoder
 survives.
+
+## Caller census 2026-11-30 (lane p3-y2) — left OPEN for the owner
+
+Command (worktree `work/p3-y2-20261130`, base `91a52e1217a`):
+
+```
+git grep -n -e "compression\.zstd" -e "compression\.{" -e "compression\.\*" \
+  -e "zstd_decode\b" -e "std\.compression\.zstd" -e "zstd\.decoder" \
+  -- src test tools examples scripts doc/07_guide
+```
+
+Result, excluding the decoder's own directory and the check baselines:
+
+- **`src/` (production): zero callers.** No module outside
+  `src/lib/nogc_sync_mut/compression/zstd/` imports `zstd_decode` or any
+  `compression.zstd.*` member. `src/lib/common/compress/zstd.spl` no longer
+  imports it (its line 10 is now `zstd_dict`); the
+  `scripts/check/use_target_resolves_baseline.txt:20007` row that still names
+  `common/compress/zstd.spl:10 -> ...zstd.decoder.zstd_decode` is stale.
+- **Specs only:**
+  - `test/01_unit/lib/nogc_sync_mut/compression/zstd/{zstd_basic,zstd,fse}_spec.spl`
+    (the decoder's own specs, on hand-built raw/RLE frames);
+  - `test/01_unit/lib/common/crypto/xxhash_kat_spec.spl:23` — two examples
+    (`:141`, `:148`) use `zstd_decode` to check XXH64 content-checksum accept and
+    reject. The earlier record missed this one. Deleting the decoder means moving
+    these two examples to `std.common.compress.zstd_decompress_frame`.
+- `tools/`, `examples/`, `scripts/`, `doc/07_guide`: zero.
+
+So the decoder is dead in production. Per the lead's instruction it is **not**
+deleted: deleting it or fixing it is still the owner's decision. Status stays open.
