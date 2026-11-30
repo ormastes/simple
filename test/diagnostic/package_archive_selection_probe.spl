@@ -2,7 +2,8 @@ use app.pkg.archive.{PackageArchiveLimits}
 use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorPhase, PackageDescriptorVariant}
 use app.pkg.archive_host.{PackageArchiveHost}
 use app.pkg.archive_selection.{PackageArchiveCandidate, PackageArchiveRequest, PackageArchiveSelection, PackageReleaseArtifacts, select_package_archive}
-use app.pkg.archive_stage.{stage_verified_package_archive}
+use app.pkg.archive_stage.{stage_registry_install_plan}
+use app.pkg.registry_install.{PackageRegistryInstallPlan}
 use app.pkg.registry_policy.{PackageInstallDenial, PackageInstallPolicyContext, PackageRegistryPolicy, require_registry_install_policy}
 use app.pkg.registry_release_shard.{PackageReleaseShardReference}
 use app.pkg.release_sidecar.{PackageReleaseSidecarBinding}
@@ -35,7 +36,8 @@ fn main() -> i64:
     print "PASS variant selection filters host and phase, prefers a supported CPU baseline, and rejects ties"
     val limits = PackageArchiveLimits(compressed_bytes: 4096, expanded_bytes: 4096, files: 10)
     val allowed = _probe_policy_context(picked, [], 100)
-    match stage_verified_package_archive([0u8], picked, limits, host, allowed, ""):
+    val plan = PackageRegistryInstallPlan(selection: picked, policy_context: allowed)
+    match stage_registry_install_plan([0u8], plan, limits, host, 100, ""):
         case Ok(_):
             print "FAIL staging accepted a body shorter than the selected artifact"
             return 1
@@ -51,7 +53,8 @@ fn main() -> i64:
             return 1
     val deny = PackageInstallDenial(kind: "digest", subject: digest, version: None, reason: "fixture-deny")
     val forbidden = _probe_policy_context(picked, [deny], 100)
-    match stage_verified_package_archive([0u8; 128], picked, limits, host, forbidden, ""):
+    val denied_plan = PackageRegistryInstallPlan(selection: picked, policy_context: forbidden)
+    match stage_registry_install_plan([0u8; 128], denied_plan, limits, host, 100, ""):
         case Ok(_):
             print "FAIL staging accepted denied package bytes"
             return 1
@@ -77,6 +80,15 @@ fn main() -> i64:
                 print "FAIL unexpected policy expiry verdict: {reason}"
                 return 1
     print "PASS current policy accepts the bound release and refuses digest, publisher and expired authorization"
+    match stage_registry_install_plan([0u8; 128], plan, limits, host, 99, ""):
+        case Ok(_):
+            print "FAIL accepted a clock older than the install plan"
+            return 1
+        case Err(reason):
+            if not reason.contains("clock moved backwards"):
+                print "FAIL unexpected install plan clock verdict: {reason}"
+                return 1
+    print "PASS install plan rejects a clock rollback at staging"
     0
 
 fn _probe_policy_context(selection: PackageArchiveSelection, denials: [PackageInstallDenial], now: i64) -> PackageInstallPolicyContext:

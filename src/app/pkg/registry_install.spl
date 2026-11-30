@@ -1,0 +1,32 @@
+# The metadata phase completes before the caller requests archive bytes.
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.archive_host.{PackageArchiveHost}
+use app.pkg.archive_selection.{PackageArchiveRequest, PackageArchiveSelection, select_package_archive}
+use app.pkg.registry_policy.{PackageInstallPolicyContext, decode_package_registry_policy, require_registry_install_policy}
+use app.pkg.registry_release_shard.{verify_package_release_shard}
+use app.pkg.registry_snapshot.{PackageShardRequest, PackageSnapshotTrust, verify_package_snapshot}
+use app.pkg.release_sidecar.{decode_package_release_artifacts}
+
+pub struct PackageRegistryInstallMetadata:
+    snapshot: [u8]
+    snapshot_signature: [u8]
+    release_shard: [u8]
+    release_shard_signature: [u8]
+    release_sidecar: [u8]
+    policy: [u8]
+
+pub struct PackageRegistryInstallPlan:
+    selection: PackageArchiveSelection
+    policy_context: PackageInstallPolicyContext
+
+pub fn plan_registry_package_install(metadata: PackageRegistryInstallMetadata,
+        trust: PackageSnapshotTrust, shard: PackageShardRequest, identity: PackageDescriptorIdentity,
+        request: PackageArchiveRequest, host: PackageArchiveHost) -> Result<PackageRegistryInstallPlan, text>:
+    val snapshot = verify_package_snapshot(metadata.snapshot, metadata.snapshot_signature, trust, shard)?
+    val policy = decode_package_registry_policy(metadata.policy, snapshot)?
+    val release = verify_package_release_shard(metadata.release_shard, metadata.release_shard_signature, snapshot.shard, identity)?
+    val artifacts = decode_package_release_artifacts(metadata.release_sidecar, release.sidecar)?
+    val selection = select_package_archive(artifacts, request, host)?
+    val context = PackageInstallPolicyContext(policy: policy, release: release, now_unix_seconds: trust.now_unix_seconds)
+    require_registry_install_policy(selection, context)?
+    Ok(PackageRegistryInstallPlan(selection: selection, policy_context: context))

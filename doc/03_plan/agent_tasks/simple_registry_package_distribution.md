@@ -180,6 +180,12 @@ before archive hashing. The parsed projection probe passed the policy revision
 binding. Signed-byte verification, before-resolution moderation, durable offline
 denials, and activation-time refresh remain open.
 
+The registry install planner composes snapshot verification, bound policy and
+shard parsing, release sidecar decoding, variant selection, and moderation
+before a caller requests the archive. Its staging entrypoint checks the
+clock again and applies the plan's still-valid policy before hashing bytes.
+HTTP transport, activation, and successful signed execution remain open.
+
 The writer now generates `metadata/integrity.sdn` from the payload, and staging
 requires the exact same member set and per-file SHA-256 digests before writing
 files. The writer uses the SDN serializer's UTF-8 key ordering to sort payload
