@@ -300,3 +300,21 @@ execution needs an equivalent executable mock or an approved live repository
 read. The Windows client passed the live repository lookup for the official
 greeting request and rejected a changed owner ID. POSIX mock and SSpec runs
 remain pending.
+
+### Match immutable remote metadata
+
+Add `--approved-source-commit=<full-lowercase-Git-object-ID>` to the review
+command to compare GitHub's release, selected asset and exact tag against an
+independently approved source commit. The collector uses one repository GET,
+one release GET, one tag reference GET and up to eight same-repository tag
+object GETs. Each response is bounded to 256 KiB and 15 seconds.
+
+A matched report includes `remote_metadata_matched`, the release and asset
+IDs, and the approved commit. Archive and sidecar byte verification, runtime
+qualification, moderation, and admission remain required. The controlled
+mock fixture checks accepted metadata and refuses mutable releases, drafts,
+wrong digests and moved tags. Native fixture execution is pending.
+
+```text
+python test/fixtures/pkg/verify_review_remote.py /absolute/native-simple --request=/absolute/request.sdn --namespace=/absolute/ormastes.sdn --observations-dir=/absolute/owned/rest-fixtures --approved-source-commit=cccccccccccccccccccccccccccccccccccccccc
+```
