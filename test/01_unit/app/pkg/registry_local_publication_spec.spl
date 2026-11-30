@@ -1,0 +1,151 @@
+# AUTHORED_UNRUN: Linux filesystem cases require the admitted Linux runtime. Public fixture
+# signatures only; the production publication planner accepts no private seeds.
+use std.spec.{describe, it, expect}
+use app.pkg.registry_snapshot_publication.{PackageSnapshotPublicationApprovalV1, PackageRegistryPublicationStateV1,
+    PackageRegistrySnapshotPublicationPlanV1, plan_package_snapshot_publication_v1}
+use app.pkg.registry_snapshot_signing.{PackageSnapshotSigningScope, PackageSnapshotRoleSeeds,
+    PackageSnapshotDetachedSignatures, sign_package_snapshot_export}
+use app.pkg.registry_snapshot_export.{PackageReviewedArtifactLocation, PackageReviewedReleaseExport, PackageSnapshotExportInput,
+    PackageUnsignedSnapshotExport, export_unsigned_package_snapshot}
+use app.pkg.registry_binding.{PackageSnapshotSignatureRoute}
+use app.pkg.registry_local_publication.{PackageLocalPublicationRootsV1, PackageLocalPublicationWindowV1,
+    PackageLocalPublicationOutcomeV1, package_local_publication_approval_bytes_v1, publish_package_snapshot_locally_v1}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.release_sidecar.{PackageReleaseSidecarBinding}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.binary_inspect.{hex_char_value}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_lock, file_unlock, file_read_under_root_bytes, file_write_bytes_under_root}
+use std.nogc_sync_mut.io.retained_file.{retained_directory_open_trusted_v1}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+
+fn _publication_hex(value: text) -> [u8]:
+    var bytes: [u8] = []
+    var index = 0
+    while index < value.byte_len():
+        val high = hex_char_value(value.substring(index, index + 1))
+        val low = hex_char_value(value.substring(index + 1, index + 2))
+        if high < 0 or low < 0: panic("invalid public fixture vector")
+        bytes.push((high * 16 + low) as u8)
+        index = index + 2
+    bytes
+
+fn _publication_hash(bytes: [u8]) -> text:
+    match package_bytes_sha256(bytes):
+        case Ok(value): value
+        case Err(reason): panic(reason)
+
+fn _publication_release() -> PackageReviewedReleaseExport:
+    val identity = PackageDescriptorIdentity(registry: "simple.fixture", name: "@test/greeting", version: "1.0.0", kind: "library")
+    val sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    val record = SdnValue.Dict({"schema": SdnValue.String("simple-registry-release/1"),
+        "package": SdnValue.Dict({"registry": SdnValue.String(identity.registry), "name": SdnValue.String(identity.name),
+            "version": SdnValue.String(identity.version), "kind": SdnValue.String(identity.kind)}),
+        "dependencies": SdnValue.Array([]), "artifacts": SdnValue.Array([SdnValue.Dict({"sha256": SdnValue.String(sha), "length": SdnValue.Int(4096),
+            "artifact": SdnValue.Dict({"role": SdnValue.String("distribution")}),
+            "platform": SdnValue.Dict({"host": SdnValue.String("x86_64-pc-windows-msvc"), "profile": SdnValue.String("release")}),
+            "compatibility": SdnValue.Dict({"package_epoch": SdnValue.Int(3)})})])})
+    val bytes = text_to_bytes_linear(sdn_encode_canonical(record) + "\n")
+    PackageReviewedReleaseExport(publisher_id: "fixture-publisher", sidecar: PackageReleaseSidecarBinding(identity: identity,
+        sha256: _publication_hash(bytes), length: bytes.len()), sidecar_bytes: bytes,
+        locations: [PackageReviewedArtifactLocation(sha256: sha, length: 4096, https: "https://publisher.example/releases/greeting.spk")])
+
+struct PublicationFixture:
+    unsigned: PackageUnsignedSnapshotExport
+    signed: PackageSnapshotDetachedSignatures
+    approval: PackageSnapshotPublicationApprovalV1
+
+fn _publication_fixture(generation: i64 = 1) -> PublicationFixture:
+    val now = time_now_unix_micros() / 1000000
+    val root = _publication_hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    val shard = _publication_hex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+    val unsigned = match export_unsigned_package_snapshot(PackageSnapshotExportInput(registry: "simple.fixture", generation: generation,
+            previous_generation: generation - 1, policy_revision: 1, previous_policy_revision: if generation == 1: 0 else: 1,
+            previous_denial_content_sha256: if generation == 1: None else: Some(_publication_hash(text_to_bytes_linear("[]\n"))),
+            issued_unix_seconds: now - 5, expires_unix_seconds: now + 3600, now_unix_seconds: now, snapshot_public_key: root, release_shard_public_key: shard,
+            releases: [_publication_release()], denials: [])):
+        case Ok(value): value
+        case Err(reason): panic(reason)
+    val scope = PackageSnapshotSigningScope(registry: "simple.fixture", generation: generation, policy_revision: 1, now_unix_seconds: now,
+        snapshot_sha256: unsigned.snapshot.sha256, denial_content_sha256: unsigned.denial_content_sha256,
+        snapshot_public_key: root, release_shard_public_key: shard)
+    val signed = match sign_package_snapshot_export(unsigned, scope, PackageSnapshotRoleSeeds(
+            snapshot_seed: _publication_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"),
+            release_shard_seed: _publication_hex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"))):
+        case Ok(value): value
+        case Err(reason): panic(reason)
+    PublicationFixture(unsigned: unsigned, signed: signed, approval: PackageSnapshotPublicationApprovalV1(signing_scope: scope,
+        approval_receipt_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        signature_route: PackageSnapshotSignatureRoute.ContentAddressed))
+
+fn _publication_plan(fixture: PublicationFixture, current: PackageRegistryPublicationStateV1) -> PackageRegistrySnapshotPublicationPlanV1:
+    match plan_package_snapshot_publication_v1(fixture.unsigned, fixture.signed, fixture.approval, current):
+        case Ok(value): value
+        case Err(reason): panic(reason)
+
+fn _local_fixture_roots() -> Result<PackageLocalPublicationRootsV1, text>:
+    val root = secure_temp_dir("/tmp", ".simple-registry-publication-spec-")?
+    var anchor = retained_directory_open_trusted_v1(root)?
+    var public_owner = anchor.stage_directory_v1("public", true)?
+    public_owner.stage_file_identified_v1(".publication.lock", [])?
+    var objects = public_owner.stage_directory_v1("objects", true)?
+    var digests = objects.stage_directory_v1("sha256", true)?
+    var private_owner = anchor.stage_directory_v1("private", true)?
+    var approvals = private_owner.stage_directory_v1("approvals", true)?
+    var receipts = private_owner.stage_directory_v1("receipts", true)?
+    val closed = [receipts.close(), approvals.close(), private_owner.close(), digests.close(),
+        objects.close(), public_owner.close(), anchor.close()]
+    if closed.contains(false): return Err("Cannot close prepared local publication fixture")
+    Ok(PackageLocalPublicationRootsV1(public_root: root + "/public", private_root: root + "/private"))
+
+fn _fixture_approval(roots: PackageLocalPublicationRootsV1, window: PackageLocalPublicationWindowV1,
+        fixture: PublicationFixture, expected: PackageRegistryPublicationStateV1) -> Result<PackageSnapshotPublicationApprovalV1, text>:
+    val plan = _publication_plan(fixture, expected)
+    var public_owner = retained_directory_open_trusted_v1(roots.public_root)?
+    var private_owner = retained_directory_open_trusted_v1(roots.private_root)?
+    var approvals = private_owner.stage_directory_v1("approvals", false)?
+    val bytes = package_local_publication_approval_bytes_v1(roots, window, fixture.approval, expected,
+        public_owner.stage_identity_v1()?, private_owner.stage_identity_v1()?, plan.immutable_set_sha256)?
+    val digest = _publication_hash(bytes)
+    approvals.stage_file_identified_v1(digest + ".sdn", bytes)?
+    val closed = [approvals.close(), private_owner.close(), public_owner.close()]
+    if closed.contains(false): return Err("Cannot close publication approval fixture")
+    Ok(PackageSnapshotPublicationApprovalV1(signing_scope: fixture.approval.signing_scope,
+        approval_receipt_sha256: digest, signature_route: fixture.approval.signature_route))
+
+@when(os="linux"):
+describe "protected local registry publication":
+    it "requires private approval, refuses a held lock or stale base, then activates and replays exact bytes":
+        val roots = _local_fixture_roots().unwrap()
+        val fixture = _publication_fixture()
+        val now = fixture.approval.signing_scope.now_unix_seconds
+        val window = PackageLocalPublicationWindowV1(not_before_unix_seconds: now, expires_unix_seconds: now + 60)
+        val empty = PackageRegistryPublicationStateV1.Uninitialized
+        expect(publish_package_snapshot_locally_v1(roots, window, fixture.unsigned, fixture.signed, fixture.approval, empty).is_err()).to_be(true)
+        val approval = _fixture_approval(roots, window, fixture, empty).unwrap()
+        val blocked = file_lock(roots.public_root + "/.publication.lock", 0)
+        expect(blocked >= 0).to_be(true)
+        val busy = publish_package_snapshot_locally_v1(roots, window, fixture.unsigned, fixture.signed, approval, empty)
+        expect(file_unlock(blocked)).to_be(true)
+        expect(busy.is_err()).to_be(true)
+        val applied = publish_package_snapshot_locally_v1(roots, window, fixture.unsigned, fixture.signed, approval, empty).unwrap()
+        val head = match applied:
+            case PackageLocalPublicationOutcomeV1.Activated(value): value
+            case _: panic("approved first generation did not activate")
+        val recorded = file_read_under_root_bytes(roots.public_root, "snapshot.sdn", 1048576).unwrap()
+        expect(recorded).to_equal(fixture.unsigned.snapshot.bytes)
+        expect(publish_package_snapshot_locally_v1(roots, window, fixture.unsigned, fixture.signed, approval, empty).is_err()).to_be(true)
+        val current = PackageRegistryPublicationStateV1.Published(head)
+        val repeat_approval = _fixture_approval(roots, window, fixture, current).unwrap()
+        match publish_package_snapshot_locally_v1(roots, window, fixture.unsigned, fixture.signed, repeat_approval, current).unwrap():
+            case PackageLocalPublicationOutcomeV1.AlreadyCurrent(value):
+                expect(value.snapshot_sha256).to_equal(head.snapshot_sha256)
+            case _: panic("exact approved repeat attempted to activate")
+        expect(file_read_under_root_bytes(roots.public_root, "snapshot.sdn", 1048576).unwrap()).to_equal(recorded)
+        val object = "objects/sha256/" + head.snapshot_sha256 + ".ed25519"
+        expect(file_write_bytes_under_root(roots.public_root, object, [0u8])).to_be(true)
+        expect(publish_package_snapshot_locally_v1(roots, window, fixture.unsigned, fixture.signed, repeat_approval, current).is_err()).to_be(true)
+        expect(file_read_under_root_bytes(roots.public_root, "snapshot.sdn", 1048576).unwrap()).to_equal(recorded)
+@end
