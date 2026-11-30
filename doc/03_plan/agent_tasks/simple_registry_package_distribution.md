@@ -368,7 +368,7 @@ are test oracles only. Filename/source-string/helper existence is insufficient.
 | AUTH-01 | Rename/transfer/PR impersonation/replayed proof cannot acquire namespace ownership | Partial. Native personal GitHub owner proof matched the admitted request. Transfer, impersonation and replay matrix remains. |
 | AUTH-02 | Untrusted PR/archive cannot execute in privileged signer context or alter workflows/admin/trust | Pending |
 | REL-01 | Version/channel/phase/attempt/host/target/ABI/manifest/asset agreement and real required Windows receipts | Partial. The native Windows product projection verified version/support inputs. Official multi-target candidate receipts remain. |
-| REL-02 | Remote published bytes equal admitted bytes; final path never rebuilds/repacks/overwrites/retags | Pending |
+| REL-02 | Remote published bytes equal admitted bytes; final path never rebuilds/repacks/overwrites/retags | Partial. Mocked draft/tag and exact asset checks passed. Live promotion from admitted bytes remains. |
 | MIG-01 | Static→central export/shadow/migration preserves IDs/objects/locks/policy and writer epochs | Pending; full central rollout optional |
 | PERF-01 | Valid current generation/policy performs zero artifact/solve/extract/build/rewrite work | Partial. Windows signed repeat preserved `active.sdn` bytes and time. Stage work counters remain. |
 | PERF-02 | Warm prepared install performs no download/decode and reports actual link/copy mode | Pending |
@@ -684,6 +684,23 @@ independent gzip footer caused a nonzero refusal before completion.
 The retained spool and filesystem activation were outside this codec fixture.
 Optional gzip headers, wider DEFLATE profile coverage, large-package staging,
 and repeatable throughput/memory measurements remain separate gates.
+
+## Publication alias and immutable draft evidence
+
+The Windows top-level `publish` adapter built from `2491f8254aa`
+(SHA-256 `7b73db122a1a1c2025c29bc32d8c2bd3ec1a8ab6b0173e356706e6118a2699ad`) validated the fixture archive and sidecar and refused an
+invocation without `--dry-run` with a structured rejection. The native test
+invoked the focused adapter with the public argument vector. The SNPM publish
+alias and full host CLI dispatch still require runtime qualification.
+
+The T32 and RC workflow changes stage drafts, keep a tag bound to the expected
+commit, and compare exact asset bytes using private source snapshots. The
+[local mock fixture](../../../test/fixtures/release/immutable_draft_assets_selfcheck.shs)
+passed seven cases, including identical retries, changed bytes, a tag conflict,
+and a draft that became published before a missing asset upload. These cases
+exercised the local helper against mock Git and GitHub commands. Official
+candidate admission, required platform receipts, and the protected publication
+step remain to be integrated. No workflow was dispatched for the fixture run.
 
 ## Rollout and bounded verification
 
