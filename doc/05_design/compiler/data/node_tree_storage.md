@@ -378,11 +378,11 @@ shared read-only by every MIR shard worker, instead of N decoded copies.
 Recorded by the container-wire lane (`work/container-wire-20261128`). Measured on
 the Rust seed `simple-local-20261128f.exe`, interpreter lane, Windows.
 
-**P8, cold function metadata: owner chose option (b) on 2026-11-28.** The four cold
-fields are not `Option`s. On `HirFunction` (`20.hir/hir_definitions.spl`) and
-`MirFunction` they are desugared to `has_x: bool` plus a full struct value
+**P8, cold function metadata: option (b) chosen 2026-11-28, landed in #12925.** Before
+P8 the four cold fields were not `Option`s. On `HirFunction` (`20.hir/hir_definitions.spl`) and
+`MirFunction` they were desugared to `has_x: bool` plus a full struct value
 (`export_attr`, `driver_manifest_attr`, `vhdl_metadata`); only
-`verification_contract` is `HirContractBlock?`. Both are value types that are
+`verification_contract` was `HirContractBlock?`. Both are value types that are
 serialized into HIR/MIR blobs and cross process boundaries (shard workers, native
 cache). At `4a0811e50b3`, `vhdl_metadata` is named in 77 source lines over 33
 files (29 constructors) and in 172 test files; `verification_contract` in 37
@@ -417,8 +417,8 @@ place (unverified).
 **Owner decision (2026-11-28): option (b)**, the compact optional record
 `cold: FunctionColdAttrsV1?` inside `HirFunction` / `MirFunction`, with the four
 default-answering accessors. Option (a) is not pursued: its process side table is
-the silent-loss risk named above. The work is in the `container-p8` lane,
-not in this branch.
+the silent-loss risk named above. It landed in #12925 (`20.hir/function_cold_attrs_v1.spl`:
+`cold_with_*_v1` writers, `cold_has_*_v1` / `cold_*_v1` readers).
 
 **BLOCKED: native-lane measurement.** No native lane exists on the Windows dev
 host. `C:/dev/keep/p3/bin/simple.exe` and `p4/bin/simple.exe` are Rust seeds (they
