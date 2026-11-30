@@ -21,3 +21,7 @@ This system specification exercises the end-to-end Deterministic Architecture pi
    - Enforces `ARCH-OS-001` and strict managed endpoint coverage.
    - Proves `InvariantRuntimeProfile.Fast` refuses full scans while atomic `O(k)` delta updates succeed.
    - Verifies `stile{}` + `nv{}` provider separation and unified `verify` CLI grammar.
+4. **2026-11-30 Follow-Up Bug-DB Prevention & Carbon DOD Integration (Lanes C1–C3):**
+   - Verifies `run_deterministic_ai_rules_batch` (C1 single-pass `DetSourceIndex` + `DET011`/`DET012` + `DET005`/`DET008`/`DET009` extensions) detects bugs under `DefaultLint` while `NormalBuild` (`lint_apply_fast_profile`) records `0` rule invocations.
+   - Verifies C2 `BuildRunnerProd.tla` (`MonotonicBatchPass`, `NoEvictActiveSessionEntries`), `FileLockProtocol.tla` (`ReclaimGuardSafety`), `cache_equivalence` (`E-CACHE-002`, `E-CACHE-003`, path canonicalization), and `calibrate_worker_memory_budget` (`E-MEM-001`).
+   - Verifies C3 `preflight_preclosed_source_inventory` (`E-INV-001`), `preflight_capacity_probe_fail_closed` (`E-CAP-001`), and `check_baseline_ratchet` (`ARCH-RATCHET-001`).
