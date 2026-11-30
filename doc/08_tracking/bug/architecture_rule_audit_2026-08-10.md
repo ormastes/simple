@@ -209,3 +209,8 @@ this grant addendum. Lane evidence: `build/review/p3fix-ne20-20261111.sdn`.
   cannot run.
 - Owner decision needed: either a documented exception list for script-tier Perl/Python,
   or a port program (with differential tests) for the whole set. Status stays `blocked`.
+- Existing coverage any port must keep green (not run in this lane):
+  `test/01_unit/scripts/portable_process_lock_test.shs` and
+  `test/01_unit/scripts/portable_session_exec_contract_test.shs`, plus the `perl -c`
+  checks in `scripts/check/check-bootstrap-portability.shs`. These are contract tests,
+  not the multi-OS N-way acquire / kill-and-reclaim differential suite the port needs.

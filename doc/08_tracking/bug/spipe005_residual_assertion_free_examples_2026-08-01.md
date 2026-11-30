@@ -297,7 +297,8 @@ program, not an actionable single bug.
 - Verification (binary `C:/dev/keep/seeds/simple-local-20261127l.exe`):
   `test test/01_unit/lib/nogc_async_mut/io/async_buffer_spec.spl` -> `18 total, 18 passed, 0 failed`
   (was 18/18 with 12 vacuous). Sabotage of 6 oracles -> `12 passed, 6 failed`, each failure
-  naming the sabotaged example. `lint` on the file: no SPIPE005 (remaining warnings are
-  pre-existing docstring/perf advisories).
+  naming the sabotaged example. `lint` on the file (exit 0): 0 SPIPE005; remaining warnings are
+  13 docstring advisories, 1 COLL006, and 1 PERF-RESERVE-001 on the new `_ready_bytes` test
+  helper (advisory; 2 SPIPE006 hits from this change were fixed with `assert_true`).
 - Repo-wide residual (other `pass` skeletons, e.g. `quickcheck_spec.spl` 61,
   `ast_convert_expr_spec.spl` 61, `macro_check_spec.spl` 41) remains open.
