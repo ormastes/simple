@@ -332,6 +332,14 @@ fn engine2d_lcd_quad_has_lcd_cell(atlas_pixels: [u32], atlas_width: i32, atlas_x
         row = row + 1
     false
 
+fn _engine2d_font_batch_has_lcd_cell(batch: FontRenderBatch) -> bool:
+    for quad in batch.quads:
+        if quad.width > 0 and quad.height > 0 and engine2d_lcd_quad_has_lcd_cell(
+                batch.atlas_pixels, batch.atlas_width, quad.atlas_x, quad.atlas_y,
+                quad.width, quad.height):
+            return true
+    false
+
 fn engine2d_lcd_quad_composite(atlas_pixels: [u32], atlas_width: i32, atlas_x: i32, atlas_y: i32,
                                width: i32, height: i32, color: u32, dst: [u32]) -> [u32]:
     val count = width.to_i64() * height.to_i64()
@@ -3520,25 +3528,28 @@ class Engine2D with DrawIrRenderTarget:
                 val active = self.cuda_backend
                 if active.is_none():
                     attempts.push("cuda:unavailable")
-                elif self._lcd_text_active():
-                    # LCD text: the ordered gray + LCD batch kernel composites
-                    # the whole batch on the device in one launch, with the
-                    # CPU lane's per-quad rules (it finds the LCD cells
-                    # itself, so no host prescan). When it cannot launch, the
-                    # composite below reads each glyph back and blends it on
-                    # the host.
+                elif self._lcd_text_active() and self.selected_backend_name == "cuda":
+                    # LCD text on the CUDA surface: the ordered gray + LCD
+                    # batch kernel composites the whole batch on the device in
+                    # one launch, with the CPU lane's per-quad rules (it finds
+                    # the LCD cells itself, so no host prescan). When it cannot
+                    # launch, the composite below reads each glyph back and
+                    # blends it on the host.
                     val cuda = active.unwrap()
                     self.font_backend_dispatches = self.font_backend_dispatches + 1
-                    quad_index = cuda.draw_font_batch_ordered(x, y, batch, true)
+                    quad_index = cuda.draw_font_batch_ordered(x, y, batch)
                     self.cuda_backend = cuda
-                    if self.selected_backend_name == "cuda":
-                        self.backend = cuda
+                    self.backend = cuda
                     if quad_index == batch.quads.len():
                         attempts.push("cuda:success")
                         winner = "cuda"
                     else:
                         quad_index = 0
                         attempts.push("cuda:lcd-host-composite")
+                elif self._lcd_text_active() and _engine2d_font_batch_has_lcd_cell(batch):
+                    # Another surface is selected: the CUDA font kernel is
+                    # grayscale, so an LCD batch takes the composite below.
+                    attempts.push("cuda:lcd-host-composite")
                 else:
                     val cuda = active.unwrap()
                     self.font_backend_dispatches = self.font_backend_dispatches + 1

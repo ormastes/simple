@@ -153,6 +153,9 @@ class CudaFontLcdState:
 
     me release(session: CudaSession):
         """Free the device buffers and the module (surface cleanup)."""
+        # Launches are not synced one by one; drain them before freeing.
+        if (self.d_quads != 0 or self.d_tables != 0 or self.module != 0) and session.is_valid():
+            _ = session.sync()
         if self.d_quads != 0:
             session.free(self.d_quads)
         if self.d_tables != 0:
@@ -237,7 +240,7 @@ class CudaFontLcdState:
     me launch(session: CudaSession, batch: FontRenderBatch, origin_x: i32, origin_y: i32,
               d_atlas: i64, d_framebuffer: i64, dst_w: i32, dst_h: i32,
               clip_x0: i32, clip_y0: i32, clip_x1: i32, clip_y1: i32,
-              val_ptr: i64, args_ptr: i64, lcd: bool) -> bool:
+              val_ptr: i64, args_ptr: i64) -> bool:
         """Pack, upload and launch the whole batch (no sync). False = nothing
         was launched; the caller keeps its other path."""
         val n = batch.quads.len()
@@ -245,17 +248,16 @@ class CudaFontLcdState:
             return false
         if not self.ensure_module(session):
             return false
-        var slots: [i64] = []
-        if lcd:
-            slots = self.table_slots_for(session, batch)
-            if slots.len() != n:
-                return false
+        val slots = self.table_slots_for(session, batch)
+        if slots.len() != n:
+            return false
         val words = cuda_font_lcd_quad_words(batch, origin_x, origin_y, slots)
         if words.len() != n * CUDA_FONT_LCD_QUAD_WORDS:
             return false
         val bytes = n * CUDA_FONT_LCD_QUAD_WORDS * 4
         if self.d_quads == 0 or self.quads_bytes < bytes:
             if self.d_quads != 0:
+                _ = session.sync()
                 session.free(self.d_quads)
             var cap: i64 = 4096
             while cap < bytes:
@@ -300,7 +302,7 @@ fn _cuda_font_lcd_upload(d_dst: i64, words: [u32]) -> bool:
 
 fn cuda_font_lcd_quad_words(batch: FontRenderBatch, origin_x: i32, origin_y: i32, slots: [i64]) -> [u32]:
     """8 words per quad: atlas x/y, size, destination x/y, colour, s32 table
-    slot (0xFFFFFFFF = gray only). A destination outside i32 (the CPU lane's
+    slot. A destination outside i32 (the CPU lane's
     `dst_in_range`) is packed as an empty quad, which the kernel skips."""
     var words: [u32] = []
     var i: i64 = 0
@@ -317,8 +319,7 @@ fn cuda_font_lcd_quad_words(batch: FontRenderBatch, origin_x: i32, origin_y: i32
         words.push((dx & 0xFFFFFFFF) as u32)
         words.push((dy & 0xFFFFFFFF) as u32)
         words.push(quad.color)
-        val table = if slots.len() == batch.quads.len(): slots[i] else: -1
-        words.push((table & 0xFFFFFFFF) as u32)
+        words.push((slots[i] & 0xFFFFFFFF) as u32)
         i = i + 1
     words
 
