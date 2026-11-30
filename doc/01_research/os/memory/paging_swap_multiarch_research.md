@@ -8,7 +8,7 @@
 **Existing SimpleOS assets this research builds on:**
 - Arch-neutral swap coordinator: `src/os/kernel/memory/memory_swap_coordinator.spl` (`MemorySwapCoordinator`: `swap_out_page`, `swap_in_page`, `restore_faulting_page`, `release_swapped`) with transactional VMM helpers (`memory_vmm_prepare_swap/commit_swap/rollback_swap`) in `memory_leveling_vmm.spl`.
 - Runtime wiring: `src/os/kernel/memory/memory_swap_runtime.spl` (`memory_swap_runtime_handle_fault(virt_addr) -> i32`, PMM-pressure polling). Currently the fault hook is wired **only** on x86_64 (`src/os/kernel/interrupts/idt.spl:378`, via CR2).
-- Per-arch paging code exists for all five MMU arches under `src/os/kernel/arch/{x86_64,x86_32,arm64,arm32,riscv64,riscv32}/paging.spl`, plus the arch-neutral `arch/common/paging_walker.spl` (`PagingTraits`) and `arch/hal.spl` (`hal_paging_*`, `hal_flush_tlb`).
+- Per-arch paging code exists for all five MMU arches under `src/os/kernel/arch/{x86_64,x86_32,arm64,arm32,riscv64,riscv32}/paging.spl`, plus `arch/hal.spl` (`hal_paging_*`, `hal_flush_tlb`). There is no arch-neutral walker: `arch/common/paging_walker.spl` (`PagingTraits`) was never wired and was deleted 2026-11-30.
 - Related docs: `doc/04_architecture/simpleos_memory_leveling.md`, `doc/04_architecture/os/simpleos/kernel/simpleos_multiarch_hal.md`.
 
 ---
@@ -35,7 +35,7 @@ Coordinator port needs: (a) direct P/A/D bits in PTE; (b) INVLPG + **IPI shootdo
 - PAE is 3-level: 4-entry CPU-resident PDPTE set loaded from CR3, 64-bit entries, 512 entries/table, each PDPTE covering 1 GB. [SDM Vol. 3A §4.4]
 - Fault/TLB model identical to x86_64: CR2, local INVLPG, IPI shootdown.
 
-Coordinator port needs: same as x86_64; only the walker geometry differs (already abstracted by `paging_walker.spl`).
+Coordinator port needs: same as x86_64; only the walker geometry differs (each arch keeps its own walker in `paging.spl`).
 
 ### 1.3 RISC-V — Sv32 / Sv39 / Sv48
 
@@ -171,7 +171,7 @@ When the host OS (Linux/macOS/Windows) already pages and swaps, the runtime's jo
 
 ### 5.1 Tier A — per-arch MMU hook interface (the exact hook list)
 
-Add to `arch/hal.spl` / `arch/common/paging_walker.spl` a `MmuSwapHooks` trait; the coordinator consumes only this:
+Add to `arch/hal.spl` a `MmuSwapHooks` trait; the coordinator consumes only this:
 
 1. `fault_info() -> SwapFaultInfo { fault_va, access: Read|Write|Exec, kind: NotPresent|Permission|AccessFlag }`
    — x86: CR2 + #PF error code; RISC-V: stval + scause 12/13/15; arm64: FAR_EL1 + ESR_EL1.DFSC; arm32: DFAR/DFSR (+ IFAR/IFSR).

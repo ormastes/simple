@@ -2,9 +2,7 @@
 Unsigned suffix decoder coverage through the core interpreter parse boundary.
 
 The positive oracle calls the production suffix decoder. The negative oracle
-calls core_interpret_expr and requires its actual parse-error result. This
-does not establish successful evaluation of EXPR_SUFFIXED_LIT: that separate
-evaluator surface is outside this parser regression's scope.
+calls core_interpret_expr and requires its actual parse-error result. Additional cases exercise bounded integer comparison and declared-unit precedence.
 
 Coverage and execution status:
 doc/09_report/unsigned_suffix_interpreter_coverage_2026-09-30.md
@@ -15,9 +13,10 @@ use std.spec.*
 use std.spec.step
 use compiler.core.parser.{parser_init, parser_get_errors}
 use compiler.frontend.core._ParserPrimary.unsigned_integer_literals.{parse_unsigned_int_literal_text}
-use compiler.core.interpreter.mod.{core_interpret_expr}
+use compiler.core.interpreter.mod.{core_interpret_expr, core_jit_interpret}
 use compiler.core.interpreter.eval.{eval_has_error, eval_get_error}
-use compiler.core.interpreter.value.{val_get_int, val_is_int}
+use compiler.core.interpreter.value.{val_get_int, val_is_int, val_get_text, val_struct_get_field}
+use compiler.core.interpreter.eval_units.{val_is_unit}
 
 fn expect_suffix_boundary(maximum: text, overflow: text, suffix: text, word: i64):
     parser_init("")
@@ -74,3 +73,28 @@ describe "unsigned suffix interpreter frontend boundaries":
         expect(eval_has_error()).to_equal(true)
         expect(eval_get_error()).to_equal("parse error")
         expect(parser_get_errors().join("\n")).to_contain("integer literal out of range for i64")
+
+    it "orders bounded unsigned literal payloads across signed width boundaries":
+        step("Compare suffixed U8, U16 and U32 values against bare integer bounds in both operand positions")
+        val guest = "fn main() -> i64:\n    if 128u8 <= 127: return 1\n    if 32767 >= 32768u16: return 2\n    if 4294967295u32 <= 2147483647: return 3\n    return 0\n"
+        val value = core_jit_interpret(guest, "unsigned_literal_order.spl", 999999)
+        expect(eval_has_error()).to_equal(false)
+        expect(val_is_int(value)).to_equal(true)
+        expect(val_get_int(value)).to_equal(0)
+
+    it "preserves a declared unit with an unsigned width as its short symbol":
+        step("Evaluate a width-like suffix declared by the guest module")
+        val guest = "unit Count: i64 as u16\nfn main():\n    42u16\n"
+        val value = core_jit_interpret(guest, "declared_width_unit.spl", 999999)
+        expect(eval_has_error()).to_equal(false)
+        expect(val_is_unit(value)).to_equal(true)
+        if not val_is_unit(value): fail("expected declared unit")
+        expect(val_get_text(val_struct_get_field(value, "suffix"))).to_equal("u16")
+        expect(val_get_int(val_struct_get_field(value, "value"))).to_equal(42)
+
+        step("Evaluate a fresh module where the same suffix has no declaration")
+        val plain = core_jit_interpret("fn main() -> i64:\n    if 65535u16 > 32767: return 42\n    return 0\n",
+            "undeclared_width.spl", 999999)
+        expect(eval_has_error()).to_equal(false)
+        expect(val_is_int(plain)).to_equal(true)
+        expect(val_get_int(plain)).to_equal(42)

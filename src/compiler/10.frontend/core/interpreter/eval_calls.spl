@@ -41,6 +41,41 @@ use compiler.core.types.{TYPE_VOID, TYPE_BOOL, TYPE_I64, TYPE_F64, TYPE_TEXT, TY
 
 # ===== Float Parsing Utilities =====
 
+# ===== Per-Callsite Inline Function-Resolution Cache =====
+# Direct-mapped by `eid & CALL_IC_MASK` (2048 slots), invalidated on
+# `eval_reset()` and whenever a deferred module is forced. Skips repeated
+# `func_resolve_for_caller` / `func_flat_lookup_for_caller` / builtin checks
+# inside tight loops and recursive calls.
+val CALL_IC_SIZE: i64 = 2048
+val CALL_IC_MASK: i64 = 2047
+var call_ic_eids: [i64] = []
+var call_ic_decls: [i64] = []
+var call_ic_callers: [text] = []
+var call_ic_names: [text] = []
+var call_ic_resolutions: i64 = 0
+
+fn _call_ic_ensure():
+    if call_ic_eids.len() == CALL_IC_SIZE:
+        return
+    var i: i64 = 0
+    while i < CALL_IC_SIZE:
+        call_ic_eids.push(-1)
+        call_ic_decls.push(-1)
+        call_ic_callers.push("")
+        call_ic_names.push("")
+        i = i + 1
+
+pub fn eval_call_cache_reset():
+    call_ic_eids = []
+    call_ic_decls = []
+    call_ic_callers = []
+    call_ic_names = []
+    call_ic_resolutions = 0
+
+@allow(primitive_api) # reason: core-interpreter telemetry counter returns raw i64 resolution count
+pub fn eval_call_resolution_count() -> i64:
+    call_ic_resolutions
+
 # ===== Call Expression =====
 
 fn eval_call(eid: i64) -> i64:
@@ -56,16 +91,25 @@ fn eval_call(eid: i64) -> i64:
     # Direct function call by name
     if callee_tag == EXPR_IDENT:
         val name = callee_node.s_val
+        val caller_file = eval_caller_file()
 
-        # Check for struct constructor (only uppercase names)
-        val first_ch = name[0]
-        if first_ch >= "A" and first_ch <= "Z":
+        # Fast inline-cache probe by AST callsite eid + caller + callee name
+        if eid >= 0 and call_ic_eids.len() > 0:
+            val ic_slot = eid & CALL_IC_MASK
+            if call_ic_eids[ic_slot] == eid and call_ic_callers[ic_slot] == caller_file and call_ic_names[ic_slot] == name:
+                val cached_decl = call_ic_decls[ic_slot]
+                if cached_decl >= 0:
+                    return eval_function_call(cached_decl, arg_eids, arg_names)
+
+        # Check for struct constructor (only uppercase names; byte_at avoids 1-char string alloc)
+        val first_byte = if name.byte_len() > 0: name.byte_at(0) else: 0
+        if first_byte >= 65 and first_byte <= 90:
             # `Port(raw)` for a constrained unit: checked at the boundary,
             # Ok(unit) / Err(ConstraintError). Unconstrained units keep the
             # struct-constructor path below.
             if arg_eids.len() == 1 and unit_constraint_find(name) >= 0:
                 return eval_unit_checked_construct(name, arg_eids[0])
-            val struct_decl = struct_resolve_for_caller(eval_caller_file(), name)
+            val struct_decl = struct_resolve_for_caller(caller_file, name)
             if struct_decl >= 0:
                 return eval_struct_constructor(struct_decl_name_for(struct_decl, name), struct_decl, arg_eids, arg_names)
 
@@ -75,11 +119,13 @@ fn eval_call(eid: i64) -> i64:
             return builtin_result
 
         # Check function table
-        val caller_file = eval_caller_file()
+        call_ic_resolutions = call_ic_resolutions + 1
         var decl_id = func_resolve_for_caller(caller_file, name)
+        var has_own_import_pair = false
         if decl_id >= 0:
             val decl_id_pair = func_own_import_pair(caller_file, name)
             if decl_id_pair.0 >= 0:
+                has_own_import_pair = true
                 decl_id = eval_pick_own_or_import(decl_id_pair.0, decl_id_pair.1, arg_eids, arg_names)
         if decl_id == FUNC_LOOKUP_OWN_IMPORT_AMBIGUOUS:
             eval_set_error(func_own_import_ambiguous_message(name))
@@ -90,6 +136,13 @@ fn eval_call(eid: i64) -> i64:
             eval_set_error(func_ambiguous_call_message(caller_file, name, func_owners_of(name)))
             return -1
         if decl_id >= 0:
+            if eid >= 0 and not has_own_import_pair:
+                _call_ic_ensure()
+                val ic_slot = eid & CALL_IC_MASK
+                call_ic_eids[ic_slot] = eid
+                call_ic_decls[ic_slot] = decl_id
+                call_ic_callers[ic_slot] = caller_file
+                call_ic_names[ic_slot] = name
             return eval_function_call(decl_id, arg_eids, arg_names)
 
         # Check environment for function value
@@ -102,10 +155,13 @@ fn eval_call(eid: i64) -> i64:
         # Try deferred (lazy) modules before giving up
         val forced_ok = try_force_any_deferred_for(name, caller_file)
         if forced_ok == 1:
+            eval_call_cache_reset()
             var decl_id2 = func_resolve_for_caller(caller_file, name)
+            var has_own_import_pair2 = false
             if decl_id2 >= 0:
                 val decl_id2_pair = func_own_import_pair(caller_file, name)
                 if decl_id2_pair.0 >= 0:
+                    has_own_import_pair2 = true
                     decl_id2 = eval_pick_own_or_import(decl_id2_pair.0, decl_id2_pair.1, arg_eids, arg_names)
             if decl_id2 == FUNC_LOOKUP_OWN_IMPORT_AMBIGUOUS:
                 eval_set_error(func_own_import_ambiguous_message(name))
@@ -116,10 +172,17 @@ fn eval_call(eid: i64) -> i64:
                 eval_set_error(func_ambiguous_call_message(eval_caller_file(), name, func_owners_of(name)))
                 return -1
             if decl_id2 >= 0:
+                if eid >= 0 and not has_own_import_pair2:
+                    _call_ic_ensure()
+                    val ic_slot2 = eid & CALL_IC_MASK
+                    call_ic_eids[ic_slot2] = eid
+                    call_ic_decls[ic_slot2] = decl_id2
+                    call_ic_callers[ic_slot2] = caller_file
+                    call_ic_names[ic_slot2] = name
                 return eval_function_call(decl_id2, arg_eids, arg_names)
             # Maybe it's a struct constructor after forcing
-            val first_ch2 = name[0]
-            if first_ch2 >= "A" and first_ch2 <= "Z":
+            val first_byte2 = if name.byte_len() > 0: name.byte_at(0) else: 0
+            if first_byte2 >= 65 and first_byte2 <= 90:
                 val struct_decl2 = struct_resolve_for_caller(eval_caller_file(), name)
                 if struct_decl2 >= 0:
                     return eval_struct_constructor(struct_decl_name_for(struct_decl2, name), struct_decl2, arg_eids, arg_names)
@@ -183,6 +246,7 @@ fn eval_call(eid: i64) -> i64:
             # Try deferred (lazy) modules for Type.method or Enum.Variant
             val forced_path = try_force_any_deferred_for(type_name, eval_caller_file())
             if forced_path == 1:
+                eval_call_cache_reset()
                 val lazy_namespace_owner = func_module_namespace_lookup(
                     eval_caller_file(), type_name)
                 if lazy_namespace_owner != "":

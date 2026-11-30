@@ -1,0 +1,74 @@
+"""Portable semantics for U32 selection feeding binary16 K=1 Tile GEMM."""
+
+use std.common.processing.db_filter_u32_ir.{
+    ProcessingDbFilterU32Ir, processing_db_filter_u32_validate_plan, processing_db_filter_u32_cpu_row_ids
+}
+use std.common.processing.tile_ir.{
+    ProcessingTileF16View, ProcessingTileGemmIr, processing_tile_gemm_cpu_execute, processing_tile_gemm_output_size_fits
+}
+
+# @allow(primitive_api) The boolean epilogue is part of the existing GEMM descriptor.
+pub struct ProcessingSelectionTileIr:
+    scan: ProcessingDbFilterU32Ir
+    left: [u16]
+    right: [u16]
+    relu: bool
+
+# @allow(primitive_api) The column extent is the dense result stride used by both providers and the CPU oracle.
+pub struct ProcessingSelectionTileOutput:
+    row_ids: [i64]
+    cols: i64
+    values: [f32]
+
+pub fn processing_selection_tile_validate_inputs(scan: ProcessingDbFilterU32Ir, left: [u16]) -> Result<(), text>:
+    val validation = processing_db_filter_u32_validate_plan(scan)
+    if not validation.valid:
+        return Err(validation.reason)
+    if left.len() != scan.values.len():
+        return Err("selection-tile-input-length-mismatch")
+    Ok(())
+
+# @allow(primitive_api) Predicate used before planning the existing no-work route.
+pub fn processing_selection_tile_has_source(ir: ProcessingSelectionTileIr) -> bool:
+    ir.scan.values.len() != 0
+
+# @allow(primitive_api) Logical bytes use the same scalar count as SOSIX completion receipts.
+pub fn processing_selection_tile_logical_bytes(output: ProcessingSelectionTileOutput) -> u64:
+    output.row_ids.len().to_u64() * 8u64 + output.values.len().to_u64() * 4u64
+
+# @allow(primitive_api) Use the existing GEMM epilogue flag while building the canonical descriptor.
+pub fn processing_selection_tile_copy_gemm(left: [u16], right: [u16], relu: bool,
+        row_ids: [i64]) -> Result<ProcessingTileGemmIr, text>:
+    """Gather stable input ordinals into the canonical binary16 K=1 GEMM."""
+    val rows = row_ids.len().to_i64()
+    val cols = right.len().to_i64()
+    if not processing_tile_gemm_output_size_fits(rows, cols):
+        return Err("tile-gemm-output-limit")
+    var previous: i64 = -1
+    for row_id in row_ids:
+        if row_id <= previous or row_id >= left.len().to_i64():
+            return Err("selection-tile-invalid-row-ids")
+        previous = row_id
+    var gathered: [u16] = []
+    for row_id in row_ids:
+        gathered.push(left[row_id])
+    val left_view = ProcessingTileF16View(values: gathered, rows: rows, cols: 1, offset: 0, row_stride: 1)
+    val right_view = ProcessingTileF16View(values: right, rows: 1, cols: cols, offset: 0, row_stride: cols)
+    val tile_cols = if cols == 0: 1 else: cols
+    Ok(ProcessingTileGemmIr(left: left_view, right: right_view,
+        tile_rows: 1, tile_cols: tile_cols, inner_step: 1, relu: relu))
+
+# @allow(primitive_api) The CPU reference accepts the same raw epilogue flag as the GEMM descriptor.
+pub fn processing_selection_tile_cpu_copy(scan: ProcessingDbFilterU32Ir,
+        left: [u16], right: [u16], relu: bool) -> Result<ProcessingSelectionTileOutput, text>:
+    """Gather the selected values before executing the ordinary Tile operation."""
+    processing_selection_tile_validate_inputs(scan, left)?
+    val row_ids = processing_db_filter_u32_cpu_row_ids(scan)
+    val cols = right.len().to_i64()
+    if cols == 0:
+        return Ok(ProcessingSelectionTileOutput(row_ids: row_ids, cols: cols, values: []))
+    val operation = processing_selection_tile_copy_gemm(left, right, relu, row_ids)?
+    val gemm = processing_tile_gemm_cpu_execute(operation)
+    if not gemm.valid:
+        return Err(gemm.reason)
+    Ok(ProcessingSelectionTileOutput(row_ids: row_ids, cols: gemm.cols, values: gemm.values))

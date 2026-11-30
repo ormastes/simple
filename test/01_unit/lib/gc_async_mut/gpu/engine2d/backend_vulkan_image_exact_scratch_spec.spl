@@ -18,12 +18,11 @@ exactly `byte_count` makes the admission test hold for every size.
  <vulkan-capable simple> run \
  test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_vulkan_image_exact_scratch_spec.spl`
 
-Run it with `SIMPLE_VK_IMAGE_UPLOAD` UNSET. This file is about the DEFAULT byte
-path deliberately: the typed `[u32]` lane returns before `_prepare_image_upload`
-is ever reached, so under `SIMPLE_VK_IMAGE_UPLOAD=u32` the counters this file
-asserts on are all zero and the defect is unobservable. That is precisely why
-the byte path needs its own guard -- it is what every binary that predates
-`rt_vulkan_copy_to_buffer_u32` runs, and what this one runs by default.
+The typed `[u32]` lane (the default since 2026-11-30) returns before
+`_prepare_image_upload` is ever reached, so a `draw_image` on the default lane
+leaves every pack counter at zero. The counter examples therefore drive the
+backend's byte-lane staging directly and replay its prefix upload, on every
+lane; the pixel examples still go through `draw_image`.
 
 ## Compatibility and limitations
 REQUIRES a real Vulkan device and says so by FAILING, never skipping: the first
@@ -46,7 +45,7 @@ so "one large then one small image" must read exactly `packs=2`.
 
 The sabotage that proves it discriminates: restore the high-water test in
 `_prepare_image_upload` (`!=` back to `<`). The small-after-large example then
-reads `packs=2 byte_fallbacks=1` and fails on the fallback count, while every
+fails three ways (prefix refused, 64 wrong bytes, `scratch_resizes=1`), while every
 pixel expectation in this file stays GREEN -- which is the whole point.
 """
 # Lifecycle: doc/08_tracking/bug/vulkan_image_upload_scratch_double_pack_2026-09-12.md
@@ -57,6 +56,33 @@ pixel expectation in this file stays GREEN -- which is the whole point.
 
 use std.spec.*
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan.{VulkanBackend}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_helpers.{
+    vulkan_image_pack_counts, vulkan_image_pack_counts_reset}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
+    vulkan_sffi_alloc_buffer, vulkan_sffi_free_buffer,
+    vulkan_sffi_copy_to_buffer_prefix, vulkan_sffi_read_buffer_bytes}
+
+fn le_bytes(words: [u32]) -> [u8]:
+    """Hand-built oracle: the four little-endian bytes of each word."""
+    var out: [u8] = []
+    for w in words:
+        out.push((w & 0xFFu32).to_u8())
+        out.push(((w >> 8u32) & 0xFFu32).to_u8())
+        out.push(((w >> 16u32) & 0xFFu32).to_u8())
+        out.push(((w >> 24u32) & 0xFFu32).to_u8())
+    out
+
+fn byte_mismatches(a: [u8], b: [u8]) -> i64:
+    if a.len() != b.len():
+        return -1
+    var bad: i64 = 0
+    var i = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            bad = bad + 1
+        i = i + 1
+    bad
 
 val FB: i32 = 96
 val BIG: i32 = 40
@@ -121,13 +147,13 @@ describe "The byte image lane packs each composite exactly once, whatever preced
     it "packs a single composite exactly once":
         # BASELINE. Establishes what "once" reads as, so the small-after-large
         # example below cannot be satisfied by a counter that simply never moves.
-        val e = Engine2D.create_with_backend_fast(FB, FB, "vulkan")
-        e.vulkan_image_pack_evidence_reset()
-        e.clear(GROUND)
-        e.draw_image(SMALL_AT, SMALL_AT, SMALL, SMALL, oracle_image(SMALL))
-        e.finalize_compute_frame_no_readback()
-        val evidence = e.vulkan_image_pack_evidence()
-        e.shutdown()
+        val b = VulkanBackend.create()
+        expect(b.init(FB, FB)).to_equal(true)
+        vulkan_image_pack_counts_reset()
+        val small = oracle_image(SMALL)
+        expect(b._prepare_image_upload(small, small.len().to_i64())).to_equal(true)
+        val evidence = vulkan_image_pack_counts()
+        b.shutdown()
         expect(evidence).to_equal("packs=1 byte_fallbacks=0 scratch_resizes=1")
 
     it "packs a SMALLER image after a larger one exactly once, not twice":
@@ -137,14 +163,30 @@ describe "The byte image lane packs each composite exactly once, whatever preced
         # declined and `_pixels_to_bytes` walked the image a second time, so
         # this read `byte_fallbacks=1`. Both numbers are absolute, not a
         # threshold: two composites, two packs, no fallback.
-        val e = Engine2D.create_with_backend_fast(FB, FB, "vulkan")
-        e.vulkan_image_pack_evidence_reset()
-        e.clear(GROUND)
-        e.draw_image(BIG_AT, BIG_AT, BIG, BIG, oracle_image(BIG))
-        e.draw_image(SMALL_AT, SMALL_AT, SMALL, SMALL, oracle_image(SMALL))
-        e.finalize_compute_frame_no_readback()
-        val evidence = e.vulkan_image_pack_evidence()
-        e.shutdown()
+        #
+        # Driven on the backend's byte-lane staging directly: the typed lane is
+        # the default and never reaches `_prepare_image_upload`, so going
+        # through `draw_image` would read all-zero counters. The prefix upload
+        # that the byte lane performs next is replayed here and read back, so
+        # a scratch left at the high-water size fails on admission, and a
+        # wrong pack fails on the bytes.
+        val b = VulkanBackend.create()
+        expect(b.init(FB, FB)).to_equal(true)
+        vulkan_image_pack_counts_reset()
+        val big = oracle_image(BIG)
+        val small = oracle_image(SMALL)
+        expect(b._prepare_image_upload(big, big.len().to_i64())).to_equal(true)
+        expect(b._prepare_image_upload(small, small.len().to_i64())).to_equal(true)
+        val byte_count = small.len().to_i64() * 4
+        val buf = vulkan_sffi_alloc_buffer(byte_count, 3)
+        expect(buf > 0).to_equal(true)
+        val admitted = vulkan_sffi_copy_to_buffer_prefix(buf, b.image_upload_scratch, byte_count, 0)
+        val got = vulkan_sffi_read_buffer_bytes(buf, byte_count, 0)
+        vulkan_sffi_free_buffer(buf)
+        val evidence = vulkan_image_pack_counts()
+        b.shutdown()
+        expect(admitted).to_equal(true)
+        expect(byte_mismatches(got, le_bytes(small))).to_equal(0)
         expect(evidence).to_equal("packs=2 byte_fallbacks=0 scratch_resizes=2")
 
     it "still paints the smaller image's known pixels after the larger one":
@@ -200,13 +242,14 @@ describe "The byte image lane packs each composite exactly once, whatever preced
         # entirely, reading `packs=1 ... scratch_resizes=1` -- a PASS that
         # proves nothing about the staging array, because the array is never
         # touched a second time. Salting keeps this example about the scratch.
-        val e = Engine2D.create_with_backend_fast(FB, FB, "vulkan")
-        e.vulkan_image_pack_evidence_reset()
-        e.clear(GROUND)
-        e.draw_image(SMALL_AT, SMALL_AT, SMALL, SMALL, oracle_image_distinct(SMALL, 1))
-        e.draw_image(SMALL_AT, 10i32, SMALL, SMALL, oracle_image_distinct(SMALL, 2))
-        e.draw_image(SMALL_AT, 20i32, SMALL, SMALL, oracle_image_distinct(SMALL, 3))
-        e.finalize_compute_frame_no_readback()
-        val evidence = e.vulkan_image_pack_evidence()
-        e.shutdown()
+        val b = VulkanBackend.create()
+        expect(b.init(FB, FB)).to_equal(true)
+        vulkan_image_pack_counts_reset()
+        var salt: i64 = 1
+        while salt <= 3:
+            val img = oracle_image_distinct(SMALL, salt)
+            expect(b._prepare_image_upload(img, img.len().to_i64())).to_equal(true)
+            salt = salt + 1
+        val evidence = vulkan_image_pack_counts()
+        b.shutdown()
         expect(evidence).to_equal("packs=3 byte_fallbacks=0 scratch_resizes=1")

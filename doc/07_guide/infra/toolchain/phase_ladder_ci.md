@@ -39,6 +39,22 @@ Two workflows implement the first slice of
 A lane that fails one rung is retried by the next rung from the same input.
 Other lanes keep climbing.
 
+For repair runs, dispatch a single rung, retain its evidence, and retry a failed
+boundary only after a reviewed implementation or evidence change. Retain
+matching passing receipts instead of replaying them.
+
+### Numbering across bootstrap routes
+
+GNU ladder phases count `seed -> P1 -> P2 -> P3` (then P4). The managed
+bootstrap counts `Stage1` as the Rust seed, `Stage2` as the seed-built bootstrap
+compiler, and `Stage3` as its successor. These are different numbering
+conventions; similar generation shapes define no admission equivalence.
+The GNU tool consumer still requires a qualified ladder P3 or P4.
+
+Ladder P4 builds `src/app/cli/bootstrap_main.spl`; it is not the managed
+full-CLI Stage4 built from `src/app/cli/main.spl`. Ordinary tests and docgen
+still require an admitted final CLI. A phase label alone does not supply it.
+
 ### Release producer selection
 
 For release qualification, choose the highest phase whose **actual compiler
@@ -159,15 +175,117 @@ Keys are `component-<name>-<compiler digest>-<sha>`, with restore by
 previous compiler's objects, and the next commit on the same compiler restores
 the previous incremental state. State is saved only after a successful build.
 
+## Phase4 native tool acquisition
+
+`.github/workflows/t32-tools-build.yml` consumes a qualified self-hosted P3+
+producer; it does not qualify one by running a version banner. The resolver
+still compiles and runs Hello, and the selected executable hash must match an
+explicit approved hash when supplied. Neither a Rust seed nor an older release
+may replace a failed explicitly pinned producer.
+
+For immutable producer reuse, supply `producer_run`, `producer_artifact_id`,
+`producer_artifact_name`, `producer_source`, `producer_phase` and
+`producer_sha256`, with the expected `producer_workflow`. Metadata and exact
+bytes are verified before restore; resolver selection then stays local. Record
+the producer platform separately from the output target/ABI, particularly for
+MSVC-hosted to MinGW cross rows. `native_gnu_only` requires the approved SHA.
+
+`native_msvc_only=true` selects only the existing native Windows MSVC row;
+`cross_only=true` continues to select the MSVC-hosted to MinGW row. The native
+MSVC selector requires every immutable producer pin, `producer_phase=3` or `4`,
+and the literal canonical workflow path
+`producer_workflow=.github/workflows/windows-build.yml`. The existing verifier
+accepts no basename, URL or ref-suffixed workflow alias. The current publisher
+names its P3 artifact `approved-producer-windows-x86_64-msvc-p3-<producer_source>`;
+the supplied artifact name must match actual verified metadata.
+These declarations do not qualify an artifact: the unchanged metadata, exact
+byte restore, and local-only resolver Hello gates must all succeed. Unknown
+qualified producer pins remain blocked; a version banner is insufficient.
+The selector is exported as `NATIVE_MSVC_ONLY=1` and has a distinct concurrency
+key. It rejects GNU, cross, provider, diagnostic, crash-capture and
+missing-inventory modes in the same attempt. Conflicting GDB/backfill jobs are
+suppressed while the tool initializer runs the refusal. The default ten tools,
+GNU selection and cross selection remain unchanged when the flag is false.
+
+| Selector | Scope |
+|---|---|
+| default tool inventory | Established ten tool rows and normal platform selection |
+| native_msvc_only | Existing native Windows MSVC row, with explicitly pinned qualified MSVC P3+ dependency |
+| gdb_provider_only | Signed private Windows UCRT GDB provider/dependency capture; no compiler/tool bundle admission |
+| backfill_probe_only | Raw runtime-backfill build/inventory; no capsule admission |
+| missing_inventory_only | Distinct t32_mcp_server readiness wrapper and/or six-entry mcpgdb bundle on Windows GNU |
+
+Missing-inventory mode requires all producer artifact pins. It rejects GDB
+provider-only, cross, codec/backfill/ledger/cache probes and crash capture in
+the same attempt; `native_gnu_only` is a compatible GNU selection modifier.
+Outside that mode, GDB-provider selection excludes raw backfill and tool rows;
+raw-backfill selection excludes ordinary tools. New selectors default off.
+
+The existing always-run tool artifact retains the exact generic
+`build/phase4-tools/cache` directory alongside products and terminal evidence,
+including a failed build's cache and the distinct runner-interpreter cache.
+This upload adds no home, user-cache or ancestor glob. It does not claim that
+ambient frontend/HIR caches outside that directory were captured, and retained
+cache bytes do not establish a successful build or a qualified product.
+
+The mcpgdb row additionally requires `gdb_provider_run`,
+`gdb_provider_artifact_id`, `gdb_provider_artifact_name`, `gdb_provider_source`,
+`gdb_provider_manifest_sha256` and `gdb_provider_tree_sha256`. These bind the
+successful provider run/artifact and complete retained prefix, not just a GDB
+filename. The canonical provider verifier checks actual bytes and the private
+native environment. No ambient GDB or missing dependency fallback is allowed.
+
+The six mcpgdb builds retain independent caches and source/producer/runtime
+input records. Runtime provenance remains bounded source-pool/selection/cache
+evidence; it is not selected-runtime-archive admission. Native offline protocol
+acceptance proves catalogue, fresh workspace/session, the actual MI probe and
+EOF only. Persistent debugger, Windows clangd and hardware remain separate.
+`t32_mcp_server` is a readiness/options application entry, distinct from the
+TRACE32 MCP transport server; its finite JSON output is not MCP acceptance.
+
+Only GNU `simple_test_runner` rows run the interpreter-owner harness. The row
+then builds the distinct `simple_interpreter` product, requires its canonical
+product acceptance, and passes that exact executable to runner calibration.
+Substituting the bootstrap producer for that required interpreter is forbidden.
+A missing or unqualified distinct interpreter blocks runner acceptance.
+Windows GNU SJ rows acquire the pinned official JJ archive, verify its
+actual release build-version literal and dependency receipt, then request
+`--require-native-sj-status`; Git passthrough alone does not satisfy that flag.
+
+Protocol acceptance records spawn-to-initialize-ready time, matched-request
+round-trip latency and available Windows root-process peak working-set
+observations on its existing sessions. Missing memory observations retain a
+reason. These are raw measurements: they do not establish warm-cache startup,
+process-tree maximum RSS or an NFR performance PASS.
+
+The native Simple LSP MCP image is also the explicitly selected query worker.
+Before protocol acceptance, the same hashed image must pass bounded direct
+positive and missing-file query probes. Collector receipts bind status, log
+bytes/hash, limits and platform ownership/cleanup. POSIX probes use an inherited
+directory descriptor; Windows uses the unchanged Job owner. The protocol child
+sets `SIMPLE_BINARY` to that exact image, preserving the ordinary tool-text
+error contract for a failed query and checking continued server liveness.
+Direct prerequisite counts are recorded separately from protocol checks. An
+ambient runtime cannot replace a failed worker.
+
+Checker fixtures validate acquisition/refusal logic and do not execute or admit
+the native products. Preserve matching green receipts; run only changed or
+unexecuted rows. Final verification still needs admitted-runtime core/lib/MCP/
+LSP checks, actual native server smokes, Simple regressions, generated/manual
+SPipe quality, coverage and realistic startup/latency/RSS evidence. Stage2/3
+bootstrap receipts cannot become general-test/docgen or release evidence.
+
 ## Known limits
 
 - Path prefixes over-approximate the import closure: any `src/lib/` edit
   rebuilds every component. The exact closure needs
   `src/app/build/targets/change_classifier.spl`, which needs a released
   full-CLI binary to run.
-- Everything stops at stage 2 until the stage-2 `surface_build` SEGV is fixed.
-  It reproduces on Linux llvm and cranelift, macOS and Windows; FreeBSD x86_64
-  shows it as a bus error.
+- Historical stage-2 `surface_build` signal failures remain historical evidence,
+  not a verdict for every later attempt. The 2026-11-30 Linux/Windows TLDR
+  failures report missing provider metadata and ordinary worker exit1; their
+  current-module ICE labels do not prove the older SEGV. Repaired-run
+  qualification must use its own exact producer/source and retained outcome.
 - The remaining 20-lane allocation, slot mutexes, release-selector config,
   provenance/admission, and the manual-debug transport from the plan are not
   implemented yet.

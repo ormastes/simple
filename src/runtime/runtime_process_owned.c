@@ -7843,7 +7843,7 @@ SplArray* rt_process_observation_v4_ack_collect_value(SplArray* ticket, SplArray
 /* Group-stream broker mode is explicitly unavailable outside its admitted
  * Linux provider. Keep generic process/SOSIX facades link-complete without
  * fabricating a lease or altering legacy Windows pipe ownership. */
-#if !defined(__linux__) || defined(RT_PROCESS_OWNED_CORE_ONLY)
+#if !defined(__linux__) && !defined(RT_PROCESS_OWNED_CORE_ONLY)
 static SplArray* group_stream_unavailable_v2(int count) {
     SplArray* values=rt_array_new((uint64_t)count);
     if(!values)return NULL;

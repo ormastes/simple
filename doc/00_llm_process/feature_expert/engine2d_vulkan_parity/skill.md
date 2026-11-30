@@ -129,3 +129,47 @@ of a comparison use the same font at the same size.
   (`draw_text_bg(..., 16)`), Draw IR text with no advances at CSS sizes >= 14
   when no TTF is loaded. Vector-face rows at 1x (Draw IR, clip parity) are
   neither 300 dpi nor scale-1 bitmap; that reading needs an owner call.
+
+## Typed upload + native readback are the default (2026-11-30)
+
+- Font-atlas and image uploads go through `rt_vulkan_copy_to_buffer_u32`, and
+  the surface readback goes through `rt_vulkan_readback_u32_array`, by default.
+  A/B controls: `SIMPLE_VK_FONT_UPLOAD=bytes`, `SIMPLE_VK_IMAGE_UPLOAD=bytes`,
+  `SIMPLE_VK_READBACK=loop`. The RECT upload is still opt-in (`=u32`).
+- Measured on web_catalog/html.html at 900x760, interim seed `f43f68c218e`, interpreter:
+  - warm vulkan p50 went from 7428 ms to 2645 ms;
+  - the cold frame went from about 35 s to about 10.5 s;
+  - the frame is byte-identical.
+- Trap: the full font-atlas repacks (5.5 s each) were all in the COLD frame.
+  About 3.7 s of each warm frame was the interpreted readback unpack, which no
+  `SIMPLE_VK_TIMING` bucket covers. Do not attribute a warm-frame gap to the
+  vk-timing table alone.
+- Trap: `vkCreateDevice` intermittently fails with INITIALIZATION_FAILED on the
+  GB10 host, and the run then silently falls back to software. Grep every leg's
+  log and discard the leg if it did.
+- Next bucket: warm vulkan is still about 1 s over cpu_simd (1.6 s).
+  `font_composite` (about 430 ms per frame, mostly `font_packed_params`) and
+  `image_composite` (about 315 ms per frame, mostly `image_source_alloc`) lead.
+- Trap (fixed 2026-11-30): the typed atlas copy is PARKED
+  (`font_atlas_deferred_*`) and drained only by `_flush_pending_compute`. Any
+  font submit that is not the frame flush (oracle mode, a VulkanBackend
+  without `enable_frame_batching`) must call `font_atlas_drain_deferred_upload`
+  first, or its glyphs sample an atlas that was never written.
+- Trap (fixed 2026-11-30): every composite that writes the framebuffer
+  outside `_dispatch_framebuffer_checked` must record its own damage
+  (`hint_damage` + `consume_damage_hint`). The native readback refreshes only
+  the damage union when the host mirror is valid, so a composite that records
+  nothing loses its pixels. The font composite folds its quads' bounding box;
+  the image composite already folds its destination rect.
+- LCD gate at the surface edge: the packed font kernel tests opacity on
+  ON-surface pixels only, matching the CPU lane's quad clip (#13038). The
+  host-side LCD veto for clip-trimmed edge quads (`vulkan_font_lcd_veto_keys`)
+  encoded the old CPU rule and was removed with it; Draw IR clips all text, so
+  on a real page the veto, not the shader, was the bigger half (139 px on
+  html.html). Vulkan html.html 900x760 is now byte-identical to cpu_simd.
+  Regenerate `backend_vulkan_font_spirv.spl` from the .comp with
+  `glslangValidator -V` + `scripts/tool/spirv-to-spl-words.shs`, then run
+  `check-font-atlas-batch-spirv-pinned.shs`.
+- Pixel oracles: `engine2d_vulkan_text_upload_damage_parity_spec`,
+  `engine2d_vulkan_lcd_text_surface_edge_parity_spec` (test/02_integration/gpu)
+  compare vulkan against cpu_simd for the whole surface at odd widths.

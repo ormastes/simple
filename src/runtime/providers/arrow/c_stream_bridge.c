@@ -1,6 +1,7 @@
 #include "c_stream_bridge.h"
 
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Frozen Apache Arrow C Data and Stream ABI. The bridge needs no SDK. */
@@ -95,6 +96,20 @@ int32_t simple_arrow_batch_acquire(struct ArrowArrayStream *stream,
     return 0;
 }
 
+static int32_t fixed_validity(const struct ArrowArray *array, size_t validity_capacity,
+                              struct SimpleArrowFixedSpan *span) {
+    if (!array->length) return 0;
+    if (!array->buffers[0]) return array->null_count == 0 ? 0 : EINVAL;
+    const uint64_t offset = (uint64_t)array->offset;
+    const uint64_t first = offset / 8;
+    const uint64_t last = (offset + (uint64_t)array->length - 1) / 8;
+    if (last >= validity_capacity) return ERANGE;
+    span->validity = (const uint8_t *)array->buffers[0] + (size_t)first;
+    span->validity_size = (size_t)(last - first + 1);
+    span->validity_offset = (unsigned)(offset % 8);
+    return 0;
+}
+
 int32_t simple_arrow_fixed_span(const struct ArrowArray *leaf, size_t width,
                                size_t data_capacity, size_t validity_capacity,
                                struct SimpleArrowFixedSpan *out) {
@@ -125,18 +140,8 @@ int32_t simple_arrow_fixed_span(const struct ArrowArray *leaf, size_t width,
         .length = leaf->length,
         .null_count = leaf->null_count,
     };
-    if (leaf->buffers[0]) {
-        const uint64_t first = offset / 8;
-        const uint64_t last = (offset + length - 1) / 8;
-        if (last >= validity_capacity) {
-            return ERANGE;
-        }
-        span.validity = (const uint8_t *)leaf->buffers[0] + (size_t)first;
-        span.validity_size = (size_t)(last - first + 1);
-        span.validity_offset = (unsigned)(offset % 8);
-    } else if (leaf->null_count != 0) {
-        return EINVAL;
-    }
+    const int32_t status = fixed_validity(leaf, validity_capacity, &span);
+    if (status) return status;
     *out = span;
     return 0;
 }
@@ -171,6 +176,12 @@ static int snapshot_u32(struct SnapshotWriter *writer, uint32_t value) {
 static int snapshot_supported_schema(const struct ArrowSchema *schema) {
     return schema && schema->format && !schema->dictionary && !schema->metadata &&
            (schema->flags == 0 || schema->flags == 2);
+}
+
+static unsigned snapshot_field_width(const struct ArrowSchema *field) {
+    if (!snapshot_supported_schema(field) || field->n_children || !field->name) return 0;
+    const char tag = field->format[0];
+    return (tag == 'I' || tag == 'e') && field->format[1] == '\0' ? (tag == 'I' ? 4 : 2) : 0;
 }
 
 static int snapshot_validity(struct SnapshotWriter *writer, const struct SimpleArrowFixedSpan *span) {
@@ -216,14 +227,8 @@ static int snapshot_record(struct SnapshotWriter *writer, const struct ArrowSche
     for (size_t i = 0; i < n_fields; ++i) {
         const struct ArrowSchema *field = schema->children[i];
         const struct SimpleArrowFixedSpan *span = &fields[i];
-        if (!snapshot_supported_schema(field) || field->n_children || !field->name ||
-            span->length != root->length) {
-            return EINVAL;
-        }
-        const char tag = field->format[0];
-        const unsigned width = (tag == 'I' || tag == 'e') && field->format[1] == '\0'
-            ? (tag == 'I' ? 4 : 2) : 0;
-        if (!width || (uint64_t)span->length > SNAPSHOT_CAP / width ||
+        const unsigned width = snapshot_field_width(field);
+        if (!width || span->length != root->length || (uint64_t)span->length > SNAPSHOT_CAP / width ||
             span->data_size != (size_t)span->length * width || (span->data_size && !span->data)) {
             return EINVAL;
         }
@@ -272,4 +277,143 @@ int64_t simple_arrow_record_snapshot(const struct ArrowSchema *schema,
         return -copied;
     }
     return writer.length == required ? (int64_t)required : -EINVAL;
+}
+
+int64_t simple_arrow_array_snapshot(const struct ArrowSchema *schema,
+                                    const struct ArrowArray *batch,
+                                    size_t root_validity_capacity,
+                                    const struct SimpleArrowBufferCapacity *children,
+                                    size_t n_children, uint8_t *output, size_t capacity) {
+    if (!snapshot_supported_schema(schema) || !schema->release || strcmp(schema->format, "+s") ||
+        !batch || !batch->release || batch->offset < 0 || batch->length < 0 ||
+        (uint64_t)batch->length > SNAPSHOT_CAP || batch->null_count < -1 ||
+        batch->null_count > batch->length || batch->dictionary || batch->n_buffers != 1 ||
+        !batch->buffers || n_children > SNAPSHOT_FIELD_CAP ||
+        schema->n_children != (int64_t)n_children || batch->n_children != (int64_t)n_children ||
+        (n_children && (!schema->children || !batch->children || !children))) {
+        return -EINVAL;
+    }
+    struct SimpleArrowFixedSpan root = {.length = batch->length, .null_count = batch->null_count};
+    int32_t status = fixed_validity(batch, root_validity_capacity, &root);
+    if (status) return -status;
+    struct SimpleArrowFixedSpan *fields = n_children ? calloc(n_children, sizeof(*fields)) : NULL;
+    if (n_children && !fields) return -ENOMEM;
+    for (size_t i = 0; i < n_children; ++i) {
+        const struct ArrowSchema *field = schema->children[i];
+        const struct ArrowArray *child = batch->children[i];
+        const unsigned width = field && field->release ? snapshot_field_width(field) : 0;
+        if (!width || !child || child->offset < 0 || child->length < batch->offset ||
+            child->length - batch->offset < batch->length || child->null_count < -1 ||
+            child->null_count > child->length || child->offset > INT64_MAX - batch->offset) {
+            status = EINVAL;
+            break;
+        }
+        struct ArrowArray sliced = *child;
+        sliced.offset += batch->offset;
+        sliced.length = batch->length;
+        if (!sliced.length) sliced.null_count = 0;
+        else if (sliced.length != child->length && child->null_count != 0) sliced.null_count = -1;
+        status = simple_arrow_fixed_span(&sliced, width, children[i].data_size,
+                                         children[i].validity_size, &fields[i]);
+        if (status) break;
+    }
+    const int64_t result = status ? -status : simple_arrow_record_snapshot(schema, &root, fields,
+        n_children, output, capacity);
+    free(fields);
+    return result;
+}
+
+int64_t simple_arrow_stream_snapshot_next(struct ArrowArrayStream *stream,
+                                          const struct ArrowSchema *schema,
+                                          SimpleArrowBatchCapacities capacities,
+                                          void *context, uint8_t **output) {
+    if (!output || *output || !capacities || !snapshot_supported_schema(schema) || !schema->release ||
+        strcmp(schema->format, "+s") || (uint64_t)schema->n_children > SNAPSHOT_FIELD_CAP) {
+        return -EINVAL;
+    }
+    struct ArrowArray batch = {0};
+    int32_t status = simple_arrow_batch_acquire(stream, &batch);
+    if (status || !batch.release) return status > 0 ? -(int64_t)status : status;
+
+    const size_t count = (size_t)schema->n_children;
+    struct SimpleArrowBufferCapacity *children = count ? calloc(count, sizeof(*children)) : NULL;
+    size_t root_validity_size = 0;
+    status = count && !children ? ENOMEM : capacities(context, &batch, &root_validity_size, children, count);
+    int64_t result = status > 0 ? -(int64_t)status : status;
+    uint8_t *packet = NULL;
+    if (!status) {
+        const int64_t required = simple_arrow_array_snapshot(schema, &batch, root_validity_size,
+            children, count, NULL, 0);
+        if (required > 0) {
+            packet = malloc((size_t)required);
+            result = packet ? simple_arrow_array_snapshot(schema, &batch, root_validity_size,
+                children, count, packet, (size_t)required) : -ENOMEM;
+            if (result >= 0 && result != required) result = -EIO;
+        } else {
+            result = required < 0 ? required : -EIO;
+        }
+    }
+    free(children);
+    simple_arrow_batch_release(&batch);
+    if (result <= 0) {
+        free(packet);
+        return result;
+    }
+    *output = packet;
+    return result;
+}
+
+void simple_arrow_stream_snapshot_free(uint8_t *packet) {
+    free(packet);
+}
+
+struct SimpleArrowPacketCursor {
+    struct SimpleArrowCProducerLease producer;
+    struct ArrowSchema schema;
+};
+
+int64_t simple_arrow_packet_cursor_open_v1(int64_t lease_address) {
+    const struct SimpleArrowCProducerLease *lease = (const void *)(uintptr_t)lease_address;
+    if (!lease || !lease->stream || !lease->stream->get_next || !lease->capacities) return 0;
+
+    struct SimpleArrowPacketCursor *cursor = calloc(1, sizeof(*cursor));
+    if (!cursor) return 0;
+    if ((uintptr_t)cursor > INT64_MAX) {
+        free(cursor);
+        return 0;
+    }
+    cursor->producer = *lease;
+    if (simple_arrow_schema_acquire(cursor->producer.stream, &cursor->schema)) {
+        free(cursor);
+        return 0;
+    }
+    return (int64_t)(uintptr_t)cursor;
+}
+
+int64_t simple_arrow_packet_cursor_next_v1(int64_t handle, int64_t packet_slot_address) {
+    struct SimpleArrowPacketCursor *cursor = (void *)(uintptr_t)handle;
+    int64_t *packet_slot = (void *)(uintptr_t)packet_slot_address;
+    if (!packet_slot) return -EINVAL;
+    *packet_slot = 0;
+    if (!cursor) return -EINVAL;
+
+    uint8_t *packet = NULL;
+    int64_t size = simple_arrow_stream_snapshot_next(cursor->producer.stream, &cursor->schema,
+        cursor->producer.capacities, cursor->producer.context, &packet);
+    *packet_slot = (int64_t)(uintptr_t)packet;
+    return size;
+}
+
+void simple_arrow_packet_cursor_free_v1(int64_t packet_address) {
+    simple_arrow_stream_snapshot_free((void *)(uintptr_t)packet_address);
+}
+
+void simple_arrow_packet_cursor_close_v1(int64_t handle) {
+    struct SimpleArrowPacketCursor *cursor = (void *)(uintptr_t)handle;
+    if (!cursor) return;
+    struct SimpleArrowCProducerLease producer = cursor->producer;
+    simple_arrow_schema_release(&cursor->schema);
+    simple_arrow_stream_release(producer.stream);
+    free(cursor);
+    if (producer.release_storage) producer.release_storage(producer.context);
 }

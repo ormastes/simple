@@ -10,13 +10,14 @@ use app.io.env_ops.{env_get, env_set}
 use app.cli.native_build_warm_receipt.{_warm_scv_prepare}
 use app.io.file_ops.{path_absolute}
 use app.io.time_ops.{time_now_unix_micros}
-use std.io_runtime.{dir_create_all, file_write, file_read}
+use std.io_runtime.{dir_create_all, file_write, file_read, file_rename}
 use std.nogc_async_mut.sosix.host_facade.{sosix_run}
 use std.common.crypto.sha256.{sha256_text}
 use std.scv.compile_snapshot.{ScvCompileSnapshotV1}
 use std.scv.compile_source_inventory.{CompileSourceInventoryV1,
     CompileSourceInventoryEntryV1, CompileSourceInventoryReadV1,
     compile_source_inventory_digest_v1, compile_source_inventory_read_current_v1,
+    compile_source_inventory_read_admitted_digest_v1,
     compile_source_inventory_admitted_bytes_match_v1,
     compile_source_inventory_full_read_count_v1,
     compile_source_inventory_apply_and_publish_v1, compile_source_inventory_git_event_v1,
@@ -83,6 +84,18 @@ fn authority_fixture_body(root_path: text, roots: [text]) -> text:
     if unchanged.snapshot.revision_id != narrow.snapshot.revision_id: return "unchanged-revision"
     if compile_source_inventory_full_read_count_v1() - reads_before > 1:
         return "unchanged-duplicate-generation-decode"
+
+    # The snapshot reader must check the generation on disk even if this
+    # process has already memoized the decoded rows.
+    val digest = unchanged.source_inventory_digest
+    val memoized = compile_source_inventory_read_admitted_digest_v1(cache, digest)
+    if not memoized.valid: return "fixture-generation-unavailable"
+    val generation_path = "{cache}/source-inventory/generations/{digest}.inventory"
+    val moved_path = generation_path + ".test-hidden"
+    if not file_rename(generation_path, moved_path): return "hide-fixture-generation"
+    val missing_generation = compile_source_inventory_read_admitted_digest_v1(cache, digest, true)
+    if not file_rename(moved_path, generation_path): return "restore-fixture-generation"
+    if missing_generation.valid: return "fresh-accepted-missing-generation"
 
     # CURRENT can be otherwise canonical while naming the right byte digest
     # with the wrong generation. The deferred path must reject that binding

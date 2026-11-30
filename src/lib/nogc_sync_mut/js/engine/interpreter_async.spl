@@ -453,7 +453,12 @@ impl JsInterpreter:
         var result = JsValue.Undefined
         var bi = 0
         while bi < js_fn.body.len():
-            result = self.exec_statement(js_fn.body[bi], fn_env)?
+            val step = self.exec_statement(js_fn.body[bi], fn_env)
+            if step.is_err():
+                self.call_stack.pop()  # the frame must not leak on Err
+                self.control_return = saved
+                return step
+            result = step?
             if self.control_return:
                 result = self.return_value
                 break
@@ -676,18 +681,11 @@ impl JsInterpreter:
                     return "true"
                 return "false"
             JsValue.Number(v):
-                var s = "{v}"
-                val slen = s.len()
-                if slen >= 3:
-                    if s[slen - 2] == ".":
-                        if s[slen - 1] == "0":
-                            var result = ""
-                            var ci = 0
-                            while ci < slen - 2:
-                                result = result + s[ci]
-                                ci = ci + 1
-                            return result
-                return s
+                # ECMA-262 SerializeJSONProperty: a non-finite number is
+                # null, a finite one is its ToString (so -0 is "0").
+                if v - v != 0.0:
+                    return "null"
+                return js_to_string(value)
             JsValue.String(v):
                 # Escape special characters
                 var escaped = ""

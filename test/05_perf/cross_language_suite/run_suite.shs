@@ -1,0 +1,547 @@
+#!/bin/sh
+set -eu
+
+# Expanded Cross-Language Benchmark Suite Runner
+# Covers 17 workloads across Simple (native + SMF mmap + optional interp),
+# C, Rust, Go, Node.js, Bun, Python, and Java (Java 8 .class generator + javac if present).
+# Unavailable toolchains are skipped honestly as `unavailable`, except the C
+# peer: a missing clang or a gcc-kind CC aborts the run (exit 2).
+#
+# Usage:
+#   sh test/05_perf/cross_language_suite/run_suite.shs [options]
+#
+# Options:
+#   --runs N           measured warm runs per target (default: 3)
+#   --warmups N        warmup runs per target (default: 1)
+#   --quick            preset: --runs 2 --warmups 1
+#   --only LIST        comma-separated workload names
+#   --with-interp      also benchmark simple interpreter mode
+#   --simple-bin PATH  override Simple binary path
+#   --out PATH         output SDN receipt path
+#   --help             show this help
+
+usage() {
+    sed -n '10,22p' "$0"
+}
+
+RUNS=3
+WARMUPS=1
+ONLY=""
+WITH_INTERP=0
+SIMPLE_BIN="${SIMPLE_BIN:-}"
+OUT_PATH=""
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --runs) RUNS=${2:?missing runs}; shift 2 ;;
+        --warmups) WARMUPS=${2:?missing warmups}; shift 2 ;;
+        --quick) RUNS=2; WARMUPS=1; shift ;;
+        --only) ONLY=${2:?missing list}; shift 2 ;;
+        --with-interp) WITH_INTERP=1; shift ;;
+        --simple-bin) SIMPLE_BIN=${2:?missing simple-bin}; shift 2 ;;
+        --out) OUT_PATH=${2:?missing out}; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "error=unknown_argument value=$1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+SUITE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+ROOT=$(CDPATH= cd -- "$SUITE_DIR/../../.." && pwd -P)
+cd "$ROOT"
+
+ARTIFACT_DIR="${SUITE_ARTIFACT_DIR:-$ROOT/build/test-artifacts/05_perf/cross_language_suite}"
+mkdir -p "$ARTIFACT_DIR"
+ARTIFACT_DIR=$(CDPATH= cd -- "$ARTIFACT_DIR" && pwd -P)
+[ -n "$OUT_PATH" ] || OUT_PATH="$ARTIFACT_DIR/receipt.sdn"
+SCRATCH="$ARTIFACT_DIR/scratch"
+rm -rf "$SCRATCH"
+mkdir -p "$SCRATCH/bin" "$SCRATCH/java" "$SCRATCH/async" "$(dirname -- "$OUT_PATH")"
+
+cleanup() {
+    rm -rf "$SCRATCH" >/dev/null 2>&1 || :
+}
+trap cleanup EXIT HUP INT TERM
+
+tool_path() { command -v "$1" 2>/dev/null || :; }
+
+if [ -z "$SIMPLE_BIN" ]; then
+    for _c in \
+        "$ROOT/bin/release/x86_64-unknown-linux-gnu/simple" \
+        "$ROOT/bin/release/aarch64-unknown-linux-gnu/simple" \
+        "$ROOT/bin/simple" \
+        "/home/yoon/.cache/simple-interim-seed/f43f68c218e/simple"; do
+        if [ -x "$_c" ] && "$_c" --version >/dev/null 2>&1; then
+            SIMPLE_BIN="$_c"
+            break
+        fi
+    done
+fi
+
+# C peer and any runtime build use the pinned LLVM toolchain; GCC is refused
+# (CLAUDE.md "Never use GCC"). The kind comes from `--version`, not the name,
+# because `cc` is often gcc.
+if [ -z "${CC:-}" ] && [ -f "$ROOT/scripts/setup/llvm-toolchain-env.shs" ]; then
+    . "$ROOT/scripts/setup/llvm-toolchain-env.shs" >/dev/null 2>&1 || :
+fi
+CC_BIN=$(tool_path "${CC:-clang}")
+if [ -z "$CC_BIN" ]; then
+    echo "error=c_peer_not_found: no clang on PATH (CC=${CC:-unset}); source scripts/setup/llvm-toolchain-env.shs" >&2
+    exit 2
+fi
+CC_KIND=unknown
+if "$CC_BIN" --version 2>/dev/null | grep -q 'clang version'; then
+    CC_KIND=clang
+elif "$CC_BIN" --version 2>/dev/null | grep -Eq 'gcc|GCC|Free Software Foundation'; then
+    CC_KIND=gcc
+fi
+if [ "$CC_KIND" != clang ]; then
+    echo "error=c_peer_not_clang: $CC_BIN reports kind=$CC_KIND; refusing a non-clang C peer" >&2
+    exit 2
+fi
+export CC="$CC_BIN"
+RUSTC_BIN=${RUSTC:-$(tool_path rustc)}
+NODE_BIN=${NODE:-$(tool_path node)}
+PYTHON_BIN=${PYTHON:-$(tool_path python3)}
+[ -n "$PYTHON_BIN" ] || PYTHON_BIN=$(tool_path python)
+JAVA_BIN=${JAVA:-$(tool_path java)}
+JAVAC_BIN=${JAVAC:-$(tool_path javac)}
+GO_BIN=${GO:-$(tool_path go)}
+BUN_BIN=${BUN:-$(tool_path bun)}
+
+SIMPLE_ADMIT="unavailable"
+if [ -n "$SIMPLE_BIN" ] && [ -x "$SIMPLE_BIN" ]; then
+    if "$SIMPLE_BIN" --version 2>&1 | grep -Eq 'bootstrap seed only|Rust-built'; then
+        SIMPLE_ADMIT="bootstrap-seed"
+    else
+        SIMPLE_ADMIT="pure-simple"
+    fi
+fi
+
+# Deterministic 512 KiB file for file_mmap_vs_read
+IO_FILE="$SCRATCH/bench_512k.txt"
+"$PYTHON_BIN" -c '
+import sys
+block = (b"0123456789abcdef0123456789abcdef\n" * 128)[:4096]
+with open(sys.argv[1], "wb") as f:
+    for _ in range(128):
+        f.write(block)
+' "$IO_FILE"
+
+export BENCH_IO_FILE="$IO_FILE"
+export BENCH_ASYNC_DIR="$SCRATCH/async"
+export SIMPLE_LIB="$ROOT/src"
+
+# High-res POSIX timing + peak RSS helper:
+# Prints: OK|cold_us|p50_us|p95_us|peak_rss_kib|output  or  FAIL|reason
+run_timed() {
+    _cmd=$1; _exp=$2; _warm=$3; _runs=$4
+    if [ -n "$PYTHON_BIN" ] && [ -x "$PYTHON_BIN" ]; then
+        BM_CMD="$_cmd" BM_EXP="$_exp" BM_WARM="$_warm" BM_RUNS="$_runs" BM_TF="$SCRATCH/time.out" \
+        "$PYTHON_BIN" -c '
+import os, subprocess, sys, time
+
+cmd_str = os.environ["BM_CMD"]
+exp = os.environ["BM_EXP"]
+warm = int(os.environ["BM_WARM"])
+runs = int(os.environ["BM_RUNS"])
+tf = os.environ["BM_TF"]
+has_time = os.path.exists("/usr/bin/time")
+argv = ["/usr/bin/time", "-f", "%M", "-o", tf, "sh", "-c", cmd_str] if has_time else ["sh", "-c", cmd_str]
+
+cold_us = 0
+max_kib = 0
+samples = []
+last_out = ""
+for i in range(warm + runs):
+    t0 = time.perf_counter_ns()
+    p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    t1 = time.perf_counter_ns()
+    if p.returncode != 0:
+        print(f"FAIL|exit_{p.returncode}")
+        sys.exit(0)
+    lines = [ln.strip() for ln in p.stdout.decode("utf-8", "replace").splitlines() if ln.strip()]
+    got = lines[-1] if lines else ""
+    if exp != "__ANY__" and got != exp:
+        print(f"FAIL|checksum_mismatch(expected={exp},got={got})")
+        sys.exit(0)
+    last_out = got
+    us = max(1, (t1 - t0) // 1000)
+    kib = 0
+    if has_time and os.path.exists(tf):
+        try:
+            with open(tf, "r", encoding="utf-8") as fh:
+                toks = fh.read().strip().split()
+                if toks:
+                    kib = int(toks[-1])
+        except Exception:
+            kib = 0
+    if cold_us == 0:
+        cold_us = us
+    if kib > max_kib:
+        max_kib = kib
+    if i >= warm:
+        samples.append(us)
+
+samples.sort()
+p50 = samples[(len(samples) - 1) // 2]
+p95 = samples[min(len(samples) - 1, max(0, (len(samples) * 95 + 99) // 100 - 1))]
+print(f"OK|{cold_us}|{p50}|{p95}|{max_kib}|{last_out}")
+'
+    else
+        _samples="$SCRATCH/fallback.samples"
+        : >"$_samples"
+        _cold=0; _max_kib=0; _i=0; _total=$((_warm + _runs)); _last=""
+        while [ "$_i" -lt "$_total" ]; do
+            _tf="$SCRATCH/time.out"; _of="$SCRATCH/out.txt"; _rc=0
+            /usr/bin/time -f '%e %M' -o "$_tf" sh -c "$_cmd" >"$_of" 2>/dev/null || _rc=$?
+            [ "$_rc" -eq 0 ] || { echo "FAIL|exit_$_rc"; return 0; }
+            _last=$(awk 'NF{line=$0} END{print line}' "$_of" | tr -d '\r')
+            if [ "$_exp" != "__ANY__" ] && [ "$_last" != "$_exp" ]; then
+                echo "FAIL|checksum_mismatch(expected=$_exp,got=$_last)"; return 0
+            fi
+            set -- $(cat "$_tf")
+            _us=$(awk -v s="$1" 'BEGIN{v=int(s*1000000+0.5); print (v<1?1:v)}')
+            _kib="$2"
+            [ "$_cold" -eq 0 ] && _cold=$_us
+            [ "$_kib" -gt "$_max_kib" ] && _max_kib=$_kib
+            [ "$_i" -ge "$_warm" ] && printf '%s\n' "$_us" >>"$_samples"
+            _i=$((_i + 1))
+        done
+        _p50=$(sort -n "$_samples" | sed -n "$((( _runs + 1 ) / 2))p")
+        _p95=$(sort -n "$_samples" | sed -n "$((( _runs * 95 + 99 ) / 100))p")
+        echo "OK|$_cold|$_p50|$_p95|$_max_kib|$_last"
+    fi
+}
+
+METRICS_TSV="$SCRATCH/metrics.tsv"
+: >"$METRICS_TSV"
+FAILURES=0
+
+record_row() {
+    # workload lang status cold_us p50_us p95_us rss_kib bytes checksum reason
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$@" >>"$METRICS_TSV"
+    printf '%-26s %-14s %-11s %9s %9s %9s %8s %s\n' \
+        "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$9"
+}
+
+printf '%-26s %-14s %-11s %9s %9s %9s %8s %s\n' \
+    "WORKLOAD" "LANG" "STATUS" "COLD_US" "P50_US" "P95_US" "RSS_KIB" "CHECKSUM"
+printf '%-26s %-14s %-11s %9s %9s %9s %8s %s\n' \
+    "--------------------------" "--------------" "-----------" "---------" "---------" "---------" "--------" "----------------"
+
+WORKLOADS="
+nbody
+spectral_norm
+fannkuch
+binary_trees
+json_parse_serialize
+matmul
+word_freq_hash
+sort_int64
+dijkstra_graph
+sha256_throughput
+sieve
+queens
+smf_mmap_vs_java8_jre
+file_mmap_vs_read
+async_file_io
+tcp_echo_loopback
+terminal_ansi_throughput
+"
+
+for wk in $WORKLOADS; do
+    if [ -n "$ONLY" ]; then
+        case ",$ONLY," in
+            *,"$wk",*) ;;
+            *) continue ;;
+        esac
+    fi
+    WDIR="$SUITE_DIR/workloads/$wk"
+    [ -d "$WDIR" ] || continue
+
+    # Oracle from Python reference
+    ORACLE="__ANY__"
+    if [ -n "$PYTHON_BIN" ] && [ -x "$PYTHON_BIN" ] && [ -f "$WDIR/bench.py" ]; then
+        ORACLE=$("$PYTHON_BIN" "$WDIR/bench.py" | awk 'NF{line=$0} END{print line}' | tr -d '\r')
+    fi
+
+    # 1) simple_native
+    if [ -n "$SIMPLE_BIN" ] && [ -f "$WDIR/bench.spl" ]; then
+        _sn="$SCRATCH/bin/sn_${wk}"
+        if "$SIMPLE_BIN" compile "$WDIR/bench.spl" -o "$_sn" --native >/dev/null 2>&1 && [ -x "$_sn" ]; then
+            _sz=$(wc -c <"$_sn" | tr -d ' ')
+            _res=$(run_timed "exec \"$_sn\"" "$ORACLE" "$WARMUPS" "$RUNS")
+            case "$_res" in
+                OK\|*)
+                    IFS='|' read -r _ _cold _p50 _p95 _rss _chk <<EOF
+$_res
+EOF
+                    record_row "$wk" "simple_native" "complete" "$_cold" "$_p50" "$_p95" "$_rss" "$_sz" "$_chk" "$SIMPLE_ADMIT"
+                    ;;
+                *)
+                    FAILURES=$((FAILURES + 1))
+                    record_row "$wk" "simple_native" "failed" 0 0 0 0 "$_sz" "${_res#FAIL|}" "$SIMPLE_ADMIT"
+                    ;;
+            esac
+        else
+            FAILURES=$((FAILURES + 1))
+            record_row "$wk" "simple_native" "failed" 0 0 0 0 0 "compile-failed" "$SIMPLE_ADMIT"
+        fi
+    else
+        record_row "$wk" "simple_native" "unavailable" 0 0 0 0 0 "none" "simple-not-found"
+    fi
+
+    # 2) simple_smf (mmap loader) for smf_mmap_vs_java8_jre (and all if desired)
+    if [ "$wk" = "smf_mmap_vs_java8_jre" ] && [ -n "$SIMPLE_BIN" ] && [ -f "$WDIR/bench.spl" ]; then
+        _smf="$SCRATCH/bin/${wk}.smf"
+        if "$SIMPLE_BIN" compile "$WDIR/bench.spl" -o "$_smf" >/dev/null 2>&1 && [ -f "$_smf" ]; then
+            _sz=$(wc -c <"$_smf" | tr -d ' ')
+            _res=$(run_timed "exec \"$SIMPLE_BIN\" \"$_smf\"" "$ORACLE" "$WARMUPS" "$RUNS")
+            case "$_res" in
+                OK\|*)
+                    IFS='|' read -r _ _cold _p50 _p95 _rss _chk <<EOF
+$_res
+EOF
+                    record_row "$wk" "simple_smf" "complete" "$_cold" "$_p50" "$_p95" "$_rss" "$_sz" "$_chk" "smf-mmap-loader"
+                    ;;
+                *)
+                    FAILURES=$((FAILURES + 1))
+                    record_row "$wk" "simple_smf" "failed" 0 0 0 0 "$_sz" "${_res#FAIL|}" "smf-mmap-loader"
+                    ;;
+            esac
+        else
+            FAILURES=$((FAILURES + 1))
+            record_row "$wk" "simple_smf" "failed" 0 0 0 0 0 "smf-compile-failed" "smf-mmap-loader"
+        fi
+    fi
+
+    # 3) simple_interp (optional --with-interp)
+    if [ "$WITH_INTERP" = 1 ] && [ -n "$SIMPLE_BIN" ] && [ -f "$WDIR/bench.spl" ]; then
+        _res=$(run_timed "exec \"$SIMPLE_BIN\" \"$WDIR/bench.spl\"" "$ORACLE" "$WARMUPS" "$RUNS")
+        case "$_res" in
+            OK\|*)
+                IFS='|' read -r _ _cold _p50 _p95 _rss _chk <<EOF
+$_res
+EOF
+                record_row "$wk" "simple_interp" "complete" "$_cold" "$_p50" "$_p95" "$_rss" 0 "$_chk" "$SIMPLE_ADMIT"
+                ;;
+            *)
+                FAILURES=$((FAILURES + 1))
+                record_row "$wk" "simple_interp" "failed" 0 0 0 0 0 "${_res#FAIL|}" "$SIMPLE_ADMIT"
+                ;;
+        esac
+    fi
+
+    # 4) c
+    if [ -n "$CC_BIN" ] && [ -f "$WDIR/bench.c" ]; then
+        _cb="$SCRATCH/bin/c_${wk}"
+        if "$CC_BIN" -O2 "$WDIR/bench.c" -lm -lpthread -o "$_cb" >/dev/null 2>&1 && [ -x "$_cb" ]; then
+            _sz=$(wc -c <"$_cb" | tr -d ' ')
+            _res=$(run_timed "exec \"$_cb\"" "$ORACLE" "$WARMUPS" "$RUNS")
+            case "$_res" in
+                OK\|*)
+                    IFS='|' read -r _ _cold _p50 _p95 _rss _chk <<EOF
+$_res
+EOF
+                    record_row "$wk" "c" "complete" "$_cold" "$_p50" "$_p95" "$_rss" "$_sz" "$_chk" "measured"
+                    ;;
+                *)
+                    FAILURES=$((FAILURES + 1))
+                    record_row "$wk" "c" "failed" 0 0 0 0 "$_sz" "${_res#FAIL|}" "runtime-failed"
+                    ;;
+            esac
+        else
+            FAILURES=$((FAILURES + 1))
+            record_row "$wk" "c" "failed" 0 0 0 0 0 "compile-failed" "c-compile-failed"
+        fi
+    else
+        record_row "$wk" "c" "unavailable" 0 0 0 0 0 "none" "c-toolchain-not-found"
+    fi
+
+    # 5) rust
+    if [ -n "$RUSTC_BIN" ] && [ -f "$WDIR/bench.rs" ]; then
+        _rb="$SCRATCH/bin/rs_${wk}"
+        if "$RUSTC_BIN" -C opt-level=2 "$WDIR/bench.rs" -o "$_rb" >/dev/null 2>&1 && [ -x "$_rb" ]; then
+            _sz=$(wc -c <"$_rb" | tr -d ' ')
+            _res=$(run_timed "exec \"$_rb\"" "$ORACLE" "$WARMUPS" "$RUNS")
+            case "$_res" in
+                OK\|*)
+                    IFS='|' read -r _ _cold _p50 _p95 _rss _chk <<EOF
+$_res
+EOF
+                    record_row "$wk" "rust" "complete" "$_cold" "$_p50" "$_p95" "$_rss" "$_sz" "$_chk" "measured"
+                    ;;
+                *)
+                    FAILURES=$((FAILURES + 1))
+                    record_row "$wk" "rust" "failed" 0 0 0 0 "$_sz" "${_res#FAIL|}" "runtime-failed"
+                    ;;
+            esac
+        else
+            FAILURES=$((FAILURES + 1))
+            record_row "$wk" "rust" "failed" 0 0 0 0 0 "compile-failed" "rust-compile-failed"
+        fi
+    else
+        record_row "$wk" "rust" "unavailable" 0 0 0 0 0 "none" "rustc-not-found"
+    fi
+
+    # 6) node
+    if [ -n "$NODE_BIN" ] && [ -f "$WDIR/bench.js" ]; then
+        _res=$(run_timed "exec \"$NODE_BIN\" \"$WDIR/bench.js\"" "$ORACLE" "$WARMUPS" "$RUNS")
+        case "$_res" in
+            OK\|*)
+                IFS='|' read -r _ _cold _p50 _p95 _rss _chk <<EOF
+$_res
+EOF
+                record_row "$wk" "node" "complete" "$_cold" "$_p50" "$_p95" "$_rss" 0 "$_chk" "measured"
+                ;;
+            *)
+                FAILURES=$((FAILURES + 1))
+                record_row "$wk" "node" "failed" 0 0 0 0 0 "${_res#FAIL|}" "node-failed"
+                ;;
+        esac
+    else
+        record_row "$wk" "node" "unavailable" 0 0 0 0 0 "none" "node-not-found"
+    fi
+
+    # 7) python
+    if [ -n "$PYTHON_BIN" ] && [ -f "$WDIR/bench.py" ]; then
+        _res=$(run_timed "exec \"$PYTHON_BIN\" \"$WDIR/bench.py\"" "$ORACLE" "$WARMUPS" "$RUNS")
+        case "$_res" in
+            OK\|*)
+                IFS='|' read -r _ _cold _p50 _p95 _rss _chk <<EOF
+$_res
+EOF
+                record_row "$wk" "python" "complete" "$_cold" "$_p50" "$_p95" "$_rss" 0 "$_chk" "measured"
+                ;;
+            *)
+                FAILURES=$((FAILURES + 1))
+                record_row "$wk" "python" "failed" 0 0 0 0 0 "${_res#FAIL|}" "python-failed"
+                ;;
+        esac
+    else
+        record_row "$wk" "python" "unavailable" 0 0 0 0 0 "none" "python-not-found"
+    fi
+
+    # 7b) bun (same bench.js as node)
+    if [ -n "$BUN_BIN" ] && [ -f "$WDIR/bench.js" ]; then
+        _res=$(run_timed "exec \"$BUN_BIN\" \"$WDIR/bench.js\"" "$ORACLE" "$WARMUPS" "$RUNS")
+        case "$_res" in
+            OK\|*)
+                IFS='|' read -r _ _cold _p50 _p95 _rss _chk <<EOF
+$_res
+EOF
+                record_row "$wk" "bun" "complete" "$_cold" "$_p50" "$_p95" "$_rss" 0 "$_chk" "measured"
+                ;;
+            *)
+                FAILURES=$((FAILURES + 1))
+                record_row "$wk" "bun" "failed" 0 0 0 0 0 "${_res#FAIL|}" "bun-failed"
+                ;;
+        esac
+    else
+        record_row "$wk" "bun" "unavailable" 0 0 0 0 0 "none" "bun-not-found"
+    fi
+
+    # 7c) go
+    if [ -n "$GO_BIN" ] && [ -f "$WDIR/bench.go" ]; then
+        _gb="$SCRATCH/bin/go_${wk}"
+        if "$GO_BIN" build -o "$_gb" "$WDIR/bench.go" >/dev/null 2>&1 && [ -x "$_gb" ]; then
+            _sz=$(wc -c <"$_gb" | tr -d ' ')
+            _res=$(run_timed "exec \"$_gb\"" "$ORACLE" "$WARMUPS" "$RUNS")
+            case "$_res" in
+                OK\|*)
+                    IFS='|' read -r _ _cold _p50 _p95 _rss _chk <<EOF
+$_res
+EOF
+                    record_row "$wk" "go" "complete" "$_cold" "$_p50" "$_p95" "$_rss" "$_sz" "$_chk" "measured"
+                    ;;
+                *)
+                    FAILURES=$((FAILURES + 1))
+                    record_row "$wk" "go" "failed" 0 0 0 0 "$_sz" "${_res#FAIL|}" "runtime-failed"
+                    ;;
+            esac
+        else
+            FAILURES=$((FAILURES + 1))
+            record_row "$wk" "go" "failed" 0 0 0 0 0 "compile-failed" "go-compile-failed"
+        fi
+    else
+        record_row "$wk" "go" "unavailable" 0 0 0 0 0 "none" "go-not-found"
+    fi
+
+    # 8) java (Java 8 .class generator for smf_mmap_vs_java8_jre; javac+java for others)
+    if [ "$wk" = "smf_mmap_vs_java8_jre" ] && [ -n "$JAVA_BIN" ] && [ -n "$PYTHON_BIN" ]; then
+        _jdir="$SCRATCH/java/$wk"
+        mkdir -p "$_jdir"
+        if "$PYTHON_BIN" "$SUITE_DIR/gen_java_class.py" "$_jdir/BenchLoader.class" >/dev/null 2>&1; then
+            _sz=$(wc -c <"$_jdir/BenchLoader.class" | tr -d ' ')
+            _res=$(run_timed "exec \"$JAVA_BIN\" -cp \"$_jdir\" BenchLoader" "$ORACLE" "$WARMUPS" "$RUNS")
+            case "$_res" in
+                OK\|*)
+                    IFS='|' read -r _ _cold _p50 _p95 _rss _chk <<EOF
+$_res
+EOF
+                    record_row "$wk" "java8_jre" "complete" "$_cold" "$_p50" "$_p95" "$_rss" "$_sz" "$_chk" "generated-class-v52"
+                    ;;
+                *)
+                    FAILURES=$((FAILURES + 1))
+                    record_row "$wk" "java8_jre" "failed" 0 0 0 0 "$_sz" "${_res#FAIL|}" "java-failed"
+                    ;;
+            esac
+        else
+            FAILURES=$((FAILURES + 1))
+            record_row "$wk" "java8_jre" "failed" 0 0 0 0 0 "classgen-failed" "classgen-failed"
+        fi
+    elif [ -n "$JAVAC_BIN" ] && [ -n "$JAVA_BIN" ] && [ -f "$WDIR/Bench.java" ]; then
+        _jdir="$SCRATCH/java/$wk"
+        mkdir -p "$_jdir"
+        if "$JAVAC_BIN" -d "$_jdir" "$WDIR/Bench.java" >/dev/null 2>&1; then
+            _sz=$(wc -c <"$_jdir/Bench.class" | tr -d ' ')
+            _res=$(run_timed "exec \"$JAVA_BIN\" -cp \"$_jdir\" Bench" "$ORACLE" "$WARMUPS" "$RUNS")
+            case "$_res" in
+                OK\|*)
+                    IFS='|' read -r _ _cold _p50 _p95 _rss _chk <<EOF
+$_res
+EOF
+                    record_row "$wk" "java" "complete" "$_cold" "$_p50" "$_p95" "$_rss" "$_sz" "$_chk" "measured"
+                    ;;
+                *)
+                    FAILURES=$((FAILURES + 1))
+                    record_row "$wk" "java" "failed" 0 0 0 0 "$_sz" "${_res#FAIL|}" "java-failed"
+                    ;;
+            esac
+        else
+            FAILURES=$((FAILURES + 1))
+            record_row "$wk" "java" "failed" 0 0 0 0 0 "javac-failed" "javac-failed"
+        fi
+    else
+        record_row "$wk" "java" "unavailable" 0 0 0 0 0 "none" "javac-not-found"
+    fi
+done
+
+{
+    echo "# Cross-language suite perf receipt (SDN)"
+    echo "schema: cross-language-suite-v1"
+    echo "host_os: \"$(uname -s)\""
+    echo "host_arch: \"$(uname -m)\""
+    echo "runs: $RUNS"
+    echo "warmups: $WARMUPS"
+    echo "failures: $FAILURES"
+    echo "cwd: \"$(pwd -P)\""
+    echo "host_load: \"$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || echo unknown)\""
+    echo "cc_path: \"$CC_BIN\""
+    echo "cc_kind: \"$CC_KIND\""
+    echo "cc_version: \"$("$CC_BIN" --version 2>/dev/null | head -n 1 | tr -d '"')\""
+    echo "simple_bin: \"$SIMPLE_BIN\""
+    echo "simple_sha256: \"$( [ -n "$SIMPLE_BIN" ] && sha256sum "$SIMPLE_BIN" 2>/dev/null | cut -d' ' -f1)\""
+    echo "simple_admission: \"$SIMPLE_ADMIT\""
+    echo ""
+    echo "metrics |workload, lang, status, cold_us, p50_us, p95_us, peak_rss_kib, artifact_bytes, checksum, reason|"
+    tab=$(printf '\t')
+    while IFS="$tab" read -r _wk _l _st _cold _p50 _p95 _rss _sz _chk _rsn; do
+        echo "    $_wk, $_l, $_st, $_cold, $_p50, $_p95, $_rss, $_sz, \"$_chk\", \"$_rsn\""
+    done <"$METRICS_TSV"
+} >"$OUT_PATH"
+
+echo ""
+echo "receipt=$OUT_PATH"
+echo "failures=$FAILURES"
+[ "$FAILURES" -eq 0 ]

@@ -278,3 +278,28 @@ not tagged.
 
 Status stays **open**. Remaining work: re-merge the set-aside modules, then promote and
 untag them. Owner decisions are needed on the 3 deleted-module specs and the svllm duplicates.
+
+## Re-census 2026-11-30 (lane p3-z1, Windows) — only owner-decision specs remain untagged
+
+Static census on `origin/release/1.0.0` @`c307391b76f`: every `use std.<path>` in
+git-tracked `test/01_unit/lib/**` + `test/00_unit/**` resolved against
+`git ls-files src/lib` (family roots and numbered-layer prefixes stripped,
+`__init__` folded, bare `use std.a.b.c` may name a symbol of `a.b`).
+Result: **47 unresolved module paths across 33 specs**. Every spec carrying
+`@tag:in-development` was already tagged by p3-x2. The untagged rest:
+
+- `std.file`, `std.core.dsl` — static false positives; the runner resolves both
+  (p3-x2: `file_io_spec` 4/4, `dsl_spec` loads).
+- `engine/signal_spec` (`common.engine.signal.event_bus`),
+  `math/field/fe25519_spec` (`common.math.field.fe25519`),
+  `gc_async_mut/gpu/session/adapter_honesty_spec` (4 `backend_*_adapter`) —
+  the three deleted-module specs. No repoint target exists: `git ls-files src`
+  has no `fe25519` file and no `backend_*_adapter`; the only `event_bus`
+  modules are `web_ui/event_bus.spl` (different API, already rejected by
+  p3-x2) and `editor/typed_event_bus.spl` (typed editor bus, not the
+  `signal` API).
+
+No spec edits this pass: nothing left that can be repointed. **Blocked on owner
+decision** (restore the deleted modules from `2cca0bc59c4~1` / `88aac2ffe28~1`
+or delete the 3 specs), plus the re-merge of the set-aside modules. Status
+stays `open`.
