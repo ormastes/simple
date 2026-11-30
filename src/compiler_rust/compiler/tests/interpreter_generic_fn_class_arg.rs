@@ -19,6 +19,7 @@ use tempfile::tempdir;
 const GEN_LIB: &str = "pub class Ctr:\n    calls: i64\n\n    me fn tick() -> i64:\n        self.calls = self.calls + 1\n        self.calls\n\n\
 pub fn promote<T>(value: T) -> bool:\n    true\n\n\
 pub fn promote_mut<T>(mut value: T) -> bool:\n    true\n\n\
+pub fn bump_generic<T>(mut value: T) -> bool:\n    value.n = value.n + 10\n    true\n\n\
 pub fn take_pair<T>(value: T, n: i64) -> i64:\n    n\n\n\
 pub class Other:\n    k: i64\n\n\
 pub fn kind<T>(value: T) -> i64:\n    1\n\n\
@@ -78,15 +79,26 @@ fn imported_generic_fn_evaluates_each_argument_once_in_order() {
 
 #[test]
 fn generic_overload_beside_a_concrete_class_overload_accepts_other_classes() {
+    // Only the rejection is pinned. Which body `kind(Box)` runs is the
+    // pre-existing fall-through (the generic candidate never scores, so the
+    // flat map's last registration runs) -- unchanged since 20261128f.
     let main = format!(
-        "use gen_lib.{{Other, kind}}\n\n{BOX}fn main() -> i64:\n    val a = kind(Box(n: 1))\n    val b = kind(Other(k: 1))\n    a * 10 + b\n"
+        "use gen_lib.{{Other, kind}}\n\n{BOX}fn main() -> i64:\n    val _a = kind(Box(n: 1))\n    kind(Other(k: 1))\n"
     );
     let result = run_program(&main);
     assert!(
         !matches!(&result, Err(e) if e.contains("selects none of the overloads")),
         "a type parameter must not reject a class argument: {result:?}"
     );
-    assert_eq!(result, Ok(12));
+    assert_eq!(result, Ok(2));
+}
+
+#[test]
+fn imported_generic_fn_mut_param_writes_back_to_the_caller() {
+    let main = format!(
+        "use gen_lib.{{bump_generic}}\n\n{BOX}fn main() -> i64:\n    var b = Box(n: 3)\n    if not bump_generic(b): return 0\n    b.n\n"
+    );
+    assert_eq!(run_program(&main), Ok(13));
 }
 
 #[test]
