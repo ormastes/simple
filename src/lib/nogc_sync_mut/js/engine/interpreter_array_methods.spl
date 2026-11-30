@@ -484,13 +484,15 @@ impl JsInterpreter:
     # keep their own handling. If every method returns an object, it throws
     # TypeError. A throw is returned as Ok(Undefined) with control_thrown set.
     me _js_to_primitive(v: JsValue, string_hint: bool, env: i64) -> JsBrowserResult<JsValue>:
+        # Host frames on the JS recursion path count toward JS_MAX_NESTING.
+        self.js_nesting = self.js_nesting + 1
         var obj_id = -1
         match v:
             JsValue.Array(id): obj_id = id
             JsValue.Object(id): obj_id = id
             _: pass_dn
         if obj_id < 0:
-            return Ok(v)
+            return self._nest_out(Ok(v), 1)
         val names = if string_hint: ["toString", "valueOf"] else: ["valueOf", "toString"]
         var builtin_to_string = false
         for name in names:
@@ -499,16 +501,17 @@ impl JsInterpreter:
                 var absent = false
                 match self._proto_lookup(obj_id, name):
                     JsValue.Function(id): fn_id = id
-                    JsValue.Undefined: absent = true
+                    # `{toString: undefined}` is present and not callable.
+                    JsValue.Undefined: absent = self.object_store.find_prop_slot(obj_id, name) < 0
                     _: pass_dn
                 # Natives are registered with closure_env -1; only script
                 # functions are called here.
                 if fn_id >= 0 and fn_id < self.functions.len() and self.functions[fn_id].closure_env >= 0:
                     val res = self._invoke_function_with_this(fn_id, [], env, v)?
                     if self.control_thrown:
-                        return Ok(JsValue.Undefined)
+                        return self._nest_out(Ok(JsValue.Undefined), 1)
                     if _get_obj_id(res) < 0:
-                        return Ok(res)
+                        return self._nest_out(Ok(res), 1)
                 elif name == "toString" and (absent or fn_id >= 0):
                     # The built-in toString always returns a string, so a
                     # later user valueOf is never reached.
@@ -516,10 +519,10 @@ impl JsInterpreter:
         if not builtin_to_string:
             self.thrown_value = JsValue.String(v: "TypeError: Cannot convert object to primitive value")
             self.control_thrown = true
-            return Ok(JsValue.Undefined)
+            return self._nest_out(Ok(JsValue.Undefined), 1)
         match v:
-            JsValue.Array(id): Ok(JsValue.String(v: self._js_array_text(id, ",", [])))
-            _: Ok(v)
+            JsValue.Array(id): self._nest_out(Ok(JsValue.String(v: self._js_array_text(id, ",", []))), 1)
+            _: self._nest_out(Ok(v), 1)
 
     # ToString via ToPrimitive with the string hint: String(x), `${x}`.
     me js_value_text_in(v: JsValue, env: i64) -> JsBrowserResult<text>:
