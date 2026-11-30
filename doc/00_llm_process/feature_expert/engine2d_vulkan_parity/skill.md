@@ -150,3 +150,26 @@ of a comparison use the same font at the same size.
 - Next bucket: warm vulkan is still about 1 s over cpu_simd (1.6 s).
   `font_composite` (about 430 ms per frame, mostly `font_packed_params`) and
   `image_composite` (about 315 ms per frame, mostly `image_source_alloc`) lead.
+- Trap (fixed 2026-11-30): the typed atlas copy is PARKED
+  (`font_atlas_deferred_*`) and drained only by `_flush_pending_compute`. Any
+  font submit that is not the frame flush (oracle mode, a VulkanBackend
+  without `enable_frame_batching`) must call `font_atlas_drain_deferred_upload`
+  first, or its glyphs sample an atlas that was never written.
+- Trap (fixed 2026-11-30): every composite that writes the framebuffer
+  outside `_dispatch_framebuffer_checked` must record its own damage
+  (`hint_damage` + `consume_damage_hint`). The native readback refreshes only
+  the damage union when the host mirror is valid, so a composite that records
+  nothing loses its pixels. The font composite folds its quads' bounding box;
+  the image composite already folds its destination rect.
+- LCD gate at the surface edge: the packed font kernel tests opacity on
+  ON-surface pixels only, matching the CPU lane's quad clip (#13038). The
+  host-side LCD veto for clip-trimmed edge quads (`vulkan_font_lcd_veto_keys`)
+  encoded the old CPU rule and was removed with it; Draw IR clips all text, so
+  on a real page the veto, not the shader, was the bigger half (139 px on
+  html.html). Vulkan html.html 900x760 is now byte-identical to cpu_simd.
+  Regenerate `backend_vulkan_font_spirv.spl` from the .comp with
+  `glslangValidator -V` + `scripts/tool/spirv-to-spl-words.shs`, then run
+  `check-font-atlas-batch-spirv-pinned.shs`.
+- Pixel oracles: `engine2d_vulkan_text_upload_damage_parity_spec`,
+  `engine2d_vulkan_lcd_text_surface_edge_parity_spec` (test/02_integration/gpu)
+  compare vulkan against cpu_simd for the whole surface at odd widths.
