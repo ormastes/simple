@@ -35,7 +35,7 @@ use compiler.driver.driver_build.native_staged_codegen.{NativeStagedCodegenState
 use compiler.driver.driver_build.native_mir_shard.{NATIVE_MIR_SHARD_QUEUE_ENV_V1,
     native_mir_shard_spec_v1, native_mir_shard_queue_v1, native_mir_shard_owner_v1,
     native_mir_shard_link_ledger_v1, native_mir_shard_publish_pass_v1,
-    native_mir_shard_publish_batch_v1,
+    native_mir_shard_publish_batch_v1, native_mir_shard_batch_publish_due_v1,
     native_mir_shard_link_inputs_v1, native_mir_shard_module_passed_v1,
     native_mir_shard_smf_part_write_v1, native_mir_shard_smf_part_read_v1}
 use compiler.driver.driver_build.smf_object_spool_v1.{smf_object_spool_put_v1,
@@ -666,6 +666,10 @@ impl CompilerDriver:
             self.native_staged_codegen.module_statics[held_name] = self.ctx.mir_modules[held_name].statics.keys().len()
         self.native_staged_codegen.record_batch_lowering_v1(lowering_failed)
         val flushed_before_batch = self.native_staged_codegen.modules_flushed
+        # Window start for shard_publish_flushed_batch_v1. It assumes a batch's
+        # outcomes are recorded only inside compile_to_native below (append
+        # only). An outcome recorded earlier falls outside the window; that
+        # module is then not published here and the end-of-run loop takes it.
         val outcomes_before_batch = self.native_staged_codegen.module_outcomes.records.len()
         val batch_index = self.native_staged_codegen.batches_flushed + 1
         log_phase("aot:staged_codegen:batch:start index={batch_index} modules={batch_names.len()}")
@@ -763,8 +767,8 @@ impl CompilerDriver:
         # a later batch left every claim bare and the coordinator sealed its
         # finished modules CRASH. Both-output keeps the end-of-run publication:
         # the SMF parts are written to the ledger only there.
-        if self.native_staged_codegen.shard_queue != "" and not batch_failed and withheld_in_batch == 0 and
-                not smf_effective_output_is_both_v1(self.ctx.options.output_format):
+        if native_mir_shard_batch_publish_due_v1(self.native_staged_codegen.shard_queue, batch_failed,
+                withheld_in_batch, smf_effective_output_is_both_v1(self.ctx.options.output_format)):
             if not self.shard_publish_flushed_batch_v1(batch_names, outcomes_before_batch):
                 self.ctx.add_error("MIR shard ledger refused a staged PASS in batch {batch_index}")
         self.ctx.evict_mir_modules(batch_names)
