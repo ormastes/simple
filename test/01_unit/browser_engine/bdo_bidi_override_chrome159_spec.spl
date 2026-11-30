@@ -1,0 +1,93 @@
+"""
+## Purpose and audience
+Purpose: pin the `<bdo dir="rtl">` / `unicode-bidi: bidi-override` visual
+order against Chrome 159. Chrome's UA sheet gives `bdo` the computed
+`unicode-bidi: isolate-override`, so with `direction: rtl` every character of
+the run is laid out right to left: `Direction override` paints the same ink
+as `edirrevo noitceriD`. A `dir=rtl` span WITHOUT an override keeps Latin
+text in logical order.
+Audience: browser-engine inline paint maintainers.
+
+Chrome oracle (Chrome 159.0.8154.6 headless, `--hide-scrollbars
+--force-device-scale-factor=1 --window-size=400,300`, host default
+sans-serif 16px). Five 300 px blocks, line-height 20 px, one line each:
+band 0 `<bdo dir=rtl>Direction override</bdo>`, band 1 the reversed string
+as plain text, band 2 `A <span dir=rtl>Direction</span> B`, band 3
+`<span style="direction:rtl;unicode-bidi:bidi-override">AbC dE</span>`,
+band 4 `Ed CbA`. `BD_CHROME` holds each band's ink-run start columns read
+from the Chrome screenshot (ink = every channel < 160).
+"""
+
+"""
+Traceability: REQ-BROWSER-ENGINE-BIDI-OVERRIDE-001 -- bdo and unicode-bidi override runs paint in reversed visual order as Chrome 159 does.
+"""
+# @tag: unit, browser_engine, paint, bidi, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_gradients_text.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{simple_web_render_html_to_pixels_with_resolved_engine2d_backend}
+
+val BD_W: i32 = 400
+val BD_H: i32 = 300
+
+fn bd_band(body: text) -> text:
+    "<div style=\"width:300px;line-height:20px\">{body}</div>"
+
+fn bd_page() -> text:
+    "<!DOCTYPE html><html><body style=\"margin:0;background:#fff;color:#000;font:16px sans-serif\">" + bd_band("<bdo dir=\"rtl\">Direction override</bdo>") + bd_band("edirrevo noitceriD") + bd_band("A <span dir=\"rtl\">Direction</span> B") + bd_band("<span style=\"direction:rtl;unicode-bidi:bidi-override\">AbC dE</span>") + bd_band("Ed CbA") + "</body></html>"
+
+val BD_CHROME: [[i32]] = [
+    [1, 10, 19, 23, 28, 33, 41, 50, 64, 72, 81, 84, 89, 97, 106, 112, 115],
+    [1, 10, 19, 23, 28, 33, 41, 50, 64, 72, 81, 84, 89, 97, 106, 112, 115],
+    [0, 16, 27, 31, 36, 44, 52, 57, 60, 70, 83],
+    [1, 12, 25, 37, 45],
+    [1, 12, 25, 37, 45]
+]
+
+fn bd_dark_col(px: [u32], x: i32, y0: i32) -> bool:
+    var y = y0
+    while y < y0 + 20:
+        val p = px[y * BD_W + x]
+        if ((p >> 16) & 255u32) < 160u32 and ((p >> 8) & 255u32) < 160u32 and (p & 255u32) < 160u32:
+            return true
+        y = y + 1
+    false
+
+fn bd_mismatches(px: [u32], first_band: i32, last_band: i32) -> i32:
+    if px.len() != BD_W * BD_H:
+        return 99
+    var bad = 0
+    var band = first_band
+    while band <= last_band:
+        val want = BD_CHROME[band]
+        var starts: [i32] = []
+        var x = 0
+        while x < BD_W:
+            if bd_dark_col(px, x, band * 20) and (x == 0 or not bd_dark_col(px, x - 1, band * 20)):
+                starts.push(x)
+            x = x + 1
+        if starts.len() != want.len():
+            print "band {band}: {starts.len()} ink runs, Chrome {want.len()}"
+            bad = bad + 1
+        else:
+            var k = 0
+            while k < want.len():
+                val d = starts[k] - want[k]
+                if d > 1 or d < -1:
+                    print "band {band} run {k}: {starts[k]}, Chrome {want[k]}"
+                    bad = bad + 1
+                k = k + 1
+        band = band + 1
+    bad
+
+describe "bdo and unicode-bidi override paint in reversed visual order like Chrome 159":
+    it "AC-1: <bdo dir=rtl> reverses a Latin run (cpu_simd)":
+        step("band 0 paints the ink of the reversed string in band 1")
+        expect(bd_mismatches(simple_web_render_html_to_pixels_with_resolved_engine2d_backend(bd_page(), BD_W, BD_H, "cpu_simd"), 0, 1)).to_equal(0)
+
+    it "AC-2: dir=rtl without an override keeps Latin in logical order (cpu_simd)":
+        step("negative case: a dir=rtl span is not reversed")
+        expect(bd_mismatches(simple_web_render_html_to_pixels_with_resolved_engine2d_backend(bd_page(), BD_W, BD_H, "cpu_simd"), 2, 2)).to_equal(0)
+
+    it "AC-3: authored unicode-bidi:bidi-override with direction:rtl reverses (cpu_simd)":
+        step("band 3 paints the ink of the reversed string in band 4")
+        expect(bd_mismatches(simple_web_render_html_to_pixels_with_resolved_engine2d_backend(bd_page(), BD_W, BD_H, "cpu_simd"), 3, 4)).to_equal(0)
