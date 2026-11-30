@@ -194,7 +194,9 @@ read receipts, never run a benchmark themselves, and are red with
   - CPython near-parity rows (median 0.8-1.25x, or named by the owner) sit in
     `cpython_parity` / `matrix_jit_parity` with a 1.3x cap (same noisy rule)
     instead of the win/lose check. `cpython_exceptions` /
-    `matrix_jit_exceptions` hold only clear losers and may only shrink. A
+    `matrix_jit_exceptions` hold only clear losers and may only shrink (a
+    measured loss may be recorded; a regression may not be hidden). S2
+    warm_vs_cold is capped at 1150 for both classes. A
     workload in neither table that loses to CPython fails.
 - **Refreshing a budget** (values only go down):
   1. Produce at least three receipts of the same binary (one at `--runs 5`),
