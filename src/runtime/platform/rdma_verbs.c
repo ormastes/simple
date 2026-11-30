@@ -8,7 +8,7 @@
  *   - When no active HCA is present (or libibverbs is absent), provides a
  *     software zero-copy ring loopback transport under mode "sffi-host".
  *
- * Hardware readiness honesty: rt_rdma_pd_is_hardware() returns 1 only when
+ * Hardware readiness honesty: spl_rdma_pd_is_hardware() returns 1 only when
  * backed by an actual opened ibv_context on an active HCA, never for loopback.
  */
 
@@ -322,7 +322,7 @@ static void cq_push_sw_locked(rdma_cq_slot* cq, int64_t wr_id, int64_t byte_len,
 
 /* ===== Public Runtime ABI ===== */
 
-int64_t rt_rdma_probe_devices(void) {
+int64_t spl_rdma_probe_devices(void) {
     RDMA_LOCK();
     rdma_dl_init_locked();
     int count = 0;
@@ -337,7 +337,7 @@ int64_t rt_rdma_probe_devices(void) {
     return (int64_t)count;
 }
 
-int64_t rt_rdma_has_verbs_library(void) {
+int64_t spl_rdma_has_verbs_library(void) {
     RDMA_LOCK();
     rdma_dl_init_locked();
     int64_t ok = g_rdma_dl.ibv_dl != NULL ? 1 : 0;
@@ -345,7 +345,7 @@ int64_t rt_rdma_has_verbs_library(void) {
     return ok;
 }
 
-int64_t rt_rdma_has_rdmacm_library(void) {
+int64_t spl_rdma_has_rdmacm_library(void) {
     RDMA_LOCK();
     rdma_dl_init_locked();
     int64_t ok = g_rdma_dl.cm_dl != NULL ? 1 : 0;
@@ -353,7 +353,7 @@ int64_t rt_rdma_has_rdmacm_library(void) {
     return ok;
 }
 
-int64_t rt_rdma_alloc_pd(int64_t dev_index) {
+int64_t spl_rdma_alloc_pd(int64_t dev_index) {
     RDMA_LOCK();
     rdma_dl_init_locked();
 
@@ -405,7 +405,7 @@ int64_t rt_rdma_alloc_pd(int64_t dev_index) {
     return (int64_t)slot_idx;
 }
 
-bool rt_rdma_dealloc_pd(int64_t pd_handle) {
+bool spl_rdma_dealloc_pd(int64_t pd_handle) {
     RDMA_LOCK();
     if (pd_handle <= 0 || pd_handle >= RDMA_MAX_PDS || !g_pds[pd_handle].used) {
         RDMA_UNLOCK();
@@ -421,7 +421,7 @@ bool rt_rdma_dealloc_pd(int64_t pd_handle) {
     return true;
 }
 
-int64_t rt_rdma_pd_is_hardware(int64_t pd_handle) {
+int64_t spl_rdma_pd_is_hardware(int64_t pd_handle) {
     RDMA_LOCK();
     int64_t hw = 0;
     if (pd_handle > 0 && pd_handle < RDMA_MAX_PDS && g_pds[pd_handle].used) {
@@ -431,7 +431,7 @@ int64_t rt_rdma_pd_is_hardware(int64_t pd_handle) {
     return hw;
 }
 
-int64_t rt_rdma_reg_mr(int64_t pd_handle, int64_t addr, int64_t len, int64_t access) {
+int64_t spl_rdma_reg_mr(int64_t pd_handle, int64_t addr, int64_t len, int64_t access) {
     if (addr == 0 || len <= 0) return -EINVAL;
     RDMA_LOCK();
     if (pd_handle <= 0 || pd_handle >= RDMA_MAX_PDS || !g_pds[pd_handle].used) {
@@ -487,7 +487,7 @@ int64_t rt_rdma_reg_mr(int64_t pd_handle, int64_t addr, int64_t len, int64_t acc
     return (int64_t)slot_idx;
 }
 
-bool rt_rdma_dereg_mr(int64_t mr_handle) {
+bool spl_rdma_dereg_mr(int64_t mr_handle) {
     RDMA_LOCK();
     if (mr_handle <= 0 || mr_handle >= RDMA_MAX_MRS || !g_mrs[mr_handle].used) {
         RDMA_UNLOCK();
@@ -502,7 +502,7 @@ bool rt_rdma_dereg_mr(int64_t mr_handle) {
     return true;
 }
 
-int64_t rt_rdma_mr_lkey(int64_t mr_handle) {
+int64_t spl_rdma_mr_lkey(int64_t mr_handle) {
     RDMA_LOCK();
     int64_t v = 0;
     if (mr_handle > 0 && mr_handle < RDMA_MAX_MRS && g_mrs[mr_handle].used) {
@@ -512,7 +512,7 @@ int64_t rt_rdma_mr_lkey(int64_t mr_handle) {
     return v;
 }
 
-int64_t rt_rdma_mr_rkey(int64_t mr_handle) {
+int64_t spl_rdma_mr_rkey(int64_t mr_handle) {
     RDMA_LOCK();
     int64_t v = 0;
     if (mr_handle > 0 && mr_handle < RDMA_MAX_MRS && g_mrs[mr_handle].used) {
@@ -522,7 +522,7 @@ int64_t rt_rdma_mr_rkey(int64_t mr_handle) {
     return v;
 }
 
-int64_t rt_rdma_create_cq(int64_t pd_handle, int64_t cqe) {
+int64_t spl_rdma_create_cq(int64_t pd_handle, int64_t cqe) {
     if (cqe <= 0) cqe = 64;
     if (cqe > 65536) cqe = 65536;
 
@@ -572,7 +572,7 @@ int64_t rt_rdma_create_cq(int64_t pd_handle, int64_t cqe) {
     return (int64_t)slot_idx;
 }
 
-bool rt_rdma_destroy_cq(int64_t cq_handle) {
+bool spl_rdma_destroy_cq(int64_t cq_handle) {
     RDMA_LOCK();
     if (cq_handle <= 0 || cq_handle >= RDMA_MAX_CQS || !g_cqs[cq_handle].used) {
         RDMA_UNLOCK();
@@ -588,7 +588,7 @@ bool rt_rdma_destroy_cq(int64_t cq_handle) {
     return true;
 }
 
-int64_t rt_rdma_create_qp(int64_t pd_handle, int64_t send_cq, int64_t recv_cq, int64_t max_wr) {
+int64_t spl_rdma_create_qp(int64_t pd_handle, int64_t send_cq, int64_t recv_cq, int64_t max_wr) {
     if (max_wr <= 0) max_wr = 64;
     if (max_wr > 4096) max_wr = 4096;
 
@@ -654,7 +654,7 @@ int64_t rt_rdma_create_qp(int64_t pd_handle, int64_t send_cq, int64_t recv_cq, i
     return (int64_t)slot_idx;
 }
 
-bool rt_rdma_destroy_qp(int64_t qp_handle) {
+bool spl_rdma_destroy_qp(int64_t qp_handle) {
     RDMA_LOCK();
     if (qp_handle <= 0 || qp_handle >= RDMA_MAX_QPS || !g_qps[qp_handle].used) {
         RDMA_UNLOCK();
@@ -670,7 +670,7 @@ bool rt_rdma_destroy_qp(int64_t qp_handle) {
     return true;
 }
 
-bool rt_rdma_connect_loopback(int64_t qp_a, int64_t qp_b) {
+bool spl_rdma_connect_loopback(int64_t qp_a, int64_t qp_b) {
     RDMA_LOCK();
     if (qp_a <= 0 || qp_a >= RDMA_MAX_QPS || !g_qps[qp_a].used ||
         qp_b <= 0 || qp_b >= RDMA_MAX_QPS || !g_qps[qp_b].used ||
@@ -684,7 +684,7 @@ bool rt_rdma_connect_loopback(int64_t qp_a, int64_t qp_b) {
     return true;
 }
 
-int64_t rt_rdma_post_recv(int64_t qp_handle, int64_t wr_id,
+int64_t spl_rdma_post_recv(int64_t qp_handle, int64_t wr_id,
                           int64_t mr_handle, int64_t offset, int64_t len) {
     if (offset < 0 || len < 0) return -EINVAL;
     RDMA_LOCK();
@@ -738,7 +738,7 @@ int64_t rt_rdma_post_recv(int64_t qp_handle, int64_t wr_id,
     return 0;
 }
 
-int64_t rt_rdma_post_send(int64_t qp_handle, int64_t wr_id,
+int64_t spl_rdma_post_send(int64_t qp_handle, int64_t wr_id,
                           int64_t mr_handle, int64_t offset, int64_t len) {
     if (offset < 0 || len < 0) return -EINVAL;
     RDMA_LOCK();
@@ -808,7 +808,7 @@ int64_t rt_rdma_post_send(int64_t qp_handle, int64_t wr_id,
     return 0;
 }
 
-int64_t rt_rdma_poll_cq(int64_t cq_handle, int64_t max_entries) {
+int64_t spl_rdma_poll_cq(int64_t cq_handle, int64_t max_entries) {
     if (max_entries <= 0) return 0;
     if (max_entries > RDMA_POLL_SNAP_MAX) max_entries = RDMA_POLL_SNAP_MAX;
 
@@ -852,7 +852,7 @@ int64_t rt_rdma_poll_cq(int64_t cq_handle, int64_t max_entries) {
     return out;
 }
 
-int64_t rt_rdma_poll_wr_id(int64_t cq_handle, int64_t index) {
+int64_t spl_rdma_poll_wr_id(int64_t cq_handle, int64_t index) {
     RDMA_LOCK();
     int64_t v = 0;
     if (cq_handle > 0 && cq_handle < RDMA_MAX_CQS && g_cqs[cq_handle].used &&
@@ -863,7 +863,7 @@ int64_t rt_rdma_poll_wr_id(int64_t cq_handle, int64_t index) {
     return v;
 }
 
-int64_t rt_rdma_poll_byte_len(int64_t cq_handle, int64_t index) {
+int64_t spl_rdma_poll_byte_len(int64_t cq_handle, int64_t index) {
     RDMA_LOCK();
     int64_t v = 0;
     if (cq_handle > 0 && cq_handle < RDMA_MAX_CQS && g_cqs[cq_handle].used &&
@@ -874,7 +874,7 @@ int64_t rt_rdma_poll_byte_len(int64_t cq_handle, int64_t index) {
     return v;
 }
 
-int64_t rt_rdma_poll_status(int64_t cq_handle, int64_t index) {
+int64_t spl_rdma_poll_status(int64_t cq_handle, int64_t index) {
     RDMA_LOCK();
     int64_t v = -EINVAL;
     if (cq_handle > 0 && cq_handle < RDMA_MAX_CQS && g_cqs[cq_handle].used &&

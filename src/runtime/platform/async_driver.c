@@ -366,13 +366,13 @@ int64_t rt_driver_poll(int64_t handle, int64_t max, int64_t timeout_ms) {
     return s->completion_count;
 }
 
-int64_t rt_driver_poll_count(int64_t handle) {
+int64_t spl_driver_poll_count(int64_t handle) {
     rt_driver_slot* s = slot_get(handle);
     if (!s) return 0;
     return s->completion_count;
 }
 
-int64_t rt_driver_poll_batch_copy(int64_t handle, int64_t* out_ids,
+int64_t spl_driver_poll_batch_copy(int64_t handle, int64_t* out_ids,
                                   int64_t* out_results, int64_t* out_flags,
                                   int64_t max) {
     rt_driver_slot* s = slot_get(handle);

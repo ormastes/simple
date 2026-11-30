@@ -73,11 +73,11 @@ static int valid_read_bounds(uint64_t offset, uint64_t length) {
 }
 
 #if defined(_MSC_VER) && !defined(__clang__)
-int64_t rt_array_bytes_basis_ptr_file_view_default(SplArray *array) {
+int64_t spl_file_view_array_bytes_basis_ptr_default(SplArray *array) {
     (void)array;
     return 0;
 }
-#pragma comment(linker, "/alternatename:rt_array_bytes_basis_ptr=rt_array_bytes_basis_ptr_file_view_default")
+#pragma comment(linker, "/alternatename:rt_array_bytes_basis_ptr=spl_file_view_array_bytes_basis_ptr_default")
 #elif defined(__ELF__)
 extern int64_t rt_array_bytes_basis_ptr(SplArray *array) __attribute__((weak));
 #endif

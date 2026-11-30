@@ -32,35 +32,35 @@ bool rt_tuple_set(int64_t tuple, int64_t idx, int64_t val) {
 int64_t rt_value_int(int64_t v) { return v; }
 
 /* ---- runtime_terminal.c exports ---- */
-int64_t rt_terminal_write_buf(const uint8_t* bytes, int64_t len);
-bool    rt_terminal_flush_stdout(void);
-int64_t rt_terminal_buffered_len(void);
+int64_t spl_terminal_write_buf(const uint8_t* bytes, int64_t len);
+bool    spl_terminal_flush_stdout(void);
+int64_t spl_terminal_buffered_len(void);
 int64_t rt_stdin_read_byte(void);
-int64_t rt_stdin_buffered_available(void);
-void    rt_stdin_reset_buffer(void);
+int64_t spl_stdin_buffered_available(void);
+void    spl_stdin_reset_buffer(void);
 
 /* ---- rdma_verbs.c exports ---- */
-int64_t rt_rdma_probe_devices(void);
-int64_t rt_rdma_has_verbs_library(void);
-int64_t rt_rdma_has_rdmacm_library(void);
-int64_t rt_rdma_alloc_pd(int64_t dev_index);
-bool    rt_rdma_dealloc_pd(int64_t pd_handle);
-int64_t rt_rdma_pd_is_hardware(int64_t pd_handle);
-int64_t rt_rdma_reg_mr(int64_t pd_handle, int64_t addr, int64_t len, int64_t access);
-bool    rt_rdma_dereg_mr(int64_t mr_handle);
-int64_t rt_rdma_mr_lkey(int64_t mr_handle);
-int64_t rt_rdma_mr_rkey(int64_t mr_handle);
-int64_t rt_rdma_create_cq(int64_t pd_handle, int64_t cqe);
-bool    rt_rdma_destroy_cq(int64_t cq_handle);
-int64_t rt_rdma_create_qp(int64_t pd_handle, int64_t send_cq, int64_t recv_cq, int64_t max_wr);
-bool    rt_rdma_destroy_qp(int64_t qp_handle);
-bool    rt_rdma_connect_loopback(int64_t qp_a, int64_t qp_b);
-int64_t rt_rdma_post_recv(int64_t qp_handle, int64_t wr_id, int64_t mr_handle, int64_t offset, int64_t len);
-int64_t rt_rdma_post_send(int64_t qp_handle, int64_t wr_id, int64_t mr_handle, int64_t offset, int64_t len);
-int64_t rt_rdma_poll_cq(int64_t cq_handle, int64_t max_entries);
-int64_t rt_rdma_poll_wr_id(int64_t cq_handle, int64_t index);
-int64_t rt_rdma_poll_byte_len(int64_t cq_handle, int64_t index);
-int64_t rt_rdma_poll_status(int64_t cq_handle, int64_t index);
+int64_t spl_rdma_probe_devices(void);
+int64_t spl_rdma_has_verbs_library(void);
+int64_t spl_rdma_has_rdmacm_library(void);
+int64_t spl_rdma_alloc_pd(int64_t dev_index);
+bool    spl_rdma_dealloc_pd(int64_t pd_handle);
+int64_t spl_rdma_pd_is_hardware(int64_t pd_handle);
+int64_t spl_rdma_reg_mr(int64_t pd_handle, int64_t addr, int64_t len, int64_t access);
+bool    spl_rdma_dereg_mr(int64_t mr_handle);
+int64_t spl_rdma_mr_lkey(int64_t mr_handle);
+int64_t spl_rdma_mr_rkey(int64_t mr_handle);
+int64_t spl_rdma_create_cq(int64_t pd_handle, int64_t cqe);
+bool    spl_rdma_destroy_cq(int64_t cq_handle);
+int64_t spl_rdma_create_qp(int64_t pd_handle, int64_t send_cq, int64_t recv_cq, int64_t max_wr);
+bool    spl_rdma_destroy_qp(int64_t qp_handle);
+bool    spl_rdma_connect_loopback(int64_t qp_a, int64_t qp_b);
+int64_t spl_rdma_post_recv(int64_t qp_handle, int64_t wr_id, int64_t mr_handle, int64_t offset, int64_t len);
+int64_t spl_rdma_post_send(int64_t qp_handle, int64_t wr_id, int64_t mr_handle, int64_t offset, int64_t len);
+int64_t spl_rdma_poll_cq(int64_t cq_handle, int64_t max_entries);
+int64_t spl_rdma_poll_wr_id(int64_t cq_handle, int64_t index);
+int64_t spl_rdma_poll_byte_len(int64_t cq_handle, int64_t index);
+int64_t spl_rdma_poll_status(int64_t cq_handle, int64_t index);
 
 #define CHECK(c) do { \
     if (!(c)) { \
@@ -195,23 +195,23 @@ static void test_and_bench_terminal(void) {
     CHECK(pthread_create(&drain_th, NULL, pipe_drain_thread, &drain_arg) == 0);
 
     /* 1. Test buffered stdout + writev overflow (> 64 KiB) */
-    rt_stdin_reset_buffer();
+    spl_stdin_reset_buffer();
     const char* seq = "\x1b[1;1H\x1b[32mCELL\x1b[0m";
     size_t seq_len = strlen(seq);
     int64_t t0 = now_us();
     for (int i = 0; i < 2000; i++) {
-        CHECK(rt_terminal_write_buf((const uint8_t*)seq, (int64_t)seq_len) == (int64_t)seq_len);
+        CHECK(spl_terminal_write_buf((const uint8_t*)seq, (int64_t)seq_len) == (int64_t)seq_len);
     }
     /* Test writev path: stage 100 bytes then write 70 KiB directly */
-    CHECK(rt_terminal_write_buf((const uint8_t*)"HEAD", 4) == 4);
+    CHECK(spl_terminal_write_buf((const uint8_t*)"HEAD", 4) == 4);
     size_t big_len = 70000;
     uint8_t* big = (uint8_t*)malloc(big_len);
     CHECK(big != NULL);
     memset(big, 'Z', big_len);
-    CHECK(rt_terminal_write_buf(big, (int64_t)big_len) == (int64_t)big_len);
-    CHECK(rt_terminal_flush_stdout());
+    CHECK(spl_terminal_write_buf(big, (int64_t)big_len) == (int64_t)big_len);
+    CHECK(spl_terminal_flush_stdout());
     int64_t term_us = now_us() - t0;
-    CHECK(rt_terminal_buffered_len() == 0);
+    CHECK(spl_terminal_buffered_len() == 0);
 
     /* Close write end (STDOUT_FILENO) so reader thread sees EOF */
     size_t expected = 2000 * seq_len + 4 + big_len;
@@ -231,7 +231,7 @@ static void test_and_bench_terminal(void) {
 
     int64_t b0 = rt_stdin_read_byte();
     CHECK(b0 == 0);
-    CHECK(rt_stdin_buffered_available() == 4095);
+    CHECK(spl_stdin_buffered_available() == 4095);
     for (size_t i = 1; i < sizeof(in_data); i++) {
         int64_t b = rt_stdin_read_byte();
         CHECK(b == (int64_t)(i & 0xFF));
@@ -249,68 +249,68 @@ static void test_and_bench_terminal(void) {
 }
 
 static void test_and_bench_rdma(void) {
-    int64_t devs = rt_rdma_probe_devices();
-    int64_t has_ibv = rt_rdma_has_verbs_library();
-    int64_t has_cm = rt_rdma_has_rdmacm_library();
+    int64_t devs = spl_rdma_probe_devices();
+    int64_t has_ibv = spl_rdma_has_verbs_library();
+    int64_t has_cm = spl_rdma_has_rdmacm_library();
     CHECK(devs >= 0);
 
     /* Force software loopback pd (-1) so we deterministically verify ring loopback
      * even if no active HCA port is attached on this host. */
-    int64_t pd = rt_rdma_alloc_pd(-1);
+    int64_t pd = spl_rdma_alloc_pd(-1);
     CHECK(pd > 0);
-    CHECK(rt_rdma_pd_is_hardware(pd) == 0);
+    CHECK(spl_rdma_pd_is_hardware(pd) == 0);
 
     char src_buf[4096];
     char dst_buf[4096];
     memset(src_buf, 0x5A, sizeof(src_buf));
     memset(dst_buf, 0, sizeof(dst_buf));
 
-    int64_t mr_src = rt_rdma_reg_mr(pd, (int64_t)(uintptr_t)src_buf, sizeof(src_buf), 1);
-    int64_t mr_dst = rt_rdma_reg_mr(pd, (int64_t)(uintptr_t)dst_buf, sizeof(dst_buf), 1);
+    int64_t mr_src = spl_rdma_reg_mr(pd, (int64_t)(uintptr_t)src_buf, sizeof(src_buf), 1);
+    int64_t mr_dst = spl_rdma_reg_mr(pd, (int64_t)(uintptr_t)dst_buf, sizeof(dst_buf), 1);
     CHECK(mr_src > 0 && mr_dst > 0);
-    CHECK(rt_rdma_mr_lkey(mr_src) > 0 && rt_rdma_mr_rkey(mr_src) != 0);
+    CHECK(spl_rdma_mr_lkey(mr_src) > 0 && spl_rdma_mr_rkey(mr_src) != 0);
 
-    int64_t scq = rt_rdma_create_cq(pd, 128);
-    int64_t rcq = rt_rdma_create_cq(pd, 128);
+    int64_t scq = spl_rdma_create_cq(pd, 128);
+    int64_t rcq = spl_rdma_create_cq(pd, 128);
     CHECK(scq > 0 && rcq > 0);
 
-    int64_t qp_a = rt_rdma_create_qp(pd, scq, rcq, 64);
-    int64_t qp_b = rt_rdma_create_qp(pd, scq, rcq, 64);
+    int64_t qp_a = spl_rdma_create_qp(pd, scq, rcq, 64);
+    int64_t qp_b = spl_rdma_create_qp(pd, scq, rcq, 64);
     CHECK(qp_a > 0 && qp_b > 0);
-    CHECK(rt_rdma_connect_loopback(qp_a, qp_b));
+    CHECK(spl_rdma_connect_loopback(qp_a, qp_b));
 
-    CHECK(rt_rdma_post_recv(qp_b, 1001, mr_dst, 0, 4096) == 0);
-    CHECK(rt_rdma_post_send(qp_a, 2001, mr_src, 0, 256) == 0);
+    CHECK(spl_rdma_post_recv(qp_b, 1001, mr_dst, 0, 4096) == 0);
+    CHECK(spl_rdma_post_send(qp_a, 2001, mr_src, 0, 256) == 0);
 
-    CHECK(rt_rdma_poll_cq(scq, 8) == 1);
-    CHECK(rt_rdma_poll_wr_id(scq, 0) == 2001);
-    CHECK(rt_rdma_poll_byte_len(scq, 0) == 256);
-    CHECK(rt_rdma_poll_status(scq, 0) == 0);
+    CHECK(spl_rdma_poll_cq(scq, 8) == 1);
+    CHECK(spl_rdma_poll_wr_id(scq, 0) == 2001);
+    CHECK(spl_rdma_poll_byte_len(scq, 0) == 256);
+    CHECK(spl_rdma_poll_status(scq, 0) == 0);
 
-    CHECK(rt_rdma_poll_cq(rcq, 8) == 1);
-    CHECK(rt_rdma_poll_wr_id(rcq, 0) == 1001);
-    CHECK(rt_rdma_poll_byte_len(rcq, 0) == 256);
-    CHECK(rt_rdma_poll_status(rcq, 0) == 0);
+    CHECK(spl_rdma_poll_cq(rcq, 8) == 1);
+    CHECK(spl_rdma_poll_wr_id(rcq, 0) == 1001);
+    CHECK(spl_rdma_poll_byte_len(rcq, 0) == 256);
+    CHECK(spl_rdma_poll_status(rcq, 0) == 0);
     CHECK(memcmp(dst_buf, src_buf, 256) == 0);
 
     /* Loopback throughput benchmark */
     const int rdma_iters = 10000;
     int64_t r0 = now_us();
     for (int i = 0; i < rdma_iters; i++) {
-        CHECK(rt_rdma_post_recv(qp_b, (int64_t)(i + 1), mr_dst, 0, 4096) == 0);
-        CHECK(rt_rdma_post_send(qp_a, (int64_t)(i + 1), mr_src, 0, 4096) == 0);
-        CHECK(rt_rdma_poll_cq(scq, 4) == 1);
-        CHECK(rt_rdma_poll_cq(rcq, 4) == 1);
+        CHECK(spl_rdma_post_recv(qp_b, (int64_t)(i + 1), mr_dst, 0, 4096) == 0);
+        CHECK(spl_rdma_post_send(qp_a, (int64_t)(i + 1), mr_src, 0, 4096) == 0);
+        CHECK(spl_rdma_poll_cq(scq, 4) == 1);
+        CHECK(spl_rdma_poll_cq(rcq, 4) == 1);
     }
     int64_t rdma_us = now_us() - r0;
 
-    CHECK(rt_rdma_destroy_qp(qp_a));
-    CHECK(rt_rdma_destroy_qp(qp_b));
-    CHECK(rt_rdma_destroy_cq(scq));
-    CHECK(rt_rdma_destroy_cq(rcq));
-    CHECK(rt_rdma_dereg_mr(mr_src));
-    CHECK(rt_rdma_dereg_mr(mr_dst));
-    CHECK(rt_rdma_dealloc_pd(pd));
+    CHECK(spl_rdma_destroy_qp(qp_a));
+    CHECK(spl_rdma_destroy_qp(qp_b));
+    CHECK(spl_rdma_destroy_cq(scq));
+    CHECK(spl_rdma_destroy_cq(rcq));
+    CHECK(spl_rdma_dereg_mr(mr_src));
+    CHECK(spl_rdma_dereg_mr(mr_dst));
+    CHECK(spl_rdma_dealloc_pd(pd));
 
     printf("rdma_selfcheck: PASS (devs=%lld ibv=%lld rdmacm=%lld, %d 4K loopback ops in %lld us)\n",
            (long long)devs, (long long)has_ibv, (long long)has_cm,

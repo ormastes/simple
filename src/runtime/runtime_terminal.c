@@ -60,7 +60,7 @@ static bool rt_terminal_write_all_raw(const unsigned char* ptr, size_t len) {
     return true;
 }
 
-bool rt_terminal_flush_stdout(void) {
+bool spl_terminal_flush_stdout(void) {
     if (rt_term_out_len == 0) return true;
     bool ok = rt_terminal_write_all_raw(rt_term_out_buf, rt_term_out_len);
     rt_term_out_len = 0;
@@ -93,7 +93,7 @@ bool rt_terminal_enable_raw_mode(void) {
 }
 
 bool rt_terminal_disable_raw_mode(void) {
-    (void)rt_terminal_flush_stdout();
+    (void)spl_terminal_flush_stdout();
     if (!rt_terminal_raw_active) return true;
     if (rt_terminal_input == INVALID_HANDLE_VALUE || !SetConsoleMode(rt_terminal_input, rt_terminal_saved_mode)) return false;
     rt_terminal_raw_active = 0;
@@ -185,7 +185,7 @@ static bool rt_terminal_writev_two(const unsigned char* a, size_t alen,
     return true;
 }
 
-bool rt_terminal_flush_stdout(void) {
+bool spl_terminal_flush_stdout(void) {
     if (rt_term_out_len == 0) return true;
     size_t len = rt_term_out_len;
     rt_term_out_len = 0;
@@ -218,7 +218,7 @@ bool rt_terminal_enable_raw_mode(void) {
 }
 
 bool rt_terminal_disable_raw_mode(void) {
-    (void)rt_terminal_flush_stdout();
+    (void)spl_terminal_flush_stdout();
     if (!rt_terminal_raw_active) return true;
     if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &rt_terminal_saved_mode) != 0) return false;
     rt_terminal_raw_active = 0;
@@ -252,7 +252,7 @@ int64_t rt_stdin_read_byte(void) {
 }
 #endif
 
-int64_t rt_terminal_write_buf(const uint8_t* bytes, int64_t len) {
+int64_t spl_terminal_write_buf(const uint8_t* bytes, int64_t len) {
     if (!bytes || len <= 0) return 0;
     size_t ulen = (size_t)len;
     if (rt_term_out_len + ulen <= sizeof(rt_term_out_buf)) {
@@ -267,7 +267,7 @@ int64_t rt_terminal_write_buf(const uint8_t* bytes, int64_t len) {
         return rt_terminal_writev_two(rt_term_out_buf, buffered, bytes, ulen) ? len : -1;
     }
 #endif
-    if (!rt_terminal_flush_stdout()) return -1;
+    if (!spl_terminal_flush_stdout()) return -1;
     if (ulen <= sizeof(rt_term_out_buf)) {
         memcpy(rt_term_out_buf, bytes, ulen);
         rt_term_out_len = ulen;
@@ -276,22 +276,22 @@ int64_t rt_terminal_write_buf(const uint8_t* bytes, int64_t len) {
     return rt_terminal_write_all_raw(bytes, ulen) ? len : -1;
 }
 
-int64_t rt_terminal_write_batch(int64_t text_val) {
+int64_t spl_terminal_write_batch(int64_t text_val) {
     const uint8_t* bytes = rt_string_data(text_val);
     int64_t len = rt_string_len(text_val);
     if (!bytes || len <= 0) return 0;
-    return rt_terminal_write_buf(bytes, len);
+    return spl_terminal_write_buf(bytes, len);
 }
 
-int64_t rt_terminal_buffered_len(void) {
+int64_t spl_terminal_buffered_len(void) {
     return (int64_t)rt_term_out_len;
 }
 
-int64_t rt_stdin_buffered_available(void) {
+int64_t spl_stdin_buffered_available(void) {
     return (int64_t)(rt_stdin_tail - rt_stdin_head);
 }
 
-void rt_stdin_reset_buffer(void) {
+void spl_stdin_reset_buffer(void) {
     rt_stdin_head = 0;
     rt_stdin_tail = 0;
 }
