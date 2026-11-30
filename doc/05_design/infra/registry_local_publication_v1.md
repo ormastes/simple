@@ -2,8 +2,9 @@
 
 The Linux filesystem writer applies the [signed publication plan](registry_snapshot_publication_v1.md).
 It requires an operator-owned publication root and a separate private state
-root. Both roots and their ancestors must stay under the operator's control
-throughout the operation. Writers targeting the same publication root share
+root. Each root needs a retained parent below `/`. Both roots and their
+ancestors must stay under the operator's control throughout the operation.
+Writers targeting the same publication root share
 the pre-owned `.publication.lock` leaf. Serving infrastructure exposes only
 the planned metadata resources and applies the media types from the plan.
 
@@ -29,6 +30,9 @@ contract receives an unsupported result. Broader deployment needs
 retained-owner lock, replace and directory sync capabilities and separate
 hosting qualification.
 
-The focused Linux SSpec covers approval, a held lock, activation, stale
-initial state, exact replay and conflicting immutable bytes. The suite
-still needs an admitted Linux runtime and execution evidence.
+The focused Linux SSpec covers root validation, approval, a held lock,
+activation and replacement, stale competing approvals, exact replay,
+immutable-object conflicts and retention of earlier snapshots and their
+dependencies. The suite still needs an admitted Linux runtime and execution
+evidence. Post-commit recovery also needs a Linux test that can force a
+pointer readback or directory-sync failure after atomic replacement.
