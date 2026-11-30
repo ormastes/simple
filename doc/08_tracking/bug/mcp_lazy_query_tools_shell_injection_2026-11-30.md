@@ -126,3 +126,10 @@ None carry a client field. Constant commands left as `shell_cmd`:
 batch-shim residual above (C runtime `win_cmd_build_line`) still applies to
 every argv spawn and is the remaining reason this stays
 verification-pending.
+
+## Follow-ups from the 2026-11-30 security review (not fixed here)
+
+- `main_lazy_query_tools.spl` `_lazy_query_api_line_diff` writes predictable temp files under `/tmp` (symlink attack on Linux) — use a private temp dir or diff in memory.
+- VCS tools pass `-r`/`-m` values as separate argv elements; use the attached form (`--revisions=<v>`) so a value starting with `-` can never be read as a jj flag such as `--config`.
+- `relay_execute` still has no timeout or output cap.
+- `simple_status` with a client-supplied `directory` (e.g. `/`) walks the whole tree before the 30-file cap, with no timeout.
