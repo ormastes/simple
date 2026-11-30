@@ -165,11 +165,27 @@ File: `tools/electron-shell/html_layout_compare_app.js`.
     - vulkan: `vkCreateDevice ... 5 attempt(s): VK_ERROR_INITIALIZATION_FAILED`
       once (first frame only).
     - vulkan probe child: failed once.
-  - Not reproduced in 38 direct runs. Those runs used the same binary,
-    sequence, env and dpr4, and ran under 12G and 24G cgroups, after
-    Electron, and as children of a JIT `process_run_bounded` parent.
+  - Refusal rate: cuda was refused in 1/10 spec runs before the rebase onto
+    05c8d6904ae and in 6/10 in the first post-rebase loop.
+  - The final-HEAD loop (b2f52a3a8f5 plus docs) ran an hour later: 10/10
+    passed, every lane was exercised, with 0 refusals and 0 px mismatches.
+  - The refusals cluster in time windows, not in code. The trigger is open.
+  - Not reproduced in about 50 direct runs, all 0 refusals, with the same
+    binary and dpr4. What was varied:
+    - three-lane loops under 12G and 24G cgroups;
+    - probe -> measured sequences;
+    - the test runner's SIMPLE_* vars set;
+    - after Electron;
+    - children of a JIT `process_run_bounded` parent;
+    - `DISPLAY=:99` vs unset, A/B 6+6.
+  - A child spawned by the spec has the same `/proc/self/limits`, signal
+    masks, caps and cgroup as a shell child, and its parent holds no nvidia
+    fds.
   - So far the refusals happen only for children of the interpreted spec
-    process under `test`. That parent holds no nvidia fds.
+    process under `test`.
+  - The spec excuses ANY `[engine2d] backend <b> unavailable` reason, so a run
+    can pass with a GPU lane not compared. It always prints `not exercised in
+    this run (<reason>)` when that happens.
   - There is no Simple-side CUDA retry pattern to mirror; the vkCreateDevice
     retry lives in the Rust seed. Some failures persist for the whole
     process, so no retry was added.
