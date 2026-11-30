@@ -3851,7 +3851,7 @@ pub fn boxed_text_arg_indices(func_name: &str) -> Option<&'static [usize]> {
         "rt_pty_write" => Some(&[1]),
         // Both atomic runtime owners consume tagged path/content values;
         // mode remains a scalar argument at index 2.
-        "rt_file_atomic_write" | "rt_file_atomic_write_mode" | "rt_file_write_under_root_bytes" => Some(&[0, 1]),
+        "rt_file_atomic_write" | "rt_file_atomic_write_mode" | "rt_file_write_under_root_bytes" | "rt_file_apply_under_root_mode_tagged_v1" => Some(&[0, 1]),
         "rt_path_normalize" => Some(&[0]),
         _ => None,
     }

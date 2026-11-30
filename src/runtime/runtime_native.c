@@ -19240,6 +19240,26 @@ int64_t rt_file_apply_under_root_posix_mode(const uint8_t* root_ptr, uint64_t ro
 #endif
 }
 
+/* Explicit tagged-text ABI, independent of a producer's split-text table.
+ * Keep the original split symbol above for already compiled consumers. The
+ * adapter delegates all root-relative/no-follow and POSIX/Windows policy to
+ * that same primitive; it does not substitute path-based chmod/stat checks.
+ * Twin: nogc_sync_mut/io/file_ops.spl's versioned staging-mode extern. */
+int64_t rt_file_apply_under_root_mode_tagged_v1(int64_t root_value,
+        int64_t rel_value, int64_t mode) {
+    /* Public ABI accessors also support a producer's bare literal/data lane
+     * and mixed runtime owners. Preserve exact extents: strlen would silently
+     * truncate an embedded NUL before the path validator could reject it. */
+    int64_t root_len = rt_string_len(root_value);
+    int64_t rel_len = rt_string_len(rel_value);
+    if (root_len <= 0 || rel_len <= 0) return 0;
+    const uint8_t* root = rt_string_data(root_value);
+    const uint8_t* rel = rt_string_data(rel_value);
+    if (!root || !rel) return 0;
+    return rt_file_apply_under_root_posix_mode(root, (uint64_t)root_len,
+        rel, (uint64_t)rel_len, mode);
+}
+
 /* (root RuntimeValue text, rel RuntimeValue text, [u8] RuntimeValue) -> bool.
  * Same array decoding as rt_file_atomic_write_bytes_array. */
 int8_t rt_file_write_under_root_bytes(int64_t root_value, int64_t rel_value, int64_t data) {

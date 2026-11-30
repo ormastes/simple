@@ -390,3 +390,41 @@ keeps the existing grammar and selects its owner explicitly. A separate
 `parse_untrusted` experiment reached the SDN owner, then hit the
 candidate's text-to-bytes failure in the depth scanner. The native
 rebuild exercises the authored registration path through the real parser.
+
+
+## Native signed offline install and Windows ABI
+
+The retry that omitted the explicit target generated 171 objects and
+compiled the runtime, then selected the Windows GNU linker. Its error
+required a GNU clang driver. The retry with
+`--target x86_64-pc-windows-msvc` linked 172 objects and published
+`D:/t/simple-pkg-preview-20261130/simple-pkg-offline.exe`. The artifact SHA-256
+was `407a09ecb8970ce7493a78068956ce792113cb7d0cf84fed086da74cd8bc707f`.
+
+Native `pkg pack --release-sidecar` produced a 590-byte archive with
+SHA-256 `35dc6bfd8da185fa55ddc230ff72bf0e321e0a61dcba541178a50d43c7974ddc`.
+An independent tar/gzip reader checked the archive members and actual
+payload, and the sidecar bound that exact digest and length. Native
+`pkg register` rechecked the real public repository and reused the exact
+reviewed submission bytes. The existing request ID was
+`358bb3b69c2439401a922e32663e212c43f89ef849b2f1368be040b717afa3d8`.
+
+The same native client verified and selected the signed offline fixture
+before attempting to stage its manifest. It refused separately tampered
+snapshot signatures and package archive bytes. Each refusal returned
+status 1 and left the isolated store without an active pointer. The
+positive attempt reached the mode check for `metadata/package.sdn` and
+returned `Staged file mode could not be verified`. This compiler
+producer does not split the declared text arguments for the rooted
+mode primitive, whose native ABI expects pointer/length pairs.
+
+The HTTPS fixture exited 1 with `http_status_refused`. That diagnostic
+alone does not identify a certificate refusal. The WinHTTP boundary's
+raw runtime tuple is currently consumed as a static tuple by the
+candidate compiler. The protected native certificate check and the
+short-lived fixtures used the existing Windows trust store.
+
+The direct SSpec child printed the suite heading, then failed with
+`invalid operands for <`. It did not report a passing scenario. This
+failure occurred before the test-runner database lane, which independently
+reported `invalid operands for <=` during the earlier runner invocation.

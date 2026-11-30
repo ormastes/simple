@@ -2324,6 +2324,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_dir_sync", &[I64, I64], &[I8]),                  // dir path -> bool (fsync the directory)
     RuntimeFuncSpec::new("rt_file_read_under_root_bytes", &[I64, I64, I64, I64, I64], &[I64]), // root_ptr, root_len, rel_ptr, rel_len, max_bytes -> RuntimeValue ([u8])
     RuntimeFuncSpec::new("rt_file_write_under_root_bytes", &[I64, I64, I64], &[I8]), // root/rel/data RuntimeValues -> bool
+    RuntimeFuncSpec::new("rt_file_apply_under_root_mode_tagged_v1", &[I64, I64, I64], &[I64]), // root/rel RuntimeValues + mode -> same receipt
     RuntimeFuncSpec::new("rt_file_create_excl", &[I64, I64, I64, I64], &[I8]), // path, content -> bool (O_EXCL)
     // Descriptor-pinned file views use tagged text values for root/path; they
     // are deliberately not part of the legacy ptr/len text-argument map.
