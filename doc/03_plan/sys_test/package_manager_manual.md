@@ -41,10 +41,11 @@ Captures/retained owned fixtures:
 |---|---|---|---|
 | REQ-PKG-MANUAL-001 | Create publisher repository with real package content | Create repository, commit, independently read committed source with Git | Local host Git fixture; no remote GitHub creation claim |
 | REQ-PKG-MANUAL-002 | Submit unverified local development registration and retain request identity | Production `register_local_submission`, independently parse persisted SDN, assert identity/status/authority, retry idempotently | No publisher authentication, namespace admission, or public registration claim |
-| REQ-PKG-MANUAL-003 | Install actual payload, fail without fabricated success | Production `do_install`, read installed file/lock; unsupported registry refusal | Local development path installs only; no authenticated archive claim |
+| REQ-PKG-MANUAL-003 | Install actual payload, fail without fabricated success | Production `do_install`, read installed file/lock; unsupported registry refusal; missing archive exits nonzero | Local development path installs only; no authenticated archive claim |
 | LOCK-01 | Replay exact Git commit on cold and warm cache after branch movement | Real two-commit Git fixture, production resolver, independent Git HEAD and payload checks | Authored host fixture, execution pending; requires isolated explicit storage |
 
-Run on a qualified self-hosted runtime with Git installed. Production installation
+Run on a qualified self-hosted runtime with Git installed. Set `SIMPLE_BINARY`
+to that executable for the command-status scenario. Production installation
 currently invokes `ln`, `cp`, and `rm` directly with argument arrays, so
 hosts need those tools on `PATH`. Cross-platform success must be
 measured rather than inferred. Fixtures use unique directories under the owned

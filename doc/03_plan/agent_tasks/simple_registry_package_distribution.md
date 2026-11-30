@@ -200,8 +200,12 @@ This removes initialization of the broad application I/O facade from package
 startup. The Windows rc.71 CLI then reached package help without the mutex
 failure, exposing the source dispatch's dropped argument vector. The package
 dispatch now requests the existing argument-aware interpreter in the source
-fallback. Argument delivery through the changed driver and process exit status
-still require verification with a rebuilt producer.
+fallback. The argument-aware command route now also carries the interpreter's
+integer return value through to the shell exit status. Other interpreter
+callers retain the existing compile-result contract. The rc.71 baseline
+`pkg inspect --archive` printed help and exited 0. An authored SSpec manual
+scenario expects a diagnostic and status 1 through the rebuilt route.
+Argument delivery and exit status still require that rebuilt producer.
 The direct file probe separately reached the bounded binary I/O owner, which
 refused the existing fixture with `arm nil` on rc.71. Successful CLI file
 inspection still requires a working binary-read provider on this route.

@@ -12,6 +12,14 @@ pending. One candidate-only `spipe-docgen --help` diagnostic expanded a
 2,069-file closure and was stopped after more than 34 seconds without help or
 generation. This is a startup defect, not a passing or failing spec result.
 
+## Inspect a local archive
+
+Use `simple pkg inspect --archive <file.spk>` to list archive members without
+installing them. The executable scenario checks that `simple pkg --help`
+lists the command and that omitting the filename produces a diagnostic and
+exit status `1`. This scenario requires `SIMPLE_BINARY` to identify the
+self-hosted CLI under test.
+
 ## Create a publisher repository
 
 Create a directory containing `package.sdn` and the actual sources under `src/`.

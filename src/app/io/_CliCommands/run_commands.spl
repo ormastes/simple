@@ -5,7 +5,7 @@
 # Functions here reference helpers in cli_ops.spl (same directory, no imports needed)
 
 use std.tooling.easy_fix.types.{FixConfidence}
-use compiler.driver.driver_api_interpret.{interpret_file, interpret_file_with_options}
+use compiler.driver.driver_api_interpret.{interpret_file, interpret_file_as_command}
 use compiler.common.driver_core_types.{CompileResult}
 use compiler.loader.runtime.{moduleloader_execute_smf}
 use lazy compiler.tools.formatter.main.{Formatter, make_formatter, check_formatting, format_file_inplace, fmt_read_file, print_diff}
@@ -137,10 +137,13 @@ pub fn cli_run_file(path: text, args: [text], gc_log: bool, gc_off: bool, forwar
     if path == "src/app/provider_cli/main.spl":
         return cli_run_provider_entry_v1(args)
 
-    val result = if forward_program_args: interpret_file_with_options(path, args, gc_off) else: interpret_file(path)
-    cli_report_interpret_result(path, result)
+    if forward_program_args:
+        match interpret_file_as_command(path, args, gc_off):
+            case Ok(status): return cli_report_interpret_result(path, CompileResult.Success(None), status)
+            case Err(error): return cli_report_interpret_result(path, error)
+    cli_report_interpret_result(path, interpret_file(path))
 
-fn cli_report_interpret_result(path: text, result: CompileResult) -> i64:
+fn cli_report_interpret_result(path: text, result: CompileResult, command_status: i64 = 0) -> i64:
     match result:
         case CompileResult.Success(_):
             val requested = env_get("SIMPLE_EXECUTION_REQUESTED_MODE") ?? "jit"
@@ -148,7 +151,7 @@ fn cli_report_interpret_result(path: text, result: CompileResult) -> i64:
                 (env_get("SIMPLE_EXECUTION_SELECTION_FALLBACK") ?? "") == "1"
             emit_execution_mode_receipt(requested, "interpreter",
                 selection_fallback or requested != "interpreter")
-            0
+            command_status
         case CompileResult.ParseError(errs):
             _cli_eprint("Parse error in {path}:")
             for e in errs:
