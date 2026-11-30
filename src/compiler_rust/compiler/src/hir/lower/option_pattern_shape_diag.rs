@@ -283,6 +283,7 @@ mod interp_ast_guard {
         let mut checker = ShapeChecker {
             symbols: &symbols,
             env: HashMap::new(),
+            env_undo: Vec::new(),
             widened_vars: HashSet::new(),
         };
         checker.check_top_items(items)
@@ -516,10 +517,40 @@ mod interp_ast_guard {
     struct ShapeChecker<'a> {
         symbols: &'a ModuleSymbols,
         env: HashMap<String, AstShape>,
+        /// Undo log for `env`: each `bind_shape` records the name and the
+        /// shape it replaced, so leaving a scope pops back to its mark.
+        /// Cloning the whole `env` per scope was O(scopes x bindings) and
+        /// the env holds every top-level const/static of the merged program.
+        env_undo: Vec<(String, Option<AstShape>)>,
         widened_vars: HashSet<String>,
     }
 
     impl<'a> ShapeChecker<'a> {
+        fn scope_mark(&self) -> usize {
+            self.env_undo.len()
+        }
+
+        fn scope_restore(&mut self, mark: usize) {
+            while self.env_undo.len() > mark {
+                let Some((name, previous)) = self.env_undo.pop() else {
+                    break;
+                };
+                match previous {
+                    Some(shape) => {
+                        self.env.insert(name, shape);
+                    }
+                    None => {
+                        self.env.remove(&name);
+                    }
+                }
+            }
+        }
+
+        fn bind_shape(&mut self, name: String, shape: AstShape) {
+            let previous = self.env.insert(name.clone(), shape);
+            self.env_undo.push((name, previous));
+        }
+
         fn check_top_items(&mut self, items: &[Node]) -> Option<String> {
             let saved_widened = std::mem::take(&mut self.widened_vars);
             collect_widened_assignments(items, &mut self.widened_vars);
@@ -534,7 +565,7 @@ mod interp_ast_guard {
         }
 
         fn check_function(&mut self, func: &FunctionDef, extra_generics: &[String]) -> Option<String> {
-            let saved_env = self.env.clone();
+            let saved_env = self.scope_mark();
             let saved_widened = std::mem::take(&mut self.widened_vars);
 
             let mut generics: Vec<String> = extra_generics.to_vec();
@@ -543,7 +574,7 @@ mod interp_ast_guard {
 
             for param in &func.params {
                 if let Some(err) = param.default.as_ref().and_then(|d| self.check_expr(d)) {
-                    self.env = saved_env;
+                    self.scope_restore(saved_env);
                     self.widened_vars = saved_widened;
                     return Some(err);
                 }
@@ -558,28 +589,28 @@ mod interp_ast_guard {
             let res = self
                 .check_block(&func.body)
                 .map(|msg| format!("{msg} (in function `{}`, line {})", func.name, func.span.line));
-            self.env = saved_env;
+            self.scope_restore(saved_env);
             self.widened_vars = saved_widened;
             res
         }
 
         fn bind_param(&mut self, param: &Parameter, shape: AstShape) {
             if param.mutability == Mutability::Mutable && param.ty.is_none() && self.widened_vars.contains(&param.name) {
-                self.env.insert(param.name.clone(), AstShape::Unknown);
+                self.bind_shape(param.name.clone(), AstShape::Unknown);
             } else {
-                self.env.insert(param.name.clone(), shape);
+                self.bind_shape(param.name.clone(), shape);
             }
         }
 
         fn check_block(&mut self, block: &Block) -> Option<String> {
-            let saved = self.env.clone();
+            let saved = self.scope_mark();
             for stmt in &block.statements {
                 if let Some(err) = self.check_node(stmt) {
-                    self.env = saved;
+                    self.scope_restore(saved);
                     return Some(err);
                 }
             }
-            self.env = saved;
+            self.scope_restore(saved);
             None
         }
 
@@ -662,7 +693,7 @@ mod interp_ast_guard {
                         .as_ref()
                         .map(|t| ast_type_to_shape(t, &[], &self.symbols.structs, &self.symbols.enums))
                         .unwrap_or_else(|| self.infer_expr_shape(&c.value));
-                    self.env.insert(c.name.clone(), shape);
+                    self.bind_shape(c.name.clone(), shape);
                     None
                 }
                 Node::Static(s) => {
@@ -675,9 +706,9 @@ mod interp_ast_guard {
                         .map(|t| ast_type_to_shape(t, &[], &self.symbols.structs, &self.symbols.enums))
                         .unwrap_or_else(|| self.infer_expr_shape(&s.value));
                     if s.mutability == Mutability::Mutable && s.ty.is_none() && self.widened_vars.contains(&s.name) {
-                        self.env.insert(s.name.clone(), AstShape::Unknown);
+                        self.bind_shape(s.name.clone(), AstShape::Unknown);
                     } else {
-                        self.env.insert(s.name.clone(), shape);
+                        self.bind_shape(s.name.clone(), shape);
                     }
                     None
                 }
@@ -692,7 +723,7 @@ mod interp_ast_guard {
                     if let Some(err) = self.check_expr(&if_stmt.condition) {
                         return Some(err);
                     }
-                    let saved = self.env.clone();
+                    let saved = self.scope_mark();
                     if let Some(pat) = &if_stmt.let_pattern {
                         let cond_shape = self.infer_expr_shape(&if_stmt.condition);
                         if let Some(err) = self.check_pattern_against_shape(pat, &cond_shape, "if-val condition") {
@@ -701,7 +732,7 @@ mod interp_ast_guard {
                         self.bind_pattern(pat, &cond_shape, Mutability::Immutable, false);
                     }
                     let then_err = self.check_block(&if_stmt.then_block);
-                    self.env = saved.clone();
+                    self.scope_restore(saved);
                     if then_err.is_some() {
                         return then_err;
                     }
@@ -717,7 +748,7 @@ mod interp_ast_guard {
                             self.bind_pattern(pat, &cond_shape, Mutability::Immutable, false);
                         }
                         let elif_err = self.check_block(elif_block);
-                        self.env = saved.clone();
+                        self.scope_restore(saved);
                         if elif_err.is_some() {
                             return elif_err;
                         }
@@ -732,7 +763,7 @@ mod interp_ast_guard {
                     if let Some(err) = self.check_expr(&while_stmt.condition) {
                         return Some(err);
                     }
-                    let saved = self.env.clone();
+                    let saved = self.scope_mark();
                     if let Some(pat) = &while_stmt.let_pattern {
                         let cond_shape = self.infer_expr_shape(&while_stmt.condition);
                         if let Some(err) = self.check_pattern_against_shape(pat, &cond_shape, "while-val condition") {
@@ -741,7 +772,7 @@ mod interp_ast_guard {
                         self.bind_pattern(pat, &cond_shape, Mutability::Immutable, false);
                     }
                     let err = self.check_block(&while_stmt.body);
-                    self.env = saved;
+                    self.scope_restore(saved);
                     err
                 }
                 Node::For(for_stmt) => {
@@ -756,10 +787,10 @@ mod interp_ast_guard {
                     if let Some(err) = self.check_pattern_against_shape(&for_stmt.pattern, &elem_shape, "for-loop pattern") {
                         return Some(err);
                     }
-                    let saved = self.env.clone();
+                    let saved = self.scope_mark();
                     self.bind_pattern(&for_stmt.pattern, &elem_shape, Mutability::Immutable, false);
                     let err = self.check_block(&for_stmt.body);
-                    self.env = saved;
+                    self.scope_restore(saved);
                     err
                 }
                 Node::Loop(loop_stmt) => self.check_block(&loop_stmt.body),
@@ -808,16 +839,16 @@ mod interp_ast_guard {
                 if let Some(err) = self.check_pattern_against_shape(&arm.pattern, &subj_shape, "match arm") {
                     return Some(err);
                 }
-                let saved = self.env.clone();
+                let saved = self.scope_mark();
                 self.bind_pattern(&arm.pattern, &subj_shape, Mutability::Immutable, false);
                 if let Some(guard) = &arm.guard {
                     if let Some(err) = self.check_expr(guard) {
-                        self.env = saved;
+                        self.scope_restore(saved);
                         return Some(err);
                     }
                 }
                 let err = self.check_block(&arm.body);
-                self.env = saved;
+                self.scope_restore(saved);
                 if err.is_some() {
                     return err;
                 }
@@ -889,17 +920,17 @@ mod interp_ast_guard {
                 }
                 Expr::Index { receiver, index } => self.check_expr(receiver).or_else(|| self.check_expr(index)),
                 Expr::Lambda { params, body, .. } => {
-                    let saved = self.env.clone();
+                    let saved = self.scope_mark();
                     for p in params {
                         let shape = p
                             .ty
                             .as_ref()
                             .map(|t| ast_type_to_shape(t, &[], &self.symbols.structs, &self.symbols.enums))
                             .unwrap_or(AstShape::Unknown);
-                        self.env.insert(p.name.clone(), shape);
+                        self.bind_shape(p.name.clone(), shape);
                     }
                     let err = self.check_expr(body);
-                    self.env = saved;
+                    self.scope_restore(saved);
                     err
                 }
                 Expr::If {
@@ -911,7 +942,7 @@ mod interp_ast_guard {
                     if let Some(err) = self.check_expr(condition) {
                         return Some(err);
                     }
-                    let saved = self.env.clone();
+                    let saved = self.scope_mark();
                     if let Some(pat) = let_pattern {
                         let cond_shape = self.infer_expr_shape(condition);
                         if let Some(err) = self.check_pattern_against_shape(pat, &cond_shape, "if-val condition") {
@@ -920,7 +951,7 @@ mod interp_ast_guard {
                         self.bind_pattern(pat, &cond_shape, Mutability::Immutable, false);
                     }
                     let then_err = self.check_expr(then_branch);
-                    self.env = saved;
+                    self.scope_restore(saved);
                     if then_err.is_some() {
                         return then_err;
                     }
@@ -981,14 +1012,14 @@ mod interp_ast_guard {
                     fallback_fn,
                 } => self.check_expr(recv).or_else(|| self.check_expr(fallback_fn)),
                 Expr::DoBlock(nodes) | Expr::UnsafeBlock(nodes, _) => {
-                    let saved = self.env.clone();
+                    let saved = self.scope_mark();
                     for node in nodes {
                         if let Some(err) = self.check_node(node) {
-                            self.env = saved;
+                            self.scope_restore(saved);
                             return Some(err);
                         }
                     }
-                    self.env = saved;
+                    self.scope_restore(saved);
                     None
                 }
                 Expr::Range { start, end, .. } => {
@@ -1170,9 +1201,9 @@ mod interp_ast_guard {
             match pattern {
                 Pattern::Identifier(name) | Pattern::MutIdentifier(name) | Pattern::MoveIdentifier(name) => {
                     if mutability == Mutability::Mutable && !has_explicit_ty && self.widened_vars.contains(name) {
-                        self.env.insert(name.clone(), AstShape::Unknown);
+                        self.bind_shape(name.clone(), AstShape::Unknown);
                     } else {
-                        self.env.insert(name.clone(), shape.clone());
+                        self.bind_shape(name.clone(), shape.clone());
                     }
                 }
                 Pattern::Typed { pattern, ty } => {
