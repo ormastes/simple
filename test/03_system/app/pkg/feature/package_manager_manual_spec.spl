@@ -93,6 +93,45 @@ describe "Package manager author and installation manual":
         expect(install_output + install_errors).to_contain("--registry-binding=FILE")
 
     # @manual: show
+    it "should pack a declared greeting payload and inspect the new archive":
+        # @req PACK-01
+        val binary = env_get("SIMPLE_BINARY")
+        if binary == "" or not file_exists(binary):
+            fail("The package manual requires SIMPLE_BINARY to select the self-hosted CLI under test")
+            return
+        val root = match prepare_package_fixture("pack"):
+            case Ok(path): path
+            case Err(message):
+                fail(message)
+                return
+        val plan = "{root}/pack.sdn"
+        val target = "x86_64-pc-windows-msvc"
+        val plan_source = "{{schema: simple-package-pack-plan/1, descriptor: {{package: {{schema: simple-package/1, registry: simple.official, name: \"@manual/greeting\", version: \"1.0.0\", kind: library}}, archive: {{format: simple-spk-archive/1, container: tar, compression: gzip}}, artifact: {{role: distribution}}, platform: {{host: {target}, profile: release}}, compatibility: {{package_epoch: 3}}}}, entries: [{{path: \"lib/greeting/greeting.spl\", mode: 420}}]}}"
+        step("Stage the declared library payload and write the pack plan")
+        if not dir_create_all("{root}/payload/lib/greeting"):
+            fail("Cannot create the package payload directory")
+            return
+        if not file_write("{root}/payload/lib/greeting/greeting.spl", LIBRARY_PAYLOAD) or not file_write(plan, plan_source):
+            fail("Cannot write the declared package payload and pack plan")
+            return
+        val output = "{root}/greeting.spk"
+        step("Pack the exact target without replacing existing files")
+        val args = ["pkg", "pack", "--plan={plan}", "--payload-root={root}/payload", "--output={output}", "--target={target}"]
+        val (packed, pack_errors, pack_status) = process_run(binary, args)
+        expect(pack_status).to_equal(0)
+        expect(packed + pack_errors).to_contain("sha256")
+        expect(file_exists(output)).to_be(true)
+        val (replace_output, replace_errors, replace_status) = process_run(binary, args)
+        expect(replace_status).to_equal(1)
+        expect(replace_output + replace_errors).to_contain("output already exists")
+        step("Inspect the new archive and read its payload inventory")
+        val (inspection, _, inspect_status) = process_run(binary, ["pkg", "inspect", "--archive", output])
+        expect(inspect_status).to_equal(0)
+        expect(inspection).to_contain("metadata/package.sdn")
+        expect(inspection).to_contain("metadata/integrity.sdn")
+        expect(inspection).to_contain("lib/greeting/greeting.spl")
+
+    # @manual: show
     it "should create a publisher repository containing the actual package payload":
         # @req REQ-PKG-MANUAL-001
         val root = match prepare_package_fixture("repository"):

@@ -20,6 +20,21 @@ lists the command and that omitting the filename produces a diagnostic and
 exit status `1`. This scenario requires `SIMPLE_BINARY` to identify the
 self-hosted CLI under test.
 
+## Pack a declared payload
+
+Stage the files for one target in a payload directory. List each relative
+path and numeric permission mode in a `simple-package-pack-plan/1` SDN
+document whose `descriptor` contains the canonical package, archive,
+artifact, platform and compatibility groups. Mode `420` means `0644`.
+
+```text
+simple pkg pack --plan=/absolute/path/pack.sdn --payload-root=/absolute/path/payload --output=/absolute/path/greeting.spk --target=x86_64-pc-windows-msvc
+```
+
+Keep the returned SHA-256 and byte length with the archive. The output
+path must name a new `.spk`. The authored manual scenario packs a staged
+greeting library and inspects the result.
+
 ## Install an exact registry release
 
 An operator with a signed registry and a qualified client can select the

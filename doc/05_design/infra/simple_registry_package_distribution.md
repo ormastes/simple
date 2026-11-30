@@ -214,7 +214,7 @@ automatic address resolution and offline policy snapshots are separate
 integration work. Crash durability of the state record requires platform
 qualification.
 
-The first CLI entry is
+The exact install CLI entry is
 `simple pkg install @namespace/name@version --registry=ID --registry-binding=FILE --toolchain-version=FILE`.
 The binding and installed toolchain version manifest are explicit absolute
 operator inputs. The toolchain manifest provides the compiler ABI and package
@@ -385,6 +385,16 @@ guessing. Determinism fixes metadata order, per-entry PAX placement, path sort,
 uid/gid/time/modes, canonical SDN, gzip settings/headers/packer version. Volatile
 machine paths/times belong in non-identity diagnostics. Deterministic packing
 does not prove reproducible compiler binaries. Sign/notarize payloads before pack.
+
+The bounded CLI uses `simple pkg pack --plan=FILE --payload-root=DIR
+--output=FILE [--target=TRIPLE]`. A `simple-package-pack-plan/1` document
+contains the archive `descriptor` and an explicit `entries` array of
+relative paths and numeric permission modes. The packer checks the target
+against the descriptor, reads the declared regular files beneath the payload
+root, writes the descriptor and generated integrity table first, and
+publishes one new archive without replacing an existing file. The result
+includes its exact SHA-256 and byte length. This implementation has bounded
+buffers and uses USTAR regular members. Streaming and PAX remain rollout work.
 
 Extraction rejects absolute/traversing/NUL/ambiguous paths, duplicate destinations,
 Windows devices/alternate streams/case collisions, escaping links, device/special

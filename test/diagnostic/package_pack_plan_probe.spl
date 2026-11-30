@@ -1,0 +1,53 @@
+use app.pkg.pack.{_bind_package_pack_plan}
+use app.pkg.pack_cli.{parse_package_pack_arguments}
+use std.common.sdn.value.{SdnValue}
+
+fn main() -> i64:
+    val target = "x86_64-pc-windows-msvc"
+    val fixture = _probe_pack_record(target, [_probe_pack_entry("lib/greeting/greeting.spl", 420)])
+    match _bind_package_pack_plan(fixture, 3, target):
+        case Ok(plan):
+            if plan.identity.name != "@ormastes/greeting" or plan.variant.host != target or plan.inputs.len() != 1:
+                print "FAIL pack plan did not bind the example package and target"
+                return 1
+            if plan.inputs[0].path != "lib/greeting/greeting.spl" or plan.inputs[0].mode != 420:
+                print "FAIL pack plan changed the declared payload or mode"
+                return 1
+        case Err(reason):
+            print "FAIL valid pack plan: {reason}"
+            return 1
+    val rejected = [_bind_package_pack_plan(fixture, 2, target), _bind_package_pack_plan(fixture, 3, "aarch64-apple-darwin"),
+        _bind_package_pack_plan(_probe_pack_record(target, [_probe_pack_entry("Metadata/integrity.sdn", 420)]), 3, target),
+        _bind_package_pack_plan(_probe_pack_record(target, [_probe_pack_entry("../greeting.spl", 420)]), 3, target),
+        _bind_package_pack_plan(_probe_pack_record(target, [_probe_pack_entry("bin/greeting", 2048)]), 3, target)]
+    for verdict in rejected:
+        match verdict:
+            case Ok(_):
+                print "FAIL pack plan accepted an invalid target, count, path or mode"
+                return 1
+            case Err(_): ()
+    match parse_package_pack_arguments(["--plan=D:/fixture/pack.sdn", "--payload-root=D:/fixture/payload",
+            "--output=D:/fixture/greeting.spk", "--target=" + target]):
+        case Ok(options):
+            if options.target != target or options.output != "D:/fixture/greeting.spk":
+                print "FAIL pack CLI changed the target or output filename"
+                return 1
+        case Err(reason):
+            print "FAIL valid pack CLI arguments: {reason}"
+            return 1
+    print "PASS package pack plans bind descriptor, target, payload, mode and output while refusing dangerous entries"
+    0
+
+fn _probe_pack_record(target: text, entries: [SdnValue]) -> SdnValue:
+    val package = SdnValue.Dict({"schema": SdnValue.String("simple-package/1"), "registry": SdnValue.String("simple.official"),
+        "name": SdnValue.String("@ormastes/greeting"), "version": SdnValue.String("1.0.0"), "kind": SdnValue.String("library")})
+    val archive = SdnValue.Dict({"format": SdnValue.String("simple-spk-archive/1"), "container": SdnValue.String("tar"),
+        "compression": SdnValue.String("gzip")})
+    val descriptor = SdnValue.Dict({"package": package, "archive": archive,
+        "artifact": SdnValue.Dict({"role": SdnValue.String("distribution")}),
+        "platform": SdnValue.Dict({"host": SdnValue.String(target), "profile": SdnValue.String("release")}),
+        "compatibility": SdnValue.Dict({"package_epoch": SdnValue.Int(3)})})
+    SdnValue.Dict({"schema": SdnValue.String("simple-package-pack-plan/1"), "descriptor": descriptor, "entries": SdnValue.Array(entries)})
+
+fn _probe_pack_entry(path: text, mode: i64) -> SdnValue:
+    SdnValue.Dict({"path": SdnValue.String(path), "mode": SdnValue.Int(mode)})

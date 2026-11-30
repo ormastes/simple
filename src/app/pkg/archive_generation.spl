@@ -1,15 +1,15 @@
 # Publish a complete generation receipt without replacing an existing generation.
 use app.pkg.archive_stage.{StagedPackageArchive, _package_stage_bytes_equal}
 use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.archive_files.{publish_package_bytes_noreplace}
 use app.pkg.registry_install.{PackageRegistryInstallPlan}
 use app.pkg.registry_policy.{PackageInstallPolicyContext, require_registry_install_policy}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.sdn.value.{SdnValue}
-use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_remove}
-use std.nogc_sync_mut.io.file_ops.{StagedFileMode, file_delete, file_publish_noreplace, file_read_under_root_bytes,
-    file_write_bytes_under_root, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{StagedFileMode, file_read_under_root_bytes}
 
 pub struct PreparedPackageGeneration:
     generation: text
@@ -28,26 +28,13 @@ pub fn prepare_package_generation(stage: StagedPackageArchive, plan: PackageRegi
     val receipt = owned_parent + "/" + receipt_filename
     val bytes = text_to_bytes_linear(source)
     val digest = package_bytes_sha256(bytes)?
-    val published = _publish_package_generation_control(owned_parent, receipt_filename, bytes)?
+    val published = publish_package_bytes_noreplace(owned_parent, receipt_filename, bytes)?
     if not published:
         val existing = file_read_under_root_bytes(owned_parent, receipt_filename, bytes.len())?
         if not _package_stage_bytes_equal(bytes, existing):
             return Err("Conflicting package generation receipt: {receipt}")
     Ok(PreparedPackageGeneration(generation: generation, payload_root: stage.root, receipt_path: receipt,
         archive_sha256: stage.archive_sha256, receipt_sha256: digest))
-
-fn _publish_package_generation_control(owned_parent: text, filename: text, bytes: [u8]) -> Result<bool, text>:
-    val scratch = secure_temp_dir(owned_parent, ".simple-package-control-")?
-    if not file_write_bytes_under_root(scratch, "receipt.sdn", bytes):
-        return Err("Cannot stage package generation receipt: {scratch}")
-    val stored = file_read_under_root_bytes(scratch, "receipt.sdn", bytes.len())?
-    if not _package_stage_bytes_equal(bytes, stored):
-        return Err("Package generation receipt differs after staging: {scratch}")
-    val published = file_publish_noreplace(scratch + "/receipt.sdn", owned_parent + "/" + filename)?
-    if not published:
-        file_delete(scratch + "/receipt.sdn")
-    dir_remove(scratch, false)
-    Ok(published)
 
 fn _package_stage_generation(parent: text, staged: text) -> Result<text, text>:
     if parent == "":

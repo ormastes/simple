@@ -1,0 +1,116 @@
+# Deterministic archive creation from a declared, bounded payload closure.
+use app.pkg.archive.{PackageArchiveLimits, encode_package_archive}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorVariant, _validate_package_descriptor_identity, _validate_package_descriptor_variant}
+use app.pkg.archive_files.{publish_package_bytes_noreplace}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.archive_paths.{validate_archive_path, validate_package_archive_paths}
+use app.pkg.register.{validate_registration_package, validate_registration_registry_id}
+use app.pkg.release_sidecar.{_decode_release_variant, _release_integer, _release_mapping, _release_text}
+use app.pkg.version.{is_exact_package_semver}
+use std.common.archive.ustar.{UstarFile}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+use std.common.string_core.{str_to_lower}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes, file_read_under_root_bytes}
+use std.nogc_sync_mut.io.sffi_common.{is_absolute_path}
+use std.nogc_sync_mut.path.{basename, dirname}
+
+val PACKAGE_PACK_PLAN_LIMIT = 1048576
+
+struct PackagePackInput:
+    path: text
+    mode: i64
+
+struct PackagePackPlan:
+    identity: PackageDescriptorIdentity
+    variant: PackageDescriptorVariant
+    descriptor: text
+    inputs: [PackagePackInput]
+
+struct PackedPackageArchive:
+    sha256: text
+    length: i64
+    output: text
+
+fn pack_package_archive(plan_path: text, payload_root: text, output: text,
+        target: text, limits: PackageArchiveLimits) -> Result<PackedPackageArchive, text>:
+    if not is_absolute_path(plan_path) or not is_absolute_path(payload_root) or not is_absolute_path(output):
+        return Err("Package packing requires absolute plan, payload and output paths")
+    if not dir_is_real_no_follow(payload_root):
+        return Err("Package payload root must be an existing real directory")
+    val filename = basename(output)
+    if not output.ends_with(".spk"):
+        return Err("Package output must be a .spk file")
+    validate_archive_path(filename)?
+    val parent = dirname(output)
+    if not dir_is_real_no_follow(parent):
+        return Err("Package output parent must be an existing real directory")
+    val plan_bytes = file_read_regular_no_follow_bounded_bytes(plan_path, PACKAGE_PACK_PLAN_LIMIT)?
+    val plan = _decode_package_pack_plan(plan_bytes, limits.files, target)?
+    val files = _read_package_pack_payload(plan, payload_root, limits.expanded_bytes)?
+    val bytes = encode_package_archive(files, limits)?
+    val digest = package_bytes_sha256(bytes)?
+    if not publish_package_bytes_noreplace(parent, filename, bytes)?:
+        return Err("The package output already exists")
+    Ok(PackedPackageArchive(sha256: digest, length: bytes.len(), output: output))
+
+fn _decode_package_pack_plan(bytes: [u8], max_files: i64, target: text) -> Result<PackagePackPlan, text>:
+    val limits = SdnStrictLimitsV1(max_source_bytes: PACKAGE_PACK_PLAN_LIMIT, max_depth: 16,
+        max_nodes: 32768, max_rows: 0, max_cells: 0, max_columns: 0)
+    match sdn_parse_strict_bytes_v1(bytes, limits):
+        case Ok(document): _bind_package_pack_plan(document.value, max_files, target)
+        case Err(issue): Err("Invalid package pack plan ({issue.code}) at line {issue.line}: {issue.message}")
+
+fn _bind_package_pack_plan(record: SdnValue, max_files: i64, target: text) -> Result<PackagePackPlan, text>:
+    if _release_text(record, "schema")? != "simple-package-pack-plan/1":
+        return Err("Unsupported package pack plan schema")
+    val descriptor = _release_mapping(record, "descriptor")?
+    val package = _release_mapping(descriptor, "package")?
+    val identity = PackageDescriptorIdentity(registry: _release_text(package, "registry")?,
+        name: _release_text(package, "name")?, version: _release_text(package, "version")?,
+        kind: _release_text(package, "kind")?)
+    validate_registration_registry_id(identity.registry)?
+    validate_registration_package(identity.name)?
+    if not is_exact_package_semver(identity.version):
+        return Err("Package descriptor requires an exact semantic version")
+    val variant = _decode_release_variant(descriptor, identity.kind)?
+    if variant.package_epoch < 1 or (target != "" and variant.host != target):
+        return Err("Package descriptor target or compatibility epoch is invalid for this pack")
+    _validate_package_descriptor_identity(descriptor, identity)?
+    _validate_package_descriptor_variant(descriptor, identity.kind, variant)?
+    val encoded = sdn_encode_canonical(descriptor) + "\n"
+    if encoded.byte_len() > 65536:
+        return Err("Package descriptor exceeds its archive limit")
+    val entries = match record.get("entries"):
+        case Some(SdnValue.Array(values)): values
+        case _: return Err("Package pack plan requires an explicit entries list")
+    if entries.len() == 0 or entries.len() > 8192 or entries.len() + 2 > max_files:
+        return Err("Package pack plan has an invalid payload count")
+    var inputs: [PackagePackInput] = []
+    var paths: [UstarFile] = []
+    for entry in entries:
+        val path = _release_text(entry, "path")?
+        val mode = _release_integer(entry, "mode")?
+        val folded = str_to_lower(path)
+        if folded == "metadata" or folded.starts_with("metadata/") or mode > 511:
+            return Err("Invalid package entry path or permission mode")
+        inputs.push(PackagePackInput(path: path, mode: mode))
+        paths.push(UstarFile(path: path, mode: mode, data: []))
+    validate_package_archive_paths(paths)?
+    Ok(PackagePackPlan(identity: identity, variant: variant, descriptor: encoded, inputs: inputs))
+
+fn _read_package_pack_payload(plan: PackagePackPlan, payload_root: text, max_bytes: i64) -> Result<[UstarFile], text>:
+    val descriptor = text_to_bytes_linear(plan.descriptor)
+    var remaining = max_bytes - descriptor.len()
+    if remaining < 0:
+        return Err("Package descriptor exceeds the expanded archive budget")
+    var files = [UstarFile(path: "metadata/package.sdn", mode: 420, data: descriptor)]
+    for input in plan.inputs:
+        val bytes = file_read_under_root_bytes(payload_root, input.path, remaining)?
+        remaining = remaining - bytes.len()
+        files.push(UstarFile(path: input.path, mode: input.mode, data: bytes))
+    Ok(files)

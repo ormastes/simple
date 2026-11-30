@@ -443,6 +443,15 @@ candidate diagnostic separately matched the Simple emitter's exact record
 format. Shell preparation with a rebuilt client, namespace admission and a
 signed installation remain open.
 
+`pkg pack` now reads a bounded explicit pack plan and the declared regular
+files under the payload root. It emits the existing pure Simple USTAR and
+gzip format, computes the exact archive SHA-256 and publishes the archive
+without replacement. The Windows RC.71 diagnostic passed the typed plan
+and CLI argument cases. The real greeting payload is staged for an archive
+smoke, and the SSpec manual now includes pack, duplicate output refusal and
+inspection steps. The HTTPS install floor also handles a first run with no
+state file before trying the bounded read.
+
 ## Rollout and bounded verification
 
 1. Local controlled registry: real verified package install and pure algorithms.

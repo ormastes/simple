@@ -1,0 +1,57 @@
+use app.pkg.archive.{PackageArchiveLimits}
+use app.pkg.pack.{pack_package_archive}
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.log.{error}
+
+struct PackagePackArguments:
+    plan: text
+    root: text
+    output: text
+    target: text
+
+fn parse_package_pack_arguments(args: [text]) -> Result<PackagePackArguments, text>:
+    var plan = ""
+    var root = ""
+    var output = ""
+    var target = ""
+    for arg in args:
+        val equals = arg.index_of("=")
+        if equals < 1 or equals + 1 >= arg.len():
+            return Err("Package pack options require --name=value")
+        val option = arg.substring(0, equals)
+        val value = arg.substring(equals + 1)
+        if option == "--plan" and plan == "":
+            plan = value
+        elif option == "--payload-root" and root == "":
+            root = value
+        elif option == "--output" and output == "":
+            output = value
+        elif option == "--target" and target == "":
+            target = value
+        else:
+            return Err("Unknown or duplicate package pack option: {option}")
+    if plan == "" or root == "" or output == "":
+        return Err("Specify --plan=FILE, --payload-root=DIR and --output=FILE")
+    Ok(PackagePackArguments(plan: plan, root: root, output: output, target: target))
+
+fn run_package_pack_command(args: [text], as_json: bool) -> i64:
+    val options = match parse_package_pack_arguments(args):
+        case Ok(value): value
+        case Err(reason):
+            error("pkg", "pkg pack: {reason}")
+            return 1
+    val limits = PackageArchiveLimits(compressed_bytes: 16777216, expanded_bytes: 67108864, files: 8194)
+    val packed = match pack_package_archive(options.plan, options.root, options.output, options.target, limits):
+        case Ok(value): value
+        case Err(reason):
+            error("pkg", "pkg pack: {reason}")
+            return 1
+    if as_json:
+        print json_value_serialize(json_value_object_from([("status", JsonValue.Str("packed")),
+            ("sha256", JsonValue.Str(packed.sha256)), ("length", JsonValue.Int(packed.length)), ("output", JsonValue.Str(packed.output))]))
+    else:
+        print sdn_encode_canonical(SdnValue.Dict({"status": SdnValue.String("packed"), "sha256": SdnValue.String(packed.sha256),
+            "length": SdnValue.Int(packed.length), "output": SdnValue.String(packed.output)}))
+    0
