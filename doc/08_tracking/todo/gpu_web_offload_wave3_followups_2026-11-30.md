@@ -119,6 +119,19 @@ File: `tools/electron-shell/html_layout_compare_app.js`.
   - It ends with a keep/drop recommendation and the decision recorded by the
     owner.
 
+## 8. Compare app cannot run end to end (pre-existing lib bug)
+
+- `bin/simple run src/app/html_layout_compare/main.spl` exits 1 before any
+  render, with `error[SPL-PAT-001] ... pattern Some(_) expects Option<T>, found i64`.
+- The real site is
+  `src/lib/gc_async_mut/gpu/browser_engine/web_multi_script_engine.spl:521`:
+  `if val Some(a) = li` with `li = lhs.trim().to_i64()`, which is an `i64`.
+  The diagnostic misattributes it to the app's `main.spl`.
+- Reproduced identically with the base `a43a4621483` main.spl, so it is not
+  caused by the provenance gate.
+- Acceptance: `--suite all --compare-backends software,vulkan,cuda_vulkan`
+  reaches its `VERDICT:` line.
+
 ## Contract gaps the compare app reports as `not exercised` today
 
 These are needed from the engine2d/browser_engine owners (Wave 2 Lanes A/B):
@@ -130,6 +143,12 @@ These are needed from the engine2d/browser_engine owners (Wave 2 Lanes A/B):
 - The `.ui.sdn` path: `BrowserBackend` must expose its last `Engine2DReadback`,
   with `source`, `backend_handle` and `device_identity`, alongside
   `pixels_argb_u32()`.
+- A plain readback-result entry with images and the degraded retry:
+  `simple_web_layout_render_html_readback_engine2d_result_with_images(html, w, h, backend, images)`.
+  It must use `retry_degraded=true` and carry `render_degraded` and
+  `resolved_backend`. The `_engine2d_result_with_images` entry that the app
+  uses now runs with `retry_degraded=false`, where the old bare-pixel entry
+  used `true`.
 - Export `simple_web_layout_render_html_engine2d_result_with_images` and
   `simple_web_layout_render_html_readback_engine2d_result_at_time` from
   `simple_web_layout_engine2d_fast.spl`. They are `pub fn` and importable
