@@ -218,7 +218,8 @@ Re-measured each gate one at a time, exit code read directly:
 | `check-core-lib-purity.shs` | FAIL — 1631 scanned, 44 new, 2 stale (`compress/zstd.spl`, `ui/win_text_access.spl`) | FAIL — 1631 scanned, 44 new, **0 stale** (exit 1; `new` unchanged, so both removed rows were genuinely stale) |
 | `check-seed-extern-registry.shs` | FAIL — 2762 checked, 64 new, 168 stale (identical to 11-29 Linux) | unchanged — registration owner debt |
 | `check-rules-sdl.shs --group quick` | PASS — 10 gates checked | unchanged |
-| `check-bodyless-block-parity.shs`, `check-sffi-v2-authority.shs` | **not re-run** (native-build / 44-guard sweep; low-memory host) | — |
+| `check-sffi-v2-authority.shs` | `timeout 1500` -> rc 124: 35 of 44 guards started, 12 FAIL before the deadline (backend-exhaustiveness, bootstrap-main, bootstrap-probe-args, compiler-cache-lease, dashboard-remote-collector, dashboard-schedule-collector, engine-math2d, io [11 of 16 assertions], lint-cross-ref, play-session-store, portal-template, sffi-unsafe-backlog) | incomplete; Linux 11-29 gave 14 of 44 failed |
+| `check-bodyless-block-parity.shs`, `check-use-target-resolves.shs` | **not re-run** (native-build / full-tree scan) | — |
 
 Fixes (all advisory gates; no baseline absorbed new debt):
 
