@@ -28,6 +28,7 @@
 #   --keep DIR        object/work directory (default: mktemp under build/).
 #   --windows-file-fixtures  run native Windows file fixtures with the compiled objects.
 #   --windows-process-fixtures  run native Windows process fixtures with the compiled objects.
+#   --piped-observer-fixtures   run the C and Rust observer with the compiled objects.
 # Closure-strict check (on by default; --no-closure-strict disables):
 #   --closure-root F  a module linked into EVERY native closure (repeatable).
 #                     Default: src/lib/nogc_sync_mut/sffi/host.spl,
@@ -62,6 +63,7 @@ CLOSURE_STRICT=1
 CLOSURE_ROOTS=""
 WINDOWS_FILE_FIXTURES=0
 WINDOWS_PROCESS_FIXTURES=0
+PIPED_OBSERVER_FIXTURES=0
 
 die() { printf 'runtime-link-completeness: %s\n' "$1" >&2; exit 2; }
 
@@ -82,6 +84,7 @@ $2"; shift 2 ;;
         --no-closure-strict) CLOSURE_STRICT=0; shift ;;
         --windows-file-fixtures) WINDOWS_FILE_FIXTURES=1; shift ;;
         --windows-process-fixtures) WINDOWS_PROCESS_FIXTURES=1; shift ;;
+        --piped-observer-fixtures) PIPED_OBSERVER_FIXTURES=1; shift ;;
         -h|--help) sed -n "2,50p" "$0"; exit 0 ;;
         *) die "unknown argument: $1" ;;
     esac
@@ -122,6 +125,15 @@ fi
 . "$ROOT_DIR/scripts/lib/resolve-llvm-nm.shs"
 NM=$(resolve_llvm_nm) || die "llvm-nm not found (tried: NM env, llvm-nm, llvm-nm-NN, host-config llvm_root, llvm-mingw); install llvm (e.g. apt-get install llvm) or set NM=<path>"
 [ "$RESOLVE_ONLY" = 0 ] || { echo "llvm-nm: $NM"; exit 0; }
+if [ "$PIPED_OBSERVER_FIXTURES" = 1 ]; then
+    [ -z "$RUNTIME_LIB" ] || die "piped observer fixtures require configured runtime objects"
+    c_target=$("$CC" -dumpmachine) || die "could not resolve the observer C target"
+    case "$HOST_OS:$c_target" in
+        linux:x86_64-*-linux-gnu) observer_target=x86_64-unknown-linux-gnu ;;
+        windows:x86_64-*-windows-gnu|windows:x86_64-*-mingw32) observer_target=x86_64-pc-windows-gnu ;;
+        *) die "unsupported native piped observer target: $HOST_OS:$c_target" ;;
+    esac
+fi
 case "$("$CC" --version 2>&1 | head -1)" in
     *clang*) ;;
     *) die "C compiler must be clang (got: $CC)" ;;
@@ -225,6 +237,10 @@ hosted_win32"
             sed -n '1,5p' "$WORK_DIR/obj/$(printf '%s' "$name" | tr '/' '_').o.log" >&2
         done <"$WORK_DIR/compile.failed"
         die "runtime compile failed"
+    fi
+    if [ "$PIPED_OBSERVER_FIXTURES" = 1 ]; then
+        sh scripts/check/check-piped-observer-fixtures.shs "$WORK_DIR" "$CC" "$NM" "$observer_target" "$FLAGS" ||
+            die "native piped observer fixtures failed"
     fi
     if [ "$WINDOWS_FILE_FIXTURES" = 1 ]; then
         fixture_tmp=$(cygpath -aw "$WORK_DIR") || die "could not resolve the Windows fixture temp path"
