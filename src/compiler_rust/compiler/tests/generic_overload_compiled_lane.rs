@@ -82,3 +82,15 @@ fn wrong_owner_class_to_concrete_only_overloads_is_still_a_compile_error() {
     .expect_err("no concrete overload accepts qc's Thing");
     assert!(error.contains("select none of them"), "{error}");
 }
+
+#[test]
+fn array_argument_compiles_like_the_interpreter_or_demotes() {
+    // `f<T>(xs: [T])` beside `f<T>(v: T)`: the interpreter runs the `[T]`
+    // body (100) for an array. The compiled lane must agree or report the
+    // call (and demote); it must never pick the bare-`T` body (200).
+    let glib = "pub fn f<T>(xs: [T]) -> i64:\n    100\n\npub fn f<T>(v: T) -> i64:\n    200\n";
+    match lower(&[("glib.spl", glib)], "use glib.{f}\n\nfn main() -> i64:\n    f([1, 2])\n") {
+        Ok(mir_module) => assert_eq!(run_main(&mir_module), 100),
+        Err(error) => assert!(error.contains("select none of them"), "{error}"),
+    }
+}

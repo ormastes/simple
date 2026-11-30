@@ -29,7 +29,20 @@ pub fn kind(o: Other) -> i64:\n    2\n\n\
 pub fn kind2(o: Other) -> i64:\n    2\n\n\
 pub fn kind2<T>(value: T) -> i64:\n    1\n\n\
 pub fn pick<T>(value: T) -> i64:\n    1\n\n\
-pub fn pick(o: Other) -> i64:\n    2\n";
+pub fn pick(o: Other) -> i64:\n    2\n\n\
+pub fn bump<T>(mut v: T) -> i64:\n    v.n = v.n + 10\n    1\n\n\
+pub fn bump(o: Other) -> i64:\n    2\n";
+
+// Two generics (`[T]` and bare `T`) and a generic beside an untyped
+// definition, in both declaration orders.
+const GLIB1: &str = "pub fn f<T>(xs: [T]) -> i64:\n    100\n\npub fn f<T>(v: T) -> i64:\n    200\n\n\
+pub fn g(v) -> i64:\n    300\n\npub fn g<T>(v: T) -> i64:\n    400\n";
+const GLIB2: &str = "pub fn f<T>(v: T) -> i64:\n    200\n\npub fn f<T>(xs: [T]) -> i64:\n    100\n\n\
+pub fn g<T>(v: T) -> i64:\n    400\n\npub fn g(v) -> i64:\n    300\n";
+// Non-generic overload set in the bound module, plus another module's
+// same-named fn that is NOT imported.
+const LA: &str = "pub fn f(a: i64) -> i64:\n    1\n\npub fn f(x) -> i64:\n    2\n";
+const LB: &str = "pub fn f(s: text) -> i64:\n    3\n\npub fn other() -> i64:\n    0\n";
 
 // Same-named class in two modules, concrete overloads only (no type parameter).
 const QB: &str = "pub class Thing:\n    n: i64\n\npub fn show(n: i64) -> i64:\n    22\n\npub fn show(t: Thing) -> i64:\n    11\n";
@@ -45,6 +58,10 @@ fn run_program(main: &str) -> Result<i32, String> {
     fs::write(pkg.join("qb.spl"), QB).unwrap();
     fs::write(pkg.join("qc.spl"), QC).unwrap();
     fs::write(pkg.join("qg.spl"), QG).unwrap();
+    fs::write(pkg.join("glib1.spl"), GLIB1).unwrap();
+    fs::write(pkg.join("glib2.spl"), GLIB2).unwrap();
+    fs::write(pkg.join("la.spl"), LA).unwrap();
+    fs::write(pkg.join("lb.spl"), LB).unwrap();
     let main_path = pkg.join("main.spl");
     fs::write(&main_path, main).unwrap();
     interpreter::clear_module_cache();
@@ -205,4 +222,51 @@ fn wrong_owner_class_to_concrete_overloads_is_still_a_type_error() {
         matches!(&result, Err(e) if e.contains("selects none of the overloads")),
         "a wrong-owner class must still be rejected: {result:?}"
     );
+}
+
+#[test]
+fn two_generic_overloads_choose_by_shape_in_both_declaration_orders() {
+    // `[T]` keeps its array shape check: `f(5)` cannot run the `[T]` body,
+    // and an array prefers `[T]` (array score) over bare `T`.
+    for lib in ["glib1", "glib2"] {
+        let main = format!("use {lib}.{{f}}\n\nfn main() -> i64:\n    f(5) * 1000 + f([1, 2])\n");
+        assert_eq!(run_program(&main), Ok(200_100), "{lib}");
+    }
+}
+
+#[test]
+fn array_generic_parameter_rejects_a_non_array() {
+    // Only the `[T]` overload of `f` is a candidate shape for an array; an
+    // i64 goes to the bare `T` overload in either order.
+    for lib in ["glib1", "glib2"] {
+        let main = format!("use {lib}.{{f}}\n\nfn main() -> i64:\n    f(5)\n");
+        assert_eq!(run_program(&main), Ok(200), "{lib}");
+    }
+}
+
+#[test]
+fn untyped_definition_beats_a_generic_one_in_both_declaration_orders() {
+    // `g(v)` and `g<T>(v: T)` both score 0: the one with fewer type
+    // parameters wins, independent of declaration order.
+    for lib in ["glib1", "glib2"] {
+        let main = format!("use {lib}.{{g}}\n\nfn main() -> i64:\n    g(5)\n");
+        assert_eq!(run_program(&main), Ok(300), "{lib}");
+    }
+}
+
+#[test]
+fn import_binds_the_bound_modules_overload_set_for_non_generic_sets() {
+    // `la` declares `f(a: i64)` and `f(x)`; `lb`'s `f(s: text)` is loaded but
+    // NOT imported. `f("s")` runs la's `f(x)` (it used to fall through to the
+    // process-wide set and run lb's text body, 3).
+    let main = "use la.{f}\nuse lb.{other}\n\nfn main() -> i64:\n    f(\"s\") * 10 + f(7) + other()\n";
+    assert_eq!(run_program(main), Ok(21));
+}
+
+#[test]
+fn generic_overload_set_mut_param_writes_back_to_the_caller() {
+    let main = format!(
+        "use gen_lib.{{Other, bump}}\n\n{BOX}fn main() -> i64:\n    var b = Box(n: 3)\n    val r = bump(b)\n    b.n * 10 + r\n"
+    );
+    assert_eq!(run_program(&main), Ok(131));
 }

@@ -98,24 +98,34 @@ class-level type parameter is compared as a class name there as well.
 - A wrong-owner class offered only to concrete class-typed overloads is still
   a type error ("selects none of the overloads").
 
-## Fix (2026-12-01)
+## Fix (2026-12-01, revised after the Opus review)
 
 Interpreter (`src/compiler_rust/compiler/src/interpreter_call/mod.rs`):
 
-- `overload_score_in_scope`: a parameter whose type mentions one of the
-  candidate's own type parameters (`type_mentions_param`) accepts any value
-  with score 0, like an untyped one. A matching concrete overload still wins
-  (2 > 0).
+- `overload_score_in_scope` / new `generic_position_score`: a parameter whose
+  type mentions one of the candidate's own type parameters keeps its outer
+  shape check. Only the parameter itself is not compared as a class name.
+  - bare `T` (or `T<..>`): any value, score 0
+  - `[T]`: needs an array-like value, score 4 (the array score is kept)
+  - `Option<T>`, `Dict<K, V>`, etc.: the outer name must match, score 2
+  - other shapes (`T?`, tuples, fn types): accepted, score 1, as before
+  - A matching concrete overload still wins (2 > 0). `f<T>(xs: [T])` rejects
+    `f(5)`.
+- Tie rule (new `fewer_type_params`, in `select_overload` and
+  `best_declared`): on an exact score tie, the candidate with fewer type
+  parameters wins. So `g(v)` beats `g<T>(v: T)` in both declaration orders.
 - `import_bound_candidate` used to score only the FIRST declaration the
-  binding resolved to (`candidate_declared_by` is a `.find`). Once a generic
-  candidate scores, that would bind the generic whenever it was declared
-  first. It now ranks the bound module's whole overload set
-  (`declared_overload_set` + `select_overload`). `own_vs_import_bound` compares
-  the best of each side's set.
+  binding resolved to. It now ranks the bound module's whole overload set
+  (`best_declared`), scanning the call's existing overload list with no
+  per-call allocation. `own_vs_import_bound` compares the best candidate of
+  each side.
+- Behaviour change for NON-generic sets, pinned by a test: with
+  `la.f(a: i64)` and `la.f(x)`, `use la.{f}` + `f("s")` now runs la's `f(x)`
+  (2). It used to fall through to the process-wide set and run the
+  not-imported `lb.f(s: text)` (3).
 - `own_vs_import_bound` signature compare: a type-parameter position renders
-  as `_`, so own `fn f(v)` and imported `fn f<T>(v: T)` are the same signature
-  and the own definition keeps winning the tie. Without this, the newly
-  reachable 0-vs-0 tie would have been a new ambiguity error.
+  as `_`, so own `fn f(v)` and an imported `fn f<T>(v: T)` are the same
+  signature and the own definition keeps winning the tie.
 - `provable_class_rejection` is unchanged. A wrong-owner class offered only
   to concrete class-typed overloads is still E1003 "selects none of the
   overloads".
@@ -125,14 +135,28 @@ them" error comes from MIR, not from `select_flatten_call_candidate`. It is in
 the `private_dup_overloads` resolution at
 `src/compiler_rust/compiler/src/mir/lower/lowering_expr_call.rs`. A generic `T`
 parameter lowers to a registered `HirType::Any` id, not the `TypeId::ANY`
-constant, so the old rule (exact TypeId match, then unique arity) missed it.
-The new rule tries exact, then the unique candidate whose non-matching slots
-are all Any parameters, then unique arity. Only the parameter side is relaxed.
-An Any-typed argument still matches no concrete slot, so the wrong-owner
-concrete-only case still errors.
+constant.
 
-Still open: the static-method note above (class-level type parameters on a
-`Class__m` bare-name probe) is unchanged.
+The new rule:
+1. exact match;
+2. otherwise the unique candidate whose non-matching slots are all Any
+   parameters, taken ONLY when every other same-arity candidate provably
+   rejects the call (some position pairs a concrete class argument with a
+   different concrete class parameter);
+3. otherwise unique arity, else the error, and the module demotes.
+
+So `kind(Box)` compiles to the generic body, while `f([1, 2])` with
+`f<T>([T])` beside `f<T>(T)` still errors and demotes instead of compiling
+the bare-`T` body that the interpreter would not pick.
+
+Still open:
+- The static-method note above (class-level type parameters on a
+  `Class__m` bare-name probe) is unchanged.
+- Pre-existing, also on the pre-fix seeds: an Any-typed argument relayed
+  through an untyped parameter (`fn relay(v): kind(v)` called with an
+  `Other`) gives JIT=1 against interpreter=2. The MIR exact match pairs the
+  Any argument with the generic's Any slot, while the interpreter scores the
+  runtime `Other`. Probe: scratchpad `probes/a`. Not changed here.
 
 ## Evidence
 

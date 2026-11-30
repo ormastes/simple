@@ -207,6 +207,47 @@ fn value_matches_type(value: &Value, ty: &Type) -> bool {
     }
 }
 
+/// Score of `value` against a parameter type `ty` that mentions one of the
+/// candidate's own type parameters `params`, or `None` when the value's
+/// outer shape rejects it. The parameter itself matches anything; the shape
+/// around it is checked exactly as `value_matches_type` checks a concrete
+/// type, with the same per-shape scores as `overload_score_in_scope`:
+///  - bare `T` (or `T<..>`): any value, score 0;
+///  - `[E]`: an array-like value (first element checked against `E`), 4;
+///  - `Name<..>` (`Option<T>`, `Dict<K, V>`, ...): the outer name, 2;
+///  - anything else (`T?`, tuples, fn types): accepted, 1, as before.
+fn generic_position_score(value: &Value, ty: &Type, params: &[String]) -> Option<usize> {
+    match ty {
+        Type::Simple(name) | Type::Generic { name, .. } if params.iter().any(|p| p == name) => Some(0),
+        Type::Generic { name, .. } => value_type_matches_name(value, name).then_some(2),
+        Type::Array { element, .. } => {
+            let element_ok = |item: &Value| {
+                if type_mentions_param(element, params) {
+                    generic_position_score(item, element, params).is_some()
+                } else {
+                    value_matches_type(item, element)
+                }
+            };
+            let fits = match value {
+                Value::Array(items) => items.get_value(0).is_none_or(|item| element_ok(&item)),
+                Value::FrozenArray(items) => items.first().is_none_or(element_ok),
+                Value::ByteArray(_) | Value::FrozenByteArray(_) => true,
+                Value::Tuple(items) => items.iter().all(element_ok),
+                _ => false,
+            };
+            fits.then_some(4)
+        }
+        _ => Some(1),
+    }
+}
+
+/// Exact score tie between two candidates: the one with fewer type
+/// parameters is the more specific and wins (`g(v)` over `g<T>(v: T)`), so
+/// the choice never depends on declaration order.
+fn fewer_type_params(new: &FunctionDef, best: &FunctionDef) -> bool {
+    new.generic_params.len() < best.generic_params.len()
+}
+
 fn overload_score(func: &FunctionDef, values: &[Value]) -> Option<usize> {
     // A parameter type is spelled in the CANDIDATE's module: score an
     // owner-exact class instance (`__spl_flat_...`) through that scope.
@@ -248,14 +289,25 @@ fn overload_score_in_scope(func: &FunctionDef, values: &[Value]) -> Option<usize
         }
         if let Some(ty) = &param.ty {
             // A position spelled with one of the candidate's own type
-            // parameters (`T`, `Option<T>`, `[T]`, ...) accepts any value and
-            // ranks like an untyped one (score 0): a concrete overload that
-            // matches still wins, and the generic one is chosen otherwise.
-            // `value_matches_type` would compare `T` as a class name and
-            // reject every value, so the generic candidate never scored.
-            // Bug: interpreter_generic_overload_candidate_never_scores_2026-11-30.
+            // parameters keeps its outer shape check (`[T]` still needs an
+            // array, `Dict<K, V>` a Dict); only the parameter itself is not
+            // compared as a class name. A bare `T` accepts any value and
+            // ranks like an untyped one (score 0), so a concrete overload
+            // that matches still wins and the generic one is chosen
+            // otherwise. Bug: interpreter_generic_overload_candidate_never_scores_2026-11-30.
             if type_mentions_param(ty, &func.generic_params) {
-                continue;
+                match generic_position_score(value, ty, &func.generic_params) {
+                    Some(s) => {
+                        score += s;
+                        continue;
+                    }
+                    None => {
+                        if debug_overloads {
+                            println!("[overload]   -> no match (generic shape)");
+                        }
+                        return None;
+                    }
+                }
             }
             if !value_matches_type(value, ty) {
                 if debug_overloads {
@@ -552,6 +604,7 @@ fn import_bound_candidate(
     functions: &HashMap<String, Arc<FunctionDef>>,
     values: &[Value],
     named: bool,
+    pool: &[Arc<FunctionDef>],
 ) -> Result<Option<Arc<FunctionDef>>, CompileError> {
     // The loader records root imports under the same <entry> owner used
     // for root function declarations. Top-level execution has no active
@@ -562,7 +615,11 @@ fn import_bound_candidate(
     // The caller's own declaration is ONE of the visible definitions, not a
     // veto: when the module also imports `name`, the arguments choose
     // (`own_vs_import_bound`). Bug: seed_same_name_fn_binding_2026-11-27.
-    let own = candidate_declared_by(&current, name, functions);
+    let own = pool
+        .iter()
+        .chain(functions.get(name))
+        .find(|candidate| function_module_owner(candidate).is_some_and(|o| *o == *current))
+        .cloned();
     if debug_dupdispatch() {
         let b = crate::interpreter::owner_bindings(&current);
         eprintln!(
@@ -621,60 +678,80 @@ fn import_bound_candidate(
     // overloads of the name (`fn kind<T>(v: T)` beside `fn kind(o: Other)`):
     // the arguments choose among ALL of them. The resolved `target` is only
     // the first declaration found, so scoring it alone bound whichever one
-    // was registered first.
+    // was registered first. This also changes non-generic sets: with
+    // `la.f(a: i64)` and `la.f(x)`, `use la.{f}` + `f("s")` now runs la's
+    // `f(x)` instead of falling through to another module's `f(s: text)`.
+    // `pool` is the call's own overload list (no per-call allocation);
+    // only an aliased import (`use m.{f as g}`) looks its source name up.
     // Bug: interpreter_generic_overload_candidate_never_scores_2026-11-30.
-    let imports = declared_overload_set(&target, &source_name, functions);
+    let alias_pool;
+    let import_pool: &[Arc<FunctionDef>] = if source_name == name {
+        pool
+    } else {
+        alias_pool = all_candidates(&source_name, functions);
+        &alias_pool
+    };
     if let Some(own) = own {
-        let own_set = declared_overload_set(&own, name, functions);
-        return own_vs_import_bound(name, &own_set, &imports, values, named);
+        return own_vs_import_bound(name, &own, pool, &target, import_pool, values, named);
     }
     if debug_dupdispatch() {
         eprintln!(
-            "[dupdispatch] import-bound name={name} current={current} source_owner={source_owner} source_name={source_name} target_owner={:?} declared={}",
-            function_module_owner(&target),
-            imports.len()
+            "[dupdispatch] import-bound name={name} current={current} source_owner={source_owner} source_name={source_name} target_owner={:?}",
+            function_module_owner(&target)
         );
     }
-    Ok(select_overload(&imports, values))
+    Ok(best_declared(&target, import_pool, &|f| overload_score(f, values)).map(|(_, f)| f))
 }
 
-/// `first` and every other definition of `name` declared by `first`'s owning
-/// module, `first` leading (so it keeps winning an exact score tie). Just
-/// `first` when its owner is unknown.
-fn declared_overload_set(
+/// The best-scoring definition among `first` and every other definition in
+/// `pool` declared by `first`'s owning module (just `first` when its owner
+/// is unknown). Higher score wins; an exact tie goes to the candidate with
+/// fewer type parameters, then to the earlier one (`first` leads).
+fn best_declared(
     first: &Arc<FunctionDef>,
-    name: &str,
-    functions: &HashMap<String, Arc<FunctionDef>>,
-) -> Vec<Arc<FunctionDef>> {
-    let mut out = vec![Arc::clone(first)];
-    let Some(owner) = function_module_owner(first) else {
-        return out;
-    };
-    for candidate in all_candidates(name, functions) {
-        if function_module_owner(&candidate).is_some_and(|o| *o == *owner)
-            && !out.iter().any(|seen| Arc::ptr_eq(seen, &candidate))
-        {
-            out.push(candidate);
+    pool: &[Arc<FunctionDef>],
+    score: &dyn Fn(&FunctionDef) -> Option<usize>,
+) -> Option<(usize, Arc<FunctionDef>)> {
+    let mut best: Option<(usize, &Arc<FunctionDef>)> = score(first).map(|s| (s, first));
+    if let Some(owner) = function_module_owner(first) {
+        for candidate in pool {
+            if Arc::ptr_eq(candidate, first) || !function_module_owner(candidate).is_some_and(|o| *o == *owner) {
+                continue;
+            }
+            if let Some(s) = score(candidate) {
+                let better = match &best {
+                    None => true,
+                    Some((b, current)) => s > *b || (s == *b && fewer_type_params(candidate, current)),
+                };
+                if better {
+                    best = Some((s, candidate));
+                }
+            }
         }
     }
-    out
+    best.map(|(s, f)| (s, Arc::clone(f)))
 }
 
 /// The caller declares `name` AND imports another module's `name`: both are
 /// visible, so the arguments choose. Each side is that module's whole
-/// overload set, represented by its best-fitting definition. `Ok(None)` hands
-/// the call to the own-module-first selection (the own definition fits at
-/// least as well); `Ok(Some(import))` when only -- or best -- the import
-/// fits. Two distinct signatures that fit equally well are a compile error,
-/// the twin of the HIR lowerer's `select_flatten_call_candidate`.
+/// overload set (`best_declared`), represented by its best-fitting
+/// definition. `Ok(None)` hands the call to the own-module-first selection
+/// (the own definition fits at least as well); `Ok(Some(import))` when only
+/// -- or best -- the import fits. Two distinct signatures that fit equally
+/// well are a compile error, the twin of the HIR lowerer's
+/// `select_flatten_call_candidate`.
 fn own_vs_import_bound(
     name: &str,
-    own: &[Arc<FunctionDef>],
-    imports: &[Arc<FunctionDef>],
+    own: &Arc<FunctionDef>,
+    own_pool: &[Arc<FunctionDef>],
+    import: &Arc<FunctionDef>,
+    import_pool: &[Arc<FunctionDef>],
     values: &[Value],
     named: bool,
 ) -> Result<Option<Arc<FunctionDef>>, CompileError> {
-    if own.iter().any(|o| imports.iter().any(|i| Arc::ptr_eq(o, i))) {
+    if Arc::ptr_eq(own, import)
+        || function_module_owner(own).is_some_and(|o| function_module_owner(import).is_some_and(|i| i == o))
+    {
         return Ok(None);
     }
     // Named arguments do not rank (positional `values` misorder them): fit
@@ -688,22 +765,10 @@ fn own_vs_import_bound(
             overload_score(f, values)
         }
     };
-    // Highest score; the first declaration wins an exact tie.
-    let best = |set: &[Arc<FunctionDef>]| {
-        let mut best: Option<(usize, Arc<FunctionDef>)> = None;
-        for f in set {
-            if let Some(s) = score(f) {
-                if best.as_ref().is_none_or(|(b, _)| s > *b) {
-                    best = Some((s, Arc::clone(f)));
-                }
-            }
-        }
-        best
-    };
-    let Some((import_score, import)) = best(imports) else {
+    let Some((import_score, import)) = best_declared(import, import_pool, &score) else {
         return Ok(None);
     };
-    match best(own) {
+    match best_declared(own, own_pool, &score) {
         None => Ok(Some(import)),
         Some((own_score, _)) if own_score > import_score => Ok(None),
         Some((own_score, _)) if own_score < import_score => Ok(Some(import)),
@@ -988,8 +1053,12 @@ fn select_overload(candidates: &[Arc<FunctionDef>], values: &[Value]) -> Option<
                 // When module ownership is unknown for either candidate,
                 // `is_current_module_candidate` is false for both and this
                 // arm is a no-op, so untagged call sites are unaffected.
+                // Within the same module standing, the candidate with fewer
+                // type parameters wins (`g(v)` over `g<T>(v: T)`), so a
+                // generic/untyped tie does not depend on declaration order.
                 Some((best_score, best_func)) if *best_score == score => {
-                    if !is_current_module_candidate(best_func) && is_current_module_candidate(func) {
+                    let (best_cur, new_cur) = (is_current_module_candidate(best_func), is_current_module_candidate(func));
+                    if (!best_cur && new_cur) || (best_cur == new_cur && fewer_type_params(func, best_func)) {
                         best = Some((score, Arc::clone(func)));
                     }
                 }
@@ -1454,7 +1523,7 @@ fn evaluate_identifier_user_call(
             // An explicit `use m.{name}` in the calling module binds the
             // call to m's definition; only when no such binding resolves
             // does the historical score/tie selection below apply.
-            if let Some(func) = import_bound_candidate(name, functions, &evaluated_args, args.iter().any(|a| a.name.is_some()))? {
+            if let Some(func) = import_bound_candidate(name, functions, &evaluated_args, args.iter().any(|a| a.name.is_some()), &overloads)? {
                 // A glob import binds the name; it does not make it visible.
                 // Judge the definition the binding resolved to (its own
                 // name), not the call-site spelling.
