@@ -4,8 +4,9 @@ use std.scv.compile_source_inventory.*
 use std.scv.compile_snapshot.{ScvCompileSnapshotV1}
 use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1}
 use app.compiler_entrypoint.entry_closure_selection.{compiler_entry_closure_prepare_v1, compiler_entry_closure_select_v1}
-use compiler.driver.driver_build.native_entry_closure_receipt.{NativeEntryClosureBindingV1}
-use compiler.driver.driver_build.native_entry_closure_owner.{native_entry_closure_admit_v1}
+use compiler.driver.driver_build.native_entry_closure_receipt.{NativeEntryClosureBindingV1, native_entry_closure_publish_records_v1}
+use compiler.driver.driver_build.native_entry_closure_owner.{native_entry_closure_admit_v1,
+    NativeEntryClosureRequestV1, native_entry_closure_request_driver_inputs_v1}
 use std.io_runtime.{dir_create_all, file_write, getpid}
 use app.io.file_ops.{path_absolute}
 
@@ -32,6 +33,26 @@ fn staged_selection_fixture(label: text, source: text = "src/main.spl") -> (text
     (root, authority, binding)
 
 describe "staged closure preparation retains final physical authentication":
+    it "builds driver selection and visibility from the same authenticated inventory":
+        val (root, authority, binding) = staged_selection_fixture("driver-inputs")
+        val selected_path = authority.snapshot.snapshot_root + "/src/main.spl"
+        val prepared = compiler_entry_closure_prepare_v1(root, authority, binding, [selected_path])
+        expect(prepared.is_ok()).to_equal(true)
+        val receipt_path = root + "/selection.v1"
+        val receipt = native_entry_closure_publish_records_v1(receipt_path, prepared.unwrap())
+        expect(receipt.is_ok()).to_equal(true)
+        val request = NativeEntryClosureRequestV1(root, authority.snapshot,
+            authority.source_inventory_digest, authority.inventory_generation, binding,
+            receipt_path, receipt.unwrap())
+        val result = native_entry_closure_request_driver_inputs_v1(request, binding.policy_digest)
+        expect(result.is_ok()).to_equal(true)
+        val inputs = result.unwrap()
+        expect(inputs.selection.identities).to_equal(["src/main.spl"])
+        expect(inputs.visibility_inventory[selected_path]).to_equal(inputs.selection.digests[0])
+        expect(inputs.visibility_snapshot_selected[selected_path]).to_equal(inputs.selection.digests[0])
+        val rejected = native_entry_closure_request_driver_inputs_v1(request, sha256_text("changed-policy"))
+        expect(rejected.unwrap_err()).to_equal("entry-closure-policy-mismatch")
+
     it "admits a frozen source with a UTF-8 identity":
         val source = "src/한글.spl"
         val (root, authority, binding) = staged_selection_fixture("utf8", source)

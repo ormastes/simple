@@ -9,8 +9,6 @@ use compiler.common.cache.visibility_manifest_read_v1.{VisibilityManifestReadV1,
     VisibilityManifestEvidenceV1, visibility_manifest_reads_v1,
     visibility_manifest_roots_valid_v1, visibility_manifest_reads_prevalidated_v1}
 use compiler.common.driver_source_file.{source_file_with_manifest_evidence_v1}
-use compiler.driver.driver_build.native_entry_closure_owner.{native_entry_closure_visibility_maps_v1,
-    native_entry_closure_handoff_take_list_v1}
 # CompilerDriver phase-1 source loading.
 #
 # The main driver retains parsing, HIR, and later compilation phases.
@@ -71,7 +69,8 @@ use compiler.driver.driver_build.native_full_inventory_sources.{
     native_full_inventory_requires_cold_index_v1,
     native_cold_entry_snapshot_path_v1, native_cold_source_roots_snapshot_v1}
 use compiler.driver.driver_build.native_entry_closure_owner.{
-    NativeEntryClosureRequestV1, native_entry_closure_request_open_v1,
+    NativeEntryClosureRequestV1, native_entry_closure_request_driver_inputs_v1,
+    native_entry_closure_handoff_take_list_v1,
     native_entry_closure_request_source_roots_v1,
     native_entry_closure_request_snapshot_root_v1,
     native_entry_closure_request_snapshot_id_v1}
@@ -381,16 +380,17 @@ impl CompilerDriver:
         var visibility_resolver_index: DriverEntryResolverIndexV1? = None
         var preclosed_row_by_identity: Dict<text, i64> = {}
         # Array handoff, not `Option<Struct>`: binding a struct-payload optional
-        # across compiled Stage 2 frames caused SEGV in native_entry_closure_request_open_v1.
+        # across compiled Stage 2 frames caused SEGV while opening the request.
         if handoff_list.len() > 0:
             val request: NativeEntryClosureRequestV1 = handoff_list[0]
-            val selected = native_entry_closure_request_open_v1(
+            val opened = native_entry_closure_request_driver_inputs_v1(
                 request, library_mode_closure_digest_v1(self.ctx.environment_variant_policy_digest,
                     self.ctx.options.library_mode))
-            if selected.is_err():
-                self.ctx.add_error("preclosed source request rejected: " + selected.unwrap_err())
+            if opened.is_err():
+                self.ctx.add_error("preclosed source request rejected: " + opened.unwrap_err())
                 driver_entry_scan_cache_release()
                 return (self.ctx, false)
+            val inputs = opened.unwrap()
             match native_source_root_paths_v1(
                     native_entry_closure_request_source_roots_v1(request),
                     native_entry_closure_request_snapshot_root_v1(request)):
@@ -403,15 +403,10 @@ impl CompilerDriver:
                     self.ctx.add_error(reason)
                     driver_entry_scan_cache_release()
                     return (self.ctx, false)
-            admitted_preclosed = Some(selected.unwrap())
+            admitted_preclosed = Some(inputs.selection)
             preclosed_snapshot_root = native_entry_closure_request_snapshot_root_v1(request)
-            val manifest_maps = native_entry_closure_visibility_maps_v1(request)
-            if manifest_maps.is_err():
-                self.ctx.add_error(manifest_maps.unwrap_err())
-                driver_entry_scan_cache_release()
-                return (self.ctx, false)
-            visibility_inventory = manifest_maps.unwrap().0
-            visibility_snapshot_selected = manifest_maps.unwrap().1
+            visibility_inventory = inputs.visibility_inventory
+            visibility_snapshot_selected = inputs.visibility_snapshot_selected
             visibility_snapshot_id = native_entry_closure_request_snapshot_id_v1(request)
             val prepared_visibility_index = driver_entry_resolver_index_prepare_v1(
                 preclosed_snapshot_root, visibility_snapshot_id, visibility_inventory)
@@ -422,7 +417,7 @@ impl CompilerDriver:
             visibility_resolver_index = Some(prepared_visibility_index.unwrap())
             driver_inputs = []
             var selected_row = 0
-            for identity in selected.unwrap().identities:
+            for identity in inputs.selection.identities:
                 driver_inputs = driver_inputs.push(preclosed_snapshot_root + "/" + identity)
                 preclosed_row_by_identity[identity] = selected_row
                 selected_row = selected_row + 1
