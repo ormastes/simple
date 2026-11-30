@@ -215,17 +215,16 @@ pub fn native_entry_closure_request_driver_inputs_v1(request: NativeEntryClosure
     Ok(NativeEntryClosureDriverInputsV1(selected, maps.0, maps.1))
 
 # Process-local handoff from a CLI worker that already admitted the parent's
-# frozen request (app.io._CliCompile.native_build_closure_request_admit) to the
-# driver's compile-path `load_sources_impl`, which re-opens and re-verifies it.
-# Held in an array rather than a global optional struct payload (see the
-# nil-guard note in load_sources_impl). Take-once: a later compile in the same
-# process never inherits a consumed request.
+# frozen request to the driver. Prepared inputs never cross a process boundary.
+# The request and its authenticated inputs are consumed together.
 var _g_native_entry_closure_handoff: [NativeEntryClosureRequestV1] = []
+var _g_native_entry_closure_driver_inputs: [NativeEntryClosureDriverInputsV1] = []
 var _g_native_entry_closure_policy_collection: [EnvironmentVariantPolicyCollectionV1] = []
 var _g_native_entry_closure_library_policy: [LibraryModePolicyV1] = []
 
 pub fn native_entry_closure_handoff_clear_v1():
     _g_native_entry_closure_handoff = []
+    _g_native_entry_closure_driver_inputs = []
     _g_native_entry_closure_policy_collection = []
     _g_native_entry_closure_library_policy = []
 
@@ -242,6 +241,23 @@ pub fn native_entry_closure_handoff_install_capsule_v1(request: NativeEntryClosu
     _g_native_entry_closure_policy_collection = [collection]
     _g_native_entry_closure_library_policy = [library_policy]
     true
+
+pub fn native_entry_closure_handoff_prepare_v1(request: NativeEntryClosureRequestV1,
+        expected_policy_digest: text) -> Result<NativeEntryClosureSelectionV1, text>:
+    if _g_native_entry_closure_handoff.len() != 0:
+        return Err("entry-closure-handoff-already-installed")
+    val inputs = native_entry_closure_request_driver_inputs_v1(request, expected_policy_digest)?
+    _g_native_entry_closure_handoff = [request]
+    _g_native_entry_closure_driver_inputs = [inputs]
+    Ok(inputs.selection)
+
+pub fn native_entry_closure_handoff_prepare_capsule_v1(request: NativeEntryClosureRequestV1,
+        expected_policy_digest: text, collection: EnvironmentVariantPolicyCollectionV1,
+        library_policy: LibraryModePolicyV1) -> Result<NativeEntryClosureSelectionV1, text>:
+    val selection = native_entry_closure_handoff_prepare_v1(request, expected_policy_digest)?
+    _g_native_entry_closure_policy_collection = [collection]
+    _g_native_entry_closure_library_policy = [library_policy]
+    Ok(selection)
 
 pub fn native_entry_closure_handoff_peek_list_v1() -> [NativeEntryClosureRequestV1]:
     _g_native_entry_closure_handoff
@@ -275,16 +291,24 @@ pub fn native_entry_closure_handoff_library_policy_take_v1() -> LibraryModePolic
     Some(policy)
 
 pub fn native_entry_closure_handoff_take_list_v1() -> [NativeEntryClosureRequestV1]:
-    if _g_native_entry_closure_handoff.len() == 0: return []
     val out = _g_native_entry_closure_handoff
     _g_native_entry_closure_handoff = []
+    _g_native_entry_closure_driver_inputs = []
     out
 
+pub struct NativeEntryClosurePreparedHandoffV1:
+    requests: [NativeEntryClosureRequestV1]
+    inputs: [NativeEntryClosureDriverInputsV1]
+
+pub fn native_entry_closure_handoff_take_prepared_v1() -> NativeEntryClosurePreparedHandoffV1:
+    val inputs = _g_native_entry_closure_driver_inputs
+    val requests = native_entry_closure_handoff_take_list_v1()
+    NativeEntryClosurePreparedHandoffV1(requests, inputs)
+
 pub fn native_entry_closure_handoff_take_v1() -> NativeEntryClosureRequestV1?:
-    if _g_native_entry_closure_handoff.len() == 0: return None
-    val request = _g_native_entry_closure_handoff[0]
-    _g_native_entry_closure_handoff = []
-    Some(request)
+    val requests = native_entry_closure_handoff_take_list_v1()
+    if requests.len() == 0: return None
+    Some(requests[0])
 
 # Called after request admission. Reopen the pinned generation, never CURRENT,
 # and verify the snapshot before producing a complete absence universe.
