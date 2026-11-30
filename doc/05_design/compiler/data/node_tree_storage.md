@@ -430,18 +430,44 @@ still `TODO(node-attr-pointer-layouts)` in `attribute_schema_v1.spl`) and the
 `.sprof` -> static selection -> runtime switch join wait on it, per the owner
 decision of 2026-11-28 (measure native before applying more attributes).
 
-**PENDING, not accepted: off-path peak RSS of the collection sites.** With
-`SIMPLE_COLLECTION_POLICY_SDN` unset, peak RSS is +9 MB on a MIR lowering probe
-(1312-1313 MB -> 1321-1325 MB) and +14 MB on loading the driver closure
-(2009-2010 MB -> 2024 MB). CPU time is unchanged inside noise. The cost is module
-load only: on this seed `use lazy` does not defer loading (importing the policy
-chain on the base tree costs +18 MB plain and +17 MB lazy). The sites import
-`collection_site_alt_v1` and the latch with `use lazy`, and
-`CompilerDriver.create` reaches the latch only when the variable is set, so the
-cost goes away once the seed honours lazy imports. The owner keeps `AdaptiveMap`
-at these sites and does not accept the RSS as final: it stays pending on the seed
-fix, which is owned by the
-`use-lazy` lane; re-measure both probes when it lands.
+**Off-path peak RSS of the collection sites: resolved by the seed `use lazy` fix
+(#12957).** On the 28f seed, which loaded `use lazy` modules eagerly, the sites
+cost +9 MB on a MIR lowering probe (1312-1313 MB -> 1321-1325 MB) and +14 MB on
+loading the driver closure (2009-2010 MB -> 2024 MB) with
+`SIMPLE_COLLECTION_POLICY_SDN` unset. Re-measured on the lazy-deferring seed
+`simple-local-20261130-lazy5` against base `9d5986d4d96`, same fixtures, base and
+lane alternated, peak working set:
+
+| probe | pair | base | lane | delta |
+|---|---|---|---|---|
+| MIR lowering (`p7_mir_off.spl`) | 1 | 1295.3 MB | 1297.9 MB | +2.6 MB |
+| MIR lowering | 2 | 1296.6 MB | 1297.2 MB | +0.6 MB |
+| MIR lowering | 3 | 1294.9 MB | 1296.9 MB | +2.0 MB |
+| driver closure (`CompilerDriver.create`) | 1 | 2022.0 MB | 1994.3 MB | -27.7 MB |
+| driver closure | 2 | 2021.0 MB | 1997.5 MB | -23.5 MB |
+
+MIR output is identical on every run (24 functions, 40814 bytes, same hash, 0
+errors). The MIR residue is within 1-3 MB; the driver closure is lower on the
+lane, not higher. `AdaptiveMap` stays at these sites. The box ran another
+session's 22 GB native build during these runs, so Windows may have trimmed
+working sets; treat single-MB differences as noise.
+
+**Known seed perf issue (being fixed in a separate lane): the arg-once seed change
+costs about 18x CPU on interpreter runs.** Base `9d5986d4d96`, MIR probe, one run
+per seed, same box (CPU load 21 %, about 42 GB free, 13-14 `simple` processes):
+
+| seed | contains | CPU | wall | peak RSS |
+|---|---|---|---|---|
+| `simple-local-20261128f` | neither change | 61 s | 69 s | 1319.7 MB |
+| `simple-local-20261130-argonce3` | arg-once (#12941) | 1082 s | 1104 s | 1295.6 MB |
+| `simple-local-20261130-lazy5` | arg-once + use-lazy (#12957) | 541-1063 s | 550-1077 s | 1294.9-1296.6 MB |
+
+The probe body itself is unchanged (HIR 12 s, MIR 5 s on every seed); the extra
+time is outside it. The use-lazy-only seed was not run, because the bisect
+stopped once arg-once was clearly the cause. Whether `argonce3` carries any other
+seed commit after 28f is not checked. The driver probe went from 78 s to 36-60
+min per run on lazy5, and run times grew through the session, so the CPU numbers
+in the tables above are not comparable across rows.
 
 **Selected-site cost, interpreter lane (after the rework).** Microseconds per
 operation, 8 and 300 entries, i64 keys / text keys, over three runs (one before
