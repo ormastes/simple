@@ -77,11 +77,11 @@ separators or `..` and equal comparisons are rejected without publishing.
 - The rest of `app.test.chrome_component_renderer_parity` (runner, manifest,
   cache, report, ...) is still missing; sibling specs there do not run yet.
 - html catalog at 1x vs Chrome GPU (2026-11-30): Simple cpu_simd now equals
-  Chrome no-GPU within tol 8 (2 px). What remains vs Chrome GPU (186 px) is
-  Chrome's own GPU/CPU difference: rounded corners, shadow and the list bullet
-  (59 px), plus LCD stem pixels where Simple is one LCD16 step from Chrome CPU
-  and Chrome GPU's float blend is 3-5 off CPU (127 px). Read a Chrome GPU-vs-
-  no-GPU diff before attributing a 1x mismatch to Simple.
+  Chrome no-GPU within tol 8 (2 px). Of the 186 px left vs Chrome GPU, 59
+  (rounded corners, shadow, list bullet) also differ between Chrome GPU and
+  no-GPU. The other 127 are Simple's: LCD stem pixels one LCD16 step (7
+  levels) from Chrome CPU, where Chrome CPU is only 3-5 off GPU. Cause not
+  located yet (preblend for non-black text vs raster at that glyph/phase).
 - A glyph quad crossing the surface edge must be clipped before the LCD
   composite: an off-surface readback is 0x00000000 and reads as translucent
   (engine_lcd_text_surface_edge_spec). The Vulkan font kernel
