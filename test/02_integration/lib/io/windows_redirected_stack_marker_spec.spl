@@ -1,0 +1,82 @@
+# @platform: windows
+# Fresh redirected children omit a process-local
+# trampoline marker while retaining control values and restoring the parent.
+# Missing PowerShell, inability to seed an empty-present key, or failed owner
+# setup is an explicit Windows test failure, never a skip or fabricated pass.
+# Run only as an isolated process: this regression temporarily seeds its own
+# environment, restores it before assertions, and never mutates a shared runner.
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.env_ops.{env_set, env_unset, env_vars}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_redirected, process_wait}
+use std.nogc_sync_mut.io.file_ops.{file_read_text, file_delete}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+
+fn boundary_probe(key: text, value: text, label: text):
+    val original = env_vars()
+    expect(original != nil).to_equal(true)
+    var saved_marker: [(text, text)] = []
+    var saved_control: [(text, text)] = []
+    for (name, item) in original ?? []:
+        if name.lower() == "_simple_stack_set":
+            saved_marker = saved_marker.push((name, item))
+        if name.lower() == "simple_stack_boundary_control":
+            saved_control = saved_control.push((name, item))
+    val seeded = env_set(key, value)
+    val controlled = env_set("SIMPLE_STACK_BOUNDARY_CONTROL", "preserved")
+    var present_before = false
+    for (name, item) in env_vars() ?? []:
+        if name.lower() == "_simple_stack_set" and item == value:
+            present_before = true
+    dir_create_all(".simple/test/stack-child-env/capture")
+    val output = ".simple/test/stack-child-env/capture/" + label + ".out"
+    val error = ".simple/test/stack-child-env/capture/" + label + ".err"
+    val script = r"$keys = @([Environment]::GetEnvironmentVariables('Process').Keys); if (@($keys | Where-Object { [string]::Equals([string]$_, '_SIMPLE_STACK_SET', [StringComparison]::OrdinalIgnoreCase) }).Count -ne 0) { exit 41 }; if ([Environment]::GetEnvironmentVariable('SIMPLE_STACK_BOUNDARY_CONTROL', 'Process') -ne 'preserved') { exit 42 }; [Console]::Write('STACK_CHILD_ENV_OK'); exit 0"
+    val token = process_spawn_redirected("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], output, error, 30000, 65536)
+    var code: i64 = -1
+    if token >= 0:
+        code = process_wait(token, 60000)
+    val captured = file_read_text(output)
+    var intact = false
+    for (name, item) in env_vars() ?? []:
+        if name.lower() == "_simple_stack_set" and item == value:
+            intact = true
+    var restored = env_unset(key)
+    for (name, item) in saved_marker:
+        restored = env_set(name, item) and restored
+    restored = env_unset("SIMPLE_STACK_BOUNDARY_CONTROL") and restored
+    for (name, item) in saved_control:
+        restored = env_set(name, item) and restored
+    var restored_marker_count: i64 = 0
+    var restored_control_count: i64 = 0
+    for (name, item) in env_vars() ?? []:
+        if name.lower() == "_simple_stack_set":
+            restored_marker_count = restored_marker_count + 1
+            var matched = false
+            for (saved_name, saved_value) in saved_marker:
+                if name.lower() == saved_name.lower() and item == saved_value:
+                    matched = true
+            restored = restored and matched
+        if name.lower() == "simple_stack_boundary_control":
+            restored_control_count = restored_control_count + 1
+            var matched_control = false
+            for (saved_name, saved_value) in saved_control:
+                if name.lower() == saved_name.lower() and item == saved_value:
+                    matched_control = true
+            restored = restored and matched_control
+    restored = restored and restored_marker_count == saved_marker.len()
+    restored = restored and restored_control_count == saved_control.len()
+    file_delete(output)
+    file_delete(error)
+    expect(seeded and controlled and present_before).to_equal(true)
+    expect(restored and intact).to_equal(true)
+    expect(token >= 0).to_equal(true)
+    expect(code).to_equal(0)
+    expect(captured).to_equal("STACK_CHILD_ENV_OK")
+
+describe "Windows redirected child process-local stack marker":
+    it "omits a nonempty canonical marker and retains its parent value":
+        boundary_probe("_SIMPLE_STACK_SET", "parent-only", "canonical")
+    it "omits a mixed-case marker and retains its parent value":
+        boundary_probe("_SiMpLe_StAcK_SeT", "mixed-parent", "mixed")
+    it "omits an explicitly empty marker without treating it as absent":
+        boundary_probe("_SIMPLE_STACK_SET", "", "empty")
