@@ -739,6 +739,19 @@ the registered integer unbox dispatch for a tagged handle. The qualification
 found and corrected a private-module import and missing interpreter dispatch.
 The signed native HTTPS install fixture remains the end-to-end evidence gate.
 
+The full package CLI linked natively for `x86_64-pc-windows-msvc` from the
+Windows streaming diagnostic overlay `75a245afa38`. The binary SHA-256 was
+`36d43b25ec769c7f8d2d92cc3c5c7fddba66db3111d7fa6a15af7af6cc875f47`.
+It activated a signed offline archive, matched the installed source bytes and
+retained the active pointer bytes and write time on a repeat install. Online
+qualification uses the signed 4.2 MB fixture and a trusted loopback certificate.
+
+`pkg publish --prepare-submission` prepares a canonical release request from the
+validated local archive and sidecar. The RC.71 source probe reached the command's
+structured rejection when its no-follow binary-read ABI returned `nil`. Request
+creation, idempotent retry and conflicting output still require the native
+publication fixture at the source revision containing this command.
+
 ## SimpleOS credential compatibility
 
 The legacy SimpleOS registry compares complete records from its existing
