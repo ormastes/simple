@@ -76,6 +76,19 @@ separators or `..` and equal comparisons are rejected without publishing.
   real).
 - The rest of `app.test.chrome_component_renderer_parity` (runner, manifest,
   cache, report, ...) is still missing; sibling specs there do not run yet.
+- html catalog at 1x vs Chrome GPU (2026-11-30): Simple cpu_simd now equals
+  Chrome no-GPU within tol 8 (2 px). What remains vs Chrome GPU (186 px) is
+  Chrome's own GPU/CPU difference: rounded corners, shadow and the list bullet
+  (59 px), plus LCD stem pixels where Simple is one LCD16 step from Chrome CPU
+  and Chrome GPU's float blend is 3-5 off CPU (127 px). Read a Chrome GPU-vs-
+  no-GPU diff before attributing a 1x mismatch to Simple.
+- A glyph quad crossing the surface edge must be clipped before the LCD
+  composite: an off-surface readback is 0x00000000 and reads as translucent
+  (engine_lcd_text_surface_edge_spec). The Vulkan font kernel
+  (`shaders/font_atlas_batch.comp`, quad-level gate) still drops such quads to
+  gray.
+- Mid-line pen origins are LayoutUnit sums; milli-px carries drift about half a
+  milli per item unless snapped (inline_pen_origin_layout_unit_drift_chrome159_spec).
 
 ## Pixel-compare resolution rule (owner, 2026-11-15)
 
