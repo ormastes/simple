@@ -190,6 +190,24 @@ fn engine2d_injected_create_fault(canon: text) -> bool:
     val raw = engine2d_env_get("SIMPLE_2D_CREATE_FAULT") ?? ""
     raw != "" and backend_canonical_name(raw) == canon
 
+# Device refusals already reported by this process, keyed "backend|reason".
+# A demoted lane is asked for again every frame (the web fast path discards a
+# demoted engine and recreates it, so a recovered device is picked up), so the
+# refusal line is printed on the first occurrence of each (backend, reason)
+# only. Process-local log de-duplication, written from the engine-create path
+# only; it holds no lock and guards no data. Bounded: past the cap every
+# refusal prints again, so visibility is never lost.
+var _engine2d_refusals_reported: [text] = []
+val _ENGINE2D_REFUSALS_REPORTED_MAX: i64 = 64
+
+fn _engine2d_refusal_first_report(backend_name: text, reason: text) -> bool:
+    val key = backend_name + "|" + reason
+    if _engine2d_refusals_reported.contains(key):
+        return false
+    if _engine2d_refusals_reported.len() < _ENGINE2D_REFUSALS_REPORTED_MAX:
+        _engine2d_refusals_reported.push(key)
+    true
+
 fn engine2d_platform_allows_hosted_gpu_probes(platform: text) -> bool:
     """Whether a runtime platform identity can use hosted GPU services.
 
@@ -1697,8 +1715,10 @@ class Engine2D with DrawIrRenderTarget:
                 return eng
             Err(create_error):
                 # The demotion stays visible: the caller sees a cpu engine, and
-                # this line says why the requested backend was refused.
-                print "[engine2d] backend {backend_name} unavailable, using cpu: {create_error}"
+                # this line says why the requested backend was refused (once
+                # per backend and reason per process).
+                if _engine2d_refusal_first_report(backend_name, create_error):
+                    print "[engine2d] backend {backend_name} unavailable, using cpu: {create_error}"
 
         # Fallback: CPU backend always succeeds
         match Engine2D.create_requested_backend(width, height, "cpu"):
