@@ -65,6 +65,49 @@ def verify_asset(metadata, asset):
     require(metadata.get("id") == identity and metadata.get("name") == name and metadata.get("size") == size and metadata.get("digest") == "sha256:" + sha and metadata.get("state") == "uploaded", "fixed published asset identity changed")
 
 
+def resolve_git_bash(selected_git):
+    require(selected_git is not None, "selected native Git is unavailable")
+    git = Path(selected_git)
+    require(git.is_absolute() and git.name.casefold() == "git.exe" and git.is_file() and not git.is_symlink(), "selected native Git image is invalid")
+    git = git.resolve(strict=True)
+    if git.parent.name.casefold() == "bin" and git.parent.parent.name.casefold() == "mingw64":
+        root = git.parent.parent.parent
+    else:
+        require(git.parent.name.casefold() in ("bin", "cmd"), "selected Git has no supported Git-for-Windows layout")
+        root = git.parent.parent
+    images = {"git": git, "bash": root / "bin/bash.exe", "runtime_bash": root / "usr/bin/bash.exe",
+              "sh": root / "usr/bin/sh.exe", "cygpath": root / "usr/bin/cygpath.exe", "msys_dll": root / "usr/bin/msys-2.0.dll"}
+    for path in images.values():
+        require(path.is_file() and not path.is_symlink() and not path.is_junction() and path.resolve().is_relative_to(root), "selected Git MSYS image missing/escaping: " + str(path))
+    return root, images
+
+
+def validate_git_bash_probe(output, root, cygpath):
+    fields = {}
+    for line in output.decode("utf-8").splitlines():
+        name, separator, value = line.partition("=")
+        require(separator and name not in fields, "invalid Git Bash probe record")
+        fields[name] = value
+    require(set(fields) == {"family", "root", "cygpath"} and re.fullmatch(r"(?:MINGW(?:32|64)|MSYS)_NT-.+", fields["family"]), "selected Bash is not the required MSYS shell; WSL is unsupported")
+    reported = Path(fields["cygpath"])
+    if reported.suffix.casefold() != ".exe":
+        reported = reported.with_name(reported.name + ".exe")
+    require(Path(fields["root"]).resolve(strict=True) == root and reported.resolve(strict=True) == cygpath, "selected Bash/cygpath belong to a different Git installation")
+
+
+def verify_shell_images(images, expected):
+    require(all(digest(path) == expected[name] for name, path in images.items()), "selected Git/MSYS images changed")
+
+
+def git_bash_argv(images, *arguments):
+    return [str(images["bash"]), "--noprofile", "--norc", *arguments]
+
+
+def git_shell_overrides(root, ambient_path):
+    prefix = (root / "usr/bin").as_posix() + ";" + (root / "bin").as_posix()
+    return {"PATH": prefix + ";" + ambient_path, "BASH_ENV": "", "ENV": ""}
+
+
 def safe_name(name, seen):
     parts = name.rstrip("/").split("/")
     devices = {"con", "prn", "aux", "nul", *("com" + str(n) for n in range(1, 10)), *("lpt" + str(n) for n in range(1, 10))}
@@ -243,6 +286,19 @@ def execute(checkout, evidence):
     downloads = private / "downloads"
     downloads.mkdir()
     jobs = Jobs(checkout, evidence)
+    git_root, git_images = resolve_git_bash(shutil.which("git"))
+    git_hashes = {name: digest(path) for name, path in git_images.items()}
+    git_path = (git_root / "usr/bin").as_posix() + ";" + (git_root / "bin").as_posix()
+    shell_overrides = git_shell_overrides(git_root, os.environ.get("PATH", ""))
+    probe = r'''set -eu
+printf 'family=%s\n' "$(uname -s)"
+printf 'root=%s\n' "$(cygpath -m /)"
+printf 'cygpath=%s\n' "$(cygpath -m "$(command -v cygpath)")"
+'''
+    output = jobs.run("git-bash-probe", git_bash_argv(git_images, "-c", probe), 30, host_overrides=shell_overrides)
+    validate_git_bash_probe(output, git_root, git_images["cygpath"])
+    verify_shell_images(git_images, git_hashes)
+    record(evidence / "git-shell.sdn", {"schema": "rc71-selected-git-bash-v1", "git_root": str(git_root), "probe_log_sha256": digest(evidence / "git-bash-probe/output.log"), "startup_hooks": "BASH_ENV and ENV cleared; no profile/rc", "fallback": "none; no bare Bash/WSL", **{name + "_path": str(path) for name, path in git_images.items()}, **{name + "_sha256": sha for name, sha in git_hashes.items()}})
     # The canonical Windows runner environment supplies the actual MSVC SDK.
     vc, win = Path(os.environ.get("VCToolsInstallDir", "")), Path(os.environ.get("WindowsSdkDir", ""))
     version = os.environ.get("WindowsSDKVersion", "").strip("/\\")
@@ -275,7 +331,9 @@ def execute(checkout, evidence):
     setup_source = setup.read_text()
     require('LLVM_MINGW_PIN_VERSION="20260922"' in setup_source and 'LLVM_MINGW_PIN_SHA256="' + SDK_SHA + '"' in setup_source, "canonical MinGW installer pin changed")
     install = 'set -eu; export SIMPLE_TOOLCHAINS_ROOT="$(cygpath -u "$DIAG_TOOLCHAINS_ROOT")"; sh scripts/setup/bootstrap-prereqs.shs install-llvm-mingw'
-    jobs.run("mingw-install", ["bash", "--noprofile", "--norc", "-c", install], 600, host_overrides={"DIAG_TOOLCHAINS_ROOT": str(private / "toolchains"), "SIMPLE_WINDOWS_ABI": "gnu"})
+    verify_shell_images(git_images, git_hashes)
+    jobs.run("mingw-install", git_bash_argv(git_images, "-c", install), 600, host_overrides={**shell_overrides, "DIAG_TOOLCHAINS_ROOT": str(private / "toolchains"), "SIMPLE_WINDOWS_ABI": "gnu"})
+    verify_shell_images(git_images, git_hashes)
     sdk = private / "toolchains" / SDK
     verify_sdk_zip(private / "toolchains/downloads" / (SDK + ".zip"), sdk)
     target_version = jobs.run("target-clang-version", [str(sdk / "bin/clang.exe"), "--version"], 30)
@@ -316,6 +374,7 @@ def execute(checkout, evidence):
     temp = private / "tmp"
     temp.mkdir()
     environment = native_environment(package, binary, host, sdk, temp)
+    environment["PATH"] = (host / "bin").as_posix() + ";" + (sdk / "bin").as_posix() + ";" + git_path + ";C:/Windows/System32;C:/Windows"
     # Run the unchanged canonical transition inside the Job. Formal Stage4 and
     # runtime-archive variables are deliberately absent, as its owner requires.
     transition = checkout / "scripts/setup/windows-msvc-to-mingw-target-env.shs"
@@ -325,9 +384,11 @@ def execute(checkout, evidence):
     outputs = evidence / "outputs"
     outputs.mkdir()
     common = ["--backend", "llvm", "--target", "x86_64-pc-windows-gnu", "--runtime-bundle", "core-c-bootstrap", "--mode", "one-binary", "--threads", "1"]
-    shell = ["bash", "--noprofile", "--norc", script.as_posix()]
+    shell = git_bash_argv(git_images, script.as_posix())
     hello_output = outputs / "hello.exe"
+    verify_shell_images(git_images, git_hashes)
     jobs.run("hello-compile", shell + [hello.as_posix(), *common, "--cache-dir", str(private / "hello-cache"), "--output", str(hello_output)], 600, package, environment)
+    verify_shell_images(git_images, git_hashes)
     require(hello_output.is_file(), "Hello compiler emitted no output")
     hello_hash = digest(hello_output)
     inspect_output(jobs, "hello-pe-imports", hello_output, sdk)
@@ -341,7 +402,9 @@ def execute(checkout, evidence):
     tool = outputs / "t32_cli.exe"
     roots = ["src/compiler", "src/app", "src/lib", "examples/10_tooling/trace32_tools", str(Path(ENTRY).parent)]
     args = [part for source in roots for part in ("--source", source)]
+    verify_shell_images(git_images, git_hashes)
     jobs.run("t32-cli-compile", shell + args + ["--entry-closure", "--entry", ENTRY, *common, "--cache-dir", str(private / "t32-cache"), "--output", str(tool)], 1800, package, environment)
+    verify_shell_images(git_images, git_hashes)
     require(tool.is_file(), "T32CLI compiler emitted no output")
     tool_hash = digest(tool)
     inspect_output(jobs, "t32-cli-pe-imports", tool, sdk)

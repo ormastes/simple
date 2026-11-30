@@ -1,4 +1,5 @@
 import importlib.util
+import ast
 import io
 import json
 from pathlib import Path
@@ -67,6 +68,91 @@ class DiagnosticBoundaries(unittest.TestCase):
         for name in ("producer_only", "single_unit_diagnostic"):
             with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, name):
                 owner.validate_mode(dict(wire, **{name: True}), "workflow_dispatch")
+
+    def git_fixture(self, root):
+        paths = ("bin/git.exe", "cmd/git.exe", "mingw64/bin/git.exe", "bin/bash.exe", "usr/bin/bash.exe",
+                 "usr/bin/sh.exe", "usr/bin/cygpath.exe", "usr/bin/msys-2.0.dll")
+        for name in paths:
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"checker image fixture only; NEVER executed")
+
+    def test_selected_git_layouts_share_absolute_bash_and_clear_startup_hooks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "Git"
+            self.git_fixture(root)
+            for relative in ("bin/git.exe", "cmd/git.exe", "mingw64/bin/git.exe"):
+                observed, images = owner.resolve_git_bash(root / relative)
+                self.assertEqual(observed, root.resolve())
+                install = owner.git_bash_argv(images, "-c", "fixture-install-not-executed")
+                compile_argv = owner.git_bash_argv(images, "fixture-compile-not-executed.sh")
+                self.assertEqual(install[0], str(root / "bin/bash.exe"))
+                self.assertEqual(install[:3], compile_argv[:3])
+                self.assertTrue(Path(install[0]).is_absolute())
+                settings = owner.git_shell_overrides(observed, "C:/Windows/System32")
+                self.assertEqual(settings["PATH"].split(";")[:2], [(root / "usr/bin").as_posix(), (root / "bin").as_posix()])
+                self.assertEqual((settings["BASH_ENV"], settings["ENV"]), ("", ""))
+            with mock.patch.dict(owner.os.environ, {"BASH_ENV": "fixture-hook", "ENV": "fixture-hook"}):
+                child = owner.native_environment(Path("package"), Path("binary.exe"), Path("host"), Path("sdk"), Path("temp"))
+            self.assertNotIn("BASH_ENV", child)
+            self.assertNotIn("ENV", child)
+            hashes = {name: owner.digest(path) for name, path in images.items()}
+            images["bash"].write_bytes(b"changed image")
+            with self.assertRaisesRegex(RuntimeError, "images changed"):
+                owner.verify_shell_images(images, hashes)
+        execute = next(node for node in ast.parse(Path(owner.__file__).read_text()).body if isinstance(node, ast.FunctionDef) and node.name == "execute")
+        calls = {node.args[0].value: node for node in ast.walk(execute) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Attribute) and node.func.attr == "run" and node.args and isinstance(node.args[0], ast.Constant)}
+        install = calls["mingw-install"].args[1]
+        self.assertIsInstance(install, ast.Call)
+        self.assertEqual((install.func.id, install.args[0].id), ("git_bash_argv", "git_images"))
+        shell = next(node.value for node in execute.body if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "shell" for target in node.targets))
+        self.assertEqual((shell.func.id, shell.args[0].id), ("git_bash_argv", "git_images"))
+        for label in ("hello-compile", "t32-cli-compile"):
+            left = calls[label].args[1]
+            while isinstance(left, ast.BinOp) and isinstance(left.op, ast.Add):
+                left = left.left
+            self.assertEqual(left.id, "shell")
+
+    def test_missing_git_bash_and_unrelated_git_layout_have_no_fallback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "Git"
+            self.git_fixture(root)
+            (root / "bin/bash.exe").unlink()
+            self.assertTrue((root / "usr/bin/bash.exe").is_file())
+            with self.assertRaisesRegex(RuntimeError, "missing/escaping"):
+                owner.resolve_git_bash(root / "bin/git.exe")
+            (root / "bin/bash.exe").write_bytes(b"checker image fixture")
+            (root / "usr/bin/msys-2.0.dll").unlink()
+            with self.assertRaisesRegex(RuntimeError, "missing/escaping"):
+                owner.resolve_git_bash(root / "cmd/git.exe")
+            unrelated = Path(temporary) / "Windows/System32/git.exe"
+            unrelated.parent.mkdir(parents=True)
+            unrelated.write_bytes(b"unrelated image fixture")
+            with self.assertRaisesRegex(RuntimeError, "supported Git-for-Windows layout"):
+                owner.resolve_git_bash(unrelated)
+
+    def test_shell_probe_accepts_same_msys_root_and_rejects_wsl_or_foreign_cygpath(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "Git"
+            self.git_fixture(root)
+            observed, images = owner.resolve_git_bash(root / "bin/git.exe")
+            probe = f'family=MSYS_NT-fixture\nroot={root.as_posix()}\ncygpath={(root / "usr/bin/cygpath").as_posix()}\n'.encode()
+            owner.validate_git_bash_probe(probe, observed, images["cygpath"])
+            owner.validate_git_bash_probe(probe.replace((root / "usr/bin/cygpath").as_posix().encode(), images["cygpath"].as_posix().encode()), observed, images["cygpath"])
+            for malformed in (probe + b"family=MSYS_NT-duplicate\n", b"malformed-record\n", probe + b"extra=unexpected\n"):
+                with self.assertRaises(RuntimeError):
+                    owner.validate_git_bash_probe(malformed, observed, images["cygpath"])
+            with self.assertRaisesRegex(RuntimeError, "WSL is unsupported"):
+                owner.validate_git_bash_probe(probe.replace(b"MSYS_NT-fixture", b"Linux"), observed, images["cygpath"])
+            foreign_root = Path(temporary) / "foreign-Git"
+            foreign_root.mkdir()
+            with self.assertRaisesRegex(RuntimeError, "different Git installation"):
+                owner.validate_git_bash_probe(probe.replace(("root=" + root.as_posix()).encode(), ("root=" + foreign_root.as_posix()).encode()), observed, images["cygpath"])
+            foreign = Path(temporary) / "foreign-cygpath.exe"
+            foreign.write_bytes(b"foreign image fixture")
+            with self.assertRaisesRegex(RuntimeError, "different Git installation"):
+                owner.validate_git_bash_probe(probe.replace((root / "usr/bin/cygpath").as_posix().encode(), foreign.as_posix().encode()), observed, images["cygpath"])
 
     def test_actual_windows_route_cannot_escape_mixed_mode_refusal(self):
         workflow = yaml.load((ROOT / ".github/workflows/windows-build.yml").read_text(), Loader=yaml.BaseLoader)
