@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 
 #include "simple_cutlass_aot_v1.h"
+#include "simple_cublas_tile_aot_v1.h"
 
 #include <algorithm>
 #include <array>
@@ -45,17 +46,26 @@ struct Shape {
     int m, n, k, launches;
 };
 
+// Precommitted for every shape and route. CUDA documents approximately
+// 0.5 us event resolution; 256 GEMMs reduce that to about 0.001953 us each.
+constexpr int gemms_per_graph = 256;
+constexpr int parity_samples = 24;
+constexpr double nominal_event_resolution_us = 0.5;
 constexpr std::array shapes{
-    Shape{33, 47, 29, 128}, Shape{128, 128, 128, 96}, Shape{256, 256, 256, 32},
-    Shape{512, 512, 512, 12}, Shape{257, 769, 511, 12}, Shape{1024, 1024, 1024, 4},
+    Shape{33, 47, 29, gemms_per_graph}, Shape{128, 128, 128, gemms_per_graph},
+    Shape{256, 256, 256, gemms_per_graph}, Shape{512, 512, 512, gemms_per_graph},
+    Shape{257, 769, 511, gemms_per_graph}, Shape{1024, 1024, 1024, gemms_per_graph},
 };
-constexpr Shape cute_fixed_shape{5, 3, 1, 128};
+constexpr Shape cute_fixed_shape{5, 3, 1, gemms_per_graph};
 constexpr std::array labels{
-    "simple_ptx", "cublas_32f_pedantic", "cublas_32f", "cutlass_aot", "tilelang_aot", "cute_aot",
+    "simple_ptx", "cublas_32f_pedantic", "cublas_32f", "cutlass_aot", "tilelang_aot", "cute_aot", "simple_cublas_aot",
 };
 constexpr std::size_t builtin_routes = 3;
-constexpr std::array artifact_flags{"--cutlass-aot", "--tilelang-aot", "--cute-aot"};
+constexpr std::array artifact_flags{"--cutlass-aot", "--tilelang-aot", "--cute-aot", "--simple-cublas-aot"};
 constexpr std::size_t cute_slot = 2;
+constexpr std::size_t simple_cublas_slot = 3;
+constexpr std::size_t direct_cublas_route = 2;
+constexpr std::size_t backed_cublas_route = builtin_routes + simple_cublas_slot;
 static_assert(labels.size() == builtin_routes + artifact_flags.size());
 
 bool is_cute_fixed_shape(Shape s) {
@@ -65,49 +75,104 @@ constexpr std::array<std::uint16_t, 8> quarters{
     0, 0x3400, 0x3800, 0x3a00, 0x3c00, 0x3d00, 0x3e00, 0x3f00,
 };
 
-std::uint16_t half_quarters(std::int16_t number) {
-    return quarters.at(static_cast<std::size_t>(number));
-}
+constexpr std::array<std::uint16_t, 8> positive_integers{
+    0, 0x3c00, 0x4000, 0x4200, 0x4400, 0x4500, 0x4600, 0x4700,
+};
+
+enum class InputContract { PositiveQuarters, PositiveIntegers };
 
 struct Operand {
     std::vector<std::int16_t> exact;
     std::vector<std::uint16_t> packed;
 
-    Operand(std::size_t size, std::mt19937& rng) : exact(size), packed(size + size % 2) {
+    Operand(std::size_t size, std::mt19937& rng, InputContract contract)
+        : exact(size), packed(size + size % 2) {
+        const auto& values = contract == InputContract::PositiveIntegers ? positive_integers : quarters;
         for (std::size_t i = 0; i != size; ++i) {
             exact[i] = static_cast<std::int16_t>(rng() % 7) + 1;
-            packed[i] = half_quarters(exact[i]);
+            packed[i] = values.at(static_cast<std::size_t>(exact[i]));
         }
     }
 };
 
-std::vector<float> host_oracle(Shape s, const Operand& left, const Operand& right) {
+std::vector<float> host_oracle(Shape s, const Operand& left, const Operand& right, InputContract contract) {
     std::vector<std::int16_t> right_t(right.exact.size());
     for (int k = 0; k < s.k; ++k)
         for (int n = 0; n < s.n; ++n)
             right_t[n * s.k + k] = right.exact[k * s.n + n];
 
-    // Products and every possible partial sum are exact multiples of 1/16.
-    // Even the longest possible reassociation fits in a float mantissa.
+    // Products and partial sums use the same exact power-of-two scale.
+    // The unscaled integer partial sum fits in an FP32 mantissa.
     if (static_cast<std::int64_t>(s.k) * 49 >= (1 << 24))
         throw std::runtime_error("oracle bound exceeded");
+    const float scale = contract == InputContract::PositiveIntegers ? 1.0f : 0.0625f;
     std::vector<float> result(s.m * s.n);
     for (int m = 0; m < s.m; ++m) {
         for (int n = 0; n < s.n; ++n) {
             std::int32_t sum = 0;
             for (int k = 0; k < s.k; ++k)
                 sum += left.exact[m * s.k + k] * right_t[n * s.k + k];
-            result[m * s.n + n] = static_cast<float>(sum) * 0.0625f;
+            result[m * s.n + n] = static_cast<float>(sum) * scale;
         }
     }
     return result;
 }
 
+std::vector<std::size_t> measurement_order(const std::vector<std::size_t>& routes, std::size_t sample) {
+    auto groups = routes;
+    const auto backed = std::find(groups.begin(), groups.end(), backed_cublas_route);
+    const bool paired = backed != groups.end();
+    if (paired) groups.erase(backed);
+    // Keep the surrounding peer order identical within each AB/BA block.
+    const auto rotation = paired ? sample / 2 : sample;
+    std::vector<std::size_t> order;
+    order.reserve(routes.size());
+    for (std::size_t offset = 0; offset < groups.size(); ++offset) {
+        const auto route = groups[(rotation + offset) % groups.size()];
+        if (paired && route == direct_cublas_route && sample % 2 != 0)
+            order.push_back(backed_cublas_route);
+        order.push_back(route);
+        if (paired && route == direct_cublas_route && sample % 2 == 0)
+            order.push_back(backed_cublas_route);
+    }
+    return order;
+}
+
+double sorted_median(const std::vector<double>& values) {
+    const auto middle = values.size() / 2;
+    if (values.size() % 2 == 0) return (values[middle - 1] + values[middle]) * 0.5;
+    return values[middle];
+}
+
+void check_measurement_schedule() {
+    for (std::size_t optional = 0; optional < (1u << artifact_flags.size()); ++optional) {
+        std::vector<std::size_t> routes{0, 1, direct_cublas_route};
+        for (std::size_t index = 0; index < artifact_flags.size(); ++index)
+            if (optional & (1u << index)) routes.push_back(builtin_routes + index);
+        for (std::size_t sample = 0; sample < parity_samples; ++sample) {
+            const auto order = measurement_order(routes, sample);
+            auto ordered_routes = order;
+            std::sort(ordered_routes.begin(), ordered_routes.end());
+            if (ordered_routes != routes) throw std::runtime_error("measurement order omitted or repeated a route");
+            const auto backed = std::find(order.begin(), order.end(), backed_cublas_route);
+            if (backed == order.end()) continue;
+            const auto standard = std::find(order.begin(), order.end(), direct_cublas_route);
+            if (backed - standard != (sample % 2 == 0 ? 1 : -1))
+                throw std::runtime_error("measurement pair order is not balanced and adjacent");
+            if (sample % 2 == 0) {
+                auto reverse_pair = order;
+                std::swap(reverse_pair[standard - order.begin()], reverse_pair[backed - order.begin()]);
+                if (reverse_pair != measurement_order(routes, sample + 1))
+                    throw std::runtime_error("peer order changed within the paired AB/BA block");
+            }
+        }
+    }
+    if (sorted_median({1.0, 2.0, 3.0, 4.0}) != 2.5 || sorted_median({1.0, 2.0, 3.0}) != 2.0)
+        throw std::runtime_error("median calculation failed");
+}
+
 void host_check() {
     const Shape s{3, 5, 7, 1};
-    std::mt19937 rng(1729);
-    Operand left(s.m * s.k, rng), right(s.k * s.n, rng);
-    const auto exact = host_oracle(s, left, right);
     // Decode the packed binary16 operands independently for the host check.
     auto decode = [](std::uint16_t bits) {
         const auto value = static_cast<float>(1024 + (bits & 1023)) / 1024.0f;
@@ -115,18 +180,24 @@ void host_check() {
         const auto magnitude = (bits & 0x7fff) == 0 ? 0.0f : std::ldexp(value, exponent);
         return (bits & 0x8000) ? -magnitude : magnitude;
     };
-    for (int m = 0; m < s.m; ++m) {
-        for (int n = 0; n < s.n; ++n) {
-            double sum = 0;
-            for (int k = 0; k < s.k; ++k)
-                sum += static_cast<double>(decode(left.packed[m*s.k + k])) *
-                       decode(right.packed[k*s.n + n]);
-            if (sum != exact[m*s.n + n]) throw std::runtime_error("host oracle failed");
+    for (auto contract : {InputContract::PositiveQuarters, InputContract::PositiveIntegers}) {
+        std::mt19937 rng(1729);
+        Operand left(s.m * s.k, rng, contract), right(s.k * s.n, rng, contract);
+        const auto exact = host_oracle(s, left, right, contract);
+        for (int m = 0; m < s.m; ++m) {
+            for (int n = 0; n < s.n; ++n) {
+                double sum = 0;
+                for (int k = 0; k < s.k; ++k)
+                    sum += static_cast<double>(decode(left.packed[m*s.k + k])) *
+                           decode(right.packed[k*s.n + n]);
+                if (sum != exact[m*s.n + n]) throw std::runtime_error("host oracle failed");
+            }
         }
+        if (left.packed.back() != 0 || right.packed.back() != 0)
+            throw std::runtime_error("odd half-word padding failed");
     }
-    if (left.packed.back() != 0 || right.packed.back() != 0)
-        throw std::runtime_error("odd half-word padding failed");
-    std::puts("PASS independent packed-half host oracle and odd packet padding");
+    check_measurement_schedule();
+    std::puts("PASS independent packed-half host oracle, odd packet padding and balanced measurement schedule");
 }
 
 struct Timing { double device_ms, host_graph_us; };
@@ -135,23 +206,57 @@ struct EventPair {
     CUevent begin{}, end{};
 
     EventPair() {
-        cuda(cuEventCreate(&begin, CU_EVENT_DEFAULT), "event begin");
-        cuda(cuEventCreate(&end, CU_EVENT_DEFAULT), "event end");
+        cuda(cuEventCreate(&begin, CU_EVENT_DEFAULT), "create graph start event");
+        cuda(cuEventCreate(&end, CU_EVENT_DEFAULT), "create graph stop event");
     }
-    ~EventPair() { cuEventDestroy(begin); cuEventDestroy(end); }
+
+    void record_start(CUstream stream) const {
+        cuda(cuEventRecordWithFlags(begin, stream, CU_EVENT_RECORD_EXTERNAL), "capture graph start event");
+    }
+
+    void record_stop(CUstream stream) const {
+        cuda(cuEventRecordWithFlags(end, stream, CU_EVENT_RECORD_EXTERNAL), "capture graph stop event");
+    }
+
+    void verify_nodes(CUgraph graph, int launches, const char* route) const {
+        std::size_t count = 0;
+        cuda(cuGraphGetNodes(graph, nullptr, &count), "count captured graph nodes");
+        if (count < static_cast<std::size_t>(launches) + 2)
+            throw std::runtime_error(std::string(route) + " capture omitted workload or timing nodes");
+        std::vector<CUgraphNode> nodes(count);
+        cuda(cuGraphGetNodes(graph, nodes.data(), &count), "enumerate captured graph nodes");
+        int starts = 0, stops = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            CUgraphNodeType kind{};
+            cuda(cuGraphNodeGetType(nodes[i], &kind), "identify graph node kind");
+            if (kind != CU_GRAPH_NODE_TYPE_EVENT_RECORD) continue;
+            CUevent recorded{};
+            cuda(cuGraphEventRecordNodeGetEvent(nodes[i], &recorded), "identify graph event");
+            if (recorded == begin) ++starts;
+            if (recorded == end) ++stops;
+        }
+        if (starts != 1 || stops != 1)
+            throw std::runtime_error(std::string(route) + " capture requires two exact external timing nodes");
+    }
+
     Timing measure(CUstream stream, CUgraphExec graph, int launches) const {
-        cuda(cuEventRecord(begin, stream), "record start");
         const auto host_begin = std::chrono::steady_clock::now();
         const auto launched = cuGraphLaunch(graph, stream);
         const auto host_end = std::chrono::steady_clock::now();
         cuda(launched, "launch measured graph");
-        cuda(cuEventRecord(end, stream), "record stop");
-        cuda(cuEventSynchronize(end), "synchronize event");
+        // Retire this replay before reading its events. Event synchronization
+        // alone could see the previous replay's already-completed recording.
+        cuda(cuStreamSynchronize(stream), "retire measured graph");
         float ms = 0;
-        cuda(cuEventElapsedTime(&ms, begin, end), "elapsed time");
+        cuda(cuEventElapsedTime(&ms, begin, end), "read device time within the graph");
         if (!(ms > 0)) throw std::runtime_error("non-positive device event interval");
         return {static_cast<double>(ms) / launches,
                 std::chrono::duration<double, std::micro>(host_end - host_begin).count()};
+    }
+
+    void destroy_after_drain() const {
+        cuda(cuEventDestroy(begin), "destroy graph start event");
+        cuda(cuEventDestroy(end), "destroy graph stop event");
     }
 };
 
@@ -203,13 +308,16 @@ class TileAot {
     void* module_;
     decltype(&simple_cutlass_gemm_inspect_v1) inspect_;
     decltype(&simple_cutlass_gemm_submit_v1) submit_;
+    decltype(&rt_tile_aot_executor_prepare_v1) prepare_ = nullptr;
+    decltype(&rt_tile_aot_executor_retire_v1) retire_ = nullptr;
+    decltype(&rt_tile_aot_executor_begin_capture_v1) begin_capture_ = nullptr;
 
     static SimpleCutlassGemmResultV1 result() {
         return {sizeof(SimpleCutlassGemmResultV1), SIMPLE_CUTLASS_AOT_ABI_V1, 0, 0, 0, 0, 0};
     }
 
 public:
-    TileAot(const char* label, const char* path)
+    TileAot(const char* label, const char* path, bool warm_path)
         : label_(label), module_(dlopen(path, RTLD_NOW | RTLD_LOCAL)) {
         if (!module_) throw std::runtime_error(std::string(label_) + " image: " + dlerror());
         inspect_ = reinterpret_cast<decltype(inspect_)>(
@@ -219,6 +327,18 @@ public:
         if (!inspect_ || !submit_) {
             dlclose(module_);
             throw std::runtime_error(std::string(label_) + " canonical versioned Tile AOT exports absent");
+        }
+        if (warm_path) {
+            prepare_ = reinterpret_cast<decltype(prepare_)>(
+                dlvsym(module_, "rt_tile_aot_executor_prepare_v1", "SIMPLE_TILE_AOT_1.0"));
+            retire_ = reinterpret_cast<decltype(retire_)>(
+                dlvsym(module_, "rt_tile_aot_executor_retire_v1", "SIMPLE_TILE_AOT_1.0"));
+            begin_capture_ = reinterpret_cast<decltype(begin_capture_)>(
+                dlvsym(module_, "rt_tile_aot_executor_begin_capture_v1", "SIMPLE_TILE_AOT_1.0"));
+            if (!prepare_ || !retire_ || !begin_capture_) {
+                dlclose(module_);
+                throw std::runtime_error(std::string(label_) + " warm Tile AOT prepare/capture/retire exports absent");
+            }
         }
     }
     // A thrown driver error can leave work accepted without a proven
@@ -238,6 +358,41 @@ public:
         return false;
     }
 
+    void prepare(Shape s, CUcontext context, CUstream stream) const {
+        if (!prepare_) return;
+        const SimpleCuBlasLtPrepareV1 request{sizeof(SimpleCuBlasLtPrepareV1), SIMPLE_CUTLASS_AOT_ABI_V1,
+            static_cast<std::uint32_t>(s.m), static_cast<std::uint32_t>(s.n), static_cast<std::uint32_t>(s.k), SIMPLE_CUBLAS_TILE_PLAIN_V1,
+            reinterpret_cast<std::uintptr_t>(context), reinterpret_cast<std::uintptr_t>(stream)};
+        auto evidence = result();
+        const auto status = prepare_(&request, &evidence);
+        check_executor_evidence(status, evidence, "prepare");
+    }
+
+    void begin_capture(CUcontext context, CUstream stream) const {
+        const auto submission = submit_record(context, stream);
+        auto evidence = result();
+        const auto status = begin_capture_(&submission, &evidence);
+        check_executor_evidence(status, evidence, "begin capture");
+    }
+
+    void retire(CUcontext context, CUstream stream) const {
+        if (!retire_) return;
+        auto evidence = result();
+        const auto status = retire_(reinterpret_cast<std::uintptr_t>(context),
+            reinterpret_cast<std::uintptr_t>(stream), &evidence);
+        check_executor_evidence(status, evidence, "retire");
+    }
+
+    void check_executor_evidence(std::int32_t status, const SimpleCutlassGemmResultV1& evidence,
+                                 const char* operation) const {
+        if (status != SIMPLE_CUTLASS_OK || evidence.status != status ||
+            evidence.phase != SIMPLE_CUTLASS_PRE_SUBMISSION || evidence.workspace_bytes != 0) {
+            std::fprintf(stderr, "%s %s status=%d phase=%u driver_status=%d producer_status=%d\n",
+                         label_, operation, status, evidence.phase, evidence.cuda_driver_status, evidence.cutlass_status);
+            throw std::runtime_error(std::string(label_) + " returned invalid executor evidence");
+        }
+    }
+
     void verify_host_contract(Shape supported, bool fixed_shape) const {
         auto descriptor = aot_inspect_probe(supported);
         if (!supports(descriptor, supported))
@@ -254,15 +409,31 @@ public:
                 evidence.phase != SIMPLE_CUTLASS_PRE_SUBMISSION)
                 throw std::runtime_error(std::string(label_) + " non-fixed CuTe shape was accepted");
         }
+        if (prepare_) {
+            evidence = result();
+            const SimpleCuBlasLtPrepareV1 malformed{};
+            if (prepare_(&malformed, &evidence) != SIMPLE_CUTLASS_BAD_ABI ||
+                evidence.phase != SIMPLE_CUTLASS_PRE_SUBMISSION)
+                throw std::runtime_error(std::string(label_) + " malformed prepare was accepted");
+            evidence = result();
+            const SimpleCutlassSubmitV1 malformed_capture{};
+            if (begin_capture_(&malformed_capture, &evidence) != SIMPLE_CUTLASS_BAD_ABI ||
+                evidence.phase != SIMPLE_CUTLASS_PRE_SUBMISSION)
+                throw std::runtime_error(std::string(label_) + " malformed capture was accepted");
+        }
         std::printf("PASS %s Tile AOT V1 exports and inspect m=%d n=%d k=%d\n",
                     label_, supported.m, supported.n, supported.k);
     }
 
-    void launch(const SimpleCutlassGemmV1& args, CUcontext context, CUstream stream) const {
-        const SimpleCutlassSubmitV1 submission{
+    static SimpleCutlassSubmitV1 submit_record(CUcontext context, CUstream stream) {
+        return {
             sizeof(SimpleCutlassSubmitV1), SIMPLE_CUTLASS_AOT_ABI_V1,
             reinterpret_cast<std::uintptr_t>(context), reinterpret_cast<std::uintptr_t>(stream), 0, 0,
         };
+    }
+
+    void launch(const SimpleCutlassGemmV1& args, CUcontext context, CUstream stream) const {
+        const auto submission = submit_record(context, stream);
         auto evidence = result();
         const auto status = submit_(&args, &submission, &evidence);
         if (status != SIMPLE_CUTLASS_OK || evidence.phase != SIMPLE_CUTLASS_ENQUEUED) {
@@ -292,10 +463,10 @@ std::uint64_t verify(CUdeviceptr output, const std::vector<float>& oracle, const
 }
 
 void measure_shape(Shape s, int samples, CUfunction function, CUcontext context, CUstream stream,
-                   cublasHandle_t handle, const Artifacts& artifacts) {
+                   cublasHandle_t handle, const Artifacts& artifacts, InputContract contract) {
     std::mt19937 rng(1729 + s.m * 3 + s.n * 5 + s.k * 7);
-    const Operand left(s.m * s.k, rng), right(s.k * s.n, rng);
-    const auto oracle = host_oracle(s, left, right);
+    const Operand left(s.m * s.k, rng, contract), right(s.k * s.n, rng, contract);
+    const auto oracle = host_oracle(s, left, right, contract);
     CUdeviceptr a{}, b{}, output{};
     const auto a_bytes = left.packed.size() * sizeof(std::uint16_t);
     const auto b_bytes = right.packed.size() * sizeof(std::uint16_t);
@@ -318,6 +489,10 @@ void measure_shape(Shape s, int samples, CUfunction function, CUcontext context,
         cuda(cuMemFree(a), "free refused fixed-shape A");
         return;
     }
+    const bool has_warm = std::find(routes.begin(), routes.end(), backed_cublas_route) != routes.end();
+    if (artifacts[simple_cublas_slot] && !has_warm)
+        throw std::runtime_error("selected simple_cublas_aot refused a matched shape");
+    if (has_warm) artifacts[simple_cublas_slot]->prepare(s, context, stream);
     auto launch = [&](std::size_t route) {
         if (route == 0) launch_simple(function, stream, s, a, b, output);
         else if (route < builtin_routes)
@@ -326,6 +501,7 @@ void measure_shape(Shape s, int samples, CUfunction function, CUcontext context,
     };
 
     std::array<CUgraphExec, labels.size()> graphs{};
+    std::array<std::unique_ptr<EventPair>, labels.size()> clocks;
     std::array<std::vector<Timing>, labels.size()> timings;
     std::array<std::uint64_t, labels.size()> digests{};
     for (const auto route : routes) {
@@ -333,17 +509,20 @@ void measure_shape(Shape s, int samples, CUfunction function, CUcontext context,
         launch(route);
         cuda(cuStreamSynchronize(stream), "retire correctness operation");
         digests[route] = verify(output, oracle, labels[route]);
-        cuda(cuStreamBeginCapture(stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL), "begin timing graph capture");
+        clocks[route] = std::make_unique<EventPair>();
+        if (route == backed_cublas_route) {
+            artifacts[simple_cublas_slot]->begin_capture(context, stream);
+        } else {
+            cuda(cuStreamBeginCapture(stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL), "begin timing graph capture");
+        }
+        clocks[route]->record_start(stream);
         for (int i = 0; i < s.launches; ++i) launch(route);
+        clocks[route]->record_stop(stream);
         CUgraph graph{};
         cuda(cuStreamEndCapture(stream, &graph), "end timing graph capture");
-        std::size_t graph_nodes = 0;
-        cuda(cuGraphGetNodes(graph, nullptr, &graph_nodes), "enumerate captured graph");
-        if (graph_nodes < static_cast<std::size_t>(s.launches))
-            throw std::runtime_error(std::string(labels[route]) + " capture omitted benchmark work");
+        clocks[route]->verify_nodes(graph, s.launches, labels[route]);
         cuda(cuGraphInstantiate(&graphs[route], graph, 0), "instantiate timing graph");
         cuda(cuGraphDestroy(graph), "destroy graph description");
-
     }
     for (int warmup = 0; warmup < 2; ++warmup)
         for (const auto route : routes) {
@@ -351,13 +530,11 @@ void measure_shape(Shape s, int samples, CUfunction function, CUcontext context,
             cuda(cuStreamSynchronize(stream), "retire warm graph");
         }
 
-    const EventPair clock;
-    // Rotate first route between samples so no path always runs on a cold GPU.
+    // Rotate all groups. Measure the two cuBLAS paths adjacently with
+    // equally frequent AB and BA order in the full parity suite.
     for (int sample = 0; sample < samples; ++sample)
-        for (std::size_t offset = 0; offset < routes.size(); ++offset) {
-            const auto route = routes[(sample + offset) % routes.size()];
-            timings[route].push_back(clock.measure(stream, graphs[route], s.launches));
-        }
+        for (const auto route : measurement_order(routes, sample))
+            timings[route].push_back(clocks[route]->measure(stream, graphs[route], s.launches));
 
     // Re-poison and verify every captured route after timing. A shape
     // emits no rows unless all of its measured graphs still write the oracle.
@@ -370,6 +547,29 @@ void measure_shape(Shape s, int samples, CUfunction function, CUcontext context,
     }
 
     for (const auto route : routes) {
+        cuda(cuGraphExecDestroy(graphs[route]), "destroy timing graph");
+        clocks[route]->destroy_after_drain();
+    }
+    if (has_warm) {
+        cuda(cuStreamSynchronize(stream), "drain prepared Tile stream");
+        artifacts[simple_cublas_slot]->retire(context, stream);
+    }
+
+    if (has_warm) {
+        std::vector<double> deltas;
+        std::printf("# paired_device_delta_us m=%d n=%d k=%d reference=cublas_32f route=simple_cublas_aot",
+                    s.m, s.n, s.k);
+        for (int sample = 0; sample < samples; ++sample) {
+            const auto delta = 1000.0 * (timings[backed_cublas_route][sample].device_ms -
+                                         timings[direct_cublas_route][sample].device_ms);
+            deltas.push_back(delta);
+            std::printf(" %+.6f", delta);
+        }
+        std::sort(deltas.begin(), deltas.end());
+        std::printf(" median_paired_delta=%+.6f\n", sorted_median(deltas));
+    }
+
+    for (const auto route : routes) {
         const auto& raw = timings[route];
         std::vector<double> device, host;
         for (const auto& sample : raw) {
@@ -378,7 +578,7 @@ void measure_shape(Shape s, int samples, CUfunction function, CUcontext context,
         }
         std::sort(device.begin(), device.end());
         std::sort(host.begin(), host.end());
-        const double median = device[device.size() / 2];
+        const double median = sorted_median(device);
         const auto gflops = 2.0 * s.m * s.n * s.k / (median * 1.0e6);
         std::printf("# samples_us m=%d n=%d k=%d route=%s", s.m, s.n, s.k, labels[route]);
         for (const auto& sample : raw) std::printf(" %.6f", sample.device_ms * 1000);
@@ -386,8 +586,7 @@ void measure_shape(Shape s, int samples, CUfunction function, CUcontext context,
         std::printf("%d,%d,%d,%s,%d,%d,%.6f,%.6f,%.6f,%.3f,%.6f,true,%016llx\n",
                     s.m, s.n, s.k, labels[route], s.launches, samples,
                     median * 1000, device.front() * 1000, device.back() * 1000, gflops,
-                    host[host.size() / 2], static_cast<unsigned long long>(digests[route]));
-        cuda(cuGraphExecDestroy(graphs[route]), "destroy timing graph");
+                    sorted_median(host), static_cast<unsigned long long>(digests[route]));
     }
     std::fflush(stdout);
     cuda(cuMemFree(output), "free C");
@@ -425,7 +624,7 @@ int main(int argc, char** argv) try {
     }
     if (argc < 2) {
         std::fprintf(stderr, "usage: %s SIMPLE_PTX [--quick] [--primary-context] "
-                     "[--cutlass-aot PATH] [--tilelang-aot PATH] [--cute-aot PATH] | "
+                     "[--cutlass-aot PATH] [--tilelang-aot PATH] [--cute-aot PATH] [--simple-cublas-aot PATH] | "
                      "--context-only [--primary-context] | --host-check | --inspect-only AOT_OPTIONS\n", argv[0]);
         return 64;
     }
@@ -433,17 +632,26 @@ int main(int argc, char** argv) try {
         Artifacts loaded;
         for (std::size_t index = 0; index < artifact_paths.size(); ++index)
             if (artifact_paths[index])
-                loaded[index] = std::make_unique<TileAot>(labels[builtin_routes + index], artifact_paths[index]);
+                loaded[index] = std::make_unique<TileAot>(labels[builtin_routes + index], artifact_paths[index], index == simple_cublas_slot);
         return loaded;
     };
     if (inspect_only) {
         auto loaded = load_artifacts();
         if (std::none_of(loaded.begin(), loaded.end(), [](const auto& image) { return image != nullptr; }))
             return 64;
-        constexpr std::array probes{shapes[1], shapes[0], cute_fixed_shape};
+        constexpr std::array probes{shapes[1], shapes[0], cute_fixed_shape, shapes[2]};
         for (std::size_t index = 0; index < loaded.size(); ++index) {
             if (!loaded[index]) continue;
             loaded[index]->verify_host_contract(probes[index], index == cute_slot);
+            if (index == simple_cublas_slot) {
+                for (const auto shape : shapes)
+                    if (!loaded[index]->supports(aot_inspect_probe(shape), shape))
+                        throw std::runtime_error("simple_cublas_aot refused a required host inspect shape");
+                if (artifact_paths[cute_slot] &&
+                    !loaded[index]->supports(aot_inspect_probe(cute_fixed_shape), cute_fixed_shape))
+                    throw std::runtime_error("simple_cublas_aot refused the matched fixed host inspect shape");
+                std::puts("PASS simple_cublas_aot inspect for the full matched suite");
+            }
             loaded[index]->close_after_drain();
         }
         return 0;
@@ -515,18 +723,25 @@ int main(int argc, char** argv) try {
     std::printf("# device=%s sm=%d.%d cuda_driver=%d cublas=%d workspace_bytes=%zu uuid=",
                 name, major, minor, driver, cublas_version, workspace_bytes);
     for (unsigned char byte : uuid.bytes) std::printf("%02x", static_cast<unsigned>(byte));
-    std::puts("\n# graph event timing, device-resident same packed operands and reused output, CPU oracle required");
+    std::puts("\n# device_timing=in_graph_external_cuda_events");
+    std::printf("# timing_plan=paired_ab_ba launches_per_sample=%d nominal_cuda_event_resolution_us=%.1f "
+                "nominal_resolution_per_gemm_us=%.6f\n", gemms_per_graph, nominal_event_resolution_us,
+                nominal_event_resolution_us / gemms_per_graph);
+    std::puts("# device-resident same packed operands and reused output, CPU oracle required");
     std::puts("m,n,k,route,launches_per_sample,samples,device_median_us,device_min_us,device_max_us,device_gflops,host_graph_submit_median_us,correct,oracle_hash");
     std::fflush(stdout);
     auto artifacts = load_artifacts();
     for (std::size_t index = 0; index < artifacts.size(); ++index)
         if (artifacts[index]) std::printf("# artifact_route=%s exports=SIMPLE_TILE_AOT_1.0\n",
                                           labels[builtin_routes + index]);
-    const int samples = quick ? 5 : 9;
+    const auto contract = artifacts[simple_cublas_slot] ? InputContract::PositiveIntegers : InputContract::PositiveQuarters;
+    std::printf("# input_contract=%s\n",
+        contract == InputContract::PositiveIntegers ? "positive_integral_exact" : "positive_quarters_exact");
+    const int samples = quick ? 5 : parity_samples;
     if (artifacts[cute_slot] && artifacts[cute_slot]->supports(aot_inspect_probe(cute_fixed_shape), cute_fixed_shape))
-        measure_shape(cute_fixed_shape, samples, function, context, stream, handle, artifacts);
+        measure_shape(cute_fixed_shape, samples, function, context, stream, handle, artifacts, contract);
     for (std::size_t index = 0; index < shapes.size(); ++index)
-        if (!quick || index < 4) measure_shape(shapes[index], samples, function, context, stream, handle, artifacts);
+        if (!quick || index < 4) measure_shape(shapes[index], samples, function, context, stream, handle, artifacts, contract);
     for (const auto& image : artifacts)
         if (image) image->close_after_drain();
     blas(cublasDestroy(handle), "destroy cuBLAS handle");
