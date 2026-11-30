@@ -479,6 +479,14 @@ fn present_gpu_paint_readback(frame: WebGpuPaintFrame, backend_name: text, base:
                         blit_pixels = dirty.w * dirty.h
             _web_route_readbacks_gpu_paint = _web_route_readbacks_gpu_paint + 1
             val out = engine.read_pixels_with_source()
+            # `gpu_backend_used` reports whether the DEVICE produced these
+            # pixels, so it must be bound to the same readback evidence the
+            # gpu-first decision string uses — not to a backend-NAME
+            # classifier. `_backend_is_cpu` answers "is this backend name a CPU
+            # backend"; a readback SOURCE ("cpu_mirror", "cpu_fallback",
+            # "device_readback", ...) is never in its vocabulary, so feeding it
+            # one made this flag a constant `true` for every backend that
+            # constructed successfully but presented in software.
             val gpu_backend_used = _web_gpu_readback_device_proven(out, width.to_i64() * height.to_i64())
             val receipt = "backend={backend_name} dispatch rect={rect_count} gradient=0 blit={blit_count} blit_pixels={blit_pixels} readback_source={out.source} gpu_backend_used={gpu_backend_used} handle={out.backend_handle} device_identity={out.device_identity} pixels={out.pixels.len()}"
             _web_gpu_paint_last_dispatch_receipt = receipt
@@ -536,7 +544,7 @@ fn _web_presenter_engine_healthy(
         if not metal.initialized:
             return false
     if val Some(cv) = engine.cuda_vulkan_backend:
-        if not cv.initialized or cv.vk.completion_unknown:
+        if not cv.initialized or not cv.vk.initialized or cv.vk.completion_unknown:
             return false
     if val Some(cuda) = engine.cuda_backend:
         if not cuda.initialized or cuda.completion_unknown:
@@ -564,6 +572,12 @@ fn _web_presenter_engine_acquire(
             reusable = _web_presenter_engine_healthy(slot.engine, canonical, width, height)
         if reusable:
             _web_presenter_engine_reuses = _web_presenter_engine_reuses + 1
+            # Reset every piece of per-frame state the previous user may have
+            # left: a stale pending compute batch, clip rect, or mask. `clear`
+            # resets pixels only.
+            slot.engine.vulkan_discard_stale_pending_compute()
+            slot.engine.clear_clip()
+            slot.engine.clear_mask()
             return Ok(slot.engine)
         slot.engine.shutdown()
         _web_presenter_engine_discards = _web_presenter_engine_discards + 1
@@ -588,8 +602,10 @@ fn _web_presenter_engine_release(
 
 # Teardown for every parked presenter engine, so a parked device buffer never
 # outlives the caller that parked it.
-# TODO(P2,ui): no production caller invokes this drain, so up to 4 parked engines
-# per cache stay resident for the life of the process. browser_engine has no
+# TODO(P2,ui): no production caller invokes this drain (nor the fast route's
+# `web_draw_ir_engine_cache_drain`), so up to 4 parked engines per cache — the
+# upload and gpu-paint present paths share this one — stay resident for the
+# life of the process. browser_engine has no
 # surface object or lifecycle end to hang it on. Closing evidence: a surface or
 # session teardown seam exists and calls this, proven by a spec asserting the
 # pool is empty after teardown.
