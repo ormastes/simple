@@ -76,3 +76,24 @@ on a Linux build host, which is environment-blocked on this Windows host
 (the sampler itself is Linux /proc-only and honestly records
 `rss_sampler=unsupported` elsewhere). Resolved as far as this host can
 verify; the Linux matrix remains as follow-up evidence, not a code gap.
+
+## 2026-11-30 p3-w2 — production ceiling now ON by default
+
+The 2026-11-10 ceiling was opt-in (`--max-rss-kib` default `0`), so a plain
+retry invocation still ran unbounded — the record's "Add a production memory
+ceiling" was not met by default. `scripts/check/compiled-check-tree.py` now
+defaults `--max-rss-kib` to `DEFAULT_MAX_RSS_KIB = 8 GiB` per checker process
+tree, which bounds the default 4-worker run (batch phase and the failed-only
+per-file isolate retry alike, both go through `run_tasks`) to 32 GiB
+aggregate, below the 40,646,272 KiB observed. `--max-rss-kib 0` still
+disables it explicitly. `test/01_unit/scripts/compiled_check_tree_test.shs`
+now asserts `run.json` records `max_rss_kib == 8388608` on a run without the
+flag.
+
+Verified on this Windows host only by `python -m py_compile` and an import
+probe (`DEFAULT_MAX_RSS_KIB == 8388608`, `main()` parses with it, rc 2 on a
+missing checker). The `.shs` test needs `/usr/bin/time`, POSIX process groups
+and `/proc`, so it was NOT run here — status
+`fix-implemented-verification-pending` until a Linux host runs
+`sh test/01_unit/scripts/compiled_check_tree_test.shs` and the workers 1/2/4
+matrix.
