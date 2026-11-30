@@ -82,7 +82,7 @@ fn create_git_package_view(packages_dir: text, name: text, target: text, commit:
         case Err(_): false
 
 # Create symlink from packages/ dir to cache
-fn create_package_link(packages_dir: text, name: text, target: text) -> bool:
+fn create_package_link(packages_dir: text, name: text, target: text, quiet: bool = false) -> bool:
     if not valid_package_view_name(name) or not dir_is_real_no_follow(packages_dir):
         return false
     val link_path = "{packages_dir}/{name}"
@@ -93,7 +93,8 @@ fn create_package_link(packages_dir: text, name: text, target: text) -> bool:
     # Create symlink
     val (_, link_err, link_code) = process_run("ln", ["-s", "--", target, link_path])
     if link_code != 0:
-        print "    Warning: symlink failed ({link_err}), copying instead..."
+        if not quiet:
+            print "    Warning: symlink failed ({link_err}), copying instead..."
         val (_, _, cp_code) = process_run("cp", ["-r", "--", target, link_path])
         return cp_code == 0
     true
@@ -155,154 +156,100 @@ fn validate_frozen_lock(manifest: PackageManifest, source: text, include_dev: bo
                 return Err(mismatch)
     Ok(true)
 
+struct PackageInstallLayout:
+    manifest_path: text
+    lock_path: text
+    view_path: text
+
 fn do_install(project_dir: text, frozen: bool, dry_run: bool, include_dev: bool) -> i64:
-    val manifest_path = "{project_dir}/package.sdn"
-    if not file_exists(manifest_path):
-        print "pkg install: no package.sdn found in {project_dir}"
-        print "Run 'simple pkg init' to create a project."
-        return 1
+    val layout = PackageInstallLayout(manifest_path: "{project_dir}/package.sdn",
+        lock_path: "{project_dir}/package.lock.sdn", view_path: "{project_dir}/packages")
+    match install_package_layout(layout, frozen, dry_run, include_dev, false):
+        case Ok(_): 0
+        case Err(reason):
+            print "pkg install: {reason}"
+            1
 
+fn install_package_layout(layout: PackageInstallLayout, frozen: bool, dry_run: bool,
+        include_dev: bool, quiet: bool) -> Result<[text], text>:
+    if not file_exists(layout.manifest_path):
+        return Err("Manifest file not found: " + layout.manifest_path)
     # Parse and bind the same bytes; a second read could race a workspace edit.
-    val manifest_source = match _read_package_source(manifest_path):
-        case Ok(value): value
-        case Err(error):
-            print "pkg install: {error}"
-            return 1
-    val manifest_result = parse_manifest(manifest_source)
-    var manifest: PackageManifest = PackageManifest.empty()
-    match manifest_result:
-        case Ok(m):
-            manifest = m
-        case Err(e):
-            print "pkg install: {e}"
-            return 1
-
-    val all_deps = manifest.dependencies.len() + (if include_dev: manifest.dev_dependencies.len() else: 0)
-
-    # Load lock file if present
-    val lock_path = "{project_dir}/package.lock.sdn"
-    var lock: LockFile? = nil
-
-    if frozen:
-        match parse_lock_file(lock_path):
-            case Ok(value): lock = value
-            case Err(error):
-                print "pkg install: {error}"
-                return 1
-        match validate_frozen_lock(manifest, manifest_source, include_dev, lock):
-            case Err(message):
-                print "pkg install: {message}"
-                return 1
-            case Ok(_): pass
-
-    if not frozen:
-        match parse_lock_file(lock_path):
-            case Ok(value): lock = value
-            case Err(error):
-                print "pkg install: {error}"
-                return 1
-
-        if val Some(locked) = lock:
-            if lock_inputs_changed(locked, manifest_source, include_dev):
-                lock = nil
-
-    if all_deps == 0:
-        if not frozen and not dry_run:
-            if not write_lock_file(lock_path, [], lock_input_source(manifest_source, include_dev)):
-                print "pkg install: failed to write package.lock.sdn"
-                return 1
-        print "No dependencies to install."
-        return 0
-
-    # Dry run: just show what would be installed
-    if dry_run:
-        print "Would install {all_deps} dependencies:"
-        for dep in manifest.dependencies:
-            print "  {dep.to_text()}"
-        if include_dev:
-            for dep in manifest.dev_dependencies:
-                print "  {dep.to_text()} (dev)"
-        return 0
-
-    print "Resolving {all_deps} dependencies..."
-    print ""
-
-    # Resolve all dependencies
-    var selected = manifest.dependencies
+    val manifest_source = _read_package_source(layout.manifest_path)?
+    val manifest = parse_manifest(manifest_source, true)?
+    var selected: [Dependency] = []
+    for dep in manifest.dependencies:
+        selected.push(dep)
     if include_dev:
         for dep in manifest.dev_dependencies:
             selected.push(dep)
+    var names: [text] = []
     for dep in selected:
         if (dep.is_git() or dep.is_path()) and not valid_package_view_name(dep.name):
-            print "pkg install: invalid Git/path dependency alias '{dep.name}'"
-            return 1
+            return Err("Invalid Git/path dependency alias '{dep.name}'")
+        if names.contains(dep.name):
+            return Err("Package dependency appears more than once: " + dep.name)
+        names.push(dep.name)
 
-    val resolution = resolve_all(manifest, lock, include_dev)
+    var lock = parse_lock_file(layout.lock_path)?
+    if frozen:
+        validate_frozen_lock(manifest, manifest_source, include_dev, lock)?
+    elif val Some(locked) = lock:
+        if lock_inputs_changed(locked, manifest_source, include_dev):
+            lock = None
 
+    if dry_run:
+        if not quiet:
+            print "Would install {names.len()} dependencies:"
+            for dep in selected:
+                print "  {dep.to_text()}"
+        return Ok(names)
+
+    if selected.len() == 0:
+        if not frozen and not write_lock_file(layout.lock_path, [], lock_input_source(manifest_source, include_dev)):
+            return Err("Failed to write package lock: " + layout.lock_path)
+        if not quiet:
+            print "No dependencies to install."
+        return Ok(names)
+
+    if not quiet:
+        print "Resolving {names.len()} dependencies..."
+    val resolution = resolve_all(manifest, lock, include_dev, quiet)
     if resolution.has_errors():
-        print ""
-        print "Errors during resolution:"
-        for err in resolution.errors:
-            print "  {err}"
-        return 1
+        return Err("Errors during resolution:\n  " + resolution.errors.join("\n  "))
 
-    # Create packages/ directory
-    val packages_dir = "{project_dir}/packages"
-    if not dir_is_real_no_follow(packages_dir) and not dir_create_all(packages_dir):
-        print "pkg install: failed to create packages/ directory"
-        return 1
-    if not dir_is_real_no_follow(packages_dir):
-        print "pkg install: packages/ must be a real directory"
-        return 1
+    val view = layout.view_path
+    if not dir_is_real_no_follow(view) and not dir_create_all(view):
+        return Err("Failed to create package view directory: " + view)
+    if not dir_is_real_no_follow(view):
+        return Err("Package view must be a real directory: " + view)
 
-    # Create symlinks
-    var linked = 0
+    var failed: [text] = []
     for resolved in resolution.resolved:
-        if resolved.source_type == "path":
-            val success = create_package_link(packages_dir: packages_dir, name: resolved.name, target: resolved.cache_path)
-            if success:
-                print "  Linked {resolved.name} -> {resolved.cache_path}"
-                linked = linked + 1
-            else:
-                print "  Failed to link {resolved.name}"
+        val success = if host_os() == "windows" and resolved.source_type == "git":
+            create_git_package_view(view, resolved.name, resolved.cache_path, resolved.git_commit)
         else:
-            val success = if host_os() == "windows" and resolved.source_type == "git":
-                create_git_package_view(packages_dir, resolved.name, resolved.cache_path, resolved.git_commit)
-            else:
-                create_package_link(packages_dir: packages_dir, name: resolved.name, target: resolved.cache_path)
-            if success:
-                print "  Linked {resolved.name} ({resolved.version})"
-                linked = linked + 1
-            else:
-                print "  Failed to link {resolved.name}"
+            create_package_link(view, resolved.name, resolved.cache_path, quiet)
+        if not success:
+            failed.push(resolved.name)
+        elif not quiet:
+            print "  Linked {resolved.name} ({resolved.version})"
+    if failed.len() > 0 or resolution.resolved.len() != names.len():
+        return Err("One or more packages failed to install: " + failed.join(", "))
 
-    if linked != all_deps:
-        print "pkg install: one or more packages failed to install"
-        return 1
-
-    # Generate lock file only after every package was installed.
     if not frozen:
         var lock_entries: [LockEntry] = []
         for resolved in resolution.resolved:
-            lock_entries.push(LockEntry(
-                name: resolved.name,
-                version: resolved.version,
-                source_type: resolved.source_type,
-                git_url: resolved.git_url,
-                git_commit: resolved.git_commit,
-                path: resolved.path
-            ))
-        val wrote_lock = write_lock_file(lock_path, lock_entries, lock_input_source(manifest_source, include_dev))
-        if wrote_lock:
-            print ""
-            print "Generated package.lock.sdn"
-        else:
-            print "pkg install: failed to write package.lock.sdn"
-            return 1
+            lock_entries.push(LockEntry(name: resolved.name, version: resolved.version, source_type: resolved.source_type,
+                git_url: resolved.git_url, git_commit: resolved.git_commit, path: resolved.path))
+        if not write_lock_file(layout.lock_path, lock_entries, lock_input_source(manifest_source, include_dev)):
+            return Err("Failed to write package lock: " + layout.lock_path)
+        if not quiet:
+            print "Generated {layout.lock_path}"
 
-    print ""
-    print "Installed {linked}/{all_deps} packages to packages/"
-    0
+    if not quiet:
+        print "Installed {names.len()}/{names.len()} packages to {view}"
+    Ok(names)
 
 
 # ============================================================================

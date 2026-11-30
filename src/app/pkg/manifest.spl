@@ -208,12 +208,12 @@ fn _package_manifest_metadata(root: SdnValue, package: SdnValue, field: text, de
             Ok(nested)
         case _: Ok(flat ?? default)
 
-fn parse_manifest(source: text) -> Result<PackageManifest, text>:
+fn parse_manifest(source: text, install_inputs: bool = false) -> Result<PackageManifest, text>:
     match parse_config(source):
         case Err(e): Err("Failed to parse package.sdn: {e}")
-        case Ok(root): _bind_package_manifest(root)
+        case Ok(root): _bind_package_manifest(root, install_inputs)
 
-fn _bind_package_manifest(root: SdnValue) -> Result<PackageManifest, text>:
+fn _bind_package_manifest(root: SdnValue, install_inputs: bool = false) -> Result<PackageManifest, text>:
     val package = root.get("package") ?? SdnValue.Null
     val name = _package_manifest_metadata(root, package, "name", "")?
     val version = _package_manifest_metadata(root, package, "version", "0.1.0")?
@@ -221,11 +221,31 @@ fn _bind_package_manifest(root: SdnValue) -> Result<PackageManifest, text>:
     val author = _package_manifest_metadata(root, package, "author", "")?
     val license = _package_manifest_metadata(root, package, "license", "")?
     val main_entry = _package_manifest_metadata(root, package, "main", "src/main.spl")?
-    val deps = parse_deps_dict(root.get("dependencies"))
-    val dev_deps = parse_deps_dict(root.get("dev_dependencies"))
+    val deps = if install_inputs: _install_manifest_dependencies(root, "dependencies")? else: parse_deps_dict(root.get("dependencies"))
+    val dev_deps = if install_inputs: _install_manifest_dependencies(root, "dev_dependencies")? else: parse_deps_dict(root.get("dev_dependencies"))
     Ok(PackageManifest(name: name, version: version, description: description, author: author, license: license,
         main_entry: main_entry, dependencies: deps, dev_dependencies: dev_deps))
 
+
+fn _install_manifest_dependencies(root: SdnValue, field: text) -> Result<[Dependency], text>:
+    val top = root.get(field)
+    val nested = match root.get("project"):
+        case Some(project): project.get(field)
+        case None: None
+    if top.? and nested.?:
+        return Err("Declare '{field}' once, at the manifest root or in 'project'")
+    val configured = match top:
+        case Some(value): Some(value)
+        case None: nested
+    match configured:
+        case None: Ok([])
+        case Some(SdnValue.Null): Ok([])
+        case Some(SdnValue.Dict(items)): Ok(parse_deps_dict(Some(SdnValue.Dict(items))))
+        case Some(SdnValue.Array(items)):
+            if items.len() == 0:
+                return Ok([])
+            Err("Package install requires a '{field}' mapping. Resolve interface declarations with 'simple lock'.")
+        case _: Err("Package install requires a '{field}' mapping")
 
 # Parse package.sdn from file path
 fn parse_manifest_file(path: text) -> Result<PackageManifest, text>:

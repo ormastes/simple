@@ -101,7 +101,7 @@ fn _dependency_manifest_version(path: text) -> Result<text, text>:
 
 
 # Clone or fetch a git repository to the cache
-fn git_clone_or_fetch(dep: Dependency, cache_dir: text) -> Result<ResolvedDep, text>:
+fn git_clone_or_fetch(dep: Dependency, cache_dir: text, quiet: bool = false) -> Result<ResolvedDep, text>:
     val cache_key = dep.cache_key()
     val destination = resolve_package_storage(cache_key)?
     val dest = destination.path.value
@@ -109,14 +109,16 @@ fn git_clone_or_fetch(dep: Dependency, cache_dir: text) -> Result<ResolvedDep, t
     if file_exists("{dest}/.git"):
         confirm_git_origin(dest, dep.git_url)?
         # Already cloned, fetch latest
-        print "  Fetching {dep.name}..."
+        if not quiet:
+            print "  Fetching {dep.name}..."
         val (_, fetch_err, fetch_code) = process_run("git", ["-C", dest, "fetch", "--quiet", "origin"])
         if fetch_code != 0:
             return Err("Failed to fetch {dep.name}: {fetch_err}")
 
     else:
         # Clone fresh
-        print "  Cloning {dep.name} from {dep.git_url}..."
+        if not quiet:
+            print "  Cloning {dep.name}..."
 
         val (_, clone_err, clone_code) = process_run("git", ["clone", "--quiet",
             "--no-checkout", "--", dep.git_url, dest])
@@ -159,11 +161,11 @@ fn git_clone_or_fetch(dep: Dependency, cache_dir: text) -> Result<ResolvedDep, t
 
 # Resolve a path dependency
 fn resolve_path_dep(dep: Dependency) -> Result<ResolvedDep, text>:
-    if not file_exists(dep.path):
-        return Err("Path dependency '{dep.name}' not found at: {dep.path}")
+    val target = file_canonicalize(dep.path) ?? ""
+    if target == "" or not dir_is_real_no_follow(target):
+        return Err("Path dependency '{dep.name}' requires a real directory: {dep.path}")
 
-    # Try to read version from the dep's own package.sdn
-    val dep_manifest_path = "{dep.path}/package.sdn"
+    val dep_manifest_path = "{target}/package.sdn"
     val version = _dependency_manifest_version(dep_manifest_path)?
 
     Ok(ResolvedDep(
@@ -172,7 +174,7 @@ fn resolve_path_dep(dep: Dependency) -> Result<ResolvedDep, text>:
         git_url: "",
         git_commit: "",
         path: dep.path,
-        cache_path: dep.path,
+        cache_path: target,
         source_type: "path",
         storage_receipts: [],
     ))
@@ -203,7 +205,7 @@ fn _locked_git_cache(dep: Dependency) -> Result<PackageStorageSelection, text>:
         case Err(_): ()
     Ok(destination)
 
-fn resolve_dep(dep: Dependency, cache_dir: text, lock_entry: LockEntry?) -> Result<ResolvedDep, text>:
+fn resolve_dep(dep: Dependency, cache_dir: text, lock_entry: LockEntry?, quiet: bool = false) -> Result<ResolvedDep, text>:
     if dep.is_path():
         return resolve_path_dep(dep)
 
@@ -211,7 +213,7 @@ fn resolve_dep(dep: Dependency, cache_dir: text, lock_entry: LockEntry?) -> Resu
         # If we have a lock entry with a commit, use it
         if val Some(entry) = lock_entry:
             if entry.source_type != "git" or entry.git_url != dep.git_url:
-                return git_clone_or_fetch(dep, cache_dir)
+                return git_clone_or_fetch(dep, cache_dir, quiet)
             val pinned = locked_git_dependency(dep, entry)?
             if entry.git_commit != "":
                 # Check if already cached at this commit
@@ -233,11 +235,11 @@ fn resolve_dep(dep: Dependency, cache_dir: text, lock_entry: LockEntry?) -> Resu
                             source_type: "git",
                             storage_receipts: destination.receipts,
                         ))
-            val resolved = git_clone_or_fetch(pinned, cache_dir)?
+            val resolved = git_clone_or_fetch(pinned, cache_dir, quiet)?
             if resolved.git_commit != entry.git_commit:
                 return Err("Git checkout differs from locked commit for '{dep.name}'")
             return Ok(resolved)
-        return git_clone_or_fetch(dep, cache_dir)
+        return git_clone_or_fetch(dep, cache_dir, quiet)
 
     # Registry dependency (Phase 2 -- for now, error)
     Err("Registry dependencies not yet supported (Phase 2). Use --git for '{dep.name}'.")
@@ -262,7 +264,7 @@ fn check_conflicts(resolved: [ResolvedDep]) -> [text]:
 
 
 # Resolve all dependencies from a manifest
-fn resolve_all(manifest: PackageManifest, lock: LockFile?, include_dev: bool) -> ResolutionResult:
+fn resolve_all(manifest: PackageManifest, lock: LockFile?, include_dev: bool, quiet: bool = false) -> ResolutionResult:
     val cache_dir = match resolve_package_storage_root():
         case Ok(selection): selection.path.value
         case Err(reason): return ResolutionResult(resolved: [], errors: [reason])
@@ -282,7 +284,7 @@ fn resolve_all(manifest: PackageManifest, lock: LockFile?, include_dev: bool) ->
         var lock_entry: LockEntry? = nil
         if val Some(lock_file) = lock:
             lock_entry = lock_file.find_entry(dep.name)
-        val result = resolve_dep(dep, cache_dir, lock_entry)
+        val result = resolve_dep(dep, cache_dir, lock_entry, quiet)
         match result:
             case Ok(r):
                 resolved.push(r)
@@ -295,7 +297,7 @@ fn resolve_all(manifest: PackageManifest, lock: LockFile?, include_dev: bool) ->
             var lock_entry: LockEntry? = nil
             if val Some(lock_file) = lock:
                 lock_entry = lock_file.find_entry(dep.name)
-            val result = resolve_dep(dep, cache_dir, lock_entry)
+            val result = resolve_dep(dep, cache_dir, lock_entry, quiet)
             match result:
                 case Ok(r):
                     resolved.push(r)
