@@ -204,6 +204,16 @@ run_selftest() {
     echo "SELFTEST FAIL (2f): CMD_P4_RELEASE must use --mode one-binary without --xray" >&2
     st_fails=$((st_fails + 1))
   fi
+  # 2g. Every P4 native-build carries the K1 composition root P3A used;
+  # without it the stub bootstrap_k1_selected.spl (policy "unselected")
+  # links and every command dies with PLUG-E-K1-POLICY.
+  st_k1=$(printf '%s\n' "$st_dry" | grep -F 'CMD_P3A:' | sed -n 's/.* --source \(src\/compositions\/kernel_[a-z_]*\) .*/\1/p' | head -n 1)
+  st_p4n=$(printf '%s\n' "$st_dry" | grep -c '^CMD_P4_[A-Z_]*: .* native-build ' || true)
+  st_p4k=$(printf '%s\n' "$st_dry" | grep '^CMD_P4_[A-Z_]*: .* native-build ' | grep -Fc -- " --source $st_k1 " || true)
+  if [ -z "$st_k1" ] || [ "$st_p4n" -lt 4 ] || [ "$st_p4k" -ne "$st_p4n" ]; then
+    echo "SELFTEST FAIL (2g): every CMD_P4 native-build must carry the K1 root (k1=$st_k1 with=$st_p4k of $st_p4n)" >&2
+    st_fails=$((st_fails + 1))
+  fi
 
   # 3. --simulate-p4a-fail blocks P4b in --dry-run
   st_dry_fail_rc=0
@@ -215,6 +225,10 @@ run_selftest() {
 
   # 4 & 5. Live mock execution: P3a -> P3b -> P4a -> P4b, and --simulate-p4a-fail blocks P4b
   mkdir -p "$st_dir/src/test/04_smoke" "$st_dir/runtime"
+  for st_k1_dir in kernel_llvm kernel_llvm_cranelift; do
+    mkdir -p "$st_dir/src/src/compositions/$st_k1_dir/compiler/driver"
+    : > "$st_dir/src/src/compositions/$st_k1_dir/compiler/driver/bootstrap_k1_selected.spl"
+  done
   printf 'fn main():\n    print("hello")\n' > "$st_dir/src/test/04_smoke/bootstrap_hello_world.spl"
   cat > "$st_dir/mock-p2" <<'EOF_MOCK'
 #!/bin/sh
@@ -276,6 +290,12 @@ EOF_MOCK
        ! grep -F 'bin/simple|' "$SIMPLE_MOCK_TRACE" | grep -Fq -- '--mode one-binary' || \
        grep -F 'bin/simple|' "$SIMPLE_MOCK_TRACE" | grep -Fq -- '--xray'; then
       echo "SELFTEST FAIL (4c): P4b release CLI violated zero-xray / one-binary / prod flags" >&2
+      st_fails=$((st_fails + 1))
+    fi
+    st_lp4n=$(grep -c 'p4-from-p3b/' "$SIMPLE_MOCK_TRACE" || true)
+    st_lp4k=$(grep 'p4-from-p3b/' "$SIMPLE_MOCK_TRACE" | grep -Fc -- "--source $st_k1 " || true)
+    if [ -z "$st_k1" ] || [ "$st_lp4n" -lt 2 ] || [ "$st_lp4k" -ne "$st_lp4n" ]; then
+      echo "SELFTEST FAIL (4d): every live P4 native-build must carry the K1 root (k1=$st_k1 with=$st_lp4k of $st_lp4n)" >&2
       st_fails=$((st_fails + 1))
     fi
   fi
@@ -738,8 +758,25 @@ if [ "$PATH_CHECK" -eq 1 ]; then
   exit $?
 fi
 
+# Every P4 native-build carries the K1 composition root that P3 used. Without
+# it the fail-closed stub src/compiler/80.driver/bootstrap_k1_selected.spl
+# (policy "unselected") links and every command dies with PLUG-E-K1-POLICY.
+p4_require_k1_root() {
+  case "${STAGE3_POLICY_K1_ROOT:-}" in
+    src/compositions/kernel_*) ;;
+    *)
+      echo "ERROR: [P4] invalid K1 composition root '${STAGE3_POLICY_K1_ROOT:-}' from stage3 policy" >&2
+      exit 1
+      ;;
+  esac
+  if [ ! -f "$SOURCE_ROOT/$STAGE3_POLICY_K1_ROOT/compiler/driver/bootstrap_k1_selected.spl" ]; then
+    echo "ERROR: [P4] K1 composition root missing bootstrap_k1_selected.spl: $STAGE3_POLICY_K1_ROOT" >&2
+    exit 1
+  fi
+}
+
 build_p4_sources_str() {
-  _bps_out="--source src/compositions/cuda_disabled"
+  _bps_out="--source $STAGE3_POLICY_K1_ROOT --source src/compositions/cuda_disabled"
   if [ -d "$SOURCE_ROOT/src/compositions/backends_host_only" ]; then
     _bps_out="$_bps_out --source src/compositions/backends_host_only"
   fi
@@ -749,6 +786,10 @@ build_p4_sources_str() {
   fi
   printf '%s\n' "$_bps_out"
 }
+
+case "$PHASE" in
+  p4a|p4b|p4|all) p4_require_k1_root ;;
+esac
 
 if [ "$DRY_RUN" -eq 1 ]; then
   echo "# === DRY-RUN: scripts/bootstrap/build-phase3-phase4.shs ==="
@@ -802,7 +843,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   case "$PHASE" in
     p4a|p4|all)
       echo "CMD_P4_DEBUG_XRAY: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap $dry_p4_sources --entry-closure${dry_plugin_arg} $dry_debug_flags --threads $THREADS --cache-dir $P4_DIR/cli-debug/cache --mode $P4_LINK_MODE --entry src/app/cli/main.spl --runtime-path $RUNTIME_PATH -o $P4_DIR/bin/simple-debug${EXE_EXT}"
-      echo "CMD_P4_DEBUG_DYNLIBS: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap --source src/compiler --source src/app --source src/lib --source src/plugins --entry-closure --emit-shared $dry_debug_flags --threads $THREADS --cache-dir $P4_DIR/dynlibs-debug/cache --runtime-path $RUNTIME_PATH"
+      echo "CMD_P4_DEBUG_DYNLIBS: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap --source $STAGE3_POLICY_K1_ROOT --source src/compiler --source src/app --source src/lib --source src/plugins --entry-closure --emit-shared $dry_debug_flags --threads $THREADS --cache-dir $P4_DIR/dynlibs-debug/cache --runtime-path $RUNTIME_PATH"
       echo "CMD_P4_DEBUG_SANITY: $P4_DIR/bin/simple-debug${EXE_EXT} --version && run_stage3_hello P4a-debug"
       if [ "$SIMULATE_P4A_FAIL" -eq 1 ]; then
         echo "ERROR: [G-P4A-DYN-SPY-SANITY] simulated Phase 4a sanity gate failure; blocking Phase 4b" >&2
@@ -817,7 +858,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
         exit 1
       fi
       echo "CMD_P4_RELEASE: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap $dry_p4_sources --entry-closure${dry_plugin_arg} --profile=prod --release --strip --threads $THREADS --cache-dir $P4_DIR/cli-release/cache --mode $P4_LINK_MODE --entry src/app/cli/main.spl --runtime-path $RUNTIME_PATH -o $P4_DIR/bin/simple${EXE_EXT}"
-      echo "CMD_P4_RELEASE_DYNLIBS: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap --source src/compiler --source src/app --source src/lib --source src/plugins --entry-closure --emit-shared --profile=prod --release --strip --threads $THREADS --cache-dir $P4_DIR/dynlibs-release/cache --runtime-path $RUNTIME_PATH"
+      echo "CMD_P4_RELEASE_DYNLIBS: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap --source $STAGE3_POLICY_K1_ROOT --source src/compiler --source src/app --source src/lib --source src/plugins --entry-closure --emit-shared --profile=prod --release --strip --threads $THREADS --cache-dir $P4_DIR/dynlibs-release/cache --runtime-path $RUNTIME_PATH"
       ;;
   esac
   exit 0
@@ -1145,6 +1186,7 @@ run_stage4_backend_dynlibs() {
         --target "$STAGE3_RESOLVED_TARGET" \
         --backend "$BACKEND" \
         --runtime-bundle core-c-bootstrap \
+        --source "$STAGE3_POLICY_K1_ROOT" \
         --source src/compiler \
         --source src/app \
         --source src/lib \
@@ -1232,6 +1274,7 @@ run_p4a_debug_spy() {
       --target "$STAGE3_RESOLVED_TARGET" \
       --backend "$BACKEND" \
       --runtime-bundle core-c-bootstrap \
+      --source "$STAGE3_POLICY_K1_ROOT" \
       --source src/compositions/cuda_disabled
     if [ -d "$SOURCE_ROOT/src/compositions/backends_host_only" ]; then
       set -- "$@" --source src/compositions/backends_host_only
@@ -1366,6 +1409,7 @@ run_p4b_release() {
       --target "$STAGE3_RESOLVED_TARGET" \
       --backend "$BACKEND" \
       --runtime-bundle core-c-bootstrap \
+      --source "$STAGE3_POLICY_K1_ROOT" \
       --source src/compositions/cuda_disabled
     if [ -d "$SOURCE_ROOT/src/compositions/backends_host_only" ]; then
       set -- "$@" --source src/compositions/backends_host_only
@@ -1440,6 +1484,7 @@ run_p4b_release() {
         --target "$STAGE3_RESOLVED_TARGET" \
         --backend "$BACKEND" \
         --runtime-bundle core-c-bootstrap \
+        --source "$STAGE3_POLICY_K1_ROOT" \
         --source src/compositions/cuda_disabled
       if [ -d "$SOURCE_ROOT/src/compositions/backends_host_only" ]; then
         set -- "$@" --source src/compositions/backends_host_only
