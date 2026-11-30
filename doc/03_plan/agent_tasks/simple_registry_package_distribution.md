@@ -69,6 +69,17 @@ with typed arrays. It emitted no archive bytes. The compression algorithm
 and legacy codec entrypoints were retained. The failing comparison had no
 source location. Logs use `package-write-` in the registration diagnostic
 directory. Writer interoperability remains pending.
+
+A sparse bucket map trial avoided indexed array replacement and reached the
+bit writer on rc.71. It consumed an observed working set of 9.3 GB for the
+3,072-byte fixture after about 37 seconds, so the trial was discarded and the
+original indexed hash-chain compressor retained. Its logs use
+`package-write-buckets-`. The bit writer's scalar addition was independently
+repaired. `deflate_fixed_encode_probe.spl` emitted a raw fixed block from
+three literals and an overlapping match, and Python zlib decoded exactly
+`abcabcabcabc`. Logs use `deflate-write-`. This confirms bit emission for
+the tested tokens. The full compressor still needs a rebuilt producer with
+the indexed-write repair and an independent `.spk` verification run.
 The package descriptor bytes still need schema and trusted digest validation
 before filesystem writes. PACK-01 through PACK-04 stay pending.
 
