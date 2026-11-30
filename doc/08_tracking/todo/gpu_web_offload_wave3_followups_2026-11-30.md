@@ -115,22 +115,86 @@ Files: `src/lib/gc_async_mut/gpu/engine2d/backend_metal*.spl`
     when Metal is requested. This is the board-runnable rule applied: no
     claimed Metal parity without a macOS transcript.
 
-## 3. Chrome event/animation goldens
+## 3. Chrome event/animation goldens — DONE (2026-12-01, work/gpu-w5-chrome-20261130)
 
 File: `tools/electron-shell/html_layout_compare_app.js`.
 
-- The script captures only static layout screenshots: it has no click
-  dispatch and no animation time stepping.
-- As a result, `chrome_present` is always false for the `events` and
-  `animation` suites (`ev01_before`, `ev01_after`, `ev01_scroll120`,
-  `anim01_t{0,150,300,500}`).
-- Acceptance:
-  - The script writes those 7 PNGs into the chrome dir. For animation it uses
-    the Web Animations API `currentTime` pause, not wall-clock sleeps.
-  - `html_layout_compare --suite all` reports `chrome_present=true` for all 7
-    rows, with a recorded near12 percentage per lane.
-  - Absent goldens stay "reported, not failed" until a threshold is agreed
-    with the owner.
+- DONE: `--capture-chrome <out> --suites events,animation --device-scale K`
+  writes all 7 goldens and `ev_anim_capture.json`.
+  - ev01 is clicked with a real `sendInputEvent` mouse click at the button
+    centre; the handler's banner text is checked. The scrolled golden is
+    checked at `scrollY == 120`.
+  - anim01 is captured at t = 0, 150, 300 and 500 ms by a Web Animations
+    pause plus `currentTime` seek; the paused state is checked. No
+    wall-clock sleeps are used.
+  - Frames that must differ are asserted to differ.
+  - Chrome runs with `--force-device-scale-factor=K --hide-scrollbars`.
+- DONE: the compare app scores event and animation frames at device scale K
+  (`--device-scale 4` gives 384 dpi), through one new readback entry,
+  `simple_web_layout_render_html_readback_engine2d_result_at_device_scale`.
+  - That entry covers time and scroll, and it gives the CPU oracle the same
+    engine2d-software pipeline.
+  - `--require-chrome` fails a frame that has no golden.
+    `--chrome-baseline <file>` ratchets near12 per `frame@lane`, failing
+    a drop of more than 0.05 points.
+- DONE: the "page-scroll readback-result entry" gap below is closed by the same
+  entry. A JIT probe shows vulkan and cuda scroll frames are
+  `device_readback` with 0 px vs software at k=1 and k=4, scroll 0 and 120.
+- Animation, measured at dpr4 with a JIT run (no fallback):
+  - Lanes: software, vulkan and cuda.
+  - Per frame: `chrome_near12 = 99.76%` for every frame and lane.
+  - GPU vs oracle: 0 px mismatch on every frame.
+  - Baseline:
+    `examples/browser/html_layout_compare/chrome_event_animation_near12_baseline.Linux-aarch64.dpr4.txt`.
+- DONE: the events suite runs under JIT.
+  - The abort was a JsLogger/LogLevel module split.
+  - The empty document was a seed JIT nested-pattern miss, worked around.
+  - See `doc/08_tracking/bug/compare_app_events_jit_loglevel_abort_2026-11-30.md`
+    and `doc/08_tracking/bug/seed_jit_nested_enum_pattern_miss_2026-12-01.md`.
+  - Committed-path ev01 near12 on all three lanes: 99.87 before, 99.85 after
+    the click, 99.92 scrolled. Every lane is 0 px from the oracle.
+- OPEN, unexplained: GPU engine creation is refused intermittently inside the
+  spec.
+  - Engine2D now prints `[engine2d] backend <b> unavailable, using cpu:
+    <reason>`.
+  - The spec reports such a lane as `not exercised in this run (<reason>)`.
+    It never passes it as compared.
+  - Final 10 runs on 05c8d6904ae: the spec passed 10/10.
+    - cuda: `CUDA context creation failed before 2D render kernel load` in
+      6/10 runs.
+    - vulkan: `vkCreateDevice ... 5 attempt(s): VK_ERROR_INITIALIZATION_FAILED`
+      once (first frame only).
+    - vulkan probe child: failed once.
+  - Refusal rate: cuda was refused in 1/10 spec runs before the rebase onto
+    05c8d6904ae and in 6/10 in the first post-rebase loop.
+  - The final-HEAD loop (b2f52a3a8f5 plus docs) ran an hour later: 10/10
+    passed, every lane was exercised, with 0 refusals and 0 px mismatches.
+  - The refusals cluster in time windows, not in code. The trigger is open.
+  - Not reproduced in about 50 direct runs, all 0 refusals, with the same
+    binary and dpr4. What was varied:
+    - three-lane loops under 12G and 24G cgroups;
+    - probe -> measured sequences;
+    - the test runner's SIMPLE_* vars set;
+    - after Electron;
+    - children of a JIT `process_run_bounded` parent;
+    - `DISPLAY=:99` vs unset, A/B 6+6.
+  - A child spawned by the spec has the same `/proc/self/limits`, signal
+    masks, caps and cgroup as a shell child, and its parent holds no nvidia
+    fds.
+  - So far the refusals happen only for children of the interpreted spec
+    process under `test`.
+  - The spec excuses ANY `[engine2d] backend <b> unavailable` reason, so a run
+    can pass with a GPU lane not compared. It always prints `not exercised in
+    this run (<reason>)` when that happens.
+  - There is no Simple-side CUDA retry pattern to mirror; the vkCreateDevice
+    retry lives in the Rust seed. Some failures persist for the whole
+    process, so no retry was added.
+- OPEN: the first Vulkan dpr4 frame once differed from the oracle by 96 px.
+  See `doc/08_tracking/bug/vulkan_first_frame_96px_parity_flake_2026-12-01.md`.
+- Spec:
+  `test/03_system/app/simple_web/feature/chrome_event_animation_gpu_compare_spec.spl`.
+  - It runs the app as a JIT child process, one child per suite.
+  - It prints `not exercised` when Electron or an X display is missing.
 
 ## 4. M3: cuda_vulkan ownership ping-pong batching
 
@@ -248,9 +312,10 @@ Both are exported, and the app now uses them.
 
 Still open:
 
-- A readback-result entry for page scroll:
-  `simple_web_layout_render_html_readback_engine2d_result_at_scroll(html, w, h, scroll_y, backend) -> SimpleWebLayoutEngine2DReadbackResult`.
-  Until it exists, the GPU `ev01_scroll_*` rows are `not exercised`.
+- DONE 2026-11-30 (work/gpu-w5-chrome-20261130): page scroll has a
+  readback-result entry. It is
+  `simple_web_layout_render_html_readback_engine2d_result_at_device_scale(.., scroll_y, ..)`,
+  and the CPU scroll oracle is engine2d-software, not the standalone renderer.
 - DONE 2026-11-30 (work/gpu-w3-v14-20261130): the `.ui.sdn` path no longer
   renders through `BrowserBackend`. The compare app builds one full-CSS document
   (`browser_full_css_document_html`) and renders every lane, CPU oracle
