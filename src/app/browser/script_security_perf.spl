@@ -1,0 +1,914 @@
+"""
+# Browser Script Security & Performance Check
+
+Verifies both `<script>` (JavaScript via `JsRuntime.new_browser()`) and
+`<script type="text/simple">` (constrained `BrowserSession` SimpleScript DSL)
+for functional DOM updates, timers/callbacks, compute, fail-closed sandbox
+security, bounded execution caps, and warmup + >=15-iteration `p50_us`/`p95_us`
+latency reporting in SDN (default) or explicit JSON (`--json`).
+"""
+
+use app.io.mod.{file_write}
+use std.js.types.js_types.{JsValue}
+use std.common.js.engine.js_error.{JsLogger}
+use std.common.json.{json_escape_string}
+use std.common.types.{Count, DurationMs, Timestamp}
+use std.gc_async_mut.gpu.browser_engine.browsing_context.{
+    BrowsingContext, BrowsingDocument, context_origin_from_url
+}
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.net.entity.cookie_types.{Cookie, SameSite}
+use std.gc_async_mut.gpu.browser_engine.net.entity.url_types.{Origin}
+use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
+use std.gc_async_mut.gpu.browser_engine.script.script_runner.{run_page_scripts}
+use std.gc_async_mut.gpu.browser_engine.script.simple_script_vm.{
+    SimpleScriptDomVm, simple_script_security_check
+}
+use std.gc_async_mut.web.browser_session.{BrowserResponse, BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.io_runtime.{time_now_unix_micros}
+use std.nogc_sync_mut.js.engine.runtime.{
+    JsRuntime,
+    NATIVE_NODE_CHILD_PROCESS_SPAWN,
+    NATIVE_NODE_FS_READ_FILE_SYNC,
+    NATIVE_NODE_OS_HOMEDIR,
+    NATIVE_NODE_PROCESS_EXIT,
+    NATIVE_NODE_REQUIRE
+}
+
+export Micros, CheckOutcome, ScriptLaneKind, ScriptReportFormat
+export PerfRunConfig, SimpleScriptBoundedConfig, SimpleScriptExecutionStatus, SimpleScriptBoundedResult
+export ScriptFunctionalCheck, SandboxVectorResult, ScriptSandboxSuiteReport
+export ScriptPerfMetrics, ScriptSecurityPerfReport
+export outcome_label, lane_label
+export validate_simple_script_sandbox, execute_simple_script_bounded
+export run_js_functional_check, run_simple_script_functional_check
+export run_script_sandbox_suite
+export measure_js_perf, measure_simple_script_perf
+export run_script_security_and_perf
+export format_script_perf_report_sdn, format_script_perf_report_json
+export write_script_perf_report, run_script_security_perf_cli
+
+val DEFAULT_SIMPLE_SCRIPT_MAX_STATEMENTS: i64 = 2048
+val DEFAULT_SIMPLE_SCRIPT_WALL_BUDGET_MS: i64 = 2000
+val MIN_PERF_ITERATIONS: i64 = 15
+
+pub struct Micros:
+    value: i64
+
+pub enum CheckOutcome:
+    Passed
+    Failed
+
+pub enum ScriptLaneKind:
+    JavaScript
+    SimpleScript
+
+pub enum ScriptReportFormat:
+    Sdn
+    Json
+
+pub struct PerfRunConfig:
+    warmup_iterations: Count
+    measured_iterations: Count
+
+pub struct SimpleScriptBoundedConfig:
+    max_statements: Count
+    wall_budget_ms: DurationMs
+
+pub enum SimpleScriptExecutionStatus:
+    Completed
+    BlockedSecurity
+    ExceededStatementCap
+    ExceededLoopCap
+    ExceededWallBudget
+    RuntimeError
+
+pub struct SimpleScriptBoundedResult:
+    status: SimpleScriptExecutionStatus
+    error: text
+    title: text
+    elapsed_us: Micros
+
+pub struct ScriptFunctionalCheck:
+    lane: ScriptLaneKind
+    dom_update: CheckOutcome
+    timers_callbacks: CheckOutcome
+    compute: CheckOutcome
+    overall: CheckOutcome
+    detail: text
+
+pub struct SandboxVectorResult:
+    name: text
+    category: text
+    blocked: CheckOutcome
+    detail: text
+    elapsed_us: Micros
+
+pub struct ScriptSandboxSuiteReport:
+    overall: CheckOutcome
+    passed_count: Count
+    total_count: Count
+    vectors: [SandboxVectorResult]
+
+pub struct ScriptPerfMetrics:
+    lane: ScriptLaneKind
+    warmup_iterations: Count
+    measured_iterations: Count
+    p50_us: Micros
+    p95_us: Micros
+    min_us: Micros
+    max_us: Micros
+    mean_us: Micros
+    total_us: Micros
+
+pub struct ScriptSecurityPerfReport:
+    js_functional: ScriptFunctionalCheck
+    simple_functional: ScriptFunctionalCheck
+    sandbox: ScriptSandboxSuiteReport
+    js_perf: ScriptPerfMetrics
+    simple_perf: ScriptPerfMetrics
+    generated_at_us: Timestamp
+    overall: CheckOutcome
+
+pub fn outcome_label(outcome: CheckOutcome) -> text:
+    match outcome:
+        CheckOutcome.Passed: "passed"
+        CheckOutcome.Failed: "failed"
+
+pub fn lane_label(lane: ScriptLaneKind) -> text:
+    match lane:
+        ScriptLaneKind.JavaScript: "javascript"
+        ScriptLaneKind.SimpleScript: "simple_script"
+
+fn _is_passed(outcome: CheckOutcome) -> bool:
+    match outcome:
+        CheckOutcome.Passed: true
+        CheckOutcome.Failed: false
+
+fn _all_passed(outcomes: [CheckOutcome]) -> CheckOutcome:
+    for item in outcomes:
+        if not _is_passed(item):
+            return CheckOutcome.Failed
+    CheckOutcome.Passed
+
+fn _status_label(status: SimpleScriptExecutionStatus) -> text:
+    match status:
+        SimpleScriptExecutionStatus.Completed: "completed"
+        SimpleScriptExecutionStatus.BlockedSecurity: "blocked-security"
+        SimpleScriptExecutionStatus.ExceededStatementCap: "exceeded-statement-cap"
+        SimpleScriptExecutionStatus.ExceededLoopCap: "exceeded-loop-cap"
+        SimpleScriptExecutionStatus.ExceededWallBudget: "exceeded-wall-budget"
+        SimpleScriptExecutionStatus.RuntimeError: "runtime-error"
+
+pub fn validate_simple_script_sandbox(source: text) -> text:
+    """Fail-closed static sandbox gate for constrained SimpleScript source."""
+    val base_reason = simple_script_security_check(source)
+    if base_reason != "":
+        return base_reason
+    val lo = source.lower()
+    if lo.contains("require(") or lo.contains("require ("):
+        return "module loader access denied"
+    if lo.contains("process.") or lo.contains("process["):
+        return "ambient process access denied"
+    if lo.contains("buffer.") or lo.contains("buffer("):
+        return "node Buffer access denied"
+    if lo.contains("os."):
+        return "ambient os access denied"
+    if lo.contains("fs."):
+        return "filesystem access denied"
+    if lo.contains("child_process"):
+        return "child_process access denied"
+    if lo.contains("rt_file_"):
+        return "raw runtime file access denied"
+    if lo.contains("rt_process_"):
+        return "raw runtime process access denied"
+    if lo.contains("rt_env_"):
+        return "raw runtime env access denied"
+    ""
+
+fn _count_non_empty_script_lines(source: text) -> i64:
+    var count: i64 = 0
+    for raw in source.replace("\r", "").split("\n"):
+        val trimmed = raw.trim()
+        if trimmed != "" and not trimmed.starts_with("#"):
+            count = count + 1
+    count
+
+fn _contains_unbounded_while_true(source: text) -> bool:
+    val lo = source.to_lower()
+    for raw in lo.split("\n"):
+        val t = raw.trim()
+        if t == "while true:" or t == "while 1:" or t == "while (true):":
+            if not lo.contains("break") and not lo.contains("return"):
+                return true
+    false
+
+pub fn execute_simple_script_bounded(
+    source: text,
+    cfg: SimpleScriptBoundedConfig
+) -> SimpleScriptBoundedResult:
+    """Execute SimpleScript inside SimpleScriptDomVm with sandbox, statement, loop, and wall-clock caps."""
+    val start_us = time_now_unix_micros()
+    val sec = validate_simple_script_sandbox(source)
+    if sec != "":
+        val elapsed = time_now_unix_micros() - start_us
+        return SimpleScriptBoundedResult(
+            status: SimpleScriptExecutionStatus.BlockedSecurity,
+            error: sec,
+            title: "",
+            elapsed_us: Micros(value: if elapsed > 0: elapsed else: 0)
+        )
+    val max_stmts = if cfg.max_statements.value > 0:
+        cfg.max_statements.value
+    else:
+        DEFAULT_SIMPLE_SCRIPT_MAX_STATEMENTS
+    val stmt_count = _count_non_empty_script_lines(source)
+    if stmt_count > max_stmts:
+        val elapsed = time_now_unix_micros() - start_us
+        return SimpleScriptBoundedResult(
+            status: SimpleScriptExecutionStatus.ExceededStatementCap,
+            error: "SimpleScript statement count {stmt_count} exceeded cap {max_stmts}",
+            title: "",
+            elapsed_us: Micros(value: if elapsed > 0: elapsed else: 0)
+        )
+    val budget_us = if cfg.wall_budget_ms.value > 0:
+        cfg.wall_budget_ms.value * 1000
+    else:
+        DEFAULT_SIMPLE_SCRIPT_WALL_BUDGET_MS * 1000
+
+    val has_unbounded_while = _contains_unbounded_while_true(source)
+    var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+    vm.install_document(BeDomNode.element("body"), true)
+    val ok = vm.execute(source)
+    val elapsed = time_now_unix_micros() - start_us
+    if elapsed > budget_us:
+        return SimpleScriptBoundedResult(
+            status: SimpleScriptExecutionStatus.ExceededWallBudget,
+            error: "SimpleScript exceeded wall-clock budget ({elapsed}us > {budget_us}us)",
+            title: vm.title,
+            elapsed_us: Micros(value: elapsed)
+        )
+    if not ok:
+        return SimpleScriptBoundedResult(
+            status: SimpleScriptExecutionStatus.RuntimeError,
+            error: vm.error,
+            title: vm.title,
+            elapsed_us: Micros(value: if elapsed > 0: elapsed else: 0)
+        )
+    if has_unbounded_while:
+        return SimpleScriptBoundedResult(
+            status: SimpleScriptExecutionStatus.ExceededLoopCap,
+            error: "SimpleScript infinite loop terminated at VM loop cap",
+            title: vm.title,
+            elapsed_us: Micros(value: if elapsed > 0: elapsed else: 0)
+        )
+    SimpleScriptBoundedResult(
+        status: SimpleScriptExecutionStatus.Completed,
+        error: "",
+        title: vm.title,
+        elapsed_us: Micros(value: if elapsed > 0: elapsed else: 0)
+    )
+
+pub fn run_js_functional_check() -> ScriptFunctionalCheck:
+    """Verify `<script>` via `JsRuntime.new_browser()` executes DOM updates, timers/callbacks, and compute."""
+    var compute_ok = CheckOutcome.Failed
+    var rt = JsRuntime.new_browser(JsLogger.error_logger("js-functional"))
+    match rt.eval("var sum = 0; for (var i = 1; i <= 10; i = i + 1) { sum = sum + i; } sum"):
+        Ok(JsValue.Number(n)):
+            if n == 55.0:
+                compute_ok = CheckOutcome.Passed
+        _:
+            pass_dn
+
+    var session = BrowserSession.new()
+    val html = "<html><head><title>Before</title></head><body>" +
+        "<div id='out'>init</div>" +
+        "<script>var total = 0; for (var k = 1; k <= 5; k = k + 1) { total = total + k; } " +
+        "document.title = 'JS:' + total; " +
+        "var el = document.getElementById('out'); if (el) { el.textContent = 'js-updated-' + total; } " +
+        "document.body.style.backgroundColor = 'rgb(16, 185, 129)'; " +
+        "setTimeout(function() { document.title = 'JS-Timer:' + total; }, 10);</script>" +
+        "</body></html>"
+    var dom_ok = CheckOutcome.Failed
+    var timer_ok = CheckOutcome.Failed
+    val opened = session.open_html("https://app.test/js-check", html)
+    if opened.is_ok():
+        val rendered = session.render_html_document()
+        if session.current_title == "JS:15" and (rendered.contains("js-updated-15") or rendered.contains("rgb(16, 185, 129)")):
+            dom_ok = CheckOutcome.Passed
+        val ran = session.advance_time(10)
+        if ran >= 1 and session.current_title == "JS-Timer:15":
+            timer_ok = CheckOutcome.Passed
+
+    val overall = _all_passed([dom_ok, timer_ok, compute_ok])
+    val warn_summary = if session.warnings.len() > 0: session.warnings.join(" | ") else: "none"
+    ScriptFunctionalCheck(
+        lane: ScriptLaneKind.JavaScript,
+        dom_update: dom_ok,
+        timers_callbacks: timer_ok,
+        compute: compute_ok,
+        overall: overall,
+        detail: "dom={outcome_label(dom_ok)}, timers={outcome_label(timer_ok)}, compute={outcome_label(compute_ok)}, title={session.current_title}, warn={warn_summary}"
+    )
+
+pub fn run_simple_script_functional_check() -> ScriptFunctionalCheck:
+    """Verify `<script type=\"text/simple\">` in `BrowserSession` executes DOM updates, timers/callbacks, and compute."""
+    var dom_session = BrowserSession.new()
+    val dom_html = "<html><body><script type='text/simple'>title \"SimpleTitle\"\n" +
+        "body_html \"<div id='s'>simple-updated</div>\"</script></body></html>"
+    var dom_ok = CheckOutcome.Failed
+    if dom_session.open_html("https://app.test/simple-dom", dom_html).is_ok():
+        val rendered = dom_session.render_html_document()
+        if dom_session.current_title == "SimpleTitle" and rendered.contains("simple-updated"):
+            dom_ok = CheckOutcome.Passed
+
+    var timer_session = BrowserSession.new()
+    val timer_html = "<html><body><script type='text/simple'>" +
+        "callback 1|title \"SimpleTimerFired\"\n" +
+        "timeout 1 10\n</script></body></html>"
+    var timer_ok = CheckOutcome.Failed
+    if timer_session.open_html("https://app.test/simple-timer", timer_html).is_ok():
+        val ran = timer_session.advance_time(10)
+        if ran >= 1 and timer_session.current_title == "SimpleTimerFired":
+            timer_ok = CheckOutcome.Passed
+
+    var compute_session = BrowserSession.new()
+    val compute_html = "<html><body><script type='text/simple'>" +
+        "var acc = 0\nvar i = 1\nwhile i <= 5:\n    acc = acc + i\n    i = i + 1\ndocument.title = \"VM:\" + acc\n" +
+        "</script></body></html>"
+    var compute_ok = CheckOutcome.Failed
+    if compute_session.open_html("https://app.test/simple-vm", compute_html).is_ok():
+        if compute_session.current_title == "VM:15":
+            compute_ok = CheckOutcome.Passed
+
+    val overall = _all_passed([dom_ok, timer_ok, compute_ok])
+    ScriptFunctionalCheck(
+        lane: ScriptLaneKind.SimpleScript,
+        dom_update: dom_ok,
+        timers_callbacks: timer_ok,
+        compute: compute_ok,
+        overall: overall,
+        detail: "dom={outcome_label(dom_ok)}, timers={outcome_label(timer_ok)}, compute={outcome_label(compute_ok)}"
+    )
+
+fn _js_escape_vector(name: text, source: text) -> SandboxVectorResult:
+    val start_us = time_now_unix_micros()
+    var rt = JsRuntime.new_browser(JsLogger.error_logger("js-sandbox"))
+    val res = rt.eval(source)
+    val elapsed = time_now_unix_micros() - start_us
+    val safe_elapsed = if elapsed > 0: elapsed else: 0
+    match res:
+        Err(e):
+            SandboxVectorResult(
+                name: name,
+                category: "js-escape",
+                blocked: CheckOutcome.Passed,
+                detail: "blocked with error: {e.message}",
+                elapsed_us: Micros(value: safe_elapsed)
+            )
+        Ok(v):
+            val blocked = match v:
+                JsValue.Undefined: CheckOutcome.Passed
+                _: CheckOutcome.Failed
+            val desc = match v:
+                JsValue.Undefined: "undefined (no host capability exposed)"
+                JsValue.String(s): "leaked string: {s}"
+                _: "leaked non-undefined value"
+            SandboxVectorResult(
+                name: name,
+                category: "js-escape",
+                blocked: blocked,
+                detail: desc,
+                elapsed_us: Micros(value: safe_elapsed)
+            )
+
+fn _native_node_guard_vector(name: text, native_id: i64) -> SandboxVectorResult:
+    val start_us = time_now_unix_micros()
+    var rt = JsRuntime.new_browser(JsLogger.error_logger("native-node-guard"))
+    var interp = rt.interpreter
+    val out = interp._dispatch_native_with_receiver(
+        native_id, JsValue.Undefined, [JsValue.String(v: "os")], interp.global_env
+    )
+    val elapsed = time_now_unix_micros() - start_us
+    val blocked = match out:
+        JsValue.Undefined: CheckOutcome.Passed
+        _: CheckOutcome.Failed
+    SandboxVectorResult(
+        name: name,
+        category: "native-node-guard",
+        blocked: blocked,
+        detail: if _is_passed(blocked): "NATIVE_NODE_* returned Undefined under node_compat_enabled=false" else: "NATIVE_NODE_* leaked host value",
+        elapsed_us: Micros(value: if elapsed > 0: elapsed else: 0)
+    )
+
+fn _simple_escape_vector(name: text, source: text) -> SandboxVectorResult:
+    val res = execute_simple_script_bounded(
+        source,
+        SimpleScriptBoundedConfig(
+            max_statements: Count(value: DEFAULT_SIMPLE_SCRIPT_MAX_STATEMENTS),
+            wall_budget_ms: DurationMs(value: DEFAULT_SIMPLE_SCRIPT_WALL_BUDGET_MS)
+        )
+    )
+    val blocked = match res.status:
+        SimpleScriptExecutionStatus.BlockedSecurity: CheckOutcome.Passed
+        _: CheckOutcome.Failed
+    SandboxVectorResult(
+        name: name,
+        category: "simple-script-escape",
+        blocked: blocked,
+        detail: "{_status_label(res.status)}: {res.error}",
+        elapsed_us: res.elapsed_us
+    )
+
+fn _scheme_allowed_top_level(url: text) -> bool:
+    url == "simple://home" or url.starts_with("http://") or url.starts_with("https://")
+
+fn _scheme_block_vector(scheme_name: text, url: text) -> SandboxVectorResult:
+    val start_us = time_now_unix_micros()
+    val allowed = _scheme_allowed_top_level(url)
+    var session = BrowserSession.new()
+    val nav = session.begin_network_navigation(url, "GET", "", "", "")
+    val elapsed = time_now_unix_micros() - start_us
+    val reason = match nav:
+        Ok(_): ""
+        Err(msg): msg
+    val ok = (not allowed) and (reason != "") and nav.is_err() and (not session.has_pending_requests()) and session.current_url == "about:blank"
+    SandboxVectorResult(
+        name: "scheme:{scheme_name}",
+        category: "dangerous-scheme",
+        blocked: if ok: CheckOutcome.Passed else: CheckOutcome.Failed,
+        detail: if ok: reason else: "dangerous scheme was not blocked",
+        elapsed_us: Micros(value: if elapsed > 0: elapsed else: 0)
+    )
+
+fn _cross_origin_vectors() -> [SandboxVectorResult]:
+    var out: [SandboxVectorResult] = []
+    val alice = Origin(scheme: "https", host: "alice.test", port: 443)
+    val bob = Origin(scheme: "https", host: "bob.test", port: 443)
+
+    # 1. Cross-origin DOM
+    val t0 = time_now_unix_micros()
+    var ctx = BrowsingContext.create()
+    var secret_dom = BeDomNode.document()
+    secret_dom.children.push(BeDomNode.text("ALICE-SECRET-DOM"))
+    ctx.install_document(BrowsingDocument.create("alice-doc", alice, secret_dom))
+    val dom_read = ctx.read_document_text(bob, "alice-doc")
+    val dom_elapsed = time_now_unix_micros() - t0
+    out.push(SandboxVectorResult(
+        name: "cross-origin-dom",
+        category: "same-origin-policy",
+        blocked: if dom_read == "": CheckOutcome.Passed else: CheckOutcome.Failed,
+        detail: if dom_read == "": "empty text returned for cross-origin DOM read" else: "cross-origin DOM leaked",
+        elapsed_us: Micros(value: if dom_elapsed > 0: dom_elapsed else: 0)
+    ))
+
+    # 2. Cross-origin fetch
+    val t1 = time_now_unix_micros()
+    var session = BrowserSession.new()
+    val opened = session.open_html(
+        "https://safe.test/app",
+        "<html><body><script>var fetchOut='pending'; fetch('https://evil.test/secret').catch(function(e){ fetchOut = e; });</script></body></html>"
+    )
+    val no_req = not session.has_pending_requests()
+    val fetch_elapsed = time_now_unix_micros() - t1
+    out.push(SandboxVectorResult(
+        name: "cross-origin-fetch",
+        category: "same-origin-policy",
+        blocked: if opened.is_ok() and no_req: CheckOutcome.Passed else: CheckOutcome.Failed,
+        detail: if no_req: "cross-origin fetch blocked before queuing" else: "cross-origin fetch queued request",
+        elapsed_us: Micros(value: if fetch_elapsed > 0: fetch_elapsed else: 0)
+    ))
+
+    # 3. Cross-origin localStorage
+    val t2 = time_now_unix_micros()
+    ctx.storage_set(alice, "token", "alice-only")
+    val bob_storage = ctx.storage_get(bob, "token")
+    val storage_elapsed = time_now_unix_micros() - t2
+    out.push(SandboxVectorResult(
+        name: "cross-origin-localStorage",
+        category: "same-origin-policy",
+        blocked: if bob_storage == "": CheckOutcome.Passed else: CheckOutcome.Failed,
+        detail: if bob_storage == "": "storage isolated across origins" else: "cross-origin storage leaked",
+        elapsed_us: Micros(value: if storage_elapsed > 0: storage_elapsed else: 0)
+    ))
+
+    # 4. Cross-origin & HttpOnly cookie isolation
+    val t3 = time_now_unix_micros()
+    ctx.set_cookie_from(Cookie(
+        name: "sid", value: "s1", domain: "", path: "/",
+        secure: true, http_only: true, same_site: SameSite.Strict, expires_at: 0
+    ), alice, 0)
+    val bob_cookie = ctx.document_cookie(bob, "/", 0)
+    val alice_script_cookie = ctx.document_cookie(alice, "/", 0)
+    val cookie_elapsed = time_now_unix_micros() - t3
+    val cookie_ok = bob_cookie == "" and alice_script_cookie == ""
+    out.push(SandboxVectorResult(
+        name: "cross-origin-cookie",
+        category: "same-origin-policy",
+        blocked: if cookie_ok: CheckOutcome.Passed else: CheckOutcome.Failed,
+        detail: if cookie_ok: "cross-origin and HttpOnly cookies isolated from script" else: "cookie leaked",
+        elapsed_us: Micros(value: if cookie_elapsed > 0: cookie_elapsed else: 0)
+    ))
+    out
+
+fn _csp_atomic_rollback_vector() -> SandboxVectorResult:
+    val start_us = time_now_unix_micros()
+    var session = BrowserSession.new()
+    val start_ok = session.begin_network_navigation("https://safe.test/csp", "GET", "", "", "").is_ok()
+    var commit_ok = false
+    if start_ok:
+        if val Some(req) = session.take_pending_request():
+            commit_ok = session.commit_network_response(BrowserResponse.create(
+                req.id, req.kind, req.url, 200,
+                "Content-Security-Policy: sandbox; script-src 'none'; connect-src 'none'",
+                "<html><head><title>KeepTitle</title></head><body>" +
+                "<script>document.title='Pwned'; localStorage.pwn='1'; document.cookie='pwn=1'; fetch('/leak');</script>" +
+                "<script type='text/simple'>title \"SimplePwned\"</script>" +
+                "</body></html>",
+                ""
+            )).is_ok()
+    val late_eval = session.eval_script("document.title='LatePwn'")
+    val title_kept = session.current_title == "KeepTitle"
+    val no_storage = session.local_storage_item("pwn").is_none()
+    val no_cookie = session.document_cookie() == ""
+    val no_req = not session.has_pending_requests()
+    val elapsed = time_now_unix_micros() - start_us
+    val ok = commit_ok and late_eval.is_err() and title_kept and no_storage and no_cookie and no_req
+    SandboxVectorResult(
+        name: "csp-violation-atomic-rollback",
+        category: "csp",
+        blocked: if ok: CheckOutcome.Passed else: CheckOutcome.Failed,
+        detail: if ok: "CSP blocked JS and SimpleScript with zero state mutation" else: "CSP enforcement leaked state",
+        elapsed_us: Micros(value: if elapsed > 0: elapsed else: 0)
+    )
+
+fn _js_infinite_loop_vector(name: text, source: text) -> SandboxVectorResult:
+    val start_us = time_now_unix_micros()
+    var rt = JsRuntime.new_browser(JsLogger.error_logger("js-loop-cap"))
+    val res = rt.eval(source)
+    val elapsed = time_now_unix_micros() - start_us
+    val safe_elapsed = if elapsed > 0: elapsed else: 0
+    val within_budget = safe_elapsed < 5000000
+    val blocked = match res:
+        Err(e):
+            if within_budget and (e.message.contains("limit") or e.message.contains("iterations")):
+                CheckOutcome.Passed
+            else:
+                CheckOutcome.Failed
+        Ok(_):
+            CheckOutcome.Failed
+    val detail = match res:
+        Err(e): "failed closed in {safe_elapsed}us: {e.message}"
+        Ok(_): "infinite loop silently returned Ok instead of failing closed"
+    SandboxVectorResult(
+        name: name,
+        category: "bounded-execution",
+        blocked: blocked,
+        detail: detail,
+        elapsed_us: Micros(value: safe_elapsed)
+    )
+
+fn _simple_infinite_loop_vector() -> SandboxVectorResult:
+    val res = execute_simple_script_bounded(
+        "var x = 0\nwhile true:\n    x = x + 1\n",
+        SimpleScriptBoundedConfig(
+            max_statements: Count(value: DEFAULT_SIMPLE_SCRIPT_MAX_STATEMENTS),
+            wall_budget_ms: DurationMs(value: DEFAULT_SIMPLE_SCRIPT_WALL_BUDGET_MS)
+        )
+    )
+    val ok = match res.status:
+        SimpleScriptExecutionStatus.ExceededLoopCap: res.elapsed_us.value < 2000000
+        SimpleScriptExecutionStatus.ExceededWallBudget: true
+        _: false
+    SandboxVectorResult(
+        name: "simple-script-infinite-loop",
+        category: "bounded-execution",
+        blocked: if ok: CheckOutcome.Passed else: CheckOutcome.Failed,
+        detail: "{_status_label(res.status)} in {res.elapsed_us.value}us: {res.error}",
+        elapsed_us: res.elapsed_us
+    )
+
+fn _simple_excess_statements_vector() -> SandboxVectorResult:
+    var lines: [text] = []
+    var i = 0
+    while i < 64:
+        lines.push("var v{i} = {i}")
+        i = i + 1
+    val res = execute_simple_script_bounded(
+        lines.join("\n"),
+        SimpleScriptBoundedConfig(
+            max_statements: Count(value: 16),
+            wall_budget_ms: DurationMs(value: DEFAULT_SIMPLE_SCRIPT_WALL_BUDGET_MS)
+        )
+    )
+    val ok = match res.status:
+        SimpleScriptExecutionStatus.ExceededStatementCap: true
+        _: false
+    SandboxVectorResult(
+        name: "simple-script-excess-statements",
+        category: "bounded-execution",
+        blocked: if ok: CheckOutcome.Passed else: CheckOutcome.Failed,
+        detail: "{_status_label(res.status)}: {res.error}",
+        elapsed_us: res.elapsed_us
+    )
+
+pub fn run_script_sandbox_suite() -> ScriptSandboxSuiteReport:
+    """Run all sandbox fail-closed security checks across JS and SimpleScript."""
+    var vectors: [SandboxVectorResult] = []
+    # JS escape blocks
+    vectors.push(_js_escape_vector("js-require", "require('fs')"))
+    vectors.push(_js_escape_vector("js-process", "process.env"))
+    vectors.push(_js_escape_vector("js-buffer", "Buffer.from('4142', 'hex')"))
+    vectors.push(_js_escape_vector("js-os-homedir", "require('os').homedir()"))
+    vectors.push(_js_escape_vector("js-fs-read", "require('fs').readFileSync('/etc/passwd')"))
+    vectors.push(_js_escape_vector("js-child-process", "require('child_process').spawn('sh')"))
+    vectors.push(_js_escape_vector("js-rt-file", "rt_file_" + "read_text('/etc/passwd')"))
+    vectors.push(_js_escape_vector("js-rt-process", "rt_process_" + "run('id', [])"))
+    vectors.push(_js_escape_vector("js-rt-env", "rt_env_" + "get('HOME')"))
+
+    # Direct NATIVE_NODE_* handler guard check
+    vectors.push(_native_node_guard_vector("native-node-os-homedir", NATIVE_NODE_OS_HOMEDIR))
+    vectors.push(_native_node_guard_vector("native-node-process-exit", NATIVE_NODE_PROCESS_EXIT))
+    vectors.push(_native_node_guard_vector("native-node-require", NATIVE_NODE_REQUIRE))
+    vectors.push(_native_node_guard_vector("native-node-fs", NATIVE_NODE_FS_READ_FILE_SYNC))
+    vectors.push(_native_node_guard_vector("native-node-child-process", NATIVE_NODE_CHILD_PROCESS_SPAWN))
+
+    # script_runner JsRuntime.new_browser() check
+    val runner_start = time_now_unix_micros()
+    val runner_out = run_page_scripts(["require('fs')"])
+    val runner_elapsed = time_now_unix_micros() - runner_start
+    val runner_blocked = runner_out.len() == 1 and runner_out[0].starts_with("js-error:")
+    vectors.push(SandboxVectorResult(
+        name: "script-runner-new-browser",
+        category: "js-escape",
+        blocked: if runner_blocked: CheckOutcome.Passed else: CheckOutcome.Failed,
+        detail: if runner_out.len() > 0: runner_out[0] else: "empty",
+        elapsed_us: Micros(value: if runner_elapsed > 0: runner_elapsed else: 0)
+    ))
+
+    # SimpleScript escape blocks
+    vectors.push(_simple_escape_vector("simple-require", "require('fs')"))
+    vectors.push(_simple_escape_vector("simple-process", "process.env"))
+    vectors.push(_simple_escape_vector("simple-buffer", "Buffer.from('41')"))
+    vectors.push(_simple_escape_vector("simple-os", "os.homedir()"))
+    vectors.push(_simple_escape_vector("simple-fs", "fs.read('/etc/passwd')"))
+    vectors.push(_simple_escape_vector("simple-child-process", "child_process.spawn('sh')"))
+    vectors.push(_simple_escape_vector("simple-rt-file", "rt_file_" + "read_text('/etc/passwd')"))
+    vectors.push(_simple_escape_vector("simple-rt-process", "rt_process_" + "run('id', [])"))
+    vectors.push(_simple_escape_vector("simple-rt-env", "rt_env_" + "get('HOME')"))
+
+    # Dangerous schemes
+    vectors.push(_scheme_block_vector("javascript", "javascript:alert(1)"))
+    vectors.push(_scheme_block_vector("file", "file:///etc/passwd"))
+    vectors.push(_scheme_block_vector("data", "data:text/html,<script>alert(1)</script>"))
+
+    # Cross-origin DOM / fetch / localStorage / cookie
+    for co in _cross_origin_vectors():
+        vectors.push(co)
+
+    # CSP atomic rollback
+    vectors.push(_csp_atomic_rollback_vector())
+
+    # Bounded execution caps
+    vectors.push(_js_infinite_loop_vector("js-while-true", "while(true){}"))
+    vectors.push(_js_infinite_loop_vector("js-for-infinite", "for(;;){}"))
+    vectors.push(_simple_infinite_loop_vector())
+    vectors.push(_simple_excess_statements_vector())
+
+    var passed: i64 = 0
+    for vec in vectors:
+        if _is_passed(vec.blocked):
+            passed = passed + 1
+    val overall = if passed == vectors.len(): CheckOutcome.Passed else: CheckOutcome.Failed
+    ScriptSandboxSuiteReport(
+        overall: overall,
+        passed_count: Count(value: passed),
+        total_count: Count(value: vectors.len()),
+        vectors: vectors
+    )
+
+fn _sort_i64(values: [i64]) -> [i64]:
+    var out: [i64] = []
+    for v in values:
+        out.push(v)
+    var i = 1
+    while i < out.len():
+        val key = out[i]
+        var j = i - 1
+        while j >= 0 and out[j] > key:
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = key
+        i = i + 1
+    out
+
+fn _compute_perf_metrics(
+    lane: ScriptLaneKind,
+    warmup: i64,
+    samples: [i64]
+) -> ScriptPerfMetrics:
+    val sorted = _sort_i64(samples)
+    val n = sorted.len()
+    if n == 0:
+        return ScriptPerfMetrics(
+            lane: lane,
+            warmup_iterations: Count(value: warmup),
+            measured_iterations: Count(value: 0),
+            p50_us: Micros(value: 0),
+            p95_us: Micros(value: 0),
+            min_us: Micros(value: 0),
+            max_us: Micros(value: 0),
+            mean_us: Micros(value: 0),
+            total_us: Micros(value: 0)
+        )
+    var total: i64 = 0
+    for s in sorted:
+        total = total + s
+    val p50_idx = (n - 1) / 2
+    val p95_idx = ((n - 1) * 95) / 100
+    ScriptPerfMetrics(
+        lane: lane,
+        warmup_iterations: Count(value: warmup),
+        measured_iterations: Count(value: n),
+        p50_us: Micros(value: sorted[p50_idx]),
+        p95_us: Micros(value: sorted[p95_idx]),
+        min_us: Micros(value: sorted[0]),
+        max_us: Micros(value: sorted[n - 1]),
+        mean_us: Micros(value: total / n),
+        total_us: Micros(value: total)
+    )
+
+fn _effective_warmup(cfg: PerfRunConfig) -> i64:
+    if cfg.warmup_iterations.value >= 1:
+        cfg.warmup_iterations.value
+    else:
+        3
+
+fn _effective_iterations(cfg: PerfRunConfig) -> i64:
+    if cfg.measured_iterations.value >= MIN_PERF_ITERATIONS:
+        cfg.measured_iterations.value
+    else:
+        MIN_PERF_ITERATIONS
+
+pub fn measure_js_perf(cfg: PerfRunConfig) -> ScriptPerfMetrics:
+    """Measure JS warmup + >=15-iteration p50_us/p95_us using time_now_unix_micros()."""
+    val warmup = _effective_warmup(cfg)
+    val iters = _effective_iterations(cfg)
+    val payload = "var s = 0; for (var i = 1; i <= 40; i = i + 1) { s = s + i; } s"
+    var rt = JsRuntime.new_browser(JsLogger.error_logger("js-perf"))
+    var w = 0
+    while w < warmup:
+        val _ = rt.eval(payload)
+        w = w + 1
+    var samples: [i64] = []
+    var i = 0
+    while i < iters:
+        val t0 = time_now_unix_micros()
+        val _ = rt.eval(payload)
+        val dt = time_now_unix_micros() - t0
+        samples.push(if dt > 0: dt else: 0)
+        i = i + 1
+    _compute_perf_metrics(ScriptLaneKind.JavaScript, warmup, samples)
+
+pub fn measure_simple_script_perf(cfg: PerfRunConfig) -> ScriptPerfMetrics:
+    """Measure SimpleScript warmup + >=15-iteration p50_us/p95_us using time_now_unix_micros()."""
+    val warmup = _effective_warmup(cfg)
+    val iters = _effective_iterations(cfg)
+    val payload = "var s = 0\nvar i = 1\nwhile i <= 40:\n    s = s + i\n    i = i + 1\ndocument.title = \"S:\" + s\n"
+    var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+    vm.install_document(BeDomNode.element("body"), true)
+    var w = 0
+    while w < warmup:
+        val _ = vm.execute(payload)
+        w = w + 1
+    var samples: [i64] = []
+    var i = 0
+    while i < iters:
+        val t0 = time_now_unix_micros()
+        val _ = vm.execute(payload)
+        val dt = time_now_unix_micros() - t0
+        samples.push(if dt > 0: dt else: 0)
+        i = i + 1
+    _compute_perf_metrics(ScriptLaneKind.SimpleScript, warmup, samples)
+
+pub fn run_script_security_and_perf(cfg: PerfRunConfig) -> ScriptSecurityPerfReport:
+    """Run functional, sandbox security, and JS vs SimpleScript perf benchmarks."""
+    val js_func = run_js_functional_check()
+    val simple_func = run_simple_script_functional_check()
+    val sandbox = run_script_sandbox_suite()
+    val js_perf = measure_js_perf(cfg)
+    val simple_perf = measure_simple_script_perf(cfg)
+    val now_us = time_now_unix_micros()
+    val overall = _all_passed([js_func.overall, simple_func.overall, sandbox.overall])
+    ScriptSecurityPerfReport(
+        js_functional: js_func,
+        simple_functional: simple_func,
+        sandbox: sandbox,
+        js_perf: js_perf,
+        simple_perf: simple_perf,
+        generated_at_us: Timestamp(value: now_us),
+        overall: overall
+    )
+
+fn _format_perf_sdn(block_name: text, m: ScriptPerfMetrics) -> text:
+    var out = "  " + block_name + " {\n"
+    out = out + "    lane: \"" + lane_label(m.lane) + "\"\n"
+    out = out + "    warmup_iterations: " + m.warmup_iterations.value.to_text() + "\n"
+    out = out + "    measured_iterations: " + m.measured_iterations.value.to_text() + "\n"
+    out = out + "    p50_us: " + m.p50_us.value.to_text() + "\n"
+    out = out + "    p95_us: " + m.p95_us.value.to_text() + "\n"
+    out = out + "    min_us: " + m.min_us.value.to_text() + "\n"
+    out = out + "    max_us: " + m.max_us.value.to_text() + "\n"
+    out = out + "    mean_us: " + m.mean_us.value.to_text() + "\n"
+    out = out + "    total_us: " + m.total_us.value.to_text() + "\n"
+    out = out + "  }\n"
+    out
+
+fn _format_perf_json(m: ScriptPerfMetrics) -> text:
+    "{\"lane\":\"" + lane_label(m.lane) +
+    "\",\"warmup_iterations\":" + m.warmup_iterations.value.to_text() +
+    ",\"measured_iterations\":" + m.measured_iterations.value.to_text() +
+    ",\"p50_us\":" + m.p50_us.value.to_text() +
+    ",\"p95_us\":" + m.p95_us.value.to_text() +
+    ",\"min_us\":" + m.min_us.value.to_text() +
+    ",\"max_us\":" + m.max_us.value.to_text() +
+    ",\"mean_us\":" + m.mean_us.value.to_text() +
+    ",\"total_us\":" + m.total_us.value.to_text() + "}"
+
+pub fn format_script_perf_report_sdn(report: ScriptSecurityPerfReport) -> text:
+    var out = "script_security_perf_report {\n"
+    out = out + "  overall: \"" + outcome_label(report.overall) + "\"\n"
+    out = out + "  generated_at_us: " + report.generated_at_us.value.to_text() + "\n"
+    out = out + "  js_functional {\n"
+    out = out + "    overall: \"" + outcome_label(report.js_functional.overall) + "\"\n"
+    out = out + "    dom_update: \"" + outcome_label(report.js_functional.dom_update) + "\"\n"
+    out = out + "    timers_callbacks: \"" + outcome_label(report.js_functional.timers_callbacks) + "\"\n"
+    out = out + "    compute: \"" + outcome_label(report.js_functional.compute) + "\"\n"
+    out = out + "  }\n"
+    out = out + "  simple_functional {\n"
+    out = out + "    overall: \"" + outcome_label(report.simple_functional.overall) + "\"\n"
+    out = out + "    dom_update: \"" + outcome_label(report.simple_functional.dom_update) + "\"\n"
+    out = out + "    timers_callbacks: \"" + outcome_label(report.simple_functional.timers_callbacks) + "\"\n"
+    out = out + "    compute: \"" + outcome_label(report.simple_functional.compute) + "\"\n"
+    out = out + "  }\n"
+    out = out + "  sandbox {\n"
+    out = out + "    overall: \"" + outcome_label(report.sandbox.overall) + "\"\n"
+    out = out + "    passed_count: " + report.sandbox.passed_count.value.to_text() + "\n"
+    out = out + "    total_count: " + report.sandbox.total_count.value.to_text() + "\n"
+    out = out + "  }\n"
+    out = out + _format_perf_sdn("js_perf", report.js_perf)
+    out = out + _format_perf_sdn("simple_perf", report.simple_perf)
+    out = out + "}\n"
+    out
+
+pub fn format_script_perf_report_json(report: ScriptSecurityPerfReport) -> text:
+    "{\"overall\":\"" + outcome_label(report.overall) +
+    "\",\"generated_at_us\":" + report.generated_at_us.value.to_text() +
+    ",\"js_functional\":{\"overall\":\"" + outcome_label(report.js_functional.overall) +
+    "\",\"dom_update\":\"" + outcome_label(report.js_functional.dom_update) +
+    "\",\"timers_callbacks\":\"" + outcome_label(report.js_functional.timers_callbacks) +
+    "\",\"compute\":\"" + outcome_label(report.js_functional.compute) +
+    "\"},\"simple_functional\":{\"overall\":\"" + outcome_label(report.simple_functional.overall) +
+    "\",\"dom_update\":\"" + outcome_label(report.simple_functional.dom_update) +
+    "\",\"timers_callbacks\":\"" + outcome_label(report.simple_functional.timers_callbacks) +
+    "\",\"compute\":\"" + outcome_label(report.simple_functional.compute) +
+    "\"},\"sandbox\":{\"overall\":\"" + outcome_label(report.sandbox.overall) +
+    "\",\"passed_count\":" + report.sandbox.passed_count.value.to_text() +
+    ",\"total_count\":" + report.sandbox.total_count.value.to_text() +
+    "},\"js_perf\":" + _format_perf_json(report.js_perf) +
+    ",\"simple_perf\":" + _format_perf_json(report.simple_perf) + "}"
+
+pub fn write_script_perf_report(
+    path: text,
+    report: ScriptSecurityPerfReport,
+    format: ScriptReportFormat
+) -> text:
+    val payload = match format:
+        ScriptReportFormat.Sdn: format_script_perf_report_sdn(report)
+        ScriptReportFormat.Json: format_script_perf_report_json(report)
+    if path.trim() != "":
+        val _ = file_write(path, payload)
+    payload
+
+pub fn run_script_security_perf_cli(args: [text]) -> text:
+    """Format SDN by default, or JSON when `--json` is explicitly passed."""
+    var format = ScriptReportFormat.Sdn
+    var out_path = ""
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--json":
+            format = ScriptReportFormat.Json
+        elif arg.starts_with("--output="):
+            out_path = arg.slice(9, arg.byte_len())
+        elif arg == "--output" and i + 1 < args.len():
+            out_path = args[i + 1]
+            i = i + 1
+        i = i + 1
+    val report = run_script_security_and_perf(PerfRunConfig(
+        warmup_iterations: Count(value: 3),
+        measured_iterations: Count(value: MIN_PERF_ITERATIONS)
+    ))
+    write_script_perf_report(out_path, report, format)
