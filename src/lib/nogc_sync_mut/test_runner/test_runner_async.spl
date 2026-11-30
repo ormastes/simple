@@ -9,6 +9,7 @@ use std.nogc_sync_mut.io.env_ops.{env_get}
 use std.io.sysinfo_ops.{cpu_count}
 use std.test_runner.test_runner_types.{TestFileResult, TestOptions, TEST_OUTPUT_CAPTURE_BYTES}
 use std.test_runner.collected_receipts.{begin_collected_receipts, persist_collected_result}
+use std.test_runner.in_development_policy.{in_development_decision, persist_in_development_policy}
 use std.test_runner.test_executor_parsing.{find_simple_binary, build_child_args, make_result_from_output, make_result_from_structured_evidence}
 use std.test_runner.test_runner_fork.{run_test_file_fork}
 use std.test_runner.child_diagnostics.{native_cleanup_diagnostic}
@@ -313,7 +314,7 @@ fn spawn_fork_test(file_path: text, options: TestOptions) -> TestFileResult:
 # ============================================================================
 
 fn _collect_scheduled_async_result_v1(schedule: TaskExecutionScheduleV1,
-        run: AsyncTestRun, observed_exit_code: i64,
+        run: AsyncTestRun, observed_exit_code: i64, options: TestOptions,
         deadline_expired: bool = false, receipt_directory: text = "") -> ScheduledAsyncTestResultV1:
     var result = collect_async_result(run, observed_exit_code, deadline_expired, true)
     var next = schedule
@@ -347,11 +348,19 @@ fn _collect_scheduled_async_result_v1(schedule: TaskExecutionScheduleV1,
     # verified captures. A failed write keeps evidence and closes admission.
     if not persist_collected_result(receipt_directory, result, run.inventory_index, run.pid, observed_exit_code, deadline_expired, run.stdout_file, run.stderr_file, run.evidence_file):
         result.error = "RECEIPT-PERSISTENCE-FAILED: child captures retained\n" + result.error
-    elif next.error == "" and result.is_ok():
+        return ScheduledAsyncTestResultV1(schedule: next, result: result)
+    # The raw native result is already committed. Adjustment affects only the
+    # suite verdict, with a separate receipt linking back to that raw evidence.
+    val raw_cleanup_eligible = next.error == "" and result.is_ok()
+    val policy = in_development_decision(run.file_path, options, result)
+    if not persist_in_development_policy(receipt_directory, run.inventory_index, policy):
+        result.error = "RECEIPT-PERSISTENCE-FAILED: suite policy uncommitted; captures retained\n" + result.error
+        return ScheduledAsyncTestResultV1(schedule: next, result: result)
+    if raw_cleanup_eligible:
         cleanup_temp_files(run.stdout_file, run.stderr_file)
         if run.evidence_file != "":
             cleanup_temp_files(run.evidence_file, run.evidence_file + ".expectations")
-    ScheduledAsyncTestResultV1(schedule: next, result: result)
+    ScheduledAsyncTestResultV1(schedule: next, result: policy.adjusted)
 
 fn run_tests_parallel_with_monitoring(
     files: [text],
@@ -505,7 +514,7 @@ fn run_tests_parallel_with_monitoring(
             # not a timeout.  Only still-pending work can expire.
             val exit_code = poll_tracked_process(run.pid)
             if exit_code != -2:
-                val completed = _collect_scheduled_async_result_v1(schedule, run, exit_code, receipt_directory: receipt_directory)
+                val completed = _collect_scheduled_async_result_v1(schedule, run, exit_code, options, receipt_directory: receipt_directory)
                 schedule = completed.schedule
                 val result = completed.result
                 if result.error.starts_with("NATIVE-CACHE-CLEANUP-FAILED:") or result.error.starts_with("RECEIPT-PERSISTENCE-FAILED:"):
@@ -516,7 +525,7 @@ fn run_tests_parallel_with_monitoring(
 
             val elapsed_ms = (current_time - run.start_time) / 1000
             if elapsed_ms > run.timeout_ms:
-                val completed = _collect_scheduled_async_result_v1(schedule, run, -2, true, receipt_directory)
+                val completed = _collect_scheduled_async_result_v1(schedule, run, -2, options, true, receipt_directory)
                 schedule = completed.schedule
                 val result = completed.result
                 if result.error.starts_with("NATIVE-CACHE-CLEANUP-FAILED:") or result.error.starts_with("RECEIPT-PERSISTENCE-FAILED:"):

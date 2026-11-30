@@ -1,0 +1,49 @@
+use std.test_runner.test_runner_async.{run_tests_parallel_with_monitoring}
+use std.test_runner.test_runner_args.{parse_test_args}
+use std.nogc_sync_mut.io.process_governor.{proc_slot_active, proc_slot_acquire, proc_slot_release}
+use std.test_runner.process_tracker.{tracker_get_pids}
+use std.test_runner.runner_lifecycle.{untrack_process}
+use std.nogc_sync_mut.io.dir_ops.{dir_list}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.io_runtime.{getpid}
+fn main() -> i64:
+    val started = time_now_unix_micros()
+    val path = "test/01_unit/compiler/blocks/builder_api_spec.spl"
+    val options = parse_test_args([path, "--all", "--parallel", "--max-workers=1", "--mode=interpreter", "--timeout=15", "--no-db"])
+    print "REPEATED_BEFORE active={proc_slot_active()}"
+    for index in [0, 1]:
+        val result = run_tests_parallel_with_monitoring([path], options, 1)[0]
+        val active = proc_slot_active()
+        val tracked = tracker_get_pids().len()
+        print "REPEATED_BOUNDARY index={index} active={active} tracked={tracked} failed={result.failed} in_development={result.in_development} error={result.error}"
+        if not result.error.starts_with("✗") or result.failed != 1: return 20
+        if result.process_completion.is_none(): return 21
+        if not result.process_completion.unwrap().tree_reaped: return 22
+        if active != 0 or tracked != 0: return 31
+    val prefix = "{getpid()}-"
+    var first = ""
+    var count: i64 = 0
+    # One bounded directory-level lookup for this parent's two manifests.
+    for entry in dir_list("tmp/.simple-test-collected"):
+        if entry.starts_with(prefix):
+            val timestamp = entry[prefix.len():].to_int() ?? 0
+            if timestamp >= started:
+                count = count + 1
+                if first == "" or entry < first: first = entry
+    if count != 2: return 23
+    val raw = file_read("tmp/.simple-test-collected/" + first + "/0.sdn") ?? ""
+    var token: i64 = -1
+    for line in raw.split("\n"):
+        val clean = line.trim()
+        if clean.starts_with("child_token "): token = clean[12:].to_int() ?? -1
+    if token <= 0: return 24
+    proc_slot_acquire()
+    val before_repeat = proc_slot_active()
+    untrack_process(token)
+    val after_repeat = proc_slot_active()
+    proc_slot_release()
+    print "REPEATED_IDEMPOTENT before={before_repeat} after={after_repeat} final={proc_slot_active()}"
+    if before_repeat != 1 or after_repeat != 1 or proc_slot_active() != 0: return 25
+    print "PASS true repeated2pool native ownership boundaries and idempotent release; no reset or relaxed cleanup"
+    0

@@ -27,7 +27,8 @@ use std.test_runner.compiler_select.{select_test_child_binary}
 use std.test_runner.test_config.{TestConfig, load_test_config}
 use std.test_runner.test_runner_files.{discover_test_files, discover_test_files_fast, print_discovery_summary, strip_ansi, file_has_slow_test, file_has_di_test_tag, is_skip_marker_file, count_skip_marker_cases, save_manifest_from_discovery, order_tests_by_duration, validate_system_test_covers}
 use std.test_runner.mode_filter.{path_mode_matches}
-use std.spec.in_development.{source_is_in_development, in_development_explicitly_targeted, InDevelopmentOutcome, classify_in_development, in_development_skip_line, in_development_unexpected_pass_line, in_development_explicit_line, in_development_summary_line}
+use std.spec.in_development.{in_development_summary_line}
+use std.test_runner.in_development_policy.{file_is_in_development, in_development_adjust}
 use std.spec.requires_feature.{spec_required_features, feature_env_names, disabled_required_features, feature_skip_line, feature_skip_summary_line, feature_disabled_reason}
 use std.spec.platform_os.{platform_os_skip_reason, platform_skip_line, platform_skip_summary_line, is_platform_skip_reason}
 use std.test_runner.test_runner_files.{file_get_platform_tags}
@@ -994,85 +995,6 @@ fn run_single_test(file_path: text, options: TestOptions) -> TestFileResult:
 # itself lives THERE, in `classify_in_development`, and is not re-derived
 # here -- same discipline as `test_file_result_outcome_class`: two
 # spellings of one rule is how two surfaces come to disagree.
-
-fn file_is_in_development(file_path: text) -> bool:
-    """True when the spec SOURCE carries `# @tag:in-development`.
-
-    Reads the file here rather than in the library so the library stays
-    pure (no extern, no new direct `rt_*` call site on the ratchet)."""
-    source_is_in_development(file_read(file_path) ?? "")
-
-fn _requested_paths(options: TestOptions) -> [text]:
-    """Same fallback `discover_all_requested_files` uses: `paths` when the
-    CLI populated it, otherwise the single scalar `path`."""
-    if options.paths.len() > 0: options.paths else: [options.path]
-
-fn in_development_adjust(file_path: text, options: TestOptions, raw: TestFileResult) -> TestFileResult:
-    """Apply the in-development semantics to ONE file's raw result.
-
-    Neutralisation happens here, at the single point every execution mode
-    funnels through, so no mode (interpreter/smf/native/compile/composite/
-    safe) can bypass it.
-
-    The neutralised shape is deliberately RECOVERABLE by a later pass with
-    no new struct field (TestFileResult belongs to another lane and was not
-    touched): a tagged file left with passed=0, failed=0, skipped>0 is an
-    expected failure, and a tagged file with passed>0 is an unexpected
-    pass. `in_development_totals` reads exactly that back."""
-    if not file_is_in_development(file_path):
-        return raw
-    val explicit = in_development_explicitly_targeted(
-        file_path, options.path_explicit, _requested_paths(options))
-    val errored = raw.timed_out or raw.error != ""
-    match classify_in_development(true, explicit, raw.failed, raw.passed, errored):
-        case InDevelopmentOutcome.NotInDevelopment:
-            raw
-        case InDevelopmentOutcome.ExplicitRun:
-            # Honest verdict, untouched. The advisory only explains why this
-            # red is not the red the suite would have shown.
-            print in_development_explicit_line(file_path)
-            raw
-        case InDevelopmentOutcome.ExpectedFailure:
-            # Count at least 1 even when the failure arrived as a timeout or
-            # a crash (failed == 0 on those paths): a neutralised file that
-            # reported skipped=0 would be indistinguishable from a file that
-            # was never in development at all, and would vanish from the
-            # totals -- the exact invisible-debt shape this feature exists
-            # to prevent.
-            val expected = if raw.failed > 0: raw.failed else: 1
-            print in_development_skip_line(file_path, expected)
-            TestFileResult(
-                path: raw.path,
-                passed: 0,
-                failed: 0,
-                skipped: expected,
-                pending: raw.pending,
-                duration_ms: raw.duration_ms,
-                setup_ms: raw.setup_ms,
-                error: "",
-                timed_out: false,
-                cached: raw.cached,
-                # Carried explicitly, not left to be re-inferred from
-                # `skipped > 0`. The verdict line is emitted downstream from
-                # passed/failed alone, so a neutralised file used to print
-                # `outcome=NOT_RUN executed=0` -- byte-identical to a file that
-                # never loaded, which is how all 36 tagged plan-acceptance
-                # specs read as load failures to every sweep that parses that
-                # line. An environment skip must NOT get this field: only a
-                # deliberate in-development neutralisation counts as executed.
-                in_development: expected,
-                # Carried for the same reason: an in-development file that
-                # ALSO failed to compile still ran on the interpreter, and
-                # dropping the record here would make that invisible on the
-                # one class of file most likely to be uncompilable.
-                degraded_reason: raw.degraded_reason
-            )
-        case InDevelopmentOutcome.UnexpectedPass:
-            # Left as a genuine pass -- it did pass -- but announced, and
-            # totalled separately below. Reporting it loudly is the point:
-            # it is ready to be promoted.
-            print in_development_unexpected_pass_line(file_path, raw.passed)
-            raw
 
 fn in_development_totals(results: [TestFileResult]) -> (i64, i64):
     """(neutralised skips, unexpected passes) across a finished run.
