@@ -177,44 +177,52 @@ describe "GPU-selected GUI content windows reuse a retained engine":
 
     it "resets clip, mask and pending compute before reusing a retained engine":
         # @req REQ-2D-OFFLOAD-002
+        # One stale state per case: combining a mask with a draw on Vulkan
+        # latches a CPU fallback at injection time (a device failure the
+        # cache correctly drops), which would hide what the reset fixes.
+        # Without the reset a stale clip silently produced wrong pixels and a
+        # stale mask demoted the frame to cpu_mirror.
         if not vulkan_live():
             print "[lane] gui-retained vulkan reset: not exercised (probe not initialized)"
         else:
             val _theme = install_default_host_wm_theme()
             val oracle = software_oracle(CONTENT_W, CONTENT_H)
-            var cache = GuiContentEngineCache.empty()
-            var s1 = UISession.new(gui_tree())
-            s1.dispatch(UIEvent.Resize(CONTENT_W, CONTENT_H))
-            val first = cache.render_selected(
-                s1, "1", "", 0, 0, CONTENT_W, CONTENT_H, 1, 1, [], "vulkan")
-            expect(first.frame.checksum).to_equal(oracle.frame.checksum)
-            step("Frame N leaves a clip, a mask and a pending batch on the engine")
-            var stale = cache.engines[0]
-            stale.set_clip(0, 0, 8, 8)
-            stale.set_mask([0u8; 64], 8, 8)
-            stale.draw_rect_filled(0, 0, 4, 4, 0xFFFF0000u32)
-            cache.engines[0] = stale
-            step("Frame N+1 on the same engine still equals the software oracle")
-            var s2 = UISession.new(gui_tree())
-            s2.dispatch(UIEvent.Resize(CONTENT_W, CONTENT_H))
-            val second = cache.render_selected(
-                s2, "1", "", 0, 0, CONTENT_W, CONTENT_H, 2, 2, [], "vulkan")
-            expect(cache.engines_created).to_equal(1)
-            expect(second.gpu_fallback_reason).to_equal("")
-            expect(second.readback.source).to_equal("device_readback")
-            var diff: i64 = 0
-            if second.frame.pixels.len() != oracle.frame.pixels.len():
-                diff = oracle.frame.pixels.len()
-            else:
-                var i: i64 = 0
-                while i < oracle.frame.pixels.len():
-                    if second.frame.pixels[i] != oracle.frame.pixels[i]:
-                        diff = diff + 1
-                    i = i + 1
-            print "[lane] gui-retained vulkan reset: exercised mismatches={diff}"
-            expect(second.frame.pixels.len()).to_equal(oracle.frame.pixels.len())
-            expect(diff).to_equal(0)
-            cache.release_all()
+            for stale_state in ["clip", "mask", "pending-draw"]:
+                var cache = GuiContentEngineCache.empty()
+                var s1 = UISession.new(gui_tree())
+                s1.dispatch(UIEvent.Resize(CONTENT_W, CONTENT_H))
+                val first = cache.render_selected(
+                    s1, "1", "", 0, 0, CONTENT_W, CONTENT_H, 1, 1, [], "vulkan")
+                expect(first.frame.checksum).to_equal(oracle.frame.checksum)
+                step("Frame N leaves one stale state on the retained engine")
+                var stale = cache.engines[0]
+                if stale_state == "clip":
+                    stale.set_clip(0, 0, 8, 8)
+                elif stale_state == "mask":
+                    stale.set_mask([0u8; 64], 8, 8)
+                else:
+                    stale.draw_rect_filled(0, 0, 4, 4, 0xFFFF0000u32)
+                cache.engines[0] = stale
+                step("Frame N+1 on the same engine is a device frame equal to the oracle")
+                var s2 = UISession.new(gui_tree())
+                s2.dispatch(UIEvent.Resize(CONTENT_W, CONTENT_H))
+                val second = cache.render_selected(
+                    s2, "1", "", 0, 0, CONTENT_W, CONTENT_H, 2, 2, [], "vulkan")
+                var diff: i64 = 0
+                if second.frame.pixels.len() != oracle.frame.pixels.len():
+                    diff = oracle.frame.pixels.len()
+                else:
+                    var i: i64 = 0
+                    while i < oracle.frame.pixels.len():
+                        if second.frame.pixels[i] != oracle.frame.pixels[i]:
+                            diff = diff + 1
+                        i = i + 1
+                print "[lane] gui-retained vulkan reset {stale_state}: exercised source={second.readback.source} mismatches={diff}"
+                expect(cache.engines_created).to_equal(1)
+                expect(second.gpu_fallback_reason).to_equal("")
+                expect(second.readback.source).to_equal("device_readback")
+                expect(diff).to_equal(0)
+                cache.release_all()
             reset_wm_chrome_theme()
 
     it "retains nothing on the CPU default path or an unavailable backend":
