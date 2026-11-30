@@ -586,6 +586,14 @@ a cold store replayed the old commit after the publisher advanced its branch.
 Interface input failed before writing an install view or lock. A scoped request
 activated a signed offline package and reported the exact archive digest.
 
+The follow-up build at `18f4c7012a7` (SHA-256 `566481874133d343182643e0cf4f57cf3df80c85565423ae5c0da1420cd6fd6b`) also passed
+switching the same machine and workspace from ordinary to frozen installation.
+The fixture exercised a stable source-bound view and a simulated legacy view
+whose original cache was still available. The previous native binary refused
+both aliases when the frozen resolver selected a different cache location.
+The fixed binary retained the original source and lock bytes. Legacy views
+whose original cache has already been removed require separate migration.
+
 This run exercised the compiled adapter directly on Windows. Full CLI dispatch,
 POSIX view updates, and the generated SSpec runner require separate execution
 coverage.
