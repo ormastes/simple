@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 arguments = argparse.ArgumentParser(description=__doc__)
@@ -90,6 +91,27 @@ if options.package_cli or options.snpm_cli:
                        f"--registry-snapshot-dir={fixture['snapshot_directory']}")
         assert json.loads(exact.stdout) == {"status": "activated", "archive_sha256": fixture["archive_sha256"]}
         assert len(list((scope / "user-store").rglob("active.sdn"))) == 1
+        payload_root = scope / "payload"
+        payload_file = payload_root / "lib/greeting/greeting.spl"
+        payload_file.parent.mkdir(parents=True)
+        payload_file.write_bytes(source)
+        plan = scope / "pack.sdn"
+        plan.write_text(
+            '{schema: simple-package-pack-plan/1, descriptor: {package: {schema: simple-package/1, '
+            'registry: simple.fixture, name: "@ormastes/greeting", version: "1.0.0", kind: library}, '
+            'archive: {format: simple-spk-archive/1, container: tar, compression: gzip}, '
+            'artifact: {role: distribution}, platform: {host: x86_64-pc-windows-msvc, profile: release}, '
+            'compatibility: {package_epoch: 3}}, entries: [{path: "lib/greeting/greeting.spl", mode: 420}]}',
+            encoding="utf-8",
+        )
+        output = scope / "packed.spk"
+        pack = subprocess.run([client, "snpm", "--json", "pack", f"--plan={plan}",
+                               f"--payload-root={payload_root}", f"--output={output}"],
+                              cwd=scope, capture_output=True, text=True, timeout=60, check=True)
+        assert json.loads(pack.stdout)["status"] == "packed"
+        with tarfile.open(output, "r:gz") as archive_contents:
+            member = archive_contents.extractfile("lib/greeting/greeting.spl")
+            assert member is not None and member.read() == source
     print(f"PASS {cli} JSON install and dry-run validation; fixture={root}")
     sys.exit(0)
 
