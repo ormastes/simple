@@ -279,3 +279,16 @@ array write defect. The logs are `package-sha256-vector.log`,
 `package-sha256-counter.log`, and `package-sha256-block-state.log`. The last
 log verifies the counters only. The digest and archive checks require a
 producer with the interpreter indexed-write repair.
+
+## Pure Ed25519 verification of a registry snapshot
+
+The configured signature provider needs to run in the self-hosted CLI.
+The earlier `rt_ed25519_verify_checked` path depended on a Rust-only symbol,
+so the registry now calls the same pure verifier used by other Simple
+authority readers. The independent OpenSSL fixture first failed on unknown
+point-coordinate bytes after replacing the final array element. With that
+byte appended in masked form, the next attempt reached field reduction
+and hit `unresolved method call: merge (receiver kind i64)` at
+`ed25519_field.spl:188`. The logs `package-registry-pure-signature.log`
+and `package-registry-pure-point-load.log` capture both changed runs.
+No passing signature verification or tamper-refusal marker was produced.

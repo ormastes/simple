@@ -163,7 +163,12 @@ The fixture passed the decoded parent-to-shard binding and mismatched policy
 revision refusal. OpenSSL verified the independent signed-byte fixture. The
 rc.71 Simple runner reported its Ed25519 provider unavailable through the
 checked wrapper, leaving successful signed-byte execution, durable revision
-state, and end-to-end moderation open.
+state, and end-to-end moderation open. The registry now uses the shared pure
+Simple Ed25519 verifier because the previously selected checked extern is
+Rust-runtime-only. On rc.71 the independent fixture reached pure point decode.
+Appending the masked final coordinate byte moved execution past the first
+indexed-write failure. The changed run then hit an integer `merge` rewrite
+in field reduction, leaving signature verification unqualified.
 
 The staging entrypoint now requires a fresh moderation projection from the
 same snapshot as the publisher binding and selected sidecar. The Windows probe
