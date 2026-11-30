@@ -180,6 +180,8 @@ The first device ABI keeps one private buffer. Reuse the right rank layout with 
 
 The [software Vulkan join receipt](evidence/vulkan_inner_join_u32_software_ring_2026-11-30.sdn) verifies nine cases through the raw two-pipeline command, including both count mismatch directions, a four-byte disjoint header and the full 131,076-byte capped result. The configured SOSIX and physical device gates remain separate.
 
+Qualify one authored bracket-key query under the default CPU selection, `processing_cuda_strict`, and `processing_vulkan_strict`. Verify both missing policies after observing completion under the same ticket. The five-pair and four-pair cases transfer 80 and 64 logical bytes. Strict device receipts read 44 and 36 physical bytes. Host receipts read zero. The authored operand order, exact gathered record fields and output-limit refusal must agree across selections. Inspect the entry MIR for the authenticated projection helper and require the native linked artifact to return the profile-specific origin.
+
 ### Strict GPU group and window qualification
 
 Run the same typed optional-U32 group-count and trailing-window cases on the CPU reference, host-admitted profiles, and each native strict profile. For groups, place repeated and missing keys across workgroup boundaries and check first-seen order, `first_row`, row count, and present-value count. Exercise zero and maximum U32 keys, all missing keys, both missing-key policies, exact output capacity, and one excess group. Verify excess-group refusal leaves the slot generation available and exposes zero partial results.
@@ -205,6 +207,12 @@ On each strict device profile, qualify group → window → Tile GEMM → scan �
 The [physical dependent-chain receipt](evidence/processing_strict_group_window_tile_scan_gb10_2026-11-30.sdn) exercises the result-dependent five-stage chain on strict CUDA and Vulkan. Both retained one ready binding, preserved the missing key at the final grouping stage and retired all exact tickets. The outcome also records the compiler regression found in the original fixture.
 
 The [shared strict readback receipt](evidence/processing_shared_strict_readback_gb10_2026-11-30.sdn) records exact CUDA and Vulkan copies for all five dependent stages. A strict scan with no matches reads the four-byte count and returns no logical rows. An empty Tile GEMM reports zero readback bytes and no device work.
+
+### Prepared Tile row reduction and prefix qualification
+
+Run the same ordinary `reduce_rows_ready` source under CPU reference, CUDA Hybrid and Vulkan Hybrid. Assert typed result shape, valid-observation counts, exact binary32 bits for signed zero and canonical NaN, and the accepted ticket generation. Mutate the original lane storage after preparation and verify repeat submission of the same plan retains the frozen input. Positive nominal rows at zero width return absent row summaries with 12 logical bytes per row. Zero nominal rows return NoWork, and every host result reports zero device readback. Exercise strict-profile refusal before a ticket is accepted until a native operation is separately admitted.
+
+Use the ordered CPU row prefix as the scalar oracle. Check arithmetic at each valid lane using an input that distinguishes sequential binary32 rounding from reassociation. Cover leading and interior mask holes, all-masked rows, poisoned padded lanes, positive rows with zero columns, valid NaN and opposing infinities. Run snapshot and retirement controls through the prepared prefix scope once wired. Positive nominal area with no participating lane retains its full result shape, while zero area returns NoWork. Require the existing prepared binding, generation and readback checks before adding native providers.
 
 ## Qualification records and nonfunctional measures
 
