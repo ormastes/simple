@@ -18,9 +18,11 @@ qualification, and performance acceptance remain pending.
 The manual SSpec defines seven examples, including cold and warm exact Git
 replay. The execution attempt produced zero passing scenarios. Native Windows
 preview diagnostics verified real archive bytes, generated a matching release
-sidecar, reproduced the reviewed GitHub submission, and refused tampered
-offline inputs with no active pointer. The positive offline attempt reached
-staging and surfaced a filesystem ABI mismatch. See the
+sidecar, reproduced the reviewed GitHub submission, and activated the
+signed offline fixture with exact source readback. Its repeat retained the
+existing activation pointer. The client refused tampered or missing data,
+an expired signed snapshot, a signed package denial, and untrusted TLS.
+See the
 [candidate execution record](../../bug_report/package_manager_candidate_execution_2026_11_30.md)
 for exact preview evidence and remaining verification. The acceptance ledger
 still requires the complete stage receipts named below.

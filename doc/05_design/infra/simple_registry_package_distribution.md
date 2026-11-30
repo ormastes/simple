@@ -24,9 +24,11 @@ distribution are separate gates.
 
 The Windows native preview packed and independently verified a real archive,
 bound its digest and length in a release sidecar, and reproduced the reviewed
-GitHub registration. A signed offline install reached staging. Tampered
-snapshot and archive cases failed with no active pointer. The executable
-manual's interpreter child exited before reporting passing scenarios. See the
+GitHub registration. A signed offline install activated the exact payload
+in a clean store. A repeat preserved the active pointer bytes and write time.
+Tampered inputs, signed denials and expired snapshots failed with no active
+pointer. The executable manual's interpreter child exited before reporting
+passing scenarios. See the
 [candidate execution record](../../bug_report/package_manager_candidate_execution_2026_11_30.md).
 
 ## 1. Selected decisions and evidence boundaries

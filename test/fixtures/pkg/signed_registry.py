@@ -53,7 +53,7 @@ def signature(root, role, message):
     return der[len(prefix):].hex(), signed.read_bytes()
 
 
-def make_index(root, origin, archive, triple):
+def make_index(root, origin, archive, triple, *, deny_package=False):
     routes = {}
     archive_digest = digest(archive)
     package = dict(registry=REGISTRY, name=PACKAGE, version=VERSION, kind="library")
@@ -70,8 +70,9 @@ def make_index(root, origin, archive, triple):
                  platform={"host": triple, "profile": "release"}, compatibility={"package_epoch": 3})
     sidecar, sidecar_size, _ = object_document(dict(schema="simple-registry-release/1", package=package,
                                                     dependencies=[], artifacts=[entry]))
+    denials = [{"kind": "package", "subject": PACKAGE, "reason": "fixture-quarantine"}] if deny_package else []
     policy, policy_size, _ = object_document(dict(schema="simple-registry-policy/1", registry=REGISTRY,
-                                                   revision=1, expires_unix_seconds=expires, install_denials=[]))
+                                                   revision=1, expires_unix_seconds=expires, install_denials=denials))
     shard_id = digest(PACKAGE.encode("ascii"))[:2]
     location = {"length": len(archive), "https": origin + "/greeting.spk"}
     release = dict(publisher_id=PUBLISHER, package=package, sha256=sidecar, length=sidecar_size,
@@ -99,9 +100,9 @@ def write_binding(path, origin, host, snapshot_key, shard_key):
     path.write_bytes((sdn(binding) + "\n").encode("ascii"))
 
 
-def export_offline(signing_root, output, archive, triple):
+def export_offline(signing_root, output, archive, triple, *, deny_package=False):
     origin = "https://registry.example.invalid"
-    routes, snapshot_key, shard_key = make_index(signing_root, origin, archive, triple)
+    routes, snapshot_key, shard_key = make_index(signing_root, origin, archive, triple, deny_package=deny_package)
     output = output.resolve()
     output.mkdir()
     for route, (_, content) in routes.items():
@@ -124,6 +125,7 @@ def main():
     mode = args.add_mutually_exclusive_group()
     mode.add_argument("--self-check", action="store_true")
     mode.add_argument("--offline-dir", type=Path, help="Export signed objects into a new local directory")
+    args.add_argument("--deny-package", action="store_true", help="Sign fixture policy that denies the greeting package")
     options = args.parse_args()
     with options.archive.open("rb") as source:
         archive = source.read(3 * 1024 * 1024 + 1)
@@ -133,7 +135,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="simple-registry-fixture-") as directory:
         root = Path(directory)
         if options.offline_dir is not None:
-            export_offline(root, options.offline_dir, archive, options.target)
+            export_offline(root, options.offline_dir, archive, options.target, deny_package=options.deny_package)
             return
 
         class Handler(BaseHTTPRequestHandler):
@@ -155,7 +157,7 @@ def main():
         with HTTPServer(("127.0.0.1", 0), Handler) as server:
             host, port = server.server_address
             origin = f"https://{host}:{port}"
-            routes, snapshot_key, shard_key = make_index(root, origin, archive, options.target)
+            routes, snapshot_key, shard_key = make_index(root, origin, archive, options.target, deny_package=options.deny_package)
             key, cert = root / "tls-key.pem", root / "tls-cert.pem"
             openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj",
                     "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", key, "-out", cert)

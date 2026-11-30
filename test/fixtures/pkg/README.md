@@ -41,6 +41,7 @@ python test/fixtures/pkg/signed_registry.py /absolute/greeting.spk --target x86_
 The output supplies the absolute binding and snapshot paths. The fixture
 uses ephemeral keys and signs a 15-minute lease. Use a fresh package store
 when regenerating a fixture at the same generation.
+Add `--deny-package` to sign a policy that refuses the greeting package.
 
 ```text
 simple pkg install @ormastes/greeting@1.0.0 --kind=library --registry=simple.fixture --registry-binding=/absolute/binding.sdn --toolchain-version=/absolute/version.sdn --registry-snapshot-dir=/absolute/snapshot

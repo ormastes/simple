@@ -428,3 +428,38 @@ The direct SSpec child printed the suite heading, then failed with
 `invalid operands for <`. It did not report a passing scenario. This
 failure occurred before the test-runner database lane, which independently
 reported `invalid operands for <=` during the earlier runner invocation.
+
+
+Additional native refusal cases verified the signed package denial
+`fixture-quarantine`, a genuinely signed expired snapshot, and a missing
+digest-addressed archive. Each returned status 1 and left its isolated
+package store without an active pointer.
+
+The refined SSpec probe entered the first case, returned the exact package
+client path from the environment, and confirmed the executable exists.
+The error occurred after entering the shared
+`std.nogc_sync_mut.io.process_ops.process_run` path. The probe provides
+no source span inside that owner, so the failing inner expression is
+unconfirmed. The exact probe and log are retained at
+`D:/t/simple-pkg-preview-20261130/package_manual_spec_process_probe.spl`
+and `manual-process-boundary-probe-frozen.log`.
+
+The targeted file-ops source audit exits at its first grep for the removed
+`rt_file_mmap_read_text` declaration. The exact same declaration is
+missing on the prior commit. The package mode and staged generation require
+their separate native verification.
+
+
+The following retry used the rooted staged-mode ABI adapter and the typed
+WinHTTP response decoder. It linked 172 objects into
+`D:/t/simple-pkg-preview-20261130/simple-pkg-offline-abi.exe` with SHA-256
+`74a9629468831a091e82530632d4acde0e603e84129242922d852cc1b5d20de2`.
+The package command activated the exact signed 570-byte archive with
+SHA-256 `f73b6c6be0bb518719edf82bc689b3cca5b05c36a442ea868f2b93760f5254c1`
+in a fresh Windows store. An independent script verified the installed
+greeting source bytes and a single active pointer. The second command
+returned `already_active` and preserved the pointer bytes and write time.
+The loopback HTTPS fixture with an untrusted certificate returned
+`http_windows_exchange_failed` and created no active package. The native
+checks used a supplemental existing runtime object with the RC.71
+producer and provide package-preview evidence on Windows.

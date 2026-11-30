@@ -162,6 +162,13 @@ This example uses the development fixture identity. The package client checks
 the signed expiry and recorded generation before activation. Use a fresh
 signed export when the lease expires. The command performs local reads only.
 
+The Windows native preview returned `activated` for an independent signed
+greeting archive in an empty store. The installed source matched the
+publisher fixture byte for byte. A second run returned `already_active`
+and preserved the activation record's bytes and write time. See the
+[candidate execution record](../../../../../bug_report/package_manager_candidate_execution_2026_11_30.md)
+for the exact executable and archive hashes.
+
 <details>
 <summary>Failure behavior and executable details</summary>
 
