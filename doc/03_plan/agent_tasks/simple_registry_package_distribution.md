@@ -42,7 +42,13 @@ member-count limits for reading. The expanded limit applies during DEFLATE
 decoding. `gzip_package_limit_probe.spl` uses an independent Python-generated
 gzip frame. The candidate reached trailer verification and stopped in the
 shared CRC-32 path at `crc32.spl:214` when a `to_u32` receiver was nil. No gzip
-PASS is recorded. Logs use `gzip-limit-` under the same diagnostic directory.
+PASS was recorded on that attempt. Gzip now uses the shared IEEE table with
+portable byte loads, and the stored-block fixture subsequently passed payload,
+expansion limit, and trailer CRC checks on rc.71. The independent compressed
+USTAR package probe uses Python-produced fixed Huffman data. It stopped with
+an unlocated `invalid operands for +` in the candidate interpreter and did
+not produce a package PASS. Logs use `gzip-limit-portable-crc-` and
+`package-external-` under the same diagnostic directory.
 The package descriptor bytes still need schema and trusted digest validation
 before filesystem writes. PACK-01 through PACK-04 stay pending.
 
