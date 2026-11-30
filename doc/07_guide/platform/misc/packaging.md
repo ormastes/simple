@@ -6,7 +6,7 @@ Covers building distribution packages, installing/publishing Simple packages, Gi
 
 The current contract is [Simple Registry, Package Manager, and Release
 Distribution](../../../05_design/infra/simple_registry_package_distribution.md).
-It supersedes conflicting legacy commands and format claims below. Distribution
+The guide below covers the available package commands. Distribution
 `.spk` means real tar/gzip with canonical SDN metadata; native loader SPK1 is a
 separate format. The pinned `registry/` submodule is optional development input,
 not a deployed or implicitly trusted public registry.
@@ -47,89 +47,53 @@ and refuses duplicate package entries or unsupported schema versions.
 
 ---
 
-## Package Types
-
-| Type | Size | Contents | Use Case |
-|------|------|----------|----------|
-| **Bootstrap** | ~10MB | Runtime + stdlib + examples | End users |
-| **Full** | ~50MB | Runtime + all Simple source + docs | Developers |
-| **Source** | ~20MB | All source (including Rust) | Contributors |
-
-Distribution packages contain **zero Rust files** -- only pre-compiled binaries and Simple source code.
-
----
-
 ## Building Distribution Packages
 
-### Quick Start
+A registry `.spk` is a tar/gzip archive built from a declared payload. The
+packer generates `metadata/package.sdn` and `metadata/integrity.sdn`. Build the
+payload first and list its relative paths and modes in `pack.sdn`. This example
+packs a Windows library variant containing one Simple source file.
 
-```bash
-# Build all package types for current platform
-simple scripts/package-dist.spl
-
-# Build bootstrap only, with compression
-simple scripts/package-dist.spl --bootstrap-only --compress
-
-# Build for specific platform
-simple scripts/package-dist.spl --platform=linux-x86_64
+```sdn
+schema: simple-package-pack-plan/1
+descriptor:
+  package:
+    schema: simple-package/1
+    registry: simple.official
+    name: "@alice/greeting"
+    version: "1.0.0"
+    kind: library
+  archive:
+    format: simple-spk-archive/1
+    container: tar
+    compression: gzip
+  artifact:
+    role: distribution
+  platform:
+    host: x86_64-pc-windows-msvc
+    profile: release
+  compatibility:
+    package_epoch: 3
+entries:
+  - path: lib/greeting/greeting.spl
+    mode: 420
 ```
 
-### Build Options
+Place the file in `payload/lib/greeting/greeting.spl`, then pass absolute paths to the packer and
+inspect the result. Set the variant to the host and ABI the payload was built
+for. A pack receipt records the archive digest and size. `--release-sidecar`
+prints metadata for a separate admission step.
 
-```bash
-simple scripts/package-dist.spl [OPTIONS]
-
-Options:
-  --version=VERSION        Package version (default: from simple.sdn)
-  --platform=PLATFORM      Target platform (linux-x86_64, darwin-arm64, etc.)
-  --bootstrap-only         Build only bootstrap packages
-  --compress               Compress with UPX (~50% size reduction)
+```powershell
+$project = (Get-Location).Path
+simple pkg pack "--plan=$project/pack.sdn" "--payload-root=$project/payload" "--output=$project/greeting.spk" --target=x86_64-pc-windows-msvc
+simple pkg inspect --archive "$project/greeting.spk"
 ```
 
-### Cross-Compilation
-
-**Linux ARM64 (from x86_64):**
-
-```bash
-sudo apt-get install gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
-rustup target add aarch64-unknown-linux-gnu
-simple scripts/package-dist.spl --platform=linux-aarch64
-```
-
-**Windows (from Linux/macOS):**
-
-```bash
-sudo apt-get install mingw-w64     # Linux
-brew install mingw-w64              # macOS
-rustup target add x86_64-pc-windows-gnu
-simple scripts/package-dist.spl --platform=windows-x86_64
-```
-
-### Size Optimization
-
-| Profile | Size | Techniques |
-|---------|------|------------|
-| Debug | 423 MB | No optimization |
-| Release | 40 MB | Opt-level 3, strip |
-| Bootstrap | 10 MB | Opt-level z, LTO, strip |
-| Bootstrap + UPX | ~5 MB | + UPX compression |
-
-### Package Contents
-
-**Bootstrap package:**
-
-```
-simple-bootstrap-0.5.0-linux-x86_64.tar.gz
-  bin/simple              # Pre-compiled runtime (stripped)
-  lib/std/                # Standard library (.spl source)
-  examples/               # Example programs
-```
-
-**Full package** additionally includes `src/` (compiler, apps, libraries) and `doc/`.
-
-**Excluded from all packages:** `rust/`, `build/`, `target/`, `test/`, `.git/`.
-
----
+The standalone release packager also delegates to this packer. It consumes an
+explicitly built payload, and release admission checks version and qualification
+against their existing authorities. Large compiler and SDK archives still need
+streaming decompression and installation qualification.
 
 ## Installing Packages
 
@@ -176,198 +140,61 @@ verified generation is current. The managed store holds an `active.sdn`
 receipt and the payload it references. The development `registry/` submodule
 holds catalog source and is optional at install time.
 
-## Publishing Packages
+## Registering a Publisher Repository
 
-### Quick Start
-
-```bash
-# 1. Authenticate
-export SIMPLE_TOKEN=ghp_your_token
-
-# 2. Create package
-simple init my-package && cd my-package
-
-# 3. Write code in src/
-
-# 4. Preview and publish
-simple publish --dry-run    # Preview
-simple publish              # Publish to registry
-```
-
-### Package Manifest (simple.sdn)
+Put the scoped package name in the publisher project's `package.sdn`. For a
+personal GitHub account, use the lowercase repository owner login as the
+namespace. The GitHub registration preparer reads the authenticated user and
+public repository through an operator-selected GitHub CLI. It requires that
+user to own the repository and have administrator access.
 
 ```sdn
-package:
-  name: my-package
-  version: 1.0.0
-  license: MIT
-  description: A useful library
-  homepage: https://github.com/you/my-package
-
-dependencies:
-  json: ^1.0
+name: "@alice/greeting"
+version: "1.0.0"
 ```
 
-### Pre-publish Checklist
+Clone the registry separately for authoring and point the command to that
+absolute checkout. Use your installed GitHub CLI's absolute executable path.
 
-- Tests pass: `simple test`
-- Version bumped in `simple.sdn`
-- No sensitive files (`.env`, credentials)
-- README is up to date
-
-### Publishing Process
-
-`simple publish` will:
-
-1. Read `simple.sdn` for name and version
-2. Build a `.spk` tarball (excludes `.jj/`, `target/`, etc.)
-3. Compute SHA-256 checksum
-4. Push to `ghcr.io/simple-lang/<name>:<version>`
-
-### Yanking a Version
-
-```bash
-simple yank my-package 1.0.0          # Mark as yanked
-simple yank my-package 1.0.0 --undo   # Undo yank
+```text
+git clone https://github.com/ormastes/simple_registry.git
+simple pkg register --repository=https://github.com/alice/greeting --registry-path=<absolute-registry-checkout> --github-cli=<absolute-gh-executable>
 ```
 
-Yanked versions remain downloadable but are not selected by default.
+From the publisher project, this writes `submissions/<request-id>.sdn` in the
+registry checkout and returns `prepared`. Submit that data record through a
+registry pull request. The registry's review verifies the repository binding
+and controls admission. The sample namespace `@ormastes/greeting` was admitted
+through this path. [Registry admission example](https://github.com/ormastes/simple_registry/pull/4).
 
-### CI/CD Publishing
+## GitHub Registry and Release Status
 
-Tag a release to trigger the publish workflow:
+The `registry/` submodule pins the registry development snapshot to an exact
+commit. Ordinary installed clients use an explicit trusted binding and signed
+metadata. The upstream development descriptor leaves public installation and
+signed publication disabled. [Registry configuration](https://github.com/ormastes/simple_registry/blob/main/registry.sdn).
 
-```bash
-jj bookmark set v1.0.0 -r @
-jj git push --bookmark v1.0.0
-```
+For a qualified release, the publisher builds the declared payload, packs it,
+and records the exact archive digest and target. Review then admits the
+immutable identity and bytes. A published signed snapshot makes the accepted
+release discoverable. Live signed publication, administrator enforcement across
+live clients, and large official release downloads remain rollout work.
 
----
-
-## GitHub Registry Setup
-
-### 1. Create the Registry Index Repository
-
-```bash
-gh repo create simple-lang/registry --public --description "Simple package registry index"
-git clone https://github.com/simple-lang/registry.git && cd registry
-mkdir -p index
-git add . && git commit -m "Initial registry structure" && git push
-```
-
-### 2. Configure GHCR Access
-
-1. Enable GitHub Packages in Organization Settings
-2. Create a Personal Access Token with scopes: `read:packages`, `write:packages`, `repo`
-3. Configure credentials:
-
-```bash
-# Option 1: Environment variable
-export SIMPLE_TOKEN=ghp_your_token_here
-
-# Option 2: Credentials file
-mkdir -p ~/.simple
-cat > ~/.simple/credentials.sdn << EOF
-registry:
-  token: ghp_your_token_here
-  type: github_pat
-EOF
-chmod 600 ~/.simple/credentials.sdn
-```
-
-### 3. Set Up Repository Secrets
-
-For each package repository: add `REGISTRY_TOKEN` secret in Repository Settings > Secrets and variables > Actions.
-
-### 4. Test the Setup
-
-```bash
-oras login ghcr.io --username YOUR_USERNAME --password $SIMPLE_TOKEN
-simple init test-pkg && cd test-pkg
-simple publish --dry-run && simple publish
-simple install test-pkg
-```
-
----
-
-## CI/CD Release Workflow
-
-The release workflow (`.github/workflows/release.yml`) builds packages for all platforms automatically.
-
-**Trigger:** Tag push (`git tag vX.Y.Z && git push --tags`) or manual dispatch.
-
-**Build matrix:**
-
-| Platform | Target | Runner |
-|----------|--------|--------|
-| linux-x86_64 | x86_64-unknown-linux-gnu | ubuntu-latest |
-| linux-aarch64 | aarch64-unknown-linux-gnu | ubuntu-latest (cross) |
-| darwin-arm64 | aarch64-apple-darwin | macos-latest |
-| darwin-x86_64 | x86_64-apple-darwin | macos-15 |
-| windows-x86_64 | x86_64-pc-windows-msvc | windows-latest |
-| windows-aarch64 | aarch64-pc-windows-msvc | windows-latest (cross) |
-
-**Release artifacts** include platform-specific `.tar.gz` packages plus `.sha256` checksums.
-
-### Verification
-
-```bash
-# Verify download checksum
-sha256sum -c simple-bootstrap-0.5.0-linux-x86_64.tar.gz.sha256
-
-# Verify no Rust files in package
-tar -tzf simple-bootstrap-0.5.0-linux-x86_64.tar.gz | grep -E '\.(rs|toml)$'
-# Should return nothing
-```
-
----
-
-## Distribution Configuration (simple.sdn)
-
-```sdn
-distribution:
-  include:
-    - bin/simple
-    - lib/std/**/*.spl
-    - src/**/*.spl
-    - examples/**/*.spl
-
-  exclude:
-    - rust/**
-    - build/**
-    - test/**
-
-  binaries:
-    simple_runtime:
-      platforms: [linux-x86_64, darwin-arm64, windows-x86_64]
-      strip: true
-      compress: upx
-
-  formats:
-    bootstrap:
-      type: tar.gz
-      includes: [bin, lib, examples]
-    full:
-      type: tar.gz
-      includes: [bin, lib, src, examples, doc]
-```
-
----
+The Simple release version and support requirements live in `release/version.sdn`
+and `release/support.sdn`. Run `simple release products` to project the current
+product inventory and required evidence. Its output describes requirements.
+Use admitted candidate receipts for support and availability claims. The
+[release and registry implementation plan](../../../03_plan/agent_tasks/simple_registry_package_distribution.md)
+tracks the candidate-to-promotion cutover and platform verification.
 
 ## Troubleshooting
 
-| Issue | Solution |
-|-------|----------|
-| `GLIBC_2.XX not found` | Build on older Linux or use MUSL target |
-| Cross-compilation linker not found | Install cross-compiler (clang + lld; on Windows the llvm-mingw UCRT toolchain, never GCC) |
-| UPX compression fails | Skip with `--no-compress` or update UPX |
-| `Permission denied` | `chmod +x bin/simple` |
-| Package not found | Check spelling, run `simple search <name>` |
-| Checksum mismatch | Clear cache (`rm -rf ~/.simple/cache/registry`) and retry |
-| `401 Unauthorized` (GHCR) | Check token scopes and expiration |
-| `oras: command not found` | Install oras CLI |
-
----
+| Symptom | Check |
+| --- | --- |
+| Frozen install refuses the inputs | Check that the selected dev dependency mode and manifest bytes match `package.lock.sdn`. |
+| Registration reports a repository mismatch | Use the exact canonical URL of the authenticated personal user's public repository. |
+| Archive verification fails | Check the signed artifact variant and expected digest against the bytes supplied. |
+| Signed fixture is expired | Generate a fresh fixture before the test and use an isolated store for the new snapshot. |
 
 ## Related Files
 
