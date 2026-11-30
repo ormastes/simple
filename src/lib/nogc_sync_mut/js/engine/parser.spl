@@ -407,7 +407,10 @@ fn _js_parser_for_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement
     var init_stmt = JsStatement.ExprStmt(JsExpression.Literal(value: JsValue.Undefined))
     val ip = parts[0].trim()
     if ip != "":
-        init_stmt = _js_parser_statement(ps, d + 1, ip)
+        # `var i = 0, j = 1` declares each declarator (exec_for runs a Block
+        # init in the loop's scope).
+        val inits = _js_parser_statements(ps, d + 1, ip)
+        init_stmt = if inits.len() == 1: inits[0] else: JsStatement.Block(stmts: inits)
     var cond_expr = JsExpression.Literal(value: JsValue.Boolean(v: true))
     val cp = parts[1].trim()
     if cp != "":
@@ -660,8 +663,19 @@ fn _js_parser_expression(ps: JsParseState, d: i64, raw: text) -> JsExpression:
     if elen == 0:
         return JsExpression.Literal(value: JsValue.Undefined)
     val mask = _js_parser_top_level_mask(expr)
+    # Comma operator, the lowest precedence: `(1, 2, 3)` evaluates every
+    # operand left to right and yields the last.
+    if (mask & 32768) != 0:
+        val seq = _js_parser_split_top_level(expr, ",")
+        if seq.len() > 1:
+            var left = _js_parser_expression(ps, d + 1, seq[0])
+            var si = 1
+            while si < seq.len():
+                left = JsExpression.Binary(op: ",", left: left, right: _js_parser_expression(ps, d + 1, seq[si]))
+                si = si + 1
+            return left
     if (mask & 4095) != 0:
-        val arrow = if (mask & 72) == 72: _js_parser_find_top_level(expr, "=>") else: -1
+        val arrow =if (mask & 72) == 72: _js_parser_find_top_level(expr, "=>") else: -1
         val assign = if (mask & 8) != 0: _js_parser_find_top_level_assignment(expr) else: -1
         val compound = if (mask & 8) != 0 and (mask & 3968) != 0: _js_parser_find_top_level_compound_assignment(expr) else: -1
         val question = if (mask & 1) != 0: _js_parser_find_ternary_question(expr) else: -1
