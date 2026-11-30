@@ -168,7 +168,10 @@ Simple Ed25519 verifier because the previously selected checked extern is
 Rust-runtime-only. On rc.71 the independent fixture reached pure point decode.
 Appending the masked final coordinate byte moved execution past the first
 indexed-write failure. The changed run then hit an integer `merge` rewrite
-in field reduction, leaving signature verification unqualified.
+in field reduction. The frontend now preserves ambiguous `+` assignments
+for ordinary numeric or array lowering, while keeping singleton literal
+append optimization. Signature verification remains unqualified until the
+changed frontend is exercised by a rebuilt runtime.
 
 The staging entrypoint now requires a fresh moderation projection from the
 same snapshot as the publisher binding and selected sidecar. The Windows probe

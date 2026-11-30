@@ -292,3 +292,11 @@ and hit `unresolved method call: merge (receiver kind i64)` at
 `ed25519_field.spl:188`. The logs `package-registry-pure-signature.log`
 and `package-registry-pure-point-load.log` capture both changed runs.
 No passing signature verification or tamper-refusal marker was produced.
+
+The compiler source now leaves `value = value + other` as ordinary assignment
+when `other` is not a singleton array literal. HIR interpretation already
+handles numeric addition and array concatenation. MIR already dispatches typed
+array `+` to the runtime concatenator. The previous frontend rewrite could turn
+any identifier addend into a method call before type resolution. Tests cover
+unsigned carry, array order and the retained literal optimization. Array `+`
+with a variable RHS now goes through regular concatenation, which may allocate.
