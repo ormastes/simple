@@ -165,3 +165,43 @@ describe "JS operators like node":
         expect(run_js("var a = 0; var b = 0; var r = (a = 1, b = a + 1, a + b);")).to_equal("3")
         expect(run_js("function f() { return 1, 2; } var r = f();")).to_equal("2")
         expect(eval_js("var a = 0; (a = 4, a * 2)")).to_equal("8")
+
+describe "JS parser review fixes (PR 13141)":
+    it "divides after a line comment and after a nested block-comment opener":
+        expect(run_js(r"var r = 8 // note:" + "\n" + r"/ 2 /* ) */;")).to_equal("4")
+        expect(eval_js(r"var r = 8 // note:" + "\n" + r"/ 2 /* ) */; r")).to_equal("4")
+        expect(run_js(r"var r = 8 /* a /* b */ / 2;")).to_equal("4")
+        expect(run_js(r"var r = 8 /* ( /* b */ / 2 / 1;")).to_equal("4")
+
+    it "skips comments inside template interpolations":
+        expect(run_js(r"var r = `a${ /* } */ 1 }b`;")).to_equal("a1b")
+        expect(run_js(r"var r = `a${ /* ` */ 1 }b`;")).to_equal("a1b")
+        expect(run_js(r"var r = `a${ /* ) */ 1 }b`;")).to_equal("a1b")
+        expect(run_js(r"var r = `x${ `y${ /* } */ 2 }` }`;")).to_equal("xy2")
+        expect(run_js(r"var r = `p${ 1 // } `" + "\n" + r" }q`;")).to_equal("p1q")
+        expect(eval_js(r"`a${ /* } */ 1 }b`")).to_equal("a1b")
+
+    it "caps template interpolation nesting":
+        expect(run_js("var r = " + repeat_text(r"`${", 20) + "1" + repeat_text(r"}`", 20) + ";")).to_equal("1")
+        expect(run_js("var r = " + repeat_text(r"`${", 450) + "1" + repeat_text(r"}`", 450) + ";")).to_start_with("PARSE-ERR: SyntaxError")
+
+    it "parses a C-style for header whose condition uses in":
+        expect(run_js(r"var o = {a: 1}; for (var i = 0; 'a' in o; i++) { if (i == 2) delete o.a; } var r = i;")).to_equal("3")
+        expect(run_js(r"var s = ''; for (var i = 0; i < 2; i++) s = s + (i in [7] ? 'y' : 'n'); var r = s;")).to_equal("yn")
+
+    it "throws TypeError for a non-callable instanceof right-hand side":
+        expect(run_js(r"var r = []; var cs = [123, null, undefined, {}]; for (var k = 0; k < cs.length; k++) { try { ({}) instanceof cs[k]; r.push('no'); } catch (e) { r.push('T'); } } r = r.join(',');")).to_equal("T,T,T,T")
+        expect(run_js(r"var C = Array; var r = [[] instanceof C, ({}) instanceof C].join(',');")).to_equal("true,false")
+        expect(run_js(r"var r = []; try { ({}) instanceof 123; r.push('no'); } catch (e) { r.push('T'); } try { ({}) instanceof null; r.push('no'); } catch (e) { r.push('T'); } try { ({}) instanceof undefined; r.push('no'); } catch (e) { r.push('T'); } try { ({}) instanceof {}; r.push('no'); } catch (e) { r.push('T'); } var Klass; try { ({}) instanceof Klass; r.push('no'); } catch (e) { r.push('T'); } r = r.join(',');")).to_equal("T,T,T,T,T")
+        expect(run_js(r"var r = [[].constructor === Array, ({}).constructor === Object, typeof Array].join(',');")).to_equal("true,true,function")
+
+    it "throws TypeError for a primitive in right-hand side and sees function properties":
+        expect(run_js(r"var r = []; var cs = [1, null, 'abc', undefined]; for (var k = 0; k < cs.length; k++) { try { 'a' in cs[k]; r.push('no'); } catch (e) { r.push('T'); } } r = r.join(',');")).to_equal("T,T,T,T")
+        expect(run_js(r"var r = []; try { 'a' in 1; r.push('no'); } catch (e) { r.push('T'); } try { 'a' in null; r.push('no'); } catch (e) { r.push('T'); } try { 'a' in 'abc'; r.push('no'); } catch (e) { r.push('T'); } r = r.join(',');")).to_equal("T,T,T")
+        expect(run_js(r"var p = {q: 1}; var p2 = {q: 2}; function g() {} var r = 'q' in g;")).to_equal("false")
+        expect(run_js(r"function fn(a, b) {} fn.x = 1; var r = ['length' in fn, 'x' in fn, 'nope' in fn].join(',');")).to_equal("true,true,false")
+
+    it "stops a comma sequence when its left operand throws":
+        expect(run_js(r"var r = 0; function f() { r = 5; } try { (null.x, f()); } catch (e) {}")).to_equal("0")
+        expect(run_js(r"var r = 0; try { (null.x, r++); } catch (e) {}")).to_equal("0")
+        expect(run_js(r"var a = []; try { (null.x, a.push(1)); } catch (e) {} var r = a.length;")).to_equal("0")
