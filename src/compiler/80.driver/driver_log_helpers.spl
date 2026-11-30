@@ -83,10 +83,10 @@ pub fn build_trace_detail(detail: text) -> text:
         first = first.substring(0, BUILD_TRACE_DETAIL_CAP) + "..."
     first
 
-pub fn log_build_trace(msg: text):
+pub fn log_build_trace(msg: text, diagnostics_to_stderr: bool = false):
     if build_trace_enabled():
         val line = "[build-trace] +{_phase_elapsed_ms()}ms {msg}"
-        print line
+        log_compiler_message_v1(line, diagnostics_to_stderr)
         rt_stdout_flush()
         # Windows relays the worker's stdout only at exit, and drops it when the
         # timeout kills the worker. SIMPLE_BUILD_TRACE_FILE tees each line to a
@@ -167,10 +167,18 @@ pub fn log_trace(msg: text):
 pub fn log_info(msg: text):
     val _ = msg
     ()
-pub fn log_warn(msg: text):
-    print "[WARN] {msg}"
-pub fn log_error(msg: text):
-    print "[ERROR] {msg}"
+# Policy belongs to the invocation, never ambient process state. Native workers
+# keep stdout as their relayed diagnostic stream through the default argument.
+pub fn log_compiler_message_v1(msg: text, diagnostics_to_stderr: bool = false):
+    if diagnostics_to_stderr:
+        eprint(msg)
+    else:
+        print msg
+
+pub fn log_warn(msg: text, diagnostics_to_stderr: bool = false):
+    log_compiler_message_v1("[WARN] {msg}", diagnostics_to_stderr)
+pub fn log_error(msg: text, diagnostics_to_stderr: bool = false):
+    log_compiler_message_v1("[ERROR] {msg}", diagnostics_to_stderr)
 
 pub fn log_error_flushed(msg: text):
     # Native workers relay stdout. Flush before later work can be killed; a
@@ -223,7 +231,7 @@ pub fn phase_rss_set_retained_objects_v1(n: i64):
 pub fn phase_rss_retained_objects_v1() -> i64:
     _g_phase_retained_objects
 
-pub fn log_phase(msg: text):
+pub fn log_phase(msg: text, diagnostics_to_stderr: bool = false):
     val rss_on = phase_rss_enabled_v1(env_get("SIMPLE_PHASE_RSS"))
     if driver_phase_trace_enabled() or rss_on:
         val rss_part = if rss_on: phase_rss_suffix_v1(rt_process_rss_kib(), rt_process_hwm_kib(), _g_phase_retained_objects) else: ""
@@ -233,7 +241,8 @@ pub fn log_phase(msg: text):
         # capture/relay chain (see memory: native-build eprint lost), so the
         # eprint above never reaches the user on the native-build path. Emit a
         # stdout twin so phase profiling works there too (stdout IS relayed).
-        print line
+        if not diagnostics_to_stderr:
+            print line
         if build_trace_enabled():
             val phase_trace_file = _build_trace_file_path()
             if phase_trace_file != "":
@@ -416,7 +425,8 @@ pub fn log_build_progress(
     tasks_total: i64,
     failed: i64,
     cached: i64,
-    terminal: text
+    terminal: text,
+    diagnostics_to_stderr: bool = false
 ):
     _g_progress_scope_phase = phase
     _g_progress_scope_unit = unit_kind
@@ -439,7 +449,7 @@ pub fn log_build_progress(
     val succeeded = _build_progress_phase_succeeded_units(phase, done, cached, failed)
     val remaining = build_progress_remaining_units(done, total)
     _append_execution_metric(phase, unit_kind, done, total, current, failed, cached, terminal, now_ms, dt_ms)
-    print "[build] phase={phase} state={terminal} unit_kind={unit_kind} done={_build_progress_number(done)} total={_build_progress_number(total)} remaining={_build_progress_number(remaining)} succeeded={_build_progress_number(succeeded)} cached={_build_progress_number(cached)} failed={_build_progress_number(failed)} task_done={_build_progress_number(tasks_done)} task_total={_build_progress_number(tasks_total)} elapsed_ms={now_ms} dt_ms={dt_ms} current={current}"
+    log_compiler_message_v1("[build] phase={phase} state={terminal} unit_kind={unit_kind} done={_build_progress_number(done)} total={_build_progress_number(total)} remaining={_build_progress_number(remaining)} succeeded={_build_progress_number(succeeded)} cached={_build_progress_number(cached)} failed={_build_progress_number(failed)} task_done={_build_progress_number(tasks_done)} task_total={_build_progress_number(tasks_total)} elapsed_ms={now_ms} dt_ms={dt_ms} current={current}", diagnostics_to_stderr)
     rt_stdout_flush()
     # The events-file tail lives in its own function and the early-return is
     # expressed as a positive call guard (not `if path == "": return`):
