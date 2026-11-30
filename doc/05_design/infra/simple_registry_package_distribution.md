@@ -293,8 +293,12 @@ canonical public repository and administrator access, and matches the initial
 namespace to the owner's login. The record carries stable owner and repository
 IDs. The SHA-256 of its canonical bytes determines its submission filename.
 An identical retry reuses the record. The publisher can submit it in a
-data-only PR for independent verification by registry moderators. Organization
-delegation and trusted automated admission remain separate work.
+data-only PR. The registry intake workflow uses a read-only GitHub token and
+the trusted base commit. It accepts one new submission file, verifies its
+canonical record and exact blob, and looks up the stable GitHub repository
+ID independently. The PR author's stable account ID must match the current
+public repository owner. A successful run passes the request to moderators.
+Organization delegation and admission remain separate work.
 [GitHub repository REST API](https://docs.github.com/en/rest/repos/repos#get-a-repository)
 
 CLI target contract (new/extended unless already proved): existing `simple pkg`,

@@ -81,6 +81,11 @@ record as data in a registry pull request for independent review. The record
 contains the repository and owner IDs. This workflow requires separately
 verified admission before an install can discover the package.
 
+The live example that exercises registry intake is
+[`@ormastes/greeting`](https://github.com/ormastes/simple-package-greeting).
+Its [registration request](https://github.com/ormastes/simple_registry/pull/2)
+shows the data-only PR and the GitHub checks for that exact request.
+
 **Boundary:** this records an unverified development submission. It does not
 authenticate a GitHub publisher, establish namespace ownership, admit a release,
 or enable installation. Governed public registration must independently prove

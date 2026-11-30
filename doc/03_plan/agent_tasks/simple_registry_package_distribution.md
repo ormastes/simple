@@ -429,7 +429,19 @@ and independent registry validation. A Windows RC.71 diagnostic passed
 provider identity binding and rejection of a mismatched actor, namespace,
 repository URL and administrator permission. The diagnostic used constructed
 provider responses. Shell preparation, independent PR review and admission
-still need integrated verification.
+are separate verification paths.
+
+GitHub intake is merged in the registry's
+[workflow PR](https://github.com/ormastes/simple_registry/pull/1).
+The public [greeting fixture](https://github.com/ormastes/simple-package-greeting)
+is a separate publisher source repository. Its
+[data-only registration request](https://github.com/ormastes/simple_registry/pull/2)
+passed the [hosted read-only intake](https://github.com/ormastes/simple_registry/actions/runs/46397606157)
+and merged into the request ledger. The fixture request was prepared using
+GitHub API owner evidence and independently hashed bytes. The Windows
+candidate diagnostic separately matched the Simple emitter's exact record
+format. Shell preparation with a rebuilt client, namespace admission and a
+signed installation remain open.
 
 ## Rollout and bounded verification
 
