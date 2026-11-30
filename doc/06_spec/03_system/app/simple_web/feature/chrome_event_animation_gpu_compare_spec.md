@@ -15,13 +15,13 @@
 | Requirements | REQ-WEB-OFFLOAD-001, REQ-WEB-008 |
 | Coverage | `src/app/html_layout_compare/main.spl`, `tools/electron-shell/html_layout_compare_app.js` |
 | Source | `test/03_system/app/simple_web/feature/chrome_event_animation_gpu_compare_spec.spl` |
-| Source SHA-256 | `34b53a09f0a93dedca05b940b15151277368340d40b6cb9a522ab69f01abaceb` |
+| Source SHA-256 | `1a7192e716ce4c01bef6681984c0940ee1720562980996f9d68a9fac1b09ede6` |
 | Updated | 2026-12-01 |
 
 ## Operator Workflow & Limitations
 
 - Resolves Electron from `ELECTRON_BINARY` or under `tools/electron-shell` (`node_modules/electron/dist/electron`, `node_modules/.bin/electron`, or macOS `Electron.app`). Without Electron or `DISPLAY`, the Chrome capture half reports `not exercised` and does not pass as compared.
-- Probes each GPU lane (`vulkan`, `cuda`) out-of-process at 1x animation scale through `simple run` (`viable_backends()`); unviable lanes report `not exercised`.
+- Probes each GPU lane (`vulkan`, `cuda`) out-of-process at 1x animation scale through `simple run` (`viable_backends()`); unviable lanes report `not exercised` only on a clean `rc == 1` initial device refusal (`VERDICT: FAIL`, `n == 0`, no timeout, Engine2D device refusal line, `FAIL lane <b> ... requested but not exercised: demoted_to=`). A probe crash, timeout, `rc == 0` with `VERDICT: FAIL`, `frames <= 0`, or zero exercised frames fails closed.
 - During dpr4 comparison (`run_compare_app`), `[engine2d] backend <b> unavailable, using cpu: <reason>` only excuses an initial, total creation refusal for that lane (`exercised=true` count `0` for `b`, `source=cpu_mirror`, and `FAIL lane <b> ... requested but not exercised: demoted_to=...`); any `cpu_fallback`, `degraded_render`, `completion_unknown`, `backend_handle=0`, `device_identity=0`, partial refusal, or `gpu_vs_cpu_mismatches != 0` still fails.
 
 ## Scenarios

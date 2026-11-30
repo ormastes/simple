@@ -190,12 +190,13 @@ File: `tools/electron-shell/html_layout_compare_app.js`.
   - There is no Simple-side CUDA retry pattern to mirror; the vkCreateDevice
     retry lives in the Rust seed. Some failures persist for the whole
     process, so no retry was added.
-- DONE 2026-12-01 (work/gpu-w6-chromefix-20261201), review holes of #13149:
-  - Probe lanes: `compare_probe_lane_verdict` drops a GPU lane only when
-    `[engine2d] backend <b> unavailable` was printed AND every FAIL is that
-    lane's own `requested but not exercised` row. A GPU-vs-oracle mismatch or
-    a silent cpu fallback in the probe now FAILs the spec (was: lane dropped,
-    spec passed on software only).
+- DONE 2026-12-01 (work/gpu-w6-chromefix-20261201 + Batch-13 #13162 follow-up), review holes of #13149/#13162:
+  - Probe lanes: `compare_probe_lane_verdict` drops a GPU lane only on a clean
+    `rc == 1` refusal (`VERDICT: FAIL`, `n == 0`, no timeout, `[engine2d] backend <b> unavailable`
+    printed, at least one `FAIL lane <b> ... requested but not exercised: demoted_to=` row,
+    and every FAIL is that lane's own refusal row). A probe crash, timeout, `rc == 0` with
+    `VERDICT: FAIL`, invalid `frames <= 0`, GPU-vs-oracle mismatch, or silent cpu fallback
+    FAILs closed instead of dropping the lane or falsely passing.
   - `--chrome-baseline` with 0 Chrome frames compared now FAILs unless the
     run passes `--chrome-optional` (no caller passes it today). The spec
     prints `[chrome-ev-anim] VERDICT <suite> chrome: <n> frame(s) compared`
