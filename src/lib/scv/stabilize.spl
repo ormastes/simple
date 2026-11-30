@@ -1,11 +1,12 @@
 # SCV stabilization tooling: checkpoint, doctor, backend verifier.
 # Design: doc/01_research/app/tools/scv/scv_migration_stabilization_2026-08-25.md §2-§4.
 
-use app.io.mod (file_exists, file_read, file_copy, dir_create, dir_walk, process_run)
+use app.io.mod (file_exists, file_read, file_copy, file_size, dir_create, dir_walk, process_run)
 use std.nogc_sync_mut.io.file_ops.{file_rename}
 use std.nogc_sync_mut.io.dir_ops.{dir_list}
-use std.scv.core.{scv_repo_dir, scv_objects_dir, scv_head_path, scv_workspace_path, scv_object_path, scv_chunk_path}
-use std.scv.store.{scv_repo_exists, scv_repo_format_version, scv_current_op, scv_read_workspace_commit, scv_write_text, scv_hash_text, scv_content_id_for_file, scv_object_field, scv_create_parent_dir}
+use std.scv.core.{scv_repo_dir, scv_objects_dir, scv_head_path, scv_workspace_path, scv_object_path, scv_chunk_path, scv_rel_path}
+use std.scv.refs.{scv_tags_path, scv_legacy_tags_path}
+use std.scv.store.{scv_repo_exists, scv_repo_format_version, scv_current_op, scv_read_workspace_commit, scv_write_text, scv_hash_text, scv_content_id_for_file, scv_object_field, scv_create_parent_dir, scv_checkpoint_alloc_charge}
 use std.scv.integrity.{scv_current_tree_content, scv_validate_deterministic_object_hashes, scv_validate_current_bookmarks, scv_validate_current_head, scv_validate_parser_index}
 use std.nogc_sync_mut.io.time_ops.{current_time_ms}
 use std.scv.journal.{scv_wal_recover, scv_journal_record_event}
@@ -18,9 +19,18 @@ fn scv_checkpoints_dir(root: text) -> text:
 # syntax cache, packs, status/object indexes) is deliberately excluded.
 fn scv_checkpoint_rel_sources(root: text) -> [text]:
     var out: [text] = []
-    for rel in ["HEAD_OP", "meta/workspaces.sdn", "meta/bookmarks.sdn", "meta/tags.sdn", "meta/change_seq.sdn"]:
+    for rel in ["HEAD_OP", "meta/workspaces.sdn", "meta/bookmarks.sdn", "meta/change_seq.sdn"]:
         if file_exists("{scv_repo_dir(root)}/{rel}"):
             out.push(rel)
+    val repo_dir = scv_repo_dir(root)
+    val tags_path = scv_tags_path(root)
+    val tags_rel = scv_rel_path(repo_dir, tags_path)
+    if file_exists(tags_path):
+        out.push(tags_rel)
+    val legacy_tags = scv_legacy_tags_path(root)
+    val legacy_rel = scv_rel_path(repo_dir, legacy_tags)
+    if legacy_rel != tags_rel and file_exists(legacy_tags):
+        out.push(legacy_rel)
     for kind in ["operations", "changes", "commits", "trees", "files", "chunks", "conflicts"]:
         # dir_walk yields native separators (backslash on Windows) and root may
         # arrive backslash-spelled from cwd(); rels are repo-canonical '/'-paths
@@ -38,6 +48,13 @@ fn scv_checkpoint(root: text) -> text:
     val rels = scv_checkpoint_rel_sources(root)
     if rels.len() == 0:
         return "ERROR — nothing was checked (no checkpoint sources)\n"
+    var src_sizes: [i64] = []
+    for rel in rels:
+        val sz = file_size("{scv_repo_dir(root)}/{rel}")
+        src_sizes.push(if sz < 0: 0 else: sz)
+    val pre_charge = scv_checkpoint_alloc_charge(src_sizes, 0)
+    if pre_charge != "":
+        return pre_charge
     var row_list: [text] = []
     for rel in rels:
         val src = "{scv_repo_dir(root)}/{rel}"
@@ -47,6 +64,9 @@ fn scv_checkpoint(root: text) -> text:
         row_list.push("{source_id} {rel}\n")
     val rows = row_list.join("")
     val manifest = "format: 1\nhead_op: {scv_current_op(root)}\ncommit: {scv_read_workspace_commit(root)}\nfiles: {rels.len()}\n--\n{rows}"
+    val post_charge = scv_checkpoint_alloc_charge(src_sizes, manifest.bytes().len())
+    if post_charge != "":
+        return post_charge
     val id = scv_hash_text("checkpoint", manifest)
     val final_dir = "{scv_checkpoints_dir(root)}/{id}"
     if file_exists("{final_dir}/manifest.sdn"):
