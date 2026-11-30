@@ -702,6 +702,20 @@ exercised the local helper against mock Git and GitHub commands. Official
 candidate admission, required platform receipts, and the protected publication
 step remain to be integrated. No workflow was dispatched for the fixture run.
 
+## Native verified disk spool evidence
+
+The Windows disk-spool fixture linked and ran after adding the repository's
+retained credential ABI owner to the diagnostic response file. The relinked
+binary SHA-256 was `a989059a87660a0ca4d562ce4da9a42714ad9db366f397a427841e12fe1a5961`. It persisted all 256 byte values, exposed
+retained ranges only after exact SHA-256 verification, and removed private
+stages on success, digest mismatch, incorrect length, and overflow.
+
+The initial diagnostic reproduced the six missing core-C owner symbols. The
+native runtime source lists now include that owner. Automatic linking still
+requires a producer rebuild with these lists. This proof covers local disk
+spooling. HTTPS streaming and secure extracted-stage activation remain
+separate verification steps.
+
 ## Rollout and bounded verification
 
 1. Local controlled registry: real verified package install and pure algorithms.

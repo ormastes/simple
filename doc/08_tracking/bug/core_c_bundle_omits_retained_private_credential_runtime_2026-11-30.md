@@ -44,3 +44,12 @@ is added to the link. It defines the six symbols and needs only libc.
 
 Add `runtime_retained_private_credential_v1` to the core-C source list, and
 drop its parity-baseline row.
+
+## Package spool confirmation
+
+The native Windows package spool probe reproduced the same six unresolved
+symbols. Relinking its preserved object list with the tracked credential owner
+allowed the real retained-file fixture to pass exact binary, digest, range, and
+cleanup checks. The core-C and ordinary runtime source lists now include the
+owner, with the parity roster recording `seed,simple`. A producer rebuilt from
+these lists is still needed to qualify automatic linking.
