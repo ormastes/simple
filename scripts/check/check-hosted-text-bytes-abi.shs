@@ -22,6 +22,33 @@ for order in hosted-first native-first; do
     "$work/$order"
 done
 
+# Compile the ABI consumer in both modes and check the real owner's exports.
+nm=${NM:-nm}
+"$cc" -O1 -ffunction-sections -fdata-sections -DSIMPLE_RUNTIME_MEMORY_OWNER=1 \
+    -DSIMPLE_CORE_C_STANDALONE=1 -I "$root/src/runtime" \
+    -c "$root/src/runtime/runtime_native.c" -o "$work/heap_registry_standalone.o"
+"$nm" -g --defined-only --format=posix "$work/runtime_native.o" > "$work/heap_registry_mixed.symbols"
+"$nm" -g --defined-only --format=posix "$work/heap_registry_standalone.o" > "$work/heap_registry_standalone.symbols"
+if ! grep -q '^rt_heap_ref_registered_c T ' "$work/heap_registry_mixed.symbols" ||
+   ! grep -q '^rt_heap_ref_registered_c T ' "$work/heap_registry_standalone.symbols" ||
+   ! grep -q '^rt_heap_ref_registered T ' "$work/heap_registry_standalone.symbols" ||
+   grep -q '^rt_heap_ref_registered ' "$work/heap_registry_mixed.symbols"; then
+    echo 'FAIL: heap registry export ownership differs between mixed and standalone core-C' >&2
+    exit 1
+fi
+for mode in 0 1; do
+    "$cc" -std=gnu11 -Wall -Wextra -Werror -DSIMPLE_CORE_C_STANDALONE=$mode \
+        -c "$root/src/runtime/test/rt_heap_ref_registered_provider_check.c" -o "$work/heap_registry_consumer.o"
+    symbol=rt_heap_ref_registered_c
+    if [ "$mode" = 1 ]; then symbol=rt_heap_ref_registered; fi
+    "$nm" --undefined-only --format=posix "$work/heap_registry_consumer.o" > "$work/heap_registry_consumer.symbols"
+    if ! grep -Eq "^$symbol U([[:space:]]|$)" "$work/heap_registry_consumer.symbols"; then
+        echo "FAIL: heap registry mode $mode consumer does not import $symbol" >&2
+        exit 1
+    fi
+done
+echo 'PASS: mixed and standalone core-C heap registry providers'
+
 # Each profile starts in a fresh process so the worker threads race cold init.
 for profile in default case-provider; do
     set --
