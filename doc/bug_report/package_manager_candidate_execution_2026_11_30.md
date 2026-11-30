@@ -463,3 +463,51 @@ The loopback HTTPS fixture with an untrusted certificate returned
 `http_windows_exchange_failed` and created no active package. The native
 checks used a supplemental existing runtime object with the RC.71
 producer and provide package-preview evidence on Windows.
+
+
+A same-key policy transition used freshly generated signed generations 1
+and 2. The generation-1 snapshot activated the greeting archive. The
+generation-2 package denial refused the next install against the same
+active payload. Replaying generation 1 then failed the recorded rollback
+floor. Both attempts preserved the active pointer bytes and write time.
+This exercised the package manager's existing active generation, with an
+independent signed fixture and no live catalog changes.
+
+## Release qualification with RC.71
+
+The release check campaign identifies source commit
+`6ac9c14c414bf8040d814efefe8124471e72902c` and records individual logs
+under `D:/t/simple-pkg-preview-20261130/required-release-qualification-6ac9c14/`.
+The compiler check exited 1 with 7 diagnostics and the library check
+exited 1 with 61. Both had byte-for-byte identical diagnostic lines
+on the unchanged release-pin comparison worktree. The MCP and LSP MCP
+source checks also reported missing module surfaces. The MCP stdio
+integration runner reported child exit 1 and no passing case evidence.
+
+GitHub's structural gate for the same PR head identified four failing
+rows covering dual runtime implementations, new public primitive
+declarations, nil sentinels outside a representation boundary, and text
+byte/code-point units. The repairs use a separate worktree so the
+qualification campaign retains its original source identity.
+
+
+The isolated transitive metadata worktree contains the strict version
+model, signed-shard version enumeration, and typed dependency sidecar
+codec. RC.71 executed all seven SemVer examples in the focused SSpec.
+The shard probe passed version projection and duplicate checks before an
+older Ed25519 interpreter method failed. The dependency probe reached the
+typed/host checks, canonical sidecar encoding and real byte conversion.
+RC.71 then reported `cannot cast unknown to an integer` while hashing
+those input bytes, before structured sidecar decoding. The leaf sidecar
+probe passed. These results leave signed nonempty graph qualification pending.
+
+Microsoft's WinHTTP concurrency contract prohibits closing a synchronous
+request from a watchdog thread while an operation uses its handle.
+Source review found that race in both Windows transport owners. The
+asynchronous owner repair is in the isolated structural-gate worktree.
+The verified offline install and moderation receipts above use local
+snapshot bytes and do not exercise that transport.
+
+The native MCP build reached staged code generation and hit its 1500-second
+diagnostic budget without producing a final executable. The independent
+native LSP MCP build started afterward with its own budget and log.
