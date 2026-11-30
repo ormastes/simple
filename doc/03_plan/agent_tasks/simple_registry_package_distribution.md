@@ -484,6 +484,41 @@ integrity. Repeated packing yielded the same bytes, and the CLI refused
 to replace them. The new `--release-sidecar` output is covered by a
 separate typed diagnostic and has yet to run in this native preview.
 
+## Transitive metadata and hosted artifact gates
+
+The isolated resolver work on `work/package-transitive-20261130` extends the
+typed dependency and version readers with a reusable authenticated snapshot.
+The RC.71 diagnostic passed two distinct shard bindings under one snapshot,
+missing-shard refusal, duplicate version refusal and rollback/expiry field
+checks. The same diagnostic stopped at a compiler interpreter error in the
+pure Ed25519 field operation before completing its signed execution cases.
+These results verify metadata projection only. Full graph activation still
+requires one receipt and pointer after all selected nodes prepare and pass
+the final policy checks.
+
+The native Windows client completed TLS to the pinned GitHub raw-content
+origin and refused the missing snapshot via `http_status_refused`. A fresh
+package store stayed inactive. The earlier stalled-peer test independently
+confirmed a TLS ClientHello and the 15-second timeout.
+
+The in-memory bounded GET owner caps response bodies at 3 MiB, including
+the current registry install download. GitHub lists the published Windows
+RC.71 bootstrap package at 281,339,578 bytes. It cannot use this download
+path. The release package flow requires a separately bounded raw artifact
+stream, incremental verification and staged extraction. Test with an
+artifact above the existing cap and verify the admitted size and digest
+before any activation. Keep document and signature limits independent
+of the artifact limit.
+
+GitHub's release asset API documents both a direct download and a redirect
+response. Current bounded GET accepts status 200 only. Qualify the GitHub
+release artifact adapter under the same authenticated digest and length,
+with bounded HTTPS redirect handling and an independent response-header
+and body limit. Validate the release host path without logging signed
+transfer URLs.
+[GitHub release asset API](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)
+? [RC.71 assets](https://github.com/ormastes/simple/releases/tag/rc-1.0.0-rc.71)
+
 ## Rollout and bounded verification
 
 1. Local controlled registry: real verified package install and pure algorithms.
