@@ -1,0 +1,92 @@
+"""
+## Overview
+
+Optional block hooks use one consistent Option contract from internal builder
+defaults and setters to built-definition consumers.
+
+## Purpose and audience
+
+For compiler maintainers repairing source examples without claiming the fluent
+Tier2 workflow is complete. Requirements reuse REQ-SSPEC-UNIT. The fixture builds
+metadata directly; it does not introduce a build operation or new public API.
+
+## Preconditions
+
+Use the selected pure-Simple interpreter and current compiler source. No external
+service is required. Real parser and callback functions operate on BlockValue.
+
+## Operator workflow
+
+Run this spec with --mode=interpreter --no-db. Require two executed examples
+and no failures, skips, blocked cases, or dropped cases. Check absent-hook
+defaults first, then all five installed callbacks and their returned values.
+
+## Expected results and troubleshooting
+
+None hooks return empty/default Option results. Setter-installed hooks are Some
+and dispatch the validator, const evaluator, highlighter, completer and hover
+callbacks. A Some pattern type error indicates an inconsistent field contract.
+The separate in-development placeholder files must report zero passing cases
+even under --all; they do not qualify fluent construction.
+
+## Evidence limits
+
+The P1 diagnostic reports MC/DC absent and does not qualify native production.
+Source examples are checked independently using the canonical same-owner
+doctest assembly and child execution, excluding the unchanged green indent case.
+"""
+use std.spec.{describe, it, expect, step}
+use compiler.blocks.builder.{BlockBuilder, BuiltBlockDef, blockbuilder_new, blockbuilder_validator, blockbuilder_const_eval, blockbuilder_highlighter, blockbuilder_completer, blockbuilder_hover_provider}
+use compiler.blocks.context.{BlockContext, BlockError, blockerror_validation}
+use compiler.blocks.definition.{ConstValue, HighlightToken, HighlightKind, Completion, CompletionKind, HoverInfo}
+use compiler.blocks.value.{BlockValue}
+use compiler.common.diagnostics.span.{Span}
+
+fn owner_block_fixture(builder: BlockBuilder) -> BuiltBlockDef:
+    BuiltBlockDef(_kind: builder._kind, _mode: builder._mode, _features: builder._features,
+        _parser: builder._parser, _validator: builder._validator, _const_eval: builder._const_eval,
+        _highlighter: builder._highlighter, _completer: builder._completer, _hover: builder._hover,
+        has__description: false, _description: "", _examples: [])
+fn owner_validator(value: BlockValue, ctx: BlockContext) -> [BlockError]:
+    [blockerror_validation("validator invoked")]
+fn owner_const(value: BlockValue) -> ConstValue?:
+    Some(ConstValue.Int(7))
+fn owner_highlighter(payload: text) -> [HighlightToken]:
+    [HighlightToken(start: 0, end: 1, kind: HighlightKind.Keyword)]
+fn owner_completer(payload: text, cursor: i64) -> [Completion]:
+    [Completion(label: "completion invoked", kind: CompletionKind.Keyword, has_detail: false, detail: "", has_insert_text: false, insert_text: "", has_documentation: false, documentation: "")]
+fn owner_hover(payload: text, cursor: i64) -> HoverInfo?:
+    Some(HoverInfo(contents: "hover invoked", range: (0, 1)))
+
+# @req REQ-SSPEC-UNIT
+# @manual-file: folded
+describe "Block optional-hook owner contracts":
+    it "preserves absent-hook defaults through builder metadata and consumers":
+        # @req REQ-SSPEC-UNIT
+        step("Construct internal metadata with all five hooks absent")
+        val builder = blockbuilder_new("owner-none")
+        val built = owner_block_fixture(builder)
+        val span = Span.empty()
+        val ctx = BlockContext(source: "payload", block_kind: "owner-none", span: span, payload_span: span)
+        expect(built.validate(BlockValue.Raw("payload"), ctx).len()).to_equal(0)
+        expect(built.eval_const(BlockValue.Raw("payload")).?).to_equal(false)
+        expect(built.highlight("payload").len()).to_equal(0)
+        expect(built.completions("payload", 0).len()).to_equal(0)
+        expect(built.hover("payload", 0).?).to_equal(false)
+    it "keeps setter-installed optional callbacks typed and callable":
+        # @req REQ-SSPEC-UNIT
+        step("Install five actual callbacks and consume built metadata")
+        var builder = blockbuilder_new("owner-some")
+        builder = blockbuilder_validator(builder, owner_validator)
+        builder = blockbuilder_const_eval(builder, owner_const)
+        builder = blockbuilder_highlighter(builder, owner_highlighter)
+        builder = blockbuilder_completer(builder, owner_completer)
+        builder = blockbuilder_hover_provider(builder, owner_hover)
+        val built = owner_block_fixture(builder)
+        val span = Span.empty()
+        val ctx = BlockContext(source: "payload", block_kind: "owner-some", span: span, payload_span: span)
+        expect(built.validate(BlockValue.Raw("payload"), ctx)[0].message).to_equal("validator invoked")
+        expect(built.eval_const(BlockValue.Raw("payload")).?).to_equal(true)
+        expect(built.highlight("payload")[0].end).to_equal(1)
+        expect(built.completions("payload", 0)[0].label).to_equal("completion invoked")
+        expect(built.hover("payload", 0).unwrap().contents).to_equal("hover invoked")
