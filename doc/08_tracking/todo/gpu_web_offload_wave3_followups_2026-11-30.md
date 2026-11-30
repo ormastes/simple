@@ -30,6 +30,39 @@ Files: `src/lib/gc_async_mut/ui/gui_content_renderer.spl`,
     (record the binary identity with the timing).
   - An unavailable lane prints `not exercised`.
 
+### 1a. GUI content wired into the hosted compositor — DONE 2026-11-30 (work/gpu-w4-guiwire-20261130)
+
+- `HostCompositor._taskbar_render_input` now renders GUI-session windows through
+  `gui_session_content_frame_selected(.., web_backend_name)`: the same backend the
+  owning `Engine2dCompositorBackend` selected (`SIMPLE_GUI_BACKEND`, unset ⇒
+  `software`) and already hands to Web caches. No new knob. Default unchanged:
+  `software`/`cpu`, and the direct compatibility path's `auto`, stay on CPU.
+- A GPU backend that cannot be created or cannot prove `device_readback` is
+  re-rendered on CPU; the pixel-free receipt (`gui_content_receipts`) carries
+  `gpu_fallback_reason`, and the compositor logs
+  `[hosted-wm] gui-content-gpu-fallback ...` once per distinct reason.
+- Evidence: `test/03_system/gui/gui_content_consumer_backend_spec.spl` (3/3);
+  vulkan consumer frame `device_readback`, 0 px vs software. One 152x84 window,
+  vulkan,cuda seed, nvidia ICD: software 1636 ms, vulkan 198 ms (both include
+  engine creation); full 240x180 compositor frame on vulkan 1398 ms.
+- Open:
+  - `gui_session_content_frame_on_backend` creates and shuts down one Engine2D
+    (a Vulkan device on the GPU lane) per window per frame. Reuse a per-window
+    `GuiRetainedRenderSession` keyed by (window, size, backend).
+  - The SimpleOS compositor (`src/os/compositor/compositor.spl`) and desktop
+    shell (`shell_runtime_methods.spl runtime_content_frames`) still use the
+    CPU `gui_session_content_frame`. In-guest Engine2D has no GPU selection:
+    GPU backends are refused in-guest (`engine2d_baremetal_hardware_refusal`)
+    and the host-GPU lane renders the parent composition on the host. Offloading
+    guest GUI content needs the host-GPU protocol to carry child GUI content.
+    That is not done, and it is not verified on a real board.
+  - A `SIMPLE_GUI_BACKEND=vulkan` process logs one
+    `unproven-readback:cpu_mirror` CPU fallback on its first GUI frame (the
+    cold-frame item below).
+  - The timings above are single samples on the Rust seed (64143176 bytes,
+    2026-11-30 17:21). Re-measure p50 on a self-hosted build after session reuse
+    lands.
+
 ## 2. Metal offload prep: seam audit
 
 Files: `src/lib/gc_async_mut/gpu/engine2d/backend_metal*.spl`
