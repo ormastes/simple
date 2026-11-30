@@ -45,8 +45,7 @@ extern fn rt_dir_remove_all(path: text) -> bool
 extern fn rt_getpid() -> i64
 use compiler.driver.driver_mir_shard_hir_residency_v1.{
     mir_shard_hir_residency_refusal_v1, hir_module_interface_only_v1,
-    hir_function_keeps_body_v1, hir_function_keeps_body_in_module_v1,
-    hir_module_generic_owner_methods_v1, mir_shard_hir_residency_plan_v1,
+    hir_function_keeps_body_v1, mir_shard_hir_residency_plan_v1,
     mir_shard_hir_residency_reset_v1, mir_shard_hir_residency_arm_v1,
     mir_shard_hir_residency_armed_v1, mir_shard_hir_residency_note_v1,
     mir_shard_hir_residency_kind_v1, mir_shard_hir_residency_reload_key_v1,
@@ -244,12 +243,11 @@ describe "interface-only HIR projection":
     it "keeps every function key, name and signature and empties only ordinary bodies":
         val fixture = residency_fixture()
         val full = fixture.records
-        val (projected, stripped) = hir_module_interface_only_v1(full)
+        val (projected, stripped) = hir_module_interface_only_v1(full, false)
         expect(projected.name).to_equal(full.name)
         expect(projected.path).to_equal(full.path)
         expect(projected.functions.len()).to_equal(full.functions.len())
         var expected_stripped = 0
-        val generic_owner_methods = hir_module_generic_owner_methods_v1(full)
         for key in full.functions.keys():
             val before: HirFunction = full.functions[key]
             val after: HirFunction = projected.functions[key]
@@ -257,9 +255,7 @@ describe "interface-only HIR projection":
             expect(after.params.len()).to_equal(before.params.len())
             expect(after.is_extern).to_equal(before.is_extern)
             expect(after.type_params.len()).to_equal(before.type_params.len())
-            # The module-aware rule decides: it adds pure forwarders (`make` is
-            # one call) to the function-local rule.
-            if hir_function_keeps_body_in_module_v1(before, full, generic_owner_methods):
+            if hir_function_keeps_body_v1(before):
                 expect(body_is_empty(after)).to_equal(body_is_empty(before))
             else:
                 expect(body_is_empty(after)).to_equal(true)
@@ -269,12 +265,10 @@ describe "interface-only HIR projection":
 
     it "empties ordinary bodies but keeps generic templates and externs whole":
         val fixture = residency_fixture()
-        val (projected, _stripped) = hir_module_interface_only_v1(fixture.records)
-        expect(body_is_empty(function_named(fixture.records, "scale"))).to_equal(false)
+        val (projected, _stripped) = hir_module_interface_only_v1(fixture.records, false)
+        expect(body_is_empty(function_named(fixture.records, "make"))).to_equal(false)
+        expect(body_is_empty(function_named(projected, "make"))).to_equal(true)
         expect(body_is_empty(function_named(projected, "scale"))).to_equal(true)
-        # `make` is a pure forwarder (one constructor call): a forward join
-        # point is judged from the body, so it stays resident.
-        expect(body_is_empty(function_named(projected, "make"))).to_equal(false)
         expect(body_is_empty(function_named(fixture.records, "pick"))).to_equal(false)
         expect(body_is_empty(function_named(projected, "pick"))).to_equal(false)
         expect(function_named(projected, "rt_probe_extern").is_extern).to_equal(true)
@@ -286,7 +280,7 @@ describe "interface-only HIR projection":
         expect(get_full.type_params.len()).to_equal(0)
         expect(body_is_empty(get_full)).to_equal(false)
         expect(hir_function_keeps_body_v1(get_full)).to_equal(true)
-        val (projected, _stripped) = hir_module_interface_only_v1(fixture.records)
+        val (projected, _stripped) = hir_module_interface_only_v1(fixture.records, false)
         expect(body_is_empty(function_ending(projected, "get"))).to_equal(false)
         # ordinary impl methods and closure-bearing bodies are still dropped
         expect(body_is_empty(function_ending(projected, "area"))).to_equal(true)
@@ -295,7 +289,7 @@ describe "interface-only HIR projection":
     it "keeps parameter defaults, constants, structs, traits with default bodies and the symbol table":
         val fixture = residency_fixture()
         val full = fixture.records
-        val (projected, _stripped) = hir_module_interface_only_v1(full)
+        val (projected, _stripped) = hir_module_interface_only_v1(full, false)
         val make_after = function_named(projected, "make")
         expect(make_after.params[1].has_default).to_equal(true)
         expect(projected.constants.len()).to_equal(full.constants.len())
@@ -319,8 +313,8 @@ describe "interface-only HIR projection":
 
     it "is idempotent: projecting a projection strips nothing":
         val fixture = residency_fixture()
-        val (once, first) = hir_module_interface_only_v1(fixture.records)
-        val (_twice, second) = hir_module_interface_only_v1(once)
+        val (once, first) = hir_module_interface_only_v1(fixture.records, false)
+        val (_twice, second) = hir_module_interface_only_v1(once, false)
         expect(first > 0).to_equal(true)
         expect(second).to_equal(0)
 
@@ -328,7 +322,7 @@ describe "value semantics: consumer MIR is identical with a full or interface-on
     it "lowers the consumer to byte-identical MIR text":
         val fixture = residency_fixture()
         val full_text = lower_consumer_text(fixture.consumer, fixture.records)
-        val (interface_records, stripped) = hir_module_interface_only_v1(fixture.records)
+        val (interface_records, stripped) = hir_module_interface_only_v1(fixture.records, false)
         expect(stripped > 0).to_equal(true)
         val interface_text = lower_consumer_text(fixture.consumer, interface_records)
         expect(full_text != "").to_equal(true)
@@ -345,7 +339,7 @@ describe "cross-module struct prescan reads declarations only":
     it "registers identical struct facts from a full and an interface-only provider":
         val fixture = residency_fixture()
         val full_facts = prescan_struct_facts(fixture.consumer, fixture.records)
-        val (interface_records, stripped) = hir_module_interface_only_v1(fixture.records)
+        val (interface_records, stripped) = hir_module_interface_only_v1(fixture.records, false)
         expect(stripped > 0).to_equal(true)
         val interface_facts = prescan_struct_facts(fixture.consumer, interface_records)
         expect(full_facts.contains("Point")).to_equal(true)
@@ -360,7 +354,7 @@ describe "cross-module struct prescan reads declarations only":
         full_lowering.prescan_module_struct_names(full_mods, "consumer")
         full_lowering.prescan_module_struct_names(full_mods, "records")
         val _full_mir = full_lowering.lower_module(fixture.consumer, [fixture.consumer, fixture.records])
-        val (interface_records, _stripped) = hir_module_interface_only_v1(fixture.records)
+        val (interface_records, _stripped) = hir_module_interface_only_v1(fixture.records, false)
         var iface_lowering = MirLowering.new(fixture.consumer.symbols)
         var iface_mods: Dict<text, HirModule> = {}
         iface_mods["consumer"] = fixture.consumer
@@ -384,14 +378,14 @@ describe "claim-time body reload":
         val key = sha256_text("hir-residency-reload-records")
         val binding = hir_cache_parser_binding_v1(key, "app.probe.records", "app/probe/records.spl", sha256_text(RES_RECORDS_SOURCE))
         expect(hir_cache_store(key, fixture.records, ["records: unused import"], "bodyful:" + binding)).to_equal(true)
-        val iface_only = hir_cache_load_parsed_v1(key, binding, "app/probe/records.spl", "", true)
+        val iface_only = hir_cache_load_parsed_v1(key, binding, "app/probe/records.spl", "", true, false)
         expect(iface_only.is_some()).to_equal(true)
-        expect(body_is_empty(function_named(iface_only.unwrap(), "scale"))).to_equal(true)
+        expect(body_is_empty(function_named(iface_only.unwrap(), "make"))).to_equal(true)
         # the first (interface-only) load replays the entry's warnings, as the HIR stage drains them
         expect(hir_cache_last_warnings()).to_equal(["records: unused import"])
         val reloaded = hir_cache_reload_body_v1(key, binding, "app/probe/records.spl", "")
         expect(reloaded.is_some()).to_equal(true)
-        expect(body_is_empty(function_named(reloaded.unwrap(), "scale"))).to_equal(false)
+        expect(body_is_empty(function_named(reloaded.unwrap(), "make"))).to_equal(false)
         # the claim reload must not leave the root armed: lease consumers refuse on a non-empty root
         expect(hir_cache_last_warnings().len()).to_equal(0)
         expect(env_set("SIMPLE_HIR_CACHE_DIR", old_dir)).to_equal(true)
