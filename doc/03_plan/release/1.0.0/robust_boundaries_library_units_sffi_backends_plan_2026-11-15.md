@@ -335,3 +335,7 @@ P0 baseline + inventory + manifest drift; P1 shared diagnostics (scaffold landed
     - CPU tier: `cache_scope_cpu_tier` 14/14, `tier_id` 17/17, `tier_select` 9 passed + 5 skipped (pre-existing skips, unchanged).
   - Library units: `dynamic_versioned_negotiate` 14/14.
   - Remaining: all fixed rows stay verification-pending until native verification on a redeployed self-hosted binary. That redeploy is the owner's decision.
+
+## Next
+
+- [Slim frontend with extensible backends plan](slim_frontend_extensible_backends_plan_2026-11-30.md) - the next backend-hardening step.

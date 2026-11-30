@@ -248,4 +248,9 @@ status notes for this lane had assumed the caches would carry a relaunch.
 ## Evidence
 
 Lane `/home/yoon/dev/p4-lane-20261130`: `LANE_NOTES.txt`,
-`p4-cli-release.run5.log` (run A), `p4-cli-release.run7.log` (run B).
+`p4-cli-release.run5.log` (run A). The run B build log no longer exists: the
+10:48 relaunch truncated it (a lane scripting error: the log had been
+hard-linked under its archive name, so the archive step was a no-op). The file
+now named `p4-cli-release.run7.log` holds the four-minute run 8 instead. Run B
+figures in the sections written before the root cause rest on `LANE_NOTES.txt`
+entries made while it ran.
