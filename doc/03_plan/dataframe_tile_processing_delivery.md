@@ -200,6 +200,8 @@ Full join uses the verified left-major prefix and a stable suffix of unmatched r
 
 Use six Full phases in the shared join program. Phases 7–9 initialize marks, publish the left count and emit its pairs. Phases 10–12 scan unmatched right rows, publish the combined count and append their pairs. Keep both operand row counts in the original 13-word dispatch and supply the expected prefix count to phases 7–9 and the expected total to phases 10–12. Rank the right input only when both sides have rows. Validate the exact prefix, suffix order, nullable sides, duplicate multiplicities, both missing policies and the combined output cap. A physical result reads `4 + 8 × pairs` bytes and reports `16 × pairs` logical bytes.
 
+The [software Vulkan Full join receipt](evidence/vulkan_full_join_u32_software_ring_2026-11-30.sdn) verifies 74 raw ring cases, including both rank-free one-sided inputs, separate prefix and total count failures, exact-cap output, and all previous join modes on the expanded program. Configured physical qualification uses separate receipts.
+
 ### Strict GPU group and window qualification
 
 Run the same typed optional-U32 group-count and trailing-window cases on the CPU reference, host-admitted profiles, and each native strict profile. For groups, place repeated and missing keys across workgroup boundaries and check first-seen order, `first_row`, row count, and present-value count. Exercise zero and maximum U32 keys, all missing keys, both missing-key policies, exact output capacity, and one excess group. Verify excess-group refusal leaves the slot generation available and exposes zero partial results.
@@ -243,6 +245,8 @@ The [native CPU Tile row-sum receipt](evidence/processing_inner_join_and_tile_su
 Use a separate strict Tile row-prefix device program under the existing Tile session and ring. Its seven U32 arguments carry nominal and valid extents, a mask flag, and offsets for packed binary16 and output words. The storage is the compact valid rectangle followed by optional participation bits and one poisoned output word per nominal position. Qualify positive areas up to 65,536 rows and 4,096 columns while the entire packet fits 16,777,216 U32 words. The zero-area path preserves typed dimensions and enters NoWork before allocating or preparing the device program.
 
 Each lane scans one nominal row, writes an absent sentinel at holes and padded positions, and resumes the running sum at the next participating lane. Verify ascending-column FP32 rounding, first-seed signed zero and canonical NaN against the reference. An all-masked positive area still completes the native operation and returns its full shape. Account for four physical bytes and five logical bytes per nominal position. Keep CPU and Hybrid Host results at zero physical readback.
+
+The [software Vulkan row-prefix receipt](evidence/vulkan_tile_row_prefix_shader_2026-11-30.sdn) verifies eight bit-exact valid cases and ten malformed packets that left storage untouched. The check covers signed zero, ordered carry, mask holes, canonical NaN and packet bounds. Configured physical qualification remains open.
 
 ## Qualification records and nonfunctional measures
 
