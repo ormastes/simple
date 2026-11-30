@@ -3,7 +3,7 @@
 
 use std.js.types.js_types.{JsValue, JsObject, JsProperty}
 use std.js.types.ast_types.{JsStatement, JsExpression}
-use std.nogc_sync_mut.js.engine.js_error.{js_nan}
+use std.nogc_sync_mut.js.engine.js_error.{js_nan, js_infinity, js_neg_infinity}
 
 pub val RETURN_SIGNAL = "__return__"
 
@@ -180,10 +180,31 @@ fn to_number(v: JsValue) -> f64:
         JsValue.Array(_): 0.0
         JsValue.Function(_): js_nan()
 
+fn js_remainder(dividend: f64, divisor: f64) -> f64:
+    """ECMA-262 Number::remainder: truncated, the result takes the sign of the
+    dividend. Independent of how a backend lowers f64 `%` (the seed JIT
+    floors it), so both tiers agree."""
+    # x - x is 0 only for a finite x (Infinity - Infinity and NaN - NaN are
+    # NaN), which keeps the hot path free of helper calls.
+    if divisor == 0.0 or divisor != divisor or dividend - dividend != 0.0:
+        return js_nan()
+    if divisor - divisor != 0.0:
+        return dividend  # finite % +/-Infinity
+    var r = dividend % divisor
+    if r != 0.0 and (r < 0.0) != (dividend < 0.0):
+        r = r - divisor
+    r
+
 fn js_number_to_string(n: f64) -> text:
     """ECMA-262 ToString(Number): an integral value carries no fractional part."""
     if n != n:
         return "NaN"
+    if n == js_infinity():
+        return "Infinity"
+    if n == js_neg_infinity():
+        return "-Infinity"
+    if n == 0.0:
+        return "0"  # covers -0, which ToString also prints as "0"
     val s = "{n}"
     if s.ends_with(".0"):
         return s.slice(0, s.byte_len() - 2)
@@ -440,7 +461,7 @@ export JS_HOST_DOM_MUTATION_MAX_RETAINED_OBJECTS
 export JS_HOST_DOM_MUTATION_MAX_RETAINED_BYTES
 export Environment, EnvironmentStack, CallFrame, JsFunction
 export env_new, env_stack_new, call_frame_new
-export to_number, js_to_string, to_boolean, is_truthy, typeof_value
+export to_number, js_remainder, js_to_string, to_boolean, is_truthy, typeof_value
 export strict_equals, abstract_equals
 export _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val
 export js_parse_int_str, js_parse_float_str, js_math_floor, js_math_ceil, js_math_round
