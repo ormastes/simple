@@ -35,6 +35,9 @@ Frozen installs require matching manifest/dev inputs and an exact lock even in
 structured dry-run mode. Existing schema-1 locked commits are preserved during
 normal migration; frozen use requires a refreshed input-bound lock. Current
 binding uses exact manifest bytes, so formatting changes require refresh.
+New lock writes replace the file atomically and store Git URLs and commit IDs
+in separate SDN fields. The reader accepts the older combined source field
+and refuses duplicate package entries or unsupported schema versions.
 
 ---
 

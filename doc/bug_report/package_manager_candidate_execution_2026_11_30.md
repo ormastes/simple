@@ -126,6 +126,20 @@ this result. No registration request ID was produced. This successful SDN
 probe covers the two-key reproducer. Full encoder, core/MCP, package and
 manual qualification are still pending.
 
+## Lock wire diagnostic
+
+The atomic lock writer and stricter reader have authored cases for duplicate
+and malformed records, and for a Git URL containing spaces and `#`. A
+direct-script probe invoked the production lock reader and writer's encoder
+and compared the restored URL, commit and version. The rc.71 candidate first
+failed at the parser's top-level delimiter scan and then at integer parsing
+when the optional text-to-bytes provider returned nil. Both call sites now
+use exact text byte indexing and preserve the existing offset and range
+checks. The final changed-source attempt exited 1 with the unlocated error
+`indexing requires an array`. The `lock-wire-*` logs live in
+`build/pkg-registration-hash-diagnostic/`. No round-trip, duplicate-refusal,
+or on-disk atomic-write PASS is claimed.
+
 The independent `test/diagnostic/interpreter_indexed_array_write_probe.spl`
 fixture reproduced numeric array corruption on rc.71. Starting from
 `[11, 22, 33]`, a plain write of `255` to slot 1 produced three unknown values.
