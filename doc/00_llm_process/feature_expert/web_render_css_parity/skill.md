@@ -6727,3 +6727,21 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
 - **Sized `<button>` label centre (AC-5):** `_html_draw_ir_aligned_pen_milli` adds the owner's exact content width (`sized_button_outer_milli` in a block line, `box_frac_w` in a flex row, where it can be negative: -100 for 99.9 px in a 100 px box) to the LayoutUnit box. The pen limit rises to 1.5 px only when that remainder is non-zero.
 - **Trap:** `simple run` and `simple test` can disagree on a page: the run-mode probe showed the 14/16px submit high on the base, while the spec on the base failed only at 20px. Pin with the spec.
 - **Still open:** at k=4, input-button `x` / `Go` labels ink 1 device px left of Chrome, although the pen matches the LayoutUnit maths (glyph quarter-phase in the engine2d stager, text-paint lane). The k=4 flex grow-share whole-px edges (`flex_button_device_width_gate_mismatch`) were not attempted. In flex rows, stretched `<button>` labels sit 2 rows high at k=4.
+
+## 2026-11-30: warm-frame cost map (html catalog, interim seed, interpreter)
+
+- Warm frames reuse the cached document (`_simple_web_layout_draw_ir_cached`,
+  ~0.3 ms); parse/style/layout do NOT re-run. Chrome re-parses every frame.
+- 4K warm frame, both backends: text ~3.0-3.5 s (Vulkan `font_composite`
+  ~1.6 s, owned by the vulkan-font lane; FontRenderer staging ~1.36 s spread
+  over measure 0.28 / stage_active 0.56 / pen_phases 0.37), box rects ~1.36 s
+  (background 0.49, shadows 0.30, borders 0.24, style parse 0.18), readback
+  0.07-1.7 s on Vulkan (`vulkan_font_promote_flushed_batch`, owned), 0.47 s cpu.
+- Fixed: `emu_draw_linear_gradient_stops` blitted one row per call; on Vulkan
+  that is one image composite per row (the 120deg header: 97 per frame,
+  430 ms at 4K). Now blocks of <=262144 px, in-surface rows only.
+  Vulkan warm p50 900x760 2682 -> 2372 ms, 4K 5081 -> 4843 ms; cpu flat.
+- Trap: the shadow "hole" in `_engine2d_draw_ir_render_box` never fires for
+  web boxes (producer writes `backdrop-filter-capability: not-requested`, the
+  gate wants ""), but enabling it saves nothing: the software shadow cost is
+  the blur profile + per-row band walk, and Vulkan ignores the hole.

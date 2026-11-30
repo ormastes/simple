@@ -1,0 +1,85 @@
+# @tag: unit, gpu, engine2d, software, perf
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_emu.spl 1%
+#
+# emu_draw_linear_gradient_stops issued one draw_image per gradient row. On
+# the Vulkan lane every call is one image composite (upload + dispatch), so
+# the catalog html header (`linear-gradient(120deg, ...)`, 810 x 97 at
+# 900x760, 1010 x 97 at 3840x2160) cost 97 composites per warm frame; it was
+# the single most expensive command of the frame (430 ms at 4K). Rows are now
+# blitted in blocks of at most EMU_GRADIENT_BLIT_PX pixels, and only the rows
+# that land inside the surface are evaluated. Pixels must not change: the
+# per-pixel ramp is the reference, including a box taller than the surface
+# that starts above it.
+
+use std.spec.*
+use std.gc_async_mut.gpu.engine2d.backend_software.{SoftwareBackend}
+use std.gc_async_mut.gpu.engine2d.backend_emu.{emu_draw_linear_gradient_stops, emu_linear_gradient_blit_rows, emu_linear_gradient_visible_rows, _emu_gradient_sin_cos_q16, _emu_gradient_color_at_q16}
+
+fn reference_row(w: i32, h: i32, py: i32, colors: [u32], positions: [i32], angle_deg: i32) -> [u32]:
+    val sc = _emu_gradient_sin_cos_q16(angle_deg)
+    val s = sc[0]
+    val c = sc[1]
+    val sw = if s < 0: 0 - s else: s
+    val cw = if c < 0: 0 - c else: c
+    var len_q16 = (w as i64) * sw + (h as i64) * cw
+    if len_q16 < 1:
+        len_q16 = 1
+    var out: [u32] = [0u32; w]
+    val row_t = 0 - ((2 * py + 1 - h) as i64) * c
+    var px: i32 = 0
+    # cpu-lane-loop-ok: spec reference over one row of the per-pixel ramp
+    while px < w:
+        var t16 = 32768 + (((2 * px + 1 - w) as i64) * s + row_t) * 32768 / len_q16
+        if t16 < 0:
+            t16 = 0
+        if t16 > 65536:
+            t16 = 65536
+        out[px] = _emu_gradient_color_at_q16(colors, positions, (t16 / 64) * 64)
+        px = px + 1
+    out
+
+describe "N-stop linear gradient blits":
+    it "blits the catalog header in one block at both bench sizes":
+        expect(emu_linear_gradient_blit_rows(810) >= 97).to_equal(true)
+        expect(emu_linear_gradient_blit_rows(1010) >= 97).to_equal(true)
+
+    it "bounds one block to EMU_GRADIENT_BLIT_PX pixels":
+        expect(emu_linear_gradient_blit_rows(3840) * 3840 <= 262144).to_equal(true)
+        expect(emu_linear_gradient_blit_rows(3840) >= 1).to_equal(true)
+        expect(emu_linear_gradient_blit_rows(1000000)).to_equal(1)
+        expect(emu_linear_gradient_blit_rows(0)).to_equal(1)
+
+    it "evaluates only the rows inside the surface":
+        expect(emu_linear_gradient_visible_rows(24, 97, 760)).to_equal([0, 97])
+        expect(emu_linear_gradient_visible_rows(-5000, 10000, 760)).to_equal([5000, 5760])
+        expect(emu_linear_gradient_visible_rows(700, 97, 760)).to_equal([0, 60])
+        expect(emu_linear_gradient_visible_rows(800, 97, 760)).to_equal([0, 0])
+        expect(emu_linear_gradient_visible_rows(-200, 97, 760)).to_equal([0, 0])
+
+    it "paints a tall box that starts above the surface like the per-pixel ramp":
+        val fw = 301
+        val fh = 120
+        val colors: [u32] = [0xff173b7au32, 0xff6d28d9u32]
+        val positions: [i32] = [0, 1000]
+        val bw = 257
+        val bh = 600
+        val by = -250
+        var backend = SoftwareBackend.create_cpu_simd()
+        expect(backend.init(fw, fh)).to_equal(true)
+        backend.clear(0xffeef2ffu32)
+        emu_draw_linear_gradient_stops(backend, 20, by, bw, bh, colors, positions, 120)
+        val px = backend.read_pixels()
+        backend.shutdown()
+        var bad = 0
+        var fy = 0
+        # cpu-lane-loop-ok: spec compare, one reference row per surface row
+        while fy < fh:
+            val want = reference_row(bw, bh, fy - by, colors, positions, 120)
+            var fx = 0
+            while fx < fw:
+                val expected = if fx >= 20 and fx < 20 + bw: want[fx - 20] else: 0xffeef2ffu32
+                if px[fy * fw + fx] != expected:
+                    bad = bad + 1
+                fx = fx + 1
+            fy = fy + 1
+        expect(bad).to_equal(0)
