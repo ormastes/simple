@@ -589,3 +589,29 @@ The empty test store contained exactly one committed activation pointer and
 one installed copy of the payload. Offline install now shares the local
 pack and inspect archive limits. The existing online bounded GET retains
 its 3 MiB limit.
+
+## Standalone project and exact Git replay
+
+The earlier Windows preview refused a standalone project's package
+storage because the ambient resolver required a Git worktree. The CLI
+now uses the same storage policy with the current project directory as
+the anchor when no Git worktree exists. The Windows build from
+`815284d9c18c03c7c12cd3504e4de0f3d79088b8` had SHA-256
+`54dc661f9c559df4686ac96a7d88f074aca527d53535e9bb2871d8862ea51f1b`.
+
+The native CLI installed the signed offline greeting from a plain
+directory into an isolated store and committed one active pointer. Its
+installed source hash was
+`9d4757dfcc230c0d7bc78d723f5a58f0ed06af93a37839675f83ae0c6d71c431`.
+A separate local Git fixture generated a real lock for
+`7a845ae59c5feec6effde579e514a84e8ef23b4e`, moved the publisher branch to
+`dd2f44df3dee3bd5101b629ed0e91984d89619f4`, and ran `pkg install --frozen`
+in two standalone consumers. Cold and warm both installed the original
+source bytes, preserved the lock bytes, and used the same cached commit.
+
+The frozen fixture exposed Git for Windows' POSIX tools on PATH to
+qualify exact replay independently of package view creation. Without
+those tools, the same client reaches the clone and fails while creating
+the dependency view. The earlier exact-lock diagnostic also failed in a
+deep fixture directory with Git's filename-length error. Portable view
+materialization and bounded cache key paths remain required.
