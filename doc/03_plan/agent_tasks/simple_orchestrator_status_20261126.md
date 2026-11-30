@@ -690,3 +690,149 @@ Sites that carry a `recover=` sha lead each tier.
 
 Verified removable on release today: **0**. Every release-branch fix is either
 recorded as verification-pending or gated on a pre-fix binary being superseded.
+
+## Status — 2026-11-30 evening (P4 lane: run 12 result, hand compiles, run 13 resume)
+
+Continues "Status — 2026-11-30 (P4 lane, in progress)" above. Producer is still
+P3a (`480241e1fa8d…`, pure Simple), and the tree is still frozen `be698e8279c`
+plus the lane patch. Every P4 object comes from P3a. The Rust seed is used once,
+as an interpreter for the hand packager, and that step is labelled
+**Rust seed interpreter, diagnostic**. It produces no P4 object.
+
+**Measured** means read from a log, ledger, kernel log or `time -v` in lane
+`/home/yoon/dev/p4-lane-20261130`. **Inferred** means reasoned from those, and
+not observed.
+
+### Run 12 (12:03–18:18)
+
+Measured:
+
+- **Worker 1** (owner 0/2) sealed its share at 15:30 with `claimed=2113`:
+  2,105 PASS and 8 FAILED. Six of the failures were the skip list as intended
+  (`engine2d.engine` and five SPIR-V blob modules). Two were genuine P3a MIR
+  failures:
+  - `lifecycle_journal_v1`: `p3a_unit_comparison_no_operator_impl_2026-11-30`.
+  - `os.compositor.host_compositor_core`: `incompatible native trait object
+    signature … blit_pixels parameter 5 … expected=array[222180223077425]
+    actual=array[3]`; see `native_trait_array_size_key_prints_option_word_2026-11-30`,
+    fixed on release by #13032.
+  MIR ran 12:43–15:30, 66 batches. Peak worker RSS was 72.0 GB (batch 65), up
+  from a 47 GB baseline.
+- **Worker 2** (owner 1/2) was killed at 18:18:49 by the lane's own memguard
+  (host MemAvailable 2 GB), at 1,501 of its 2,112 modules. The cause was the
+  lane's own error: orphaned hand-compile scopes, see
+  `lane_queue_unit_stop_leaves_systemd_run_scope_children_2026-11-30`.
+  **Lesson: stopping a queue unit does not stop its `systemd-run --scope`
+  children. Stop the scope.**
+- Kept: the object cache and `build_cache.sdn` (3,302 rows from both workers).
+  Worker 2's 1,504 claims got no ledger terminals.
+
+### Hand compiles by P3a
+
+Each module was compiled by P3a on the positional per-file route
+(`native-build <file> --profile=prod --release --strip --mode one-binary`), in
+the hand-compile tree `/home/yoon/dev/simple-p4-spabtest-20261130`, which is
+frozen + lane patch + tagged backports. Settings: `SIMPLE_FRONTEND_SPAB=0`, and
+each compile in its own `MemoryMax` scope. The final link of each per-file
+build fails on `__simple_main`, which is expected because a library module has
+no main. The objects are stored anyway.
+
+| Module | Route / workaround | Measured result |
+|---|---|---|
+| `lifecycle_journal_v1` | per-file, backport of `ce78c7d700d` | 7 objects, module init symbol defined |
+| `host_compositor_core` | **"HIR cache off + whole-program, SPIR-V skipped"**: `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 SIMPLE_HIR_CACHE=0` + `SIMPLE_ICE_SKIP_MODULES` for the six SPIR-V modules. No source change. | 2,242 s, peak 15.0 GiB, 441 objects, 0 trait-signature errors |
+| `engine2d.engine`, `engine2d.backend_vulkan` | produced by the same compositor build | engine object 934 KB, 718 defined symbols |
+| `shadow_rect_spirv` / `affine_coverage_spirv` / `font_spirv` / `spirv_raster_blobs` | per-file, 30G cap | peaks 11.4 / 18.1 / 19.7 / 28.4 GiB; objects stored |
+| `gradient_layer_spirv`, `glass_material_spirv` | per-file, 30G cap | cgroup OOM at the 30G (GiB) cap, no object; re-run under 60G (below) |
+
+Further compile facts:
+
+- The per-file route with `SIMPLE_HIR_CACHE=0` alone is refused: "HIR
+  sharding is disabled". The whole-program build with the HIR cache off and
+  without the skip list hit a cgroup OOM at 30 GB, because its 513-module
+  closure pulls in the SPIR-V modules.
+- Inferred: the compositor workaround works because both the trait side and
+  the impl side are lowered fresh in one process, so neither side is decoded
+  from a provider. The real fix is #13032.
+- SPIR-V memory: `p3a_spirv_blob_module_compile_peak_rss_12_to_30gb_2026-11-30`.
+  Peak RSS is 135–255 MB per KB of source, and it is not a function of
+  source size alone.
+
+### Run 13 (resume, launched 18:36)
+
+Run 13 is a resume, not a restart. It has the same tree and build root, 1 MIR
+shard, and `SIMPLE_MIR_SHARD_ONLY_PATHS` set to 676 snapshot-absolute paths:
+the 643 modules no worker claimed, plus 33 of worker 2's claims that have no
+object row.
+
+Measured:
+
+- The restriction is honoured. The ledger inventory is the full 4,225
+  modules, but every claim maps exactly to `only_paths.txt`: 108 of 108 at
+  19:15, checked by exact module name.
+- The progress line still prints `total=4225`. Its `done` counter includes
+  the excluded modules.
+- About 1.6 min per 32-module batch, with peak worker RSS 45–48 GB.
+- One genuine P3a MIR failure:
+  `lib.nogc_async_mut.container.pure_adapter_v1`. See
+  `p3a_untyped_option_local_method_unresolved_2026-11-30`, fixed on release
+  by `83f01779b32`, which is backported in the hand tree.
+
+Run 13 ended at 19:56 (measured): `[mir-shard] owner=0/1@0 status=FAILED exit=1
+claimed=676 finished=true`. That was 21 batches in 45 minutes, peak worker RSS
+46.2 GB. The aggregate reports `failed_modules=3550`: the 3,549 excluded
+modules plus `pure_adapter_v1`. So the pool's link step is blocked, as
+expected, and P4 is linked by hand.
+
+`build_cache.sdn` grew from 3,302 to 3,857 rows, which is exactly the 555
+modules the log reports as `uncached` codegen. The other 121 of the 676
+modules have no row. Each was classified two ways: by its top-level
+declarations, and by a binary search of all 4,164 pool objects for its dotted
+symbol prefix. Pool objects name symbols `<module>.<item>` and have no
+module-init symbol.
+
+| Class | Count | Evidence (measured) |
+|---|---|---|
+| Facade | 103 | only `use` / `export` / `mod` lines and docstrings; no `fn` or declaration |
+| Objectless types | 17 | trait signatures, structs, enums, `extern` blocks, a class with no methods, and the `MirTextCodegen` trait, which has 48 default bodies. No object defines or references any of their symbols. |
+| Real gap | 1 | `pure_adapter_v1`: one object references it; it is in the hand-compile queue |
+
+Inferred, to be confirmed by the hand link: none of the 120 non-gap modules
+needs an object.
+
+
+### Hand-link recipe
+
+P3a cannot package library units itself: the lambda text-param miscompile
+that failed P3b packaging also hits here. So P4 is packaged and linked by
+hand. Scripts are in `<lane>/handlink/`.
+
+1. `merge_rows.sh <work>`: the pool's `build_cache.sdn` plus one row per
+   hand-compiled module. Hand rows keep their object paths; their source paths
+   are rewritten to the run-12 snapshot root.
+2. `run_handpkg.sh <work>`: `p4_hand_packager.spl` (from the P3b lane),
+   interpreted by the interim Rust seed. **Rust seed interpreter,
+   diagnostic.** It writes the `libsimple-*.so` units and `plan.txt`. Every
+   object it packages was produced by P3a.
+3. `hand_link.sh <work>/plan.txt <work>/out/simple`: clang + lld. The link
+   command follows P3a's own `simple.link-command.txt`, and the runtime
+   objects are P3a's `simple-rt-objcache`.
+
+Rehearsal on the partial pool (measured, 17:54): packager rc=0 in about 8 min
+under 16G (`units=4 entry_objects=2 inits=436 retained=1173`). The link
+failed only with `undefined reference` to modules not compiled yet.
+
+### Remaining work at 20:35 (measured state)
+
+- `pure_adapter_v1` was compiled by P3a on the compositor's whole-program
+  route (HIR cache off, SPIR-V skip list, 30G): measured 1,563 s, peak 10.9 GiB,
+  525 objects, 0 MIR failures, module object stored. The per-file route was too
+  slow for its 346-file closure: about 19 s per module, so it would have
+  exceeded the 3,600 s timeout. It was stopped together with its scope.
+- `glass_material_spirv` and `gradient_layer_spirv` come next, one at a time
+  under 60G, each gated on MemAvailable >= 100 GB.
+- Then `merge_rows.sh`, the hand packager, `hand_link.sh`, and the sanity
+  checks: `--version`, hello, and a small `test` run that must report
+  `executed>0 failed=0`; then record the sha256.
+- After that, P3b is released.
+
