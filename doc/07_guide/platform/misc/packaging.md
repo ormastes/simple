@@ -133,49 +133,48 @@ simple-bootstrap-0.5.0-linux-x86_64.tar.gz
 
 ## Installing Packages
 
-### From the Registry
+### Project dependencies
 
-```bash
-# Install a specific package
-simple install http
+From a project with `package.sdn`, run `simple pkg install` to install declared
+Git and path dependencies. Add `--dev` to include development dependencies.
+Use `--frozen` to require an exact matching `package.lock.sdn` and keep it
+unchanged. `--dry-run --json` validates the same inputs without creating a view
+or writing a lockfile.
 
-# Install all dependencies from simple.sdn
-simple install
-
-# Install with version constraint
-simple install http --version="^1.0"
-
-# Add to project dependencies
-simple install http --save
+```text
+simple pkg install --dev
+simple pkg install --dev --frozen
+simple pkg install --dev --frozen --dry-run --json
 ```
 
-### How It Works
+The top-level `simple install` command uses `package.sdn` when present and accepts
+an existing `simple.sdn` project as well. It includes development dependencies
+and preserves `simple.lock`. It writes real package views to `packages/` for
+`package.sdn` or `simple_modules/` for `simple.sdn`.
 
-1. Fetches the package index entry
-2. Resolves the latest non-yanked version
-3. Pulls the `.spk` artifact from GHCR
-4. Verifies the SHA-256 checksum
-5. Extracts to `~/.simple/packages/<name>/<version>/`
+The `snpm install` compatibility command uses `spl_modules/` for project
+views and shares `package.lock.sdn`. Its direct registry selectors use
+`@scope/name`. `snpm pack` takes the same explicit pack plan and payload root
+as `pkg pack`. See the [manual and test evidence](../../../03_plan/agent_tasks/simple_registry_package_distribution.md)
+for the qualification status of each entrypoint.
 
-### Installed Package Locations
+### Signed registry packages
 
-```
-~/.simple/packages/
-  http/1.1.0/
-    simple.sdn
-    src/
-  json/2.0.1/
-    ...
-```
+Select an explicit trusted binding and install the package by scoped name.
+The following command uses a locally created signed fixture. The paths refer
+to an expected binding, an existing release version manifest, and the fixture
+snapshot. [Fixture setup](../../../../test/fixtures/pkg/README.md).
 
-### Cache Management
-
-```bash
-# Clear downloaded package cache
-rm -rf ~/.simple/cache/registry
+```text
+simple pkg install @ormastes/greeting@1.0.0 --kind=library --registry=simple.fixture --registry-binding=<binding.sdn> --registry-snapshot-dir=<snapshot> --toolchain-version=<version.sdn>
 ```
 
----
+The client verifies the signed metadata and policy, chooses the exact host
+variant, and checks the archive digest before making an installation active.
+It reports `activated` for a new generation and `already_active` when the same
+verified generation is current. The managed store holds an `active.sdn`
+receipt and the payload it references. The development `registry/` submodule
+holds catalog source and is optional at install time.
 
 ## Publishing Packages
 
