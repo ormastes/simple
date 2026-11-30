@@ -4796,19 +4796,21 @@ const uint8_t* rt_string_data(int64_t string) {
     return string >= 0x10000 ? (const uint8_t*)(uintptr_t)string : NULL;
 }
 
+static SplArray* rt_core_array_new_fill(int64_t cap, uint8_t flags, int zero_items);
+
 int64_t rt_string_bytes(int64_t string) {
     RtCoreString* s = rt_core_as_string_or_data(string);
-    SplArray* bytes = rt_array_new(s ? (int64_t)s->len : 0);
-    if (!bytes) return rt_core_nil();
-    if (s) {
-        for (uint64_t i = 0; i < s->len; i++) {
-            /* rt_array_new creates word slots. Both generic integer reads and
-             * typed byte accessors decode tagged word values; packed byte
-             * arrays are distinguished by RT_CORE_ARRAY_FLAG_BYTES. Keep this
-             * producer aligned with the Rust runtime and core_string.spl. */
-            rt_array_push(bytes, rt_value_int((uint8_t)s->data[i]));
-        }
+    int64_t len = s ? (int64_t)s->len : 0;
+    SplArray* bytes = rt_core_array_new_fill(len, 0, 0);
+    RtCoreArray* array = rt_core_array_ptr(bytes);
+    if (!array) return rt_core_nil();
+    /* Keep the tagged word representation used by generic integer callers.
+     * This fresh array owns its slots, so fill them before publishing len. */
+    int64_t* values = (int64_t*)array->data;
+    for (int64_t i = 0; i < len; i++) {
+        values[i] = rt_value_int((uint8_t)s->data[i]);
     }
+    array->len = len;
     return (int64_t)(uintptr_t)bytes;
 }
 
