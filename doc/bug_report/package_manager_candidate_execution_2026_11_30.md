@@ -560,3 +560,32 @@ The independent harness and exact build log are under
 `native-pkg-async-carrier-2a2.log`. The
 [GitHub structural gates](https://github.com/ormastes/simple/actions/runs/46420549825/job/141854283609)
 passed on that source revision.
+
+The same executable completed certificate-verified TLS to
+`raw.githubusercontent.com` at the approved registry repository commit.
+The requested snapshot was absent and reached the client's
+`http_status_refused` path. The store held no active pointer. This test
+covered the normal HTTPS status path with a public certificate.
+
+The process-governor ABI SSpec attempt reached the direct native lane with
+an explicitly pinned RC.71 producer. The candidate runner's
+`--refresh-source-authority` option is unavailable in that producer. The
+retained generated wrapper could not enter the producer's frozen source
+inventory. A bounded direct-source diagnostic found its entry closure, then
+stopped at `SOURCE_ROOT_SELECTORS_MISSING` during source loading. The six
+diagnostic attempts yielded no executed governor examples. The authored
+manual SSpec and generated manual evidence remain pending.
+
+A signed offline archive above the network body's limit provided a regression
+test for the local provider. The previous client rejected the 4,209,088-byte
+archive and left the store inactive. The rebuilt client at
+`0e67084215620596ca26f21820b6417a74b6f64b`, executable SHA-256
+`7714d7b701bb3a05e56f645d168f6ee631123c7346887d4fe94df5a0ba16db79`,
+returned `activated` with archive digest
+`1fb21a0b2286f608d94959b6622562374286ea671b354a675b02c76aaeed009a`.
+An independent SHA-256 of the installed 4 MiB binary payload matched
+`a90d99d0451ecb21adb13e7ca94d8fa06702aeed5a4738fdbd24176bf4f42687`.
+The empty test store contained exactly one committed activation pointer and
+one installed copy of the payload. Offline install now shares the local
+pack and inspect archive limits. The existing online bounded GET retains
+its 3 MiB limit.
