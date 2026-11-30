@@ -1,0 +1,88 @@
+# Reusable production download entrypoint. Consume only a plan from the
+# authenticated registry planner; a public plan struct alone is not authority.
+# No CLI install cutover, decompression, execution, publication or buffered
+# HTTP fallback. The selected package parent must satisfy archive_spool's
+# documented stable-ancestor contract for its whole synchronous lifetime.
+use app.pkg.archive_spool.{PackageArchiveSpoolV1, create_package_archive_spool_v1, _require_package_spool_budget}
+use app.pkg.registry_install.{PackageRegistryInstallPlan}
+use app.pkg.registry_policy.{PackageInstallPolicyContext, require_registry_install_policy}
+use app.pkg.registry_release_shard.{package_release_archive_endpoint}
+use app.pkg.registry_state.{require_current_registry_snapshot}
+use app.pkg.registry_transport.{resolve_registry_artifact_target}
+use app.pkg.storage.{_resolve_package_storage_schema}
+use std.nogc_sync_mut.http_client.artifact_pull_v1.{ArtifactHttpsPullV1, open_https_artifact_pull_v1}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+
+@allow(primitive_api) # reason: explicit compressed-byte budget and absolute monotonic network deadline remain the transport/storage wire bounds
+pub fn download_verified_registry_archive_spool_v1(plan: PackageRegistryInstallPlan, maximum: i64,
+        deadline: i64) -> Result<PackageArchiveSpoolV1, text>:
+    _require_package_spool_budget(plan.selection, maximum)?
+    _require_registry_spool_policy(plan)?
+    val storage = _resolve_package_storage_schema("registry-archives", "artifact-spool-v1")?
+    val parent = storage.path.value
+    if not dir_is_real_no_follow(parent):
+        if not dir_create_all(parent) or not dir_is_real_no_follow(parent):
+            return Err("Cannot create the selected package-owned archive spool parent")
+    val endpoint = package_release_archive_endpoint(plan.policy_context.release, plan.selection)?
+    val target = resolve_registry_artifact_target(endpoint)?
+    val created = create_package_archive_spool_v1(plan.selection, storage, maximum)?
+    val opened = open_https_artifact_pull_v1(target, plan.selection.artifact.length, maximum, deadline)
+    match opened:
+        case Err(reason):
+            var spool = created
+            return Err(_close_spool_after_error(spool, reason))
+        case Ok(connection): _transfer_registry_archive_spool(plan, connection, created)
+
+fn _transfer_registry_archive_spool(plan: PackageRegistryInstallPlan, opened: ArtifactHttpsPullV1,
+        created: PackageArchiveSpoolV1) -> Result<PackageArchiveSpoolV1, text>:
+    # Both mutable owners stay in this local loop, never copied into a callback.
+    var connection = opened
+    var spool = created
+    var failure = ""
+    var complete = false
+    while failure == "" and not complete:
+        match connection.next_body():
+            case Err(reason): failure = reason
+            case Ok(None): complete = true
+            case Ok(Some(bytes)):
+                match spool.append(bytes):
+                    case Ok(_): ()
+                    case Err(reason): failure = reason
+    val receipt = connection.receipt()
+    match connection.close():
+        case Ok(_): ()
+        case Err(reason): failure = failure + "; " + reason
+    if failure == "":
+        match receipt:
+            case Err(reason): failure = reason
+            case Ok(value):
+                if value.body_bytes != plan.selection.artifact.length: failure = "package-spool-http-length-mismatch"
+    if failure != "": return Err(_close_spool_after_error(spool, failure))
+    match _require_registry_spool_policy(plan):
+        case Err(reason): return Err(_close_spool_after_error(spool, reason))
+        case Ok(_): ()
+    match spool.verify_finish():
+        case Err(reason): return Err(_close_spool_after_error(spool, reason))
+        case Ok(_): ()
+    # A long disk verification must not return newly readable content against
+    # expired or already superseded mandatory policy.
+    match _require_registry_spool_policy(plan):
+        case Err(reason): Err(_close_spool_after_error(spool, reason))
+        case Ok(_): Ok(spool)
+
+fn _require_registry_spool_policy(plan: PackageRegistryInstallPlan) -> Result<(), text>:
+    val prior = plan.policy_context
+    val now = time_now_unix_micros() / 1000000
+    if now < prior.now_unix_seconds: return Err("Registry spool clock moved backwards since planning")
+    require_registry_install_policy(plan.selection,
+        PackageInstallPolicyContext(policy: prior.policy, release: prior.release, now_unix_seconds: now))?
+    require_current_registry_snapshot(prior.policy.registry, prior.policy.generation, prior.policy.revision, prior.policy.snapshot_sha256)
+
+fn _close_spool_after_error(owned: PackageArchiveSpoolV1, reason: text) -> text:
+    var spool = owned
+    match spool.close():
+        case Ok(_): reason
+        case Err(cleanup): reason + "; " + cleanup
+
+export download_verified_registry_archive_spool_v1
