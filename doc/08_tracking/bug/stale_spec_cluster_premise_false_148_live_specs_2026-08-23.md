@@ -189,8 +189,14 @@ The 148-row table is still not in-tree, so this lane built the batch from the sy
   apparently never sees those tokens from the core lexer. Not fixed in this lane.
 - `test/01_unit/compiler/semantics/flat_imported_method_resolution_spec.spl` 0/1: `resolve_flat_methods` does not
   exist in `src/`. As a probe only (reverted, not committed), a thin wrapper over `MethodResolver.resolve_function` got
-  past the missing-name error. The example then failed `expected 4 to equal 0` on its first count assertion, and every
+  past the missing-name error. The example then failed `expected 4 to equal 0` on one of its two error-count assertions (lowering errors or resolver errors; which one was not determined), and every
   owner resolution came back empty. The spec asserts a flat entry-closure owner-resolution feature that is not delivered.
   Owner decision: implement it or retire the spec.
 
 Status: **open**. The full 148-row re-triage still needs the original table.
+
+Scope note on the `pri` fix: it covers top-level items only. Member-level `pri` is **not** covered. A probe of
+`class X:\n    pri fn m():\n        0\n    pub fn n():\n        1` on the fixed tree gives `methods=0 fields=1`:
+the member parser (`outline_decls.spl:405`/`:488`, via `parse_visibility`, whose `KwPri` branch no lexer reaches)
+reads `pri` as a field name and loses both methods. Fixing it needs one token of lookahead to separate `pri fn`
+from a field named `pri`, which the real parser gets from `parser_class_member_followed_by_colon`. Left open.
