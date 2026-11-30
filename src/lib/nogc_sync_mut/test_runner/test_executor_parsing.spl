@@ -626,6 +626,86 @@ fn output_has_zero_pass_summary(output: text) -> bool:
             saw_failed_zero = true
     saw_passed_zero and saw_failed_zero
 
+# A body-skipped BDD file has zero counted examples in the display summary.
+# Its positive skip count is admissible only when events and the terminal
+# same-file verdict corroborate it. This is not a general verdict scraper.
+fn _bdd_skip_decimal(value: text) -> i64:
+    if value == "": return -1
+    var count: i64 = 0
+    for ch in value:
+        val digit = char_code(ch) - 48
+        if digit < 0 or digit > 9: return -1
+        if count > 922337203685477580 or (count == 922337203685477580 and digit > 7):
+            return -1
+        count = count * 10 + digit
+    count
+
+fn _bdd_summary_counts(clean: text) -> (i64, i64):
+    val parts = clean.split(",")
+    if parts.len() != 2: return (-1, -1)
+    val examples = parts[0].trim().split(" ")
+    val failures = parts[1].trim().split(" ")
+    if examples.len() != 2 or failures.len() != 2: return (-1, -1)
+    if examples[1] != "example" and examples[1] != "examples": return (-1, -1)
+    if failures[1] != "failure" and failures[1] != "failures": return (-1, -1)
+    (_bdd_skip_decimal(examples[0]), _bdd_skip_decimal(failures[0]))
+
+fn _bdd_all_skipped_count(file_path: text, output: text) -> i64:
+    # Activate only for a claimed all-skipped verdict, not mixed BDD files.
+    # Existing summary families still own their established precedence.
+    var candidate = false
+    for raw in output.split("\n"):
+        val clean = strip_ansi(raw).trim()
+        if clean.starts_with("Results:") or clean.starts_with("test result:") or clean.starts_with("Passed:") or clean.starts_with("Failed:"):
+            return 0
+        if clean.starts_with("SPEC FILE VERDICT:") and clean.contains(" passed=0 ") and clean.contains(" failed=0 ") and clean.contains(" skipped="):
+            candidate = true
+    if not candidate: return 0
+    val prefix = "SPEC FILE VERDICT: " + file_path.replace("\\", "/") + " "
+    var events: i64 = 0
+    var summaries = 0
+    var verdicts = 0
+    var fields: Dict<text, text> = {}
+    for raw in output.split("\n"):
+        val clean = strip_ansi(raw).trim()
+        val summary_counts = _bdd_summary_counts(clean)
+        # Canonical/direct summaries retain their existing precedence.
+        if clean.starts_with("Results:") or clean.starts_with("test result:") or clean.starts_with("Passed:") or clean.starts_with("Failed:"):
+            return 0
+        if clean.starts_with("○ ") and clean.ends_with("(skip in body)"):
+            if summaries != 0 or verdicts != 0: return -1
+            events = events + 1
+        elif summary_counts.0 >= 0 and summary_counts.1 >= 0:
+            if summary_counts.0 != 0 or summary_counts.1 != 0 or summaries != 0 or verdicts != 0:
+                return -1
+            summaries = summaries + 1
+        elif clean.starts_with("SPEC FILE VERDICT:"):
+            verdicts = verdicts + 1
+            val normalized = clean.replace("\\", "/")
+            if verdicts != 1 or summaries != 1 or not normalized.starts_with(prefix):
+                return -1
+            for token in normalized.substring(prefix.byte_len()).split(" "):
+                if token == "": continue
+                val pair = token.split("=")
+                if pair.len() != 2: return -1
+                val key = pair[0]
+                if fields.has(key): return -1
+                if key != "outcome" and key != "declared>" and key != "executed" and key != "passed" and key != "failed" and key != "skipped" and key != "blocked" and key != "dropped" and key != "pending" and key != "in_development" and key != "unsupported":
+                    return -1
+                fields[key] = pair[1]
+    if summaries != 1 or verdicts != 1 or events <= 0: return 0
+    for required in ["outcome", "declared>", "executed", "passed", "failed", "skipped", "blocked", "dropped"]:
+        if not fields.has(required): return -1
+    if fields["outcome"] != "OK": return -1
+    for key in fields.keys():
+        if key != "outcome" and _bdd_skip_decimal(fields[key]) < 0: return -1
+    val declared = _bdd_skip_decimal(fields["declared>"])
+    if declared <= 0 or declared > events or _bdd_skip_decimal(fields["executed"]) != events or _bdd_skip_decimal(fields["skipped"]) != events:
+        return -1
+    for key in ["passed", "failed", "blocked", "dropped", "pending", "in_development", "unsupported"]:
+        if fields.has(key) and _bdd_skip_decimal(fields[key]) != 0: return -1
+    events
+
 fn output_has_canonical_skip_summary(output: text) -> bool:
     for raw_line in output.split("\n"):
         val clean = strip_ansi(raw_line).trim()
@@ -918,7 +998,9 @@ fn _make_result_from_output_core(file_path: text, stdout: text, stderr: text, ex
     if combined.contains("[output truncated:"):
         return TestFileResult(path: file_path, passed: 0, failed: 1, skipped: 0, pending: 0, duration_ms: duration_ms, setup_ms: 0, error: "child output was truncated by the bounded capture; example counts are unverifiable (see runtime_fork.c FORK_CAPTURE_LIMIT)", timed_out: false, cached: false)
 
-    val (passed, failed, skipped, pending) = parse_test_output(combined)
+    val (passed, failed, parsed_skipped, pending) = parse_test_output(combined)
+    val bdd_skipped = if exit_code == 0: _bdd_all_skipped_count(file_path, combined) else: 0
+    val skipped = if bdd_skipped > 0: bdd_skipped else: parsed_skipped
     val (omissions, omission_problem) = parse_test_omission_evidence(combined)
     if omission_problem != "":
         return TestFileResult(
@@ -959,12 +1041,15 @@ fn _make_result_from_output_core(file_path: text, stdout: text, stderr: text, ex
             error: "BLOCKED: {blocked_reason}", timed_out: false, cached: false,
             blocked: blocked_pending + blocked_failed)
 
+    if bdd_skipped < 0:
+        return TestFileResult(path: file_path, passed: 0, failed: 1, skipped: 0, pending: pending, duration_ms: duration_ms, setup_ms: 0, error: "ERROR: invalid all-skipped BDD verdict or corroborating events", timed_out: false, cached: false)
+
     if passed == 0 and failed == 0:
         if exit_code == 0:
             # Combined stdout/stderr has passed truncation, omission and
             # count checks. Accept a real skipped-only summary
             # without allowing a hosted reason to rewrite failure counts.
-            if skipped > 0 and output_has_canonical_skip_summary(combined):
+            if skipped > 0 and (output_has_canonical_skip_summary(combined) or bdd_skipped > 0):
                 val lane_reason = hosted_lane_child_error(stdout)
                 for raw_line in combined.split("\n"):
                     val clean = strip_ansi(raw_line).trim()
