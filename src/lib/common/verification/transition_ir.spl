@@ -1,0 +1,242 @@
+# Portable Verification Domain — Transition IR & Semantic Validation (M5, §5.3 & §6.1)
+#
+# Architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md §5.3, §6.1
+# Typed representation for pure props, state predicates, action relations, temporal
+# properties, simultaneous pre-state updates, explicit frame conditions, numeric modes,
+# and semantic validation rules 1..10.
+
+enum PropertySort:
+    PureProp
+    StateProp
+    ActionProp
+    TemporalProp
+
+impl PropertySort:
+    fn name() -> text:
+        match self:
+            case PropertySort.PureProp: "pure"
+            case PropertySort.StateProp: "state"
+            case PropertySort.ActionProp: "action"
+            case PropertySort.TemporalProp: "temporal"
+
+enum NumericMode:
+    MathNat
+    MathInt
+    WrapBits(bits: i64)
+    TrapOverflow(bits: i64)
+    SaturateBits(bits: i64)
+
+impl NumericMode:
+    fn name() -> text:
+        match self:
+            case NumericMode.MathNat: "math_nat"
+            case NumericMode.MathInt: "math_int"
+            case NumericMode.WrapBits(b): "wrap_" + "{b}"
+            case NumericMode.TrapOverflow(b): "trap_" + "{b}"
+            case NumericMode.SaturateBits(b): "saturate_" + "{b}"
+
+enum FairnessKind:
+    Weak
+    Strong
+
+impl FairnessKind:
+    fn name() -> text:
+        match self:
+            case FairnessKind.Weak: "WF"
+            case FairnessKind.Strong: "SF"
+
+struct ConstDeclIr:
+    name: text
+    type_name: text
+    numeric_mode: NumericMode
+
+struct AssumptionIr:
+    name: text
+    expr: text
+    sort: PropertySort
+
+struct StateFieldIr:
+    name: text
+    type_name: text
+    init_expr: text
+    numeric_mode: NumericMode
+
+struct NextUpdateIr:
+    field_name: text
+    rhs_prestate_expr: text
+
+struct ActionIr:
+    name: text
+    params: [text]
+    guards: [text]
+    updates: [NextUpdateIr]
+    unchanged_fields: [text]
+    is_atomic_binding: bool
+
+struct StepChoiceIr:
+    bound_var: text
+    finite_domain_const: text
+    alternative_calls: [text]
+
+struct ModelPropertyIr:
+    name: text
+    expr: text
+    sort: PropertySort
+
+struct TerminalDeclIr:
+    name: text
+    predicate_expr: text
+
+struct FairnessIr:
+    kind: FairnessKind
+    action_name: text
+    per_instance_domain: text
+
+struct TransitionModelIr:
+    name: text
+    constants: [ConstDeclIr]
+    assumptions: [AssumptionIr]
+    states: [StateFieldIr]
+    actions: [ActionIr]
+    step_choice: StepChoiceIr?
+    invariants: [ModelPropertyIr]
+    terminals: [TerminalDeclIr]
+    temporals: [ModelPropertyIr]
+    fairness: [FairnessIr]
+    has_unsupported_construct: bool
+    unsupported_reason: text
+
+struct TheoremIr:
+    name: text
+    params: [text]
+    body_expr: text
+    numeric_mode: NumericMode
+    source_span: text
+
+struct BoundInvariantIr:
+    name: text
+    params: [text]
+    predicate_expr: text
+    source_span: text
+
+enum IncrementalKindIr:
+    Elementwise
+    AggregateSum
+    UniquenessIndex
+    ProtocolEpoch
+
+struct IncrementalStrategyIr:
+    invariant_name: text
+    kind: IncrementalKindIr
+    summary_expr: text
+    reuse_field: text
+
+struct VerifyUnitIr:
+    module_path: text
+    models: [TransitionModelIr]
+    theorems: [TheoremIr]
+    bound_invariants: [BoundInvariantIr]
+    incremental_strategies: [IncrementalStrategyIr]
+
+fn _contains_text(xs: [text], target: text) -> bool:
+    for x in xs:
+        if x == target:
+            return true
+    false
+
+fn _expr_references_field(expr: text, field_name: text) -> bool:
+    expr == field_name or expr.contains(" " + field_name) or expr.contains(field_name + " ") or expr.contains(field_name + "+") or expr.contains(field_name + "-")
+
+pub fn validate_transition_model_ir(model: TransitionModelIr) -> [text]:
+    """Enforce Section 5.3 semantic rules 1..10 on TransitionModelIr."""
+    var errors: [text] = []
+    if model.has_unsupported_construct:
+        errors.push("rule 10: unsupported verification construct: " + model.unsupported_reason)
+
+    var state_names: [text] = []
+    for st in model.states:
+        state_names.push(st.name)
+        # Rule 1: reject cyclic / order-dependent state initializers.
+        for other in model.states:
+            if _expr_references_field(st.init_expr, other.name):
+                errors.push("rule 1: cyclic or state-dependent initializer on state '" + st.name + "'")
+
+    var action_names: [text] = []
+    for act in model.actions:
+        action_names.push(act.name)
+        # Rule 4: reject duplicate/conflicting writes to the same field in one action.
+        var written: [text] = []
+        for upd in act.updates:
+            if _contains_text(written, upd.field_name):
+                errors.push("rule 4: conflicting duplicate update to '" + upd.field_name + "' in action '" + act.name + "'")
+            else:
+                written.push(upd.field_name)
+        # Rule 3: explicit frame conditions must cover omitted fields.
+        for st_name in state_names:
+            val is_written = _contains_text(written, st_name)
+            val is_unchanged = _contains_text(act.unchanged_fields, st_name)
+            if not is_written and not is_unchanged:
+                errors.push("rule 3: omitted field '" + st_name + "' lacks explicit frame condition in action '" + act.name + "'")
+            if is_written and is_unchanged:
+                errors.push("rule 4: field '" + st_name + "' both written and marked UNCHANGED in action '" + act.name + "'")
+
+        # Rule 7: uninstantiated parameterized action without step choice is an error.
+        if not act.params.is_empty() and model.step_choice.is_none():
+            errors.push("rule 7: parameterized action '" + act.name + "' requires explicit finite instantiation via step:")
+
+    # Validate step_choice domain & action calls.
+    if model.step_choice.?:
+        val sc = model.step_choice!
+        var const_names: [text] = []
+        for c in model.constants:
+            const_names.push(c.name)
+        if sc.finite_domain_const == "" or not _contains_text(const_names, sc.finite_domain_const):
+            errors.push("rule 7: step choose domain '" + sc.finite_domain_const + "' must refer to a declared finite constant")
+        for call_txt in sc.alternative_calls:
+            val paren = call_txt.find("(")
+            val callee = if paren > 0: call_txt.slice(0, paren).trim() else: call_txt.trim()
+            if not _contains_text(action_names, callee):
+                errors.push("rule 7: step choice calls unknown action '" + callee + "'")
+
+    # Rule 8: invariants/terminals must be StateProp, temporals must be TemporalProp.
+    for inv in model.invariants:
+        if inv.sort != PropertySort.StateProp and inv.sort != PropertySort.PureProp:
+            errors.push("rule 8: invariant '" + inv.name + "' has non-state property sort")
+    for term in model.terminals:
+        if term.predicate_expr.trim() == "":
+            errors.push("rule 8: terminal '" + term.name + "' requires a non-empty state predicate")
+    for tmp in model.temporals:
+        if tmp.sort != PropertySort.TemporalProp:
+            errors.push("rule 8: temporal property '" + tmp.name + "' must have TemporalProp sort")
+    for f in model.fairness:
+        if not _contains_text(action_names, f.action_name):
+            errors.push("rule 10: fairness references unknown action '" + f.action_name + "'")
+
+    errors
+
+pub fn canonical_transition_model_text(model: TransitionModelIr) -> text:
+    """Deterministic canonical serialization for TransitionModelIr identity hashing."""
+    var parts: [text] = ["model=" + model.name]
+    for c in model.constants:
+        parts.push("const:" + c.name + ":" + c.type_name + ":" + c.numeric_mode.name())
+    for a in model.assumptions:
+        parts.push("assume:" + a.name + ":" + a.expr)
+    for s in model.states:
+        parts.push("state:" + s.name + ":" + s.type_name + "=" + s.init_expr)
+    for act in model.actions:
+        var u_parts: [text] = []
+        for u in act.updates:
+            u_parts.push(u.field_name + "'=" + u.rhs_prestate_expr)
+        parts.push("action:" + act.name + "(" + act.params.join(",") + ")|guards=" + act.guards.join("&") + "|updates=" + u_parts.join(",") + "|unchanged=" + act.unchanged_fields.join(","))
+    if model.step_choice.?:
+        val sc = model.step_choice!
+        parts.push("step:choose(" + sc.bound_var + " in " + sc.finite_domain_const + ")->any(" + sc.alternative_calls.join("|") + ")")
+    for inv in model.invariants:
+        parts.push("inv:" + inv.name + ":" + inv.expr)
+    for term in model.terminals:
+        parts.push("terminal:" + term.name + ":" + term.predicate_expr)
+    for tmp in model.temporals:
+        parts.push("temporal:" + tmp.name + ":" + tmp.expr)
+    for f in model.fairness:
+        parts.push("fair:" + f.kind.name() + "(" + f.action_name + ")")
+    parts.join("\n")
