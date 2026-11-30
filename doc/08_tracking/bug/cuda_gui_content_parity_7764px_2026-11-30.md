@@ -1,4 +1,4 @@
-# CUDA GUI content renders 7764 px off the software oracle while reporting success (2026-11-30)
+# CUDA GUI content (cuda, cuda_vulkan) renders 7764 px off the software oracle while reporting success (2026-11-30)
 
 **Status:** open. Pre-existing on `origin/release/1.0.0` (`ab7ac9103ea`). Found by lane
 `work/gpu-w5-guiperf-20261130` while it added the GUI perf ratchet. Not caused by the
@@ -22,6 +22,23 @@ retained vulkan frame=2 src=device_readback fb= mism=0 created=1
 
 Seed `/home/yoon/.cache/cargo-target-gpu-w4/release/simple` (sha256 prefix
 `8bbad247f3b46666`, 63259176 B, `--features vulkan,cuda`), nvidia host.
+
+## Update after rebase onto `a6264450956` (#13131, #13132 CUDA LCD kernel, #13136)
+
+The count is unchanged. The `cuda_vulkan` lane shows the same 7764 px on both paths:
+
+```
+oneshot cuda src=device_readback fb= mism=7764
+oneshot cuda_vulkan src=device_readback fb= mism=7764
+retained cuda_vulkan frame=2 src=device_readback fb= mism=7764 created=1
+```
+
+The same `cuda` and `cuda_vulkan` lanes render the Simple Web perf page (320x200: h1, text,
+a rounded box, a list, a button) with `device_readback` and 0 px on both web entries
+(`simple_web_render_html_to_readback_with_engine2d_backend` and the compare app's
+`simple_web_layout_render_html_readback_engine2d_result_with_images`). So the divergence is
+specific to the GUI widget Draw IR, for example the window-surface glass or widget chrome,
+and not to general text or rect rendering.
 
 ## Impact
 

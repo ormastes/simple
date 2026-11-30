@@ -6,9 +6,18 @@
 # the SAME scene. Same-process ratios cancel most shared-box load; absolute
 # milliseconds would flake. Budgets live in BUDGETS_PATH and may only go
 # down (policy in that file's header).
+#
+# Ratios depend on the execution engine: under the interpreter (plain
+# `simple test`) host-side Draw IR/layout dominates and software is ~100x
+# slower than under the JIT (`SIMPLE_JIT_SPEC_ENTRY=1 simple run <spec>`). So
+# every row is keyed by engine: `<lane>_permille` (interpreter) and
+# `<lane>_jit_permille` (JIT). A row measured under one engine never judges
+# a run under the other.
 
 use std.io_runtime.{file_exists, file_read}
 use std.sosix.time.{sosix_time_now_unix_micros}
+
+extern fn rt_is_jit_runtime() -> bool
 
 val GPU_OFFLOAD_PERF_BUDGETS_PATH = "test/05_perf/gui/gpu_offload_perf_budgets.sdn"
 
@@ -26,6 +35,17 @@ fn gpu_perf_budget_permille(key: text) -> i64:
             val value = row.replace(key + ":", "").split("#")[0].trim()
             return value.to_int()
     -1
+
+fn gpu_perf_engine() -> text:
+    """`jit` when this spec runs on the seed JIT, else `interp`."""
+    val jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
+    if jit: "jit" else: "interp"
+
+fn gpu_perf_budget_key(key: text) -> text:
+    """`<lane>_permille` -> `<lane>_jit_permille` under the JIT."""
+    if gpu_perf_engine() == "jit" and key.ends_with("_permille"):
+        return key.slice(0, key.byte_len() - 9) + "_jit_permille"
+    key
 
 fn gpu_perf_median(samples: [i64]) -> i64:
     if samples.len() == 0:
@@ -50,13 +70,15 @@ fn gpu_perf_count_mismatches(a: [u32], b: [u32]) -> i64:
 
 fn gpu_perf_verdict(key: text, permille: i64) -> text:
     """"" when `permille` is within the committed ratchet, else the reason."""
-    val budget = gpu_perf_budget_permille(key)
+    val row = gpu_perf_budget_key(key)
+    val budget = gpu_perf_budget_permille(row)
     if budget <= 0:
-        return "budget-missing:" + key
+        return "budget-missing:" + row
     if permille > budget:
-        return "over-budget:" + key + "=" + permille.to_string() + ">" + budget.to_string()
+        return "over-budget:" + row + "=" + permille.to_string() + ">" + budget.to_string()
     ""
 
 export GPU_OFFLOAD_PERF_BUDGETS_PATH
 export gpu_perf_now_us, gpu_perf_budget_permille, gpu_perf_median
+export gpu_perf_engine, gpu_perf_budget_key
 export gpu_perf_ratio_permille, gpu_perf_count_mismatches, gpu_perf_verdict

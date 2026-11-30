@@ -89,10 +89,18 @@ status, and install hints; do not treat missing RenderDoc as a skipped pass.
     "Run Simple Test File" command. Both run `simple test <file>` with cwd set
     to the workspace folder, so open the repo root as the workspace.
   - A GPU lane that VS Code's environment cannot reach prints `not exercised`.
+  - On the JIT: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run <spec>`. Plain
+    `simple test` is the interpreter, where `cuda_vulkan` cannot initialise.
+    Ratios differ about 100x between the two engines, so budgets are keyed
+    `<lane>_permille` (interpreter) and `<lane>_jit_permille` (JIT), selected
+    by `rt_is_jit_runtime()`.
+  - A file tagged `@tag:in-development` is neutralised only in a whole-suite
+    run. The seed runner treats each file under a directory target as
+    explicit, so `simple test <dir>` still reports it as failed.
 - Traps:
   - After `present()`, a Vulkan readback is `host_cache_after_device_copy`,
     not `device_readback`.
-  - The CUDA GUI lane is 7764 px off the software oracle
+  - The cuda and cuda_vulkan GUI lanes are 7764 px off the software oracle (web on those lanes is 0 px)
     (`doc/08_tracking/bug/cuda_gui_content_parity_7764px_2026-11-30.md`).
 
 ## Update Rule

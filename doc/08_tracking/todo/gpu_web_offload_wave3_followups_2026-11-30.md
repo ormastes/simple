@@ -179,11 +179,28 @@ File: `tools/electron-shell/html_layout_compare_app.js`.
   - Unmet, not-exercised lanes: these print `not exercised` and do not fail.
     No way to declare a requested lane exists yet (a lane is selected by
     probe).
-  - Unmet, CUDA lanes: CUDA web is not ratcheted (it always falls back to
-    CPU, see below). CUDA GUI is not ratcheted because of a parity defect;
-    see `doc/08_tracking/bug/cuda_gui_content_parity_7764px_2026-11-30.md`
-    and `test/05_perf/gui/gpu_offload_gui_cuda_parity_spec.spl`, which is
-    in-development and RED.
+  - Met after the rebase onto `a6264450956`: web runs the `vulkan`, `cuda`
+    and `cuda_vulkan` lanes, all with `device_readback` and 0 px. An earlier
+    draft hardcoded web cuda as `not exercised` without running it; that was
+    wrong.
+  - Engine-keyed budgets: rows are `<lane>_permille` (interpreter,
+    `simple test`) and `<lane>_jit_permille` (JIT,
+    `SIMPLE_JIT_SPEC_ENTRY=1 simple run <spec>`). Under the JIT, the small
+    2D and web scenes are at or above software (2D vulkan 1470, cuda 3084,
+    cuda_vulkan 1223; web vulkan 978, cuda 1860, cuda_vulkan 899 per mille).
+    Only GUI vulkan wins, at 278. `cuda_vulkan` has JIT rows only, because
+    the interpreter cannot initialise it.
+  - Unmet, CUDA GUI: the `cuda` and `cuda_vulkan` GUI lanes are not
+    ratcheted because of a parity defect; see
+    `doc/08_tracking/bug/cuda_gui_content_parity_7764px_2026-11-30.md`
+    and `test/05_perf/gui/gpu_offload_gui_cuda_parity_spec.spl`
+    (`@tag:in-development`, RED).
+  - Unmet, in-development skip: the deployed seed runner recognises the tag.
+    It prints `IN-DEVELOPMENT EXPLICIT ...`, but it treats every file under a
+    directory target as explicit, so `simple test test/05_perf/gui/` still
+    reports that file as failed. `in_development_explicitly_targeted` says a
+    directory target must get the neutralised (skip) semantics. Neutralisation
+    has not been observed outside a whole-suite run.
   - Unmet, Simple IDE: no test-run action was found in the Simple IDE
     (`src/app/editor`, `src/app/ide`). Only the VS Code extension runs specs.
 
@@ -266,6 +283,12 @@ seed: every cuda row `exercised=false source=cpu_fallback` (~13-24 s/page), whil
 exercises cuda with `device_readback`. Its fallback pixels also differ from the engine2d
 software oracle (6595-29123 px), so the CUDA web fallback is not the engine2d CPU path.
 **Acceptance:** cuda web rows report `device_readback` with 0 mismatches.
+**Update 2026-11-30 (after #13132/#13114/#13136, tree `a6264450956`):** on the 320x200
+perf page, `cuda` and `cuda_vulkan` render `device_readback` with 0 px on both
+`simple_web_render_html_to_readback_with_engine2d_backend` and the compare app's
+`simple_web_layout_render_html_readback_engine2d_result_with_images`. They are ratcheted
+in `test/05_perf/browser/gpu_offload_web_perf_spec.spl`. The compare-suite rows above have
+not been re-run in this lane.
 
 ## CUDA GUI content is 7764 px off the oracle while reporting success (found 2026-11-30)
 
