@@ -6787,3 +6787,8 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
 - **Trap:** the pixel lane's vulkan renders hit `vkCreateDevice
   VK_ERROR_INITIALIZATION_FAILED` under contention (animation needed 4
   attempts); the pixel script retries the strict failure, never falls back.
+- **Trap, measured:** a third full run of the same binary and `src/lib` at
+  load 19.6 on 20 cores FAILed: best round vulkan 6266 ms (+34%), cpu_simd
+  6264 ms (+23%), while Chrome stayed at 27.9 ms. The verdict label now
+  carries the start/end load average; a FAIL at high load is re-run on a
+  quiet host before it is called a regression.
