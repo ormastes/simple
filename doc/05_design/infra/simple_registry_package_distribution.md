@@ -316,6 +316,8 @@ variant digest bindings with existing admitted records. An identical retry
 returns the existing admission. A conflicting binding fails before committing,
 and an intervening policy or namespace decision requires revalidation. The
 registry source ledger stores accepted records separately from submissions.
+The [release admission evidence adapter](registry_release_admission_evidence_v1.md)
+prepares the canonical proposal against those trusted inputs.
 
 The catalog assembler reads one complete admitted revision, preserves earlier
 identities and current policy, and projects the accepted sidecars and approved

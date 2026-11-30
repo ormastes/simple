@@ -1,0 +1,74 @@
+# Pure registry release admission evidence adapter
+
+Status: source-authored proposed-admission preparation. No durable admission,
+signing, publication, provisioning or end-to-end registry completion is claimed.
+
+`prepare_release_admission(PackageReleaseAdmissionInputV1)` re-runs the existing
+request/namespace review, pins its request and exact namespace bytes to a
+protected review scope, and binds stable GitHub owner/repository IDs. For every
+artifact declared by the reconstructed exact release sidecar it requires both
+an exact-byte receipt subject and a qualified-runtime receipt subject matching
+the full selection, source commit and sidecar length. Receipt roles, hashes and
+explicit UTC freshness are checked. No publisher `approved`/`identity_verified`
+claim grants authority; requests must retain the existing unverified proposal
+state. Missing, duplicate or conflicting variant evidence fails closed.
+
+The existing immutable GitHub observation validator runs for every variant,
+binding the same published immutable release, tag commit, stable repository IDs,
+asset ID, URL, uploaded state, exact digest and length. Metadata observations
+alone are insufficient: independently authenticated exact-download and runtime
+qualification receipt subjects are separate required inputs. The adapter does
+not fetch bytes, authenticate GitHub responses or verify receipt signatures.
+
+Current typed policy must match the protected registry/snapshot/generation/
+revision scope and remain unexpired at the explicit trusted clock. Every variant
+is checked against package, publisher, version and digest denials. Unknown policy
+kinds fail closed. There is no fabricated already-admitted release shard.
+
+`release_admission_catalog_sha256_v1` defines a canonical, bounded projection of
+the caller's complete existing admitted exports. The protected scope must pin
+that digest independently; computing it from publisher-supplied rows does not
+establish authority. Each prior sidecar and location binding is validated before
+projection. The same package/version cannot change publisher, kind or sidecar
+bytes. Exact same bytes/locations return AlreadyAdmittedSameBytes; adding variants
+or changing locations requires a separate explicit authority/profile. Canonical
+projection ordering makes input catalog and receipt-arrival ordering irrelevant.
+
+The result contains canonical SDN proposal bytes, their digest, a NewRelease or
+AlreadyAdmittedSameBytes disposition and a complete PackageReviewedReleaseExport
+for the existing snapshot exporter. The record status is always proposed. The
+caller must not rewrite an existing admission merely because a new idempotent
+proposal has a newer review/timestamp; its durable writer decides the no-op.
+
+Mandatory caller trust boundary:
+
+- Obtain the review scope from independently authenticated administrator/reviewer
+  authorization for this exact request, namespace, source, current policy and
+  publisher. The namespace ledger currently has provider IDs but no independent
+  registry publisher ID; protected review supplies that stable principal.
+- Authenticate provider observations to their requested GitHub endpoints and
+  receipt, enforce bounded strict parsing, and retain trustworthy observation time.
+- Authenticate successful exact-byte and qualification receipts, extract their
+  subjects/profile/time, and verify the review authority accepts that qualification
+  profile. Public Trusted* structs and valid digest strings are forgeable data.
+- Enforce publishing rights and publish-only suspensions in that authorization
+  authority: the current shared policy wire type models install denials only.
+  This adapter must not be advertised as implementing all future moderation.
+- Supply the complete durable catalog base and authenticated current policy.
+  A registry with no initial trusted snapshot/policy needs a separately approved
+  bootstrap; the adapter provides no default root or synthetic genesis policy.
+- Recheck current authority and CAS the catalog/policy base before durable
+  create-once admission. Pure preflight cannot prevent a concurrent decision or
+  reserve the generation. Signing must receive an independently approved exact
+  export/scope and distinct protected role keys; publication remains separate.
+
+Bounds: at most256 variants,1024 prior releases,16MiB retained prior sidecar
+bytes, the existing request/sidecar/provider limits,2048 denials and1MiB output
+proposal. No whole package payload is retained. Sidecar and location validation,
+pure SHA, canonical SDN and provider identity logic reuse their current owners.
+
+Focused SSpec covers complete per-variant evidence, order determinism, receipt
+role/subject/freshness failures, current policy denials including a non-selected
+variant, publisher self-approval refusal, immutable conflict, exact-byte replay,
+catalog-base omission and separately authorized location changes. Execution
+evidence is reported separately; source presence is not an admission/runtime PASS.
