@@ -89,6 +89,8 @@ branch to different source at B, and resolves a lock still naming A. It requires
 an isolated `SIMPLE_USER_STORAGE_ROOT` below the manual artifact directory,
 confirms the cache is initially cold, and checks the actual cloned Git HEAD and
 payload match A. Warm replay must retain that exact commit, payload, and path.
+The scenario then modifies a tracked file in the owned cache and checks that
+the resolver refuses to reuse the checkout even though HEAD still matches A.
 This is authored resolver coverage, not an executed frozen-install result.
 
 The executable source contains implemented fixture helpers, production calls,
