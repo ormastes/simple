@@ -1,0 +1,157 @@
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_layout_engine2d_fast.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_engine2d_presenter.spl
+# @tag: unit, web, draw_ir, gpu, residency
+"""Wave 2 web-offload cache safety (review items M5, M6 and readback export).
+
+- M5: a retained frame is bound to the parked device owner only through a
+  PROVEN device readback whose handle and device identity equal the owner's.
+  Any mismatch, missing handle, or host-side source means "re-render", never
+  "reuse stale pixels".
+- M6: an engine handed back out of either park (fast Draw IR route, presenter)
+  starts the frame with no clip and no mask left over from its previous user.
+- Export: the image / time readback entry points carry the readback `source`
+  so a caller can reject a silent CPU fallback.
+
+Runs under the interpreter with no GPU: the token rule is tested through its
+pure seam and the reuse reset through the `software` backend.
+"""
+use std.spec.step
+
+use std.spec.*
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    web_fast_device_token_binds_readback,
+    web_draw_ir_engine_cache_reuse_count,
+    web_draw_ir_gpu_route_policy_reset,
+    _web_fast_engine_acquire,
+    _web_fast_engine_release,
+    simple_web_layout_render_html_pixels_engine2d_with_images,
+    simple_web_layout_render_html_readback_engine2d_result_with_images,
+    simple_web_layout_render_html_readback_engine2d_result_at_time_with_images
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_engine2d_presenter.{
+    web_presenter_engine_cache_reset,
+    web_presenter_engine_cache_reuse_count,
+    _web_presenter_engine_acquire,
+    _web_presenter_engine_release
+}
+
+val SAFETY_GREEN: u32 = 0xff22c55eu32
+
+fn _zero_mask(count: i32) -> [u8]:
+    var out: [u8] = []
+    var index = 0
+    while index < count:
+        out.push(0u8)
+        index = index + 1
+    out
+
+fn _all_equal(pixels: [u32], expected: u32, count: i32) -> bool:
+    if pixels.len() != count:
+        return false
+    var index = 0
+    while index < count:
+        if pixels[index] != expected:
+            return false
+        index = index + 1
+    true
+
+fn _dirty_engine(engine: Engine2D, width: i32, height: i32):
+    var e = engine
+    e.set_clip(0, 0, 1, 1)
+    e.set_mask(_zero_mask(width * height), width, height)
+
+fn _full_fill_paints_everything(engine: Engine2D, width: i32, height: i32) -> bool:
+    var e = engine
+    e.clear(0u32)
+    e.draw_rect_filled(0, 0, width, height, SAFETY_GREEN)
+    _all_equal(e.read_pixels_with_source().pixels, SAFETY_GREEN, width * height)
+
+describe "Wave 2 retained-frame device token (M5)":
+    # @manual scenario evidence
+
+    it "binds only a proven device readback whose handle and device match the owner":
+        # @req REQ-SSPEC-LIB
+        step("binds only a proven device readback whose handle and device match the owner")
+        expect(web_fast_device_token_binds_readback("device_readback", 41, 7, 41, 7)).to_equal(true)
+
+    it "refuses a readback whose surface handle differs from the parked owner":
+        # @req REQ-SSPEC-LIB
+        step("refuses a readback whose surface handle differs from the parked owner")
+        expect(web_fast_device_token_binds_readback("device_readback", 42, 7, 41, 7)).to_equal(false)
+
+    it "refuses a readback whose device identity differs from the parked owner":
+        # @req REQ-SSPEC-LIB
+        step("refuses a readback whose device identity differs from the parked owner")
+        expect(web_fast_device_token_binds_readback("device_readback", 41, 8, 41, 7)).to_equal(false)
+
+    it "refuses a host fallback readback even when the handles match":
+        # @req REQ-SSPEC-LIB
+        step("refuses a host fallback readback even when the handles match")
+        expect(web_fast_device_token_binds_readback("cpu_fallback", 41, 7, 41, 7)).to_equal(false)
+        expect(web_fast_device_token_binds_readback("cpu_mirror", 41, 7, 41, 7)).to_equal(false)
+        expect(web_fast_device_token_binds_readback("", 41, 7, 41, 7)).to_equal(false)
+
+    it "refuses a zero handle or identity on either side":
+        # @req REQ-SSPEC-LIB
+        step("refuses a zero handle or identity on either side")
+        expect(web_fast_device_token_binds_readback("device_readback", 0, 7, 0, 7)).to_equal(false)
+        expect(web_fast_device_token_binds_readback("device_readback", 41, 0, 41, 0)).to_equal(false)
+
+describe "Wave 2 parked engine reuse reset (M6)":
+    # @manual scenario evidence
+
+    it "hands a fast-route engine back with no clip or mask from its previous user":
+        # @req REQ-SSPEC-LIB
+        step("hands a fast-route engine back with no clip or mask from its previous user")
+        web_draw_ir_gpu_route_policy_reset()
+        val first = _web_fast_engine_acquire(8, 4, "software")
+        _dirty_engine(first.engine, 8, 4)
+        _web_fast_engine_release(first, 8, 4, "software")
+        val reuses_before = web_draw_ir_engine_cache_reuse_count()
+        val second = _web_fast_engine_acquire(8, 4, "software")
+        expect(web_draw_ir_engine_cache_reuse_count()).to_equal(reuses_before + 1)
+        expect(second.engine.mask_active).to_equal(false)
+        expect(_full_fill_paints_everything(second.engine, 8, 4)).to_equal(true)
+        _web_fast_engine_release(second, 8, 4, "software")
+        web_draw_ir_gpu_route_policy_reset()
+
+    it "hands a presenter engine back with no clip or mask from its previous user":
+        # @req REQ-SSPEC-LIB
+        step("hands a presenter engine back with no clip or mask from its previous user")
+        web_presenter_engine_cache_reset()
+        val first = _web_presenter_engine_acquire(8, 4, "software")
+        expect(first.is_ok()).to_equal(true)
+        if val Ok(engine) = first:
+            _dirty_engine(engine, 8, 4)
+            _web_presenter_engine_release(engine, 8, 4, "software")
+        val second = _web_presenter_engine_acquire(8, 4, "software")
+        expect(web_presenter_engine_cache_reuse_count()).to_equal(1)
+        if val Ok(engine) = second:
+            expect(engine.mask_active).to_equal(false)
+            expect(_full_fill_paints_everything(engine, 8, 4)).to_equal(true)
+            _web_presenter_engine_release(engine, 8, 4, "software")
+        web_presenter_engine_cache_reset()
+
+describe "Wave 2 readback export carries its source":
+    # @manual scenario evidence
+
+    it "reports the readback source next to the same pixels the pixel entry point returns":
+        # @req REQ-SSPEC-LIB
+        step("reports the readback source next to the same pixels the pixel entry point returns")
+        val html = "<div style=\"width:8px;height:4px;background:#22c55e\"></div>"
+        val pixels = simple_web_layout_render_html_pixels_engine2d_with_images(html, 8, 4, "software", [])
+        val result = simple_web_layout_render_html_readback_engine2d_result_with_images(html, 8, 4, "software", [])
+        expect(result.readback.source != "").to_equal(true)
+        # The software lane is never a device readback.
+        expect(result.readback.source != "device_readback").to_equal(true)
+        expect(result.readback.pixels).to_equal(pixels)
+
+    it "reports the readback source for the animation-time image entry point":
+        # @req REQ-SSPEC-LIB
+        step("reports the readback source for the animation-time image entry point")
+        val html = "<div style=\"width:8px;height:4px;background:#22c55e\"></div>"
+        val result = simple_web_layout_render_html_readback_engine2d_result_at_time_with_images(html, 8, 4, "software", 0, [])
+        expect(result.readback.source != "").to_equal(true)
+        expect(result.readback.source != "device_readback").to_equal(true)
+        expect(result.readback.pixels.len()).to_equal(32)
