@@ -66,6 +66,33 @@ monitor was unsupported. No coverage result is claimed. Repair repeated
 inventory decoding/startup or supply a qualified current-source execution route
 before another run; do not repeat this unchanged command.
 
+## Bounded source-path audit and unblock requirement
+
+The follow-up audit found no demonstrated narrow test route for this candidate.
+CLI `main_and_help.spl` hardcodes test admission to `src` and `test`; native-build
+`--source` selectors do not narrow that test admission. Source-authority acquire
+still refreshes the closed source/test families. Five large decode passes reach
+`compile_source_inventory_decode_content_v1` through refresh, publication,
+read-at-pointer and snapshot membership paths.
+
+A possible repair is to carry one verified immutable inventory generation from
+source-authority acquire through snapshot selection, while retaining final
+pointer-byte verification. Reusing a mutable pointer or retaining a scoped
+graph beyond its lifetime would weaken authority and is not an acceptable
+shortcut. This is an identified repair seam, not an implemented or measured fix.
+
+Executing that repair requires a producer rebuild. The known candidate's
+provenance alone does not establish the explicit admission, supported command
+set and source-bound compatibility receipts required by
+`doc/07_guide/compiler/minimal_bootstrap_configuration_composition.md`.
+Unblock with an admitted general native-build/test/docgen producer and its
+receipts, or the canonical admitted bootstrap flow. No seed fallback, admission
+bypass, speculative full bootstrap or repeated unchanged test was attempted.
+
+The package feature and generated-manual gates remain blocked; draft PR #13037
+must not be promoted or merged on static checks alone. Repository/submodule
+setup and the consolidated design remain separately landed results.
+
 Expected repair: cached native help dispatch must avoid full analysis and
 return useful help promptly; actual docgen must run the selected scenarios and
 retain execution evidence. Reproduce once after a relevant implementation or
