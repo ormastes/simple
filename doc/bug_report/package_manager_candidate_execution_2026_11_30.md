@@ -306,3 +306,16 @@ The pared-down AST arena probe avoided that setup and reached HIR completion
 in 36.5 seconds, then stopped on an unlocated `invalid operands for +`. See
 `collection-identifier-addend.log` and `collection-identifier-addend-arena.log`.
 Neither run executed the rewrite assertions under a rebuilt compiler.
+
+## Package-only Windows native build
+
+The RC.71 producer ran `native-build` for `src/app/pkg/main.spl` with an
+entry closure on `x86_64-pc-windows-msvc`. LLVM rejected the pre-existing
+`for line in log_options_help()` loop in `print_help`. The worker reported
+`E-BACKEND-LLVM-CONST-TYPE` for the integer constant `1` lowered into a
+void destination. The attempt is in
+`D:/t/simple-pkg-preview-20261130/native.log`, with worker evidence under
+the adjacent `cache/diagnostics` directory. The compact imported-call
+iteration needs a compiler regression case. The package entrypoint now
+materializes the typed list and uses indexed iteration to preserve help
+order while avoiding that lowering path.
