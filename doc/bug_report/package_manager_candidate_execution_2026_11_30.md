@@ -66,6 +66,22 @@ monitor was unsupported. No coverage result is claimed. Repair repeated
 inventory decoding/startup or supply a qualified current-source execution route
 before another run; do not repeat this unchanged command.
 
+## Registration request hash diagnostic
+
+Registration now feeds the exact canonical SDN bytes to the pure SHA-256
+stream through `update_byte`. Its bounded request no longer needs the optional
+text-to-byte-array provider that returned nil during the decoder diagnostic.
+The existing registration spec pins the request ID against an independent
+SHA-256 vector.
+
+A direct-script probe called the production `registration_request_id` with
+that fixture and compared it to the same independent vector. The hash-bound
+rc.71 candidate completed HIR for 125 modules in about 30 seconds and exited
+1 with `E-SFFI-MUTEX-001: rt_mutex_new returned no handle`. No request ID or
+PASS was emitted. Logs are in `build/pkg-registration-hash-diagnostic/`.
+This is a separate initialization failure from the earlier unlocated cast
+error. It leaves registration execution and manual generation unverified.
+
 ## Bounded source-path audit and unblock requirement
 
 The follow-up audit found no demonstrated narrow test route for this candidate.
