@@ -112,6 +112,20 @@ and `sdn-key-staged-{stdout,stderr}.log` under
 encoding PASS. The focused reproducer is the next interpreter boundary to
 verify with a compatible producer or a change that fixes value propagation.
 
+A subsequent trace observed `[z, a]` going into insertion sort and
+`[<unknown>, <unknown>]` immediately after its indexed writes. The encoder
+now merges ordered halves by appending to a fresh array and keeps the same
+bytewise comparator. The two-key diagnostic exited 0 and emitted
+`PASS canonical SDN dictionary bytes` with the new encoder on rc.71. The
+trace and passing logs use the prefixes `trace-sort-` and `merge-key-`.
+
+The production registration request-ID probe then got past SDN formatting
+and exited 1 with `invalid operands for bitwise op=15: left=unknown right=i64`.
+The interpreter gave no source location. The `merge-register-` logs retain
+this result. No registration request ID was produced. This successful SDN
+probe covers the two-key reproducer. Full encoder, core/MCP, package and
+manual qualification are still pending.
+
 ## Bounded source-path audit and unblock requirement
 
 The follow-up audit found no demonstrated narrow test route for this candidate.
