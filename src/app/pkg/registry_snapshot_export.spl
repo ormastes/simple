@@ -11,7 +11,7 @@ use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.pkg.archive_selection.{PackageArchiveCandidate}
 use app.pkg.register.{registration_component, validate_registration_package, validate_registration_registry_id}
 use app.pkg.registry_policy.{PackageInstallDenial, decode_package_registry_policy}
-use app.pkg.registry_release_shard.{_bind_release_shard_reference}
+use app.pkg.registry_release_shard.{_bind_release_shard_catalog, registry_release_shard_key}
 use app.pkg.registry_snapshot.{PackageSnapshotTrust, PackageShardRequest, _bind_package_snapshot, bind_package_snapshot_shard}
 use app.pkg.registry_version.{parse_registry_version}
 use app.pkg.release_sidecar.{PackageReleaseSidecarBinding, decode_package_release_sidecar}
@@ -78,7 +78,6 @@ pub fn export_unsigned_package_snapshot(input: PackageSnapshotExportInput) -> Re
     _validate_snapshot_export_input(input)?
     var objects: Dict<text, PackageUnsignedRegistryObject> = {}
     var releases: Dict<text, SdnValue> = {}
-    var identities: Dict<text, PackageReleaseSidecarBinding> = {}
     var release_shards: Dict<text, text> = {}
     var shard_names: Dict<text, text> = {}
     var retained_bytes = 0
@@ -101,9 +100,7 @@ pub fn export_unsigned_package_snapshot(input: PackageSnapshotExportInput) -> Re
         releases[key] = SdnValue.Dict({"package": package, "publisher_id": SdnValue.String(release.publisher_id),
             "sha256": SdnValue.String(release.sidecar.sha256), "length": SdnValue.Int(release.sidecar.length),
             "locations": location_record})
-        identities[key] = release.sidecar
-        val name_digest = package_bytes_sha256(text_to_bytes_linear(identity.name))?
-        val shard = name_digest.substring(0, 2)
+        val shard = registry_release_shard_key(identity.name)?
         shard_names[shard] = ""
         release_shards[key] = shard
         val object = _snapshot_export_object(release.sidecar_bytes)?
@@ -159,10 +156,7 @@ pub fn export_unsigned_package_snapshot(input: PackageSnapshotExportInput) -> Re
     for shard in ordered_shards:
         val shard_trust = bind_package_snapshot_shard(reference,
             PackageShardRequest(shard: shard, minimum_generation: input.previous_generation, previous_sha256: None))?
-        for key in ordered_releases:
-            val identity = identities[key].identity
-            if release_shards[key] == shard:
-                _bind_release_shard_reference(shard_records[shard], shard_objects[shard].sha256, shard_trust, identity)?
+        _bind_release_shard_catalog(shard_records[shard], shard_objects[shard].sha256, shard_trust)?
         requests.push(PackageSnapshotSigningRequest(role: PackageSnapshotSigningRole.ReleaseShard,
             expected_public_key: input.release_shard_public_key, object: shard_objects[shard],
             signature_path: "objects/sha256/" + shard_objects[shard].sha256 + ".ed25519"))

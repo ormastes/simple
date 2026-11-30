@@ -1,7 +1,8 @@
 use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
 use app.pkg.registry_policy.{_decode_package_install_policy_fields}
 use app.pkg.registry_release_shard.{PackageReleaseShardTrust, verify_package_release_shard, verify_package_release_versions,
-    _bind_release_shard_reference, _bind_release_shard_versions}
+    verify_package_release_shard_catalog, lookup_package_release_shard, package_release_shard_versions,
+    registry_release_shard_key, _bind_release_shard_reference, _bind_release_shard_versions, _bind_release_shard_catalog}
 use app.pkg.registry_snapshot.{PackageShardRequest, PackageSnapshotTrust, bind_package_snapshot_shard, verify_package_snapshot, _bind_package_snapshot}
 use std.common.sdn.value.{SdnValue}
 
@@ -102,6 +103,8 @@ fn main() -> i64:
     print "PASS unsigned snapshot and shard refusal, trust binding, expiry, rollback and equivocation field checks"
     if not _probe_independently_signed_snapshot():
         return 1
+    if not _probe_reused_signed_catalog():
+        return 1
     0
 
 fn _probe_release(name: text, version: text, digest: text) -> SdnValue:
@@ -140,6 +143,16 @@ fn _probe_release_versions(trust: PackageReleaseShardTrust, identity: PackageDes
             if not reason.contains("multiple references"):
                 print "FAIL unexpected duplicate version error: {reason}"
                 return false
+    val invalid_unrelated = _probe_release_shard(8, 3, 120,
+        [release, _probe_release("@bob/other", "not-a-version", digest)])
+    match _bind_release_shard_catalog(invalid_unrelated, digest, trust):
+        case Ok(_):
+            print "FAIL catalog exposed a partial set while another release entry was malformed"
+            return false
+        case Err(reason):
+            if not reason.contains("invalid semantic version"):
+                print "FAIL unexpected complete-catalog validation verdict: {reason}"
+                return false
     print "PASS version metadata remains signature-scoped and refuses duplicate exact identities"
     true
 
@@ -166,7 +179,7 @@ fn _probe_independently_signed_snapshot() -> bool:
                 case Ok(bound): bound
                 case Err(reason):
                     print "FAIL rejected signed snapshot shard: {reason}"
-                    return 1
+                    return false
             if snapshot.sha256 != "c87bfb0b53f6d97eb1557d2c960afe2a026c9f0149db462ee3c07f320ace7ae0" or signed_shard.expected_sha256 != digest:
                 print "FAIL signed snapshot returned the wrong binding"
                 return false
@@ -179,6 +192,94 @@ fn _probe_independently_signed_snapshot() -> bool:
             print "FAIL unexpected signed-byte tamper verdict: {reason}"
         case Ok(_): print "FAIL accepted modified signed snapshot bytes"
     false
+
+fn _probe_reused_signed_catalog() -> bool:
+    # Independent OpenSSL Ed25519 signature over this existing quoted-string
+    # shard format, using the public RFC8032 test seed (never a production key).
+    val digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    val first = "{{length: 1234, sha256: \"{digest}\", publisher_id: \"publisher-42\", package: {{registry: \"simple.official\", name: \"@alice/editor\", version: \"1.2.0\", kind: \"app\"}}}}"
+    val second = first.replace("\"1.2.0\"", "\"2.0.0\"")
+    val other = first.replace("\"@alice/editor\"", "\"@bob/other\"").replace("\"1.2.0\"", "\"1.0.0\"")
+    val source = "{{schema: \"simple-registry-release-shard/1\", registry: \"simple.official\", shard: \"a0\", generation: 8, policy_revision: 3, issued_unix_seconds: 80, expires_unix_seconds: 120, releases: [{first}, {second}, {other}]}}"
+    var data: [u8] = []
+    for index in 0..source.byte_len():
+        data.push(source.byte_at(index) as u8)
+    if data.len() != 829:
+        print "FAIL signed catalog fixture bytes differ from the independent oracle"
+        return false
+    val key = _probe_hex_bytes("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    val signature = _probe_hex_bytes("68bdfc8be76dc8611a54b5bb24339b97214ec1fecc1153aaa88343d34eea808cad4fb55ecbdea85cf54c0d189ad0e9f0427e58506c95385df479a56d40f23e0b")
+    val trust = PackageReleaseShardTrust(registry: "simple.official", shard: "a0",
+        expected_sha256: "9477b82ba581d273f96a9dd80250ef0a65aac5b6398944bd3bc9ea7d5c5f9aa5", snapshot_sha256: digest,
+        snapshot_generation: 8, snapshot_policy_revision: 3, snapshot_expires_unix_seconds: 125,
+        public_key: key, minimum_generation: 0, previous_sha256: None, minimum_policy_revision: 0, now_unix_seconds: 100)
+    val catalog = match verify_package_release_shard_catalog(data, signature, trust):
+        case Ok(value): value
+        case Err(reason):
+            print "FAIL independently signed catalog: {reason}"
+            return false
+    if catalog.registry != trust.registry or catalog.shard != trust.shard or catalog.sha256 != trust.expected_sha256 or
+            catalog.snapshot_sha256 != trust.snapshot_sha256 or catalog.releases.len() != 3:
+        print "FAIL catalog changed the authenticated envelope"
+        return false
+    val identity = PackageDescriptorIdentity(registry: "simple.official", name: "@alice/editor", version: "1.2.0", kind: "app")
+    val exact = match lookup_package_release_shard(catalog, identity):
+        case Ok(value): value
+        case Err(reason):
+            print "FAIL exact lookup from reused catalog: {reason}"
+            return false
+    val versions = match package_release_shard_versions(catalog, identity.name, identity.kind):
+        case Ok(value): value
+        case Err(reason):
+            print "FAIL version lookup from reused catalog: {reason}"
+            return false
+    if versions.len() != 2 or versions[0].sidecar.identity.version != "1.2.0" or versions[1].sidecar.identity.version != "2.0.0":
+        print "FAIL catalog version enumeration changed exact identities or original order"
+        return false
+    for release in versions:
+        if release.shard_sha256 != catalog.sha256 or release.snapshot_sha256 != exact.snapshot_sha256 or
+                release.generation != exact.generation or release.policy_revision != exact.policy_revision:
+            print "FAIL catalog lookup escaped its verified snapshot envelope"
+            return false
+    val wrong_authority = PackageDescriptorIdentity(registry: "other.registry", name: identity.name, version: identity.version, kind: identity.kind)
+    match lookup_package_release_shard(catalog, wrong_authority):
+        case Ok(_):
+            print "FAIL catalog exact lookup accepted a foreign authority"
+            return false
+        case Err(_): ()
+    match package_release_shard_versions(catalog, identity.name, "library"):
+        case Ok(_):
+            print "FAIL catalog version lookup accepted a different package kind"
+            return false
+        case Err(_): ()
+    data.push(10u8)
+    match verify_package_release_shard_catalog(data, signature, trust):
+        case Ok(_):
+            print "FAIL catalog accepted tampered independently signed bytes"
+            return false
+        case Err(reason):
+            if reason != "Package release shard signature is invalid":
+                print "FAIL unexpected catalog tamper refusal: {reason}"
+                return false
+    # The already constructed catalog remains bound to its original bytes.
+    match lookup_package_release_shard(catalog, identity):
+        case Ok(value):
+            if value.sidecar.sha256 != exact.sidecar.sha256:
+                print "FAIL immutable catalog changed after source-byte mutation"
+                return false
+        case Err(reason):
+            print "FAIL immutable catalog could not be reused: {reason}"
+            return false
+    match registry_release_shard_key(identity.name):
+        case Ok(value):
+            if value != "e5":
+                print "FAIL centralized shard key differs from the independent SHA256 oracle: {value}"
+                return false
+        case Err(reason):
+            print "FAIL centralized shard key: {reason}"
+            return false
+    print "PASS one independently signed old-format catalog supports repeated scoped exact/version reads and tamper refusal"
+    true
 
 fn _probe_hex_bytes(hex: text) -> [u8]:
     var bytes: [u8] = []
