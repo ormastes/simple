@@ -6892,7 +6892,10 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   stays non-inherited; a `#text` run walks up its inline ancestors
   (`unicode-bidi: normal`, same direction, `display: inline`) to the nearest
   `bidi-override` / `isolate-override` and paints with it (`core.spl`, the
-  `#text` fast path). A direction change, any other `unicode-bidi` value, or
+  `#text` fast path). A direction change, any other `unicode-bidi` value,
+  an HTML-UA isolate (`<bdi>`, any element with a `dir` attribute -- the
+  engine does not compute `isolate` for them, so both walks test the tag and
+  attribute directly), or
   a non-inline box ends the walk, so `<span dir=rtl>ab<b>cd</b>ef</span>`
   stays `abcdef` (negative case AC-9).
 - **Pieces are reordered, not just runs.** `bidi_override_inline_reorder`
@@ -6901,7 +6904,8 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   `button_content_centre_pass`: the subtree-relayout path re-runs those
   post-passes on retained boxes and a mirror is not idempotent. Pieces are
   `#text` runs or whole isolating subtrees (own `unicode-bidi`, other
-  direction, non-inline / replaced box); plain inline boxes between them
+  direction, `dir` attribute, `<bdi>`, non-inline / replaced box); plain
+  inline boxes between them
   (`<b>`) are mirrored as boxes and walked into.
   - Mirror in exact milli-px: a run's logical left is `bx * 1000 +
     pen_origin_milli`; each piece spans to the next piece's left; the last is
@@ -6910,8 +6914,10 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
     Each run keeps its sub-pixel remainder in `pen_origin_milli`.
   - Line check: `by` of the runs differs by 1 px before baseline alignment
     (bold `<b>`), so "same line" is "within half a line height".
-  - Chrome: `<bdo dir=rtl>ab<bdo dir=ltr>cd</bdo>ef</bdo>` and
-    `... <span dir=ltr>cd</span> ...` both paint `fecdba`.
+  - Chrome: `<bdo dir=rtl>ab<X>mi</X>ef</bdo>` paints `femiba` for X =
+    `bdo dir=ltr`, `span dir=ltr`, `span dir=rtl`, `bdi` and
+    `span style=unicode-bidi:isolate`. Use an asymmetric inner string: `cd`
+    vs `dc` differ by ONE run start by 1 px, inside the spec tolerance.
   - Limits: one-line content only (wrapped runs keep logical order); an
     override on a BLOCK with several inline children is not reordered.
 - **Reversal keeps combining marks after their base** (`reverse_text_for_paint`,
@@ -6936,5 +6942,5 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   use a table background to read the box width.
 - Catalog: no page has a nested inline in `<bdo>`, a combining mark, or a
   shrink-to-fit collapsed table, so the catalog ratchet rows are unchanged.
-- Specs: `bdo_bidi_override_chrome159_spec.spl` AC-4..AC-9,
+- Specs: `bdo_bidi_override_chrome159_spec.spl` AC-4..AC-10,
   `table_caption_collapse_center_chrome159_spec.spl` AC-3..AC-4.
