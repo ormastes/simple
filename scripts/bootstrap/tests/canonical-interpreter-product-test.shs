@@ -1,35 +1,72 @@
 #!/bin/sh
 # Execute an already-built native interpreter; never bootstrap or choose a seed.
 set -eu
-[ "$#" -eq 1 ] || { echo 'usage: canonical-interpreter-product-test.shs ABSOLUTE_NATIVE_BINARY' >&2; exit 2; }
+[ "$#" -eq 1 ] || [ "$#" -eq 2 ] || { echo 'usage: canonical-interpreter-product-test.shs ABSOLUTE_NATIVE_BINARY [ABSOLUTE_EVIDENCE_DIR]' >&2; exit 2; }
 interpreter=$1
 [ -x "$interpreter" ] || exit 2
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/simple-interpreter-product.XXXXXX")
-trap 'rm -rf -- "$tmp"' EXIT HUP INT TERM
+if [ "$#" -eq 2 ]; then
+  case $2 in /*|[A-Za-z]:/*) ;; *) echo 'evidence directory must be absolute' >&2; exit 2 ;; esac
+  [ ! -e "$2" ] && [ ! -L "$2" ] || { echo 'evidence directory already exists; retain prior evidence' >&2; exit 2; }
+  mkdir -p "$(dirname "$2")"
+  mkdir "$2"
+  tmp=$(cd "$2" && pwd -P)
+  # Retained mode intentionally keeps raw stdout/stderr and source fixtures on
+  # success and failure. CI chooses a checkout-local directory for admission.
+else
+  tmp_parent=$(cd "${TMPDIR:-/tmp}" && pwd -P)
+  tmp=$(mktemp -d "$tmp_parent/simple-interpreter-product.XXXXXX")
+  tmp=$(cd "$tmp" && pwd -P)
+  case "$tmp" in "$tmp_parent"/simple-interpreter-product.*) ;; *) echo 'unsafe fixture cleanup path' >&2; exit 2 ;; esac
+  [ "$(dirname "$tmp")" = "$tmp_parent" ] || exit 2
+  trap 'rm -rf -- "$tmp"' EXIT HUP INT TERM
+fi
 cat > "$tmp/program.spl" <<'SPL'
 fn main() -> i64:
     print "canonical interpreter product"
     0
 SPL
 printf 'fn broken(\n' > "$tmp/broken.spl"
+program=$tmp/program.spl
+broken=$tmp/broken.spl
+case $(uname -s) in
+  MINGW*|MSYS*|CYGWIN*)
+    interpreter=$(cygpath -am "$interpreter")
+    program=$(cygpath -am "$program")
+    broken=$(cygpath -am "$broken")
+    ;;
+esac
 # The product must use itself even if the caller inherited a bootstrap override.
 SIMPLE_BOOTSTRAP_DRIVER="$tmp/forbidden-missing-seed" SIMPLE_EXECUTION_MODE_RECEIPT=1 \
-  "$interpreter" "$tmp/program.spl" > "$tmp/stdout" 2> "$tmp/stderr"
+  "$interpreter" "$program" > "$tmp/stdout" 2> "$tmp/stderr"
 tr -d '\r' < "$tmp/stdout" > "$tmp/normalized"
-grep -qx 'canonical interpreter product' "$tmp/normalized"
+printf 'canonical interpreter product\n' > "$tmp/expected.stdout"
+cmp -s "$tmp/expected.stdout" "$tmp/normalized"
 grep -q 'simple_execution_mode_v1 requested=interpreter actual=interpreter fallback=false' "$tmp/stderr"
 # Backend/JIT options must not turn this product into a JIT or compile entry.
-SIMPLE_EXECUTION_MODE_RECEIPT=1 "$interpreter" "$tmp/program.spl" --backend=llvm --jit-threshold=1 \
+SIMPLE_EXECUTION_MODE_RECEIPT=1 "$interpreter" "$program" --backend=llvm --jit-threshold=1 \
   > "$tmp/forced.stdout" 2> "$tmp/forced.stderr"
+tr -d '\r' < "$tmp/forced.stdout" > "$tmp/forced.normalized"
+cmp -s "$tmp/expected.stdout" "$tmp/forced.normalized"
 grep -q 'simple_execution_mode_v1 requested=interpreter actual=interpreter fallback=false' "$tmp/forced.stderr"
+conflict_index=0
 for command in --compile compile build native-build; do
   code=0
-  "$interpreter" "$command" "$tmp/program.spl" > "$tmp/conflict.stdout" 2> "$tmp/conflict.stderr" || code=$?
+  "$interpreter" "$command" "$program" > "$tmp/conflict-$conflict_index.stdout" 2> "$tmp/conflict-$conflict_index.stderr" || code=$?
   [ "$code" -eq 2 ] || { echo "FAIL: compilation conflict $command returned $code" >&2; exit 1; }
+  conflict_index=$((conflict_index + 1))
 done
 code=0
-"$interpreter" "$tmp/broken.spl" > "$tmp/error.stdout" 2> "$tmp/error.stderr" || code=$?
-[ "$code" -ne 0 ] || { echo 'FAIL: parser error was reported as success' >&2; exit 1; }
+"$interpreter" "$broken" > "$tmp/error.stdout" 2> "$tmp/error.stderr" || code=$?
+# cli_report_interpret_result(ParseError) emits this diagnostic and returns 1.
+# Native crashes, signals and timeout statuses are not parser-error evidence.
+[ "$code" -eq 1 ] || { echo "FAIL: parser error returned unexpected status $code" >&2; exit 1; }
+grep -Fq "Parse error in $broken:" "$tmp/error.stderr"
 "$interpreter" --help > "$tmp/help.stdout" 2> "$tmp/help.stderr"
+tr -d '\r' < "$tmp/help.stdout" > "$tmp/help.normalized"
+grep -Eq '^Simple Language v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.-]+)?$' "$tmp/help.normalized"
+grep -qx 'Usage:' "$tmp/help.normalized"
+grep -Fq 'Run source file' "$tmp/help.normalized"
 "$interpreter" --version > "$tmp/version.stdout" 2> "$tmp/version.stderr"
+tr -d '\r' < "$tmp/version.stdout" > "$tmp/version.normalized"
+grep -Eq '^Simple v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.-]+)?$' "$tmp/version.normalized"
 echo 'PASS: canonical interpreter product mode, conflicts, errors and CLI surface'

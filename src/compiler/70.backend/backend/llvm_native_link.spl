@@ -7,7 +7,7 @@ use compiler.backend.llvm_native_link_hosted_support.{NativeLinkOptions, hosted_
 use compiler.backend.llvm_native_link_orchestrator.{link_llvm_native_with_receipt_v2 as orchestrator_link_with_receipt_v2}
 use compiler.backend.simpleos_native_symbols.{is_simpleos_x86_64_target, is_simpleos_arm64_target, is_simpleos_riscv64_target, is_simpleos_riscv32_target, is_simpleos_riscv32_link_for_target, simpleos_x86_64_user_link_inputs, is_simpleos_x86_64_link, is_simpleos_arm64_link, is_simpleos_riscv64_link, is_simpleos_riscv32_link}
 use compiler.backend.simpleos_native_trivial_body.{simpleos_body_is_trivial_constant, simpleos_trivial_body_rt_symbols}
-use compiler.backend.simpleos_native_guards.{simpleos_check_no_forbidden_allocators, simpleos_check_no_fabricated_rt_stubs}
+use compiler.backend.simpleos_native_guards.{simpleos_check_no_forbidden_allocators, simpleos_check_no_fabricated_rt_stubs, simpleos_elf_weak_empty_names_v1}
 use compiler.backend.simpleos_native_linkers.{link_simpleos_x86_64_external}
 use compiler.backend.llvm_capability.{find_nm_portable}
 use compiler.backend.runtime_compiler.{find_c_compiler, _is_msvc_cc}
@@ -120,19 +120,28 @@ pub fn hosted_check_no_fabricated_extern_definitions(user_objects: [text], entry
     val cc = find_c_compiler()
     if cc != "" and _is_msvc_cc(cc):
         return Ok(true)
-    val nm = find_nm_portable()
-    if nm == "":
-        return Ok(true)
     val sizes_meaningful = not is_macos()
+    var nm = ""
+    var nm_probed = false
     var fabricated: [text] = []
     for obj in user_objects:
         if obj == "" or not file_exists(obj):
             continue
-        val (nm_out, nm_err, nm_code) = process_run(nm, ["--defined-only", "-S", obj])
-        if nm_code != 0 or nm_out.trim() == "":
-            continue
-        for name in hosted_nm_fabricated_extern_names(nm_out, sizes_meaningful):
-            fabricated.push("{name} (weak empty definition in {obj})")
+        match simpleos_elf_weak_empty_names_v1(obj):
+            case Some(weak_names):
+                for weak_name in weak_names:
+                    fabricated.push("{weak_name} (weak empty definition in {obj})")
+            case None:
+                if not nm_probed:
+                    nm = find_nm_portable()
+                    nm_probed = true
+                if nm == "":
+                    continue
+                val (nm_out, nm_err, nm_code) = process_run(nm, ["--defined-only", "-S", obj])
+                if nm_code != 0 or nm_out.trim() == "":
+                    continue
+                for name in hosted_nm_fabricated_extern_names(nm_out, sizes_meaningful):
+                    fabricated.push("{name} (weak empty definition in {obj})")
     if fabricated.len() == 0:
         return Ok(true)
     fabricated.sort()

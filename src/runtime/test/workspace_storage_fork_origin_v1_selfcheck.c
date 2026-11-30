@@ -1,4 +1,4 @@
-/* AUTHORED_UNRUN: actual shared-owner origin fence, no XFS success injection.
+/* Shared-owner origin fence, no XFS success injection.
  * Compile this TU against real Core-C with
  * -Wl,--wrap=rt_string_new -Wl,--wrap=stat. The owner
  * source is included verbatim with exported symbol aliases solely to expose its

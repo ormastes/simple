@@ -40,6 +40,7 @@ use std.gpu.engine2d.backend_baremetal.{BaremetalBackend}
 use std.gpu.engine2d.backend_virtio_gpu.{VirtioGpuBackend}
 use std.gpu.engine2d.backend_cpu.{CpuBackend}
 use std.gpu.engine2d.backend_cuda.{CudaBackend}
+use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend, probe_cuda_vulkan_2d}
 use std.gc_async_mut.gpu.engine2d.backend_cuda_ext
 use std.gpu.engine2d.backend_cuda_font_ptx.{FONT_ATLAS_COMPOSITE_CUDA_PTX_SHA256, FONT_ATLAS_COMPOSITE_CUDA_PROGRAM_VERSION, FONT_ATLAS_COMPOSITE_CUDA_SEMANTICS_VERSION, cuda_font_atlas_composite_ptx, cuda_font_atlas_composite_ptx_trusted}
 use std.gc_async_mut.gpu.engine2d.cuda_session.{CUDA_FONT_PTX_MAX_BYTES}
@@ -214,7 +215,8 @@ pub fn engine2d_shutdown_has_typed_route(selected_name: text) -> bool:
     dispatch, which dies under the Cranelift JIT when the trait impl's vtable
     is missing from the unit (see probe_backend_viable)."""
     (selected_name == "vulkan" or selected_name == "vulkan-poisoned-software"
-        or selected_name == "cuda" or selected_name == "metal"
+        or selected_name == "cuda" or selected_name == "cuda_vulkan"
+        or selected_name == "metal"
         or selected_name == "opencl" or selected_name == "rocm"
         or selected_name == "software")
 
@@ -372,6 +374,36 @@ fn engine2d_lcd_quad_composite(atlas_pixels: [u32], atlas_width: i32, atlas_x: i
     if not has_lcd:
         return []
     out
+
+# The part of `quad` (drawn at origin x, y) inside a surface_w x surface_h
+# surface, with its atlas origin moved by the same amount. A quad with no
+# part inside comes back 0 wide, which every draw path skips.
+fn engine2d_font_quad_clip_to_surface(quad: FontRenderQuad, x: i32, y: i32,
+                                      surface_w: i32, surface_h: i32) -> FontRenderQuad:
+    val x0 = x.to_i64() + quad.dst_x.to_i64()
+    val y0 = y.to_i64() + quad.dst_y.to_i64()
+    val x1 = x0 + quad.width.to_i64()
+    val y1 = y0 + quad.height.to_i64()
+    if quad.width <= 0 or quad.height <= 0 or
+            (x0 >= 0 and y0 >= 0 and x1 <= surface_w.to_i64() and y1 <= surface_h.to_i64()):
+        return quad
+    val cx0 = if x0 < 0: 0 else: x0
+    val cy0 = if y0 < 0: 0 else: y0
+    val cx1 = if x1 > surface_w.to_i64(): surface_w.to_i64() else: x1
+    val cy1 = if y1 > surface_h.to_i64(): surface_h.to_i64() else: y1
+    val w = if cx1 > cx0 and cy1 > cy0: cx1 - cx0 else: 0
+    val h = if w > 0: cy1 - cy0 else: 0
+    FontRenderQuad(
+        codepoint: quad.codepoint,
+        byte_offset: quad.byte_offset,
+        dst_x: (quad.dst_x.to_i64() + cx0 - x0) as i32,
+        dst_y: (quad.dst_y.to_i64() + cy0 - y0) as i32,
+        width: w as i32,
+        height: h as i32,
+        atlas_x: (quad.atlas_x.to_i64() + cx0 - x0) as i32,
+        atlas_y: (quad.atlas_y.to_i64() + cy0 - y0) as i32,
+        color: quad.color,
+        cluster: quad.cluster)
 
 fn engine2d_font_atlas_subrect_pixels(atlas_pixels: [u32], atlas_width: i32, atlas_height: i32,
                                       atlas_x: i32, atlas_y: i32, width: i32, height: i32,
@@ -1324,6 +1356,7 @@ class Engine2D with DrawIrRenderTarget:
     baremetal_backend: BaremetalBackend?
     virtio_gpu_backend: VirtioGpuBackend?
     cuda_backend: CudaBackend? = None
+    cuda_vulkan_backend: CudaVulkanBackend? = None
     vulkan_backend: VulkanBackend? = None
     vulkan_font_state_unknown: bool = false
     last_vulkan_font_evidence: VulkanFontCompositeEvidence? = None
@@ -1811,13 +1844,33 @@ class Engine2D with DrawIrRenderTarget:
         if requested_backend == "cuda":
             var cuda = CudaBackend.create()
             if cuda.init(width, height):
-                var engine = Engine2D(backend: cuda, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, cuda_backend: cuda, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "cuda")
+                var engine = Engine2D(backend: cuda, capability: backend_capability_default(), baremetal_backend: None, virtio_gpu_backend: None, cuda_backend: cuda, cuda_vulkan_backend: None, font_owner: Engine2DFontOwner.new(), w: width, h: height, pacing: make_frame_pacing_counters(), selected_backend_name: "cuda")
                 engine.install_pinned_cuda_font_artifact()
                 return Ok(engine)
 
+        if requested_backend == "cuda_vulkan":
+            var cv = CudaVulkanBackend.create()
+            if cv.init(width, height):
+                return Ok(Engine2D(
+                    backend: cv, capability: backend_capability_default(),
+                    baremetal_backend: None, virtio_gpu_backend: None,
+                    cuda_backend: None, cuda_vulkan_backend: Some(cv),
+                    vulkan_backend: None,
+                    vulkan_font_state_unknown: false,
+                    last_vulkan_font_evidence: None, metal_backend: None,
+                    opencl_backend: None, rocm_backend: None,
+                    software_backend: None, font_owner: Engine2DFontOwner.new(),
+                    last_font_execution_attempts: [],
+                    last_font_execution_target: "",
+                    w: width, h: height,
+                    pacing: make_frame_pacing_counters(),
+                    selected_backend_name: "cuda_vulkan"))
+            if cv.last_error != "":
+                return Err("backend unavailable: cuda_vulkan: " + cv.last_error)
+
         if requested_backend == "vulkan":
             var vulkan = VulkanBackend.create()
-            if vulkan.init(width, height):
+            if vulkan.init_shared(width, height):
                 vulkan.enable_frame_batching()
                 return Ok(Engine2D(
                     backend: vulkan, capability: backend_capability_default(),
@@ -1832,6 +1885,8 @@ class Engine2D with DrawIrRenderTarget:
                     w: width, h: height,
                     pacing: make_frame_pacing_counters(),
                     selected_backend_name: "vulkan"))
+            if vulkan.last_error != "":
+                return Err("backend unavailable: vulkan: " + vulkan.last_error)
 
         if requested_backend == "directx":
             var directx = DirectXBackend.create()
@@ -1937,10 +1992,33 @@ class Engine2D with DrawIrRenderTarget:
 
         Err("backend unavailable: " + requested_backend)
 
+    static fn create_cuda_vulkan_backend(width: i32, height: i32) -> Result<Engine2D, text>:
+        """Create hybrid CUDA + Vulkan zero-copy interop backend sharing process-global sessions."""
+        Engine2D.create_requested_backend(width, height, "cuda_vulkan")
+
     static fn create_vulkan_backend(width: i32, height: i32) -> Result<Engine2D, text>:
         """Create canonical Vulkan without retaining unrelated backend factories."""
         var vulkan = VulkanBackend.create()
         if vulkan.init(width, height):
+            vulkan.enable_frame_batching()
+            return Ok(Engine2D(
+                backend: vulkan, capability: backend_capability_default(),
+                baremetal_backend: None, virtio_gpu_backend: None,
+                cuda_backend: None, vulkan_backend: Some(vulkan),
+                vulkan_font_state_unknown: false,
+                last_vulkan_font_evidence: None, metal_backend: None,
+                opencl_backend: None, rocm_backend: None,
+                software_backend: None, font_owner: Engine2DFontOwner.new(),
+                last_font_execution_attempts: [],
+                last_font_execution_target: "",
+                w: width, h: height, pacing: make_frame_pacing_counters(),
+                selected_backend_name: "vulkan"))
+        Err("backend unavailable: vulkan")
+
+    static fn create_vulkan_backend_shared(width: i32, height: i32) -> Result<Engine2D, text>:
+        """Create canonical Vulkan sharing the process-global VulkanSession cache."""
+        var vulkan = VulkanBackend.create()
+        if vulkan.init_shared(width, height):
             vulkan.enable_frame_batching()
             return Ok(Engine2D(
                 backend: vulkan, capability: backend_capability_default(),
@@ -2100,9 +2178,12 @@ class Engine2D with DrawIrRenderTarget:
                 return probe
             return b.last_probe
 
+        if requested_backend == "cuda_vulkan":
+            return probe_cuda_vulkan_2d()
+
         if requested_backend == "vulkan":
             var b = VulkanBackend.create()
-            if b.init(width, height):
+            if b.init_shared(width, height):
                 b.shutdown()
                 return BackendProbeResult.success("vulkan", "Vulkan initialized")
             if b.last_error != "":
@@ -2347,7 +2428,7 @@ class Engine2D with DrawIrRenderTarget:
         b.present()
         val rb = b.read_pixels_with_source()
         engine.shutdown()
-        if rb.source != "device_readback" and rb.source != "host_cache_after_device_present":
+        if rb.source != "device_readback" and rb.source != "host_cache_after_device_present" and rb.source != "host_cache_after_device_copy":
             return BackendProbeResult.failed(canon, "readback_unproven source=" + rb.source)
         if rb.backend_handle <= 0 and rb.device_identity <= 0:
             return BackendProbeResult.failed(canon, "readback_unproven handle=0 source=" + rb.source)
@@ -2590,8 +2671,8 @@ class Engine2D with DrawIrRenderTarget:
         The image twin of `vulkan_rect_upload_evidence`, and for the same
         reason: the typed `[u32]` lane and the packed byte lane must produce
         byte-identical device memory, so pixels cannot witness which one ran.
-        `"u32 reason=typed-requested"` only when `SIMPLE_VK_IMAGE_UPLOAD=u32`
-        was set and the runtime accepted the words; `"bytes reason=..."`
+        `"u32 reason=typed-requested"` by default (unless `SIMPLE_VK_IMAGE_UPLOAD=bytes`)
+        when the runtime accepted the words; `"bytes reason=..."`
         otherwise, naming whether the typed lane was not requested or declined.
         """
         "{vulkan_image_upload_last_mode()} reason={vulkan_image_upload_last_reason()}"
@@ -3021,7 +3102,11 @@ class Engine2D with DrawIrRenderTarget:
         val memo_ok = self._glyph_quad_memo_eligible()
         val lcd_active = self._lcd_text_active()
         while quad_index < batch.quads.len():
-            val quad = batch.quads[quad_index]
+            # Clipped to the surface: the off-surface part of a quad would read
+            # back as 0x00000000, look translucent and push the whole glyph off
+            # the LCD composite to gray (html.html's bottom row, 107 px vs
+            # Chrome; engine_lcd_text_surface_edge_spec).
+            val quad = engine2d_font_quad_clip_to_surface(batch.quads[quad_index], x, y, self.w, self.h)
             # See doc/08_tracking/bug/font_render_batch_transform_identity_default_not_applied_2026-07-19.md
             # (BLOCKER B): the Option<i32>-returning font_destination_origin(...).?
             # round-trip decoded to a CONSTANT (1, 1) for every quad of every
@@ -3113,7 +3198,7 @@ class Engine2D with DrawIrRenderTarget:
         if not self.lcd_text:
             return false
         val name = self.selected_backend_name
-        name == "cpu" or name == "cpu_simd" or name == "software" or name == "vulkan"
+        name == "cpu" or name == "cpu_simd" or name == "software" or name == "vulkan" or name == "cuda_vulkan"
 
     me _font_batch_receipt(source: text, content_count: i64):
         """Print only when a staged batch lost its payload (see _font_batch_receipt_count)."""
@@ -3338,6 +3423,16 @@ class Engine2D with DrawIrRenderTarget:
                         self.last_vulkan_font_evidence = evidence
                         quad_index = 0
                         continue
+                    if engine2d_vulkan_font_batch_admits(evidence.status,
+                                evidence.quad_count, evidence.dispatch_count, batch.quads.len()):
+                        quad_index = batch.quads.len()
+                        winner = "vulkan"
+                elif val Some(cv) = self.cuda_vulkan_backend:
+                    self.font_backend_dispatches = self.font_backend_dispatches + 1
+                    var evidence = cv.composite_font_batch(x, y, batch)
+                    self.last_vulkan_font_evidence = evidence
+                    self.cuda_vulkan_backend = Some(cv)
+                    attempts.push("cuda_vulkan:" + evidence.reason)
                     if engine2d_vulkan_font_batch_admits(evidence.status,
                                 evidence.quad_count, evidence.dispatch_count, batch.quads.len()):
                         quad_index = batch.quads.len()
@@ -5109,6 +5204,11 @@ class Engine2D with DrawIrRenderTarget:
         if self.selected_backend_name == "cuda":
             if val Some(cuda) = self.cuda_backend:
                 cuda.shutdown()
+                return
+        if self.selected_backend_name == "cuda_vulkan":
+            if val Some(cv) = self.cuda_vulkan_backend:
+                cv.shutdown()
+                self.cuda_vulkan_backend = None
                 return
         if self.selected_backend_name == "metal":
             if val Some(metal) = self.metal_backend:

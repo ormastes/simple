@@ -82,7 +82,9 @@ static int bridge_request_decode(const uint8_t *p, int64_t length,
         bridge_read_u32(p + 8) != SIMPLE_BACKEND_PLUGIN_ABI_V1) return 0;
     uint32_t role = bridge_read_u32(p + 12);
     uint64_t caps = bridge_read_u32(p + 16) | ((uint64_t)bridge_read_u32(p + 20) << 32);
-    if ((role != 1 && role != 2) || (caps & ~UINT64_C(63))) return 0;
+    if ((role != 1 && role != 2) ||
+        (caps & ~(UINT64_C(63) | SIMPLE_BACKEND_CAP_SOURCE_EMIT_V1 |
+                  SIMPLE_BACKEND_CAP_GPU_EMIT_V1))) return 0;
     simple_backend_slice_v1 fields[6];
     size_t offset = SIMPLE_BACKEND_REQUEST_HEADER_SIZE_V1, total = (size_t)length;
     for (size_t field = 0; field < 6; ++field) {

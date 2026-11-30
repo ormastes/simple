@@ -1,0 +1,1127 @@
+# @req REQ-SSPEC-COMPILER
+"""
+## Purpose and audience
+
+Purpose: pin the behaviour contract of the `needed-instance|` TLDR companion
+section (plan stage S3-F2, the consumer half of generic-instance
+traceability). A module's section lists its DIRECT generic needs: one row per
+distinct concrete key, each row carrying every origin (module, span, cause,
+admission) that asked for it, the replay data an instance task needs to start
+(template module and symbol, constraint root, profile digest, active guard
+root), and a completeness state. Needs reached only through a template's open
+needs are not stored here. The producer that turns generic uses into rows,
+`produce_needed_instance_set_v1`, lives in
+`compiler.types.generic_subst.generic_concrete_view_v1` and is specified in
+`test/01_unit/compiler/30.types/generic_subst/generic_concrete_view_v1_spec.spl`;
+this spec builds rows directly.
+
+Audience: compiler-cache maintainers who consume the section to decide which
+instances a module needs, and reviewers of two owner rules: `any` exists only
+in unsafe and script code, and a build that needs code from an incomplete set
+fails closed.
+
+Scope: the row and origin rules, the canonical set (merge, sort, collision),
+the two digests (invalidation digest versus section seal), the sealed wire
+codec with its 16 MiB bound, and the companion entry lookup.
+
+Assumptions: spans and causes are validated by the leaf module
+`generic_open_need_v1`, as are type-key shape and the admission texts; a row's
+concrete key is the `concrete_tldr_key_v1` of its template id, args id and
+three roots.
+
+Limitations: evidence is Rust-seed interpreter runs only; no native or
+self-hosted run exists for this module yet.
+
+Verification and troubleshooting: run this spec with the seed's `test`
+command. A failing wire-literal scenario means the documented layout
+`<seal> <magic> <state> <digest> <row>*` (eleven-frame v2 row, five-frame origin)
+changed, which invalidates every stored companion. The byte-bound scenarios
+build a 16 MiB text and take a noticeable share of the run.
+
+**Research:** doc/01_research/compiler/compile_speed/mono_instance_census_2026-10-19.md (instance census this stage serves)
+**Architecture:** doc/04_architecture/generic_rr_hir_variant_obj.md (generic template facets and instance objects)
+**Plan:** doc/03_plan/language/type_system/no_any_inference_plan.md (table S3-F0..F10, row S3-F2)
+**Design:** doc/05_design/compiler/cache/generic_instance_tldr_trace.md (sections 3, 4, 5, 9, 14)
+
+| Requirement | Source sentence |
+|---|---|
+| REQ-NI-1 | plan S3-F2: module B using `Box<i64>` twice and `Box<text>` once writes two rows with three origins (row level here) |
+| REQ-NI-2 | plan S3-F2: an unresolved use marks the set incomplete, and the state survives the wire |
+| REQ-NI-3 | design 4: moving or re-tracing a use does not change the invalidation digest |
+| REQ-NI-4 | design 4: a damaged or non-canonical section is a miss, never an empty set |
+| REQ-NI-5 | owner rule: `any` only in unsafe and script code, refused at encode and at decode |
+| REQ-NI-6 | design 4: a row carries what a replay needs, and that data is part of the row identity |
+| REQ-NI-7 | design 9: a section is at most 16 MiB, seal included, on encode and on decode; decode checks before any frame is read |
+| REQ-NI-8 | design 4: the args id is recomputed from the stored parameter kinds and argument keys, and every root is an admissible digest |
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:cache
+# @tag:generics
+
+use std.spec.*
+use std.spec.step
+use std.common.crypto.sha256.{sha256_text}
+use compiler.common.cache_contract.generic_tldr_view_v1.{concrete_tldr_key_v1, generic_args_id_v1}
+use compiler.common.cache_contract.generic_open_need_v1.*
+use compiler.common.cache_contract.needed_instance_v1.*
+use compiler.common.cache_contract.hash_algorithm_registry_v1.{HASH_ALGO_SHA256_V1,
+    digest_v1_new, digest_v1_text}
+
+# ----------------------------------------------------------------------------
+# Fixtures
+# ----------------------------------------------------------------------------
+
+val NO_ROWS = 0
+val ONE_ROW = 1
+val TWO_ROWS = 2
+val ONE_ORIGIN = 1
+val TWO_ORIGINS = 2
+val THREE_ORIGINS = 3
+val MODULE_B = "pkg.b"
+val FIRST_I64_USE_AT = 10
+val TEXT_USE_AT = 20
+val SECOND_I64_USE_AT = 30
+val USE_WIDTH = 3
+
+val TEMPLATE_MODULE = "pkg.a"
+val TEMPLATE_SYMBOL = "pkg.a.Box"
+val TYPE = "type"
+val CONST = "const"
+
+# An algorithm-tagged sha256 digest text, the form every root takes.
+fn root_of(seed: text) -> text:
+    match digest_v1_new(HASH_ALGO_SHA256_V1, sha256_text(seed)):
+        case Some(d): digest_v1_text(d)
+        case None: ""
+
+val CONSTRAINT_ROOT = root_of("constraint")
+val PROFILE = root_of("profile")
+val GUARD = root_of("guard")
+
+val I64_KEY = "c3:i64"
+val TEXT_KEY = "c4:text"
+val ARRAY_I64_KEY = "a5:Arrayl1:c3:i64"
+val ANY_KEY = "c3:Any"
+val SAFE = GenericNeedAdmissionV1.Safe
+val UNSAFE = GenericNeedAdmissionV1.Unsafe
+val SCRIPT = GenericNeedAdmissionV1.Script
+
+val OWNER_TEXT = "needed instance template module does not own the template symbol"
+val KEY_MISMATCH_TEXT = "needed instance key does not describe its template, arguments and roots"
+val ARGS_TEXT = "needed instance args id does not describe its kinds and argument keys"
+val DEPTH_TEXT = "argument key nests deeper than the instantiation depth limit"
+val BOUND_TEXT = "needed-instance byte bound exceeded"
+val ANY_SAFE_TEXT = "`any` argument from a safe origin"
+val NOT_CLOSED_TEXT = "argument key is not closed"
+val NOT_A_KEY_TEXT = "argument key is not a type key"
+val CANONICAL_TEXT = "needed-instance section is not in canonical form"
+val FRAME_TEXT = "frame header has no ':'"
+
+fn span(a: i64, b: i64) -> GenericNeedSpanV1:
+    GenericNeedSpanV1(start: GenericSourceOffsetV1(value: a), end: GenericSourceOffsetV1(value: b))
+
+fn org_as(module_id: text, a: i64, b: i64, cause: text, admission: GenericNeedAdmissionV1) -> NeededInstanceOriginV1:
+    NeededInstanceOriginV1(module_id: module_id, span: span(a, b), cause: cause, admission: admission)
+
+fn org(module_id: text, a: i64, b: i64, cause: text) -> NeededInstanceOriginV1:
+    org_as(module_id, a, b, cause, SAFE)
+
+fn use_at(a: i64) -> NeededInstanceOriginV1:
+    org(MODULE_B, a, a + USE_WIDTH, "construct")
+
+# A row whose args id and key are computed from its own kinds, keys and roots.
+fn row_full(template_id: text, kinds: [text], template_module: text, template_symbol: text,
+        constraint_root: text, profile_digest: text, guard_root: text, arg_keys: [text],
+        origins: [NeededInstanceOriginV1]) -> NeededInstanceV1:
+    val args_id = generic_args_id_v1(kinds, arg_keys)
+    NeededInstanceV1(concrete_key: concrete_tldr_key_v1(template_id, args_id, constraint_root, profile_digest, guard_root),
+        template_id: template_id, args_id: args_id, template_module: template_module,
+        template_symbol: template_symbol, constraint_root: constraint_root, profile_digest: profile_digest,
+        active_guard_root: guard_root, param_kinds: kinds, arg_keys: arg_keys, origins: origins)
+
+fn type_kinds(arg_keys: [text]) -> [text]:
+    var kinds: [text] = []
+    for _k in arg_keys:
+        kinds = kinds.push(TYPE)
+    kinds
+
+fn mkrow(template_id: text, arg_keys: [text], origins: [NeededInstanceOriginV1]) -> NeededInstanceV1:
+    row_full(template_id, type_kinds(arg_keys), TEMPLATE_MODULE, TEMPLATE_SYMBOL, CONSTRAINT_ROOT, PROFILE, GUARD,
+        arg_keys, origins)
+
+fn good_row() -> NeededInstanceV1:
+    mkrow("t1", [I64_KEY], [org(MODULE_B, 1, 2, "call")])
+
+fn simple_row(name: text, origin: NeededInstanceOriginV1) -> NeededInstanceV1:
+    mkrow("t-" + name, [I64_KEY], [origin])
+
+fn box_row(arg_key: text, origin: NeededInstanceOriginV1) -> NeededInstanceV1:
+    mkrow("t-box", [arg_key], [origin])
+
+fn box_key(arg_key: text) -> text:
+    concrete_tldr_key_v1("t-box", generic_args_id_v1([TYPE], [arg_key]), CONSTRAINT_ROOT, PROFILE, GUARD)
+
+# A key nested `depth` applications deep around i64: `F<F<...<i64>...>>`.
+fn nested_key(depth: i64) -> text:
+    var prefix: [text] = []
+    var i = 0
+    while i < depth:
+        prefix = prefix.push("a1:Fl1:")
+        i = i + 1
+    prefix.join("") + I64_KEY
+
+fn rows_with_key(set: NeededInstanceSetV1, key: text) -> [NeededInstanceV1]:
+    var found: [NeededInstanceV1] = []
+    for r in set.rows:
+        if r.concrete_key == key:
+            found = found.push(r)
+    found
+
+fn is_complete(set: NeededInstanceSetV1) -> bool:
+    set.completeness == NeededInstanceCompletenessV1.Complete
+
+fn is_incomplete(set: NeededInstanceSetV1) -> bool:
+    set.completeness == NeededInstanceCompletenessV1.Incomplete
+
+fn built(rows: [NeededInstanceV1]) -> NeededInstanceSetV1:
+    build_needed_instance_set_v1(rows, NeededInstanceCompletenessV1.Complete).unwrap()
+
+fn wire_of(set: NeededInstanceSetV1) -> text:
+    needed_instance_section_encode_v1(set).unwrap()
+
+fn check_error(r: NeededInstanceV1) -> text:
+    val checked = needed_instance_row_check_v1(r)
+    if checked.is_ok():
+        return "accepted unexpectedly"
+    checked.unwrap_err()
+
+fn build_error(rows: [NeededInstanceV1]) -> text:
+    val r = build_needed_instance_set_v1(rows, NeededInstanceCompletenessV1.Complete)
+    if r.is_ok():
+        return "built unexpectedly"
+    r.unwrap_err()
+
+fn decode_error(data: text) -> text:
+    val r = needed_instance_section_decode_v1(data)
+    if r.is_ok():
+        return "decoded unexpectedly"
+    r.unwrap_err()
+
+# Hand-sealing, exactly as the module documents: <seal> <magic> <state> <digest> <row>*
+fn sealed(values: [text]) -> text:
+    val body = generic_need_frames_v1(values)
+    generic_need_frames_v1([sha256_text(body)]) + body
+
+fn good_origin_values() -> [text]:
+    ["pkg.b", "1", "2", "call", "safe"]
+
+fn good_origin_blob() -> text:
+    generic_need_frames_v1(good_origin_values())
+
+fn row_values(key: text, keys_frame: text, origins_frame: text) -> [text]:
+    val g = good_row()
+    [key, g.template_id, g.args_id, TEMPLATE_MODULE, TEMPLATE_SYMBOL, CONSTRAINT_ROOT, PROFILE, GUARD,
+        generic_need_frames_v1([TYPE]), keys_frame, origins_frame]
+
+fn good_row_values() -> [text]:
+    row_values(good_row().concrete_key, generic_need_frames_v1([I64_KEY]), generic_need_frames_v1([good_origin_blob()]))
+
+fn foreign_symbol_values(module: text, symbol: text) -> [text]:
+    val v = good_row_values()
+    [v[0], v[1], v[2], module, symbol, v[5], v[6], v[7], v[8], v[9], v[10]]
+
+fn foreign_row(module: text, symbol: text) -> NeededInstanceV1:
+    row_full("t1", [TYPE], module, symbol, CONSTRAINT_ROOT, PROFILE, GUARD, [I64_KEY], [org(MODULE_B, 1, 2, "call")])
+
+fn good_digest() -> text:
+    built([good_row()]).digest
+
+fn tampered_values(values: [text]) -> text:
+    sealed([NEEDED_INSTANCE_SECTION_MAGIC_V2, "complete", good_digest(), generic_need_frames_v1(values)])
+
+fn tampered(keys_frame: text, origins_frame: text) -> text:
+    tampered_values(row_values(good_row().concrete_key, keys_frame, origins_frame))
+
+fn tampered_origin(origin_values: [text]) -> text:
+    tampered(generic_need_frames_v1([I64_KEY]), generic_need_frames_v1([generic_need_frames_v1(origin_values)]))
+
+# Row blob of a decoded row, built with the module's documented layout.
+fn blob_of(r: NeededInstanceV1) -> text:
+    var origins: [text] = []
+    for o in r.origins:
+        origins = origins.push(generic_need_frames_v1([o.module_id] + generic_need_span_values_v1(o.span) +
+            [o.cause, generic_need_admission_text_v1(o.admission)]))
+    generic_need_frames_v1([r.concrete_key, r.template_id, r.args_id, r.template_module, r.template_symbol,
+        r.constraint_root, r.profile_digest, r.active_guard_root, generic_need_frames_v1(r.param_kinds),
+        generic_need_frames_v1(r.arg_keys), generic_need_frames_v1(origins)])
+
+fn flip_digit(c: text) -> text:
+    if c == "0":
+        return "1"
+    "0"
+
+fn filler_of_bound() -> text:
+    # Doubling reaches exactly NEEDED_INSTANCE_SECTION_MAX_BYTES (a power of two) bytes.
+    var s = "x"
+    while s.byte_len() < NEEDED_INSTANCE_SECTION_MAX_BYTES:
+        s = s + s
+    s
+
+# One row whose only argument key is a constant named by `name_len` filler bytes.
+fn long_key_row(name_len: i64) -> NeededInstanceV1:
+    mkrow("t1", ["c{name_len}:" + filler_of_bound().substring(0, name_len)], [use_at(1)])
+
+# ----------------------------------------------------------------------------
+# Specification
+# ----------------------------------------------------------------------------
+
+describe "needed-instance companion section (plan S3-F2)":
+
+    context "acceptance: module B asks for Box<i64> twice and Box<text> once":
+        it "writes two rows holding three origins and round-trips through the companion":
+            # @req REQ-NI-1 REQ-SSPEC-COMPILER
+            # @capture(exec): rows, origins, digest and companion bytes of module B before and after decoding
+            step("module B asks for Box<i64> at two places and Box<text> at one")
+            val set = built([
+                box_row(I64_KEY, use_at(FIRST_I64_USE_AT)),
+                box_row(TEXT_KEY, use_at(TEXT_USE_AT)),
+                box_row(I64_KEY, use_at(SECOND_I64_USE_AT))])
+
+            step("two rows come out, sorted by concrete key")
+            val key_i64 = box_key(I64_KEY)
+            val key_text = box_key(TEXT_KEY)
+            expect(is_complete(set)).to_equal(true)
+            expect(set.rows.len()).to_equal(TWO_ROWS)
+            expect(set.rows[0].concrete_key < set.rows[1].concrete_key).to_equal(true)
+            expect(rows_with_key(set, key_i64).len()).to_equal(ONE_ROW)
+            expect(rows_with_key(set, key_text).len()).to_equal(ONE_ROW)
+
+            step("Box<i64> keeps both origins sorted by span, Box<text> keeps one")
+            val i64_row = rows_with_key(set, key_i64)[0]
+            val text_row = rows_with_key(set, key_text)[0]
+            expect(i64_row.origins.len()).to_equal(TWO_ORIGINS)
+            expect(i64_row.origins[0].span.start.value).to_equal(FIRST_I64_USE_AT)
+            expect(i64_row.origins[1].span.start.value).to_equal(SECOND_I64_USE_AT)
+            expect(i64_row.origins[0].module_id).to_equal(MODULE_B)
+            expect(text_row.origins.len()).to_equal(ONE_ORIGIN)
+            expect(text_row.origins[0].span.start.value).to_equal(TEXT_USE_AT)
+            expect(i64_row.origins.len() + text_row.origins.len()).to_equal(THREE_ORIGINS)
+            expect(i64_row.template_module).to_equal(TEMPLATE_MODULE)
+            expect(i64_row.template_symbol).to_equal(TEMPLATE_SYMBOL)
+            expect(i64_row.arg_keys[0]).to_equal(I64_KEY)
+
+            step("the companion entry starts with the section prefix")
+            val entry = needed_instance_companion_section_v1(set).unwrap()
+            expect(entry.starts_with("needed-instance|")).to_equal(true)
+
+            step("decoding it among other sections gives the same rows, origins and digest")
+            val back = needed_instance_set_of_companion_v1(["summary|x", entry]).unwrap()
+            expect(back.digest).to_equal(set.digest)
+            expect(is_complete(back)).to_equal(true)
+            expect(back.rows.len()).to_equal(TWO_ROWS)
+            expect(back.rows[0].concrete_key).to_equal(set.rows[0].concrete_key)
+            expect(back.rows[1].concrete_key).to_equal(set.rows[1].concrete_key)
+            val back_i64 = rows_with_key(back, key_i64)[0]
+            expect(back_i64.origins.len()).to_equal(TWO_ORIGINS)
+            expect(back_i64.origins[1].span.end.value).to_equal(SECOND_I64_USE_AT + USE_WIDTH)
+            expect(back_i64.origins[1].cause).to_equal("construct")
+
+            step("decode then encode is byte identical")
+            expect(needed_instance_companion_section_v1(back).unwrap()).to_equal(entry)
+
+    context "completeness is part of the identity":
+        it "complete and incomplete sets with equal rows differ in digest and wire bytes and keep their state":
+            # @req REQ-NI-2
+            # @capture(exec): digests, wire bytes and decoded completeness of the two sets
+            step("build the same row once as complete and once as incomplete")
+            val rows = [good_row()]
+            val complete = build_needed_instance_set_v1(rows, NeededInstanceCompletenessV1.Complete).unwrap()
+            val incomplete = build_needed_instance_set_v1(rows, NeededInstanceCompletenessV1.Incomplete).unwrap()
+            expect(complete.digest == incomplete.digest).to_equal(false)
+            expect(wire_of(complete) == wire_of(incomplete)).to_equal(false)
+            val back = needed_instance_section_decode_v1(wire_of(incomplete)).unwrap()
+            expect(is_incomplete(back)).to_equal(true)
+            expect(back.digest).to_equal(incomplete.digest)
+            val back_complete = needed_instance_section_decode_v1(wire_of(complete)).unwrap()
+            expect(is_complete(back_complete)).to_equal(true)
+
+    context "two digests: invalidation digest versus section seal":
+        it "moving a use, re-tracing it, changing its admission or adding an origin changes the bytes but not the invalidation digest":
+            # @req REQ-NI-3
+            # @capture(exec): invalidation digest and section bytes of each variant against the base
+            step("build the base set and five variants that only change trace data of the origin")
+            val base = built([simple_row("k1", org("pkg.b", 1, 2, "call"))])
+            val moved = built([simple_row("k1", org("pkg.b", 7, 9, "call"))])
+            val retraced = built([simple_row("k1", org("pkg.b", 1, 2, "field"))])
+            val other_module = built([simple_row("k1", org("pkg.c", 1, 2, "call"))])
+            val readmitted = built([simple_row("k1", org_as("pkg.b", 1, 2, "call", UNSAFE))])
+            val second_origin = built([mkrow("t-k1", [I64_KEY],
+                [org("pkg.b", 1, 2, "call"), org("pkg.b", 5, 6, "call")])])
+            expect(moved.digest).to_equal(base.digest)
+            expect(retraced.digest).to_equal(base.digest)
+            expect(other_module.digest).to_equal(base.digest)
+            expect(readmitted.digest).to_equal(base.digest)
+            expect(second_origin.digest).to_equal(base.digest)
+            expect(wire_of(moved) == wire_of(base)).to_equal(false)
+            expect(wire_of(retraced) == wire_of(base)).to_equal(false)
+            expect(wire_of(other_module) == wire_of(base)).to_equal(false)
+            expect(wire_of(readmitted) == wire_of(base)).to_equal(false)
+            expect(wire_of(second_origin) == wire_of(base)).to_equal(false)
+
+        it "a new key or a flipped completeness changes the invalidation digest":
+            # @capture(exec): digest of the extended set and of the flipped set against the base
+            step("add a second key to one set and flip the completeness of another")
+            val base = built([simple_row("k1", org("pkg.b", 1, 2, "call"))])
+            val more = built([simple_row("k1", org("pkg.b", 1, 2, "call")), simple_row("k2", org("pkg.b", 3, 4, "call"))])
+            val flipped = build_needed_instance_set_v1(base.rows, NeededInstanceCompletenessV1.Incomplete).unwrap()
+            expect(more.digest == base.digest).to_equal(false)
+            expect(flipped.digest == base.digest).to_equal(false)
+
+        it "the digest function agrees with the built set":
+            # @capture(exec): digest recomputed from the rows against the stored digest
+            step("recompute the digest from the rows of a built set")
+            val base = built([simple_row("k1", org("pkg.b", 1, 2, "call"))])
+            expect(needed_instance_set_digest_v1(base.rows, NeededInstanceCompletenessV1.Complete)).to_equal(base.digest)
+
+    context "replay data is part of the row identity":
+        it "each of the six replay fields moves the invalidation digest":
+            # @req REQ-NI-6
+            # @capture(exec): digest of a row with one replay field changed against the base row
+            step("build one set per changed field: module (with its own symbol, as the owner rule ties them), symbol, parameter kind, constraint root, profile digest, guard root")
+            val origin = [org("pkg.b", 1, 2, "call")]
+            val other = root_of("other")
+            val base = built([row_full("t1", [TYPE], "pkg.a", "pkg.a.Box", CONSTRAINT_ROOT, PROFILE, GUARD, [I64_KEY], origin)])
+            val other_module = built([row_full("t1", [TYPE], "pkg.z", "pkg.z.Box", CONSTRAINT_ROOT, PROFILE, GUARD, [I64_KEY], origin)])
+            val other_symbol = built([row_full("t1", [TYPE], "pkg.a", "pkg.a.Other", CONSTRAINT_ROOT, PROFILE, GUARD, [I64_KEY], origin)])
+            val other_kind = built([row_full("t1", [CONST], "pkg.a", "pkg.a.Box", CONSTRAINT_ROOT, PROFILE, GUARD, [I64_KEY], origin)])
+            val other_constraint = built([row_full("t1", [TYPE], "pkg.a", "pkg.a.Box", other, PROFILE, GUARD, [I64_KEY], origin)])
+            val other_profile = built([row_full("t1", [TYPE], "pkg.a", "pkg.a.Box", CONSTRAINT_ROOT, other, GUARD, [I64_KEY], origin)])
+            val other_guard = built([row_full("t1", [TYPE], "pkg.a", "pkg.a.Box", CONSTRAINT_ROOT, PROFILE, other, [I64_KEY], origin)])
+            expect(other_module.digest == base.digest).to_equal(false)
+            expect(other_symbol.digest == base.digest).to_equal(false)
+            expect(other_kind.digest == base.digest).to_equal(false)
+            expect(other_constraint.digest == base.digest).to_equal(false)
+            expect(other_profile.digest == base.digest).to_equal(false)
+            expect(other_guard.digest == base.digest).to_equal(false)
+
+        it "the key does not cover module and symbol, so one key with another module collides":
+            # @capture(exec): the error text of the build and the two rows' equal concrete keys
+            step("build module pkg.a with symbol pkg.a.Box and module pkg.b with symbol pkg.b.Box under one key computed from the same template id, args id and roots")
+            val a = good_row()
+            val b = row_full("t1", [TYPE], "pkg.b", "pkg.b.Box", CONSTRAINT_ROOT, PROFILE, GUARD, [I64_KEY], [org(MODULE_B, 1, 2, "call")])
+            expect(a.concrete_key).to_equal(b.concrete_key)
+            expect(build_error([a, b])).to_equal("two needed instances share concrete key " + a.concrete_key)
+
+        it "the same key with another template symbol is a key collision":
+            # @capture(exec): the error text of the build
+            step("build two rows of module pkg.a under one key, one naming symbol pkg.a.Box and one pkg.a.Other")
+            val a = good_row()
+            val b = row_full("t1", [TYPE], "pkg.a", "pkg.a.Other", CONSTRAINT_ROOT, PROFILE, GUARD, [I64_KEY], [org(MODULE_B, 1, 2, "call")])
+            expect(build_error([a, b])).to_equal("two needed instances share concrete key " + a.concrete_key)
+
+    context "rule: a row names its template":
+        it "an origin check accepts a well-formed origin":
+            # @capture(exec): result of the origin check on a sound origin
+            step("check an origin that names a module, a known cause and a sound span")
+            expect(needed_instance_origin_check_v1(org_as("pkg.b", 1, 2, "bound-dispatch", SCRIPT)).is_ok()).to_equal(true)
+
+        it "a row without a template id is refused":
+            # @capture(exec): error text of the row check
+            step("check a row whose template id is empty")
+            var bad = good_row()
+            bad.template_id = ""
+            expect(check_error(bad)).to_equal("needed instance has no template id")
+
+        it "a row without an args id is refused":
+            # @capture(exec): error text of the row check
+            step("check a row whose args id is empty")
+            var bad = good_row()
+            bad.args_id = ""
+            expect(check_error(bad)).to_equal("needed instance has no args id")
+
+        it "a row without a template module is refused":
+            # @capture(exec): error text of the row check
+            step("check a row whose template module is empty")
+            var bad = good_row()
+            bad.template_module = ""
+            expect(check_error(bad)).to_equal("needed instance names no template module")
+
+        it "a row without a template symbol is refused":
+            # @capture(exec): error text of the row check
+            step("check a row whose template symbol is empty")
+            var bad = good_row()
+            bad.template_symbol = ""
+            expect(check_error(bad)).to_equal("needed instance names no template symbol")
+
+    context "rule: the template module owns the template symbol":
+        it "an ancestor of the symbol's module does not own the symbol":
+            # @req REQ-NI-6
+            # @capture(exec): error text of the row check for module pkg with symbol pkg.a.Box
+            step("check a row naming module pkg, an ancestor of pkg.a, for the symbol pkg.a.Box")
+            expect(check_error(foreign_row("pkg", "pkg.a.Box"))).to_equal(OWNER_TEXT)
+
+        it "a text prefix of the module is not an ancestor and owns nothing":
+            # @capture(exec): error text of the row check for module pkg.a with symbol pkg.ab.Box
+            step("check a row naming module pkg.a for the symbol pkg.ab.Box")
+            expect(check_error(foreign_row("pkg.a", "pkg.ab.Box"))).to_equal(OWNER_TEXT)
+
+        it "an unrelated module does not own the symbol":
+            # @capture(exec): error text of the row check for module pkg.z with symbol pkg.a.Box
+            step("check a row naming module pkg.z for the symbol pkg.a.Box")
+            expect(check_error(foreign_row("pkg.z", "pkg.a.Box"))).to_equal(OWNER_TEXT)
+
+        it "a symbol with a nested name is not owned by the module that prefixes it":
+            # @capture(exec): error text of the row check for module pkg.a with symbol pkg.a.Box.Inner
+            step("check a row naming module pkg.a for the symbol pkg.a.Box.Inner")
+            expect(check_error(foreign_row("pkg.a", "pkg.a.Box.Inner"))).to_equal(OWNER_TEXT)
+
+        it "the rule sits after the emptiness rules and before the key rule":
+            # @capture(exec): error texts for a row that breaks two rules at once, in each combination
+            step("an empty module and a foreign symbol: the emptiness rule speaks first")
+            expect(check_error(foreign_row("", "pkg.a.Box"))).to_equal("needed instance names no template module")
+            step("an empty symbol and a foreign module: the emptiness rule speaks first")
+            expect(check_error(foreign_row("pkg.z", ""))).to_equal("needed instance names no template symbol")
+            step("a foreign symbol and a wrong key: the owner rule speaks first")
+            var both = foreign_row("pkg.z", "pkg.a.Box")
+            both.concrete_key = "sha256:not-the-key"
+            expect(check_error(both)).to_equal(OWNER_TEXT)
+            step("an owned symbol and a wrong key: the key rule speaks")
+            var key_only = good_row()
+            key_only.concrete_key = "sha256:not-the-key"
+            expect(check_error(key_only)).to_equal(KEY_MISMATCH_TEXT)
+
+        it "set build refuses a row whose module does not own its symbol":
+            # @capture(exec): error text of the build with a good row and a foreign row
+            step("build a set from one good row and one row with an unrelated module")
+            expect(build_error([good_row(), foreign_row("pkg.z", "pkg.a.Box")])).to_equal(OWNER_TEXT)
+
+        it "the encoder refuses a set holding a row whose module does not own its symbol":
+            # @capture(exec): error text of the encoder for the foreign row
+            step("encode a set whose only row names module pkg for the symbol pkg.a.Box")
+            val bad = NeededInstanceSetV1(rows: [foreign_row("pkg", "pkg.a.Box")],
+                completeness: NeededInstanceCompletenessV1.Complete, digest: "d")
+            expect(needed_instance_section_encode_v1(bad).unwrap_err()).to_equal(OWNER_TEXT)
+
+        it "the decoder refuses a hand-sealed row whose module does not own its symbol":
+            # @capture(exec): error text of the decoder for each foreign module and symbol pair
+            step("decode a hand-sealed row naming module pkg.z for the symbol pkg.a.Box")
+            expect(decode_error(tampered_values(foreign_symbol_values("pkg.z", "pkg.a.Box")))).to_equal(OWNER_TEXT)
+            step("decode a hand-sealed row naming module pkg for the symbol pkg.a.Box")
+            expect(decode_error(tampered_values(foreign_symbol_values("pkg", "pkg.a.Box")))).to_equal(OWNER_TEXT)
+
+    context "rule: the args id describes the kinds and argument keys":
+        it "an args id naming Box<Any> over argument keys that say i64 is refused, though its key matches":
+            # @req REQ-NI-8
+            # @capture(exec): error text of the row check for the lying args id, and the matching key
+            step("compute the args id of Box<Any> and a concrete key from it, then store the argument key c3:i64")
+            val any_args = generic_args_id_v1([TYPE], [ANY_KEY])
+            var lying = good_row()
+            lying.args_id = any_args
+            lying.concrete_key = concrete_tldr_key_v1(lying.template_id, any_args, CONSTRAINT_ROOT, PROFILE, GUARD)
+            lying.origins = [org_as("pkg.b", 1, 2, "call", UNSAFE)]
+            step("the key rule alone would accept it; the args rule refuses it")
+            expect(lying.arg_keys[0]).to_equal(I64_KEY)
+            expect(check_error(lying)).to_equal(ARGS_TEXT)
+
+        it "the decoder refuses the same lying row, hand-sealed":
+            # @req REQ-NI-4
+            # @capture(exec): error text of the decoder for the hand-sealed lying row
+            step("hand-seal a row whose args id and key name Box<Any> but whose argument key is c3:i64")
+            val any_args = generic_args_id_v1([TYPE], [ANY_KEY])
+            val v = good_row_values()
+            val key = concrete_tldr_key_v1(v[1], any_args, CONSTRAINT_ROOT, PROFILE, GUARD)
+            val values = [key, v[1], any_args, v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10]]
+            expect(decode_error(tampered_values(values))).to_equal(ARGS_TEXT)
+
+        it "an args id of other argument keys is refused, so one key can no longer hold two argument lists":
+            # @capture(exec): error text of the row check for an i64 row relabelled with text keys
+            step("take the row for Box<i64> and replace its argument key by c4:text")
+            var relabelled = good_row()
+            relabelled.arg_keys = [TEXT_KEY]
+            expect(check_error(relabelled)).to_equal(ARGS_TEXT)
+
+        it "a const parameter kind is accepted and is part of the args id":
+            # @capture(exec): row check result of a const-kind row and the args ids of the two kinds
+            step("build the row for one argument once with kind type and once with kind const")
+            val as_const = row_full("t1", [CONST], TEMPLATE_MODULE, TEMPLATE_SYMBOL, CONSTRAINT_ROOT, PROFILE, GUARD,
+                [I64_KEY], [use_at(1)])
+            expect(needed_instance_row_check_v1(as_const).is_ok()).to_equal(true)
+            expect(as_const.args_id == good_row().args_id).to_equal(false)
+
+        it "an unknown parameter kind is refused":
+            # @capture(exec): error text of the row check for the kind 'lifetime'
+            step("check a row whose only parameter kind is 'lifetime'")
+            val bad = row_full("t1", ["lifetime"], TEMPLATE_MODULE, TEMPLATE_SYMBOL, CONSTRAINT_ROOT, PROFILE, GUARD,
+                [I64_KEY], [use_at(1)])
+            expect(check_error(bad)).to_equal("unknown parameter kind 'lifetime'")
+
+        it "a kind list of another length than the argument keys is refused":
+            # @capture(exec): error text of the row check for two kinds and one argument key
+            step("check a row with two kinds for one argument key")
+            var bad = good_row()
+            bad.param_kinds = [TYPE, TYPE]
+            expect(check_error(bad)).to_equal("needed instance has 2 parameter kind(s) for 1 argument(s)")
+
+        it "the decoder refuses a kind list that is not framed":
+            # @capture(exec): error text of the decoder
+            step("decode a hand-sealed row whose kind frame is plain text")
+            val v = good_row_values()
+            expect(decode_error(tampered_values([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], "zz", v[9], v[10]]))).to_equal(FRAME_TEXT)
+
+    context "rule: the three roots are admissible digests":
+        it "an empty or untagged constraint root is refused":
+            # @req REQ-NI-8
+            # @capture(exec): error text of the row check for each bad constraint root
+            step("check rows whose constraint root is empty and plain text")
+            val empty = row_full("t1", [TYPE], TEMPLATE_MODULE, TEMPLATE_SYMBOL, "", PROFILE, GUARD, [I64_KEY], [use_at(1)])
+            expect(check_error(empty)).to_equal("constraint root is not an admissible digest")
+            val plain = row_full("t1", [TYPE], TEMPLATE_MODULE, TEMPLATE_SYMBOL, "c", PROFILE, GUARD, [I64_KEY], [use_at(1)])
+            expect(check_error(plain)).to_equal("constraint root is not an admissible digest")
+
+        it "a profile digest of an unknown algorithm is refused":
+            # @capture(exec): error text of the row check
+            step("check a row whose profile digest is tagged with the unknown algorithm md0")
+            val bad = row_full("t1", [TYPE], TEMPLATE_MODULE, TEMPLATE_SYMBOL, CONSTRAINT_ROOT, "md0:00", GUARD, [I64_KEY], [use_at(1)])
+            expect(check_error(bad)).to_equal("profile digest is not an admissible digest")
+
+        it "a guard root with the wrong digest width is refused":
+            # @capture(exec): error text of the row check
+            step("check a row whose guard root is sha256 with only two hex digits")
+            val bad = row_full("t1", [TYPE], TEMPLATE_MODULE, TEMPLATE_SYMBOL, CONSTRAINT_ROOT, PROFILE, "sha256:00", [I64_KEY], [use_at(1)])
+            expect(check_error(bad)).to_equal("active guard root is not an admissible digest")
+
+        it "a well-formed digest of an algorithm that is not collision resistant is refused":
+            # @capture(exec): error text of the row check and of the shared root check
+            step("check a row whose constraint root is crc32:deadbeef and one whose guard root is an xxh3-64 digest")
+            val crc = row_full("t1", [TYPE], TEMPLATE_MODULE, TEMPLATE_SYMBOL, "crc32:deadbeef", PROFILE, GUARD, [I64_KEY], [use_at(1)])
+            expect(check_error(crc)).to_equal("constraint root is not an admissible digest")
+            val xxh = row_full("t1", [TYPE], TEMPLATE_MODULE, TEMPLATE_SYMBOL, CONSTRAINT_ROOT, PROFILE, "xxh3-64:0011223344556677", [I64_KEY], [use_at(1)])
+            expect(check_error(xxh)).to_equal("active guard root is not an admissible digest")
+            step("the shared check refuses crc32 by its role")
+            expect(needed_instance_root_check_v1("profile digest", "crc32:deadbeef").unwrap_err()).to_equal("profile digest is not an admissible digest")
+
+        it "the root check names the role and returns the root it admits":
+            # @capture(exec): results of the shared root check
+            step("check one admissible root and one bad one")
+            expect(needed_instance_root_check_v1("constraint root", CONSTRAINT_ROOT).unwrap()).to_equal(CONSTRAINT_ROOT)
+            expect(needed_instance_root_check_v1("x", "nope").unwrap_err()).to_equal("x is not an admissible digest")
+
+    context "rule: the key describes the row":
+        it "a key that no longer matches template id or any root is refused":
+            # @capture(exec): error text of the row check after each single change
+            step("change the template id after the key was computed")
+            var by_template = good_row()
+            by_template.template_id = "t-other"
+            expect(check_error(by_template)).to_equal(KEY_MISMATCH_TEXT)
+            step("change the constraint root after the key was computed")
+            var by_constraint = good_row()
+            by_constraint.constraint_root = root_of("other")
+            expect(check_error(by_constraint)).to_equal(KEY_MISMATCH_TEXT)
+            step("change the profile digest after the key was computed")
+            var by_profile = good_row()
+            by_profile.profile_digest = root_of("other")
+            expect(check_error(by_profile)).to_equal(KEY_MISMATCH_TEXT)
+            step("change the active guard root after the key was computed")
+            var by_guard = good_row()
+            by_guard.active_guard_root = root_of("other")
+            expect(check_error(by_guard)).to_equal(KEY_MISMATCH_TEXT)
+            step("replace the key by a plainly wrong one")
+            var by_key = good_row()
+            by_key.concrete_key = "sha256:not-the-key"
+            expect(check_error(by_key)).to_equal(KEY_MISMATCH_TEXT)
+
+        it "a row whose key is empty is refused the same way":
+            # @capture(exec): error text of the row check for an empty key
+            step("check a row whose concrete key is empty")
+            var bad = good_row()
+            bad.concrete_key = ""
+            expect(check_error(bad)).to_equal(KEY_MISMATCH_TEXT)
+
+    context "rule: a row has well-formed origins":
+        it "a row without an origin is refused":
+            # @capture(exec): error text of the row check
+            step("check a row with an empty origin list")
+            expect(check_error(mkrow("t1", [I64_KEY], []))).to_equal("needed instance has no origin")
+
+        it "an origin without a module is refused":
+            # @capture(exec): error text of the row check
+            step("check a row whose only origin names no module")
+            expect(check_error(mkrow("t1", [I64_KEY], [org("", 1, 2, "call")]))).to_equal("origin names no module")
+
+        it "an origin with an unknown cause is refused":
+            # @capture(exec): error text of the row check
+            step("check a row whose only origin has the cause 'jump'")
+            expect(check_error(mkrow("t1", [I64_KEY], [org("pkg.b", 1, 2, "jump")]))).to_equal("unknown need cause 'jump'")
+
+        it "an origin whose span starts before the source is refused":
+            # @capture(exec): error text of the row check
+            step("check a row whose only origin starts at offset -1")
+            expect(check_error(mkrow("t1", [I64_KEY], [org("pkg.b", -1, 2, "call")]))).to_equal("span starts before the source")
+
+        it "an origin whose span ends before it starts is refused":
+            # @capture(exec): error text of the row check
+            step("check a row whose only origin runs from 5 back to 2")
+            expect(check_error(mkrow("t1", [I64_KEY], [org("pkg.b", 5, 2, "call")]))).to_equal("span ends before it starts")
+
+        it "a bad second row refuses the whole set":
+            # @capture(exec): error text of the build with one good and one bad row
+            step("build a set from one good row and one row without an origin")
+            val good = simple_row("k1", org("pkg.b", 1, 2, "call"))
+            val bad = mkrow("t-k2", [I64_KEY], [])
+            expect(build_error([good, bad])).to_equal("needed instance has no origin")
+
+    context "rule: argument keys are closed type keys that every origin may write":
+        it "an open argument key (a variable or the unknown type) is refused":
+            # @req REQ-NI-5
+            # @capture(exec): error text of the row check for each open key
+            step("check a row whose argument key is the variable v1:U")
+            expect(check_error(mkrow("t1", ["v1:U"], [use_at(1)]))).to_equal(NOT_CLOSED_TEXT)
+            step("check a row whose argument key is the unknown type c1:?")
+            expect(check_error(mkrow("t1", ["c1:?"], [use_at(1)]))).to_equal(NOT_CLOSED_TEXT)
+
+        it "a malformed argument key is refused":
+            # @capture(exec): error text of the row check for each malformed key
+            step("check a row whose argument key is plain text")
+            expect(check_error(mkrow("t1", ["zz"], [use_at(1)]))).to_equal(NOT_A_KEY_TEXT)
+            step("check a row whose argument key is empty")
+            expect(check_error(mkrow("t1", [I64_KEY, ""], [use_at(1)]))).to_equal(NOT_A_KEY_TEXT)
+
+        it "an any argument written from safe code is refused":
+            # @capture(exec): error text of the row check for the any key from a safe origin
+            step("check a row whose argument key is c3:Any and whose only origin is safe code")
+            expect(check_error(mkrow("t1", [ANY_KEY], [org_as("pkg.b", 1, 2, "call", SAFE)]))).to_equal(ANY_SAFE_TEXT)
+
+        it "the same any row is accepted when every origin is unsafe or script code":
+            # @capture(exec): row check results and round trip of the unsafe and script any rows
+            step("check the any row with an unsafe origin and with a script origin")
+            val unsafe_row = mkrow("t1", [ANY_KEY], [org_as("pkg.b", 1, 2, "call", UNSAFE)])
+            val script_row = mkrow("t1", [ANY_KEY], [org_as("pkg.b", 1, 2, "call", SCRIPT)])
+            expect(needed_instance_row_check_v1(unsafe_row).is_ok()).to_equal(true)
+            expect(needed_instance_row_check_v1(script_row).is_ok()).to_equal(true)
+            step("both survive the wire with their admission")
+            val unsafe_back = needed_instance_section_decode_v1(wire_of(built([unsafe_row]))).unwrap()
+            val script_back = needed_instance_section_decode_v1(wire_of(built([script_row]))).unwrap()
+            expect(unsafe_back.rows[0].origins[0].admission == UNSAFE).to_equal(true)
+            expect(script_back.rows[0].origins[0].admission == SCRIPT).to_equal(true)
+
+        it "a row with one unsafe and one safe origin is refused for its any key":
+            # @capture(exec): error text of the row check for the mixed-admission row
+            step("check an any row asked for once from unsafe code and once from safe code")
+            val mixed = mkrow("t1", [ANY_KEY], [org_as("pkg.b", 1, 2, "call", UNSAFE), org_as("pkg.b", 5, 6, "call", SAFE)])
+            expect(check_error(mixed)).to_equal(ANY_SAFE_TEXT)
+
+        it "a key nested past the depth limit is refused, and one at the limit is accepted":
+            # @capture(exec): row check results at depth 32 and 33
+            step("check the key F<...<i64>...> nested 32 deep and 33 deep")
+            expect(needed_instance_row_check_v1(mkrow("t1", [nested_key(GENERIC_NEED_KEY_DEPTH_LIMIT)], [use_at(1)])).is_ok()).to_equal(true)
+            expect(check_error(mkrow("t1", [nested_key(GENERIC_NEED_KEY_DEPTH_LIMIT + 1)], [use_at(1)]))).to_equal(DEPTH_TEXT)
+
+        it "a crafted key nested twenty thousand deep is refused by the decoder":
+            # @req REQ-NI-4
+            # @capture(exec): error text of the decoder for the deep hand-sealed key
+            step("hand-seal a row whose argument key nests 20000 applications deep; the scan stops at the limit")
+            val deep = nested_key(20000)
+            expect(decode_error(tampered(generic_need_frames_v1([deep]), generic_need_frames_v1([good_origin_blob()])))).to_equal(ARGS_TEXT)
+            step("with its args id and key computed from the deep key, the depth rule is what refuses it")
+            val args = generic_args_id_v1([TYPE], [deep])
+            val v = good_row_values()
+            val key = concrete_tldr_key_v1(v[1], args, CONSTRAINT_ROOT, PROFILE, GUARD)
+            val values = [key, v[1], args, v[3], v[4], v[5], v[6], v[7], v[8], generic_need_frames_v1([deep]), v[10]]
+            expect(decode_error(tampered_values(values))).to_equal(DEPTH_TEXT)
+
+        it "a row without argument keys passes the key rules":
+            # @capture(exec): row check result for a row with no argument keys
+            step("check a row with an empty argument key list")
+            expect(needed_instance_row_check_v1(mkrow("t1", [], [use_at(1)])).is_ok()).to_equal(true)
+
+    context "the canonical set":
+        it "rows with one concrete key merge into one row with the sorted union of origins":
+            # @capture(exec): row count, origin count and origin order of the merged row
+            step("two rows for key t1/a1 with overlapping origins arrive out of order")
+            val a = mkrow("t1", [I64_KEY], [org("pkg.b", 9, 10, "call"), org("pkg.b", 1, 2, "call")])
+            val b = mkrow("t1", [I64_KEY], [org("pkg.b", 1, 2, "call"), org("pkg.a", 50, 60, "field")])
+            val set = built([a, b])
+            expect(set.rows.len()).to_equal(ONE_ROW)
+            step("duplicate origins collapse and the rest sort by module, then span")
+            val origins = set.rows[0].origins
+            # oracle: pkg.a/50, pkg.b/1, pkg.b/9 are the three distinct origins of the two inputs
+            expect(origins.len()).to_equal(THREE_ORIGINS)
+            expect(origins[0].module_id).to_equal("pkg.a")
+            expect(origins[1].span.start.value).to_equal(1) # oracle: the shared origin starting at 1 sorts before the one at 9
+            expect(origins[2].span.start.value).to_equal(9) # oracle: 9 starts the later pkg.b origin
+
+        it "origins equal up to admission are all kept, ordered safe, script, unsafe":
+            # @req REQ-NI-6
+            # @capture(exec): origin count and admission order of the merged row
+            step("one row lists the same use as unsafe, safe and script code")
+            val set = built([mkrow("t1", [I64_KEY], [
+                org_as("pkg.b", 1, 2, "call", UNSAFE), org_as("pkg.b", 1, 2, "call", SAFE),
+                org_as("pkg.b", 1, 2, "call", SCRIPT)])])
+            val o = set.rows[0].origins
+            expect(o.len()).to_equal(THREE_ORIGINS)
+            # oracle: the admission texts "safe" < "script" < "unsafe" decide the order of otherwise equal origins
+            expect(o[0].admission == SAFE).to_equal(true)
+            expect(o[1].admission == SCRIPT).to_equal(true)
+            expect(o[2].admission == UNSAFE).to_equal(true)
+
+        it "rows sort by concrete key":
+            # @capture(exec): key order of the two built rows
+            step("build a set from the rows for k2 and k1, given in that order")
+            val set = built([simple_row("k2", org("pkg.b", 1, 2, "call")), simple_row("k1", org("pkg.b", 1, 2, "call"))])
+            expect(set.rows.len()).to_equal(TWO_ROWS)
+            expect(set.rows[0].concrete_key < set.rows[1].concrete_key).to_equal(true)
+
+        it "origins of one module sort by span start, then end, then cause":
+            # @capture(exec): origin order within the merged row
+            step("build one row whose four origins arrive unsorted")
+            val set = built([mkrow("t1", [I64_KEY], [
+                org("pkg.b", 3, 9, "call"), org("pkg.b", 3, 4, "field"), org("pkg.b", 3, 4, "call"),
+                org("pkg.b", 2, 99, "call")])])
+            val o = set.rows[0].origins
+            expect(o[0].span.start.value).to_equal(2) # oracle: 2 is the smallest start of the four spans
+            expect(o[1].cause).to_equal("call")
+            expect(o[2].cause).to_equal("field")
+            expect(o[3].span.end.value).to_equal(9) # oracle: among the spans starting at 3, the one ending at 9 sorts after those ending at 4
+
+        it "the same key with other argument keys cannot be built: the second row is refused first":
+            # @capture(exec): error text of the refused build
+            step("build the i64 row and a copy of it relabelled with the argument key c4:text")
+            val a = mkrow("t1", [I64_KEY], [org("pkg.b", 1, 2, "call")])
+            var b = a
+            b.arg_keys = [TEXT_KEY]
+            expect(build_error([a, b])).to_equal(ARGS_TEXT)
+
+        it "rows of three keys given in reverse merge into three runs":
+            # @capture(exec): key order and origin counts of the built set
+            step("build rows for k3, k2, k1, k2 and k1 in that order")
+            val set = built([simple_row("k3", use_at(1)), simple_row("k2", use_at(2)), simple_row("k1", use_at(3)),
+                simple_row("k2", use_at(4)), simple_row("k1", use_at(5))])
+            expect(set.rows.len()).to_equal(3) # oracle: three distinct template ids k1, k2, k3
+            expect(set.rows[0].concrete_key < set.rows[1].concrete_key).to_equal(true)
+            expect(set.rows[1].concrete_key < set.rows[2].concrete_key).to_equal(true)
+            expect(set.rows[0].origins.len() + set.rows[1].origins.len() + set.rows[2].origins.len()).to_equal(5) # oracle: five uses in all
+
+        it "input order does not matter":
+            # @capture(exec): wire bytes of the set built from each ordering of three rows
+            step("build the same three rows in every order")
+            val a = simple_row("ka", org("pkg.b", 1, 2, "call"))
+            val b = simple_row("kb", org("pkg.b", 3, 4, "field"))
+            val c = mkrow("t-kc", [ARRAY_I64_KEY], [org("pkg.b", 5, 6, "call"), org("pkg.a", 7, 8, "call")])
+            val reference = wire_of(built([a, b, c]))
+            expect(wire_of(built([a, c, b]))).to_equal(reference)
+            expect(wire_of(built([b, a, c]))).to_equal(reference)
+            expect(wire_of(built([b, c, a]))).to_equal(reference)
+            expect(wire_of(built([c, a, b]))).to_equal(reference)
+            expect(wire_of(built([c, b, a]))).to_equal(reference)
+
+        it "the empty set is valid and round-trips in both states":
+            # @capture(exec): row count, digest and completeness after decoding each empty set
+            step("build and decode an empty set once complete and once incomplete")
+            val empty = built([])
+            expect(empty.rows.len()).to_equal(NO_ROWS)
+            val back = needed_instance_section_decode_v1(wire_of(empty)).unwrap()
+            expect(back.rows.len()).to_equal(NO_ROWS)
+            expect(back.digest).to_equal(empty.digest)
+            val open_empty = build_needed_instance_set_v1([], NeededInstanceCompletenessV1.Incomplete).unwrap()
+            val back_open = needed_instance_section_decode_v1(wire_of(open_empty)).unwrap()
+            expect(is_incomplete(back_open)).to_equal(true)
+
+    context "the documented wire layout":
+        it "a one-row section is exactly the hand-derived bytes":
+            # @capture(exec): origin blob, row blob, digest and sealed wire against hand-written literals
+            step("derive the origin blob and the row blob from the layout")
+            val r = good_row()
+            # oracle: a ConcreteTldrKey, an ArgsId and each root is "sha256:" plus 64 hex digits, 71 bytes, so each frame starts "71:"
+            val key_frame = "71:" + r.concrete_key
+            val roots = "71:" + CONSTRAINT_ROOT + "71:" + PROFILE + "71:" + GUARD
+            # oracle: origin = frames[pkg.b, 1, 2, call, safe]; its frames take 7+3+3+6+6 = 25 bytes
+            val origin_blob = "5:pkg.b1:11:24:call4:safe"
+            # oracle: the kind list is one frame of 4 bytes (6 with its header, 8 framed); the argument-key list one frame of 6 bytes (8, 10 framed); the origin list one frame of 25 bytes (28, 31 framed)
+            val kinds_list = "4:type"
+            val keys_list = "6:c3:i64"
+            val origin_list = "25:" + origin_blob
+            val identity = key_frame + "2:t1" + "71:" + r.args_id + "5:pkg.a" + "9:pkg.a.Box" + roots +
+                "6:" + kinds_list + "8:" + keys_list
+            val row_blob = identity + "28:" + origin_list
+            expect(r.args_id).to_equal(generic_args_id_v1(["type"], ["c3:i64"]))
+            expect(good_origin_blob()).to_equal(origin_blob)
+            expect(blob_of(r)).to_equal(row_blob)
+
+            step("derive the invalidation digest from the identity frames, origins excluded")
+            # oracle: the identity takes 74+4+74+7+11+3*74+8+10 = 410 bytes; "needed-instance-set/v2" is 22 bytes, "complete" 8
+            expect(identity.byte_len()).to_equal(410) # oracle: the sum of the ten identity frames above
+            val digest = sha256_text("22:needed-instance-set/v2" + "8:complete" + "410:" + identity)
+            val set = built([r])
+            expect(set.digest).to_equal(digest)
+
+            step("assemble body and seal: <seal> <magic> <state> <digest> <row>")
+            # oracle: the magic text is 26 bytes, a sha256 hex digest 64, and the row blob 441 (410 identity + 31 framed origin list)
+            val body = "26:needed-instance-section/v2" + "8:complete" + "64:" + digest + "441:" + row_blob
+            val expected = "64:" + sha256_text(body) + body
+            expect(wire_of(set)).to_equal(expected)
+            expect(needed_instance_companion_section_v1(set).unwrap()).to_equal("needed-instance|" + expected)
+
+    context "the encoder":
+        it "refuses a set whose digest does not describe its rows":
+            # @capture(exec): error text of the encoder for the tampered digest
+            step("encode a set whose digest field was replaced")
+            val set = built([simple_row("k1", org("pkg.b", 1, 2, "call"))])
+            val lying = NeededInstanceSetV1(rows: set.rows, completeness: set.completeness, digest: "not-the-digest")
+            expect(needed_instance_section_encode_v1(lying).unwrap_err()).to_equal("needed-instance digest does not describe its rows")
+
+        it "refuses a set holding an invalid row":
+            # @capture(exec): error text of the encoder for the invalid row
+            step("encode a set whose only row has no template id")
+            var bad_row = good_row()
+            bad_row.template_id = ""
+            val bad = NeededInstanceSetV1(rows: [bad_row], completeness: NeededInstanceCompletenessV1.Complete, digest: "d")
+            expect(needed_instance_section_encode_v1(bad).unwrap_err()).to_equal("needed instance has no template id")
+
+        it "does not publish a companion entry for a refused set":
+            # @capture(exec): error text of the companion builder
+            step("ask for a companion entry of a set with a wrong digest")
+            val bad = NeededInstanceSetV1(rows: [], completeness: NeededInstanceCompletenessV1.Complete, digest: "d")
+            expect(needed_instance_companion_section_v1(bad).unwrap_err()).to_equal("needed-instance digest does not describe its rows")
+
+        it "refuses a section over the byte bound":
+            # @req REQ-NI-7
+            # @capture(exec): error text of the encoder for a section one argument key pushes past the bound
+            step("build a row whose only argument key is a constant with a name as long as the bound")
+            val long_key = "c{NEEDED_INSTANCE_SECTION_MAX_BYTES}:" + filler_of_bound()
+            val set = built([mkrow("t1", [long_key], [use_at(1)])])
+            step("encode it")
+            expect(needed_instance_section_encode_v1(set).unwrap_err()).to_equal(BOUND_TEXT)
+
+        it "bounds the whole wire, seal included: exactly the bound round-trips, one byte more is refused":
+            # @req REQ-NI-7
+            # @capture(exec): wire length at the bound, its decode, and the encoder error one byte past it
+            step("measure the fixed overhead of a one-row section around a long constant key")
+            # oracle: every length header of a name between 10^7 bytes and the 16 MiB bound has 8 digits, so wire length = name length + a constant
+            val ten_million = 10000000
+            val overhead = wire_of(built([long_key_row(ten_million)])).byte_len() - ten_million
+            step("a name length that makes the wire exactly the bound encodes and decodes")
+            val at_bound = wire_of(built([long_key_row(NEEDED_INSTANCE_SECTION_MAX_BYTES - overhead)]))
+            expect(at_bound.byte_len()).to_equal(NEEDED_INSTANCE_SECTION_MAX_BYTES)
+            expect(needed_instance_section_decode_v1(at_bound).is_ok()).to_equal(true)
+            step("one name byte more is refused by the encoder although its body alone is under the bound")
+            # oracle: the body is the wire minus the 67-byte seal frame, so this body is the bound minus 66 bytes
+            val over = built([long_key_row(NEEDED_INSTANCE_SECTION_MAX_BYTES - overhead + 1)])
+            expect(needed_instance_section_encode_v1(over).unwrap_err()).to_equal(BOUND_TEXT)
+
+    context "the decoder refuses damaged sections":
+        it "refuses input one byte over the bound before reading a frame":
+            # @req REQ-NI-7
+            # @capture(exec): error text of the decoder for unframed input one byte over the bound
+            step("decode bound-plus-one bytes of filler, which is not even framed")
+            val over = filler_of_bound() + "x"
+            expect(decode_error(over)).to_equal(BOUND_TEXT)
+
+        it "reads input of exactly the bound, and fails on its framing":
+            # @capture(exec): error text of the decoder for bound-sized input whose first frame claims more than it has
+            step("decode a bound-sized text that starts with a frame length far past its end")
+            val header = "9999999999:"
+            val data = header + filler_of_bound().substring(0, NEEDED_INSTANCE_SECTION_MAX_BYTES - header.byte_len())
+            expect(data.byte_len()).to_equal(NEEDED_INSTANCE_SECTION_MAX_BYTES)
+            expect(decode_error(data)).to_equal("malformed needed-instance frame: frame runs past the end")
+
+        it "refuses a malformed frame":
+            # @req REQ-NI-4
+            # @capture(exec): error text of the decoder
+            step("decode text that has no frame header")
+            expect(decode_error("abc")).to_equal("malformed needed-instance frame: " + FRAME_TEXT)
+
+        it "refuses fewer than four frames":
+            # @capture(exec): error text of the decoder
+            step("decode a section that has only three frames")
+            val data = generic_need_frames_v1(["seal", NEEDED_INSTANCE_SECTION_MAGIC_V2, "complete"])
+            expect(decode_error(data)).to_equal("needed-instance magic required")
+
+        it "refuses a wrong magic":
+            # @capture(exec): error text of the decoder
+            step("decode a four-frame section with another magic")
+            val data = generic_need_frames_v1(["seal", "other-section/v1", "complete", "d"])
+            expect(decode_error(data)).to_equal("needed-instance magic required")
+
+        it "refuses an unknown state":
+            # @capture(exec): error text of the decoder
+            step("decode a section whose state is neither complete nor incomplete")
+            val data = sealed([NEEDED_INSTANCE_SECTION_MAGIC_V2, "weird", "d"])
+            expect(decode_error(data)).to_equal("unknown needed-instance state 'weird'")
+
+        it "refuses a row of ten frames, the v1 row shape":
+            # @capture(exec): error text of the decoder
+            step("decode a section whose row lacks its kind frame, as a v1 row did")
+            val v = good_row_values()
+            val ten = [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[9], v[10]]
+            expect(decode_error(tampered_values(ten))).to_equal("needed instance does not hold eleven frames")
+
+        it "refuses a row of twelve frames":
+            # @capture(exec): error text of the decoder
+            step("decode a section whose row has one frame too many")
+            val twelve = good_row_values() + ["extra"]
+            expect(decode_error(tampered_values(twelve))).to_equal("needed instance does not hold eleven frames")
+
+        it "refuses a v1 section by its magic":
+            # @capture(exec): error text of the decoder for the v1 magic
+            step("decode a sealed section that carries the v1 magic")
+            expect(decode_error(sealed(["needed-instance-section/v1", "complete", good_digest()]))).to_equal("needed-instance magic required")
+
+        # @manual: folded
+        it "refuses a row blob that is not framed":
+            # @capture(exec): error text of the decoder
+            step("decode a section whose row is plain text")
+            expect(decode_error(sealed([NEEDED_INSTANCE_SECTION_MAGIC_V2, "complete", good_digest(), "zz"]))).to_equal(FRAME_TEXT)
+
+        # @manual: folded
+        it "refuses bad argument-key frames":
+            # @capture(exec): error text of the decoder
+            step("decode a row whose argument-key frame is not framed")
+            expect(decode_error(tampered("zz", generic_need_frames_v1([good_origin_blob()])))).to_equal(FRAME_TEXT)
+
+        # @manual: folded
+        it "refuses bad origin-list frames":
+            # @capture(exec): error text of the decoder
+            step("decode a row whose origin list is not framed")
+            expect(decode_error(tampered(generic_need_frames_v1([I64_KEY]), "zz"))).to_equal(FRAME_TEXT)
+
+        # @manual: folded
+        it "refuses an origin blob that is not framed":
+            # @capture(exec): error text of the decoder
+            step("decode a row whose only origin is plain text")
+            expect(decode_error(tampered(generic_need_frames_v1([I64_KEY]), generic_need_frames_v1(["zz"])))).to_equal(FRAME_TEXT)
+
+        it "refuses an origin of four frames":
+            # @capture(exec): error text of the decoder
+            step("decode a row whose origin has no admission frame")
+            expect(decode_error(tampered_origin(["pkg.b", "1", "2", "call"]))).to_equal("origin does not hold five frames")
+
+        it "refuses an origin of six frames":
+            # @capture(exec): error text of the decoder
+            step("decode a row whose origin has one frame too many")
+            expect(decode_error(tampered_origin(["pkg.b", "1", "2", "call", "safe", "extra"]))).to_equal("origin does not hold five frames")
+
+        it "refuses an origin with an unknown admission":
+            # @capture(exec): error text of the decoder
+            step("decode a row whose origin admission frame reads 'ghost'")
+            expect(decode_error(tampered_origin(["pkg.b", "1", "2", "call", "ghost"]))).to_equal("unknown need admission 'ghost'")
+
+        it "refuses an origin whose span ends before it starts":
+            # @capture(exec): error text of the decoder
+            step("decode a row whose origin span runs from 2 back to 1")
+            expect(decode_error(tampered_origin(["pkg.b", "2", "1", "call", "safe"]))).to_equal("span ends before it starts")
+
+        # @manual: folded
+        it "refuses an origin whose span start is not a decimal":
+            # @capture(exec): error text of the decoder
+            step("decode a row whose origin span starts with a letter")
+            expect(decode_error(tampered_origin(["pkg.b", "x", "2", "call", "safe"]))).to_equal("span start: decimal holds a non-digit")
+
+        # @manual: folded
+        it "refuses an origin whose span end is empty":
+            # @capture(exec): error text of the decoder
+            step("decode a row whose origin span end is empty")
+            expect(decode_error(tampered_origin(["pkg.b", "1", "", "call", "safe"]))).to_equal("span end: empty decimal")
+
+        it "refuses a row that fails the row rules (unknown cause)":
+            # @capture(exec): error text of the decoder for the unknown cause
+            step("decode a well-framed row whose origin cause is 'jump'")
+            expect(decode_error(tampered_origin(["pkg.b", "1", "2", "jump", "safe"]))).to_equal("unknown need cause 'jump'")
+
+        it "refuses a row whose key does not describe its content":
+            # @capture(exec): error text of the decoder for the forged key
+            step("decode a hand-sealed row whose concrete key is a plain wrong text")
+            val values = row_values("sha256:not-the-key", generic_need_frames_v1([I64_KEY]), generic_need_frames_v1([good_origin_blob()]))
+            expect(decode_error(tampered_values(values))).to_equal(KEY_MISMATCH_TEXT)
+
+        it "refuses a row holding an any key with a safe origin":
+            # @req REQ-NI-5
+            # @capture(exec): error text of the decoder for the any row from safe code
+            step("decode a hand-sealed row whose args id, key and argument key all name c3:Any and whose origin is safe code")
+            val r = mkrow("t1", [ANY_KEY], [org_as("pkg.b", 1, 2, "call", SAFE)])
+            val v = good_row_values()
+            val values = [r.concrete_key, v[1], r.args_id, v[3], v[4], v[5], v[6], v[7], v[8],
+                generic_need_frames_v1([ANY_KEY]), v[10]]
+            expect(decode_error(tampered_values(values))).to_equal(ANY_SAFE_TEXT)
+            step("the same row from unsafe code passes the row rules, and only the stored digest stops this hand-made section")
+            val unsafe_origin = generic_need_frames_v1([generic_need_frames_v1(["pkg.b", "1", "2", "call", "unsafe"])])
+            val unsafe_values = [r.concrete_key, v[1], r.args_id, v[3], v[4], v[5], v[6], v[7], v[8],
+                generic_need_frames_v1([ANY_KEY]), unsafe_origin]
+            expect(decode_error(tampered_values(unsafe_values))).to_equal("needed-instance digest does not describe its rows")
+
+        it "refuses a stored digest that does not match the rows":
+            # @capture(exec): error text of the decoder
+            step("re-seal a good row under a wrong digest")
+            val data = sealed([NEEDED_INSTANCE_SECTION_MAGIC_V2, "complete", "wrong-digest", generic_need_frames_v1(good_row_values())])
+            expect(decode_error(data)).to_equal("needed-instance digest does not describe its rows")
+
+        it "refuses rows out of order":
+            # @capture(exec): error text of the decoder
+            step("re-seal the section with its two rows swapped")
+            val set = built([simple_row("k1", org("pkg.b", 1, 2, "call")), simple_row("k2", org("pkg.b", 1, 2, "call"))])
+            val swapped = sealed([NEEDED_INSTANCE_SECTION_MAGIC_V2, "complete", set.digest,
+                blob_of(set.rows[1]), blob_of(set.rows[0])])
+            expect(decode_error(swapped)).to_equal(CANONICAL_TEXT)
+
+        it "refuses origins out of order":
+            # @capture(exec): error text of the decoder
+            step("re-seal a row whose origins are listed latest first")
+            val unsorted_origins = generic_need_frames_v1([
+                generic_need_frames_v1(["pkg.b", "5", "6", "call", "safe"]),
+                generic_need_frames_v1(["pkg.b", "1", "2", "call", "safe"])])
+            expect(decode_error(tampered(generic_need_frames_v1([I64_KEY]), unsorted_origins))).to_equal(CANONICAL_TEXT)
+
+        it "refuses a flipped byte in the seal":
+            # @capture(exec): error text of the decoder
+            step("change one digit of the seal of a good wire")
+            val wire = wire_of(built([good_row()]))
+            # oracle: the seal digits start right after the 3-byte "64:" header
+            val damaged = wire.substring(0, 3) + flip_digit(wire.substring(3, 4)) + wire.substring(4, wire.byte_len())
+            expect(decode_error(damaged)).to_equal(CANONICAL_TEXT)
+
+        it "refuses a flipped byte in a row":
+            # @capture(exec): error text of the decoder for the damaged admission
+            step("change the last byte of a good wire, the final letter of the admission text 'safe'")
+            val wire = wire_of(built([good_row()]))
+            val at = wire.byte_len() - 1
+            val damaged = wire.substring(0, at) + "z" + wire.substring(at + 1, wire.byte_len())
+            expect(decode_error(damaged)).to_equal("unknown need admission 'safz'")
+
+    context "the companion lookup":
+        it "finds the entry among other sections":
+            # @capture(exec): digest of the set found in the companion
+            step("look the entry up in a companion with two other sections")
+            val set = built([simple_row("k1", org("pkg.b", 1, 2, "call"))])
+            val entry = needed_instance_companion_section_v1(set).unwrap()
+            val found = needed_instance_set_of_companion_v1(["summary|x", "other|y", entry]).unwrap()
+            expect(found.digest).to_equal(set.digest)
+
+        it "a companion without the entry is an error":
+            # @capture(exec): error text of the lookup
+            step("look the entry up in a companion that has none")
+            expect(needed_instance_set_of_companion_v1(["summary|x", "other|y"]).unwrap_err()).to_equal("companion has no needed-instance section")
+
+        it "a companion with two needed-instance entries is an error, even when both are valid":
+            # @req REQ-NI-4
+            # @capture(exec): error text of the lookup for two entries, equal and different
+            step("look the entry up in a companion that holds one valid entry twice")
+            val entry = needed_instance_companion_section_v1(built([good_row()])).unwrap()
+            val twice = needed_instance_set_of_companion_v1(["summary|x", entry, entry])
+            expect(twice.unwrap_err()).to_equal("companion has more than one needed-instance section")
+            step("and in one that holds two different valid entries")
+            val other = needed_instance_companion_section_v1(built([])).unwrap()
+            expect(needed_instance_set_of_companion_v1([other, entry]).unwrap_err()).to_equal("companion has more than one needed-instance section")
+
+        it "an empty companion is an error":
+            # @capture(exec): error text of the lookup
+            step("look the entry up in a companion with no sections")
+            expect(needed_instance_set_of_companion_v1([]).unwrap_err()).to_equal("companion has no needed-instance section")
+
+        it "a corrupt entry is an error, never an empty set":
+            # @req REQ-NI-4
+            # @capture(exec): error text of the lookup for the damaged entry
+            step("the companion holds a damaged needed-instance entry")
+            val result = needed_instance_set_of_companion_v1(["needed-instance|garbage"])
+            expect(result.is_err()).to_equal(true)
+            expect(result.unwrap_err()).to_equal("malformed needed-instance frame: " + FRAME_TEXT)

@@ -1,0 +1,159 @@
+# Versioned request for building a VHDL catalog outside the driver process.
+use compiler.common.assurance.policy_schema.{AssuranceStrictness}
+use compiler.common.attributes.{VhdlHardwareMetadataFlatRow, vhdl_hardware_metadata_flat_row_is_valid}
+use compiler.mir.mir_instruction_graph.{MirModule}
+use compiler.mir.portable_mir_declarations_codec_v1.{portable_mir_fields_v1}
+use compiler.mir.portable_mir_module_codec_v1.{PORTABLE_MIR_MAX_BYTES_V1,
+    portable_mir_module_record_v1, portable_mir_module_from_record_v1}
+use compiler.mir.portable_mir_structured_opcode_metadata_v1.{portable_mir_texts_encode_v1, portable_mir_texts_decode_v1}
+use compiler.mir.portable_mir_type_codec_v1.{portable_mir_array_v1, portable_mir_int_v1, portable_mir_text_v1}
+use compiler.mir.vhdl_catalog_declarations_v1.{VhdlCatalogDeclarationV1,
+    vhdl_catalog_declarations_encode_v1, vhdl_catalog_declarations_decode_v1}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+use std.common.string_core.{text_to_bytes}
+
+val VHDL_CATALOG_REQUEST_SCHEMA_V1 = "simple-vhdl-catalog-v1"
+
+pub struct VhdlCatalogRequestV1:
+    design_name: text
+    root_modules: [text]
+    modules: Dict<text, MirModule>
+    declarations: Dict<text, Dict<i64, VhdlCatalogDeclarationV1>>
+    hardware_metadata: [VhdlHardwareMetadataFlatRow]
+    fallback_profile: text = ""
+    strict_target: text = ""
+    strictness: AssuranceStrictness = AssuranceStrictness.Moderate
+
+pub enum VhdlProviderInputV1:
+    Module(module: MirModule)
+    Catalog(request: VhdlCatalogRequestV1)
+
+fn vhdl_catalog_check_request_v1(request: VhdlCatalogRequestV1) -> Result<(), text>:
+    if request.design_name == "" or request.root_modules.len() == 0:
+        return Err("VHDL catalog request requires a design name and roots")
+    if request.strict_target != "":
+        if not request.strictness.at_least(AssuranceStrictness.Critical):
+            return Err("HWIR-E-CRITICAL-POLICY: strict RISC-V Gen2 VHDL requires SIMPLE_SAFETY_PROFILE=critical")
+        if request.root_modules.len() != 1:
+            return Err("HWIR-E-CRITICAL-DESIGN: strict VHDL requires one selected root")
+    for root in request.root_modules:
+        if not request.modules.contains_key(root):
+            return Err("VHDL catalog root lacks its MIR module")
+    for module_name in request.declarations.keys():
+        if not request.modules.contains_key(module_name):
+            return Err("VHDL declaration scope lacks its MIR module")
+    for row in request.hardware_metadata:
+        if row.module_name == "" or row.function_name == "" or not vhdl_hardware_metadata_flat_row_is_valid(row):
+            return Err("invalid VHDL catalog hardware metadata")
+    Ok(())
+
+fn vhdl_catalog_hardware_encode_v1(row: VhdlHardwareMetadataFlatRow) -> SdnValue:
+    SdnValue.Array([
+        SdnValue.String(row.module_name), SdnValue.String(row.function_name),
+        portable_mir_texts_encode_v1(row.generic_names),
+        portable_mir_texts_encode_v1(row.generic_type_texts),
+        portable_mir_texts_encode_v1(row.generic_default_texts),
+        SdnValue.Int(row.has_clocked), SdnValue.String(row.clock_signal),
+        SdnValue.String(row.reset_signal), SdnValue.Int(row.has_reset),
+        SdnValue.Int(row.reset_polarity), SdnValue.Int(row.reset_synchrony),
+        SdnValue.String(row.domain), SdnValue.Int(row.clocked_is_valid),
+        portable_mir_texts_encode_v1(row.clocked_validation_errors),
+        portable_mir_texts_encode_v1(row.return_field_labels),
+        portable_mir_texts_encode_v1(row.return_field_type_texts),
+        SdnValue.Int(row.flatten_struct_output)
+    ])
+
+fn vhdl_catalog_hardware_decode_v1(value: SdnValue) -> Result<VhdlHardwareMetadataFlatRow, text>:
+    val fields = portable_mir_fields_v1(value, 17, "VHDL hardware metadata")?
+    Ok(VhdlHardwareMetadataFlatRow(
+        module_name: portable_mir_text_v1(fields[0])?,
+        function_name: portable_mir_text_v1(fields[1])?,
+        generic_names: portable_mir_texts_decode_v1(fields[2])?,
+        generic_type_texts: portable_mir_texts_decode_v1(fields[3])?,
+        generic_default_texts: portable_mir_texts_decode_v1(fields[4])?,
+        has_clocked: portable_mir_int_v1(fields[5])?,
+        clock_signal: portable_mir_text_v1(fields[6])?,
+        reset_signal: portable_mir_text_v1(fields[7])?,
+        has_reset: portable_mir_int_v1(fields[8])?,
+        reset_polarity: portable_mir_int_v1(fields[9])?,
+        reset_synchrony: portable_mir_int_v1(fields[10])?,
+        domain: portable_mir_text_v1(fields[11])?,
+        clocked_is_valid: portable_mir_int_v1(fields[12])?,
+        clocked_validation_errors: portable_mir_texts_decode_v1(fields[13])?,
+        return_field_labels: portable_mir_texts_decode_v1(fields[14])?,
+        return_field_type_texts: portable_mir_texts_decode_v1(fields[15])?,
+        flatten_struct_output: portable_mir_int_v1(fields[16])?))
+
+pub fn vhdl_catalog_request_encode_v1(request: VhdlCatalogRequestV1) -> Result<[u8], text>:
+    vhdl_catalog_check_request_v1(request)?
+    var modules: [SdnValue] = []
+    for module_name in request.modules.keys().sorted():
+        if module_name == "":
+            return Err("VHDL catalog module name is empty")
+        val record = portable_mir_module_record_v1(request.modules[module_name])?
+        modules.push(SdnValue.Array([SdnValue.String(module_name), record]))
+    var metadata: [SdnValue] = []
+    for row in request.hardware_metadata:
+        metadata.push(vhdl_catalog_hardware_encode_v1(row))
+    val document = SdnValue.Array([SdnValue.String(VHDL_CATALOG_REQUEST_SCHEMA_V1),
+        SdnValue.String(request.design_name), portable_mir_texts_encode_v1(request.root_modules),
+        SdnValue.Array(modules), vhdl_catalog_declarations_encode_v1(request.declarations),
+        SdnValue.Array(metadata), SdnValue.String(request.fallback_profile),
+        SdnValue.String(request.strict_target), SdnValue.String(request.strictness.name())])
+    val encoded = sdn_encode_canonical(document)
+    if encoded.byte_len() > PORTABLE_MIR_MAX_BYTES_V1:
+        return Err("VHDL catalog request exceeds the portable MIR wire size limit")
+    Ok(text_to_bytes(encoded))
+
+fn vhdl_catalog_parse_sdn_v1(bytes: [u8]) -> Result<SdnValue, text>:
+    val limits = SdnStrictLimitsV1(max_source_bytes: PORTABLE_MIR_MAX_BYTES_V1,
+        max_depth: 67, max_nodes: 2000000, max_rows: 0, max_cells: 2000000, max_columns: 256)
+    match sdn_parse_strict_bytes_v1(bytes, limits):
+        case Ok(document): Ok(document.value)
+        case Err(issue): Err("invalid VHDL provider input SDN: " + issue.code)
+
+pub fn vhdl_catalog_request_decode_v1(bytes: [u8]) -> Result<VhdlCatalogRequestV1, text>:
+    val document = vhdl_catalog_parse_sdn_v1(bytes)?
+    vhdl_catalog_request_from_record_v1(document)
+
+pub fn vhdl_provider_input_decode_v1(bytes: [u8]) -> Result<VhdlProviderInputV1, text>:
+    val document = vhdl_catalog_parse_sdn_v1(bytes)?
+    val fields = portable_mir_array_v1(document)?
+    if fields.len() == 0:
+        return Err("empty VHDL provider input")
+    val schema = portable_mir_text_v1(fields[0])?
+    if schema == VHDL_CATALOG_REQUEST_SCHEMA_V1:
+        return Ok(VhdlProviderInputV1.Catalog(vhdl_catalog_request_from_record_v1(document)?))
+    Ok(VhdlProviderInputV1.Module(portable_mir_module_from_record_v1(document)?))
+
+fn vhdl_catalog_request_from_record_v1(document: SdnValue) -> Result<VhdlCatalogRequestV1, text>:
+    val fields = portable_mir_fields_v1(document, 9, "VHDL catalog request")?
+    val schema = portable_mir_text_v1(fields[0])?
+    if schema != VHDL_CATALOG_REQUEST_SCHEMA_V1:
+        return Err("unsupported VHDL catalog request schema")
+    var modules: Dict<text, MirModule> = {}
+    val module_rows = portable_mir_array_v1(fields[3])?
+    for raw_module in module_rows:
+        val module_fields = portable_mir_fields_v1(raw_module, 2, "VHDL catalog MIR module")?
+        val module_name = portable_mir_text_v1(module_fields[0])?
+        if module_name == "" or modules.contains_key(module_name):
+            return Err("invalid or duplicate VHDL catalog module name")
+        modules[module_name] = portable_mir_module_from_record_v1(module_fields[1])?
+    var metadata: [VhdlHardwareMetadataFlatRow] = []
+    val metadata_rows = portable_mir_array_v1(fields[5])?
+    for raw_row in metadata_rows:
+        metadata.push(vhdl_catalog_hardware_decode_v1(raw_row)?)
+    val strictness_name = portable_mir_text_v1(fields[8])?
+    val strictness = AssuranceStrictness.from_name(strictness_name)
+    if strictness.name() != strictness_name:
+        return Err("invalid VHDL catalog assurance strictness")
+    val request = VhdlCatalogRequestV1(design_name: portable_mir_text_v1(fields[1])?,
+        root_modules: portable_mir_texts_decode_v1(fields[2])?, modules: modules,
+        declarations: vhdl_catalog_declarations_decode_v1(fields[4])?, hardware_metadata: metadata,
+        fallback_profile: portable_mir_text_v1(fields[6])?,
+        strict_target: portable_mir_text_v1(fields[7])?, strictness: strictness)
+    vhdl_catalog_check_request_v1(request)?
+    Ok(request)

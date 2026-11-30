@@ -8,6 +8,12 @@
 #endif
 #define SIMPLE_BACKEND_PLUGIN_ABI_V1 UINT32_C(1)
 #define SIMPLE_BACKEND_PLUGIN_ENTRY_V1 "simple_backend_plugin_v1"
+#define SIMPLE_BACKEND_PORTABLE_MIR_DIGEST_V1 "simple-portable-mir-sdn-v1"
+#define SIMPLE_BACKEND_CAP_SOURCE_EMIT_V1 (UINT64_C(1) << 6)
+#define SIMPLE_BACKEND_CAP_GPU_EMIT_V1 (UINT64_C(1) << 7)
+#define SIMPLE_BACKEND_RESULT_SOURCE_V1 UINT32_C(3)
+#define SIMPLE_BACKEND_RESULT_GPU_SOURCE_V1 UINT32_C(4)
+#define SIMPLE_BACKEND_SOURCE_RESULT_MAX_BYTES_V1 UINT64_C(16777216)
 /* Boxed Simple [u8] bridge envelope, little-endian:
  * magic:u32, version:u32, status:i32, result_kind:u32, payload_len:u64,
  * diagnostic_len:u64, then payload bytes followed by diagnostic bytes. */

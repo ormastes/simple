@@ -1196,6 +1196,38 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_cuda_module_load", gpu::rt_cuda_module_load_fn);
     insert_simple!("rt_cuda_module_unload", gpu::rt_cuda_module_unload_fn);
     insert_simple!("rt_cuda_sync", gpu::rt_cuda_sync_fn);
+    insert_simple!(
+        "rt_cuda_vulkan_interop_supported",
+        gpu::rt_cuda_vulkan_interop_supported_fn
+    );
+    insert_simple!(
+        "rt_cuda_import_external_memory_fd",
+        gpu::rt_cuda_import_external_memory_fd_fn
+    );
+    insert_simple!(
+        "rt_cuda_external_memory_devptr",
+        gpu::rt_cuda_external_memory_devptr_fn
+    );
+    insert_simple!(
+        "rt_cuda_destroy_external_memory",
+        gpu::rt_cuda_destroy_external_memory_fn
+    );
+    insert_simple!(
+        "rt_cuda_import_external_semaphore_fd",
+        gpu::rt_cuda_import_external_semaphore_fd_fn
+    );
+    insert_simple!(
+        "rt_cuda_wait_external_semaphore",
+        gpu::rt_cuda_wait_external_semaphore_fn
+    );
+    insert_simple!(
+        "rt_cuda_signal_external_semaphore",
+        gpu::rt_cuda_signal_external_semaphore_fn
+    );
+    insert_simple!(
+        "rt_cuda_destroy_external_semaphore",
+        gpu::rt_cuda_destroy_external_semaphore_fn
+    );
     insert_simple!("rt_gpu_mem_live_bytes", gpu::rt_gpu_mem_live_bytes_fn);
     insert_simple!("rt_gpu_mem_peak_bytes", gpu::rt_gpu_mem_peak_bytes_fn);
     insert_simple!(
@@ -3970,7 +4002,9 @@ mod tests {
             let Value::Int(bytes) = value else { panic!("{name} returned a non-integer") };
             #[cfg(windows)]
             assert!(bytes > 0, "{name} returned unavailable capacity");
-            #[cfg(not(windows))]
+            #[cfg(unix)]
+            assert_eq!(bytes > 0, name == "rt_host_disk_headroom_bytes_v1", "{name}");
+            #[cfg(not(any(windows, unix)))]
             assert_eq!(bytes, 0);
         }
         assert!(host_capacity::disk_headroom(&[]).is_err());

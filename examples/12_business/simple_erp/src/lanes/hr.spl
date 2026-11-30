@@ -1,0 +1,77 @@
+# HR & Payroll Lane — employees, leave, timesheets, payroll runs, and guarded writes
+
+use framework.guarded.{Tenant, Actor, Session, WriteResult, gate_write_for}
+use framework.registry.{LaneDef}
+
+struct Employee:
+    val id: i64
+    val name: text
+    val department: text
+    val role_title: text
+    val base_salary_minor: i64
+    val pto_balance_hours: i64
+    val active: bool
+
+struct LeaveRequest:
+    val id: i64
+    val employee_id: i64
+    val hours: i64
+    val leave_type: text
+    val status: text
+
+struct Timesheet:
+    val id: i64
+    val employee_id: i64
+    val project_id: i64
+    val hours: i64
+    val hourly_rate_minor: i64
+    val billable: bool
+
+struct PayrollRun:
+    val id: i64
+    val period: text
+    val gross_minor: i64
+    val tax_withheld_minor: i64
+    val net_minor: i64
+    val employee_count: i64
+
+pub fn validate_employee(emp: Employee) -> bool:
+    return (emp.id > 0 and emp.name.len() > 0 and emp.department.len() > 0 and emp.role_title.len() > 0 and emp.base_salary_minor >= 0 and emp.pto_balance_hours >= 0)
+
+pub fn validate_leave_request(req: LeaveRequest) -> bool:
+    return (req.id > 0 and req.employee_id > 0 and req.hours > 0 and req.leave_type.len() > 0)
+
+pub fn can_approve_leave(emp: Employee, req: LeaveRequest) -> bool:
+    return (emp.active and req.status == "pending" and req.hours > 0 and req.hours <= emp.pto_balance_hours)
+
+pub fn approve_leave(emp: Employee, req: LeaveRequest) -> LeaveRequest:
+    if !can_approve_leave(emp, req):
+        return req
+    return LeaveRequest { id: req.id, employee_id: req.employee_id, hours: req.hours, leave_type: req.leave_type, status: "approved" }
+
+pub fn deduct_pto(emp: Employee, hours: i64) -> Employee:
+    if hours <= 0 or hours > emp.pto_balance_hours:
+        return emp
+    return Employee { id: emp.id, name: emp.name, department: emp.department, role_title: emp.role_title, base_salary_minor: emp.base_salary_minor, pto_balance_hours: emp.pto_balance_hours - hours, active: emp.active }
+
+pub fn reject_leave(req: LeaveRequest) -> LeaveRequest:
+    if req.status != "pending":
+        return req
+    return LeaveRequest { id: req.id, employee_id: req.employee_id, hours: req.hours, leave_type: req.leave_type, status: "rejected" }
+
+pub fn run_payroll(run_id: i64, period: text, employees: [Employee], tax_rate_bps: i64) -> PayrollRun:
+    var gross = 0
+    var count = 0
+    for emp in employees:
+        if emp.active:
+            gross = gross + emp.base_salary_minor
+            count = count + 1
+    val tax = gross * tax_rate_bps / 10000
+    val net = gross - tax
+    return PayrollRun { id: run_id, period: period, gross_minor: gross, tax_withheld_minor: tax, net_minor: net, employee_count: count }
+
+pub fn timesheet_cost_minor(ts: Timesheet) -> i64:
+    return ts.hours * ts.hourly_rate_minor
+
+pub fn submit_hr_write(lanes: [LaneDef], session: Session, tenant: Tenant, user: Actor, emp: Employee, key: text, used_keys: [text]) -> WriteResult:
+    return gate_write_for(lanes, session, tenant, user, "hr.write", validate_employee(emp), key, used_keys)

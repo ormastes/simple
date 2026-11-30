@@ -1,0 +1,415 @@
+# Purpose and audience: Plan Section 16 End-to-End Security & SSO System Acceptance Specification.
+# Covers all 15 required Section 16 scenario areas against real Phase 0-5 modules.
+# @req REQ-SEC-SECTION16-E2E-ACCEPTANCE
+# plan: doc/03_plan/infra/security/security_sso_architecture_implementation_plan.md
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use compiler.mdsoc.security.{
+    check_security_dependency,
+    check_security_export_classified,
+    verify_security_gate_coverage,
+    validate_security_dimension,
+    security_dimension_def
+}
+use compiler.mdsoc.weaving.join_point.{JoinPointContext}
+use std.common.contracts.security.authority_v1.{
+    AuditDurabilityObligation,
+    PrincipalId,
+    RealmId
+}
+use std.common.contracts.security.authority_descriptor_v1.{
+    AuthorityDescriptorV1,
+    EnrollmentStatusV1
+}
+use std.common.contracts.security.provider_v1.{
+    AssuranceLevel,
+    CryptoAlgorithmId,
+    KeyPurpose,
+    ProviderRequirementV1
+}
+use std.common.crypto.dyn_facade.{chacha20_poly1305_encrypt_qualified}
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign}
+use std.common.crypto.sha256.{sha256_bytes}
+use std.common.crypto.types.{bytes_to_hex, crypto_text_to_bytes}
+use std.common.jwt.claims.{get_claim}
+use std.common.jwt.decode.{json_parse_object}
+use std.common.jwt.encode.{base64url_encode, base64url_encode_bytes}
+use std.common.jwt.jwks.{JwksKeyCacheV1}
+use std.common.jwt.sign.{jwt_sign_eddsa}
+use std.common.jwt.verify.{verify_jwt_with_jwks}
+use std.common.security.algorithm_selector.{AlgorithmPolicyV1, select_best_provider}
+use std.common.security.policy_compiler_v1.{
+    SecurityPolicyConfigV1,
+    compile_security_policy,
+    merge_workspace_policy,
+    parse_sdn_security_policy
+}
+use std.common.security.verification_cache_v1.{
+    CacheLookupOutcomeV1,
+    ScopedConnectionPoolV1,
+    VerificationCacheKeyV1,
+    VerificationCacheV1
+}
+use std.nogc_sync_mut.io.time_ops.{current_time_ms}
+use std.nogc_sync_mut.oidc.id_token.{IdTokenValidator}
+use std.nogc_sync_mut.security.audit_pipeline_v1.{
+    SecurityAuditPipelineV1,
+    verify_audit_checkpoint
+}
+use std.nogc_sync_mut.security.auth.context_propagation.{
+    attenuate_security_context,
+    enter_owned_task_context,
+    exit_owned_task_context,
+    resolve_owned_task_context
+}
+use std.nogc_sync_mut.security.aspects.auth_advice.{resolve_security_context}
+use std.nogc_sync_mut.security.broker.ssecd_service_v1.{
+    BrokerLeaseRequestV1,
+    SsecdBrokerV1
+}
+use std.nogc_sync_mut.security.enforcement.capability.{
+    Capability,
+    CapabilityStore,
+    ScopedReadFile,
+    parse_capability
+}
+use std.nogc_sync_mut.security.enforcement.gate.{CapabilityGate}
+use std.nogc_sync_mut.security.enforcement.resolver.{PermissionResolver}
+use std.nogc_sync_mut.security.mobile.mobile_session_v1.{
+    AndroidBinderTransactionV1,
+    MobileRecoveryActionV1,
+    MobileSessionControllerV1,
+    android_keystore_capabilities,
+    verify_android_binder_caller
+}
+use std.nogc_sync_mut.security.providers.freebsd_provider_v1.{verify_freebsd_retained_fd}
+use std.nogc_sync_mut.security.providers.netbsd_provider_v1.{
+    NetBsdPeerCredentialsV1,
+    verify_netbsd_independent_qualification
+}
+use std.nogc_sync_mut.security.providers.registry_v1.{domain_separated_payload}
+use std.nogc_sync_mut.security.providers.simpleos_provider_v1.{
+    SimpleOsHalCapabilitiesV1,
+    simpleos_provider_capabilities
+}
+use std.nogc_sync_mut.security.providers.windows_provider_v1.{
+    WindowsPipeCallerV1,
+    verify_windows_named_pipe_caller,
+    windows_cng_tpm_capabilities,
+    windows_dpapi_vault_capabilities
+}
+use std.nogc_sync_mut.security.sso.device_flow_v1.{DeviceAuthorizationServiceV1}
+use std.nogc_sync_mut.security.sso.dpop_v1.{create_dpop_proof, verify_dpop_proof}
+use std.nogc_sync_mut.security.sso.pkce_v1.{create_pkce_pair}
+use std.nogc_sync_mut.security.sso.refresh_manager_v1.{
+    ClientRefreshStateV1,
+    ClientSessionTokensV1,
+    SingleFlightRefreshManagerV1
+}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
+use std.nogc_sync_mut.security.ssod.enrollment_service_v1.{
+    approve_pending_enrollment,
+    begin_device_enrollment,
+    complete_device_enrollment,
+    enrollment_challenge_bytes
+}
+use std.nogc_sync_mut.security.ssod.ssh_broker_v2.{
+    BrokerOwnedSshParamsV2,
+    ConstrainedAgentParamsV2,
+    SshTargetV2,
+    build_broker_owned_ssh_plan_v2,
+    build_constrained_agent_ssh_plan_v2
+}
+use std.nogc_sync_mut.security.ssod.ssh_ca_service_v1.{
+    CaKeyPairV1,
+    SshCaServiceV1,
+    verify_ssh_certificate
+}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{
+    SsodClientRegistrationV1,
+    SsodServerV1
+}
+use std.nogc_sync_mut.security.vault.envelope_v1.{
+    Argon2KdfParamsV1,
+    Argon2KdfPolicyV1,
+    VaultNonceAllocatorV1
+}
+use std.nogc_sync_mut.security.vault.vault_store_v1.{VaultStoreV1}
+use std.nogc_sync_mut.security.web.bff_v1.{WebBffServiceV1}
+use std.nogc_sync_mut.security.web.webauthn_v1.{
+    WebAuthnAssertionResponseV1,
+    WebAuthnCredentialRecordV1,
+    rp_id_sha256_hex,
+    webauthn_assertion_payload
+}
+use std.nogc_sync_mut.security.workload.admission_v1.{
+    GatewayCallerProofV1,
+    WorkloadExecutionIntentV1,
+    admit_workload_execution
+}
+use std.security.types.{SecurityContext}
+
+fn _e2e_seed(tag: u8) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < 32:
+        out.push(((tag as i64 + i * 3) % 256).to_u8())
+        i = i + 1
+    out
+
+describe "Section 16 Security & SSO End-to-End Acceptance Suite":
+    it "passes Scenarios 1-5 (MDSOC closure, context, policy, filesystem, and crypto)":
+        step("Scenario 1: MDSOC security dimension, nested check, export classification, gate coverage")
+        expect(validate_security_dimension(security_dimension_def()).is_ok()).to_equal(true)
+        expect(check_security_dependency("std.security.crypto.aes_gcm", "std.security.audit.audit_log").?).to_equal(true)
+        expect(check_security_export_classified("std.security.unknown.hack", "x").is_err()).to_equal(true)
+        expect(verify_security_gate_coverage("delete_user", "std.admin", [], true).is_err()).to_equal(true)
+
+        step("Scenario 2: Forged attributes ignored; owned task context scoped and anonymized")
+        val forged_jp = JoinPointContext(
+            function_name: "delete_file",
+            module_path: "app.files",
+            signature: "",
+            attributes: ["user=root", "session=forged", "cap=admin:*"],
+            effects: []
+        )
+        val resolved = resolve_security_context(forged_jp)
+        expect(resolved.is_authenticated()).to_equal(false)
+        expect(resolved.user_id).to_equal("")
+        val ctx = SecurityContext(
+            peer_addr: "127.0.0.1",
+            session_id: "sess-1",
+            user_id: "alice",
+            correlation_id: "corr-e2e-1",
+            capabilities: ["filesystem:/ws/proj"]
+        )
+        val tok = enter_owned_task_context(ctx)
+        expect(resolve_owned_task_context(tok).user_id).to_equal("alice")
+        val att = attenuate_security_context(ctx, ["filesystem:/ws/proj/src", "admin:*"])
+        expect(att.capabilities.len()).to_equal(1)
+        exit_owned_task_context(tok)
+
+        step("Scenario 3: Directional wildcards & SDN workspace policy tightening only")
+        var cs = CapabilityStore.new()
+        val exp_ms = current_time_ms() + 600000
+        expect(cs.grant("alice", Capability.FileSystem(path: "/ws/proj"), "admin", exp_ms).is_ok()).to_equal(true)
+        val gate = CapabilityGate.new(PermissionResolver.new(cs))
+        expect(gate.check_access(ctx, Capability.FileSystem(path: "/ws/proj/a.spl")).is_ok()).to_equal(true)
+        expect(gate.check_access(ctx, Capability.FileSystem(path: "/etc/passwd")).is_err()).to_equal(true)
+
+        val host_sdn = "security:\n  version: 1\n  realm: corp.local\n  min_assurance: software_protected\n  approved_algorithms: ed25519,chacha20-poly1305\n  required_gates: authority_admission\n  trusted_issuers: https://sso.corp.local\n  offline_max_age_sec: 3600\n  max_lease_sec: 900\n  require_durable_audit: true"
+        val bad_ws = parse_sdn_security_policy("security:\n  realm: corp.local\n  max_lease_sec: 7200", parse_sdn_security_policy(host_sdn, SecurityPolicyConfigV1.default_host("corp.local")).unwrap()).unwrap()
+        val host_cfg = parse_sdn_security_policy(host_sdn, SecurityPolicyConfigV1.default_host("corp.local")).unwrap()
+        expect(merge_workspace_policy(host_cfg, bad_ws).is_err()).to_equal(true)
+
+        step("Scenario 4: Filesystem traversal & retained dirfd confinement")
+        val scoped_rf = ScopedReadFile(root: "/ws/proj")
+        expect(scoped_rf.read_text("/ws/proj/../secret.txt")).to_be_nil()
+        expect(verify_freebsd_retained_fd(4, "../secret.txt").is_err()).to_equal(true)
+        expect(verify_freebsd_retained_fd(4, "config.sdn").is_ok()).to_equal(true)
+
+        step("Scenario 5: Algorithm selector + AEAD + dynamic non-downgrade")
+        val no_downgrade = chacha20_poly1305_encrypt_qualified(0, _e2e_seed(1u8), [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8], crypto_text_to_bytes("aad"), crypto_text_to_bytes("hello"), true)
+        expect(no_downgrade.is_err()).to_equal(true)
+        val sel = select_best_provider(
+            [windows_dpapi_vault_capabilities(), windows_cng_tpm_capabilities(true)],
+            ProviderRequirementV1(
+                required_algorithm: CryptoAlgorithmId.EcdsaP256,
+                purpose: KeyPurpose.DeviceEnrollment,
+                min_assurance: AssuranceLevel.HardwareKeyCustody,
+                require_hardware_nonexportable: true,
+                require_user_verification: false,
+                require_app_isolation: false,
+                require_available_when_locked: false,
+                require_pq_hybrid: false,
+                require_fips_validated: false
+            ),
+            AlgorithmPolicyV1.default_policy()
+        )
+        expect(sel.unwrap().provider_id).to_equal("windows.cng_pcp_tpm")
+
+    it "passes Scenarios 6-10 (custody, enrollment, OIDC/OAuth, WebAuthn, and Browser BFF)":
+        step("Scenario 6: Vault custody, broker lock, pipe/SimpleOS/NetBSD caller gates")
+        expect(verify_windows_named_pipe_caller("S-1-5-21-1", "logon-1", WindowsPipeCallerV1(caller_sid: "S-1-5-21-1", logon_session_id: "logon-1", is_remote_client: true, has_dacl_match: true)).is_err()).to_equal(true)
+        expect(verify_netbsd_independent_qualification(1000, NetBsdPeerCredentialsV1(uid: 1000, gid: 1000, pid: 10, unpriv_verified: true, qualification_stamp: "netbsd-v1:ok"), true).is_err()).to_equal(true)
+        var hal = SimpleOsHalCapabilitiesV1.full(2, true)
+        hal.restricted_key_objects = false
+        expect(simpleos_provider_capabilities(hal).is_err()).to_equal(true)
+
+        val salt = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+        val kdf = Argon2KdfParamsV1(m_cost_kib: 8, t_cost: 1, parallelism: 1, salt: salt, output_len: 32)
+        val cal = Argon2KdfPolicyV1.test_calibrated()
+        var wrap_alloc = VaultNonceAllocatorV1.new(9, 4)
+        val wrap_nonce = wrap_alloc.next_nonce().unwrap()
+        var vault = VaultStoreV1.create_locked_with_password("corp.local", _e2e_seed(5u8), crypto_text_to_bytes("pass"), kdf, cal, wrap_nonce).unwrap()
+        expect(vault.unlock_with_password(crypto_text_to_bytes("pass"), kdf, cal).is_ok()).to_equal(true)
+        expect(vault.publish_record("k1", KeyPurpose.SshUserAuth, crypto_text_to_bytes("vault-secret")).is_ok()).to_equal(true)
+        expect(bytes_to_hex(vault.read_record("k1", KeyPurpose.SshUserAuth).unwrap())).to_equal(bytes_to_hex(crypto_text_to_bytes("vault-secret")))
+        val wipe = vault.lock()
+        expect(wipe.residual_nonzero_slots).to_equal(0u64)
+        expect(vault.is_unlocked()).to_equal(false)
+
+        var broker = SsecdBrokerV1.new(1, "corp.local", 8, 8)
+        broker.registry.register_provider(windows_dpapi_vault_capabilities())
+        val sh = broker.open_session_handle("sid:1", "alice", "dev-1", AssuranceLevel.SoftwareProtected, 1000, 60000).unwrap()
+        broker.lock_and_revoke_all()
+        expect(broker.acquire_lease("sid:1", sh, BrokerLeaseRequestV1(target: "host://1", purpose: "grant-issue", audience: "host://1", scope: "exec", ttl_ms: 1000), 1100).is_err()).to_equal(true)
+
+        step("Scenario 7: Enrollment challenge proof, replay block, and dual-control approval")
+        val uca = CaKeyPairV1.from_seed("uca-e2e", "user-ca", _e2e_seed(11u8)).unwrap()
+        val hca = CaKeyPairV1.from_seed("hca-e2e", "host-ca", _e2e_seed(12u8)).unwrap()
+        val tmk = CaKeyPairV1.from_seed("tmk-e2e", "trust-mgmt", _e2e_seed(13u8)).unwrap()
+        val oidc = CaKeyPairV1.from_seed("oidc-e2e", "oidc", _e2e_seed(14u8)).unwrap()
+        val pmk = CaKeyPairV1.from_seed("pmk-e2e", "policy", _e2e_seed(15u8)).unwrap()
+        val adesc = AuthorityDescriptorV1(
+            realm: RealmId(value: "corp.local"),
+            issuer_url: "https://sso.corp.local",
+            tls_ca_pem: "PEM",
+            policy_verify_pubkey_hex: pmk.pubkey_hex,
+            ssh_user_ca_pubkey_hex: uca.pubkey_hex,
+            ssh_host_ca_pubkey_hex: hca.pubkey_hex,
+            oidc_verify_pubkey_hex: oidc.pubkey_hex,
+            trust_mgmt_pubkey_hex: tmk.pubkey_hex,
+            version: 1,
+            valid_from_sec: 100,
+            valid_until_sec: 999999
+        )
+        var store = AuthorityStoreV1.new("corp.local")
+        store.register_principal("alice")
+        store.register_principal("approver")
+        val sess = store.create_session("alice", "dev-1", "ed25519", 1000 * 1000, 3600000).unwrap()
+        val dev_seed = _e2e_seed(21u8)
+        val dev_pub = ed25519_pubkey(dev_seed)
+        val ch = begin_device_enrollment(store, adesc, sess, 1, dev_pub, "developer", 1000, 120).unwrap()
+        val ch_sig = pure_ed25519_sign(dev_seed, dev_pub, domain_separated_payload(KeyPurpose.DeviceEnrollment, enrollment_challenge_bytes(ch)))
+        val pend = complete_device_enrollment(store, adesc, ch.tx_id, dev_pub, ch_sig, false, 1010).unwrap()
+        expect(approve_pending_enrollment(store, pend, PrincipalId(value: "alice"), 1020).is_err()).to_equal(true)
+        val app = approve_pending_enrollment(store, pend, PrincipalId(value: "approver"), 1020).unwrap()
+        val ok_app = match app.status:
+            EnrollmentStatusV1.Approved: true
+            _: false
+        expect(ok_app).to_equal(true)
+
+        step("Scenario 8-10: OIDC/PKCE/Device/Refresh/DPoP, WebAuthn Level 3, and Browser BFF")
+        var srv = SsodServerV1.new("corp.local", "https://sso.corp.local", _e2e_seed(31u8), _e2e_seed(32u8), _e2e_seed(33u8), _e2e_seed(34u8), "caret.corp.local", ["https://caret.corp.local"]).unwrap()
+        srv.store.register_principal("alice")
+        srv.register_client(SsodClientRegistrationV1(
+            client_id: "caret-cli",
+            redirect_uri: "http://127.0.0.1:49152/cb",
+            allowed_scopes: ["openid"],
+            is_public_client: true
+        ))
+        val jwks_resp = srv.handle_http_request("GET", "/.well-known/jwks.json", "", 2000)
+        val jwks_json = jwks_resp.body
+        val pkce = create_pkce_pair("verifier-e2e-01234567890123456789012345678901234567").unwrap()
+        val auth_body = "{\"client_id\":\"caret-cli\",\"redirect_uri\":\"http://127.0.0.1:49152/cb\",\"state\":\"st-e2e\",\"nonce\":\"nonce-e2e\",\"code_challenge\":\"" + pkce.code_challenge + "\",\"code_challenge_method\":\"S256\",\"principal_id\":\"alice\",\"scope\":\"openid\"}"
+        val auth_resp = srv.handle_http_request("POST", "/oauth2/authorize", auth_body, 2000)
+        expect(auth_resp.status).to_equal(200)
+        val code = get_claim(json_parse_object(auth_resp.body), "code")
+        val tok = srv.exchange_authorization_code("caret-cli", "http://127.0.0.1:49152/cb", code, pkce.code_verifier, 2010).unwrap()
+        expect(verify_jwt_with_jwks(tok.id_token, jwks_json, ["EdDSA"]).is_ok()).to_equal(true)
+        expect(IdTokenValidator.new("https://sso.corp.local", "caret-cli").validate_strict(tok.id_token, jwks_json, "nonce-e2e", ["EdDSA"], 2010).is_ok()).to_equal(true)
+        val none_tok = base64url_encode("{\"alg\":\"none\"}") + "." + base64url_encode("{\"sub\":\"alice\"}") + ".sig"
+        expect(verify_jwt_with_jwks(none_tok, jwks_json, ["EdDSA"]).is_err()).to_equal(true)
+
+        var rm = SingleFlightRefreshManagerV1.new()
+        rm.register_session("s1", ClientSessionTokensV1(
+            family_id: tok.refresh_family_id,
+            client_id: "caret-cli",
+            access_token: tok.access_token,
+            refresh_token: tok.refresh_token,
+            state: ClientRefreshStateV1.Idle,
+            generation: 1
+        ))
+        val rotated = rm.execute_refresh("s1", srv.store, "rt-e2e-2", "at-e2e-2").unwrap()
+        expect(rotated.generation).to_equal(2)
+        expect(srv.exchange_refresh_token("caret-cli", tok.refresh_family_id, tok.refresh_token, 2020).is_err()).to_equal(true)
+
+        val dpop_seed = _e2e_seed(35u8)
+        val dpop_pub = ed25519_pubkey(dpop_seed)
+        val proof = create_dpop_proof(dpop_seed, "GET", "https://sso.corp.local/api", "jti-e2e", 2020, tok.access_token).unwrap()
+        val thumb = bytes_to_hex(sha256_bytes(dpop_pub))
+        expect(verify_dpop_proof(proof, "GET", "https://sso.corp.local/api", tok.access_token, thumb, 2025, 60).is_ok()).to_equal(true)
+
+        val wa_seed = _e2e_seed(36u8)
+        val wa_pub = ed25519_pubkey(wa_seed)
+        expect(srv.webauthn.register_credential(WebAuthnCredentialRecordV1(credential_id: "cred-e2e", principal_id: "alice", pubkey_32: wa_pub, rp_id: "caret.corp.local", sign_count: 1, backup_eligible: false, hardware_attested: true, revoked: false)).is_ok()).to_equal(true)
+        val wch = srv.webauthn.begin_authentication("https://caret.corp.local", true, true, true, 2030, 60).unwrap()
+        val rph = rp_id_sha256_hex("caret.corp.local")
+        val wsig = pure_ed25519_sign(wa_seed, wa_pub, webauthn_assertion_payload(wch.challenge_text, "https://caret.corp.local", rph, 2, true, true))
+        expect(srv.webauthn.verify_assertion(WebAuthnAssertionResponseV1(challenge_id: wch.challenge_id, credential_id: "cred-e2e", client_data_type: "webauthn.get", client_data_challenge: wch.challenge_text, client_data_origin: "https://caret.corp.local", rp_id_hash_hex: rph, user_present: true, user_verified: true, backup_eligible: false, sign_count: 2, signature: wsig), 2035).is_ok()).to_equal(true)
+
+        var bff = WebBffServiceV1.new("https://caret.corp.local", "caret-bff", "https://caret.corp.local/cb")
+        val btx = bff.begin_login("state-verifier-012345678901234567890123456789", 3000).unwrap().0
+        val bsess = bff.complete_callback(btx.tx_cookie, btx.state, "https://caret.corp.local/cb", "alice", "a-1", "r-1", 3010, 3600).unwrap().0
+        expect(bff.open_websocket("ws-e2e", bsess.session_cookie, "https://sibling.corp.local", 3020).is_err()).to_equal(true)
+        expect(bff.open_websocket("ws-e2e", bsess.session_cookie, "https://caret.corp.local", 3020).is_ok()).to_equal(true)
+        expect(bff.authorize_websocket_command("ws-e2e", 3021).is_ok()).to_equal(true)
+        bff.logout(bsess.session_cookie)
+        expect(bff.authorize_websocket_command("ws-e2e", 3025).is_err()).to_equal(true)
+
+    it "passes Scenarios 11-15 (SSH CA/KRL/V2, Mobile, Workloads, Audit Recovery, and Caching)":
+        step("Scenario 11: SSH CA/KRL revocation & V2 broker/constrained-agent transport")
+        val uca = CaKeyPairV1.from_seed("uca-s11", "user-ca", _e2e_seed(41u8)).unwrap()
+        val hca = CaKeyPairV1.from_seed("hca-s11", "host-ca", _e2e_seed(42u8)).unwrap()
+        val tmk = CaKeyPairV1.from_seed("tmk-s11", "trust-mgmt", _e2e_seed(43u8)).unwrap()
+        val ca = SshCaServiceV1.new("corp.local", uca, hca, tmk).unwrap()
+        var store = AuthorityStoreV1.new("corp.local")
+        store.register_principal("alice")
+        val sess = store.create_session("alice", "dev-1", "ed25519", 1000 * 1000, 3600000).unwrap()
+        val upub = ed25519_pubkey(_e2e_seed(44u8))
+        val ucert = ca.issue_user_certificate(store, sess, 1, upub, ["alice"], "alice", true, 1000, 3600).unwrap()
+        val krl = ca.revoke_certificate_and_publish_krl(store, ucert.serial, 1100)
+        expect(verify_ssh_certificate(ucert, uca.pubkey, "alice", krl, 1, 1200).is_err()).to_equal(true)
+        val target = SshTargetV2(host: "10.0.0.9", port: 22, user: "alice", host_alias: "build.corp.local", known_hosts_path: "/etc/ssh/kh", remote_executable: "/usr/bin/simple")
+        expect(build_broker_owned_ssh_plan_v2(target, BrokerOwnedSshParamsV2(identity_path: "/k/id", certificate_path: "/k/cert", verified_host_ca_hex: hca.pubkey_hex)).is_ok()).to_equal(true)
+        expect(build_constrained_agent_ssh_plan_v2(target, ConstrainedAgentParamsV2(explicit_agent_socket: "/run/ssecd.sock", exact_key_fingerprint: "fp-1", session_binding_supported: false, verified_host_ca_hex: hca.pubkey_hex)).is_err()).to_equal(true)
+
+        step("Scenario 12: Mobile lifecycle, backup transfer, Binder check, and revocation")
+        expect(verify_android_binder_caller(AndroidBinderTransactionV1(
+            calling_uid: 10100,
+            calling_pid: 42,
+            expected_uid: 10100,
+            has_signature_permission: false,
+            claimed_package_name: "com.simple.caret"
+        )).is_err()).to_equal(true)
+        expect(android_keystore_capabilities(true).app_isolated).to_equal(true)
+        var mob = MobileSessionControllerV1.new("com.simple.caret", "ios", AssuranceLevel.UserVerifiedHardware, 1, 5000)
+        mob.on_backup_restored_on_new_device()
+        val rec_act = mob.resume_and_revalidate(2000, 1, true)
+        val reenroll = match rec_act:
+            MobileRecoveryActionV1.RequireDeviceReenrollment(_): true
+            _: false
+        expect(reenroll).to_equal(true)
+
+        step("Scenario 13: Workload admission rejects header-only caller & blocks agent escalation")
+        val intent_agent = WorkloadExecutionIntentV1(operation_id: "op-e2e-1", host_audience: "host://build-1", workspace_root: "/ws/app", environment_digest: "env-abc", operation: "agent.exec", is_agent_workload: true, may_outlive_session: true, max_lease_ms: 900000)
+        expect(admit_workload_execution(store, GatewayCallerProofV1.UntrustedHeaderOnly("alice"), intent_agent, "host://build-1", "env-abc", ["agent.exec"], 1000000).is_err()).to_equal(true)
+        expect(admit_workload_execution(store, GatewayCallerProofV1.VerifiedSshPrincipal("alice", sess.session_id.value, 1), intent_agent, "host://build-1", "env-abc", ["agent.exec"], 1000000).is_err()).to_equal(true)
+
+        step("Scenario 14-15: Durable audit recovery, verification cache invalidation, and pool scoping")
+        var pipe = SecurityAuditPipelineV1.new(16)
+        expect(pipe.append_event("exec", "alice", "/ws", "deny", AuditDurabilityObligation.DurableIntentBeforeEffect, "token=raw123", 1000, false).is_err()).to_equal(true)
+        val rec = pipe.append_event("exec", "alice", "/ws", "allow", AuditDurabilityObligation.DurableIntentBeforeEffect, "token=raw123", 1000, true).unwrap()
+        expect(rec.details_redacted.contains("raw123")).to_equal(false)
+        val cp = pipe.sign_checkpoint(_e2e_seed(45u8), 1005).unwrap()
+        expect(verify_audit_checkpoint(cp)).to_equal(true)
+
+        var vcache = VerificationCacheV1.new(8, 4)
+        val ck = VerificationCacheKeyV1(artifact_digest: "a1", issuer_realm: "corp.local", key_revision: 1, alg: "ed25519", signed_purpose: "oidc", rule_version: 1, claim_context: "alice")
+        vcache.put_positive(ck, "alice", 5000, 1, 1)
+        val hit_ok = match vcache.lookup(ck, 1, 1, 2000):
+            CacheLookupOutcomeV1.HitPositive(p): p == "alice"
+            _: false
+        expect(hit_ok).to_equal(true)
+        val hit_revoked = match vcache.lookup(ck, 2, 1, 2000):
+            CacheLookupOutcomeV1.MissOrStale(_): true
+            _: false
+        expect(hit_revoked).to_equal(true)
+
+        var pool = ScopedConnectionPoolV1.new(4)
+        val h_conn = pool.acquire("host://build-1", "alice", 1, "tls-1", 1000, 60000).unwrap()
+        pool.release(h_conn.0.conn_id, 1010)
+        val agent_conn = pool.acquire("host://build-1", "alice", 2, "tls-1", 1020, 60000).unwrap()
+        expect(agent_conn.1).to_equal(false)

@@ -1122,9 +1122,6 @@ mod tests {
         samples.sort_unstable();
         let p50 = samples[(samples.len() - 1) * 50 / 100];
         let p95 = samples[(samples.len() - 1) * 95 / 100];
-        let checksum = pixels.iter().fold(1469598103934665603u64, |hash, pixel| {
-            (hash ^ u64::from(*pixel)).wrapping_mul(1099511628211)
-        });
         let rss_kib = std::fs::read_to_string("/proc/self/status")
             .ok()
             .and_then(|status| {
@@ -1135,7 +1132,58 @@ mod tests {
                 })
             })
             .unwrap_or(0);
+
+        // Pixel proof, outside the timed loop: one more damaged present with
+        // the pre-present read-back armed, compared with the CPU model of the
+        // whole frame (retained regions + this frame's damage).
+        let verify_revision = next_revision + frames as i64;
+        let readback = rt_vulkan_alloc_buffer(byte_count, 0x80);
+        assert!(readback > 0);
+        let (sc_ref, readback_ref) = {
+            let state = STATE.lock();
+            (
+                state.swapchains.get(&swapchain).cloned().expect("swapchain"),
+                state.buffers.get(&readback).cloned().expect("readback buffer"),
+            )
+        };
+        assert!(
+            sc_ref.set_present_readback(Some(readback_ref.clone())),
+            "window swapchain images cannot be a transfer source (set SIMPLE_VULKAN_PRESENT_READBACK=1)"
+        );
+        upload_damage_rows(buffer, &mut pixels, &mut damage_pixels, verify_revision);
+        let status = rt_vulkan_present_buffer_regions_raw(
+            swapchain,
+            buffer,
+            width,
+            height,
+            verify_revision,
+            rect.as_ptr() as i64,
+            32,
+        );
+        assert!(status >= 3, "{}", STATE.lock().last_error);
+        let presented_readback_bytes = sc_ref.last_present_readback_bytes() as i64;
+        assert_eq!(presented_readback_bytes, byte_count);
+        let presented = readback_ref
+            .download(byte_count as u64)
+            .expect("download presented frame");
+        let mismatch = presented
+            .chunks_exact(4)
+            .zip(pixels.iter())
+            .filter(|(px, want)| u32::from_le_bytes([px[0], px[1], px[2], px[3]]) != **want)
+            .count();
+        assert!(sc_ref.set_present_readback(None));
+        drop(readback_ref);
+        drop(sc_ref);
+        assert_eq!(rt_vulkan_free_buffer(readback), 1);
+        let checksum = pixels.iter().fold(1469598103934665603u64, |hash, pixel| {
+            (hash ^ u64::from(*pixel)).wrapping_mul(1099511628211)
+        });
+        let presented_checksum = presented.chunks_exact(4).fold(1469598103934665603u64, |hash, px| {
+            (hash ^ u64::from(u32::from_le_bytes([px[0], px[1], px[2], px[3]]))).wrapping_mul(1099511628211)
+        });
         println!("window_present_damage width={width} height={height} frames={frames} damage_x=0 damage_y=0 damage_w={width} damage_h=43 damage_bytes={expected_damage_bytes} source_update_bytes={expected_damage_bytes} dynamic_content=true damage_rects=1 p50_ns={p50} p95_ns={p95} rss_kib={rss_kib} readback_bytes=0 fallback=false completion_known=true present_mode=window-swapchain native_present_mode={native_present_mode} checksum={checksum} device_type={device_type} device={identity}");
+        println!("window_present_verify width={width} height={height} revision={verify_revision} presented_readback_bytes={presented_readback_bytes} presented_mismatch={mismatch} presented_checksum={presented_checksum} model_checksum={checksum}");
+        assert_eq!(mismatch, 0, "presented 8K window frame differs from the source model");
         assert_eq!(rt_vulkan_free_buffer(buffer), 1);
         assert_eq!(rt_vulkan_destroy_swapchain(swapchain), 1);
         assert_eq!(rt_vulkan_shutdown(), 1);

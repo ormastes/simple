@@ -58,6 +58,17 @@ physical_xrandr_has_8k80() {
     '
 }
 
+require_physical_xrandr_mode() {
+    if ! xrandr_props=$(xrandr --props); then
+        printf '%s=blocked reason=physical-xrandr-query-failed\n' "$1"
+        return 2
+    fi
+    if ! printf '%s\n' "$xrandr_props" | physical_xrandr_has_8k80; then
+        printf '%s=blocked reason=physical-edid-8k80-mode-not-active\n' "$1"
+        return 2
+    fi
+}
+
 if [ "${1:-}" = "--self-test" ]; then
     positive='DP-0 connected primary 7680x4320+0+0
     EDID:
@@ -88,10 +99,7 @@ if [ "${1:-}" = "--admit-physical-display" ]; then
         echo "engine2d_vulkan_window_8k_display_admission=blocked reason=physical-display-unreachable"
         exit 2
     fi
-    if ! xrandr --props | physical_xrandr_has_8k80; then
-        echo "engine2d_vulkan_window_8k_display_admission=blocked reason=physical-edid-8k80-mode-not-active"
-        exit 2
-    fi
+    require_physical_xrandr_mode engine2d_vulkan_window_8k_display_admission || exit 2
     echo engine2d_vulkan_window_8k_display_admission=pass
     exit 0
 fi
@@ -130,10 +138,7 @@ if [ "$PHYSICAL" = "1" ]; then
         echo "engine2d_vulkan_window_8k_evidence_status=blocked reason=physical-display-unreachable"
         exit 2
     fi
-    if ! xrandr --props | physical_xrandr_has_8k80; then
-        echo "engine2d_vulkan_window_8k_evidence_status=blocked reason=physical-edid-8k80-mode-not-active"
-        exit 2
-    fi
+    require_physical_xrandr_mode engine2d_vulkan_window_8k_evidence_status || exit 2
 elif [ -n "${ENGINE2D_VULKAN_X11_DISPLAY:-}" ]; then
     if ! claim_display "$DISPLAY_NUMBER"; then
         echo "engine2d_vulkan_window_8k_evidence_status=blocked reason=x11-display-already-claimed"
@@ -198,6 +203,8 @@ fi
 
 if ! (
     cd "$ROOT/src/compiler_rust"
+    # Opt-in TRANSFER_SRC swapchain images for the one pixel-verify present.
+    export SIMPLE_VULKAN_PRESENT_READBACK=1
     if [ "$PHYSICAL" = "1" ]; then
         VK_ICD_FILENAMES="$ICD" cargo test -p simple-runtime --release --features vulkan \
             vulkan_graphics_runtime::vulkan_graphics_runtime_swapchain::tests::bench_window_swapchain_present_8k_one_percent_damage \
@@ -215,11 +222,25 @@ if ! (
 fi
 sed -n '1,160p' "$RECEIPT"
 
-grep -q '^window_present_damage width=7680 height=4320 ' "$RECEIPT"
-grep -q 'damage_bytes=1320960 source_update_bytes=1320960 dynamic_content=true damage_rects=1 ' "$RECEIPT"
-grep -q 'readback_bytes=0 fallback=false completion_known=true ' "$RECEIPT"
-grep -q 'present_mode=window-swapchain ' "$RECEIPT"
-grep -q "device_type=$DEVICE_TYPE " "$RECEIPT"
+# Each receipt fact is required; a missing one names itself instead of
+# letting `set -e` exit with no verdict line.
+need() {
+    grep -q "$1" "$RECEIPT" || {
+        echo "engine2d_vulkan_window_8k_evidence_status=failed reason=receipt-missing field=$2"
+        exit 1
+    }
+}
+need 'window_present_damage width=7680 height=4320 ' window-present-damage-line
+need 'damage_bytes=1320960 source_update_bytes=1320960 dynamic_content=true damage_rects=1 ' damage-bytes
+need 'readback_bytes=0 fallback=false completion_known=true ' timed-loop-no-readback
+need 'present_mode=window-swapchain ' present-mode
+need "device_type=$DEVICE_TYPE " "device-type-$DEVICE_TYPE"
+# Pixel proof: one extra present read back before its present barrier and
+# compared with the CPU model of the whole 8K frame (retained + damage).
+grep -q "window_present_verify width=7680 height=4320 .*presented_readback_bytes=132710400 presented_mismatch=0 " "$RECEIPT" || {
+    echo "engine2d_vulkan_window_8k_evidence_status=failed reason=presented-frame-not-pixel-verified"
+    exit 1
+}
 if [ "$PHYSICAL" = "1" ]; then
     awk '
         /^window_present_damage / {
@@ -238,7 +259,7 @@ if [ "$PHYSICAL" = "1" ]; then
         echo "engine2d_vulkan_window_8k_evidence_status=failed reason=physical-receipt-incomplete-or-over-budget"
         exit 1
     }
-    echo "engine2d_vulkan_window_8k_evidence_status=pass scope=physical-8k80-window-present"
+    echo "engine2d_vulkan_window_8k_evidence_status=pass scope=physical-8k80-window-present-pixel-verified"
 else
-    echo "engine2d_vulkan_window_8k_evidence_status=pass scope=xvfb-device-present-proxy"
+    echo "engine2d_vulkan_window_8k_evidence_status=pass scope=xvfb-window-present-pixel-verified"
 fi

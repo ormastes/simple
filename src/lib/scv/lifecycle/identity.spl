@@ -2,7 +2,11 @@
 # Stable logical change identity and immutable revision derivation.
 
 use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{dir_exists, dir_list_or_empty, file_exists, file_read}
 use std.scv.lifecycle.model.{ChangeIdentity, RevisionIdentity, RevisionAliases, LifecycleResult, lifecycle_ok, lifecycle_error}
+use std.scv.lifecycle.codec.{lifecycle_record_decode}
+use std.scv.lifecycle.entity_codec.{change_from_record, revision_from_record}
+use std.scv.lifecycle.store.{lifecycle_store_atom_valid}
 
 fn lifecycle_atom_valid(value: text) -> bool:
     value != "" and not value.contains("|") and not value.contains("\n")
@@ -44,6 +48,102 @@ fn lifecycle_aliases_validate(aliases: RevisionAliases) -> LifecycleResult:
             return lifecycle_error("LIFECYCLE_PROVIDER_ALIAS", "provider patchset alias must be provider-qualified")
     lifecycle_ok("aliases_valid", aliases.jj_change_id)
 
+pub fn scv_change_id_trailer_format(change_id: text) -> text:
+    """Format an interoperability-only SCV-Change-Id commit trailer."""
+    val trimmed = change_id.trim()
+    if not lifecycle_atom_valid(trimmed) or trimmed.contains("\r") or trimmed.contains(" ") or trimmed.contains("\t"):
+        return ""
+    "SCV-Change-Id: " + trimmed
+
+pub fn scv_change_id_trailer_parse(commit_msg: text) -> text?:
+    """Extract the SCV-Change-Id trailer value from a commit message, if present and safe."""
+    var found: text? = None
+    for raw in commit_msg.split("\n"):
+        val line = raw.replace("\r", "").trim()
+        if line.starts_with("SCV-Change-Id:"):
+            val value = line[14:].trim()
+            if lifecycle_atom_valid(value) and not value.contains(" ") and not value.contains("\t"):
+                found = Some(value)
+    found
+
+pub fn lifecycle_identity_fsck(root: text) -> text:
+    """Verify stored SCV lifecycle change and revision envelopes under `root`."""
+    if root.trim() == "":
+        return "ERROR — nothing was checked (root path is required)"
+    var checked = 0
+    var errors: [text] = []
+    var known_change_ids: [text] = []
+
+    val change_dir = root + "/.scv/lifecycle/change"
+    if dir_exists(change_dir):
+        for name in dir_list_or_empty(change_dir):
+            if not name.ends_with(".scvl"):
+                continue
+            checked = checked + 1
+            val expected_id = name[0:name.len() - 5]
+            if not lifecycle_store_atom_valid(expected_id):
+                errors.push("unsafe change filename: " + name)
+                continue
+            val path = change_dir + "/" + name
+            if not file_exists(path):
+                errors.push("unreadable change record: " + name)
+                continue
+            val decoded = lifecycle_record_decode(file_read(path))
+            if not decoded.ok:
+                errors.push("corrupt change " + expected_id + ": " + decoded.error)
+                continue
+            val change = change_from_record(decoded.record.?)
+            if change.is_none():
+                errors.push("invalid change projection: " + expected_id)
+                continue
+            val chg = change.unwrap()
+            if chg.change_id != expected_id or not chg.change_id.starts_with("chg_"):
+                errors.push("mismatched change identity: " + expected_id)
+                continue
+            known_change_ids.push(chg.change_id)
+
+    val rev_dir = root + "/.scv/lifecycle/revision"
+    if dir_exists(rev_dir):
+        for name in dir_list_or_empty(rev_dir):
+            if not name.ends_with(".scvl"):
+                continue
+            checked = checked + 1
+            val expected_id = name[0:name.len() - 5]
+            if not lifecycle_store_atom_valid(expected_id):
+                errors.push("unsafe revision filename: " + name)
+                continue
+            val path = rev_dir + "/" + name
+            if not file_exists(path):
+                errors.push("unreadable revision record: " + name)
+                continue
+            val decoded = lifecycle_record_decode(file_read(path))
+            if not decoded.ok:
+                errors.push("corrupt revision " + expected_id + ": " + decoded.error)
+                continue
+            val rev_opt = revision_from_record(decoded.record.?)
+            if rev_opt.is_none():
+                errors.push("invalid revision projection: " + expected_id)
+                continue
+            val rev = rev_opt.unwrap()
+            if rev.revision_id != expected_id:
+                errors.push("mismatched revision identity: " + expected_id)
+                continue
+            val rev_check = lifecycle_validate_revision(rev)
+            if not rev_check.ok:
+                errors.push("invalid revision " + expected_id + ": " + rev_check.code)
+                continue
+            val alias_check = lifecycle_aliases_validate(rev.aliases)
+            if not alias_check.ok:
+                errors.push("invalid aliases on " + expected_id + ": " + alias_check.code)
+                continue
+            if known_change_ids.len() > 0 and not known_change_ids.contains(rev.change_id):
+                errors.push("dangling change reference on " + expected_id + ": " + rev.change_id)
+
+    if errors.len() > 0:
+        return "FAIL — " + checked.to_text() + " identity record(s) checked, " + errors.len().to_text() + " error(s): " + errors.join("; ")
+    "PASS — " + checked.to_text() + " identity record(s) checked, 0 error(s)"
+
 export lifecycle_atom_valid, lifecycle_change_identity, lifecycle_revision_identity
 export lifecycle_validate_revision, lifecycle_aliases
 export lifecycle_aliases_validate
+export scv_change_id_trailer_format, scv_change_id_trailer_parse, lifecycle_identity_fsck

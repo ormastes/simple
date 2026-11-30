@@ -1,0 +1,204 @@
+# Cost Classes (C0-C4), Analysis Profiles & Budget Policy (M3, PROF-01..02)
+#
+# Architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md §13
+# Guarantees Fast / normal builds NEVER execute C2/C3/C4 analytic passes, while
+# Diagnostic / Analytic builds and Default Lint automatically schedule affected C2/C3.
+
+enum CostClass:
+    C0Essential
+    C1Low
+    C2Medium
+    C3High
+    C4Extreme
+
+impl CostClass:
+    fn name() -> text:
+        match self:
+            case CostClass.C0Essential: "C0_essential"
+            case CostClass.C1Low: "C1_low"
+            case CostClass.C2Medium: "C2_medium"
+            case CostClass.C3High: "C3_high"
+            case CostClass.C4Extreme: "C4_extreme"
+
+enum AnalysisProfile:
+    Fast
+    Diagnostic
+    DiagnosticDeep
+    Analytic
+    LintQuick
+    LintDefault
+    VerifyAffected
+    VerifyFull
+
+impl AnalysisProfile:
+    fn name() -> text:
+        match self:
+            case AnalysisProfile.Fast: "fast"
+            case AnalysisProfile.Diagnostic: "diagnostic"
+            case AnalysisProfile.DiagnosticDeep: "diagnostic-deep"
+            case AnalysisProfile.Analytic: "analytic"
+            case AnalysisProfile.LintQuick: "lint-quick"
+            case AnalysisProfile.LintDefault: "lint-default"
+            case AnalysisProfile.VerifyAffected: "verify-affected"
+            case AnalysisProfile.VerifyFull: "verify-full"
+
+struct AnalysisBudget:
+    max_workers: i64
+    pool_memory_mib: i64
+    small_model_timeout_s: i64
+    affected_budget_s: i64
+
+impl AnalysisBudget:
+    static fn defaults() -> AnalysisBudget:
+        AnalysisBudget(
+            max_workers: 2,
+            pool_memory_mib: 2048,
+            small_model_timeout_s: 60,
+            affected_budget_s: 120
+        )
+
+struct ProfileScheduleDecision:
+    profile: AnalysisProfile
+    run_c0: bool
+    run_c1: bool
+    run_c2_affected: bool
+    run_c3_budgeted: bool
+    run_c4_risk_selected: bool
+    full_runtime_scans_enabled: bool
+    budget: AnalysisBudget
+
+fn parse_analysis_profile(value: text) -> AnalysisProfile?:
+    val lower = value.lower()
+    if lower == "fast" or lower == "normal":
+        return Some(AnalysisProfile.Fast)
+    if lower == "diagnostic":
+        return Some(AnalysisProfile.Diagnostic)
+    if lower == "diagnostic-deep" or lower == "deep":
+        return Some(AnalysisProfile.DiagnosticDeep)
+    if lower == "analytic":
+        return Some(AnalysisProfile.Analytic)
+    if lower == "lint-quick" or lower == "quick":
+        return Some(AnalysisProfile.LintQuick)
+    if lower == "lint-default":
+        return Some(AnalysisProfile.LintDefault)
+    if lower == "verify-affected":
+        return Some(AnalysisProfile.VerifyAffected)
+    if lower == "verify-full" or lower == "release":
+        return Some(AnalysisProfile.VerifyFull)
+    None
+
+fn select_cost_classes_for_profile(profile: AnalysisProfile) -> ProfileScheduleDecision:
+    """Resolve cost classes strictly: Fast/LintQuick never enable C2/C3/C4 or full scans."""
+    val b = AnalysisBudget.defaults()
+    match profile:
+        case AnalysisProfile.Fast | AnalysisProfile.LintQuick:
+            ProfileScheduleDecision(
+                profile: profile,
+                run_c0: true,
+                run_c1: true,
+                run_c2_affected: false,
+                run_c3_budgeted: false,
+                run_c4_risk_selected: false,
+                full_runtime_scans_enabled: false,
+                budget: b
+            )
+        case AnalysisProfile.Diagnostic | AnalysisProfile.Analytic | AnalysisProfile.LintDefault:
+            ProfileScheduleDecision(
+                profile: profile,
+                run_c0: true,
+                run_c1: true,
+                run_c2_affected: true,
+                run_c3_budgeted: true,
+                run_c4_risk_selected: false,
+                full_runtime_scans_enabled: profile == AnalysisProfile.Diagnostic,
+                budget: b
+            )
+        case AnalysisProfile.DiagnosticDeep | AnalysisProfile.VerifyAffected:
+            ProfileScheduleDecision(
+                profile: profile,
+                run_c0: true,
+                run_c1: true,
+                run_c2_affected: true,
+                run_c3_budgeted: true,
+                run_c4_risk_selected: true,
+                full_runtime_scans_enabled: profile == AnalysisProfile.DiagnosticDeep,
+                budget: b
+            )
+        case AnalysisProfile.VerifyFull:
+            ProfileScheduleDecision(
+                profile: profile,
+                run_c0: true,
+                run_c1: true,
+                run_c2_affected: true,
+                run_c3_budgeted: true,
+                run_c4_risk_selected: true,
+                full_runtime_scans_enabled: true,
+                budget: b
+            )
+
+fn profile_admits_cost_class(profile: AnalysisProfile, cost: CostClass) -> bool:
+    val d = select_cost_classes_for_profile(profile)
+    match cost:
+        case CostClass.C0Essential: d.run_c0
+        case CostClass.C1Low: d.run_c1
+        case CostClass.C2Medium: d.run_c2_affected
+        case CostClass.C3High: d.run_c3_budgeted
+        case CostClass.C4Extreme: d.run_c4_risk_selected
+
+# @allow(primitive_api): structured worker memory calibration input DTO in MiB
+@allow(primitive_api)
+pub struct WorkerCalibrationInput:
+    static_estimate_mib: i64
+    measured_peak_mib: i64
+    host_cap_mib: i64
+    requested_workers: i64
+
+# @allow(primitive_api): structured worker memory calibration decision DTO in MiB
+@allow(primitive_api)
+pub struct WorkerCalibrationDecision:
+    admitted: bool
+    effective_worker_mib: i64
+    safe_parallel_workers: i64
+    code: text
+    reason: text
+
+pub fn calibrate_worker_memory_budget(req: WorkerCalibrationInput) -> WorkerCalibrationDecision:
+    """Calibrate safe worker parallelism from max(static_estimate_mib, measured_peak_mib) against host_cap_mib."""
+    val effective_mib = if req.static_estimate_mib >= req.measured_peak_mib:
+        req.static_estimate_mib
+    else:
+        req.measured_peak_mib
+
+    if effective_mib <= 0 or req.host_cap_mib <= 0:
+        val safe_eff = if effective_mib > 0: effective_mib else: 0
+        return WorkerCalibrationDecision(
+            admitted: false,
+            effective_worker_mib: safe_eff,
+            safe_parallel_workers: 0,
+            code: "E-MEM-001",
+            reason: "invalid memory calibration inputs (effective_mib and host_cap_mib must be positive)"
+        )
+
+    if effective_mib > req.host_cap_mib:
+        return WorkerCalibrationDecision(
+            admitted: false,
+            effective_worker_mib: effective_mib,
+            safe_parallel_workers: 0,
+            code: "E-MEM-001",
+            reason: "effective worker peak memory exceeds host cap"
+        )
+
+    val max_fit = req.host_cap_mib / effective_mib
+    var workers = req.requested_workers
+    if workers < 1:
+        workers = 1
+    if workers > max_fit:
+        workers = max_fit
+
+    WorkerCalibrationDecision(
+        admitted: true,
+        effective_worker_mib: effective_mib,
+        safe_parallel_workers: workers,
+        code: "OK",
+        reason: "worker memory budget admitted within host cap"
+    )

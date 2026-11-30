@@ -991,7 +991,8 @@ pub(super) fn eval_call_expr(
                         ctx = ctx.with_note(format!("class registry: {}", registry_verdict));
                     }
 
-                    if std::env::var("SIMPLE_DBG_COLLISION").is_ok() {
+                    static DBG_COLLISION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    if *DBG_COLLISION.get_or_init(|| std::env::var("SIMPLE_DBG_COLLISION").is_ok()) {
                         let recv_desc = match receiver.as_ref() {
                             Expr::Identifier(n) => format!("Ident({})", n),
                             other => format!("{:?}", std::mem::discriminant(other)),

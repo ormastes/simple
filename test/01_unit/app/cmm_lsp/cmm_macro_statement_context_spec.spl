@@ -1,0 +1,70 @@
+"""Real-owner CMM macro/AND regressions; no interpreter stubs or hardware calls."""
+use std.spec.{describe, it, expect, step}
+use app.cmm_lsp.cmm_lexer.{lex_cmm_line}
+use app.cmm_lsp.cmm_tokens.{CmmToken, CmmTokenKind}
+use app.cmm_lsp.cmm_parser_source.{parse_cmm_source}
+use app.cmm_lsp.cmm_analyzer.{analyze_program}
+
+fn context_kinds(tokens: [CmmToken]) -> [text]:
+    var result: [text] = []
+    for token in tokens:
+        val kind = match token.kind:
+            case CmmTokenKind.Identifier(name): "id:" + name
+            case CmmTokenKind.DotCommand(name): "command:" + name
+            case CmmTokenKind.MacroRef(name): "macro:" + name
+            case CmmTokenKind.MacroRecRef(name): "recursive:" + name
+            case CmmTokenKind.Label(name): "label:" + name
+            case CmmTokenKind.Assign: "assign"
+            case CmmTokenKind.Ampersand: "and"
+            case CmmTokenKind.LogicalAnd: "logical-and"
+            case CmmTokenKind.LParen: "open"
+            case CmmTokenKind.RParen: "close"
+            case _: token.text
+        result = result.push(kind)
+    result
+
+describe "CMM statement heads do not become macro left operands":
+    it "accepts LOCAL GLOBAL PRIVATE and binding declaration name lists":
+        step("Lex actual declaration heads and multiple ampersand names")
+        for head in ["LOCAL", "GLOBAL", "PRIVATE", "ENTRY", "PARAMETERS"]:
+            expect(context_kinds(lex_cmm_line(head + " &first &second", 1))).to_equal([
+                "id:" + head, "macro:first", "macro:second"])
+
+    it "preserves macro and recursive references after real command heads":
+        expect(context_kinds(lex_cmm_line("PRINT &value", 1))).to_equal(["id:PRINT", "macro:value"])
+        expect(context_kinds(lex_cmm_line("IF &condition", 1))).to_equal(["id:IF", "macro:condition"])
+        expect(context_kinds(lex_cmm_line("PRINT &&indirect", 1))).to_equal(["id:PRINT", "recursive:indirect"])
+        expect(context_kinds(lex_cmm_line("SYStem.CPU &cpu", 1))).to_equal(["command:SYStem.CPU", "macro:cpu"])
+        expect(context_kinds(lex_cmm_line("entry: PRINT &value", 1))).to_equal(["label:entry", "id:PRINT", "macro:value"])
+
+    it "keeps adjacent and spaced AND with bare identifier expression operands":
+        step("Use actual assignment expression entry instead of an ambiguous bare script command")
+        # At statement start, `left &right` is a generic command by the
+        # parser contract. Inside an assignment, left is an expression operand.
+        for expression in ["left&right", "left &right", "left & right"]:
+            expect(context_kinds(lex_cmm_line("&result=" + expression, 1))).to_equal([
+                "macro:result", "assign", "id:left", "and", "id:right"])
+        expect(context_kinds(lex_cmm_line("&result=&left&0xFF", 1))).to_equal([
+            "macro:result", "assign", "macro:left", "and", "0xFF"])
+
+    it "keeps AND in calls and parenthesized expressions and logical AND":
+        expect(context_kinds(lex_cmm_line("&result=func(left &right)", 1))).to_equal([
+            "macro:result", "assign", "id:func", "open", "id:left", "and", "id:right", "close"])
+        expect(context_kinds(lex_cmm_line("&result=(left &right)", 1))).to_equal([
+            "macro:result", "assign", "open", "id:left", "and", "id:right", "close"])
+        for expression in ["left&&right", "left && right"]:
+            expect(context_kinds(lex_cmm_line("&result=" + expression, 1))).to_equal([
+                "macro:result", "assign", "id:left", "logical-and", "id:right"])
+        expect(context_kinds(lex_cmm_line("&", 1))).to_equal(["and"])
+        expect(context_kinds(lex_cmm_line("&&", 1))).to_equal(["logical-and"])
+
+    it "parses real declarations and publishes actual macro symbols":
+        val source = "LOCAL &first &second\nGLOBAL &shared\nPRIVATE &hidden\nPRINT &first\nIF &shared\n  PRINT &hidden\nENDDO\n"
+        val program = parse_cmm_source(source)
+        expect(program.errors).to_equal([])
+        val analysis = analyze_program(program)
+        val macros = analysis.symbols.macros()
+        var names: [text] = []
+        for symbol in macros:
+            names = names.push(symbol.name)
+        expect(names).to_equal(["first", "second", "shared", "hidden"])

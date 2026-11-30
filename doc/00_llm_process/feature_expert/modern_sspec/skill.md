@@ -463,3 +463,20 @@ The native import fixture is
 validation evidence are recorded in
 `doc/08_tracking/bug/test_runner_capture_limit_visibility_2026_10_30.md`.
 A compiled fixture is not evidence that native SSpec or HAL/SOSIX suites ran.
+
+## Panic expectations: `expect_panic` / `expect_panic_with` (2026-11-29)
+
+`std.spec.expect_panic(block) -> text` catches a `panic(...)` inside `block`
+and returns its message; `expect_panic_with(block, fragment)` also requires
+the fragment. No panic fails the example; only panics are caught (any other
+error still fails it). The catch is the name `spec_catch_panic`, intercepted by
+the seed (`interpreter_call/bdd.rs`, Rust test
+`compiler/tests/spec_catch_panic_boundary.rs`) and by the self-hosted HIR
+interpreter (`70.backend/backend/interpreter_calls.spl`
+`call_spec_catch_panic`, spec
+`test/01_unit/compiler/backend/interpreter_backend_spec_catch_panic_spec.spl`).
+The Simple body of `spec_catch_panic` is the native lane: no catch boundary
+there, so a panic still exits the process (fail closed). No new `rt_*`.
+Spec: `test/01_unit/lib/std/spec/expect_panic_spec.spl` (+ red child fixture
+`test/fixture/spec/expect_panic_negative_fixture.spl`). Native gap:
+`doc/08_tracking/bug/spec_expect_panic_native_lane_no_catch_2026-11-29.md`.

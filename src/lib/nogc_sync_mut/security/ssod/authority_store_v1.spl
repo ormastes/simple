@@ -1,0 +1,249 @@
+# `ssod` Single-Writer Transactional Authority State Store (Phase 2)
+#
+# Stores:
+#   - Internal Principal records and explicit (issuer, subject) OIDC links
+#     (never links accounts by email or display name)
+#   - Enrolled devices and pending challenges
+#   - Active sessions with session_generation and policy_revision
+#   - Atomic refresh-token families with replay detection (replay revokes whole family)
+#   - Monotonic serials, policy revisions, revocation epochs, and idempotent operation ledger
+
+use std.common.contracts.security.authority_v1.{
+    AuthenticatedSessionV1,
+    DeviceId,
+    PrincipalId,
+    RealmId,
+    SessionId
+}
+use std.common.contracts.security.authority_descriptor_v1.{
+    EnrollmentChallengeV1,
+    EnrollmentReceiptV1
+}
+
+pub struct LinkedExternalIdentityV1:
+    issuer: text
+    subject: text
+    principal_id: PrincipalId
+    linked_at_sec: i64
+
+pub struct RefreshFamilyRecordV1:
+    family_id: text
+    client_id: text
+    principal_id: text
+    session_id: text
+    current_token: text
+    used_tokens: [text]
+    revoked: bool
+    generation: i64
+
+pub enum RefreshRotationOutcomeV1:
+    Rotated(new_token: text, family: RefreshFamilyRecordV1)
+    ReplayDetectedRevokedFamily(family_id: text)
+    Rejected(reason: text)
+
+pub class AuthorityStoreV1:
+    realm: text
+    policy_revision: i64
+    revocation_epoch: i64
+    next_serial: i64
+    next_seq: i64
+    principals: Dict<text, PrincipalId>
+    external_links: Dict<text, LinkedExternalIdentityV1>
+    challenges: Dict<text, EnrollmentChallengeV1>
+    consumed_challenges: Dict<text, bool>
+    devices: Dict<text, EnrollmentReceiptV1>
+    sessions: Dict<text, AuthenticatedSessionV1>
+    refresh_families: Dict<text, RefreshFamilyRecordV1>
+    revoked_serials: [i64]
+    revoked_fingerprints: [text]
+    operation_ledger: Dict<text, text>
+
+    pub static fn new(realm: text) -> AuthorityStoreV1:
+        AuthorityStoreV1(
+            realm: realm,
+            policy_revision: 1,
+            revocation_epoch: 1,
+            next_serial: 1,
+            next_seq: 1,
+            principals: {},
+            external_links: {},
+            challenges: {},
+            consumed_challenges: {},
+            devices: {},
+            sessions: {},
+            refresh_families: {},
+            revoked_serials: [],
+            revoked_fingerprints: [],
+            operation_ledger: {}
+        )
+
+    pub me allocate_serial() -> i64:
+        val s = self.next_serial
+        self.next_serial = self.next_serial + 1
+        s
+
+    pub me next_id(prefix: text) -> text:
+        val s = self.next_seq
+        self.next_seq = self.next_seq + 1
+        "{prefix}-{s}"
+
+    pub me register_principal(principal_id: text):
+        self.principals[principal_id] = PrincipalId(value: principal_id)
+
+    # Explicit verified account linking keyed strictly by exact (issuer, subject).
+    # Email and display name NEVER establish identity links.
+    pub me link_external_identity(
+        issuer: text,
+        subject: text,
+        principal_id: text,
+        now_sec: i64
+    ) -> Result<(), text>:
+        if issuer == "" or subject == "" or principal_id == "":
+            return Err("issuer, subject, and principal_id are required")
+        if not self.principals.contains_key(principal_id):
+            return Err("unknown principal '{principal_id}'")
+        val key = "{issuer}\n{subject}"
+        if self.external_links.contains_key(key):
+            val existing = self.external_links[key]
+            if existing.principal_id.value != principal_id:
+                return Err("external identity already linked to a different principal")
+            return Ok(())
+        self.external_links[key] = LinkedExternalIdentityV1(
+            issuer: issuer,
+            subject: subject,
+            principal_id: PrincipalId(value: principal_id),
+            linked_at_sec: now_sec
+        )
+        Ok(())
+
+    pub fn resolve_external_identity(issuer: text, subject: text) -> PrincipalId?:
+        val key = "{issuer}\n{subject}"
+        if self.external_links.contains_key(key):
+            return Some(self.external_links[key].principal_id)
+        None
+
+    pub me create_session(
+        principal_id: text,
+        device_id: text,
+        assurance: text,
+        now_ms: i64,
+        ttl_ms: i64
+    ) -> Result<AuthenticatedSessionV1, text>:
+        if not self.principals.contains_key(principal_id):
+            return Err("unknown principal '{principal_id}'")
+        if ttl_ms <= 0:
+            return Err("session ttl_ms must be positive")
+        val sid = self.next_id("sess")
+        val sess = AuthenticatedSessionV1(
+            session_id: SessionId(value: sid),
+            realm: RealmId(value: self.realm),
+            principal: PrincipalId(value: principal_id),
+            device_id: DeviceId(value: device_id),
+            session_generation: 1,
+            policy_revision: self.policy_revision,
+            expires_at_ms: now_ms + ttl_ms,
+            revoked: false,
+            assurance: assurance
+        )
+        self.sessions[sid] = sess
+        Ok(sess)
+
+    pub me revoke_session(session_id: text) -> bool:
+        if not self.sessions.contains_key(session_id):
+            return false
+        val old = self.sessions[session_id]
+        self.sessions[session_id] = AuthenticatedSessionV1(
+            session_id: old.session_id,
+            realm: old.realm,
+            principal: old.principal,
+            device_id: old.device_id,
+            session_generation: old.session_generation + 1,
+            policy_revision: old.policy_revision,
+            expires_at_ms: old.expires_at_ms,
+            revoked: true,
+            assurance: old.assurance
+        )
+        self.revocation_epoch = self.revocation_epoch + 1
+        # Revoke all refresh families bound to this session
+        for fid in self.refresh_families.keys():
+            var fam = self.refresh_families[fid]
+            if fam.session_id == session_id:
+                fam.revoked = true
+                self.refresh_families[fid] = fam
+        true
+
+    pub me issue_refresh_family(
+        client_id: text,
+        principal_id: text,
+        session_id: text,
+        initial_token: text
+    ) -> RefreshFamilyRecordV1:
+        val fid = self.next_id("rfam")
+        val rec = RefreshFamilyRecordV1(
+            family_id: fid,
+            client_id: client_id,
+            principal_id: principal_id,
+            session_id: session_id,
+            current_token: initial_token,
+            used_tokens: [],
+            revoked: false,
+            generation: 1
+        )
+        self.refresh_families[fid] = rec
+        rec
+
+    # Atomic refresh token rotation with strict replay detection.
+    # Presenting any previously consumed token immediately revokes the entire family.
+    pub me rotate_refresh_token(
+        family_id: text,
+        client_id: text,
+        presented_token: text,
+        next_token: text
+    ) -> RefreshRotationOutcomeV1:
+        if not self.refresh_families.contains_key(family_id):
+            return RefreshRotationOutcomeV1.Rejected("unknown refresh family")
+        var fam = self.refresh_families[family_id]
+        if fam.revoked:
+            return RefreshRotationOutcomeV1.Rejected("refresh family already revoked")
+        if fam.client_id != client_id:
+            return RefreshRotationOutcomeV1.Rejected("client_id mismatch on refresh family")
+        if not self.sessions.contains_key(fam.session_id):
+            return RefreshRotationOutcomeV1.Rejected("parent session missing")
+        if self.sessions[fam.session_id].revoked:
+            fam.revoked = true
+            self.refresh_families[family_id] = fam
+            return RefreshRotationOutcomeV1.Rejected("parent session revoked")
+
+        for old_tok in fam.used_tokens:
+            if old_tok == presented_token:
+                fam.revoked = true
+                self.refresh_families[family_id] = fam
+                return RefreshRotationOutcomeV1.ReplayDetectedRevokedFamily(family_id: family_id)
+
+        if fam.current_token != presented_token:
+            return RefreshRotationOutcomeV1.Rejected("invalid refresh token")
+
+        fam.used_tokens = fam.used_tokens.push(presented_token)
+        fam.current_token = next_token
+        fam.generation = fam.generation + 1
+        self.refresh_families[family_id] = fam
+        RefreshRotationOutcomeV1.Rotated(new_token: next_token, family: fam)
+
+    # Idempotent operation ledger: prevents duplicate grant/job creation on retry.
+    pub fn lookup_idempotent_op(op_id: text, intent_digest: text) -> Result<text?, text>:
+        if op_id == "" or intent_digest == "":
+            return Err("op_id and intent_digest are required")
+        if not self.operation_ledger.contains_key(op_id):
+            return Ok(None)
+        val stored = self.operation_ledger[op_id]
+        val sep = stored.index_of("|") ?? -1
+        if sep <= 0:
+            return Err("corrupt operation ledger entry")
+        val old_digest = stored.slice(0, sep)
+        val result_id = stored.slice(sep + 1, stored.byte_len())
+        if old_digest != intent_digest:
+            return Err("idempotent operation_id reused with different intent digest")
+        Ok(Some(result_id))
+
+    pub me record_idempotent_op(op_id: text, intent_digest: text, result_id: text):
+        self.operation_ledger[op_id] = "{intent_digest}|{result_id}"

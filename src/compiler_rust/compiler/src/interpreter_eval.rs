@@ -122,6 +122,15 @@ fn record_flattened_import_binding(marker: &str) {
     else {
         return;
     };
+    record_resolved_import_binding(importer, local_name, source_owner, source_name);
+}
+
+/// Record `importer`'s binding of `local_name` to `source_owner`'s
+/// `source_name` (`"*"`/`"*"` for a glob), exactly as a flattened import
+/// binding marker does. Also used by a `use lazy` import at first use, which
+/// has no marker because its module was not flattened
+/// (interpreter_module/lazy_imports.rs).
+pub(crate) fn record_resolved_import_binding(importer: &str, local_name: &str, source_owner: &str, source_name: &str) {
     let source_owner: Arc<str> = Arc::from(source_owner);
     let mut entries = HashMap::new();
     if local_name == "*" {
@@ -1706,6 +1715,17 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
             // Module system nodes
             Node::UseStmt(use_stmt) => {
                 crate::units::scope::unit_scope_record_use(use_stmt);
+                // `use lazy`: register only; loaded on first use of a bound
+                // name (interpreter_module/lazy_imports.rs).
+                if use_stmt.is_lazy {
+                    let current_file = super::get_current_file();
+                    crate::interpreter::interpreter_module::register_lazy_import(
+                        use_stmt,
+                        current_file.as_deref(),
+                        Some(Arc::from("<entry>")),
+                    );
+                    continue;
+                }
                 // Handle runtime module loading
                 // Determine the binding name (alias or imported item name)
                 let binding_name = match &use_stmt.target {

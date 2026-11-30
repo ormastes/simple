@@ -1,3 +1,4 @@
+use compiler.hir.function_cold_attrs_v1.{cold_has_export_attr_v1, cold_has_vhdl_metadata_v1, cold_vhdl_metadata_v1, cold_with_vhdl_metadata_v1}
 use compiler.common.cache_contract.mir_initializer_plan_v1.{MirInitializerStepV1, MirInitializerPlanV1}
 use compiler.mir.canonical_type_symbol_id_v1.{canonical_type_symbol_id_v1, canonical_type_symbol_table_sorted_v1}
 use compiler.mir._MirLowering.verification_calls_v1.*
@@ -85,8 +86,8 @@ use compiler.types.type_layout.{LayoutAttr}
 use compiler.types.layout_field_identity_v1.{layout_field_offsets_by_declaration_v1}
 use std.common.crypto.sha256.{sha256_text}
 use compiler.common.native_layout_trace.{MirExternalLayoutTraceV1}
-use compiler.common._Attributes.decl_attrs.{DriverManifestAttr, DriverManifestAttrKind, vhdl_hardware_metadata_default}
-use compiler.common._Attributes.decl_attrs.{driver_manifest_attr_absent_shared_v1, vhdl_hardware_metadata_absent_shared_v1, function_attr_absent_shared_v1}
+use compiler.common._Attributes.decl_attrs.{DriverManifestAttrKind, vhdl_hardware_metadata_default}
+use compiler.common._Attributes.decl_attrs.{function_attr_absent_shared_v1}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.common.cache.reverse_reference_facts.{
     reverse_reference_owner_mark_known_v1,
@@ -1879,18 +1880,10 @@ impl MirLowering:
                 is_const: false,
                 is_extern: true,
                 func_attr: function_attr_absent_shared_v1(),
-                has_export_attr: false,
-                export_attr: None,
-                has_driver_manifest_attr: false,
-                # Shared permanent absent default replaces fresh DriverManifestAttr(...) allocation.
-                driver_manifest_attr: driver_manifest_attr_absent_shared_v1(),
                 has_suspension: false,
-                has_vhdl_metadata: false,
-                vhdl_metadata: vhdl_hardware_metadata_absent_shared_v1(),
                 has_doc_comment: false,
                 doc_comment: "",
-                span: Span.empty(),
-                verification_contract: None
+                span: Span.empty()
             )
         # Cycle-91 playbook form: materialized keys + guard-first double access.
         val function_keys_39_values: [HirFunction] = module.functions.values()
@@ -1916,17 +1909,10 @@ impl MirLowering:
             is_const: false,
             is_extern: true,
             func_attr: function_attr_absent_shared_v1(),
-            has_export_attr: false,
-            export_attr: None,
-            has_driver_manifest_attr: false,
-            driver_manifest_attr: driver_manifest_attr_absent_shared_v1(),
             has_suspension: false,
-            has_vhdl_metadata: false,
-            vhdl_metadata: vhdl_hardware_metadata_absent_shared_v1(),
             has_doc_comment: false,
             doc_comment: "",
-            span: Span.empty(),
-            verification_contract: None
+            span: Span.empty()
         )
 
     fn hir_function_is_extern(fn_: HirFunction) -> bool:
@@ -2382,7 +2368,7 @@ impl MirLowering:
                 val tp_fn: HirFunction = raw_tp_fn
                 if tp_fn.type_params.len() > 0:
                     val tp_call_name = mir_provider_function_name_fields_v1(module_name, module_symbols,
-                        tp_fn.symbol, tp_fn.name, tp_fn.is_extern, tp_fn.has_export_attr, tp_fn.func_attr, false)
+                        tp_fn.symbol, tp_fn.name, tp_fn.is_extern, cold_has_export_attr_v1(tp_fn.cold), tp_fn.func_attr, false)
                     mir_register_fn_type_param_names_v1(module_name, tp_fn.name, tp_call_name, tp_fn.type_params)
             # Register RTI rows for closure module functions
             match rti_rows_from_hir_v1(prescan_module_value):
@@ -3156,7 +3142,7 @@ impl MirLowering:
         # never certifies a semantic RuntimeValue facade.
         val runtime_abi: i64 = declaration.extern_runtime_value_abi
         if runtime_abi != 0:
-            var admitted = declaration.is_extern and not declaration.is_method and not declaration.is_static and not declaration.is_async and not declaration.has_export_attr and declaration.type_params.len() == 0 and not declaration.is_generic_template and declaration.symbol.id >= 0
+            var admitted = declaration.is_extern and not declaration.is_method and not declaration.is_static and not declaration.is_async and not cold_has_export_attr_v1(declaration.cold) and declaration.type_params.len() == 0 and not declaration.is_generic_template and declaration.symbol.id >= 0
             if runtime_abi == 1:
                 admitted = admitted and declaration.name == "rt_dict_contains" and declaration.params.len() == 2 and declaration.return_type.kind == HirTypeKind.Bool
                 if admitted: admitted = declaration.params[0].type_.kind == HirTypeKind.Int(64, true)
@@ -3387,7 +3373,7 @@ impl MirLowering:
             # Cycle-101: same defective callee draw as the prescan site above.
             self.register_provider_callable_link_fields_v1(module.name, module.symbols,
                 func.symbol, func.name, func.is_extern, func.is_method,
-                func.is_static, func.has_export_attr, func.func_attr, is_entry_module)
+                func.is_static, cold_has_export_attr_v1(func.cold), func.func_attr, is_entry_module)
             val provider_call_name = mir_provider_function_name(module.name, module.symbols, func, is_entry_module)
             function_names.push(provider_call_name)
             if func.is_method and not func.is_static:
@@ -3836,9 +3822,8 @@ impl MirLowering:
                     if bootstrap_trace:
                         print "[mir-lower] function:start {fn_.name}"
                     var mir_fn = self.lower_function(fn_)
-                    if fn_.has_vhdl_metadata:
-                        mir_fn.has_vhdl_metadata = true
-                        mir_fn.vhdl_metadata = fn_.vhdl_metadata
+                    if cold_has_vhdl_metadata_v1(fn_.cold):
+                        mir_fn.cold = cold_with_vhdl_metadata_v1(mir_fn.cold, Some(cold_vhdl_metadata_v1(fn_.cold)))
                     bootstrap_mir_functions_add(mir_fn.name, mir_fn, 0)
                     var bldr = self.builder
                     var bldr_module = bldr.module
@@ -4393,19 +4378,18 @@ impl MirLowering:
             if (mir_lower_env_get("SIMPLE_ENUM_REG_TRACE") ?? "") == "1":
                 eprint("[enum-reg] fn-start module={module.name} fn={fn_.name} idx={index}/{self.lower_emit_fn_values.len()}")
             var mir_fn = self.lower_function(fn_)
-            if fn_.has_vhdl_metadata:
-                mir_fn.has_vhdl_metadata = true
-                mir_fn.vhdl_metadata = fn_.vhdl_metadata
+            if cold_has_vhdl_metadata_v1(fn_.cold):
+                mir_fn.cold = cold_with_vhdl_metadata_v1(mir_fn.cold, Some(cold_vhdl_metadata_v1(fn_.cold)))
                 if trace_enabled:
-                    print "[mir-vhdl-store] before name={fn_.name} hardware={mir_fn.has_vhdl_metadata}"
+                    print "[mir-vhdl-store] before name={fn_.name} hardware={cold_has_vhdl_metadata_v1(mir_fn.cold)}"
             # Copy-modify-reassign: nested field mutations don't propagate in the
             # bootstrap interpreter, so update builder.module.functions explicitly.
             var bldr = self.builder
             var bldr_module = bldr.module
             var functions = bldr_module.functions
             functions[mir_fn.symbol] = mir_fn
-            if fn_.has_vhdl_metadata and trace_enabled:
-                print "[mir-vhdl-store] after name={fn_.name} hardware={functions[mir_fn.symbol].has_vhdl_metadata}"
+            if cold_has_vhdl_metadata_v1(fn_.cold) and trace_enabled:
+                print "[mir-vhdl-store] after name={fn_.name} hardware={cold_has_vhdl_metadata_v1(functions[mir_fn.symbol].cold)}"
             bldr_module.functions = functions
             bldr.module = bldr_module
             self.builder = bldr

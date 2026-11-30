@@ -10,13 +10,30 @@ case $(uname -s) in
     *) echo "rt_file_copy_mode_selfcheck: SKIP (POSIX permissions required)"; exit 0 ;;
 esac
 failed=0
+cc=${CC:-cc}
+runtime="$root/src/runtime"
 for provider in runtime.c runtime_native.c; do
     mkdir "$work/$provider"
-    "${CC:-cc}" -std=gnu11 -O0 -ffunction-sections -fdata-sections \
-        -I"$root/src/runtime" "$root/src/runtime/$provider" \
-        "$root/src/runtime/test/rt_file_copy_mode_selfcheck.c" \
+    "$cc" -std=gnu11 -O0 -ffunction-sections -fdata-sections \
+        -I"$runtime" -c "$runtime/$provider" -o "$work/$provider/runtime.o"
+    "$cc" -std=gnu11 -O0 -ffunction-sections -fdata-sections \
+        -I"$runtime" "$work/$provider/runtime.o" "$runtime/test/rt_file_copy_mode_selfcheck.c" \
         "$linker" -lm -lpthread -o "$work/selfcheck"
     echo "Checking $provider"
     if ! "$work/selfcheck" "$work/$provider"; then failed=1; fi
 done
+# Linux storage ownership tests share the production native object. The
+# origin fixture's wrappers observe allocations and inject one stat failure.
+if [ "$failed" -eq 0 ] && [ "$(uname -s)" = Linux ]; then
+    for name in workspace_storage_owner_v1 workspace_storage_fork_origin_v1; do
+        case "$name" in
+            workspace_storage_fork_origin_v1) set -- -Wl,--wrap=rt_string_new,--wrap=stat ;;
+            *) set -- ;;
+        esac
+        "$cc" -std=gnu11 -O0 -ffunction-sections -fdata-sections \
+            -I"$runtime" "$runtime/test/${name}_selfcheck.c" "$work/runtime_native.c/runtime.o" \
+            "$linker" "$@" -lm -lpthread -ldl -o "$work/$name"
+        TMPDIR="$work" timeout 30 "$work/$name"
+    done
+fi
 exit "$failed"

@@ -549,6 +549,13 @@ fn spawn_isolated_worker(
         .stack_size(ISOLATED_THREAD_STACK)
         .spawn(move || {
             state.install();
+            // Run the body as its defining module, as a closure call on the
+            // spawner does: the copied CURRENT_EXEC_MODULE names whoever
+            // called `rt_thread_spawn_isolated` (e.g. std.concurrent.thread),
+            // and a `use lazy` name of the closure's module must resolve
+            // through that module's lazy imports.
+            let _closure_origin =
+                crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&local_env);
             let body_value = evaluate_expr(&body, &mut local_env, &mut functions, &mut classes, &enums, &impl_methods)?;
             match &body_value {
                 Value::BlockClosure { .. } => exec_block_value(

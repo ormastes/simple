@@ -45,11 +45,18 @@ impl DeviceLifetime {
     }
 
     fn release_resource_owner(&self, owner: TransferOwner) -> Result<(), TransferOwner> {
-        let allocation = unsafe {
+            let allocation = unsafe {
             match owner {
                 TransferOwner::Buffer { buffer, allocation } => {
                     self.handle().destroy_buffer(buffer, None);
                     allocation
+                }
+                TransferOwner::ExternalBuffer { buffer, memory } => {
+                    self.handle().destroy_buffer(buffer, None);
+                    if memory != vk::DeviceMemory::null() {
+                        self.handle().free_memory(memory, None);
+                    }
+                    None
                 }
                 TransferOwner::Image {
                     image,
@@ -226,6 +233,12 @@ pub struct VulkanDevice {
 
     // Pipeline cache
     pipeline_cache: vk::PipelineCache,
+    pipeline_cache_path: Option<std::path::PathBuf>,
+    device_uuid: Option<[u8; 16]>,
+    #[cfg(all(feature = "vulkan", unix))]
+    external_memory_fd_loader: Option<ash::khr::external_memory_fd::Device>,
+    #[cfg(all(feature = "vulkan", unix))]
+    external_semaphore_fd_loader: Option<ash::khr::external_semaphore_fd::Device>,
 
     // Command pools (per-thread would be better, but global for now)
     compute_pool: Mutex<vk::CommandPool>,
@@ -271,6 +284,10 @@ pub(super) enum TransferOwner {
     Buffer {
         buffer: vk::Buffer,
         allocation: Option<Allocation>,
+    },
+    ExternalBuffer {
+        buffer: vk::Buffer,
+        memory: vk::DeviceMemory,
     },
     Image {
         image: vk::Image,
@@ -519,6 +536,24 @@ impl VulkanDevice {
             extension_names_raw.push(portability_subset_name.as_ptr());
         }
 
+        #[cfg(all(feature = "vulkan", unix))]
+        let mut ext_mem_fd_enabled = false;
+        #[cfg(all(feature = "vulkan", unix))]
+        let mut ext_sem_fd_enabled = false;
+        #[cfg(all(feature = "vulkan", unix))]
+        {
+            if has_dev_ext(ash::khr::external_memory::NAME) && has_dev_ext(ash::khr::external_memory_fd::NAME) {
+                extension_names_raw.push(ash::khr::external_memory::NAME.as_ptr());
+                extension_names_raw.push(ash::khr::external_memory_fd::NAME.as_ptr());
+                ext_mem_fd_enabled = true;
+            }
+            if has_dev_ext(ash::khr::external_semaphore::NAME) && has_dev_ext(ash::khr::external_semaphore_fd::NAME) {
+                extension_names_raw.push(ash::khr::external_semaphore::NAME.as_ptr());
+                extension_names_raw.push(ash::khr::external_semaphore_fd::NAME.as_ptr());
+                ext_sem_fd_enabled = true;
+            }
+        }
+
         let extension_names: Vec<*const std::ffi::c_char> = extension_names_raw;
 
         let create_info = vk::DeviceCreateInfo::default()
@@ -597,8 +632,18 @@ impl VulkanDevice {
         .map_err(|e| VulkanError::AllocationFailed(format!("{:?}", e)))?;
         build.allocator = Some(allocator);
 
-        // Create pipeline cache
-        let cache_info = vk::PipelineCacheCreateInfo::default();
+        // Create pipeline cache (backed by disk cache when writable so cold
+        // startup avoids recompiling identical SPIR-V pipelines across runs).
+        let device_uuid = physical_device.device_uuid(instance.instance());
+        let pipeline_cache_path = pipeline_cache_file_path(&physical_device.properties, device_uuid.as_ref());
+        let initial_cache_data: Vec<u8> = pipeline_cache_path
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .unwrap_or_default();
+        let mut cache_info = vk::PipelineCacheCreateInfo::default();
+        if !initial_cache_data.is_empty() {
+            cache_info = cache_info.initial_data(&initial_cache_data);
+        }
         let pipeline_cache = unsafe {
             device
                 .create_pipeline_cache(&cache_info, None)
@@ -647,6 +692,18 @@ impl VulkanDevice {
         // Create swapchain loader
         #[cfg(feature = "vulkan")]
         let swapchain_loader = Some(ash::khr::swapchain::Device::new(instance.instance(), &device));
+        #[cfg(all(feature = "vulkan", unix))]
+        let external_memory_fd_loader = if ext_mem_fd_enabled {
+            Some(ash::khr::external_memory_fd::Device::new(instance.instance(), &device))
+        } else {
+            None
+        };
+        #[cfg(all(feature = "vulkan", unix))]
+        let external_semaphore_fd_loader = if ext_sem_fd_enabled {
+            Some(ash::khr::external_semaphore_fd::Device::new(instance.instance(), &device))
+        } else {
+            None
+        };
 
         let (device, allocator) = build.finish();
         let lifetime = Arc::new(DeviceLifetime {
@@ -675,6 +732,12 @@ impl VulkanDevice {
             #[cfg(feature = "vulkan")]
             present_queue: present_queue_lock,
             pipeline_cache,
+            pipeline_cache_path,
+            device_uuid,
+            #[cfg(all(feature = "vulkan", unix))]
+            external_memory_fd_loader,
+            #[cfg(all(feature = "vulkan", unix))]
+            external_semaphore_fd_loader,
             compute_pool: Mutex::new(compute_pool),
             transfer_pool: Mutex::new(transfer_pool),
             #[cfg(feature = "vulkan")]
@@ -732,6 +795,30 @@ impl VulkanDevice {
     /// Get pipeline cache
     pub fn pipeline_cache(&self) -> vk::PipelineCache {
         self.pipeline_cache
+    }
+
+    pub fn device_uuid(&self) -> Option<[u8; 16]> {
+        self.device_uuid
+    }
+
+    #[cfg(all(feature = "vulkan", unix))]
+    pub fn supports_external_memory_fd(&self) -> bool {
+        self.external_memory_fd_loader.is_some()
+    }
+
+    #[cfg(all(feature = "vulkan", unix))]
+    pub fn supports_external_semaphore_fd(&self) -> bool {
+        self.external_semaphore_fd_loader.is_some()
+    }
+
+    #[cfg(all(feature = "vulkan", unix))]
+    pub(super) fn external_memory_fd_loader(&self) -> Option<&ash::khr::external_memory_fd::Device> {
+        self.external_memory_fd_loader.as_ref()
+    }
+
+    #[cfg(all(feature = "vulkan", unix))]
+    pub(super) fn external_semaphore_fd_loader(&self) -> Option<&ash::khr::external_semaphore_fd::Device> {
+        self.external_semaphore_fd_loader.as_ref()
     }
 
     /// Get compute queue family index
@@ -1227,6 +1314,48 @@ impl VulkanDevice {
         Ok(())
     }
 
+    pub fn submit_compute_command_with_semaphores(
+        &self,
+        cmd: vk::CommandBuffer,
+        fence: &Fence,
+        wait_sem: Option<vk::Semaphore>,
+        signal_sem: Option<vk::Semaphore>,
+    ) -> Result<(), FencedSubmitError> {
+        let cmd_buffers = [cmd];
+        let wait_sems: Vec<vk::Semaphore> = wait_sem.into_iter().collect();
+        let wait_stages: Vec<vk::PipelineStageFlags> =
+            wait_sems.iter().map(|_| vk::PipelineStageFlags::ALL_COMMANDS).collect();
+        let signal_sems: Vec<vk::Semaphore> = signal_sem.into_iter().collect();
+        let mut submit_info = vk::SubmitInfo::default().command_buffers(&cmd_buffers);
+        if !wait_sems.is_empty() {
+            submit_info = submit_info.wait_semaphores(&wait_sems).wait_dst_stage_mask(&wait_stages);
+        }
+        if !signal_sems.is_empty() {
+            submit_info = submit_info.signal_semaphores(&signal_sems);
+        }
+        let queue = self.compute_queue.lock();
+        let submit_result = unsafe { self.handle().queue_submit(*queue, &[submit_info], fence.handle()) };
+        if let Err(e) = submit_result {
+            if submit_definitely_not_accepted(e) {
+                let pool = self.compute_pool.lock();
+                unsafe { self.handle().free_command_buffers(*pool, &[cmd]) };
+                return Err(FencedSubmitError::NotSubmitted(VulkanError::CommandBufferError(
+                    format!("Submit sem: {:?}", e),
+                )));
+            }
+            return Err(FencedSubmitError::CompletionUnknown(VulkanError::CommandBufferError(
+                format!("Submit sem: {:?}", e),
+            )));
+        }
+        drop(queue);
+        if let Err(e) = fence.wait(u64::MAX) {
+            return Err(FencedSubmitError::CompletionUnknown(e));
+        }
+        let pool = self.compute_pool.lock();
+        unsafe { self.handle().free_command_buffers(*pool, &[cmd]) };
+        Ok(())
+    }
+
     #[cfg(feature = "vulkan")]
     pub fn submit_graphics_command_with_fence(
         &self,
@@ -1469,7 +1598,49 @@ impl Drop for VulkanDevice {
                 self.handle().destroy_command_pool(*pool.lock(), None);
             }
 
+            if let Some(ref cache_path) = self.pipeline_cache_path {
+                if let Ok(bytes) = self.handle().get_pipeline_cache_data(self.pipeline_cache) {
+                    if !bytes.is_empty() {
+                        if let Some(parent) = cache_path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let tmp_path = cache_path.with_extension("bin.tmp");
+                        if std::fs::write(&tmp_path, &bytes).is_ok() {
+                            let _ = std::fs::rename(&tmp_path, cache_path);
+                        }
+                    }
+                }
+            }
             self.handle().destroy_pipeline_cache(self.pipeline_cache, None);
         }
     }
+}
+
+fn pipeline_cache_file_path(
+    props: &vk::PhysicalDeviceProperties,
+    uuid: Option<&[u8; 16]>,
+) -> Option<std::path::PathBuf> {
+    if std::env::var_os("SIMPLE_VK_DISABLE_PIPELINE_CACHE").is_some_and(|v| v == "1") {
+        return None;
+    }
+    let cache_root = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| std::path::PathBuf::from(home).join(".cache"))
+        })?;
+    let mut uuid_hex = String::with_capacity(32);
+    if let Some(bytes) = uuid {
+        for b in bytes {
+            uuid_hex.push_str(&format!("{b:02x}"));
+        }
+    } else {
+        uuid_hex.push_str("nouuid");
+    }
+    Some(cache_root.join("simple").join(format!(
+        "vk_pipeline_cache_{:04x}_{:04x}_{}.bin",
+        props.vendor_id, props.device_id, uuid_hex
+    )))
 }

@@ -1,0 +1,291 @@
+# A Podman `--container` launch must leave a CsContainerSessionRecordV1, like
+# the macOS Seatbelt and host-worktree launches do. Without it the orchestrator
+# replies carry no containerName, a crashed session is never listed, and an
+# owned `--worktree` survives shutdown
+# (doc/08_tracking/bug/caret_linux_podman_launch_no_session_record_2026-11-30.md).
+#
+# The engine is a fake `podman` on PATH, so the scenarios need no container
+# runtime: `run` exits with the code in the `rc` file beside the script (after
+# sleeping while a `hold` file exists). The `container` probes answer "absent"
+# unless a `present` file holds the instance label of a container to report;
+# `rm` removes that file. The launch goes through the real dashboard path.
+use std.spec.*
+use std.nogc_async_mut.sosix.{sosix_platform}
+use app.io.mod.{env_get, env_set, file_exists, file_read, file_write,
+    dir_exists, dir_create_all, dir_remove_all, process_run_timeout}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.package_sffi.{set_permissions}
+use std.io_runtime.{getpid}
+use app.llm_caret.cs_container.{cs_container_name, cs_container_forget}
+use app.llm_caret.cs_container_lifecycle_v1.{cs_container_session_store_root_v1,
+    cs_container_records_load_v1, cs_container_crashed_records_v1, cs_container_record_save_v1,
+    cs_container_close_record_v1, cs_container_prepare_relaunch_for_os_v1}
+use app.llm_caret.cs_dashboard.{CsDashboard, cs_dashboard_new, cs_refresh,
+    cs_handle_command, cs_apply_action, cs_reap_containers}
+use app.llm_caret.pane_backend.{pane_list, pane_cleanup_session}
+
+val FAKE_PODMAN = ("#!/bin/sh\n" +
+    "d=$(dirname \"$0\")\n" +
+    "case \"$1\" in\n" +
+    "  run)\n" +
+    "    printf '%s\\n' \"$*\" >> \"$d/podman.calls\"\n" +
+    "    if [ -f \"$d/hold\" ]; then sleep 30; fi\n" +
+    "    exit \"$(cat \"$d/rc\")\" ;;\n" +
+    "  container)\n" +
+    "    if [ -f \"$d/present\" ]; then\n" +
+    "      if [ \"$2\" = inspect ]; then printf '%s|%s\\n' \"$(cat \"$d/cid\")\" \"$(cat \"$d/present\")\"; fi\n" +
+    "      exit 0\n" +
+    "    fi\n" +
+    "    exit 1 ;;\n" +
+    "  rm)\n" +
+    "    printf 'rm %s\\n' \"$*\" >> \"$d/podman.calls\"\n" +
+    "    rm -f \"$d/present\"\n" +
+    "    exit 0 ;;\n" +
+    "esac\n" +
+    "exit 0\n")
+
+# Fixture root with a git repo, a fake engine and a fake harness first on PATH.
+fn podman_fixture(prefix: text, engine_rc: text, hold: bool) -> text:
+    val root = secure_temp_dir("/tmp", prefix).unwrap()
+    val repo_dir = root + "/repo"
+    val bin_dir = root + "/bin"
+    dir_create_all(repo_dir)
+    dir_create_all(bin_dir)
+    dir_create_all(root + "/ws")
+    val _g1 = process_run_timeout("git", ["init", repo_dir], 10000)
+    val _g2 = process_run_timeout("git", ["-C", repo_dir, "config", "user.email", "t@s.local"], 5000)
+    val _g3 = process_run_timeout("git", ["-C", repo_dir, "config", "user.name", "Test"], 5000)
+    val _w = file_write(repo_dir + "/README.md", "hi\n")
+    val _g4 = process_run_timeout("git", ["-C", repo_dir, "add", "README.md"], 5000)
+    val _g5 = process_run_timeout("git", ["-C", repo_dir, "commit", "-m", "init"], 10000)
+    val _p = file_write(bin_dir + "/podman", FAKE_PODMAN)
+    val _h = file_write(bin_dir + "/codex", "#!/bin/sh\nexit 0\n")
+    val _m1 = set_permissions(bin_dir + "/podman", 0o755)
+    val _m2 = set_permissions(bin_dir + "/codex", 0o755)
+    val _rc = file_write(bin_dir + "/rc", engine_rc + "\n")
+    val hex16 = "0123456789abcdef"
+    val _cid = file_write(bin_dir + "/cid", hex16 + hex16 + hex16 + hex16 + "\n")
+    if hold:
+        val _hold = file_write(bin_dir + "/hold", "1\n")
+    env_set("SIMPLE_CONTAINER_SESSION_ROOT", root + "/store")
+    env_set("SIMPLE_CS_REPO_ROOT", repo_dir)
+    env_set("CS_PANE_BACKEND", "smux")
+    env_set("PATH", bin_dir + ":" + (env_get("PATH") ?? ""))
+    root
+
+fn podman_fixture_end(root: text, session: text, prev: [text]):
+    pane_cleanup_session(session)
+    env_set("SIMPLE_CONTAINER_SESSION_ROOT", prev[0])
+    env_set("SIMPLE_CS_REPO_ROOT", prev[1])
+    env_set("CS_PANE_BACKEND", prev[2])
+    env_set("PATH", prev[3])
+    val _rm = dir_remove_all(root)
+
+fn podman_fixture_env() -> [text]:
+    [env_get("SIMPLE_CONTAINER_SESSION_ROOT") ?? "", env_get("SIMPLE_CS_REPO_ROOT") ?? "",
+        env_get("CS_PANE_BACKEND") ?? "", env_get("PATH") ?? ""]
+
+fn podman_launch(session: text, tail: text) -> (CsDashboard, text):
+    val d0 = cs_refresh(cs_dashboard_new(session))
+    val (d1, action) = cs_handle_command(d0,
+        "/launch codex --container busybox:1 --container-network none " + tail)
+    cs_apply_action(d1, action)
+
+fn podman_live_ids(session: text) -> [text]:
+    var ids: [text] = []
+    for p in pane_list(session):
+        ids.push(p.pane_id)
+    ids
+
+fn podman_wait_file(path: text) -> bool:
+    var tries = 0
+    while tries < 100 and not file_exists(path):
+        val _s = process_run_timeout("sleep", ["0.2"], 5000)
+        tries = tries + 1
+    file_exists(path)
+
+describe "cs Podman container launch session record":
+
+    it "persists a record carrying the container name when a Podman launch succeeds":
+        if sosix_platform() == "windows":
+            return
+        val prev = podman_fixture_env()
+        val session = "pr-rec-s1-" + getpid().to_text()
+        val root = podman_fixture("pr-rec-", "0", false)
+        val (d, outcome) = podman_launch(session, "--workspace " + root + "/ws --version")
+        expect(outcome).to_start_with("launched ")
+        val name = cs_container_name(session, "a1")
+        expect(outcome).to_contain("inside container " + name)
+
+        val recs = cs_container_records_load_v1(session)
+        expect(recs.len()).to_equal(1)
+        if recs.len() != 1:
+            podman_fixture_end(root, session, prev)
+            return
+        expect(recs[0].name).to_equal(name)
+        expect(recs[0].agent_id).to_equal("a1")
+        expect(recs[0].backend).to_equal("podman")
+        expect(recs[0].image).to_equal("busybox:1")
+        expect(recs[0].network).to_equal("none")
+        expect(recs[0].worktree_owned).to_equal(false)
+        expect(recs[0].attempt_dir).to_equal(cs_container_session_store_root_v1(session) + "/containers/" + name)
+
+        # The engine really ran with that name, and a clean exit is not a crash.
+        expect(podman_wait_file(recs[0].attempt_dir + "/exit_code")).to_equal(true)
+        expect(file_read(root + "/bin/podman.calls")).to_contain("--name " + name)
+        # The engine client keeps its own TMPDIR (conmon tty socket path limit).
+        expect(file_read(recs[0].attempt_dir + "/run.sh").contains("TMPDIR")).to_equal(false)
+        expect(cs_container_crashed_records_v1(session, podman_live_ids(session)).len()).to_equal(0)
+
+        val (d1, close_act) = cs_handle_command(cs_refresh(d), "/close a1")
+        val (_d2, close_out) = cs_apply_action(d1, close_act)
+        expect(close_out).to_contain("cleaned container " + name)
+        expect(dir_exists(recs[0].attempt_dir)).to_equal(false)
+        expect(cs_container_records_load_v1(session).len()).to_equal(0)
+        # A workspace the user supplied is not the session's to delete.
+        expect(dir_exists(root + "/ws")).to_equal(true)
+        podman_fixture_end(root, session, prev)
+
+    it "leaves no record and no worktree when the launch is refused":
+        if sosix_platform() == "windows":
+            return
+        val prev = podman_fixture_env()
+        val session = "pr-rec-s4-" + getpid().to_text()
+        val root = podman_fixture("pr-refuse-", "0", false)
+        # The engine already lists a container of that name, owned by another cs.
+        val _present = file_write(root + "/bin/present", "csother-1\n")
+        val (_d, outcome) = podman_launch(session, "--worktree")
+        expect(outcome).to_contain("already exists")
+        expect(outcome.starts_with("launched ")).to_equal(false)
+        expect(cs_container_records_load_v1(session).len()).to_equal(0)
+        expect(dir_exists(cs_container_session_store_root_v1(session) + "/worktrees/a1")).to_equal(false)
+        val listed = process_run_timeout("git", ["-C", root + "/repo", "worktree", "list"], 10000)
+        expect(listed.0.contains("worktrees/a1")).to_equal(false)
+        expect(file_exists(root + "/bin/podman.calls")).to_equal(false)
+        podman_fixture_end(root, session, prev)
+
+    it "lists a crashed Podman session, preserves it at shutdown and cleans its owned worktree":
+        if sosix_platform() == "windows":
+            return
+        val prev = podman_fixture_env()
+        val session = "pr-rec-s2-" + getpid().to_text()
+        val root = podman_fixture("pr-crash-", "2", false)
+        val (d, outcome) = podman_launch(session, "--worktree --bad-flag")
+        expect(outcome).to_start_with("launched ")
+        val recs = cs_container_records_load_v1(session)
+        expect(recs.len()).to_equal(1)
+        if recs.len() != 1:
+            podman_fixture_end(root, session, prev)
+            return
+        val wt = recs[0].worktree_path
+        expect(recs[0].worktree_owned).to_equal(true)
+        expect(wt).to_equal(cs_container_session_store_root_v1(session) + "/worktrees/a1")
+        expect(dir_exists(wt)).to_equal(true)
+        expect(podman_wait_file(recs[0].attempt_dir + "/exit_code")).to_equal(true)
+
+        val crashed = cs_container_crashed_records_v1(session, podman_live_ids(session))
+        expect(crashed.len()).to_equal(1)
+        expect(crashed[0].agent_id).to_equal("a1")
+        expect(crashed[0].name).to_equal(cs_container_name(session, "a1"))
+        expect(crashed[0].exit_code).to_equal(2)
+
+        # A Podman record is never handed to the Seatbelt relaunch path.
+        val relaunch = cs_container_prepare_relaunch_for_os_v1(session, "a1", [],
+            podman_live_ids(session), "inst-2", "/tmp", "macos")
+        expect(relaunch.is_err()).to_equal(true)
+        expect(relaunch.unwrap_err()).to_contain("podman")
+
+        # Shutdown keeps a crashed session for the operator, stderr included.
+        val spool = recs[0].stderr_path
+        val _boom = file_write(spool, "boom\n")
+        val note = cs_reap_containers(cs_refresh(d))
+        expect(note).to_contain("preserved crashed container")
+        expect(dir_exists(wt)).to_equal(true)
+        expect(file_exists(spool)).to_equal(true)
+
+        # A record whose worktree path was tampered with deletes nothing outside the store.
+        val victim = root + "/victim"
+        dir_create_all(victim)
+        val _keep = file_write(victim + "/keep.txt", "keep\n")
+        if crashed.len() != 1:
+            podman_fixture_end(root, session, prev)
+            return
+        var tampered = crashed[0]
+        tampered.worktree_path = victim
+        expect(cs_container_record_save_v1(tampered)).to_equal(true)
+        val (bad_removed, bad_msg) = cs_container_close_record_v1(session, "a1", podman_live_ids(session), true)
+        expect(bad_removed).to_equal(false)
+        expect(bad_msg).to_contain("outside the session store")
+        expect(file_exists(victim + "/keep.txt")).to_equal(true)
+        expect(cs_container_records_load_v1(session).len()).to_equal(1)
+        tampered.worktree_path = wt
+        expect(cs_container_record_save_v1(tampered)).to_equal(true)
+
+        # Cleanup removes the session, its owned worktree and its stderr.
+        val (removed, _msg) = cs_container_close_record_v1(session, "a1", podman_live_ids(session), true)
+        expect(removed).to_equal(true)
+        expect(dir_exists(wt)).to_equal(false)
+        expect(dir_exists(recs[0].attempt_dir)).to_equal(false)
+        expect(file_exists(spool)).to_equal(false)
+        podman_fixture_end(root, session, prev)
+
+    it "reaps a still-present container by its recorded instance before removing the worktree":
+        if sosix_platform() == "windows":
+            return
+        val prev = podman_fixture_env()
+        val session = "pr-rec-s5-" + getpid().to_text()
+        val root = podman_fixture("pr-later-", "0", true)
+        val (_d, outcome) = podman_launch(session, "--worktree")
+        expect(outcome).to_start_with("launched ")
+        val recs = cs_container_records_load_v1(session)
+        expect(recs.len()).to_equal(1)
+        if recs.len() != 1:
+            podman_fixture_end(root, session, prev)
+            return
+        val wt = recs[0].worktree_path
+        # A later cs process has no in-memory memory of this launch.
+        cs_container_forget(session, "a1")
+
+        # The name is held by a container another cs started: nothing is removed.
+        val _foreign = file_write(root + "/bin/present", "csother-1\n")
+        val (foreign_removed, foreign_msg) = cs_container_close_record_v1(session, "a1", [], true)
+        expect(foreign_removed).to_equal(false)
+        expect(foreign_msg).to_contain("NOT removed")
+        expect(dir_exists(wt)).to_equal(true)
+        expect(cs_container_records_load_v1(session).len()).to_equal(1)
+
+        # The container carries the recorded instance: it goes first, then the worktree.
+        val _own = file_write(root + "/bin/present", recs[0].instance + "\n")
+        val (removed, _msg) = cs_container_close_record_v1(session, "a1", [], true)
+        expect(removed).to_equal(true)
+        expect(file_read(root + "/bin/podman.calls")).to_contain("rm --force")
+        expect(file_exists(root + "/bin/present")).to_equal(false)
+        expect(dir_exists(wt)).to_equal(false)
+        expect(cs_container_records_load_v1(session).len()).to_equal(0)
+        podman_fixture_end(root, session, prev)
+
+    it "removes the owned worktree of a running Podman session at shutdown":
+        if sosix_platform() == "windows":
+            return
+        val prev = podman_fixture_env()
+        val session = "pr-rec-s3-" + getpid().to_text()
+        val root = podman_fixture("pr-shut-", "0", true)
+        val (d, outcome) = podman_launch(session, "--worktree")
+        expect(outcome).to_start_with("launched ")
+        val recs = cs_container_records_load_v1(session)
+        expect(recs.len()).to_equal(1)
+        if recs.len() != 1:
+            podman_fixture_end(root, session, prev)
+            return
+        val wt = recs[0].worktree_path
+        expect(recs[0].state).to_equal("running")
+        expect(recs[0].pane_id != "").to_equal(true)
+        expect(dir_exists(wt)).to_equal(true)
+
+        val note = cs_reap_containers(cs_refresh(d))
+        expect(note).to_equal("")
+        expect(dir_exists(wt)).to_equal(false)
+        expect(cs_container_records_load_v1(session).len()).to_equal(0)
+        val listed = process_run_timeout("git", ["-C", root + "/repo", "worktree", "list"], 10000)
+        expect(listed.0.contains("worktrees/a1")).to_equal(false)
+        podman_fixture_end(root, session, prev)

@@ -1460,6 +1460,7 @@ pub fn clear_interpreter_state() {
     // (`state`, `bridge`, ...) leak into the next test that reuses the same
     // module names on the same thread (bug: reentrant test order-dependence).
     MODULE_GLOBALS.with(|cell| cell.borrow_mut().clear());
+    crate::interpreter::interpreter_module::clear_lazy_imports();
     MODULE_GLOBALS_BY_OWNER.with(|cell| *cell.borrow_mut() = Arc::new(HashMap::new()));
     MODULE_GLOBALS_INITIAL_BY_OWNER.with(|cell| cell.borrow_mut().clear());
     MODULE_ENV_BY_OWNER.with(|cell| cell.borrow_mut().clear());
@@ -1792,15 +1793,21 @@ macro_rules! interpreter_thread_state {
         /// DI singletons, move tracking and BDD registries start empty.
         pub(crate) struct InterpreterThreadState {
             $( $field: $ty, )*
+            /// Pending `use lazy` imports, so a first use on the worker loads
+            /// the module there (interpreter_module/lazy_imports.rs).
+            lazy_imports: crate::interpreter::interpreter_module::LazyImportsSnapshot,
         }
 
         impl InterpreterThreadState {
             pub(crate) fn capture() -> Self {
-                Self { $( $field: $path.with(|cell| cell.borrow().clone()), )* }
+                Self { $( $field: $path.with(|cell| cell.borrow().clone()), )*
+                    lazy_imports: crate::interpreter::interpreter_module::capture_lazy_imports(),
+                }
             }
 
             pub(crate) fn install(self) {
                 $( $path.with(|cell| *cell.borrow_mut() = self.$field); )*
+                crate::interpreter::interpreter_module::install_lazy_imports(self.lazy_imports);
             }
         }
     };

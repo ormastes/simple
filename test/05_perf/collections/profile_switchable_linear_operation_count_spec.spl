@@ -5,6 +5,44 @@
 # @cover src/lib/nogc_sync_mut/src/collections/adaptive_text_map.spl
 # @cover src/lib/nogc_sync_mut/src/collections/adaptive_map.spl
 # @cover src/lib/nogc_sync_mut/src/collections/adaptive_set.spl
+"""# Profile-switchable linear lookup operation counts
+
+## Purpose and audience
+For the collection owners of the adaptive set and map containers under
+`src/lib/nogc_sync_mut/src/collections`. Performance requirement REQ-PSC-008
+asks for scaling evidence before production readiness; this spec supplies the
+linear lookup part (NFR-PSC-002).
+
+It forces linear storage separately for the text set, text map, generic map and
+delegated generic set. At 32, 64, 128 and 256 entries it checks that an empty
+miss makes zero equality checks, a hit on the last inserted key and a miss each
+make exactly n, and a hit on the first key makes one. It also checks
+membership, returned map values and length so the counters cannot pass while
+the lookup result is wrong. The counter is updated by the production lookup
+path and resets on each lookup.
+
+## Operator workflow
+Run `bin/simple test test/05_perf/collections/profile_switchable_linear_operation_count_spec.spl`.
+
+## Compatibility and limitations
+It measures equality calls on linear lookups only, not insertion or removal
+comparisons, hash probes, ordered operations, allocation, copied bytes, RSS,
+warm latency or target-profile behavior. Those remain separate gates before
+NFR-PSC-002 or NFR-PSC-005 can pass. Tagged in-development, so no performance
+PASS is claimed until an admitted source-matched pure-Simple runtime has run it.
+
+## Verification guidance and troubleshooting
+A failure means a linear lookup compared more keys than the container holds,
+the counter did not reset between lookups, or a lookup returned a wrong
+result. The scenario name states which container family broke.
+"""
+
+# Lifecycle: doc/01_research/local/profile_switchable_container_algorithms_2026-10-03.md ;
+# doc/03_plan/sys_test/profile_switchable_container_algorithms.md ;
+# doc/04_architecture/compiler/profile_switchable_container_algorithms.md ;
+# doc/05_design/compiler/profile_switchable_container_algorithms.md
+# @manual_section: linear-operation-counts
+
 use std.spec.*
 use std.nogc_sync_mut.src.collections.adaptive_text_set.{
     AdaptiveTextSet, AdaptiveSetAttribute}
@@ -14,67 +52,83 @@ use std.nogc_sync_mut.src.collections.adaptive_set.AdaptiveSet
 
 describe "profile-switchable linear lookup operation counts":
     it "compares at most n text-set keys at n, 2n, 4n, and 8n":
+        # REQ-PSC-008: linear lookup scaling is verified before production readiness
+        step("Force linear storage on a fresh container and check an empty miss compares nothing")
         for size in [32, 64, 128, 256]:
             var set = AdaptiveTextSet.new()
             set.set_attribute(AdaptiveSetAttribute.Linear)
             expect(set.contains("absent")).to_be(false)
-            expect(set.linear_lookup_comparisons()).to_equal(0)
+            expect(set.linear_lookup_comparisons()).to_equal(0)  # oracle: an empty container holds no keys, so a miss makes no equality checks
+            step("Insert n distinct keys")
             for key in 0..size:
                 set.insert("key-{key}")
             val last = size - 1
+            step("Look up the last key, an absent key and the first key and read the comparison counter")
             expect(set.len()).to_equal(size)
             expect(set.contains("key-{last}")).to_be(true)
             expect(set.linear_lookup_comparisons()).to_equal(size)
             expect(set.contains("absent")).to_be(false)
             expect(set.linear_lookup_comparisons()).to_equal(size)
             expect(set.contains("key-0")).to_be(true)
-            expect(set.linear_lookup_comparisons()).to_equal(1)
+            expect(set.linear_lookup_comparisons()).to_equal(1)  # oracle: the first inserted key is at slot 0, so a linear scan stops after one equality check
 
     it "compares at most n text-map keys at n, 2n, 4n, and 8n":
+        # REQ-PSC-008: linear lookup scaling is verified before production readiness
+        step("Force linear storage on a fresh container and check an empty miss compares nothing")
         for size in [32, 64, 128, 256]:
             var map = AdaptiveTextMap.new()
             map.set_attribute(AdaptiveSetAttribute.Linear)
             expect(map.get("absent")).to_be_nil()
-            expect(map.linear_lookup_comparisons()).to_equal(0)
+            expect(map.linear_lookup_comparisons()).to_equal(0)  # oracle: an empty container holds no keys, so a miss makes no equality checks
+            step("Insert n distinct keys")
             for key in 0..size:
                 map.put("key-{key}", "value-{key}")
             val last = size - 1
+            step("Look up the last key, an absent key and the first key and read the comparison counter")
             expect(map.len()).to_equal(size)
             expect(map.get("key-{last}") ?? "").to_equal("value-{last}")
             expect(map.linear_lookup_comparisons()).to_equal(size)
             expect(map.get("absent")).to_be_nil()
             expect(map.linear_lookup_comparisons()).to_equal(size)
             expect(map.contains_key("key-0")).to_be(true)
-            expect(map.linear_lookup_comparisons()).to_equal(1)
+            expect(map.linear_lookup_comparisons()).to_equal(1)  # oracle: the first inserted key is at slot 0, so a linear scan stops after one equality check
 
     it "compares at most n generic-map keys at n, 2n, 4n, and 8n":
+        # REQ-PSC-008: linear lookup scaling is verified before production readiness
+        step("Force linear storage on a fresh container and check an empty miss compares nothing")
         for size in [32, 64, 128, 256]:
             var map: AdaptiveMap<i64, i64> = AdaptiveMap.new()
             map.set_attribute(AdaptiveSetAttribute.Linear)
             expect(map.get(-1)).to_be_nil()
-            expect(map.linear_lookup_comparisons()).to_equal(0)
+            expect(map.linear_lookup_comparisons()).to_equal(0)  # oracle: an empty container holds no keys, so a miss makes no equality checks
+            step("Insert n distinct keys")
             for key in 0..size:
                 map.put(key as i64, key as i64)
+            step("Look up the last key, an absent key and the first key and read the comparison counter")
             expect(map.len()).to_equal(size)
             expect(map.get((size - 1) as i64) ?? -1).to_equal(size - 1)
             expect(map.linear_lookup_comparisons()).to_equal(size)
             expect(map.contains_key(-1)).to_be(false)
             expect(map.linear_lookup_comparisons()).to_equal(size)
             expect(map.contains_key(0)).to_be(true)
-            expect(map.linear_lookup_comparisons()).to_equal(1)
+            expect(map.linear_lookup_comparisons()).to_equal(1)  # oracle: the first inserted key is at slot 0, so a linear scan stops after one equality check
 
     it "counts delegated generic-set comparisons once per key":
+        # REQ-PSC-008: linear lookup scaling is verified before production readiness
+        step("Force linear storage on a fresh container and check an empty miss compares nothing")
         for size in [32, 64, 128, 256]:
             var set: AdaptiveSet<i64> = AdaptiveSet.new()
             set.set_attribute(AdaptiveSetAttribute.Linear)
             expect(set.contains(-1)).to_be(false)
-            expect(set.linear_lookup_comparisons()).to_equal(0)
+            expect(set.linear_lookup_comparisons()).to_equal(0)  # oracle: an empty container holds no keys, so a miss makes no equality checks
+            step("Insert n distinct keys")
             for key in 0..size:
                 set.insert(key as i64)
+            step("Look up the last key, an absent key and the first key and read the comparison counter")
             expect(set.len()).to_equal(size)
             expect(set.contains((size - 1) as i64)).to_be(true)
             expect(set.linear_lookup_comparisons()).to_equal(size)
             expect(set.contains(-1)).to_be(false)
             expect(set.linear_lookup_comparisons()).to_equal(size)
             expect(set.contains(0)).to_be(true)
-            expect(set.linear_lookup_comparisons()).to_equal(1)
+            expect(set.linear_lookup_comparisons()).to_equal(1)  # oracle: the first inserted key is at slot 0, so a linear scan stops after one equality check

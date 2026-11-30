@@ -1,0 +1,171 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) buffer Framebuffer {
+    uint data[];
+} fb;
+
+layout(push_constant) uniform PushConstants {
+    int rx;
+    int ry;
+    int rw;
+    int rh;
+    int radius;
+    uint color;
+    int fb_w;
+    int fb_h;
+    int clip_x;
+    int clip_y;
+    int clip_w;
+    int clip_h;
+    int clip_enabled;
+} pc;
+
+// Exact 64-bit unsigned integer sqrt of (q * 16384) using (hi, lo) 32-bit limbs.
+// Matches _emu_isqrt_i64(q * 16384) in backend_emu.spl bit-for-bit without OpInt64.
+uint isqrt_q14(uint q) {
+    if (q == 0u) return 0u;
+    uint hi = q >> 18u;
+    uint lo = q << 14u;
+    uint res_hi = 0u;
+    uint res_lo = 0u;
+    uint bit_hi = 0x40000000u;
+    uint bit_lo = 0u;
+
+    while (bit_hi > hi || (bit_hi == hi && bit_lo > lo)) {
+        bit_lo = (bit_lo >> 2u) | ((bit_hi & 3u) << 30u);
+        bit_hi = bit_hi >> 2u;
+        if (bit_hi == 0u && bit_lo == 0u) return 0u;
+    }
+
+    while (bit_hi != 0u || bit_lo != 0u) {
+        uint sum_lo = res_lo + bit_lo;
+        uint c1 = (sum_lo < res_lo) ? 1u : 0u;
+        uint sum_hi = res_hi + bit_hi + c1;
+
+        res_lo = (res_lo >> 1u) | ((res_hi & 1u) << 31u);
+        res_hi = res_hi >> 1u;
+
+        if (hi > sum_hi || (hi == sum_hi && lo >= sum_lo)) {
+            uint borrow = (lo < sum_lo) ? 1u : 0u;
+            lo = lo - sum_lo;
+            hi = hi - sum_hi - borrow;
+            uint nlo = res_lo + bit_lo;
+            uint c2 = (nlo < res_lo) ? 1u : 0u;
+            res_lo = nlo;
+            res_hi = res_hi + bit_hi + c2;
+        }
+        bit_lo = (bit_lo >> 2u) | ((bit_hi & 3u) << 30u);
+        bit_hi = bit_hi >> 2u;
+    }
+    return res_lo;
+}
+
+uint corner_cov256(int dx, int dy, int r) {
+    uint ex = uint(2 * dx + 1);
+    uint ey = uint(2 * dy + 1);
+    uint q = ex * ex + ey * ey;
+    uint dist256 = isqrt_q14(q);
+    int cov = r * 256 + 128 - int(dist256);
+    if (cov <= 0) return 0u;
+    if (cov >= 256) return 256u;
+    return uint(cov);
+}
+
+uint modulate_alpha(uint color, uint cov) {
+    if (cov >= 256u) return color;
+    uint a = (color >> 24u) & 0xFFu;
+    uint a_eff = (a * cov) / 256u;
+    return (color & 0x00FFFFFFu) | (a_eff << 24u);
+}
+
+uint blend_solid_u32(uint s, uint d) {
+    uint sa = (s >> 24u) & 0xFFu;
+    if (sa == 255u) return s;
+    if (sa == 0u) return d;
+
+    uint da = (d >> 24u) & 0xFFu;
+    if (da == 0u) return s;
+    uint inv = 255u - sa;
+
+    uint sr = (s >> 16u) & 0xFFu;
+    uint sg = (s >> 8u) & 0xFFu;
+    uint sb = s & 0xFFu;
+    uint dr = (d >> 16u) & 0xFFu;
+    uint dg = (d >> 8u) & 0xFFu;
+    uint db = d & 0xFFu;
+
+    if (da == 255u) {
+        uint inv256 = inv + 1u;
+        uint r = (sr * sa + 127u) / 255u + ((dr * inv256) >> 8u);
+        uint g = (sg * sa + 127u) / 255u + ((dg * inv256) >> 8u);
+        uint b = (sb * sa + 127u) / 255u + ((db * inv256) >> 8u);
+        if (r > 255u) r = 255u;
+        if (g > 255u) g = 255u;
+        if (b > 255u) b = 255u;
+        return 0xFF000000u | (r << 16u) | (g << 8u) | b;
+    }
+
+    uint dw = (da * inv + 127u) / 255u;
+    uint oa = sa + dw;
+    if (oa == 0u) return 0u;
+    uint pr = (sr * sa + 127u) / 255u + (((dr * da + 127u) / 255u) * inv + 127u) / 255u;
+    uint pg = (sg * sa + 127u) / 255u + (((dg * da + 127u) / 255u) * inv + 127u) / 255u;
+    uint pb = (sb * sa + 127u) / 255u + (((db * da + 127u) / 255u) * inv + 127u) / 255u;
+    uint out_r = (pr * 255u + oa / 2u) / oa;
+    uint out_g = (pg * 255u + oa / 2u) / oa;
+    uint out_b = (pb * 255u + oa / 2u) / oa;
+    if (out_r > 255u) out_r = 255u;
+    if (out_g > 255u) out_g = 255u;
+    if (out_b > 255u) out_b = 255u;
+    if (oa > 255u) oa = 255u;
+    return (oa << 24u) | (out_r << 16u) | (out_g << 8u) | out_b;
+}
+
+void main() {
+    int lx = int(gl_GlobalInvocationID.x);
+    int ly = int(gl_GlobalInvocationID.y);
+    if (pc.rw <= 0 || pc.rh <= 0 || lx >= pc.rw || ly >= pc.rh) return;
+
+    uint base_a = (pc.color >> 24u) & 0xFFu;
+    if (base_a == 0u) return;
+
+    int px = pc.rx + lx;
+    int py = pc.ry + ly;
+
+    if (px < 0 || px >= pc.fb_w || py < 0 || py >= pc.fb_h) return;
+
+    if (pc.clip_enabled != 0) {
+        if (px < pc.clip_x || px >= pc.clip_x + pc.clip_w ||
+            py < pc.clip_y || py >= pc.clip_y + pc.clip_h) return;
+    }
+
+    int r = pc.radius;
+    if (r > pc.rw / 2) r = pc.rw / 2;
+    if (r > pc.rh / 2) r = pc.rh / 2;
+
+    uint eff_color = pc.color;
+    if (r > 0) {
+        bool in_left = lx < r;
+        bool in_right = lx >= pc.rw - r;
+        bool in_top = ly < r;
+        bool in_bottom = ly >= pc.rh - r;
+        if ((in_left || in_right) && (in_top || in_bottom)) {
+            int dx = in_left ? (r - 1 - lx) : (lx - (pc.rw - r));
+            int dy = in_top ? (r - 1 - ly) : (ly - (pc.rh - r));
+            uint cov = corner_cov256(dx, dy, r);
+            if (cov == 0u) return;
+            eff_color = modulate_alpha(pc.color, cov);
+        }
+    }
+
+    uint sa = (eff_color >> 24u) & 0xFFu;
+    if (sa == 0u) return;
+
+    uint idx = uint(py) * uint(pc.fb_w) + uint(px);
+    if (sa == 255u) {
+        fb.data[idx] = eff_color;
+    } else {
+        fb.data[idx] = blend_solid_u32(eff_color, fb.data[idx]);
+    }
+}

@@ -59,6 +59,7 @@ use compiler.driver.cache.publication.three_payload_generation_publisher_v1.{
     prepared_three_payload_generation_binding_digest_v2
 }
 use compiler.driver.cache.cas.verified_cas_kind_registry_v1.{verified_cas_kind_digest_v1}
+use compiler.hir.portable_body_semantics.{portable_embedded_body_profile_digest_v1}
 use compiler.hir.portable_object_profile_v1.{
     PortableHirProfileInputV1, encode_portable_hir_object_v1,
     portable_hir_semantic_verifier_digest_v1,
@@ -189,7 +190,7 @@ describe "L7 three-payload driver coordinator":
         expect(warm_read.logical_receipt.logical_read_calls).to_equal(3)
         expect(cold_read.logical_receipt.rr_input_count).to_equal(0)
         expect(warm_read.logical_receipt.external_input_count).to_equal(0)
-        expect(three_payload_compiled_execution_available_v3()).to_be(false)
+        expect(three_payload_compiled_execution_available_v3()).to_be(true)
 
     it "refuses affected-owner and SCC scheduling until domain authority exists":
         step("Combine reverse edges with forward reads and explicit SCC membership")
@@ -322,20 +323,22 @@ describe "L7 three-payload driver coordinator":
             if object.kind == "reverse_reference_shard":
                 rebuilt_rr = rebuilt_rr + 1
                 val decoded = reverse_reference_shard_decode_v1(object.bytes)
+                expect(decoded.error).to_equal("")
                 expect(decoded.ok).to_be(true)
-                val shard = decoded.value.unwrap()
-                expect(shard.sorted_edges.len()).to_equal(2)
-                var saw_first_consumer = false
-                var saw_second_consumer = false
-                for edge in shard.sorted_edges:
-                    if edge.consumer == consumer:
-                        saw_first_consumer = true
-                        expect(edge.consumed_fingerprint).to_equal(digest("new-state"))
-                    if edge.consumer == second_consumer:
-                        saw_second_consumer = true
-                        expect(edge.consumed_fingerprint).to_equal(digest("second-state"))
-                expect(saw_first_consumer).to_be(true)
-                expect(saw_second_consumer).to_be(true)
+                if decoded.value.is_some():
+                    val shard = decoded.value.unwrap()
+                    expect(shard.sorted_edges.len()).to_equal(2)
+                    var saw_first_consumer = false
+                    var saw_second_consumer = false
+                    for edge in shard.sorted_edges:
+                        if edge.consumer == consumer:
+                            saw_first_consumer = true
+                            expect(edge.consumed_fingerprint).to_equal(digest("new-state"))
+                        if edge.consumer == second_consumer:
+                            saw_second_consumer = true
+                            expect(edge.consumed_fingerprint).to_equal(digest("second-state"))
+                    expect(saw_first_consumer).to_be(true)
+                    expect(saw_second_consumer).to_be(true)
             else:
                 for original in input.immutable_objects:
                     if original.kind == object.kind and original.digest == object.digest and
@@ -346,16 +349,22 @@ describe "L7 three-payload driver coordinator":
         expect(prepared_three_payload_generation_binding_digest_v2(generation) != "").to_be(true)
         val no_uses = SemanticQueryReadManifestV1(schema: 1,
             consumer: consumer, ordered_reads: [])
-        val removed_last_use = prepare_three_payload_generation_v1(
-            generation_input_for_forward_v1(no_uses, [old_shard_digest], [old_shard_object])).unwrap()
-        expect(removed_last_use.manifest.rr_shard_refs.len()).to_equal(0)
-        for object in removed_last_use.immutable_objects:
-            expect(object.kind == "reverse_reference_shard").to_be(false)
+        val removed_res = prepare_three_payload_generation_v1(
+            generation_input_for_forward_v1(no_uses, [old_shard_digest], [old_shard_object]))
+        expect(removed_res.is_ok()).to_equal(true)
+        if removed_res.is_ok():
+            val removed_last_use = removed_res.unwrap()
+            expect(removed_last_use.manifest.rr_shard_refs.len()).to_equal(0)
+            for object in removed_last_use.immutable_objects:
+                expect(object.kind == "reverse_reference_shard").to_be(false)
         expect(generation.manifest.rr_shard_refs.len()).to_equal(1)
         for object in generation.immutable_objects:
             if object.kind == "reverse_reference_shard":
-                expect(reverse_reference_shard_decode_v1(object.bytes).value.unwrap().sorted_edges.len())
-                    .to_equal(2)
+                val dec = reverse_reference_shard_decode_v1(object.bytes)
+                expect(dec.error).to_equal("")
+                expect(dec.ok).to_be(true)
+                if dec.value.is_some():
+                    expect(dec.value.unwrap().sorted_edges.len()).to_equal(2)
         var forged_manifest = generation.manifest
         forged_manifest.rr_shard_refs = []
         var forged = generation
@@ -499,7 +508,8 @@ describe "L7 three-payload driver coordinator":
         val result = encode_portable_hir_object_v1(PortableHirProfileInputV1(
             module: module, stage: PortableObjectStageV1.Base,
             portability: PortablePortabilityV1.Portable,
-            required_semantics_digest: digest("semantics"), target_contract_digest: nil,
+            required_semantics_digest: portable_embedded_body_profile_digest_v1(),
+            target_contract_digest: nil,
             verifier_digest: portable_hir_semantic_verifier_digest_v1()))
         match result:
             case Err(reason): expect(reason).to_equal("portable_hir_semantic_verifier_unavailable")

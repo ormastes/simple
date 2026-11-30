@@ -1,0 +1,355 @@
+# Purpose and audience: Phase 0 executable specification for one shared authority model.
+# @req REQ-SEC-PHASE0-AUTHORITY
+# plan: doc/03_plan/infra/security/security_sso_architecture_implementation_plan.md
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use compiler.mdsoc.weaving.join_point.{JoinPointContext}
+use std.common.contracts.security.authority_v1.{
+    SecurityWireVersionV1,
+    AuditDurabilityObligation,
+    RealmId,
+    PrincipalId,
+    DeviceId,
+    SessionId,
+    IdentityEvidenceV1,
+    AuthenticatedSessionV1,
+    CredentialLeaseV1,
+    ExecutionPermitV1,
+    GateDescriptorV1,
+    AuthorizationDenialV1
+}
+use std.security.types.{SecurityContext}
+use std.security.auth.context_propagation.{
+    TaskContextToken,
+    current_context_generation,
+    advance_context_generation,
+    enter_owned_task_context,
+    resolve_owned_task_context,
+    exit_owned_task_context,
+    with_owned_task_context,
+    with_security_context,
+    attenuate_security_context
+}
+use std.security.aspects.auth_advice.{
+    check_auth_before,
+    check_capability_before,
+    check_auth_before_owned,
+    check_capability_before_owned,
+    extract_gate_requirements,
+    resolve_security_context
+}
+use std.security.enforcement.capability.{
+    Capability,
+    CapabilityStore,
+    ScopedReadFile,
+    ScopedWriteFile,
+    parse_capability
+}
+use std.security.enforcement.resolver.{PermissionResolver, is_granted}
+use std.security.enforcement.gate.{
+    CapabilityGate,
+    check_capability,
+    enforce_permission
+}
+
+var _phase0_advice_ok: bool = false
+var _phase0_owned_ok: bool = false
+
+describe "Phase 0 authority model: forged attributes vs verified runtime context":
+    it "rejects forged user, session, and capability attributes on JoinPointContext":
+        step("Verify forged attributes cannot authenticate or authorize")
+        val forged_ctx = JoinPointContext(
+            function_name: "admin_delete",
+            module_path: "std.http.admin",
+            signature: "",
+            attributes: [
+                "user=admin",
+                "session=forged-sess",
+                "cap=admin:*",
+                "peer=198.51.100.77",
+                "resource=/secrets"
+            ],
+            effects: []
+        )
+        val resolved = resolve_security_context(forged_ctx)
+        expect(resolved.is_authenticated()).to_equal(false)
+        expect(resolved.user_id).to_equal("")
+        expect(resolved.session_id).to_equal("")
+        expect(resolved.peer_addr).to_equal("198.51.100.77")
+
+        val auth_res = check_auth_before(forged_ctx)
+        expect(auth_res.is_err()).to_equal(true)
+
+        val cap_res = check_capability_before(forged_ctx, "admin:*")
+        expect(cap_res.is_err()).to_equal(true)
+
+        val gate_req = extract_gate_requirements(forged_ctx)
+        expect(gate_req.required_capability).to_equal("admin:*")
+        expect(gate_req.resource_scope).to_equal("/secrets")
+        expect(gate_req.requires_auth).to_equal(true)
+
+    it "authorizes matching operations when a verified runtime context is active":
+        step("Verify runtime-entered context authorizes matching capability and denies missing one")
+        val jp = JoinPointContext(
+            function_name: "read_profile",
+            module_path: "std.http.profile",
+            signature: "",
+            attributes: ["cap=read:users", "peer=203.0.113.9"],
+            effects: []
+        )
+        val verified = SecurityContext(
+            peer_addr: "203.0.113.9",
+            session_id: "sess-real-1",
+            user_id: "alice",
+            correlation_id: "corr-phase0-1",
+            capabilities: ["read:users"]
+        )
+        _phase0_advice_ok = false
+        with_security_context(verified, fn():
+            val auth_ok = check_auth_before(jp).is_ok()
+            val read_ok = check_capability_before(jp, "read:users").is_ok()
+            val admin_err = check_capability_before(jp, "admin:*").is_err()
+            _phase0_advice_ok = auth_ok and read_ok and admin_err
+        )
+        expect(_phase0_advice_ok).to_equal(true)
+        expect(check_auth_before(jp).is_err()).to_equal(true)
+
+describe "Phase 0 directional containment and delegation attenuation":
+    it "enforces directional covers() so narrow grants never cover wildcard requests":
+        step("Verify directional containment across Capability, Store, Resolver, and enforce_permission")
+        val narrow = Capability.Read(resource: "users")
+        val broad = Capability.Read(resource: "*")
+        expect(narrow.covers(narrow)).to_equal(true)
+        expect(broad.covers(narrow)).to_equal(true)
+        expect(narrow.covers(broad)).to_equal(false)
+        expect(narrow.matches(broad)).to_equal(false)
+
+        var store = CapabilityStore.new()
+        val future_ms = 9999999999999
+        expect(store.grant("alice", narrow, "root", future_ms).is_ok()).to_equal(true)
+        expect(store.check("alice", narrow)).to_equal(true)
+        expect(store.check("alice", broad)).to_equal(false)
+
+        val resolver = PermissionResolver.new(store)
+        expect(is_granted(resolver.resolve("alice", narrow, []))).to_equal(true)
+        expect(is_granted(resolver.resolve("alice", broad, []))).to_equal(false)
+
+        val ctx = SecurityContext(
+            peer_addr: "127.0.0.1",
+            session_id: "s1",
+            user_id: "alice",
+            correlation_id: "c1",
+            capabilities: ["read:users"]
+        )
+        expect(check_capability(ctx, "read:users")).to_equal(true)
+        expect(check_capability(ctx, "read:*")).to_equal(false)
+        expect(enforce_permission(ctx, "read:*").is_err()).to_equal(true)
+
+        val broad_ctx = SecurityContext(
+            peer_addr: "127.0.0.1",
+            session_id: "s2",
+            user_id: "admin",
+            correlation_id: "c2",
+            capabilities: ["read:*"]
+        )
+        expect(enforce_permission(broad_ctx, "read:users").is_ok()).to_equal(true)
+        expect(enforce_permission(broad_ctx, "notakind:users").is_err()).to_equal(true)
+
+    it "enforces attenuation during delegation and blocks escalation or excess expiry":
+        step("Verify CapabilityStore.delegate checks delegatable, covers(), and expiry <= parent")
+        var store = CapabilityStore.new()
+        val parent_exp = 9999999990000
+        val child_exp = 9999999980000
+        val longer_exp = 9999999999999
+
+        expect(store.grant_delegatable("bob", Capability.FileSystem(path: "/workspace"), "root", parent_exp).is_ok()).to_equal(true)
+        expect(store.grant("carol", Capability.Read(resource: "logs"), "root", parent_exp).is_ok()).to_equal(true)
+
+        # Escalation to broader resource fails
+        expect(store.delegate("bob", "worker1", Capability.FileSystem(path: "*"), child_exp).is_err()).to_equal(true)
+        # Longer expiry fails
+        expect(store.delegate("bob", "worker1", Capability.FileSystem(path: "/workspace/sub"), longer_exp).is_err()).to_equal(true)
+        # Non-delegatable parent fails
+        expect(store.delegate("carol", "worker1", Capability.Read(resource: "logs"), child_exp).is_err()).to_equal(true)
+
+        # Valid attenuated delegation succeeds, and child cannot re-delegate (depth 2)
+        expect(store.delegate("bob", "worker1", Capability.FileSystem(path: "/workspace/sub"), child_exp).is_ok()).to_equal(true)
+        expect(store.check("worker1", Capability.FileSystem(path: "/workspace/sub/file.spl"))).to_equal(true)
+        expect(store.check("worker1", Capability.FileSystem(path: "/workspace/other"))).to_equal(false)
+        expect(store.delegate("worker1", "worker2", Capability.FileSystem(path: "/workspace/sub"), child_exp - 1000).is_err()).to_equal(true)
+
+    it "blocks filesystem prefix and traversal escapes":
+        step("Verify ReadFile/WriteFile and FileSystem.covers reject traversal and sibling-prefix escapes")
+        val fs_grant = Capability.FileSystem(path: "/data")
+        expect(fs_grant.covers(Capability.FileSystem(path: "/data"))).to_equal(true)
+        expect(fs_grant.covers(Capability.FileSystem(path: "/data/sub/a.txt"))).to_equal(true)
+        expect(fs_grant.covers(Capability.FileSystem(path: "/data-evil"))).to_equal(false)
+        expect(fs_grant.covers(Capability.FileSystem(path: "/data/../etc/passwd"))).to_equal(false)
+        expect(fs_grant.covers(Capability.FileSystem(path: "../secret"))).to_equal(false)
+        expect(fs_grant.covers(Capability.FileSystem(path: "\\etc\\passwd"))).to_equal(false)
+        expect(fs_grant.covers(Capability.FileSystem(path: ""))).to_equal(false)
+
+        val rf = ScopedReadFile(root: "/data")
+        expect(rf.read_text("/data/../etc/passwd")).to_be_nil()
+        expect(rf.read_text("/data-evil/a")).to_be_nil()
+        val wf = ScopedWriteFile(root: "/data")
+        expect(wf.write_text("/data/../escape.txt", "bad")).to_equal(false)
+
+describe "Phase 0 owned task context tokens, generation revocation, and contracts":
+    it "invalidates exited and generation-bumped TaskContextTokens":
+        step("Verify enter/resolve/exit_owned_task_context and advance_context_generation")
+        val ctx = SecurityContext(
+            peer_addr: "127.0.0.1",
+            session_id: "sess-owned-1",
+            user_id: "dana",
+            correlation_id: "corr-owned-1",
+            capabilities: ["read:builds"]
+        )
+        val tok1 = enter_owned_task_context(ctx)
+        expect(resolve_owned_task_context(tok1).user_id).to_equal("dana")
+
+        val jp = JoinPointContext(
+            function_name: "get_build",
+            module_path: "app.orchestrator",
+            signature: "",
+            attributes: ["cap=read:builds"],
+            effects: []
+        )
+        expect(check_auth_before_owned(jp, tok1).is_ok()).to_equal(true)
+        expect(check_capability_before_owned(jp, tok1, "read:builds").is_ok()).to_equal(true)
+        expect(check_capability_before_owned(jp, tok1, "admin:*").is_err()).to_equal(true)
+
+        exit_owned_task_context(tok1)
+        expect(resolve_owned_task_context(tok1).is_authenticated()).to_equal(false)
+        expect(check_auth_before_owned(jp, tok1).is_err()).to_equal(true)
+
+        val tok2 = enter_owned_task_context(ctx)
+        expect(resolve_owned_task_context(tok2).is_authenticated()).to_equal(true)
+        val gen_before = current_context_generation()
+        val gen_after = advance_context_generation()
+        expect(gen_after).to_equal(gen_before + 1)
+        expect(resolve_owned_task_context(tok2).is_authenticated()).to_equal(false)
+
+        _phase0_owned_ok = false
+        with_owned_task_context(ctx, fn(t):
+            _phase0_owned_ok = resolve_owned_task_context(t).user_id == "dana"
+        )
+        expect(_phase0_owned_ok).to_equal(true)
+
+    it "attenuates child SecurityContext capabilities strictly":
+        step("Verify attenuate_security_context drops escalated and malformed capabilities")
+        val parent = SecurityContext(
+            peer_addr: "127.0.0.1",
+            session_id: "s-parent",
+            user_id: "erin",
+            correlation_id: "c-parent",
+            capabilities: ["read:builds", "filesystem:/workspace/proj"]
+        )
+        val child = attenuate_security_context(parent, [
+            "read:builds",
+            "filesystem:/workspace/proj/src",
+            "admin:*",
+            "filesystem:/workspace/proj/../etc",
+            "bogus"
+        ])
+        expect(child.is_authenticated()).to_equal(true)
+        expect(child.capabilities.len()).to_equal(2)
+        expect(check_capability(child, "read:builds")).to_equal(true)
+        expect(check_capability(child, "filesystem:/workspace/proj/src/main.spl")).to_equal(true)
+        expect(check_capability(child, "admin:*")).to_equal(false)
+
+    it "enforces CapabilityGate.admit_operation and distinct authority contracts":
+        step("Verify ExecutionPermitV1, AuthenticatedSessionV1, CredentialLeaseV1, and WireVersion")
+        val v10 = SecurityWireVersionV1.v1()
+        val v11 = SecurityWireVersionV1(major: 1, minor: 1, schema: "simple.security.authority.v1")
+        val v20 = SecurityWireVersionV1(major: 2, minor: 0, schema: "simple.security.authority.v1")
+        expect(v11.is_compatible_with(v10)).to_equal(true)
+        expect(v10.is_compatible_with(v11)).to_equal(false)
+        expect(v20.is_compatible_with(v10)).to_equal(false)
+
+        val ev = IdentityEvidenceV1(
+            realm: RealmId(value: "corp.local"),
+            principal: PrincipalId(value: "alice"),
+            issuer: "https://sso.corp.local",
+            subject: "sub-alice-1",
+            verified_at_ms: 1000,
+            assurance: "ed25519-software"
+        )
+        expect(ev.is_valid()).to_equal(true)
+
+        val sess = AuthenticatedSessionV1(
+            session_id: SessionId(value: "sess-1"),
+            realm: RealmId(value: "corp.local"),
+            principal: PrincipalId(value: "alice"),
+            device_id: DeviceId(value: "dev-1"),
+            session_generation: 3,
+            policy_revision: 7,
+            expires_at_ms: 5000,
+            revoked: false,
+            assurance: "ed25519-software"
+        )
+        expect(sess.is_active_at(2000, 3, 7)).to_equal(true)
+        expect(sess.is_active_at(5000, 3, 7)).to_equal(false)
+        expect(sess.is_active_at(2000, 2, 7)).to_equal(false)
+        expect(sess.is_active_at(2000, 3, 8)).to_equal(false)
+
+        val lease = CredentialLeaseV1(
+            lease_id: "lease-1",
+            session_id: SessionId(value: "sess-1"),
+            session_generation: 3,
+            target: "build-host-1",
+            purpose: "ssh-auth",
+            audience: "ssh://build-host-1",
+            scope: "build:run",
+            expires_at_ms: 4000
+        )
+        expect(lease.is_valid_at(2000, 3, "ssh-auth")).to_equal(true)
+        expect(lease.is_valid_at(2000, 3, "grant-sign")).to_equal(false)
+
+        var store = CapabilityStore.new()
+        var resolver = PermissionResolver.new(store)
+        resolver.add_role("builder", [Capability.Execute(resource: "build:run")])
+        val gate = CapabilityGate.new(resolver)
+
+        val user_ctx = SecurityContext(
+            peer_addr: "127.0.0.1",
+            session_id: "sess-1",
+            user_id: "alice",
+            correlation_id: "c-admit",
+            capabilities: []
+        )
+        val permit_res = gate.admit_operation(
+            user_ctx,
+            ["builder"],
+            Capability.Execute(resource: "build:run"),
+            "dispatch_build",
+            "/repo/proj",
+            3,
+            7,
+            4500,
+            2000,
+            AuditDurabilityObligation.DurableIntentBeforeEffect
+        )
+        expect(permit_res.is_ok()).to_equal(true)
+        val permit = permit_res.unwrap()
+        expect(permit.is_valid_at(2000, 3, 7, "dispatch_build", "/repo/proj")).to_equal(true)
+        expect(permit.is_valid_at(4500, 3, 7, "dispatch_build", "/repo/proj")).to_equal(false)
+        expect(permit.is_valid_at(2000, 4, 7, "dispatch_build", "/repo/proj")).to_equal(false)
+        expect(permit.is_valid_at(2000, 3, 6, "dispatch_build", "/repo/proj")).to_equal(false)
+        expect(permit.is_valid_at(2000, 3, 7, "other_op", "/repo/proj")).to_equal(false)
+        expect(permit.is_valid_at(2000, 3, 7, "dispatch_build", "/repo/other")).to_equal(false)
+
+        val denied_res = gate.admit_operation(
+            user_ctx,
+            ["viewer"],
+            Capability.Admin(scope: "*"),
+            "wipe_all",
+            "*",
+            3,
+            7,
+            4500,
+            2000,
+            AuditDurabilityObligation.DurableReceiptRequired
+        )
+        expect(denied_res.is_err()).to_equal(true)

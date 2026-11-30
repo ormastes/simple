@@ -45,7 +45,8 @@ use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
     vulkan_sffi_create_descriptor_set, vulkan_sffi_bind_buffer,
     vulkan_sffi_destroy_descriptor_set, vulkan_sffi_begin_compute,
     vulkan_sffi_bind_pipeline, vulkan_sffi_bind_descriptors,
-    vulkan_sffi_dispatch, vulkan_sffi_end_compute,
+    vulkan_sffi_dispatch, vulkan_sffi_dispatch_nobarrier,
+    vulkan_sffi_cmd_compute_barrier, vulkan_sffi_end_compute,
     vulkan_sffi_fence_submission_supported,
     vulkan_sffi_wait_fence, vulkan_sffi_destroy_fence,
     vulkan_sffi_last_error,
@@ -1192,7 +1193,7 @@ impl VulkanBackend:
         if self.font_atlas_host_identity == owner:
             return entry_valid
         # Park the outgoing owner, replacing any older slot of the same name.
-        # In the typed (`SIMPLE_VK_FONT_UPLOAD=u32`) lane no byte mirror is
+        # In the typed (default; `SIMPLE_VK_FONT_UPLOAD=bytes` opts out) lane no byte mirror is
         # ever built -- the device receives the atlas WORDS directly -- so a
         # slot legitimately carries an empty `bytes` and only the identity /
         # generation / sequence triple that the continuity verdict reads. The
@@ -1812,7 +1813,7 @@ impl VulkanBackend:
             if slot_plan == VK_FONT_SLOT_WRITE_IN_PLACE:
                 self.font_atlas_slot_inplace_writes = self.font_atlas_slot_inplace_writes + 1
             val dirty_upload_started = clock.now_micros() * 1000
-            # TYPED ATLAS UPLOAD (`SIMPLE_VK_FONT_UPLOAD=u32`, default OFF).
+            # TYPED ATLAS UPLOAD (default ON; `SIMPLE_VK_FONT_UPLOAD=bytes` opts out).
             #
             # `batch.atlas_pixels` is already `[u32]`; the byte lane below only
             # exists because `vulkan_sffi_copy_to_buffer` truncates each element
@@ -1825,11 +1826,8 @@ impl VulkanBackend:
             # itself from this lane -- the device copy IS the atlas, so nothing
             # needs to be mirrored to decide what changed.
             #
-            # Default OFF because `rt_vulkan_copy_to_buffer_u32` is an extern a
-            # binary built before PR #534 has never heard of, and the
-            # interpreter aborts the whole process on an unknown extern before
-            # any guard can decline. Same opt-in shape as the rect and image
-            # flags. The byte path below stays the fallback, byte-identical on
+            # Default ON since 2026-11-30 (see `_VULKAN_FONT_UPLOAD_U32_REQUESTED`).
+            # The byte path below stays the `=bytes` control, byte-identical on
             # the wire, and also runs when the typed lane DECLINES.
             # Admission is decided HERE, before the words are parked: the copy
             # runs at the next submit, after this run's dispatch is recorded,
@@ -2252,8 +2250,12 @@ impl VulkanBackend:
             if descriptor > 0: descriptors.push(descriptor)
             prepared = (prepared and descriptors_ready and
                 vulkan_sffi_bind_pipeline(command, pipeline.pipeline_handle) and
-                vulkan_sffi_bind_descriptors(command, descriptor) and
-                vulkan_sffi_dispatch(command, groups, 1, 1))
+                vulkan_sffi_bind_descriptors(command, descriptor))
+            if prepared:
+                prepared = if not self.frame_batching_enabled:
+                    vulkan_sffi_dispatch_nobarrier(command, groups, 1, 1)
+                else:
+                    vulkan_sffi_dispatch(command, groups, 1, 1)
             if not prepared: break
             if self.font_oracle_mode:
                 val pixels = font_atlas_subrect_pixels(batch.atlas_pixels, batch.atlas_width, batch.atlas_height,
@@ -2264,6 +2266,8 @@ impl VulkanBackend:
                 cpu_oracle_ns = cpu_oracle_ns + oracle_elapsed
                 evidence_overhead_ns = evidence_overhead_ns + oracle_elapsed
             done = done + 1
+        if prepared and not self.frame_batching_enabled and done > 0:
+            prepared = vulkan_sffi_cmd_compute_barrier(command)
 
         val live_params_count = params_handles.len() + (if self.frame_batching_enabled: self.pending_font_params.len() else: 0)
         val live_resource_bytes = vulkan_font_gpu_resource_bytes_for_params(

@@ -5,6 +5,10 @@
 use std.spec.step
 
 use compiler.loader.smf_cache.*
+use compiler.backend.linker.smf_writer.{SmfWriter, DataSectionKind}
+use compiler.backend.linker.smf_reader_memory.{SmfReaderMemory}
+use compiler.loader.smf_segment_load.{smf_section_extent, smf_section_bytes}
+use std.io_runtime.{file_write_bytes, file_delete, mkdir_p}
 
 
 describe "Smf Cache Offset":
@@ -37,3 +41,34 @@ describe "Smf Cache Offset":
         step("decodes little-endian u32 values")
         expect(bytes_to_u32([1, 0, 0, 0])).to_equal(1)
         expect(bytes_to_u32([0, 1, 0, 0])).to_equal(256)
+
+    it "reads canonical 64-byte section entries via MappedSmf.read_section":
+        # @req REQ-SSPEC-COMPILER
+        step("reads canonical 64-byte section entries via MappedSmf.read_section")
+        var writer = SmfWriter.create()
+        val code_payload: [i64] = [0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]
+        val data_payload: [i64] = [0x11, 0x22, 0x33, 0x44, 0x55]
+        _ = writer.add_code_section("code", code_payload)
+        _ = writer.add_data_section("data", data_payload, DataSectionKind.ReadOnly)
+        val image_i64 = writer.write().unwrap()
+        var image: [u8] = []
+        for b in image_i64:
+            image.push(b as u8)
+        val _ = mkdir_p("build/test")
+        val path = "build/test/smf_cache_read_section_regression.smf"
+        expect(file_write_bytes(path, image)).to_equal(true)
+
+        val mapped = MappedSmf.open(path).unwrap()
+        val sec0 = mapped.read_section(0).unwrap()
+        val sec1 = mapped.read_section(1).unwrap()
+        val _closed = mapped.close()
+        val _deleted = file_delete(path)
+
+        val expected_sec0: [u8] = [0xB8u8, 0x2Au8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]
+        val expected_sec1: [u8] = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8]
+        expect(sec0).to_equal(expected_sec0)
+        expect(sec1).to_equal(expected_sec1)
+
+        val mem_reader = SmfReaderMemory.from_data(image).unwrap()
+        val extent0 = smf_section_extent(mem_reader, 0).unwrap()
+        expect(smf_section_bytes(mem_reader, extent0).unwrap()).to_equal(expected_sec0)

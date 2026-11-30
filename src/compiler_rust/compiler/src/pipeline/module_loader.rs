@@ -790,7 +790,9 @@ fn strip_flattened_import_nodes(module: Module, module_path: &Path) -> Module {
 
         match item {
             Node::UseStmt(use_stmt) => {
-                append_flattened_import_binding_markers(&mut items, &use_stmt, module_path, &owner_name);
+                if !defer_lazy_import(&use_stmt) {
+                    append_flattened_import_binding_markers(&mut items, &use_stmt, module_path, &owner_name);
+                }
                 next_global_already_tagged = false;
             }
             Node::ExportUseStmt(export_use) => {
@@ -1835,6 +1837,36 @@ pub fn load_module_with_imports(path: &Path, visited: &mut HashSet<PathBuf>) -> 
     load_module_with_imports_for_target(path, visited, simple_common::target::TargetArch::host())
 }
 
+thread_local! {
+    /// Set only while the INTERPRETER lane flattens its entry closure. The
+    /// native/JIT/compile lanes need the whole closure up front, so they
+    /// keep loading `use lazy` imports eagerly.
+    static DEFER_LAZY_IMPORTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn defer_lazy_import(use_stmt: &UseStmt) -> bool {
+    use_stmt.is_lazy && DEFER_LAZY_IMPORTS.with(std::cell::Cell::get)
+}
+
+/// `load_module_with_imports` for the interpreter lane: a `use lazy` import is
+/// left in the module as a bare `UseStmt` -- its target file is not opened,
+/// parsed or flattened -- and the interpreter loads it on first use of a name
+/// it binds (interpreter_module/lazy_imports.rs).
+/// Bug: doc/08_tracking/bug/seed_use_lazy_loads_eagerly_2026-11-29.md
+pub fn load_module_with_imports_deferring_lazy(
+    path: &Path,
+    visited: &mut HashSet<PathBuf>,
+) -> Result<Module, CompileError> {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEFER_LAZY_IMPORTS.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(DEFER_LAZY_IMPORTS.with(|flag| flag.replace(true)));
+    load_module_with_imports(path, visited)
+}
+
 /// Collect same-named struct/class field-layout variants from a flattened
 /// module, keyed by bare type name.
 ///
@@ -1908,7 +1940,9 @@ fn append_root_import_binding_markers(module: &mut Module, path: &Path) {
     for item in &module.items {
         match item {
             Node::UseStmt(use_stmt) => {
-                append_flattened_import_binding_markers(&mut markers, use_stmt, path, "<entry>");
+                if !defer_lazy_import(use_stmt) {
+                    append_flattened_import_binding_markers(&mut markers, use_stmt, path, "<entry>");
+                }
             }
             Node::MultiUse(multi_use) => {
                 for (module_path, target) in &multi_use.imports {
@@ -2901,6 +2935,12 @@ fn load_module_with_imports_internal(
     let mut items = Vec::new();
     for item in module.items {
         if let Node::UseStmt(use_stmt) = &item {
+            if defer_lazy_import(use_stmt) {
+                // Interpreter lane: keep the bare `use lazy`; the target is
+                // neither resolved nor parsed until first use.
+                items.push(item);
+                continue;
+            }
             if let Some(resolved) = resolve_use_to_path(use_stmt, path.parent().unwrap_or(Path::new("."))) {
                 // The JIT lane never runs the interpreter loader, so apply its
                 // unprovided braced-use rule here (same message / strict outcome).
@@ -3510,6 +3550,42 @@ mod tests {
         fs::write(&aliased, "use sem.pkg_c.facade_g as g3\n\nfn main():\n    print(\"{g3(2)}\")\n").unwrap();
         let aliased_jit = load_module_with_imports(&aliased, &mut HashSet::new()).unwrap();
         assert!(has_facade(&aliased_jit), "`use pkg.sym as alias` flattens like `use pkg.{{sym as alias}}`");
+    }
+
+    /// The interpreter lane leaves a `use lazy` target unopened (a broken file
+    /// is never parsed) and keeps the bare `UseStmt` for the interpreter to
+    /// register; every other lane still flattens it eagerly.
+    /// See doc/08_tracking/bug/seed_use_lazy_loads_eagerly_2026-11-29.md.
+    #[test]
+    fn use_lazy_target_is_not_parsed_on_the_interpreter_lane() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("lazy_broken.spl"), "fn broken(:\n    nope (\n").unwrap();
+        fs::write(temp.path().join("lazy_ok.spl"), "pub fn lazy_f() -> i64:\n    1\n").unwrap();
+        let entry = temp.path().join("main.spl");
+        fs::write(
+            &entry,
+            "use lazy lazy_broken.{broken}\nuse lazy lazy_ok.{lazy_f}\n\nfn main() -> i64:\n    0\n",
+        )
+        .unwrap();
+        clear_module_source_text_cache();
+
+        let deferred = load_module_with_imports_deferring_lazy(&entry, &mut HashSet::new())
+            .expect("a lazy target must not be parsed on the interpreter lane");
+        assert!(
+            !deferred.items.iter().any(|i| matches!(i, Node::Function(f) if f.name == "lazy_f")),
+            "lazy target must not be flattened"
+        );
+        let kept = deferred
+            .items
+            .iter()
+            .filter(|i| matches!(i, Node::UseStmt(u) if u.is_lazy))
+            .count();
+        assert_eq!(kept, 2, "both bare `use lazy` statements stay for the interpreter");
+
+        assert!(
+            load_module_with_imports(&entry, &mut HashSet::new()).is_err(),
+            "compile/JIT lanes still load `use lazy` eagerly"
+        );
     }
 
     /// Ordering pin for the fix above: a same-named `<pkg>.spl` file next to a

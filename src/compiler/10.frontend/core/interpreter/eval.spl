@@ -21,8 +21,19 @@ extern fn rt_coverage_decision_probe(decision_id: i64, result: bool,
 extern fn rt_coverage_condition_probe(decision_id: i64, condition_id: i64,
     result: bool, file: text, line: i64, column: i64)
 
+var _interp_cov_enabled: bool = false
+var _interp_cov_initialized: bool = false
+
+fn interp_refresh_coverage_cache() -> bool:
+    """Refresh the cached rt_coverage_enabled() flag on eval entry/reset."""
+    _interp_cov_enabled = rt_coverage_enabled()
+    _interp_cov_initialized = true
+    _interp_cov_enabled
+
 fn interp_coverage_enabled() -> bool:
-    rt_coverage_enabled()
+    if not _interp_cov_initialized:
+        return interp_refresh_coverage_cache()
+    _interp_cov_enabled
 
 # The runtime SFFI ABI is decision-id/result/file/line/column.  Keep the
 # compiler-owned ID stable for one parsed AST: an execution counter produces a
@@ -30,7 +41,7 @@ fn interp_coverage_enabled() -> bool:
 # represent a source decision.  The condition probe records the evaluated
 # `if` predicate as condition 0 of that decision.
 fn record_decision(file: text, line: i64, column: i64, decision_id: i64, taken: bool):
-    if rt_coverage_enabled():
+    if interp_coverage_enabled():
         rt_coverage_decision_probe(decision_id, taken, file, line, column)
         rt_coverage_condition_probe(decision_id, 0, taken, file, line, column)
 
@@ -46,17 +57,17 @@ fn coverage_condition_id(condition_eid: i64) -> i64:
     -1
 
 fn coverage_span_decision_id(span_id: i64) -> i64:
-    if rt_coverage_enabled():
+    if interp_coverage_enabled():
         if span_is_valid(span_id): return span_start(span_id) + 1
     -1
 
 fn record_control_decision(file: text, line: i64, column: i64, decision_id: i64, taken: bool):
-    if rt_coverage_enabled():
+    if interp_coverage_enabled():
         rt_coverage_decision_probe(decision_id, taken, file, line, column)
 
 fn record_control_condition(decision_id: i64, condition_eid: i64, taken: bool):
     if decision_id < 0: return
-    if rt_coverage_enabled():
+    if interp_coverage_enabled():
         val condition_node = expr_get(condition_eid)
         val condition_span = condition_node.span_id
         var condition_line: i64 = 0
@@ -75,39 +86,42 @@ fn record_control_condition(decision_id: i64, condition_eid: i64, taken: bool):
 # semantics.  Only leaf operands are conditions: the enclosing `and`/`or`/`not`
 # expression is a decision composition, not an independently evaluated input.
 fn eval_control_condition(condition_eid: i64, decision_id: i64) -> i64:
-    val condition_node = expr_get(condition_eid)
-    if condition_node.tag == EXPR_UNARY and condition_node.i_val == 57:
-        val operand_value = eval_control_condition(condition_node.left, decision_id)
-        if eval_had_error: return -1
-        return val_make_bool(not val_is_truthy(operand_value))
-    if condition_node.tag == EXPR_BINARY and condition_node.i_val == 55:
-        val left_value = eval_control_condition(condition_node.left, decision_id)
-        if eval_had_error: return -1
-        if val_is_truthy(left_value) == false:
-            return val_make_bool(false)
-        val right_value = eval_control_condition(condition_node.right, decision_id)
-        if eval_had_error: return -1
-        return val_make_bool(val_is_truthy(right_value))
-    if condition_node.tag == EXPR_BINARY and condition_node.i_val == 56:
-        val left_value = eval_control_condition(condition_node.left, decision_id)
-        if eval_had_error: return -1
-        if val_is_truthy(left_value):
-            return val_make_bool(true)
-        val right_value = eval_control_condition(condition_node.right, decision_id)
-        if eval_had_error: return -1
-        return val_make_bool(val_is_truthy(right_value))
-    # `if x.?:` is PRESENCE, not payload truthiness: `if Some(0).?:` is taken.
-    # (core_interp_option_coalesce_and_presence_gaps_2026-11-06)
-    if condition_node.tag == EXPR_EXISTS_CHECK:
+    val cond_tag = expr_get_tag(condition_eid)
+    if cond_tag == EXPR_UNARY:
+        if expr_get_int(condition_eid) == 57:
+            val operand_value = eval_control_condition(expr_get_left(condition_eid), decision_id)
+            if eval_had_error: return -1
+            return val_make_bool(not val_is_truthy(operand_value))
+    elif cond_tag == EXPR_BINARY:
+        val cond_op = expr_get_int(condition_eid)
+        if cond_op == 55:
+            val left_value = eval_control_condition(expr_get_left(condition_eid), decision_id)
+            if eval_had_error: return -1
+            if val_is_truthy(left_value) == false:
+                return val_make_bool(false)
+            val right_value = eval_control_condition(expr_get_right(condition_eid), decision_id)
+            if eval_had_error: return -1
+            return val_make_bool(val_is_truthy(right_value))
+        if cond_op == 56:
+            val left_value = eval_control_condition(expr_get_left(condition_eid), decision_id)
+            if eval_had_error: return -1
+            if val_is_truthy(left_value):
+                return val_make_bool(true)
+            val right_value = eval_control_condition(expr_get_right(condition_eid), decision_id)
+            if eval_had_error: return -1
+            return val_make_bool(val_is_truthy(right_value))
+    elif cond_tag == EXPR_EXISTS_CHECK:
         val present_value = eval_expr(condition_eid)
         if eval_had_error: return -1
         val present = not val_is_nil(present_value)
-        record_control_condition(decision_id, condition_eid, present)
+        if decision_id >= 0 and interp_coverage_enabled():
+            record_control_condition(decision_id, condition_eid, present)
         return val_make_bool(present)
     val condition_value = eval_expr(condition_eid)
     if eval_had_error: return -1
-    val taken = val_is_truthy(condition_value)
-    record_control_condition(decision_id, condition_eid, taken)
+    if decision_id >= 0 and interp_coverage_enabled():
+        val taken = val_is_truthy(condition_value)
+        record_control_condition(decision_id, condition_eid, taken)
     condition_value
 
 # Resolve the file that should own a coverage decision/line probe fired RIGHT
@@ -197,7 +211,7 @@ use compiler.core.ast_expr.{EXPR_METHOD_CALL, EXPR_NEW, EXPR_NIL_LIT, EXPR_NULL_
 use compiler.core.ast_expr.{EXPR_PASS_DN, EXPR_PASS_DO_NOTHING, EXPR_PASS_TODO, EXPR_RANGE, EXPR_RETURN}
 use compiler.core.ast_expr.{EXPR_SLICE, EXPR_SPAWN, EXPR_STRING_LIT, EXPR_STRUCT_LIT, EXPR_TRY}
 use compiler.core.ast_expr.{EXPR_TUPLE, EXPR_UNARY, EXPR_UNIT, EXPR_UNSAFE_BLOCK, EXPR_WHILE}
-use compiler.core.ast_expr.{EXPR_YIELD, expr_kind_name, expr_owner_int, expr_owner_str}
+use compiler.core.ast_expr.{EXPR_YIELD, expr_get_extra, expr_get_float, expr_get_int, expr_get_left, expr_get_right, expr_get_span, expr_get_stmts, expr_get_str, expr_get_tag, expr_kind_name, expr_owner_int, expr_owner_str}
 use compiler.core.ast_expr.{EXPR_SUFFIXED_LIT}
 use compiler.core.interpreter.eval_units.{eval_suffixed_lit, eval_unit_checked_cast}
 use compiler.core.unit_constraint.{unit_constraint_find}
@@ -510,6 +524,8 @@ fn eval_reset():
     # (or hit a stale entry) — the re-entrancy defect tracked in
     # doc/08_tracking/bug/pure_simple_interpreter_core_jit_interpret_not_reentrant_2026-08-20.md
     enum_table_reset()
+    eval_call_cache_reset()
+    val _cov = interp_refresh_coverage_cache()
 
 pub fn eval_set_error(msg: text):
     eval_had_error = true
@@ -583,7 +599,7 @@ pub fn eval_expr(eid: i64) -> i64:
     if eval_had_error: return -1
     if eval_returning: return eval_return_value
 
-    val tag = expr_get(eid).tag
+    val tag = expr_get_tag(eid)
 
     # Range-partitioned dispatch: tags 1-12 (hot), 13-24 (medium), 25+ (rare)
     if tag <= 12:
@@ -683,17 +699,17 @@ pub fn eval_expr(eid: i64) -> i64:
 # ===== Literal Evaluation =====
 
 fn eval_int_lit(eid: i64) -> i64:
-    val_make_int(expr_get(eid).i_val)
+    val_make_int(expr_get_int(eid))
 
 fn eval_float_lit(eid: i64) -> i64:
-    val float_text = expr_get(eid).f_val
+    val float_text = expr_get_float(eid)
     val_make_float(parse_float_text(float_text))
 
 fn eval_string_lit(eid: i64) -> i64:
-    val_make_text(expr_get(eid).s_val)
+    val_make_text(expr_get_str(eid))
 
 fn eval_bool_lit(eid: i64) -> i64:
-    val_make_bool(expr_get(eid).i_val != 0)
+    val_make_bool(expr_get_int(eid) != 0)
 
 # ===== Identifier Evaluation =====
 
@@ -712,7 +728,7 @@ fn eval_ident(eid: i64) -> i64:
                     return forced
                 return fast_val
     # Slow path: hash map lookup
-    val name = expr_get(eid).s_val
+    val name = expr_get_str(eid)
     # Annotation intrinsics: only check when name starts with @ or _
     val id_first = name[0]
     if id_first == "@":
@@ -755,6 +771,7 @@ fn eval_ident(eid: i64) -> i64:
     # Try deferred (lazy) modules before giving up
     val forced_ok = try_force_any_deferred_for(name, eval_caller_file())
     if forced_ok == 1:
+        eval_call_cache_reset()
         var decl_id2 = func_resolve_for_caller(eval_caller_file(), name)
         if decl_id2 < 0:
             decl_id2 = func_flat_lookup_for_caller(eval_caller_file(), name)
@@ -771,52 +788,50 @@ fn eval_ident(eid: i64) -> i64:
 # ===== Binary/Unary =====
 
 fn eval_binary(eid: i64) -> i64:
-    val e_node = expr_get(eid)
-    val op = e_node.i_val
-    val left = eval_expr(e_node.left)
+    val op = expr_get_int(eid)
+    val left = eval_expr(expr_get_left(eid))
     if eval_had_error: return -1
     if op == 55 and val_is_truthy(left) == false:
         return val_make_bool(false)
     if op == 56 and val_is_truthy(left):
         return val_make_bool(true)
-    val right = eval_expr(e_node.right)
+    val right = eval_expr(expr_get_right(eid))
     if eval_had_error: return -1
     val result = val_binary_op(op, left, right)
     if result < 0:
         val err = ops_get_error()
         if err != "":
-            eval_set_error_at(err, e_node.span_id)
+            eval_set_error_at(err, expr_get_span(eid))
     result
 
 fn eval_unary(eid: i64) -> i64:
-    val e_node = expr_get(eid)
-    val op = e_node.i_val
-    val operand = eval_expr(e_node.left)
+    val op = expr_get_int(eid)
+    val operand = eval_expr(expr_get_left(eid))
     if eval_had_error: return -1
     val result = val_unary_op(op, operand)
     if result < 0:
         val err = ops_get_error()
         if err != "":
-            eval_set_error_at(err, e_node.span_id)
+            eval_set_error_at(err, expr_get_span(eid))
     result
 
 # ===== If Expression =====
 
 fn eval_if_expr(eid: i64) -> i64:
-    val e_node = expr_get(eid)
-    val cond_id = e_node.left
-    val then_id = e_node.right
-    val else_id = e_node.extra
+    val cond_id = expr_get_left(eid)
+    val then_id = expr_get_right(eid)
+    val else_id = expr_get_extra(eid)
 
     var decision_id: i64 = -1
-    if rt_coverage_enabled():
-        decision_id = coverage_span_decision_id(e_node.span_id)
+    val cov_on = interp_coverage_enabled()
+    if cov_on:
+        decision_id = coverage_span_decision_id(expr_get_span(eid))
     val cond_val = eval_control_condition(cond_id, decision_id)
     if eval_had_error: return -1
 
     val taken = val_is_truthy(cond_val)
-    if rt_coverage_enabled():
-        val span_id = e_node.span_id
+    if cov_on:
+        val span_id = expr_get_span(eid)
         if span_is_valid(span_id):
             record_control_decision(coverage_owner_file(), span_line(span_id), span_col(span_id), span_start(span_id) + 1, taken)
 
@@ -1060,7 +1075,8 @@ fn eval_while_expr(eid: i64) -> i64:
     var iterations: i64 = 0
     val max_iterations: i64 = 1000000
     var decision_id: i64 = -1
-    if rt_coverage_enabled():
+    val cov_on = interp_coverage_enabled()
+    if cov_on:
         decision_id = coverage_span_decision_id(e_node.span_id)
 
     while iterations < max_iterations:
@@ -1071,9 +1087,8 @@ fn eval_while_expr(eid: i64) -> i64:
         if eval_had_error: break
         val taken = val_is_truthy(cond_val)
         # Coverage bookkeeping (owner-file lookup, span line/col decode) is
-        # gated on rt_coverage_enabled() BEFORE it is computed; previously the
-        # per-iteration decode ran unconditionally and only the probe was gated.
-        if rt_coverage_enabled():
+        # gated on cached interp_coverage_enabled() BEFORE it is computed.
+        if cov_on:
             val span_id = e_node.span_id
             if span_is_valid(span_id):
                 record_control_decision(coverage_owner_file(), span_line(span_id), span_col(span_id), span_start(span_id) + 1, taken)
@@ -1124,14 +1139,15 @@ fn eval_match_expr(eid: i64) -> i64:
             # Check guard
             if guard_eid >= 0:
                 var guard_decision_id: i64 = -1
-                if rt_coverage_enabled():
+                val cov_on = interp_coverage_enabled()
+                if cov_on:
                     guard_decision_id = coverage_span_decision_id(expr_get(guard_eid).span_id)
                 val guard_val = eval_control_condition(guard_eid, guard_decision_id)
                 if eval_had_error:
                     env_pop_scope()
                     return -1
                 val guard_taken = val_is_truthy(guard_val)
-                if rt_coverage_enabled():
+                if cov_on:
                     val guard_span = expr_get(guard_eid).span_id
                     if span_is_valid(guard_span):
                         record_control_decision(
@@ -1469,11 +1485,11 @@ use compiler.core.interpreter.eval_builtins.*
 use compiler.core.interpreter.eval_stmts.*
 # From eval_ops.spl
 use compiler.core.interpreter.eval_ops.*
-use compiler.core.interpreter.eval_calls.val_copy_if_value_struct
+use compiler.core.interpreter.eval_calls.{val_copy_if_value_struct, eval_call_cache_reset}
 
 # ===== Exports =====
 # Symbols defined in this file
-export eval_clear_warnings, eval_match_exhaustive_check_count, eval_run_scope_defers, eval_stmt_body_block, eval_set_error_at
+export eval_clear_warnings, eval_match_exhaustive_check_count, eval_run_scope_defers, eval_stmt_body_block, eval_set_error_at, interp_refresh_coverage_cache
 
 # Re-exports from eval_tables.spl
 

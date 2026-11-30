@@ -356,3 +356,36 @@ Re-verified **FIXING** on `origin/release/1.0.0` (Linux aarch64, `SIMPLE_LIB=src
   - `test/01_unit/compiler/driver_provider_v1_spec.spl`: times out at 20s.
 - **Status:** `fixing` (partial fixes landed; remaining crypto/JS-timer/OS-extern/browser exclusions stay open).
 
+
+## Update 2026-11-30 — lane p3-x2 (Windows): timer_test root-caused and fixed, 4 more §2c rows re-diagnosed
+
+Binary: `SIMPLE_LIB=<worktree>/src C:/dev/keep/seeds/simple-local-20261127l.exe test <spec> --mode=interpreter`.
+
+1. **`test/01_unit/os/kernel/timer_test.spl` — FIXED.** It went from `3 total, 2 passed, 1 failed` (rc=1, 41s,
+   6 of the file's 9 examples never reported) to **`9 total, 9 passed, 0 failed` (rc=0, 43s)**.
+   - Real cause: the test child died inside `describe "acpi_hpet_present (stub)"`. The log stops right after
+     that header, and the rest of the file gets no verdict. `src/os/kernel/acpi/clock_sources.spl` is no
+     longer a nil stub: FR-SIMPLEOS-ACPI-001 landed a real RSDP -> RSDT/XSDT walk over
+     `os.kernel.boot.mmio`, so `acpi_set_rsdp(0xDEADBEEF); acpi_hpet_present()` read raw memory at
+     `phys_to_virt(0xDEADBEEF)`. The 3 ACPI examples are **kept** with the same `to_be(nil)` assertions. Each now
+     calls `mmio_reset_for_test()` first, which routes the walk through the hosted MMIO test table (all reads 0),
+     so it finds no HPET/FADT table and returns nil. The `(stub)` describe names were renamed to `(hosted MMIO)`.
+   - Secondary cause: `TscCalSource` and `tsc_calibration_source()` no longer exist. `timer.spl` now selects
+     through `_choose_clock_source(hpet, pmtmr) -> CLOCK_SRC_{HPET,PMTMR,PIT}`. The 2 examples were ported to that
+     API with fixtures, keeping the same assertions: all three sources are distinct, and no ACPI selects PIT.
+2. `test/01_unit/os/kernel/boot/mmio_test_backend_spec.spl` (§2c, rc=5 in 9s on 2026-08-27): **now passes**,
+   `1 total, 1 passed` (rc=0, 26s). It is stale as an exclusion.
+3. `test/01_unit/os/drivers/audio/hda_controller_spec.spl` (§2c): finishes in 33s, `0/8`.
+   `HdaController.create(bar0, irq, corb_dma, rirb_dma)` and the MMIO bring-up it asserts (GCTL CRST,
+   STATESTS, CORB/RIRB base programming) do not exist. The product `create(bar0, irq)` is still the documented
+   register-write stub. The spec came in with the 2026-08-30 share-history merge (`e274cd33719`); the matching
+   product side is not in the tree. This is a feature gap, not a hang. OPEN.
+4. `test/01_unit/os/services/audio/virtio_snd_service_contract_spec.spl` (§2c): finishes in 30s, `0/5`, all
+   `semantic: unknown extern function: rt_dma_alloc`. The hosted interpreter has no `rt_dma_alloc` backing. Same
+   class as `virtio_input_mmio_contract_spec` above. Not a hang. OPEN.
+5. `test/01_unit/os/arm64_desktop_arch_facade_spec.spl` (§2c): finishes in 26s, `1/3`. The failures are
+   `variable input_backend not found` and `variable PL011_FR_RXFE not found`, which is API drift in the arm64
+   desktop facade. Not a hang. OPEN.
+
+So none of the five §2c rows re-run here is a hang. One is fixed, one is stale-green, and three are ordinary
+failures with named causes.

@@ -1,4 +1,4 @@
-/* Windows-only actual-handle retention regressions. NOT_RUN. Fault wrappers
+/* Windows-only actual-handle retention regressions. Fault wrappers
  * leave the real handle live on selected failures, then invoke native retry. */
 #if !defined(_WIN32)
 #error "requires an authorized Windows native test slot"

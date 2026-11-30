@@ -417,3 +417,45 @@ pub extern "C" fn rt_vulkan_selected_device_type() -> *const c_char {
 pub extern "C" fn rt_vulkan_device_type(_id: i64) -> *const c_char {
     empty_cstr()
 }
+
+#[cfg(feature = "vulkan")]
+pub(crate) fn selected_vulkan_device_uuid_and_interop() -> Option<([u8; 16], bool)> {
+    let state = STATE.lock();
+    let device = state.device.as_ref()?;
+    let uuid = device.device_uuid()?;
+    #[cfg(unix)]
+    let interop = device.supports_external_memory_fd() && device.supports_external_semaphore_fd();
+    #[cfg(not(unix))]
+    let interop = false;
+    Some((uuid, interop))
+}
+
+#[no_mangle]
+#[cfg(feature = "vulkan")]
+pub extern "C" fn rt_vulkan_device_uuid_identity() -> i64 {
+    let Some((uuid, _)) = selected_vulkan_device_uuid_and_interop() else {
+        return 0;
+    };
+    crate::cuda_runtime::cuda_device_uuid_identity(&uuid)
+}
+
+#[no_mangle]
+#[cfg(not(feature = "vulkan"))]
+pub extern "C" fn rt_vulkan_device_uuid_identity() -> i64 {
+    0
+}
+
+#[no_mangle]
+#[cfg(feature = "vulkan")]
+pub extern "C" fn rt_vulkan_supports_external_interop() -> i64 {
+    match selected_vulkan_device_uuid_and_interop() {
+        Some((_, true)) => 1,
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+#[cfg(not(feature = "vulkan"))]
+pub extern "C" fn rt_vulkan_supports_external_interop() -> i64 {
+    0
+}

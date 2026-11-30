@@ -32,9 +32,10 @@ canonicalization) to what an independent, Khronos-authored reference compiler
 
 ## Scope and Preconditions
 
-Host-only, no GPU. Requires `/usr/bin/glslangValidator`, `/usr/bin/spirv-as`,
-`/usr/bin/spirv-dis`, and `/usr/bin/spirv-val` to be installed; a missing tool
-reports the source as `unavailable`, not a pass.
+Host-only, no GPU. Requires `glslangValidator`, `spirv-as`, `spirv-dis`, and
+`spirv-val`. Windows uses the `Bin` directory under an absolute `VULKAN_SDK`
+root. Other hosts use `/usr/bin`. The live regeneration example fails with
+an `unavailable` diagnostic when its toolchain is incomplete.
 
 ## Primary Workflow
 
@@ -51,7 +52,7 @@ allowlist of debug opcodes, then renumbers ids) and compare.
 | Concept | Description |
 |---------|-------------|
 | Candidate | `SpirvBuilder`, driven directly (no GLSL front end exists in Simple) |
-| Counterpart | `/usr/bin/glslangValidator`, `process_bridge`, group `khronos-glslang` |
+| Counterpart | Selected host `glslangValidator`, `process_bridge`, group `khronos-glslang` |
 | Canonicalization | Two named dimensions ONLY: debug-opcode allowlist, id renumbering |
 | Standing guard | Both captured modules must pass `spirv-val` before any diff runs |
 | Sabotage | Flipping the candidate's Z workgroup size literal from 1 to 2 |
@@ -64,7 +65,7 @@ allowlist of debug opcodes, then renumbers ids) and compare.
 
 Executable against the real installed toolchain on this host; the artifact
 hash registered for `glslang` in `spirv_glslang_manifest` is the SHA-256 of
-the actual `/usr/bin/glslangValidator` binary invoked, not a fabricated value.
+the actual selected `glslangValidator` binary invoked by the provider.
 
 ## Recovery and Troubleshooting
 

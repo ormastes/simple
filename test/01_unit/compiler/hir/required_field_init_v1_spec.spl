@@ -16,13 +16,12 @@ Plan: doc/03_plan/compiler/data/immutable_views_async_init_revisions_2026-11-13.
 ## Operator workflow
 bin/simple test test/01_unit/compiler/hir/required_field_init_v1_spec.spl
 ## Compatibility and limitations
-The verifier judges constructions of types declared in the same module only;
-imported layouts carry `has_default: false` for every field
-(module_import_registration.spl:61), so cross-module sites are counted as
-unjudged rather than reported. The async producer is recognized by the
-library-level binding name `async_init(...)` (plan section 3.1 fallback) until
-P3 ships the typed `AsyncInit<T>`. `__init__.spl` layer exports need a
-`DirManifest`; this single-file spec covers `pub` and the filename rule only.
+The verifier checks local declarations and imported classes that advertise
+async immutable support. The import test covers an omitted defaulted field,
+a missing producer, and a missing required value with the general gate off.
+Imports without an owner contract are counted as unjudged. The library-level
+binding name async_init(...) identifies producers until the typed AsyncInit<T>
+contract is available. The tests cover explicit and filename-based exports.
 ## Verification guidance and troubleshooting
 A RED on "all fields supplied" means the verifier produces false positives,
 which would break the compiler's own bootstrap; fix before anything else.
@@ -32,9 +31,11 @@ which would break the compiler's own bootstrap; fix before anything else.
 use std.spec.*
 use std.env.variables.{env_set, env_get}
 use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.hir.hir_types.*
-use compiler.hir.hir_lowering.types.{HirLowering, LoweringErrorKind}
+use compiler.hir.hir_lowering.types.{HirLowering, LoweringErrorKind, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
 use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_lowering.required_field_init_v1.*
 use compiler.core.parser.{parser_has_errors}
@@ -65,7 +66,7 @@ fn codes(report: RequiredInitReportV1) -> text:
 
 # Lowers through HirLowering.lower_module under one SIMPLE_REQUIRED_INIT_CHECK
 # mode and renders only the verifier's own diagnostics as `severity:code;`.
-fn gated(source: text, name: text, mode: text) -> text:
+fn gated(source: text, name: text, mode: text, owner_source: text = "") -> text:
     val filename = "required_init_gate_" + name + ".spl"
     val saved_bootstrap = env_get("SIMPLE_BOOTSTRAP")
     val saved_mode = env_get(REQUIRED_INIT_CHECK_ENV)
@@ -74,6 +75,15 @@ fn gated(source: text, name: text, mode: text) -> text:
     required_init_check_mode_reload_v1()
     val module = parse_full_frontend(source, filename, filename, Logger(level: 0))
     var hir_lowering = HirLowering.with_filename(filename)
+    if owner_source != "":
+        val owner_path = "required_init/owner.spl"
+        val owner_name = "required_init.owner"
+        var modules: Dict<text, ParserModule> = {}
+        modules[owner_name] = parse_full_frontend(owner_source, owner_path, owner_name, Logger(level: 0))
+        val sources = [SourceFile(path: owner_path, content: owner_source, module_name: owner_name)]
+        val surfaces = module_surfaces_from_modules(modules, sources)
+        expect(surfaces.is_ok()).to_equal(true)
+        hir_lowering = hirlowering_for_module(filename, surfaces.unwrap())
     val hir = hir_lowering.lower_module(module)
     env_set(REQUIRED_INIT_CHECK_ENV, saved_mode)
     required_init_check_mode_reload_v1()
@@ -129,6 +139,30 @@ describe "Required field initialization":
         # @capture(exec): no diagnostic rows, two judged sites
         expect(codes(report)).to_equal("")
         expect(report.sites_judged).to_equal(2)
+
+    it "checks imported async-managed constructors using the declaring module's field defaults":
+        val owner = "@support_async_immutable(\"inferred\")\npub class ContractNode:\n    id: i64\n    kind: i64 = 7\n    note: text?\n    inferred: i64\n"
+        val consumer = "use required_init.owner.\{ContractNode\}\n" + ASYNC_STAND_IN +
+            "fn make() -> ContractNode:\n    "
+        expect(gated(consumer + "ContractNode(id: 1, inferred: async_init(2))\n",
+            "imported_complete", "off", owner)).to_equal("")
+        expect(gated(consumer + "ContractNode(id: 1)\n",
+            "imported_missing_producer", "off", owner)).to_equal("error:E_ASYNC_INIT_MISSING;")
+        expect(gated(consumer + "ContractNode(inferred: 2)\n",
+            "imported_missing_value", "off", owner)).to_equal("error:E_ATTR_REQUIRED_UNINIT;")
+        val wrong_producer = "use required_init.owner.\{ContractNode\}\n" +
+            "fn async_init(x: text) -> text:\n    x\n" +
+            "fn make() -> ContractNode:\n    ContractNode(id: 1, inferred: async_init(\"wrong\"))\n"
+        expect(gated(wrong_producer, "imported_wrong_type", "off", owner)).to_equal("error:E_ASYNC_INIT_TYPE;")
+
+    it "checks the element type of an imported async field's producer result":
+        val owner = "@support_async_immutable(\"items\")\npub class Batch:\n    items: [i64]\n"
+        val before_producer = "use required_init.owner.\{Batch\}\n"
+        val construction = "fn make() -> Batch:\n    Batch(items: async_init())\n"
+        val matching = before_producer + "fn async_init() -> [i64]:\n    [1]\n" + construction
+        val wrong = before_producer + "fn async_init() -> [text]:\n    [\"wrong\"]\n" + construction
+        expect(gated(matching, "imported_matching_elements", "off", owner)).to_equal("")
+        expect(gated(wrong, "imported_wrong_elements", "off", owner)).to_equal("error:E_ASYNC_INIT_TYPE;")
 
     it "reports E_ATTR_REQUIRED_UNINIT for an omitted required field, named or positional":
         # @req REQ-IMM-ASY-03

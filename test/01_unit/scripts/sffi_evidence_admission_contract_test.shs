@@ -140,4 +140,99 @@ openssl pkeyutl -sign -inkey "$work/untrusted-private.pem" -rawin \
     -in "$work/manifest.tsv" -out "$work/signature.bin"
 expect_reject substituted-signature verify
 
+cp "$work/manifest.tsv" "$work/manifest-template.tsv"
+write_signed_processing_report() {
+    provider=$1
+    report_target=$2
+    descriptor=$3
+    printf 'schema\tsimple.sffi-verification-report.v3\nprovider_id\t%s\nartifact_sha256\t%s\nabi_registry_sha256\t%s\nresult\tpass\ntarget\t%s\nprocessing_descriptor\t%s\n' \
+        "$provider" "$artifact_hash" "$abi_hash" "$report_target" "$descriptor" >"$work/report.tsv"
+    sign_processing_report "$provider"
+}
+
+sign_processing_report() {
+    provider=$1
+    measured_report=$(hash "$work/report.tsv")
+    awk -F '\t' -v provider="$provider" -v digest="$measured_report" '
+        BEGIN { OFS = "\t" }
+        $1 == "provider_id" { $2 = provider }
+        $1 == "verification_report_sha256" { $2 = digest }
+        { print }
+    ' "$work/manifest-template.tsv" >"$work/manifest.tsv"
+    printf 'test-key\t%s\tpublic.pem\n' "$provider" >"$work/trust.tsv"
+    openssl pkeyutl -sign -inkey "$work/private.pem" -rawin \
+        -in "$work/manifest.tsv" -out "$work/signature.bin"
+}
+
+cpu_provider=simple.processing.cpu-reference.v1
+write_signed_processing_report "$cpu_provider" x86_64-linux 2/3/4/5
+verify >/dev/null
+awk -F '\t' '$1 == "code" && $2 == "SFFI-ADMITTED" { found=1 } END { exit !found }' "$work/status.tsv"
+echo 'PASS: descriptor-bound CPU verification report admitted'
+
+write_signed_processing_report "$cpu_provider" aarch64-linux 2/3/4/5
+expect_reject cpu-report-target-mismatch verify
+write_signed_processing_report "$cpu_provider" x86_64-linux 2/3/4
+expect_reject cpu-report-incomplete-descriptor verify
+write_signed_processing_report test.provider x86_64-linux 2/3/4/5
+expect_reject cpu-report-other-provider verify
+
+request_processing_evidence() {
+    sh "$root/scripts/audit/processing-static-evidence-request.shs" "$@" \
+        "$work/manifest.tsv" "$work/signature.bin" "$work/trust.tsv" \
+        "$work/artifact" "$work/source" "$work/build" "$work/compiler" \
+        "$work/abi" "$work/report.tsv" "$work"
+}
+
+write_signed_processing_report "$cpu_provider" x86_64-linux 2/3/4/5
+request=$(request_processing_evidence 2>"$work/request.stderr")
+case "$request" in "$work"/processing-static-request.*/evidence.v2.tsv) ;; *) exit 1 ;; esac
+awk -F '\t' -v provider="$cpu_provider" -v artifact="$artifact_hash" -v report="$(hash "$work/report.tsv")" '
+    NR == 1 { schema = ($1 == "schema" && $2 == "simple.sffi-evidence.v2") }
+    $1 == "provider_id" { right_provider = ($2 == provider) }
+    $1 == "artifact_sha256" { right_artifact = ($2 == artifact) }
+    $1 == "verification_report_sha256" { right_report = ($2 == report) }
+    $1 == "evidence_verified" { claimed_verification = 1 }
+    END { exit !(schema && right_provider && right_artifact && right_report && !claimed_verification) }
+' "$request"
+test ! -e "$(dirname "$request")/evidence.v2.sig"
+echo 'PASS: canonical unsigned CPU deployment request emitted'
+
+printf 'changed report\n' >>"$work/report.tsv"
+expect_reject cpu-request-tampered-input request_processing_evidence
+write_signed_processing_report "$cpu_provider" x86_64-linux 2/3/4/5
+expect_reject vulkan-request-rejects-cpu request_processing_evidence --vulkan-strict
+
+vulkan_provider=simple.processing.vulkan-strict.v1
+write_signed_processing_report "$vulkan_provider" x86_64-linux 0/2/18446744073709551615/5
+verify >/dev/null
+expect_reject cpu-request-rejects-vulkan request_processing_evidence
+request=$(request_processing_evidence --vulkan-strict 2>"$work/request.stderr")
+case "$request" in "$work"/processing-static-request.*/evidence.v2.tsv) ;; *) exit 1 ;; esac
+awk -F '\t' -v provider="$vulkan_provider" -v target=x86_64-linux \
+    -v artifact="$artifact_hash" -v abi="$abi_hash" -v report="$(hash "$work/report.tsv")" '
+    NR == 1 { schema = ($1 == "schema" && $2 == "simple.sffi-evidence.v2") }
+    $1 == "provider_id" { right_provider = ($2 == provider) }
+    $1 == "target" { right_target = ($2 == target) }
+    $1 == "artifact_sha256" { right_artifact = ($2 == artifact) }
+    $1 == "abi_registry_sha256" { right_abi = ($2 == abi) }
+    $1 == "verification_report_sha256" { right_report = ($2 == report) }
+    $1 == "evidence_verified" { claimed_verification = 1 }
+    END { exit !(schema && right_provider && right_target && right_artifact && right_abi &&
+        right_report && !claimed_verification) }
+' "$request"
+test ! -e "$(dirname "$request")/evidence.v2.sig"
+echo 'PASS: canonical unsigned strict Vulkan deployment request emitted'
+
+head -n 5 "$work/report.tsv" | sed '1s/\.v3$/.v1/' >"$work/legacy-vulkan-report.tsv"
+mv "$work/legacy-vulkan-report.tsv" "$work/report.tsv"
+sign_processing_report "$vulkan_provider"
+expect_reject vulkan-legacy-report verify
+write_signed_processing_report "$vulkan_provider" aarch64-linux 2/3/4/5
+expect_reject vulkan-report-target-mismatch verify
+write_signed_processing_report "$vulkan_provider" x86_64-linux 2/3/18446744073709551616/5
+expect_reject vulkan-report-descriptor-overflow verify
+write_signed_processing_report "$vulkan_provider" x86_64-linux 02/3/4/5
+expect_reject vulkan-report-noncanonical-descriptor verify
+
 echo 'STATUS: PASS sffi-evidence-admission-contract'

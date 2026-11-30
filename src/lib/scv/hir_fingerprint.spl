@@ -23,16 +23,32 @@
 # digest once the frontend exposes an extractor (compiler.hir.generated
 # .hir_hash hashes HIR nodes, but nothing lowers a module to HIR from here).
 
-use compiler.tools.api_surface.{ApiSurface, FunctionSignature, ParamSignature, FieldSignature, ClassSignature, EnumSignature, TraitSignature}
+use compiler.common.api_surface_contract.{ApiSurface, FunctionSignature, ParamSignature, FieldSignature, ClassSignature, EnumSignature, TraitSignature}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.core.ast.{ast_prepare_persistent_owner_v1}
+use compiler.core.parser.{par_had_error_get, par_had_error_mirror_get, par_had_error_mirror_clear, parser_first_error_get}
+use compiler.frontend.frontend.{parse_full_frontend_target_receipted_v1}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.generated.hir_hash.{hir_hash_block, hir_hash_type}
+use compiler.types.type_infer.*
+use compiler.types.type_infer_types.{HmInferContext}
+use compiler.types.type_infer.format_error.{format_type_infer_error_v1}
+use compiler.types.type_infer.api_signature_projection_v1.{project_api_signatures_v1}
+use compiler.types.type_infer.typed_module_owner_v1.{hm_infer_owned_typed_module_v1, HmTypedModuleLimitsV1}
 use compiler.semantics.interface.compile_interface.{compile_interface_digest}
 use compiler.semantics.interface.module_identity.{implementation_digest_of}
+use std.common.crypto.sha256.{sha256_text}
 use std.scv.query_packs.{scv_query_pack_extract_decls}
 
 fn scv_hir_fingerprint_version() -> text:
     "scv/hir-fingerprint/v1"
 
 fn scv_hir_fingerprint_guarantee() -> text:
-    "syntactic_interface_id covers the declared public surface as written (not type-checked, not resolved); normalized_impl_hash covers comment/format-normalized source; typed_hir_hash is unavailable"
+    "syntactic_interface_id covers the declared public surface as written (not type-checked, not resolved); normalized_impl_hash covers comment/format-normalized source; typed_hir_hash covers frontend-parsed, HIR-lowered, HM-typechecked module digest (thir1:<sha256>) or error:<reason>"
 
 # --- signature text -> ApiSurface parts -------------------------------------
 
@@ -160,8 +176,74 @@ fn scv_syntactic_interface_id(module: text, source: text) -> text:
 fn scv_normalized_impl_hash(source: text) -> text:
     "nimpl1:" + implementation_digest_of(source)
 
+fn _scv_hash_hir_function_line(f: HirFunction, ictx: HmInferContext) -> text:
+    var ptypes: [text] = []
+    for p in f.params:
+        val resolved_p = ictx.resolve(p.type_)
+        ptypes.push("{p.name}:{hir_hash_type(resolved_p)}")
+    val resolved_ret = ictx.resolve(f.return_type)
+    "fn:{f.name}|params=[{ptypes.join(',')}]|ret={hir_hash_type(resolved_ret)}|body={hir_hash_block(f.body)}|effects={f.effects.len()}"
+
 fn scv_typed_hir_hash(module: text, source: text) -> text:
-    "unavailable: no typed-HIR extractor in the compiler frontend (module {module}, {source.len()} bytes); see TODO(SCV-IMPL-G-06) in std.scv.hir_fingerprint"
+    if module.trim() == "" or source.trim() == "":
+        return "error: empty module or source"
+    val src_path = if module.ends_with(".spl"): module else: "{module}.spl"
+    val src_sha = sha256_text(source)
+    ast_prepare_persistent_owner_v1()
+    par_had_error_mirror_clear()
+    val parsed_res = parse_full_frontend_target_receipted_v1(source, src_path, module, Logger(level: 0), src_path, src_sha, "x86_64-unknown-linux-gnu")
+    if parsed_res.is_err():
+        return "error: frontend parse failed: {parsed_res.unwrap_err()}"
+    val (parsed_mod, _receipt) = parsed_res.unwrap()
+    if par_had_error_get() or par_had_error_mirror_get():
+        return "error: parser error: {parser_first_error_get()}"
+    var modules: Dict<text, ParserModule> = {}
+    modules[module] = parsed_mod
+    val sources: [SourceFile] = [SourceFile(path: src_path, authored_path: src_path, content: source, module_name: module)]
+    val extracted = module_surfaces_from_modules(modules, sources)
+    if extracted.is_err():
+        return "error: surface extraction failed: {extracted.unwrap_err()}"
+    val surfaces = extracted.unwrap()
+    var lowering = hirlowering_for_module(src_path, surfaces)
+    lowering.use_explicit_semantic_policy()
+    val hir = lowering.lower_module(parsed_mod)
+    if lowering.errors.len() > 0:
+        return "error: hir lowering failed: {lowering.errors[0].message}"
+    val hm_owned = hm_infer_owned_typed_module_v1(hir, HmTypedModuleLimitsV1(
+        max_functions: 64, max_nodes: 4096, max_depth: 32, max_work: 1000000))
+    val target_hir = if hm_owned.is_ok(): hm_owned.unwrap().module else: hir
+    var ictx = HmInferContext.with_builtins()
+    ictx.infer_module(target_hir)
+    if ictx.errors.len() > 0:
+        return "error: hm typecheck failed: {format_type_infer_error_v1(ictx.errors[0])}"
+    val sig_facts = project_api_signatures_v1(target_hir, ictx)
+    var parts: [text] = [
+        "typed-hir-v1",
+        "module={target_hir.name}",
+        "hm_owned={hm_owned.is_ok()}",
+        "fns={target_hir.functions.len()}",
+        "structs={target_hir.structs.len()}",
+        "classes={target_hir.classes.len()}",
+        "enums={target_hir.enums.len()}",
+        "traits={target_hir.traits.len()}"
+    ]
+    var seen_fn: Dict<text, bool> = {}
+    for fname in parsed_mod.function_order:
+        for key in target_hir.functions.keys():
+            val f = target_hir.functions[key]
+            if f.name == fname and not seen_fn.contains_key(fname):
+                seen_fn[fname] = true
+                parts.push(_scv_hash_hir_function_line(f, ictx))
+    for key in target_hir.functions.keys():
+        val f = target_hir.functions[key]
+        if not seen_fn.contains_key(f.name):
+            seen_fn[f.name] = true
+            parts.push(_scv_hash_hir_function_line(f, ictx))
+    for c in sig_facts.callables:
+        parts.push("callable:{c.declaration_owner}.{c.declaration_name}:{c.signature_root}")
+    for n in sig_facts.nodes:
+        parts.push("node:{n.parent}:{n.ordinal}:{n.kind}:{n.bits}:{n.mutable_or_signed}:{n.declaration_owner}:{n.declaration_name}:{n.unknown_reason}")
+    "thir1:" + sha256_text(parts.join("\n"))
 
 fn scv_hir_fingerprint(module: text, source: text) -> text:
     "fingerprint: {scv_hir_fingerprint_version()}\nmodule: {module}\nsyntactic_interface_id: {scv_syntactic_interface_id(module, source)}\nnormalized_impl_hash: {scv_normalized_impl_hash(source)}\ntyped_hir_hash: {scv_typed_hir_hash(module, source)}\nguarantee: {scv_hir_fingerprint_guarantee()}\n"

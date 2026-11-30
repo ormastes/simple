@@ -1,0 +1,188 @@
+"""
+## Purpose and audience
+Purpose: pin that an ordering comparison between two values of the SAME
+i64-backed `unit` lowers to a comparison of the unit payload words, and that
+every other record-operand comparison keeps its fail-closed refusal.
+Audience: compiler engineers maintaining MIR binary-operator lowering.
+"""
+# @req REQ-SSPEC-UNIT
+# Bug: doc/08_tracking/bug/arm64_native_unit_ordering_lifecycle_journal_2026-11-29.md
+#
+# Shape of lib.common.contracts.container.lifecycle_journal_v1:104
+# (`journal.generation < ContainerJournalGenerationV1(0)`), which a Phase 3a
+# compiler refused with "unresolved method call: operator overload for struct
+# ContainerJournalGenerationV1". The unit operator matrix
+# (30.types/units/unit_ops.spl) allows comparisons for every unit role; MIR
+# reached ordinary struct operator lookup because a plain `unit` declares no
+# __lt__.
+#
+# Tier: MIR lowering run on the interpreter. It checks the emitted MIR shape;
+# it does not execute native code.
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_data.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.function_lowering.*
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+
+val USC_SRC = "pub unit Gen: i64\npub unit Other: i64\npub unit Ratio: f64\n\npub struct Journal:\n    generation: Gen\n\npub struct Plain:\n    n: i64\n\npub fn field_lt(j: Journal) -> bool:\n    j.generation < Gen(0)\n\npub fn param_lt(a: Gen, b: Gen) -> bool:\n    a < b\n\npub fn param_le(a: Gen, b: Gen) -> bool:\n    a <= b\n\npub fn param_gt(a: Gen, b: Gen) -> bool:\n    a > b\n\npub fn param_ge(a: Gen, b: Gen) -> bool:\n    a >= b\n"
+val USC_MIXED = "pub unit Gen: i64\npub unit Other: i64\n\npub fn mixed_lt(a: Gen, b: Other) -> bool:\n    a < b\n"
+val USC_RAW = "pub unit Gen: i64\n\npub fn raw_lt(a: Gen, n: i64) -> bool:\n    a < n\n"
+val USC_FLOAT = "pub unit Ratio: f64\n\npub fn float_lt(a: Ratio, b: Ratio) -> bool:\n    a < b\n"
+# A unit that declares its own `<`: `<` dispatches to it, `<=` has no dunder.
+val USC_USER_LT = "pub unit Gen: i64\n\nimpl Gen:\n    fn __lt__(other: Gen) -> bool:\n        false\n\npub fn user_lt(a: Gen, b: Gen) -> bool:\n    a < b\n\npub fn user_le(a: Gen, b: Gen) -> bool:\n    a <= b\n"
+val USC_STRUCT = "pub struct Plain:\n    n: i64\n\npub fn struct_lt(a: Plain, b: Plain) -> bool:\n    a < b\n"
+
+class UscLowered:
+    errors: text
+    mir: MirModule
+
+fn usc_lower(src: text, path: text, name: text) -> UscLowered:
+    val ast = parse_full_frontend(src, path, name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(path)
+    val hir = hir_lowering.lower_module(ast)
+    var joined = ""
+    for e in hir_lowering.errors: joined = joined + "HIR:" + e.message + "|"
+    var lowering = MirLowering.new(hir.symbols)
+    val mir = lowering.lower_module(hir, [])
+    for e in lowering.errors: joined = joined + "MIR:" + e.message + "|"
+    UscLowered(errors: joined, mir: mir)
+
+fn usc_op_code(op: MirBinOp) -> text:
+    match op:
+        case MirBinOp.Lt: "lt"
+        case MirBinOp.Le: "le"
+        case MirBinOp.Gt: "gt"
+        case MirBinOp.Ge: "ge"
+        case _: ""
+
+# Ordering BinOps of function `name`, in order, e.g. "lt;".
+fn usc_ordering_ops(module: MirModule, name: text) -> text:
+    var out = ""
+    for symbol in module.functions.keys():
+        val function = module.functions[symbol]
+        if function.name == name or function.name.ends_with("." + name):
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.BinOp(_, op, _, _):
+                            val code = usc_op_code(op)
+                            if code != "": out = out + code + ";"
+                        case _: ()
+    out
+
+fn usc_operand_local(operand: MirOperand) -> i64:
+    match operand.kind:
+        case MirOperandKind.Copy(local): local.id
+        case MirOperandKind.Move(local): local.id
+        case MirOperandKind.Const(_, _): -1
+
+# How each operand of the first ordering BinOp of `name` was produced:
+# "<left> <op> <right>", each side one of `param` (no defining instruction),
+# `field0` (GetField index 0), `load(aggregate)`, `load(other)`, `aggregate`,
+# `bitcast`. A record-shaped unit must reach the comparison as its payload:
+# never as `aggregate`, which would compare a pointer.
+fn usc_compare_shape(module: MirModule, name: text) -> text:
+    var defs: Dict<i64, text> = {}
+    var load_ptr: Dict<i64, i64> = {}
+    var shape = ""
+    for symbol in module.functions.keys():
+        val function = module.functions[symbol]
+        if function.name == name or function.name.ends_with("." + name):
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.GetField(dest, _, field): defs[dest.id] = "field{field}"
+                        case MirInstKind.Aggregate(dest, _, _): defs[dest.id] = "aggregate"
+                        case MirInstKind.Bitcast(dest, _, _): defs[dest.id] = "bitcast"
+                        case MirInstKind.Load(dest, ptr):
+                            defs[dest.id] = "load"
+                            load_ptr[dest.id] = usc_operand_local(ptr)
+                        case _: ()
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.BinOp(_, op, left, right):
+                            if usc_op_code(op) != "" and shape == "":
+                                shape = usc_side(defs, load_ptr, usc_operand_local(left)) + " " + usc_op_code(op) + " " + usc_side(defs, load_ptr, usc_operand_local(right))
+                        case _: ()
+    shape
+
+fn usc_side(defs: Dict<i64, text>, load_ptr: Dict<i64, i64>, local: i64) -> text:
+    if not defs.has(local): return "param"
+    val kind = defs[local]
+    if kind != "load": return kind
+    val source = load_ptr[local]
+    if defs.has(source) and defs[source] == "aggregate": return "load(aggregate)"
+    "load(other)"
+
+# Number of direct calls in function `name` whose callee names `dunder`.
+fn usc_dunder_calls(module: MirModule, name: text, dunder: text) -> i64:
+    var count = 0
+    for symbol in module.functions.keys():
+        val function = module.functions[symbol]
+        if function.name == name or function.name.ends_with("." + name):
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Call(_, target, _):
+                            match target.kind:
+                                case MirOperandKind.Const(value, _):
+                                    match value:
+                                        case MirConstValue.Str(callee):
+                                            if callee.contains(dunder): count = count + 1
+                                        case _: ()
+                                case _: ()
+                        case _: ()
+    count
+
+describe "same-unit ordering comparison in MIR":
+    it "lowers every ordering operator on one i64 unit to a payload comparison":
+        val lowered = usc_lower(USC_SRC, "usc_ok.spl", "usc_ok")
+        expect(lowered.errors).to_equal("")
+        expect(usc_ordering_ops(lowered.mir, "field_lt")).to_equal("lt;")
+        expect(usc_ordering_ops(lowered.mir, "param_lt")).to_equal("lt;")
+        expect(usc_ordering_ops(lowered.mir, "param_le")).to_equal("le;")
+        expect(usc_ordering_ops(lowered.mir, "param_gt")).to_equal("gt;")
+        expect(usc_ordering_ops(lowered.mir, "param_ge")).to_equal("ge;")
+
+    it "compares payload words, never a record pointer":
+        val lowered = usc_lower(USC_SRC, "usc_shape.spl", "usc_shape")
+        # `Gen(0)` is a one-field record: its payload is loaded. The field read
+        # is unwrapped to its payload (field 0 of the copied unit record).
+        expect(usc_compare_shape(lowered.mir, "field_lt")).to_equal("field0 lt load(aggregate)")
+        # Unit-typed parameters arrive as payload words.
+        expect(usc_compare_shape(lowered.mir, "param_lt")).to_equal("param lt param")
+
+    it "still refuses an ordering between two different units":
+        val lowered = usc_lower(USC_MIXED, "usc_mixed.spl", "usc_mixed")
+        expect(lowered.errors.contains("operator overload for struct")).to_equal(true)
+
+    it "still refuses a unit ordered against a raw integer":
+        val lowered = usc_lower(USC_RAW, "usc_raw.spl", "usc_raw")
+        expect(lowered.errors.contains("operator overload for struct")).to_equal(true)
+
+    it "still refuses an ordering on a float-backed unit":
+        val lowered = usc_lower(USC_FLOAT, "usc_float.spl", "usc_float")
+        expect(lowered.errors.contains("operator overload for struct")).to_equal(true)
+
+    it "still refuses an ordering on a plain struct without __lt__":
+        val lowered = usc_lower(USC_STRUCT, "usc_struct.spl", "usc_struct")
+        expect(lowered.errors.contains("operator overload for struct")).to_equal(true)
+
+    it "never bypasses a unit's own __lt__":
+        val lowered = usc_lower(USC_USER_LT, "usc_user.spl", "usc_user")
+        # `<` is the user's method: a call, no payload comparison.
+        expect(usc_ordering_ops(lowered.mir, "user_lt")).to_equal("")
+        expect(usc_dunder_calls(lowered.mir, "user_lt", "__lt__")).to_equal(1)
+        # `<=` has no dunder; it is refused, not lowered as a payload compare.
+        expect(usc_ordering_ops(lowered.mir, "user_le")).to_equal("")
+        expect(lowered.errors.contains("operator overload for struct")).to_equal(true)

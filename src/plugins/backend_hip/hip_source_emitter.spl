@@ -1,0 +1,222 @@
+# HIP device-source lowering for scalar kernels and flat memory accesses.
+use compiler.mir.mir_data.{MirModule}
+use compiler.mir.mir_instructions.{MirFunction, MirInst, MirTerminator, MirOperand, MirBinOp}
+use compiler.mir.mir_types.{LocalId, MirType, MirTypeKind, MirConstValue}
+use compiler.backend.backend.backend_types.{BackendKind}
+use compiler.backend.backend.gpu_backend_metadata.{gpu_backend_accepts_kernel}
+use std.common.binary_io.{f64_to_bits}
+
+fn hip_local_v1(local: LocalId) -> text:
+    "v" + local.id.to_string()
+
+fn hip_type_v1(type_: MirType) -> Result<text, text>:
+    match type_.kind:
+        case MirTypeKind.I8: Ok("signed char")
+        case MirTypeKind.I16: Ok("short")
+        case MirTypeKind.I32: Ok("int")
+        case MirTypeKind.I64: Ok("long long")
+        case MirTypeKind.U8: Ok("unsigned char")
+        case MirTypeKind.U16: Ok("unsigned short")
+        case MirTypeKind.U32: Ok("unsigned int")
+        case MirTypeKind.U64: Ok("unsigned long long")
+        case MirTypeKind.F32: Ok("float")
+        case MirTypeKind.F64: Ok("double")
+        case MirTypeKind.Bool: Ok("bool")
+        case MirTypeKind.Unit: Ok("void")
+        case MirTypeKind.Ptr(pointee, _):
+            val inner = hip_type_v1(pointee)?
+            Ok(inner + "*")
+        case _: Err("HIP kernel type has no supported device ABI")
+
+fn hip_u64_token_v1(bits: u64) -> text:
+    val lo = (bits & (4294967295 as u64)) as i64
+    val hi = (bits >> 32) as i64
+    "((" + hi.to_string() + "ULL << 32) | " + lo.to_string() + "ULL)"
+
+fn hip_literal_v1(value: MirConstValue, type_: MirType) -> Result<text, text>:
+    val target = hip_type_v1(type_)?
+    match value:
+        case MirConstValue.Int(integer):
+            # The unsigned token also represents the signed minimum correctly.
+            val bits = integer as u64
+            if target.ends_with("*"):
+                if integer != 0:
+                    return Err("HIP kernel pointer constant must be null")
+                return Ok("nullptr")
+            Ok("static_cast<" + target + ">(" + hip_u64_token_v1(bits) + ")")
+        case MirConstValue.Float(number):
+            val bits = f64_to_bits(number)
+            if type_.kind != MirTypeKind.F32 and type_.kind != MirTypeKind.F64:
+                return Err("HIP floating constant requires a floating-point type")
+            Ok("static_cast<" + target + ">(__builtin_bit_cast(double, " + hip_u64_token_v1(bits) + "))")
+        case MirConstValue.Bool(flag):
+            Ok(if flag: "true" else: "false")
+        case MirConstValue.Zero:
+            Ok("static_cast<" + target + ">(0)")
+        case _: Err("HIP kernel constant has no supported device representation")
+
+fn hip_operand_v1(operand: MirOperand) -> Result<text, text>:
+    match operand.kind:
+        case Copy(local): Ok(hip_local_v1(local))
+        case Move(local): Ok(hip_local_v1(local))
+        case Const(value, type_): hip_literal_v1(value, type_)
+
+fn hip_binary_operator_v1(op: MirBinOp) -> Result<text, text>:
+    match op:
+        case MirBinOp.Add: Ok("+")
+        case MirBinOp.Sub: Ok("-")
+        case MirBinOp.Mul: Ok("*")
+        case MirBinOp.Div: Ok("/")
+        case MirBinOp.Rem: Ok("%")
+        case MirBinOp.BitAnd: Ok("&")
+        case MirBinOp.BitOr: Ok("|")
+        case MirBinOp.BitXor: Ok("^")
+        case MirBinOp.Eq: Ok("==")
+        case MirBinOp.Ne: Ok("!=")
+        case MirBinOp.Lt: Ok("<")
+        case MirBinOp.Le: Ok("<=")
+        case MirBinOp.Gt: Ok(">")
+        case MirBinOp.Ge: Ok(">=")
+        case MirBinOp.Offset: Ok("+")
+        case _: Err("unsupported binary operator in HIP kernel")
+
+fn hip_axis_v1(dim: i64) -> Result<text, text>:
+    match dim:
+        case 0: Ok("x")
+        case 1: Ok("y")
+        case 2: Ok("z")
+        case _: Err("HIP work item dimension must be 0, 1 or 2")
+
+fn hip_assignment_v1(dest: LocalId, expression: text) -> text:
+    hip_local_v1(dest) + " = " + expression + ";"
+
+fn hip_instruction_v1(inst: MirInst, integer_locals: Dict<i64, bool>) -> Result<text, text>:
+    match inst.kind:
+        case Const(dest, value, type_):
+            Ok(hip_assignment_v1(dest, hip_literal_v1(value, type_)?))
+        case Copy(dest, src) | Move(dest, src):
+            Ok(hip_assignment_v1(dest, hip_local_v1(src)))
+        case BinOp(dest, op, left, right):
+            val lhs = hip_operand_v1(left)?
+            val rhs = hip_operand_v1(right)?
+            if integer_locals.contains_key(dest.id):
+                val wrapping = match op:
+                    case MirBinOp.Add: "__builtin_add_overflow"
+                    case MirBinOp.Sub: "__builtin_sub_overflow"
+                    case MirBinOp.Mul: "__builtin_mul_overflow"
+                    case _: ""
+                if wrapping != "":
+                    return Ok(wrapping + "(" + lhs + ", " + rhs + ", &" + hip_local_v1(dest) + ");")
+            val operator = hip_binary_operator_v1(op)?
+            Ok(hip_assignment_v1(dest, "(" + lhs + ") " + operator + " (" + rhs + ")"))
+        case Load(dest, ptr):
+            Ok(hip_assignment_v1(dest, "*(" + hip_operand_v1(ptr)? + ")"))
+        case Store(ptr, value):
+            val address = hip_operand_v1(ptr)?
+            val source = hip_operand_v1(value)?
+            Ok("*(" + address + ") = " + source + ";")
+        case GetElementPtr(dest, base, indices):
+            if indices.len() != 1:
+                return Err("HIP pointer indexing requires a single flat index")
+            val address = hip_operand_v1(base)?
+            val index = hip_operand_v1(indices[0])?
+            Ok(hip_assignment_v1(dest, "(" + address + ") + (" + index + ")"))
+        case GpuGlobalId(dest, dim):
+            val axis = hip_axis_v1(dim)?
+            Ok(hip_assignment_v1(dest,
+                "static_cast<unsigned long long>(blockIdx." + axis + ") * blockDim." + axis + " + threadIdx." + axis))
+        case GpuLocalId(dest, dim):
+            Ok(hip_assignment_v1(dest, "threadIdx." + hip_axis_v1(dim)?))
+        case GpuBlockId(dest, dim):
+            Ok(hip_assignment_v1(dest, "blockIdx." + hip_axis_v1(dim)?))
+        case GpuBlockDim(dest, dim):
+            Ok(hip_assignment_v1(dest, "blockDim." + hip_axis_v1(dim)?))
+        case GpuGridDim(dest, dim):
+            Ok(hip_assignment_v1(dest, "gridDim." + hip_axis_v1(dim)?))
+        case DebugValue(_, _) | Nop:
+            Ok("")
+        case _:
+            Err("unsupported MIR instruction in HIP kernel")
+
+fn hip_label_v1(block_id: i64) -> text:
+    "bb" + block_id.to_string()
+
+fn hip_terminator_v1(terminator: MirTerminator) -> Result<text, text>:
+    match terminator:
+        case MirTerminator.Ret(value):
+            if value.?:
+                return Err("HIP kernels cannot return a value")
+            Ok("return;")
+        case MirTerminator.Goto(target):
+            Ok("goto " + hip_label_v1(target.id) + ";")
+        case MirTerminator.If(cond, then_, else_):
+            val condition = hip_operand_v1(cond)?
+            Ok("if (" + condition + ") goto " + hip_label_v1(then_.id) +
+                "; else goto " + hip_label_v1(else_.id) + ";")
+        case MirTerminator.Unreachable:
+            Ok("__builtin_trap();")
+        case _:
+            Err("unsupported MIR terminator in HIP kernel")
+
+fn hip_kernel_name_valid_v1(name: text) -> bool:
+    if name == "":
+        return false
+    val letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_"
+    var first = true
+    for ch in name.chars():
+        if not letters.contains(ch.to_text()) and (first or not "0123456789".contains(ch.to_text())):
+            return false
+        first = false
+    true
+
+fn hip_kernel_v1(func: MirFunction) -> Result<text, text>:
+    if not hip_kernel_name_valid_v1(func.name):
+        return Err("invalid HIP kernel export name")
+    if func.signature.is_variadic or func.signature.return_type.kind != MirTypeKind.Unit:
+        return Err("HIP kernels require a nonvariadic void signature")
+    var params: [text] = []
+    var declarations: [text] = []
+    var integer_locals: Dict<i64, bool> = {}
+    for local in func.locals:
+        if not local.is_ghost:
+            val type_name = hip_type_v1(local.type_)?
+            match local.type_.kind:
+                case MirTypeKind.I8 | MirTypeKind.I16 | MirTypeKind.I32 | MirTypeKind.I64 | MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32 | MirTypeKind.U64:
+                    integer_locals[local.id.id] = true
+                case _: ()
+            val name = hip_local_v1(local.id)
+            match local.kind:
+                case Arg(index):
+                    if type_name == "void" or index != params.len():
+                        return Err("invalid HIP kernel parameter layout")
+                    params.push(type_name + " " + name)
+                case _:
+                    if type_name != "void":
+                        declarations.push("    " + type_name + " " + name + ";")
+    if params.len() != func.signature.params.len() or func.blocks.len() == 0:
+        return Err("HIP kernel has incomplete parameter or block information")
+    var lines = ["extern \"C\" __global__ void " + func.name + "(" + params.join(", ") + ") \{"]
+    lines = lines + declarations
+    lines.push("    goto " + hip_label_v1(func.entry_block.id) + ";")
+    for block in func.blocks:
+        lines.push(hip_label_v1(block.id.id) + ":")
+        for inst in block.instructions:
+            val statement = hip_instruction_v1(inst, integer_locals)?
+            if statement != "":
+                lines.push("    " + statement)
+        val terminator = hip_terminator_v1(block.terminator)?
+        lines.push("    " + terminator)
+    lines.push("\}")
+    Ok(lines.join("\n"))
+
+pub fn hip_emit_kernel_module_v1(module: MirModule) -> Result<text, text>:
+    var kernels: [text] = []
+    for symbol in module.functions.keys():
+        val func: MirFunction = module.functions[symbol]
+        if func.is_kernel and gpu_backend_accepts_kernel(BackendKind.Hip, func):
+            match hip_kernel_v1(func):
+                case Ok(source): kernels.push(source)
+                case Err(reason): return Err(func.name + ": " + reason)
+    if kernels.len() == 0:
+        return Err("HIP backend requires a kernel with HIP target metadata")
+    Ok("#include <hip/hip_runtime.h>\n\n" + kernels.join("\n\n") + "\n")

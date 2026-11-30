@@ -165,3 +165,44 @@ definition: `rt_tls13_hkdf_*`, `rt_tls13_x25519_*`, `rt_tls13_ed25519_sign`,
 Bug stays OPEN for that remainder: the fix is cryptographic/runtime work in
 `src/compiler_rust` + `src/runtime`, reserved for owner triage, and the
 deferred pre/post-fix native link capture is still outstanding.
+
+## Re-census 2026-11-30 (lane p3-z1, Windows) — "no C impl anywhere" is stale; nothing safely droppable
+
+Whole-tree `git grep -l -w <sym>` (not only `src/runtime`) on `origin/release/1.0.0`
+@`c307391b76f`. Correction: most of the "never implemented" rows **are**
+implemented in C, in the SimpleOS baremetal lane that the registry comment
+("TLS / X25519 helpers used by the baremetal SSH guest lane") names:
+
+| symbol | hosted C (`src/runtime`) | baremetal C (`examples/09_embedded/simple_os/arch/**`) | interpreter builtin | `.spl` consumers |
+|---|---|---|---|---|
+| `rt_tls13_sha256` | yes (`runtime_native.c`) | — | yes | many |
+| `rt_tls13_hkdf_extract`, `rt_tls13_hkdf_expand_label` | no | yes, `x86_64/boot/baremetal_stubs.c:11139,11365` (+ `_into` variants) | yes | `src/os/tls13/**`, `nogc_async_mut_noalloc/tls/hkdf.spl` |
+| `rt_tls13_x25519_public_key`, `_shared_secret` | no | yes, `riscv64/boot/curve25519_ring_helper.c:83,105` (+ x86_64 `_into`) | yes | `src/os/apps/sshd/**`, `src/os/tls13/**` |
+| `rt_tls13_ed25519_sign` | no | yes, `x86_64/boot/baremetal_stubs.c:10297` | yes | none |
+| `rt_ed25519_sign_seed` | no | yes, `x86_64/boot/baremetal_stubs.c:6560`, `riscv64/boot/ed25519_scalar_helper.c:144` | **no** (`extern_drift_tests.rs:137`) | `nogc_sync_mut/io/signature_sffi.spl` -> `src/os/crypto/ed25519.spl` (provider-vs-pure agreement check) |
+| `rt_pbkdf2_hmac_sha512` | yes (`runtime_native.c`) | — | yes | `sqlcipher4_keys`, `common/crypto/pbkdf2` |
+| `rt_pbkdf2_hmac_sha1/256/384` | no | no | yes (`interpreter_extern/pbkdf2.rs`) | none in `src`; `pbkdf2_native_perf_spec` names 256/384 |
+| `rt_simd_copy_row_u32`, `rt_simd_fill_row_u32` | no | no | yes (`interpreter_extern/simd.rs`, Rust bodies in `runtime/src/value/engine2d_simd_ops.rs`) | none |
+| `rt_native_profile_count/_event` | — | — | — | removed 2026-11-29 (0 hits now) |
+
+Decision: **no code change.** Every TLS/Ed25519 row is a live board-lane
+symbol, so dropping it from `RUNTIME_SYMBOL_NAMES` would break the
+board-runnable rule. The rows with no C anywhere (pbkdf2 sha1/256/384, simd
+rows) are interpreter builtins. Dropping them could change JIT
+classification, which cannot be verified without a seed rebuild, and they
+have no production `.spl` consumer, so the blast radius today is zero.
+Not done, and why:
+- adding hosted C twins is crypto work for a dedicated review, and a C-only
+  body adds a single-lane `rt_*` symbol against the rt-dual-implementation
+  ratchet;
+- rerouting `ed25519_sign_seed_checked` to pure Simple would make
+  `src/os/crypto/ed25519.spl`'s provider-vs-pure agreement check vacuous, and
+  the name is frozen in `scripts/check/unbacked_extern_baseline.txt`.
+
+Remaining real gap: on **hosted** native/JIT builds, the `src/os` TLS/SSH consumers
+and `signature_sffi.ed25519_sign_seed_checked` have no `src/runtime` twin.
+The repo already tracks them as `unbacked` in `config/api/api_registry.sdn`,
+`runtime_link_completeness_allow.sdn` and `unbacked_extern_baseline.txt`.
+Also `RUNTIME_SYMBOL_NAMES` lists `rt_ed25519_sign_seed` and
+`rt_tls13_ed25519_sign` twice (`runtime_symbols.rs:1532-1533` and `:2281-2282`).
+That is harmless and was left for a seed pass. Status stays `open`.

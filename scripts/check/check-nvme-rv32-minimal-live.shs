@@ -1,6 +1,44 @@
 #!/bin/sh
 # Minimal RV32 live check for the NVMe firmware hook logic.
 set -e
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+if [ "${1:-}" = --self-check ]; then
+  fixture=$(mktemp -d "${TMPDIR:-/tmp}/nvme-rv32-admission.XXXXXX")
+  trap 'rm -rf "$fixture"' EXIT INT TERM
+  repo="$fixture/checkout"
+  mkdir -p "$repo/scripts/check/lib" "$repo/build/test-artifacts"
+  cp "$SCRIPT_DIR/check-nvme-rv32-minimal-live.shs" "$repo/scripts/check/"
+  cp "$SCRIPT_DIR/lib/require-self-hosted.shs" "$repo/scripts/check/lib/"
+  git init -q "$repo"
+  printf '%s\n' prior-evidence > "$repo/build/test-artifacts/nvme_fw_rv32_minimal_build.out"
+  cat > "$fixture/compiler" <<'EOF'
+#!/bin/sh
+if [ "$1" = --version ]; then
+  echo 'WARNING: Rust-built Simple binary'
+  exit 0
+fi
+printf '%s\n' "$1" > "$NVME_FIXTURE_INVOCATION"
+exit 73
+EOF
+  chmod +x "$fixture/compiler"
+  status=0
+  (
+    cd "$repo"
+    NVME_RV32_MINIMAL_SECTIONS=0 NVME_RV32_SIMPLE_BIN="$fixture/compiler" \
+      NVME_FIXTURE_INVOCATION="$fixture/invoked" sh scripts/check/check-nvme-rv32-minimal-live.shs
+  ) > "$fixture/log" 2>&1 || status=$?
+  if [ "$status" -ne 2 ] || ! grep -Fq 'identity:  Rust bootstrap SEED' "$fixture/log" || \
+      ! grep -Fqx prior-evidence "$repo/build/test-artifacts/nvme_fw_rv32_minimal_build.out" || \
+      [ -e "$fixture/invoked" ] || [ -e "$repo/build/os/generated" ]; then
+    cat "$fixture/log" >&2
+    echo 'NVMe RV32 admission self-check: seed rejection failed' >&2
+    exit 1
+  fi
+  echo 'NVMe RV32 admission self-check: PASS'
+  exit 0
+fi
+
 cd "$(git rev-parse --show-toplevel 2>/dev/null || echo .)"
 
 OUT="build/nvme_fw_rv32_minimal.elf"
@@ -15,11 +53,9 @@ BUILD_OUT="build/test-artifacts/nvme_fw_rv32_minimal_build.out"
 BUILD_ERR="build/test-artifacts/nvme_fw_rv32_minimal_build.err"
 TIMEOUT_SECS="${NVME_RV32_BUILD_TIMEOUT_SECS:-90}"
 SIMPLE_BIN="${NVME_RV32_SIMPLE_BIN:-bin/simple}"
-if [ ! -x "$SIMPLE_BIN" ]; then
-  echo "STATUS: FAIL nvme-rv32-minimal-live missing Simple runtime: $SIMPLE_BIN" >&2
-  echo "Set NVME_RV32_SIMPLE_BIN to a self-hosted Simple binary." >&2
-  exit 127
-fi
+. "$SCRIPT_DIR/lib/require-self-hosted.shs"
+require_self_hosted "$SIMPLE_BIN" 'NVMe RV32 compiler'
+SIMPLE_BIN=$SELF_HOSTED_BIN
 SECTION_LIMIT="${NVME_RV32_MINIMAL_SECTIONS:-}"
 REAL_SECTIONS="${NVME_RV32_REAL_SECTIONS:-0}"
 

@@ -1156,7 +1156,7 @@ const BDD_DSL_NAMES: &[&str] = &[
     "to_equal", "to_be", "to_contain", "to_include", "be_close_to", "assert_true", "assert_false",
     "assert_nil", "assert_not_nil", "assert_equal", "assert_eq", "assert_not_equal", "assert_ne",
     "assert_contains", "fail", "fail_assertion", "fail_test", "__bdd_register_group",
-    "__bdd_get_all_groups",
+    "__bdd_get_all_groups", "spec_catch_panic",
 ];
 
 pub(crate) fn is_bdd_dsl_name(name: &str) -> bool {
@@ -2699,7 +2699,70 @@ pub(super) fn eval_bdd_builtin(
             });
             Ok(Some(Value::Nil))
         }
+        // Panic capture boundary behind `std.spec.expect_panic`. The block is
+        // called exactly like `block()` in the Simple fallback body; only a
+        // panic is caught (its message, without the `panic: ` prefix, is the
+        // result), so a typo or a failing builtin inside the block still fails
+        // the example. No panic evaluates to `None`.
+        "spec_catch_panic" => {
+            let block = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
+            let result = call_spec_panic_block(block, env, functions, classes, enums, impl_methods);
+            match spec_panic_outcome(result)? {
+                Some(msg) => Ok(Some(Value::some(Value::text(msg)))),
+                None => Ok(Some(Value::none())),
+            }
+        }
         _ => Ok(None),
+    }
+}
+
+/// Call `block` with no arguments through the ordinary call path, so the
+/// boundary sees the same semantics as the fallback body's `block()`.
+fn call_spec_panic_block(
+    block: Value,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Value, CompileError> {
+    let temp = "\u{0}spec_catch_panic_block".to_string();
+    let saved = env.get(&temp).cloned();
+    env.insert(temp.clone(), block);
+    let call = Expr::Call {
+        callee: Box::new(Expr::Identifier(temp.clone())),
+        args: Vec::new(),
+    };
+    let result = evaluate_expr(&call, env, functions, classes, enums, impl_methods);
+    match saved {
+        Some(prev) => {
+            env.insert(temp, prev);
+        }
+        None => {
+            env.remove(&temp);
+        }
+    }
+    result
+}
+
+/// Message of a `panic(...)` / `panic!(...)` error, or None for any other error.
+/// Both seed panic paths build `CompileError::panic_raised`, so this matches on
+/// the `codes::PANIC` code and reads the preserved original message; a wrapper
+/// that prefixed the text (`name_callee` on an argument-binding panic) cannot
+/// hide it.
+fn spec_panic_message(err: &CompileError) -> Option<String> {
+    err.panic_payload().map(|m| m.to_string())
+}
+
+/// Ok(Some(msg)) when the block panicked, Ok(None) when it completed, and the
+/// original error for every non-panic failure (it must not be swallowed).
+fn spec_panic_outcome(result: Result<Value, CompileError>) -> Result<Option<String>, CompileError> {
+    match localize_bdd_return(result) {
+        Ok(_) => Ok(None),
+        Err(e) => match spec_panic_message(&e) {
+            Some(msg) => Ok(Some(msg)),
+            None => Err(e),
+        },
     }
 }
 

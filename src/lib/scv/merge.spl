@@ -2,7 +2,7 @@
 
 use app.io.mod (file_exists, file_read, file_delete, file_size, dir_walk)
 use std.nogc_sync_mut.io.time_ops.{current_time_ms}
-use std.scv.core.{scv_object_path, scv_chunk_path, scv_state_private, scv_line_set_contains, scv_worktree_path_safe}
+use std.scv.core.{scv_object_path, scv_chunk_path, scv_state_private, scv_line_set_contains, scv_worktree_path_safe, scv_object_ref_safe}
 use std.scv.store.{scv_hash_text, scv_write_text, scv_write_chunk_from_file, scv_write_tree_object, scv_write_commit, scv_write_operation, scv_current_op, scv_commit_tree}
 use std.scv.identity_merge.{scv_identity_merge_groups}
 use std.scv.structural_match.{scv_default_match_config, scv_compute_edit_script, scv_parser_index_root_node, scv_text_block_names, scv_structural_merge_from_text}
@@ -411,6 +411,33 @@ fn scv_try_line_merge(root: text, rel: text, base_line: text, left_line: text, r
     val merged_text = scv_apply_line_side(left_applied, right_text, right_changes)
     scv_write_merged_line_file(root, rel, merged_text)
 
+fn scv_write_conflict_merged_file(root: text, rel: text, left_line: text, right_line: text) -> text:
+    val fallback = if left_line != "": left_line else: right_line
+    var left_text = ""
+    if left_line != "":
+        val left_path = scv_chunk_path(root, scv_tree_line_chunk_id(left_line))
+        if not file_exists(left_path):
+            return fallback
+        left_text = file_read(left_path)
+        if left_text.contains("\u0000"):
+            return fallback
+    var right_text = ""
+    if right_line != "":
+        val right_path = scv_chunk_path(root, scv_tree_line_chunk_id(right_line))
+        if not file_exists(right_path):
+            return fallback
+        right_text = file_read(right_path)
+        if right_text.contains("\u0000"):
+            return fallback
+    val left_body = if left_text == "" or left_text.ends_with("\n"): left_text else: left_text + "\n"
+    val right_body = if right_text == "" or right_text.ends_with("\n"): right_text else: right_text + "\n"
+    val conflict_content = "<<<<<<< left\n{left_body}=======\n{right_body}>>>>>>> right\n"
+    val merged_line = scv_write_merged_line_file(root, rel, conflict_content)
+    if merged_line != "":
+        merged_line
+    else:
+        fallback
+
 fn scv_pick_merge_line(root: text, rel: text, base_tree: text, left_tree: text, right_tree: text, base_line: text, left_line: text, right_line: text) -> (text, text, text):
     val base_chunk = scv_tree_line_chunk_id(base_line)
     val left_chunk = scv_tree_line_chunk_id(left_line)
@@ -431,7 +458,8 @@ fn scv_pick_merge_line(root: text, rel: text, base_tree: text, left_tree: text, 
             val rdiag = scv_pp_rename_guard_divergence(root, rel, old_left, carried_r)
             if rdiag != "":
                 val rid = scv_write_pp_conflict(root, rel, old_left, left_line, carried_r, rdiag, "path-rename")
-                return (carried_r, rid, "preprocessor-rename-guard-conflict")
+                val preserved = scv_write_conflict_merged_file(root, rel, left_line, carried_r)
+                return (preserved, rid, "preprocessor-rename-guard-conflict")
             return (carried_r, "", "left-rename-right-edit")
     if base_line == "" and right_line != "" and left_line == "":
         val old_right = scv_tree_find_old_line_by_chunk(base_tree, right_tree, right_chunk)
@@ -441,7 +469,8 @@ fn scv_pick_merge_line(root: text, rel: text, base_tree: text, left_tree: text, 
             val ldiag = scv_pp_rename_guard_divergence(root, rel, old_right, carried_l)
             if ldiag != "":
                 val lid = scv_write_pp_conflict(root, rel, old_right, carried_l, right_line, ldiag, "path-rename")
-                return (carried_l, lid, "preprocessor-rename-guard-conflict")
+                val preserved = scv_write_conflict_merged_file(root, rel, carried_l, right_line)
+                return (preserved, lid, "preprocessor-rename-guard-conflict")
             return (carried_l, "", "right-rename-left-edit")
     if left_chunk == right_chunk:
         return (left_line, "", "same-content")
@@ -456,7 +485,8 @@ fn scv_pick_merge_line(root: text, rel: text, base_tree: text, left_tree: text, 
     val pp_diag = scv_pp_merge_divergence(root, rel, base_line, left_line, right_line)
     if pp_diag != "":
         val pp_id = scv_write_pp_conflict(root, rel, base_line, left_line, right_line, pp_diag, "preprocessor-regions")
-        return (left_line, pp_id, "preprocessor-region-conflict")
+        val preserved = scv_write_conflict_merged_file(root, rel, left_line, right_line)
+        return (preserved, pp_id, "preprocessor-region-conflict")
     # Attempt structural merge (WS-B: GumTree-grade anchor merge).
     # Only for .spl files or files with parser_index entries.
     # scv_try_structural_merge returns non-empty on success → structural-anchor-merge.
@@ -480,7 +510,8 @@ fn scv_pick_merge_line(root: text, rel: text, base_tree: text, left_tree: text, 
             return (region_line, "", "region-merge")
         val conflict_id = scv_write_conflict(root, rel, base_line, left_line, right_line)
         scv_write_conflict_v2_content(root, rel, base_line, left_line, right_line, "structural-anchor,syntax-node,line,region")
-        return (left_line, conflict_id, "conflict-data")
+        val preserved = scv_write_conflict_merged_file(root, rel, left_line, right_line)
+        return (preserved, conflict_id, "conflict-data")
     val syntax_merged_line2 = scv_try_syntax_node_merge(root, rel, base_line, left_line, right_line)
     if syntax_merged_line2 != "":
         return (syntax_merged_line2, "", "syntax-node-fallback")
@@ -489,7 +520,8 @@ fn scv_pick_merge_line(root: text, rel: text, base_tree: text, left_tree: text, 
         return (merged_line2, "", "line-fallback")
     val conflict_id2 = scv_write_conflict(root, rel, base_line, left_line, right_line)
     scv_write_conflict_v2_content(root, rel, base_line, left_line, right_line, "syntax-node,line")
-    (left_line, conflict_id2, "conflict-data")
+    val preserved2 = scv_write_conflict_merged_file(root, rel, left_line, right_line)
+    (preserved2, conflict_id2, "conflict-data")
 
 # SCV-IMPL-D-04 — identity-aware pre-pass. Groups are entities the path/chunk
 # logic cannot resolve (rename+edit vs edit, rename vs rename, rename vs
@@ -525,7 +557,8 @@ fn scv_apply_identity_group(root: text, group: text, base_tree: text, left_tree:
         val conflict_id = scv_write_conflict_kind(root, target, "entity_identity_ambiguous", entity, f[4], f[5], f[6])
         scv_conflict_v2_write(root, scv_conflict_v2_payload(target, "entity_identity_ambiguous", entity, f[4], f[5], f[6], "identity-prepass", "both sides renamed entity {entity} to different paths"))
         val rows = "{source}: identity-rename-source\n{target}: identity-rename-rename conflict entity={entity}\n"
-        return (left_line, conflict_id, rows, consumed)
+        val preserved = scv_write_conflict_merged_file(root, target, left_line, right_line)
+        return (preserved, conflict_id, rows, consumed)
     if kind == "rename_delete":
         val kept = if left_line != "": left_line else: right_line
         val conflict_id = scv_write_conflict_kind(root, target, "entity_rename_delete", entity, f[4], f[5], f[6])
@@ -547,6 +580,14 @@ fn scv_apply_identity_group(root: text, group: text, base_tree: text, left_tree:
     ("", "", "", "")
 
 fn scv_merge_commits(root: text, base_commit: text, left_commit: text, right_commit: text) -> text:
+    if not scv_object_ref_safe(base_commit, "commit_"):
+        return "ERROR malformed merge base commit id\n"
+    if not scv_object_ref_safe(left_commit, "commit_"):
+        return "ERROR malformed merge left commit id\n"
+    if not scv_object_ref_safe(right_commit, "commit_"):
+        return "ERROR malformed merge right commit id\n"
+    if not file_exists(scv_object_path(root, "commits", base_commit)):
+        return "ERROR missing merge base commit\n"
     val base_tree = scv_tree_content(root, base_commit)
     val left_tree = scv_tree_content(root, left_commit)
     val right_tree = scv_tree_content(root, right_commit)

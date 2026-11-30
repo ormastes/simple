@@ -14,12 +14,19 @@ use compiler.common.diagnostics.span.{Span}
 use compiler.hir.hir_definitions.{HirFunction}
 use compiler.semantics.perf_facts.types.{CollectionOperationRegistry}
 use compiler.semantics.perf.perf_analysis_contracts_v1.{
-    PerfAnalysisTier, FunctionCostSummaryV1, LoopIdiomCandidateV1,
+    PerfAnalysisTier, FunctionCostSummaryV1, LoopIdiomCandidateV1, ProvenanceEdgeV1,
     ContractVerificationVerdict, ResourceContractCheckV1, PerfFindingRecordV1
 }
 use compiler.semantics.perf.cost_summary_v1.{
-    PerfSummarizerConfigV1, summarize_hir_function_v1
+    PerfSummarizerConfigV1, PerfFunctionModelV1, PerfSummaryResultV1, summarize_hir_function_v1,
+    build_hir_perf_function_model_with_symbols_v1
 }
+use compiler.semantics.perf.caller_propagation_v1.{
+    CallGraphPropagationResultV1, collect_direct_callees_v1,
+    propagate_call_graph_v1, propagate_incremental_update_v1
+}
+use compiler.semantics.perf.perf_cache_key_v1.{PerfCacheKeyV1}
+use std.common.crypto.sha256.{sha256_text}
 use compiler.semantics.perf.deep_analyzer_hook_v1.{
     DeepAnalyzerPluginV1, DeepAnalyzerRequestV1, run_optional_deep_analysis_v1
 }
@@ -54,6 +61,11 @@ struct HirPerfPipelineRequestV1:
     deep_budget_ms: i64
     deep_max_steps: i64
     cancelled: bool
+    # Summary and findings already produced for this function by
+    # `run_hir_perf_module_propagation_v1`. When present, T2 uses them instead
+    # of summarizing the function again without its callees' formal names,
+    # which would read a callee formal as a same-named caller variable.
+    propagated: Option<PerfSummaryResultV1> = None
 
 struct HirPerfPipelineResultV1:
     tier: PerfAnalysisTier
@@ -115,10 +127,12 @@ pub fn run_hir_perf_analysis_pipeline_v1(req: HirPerfPipelineRequestV1) -> HirPe
 
     # T2+: Parameterized function cost summary, nested join redesign, and @cost contracts
     if rank >= 2:
-        val sum_res = summarize_hir_function_v1(
-            req.function, req.file, req.semantic_revision,
-            req.registry, req.callee_summaries, req.summarizer_config
-        )
+        val sum_res = match req.propagated:
+            case Some(done): done
+            case None: summarize_hir_function_v1(
+                req.function, req.file, req.semantic_revision,
+                req.registry, req.callee_summaries, req.summarizer_config
+            )
         var active_summary = sum_res.summary
         for sf in sum_res.findings:
             findings.push(sf)
@@ -154,7 +168,7 @@ pub fn run_hir_perf_analysis_pipeline_v1(req: HirPerfPipelineRequestV1) -> HirPe
             if c.function_id == req.function.name:
                 val check = verify_function_resource_contract_v1(c, active_summary, req.empirical_samples)
                 contract_checks.push(check)
-                if check.verdict != ContractVerificationVerdict.Verified and check.rule_code != "":
+                if check.verdict != ContractVerificationVerdict.Verified:
                     findings.push(PerfFindingRecordV1(
                         rule_code: check.rule_code,
                         stable_occurrence_id: check.rule_code + "@" + req.file + "#" + req.function.name,
@@ -178,5 +192,250 @@ pub fn run_hir_perf_analysis_pipeline_v1(req: HirPerfPipelineRequestV1) -> HirPe
         invoked_deep_plugin: invoked_deep
     )
 
+# ---------------------------------------------------------------------------
+# Module-level caller propagation with incremental reuse (C07, I03, I04)
+# ---------------------------------------------------------------------------
+#
+# One call covers every function of one source file:
+#   1. each `HirFunction` is lowered to a cost model in which a direct call to
+#      another function of the file is a `CalleeCall` node;
+#   2. `propagate_call_graph_v1` evaluates the models callee-first, so a caller
+#      is charged its callee's bound at the call site (`count_matches` scanned
+#      once per `count_for_all` iteration gives `keys.length * records.length`);
+#   3. when the caller hands back the previous snapshot of the same file, only
+#      functions whose own identity changed are recomputed, plus callers whose
+#      callee changed its exported cost digest
+#      (`propagate_incremental_update_v1`).
+#
+# A function's identity is a `PerfCacheKeyV1` digest over its effect region,
+# its own source text, the callees its model resolved, the library model
+# identity, the analyzer and model versions and the analysis profile. Line
+# numbers are not part of it, so inserting code above a function leaves the
+# function reusable; the spans of everything reused are shifted to the
+# function's new position before the result is returned.
+
+struct HirPerfModuleFunctionV1:
+    function: HirFunction
+    # The function's own source slice (declaration line through its last line).
+    source_text: text
+
+struct HirPerfModuleSnapshotV1:
+    propagation: CallGraphPropagationResultV1
+    function_keys: Dict<text, text>
+    function_spans: Dict<text, Span>
+
+struct HirPerfModuleRequestV1:
+    file: text
+    functions: [HirPerfModuleFunctionV1]
+    registry: CollectionOperationRegistry
+    # HIR symbol id to name for the whole module, so a call resolves to the
+    # function it names (`build_hir_perf_function_model_with_symbols_v1`).
+    known_symbols: Dict<i64, text>
+    # The file's declarations outside function bodies (type fields, aliases,
+    # globals, imports). Its digest is part of every function's key, so an
+    # edit there recomputes the whole module.
+    context_text: text
+    library_implementation_identity: text
+    summarizer_config: PerfSummarizerConfigV1
+    analysis_profile: text
+    previous: Option<HirPerfModuleSnapshotV1>
+
+struct HirPerfModuleResultV1:
+    snapshot: HirPerfModuleSnapshotV1
+    recomputed_ids: [text]
+    reused_ids: [text]
+    invalidated_caller_ids: [text]
+
+fn _span_shifted(span: Span, from_span: Span, to_span: Span) -> Span:
+    val d_off = to_span.start - from_span.start
+    val d_line = to_span.line - from_span.line
+    Span.new(span.start + d_off, span.end + d_off, span.line + d_line, span.col)
+
+# Shifts `span` by the movement of the reused function whose OLD range contains
+# it. Every location of a reused finding lies in a reused function: a finding
+# that points into an edited callee is recomputed instead (see below).
+fn _span_rebased(
+    span: Span, reused_ids: [text], old_spans: Dict<text, Span>, new_spans: Dict<text, Span>
+) -> Span:
+    for fn_id in reused_ids:
+        val old_span = old_spans[fn_id]
+        if span.start >= old_span.start and span.start < old_span.end:
+            return _span_shifted(span, old_span, new_spans[fn_id])
+    span
+
+# reason: function_id is the function name the module snapshot is keyed by
+@allow(primitive_api)
+pub fn hir_perf_module_summary_for_v1(
+    snapshot: HirPerfModuleSnapshotV1, function_id: text
+) -> Option<PerfSummaryResultV1>:
+    val propagation = snapshot.propagation
+    if not propagation.summaries.contains_key(function_id):
+        return None
+    var own: [PerfFindingRecordV1] = []
+    for f in propagation.findings:
+        if f.function_id == function_id:
+            own.push(f)
+    Some(PerfSummaryResultV1(summary: propagation.summaries[function_id], findings: own, nodes_visited: 0))
+
+pub fn run_hir_perf_module_propagation_v1(req: HirPerfModuleRequestV1) -> HirPerfModuleResultV1:
+    val cfg = req.summarizer_config
+    # Summaries are keyed by function name. A name declared more than once in
+    # the file (methods of different types) is ambiguous, so those functions
+    # take no part, and a call to one of them is deliberately charged no
+    # callee cost: binding it to either same-named body could report a bound
+    # the call does not have. Each of them is summarized alone.
+    var name_counts: Dict<text, i64> = {}
+    for mf in req.functions:
+        val seen = if name_counts.contains_key(mf.function.name): name_counts[mf.function.name] else: 0
+        name_counts[mf.function.name] = seen + 1
+    var callee_formals: Dict<text, [text]> = {}
+    var unique_fns: [HirPerfModuleFunctionV1] = []
+    for mf in req.functions:
+        if name_counts[mf.function.name] == 1:
+            var formals: [text] = []
+            for p in mf.function.params:
+                formals.push(p.name)
+            callee_formals[mf.function.name] = formals
+            unique_fns.push(mf)
+
+    var models: [PerfFunctionModelV1] = []
+    var keys: Dict<text, text> = {}
+    var spans: Dict<text, Span> = {}
+    var direct_callees: Dict<text, [text]> = {}
+    val context_digest = sha256_text(req.context_text)
+    for mf in unique_fns:
+        val fn_id = mf.function.name
+        val fn_rev = sha256_text(mf.function.effect_region + "|" + mf.source_text)
+        val model = build_hir_perf_function_model_with_symbols_v1(
+            mf.function, req.file, fn_rev, req.registry, req.known_symbols, callee_formals)
+        val callees = collect_direct_callees_v1(model.body)
+        direct_callees[fn_id] = callees
+        val key = PerfCacheKeyV1(
+            function_semantic_revision: fn_rev + ":" + context_digest + ":" + callees.join(","),
+            type_instantiation: "",
+            callee_summary_hashes: [],
+            library_implementation_identity: req.library_implementation_identity,
+            analyzer_version: cfg.analyzer_version,
+            model_version: cfg.model_version,
+            effect_numeric_policy: cfg.configuration_fingerprint,
+            target_config: "source",
+            analysis_profile: req.analysis_profile,
+            function_id: fn_id
+        )
+        # An invalid key (empty version or profile) never equals a stored
+        # digest, so the function is recomputed instead of wrongly reused.
+        val key_digest = match key.digest_v1():
+            case Ok(d): d
+            case Err(_): ""
+        keys[fn_id] = key_digest
+        spans[fn_id] = mf.function.span
+        models.push(model)
+
+    match req.previous:
+        case None:
+            val fresh = propagate_call_graph_v1(models, cfg)
+            return HirPerfModuleResultV1(
+                snapshot: HirPerfModuleSnapshotV1(propagation: fresh, function_keys: keys, function_spans: spans),
+                recomputed_ids: fresh.evaluation_order,
+                reused_ids: [],
+                invalidated_caller_ids: []
+            )
+        case Some(prev):
+            var text_edited: [text] = []
+            for m in models:
+                val fn_id = m.function_id
+                val prev_key = if prev.function_keys.contains_key(fn_id): prev.function_keys[fn_id] else: ""
+                if prev_key == "" or prev_key != keys[fn_id]:
+                    text_edited.push(fn_id)
+            # A function of the previous snapshot that is gone now (deleted, or
+            # its name became ambiguous) leaves its callers with a stale callee
+            # cost, and their own text did not change, so recompute them.
+            var gone: [text] = []
+            for old_id in prev.function_keys.keys():
+                if not keys.contains_key(old_id):
+                    gone.push(old_id)
+            if gone.len() > 0:
+                for m in models:
+                    if not text_edited.contains(m.function_id):
+                        for callee in direct_callees[m.function_id]:
+                            if gone.contains(callee) and not text_edited.contains(m.function_id):
+                                text_edited.push(m.function_id)
+            # A reused finding may point into a callee (its loop). If that
+            # callee's text changed, the stored location cannot be shifted
+            # exactly, so the function owning the finding is recomputed too.
+            var edited: [text] = []
+            for eid in text_edited:
+                edited.push(eid)
+            for pf in prev.propagation.findings:
+                if not edited.contains(pf.function_id):
+                    var points_into_edit = false
+                    for rel in pf.related_locations:
+                        for eid in text_edited:
+                            if prev.function_spans.contains_key(eid):
+                                val e_span = prev.function_spans[eid]
+                                if rel.span.start >= e_span.start and rel.span.start < e_span.end:
+                                    points_into_edit = true
+                    if points_into_edit:
+                        edited.push(pf.function_id)
+
+            val inc = propagate_incremental_update_v1(prev.propagation, models, edited, cfg)
+            var summaries = inc.snapshot.summaries
+            var moved_any = false
+            for fn_id in inc.reused_ids:
+                val old_span = prev.function_spans[fn_id]
+                val new_span = spans[fn_id]
+                if old_span.start != new_span.start:
+                    moved_any = true
+                    var moved = summaries[fn_id]
+                    var nodes: [ProvenanceEdgeV1] = []
+                    for pn in moved.provenance_nodes:
+                        nodes.push(ProvenanceEdgeV1(
+                            node_id: pn.node_id, role: pn.role, file: pn.file,
+                            span: _span_shifted(pn.span, old_span, new_span),
+                            summary_line: pn.summary_line, child_ids: pn.child_ids))
+                    moved.provenance_nodes = nodes
+                    summaries[fn_id] = moved
+
+            var findings = inc.snapshot.findings
+            if moved_any:
+                findings = []
+                for pf in inc.snapshot.findings:
+                    if inc.reused_ids.contains(pf.function_id):
+                        var shifted = pf
+                        shifted.primary_span = _span_rebased(pf.primary_span, inc.reused_ids, prev.function_spans, spans)
+                        var related: [ProvenanceEdgeV1] = []
+                        for rel in pf.related_locations:
+                            related.push(ProvenanceEdgeV1(
+                                node_id: rel.node_id, role: rel.role, file: rel.file,
+                                span: _span_rebased(rel.span, inc.reused_ids, prev.function_spans, spans),
+                                summary_line: rel.summary_line, child_ids: rel.child_ids))
+                        shifted.related_locations = related
+                        var cands: [LoopIdiomCandidateV1] = []
+                        for cand in pf.fix_candidates:
+                            var c_moved = cand
+                            c_moved.source_span = _span_rebased(cand.source_span, inc.reused_ids, prev.function_spans, spans)
+                            cands.push(c_moved)
+                        shifted.fix_candidates = cands
+                        findings.push(shifted)
+                    else:
+                        findings.push(pf)
+
+            val next = CallGraphPropagationResultV1(
+                summaries: summaries,
+                exported_digests: inc.snapshot.exported_digests,
+                findings: findings,
+                recursive_sccs: inc.snapshot.recursive_sccs,
+                evaluation_order: inc.snapshot.evaluation_order
+            )
+            return HirPerfModuleResultV1(
+                snapshot: HirPerfModuleSnapshotV1(propagation: next, function_keys: keys, function_spans: spans),
+                recomputed_ids: inc.recomputed_ids,
+                reused_ids: inc.reused_ids,
+                invalidated_caller_ids: inc.invalidated_caller_ids
+            )
+
 export HirPerfPipelineRequestV1, HirPerfPipelineResultV1
 export run_hir_perf_analysis_pipeline_v1
+export HirPerfModuleFunctionV1, HirPerfModuleSnapshotV1
+export HirPerfModuleRequestV1, HirPerfModuleResultV1
+export run_hir_perf_module_propagation_v1, hir_perf_module_summary_for_v1

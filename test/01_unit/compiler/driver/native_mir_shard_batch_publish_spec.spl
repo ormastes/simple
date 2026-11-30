@@ -1,0 +1,191 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/80.driver/driver_build/native_mir_shard.spl 0%
+# @cover src/app/cli/native_build_hir_warmup_outcome.spl 0%
+"""
+# A dead MIR shard worker loses only its unfinished claims
+
+**Category:** Compiler / driver
+**Bug:** doc/08_tracking/bug/mir_shard_worker_death_seals_finished_claims_crash_2026-11-30.md
+
+## Purpose and Audience
+
+Phase 4 run7 (2026-11-30): MIR shard owner 0/8 was OOM-killed in staged batch
+11. It had finished 320 modules over 10 batches (307 objects stored), yet the
+coordinator sealed all 352 of its claims CRASH. The seal skips rows that have
+a terminal; the worker simply published its PASS terminals only once, after
+its last batch. The same run showed SIMPLE_MIR_FORK_WORKERS ignored by the
+Stage 4 capsule route ("mir shards=8 parallel=1").
+
+## Expected Outcome
+
+A staged batch that emitted its objects publishes its PASS terminals at once,
+so a later worker death seals only the claims of unflushed batches. A failed
+or withheld batch, a go-to-end-failed module, a module outside the batch and
+a module another owner claimed publish nothing. Both MIR shard routes apply
+the same one-root rule when fork workers are requested.
+"""
+use std.spec.step
+use std.spec.{describe, it, assert_equal, assert_true, assert_false}
+use std.nogc_sync_mut.io_runtime.{env_set, dir_create_all, dir_remove_all, getpid, file_write}
+use compiler.driver.driver_build.native_mir_shard.{
+    native_mir_shard_claim_v1, native_mir_shard_publish_batch_v1,
+    native_mir_shard_batch_publishable_v1, native_mir_shard_batch_publish_due_v1}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_inventory,
+    hir_shard_recovery_seal, hir_shard_recovery_failure_count,
+    hir_shard_recovery_failed_rows_v1, hir_shard_recovery_row_terminal_v1}
+use app.cli.native_build_hir_warmup_outcome.{native_build_mir_fork_root_plan_v1}
+use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
+
+fn fresh_ledger(tag: text) -> text:
+    val dir = "build/test_tmp/native_mir_shard_batch_{tag}_{getpid()}"
+    val _removed = dir_remove_all(dir)
+    val _created = dir_create_all(dir)
+    dir
+
+describe "MIR shard staged batch publishable set":
+    it "selects emitted objects and facades of a clean batch":
+        # @req REQ-SSPEC-COMPILER
+        step("selects emitted objects and facades of a clean batch")
+        val labels: Dict<text, text> = {"mod.a": "OK"}
+        val objects: Dict<text, text> = {"mod.a": "a.o"}
+        val names = native_mir_shard_batch_publishable_v1(["mod.a", "mod.facade"],
+            ["mod.a", "mod.facade", "mod.later"], labels, objects, [], true)
+        assert_equal(names.len(), 2)
+        assert_equal(names[0], "mod.a")
+        assert_equal(names[1], "mod.facade")
+
+    it "selects nothing from a failed or withheld batch":
+        # @req REQ-SSPEC-COMPILER
+        step("selects nothing from a failed or withheld batch")
+        val labels: Dict<text, text> = {"mod.a": "OK"}
+        val objects: Dict<text, text> = {"mod.a": "a.o"}
+        assert_equal(native_mir_shard_batch_publishable_v1(["mod.a"], ["mod.a"],
+            labels, objects, [], false).len(), 0)
+
+    it "skips unclaimed, excluded and failed-outcome modules":
+        # @req REQ-SSPEC-COMPILER
+        step("skips unclaimed, excluded and failed-outcome modules")
+        val labels: Dict<text, text> = {"mod.a": "OK", "mod.bad": "ERROR", "mod.noobj": "OK"}
+        val objects: Dict<text, text> = {"mod.a": "a.o"}
+        val names = native_mir_shard_batch_publishable_v1(
+            ["mod.a", "mod.bad", "mod.noobj", "mod.excluded", "mod.foreign"],
+            ["mod.a", "mod.bad", "mod.noobj", "mod.excluded"], labels, objects,
+            ["mod.excluded"], true)
+        assert_equal(names.len(), 1)
+        assert_equal(names[0], "mod.a")
+
+describe "MIR shard staged batch publication gate":
+    it "publishes a clean batch of a shard worker at flush time":
+        # @req REQ-SSPEC-COMPILER
+        step("publishes a clean batch of a shard worker at flush time")
+        assert_true(native_mir_shard_batch_publish_due_v1("ledger", false, 0, false))
+
+    it "keeps both-output on the end-of-run publication":
+        # @req REQ-SSPEC-COMPILER
+        step("keeps both-output on the end-of-run publication")
+        # The SMF parts reach the ledger only at the end of the run.
+        assert_false(native_mir_shard_batch_publish_due_v1("ledger", false, 0, true))
+
+    it "publishes nothing outside a shard worker or for a failed or withheld batch":
+        # @req REQ-SSPEC-COMPILER
+        step("publishes nothing outside a shard worker or for a failed or withheld batch")
+        assert_false(native_mir_shard_batch_publish_due_v1("", false, 0, false))
+        assert_false(native_mir_shard_batch_publish_due_v1("ledger", true, 0, false))
+        assert_false(native_mir_shard_batch_publish_due_v1("ledger", false, 1, false))
+
+describe "MIR shard ledger after a worker death":
+    it "seals CRASH only for claims of unflushed batches":
+        # @req REQ-SSPEC-COMPILER
+        step("seals CRASH only for claims of unflushed batches")
+        val queue = fresh_ledger("crash")
+        val owner = "0/8@0"
+        val saved_owner = native_build_env_saved_v1("SIMPLE_MIR_SHARD_OWNER")
+        val _owner = env_set("SIMPLE_MIR_SHARD_OWNER", owner)
+        val all = ["mod.a", "mod.facade", "mod.inflight", "mod.pending"]
+        assert_true(hir_shard_recovery_inventory(queue, "src-id", all))
+        for name in all:
+            assert_equal(native_mir_shard_claim_v1(queue, name, "src-id"), 1)
+        val object_path = "{queue}/a.o"
+        assert_true(file_write(object_path, "obj"))
+        val labels: Dict<text, text> = {"mod.a": "OK"}
+        val objects: Dict<text, text> = {"mod.a": object_path}
+        val functions: Dict<text, i64> = {"mod.a": 3, "mod.facade": 0}
+        val statics: Dict<text, i64> = {"mod.a": 1, "mod.facade": 0}
+        val capsules: Dict<text, text> = {}
+        # Batch 1 flushed cleanly: mod.a (object) and mod.facade (objectless).
+        assert_equal(native_mir_shard_publish_batch_v1(queue, ["mod.a", "mod.facade"], all,
+            labels, objects, functions, statics, capsules, [], true), 2)
+        assert_true(hir_shard_recovery_row_terminal_v1(queue, "mod.a"))
+        assert_true(hir_shard_recovery_row_terminal_v1(queue, "mod.facade"))
+        assert_false(hir_shard_recovery_row_terminal_v1(queue, "mod.inflight"))
+        # The worker dies in batch 2; the coordinator seals its owner.
+        assert_equal(hir_shard_recovery_seal(queue, owner, "CRASH"), 2)
+        assert_equal(hir_shard_recovery_failure_count(queue), 2)
+        val rows = hir_shard_recovery_failed_rows_v1(queue)
+        assert_equal(rows.len(), 2)
+        assert_true(rows.contains("CRASH mod.inflight"))
+        assert_true(rows.contains("CRASH mod.pending"))
+        # Republishing the same batch at worker end stays idempotent.
+        assert_equal(native_mir_shard_publish_batch_v1(queue, ["mod.a", "mod.facade"], all,
+            labels, objects, functions, statics, capsules, [], true), 2)
+        native_build_env_restore_v1("SIMPLE_MIR_SHARD_OWNER", saved_owner)
+        val _cleanup = dir_remove_all(queue)
+
+    it "publishes nothing for a failed batch, so its claims still seal":
+        # @req REQ-SSPEC-COMPILER
+        step("publishes nothing for a failed batch, so its claims still seal")
+        val queue = fresh_ledger("failed")
+        val owner = "0/1@0+fork0/2"
+        val saved_owner = native_build_env_saved_v1("SIMPLE_MIR_SHARD_OWNER")
+        val _owner = env_set("SIMPLE_MIR_SHARD_OWNER", owner)
+        assert_true(hir_shard_recovery_inventory(queue, "src-id", ["mod.a", "mod.b"]))
+        assert_equal(native_mir_shard_claim_v1(queue, "mod.a", "src-id"), 1)
+        assert_equal(native_mir_shard_claim_v1(queue, "mod.b", "src-id"), 1)
+        val labels: Dict<text, text> = {"mod.a": "OK"}
+        val objects: Dict<text, text> = {"mod.a": "{queue}/a.o"}
+        val counts: Dict<text, i64> = {}
+        val capsules: Dict<text, text> = {}
+        assert_equal(native_mir_shard_publish_batch_v1(queue, ["mod.a", "mod.b"], ["mod.a", "mod.b"],
+            labels, objects, counts, counts, capsules, [], false), 0)
+        assert_false(hir_shard_recovery_row_terminal_v1(queue, "mod.a"))
+        assert_equal(hir_shard_recovery_seal(queue, owner, "CRASH"), 2)
+        native_build_env_restore_v1("SIMPLE_MIR_SHARD_OWNER", saved_owner)
+        val _cleanup = dir_remove_all(queue)
+
+    it "reports a ledger refusal for a module this owner never claimed":
+        # @req REQ-SSPEC-COMPILER
+        step("reports a ledger refusal for a module this owner never claimed")
+        val queue = fresh_ledger("refused")
+        val saved_owner = native_build_env_saved_v1("SIMPLE_MIR_SHARD_OWNER")
+        val _owner = env_set("SIMPLE_MIR_SHARD_OWNER", "0/2@0")
+        assert_true(hir_shard_recovery_inventory(queue, "src-id", ["mod.a"]))
+        val labels: Dict<text, text> = {}
+        val counts: Dict<text, i64> = {}
+        # The caller's claimed list is wrong: the ledger holds no claim.
+        assert_equal(native_mir_shard_publish_batch_v1(queue, ["mod.a"], ["mod.a"],
+            labels, labels, counts, counts, labels, [], true), -1)
+        assert_false(hir_shard_recovery_row_terminal_v1(queue, "mod.a"))
+        native_build_env_restore_v1("SIMPLE_MIR_SHARD_OWNER", saved_owner)
+        val _cleanup = dir_remove_all(queue)
+
+describe "MIR shard fork-worker root plan":
+    it "collapses the pool to one root worker when fork workers are requested":
+        # @req REQ-SSPEC-COMPILER
+        step("collapses the pool to one root worker when fork workers are requested")
+        val plan = native_build_mir_fork_root_plan_v1(8, 1, 2)
+        assert_equal(plan.0, 1)
+        assert_equal(plan.1, 1)
+        val wide = native_build_mir_fork_root_plan_v1(16, 4, 64)
+        assert_equal(wide.0, 1)
+        assert_equal(wide.1, 1)
+
+    it "leaves the pool unchanged without fork workers":
+        # @req REQ-SSPEC-COMPILER
+        step("leaves the pool unchanged without fork workers")
+        val plan = native_build_mir_fork_root_plan_v1(8, 2, 0)
+        assert_equal(plan.0, 8)
+        assert_equal(plan.1, 2)
+        val negative = native_build_mir_fork_root_plan_v1(8, 2, -1)
+        assert_equal(negative.0, 8)
+        assert_equal(negative.1, 2)

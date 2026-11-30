@@ -763,6 +763,11 @@ pub(crate) fn evaluate_method_call(
         Expr::GenericInst { expr, .. } => expr.as_ref(),
         other => other,
     };
+    // A receiver named by a pending `use lazy` of this module loads first
+    // (`items.push(x)` never evaluates `items` as a plain identifier).
+    if let Expr::Identifier(lazy_name) = receiver_base {
+        crate::interpreter::interpreter_module::force_lazy_import_bound_here(lazy_name, env, functions, classes)?;
+    }
     if let Expr::Identifier(module_name) = receiver_base {
         if method == "empty" {
             if let Ok(filter) = std::env::var("SIMPLE_INTERPRETER_CALL_TRACE") {
@@ -2138,6 +2143,11 @@ pub(crate) fn evaluate_method_call_with_self_update(
         Expr::GenericInst { expr, .. } => expr.as_ref(),
         other => other,
     };
+    // A receiver named by a pending `use lazy` of this module loads first
+    // (`items.push(x)` never evaluates `items` as a plain identifier).
+    if let Expr::Identifier(lazy_name) = receiver_base {
+        crate::interpreter::interpreter_module::force_lazy_import_bound_here(lazy_name, env, functions, classes)?;
+    }
     if let Expr::Identifier(module_name) = receiver_base {
         // A user-defined class/struct registered under the same name (e.g.
         // `use std.nogc_async_mut.src.map.{Map}`) takes precedence, so the
