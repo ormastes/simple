@@ -509,3 +509,8 @@ Spec: `test/01_unit/browser_engine/form_control_chrome159_geometry_spec.spl`
   `execute` return false. The old limit of 32 silently cut recursion off at ~8
   calls, so fib(8) gave 20.
 - `%` on a float operand is the truncated float remainder (`_ss_mod`).
+- After a depth overflow nothing is written: index, map-key and property
+  targets re-check `depth_exceeded` after evaluating the receiver/key, since an
+  overflowed sub-expression yields none (index 0), not an abort.
+- Each plan cache is dropped once it holds 4096 plans. Text `.length` / `.len()`
+  count bytes, matching byte indexing `s[i]`.
