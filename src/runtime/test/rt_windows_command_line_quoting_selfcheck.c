@@ -368,10 +368,13 @@ static void test_owned_bare_name_skips_cwd(void) {
     check("resolve: cwd-planted exe (.exe) skipped", p_ext == NULL, p_ext);
     free(p_bare);
     free(p_ext);
-    check("capture: cwd-planted exe skipped", rt_process_run_timeout("rtplant_p3", 10, NULL, 5000) == -1, NULL);
-    check("piped: cwd-planted exe skipped", rt_process_spawn_piped("rtplant_p3", NULL) == -1, NULL);
-    check("async_owned: cwd-planted exe skipped", rt_process_spawn_async_owned_windows("rtplant_p3", argv_plant, 1) == -1, NULL);
-    check("async: cwd-planted exe skipped", rt_process_spawn_async("rtplant_p3", argv_plant, 1) == -1, NULL);
+    WCHAR* cw_app = NULL;
+    WCHAR* cw_line = NULL;
+    check("resolve_wide: cwd-planted exe (bare) fails closed",
+          !win_resolve_command_wide("rtplant_p3", NULL, 0, &cw_app, &cw_line) && !cw_app && !cw_line, NULL);
+    check("resolve_wide: cwd-planted exe (.exe) fails closed",
+          !win_resolve_command_wide("rtplant_p3.exe", NULL, 0, &cw_app, &cw_line) && !cw_app && !cw_line, NULL);
+    check("inherit: cwd-planted exe (.exe) not run", win_run_inherit("rtplant_p3.exe", argv_plant, 1) == -1, NULL);
     const char* argv_cmd[4] = {"cmd", "/c", "echo pathok", NULL};
     ok = rt_process_run_owned_bounded("cmd", argv_cmd, 20000, sizeof(out) - 1, out, sizeof(out), err,
                                       sizeof(err), &rec);

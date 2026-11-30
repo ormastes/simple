@@ -22,6 +22,7 @@
  * windows_command_line_private.h was included first. Bug: doc/08_tracking/bug/mcp_lazy_query_tools_shell_injection_2026-11-30.md
  */
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
