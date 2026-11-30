@@ -2,6 +2,7 @@
 
 use std.js.engine.js_error.{JsError, js_script_error, JsLogger, LogLevel, JsBrowserResult, JsBrowserError, js_nan, js_infinity, js_neg_infinity, is_nan}
 use std.js.types.pair.{Pair}
+use std.common.binary_io.{f64_to_bits}
 use std.js.types.js_types.JsValue
 use std.js.types.js_types.JsObject
 use std.js.types.js_types.JsProperty
@@ -290,8 +291,8 @@ impl JsInterpreter:
             val ls = typeof_value(lv)
             val rs = typeof_value(rv)
             if ls == "string" or rs == "string" or self._is_stringish(lv) or self._is_stringish(rv):
-                var left_text = js_to_string(lv)
-                var right_text = js_to_string(rv)
+                var left_text = self.js_value_text(lv)
+                var right_text = self.js_value_text(rv)
                 match lv:
                     JsValue.Object(obj_id):
                         match self.get_object_property(obj_id, "__simple_promise_host"):
@@ -337,11 +338,11 @@ impl JsInterpreter:
             val dividend = to_number(lv)
             if divisor == 0.0:
                 # A real f64 `x / 0.0` traps in the Simple runtime, so the
-                # IEEE result is spelled out. The sign of a -0 divisor is
-                # not observable here and is treated as +0.
+                # IEEE result is spelled out, including the sign of a -0
+                # divisor (its sign bit is the only set bit).
                 if dividend != dividend or dividend == 0.0:
                     return Ok(JsValue.Number(v: js_nan()))
-                if dividend < 0.0:
+                if (dividend < 0.0) != (f64_to_bits(divisor) != 0):
                     return Ok(JsValue.Number(v: js_neg_infinity()))
                 return Ok(JsValue.Number(v: js_infinity()))
             return Ok(JsValue.Number(v: dividend / divisor))
@@ -440,7 +441,7 @@ impl JsInterpreter:
         if op == "!":
             return Ok(JsValue.Boolean(v: not is_truthy(v)))
         if op == "-":
-            return Ok(JsValue.Number(v: 0.0 - to_number(v)))
+            return Ok(JsValue.Number(v: to_number(v) * -1.0))  # -(0) is -0; 0.0 - x would give +0
         if op == "+":
             return Ok(JsValue.Number(v: to_number(v)))
         if op == "~":
@@ -609,7 +610,7 @@ impl JsInterpreter:
                 uint8_slice_args.push(JsValue.String(v: "__simple_uint8_slice_copy"))
                 return Ok(self._native_uint8_array_subarray(buffer_val, uint8_slice_args))
 
-        if is_member and _is_array_method(member_method):
+        if is_member and (_is_array_method(member_method) or member_method == "toString"):
             val obj_val = self.eval_expression(member_obj_expr, env)?
             var is_array = false
             var arr_id = 0
