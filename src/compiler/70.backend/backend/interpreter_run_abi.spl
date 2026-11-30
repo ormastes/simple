@@ -9,7 +9,7 @@ use std.nogc_sync_mut.sffi.collection_capture.{
 use std.nogc_sync_mut.sffi.fs.{io_file_open}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
 use std.common.hash.xxh3.{xxh3_128_hex}
-use std.common.text_bytes.{text_to_utf8_bytes}
+use std.common.text_bytes.{bytes_to_text, text_to_utf8_bytes}
 
 # Interpreted text has no stable machine address, so `rt_string_data` hands the
 # interpreted `rt_io_file_open_*(ptr, len)` twins an opaque handle (base + index)
@@ -63,6 +63,27 @@ fn interpreter_bytes_value(s: text) -> Value:
     for b in s.bytes(): out.push(Value.Int(b))
     Value.Array(out)
 
+# The runtime consumes real byte arrays. Interpreted array elements must be
+# unboxed and checked before crossing the runtime boundary.
+fn interpreter_bytes_to_text_abi(args: [Value]) -> Result<Value, BackendError>:
+    if args.len() != 1:
+        return Err(BackendError.runtime_error("rt_bytes_to_text takes one argument", None))
+    var bytes: [u8] = []
+    match args[0]:
+        case Value.Array(items):
+            for item in items:
+                match item:
+                    case Value.Int(byte):
+                        if byte < 0 or byte > 255:
+                            return Ok(Value.Nil)
+                        bytes.push(byte as u8)
+                    case _: return Ok(Value.Nil)
+        case _: return Ok(Value.Nil)
+    val converted = bytes_to_text(bytes)
+    if converted == nil:
+        return Ok(Value.Nil)
+    Ok(Value.String(converted))
+
 # Interpreted rt_process_run_bounded_bytes(cmd, args, timeout_ms, max_bytes):
 # the AOT `_tuple` facade takes cmd split into (ptr, len); the interpreter has
 # no such split, so the four declared arguments run the compiled text capture
@@ -104,6 +125,8 @@ fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], p
             case Value.String(s): return Some(Ok(Value.String(xxh3_128_hex(text_to_utf8_bytes(s)))))
             case _: return Some(Err(BackendError.type_error("rt_xxh3_128_text argument must be text", None)))
     val module_name = if owner.starts_with("std."): "lib." + owner.substring(4) else: owner
+    if name == "rt_bytes_to_text" and (module_name == "lib.common.base_encoding.utilities" or module_name == "lib.common.text_bytes"):
+        return Some(interpreter_bytes_to_text_abi(args))
     if name == "rt_process_run_bounded_bytes" or name == "rt_io_file_open_read" or name == "rt_io_file_open_write" or name == "rt_io_file_open_append":
         if val r = interpreter_process_abi(name, args): return Some(r)
         return interpreter_io_abi(name, args)

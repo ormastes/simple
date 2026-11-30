@@ -114,8 +114,14 @@ Staging now requires the first member to be `metadata/package.sdn` and checks
 its package schema, registry, name, version, kind, and archive profile against
 the expected identity after digest verification and before writing files. The
 Windows rc.71 probe passed member-order and decoded-field checks. The strict
-SDN byte parser raised an interpreter array bounds error on a valid descriptor.
-Parser-backed success and duplicate-key refusal still need execution evidence.
+SDN byte parser originally raised an interpreter array bounds error on a valid
+descriptor. The explicit ASCII scan bound now passes on rc.71. The same probe
+isolated a second failure to the interpreter's missing `rt_bytes_to_text`
+binding. Validated conversion reports a typed error when that provider returns
+nil. The HIR interpreter source now adapts this ABI for the SDN conversion
+owners and has regression specs for exact multibyte output and an out-of-range
+integer. Those cases and parser-backed success and duplicate-key refusal need
+a rebuilt producer for execution evidence.
 PACK-01 through PACK-04 stay pending.
 
 ## Ordered packages and completion evidence

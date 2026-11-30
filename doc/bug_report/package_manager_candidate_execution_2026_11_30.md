@@ -253,3 +253,15 @@ return useful help promptly; actual docgen must run the selected scenarios and
 retain execution evidence. Reproduce once after a relevant implementation or
 runtime change; record wall time, source work and peak RSS separately from test
 outcomes. The authored package manual remains `AUTHORED_UNRUN`.
+
+## Package descriptor byte parsing
+
+The descriptor probe isolated the Windows rc.71 array bounds failure to the
+shared UTF-8 validation loop. Separating the end check from byte access made
+validation pass. The next operation revealed a nil return from the absent
+HIR interpreter `rt_bytes_to_text` adapter. Validated conversion now reports
+that provider failure explicitly. The change adds an owned HIR adapter that
+unboxes checked byte values before calling the existing runtime converter.
+The rc.71 diagnostic log `package-descriptor-conversion-error.log` shows the
+UTF-8 validation pass and typed conversion failure. It uses the old binary,
+so it does not exercise the new adapter or qualify descriptor parsing.
