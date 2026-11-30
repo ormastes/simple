@@ -296,3 +296,8 @@ cut -f1 head | comm -13 - del > absent                                        # 
 ```
 
 Status: `open`.
+
+**Update 2026-11-30 (p3-v3):** `src/os/kernel/arch/riscv64/process_stdout_capture.spl`, the
+compat re-export shim restored above, has since been **deliberately deleted** as a forward
+change: nothing in `src/`, `examples/`, `test/` or `scripts/` imports it, and the owner is
+`os.kernel.scheduler.process_stdout_capture`. Its absence is not a rewind; do not restore it.
