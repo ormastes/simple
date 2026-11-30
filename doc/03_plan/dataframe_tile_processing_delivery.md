@@ -120,6 +120,17 @@ Before admitting the standard List layout shortcut, require positive library-pro
 
 The [core interpreter receipt](evidence/typed_bracket_named_projection_interpreter_2026-11-30.sdn) verifies authored filter and nested named projection through a native ARM64 harness. The fixture checks one receiver evaluation, selector order, copied row values, empty input, and missing-member diagnostics. The executable matched its successful link receipt after the outer build command timed out. Native HIR and archive parity remain separate.
 
+#### Arrow connector and Tile import qualification
+
+| Gate | Portable and optional device evidence |
+|---|---|
+| DF-06 and PX-02 | Validate an Arrow schema before acquiring the batch for execution. Compare the same typed query with a plain record collection. Include a non-zero slice beginning in the middle of a validity byte, an unknown null count with a real bitmap, an absent bitmap for a known all-present column, and a nulled struct parent over a physically present child. Preserve logical row order and reject a schema with incompatible type or optionality. |
+| DF-08, PX-03 and PX-06 | Pass sliced numeric values through the same DataFrame → Tile → DataFrame fixture with canonical materialization and an admitted device import. Use distinct payloads at valid positions and conspicuous payloads at masked positions. Verify exact row identity and numerical results against the owned scalar oracle. Check byte intervals, allocation identity, layout, alignment and the actual device. A release callback counts one retirement per batch. |
+| DF-07, DF-08, PX-04, PX-05 and PX-07 | Hold a consumer pending across stream release and provider switch. An unknown completion retains the batch and visibility lease. Verify release ordering and that the new binding can progress independently. Refuse a foreign or unavailable sync event before access. |
+| DF-09, PX-08, PX-09 and PX-10 | Compare acceleration off and on with the same source digest and semantic result. Record logical length, materialized or transferred bytes, actual device origin, and invalidation when schema, layout or device generation changes. Report unavailable import separately from invalid external input. |
+
+Qualify the canonical read before enabling optional import. A compile receipt or a copied result provides no zero-copy evidence. [Typed Arrow batch contract](../04_architecture/compiler/dataframe_tile_processing_contract.md#arrow-typed-batches-through-the-common-contract)
+
 ### Typed DataFrame parity cases
 
 In the DF-01–12 matrix, feed ordered left keys `[Some(7), None, Some(7), Some(9)]` and right keys `[Some(7), None, Some(7), Some(8)]`. With the standard optional-key policy, require inner pairs `(0,0), (0,2), (1,1), (2,0), (2,2)` in that order. Full join appends `(3,None)` and `(None,3)`. Semi returns left ordinals `[0,1,2]` and anti returns `[3]`. With explicit missing-key exclusion, the two absent keys never form a pair. Assert full output rows and schema, including absent sides of outer joins.
