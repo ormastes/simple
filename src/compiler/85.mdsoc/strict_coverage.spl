@@ -144,17 +144,14 @@ fn _check_priority_rule(
 
     # ARCH-BE-002: Concrete backend must not import another concrete backend directly.
     if _is_concrete_provider_module(f) and _is_concrete_provider_module(t) and f != t:
-        val f_root = f.split(".")[0]
-        val t_root = t.split(".")[0]
-        if f_root != t_root or f != t:
-            if not _has_active_exception(policy, "ARCH-BE-002", f, t, expired_out):
-                return Some(StrictViolation(
-                    rule_id: "ARCH-BE-002",
-                    from_module: f,
-                    to_module: t,
-                    origin: edge.origin,
-                    reason: "concrete backend imports another concrete backend"
-                ))
+        if not _has_active_exception(policy, "ARCH-BE-002", f, t, expired_out):
+            return Some(StrictViolation(
+                rule_id: "ARCH-BE-002",
+                from_module: f,
+                to_module: t,
+                origin: edge.origin,
+                reason: "concrete backend imports another concrete backend"
+            ))
 
     # ARCH-OS-001: Compiler/bootstrap closure must not pull src/os (prevents P0 bootstrap_main_closure_pulls_src_os_hir_failures).
     if (f.starts_with("compiler.") or f.starts_with("src.compiler.")) and (t.starts_with("os.") or t.starts_with("src.os.")):
@@ -263,3 +260,45 @@ fn check_strict_managed_scope(
 fn check_eadr_drift(before: EadrRecord, after: EadrRecord) -> bool:
     """Return true when structural fingerprint changed and ADR review is required."""
     before.adr_id == after.adr_id and before.fingerprint != after.fingerprint
+
+# @allow(primitive_api) baseline ratchet DTO carries raw frozen and observed violation counts
+pub struct BaselineRatchetRequest:
+    gate_name: text
+    frozen_baseline: i64
+    observed_count: i64
+    source_scope: text
+
+pub fn check_baseline_ratchet(req: BaselineRatchetRequest) -> StrictCoverageReport:
+    """Enforce ARCH-04 baseline ratchet: reject negative baselines or observed counts exceeding frozen baseline."""
+    if req.frozen_baseline >= 0 and req.observed_count <= req.frozen_baseline:
+        return StrictCoverageReport(
+            status: CoverageStatus.NoViolation,
+            checked_edges: 0,
+            unknown_endpoints: [],
+            missing_extractors: [],
+            expired_exceptions: [],
+            violations: [],
+            baseline_expanded: false
+        )
+
+    val reason = if req.frozen_baseline < 0:
+        "ratchet gate '" + req.gate_name + "' has invalid negative frozen baseline ({req.frozen_baseline}) vs observed ({req.observed_count})"
+    else:
+        "ratchet gate '" + req.gate_name + "' observed count ({req.observed_count}) exceeds frozen baseline ({req.frozen_baseline})"
+
+    val violation = StrictViolation(
+        rule_id: "ARCH-RATCHET-001",
+        from_module: req.source_scope,
+        to_module: req.gate_name,
+        origin: EdgeOrigin.DirectImport,
+        reason: reason
+    )
+    StrictCoverageReport(
+        status: CoverageStatus.ViolationsFound,
+        checked_edges: 0,
+        unknown_endpoints: [],
+        missing_extractors: [],
+        expired_exceptions: [],
+        violations: [violation],
+        baseline_expanded: true
+    )
