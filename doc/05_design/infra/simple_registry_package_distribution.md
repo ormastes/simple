@@ -334,6 +334,9 @@ reject any transient mismatch.
 The [publication planner](registry_snapshot_publication_v1.md) verifies detached
 signatures and supplies the ordered object writes and compare-and-swap inputs
 for a protected publisher.
+The [Linux filesystem writer](registry_local_publication_v1.md) applies that plan
+under an operator-owned lock. It stages immutable dependencies before the atomic
+snapshot update. Linux runtime qualification and hosting integration are pending.
 
 ## 5. Settings, deployment profiles, publication and governance
 
