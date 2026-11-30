@@ -69,6 +69,17 @@ four-package graph. It rejected a same-size payload change in each case.
 Workspace verification also selected one locked dependency by name and
 reported its dirty Git view without rewriting the lock.
 
+To search an imported registry snapshot, use its trusted binding and metadata
+directory. Search checks signed metadata and moderation before reporting matches.
+
+```text
+simple pkg search greeting --registry=simple.fixture --registry-binding=/absolute/binding.sdn --registry-snapshot-dir=/absolute/snapshot --kind=library
+```
+
+The result lists matching allowed versions. A missing referenced object fails
+the search. See the [offline search profile](../../../05_design/infra/package_registry_offline_search_v1.md)
+for its scan limits.
+
 ---
 
 ## Building Distribution Packages
