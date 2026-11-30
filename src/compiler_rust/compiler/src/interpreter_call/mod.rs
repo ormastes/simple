@@ -1045,11 +1045,9 @@ pub(crate) fn call_value_as_callable_once(
     // so they are handled before the by-value match below takes ownership.
     if matches!(val, Value::Object { .. } | Value::ClassInstance(_)) {
         if pre.is_none() {
-            let values = args
-                .iter()
-                .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
-                .collect::<Result<Vec<_>, _>>()?;
-            *pre = Some((values, Vec::new()));
+            // Keep the places: if `__call__` declines, a later arm reuses them
+            // for `mut` write-back.
+            *pre = Some(core::evaluate_arguments_with_places(args, env, functions, classes, enums, impl_methods)?);
         }
         let evaluated_args = pre.as_ref().map(|(values, _)| values.as_slice()).unwrap_or(&[]);
         return super::interpreter_control::call_method_if_exists(
@@ -1278,7 +1276,6 @@ impl Drop for PhaseGuard {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Arguments the Priority-4 overload probe already evaluated (once, left to
 /// right), with the caller place each one was read from for `mut` write-back.
 pub(crate) type PreArgs = (Vec<Value>, Vec<Option<crate::interpreter::place::Place>>);
@@ -1297,6 +1294,7 @@ fn refuse_reevaluation(name: &str, arm: &str, pre: &Option<PreArgs>) -> Result<(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_identifier_user_call(
     name: &String,
     args: &[Argument],

@@ -1833,6 +1833,9 @@ impl CowEnv {
     /// Remove a key. Returns the removed value if any.
     pub fn remove(&mut self, key: &str) -> Option<Value> {
         self.refreshed_globals.remove(key);
+        // A removed name has no overlay entry, so it must not stay dirty
+        // (strict-mem `check_dirty_names_invariant`).
+        self.dirty_names.remove(key);
         self.unnote_overlay_key(key);
         if let Some(v) = self.overlay.remove(key) {
             // If the key also exists in a shared layer, add a tombstone so we don't see it
