@@ -86,6 +86,10 @@ pub class CudaVulkanBackend:
     handoff_count: i64
     vk_to_cuda_handoffs: i64
     cuda_to_vk_handoffs: i64
+    frame_handoffs: i64
+    last_frame_handoffs: i64
+    frame_poisoned: bool
+    poison_reason: text
     w: i32
     h: i32
     clip_enabled: bool
@@ -111,6 +115,10 @@ pub class CudaVulkanBackend:
             handoff_count: 0,
             vk_to_cuda_handoffs: 0,
             cuda_to_vk_handoffs: 0,
+            frame_handoffs: 0,
+            last_frame_handoffs: 0,
+            frame_poisoned: false,
+            poison_reason: "",
             w: 0,
             h: 0,
             clip_enabled: false,
@@ -151,13 +159,54 @@ pub class CudaVulkanBackend:
             val _d = vulkan_sffi_destroy_fence(self.pending_vk_fence)
             self.pending_vk_fence = 0
 
-    me _acquire_for_cuda():
-        if not self.initialized:
-            return
+    me _poison_frame(reason: text):
+        """Sticky frame poison: the shared device buffer is no longer attestable.
+
+        Marks the borrowed Vulkan view `completion_unknown` too, so every
+        Vulkan-side draw becomes a guarded no-op and nothing can publish the
+        partial buffer as `device_readback` (run-lane truncation, 2026-08-02).
+        """
+        if not self.frame_poisoned:
+            self.poison_reason = reason
+            self.last_error = "cuda_vulkan frame poisoned: " + reason
+        self.frame_poisoned = true
+        self.vk.mark_completion_unknown()
+
+    me _note_submit_status(status: i64, site: text) -> bool:
+        """Classify one Vulkan flush status for the shared framebuffer.
+
+        1 is the only clean flush. A negative status leaves device completion
+        unknown, 0 lost the batched draws, and 2
+        (VK_DISPATCH_COMPLETED_INELIGIBLE) means the Vulkan view mutated its
+        host copy, which the shared device buffer -- also written by CUDA --
+        never sees. Every non-1 status therefore poisons the frame. This is
+        the single classifier every real flush flows through, so a spec can
+        inject a status without a GPU.
+        """
+        if status == 1:
+            return true
+        self._poison_frame(site + ":status=" + status.to_text())
+        false
+
+    me _flush_vk(site: text) -> bool:
+        if self.vk.completion_unknown:
+            return self._note_submit_status(-1, site)
+        self._note_submit_status(self.vk._flush_pending_compute_at(site), site)
+
+    me _count_handoff():
+        self.handoff_count = self.handoff_count + 1
+        self.frame_handoffs = self.frame_handoffs + 1
+
+    me _acquire_for_cuda() -> bool:
+        """Hand the shared buffer to CUDA. False: skip the draw (poisoned/uninit)."""
+        if not self.initialized or self.frame_poisoned:
+            return false
         if self.owner == 1:
-            val _sb = self.vk.submit_batch()
+            if not self._flush_vk("cuda_vulkan.handoff-to-cuda"):
+                return false
             self._retire_pending_vk_fence()
             val pending_wait = vulkan_take_pending_wait_semaphore()
+            var handed_off = false
             val cmd = vulkan_sffi_begin_compute()
             if cmd > 0:
                 val _bar = vulkan_sffi_cmd_compute_barrier(cmd)
@@ -165,14 +214,19 @@ pub class CudaVulkanBackend:
                     val fence = vulkan_sffi_submit_with_semaphores(cmd, pending_wait, self.vk_sem_vk_to_cuda)
                     if fence > 0:
                         self.pending_vk_fence = fence
-                        val _cw = cuda_sffi_wait_external_semaphore(self.cuda_sem_vk_to_cuda, 0)
-                        self.handoff_count = self.handoff_count + 1
+                        if not cuda_sffi_wait_external_semaphore(self.cuda_sem_vk_to_cuda, 0):
+                            # The Vulkan->CUDA semaphore stays signaled with no
+                            # waiter; its next signal is invalid usage.
+                            self._poison_frame("cuda_vulkan.handoff-to-cuda:cuda-wait-failed")
+                            return false
+                        self._count_handoff()
                         self.vk_to_cuda_handoffs = self.vk_to_cuda_handoffs + 1
-                    else:
-                        val _wi = vulkan_sffi_wait_idle()
-                else:
-                    val _wi = vulkan_sffi_wait_idle()
-            else:
+                        handed_off = true
+            if not handed_off:
+                if pending_wait > 0:
+                    # The CUDA->Vulkan signal was never consumed by a submit.
+                    self._poison_frame("cuda_vulkan.handoff-to-cuda:submit-failed")
+                    return false
                 val _wi = vulkan_sffi_wait_idle()
         self.owner = 2
         self.cuda_dirty = true
@@ -181,14 +235,16 @@ pub class CudaVulkanBackend:
         self.vk.host_mirror_valid = false
         self.vk.host_mirror_frame_fresh = false
         self.vk.present_damage_valid = false
+        true
 
-    me _acquire_for_vk():
-        if not self.initialized:
-            return
+    me _acquire_for_vk() -> bool:
+        """Hand the shared buffer to Vulkan. False: skip the draw (poisoned/uninit)."""
+        if not self.initialized or self.frame_poisoned:
+            return false
         if self.owner == 2:
             if cuda_sffi_signal_external_semaphore(self.cuda_sem_cuda_to_vk, 0):
                 vulkan_set_pending_wait_semaphore(self.vk_sem_cuda_to_vk)
-                self.handoff_count = self.handoff_count + 1
+                self._count_handoff()
                 self.cuda_to_vk_handoffs = self.cuda_to_vk_handoffs + 1
             else:
                 self.cuda.session.sync()
@@ -197,16 +253,24 @@ pub class CudaVulkanBackend:
         self.vk.host_mirror_valid = false
         self.vk.host_mirror_frame_fresh = false
         self.vk.present_damage_valid = false
+        true
 
-    me _drain_for_readback():
+    me _drain_for_readback() -> bool:
+        """Retire both APIs' work on the shared buffer.
+
+        Always synchronizes (shutdown relies on it), and returns false when
+        the frame is poisoned or any flush in the drain failed: the caller
+        must then report a non-device readback, never the partial buffer.
+        """
         if not self.initialized:
-            return
+            return false
         if self.owner == 2:
-            self._acquire_for_vk()
+            val _v = self._acquire_for_vk()
         if self.owner == 1:
-            val _sb = self.vk.submit_batch()
+            val _f = self._flush_vk("cuda_vulkan.drain")
         val rem_wait = vulkan_take_pending_wait_semaphore()
         if rem_wait > 0:
+            var consumed = false
             val cmd = vulkan_sffi_begin_compute()
             if cmd > 0:
                 val _bar = vulkan_sffi_cmd_compute_barrier(cmd)
@@ -215,12 +279,10 @@ pub class CudaVulkanBackend:
                     if fence > 0:
                         val _wf = vulkan_sffi_wait_fence(fence, _VK_FENCE_TIMEOUT_NS)
                         val _df = vulkan_sffi_destroy_fence(fence)
-                    else:
-                        val _wi = vulkan_sffi_wait_idle()
-                else:
-                    val _wi = vulkan_sffi_wait_idle()
-            else:
+                        consumed = true
+            if not consumed:
                 val _wi = vulkan_sffi_wait_idle()
+                self._poison_frame("cuda_vulkan.drain:wait-submit-failed")
         self._retire_pending_vk_fence()
         if self.cuda.session.is_valid():
             self.cuda.session.sync()
@@ -231,68 +293,129 @@ pub class CudaVulkanBackend:
             self.vk.present_damage_valid = false
             self.cuda_dirty = false
         self.owner = 0
+        not self.frame_poisoned
+
+    me _contract_readback(rb: Engine2DReadback) -> Engine2DReadback:
+        """M5 readback contract for the hybrid lane.
+
+        `device_readback` must name the shared external buffer (`vk_ext_fb`)
+        as `backend_handle` and the Vulkan device (`vk.session.device`) as
+        `device_identity`; any mismatch poisons the frame. Every other source
+        carries handle 0 and identity 0, and a poisoned frame reads as
+        `completion_unknown` with no pixels.
+        """
+        if self.frame_poisoned:
+            return engine2d_readback([], "completion_unknown")
+        if rb.source == "device_readback":
+            if rb.backend_handle != self.vk_ext_fb or rb.device_identity != self.vk.session.device:
+                self._poison_frame("cuda_vulkan.readback:handle-mismatch")
+                return engine2d_readback([], "completion_unknown")
+            return rb
+        engine2d_readback_with_identity(rb.pixels, rb.source, 0, 0)
+
+    me end_frame_handoffs() -> i64:
+        """Latch this frame's Vulkan<->CUDA ownership switches and start the next."""
+        self.last_frame_handoffs = self.frame_handoffs
+        self.frame_handoffs = 0
+        self.last_frame_handoffs
+
+    fn get_frame_handoffs() -> i64:
+        self.frame_handoffs
 
     me init_with_sessions(width: i32, height: i32) -> bool:
         self.init(width, height)
 
     me composite_font_batch(origin_x: i32, origin_y: i32, batch: FontRenderBatch) -> VulkanFontCompositeEvidence:
-        self._acquire_for_vk()
+        # A poisoned frame left `vk.completion_unknown` set, so the Vulkan
+        # font path returns its guard evidence instead of drawing.
+        val _owned = self._acquire_for_vk()
         self.vk.composite_font_batch(origin_x, origin_y, batch)
 
     me draw_blur_rect(x: i32, y: i32, w: i32, h: i32, radius: i32):
-        self._acquire_for_vk()
-        self.vk.draw_blur_rect(x, y, w, h, radius)
+        if self._acquire_for_vk():
+            self.vk.draw_blur_rect(x, y, w, h, radius)
 
     me draw_shadow_rect(x: i32, y: i32, w: i32, h: i32, offset_x: i32, offset_y: i32, blur_r: i32, color: u32):
-        self._acquire_for_vk()
-        self.vk.draw_shadow_rect(x, y, w, h, offset_x, offset_y, blur_r, color)
+        if self._acquire_for_vk():
+            self.vk.draw_shadow_rect(x, y, w, h, offset_x, offset_y, blur_r, color)
 
     me draw_gradient_layer_device(x0: i32, y0: i32, w: i32, h: i32, mode: i32, tables: [u32]) -> bool:
-        self._acquire_for_vk()
+        if not self._acquire_for_vk():
+            return false
         self.vk.draw_gradient_layer_device(x0, y0, w, h, mode, tables)
 
     me draw_image_transform(dst_x: i32, dst_y: i32, src_w: i32, src_h: i32, a: i32, b: i32, c: i32, d: i32, tx: i32, ty: i32, pixels: [u32]):
-        self._acquire_for_vk()
-        self.vk.draw_image_transform(dst_x, dst_y, src_w, src_h, a, b, c, d, tx, ty, pixels)
+        if self._acquire_for_vk():
+            self.vk.draw_image_transform(dst_x, dst_y, src_w, src_h, a, b, c, d, tx, ty, pixels)
 
     me draw_ir_apply_glass_material_device(config: Engine2dGlassMaterialConfig) -> bool:
-        self._acquire_for_vk()
+        if not self._acquire_for_vk():
+            return false
         self.vk.draw_ir_apply_glass_material_device(config)
+
+    me draw_css_group_restore_device(layer_fb: i64, dst_x: i32, dst_y: i32, width: i32, height: i32, alpha8: i32) -> bool:
+        if layer_fb <= 0 or not self._acquire_for_vk():
+            return false
+        self.vk.draw_css_group_restore_device(layer_fb, dst_x, dst_y, width, height, alpha8)
+
+    me draw_image_layer_device(layer_fb: i64, dst_x: i32, dst_y: i32, width: i32, height: i32, opacity_milli: i32) -> bool:
+        if layer_fb <= 0 or not self._acquire_for_vk():
+            return false
+        self.vk.draw_image_layer_device(layer_fb, dst_x, dst_y, width, height, opacity_milli)
+
+    me device_layer_handle() -> i64:
+        """Drained shared buffer handle for device-side layer composition.
+
+        0 unless every CUDA and Vulkan write has landed in `vk_ext_fb` and
+        the Vulkan view never fell back to host mutation.
+        """
+        if not self._drain_for_readback() or self.vk.cpu_fallback_used:
+            return 0
+        self.vk_ext_fb
+
+    me finalize_compute_frame_no_readback() -> bool:
+        """Finalize the frame device-resident; false (caller presents) on poison."""
+        val drained = self._drain_for_readback()
+        val _latched = self.end_frame_handoffs()
+        if not drained:
+            return false
+        self.vk.finalize_compute_frame_no_readback()
 
     me hint_image_key(key: i64):
         self.vk.hint_image_key(key)
 
     me draw_rect_blend(x: i32, y: i32, w: i32, h: i32, color: u32):
-        self._acquire_for_vk()
-        self.vk.draw_rect_blend(x, y, w, h, color)
+        if self._acquire_for_vk():
+            self.vk.draw_rect_blend(x, y, w, h, color)
 
     me draw_gradient_rect_h(x: i32, y: i32, w: i32, h: i32, left_color: u32, right_color: u32):
-        self._acquire_for_vk()
-        self.vk.draw_gradient_rect_h(x, y, w, h, left_color, right_color)
+        if self._acquire_for_vk():
+            self.vk.draw_gradient_rect_h(x, y, w, h, left_color, right_color)
 
     me draw_image_scaled(dst_x: i32, dst_y: i32, dst_w: i32, dst_h: i32, src_w: i32, src_h: i32, pixels: [u32]):
-        self._acquire_for_vk()
-        self.vk.draw_image_scaled(dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
+        if self._acquire_for_vk():
+            self.vk.draw_image_scaled(dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
 
     me draw_image_scaled_blend(dst_x: i32, dst_y: i32, dst_w: i32, dst_h: i32, src_w: i32, src_h: i32, pixels: [u32]):
-        self._acquire_for_vk()
-        self.vk.draw_image_scaled_blend(dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
+        if self._acquire_for_vk():
+            self.vk.draw_image_scaled_blend(dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
 
     me draw_rect_blend_mode(x: i32, y: i32, w: i32, h: i32, color: u32, mode: i32):
-        self._acquire_for_vk()
-        self.vk.draw_rect_blend_mode(x, y, w, h, color, mode)
+        if self._acquire_for_vk():
+            self.vk.draw_rect_blend_mode(x, y, w, h, color, mode)
 
     me draw_text_bg(x: i32, y: i32, text_val: text, fg: u32, bg: u32, font_size: i32):
-        self._acquire_for_vk()
-        self.vk.draw_text_bg(x, y, text_val, fg, bg, font_size)
+        if self._acquire_for_vk():
+            self.vk.draw_text_bg(x, y, text_val, fg, bg, font_size)
 
     me draw_rect_list_filled(rects: [i32], colors: [u32]):
-        self._acquire_for_vk()
-        self.vk.draw_rect_list_filled(rects, colors)
+        if self._acquire_for_vk():
+            self.vk.draw_rect_list_filled(rects, colors)
 
     me read_pixels_region(x: i32, y: i32, width: i32, height: i32) -> Engine2DReadback:
-        self._drain_for_readback()
-        self.vk.read_pixels_region(x, y, width, height)
+        if not self._drain_for_readback():
+            return engine2d_readback([], "completion_unknown")
+        self._contract_readback(self.vk.read_pixels_region(x, y, width, height))
 
     me get_handoff_count() -> i64:
         self.handoff_count
@@ -399,6 +522,10 @@ impl RenderBackend for CudaVulkanBackend:
         self.handoff_count = 0
         self.vk_to_cuda_handoffs = 0
         self.cuda_to_vk_handoffs = 0
+        self.frame_handoffs = 0
+        self.last_frame_handoffs = 0
+        self.frame_poisoned = false
+        self.poison_reason = ""
         self.initialized = true
         self.last_error = ""
         self.last_probe = probe
@@ -407,7 +534,7 @@ impl RenderBackend for CudaVulkanBackend:
     me shutdown():
         if not self.initialized and self.vk_ext_fb == 0 and self.cuda_ext_mem == 0:
             return
-        self._drain_for_readback()
+        val _drained = self._drain_for_readback()
         val _rem = vulkan_take_pending_wait_semaphore()
         self._release_interop_handles()
         self.initialized = false
@@ -415,80 +542,80 @@ impl RenderBackend for CudaVulkanBackend:
         self.h = 0
 
     me clear(color: u32):
-        self._acquire_for_cuda()
-        self.cuda.clear(color)
+        if self._acquire_for_cuda():
+            self.cuda.clear(color)
 
     me draw_rect(x: i32, y: i32, w: i32, h: i32, color: u32):
-        self._acquire_for_vk()
-        self.vk.draw_rect(x, y, w, h, color)
+        if self._acquire_for_vk():
+            self.vk.draw_rect(x, y, w, h, color)
 
     me draw_rect_filled(x: i32, y: i32, w: i32, h: i32, color: u32):
         if not self.has_mask:
-            self._acquire_for_cuda()
-            self.cuda.draw_rect_filled(x, y, w, h, color)
+            if self._acquire_for_cuda():
+                self.cuda.draw_rect_filled(x, y, w, h, color)
         else:
-            self._acquire_for_vk()
-            self.vk.draw_rect_filled(x, y, w, h, color)
+            if self._acquire_for_vk():
+                self.vk.draw_rect_filled(x, y, w, h, color)
 
     me draw_line(x1: i32, y1: i32, x2: i32, y2: i32, color: u32, thickness: i32):
         if not self.clip_enabled and not self.has_mask:
-            self._acquire_for_cuda()
-            self.cuda.draw_line(x1, y1, x2, y2, color, thickness)
+            if self._acquire_for_cuda():
+                self.cuda.draw_line(x1, y1, x2, y2, color, thickness)
         else:
-            self._acquire_for_vk()
-            self.vk.draw_line(x1, y1, x2, y2, color, thickness)
+            if self._acquire_for_vk():
+                self.vk.draw_line(x1, y1, x2, y2, color, thickness)
 
     me draw_circle(cx: i32, cy: i32, r: i32, color: u32):
         if not self.has_mask:
-            self._acquire_for_cuda()
-            self.cuda.draw_circle(cx, cy, r, color)
+            if self._acquire_for_cuda():
+                self.cuda.draw_circle(cx, cy, r, color)
         else:
-            self._acquire_for_vk()
-            self.vk.draw_circle(cx, cy, r, color)
+            if self._acquire_for_vk():
+                self.vk.draw_circle(cx, cy, r, color)
 
     me draw_circle_filled(cx: i32, cy: i32, r: i32, color: u32):
         if not self.has_mask:
-            self._acquire_for_cuda()
-            self.cuda.draw_circle_filled(cx, cy, r, color)
+            if self._acquire_for_cuda():
+                self.cuda.draw_circle_filled(cx, cy, r, color)
         else:
-            self._acquire_for_vk()
-            self.vk.draw_circle_filled(cx, cy, r, color)
+            if self._acquire_for_vk():
+                self.vk.draw_circle_filled(cx, cy, r, color)
 
     me draw_rounded_rect(x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32):
         if not self.has_mask:
-            self._acquire_for_cuda()
-            self.cuda.draw_rounded_rect(x, y, w, h, radius, color)
+            if self._acquire_for_cuda():
+                self.cuda.draw_rounded_rect(x, y, w, h, radius, color)
         else:
-            self._acquire_for_vk()
-            self.vk.draw_rounded_rect(x, y, w, h, radius, color)
+            if self._acquire_for_vk():
+                self.vk.draw_rounded_rect(x, y, w, h, radius, color)
 
     me draw_triangle_filled(x1: i32, y1: i32, x2: i32, y2: i32, x3: i32, y3: i32, color: u32):
         if not self.has_mask:
-            self._acquire_for_cuda()
-            self.cuda.draw_triangle_filled(x1, y1, x2, y2, x3, y3, color)
+            if self._acquire_for_cuda():
+                self.cuda.draw_triangle_filled(x1, y1, x2, y2, x3, y3, color)
         else:
-            self._acquire_for_vk()
-            self.vk.draw_triangle_filled(x1, y1, x2, y2, x3, y3, color)
+            if self._acquire_for_vk():
+                self.vk.draw_triangle_filled(x1, y1, x2, y2, x3, y3, color)
 
     me draw_gradient_rect(x: i32, y: i32, w: i32, h: i32, top_color: u32, bottom_color: u32):
         if not self.clip_enabled and not self.has_mask:
-            self._acquire_for_cuda()
-            self.cuda.draw_gradient_rect(x, y, w, h, top_color, bottom_color)
+            if self._acquire_for_cuda():
+                self.cuda.draw_gradient_rect(x, y, w, h, top_color, bottom_color)
         else:
-            self._acquire_for_vk()
-            self.vk.draw_gradient_rect(x, y, w, h, top_color, bottom_color)
+            if self._acquire_for_vk():
+                self.vk.draw_gradient_rect(x, y, w, h, top_color, bottom_color)
 
     me draw_text(x: i32, y: i32, text_val: text, color: u32, font_size: i32):
-        self._acquire_for_vk()
-        self.vk.draw_text(x, y, text_val, color, font_size)
+        if self._acquire_for_vk():
+            self.vk.draw_text(x, y, text_val, color, font_size)
 
     me draw_image(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
-        self._acquire_for_vk()
-        self.vk.draw_image(x, y, w, h, pixels)
+        if self._acquire_for_vk():
+            self.vk.draw_image(x, y, w, h, pixels)
 
     me draw_image_blend(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
-        self._acquire_for_vk()
-        self.vk.draw_image_blend(x, y, w, h, pixels)
+        if self._acquire_for_vk():
+            self.vk.draw_image_blend(x, y, w, h, pixels)
 
     me set_clip(x: i32, y: i32, w: i32, h: i32):
         self.clip_enabled = true
@@ -511,20 +638,26 @@ impl RenderBackend for CudaVulkanBackend:
         self.cuda.clear_mask()
 
     me submit_batch() -> bool:
+        # The drain already flushed the Vulkan batch through the status
+        # classifier; a second submit on the cleared batch would report a
+        # clean no-op and hide a failed flush.
         self._drain_for_readback()
-        self.vk.submit_batch()
 
     me present():
-        self._drain_for_readback()
-        self.vk.present()
+        val drained = self._drain_for_readback()
+        val _latched = self.end_frame_handoffs()
+        if drained:
+            self.vk.present()
 
     me read_pixels() -> [u32]:
-        self._drain_for_readback()
+        if not self._drain_for_readback():
+            return []
         self.vk.read_pixels()
 
     me read_pixels_with_source() -> Engine2DReadback:
-        self._drain_for_readback()
-        self.vk.read_pixels_with_source()
+        if not self._drain_for_readback():
+            return engine2d_readback([], "completion_unknown")
+        self._contract_readback(self.vk.read_pixels_with_source())
 
     fn width() -> i32: self.w
     fn height() -> i32: self.h
