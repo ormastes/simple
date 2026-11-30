@@ -18890,11 +18890,10 @@ int64_t rt_file_read_text_at_checked(int64_t path_value, int64_t offset, int64_t
     return result;
 }
 
-int64_t rt_file_write_text_at(int64_t path_value, int64_t offset_value, int64_t data_value) {
+int64_t rt_file_write_text_at(int64_t path_value, int64_t offset, int64_t data_value) {
     char* path = rt_core_string_to_cpath(path_value);
     uint64_t data_len = 0;
     const uint8_t* data = rt_core_string_bytes(data_value, &data_len);
-    int64_t offset = rt_core_is_int(offset_value) ? rt_core_as_int(offset_value) : offset_value;
     if (!path || !data || offset < 0) {
         if (path) free(path);
         return -1;
