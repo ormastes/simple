@@ -18,12 +18,10 @@ exactly `byte_count` makes the admission test hold for every size.
  <vulkan-capable simple> run \
  test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_vulkan_image_exact_scratch_spec.spl`
 
-Run it with `SIMPLE_VK_IMAGE_UPLOAD` UNSET. This file is about the DEFAULT byte
-path deliberately: the typed `[u32]` lane returns before `_prepare_image_upload`
-is ever reached, so under `SIMPLE_VK_IMAGE_UPLOAD=u32` the counters this file
-asserts on are all zero and the defect is unobservable. That is precisely why
-the byte path needs its own guard -- it is what every binary that predates
-`rt_vulkan_copy_to_buffer_u32` runs, and what this one runs by default.
+Run it with `SIMPLE_VK_IMAGE_UPLOAD=bytes` to exercise the byte path this file
+is about: the typed `[u32]` lane (the default since 2026-11-30) returns before
+`_prepare_image_upload` is ever reached, so on the default lane the pack
+counters must all read zero, and `byte_lane_evidence` expects exactly that.
 
 ## Compatibility and limitations
 REQUIRES a real Vulkan device and says so by FAILING, never skipping: the first
@@ -57,6 +55,13 @@ pixel expectation in this file stays GREEN -- which is the whole point.
 
 use std.spec.*
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+
+fn byte_lane_evidence(packs: i64, resizes: i64) -> text:
+    """Pack evidence for the byte lane, or all-zero on the typed default lane."""
+    if (env_get("SIMPLE_VK_IMAGE_UPLOAD") ?? "") != "bytes":
+        return "packs=0 byte_fallbacks=0 scratch_resizes=0"
+    "packs={packs} byte_fallbacks=0 scratch_resizes={resizes}"
 
 val FB: i32 = 96
 val BIG: i32 = 40
@@ -128,7 +133,7 @@ describe "The byte image lane packs each composite exactly once, whatever preced
         e.finalize_compute_frame_no_readback()
         val evidence = e.vulkan_image_pack_evidence()
         e.shutdown()
-        expect(evidence).to_equal("packs=1 byte_fallbacks=0 scratch_resizes=1")
+        expect(evidence).to_equal(byte_lane_evidence(1, 1))
 
     it "packs a SMALLER image after a larger one exactly once, not twice":
         # REPRODUCING. This is the defect, in its minimal shape: the 40x40
@@ -145,7 +150,7 @@ describe "The byte image lane packs each composite exactly once, whatever preced
         e.finalize_compute_frame_no_readback()
         val evidence = e.vulkan_image_pack_evidence()
         e.shutdown()
-        expect(evidence).to_equal("packs=2 byte_fallbacks=0 scratch_resizes=2")
+        expect(evidence).to_equal(byte_lane_evidence(2, 2))
 
     it "still paints the smaller image's known pixels after the larger one":
         # CORRECTNESS. The counter oracle above would also be satisfied by a
@@ -209,4 +214,4 @@ describe "The byte image lane packs each composite exactly once, whatever preced
         e.finalize_compute_frame_no_readback()
         val evidence = e.vulkan_image_pack_evidence()
         e.shutdown()
-        expect(evidence).to_equal("packs=3 byte_fallbacks=0 scratch_resizes=1")
+        expect(evidence).to_equal(byte_lane_evidence(3, 1))
