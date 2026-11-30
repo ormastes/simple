@@ -4,7 +4,8 @@
 # Parses the package manifest from SDN format.
 # Fields: name, version, description, author, license, dependencies.
 
-use std.sdn.{parse, SdnValue}
+use std.common.sdn.parser.{parse_config}
+use std.common.sdn.value.{SdnValue}
 use app.pkg.version.{SemVer, VersionConstraint}
 use std.io_runtime.{file_exists, file_read}
 
@@ -178,7 +179,7 @@ fn parse_deps_dict(value: SdnValue?) -> [Dependency]:
     var deps: [Dependency] = []
     val section = match value:
         Some(item): item
-        nil: return deps
+        _: return deps
     match section:
         case SdnValue.Dict(d):
             for (name, v) in d:
@@ -189,72 +190,37 @@ fn parse_deps_dict(value: SdnValue?) -> [Dependency]:
 
 
 # Parse package.sdn from source text
+fn _package_manifest_text(record: SdnValue, field: text) -> text?:
+    match record.get(field):
+        case Some(SdnValue.String(value)): Some(value)
+        case _: None
+
+fn _package_manifest_metadata(root: SdnValue, package: SdnValue, field: text, default: text) -> Result<text, text>:
+    val flat = _package_manifest_text(root, field)
+    match _package_manifest_text(package, field):
+        case Some(nested):
+            if (flat ?? nested) != nested:
+                return Err("Conflicting package.sdn values for '{field}'")
+            Ok(nested)
+        case _: Ok(flat ?? default)
+
 fn parse_manifest(source: text) -> Result<PackageManifest, text>:
-    val result = parse(source)
-    match result:
-        case Err(e):
-            return Err("Failed to parse package.sdn: {e}")
-        case Ok(root):
-            var name = ""
-            var version = "0.1.0"
-            var description = ""
-            var author = ""
-            var license = ""
-            var main_entry = "src/main.spl"
+    match parse_config(source):
+        case Err(e): Err("Failed to parse package.sdn: {e}")
+        case Ok(root): _bind_package_manifest(root)
 
-            # Extract package section
-            val pkg = root.get("package")
-            if val Some(pkg_val) = pkg:
-                val n = pkg_val.get("name")
-                if val Some(item) = n:
-                    match item:
-                        case SdnValue.String(s): name = s
-                        case _: pass
-
-                val v = pkg_val.get("version")
-                if val Some(item) = v:
-                    match item:
-                        case SdnValue.String(s): version = s
-                        case _: pass
-
-                val desc = pkg_val.get("description")
-                if val Some(item) = desc:
-                    match item:
-                        case SdnValue.String(s): description = s
-                        case _: pass
-
-                val auth = pkg_val.get("author")
-                if val Some(item) = auth:
-                    match item:
-                        case SdnValue.String(s): author = s
-                        case _: pass
-
-                val lic = pkg_val.get("license")
-                if val Some(item) = lic:
-                    match item:
-                        case SdnValue.String(s): license = s
-                        case _: pass
-
-                val main = pkg_val.get("main")
-                if val Some(item) = main:
-                    match item:
-                        case SdnValue.String(s): main_entry = s
-                        case _: pass
-
-            # Parse dependencies
-            val deps = parse_deps_dict(root.get("dependencies"))
-            val dev_deps = parse_deps_dict(root.get("dev_dependencies"))
-
-            Ok(PackageManifest(
-                name: name,
-                version: version,
-                description: description,
-                author: author,
-                license: license,
-                main_entry: main_entry,
-                dependencies: deps,
-                dev_dependencies: dev_deps
-            ))
+fn _bind_package_manifest(root: SdnValue) -> Result<PackageManifest, text>:
+    val package = root.get("package") ?? SdnValue.Null
+    val name = _package_manifest_metadata(root, package, "name", "")?
+    val version = _package_manifest_metadata(root, package, "version", "0.1.0")?
+    val description = _package_manifest_metadata(root, package, "description", "")?
+    val author = _package_manifest_metadata(root, package, "author", "")?
+    val license = _package_manifest_metadata(root, package, "license", "")?
+    val main_entry = _package_manifest_metadata(root, package, "main", "src/main.spl")?
+    val deps = parse_deps_dict(root.get("dependencies"))
+    val dev_deps = parse_deps_dict(root.get("dev_dependencies"))
+    Ok(PackageManifest(name: name, version: version, description: description, author: author, license: license,
+        main_entry: main_entry, dependencies: deps, dev_dependencies: dev_deps))
 
 
 # Parse package.sdn from file path

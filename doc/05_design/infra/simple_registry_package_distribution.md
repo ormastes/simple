@@ -288,6 +288,13 @@ integration or explicit provider credential. A publisher workflow token does not
 grant separate-registry writes: metadata PRs, restricted App or authorized
 submission credentials bridge the boundary.
 
+The public registry's `main` branch now requires one approving review and
+dismisses stale reviews. Force pushes and deletions are disabled. The owner
+retains the administrator merge path. The read-only intake workflow reports
+review evidence before namespace admission. A deployment branch and signing
+environment still need their own policies.
+[GitHub branch protection API](https://docs.github.com/en/rest/branches/branch-protection)
+
 Registration proves namespace/repository authority via authenticated provider
 evidence or challenge bound to registry/package/stable repo ID, key, nonce and
 expiry. Organizations need explicit publish permission. Publisher CI uploads
@@ -403,6 +410,14 @@ root, writes the descriptor and generated integrity table first, and
 publishes one new archive without replacing an existing file. The result
 includes its exact SHA-256 and byte length. This implementation has bounded
 buffers and uses USTAR regular members. Streaming and PAX remain rollout work.
+
+With `--release-sidecar`, the same pack command emits a canonical
+`simple-registry-release/1` record on stdout after archive creation. It
+binds the exact compressed bytes and repeats the descriptor's package
+identity, target and compatibility. The descriptor must declare a
+`dependencies` array. A dependency-free package declares `dependencies: []`.
+The output is the metadata for one packed variant. Registry admission
+still authenticates the publisher and verifies the offered bytes.
 
 Extraction rejects absolute/traversing/NUL/ambiguous paths, duplicate destinations,
 Windows devices/alternate streams/case collisions, escaping links, device/special

@@ -3,6 +3,7 @@ use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorPhas
 use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.pkg.archive_selection.{PackageArchiveCandidate, PackageReleaseArtifacts}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
 use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
 use std.common.sdn.value.{SdnValue}
@@ -13,6 +14,28 @@ pub struct PackageReleaseSidecarBinding:
     identity: PackageDescriptorIdentity
     sha256: text
     length: i64
+
+fn encode_packed_release_sidecar(identity: PackageDescriptorIdentity, descriptor: SdnValue,
+        sha256: text, length: i64) -> Result<text, text>:
+    if not sha256_lower_hex_valid(sha256) or length < 18:
+        return Err("Package release metadata requires the exact packed archive identity")
+    val dependencies = match descriptor.get("dependencies"):
+        case Some(SdnValue.Array(entries)): entries
+        case _: return Err("Release sidecar requires an explicit dependencies list in the archive descriptor")
+    for entry in dependencies:
+        if not entry.is_dict():
+            return Err("Release dependency declarations must be mappings")
+    val package = SdnValue.Dict({"registry": SdnValue.String(identity.registry), "name": SdnValue.String(identity.name),
+        "version": SdnValue.String(identity.version), "kind": SdnValue.String(identity.kind)})
+    val artifact = SdnValue.Dict({"sha256": SdnValue.String(sha256), "length": SdnValue.Int(length),
+        "artifact": _release_mapping(descriptor, "artifact")?, "platform": _release_mapping(descriptor, "platform")?,
+        "compatibility": _release_mapping(descriptor, "compatibility")?})
+    val record = SdnValue.Dict({"schema": SdnValue.String("simple-registry-release/1"), "package": package,
+        "dependencies": SdnValue.Array(dependencies), "artifacts": SdnValue.Array([artifact])})
+    val source = sdn_encode_canonical(record)
+    if source.byte_len() + 1 > PACKAGE_RELEASE_SIDECAR_MAX_BYTES:
+        return Err("Package release sidecar exceeds its byte limit")
+    Ok(source)
 
 pub fn decode_package_release_artifacts(data: [u8], binding: PackageReleaseSidecarBinding) -> Result<PackageReleaseArtifacts, text>:
     if binding.length <= 0 or binding.length > PACKAGE_RELEASE_SIDECAR_MAX_BYTES or data.len() != binding.length:

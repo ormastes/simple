@@ -1,24 +1,24 @@
 # Create, register, and install a Simple package
 
-The latest fresh-inventory candidate diagnostic timed out before assertions;
-see [execution blockers](../../../../../bug_report/package_manager_candidate_execution_2026_11_30.md).
-This companion remains authored, with no generated execution receipt.
+The SSpec runs have yet to produce a passing scenario receipt. See
+[execution blockers](../../../../../bug_report/package_manager_candidate_execution_2026_11_30.md).
+The native pack and inspection smoke is documented below.
 
-**Evidence status: AUTHORED_UNRUN.** This is an authored manual companion to
-[the executable SSpec](../../../../../../test/03_system/app/pkg/feature/package_manager_manual_spec.spl),
-not generated output or proof of a passing install. A qualified Simple runtime
-was unavailable; execution, capture, generation, and maintenance review are
-pending. One candidate-only `spipe-docgen --help` diagnostic expanded a
-2,069-file closure and was stopped after more than 34 seconds without help or
-generation. This is a startup defect, not a passing or failing spec result.
+**Evidence status ? execution attempted, scenario qualification pending.**
+This authored companion to [the executable SSpec](../../../../../../test/03_system/app/pkg/feature/package_manager_manual_spec.spl)
+includes shell commands and independently checked archive bytes. The SSpec
+interpreter child exited with status 1 and the result database lane also
+failed. Passing scenario receipts, generated output, and capture remain
+pending.
 
 ## Inspect a local archive
 
 Use `simple pkg inspect --archive <file.spk>` to list archive members without
 installing them. The executable scenario checks that `simple pkg --help`
 lists the command and that omitting the filename produces a diagnostic and
-exit status `1`. This scenario requires `SIMPLE_BINARY` to identify the
-self-hosted CLI under test.
+exit status `1`. A separate package-only preview can be selected with
+`SIMPLE_PACKAGE_CLI`. The SSpec runner keeps its full compiler path in
+`SIMPLE_BINARY`.
 
 ## Pack a declared payload
 
@@ -34,6 +34,20 @@ simple pkg pack --plan=/absolute/path/pack.sdn --payload-root=/absolute/path/pay
 Keep the returned SHA-256 and byte length with the archive. The output
 path must name a new `.spk`. The authored manual scenario packs a staged
 greeting library and inspects the result.
+
+Use `--release-sidecar` to print the release metadata for the packed
+variant. Declare `dependencies: []` in the descriptor for a
+dependency-free package. Capture the output as UTF-8 for publisher review.
+
+**Native pack smoke.** The Windows package-client preview packed the
+[published greeting source](https://github.com/ormastes/simple-package-greeting/tree/d1efbfa0e95d15ac1bcf3e49cabf5017619006c1).
+The archive was 570 bytes with SHA-256
+`f73b6c6be0bb518719edf82bc689b3cca5b05c36a442ea868f2b93760f5254c1`.
+An independent tar/gzip reader verified its members and payload digest.
+The same inputs produced the same bytes. The client listed the manifest,
+integrity table, and greeting file, then refused to replace the existing
+archive. This evidence comes from the shell smoke. The SSpec run and
+generated receipt have their own status above.
 
 ## Install an exact registry release
 

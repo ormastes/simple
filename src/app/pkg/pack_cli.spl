@@ -10,13 +10,20 @@ struct PackagePackArguments:
     root: text
     output: text
     target: text
+    release_sidecar: bool
 
 fn parse_package_pack_arguments(args: [text]) -> Result<PackagePackArguments, text>:
     var plan = ""
     var root = ""
     var output = ""
     var target = ""
+    var release_sidecar = false
     for arg in args:
+        if arg == "--release-sidecar":
+            if release_sidecar:
+                return Err("Duplicate package pack option: --release-sidecar")
+            release_sidecar = true
+            continue
         val equals = arg.index_of("=")
         if equals < 1 or equals + 1 >= arg.len():
             return Err("Package pack options require --name=value")
@@ -34,7 +41,7 @@ fn parse_package_pack_arguments(args: [text]) -> Result<PackagePackArguments, te
             return Err("Unknown or duplicate package pack option: {option}")
     if plan == "" or root == "" or output == "":
         return Err("Specify --plan=FILE, --payload-root=DIR and --output=FILE")
-    Ok(PackagePackArguments(plan: plan, root: root, output: output, target: target))
+    Ok(PackagePackArguments(plan: plan, root: root, output: output, target: target, release_sidecar: release_sidecar))
 
 fn run_package_pack_command(args: [text], as_json: bool) -> i64:
     val options = match parse_package_pack_arguments(args):
@@ -43,12 +50,17 @@ fn run_package_pack_command(args: [text], as_json: bool) -> i64:
             error("pkg", "pkg pack: {reason}")
             return 1
     val limits = PackageArchiveLimits(compressed_bytes: 16777216, expanded_bytes: 67108864, files: 8194)
-    val packed = match pack_package_archive(options.plan, options.root, options.output, options.target, limits):
+    if as_json and options.release_sidecar:
+        error("pkg", "pkg pack: --release-sidecar emits canonical SDN. Choose the default output mode.")
+        return 1
+    val packed = match pack_package_archive(options.plan, options.root, options.output, options.target, limits, options.release_sidecar):
         case Ok(value): value
         case Err(reason):
             error("pkg", "pkg pack: {reason}")
             return 1
-    if as_json:
+    if val sidecar = packed.release_sidecar:
+        print sidecar
+    elif as_json:
         print json_value_serialize(json_value_object_from([("status", JsonValue.Str("packed")),
             ("sha256", JsonValue.Str(packed.sha256)), ("length", JsonValue.Int(packed.length)), ("output", JsonValue.Str(packed.output))]))
     else:

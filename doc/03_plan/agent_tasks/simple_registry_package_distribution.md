@@ -13,7 +13,8 @@ Repository creation is separate from submodule integration, governance deploymen
 real installs, release qualification and performance completion. All acceptance
 items below are pending unless an exact execution receipt is subsequently linked.
 The modern `package_manager_manual_spec.spl` and matching manual are
-`AUTHORED_UNRUN`. Five authored core-API scenarios include cold/warm exact Git
+execution attempted without a passing scenario receipt. Five authored
+core-API scenarios include cold/warm exact Git
 replay; no always-failing registration scaffold remains. Development registration
 has an authored `register.spl`/CLI path: it reads the scoped identity from
 `package.sdn`, requires an explicit absolute development-registry descriptor, and
@@ -468,6 +469,17 @@ certificate. The Simple response diagnostic passed on Windows RC.71.
 The full package client build still needs a complete link closure for the
 older TLS stream imports. A focused native pack probe is configured to call
 the production pack command without those imports.
+
+The full Windows preview later linked using the real TLS stream owner as
+an explicit input to the older producer. The package executable SHA-256
+was `8b4d6d127c538f7ef727424987f9a087254771d5d270456b1c3ac9b857cc3537`.
+It created a 570-byte greeting archive from the staged publisher source
+with SHA-256
+`f73b6c6be0bb518719edf82bc689b3cca5b05c36a442ea868f2b93760f5254c1`.
+Independent tar/gzip inspection verified its members, modes and payload
+integrity. Repeated packing yielded the same bytes, and the CLI refused
+to replace them. The new `--release-sidecar` output is covered by a
+separate typed diagnostic and has yet to run in this native preview.
 
 ## Rollout and bounded verification
 

@@ -5,7 +5,7 @@ use app.pkg.archive_files.{publish_package_bytes_noreplace}
 use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.pkg.archive_paths.{validate_archive_path, validate_package_archive_paths}
 use app.pkg.register.{validate_registration_package, validate_registration_registry_id}
-use app.pkg.release_sidecar.{_decode_release_variant, _release_integer, _release_mapping, _release_text}
+use app.pkg.release_sidecar.{_decode_release_variant, _release_integer, _release_mapping, _release_text, encode_packed_release_sidecar}
 use app.pkg.version.{is_exact_package_semver}
 use std.common.archive.ustar.{UstarFile}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
@@ -29,15 +29,17 @@ struct PackagePackPlan:
     identity: PackageDescriptorIdentity
     variant: PackageDescriptorVariant
     descriptor: text
+    descriptor_record: SdnValue
     inputs: [PackagePackInput]
 
 struct PackedPackageArchive:
     sha256: text
     length: i64
     output: text
+    release_sidecar: text?
 
 fn pack_package_archive(plan_path: text, payload_root: text, output: text,
-        target: text, limits: PackageArchiveLimits) -> Result<PackedPackageArchive, text>:
+        target: text, limits: PackageArchiveLimits, emit_release_sidecar: bool) -> Result<PackedPackageArchive, text>:
     if not is_absolute_path(plan_path) or not is_absolute_path(payload_root) or not is_absolute_path(output):
         return Err("Package packing requires absolute plan, payload and output paths")
     if not dir_is_real_no_follow(payload_root):
@@ -54,9 +56,12 @@ fn pack_package_archive(plan_path: text, payload_root: text, output: text,
     val files = _read_package_pack_payload(plan, payload_root, limits.expanded_bytes)?
     val bytes = encode_package_archive(files, limits)?
     val digest = package_bytes_sha256(bytes)?
+    var sidecar: text? = None
+    if emit_release_sidecar:
+        sidecar = Some(encode_packed_release_sidecar(plan.identity, plan.descriptor_record, digest, bytes.len())?)
     if not publish_package_bytes_noreplace(parent, filename, bytes)?:
         return Err("The package output already exists")
-    Ok(PackedPackageArchive(sha256: digest, length: bytes.len(), output: output))
+    Ok(PackedPackageArchive(sha256: digest, length: bytes.len(), output: output, release_sidecar: sidecar))
 
 fn _decode_package_pack_plan(bytes: [u8], max_files: i64, target: text) -> Result<PackagePackPlan, text>:
     val limits = SdnStrictLimitsV1(max_source_bytes: PACKAGE_PACK_PLAN_LIMIT, max_depth: 16,
@@ -101,7 +106,7 @@ fn _bind_package_pack_plan(record: SdnValue, max_files: i64, target: text) -> Re
         inputs.push(PackagePackInput(path: path, mode: mode))
         paths.push(UstarFile(path: path, mode: mode, data: []))
     validate_package_archive_paths(paths)?
-    Ok(PackagePackPlan(identity: identity, variant: variant, descriptor: encoded, inputs: inputs))
+    Ok(PackagePackPlan(identity: identity, variant: variant, descriptor: encoded, descriptor_record: descriptor, inputs: inputs))
 
 fn _read_package_pack_payload(plan: PackagePackPlan, payload_root: text, max_bytes: i64) -> Result<[UstarFile], text>:
     val descriptor = text_to_bytes_linear(plan.descriptor)

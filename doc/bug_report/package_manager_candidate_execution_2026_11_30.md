@@ -356,3 +356,37 @@ absent from the RC.71 frozen SCV inventory. Opting into an unfrozen test
 scan then hit `SOURCE_ROOT_SELECTORS_MISSING`. The full-client diagnostic
 uses the tracked package entrypoint and supplies the newly listed runtime
 owner explicitly so the older producer can link it.
+
+That build linked and produced the Windows package client.
+`native-tls-closure.log` records 171 linked objects. The subsequent signed
+fixture attempt reached the normal `pkg install` command and reported
+`Only compiler installs specify --phase, and compiler installs require it`
+for a library with no phase. The candidate's native evaluation of the
+combined optional-presence comparison did not match the required parser
+behavior. The source now checks the numeric phase argument before
+constructing the optional compiler phase. A rebuilt client must rerun
+the signed install on this path.
+
+Native replay of the public greeting registration also found that
+`parse_manifest` ignored top-level metadata in `package.sdn`. It handed
+registration an empty package name even though the manifest declared
+`@ormastes/greeting`. The parser now reads both supported layouts
+through the same SDN tree and rejects conflicting values.
+
+For manual execution, setting `SIMPLE_BINARY` to the package-only binary
+also selected it as the SSpec child runner. The run stopped before
+scenarios because the spec lacked `@cover`. The spec now declares its
+coverage target and selects shell package commands with
+`SIMPLE_PACKAGE_CLI`, leaving `SIMPLE_BINARY` for the full compiler.
+With an explicit 120-second budget the corrected runner reported child
+exit status 1 after 84 seconds. Its separate result database lane also
+failed in `test_db_lane_main.spl` with `invalid operands for <=`.
+The explicit-budget run is recorded in `manual-sspec-120s-native-cli.log`.
+The failure produced zero passing scenarios.
+
+The candidate interpreter initially resolved the manifest's generic SDN
+`parse` call to a SemVer method. Using the named SDN configuration parser
+keeps the existing grammar and selects its owner explicitly. A separate
+`parse_untrusted` experiment reached the SDN owner, then hit the
+candidate's text-to-bytes failure in the depth scanner. The native
+rebuild exercises the authored registration path through the real parser.
