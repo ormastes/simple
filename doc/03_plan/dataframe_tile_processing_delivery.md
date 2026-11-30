@@ -133,6 +133,8 @@ Qualify the canonical read before enabling optional import. A compile receipt or
 
 The [native Arrow slice receipt](evidence/processing_arrow_primitive_slice_cpu_native_2026-11-30.sdn) verifies the owned fixed-width reader candidate on CPU. It crosses a validity byte, applies a distinct ancestor offset, preserves stable optional U32 join ordinals and feeds present binary16 words into the canonical SelectionTile calculation. Invalid ranges, missing or inconsistent validity, and masked Tile data are refused. Arrow schema and stream adaptation and SOSIX device import remain open.
 
+The [native Arrow schema receipt](evidence/processing_arrow_record_schema_cpu_native_2026-11-30.sdn) binds copied named Struct metadata to optional U32 and the existing non-nullable SelectionTile input. The fixture exercises different column offsets and schema order, parent validity, ambiguous names, missing and mistyped fields, dictionary refusal, and nullable or invalid values. Foreign stream acquisition, ownership and device import still need qualification.
+
 ### Typed DataFrame parity cases
 
 In the DF-01–12 matrix, feed ordered left keys `[Some(7), None, Some(7), Some(9)]` and right keys `[Some(7), None, Some(7), Some(8)]`. With the standard optional-key policy, require inner pairs `(0,0), (0,2), (1,1), (2,0), (2,2)` in that order. Full join appends `(3,None)` and `(None,3)`. Semi returns left ordinals `[0,1,2]` and anti returns `[3]`. With explicit missing-key exclusion, the two absent keys never form a pair. Assert full output rows and schema, including absent sides of outer joins.
@@ -288,6 +290,8 @@ Use a separate strict Tile row-prefix device program under the existing Tile ses
 Each lane scans one nominal row, writes an absent sentinel at holes and padded positions, and resumes the running sum at the next participating lane. Verify ascending-column FP32 rounding, first-seed signed zero and canonical NaN against the reference. An all-masked positive area still completes the native operation and returns its full shape. Account for four physical bytes and five logical bytes per nominal position. Keep CPU and Hybrid Host results at zero physical readback.
 
 The [software Vulkan row-prefix receipt](evidence/vulkan_tile_row_prefix_shader_2026-11-30.sdn) verifies eight bit-exact valid cases and ten malformed packets that left storage untouched. The check covers signed zero, ordered carry, mask holes, canonical NaN and packet bounds. Configured physical qualification remains open.
+
+The [Tile extrema receipt](evidence/processing_tile_extrema_cpu_native_2026-11-30.sdn) verifies that finite minima, maxima and prefix maxima are exact binary16 widenings. Ordered sums preserve full binary32. The [Vulkan prefix admission receipt](evidence/processing_vulkan_prefix_admission_static_2026-11-30.sdn) verifies that both SPIR-V 1.5 modules require usable Vulkan 1.2 and that Sum alone requires FP32 controls. The preparation route checks the actual workgroup, dispatch, push-constant and storage limits before pipeline creation. Configured device parity remains open.
 
 ## Qualification records and nonfunctional measures
 
