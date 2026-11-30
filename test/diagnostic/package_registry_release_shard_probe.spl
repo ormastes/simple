@@ -1,12 +1,36 @@
 use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
 use app.pkg.registry_release_shard.{PackageReleaseShardTrust, verify_package_release_shard, _bind_release_shard_reference}
+use app.pkg.registry_snapshot.{PackageShardRequest, PackageSnapshotTrust, verify_package_snapshot, _bind_package_snapshot}
 use std.common.sdn.value.{SdnValue}
 
 fn main() -> i64:
     val identity = PackageDescriptorIdentity(registry: "simple.official", name: "@alice/editor", version: "1.2.0", kind: "app")
     val digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    val trust = PackageReleaseShardTrust(registry: identity.registry, shard: "a0", expected_sha256: digest,
-        public_key: [], minimum_generation: 8, previous_sha256: Some(digest), minimum_policy_revision: 3, now_unix_seconds: 100)
+    val parent_trust = PackageSnapshotTrust(registry: identity.registry, snapshot_key: [], release_shard_key: [],
+        now_unix_seconds: 100, minimum_generation: 8, previous_sha256: Some(digest), minimum_policy_revision: 3)
+    val request = PackageShardRequest(shard: "a0", minimum_generation: 8, previous_sha256: Some(digest))
+    match verify_package_snapshot([97u8], [], parent_trust, request):
+        case Ok(_):
+            print "FAIL accepted an unsigned registry snapshot"
+            return 1
+        case Err(reason):
+            if not reason.contains("scoped Ed25519 keys"):
+                print "FAIL unexpected unsigned snapshot verdict: {reason}"
+                return 1
+    val snapshot = SdnValue.Dict({"schema": SdnValue.String("simple-registry-snapshot/1"),
+        "registry": SdnValue.String(identity.registry), "generation": SdnValue.Int(8), "policy_revision": SdnValue.Int(3),
+        "issued_unix_seconds": SdnValue.Int(80), "expires_unix_seconds": SdnValue.Int(125),
+        "shards": SdnValue.Dict({"a0": SdnValue.String(digest)}),
+        "policy": SdnValue.Dict({"length": SdnValue.Int(700), "sha256": SdnValue.String(digest)})})
+    val reference = match _bind_package_snapshot(snapshot, digest, parent_trust, request):
+        case Ok(parsed): parsed
+        case Err(reason):
+            print "FAIL rejected matched snapshot fields: {reason}"
+            return 1
+    if reference.shard.expected_sha256 != digest or reference.policy_sha256 != digest or reference.policy_length != 700:
+        print "FAIL snapshot reference changed the policy or shard binding"
+        return 1
+    val trust = reference.shard
     match verify_package_release_shard([97u8], [], trust, identity):
         case Ok(_):
             print "FAIL accepted an unsigned release shard"
@@ -36,10 +60,58 @@ fn main() -> i64:
     val different_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     if not _expect_shard_refusal(accepted, different_digest, trust, identity, "changes bytes"):
         return 1
-    if not _expect_shard_refusal(_probe_release_shard(9, 3, 120, [release, release]), digest, trust, identity, "multiple references"):
+    if not _expect_shard_refusal(_probe_release_shard(8, 3, 120, [release, release]), digest, trust, identity, "multiple references"):
         return 1
-    print "PASS unsigned shard refusal and release binding, expiry, rollback and equivocation field checks"
+    if not _expect_shard_refusal(_probe_release_shard(8, 4, 120, [release]), digest, trust, identity, "parent snapshot"):
+        return 1
+    print "PASS unsigned snapshot and shard refusal, trust binding, expiry, rollback and equivocation field checks"
+    if not _probe_independently_signed_snapshot():
+        return 1
     0
+
+fn _probe_independently_signed_snapshot() -> bool:
+    # OpenSSL Ed25519 over these exact ASCII bytes, with the public RFC test seed.
+    val digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    val source = "{{schema: \"simple-registry-snapshot/1\", registry: \"simple.official\", generation: 8, policy_revision: 3, issued_unix_seconds: 80, expires_unix_seconds: 125, shards: {{a0: \"{digest}\"}}, policy: {{length: 700, sha256: \"{digest}\"}}}}"
+    val key = _probe_hex_bytes("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    val signature = _probe_hex_bytes("d465e16a9c513d10661bd33abcdd1d8f18210a042b7af91ed3e265191fa72fc4d9d3518b375b8ccf72ae3b39379aa88e1ee7f47e74a7a1b22a9776f02b39d608")
+    var data: [u8] = []
+    var index = 0
+    while index < source.byte_len():
+        data.push(source.byte_at(index) as u8)
+        index = index + 1
+    val trust = PackageSnapshotTrust(registry: "simple.official", snapshot_key: key, release_shard_key: key,
+        now_unix_seconds: 100, minimum_generation: 0, previous_sha256: None, minimum_policy_revision: 0)
+    val request = PackageShardRequest(shard: "a0", minimum_generation: 0, previous_sha256: None)
+    match verify_package_snapshot(data, signature, trust, request):
+        case Err(reason):
+            print "FAIL independently signed snapshot: {reason}"
+            return false
+        case Ok(snapshot):
+            if snapshot.sha256 != "c87bfb0b53f6d97eb1557d2c960afe2a026c9f0149db462ee3c07f320ace7ae0" or snapshot.shard.expected_sha256 != digest:
+                print "FAIL signed snapshot returned the wrong binding"
+                return false
+    data.push(10u8)
+    match verify_package_snapshot(data, signature, trust, request):
+        case Err(reason):
+            if reason == "Package registry snapshot signature is invalid":
+                print "PASS independent snapshot signature and single-byte tamper refusal"
+                return true
+            print "FAIL unexpected signed-byte tamper verdict: {reason}"
+        case Ok(_): print "FAIL accepted modified signed snapshot bytes"
+    false
+
+fn _probe_hex_bytes(hex: text) -> [u8]:
+    var bytes: [u8] = []
+    var index = 0
+    while index < hex.byte_len():
+        val high = hex.byte_at(index)
+        val low = hex.byte_at(index + 1)
+        val upper = if high <= 57: high - 48 else: high - 87
+        val lower = if low <= 57: low - 48 else: low - 87
+        bytes.push((upper * 16 + lower) as u8)
+        index = index + 2
+    bytes
 
 fn _probe_release_shard(generation: i64, policy: i64, expires: i64, releases: [SdnValue]) -> SdnValue:
     SdnValue.Dict({"schema": SdnValue.String("simple-registry-release-shard/1"), "registry": SdnValue.String("simple.official"),

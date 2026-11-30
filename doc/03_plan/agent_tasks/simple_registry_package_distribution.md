@@ -157,8 +157,13 @@ The release-shard reader now requires a delegated Ed25519 signature and the
 digest bound by the parent snapshot before it returns a sidecar reference. The
 rc.71 probe passed unsigned-input refusal and decoded-field cases for expiry,
 metadata/policy rollback, same-generation byte changes, and duplicate release
-references. Positive signed-byte execution, authentication of the parent
-snapshot, durable revision state, and applicable moderation remain open.
+references. The parent snapshot verifier now uses its own configured key and
+binds the selected shard digest and the mandatory policy's digest and length.
+The fixture passed the decoded parent-to-shard binding and mismatched policy
+revision refusal. OpenSSL verified the independent signed-byte fixture. The
+rc.71 Simple runner reported its Ed25519 provider unavailable through the
+checked wrapper, leaving successful signed-byte execution, durable revision
+state, and applicable moderation open.
 
 The writer now generates `metadata/integrity.sdn` from the payload, and staging
 requires the exact same member set and per-file SHA-256 digests before writing

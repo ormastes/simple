@@ -169,8 +169,13 @@ policy floor, and clock. The `simple-registry-release-shard/1` document carries
 `expires_unix_seconds`, and up to 512 `releases`. Each release binds its `package`
 identity to the sidecar `sha256` and byte `length`. The reader refuses stale
 revisions, changed bytes at the accepted generation, expired documents, and
-duplicate references to the requested release. Parent authentication, durable
-revision recording, and mandatory policy evaluation are separate gates.
+duplicate references to the requested release. The parent
+`simple-registry-snapshot/1` document uses a separately configured snapshot key.
+It carries the registry identity, generation, policy revision, issued and expiry
+times, a `shards` mapping of IDs to SHA-256 digests, and a `policy` mapping with
+SHA-256 and length. The child repeats the same generation and policy revision
+and expires within the parent window. Durable revision recording, key rotation,
+and mandatory policy evaluation remain separate gates.
 
 Public read resources are bounded HTTPS GETs: small descriptor, authenticated
 trust/snapshot, sparse version shards, complete dependency/target sidecars,
