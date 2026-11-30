@@ -107,15 +107,13 @@ with a missing-provider negative case. Save the link inputs and PE imports
 to establish that the host backend is linked into the CLI and that selected
 non-host backends are supplied by their DLLs.
 
-The release tree currently has no `src/plugins/backend_*/provider_entry.spl`
-entries, which are the inputs the unified SHS runner discovers. The existing
-Windows C backend DLL loads through the OS but lacks the compiler loader's
-`simple_backend_plugin_v1` export. The generic ABI shim exports that symbol
-and advertises no compile roles. Wire each selected backend to its actual
-compile operations through the existing plugin ABI and build owner, then
-require DLL production during Phase 4. Qualify a supported compile request
-through the resulting provider, as well as rejection of the legacy DLL
-without the ABI entry.
+The initial Windows C backend DLL loaded through the OS but lacked the compiler
+loader's `simple_backend_plugin_v1` export. The generic ABI shim supplied the
+symbol without compile roles. The release now has provider entry sources for C,
+CUDA, HIP, Lean, Lua, OpenCL, VHDL, Vulkan and Wasm. Phase 4 still needs to build
+those DLLs with the qualified Phase 3b compiler and exercise each backend through
+the native loader. Keep the legacy DLL as a negative case for the missing ABI
+entry. [Provider wiring](https://github.com/ormastes/simple/pull/12781)
 
 For P3, require capture from the actual debug compiler on a known compilation
 path. Record the executable hash, capture provider and a nonzero set of
@@ -250,17 +248,35 @@ compiled the patched module and emitted a COFF archive. The post-merge
 MinGW run at `11975518236cd7a284e83dbfdc26397ca1fff815` was dispatched
 for end-to-end verification of that route. [Merged LLVM fix](https://github.com/ormastes/simple/pull/12995) · [Post-merge build](https://github.com/ormastes/simple/actions/runs/46362532252)
 
-The worker wait fix in PR #12990 is independent. Its rebased patch at
-`6cd973c16aa189daff089cbd398e2fd2a0a3b172` passed the 16 push gates. Fable
-cleared the code subject to the hosted structural check, the Linux shard
-worker spec and native ledger smoke, and the Windows shard worker spec.
-[Worker wait PR](https://github.com/ormastes/simple/pull/12990)
+The worker wait patch reached `release/1.0.0` through PR #12963, merged as
+`b1e6501e2bcff0a9c00afb6b73dbcdf206f03d79`. Its three worker files match the
+Fable-reviewed patch in the superseded PR #12990. The follow-up for the merged
+LLVM staging path has an exact-head Fable review and still requires runtime
+verification. [Worker wait merge](https://github.com/ormastes/simple/pull/12963)
+[Superseded worker wait PR](https://github.com/ormastes/simple/pull/12990)
+[LLVM staging follow-up](https://github.com/ormastes/simple/pull/13098)
 
-For the prepared Phase 2 handoff, require its linked executable and native
-Hello receipt at the pinned revision before starting host-static Windows
-Phase 3 in debug mode. The canonical `--p2-bin` input also accepts a
-compatible later phase. Record that producer's immutable lineage and a
-native Hello built and run with that producer. Qualify both new Phase 3
-images with native XRay evidence before using Phase 3b to build Phase 4.
+### Qualified MinGW Phase 2 producer
+
+The post-merge Windows MinGW and Linux x86-64 Stage 2 jobs passed at
+`11975518236cd7a284e83dbfdc26397ca1fff815`. The Linux Stage 2 smoke job also
+passed. The Windows x64 compiler from artifact `15355865697` has SHA-256
+`06b5b69aa36923a66e7d27f4ce7a2a9d8783c763f432d0da94dd2130039698b6`.
+The compiler linked a native Windows x64 Hello executable from the matching
+checkout. A Windows Job Object captured exit `0` and stdout `phase-ladder-2-ok`.
+The Hello executable SHA-256 is
+`b64ea62f1aeaa95b7daa9aa296e926c596fd2c15f914b6499cb23593f1ae053b` and the
+captured output SHA-256 is
+`8c1d9064c7f6812fdc1c07a1a26451cd42bfe9665018017b9658663782446055`.
+[Windows MinGW Stage 2](https://github.com/ormastes/simple/actions/runs/46362532252/job/141671297673)
+[Linux Stage 2 smoke](https://github.com/ormastes/simple/actions/runs/46362532252/job/141695997354)
+
+The host-only Windows MSVC Phase 3a debug invocation admitted this producer and
+selected 1,709 source files. Under a 16 GiB process-tree cap, memory admission
+could not fit a MIR worker alongside the coordinator. Both Phase 3 images still
+need native Hello and XRay proof before Phase 3b can build Phase 4.
+For any replacement producer, record its immutable lineage and native Hello
+receipt. The canonical `--p2-bin` input also accepts a compatible later
+phase.
 Phase 4 qualification also requires the provider DLL inventory and native
 loader admission for each backend.
