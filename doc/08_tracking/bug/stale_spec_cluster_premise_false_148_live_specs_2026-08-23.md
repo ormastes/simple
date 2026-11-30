@@ -148,3 +148,49 @@ Re-verified **OPEN** on `origin/release/1.0.0` (Linux aarch64):
     - `simpleos_forbidden_allocator_symbols_from_names`: 0 matches in `src/` and `test/`.
     - `resolve_flat_methods`: 0 matches in `src/` (tracked separately in `doc/08_tracking/bug/undeclared_imported_symbols_census.md`); `test/01_unit/compiler/semantics/flat_imported_method_resolution_spec.spl --mode=interpreter` fails `1 total, 0 passed, 1 failed` (`semantic: function \`resolve_flat_methods\` not found`).
 - **Blocker:** The 148-row cluster tables (`B-spec-api-drift` / `B-spec-source-text-drift`) from the 2026-08-23 triage brief are not committed anywhere in the repository (`rg` finds zero occurrences outside `simple_hardening_plan_2026-08-21.md` and this doc), so the full 148-row re-triage cannot be re-executed from in-tree artifacts. Kept `open`.
+
+## Update 2026-11-30 — lane p3-z3 (Windows): symbol-derived 30-spec batch, 2 fixed, causes for the rest
+
+The 148-row table is still not in-tree, so this lane built the batch from the symbols this record names. It ran
+`git grep -l -e ptx_mir_kind_to_primitive -e first_unemitted_call_destination -e sffi_in_verified_error
+-e ffi_in_verified_error -e header_target -e translate_terminator -e "TreeSitter."` over
+`test/01_unit test/02_integration test/03_system`, which matched **30 specs**. Each was run once in sequence:
+`SIMPLE_LIB=<worktree>/src C:/dev/keep/seeds/simple-local-20261127l.exe test <spec> --mode=interpreter`
+(base `c307391b76f`).
+
+**26/30 green at tip with no change.** That confirms the premise refutation: these APIs are alive and reachable.
+
+**Fixed (2):**
+- `test/01_unit/compiler/parser/treesitter_visibility_spec.spl` 1/2 -> **2/2**. This was a real product defect.
+  `pri` is a contextual identifier, and no lexer emits `TokenKind.KwPri`. `TreeSitter.parse_visibility` only matched
+  `KwPri`, so `pri fn local_fn()` was dropped from the outline entirely: a probe showed `only-pri functions=0`. The
+  example then indexed `functions[1]` out of bounds. `parse_top_level_item`
+  (`src/compiler/10.frontend/treesitter/outline.spl`) now consumes an identifier `pri` as the private modifier, the
+  same way the module-item parser does (`enum_module_body.spl:914`). Regression check after the change: the
+  treesitter suite is unchanged-green (`treesitter_spec` 11/11, `treesitter_parser_spec` 3/3,
+  `treesitter_tree_real_spec` 5/5, `parser_outline_spec` 1/1, `usage/treesitter_parser_spec` 13/13,
+  `usage/treesitter_tree_spec` 14/14).
+- `test/01_unit/compiler/backend/wasm_mir_to_wat_spec.spl` 47/48 -> **48/48**. This was spec drift. The DecisionProbe
+  example built `MirInstKind.DecisionProbe` with 10 payload values (`payload arity mismatch: expected 6, got 10`), but
+  the variant (`mir_instruction_kinds.spl:116`), its JSON codec, the portable decoder and the coverage admission all
+  carry 6. The constructor now uses the 6-field shape. The assertions on the `unlowered DecisionProbe` WAT text are unchanged.
+
+**Still red, with precise causes (not fixed):**
+- `test/01_unit/compiler/driver/bootstrap_mir_to_llvm_owner_mutation_source_spec.spl` 12/21 is the
+  `B-spec-source-text-drift` shape. It pins source text that a refactor removed: `translator.select_bootstrap_module(`
+  and `me select_bootstrap_module` now occur nowhere in `src/`, and `driver_bootstrap.spl` has none of the three pinned
+  call strings. Re-pinning requires the owner of the bootstrap MIR->LLVM path to say what the invariant now is.
+- `test/03_system/feature/usage/treesitter_error_recovery_spec.spl` 13/15: the two doc-comment examples. A probe shows:
+  - `## doc` lines never reach the outline: `doc_comment` is empty for both functions and structs.
+  - `FunctionOutline.has_doc_comment` (built as `doc.?` in `outline_decls.spl:216`) reads back as an error/nil value
+    under the interpreter rather than `false`.
+
+  The doc-comment capture path in `TreeSitter.advance` (which accumulates `Ident` tokens starting with `##`)
+  apparently never sees those tokens from the core lexer. Not fixed in this lane.
+- `test/01_unit/compiler/semantics/flat_imported_method_resolution_spec.spl` 0/1: `resolve_flat_methods` does not
+  exist in `src/`. As a probe only (reverted, not committed), a thin wrapper over `MethodResolver.resolve_function` got
+  past the missing-name error. The example then failed `expected 4 to equal 0` on its first count assertion, and every
+  owner resolution came back empty. The spec asserts a flat entry-closure owner-resolution feature that is not delivered.
+  Owner decision: implement it or retire the spec.
+
+Status: **open**. The full 148-row re-triage still needs the original table.
