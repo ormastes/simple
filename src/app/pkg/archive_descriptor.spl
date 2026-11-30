@@ -10,7 +10,25 @@ pub struct PackageDescriptorIdentity:
     version: text
     kind: text
 
-pub fn validate_package_archive_descriptor(files: [UstarFile], expected: PackageDescriptorIdentity) -> Result<(), text>:
+pub struct PackageDescriptorPhase:
+    schema: text
+    number: i64
+
+pub struct PackageDescriptorVariant:
+    role: text
+    host: text
+    profile: text
+    package_epoch: i64
+    cpu_baseline: text?
+    libc: text?
+    minimum_libc: text?
+    compiler_abi: i64?
+    runtime_abi: i64?
+    plugin_abi: i64?
+    phase: PackageDescriptorPhase?
+
+pub fn validate_package_archive_descriptor(files: [UstarFile], expected: PackageDescriptorIdentity,
+        variant: PackageDescriptorVariant) -> Result<(), text>:
     if files.len() == 0 or files[0].path != "metadata/package.sdn":
         return Err("Package archive must begin with metadata/package.sdn")
     val limits = SdnStrictLimitsV1(max_source_bytes: 65536, max_depth: 16, max_nodes: 4096,
@@ -18,7 +36,8 @@ pub fn validate_package_archive_descriptor(files: [UstarFile], expected: Package
     val descriptor = match sdn_parse_strict_bytes_v1(files[0].data, limits):
         case Ok(document): document.value
         case Err(issue): return Err("Invalid package descriptor ({issue.code}) at line {issue.line}: {issue.message}")
-    _validate_package_descriptor_identity(descriptor, expected)
+    _validate_package_descriptor_identity(descriptor, expected)?
+    _validate_package_descriptor_variant(descriptor, expected.kind, variant)
 
 fn _validate_package_descriptor_identity(descriptor: SdnValue, expected: PackageDescriptorIdentity) -> Result<(), text>:
     val package = _descriptor_group(descriptor, "package")?
@@ -31,6 +50,34 @@ fn _validate_package_descriptor_identity(descriptor: SdnValue, expected: Package
     _descriptor_field(archive, "archive", "format", "simple-spk-archive/1")?
     _descriptor_field(archive, "archive", "container", "tar")?
     _descriptor_field(archive, "archive", "compression", "gzip")
+
+fn _validate_package_descriptor_variant(descriptor: SdnValue, kind: text, expected: PackageDescriptorVariant) -> Result<(), text>:
+    val artifact = _descriptor_group(descriptor, "artifact")?
+    _descriptor_field(artifact, "artifact", "role", expected.role)?
+    match expected.phase:
+        case Some(phase):
+            if phase.number < 1 or phase.number > 4:
+                return Err("Selected package variant has an invalid compiler phase")
+            _descriptor_field(artifact, "artifact", "phase_schema", phase.schema)?
+            _descriptor_number(artifact, "artifact", "phase", Some(phase.number))?
+        case None:
+            if kind == "compiler":
+                return Err("Selected compiler variant requires a phase schema and number")
+            _descriptor_absent(artifact, "artifact", "phase_schema")?
+            _descriptor_absent(artifact, "artifact", "phase")?
+    val platform = _descriptor_group(descriptor, "platform")?
+    _descriptor_field(platform, "platform", "host", expected.host)?
+    _descriptor_field(platform, "platform", "profile", expected.profile)?
+    _descriptor_optional_field(platform, "platform", "cpu_baseline", expected.cpu_baseline)?
+    _descriptor_optional_field(platform, "platform", "libc", expected.libc)?
+    if expected.minimum_libc.? and not expected.libc.?:
+        return Err("Selected package variant requires libc for a minimum libc version")
+    _descriptor_optional_field(platform, "platform", "minimum_libc", expected.minimum_libc)?
+    val compatibility = _descriptor_group(descriptor, "compatibility")?
+    _descriptor_number(compatibility, "compatibility", "package_epoch", Some(expected.package_epoch))?
+    _descriptor_number(compatibility, "compatibility", "compiler_abi", expected.compiler_abi)?
+    _descriptor_number(compatibility, "compatibility", "runtime_abi", expected.runtime_abi)?
+    _descriptor_number(compatibility, "compatibility", "plugin_abi", expected.plugin_abi)
 
 fn _descriptor_group(descriptor: SdnValue, group: text) -> Result<SdnValue, text>:
     match descriptor.get(group):
@@ -53,3 +100,26 @@ fn _descriptor_field(mapping: SdnValue, group: text, key: text, expected: text) 
                 case None: ()
         case None: ()
     Err("Package descriptor requires a text value for '{group}.{key}'")
+
+fn _descriptor_absent(mapping: SdnValue, group: text, key: text) -> Result<(), text>:
+    if mapping.get(key).?:
+        return Err("Package descriptor '{group}.{key}' is absent from the selected variant")
+    Ok(())
+
+fn _descriptor_optional_field(mapping: SdnValue, group: text, key: text, expected: text?) -> Result<(), text>:
+    match expected:
+        case Some(value): _descriptor_field(mapping, group, key, value)
+        case None: _descriptor_absent(mapping, group, key)
+
+fn _descriptor_number(mapping: SdnValue, group: text, key: text, expected: i64?) -> Result<(), text>:
+    match expected:
+        case None: _descriptor_absent(mapping, group, key)
+        case Some(number):
+            if number < 0:
+                return Err("Selected package descriptor '{group}.{key}' requires a nonnegative integer")
+            match mapping.get(key):
+                case Some(SdnValue.Int(actual)):
+                    if actual == number:
+                        return Ok(())
+                    Err("Package descriptor '{group}.{key}' differs from the selected variant")
+                case _: Err("Package descriptor requires an integer for '{group}.{key}'")

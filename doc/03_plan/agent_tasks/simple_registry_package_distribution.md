@@ -128,6 +128,14 @@ owners and has regression specs for exact multibyte output and an out-of-range
 integer. Those cases and parser-backed success and duplicate-key refusal need
 a rebuilt producer for execution evidence.
 
+The descriptor boundary now binds the selected role, host triple, profile,
+package epoch, declared CPU/libc baseline, optional compiler/runtime/plugin
+ABIs, and compiler phase schema and number. A compiler variant needs an
+explicit phase. The Windows rc.71 probe passed the decoded-field cases for
+MSVC versus GNU, compiler ABI changes, and Phase 3 versus Phase 4. The byte
+fixture still stops at the previously isolated UTF-8 conversion provider.
+Host compatibility calculation and registry-side variant selection remain open.
+
 The writer now generates `metadata/integrity.sdn` from the payload, and staging
 requires the exact same member set and per-file SHA-256 digests before writing
 files. The writer uses the SDN serializer's UTF-8 key ordering to sort payload
