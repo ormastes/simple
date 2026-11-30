@@ -1,6 +1,6 @@
 # Bug: compare app `--suite events` aborts under JIT in `BrowserSession.open_html` (2026-11-30)
 
-Status: fixed 2026-12-01 in the same lane (root cause below). Found in lane `work/gpu-w5-chrome-20261130` on base
+Status: FIXED (2026-12-01 in PR #13149, root cause below). Found in lane `work/gpu-w5-chrome-20261130` on base
 `origin/release/1.0.0` a6264450956.
 
 ## Symptom
