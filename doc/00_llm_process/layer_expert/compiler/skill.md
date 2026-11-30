@@ -188,3 +188,23 @@ or payload variants still fail with "not a call-site constant". The
 pure-Simple compiler has no such rejection. Specs:
 `hir/lower/tests/const_default_callsite_tests.rs`,
 `test/01_unit/compiler/default_param_enum_variant_fill_spec.spl`.
+
+## 2026-11-29 - function cold-attribute record (container plan P8)
+
+`HirFunction` and `MirFunction` no longer carry `has_export_attr`/`export_attr`,
+`has_driver_manifest_attr`/`driver_manifest_attr`, `has_vhdl_metadata`/`vhdl_metadata`
+or `verification_contract`. They carry ONE trailing field
+`cold: FunctionColdAttrsV1?` (struct in `20.hir/hir_definitions.spl`), None for
+ordinary functions. Build, update and read it only through
+`src/compiler/20.hir/function_cold_attrs_v1.spl`:
+`function_cold_attrs_v1(...)` (None when all absent), `cold_with_*_v1`,
+`cold_has_*_v1` / `cold_*_v1` (absent reads as the shared default), and
+`cold_for_mir_v1` (drops export; MIR keeps `is_export_c`/`export_name`).
+- Never name `cold:` in a partial named construction on the seed path; assign
+  `x.cold = ...` after construction (positional-fill hazard).
+- HIR VHDL presence = `is_hardware` (`cold_hir_vhdl_metadata_v1`).
+- HIR codec v25 / canonical v15; `RUNTIME_STD_MIR_FIELD_SET_V1` lists `cold`.
+- `HirClass` still has its own `has_export_attr`/`export_attr` (out of scope).
+- Source `@driver(...)` on a function does not reach HIR on the
+  `parse_full_frontend` path (true before P8 too); tests attach drivers via
+  `cold_with_driver_manifest_attr_v1`.

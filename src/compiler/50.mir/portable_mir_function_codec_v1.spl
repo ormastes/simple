@@ -3,6 +3,8 @@ use compiler.common.attributes.{DriverManifestAttr}
 use compiler.hir.hir_types.{HirType, SymbolId}
 use compiler.mir.mir_enum_semantic_types.{MirEnumMatchSemanticV1}
 use compiler.mir.mir_instruction_graph.{MirBlock, MirFunction}
+use compiler.hir.function_cold_attrs_v1.{function_cold_attrs_v1, cold_has_driver_manifest_attr_v1, cold_driver_manifest_attr_v1,
+    cold_has_vhdl_metadata_v1, cold_vhdl_metadata_v1, cold_verification_contract_v1}
 use compiler.mir.mir_instruction_support.{BlockId}
 use compiler.mir.mir_types.{LayoutPhase, MirLocal}
 use compiler.mir.portable_mir_block_codec_v1.{portable_mir_block_decode_v1, portable_mir_block_encode_v1}
@@ -130,8 +132,8 @@ fn portable_mir_enum_matches_decode_v1(value: SdnValue) -> Result<[MirEnumMatchS
     Ok(values)
 
 pub fn portable_mir_function_encode_v1(function: MirFunction) -> Result<SdnValue, text>:
-    val driver_manifest = if function.has_driver_manifest_attr:
-        portable_mir_driver_manifest_encode_v1(function.driver_manifest_attr)
+    val driver_manifest = if cold_has_driver_manifest_attr_v1(function.cold):
+        portable_mir_driver_manifest_encode_v1(cold_driver_manifest_attr_v1(function.cold))
     else:
         SdnValue.Null
     Ok(SdnValue.Array([
@@ -152,15 +154,15 @@ pub fn portable_mir_function_encode_v1(function: MirFunction) -> Result<SdnValue
         SdnValue.String(function.gpu_backend_order),
         SdnValue.Bool(function.is_export_c),
         SdnValue.String(function.export_name),
-        SdnValue.Bool(function.has_driver_manifest_attr),
+        SdnValue.Bool(cold_has_driver_manifest_attr_v1(function.cold)),
         driver_manifest,
-        SdnValue.Bool(function.has_vhdl_metadata),
-        portable_mir_vhdl_hardware_encode_v1(function.vhdl_metadata),
+        SdnValue.Bool(cold_has_vhdl_metadata_v1(function.cold)),
+        portable_mir_vhdl_hardware_encode_v1(cold_vhdl_metadata_v1(function.cold)),
         SdnValue.Bool(function.has_fast_math),
         SdnValue.Int(function.unroll_factor),
         SdnValue.Int(function.pipeline_ii),
         SdnValue.Int(function.memory_banks),
-        portable_mir_contract_encode_v1(function.verification_contract)?,
+        portable_mir_contract_encode_v1(cold_verification_contract_v1(function.cold))?,
         SdnValue.Bool(function.is_naked),
         SdnValue.Bool(function.is_inline),
         SdnValue.String(function.section),
@@ -179,13 +181,18 @@ pub fn portable_mir_function_decode_v1(value: SdnValue) -> Result<MirFunction, t
     val fields = portable_mir_fields_v1(value, 39, "function")?
     val type_bindings = portable_mir_type_bindings_decode_v1(fields[10])?
     val has_driver_manifest = portable_mir_bool_v1(fields[17])?
-    val driver_manifest: DriverManifestAttr = if has_driver_manifest:
-        portable_mir_driver_manifest_decode_v1(fields[18])?
+    val driver_manifest: DriverManifestAttr? = if has_driver_manifest:
+        Some(portable_mir_driver_manifest_decode_v1(fields[18])?)
     else:
         match fields[18]:
             case SdnValue.Null: None
             case _: return Err("inactive portable MIR driver manifest has a record")
-    Ok(MirFunction(
+    val has_vhdl_metadata = portable_mir_bool_v1(fields[19])?
+    val vhdl_metadata = portable_mir_vhdl_hardware_decode_v1(fields[20])?
+    val cold = function_cold_attrs_v1(None, driver_manifest,
+        if has_vhdl_metadata: Some(vhdl_metadata) else: None,
+        portable_mir_contract_decode_v1(fields[25])?)
+    var function = MirFunction(
         symbol: SymbolId(id: portable_mir_int_v1(fields[0])?),
         name: portable_mir_text_v1(fields[1])?,
         signature: portable_mir_signature_decode_v1(fields[2], 0)?,
@@ -203,15 +210,10 @@ pub fn portable_mir_function_decode_v1(value: SdnValue) -> Result<MirFunction, t
         gpu_backend_order: portable_mir_text_v1(fields[14])?,
         is_export_c: portable_mir_bool_v1(fields[15])?,
         export_name: portable_mir_text_v1(fields[16])?,
-        has_driver_manifest_attr: has_driver_manifest,
-        driver_manifest_attr: driver_manifest,
-        has_vhdl_metadata: portable_mir_bool_v1(fields[19])?,
-        vhdl_metadata: portable_mir_vhdl_hardware_decode_v1(fields[20])?,
         has_fast_math: portable_mir_bool_v1(fields[21])?,
         unroll_factor: portable_mir_int_v1(fields[22])?,
         pipeline_ii: portable_mir_int_v1(fields[23])?,
         memory_banks: portable_mir_int_v1(fields[24])?,
-        verification_contract: portable_mir_contract_decode_v1(fields[25])?,
         is_naked: portable_mir_bool_v1(fields[26])?,
         is_inline: portable_mir_bool_v1(fields[27])?,
         section: portable_mir_text_v1(fields[28])?,
@@ -224,4 +226,8 @@ pub fn portable_mir_function_decode_v1(value: SdnValue) -> Result<MirFunction, t
         nogc_strict: portable_mir_bool_v1(fields[35])?,
         short_call_contracts: portable_mir_short_contracts_decode_v1(fields[36])?,
         enum_matches: portable_mir_enum_matches_decode_v1(fields[37])?,
-        xray_mode: portable_mir_int_v1(fields[38])?))
+        xray_mode: portable_mir_int_v1(fields[38])?)
+    # Assigned after construction (trailing defaulted field; the seed fills
+    # partial named constructions positionally).
+    function.cold = cold
+    Ok(function)

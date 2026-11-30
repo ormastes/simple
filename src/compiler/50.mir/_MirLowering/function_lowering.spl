@@ -33,6 +33,7 @@ use compiler.hir.hir_types.*
 use compiler.hir.ownership_types.{hir_type_is_short_candidate}
 use compiler.mir.mir_types.{MirLocal}
 use compiler.hir.hir_definitions.*
+use compiler.hir.function_cold_attrs_v1.{cold_export_attr_v1, cold_for_mir_v1, cold_has_driver_manifest_attr_v1, cold_has_export_attr_v1, cold_has_vhdl_metadata_v1}
 use compiler.frontend.flat_ast_bridge.{flat_bootstrap_function_count, flat_bootstrap_function_at}
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.value_access.{compiler_value_discriminant, compiler_value_payload, compiler_value_tuple_at}
@@ -773,7 +774,7 @@ impl MirLowering:
         # relocated callable sidecars. HIR retains this declaration contract;
         # routing its definition through a stored module-qualified symbol
         # leaves an extern caller's unmangled C ABI unresolved.
-        val mir_fn_name = (if fn_.has_export_attr: fallback_name
+        val mir_fn_name = (if cold_has_export_attr_v1(fn_.cold): fallback_name
             else: self.provider_callable_symbol_name(fn_.symbol, fallback_name)) + ""
         if mir_no_mangle_requested() and mir_fn_name != "main":
             val collision = mir_no_mangle_claim_leaf(mir_fn_name, function_owner)
@@ -1099,7 +1100,7 @@ impl MirLowering:
             print "[mir-lower] lower_function:param-map-done {fn_.name}"
 
         val previous_has_vhdl_metadata = self.current_has_vhdl_metadata
-        self.current_has_vhdl_metadata = fn_.has_vhdl_metadata
+        self.current_has_vhdl_metadata = cold_has_vhdl_metadata_v1(fn_.cold)
         val previous_gpu_kernel_target = self.current_gpu_kernel_target
         self.current_gpu_kernel_target = gpu_kernel_target
 
@@ -1343,7 +1344,9 @@ impl MirLowering:
             print "[mir-lower] real-lower:end {fn_.name}"
         var fn_result = bldr3.end_function()
         self.builder = bldr3
-        fn_result.verification_contract = fn_.verification_contract
+        # Cold record (driver manifest, VHDL metadata, contract) carried as one
+        # value; MIR keeps @export as is_export_c/export_name below.
+        fn_result.cold = cold_for_mir_v1(fn_.cold)
         if bootstrap_trace:
             print "[mir-lower] real-lower:done {fn_.name}"
 
@@ -1358,16 +1361,9 @@ impl MirLowering:
             else:
                 gpu_selection.backend_order
 
-        # Propagate @export("C") from HIR export_attr
-        # `export_attr` is a plain (non-optional) `ExportAttr` field paired
-        # with a `has_export_attr` presence flag -- the desugared shape noted
-        # at hir_definitions.spl:85-87, NOT `ExportAttr?`. Matching `Some(ea)`
-        # against it left `ea` receiver-typed ANY (the same class of bug
-        # fixed at link.spl's `read_note_sdn` call, a non-Option value
-        # mistaken for one). Use the established `has_export_attr` idiom
-        # (e.g. abi_interface.spl:174) instead.
-        if fn_.has_export_attr:
-            val ea: ExportAttr = fn_.export_attr
+        # Propagate @export("C") from the HIR cold record.
+        if cold_has_export_attr_v1(fn_.cold):
+            val ea: ExportAttr = cold_export_attr_v1(fn_.cold)
             if ea.is_export_c:
                 fn_result.is_export_c = true
                 # Fresh copy, same MIR-owns-its-names rule as mir_fn_name
@@ -1375,15 +1371,9 @@ impl MirLowering:
                 fn_result.export_name = ea.export_name + ""
 
         # Propagate @driver/@native_lib manifest metadata for backend registry
-        # synthesis and manifest emission.
-        if fn_.has_driver_manifest_attr:
-            fn_result.has_driver_manifest_attr = true
-            fn_result.driver_manifest_attr = fn_.driver_manifest_attr
+        # synthesis and manifest emission (already on fn_result.cold).
+        if cold_has_driver_manifest_attr_v1(fn_.cold):
             fn_result = apply_synthetic_driver_codegen(fn_, fn_result, self.symbols)
-
-        if fn_.has_vhdl_metadata:
-            fn_result.has_vhdl_metadata = true
-            fn_result.vhdl_metadata = fn_.vhdl_metadata
 
         self.unsafe_depth = 0
         self.mir_tag_probe_active_function = ""
