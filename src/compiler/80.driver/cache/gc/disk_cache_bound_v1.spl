@@ -9,7 +9,10 @@
 # - whole directory: `storage_max_bytes`. Over it, oldest-mtime files are
 #   swept to the low watermark; if the store is still over its hard limit the
 #   write is refused (fail closed) with a clear one-time error, instead of
-#   filling the disk.
+#   filling the disk. The sweep keeps every entry written or used since the
+#   running build started (disk_bound.spl), so a build larger than the cap
+#   keeps its first cap-worth of entries and is refused the rest, rather than
+#   sweeping the entries a relaunch asks for first.
 
 use std.nogc_sync_mut.io_runtime.{file_exists, file_size_signed,
     file_read_nullable, file_delete, dir_create, dir_exists}
@@ -118,11 +121,14 @@ fn disk_cache_admit_v1(dir: text, write_bytes: i64, known_total: i64,
     var evicted = 0
     if total + write_bytes > cap:
         evicted = disk_cache_sweep_v1(dir, cap * 3 / 4)
-        # Skip a second full dir_walk when we just measured total (known_total < 0)
-        # and the sweep found nothing to evict.
-        if evicted > 0 or known_total >= 0:
-            total = disk_cache_dir_bytes_v1(dir)
     val hard = cap + cap / 20
+    if total + write_bytes > cap:
+        # Re-measure only when it can change the answer: the sweep removed
+        # something, or a running total (possibly stale: other processes share
+        # the dir) is about to refuse. A sweep that found nothing between the
+        # cap and the hard limit used to cost a second full walk per store.
+        if evicted > 0 or (known_total >= 0 and total + write_bytes > hard):
+            total = disk_cache_dir_bytes_v1(dir)
     if total + write_bytes > hard:
         if not _dcb_refusal_noted:
             _dcb_refusal_noted = true

@@ -1,0 +1,121 @@
+# OAuth 2.0 Device Authorization Grant (Phase 3, RFC 8628)
+#
+# Supports headless CLI login with explicit verification URI/code display,
+# bounded polling interval enforcement, explicit approval, and cancellation.
+
+pub enum DeviceAuthStatusV1:
+    AuthorizationPending
+    SlowDown
+    Approved(principal_id: text)
+    Denied
+    Expired
+    Cancelled
+
+pub struct DeviceAuthRecordV1:
+    device_code: text
+    user_code: text
+    client_id: text
+    scope: text
+    verification_uri: text
+    verification_uri_complete: text
+    interval_sec: i64
+    expires_at_sec: i64
+    last_poll_sec: i64
+    status: DeviceAuthStatusV1
+    consumed: bool
+
+pub class DeviceFlowStoreV1:
+    next_seq: i64
+    records: Dict<text, DeviceAuthRecordV1>
+
+    pub static fn new() -> DeviceFlowStoreV1:
+        DeviceFlowStoreV1(next_seq: 1, records: {})
+
+    pub me begin_device_authorization(
+        client_id: text,
+        scope: text,
+        verification_base_url: text,
+        now_sec: i64,
+        ttl_sec: i64
+    ) -> Result<DeviceAuthRecordV1, text>:
+        if client_id == "" or not verification_base_url.starts_with("https://"):
+            return Err("device flow requires non-empty client_id and https verification_base_url")
+        val seq = self.next_seq
+        self.next_seq = self.next_seq + 1
+        val dc = "devcode-{seq}-{now_sec}"
+        val uc = "SMP-{1000 + seq}"
+        val rec = DeviceAuthRecordV1(
+            device_code: dc,
+            user_code: uc,
+            client_id: client_id,
+            scope: scope,
+            verification_uri: verification_base_url + "/device",
+            verification_uri_complete: verification_base_url + "/device?user_code=" + uc,
+            interval_sec: 5,
+            expires_at_sec: now_sec + ttl_sec,
+            last_poll_sec: 0,
+            status: DeviceAuthStatusV1.AuthorizationPending,
+            consumed: false
+        )
+        self.records[dc] = rec
+        Ok(rec)
+
+    pub me approve_user_code(user_code: text, principal_id: text, now_sec: i64) -> Result<(), text>:
+        if principal_id == "":
+            return Err("principal_id required to approve device code")
+        for dc in self.records.keys():
+            var rec = self.records[dc]
+            if rec.user_code == user_code:
+                if now_sec >= rec.expires_at_sec:
+                    rec.status = DeviceAuthStatusV1.Expired
+                    self.records[dc] = rec
+                    return Err("device authorization expired")
+                rec.status = DeviceAuthStatusV1.Approved(principal_id: principal_id)
+                self.records[dc] = rec
+                return Ok(())
+        Err("unknown user_code")
+
+    pub me cancel_device_code(device_code: text):
+        if self.records.contains_key(device_code):
+            var rec = self.records[device_code]
+            rec.status = DeviceAuthStatusV1.Cancelled
+            self.records[device_code] = rec
+
+    pub me poll_device_code(device_code: text, client_id: text, now_sec: i64) -> Result<text, text>:
+        if not self.records.contains_key(device_code):
+            return Err("invalid_grant: unknown device_code")
+        var rec = self.records[device_code]
+        if rec.client_id != client_id:
+            return Err("unauthorized_client: client_id mismatch")
+        if rec.consumed:
+            return Err("invalid_grant: device_code already consumed")
+        if now_sec >= rec.expires_at_sec:
+            rec.status = DeviceAuthStatusV1.Expired
+            self.records[device_code] = rec
+            return Err("expired_token")
+        if rec.last_poll_sec > 0 and (now_sec - rec.last_poll_sec) < rec.interval_sec:
+            rec.last_poll_sec = now_sec
+            rec.interval_sec = rec.interval_sec + 5
+            self.records[device_code] = rec
+            return Err("slow_down")
+        rec.last_poll_sec = now_sec
+        match rec.status:
+            DeviceAuthStatusV1.AuthorizationPending:
+                self.records[device_code] = rec
+                Err("authorization_pending")
+            DeviceAuthStatusV1.SlowDown:
+                self.records[device_code] = rec
+                Err("slow_down")
+            DeviceAuthStatusV1.Denied:
+                self.records[device_code] = rec
+                Err("access_denied")
+            DeviceAuthStatusV1.Cancelled:
+                self.records[device_code] = rec
+                Err("cancelled")
+            DeviceAuthStatusV1.Expired:
+                self.records[device_code] = rec
+                Err("expired_token")
+            DeviceAuthStatusV1.Approved(principal_id):
+                rec.consumed = true
+                self.records[device_code] = rec
+                Ok(principal_id)

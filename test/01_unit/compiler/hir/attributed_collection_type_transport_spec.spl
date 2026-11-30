@@ -1,5 +1,42 @@
+"""
+## Purpose and audience
+Executable spec of how parsed collection type annotations travel through the
+flat-pool parser cache and into HIR, for the frontend and HIR maintainers who
+own `src/compiler/10.frontend/flat_ast_bridge.spl`, the flat pool codec and
+the named-type registry in `compiler.core.types`. A declaration such as
+`AdaptiveMap<i64, text>` must keep its key and payload arguments, nested
+adaptive applications, callable arguments and import state across a
+dump-and-restore of the parser pools, and corrupt snapshots must be refused
+instead of being walked.
+
+## Operator workflow
+Run: `simple test test/01_unit/compiler/hir/attributed_collection_type_transport_spec.spl`
+from the repository root. Scenarios parse real attribute syntax, snapshot the
+flat pools with `flat_pools_dump_all`, reset the parser and restore with
+`flat_pools_restore_all`; corruption scenarios forge registry rows through
+`named_type_apply`, `option_generic_type_register`,
+`named_generic_instance_register` and `function_type_register`.
+
+## Compatibility and limitations
+The spec pins the transport contract for the registry and codec version named
+by `FLAT_POOL_CODEC_VERSION`; a stale snapshot is rejected by design. Forged
+rows model a corrupt cache, not a normal compiler run. Generic key capability
+and plan choice are out of scope here.
+
+## Verification guidance and troubleshooting
+A restore that returns false for a valid snapshot means the codec lost a
+named, callable or imported type argument. A restore that returns true for a
+forward reference, a self reference, a wrapper cycle or a noncanonical
+imported name means the cycle and canonical-name guards were weakened and the
+bridge could recurse without bound. A wrong argument count after restore names
+the annotation whose key, payload or nested type was dropped.
+"""
+# Lifecycle: doc/01_research/compiler/collection_planner/collection_plan_ir_2026-07-31.md ;
+# doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md ;
+# doc/04_architecture/compiler/profile_switchable_container_algorithms.md ;
+# doc/05_design/compiler/profile_switchable_container_algorithms.md
+# @manual_section: attributed-collection-type-transport
 # @tag: unit, compiler, hir, collection
-# @req REQ-PSC-002 REQ-PSC-005
 use std.spec.{describe, it, expect, step}
 use compiler.core.parser.{parser_init, parser_has_errors, parser_initialization_generation_v1, parser_note_use_import}
 use compiler.core.parser_stmts.{parse_statement}
@@ -33,7 +70,7 @@ fn expect_map_annotation(source: text):
             match type_.kind:
                 case TypeKind.Named(name, args):
                     expect(name).to_equal("AdaptiveMap")
-                    expect(args.len()).to_equal(2)
+                    expect(args.len()).to_equal(2)  # oracle: AdaptiveMap carries two generic arguments, key and payload
                     match args[0].kind:
                         case TypeKind.Named(key, _): expect(key).to_equal("i64")
                         case _: expect("key metadata lost").to_equal("i64")
@@ -44,8 +81,8 @@ fn expect_map_annotation(source: text):
         case _: expect("declaration lost").to_equal("val or var")
 
 describe "attributed collection parsed type transport":
-    # UNRUN: authored against the unavailable pure-Simple test runtime in this lane.
     it "rejects a corrupt pool cache with an indirect Option cycle before conversion":
+        # @req REQ-PSC-002 REQ-PSC-005
         step("Construct AdaptiveSet<Option<Self>> using a forged forward named argument")
         parser_init("")
         val owner = named_type_register("AdaptiveSet", [], [])
@@ -72,10 +109,10 @@ describe "attributed collection parsed type transport":
                 match type_.kind:
                     case TypeKind.Named(name, args):
                         expect(name).to_equal("CallableBox")
-                        expect(args.len()).to_equal(1)
+                        expect(args.len()).to_equal(1)  # oracle: the annotation has exactly one generic argument
                         match args[0].kind:
                             case TypeKind.Function(parameters, returned):
-                                expect(parameters.len()).to_equal(1)
+                                expect(parameters.len()).to_equal(1)  # oracle: fn(i64) -> text has exactly one parameter
                                 match parameters[0].kind:
                                     case TypeKind.Named(param_name, _): expect(param_name).to_equal("i64")
                                     case _: expect("callable parameter lost").to_equal("i64")
@@ -153,11 +190,11 @@ describe "attributed collection parsed type transport":
                 match type_.kind:
                     case TypeKind.Named(name, args):
                         expect(name).to_equal("AdaptiveMap")
-                        expect(args.len()).to_equal(2)
+                        expect(args.len()).to_equal(2)  # oracle: AdaptiveMap carries two generic arguments, key and payload
                         match args[1].kind:
                             case TypeKind.Named(inner_name, inner_args):
                                 expect(inner_name).to_equal("AdaptiveSet")
-                                expect(inner_args.len()).to_equal(1)
+                                expect(inner_args.len()).to_equal(1)  # oracle: AdaptiveSet<text> has exactly one generic argument
                                 match inner_args[0].kind:
                                     case TypeKind.Named(key, _): expect(key).to_equal("text")
                                     case _: expect("nested key lost").to_equal("text")
@@ -182,7 +219,7 @@ describe "attributed collection parsed type transport":
                 match type_.kind:
                     case TypeKind.Named(name, args):
                         expect(name).to_equal("AdaptiveMap")
-                        expect(args.len()).to_equal(2)
+                        expect(args.len()).to_equal(2)  # oracle: AdaptiveMap carries two generic arguments, key and payload
                         match args[0].kind:
                             case TypeKind.Named(key, _): expect(key).to_equal("i64")
                             case _: expect("imported key lost").to_equal("i64")
@@ -257,7 +294,7 @@ describe "attributed collection parsed type transport":
             HirType(kind: HirTypeKind.Function([], returned, []), span: span),
             span, Visibility.Private, false, nil)
         val lowered = lowering.lower_hir_stmt(parsed)
-        expect(lowering.errors.len()).to_equal(1)
+        expect(lowering.errors.len()).to_equal(1)  # oracle: the single payload mismatch yields exactly one HIR diagnostic
         expect(lowering.diagnostic_messages[0]).to_contain("generic arguments do not match AdaptiveMap")
         match lowered.kind:
             case HirStmtKind.Let(_, _, initializer):
@@ -265,9 +302,9 @@ describe "attributed collection parsed type transport":
                     case HirExprKind.MethodCall(receiver, method, args, _):
                         expect(receiver.has_type_).to_equal(true)
                         expect(method).to_equal("attributed_at_site")
-                        expect(args.len()).to_equal(3)
+                        expect(args.len()).to_equal(3)  # oracle: attributed_at_site wraps source, algorithm and site label
                         match receiver.type_.kind:
-                            case HirTypeKind.Named(_, parameters): expect(parameters.len()).to_equal(2)
+                            case HirTypeKind.Named(_, parameters): expect(parameters.len()).to_equal(2)  # oracle: AdaptiveMap receiver keeps its key and payload arguments
                             case _: expect("receiver type lost").to_equal("Named")
                     case _: expect("initializer changed").to_equal("MethodCall")
             case _: expect("declaration changed").to_equal("Let")
@@ -294,7 +331,7 @@ describe "parser import state cache transport":
                 match type_.kind:
                     case TypeKind.Named(name, args):
                         expect(name).to_equal("List")
-                        expect(args.len()).to_equal(1)
+                        expect(args.len()).to_equal(1)  # oracle: the annotation has exactly one generic argument
                     case _: expect("imported List owner lost").to_equal("List")
             case _: expect("declaration lost").to_equal("val")
         step("Restoring the unimported snapshot clears the prior file's import flag")

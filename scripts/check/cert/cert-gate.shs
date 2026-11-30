@@ -55,14 +55,34 @@ printf 'target : aero-d / auto-a (DO-178C DAL D / ISO 26262 ASIL A)\n'
 printf 'binary : %s\n' "$SIMPLE_BIN"
 hr
 
-# --- Phase 1: requirements traceability (WARN-tier: orphan burndown is open) ---
+# --- Phase 1: requirements traceability (recorded orphans remain WARN-tier) ---
 printf '[phase 1] requirements traceability ...\n'
-P1=$(sh "$CERT_DIR/check-req-traceability.shs" 2>&1 || true)
-P1SUM=$(printf '%s\n' "$P1" | grep -iE 'orphan|traced|defined' | tail -3 | tr '\n' ';')
-if printf '%s' "$P1" | grep -qiE 'orphan.*[1-9]'; then
-    record "1 traceability" WARN "orphans present (burndown open): ${P1SUM:-see report}"
+P1=$(sh "$CERT_DIR/check-req-traceability.shs" 2>&1); P1E=$?
+if [ "$P1E" -ne 0 ]; then
+    record "1 traceability" FAIL "traceability scan failed (exit $P1E)"
 else
-    record "1 traceability" PASS "no orphans"
+    P1COUNTS=$(printf '%s\n' "$P1" | awk '
+        /^[[:space:]]*ORPHAN-(DOWN[[:space:]]*[(]req, no test[)]|UP[[:space:]]*[(]unknown REQ[)])[[:space:]]*:/ {
+            label = $1
+            sub(/^[^:]*:[[:space:]]*/, "")
+            sub(/[[:space:]]+$/, "")
+            counts[label] = $0
+            rows[label]++
+        }
+        END {
+            down = counts["ORPHAN-DOWN"]
+            up = counts["ORPHAN-UP"]
+            if (rows["ORPHAN-DOWN"] == 1 && rows["ORPHAN-UP"] == 1 &&
+                down ~ /^[0-9]+$/ && up ~ /^[0-9]+$/) {
+                if (down ~ /^0+$/ && up ~ /^0+$/) print "0 0"
+                else print down, up
+            }
+        }')
+    case "$P1COUNTS" in
+        "") record "1 traceability" FAIL "missing or invalid orphan counts" ;;
+        "0 0") record "1 traceability" PASS "no orphans" ;;
+        *) record "1 traceability" WARN "orphans present (burndown open): orphan-down=${P1COUNTS% *}, orphan-up=${P1COUNTS#* }" ;;
+    esac
 fi
 
 # --- Phase 3: MC/DC structural-coverage report self-test ---

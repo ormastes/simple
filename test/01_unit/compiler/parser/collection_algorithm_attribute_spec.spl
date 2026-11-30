@@ -1,5 +1,46 @@
 # @tag:in-development
 # Tracks: doc/08_tracking/bug/pr1870_pr1830_unreviewed_merge_fallout_2026-09-28.md
+"""
+## Purpose and audience
+Executable spec of the `@collection_algorithm` declaration attribute in the
+flat core parser, for the compiler engineers who own
+`src/compiler/10.frontend/core/collection_feedback.spl` and the attribute
+rewrite in the statement and declaration parsers (REQ-PSC-001 per-container
+attribute, REQ-PSC-003 stable site identity, REQ-PSC-004 persisted feedback).
+The spec pins which declarations are rewritten to `attributed_at_site` (or
+`attributed_with_prior_at_site` when an admitted profile exists), how the site
+identity is derived and kept stable, and which malformed or unrelated uses are
+refused with a parser error.
+
+## Operator workflow
+Run `simple test test/01_unit/compiler/parser/collection_algorithm_attribute_spec.spl`.
+Every scenario feeds a source string to `parser_init` or `parser_init_with_path`
+and inspects the parsed AST through the `expr_get_*` accessors; no runtime
+capture or profile file is read. Scenarios that install workload feedback clear
+it again before they end.
+
+## Compatibility and limitations
+The site identity strings are the ones the Rust parser emits, so the two
+parsers agree on exact-site feedback; the spec asserts the literal hash for one
+local and one field declaration. The spec carries the in-development tag and a
+Tracks link to a merge-fallout bug record; the tag is an owner decision this
+text leaves untouched, and the scenarios run green. Typed AST site identity, full dependency
+closure identity, and planner-to-MIR integration remain open and are not
+covered here.
+
+## Verification guidance and troubleshooting
+A rewrite failure means an attributed initializer was left unchanged or an
+unrelated one was rewritten. A site-identity failure means the hash changed
+across an unrelated edit, an algorithm switch, or an absolute-path spelling, or
+that identical declarations or enclosing functions collided. A refusal failure
+means an unknown algorithm, unrelated constructor, non-constructor method,
+missing initializer, missing default, or non-declaration target was accepted.
+"""
+# Lifecycle: doc/01_research/domain/profile_switchable_container_algorithms_2026-10-03.md ;
+# doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md ;
+# doc/04_architecture/compiler/profile_switchable_container_algorithms.md ;
+# doc/05_design/compiler/profile_switchable_container_algorithms.md
+# @manual_section: collection-algorithm-attribute
 use std.spec.*
 use compiler.core.parser.{parser_init, parser_init_with_path, parser_has_errors, parser_skip_newlines}
 use compiler.core.parser_stmts.{parse_statement}
@@ -12,6 +53,7 @@ use compiler.frontend.core.collection_feedback.{parser_collection_module_key}
 
 describe "collection algorithm declaration attribute":
     it "rewrites only the attributed initializer":
+        # @req REQ-PSC-001
         parser_init("@collection_algorithm(\"hash\")\nvar chosen = AdaptiveTextSet.new()")
         val declaration = parse_statement()
         expect(parser_has_errors()).to_be(false)
@@ -20,7 +62,7 @@ describe "collection algorithm declaration attribute":
         expect(expr_get_tag(init)).to_equal(EXPR_METHOD_CALL)
         expect(expr_get_str(init)).to_equal("attributed_at_site")
         val args = expr_get_args(init)
-        expect(args.len()).to_equal(3)
+        expect(args.len()).to_equal(3)  # oracle: the rewritten initializer carries the constructor call, the algorithm literal, and the site id
         expect(expr_get_tag(args[0])).to_equal(EXPR_METHOD_CALL)
         expect(expr_get_str(args[0])).to_equal("new")
         expect(expr_get_tag(args[1])).to_equal(EXPR_STRING_LIT)
@@ -40,6 +82,7 @@ describe "collection algorithm declaration attribute":
         expect(expr_get_str(args[1])).to_equal("ordered")
 
     it "uses an explicit literal site for exact profile lookup":
+        # @req REQ-PSC-004
         val manual_site = "ast://module/manual#stable"
         val prior = AdaptiveSetWorkloadProfile(
             site_id: manual_site, target_profile_id: "x86_64-v3", sample_count: 1,
@@ -157,6 +200,7 @@ describe "collection algorithm declaration attribute":
         expect(nested_site).to_equal("ast://module.spl/Outer/Inner/values#123")
 
     it "keeps a local site and its feedback when the algorithm changes":
+        # @req REQ-PSC-003 REQ-PSC-004
         val declaration = "val chosen = AdaptiveTextSet.new()"
         parser_init_with_path("@collection_algorithm(\"auto\")\n" + declaration, "collection_switch.spl")
         val first = expr_get_str(expr_get_args(stmt_get_expr(parse_statement()))[2])
@@ -231,7 +275,7 @@ describe "collection algorithm declaration attribute":
         val rewritten = stmt_get_expr(parse_statement())
         expect(expr_get_str(rewritten)).to_equal("attributed_with_prior_at_site")
         val rewritten_args = expr_get_args(rewritten)
-        expect(rewritten_args.len()).to_equal(11)
+        expect(rewritten_args.len()).to_equal(11)  # oracle: attributed_with_prior_at_site passes 11 arguments: the constructor, algorithm, site id, target, and the six profile counters
         expect(expr_get_str(rewritten_args[0])).to_equal("new")
         parser_collection_feedback_clear()
 
@@ -277,7 +321,7 @@ describe "collection algorithm declaration attribute":
         expect(parser_has_errors()).to_be(false)
         val declarations = module_get_decls()
         val defaults = decl_get_field_defaults(declarations[0])
-        expect(defaults.len()).to_equal(1)
+        expect(defaults.len()).to_equal(1)  # oracle: one attributed field in the class yields exactly one default expression
         expect(expr_get_str(defaults[0])).to_equal("attributed_at_site")
         val args = expr_get_args(defaults[0])
         expect(expr_get_str(args[1])).to_equal("ordered")

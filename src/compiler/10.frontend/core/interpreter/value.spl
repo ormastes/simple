@@ -51,6 +51,16 @@ var val_thunk_expr_ids: [i64] = []  # expression id for VAL_THUNK (deferred eval
 # ===== Sentinel =====
 pub val VAL_NONE: i64 = -1
 
+# ===== Immediate Tagged Integers =====
+# 50-bit safe encoding (>= 0, never collides with VAL_NONE == -1 or arena slots):
+#   vid = VAL_IMM_INT_ZERO + n   for n in [VAL_IMM_INT_MIN, VAL_IMM_INT_MAX]
+# Fits inside both the 61-bit Rust seed RuntimeValue and 64-bit native i64.
+pub val VAL_IMM_INT_BASE: i64 = 281474976710656   # 1 << 48
+pub val VAL_IMM_INT_BIAS: i64 = 140737488355328   # 1 << 47
+pub val VAL_IMM_INT_ZERO: i64 = 422212465065984   # (1 << 48) + (1 << 47)
+pub val VAL_IMM_INT_MIN: i64 = -140737488355328   # -(1 << 47)
+pub val VAL_IMM_INT_MAX: i64 = 140737488355327    # (1 << 47) - 1
+
 # ===== Free List for Value Recycling =====
 # When values are no longer needed, their slots can be reused instead of growing the arena.
 var val_free_list: [i64] = []
@@ -163,7 +173,7 @@ fn val_alloc(kind: i64) -> i64:
 # Release a value slot back to the free list for reuse.
 # Do NOT free cached singletons (nil, true, false, small ints, empty text).
 pub fn val_free(vid: i64):
-    if vid < 0 or vid >= val_kinds.len(): return
+    if vid < 0 or vid >= VAL_IMM_INT_BASE or vid >= val_kinds.len(): return
     # The cache includes common text literals as well as the small integers.
     if cache_initialized and cache_ints.len() > 0 and vid <= cache_ints[cache_ints.len() - 1]: return
     if val_kinds[vid] == VAL_NIL: return
@@ -185,7 +195,7 @@ pub fn val_free(vid: i64):
 # An out-of-range vid has no row. Indexing val_struct_rows with it instead could
 # yield a row id that belongs to another struct on an engine that does not trap.
 fn val_struct_row(vid: i64) -> i64:
-    if vid < 0 or vid >= val_struct_rows.len(): return -1
+    if vid < 0 or vid >= VAL_IMM_INT_BASE or vid >= val_struct_rows.len(): return -1
     val_struct_rows[vid]
 
 fn val_struct_row_attach(vid: i64, field_names: [text], field_values: [i64]):
@@ -234,6 +244,8 @@ pub fn val_make_bool(b: bool) -> i64:
 fn val_make_int(n: i64) -> i64:
     if cache_initialized and n >= 0 and n < 256:
         return cache_ints[n]
+    if n >= VAL_IMM_INT_MIN and n <= VAL_IMM_INT_MAX:
+        return VAL_IMM_INT_ZERO + n
     val idx = val_alloc(VAL_INT)
     val_ints[idx] = n
     idx
@@ -289,7 +301,7 @@ fn val_array_storage_release(slot: i64):
         array_storage_free.push(slot)
 
 fn val_array_storage_id(vid: i64) -> i64:
-    if vid < 0 or vid >= val_array_backings.len(): return -1
+    if vid < 0 or vid >= VAL_IMM_INT_BASE or vid >= val_array_backings.len(): return -1
     if val_kinds[vid] != VAL_ARRAY: return -1
     val_array_backings[vid]
 
@@ -380,28 +392,38 @@ fn val_make_thunk(expr_id: i64) -> i64:
     idx
 
 fn val_is_thunk(vid: i64) -> bool:
-    if vid < 0: return false
+    if vid < 0 or vid >= VAL_IMM_INT_BASE or vid >= val_kinds.len(): return false
     val_kinds[vid] == VAL_THUNK
 
 fn val_thunk_get_expr(vid: i64) -> i64:
+    if vid < 0 or vid >= VAL_IMM_INT_BASE or vid >= val_thunk_expr_ids.len(): return -1
     val_thunk_expr_ids[vid]
 
 # ===== Value Accessors =====
 
 pub fn val_get_kind(vid: i64) -> i64:
     if vid < 0: return VAL_NIL
+    if vid >= VAL_IMM_INT_BASE: return VAL_INT
     val_kinds[vid]
 
 fn val_get_int(vid: i64) -> i64:
+    if vid >= VAL_IMM_INT_BASE:
+        return vid - VAL_IMM_INT_ZERO
+    if vid < 0: return 0
     val_ints[vid]
 
 fn val_get_bool(vid: i64) -> bool:
+    if vid < 0: return false
+    if vid >= VAL_IMM_INT_BASE:
+        return vid != VAL_IMM_INT_ZERO
     val_ints[vid] != 0
 
 pub fn val_get_float(vid: i64) -> f64:
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return 0.0
     val_floats[vid]
 
 fn val_get_text(vid: i64) -> text:
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return ""
     val_texts[vid]
 
 pub fn val_get_array(vid: i64) -> [i64]:
@@ -447,6 +469,7 @@ pub fn val_array_pop(vid: i64) -> i64:
     result
 
 pub fn val_get_struct_name(vid: i64) -> text:
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return ""
     val_struct_names[vid]
 
 # Struct/class identity beside the bare display name (owner decision
@@ -456,14 +479,14 @@ pub fn val_get_struct_name(vid: i64) -> text:
 # reason: core-interpreter dense value-arena index and decl_id slot write
 @allow(primitive_api) # reason: core-interpreter dense value-arena index and decl_id slot write
 pub fn val_set_struct_decl(vid: i64, decl_id: i64):
-    if vid < 0 or vid >= val_kinds.len(): return
+    if vid < 0 or vid >= VAL_IMM_INT_BASE or vid >= val_kinds.len(): return
     if val_kinds[vid] != VAL_STRUCT: return
     val_func_decls[vid] = decl_id
 
 # reason: core-interpreter dense value-arena index and decl_id slot read
 @allow(primitive_api) # reason: core-interpreter dense value-arena index and decl_id slot read
 pub fn val_get_struct_decl(vid: i64) -> i64:
-    if vid < 0 or vid >= val_kinds.len(): return -1
+    if vid < 0 or vid >= VAL_IMM_INT_BASE or vid >= val_kinds.len(): return -1
     if val_kinds[vid] != VAL_STRUCT: return -1
     val_func_decls[vid]
 
@@ -478,9 +501,11 @@ pub fn val_get_struct_values(vid: i64) -> [i64]:
     struct_row_values[row]
 
 fn val_get_func_name(vid: i64) -> text:
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return ""
     val_func_names[vid]
 
 pub fn val_get_func_decl(vid: i64) -> i64:
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return -1
     val_func_decls[vid]
 
 # ===== Struct Field Access =====
@@ -581,40 +606,43 @@ pub fn val_struct_find_field_idx(vid: i64, field_name: text) -> i64:
 
 pub fn val_is_nil(vid: i64) -> bool:
     if vid < 0: return true
+    if vid >= VAL_IMM_INT_BASE: return false
     val_kinds[vid] == VAL_NIL
 
 fn val_is_bool(vid: i64) -> bool:
-    if vid < 0: return false
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return false
     val_kinds[vid] == VAL_BOOL
 
 pub fn val_is_int(vid: i64) -> bool:
     if vid < 0: return false
+    if vid >= VAL_IMM_INT_BASE: return true
     val_kinds[vid] == VAL_INT
 
 fn val_is_float(vid: i64) -> bool:
-    if vid < 0: return false
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return false
     val_kinds[vid] == VAL_FLOAT
 
 pub fn val_is_text(vid: i64) -> bool:
-    if vid < 0: return false
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return false
     val_kinds[vid] == VAL_TEXT
 
 pub fn val_is_array(vid: i64) -> bool:
-    if vid < 0: return false
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return false
     val_kinds[vid] == VAL_ARRAY
 
 pub fn val_is_struct(vid: i64) -> bool:
-    if vid < 0: return false
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return false
     val_kinds[vid] == VAL_STRUCT
 
 pub fn val_is_function(vid: i64) -> bool:
-    if vid < 0: return false
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return false
     val_kinds[vid] == VAL_FUNCTION
 
 # ===== Truthiness =====
 
 pub fn val_is_truthy(vid: i64) -> bool:
     if vid < 0: return false
+    if vid >= VAL_IMM_INT_BASE: return vid != VAL_IMM_INT_ZERO
     val kind = val_kinds[vid]
     if kind == VAL_NIL: return false
     if kind == VAL_BOOL: return val_ints[vid] != 0
@@ -629,6 +657,7 @@ fn val_exists(vid: i64) -> bool:
     nil/None -> false, "" -> false, [] -> false.
     All others (including 0, false) -> true."""
     if vid < 0: return false
+    if vid >= VAL_IMM_INT_BASE: return true
     val kind = val_kinds[vid]
     if kind == VAL_NIL: return false
     if kind == VAL_TEXT: return val_texts[vid] != ""
@@ -639,6 +668,7 @@ fn val_exists(vid: i64) -> bool:
 
 pub fn val_to_text(vid: i64) -> text:
     if vid < 0: return "nil"
+    if vid >= VAL_IMM_INT_BASE: return "{vid - VAL_IMM_INT_ZERO}"
     val kind = val_kinds[vid]
     if kind == VAL_NIL: return "nil"
     if kind == VAL_BOOL:
@@ -677,12 +707,14 @@ pub fn val_kind_name(kind: i64) -> text:
 # ===== Equality =====
 
 pub fn val_equals(a: i64, b: i64) -> bool:
+    if a >= VAL_IMM_INT_BASE and b >= VAL_IMM_INT_BASE:
+        return a == b
     val ka = val_get_kind(a)
     val kb = val_get_kind(b)
     if ka != kb: return false
     if ka == VAL_NIL: return true
     if ka == VAL_BOOL: return val_ints[a] == val_ints[b]
-    if ka == VAL_INT: return val_ints[a] == val_ints[b]
+    if ka == VAL_INT: return val_get_int(a) == val_get_int(b)
     if ka == VAL_FLOAT: return val_floats[a] == val_floats[b]
     if ka == VAL_TEXT: return val_texts[a] == val_texts[b]
     false
@@ -698,16 +730,18 @@ fn core_val_make_string(s: text) -> i64:
 
 fn core_val_get_int(vid: i64) -> i64:
     if vid < 0: return 0
+    if vid >= VAL_IMM_INT_BASE: return vid - VAL_IMM_INT_ZERO
     if val_kinds[vid] != VAL_INT: return 0
     val_ints[vid]
 
 fn core_val_get_string(vid: i64) -> text:
-    if vid < 0: return ""
+    if vid < 0 or vid >= VAL_IMM_INT_BASE: return ""
     if val_kinds[vid] != VAL_TEXT: return ""
     val_texts[vid]
 
 fn core_val_type_tag(vid: i64) -> i64:
     if vid < 0: return VAL_NIL
+    if vid >= VAL_IMM_INT_BASE: return VAL_INT
     val_kinds[vid]
 
 fn core_val_is_truthy_i(vid: i64) -> i64:

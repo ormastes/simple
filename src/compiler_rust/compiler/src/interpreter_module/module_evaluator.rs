@@ -58,6 +58,25 @@ pub fn evaluate_module_exports_with_preloaded(
     global_enums: &mut Enums,
     preloaded_env: Option<&HashMap<String, Value>>,
 ) -> Result<ModuleExports, CompileError> {
+    // A module whose own evaluation failed during a lazy first-use load is
+    // refused with that error (its initialization must not run twice), and a
+    // failure now is recorded for the next load. No-op off the lazy path.
+    crate::interpreter::interpreter_module::lazy_init_enter_module(module_path)?;
+    let result = evaluate_module_exports_body(items, module_path, global_functions, global_classes, global_enums, preloaded_env);
+    if let Err(err) = &result {
+        crate::interpreter::interpreter_module::lazy_init_record_failure(module_path, err);
+    }
+    result
+}
+
+fn evaluate_module_exports_body(
+    items: &[Node],
+    module_path: Option<&Path>,
+    global_functions: &mut HashMap<String, Arc<FunctionDef>>,
+    global_classes: &mut HashMap<String, Arc<ClassDef>>,
+    global_enums: &mut Enums,
+    preloaded_env: Option<&HashMap<String, Value>>,
+) -> Result<ModuleExports, CompileError> {
     let _unit_scope = crate::units::scope::UnitScopeGuard::enter_module(
         module_path.map(|p| super::module_cache::module_owner_key(p)).as_deref(),
     );

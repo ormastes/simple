@@ -12,15 +12,15 @@ import unittest
 
 
 REPO = Path(__file__).resolve().parents[3]
-BASE_ROOTS = [
+ROOTS = [
     "src/compositions/kernel_llvm_cranelift", "src/compositions/cuda_disabled",
-    "src/compiler", "src/app", "src/lib", "src/plugins",
+    "src/compiler", "src/app", "src/lib", "src/os", "src/plugins",
+    "src/package_ownership", "src/compositions",
 ]
-WINDOWS_EXTRA_ROOTS = ["src/os", "src/package_ownership", "src/compositions"]
 
 
 class NextPhaseSourceRoots(unittest.TestCase):
-    def test_actual_recipe_preserves_platform_scoped_ordered_authority(self):
+    def test_actual_recipe_preserves_complete_ordered_authority_across_phases(self):
         git_bash = Path("C:/Program Files/Git/bin/bash.exe")
         bash = str(git_bash) if git_bash.is_file() else shutil.which("bash")
         self.assertIsNotNone(bash, "Bash is required for the actual shell recipe")
@@ -28,8 +28,6 @@ class NextPhaseSourceRoots(unittest.TestCase):
         cases += [(platform, "", phase) for platform in ("linux-x86_64", "darwin-aarch64") for phase in (1, 2)]
         for platform, suffix, phase in cases:
             next_phase = min(phase + 1, 4)
-            roots_expected = BASE_ROOTS + (WINDOWS_EXTRA_ROOTS if platform.startswith("windows-") else
-                                         ["src/os"] if platform == "linux-x86_64" and phase == 1 else [])
             with self.subTest(platform=platform, phase=phase), tempfile.TemporaryDirectory(
                     prefix="next-phase-source-roots-") as temp:
                 root = Path(temp).resolve()
@@ -62,7 +60,7 @@ class NextPhaseSourceRoots(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 args = (root / "captured-argv").read_text().splitlines()
                 roots = [args[i + 1] for i, arg in enumerate(args) if arg == "--source"]
-                self.assertEqual(roots, roots_expected)
+                self.assertEqual(roots, ROOTS)
                 self.assertNotIn("src", roots)
                 self.assertNotIn("src/os/smf", roots)
                 self.assertEqual(args[0], "native-build")

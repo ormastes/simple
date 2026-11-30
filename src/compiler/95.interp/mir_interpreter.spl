@@ -16,7 +16,7 @@
 
 use std.log.{debug, log_get_level, LOG_DEBUG}
 use compiler.mir.mir_data.*
-use compiler.mir.mir_instruction_support.{MirCallOrigin, mir_call_origin_text}
+use compiler.mir.mir_instruction_support.{MirCallOrigin}
 use compiler.interp.mir_interp_runtime.{mir_interp_runtime_arity_v1}
 use compiler.interp.execir.{ExecIrModule, ExecIrArenaCtx, execir_encode_call, execir_binop_code}
 use compiler.interp.mir_simd_interpreter.{MirSimdState, MirSimdShape}
@@ -43,6 +43,37 @@ export use compiler.interp.mir_interp_runtime.{mir_interp_call_runtime_fn, f64_t
 # ============================================================================
 # MIR Interpreter
 # ============================================================================
+
+class ExecIrMemoEntry:
+    """Memo entry caching an ExecIR encoding verdict, module, and arena."""
+    encoded: bool
+    module: ExecIrModule?
+    arena: ExecIrArenaCtx?
+
+fn _execir_hash_step(h: i64, x: i64, mult: i64) -> i64:
+    """Mix one 64-bit integer into a 31-bit rolling hash without signed overflow."""
+    val lo = x & 0xFFFFFFFF
+    val hi = (x >> 32) & 0xFFFFFFFF
+    val h1 = ((h * mult) + lo + 1) & 0x7FFFFFFF
+    ((h1 * mult) + hi + 17) & 0x7FFFFFFF
+
+fn _execir_hash_text(h: i64, s: text, mult: i64) -> i64:
+    """Mix a string's byte length and byte sequence into a rolling hash."""
+    val blen = s.byte_len()
+    var acc = _execir_hash_step(h, blen, mult)
+    var bi: i64 = 0
+    while bi < blen:
+        acc = _execir_hash_step(acc, s.byte_at(bi) as i64, mult)
+        bi = bi + 1
+    acc
+
+fn _execir_origin_tag(origin: MirCallOrigin) -> i64:
+    """Map MirCallOrigin to a compact integer tag without string allocation."""
+    match origin:
+        case MirCallOrigin.Source: 1
+        case MirCallOrigin.Runtime: 2
+        case MirCallOrigin.Foreign: 3
+        case MirCallOrigin.Unknown: 4
 
 class MirInterpreter:
     """
@@ -99,9 +130,7 @@ class MirInterpreter:
     # once, then always tree-walk). Arena is created ONCE per module and
     # reused across runs (memory efficiency). Kill switch: SIMPLE_EXECIR=0.
     execir_enabled: bool
-    execir_modules: {text: ExecIrModule}
-    execir_arenas: {text: ExecIrArenaCtx}
-    execir_verdicts: {text: i64}
+    execir_entries: {text: ExecIrMemoEntry}
     execir_probe_count: i64
     pending_exception_type_tag: i64
     simd_state: MirSimdState
@@ -145,9 +174,7 @@ impl MirInterpreter:
             frame_blocks_pool: [],
             # Read once at startup (default ON); never re-read per call.
             execir_enabled: (env_get_opt("SIMPLE_EXECIR") ?? "") != "0",
-            execir_modules: {},
-            execir_arenas: {},
-            execir_verdicts: {},
+            execir_entries: {},
             execir_probe_count: 0,
             pending_exception_type_tag: 0,
             simd_state: MirSimdState.create()
@@ -155,7 +182,7 @@ impl MirInterpreter:
 
     fn execir_memo_size() -> i64:
         """Number of memoized ExecIR verdicts (encodable AND nil)."""
-        self.execir_verdicts.len()
+        self.execir_entries.len()
 
     fn execir_probe_count_value() -> i64:
         """Number of encode attempts actually performed (memo misses)."""
@@ -357,9 +384,7 @@ impl MirInterpreter:
         self.cached_call_fn = None
         # Invalidate the ExecIR memo: encoded CALL targets bind to a table
         # snapshot, so a new table must force re-probe.
-        self.execir_modules = {}
-        self.execir_arenas = {}
-        self.execir_verdicts = {}
+        self.execir_entries = {}
 
     me _resolve_function(name: text) -> MirFunction?:
         """Resolve a callee by name with a one-entry cache for repeated
@@ -1426,51 +1451,102 @@ impl MirInterpreter:
     # ========================================================================
 
     fn _execir_key(func: MirFunction) -> text:
-        """Shallow memo key: name + shape + entry-block fingerprint.
+        """Shallow memo key: name + shape + single-pass structural fingerprint.
 
         Name + block/local counts alone collide when two functions share both
-        but differ in const payloads, so fold the entry block's instruction
-        kinds and const immediates into the key (cheap, no full encode)."""
-        # Build each byte-identical piece once, then flatten once. Repeated
-        # `key = key + piece` recopied the whole prefix for every instruction.
-        var key_parts: [text] = ["{func.name}#{func.blocks.len()}#{func.locals.len()}"]
-        # Encoded calls bind source-table authority. A same-shaped function
-        # whose non-entry call changes origin must not reuse that source plan.
-        for call_block in func.blocks:
-            for call_inst in call_block.instructions:
-                match call_inst.kind:
-                    case Call(_, target, _):
-                        val name = _extract_func_name(target) ?? ""
-                        key_parts.push("|call:{call_block.id.id}:{name.len()}:{name}:{mir_call_origin_text(target.call_origin)}")
-                    case CallIndirect(_, target, _, _):
-                        key_parts.push("|indirect:{call_block.id.id}:{mir_call_origin_text(target.call_origin)}")
-                    case _: pass
-            match call_block.terminator:
-                case CallTerminator(_, target, _, _, _, _, _):
-                    val name = _extract_func_name(target) ?? ""
-                    key_parts.push("|invoke:{call_block.id.id}:{name.len()}:{name}:{mir_call_origin_text(target.call_origin)}")
-                case _: pass
+        but differ in const payloads or call origins, so fold call origins/targets
+        and entry-block instruction kinds/consts in a single pass with zero
+        per-instruction string allocations.
+        """
         val entry_id = func.entry_block.id
+        var h1: i64 = (func.blocks.len() * 131 + func.locals.len() * 17 + entry_id * 7) & 0x7FFFFFFF
+        var h2: i64 = (entry_id * 977 + func.blocks.len() * 31 + func.locals.len()) & 0x7FFFFFFF
+        val m1: i64 = 16777619
+        val m2: i64 = 65599
         for block in func.blocks:
-            if block.id.id == entry_id:
-                for inst in block.instructions:
-                    val piece = match inst.kind:
-                        case Const(dest, value, type_):
+            val bid = block.id.id
+            val is_entry = bid == entry_id
+            for inst in block.instructions:
+                match inst.kind:
+                    case Call(_, target, _):
+                        val cname = _extract_func_name(target) ?? ""
+                        val otag = _execir_origin_tag(target.call_origin)
+                        h1 = _execir_hash_step(h1, 101, m1)
+                        h1 = _execir_hash_step(h1, bid, m1)
+                        h1 = _execir_hash_step(h1, otag, m1)
+                        h1 = _execir_hash_text(h1, cname, m1)
+                        h2 = _execir_hash_step(h2, 101, m2)
+                        h2 = _execir_hash_step(h2, bid, m2)
+                        h2 = _execir_hash_step(h2, otag, m2)
+                        h2 = _execir_hash_text(h2, cname, m2)
+                        if is_entry:
+                            h1 = _execir_hash_step(h1, 91, m1)
+                            h2 = _execir_hash_step(h2, 91, m2)
+                    case CallIndirect(_, target, _, _):
+                        val otag = _execir_origin_tag(target.call_origin)
+                        h1 = _execir_hash_step(h1, 102, m1)
+                        h1 = _execir_hash_step(h1, bid, m1)
+                        h1 = _execir_hash_step(h1, otag, m1)
+                        h2 = _execir_hash_step(h2, 102, m2)
+                        h2 = _execir_hash_step(h2, bid, m2)
+                        h2 = _execir_hash_step(h2, otag, m2)
+                        if is_entry:
+                            h1 = _execir_hash_step(h1, 92, m1)
+                            h2 = _execir_hash_step(h2, 92, m2)
+                    case Const(_, value, _):
+                        if is_entry:
                             match value:
-                                case Int(v): "|i{v}"
-                                case Bool(v): if v: "|b1" else: "|b0"
-                                case _: "|c?"
-                        case Copy(dest, src): "|cp"
-                        case Move(dest, src): "|mv"
-                        case BinOp(dest, op, left, right): "|o{execir_binop_code(op)}"
-                        case UnaryOp(dest, op, operand): "|u"
-                        case _: "|x"
-                    key_parts.append(piece)
-                # MIR has one entry block. Stop here rather than scanning the
-                # remaining blocks; join preserves the prior key byte-for-byte.
-                return key_parts.join("")
-        # Malformed MIR with an absent entry retains the old base-only key.
-        key_parts.join("")
+                                case Int(v):
+                                    h1 = _execir_hash_step(h1, 11, m1)
+                                    h1 = _execir_hash_step(h1, v, m1)
+                                    h2 = _execir_hash_step(h2, 11, m2)
+                                    h2 = _execir_hash_step(h2, v, m2)
+                                case Bool(b):
+                                    val bv = if b: 1 else: 0
+                                    h1 = _execir_hash_step(h1, 12, m1)
+                                    h1 = _execir_hash_step(h1, bv, m1)
+                                    h2 = _execir_hash_step(h2, 12, m2)
+                                    h2 = _execir_hash_step(h2, bv, m2)
+                                case _:
+                                    h1 = _execir_hash_step(h1, 13, m1)
+                                    h2 = _execir_hash_step(h2, 13, m2)
+                    case Copy(_, _):
+                        if is_entry:
+                            h1 = _execir_hash_step(h1, 21, m1)
+                            h2 = _execir_hash_step(h2, 21, m2)
+                    case Move(_, _):
+                        if is_entry:
+                            h1 = _execir_hash_step(h1, 22, m1)
+                            h2 = _execir_hash_step(h2, 22, m2)
+                    case BinOp(_, op, _, _):
+                        if is_entry:
+                            val bcode = execir_binop_code(op)
+                            h1 = _execir_hash_step(h1, 31, m1)
+                            h1 = _execir_hash_step(h1, bcode, m1)
+                            h2 = _execir_hash_step(h2, 31, m2)
+                            h2 = _execir_hash_step(h2, bcode, m2)
+                    case UnaryOp(_, _, _):
+                        if is_entry:
+                            h1 = _execir_hash_step(h1, 41, m1)
+                            h2 = _execir_hash_step(h2, 41, m2)
+                    case _:
+                        if is_entry:
+                            h1 = _execir_hash_step(h1, 51, m1)
+                            h2 = _execir_hash_step(h2, 51, m2)
+            match block.terminator:
+                case CallTerminator(_, target, _, _, _, _, _):
+                    val tname = _extract_func_name(target) ?? ""
+                    val otag = _execir_origin_tag(target.call_origin)
+                    h1 = _execir_hash_step(h1, 103, m1)
+                    h1 = _execir_hash_step(h1, bid, m1)
+                    h1 = _execir_hash_step(h1, otag, m1)
+                    h1 = _execir_hash_text(h1, tname, m1)
+                    h2 = _execir_hash_step(h2, 103, m2)
+                    h2 = _execir_hash_step(h2, bid, m2)
+                    h2 = _execir_hash_step(h2, otag, m2)
+                    h2 = _execir_hash_text(h2, tname, m2)
+                case _: pass
+        "{func.name}#{func.blocks.len()}#{func.locals.len()}#{h1}_{h2}"
 
     me execute_function(func: MirFunction) -> (i64?, InterpError?):
         """Execute a MIR function and return result.
@@ -1482,23 +1558,23 @@ impl MirInterpreter:
         disables the tier entirely (env read once at create)."""
         if self.execir_enabled:
             val ekey = self._execir_key(func)
-            var verdict = self.execir_verdicts[ekey] ?? -1
-            if verdict < 0:
+            var entry_opt = self.execir_entries.get(ekey)
+            if entry_opt.is_none():
                 self.execir_probe_count = self.execir_probe_count + 1
                 val em = execir_encode_call(func, self.function_table)
-                if em.?:
+                val built = if em.?:
                     val m = em.unwrap()
-                    self.execir_modules[ekey] = m
-                    self.execir_arenas[ekey] = ExecIrArenaCtx.create(m)
-                    verdict = 1
+                    ExecIrMemoEntry(encoded: true, module: Some(m), arena: Some(ExecIrArenaCtx.create(m)))
                 else:
-                    verdict = 0
-                self.execir_verdicts[ekey] = verdict
-            if verdict == 1:
+                    ExecIrMemoEntry(encoded: false, module: None, arena: None)
+                self.execir_entries[ekey] = built
+                entry_opt = Some(built)
+            val memo = entry_opt.unwrap()
+            if memo.encoded:
                 self.current_function = func.name
                 self.error_frames = []
-                val m = self.execir_modules[ekey]
-                var ctx = self.execir_arenas[ekey]
+                val m = memo.module.unwrap()
+                var ctx = memo.arena.unwrap()
                 val r = ctx.run(m)
                 if (r[1]).?:
                     self._record_error_frame()

@@ -10,6 +10,11 @@ use os.posix.dynlib_sffi.{call_bytes_fn_v1}
 use std.common.crypto.chacha20_poly1305.{chacha20_poly1305_encrypt}
 use std.common.crypto.chacha20_poly1305_dyn_abi.{chacha20_poly1305_dyn_input}
 
+pub struct QualifiedCryptoReceiptV1:
+    provider_kind: text
+    assurance: text
+    ciphertext: [u8]
+
 fn chacha20_poly1305_encrypt_dyn(addr: i64, key: [u8], nonce: [u8], aad: [u8], plaintext: [u8]) -> [u8]:
     """Returns `ciphertext || tag[16]`, same as `chacha20_poly1305_encrypt`."""
     if addr != 0:
@@ -19,4 +24,39 @@ fn chacha20_poly1305_encrypt_dyn(addr: i64, key: [u8], nonce: [u8], aad: [u8], p
             return call.bytes
     chacha20_poly1305_encrypt(key, nonce, plaintext, aad)
 
-export chacha20_poly1305_encrypt_dyn
+pub fn chacha20_poly1305_encrypt_qualified(
+    addr: i64,
+    key: [u8],
+    nonce: [u8],
+    aad: [u8],
+    plaintext: [u8],
+    require_dynamic: bool
+) -> Result<QualifiedCryptoReceiptV1, text>:
+    """Qualified AEAD facade: reports provider identity/assurance and refuses
+    silent static fallback when policy requires a dynamic validated module.
+    """
+    if key.len() != 32:
+        return Err("invalid key length for ChaCha20-Poly1305")
+    if nonce.len() != 12:
+        return Err("invalid nonce length for ChaCha20-Poly1305")
+    if addr != 0:
+        val input = chacha20_poly1305_dyn_input(key, nonce, aad, plaintext)
+        val call = call_bytes_fn_v1(addr, input, plaintext.len() + 16)
+        if call.ok:
+            return Ok(QualifiedCryptoReceiptV1(
+                provider_kind: "dynamic-smf",
+                assurance: "qualified-dynamic-module",
+                ciphertext: call.bytes
+            ))
+        if require_dynamic:
+            return Err("dynamic crypto module call failed and static fallback is prohibited by policy")
+    if require_dynamic:
+        return Err("dynamic crypto module unavailable (addr=0) and static fallback is prohibited by policy")
+    val out = chacha20_poly1305_encrypt(key, nonce, plaintext, aad)
+    Ok(QualifiedCryptoReceiptV1(
+        provider_kind: "static-pure-simple",
+        assurance: "software-portable-reference",
+        ciphertext: out
+    ))
+
+export chacha20_poly1305_encrypt_dyn, QualifiedCryptoReceiptV1, chacha20_poly1305_encrypt_qualified

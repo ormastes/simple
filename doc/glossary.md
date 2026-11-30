@@ -292,6 +292,48 @@ Simple uses two codegen backends:
 - LLVM: release/native-focused builds.
 - Cranelift: fast debug/dev path.
 
+## Simple Tile DSL
+The backend-independent tile-programming surface of Simple: ordinary `@simd`
+functions, calls, and named arguments over typed tensor views; no tile-specific
+keyword, no backend name in `.spl` source. Design:
+`doc/05_design/compiler/simple_tile_dsl_2026-11-29.md`; plan:
+`doc/03_plan/compiler/tile_dsl/simple_tile_dsl_implementation_plan_2026-11-30.md`.
+Terms (2026-11-30):
+
+- **Simple Tile** — one logical rectangle of an output (or operand) view that a
+  cooperative worker group owns during an iteration of a tile domain. Its
+  *nominal* extent is the configured tile shape; its *valid* extent is clipped to
+  the view (tails).
+- **Tile domain** — the compiler-recognized cooperative iteration space formed
+  by `for t in gpu.tiles(view, shape: ...)`. Not a scalar loop: one iteration is
+  executed by a worker group with uniform control flow, and the compiler owns
+  the mapping of tiles to groups.
+- **Fragment** — a logical, register-resident local value or accumulator
+  (`gpu.fragment<T>(shape, fill: ...)`) with no addressable memory; MMA and
+  epilogues produce/consume fragments; a *store* writes only its valid extent.
+- **Pending operation** — a typed handle for device work that has been issued
+  but whose completion/visibility is not yet established (async copy, MMA in
+  flight). It lives under one submitted operation and never becomes a host
+  completion handle.
+- **Pipeline slot** — one rotating buffer stage of `gpu.pipeline(range, step,
+  stages: n)`. A slot is *ready* after its copy completes, *held* while a
+  consumer reads it, and may be reused only after consumer completion; the
+  canonical verifier rejects read-before-ready and stale-slot reuse.
+- **Producer API vs device API** — a *producer* turns tile IR into an artifact
+  (native Simple lowering, TileLang, CUTLASS AOT, CuTe); a *device API* runs an
+  artifact (CUDA, Vulkan, Metal, HIP provider). Selection of both is
+  configuration (`config/var.sdn` `processing.*`), never source.
+- **Tile IR** — the versioned, backend-neutral descriptor family under
+  `std.common.processing` (`tile_ir.spl`: views, GEMM descriptor, output
+  region; planned: regions, masks, effects) with a CPU reference oracle.
+- **Capability row** — a provider's declared support for one (operation, dtype,
+  layout, numeric policy) tuple with a level (reference / native / native +
+  optional acceleration / unsupported); a *required* row missing fails before
+  submission, a *preferred* one is recorded as provenance.
+- **Device-origin evidence** — readback proven to come from the selected device
+  (`ProcessingBackendOrigin`), as distinct from compile evidence or a host
+  fallback; compile and readback are separate gates.
+
 ## ExecTarget (Compute Target Mode)
 The config/env-selectable execution-target policy for the GPU/CPU stdlib. Modeled on SYCL
 `device_type` (tag the **device class**, runtime picks the backend) — NOT on backend-API-named

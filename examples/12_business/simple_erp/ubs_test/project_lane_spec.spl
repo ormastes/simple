@@ -1,0 +1,94 @@
+# @cover src/lanes/project.spl 80%
+"""
+# Project Lane
+
+Projects, task transitions, logged hours, budget burn, margin math,
+and guarded project writes.
+"""
+
+use std.spec
+use framework.guarded.{Tenant, Actor, Session}
+use framework.registry.{erp_lanes}
+use lanes.project.{
+    Project, ProjectTask, validate_project, validate_task,
+    start_task, complete_task, log_task_hours,
+    project_margin_minor, project_over_budget, project_burn_bps,
+    submit_project_write
+}
+
+describe "Project lane — guarded writes":
+    it "accepts a valid project write through erp_lanes":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: true }
+        val proj = Project { id: 1, name: "ERP Rollout", customer: "Acme", budget_minor: 500000, billed_minor: 200000, cost_minor: 120000, status: "active" }
+        var used: [text] = []
+        val res = submit_project_write(lanes, session, tenant, user, proj, "proj-1", used)
+        expect(res.ok).to_equal(true)
+        expect(res.reason).to_equal("accepted")
+
+    it "denies an inactive session":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: false }
+        val proj = Project { id: 1, name: "ERP Rollout", customer: "Acme", budget_minor: 500000, billed_minor: 200000, cost_minor: 120000, status: "active" }
+        var used: [text] = []
+        val res = submit_project_write(lanes, session, tenant, user, proj, "proj-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("invalid-session")
+
+    it "forbids an auditor from writing":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 3, name: "Jae", role: "auditor" }
+        val session = Session { token: "sess-3", user_id: 3, tenant_id: "t1", active: true }
+        val proj = Project { id: 1, name: "ERP Rollout", customer: "Acme", budget_minor: 500000, billed_minor: 200000, cost_minor: 120000, status: "active" }
+        var used: [text] = []
+        val res = submit_project_write(lanes, session, tenant, user, proj, "proj-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("forbidden")
+
+    it "rejects an invalid project":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: true }
+        val bad = Project { id: 0, name: "", customer: "", budget_minor: -1, billed_minor: 0, cost_minor: 0, status: "active" }
+        var used: [text] = []
+        val res = submit_project_write(lanes, session, tenant, user, bad, "proj-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("invalid-record")
+
+    it "rejects a duplicate idempotency key":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: true }
+        val proj = Project { id: 1, name: "ERP Rollout", customer: "Acme", budget_minor: 500000, billed_minor: 200000, cost_minor: 120000, status: "active" }
+        var used: [text] = []
+        used.push("proj-1")
+        val res = submit_project_write(lanes, session, tenant, user, proj, "proj-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("duplicate-key")
+
+describe "Project lane — tasks and financials":
+    it "transitions tasks forward-only and logs hours":
+        val t0 = ProjectTask { id: 1, project_id: 1, title: "Configure COA", assignee: "Ara", estimated_hours: 8, logged_hours: 0, status: "todo" }
+        assert_true(validate_task(t0))
+        expect(complete_task(t0).status).to_equal("todo")
+        val t1 = log_task_hours(start_task(t0), 6)
+        expect(t1.status).to_equal("in_progress")
+        expect(t1.logged_hours).to_equal(6)
+        val t2 = complete_task(t1)
+        expect(t2.status).to_equal("done")
+
+    it "computes margin, burn bps, and over-budget flag":
+        val p1 = Project { id: 1, name: "Rollout", customer: "Acme", budget_minor: 100000, billed_minor: 120000, cost_minor: 75000, status: "active" }
+        assert_true(validate_project(p1))
+        expect(project_margin_minor(p1)).to_equal(45000)
+        assert_false(project_over_budget(p1))
+        expect(project_burn_bps(p1)).to_equal(7500)
+        val p2 = Project { id: 2, name: "Overrun", customer: "Beta", budget_minor: 100000, billed_minor: 90000, cost_minor: 110000, status: "active" }
+        assert_true(project_over_budget(p2))

@@ -69,6 +69,9 @@ use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
     vulkan_sffi_copy_to_buffer_u32,
     vulkan_sffi_accepted_compute_submit_count,
     vulkan_sffi_submit_and_wait_fence,
+    vulkan_sffi_submit_with_semaphores,
+    vulkan_sffi_wait_fence,
+    vulkan_sffi_destroy_fence,
     vulkan_sffi_copy_from_buffer,
     vulkan_sffi_read_buffer_bytes, vulkan_sffi_read_buffer_regions_bytes,
     vulkan_sffi_readback_u32_into,
@@ -85,7 +88,7 @@ use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
     vulkan_sffi_last_present_copy_bytes, vulkan_sffi_last_present_copy_rects,
     vulkan_sffi_destroy_swapchain
 }
-use std.gc_async_mut.gpu.engine2d.vulkan_session.{VulkanSession}
+use std.gc_async_mut.gpu.engine2d.vulkan_session.{VulkanSession, vulkan_shared_session}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan_font_types.{VulkanFontPipelineEvidence}
 # Constants this module originally defined and still owes its consumers (the
 # gc_sync_mut facade, specs, and sibling modules) after they moved to the
@@ -260,6 +263,7 @@ class VulkanBackend:
     w: i32
     h: i32
     d_framebuffer: i64          # Vulkan storage buffer handle
+    owns_framebuffer: bool      # False when borrowing parent/external framebuffer (e.g. CudaVulkanBackend)
     # Shader module handles
     shader_clear: i64
     shader_rect_filled: i64
@@ -594,6 +598,7 @@ class VulkanBackend:
             w: 0,
             h: 0,
             d_framebuffer: 0,
+            owns_framebuffer: true,
             shader_clear: 0,
             shader_rect_filled: 0,
             shader_affine_coverage_rect: 0,
@@ -906,6 +911,16 @@ impl RenderBackend for VulkanBackend:
     fn name() -> text:
         "vulkan"
 
+    me init_shared(width: i32, height: i32) -> bool:
+        """Initialise this surface reusing the process-global VulkanSession cache."""
+        self.last_error = ""
+        var session = vulkan_shared_session()
+        if not session.is_valid():
+            val reason = if session.init_error == "": "shared-session-invalid" else: session.init_error
+            self.last_error = "Vulkan shared session initialization failed: " + reason
+            return false
+        self.init_with_session(width, height, session)
+
     me init(width: i32, height: i32) -> bool:
         self.last_error = ""
         var session = VulkanSession.create()
@@ -1048,9 +1063,11 @@ impl RenderBackend for VulkanBackend:
         # Usage 0x80 = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
         if existing_fb > 0:
             self.d_framebuffer = existing_fb
+            self.owns_framebuffer = false
         else:
             val fb_size = _i64(width) * _i64(height) * 4
             self.d_framebuffer = vulkan_sffi_alloc_buffer(fb_size, 0x80)
+            self.owns_framebuffer = true
         if self.d_framebuffer == 0:
             self.last_error = "vulkan_sffi_alloc_buffer failed: " + vulkan_sffi_last_error()
             self._clear_borrowed_pipeline_handles()
@@ -1058,9 +1075,9 @@ impl RenderBackend for VulkanBackend:
             self.owns_session = false
             return false
 
-        # Allocate host readback buffer
-        val total = width * height
-        self.host_buf = [0u32; total]
+        # Defer host readback buffer allocation until read_pixels() or host fallback
+        # runs, cutting per-surface RSS on GPU-resident paths.
+        self.host_buf = []
 
         self.clip_x = 0
         self.clip_y = 0
@@ -1452,9 +1469,10 @@ impl RenderBackend for VulkanBackend:
             self.embed_scratch_h = 0
         if self.owns_session:
             # Session owns shaders/pipelines — do not destroy them here
-            if self.d_framebuffer != 0:
+            if self.d_framebuffer != 0 and self.owns_framebuffer:
                 vulkan_sffi_free_buffer(self.d_framebuffer)
-                self.d_framebuffer = 0
+            self.d_framebuffer = 0
+            self.owns_framebuffer = true
             self.host_buf = []
             self.present_damage_rects = []
             self.present_damage_valid = false
@@ -1496,9 +1514,10 @@ impl RenderBackend for VulkanBackend:
         if self.shader_gradient != 0: vulkan_sffi_destroy_shader(self.shader_gradient)
         if self.shader_blit != 0: vulkan_sffi_destroy_shader(self.shader_blit)
         # Free framebuffer
-        if self.d_framebuffer != 0:
+        if self.d_framebuffer != 0 and self.owns_framebuffer:
             vulkan_sffi_free_buffer(self.d_framebuffer)
-            self.d_framebuffer = 0
+        self.d_framebuffer = 0
+        self.owns_framebuffer = true
         self.host_buf = []
         self.present_damage_rects = []
         self.present_damage_valid = false
@@ -1569,7 +1588,9 @@ impl RenderBackend for VulkanBackend:
     fn affine_coverage_ready() -> bool:
         (self.initialized and not self.completion_unknown and
             not self.cpu_fallback_host_surface and
-            self.d_framebuffer > 0 and self.pipe_affine_coverage_rect > 0 and
+            self.d_framebuffer > 0 and
+            (self.pipe_affine_coverage_rect > 0 or
+                (self.owns_session and not self.session.affine_coverage_attempted)) and
             self.mask_buf.len() == 0)
 
     me draw_affine_rect_coverage(rx: i32, ry: i32, rw: i32, rh: i32,
@@ -1578,6 +1599,11 @@ impl RenderBackend for VulkanBackend:
         """Paint one opaque affine polygon by device pixel-square coverage."""
         if (not self.affine_coverage_ready() or rw <= 0 or rh <= 0 or
             color_a(color) != 255 or self.mask_buf.len() != 0):
+            return false
+        if self.pipe_affine_coverage_rect <= 0 and self.owns_session:
+            self.pipe_affine_coverage_rect = self.session.ensure_affine_coverage_pipeline()
+            self.shader_affine_coverage_rect = self.session.shader_affine_coverage_rect
+        if self.pipe_affine_coverage_rect <= 0:
             return false
         val pc = _pack_affine_coverage_pc(rx, ry, rw, rh, self.w, self.h,
             color, local_w, local_h, a, b, c, d, tx, ty)
@@ -1626,14 +1652,6 @@ impl RenderBackend for VulkanBackend:
                 self.mark_cpu_fallback("rect-size-overflow")
                 return
             self._fallback_fill_rect_host(x, y, w, h, color)
-            return
-        if color_a(color) < 255:
-            val pixel_count = _i64(w) * _i64(h)
-            if pixel_count > 2147483647:
-                self.mark_cpu_fallback("alpha-rect-size-overflow")
-                return
-            val pixels: [u32] = [color; w * h]
-            self._draw_image_blend_impl(x, y, w, h, pixels, VK_IMAGE_COMPOSITE_SRC_OVER_SOLID)
             return
         if self.mask_buf.len() > 0:
             # The rect compute kernel packs clip state but has no mask plane,
@@ -1846,15 +1864,30 @@ impl RenderBackend for VulkanBackend:
 
     me draw_rounded_rect(x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32):
         if self.completion_unknown: return
-        # Filled rounded rect composed from real GPU draw_rect_filled dispatches
-        # (3 band rects + 4 anti-aliased corner boxes), matching SoftwareBackend
-        # exactly — this IS the Vulkan lane's implementation of the SHARED
-        # ROUNDED-RECT CORNER COVERAGE FORMULA v1, since the AA lives in the emu
-        # expansion and reaches the GPU as per-pixel alpha-modulated fills. The
-        # formula is defined once above emu_draw_rounded_rect in backend_emu.spl.
-        # The dedicated rounded_rect SPIR-V kernel fills a plain rect (ignores the
-        # corner radius), diverging from the engine contract, so it stays unwired.
-        # See bug vulkan_raster_kernels_noop_and_divergent_2026-06-17.
+        if w <= 0 or h <= 0 or color_a(color) == 0:
+            return
+        if self.clip_enabled and (self.clip_w <= 0 or self.clip_h <= 0):
+            return
+        if not self.cpu_fallback_host_surface and self.mask_buf.len() == 0:
+            if self.pipe_rounded_rect <= 0 and self.owns_session:
+                self.pipe_rounded_rect = self.session.ensure_rounded_rect_pipeline()
+                self.shader_rounded_rect = self.session.shader_rounded_rect
+            if self.pipe_rounded_rect > 0 and self.d_framebuffer > 0:
+                val pc = _pack_rounded_rect_pc(
+                    x, y, w, h, radius, color, self.w, self.h,
+                    self.clip_x, self.clip_y, self.clip_w, self.clip_h, self.clip_enabled)
+                val gx = (_i64(w) + 15) / 16
+                val gy = (_i64(h) + 15) / 16
+                self.hint_damage(_i64(x), _i64(y), _i64(w), _i64(h))
+                val dispatched = self._dispatch_framebuffer_checked(
+                    self.pipe_rounded_rect, pc, gx, gy, 1, "rounded-rect-dispatch-failed")
+                if dispatched > 0:
+                    self.dirty = true
+                    self.host_mirror_frame_fresh = false
+                    return
+                if dispatched < 0:
+                    self.completion_unknown = true
+                    return
         emu_draw_rounded_rect(self, x, y, w, h, radius, color)
 
     me draw_triangle_filled(x1: i32, y1: i32, x2: i32, y2: i32, x3: i32, y3: i32, color: u32):
@@ -2076,8 +2109,8 @@ impl RenderBackend for VulkanBackend:
         # byte what the interpreted loop below produces. That loop is
         # `4 * pixel_count` interpreted array stores (2.7M for one 900x760
         # full-surface composite) and is the measured dominant term of this
-        # function. Opt-in via `SIMPLE_VK_IMAGE_UPLOAD=u32`; see
-        # `_VULKAN_IMAGE_UPLOAD_U32_REQUESTED` for why it cannot be the default.
+        # function. Default ON; `SIMPLE_VK_IMAGE_UPLOAD=bytes` forces the byte
+        # lane below (see `_VULKAN_IMAGE_UPLOAD_U32_REQUESTED`).
         var upload_ok = false
         if vulkan_image_upload_u32_requested():
             upload_ok = vulkan_sffi_copy_to_buffer_u32(d_src, pixels, 0)
@@ -3047,14 +3080,9 @@ impl RenderBackend for VulkanBackend:
         self.damage_rect_px = 0
         self.mirror_copy_iterations = 0
         var copy: [u32] = [0u32; self.w * self.h]
-        # One native slot memcpy instead of an interpreted per-pixel loop. The
-        # loop was ~482 ms per 7680x4320 frame — more than half the frame, and
-        # ~100x the GPU transfer it accompanies. The facade falls back to the
-        # element loop itself when the native ABI is unavailable, so this stays
-        # correct on every lane; a failure here is a hard failure, never a
-        # partially-written destination.
-        if not vulkan_sffi_copy_u32_into(copy, self.host_buf, self.w * self.h):
-            return engine2d_readback([], "readback_failed")
+        if self.host_buf.len() == self.w * self.h:
+            if not vulkan_sffi_copy_u32_into(copy, self.host_buf, self.w * self.h):
+                return engine2d_readback([], "readback_failed")
         if self.cpu_fallback_used:
             engine2d_readback(copy, "cpu_fallback")
         else:
@@ -3279,6 +3307,8 @@ impl RenderBackend for VulkanBackend:
         if self.cpu_fallback_host_surface:
             self.last_error = "glass-device-host-surface-active"
             return false
+        if self.owns_session and self.session.pipe_glass_material <= 0:
+            self.session.ensure_glass_material_pipeline()
         if self.pipe_blit <= 0 or self.session.pipe_glass_material <= 0:
             self.last_error = if self.session.glass_error != "":
                 self.session.glass_error
@@ -3383,6 +3413,8 @@ impl RenderBackend for VulkanBackend:
             return false
         if self.cpu_fallback_host_surface:
             return false
+        if self.owns_session and self.session.pipe_blur_rect <= 0:
+            self.session.ensure_blur_rect_pipeline()
         if self.pipe_blit <= 0 or self.session.pipe_blur_rect <= 0:
             return false
         if self.mask_buf.len() > 0:
@@ -3491,6 +3523,8 @@ impl RenderBackend for VulkanBackend:
             return false
         if self.cpu_fallback_host_surface:
             return false
+        if self.owns_session and self.session.pipe_shadow_rect <= 0:
+            self.session.ensure_shadow_rect_pipeline()
         if self.pipe_blit <= 0 or self.session.pipe_shadow_rect <= 0:
             return false
         if self.mask_buf.len() > 0:
@@ -3617,6 +3651,8 @@ impl RenderBackend for VulkanBackend:
         """
         if self.completion_unknown or not self.initialized or self.d_framebuffer <= 0 or layer_buf <= 0:
             return false
+        if self.owns_session and self.session.pipe_css_group_restore <= 0:
+            self.session.ensure_css_group_restore_pipeline()
         if self.session.pipe_css_group_restore <= 0 or self.cpu_fallback_used or self.cpu_fallback_host_surface:
             return false
         if self.mask_buf.len() > 0 or self.clip_enabled:
@@ -3759,6 +3795,8 @@ impl RenderBackend for VulkanBackend:
             return false
         if self.cpu_fallback_host_surface:
             return false
+        if self.owns_session and self.session.pipe_gradient_layer <= 0:
+            self.session.ensure_gradient_layer_pipeline()
         if self.pipe_blit <= 0 or self.session.pipe_gradient_layer <= 0:
             return false
         if self.mask_buf.len() > 0:
@@ -4158,10 +4196,37 @@ pub fn vulkan_timing_add(bucket: i64, started_us: i64):
 # next to it. The raw `vulkan_sffi_submit_*` facades stay in `nogc_sync_mut`,
 # which cannot see this timing table — that is why the counted door lives here and
 # not one layer down.
+var _vk_pending_wait_semaphore: i64 = 0
+
+# reason: low-level Vulkan binary semaphore SFFI handle passed across CudaVulkanBackend interop
+# @allow(primitive_api)
+pub fn vulkan_set_pending_wait_semaphore(sem: i64):
+    """Register an external binary semaphore to wait on at the next Vulkan submit."""
+    _vk_pending_wait_semaphore = sem
+
+# reason: low-level Vulkan binary semaphore SFFI handle consumed by vulkan_counted_submit_and_wait_fence
+# @allow(primitive_api)
+pub fn vulkan_take_pending_wait_semaphore() -> i64:
+    """Take and clear any pending external binary semaphore for Vulkan queue submission."""
+    val s = _vk_pending_wait_semaphore
+    _vk_pending_wait_semaphore = 0
+    s
+
 pub fn vulkan_counted_submit_and_wait_fence(cmd: i64) -> i64:
     """Fenced queue submit, folded into `VK_T_SFFI_SUBMIT`. No-op unless armed."""
     val started = vulkan_timing_now_us()
-    val fence = vulkan_sffi_submit_and_wait_fence(cmd)
+    val wait_sem = vulkan_take_pending_wait_semaphore()
+    var fence: i64 = 0
+    if wait_sem > 0:
+        fence = vulkan_sffi_submit_with_semaphores(cmd, wait_sem, 0)
+        if fence > 0:
+            val waited = vulkan_sffi_wait_fence(fence, 5000000000)
+            if not waited:
+                val _df = vulkan_sffi_destroy_fence(fence)
+                vulkan_timing_add(VK_T_SFFI_SUBMIT, started)
+                return -1
+    else:
+        fence = vulkan_sffi_submit_and_wait_fence(cmd)
     vulkan_timing_add(VK_T_SFFI_SUBMIT, started)
     fence
 

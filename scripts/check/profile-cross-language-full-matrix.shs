@@ -61,6 +61,8 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 cd "$ROOT"
 
 ARTIFACT_DIR="${FULL_MATRIX_ARTIFACT_DIR:-$ROOT/build/test-artifacts/05_perf/cross_language_full_matrix}"
+mkdir -p "$ARTIFACT_DIR"
+ARTIFACT_DIR=$(CDPATH= cd -- "$ARTIFACT_DIR" && pwd -P)
 [ -n "$OUT_PATH" ] || OUT_PATH="$ARTIFACT_DIR/receipt.sdn"
 SCRATCH="$ARTIFACT_DIR/scratch"
 RT_CACHE_DIR="$ARTIFACT_DIR/rt_cache"
@@ -882,6 +884,7 @@ echo "oracles: med=$ORACLE_MED int=$ORACLE_INT fib=$ORACLE_FIB arr=$ORACLE_ARR s
 # Helper to build Simple native binary and measure compile speed + RAM + storage
 compile_simple_native() {
     _wname=$1; _src=$2; _out=$3; _cdir="$SCRATCH/cache/$_wname"
+    _compile_opt=${4:-0}
     mkdir -p "$_cdir"
     _m_out=$(native_path "$_out")
     _m_cdir=$(native_path "$_cdir")
@@ -898,7 +901,7 @@ compile_simple_native() {
         _target_flag="--target x86_64-pc-windows-gnu"
         _env="$_env;SIMPLE_LLVM_MINGW_ROOT=$SIMPLE_LLVM_MINGW_ROOT;SIMPLE_LLVM_BIN=$SIMPLE_LLVM_BIN;CC=$SIMPLE_LLVM_MINGW_ROOT/bin/clang.exe"
     fi
-    _args="native-build \"$_m_src\" --runtime-bundle core-c-bootstrap --mode one-binary --profile dev --backend llvm $_target_flag --threads 1 --cache-dir \"$_m_cdir\" --output \"$_m_out\""
+    _args="native-build \"$_m_src\" --runtime-bundle core-c-bootstrap --mode one-binary --profile dev --opt-level=$_compile_opt --backend llvm $_target_flag --threads 1 --cache-dir \"$_m_cdir\" --output \"$_m_out\""
     _res=$(run_timed_samples "$SIMPLE_NATIVE_COMPILER" "$_args" "__ANY__" 0 "$COMPILE_RUNS" "$ROOT" "$_env")
     printf '%s|%s\n' "$_res" "$(dir_bytes_of "$_cdir")"
 }
@@ -950,7 +953,10 @@ EOF
 }
 
 build_simple_native_exec() {
-    _wname=$1; _src=$2; _out=$3
+    _wname=$1; _src=$2; _out=$3; _exec_opt=$4
+    _exec_log="$ARTIFACT_DIR/$_wname-native-build.log"
+    printf 'workload=%s opt_level=%s\n' "$_wname" "$_exec_opt" >"$_exec_log"
+    printf 'native_build_log=%s\n' "$_exec_log" >&2
     if [ "$IS_WINDOWS" = 1 ] && ensure_simple_rt_archive; then
         _cdir="$SCRATCH/cache/${_wname}_obj"
         _obj="$SCRATCH/out/${_wname}.o"
@@ -974,15 +980,16 @@ build_simple_native_exec() {
            SIMPLE_LLVM_MINGW_ROOT="$SIMPLE_LLVM_MINGW_ROOT" \
            SIMPLE_LLVM_BIN="$SIMPLE_LLVM_BIN" \
            CC="$_cc" \
-           "$SIMPLE_NATIVE_COMPILER" native-build "$_m_src" --emit-object --runtime-bundle core-c-bootstrap --mode one-binary --profile dev --backend llvm --target x86_64-pc-windows-gnu --threads 1 --cache-dir "$_m_cdir" --output "$_m_obj" >/dev/null 2>&1 && \
+           "$SIMPLE_NATIVE_COMPILER" native-build "$_m_src" --emit-object --runtime-bundle core-c-bootstrap --mode one-binary --profile dev "--opt-level=$_exec_opt" --backend llvm --target x86_64-pc-windows-gnu --threads 1 --cache-dir "$_m_cdir" --output "$_m_obj" >>"$_exec_log" 2>&1 && \
            [ -f "$_obj" ] && \
-           "$_cc" --target=x86_64-w64-mingw32 -Wl,--gc-sections "$_m_obj" "$_m_shim" "$_m_rt" -lws2_32 -lwinhttp -lmswsock -lbcrypt -ladvapi32 -luserenv -lntdll -lshell32 -lole32 -luser32 -lkernel32 -lm -o "$_m_out" >/dev/null 2>&1 && \
+           "$_cc" --target=x86_64-w64-mingw32 -Wl,--gc-sections "$_m_obj" "$_m_shim" "$_m_rt" -lws2_32 -lwinhttp -lmswsock -lbcrypt -ladvapi32 -luserenv -lntdll -lshell32 -lole32 -luser32 -lkernel32 -lm -o "$_m_out" >>"$_exec_log" 2>&1 && \
            [ -f "$_out" ]; then
             return 0
         fi
         rm -f "$_obj" "$_out" >/dev/null 2>&1 || :
     fi
-    compile_simple_native "$_wname" "$_src" "$_out" >/dev/null
+    printf '%s\n' 'Starting full native-build fallback.' >>"$_exec_log"
+    compile_simple_native "$_wname" "$_src" "$_out" "$_exec_opt" >>"$_exec_log" 2>&1
 }
 
 # Compile + measure C / Rust / Go / Java / Bun / Simple compile stages
@@ -1114,7 +1121,9 @@ measure_exec_workload() {
     if is_avail simple_native; then
         _sn_bin="$SCRATCH/out/sn_${_base}${EXT}"
         if [ ! -f "$_sn_bin" ]; then
-            build_simple_native_exec "$_wk" "$SRC_DIR/${_base}.spl" "$_sn_bin"
+            _simple_opt=0
+            [ "$_phase" != "run" ] || _simple_opt=2
+            build_simple_native_exec "$_wk" "$SRC_DIR/${_base}.spl" "$_sn_bin" "$_simple_opt"
         fi
         if [ -f "$_sn_bin" ]; then
             _res=$(run_timed_samples "$_sn_bin" "" "$_exp" "$WARMUPS" "$RUNS" "$ROOT" "")
@@ -1276,6 +1285,7 @@ measure_exec_workload "run_parallel" "parallel" "Parallel" "$ORACLE_PAR" "run"
 # Emit canonical SDN receipt
 {
     echo "# Cross-language compiler, runtime, memory, storage & interpreter perf receipt (SDN)"
+    echo '# Throughput codegen: Simple --opt-level=2, C -O2, rustc -C opt-level=2.'
     echo "schema: cross-language-full-matrix-v1"
     echo "host_os: \"$HOST_OS\""
     echo "host_arch: \"$HOST_ARCH\""

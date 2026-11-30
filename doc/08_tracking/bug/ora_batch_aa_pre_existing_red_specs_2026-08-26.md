@@ -149,3 +149,44 @@ Re-verified **OPEN** on `origin/release/1.0.0` (Linux aarch64, `SIMPLE_LIB=src b
 - Blocked: `test/03_system/app/mcp_cmdline/mcp_cmdline_handshake_spec.spl` (`outcome=BLOCKED`, 3/3).
 - Still failing: `dma_driver_spec.spl` (0/1), `scheduler_isolation_spec.spl` (0/1), `legacy_web_gui_wm_font_route_spec.spl` (1/2), `fileio_protection_spec.spl` (24/27), `host_cpu_runtime_variants_spec.spl` (10/11), `js_vm_reclamation_spec.spl` (0/4), `error_recovery_spec.spl` (2/44), `simple_wm_render_provenance_spec.spl` (`parse-error`).
 
+
+## Update 2026-11-30 — lane p3-x2 (Windows): 3 rows fixed, 9 rows re-pathed
+
+Binary: `SIMPLE_LIB=<worktree>/src C:/dev/keep/seeds/simple-local-20261127l.exe test <spec> --mode=interpreter`.
+
+**Fixed (root cause, no assertion weakened):**
+- `test/01_unit/app/mcp_unit/fileio_protection_spec.spl`: 24/27 -> **27/27 PASS**.
+  A merge splice in `src/lib/nogc_async_mut/mcp/fileio_protection.spl` had moved the last four
+  `engine.add_rule(...)` lines of `add_default_rules` (`*.lock`, `src/`, `test/`, `doc/`) to the
+  end of `workspace_root_allowed_entry(name)`. That broke two things:
+  - The function no longer returned `allowed.contains(name)`.
+  - Its trailing statement referenced an unbound `engine`, so the 3 root-policy examples died with
+    `variable engine not found`. The defaults engine was also missing its four rules.
+
+  The lines were moved back. `nogc_sync_mut` re-exports this file.
+- `test/01_unit/os/dma_driver_spec.spl` and `test/01_unit/os/scheduler_isolation_spec.spl`: 0/1 -> **1/1 PASS**.
+  The "Module Suite" example asserts `g_failures == 0`, but the counter was never declared. It was
+  lost when the `print("PASS/FAIL: ...")` suites were wrapped in sspec. `var g_failures = 0` is now
+  declared and incremented on every `FAIL:` branch (20 per file). All 40 sub-suites print `PASS:`, and none print `FAIL:`.
+
+**Rows whose paths no longer exist, with their current paths** (rows retired from `test/unit` and
+`test/system` by the 2026-11 tree consolidations):
+
+| listed | current |
+|---|---|
+| `test/system/app/compiler/feature/all_regions_spec.spl` | `test/03_system/app/compiler/feature/all_regions_spec.spl` |
+| `test/system/app/simpleos/feature/simpleos_proton_substrate_spec.spl` | `test/03_system/app/simpleos/feature/simpleos_proton_substrate_spec.spl` |
+| `test/system/app/tooling/feature/warning_allow_root_cause_cleanup_spec.spl` | `test/03_system/app/tooling/feature/...` (+ `test/03_system/quality/code_quality/...`) |
+| `test/system/os_network_spec.spl` | `test/03_system/os/os_network_spec.spl` |
+| `test/system/t32_tools/qemu_manual_spec.spl` | `test/03_system/hardware/t32_tools/qemu_manual_spec.spl` |
+| `test/unit/app/test_runner/driver_spec.spl` | `test/01_unit/app/test_runner/driver_spec.spl` |
+| `test/unit/compiler/common/config_spec.spl` | `test/01_unit/compiler/common/config_spec.spl` |
+| `test/unit/lib/std/ml/tracking/run_spec.spl` | `test/01_unit/lib/std/ml/tracking/run_spec.spl` (now `@tag:in-development`, see `lib_specs_import_133_modules_that_do_not_exist_2026-08-04`) |
+| `test/01_unit/os/services/vfs/.spipe_wrapped_entry_vfs_boot_nvme_lease_spec.spl` | transient spipe wrapper, not a tracked spec, so the row is invalid |
+
+**Re-checked, still red:** `js_vm_reclamation_spec` stays at 0/4. Every example fails with the deliberate
+`RED: generation-safe JS VM reclamation is not implemented` (REQ-WEB-BROWSER-016..018), so this is a
+feature gap owned by the browser lane.
+
+Status stays **open**: many other rows remain, and most need lanes other than this one
+(macOS, board, QEMU, browser).

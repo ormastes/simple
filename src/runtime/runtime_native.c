@@ -2710,6 +2710,21 @@ static int rt_core_is_registered_immortal_ptr(void* ptr) {
     return found;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+extern void rt_heap_set_external_ptr_checker(uintptr_t checker) __attribute__((weak));
+
+static int rt_core_is_registered_heap_ptr_bridge(void* ptr) {
+    return rt_core_is_registered_immortal_ptr(ptr);
+}
+
+__attribute__((constructor))
+static void rt_core_install_rust_heap_checker(void) {
+    if (rt_heap_set_external_ptr_checker) {
+        rt_heap_set_external_ptr_checker((uintptr_t)(void*)rt_core_is_registered_heap_ptr_bridge);
+    }
+}
+#endif
+
 static int rt_core_unregister_immortal_ptr(void* ptr) {
     if (!ptr) return 0;
     rt_core_heap_lifecycle_acquire();
@@ -4492,6 +4507,20 @@ int64_t rt_method_not_found(const uint8_t* type_name, uint64_t type_len,
     fputs("'\nRuntime error: unresolved symbol -- this is a code-generation dispatch gap, "
           "not a program error. Refusing to substitute a placeholder value (it would "
           "render as the text 'error' and silently corrupt output).\n", stderr);
+    fflush(stderr);
+    fflush(stdout);
+    exit(70);
+}
+
+/* Twin of the seed runtime's rt_value_not_callable (sffi/error_handling.rs):
+ * fails closed with diagnostic + exit 70 when indirect call targets a
+ * non-callable value instead of jumping through an invalid pointer. */
+int64_t rt_value_not_callable(int64_t callee) {
+    (void)callee;
+    fputs("value is not callable\n"
+          "Runtime error: non-callable callee -- this is a code-generation dispatch gap, not a "
+          "program error. Refusing to jump through a value that is not a function (it would crash "
+          "the process). The interpreter reports 'value is not callable' for the same program.\n", stderr);
     fflush(stderr);
     fflush(stdout);
     exit(70);
@@ -6547,11 +6576,34 @@ int64_t rt_string_to_float(int64_t value) {
     return rt_value_float(parsed);
 }
 
+static int64_t rt_string_split_byte(const RtCoreString* s, uint8_t delimiter) {
+    const uint8_t* begin = (const uint8_t*)s->data;
+    const uint8_t* end = begin + s->len;
+    const uint8_t* start = begin;
+    const uint8_t* found;
+    uint64_t count = 1;
+    while ((found = memchr(start, delimiter, (size_t)(end - start))) != NULL) {
+        count++;
+        start = found + 1;
+    }
+
+    SplArray* parts = rt_array_new((int64_t)count);
+    if (!parts) return rt_core_nil();
+    start = begin;
+    while ((found = memchr(start, delimiter, (size_t)(end - start))) != NULL) {
+        rt_array_push(parts, rt_string_new(start, (size_t)(found - start)));
+        start = found + 1;
+    }
+    rt_array_push(parts, rt_string_new(start, (size_t)(end - start)));
+    return (int64_t)(uintptr_t)parts;
+}
+
 int64_t rt_string_split(int64_t value, int64_t delimiter) {
     RtCoreString* s = rt_core_as_string_or_data(value);
     RtCoreString* d = rt_core_as_string_or_data(delimiter);
     if (!s || !d) return rt_core_nil();
     if (d->len == 0) return rt_string_chars(value);
+    if (d->len == 1) return rt_string_split_byte(s, (uint8_t)d->data[0]);
 
     uint64_t count = 1;
     for (uint64_t i = 0; i + d->len <= s->len;) {

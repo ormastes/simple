@@ -71,3 +71,92 @@ zstd -d < raw_frame.zst
 Frames with compressed blocks from external tools will be rejected by
 `zstd_decompress` until this deferral is resolved.
 
+
+---
+
+## 2026-11-30 — CLOSED (lane p3-x5, work/p3-x5-20261129, base 60ad9721034)
+
+**Verdict: fixed.** The typed `zstd_decompress` now decodes Compressed_Blocks from
+libzstd frames, and the output matches byte for byte. No new FSE decoder was
+needed. A full pure-Simple RFC 8878 decoder already existed in
+`src/lib/common/compress/zstd_{bits,fse,huf,literals,seq,dict,frame}.spl`
+(reverse MSB bitstream reader, exact FSE tables, Huffman literals, sequence
+execution, XXH64 checksum). This entry only pointed at the C3 scaffold. Probing
+that decoder with real libzstd frames turned up two real defects, and both are
+fixed here.
+
+1. **Treeless literals (Literals_Block_Type 3) were decoded with the wrong reader
+   and the wrong stream count.** `_zstd_parse_literals_section` sent type 3 to
+   the LSB-first `_zstd_decode_huffman_stream` with a table that had been built
+   for the MSB reader. It also treated `Size_Format 2` as a single stream; RFC
+   8878 §3.1.1.3.1.1 says 1/2/3 means 4 streams. Every multi-block libzstd frame
+   with Huffman literals failed. Measured on 128 KiB blocks: `zstd -1` gave
+   `TruncatedInput(zstd bitstream bits)` and `zstd -9` gave
+   `CorruptStream(... trailing bits)`. Each block alone decoded. Fix
+   (`zstd_literals.spl`): type 3 uses `_zstd_decode_huffman_stream_msb` /
+   `_zstd_decode_huffman_4streams_msb`, with 1 stream only when Size_Format is 0.
+2. **Dictionary Huffman tables were built for the LSB reader.** As a result,
+   Treeless blocks seeded by a trained dictionary could not decode. Fix
+   (`zstd_dict.spl`): use `_zstd_huf_build_table_from_weights_msb`. The
+   hand-encoded `FRAME_TREELESS_WITH_DICT` in `zstd_dictionary_spec.spl` was
+   written in the LSB layout. Its bitstream byte was re-derived by hand for the
+   standard MSB layout, 0x47 -> 0x78, against the same MSB table that the
+   trained-dictionary libzstd fixture validates. The walk is documented in the
+   spec. libzstd itself rejects this hand-made frame with either byte
+   ("Src size is incorrect"), so it did not adjudicate the byte directly.
+
+Typed module (`typed/zstd_typed.spl`):
+- `zstd_decompress` delegates to `zstd_decompress_frame`, so there is one decode
+  implementation. Every block type, checksums, window descriptors and
+  concatenated frames now work.
+- `FseTable` now computes exact per-state `nb_bits`/`baseline`. Before, it used
+  an approximation that was valid only for power-of-two counts. A spec pins it
+  state-for-state against `zstd_fse_build_decode_table` over the predefined LL
+  distribution.
+- Module constants became `val` declarations. The bare `NAME = value` form was
+  resolved as an assignment to a same-named const that leaked from
+  `nogc_sync_mut/compression/zstd/frame.spl`. That is filed separately as
+  `interpreter_bare_module_const_assign_resolves_foreign_const_2026-11-30`.
+
+`zstd_decompress_or_empty` (`zstd.spl`) used to route through the separate
+`nogc_sync_mut/compression/zstd` decoder. That decoder fails on every real
+libzstd frame probed, which made the function silently return `[]`. It now uses
+the verified decoder. The nogc decoder defect is filed as
+`nogc_zstd_decoder_rejects_real_libzstd_frames_2026-11-30`.
+
+### Evidence (binary `C:/dev/keep/seeds/simple-local-20261127l.exe`, Windows host)
+
+- New spec `test/01_unit/lib/common/compress/zstd_libzstd_fixture_decode_spec.spl`
+  passes 9/9. It compares the full output byte for byte against the fixtures in
+  `test/fixtures/compress/zstd/`. The README there gives the recipe, made with
+  python-zstandard 0.25.0 / libzstd, plus a sha256 for each file. The cases
+  cover multi-block Treeless 4-stream, Treeless + ML Repeat_Mode, 1-stream
+  Treeless, LL RLE_Mode, window descriptor without FCS, a trained dictionary,
+  checksum-corruption fail-closed, the typed path, and `zstd_decompress_or_empty`.
+- Red before: with HEAD `zstd_literals.spl` + `zstd_dict.spl`, 6/8 examples fail.
+  With only the dict fix reverted, exactly the dictionary example fails.
+- `typed/zstd_typed_spec.spl` passes 35/35. It includes a new inline 32-byte
+  libzstd frame and the FseTable cross-check.
+- `test/01_unit/lib/common/compress/` passes 302/302 on the committed tip (rerun after the last source edit).
+- `test/01_unit/lib/common/zstd_*_spec.spl` matches HEAD exactly.
+  `zstd_dictionary` passes 10/10 and `zstd_compressed_block` passes 14/14.
+  Three failures were already there at HEAD, with the same counts measured on
+  HEAD sources:
+  - `zstd_sequence_fse_execution` (9/15), the LSB-fixture issue in
+    `zstd_fse_sequence_lsb_reader_blocks_host_frames_2026-06-30`;
+  - `zstd_frame_variants` (20/21) and `zstd_single_sequence_compress` (9/10). Both
+    shell out to a host `zstd` binary that this host lacks.
+- Scratch probe: 20 extra libzstd frames all decode identically. They cover
+  levels -5..22, 128 KiB 3-block frames, LDM with a window_log of 20, a 150 KB
+  far match, empty, and 1 byte.
+- Scratch probe for Size_Format 3 (5-byte literals header, more than 16383
+  literals): a 130000-byte single-block frame (`lit_type=2 sf=3`, regen 100981)
+  and a 260000-byte two-block frame (`lit_type=2 sf=3`, then `lit_type=3 sf=3`)
+  both decode identically. They are too large to commit as fixtures.
+- After the last source edit, `test/01_unit/lib/common/compress/` was rerun on
+  the committed tip. For both pre-existing reds, the failing example sets equal
+  the HEAD sets exactly (diffed by name).
+
+Still open, and not part of this entry: the typed *encoder* (`zstd_compress_raw`)
+still emits raw blocks with no checksum. That is a compression-ratio choice, not
+a decode defect.

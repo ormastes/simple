@@ -302,6 +302,7 @@ fn build_default_levels() -> Dict<String, String>:
     levels["freestanding_bare_conversion"] = "warn"
     levels["freestanding_global_call_init"] = "warn"
     levels["module_init_literal"] = "warn"
+    levels["cyclomatic_complexity"] = "allow"
     # PERF-SCAN-001/002 (linear scan / slice compare per loop iteration).
     levels["linear_scan_in_loop"] = "warn"
     # Stage-11 source-pattern perf rules (all Warn; owner decision 2026-11-28).
@@ -401,6 +402,19 @@ fn build_default_levels() -> Dict<String, String>:
     levels["perf_resource_contract_unproved"] = "warn"
     levels["perf_analysis_coverage_note"] = "allow"
     levels["perf_fix_blocked_precondition"] = "allow"
+    # Deterministic architecture Bug-DB defect prevention rules (DET001..DET010).
+    # Registered in Medium/High cost tiers in rule_cost_tier.spl so NormalBuild
+    # skips them completely while DefaultLint / --diagnostic / --analytic run them.
+    levels["det_sspec_vacuity"] = "warn"
+    levels["det_silent_fallback_stub"] = "warn"
+    levels["det_non_atomic_lock_race"] = "deny"
+    levels["det_hidden_global_or_sleep_sync"] = "warn"
+    levels["det_quadratic_or_full_scan"] = "warn"
+    levels["det_arch_boundary_bleed"] = "deny"
+    levels["det_duplicate_symbol_or_private_import"] = "warn"
+    levels["det_fail_open_gate_or_orphan_check"] = "warn"
+    levels["det_option_scalar_or_utf8_mismatch"] = "warn"
+    levels["det_swallowed_error_or_missing_guard"] = "warn"
     levels
 
 # Per-tier default levels, layered on top of build_default_levels().
@@ -806,7 +820,8 @@ impl LintCliPolicy:
             elif arg == "--changed": policy.changed_only = true
             elif arg == "--wm-lane": policy.wm_lane = true
             elif arg == "--gpu-2d-perf": policy.gpu_2d_perf = true
-            elif arg == "--fast": policy.fast = true
+            elif arg == "--fast" or arg == "--quick": policy.fast = true
+            elif arg == "--analytic": policy.diagnostic = "high"
             elif arg == "--diagnostic": expect_diagnostic = true
             elif arg.starts_with("--diagnostic="):
                 val diag_val = arg.slice(13, arg.byte_len()).lower()
@@ -1359,6 +1374,8 @@ fn map_lint_code_to_config_name(code: String) -> String:
         return "todo_format"
     if code == "ARG001" or code == "ARG002":
         return "too_many_arguments"
+    if code == "CPLX001" or code == "CPLX002":
+        return "cyclomatic_complexity"
     if code == "WML001" or code == "WML002":
         return "wm_lane_boundary"
     if code == "OPT-CATCHALL-001":
@@ -1539,6 +1556,16 @@ fn map_lint_code_to_config_name(code: String) -> String:
         return "raw_sffi_call"
     if code == "W-MC-DEF-001" or code == "W-MC-DEF-002" or code == "W-MC-DEF-003":
         return "silent_default"
+    if code == "DET001": return "det_sspec_vacuity"
+    if code == "DET002": return "det_silent_fallback_stub"
+    if code == "DET003": return "det_non_atomic_lock_race"
+    if code == "DET004": return "det_hidden_global_or_sleep_sync"
+    if code == "DET005": return "det_quadratic_or_full_scan"
+    if code == "DET006": return "det_arch_boundary_bleed"
+    if code == "DET007": return "det_duplicate_symbol_or_private_import"
+    if code == "DET008": return "det_fail_open_gate_or_orphan_check"
+    if code == "DET009": return "det_option_scalar_or_utf8_mismatch"
+    if code == "DET010": return "det_swallowed_error_or_missing_guard"
     ""
 
 # Try to find simple.sdn by walking up from a file path.
@@ -1590,6 +1617,10 @@ class LintDiag:
     evidence: [String]
     uncertainty: Option<String>
     evidence_tier: LintEvidenceTier
+    # A hint is printed as `hint[CODE]`, is not counted as a warning and is
+    # never promoted to an error by `--deny-all`. The level stays `Warn` so the
+    # per-rule level in the config still switches the rule on and off.
+    is_hint: bool = false
 
 impl LintDiag:
     # WA-MIR-UNRESOLVED-new: explicit static; see doc/08_tracking/bug/mir_unresolved_method_nonstatic_new_and_array_call_elem_2026-10-25.md
@@ -1616,7 +1647,8 @@ impl LintDiag:
             easy_fix: self.easy_fix,
             evidence: self.evidence,
             uncertainty: self.uncertainty,
-            evidence_tier: self.evidence_tier
+            evidence_tier: self.evidence_tier,
+            is_hint: self.is_hint
         )
 
     fn with_easy_fix(fix: EasyFix) -> LintDiag:
@@ -1629,7 +1661,8 @@ impl LintDiag:
             easy_fix: Some(fix),
             evidence: self.evidence,
             uncertainty: self.uncertainty,
-            evidence_tier: self.evidence_tier
+            evidence_tier: self.evidence_tier,
+            is_hint: self.is_hint
         )
 
     fn with_evidence(evidence: [String]) -> LintDiag:
@@ -1638,7 +1671,8 @@ impl LintDiag:
             message: self.message, fix_hint: self.fix_hint,
             easy_fix: self.easy_fix, evidence: evidence,
             uncertainty: self.uncertainty,
-            evidence_tier: self.evidence_tier
+            evidence_tier: self.evidence_tier,
+            is_hint: self.is_hint
         )
 
     fn with_uncertainty(reason: String) -> LintDiag:
@@ -1646,7 +1680,8 @@ impl LintDiag:
             code: self.code, level: self.level, category: self.category,
             message: self.message, fix_hint: self.fix_hint,
             easy_fix: self.easy_fix, evidence: self.evidence,
-            uncertainty: Some(reason), evidence_tier: self.evidence_tier
+            uncertainty: Some(reason), evidence_tier: self.evidence_tier,
+            is_hint: self.is_hint
         )
 
     fn with_evidence_tier(tier: LintEvidenceTier) -> LintDiag:
@@ -1654,7 +1689,8 @@ impl LintDiag:
             code: self.code, level: self.level, category: self.category,
             message: self.message, fix_hint: self.fix_hint,
             easy_fix: self.easy_fix, evidence: self.evidence,
-            uncertainty: self.uncertainty, evidence_tier: tier
+            uncertainty: self.uncertainty, evidence_tier: tier,
+            is_hint: self.is_hint
         )
 
     fn without_easy_fix() -> LintDiag:
@@ -1662,7 +1698,8 @@ impl LintDiag:
             code: self.code, level: self.level, category: self.category,
             message: self.message, fix_hint: self.fix_hint,
             easy_fix: None, evidence: self.evidence,
-            uncertainty: self.uncertainty, evidence_tier: self.evidence_tier
+            uncertainty: self.uncertainty, evidence_tier: self.evidence_tier,
+            is_hint: self.is_hint
         )
 
     fn with_level(level: LintLevel) -> LintDiag:
@@ -1670,7 +1707,17 @@ impl LintDiag:
             code: self.code, level: level, category: self.category,
             message: self.message, fix_hint: self.fix_hint,
             easy_fix: self.easy_fix, evidence: self.evidence,
-            uncertainty: self.uncertainty, evidence_tier: self.evidence_tier
+            uncertainty: self.uncertainty, evidence_tier: self.evidence_tier,
+            is_hint: self.is_hint
+        )
+
+    fn as_hint() -> LintDiag:
+        LintDiag(
+            code: self.code, level: self.level, category: self.category,
+            message: self.message, fix_hint: self.fix_hint,
+            easy_fix: self.easy_fix, evidence: self.evidence,
+            uncertainty: self.uncertainty, evidence_tier: self.evidence_tier,
+            is_hint: true
         )
 
 fn lint_code_is_performance(code: text) -> bool:
@@ -1731,7 +1778,7 @@ fn lint_policy_decision(
             return LintPolicyDecision(true, default_level)
 
 fn lint_diag_effective_level(lint: LintDiag, deny_all: bool) -> LintLevel:
-    if lint.level != LintLevel.Warn or not deny_all:
+    if lint.level != LintLevel.Warn or not deny_all or lint.is_hint:
         return lint.level
     # `--deny-all` is not evidence. Source-shape performance guesses remain
     # advisory until a producer explicitly supplies typed-proven receiver,
@@ -1763,7 +1810,7 @@ impl LintRunResult:
             case Allow:
                 level_str = "allow"
             case Warn:
-                level_str = "warning"
+                level_str = if self.lint.is_hint: "hint" else: "warning"
             case Deny:
                 level_str = "error"
 

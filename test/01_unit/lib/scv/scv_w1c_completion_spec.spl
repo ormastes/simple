@@ -1,0 +1,225 @@
+"""Unit specs for Lane W1-C SCV 1.0.0 completion deliverables."""
+use std.spec.{describe, it, expect}
+use app.io.mod.{dir_create, dir_remove_all, file_exists, file_read, file_read_bytes, file_write, file_write_bytes, file_delete, secure_temp_dir}
+use std.scv.store.{scv_init_repo, scv_read_workspace_commit, scv_mark_current_state}
+use std.scv.gates.{scv_test_gate}
+use std.scv.working_copy.{scv_snapshot, scv_status, scv_status_fast}
+use std.scv.worktree_index.{scv_wtindex_path, scv_wtindex_exists, scv_wtindex_load_checked}
+use std.scv.bulk_update.{scv_bulk_record_begin, scv_bulk_read_state}
+use std.scv.verified_host_operations_v1.{
+    scv_host_copy_v1, scv_host_copy_with_options_v1,
+    scv_host_move_v1, scv_host_move_with_options_v1,
+    scv_host_delete_v1, scv_host_receipt_to_sdn_v1
+}
+use app.scv.host_capture_commands_v1.{scv_host_capture_command_v1}
+use std.scv.metadata_db.{
+    ScvMetaInsert, scv_metadb_open, scv_metadb_open_checked, scv_metadb_path,
+    scv_metadb_header_path, scv_metadb_checkpoint, scv_metadb_validate_wal_strict
+}
+use std.scv.sj_capsule.{
+    scv_jj_executor_unavailable, scv_jj_executor_live,
+    scv_sj_publish_head, scv_sj_head_state, scv_sj_head_txn
+}
+use std.scv.jj_adapter.{translate}
+use std.scv.editor_ipc.{scv_editor_ipc_send, scv_editor_msg, scv_editor_msg2}
+use std.scv.nvim_protocol.{scv_nvim_serve_ipc}
+use std.scv.watchman_adapter.{scv_watchman_poll_cli}
+use std.scv.network_remote.{
+    scv_auth_token, scv_auth_oauth2, scv_auth_sigv4,
+    scv_net_auth_header_value, scv_net_auth_header_line, scv_net_redact_auth,
+    scv_network_config_set_auth, scv_resumable_upload_chunked,
+    scv_resumable_download_chunked, scv_remote_resume_dir
+}
+
+fn _w1c_tmp(tag: text) -> text:
+    secure_temp_dir("/tmp", "scv-w1c-{tag}-").unwrap()
+
+describe "W1-C warm status & bulk update":
+    it "refreshes warm index on snapshot and detects clean/A/M/D via scv_status_fast":
+        val root = _w1c_tmp("warm")
+        expect(scv_init_repo(root)).to_equal("initialized\n")
+        file_write("{root}/a.txt", "alpha\n")
+        val snap = scv_snapshot(root)
+        expect(snap.starts_with("snapshot ")).to_equal(true)
+        expect(scv_wtindex_exists(root)).to_equal(true)
+        expect(scv_status_fast(root)).to_equal("clean\n")
+        file_write("{root}/a.txt", "alpha modified\n")
+        expect(scv_status_fast(root)).to_contain("M a.txt")
+        file_write("{root}/b.txt", "beta\n")
+        val st_b = scv_status(root)
+        expect(st_b).to_contain("M a.txt")
+        expect(st_b).to_contain("A b.txt")
+        file_delete("{root}/a.txt")
+        expect(scv_status_fast(root)).to_contain("D a.txt")
+        dir_remove_all(root)
+
+    it "falls back and refreshes warm index when missing or corrupt or bulk-gen mismatched":
+        val root = _w1c_tmp("warm-fb")
+        expect(scv_init_repo(root)).to_equal("initialized\n")
+        file_write("{root}/x.txt", "hello\n")
+        expect(scv_snapshot(root).starts_with("snapshot ")).to_equal(true)
+        file_write(scv_wtindex_path(root), "CORRUPT_MAGIC")
+        val (ok_bad, _idx_bad) = scv_wtindex_load_checked(scv_wtindex_path(root))
+        expect(ok_bad).to_equal(false)
+        expect(scv_status_fast(root)).to_equal("clean\n")
+        val (ok_good, _idx_good) = scv_wtindex_load_checked(scv_wtindex_path(root))
+        expect(ok_good).to_equal(true)
+        expect(scv_bulk_record_begin(root, 4)).to_equal(true)
+        val (gen, active) = scv_bulk_read_state(root)
+        expect(gen).to_equal(4)
+        expect(active).to_equal(true)
+        file_write("{root}/x.txt", "hello updated\n")
+        expect(scv_status_fast(root)).to_contain("M x.txt")
+        dir_remove_all(root)
+
+describe "W1-C verified host ops":
+    it "copies, moves, and deletes with SHA-256 verification and clobber refusal":
+        val root = _w1c_tmp("hostops")
+        dir_create("{root}/.scv/objects/chunks", true)
+        file_write("{root}/.scv/HEAD_OP", "test-op\n")
+        val payload: [u8] = [1, 2, 3, 4, 5, 6]
+        file_write_bytes("{root}/src.bin", payload)
+
+        val cp = scv_host_copy_v1(root, "op-cp-1", "src.bin", "sub/dst.bin")
+        expect(cp.status).to_equal("completed")
+        expect(cp.before_sha256 != "").to_equal(true)
+        expect(cp.after_sha256).to_equal(cp.before_sha256)
+        expect(file_read_bytes("{root}/sub/dst.bin")).to_equal(payload)
+
+        val clobber = scv_host_copy_v1(root, "op-cp-2", "src.bin", "sub/dst.bin")
+        expect(clobber.status).to_equal("refused_clobber")
+
+        val payload2: [u8] = [9, 8, 7]
+        file_write_bytes("{root}/src2.bin", payload2)
+        val cp_ow = scv_host_copy_with_options_v1(root, "op-cp-3", "src2.bin", "sub/dst.bin", true)
+        expect(cp_ow.status).to_equal("completed")
+        expect(file_read_bytes("{root}/sub/dst.bin")).to_equal(payload2)
+
+        val mv = scv_host_move_v1(root, "op-mv-1", "src2.bin", "moved.bin")
+        expect(mv.status).to_equal("completed")
+        expect(file_exists("{root}/src2.bin")).to_equal(false)
+        expect(file_read_bytes("{root}/moved.bin")).to_equal(payload2)
+
+        val esc = scv_host_copy_v1(root, "op-esc", "../outside.bin", "bad.bin")
+        expect(esc.status).to_equal("failed")
+
+        val del = scv_host_delete_v1(root, "op-del-1", "moved.bin")
+        expect(del.status).to_equal("completed")
+        expect(file_exists("{root}/moved.bin")).to_equal(false)
+        expect(del.archive_path != "").to_equal(true)
+        expect(file_exists(del.archive_path)).to_equal(true)
+
+        val cli_out = scv_host_capture_command_v1(root, ["host-copy", "cli-cp", "src.bin", "sub/dst.bin", "--overwrite"])
+        expect(cli_out).to_contain("status: \"completed\"")
+        expect(scv_host_receipt_to_sdn_v1(del)).to_contain("kind: \"delete\"")
+        dir_remove_all(root)
+
+describe "W1-C WAL batch strictness & lock ownership":
+    it "refuses corrupt WAL prefix, validates monotonic reopen seq, verifies locks, and checkpoints atomically":
+        val root = _w1c_tmp("wal")
+        expect(scv_init_repo(root)).to_equal("initialized\n")
+        var m1 = scv_metadb_open(root)
+        expect(m1.acquire_lock("owner-a")).to_equal(true)
+        expect(m1.verify_lock()).to_equal(true)
+
+        var m2 = scv_metadb_open(root)
+        expect(m2.acquire_lock("owner-b")).to_equal(false)
+        expect(m2.insert("logical_change", ["c0", "blocked", "open", "1"])).to_equal(false)
+
+        expect(m1.insert_batch([
+            ScvMetaInsert(table: "logical_change", values: ["c1", "first", "open", "1"]),
+            ScvMetaInsert(table: "logical_change", values: ["c2", "second", "open", "1"])
+        ])).to_equal(true)
+        val (m1_cp, cp_ok) = scv_metadb_checkpoint(m1)
+        expect(cp_ok).to_equal(true)
+        expect(m1_cp.seq).to_equal(3)
+        expect(file_exists(scv_metadb_header_path(root))).to_equal(true)
+        var m1_mut = m1_cp
+        expect(m1_mut.release_lock()).to_equal(true)
+
+        val reopened = scv_metadb_open_checked(root)
+        match reopened:
+            Ok(m3):
+                expect(m3.seq).to_equal(3)
+                expect(m3.wal.sequence_counter).to_equal(3)
+                expect(m3.count("logical_change")).to_equal(2)
+            Err(e):
+                expect(e).to_equal("")
+
+        file_write(scv_metadb_path(root) + ".wal", "GARBAGE_PREFIX\n")
+        val bad = scv_metadb_open_checked(root)
+        val is_err = match bad:
+            Ok(_): false
+            Err(_): true
+        expect(is_err).to_equal(true)
+        dir_remove_all(root)
+
+describe "W1-C sj_capsule, jj_adapter, nvim_protocol, watchman, network_remote":
+    it "keeps unavailable default executor, adds live executor, publishes head atomically, and preserves argv boundaries":
+        val root = _w1c_tmp("sj")
+        expect(scv_jj_executor_unavailable().mode).to_equal("unavailable")
+        expect(scv_jj_executor_live().mode).to_equal("live")
+        expect(scv_sj_publish_head(root, "txn-99", "committed")).to_equal(true)
+        expect(scv_sj_head_state(root)).to_equal("committed")
+        expect(scv_sj_head_txn(root)).to_equal("txn-99")
+        val plan = translate(["git", "commit", "-m", "multi word \"quoted\" message"])
+        expect(plan.commands.len()).to_equal(2)
+        expect(plan.commands[0].len()).to_equal(4)
+        expect(plan.commands[0][3]).to_equal("multi word \"quoted\" message")
+        dir_remove_all(root)
+
+    it "serves nvim_protocol over editor_ipc spool and fails closed on missing watchman":
+        val root = _w1c_tmp("ipc")
+        expect(scv_init_repo(root)).to_equal("initialized\n")
+        val spool = "{root}/nvim.spool"
+        expect(scv_editor_ipc_send(spool, scv_editor_msg("buffer_open", "{root}/a.spl", "fn a():\n    1\n"))).to_equal(true)
+        expect(scv_editor_ipc_send(spool, scv_editor_msg("edit", "{root}/a.spl", "fn a():\n    2\n"))).to_equal(true)
+        expect(scv_editor_ipc_send(spool, scv_editor_msg("save_end", "{root}/a.spl", ""))).to_equal(true)
+        val out = scv_nvim_serve_ipc(root, spool)
+        expect(out).to_contain("op: open_buffer")
+        expect(out).to_contain("op: apply_edit")
+        expect(out).to_contain("op: save")
+        expect(out).to_contain("authority: bytes+artifact")
+        expect(file_read("{root}/a.spl")).to_equal("fn a():\n    2\n")
+        expect(scv_watchman_poll_cli(root)).to_equal("watchman_unavailable")
+        dir_remove_all(root)
+
+    it "performs chunked SHA-256 resumable upload/download and redacts auth secrets":
+        val root = _w1c_tmp("net")
+        val remote = "{root}/remote"
+        dir_create(remote, true)
+        val data: [u8] = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
+        val src_pack = "{root}/pack.bin"
+        file_write_bytes(src_pack, data)
+        val up = scv_resumable_upload_chunked(remote, src_pack, 4, root)
+        expect(up).to_contain("resumable-upload ")
+        expect(up).to_contain("bytes=10 chunks=3")
+        expect(file_exists("{remote}/packs/pack.bin/chunks/chunk_0.part")).to_equal(true)
+        expect(file_exists("{remote}/packs/pack.bin/chunks/chunk_2.part")).to_equal(true)
+        expect(file_exists(scv_remote_resume_dir(root))).to_equal(true)
+
+        val out_pack = "{root}/downloaded.bin"
+        val dl = scv_resumable_download_chunked(
+            "http://127.0.0.1:8080", "http://127.0.0.1:8080/packs/pack.bin",
+            "{remote}/packs/pack.bin", out_pack, 4, root
+        )
+        expect(dl).to_contain("resumable-download ")
+        expect(dl).to_contain("bytes=10 chunks=3")
+        expect(file_read_bytes(out_pack)).to_equal(data)
+
+        val tok_cfg = scv_auth_token("Authorization", "super_secret_tok")
+        expect(scv_net_auth_header_value(tok_cfg)).to_equal("Bearer super_secret_tok")
+        expect(scv_net_auth_header_line(tok_cfg)).to_equal("Authorization: Bearer super_secret_tok")
+        val oa_cfg = scv_auth_oauth2("cid1", "csec1", "https://auth.example/tok")
+        expect(scv_net_auth_header_value(oa_cfg).starts_with("OAuth2 ")).to_equal(true)
+        val sv4_cfg = scv_auth_sigv4("AKIA1", "SECRET1", "us-west-2")
+        expect(scv_net_auth_header_value(sv4_cfg).starts_with("AWS4-HMAC-SHA256 ")).to_equal(true)
+        val redacted = scv_net_redact_auth("{tok_cfg} {oa_cfg} {sv4_cfg} Bearer super_secret_tok")
+        expect(redacted.contains("super_secret_tok")).to_equal(false)
+        expect(redacted.contains("csec1")).to_equal(false)
+        expect(redacted.contains("SECRET1")).to_equal(false)
+        expect(redacted).to_contain("<REDACTED>")
+        val cfg_log = scv_network_config_set_auth("token", "Authorization", "my_secret_123")
+        expect(cfg_log.contains("my_secret_123")).to_equal(false)
+        expect(cfg_log).to_contain("<REDACTED>")
+        dir_remove_all(root)

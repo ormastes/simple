@@ -49,3 +49,36 @@ Restore the original generic signature only when all of the following hold:
 
 Until then, callers needing a non-array collection must collect to an array and
 construct the target collection explicitly.
+
+---
+
+## 2026-11-30 (lane p3-y1): stays open, blocked on native verification
+
+**The ceiling is already gone.** Commit `74454b58b2f` ("Wave H4 Rust seed",
+2026-11-21) removed the array-only `ponytail:` ceiling from
+`src/compiler_rust/lib/std/src/core/traits.spl`. It restored
+`fn collect<C: FromIterator<Self.Item>>(self) -> C` and added
+`impl FromIterator<T> for [T]`, but the commit does not cite this bug. That
+satisfies restoration condition 4 in form only.
+
+**Conditions 1 to 3 are shown on the interpreter lane only.** The same commit
+added `test/01_unit/std/iterator_collect_generic_spec.spl`, which imports
+`FromIterator` and covers `[T]`, `List<T>`, `FixedVec<T, N>` and
+`StaticVec<T, N>`. Run 2026-11-30 on `simple-local-20261127l.exe`: 7/7 passed
+(outcome=OK). No native-build run of it exists yet.
+
+**Probes run on the rebuilt seed:**
+
+- **Interpreter and default lanes:** a `Count` struct implementing `Iterator`,
+  collected with `val xs: [i64] = c.collect()`, prints `len=3 first=1` on both.
+  This does not discriminate, because the old array-only ceiling satisfied an
+  array target too.
+- **Native:** `native-build` was refused by the host build-memory reserve
+  (`21536 MiB free, below the 24576 MiB reserve`). The reserve was not lowered.
+
+**To close:** on a host with enough memory headroom, add native specs that
+collect into all four targets. Then decide whether to keep the generic
+signature or revert to the ceiling.
+
+**Claim:** the stale 2026-11-09 `fixing` claim (p2_29, source assessment only)
+is released.

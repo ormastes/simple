@@ -1,18 +1,36 @@
 """
+# Async SourceReader and the file fiber that waits on it
+
 ## Purpose and audience
-Purpose: Verify the async SourceReader counterpart (read_src_async /
-update_tldr_async) and that FileFiber v1's async parse path parks a fiber at
-PARSE until the reader's future resolves.
+Purpose: A SourceReader offers async counterparts of its reads
+(`read_src_async`, `update_tldr_async`). This manual states what a caller gets
+from them, and how the per-file fiber run behaves when the reader's Future
+resolves late: the fiber parks at its PARSE stage and finishes with the same
+result as the synchronous run.
 Audience: compiler-driver and build-runner engineers.
+
+## What the reader can rely on
+- A reader with no async backing resolves its async reads at once with the
+  synchronous result.
+- A fiber whose TLDR update is still pending parks once and resumes when the
+  Future resolves; the run's TLDR text and errors match the synchronous run.
+- A pending async parse counts as work in flight, so the scheduler never admits
+  more fibers than the byte budget allows while it waits.
+
 ## Compatibility and limitations
-Uses a fake SourceReader whose update_tldr_async resolves on the 2nd poll.
+Design step: section 19, rows S1-1 and S1-3, of
+doc/05_design/compiler/cache/pseudo_immutable_cache_async_build_design.md.
 Plan: doc/03_plan/compiler/cache/pseudo_immutable_cache_impl_plan.md section 4 step 1.
+Concurrency rule: doc/04_architecture/language/concurrency/concurrency_architecture.md.
+The late reader is a test double whose `update_tldr_async` stays pending until
+the scenario completes it; no production reader resolves late yet.
 """
 use std.spec
 use std.async.future.{Future}
 use std.async.poll.{Poll}
 use compiler.driver.driver_build.file_fiber_v1.{FileFiberEntryV1, file_fiber_run_v1, file_fiber_run_async_v1, file_fiber_begin_v1, file_fiber_finished_v1, file_fiber_end_v1}
-use compiler.driver.cache.source_reader_v1.{SourceReader, file_source_reader_v1, await_now}
+use compiler.driver.cache.source_reader_v1.{SourceReader, file_source_reader_v1}
+use compiler.driver.cache.stage_async_v1.{await_now}
 use compiler.frontend.parser_types.{ParserModule}
 
 class SlowReader:
@@ -20,7 +38,7 @@ class SlowReader:
 
 impl SourceReader for SlowReader:
     fn read_src(path: text) -> ParserModule?:
-        nil
+        None
     fn read_tldr(path: text) -> text:
         "tldr:" + path
     fn update_src(path: text) -> bool:
@@ -28,8 +46,8 @@ impl SourceReader for SlowReader:
     fn update_tldr(path: text) -> text:
         ""
     fn update_tldr_async(path: text) -> Future<text>:
-        # pending now; the spec completes it after the run's first poll, so it
-        # resolves on the 2nd poll
+        # pending now; the scenario completes it after the run's first poll, so
+        # it resolves on the 2nd poll
         Future.pending()
 
 class ReadyReader:
@@ -37,7 +55,7 @@ class ReadyReader:
 
 impl SourceReader for ReadyReader:
     fn read_src(path: text) -> ParserModule?:
-        nil
+        None
     fn read_tldr(path: text) -> text:
         "tldr:" + path
     fn update_src(path: text) -> bool:
@@ -51,76 +69,115 @@ fn _imports(source: text) -> [text]:
 fn _path_of_key(key: text) -> text:
     "ext/{key}.spl"
 
-fn _entries() -> [FileFiberEntryV1]:
-    [FileFiberEntryV1(module_key: "p", path: "virtual/p.spl", est_bytes: 5, content: "fn p(): 0\n"),
-        FileFiberEntryV1(module_key: "q", path: "virtual/q.spl", est_bytes: 5, content: "fn q(): 0\n")]
+# One worker on socket 0.
+val ONE_WORKER: [i64] = [0]
+# Each fixture module is estimated at this many bytes.
+val PAIR_EST_BYTES: i64 = 5
+# Budget that fits both modules of the pair at once.
+val PAIR_BUDGET_BYTES: i64 = 100
+val PAIR_MODULE_COUNT: i64 = 2
+# Rounds after which a run that has not finished is reported as stuck.
+val PAIR_ROUND_LIMIT: i64 = 50
 
-describe "SourceReader async":
-    it "FileReader async result awaits to the same value as sync":
-        val r = file_source_reader_v1(".no_tldr_root")
-        expect(await_now(r.update_tldr_async("does/not/exist.spl"))).to_equal(r.update_tldr("does/not/exist.spl"))
-        val src = await_now(r.read_src_async("does/not/exist.spl"))
-        expect(src == nil).to_be(true)
+# Budget scenario: four modules of 10 bytes under a 10-byte budget, so only one
+# may be admitted at a time.
+val TIGHT_MODULE_COUNT: i64 = 4
+val TIGHT_EST_BYTES: i64 = 10
+val TIGHT_BUDGET_BYTES: i64 = 10
+val TIGHT_ROUND_LIMIT: i64 = 200
+# The pending Futures are completed every this many rounds.
+val TIGHT_RESOLVE_EVERY: i64 = 6
 
-    it "a future resolving on the 2nd poll parks each fiber once, then finishes identically":
-        val sync_run = file_fiber_run_v1(_entries(), SlowReader(tag: "slow"), _imports, _path_of_key, [0], 100)
-        var run = file_fiber_begin_v1(_entries(), [0], 100)
-        val reader = SlowReader(tag: "slow")
-        var rounds = 0
-        while not file_fiber_finished_v1(run) and rounds < 50:
-            rounds = rounds + 1
-            run.advance(_imports)
-            for i in run.take_parse_requests():
-                run.park_async(i, reader.update_tldr_async(run.entries[i].path))
-            # round N resolves the futures registered in round N-1 (2nd poll)
-            for d in run.poll_async():
-                run.parse_done(d.index, reader.read_tldr(run.entries[d.index].path), d.err)
-            # the run holds the pending futures; resolve them now (2nd poll)
-            for k in 0..run.async_fut.len():
-                val _done = run.async_fut[k].fut.complete("")
-        file_fiber_end_v1(run)
-        expect(run.async_parks).to_equal(2)
-        expect(run.error[0]).to_equal("")
-        expect(run.error[1]).to_equal("")
-        expect(run.done_order.len()).to_equal(2)
-        expect(run.tldr[0]).to_equal(sync_run.tldr[0])
-        expect(run.tldr[1]).to_equal(sync_run.tldr[1])
-        # a delayed parse legitimately shifts which fiber finishes first, so
-        # the delayed run is compared as a set; the resolved-at-once run below
-        # must match the sync order exactly
-        expect(run.done_order.contains(0)).to_be(true)
-        expect(run.done_order.contains(1)).to_be(true)
+fn _pair_entries() -> [FileFiberEntryV1]:
+    [FileFiberEntryV1(module_key: "p", path: "virtual/p.spl", est_bytes: PAIR_EST_BYTES, content: "fn p(): 0\n"),
+        FileFiberEntryV1(module_key: "q", path: "virtual/q.spl", est_bytes: PAIR_EST_BYTES, content: "fn q(): 0\n")]
 
-    it "an already-resolved async reader gives the sync done_order and tldr":
-        val sync_run = file_fiber_run_v1(_entries(), SlowReader(tag: "slow"), _imports, _path_of_key, [0], 100)
-        val ready_run = file_fiber_run_async_v1(_entries(), ReadyReader(tag: "ready"), _imports, _path_of_key, [0], 100)
-        expect(ready_run.async_parks).to_equal(0)
-        expect(ready_run.done_order.len()).to_equal(2)
-        expect(ready_run.done_order[0]).to_equal(sync_run.done_order[0])
-        expect(ready_run.done_order[1]).to_equal(sync_run.done_order[1])
-        expect(ready_run.tldr[0]).to_equal(sync_run.tldr[0])
-        expect(ready_run.tldr[1]).to_equal(sync_run.tldr[1])
+describe "Async SourceReader":
+    # @manual_section("Reading through the async counterparts")
+    context "when the reader has no async backing":
+        it "the async reads await to the synchronous results":
+            step("Ask the file reader for a TLDR update and an AST of a missing source, async and sync")
+            val reader = file_source_reader_v1(".no_tldr_root")
+            val missing = "does/not/exist.spl"
+            expect(await_now(reader.update_tldr_async(missing))).to_equal(reader.update_tldr(missing))
+            step("Observe that the missing source has no AST on either path")
+            val src = await_now(reader.read_src_async(missing))
+            expect(src.is_none()).to_equal(true)
+            expect(reader.read_src(missing).is_none()).to_equal(true)
 
-    it "pending async parses count as in flight, so the budget is never over-admitted":
-        var entries: [FileFiberEntryV1] = []
-        for i in 0..4:
-            entries = entries.push(FileFiberEntryV1(module_key: "b{i}", path: "virtual/b{i}.spl", est_bytes: 10, content: "fn b{i}(): 0\n"))
-        var run = file_fiber_begin_v1(entries, [0], 10)
-        val reader = SlowReader(tag: "slow")
-        var rounds = 0
-        var max_reserved = 0
-        while not file_fiber_finished_v1(run) and rounds < 200:
-            rounds = rounds + 1
-            run.advance(_imports)
-            if run.sched.reserved > max_reserved: max_reserved = run.sched.reserved
-            for i in run.take_parse_requests():
-                run.park_async(i, reader.update_tldr_async(run.entries[i].path))
-            for d in run.poll_async():
-                run.parse_done(d.index, reader.read_tldr(run.entries[d.index].path), d.err)
-            # futures stay pending for several rounds before resolving
-            if rounds % 6 == 0:
+describe "File fiber run on an async reader":
+    # @manual_section("Parking at PARSE on a late reader")
+    context "when the reader resolves one round late":
+        it "each fiber parks once and the run finishes with the synchronous TLDR":
+            step("Run the pair synchronously as the reference")
+            val sync_run = file_fiber_run_v1(_pair_entries(), SlowReader(tag: "slow"), _imports, _path_of_key, ONE_WORKER, PAIR_BUDGET_BYTES)
+            step("Run the pair on the late reader, completing each Future one round after it was registered")
+            var run = file_fiber_begin_v1(_pair_entries(), ONE_WORKER, PAIR_BUDGET_BYTES)
+            val reader = SlowReader(tag: "slow")
+            var rounds = 0
+            while not file_fiber_finished_v1(run) and rounds < PAIR_ROUND_LIMIT:
+                rounds = rounds + 1
+                run.advance(_imports)
+                for i in run.take_parse_requests():
+                    run.park_async(i, reader.update_tldr_async(run.entries[i].path))
+                # round N resolves the futures registered in round N-1 (2nd poll)
+                for d in run.poll_async():
+                    run.parse_done(d.index, reader.read_tldr(run.entries[d.index].path), d.err)
+                # the run holds the pending futures; resolve them now (2nd poll)
                 for k in 0..run.async_fut.len():
-                    val _done = run.async_fut[k].fut.complete("")
-        file_fiber_end_v1(run)
-        expect(run.done_order.len()).to_equal(4)
-        expect(max_reserved <= 10).to_be(true)
+                    val _done = run.async_fut[k].complete("")
+            file_fiber_end_v1(run)
+            step("Observe one park per fiber, no errors, and the reference TLDR text")
+            expect(run.async_parks).to_equal(PAIR_MODULE_COUNT)
+            expect(run.error[0]).to_equal("")
+            expect(run.error[1]).to_equal("")
+            expect(run.done_order.len()).to_equal(PAIR_MODULE_COUNT)
+            expect(run.tldr[0]).to_equal(sync_run.tldr[0])
+            expect(run.tldr[1]).to_equal(sync_run.tldr[1])
+            # a delayed parse legitimately shifts which fiber finishes first, so
+            # the delayed run is compared as a set; the resolved-at-once run
+            # below must match the synchronous order exactly
+            expect(run.done_order.contains(0)).to_be(true)
+            expect(run.done_order.contains(1)).to_be(true)
+
+    context "when the reader resolves at once":
+        it "no fiber parks and the run matches the synchronous order and TLDR":
+            step("Run the pair synchronously, then on a reader whose async reads are resolved")
+            val sync_run = file_fiber_run_v1(_pair_entries(), SlowReader(tag: "slow"), _imports, _path_of_key, ONE_WORKER, PAIR_BUDGET_BYTES)
+            val ready_run = file_fiber_run_async_v1(_pair_entries(), ReadyReader(tag: "ready"), _imports, _path_of_key, ONE_WORKER, PAIR_BUDGET_BYTES)
+            step("Observe no parks and identical completion order and TLDR text")
+            expect(ready_run.async_parks).to_equal(0)  # oracle: a resolved Future never parks
+            expect(ready_run.done_order.len()).to_equal(PAIR_MODULE_COUNT)
+            expect(ready_run.done_order[0]).to_equal(sync_run.done_order[0])
+            expect(ready_run.done_order[1]).to_equal(sync_run.done_order[1])
+            expect(ready_run.tldr[0]).to_equal(sync_run.tldr[0])
+            expect(ready_run.tldr[1]).to_equal(sync_run.tldr[1])
+
+    # @manual_section("Edge cases")
+    # @manual: folded
+    context "when async parses stay pending under a tight byte budget":
+        it "rejects over-admission: reserved bytes never exceed the budget":
+            step("Submit four modules whose estimates each fill the whole budget")
+            var entries: [FileFiberEntryV1] = []
+            for i in 0..TIGHT_MODULE_COUNT:
+                entries = entries.push(FileFiberEntryV1(module_key: "b{i}", path: "virtual/b{i}.spl", est_bytes: TIGHT_EST_BYTES, content: "fn b{i}(): 0\n"))
+            var run = file_fiber_begin_v1(entries, ONE_WORKER, TIGHT_BUDGET_BYTES)
+            val reader = SlowReader(tag: "slow")
+            var rounds = 0
+            var max_reserved = 0
+            step("Drive the run, leaving the Futures pending for several rounds before resolving them")
+            while not file_fiber_finished_v1(run) and rounds < TIGHT_ROUND_LIMIT:
+                rounds = rounds + 1
+                run.advance(_imports)
+                if run.sched.reserved > max_reserved: max_reserved = run.sched.reserved
+                for i in run.take_parse_requests():
+                    run.park_async(i, reader.update_tldr_async(run.entries[i].path))
+                for d in run.poll_async():
+                    run.parse_done(d.index, reader.read_tldr(run.entries[d.index].path), d.err)
+                if rounds % TIGHT_RESOLVE_EVERY == 0:
+                    for k in 0..run.async_fut.len():
+                        val _done = run.async_fut[k].complete("")
+            file_fiber_end_v1(run)
+            step("Observe that every module finished and the reservation stayed within the budget")
+            expect(run.done_order.len()).to_equal(TIGHT_MODULE_COUNT)
+            expect(max_reserved <= TIGHT_BUDGET_BYTES).to_be(true)

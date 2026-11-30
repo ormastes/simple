@@ -137,7 +137,7 @@ pub fn macro_invocation_failed(name: &str, reason: &str) -> CompileError {
 
 /// Error when a panic! macro is invoked.
 pub fn panic_macro(message: &str) -> CompileError {
-    CompileError::Semantic(format!("panic: {}", message))
+    CompileError::panic_raised(message)
 }
 
 /// Error when an assertion fails.

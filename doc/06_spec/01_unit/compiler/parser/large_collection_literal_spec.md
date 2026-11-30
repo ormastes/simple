@@ -1,6 +1,6 @@
 # Parser: array and dict literals accept an unbounded number of elements
 
-> `parse_primary_expr` in `_ParserPrimary/primary_expr.spl` used to walk the elements of an array literal with a counted `for i in 0..10000` loop, and the pairs of a dict literal with the same bound. Each pass of those loops consumes exactly one comma, so the bound capped a literal at **10000 commas**.
+> Executable spec of the self-hosted parser's array and dict literal parsing, for
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
@@ -11,7 +11,7 @@
 
 # Parser: array and dict literals accept an unbounded number of elements
 
-`parse_primary_expr` in `_ParserPrimary/primary_expr.spl` used to walk the elements of an array literal with a counted `for i in 0..10000` loop, and the pairs of a dict literal with the same bound. Each pass of those loops consumes exactly one comma, so the bound capped a literal at **10000 commas**.
+Executable spec of the self-hosted parser's array and dict literal parsing, for
 
 ## At a Glance
 
@@ -20,71 +20,36 @@
 | Category | Syntax / Self-hosted frontend parity |
 | Status | Active |
 | Source | `test/01_unit/compiler/parser/large_collection_literal_spec.spl` |
-| Updated | 2026-08-26 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
-## Overview
+## Purpose and audience
 
-`parse_primary_expr` in `_ParserPrimary/primary_expr.spl` used to walk the
-elements of an array literal with a counted `for i in 0..10000` loop, and the
-pairs of a dict literal with the same bound. Each pass of those loops consumes
-exactly one comma, so the bound capped a literal at **10000 commas**.
+Executable spec of the self-hosted parser's array and dict literal parsing, for
+the compiler engineers who own
+`src/compiler/10.frontend/core/_ParserPrimary/primary_expr.spl`. It pins that a
+literal is no longer capped at 10000 commas: a 10050-element array and a
+10050-pair dict, spelled out in this file, must parse and keep every element
+and pair, including those past the old bound.
 
-Past the bound the loop merely fell out — it reported nothing — leaving the
-cursor parked on the next comma. The `parser_expect(145)` on the following line
-is what finally spoke up, and it named the token it happened to be looking at
-rather than the limit that had actually been hit:
+## Operator workflow
 
-```
-[parser_error] path <file> line L:C: expected ], got , ','
-```
+1. Run `simple test test/01_unit/compiler/parser/large_collection_literal_spec.spl`.
+2. The two fixtures (`BIG_ARRAY`, `BIG_DICT`) are parsed when the spec file is
+   loaded, so a regression can also surface as a parse error naming the comma
+   at the old bound. Both scenarios must pass.
 
-The comma it points at is perfectly well-formed, and so is every token around
-it. That is what made the defect expensive to chase.
+## Compatibility and limitations
 
-## The boundary is on commas, not elements
+Covers the self-hosted frontend only; seed parser parity is the subject of the
+bug record named in the manual below. The bound was on commas, not elements, so
+the accepted size differed by one depending on a trailing comma.
 
-Because the bound counts loop passes, the element count at which a literal
-breaks depends on whether it ends with a trailing comma:
+## Verification guidance and troubleshooting
 
-| trailing comma | max elements accepted |
-|----------------|-----------------------|
-| yes            | 10000                 |
-| no             | 10001                 |
-
-Bisected against a stage2 self-hosted binary: a 10001-element literal *with* a
-trailing comma failed while a 10001-element literal *without* one passed — same
-element count, different comma count. That rules out a cap on elements stored,
-and 10000 being an arbitrary decimal constant rather than a power of two rules
-out an integer-width overflow or a fixed-size buffer.
-
-The generated public-suffix table in `src/lib/common/web/public_suffix_data.spl`
-tripped this at line 10012 column 25 — the comma after its 10001st entry, which
-is exactly where the arithmetic predicts.
-
-## Why the fixtures are this large
-
-The defect is a pure *count* threshold, so the smallest witness is a literal
-carrying more than 10000 commas. Both fixtures below hold 10050 elements,
-packed 50 per line to keep the file short — which also demonstrates that the
-threshold is not a per-line or per-token budget, since 10050 elements fit in
-roughly 210 lines here versus one-per-line in the table that first tripped it.
-
-A parse error means this file will not load at all, so the declarations are
-themselves the coverage; the `it` blocks assert that every element actually
-survived rather than being silently truncated.
-
-**Note on engines:** `simple test` parses specs with the seed, which never had
-the cap, so a green run here is not by itself evidence about the self-hosted
-frontend. The gate that matters is the self-hosted compiler parsing this file,
-which is what the bisect and the parse sweep in the bug doc measured.
-
-## Syntax
-
-```simple
-pub val BIG_ARRAY: [i64] = [0, 1, 2, ... 10049]
-pub val BIG_DICT: {i64: i64} = {0: 0, 1: 2, ... 10049: 20098}
-```
+A length failure means elements were dropped at the old bound. A value failure
+at index 10000 or later means elements past the bound were parsed into the
+wrong slot. A load-time `expected ]` error means the literal cap is back.
 
 ## Scenarios
 
@@ -94,14 +59,15 @@ pub val BIG_DICT: {i64: i64} = {0: 0, 1: 2, ... 10049: 20098}
 
 **Manual warnings:**
 - invalid manual visibility metadata: # @manual scenario evidence (expected show, folded, detail, or skip)
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
 
 
-- keeps every element of an array literal past the old comma bound
-   - Expected: BIG_ARRAY.len() equals `10050`
-   - Expected: BIG_ARRAY[0] equals `0`
-   - Expected: BIG_ARRAY[10000] equals `10000`
-   - Expected: BIG_ARRAY[10001] equals `10001`
-   - Expected: BIG_ARRAY[10049] equals `10049`
+- Read the length and the elements around the old 10000-comma bound from the parsed array literal
+   - Expected: BIG_ARRAY.len() equals `10050)  # oracle: the fixture spells exactly 10050 elements, 50 past the old ... (full value in folded executable source)`
+   - Expected: BIG_ARRAY[0] equals `0)  # oracle: each element holds its own index, so index 0 holds 0`
+   - Expected: BIG_ARRAY[10000] equals `10000)  # oracle: each element holds its own index, and index 10000 sits on t... (full value in folded executable source)`
+   - Expected: BIG_ARRAY[10001] equals `10001)  # oracle: index 10001 lies past the old bound and still holds its own... (full value in folded executable source)`
+   - Expected: BIG_ARRAY[10049] equals `10049)  # oracle: the last fixture index, 10049, holds its own index`
 
 
 <details>
@@ -112,24 +78,28 @@ Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-SSPEC-COMPILER
-step("keeps every element of an array literal past the old comma bound")
-expect(BIG_ARRAY.len()).to_equal(10050)
-expect(BIG_ARRAY[0]).to_equal(0)
-expect(BIG_ARRAY[10000]).to_equal(10000)
-expect(BIG_ARRAY[10001]).to_equal(10001)
-expect(BIG_ARRAY[10049]).to_equal(10049)
+step("Read the length and the elements around the old 10000-comma bound from the parsed array literal")
+expect(BIG_ARRAY.len()).to_equal(10050)  # oracle: the fixture spells exactly 10050 elements, 50 past the old 10000-comma bound
+expect(BIG_ARRAY[0]).to_equal(0)  # oracle: each element holds its own index, so index 0 holds 0
+expect(BIG_ARRAY[10000]).to_equal(10000)  # oracle: each element holds its own index, and index 10000 sits on the old bound
+expect(BIG_ARRAY[10001]).to_equal(10001)  # oracle: index 10001 lies past the old bound and still holds its own index
+expect(BIG_ARRAY[10049]).to_equal(10049)  # oracle: the last fixture index, 10049, holds its own index
 ```
 
 </details>
 
 #### keeps every pair of a dict literal past the old comma bound
 
-- keeps every pair of a dict literal past the old comma bound
-   - Expected: BIG_DICT.keys().len() equals `10050`
-   - Expected: BIG_DICT[0] equals `0`
-   - Expected: BIG_DICT[10000] equals `20000`
-   - Expected: BIG_DICT[10001] equals `20002`
-   - Expected: BIG_DICT[10049] equals `20098`
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Read the key count and the values around the old 10000-comma bound from the parsed dict literal
+   - Expected: BIG_DICT.keys().len() equals `10050)  # oracle: the fixture spells exactly 10050 pairs, 50 past the old 100... (full value in folded executable source)`
+   - Expected: BIG_DICT[0] equals `0)  # oracle: key k maps to 2k, so key 0 maps to 0`
+   - Expected: BIG_DICT[10000] equals `20000)  # oracle: key 10000 maps to 2 * 10000`
+   - Expected: BIG_DICT[10001] equals `20002)  # oracle: key 10001 maps to 2 * 10001, past the old bound`
+   - Expected: BIG_DICT[10049] equals `20098)  # oracle: the last fixture key, 10049, maps to 2 * 10049`
 
 
 <details>
@@ -140,12 +110,12 @@ Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-SSPEC-COMPILER
-step("keeps every pair of a dict literal past the old comma bound")
-expect(BIG_DICT.keys().len()).to_equal(10050)
-expect(BIG_DICT[0]).to_equal(0)
-expect(BIG_DICT[10000]).to_equal(20000)
-expect(BIG_DICT[10001]).to_equal(20002)
-expect(BIG_DICT[10049]).to_equal(20098)
+step("Read the key count and the values around the old 10000-comma bound from the parsed dict literal")
+expect(BIG_DICT.keys().len()).to_equal(10050)  # oracle: the fixture spells exactly 10050 pairs, 50 past the old 10000-comma bound
+expect(BIG_DICT[0]).to_equal(0)  # oracle: key k maps to 2k, so key 0 maps to 0
+expect(BIG_DICT[10000]).to_equal(20000)  # oracle: key 10000 maps to 2 * 10000
+expect(BIG_DICT[10001]).to_equal(20002)  # oracle: key 10001 maps to 2 * 10001, past the old bound
+expect(BIG_DICT[10049]).to_equal(20098)  # oracle: the last fixture key, 10049, maps to 2 * 10049
 ```
 
 </details>
@@ -174,39 +144,27 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `cecbc854509d3d14969f0795bf693bb0c51100173d7b338d6f8295b69650e535`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `9b701fd9996c73f3178881d95d872f7396fe9f18b753e2fb1f81ee7de19dc021`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `cecbc854509d3d14969f0795bf693bb0c51100173d7b338d6f8295b69650e535`.
+Source SHA-256: `9b701fd9996c73f3178881d95d872f7396fe9f18b753e2fb1f81ee7de19dc021`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `cecbc854509d3d14969f0795bf693bb0c51100173d7b338d6f8295b69650e535`  
+Source SHA-256: `9b701fd9996c73f3178881d95d872f7396fe9f18b753e2fb1f81ee7de19dc021`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
-Raw score: **88/100**; effective score: **88/100**; blockers: **0**.
+Raw score: **98/100**; effective score: **98/100**; blockers: **0**.
 
-SSpec documentization score: 88/100
-source: test/01_unit/compiler/parser/large_collection_literal_spec.spl
+SSpec documentization score: 98/100
+source: 01_unit/compiler/parser/large_collection_literal_spec.spl
 mirror: doc/06_spec/01_unit/compiler/parser/large_collection_literal_spec.md (current)
-findings: 5 blockers: 0
-  narrative=100 structure=100 oracle=70
-  traceability=100 evidence=80 coverage=100 maintainability=70
+findings: 1 blockers: 0
+  narrative=100 structure=100 oracle=100
+  traceability=100 evidence=100 coverage=100 maintainability=80
   cache=not-used suppressed=0
   lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
-doc/06_spec/01_unit/compiler/parser/large_collection_literal_spec.md:1:1: advice SSDOC-MNT-005 [maintainability] (-10): generated manual lacks verification or troubleshooting guidance
-  why: Operators need recovery and evidence interpretation guidance.
-  improve: Author verification and recovery facts in SSpec and regenerate.
-doc/06_spec/01_unit/compiler/parser/large_collection_literal_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: purpose, audience, scope, assumptions/preconditions, primary workflow, unsupported/limitations, recovery/troubleshooting
+doc/06_spec/01_unit/compiler/parser/large_collection_literal_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: scope, assumptions/preconditions
   why: A test dump is not a complete professional specification manual.
   improve: Author the missing facts in SSpec and regenerate through canonical SPipe docgen.
-test/01_unit/compiler/parser/large_collection_literal_spec.spl:1:1: advice SSDOC-ORA-003 [oracle] (-30): 10 unexplained numeric expected value(s)
-  why: Reviewers need to know why a magic expected value is authoritative.
-  improve: Name the authoritative expected value or add a '# oracle:' explanation.
-test/01_unit/compiler/parser/large_collection_literal_spec.spl:489:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'keeps every element of an array literal past the old comma bound' has no retained capture or evidence
-  why: Professional manuals need retained observable evidence.
-  improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-test/01_unit/compiler/parser/large_collection_literal_spec.spl:498:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'keeps every pair of a dict literal past the old comma bound' has no retained capture or evidence
-  why: Professional manuals need retained observable evidence.
-  improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
 <!-- sspec-maintain:scorecard:end -->

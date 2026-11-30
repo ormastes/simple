@@ -471,21 +471,19 @@ pub fn summarize_function_model_v1(
     ):
         val big_o = render_big_o_with_params_v1(norm_work_expr, effective_params, model.size_relations)
         var related: [ProvenanceEdgeV1] = []
-        if outer_loop_spans.len() > 0:
-            related.push(ProvenanceEdgeV1(
-                node_id: model.function_id + ":cause:loop", role: "outer_traversal",
-                file: model.file, span: outer_loop_spans[0],
-                summary_line: "outer traversal multiplies inner scan cost", child_ids: []))
+        related.push(ProvenanceEdgeV1(
+            node_id: model.function_id + ":cause:loop", role: "outer_traversal",
+            file: model.file, span: outer_loop_spans[0],
+            summary_line: "outer traversal multiplies inner scan cost", child_ids: []))
         if amplified_callees.len() > 0:
             val cid = amplified_callees[0]
             related.push(ProvenanceEdgeV1(
                 node_id: model.function_id + ":cause:call:" + cid, role: "amplified_call",
                 file: model.file, span: amplified_call_spans[0],
                 summary_line: "per-iteration linear scan in " + cid, child_ids: []))
-            if callee_summaries.contains_key(cid):
-                for pn in callee_summaries[cid].provenance_nodes:
-                    if pn.role == "outer_loop" or pn.role == "function_summary":
-                        related.push(pn)
+            for pn in callee_summaries[cid].provenance_nodes:
+                if pn.role == "outer_loop" or pn.role == "function_summary":
+                    related.push(pn)
         else:
             related.push(ProvenanceEdgeV1(
                 node_id: model.function_id + ":cause:nested", role: "inner_scan",
@@ -615,6 +613,15 @@ fn _hir_fallback_method_node(
             None
         case _:
             None
+
+# True for the argument shapes a method call's model descends into: a call,
+# or an operator expression whose operands may hold one.
+fn _hir_expr_is_call_like(expr: HirExpr) -> bool:
+    match expr.kind:
+        case HirExprKind.Call(_, _, _): true
+        case HirExprKind.MethodCall(_, _, _, _): true
+        case HirExprKind.Binary(_, _, _): true
+        case _: false
 
 fn _hir_callee_name(callee: HirExpr, sym_names: Dict<i64, text>) -> text:
     match callee.kind:
@@ -753,6 +760,18 @@ pub fn build_hir_perf_function_model_with_symbols_v1(
                                     actual_size: _hir_expr_size_ref(a.value, sym_names)
                                 ))
                                 arg_i = arg_i + 1
+                            # A formal the call does not supply is bound to an unknown
+                            # term, so the callee's formal name is never read as a
+                            # same-named variable of the caller.
+                            for formal_name in formal_names:
+                                var is_bound = false
+                                for b in bindings:
+                                    if b.formal_param == formal_name:
+                                        is_bound = true
+                                if not is_bound:
+                                    bindings.push(PerfCallArgBindingV1(
+                                        formal_param: formal_name,
+                                        actual_size: CostExprV1.UnknownTerm("unbound_argument_" + formal_name)))
                             val call_node = PerfBodyNodeV1.CalleeCall(
                                 callee_name, 0, bindings, [], CostExprV1.Const(1), expr.span)
                             if args.len() == 0:
@@ -811,6 +830,18 @@ pub fn build_hir_perf_function_model_with_symbols_v1(
                             match _hir_fallback_method_node(recv_kind, recv_size, method_name, expr.span):
                                 case Some(fb): built.push(fb)
                                 case None: built.push(PerfBodyNodeV1.UnknownRegion("unresolved_method_" + method_name, expr.span))
+                        # A call inside an argument (`out.push(f(x))`) is lowered too,
+                        # so caller propagation sees it (C07).
+                        var nested_calls: [HirExpr] = []
+                        for m_arg in args:
+                            if _hir_expr_is_call_like(m_arg.value):
+                                nested_calls.push(m_arg.value)
+                        if nested_calls.len() > 0:
+                            tasks.push(HirToModelTaskV1.BuildSeq(nested_calls.len() + 1, expr.span))
+                            var rev_n = nested_calls.len() - 1
+                            while rev_n >= 0:
+                                tasks.push(HirToModelTaskV1.VisitExpr(nested_calls[rev_n]))
+                                rev_n = rev_n - 1
                     case HirExprKind.Block(b):
                         tasks.push(HirToModelTaskV1.VisitBlock(b))
                     case HirExprKind.Return(val_opt):
@@ -863,7 +894,7 @@ pub fn build_hir_perf_function_model_with_symbols_v1(
                     b_idx = b_idx + 1
                 built.push(acc)
 
-    val root_body = if built.len() > 0: built.pop().unwrap() else: PerfBodyNodeV1.StepWork(CostExprV1.Const(0), "empty", function.span)
+    val root_body = built.pop().unwrap()
     PerfFunctionModelV1(
         function_id: function.name, function_symbol_id: function.symbol.id,
         file: file, primary_span: function.span, semantic_revision: semantic_revision,

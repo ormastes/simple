@@ -1,6 +1,6 @@
-# Collection Algorithm Attribute Specification
+# collection_algorithm_attribute_spec
 
-> Tests covering collection algorithm declaration attribute.
+> Executable spec of the `@collection_algorithm` declaration attribute in the
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
@@ -9,7 +9,54 @@
 <details>
 <summary>Full Scenario Manual</summary>
 
-# Collection Algorithm Attribute Specification
+# collection_algorithm_attribute_spec
+
+Executable spec of the `@collection_algorithm` declaration attribute in the
+
+## At a Glance
+
+| Field | Value |
+|-------|-------|
+| Category | Compiler |
+| Status | Active |
+| Source | `test/01_unit/compiler/parser/collection_algorithm_attribute_spec.spl` |
+| Updated | 2026-11-29 |
+| Generator | `simple spipe-docgen` (Simple) |
+
+## Purpose and audience
+Executable spec of the `@collection_algorithm` declaration attribute in the
+flat core parser, for the compiler engineers who own
+`src/compiler/10.frontend/core/collection_feedback.spl` and the attribute
+rewrite in the statement and declaration parsers (REQ-PSC-001 per-container
+attribute, REQ-PSC-003 stable site identity, REQ-PSC-004 persisted feedback).
+The spec pins which declarations are rewritten to `attributed_at_site` (or
+`attributed_with_prior_at_site` when an admitted profile exists), how the site
+identity is derived and kept stable, and which malformed or unrelated uses are
+refused with a parser error.
+
+## Operator workflow
+Run `simple test test/01_unit/compiler/parser/collection_algorithm_attribute_spec.spl`.
+Every scenario feeds a source string to `parser_init` or `parser_init_with_path`
+and inspects the parsed AST through the `expr_get_*` accessors; no runtime
+capture or profile file is read. Scenarios that install workload feedback clear
+it again before they end.
+
+## Compatibility and limitations
+The site identity strings are the ones the Rust parser emits, so the two
+parsers agree on exact-site feedback; the spec asserts the literal hash for one
+local and one field declaration. The spec carries the in-development tag and a
+Tracks link to a merge-fallout bug record; the tag is an owner decision this
+text leaves untouched, and the scenarios run green. Typed AST site identity, full dependency
+closure identity, and planner-to-MIR integration remain open and are not
+covered here.
+
+## Verification guidance and troubleshooting
+A rewrite failure means an attributed initializer was left unchanged or an
+unrelated one was rewritten. A site-identity failure means the hash changed
+across an unrelated edit, an algorithm switch, or an absolute-path spelling, or
+that identical declarations or enclosing functions collided. A refusal failure
+means an unknown algorithm, unrelated constructor, non-constructor method,
+missing initializer, missing default, or non-declaration target was accepted.
 
 ## Scenarios
 
@@ -20,10 +67,11 @@
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 15 lines folded for reproduction.
+Runnable source: 16 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
+# @req REQ-PSC-001
 parser_init("@collection_algorithm(\"hash\")\nvar chosen = AdaptiveTextSet.new()")
 val declaration = parse_statement()
 expect(parser_has_errors()).to_be(false)
@@ -32,7 +80,7 @@ val init = stmt_get_expr(declaration)
 expect(expr_get_tag(init)).to_equal(EXPR_METHOD_CALL)
 expect(expr_get_str(init)).to_equal("attributed_at_site")
 val args = expr_get_args(init)
-expect(args.len()).to_equal(3)
+expect(args.len()).to_equal(3)  # oracle: the rewritten initializer carries the constructor call, the algorithm literal, and the site id
 expect(expr_get_tag(args[0])).to_equal(EXPR_METHOD_CALL)
 expect(expr_get_str(args[0])).to_equal("new")
 expect(expr_get_tag(args[1])).to_equal(EXPR_STRING_LIT)
@@ -70,10 +118,11 @@ expect(expr_get_str(args[1])).to_equal("ordered")
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 13 lines folded for reproduction.
+Runnable source: 14 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
+# @req REQ-PSC-004
 val manual_site = "ast://module/manual#stable"
 val prior = AdaptiveSetWorkloadProfile(
     site_id: manual_site, target_profile_id: "x86_64-v3", sample_count: 1,
@@ -258,7 +307,7 @@ parse_module_body()
 expect(parser_has_errors()).to_be(false)
 val body = decl_get_body(module_get_decls()[0])
 val site = expr_get_str(expr_get_args(stmt_get_expr(body[0]))[2])
-expect(site).to_equal("ast://app/collection_probe.spl/main/local/hot#-7095170762293803234")
+expect(site).to_equal("ast://app/collection_probe.spl/main/local/hot#n1.3808762660471155820")
 ```
 
 </details>
@@ -279,7 +328,7 @@ parse_module_body()
 expect(parser_has_errors()).to_be(false)
 val body = decl_get_body(module_get_decls()[0])
 val site = expr_get_str(expr_get_args(stmt_get_expr(body[0]))[2])
-expect(site).to_equal("ast://app/collection_probe.spl/main/local/hot#-7095170762293803234")
+expect(site).to_equal("ast://app/collection_probe.spl/main/local/hot#n1.3808762660471155820")
 expect(parser_collection_module_key(path)).to_equal("app/collection_probe.spl")
 ```
 
@@ -300,7 +349,7 @@ parse_module_body()
 expect(parser_has_errors()).to_be(false)
 val defaults = decl_get_field_defaults(module_get_decls()[0])
 val site = expr_get_str(expr_get_args(defaults[0])[2])
-expect(site).to_equal("ast://app/collection_probe.spl/Store/values#-555445139409988573")
+expect(site).to_equal("ast://app/collection_probe.spl/Store/values#n1.5053061337019949519")
 ```
 
 </details>
@@ -330,10 +379,11 @@ expect(nested_site).to_equal("ast://module.spl/Outer/Inner/values#123")
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 15 lines folded for reproduction.
+Runnable source: 16 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
+# @req REQ-PSC-003 REQ-PSC-004
 val declaration = "val chosen = AdaptiveTextSet.new()"
 parser_init_with_path("@collection_algorithm(\"auto\")\n" + declaration, "collection_switch.spl")
 val first = expr_get_str(expr_get_args(stmt_get_expr(parse_statement()))[2])
@@ -358,7 +408,7 @@ parser_collection_feedback_clear()
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 14 lines folded for reproduction.
+Runnable source: 15 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -372,6 +422,7 @@ val prior = AdaptiveSetWorkloadProfile(
 )
 expect(parser_collection_feedback_install("x86_64-v3", [prior])).to_be(true)
 parser_init_with_path("# unrelated comment\n\n" + declaration, "collection_identity.spl")
+parser_skip_newlines()
 val rewritten = stmt_get_expr(parse_statement())
 expect(expr_get_str(rewritten)).to_equal("attributed_with_prior_at_site")
 expect(expr_get_str(expr_get_args(rewritten)[2])).to_equal(site)
@@ -451,7 +502,7 @@ parser_init(source)
 val rewritten = stmt_get_expr(parse_statement())
 expect(expr_get_str(rewritten)).to_equal("attributed_with_prior_at_site")
 val rewritten_args = expr_get_args(rewritten)
-expect(rewritten_args.len()).to_equal(11)
+expect(rewritten_args.len()).to_equal(11)  # oracle: attributed_with_prior_at_site passes 11 arguments: the constructor, algorithm, site id, target, and the six profile counters
 expect(expr_get_str(rewritten_args[0])).to_equal("new")
 parser_collection_feedback_clear()
 ```
@@ -574,7 +625,7 @@ parse_module_body()
 expect(parser_has_errors()).to_be(false)
 val declarations = module_get_decls()
 val defaults = decl_get_field_defaults(declarations[0])
-expect(defaults.len()).to_equal(1)
+expect(defaults.len()).to_equal(1)  # oracle: one attributed field in the class yields exactly one default expression
 expect(expr_get_str(defaults[0])).to_equal("attributed_at_site")
 val args = expr_get_args(defaults[0])
 expect(expr_get_str(args[1])).to_equal("ordered")
@@ -704,21 +755,6 @@ expect(parser_has_errors()).to_be(true)
 
 </details>
 
-## At a Glance
-
-| Field | Value |
-|-------|-------|
-| Category | Other |
-| Status | Active |
-| Source | `C:\dev\simple\build\native_probe\phase1-collection-init-repair-20261010\test\01_unit\compiler\parser\collection_algorithm_attribute_spec.spl` |
-| Updated | 2026-10-09 |
-| Generator | `simple spipe-docgen` (Simple) |
-
-## Overview
-
-Tests covering collection algorithm declaration attribute.
-- collection algorithm declaration attribute
-
 ## Scenario Summary
 
 | Metric | Count |
@@ -731,3 +767,53 @@ Tests covering collection algorithm declaration attribute.
 
 
 </details>
+
+<!-- sspec-maintain:traceability:start -->
+## Traceability
+
+Requirements covered by the scenarios in this manual:
+
+- `REQ-PSC-003`
+- `REQ-PSC-004`
+- `REQ-PSC-001`
+<!-- sspec-maintain:traceability:end -->
+
+<!-- sspec-maintain:provenance:start -->
+## Generation history
+
+- Canonical SPipe generation for source `3883337ad4bd0b0b96d463697a130265e19c6f3eb92eee46eb9ea7d16abe6473`; maintenance tool `1`, rules `ssdoc-rules/1`.
+
+Source SHA-256: `3883337ad4bd0b0b96d463697a130265e19c6f3eb92eee46eb9ea7d16abe6473`.
+<!-- sspec-maintain:provenance:end -->
+
+<!-- sspec-maintain:scorecard:start -->
+## SSpec documentization scorecard
+
+Source SHA-256: `3883337ad4bd0b0b96d463697a130265e19c6f3eb92eee46eb9ea7d16abe6473`  
+Analyzer: `1`; rules: `ssdoc-rules/1`  
+Raw score: **92/100**; effective score: **92/100**; blockers: **0**.
+
+SSpec documentization score: 92/100
+source: 01_unit/compiler/parser/collection_algorithm_attribute_spec.spl
+mirror: doc/06_spec/01_unit/compiler/parser/collection_algorithm_attribute_spec.md (current)
+findings: 5 blockers: 0
+  narrative=100 structure=60 oracle=100
+  traceability=100 evidence=100 coverage=100 maintainability=80
+  cache=not-used suppressed=0
+  lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
+01_unit/compiler/parser/collection_algorithm_attribute_spec.spl:55:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'rewrites only the attributed initializer' has no visible step flow
+  why: Ordered visible actions make the manual operable.
+  improve: Add ordered step("...") calls for meaningful actions.
+01_unit/compiler/parser/collection_algorithm_attribute_spec.spl:73:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'accepts an immutable declaration and retains its original initializer' has no visible step flow
+  why: Ordered visible actions make the manual operable.
+  improve: Add ordered step("...") calls for meaningful actions.
+01_unit/compiler/parser/collection_algorithm_attribute_spec.spl:84:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'uses an explicit literal site for exact profile lookup' has no visible step flow
+  why: Ordered visible actions make the manual operable.
+  improve: Add ordered step("...") calls for meaningful actions.
+01_unit/compiler/parser/collection_algorithm_attribute_spec.spl:100:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'rejects an unprovable explicit site or target during profile replay' has no visible step flow
+  why: Ordered visible actions make the manual operable.
+  improve: Add ordered step("...") calls for meaningful actions.
+doc/06_spec/01_unit/compiler/parser/collection_algorithm_attribute_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: scope, assumptions/preconditions
+  why: A test dump is not a complete professional specification manual.
+  improve: Author the missing facts in SSpec and regenerate through canonical SPipe docgen.
+<!-- sspec-maintain:scorecard:end -->

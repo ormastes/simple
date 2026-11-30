@@ -50,6 +50,22 @@ fn cache_daemon_try_host_admission(
         readiness: readiness,
     )
 
+# A parked waiter taken off the host to be answered: its join id, where its
+# reply goes, and the id of the flight it waited on (or now leads, when promoted).
+struct CacheDaemonWaiterV1:
+    request_id: text
+    reply_to: text
+    flight: text
+
+# A reply the request loop owes a parked requester but could not write yet
+# (cache_daemon_queue_v1 retries it on every later pass).
+struct CacheDaemonReplyV1:
+    request_id: text
+    reply_to: text
+    response: text
+    blob: [u8]?
+    queued_ms: i64
+
 class CacheDaemonHost:
     base: DaemonBase
     lifecycle: CacheDaemonLifecycle
@@ -60,6 +76,7 @@ class CacheDaemonHost:
     artifact_usage: [CacheEntryUseV1] = []
     artifact_paths: [text] = []
     parked_waiters: Dict<text, text> = {}
+    undelivered_replies: [CacheDaemonReplyV1] = []
 
     static fn create(config: DaemonConfig, start_ms: i64) -> CacheDaemonHost:
         CacheDaemonHost(
@@ -168,26 +185,29 @@ class CacheDaemonHost:
     me park_waiter(request_id: text, reply_to: text):
         self.parked_waiters[request_id] = reply_to
 
-    # (reply_to, blob) for every waiter of a completed flight, exactly once.
-    me take_woken_replies(flight: i64) -> ([text], [u8]?):
-        var replies: [text] = []
+    # The waiters of a completed flight, exactly once, and the flight's bytes.
+    me take_woken_replies(flight: i64) -> ([CacheDaemonWaiterV1], [u8]?):
+        var replies: [CacheDaemonWaiterV1] = []
         val blob = self.artifact_flights.result_of(flight)
         for request_id in self.artifact_flights.take_woken(flight):
             if self.parked_waiters.contains_key(request_id):
-                replies.push(self.parked_waiters[request_id])
+                replies.push(CacheDaemonWaiterV1(request_id: request_id,
+                    reply_to: self.parked_waiters[request_id], flight: "{flight}"))
                 self.parked_waiters.remove(request_id)
         self.artifact_flights.forget(flight)
         (replies, blob)
 
     # Promote the oldest waiter of every leader silent for `timeout_ms`:
-    # entries "<flight>\u0000<reply_to>" for the promoted (now leading) waiters.
-    me redrive_artifacts(now_ms: i64, timeout_ms: i64) -> [text]:
-        var out: [text] = []
+    # the promoted (now leading) waiters.
+    me redrive_artifacts(now_ms: i64, timeout_ms: i64) -> [CacheDaemonWaiterV1]:
+        var out: [CacheDaemonWaiterV1] = []
         for entry in self.artifact_flights.redrive(now_ms, timeout_ms):
             val sep = entry.index_of("\u0000")
             val request_id = entry.substring(sep + 1)
             if self.parked_waiters.contains_key(request_id):
-                out.push(entry.substring(0, sep) + "\u0000" + self.parked_waiters[request_id])
+                out.push(CacheDaemonWaiterV1(request_id: request_id,
+                    reply_to: self.parked_waiters[request_id],
+                    flight: entry.substring(0, sep)))
                 self.parked_waiters.remove(request_id)
         out
 

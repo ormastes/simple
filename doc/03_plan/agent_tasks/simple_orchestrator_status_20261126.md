@@ -81,6 +81,42 @@ Lane `/home/yoon/dev/p3p3-lane-20261128`; Stage 2 sha `c7c151462a20`.
    - `linux_service_native_identity_v3` needs the main-thread policy.
 7. Windows rows are out of scope for this lane.
 
+### 2026-11-30 P3a native run
+
+Against `release/1.0.0` at `8e07e1ed363`, on this aarch64 host. The compiler is
+P3a, `p3p3-lane-20261128/build/phase3-a/simple` (dynlib, sha256
+`480241e1fa8d…`, built from the frozen tree `be698e8279c`). It is not
+`s2/simple`, which is Stage 2 (`c7c151462a20…`). Every build ran under
+`systemd-run --user -p MemoryMax=16G` with `--threads 4`. Every row except
+the two plain rows also passed `--backend llvm --runtime-bundle core-c-bootstrap` and
+`--runtime-path s2/runtime`. Every peer row inherits the P3a lambda-text bug
+recorded above. No sudo was used, and no stage or bootstrap build was
+started. Evidence logs are in `/home/yoon/dev/orch-p3a-evidence-20261130/`
+(not committed).
+
+| Row | Command | Result | Evidence |
+|---|---|---|---|
+| Peer build, plain | `P3A native-build src/app/orchestrator/main.spl --threads 4` | **FAIL** (rc=1) at SCV admission: `snapshot-chunk-publish-failed:src/app/__init__.spl`, with 0 chunks written. | `build1.log` |
+| SCV self-reap (root cause) | `strace` of the above | Observed: the coordinator `mkdir`s its staging dir `.tmp.<pid>.*`, calls `kill(8×pid, 0)`, gets ESRCH and `rmdir`s its **own** staging dir. The first chunk write then fails with ENOENT. Inferred cause: `scv_compile_snapshot_recover_v1` in the frozen tree runs *after* staging is created, and it has no self-pid guard (current tree: before, with a guard). The parsed `owner_pid!` reaches `process_exists` with the raw `<<3` tagged payload. | `strace4.txt` |
+| SCV workaround | `podman unshare unshare --pid --fork --mount-proc` with `ns_last_pid` set so that a `sleep` holds pid 808 and the compiler runs as pid 101 | SCV admission passes. This is an environment workaround only; no source was edited. Every later row except the `SIMPLE_BOOTSTRAP=1` row ran inside this namespace. | `build3-inner.sh` |
+| Peer build, default sources | as above, no `--source` | **CRASH** (rc=139) `SIGSEGV` in `driver_entry_sync_resolver_cwd_v1` → `rt_text_eq_any`. Seen only inside the pid namespace. | `build3-attempt-default-sources-segv.log` |
+| Peer build, `--source src/app --source src/lib` | | **FAIL** at parse: `PRECLOSED_ALIAS_IMPORT_MISSING …reply_cleanup_v2.spl\|os.apps.smux.runtime_connection_recovery_v5` (needs `src/os`). | `build3-attempt-srcapp-lib.log` |
+| Peer build, `+ --source src/os`, file workers | | **FAIL** (rc=1). Parse passed: 989 files across 4 shards. HIR file workers exited 1 with `PANIC: bounds_check intrinsic index=0 len=0` (later `index=6`) inside `lib.common.types`, `lib.nogc_async_mut.io.driver` and `lib.common.contracts.sosix.containment_v1`. These files are unchanged since `be698e8279c`, so a P3a worker-route defect is inferred (seen only inside the pid namespace), not a memory kill: anon was 2.3 GB and `oom_kill` was 0. | `build3-attempt-fileworkers-hirpanic.log`, `ice-from-fileworker-attempt/` |
+| Peer build, in-process (`SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=0 SIMPLE_MIR_SHARDING=0`) | | HIR **989/989** in 16 min. MIR runs per staged codegen batch, so go-to-end found 1 failure (E-RTI-004, below) among the ~367 modules it reached; the rest were never lowered. Codegen was **OOM-killed at the 16G cap** at about 370/989 modules (`oom-kill`, peak 16.0 G plus 12.8 G of host swap: `MemoryMax` does not bound swap. | `build3-attempt-inproc-oom16g.log`, `peer7-failures.txt` |
+| MIR failure (1 module) | | `app.orchestrator.host_identity_profile_template_v2`: `E-RTI-004: symbol 'HostIdentitySshPathsV1' is not a nominal type with a defining module` for a type imported through a `pub use` re-export. Tagged `@workaround` (import from `host_identity_ssh_projection_types_v1`), kept as a patch outside git. | `workarounds.patch` |
+| Peer build, resume with workaround | same in-process route | The E-RTI-004 failure is gone: 0 go-to-end failures through 352/989. Codegen objects were not reused because the source edit changed the SCV snapshot revision, so the whole build reran (HIR 989/989 again). Codegen was **OOM-killed at the 16G cap again** at about 352/989 (`oom-kill`, peak 16.0 G plus 13.5 G swap). **No `simple-orchestrator` peer was produced.** | `build3-attempt-resume-workaround-oom16g.log` |
+| `caret-serve` + `caret-client` loopback (native) | `caret/run.sh <peer>`: `caret-serve --runtime-dir … --config servers.sdn`, then client `status`, `shutdown`, `status` | **NOT RUN**: no native peer exists. The script and the same-host `servers.sdn` were prepared and never executed. | `caret/run.sh`, `caret/servers.sdn` |
+| Qualification `--only ssh` | `run-orchestrator-native-qualification.shs --only ssh --no-guest` | **BLOCKED with the P3a binary**, by this run's reading of `run_spec` (script line 393), not a script verdict: the ssh row runs `<bin> test <spec>`, and the bootstrap CLI has only `compile`/`native-build`. The hybrid row (Rust seed runner, diagnostic, plus a native `--peer`) was **NOT RUN** because no peer linked. | — |
+| Rootless Podman | `podman info`; `podman run --rm docker.io/library/busybox:latest echo hi-from-busybox` | **PASS**: rc=0, `rootless: true`, cgroup v2 with the systemd manager, runc, and busybox printed `hi-from-busybox`. | `podman-info.txt`, `podman-smoke.txt` |
+| Workspace start → exec → stop → destroy through the orchestrator client | `caret-client <rt> launch … --container busybox:1.36 --workspace <dir>`, then `close` and `cleanup` | **NOT RUN**: no native peer exists. `caret-client launch` takes `--container` (`caret_session_service_v1.spl:47-72`, the rootless cs container lifecycle, store root overridable through `SIMPLE_CONTAINER_SESSION_ROOT`), so this needs a linked peer, not root. | — |
+| Shared-API Linux Podman fresh route | `podman_shared_api_live_spec.spl` | **BLOCKED.** It opens the root-owned `/etc/simple/container` (`linux_machine_policy_owner_v1.spl:443-449`, no caller override), and that path is absent on this host, as is `/var/lib/simple/container`. Missing prerequisite: a root-installed machine policy plus a fresh-owner launch template. | — |
+| Peer build, plain + `SIMPLE_BOOTSTRAP=1` (no namespace, `MemorySwapMax=0`) | `SIMPLE_BOOTSTRAP=1 P3A native-build src/app/orchestrator/main.spl --threads 4` | **OOM-killed** at 16.0 G (0 swap) after 2 min, in `phase=source_closure`. There was no SCV-E failure on this route. | `build-bootstrap1.log` |
+
+Remaining for this row set: a peer build that fits in more than 16G, or a
+P3a rebuilt from a tree with the SCV recover-order and tagged-pid fixes; the
+P3a worker-route HIR `bounds_check` panic; the default-sources SIGSEGV; and
+a full-CLI P4 so the ssh spec can run natively.
+
 ## Follow-up — 2026-11-26
 
 - The Windows Docker provider landed a live process-isolation smoke test
@@ -368,3 +404,158 @@ re-run with a self-hosted CLI deployed by `sh scripts/bootstrap/bootstrap-from-s
 | 491 | Podman shared-API live spec | Container owner (root) | rc=6, `outcome=BLOCKED executed=6 blocked=6` (`/etc/simple/container` missing) | `sh scripts/check/check-linux-orchestrator-host-qemu.shs --run-specs <bin>` |
 | 492 | V6 pane-target release fix (#12055) | Orchestrator verification | `runtime_host_pane_target_release_v6_spec` `outcome=OK executed=2 passed=2` | `sh scripts/check/run-orchestrator-native-qualification.shs --only cited --no-guest <bin>` (the spec is now listed) |
 | 493 | Enrolled-host system specs | Linux host operator (root) and bootstrap owner | `pending("BLOCKED: ...")` exit 6 for provision/startup, V6 attach and installer; `enrolled_host_signed_fixture_spec` `outcome=BLOCKED executed=10 passed=7 blocked=3` | `sh scripts/check/check-linux-orchestrator-host-qemu.shs --provision && sh scripts/check/check-linux-orchestrator-host-qemu.shs --run-specs <bin>` |
+
+## Status — 2026-11-30 (P4 lane, in progress)
+
+P4 = the full pure-Simple CLI (`src/app/cli/main.spl`, release, dynload) built
+by P3a (`480241e1fa8d…`) from the frozen tree `be698e8279c` plus the lane patch.
+Lane `/home/yoon/dev/p4-lane-20261130`, source worktree
+`/home/yoon/dev/simple-p4-src-20261130`. **No CLI is linked yet.** Everything
+below is native P3a build evidence; none of it is spec evidence.
+
+| Run | Start | Configuration | Outcome |
+|---|---|---|---|
+| 1–2 | 03:21 | wrapper as on 2026-11-29 | rc=1: P3a hello smoke, `snapshot-chunk-publish-failed` (SCV self-reap on a fresh tree). Fixed by publishing the snapshot with Stage 2 first. |
+| 3 | 03:27 | `SIMPLE_MIR_SHARD_INTERFACE_HIR=1` | rc=1 in 3 min: HIR warm-up pool refused, `entry-closure-request-identity-mismatch`. |
+| 5 | 03:32 | 8 MIR shards, fork-worker variables set | HIR 4225/4225, 0 failures. Worker 41.7 GB at HIR end, 51.0 GB in MIR setup. Killed in MIR setup by a host-wide OOM (two unrelated 29 GB processes). |
+| 6, 10 | 08:23, 11:38 | — | rc=1 in 90 s: admission read the recorded 60.4 GB worker peak and refused (`threads=0`). The peak file is now set aside at each launch (inventory O3). |
+| 7 | 08:24 | 8 shards, cap 80G | Caches not reused (eviction). 320 modules lowered in 10 batches at a flat 49.6 GB, then +32 GB in 13 s in batch 11; cgroup OOM at 82.2 GB. All 352 claims sealed CRASH. |
+| 9 | 10:52 | + `SIMPLE_CACHE_MAX_BYTES` 8 GiB | Caches hit; `PANIC: bounds_check intrinsic index=0 len=0` at HIR module 117 (the `.spab` defect, O4). |
+| 11 | 11:41 | HIR cache off, frontend cache on, 1 shard | Same panic at the same module: the frontend cache is the trigger. |
+| 12 | 12:03 | HIR cache on, frontend cache off, 2 shards, skip list (O5), cap 80G | **Running.** See below. |
+
+Run 8 (10:48) was stopped by hand after four minutes to change configuration.
+There is no run 4: the 03:32 run is numbered 5 after its archived log,
+`p4-cli-release.run5.log` (the lane notes call it attempt 4).
+
+### Run 12 so far (14:20)
+
+- HIR cache reused by P3a with no panic: `[hir-cache] hits=3013 misses=1212
+  stores=1212 refused=0`. Front half 39.6 min, against about 110 min uncached.
+- MIR: 1,119 of 4,225 modules in 35 staged batches (about 2.6 min a batch).
+- Peak worker RSS per batch: 48.3–49.1 GB for batches 2–24, 53.5–54.5 GB for
+  26–32,
+  69.2 GB in batch 33, resting at 61.7 GB after batch 35. The baseline rises
+  after each spike. The cap is 80G; the ceiling is 92G until this worker's
+  share is sealed (coordinator decision 14:21), then 80G again.
+- One MIR failure: `lib.common.contracts.container.lifecycle_journal_v1`
+  (`unresolved method call: operator overload for struct
+  ContainerJournalGenerationV1`). A genuine P3a MIR failure, not a skip. It
+  gets the usual tagged `@workaround` plus a manual compile and link once the
+  pool finishes; the cause is not yet triaged.
+- None of the seven skipped modules has come up yet, so the skip list is
+  unexercised.
+- Run 7's 307 stored objects were not re-adopted (batch 1 reported 31
+  uncached modules).
+
+### Bugs recorded from this lane
+
+- `p4_single_mir_worker_over_60gb_2026-11-30` — worker footprint, the batch-11
+  spike, and why fork workers and interface-only HIR do not bound it.
+- `mir_shard_ledger_seals_finished_claims_as_crash_on_worker_death_2026-11-30`.
+- `spab_frontend_cache_hit_empty_custom_primitive_symbol_ids_hir_panic_2026-11-30`
+  — fixed on release by `a476fd86b58`; only the frozen tree needs
+  `SIMPLE_FRONTEND_CACHE=0`.
+- `native_build_relaunch_reuses_no_frontend_or_hir_cache_2026-11-30`.
+
+### Left for P4
+
+1. Finish MIR (second worker after one handover), then the link worker.
+2. Compile the seven skipped modules and any failed module by hand, link.
+3. Sanity (`--version`, `run` hello, `test` with `executed>0`), sha256.
+4. `sh scripts/check/run-orchestrator-native-qualification.shs <cli>` from a
+   fresh `release/1.0.0` worktree. The CLI is built from the frozen tree, so
+   rows that fail because the CLI is older than the specs will be labelled so.
+
+## Workaround inventory — 2026-11-30
+
+Read-only inventory so the bootstrap workarounds can be removed quickly once
+self-hosted binaries exist. Release-branch line numbers are pinned to
+`origin/release/1.0.0` at `854ba04d6cf` (the same lines as at `b4cb7d8319e`).
+Lane-only line numbers refer to the patched frozen tree, which is `be698e8279c`
+plus `/home/yoon/dev/p3p3-lane-20261128/frozen-tree-workarounds-20261129.patch`.
+That patch is byte-identical to `packager/tree.patch`. It also equals the
+uncommitted diff in `/home/yoon/dev/simple-p4-src-20261130`, apart from the
+untracked spec file. No other `*.patch` or `*.diff` file exists under the lane
+directories (build and cache directories excluded).
+
+**Gate meanings.** Each row names the binary that must be rebuilt before the
+workaround can be removed.
+
+- **seed**: redeploy the Rust seed from release with cargo. No bootstrap is needed.
+- **S2**: a Stage 2 built from a tree that contains the fix.
+- **S3/P3b**: a self-hosted Stage 3.
+- **open**: the underlying bug is not fixed.
+- **re-root**: the workaround exists only in a lane tree and goes away when the lane is rebuilt on release.
+
+Every fix cited for the release-branch rows is an ancestor of the frozen
+`be698e8279c` unless the row says "after frozen" or "not recorded". The lane Stage 2 and P3a
+(`480241e1…`) therefore compiled those fixes from source. All ten `.sdn` bug
+records are still `fix-implemented-verification-pending`. The deployed seed's
+source revision is not recorded in the lane evidence: `s2/admission.env` carries
+only hashes.
+
+### On release/1.0.0 — tagged (16 sites, 15 bug ids)
+
+| # | Site | What it avoids | Bug | Fix on release | Gate |
+| --- | --- | --- | --- | --- | --- |
+| R1 | `src/compiler/35.semantics/enum_contract/hir_match_coverage.spl:237` | a pre-fix seed does not infer `walk_hir_expr<MatchSiteScan>`'s generic identity parameter, so the site keeps an explicit `MatchSiteScan` annotation | `mono_return_context_and_fixed_nominal_binding_2026-10-05` (CLOSED 2026-11-02 as stale). That closure covers only the deleted `40.mono` (`200a05f5bc8`); this `35.semantics` site is live. | Rust seed `generic_identity_param` fix in `compiler_rust/.../hir/lower`; `recover=58246517a37` | seed. The tag says to keep it "until pre-fix frozen Stage-1 seed binaries are superseded". |
+| R2 | `src/lib/common/crypto/argon2.spl:287` | seed JIT `[u64].push` flips bit 62 for values >= 2^63 | `jit_u64_array_push_high_bit_corruption_2026-11-27` | `15bf25d31f6` | seed |
+| R3 | `src/lib/common/crypto/pbkdf2.spl:141` | seed JIT u8 repeat-literal copy/push leak | `jit_u8_repeat_literal_copy_push_leak_2026-11-27` | `cb5910dc404` | seed |
+| R4 | `src/compiler/90.tools/fix/rules/impl_/lint_star_import.spl:481` | seed chained `Value::Str` `rfind`/`last_index_of` missing | `seed_nested_call_rfind_missing_2026-11-15` | seed fix in `interpreter_helpers/method_dispatch.rs`; fix commit not recorded (`recover=8e96296d9e6` is the red test) | seed |
+| R5 | `src/app/cli/shard_worker_reap_v1.spl:218` | seed native inline if/else or-chain evaluating false | `seed_native_inline_if_else_or_chain_false_2026-11-27` | `f63e2e35906d` and #12278 (`d4f41864e4a`) | seed, plus a native pass of ladder rung 2 |
+| R6 | `src/os/kernel/loader/byte_utils.spl:49` | seed binds text `x.byte_len()` in a closure to a free `byte_len`; the cold SCV admission of arm64 Stage 2 was refused | `seed_free_fn_byte_len_hijacks_text_byte_len_stage2_scv_cold_init_2026-11-28` | `39fb9d1b0b4` and PR #12182 | seed. Removing it means renaming `lb_byte_len` back. |
+| R7 | `src/compiler/10.frontend/core/types.spl:1914` | frozen Stage 2 erased generic `[T]` promotion over nested global arrays; keeps the concrete `_type_pool_promote_root_*` helpers | `phase3_global_pool_generic_inference_workaround_2026_10_10` | `53afb8c62cb`; `recover=28df8ceac42` | S2 |
+| R8 | `src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl:86` | erased generic getter re-boxes record handles | `stage2_generic_tail_unwrap_reboxes_record_2026-11-19` | PR #11912 (`133ccb53409`); `retire_after_stage2_seed=162c481782f` | S2. Remove together with R9. |
+| R9 | `src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl:218` | same as R8 | same as R8 | same as R8 | S2 |
+| R10 | `src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl:1599` | frozen Stage 2 binds the Option box rather than the text in `if val x = dict.get(k)`; the symptom was a `_tls_end` access violation | `stage2_if_val_text_option_transport_tls_end_2026-11-04` | `dc662dde275` | S2 |
+| R11 | `src/compiler/80.driver/driver_build/file_fiber_tldr_bridge_v1.spl:293` | LLVM if-val / else-match value is void at the join | `phase2_llvm_if_val_match_value_void_2026-11-16` | fixed in `50.mir`; fix commit not recorded. The verification commit is `1f1dd4a9950` (after frozen). | S2 |
+| R12 | `src/lib/common/sdn/parser.spl:33` | `.bytes()` was unresolved on an inferred `trim` receiver | `mir_text_bytes_unresolved_inferred_trim_receiver_2026-10-23` (doc: open) | `bytes_receiver_has_declaration` is present; fix commit not recorded | S2 |
+| R13 | `src/lib/nogc_sync_mut/orchestration/host_linux_service_agent_v4.spl:1363` | MIR error on a cross-module struct field default | `mir_cross_module_struct_field_default_error_2026-11-19` | `0393bef2378` | S2 |
+| R14 | `src/compiler/80.driver/driver_build/incremental.spl:1580` | frozen Stage 2 parser rejects a continued if-expression with a trailing `else` | `stage2_ifexpr_continuation_else_parse_2026_11_01` | PR #5768. The bug doc says it is revert-ready after a Stage 3 self-build. | S3/P3b |
+| R15 | `src/lib/common/contracts/container/pure_backend_v1.spl:25` | cold HIR leaves public interface constants unresolved; keeps an explicit `: text` | `p3_cold_hir_unresolved_public_interfaces_2026-10-05` | "w8-2"; fix commit not recorded (`a2fc53df77e` is a test runner) | S3/P3b |
+| R16 | `src/compiler/80.driver/cache/stage_async_v1.spl:46` | a native generic Future returns wrong values, so the AOT compiler keeps the direct stage call | `native_generic_future_await_refused_2026-11-29` (open) | none. `42f3028e146` (after frozen) only gates the seam. | open. Keep. |
+
+### On release/1.0.0 — untagged (not visible to the `@workaround` grep)
+
+| # | Site | What it avoids | Bug | Fix on release | Gate |
+| --- | --- | --- | --- | --- | --- |
+| U1 | `src/lib/gc_async_mut/gpu/engine2d/engine.spl:1710,1739,3986` (explicit `.unwrap()` after an `is_none()` guard) | Option local was not narrowed into a non-optional trait slot ("missing native trait implementation: RenderBackend") | `option_narrow_trait_field_assign_empty_owner_2026-11-29` | workaround `f94e04db1a9` and #12682. The fixes, both after frozen, are #12756 (`7f67d575606`, seed HIR) and #12758 (`8e07e1ed363`, MIR). | S3/P3b built from `>= 8e07e1ed363`. Optional: an explicit `unwrap()` is valid code. |
+| U2 | `src/lib/nogc_sync_mut/sffi/spl_fonts.spl`, `src/lib/common/encoding/sfnt_glyf.spl` (#12682: u8 compares done through `.to_i64()`, memo reset removed) | P4 native-build failures | no bug id recorded | none recorded | Unknown. File a bug before reverting. |
+
+### Lane-only (frozen tree, not on release)
+
+| # | Site (patched frozen tree) | What it avoids | Bug | Fix on release | Gate |
+| --- | --- | --- | --- | --- | --- |
+| L1 | `src/compiler/80.driver/driver_build/library_unit_dynlib_v1.spl:1228-1236,1257-1262,1731-1733` (named `_dynlib_load_manifest_at_base_v1` replaces the `fn(dir: text)` lambdas) | a lambda's text parameter and captures were lowered untagged by Stage 2, so P3a read no manifest | `self_hosted_lambda_text_params_lowered_untagged_2026-11-29` | `5c1fcf2254a` (after frozen). Release keeps the lambdas. | re-root. In the frozen lane it can go only at P3b, because P3a was compiled by the pre-fix Stage 2. |
+| L2 | same patch: `convert_nodes.spl`, `primary_expr.spl`, `switch_operators_calls.spl`, and `lambda_lift_text_capture_spec.spl` | not a workaround: a backport of `5c1fcf2254a` (same 4 files) | as L1 | `5c1fcf2254a` | re-root |
+| L3 | `src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl:5901-5909` (reads the `contain` attribute) | the frozen `Style` lacks `contain_layout`/`contain_paint` | `frozen_be698e8_web_render_hir_breakage_2026-11-29`. It has no standalone doc. Its record is the § "Related: frozen-tree full-CLI HIR breakage" of `self_hosted_lambda_text_params_lowered_untagged_2026-11-29.md`, which names the id. | release `Style` has the fields (`..._style.spl:448`) | re-root |
+| L4 | `.../simple_web_html_layout_renderer_paint_gradients_text.spl:1275-1278` (`_ttf_fallback_scale` backport) | the frozen tree calls a helper it never defines | as L3 | defined on release | re-root |
+| L5 | `src/lib/gc_async_mut/gpu/engine2d/engine.spl:1729-1732` (`active.unwrap()`) | same defect as U1 | as L3, really U1's bug | as U1 | re-root (release carries U1) |
+| L6 | `/home/yoon/dev/orch-p3a-evidence-20261130/workarounds.patch`: `src/app/orchestrator/host_identity_profile_template_v2.spl:12` on tree `8e07e1ed363` (imports from `host_identity_ssh_projection_types_v1`) | `E-RTI-004`: the P3a cannot resolve a nominal type through a `pub use` re-export | `p3a_rti_004_nominal_type_through_unbraced_pub_use_reexport_2026-11-30` (filed 2026-11-30, open). The lane tag is `@workaround(P3a …)`, not the `bug=<id>` form. The defect is probably related to §1 of `hir_import_resolution_unbraced_reexport_and_module_alias_leak_2026-11-13`; that link is not confirmed. | not landed | open. Release line 12 still imports through the unbraced facade, so a P3b built from release hits the same error. Fix it before re-rooting. |
+
+### Lane-operational (no source site)
+
+| # | Workaround | Bug / evidence | Fix on release | Gate |
+| --- | --- | --- | --- | --- |
+| O1 | HIR warm-up pool refused because it cannot pin RUNPATH, so HIR falls back to in-process serial (~19 min, ~19 GB) | `p3_dynlib_stage3_unpinnable_runpath_blocks_p3b_hir_shards_2026-11-29` | #12595 (`86e1f5eeb1f`, after frozen) | P3a/P3b rebuilt with the #12595 runtime |
+| O2 | hand packager (`packager5/p3b_hand_packager.spl`), `hand_link.sh`, Stage 2 `run_snapseed.sh` publishing the SCV snapshot before P4 because the P3a SCV self-reaps | `TAKEOVER_NOTES.txt`, `p4-lane-20261130/LANE_NOTES.txt` | none recorded | the next P3a/P4 producer |
+| O3 | `mir-shard.*.peak_kib` record moved aside so that P4 admission fits the 29 GB budget | `LANE_NOTES.txt` run6, `p4_single_mir_worker_over_60gb_2026-11-30` (draft) | none | P4 |
+| O4 | `SIMPLE_FRONTEND_CACHE=0` for the P4 build (lane wrapper override `P4_FRONTEND_CACHE=0`; cache directories untouched) | `spab_frontend_cache_hit_empty_custom_primitive_symbol_ids_hir_panic_2026-11-30`: a packed `.spab` hit leaves `custom_primitive_symbol_ids` empty and HIR lowering of a `unit` module panics | `a476fd86b58` (on release, after frozen) | re-root: release needs no workaround |
+| O5 | `SIMPLE_ICE_SKIP_MODULES=mir_lower:<module>` for the six engine2d SPIR-V blob modules and `engine2d.engine`; they are compiled by hand after the pool | `p4_single_mir_worker_over_60gb_2026-11-30` § "Second failure mode" (+32 GB in 13 s in staged batch 11) and `mir_shard_ledger_seals_finished_claims_as_crash_on_worker_death_2026-11-30` | none | the spiking module isolated and fixed, or the ledger fix |
+| O6 | `SIMPLE_CACHE_MAX_BYTES=8589934592` so the HIR cache (about 1.6 GB for the full CLI) is not swept below what the next process needs | `native_build_relaunch_reuses_no_frontend_or_hir_cache_2026-11-30` | see that record | that fix on the producer's source |
+
+### Removal order
+
+Use `simple workaround-recover --bug=<id>` (dry-run first, then `--apply`).
+Sites that carry a `recover=` sha lead each tier.
+
+1. **Nothing is removable before a rebuild.** No site has a fix that is both landed and verified against the binary that compiles it.
+2. **One seed redeploy from release**, then R1 (`recover=`) and R2-R6. Run each bug's `reproducible_by` spec on the redeployed seed; R5 also needs ladder rung 2.
+3. **One batched Stage 2 rebuild from release**, then R7 (`recover=`), R8+R9 together, then R10, R11, R12, R13. The cited fixes for R7-R10, R12 and R13 predate the frozen tree, so the lane Stage 2 is expected to qualify for them. R11's fix commit is not recorded, and its only cited sha, `1f1dd4a9950`, is after frozen, so R11 needs a Stage 2 built from release. No removal proof exists for any of them yet.
+4. **The first release-built P3b (S3)**, then R14, R15, U1 (optional), O1 and O2.
+5. **When the lane re-roots on release**, L1-L5 disappear. L6 needs a compiler fix (`p3a_rti_004_nominal_type_through_unbraced_pub_use_reexport_2026-11-30`) before that, or it returns as a P3b failure on release.
+6. **Keep R16** until `native_generic_future_await_refused_2026-11-29` is fixed. U2 needs a bug id first.
+
+Verified removable on release today: **0**. Every release-branch fix is either
+recorded as verification-pending or gated on a pre-fix binary being superseded.

@@ -48,7 +48,17 @@ jobs:
         id: sel
         run: |
           case ",${{ inputs.lanes }}," in
-            ,all,|*",${{ matrix.platform }},"*) echo "on=true" >> "$GITHUB_OUTPUT" ;;
+            ,all,|*",${{ matrix.platform }},"*)
+              echo "on=true" >> "$GITHUB_OUTPUT"
+              case "${{ matrix.platform }}" in
+                linux-*)
+                  # Start before checkout and tool setup. Reserve the last
+                  # 20 minutes of the 340-minute job for diagnostic retention.
+                  read -r uptime _ </proc/uptime
+                  echo "linux_build_deadline=$((${uptime%%.*} + 320 * 60))" >> "$GITHUB_OUTPUT"
+                  ;;
+              esac
+              ;;
             *) echo "on=false" >> "$GITHUB_OUTPUT" ;;
           esac
       - uses: actions/checkout@v5
@@ -173,9 +183,11 @@ jobs:
           rustup set default-host x86_64-pc-windows-gnullvm
           rustup toolchain install "$channel" --profile minimal
       - name: Climb one phase
+        id: climb
         if: steps.sel.outputs.on == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          LINUX_BUILD_DEADLINE: ${{ steps.sel.outputs.linux_build_deadline }}
           # Automatic runs retain the lane's memory-sized self-host count;
           # an explicit manual selection applies to both compiler generations.
           PHASE_LADDER_SELFHOST_THREADS: ${{ steps.build_jobs.outputs.selfhost_count }}
@@ -195,16 +207,25 @@ jobs:
           rc=0
           case "${{ matrix.platform }}" in
           linux-*)
-            # Diagnostics only: run the build in its own process group and
-            # sample memory every 10 s into evidence/mem.log. If MemAvailable +
-            # SwapFree drops below LADDER_MEM_FLOOR_KB, kill the build loudly
-            # so the artifact steps still run instead of the VM starving. A
-            # kill always fails the step; it can never make the gate pass.
+            read -r uptime _ </proc/uptime
+            build_seconds=$((LINUX_BUILD_DEADLINE - ${uptime%%.*}))
+            if [ "$build_seconds" -le 0 ]; then
+              echo 'phase-ladder: Linux build deadline elapsed during setup' | tee build/ladder/evidence/step.log
+              exit 124
+            fi
+            # Native workers can create their own sessions. The Linux
+            # supervisor reaps them and retains a receipt on timeout.
+            # The existing host memory/disk floors still request early cleanup.
             mem_log=build/ladder/evidence/mem.log
             floor_kb=${LADDER_MEM_FLOOR_KB:-1572864}
             # Root fs floor: leaves room for the artifact steps to stage uploads.
             disk_floor_kb=${LADDER_DISK_FLOOR_KB:-2097152}
-            setsid sh -c 'sh scripts/bootstrap/phase-ladder-step.shs "$1" build/ladder/in build/ladder/out "$2" > build/ladder/evidence/step.log 2>&1' sh "${{ matrix.platform }}" "${{ steps.build_jobs.outputs.count }}" &
+            echo "phase-ladder: Linux build has ${build_seconds}s before diagnostic retention"
+            python3 scripts/bootstrap/phase-ladder-linux-deadline.py \
+              "$LINUX_BUILD_DEADLINE" build/ladder/evidence/linux-build-deadline.env \
+              sh scripts/bootstrap/phase-ladder-step.shs "${{ matrix.platform }}" \
+              build/ladder/in build/ladder/out "${{ steps.build_jobs.outputs.count }}" \
+              > build/ladder/evidence/step.log 2>&1 &
             bpid=$!
             tail -n +1 -F build/ladder/evidence/step.log 2>/dev/null &
             tpid=$!
@@ -214,11 +235,23 @@ jobs:
                 avail=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)
                 sfree=$(awk '/^SwapFree:/{print $2}' /proc/meminfo)
                 rss=0; swp=0; top=""
-                for p in $(ps -eo pid=,pgid= | awk -v g="$bpid" '$2==g{print $1}'); do
+                build_pids=$(ps -eo pid=,ppid= | awk -v root="$bpid" '
+                  { parent[$1] = $2 }
+                  END {
+                    for (pid in parent) {
+                      p = pid
+                      while (p != root && p > 1 && p in parent) p = parent[p]
+                      if (p == root) print pid
+                    }
+                  }')
+                for p in $build_pids; do
                   r=$(awk '/^VmRSS:/{print $2}' /proc/$p/status 2>/dev/null); s=$(awk '/^VmSwap:/{print $2}' /proc/$p/status 2>/dev/null)
                   rss=$((rss + ${r:-0})); swp=$((swp + ${s:-0}))
                 done
-                top=$(ps -eo pgid=,rss=,comm= --sort=-rss | awk -v g="$bpid" '$1==g{print $3":"$2; if(++n==3) exit}' | tr '\n' ' ')
+                top=$(ps -eo pid=,rss=,comm= --sort=-rss | awk -v pids="$build_pids" '
+                  BEGIN { n = split(pids, ids); for (i = 1; i <= n; i++) owned[ids[i]] = 1 }
+                  $1 in owned { print $3 ":" $2; if (++count == 3) exit }
+                ' | tr '\n' ' ')
                 [ "$rss" -gt "$peak_rss" ] && peak_rss=$rss
                 [ "$swp" -gt "$peak_swap" ] && peak_swap=$swp
                 head=$((avail + sfree)); [ "$head" -lt "$min_avail" ] && min_avail=$head
@@ -236,11 +269,11 @@ jobs:
                 [ "$head" -lt "$floor_kb" ] && why="MemAvailable+SwapFree=${head} kB < floor ${floor_kb} kB"
                 [ "${root_free:-0}" -lt "$disk_floor_kb" ] && why="${why:+$why; }root fs free=${root_free} kB < floor ${disk_floor_kb} kB"
                 if [ -n "$why" ]; then
-                  echo "LADDER-MEM-KILL: $why; killing build group $bpid" | tee -a "$mem_log" build/ladder/evidence/mem-kill.txt
+                  echo "LADDER-MEM-KILL: $why; stopping build tree $bpid" | tee -a "$mem_log" build/ladder/evidence/mem-kill.txt
                   df -h >> build/ladder/evidence/mem-kill.txt
                   du -xsh build/ladder/* "$HOME"/.cache 2>/dev/null >> build/ladder/evidence/mem-kill.txt
                   ps -eo pid,pgid,rss,vsz,etimes,args --sort=-rss | head -40 >> build/ladder/evidence/mem-kill.txt
-                  kill -KILL -- "-$bpid" 2>/dev/null || true
+                  kill -TERM "$bpid" 2>/dev/null || true
                   break
                 fi
                 sleep 10
@@ -250,6 +283,9 @@ jobs:
             wait "$bpid" || rc=$?
             kill "$spid" "$tpid" 2>/dev/null || true
             wait "$spid" 2>/dev/null || true
+            if ! grep -Fxq 'quiescent=1' build/ladder/evidence/linux-build-deadline.env; then
+              echo 'cache_safe=false' >> "$GITHUB_OUTPUT"
+            fi
             if [ -f build/ladder/evidence/mem-kill.txt ]; then
               echo "phase-ladder: build killed by memory floor (see evidence/mem-kill.txt)"
               [ "$rc" -ne 0 ] || rc=1
@@ -301,7 +337,7 @@ jobs:
           path: |
             build/ladder/evidence
             build/ladder/producer
-            build/ladder/cache
+            ${{ steps.climb.outputs.cache_safe != 'false' && 'build/ladder/cache' || '' }}
             build/ladder/in/.resume-evidence
           include-hidden-files: true
           retention-days: 14
@@ -310,7 +346,7 @@ jobs:
       # retention gate is shape-only; it cannot qualify a compiler itself.
       - name: Detect retained proven handoffs
         id: handoffs
-        if: always() && steps.sel.outputs.on == 'true'
+        if: always() && steps.sel.outputs.on == 'true' && steps.climb.outputs.cache_safe != 'false'
         env:
           PLATFORM: ${{ matrix.platform }}
         run: |

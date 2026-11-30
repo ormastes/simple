@@ -31,71 +31,99 @@ facade_names() {
     ' "$1"
 }
 
-# importing files on stdin -> "file:line:name" for every imported name
+# Source paths on stdin -> "file:line:name" for every imported name. One awk
+# process opens the sources directly to avoid a process launch per import file.
 imported_names() {
-    while IFS= read -r f; do
-        awk -v F="$f" '
-        function emit(list, ln,   n, i, a, w) {
+    awk -v importing_files="$1" '
+        function emit(file, list, ln,   n, i, a, w) {
             n = split(list, a, ",")
-            for (i = 1; i <= n; i++) { w = a[i]; gsub(/[ \t]+/, " ", w); sub(/^ /, "", w); sub(/ .*$/, "", w); if (w != "" && w != "*") print F ":" ln ":" w }
+            for (i = 1; i <= n; i++) { w = a[i]; gsub(/[ \t]+/, " ", w); sub(/^ /, "", w); sub(/ .*$/, "", w); if (w != "" && w != "*") print file ":" ln ":" w }
         }
-        /^[ \t]*(export[ \t]+)?use[ \t]+(lazy[ \t]+)?std\.io_runtime\./ {
-            ln = NR; acc = $0
-            if (acc ~ /std\.io_runtime\.\{/) {
-                while (acc !~ /}/ && (getline line) > 0) acc = acc " " line
-                sub(/^.*std\.io_runtime\.\{/, "", acc); sub(/}.*$/, "", acc); emit(acc, ln)
-            } else { sub(/^.*std\.io_runtime\./, "", acc); sub(/[^A-Za-z0-9_*].*$/, "", acc); emit(acc, ln) }
-        }' "$f"
-    done
+        {
+            file = $0
+            line_no = 0
+            matched = 0
+            while ((read_status = getline line < file) > 0) {
+                line_no++
+                if (line !~ /^[ \t]*(export[ \t]+)?use[ \t]+(lazy[ \t]+)?std\.io_runtime\./) continue
+                if (!matched) { print file >> importing_files; matched = 1 }
+                import_line = line_no
+                sub(/\r$/, "", line)
+                acc = line
+                if (acc ~ /std\.io_runtime\.\{/) {
+                    while (acc !~ /}/ && (read_status = getline line < file) > 0) {
+                        line_no++
+                        sub(/\r$/, "", line)
+                        acc = acc " " line
+                    }
+                    sub(/^.*std\.io_runtime\.\{/, "", acc); sub(/}.*$/, "", acc)
+                } else {
+                    sub(/^.*std\.io_runtime\./, "", acc); sub(/[^A-Za-z0-9_*].*$/, "", acc)
+                }
+                emit(file, acc, import_line)
+                if (read_status <= 0) break
+            }
+            if (read_status < 0) {
+                print "could not read " file > "/dev/stderr"
+                exit 2
+            }
+            close(file)
+        }'
 }
 
-check() {
-    root=$1
-    facade="$root/src/lib/io_runtime.spl"
-    [ -f "$facade" ] || { echo "ERROR — nothing was checked (no facade $facade)"; return 2; }
+check() (
+    cd "$1" || { echo "ERROR — nothing was checked (cannot enter $1)"; return 2; }
+    facade=src/lib/io_runtime.spl
+    [ -f "$facade" ] || { echo "ERROR — nothing was checked (no facade $1/$facade)"; return 2; }
     tmp=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp)"; return 2; }
+    trap 'rm -f "$tmp/exp" "$tmp/files" "$tmp/importing" "$tmp/imp" "$tmp/bad"; rmdir "$tmp"' EXIT
     facade_names "$facade" | sort -u > "$tmp/exp"
-    [ -s "$tmp/exp" ] || { rm -rf "$tmp"; echo "ERROR — nothing was checked (0 names parsed from facade)"; return 2; }
-    dirs=""
-    for sub in src examples; do [ -d "$root/$sub" ] && dirs="$dirs $root/$sub"; done
-    [ -n "$dirs" ] || { rm -rf "$tmp"; echo "ERROR — nothing was checked (no src/ or examples/ under $root)"; return 2; }
-    # shellcheck disable=SC2086
-    grep -rlE '^[[:space:]]*(export[[:space:]]+)?use[[:space:]]+(lazy[[:space:]]+)?std\.io_runtime\.' --include='*.spl' $dirs 2>/dev/null \
-        | grep -v -e '/src/compiler_rust/' -e '/vendor/' > "$tmp/files"
-    nfiles=$(wc -l < "$tmp/files" | tr -d ' ')
-    [ "$nfiles" -gt 0 ] || { rm -rf "$tmp"; echo "ERROR — nothing was checked (0 importing files scanned)"; return 2; }
-    imported_names < "$tmp/files" > "$tmp/imp"
+    [ -s "$tmp/exp" ] || { echo "ERROR — nothing was checked (0 names parsed from facade)"; return 2; }
+
+    set -- src
+    [ ! -d examples ] || set -- "$@" examples
+    find "$@" -type d \( -path src/compiler_rust -o -name vendor \) -prune -o -type f -name '*.spl' -print > "$tmp/files" \
+        || { echo "ERROR — nothing was checked (source inventory failed)"; return 2; }
+    : > "$tmp/importing"
+    imported_names "$tmp/importing" < "$tmp/files" > "$tmp/imp" \
+        || { echo "ERROR — nothing was checked (source scan failed)"; return 2; }
+    nfiles=$(wc -l < "$tmp/importing" | tr -d ' ')
+    [ "$nfiles" -gt 0 ] || { echo "ERROR — nothing was checked (0 importing files scanned)"; return 2; }
     nnames=$(wc -l < "$tmp/imp" | tr -d ' ')
-    [ "$nnames" -gt 0 ] || { rm -rf "$tmp"; echo "ERROR — nothing was checked (0 imported names parsed from $nfiles files)"; return 2; }
-    awk -F: 'NR == FNR { ok[$0] = 1; next } !($NF in ok)' "$tmp/exp" "$tmp/imp" > "$tmp/bad"
+    [ "$nnames" -gt 0 ] || { echo "ERROR — nothing was checked (0 imported names parsed from $nfiles files)"; return 2; }
+
+    awk -F: 'NR == FNR { ok[$0] = 1; next } !($NF in ok)' "$tmp/exp" "$tmp/imp" > "$tmp/bad" \
+        || { echo "ERROR — nothing was checked (facade comparison failed)"; return 2; }
     nbad=$(wc -l < "$tmp/bad" | tr -d ' ')
     nexp=$(wc -l < "$tmp/exp" | tr -d ' ')
     if [ "$nbad" -gt 0 ]; then
-        sed "s|^$root/||; s|^|  not exported by src/lib/io_runtime.spl: |" "$tmp/bad"
+        sed 's|^|  not exported by src/lib/io_runtime.spl: |' "$tmp/bad"
         names=$(awk -F: '{print $NF}' "$tmp/bad" | sort -u | tr '\n' ' ' | sed 's/ $//')
-        rm -rf "$tmp"
         echo "FAIL — $nbad imported name(s) in $nfiles file(s) not exported by the std.io_runtime facade: $names"
         return 1
     fi
-    rm -rf "$tmp"
     echo "PASS — $nnames imported name(s) checked in $nfiles file(s), all exported by the std.io_runtime facade ($nexp names)"
     return 0
-}
+)
 
 selftest() {
     st_dir=$(mktemp -d) || { echo "ERROR — selftest mktemp"; return 2; }
     here=$(cd "$(dirname "$0")/../.." && pwd)
-    mkdir -p "$st_dir/src/lib" "$st_dir/src/app"
-    printf 'export process_spawn_async, file_exists from nogc_sync_mut.io_runtime\n' > "$st_dir/src/lib/io_runtime.spl"
-    cp "$here/test/fixtures/io_runtime/green_exported_name.spl" "$st_dir/src/app/g.spl" || { rm -rf "$st_dir"; echo "ERROR — selftest fixture missing"; return 2; }
-    check "$st_dir" >/dev/null; rc=$?
+    st_root="$st_dir/repo with spaces"
+    mkdir -p "$st_root/src/lib" "$st_root/src/app" "$st_root/src/compiler_rust" "$st_root/examples/vendor"
+    printf 'export process_spawn_async, file_exists from nogc_sync_mut.io_runtime\n' > "$st_root/src/lib/io_runtime.spl"
+    cp "$here/test/fixtures/io_runtime/green_exported_name.spl" "$st_root/src/app/g with spaces.spl" || { rm -rf "$st_dir"; echo "ERROR — selftest fixture missing"; return 2; }
+    printf 'use std.io_runtime.{\n    file_exists as exists,\n    process_spawn_async\n}\n' > "$st_root/examples/multiline.spl"
+    cp "$here/test/fixtures/io_runtime/red_unexported_name.spl" "$st_root/src/compiler_rust/excluded.spl"
+    cp "$here/test/fixtures/io_runtime/red_unexported_name.spl" "$st_root/examples/vendor/excluded.spl"
+    check "$st_root" >/dev/null; rc=$?
     [ "$rc" -eq 0 ] || { rm -rf "$st_dir"; echo "ERROR — selftest: exported-name fixture must PASS (rc=$rc)"; return 2; }
-    cp "$here/test/fixtures/io_runtime/red_unexported_name.spl" "$st_dir/src/app/r.spl"
-    out=$(check "$st_dir"); rc=$?
+    cp "$here/test/fixtures/io_runtime/red_unexported_name.spl" "$st_root/src/app/r.spl"
+    out=$(check "$st_root"); rc=$?
     [ "$rc" -eq 1 ] || { rm -rf "$st_dir"; echo "ERROR — selftest: unexported-name fixture must FAIL (rc=$rc)"; return 2; }
     case "$out" in *cpu_count_checked*) ;; *) rm -rf "$st_dir"; echo "ERROR — selftest: FAIL must name cpu_count_checked"; return 2;; esac
-    rm -f "$st_dir/src/app/"*.spl
-    check "$st_dir" >/dev/null; rc=$?
+    rm -f "$st_root/src/app/"*.spl "$st_root/examples/multiline.spl"
+    check "$st_root" >/dev/null; rc=$?
     rm -rf "$st_dir"
     [ "$rc" -eq 2 ] || { echo "ERROR — selftest: 0 importing files must ERROR (rc=$rc)"; return 2; }
     return 0

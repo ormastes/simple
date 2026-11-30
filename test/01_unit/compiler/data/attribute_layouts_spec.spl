@@ -16,6 +16,11 @@ survives side-array growth or hash rehash (see the node attribute spec doc).
 Every layout must answer the same value, presence, absence and length for the
 same operation sequence, including across growth and rehash.
 """
+# Lifecycle: doc/01_research/local/node_attributes.md ;
+# doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md ;
+# doc/04_architecture/compiler/node_attributes.md ;
+# doc/05_design/compiler/node_attributes.md
+# Requirements: doc/02_requirements/feature/node_attributes.md
 # @req NODEATTR-LAYOUT-01 NODEATTR-LAYOUT-02 NODEATTR-LAYOUT-03 NODEATTR-LAYOUT-04 NODEATTR-LAYOUT-05
 # @manual_section: Node attribute layouts and AoS / SoA side arrays
 
@@ -59,6 +64,8 @@ describe "node attribute backing layouts":
         expect(attr_placement_from_token_v1("bogus").is_err()).to_equal(true)
 
     it "reads back what it writes on every supported layout":
+        # @req REQ-006
+        step("Write, overwrite, read, retire and re-retire node ids on each supported layout and compare the answers")
         # @req NODEATTR-LAYOUT-02
         for token in SUPPORTED:
             var s = store_for(token)
@@ -66,16 +73,16 @@ describe "node attribute backing layouts":
             expect(s.has(3)).to_equal(false)
             expect(s.set(3, 42).is_ok()).to_equal(true)
             expect(s.set(0, 0).is_ok()).to_equal(true)
-            expect(s.get(3).unwrap()).to_equal(42)
-            expect(s.get(0).unwrap()).to_equal(0)
+            expect(s.get(3).unwrap()).to_equal(42)  # oracle: the value written to node 3 one statement earlier
+            expect(s.get(0).unwrap()).to_equal(0)  # oracle: zero was written to node 0 and must stay present, distinct from absent
             expect(s.has(1)).to_equal(false)
             expect(s.set(3, 43).is_ok()).to_equal(true)
-            expect(s.get(3).unwrap()).to_equal(43)
-            expect(s.len()).to_equal(2)
+            expect(s.get(3).unwrap()).to_equal(43)  # oracle: overwriting node 3 replaces the earlier value 42
+            expect(s.len()).to_equal(2)  # oracle: nodes 3 and 0 are live; the overwrite did not add an entry
             expect(s.retire(3)).to_equal(true)
             expect(s.retire(3)).to_equal(false)
             expect(s.get(3).is_err()).to_equal(true)
-            expect(s.len()).to_equal(1)
+            expect(s.len()).to_equal(1)  # oracle: only node 0 remains after node 3 was retired
             expect(s.set(-1, 1).is_err()).to_equal(true)
 
     it "round-trips wide, small, negative, 3, zero, and nil across all four layouts on AttributeStoreV1<i64>":
@@ -89,18 +96,18 @@ describe "node attribute backing layouts":
             expect(s.set(3, -5).is_ok()).to_equal(true)
             expect(s.set(4, 3).is_ok()).to_equal(true)
             expect(s.set(5, 0).is_ok()).to_equal(true)
-            expect(s.get(1).unwrap()).to_equal(9000000000)
-            expect(s.get(2).unwrap()).to_equal(7)
-            expect(s.get(3).unwrap()).to_equal(-5)
-            expect(s.get(4).unwrap()).to_equal(3)
-            expect(s.get(5).unwrap()).to_equal(0)
+            expect(s.get(1).unwrap()).to_equal(9000000000)  # oracle: 9000000000 exceeds the 32-bit range, so it pins wide-value storage
+            expect(s.get(2).unwrap()).to_equal(7)  # oracle: the value written to node 2
+            expect(s.get(3).unwrap()).to_equal(-5)  # oracle: a negative value written to node 3
+            expect(s.get(4).unwrap()).to_equal(3)  # oracle: the value written to node 4
+            expect(s.get(5).unwrap()).to_equal(0)  # oracle: zero written to node 5 stays present
             expect(s.get(6).is_err()).to_equal(true)
             expect(s.has(4)).to_equal(true)
-            expect(s.len()).to_equal(5)
+            expect(s.len()).to_equal(5)  # oracle: nodes 1 to 5 were set
             expect(s.retire(4)).to_equal(true)
             expect(s.has(4)).to_equal(false)
             expect(s.get(4).is_err()).to_equal(true)
-            expect(s.len()).to_equal(4)
+            expect(s.len()).to_equal(4)  # oracle: node 4 was retired from five live nodes
 
     it "keeps every value across growth and rehash on every supported layout":
         # @req NODEATTR-LAYOUT-03
@@ -116,7 +123,7 @@ describe "node attribute backing layouts":
                 if i % 3 == 0:
                     s.retire(i * 7)
                 i = i + 1
-            expect(s.len()).to_equal(400)
+            expect(s.len()).to_equal(400)  # oracle: of 600 inserted ids, the 200 with i % 3 == 0 were retired
             i = 0
             while i < 600:
                 if i % 3 == 0:
@@ -129,22 +136,25 @@ describe "node attribute backing layouts":
                 if i % 3 == 0:
                     s.set(i * 7, -i)
                 i = i + 1
-            expect(s.len()).to_equal(600)
-            expect(s.get(21).unwrap()).to_equal(-3)
+            expect(s.len()).to_equal(600)  # oracle: the 200 retired ids were set again, restoring all 600
+            expect(s.get(21).unwrap()).to_equal(-3)  # oracle: node 21 is i = 3 and was re-set to -i
 
     it "reuses retired side-array slots on array_index instead of growing":
+        # @req REQ-006
+        step("Fill two side-array slots, retire one node, then store a third node and count the slots")
         # @req NODEATTR-LAYOUT-03
         var s = attr_store_indexed_v1<i64>("a", CellsV1.create())
         s.set(10, 1)
         s.set(20, 2)
-        expect(s.side_slots()).to_equal(2)
+        expect(s.side_slots()).to_equal(2)  # oracle: two nodes (10 and 20) occupy two slots
         s.retire(10)
         s.set(30, 3)
-        expect(s.side_slots()).to_equal(2)
-        expect(s.get(30).unwrap()).to_equal(3)
-        expect(s.get(20).unwrap()).to_equal(2)
+        expect(s.side_slots()).to_equal(2)  # oracle: node 30 reused the slot freed by node 10, so the count did not grow
+        expect(s.get(30).unwrap()).to_equal(3)  # oracle: the value stored for node 30
+        expect(s.get(20).unwrap()).to_equal(2)  # oracle: the value stored for node 20
 
     it "stores the slot index on the node for array_index":
+        step("Store a value for node 5 on an array_index store, read the node's slot index, then retire it")
         val node_index = CellsV1.create()
         var s = attr_store_indexed_v1<i64>("a", node_index)
         s.set(5, 99)
@@ -162,6 +172,7 @@ describe "node attribute backing layouts":
 
 describe "AoS and SoA side-array data layouts":
     it "resolves the layout tokens with SoA as the default":
+        step("Resolve the aos, soa, empty and unknown layout tokens")
         # @req NODEATTR-LAYOUT-05
         expect(attr_layout_token_v1(attr_layout_from_token_v1("aos").unwrap())).to_equal("aos")
         expect(attr_layout_token_v1(attr_layout_from_token_v1("soa").unwrap())).to_equal("soa")
@@ -181,22 +192,24 @@ describe "AoS and SoA side-array data layouts":
                 while i < 300:
                     expect(g.set(i * 5, i % 3, i).is_ok()).to_equal(true)
                     i = i + 1
-                expect(g.get(10, 2).unwrap()).to_equal(2)
+                expect(g.get(10, 2).unwrap()).to_equal(2)  # oracle: node 10 is i = 2, so it sits in column 2 with value i
                 expect(g.get(10, 0).is_err()).to_equal(true)
                 expect(g.set(10, 3, 1).is_err()).to_equal(true)
-                expect(g.rows()).to_equal(300)
+                expect(g.rows()).to_equal(300)  # oracle: 300 distinct node ids were written
                 expect(g.retire(10)).to_equal(true)
                 expect(g.has(10)).to_equal(false)
-                expect(g.rows()).to_equal(299)
-                expect(g.get(1495, 2).unwrap()).to_equal(299)
+                expect(g.rows()).to_equal(299)  # oracle: one row was retired from 300
+                expect(g.get(1495, 2).unwrap()).to_equal(299)  # oracle: node 1495 is i = 299, column 299 % 3 = 2, value i
 
     it "rejects AoS/SoA on layouts without a side array":
+        step("Ask for an AoS group store on every placement that has no side array")
         for placement in ["direct", "sparse_hash", "array_ptr", "hash_ptr"]:
             val r = attr_group_store_v1<i64>("g", attr_placement_from_token_v1(placement).unwrap(), 2, AttrLayoutV1.Aos)
             expect(r.is_err()).to_equal(true)
 
 describe "concrete i64 node attribute store (AttrI64StoreV1)":
     it "round-trips wide, small, zero and negative values on every detached layout":
+        # @req REQ-006
         # @req NODEATTR-LAYOUT-02
         step("Same sequence that the node-attr self-check runs, plus the x8 / div8 shapes")
         for token in ["column", "array_index", "sparse_hash"]:
@@ -207,23 +220,24 @@ describe "concrete i64 node attribute store (AttrI64StoreV1)":
             expect(s.set(5, 7)).to_equal(true)
             expect(s.set(8, -5)).to_equal(true)
             expect(s.set(0, 0)).to_equal(true)
-            expect(s.get(3).unwrap()).to_equal(9000000000)
-            expect(s.get(5).unwrap()).to_equal(7)
-            expect(s.get(8).unwrap()).to_equal(-5)
-            expect(s.get(0).unwrap()).to_equal(0)
-            expect(s.len()).to_equal(4)
+            expect(s.get(3).unwrap()).to_equal(9000000000)  # oracle: 9000000000 exceeds the 32-bit range, so it pins wide-value storage
+            expect(s.get(5).unwrap()).to_equal(7)  # oracle: the value written to node 5
+            expect(s.get(8).unwrap()).to_equal(-5)  # oracle: a negative value written to node 8
+            expect(s.get(0).unwrap()).to_equal(0)  # oracle: zero written to node 0 stays present
+            expect(s.len()).to_equal(4)  # oracle: nodes 3, 5, 8 and 0 were set
             expect(s.set(5, 8)).to_equal(true)
-            expect(s.get(5).unwrap()).to_equal(8)
-            expect(s.len()).to_equal(4)
+            expect(s.get(5).unwrap()).to_equal(8)  # oracle: the overwrite of node 5 replaces 7
+            expect(s.len()).to_equal(4)  # oracle: the overwrite did not add an entry
             expect(s.retire(5)).to_equal(true)
             expect(s.retire(5)).to_equal(false)
             expect(s.get(5).is_err()).to_equal(true)
             expect(s.has(5)).to_equal(false)
-            expect(s.len()).to_equal(3)
+            expect(s.len()).to_equal(3)  # oracle: node 5 was retired from four live nodes
             expect(s.set(9, 11)).to_equal(true)
-            expect(s.get(9).unwrap()).to_equal(11)
+            expect(s.get(9).unwrap()).to_equal(11)  # oracle: the value written to node 9 after the retirement
             expect(s.set(-1, 1)).to_equal(false)
 
     it "refuses direct and pointer layouts":
+        step("Ask for an i64 store on the direct and pointer placements")
         for token in ["direct", "array_ptr", "hash_ptr"]:
             expect(attr_i64_store_v1("a", attr_placement_from_token_v1(token).unwrap()).is_err()).to_equal(true)

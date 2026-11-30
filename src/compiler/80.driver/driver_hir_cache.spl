@@ -70,8 +70,9 @@ use std.nogc_sync_mut.io_runtime.{file_exists, file_read_nullable}
 use std.nogc_sync_mut.io.time_ops.{current_time_ms, sleep_ms}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.nogc_sync_mut.io.disk_admission.{disk_publish_admitted}
+use std.nogc_sync_mut.io.disk_bound.{disk_bound_mark_used, disk_bound_build_epoch_secs}
 use compiler.driver.cache.gc.disk_cache_bound_v1.{disk_cache_admit_v1, disk_cache_source_record_v1}
-use compiler.driver.cache.metadata.cache_limits.{cache_retention_limits_load_v1}
+use compiler.driver.cache.metadata.cache_limits.{cache_retention_limits_load_hir_v1}
 use compiler.driver.driver_worker_surface_closure_v1.{worker_surface_claim_allowed_v1, worker_surface_counters_v1}
 use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
 use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
@@ -117,6 +118,32 @@ use compiler.frontend.core.parser_preprocessor.{pp_declared_target, pp_declared_
 var _hir_cache_stores: i64 = 0
 # Running byte total of hir_cache_dir() for storage-cap admission (-1 = unmeasured).
 var _hir_cache_disk_total: i64 = -1
+# Set when a store was refused with every entry protected by the running build
+# (disk_bound.spl): nothing can free space before the build ends, so later
+# stores skip the sweep and directory walk that would only refuse again.
+var _hir_cache_cap_refused: bool = false
+
+# True once this process was refused for the storage cap inside a build. Store
+# entry points consult it before encoding or decode-verifying anything: the
+# refusal would repeat, and the encode is the expensive part of a store.
+fn _hir_cache_store_cap_refused_v1(key: text, parser_selected: bool) -> bool:
+    if not _hir_cache_cap_refused:
+        return false
+    _hir_cache_note_store_attempt()
+    _hir_cache_note_store_failure("admission", "over-storage-cap", hir_cache_path(key, parser_selected))
+    true
+
+# A launch is one process tree; specs that replay several launches in one
+# process clear the per-process storage state between them.
+fn _hir_cache_launch_storage_state_reset_v1():
+    _hir_cache_cap_refused = false
+    _hir_cache_disk_total = -1
+
+# True when the LAST store refusal was the storage cap (not codec, not I/O):
+# the module is correct in memory and is lowered again by its consumer.
+fn hir_cache_last_refusal_is_storage_cap_v1() -> bool:
+    val r: text = _hir_cache_last_reason
+    r == "over-storage-cap"
 # Store-side refusals (codec refused the module, or the write-time self-check
 # failed) and I/O failures (write/rename). `reason` keeps the LAST refusal so
 # the summary can name it without a per-entry log line.
@@ -590,9 +617,9 @@ fn hir_cache_reload_body_v1(key: text, parser_binding: text, source_path: text, 
         hir_cache_clear_last_warnings()
     loaded
 
-fn hir_cache_load_parsed_v1(key: text, parser_binding: text, source_path: text = "", library_mode: text = "", interface_only: bool = false) -> HirModule?:
+fn hir_cache_load_parsed_v1(key: text, parser_binding: text, source_path: text = "", library_mode: text = "", interface_only: bool = false, keep_forwarders: bool = true) -> HirModule?:
     if parser_binding.len() != 64: return None
-    val loaded = hir_cache_load(key, parser_binding, source_path, library_mode, interface_only)
+    val loaded = hir_cache_load(key, parser_binding, source_path, library_mode, interface_only, keep_forwarders)
     if source_path == "" or loaded.is_none(): return loaded
     # The entry may come from the other route's spelling of this file. A
     # snapshot-root move was already rebased inside the load.
@@ -604,16 +631,18 @@ fn hir_cache_parser_binding_v1(key: text, module_name: text, path: text, source_
     if key.len() != 64 or module_name == "" or path == "" or source_identity.len() != 64: return ""
     sha256_text("parser-classification-v1\n" + key + "\n" + module_name + "\n" + sha256_text(module_source_relative_path(path)) + "\n" + source_identity + "\n" + hir_cache_header(library_mode))
 
+# `keep_forwarders` (default true, the fail-closed side): pure-forwarder bodies
+# stay resident in an interface-only load; the MIR shard arm passes false.
 # `interface_only` (MIR shard HIR residency, driver_mir_shard_hir_residency_v1.spl):
 # promote a body-free projection of the decoded module instead of the module;
 # the full decode dies with the scratch scope below.
-fn hir_cache_load(key: text, parser_binding: text = "", source_path: text = "", library_mode: text = "", interface_only: bool = false) -> HirModule?:
+fn hir_cache_load(key: text, parser_binding: text = "", source_path: text = "", library_mode: text = "", interface_only: bool = false, keep_forwarders: bool = true) -> HirModule?:
     # Initialize the persistent frontend identity before entering scratch.
     if key == "" or not hir_cache_enabled():
         return None
     if not transient_scope_begin():
         return None
-    val decoded = hir_cache_load_in_owned_scope(key, parser_binding, source_path, library_mode, interface_only)
+    val decoded = hir_cache_load_in_owned_scope(key, parser_binding, source_path, library_mode, interface_only, keep_forwarders)
     val paused = transient_scope_pause()
     # `HirModule?` is Option<struct>: in native code its `nil` is a heap-boxed
     # None enum, and the owned loader allocates that box INSIDE this scope, so
@@ -649,7 +678,7 @@ fn hir_cache_load(key: text, parser_binding: text = "", source_path: text = "", 
 
 # HIR shard transactions already own the decode's scratch lifetime. They retain
 # only their small diagnostics/receipts, so no full HIR root is promoted here.
-fn hir_cache_load_in_owned_scope(key: text, parser_binding: text = "", source_path: text = "", library_mode: text = "", interface_only: bool = false) -> HirModule?:
+fn hir_cache_load_in_owned_scope(key: text, parser_binding: text = "", source_path: text = "", library_mode: text = "", interface_only: bool = false, keep_forwarders: bool = true) -> HirModule?:
     if key == "" or not hir_cache_enabled():
         return None
     val path = hir_cache_path(key, parser_binding != "")
@@ -710,10 +739,13 @@ fn hir_cache_load_in_owned_scope(key: text, parser_binding: text = "", source_pa
     _hir_cache_last_parser_objectless = entry.parser_classification.starts_with("objectless:")
     _hir_cache_last_warnings = warnings
     _hir_cache_hits = _hir_cache_hits + 1
+    # Last use, not last write, orders the storage sweep: without the marker a
+    # relaunch that stores anything sweeps the entries it has just hit.
+    disk_bound_mark_used(hir_cache_dir(), path)
     if interface_only:
         # Still inside the decode scope: only the projection is promoted by
         # the caller, every dropped body is freed at scope end.
-        val (projected, stripped) = hir_module_interface_only_v1(decoded.unwrap())
+        val (projected, stripped) = hir_module_interface_only_v1(decoded.unwrap(), keep_forwarders)
         _hir_cache_interface_only_bodies_dropped = _hir_cache_interface_only_bodies_dropped + stripped
         return Some(projected)
     decoded
@@ -975,6 +1007,8 @@ fn hir_encoded_body_decode_v1(encoded: HirEncodedBodyV1) -> HirModule?:
 # later same-name/path mutation.
 fn hir_cache_store_in_owned_scope(key: text, module: HirModule, warnings: [text],
         parser_classification: text = "", library_mode: text = "") -> bool:
+    if _hir_cache_store_cap_refused_v1(key, parser_classification != ""):
+        return false
     val encoded = hir_encoded_body_v1(module)
     _hir_cache_store_receipt_in_owned_scope(key, module, warnings,
         parser_classification, library_mode, encoded)
@@ -984,6 +1018,8 @@ fn hir_cache_store_in_owned_scope(key: text, module: HirModule, warnings: [text]
 # exact graph; no independently mutable module can be substituted.
 fn hir_cache_store_encoded_in_owned_scope(key: text, encoded: HirEncodedBodyV1,
         warnings: [text], parser_classification: text = "", library_mode: text = "") -> bool:
+    if _hir_cache_store_cap_refused_v1(key, parser_classification != ""):
+        return false
     if encoded.blob == "" and encoded.digest == "":
         _hir_cache_note_store_attempt()
         _hir_cache_refuse("codec")
@@ -1067,7 +1103,7 @@ fn _hir_cache_store_receipt_in_owned_scope(key: text, module: HirModule, warning
     val header = if parser_classification != "": "spl-hircache-v4-parser " + hir_cache_header(library_mode) else: hir_cache_header(library_mode)
     val body_text: text = hir_cache_entry_encode_body(warnings, blob, parser_classification)
     val content_text: text = header + "\n" + body_text
-    val hir_limits = cache_retention_limits_load_v1()
+    val hir_limits = cache_retention_limits_load_hir_v1()
     # Re-measure periodically: parallel compiler processes share the dir and
     # per-source eviction frees bytes this running total does not see.
     if _hir_cache_stores % 256 == 255:
@@ -1075,6 +1111,8 @@ fn _hir_cache_store_receipt_in_owned_scope(key: text, module: HirModule, warning
     val hir_admit = disk_cache_admit_v1(dir, text_byte_len(content_text), _hir_cache_disk_total, hir_limits)
     _hir_cache_disk_total = hir_admit.total
     if not hir_admit.admitted or not disk_publish_admitted(dir, text_byte_len(content_text)):
+        if not hir_admit.admitted and disk_bound_build_epoch_secs() > 0:
+            _hir_cache_cap_refused = true
         _hir_cache_note_store_failure("admission", "over-storage-cap", final_path)
         return false
     # file_atomic_write does the temp write and rename into place; a failed
@@ -1805,6 +1843,7 @@ fn hir_shard_summary(levels: i64, lowered: i64) -> text:
     "[hir-shard] done shard={hir_shard_spec()} lowered={lowered} claimed={_hir_shard_claimed} levels={levels} {worker_surface_counters_v1()}"
 
 export HIR_CACHE_ENTRY_VERSION, HIR_CACHE_CHECKSUM_PREFIX, HIR_CACHE_REJECT_REASONS
+export _hir_cache_launch_storage_state_reset_v1, hir_cache_last_refusal_is_storage_cap_v1
 export hir_cache_enabled, hir_cache_dir, hir_cache_closure_digest, hir_cache_key
 export hir_shard_row_terminal_due_v1
 export hir_cache_closure_digest_from_rows, hir_cache_surface_neutral_token, hir_cache_closure_fallback_count_v1
@@ -1908,7 +1947,8 @@ pub fn hir_unit_import_interface_load_v1(queue: text, path: text, library_mode: 
     if key == "":
         print "[unit-tldr] import interface-hir miss reason=no-sidecar path={path}"
         return None
-    val loaded = hir_cache_load_parsed_v1(key, binding, path, library_mode, true)
+    # A per-file unit import: this is the arm that keeps forwarder bodies.
+    val loaded = hir_cache_load_parsed_v1(key, binding, path, library_mode, true, true)
     if loaded.?:
         print "[unit-tldr] import interface-hir hit path={path}"
     else:

@@ -1,0 +1,372 @@
+"""
+# sj review entry
+
+Local review lifecycle commands (`open`, `approve`, `revalidate`, `sarif-import`, `sarif-export`, `audit`).
+"""
+
+use std.io_runtime.{file_read, file_write, file_exists, dir_exists, dir_list_or_empty}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_str_array, json_value_serialize}
+use std.scv.lifecycle.model.{ReviewSession, Approval, Finding}
+use std.scv.lifecycle.review.{
+    ApprovalEvidence,
+    lifecycle_open_review,
+    lifecycle_approval,
+    lifecycle_revalidate_approval,
+    lifecycle_review_run
+}
+use std.scv.lifecycle.routing.{ReviewRoutePolicy, ReviewEscalationRequest, review_question_fingerprint, review_escalation_admit}
+use std.scv.lifecycle.sarif.{SarifImportResult, lifecycle_sarif_import, lifecycle_sarif_export}
+use std.scv.lifecycle.audit.{OperationAuditInput, lifecycle_operation_audit, lifecycle_operation_record}
+use std.scv.lifecycle.entity_codec.{
+    review_session_record,
+    review_session_from_record,
+    review_run_record,
+    approval_record,
+    approval_from_record,
+    finding_record,
+    finding_from_record,
+    audit_from_record
+}
+use std.scv.lifecycle.store.{lifecycle_store_write, lifecycle_store_read, lifecycle_store_probe, lifecycle_store_path}
+use std.scv.lifecycle.identity.{lifecycle_identity_fsck}
+
+extern fn rt_cli_get_args() -> [text]
+
+fn _review_flag(args: [text], name: text, fallback: text) -> text:
+    val prefix = name + "="
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == name and i + 1 < args.len():
+            return args[i + 1]
+        if arg.starts_with(prefix):
+            return arg[prefix.len():]
+        i = i + 1
+    fallback
+
+fn _review_has_flag(args: [text], name: text) -> bool:
+    for arg in args:
+        if arg == name:
+            return true
+    false
+
+fn _review_write_audit(root: text, op_kind: text, entity_id: text, actor_name: text, authority: text, policy_digest: text, input_text: text, output_text: text, state: text) -> text:
+    val audit = lifecycle_operation_audit(OperationAuditInput(
+        operation_kind: op_kind,
+        entity_id: entity_id,
+        actor_id: if actor_name != "": actor_name else: "sj-review",
+        authority: if authority != "": authority else: "sj.review",
+        policy_digest: policy_digest,
+        input_digest: sha256_text(input_text),
+        output_digest: sha256_text(output_text),
+        state: state
+    ))
+    val rec = lifecycle_operation_record(audit)
+    val _ok = lifecycle_store_write(root, rec)
+    audit.operation_id
+
+fn _review_error_json(code: text, message: text) -> text:
+    json_value_serialize(json_value_object_from([
+        ("status", JsonValue.Str("rejected")),
+        ("code", JsonValue.Str(code)),
+        ("message", JsonValue.Str(message))
+    ]))
+
+fn _review_usage() -> text:
+    "Usage: sj review <open|approve|revalidate|sarif-import|sarif-export|audit> [flags]"
+
+fn sj_review_exec(default_root: text, args: [text]) -> (text, i64):
+    if args.len() == 0 or args[0] == "--help" or args[0] == "-h" or args[0] == "help":
+        return (_review_usage(), 0)
+    val subcmd = args[0]
+    val rest = if args.len() > 1: args[1:] else: []
+    val root = _review_flag(rest, "--root", default_root)
+
+    if subcmd == "open":
+        val change_id = _review_flag(rest, "--change", "")
+        val base_rev = _review_flag(rest, "--base", "")
+        val head_rev = _review_flag(rest, "--head", _review_flag(rest, "--rev", ""))
+        val target_ref = _review_flag(rest, "--ref", "integration/main")
+        val profile = _review_flag(rest, "--profile", "standard")
+        val actor_name = _review_flag(rest, "--actor", "sj-review")
+        if change_id == "" or base_rev == "" or head_rev == "":
+            return (_review_error_json("REVIEW_INPUT_REQUIRED", "--change, --base, and --head/--rev are required"), 2)
+        val raw_id = _review_flag(rest, "--review", "")
+        val review_id = if raw_id != "": raw_id else: "rvw_" + sha256_text(change_id + "|" + base_rev + "|" + head_rev + "|" + target_ref)[0:24]
+        val session = lifecycle_open_review(review_id, change_id, base_rev, head_rev, target_ref, profile)
+        val rec = review_session_record(session)
+        if not lifecycle_store_write(root, rec):
+            return (_review_error_json("REVIEW_STORE_WRITE_FAILED", "failed to persist review session"), 1)
+        val run = lifecycle_review_run(review_id, "", actor_name, "1.0.0", "open", "", "", "open", [])
+        val _run_ok = lifecycle_store_write(root, review_run_record(run))
+        val op_id = _review_write_audit(root, "review_open", review_id, actor_name, "sj.review", "", change_id + "|" + head_rev, rec.digest, "open")
+        val payload = json_value_serialize(json_value_object_from([
+            ("status", JsonValue.Str("ok")),
+            ("review_id", JsonValue.Str(session.review_id)),
+            ("change_id", JsonValue.Str(session.change_id)),
+            ("base_revision_id", JsonValue.Str(session.base_revision_id)),
+            ("head_revision_id", JsonValue.Str(session.head_revision_id)),
+            ("target_ref", JsonValue.Str(session.target_ref)),
+            ("profile", JsonValue.Str(session.profile)),
+            ("state", JsonValue.Str(session.state)),
+            ("review_run_id", JsonValue.Str(run.review_run_id)),
+            ("operation_id", JsonValue.Str(op_id))
+        ]))
+        return (payload, 0)
+
+    if subcmd == "approve":
+        val review_id = _review_flag(rest, "--review", "")
+        val rev_id = _review_flag(rest, "--rev", "")
+        val reviewer = _review_flag(rest, "--reviewer", "")
+        val author = _review_flag(rest, "--author", "")
+        val authority = _review_flag(rest, "--authority", "reviewer")
+        val policy_digest = _review_flag(rest, "--policy", "default-policy")
+        val evidence_digest = _review_flag(rest, "--evidence", "")
+        val tree_digest = _review_flag(rest, "--tree", "tree_" + sha256_text(rev_id)[0:16])
+        val created_at = _review_flag(rest, "--at", "2026-01-01T00:00:00Z")
+        if review_id == "" or rev_id == "" or reviewer == "":
+            return (_review_error_json("APPROVAL_INPUT_REQUIRED", "--review, --rev, and --reviewer are required"), 2)
+        val probe = lifecycle_store_probe(root, "review", review_id)
+        if probe.status != "found":
+            return (_review_error_json("REVIEW_NOT_FOUND", "review session not found: " + review_id), 1)
+        val session_opt = review_session_from_record(probe.record.?)
+        if session_opt.is_none():
+            return (_review_error_json("REVIEW_CORRUPT", "review session record is corrupt"), 1)
+        val session = session_opt.unwrap()
+        if author != "" and author == reviewer and (session.profile == "R2" or session.profile == "R3" or session.profile == "R4" or session.profile == "standard"):
+            return (_review_error_json("REVIEW_SELF_APPROVAL_DENIED", "author cannot be sole approver for profile " + session.profile), 1)
+
+        val question = _review_flag(rest, "--question", "")
+        val missing_ev = _review_flag(rest, "--missing-evidence", "")
+        var escalation_status = "none"
+        if _review_has_flag(rest, "--escalate") or question != "":
+            val depth = _review_flag(rest, "--depth", "1").to_int() ?? 1
+            val max_depth = _review_flag(rest, "--max-depth", "3").to_int() ?? 3
+            val children = _review_flag(rest, "--children", "0").to_int() ?? 0
+            val sev = _review_flag(rest, "--severity", "medium")
+            val parent_run = _review_flag(rest, "--parent-run", "rr_" + review_id)
+            val prior_raw = _review_flag(rest, "--prior-question", "")
+            var prior_fps: [text] = []
+            if prior_raw != "":
+                prior_fps.push(review_question_fingerprint(prior_raw))
+            val esc = review_escalation_admit(
+                ReviewRoutePolicy(max_model_depth: max_depth, max_children_per_run: 2, terminal_high_or_critical_human: true),
+                ReviewEscalationRequest(
+                    parent_run_id: parent_run,
+                    reviewer: reviewer,
+                    depth: depth,
+                    existing_child_count: children,
+                    question: question,
+                    prior_question_fingerprints: prior_fps,
+                    severity: sev,
+                    missing_evidence: missing_ev
+                )
+            )
+            if not esc.ok:
+                val _op = _review_write_audit(root, "review_escalation", review_id, reviewer, authority, policy_digest, question, esc.code, "rejected")
+                return (_review_error_json(esc.code, esc.message), 1)
+            escalation_status = esc.status
+
+        val ev_digest = if evidence_digest != "": evidence_digest else: sha256_text(review_id + "|" + rev_id + "|" + policy_digest)
+        val approval = lifecycle_approval(session, ApprovalEvidence(
+            revision_id: rev_id,
+            tree_digest: tree_digest,
+            reviewer: reviewer,
+            authority: authority,
+            policy_digest: policy_digest,
+            evidence_digest: ev_digest,
+            created_at: created_at
+        ))
+        val rec = approval_record(approval)
+        val _wrote = lifecycle_store_write(root, rec)
+        val run = lifecycle_review_run(review_id, "", reviewer, "1.0.0", "approve", policy_digest, ev_digest, approval.state, [])
+        val _run_ok = lifecycle_store_write(root, review_run_record(run))
+        val op_id = _review_write_audit(root, "review_approve", approval.approval_id, reviewer, authority, policy_digest, rev_id, rec.digest, approval.state)
+        val exit_code = if approval.state == "approved": 0 else: 1
+        val payload = json_value_serialize(json_value_object_from([
+            ("status", JsonValue.Str(if approval.state == "approved": "ok" else: "rejected")),
+            ("approval_id", JsonValue.Str(approval.approval_id)),
+            ("review_id", JsonValue.Str(approval.review_id)),
+            ("revision_id", JsonValue.Str(approval.revision_id)),
+            ("state", JsonValue.Str(approval.state)),
+            ("escalation", JsonValue.Str(escalation_status)),
+            ("operation_id", JsonValue.Str(op_id))
+        ]))
+        return (payload, exit_code)
+
+    if subcmd == "revalidate":
+        val approval_id = _review_flag(rest, "--approval", "")
+        val current_rev = _review_flag(rest, "--rev", "")
+        val current_policy = _review_flag(rest, "--policy", "")
+        val current_evidence = _review_flag(rest, "--evidence", "")
+        if approval_id == "" or current_rev == "":
+            return (_review_error_json("REVALIDATE_INPUT_REQUIRED", "--approval and --rev are required"), 2)
+        val decoded = lifecycle_store_read(root, "approval", approval_id)
+        if not decoded.ok:
+            return (_review_error_json("APPROVAL_NOT_FOUND", "approval record not found: " + approval_id), 1)
+        val apr_opt = approval_from_record(decoded.record.?)
+        if apr_opt.is_none():
+            return (_review_error_json("APPROVAL_CORRUPT", "approval record is corrupt"), 1)
+        val existing = apr_opt.unwrap()
+        val policy_cmp = if current_policy != "": current_policy else: existing.policy_digest
+        val ev_cmp = if current_evidence != "": current_evidence else: existing.evidence_bundle_digest
+        val updated = lifecycle_revalidate_approval(existing, current_rev, policy_cmp, ev_cmp)
+        val rec = approval_record(updated)
+        val _wrote = lifecycle_store_write(root, rec)
+        val op_id = _review_write_audit(root, "review_revalidate", updated.approval_id, updated.reviewer, updated.authority, policy_cmp, current_rev, rec.digest, updated.state)
+        val payload = json_value_serialize(json_value_object_from([
+            ("status", JsonValue.Str(if updated.state == "approved": "ok" else: "stale")),
+            ("approval_id", JsonValue.Str(updated.approval_id)),
+            ("revision_id", JsonValue.Str(updated.revision_id)),
+            ("current_revision_id", JsonValue.Str(current_rev)),
+            ("state", JsonValue.Str(updated.state)),
+            ("operation_id", JsonValue.Str(op_id))
+        ]))
+        return (payload, if updated.state == "approved": 0 else: 1)
+
+    if subcmd == "sarif-import":
+        val review_id = _review_flag(rest, "--review", "")
+        val rev_id = _review_flag(rest, "--rev", "")
+        val run_id = _review_flag(rest, "--run", "rr_sarif")
+        val in_path = _review_flag(rest, "--in", "")
+        if review_id == "" or rev_id == "" or in_path == "":
+            return (_review_error_json("SARIF_INPUT_REQUIRED", "--review, --rev, and --in are required"), 2)
+        if not file_exists(in_path):
+            return (_review_error_json("SARIF_FILE_NOT_FOUND", "SARIF input file not found: " + in_path), 1)
+        val raw_sarif = file_read(in_path)
+        val imported: SarifImportResult = lifecycle_sarif_import(raw_sarif, review_id, rev_id, run_id)
+        if not imported.ok:
+            return (_review_error_json(imported.code, imported.message), 1)
+        var finding_ids: [text] = []
+        for f in imported.findings:
+            val f_rec = finding_record(f)
+            if lifecycle_store_write(root, f_rec):
+                finding_ids.push(f.finding_id)
+        val op_id = _review_write_audit(root, "review_sarif_import", review_id, "sj-review", "sj.review", "", raw_sarif, finding_ids.join(","), "imported")
+        val payload = json_value_serialize(json_value_object_from([
+            ("status", JsonValue.Str("ok")),
+            ("review_id", JsonValue.Str(review_id)),
+            ("revision_id", JsonValue.Str(rev_id)),
+            ("imported_count", JsonValue.Int(finding_ids.len())),
+            ("finding_ids", json_value_str_array(finding_ids)),
+            ("operation_id", JsonValue.Str(op_id))
+        ]))
+        return (payload, 0)
+
+    if subcmd == "sarif-export":
+        val review_id = _review_flag(rest, "--review", "")
+        val rev_id = _review_flag(rest, "--rev", "")
+        val tool_name = _review_flag(rest, "--tool", "sj-review")
+        val out_path = _review_flag(rest, "--out", "")
+        if review_id == "":
+            return (_review_error_json("SARIF_EXPORT_INPUT_REQUIRED", "--review is required"), 2)
+        var findings: [Finding] = []
+        val finding_dir = root + "/.scv/lifecycle/finding"
+        if dir_exists(finding_dir):
+            for name in dir_list_or_empty(finding_dir):
+                if not name.ends_with(".scvl"):
+                    continue
+                val fid = name[0:name.len() - 5]
+                val decoded = lifecycle_store_read(root, "finding", fid)
+                if decoded.ok:
+                    val f_opt = finding_from_record(decoded.record.?)
+                    if f_opt.is_some():
+                        val f = f_opt.unwrap()
+                        if f.review_id == review_id and (rev_id == "" or f.revision_id == rev_id):
+                            findings.push(f)
+        val sarif_doc = lifecycle_sarif_export(review_id, rev_id, tool_name, findings)
+        if out_path != "":
+            if not file_write(out_path, sarif_doc):
+                return (_review_error_json("SARIF_WRITE_FAILED", "failed to write SARIF output: " + out_path), 1)
+        val op_id = _review_write_audit(root, "review_sarif_export", review_id, "sj-review", "sj.review", "", review_id, sarif_doc, "exported")
+        if out_path != "":
+            val payload = json_value_serialize(json_value_object_from([
+                ("status", JsonValue.Str("ok")),
+                ("review_id", JsonValue.Str(review_id)),
+                ("finding_count", JsonValue.Int(findings.len())),
+                ("out", JsonValue.Str(out_path)),
+                ("operation_id", JsonValue.Str(op_id))
+            ]))
+            return (payload, 0)
+        return (sarif_doc, 0)
+
+    if subcmd == "audit":
+        if _review_has_flag(rest, "--fsck"):
+            val fsck = lifecycle_identity_fsck(root)
+            val exit_code = if fsck.starts_with("PASS"): 0 else: 1
+            return (fsck, exit_code)
+        val op_id = _review_flag(rest, "--id", "")
+        if op_id != "":
+            val probe = lifecycle_store_probe(root, "operation_audit", op_id)
+            if probe.status != "found":
+                return (_review_error_json("AUDIT_NOT_FOUND", "audit record not found: " + op_id), 1)
+            val audit_opt = audit_from_record(probe.record.?)
+            if audit_opt.is_none():
+                return (_review_error_json("AUDIT_CORRUPT", "audit record is corrupt"), 1)
+            val a = audit_opt.unwrap()
+            val payload = json_value_serialize(json_value_object_from([
+                ("status", JsonValue.Str("found")),
+                ("operation_id", JsonValue.Str(a.operation_id)),
+                ("operation_kind", JsonValue.Str(a.operation_kind)),
+                ("entity_id", JsonValue.Str(a.entity_id)),
+                ("actor", JsonValue.Str(a.actor)),
+                ("authority", JsonValue.Str(a.authority)),
+                ("state", JsonValue.Str(a.state))
+            ]))
+            return (payload, 0)
+        val op_kind = _review_flag(rest, "--kind", "review_audit")
+        val entity_id = _review_flag(rest, "--entity", _review_flag(rest, "--review", ""))
+        val actor_name = _review_flag(rest, "--actor", "sj-review")
+        val authority = _review_flag(rest, "--authority", "sj.review")
+        val policy_digest = _review_flag(rest, "--policy", "")
+        val input_val = _review_flag(rest, "--input", entity_id)
+        val output_val = _review_flag(rest, "--output", "recorded")
+        val state = _review_flag(rest, "--state", "recorded")
+        if entity_id == "":
+            return (_review_error_json("AUDIT_INPUT_REQUIRED", "--entity/--review or --id is required"), 2)
+        val new_op_id = _review_write_audit(root, op_kind, entity_id, actor_name, authority, policy_digest, input_val, output_val, state)
+        val audit_path = lifecycle_store_path(root, lifecycle_operation_record(lifecycle_operation_audit(OperationAuditInput(
+            operation_kind: op_kind,
+            entity_id: entity_id,
+            actor_id: actor_name,
+            authority: authority,
+            policy_digest: policy_digest,
+            input_digest: sha256_text(input_val),
+            output_digest: sha256_text(output_val),
+            state: state
+        ))))
+        val payload = json_value_serialize(json_value_object_from([
+            ("status", JsonValue.Str("recorded")),
+            ("operation_id", JsonValue.Str(new_op_id)),
+            ("entity_id", JsonValue.Str(entity_id)),
+            ("path", JsonValue.Str(audit_path))
+        ]))
+        return (payload, 0)
+
+    (_review_error_json("UNKNOWN_REVIEW_COMMAND", "unknown sj review subcommand: " + subcmd), 2)
+
+@allow(primitive_api)  # CLI entrypoint exit code return
+pub fn sj_review_main(args: [text]) -> i64:
+    val (output, code) = sj_review_exec(".", args)
+    print(output)
+    code
+
+fn main() -> i64:
+    val raw = rt_cli_get_args()
+    var start_idx = 1i64
+    var i = 0i64
+    while i < raw.len():
+        if raw[i].ends_with("/app/sj/review_main.spl") or raw[i] == "src/app/sj/review_main.spl":
+            start_idx = i + 1i64
+        i = i + 1i64
+    if start_idx < raw.len() and raw[start_idx] == "review":
+        start_idx = start_idx + 1i64
+    var args: [text] = []
+    i = start_idx
+    while i < raw.len():
+        args.push(raw[i])
+        i = i + 1i64
+    sj_review_main(args)
+
+export sj_review_exec, sj_review_main

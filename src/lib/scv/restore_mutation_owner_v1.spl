@@ -1,0 +1,635 @@
+# SCV Workspace Restore Mutation Owner v1.
+#
+# Provides durable staged+quarantined workspace restore and crash recovery:
+#   - Validates target objects, path containment, and no-follow regular files
+#     before touching the workspace.
+#   - Writes a durable transaction journal `.scv/restore-txn/<txn_id>.sdn`
+#     before mutating workspace entries.
+#   - Quarantines overwritten/deleted workspace files under
+#     `.scv/restore-txn/<txn_id>/quarantine/` with SHA-256 digests before
+#     swapping staged replacements into place.
+#   - Deterministically rolls back interrupted or failed transactions via
+#     `scv_restore_recover_v1(root)` without leaving partial state.
+
+use app.io.mod.{file_exists, file_read, file_delete, file_size, dir_create, is_dir, file_is_regular_no_follow}
+use std.common.crypto.sha256.{sha256_u8_fast_hex}
+use std.nogc_sync_mut.io.file_ops.{file_write_bytes, file_rename, file_fsync, directory_fsync, file_atomic_write_bytes_durable, file_read_regular_no_follow_bounded, file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_list, dir_remove, dir_is_real_no_follow}
+use std.nogc_sync_mut.io_runtime.{dir_list_optional}
+use std.path.{dirname, basename}
+use std.nogc_sync_mut.io.path_identity.{HostFinalPath, path_entry_present, path_final_existing, path_identity_contains}
+use std.nogc_sync_mut.io.time_ops.{current_time_ms}
+use std.scv.alloc_bounds.{SCV_MAX_OBJECT_BYTES}
+use std.scv.core.{scv_repo_dir, scv_head_path, scv_status_index_path, scv_workspace_path, scv_bookmarks_path, scv_object_path, scv_chunk_path, scv_line_set_contains, scv_object_ref_safe, scv_worktree_path_safe}
+use std.scv.store.{scv_repo_exists, scv_hash_text, scv_write_text, scv_content_id_for_file, scv_content_id_for_u8, scv_object_field, scv_commit_tree, scv_create_parent_dir, scv_restore_bookmarks_error}
+use std.scv.structural_store_v1.{scv_structural_restore_entry_v1}
+
+fn _rmo_txn_root(root: text) -> text:
+    "{scv_repo_dir(root)}/restore-txn"
+
+fn _rmo_encode(value: text) -> text:
+    val escaped = value.split("%").join("%25").split("\n").join("%0A").split("\r").join("%0D")
+    if escaped == "": "%empty" else: escaped
+
+fn _rmo_decode(value: text) -> text:
+    if value == "%empty":
+        return ""
+    value.split("%0D").join("\r").split("%0A").join("\n").split("%25").join("%")
+
+fn _rmo_sha256_regular_file(path: text) -> Result<text, text>:
+    if not file_is_regular_no_follow(path):
+        return Err("ERROR not a regular no-follow file: {path}\n")
+    val bytes = match file_read_regular_no_follow_bounded_bytes(path, SCV_MAX_OBJECT_BYTES):
+        Ok(b): b
+        Err(err): return Err("ERROR cannot read file {path}: {err}\n")
+    Ok(sha256_u8_fast_hex(bytes))
+
+fn _rmo_ancestors(rel: text) -> [text]:
+    val parts = rel.split("/")
+    var prefix = ""
+    var out: [text] = []
+    var i = 0
+    while i < parts.len():
+        if prefix != "":
+            out.push(prefix)
+        prefix = if prefix == "": parts[i] else: "{prefix}/{parts[i]}"
+        i = i + 1
+    out
+
+fn _rmo_rel_segments_safe(rel: text) -> bool:
+    if not scv_worktree_path_safe(rel):
+        return false
+    if rel.contains("\\") or rel.contains("\0"):
+        return false
+    for seg in rel.split("/"):
+        if seg == "" or seg == "." or seg == "..":
+            return false
+    true
+
+fn _rmo_entry_present(path: text) -> Result<bool, text>:
+    if file_is_regular_no_follow(path) or dir_is_real_no_follow(path):
+        return Ok(true)
+    val parent = dirname(path)
+    val leaf = basename(path)
+    val entries = dir_list_optional(parent)
+    if entries.is_some():
+        for name in entries!:
+            if name == leaf:
+                return Ok(true)
+        return Ok(false)
+    path_entry_present(path)
+
+fn _rmo_validate_parent_containment(root_final: HostFinalPath, root: text, rel: text) -> text:
+    if not _rmo_rel_segments_safe(rel):
+        return "ERROR unsafe tree path: {rel}\n"
+    var canonical_root = root_final.path.replace("\\", "/")
+    if not canonical_root.ends_with("/"):
+        canonical_root = canonical_root + "/"
+    for ancestor in _rmo_ancestors(rel):
+        val spelling = "{root}/{ancestor}"
+        val present = match _rmo_entry_present(spelling):
+            Ok(v): v
+            Err(err): return "ERROR cannot inspect target parent {ancestor}: {err}\n"
+        if not present:
+            return ""
+        if not dir_is_real_no_follow(spelling):
+            return "ERROR unsafe target parent: {ancestor}\n"
+        val resolved = match path_final_existing(spelling):
+            Ok(v): v
+            Err(err): return "ERROR cannot resolve target parent {ancestor}: {err}\n"
+        val expected = "{canonical_root}{ancestor}"
+        if not path_identity_contains(root_final, resolved) or resolved.path.replace("\\", "/") != expected:
+            return "ERROR unsafe target parent: {ancestor}\n"
+    ""
+
+fn _rmo_validate_target_leaf(root_final: HostFinalPath, root: text, rel: text) -> text:
+    val parent_err = _rmo_validate_parent_containment(root_final, root, rel)
+    if parent_err != "":
+        return parent_err
+    val dst = "{root}/{rel}"
+    val present = match _rmo_entry_present(dst):
+        Ok(v): v
+        Err(err): return "ERROR cannot inspect workspace path {rel}: {err}\n"
+    if not present:
+        return ""
+    if is_dir(dst):
+        return "ERROR cannot restore file: {rel}\n"
+    if not file_is_regular_no_follow(dst):
+        return "ERROR unsafe workspace target: {rel}\n"
+    val resolved = match path_final_existing(dst):
+        Ok(v): v
+        Err(err): return "ERROR cannot resolve workspace target {rel}: {err}\n"
+    var canonical_root = root_final.path.replace("\\", "/")
+    if not canonical_root.ends_with("/"):
+        canonical_root = canonical_root + "/"
+    if not path_identity_contains(root_final, resolved) or resolved.path.replace("\\", "/") != "{canonical_root}{rel}":
+        return "ERROR unsafe workspace target escape: {rel}\n"
+    ""
+
+fn _rmo_view_section(content: text, start: text, stop: text) -> text:
+    var active = false
+    var out = ""
+    for line in content.split("\n"):
+        if line == start:
+            active = true
+            continue
+        if line == stop:
+            active = false
+        if active:
+            out = out + line + "\n"
+    out
+
+fn _rmo_write_journal(journal_path: text, txn_root: text, content: text) -> bool:
+    if not file_atomic_write_bytes_durable(journal_path, content.bytes()):
+        return false
+    directory_fsync(txn_root)
+
+fn _rmo_build_journal(txn_id: text, kind: text, target_op: text, commit: text, state: text, old_head: text, old_ws: text, old_bm: text, old_idx: text, entries: [text]) -> text:
+    var rows: [text] = [
+        "format: 1",
+        "txn_id: {txn_id}",
+        "kind: {kind}",
+        "target_op: {target_op}",
+        "target_commit: {commit}",
+        "state: {state}",
+        "old_head: {old_head}",
+        "old_workspace: {old_ws}",
+        "old_bookmarks: {old_bm}",
+        "old_status_index: {old_idx}",
+        "--entries"
+    ]
+    for e in entries:
+        rows.push(e)
+    rows.join("\n") + "\n"
+
+fn _rmo_parse_field(content: text, key: text) -> text:
+    val prefix = "{key}:"
+    for line in content.split("\n"):
+        if line == "--entries":
+            break
+        if line.starts_with(prefix):
+            return line[prefix.len():].trim()
+    ""
+
+fn _rmo_parse_entries(content: text) -> [text]:
+    var out: [text] = []
+    var in_entries = false
+    for line in content.split("\n"):
+        if not in_entries:
+            if line == "--entries":
+                in_entries = true
+            continue
+        val trimmed = line.trim()
+        if trimmed != "":
+            out.push(trimmed)
+    out
+
+fn _rmo_pending_txn_id(root: text) -> text:
+    val txn_root = _rmo_txn_root(root)
+    if not file_exists(txn_root):
+        return ""
+    for name in dir_list(txn_root):
+        val trimmed = name.trim()
+        if not trimmed.ends_with(".sdn"):
+            continue
+        val jpath = "{txn_root}/{trimmed}"
+        if not file_is_regular_no_follow(jpath):
+            return trimmed
+        val content = file_read(jpath)
+        val state = _rmo_parse_field(content, "state")
+        if state != "committed" and state != "rolled_back":
+            return _rmo_parse_field(content, "txn_id")
+    ""
+
+fn _rmo_tree_entry_validate(root: text, parts: [text]) -> Result<[u8], text>:
+    if parts.len() != 5:
+        return Err("ERROR bad tree entry\n")
+    val rel = parts[0]
+    if not _rmo_rel_segments_safe(rel):
+        return Err("ERROR unsafe tree path: {rel}\n")
+    val chunk = parts[2]
+    val size = parts[3].to_i64() ?? -1
+    if size < 0:
+        return Err("ERROR bad tree size: {rel}\n")
+    val chunk_path = scv_chunk_path(root, chunk)
+    if not file_exists(chunk_path):
+        return Err("ERROR missing chunk: {chunk}\n")
+    if file_size(chunk_path) != size:
+        return Err("ERROR chunk size mismatch: {chunk}\n")
+    if scv_content_id_for_file(chunk_path) != Ok(chunk):
+        return Err("ERROR corrupt chunk: {chunk}\n")
+    scv_structural_restore_entry_v1(root, parts)
+
+fn _rmo_recover_journal(root: text, root_final: HostFinalPath, txn_root: text, jpath: text) -> text:
+    val content = match file_read_regular_no_follow_bounded(jpath, SCV_MAX_OBJECT_BYTES):
+        Ok(c): c
+        Err(err): return "ERROR cannot safely read restore journal {jpath}: {err}\n"
+    val txn_id = _rmo_parse_field(content, "txn_id")
+    val kind = _rmo_parse_field(content, "kind")
+    val target_op = _rmo_parse_field(content, "target_op")
+    val commit = _rmo_parse_field(content, "target_commit")
+    val state = _rmo_parse_field(content, "state")
+    if txn_id == "" or state == "":
+        return "ERROR malformed restore journal: {jpath}\n"
+    if state == "committed" or state == "rolled_back":
+        return ""
+    val old_head = _rmo_parse_field(content, "old_head")
+    val old_ws = _rmo_parse_field(content, "old_workspace")
+    val old_bm = _rmo_parse_field(content, "old_bookmarks")
+    val old_idx = _rmo_parse_field(content, "old_status_index")
+    val entries = _rmo_parse_entries(content)
+    val txn_work = "{txn_root}/{txn_id}"
+    val q_dir = "{txn_work}/quarantine"
+    if state == "publishing":
+        if old_idx == "-":
+            if file_exists(scv_status_index_path(root)):
+                file_delete(scv_status_index_path(root))
+        else:
+            if not scv_write_text(scv_status_index_path(root), _rmo_decode(old_idx)):
+                return "ERROR recovery cannot restore status index for {txn_id}\n"
+        if kind == "restore_op":
+            if old_head != "-":
+                if not scv_write_text(scv_head_path(root), _rmo_decode(old_head)):
+                    return "ERROR recovery cannot restore HEAD_OP for {txn_id}\n"
+            if old_ws != "-":
+                if not scv_write_text(scv_workspace_path(root), _rmo_decode(old_ws)):
+                    return "ERROR recovery cannot restore workspace for {txn_id}\n"
+            if old_bm != "-":
+                if not scv_write_text(scv_bookmarks_path(root), _rmo_decode(old_bm)):
+                    return "ERROR recovery cannot restore bookmarks for {txn_id}\n"
+    for entry in entries:
+        val f = entry.split("|")
+        if f.len() != 6:
+            return "ERROR malformed restore journal entry in {txn_id}\n"
+        val ekind = f[0]
+        val rel = f[1]
+        val q_rel = f[2]
+        val old_sha = f[3]
+        val new_sha = f[5]
+        val parent_err = _rmo_validate_parent_containment(root_final, root, rel)
+        if parent_err != "":
+            return parent_err
+        val dst = "{root}/{rel}"
+        if ekind == "create":
+            val present = match _rmo_entry_present(dst):
+                Ok(v): v
+                Err(err): return "ERROR recovery cannot inspect {rel}: {err}\n"
+            if present:
+                val actual_sha = match _rmo_sha256_regular_file(dst):
+                    Ok(h): h
+                    Err(err): return err
+                if actual_sha != new_sha:
+                    return "ERROR recovery conflict: destination modified for {rel}\n"
+                if not file_delete(dst):
+                    return "ERROR recovery cannot remove partial file {rel}\n"
+        elif ekind == "overwrite" or ekind == "delete":
+            val q_path = "{q_dir}/{q_rel}"
+            val q_present = match _rmo_entry_present(q_path):
+                Ok(v): v
+                Err(err): return "ERROR recovery cannot inspect quarantine for {rel}: {err}\n"
+            if q_present:
+                val q_sha = match _rmo_sha256_regular_file(q_path):
+                    Ok(h): h
+                    Err(_): return "ERROR quarantine entry invalid for {rel} in {txn_id}\n"
+                if q_sha != old_sha:
+                    return "ERROR quarantine digest mismatch for {rel} in {txn_id}\n"
+                val dst_present = match _rmo_entry_present(dst):
+                    Ok(v): v
+                    Err(err): return "ERROR recovery cannot inspect {rel}: {err}\n"
+                if dst_present:
+                    val dst_sha = match _rmo_sha256_regular_file(dst):
+                        Ok(h): h
+                        Err(err): return err
+                    if dst_sha == old_sha:
+                        file_delete(q_path)
+                    elif ekind == "overwrite" and dst_sha == new_sha:
+                        if not file_delete(dst):
+                            return "ERROR recovery cannot clear partial replacement {rel}\n"
+                        if not file_rename(q_path, dst):
+                            return "ERROR recovery cannot restore quarantined file {rel}\n"
+                    else:
+                        return "ERROR recovery conflict: destination modified for {rel}\n"
+                else:
+                    scv_create_parent_dir(dst)
+                    val p_err = _rmo_validate_parent_containment(root_final, root, rel)
+                    if p_err != "":
+                        return p_err
+                    if not file_rename(q_path, dst):
+                        return "ERROR recovery cannot restore quarantined file {rel}\n"
+                val verify_sha = match _rmo_sha256_regular_file(dst):
+                    Ok(h): h
+                    Err(err): return err
+                if verify_sha != old_sha:
+                    return "ERROR recovery verification digest mismatch for {rel}\n"
+    if file_exists(txn_work):
+        dir_remove(txn_work, true)
+    val rolled = _rmo_build_journal(txn_id, kind, target_op, commit, "rolled_back", old_head, old_ws, old_bm, old_idx, entries)
+    if not _rmo_write_journal(jpath, txn_root, rolled):
+        return "ERROR cannot finalize rolled-back journal {txn_id}\n"
+    "recovered"
+
+pub fn scv_restore_recover_v1(root: text) -> text:
+    if not scv_repo_exists(root):
+        return "ERROR repository not initialized\n"
+    val root_final = match path_final_existing(root):
+        Ok(v): v
+        Err(err): return "ERROR cannot resolve workspace root: {err}\n"
+    if not dir_is_real_no_follow(root):
+        return "ERROR unsafe workspace root\n"
+    val txn_root = _rmo_txn_root(root)
+    if not file_exists(txn_root):
+        return "OK restore recovery clean\n"
+    if not dir_is_real_no_follow(txn_root):
+        return "ERROR unsafe restore transaction directory\n"
+    var recovered = 0
+    for name in dir_list(txn_root):
+        val trimmed = name.trim()
+        if not trimmed.ends_with(".sdn"):
+            continue
+        val jpath = "{txn_root}/{trimmed}"
+        val res = _rmo_recover_journal(root, root_final, txn_root, jpath)
+        if res.starts_with("ERROR"):
+            return res
+        if res == "recovered":
+            recovered = recovered + 1
+    if recovered == 0:
+        "OK restore recovery clean\n"
+    else:
+        "OK restore recovered {recovered} transaction(s)\n"
+
+fn _rmo_execute_plan(root: text, kind: text, target_op: text, commit: text, bookmarks: text, update_op_meta: bool) -> text:
+    if not scv_repo_exists(root):
+        return "ERROR repository not initialized\n"
+    val pending = _rmo_pending_txn_id(root)
+    if pending != "":
+        return "ERROR pending restore transaction exists: {pending}\n"
+    val root_final = match path_final_existing(root):
+        Ok(v): v
+        Err(err): return "ERROR cannot resolve workspace root: {err}\n"
+    if not dir_is_real_no_follow(root) or not dir_is_real_no_follow(scv_repo_dir(root)):
+        return "ERROR unsafe repository root\n"
+    val tree = scv_commit_tree(root, commit)
+    if tree == "":
+        return "ERROR missing commit\n"
+    val tree_path = scv_object_path(root, "trees", tree)
+    if not file_exists(tree_path):
+        return "ERROR missing tree\n"
+    val tree_content = file_read(tree_path)
+    var seen_paths = ""
+    var descendants: [text] = []
+    var target_rels: [text] = []
+    var target_bytes_list: [[u8]] = []
+    var target_shas: [text] = []
+    for line in tree_content.split("\n"):
+        val trimmed = line.trim()
+        if trimmed == "":
+            continue
+        val parts = trimmed.split("|")
+        val bytes = match _rmo_tree_entry_validate(root, parts):
+            Ok(b): b
+            Err(err): return err
+        val rel = parts[0]
+        if scv_line_set_contains(seen_paths, rel):
+            return "ERROR duplicate tree path: {rel}\n"
+        for d in descendants:
+            if d == rel:
+                return "ERROR target path is a file ancestor: {rel}\n"
+        for ancestor in _rmo_ancestors(rel):
+            if scv_line_set_contains(seen_paths, ancestor):
+                return "ERROR target path conflicts with file ancestor: {ancestor}\n"
+            descendants.push(ancestor)
+        val leaf_err = _rmo_validate_target_leaf(root_final, root, rel)
+        if leaf_err != "":
+            return leaf_err
+        seen_paths = seen_paths + rel + "\n"
+        target_rels.push(rel)
+        target_bytes_list.push(bytes)
+        target_shas.push(sha256_u8_fast_hex(bytes))
+
+    val old_index = if file_exists(scv_status_index_path(root)): file_read(scv_status_index_path(root)) else: ""
+    var delete_rels: [text] = []
+    for line in old_index.split("\n"):
+        val trimmed = line.trim()
+        if trimmed == "":
+            continue
+        val parts = trimmed.split("|")
+        if parts.len() == 0:
+            continue
+        val rel = parts[0]
+        if not _rmo_rel_segments_safe(rel):
+            continue
+        if not scv_line_set_contains(seen_paths, rel):
+            val leaf_err = _rmo_validate_target_leaf(root_final, root, rel)
+            if leaf_err != "":
+                return leaf_err
+            val present = match _rmo_entry_present("{root}/{rel}"):
+                Ok(v): v
+                Err(err): return "ERROR cannot inspect tracked deletion {rel}: {err}\n"
+            if present:
+                delete_rels.push(rel)
+
+    val ts = current_time_ms()
+    val txn_id = "txn_{ts}_{scv_hash_text(\"restore_txn\", \"{target_op}:{commit}:{ts}\")[12:24]}"
+    val txn_root = _rmo_txn_root(root)
+    val txn_work = "{txn_root}/{txn_id}"
+    val q_dir = "{txn_work}/quarantine"
+    val s_dir = "{txn_work}/stage"
+    if not dir_create(txn_root, true) or not dir_create(q_dir, true) or not dir_create(s_dir, true):
+        return "ERROR cannot initialize restore transaction directory\n"
+
+    var entries: [text] = []
+    var q_idx = 0
+    var s_idx = 0
+    var ti = 0
+    while ti < target_rels.len():
+        val rel = target_rels[ti]
+        val new_sha = target_shas[ti]
+        val stage_rel = "s_{s_idx}.blob"
+        val stage_path = "{s_dir}/{stage_rel}"
+        if not file_write_bytes(stage_path, target_bytes_list[ti]) or not file_fsync(stage_path):
+            dir_remove(txn_work, true)
+            return "ERROR cannot stage restore file: {rel}\n"
+        val staged_sha = match _rmo_sha256_regular_file(stage_path):
+            Ok(h): h
+            Err(err):
+                dir_remove(txn_work, true)
+                return err
+        if staged_sha != new_sha:
+            dir_remove(txn_work, true)
+            return "ERROR staged restore digest mismatch: {rel}\n"
+        val dst = "{root}/{rel}"
+        val present = match _rmo_entry_present(dst):
+            Ok(v): v
+            Err(err):
+                dir_remove(txn_work, true)
+                return "ERROR cannot inspect {rel}: {err}\n"
+        if present:
+            val old_sha = match _rmo_sha256_regular_file(dst):
+                Ok(h): h
+                Err(err):
+                    dir_remove(txn_work, true)
+                    return err
+            val q_rel = "q_{q_idx}.blob"
+            entries.push("overwrite|{rel}|{q_rel}|{old_sha}|{stage_rel}|{new_sha}")
+            q_idx = q_idx + 1
+        else:
+            entries.push("create|{rel}|||{stage_rel}|{new_sha}")
+        s_idx = s_idx + 1
+        ti = ti + 1
+    for del_rel in delete_rels:
+        val old_sha = match _rmo_sha256_regular_file("{root}/{del_rel}"):
+            Ok(h): h
+            Err(err):
+                dir_remove(txn_work, true)
+                return err
+        val q_rel = "q_{q_idx}.blob"
+        entries.push("delete|{del_rel}|{q_rel}|{old_sha}||")
+        q_idx = q_idx + 1
+    directory_fsync(s_dir)
+
+    val old_head = if file_exists(scv_head_path(root)): _rmo_encode(file_read(scv_head_path(root))) else: "-"
+    val old_ws = if file_exists(scv_workspace_path(root)): _rmo_encode(file_read(scv_workspace_path(root))) else: "-"
+    val old_bm = if file_exists(scv_bookmarks_path(root)): _rmo_encode(file_read(scv_bookmarks_path(root))) else: "-"
+    val old_idx = if file_exists(scv_status_index_path(root)): _rmo_encode(old_index) else: "-"
+    val jpath = "{txn_root}/{txn_id}.sdn"
+
+    # Durable journal intent before ANY workspace mutation.
+    val j_prepared = _rmo_build_journal(txn_id, kind, target_op, commit, "prepared", old_head, old_ws, old_bm, old_idx, entries)
+    if not _rmo_write_journal(jpath, txn_root, j_prepared):
+        dir_remove(txn_work, true)
+        return "ERROR cannot write restore transaction journal\n"
+
+    # Phase 1: Quarantine overwritten/deleted workspace files.
+    val j_quarantining = _rmo_build_journal(txn_id, kind, target_op, commit, "quarantining", old_head, old_ws, old_bm, old_idx, entries)
+    if not _rmo_write_journal(jpath, txn_root, j_quarantining):
+        scv_restore_recover_v1(root)
+        return "ERROR cannot persist quarantining state\n"
+    for entry in entries:
+        val f = entry.split("|")
+        val ekind = f[0]
+        if ekind != "overwrite" and ekind != "delete":
+            continue
+        val rel = f[1]
+        val q_rel = f[2]
+        val old_sha = f[3]
+        val dst = "{root}/{rel}"
+        val leaf_err = _rmo_validate_target_leaf(root_final, root, rel)
+        if leaf_err != "":
+            scv_restore_recover_v1(root)
+            return leaf_err
+        val cur_sha = match _rmo_sha256_regular_file(dst):
+            Ok(h): h
+            Err(err):
+                scv_restore_recover_v1(root)
+                return err
+        if cur_sha != old_sha:
+            scv_restore_recover_v1(root)
+            return "ERROR concurrent workspace change before quarantine: {rel}\n"
+        val q_path = "{q_dir}/{q_rel}"
+        if not file_rename(dst, q_path):
+            scv_restore_recover_v1(root)
+            return "ERROR cannot quarantine file: {rel}\n"
+        file_fsync(q_path)
+        val q_sha = match _rmo_sha256_regular_file(q_path):
+            Ok(h): h
+            Err(err):
+                scv_restore_recover_v1(root)
+                return err
+        if q_sha != old_sha:
+            scv_restore_recover_v1(root)
+            return "ERROR quarantine digest verification failed: {rel}\n"
+    directory_fsync(q_dir)
+
+    # Phase 2: Swap staged replacements into workspace.
+    val j_swapping = _rmo_build_journal(txn_id, kind, target_op, commit, "swapping", old_head, old_ws, old_bm, old_idx, entries)
+    if not _rmo_write_journal(jpath, txn_root, j_swapping):
+        scv_restore_recover_v1(root)
+        return "ERROR cannot persist swapping state\n"
+    var restored = 0
+    for entry in entries:
+        val f = entry.split("|")
+        val ekind = f[0]
+        if ekind != "overwrite" and ekind != "create":
+            continue
+        val rel = f[1]
+        val stage_rel = f[4]
+        val new_sha = f[5]
+        val dst = "{root}/{rel}"
+        val stage_path = "{s_dir}/{stage_rel}"
+        scv_create_parent_dir(dst)
+        val parent_err = _rmo_validate_parent_containment(root_final, root, rel)
+        if parent_err != "":
+            scv_restore_recover_v1(root)
+            return parent_err
+        val occupied = match _rmo_entry_present(dst):
+            Ok(v): v
+            Err(err):
+                scv_restore_recover_v1(root)
+                return "ERROR cannot inspect destination {rel}: {err}\n"
+        if occupied:
+            scv_restore_recover_v1(root)
+            return "ERROR cannot restore file: {rel}\n"
+        if not file_rename(stage_path, dst):
+            scv_restore_recover_v1(root)
+            return "ERROR cannot restore file: {rel}\n"
+        val dst_sha = match _rmo_sha256_regular_file(dst):
+            Ok(h): h
+            Err(err):
+                scv_restore_recover_v1(root)
+                return err
+        if dst_sha != new_sha:
+            scv_restore_recover_v1(root)
+            return "ERROR restored digest mismatch: {rel}\n"
+        restored = restored + 1
+
+    # Phase 3: Publish metadata and close transaction journal.
+    val j_publishing = _rmo_build_journal(txn_id, kind, target_op, commit, "publishing", old_head, old_ws, old_bm, old_idx, entries)
+    if not _rmo_write_journal(jpath, txn_root, j_publishing):
+        scv_restore_recover_v1(root)
+        return "ERROR cannot persist publishing state\n"
+    if not scv_write_text(scv_status_index_path(root), tree_content):
+        scv_restore_recover_v1(root)
+        return "ERROR cannot restore status index\n"
+    if update_op_meta:
+        if not scv_write_text(scv_head_path(root), "{target_op}\n"):
+            scv_restore_recover_v1(root)
+            return "ERROR cannot restore operation head\n"
+        if not scv_write_text(scv_workspace_path(root), "default: {commit}\n"):
+            scv_restore_recover_v1(root)
+            return "ERROR cannot restore workspace\n"
+        if not scv_write_text(scv_bookmarks_path(root), bookmarks):
+            scv_restore_recover_v1(root)
+            return "ERROR cannot restore bookmarks\n"
+    val j_committed = _rmo_build_journal(txn_id, kind, target_op, commit, "committed", old_head, old_ws, old_bm, old_idx, entries)
+    _rmo_write_journal(jpath, txn_root, j_committed)
+    dir_remove(txn_work, true)
+    "restored {restored}\n"
+
+pub fn scv_restore_commit_atomic_v1(root: text, commit: text) -> text:
+    _rmo_execute_plan(root, "restore_commit", "", commit, "", false)
+
+pub fn scv_restore_execute_atomic_v1(root: text, target_op: text) -> text:
+    if not scv_repo_exists(root):
+        return "ERROR repository not initialized\n"
+    if not scv_object_ref_safe(target_op, "op_"):
+        return "ERROR invalid operation id\n"
+    val op_path = scv_object_path(root, "operations", target_op)
+    if not file_exists(op_path):
+        return "ERROR missing operation\n"
+    val view_id = scv_object_field(file_read(op_path), "view")
+    if not scv_object_ref_safe(view_id, "view_"):
+        return "ERROR invalid view id\n"
+    val view_path = scv_object_path(root, "operations", view_id)
+    if not file_exists(view_path):
+        return "ERROR missing view\n"
+    val view_content = file_read(view_path)
+    val commit = scv_object_field(view_content, "default")
+    if not scv_object_ref_safe(commit, "commit_"):
+        return "ERROR invalid restore commit\n"
+    val bookmarks = _rmo_view_section(view_content, "bookmarks:", "workspaces:")
+    val bookmark_error = scv_restore_bookmarks_error(root, bookmarks)
+    if bookmark_error != "":
+        return bookmark_error
+    _rmo_execute_plan(root, "restore_op", target_op, commit, bookmarks, true)
+
+export scv_restore_execute_atomic_v1, scv_restore_commit_atomic_v1, scv_restore_recover_v1

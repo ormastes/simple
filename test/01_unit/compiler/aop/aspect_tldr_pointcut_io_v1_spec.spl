@@ -1,0 +1,97 @@
+# @req REQ-ASPECT-TLDR-POINTCUT-001
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{dir_create_all, file_write, file_exists}
+use app.io.time_ops.{time_now_unix_micros}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_checked_reference_v1}
+use compiler.core.parser.{parser_initialization_generation_v1}
+use compiler.frontend.aspect_registry.{aspect_registry_seal_parser_inventory_v2}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.module_surface_declarations.{ModuleSurfaceParserOwner}
+use compiler.hir.hir_lowering.module_surface_semantic_projection.{
+    module_surface_trait_root_v2, module_surface_extension_root_v2
+}
+use compiler.common.cache_contract.directory_source_epoch_v2.{DirectorySourceEpochV2}
+use compiler.common.cache_contract.directory_category_projection_v2.{DirectoryCategoryProjectionV2}
+use compiler.common.cache_contract.directory_aspect_projection_v2.{DirectoryAspectSemanticV2}
+use compiler.driver.cache.directory_aspect_capture_v2.{directory_aspect_capture_v2}
+use compiler.driver.cache.directory_aspect_semantic_v2.{directory_aspect_semantic_capture_v2}
+use compiler.driver.cache.aspect_tldr_section_writer_v1.{
+    aspect_tldr_publish_sections_v1, aspect_tldr_read_sections_v1,
+    aspect_tldr_persist_pointcuts_v1, aspect_tldr_pointcut_changes_from_dir_v1
+}
+use compiler.driver.cache.incremental_rebuild_plan_v1.{pointcut_affected_files_v1}
+use compiler.driver.driver_build.native_file_worker_incremental_v1.{
+    FileWorkerIncRowV1, file_worker_inc_manifest_encode_v2
+}
+use compiler.driver.driver_build.native_file_worker_incremental_io_v1.{
+    file_worker_inc_prepare_v1, file_worker_inc_iface_digest_v1,
+    file_worker_inc_source_digest_v1
+}
+use compiler.driver.cache.macro_forward_candidate_contract_v1.{macro_forward_candidate_unknown_v1}
+
+val LOGICAL_ADVICE = "@advice(forward, submit)\n@readonly\n@noalloc\n@bounded_time\nfn observe():\n    return\n"
+val LOGICAL_SELECTOR_EDIT = "@advice(forward, pay)\n@readonly\n@noalloc\n@bounded_time\nfn observe():\n    return\n"
+
+fn compile_aspect_mod(path: text, source: text) -> (DirectoryAspectSemanticV2, HirModule):
+    val before = parser_initialization_generation_v1()
+    val parsed = parse_and_build_module_checked_reference_v1(source, path).unwrap()
+    val after = parser_initialization_generation_v1()
+    expect(aspect_registry_seal_parser_inventory_v2(path, true)).to_equal(true)
+    val category = DirectoryCategoryProjectionV2(
+        canonical_path: path, source_identity: path,
+        source_digest: sha256_text(source), target_triple: "aarch64-unknown-linux-gnu",
+        preprocessed_digest: sha256_text(source),
+        cfg_decision_digest: sha256_text("fixture-without-cfg"),
+        environment_policy_digest: sha256_text("fixture-policy"),
+        trait_root: module_surface_trait_root_v2(parsed.traits),
+        extension_root: module_surface_extension_root_v2(parsed.impls, parsed.extend_enums))
+    val epoch = DirectorySourceEpochV2(driver_identity: 1, generation: 1)
+    val draft = directory_aspect_capture_v2(ModuleSurfaceParserOwner.new(parsed), path, category,
+        epoch, before, after).unwrap()
+    var lowering = HirLowering.with_filename(path)
+    val module = lowering.lower_parser_module_unstub(parsed, false)
+    val semantic = directory_aspect_semantic_capture_v2(draft, category, epoch, module, path).unwrap()
+    (semantic, module)
+
+describe "aspect TLDR section publication and incremental pointcut IO":
+    it "publishes aspect-decl and join-point into companion TLDR and detects pointcut changes":
+        val root = "build/test_tmp/aspect_tldr_io_{time_now_unix_micros()}"
+        val tldr_root = root + "/tldr"
+        val cache_dir = root + "/cache"
+        val src_dir = root + "/src"
+        val mod_path = src_dir + "/aspects.spl"
+        expect(dir_create_all(tldr_root)).to_equal(true)
+        expect(dir_create_all(cache_dir + "/obj")).to_equal(true)
+        expect(dir_create_all(src_dir)).to_equal(true)
+        expect(file_write(mod_path, LOGICAL_ADVICE)).to_equal(true)
+
+        val (sem1, hir1) = compile_aspect_mod(mod_path, LOGICAL_ADVICE)
+        val pub_res = aspect_tldr_publish_sections_v1(
+            tldr_root, mod_path, mod_path, sem1, hir1, LOGICAL_ADVICE, "default", [])
+        expect(pub_res.is_ok()).to_equal(true)
+        val companion = pub_res.unwrap()
+        expect(file_exists(companion)).to_equal(true)
+
+        val (ad_secs, jp_secs) = aspect_tldr_read_sections_v1(tldr_root, mod_path, LOGICAL_ADVICE)
+        expect(ad_secs.len()).to_equal(1)
+        expect(jp_secs.len()).to_equal(1)
+
+        expect(aspect_tldr_persist_pointcuts_v1(cache_dir, tldr_root, [mod_path])).to_equal(true)
+        val unchanged = aspect_tldr_pointcut_changes_from_dir_v1(
+            tldr_root, cache_dir, [mod_path], [mod_path])
+        expect(unchanged.len()).to_equal(1)
+        expect(pointcut_affected_files_v1(unchanged).len()).to_equal(0)
+
+        step("republishing selector-edited TLDR changes pointcut snapshot and triggers invalidation")
+        expect(file_write(mod_path, LOGICAL_SELECTOR_EDIT)).to_equal(true)
+        val (sem2, hir2) = compile_aspect_mod(mod_path, LOGICAL_SELECTOR_EDIT)
+        val pub2 = aspect_tldr_publish_sections_v1(
+            tldr_root, mod_path, mod_path, sem2, hir2, LOGICAL_SELECTOR_EDIT, "default", [])
+        expect(pub2.is_ok()).to_equal(true)
+        val changed = aspect_tldr_pointcut_changes_from_dir_v1(
+            tldr_root, cache_dir, [mod_path], [mod_path])
+        expect(changed.len()).to_equal(1)
+        expect(pointcut_affected_files_v1(changed).contains(mod_path.replace("\\", "/"))).to_equal(true)

@@ -430,6 +430,31 @@ fn _engine2d_draw_ir_outside_exact_clip(
     val clip_bottom = clip_top + clip.height.to_i64()
     right <= clip_left or clip_right <= left or bottom <= clip_top or clip_bottom <= top
 
+# A text run whose ink cannot reach the surface: its box, grown by twice the
+# larger of box height and font size (ascender/descender/italic overhang) plus
+# three times its shadow blur, misses the framebuffer. A full-document Draw IR
+# (PR #12350) hands one-shot viewport renders every below-the-fold run; this
+# keeps their glyph rasterization off the frame (bug
+# web_render_draw_ir_full_document_visibility_4x_slowdown_2026-11-30).
+fn _engine2d_draw_ir_text_off_surface(
+    command: DrawIrCommand, x: i32, y: i32, fb_w: i32, fb_h: i32
+) -> bool:
+    if fb_w <= 0 or fb_h <= 0:
+        return false
+    val font_size = _engine2d_draw_ir_text_font_size(command.computed_style).to_i64()
+    val extent = if command.height.to_i64() > font_size: command.height.to_i64() else: font_size
+    val reach = extent * 2 + _engine2d_draw_ir_text_shadow_blur_px(command).to_i64() * 3 + 8
+    val top = y.to_i64() - reach
+    val bottom = y.to_i64() + extent + reach
+    if bottom <= 0 or fb_h.to_i64() <= top:
+        return true
+    # An unsized run (width 0) has unknown horizontal extent: never cull it on x.
+    if command.width <= 0:
+        return false
+    val left = x.to_i64() - reach
+    val right = x.to_i64() + command.width.to_i64() + reach
+    right <= 0 or fb_w.to_i64() <= left
+
 # A fully transparent fill has no visible contribution. Nonzero alpha may
 # initialize a fresh transparent child through each backend's canonical fill.
 fn _engine2d_draw_ir_has_visible_alpha(color: u32) -> bool:
@@ -3358,6 +3383,13 @@ class _Engine2dDrawIrLoopState:
         val y = offset_y + command.y
         if _engine2d_draw_ir_outside_exact_clip(command, x, y, active_clip):
             self.skipped = self.skipped + 1
+            return
+        # Off-surface text counts as rendered, like an off-surface rect the
+        # framebuffer clips: it executed with no pixel contribution. Counting
+        # it skipped would make every web consumer discard the frame. Tested
+        # before any clip is set, so the early return leaves no clip behind.
+        if command_kind == DRAW_IR_COMMAND_TEXT and _engine2d_draw_ir_text_off_surface(command, x, y, self.surface_fb_w, self.surface_fb_h):
+            self.rendered = self.rendered + command_weight
             return
         val command_clip = command.clip_rect
         var clip_set = false

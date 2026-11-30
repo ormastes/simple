@@ -3,10 +3,12 @@
 ## Backend-independent language design, architecture, and implementation plan
 
 **Date:** 2026-11-29  
-**Document revision:** 1.0 — design revision, not a deployed language or ABI version  
+**Document revision:** 1.2 — design revision, not a deployed language or ABI version. 1.0 = original proposal (2026-11-29); 1.1 = §23 implementation design revision (2026-11-29); 1.2 = Fable reconciliation against `release/1.0.0` (2026-11-30, §24).  
 **Repository:** [ormastes/simple](https://github.com/ormastes/simple)  
-**Inspected baseline:** `main` at `e4ce64e689f8aae27769f7ee730befa1664bdb0a`  
+**Inspected baseline:** `main` at `e4ce64e689f8aae27769f7ee730befa1664bdb0a` (revision 1.0). **Fable revision 1.2 baseline:** `origin/release/1.0.0` at `474cfd38818` (2026-11-30); every "already implemented" statement in §24 and in the companion plan refers to that commit, not to the 1.0 pin.  
 **Status:** Consolidated proposal grounded in a read-only source and official-documentation review. No Simple implementation was changed. No proposed example was compiled, and no GPU performance measurement was run.
+
+> **Fable revision 1.2 (2026-11-30).** Sections 1–22 are the owner's text; §23 is revision 1.1. Revision 1.2 changes no central decision. It (a) repairs the 17 code fences that had been landed as `~~` and did not render, (b) adds dated `**Fable revision 1.2**` callouts where the 1.0 pin is stale against `release/1.0.0`, and (c) adds §24 with the done/partial/missing reconciliation. The phased delivery, lane split, and reconciliation table live in the companion plan: [Simple Tile DSL implementation plan](../../03_plan/compiler/tile_dsl/simple_tile_dsl_implementation_plan_2026-11-30.md). Glossary: [`doc/glossary.md` § Simple Tile DSL](../../glossary.md#simple-tile-dsl).
 
 **Central decision:** Keep one concise, typed tile API. Infer ordinary details; permit local, explicit refinements when necessary. Keep backend selection, target ISA, vendor toolchains, and deployment policy outside application/kernel `.spl` source.
 
@@ -38,6 +40,8 @@ This document consolidates the entire discussion: TileLang versus CUTLASS, code 
 20. [Risks, limitations, and decision gates](#20-risks-limitations-and-decision-gates)
 21. [Completion criteria and recommended first delivery](#21-completion-criteria-and-recommended-first-delivery)
 22. [Sources and evidence scope](#22-sources-and-evidence-scope)
+23. [Implementation design revision 1.1](#23-implementation-design-revision-11)
+24. [Fable revision 1.2 — reconciliation against release/1.0.0](#24-fable-revision-12--reconciliation-against-release100)
 
 ---
 
@@ -104,10 +108,12 @@ The repository branch API resolved `main` to the commit above, whose merge messa
 
 Evidence: [R02]–[R11]. These are source/design observations, not successful compiler or hardware tests.
 
+> **Fable revision 1.2 (2026-11-30).** The table above describes the 1.0 pin. On `release/1.0.0` (`474cfd38818`) three rows are stale: (1) `processing_ir.spl` is still fill/rect-only, but a checked **tile GEMM IR already exists beside it** in `src/lib/common/processing/tile_ir.spl` (`ProcessingTileF16View`, `ProcessingTileGemmIr`, `ProcessingTileOutputRegion`, validation, CPU reference, f16 packing); (2) `backend_pipeline.spl` is no longer the tile route — tile work is prepared and submitted through `src/lib/gc_async_mut/processing/configured_sosix.spl` / `prepared_backend.spl` over the `std.common.contracts.sosix.processing_execution_v1` contract, with device executors `cuda_tile_gemm.spl`, `vulkan_ring_tile_gemm.spl` and `vulkan_tile_shader.spl`; (3) `config/var.sdn` still uses the bootstrap-safe line reader, but it **already carries** a `processing.backend` variant group (`processing_cuda_hybrid|cuda_strict|vulkan_hybrid|vulkan_strict` profiles, default in `backend_selection.spl`, enum `backend_profile.spl`). The remaining rows (TargetHIR facade, MIR symbol-write migration still unsplit, arrow parity gap) were re-verified as current. Full table: §24.
+
 ### 2.2 Important compatibility decisions
 
-1. **Do not declare `gpu.tiles`, `gpu.fragment`, `gpu.pipeline`, or universal Simple-to-TileLang translation already implemented.** They are the proposed API in this document.
-2. **Reconcile `@simd` before shipping.** Existing documentation and compiler tier classification do not yet establish one fully qualified CPU-SIMD/GPU-SIMT meaning.
+1. **Do not declare `gpu.tiles`, `gpu.fragment`, `gpu.pipeline`, or universal Simple-to-TileLang translation already implemented.** They are the proposed API in this document. *Fable revision 1.2:* still true on `release/1.0.0`; `src/compiler/70.backend/gpu_intrinsics.spl` has no tile/fragment/MMA identity. What **does** exist is the library-level easy form `std.gc_async_mut.gpu.tile` (`matrix_f16_bits`, `gemm`, `gemm_region`, exercised by `test/03_system/feature/processing/tile_source_gemm_spec.spl`, requirements TILE-01..03/PX-01/PX-07). It takes an explicit `ConfiguredSosixProcessingExecutor` argument; the implicit-executor `gpu.gemm(a, b)` form of §5 is a frontend task, not a library gap.
+2. **Reconcile `@simd` before shipping.** Existing documentation and compiler tier classification do not yet establish one fully qualified CPU-SIMD/GPU-SIMT meaning. *Fable revision 1.2:* unchanged — the only compiler occurrence is the tier label `case Simd: "simd"` in `src/compiler/50.mir/_MirLowering/function_lowering.spl`; the TL0 decision is still open and is lane TL0-A in the plan.
 3. **Keep the existing annotation vocabulary.** The examples retain the requested `@simd` surface. Internally, tile iteration carries cooperative-kernel semantics; a CPU vector lane and a GPU thread are not the same thing.
 4. **Do not make arrow syntax a dependency of the tile project.** `acc = acc.mma(x, y)` is the baseline; `acc->mma(x, y)` is equivalent convenience after its general-language contract is implemented.
 5. **Preserve old fill/drawing behavior.** Extend the existing IR with explicit versioning and adapters, rather than forcing all existing users into an immediate rewrite.
@@ -186,32 +192,32 @@ These independently written excerpts illustrate abstraction boundaries, not comp
 
 **Configured CUTLASS C++ invocation:**
 
-~~cpp
+```cpp
 Gemm operation;
 auto status = operation(arguments);
-~~
+```
 
 This can launch a whole supported GEMM. The `Gemm` type, argument construction, resource management, and error handling are outside the excerpt. They must be counted in an end-to-end source-size comparison. The initial Simple adapter uses these C++ device/library concepts; it is distinct from NVIDIA's separately named CUTLASS Operator API.
 
 **TileLang tile-level update:**
 
-~~python
+```python
 T.gemm(a_tile, b_tile, accumulator)
-~~
+```
 
 **CuTe tile-level update:**
 
-~~python
+```python
 cute.gemm(mma_atom, destination, a_part, b_part, accumulator)
-~~
+```
 
 The CuTe operands must already be partitioned for the operation. Required operation-specific completion still has to occur before dependent consumption.
 
 **Proposed Simple update at the same algorithmic point:**
 
-~~simple
+```simple
 acc = acc.mma(a_tile, b_tile)
-~~
+```
 
 The proposed Simple call returns a ready logical accumulator. The compiler/provider owns any admitted internal partitioning and completion not explicitly constrained by the author.
 
@@ -277,9 +283,9 @@ For the complete GEMM examples:
 
 ### 5.2 Level 0: matrix expression
 
-~~simple
+```simple
 val c = (a @ b).relu()
-~~
+```
 
 Here `a` and `b` are explicitly rank-2 matrix values. This proposal does not redefine the complete existing `@` operator.
 
@@ -289,13 +295,13 @@ An explicit-output matops API should also exist for allocation-sensitive applica
 
 ### 5.3 Level 1: concise semantic tile kernel
 
-~~simple
+```simple
 @simd
 fn gemm_relu(a: Matrix<f16>, b: Matrix<f16>, c: mut Matrix<f32>):
     for t in gpu.tiles(c):
         val acc = gpu.gemm(a, b, output: t)
         t.store(acc.relu())
-~~
+```
 
 This is the preferred entry point for a conventional fused GEMM.
 
@@ -307,7 +313,7 @@ The source remains unchanged when a build profile selects a different compatible
 
 ### 5.4 Level 2: the same calculation with explicit tiles
 
-~~simple
+```simple
 @simd
 fn gemm_relu(a: Matrix<f16>, b: Matrix<f16>, c: mut Matrix<f32>):
     for t in gpu.tiles(c, shape: (128, 128)):
@@ -325,7 +331,7 @@ fn gemm_relu(a: Matrix<f16>, b: Matrix<f16>, c: mut Matrix<f32>):
             )
             acc = acc.mma(x, y)
         t.store(acc.relu())
-~~
+```
 
 The example deliberately exposes shared staging. It is an expert algorithm choice, **not the universal default**.
 
@@ -333,9 +339,9 @@ Ordinary `gpu.load` and `acc.mma` have ready-result semantics. A compiler may im
 
 Once general arrow-update parity is implemented, the accumulation line may be written:
 
-~~simple
+```simple
 acc->mma(x, y)
-~~
+```
 
 This remains functional update of the binding, logically `acc = acc.mma(x, y)` with single evaluation. It is not pointer syntax, an atomic operation, or an implicit asynchronous wait. [R11]
 
@@ -360,9 +366,9 @@ The easy and explicit forms implement the same mathematical contract. They need 
 
 A different function writing FP16 must say so and define conversion behavior, for example:
 
-~~simple
+```simple
 t.store(acc.relu().cast<f16>(rounding: gpu.nearest_even))
-~~
+```
 
 The final cast API must also specify overflow and non-finite handling through its canonical numeric contract. Do not insert an undocumented narrowing cast just because a backend prefers FP16 output.
 
@@ -455,7 +461,7 @@ A transpose view changes indexing/storage interpretation; a redistribution can r
 
 Illustrative descriptor construction:
 
-~~simple
+```simple
 val storage = gpu.layout((128, 32), strides: (32, 1))
 val owners = gpu.distribution(workers: (8, 16), values: (16, 2))
 val x = gpu.load(a_view,
@@ -463,14 +469,14 @@ val x = gpu.load(a_view,
     layout: storage,
     distribute: owners,
     pad: 0)
-~~
+```
 
 For this example, the proposed rectangular distribution maps worker coordinates `(w0, w1)` and local value coordinates `(v0, v1)` to:
 
-~~text
+```text
 row = w0 * 16 + v0
 col = w1 * 2 + v1
-~~
+```
 
 Thus 128 logical workers cover a 128-by-32 tile exactly once. This is a definition of the proposed helper, not an assumption about a hardware warp width.
 
@@ -507,18 +513,18 @@ An exact source `stages: N` requires `N >= 1` and defines N logical rotating slo
 
 A ready operation has a simple source-level contract:
 
-~~simple
+```simple
 val x = gpu.load(view, pad: 0)
 acc = acc.mma(x, y)
-~~
+```
 
 An expert may expose pending work:
 
-~~simple
+```simple
 val pending = gpu.load_async(view, memory: gpu.shared, pad: 0)
 val ready = pending.wait()
 acc = acc.mma(ready, other)
-~~
+```
 
 The immediate wait is a correctness example, **not an overlap or speedup demonstration**.
 
@@ -647,11 +653,11 @@ Heavy analysis reports `pass`, `fail`, `incomplete`, `timed_out`, `unsupported`,
 
 Use existing constructs:
 
-~~simple
+```simple
 val x = gpu.load(view, memory: gpu.shared, pad: 0)
 for k in gpu.pipeline(0..limit, step: 32, stages: 3):
     acc = acc.mma(x, y)
-~~
+```
 
 These are regular qualified calls and a regular `for` statement. Named arguments use `:`; defaults in function declarations retain their existing `=` syntax.
 
@@ -661,12 +667,12 @@ Keep optional-parenthesis and comma policies consistent with the existing langua
 
 The following is a **recognizer outline**, not a new full language grammar:
 
-~~ebnf
+```ebnf
 tile_domain = qualified_call("gpu.tiles", existing_arguments)
 pipeline_domain = qualified_call("gpu.pipeline", existing_arguments)
 tile_operation = call_expression_resolved_to_registered_tile_symbol
 tile_loop = existing_for_statement_over(tile_domain | pipeline_domain)
-~~
+```
 
 Recognition happens after ordinary symbol resolution. A user-defined function merely named `gpu.load` must not accidentally become an intrinsic.
 
@@ -741,7 +747,7 @@ A source-level capability contract says what is needed, not which brand must imp
 
 The following is a **new schema proposal inside the existing configuration authority**. It will not work with the current limited `var_config_selections` reader until the planned parser/schema migration is implemented.
 
-~~sdn
+```sdn
 var:
     profile: gpu_dev
     profiles:
@@ -792,7 +798,7 @@ processing:
             defaults:
                 stages: 1
 
-~~
+```
 
 The `local_gpu` name resolves to a declared output-target profile through existing target/environment machinery; it is not an independently probing device manager. Cross-compilation must not infer the output target from a local GPU. The runtime prepared session separately checks the real execution device. `tile_tools` references a versioned build dependency lock, not a request to install whatever versions are newest.
 
@@ -854,7 +860,7 @@ The LSP and build report show this provenance.
 
 The intended dataflow is:
 
-~~mermaid
+```mermaid
 flowchart TD
     A["Simple source and typed contracts"] --> B["Shared semantic HIR"]
     B --> C["Tile-capable ProcessingIR"]
@@ -867,7 +873,7 @@ flowchart TD
     G --> I
     H --> I
     I --> J["Existing SOSIX and device provider"]
-~~
+```
 
 This diagram is a responsibility map, not a proposal to create ten new services.
 
@@ -1409,6 +1415,13 @@ Paths are pinned by the baseline; symbols and ownership should be rechecked when
 
 The current processing compiler helper contains target branching; audit exhaustiveness as part of the integration so an unsupported enum value cannot receive a plausible-looking artifact of another format.
 
+> **Fable revision 1.2 (2026-11-30) — row corrections against `release/1.0.0`.**
+> - `backend_pipeline.spl` row: **stale as the tile route.** Keep it for fill/rect; new tile producers are admitted through `configured_sosix.spl` / `prepared_backend.spl` (`PreparedProcessingPlan`, `ProcessingBackendOrigin`, `ProcessingBackendOutcome`) which already carry origin evidence and unknown-completion states.
+> - `backend_contract.spl` row: **still open** — it is `ProcessingIr`-typed (fill/rect); no semantic key or artifact record for `ProcessingTileGemmIr` exists yet. The exhaustive-dispatch audit above is also still open.
+> - `config/var.sdn` row: **partial** — the `processing.backend` group exists; the producer/lock/numeric-policy schema of §10 does not.
+> - `gpu_intrinsics.spl`, `environment_variant_build_planner_v1.spl`, `contracts_v1.spl` / `target_codegen_profile_v1.spl`, `driver_target_hir_cache_v1.spl` rows: **missing** — no tile, producer, or cooperative-matrix facts in any of them.
+> - `provider_loader.spl`, `provider_generation.spl`, `target_hir.spl` (+10 sibling owners), `var_resolution.spl` rows: **present and reusable as stated**; nothing tile-specific added yet.
+
 ### 17.2 Proposed new files, placed under existing owners
 
 These are suggested destinations, **not verified existing files**:
@@ -1427,6 +1440,8 @@ These are suggested destinations, **not verified existing files**:
 | `test/03_system/feature/processing/tile_provider_parity_spec.spl` | Artifact/device-origin/correctness evidence. |
 
 If an equivalent owner exists at implementation time, extend it instead. Directory placement is subordinate to architecture ownership; do not create duplicate helpers merely to match this suggested naming.
+
+> **Fable revision 1.2 (2026-11-30) — status of the suggested files on `release/1.0.0`.** `tile_ir.spl` **exists** (GEMM-only: views, output region, validation, CPU reference, packing; no version field, fragments, masks, loops, or effects). `tile_validation.spl` is **partial** — the rules live inside `tile_ir.spl`. `tile_contracts.spl`, `tile_layout.spl`, `tile_schedule.spl`, `tilelang_adapter.spl`, `cute_adapter.spl` are **missing**. `cutlass_operator_adapter.spl` is **missing in Simple**, but an offline producer `scripts/build/build_simple_cutlass_aot.shs` (Linux AArch64 only, SM121, `--sffi-provider[-relu]`) with device receipts under `doc/03_plan/evidence/` exists — see §23. `tile_dsl_spec.spl` is **partial** (`tile_source_gemm_spec.spl` covers the easy GEMM form only); `tile_provider_parity_spec.spl` is **partial** (`vulkan_*_live_spec.spl`, `configured_sosix_profiles_live_spec.spl` cover fill/scan/GEMM per provider, not easy-vs-explicit parity). Unit coverage: `test/01_unit/lib/common/processing/tile_ir_spec.spl` (8 cases: odd tails, K=0, binary32 rounding, subnormals/NaN+ReLU, overflow rejection, strided views).
 
 Expose the public `gpu` facade through the canonical standard-library export mechanism. Do not duplicate its algorithm bodies across GC/no-GC or sync/async directory families.
 
@@ -1453,6 +1468,8 @@ These are **tile work packages under the existing processing/variation plan**, n
 
 ### TL0 — Freeze contracts and establish executable evidence
 
+*Fable revision 1.2 status (`release/1.0.0`): **partial.*** FP16→FP32 GEMM+ReLU semantics and the legacy fill/rect baseline are frozen in code (`tile_ir.spl`, `processing_ir.spl`, their specs); the `@simd` decision, public API declarations beyond `gemm`, the tail/alias/cooperative specification, and the schema migration design are still open.
+
 Deliver:
 
 - Canonical operation semantics and numerical policy for FP16→FP32 GEMM+ReLU.
@@ -1466,6 +1483,8 @@ Deliver:
 Exit gate: design examples have unambiguous semantics; all current implementation gaps are recorded; no new GPU SDK enters the local-host bootstrap closure.
 
 ### TL1 — Tile IR and CPU reference
+
+*Fable revision 1.2 status: **partial.*** Delivered: GEMM views, output regions, shape/overflow validation, CPU reference independent of any device route, minimal `gpu.gemm` library form, legacy routes preserved. Missing: versioned IR, fragments/masks/MMA/store as IR, bounded loops, canonical pipeline verifier.
 
 Deliver:
 
@@ -1481,6 +1500,8 @@ Deliver:
 Exit gate: tails, zero extents, K=0, shape errors, alias restrictions, and casts pass reference and negative tests. No GPU execution claim.
 
 ### TL2 — Minimal external-backend vertical slice
+
+*Fable revision 1.2 status: **partial, by a different route than recommended.*** Real device readback for the easy GEMM form exists through native producers — a synchronous CUDA executor (`cuda_tile_gemm.spl`) and a Vulkan ring GEMM (`vulkan_ring_tile_gemm.spl` + embedded SPIR-V `vulkan_tile_shader.spl`) — plus the offline CUTLASS AOT producer and GB10 receipts of §23. The TileLang adapter, SDN producer selection, artifact manifest/source map, and easy-vs-explicit parity are missing. The §23 struct-pointer SFFI binding gap is the concrete remaining CUTLASS item.
 
 Recommended initial lane: TileLang for the regular explicit tile subset, on one available and documented device target.
 
@@ -1923,3 +1944,35 @@ The Simple integration still needs a typed admission and binding for the wrapper
 The optional [offline producer](../../../scripts/build/build_simple_cutlass_aot.shs) builds the private wrapper from a pinned local CUTLASS checkout and CUDA toolkit. Independent builds produced identical bytes with a fixed NVCC seed and stable intermediate paths. The exact reproducible image passed standalone GB10 Driver execution on both the legacy and caller-owned streams. Each launch returned 24 expected FP32 values. Rejected requests preserved the output sentinels. The first attempt stopped at context allocation before the image was loaded. Configured runtime admission for the reproducible image remains open. [Offline producer receipt](../../03_plan/evidence/cutlass_aot_offline_producer_2026-11-29.sdn) · [Physical device receipt](../../03_plan/evidence/cutlass_seeded_aot_driver_handoff_pass_2026-11-29.sdn)
 
 The producer's optional `--sffi-provider` mode emits a separate reproducible image with the two versioned `rt_tile_aot_gemm_*` exports and the same C struct-pointer signatures. The standalone invocation still reproduces its original image and receipt byte-for-byte. The exact new image passed the standalone GB10 Driver oracle on the legacy and explicit streams in the caller's context. A separate CPU fixture with a test-only trust root rejected a signed ABI mismatch before mapping, admitted the exact image and observed the expected dependency paths through the loader. Configured dispatch through the admitted functions and production signing remain open. [SFFI image build receipt](../../03_plan/evidence/cutlass_aot_sffi_provider_build_2026-11-29.sdn) · [Physical Driver receipt](../../03_plan/evidence/cutlass_aot_sffi_provider_driver_handoff_2026-11-29.sdn) · [Signed CPU binding receipt](../../03_plan/evidence/cutlass_aot_sffi_signed_binding_2026-11-29.sdn)
+
+---
+
+## 24. Fable revision 1.2 — reconciliation against release/1.0.0
+
+**Date:** 2026-11-30 · **Baseline:** `origin/release/1.0.0` at `474cfd38818` · **Method:** committed content only (sparse worktree), no compiler or device run.
+
+No central decision of §1 changes. Every row below is a statement about what exists in that commit, so that later lanes do not re-deliver it.
+
+| Claim / item | Status | Evidence on `release/1.0.0` |
+|---|---|---|
+| R01 baseline pin `e4ce64e` | **stale** | Doc itself is landed with §23 (commits `03b9c963bcd`..`b88f6ef929c`); re-pinned to `474cfd38818`. |
+| R02 `processing_ir.spl` fill/rect only | **current**; tile IR added beside it | `tile_ir.spl` (193 lines) GEMM-only. |
+| R03 `backend_contract.spl` artifact/evidence split | **current**, not yet tile-typed | plus `backend_profile.spl` (CpuReference, CudaHybrid, CudaStrict, VulkanHybrid, VulkanStrict). |
+| R04 `backend_pipeline.spl` facade | **superseded for tile** | tile route = `configured_sosix.spl` / `prepared_backend.spl` / `processing_execution_v1.spl`. |
+| R05 Processing Backend Guide, R06 variation designs | **current** | files present; not yet updated for tile (§17.3 still open). |
+| R07 `var.sdn` bootstrap-safe line reader | **current**; selection **partial** | `processing.backend` group + `backend_selection.spl`; no producer/lock/numeric-policy schema. |
+| R08 TargetHIR facade | **current** | `target_hir.spl` + overlay/region_slot/constraints/counters owners. |
+| R09 MIR symbol writes still allocate in live table | **current** | header of `mir_target_hir_symbol_writes.spl`. |
+| R10 syntax reference | **current** | — |
+| R11 arrow update parity gap | **partial** | HIR `arrow_update` flag + `E-ARROW-UPDATE-MISMATCH`; keep assignment as the baseline form. |
+| `@simd` reconciled meaning | **missing** | one MIR tier label only. |
+| `gpu.tiles` / `gpu.fragment` / `gpu.pipeline` recognition | **missing** | `gpu_intrinsics.spl` has no tile identity. |
+| `gpu.gemm` easy form | **partial** | `std.gc_async_mut.gpu.tile.gemm` with explicit executor. |
+| CPU reference oracle (TL1) | **done for GEMM** | `processing_tile_gemm_cpu_execute`, 8 unit cases. |
+| Device execution evidence (TL2) | **partial** | CUDA sync executor + Vulkan ring GEMM in tree; GB10/Linux receipts under `doc/03_plan/evidence/`. |
+| TileLang adapter | **missing** | — |
+| CUTLASS operator adapter | **partial** | offline `build_simple_cutlass_aot.shs` (Linux AArch64 only) + receipts; no Simple-side adapter or typed SFFI binding. |
+| CuTe adapter | **missing** | one AOT receipt (`cute_ordered_tile_aot_aarch64_2026-11-30.sdn`), no Simple code. |
+| Pipeline slot verifier, layouts, LSP schedule view (TL1/TL4) | **missing** | — |
+
+The §17 file map and §18 phases carry inline callouts with the same findings. Lanes, dependencies, and the TDD spec names are in the companion plan.

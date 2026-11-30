@@ -1,0 +1,191 @@
+# @tag: perf, processing, tile, cuda, hardware
+# @req REQ-SSPEC-PERF
+# research: doc/01_research/compiler/collection_planner/simple_typed_dataframe_collections_query_optimizer_2026-09-16.md
+# plan: doc/03_plan/dataframe_tile_processing_delivery.md
+# architecture: doc/04_architecture/compiler/dataframe_tile_processing_contract.md
+# design: doc/05_design/compiler/simple_tile_dsl_2026-11-29.md
+
+"""Compare device-resident FP16-to-FP32 Tile GEMM on an admitted NVIDIA GPU.
+
+The CUDA harness warms every route, times graph replay with events on the
+same stream, and independently checks every output against an exact oracle.
+The SSpec compares medians and reports every shape even when parity fails.
+Host graph submit time is reported independently of device time.
+"""
+
+use app.io.mod.{env_get, process_run_timeout}
+use std.spec.{describe, it, expect, step, skip, fail}
+
+val CUDA_TILE_RUNNER = "test/05_perf/processing/run_cuda_tile_libraries.shs"
+val CUDA_TILE_HEADER = "m,n,k,route,launches_per_sample,samples,device_median_us,device_min_us,device_max_us,device_gflops,host_graph_submit_median_us,correct,oracle_hash"
+val CUDA_TILE_RUNNER_TIMEOUT_MS = 420000
+
+struct CudaTileLibraryRow:
+    shape: text
+    route: text
+    launches: i64
+    samples: i64
+    median: f64
+    minimum: f64
+    maximum: f64
+    host_submit: f64
+    oracle: text
+
+fn parse_cuda_tile_library_row(line: text) -> Result<CudaTileLibraryRow, text>:
+    val columns = line.split(",")
+    if columns.len() != 13: return Err("cuda-tile-perf-report-width")
+    val m = columns[0].parse_int() ?? 0
+    val n = columns[1].parse_int() ?? 0
+    val k = columns[2].parse_int() ?? 0
+    val launches = columns[4].parse_int() ?? 0
+    val samples = columns[5].parse_int() ?? 0
+    val median = columns[6].parse_float() ?? 0.0
+    val minimum = columns[7].parse_float() ?? 0.0
+    val maximum = columns[8].parse_float() ?? 0.0
+    val host = columns[10].parse_float() ?? 0.0
+    if m <= 0 or n <= 0 or k <= 0 or launches <= 0 or samples < 7:
+        return Err("cuda-tile-perf-invalid-work")
+    val timeout_us = CUDA_TILE_RUNNER_TIMEOUT_MS.to_f64() * 1000.0
+    if not (minimum > 0.0 and minimum <= median and median <= maximum and maximum <= timeout_us and
+            host > 0.0 and host <= timeout_us):
+        return Err("cuda-tile-perf-invalid-timing")
+    if (columns[11] != "true" and columns[11] != "1") or columns[12] == "":
+        return Err("cuda-tile-perf-oracle-failure")
+    Ok(CudaTileLibraryRow(shape: "{m}x{n}x{k}", route: columns[3], launches: launches, samples: samples,
+        median: median, minimum: minimum, maximum: maximum, host_submit: host, oracle: columns[12]))
+
+fn collect_cuda_tile_rows(stdout: text) -> Result<[CudaTileLibraryRow], text>:
+    var header = false
+    var rows: [CudaTileLibraryRow] = []
+    var seen: Dict<text, bool> = {}
+    for raw_line in stdout.split("\n"):
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#"): continue
+        if not header:
+            if line != CUDA_TILE_HEADER: return Err("cuda-tile-perf-report-header")
+            header = true
+        else:
+            val row = parse_cuda_tile_library_row(line)?
+            val key = row.shape + ":" + row.route
+            if seen.has(key): return Err("cuda-tile-perf-duplicate-row:" + key)
+            seen[key] = true
+            rows.push(row)
+    if not header or rows.len() == 0: return Err("cuda-tile-perf-empty-report")
+    Ok(rows)
+
+fn required_cuda_tile_references(configured: text) -> Result<[text], text>:
+    if configured.trim() == "": return Ok(["cublas_32f_pedantic", "cublas_32f"])
+    var references: [text] = []
+    for field in configured.split(","):
+        val name = field.trim()
+        if name == "" or name == "simple_ptx" or references.contains(name):
+            return Err("cuda-tile-perf-invalid-reference:" + name)
+        references.push(name)
+    Ok(references)
+
+fn check_cuda_tile_parity(rows: [CudaTileLibraryRow], references: [text]) -> Result<i64, text>:
+    var measured: Dict<text, CudaTileLibraryRow> = {}
+    var shapes: Dict<text, bool> = {}
+    for row in rows:
+        measured[row.shape + ":" + row.route] = row
+        shapes[row.shape] = true
+    for shape in shapes.keys():
+        val simple_key = shape + ":simple_ptx"
+        if not measured.has(simple_key): return Err("cuda-tile-perf-missing:" + simple_key)
+        for reference in references:
+            val baseline_key = shape + ":" + reference
+            if not measured.has(baseline_key): return Err("cuda-tile-perf-missing:" + baseline_key)
+    var misses: i64 = 0
+    for baseline in rows:
+        if baseline.route == "simple_ptx": continue
+        val simple = measured[baseline.shape + ":simple_ptx"]
+        if simple.oracle != baseline.oracle or simple.samples != baseline.samples or simple.launches != baseline.launches:
+            return Err("cuda-tile-perf-unmatched:" + baseline.shape + ":" + baseline.route)
+        val difference = simple.median - baseline.median
+        val ratio = simple.median / baseline.median
+        print "CUDA Tile {baseline.shape} {baseline.route}: Simple {simple.median} us, library {baseline.median} us, delta {difference} us, ratio {ratio}x"
+        print "  device min/max {simple.minimum}/{simple.maximum} vs {baseline.minimum}/{baseline.maximum} us, host graph submit {simple.host_submit} vs {baseline.host_submit} us"
+        if difference > 0.0: misses = misses + 1
+    Ok(misses)
+
+describe "CUDA Tile library performance":
+    it "refuses unmatched reports and counts a slower native median":
+        # @req REQ-SSPEC-PERF
+        step("Parse independently recorded timings and require the same correctness checksum")
+        val simple = "64,64,32,simple_ptx,16,9,4.0,3.9,4.1,62.5,5.0,true,abcd"
+        val cublas = "64,64,32,cublas_32f,16,9,2.0,1.9,2.1,125.0,5.0,true,abcd"
+        val unequal = "64,64,32,cublas_32f,16,9,2.0,1.9,2.1,125.0,5.0,true,ffff"
+        val rows = collect_cuda_tile_rows(CUDA_TILE_HEADER + "\n" + simple + "\n" + cublas).unwrap()
+        expect(check_cuda_tile_parity(rows, ["cublas_32f"]).unwrap()).to_equal(1)
+        val unmatched = collect_cuda_tile_rows(CUDA_TILE_HEADER + "\n" + simple + "\n" + unequal).unwrap()
+        expect(check_cuda_tile_parity(unmatched, ["cublas_32f"]).unwrap_err()).to_equal(
+            "cuda-tile-perf-unmatched:64x64x32:cublas_32f")
+        expect(check_cuda_tile_parity(rows, ["cutlass"]).unwrap_err()).to_equal(
+            "cuda-tile-perf-missing:64x64x32:cutlass")
+        expect(required_cuda_tile_references("").unwrap()).to_equal(["cublas_32f_pedantic", "cublas_32f"])
+        expect(required_cuda_tile_references(" cublas_32f , cute_aot ").unwrap()).to_equal(["cublas_32f", "cute_aot"])
+        expect(required_cuda_tile_references("cublas_32f,").is_err()).to_equal(true)
+
+    # @manual scenario evidence
+    it "meets the device-resident NVIDIA library medians on matched matrices":
+        # @req REQ-SSPEC-PERF
+        step("Require explicit admission to the NVIDIA hardware performance lane")
+        if (env_get("SIMPLE_CUDA_TILE_PERF") ?? "") != "1":
+            skip("CUDA Tile library performance", "Set SIMPLE_CUDA_TILE_PERF=1 on the qualified NVIDIA host")
+            return
+        step("Run identical resident buffers against Simple and the selected CUDA libraries")
+        var args = [CUDA_TILE_RUNNER]
+        val cutlass = env_get("SIMPLE_CUDA_TILE_PERF_CUTLASS_AOT") ?? ""
+        if cutlass != "":
+            args.push("--cutlass-aot")
+            args.push(cutlass)
+        val tilelang = env_get("SIMPLE_CUDA_TILE_PERF_TILELANG_AOT") ?? ""
+        if tilelang != "":
+            args.push("--tilelang-aot")
+            args.push(tilelang)
+        val cute = env_get("SIMPLE_CUDA_TILE_PERF_CUTE_AOT") ?? ""
+        if cute != "":
+            args.push("--cute-aot")
+            args.push(cute)
+        val outputs = env_get("SIMPLE_CUDA_TILE_PERF_OUTPUT_DIR") ?? ""
+        if outputs != "":
+            args.push("--output-dir")
+            args.push(outputs)
+        val device_uuid = env_get("SIMPLE_CUDA_TILE_PERF_DEVICE_UUID") ?? ""
+        if device_uuid != "":
+            args.push("--uuid")
+            args.push(device_uuid)
+        val (stdout, stderr, code) = process_run_timeout("sh", args, CUDA_TILE_RUNNER_TIMEOUT_MS)
+        print stdout
+        if code != 0:
+            fail("CUDA Tile harness failed with exit {code}: {stderr}")
+            return
+        step("Validate the shape, sample counts, device timings and identical correctness checksum")
+        val rows = match collect_cuda_tile_rows(stdout):
+            case Ok(report): report
+            case Err(reason):
+                fail(reason)
+                return
+        var seen_shapes: Dict<text, bool> = {}
+        var seen_routes: Dict<text, bool> = {}
+        for row in rows:
+            seen_shapes[row.shape] = true
+            seen_routes[row.route] = true
+        for shape in ["33x47x29", "128x128x128", "256x256x256", "512x512x512", "257x769x511", "1024x1024x1024"]:
+            if not seen_shapes.has(shape): fail("CUDA Tile harness omitted required shape {shape}")
+        if cutlass != "" and not seen_routes.has("cutlass_aot"): fail("CUTLASS admitted no benchmark shape")
+        if tilelang != "" and not seen_routes.has("tilelang_aot"): fail("TileLang admitted no benchmark shape")
+        if cute != "" and not seen_routes.has("cute_aot"): fail("CuTe admitted no benchmark shape")
+        val configured = env_get("SIMPLE_CUDA_TILE_PERF_REFERENCES") ?? ""
+        val references = match required_cuda_tile_references(configured):
+            case Ok(routes): routes
+            case Err(reason):
+                fail(reason)
+                return
+        step("Report the signed timing differences and fail any slower Simple device median")
+        val misses = match check_cuda_tile_parity(rows, references):
+            case Ok(count): count
+            case Err(reason):
+                fail(reason)
+                return
+        expect(misses).to_equal(0)

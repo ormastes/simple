@@ -182,6 +182,49 @@ impl MirLowering:
                     case _: ()
                 return relocated
 
+    fn mir_default_symbol_is_builtin_none_v1(symbols: SymbolTable, source_id: SymbolId) -> bool:
+        """True when `source_id` is, in `symbols`, exactly what HIR lowering
+        defines for a bare `None`: a Function symbol named `None` owned by no
+        module. A module-owned or non-Function `None` is somebody's declaration."""
+        if not symbols.symbols.has(source_id.id):
+            return false
+        val source: HirSymbol = symbols.symbols[source_id.id]
+        source.kind == SymbolKind.Function and source.name == "None" and (source.defining_module ?? "") == ""
+
+    me mir_named_default_is_admitted_v1(callee: text, expression: HirExpr) -> bool:
+        """Omitted named-call default the bootstrap lane may materialize without
+        a declaration repository: a closed literal, or the built-in `None`
+        (bug mir_named_default_none_stage2_2026-11-29). `None` is proven
+        against the table that owns the default -- the provider's resident
+        symbols for a cross-module callee, this module's for a local one --
+        which is the table bind_resident_default_global_v1 relocates from.
+        Admission here and relocation there accept the same set of `None`
+        spellings."""
+        if self.mir_hir_expr_is_admitted_literal_default_v1(expression):
+            return true
+        var source_id = SymbolId(id: -1)
+        match expression.kind:
+            case HirExprKind.NamedVar(named_id, name):
+                if name != "None": return false
+                # A symbol-less `None` names nothing but the built-in:
+                # bind_resident_default_expr_v1 passes it through unchanged.
+                if named_id.id < 0: return true
+                source_id = named_id
+            case HirExprKind.Var(var_id):
+                source_id = var_id
+            case _:
+                return false
+        if source_id.id < 0:
+            return false
+        val owner = bootstrap_fn_param_default_owner(callee)
+        if owner == "" or owner == mir_layout_canonical_module_name(self.current_module_id):
+            return self.mir_default_symbol_is_builtin_none_v1(self.symbols, source_id)
+        val optional_symbols = bootstrap_default_provider_symbols(owner)
+        if optional_symbols == None:
+            return false
+        val provider_symbols: SymbolTable = optional_symbols.unwrap()
+        self.mir_default_symbol_is_builtin_none_v1(provider_symbols, source_id)
+
     me bind_resident_default_global_v1(callee: text, expression: HirExpr) -> HirExpr:
         val owner = bootstrap_fn_param_default_owner(callee)
         if owner == "" or owner == mir_layout_canonical_module_name(self.current_module_id):

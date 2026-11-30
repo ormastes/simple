@@ -25,7 +25,8 @@ use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
 use app.cli.native_build_producer_binding.{bootstrap_native_build_producer_binding}
 use app.cli.bootstrap_native_worker_runtime.{native_build_select_worker_runtime, native_build_worker_preflight_code}
 use app.io.file_ops.{path_absolute, file_size_raw}
-use app.compiler_entrypoint.source_authority.{compiler_source_authority_acquire_v1,
+use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1,
+    compiler_source_authority_acquire_v1,
     compiler_source_authority_publish_v1, compiler_source_authority_clear_v1,
     compiler_source_authority_open_published_v1,
     compiler_source_authority_selected_scope_v1}
@@ -100,15 +101,16 @@ use std.nogc_sync_mut.io.host_capacity.{host_capacity_probe_v1, host_capacity_id
 use compiler.driver.cache.cache_root.{machine_cache_root}
 use compiler.driver.driver_build.native_cache_lease.{NativeCacheLease, native_cache_build_root,
     native_cache_lease_begin, native_cache_lease_end, native_cache_sweep_with_lease}
-use std.nogc_sync_mut.io.disk_bound.{disk_bound_cap_bytes, disk_bound_keep_newest_prefix_dirs}
+use std.nogc_sync_mut.io.disk_bound.{disk_bound_cap_bytes, disk_bound_keep_newest_prefix_dirs, disk_bound_build_epoch_latch}
 use compiler.driver.compile_failure_policy.{compile_fail_fast_requested}
 use compiler.driver.driver_hir_worker_surface_v1.{parse_shard_skeleton_env_v1}
 use compiler.driver.driver_log_helpers.{build_trace_enabled, log_build_trace,
     build_trace_list, build_trace_detail}
 use compiler.driver.driver_tldr_import_route_v1.{tldr_imports_enabled_v1, tldr_closure_walk_check_v1}
-use app.cli.native_build_hir_warmup_outcome.{mir_shard_pool_parallel_v1}
+use app.cli.native_build_hir_warmup_outcome.{mir_shard_pool_parallel_v1, native_build_mir_fork_root_plan_v1}
 use app.cli.native_build_streaming_request_owner.{native_build_streaming_surfaces}
 use compiler.driver.driver_hir_recovery.{hir_shard_recovery_can_replace, hir_shard_recovery_unclaimed_count, hir_shard_aggregate_exit, hir_shard_recovery_seal, hir_shard_reap_state_v1, hir_shard_reap_deadline_hit_v1, hir_shard_reap_deadline_rearm_v1, hir_shard_recovery_owner_tree_progress_v1, hir_shard_recovery_failure_count, hir_shard_recovery_finished, hir_shard_recovery_block, hir_shard_recovery_blocked, hir_shard_recovery_reap_blocks_ledger_v1, hir_shard_recovery_blocked_reason_v1}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_worker_tail_drained_v1}
 use compiler.driver.driver_hir_recovery.{hir_shard_recovery_close_inventory,
     hir_shard_recovery_failed_rows_v1, hir_shard_recovery_replacements_dispatchable}
 use compiler.driver.driver_build.go_to_end_trial_link_v1.{go_to_end_trial_from_inputs_v1,
@@ -120,7 +122,7 @@ use compiler.driver.driver_build.native_mir_shard.{native_mir_shard_outcome_v1,
     native_mir_shard_run_key_selection_v1, native_mir_shard_resume_full_pass_line_v1,
     native_cache_scope_start_retention_due_v1, native_cache_scope_start_retention_v1,
     NATIVE_CACHE_SCOPE_RETENTION_DONE_ENV_V1}
-use std.nogc_sync_mut.io.disk_bound.{disk_bound_cap_bytes, disk_bound_keep_newest_prefix_dirs}
+use std.nogc_sync_mut.io.disk_bound.{disk_bound_cap_bytes, disk_bound_keep_newest_prefix_dirs, disk_bound_build_epoch_latch}
 use compiler.driver.driver_build.incremental.{native_build_compiler_identity, native_build_cache_lane}
 use compiler.driver.cache.native_build_environment_identity.{native_build_module_environment_fingerprint_v1}
 use compiler.core.cfg_platform.{cfg_guard_context_identity_v1}
@@ -137,7 +139,7 @@ use compiler.driver.driver_build.native_file_worker_v1.{NATIVE_FILE_WORKERS_ENV_
     NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1, file_worker_module_scoped_selected_v1,
     native_file_worker_serial_low_memory_admitted_v1,
     native_file_worker_single_unit_low_memory_admitted_from_env_v1,
-    NativeFileUnitInvokerV1, NATIVE_FILE_WORKER_UNIT_ENV_V1,
+    CompileInvoker, NATIVE_FILE_WORKER_UNIT_ENV_V1,
     NATIVE_FILE_UNIT_TLDR_ROOT_ENV_V1, native_file_unit_spawn_tldr_root_v1}
 use compiler.driver.driver_hir_recovery.{hir_shard_recovery_complete, HIR_SHARD_FORK_OWNER_MARK_V1,
     hir_shard_recovery_crashed_rows_v1}
@@ -1683,6 +1685,10 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                     next_pending = pending.len()
             else:
                 done = done + 1
+                if label == "file-worker" and failed_workers == 0 and
+                        hir_shard_recovery_worker_tail_drained_v1(queue_dir, pids.len(),
+                            pending.len() - next_pending, progress):
+                    next_pending = pending.len()
             if fail_fast and failed_workers > 0:
                 # Start cancellation for every retained owner before waiting;
                 # no per-owner restart of the overall retirement budget.
@@ -1948,16 +1954,14 @@ fn run_mir_shards(args: [text], parallel: i64, simple_bin: text, timeout_ms: i64
         eprint "[mir-shard] cannot establish invocation ledger"
         # No worker ran: nothing claimed, nothing left running.
         return (native_mir_shard_outcome_v1(1, 0, 0, true), "")
-    var count = native_build_mir_shard_count(parallel)
     # EXPERIMENTAL SIMPLE_MIR_FORK_WORKERS=N: spawn ONE root shard worker; it
     # forks N copy-on-write MIR children after HIR lowering
     # (compiler/80.driver/driver_build/native_mir_fork_v1.spl). K roots would
     # each fork N children and each hold a full HIR+MIR heap.
-    var run_parallel = parallel
     val fork_workers = native_mir_fork_workers_of_v1(env_get("SIMPLE_MIR_FORK_WORKERS") ?? "")
+    val (count, run_parallel) = native_build_mir_fork_root_plan_v1(
+        native_build_mir_shard_count(parallel), parallel, fork_workers)
     if fork_workers > 0:
-        count = 1
-        run_parallel = 1
         print "[mir-shard] fork_workers={fork_workers} (experimental): one root worker"
     val (resume_code, spawn_limit) = run_mir_shards_resume_v1(args, queue_dir, count, fork_workers)
     if resume_code == "fail":
@@ -2176,10 +2180,16 @@ pub fn native_build_focused_capsule_shards_v1(base: [text], args: [text], allow_
         elif pool_parallel > 0:
             val mir_queue = shard_ledger_queue_dir(args, "mir-queue", "mir-shard")
             if mir_queue != "":
-                val count = native_build_mir_shard_count(pool_parallel)
-                print "[capsule-shard] mir shards={count} parallel={pool_parallel} ledger={mir_queue}"
+                # SIMPLE_MIR_FORK_WORKERS=N applies here as on the classic
+                # route (run_mir_shards): one root worker, which forks.
+                val capsule_fork_workers = native_mir_fork_workers_of_v1(env_get("SIMPLE_MIR_FORK_WORKERS") ?? "")
+                val (capsule_count, capsule_parallel) = native_build_mir_fork_root_plan_v1(
+                    native_build_mir_shard_count(pool_parallel), pool_parallel, capsule_fork_workers)
+                if capsule_fork_workers > 0:
+                    print "[capsule-shard] fork_workers={capsule_fork_workers} (experimental): one root worker"
+                print "[capsule-shard] mir shards={capsule_count} parallel={capsule_parallel} ledger={mir_queue}"
                 val mir_run = run_ledger_shards("mir-shard", "--mir-shard", "SIMPLE_MIR_SHARD_QUEUE",
-                    "SIMPLE_MIR_SHARD_OWNER", base, mir_queue, args, count, pool_parallel,
+                    "SIMPLE_MIR_SHARD_OWNER", base, mir_queue, args, capsule_count, capsule_parallel,
                     simple_bin, timeout_ms)
                 val ledger_outcome = native_build_mir_outcome_after_hir_failures_v1(
                     native_mir_shard_outcome_after_hir_errors_v1(
@@ -2660,6 +2670,10 @@ pub fn native_build_memory_gate_applies_v1(worker: text, shard_child: bool, grou
 # its workers write scopes into; see the bug record for the lanes left out.
 # doc/08_tracking/bug/native_cache_scope_evicted_during_long_build_2026-11-24.md
 pub fn native_build_cache_scope_retention_at_start_v1(args: [text], lease: NativeCacheLease):
+    # Every process of one build shares the top-level launch's start second:
+    # cache sweeps keep what the build wrote or used since then (disk_bound.spl).
+    # Before the role gate on purpose; a child keeps the epoch it inherited.
+    val _cache_epoch = disk_bound_build_epoch_latch()
     if not native_cache_scope_start_retention_due_v1(
             env_get("SIMPLE_MIR_SHARD") ?? "", env_get("SIMPLE_HIR_SHARD") ?? "",
             env_get("SIMPLE_PARSE_SHARD") ?? "", env_get("SIMPLE_MIR_SHARD_LINK") ?? "",
@@ -2807,6 +2821,7 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     if request.refresh and not compiler_source_authority_clear_v1():
         eprint "SCV-E-ADMISSION: snapshot-authority-env-clear-failed"
         return 1
+    var coordinator_authority: CompilerSourceAuthorityV1? = None
     if request.refresh or (env_get("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "") == "":
         val scv_root = compile_source_inventory_plain_checkout_v1(path_absolute("."))
         val source_roots = native_build_authority_source_roots_v1(args, scv_root)
@@ -2829,6 +2844,7 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
         if not compiler_source_authority_publish_v1(authority):
             eprint "SCV-E-ADMISSION: snapshot-authority-env-publish-failed"
             return 1
+        coordinator_authority = Some(authority)
     var worker_args = ["run", "src/app/cli/native_build_worker.spl"]
     if build_trace_enabled():
         log_build_trace("coordinator:worker:select bin={simple_bin} compiled_route={compiled_bootstrap_route} output={output_path_arg(args)} timeout_ms={native_build_timeout_ms(args)}")
@@ -2889,7 +2905,7 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
             output_path: "", args: [], closure_count: 0)
     else:
         native_build_warm_receipt_prepare(
-            args, simple_bin, policy.handoff.cache_identity)
+            args, simple_bin, policy.handoff.cache_identity, coordinator_authority)
     if warm_receipt.hit:
         if native_build_warm_artifact_restore(warm_receipt):
             print "[native-build-warm] exact final artifact restored; worker skipped"
@@ -3693,7 +3709,7 @@ pub fn run_native_build_entry_v1(raw_args: [text]) -> i64:
 fn main() -> i64:
     run_native_build_entry_v1(native_build_entry_args())
 
-# Process invoker for one per-file compile unit (NativeFileUnitInvokerV1): the
+# Process invoker for one per-file compile unit (CompileInvoker): the
 # unit runs as ONE child -- `--hir-shard` plus the MIR shard role and
 # SIMPLE_FILE_WORKER_UNIT=1 -- that picks its batch, lowers its HIR, then
 # lowers MIR and emits its objects in the same process.
@@ -3705,7 +3721,7 @@ struct NativeFileUnitProcessInvokerV1:
     mir_queue: text
     batch: i64
 
-impl NativeFileUnitInvokerV1 for NativeFileUnitProcessInvokerV1:
+impl CompileInvoker for NativeFileUnitProcessInvokerV1:
     fn run_unit(hir_owner: text, mir_owner: text) -> i64:
         val old_file_workers = native_build_env_saved_v1("SIMPLE_NATIVE_FILE_WORKERS")
         val unit_pool_workers = native_file_worker_plan_batch_v1("", self.spec, []).worker_count

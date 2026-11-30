@@ -1,0 +1,299 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# design: container plan P8 (owner decision 2026-11-29, option b) -- function cold-attribute record
+
+# @tag: unit, compiler, hir, mir
+
+# Function cold-attribute record (FunctionColdAttrsV1)
+#
+# HirFunction and MirFunction keep @export("C"), the @driver/@native_lib
+# manifest, VHDL hardware metadata and the verification contract in ONE
+# optional field `cold`. It is None for an ordinary function. Readers see the
+# shared absent default when an attribute is missing; presence is reported
+# separately by `cold_has_*_v1`. The record survives HIR blob encode/decode
+# and HIR -> MIR lowering (MIR drops export_attr: it carries the export as
+# is_export_c/export_name scalars).
+
+use std.spec.{describe, expect, it, step}
+use compiler.common.attributes.{ExportAttr, DriverManifestAttr,
+    DriverManifestAttrKind, VhdlHardwareMetadata, vhdl_hardware_metadata_default}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_definitions.{FunctionColdAttrsV1, HirContractBlock,
+    HirContractOutcome, HirFunction}
+use compiler.hir.hir_codec.{hir_module_encode, hir_module_decode}
+use compiler.mir.mir.*
+use compiler.hir.hir_types.{HirModule, SymbolTable}
+use compiler.semantics.resolve.{MethodResolver}
+use compiler.types.type_infer.typed_module_owner_v1.{hm_infer_owned_typed_module_v1, HmTypedModuleLimitsV1}
+use compiler.hir.function_cold_attrs_v1.{function_cold_attrs_v1,
+    cold_hir_vhdl_metadata_v1, cold_has_export_attr_v1, cold_export_attr_v1,
+    cold_has_driver_manifest_attr_v1, cold_driver_manifest_attr_v1,
+    cold_has_vhdl_metadata_v1, cold_vhdl_metadata_v1,
+    cold_verification_contract_v1, cold_with_export_attr_v1,
+    cold_with_driver_manifest_attr_v1, cold_with_vhdl_metadata_v1,
+    cold_with_verification_contract_v1, cold_for_mir_v1}
+
+fn export_c(name: text) -> ExportAttr:
+    ExportAttr(is_export_c: true, export_name: name)
+
+fn driver(version: text) -> DriverManifestAttr:
+    DriverManifestAttr(kind: DriverManifestAttrKind.Driver, driver_class: 3,
+        vendor: 4660, device_ids: [22136], version: version, abi: "")
+
+fn hardware() -> VhdlHardwareMetadata:
+    var meta = vhdl_hardware_metadata_default()
+    meta.is_hardware = true
+    meta
+
+fn contract(proof: text) -> HirContractBlock:
+    HirContractBlock(clauses: [], proof_uses: proof, outcome: HirContractOutcome.Plain)
+
+fn all_four() -> FunctionColdAttrsV1?:
+    function_cold_attrs_v1(Some(export_c("e")), Some(driver("1.0")),
+        Some(hardware()), Some(contract("p")))
+
+fn fixture() -> text:
+    var src = "@export(\"C\", name: \"p8_named\")\nfn p8_exported(a: i64) -> i64:\n    a + 1\n"
+    src = src + "@hardware\n@clocked(clk, reset_n)\nfn p8_hw(a: i64) -> i64:\n    a + 1\n"
+    src = src + "@clocked(clk2, none)\nfn p8_clock_only(a: i64) -> i64:\n    a\n"
+    src = src + "fn p8_contract(x: i64) -> i64:\n    in:\n        x >= 0\n    x + 1\n"
+    src + "fn p8_plain(v: i64) -> i64:\n    v\n"
+
+fn by_name(fns: [HirFunction], name: text) -> HirFunction?:
+    for f in fns:
+        if f.name == name: return Some(f)
+    None
+
+fn typed_fixture(source: text) -> HirModule:
+    val parsed = parse_full_frontend(source, "src/typed.spl", "typed", Logger(level: 0))
+    var lowering = HirLowering.with_filename("src/typed.spl")
+    lowering.use_explicit_semantic_policy()
+    lowering.lower_module(parsed)
+
+fn typed_limits() -> HmTypedModuleLimitsV1:
+    HmTypedModuleLimitsV1(max_functions: 64, max_nodes: 4096, max_depth: 32, max_work: 1000000)
+
+describe "FunctionColdAttrsV1":
+    it "builds None when every attribute is absent":
+        step("An ordinary function carries no cold record at all")
+        expect(function_cold_attrs_v1(None, None, None, None).is_none()).to_equal(true)
+        expect(cold_has_export_attr_v1(None)).to_equal(false)
+        expect(cold_has_driver_manifest_attr_v1(None)).to_equal(false)
+        expect(cold_has_vhdl_metadata_v1(None)).to_equal(false)
+        expect(cold_verification_contract_v1(None).is_none()).to_equal(true)
+
+    it "builds Some when any single attribute is present":
+        step("Each attribute alone makes the record present and only that attribute reads as present")
+        val e = function_cold_attrs_v1(Some(export_c("x")), None, None, None)
+        expect(cold_has_export_attr_v1(e)).to_equal(true)
+        expect(cold_has_driver_manifest_attr_v1(e)).to_equal(false)
+        val d = function_cold_attrs_v1(None, Some(driver("2")), None, None)
+        expect(cold_has_driver_manifest_attr_v1(d)).to_equal(true)
+        expect(cold_has_vhdl_metadata_v1(d)).to_equal(false)
+        val v = function_cold_attrs_v1(None, None, Some(hardware()), None)
+        expect(cold_has_vhdl_metadata_v1(v)).to_equal(true)
+        expect(cold_has_export_attr_v1(v)).to_equal(false)
+        val c = function_cold_attrs_v1(None, None, None, Some(contract("q")))
+        expect(cold_verification_contract_v1(c).is_some()).to_equal(true)
+        expect(cold_has_vhdl_metadata_v1(c)).to_equal(false)
+
+    it "reads present values and absent defaults":
+        step("Present attributes read back exactly; absent ones read as the shared default")
+        val full = all_four()
+        expect(cold_export_attr_v1(full).export_name).to_equal("e")
+        expect(cold_driver_manifest_attr_v1(full).version).to_equal("1.0")
+        expect(cold_driver_manifest_attr_v1(full).device_ids.len()).to_equal(1)
+        expect(cold_vhdl_metadata_v1(full).is_hardware).to_equal(true)
+        val kept = cold_verification_contract_v1(full) ?? contract("missing")
+        expect(kept.proof_uses).to_equal("p")
+        val only_contract = function_cold_attrs_v1(None, None, None, Some(contract("q")))
+        for cold in [only_contract, None]:
+            expect(cold_export_attr_v1(cold).is_export_c).to_equal(false)
+            expect(cold_export_attr_v1(cold).export_name).to_equal("")
+            expect(cold_driver_manifest_attr_v1(cold).version).to_equal("")
+            expect(cold_vhdl_metadata_v1(cold).is_hardware).to_equal(false)
+        expect(cold_verification_contract_v1(
+            function_cold_attrs_v1(Some(export_c("e")), None, None, None)).is_none()).to_equal(true)
+
+    it "applies the HIR VHDL presence rule":
+        step("VHDL metadata is present exactly when it marks the function @hardware")
+        expect(cold_hir_vhdl_metadata_v1(hardware()).is_some()).to_equal(true)
+        expect(cold_hir_vhdl_metadata_v1(vhdl_hardware_metadata_default()).is_none()).to_equal(true)
+
+    it "replaces one attribute and keeps the others":
+        step("cold_with_* on a present record changes only its own attribute")
+        val full = all_four()
+        val e = cold_with_export_attr_v1(full, Some(export_c("f")))
+        expect(cold_export_attr_v1(e).export_name).to_equal("f")
+        expect(cold_driver_manifest_attr_v1(e).version).to_equal("1.0")
+        val d = cold_with_driver_manifest_attr_v1(full, Some(driver("3")))
+        expect(cold_driver_manifest_attr_v1(d).version).to_equal("3")
+        expect(cold_export_attr_v1(d).export_name).to_equal("e")
+        val v = cold_with_vhdl_metadata_v1(full, None)
+        expect(cold_has_vhdl_metadata_v1(v)).to_equal(false)
+        expect(cold_has_export_attr_v1(v)).to_equal(true)
+        val c = cold_with_verification_contract_v1(full, Some(contract("r")))
+        val got = cold_verification_contract_v1(c) ?? contract("missing")
+        expect(got.proof_uses).to_equal("r")
+        expect(cold_has_vhdl_metadata_v1(c)).to_equal(true)
+
+    it "creates a record from None and renormalises a cleared record to None":
+        step("cold_with_* on None creates the record; clearing the last attribute removes it")
+        expect(cold_has_export_attr_v1(cold_with_export_attr_v1(None, Some(export_c("a"))))).to_equal(true)
+        expect(cold_has_driver_manifest_attr_v1(cold_with_driver_manifest_attr_v1(None, Some(driver("1"))))).to_equal(true)
+        expect(cold_has_vhdl_metadata_v1(cold_with_vhdl_metadata_v1(None, Some(hardware())))).to_equal(true)
+        expect(cold_verification_contract_v1(cold_with_verification_contract_v1(None, Some(contract("s")))).is_some()).to_equal(true)
+        val only_export = function_cold_attrs_v1(Some(export_c("a")), None, None, None)
+        expect(cold_with_export_attr_v1(only_export, None).is_none()).to_equal(true)
+        expect(cold_with_driver_manifest_attr_v1(None, None).is_none()).to_equal(true)
+        expect(cold_with_vhdl_metadata_v1(None, None).is_none()).to_equal(true)
+        expect(cold_with_verification_contract_v1(None, None).is_none()).to_equal(true)
+
+    it "projects to MIR without export_attr":
+        step("The MIR projection drops export and is None when nothing else remains")
+        val mir = cold_for_mir_v1(all_four())
+        expect(cold_has_export_attr_v1(mir)).to_equal(false)
+        expect(cold_has_driver_manifest_attr_v1(mir)).to_equal(true)
+        expect(cold_has_vhdl_metadata_v1(mir)).to_equal(true)
+        expect(cold_verification_contract_v1(mir).is_some()).to_equal(true)
+        expect(cold_for_mir_v1(function_cold_attrs_v1(Some(export_c("e")), None, None, None)).is_none()).to_equal(true)
+        expect(cold_for_mir_v1(None).is_none()).to_equal(true)
+
+    it "survives lowering, HIR blob encode/decode and HIR -> MIR with value and presence parity":
+        step("Lower a fixture with an export, a @hardware fn, a @clocked-only fn, a contract fn and a plain fn")
+        val filename = "p8_cold_fixture.spl"
+        val module = parse_full_frontend(fixture(), filename, filename, Logger(level: 0))
+        var lowering = HirLowering.with_filename(filename)
+        val hir = lowering.lower_module(module)
+        val fns = hir.functions.values()
+        val plain = by_name(fns, "p8_plain") ?? fns[0]
+        expect(plain.cold.is_none()).to_equal(true)
+        val clock_only = by_name(fns, "p8_clock_only") ?? fns[0]
+        expect(clock_only.cold.is_none()).to_equal(true)
+        val exported = by_name(fns, "p8_exported") ?? fns[0]
+        expect(cold_export_attr_v1(exported.cold).export_name).to_equal("p8_named")
+        val hw = by_name(fns, "p8_hw") ?? fns[0]
+        expect(cold_has_vhdl_metadata_v1(hw.cold)).to_equal(true)
+        expect(cold_vhdl_metadata_v1(hw.cold).clocked.clock_signal).to_equal("clk")
+        val with_contract = by_name(fns, "p8_contract") ?? fns[0]
+        expect(cold_verification_contract_v1(with_contract.cold).is_some()).to_equal(true)
+        step("Encode and decode the HIR blob; every function keeps its cold presence and values")
+        val back = hir_module_decode(hir_module_encode(hir))
+        expect(back.is_some()).to_equal(true)
+        if val decoded = back:
+            val dfns = decoded.functions.values()
+            for name in ["p8_plain", "p8_clock_only", "p8_exported", "p8_hw", "p8_contract"]:
+                val before = by_name(fns, name) ?? fns[0]
+                val after = by_name(dfns, name) ?? dfns[0]
+                expect(after.cold.is_some()).to_equal(before.cold.is_some())
+                expect(cold_has_export_attr_v1(after.cold)).to_equal(cold_has_export_attr_v1(before.cold))
+                expect(cold_export_attr_v1(after.cold).export_name).to_equal(cold_export_attr_v1(before.cold).export_name)
+                expect(cold_has_vhdl_metadata_v1(after.cold)).to_equal(cold_has_vhdl_metadata_v1(before.cold))
+                expect(cold_vhdl_metadata_v1(after.cold).clocked.clock_signal).to_equal(cold_vhdl_metadata_v1(before.cold).clocked.clock_signal)
+                expect(cold_verification_contract_v1(after.cold).is_some()).to_equal(cold_verification_contract_v1(before.cold).is_some())
+        step("Lower to MIR; export moves to scalars, VHDL and contract stay in the record")
+        var mir_lowering = MirLowering.new(hir.symbols)
+        val mir = mir_lowering.lower_module(hir)
+        var seen = 0
+        for f in mir.functions.values():
+            expect(cold_has_export_attr_v1(f.cold)).to_equal(false)
+            if f.name.ends_with("p8_hw"):
+                seen = seen + 1
+                expect(cold_vhdl_metadata_v1(f.cold).clocked.clock_signal).to_equal("clk")
+            if f.name.ends_with("p8_contract"):
+                seen = seen + 1
+                expect(cold_verification_contract_v1(f.cold).is_some()).to_equal(true)
+            if f.name.ends_with("p8_plain"):
+                seen = seen + 1
+                expect(f.cold.is_none()).to_equal(true)
+            if f.name == "p8_exported":
+                seen = seen + 1
+                expect(f.is_export_c).to_equal(true)
+                expect(f.export_name).to_equal("p8_named")
+        expect(seen).to_equal(4)
+
+    it "carries a driver manifest through HIR blob encode/decode and HIR -> MIR":
+        step("Source @driver does not attach on this frontend path (same on base), so attach it to a lowered function")
+        val filename = "p8_cold_driver_fixture.spl"
+        val module = parse_full_frontend("fn p8_drv(a: i64) -> i64:\n    a\n", filename, filename, Logger(level: 0))
+        var lowering = HirLowering.with_filename(filename)
+        var hir = lowering.lower_module(module)
+        for key in hir.functions.keys():
+            var f = hir.functions[key]
+            f.cold = cold_with_driver_manifest_attr_v1(f.cold, Some(driver("7.1")))
+            hir.functions[key] = f
+        step("Encode and decode: the driver manifest keeps presence and every value")
+        val back = hir_module_decode(hir_module_encode(hir))
+        expect(back.is_some()).to_equal(true)
+        if val decoded = back:
+            for f in decoded.functions.values():
+                expect(cold_has_driver_manifest_attr_v1(f.cold)).to_equal(true)
+                val got = cold_driver_manifest_attr_v1(f.cold)
+                expect(got.version).to_equal("7.1")
+                expect(got.vendor).to_equal(4660)
+                expect(got.driver_class).to_equal(3)
+                expect(got.device_ids).to_equal([22136])
+                expect(cold_has_export_attr_v1(f.cold)).to_equal(false)
+        step("Lower to MIR: the manifest survives the MIR projection")
+        var mir_lowering = MirLowering.new(hir.symbols)
+        val mir = mir_lowering.lower_module(hir)
+        var drivers = 0
+        for f in mir.functions.values():
+            if cold_has_driver_manifest_attr_v1(f.cold):
+                drivers = drivers + 1
+                expect(cold_driver_manifest_attr_v1(f.cold).version).to_equal("7.1")
+        expect(drivers >= 1).to_equal(true)
+
+    it "keeps attribute presence through semantic resolution":
+        step("MethodResolver.resolve_function rebuilds the function and re-attaches the whole cold record")
+        val filename = "p8_cold_resolve_fixture.spl"
+        val module = parse_full_frontend(fixture(), filename, filename, Logger(level: 0))
+        var lowering = HirLowering.with_filename(filename)
+        val hir = lowering.lower_module(module)
+        val fns = hir.functions.values()
+        var resolver = MethodResolver.new(SymbolTable.new())
+        val exported = resolver.resolve_function(by_name(fns, "p8_exported") ?? fns[0])
+        expect(cold_has_export_attr_v1(exported.cold)).to_equal(true)
+        expect(cold_export_attr_v1(exported.cold).export_name).to_equal("p8_named")
+        val hw = resolver.resolve_function(by_name(fns, "p8_hw") ?? fns[0])
+        expect(cold_has_vhdl_metadata_v1(hw.cold)).to_equal(true)
+        val with_contract = resolver.resolve_function(by_name(fns, "p8_contract") ?? fns[0])
+        expect(cold_verification_contract_v1(with_contract.cold).is_some()).to_equal(true)
+        var with_driver = by_name(fns, "p8_plain") ?? fns[0]
+        with_driver.cold = cold_with_driver_manifest_attr_v1(with_driver.cold, Some(driver("5.5")))
+        val resolved_driver = resolver.resolve_function(with_driver)
+        expect(cold_driver_manifest_attr_v1(resolved_driver.cold).version).to_equal("5.5")
+        val plain = resolver.resolve_function(by_name(fns, "p8_plain") ?? fns[0])
+        expect(plain.cold.is_none()).to_equal(true)
+
+    it "admits a plain function to the typed-module owner fresh and decoded, and rejects each cold attribute":
+        step("A decoded plain function has cold None, exactly like the fresh one, so both are admitted")
+        val module = typed_fixture("fn answer() -> i64:\n    42\n")
+        expect(hm_infer_owned_typed_module_v1(module, typed_limits()).is_ok()).to_equal(true)
+        val back = hir_module_decode(hir_module_encode(module))
+        expect(back.is_some()).to_equal(true)
+        if val decoded = back:
+            expect(hm_infer_owned_typed_module_v1(decoded, typed_limits()).is_ok()).to_equal(true)
+        step("Any present cold attribute is refused before inference")
+        val records = [function_cold_attrs_v1(Some(export_c("e")), None, None, None),
+            function_cold_attrs_v1(None, Some(driver("1")), None, None),
+            function_cold_attrs_v1(None, None, Some(hardware()), None),
+            function_cold_attrs_v1(None, None, None, Some(contract("c")))]
+        for cold in records:
+            var marked = module
+            for key in marked.functions.keys():
+                var f = marked.functions[key]
+                f.cold = cold
+                marked.functions[key] = f
+            val refusal = match hm_infer_owned_typed_module_v1(marked, typed_limits()):
+                case Ok(_): "admitted"
+                case Err(reason): reason
+            expect(refusal).to_equal("hm-typed-function-profile")
+        step("A source @export function is refused fresh and after decode")
+        val exported = typed_fixture("@export(\"C\")\nfn answer() -> i64:\n    42\n")
+        expect(hm_infer_owned_typed_module_v1(exported, typed_limits()).is_ok()).to_equal(false)
+        if val decoded_export = hir_module_decode(hir_module_encode(exported)):
+            expect(hm_infer_owned_typed_module_v1(decoded_export, typed_limits()).is_ok()).to_equal(false)

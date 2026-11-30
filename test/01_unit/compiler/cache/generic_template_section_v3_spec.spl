@@ -81,11 +81,12 @@ fn span(a: i64, b: i64) -> GenericNeedSpanV1:
     GenericNeedSpanV1(start: GenericSourceOffsetV1(value: a), end: GenericSourceOffsetV1(value: b))
 
 fn need(callee: text, keys: [text], a: i64, cause: text) -> GenericOpenNeedV1:
-    GenericOpenNeedV1(callee_template_id: callee, arg_keys: keys, span: span(a, a + 4), cause: cause)
+    GenericOpenNeedV1(callee_template_id: callee, callee_module: "pkg", callee_symbol: "pkg.Vec",
+        arg_keys: keys, span: span(a, a + 4), cause: cause, admission: GenericNeedAdmissionV1.Safe)
 
 # The argument key that mentions the first binder of `entry`.
 fn binder_key(entry: GenericTemplateEntryV1) -> text:
-    "v" + entry.params[0].binder_id
+    "v{entry.params[0].binder_id.byte_len()}:" + entry.params[0].binder_id
 
 fn one_need_rows(entry: GenericTemplateEntryV1) -> [GenericOpenNeedV1]:
     [need("sha256:lst", [binder_key(entry)], 10, "field")]
@@ -132,6 +133,9 @@ fn filler_of(length: i64) -> text:
         s = s + s
     s.substring(0, length)
 
+# Box whose one need takes a constant key named by `name_len` filler bytes.
+fn long_need_entry(name_len: i64) -> GenericTemplateEntryV1:
+    filled(box_template(), [need("sha256:lst", ["c{name_len}:" + filler_of(name_len)], 1, "call")])
 
 # Decoder verdict as one string: the error text, or "ACCEPTED".
 fn v3_refusal(wire: text) -> text:
@@ -479,7 +483,7 @@ describe "template section v3 with open needs (plan S3-F1)":
                 step("replace the slot of a valid wire by an unknown state and re-seal")
                 val entry = box_template()
                 val values = sealed_values(wire_of([filled(entry, one_need_rows(entry))]))
-                val wire = reseal([values[0], values[1], generic_need_frames_v1(["later"])])
+                val wire = reseal([values[0], values[1], generic_need_frames_v1([GENERIC_OPEN_NEEDS_SCHEMA_V2, "later"])])
                 expect(v3_refusal(wire)).to_equal("open needs of " + entry.symbol_id + ": unknown open-needs state 'later'")
 
             it "refuses a slot that is valid but not in canonical form":
@@ -487,9 +491,9 @@ describe "template section v3 with open needs (plan S3-F1)":
                 step("write two rows in reverse order into the slot and re-seal")
                 val entry = box_template()
                 val values = sealed_values(wire_of([entry]))
-                val z = generic_need_frames_v1(["z", "1", "2", "call", generic_need_frames_v1(["k"])])
-                val a = generic_need_frames_v1(["a", "1", "2", "call", generic_need_frames_v1(["k"])])
-                val wire = reseal([values[0], values[1], generic_need_frames_v1(["filled", z, a])])
+                val z = generic_need_frames_v1(["z", "pkg", "pkg.Vec", "1", "2", "call", "safe", generic_need_frames_v1(["c1:k"])])
+                val a = generic_need_frames_v1(["a", "pkg", "pkg.Vec", "1", "2", "call", "safe", generic_need_frames_v1(["c1:k"])])
+                val wire = reseal([values[0], values[1], generic_need_frames_v1([GENERIC_OPEN_NEEDS_SCHEMA_V2, "filled", z, a])])
                 expect(v3_refusal(wire)).to_equal("open needs of " + entry.symbol_id + ": open-needs slot is not in canonical form")
 
         context "a valid wire":
@@ -517,13 +521,29 @@ describe "template section v3 with open needs (plan S3-F1)":
 
         it "refuses to encode a section whose sealed frames exceed the bound":
             # @capture(exec): the error text of encoding one entry with a single need whose key is longer than the bound
-            step("fill one entry with a need whose argument key is bound + 1 bytes long")
+            step("fill one entry with a need whose type key names a constant of bound + 1 bytes")
             val entry = box_template()
             var big = entry
-            big.open_needs = GenericOpenNeedsSlotV1.Filled(rows: [need("sha256:lst", [filler_of(V3_BOUND_BYTES + 1)], 1, "call")])
+            big.open_needs = GenericOpenNeedsSlotV1.Filled(rows: [need("sha256:lst", ["c{V3_BOUND_BYTES + 1}:" + filler_of(V3_BOUND_BYTES + 1)], 1, "call")])
             val r = generic_template_section_encode_v3(section_of([big]))
             expect(r.is_err()).to_equal(true)
             expect(r.unwrap_err()).to_equal("v3 byte bound exceeded")
+
+        it "bounds the whole wire, seal included: exactly the bound round-trips, one byte more is refused by encoder and seal":
+            # @capture(exec): wire length at the bound, its decode, and the encoder and seal errors one byte past it
+            step("measure the fixed overhead of a one-need section around a long constant key")
+            # oracle: every length header of a name between 10^7 bytes and the 16 MiB bound has 8 digits, so wire length = name length + a constant
+            val ten_million = 10000000
+            val overhead = generic_template_section_encode_v3(section_of([long_need_entry(ten_million)])).unwrap().byte_len() - ten_million
+            step("a name length that makes the wire exactly the bound encodes and decodes")
+            val at_bound = generic_template_section_encode_v3(section_of([long_need_entry(V3_BOUND_BYTES - overhead)])).unwrap()
+            expect(at_bound.byte_len()).to_equal(V3_BOUND_BYTES)
+            expect(v3_refusal(at_bound)).to_equal("ACCEPTED")
+            step("one name byte more: the body alone is under the bound, but seal plus body is not")
+            # oracle: the body is the wire minus the 67-byte seal frame
+            val over = section_of([long_need_entry(V3_BOUND_BYTES - overhead + 1)])
+            expect(generic_template_section_encode_v3(over).unwrap_err()).to_equal("v3 byte bound exceeded")
+            expect(generic_template_section_seal_v3(over).unwrap_err()).to_equal("v3 byte bound exceeded")
 
     context "Readers of older schemas given v3 bytes":
         it "makes the v1 reader fail closed on a v3 wire":
@@ -570,3 +590,13 @@ describe "template section v3 with open needs (plan S3-F1)":
             val r = generic_template_section_seal_v3(bad)
             expect(r.is_err()).to_equal(true)
             expect(r.unwrap_err()).to_equal("invalid v2 section seal")
+
+    context "Open needs in an older slot schema":
+        it "refuses a v3 section whose slot is in the v1 slot schema and names the symbol":
+            # @capture(exec): the v3 decoder error text for a re-sealed wire whose slot starts with its state
+            step("replace the slot of a valid wire by a v1 slot of the state filled and one five-frame row")
+            val entry = box_template()
+            val values = sealed_values(wire_of([filled(entry, one_need_rows(entry))]))
+            val v1_row = generic_need_frames_v1(["sha256:lst", "1", "5", "field", generic_need_frames_v1(["c3:i64"])])
+            val wire = reseal([values[0], values[1], generic_need_frames_v1(["filled", v1_row])])
+            expect(v3_refusal(wire)).to_equal("open needs of " + entry.symbol_id + ": unsupported open-needs schema 'filled'")

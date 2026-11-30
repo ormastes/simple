@@ -202,10 +202,14 @@ fn owner_files_parse_for_every_corpus_target() {
 #[test]
 fn actual_dynlib_owner_excludes_kernel_import_on_hosted_targets() {
     let source = read_path(&repo_root().join("src/os/posix/dynlib.spl"));
-    assert!(source.contains("@when(os=\"none\" or os=\"simpleos\"):"));
+    assert!(source.contains("@when(baremetal or simpleos):"));
+    let explicit_os_source = source.replace("@when(baremetal or simpleos):", "@when(os=\"none\" or os=\"simpleos\"):");
     for os in TARGET_OS {
         for arch in TARGET_ARCH {
             let selected = select_branches(&source, os, arch);
+            let explicit_selected = select_branches(&explicit_os_source, os, arch);
+            assert!(explicit_selected.balanced && explicit_selected.diagnostics.is_empty());
+            assert_eq!(selected.source, explicit_selected.source, "alias/explicit OS mismatch: {os}/{arch}");
             assert!(selected.balanced && selected.diagnostics.is_empty(), "{os}/{arch}: {:?}", selected.diagnostics);
             let kernel = os == "simpleos" || os == "none";
             assert_eq!(selected.source.contains("use os.posix.dylib_async.{"), kernel, "{os}/{arch}");

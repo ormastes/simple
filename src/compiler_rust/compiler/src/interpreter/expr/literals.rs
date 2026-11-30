@@ -319,6 +319,9 @@ pub(super) fn eval_literal_expr(
                     return Ok(Some(Value::Constructor { class_name }));
                 }
             }
+            // A pending `use lazy` of THIS module that binds `name` loads now,
+            // before any same-named definition can answer (lazy_imports.rs).
+            crate::interpreter::interpreter_module::force_lazy_import_bound_here(name, env, functions, classes)?;
             // Imported globals can change during a nested call, so refresh only
             // bindings with exact owner provenance at the point of each read.
             if let Some(val) = env.get(name) {
@@ -455,6 +458,11 @@ pub(super) fn eval_literal_expr(
             let global_val = MODULE_GLOBALS.with(|cell| cell.borrow().get(name).cloned());
             if let Some(val) = global_val {
                 return Ok(Some(val));
+            }
+            // First use of a name bound by a pending `use lazy`: load that
+            // module now and resolve again (interpreter_module/lazy_imports.rs).
+            if crate::interpreter::interpreter_module::force_lazy_import_for(name, env, functions, classes)? {
+                return eval_literal_expr(expr, env, functions, classes, enums, impl_methods);
             }
             // Last-chance unit lookup: a bare lowercase identifier like
             // `kmph` may refer to a registered unit symbol used as a type

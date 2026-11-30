@@ -64,6 +64,7 @@ fn session_acquire_impl(session: i64) -> i64 {
                 let Some(oldest) = owner.oldest_submitted() else {
                     return ASYNC_WOULD_BLOCK;
                 };
+                let token = owner.slots[oldest].token;
                 let fence = owner.slots[oldest].fence;
                 let timeout_ns = owner.wait_timeout_ns;
                 // Poll once before applying the one bounded N2 wait. Both
@@ -88,19 +89,8 @@ fn session_acquire_impl(session: i64) -> i64 {
                 if polled == ASYNC_PENDING && timeout_ns > 0 {
                     owner.bounded_waits += 1;
                 }
-                let Some(slot_index) = owner.slots.iter().position(|slot| slot.fence == fence) else {
-                    // A concurrent explicit retirement made progress while
-                    // this caller was observing pressure.
-                    return ASYNC_WOULD_BLOCK;
-                };
-                if result == ASYNC_UNKNOWN {
-                    owner.accepting = false;
-                    owner.telemetry.unknown_transitions += 1;
-                    owner.slots[slot_index].state = SlotState::Unknown;
+                if apply_ring_fence_observation(owner, token, fence, result) == ASYNC_UNKNOWN {
                     return ASYNC_UNKNOWN;
-                }
-                if result == ASYNC_RETIRED {
-                    owner.slots[slot_index].state = SlotState::Completed;
                 }
                 return ASYNC_WOULD_BLOCK;
             };

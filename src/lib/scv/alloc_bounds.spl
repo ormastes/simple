@@ -55,7 +55,8 @@ val SCV_PARSER_INPUT_ARENA_GRANULE: i64 = 1024
 # Charge `requested` units, counted in `granule`-sized arena units, against a
 # fresh single-generation arena whose quota is `bound / granule` units.
 # Returns "" when admitted, else a named fail-closed error.
-fn scv_alloc_charge(kind: text, requested: i64, bound: i64, granule: i64) -> text:
+@allow(primitive_api)  # Byte/count allocation bound checker parameters
+pub fn scv_alloc_charge(kind: text, requested: i64, bound: i64, granule: i64) -> text:
     if requested < 0:
         return "ERROR scv allocation bound: {kind} negative request {requested}\n"
     if requested == 0:
@@ -71,20 +72,66 @@ fn scv_alloc_charge(kind: text, requested: i64, bound: i64, granule: i64) -> tex
             ""
         DomainArenaAllocationV1.Exhausted(why): "ERROR scv allocation bound exceeded: {kind} requested {requested}, bound {bound} (arena reason {why.reason})\n"
 
-fn scv_bound_object_bytes(size: i64) -> text:
+class ScvAllocTracker:
+    label: text
+    budget: i64
+    granule: i64
+    used: i64
+    charge_count: i64
+    peak: i64
+
+    me charge(kind: text, requested: i64) -> text:
+        if self.budget < 0:
+            return "ERROR scv allocation bound: {self.label}/{kind} invalid budget {self.budget}\n"
+        if requested < 0:
+            return "ERROR scv allocation bound: {self.label}/{kind} negative request {requested}\n"
+        if requested == 0:
+            return ""
+        if self.used > self.budget or requested > self.budget - self.used:
+            val total = if requested > self.budget - self.used: self.budget + 1 else: self.used + requested
+            return "ERROR scv allocation bound exceeded: {self.label}/{kind} cumulative {total}, requested {requested}, bound {self.budget}\n"
+        val next_used = self.used + requested
+        val quota_units = (self.budget + self.granule - 1) / self.granule
+        val effective_bound = quota_units * self.granule
+        val arena_err = scv_alloc_charge("{self.label}/{kind}", next_used, effective_bound, self.granule)
+        if arena_err != "":
+            return arena_err
+        self.used = next_used
+        self.charge_count = self.charge_count + 1
+        if self.used > self.peak:
+            self.peak = self.used
+        ""
+
+@allow(primitive_api)  # Allocation tracker byte budget parameter
+pub fn scv_alloc_tracker_new(label: text, budget: i64) -> ScvAllocTracker:
+    var granule: i64 = 1
+    if budget > 65536:
+        granule = (budget + 65535) / 65536
+    ScvAllocTracker(label: label, budget: budget, granule: granule, used: 0, charge_count: 0, peak: 0)
+
+@allow(primitive_api)  # Allocation tracker requested byte count
+pub fn scv_alloc_tracker_charge(tracker: ScvAllocTracker, kind: text, requested: i64) -> text:
+    tracker.charge(kind, requested)
+
+@allow(primitive_api)  # Object size byte bound check
+pub fn scv_bound_object_bytes(size: i64) -> text:
     scv_alloc_charge("object bytes", size, SCV_MAX_OBJECT_BYTES, SCV_OBJECT_BYTES_ARENA_GRANULE)
 
-fn scv_bound_tree_entries(count: i64) -> text:
+@allow(primitive_api)  # Tree entry count bound check
+pub fn scv_bound_tree_entries(count: i64) -> text:
     scv_alloc_charge("tree entries", count, SCV_MAX_TREE_ENTRIES, SCV_TREE_ENTRIES_ARENA_GRANULE)
 
-fn scv_bound_delta_target_bytes(size: i64) -> text:
+@allow(primitive_api)  # Delta target byte bound check
+pub fn scv_bound_delta_target_bytes(size: i64) -> text:
     scv_alloc_charge("delta target bytes", size, SCV_MAX_DELTA_TARGET_BYTES, SCV_DELTA_TARGET_ARENA_GRANULE)
 
-fn scv_bound_parser_input_bytes(size: i64) -> text:
+@allow(primitive_api)  # Parser input byte bound check
+pub fn scv_bound_parser_input_bytes(size: i64) -> text:
     scv_alloc_charge("parser input bytes", size, SCV_MAX_PARSER_INPUT_BYTES, SCV_PARSER_INPUT_ARENA_GRANULE)
 
 export SCV_MAX_OBJECT_BYTES, SCV_MAX_TREE_ENTRIES, SCV_MAX_DELTA_TARGET_BYTES
 export SCV_MAX_PARSER_INPUT_BYTES, SCV_ALLOC_DOMAIN_ID
 export scv_alloc_profile, scv_alloc_charge
+export ScvAllocTracker, scv_alloc_tracker_new, scv_alloc_tracker_charge
 export scv_bound_object_bytes, scv_bound_tree_entries
 export scv_bound_delta_target_bytes, scv_bound_parser_input_bytes

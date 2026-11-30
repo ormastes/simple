@@ -154,3 +154,18 @@ Owner decision 2026-11-29: declaring a user type (`struct`, `class`, `enum`, `tr
 - Status is `fix-implemented-verification-pending` because full self-hosted stage rebuild/verification is pending outside this Rust-seed lane.
 
 
+
+## 2026-11-30 p3-y3 lane — already implemented on tip; verified, status unchanged
+
+- The fix is on `origin/release/1.0.0` as `13a4f428ae7` (an ancestor of the release tip and
+  of seed rev `066151ee17e`).
+- Seed check: `C:/dev/keep/seeds/simple-local-20261130-argonce2.exe` (seed rev `066151ee17e`)
+  `run` of a fixture with `struct text:` prints
+  `cannot declare struct `text`: `text` is a built-in type name and cannot be shadowed` and
+  exits rc=1, both with and without `fn main`. The older seed `simple-local-20261127l.exe`
+  (rev `027acbc9a06`, which predates the fix) still accepts the fixture and prints `ran`.
+- Pure-Simple check: `simple-local-20261127l.exe test test/01_unit/compiler/hir/builtin_type_name_shadowing_spec.spl`
+  gives `3 total, 3 passed, 0 failed`. The spec runs the pure-Simple HIR lowering from source.
+- Status stays `fix-implemented-verification-pending`. No deployed self-hosted compiler has
+  been rebuilt with the pure-Simple guard, and there is only one spec, so the close-evidence
+  gate cannot be met.

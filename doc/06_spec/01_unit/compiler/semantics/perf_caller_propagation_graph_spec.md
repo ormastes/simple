@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 8 | 8 | 0 | 0 |
+| 9 | 9 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -20,7 +20,7 @@ Executable specification of caller cost propagation in
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/semantics/perf_caller_propagation_graph_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -437,12 +437,55 @@ expect(from_nothing.reused_ids).to_equal([])  # oracle: with an empty previous s
 
 </details>
 
+#### carries every previous finding of a reused function, and none when the previous snapshot kept none
+
+**Manual warnings:**
+- invalid capture metadata value: statistics (expected kind tui|gui|html|text|api|protocol|exec|binary|log|artifact and mode after_step|after_scenario|on_failure|off)
+
+
+- Reuse a function whose previous snapshot holds two findings for it
+   - Expected: a_findings equals `2)  # oracle: both previous findings of the reused function a are carried ove... (full value in folded executable source)`
+- Reuse a recursive pair whose previous snapshot kept no findings
+   - Expected: quiet.reused_ids.len() equals `3)  # oracle: all three functions are reused from the summaries`
+   - Expected: quiet.snapshot.findings.len() equals `0)  # oracle: with no previous findings none are invented for the recursive m... (full value in folded executable source)`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 19 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-019 REQ-020
+step("Reuse a function whose previous snapshot holds two findings for it")
+val config = default_perf_summarizer_config_v1()
+val models = [gp_model("a", gp_call("outside")), gp_model("b", gp_call("c")), gp_model("c", gp_call("b"))]
+val before = propagate_call_graph_v1(models, config)
+var doubled = before
+doubled.findings = before.findings + before.findings
+val again = propagate_incremental_update_v1(doubled, models, [], config)
+var a_findings = 0
+for f in again.snapshot.findings:
+    if f.function_id == "a":
+        a_findings = a_findings + 1
+expect(a_findings).to_equal(2)  # oracle: both previous findings of the reused function a are carried over, not just the first
+step("Reuse a recursive pair whose previous snapshot kept no findings")
+var stripped = before
+stripped.findings = []
+val quiet = propagate_incremental_update_v1(stripped, models, [], config)
+expect(quiet.reused_ids.len()).to_equal(3)  # oracle: all three functions are reused from the summaries
+expect(quiet.snapshot.findings.len()).to_equal(0)  # oracle: with no previous findings none are invented for the recursive members
+```
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 8 |
-| Active scenarios | 8 |
+| Total scenarios | 9 |
+| Active scenarios | 9 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -462,15 +505,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `df71704f0eea7d2eb913a882c4031d209c2c4f4e2448a85f224cc9fa80250ba9`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `13c4c4cc3028cc15478505a3a01c097a5328cbf1108eea126332acad75722d67`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `df71704f0eea7d2eb913a882c4031d209c2c4f4e2448a85f224cc9fa80250ba9`.
+Source SHA-256: `13c4c4cc3028cc15478505a3a01c097a5328cbf1108eea126332acad75722d67`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `df71704f0eea7d2eb913a882c4031d209c2c4f4e2448a85f224cc9fa80250ba9`  
+Source SHA-256: `13c4c4cc3028cc15478505a3a01c097a5328cbf1108eea126332acad75722d67`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **95/100**; effective score: **95/100**; blockers: **0**.
 

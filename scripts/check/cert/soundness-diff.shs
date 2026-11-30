@@ -17,13 +17,13 @@ set -eu
 #     # expected stdout:
 #     # <line1>
 #     # <line2>
-# A fixture is SOUND+CORRECT only if BOTH modes produce stdout byte-identical to
-# that pinned expected value. This deliberately does NOT count "both modes
-# produced the same (empty/crashed/wrong) output" as agreement — mutual failure
-# is a defect, not evidence. Three failure classes are distinguished:
+# A fixture is SOUND+CORRECT only if BOTH modes exit successfully and produce
+# stdout matching the pinned, nonempty expectation. Failure classes:
+#     EXEC-FAIL    either mode exited unsuccessfully (statuses reported)
+#     NO-EXPECT    the fixture lacks a nonempty expectation
 #     DIVERGE      interpret != compiled            (codegen/optimization defect)
 #     BOTH-WRONG   interpret == compiled != expected (shared miscompile / wrong)
-#     NO-OUTPUT    a mode produced empty output      (crash / did not run)
+#     NO-OUTPUT    a successful mode produced empty output
 # stderr (JIT-fallback [INFO], warnings) is discarded — only stdout is evidence.
 #
 # This is NOT stage-4-wall gated: the wall is seed-only. The deployed pure-Simple
@@ -35,8 +35,8 @@ set -eu
 #   sh scripts/check/cert/soundness-diff.shs --help
 #
 # Exit status:
-#   0  every fixture: interpret == compiled == its pinned expected stdout
-#   1  at least one DIVERGE / BOTH-WRONG / NO-OUTPUT, or a fixture missing an
+#   0  both modes exited successfully and matched expected stdout for every fixture
+#   1  a fixture failed execution or the stdout comparison, or lacks an
 #      `# expected stdout:` block
 #
 # Env knobs:
@@ -58,6 +58,8 @@ usage() {
 # Globals populated by check_fixture so the caller can report them.
 INTERP_OUT=""
 COMPILED_OUT=""
+INTERP_STATUS=0
+COMPILED_STATUS=0
 EXPECT_OUT=""
 FAIL_KIND=""
 
@@ -73,34 +75,37 @@ parse_expected() {
     ' "$1"
 }
 
-# run_one MODE FIXTURE -> prints stdout of the program (stderr discarded).
-# `|| true` keeps `set -e` from aborting when a program exits non-zero; a crash
-# then surfaces as empty/mismatched output, which check_fixture treats as a
-# defect (NOT as agreement).
+# run_one MODE FIXTURE -> prints stdout and returns the program's exit status.
 run_one() {
     _mode="$1"; _f="$2"
     if [ "$_mode" = interpret ]; then
-        SIMPLE_EXECUTION_MODE=interpret "$SIMPLE_BIN" run "$_f" 2>/dev/null || true
+        SIMPLE_EXECUTION_MODE=interpret "$SIMPLE_BIN" run "$_f" 2>/dev/null
     else
-        env -u SIMPLE_EXECUTION_MODE "$SIMPLE_BIN" run "$_f" 2>/dev/null || true
+        env -u SIMPLE_EXECUTION_MODE "$SIMPLE_BIN" run "$_f" 2>/dev/null
     fi
 }
 
-# check_fixture FIXTURE -> 0 if interpret == compiled == expected (non-empty),
-# else 1 with FAIL_KIND set to DIVERGE / BOTH-WRONG / NO-OUTPUT / NO-EXPECT.
+# check_fixture FIXTURE -> 0 if both modes exit successfully and match expected
+# nonempty stdout, else 1 with FAIL_KIND set.
 check_fixture() {
     _f="$1"
     FAIL_KIND=""
     EXPECT_OUT=$(parse_expected "$_f")
-    INTERP_OUT=$(run_one interpret "$_f")
-    COMPILED_OUT=$(run_one compiled "$_f")
+    INTERP_STATUS=0
+    COMPILED_STATUS=0
+    INTERP_OUT=$(run_one interpret "$_f") || INTERP_STATUS=$?
+    COMPILED_OUT=$(run_one compiled "$_f") || COMPILED_STATUS=$?
 
     if [ -z "$EXPECT_OUT" ]; then
         FAIL_KIND="NO-EXPECT"          # fixture did not pin an expected stdout
         return 1
     fi
+    if [ "$INTERP_STATUS" -ne 0 ] || [ "$COMPILED_STATUS" -ne 0 ]; then
+        FAIL_KIND="EXEC-FAIL"
+        return 1
+    fi
     if [ -z "$INTERP_OUT" ] || [ -z "$COMPILED_OUT" ]; then
-        FAIL_KIND="NO-OUTPUT"          # a mode crashed / produced nothing
+        FAIL_KIND="NO-OUTPUT"
         return 1
     fi
     if [ "$INTERP_OUT" != "$COMPILED_OUT" ]; then
@@ -118,6 +123,9 @@ _indent() { printf '%s' "$2" | sed "1s/^/$1/;2,\$s/^/          | /"; printf '\n'
 
 report_fixture() {
     printf '  fixture : %s  [%s]\n' "$1" "$FAIL_KIND"
+    if [ "$INTERP_STATUS" -ne 0 ] || [ "$COMPILED_STATUS" -ne 0 ]; then
+        printf '  exits   : interpret=%d compiled=%d\n' "$INTERP_STATUS" "$COMPILED_STATUS"
+    fi
     _indent '  expect  | ' "$EXPECT_OUT"
     _indent '  interp  | ' "$INTERP_OUT"
     _indent '  compiled| ' "$COMPILED_OUT"
@@ -162,7 +170,7 @@ run_corpus() {
         printf 'RESULT: FAIL (soundness/correctness defect(s) found)\n'
         return 1
     fi
-    printf 'RESULT: PASS (interpret == compiled == expected on all fixtures)\n'
+    printf 'RESULT: PASS (both modes exited successfully and matched expected stdout)\n'
     return 0
 }
 
@@ -194,7 +202,8 @@ self_test() {
     printf '== self-test 2: divergent fixture (must be flagged DIVERGE) ==\n'
     if check_fixture "$_div"; then
         printf 'BAD  divergence NOT flagged (interp=%s compiled=%s)\n\n' "$INTERP_OUT" "$COMPILED_OUT"; _fail=1
-    elif [ "$FAIL_KIND" = DIVERGE ] || [ "$FAIL_KIND" = BOTH-WRONG ] || [ "$FAIL_KIND" = NO-OUTPUT ]; then
+    elif [ "$FAIL_KIND" = DIVERGE ] || [ "$FAIL_KIND" = BOTH-WRONG ] ||
+         [ "$FAIL_KIND" = NO-OUTPUT ] || [ "$FAIL_KIND" = EXEC-FAIL ]; then
         printf 'OK   flagged %s:\n' "$FAIL_KIND"; report_fixture "$_div"; printf '\n'
     else
         printf 'BAD  unexpected kind %s\n\n' "$FAIL_KIND"; _fail=1
@@ -211,11 +220,34 @@ self_test() {
         printf 'OK   mutual failure flagged %s (not agreement)\n\n' "$FAIL_KIND"
     fi
 
+    # (4) Pin a child that prints the right stdout before the compiled mode fails.
+    printf '== self-test 4: matching stdout with failed execution (must be flagged EXEC-FAIL) ==\n'
+    cat > "$_tmp/exit-probe" <<'EOF'
+#!/bin/sh
+printf '42\n'
+[ "${SIMPLE_EXECUTION_MODE:-}" = interpret ] || exit 7
+EOF
+    chmod +x "$_tmp/exit-probe"
+    _saved_bin="$SIMPLE_BIN"
+    SIMPLE_BIN="$_tmp/exit-probe"
+    if check_fixture "$_ok"; then
+        printf 'BAD  failed execution counted as agreement\n\n'
+        _fail=1
+    elif [ "$FAIL_KIND" = EXEC-FAIL ] && [ "$INTERP_STATUS" -eq 0 ] &&
+         [ "$COMPILED_STATUS" -eq 7 ] && [ "$INTERP_OUT" = 42 ] && [ "$COMPILED_OUT" = 42 ]; then
+        printf 'OK   flagged EXEC-FAIL with matching stdout\n\n'
+    else
+        printf 'BAD  unexpected execution result\n'
+        report_fixture "$_ok"
+        _fail=1
+    fi
+    SIMPLE_BIN="$_saved_bin"
+
     if [ "$_fail" -ne 0 ]; then
         printf 'SELF-TEST: FAIL (harness does not discriminate correctly)\n'
         return 1
     fi
-    printf 'SELF-TEST: PASS (discriminates PASS / DIVERGE / mutual-failure)\n'
+    printf 'SELF-TEST: PASS (discriminates correct output, divergent output, and failed execution)\n'
     return 0
 }
 

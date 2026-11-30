@@ -35,14 +35,16 @@ var _jit_used_vals: [i64] = []
 var _jit_used_buckets: [i64] = []
 var _jit_used_nexts: [i64] = []
 
-# Explicit native callable return table: fn_name -> (live flag, raw i64 return word).
+# Explicit native callable return table: fn_name -> (live flag, raw i64 return word, compiled flag).
 # Empty unless an execution backend registers a real native callable; prevents
 # marking unbacked functions as compiled or returning a fake 0 result.
 var _jit_native_keys: [text] = []
 var _jit_native_live: [i64] = []
 var _jit_native_vals: [i64] = []
+var _jit_native_compiled: [i64] = []
 var _jit_native_buckets: [i64] = []
 var _jit_native_nexts: [i64] = []
+var _jit_native_live_count: i64 = 0
 
 class JitState:
     threshold: i64
@@ -86,8 +88,10 @@ fn _jit_reset_tables():
     _jit_native_keys = []
     _jit_native_live = []
     _jit_native_vals = []
+    _jit_native_compiled = []
     _jit_native_buckets = hm_make_global_buckets()
     _jit_native_nexts = []
+    _jit_native_live_count = 0
 
     _jit_compile_attempts = 0
 
@@ -278,26 +282,153 @@ pub fn jit_compile_failed_count() -> i64:
 pub fn jit_compile_attempt_count() -> i64:
     _jit_compile_attempts
 
+fn _jit_set_native_compiled_flag(fn_name: text, compiled_flag: i64):
+    if _jit_native_buckets.len() == 0:
+        return
+    val bucket = hm_hash_text(fn_name) % HM_SIZE
+    var idx = _jit_native_buckets[bucket]
+    while idx != -1:
+        if _jit_native_keys[idx] == fn_name:
+            _jit_native_compiled[idx] = compiled_flag
+            return
+        idx = _jit_native_nexts[idx]
+
+fn _jit_maybe_compact_compiled():
+    val total = _jit_compiled_keys.len()
+    if total == 0:
+        return
+    val dead = total - _jit_compiled_live_count
+    val should_compact = (_jit_compiled_live_count == 0) or (dead > 256 and dead > _jit_compiled_live_count * 2)
+    if not should_compact:
+        return
+    if _jit_compiled_live_count == 0:
+        _jit_compiled_keys = []
+        _jit_compiled_live = []
+        _jit_compiled_nexts = []
+        _jit_compiled_buckets = hm_make_global_buckets()
+        return
+    var new_keys: [text] = []
+    var new_live: [i64] = []
+    var new_nexts: [i64] = []
+    var new_buckets = hm_make_global_buckets()
+    var i: i64 = 0
+    while i < total:
+        if _jit_compiled_live[i] == 1:
+            val key = _jit_compiled_keys[i]
+            val bucket = hm_hash_text(key) % HM_SIZE
+            val new_idx = new_keys.len()
+            new_keys.push(key)
+            new_live.push(1)
+            new_nexts.push(new_buckets[bucket])
+            new_buckets[bucket] = new_idx
+        i = i + 1
+    _jit_compiled_keys = new_keys
+    _jit_compiled_live = new_live
+    _jit_compiled_nexts = new_nexts
+    _jit_compiled_buckets = new_buckets
+
+fn _jit_maybe_compact_native():
+    val total = _jit_native_keys.len()
+    if total == 0:
+        return
+    val dead = total - _jit_native_live_count
+    val should_compact = (_jit_native_live_count == 0) or (dead > 256 and dead > _jit_native_live_count * 2)
+    if not should_compact:
+        return
+    if _jit_native_live_count == 0:
+        _jit_native_keys = []
+        _jit_native_live = []
+        _jit_native_vals = []
+        _jit_native_compiled = []
+        _jit_native_nexts = []
+        _jit_native_buckets = hm_make_global_buckets()
+        return
+    var new_keys: [text] = []
+    var new_live: [i64] = []
+    var new_vals: [i64] = []
+    var new_compiled: [i64] = []
+    var new_nexts: [i64] = []
+    var new_buckets = hm_make_global_buckets()
+    var i: i64 = 0
+    while i < total:
+        if _jit_native_live[i] == 1:
+            val key = _jit_native_keys[i]
+            val bucket = hm_hash_text(key) % HM_SIZE
+            val new_idx = new_keys.len()
+            new_keys.push(key)
+            new_live.push(1)
+            new_vals.push(_jit_native_vals[i])
+            new_compiled.push(_jit_native_compiled[i])
+            new_nexts.push(new_buckets[bucket])
+            new_buckets[bucket] = new_idx
+        i = i + 1
+    _jit_native_keys = new_keys
+    _jit_native_live = new_live
+    _jit_native_vals = new_vals
+    _jit_native_compiled = new_compiled
+    _jit_native_nexts = new_nexts
+    _jit_native_buckets = new_buckets
+
+fn _jit_maybe_compact_failed():
+    val total = _jit_failed_keys.len()
+    if total == 0:
+        return
+    val dead = total - _jit_failed_live_count
+    val should_compact = (_jit_failed_live_count == 0) or (dead > 256 and dead > _jit_failed_live_count * 2)
+    if not should_compact:
+        return
+    if _jit_failed_live_count == 0:
+        _jit_failed_keys = []
+        _jit_failed_live = []
+        _jit_failed_nexts = []
+        _jit_failed_buckets = hm_make_global_buckets()
+        return
+    var new_keys: [text] = []
+    var new_live: [i64] = []
+    var new_nexts: [i64] = []
+    var new_buckets = hm_make_global_buckets()
+    var i: i64 = 0
+    while i < total:
+        if _jit_failed_live[i] == 1:
+            val key = _jit_failed_keys[i]
+            val bucket = hm_hash_text(key) % HM_SIZE
+            val new_idx = new_keys.len()
+            new_keys.push(key)
+            new_live.push(1)
+            new_nexts.push(new_buckets[bucket])
+            new_buckets[bucket] = new_idx
+        i = i + 1
+    _jit_failed_keys = new_keys
+    _jit_failed_live = new_live
+    _jit_failed_nexts = new_nexts
+    _jit_failed_buckets = new_buckets
+
 # reason: core-interpreter JIT native callable registration uses raw i64 return word
 @allow(primitive_api) # reason: core-interpreter JIT native callable registration uses raw i64 return word
 pub fn jit_register_native_return(fn_name: text, result: i64):
     if _jit_native_buckets.len() == 0:
         _jit_native_buckets = hm_make_global_buckets()
     _jit_clear_compile_failed(fn_name)
+    val compiled_flag = if jit_is_compiled(fn_name): 1 else: 0
     val bucket = hm_hash_text(fn_name) % HM_SIZE
     var idx = _jit_native_buckets[bucket]
     while idx != -1:
         if _jit_native_keys[idx] == fn_name:
+            if _jit_native_live[idx] == 0:
+                _jit_native_live_count = _jit_native_live_count + 1
             _jit_native_live[idx] = 1
             _jit_native_vals[idx] = result
+            _jit_native_compiled[idx] = compiled_flag
             return
         idx = _jit_native_nexts[idx]
     val new_idx = _jit_native_keys.len()
     _jit_native_keys.push(fn_name)
     _jit_native_live.push(1)
     _jit_native_vals.push(result)
+    _jit_native_compiled.push(compiled_flag)
     _jit_native_nexts.push(_jit_native_buckets[bucket])
     _jit_native_buckets[bucket] = new_idx
+    _jit_native_live_count = _jit_native_live_count + 1
 
 # reason: core-interpreter JIT native callable check returns raw bool status
 @allow(primitive_api) # reason: core-interpreter JIT native callable check returns raw bool status
@@ -341,6 +472,7 @@ fn jit_mark_compiled(fn_name: text):
     if _jit_compiled_buckets.len() == 0:
         _jit_compiled_buckets = hm_make_global_buckets()
     _jit_clear_compile_failed(fn_name)
+    _jit_set_native_compiled_flag(fn_name, 1)
     val bucket = hm_hash_text(fn_name) % HM_SIZE
     var idx = _jit_compiled_buckets[bucket]
     while idx != -1:
@@ -372,15 +504,13 @@ fn jit_try_compile(fn_name: text, mir_data: text) -> bool:
 # reason: core-interpreter JIT execution boundary uses raw i64 args and (bool, i64) result word
 @allow(primitive_api) # reason: core-interpreter JIT execution boundary uses raw i64 args and (bool, i64) result word
 pub fn jit_try_execute_checked(fn_name: text, args: [i64]) -> (bool, i64):
-    if not jit_is_compiled(fn_name):
-        return (false, 0)
-    if _jit_native_buckets.len() == 0:
+    if _jit_enabled == 0 or _jit_compiled_live_count == 0 or _jit_native_buckets.len() == 0:
         return (false, 0)
     val bucket = hm_hash_text(fn_name) % HM_SIZE
     var idx = _jit_native_buckets[bucket]
     while idx != -1:
         if _jit_native_keys[idx] == fn_name:
-            if _jit_native_live[idx] == 1:
+            if _jit_native_live[idx] == 1 and _jit_native_compiled[idx] == 1:
                 return (true, _jit_native_vals[idx])
             return (false, 0)
         idx = _jit_native_nexts[idx]
@@ -419,12 +549,16 @@ fn jit_sweep_stale(max_age: i64) -> i64:
     var i: i64 = 0
     while i < _jit_compiled_keys.len():
         if _jit_compiled_live[i] == 1:
-            val used_idx = _jit_used_lookup_idx(_jit_compiled_keys[i])
+            val sym = _jit_compiled_keys[i]
+            val used_idx = _jit_used_lookup_idx(sym)
             if used_idx >= 0 and _jit_used_vals[used_idx] < cutoff:
                 _jit_compiled_live[i] = 0
                 _jit_compiled_live_count = _jit_compiled_live_count - 1
+                _jit_set_native_compiled_flag(sym, 0)
                 removed = removed + 1
         i = i + 1
+    if removed > 0:
+        _jit_maybe_compact_compiled()
     removed
 
 fn jit_cleanup_symbol(fn_name: text):
@@ -444,9 +578,24 @@ fn jit_cleanup_symbol(fn_name: text):
         var nidx = _jit_native_buckets[nbucket]
         while nidx != -1:
             if _jit_native_keys[nidx] == fn_name:
-                _jit_native_live[nidx] = 0
+                if _jit_native_live[nidx] == 1:
+                    _jit_native_live[nidx] = 0
+                    _jit_native_live_count = _jit_native_live_count - 1
+                _jit_native_compiled[nidx] = 0
                 break
             nidx = _jit_native_nexts[nidx]
+    _jit_maybe_compact_compiled()
+    _jit_maybe_compact_native()
+    _jit_maybe_compact_failed()
 
 fn jit_sweep_tracked_count() -> i64:
     _jit_used_keys.len()
+
+fn jit_compiled_slot_count() -> i64:
+    _jit_compiled_keys.len()
+
+fn jit_native_slot_count() -> i64:
+    _jit_native_keys.len()
+
+fn jit_failed_slot_count() -> i64:
+    _jit_failed_keys.len()

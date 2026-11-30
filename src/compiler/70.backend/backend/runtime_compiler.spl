@@ -12,7 +12,9 @@
 
 use compiler.backend.io_compat.{backend_shell_tuple}
 use compiler.common.mir_target_context.{mir_target_context_normalize_arch}
-use compiler.backend.runtime_object_cache_windows.{runtime_windows_cache_toolchain_v1, runtime_windows_cached_compile_and_publish_v1, runtime_windows_cache_publish_batch_v1}
+use compiler.backend.runtime_object_cache_windows.{runtime_windows_cache_toolchain_v1,
+    runtime_windows_cached_compile_v1, runtime_windows_cache_publish_batch_v1,
+    runtime_windows_revalidate_cached_deps_v1}
 use compiler.backend.runtime_xray_context_policy_v1.{runtime_xray_context_validate_v1, runtime_xray_context_cache_suffix_v1, runtime_xray_context_flags_v1}
 use common.types.{Enabled}
 use compiler.backend.runtime_tagged_callback_owner_v1.{runtime_tagged_callback_owner_v1}
@@ -1336,6 +1338,8 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
     var windows_toolchain = ""
     var windows_compiler_digest = ""
     var windows_pending_keys: [text] = []
+    var windows_pending_objects: [text] = []
+    var windows_verified_deps: Dict<text, text> = {}
     var windows_published_any = false
     var posix_cache_hit_any = false
     var posix_published_any = false
@@ -1380,12 +1384,13 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
 
         var comp_args: [text] = []
         if use_msvc:
-            # MSVC cl.exe flags (/Gy enables function-level linking for /OPT:REF)
+            # /Gy and /Gw let /OPT:REF discard unused functions and data.
+            # Unused global callbacks can otherwise keep optional DLL imports.
             val msvc_opt = if opt_level <= 0: "/Od" elif opt_level == 1: "/O1" elif opt_level == 2: "/O2" else: "/Ox"
             # /std:c11 is required: the runtime uses <stdatomic.h>, which the MS
             # CRT header guards behind C11 (fatal C1189 otherwise). clang-cl
             # accepts it and it matches the -std=gnu11 the clang branch passes.
-            comp_args = ["/c", msvc_opt, "/Gy", "/MD", "/std:c11", "/I", rt_dir, "/I", "{rt_dir}/platform", "/Fo{obj_path}", src_path]
+            comp_args = ["/c", msvc_opt, "/Gy", "/Gw", "/MD", "/std:c11", "/I", rt_dir, "/I", "{rt_dir}/platform", "/Fo{obj_path}", src_path]
             if core_c_profile:
                 for abi_define in abi_defines:
                     comp_args.push(abi_define)
@@ -1490,6 +1495,7 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
         var comp_out = ""
         var comp_err = ""
         var comp_code = 0
+        var windows_pending_key = ""
         if not cache_hit:
             if native_tool_strict_requested_v1():
                 val checked = native_tool_strict_resolve_v1("cc")
@@ -1501,12 +1507,16 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
                     return Err("runtime C compiler authority changed")
             val runtime_context: [text] = ["target=" + target, "profile=" + runtime_profile, "alloc_observer_v1={alloc_observer}", "abi=" + abi_policy, "host=" + host_arch()]
             if windows_toolchain != "":
-                # Per-TU publish: a run killed mid-batch keeps every finished TU.
-                val result = runtime_windows_cached_compile_and_publish_v1(windows_cache_root, cc, windows_compiler_digest, windows_toolchain, comp_args, src_path, obj_path, runtime_context, trace, process_run)
+                val result = runtime_windows_cached_compile_v1(windows_cache_root, cc,
+                    windows_compiler_digest, windows_toolchain, comp_args, src_path, obj_path,
+                    runtime_context, trace, windows_verified_deps)
                 comp_out = result.stdout
                 comp_err = result.stderr
                 comp_code = result.exit_code
-                windows_pending_keys.push(result.pending_key)
+                windows_pending_key = result.pending_key
+                for dep in result.cached_deps:
+                    if not windows_verified_deps.contains_key(dep.path):
+                        windows_verified_deps[dep.path] = dep.sha256
                 if comp_code == 0: windows_published_any = true
                 print "[runtime-c] {object_count + 1}/{sources.len()} {name}"
             elif rt_parallel_eligible:
@@ -1528,7 +1538,7 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
             print "[RT-COMPILE] compile result: code={comp_code}"
         if comp_code != 0:
             if windows_toolchain != "":
-                runtime_windows_cache_publish_batch_v1(windows_cache_root, cc, windows_toolchain, windows_pending_keys, objects)
+                runtime_windows_cache_publish_batch_v1(windows_cache_root, cc, windows_toolchain, windows_pending_keys, windows_pending_objects)
             cleanup_runtime_objects(objects)
             var comp_detail = "{comp_out}{comp_err}"
             if comp_detail.trim() == "":
@@ -1542,8 +1552,22 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
             match runtime_tagged_callback_owner_v1(src_path, verified_obj):
                 case Ok(_): ()
                 case Err(reason):
+                    if windows_toolchain != "":
+                        runtime_windows_cache_publish_batch_v1(windows_cache_root, cc, windows_toolchain, windows_pending_keys, windows_pending_objects)
                     cleanup_runtime_objects(objects)
                     return Err(reason)
+
+        # Checkpoint authenticated objects regularly so an interrupted build
+        # retains its earlier work without rehashing the toolchain for each TU.
+        if windows_pending_key != "":
+            windows_pending_keys.push(windows_pending_key)
+            windows_pending_objects.push(obj_path)
+            if windows_pending_keys.len() >= 4:
+                if not runtime_windows_cache_publish_batch_v1(windows_cache_root, cc, windows_toolchain, windows_pending_keys, windows_pending_objects):
+                    cleanup_runtime_objects(objects)
+                    return Err("runtime C toolchain changed during compilation")
+                windows_pending_keys = []
+                windows_pending_objects = []
 
         var published_cache_obj = false
         if cache_obj != "" and not cache_hit:
@@ -1578,15 +1602,17 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
                 posix_published_any = true
             pi = pi + 1
 
-    if windows_toolchain != "" and not runtime_windows_cache_publish_batch_v1(windows_cache_root, cc, windows_toolchain, windows_pending_keys, objects):
+    if windows_toolchain != "" and not runtime_windows_cache_publish_batch_v1(windows_cache_root, cc, windows_toolchain, windows_pending_keys, windows_pending_objects):
         cleanup_runtime_objects(objects)
         return Err("runtime C toolchain changed during compilation")
+    # A header verified for one restored object may serve other objects in
+    # this build. Authenticate every shared dependency again before linking.
+    if not runtime_windows_revalidate_cached_deps_v1(windows_verified_deps):
+        cleanup_runtime_objects(objects)
+        return Err("runtime C cache dependency changed during compilation")
     # Bounded store: sweep oldest objects past SIMPLE_RT_OBJ_CACHE_MAX_BYTES
     # (default 2 GiB; 542 MB measured for one toolchain, 2026-10-26).
-    var published_any = windows_published_any
-    for pending in windows_pending_keys:
-        if pending != "": published_any = true
-    if windows_toolchain != "" and published_any:
+    if windows_toolchain != "" and windows_published_any:
         val _swept = disk_bound_enforce(windows_cache_root + "/objects",
             disk_bound_cap_bytes("SIMPLE_RT_OBJ_CACHE_MAX_BYTES", 2147483648))
     if cache_dir != "" and (posix_cache_hit_any or posix_published_any):
