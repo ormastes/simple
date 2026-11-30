@@ -2,7 +2,7 @@
 
 - **ID:** mcp_lazy_query_tools_shell_injection_2026-11-30
 - **Severity:** P2 (security — command injection across the MCP trust boundary)
-- **Status:** fix-implemented-verification-pending (partial: see Remaining sites)
+- **Status:** fix-implemented-verification-pending (all client-field sites converted; see Remaining sites)
 - **Created:** 2026-11-30
 - **File:** `src/lib/nogc_async_mut/mcp/main_lazy_query_tools.spl`
 - **Reachable via:** `src/lib/nogc_async_mut/mcp/main_lazy.spl:67` (`use lazy ... main_lazy_query_tools`)
@@ -60,13 +60,56 @@ normal query still finds a literal hit (positive control), and that running the
 hostile queries creates no sentinel file and returns an empty (literal-miss)
 result.
 
-## Remaining sites (same class, NOT fixed here)
+## Follow-up: remaining sites converted (2026-11-30)
 
-Other `shell_cmd` calls in the same file still interpolate client `file`,
-`line`, `rev`, `query` or `requester` values: lines 94, 113, 132, 154, 173,
-190, 196, 200, 243, 246, 265, 635, 654, 670,
-689 (lsp workspace_symbols query/requester), 708, 727, 743, 759, 775, 784, 804, 820, 836, 845, 868 (ast-query), 887
-(sem-query), 899. Sibling lib files `main_lazy_diag_tools.spl`,
-`main_lazy_cli_tools.spl`, `main_lazy_vcs_tools.spl`,
-`main_lazy_power_tools.spl` have the same pattern. They need the same argv
-migration before this bug can be closed.
+Every `shell_cmd` site that carried a client field in
+`src/lib/nogc_async_mut/mcp/main_lazy_{query,diag,cli,vcs,power}_tools.spl`
+now spawns with a literal argv (`process_run_bounded`, or `process_run` for
+the previously unbounded `relay_execute`). Pipelines are done in Simple, never
+re-quoted into a shell string:
+
+- **query** — the 20 `simple query <sub>` handlers (definition, references,
+  hover, completions, type-at, signature-help, rename, code-actions,
+  workspace-symbols, call/type-hierarchy, semantic-tokens, inlay-hints,
+  selection-range, document-formatting, document-highlight, type-definition,
+  implementation, folding-range, ast-query, sem-query, query-schema) build an
+  argv for `_lazy_query_cli`. `simple_dependencies`: `grep -n` on the file and
+  `echo | sed` module naming are Simple; reverse deps are an argv `grep` with
+  `--`, capped at 30 lines. `simple_api_diff`: current/previous API lines are
+  filtered in Simple from `file_read` and an argv `git show --end-of-options
+  <rev>:<file>` (a `--output=...` revision cannot become an option); the
+  `diff <(..) <(..)` process substitution is now two private temp files and an
+  argv `diff` spawn.
+- **diag** — `check`, `symbols`, `status` per-file checks, `run` (path +
+  whitespace-split `args`) and `api` use argv; `find | sort | head -30` and
+  `find -path | head -5 | xargs grep | head -50` use `dir_walk` + filters + a
+  line cap. A bounded-runner timeout (-1) is treated like `timeout`'s 124.
+- **cli** — test/build/fmt/lint/fix/doc-coverage argv builders.
+- **vcs** — jj diff/log/squash/new argv, `--` before positional
+  revisions/paths.
+- **power** — `relay_execute` runs `script_path` (the tool's purpose) with
+  whitespace-split `command` words as literal argv.
+
+Behaviour deltas (hostile or shell-dependent input only): quoted words inside
+`args`/`command` are no longer shell-unquoted; `$VAR`, globs and pipes in
+client fields are literal; timeouts report -1; `simple_api module=` picks the
+first 5 matches in sorted rather than `find` order; output is capped at 4 MiB
+(was unbounded).
+
+Verification (`C:/dev/keep/seeds/simple-local-20261127l.exe test`):
+`test/01_unit/lib/nogc_async_mut/mcp/lazy_query_argv_injection_spec.spl` 5/5,
+`test/01_unit/lib/nogc_async_mut/mcp/lazy_tools_argv_injection_spec.spl` 7/7.
+Each converted file has a hostile case that spawns the built argv for real
+(as `grep` operands, or `git show` for the `--output=` revision) and asserts
+no sentinel file appears. Not run: the handlers end-to-end through a live MCP
+server, and `jj` (not installed on the verifying host).
+
+## Remaining sites
+
+None carry a client field. Constant commands left as `shell_cmd`:
+`main_lazy_query_tools.spl` project-wide dependency summary (2 pipelines,
+`file == ""` branch), `main_lazy_diag_tools.spl` `jj diff -r @ --stat`,
+`main_lazy_vcs_tools.spl` post-`new` `jj log -r @ --limit 1`. The Windows
+batch-shim residual above (C runtime `win_cmd_build_line`) still applies to
+every argv spawn and is the remaining reason this stays
+verification-pending.
