@@ -1,0 +1,257 @@
+name: RC71 MSVC dev-profile Hello diagnostic
+on:
+  push:
+    branches: [work/rc71-msvc-dev-profile-hello]
+permissions:
+  contents: read
+concurrency:
+  group: rc71-msvc-dev-profile-hello
+  cancel-in-progress: false
+env:
+  LLVM_VERSION: 23.1.1
+  LLVM_ARCHIVE_SHA256: c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462
+  LLVM_ROOT: ${{ github.workspace }}\.toolchains\llvm-23.1.1
+jobs:
+  diagnostic:
+    runs-on: windows-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          # Bind the parent source-candidate commit, not this child workflow commit.
+          ref: 0fa0242a8eec49342cb6dc867b0a4be786f2a84e
+      - name: Install LLVM 23.1.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archiveName = 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
+          $archive = Join-Path $env:RUNNER_TEMP $archiveName
+          $staging = Join-Path $env:RUNNER_TEMP 'simple-llvm-23.1.1-extract'
+          $uri = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.1/clang%2Bllvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri $uri -OutFile $archive
+          $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $env:LLVM_ARCHIVE_SHA256) {
+            throw "LLVM archive SHA-256 mismatch: $actualHash"
+          }
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          & 7z x $archive "-o$staging" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "failed to decompress LLVM archive: exit $LASTEXITCODE"
+          }
+          $tar = Join-Path $staging 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar'
+          & 7z x $tar "-o$staging" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "failed to extract LLVM archive: exit $LASTEXITCODE"
+          }
+          $sourceRoot = Join-Path $staging 'clang+llvm-23.1.1-x86_64-pc-windows-msvc'
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $env:LLVM_ROOT) | Out-Null
+          $resolvedSource = (Resolve-Path -LiteralPath $sourceRoot).Path
+          $tempRoot = (Resolve-Path -LiteralPath $env:RUNNER_TEMP).Path.TrimEnd('\') + '\'
+          $workspaceRoot = (Resolve-Path -LiteralPath $env:GITHUB_WORKSPACE).Path.TrimEnd('\') + '\'
+          $resolvedDestination = [IO.Path]::GetFullPath($env:LLVM_ROOT)
+          if (!$resolvedSource.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'LLVM source escapes RUNNER_TEMP' }
+          if (!$resolvedDestination.StartsWith($workspaceRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'LLVM destination escapes workspace' }
+          if (Test-Path -LiteralPath $resolvedDestination) { throw 'LLVM destination already exists' }
+          Move-Item -LiteralPath $resolvedSource -Destination $resolvedDestination
+
+      - name: Verify LLVM 23.1.1 authority
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $checks = @(
+            @{ Tool = 'clang.exe'; Pattern = 'clang version 23\.1\.1(?:\s|$)' },
+            @{ Tool = 'clang-cl.exe'; Pattern = 'clang version 23\.1\.1(?:\s|$)' },
+            @{ Tool = 'llvm-ar.exe'; Pattern = 'LLVM version 23\.1\.1(?:\s|$)' },
+            @{ Tool = 'lld-link.exe'; Pattern = 'LLD 23\.1\.1(?:\s|$)' }
+          )
+          foreach ($check in $checks) {
+            $tool = Join-Path $env:LLVM_ROOT "bin\$($check.Tool)"
+            if (!(Test-Path -LiteralPath $tool -PathType Leaf)) {
+              throw "missing LLVM 23.1.1 tool: $tool"
+            }
+            $versionLines = @(& $tool --version 2>&1)
+            if ($LASTEXITCODE -ne 0) {
+              throw "$($check.Tool) --version failed: exit $LASTEXITCODE"
+            }
+            $version = $versionLines -join "`n"
+            if ($version -notmatch $check.Pattern) {
+              $summary = ($versionLines | Select-Object -First 3) -join ' | '
+              throw "$($check.Tool) is not LLVM 23.1.1: $summary"
+            }
+            $toolHash = (Get-FileHash -LiteralPath $tool -Algorithm SHA256).Hash.ToLowerInvariant()
+            $summary = ($versionLines | Select-Object -First 3) -join ' | '
+            Write-Host "LLVM_TOOL_ATTESTATION tool=$($check.Tool) sha256=$toolHash version=$summary"
+          }
+          (Join-Path $env:LLVM_ROOT 'bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "SIMPLE_LLVM_PATH=$env:LLVM_ROOT\bin\LLVM-C.dll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      # MSVC: set up Visual Studio developer environment
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
+
+      - name: Acquire and verify exact published phase-four producer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'rc71-msvc-evidence'
+          New-Item -ItemType Directory -Force $evidence | Out-Null
+          $producer = Join-Path $evidence 'rc71-p4.exe'
+          Invoke-WebRequest 'https://github.com/ormastes/simple/releases/download/rc-1.0.0-rc.71/simple-stage4-1.0.0-rc.71-windows-x86_64-msvc.exe' -OutFile $producer
+          $hash = (Get-FileHash $producer -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne '3cc67ee38ab1fdf46576b671f47ae6fa429f18d30dd8dc2dacc66ff4490b183f') { throw 'RC71 SHA256 mismatch' }
+          "producer_phase: 4`nproducer_sha256: $hash`nproducer_source: 8d226d6a95bdcd854be5c912e1ffa54781485a84`nsource_commit: $(git rev-parse HEAD)`nqualification: diagnostic_unverified_private_abi_candidate" | Set-Content "$evidence/provenance.sdn"
+      - name: Full canonical Windows alias materialization preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$(cygpath -u "$RUNNER_TEMP")/rc71-msvc-evidence"
+          git status --porcelain=v1 > "$evidence/checkout-before-materialization.txt"
+          sh scripts/setup/materialize-symlinks-windows.shs --approve-symlink-conversion --allow-receipt-root "$evidence" --receipt "$evidence/materialization.sdn" "$PWD" > "$evidence/materialization.log" 2>&1
+          cp scripts/setup/windows-materialized-pending-policy.tsv "$evidence/pending-policy.tsv"
+          git status --porcelain=v1 > "$evidence/expected-materialized-git-status.txt"
+          git diff --name-status > "$evidence/materialized-diff-names.txt"
+          # Receipt binds tracked source aliases and permitted pending build outputs.
+          # Root reviews pending records and expected status; no clean-tree assertion
+          # may mistake approved Windows link representation changes for source edits.
+      - name: Prepare explicit finite-root named Hello command
+        shell: bash
+        run: |
+          set -eu
+          export LLVM_SYS_231_PREFIX="$(cygpath -u "$LLVM_ROOT")"
+          export SIMPLE_LLVM_WIN_ROOT_23="$LLVM_SYS_231_PREFIX"
+          . scripts/setup/windows-msvc-bootstrap-env.shs
+          evidence="$(cygpath -u "$RUNNER_TEMP")/rc71-msvc-evidence"
+          mkdir -p "$evidence/cache/runtime" "$evidence/tmp"
+          {
+            printf '#!/usr/bin/env bash\nset -eu\n'
+            printf 'export LLVM_SYS_231_PREFIX=%q\n' "$LLVM_SYS_231_PREFIX"
+            printf 'export SIMPLE_LLVM_WIN_ROOT_23=%q\n' "$SIMPLE_LLVM_WIN_ROOT_23"
+            printf 'export PATH=%q\n' "$PATH"
+            printf 'export INCLUDE=%q\nexport LIB=%q\n' "$INCLUDE" "$LIB"
+            printf 'export SIMPLE_PROJECT_ROOT=%q\n' "$PWD"
+            printf 'export SIMPLE_RT_OBJ_CACHE_DIR=%q\n' "$evidence/cache/runtime"
+            printf 'export TMPDIR=%q\n' "$evidence/tmp"
+            printf 'cd %q\n' "$PWD"
+            printf '. scripts/bootstrap/stage3-native-host-link-policy.shs\n'
+            printf 'stage3_apply_native_host_link_policy x86_64-pc-windows-msvc shard msvc one-binary\n'
+            printf 'export OS=Windows_NT SIMPLE_WINDOWS_ABI=msvc SIMPLE_LINKER_FLAVOR=msvc CL=/TC\n'
+            printf 'export SIMPLE_BINARY=%q\n' "$evidence/rc71-p4.exe"
+            printf 'export SIMPLE_LIB=%q\n' "$PWD/src"
+            printf 'export SIMPLE_RUNTIME_PATH=%q\n' "$PWD/src/runtime"
+            printf 'export SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap SIMPLE_NATIVE_BUILD_TARGET=x86_64-pc-windows-msvc\n'
+            printf 'export SIMPLE_NATIVE_BUILD_CACHE_DIR=%q\n' "$evidence/cache"
+            printf 'export SIMPLE_FRONTEND_CACHE_DIR=%q\n' "$evidence/cache/frontend"
+            printf 'export SIMPLE_HIR_CACHE_DIR=%q\n' "$evidence/cache/hir"
+            printf 'export SIMPLE_BUILD_TRACE=1\n'
+            printf 'export SIMPLE_BUILD_TRACE_FILE=%q\n' "$evidence/build-trace"
+            printf 'export SIMPLE_CACHE_SCOPE=rc71-named-hello\n'
+            printf 'unset SIMPLE_BOOTSTRAP SIMPLE_BOOTSTRAP_STAGE3 SIMPLE_BOOTSTRAP_STAGE4 SIMPLE_BOOTSTRAP_WHOLE_PROGRAM SIMPLE_FILE_WORKERS\n'
+            printf '. scripts/bootstrap/lib/run-timeout.shs\n'
+            printf 'printf "hello\\n" > %q\n' "$evidence/expected"
+            printf 'set +e\nrun_timeout 900 %q native-build --var-profile dev --source test/04_smoke --entry test/04_smoke/bootstrap_hello_world.spl --target x86_64-pc-windows-msvc --backend llvm --runtime-bundle core-c-bootstrap --runtime-path %q --mode one-binary --threads 1 --cache-dir %q --output %q > %q 2>&1\n' "$evidence/rc71-p4.exe" "$PWD/src/runtime" "$evidence/cache" "$evidence/hello.exe" "$evidence/compile.log"
+            printf 'compile_status=$?\nprintf "compile_exit: %%s\\n" "$compile_status" > %q\n[ "$compile_status" -eq 0 ] || exit "$compile_status"\n' "$evidence/hello-terminal.sdn"
+            printf '[ -f %q ] && [ "$(wc -c < %q)" -gt 1024 ] || exit 1\n' "$evidence/hello.exe" "$evidence/hello.exe"
+            printf 'run_timeout 30 %q > %q 2>&1\nrun_status=$?\nprintf "run_exit: %%s\\n" "$run_status" >> %q\n[ "$run_status" -eq 0 ] || exit "$run_status"\ncmp -s %q %q || exit 1\n' "$evidence/hello.exe" "$evidence/stdout" "$evidence/hello-terminal.sdn" "$evidence/expected" "$evidence/stdout"
+            printf 'printf "exact_stdout: passed\\n" >> %q\n' "$evidence/hello-terminal.sdn"
+          } > "$evidence/run.sh"
+          git status --porcelain > "$evidence/source-status-before.txt"
+      - name: One bounded compiled P4 dev-profile Hello compile and actual output execution
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'rc71-msvc-evidence'
+          $profileEvidence = Join-Path $evidence 'dev-profile'
+          New-Item -ItemType Directory -Force $profileEvidence | Out-Null
+          foreach ($relative in @('config/var.sdn','variants/__init__.spl')) {
+            $path = Join-Path $env:GITHUB_WORKSPACE $relative
+            "$relative sha256=$((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant())" | Add-Content "$profileEvidence/config-hashes.sdn"
+            Copy-Item -LiteralPath $path -Destination (Join-Path $profileEvidence ([IO.Path]::GetFileName($path)))
+          }
+          Select-String -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'config/var.sdn') -Pattern '^    dev:' | ForEach-Object {$_.Line} | Set-Content "$profileEvidence/actual-declared-dev-profile.sdn"
+          foreach ($key in @('SIMPLE_VAR_PLATFORM','SIMPLE_VAR_HW','SIMPLE_VAR_LIB_CRYPTO','SIMPLE_VAR_UI_RENDERER','SIMPLE_VAR_PROCESSING_BACKEND')) {
+            "$key=$([Environment]::GetEnvironmentVariable($key))" | Add-Content "$profileEvidence/actual-variant-env.sdn"
+          }
+          "actual_host_os: Windows_NT`nactual_host_arch: $env:PROCESSOR_ARCHITECTURE`nrequested_profile: dev`nsource_candidate: 0fa0242a8eec49342cb6dc867b0a4be786f2a84e`nactual_expanded_argv: not_exposed_by_published_profile_planner`nactual_selected_cut_evidence: frozen_snapshot_metadata" | Set-Content "$profileEvidence/selection-provenance.sdn"
+          foreach ($relative in @('variants/platform/windows','variants/hw/x86_64','variants/ui/renderer/cpu','variants/platform/default','variants/hw/default','variants/lib/crypto/default','variants/ui/renderer/default','variants/processing/backend/default','variants/default')) {
+            "$relative exists_in_checkout=$(Test-Path -LiteralPath (Join-Path $env:GITHUB_WORKSPACE $relative) -PathType Container)" | Add-Content "$profileEvidence/eligible-dev-overlay-directories.sdn"
+          }
+          $os = Get-CimInstance Win32_OperatingSystem
+          "total_kib: $($os.TotalVisibleMemorySize)`nfree_kib: $($os.FreePhysicalMemory)" | Set-Content "$evidence/host-memory.sdn"
+          $rssCeiling = [math]::Min(16GB, [int64]$os.FreePhysicalMemory * 1KB - 4GB)
+          if ($rssCeiling -lt 1GB) { throw 'BLOCKED: less than useful 1GiB tree budget after fixed 4GiB reserve; no phase build launched' }
+          $env:SIMPLE_BUILD_MEMORY_RESERVE_BYTES = '4294967296'
+          "rss_ceiling_bytes: $rssCeiling`nreserve_bytes: 4294967296`nrequested_hello_threads: 1" | Add-Content "$evidence/host-memory.sdn"
+          $gitExe = (Get-Command git.exe).Source
+          $gitRoot = Split-Path (Split-Path $gitExe -Parent) -Parent
+          $bash = Join-Path $gitRoot 'bin/bash.exe'
+          if (!(Test-Path -LiteralPath $bash)) { throw 'Git-derived native Bash unavailable; WSL fallback forbidden' }
+          $script = "$env:RUNNER_TEMP/rc71-msvc-evidence/run.sh".Replace('\','/')
+          $process = Start-Process $bash -ArgumentList @('--noprofile', '--norc', ('"' + $script + '"')) -PassThru -WindowStyle Hidden -RedirectStandardOutput "$evidence/campaign.stdout.log" -RedirectStandardError "$evidence/campaign.stderr.log"
+          $watch = [Diagnostics.Stopwatch]::StartNew()
+          'samples |utc, rss_bytes, free_kib|' | Set-Content "$evidence/resources.sdn"
+          $guardInterrupted = $false
+          while (-not $process.HasExited) {
+            $all = @(Get-CimInstance Win32_Process)
+            $owned = [Collections.Generic.HashSet[uint32]]::new()
+            [void]$owned.Add([uint32]$process.Id)
+            do {
+              $added = $false
+              foreach ($item in $all) { if ($owned.Contains([uint32]$item.ParentProcessId)) { if ($owned.Add([uint32]$item.ProcessId)) { $added = $true } } }
+            } while ($added)
+            $rss = ($all | Where-Object {$owned.Contains([uint32]$_.ProcessId)} | Measure-Object WorkingSetSize -Sum).Sum
+            $free = (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory
+            "    $([DateTime]::UtcNow.ToString('o')), $rss, $free" | Add-Content "$evidence/resources.sdn"
+            if ($watch.Elapsed.TotalSeconds -ge 1050 -or $rss -gt $rssCeiling -or $free -lt 4GB/1KB) {
+              taskkill /PID $process.Id /T /F | Out-File "$evidence/interruption.log"
+              $guardInterrupted = $true
+              break
+            }
+            Start-Sleep -Seconds 15
+            $process.Refresh()
+          }
+          $process.WaitForExit()
+          $metadata = Join-Path $evidence 'source-authority-metadata'
+          New-Item -ItemType Directory -Force $metadata | Out-Null
+          $scv = Join-Path $env:GITHUB_WORKSPACE 'build/scv'
+          "actual_scv_root: $scv" | Set-Content "$metadata/paths.sdn"
+          foreach ($name in @('CURRENT')) {
+            $path = Join-Path $scv "source-inventory/$name"
+            if (Test-Path -LiteralPath $path -PathType Leaf) { Copy-Item -LiteralPath $path -Destination "$metadata/source-inventory-$name" }
+          }
+          $generations = Join-Path $scv 'source-inventory/generations'
+          Get-ChildItem -LiteralPath $generations -File -ErrorAction SilentlyContinue | Select-Object -First 8 | ForEach-Object {
+            "inventory_path: $($_.FullName) bytes: $($_.Length) sha256: $((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)" | Add-Content "$metadata/paths.sdn"
+            Select-String -LiteralPath $_.FullName -SimpleMatch 'test/04_smoke/bootstrap_hello_world.spl' | Select-Object -First 5 | ForEach-Object { $_.Line } | Add-Content "$metadata/selected-entry-rows.txt"
+          }
+          Get-ChildItem -LiteralPath (Join-Path $scv 'snapshots') -Directory -ErrorAction SilentlyContinue | Select-Object -First 16 | ForEach-Object {
+            $snapshot = $_
+            foreach ($name in @('SCV_COMPILE_SNAPSHOT','SCV_COMPILE_INVENTORY','SCV_COMPILE_RECEIPT')) {
+              $path = Join-Path $snapshot.FullName $name
+              if (Test-Path -LiteralPath $path -PathType Leaf) {
+                $file = Get-Item -LiteralPath $path
+                "snapshot_metadata: $path bytes: $($file.Length) sha256: $((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash)" | Add-Content "$metadata/paths.sdn"
+                if ($file.Length -le 4MB) { Copy-Item -LiteralPath $path -Destination (Join-Path $metadata ($snapshot.Name + '-' + $name)) }
+                Select-String -LiteralPath $path -SimpleMatch 'test/04_smoke/bootstrap_hello_world.spl' | Select-Object -First 5 | ForEach-Object { $_.Line } | Add-Content "$metadata/selected-entry-rows.txt"
+              }
+            }
+            foreach ($overlay in @('variants/platform/windows','variants/hw/x86_64','variants/ui/renderer/cpu','variants/platform/default','variants/hw/default','variants/lib/crypto/default','variants/ui/renderer/default','variants/processing/backend/default','variants/default')) {
+              "snapshot=$($snapshot.FullName) overlay=$overlay actual_in_frozen_cut=$(Test-Path -LiteralPath (Join-Path $snapshot.FullName $overlay) -PathType Container)" | Add-Content "$metadata/actual-overlay-cut.sdn"
+            }
+            $entry = Join-Path $snapshot.FullName 'test/04_smoke/bootstrap_hello_world.spl'
+            "snapshot_root: $($snapshot.FullName) entry_exists: $(Test-Path -LiteralPath $entry -PathType Leaf) source_root_exists: $(Test-Path -LiteralPath (Join-Path $snapshot.FullName 'test/04_smoke') -PathType Container)" | Add-Content "$metadata/paths.sdn"
+            if (Test-Path -LiteralPath $entry -PathType Leaf) { Get-FileHash -LiteralPath $entry -Algorithm SHA256 | Format-List | Out-File "$metadata/entry-$($snapshot.Name).txt" }
+          }
+          git status --porcelain=v1 | Set-Content "$metadata/source-status-after.txt"
+          "exit_code: $($process.ExitCode)" | Set-Content "$evidence/terminal.sdn"
+          if ($guardInterrupted) { throw "Owned named-Hello tree interrupted by timeout/resource guard; see retained receipt" }
+          if ($process.ExitCode -ne 0) { throw "Named Hello failed: $($process.ExitCode)" }
+      - name: Preserve diagnostic evidence even on failed admission or build
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc71-msvc-dev-profile-hello-${{ github.run_id }}
+          path: ${{ runner.temp }}/rc71-msvc-evidence
+          if-no-files-found: error
