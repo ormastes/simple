@@ -1,6 +1,9 @@
-# Caret Linux Podman launches write no session record; the shared-API Podman row cannot pass in the guest
+# Caret Linux Podman launches write no session record; shared-API Podman gate refuses root, but the guest runs it as root
 
-- Status: open. Both defects were found while preparing the P4 orchestrator runbook. Neither has a fix yet.
+- Status: open. Two defects, both found while preparing the P4 orchestrator runbook, and neither
+  has a fix yet: (1) a Caret Linux Podman launch writes no session record; (2) the
+  `podman_shared_api_live_spec` machine-policy gate refuses uid 0, but the QEMU guest wrapper runs
+  it as root (via `sudo`), so in the guest it can only report BLOCKED.
 - Severity: P2. A crashed Linux container session can never be listed, cleaned up or relaunched
   through the orchestrator, and a `--worktree` worktree is leaked after shutdown.
 - Found: 2026-11-30 on `release/1.0.0` at `71eff78f46d`, aarch64 Linux, rootless Podman
