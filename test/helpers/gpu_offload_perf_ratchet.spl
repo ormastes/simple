@@ -18,6 +18,7 @@ use std.io_runtime.{file_exists, file_read}
 use std.sosix.time.{sosix_time_now_unix_micros}
 
 extern fn rt_is_jit_runtime() -> bool
+extern fn rt_is_interpreter_runtime() -> bool
 
 val GPU_OFFLOAD_PERF_BUDGETS_PATH = "test/05_perf/gui/gpu_offload_perf_budgets.sdn"
 
@@ -37,15 +38,24 @@ fn gpu_perf_budget_permille(key: text) -> i64:
     -1
 
 fn gpu_perf_engine() -> text:
-    """`jit` when this spec runs on the seed JIT, else `interp`."""
+    """`jit`, `interp`, or `native` (AOT / unknown: no budget rows exist)."""
     val jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
-    if jit: "jit" else: "interp"
+    if jit:
+        return "jit"
+    val interp = unsafe(capabilities: [ffi]): rt_is_interpreter_runtime()
+    if interp:
+        return "interp"
+    "native"
 
 fn gpu_perf_budget_key(key: text) -> text:
-    """`<lane>_permille` -> `<lane>_jit_permille` under the JIT."""
-    if gpu_perf_engine() == "jit" and key.ends_with("_permille"):
+    """`<lane>_permille` (interp), `<lane>_jit_permille` (jit), or "" when the
+    engine has no measured rows (never judged against another engine's rows)."""
+    val engine = gpu_perf_engine()
+    if engine == "interp":
+        return key
+    if engine == "jit" and key.ends_with("_permille"):
         return key.slice(0, key.byte_len() - 9) + "_jit_permille"
-    key
+    ""
 
 fn gpu_perf_median(samples: [i64]) -> i64:
     if samples.len() == 0:
@@ -58,8 +68,10 @@ fn gpu_perf_ratio_permille(gpu_us: i64, software_us: i64) -> i64:
     (gpu_us * 1000) / denom
 
 fn gpu_perf_count_mismatches(a: [u32], b: [u32]) -> i64:
+    """Pixels that differ. A length mismatch counts every pixel of the longer
+    frame as wrong, so a short or empty frame can never sum to a pass."""
     if a.len() != b.len():
-        return -1
+        return if a.len() > b.len(): a.len() else: b.len()
     var diff: i64 = 0
     var i: i64 = 0
     while i < a.len():
@@ -71,6 +83,8 @@ fn gpu_perf_count_mismatches(a: [u32], b: [u32]) -> i64:
 fn gpu_perf_verdict(key: text, permille: i64) -> text:
     """"" when `permille` is within the committed ratchet, else the reason."""
     val row = gpu_perf_budget_key(key)
+    if row == "":
+        return "engine-not-measured:" + gpu_perf_engine() + ":" + key
     val budget = gpu_perf_budget_permille(row)
     if budget <= 0:
         return "budget-missing:" + row

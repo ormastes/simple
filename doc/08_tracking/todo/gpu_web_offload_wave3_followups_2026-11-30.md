@@ -71,6 +71,15 @@ Files: `src/lib/gc_async_mut/ui/gui_content_renderer.spl`,
     attributed. Software is unchanged: 4894 -> 4841 ms.
   - A software-window probe also grows about 26 MB per frame, both before
     and after. That growth is not on the GPU path and is not yet triaged.
+- Open (review of the retained cache, 2026-11-30; not fixed in this lane):
+  - A minimised GUI window keeps its retained engine; no frames are drawn
+    while it is minimised, and the engine is freed only on close, resize,
+    backend change or failure.
+  - `prepare_gpu_surface_replacement` does not release GUI content engines.
+    A surface/provider replacement keeps the per-window devices from before.
+  - `close_gpu_surface` returns `false` before `release_gui_content_engines()`
+    when `frame_ack_pending` is set, so a teardown attempted mid-ack keeps
+    the engines until a later successful close.
 - Open:
   - The SimpleOS compositor (`src/os/compositor/compositor.spl`) and desktop
     shell (`shell_runtime_methods.spl runtime_content_frames`) still use the
