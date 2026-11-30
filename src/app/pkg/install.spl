@@ -4,6 +4,7 @@
 # pkg add      -- adds dependency to package.sdn and installs
 # pkg remove   -- removes from package.sdn and cache
 
+use app.pkg.add_manifest.{PackageAddRequest, package_add_request, add_dependency_manifest_source, valid_package_dependency_alias}
 use app.pkg.manifest.{PackageManifest, Dependency, parse_manifest, parse_manifest_file, generate_manifest}
 use app.pkg.resolver.{resolve_all, ResolvedDep, ResolutionResult, locked_git_dependency, is_git_commit_id, confirm_git_origin, _locked_git_cache}
 use app.pkg.lock.{LockFile, LockEntry, parse_lock_file, write_lock_file, generate_lock_content}
@@ -21,19 +22,7 @@ use std.common.crypto.sha256.{sha256_text}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 
 fn valid_package_view_name(name: text) -> bool:
-    # This view currently materializes Git/path aliases as one component.
-    if name == "" or name.starts_with(".") or name.ends_with("."):
-        return false
-    for character in name.chars():
-        if not "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.".contains(character):
-            return false
-    val stem = name.split(".")[0].upper()
-    if stem == "CON" or stem == "PRN" or stem == "AUX" or stem == "NUL":
-        return false
-    if stem.len() == 4 and (stem.starts_with("COM") or stem.starts_with("LPT")):
-        if "123456789".contains(stem[3:]):
-            return false
-    true
+    valid_package_dependency_alias(name)
 
 @always_inline
 fn _read_package_source(path: text) -> Result<text, text>:
@@ -498,7 +487,7 @@ fn install_package_layout(layout: PackageInstallLayout, frozen: bool, dry_run: b
     result
 
 fn _install_package_layout_locked(layout: PackageInstallLayout, frozen: bool, dry_run: bool,
-        include_dev: bool, quiet: bool) -> Result<PackageInstallSummary, text>:
+        include_dev: bool, quiet: bool, added_view: PackageAddViewAttempt? = None) -> Result<PackageInstallSummary, text>:
     if not file_exists(layout.manifest_path):
         return Err("Manifest file not found: " + layout.manifest_path)
     # Parse and bind the same bytes; a second read could race a workspace edit.
@@ -576,8 +565,12 @@ fn _install_package_layout_locked(layout: PackageInstallLayout, frozen: bool, dr
             create_package_link(view, resolved.name, resolved.cache_path, witness)
         if not success:
             failed.push(resolved.name)
-        elif not quiet:
-            print "  Linked {resolved.name} ({resolved.version})"
+        else:
+            match added_view:
+                case Some(attempt): attempt.record(resolved)
+                case None: ()
+            if not quiet:
+                print "  Linked {resolved.name} ({resolved.version})"
     if failed.len() > 0 or resolution.resolved.len() != names.len():
         return Err("One or more packages failed to install: " + failed.join(", "))
 
@@ -600,112 +593,102 @@ fn _install_package_layout_locked(layout: PackageInstallLayout, frozen: bool, dr
 # pkg add <name> --git <url>
 # ============================================================================
 
+# Narrow ownership receipt for a previously absent alias during one locked add.
+# This is not serialized or accepted as authority for an existing destination.
+class PackageAddViewAttempt:
+    name: text
+    var materialized: ResolvedDep?
+
+    me record(resolved: ResolvedDep):
+        if resolved.name == self.name:
+            self.materialized = Some(resolved)
+
+fn _prepare_added_view_attempt(layout: PackageInstallLayout, name: text) -> Result<PackageAddViewAttempt?, text>:
+    val parent = file_canonicalize(layout.view_path) ?? ""
+    if parent != "":
+        if not dir_is_real_no_follow(parent): return Err("Package view parent is not a real directory")
+        val present = path_entry_present(parent + "/" + name)?
+        if present: return Ok(None)
+    else:
+        # Distinguish a genuinely absent view directory from a dangling link or
+        # unexpected non-directory. The project parent must already exist.
+        val present = path_entry_present(layout.view_path)?
+        if present: return Err("Package view parent cannot be adopted")
+    Ok(Some(PackageAddViewAttempt(name: name, materialized: None)))
+
+fn _rollback_added_view(layout: PackageInstallLayout, attempt: PackageAddViewAttempt?) -> Result<(), text>:
+    val receipt = match attempt:
+        case Some(value): value
+        case None: return Ok(())
+    val resolved = match receipt.materialized:
+        case Some(value): value
+        case None: return Ok(())
+    if not dir_is_real_no_follow(layout.view_path): return Err("Fresh package view parent changed")
+    val parent = file_canonicalize(layout.view_path) ?? ""
+    if parent == "": return Err("Fresh package view parent unavailable")
+    val destination = parent + "/" + receipt.name
+    if host_os() == "windows":
+        if resolved.source_type == "git":
+            val identity = sha256_text("simple-package-git-view-source/1:" + resolved.git_url)
+            if not sha256_lower_hex_valid(identity) or not dir_is_real_no_follow(destination) or
+                    not git_package_view_matches(destination, resolved.git_url, identity, resolved.git_commit):
+                return Err("Fresh Git view changed; retained for inspection")
+        elif resolved.source_type == "path":
+            if not windows_path_view_matches(destination, resolved.cache_path):
+                return Err("Fresh path view changed; retained for inspection")
+        else: return Err("Unsupported fresh package view")
+        val scratch = secure_temp_dir(parent, ".simple-failed-add-view-")?
+        if not file_rename(destination, scratch + "/view"):
+            return Err("Cannot relocate fresh package view; retained for inspection")
+    else:
+        if not package_link_matches(destination, resolved.cache_path) or not file_delete(destination):
+            return Err("Fresh package link changed or cannot be removed; retained for inspection")
+    Ok(())
+
+
 fn do_add(project_dir: text, package_spec: text, git_url: text, git_branch: text,
           git_tag: text, path_dep: text, is_dev: bool) -> i64:
-    val handle = file_lock(project_dir + "/package.lock.sdn.view-writer", 10)
-    if handle < 0:
-        return 1
-    val result = _do_add_locked(project_dir, package_spec, git_url, git_branch, git_tag, path_dep, is_dev)
-    file_unlock(handle)
-    result
-
-fn _do_add_locked(project_dir: text, package_spec: text, git_url: text, git_branch: text,
-          git_tag: text, path_dep: text, is_dev: bool) -> i64:
-    val manifest_path = "{project_dir}/package.sdn"
-    # Parse name and optional version from spec
-    var name = package_spec
-    var version_constraint = "*"
-    if package_spec.contains("@"):
-        val parts = package_spec.split("@")
-        name = parts[0]
-        if parts.len() > 1:
-            version_constraint = parts[1]
-
-    # Read and parse current manifest
-    val source = match _read_package_source(manifest_path):
-        case Ok(content): content
-        case Err(error):
-            print "pkg add: {error}"
+    val request = match package_add_request(package_spec, git_url, git_branch, git_tag, path_dep, is_dev):
+        case Ok(value): value
+        case Err(reason):
+            print "pkg add: {reason}"
             return 1
-    val manifest_result = parse_manifest(source)
-    var manifest: PackageManifest = PackageManifest.empty()
-    match manifest_result:
-        case Ok(m): manifest = m
-        case Err(e):
-            print "pkg add: {e}"
-            return 1
-
-    # Check if already exists
-    if manifest.has_dep(name):
-        print "pkg add: dependency '{name}' already exists."
-        print "Use 'simple pkg update {name}' to change it."
-        return 1
-
-    # Build dependency entry SDN text
-    var dep_sdn = ""
-    if path_dep != "":
-        dep_sdn = "    {name}:\n        path: {path_dep}\n"
-    elif git_url != "":
-        dep_sdn = "    {name}:\n        git: \"{git_url}\"\n"
-        if git_tag != "":
-            dep_sdn = "{dep_sdn}        tag: {git_tag}\n"
-        elif git_branch != "" and git_branch != "main":
-            dep_sdn = "{dep_sdn}        branch: {git_branch}\n"
-    elif version_constraint != "*":
-        dep_sdn = "    {name}: \"{version_constraint}\"\n"
-    else:
-        dep_sdn = "    {name}: \"*\"\n"
-
-    # Insert into manifest text
-    val section = if is_dev: "dev_dependencies" else: "dependencies"
-    var new_source = ""
-    if source.contains("{section}:"):
-        # Insert after section header
-        val lines = source.split("\n")
-        var result: [text] = []
-        var found_section = false
-        var inserted = false
-        for line in lines:
-            result.push(line)
-            if not inserted and line.trim() == "{section}:":
-                found_section = true
-            elif found_section and not inserted:
-                # Check if we're still in the section
-                if line.trim() == "" or (not line.starts_with("    ") and not line.starts_with("\t") and line.trim() != ""):
-                    # Insert before this line (end of section)
-                    # Actually insert before the blank line
-                    val last = result.pop()
-                    result.push(dep_sdn.trim_end())
-                    result.push(last)
-                    inserted = true
-        if not inserted:
-            result.push(dep_sdn.trim_end())
-        new_source = result.join("\n")
-    else:
-        # Add new section at end
-        new_source = "{source}\n{section}:\n{dep_sdn}"
-
-    val wrote = file_atomic_write(manifest_path, new_source)
-    if not wrote:
-        print "pkg add: failed to write {manifest_path}"
-        return 1
-
-    if path_dep != "":
-        print "Added {name} (path: {path_dep})"
-    elif git_url != "":
-        print "Added {name} (git: {git_url})"
-    else:
-        print "Added {name} ({version_constraint})"
-
-    # Auto-install the new dependency
-    print ""
     val layout = PackageInstallLayout(manifest_path: project_dir + "/package.sdn",
         lock_path: project_dir + "/package.lock.sdn", view_path: project_dir + "/packages")
-    match _install_package_layout_locked(layout, false, false, is_dev, false):
+    match add_package_layout(layout, request, false):
         case Ok(_): 0
         case Err(reason):
             print "pkg add: {reason}"
             1
+
+pub fn add_package_layout(layout: PackageInstallLayout, request: PackageAddRequest,
+        quiet: bool) -> Result<PackageInstallSummary, text>:
+    val handle = file_lock(layout.lock_path + ".view-writer", 10)
+    if handle < 0: return Err("Cannot acquire package view writer lock")
+    val result = _add_package_layout_locked(layout, request, quiet)
+    file_unlock(handle)
+    result
+
+fn _add_package_layout_locked(layout: PackageInstallLayout, request: PackageAddRequest,
+        quiet: bool) -> Result<PackageInstallSummary, text>:
+    val original = _read_package_source(layout.manifest_path)?
+    val prospective = add_dependency_manifest_source(original, request)?
+    val added_view = _prepare_added_view_attempt(layout, request.dependency.name)?
+    if not file_atomic_write(layout.manifest_path, prospective):
+        return Err("Failed to publish dependency manifest")
+    # Include all existing dev dependencies: adding a normal dependency must
+    # not silently remove them from the shared exact lock input selection.
+    match _install_package_layout_locked(layout, false, false, true, quiet, added_view):
+        case Ok(summary): Ok(summary)
+        case Err(reason):
+            # Remove only the new alias proven absent before this transaction.
+            # Other managed-view updates are not a multi-view rollback journal.
+            val cleanup_error = match _rollback_added_view(layout, added_view):
+                case Ok(_): ""
+                case Err(issue): "; " + issue
+            if not restore_package_manifest_if_unchanged(layout.manifest_path, prospective, original):
+                return Err(reason + cleanup_error + "; manifest rollback refused or failed; inspect current manifest")
+            Err(reason + cleanup_error + "; original manifest restored")
 
 
 # ============================================================================
