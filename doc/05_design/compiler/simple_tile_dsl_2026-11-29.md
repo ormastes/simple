@@ -113,7 +113,7 @@ Evidence: [R02]–[R11]. These are source/design observations, not successful co
 ### 2.2 Important compatibility decisions
 
 1. **Do not declare `gpu.tiles`, `gpu.fragment`, `gpu.pipeline`, or universal Simple-to-TileLang translation already implemented.** They are the proposed API in this document. *Fable revision 1.2:* still true on `release/1.0.0`; `src/compiler/70.backend/gpu_intrinsics.spl` has no tile/fragment/MMA identity. What **does** exist is the library-level easy form `std.gc_async_mut.gpu.tile` (`matrix_f16_bits`, `gemm`, `gemm_region`, exercised by `test/03_system/feature/processing/tile_source_gemm_spec.spl`, requirements TILE-01..03/PX-01/PX-07). It takes an explicit `ConfiguredSosixProcessingExecutor` argument; the implicit-executor `gpu.gemm(a, b)` form of §5 is a frontend task, not a library gap.
-2. **Reconcile `@simd` before shipping.** Existing documentation and compiler tier classification do not yet establish one fully qualified CPU-SIMD/GPU-SIMT meaning. *Fable revision 1.2:* unchanged — the only compiler occurrence is the tier label `case Simd: "simd"` in `src/compiler/50.mir/_MirLowering/function_lowering.spl`; the TL0 decision is still open and is lane TL0-A in the plan.
+2. **`@simd` is one intent; the iteration domain decides (owner decision 2026-11-30, "One intent, target decides").** `@simd` means data-parallel kernel intent. Inside a `gpu.tiles` / tile iteration domain it has cooperative GPU (SIMT) semantics; everywhere else it means CPU SIMD vectorization. It is the same annotation, not two; the domain resolves which semantics apply. The MIR tier label `case Simd: "simd"` in `src/compiler/50.mir/_MirLowering/function_lowering.spl` is unchanged (CPU-SIMD tier). The tile-domain classification is delivered with the HIR tile-domain flag (TL1-H); TL0-A is the decision record only.
 3. **Keep the existing annotation vocabulary.** The examples retain the requested `@simd` surface. Internally, tile iteration carries cooperative-kernel semantics; a CPU vector lane and a GPU thread are not the same thing.
 4. **Do not make arrow syntax a dependency of the tile project.** `acc = acc.mma(x, y)` is the baseline; `acc->mma(x, y)` is equivalent convenience after its general-language contract is implemented.
 5. **Preserve old fill/drawing behavior.** Extend the existing IR with explicit versioning and adapters, rather than forcing all existing users into an immediate rewrite.
@@ -1473,7 +1473,7 @@ These are **tile work packages under the existing processing/variation plan**, n
 Deliver:
 
 - Canonical operation semantics and numerical policy for FP16→FP32 GEMM+ReLU.
-- Decision for reconciled `@simd` behavior.
+- Decision for reconciled `@simd` behavior: DECIDED 2026-11-30 (owner decision, section 2.2).
 - Public API symbol/type declarations.
 - Tail, alias, and cooperative iteration specification.
 - Version/schema migration design.
@@ -1965,7 +1965,7 @@ No central decision of §1 changes. Every row below is a statement about what ex
 | R09 MIR symbol writes still allocate in live table | **current** | header of `mir_target_hir_symbol_writes.spl`. |
 | R10 syntax reference | **current** | — |
 | R11 arrow update parity gap | **partial** | HIR `arrow_update` flag + `E-ARROW-UPDATE-MISMATCH`; keep assignment as the baseline form. |
-| `@simd` reconciled meaning | **missing** | one MIR tier label only. |
+| `@simd` reconciled meaning | **decided 2026-11-30 (owner); classifier pending TL1-H** | one MIR tier label only. |
 | `gpu.tiles` / `gpu.fragment` / `gpu.pipeline` recognition | **missing** | `gpu_intrinsics.spl` has no tile identity. |
 | `gpu.gemm` easy form | **partial** | `std.gc_async_mut.gpu.tile.gemm` with explicit executor. |
 | CPU reference oracle (TL1) | **done for GEMM** | `processing_tile_gemm_cpu_execute`, 8 unit cases. |
