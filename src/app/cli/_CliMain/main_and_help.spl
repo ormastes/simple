@@ -84,6 +84,8 @@ use app.cli.bootstrap_internal_worker_routing.{
 use app.cli.parse_shard_main.{run_parse_shard}
 use app.cli.native_build_worker_entry.{run_native_build_worker_entry,
     native_build_worker_publish_failure_receipt_v1}
+use app.cli.native_build_main.{run_native_build_worker}
+use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
 use compiler.driver.driver_build.incremental.{native_build_declare_linked_worker_entry_v1}
 use app.startup.dynsmf_status.{run_product_dynsmf_status}
 use app.build_progress.cli.{run_build_progress_cli}
@@ -178,6 +180,51 @@ fn run_native_build_bootstrap(args: [text]) -> i64:
     _cli_eprint("The Rust seed is bootstrap-only; legacy CLI native-build fallback is disabled.")
     val _r = native_build_worker_publish_failure_receipt_v1(args, 1, reason)
     return 1
+
+# reason: CLI dispatch predicate checks raw argv tokens and env flag strings
+@allow(primitive_api)
+pub fn cli_native_build_uses_coordinator_v1(args: [text], worker_env: text, parse_shard: text,
+        hir_shard: text, mir_shard: text, hir_sharding: text, mir_sharding: text) -> bool:
+    """Route multi-threaded or sharded full-CLI native-build invocations through
+    the parallel shard coordinator instead of single-process serial compile."""
+    if worker_env == "1" or parse_shard != "" or hir_shard != "" or mir_shard != "" or args.len() <= 1:
+        return false
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--help" or a == "-h" or a == "--list-optimizations" or
+                a == "--emit-object" or a == "--emit-entry-object" or a.starts_with("--file-worker=") or
+                a.starts_with("--hir-shard=") or a.starts_with("--mir-shard=") or
+                a.starts_with("--parse-shard=") or a.starts_with("--parse-fibers="):
+            return false
+        i = i + 1
+    if hir_sharding == "1" or mir_sharding == "1" or args.contains("--entry-closure"):
+        return true
+    var j = 0
+    while j < args.len():
+        val a = args[j]
+        if (a == "--threads" or a == "--jobs" or a == "-j") and j + 1 < args.len():
+            if (args[j + 1].to_i64() ?? 0) > 1:
+                return true
+        elif a.starts_with("--threads="):
+            if (a.substring(10).to_i64() ?? 0) > 1:
+                return true
+        elif a.starts_with("--jobs="):
+            if (a.substring(7).to_i64() ?? 0) > 1:
+                return true
+        j = j + 1
+    false
+
+fn run_native_build_coordinator_v1(args: [text]) -> i64:
+    val worker_args = _cli_args_from(args, 1)
+    if worker_args.len() == 0:
+        return cli_native_build(args)
+    val marker = "SIMPLE_BOOTSTRAP_INTERNAL_NATIVE_BUILD_ROUTING"
+    val old_marker = native_build_env_saved_v1(marker)
+    env_set(marker, "1")
+    val result = run_native_build_worker(worker_args)
+    native_build_env_restore_v1(marker, old_marker)
+    result
 
 fn native_build_backend_supported(backend: text) -> bool:
     str_eq(backend, "llvm-lib") or str_eq(backend, "llvmlib") or str_eq(backend, "llvm") or str_eq(backend, "cranelift")
@@ -435,6 +482,11 @@ fn cli_main_with_execution_mode(force_interpreter: bool) -> i64:
         if _ensure_k1_backends_installed(selected_k1_policy) != 0:
             return 1
         if native_build_requests_simple_llvm(args):
+            if cli_native_build_uses_coordinator_v1(args, env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "",
+                    env_get("SIMPLE_PARSE_SHARD") ?? "", env_get("SIMPLE_HIR_SHARD") ?? "",
+                    env_get("SIMPLE_MIR_SHARD") ?? "", env_get("SIMPLE_HIR_SHARDING") ?? "",
+                    env_get("SIMPLE_MIR_SHARDING") ?? ""):
+                return run_native_build_coordinator_v1(args)
             return cli_native_build(args)
         return run_native_build_bootstrap(args)
 
