@@ -1,0 +1,116 @@
+# Domain & Backend Package SDK — Versioned Manifests, Bounded Schemas & Registration Coverage (M2, BE-01..BE-03)
+#
+# Architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md §10
+# Separates domain semantics, extension semantics/effects, target constraints, and
+# auto-generated implementation coverage from actual provider registration tables.
+
+enum SchemaConstraintKind:
+    Presence
+    EnumValue
+    Equality
+    BoundedRange
+    DivisibleBy
+    RankShape
+    CapabilityRequired
+
+impl SchemaConstraintKind:
+    fn name() -> text:
+        match self:
+            case SchemaConstraintKind.Presence: "presence"
+            case SchemaConstraintKind.EnumValue: "enum_value"
+            case SchemaConstraintKind.Equality: "equality"
+            case SchemaConstraintKind.BoundedRange: "bounded_range"
+            case SchemaConstraintKind.DivisibleBy: "divisible_by"
+            case SchemaConstraintKind.RankShape: "rank_shape"
+            case SchemaConstraintKind.CapabilityRequired: "capability_required"
+
+struct BoundedSchemaConstraint:
+    key: text
+    kind: SchemaConstraintKind
+    expected_text: text
+    min_val: i64
+    max_val: i64
+    divisor: i64
+
+struct PackageIdentityV1:
+    package_id: text
+    interface_version: text
+    grammar_version: text
+    schema_version: text
+    provider_abi_major: i64
+    package_digest: text
+    trusted_provenance: bool
+
+struct LoweringRegistrationEntry:
+    operation_id: text
+    operand_signature: text
+    implemented: bool
+    emulated: bool
+
+struct GeneratedLoweringTable:
+    provider_id: text
+    entries: [LoweringRegistrationEntry]
+
+impl GeneratedLoweringTable:
+    static fn from_entries(provider_id: text, entries: [LoweringRegistrationEntry]) -> GeneratedLoweringTable:
+        GeneratedLoweringTable(provider_id: provider_id, entries: entries)
+
+    fn supports_operation(operation_id: text, operand_signature: text) -> bool:
+        for e in self.entries:
+            if e.operation_id == operation_id and e.operand_signature == operand_signature:
+                return e.implemented
+        false
+
+struct ProviderManifestV1:
+    identity: PackageIdentityV1
+    domain_id: text
+    target_triple: text
+    required_capabilities: [text]
+    supported_capabilities: [text]
+    extern_symbols: [text]
+    abi_layout_digest: text
+    constraints: [BoundedSchemaConstraint]
+    lowering_table: GeneratedLoweringTable
+    unknown_schema_feature: text
+
+fn evaluate_bounded_constraint(
+    constraint: BoundedSchemaConstraint,
+    has_key: bool,
+    text_val: text,
+    int_val: i64,
+    capabilities: [text]
+) -> bool:
+    """Bounded generic schema evaluator (no loops, IO, callbacks, or solvers)."""
+    match constraint.kind:
+        case SchemaConstraintKind.Presence:
+            has_key
+        case SchemaConstraintKind.EnumValue | SchemaConstraintKind.Equality | SchemaConstraintKind.RankShape:
+            has_key and text_val == constraint.expected_text
+        case SchemaConstraintKind.BoundedRange:
+            if constraint.min_val > constraint.max_val:
+                return false
+            has_key and int_val >= constraint.min_val and int_val <= constraint.max_val
+        case SchemaConstraintKind.DivisibleBy:
+            if constraint.divisor <= 0:
+                return false
+            has_key and (int_val % constraint.divisor) == 0
+        case SchemaConstraintKind.CapabilityRequired:
+            for c in capabilities:
+                if c == constraint.expected_text:
+                    return true
+            false
+
+fn validate_provider_manifest_v0(manifest: ProviderManifestV1, host_abi_major: i64) -> Result<bool, text>:
+    """V0 package validation: ABI major, corrupt bounds, unknown required schema, provenance."""
+    if manifest.identity.package_digest == "" or not manifest.identity.trusted_provenance:
+        return Err("BE-02: untrusted or missing package digest for " + manifest.identity.package_id)
+    if manifest.identity.provider_abi_major != host_abi_major:
+        return Err("BE-02: provider ABI major mismatch for " + manifest.identity.package_id)
+    if manifest.unknown_schema_feature != "":
+        return Err("BE-02: unknown required schema feature '" + manifest.unknown_schema_feature + "'")
+    for c in manifest.constraints:
+        if c.kind == SchemaConstraintKind.BoundedRange and c.min_val > c.max_val:
+            return Err("BE-02: corrupt range bounds on constraint '" + c.key + "'")
+        if c.kind == SchemaConstraintKind.DivisibleBy and c.divisor <= 0:
+            return Err("BE-02: corrupt divisor on constraint '" + c.key + "'")
+    Ok(true)

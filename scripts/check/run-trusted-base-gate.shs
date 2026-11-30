@@ -1,0 +1,107 @@
+#!/bin/sh
+# Trusted BASE-pinned gate runner (closes BASE-manifest vs HEAD-checker gap).
+#
+# Architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md §18.3
+# Materializes BOTH `config/check/` and `scripts/check/` from `$BASE_SHA` into an
+# isolated temporary root while keeping candidate repo objects and working tree
+# accessible via symlinked top-level entries, so a PR cannot rewrite a gate
+# script in HEAD to weaken its own admission check.
+#
+# Usage:
+#   sh scripts/check/run-trusted-base-gate.shs --base <BASE_SHA> --ref <HEAD_SHA> \
+#       [--tier local] [--range <B..H>] [--jobs 8] [--budget 240] [--repo <ROOT>]
+
+set -eu
+
+BASE_SHA=""
+HEAD_SHA=""
+TIER="local"
+RANGE=""
+JOBS=8
+BUDGET=240
+REPO_ROOT=""
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --base) BASE_SHA="$2"; shift 2 ;;
+        --ref) HEAD_SHA="$2"; shift 2 ;;
+        --tier) TIER="$2"; shift 2 ;;
+        --range) RANGE="$2"; shift 2 ;;
+        --jobs) JOBS="$2"; shift 2 ;;
+        --budget) BUDGET="$2"; shift 2 ;;
+        --repo) REPO_ROOT="$2"; shift 2 ;;
+        *)
+            echo "run-trusted-base-gate: ERROR — unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
+    echo "run-trusted-base-gate: ERROR — --base and --ref are required" >&2
+    exit 2
+fi
+
+if [ -z "$REPO_ROOT" ]; then
+    REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+fi
+if [ -z "$RANGE" ]; then
+    RANGE="$BASE_SHA..$HEAD_SHA"
+fi
+
+# Verify BASE_SHA resolves and contains the trusted runner + manifest.
+if ! git -C "$REPO_ROOT" cat-file -e "$BASE_SHA:scripts/check/run-gate-tier.shs" 2>/dev/null; then
+    echo "run-trusted-base-gate: ERROR — BASE $BASE_SHA lacks scripts/check/run-gate-tier.shs" >&2
+    exit 2
+fi
+if ! git -C "$REPO_ROOT" cat-file -e "$BASE_SHA:config/check/must_check_gates.sdn" 2>/dev/null; then
+    echo "run-trusted-base-gate: ERROR — BASE $BASE_SHA lacks config/check/must_check_gates.sdn" >&2
+    exit 2
+fi
+
+TRUSTED_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/simple-trusted-base-gate.XXXXXX")
+cleanup() {
+    rm -rf "$TRUSTED_ROOT"
+}
+trap cleanup EXIT INT TERM
+
+# Link candidate repo entries (including .git) so git range queries see HEAD_SHA,
+# but materialize scripts/check and config/check exclusively from BASE_SHA.
+for entry in "$REPO_ROOT"/.[!.]* "$REPO_ROOT"/*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    base_name=$(basename "$entry")
+    case "$base_name" in
+        .|..|scripts|config) continue ;;
+        *) ln -s "$entry" "$TRUSTED_ROOT/$base_name" ;;
+    esac
+done
+
+mkdir -p "$TRUSTED_ROOT/scripts" "$TRUSTED_ROOT/config"
+if [ -d "$REPO_ROOT/scripts" ]; then
+    for sub in "$REPO_ROOT/scripts"/*; do
+        [ -e "$sub" ] || continue
+        sub_name=$(basename "$sub")
+        [ "$sub_name" = "check" ] && continue
+        ln -s "$sub" "$TRUSTED_ROOT/scripts/$sub_name"
+    done
+fi
+if [ -d "$REPO_ROOT/config" ]; then
+    for sub in "$REPO_ROOT/config"/*; do
+        [ -e "$sub" ] || continue
+        sub_name=$(basename "$sub")
+        [ "$sub_name" = "check" ] && continue
+        ln -s "$sub" "$TRUSTED_ROOT/config/$sub_name"
+    done
+fi
+
+git -C "$REPO_ROOT" archive "$BASE_SHA" scripts/check config/check | tar -xf - -C "$TRUSTED_ROOT"
+
+RUN_GATE_TIER_ROOT="$TRUSTED_ROOT" PRIVATE_IMPORT_BASE="$BASE_SHA" \
+    sh "$TRUSTED_ROOT/scripts/check/run-gate-tier.shs" \
+    --tier "$TIER" \
+    --range "$RANGE" \
+    --ref "$HEAD_SHA" \
+    --base "$BASE_SHA" \
+    --manifest-rev "$BASE_SHA" \
+    --jobs "$JOBS" \
+    --budget "$BUDGET"
