@@ -573,6 +573,52 @@ rdoc_validate_single_rdc() {
     return "$validate_code"
 }
 
+# A magic-valid .rdc can still be an empty frame: with software compositing the
+# Chromium GPU process submits no Vulkan work and RenderDoc writes a ~3 KB file
+# holding only device-creation chunks. Require renderdoccmd to read the file
+# back, report the Vulkan driver, and contain at least one vkCmdDraw*.
+# Rewrites rdoc_capture_status/reason in $2 (which must already say pass).
+rdoc_validate_rdc_vulkan_draws() {
+    content_rdc_cmd="$1"
+    content_env_path="$2"
+    content_rdc_file="$(sed -n 's/^rdoc_capture_file=//p' "$content_env_path" | tail -n 1)"
+    content_xml="$(dirname -- "$content_rdc_file")/rdc-convert.xml"
+    content_reason=pass
+    content_driver=""
+    content_draws=0
+    content_chunks=0
+    rm -f "$content_xml"
+    "$content_rdc_cmd" convert -f "$content_rdc_file" -o "$content_xml" -c xml >"$content_xml.log" 2>&1
+    content_convert_code=$?
+    if [ "$content_convert_code" -ne 0 ] || [ ! -s "$content_xml" ]; then
+        content_reason=rdc-unreadable
+    else
+        content_driver="$(sed -n 's/.*<driver[^>]*>\([^<]*\)<\/driver>.*/\1/p' "$content_xml" | head -n 1)"
+        content_draws="$(grep -c '<chunk [^>]*name="vkCmdDraw' "$content_xml" || true)"
+        content_chunks="$(grep -c '<chunk ' "$content_xml" || true)"
+        if [ "$content_driver" != "Vulkan" ]; then
+            content_reason=rdc-not-vulkan
+        elif [ "${content_draws:-0}" -lt 1 ]; then
+            content_reason=rdc-no-draw-calls
+        fi
+    fi
+    {
+        echo "rdoc_capture_convert_exit_code=$content_convert_code"
+        echo "rdoc_capture_convert_xml=$content_xml"
+        echo "rdoc_capture_rdc_driver=$content_driver"
+        echo "rdoc_capture_rdc_chunk_count=${content_chunks:-0}"
+        echo "rdoc_capture_rdc_draw_count=${content_draws:-0}"
+        echo "rdoc_capture_content_reason=$content_reason"
+    } >>"$content_env_path"
+    if [ "$content_reason" != pass ]; then
+        sed -e 's/^rdoc_capture_status=.*/rdoc_capture_status=fail/' \
+            -e "s/^rdoc_capture_reason=.*/rdoc_capture_reason=$content_reason/" \
+            "$content_env_path" >"$content_env_path.tmp" && mv "$content_env_path.tmp" "$content_env_path"
+        return 1
+    fi
+    return 0
+}
+
 rdoc_emit_chromium_gpu_process_exit_metadata() {
     log_path="$1"
 
@@ -1417,6 +1463,10 @@ rdoc_capture_electron_html() {
     set +e
     rdoc_validate_single_rdc "$out_dir" "$tmp_env"
     validate_code=$?
+    if [ "$validate_code" -eq 0 ]; then
+        rdoc_validate_rdc_vulkan_draws "$rdoc_cmd" "$tmp_env"
+        validate_code=$?
+    fi
     set -e
     cat "$tmp_env" >> "$env_path"
     return "$validate_code"
