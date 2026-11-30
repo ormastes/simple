@@ -1575,3 +1575,25 @@ deduct that elapsed time from child execution. An expired admission returns
 reset counters or release another owner's slot. Windows tagged child tokens must
 be registered until verified completion, then untracked exactly once. Never use
 a fresh helper process's counter to reset a live parent's private reservations.
+
+The parallel pool also prints a unique `tmp/.simple-test-collected/<pid>-<time>`
+invocation directory before launching children. Its durable `invocation.sdn`
+records selected runtime, request options, external request reference and indexed
+inventory once. Set `SIMPLE_TEST_RECEIPT_REQUEST` to the externally pinned request
+artifact when collecting a campaign. Each collected child writes `<index>.sdn`
+with its actual counts, class, timeout state and available owned completion
+proof before verified capture cleanup. These independent files survive a global
+campaign deadline; writing each child does not rewrite earlier receipts.
+
+An absent completion proof is recorded unavailable. Receipt failure preserves
+captures and blocks further admission; quarantine preserves its existing lease.
+Per-child journals carry failures and timeouts as observed, and do not themselves
+authorize automatic resume or turn unlaunched work into checkpoint progress.
+
+Non-OK child results retain bounded raw stdout/stderr and available BDD bytes
+as durable copies inside the invocation directory. Indexed receipts record
+archive paths relative to that directory, original capture paths, availability,
+and retention policy; missing evidence is unavailable. Copies commit before the
+indexed receipt. Originals remain retained too. Verified OK results alone may
+clean disposable captures after their receipt commits. Full omission records
+retain reasons, prerequisites, owners, tracking, artifacts and resume commands.
