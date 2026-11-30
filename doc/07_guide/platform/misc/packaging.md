@@ -197,7 +197,7 @@ through data-only review. [Registry admission example](https://github.com/ormast
 The `registry/` submodule pins the registry development snapshot to an exact
 commit. Ordinary installed clients use an explicit trusted binding and signed
 metadata. The upstream development descriptor leaves public installation and
-signed publication disabled. [Registry configuration](https://github.com/ormastes/simple_registry/blob/aa22b5951f3e8240a75cd938fc0c81e50a76d500/registry.sdn).
+signed publication disabled. [Registry configuration](https://github.com/ormastes/simple_registry/blob/9650bee0cbcec6cf58dac4002a6b0a506a3ed7d7/registry.sdn).
 
 For a qualified release, the publisher builds the declared payload, packs it,
 and records the exact archive digest and target. Review then admits the
