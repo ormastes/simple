@@ -5,7 +5,7 @@
   The defect is definite at unit level: the red spec below shows the projection hides forwarders.
   Its end-to-end reach depends on an open question. The aspect registry is filled at parse time,
   and it is not proven that it is populated in a shard worker whose HIR comes from the cache.
-- **Status:** fixed in source 2026-11-30 (`work/p3-selfhost-compiler-bugs-20261130`), options (a) + the
+- **Status:** fixed in source 2026-11-30 (`work/p3-shard-forward-advice-20261130`), options (a) + the
   refusal in (b); see "Fix (2026-11-30)" at the end. Verified on the Rust seed interpreter only
   (diagnostic tier), on pure predicates and HIR lowering. No shard build was run, and the registry
   question below is still open. The `@tag:in-development` tag is removed
