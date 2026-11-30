@@ -1109,6 +1109,9 @@ pub(crate) fn handle_method_call_with_self_update(
 ) -> Result<(Value, Option<(String, Value)>), CompileError> {
     if let Expr::MethodCall { receiver, .. } = value_expr {
         if let Some(name) = crate::interpreter::expr::receiver_root_identifier(receiver) {
+            // A receiver named by a pending `use lazy` of this module loads
+            // first, so `items.push(x)` writes the owner's storage.
+            crate::interpreter::interpreter_module::force_lazy_import_bound_here(name, env, functions, classes)?;
             crate::interpreter::expr::refresh_stale_module_global_receiver(env, name);
         }
     }

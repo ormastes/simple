@@ -511,7 +511,24 @@ pub(super) fn process_imports_and_assignments(
     // every class merged in by its imports. Built lazily, rebuilt after an
     // import. See init_classes_view.
     let mut init_classes_cache: Option<HashMap<String, Arc<ClassDef>>> = None;
+    // A lazy first-use load runs top-level code like the eager (flattened)
+    // lane: initializer errors propagate and top-level statements execute.
+    // Otherwise this per-module path keeps its historical lenient behaviour.
+    let strict = crate::interpreter::interpreter_module::lazy_init_strict();
+    // Errors raised while evaluating a top-level item are positioned at that
+    // item (as the eager module loop does, interpreter_eval.rs); the caller's
+    // statement span is restored afterwards, on error returns too.
+    struct RestoreSpan(Option<simple_parser::Span>);
+    impl Drop for RestoreSpan {
+        fn drop(&mut self) {
+            crate::interpreter::set_current_node_span(self.0.take());
+        }
+    }
+    let _restore_span = strict.then(|| RestoreSpan(crate::interpreter::get_current_node_span()));
     for item in items.iter() {
+        if strict {
+            crate::interpreter::set_current_node_span(item.span().map(Into::into));
+        }
         match item {
             Node::UseStmt(use_stmt) => {
                 init_classes_cache = None;
@@ -530,8 +547,13 @@ pub(super) fn process_imports_and_assignments(
                 // Evaluate module-level let statements (for global variables)
                 if let Some(init) = &stmt.value {
                     let init_classes = init_classes_view(&mut init_classes_cache, local_classes, global_classes);
-                    if let Ok(value) =
-                        evaluate_expr(init, env, local_functions, init_classes, local_enums, impl_methods)
+                    let evaluated = evaluate_expr(init, env, local_functions, init_classes, local_enums, impl_methods);
+                    if strict {
+                        if let Err(err) = evaluated {
+                            return Err(err);
+                        }
+                    }
+                    if let Ok(value) = evaluated
                     {
                         // Apply the declared type exactly as a local `val` does:
                         // an imported `val K: u64 = 0xFFFF_8000_0000_0000` must
@@ -624,21 +646,40 @@ pub(super) fn process_imports_and_assignments(
             Node::Assignment(stmt) => {
                 // Evaluate module-level assignments
                 if let Expr::Identifier(name) = &stmt.target {
-                    if let Ok(value) = evaluate_expr(
-                        &stmt.value,
-                        env,
-                        local_functions,
-                        local_classes,
-                        local_enums,
-                        impl_methods,
-                    ) {
+                    let evaluated =
+                        evaluate_expr(&stmt.value, env, local_functions, local_classes, local_enums, impl_methods);
+                    if strict {
+                        if let Err(err) = evaluated {
+                            return Err(err);
+                        }
+                    }
+                    if let Ok(value) = evaluated {
                         env.insert(name.clone(), value.clone());
                         // Export vars so they're visible after import
                         exports.insert(name.clone(), value.clone());
                         // Sync to MODULE_GLOBALS for the same reason as Node::Let above
                         record_owned_global(module_path, name, &value);
                     }
+                } else if strict {
+                    let init_classes = init_classes_view(&mut init_classes_cache, local_classes, global_classes);
+                    crate::interpreter::exec_node(item, env, local_functions, init_classes, local_enums, impl_methods)?;
                 }
+            }
+            // Top-level statements (`print ...`, `if`, loops): the eager lane runs
+            // them in source order (interpreter_eval.rs module loop); so does a
+            // lazy first-use load. An imported `main()` call never runs.
+            Node::Expression(_)
+            | Node::If(_)
+            | Node::For(_)
+            | Node::While(_)
+            | Node::Loop(_)
+            | Node::Match(_)
+            | Node::Context(_)
+            | Node::With(_)
+                if strict && !is_main_call(item) =>
+            {
+                let init_classes = init_classes_view(&mut init_classes_cache, local_classes, global_classes);
+                crate::interpreter::exec_node(item, env, local_functions, init_classes, local_enums, impl_methods)?;
             }
             Node::ExportUseStmt(export_stmt) => {
                 init_classes_cache = None;
@@ -707,6 +748,13 @@ pub(super) fn process_imports_and_assignments(
 /// var stayed unbound, so the module's own functions later reported
 /// "variable not found" (interp_transitive_import_private_globals_not_linked_2026-11-23).
 /// Local classes win over same-named imported ones.
+fn is_main_call(item: &Node) -> bool {
+    matches!(
+        item,
+        Node::Expression(Expr::Call { callee, .. }) if matches!(callee.as_ref(), Expr::Identifier(name) if name == "main")
+    )
+}
+
 fn init_classes_view<'a>(
     cache: &'a mut Option<HashMap<String, Arc<ClassDef>>>,
     local_classes: &HashMap<String, Arc<ClassDef>>,
@@ -735,11 +783,13 @@ fn process_use_stmt(
         return Ok(());
     }
 
-    // Note: `use lazy` is parsed but loaded eagerly in the Rust bootstrap interpreter.
-    // Actual lazy/deferred loading is implemented in the Simple interpreter
-    // (src/compiler/10.frontend/core/interpreter/eval_stmts.spl).
+    // `use lazy`: register only; the module is loaded on first use of a name
+    // it binds (interpreter_module/lazy_imports.rs). Parity with the
+    // pure-Simple interpreter's register_deferred_module (eval_decls.spl).
     if use_stmt.is_lazy {
-        trace!("Loading lazy import eagerly (Rust bootstrap): {:?}", use_stmt.path);
+        trace!("Deferring lazy import: {:?}", use_stmt.path);
+        crate::interpreter::interpreter_module::register_lazy_import(use_stmt, module_path, module_owner(module_path));
+        return Ok(());
     }
 
     // Recursively load imported modules
@@ -754,6 +804,7 @@ fn process_use_stmt(
             .unwrap_or_else(|| "module".to_string()),
     };
 
+    let failures_before = crate::interpreter::interpreter_module::lazy_init_failure_events();
     match crate::interpreter::interpreter_module::module_loader::load_and_merge_module(
         use_stmt,
         module_path,
@@ -854,6 +905,17 @@ fn process_use_stmt(
         }
         Err(e) if super::super::module_loader::is_unprovided_use_error(&e) => return Err(e),
         Err(e) if super::super::module_loader::is_circular_import_error(&e) => return Err(e),
+        // Under a lazy first-use load, a dependency whose OWN evaluation failed
+        // (now, or refused as already failed) fails this module too, as it
+        // fails the whole run on the eager lane: a half-initialized module must
+        // not be usable. Resolution and use-list errors stay lenient (empty
+        // dict below), exactly as the eager per-module path tolerates them.
+        Err(e)
+            if crate::interpreter::interpreter_module::lazy_init_strict()
+                && crate::interpreter::interpreter_module::lazy_init_failure_events() != failures_before =>
+        {
+            return Err(e)
+        }
         Err(_e) => {
             // Module loading failed - use empty dict
             env.insert(binding_name.clone(), Value::Dict(Arc::new(crate::value::DictMap::new())));
