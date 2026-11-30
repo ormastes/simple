@@ -14,7 +14,7 @@
 # bump_*_gen — is exactly what the B-04 migration replaces with path_state
 # table reads/writes. Nothing else in SCV may depend on the on-disk layout.
 
-use std.nogc_sync_mut.io.file_ops.{file_read_bytes, file_write_bytes}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_bytes, file_atomic_write_bytes}
 
 struct ScvWtEntry:
     path: text
@@ -149,29 +149,38 @@ fn scv_wtindex_save(path: text, idx: ScvWtIndex) -> bool:
         out = _wt_put_i64(out, e.clock)
         out = _wt_put_i64(out, e.dirty_gen)
         out = _wt_put_i64(out, e.ignore_gen)
-    file_write_bytes(path, out)
+    file_atomic_write_bytes(path, out)
 
-# Load an index. A missing file or any structural corruption (bad magic,
-# truncated field) fails CLOSED to a fresh empty index — callers rescan.
-fn scv_wtindex_load(path: text) -> ScvWtIndex:
+pub fn scv_wtindex_path(root: text) -> text:
+    "{root}/.scv/meta/worktree_index.bin"
+
+@allow(primitive_api)  # Worktree index existence predicate
+pub fn scv_wtindex_exists(root: text) -> bool:
+    file_exists(scv_wtindex_path(root))
+
+# Load an index and report whether a valid SCVIDX1 file was present on disk.
+@allow(primitive_api)  # Checked worktree index load presence flag
+pub fn scv_wtindex_load_checked(path: text) -> (bool, ScvWtIndex):
+    if not file_exists(path):
+        return (false, scv_wtindex_new())
     val data = file_read_bytes(path) ?? []
     if data.len() == 0:
-        return scv_wtindex_new()
+        return (false, scv_wtindex_new())
     val (magic, p0) = _wt_get_str(data, 0)
     if p0 < 0 or magic != "SCVIDX1":
-        return scv_wtindex_new()
+        return (false, scv_wtindex_new())
     val (dirty, p1) = _wt_get_i64(data, p0)
     val (ignore, p2) = _wt_get_i64(data, p1)
     val (count, p3) = _wt_get_i64(data, p2)
     if p3 < 0 or count < 0:
-        return scv_wtindex_new()
+        return (false, scv_wtindex_new())
     var idx = ScvWtIndex(dirty_generation: dirty, ignore_generation: ignore, entries: [])
     var pos = p3
     var i = 0
     while i < count:
         val (epath, a) = _wt_get_str(data, pos)
         if a < 0:
-            return scv_wtindex_new()
+            return (false, scv_wtindex_new())
         val (mode, b) = _wt_get_i64(data, a)
         val (size, c) = _wt_get_i64(data, b)
         val (mtime, d) = _wt_get_i64(data, c)
@@ -183,7 +192,7 @@ fn scv_wtindex_load(path: text) -> ScvWtIndex:
         val (dgen, k) = _wt_get_i64(data, j)
         val (igen, m) = _wt_get_i64(data, k)
         if m < 0:
-            return scv_wtindex_new()
+            return (false, scv_wtindex_new())
         idx.entries.push(ScvWtEntry(path: epath, mode: mode, size: size,
                                     mtime_ms: mtime, ctime_ms: ctime,
                                     worktree_content_id: wt_cid,
@@ -192,4 +201,17 @@ fn scv_wtindex_load(path: text) -> ScvWtIndex:
                                     dirty_gen: dgen, ignore_gen: igen))
         pos = m
         i = i + 1
+    if pos != data.len():
+        return (false, scv_wtindex_new())
+    (true, idx)
+
+# Load an index. A missing file or any structural corruption (bad magic,
+# truncated field) fails CLOSED to a fresh empty index — callers rescan.
+fn scv_wtindex_load(path: text) -> ScvWtIndex:
+    val (_ok, idx) = scv_wtindex_load_checked(path)
     idx
+
+export ScvWtEntry, ScvWtIndex
+export scv_wtindex_new, scv_wtindex_empty_entry, scv_wtindex_upsert, scv_wtindex_get, scv_wtindex_remove
+export scv_wtindex_bump_dirty_gen, scv_wtindex_bump_ignore_gen, scv_wtindex_save, scv_wtindex_load
+export scv_wtindex_path, scv_wtindex_exists, scv_wtindex_load_checked

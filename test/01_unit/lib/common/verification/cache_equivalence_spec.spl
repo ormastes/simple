@@ -1,0 +1,130 @@
+# Purpose and audience: executable specification for cache path canonicalization, .spab frontend cache equivalence, active-session eviction guard, and extended TLA+ safety specs.
+# @req REQ-DET-ARCH-TLA-01 REQ-DET-ARCH-CACHE-02 REQ-DET-ARCH-CACHE-03
+# architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md
+
+use std.spec
+use std.spec.step
+use std.common.verification.cache_equivalence.{
+    PathCanonicalRequest, PathCanonicalResult,
+    CacheEquivalenceInput, CacheEquivalenceReport,
+    CacheEvictionCheck, CacheEvictionDecision,
+    canonicalize_cache_path_key,
+    check_frontend_cache_equivalence,
+    evaluate_cache_eviction_guard
+}
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn read_spec_file(path: text) -> text:
+    rt_file_read_text(path) ?? ""
+
+describe "Cache equivalence, path canonicalization, eviction guard, and TLA+ production specs":
+    it "canonicalizes Windows and POSIX cache path keys deterministically":
+        step("normalize Windows separators, dot segments, parent segments, and case")
+        val win_req = PathCanonicalRequest(
+            raw_path: "C:\\Foo\\./bar\\..\\baz.spl",
+            is_windows: true
+        )
+        val win_res = canonicalize_cache_path_key(win_req)
+        expect(win_res.canonical_path).to_equal("c:/foo/baz.spl")
+        expect(win_res.changed).to_equal(true)
+
+        val canonical_req = PathCanonicalRequest(
+            raw_path: "c:/foo/baz.spl",
+            is_windows: true
+        )
+        val canonical_res = canonicalize_cache_path_key(canonical_req)
+        expect(canonical_res.canonical_path).to_equal("c:/foo/baz.spl")
+        expect(canonical_res.changed).to_equal(false)
+
+        step("normalize POSIX duplicate slashes and trailing slash while preserving case")
+        val posix_req = PathCanonicalRequest(
+            raw_path: "/Src//Lib/./Common/../Foo/",
+            is_windows: false
+        )
+        val posix_res = canonicalize_cache_path_key(posix_req)
+        expect(posix_res.canonical_path).to_equal("/Src/Lib/Foo")
+        expect(posix_res.changed).to_equal(true)
+
+    it "detects .spab frontend cache symbol divergence and accepts equivalent symbol tables (E-CACHE-002)":
+        step("reject cached unit with empty symbol table for non-empty clean build")
+        val empty_hit = check_frontend_cache_equivalence(CacheEquivalenceInput(
+            module_name: "app.custom_prim",
+            clean_unit_symbols: ["CustomInt", "CustomInt.add"],
+            cached_unit_symbols: [],
+            clean_symbol_count: 2,
+            cached_symbol_count: 0
+        ))
+        expect(empty_hit.equivalent).to_equal(false)
+        expect(empty_hit.code).to_equal("E-CACHE-002")
+
+        step("reject cached unit with symbol list mismatch")
+        val mismatch_hit = check_frontend_cache_equivalence(CacheEquivalenceInput(
+            module_name: "app.custom_prim",
+            clean_unit_symbols: ["CustomInt", "CustomInt.add"],
+            cached_unit_symbols: ["CustomInt", "CustomInt.sub"],
+            clean_symbol_count: 2,
+            cached_symbol_count: 2
+        ))
+        expect(mismatch_hit.equivalent).to_equal(false)
+        expect(mismatch_hit.code).to_equal("E-CACHE-002")
+
+        step("accept matching clean and cached symbol tables")
+        val ok_hit = check_frontend_cache_equivalence(CacheEquivalenceInput(
+            module_name: "app.custom_prim",
+            clean_unit_symbols: ["CustomInt", "CustomInt.add"],
+            cached_unit_symbols: ["CustomInt", "CustomInt.add"],
+            clean_symbol_count: 2,
+            cached_symbol_count: 2
+        ))
+        expect(ok_hit.equivalent).to_equal(true)
+        expect(ok_hit.code).to_equal("OK")
+
+    it "protects active session cache entries from eviction while allowing older sessions (E-CACHE-003)":
+        step("block eviction for active session entry")
+        val blocked = evaluate_cache_eviction_guard(CacheEvictionCheck(
+            entry_session_id: "sess-42",
+            active_session_id: "sess-42",
+            entry_key: "c:/foo/baz.spl"
+        ))
+        expect(blocked.allow_evict).to_equal(false)
+        expect(blocked.code).to_equal("E-CACHE-003")
+
+        step("allow eviction for superseded session entry")
+        val allowed = evaluate_cache_eviction_guard(CacheEvictionCheck(
+            entry_session_id: "sess-41",
+            active_session_id: "sess-42",
+            entry_key: "c:/foo/baz.spl"
+        ))
+        expect(allowed.allow_evict).to_equal(true)
+        expect(allowed.code).to_equal("OK")
+
+    it "verifies BuildRunnerProd and FileLockProtocol TLA+ extensions while preserving Appendix A.1 BuildRunner":
+        step("verify BuildRunnerProd.tla and BuildRunnerProd.cfg extensions")
+        val prod_tla = read_spec_file("spec/tla/BuildRunnerProd.tla")
+        val prod_cfg = read_spec_file("spec/tla/BuildRunnerProd.cfg")
+        expect(prod_tla).to_contain("activeCache")
+        expect(prod_tla).to_contain("evictedTasks")
+        expect(prod_tla).to_contain("WorkerCrash(w)")
+        expect(prod_tla).to_contain("EvictCache(t)")
+        expect(prod_tla).to_contain("MonotonicBatchPass")
+        expect(prod_tla).to_contain("NoEvictActiveSessionEntries")
+        expect(prod_cfg).to_contain("MonotonicBatchPass")
+        expect(prod_cfg).to_contain("NoEvictActiveSessionEntries")
+
+        step("verify FileLockProtocol.tla and FileLockProtocol.cfg extensions")
+        val lock_tla = read_spec_file("spec/tla/FileLockProtocol.tla")
+        val lock_cfg = read_spec_file("spec/tla/FileLockProtocol.cfg")
+        expect(lock_tla).to_contain("procState")
+        expect(lock_tla).to_contain("StopProc(c)")
+        expect(lock_tla).to_contain("DieProc(c)")
+        expect(lock_tla).to_contain("ReclaimDeadLock(c)")
+        expect(lock_tla).to_contain("ReclaimGuardSafety")
+        expect(lock_cfg).to_contain("ReclaimGuardSafety")
+
+        step("verify Appendix A.1 BuildRunner.tla and BuildRunner.cfg remain untouched")
+        val base_tla = read_spec_file("spec/tla/BuildRunner.tla")
+        val base_cfg = read_spec_file("spec/tla/BuildRunner.cfg")
+        expect(base_tla).to_contain("VARIABLES state, owner")
+        expect(base_tla).to_contain("OwnerMatchesState")
+        expect(base_cfg).to_contain("INVARIANTS TypeOK NoInvalidPublication OwnerMatchesState SingleOwner NoStuckNonterminal")

@@ -18,6 +18,8 @@ use compiler.driver.driver_types (CompileOptions, CompileMode, CompileResult, Ou
 use compiler.common.driver_core_types (driver_core_compile_options_default, compileoptions_normalize_mir_optimization)
 use app.io.aspect_params_env.{aspect_params_from_env}
 use compiler.driver.driver_xray_policy.{xray_trace_instrumentation_enabled, xray_sdn_trace_instrumentation}
+use compiler.driver.driver_backend_plugin_selection.{
+    driver_portable_mir_backend_v1, driver_portable_mir_output_extension_v1}
 use std.platform.{host_os, host_arch}
 use compiler.mir_opt.mir_opt_integration (mir_optimization_inventory_lines)
 use std.common.convert.{try_parse_int}
@@ -116,7 +118,7 @@ pub fn cli_compile_pure_simple_mode_text(output_format: text) -> text:
     ""
 
 # Pure Simple compiler implementation (no Rust SFFI dependency)
-fn cli_compile_pure_simple(source_file: text, output_file: text, output_format: text, backend: text, verbose: bool, release: bool, low_memory: bool, opt_level: i64, profile: text, debug_trace_level: text, coverage_enabled: bool, mcdc_mode_text: text, mcdc_owner_bytes: i64, mcdc_global_bytes: i64, xray_enabled: bool = false, native_target: text = "", nogc_require_strict: bool = false) -> i64:
+fn cli_compile_pure_simple(source_file: text, output_file: text, output_format: text, backend: text, verbose: bool, release: bool, low_memory: bool, opt_level: i64, profile: text, debug_trace_level: text, coverage_enabled: bool, mcdc_mode_text: text, mcdc_owner_bytes: i64, mcdc_global_bytes: i64, xray_enabled: bool = false, native_target: text = "", nogc_require_strict: bool = false, backend_plugin_path: text = "") -> i64:
     var out = output_file
     if out == "":
         # Default output based on format
@@ -167,6 +169,7 @@ fn cli_compile_pure_simple(source_file: text, output_file: text, output_format: 
     options.opt_level = opt_level
     if backend != "" and backend != "auto":
         options.backend = backend
+    options.backend_plugin_path = backend_plugin_path
     if debug_trace_level != "":
         options.debug_trace_level = debug_trace_level
     options.coverage_enabled = coverage_enabled
@@ -367,6 +370,7 @@ pub fn cli_compile(args: [text]) -> i64:
     var emit: text = "elf"
     var output_format: text = ""
     var backend: text = "auto"
+    var backend_plugin_path: text = ""
     var verbose: bool = false
     var release: bool = false
     var use_lto: bool = false
@@ -410,6 +414,7 @@ pub fn cli_compile(args: [text]) -> i64:
             print "  --format=<fmt>        Output: native, smf, self-contained (sc), both"
             print "  --native              Compile to native binary via C codegen + gcc"
             print "  --backend=<backend>   Backend: auto, cranelift, llvm, vhdl, c, cuda, vulkan (default: auto)"
+            print "  --backend-plugin <path>  Load the selected backend's portable MIR provider"
             print "  --emit-vulkan-spirv-assembly <path>  Emit Vulkan SPIR-V assembly"
             print "  --driver-mode=<mode>  Driver packaging mode: dynamic emits .lsm"
             print "  --emit-c              Emit C++20 source code (C backend)"
@@ -480,6 +485,18 @@ pub fn cli_compile(args: [text]) -> i64:
                 backend = args[i]
             else:
                 _cli_eprint("Error: --backend requires an argument")
+                return 1
+        elif arg == "--backend-plugin" or arg.starts_with("--backend-plugin="):
+            if arg == "--backend-plugin":
+                i = i + 1
+                if i >= args.len() or args[i].starts_with("-"):
+                    _cli_eprint("Error: --backend-plugin requires a non-empty path")
+                    return 1
+                backend_plugin_path = args[i]
+            else:
+                backend_plugin_path = arg.substring("--backend-plugin=".len())
+            if backend_plugin_path.trim() == "":
+                _cli_eprint("Error: --backend-plugin requires a non-empty path")
                 return 1
         elif arg.starts_with("--emit-vulkan-spirv-assembly="):
             vulkan_assembly_output = arg.substring("--emit-vulkan-spirv-assembly=".len())
@@ -740,6 +757,29 @@ pub fn cli_compile(args: [text]) -> i64:
             val xray_origin = if xray_from_sdn: " (requested by simple.sdn trace.instrumentation: dynamic)" else: ""
             _cli_eprint("Error: {xray_error}{xray_origin}")
             return 1
+
+    if backend_plugin_path != "":
+        val configured = if emit_c and backend == "auto": "c" else: backend
+        val portable_backend = driver_portable_mir_backend_v1(configured)
+        if portable_backend == "" or driver_mode != "" or
+                (output_format != "" and output_format != "native") or (emit_c and portable_backend != "c"):
+            _cli_eprint("Error: compile --backend-plugin requires a supported portable MIR output backend")
+            return 1
+        if xray_enabled:
+            _cli_eprint("Error: portable MIR source output does not support --xray")
+            return 1
+        if mcdc_route_requested:
+            cli_reject_unsupported_mcdc_route("portable MIR source output", mcdc_mode_text)
+            return 1
+        if vulkan_assembly_output != "":
+            output_file = vulkan_assembly_output
+        if output_file == "":
+            _cli_dir_create_impl("build/native", true)
+            val extension = driver_portable_mir_output_extension_v1(portable_backend)
+            output_file = "build/native/{_cli_compile_default_stem(source_file)}{extension}"
+        return cli_compile_pure_simple(source_file, output_file, "native", portable_backend, verbose, release,
+            low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text,
+            mcdc_owner_bytes, mcdc_global_bytes, false, target, nogc_require_strict, backend_plugin_path)
 
     if driver_mode != "":
         if mcdc_route_requested:

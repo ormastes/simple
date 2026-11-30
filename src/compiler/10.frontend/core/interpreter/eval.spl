@@ -21,8 +21,19 @@ extern fn rt_coverage_decision_probe(decision_id: i64, result: bool,
 extern fn rt_coverage_condition_probe(decision_id: i64, condition_id: i64,
     result: bool, file: text, line: i64, column: i64)
 
+var _interp_cov_enabled: bool = false
+var _interp_cov_initialized: bool = false
+
+fn interp_refresh_coverage_cache() -> bool:
+    """Refresh the cached rt_coverage_enabled() flag on eval entry/reset."""
+    _interp_cov_enabled = rt_coverage_enabled()
+    _interp_cov_initialized = true
+    _interp_cov_enabled
+
 fn interp_coverage_enabled() -> bool:
-    rt_coverage_enabled()
+    if not _interp_cov_initialized:
+        return interp_refresh_coverage_cache()
+    _interp_cov_enabled
 
 # The runtime SFFI ABI is decision-id/result/file/line/column.  Keep the
 # compiler-owned ID stable for one parsed AST: an execution counter produces a
@@ -30,7 +41,7 @@ fn interp_coverage_enabled() -> bool:
 # represent a source decision.  The condition probe records the evaluated
 # `if` predicate as condition 0 of that decision.
 fn record_decision(file: text, line: i64, column: i64, decision_id: i64, taken: bool):
-    if rt_coverage_enabled():
+    if interp_coverage_enabled():
         rt_coverage_decision_probe(decision_id, taken, file, line, column)
         rt_coverage_condition_probe(decision_id, 0, taken, file, line, column)
 
@@ -46,17 +57,17 @@ fn coverage_condition_id(condition_eid: i64) -> i64:
     -1
 
 fn coverage_span_decision_id(span_id: i64) -> i64:
-    if rt_coverage_enabled():
+    if interp_coverage_enabled():
         if span_is_valid(span_id): return span_start(span_id) + 1
     -1
 
 fn record_control_decision(file: text, line: i64, column: i64, decision_id: i64, taken: bool):
-    if rt_coverage_enabled():
+    if interp_coverage_enabled():
         rt_coverage_decision_probe(decision_id, taken, file, line, column)
 
 fn record_control_condition(decision_id: i64, condition_eid: i64, taken: bool):
     if decision_id < 0: return
-    if rt_coverage_enabled():
+    if interp_coverage_enabled():
         val condition_node = expr_get(condition_eid)
         val condition_span = condition_node.span_id
         var condition_line: i64 = 0
@@ -513,6 +524,8 @@ fn eval_reset():
     # (or hit a stale entry) — the re-entrancy defect tracked in
     # doc/08_tracking/bug/pure_simple_interpreter_core_jit_interpret_not_reentrant_2026-08-20.md
     enum_table_reset()
+    eval_call_cache_reset()
+    val _cov = interp_refresh_coverage_cache()
 
 pub fn eval_set_error(msg: text):
     eval_had_error = true
@@ -758,6 +771,7 @@ fn eval_ident(eid: i64) -> i64:
     # Try deferred (lazy) modules before giving up
     val forced_ok = try_force_any_deferred_for(name, eval_caller_file())
     if forced_ok == 1:
+        eval_call_cache_reset()
         var decl_id2 = func_resolve_for_caller(eval_caller_file(), name)
         if decl_id2 < 0:
             decl_id2 = func_flat_lookup_for_caller(eval_caller_file(), name)
@@ -809,13 +823,14 @@ fn eval_if_expr(eid: i64) -> i64:
     val else_id = expr_get_extra(eid)
 
     var decision_id: i64 = -1
-    if rt_coverage_enabled():
+    val cov_on = interp_coverage_enabled()
+    if cov_on:
         decision_id = coverage_span_decision_id(expr_get_span(eid))
     val cond_val = eval_control_condition(cond_id, decision_id)
     if eval_had_error: return -1
 
     val taken = val_is_truthy(cond_val)
-    if rt_coverage_enabled():
+    if cov_on:
         val span_id = expr_get_span(eid)
         if span_is_valid(span_id):
             record_control_decision(coverage_owner_file(), span_line(span_id), span_col(span_id), span_start(span_id) + 1, taken)
@@ -1060,7 +1075,8 @@ fn eval_while_expr(eid: i64) -> i64:
     var iterations: i64 = 0
     val max_iterations: i64 = 1000000
     var decision_id: i64 = -1
-    if rt_coverage_enabled():
+    val cov_on = interp_coverage_enabled()
+    if cov_on:
         decision_id = coverage_span_decision_id(e_node.span_id)
 
     while iterations < max_iterations:
@@ -1071,9 +1087,8 @@ fn eval_while_expr(eid: i64) -> i64:
         if eval_had_error: break
         val taken = val_is_truthy(cond_val)
         # Coverage bookkeeping (owner-file lookup, span line/col decode) is
-        # gated on rt_coverage_enabled() BEFORE it is computed; previously the
-        # per-iteration decode ran unconditionally and only the probe was gated.
-        if rt_coverage_enabled():
+        # gated on cached interp_coverage_enabled() BEFORE it is computed.
+        if cov_on:
             val span_id = e_node.span_id
             if span_is_valid(span_id):
                 record_control_decision(coverage_owner_file(), span_line(span_id), span_col(span_id), span_start(span_id) + 1, taken)
@@ -1124,14 +1139,15 @@ fn eval_match_expr(eid: i64) -> i64:
             # Check guard
             if guard_eid >= 0:
                 var guard_decision_id: i64 = -1
-                if rt_coverage_enabled():
+                val cov_on = interp_coverage_enabled()
+                if cov_on:
                     guard_decision_id = coverage_span_decision_id(expr_get(guard_eid).span_id)
                 val guard_val = eval_control_condition(guard_eid, guard_decision_id)
                 if eval_had_error:
                     env_pop_scope()
                     return -1
                 val guard_taken = val_is_truthy(guard_val)
-                if rt_coverage_enabled():
+                if cov_on:
                     val guard_span = expr_get(guard_eid).span_id
                     if span_is_valid(guard_span):
                         record_control_decision(
@@ -1469,11 +1485,11 @@ use compiler.core.interpreter.eval_builtins.*
 use compiler.core.interpreter.eval_stmts.*
 # From eval_ops.spl
 use compiler.core.interpreter.eval_ops.*
-use compiler.core.interpreter.eval_calls.val_copy_if_value_struct
+use compiler.core.interpreter.eval_calls.{val_copy_if_value_struct, eval_call_cache_reset}
 
 # ===== Exports =====
 # Symbols defined in this file
-export eval_clear_warnings, eval_match_exhaustive_check_count, eval_run_scope_defers, eval_stmt_body_block, eval_set_error_at
+export eval_clear_warnings, eval_match_exhaustive_check_count, eval_run_scope_defers, eval_stmt_body_block, eval_set_error_at, interp_refresh_coverage_cache
 
 # Re-exports from eval_tables.spl
 

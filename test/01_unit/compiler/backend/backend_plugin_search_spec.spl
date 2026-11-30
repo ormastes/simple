@@ -1,0 +1,72 @@
+"""
+## Purpose and audience
+Unit specification for deterministic backend plugin shared-library discovery
+(`plugin_search.spl`).
+
+## Operator workflow
+Run `<runtime> test test/01_unit/compiler/backend/backend_plugin_search_spec.spl`.
+"""
+
+use std.spec.*
+use std.io_runtime.{dir_create_all, dir_remove_all, env_get_opt, env_set, file_write}
+use compiler.backend.backend_plugin.plugin_search.{
+    PluginSearchError, backend_plugin_ext_for_host_v1,
+    backend_plugin_candidate_filenames_v1, resolve_backend_plugin_path_v1
+}
+
+describe "backend_plugin/plugin_search":
+    it "maps host OS identifiers to shared library extensions":
+        expect(backend_plugin_ext_for_host_v1("windows")).to_equal("dll")
+        expect(backend_plugin_ext_for_host_v1("darwin")).to_equal("dylib")
+        expect(backend_plugin_ext_for_host_v1("macos")).to_equal("dylib")
+        expect(backend_plugin_ext_for_host_v1("linux")).to_equal("so")
+
+    it "orders exact release vs debug candidate filenames without globbing":
+        val rel = backend_plugin_candidate_filenames_v1("wasm", "x86_64-pc-windows-gnu", "windows", false)
+        expect(rel[0]).to_equal("libbackend_wasm-x86_64-pc-windows-gnu-v1.dll")
+        val dbg = backend_plugin_candidate_filenames_v1("wasm", "x86_64-pc-windows-gnu", "windows", true)
+        expect(dbg[0]).to_equal("libbackend_wasm-x86_64-pc-windows-gnu-v1-debug.dll")
+
+    it "rejects empty, glob, and path-traversal plugin or triple inputs":
+        match resolve_backend_plugin_path_v1("../evil", "x86_64-pc-windows-gnu", "windows"):
+            case Err(e): expect(e.code()).to_equal("BACKEND_PLUGIN_INVALID_NAME")
+            case Ok(_): fail("traversal plugin name must fail")
+        match resolve_backend_plugin_path_v1("a/b", "x86_64-pc-windows-gnu", "windows"):
+            case Err(e): expect(e.code()).to_equal("BACKEND_PLUGIN_INVALID_NAME")
+            case Ok(_): fail("slash in plugin name must fail")
+        match resolve_backend_plugin_path_v1("wasm*", "x86_64-pc-windows-gnu", "windows"):
+            case Err(e): expect(e.code()).to_equal("BACKEND_PLUGIN_INVALID_NAME")
+            case Ok(_): fail("glob in plugin name must fail")
+        match resolve_backend_plugin_path_v1("", "x86_64-pc-windows-gnu", "windows"):
+            case Err(e): expect(e.code()).to_equal("BACKEND_PLUGIN_INVALID_NAME")
+            case Ok(_): fail("empty plugin name must fail")
+
+    it "resolves exact plugin DLL from SIMPLE_BACKEND_PLUGIN_PATH and exe_dir/lib":
+        val tmp_dir = "build/tmp/plugin_search_spec"
+        expect(dir_create_all(tmp_dir)).to_equal(true)
+        val dll_path = tmp_dir + "/libbackend_wasm-x86_64-pc-windows-gnu-v1.dll"
+        expect(file_write(dll_path, "stub-dll")).to_equal(true)
+        val prev = env_get_opt("SIMPLE_BACKEND_PLUGIN_PATH") ?? ""
+        val _set = env_set("SIMPLE_BACKEND_PLUGIN_PATH", "C:\\missing_dir_1;" + tmp_dir + ";")
+        val found_env = resolve_backend_plugin_path_v1("wasm", "x86_64-pc-windows-gnu", "windows")
+        val _restore = env_set("SIMPLE_BACKEND_PLUGIN_PATH", prev)
+        match found_env:
+            case Ok(p): expect(p).to_equal(dll_path)
+            case Err(e): fail("expected plugin path via env, got: " + e.diagnostic())
+
+        val exe_dir = tmp_dir + "/exe_parent"
+        val exe_lib = exe_dir + "/lib"
+        expect(dir_create_all(exe_lib)).to_equal(true)
+        val exe_dll = exe_lib + "/libbackend_c-x86_64-pc-windows-gnu-v1-debug.dll"
+        expect(file_write(exe_dll, "stub-dll-dbg")).to_equal(true)
+        val found_exe = resolve_backend_plugin_path_v1(
+            "c", "x86_64-pc-windows-gnu", "windows", exe_dir, "1.0.0-rc.1", true)
+        val _rm = dir_remove_all(tmp_dir)
+        match found_exe:
+            case Ok(p): expect(p).to_equal(exe_dll)
+            case Err(e): fail("expected plugin path via exe_dir/lib, got: " + e.diagnostic())
+
+    it "returns NotFound when no matching shared library exists":
+        match resolve_backend_plugin_path_v1("nonexistent_backend_x", "x86_64-pc-windows-gnu", "windows"):
+            case Err(e): expect(e.code()).to_equal("BACKEND_PLUGIN_NOT_FOUND")
+            case Ok(p): fail("expected NotFound, got: " + p)

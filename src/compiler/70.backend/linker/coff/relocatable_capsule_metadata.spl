@@ -1,0 +1,67 @@
+# Narrow metadata transforms owned by the relocatable capsule writer.
+use compiler.backend.linker.coff.coff_object.{CoffObject, coff_symbol_at_table_index}
+use compiler.backend.linker.name_text.{linker_name_text}
+
+fn coff_capsule_addrsig_v1(bytes: [u8], object: CoffObject,
+        slots: [i64]) -> Result<[u8], text>:
+    var result: [u8] = []
+    var at: i64 = 0
+    while at < bytes.len():
+        var index: i64 = 0
+        var shift: i64 = 0
+        var complete = false
+        while at < bytes.len() and shift < 35:
+            val byte = bytes[at] as i64
+            if shift == 28 and (byte & 0x70) != 0: return Err("capsule addrsig index exceeds u32")
+            index = index | ((byte & 127) << shift)
+            at = at + 1
+            if (byte & 128) == 0:
+                complete = true
+                break
+            shift = shift + 7
+        if not complete: return Err("capsule truncated/overflowing addrsig ULEB index")
+        if not coff_symbol_at_table_index(object, index).is_ok(): return Err("capsule addrsig index is not a primary symbol")
+        var mapped = slots[index]
+        # A discarded contribution has no remaining address identity. External
+        # aliases have already mapped to their surviving definition instead.
+        if mapped < 0: continue
+        while mapped >= 128:
+            result = result.push(((mapped & 127) | 128) as u8)
+            mapped = mapped >> 7
+        result = result.push(mapped as u8)
+    Ok(result)
+
+fn coff_capsule_excluded_symbols_v1(bytes: [u8]) -> Result<[text], text>:
+    var end = bytes.len()
+    while end > 0 and bytes[end - 1] == 0: end = end - 1
+    for i in 0..end:
+        if bytes[i] == 0: return Err("capsule embedded NUL in linker directives")
+    val decoded = linker_name_text(bytes[0:end], "capsule .drectve")
+    if decoded.is_err(): return Err(decoded.unwrap_err())
+    val content = decoded.unwrap()
+    var tokens: [text] = []
+    var token = ""
+    var quoted = false
+    for i in 0..content.len():
+        val ch = content[i:i + 1]
+        if ch == "\"": quoted = not quoted
+        elif (ch == " " or ch == "\t" or ch == "\r" or ch == "\n") and not quoted:
+            if token != "":
+                tokens = tokens.push(token)
+                token = ""
+        else: token = token + ch
+    if quoted: return Err("capsule unterminated linker directive quote")
+    if token != "": tokens = tokens.push(token)
+    var names: [text] = []
+    for item in tokens:
+        val lower = item.lower()
+        if not lower.starts_with("-exclude-symbols:") and not lower.starts_with("/exclude-symbols:"):
+            return Err("capsule unsupported linker directive '{item}'")
+        val list = item.substring(17)
+        if list == "": return Err("capsule empty EXCLUDE-SYMBOLS directive")
+        for name in list.split(","):
+            if name == "": return Err("capsule empty excluded symbol")
+            names = names.push(name)
+    Ok(names)
+
+export coff_capsule_addrsig_v1, coff_capsule_excluded_symbols_v1

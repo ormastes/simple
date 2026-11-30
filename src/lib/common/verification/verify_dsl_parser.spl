@@ -1,0 +1,336 @@
+# Common Verification DSL Parser (`verify{ ... }`) -> VerifyUnitIr (M5, §5.1-5.2)
+#
+# Architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md §5
+# Parses portable model, theorem, bound invariant, and incremental strategy
+# declarations into validated TransitionModelIr / VerifyUnitIr with explicit frame conditions.
+
+use std.common.verification.transition_ir.{
+    PropertySort, NumericMode, FairnessKind,
+    ConstDeclIr, AssumptionIr, StateFieldIr, NextUpdateIr, ActionIr,
+    StepChoiceIr, ModelPropertyIr, TerminalDeclIr, FairnessIr,
+    TransitionModelIr, TheoremIr, BoundInvariantIr,
+    IncrementalKindIr, IncrementalStrategyIr, VerifyUnitIr
+}
+
+fn _indent_of(line: text) -> i64:
+    var i: i64 = 0
+    while i < line.len():
+        val ch = line.slice(i, i + 1)
+        if ch != " ":
+            return i
+        i = i + 1
+    i
+
+fn _split_colon_header(text_val: text) -> (text, text):
+    val idx = text_val.find(":")
+    if idx < 0:
+        return (text_val.trim(), "")
+    (text_val.slice(0, idx).trim(), text_val.slice(idx + 1, text_val.len()).trim())
+
+fn _parse_numeric_mode(type_name: text) -> NumericMode:
+    val t = type_name.trim()
+    if t == "Nat":
+        return NumericMode.MathNat
+    if t == "Int":
+        return NumericMode.MathInt
+    if t == "u64" or t == "i64":
+        return NumericMode.WrapBits(bits: 64)
+    if t == "u32" or t == "i32":
+        return NumericMode.WrapBits(bits: 32)
+    NumericMode.MathNat
+
+fn _contains_t(items: [text], v: text) -> bool:
+    for item in items:
+        if item == v:
+            return true
+    false
+
+fn _finalize_model(
+    name: text,
+    consts: [ConstDeclIr],
+    assumptions: [AssumptionIr],
+    states: [StateFieldIr],
+    raw_actions: [ActionIr],
+    step_choice: StepChoiceIr?,
+    invs: [ModelPropertyIr],
+    terms: [TerminalDeclIr],
+    temps: [ModelPropertyIr],
+    fairs: [FairnessIr],
+    unsupported: text
+) -> TransitionModelIr:
+    # Fill explicit frame conditions (Rule 3) for every omitted state field in each action.
+    var all_fields: [text] = []
+    for st in states:
+        all_fields.push(st.name)
+    var actions: [ActionIr] = []
+    for act in raw_actions:
+        var written: [text] = []
+        for u in act.updates:
+            written.push(u.field_name)
+        var unch: [text] = []
+        for f in all_fields:
+            if not _contains_t(written, f):
+                unch.push(f)
+        actions.push(ActionIr(
+            name: act.name,
+            params: act.params,
+            guards: act.guards,
+            updates: act.updates,
+            unchanged_fields: unch,
+            is_atomic_binding: act.is_atomic_binding
+        ))
+
+    TransitionModelIr(
+        name: name,
+        constants: consts,
+        assumptions: assumptions,
+        states: states,
+        actions: actions,
+        step_choice: step_choice,
+        invariants: invs,
+        terminals: terms,
+        temporals: temps,
+        fairness: fairs,
+        has_unsupported_construct: unsupported != "",
+        unsupported_reason: unsupported
+    )
+
+fn parse_verify_region(module_path: text, payload: text) -> Result<VerifyUnitIr, text>:
+    """Parse a `verify{ ... }` region payload into a VerifyUnitIr."""
+    val lines = payload.split("\n")
+    var models: [TransitionModelIr] = []
+    var theorems: [TheoremIr] = []
+    var bound_invariants: [BoundInvariantIr] = []
+    var incrementals: [IncrementalStrategyIr] = []
+
+    var in_model = false
+    var model_indent: i64 = 0
+    var model_name = ""
+    var consts: [ConstDeclIr] = []
+    var assumptions: [AssumptionIr] = []
+    var states: [StateFieldIr] = []
+    var actions: [ActionIr] = []
+    var step_choice: StepChoiceIr? = None
+    var invs: [ModelPropertyIr] = []
+    var terms: [TerminalDeclIr] = []
+    var temps: [ModelPropertyIr] = []
+    var fairs: [FairnessIr] = []
+    var unsupported = ""
+
+    var in_action = false
+    var cur_act_name = ""
+    var cur_act_params: [text] = []
+    var cur_guards: [text] = []
+    var cur_updates: [NextUpdateIr] = []
+
+    var in_step = false
+    var step_var = ""
+    var step_dom = ""
+    var step_calls: [text] = []
+    var in_any = false
+
+    var in_bound_inv = false
+    var bound_inv_name = ""
+    var bound_inv_params: [text] = []
+    var bound_inv_lines: [text] = []
+
+    var in_inc = false
+    var inc_name = ""
+    var inc_kind = IncrementalKindIr.Elementwise
+    var inc_sum = ""
+    var inc_reuse = ""
+
+    var line_idx: i64 = 0
+    while line_idx < lines.len():
+        val raw = lines[line_idx]
+        val trimmed = raw.trim()
+        val indent = _indent_of(raw)
+        line_idx = line_idx + 1
+
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+
+        # Flush nested action/step/bound_inv/inc when dedented back to or below model body indent.
+        if in_action and indent <= model_indent + 4:
+            actions.push(ActionIr(cur_act_name, cur_act_params, cur_guards, cur_updates, [], true))
+            in_action = false
+            cur_guards = []
+            cur_updates = []
+        if in_step and indent <= model_indent + 4:
+            step_choice = Some(StepChoiceIr(step_var, step_dom, step_calls))
+            in_step = false
+            in_any = false
+            step_calls = []
+        if in_bound_inv and indent <= model_indent:
+            bound_invariants.push(BoundInvariantIr(bound_inv_name, bound_inv_params, bound_inv_lines.join(" "), module_path))
+            in_bound_inv = false
+            bound_inv_lines = []
+        if in_inc and indent <= model_indent:
+            incrementals.push(IncrementalStrategyIr(inc_name, inc_kind, inc_sum, inc_reuse))
+            in_inc = false
+
+        if in_model and indent <= model_indent and (trimmed.starts_with("model ") or trimmed.starts_with("theorem ") or trimmed.starts_with("invariant ") or trimmed.starts_with("incremental ")):
+            models.push(_finalize_model(model_name, consts, assumptions, states, actions, step_choice, invs, terms, temps, fairs, unsupported))
+            in_model = false
+            consts = []
+            assumptions = []
+            states = []
+            actions = []
+            step_choice = None
+            invs = []
+            terms = []
+            temps = []
+            fairs = []
+            unsupported = ""
+
+        if trimmed.starts_with("model ") and trimmed.ends_with(":"):
+            in_model = true
+            model_indent = indent
+            model_name = trimmed.slice(6, trimmed.len() - 1).trim()
+            continue
+
+        if not in_model and trimmed.starts_with("theorem "):
+            val (hdr, body) = _split_colon_header(trimmed.slice(8, trimmed.len()))
+            val p_idx = hdr.find("(")
+            val thm_name = if p_idx > 0: hdr.slice(0, p_idx).trim() else: hdr
+            var params: [text] = []
+            if p_idx > 0 and hdr.ends_with(")"):
+                val p_body = hdr.slice(p_idx + 1, hdr.len() - 1)
+                for p in p_body.split(","):
+                    if p.trim() != "":
+                        params.push(p.trim())
+            theorems.push(TheoremIr(thm_name, params, body, NumericMode.MathNat, module_path + ":" + "{line_idx}"))
+            continue
+
+        if not in_model and trimmed.starts_with("invariant ") and trimmed.ends_with(":"):
+            val hdr = trimmed.slice(10, trimmed.len() - 1).trim()
+            val p_idx = hdr.find("(")
+            bound_inv_name = if p_idx > 0: hdr.slice(0, p_idx).trim() else: hdr
+            bound_inv_params = []
+            if p_idx > 0 and hdr.ends_with(")"):
+                for p in hdr.slice(p_idx + 1, hdr.len() - 1).split(","):
+                    if p.trim() != "":
+                        bound_inv_params.push(p.trim())
+            in_bound_inv = true
+            bound_inv_lines = []
+            continue
+
+        if in_bound_inv:
+            bound_inv_lines.push(trimmed)
+            continue
+
+        if not in_model and trimmed.starts_with("incremental ") and trimmed.ends_with(":"):
+            inc_name = trimmed.slice(12, trimmed.len() - 1).trim()
+            inc_kind = IncrementalKindIr.Elementwise
+            inc_sum = ""
+            inc_reuse = ""
+            in_inc = true
+            continue
+
+        if in_inc:
+            if trimmed.starts_with("elementwise "):
+                inc_kind = IncrementalKindIr.Elementwise
+                inc_sum = trimmed.slice(12, trimmed.len()).trim()
+            elif trimmed.starts_with("aggregate "):
+                inc_kind = IncrementalKindIr.AggregateSum
+                inc_sum = trimmed.slice(10, trimmed.len()).trim()
+            elif trimmed.starts_with("reuse "):
+                inc_reuse = trimmed.slice(6, trimmed.len()).trim()
+            continue
+
+        if in_model:
+            if in_action:
+                if trimmed.starts_with("require "):
+                    cur_guards.push(trimmed.slice(8, trimmed.len()).trim())
+                elif trimmed.starts_with("next "):
+                    val rest = trimmed.slice(5, trimmed.len()).trim()
+                    val eq_i = rest.find("=")
+                    if eq_i <= 0:
+                        return Err("invalid 'next' update syntax: " + trimmed)
+                    val lhs = rest.slice(0, eq_i).trim()
+                    val rhs = rest.slice(eq_i + 1, rest.len()).trim()
+                    cur_updates.push(NextUpdateIr(lhs, rhs))
+                else:
+                    unsupported = "unsupported action statement: " + trimmed
+                continue
+
+            if in_step:
+                if trimmed.starts_with("choose "):
+                    val rest = trimmed.slice(7, trimmed.len()).trim()
+                    val in_i = rest.find(" in ")
+                    if in_i <= 0:
+                        return Err("invalid choose clause: " + trimmed)
+                    step_var = rest.slice(0, in_i).trim()
+                    step_dom = rest.slice(in_i + 4, rest.len()).trim()
+                elif trimmed == "any:":
+                    in_any = true
+                elif in_any:
+                    step_calls.push(trimmed)
+                continue
+
+            if trimmed.starts_with("const "):
+                val (cname, ctype) = _split_colon_header(trimmed.slice(6, trimmed.len()))
+                consts.push(ConstDeclIr(cname, ctype, _parse_numeric_mode(ctype)))
+            elif trimmed.starts_with("assume "):
+                val (aname, aexpr) = _split_colon_header(trimmed.slice(7, trimmed.len()))
+                assumptions.push(AssumptionIr(aname, aexpr, PropertySort.PureProp))
+            elif trimmed.starts_with("state "):
+                val (sname, rest) = _split_colon_header(trimmed.slice(6, trimmed.len()))
+                val eq_i = rest.find("=")
+                if eq_i <= 0:
+                    return Err("state '" + sname + "' requires '= <init_expr>'")
+                val stype = rest.slice(0, eq_i).trim()
+                val sinit = rest.slice(eq_i + 1, rest.len()).trim()
+                states.push(StateFieldIr(sname, stype, sinit, _parse_numeric_mode(stype)))
+            elif trimmed.starts_with("action ") and trimmed.ends_with(":"):
+                val hdr = trimmed.slice(7, trimmed.len() - 1).trim()
+                val p_idx = hdr.find("(")
+                cur_act_name = if p_idx > 0: hdr.slice(0, p_idx).trim() else: hdr
+                cur_act_params = []
+                if p_idx > 0 and hdr.ends_with(")"):
+                    for p in hdr.slice(p_idx + 1, hdr.len() - 1).split(","):
+                        if p.trim() != "":
+                            cur_act_params.push(p.trim())
+                cur_guards = []
+                cur_updates = []
+                in_action = true
+            elif trimmed == "step:":
+                in_step = true
+                in_any = false
+                step_var = ""
+                step_dom = ""
+                step_calls = []
+            elif trimmed.starts_with("invariant "):
+                val (iname, iexpr) = _split_colon_header(trimmed.slice(10, trimmed.len()))
+                invs.push(ModelPropertyIr(iname, iexpr, PropertySort.StateProp))
+            elif trimmed.starts_with("terminal "):
+                val (tname, texpr) = _split_colon_header(trimmed.slice(9, trimmed.len()))
+                terms.push(TerminalDeclIr(tname, texpr))
+            elif trimmed.starts_with("temporal "):
+                val (mname, mexpr) = _split_colon_header(trimmed.slice(9, trimmed.len()))
+                temps.push(ModelPropertyIr(mname, mexpr, PropertySort.TemporalProp))
+            elif trimmed.starts_with("fair weak "):
+                fairs.push(FairnessIr(FairnessKind.Weak, trimmed.slice(10, trimmed.len()).trim(), ""))
+            elif trimmed.starts_with("fair strong "):
+                fairs.push(FairnessIr(FairnessKind.Strong, trimmed.slice(12, trimmed.len()).trim(), ""))
+            else:
+                unsupported = "unsupported model item: " + trimmed
+
+    if in_action:
+        actions.push(ActionIr(cur_act_name, cur_act_params, cur_guards, cur_updates, [], true))
+    if in_step:
+        step_choice = Some(StepChoiceIr(step_var, step_dom, step_calls))
+    if in_bound_inv:
+        bound_invariants.push(BoundInvariantIr(bound_inv_name, bound_inv_params, bound_inv_lines.join(" "), module_path))
+    if in_inc:
+        incrementals.push(IncrementalStrategyIr(inc_name, inc_kind, inc_sum, inc_reuse))
+    if in_model:
+        models.push(_finalize_model(model_name, consts, assumptions, states, actions, step_choice, invs, terms, temps, fairs, unsupported))
+
+    Ok(VerifyUnitIr(
+        module_path: module_path,
+        models: models,
+        theorems: theorems,
+        bound_invariants: bound_invariants,
+        incremental_strategies: incrementals
+    ))

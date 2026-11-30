@@ -12,7 +12,9 @@ use compiler.backend.llvm_backend_tools.{
     find_llvm_as,
     find_llc,
     find_opt,
+    llvm_bootstrap_last_object_path,
     llvm_debug_artifact_paths,
+    llvm_object_code_bytes,
 }
 
 fn restore_env(name: text, previous: text):
@@ -22,6 +24,28 @@ fn restore_env(name: text, previous: text):
         env_set(name, previous)
 
 describe "Pure-Simple textual LLVM bitcode debug mode":
+    it "writes two distinct bootstrap objects, retains the bootstrap object, and diagnoses an empty IR write":
+        val previous_bootstrap = env_get("SIMPLE_BOOTSTRAP")
+        env_set("SIMPLE_BOOTSTRAP", "1")
+        val config = LlvmTargetConfig__for_target(CodegenTarget.X86_64, nil)
+        val first = compile_ir_to_object("define i32 @first() {\nentry:\n  ret i32 1\n}\n", config, OptimizationLevel.Debug)
+        val second = compile_ir_to_object("define i32 @second() {\nentry:\n  ret i32 2\n}\n", config, OptimizationLevel.Debug)
+        val retained_ok = file_exists(llvm_bootstrap_last_object_path())
+        val empty = compile_ir_to_object("", config, OptimizationLevel.Debug)
+        val (ll_path, bc_path, obj_path) = llvm_debug_artifact_paths()
+        val last_obj = llvm_bootstrap_last_object_path()
+        for path in [ll_path, bc_path, obj_path, last_obj]:
+            if file_exists(path):
+                file_delete(path)
+        restore_env("SIMPLE_BOOTSTRAP", previous_bootstrap)
+
+        expect(first.is_ok()).to_equal(true)
+        expect(second.is_ok()).to_equal(true)
+        expect(retained_ok).to_equal(true)
+        expect(llvm_object_code_bytes(first.unwrap()) == llvm_object_code_bytes(second.unwrap())).to_equal(false)
+        expect(empty.is_err()).to_equal(true)
+        expect(empty.unwrap_err()).to_contain("empty LLVM IR")
+
     it "assembles and compiles an optimized function opener before its body":
         expect(find_llvm_as() != "").to_equal(true)
         expect(find_opt() != "").to_equal(true)

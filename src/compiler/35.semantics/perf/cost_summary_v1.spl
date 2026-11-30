@@ -614,6 +614,15 @@ fn _hir_fallback_method_node(
         case _:
             None
 
+# True for the argument shapes a method call's model descends into: a call,
+# or an operator expression whose operands may hold one.
+fn _hir_expr_is_call_like(expr: HirExpr) -> bool:
+    match expr.kind:
+        case HirExprKind.Call(_, _, _): true
+        case HirExprKind.MethodCall(_, _, _, _): true
+        case HirExprKind.Binary(_, _, _): true
+        case _: false
+
 fn _hir_callee_name(callee: HirExpr, sym_names: Dict<i64, text>) -> text:
     match callee.kind:
         case HirExprKind.NamedVar(_, nm): nm
@@ -751,6 +760,18 @@ pub fn build_hir_perf_function_model_with_symbols_v1(
                                     actual_size: _hir_expr_size_ref(a.value, sym_names)
                                 ))
                                 arg_i = arg_i + 1
+                            # A formal the call does not supply is bound to an unknown
+                            # term, so the callee's formal name is never read as a
+                            # same-named variable of the caller.
+                            for formal_name in formal_names:
+                                var is_bound = false
+                                for b in bindings:
+                                    if b.formal_param == formal_name:
+                                        is_bound = true
+                                if not is_bound:
+                                    bindings.push(PerfCallArgBindingV1(
+                                        formal_param: formal_name,
+                                        actual_size: CostExprV1.UnknownTerm("unbound_argument_" + formal_name)))
                             val call_node = PerfBodyNodeV1.CalleeCall(
                                 callee_name, 0, bindings, [], CostExprV1.Const(1), expr.span)
                             if args.len() == 0:
@@ -809,6 +830,18 @@ pub fn build_hir_perf_function_model_with_symbols_v1(
                             match _hir_fallback_method_node(recv_kind, recv_size, method_name, expr.span):
                                 case Some(fb): built.push(fb)
                                 case None: built.push(PerfBodyNodeV1.UnknownRegion("unresolved_method_" + method_name, expr.span))
+                        # A call inside an argument (`out.push(f(x))`) is lowered too,
+                        # so caller propagation sees it (C07).
+                        var nested_calls: [HirExpr] = []
+                        for m_arg in args:
+                            if _hir_expr_is_call_like(m_arg.value):
+                                nested_calls.push(m_arg.value)
+                        if nested_calls.len() > 0:
+                            tasks.push(HirToModelTaskV1.BuildSeq(nested_calls.len() + 1, expr.span))
+                            var rev_n = nested_calls.len() - 1
+                            while rev_n >= 0:
+                                tasks.push(HirToModelTaskV1.VisitExpr(nested_calls[rev_n]))
+                                rev_n = rev_n - 1
                     case HirExprKind.Block(b):
                         tasks.push(HirToModelTaskV1.VisitBlock(b))
                     case HirExprKind.Return(val_opt):

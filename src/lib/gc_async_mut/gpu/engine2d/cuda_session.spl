@@ -95,6 +95,7 @@ class CudaSession:
     device: i64          # CUDA device handle
     ctx: i64             # retained primary/explicit context
     module_cache: i64    # PTX module cache (placeholder — first loaded module handle)
+    ext_module_cache: i64
     font_module_cache: i64
     font_module_identity: text
     kernel_cache: i64    # last resolved CUDA function handle for injected FFI launches
@@ -111,6 +112,7 @@ class CudaSession:
             device: 0,
             ctx: 0,
             module_cache: 0,
+            ext_module_cache: 0,
             font_module_cache: 0,
             font_module_identity: "",
             kernel_cache: 0,
@@ -174,6 +176,7 @@ class CudaSession:
             return status
 
         self.module_cache = 0
+        self.ext_module_cache = 0
         self.font_module_cache = 0
         self.font_module_identity = ""
         self.kernel_cache = 0
@@ -342,6 +345,34 @@ class CudaSession:
             return 1
         cuda_launch_kernel(module, FONT_ATLAS_COMPOSITE_ENTRY, gx, gy, gz, bx, by, bz, args_ptr)
 
+    me ensure_ext_module(ptx: text) -> i64:
+        """Lazily load the clip-aware/AA extended PTX companion module."""
+        if self.ext_module_cache != 0:
+            return self.ext_module_cache
+        if not self.is_valid() or ptx == "":
+            return 0
+        val module = if self.ffi.is_some():
+            self.ffi.module_load_ptx(ptx)
+        else:
+            cuda_module_load_data(ptx)
+        if module > 0:
+            self.ext_module_cache = module
+            return module
+        0
+
+    me launch_ext_kernel_args(name: text, gx: i64, gy: i64, gz: i64, bx: i64, by: i64, bz: i64, args_ptr: i64) -> i64:
+        val module = self.ext_module_cache
+        if not self.is_valid() or module == 0 or args_ptr == 0:
+            return 1
+        if self.ffi.is_some():
+            self.kernel_cache = self.ffi.kernel_get(module, name)
+            if self.kernel_cache <= 0:
+                return 1
+            if self.ffi.launch_kernel(module, name, gx, gy, gz, bx, by, bz, args_ptr):
+                return 0
+            return 1
+        cuda_launch_kernel(module, name, gx, gy, gz, bx, by, bz, args_ptr)
+
     me launch_generated_2d(op: text, width: i64, height: i64, args_ptr: i64) -> i64:
         """Launch a generated portable 2D kernel from the cached CUDA module.
 
@@ -425,6 +456,12 @@ class CudaSession:
             else:
                 cuda_module_unload(self.module_cache)
         self.module_cache = 0
+        if self.ext_module_cache != 0 and not self.completion_unknown:
+            if self.ffi.is_some():
+                self.ffi.module_unload(self.ext_module_cache)
+            else:
+                cuda_module_unload(self.ext_module_cache)
+        self.ext_module_cache = 0
         if self.font_module_cache != 0 and not self.completion_unknown:
             if self.ffi.is_some():
                 self.ffi.module_unload(self.font_module_cache)

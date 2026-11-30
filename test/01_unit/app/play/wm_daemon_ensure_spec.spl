@@ -1,0 +1,52 @@
+"""
+## Purpose and audience
+Purpose: Prove wm_daemon_decide_kill_recovery never unlinks a live lock file
+when the daemon PID remains alive after kill (e.g. SIGSTOPped), and allows
+lock cleanup + relaunch only when the process is dead or stale.
+Audience: hosted compositor and daemon maintainers.
+"""
+
+use std.spec
+use app.play.wm_daemon_ensure.{
+    wm_daemon_decide_kill_recovery, WmKillRecoveryCheck, WmKillRecoveryDecision
+}
+
+describe "WM daemon kill-recovery decision":
+    it "refuses lock unlink and relaunch when PID remains alive after kill":
+        val d_kill_ok = wm_daemon_decide_kill_recovery(WmKillRecoveryCheck(
+            pid_alive_before: true,
+            kill_ok: true,
+            pid_alive_after: true
+        ))
+        expect(d_kill_ok.allow_unlink_lock).to_equal(false)
+        expect(d_kill_ok.allow_relaunch).to_equal(false)
+        expect(d_kill_ok.status_marker).to_equal("unhealthy-kill-still-alive")
+
+        val d_kill_fail = wm_daemon_decide_kill_recovery(WmKillRecoveryCheck(
+            pid_alive_before: true,
+            kill_ok: false,
+            pid_alive_after: true
+        ))
+        expect(d_kill_fail.allow_unlink_lock).to_equal(false)
+        expect(d_kill_fail.allow_relaunch).to_equal(false)
+        expect(d_kill_fail.status_marker).to_equal("unhealthy-kill-still-alive")
+
+    it "allows lock unlink and relaunch when live PID dies after kill":
+        val d = wm_daemon_decide_kill_recovery(WmKillRecoveryCheck(
+            pid_alive_before: true,
+            kill_ok: true,
+            pid_alive_after: false
+        ))
+        expect(d.allow_unlink_lock).to_equal(true)
+        expect(d.allow_relaunch).to_equal(true)
+        expect(d.status_marker).to_equal("unhealthy-killed-relaunched")
+
+    it "allows lock unlink and relaunch for stale lock with no live PID":
+        val d = wm_daemon_decide_kill_recovery(WmKillRecoveryCheck(
+            pid_alive_before: false,
+            kill_ok: false,
+            pid_alive_after: false
+        ))
+        expect(d.allow_unlink_lock).to_equal(true)
+        expect(d.allow_relaunch).to_equal(true)
+        expect(d.status_marker).to_equal("stale-lock-relaunched")

@@ -21,7 +21,11 @@ static void check_read(const char *path, int64_t bound, const char *expected) {
 }
 
 int main(void) {
-    char directory[] = "/tmp/simple-provider-check.XXXXXX";
+    const char *tmpdir = getenv("TMPDIR");
+    if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
+    char directory[192];
+    int directory_len = snprintf(directory, sizeof(directory), "%s/simple-provider-check.XXXXXX", tmpdir);
+    assert(directory_len > 0 && (size_t)directory_len < sizeof(directory));
     assert(mkdtemp(directory));
     char file[256], alias[256], dir_alias[256];
     snprintf(file, sizeof(file), "%s/cell", directory);

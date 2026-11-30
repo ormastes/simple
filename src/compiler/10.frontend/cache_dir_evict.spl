@@ -13,6 +13,12 @@
 #     A reader that loses the race sees a missing file, which every caller
 #     already treats as a miss — the caches are designed so a miss is slow,
 #     never wrong.
+#   * The front-end sweep never evicts an entry written since the running
+#     build started (SPL_CACHE_BUILD_EPOCH_SECS, see std disk_bound). A
+#     Stage 4 closure stores more than the cap; with the grace window alone
+#     each launch evicted its own parse-phase entries while still lowering,
+#     and a relaunch re-parsed everything. The directory may exceed the cap
+#     by one build's own output; the next build evicts it oldest-first.
 #   * LRU order is mtime. `rt_file_stat` is seconds-resolution and store is
 #     write-then-rename, so ties are broken arbitrarily; that only affects
 #     WHICH cold entry goes, never correctness.
@@ -24,6 +30,7 @@
 # 80.driver/cache/gc/ rather than growing this.
 
 use std.nogc_sync_mut.fs.host_path.{host_path_native}
+use std.nogc_sync_mut.io.disk_bound.{disk_bound_build_epoch_secs}
 
 @unsafe(reason: "raw nullable environment read; nil signals missing input or provider failure", capabilities: [ffi])
 extern fn rt_env_get(key: text) -> text?
@@ -40,10 +47,11 @@ extern fn rt_file_delete(path: text) -> bool
 @unsafe(reason: "raw wall-clock read; provider validity is not cryptographically admitted", capabilities: [ffi])
 extern fn rt_time_now_unix_micros() -> i64
 
-# 512 MiB. Big enough that a full bootstrap front-end parse closure stays warm
-# without thrashing, small enough that stale scopes cannot accumulate multi-GiB
-# parse caches on disk.
-val CACHE_DEFAULT_MAX_BYTES: i64 = 536870912
+# 2 GiB. A Stage 4 CLI build stores front-end entries in both its parse and
+# HIR phases and passed the previous 512 MiB default within one launch
+# (2026-11-30: 767 MB on disk for 4073 of 4225 modules). The cap has to hold
+# a whole build; larger lanes set SIMPLE_CACHE_MAX_BYTES.
+val CACHE_DEFAULT_MAX_BYTES: i64 = 2147483648
 
 # Entries touched this recently are assumed live and are never evicted.
 val CACHE_EVICT_GRACE_SECS: i64 = 300
@@ -339,7 +347,11 @@ fn _cache_evict_reap_orphan_u006_list(dir: text, u006_names: [text],
         if _evict_file_stat(u006_path) == sidecar_mtime:
             val _orphan_u006 = _evict_file_delete(u006_path)
 
-fn _cache_evict_account_file(plan: _CacheDirEvictPlan, path: text, name: text, now_secs: i64) -> bool:
+# protect_since_secs > 0: an entry modified at or after it belongs to the
+# running build. It is accounted as if just written, so it counts toward the
+# total and never becomes a candidate.
+fn _cache_evict_account_file(plan: _CacheDirEvictPlan, path: text, name: text, now_secs: i64,
+        protect_since_secs: i64 = 0) -> bool:
     var size = _evict_file_size(path)
     if size <= 0:
         return false
@@ -348,7 +360,8 @@ fn _cache_evict_account_file(plan: _CacheDirEvictPlan, path: text, name: text, n
         if seal_size > 0:
             size = size + seal_size
     val mtime = _evict_file_stat(path)
-    plan.account_entry(path, size, mtime, now_secs)
+    val own = protect_since_secs > 0 and mtime >= protect_since_secs
+    plan.account_entry(path, size, if own: now_secs else: mtime, now_secs)
     true
 
 fn _cache_evict_drain_plan(plan: _CacheDirEvictPlan, max_bytes: i64,
@@ -443,7 +456,8 @@ fn _cache_evict_collect_tree_keys(root_dir: text, suffix: text, live_key_counts:
                     pending_dirs.push(path)
 
 fn _cache_evict_walk_tree_into_plan(root_dir: text, suffix: text, now_secs: i64,
-        plan: _CacheDirEvictPlan, live_key_counts: Dict<text, i64>, track_keys: bool):
+        plan: _CacheDirEvictPlan, live_key_counts: Dict<text, i64>, track_keys: bool,
+        protect_since_secs: i64 = 0):
     var pending_dirs: [text] = [root_dir]
     var dir_idx: i64 = 0
     while dir_idx < pending_dirs.len():
@@ -460,7 +474,7 @@ fn _cache_evict_walk_tree_into_plan(root_dir: text, suffix: text, now_secs: i64,
                 continue
             val path = _cache_evict_join(cur_dir, name)
             if name.ends_with(suffix):
-                if _cache_evict_account_file(plan, path, name, now_secs) and track_keys:
+                if _cache_evict_account_file(plan, path, name, now_secs, protect_since_secs) and track_keys:
                     _cache_evict_record_live_key(live_key_counts, name)
             elif not _cache_evict_is_coordination_dir(name):
                 if _evict_dir_exists(path):
@@ -513,6 +527,7 @@ pub fn _cache_dir_evict_frontend_to_cap_at(dir: text, max_bytes: i64, now_secs: 
     val artifacts_v1 = _cache_evict_artifacts_v1_dir(dir)
     val spab_tree_present = _evict_dir_exists(artifacts_v1)
     val plan = _CacheDirEvictPlan.empty()
+    val protect_since = disk_bound_build_epoch_secs()
     var live_key_counts: Dict<text, i64> = {}
     var u006_names: [text] = []
     val entries = _evict_dir_list(dir)
@@ -527,10 +542,10 @@ pub fn _cache_dir_evict_frontend_to_cap_at(dir: text, max_bytes: i64, now_secs: 
             continue
         if name.ends_with(".tmp") or not name.ends_with(".fpc"):
             continue
-        if _cache_evict_account_file(plan, _cache_evict_join(dir, name), name, now_secs):
+        if _cache_evict_account_file(plan, _cache_evict_join(dir, name), name, now_secs, protect_since):
             _cache_evict_record_live_key(live_key_counts, name)
     if spab_tree_present:
-        _cache_evict_walk_tree_into_plan(artifacts_v1, ".spab", now_secs, plan, live_key_counts, true)
+        _cache_evict_walk_tree_into_plan(artifacts_v1, ".spab", now_secs, plan, live_key_counts, true, protect_since)
     _cache_evict_drain_plan(plan, max_bytes, live_key_counts)
     if u006_names.len() > 0:
         _cache_evict_reap_orphan_u006_list(dir, u006_names, live_key_counts, now_secs)

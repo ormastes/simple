@@ -12,6 +12,13 @@ use std::collections::HashMap;
 type Enums = HashMap<String, Arc<EnumDef>>;
 type ImplMethods = HashMap<String, Vec<Arc<FunctionDef>>>;
 
+/// Every name `eval_mock_builtin` answers. Kept beside the match so the two
+/// cannot drift; `mock_names_cover_builtin_arms` pins it.
+pub(super) const MOCK_BUILTIN_NAMES: &[&str] = &[
+    "mock", "spy", "any", "eq", "be", "be_gt", "be_lt", "be_gte", "be_lte", "be_nil", "be_empty", "include",
+    "start_with", "end_with", "gt", "lt", "gte", "lte", "contains", "starts_with", "ends_with", "of_type",
+];
+
 pub(super) fn eval_mock_builtin(
     name: &str,
     args: &[Argument],
@@ -213,5 +220,26 @@ pub(super) fn eval_mock_builtin(
             Ok(Some(Value::Matcher(crate::value::MatcherValue::OfType(type_str))))
         }
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod mock_name_tests {
+    use super::MOCK_BUILTIN_NAMES;
+
+    #[test]
+    fn mock_names_cover_builtin_arms() {
+        let src = include_str!("mock.rs");
+        let body = &src[src.find("    match name {").expect("match")..src.find("        _ => Ok(None),").expect("fallback")];
+        for line in body.lines() {
+            let line = line.trim_start();
+            if !line.starts_with('"') || !line.contains("=>") {
+                continue;
+            }
+            for arm in line.split("=>").next().unwrap().split('|') {
+                let arm = arm.trim().trim_matches('"');
+                assert!(MOCK_BUILTIN_NAMES.contains(&arm), "mock arm `{arm}` missing from MOCK_BUILTIN_NAMES");
+            }
+        }
     }
 }

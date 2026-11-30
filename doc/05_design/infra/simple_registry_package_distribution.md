@@ -1,0 +1,610 @@
+# Simple Registry, Package Manager, and Release Distribution
+
+Date: 2026-11-30, Asia/Seoul. Status: user-selected implementation contract;
+implementation and qualification remain incomplete. This is the canonical
+registry/package distribution design; the earlier package-manager and GHCR
+designs remain historical background where they conflict with this contract.
+
+This document preserves the user-selected consolidated architecture and uv
+transfer decisions. The source-audit baselines are Simple
+`6a7fa7e1b0e97c7b9c0a0cb1ed665c32151953e4` and uv
+`2bb590d95c7df940359a2c094f33751a2e307d52` (workspace version 0.13.10).
+Those pins describe the supplied audit, not current execution results. Current
+adoption targets `release/1.0.0` through a reviewed work branch under explicit
+user authorization; this does not widen general maintenance-backport policy.
+
+The new public `ormastes/simple_registry` repository has a scaffold at
+`ff0d876`. Submodule integration landed on `release/1.0.0` through PR #13033,
+merge `0192dd93af28dfede96f84a99b0bfc008bcb3dd4` (integration-owner evidence).
+A scaffold, submodule pin, configuration profile, or source file is
+not a deployed registry, working package-manager feature, benchmark, TUF
+conformance result, or release qualification receipt. No such claim is made.
+
+The modern `package_manager_manual_spec.spl` and mirrored manual are authored
+but unrun (`AUTHORED_UNRUN`); their registration gate deliberately fails while
+the CLI capability is absent. Main runtime qualification is blocked. A root
+executable's presence does not qualify it for SSpec/manual execution.
+
+## 1. Selected decisions and evidence boundaries
+
+| Concern | Contract |
+|---|---|
+| Initial hosting | GitHub admission/policy repository, trusted CI, static HTTPS reads, publisher-owned Releases for artifacts; OCI/GHCR optional |
+| Registry owner | `ormastes` controls official namespace admission, trust roots, moderation and provider policy |
+| Client | `src/app/pkg/` is the canonical facade; `simple add/install/publish` and `simple snpm` delegate through compatibility adapters |
+| Archive | `.spk` distribution is real tar plus gzip with canonical SDN metadata; package algorithms execute in pure Simple |
+| Native bundle | Loader SPK1 remains a separate executable/module format and can be an archive payload |
+| Platforms | Same logical version, explicitly distinct host/ABI/profile/role/CPU/compatibility variants and digests |
+| Release authority | Extend existing version/support/candidate/admission modules; promote admitted exact bytes |
+| Performance | Avoid unchanged work, share verified artifacts, bound and overlap work; measure actual stages |
+| Growth | Shard metadata/search, federate publisher bytes, track CI/storage/bandwidth budgets; no unlimited-free claim |
+| Future server | Stable provider-independent identities and static read contracts survive independent provider switches |
+| Compiler | Resolution precedes compilation; no registry network access per source file or ordinary resolved build |
+| SPipe | Preserve established source/state/plugin/release conventions; add only an interoperability adapter |
+
+Registration establishes ownership once; every release then admits a small
+immutable version/variant/digest record. A publisher's mutable version list is
+insufficient registry-wide authority. A pinned submodule is development input,
+not the live moderation feed or a prerequisite for installed clients.
+`compatibility.package_format: 3` is a lifecycle epoch, not an SPK3 format.
+Repacking or changing embedded RC identity changes archive digest and requires
+new admission even if compiled payload bytes are reused.
+
+## 2. Existing owners and correctness-first consolidation
+
+The supplied source audit found real Git/path, SDN manifest, storage and receipt
+machinery in `app/pkg`; registry dependencies and transitive/frozen/no-op
+semantics remain incomplete. Legacy `app/install` and snpm installation paths
+contain placeholder success; snpm range-prefix stripping is not SemVer solving.
+Both `app/package.registry` and `app/package/registry` claim a logical registry
+namespace, with conflicting HTTP/OCI/cache implementation and stubs. Map actual
+imports and dispatch before moving files; retain tested forwarding modules only
+where needed. Do not combine directory relocation and new protocol semantics.
+
+Existing pure `common/compress/{gzip,lz4,zstd}` and ZIP implementations are reuse
+candidates, not evidence of bounded streaming or package conformance. SimpleOS
+text/tab pseudo-tar is not production tar. `common/crypto/sha256.spl` provides
+`Sha256StreamV1`; qualify its byte and incremental behavior rather than using
+FFI-routed convenience helpers or external hash tools. Preserve real fail-closed
+verification and replace empty-digest acceptance/placeholder signing paths.
+
+Before performance work: propagate resolver and I/O errors; install actual
+downloaded bytes; replay exact Git commits/registry digests on cache misses;
+require trusted expected SHA-256; keep binary bytes out of text conversion;
+prove production dispatch; never issue success receipts after failed work.
+Publishing distinguishes upload, submission and accepted availability.
+
+SimpleOS registry/portal routes and models are adapters pending exact auth,
+binary-safe transactional storage and bounded parsing. Substring token matching
+must not authorize production requests. Existing release authority is the base;
+the supplied baseline's RC/beta disagreement, Linux-only hosted receipts versus
+required Windows/MSVC, publication rebuild/repack/overwrite and forced-tag paths
+must be checked against current source and repaired, not copied into new rules.
+
+## 3. Architecture, contracts and repository ownership
+
+```mermaid
+flowchart TD
+  P[Publisher CI] --> A[Immutable publisher release artifacts]
+  P --> Q[Data-only admission submission]
+  Q --> V[Trusted ownership, policy and digest validation]
+  V --> S[Signed static metadata and policy]
+  C[Package client] --> S
+  C --> A
+  C --> T[Verified staging and durable generation activation]
+```
+
+| Boundary | Owns | Excludes |
+|---|---|---|
+| CLI facade | Parsing, progress, typed results | Independent solver/cache/trust model |
+| Package core | Identity, manifest, SemVer, constraints, target, lock and plan | GitHub-specific details |
+| Archive/crypto | Binary codec/tar/hash and safe extraction | Namespace/network credentials |
+| Registry services | Admission, policy, signed snapshots/search | Execution of submitted applications |
+| Providers | HTTP/GitHub/OCI/filesystem/central transport | Alternate mutable identity rules |
+| Storage/deploy | Staging, immutable objects, generations, leases, GC | Authorization from filenames |
+| Release authority | Version/support/candidate/evidence/promotion | Building during final promotion |
+| Build runner | Declared resolved inputs and provenance | Eager provider/catalog initialization |
+
+Shared typed contracts: `RegistryReader`, `SubmissionProvider`,
+`PublisherIdentityProvider`, `ArtifactTransport`, `ModerationReader`,
+`SnapshotPublisher`, `PackageResolver`, `PackageArchive`, `InstalledState`,
+`ActivationTransaction`. Start with static modules and conformance tests, not a
+general plugin framework. Basic native install lazily initializes optional OCI,
+publisher, portal, diagnostics and build facilities. Shared modules live under
+existing declared library owners after consumer mapping.
+
+| Location | Responsibility |
+|---|---|
+| `config/registry/` | Client defaults, capabilities, explicit development bindings |
+| `config/tools/` | Product/version/source/entrypoint/closure/target/qualification inventory |
+| `release/` | Existing version/support authority |
+| `registry/` | Optional pinned `simple_registry` development submodule |
+| Registry `registry.sdn` | Public protocol/capability descriptor and checkout canary |
+| Registry `namespaces/`, `packages/` | Stable publisher ownership and admitted release/variant records |
+| Registry `policy/`, `trust/` | Append-only moderation and public trust/delegation material; no secrets |
+| Registry `config/`, `schemas/`, `fixtures/` | Deployment budgets, versioned contracts and conformance data |
+| Registry workflows | Thin trusted orchestration invoking pinned Simple tools |
+
+Generated shards/search belong to owned outputs/static snapshots, not repeated
+full catalog commits. Durable admissions remain source authority; history can be
+partitioned without changing identities. Parent integration updates `.gitmodules`,
+gitlink, root/child ownership, `config/build/submodule_inventory.sdn` and workspace
+read/write policy. Record the real full pin; never fabricate it. Ordinary builds
+and installs do not initialize the submodule or use `--remote`. An arbitrary
+project-relative registry directory cannot become official authority.
+
+## 4. Identity, metadata, locks and publication transactions
+
+Authoritative binding:
+`registry_id + namespace_id + name + semver + artifact_variant -> archive_sha256`.
+Variant includes kind/role, OS, architecture, ABI/libc baseline, CPU baseline,
+profile and compiler/runtime/plugin compatibility. Compiler variants include
+`phase_schema + phase`. Attempt identity is provenance, never permission to
+admit multiple digests for one variant. URLs, login names, filenames, release/OCI
+tags are transport/provider hints. Bind stable GitHub actor/repository IDs;
+renames do not change publisher identity, transfers require reauthorization.
+Selectors such as `@alice/editor@1.2.0` are independent of dotted module imports.
+Unscoped aliases require explicit ownership; no punctuation-derived aliases.
+
+Separate four record families: versioned registration/ownership events;
+immutable release manifests (deps, variants, digests, format, provenance,
+qualification); signed mutable same-byte locations; append-only moderation.
+Official release variant sets freeze at admission; later platform additions need
+explicit supplemental admission or a new release, never digest replacement.
+
+Public read resources are bounded HTTPS GETs: small descriptor, authenticated
+trust/snapshot, sparse version shards, complete dependency/target sidecars,
+revisioned expiring policy, optional non-authoritative search, immutable artifacts.
+Hash the normalized full package identifier for sharding; one versioned library
+defines scopes, short names, case, Unicode and encoding. Claim TUF only after
+actual standard roles/protocol conformance; preserve required JSON wire data.
+
+Extend the existing SDN lock with schema/source authority, exact graph edges,
+registry/package IDs, selected target variants, archive/manifest digests,
+immutable Git commits and ABI/capability constraints. URLs are relocatable hints.
+Strict frozen requires a matching normalized-input fingerprint, never changes
+the lock or resolves latest/branches, and fetches only locked objects. Frozen
+may use network; offline is separate. This intentionally differs from uv stale
+lock frozen semantics. Current mandatory policy can deny an otherwise valid lock.
+
+Publication validates current ownership/policy and artifact bytes, conditionally
+commits against an expected admission revision, generates immutable referenced
+objects, verifies uploads, then advances the signed snapshot/timestamp. Delayed
+jobs cannot roll back snapshots or bans. Retain old referenced objects while
+valid clients need them. Actions concurrency is not a durable queue/CAS; canceled
+intermediate jobs require authoritative reconciliation of every accepted record.
+
+## 5. Settings, deployment profiles, publication and governance
+
+Separate embedded registry/root/protocol defaults, user performance preferences,
+workspace package/target inputs, administrator restrictions, registry deployment
+settings and credential handles. Workspace data cannot weaken mandatory policy.
+Reuse typed SDN parsing; conflicting project/package manifest identities fail.
+Secrets stay in credential stores/protected CI, not committed settings.
+
+Initial defaults: static HTTP metadata, HTTPS artifacts, embedded trust root,
+auto resource-aware download/read/parse/extract/build limits, bounded prefetch,
+generation activation, explicit source-build fallback, strict new-install
+freshness, known denials always enforced. A 256 MiB standard memory budget is a
+tuning starting point, not a measured requirement. No placeholder domain becomes
+an official endpoint by appearing in an example.
+
+GitHub profile: provider identity + Git records/PRs + trusted Actions + static
+snapshots + publisher Releases + static search. Hybrid: GitHub identity with
+central submission/admission and federated artifacts. Centralized: OIDC,
+transactional admission/API, object storage, optional search service and CDN.
+Select providers independently and reject unsupported capability combinations.
+Configuration strings do not implement a service.
+
+Protect registry branches/environments, pin validator/packer versions, scope
+signer/deployer credentials, keep root keys offline/protected and narrow online
+role authority. Interactive GitHub OAuth/device login needs a registered
+integration or explicit provider credential. A publisher workflow token does not
+grant separate-registry writes: metadata PRs, restricted App or authorized
+submission credentials bridge the boundary.
+
+Registration proves namespace/repository authority via authenticated provider
+evidence or challenge bound to registry/package/stable repo ID, key, nonce and
+expiry. Organizations need explicit publish permission. Publisher CI uploads
+immutable assets and submits data; trusted validation admits before signed
+availability. Identical retry is idempotent; same identity/different bytes conflicts.
+
+CLI target contract (new/extended unless already proved): existing `simple pkg`,
+`simple snpm`, top-level aliases; `pkg login --provider github`, `register
+--repository`, `pack --target`, `inspect --archive`, `publish --channel`,
+`publish status --request`, `sync --frozen`, `search --kind`, global install,
+update and verify. Publish returns `uploaded|submitted|pending|accepted|rejected`
+plus stable request ID; only admission plus public snapshot verification proves
+available. Admin commands ban package/publisher, suspend publish, deny digest and
+restore a named decision; admin authority is separate from publisher credentials.
+
+| Decision | New selection/search | Exact locked/cached install |
+|---|---|---|
+| Delist | Hidden normally | Allowed if otherwise permitted |
+| Yank | Excluded | Allowed unless separately blocked |
+| Quarantine/package ban/publisher all-ban | Blocked, tombstone retained | Blocked |
+| Publisher publish suspension | Existing accepted releases remain | Allowed unless separately blocked |
+| Digest deny | Exact bytes blocked through aliases/mirrors | Blocked |
+| Key revocation | New signatures denied | Historical effect follows explicit compromise policy |
+| Restore | New authorized event | Allowed only when every applicable deny is cleared |
+
+Decisions bind ID, monotonic revision, subject/scope/effect, reason, issue/expiry
+and authorizer. Preserve names after ban and sensitive evidence separately.
+Denials/revocation outrank allow/lock/cache/mirror. Never delete user data or
+automatically reinstall. Managed activation/launch may enforce a valid policy
+lease; copied binaries/forked clients remain outside that control.
+
+Check policy before solving and activation, refreshing if its generation changed
+during long work. Persist known denials and highest accepted revisions; reject
+rollback. Strict new installs refuse expired metadata/unsafe clocks. Offline
+snapshots enforce known policy with explicit expiry rules and cannot learn new
+bans. Signed expiry, not HTTP TTL, bounds adversarial freshness. Scheduled CI
+delay can cause expiry; no real-time ban SLA is promised.
+
+Untrusted PRs parse bounded declarative records only. They cannot execute app
+hooks/generators/expressions, replace validators/workflows/admin/trust data, or
+feed privileged jobs executable artifacts. Trusted post-admission validation
+reruns against current authoritative state. Allowlist contribution paths and
+sandbox even archive inspection; a submitted `approved` field conveys no authority.
+
+## 6. Pure Simple archive, packing and extraction
+
+New labels: `simple-spk-archive/1`, tar container, gzip compression,
+`simple-package/1` manifest. Validate magic/profile, not suffix. Existing
+gzip/tar layouts have explicit imports; pseudo-tar is rejected. Native
+`spk-executable/1` SPK1 preserves Settlement/custom resource RLE/TOML/trailer
+semantics pending separate compatibility specification; no silent codec flag reuse.
+
+One typed `PackageManifest` has explicit adapters from project `simple.sdn`, snpm
+`package.sdn`, SimpleOS and native bundle TOML. Conflicts fail. New archives put
+canonical `metadata/package.sdn` first, then integrity metadata, then sorted
+normalized payload paths; generated root compatibility manifests must agree.
+Fields bind registry/name/version/kind, role/phase schema/phase, format/schema,
+host/CPU/libc/minimum-platform/profile, compatibility epochs, source commit,
+candidate attempt and producer compiler digest. Never publish placeholder values.
+External trusted records carry archive SHA-256 and length; inner integrity tables
+hash entries, avoiding an impossible self-containing whole-archive digest.
+
+Implement byte-oriented USTAR and a specified bounded PAX subset; unsupported
+records fail. Reuse pure Simple incremental gzip/DEFLATE and SHA-256 candidates
+after qualification, with typed completion/error/checksum/length states. Normal
+host filesystem/network/syscalls are permitted; wrappers around external tar,
+gzip, zip, zstd, Python, ORAS or foreign algorithm functions do not qualify.
+
+Packing consumes a declared built payload closure, validates paths/types/inputs,
+streams tar→gzip→SHA, writes immutable archive/sidecars, then clean-installs and
+qualifies exact bytes before admission. Keep libraries/resources/licenses/private
+helpers; exclude secrets/caches/unrelated outputs by inventory, not whole-tree
+guessing. Determinism fixes metadata order, per-entry PAX placement, path sort,
+uid/gid/time/modes, canonical SDN, gzip settings/headers/packer version. Volatile
+machine paths/times belong in non-identity diagnostics. Deterministic packing
+does not prove reproducible compiler binaries. Sign/notarize payloads before pack.
+
+Extraction rejects absolute/traversing/NUL/ambiguous paths, duplicate destinations,
+Windows devices/alternate streams/case collisions, escaping links, device/special
+entries and unsupported records. Use destination-relative safe filesystem
+operations; string validation before symlink following is insufficient. Bound
+compressed/expanded bytes, file count, entry/path sizes, windows, nesting and time.
+Distinguish truncation, overflow, checksum, header and codec errors. CRC detects
+corruption; trusted SHA-256 binds identity, never CRC/FNV/XXH3 substitutes.
+Overlap transfer/hash/decode/extract only in untrusted staging. No hook/executable
+or visible object activates before full digest/archive/policy validation.
+
+Gzip remains default; identity/LZ4/Zstd need explicit negotiated capabilities and
+independent interoperability/performance qualification. Gzip is sequential;
+mandatory complete metadata sidecars avoid payload reads during solving. Byte
+ranges can resume raw compressed spool bytes, not arbitrary decoder state.
+
+## 7. Platform products, storage, resolver and installation
+
+Variant selection distinguishes executable host from compiler output target;
+OS/architecture from ABI/libc/CPU/minimum platform; runtime/compiler/plugin ABI;
+profile/role/accelerator from default payload. Evidence is native, emulated,
+build-only or untested; policy decides support. Source-only packages still declare
+target dependencies. Mobile/web distribution retains vendor signing/store rules.
+
+Generate asset names from records, e.g.
+`simple-1.0.0-rc.1-phase4-x86_64-pc-windows-msvc-release.spk` and
+`simple-mcp-1.0.0-rc.1-stage5-x86_64-unknown-linux-gnu-release.spk`; filenames do
+not establish identity/availability. Include discriminators for otherwise colliding
+CPU/ABI/role variants; candidate storage retains attempt identity.
+
+Payload locations: public `bin/`, private `libexec/<product>/`, runtime/plugins
+`lib/<product>/`, SDK `include/<product>/`, assets/defaults/licenses
+`share/<product>/`, receipts/manifests `metadata/`. Reuse existing storage-root
+authority. Separate disposable downloads, immutable prepared trees, durable active
+and rollback generations, dependency views, build cache and evidence. Active,
+rollback and in-progress lease roots survive GC. Never link durable tools to
+evictable cache checkouts. Prefer clone→copy; hardlinks require qualified managed
+immutability/copy-before-write, not chmod alone. Keep mutable state/config/receipts
+outside shared payloads. Qualify Windows in-use/DLL, macOS relocation/signing,
+Linux rpath and BSD behavior with real resources/protocols, not version-only smoke.
+
+Install is plan→prepare missing objects→validate→activate. Matching strict lock
+bypasses solving; matching intact generation receipt returns a policy-aware no-op.
+Nonmatching/missing frozen lock fails before solver. Ordinary solve uses SemVer,
+prereleases, transitive constraints, deterministic locked preference and useful
+conflicts; implement PubGrub-style incompatibility learning/backjumping, not
+prefix stripping/post-hoc duplicate checks. Cycles/target-conditioned dependencies
+need real tests. Registry authority never races; only same-digest authorized mirrors
+may race. Explicit Git/path sources remain typed. Selected-target solve is default;
+explicit universal locks share equivalence-class state, not every hardware tuple.
+Multiple native versions require explicit linkage/ABI isolation.
+
+| Cache | Identity and validation |
+|---|---|
+| HTTP/metadata | Registry/source/auth scope, URL or immutable digest, schema; validators plus authenticated hash/expiry |
+| Prepared tree | Archive digest + extraction policy/schema; verified immutable receipt |
+| Build | Source/submodules, dependency/toolchain/compiler digests, host/target ABI/profile/features, recipe/declared environment; output provenance |
+
+Version buckets independently of archive format. No global filesystem lock spans
+network work. Local edits invalidate via declared content/tree/build inputs,
+not manifest mtime alone. Desired-generation fingerprint binds lock/target/features,
+installer schema/settings; intact trusted receipt avoids file-by-file rehash and
+payload rewrites. Explicit verify/repair rehashes; mutable/untrusted trees require
+stronger validation. Preserve user data and unaffected installed objects. Basic
+native client startup excludes compiler/portal/formal engines and eager providers.
+
+## 8. Complete uv transfer decisions
+
+These decisions transfer mechanisms, not Python PEP 440/508/wheel semantics or
+advertised speed ratios. Status in the supplied audit was largely partial/missing;
+the following table is an implementation obligation, not completion evidence.
+
+| ID | Adoption/adaptation |
+|---|---|
+| UV01 | Small admitted native package entrypoint; lazy optional workers/providers |
+| UV02 | Normalize inputs once; reuse valid exact lock, including cold commit/digest replay |
+| UV03 | Installed-state add/change/remove delta; retain satisfied payloads |
+| UV04 | Policy-aware no-op before HTTP/build/solver initialization |
+| UV05 | Compatible admitted binary before explicit source-build fallback |
+| UV06 | Complete compatible build-cache key/provenance before backend invocation |
+| UV07 | Global verified blob/prepared-tree reuse across environments |
+| UV08 | Explicit mutable path/editable semantics with correct source fingerprints |
+| UV09 | Sparse per-package versions and dependency/target sidecars; no artifact clone for solve |
+| UV10 | Mandatory authenticated Simple sidecar digest, checked before parse/cache |
+| UV11 | Replace wheel ZIP-range metadata with sidecars; ranges only raw resume/future negotiated format |
+| UV12 | Reused scoped pooled binary HTTP client, credential-safe redirects; HTTP/2 optional |
+| UV13 | Fresh-cache/conditional revalidation with signed expiry and source identity |
+| UV14 | Compressed metadata with compressed/expanded size caps |
+| UV15 | Authority/context-keyed shared in-flight completion, failure and cancellation |
+| UV16 | Pure solver separate from asynchronous demanded metadata/preparation |
+| UV17 | Demand-prioritized bounded metadata look-ahead, memoization and cancellation |
+| UV18 | Adaptive conflict prefetch only after hit/waste measurement; cap queued bytes/jobs |
+| UV19 | Separate download/build/install/read limits plus shared memory/FD budget |
+| UV20 | Raw spool resume validates range/offset/length/validator and final SHA-256 |
+| UV21 | Shared total retry/deadline accounting; throttling without nested multiplication |
+| UV22 | Explicit registry binding; race only authorized same-content mirrors |
+| UV23 | Tested transitive SemVer propagation, learned incompatibilities/backjumping and explanations |
+| UV24 | Stable decision order independent of response timing; valid lock preference and explicit update policy |
+| UV25 | Conflict-heavy reprioritization after correctness and graph evidence |
+| UV26 | Parse/sort versions once; semantic exact/range binary lookup |
+| UV27 | Lazy candidate/version/variant expansion rather than full catalog decode |
+| UV28 | Memoize dependencies/version data by metadata digest and target/features |
+| UV29 | Opt-in multi-target equivalence classes/shared immutable fork state |
+| UV30 | Cached parsed models first; bounds/schema-validated compact local representation after profiling |
+| UV31 | Bounded read+decode pool, defer stale decoding pending revalidation |
+| UV32 | Tiny parse inline; bounded expensive parse offload and total body/output limits |
+| UV33 | Normalize once; measured immutable/interned IDs and compact references |
+| UV34 | Independent authority-aware metadata/tree/build schema buckets; unrelated snapshots retain artifacts |
+| UV35 | Incremental tar/gzip with bounded inter-stage buffers; parallelize across archives |
+| UV36 | Atomically publish complete verified prepared tree and receipt |
+| UV37 | Per-digest process lease and in-process single-flight; recheck, cancellation, crash recovery |
+| UV38 | Durable payload reference or clone→copy; hardlinks only qualified immutable mode |
+| UV39 | Environment-mutable launchers/config/receipts outside shared payload; copy before mutation |
+| UV40 | Pin durable installed objects; pruning cannot break app/Git lifetime |
+| UV41 | Complete source/build input identity including toolchain, submodules and declared environment |
+| UV42 | Compatible binary/build lookup before compiler; distinguish host tools and target libraries |
+| UV43 | Critical demanded work first, then size-aware tail reduction without starving small metadata/apps |
+| UV44 | Profile native release build, allocation/buffer reuse; optional allocator/LTO/SIMD measured independently |
+
+Precision retained from the audit: uv's 300-entry request channel does not bound
+all pending fetch futures; Simple also bounds pending bytes/jobs. uv heuristics
+around 5/10/20 attempts and 50-item batches are not Simple constants. Its inspected
+resume is invocation-local temporary-file fallback, not persistent cross-command
+resume. Its content-addressed extracted-wheel cache is preview-gated; ordinary
+archive IDs can be random. Simple mandates published archive SHA-256 independently
+of optional tree/per-file dedup. uv clone→hardlink→copy defaults and mutable RECORD
+exception inform, but do not override, Simple ownership policy. Its 512 KiB parse
+offload threshold, four workers and 8 MiB retained-input budget do not bound total
+RSS; nor are its 50-download/four-read/CPU-worker defaults Simple tuning evidence.
+`SmallString` wraps shared string storage; no inline-small-string claim is made.
+
+Reuse existing storage roots, SHA stream, codec primitives, CAS publication,
+single-flight, bounded HTTP and generation/build machinery only after factoring
+compiler-independent contracts. Compiler CAS's array/hex/32 MiB envelope is not a
+large-package store; do not raise its cap as a substitute for streaming. Existing
+POST helpers are not full pooled GET/HEAD/range transport. Thread/HTTP2/CAS source
+presence does not prove the active package path uses it.
+
+Defer per-file dedup, persistent cross-command resume, HTTP cache in-place tail
+mutation, universal hardware enumeration, allocator libraries and expensive models
+until justified; immutable payload + atomic validator sidecar is the initial
+cache strategy. Python bytecode/build-discovery requirements do not transfer.
+
+## 9. Resource model, fast paths and measurement
+
+Separate metadata, artifact, read/decode, parse, extraction, materialization and
+build pools under aggregate queued-byte/buffer/connection/FD/worker limits. Do not
+hold unnecessary permits while waiting on another pool. Constrained profile uses
+few streams, one extract/build, no speculation and optional spool-first; standard
+starts with modest separate pools and 256 MiB; CI scales only from measured memory,
+CPU/disk behavior and shared host-level admission across clients.
+
+Help/version performs no registry/auth/compiler/catalog work. A current generation
+and valid policy lease performs zero solve/transfer/decompress/build/rewrite/pointer
+replacement. Expired lease refreshes only necessary small policy/trust data. Warm
+prepared store avoids download/decompression; cold exact lock never upgrades.
+One dependency update retains unrelated objects; ten same-digest callers share one
+producer in the stated lock domain. Build-cache hit spawns no compiler. Ordinary
+resolved compilation stays offline.
+
+Benchmark correctness-qualified actual bytes first. Controlled static fixtures:
+10/100/1000-node graphs; many-version/conflict/fanout graphs; thousands of variants;
+many tiny files versus large binaries; separately cold/warm metadata/blob/tree;
+no-op and one-update; native Windows/Linux/macOS/cross-volume fallback; constrained
+memory; ten processes/worktrees; interrupted transfer/origin failure; banned cached
+objects/stale policy. Real network runs are labeled separately. Record exact source,
+binary hash/build profile, hardware/OS/filesystem, policy/cache state and reset/warmup
+rules. Measure wall p50/p95, CPU/RSS/allocations, subprocesses, requests/bytes, parsed
+metadata, solver/backtracks, prefetch hit/waste, hashed/decompressed/copied bytes,
+strategy/rewrites, FD peaks and queue wait. Equivalent workloads are required for
+cross-tool claims; no uv speed ratio is an achieved Simple result.
+
+Mandatory identity/bounds/hash/target/auth/transaction checks stay enabled. Full
+rehash, fuzz/race injection, broad sweeps and formal checks are budgeted diagnostic
+or CI work, not compiler bootstrap/package startup work. Record real regressions
+with reproducible fixtures and stage counters; never optimize by skipping checks.
+
+## 10. Compiler/tool release integration and bootstrap
+
+Preserve `release/version.sdn`, `release/support.sdn`, `app/release` and runner/
+deployment receipts as their existing authorities. Registry consumes admitted
+artifacts, not another editable version authority. Reconcile actual SemVer/channel
+and required target evidence before admission; historical names/tags are indexed
+only from exact inspected bytes/source/evidence, never silently relabeled.
+
+Phase schema: 1 Rust/Cargo seed; 2 compiler built from seed; 3 recorded self-hosted
+lineage; 4 release/debug compiler products; Stage 5 tools built/assembled with
+digest-bound qualified producer, not a fifth compiler proof. Translate legacy
+labels from evidence. Preserve actual `P3B_BIN` tool producer in phase scripts;
+do not require final Phase 4 admission before building tools needed by that same
+admission. Compatibility epochs and attempt retries are separate dimensions.
+
+Product inventory covers compiler, minimal pkg client, test runner, build runner,
+MCP/LSP servers, runtime/stdlib/SDK, optional backends, independently versioned
+T32/CMM products, SPipe adapter and actual other owned apps such as Caret. Each
+record binds package/kind, entrypoints, source/version authority, host/target/ABI,
+payload closure/settings, compatibility and real qualification receipt. Preserve
+npm `@simple-lang/mcp-server` and `@simple-lang/lsp-mcp-server`, T32 versions and
+external TRACE32 requirements. Modelable platforms are not supported platforms.
+MCP requires actual initialize/tools/list and full relocated resource closure.
+
+Promotion order: freeze source/version/support/attempt; build required targets;
+finish payload signing/notarization; pure-pack `.spk` and build/sign ecosystem
+adapters; clean-install/relocate/qualify exact final bytes; admit all digests;
+upload complete draft; verify remote bytes and existing tag; publish immutable
+release; admit registry records/snapshot; generate channels/download rows.
+Keep payload and archive digests distinct. No rebuild, repack, overwrite,
+`--clobber` or forced retag after admission. Same bytes retry idempotently; different
+bytes conflict. Partial drafts remain recoverable/unpublished. Required Windows/MSVC
+RC evidence needs real import/aggregation, not a Linux matrix label. RC→stable inner
+identity change needs new package admission; channel alias alone may reuse bytes.
+
+Update candidate workers, final release promoter, npm publish, T32 workflow,
+release package/GitHub modules, bootstrap resolver, deployment/rollback, MCP scripts
+and generated README rows to this single path. Final promotion consumes admitted
+artifacts and does not repair verify gaps. npm/VSIX/Deb/RPM/Homebrew/Windows/mobile/
+OCI remain explicit qualified external-format adapters with admitted digests.
+
+Avoid bootstrap circularity: publish a minimal per-platform executable carrying
+pure unpack/hash/trust capability alongside `.spk`, with pinned pre-execution
+verification. Installer scripts may download it through host facilities, never
+become alternate solver/packer. Keep source bootstrap/recovery, admitted compiler
+and tool digests. Rust seed remains bootstrap-only, no production fallback.
+
+## 11. Optional service and provider migration
+
+Central Simple service adds identity/auth and transactional admission/policy;
+public reads/artifacts stay static/CDN. Reuse repaired portal/OS adapters, not their
+current unsafe auth/storage. API contracts: static reads; idempotent
+`POST /v1/submissions`, status GET, namespace request, admin decision with expected
+policy revision, optional scoped direct-upload reservation, internal exact-hash
+admission with expected revision, exports/snapshots/diagnostics. Bound requests,
+enforce unique identities and exact auth, and use outbox/reconciliation between
+transaction store and snapshot publication. npm wire compatibility is separate.
+
+Same portable validation/policy/index/inspection/publication tools run under YAML
+or service. Start with a small transactional store only when needed; distributed
+database choice follows actual availability/concurrency needs. Capability records
+declare read/write/CAS/upload/identity/private-access/audit support; fail unsupported
+combinations. Credentials never cross untrusted redirects/provider scopes.
+
+Migration freezes a base; exports stable IDs/ownership/releases/policy/trust/pending
+requests; imports/verifies ordered unique records; copies optional artifacts with
+same SHA; shadow-compares resolution/locks/policy; publishes trusted new capabilities
+and overlapping endpoints; switches mutation authority once via epoch/lease; handles
+pending submissions explicitly; rotates roots/links identities authentically; retains
+rollback/export/old locations through compatibility window. Before cutover old writer
+remains authoritative; afterward failback reconciles accepted mutations and uses a
+new higher epoch, never resurrects an expired writer. No dual uncoordinated writers.
+DNS alone cannot repair unsupported old-client protocol/root migration capability.
+
+## 12. Acceptance, recovery and implementation sequence
+
+The companion [work-package and acceptance plan](../../03_plan/agent_tasks/simple_registry_package_distribution.md)
+is the completion ledger. WP0 authority/defects precedes WP1 pure foundations, WP2
+store/install, WP3 native transport, WP4 solver, WP5 governance, WP6 releases, WP7
+performance and optional WP8 providers. Parallel modules share one schema/import,
+root/cache/version and publish authority; consumer conformance precedes merging.
+
+Rollout gates: real local fixture install; limited official tools with denial
+tests; GitHub registration preview; public registry after trust/expiry/recovery/
+platform qualification; expanded evidence/performance; optional paid/private/central
+profiles. Track CI queue/signing refresh/catalog size/generation/bandwidth/moderation
+cost. A single completed lane does not authorize release.
+
+Recovery preserves old active generation on corrupt cache/failed runtime/transaction;
+refetches only exact allowed bytes; uses same-digest mirrors or reports unavailable;
+refuses strict installs on expiry; leaves previous valid snapshot on partial upload;
+reports rejected submissions despite uploaded publisher assets; retains failed
+candidate evidence and refuses unsupported targets/source builds. No hidden seed,
+silent version substitution, identity rewrite, remote user-data deletion or false PASS.
+
+Bounded TLA+ models cover immutable admission, monotonic snapshot/ban precedence,
+per-digest leader/waiter/activation/GC leases and migration epochs/idempotence. State
+safety separately from eventual network/signer assumptions; map transitions to
+implementation receipts/fault injection. Models do not prove codecs/crypto/OS code.
+
+Existing packaging, release hardening, Windows support, compression parity, native
+SMF/SPK docs, README, ownership/submodule inventory and resolver-SFFI audit must link
+to these contracts rather than duplicate authority. Add executable specs under
+`test/`, generated `.md` manuals under mirrored `doc/06_spec/`, never executable
+specs in the documentation tree. No helper/source-string-only test substitutes for
+real byte, network, policy, protocol, concurrency or promotion behavior.
+
+## 13. Evidence references and terminology
+
+The supplied audit's Simple sources are pinned beneath
+[Simple baseline](https://github.com/ormastes/simple/tree/6a7fa7e1b0e97c7b9c0a0cb1ed665c32151953e4):
+`src/app/pkg`, `install`, `snpm`, both registry trees; `src/lib/common/compress`,
+`archive/zip.spl`, `crypto/sha256.spl`; SimpleOS tar/registry; Rust loader package
+format/writer/reader (external compatibility inspection only); release version,
+support and `src/app/release`; candidate/release/publish/T32 workflows; bootstrap
+phase/deploy/rollback/MCP scripts; verified CAS, single-flight, bounded HTTP;
+CLI dispatch and existing package designs. Source existence is not execution proof.
+
+The uv evidence is pinned beneath
+[uv baseline](https://github.com/astral-sh/uv/tree/2bb590d95c7df940359a2c094f33751a2e307d52):
+native entry/threads; lock operations; installer plan/satisfies/preparer/installer;
+environment sync; distribution database/extracted wheel/source/build info; cache/
+archive/cache-info; client registry/base/cached/httpcache/retry/rkyv; resolver
+requests/index/mod/batch_prefetch/pubgrub priority/candidate/version map; once-map;
+configuration concurrency; normalized names/shared strings; extract stream; filesystem
+links/wheel installer; allocator/Cargo release profiles; indexes docs and benchmarks.
+These cover major mechanisms, not every micro-optimization or future upstream.
+
+Primary interoperability references retained from the supplied contract:
+[GitHub Releases](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases),
+[Pages limits](https://docs.github.com/en/pages/getting-started-with-github-pages/github-pages-limits),
+[submodules](https://git-scm.com/docs/git-submodule),
+[Actions concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency),
+[TUF](https://theupdateframework.github.io/specification/latest/),
+[GitHub OIDC](https://docs.github.com/en/actions/reference/security/oidc),
+[privileged PR security](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target),
+[immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases),
+[uv resolver](https://docs.astral.sh/uv/reference/internals/resolver/),
+[uv cache](https://docs.astral.sh/uv/concepts/cache/),
+[uv sync](https://docs.astral.sh/uv/concepts/projects/sync/),
+[uv indexes](https://docs.astral.sh/uv/concepts/indexes/),
+[uv settings](https://docs.astral.sh/uv/reference/settings/).
+Provider conditions must be rechecked at implementation/deployment; no enduring
+quota/free-hosting promise follows from the supplied dated audit.
+
+Registry means governed identity/trust/discovery, not artifact host. Admission
+accepts exact bytes/evidence. Archive digest identifies compressed bytes;
+prepared-tree key additionally identifies extraction policy; optional canonical
+tree digest identifies paths/types/modes/content/links; build-action key identifies
+declared producer inputs; generation fingerprint identifies installed state; policy
+revision identifies current permission. Yank differs from ban; snapshot differs
+from source checkout; Phase differs from Stage 5 tooling and candidate attempt.

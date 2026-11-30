@@ -180,14 +180,68 @@ fn to_number(v: JsValue) -> f64:
         JsValue.Array(_): 0.0
         JsValue.Function(_): js_nan()
 
+fn js_remainder(dividend: f64, divisor: f64) -> f64:
+    """ECMA-262 Number::remainder: truncated, the result takes the sign of the
+    dividend. Independent of how a backend lowers f64 `%` (the seed JIT
+    floors it), so both tiers agree."""
+    # x - x is 0 only for a finite x (Infinity - Infinity and NaN - NaN are
+    # NaN), which keeps the hot path free of helper calls.
+    if divisor == 0.0 or divisor != divisor or dividend - dividend != 0.0:
+        return js_nan()
+    if divisor - divisor != 0.0:
+        return dividend  # finite % +/-Infinity
+    var r = dividend % divisor
+    if r == 0.0:
+        return dividend * 0.0  # a zero remainder keeps the dividend's sign: -4 % 2 is -0
+    if (r < 0.0) != (dividend < 0.0):
+        r = r - divisor
+    r
+
 fn js_number_to_string(n: f64) -> text:
-    """ECMA-262 ToString(Number): an integral value carries no fractional part."""
+    """ECMA-262 ToString(Number): an integral value carries no fractional
+    part, and a magnitude from 1e21 or below 1e-6 uses exponent form."""
     if n != n:
         return "NaN"
+    if n - n != 0.0:  # only +/-Infinity once NaN is excluded
+        return if n > 0.0: "Infinity" else: "-Infinity"
+    if n == 0.0:
+        return "0"  # covers -0, which ToString also prints as "0"
     val s = "{n}"
+    if n >= 1.0e21 or n <= -1.0e21 or (n < 0.000001 and n > -0.000001):
+        return _js_exponent_text(s)
     if s.ends_with(".0"):
         return s.slice(0, s.byte_len() - 2)
     s
+
+fn _js_exponent_text(plain: text) -> text:
+    """Exponent form (1.23e+22, 1.5e-10) of a finite, non-zero number that
+    `plain` spells as a shortest round-trip plain decimal."""
+    var sign = ""
+    var s = plain
+    if s.starts_with("-"):
+        sign = "-"
+        s = s.slice(1, s.byte_len())
+    val parts = s.split(".")
+    val int_part = parts[0]
+    val frac = if parts.len() > 1: parts[1] else: ""
+    var digits = ""
+    var exponent = 0
+    if int_part != "0":
+        digits = int_part + frac
+        exponent = int_part.byte_len() - 1
+    else:
+        var z = 0
+        while z < frac.byte_len() and frac.slice(z, z + 1) == "0":
+            z = z + 1
+        digits = frac.slice(z, frac.byte_len())
+        exponent = 0 - z - 1
+    while digits.byte_len() > 1 and digits.ends_with("0"):
+        digits = digits.slice(0, digits.byte_len() - 1)
+    var mantissa = digits.slice(0, 1)
+    if digits.byte_len() > 1:
+        mantissa = mantissa + "." + digits.slice(1, digits.byte_len())
+    val exp_sign = if exponent >= 0: "+" else: ""
+    "{sign}{mantissa}e{exp_sign}{exponent}"
 
 fn js_to_string(v: JsValue) -> text:
     match v:
@@ -440,7 +494,7 @@ export JS_HOST_DOM_MUTATION_MAX_RETAINED_OBJECTS
 export JS_HOST_DOM_MUTATION_MAX_RETAINED_BYTES
 export Environment, EnvironmentStack, CallFrame, JsFunction
 export env_new, env_stack_new, call_frame_new
-export to_number, js_to_string, to_boolean, is_truthy, typeof_value
+export to_number, js_remainder, js_to_string, to_boolean, is_truthy, typeof_value
 export strict_equals, abstract_equals
 export _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val
 export js_parse_int_str, js_parse_float_str, js_math_floor, js_math_ceil, js_math_round

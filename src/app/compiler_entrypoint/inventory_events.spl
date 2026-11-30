@@ -829,7 +829,7 @@ fn compiler_inventory_untracked_deletions_v1(
 
 fn _compiler_inventory_refresh_observed_cost_v1(
     root: text, cache_root: text, source_roots_requested: [text], cold_init_requested: bool,
-    trace: CompilerInventoryTraceV1?, cost: ScvCompileCostV1?
+    trace: CompilerInventoryTraceV1?, cost: ScvCompileCostV1?, prepare_for_snapshot: bool
 ) -> CompilerInventoryRefreshV1:
     # A cold refresh replaces the inventory, so source_roots must cover the
     # full intended inventory scope. The CLI admission owner supplies the
@@ -873,10 +873,10 @@ fn _compiler_inventory_refresh_observed_cost_v1(
             return compiler_inventory_invalid_v1(
                 "untracked-membership-record-invalid (rerun with SIMPLE_SCV_INVENTORY_COLD_INIT=1)")
 
-    # Generation blobs are immutable and retained by ordinary publication.
-    # Decode/authenticate the captured generation now; the commit phase
-    # revalidates both its pointer and bytes before admission.
-    if cursor.valid and not cold_init:
+    # A standalone refresh validates canonical rows before observing events.
+    # A snapshot caller can defer that decode on the unchanged path because
+    # acquisition will decode the same captured digest before granting authority.
+    if cursor.valid and not cold_init and not prepare_for_snapshot:
         val detail = compiler_inventory_binding_reason_v1(
             cache_root, pointer_content, cursor.inventory_digest,
             cursor.inventory_generation)
@@ -1056,9 +1056,8 @@ fn _compiler_inventory_refresh_observed_cost_v1(
             unchanged_rows.push("untracked_examples_tooling_digest={examples_digest}")
         val unchanged_pointer = unchanged_rows.join("\n")
         if unchanged_pointer == pointer_content:
-            # The initial warm read authenticated cursor digest and generation.
-            # Keep every fresh event check and the final locked pointer/blob hash,
-            # but do not decode the same authenticated generation a second time.
+            # Check the captured pointer and immutable bytes after observation.
+            # The snapshot caller still owes the canonical generation decode.
             val reason = compile_source_inventory_revalidate_verified_pointer_v1(
                 cache_root, pointer_content, cursor.inventory_digest)
             if reason == "publish-cursor-superseded":
@@ -1066,8 +1065,17 @@ fn _compiler_inventory_refresh_observed_cost_v1(
             if reason != "":
                 return compiler_inventory_invalid_v1("observed-event-apply:" + reason)
             if trace.is_some(): trace!.prepared(0, -1, membership_digest)
+            val status = if prepare_for_snapshot: "snapshot-decode-pending" else: "ok"
             return CompilerInventoryRefreshV1(
-                true, "ok", cursor.inventory_digest, cursor.inventory_generation)
+                true, status, cursor.inventory_digest, cursor.inventory_generation)
+    if cursor.valid and not cold_init and prepare_for_snapshot:
+        # A refresh that will publish needs the previous generation validated
+        # before it writes a replacement, even for a later snapshot caller.
+        val detail = compiler_inventory_binding_reason_v1(
+            cache_root, pointer_content, cursor.inventory_digest, cursor.inventory_generation)
+        if detail != "":
+            return compiler_inventory_invalid_v1(
+                "compile-event-inventory-binding-mismatch:" + detail)
     # Publish only after all journal checks pass. The immutable blob must
     # exist before inventory CURRENT may name it; a blob left behind by a
     # failed or superseded apply is unreferenced and reclaimed by age-based GC.
@@ -1170,12 +1178,11 @@ fn _compiler_inventory_refresh_owned_v1(
     root: text, cache_root: text, source_roots: [text], cold_init: bool,
     trace: CompilerInventoryTraceV1?
 ) -> CompilerInventoryRefreshV1:
-    _compiler_inventory_refresh_owned_cost_v1(root, cache_root, source_roots, cold_init, trace, nil)
+    _compiler_inventory_refresh_owned_cost_v1(root, cache_root, source_roots, cold_init, trace, nil, false)
 
 fn _compiler_inventory_refresh_owned_cost_v1(
     root: text, cache_root: text, source_roots: [text], cold_init: bool,
-    trace: CompilerInventoryTraceV1?,
-    cost: ScvCompileCostV1?
+    trace: CompilerInventoryTraceV1?, cost: ScvCompileCostV1?, prepare_for_snapshot: bool
 ) -> CompilerInventoryRefreshV1:
     if not compile_source_inventory_cache_root_valid_v1(cache_root):
         return compiler_inventory_invalid_v1("inventory-cache-root-invalid")
@@ -1196,7 +1203,7 @@ fn _compiler_inventory_refresh_owned_cost_v1(
             trace!.prepared_record = ""
             trace!.result_record = ""
         val result = _compiler_inventory_refresh_observed_cost_v1(
-            root, cache_root, source_roots, cold, trace, cost)
+            root, cache_root, source_roots, cold, trace, cost, prepare_for_snapshot)
         if result.reason != "compile-event-refresh-snapshot-superseded":
             return result
         # A competing cold publisher just listed this same checkout. Its
@@ -1223,12 +1230,14 @@ fn compiler_inventory_refresh_traced_v1(
 
 fn compiler_inventory_refresh_traced_cost_v1(
     root: text, cache_root: text, source_roots: [text], cold_init: bool, token: text,
-    cost: ScvCompileCostV1?
+    cost: ScvCompileCostV1?, prepare_for_snapshot: bool = false
 ) -> CompilerInventoryRefreshV1:
+    # Only the fresh snapshot owner opts in. It must acquire against the
+    # returned digest and generation before publishing any compiler authority.
     val trace = inventory_trace_create_v1(token)
     if trace.is_some(): trace!.begin(root, source_roots, cold_init)
     val result = _compiler_inventory_refresh_owned_cost_v1(
-        root, cache_root, source_roots, cold_init, trace, cost)
+        root, cache_root, source_roots, cold_init, trace, cost, prepare_for_snapshot)
     if trace.is_some():
         trace!.finish(result.valid, result.reason, result.inventory_digest, result.inventory_generation)
         trace!.emit()

@@ -8,7 +8,11 @@ and the lane's totals (sale total, mark paid, unpaid total).
 """
 
 use std.spec
-use lanes.sale.{Sale, validate_sale, sale_total, mark_paid, unpaid_total, submit_sale_write}
+use lanes.sale.{
+    Sale, Quote, CreditNote, validate_sale, sale_total, mark_paid, unpaid_total,
+    quote_net_total, approve_quote, convert_quote_to_sale, validate_credit_note,
+    submit_sale_write
+}
 use framework.guarded.{Tenant, Actor, Session}
 
 describe "Sale lane — guarded writes":
@@ -82,3 +86,22 @@ describe "Sale lane — domain operations":
         list.push(a)
         list.push(b)
         expect(unpaid_total(list)).to_equal(16500)
+
+    it "computes quote net total, approves and converts quotes, and validates credit notes":
+        val q0 = Quote { id: 1, customer: "Acme", subtotal_minor: 10000, discount_bps: 1000, tax_rate_bps: 1000, status: "draft" }
+        # 10000 - 10% = 9000; + 10% tax = 9900
+        expect(quote_net_total(q0)).to_equal(9900)
+        # Unapproved quote converts to an invalid empty sale (id=0)
+        expect(convert_quote_to_sale(q0, 77, "b2b").id).to_equal(0)
+
+        val q1 = approve_quote(q0)
+        expect(q1.status).to_equal("approved")
+        val converted = convert_quote_to_sale(q1, 77, "b2b")
+        expect(converted.id).to_equal(77)
+        expect(sale_total(converted)).to_equal(9900)
+        assert_true(validate_sale(converted))
+
+        val cn_ok = CreditNote { id: 1, sale_id: 77, amount_minor: 5000, reason: "partial return" }
+        val cn_over = CreditNote { id: 2, sale_id: 77, amount_minor: 10000, reason: "over" }
+        assert_true(validate_credit_note(cn_ok, converted))
+        assert_false(validate_credit_note(cn_over, converted))

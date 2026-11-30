@@ -1,0 +1,76 @@
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.scv.solver_contract_v1.*
+use std.scv.solver_conflict_store_v1.*
+
+val CONFLICT_TEST_ROOT = "build/test-artifacts/scv-conflict-store-v1"
+
+fn make_conflict_request_v1(base_m: text, left_m: text, right_m: text, policy_rev: text) -> SolveRequestV1:
+    val binding = SolveBindingV1(
+        repository: "repo-A",
+        namespace: "ns-A",
+        domain: "source.bytes",
+        base_revision: "b1",
+        left_revision: "l1",
+        right_revision: "r1",
+        base_model_id: base_m,
+        left_model_id: left_m,
+        right_model_id: right_m,
+        expected_root: base_m,
+        schema_revision: "raw-bytes-v1",
+        policy_revision: policy_rev,
+        routing_revision: "route-1",
+        identity_map_revision: "id-1",
+        parser_lock_digest: "p-lock",
+        solver_lock_digest: "s-lock",
+        profile_digest: "prof-1",
+        configuration_digest: "cfg-1",
+        operation_bundle_digest: "ops-1",
+        authorization_scope: "draft"
+    )
+    SolveRequestV1(request_id: "req-cs-1", binding: binding, logical_work_budget: 100000, memory_budget: 100000, cancelled: false)
+
+describe "SCVN-P05 durable conflict store and guarded reuse":
+    it "saves, loads, resolves, and allows guarded reuse only on exact match":
+        dir_remove_all(CONFLICT_TEST_ROOT)
+        val req = make_conflict_request_v1("base-digest-1", "left-digest-1", "right-digest-1", "policy-rev-1")
+        val key = scv_conflict_binding_key_v1(req)
+        val conflict = SolverConflictV1(domain: "source.bytes", code: "SOURCE_BYTE_CONFLICT", subject: "file-A", input_key: key)
+
+        val saved_path = scv_conflict_store_save_bound_v1(CONFLICT_TEST_ROOT, req, conflict, "", "policy-rev-1")
+        expect(saved_path).to_contain(".scv/conflicts/" + key + ".sdn")
+
+        val loaded = scv_conflict_store_load_v1(CONFLICT_TEST_ROOT, key)
+        expect(loaded).to_contain("SOURCE_BYTE_CONFLICT")
+        expect(loaded).to_contain("status: unresolved")
+
+        # Unresolved conflict cannot be reused
+        expect(scv_conflict_reuse_guarded_v1(CONFLICT_TEST_ROOT, req, "policy-rev-1")).to_equal("")
+
+        val resolved_digest = scv_conflict_resolve_v1(CONFLICT_TEST_ROOT, key, "resolved-root-abc", "reviewer-alice")
+        expect(resolved_digest.starts_with("ERROR:")).to_equal(false)
+        expect(resolved_digest.len()).to_equal(64)
+
+        # Exact match reuses resolution_root
+        expect(scv_conflict_reuse_guarded_v1(CONFLICT_TEST_ROOT, req, "policy-rev-1")).to_equal("resolved-root-abc")
+
+        # Any model digest change refuses reuse
+        val diff_base = make_conflict_request_v1("base-digest-2", "left-digest-1", "right-digest-1", "policy-rev-1")
+        val diff_left = make_conflict_request_v1("base-digest-1", "left-digest-2", "right-digest-1", "policy-rev-1")
+        val diff_right = make_conflict_request_v1("base-digest-1", "left-digest-1", "right-digest-2", "policy-rev-1")
+        expect(scv_conflict_reuse_guarded_v1(CONFLICT_TEST_ROOT, diff_base, "policy-rev-1")).to_equal("")
+        expect(scv_conflict_reuse_guarded_v1(CONFLICT_TEST_ROOT, diff_left, "policy-rev-1")).to_equal("")
+        expect(scv_conflict_reuse_guarded_v1(CONFLICT_TEST_ROOT, diff_right, "policy-rev-1")).to_equal("")
+
+        # Different policy_revision or expected_policy_revision refuses reuse
+        val diff_pol = make_conflict_request_v1("base-digest-1", "left-digest-1", "right-digest-1", "policy-rev-2")
+        expect(scv_conflict_reuse_guarded_v1(CONFLICT_TEST_ROOT, req, "policy-rev-2")).to_equal("")
+        expect(scv_conflict_reuse_guarded_v1(CONFLICT_TEST_ROOT, diff_pol, "policy-rev-1")).to_equal("")
+        expect(scv_conflict_reuse_guarded_v1(CONFLICT_TEST_ROOT, diff_pol, "policy-rev-2")).to_equal("")
+
+        # Different input_binding_key (e.g. routing_revision changed) refuses reuse
+        var diff_route = req
+        diff_route.binding.routing_revision = "route-2"
+        expect(scv_conflict_reuse_guarded_v1(CONFLICT_TEST_ROOT, diff_route, "policy-rev-1")).to_equal("")
+
+        dir_remove_all(CONFLICT_TEST_ROOT)

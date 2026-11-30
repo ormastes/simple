@@ -248,3 +248,27 @@ src/app/watch/deps.spl
 src/app/watch/main.spl
 src/app/watch/watcher_daemon.spl
 ```
+
+## 2026-11-30 p3-y3 lane — owner decision verified on tip; still OPEN (raw bypass)
+
+- The mapping and installer warning from the 2026-11-29 owner decision are on
+  `origin/release/1.0.0` (`4e266c671ee`). Re-verified:
+  `C:/dev/keep/seeds/simple-local-20261127l.exe test test/01_unit/lib/nogc_sync_mut/fs/host_path_spec.spl`
+  -> `9 total, 9 passed, 0 failed`.
+- The `setup.shs` warning had no pin. It is now the sourced helper
+  `scripts/setup/windows-temp-warning.shs` (`simple_windows_temp_warning <uname> <temp>`),
+  pinned by `test/01_unit/scripts/windows_temp_warning_test.shs` (11 cases: warns
+  for `%LOCALAPPDATA%\Temp`, `C:\Temp`, empty, `C:\tmpfoo`; silent for `C:\tmp`,
+  `c:/tmp`, `D:\tmp\`, `/d/tmp` and non-Windows; never fails). A mutation that drops
+  `c:/tmp` from the allow-list turns the test red.
+- Narrowed the 133-file audit to files that hold a `"/tmp` literal: 7 files.
+  `src/app/play/session_store.spl` was a real split (writes via mapped
+  `io_runtime.file_write`, reads via raw `rt_file_read_text`) and now reads via
+  `io_runtime.file_read`. The other 6 (`editor/lsp_activate_smoke.spl`,
+  `simpleos_tool/focused_pipeline.spl`, `test_runner_new/test_runner_client.spl`,
+  `test_runner_new/test_runner_single.spl:1578`, `ui.cli/socket_client.spl`,
+  `vm/qemu_manager.spl`) still need a per-site check that the `/tmp` value reaches
+  a mapped wrapper and not a raw `rt_file_*` call.
+- Not done: the seed runtime (`interpreter_extern/file_io.rs`, `runtime/src/value/sffi/file_io`)
+  has no central path normaliser, so raw `rt_file_*` calls with `/tmp/x` still
+  resolve against the drive root. Status stays OPEN.

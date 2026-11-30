@@ -1,4 +1,4 @@
-/* Authored NOT_RUN. Link against the ACTUAL legacy runtime.c/platform provider
+/* Link against the legacy runtime.c/platform provider
  * profile. Exclude runtime_native.c, runtime_host_file_exports.c and Rust's
  * strong rt_file_lock twin; otherwise a PASS would not test unix_common.h.
  * This test uses the exact public three-word ABI from runtime.h. */
@@ -51,7 +51,11 @@ static void contended_single_attempt(const char *path, int64_t timeout) {
     assert(count == (ssize_t)sizeof(result) && result == -1);
 }
 int main(void) {
-    char root[] = "/tmp/simple-legacy-trylock-XXXXXX";
+    const char *tmpdir = getenv("TMPDIR");
+    if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
+    char root[192];
+    int root_len = snprintf(root, sizeof(root), "%s/simple-legacy-trylock-XXXXXX", tmpdir);
+    assert(root_len > 0 && (size_t)root_len < sizeof(root));
     assert(mkdtemp(root));
     char path[256];
     assert(snprintf(path, sizeof(path), "%s/parent.lock", root) > 0);

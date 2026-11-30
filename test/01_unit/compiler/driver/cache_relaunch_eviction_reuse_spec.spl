@@ -1,0 +1,204 @@
+"""A relaunched build reuses what the previous launch stored, even when the
+closure is larger than the storage cap.
+
+Replays the 2026-11-30 Stage 4 incident
+(doc/08_tracking/bug/native_build_relaunch_reuses_no_frontend_or_hir_cache_2026-11-30.md)
+through the real HIR cache: hir_cache_store and hir_cache_load against a
+SIMPLE_CACHE_MAX_BYTES that holds 10 of 16 entries. Before the fix each launch
+swept its own oldest entries to store its newest, so a relaunch, which lowers
+modules in the same order, asked for exactly the entries just swept: hits=0
+on every launch, with identical keys.
+
+A launch is one process tree. Each replayed launch latches a new
+SPL_CACHE_BUILD_EPOCH_SECS and clears the per-process storage state.
+"""
+
+use std.spec.*
+use app.io.env_ops.{env_get, env_set}
+use compiler.driver.driver_hir_cache.{hir_cache_store, hir_cache_load, hir_cache_path,
+    hir_cache_store_failures, _hir_cache_launch_storage_state_reset_v1,
+    hir_cache_last_refusal_is_storage_cap_v1}
+use compiler.driver.cache.gc.disk_cache_bound_v1.{disk_cache_dir_bytes_v1}
+use compiler.driver.cache.native_build_environment_identity.{native_build_environment_snapshot_fingerprint_v1}
+use compiler.hir.hir_types.{HirModule}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.disk_bound.{disk_bound_build_epoch_latch,
+    disk_bound_build_epoch_secs, DISK_BOUND_BUILD_EPOCH_ENV}
+use std.nogc_sync_mut.io.time_ops.{sleep_ms, time_now_seconds}
+use std.nogc_sync_mut.io_runtime.{file_exists, file_size_signed, file_delete}
+use test.helpers.lowering_harness.{lower_hir_checked}
+
+extern fn rt_dir_create_all(path: text) -> bool
+extern fn rt_dir_remove_all(path: text) -> bool
+extern fn rt_getpid() -> i64
+
+val RELAUNCH_SOURCE: text = "fn answer() -> i64:\n    42\n"
+
+fn relaunch_key(build: text, index: i64) -> text:
+    sha256_text("cache-relaunch-{build}-{index}")
+
+fn relaunch_begin(dir: text):
+    rt_dir_create_all(dir)
+    env_set("SIMPLE_FRONTEND_CACHE_SCOPE", "cache-relaunch-spec")
+    env_set("SIMPLE_HIR_CACHE_DIR", dir)
+    # Every entry here shares one source path; the per-source bound is not
+    # under test.
+    env_set("SIMPLE_CACHE_VERSIONS_PER_SOURCE", "1000")
+
+fn relaunch_end(dir: text, old_dir: text, old_scope: text):
+    env_set(DISK_BOUND_BUILD_EPOCH_ENV, "")
+    env_set("SIMPLE_CACHE_MAX_BYTES", "")
+    env_set("SIMPLE_CACHE_VERSIONS_PER_SOURCE", "")
+    env_set("SIMPLE_HIR_CACHE_DIR", old_dir)
+    env_set("SIMPLE_FRONTEND_CACHE_SCOPE", old_scope)
+    _hir_cache_launch_storage_state_reset_v1()
+    rt_dir_remove_all(dir)
+
+# Bytes of one stored entry: every key below stores the same module.
+fn relaunch_entry_bytes(hir: HirModule) -> i64:
+    env_set("SIMPLE_CACHE_MAX_BYTES", "")
+    _hir_cache_launch_storage_state_reset_v1()
+    val probe = relaunch_key("probe", 0)
+    hir_cache_store(probe, hir, [])
+    val path = hir_cache_path(probe)
+    val bytes = file_size_signed(path)
+    file_delete(path)
+    bytes
+
+# One launch of build `build` over modules [first, first + count), in closure
+# order. started_secs is the launch's start second (0: it starts now).
+# Returns the hit count.
+fn relaunch_pass(build: text, hir: HirModule, first: i64, count: i64, started_secs: i64) -> i64:
+    env_set(DISK_BOUND_BUILD_EPOCH_ENV, "{if started_secs > 0: started_secs else: time_now_seconds()}")
+    _hir_cache_launch_storage_state_reset_v1()
+    var hits = 0
+    var index = first
+    while index < first + count:
+        val key = relaunch_key(build, index)
+        if hir_cache_load(key) != nil:
+            hits = hits + 1
+        else:
+            hir_cache_store(key, hir, [])
+        index = index + 1
+    hits
+
+fn relaunch_present(build: text, first: i64, count: i64) -> i64:
+    var present = 0
+    var index = first
+    while index < first + count:
+        if file_exists(hir_cache_path(relaunch_key(build, index))):
+            present = present + 1
+        index = index + 1
+    present
+
+describe "cache reuse across a relaunch when the closure exceeds the cap":
+    it "hits the entries the previous launch stored instead of chasing its own sweep":
+        val dir = "build/cache_relaunch_chase_{rt_getpid()}"
+        val old_dir = env_get("SIMPLE_HIR_CACHE_DIR") ?? ""
+        val old_scope = env_get("SIMPLE_FRONTEND_CACHE_SCOPE") ?? ""
+        relaunch_begin(dir)
+        val hir = lower_hir_checked(RELAUNCH_SOURCE, "answer.spl", 0)
+        val entry = relaunch_entry_bytes(hir)
+        expect(entry > 0).to_equal(true)
+        # The cap holds 10 of the 16 entries; the hard limit is cap * 1.05.
+        val cap = entry * 10
+        env_set("SIMPLE_CACHE_MAX_BYTES", "{cap}")
+        val failures_before = hir_cache_store_failures()
+        val first = relaunch_pass("a", hir, 0, 16, 0)
+        val first_bytes = disk_cache_dir_bytes_v1(dir)
+        val refused = hir_cache_store_failures() - failures_before
+        val refused_for_cap = hir_cache_last_refusal_is_storage_cap_v1()
+        # mtime is seconds-resolution: the next launch starts in a later second.
+        sleep_ms(2100)
+        val second = relaunch_pass("a", hir, 0, 16, 0)
+        val second_bytes = disk_cache_dir_bytes_v1(dir)
+        sleep_ms(2100)
+        val third = relaunch_pass("a", hir, 0, 16, 0)
+        val third_bytes = disk_cache_dir_bytes_v1(dir)
+        relaunch_end(dir, old_dir, old_scope)
+        expect(first).to_equal(0)
+        # The first launch keeps its first 10 entries and is refused the rest.
+        expect(refused).to_equal(6)
+        expect(refused_for_cap).to_equal(true)
+        # Before the fix both were 0.
+        expect(second).to_equal(10)
+        expect(third).to_equal(10)
+        val hard = cap + cap / 20
+        expect(first_bytes <= hard).to_equal(true)
+        expect(second_bytes <= hard).to_equal(true)
+        expect(third_bytes <= hard).to_equal(true)
+
+    it "still evicts entries older than the launch to make room":
+        val dir = "build/cache_relaunch_stale_{rt_getpid()}"
+        val old_dir = env_get("SIMPLE_HIR_CACHE_DIR") ?? ""
+        val old_scope = env_get("SIMPLE_FRONTEND_CACHE_SCOPE") ?? ""
+        relaunch_begin(dir)
+        val hir = lower_hir_checked(RELAUNCH_SOURCE, "answer.spl", 0)
+        val entry = relaunch_entry_bytes(hir)
+        val cap = entry * 10
+        env_set("SIMPLE_CACHE_MAX_BYTES", "{cap}")
+        val _old_launch = relaunch_pass("old", hir, 0, 10, 0)
+        sleep_ms(2100)
+        val _new_launch = relaunch_pass("new", hir, 0, 10, 0)
+        val stored = relaunch_present("new", 0, 10)
+        val bytes = disk_cache_dir_bytes_v1(dir)
+        relaunch_end(dir, old_dir, old_scope)
+        expect(stored).to_equal(10)
+        expect(bytes <= cap + cap / 20).to_equal(true)
+
+    it "keeps two concurrent builds from sweeping each other's running output":
+        # Build A starts first, build B later; both are still running. B may
+        # sweep what A wrote before B started (it cannot tell that from a
+        # stale entry). Neither may sweep what the other wrote after B's
+        # start, and the directory never passes the hard limit.
+        val dir = "build/cache_relaunch_two_{rt_getpid()}"
+        val old_dir = env_get("SIMPLE_HIR_CACHE_DIR") ?? ""
+        val old_scope = env_get("SIMPLE_FRONTEND_CACHE_SCOPE") ?? ""
+        relaunch_begin(dir)
+        val hir = lower_hir_checked(RELAUNCH_SOURCE, "answer.spl", 0)
+        val entry = relaunch_entry_bytes(hir)
+        val cap = entry * 10
+        val hard = cap + cap / 20
+        env_set("SIMPLE_CACHE_MAX_BYTES", "{cap}")
+        val a_started = time_now_seconds()
+        val _a_early = relaunch_pass("a", hir, 0, 6, a_started)
+        sleep_ms(2100)
+        # B starts now and stores 8: the cap is crossed, A's early entries go.
+        val _b_all = relaunch_pass("b", hir, 0, 8, 0)
+        val after_b = disk_cache_dir_bytes_v1(dir)
+        val b_after_own_launch = relaunch_present("b", 0, 8)
+        # A, still on its own start second, continues with 8 more modules.
+        val _a_late = relaunch_pass("a", hir, 6, 8, a_started)
+        val after_a = disk_cache_dir_bytes_v1(dir)
+        val b_after_a_continued = relaunch_present("b", 0, 8)
+        relaunch_end(dir, old_dir, old_scope)
+        expect(b_after_own_launch).to_equal(8)
+        expect(b_after_a_continued).to_equal(8)
+        expect(after_b <= hard).to_equal(true)
+        expect(after_a <= hard).to_equal(true)
+
+    it "latches the launch second once and keeps a live inherited one":
+        env_set(DISK_BOUND_BUILD_EPOCH_ENV, "")
+        expect(disk_bound_build_epoch_secs()).to_equal(0)
+        val before = time_now_seconds()
+        val latched = disk_bound_build_epoch_latch()
+        expect(latched >= before).to_equal(true)
+        expect(disk_bound_build_epoch_secs()).to_equal(latched)
+        # A worker or nested build inherits the top-level launch's second.
+        val inherited = time_now_seconds() - 600
+        env_set(DISK_BOUND_BUILD_EPOCH_ENV, "{inherited}")
+        expect(disk_bound_build_epoch_latch()).to_equal(inherited)
+        # A value older than any build, or from the future, protects nothing
+        # and is replaced by the next latch.
+        env_set(DISK_BOUND_BUILD_EPOCH_ENV, "1700000000")
+        expect(disk_bound_build_epoch_secs()).to_equal(0)
+        env_set(DISK_BOUND_BUILD_EPOCH_ENV, "{time_now_seconds() + 3600}")
+        expect(disk_bound_build_epoch_secs()).to_equal(0)
+        expect(disk_bound_build_epoch_latch() >= before).to_equal(true)
+        env_set(DISK_BOUND_BUILD_EPOCH_ENV, "")
+
+    it "keeps the per-launch second out of the native build environment identity":
+        val first = native_build_environment_snapshot_fingerprint_v1([(DISK_BOUND_BUILD_EPOCH_ENV, "1700000000")])
+        val second = native_build_environment_snapshot_fingerprint_v1([(DISK_BOUND_BUILD_EPOCH_ENV, "1700009999")])
+        expect(first.valid).to_equal(true)
+        expect(first.digest).to_equal(second.digest)

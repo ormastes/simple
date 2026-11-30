@@ -5,7 +5,10 @@
   The defect is definite at unit level: the red spec below shows the projection hides forwarders.
   Its end-to-end reach depends on an open question. The aspect registry is filled at parse time,
   and it is not proven that it is populated in a shard worker whose HIR comes from the cache.
-- **Status:** open. Red spec committed, `@tag:in-development`
+- **Status:** fixed in source 2026-11-30 (`work/p3-shard-forward-advice-20261130`), options (a) + the
+  refusal in (b); see "Fix (2026-11-30)" at the end. Verified on the Rust seed interpreter only
+  (diagnostic tier), on pure predicates and HIR lowering. No shard build was run, and the registry
+  question below is still open. The `@tag:in-development` tag is removed
 - **Spec:** `test/01_unit/compiler/driver/mir_shard_hir_residency_aop_forward_spec.spl`.
   Run on the Rust seed (`~/.cache/cargo-target-wr-seed1126b/release/simple test <spec>`):
   oracle `full HIR has exactly one forward join point` passes; `the interface-only
@@ -138,3 +141,46 @@ baseline failed 44 MIR modules. The separate MIR comparison baseline failed
 three MIR modules and its diagnostic link had 15 unresolved symbols. These
 failures left no paired full CLI measurement or native qualification result.
 The forward-advice regression above remains open.
+
+## Fix (2026-11-30)
+
+- **(a) keep rule, per-file unit arm only.** `hir_function_keeps_body_in_module_v1`
+  and `hir_module_interface_only_v1` take `keep_forwarders`. When it is set, a
+  body for which `join_point_is_forwarder` holds stays resident, so a forward
+  join point survives the projection and closure-wide aspect validation sees
+  it (hazard 1, table row 28). The driver passes
+  `not mir_shard_hir_residency_armed_v1()` at the cache-miss projection and at
+  the streaming cache load (`driver_hir_pipeline_lowering.spl`, through
+  `driver_hir_cache.spl`). The flag is the arm, never the registry count: a
+  claim can register after a module was projected.
+- **(b) refusal.** `mir_shard_hir_residency_refusal_v1` takes
+  `any_aspect_claim` (`aspect_registry_claim_keys().len() > 0` at the arm) and
+  returns `aspect-advice`, the same pattern as `nogc-strict-module`.
+- **(b) guard.** The arm is decided before the first HIR load and the registry
+  is filled at parse time, so a claim can appear after the arm.
+  `mir_shard_hir_residency_weave_violation_v1` makes that a fatal
+  `error[aspect]` at the post-HIR weave site
+  (`driver_hir_pipeline_support.spl`) and skips the weave, instead of letting
+  the claim-time reload drop it (hazard 2, rows 1 and 2).
+
+So a shard worker that armed has no claim, strips forwarder bodies exactly as
+before, and its residency is unchanged by this fix. Only the per-file unit
+arm keeps them; measured on six real modules lowered alone, that is 33 of 309
+bodies (10.7% by count, each a single call; a constructor wrapper counts as a
+forwarder).
+
+Spec `mir_shard_hir_residency_aop_forward_spec.spl` (Rust seed interpreter,
+diagnostic): 1 of 2 failed before, 7 of 7 pass after. It pins both arms: with
+`keep_forwarders` the join point survives; without it both bodies are
+stripped. Negatives: a two-statement body ending in a call is always stripped,
+no refusal without a claim, no guard error when unarmed or without a claim.
+
+Still open:
+- the refusal and the guard read the parse-time registry; see
+  `aspect_registry_unpopulated_in_cache_fed_worker_2026-11-30.md`.
+- row 20 (body-level effect diagnostics over interface copies) is unchanged.
+- the per-file unit arm got the keep rule only. It has no claim-time reload,
+  so hazard 2 does not apply to it today; it also has no `aspect-advice`
+  refusal and no weave guard, so if that arm ever gains a reload of
+  interface-only rows, the weave would be dropped there exactly as on the
+  shard arm.

@@ -1,6 +1,6 @@
-# Scv Merge Specification
+# SCV Merge and Repository Conflict Specification
 
-> Tests covering REQ-011 REQ-012 merge and conflicts.
+> SCV merges disjoint same-file edits cleanly via syntax-node fallback, preserves edits across renames in move-aware merges, and stores divergent conflicts as first-class repository records that can be inspected and explicitly resolved.
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
@@ -9,77 +9,9 @@
 <details>
 <summary>Full Scenario Manual</summary>
 
-# Scv Merge Specification
+# SCV Merge and Repository Conflict Specification
 
-## Scenarios
-
-### REQ-011 REQ-012 merge and conflicts
-
-#### syntax-node-merges disjoint same-file edits
-
-**Manual warnings:**
-- invalid manual visibility metadata: # @manual scenario evidence (expected show, folded, detail, or skip)
-
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 2 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-# @req REQ-011
-# @req REQ-012
-```
-
-</details>
-
-#### move-aware merge preserves edits made on the original path
-
-- move-aware merge preserves edits made on the original path
-
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 7 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-# @req REQ-SSPEC-SYSTEM
-step("move-aware merge preserves edits made on the original path")
-val script = "set -eu\nREPO=$(pwd)\nTMP=$(mktemp -d /tmp/scv-doc-rename-merge.XXXXXX)\nprintf 'base\\n' > \"$TMP/a.txt\"\ncd \"$TMP\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nBASE_OUT=$(SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot)\nBASE=$(printf '%s\\n' \"$BASE_OUT\" | awk '{print $2}')\nBASE_OP=$(cat .scv/HEAD_OP)\nmv a.txt moved.txt\nLEFT_OUT=$(SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot)\nLEFT=$(printf '%s\\n' \"$LEFT_OUT\" | awk '{print $2}')\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" restore-op \"$BASE_OP\" >/dev/null\nprintf 'right edit\\n' > a.txt\nRIGHT_OUT=$(SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot)\nRIGHT=$(printf '%s\\n' \"$RIGHT_OUT\" | awk '{print $2}')\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" merge-commits \"$BASE\" \"$LEFT\" \"$RIGHT\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" export-tree out >/dev/null\nprintf 'moved=%s\\n' \"$(cat out/moved.txt | tr '\\n' '|')\"\n"
-val out = _scv_merge_doc_script(script)
-expect(out).to_contain("conflicts=0")
-expect(out).to_contain("moved.txt: left-rename-right-edit")
-expect(out).to_contain("moved=right edit|")
-```
-
-</details>
-
-#### stores divergent merge conflicts as repository data
-
-- stores divergent merge conflicts as repository data
-
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 8 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-# @req REQ-SSPEC-SYSTEM
-step("stores divergent merge conflicts as repository data")
-val script = "set -eu\nREPO=$(pwd)\nTMP=$(mktemp -d /tmp/scv-doc-conflict.XXXXXX)\nprintf 'base\\n' > \"$TMP/a.txt\"\ncd \"$TMP\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nBASE_OUT=$(SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot)\nBASE=$(printf '%s\\n' \"$BASE_OUT\" | awk '{print $2}')\nBASE_OP=$(cat .scv/HEAD_OP)\nprintf 'left\\n' > a.txt\nLEFT_OUT=$(SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot)\nLEFT=$(printf '%s\\n' \"$LEFT_OUT\" | awk '{print $2}')\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" restore-op \"$BASE_OP\" >/dev/null\nprintf 'right\\n' > a.txt\nRIGHT_OUT=$(SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot)\nRIGHT=$(printf '%s\\n' \"$RIGHT_OUT\" | awk '{print $2}')\nMERGE=$(SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" merge-commits \"$BASE\" \"$LEFT\" \"$RIGHT\")\nprintf '%s\\n' \"$MERGE\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" conflicts\nID=$(printf '%s\\n' \"$MERGE\" | sed -n 's/^\\(conflict_[0-9a-f]*\\)$/\\1/p' | head -1)\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" resolve-conflict \"$ID\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" conflicts\n"
-val out = _scv_merge_doc_script(script)
-expect(out).to_contain("conflicts=1")
-expect(out).to_contain("path: a.txt")
-expect(out).to_contain("resolved conflict_")
-expect(out).to_contain("no conflicts")
-```
-
-</details>
+SCV merges disjoint same-file edits cleanly via syntax-node fallback, preserves edits across renames in move-aware merges, and stores divergent conflicts as first-class repository records that can be inspected and explicitly resolved.
 
 ## At a Glance
 
@@ -87,14 +19,221 @@ expect(out).to_contain("no conflicts")
 |-------|-------|
 | Category | Application |
 | Status | Active |
+| Requirements | doc/02_requirements/language/tools/scv.md |
+| Plan | doc/03_plan/app/misc/scv.md |
+| Design | doc/05_design/app/tools/scv.md |
+| Research | doc/01_research/app/tools/scv.md |
 | Source | `test/03_system/app/scv/feature/scv_merge_spec.spl` |
-| Updated | 2026-08-26 |
+| Updated | 2026-11-29 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Overview
 
-Tests covering REQ-011 REQ-012 merge and conflicts.
-- REQ-011 REQ-012 merge and conflicts
+SCV merges disjoint same-file edits cleanly via syntax-node fallback, preserves
+edits across renames in move-aware merges, and stores divergent conflicts as
+first-class repository records that can be inspected and explicitly resolved.
+
+**Requirements:** doc/02_requirements/language/tools/scv.md
+**Plan:** doc/03_plan/app/misc/scv.md
+**Design:** doc/05_design/app/tools/scv.md
+**Research:** doc/01_research/app/tools/scv.md
+
+## Examples
+
+```simple
+val merge_out = scv_merge_commits(root, base_c, left_c, right_c)
+val conflicts_out = scv_conflicts(root)
+val res_out = scv_resolve_conflict(root, conflict_id)
+```
+
+## Verification and Troubleshooting
+
+- All scenarios create isolated temporary repositories under `get_temp_dir()`,
+  use `scv_restore_op` and `scv_merge_commits`, and verify merged output files
+  through `capture_file` and closed `oracle_spec` comparisons.
+- If conflict resolution fails to clear `scv_conflicts`, verify the parsed
+  `conflict_<hex>` line matches `scv_resolve_conflict` ID formatting.
+
+## Scenarios
+
+### REQ-011 REQ-012 merge and conflicts
+
+#### syntax-node-merges disjoint same-file edits
+
+_Requirements: `REQ-011`, `REQ-012`_
+
+- Create base, left, and right commits editing disjoint lines of a.txt
+   - Text capture: after_step
+   - Evidence: text output verified by 3 expected checks
+   - Expected: file_write("{root}/a.txt", "one\ntwo\nthree\n") is true
+   - Expected: file_write("{root}/a.txt", "ONE\ntwo\nthree\n") is true
+   - Expected: file_write("{root}/a.txt", "one\ntwo\nTHREE\n") is true
+- Merge left and right commits and verify merged bytes via capture_file
+   - Text capture: after_step
+   - Evidence: text output verified by 1 expected check
+   - Expected: dir_create(out_dir, true) is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 29 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Create base, left, and right commits editing disjoint lines of a.txt")
+val root = _merge_repo("line")
+expect(file_write("{root}/a.txt", "one\ntwo\nthree\n")).to_equal(true)
+expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+val base_c = scv_read_workspace_commit(root)
+val base_op = scv_current_op(root)
+expect(file_write("{root}/a.txt", "ONE\ntwo\nthree\n")).to_equal(true)
+expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+val left_c = scv_read_workspace_commit(root)
+expect(scv_restore_op(root, base_op)).to_start_with("restored ")
+expect(file_write("{root}/a.txt", "one\ntwo\nTHREE\n")).to_equal(true)
+expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+val right_c = scv_read_workspace_commit(root)
+
+step("Merge left and right commits and verify merged bytes via capture_file")
+val merge_out = scv_merge_commits(root, base_c, left_c, right_c)
+val out_dir = "{root}/out"
+expect(dir_create(out_dir, true)).to_equal(true)
+expect(scv_export_tree(root, out_dir)).to_contain("exported 1")
+val expected = "ONE\ntwo\nTHREE\n"
+expect(compare_evidence(file_capture_to_evidence(capture_file("{out_dir}/a.txt"), "scv.merge.line"), oracle_spec("scv.merge.line", [
+    check_exact("scv.merge.line.path", "{out_dir}/a.txt"),
+    check_exact("scv.merge.line.exists", "true"),
+    check_exact("scv.merge.line.size_bytes", "{expected.len()}"),
+    check_exact("scv.merge.line.sha256", sha256_text(expected))
+])).status).to_equal(EvidenceStatus.passed)
+expect(merge_out).to_contain("conflicts=0")
+expect(merge_out).to_contain("a.txt: syntax-node-fallback")
+dir_remove_all(root)
+```
+
+</details>
+
+#### move-aware merge preserves edits made on the original path
+
+_Requirements: `REQ-011`_
+
+- Rename a.txt to moved.txt on left and edit a.txt on right
+   - Text capture: after_step
+   - Evidence: text output verified by 3 expected checks
+   - Expected: file_write("{root}/a.txt", "base\n") is true
+   - Expected: file_rename("{root}/a.txt", "{root}/moved.txt") is true
+   - Expected: file_write("{root}/a.txt", "right edit\n") is true
+- Merge both branches and confirm moved.txt retains right edit
+   - Text capture: after_step
+   - Evidence: text output verified by 1 expected check
+   - Expected: dir_create(out_dir, true) is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 29 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Rename a.txt to moved.txt on left and edit a.txt on right")
+val root = _merge_repo("rename")
+expect(file_write("{root}/a.txt", "base\n")).to_equal(true)
+expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+val base_c = scv_read_workspace_commit(root)
+val base_op = scv_current_op(root)
+expect(file_rename("{root}/a.txt", "{root}/moved.txt")).to_equal(true)
+expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+val left_c = scv_read_workspace_commit(root)
+expect(scv_restore_op(root, base_op)).to_start_with("restored ")
+expect(file_write("{root}/a.txt", "right edit\n")).to_equal(true)
+expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+val right_c = scv_read_workspace_commit(root)
+
+step("Merge both branches and confirm moved.txt retains right edit")
+val merge_out = scv_merge_commits(root, base_c, left_c, right_c)
+val out_dir = "{root}/out"
+expect(dir_create(out_dir, true)).to_equal(true)
+expect(scv_export_tree(root, out_dir)).to_contain("exported 1")
+val expected = "right edit\n"
+expect(compare_evidence(file_capture_to_evidence(capture_file("{out_dir}/moved.txt"), "scv.merge.move"), oracle_spec("scv.merge.move", [
+    check_exact("scv.merge.move.path", "{out_dir}/moved.txt"),
+    check_exact("scv.merge.move.exists", "true"),
+    check_exact("scv.merge.move.size_bytes", "{expected.len()}"),
+    check_exact("scv.merge.move.sha256", sha256_text(expected))
+])).status).to_equal(EvidenceStatus.passed)
+expect(merge_out).to_contain("conflicts=0")
+expect(merge_out).to_contain("moved.txt: left-rename-right-edit")
+dir_remove_all(root)
+```
+
+</details>
+
+#### stores divergent merge conflicts as repository data
+
+_Requirements: `REQ-012`_
+
+- Create divergent edits on a.txt and merge them to produce a stored conflict
+   - Text capture: after_step
+   - Evidence: text output verified by 3 expected checks
+   - Expected: file_write("{root}/a.txt", "base\n") is true
+   - Expected: file_write("{root}/a.txt", "left\n") is true
+   - Expected: file_write("{root}/a.txt", "right\n") is true
+- Resolve the stored conflict and verify scv_conflicts clears
+   - Text capture: after_step
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 40 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Create divergent edits on a.txt and merge them to produce a stored conflict")
+val root = _merge_repo("conflict")
+expect(file_write("{root}/a.txt", "base\n")).to_equal(true)
+expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+val base_c = scv_read_workspace_commit(root)
+val base_op = scv_current_op(root)
+expect(file_write("{root}/a.txt", "left\n")).to_equal(true)
+expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+val left_c = scv_read_workspace_commit(root)
+expect(scv_restore_op(root, base_op)).to_start_with("restored ")
+expect(file_write("{root}/a.txt", "right\n")).to_equal(true)
+expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+val right_c = scv_read_workspace_commit(root)
+
+val merge_out = scv_merge_commits(root, base_c, left_c, right_c)
+val list_before = scv_conflicts(root)
+var conflict_id = ""
+for line in merge_out.split("\n"):
+    val t = line.trim()
+    if t.starts_with("conflict_"):
+        conflict_id = t
+        break
+expect(conflict_id).to_start_with("conflict_")
+
+step("Resolve the stored conflict and verify scv_conflicts clears")
+val resolved_out = scv_resolve_conflict(root, conflict_id)
+val list_after = scv_conflicts(root)
+val ev = canonical_evidence("scv_conflict", "scv.merge.conflict", [
+    evidence_node_at("scv.merge.conflict.count_1", if merge_out.contains("conflicts=1"): "true" else: "false", 0),
+    evidence_node_at("scv.merge.conflict.listed_path", if list_before.contains("path: a.txt"): "true" else: "false", 1),
+    evidence_node_at("scv.merge.conflict.resolved", if resolved_out.contains("resolved conflict_"): "true" else: "false", 2),
+    evidence_node_at("scv.merge.conflict.cleared", list_after.trim(), 3)
+])
+expect(compare_evidence(ev, oracle_spec("scv.merge.conflict", [
+    check_exact("scv.merge.conflict.count_1", "true"),
+    check_exact("scv.merge.conflict.listed_path", "true"),
+    check_exact("scv.merge.conflict.resolved", "true"),
+    check_exact("scv.merge.conflict.cleared", "no conflicts")
+])).status).to_equal(EvidenceStatus.passed)
+dir_remove_all(root)
+```
+
+</details>
 
 ## Scenario Summary
 
@@ -107,54 +246,12 @@ Tests covering REQ-011 REQ-012 merge and conflicts.
 | Pending scenarios | 0 |
 
 
+## Related Documentation
+
+- **Requirements:** `doc/02_requirements/language/tools/scv.md`
+- **Plan:** `doc/03_plan/app/misc/scv.md`
+- **Design:** `doc/05_design/app/tools/scv.md`
+- **Research:** `doc/01_research/app/tools/scv.md`
+
+
 </details>
-
-<!-- sspec-maintain:traceability:start -->
-## Traceability
-
-Requirements covered by the scenarios in this manual:
-
-- `REQ-SSPEC-SYSTEM`
-- `REQ-012`
-- `REQ-011`
-<!-- sspec-maintain:traceability:end -->
-
-<!-- sspec-maintain:provenance:start -->
-## Generation history
-
-- Canonical SPipe generation for source `6b8efa278da8442637f1cc7ddf469d572be411f8eed557573bb39da6ee5e08b1`; maintenance tool `1`, rules `ssdoc-rules/1`.
-
-Source SHA-256: `6b8efa278da8442637f1cc7ddf469d572be411f8eed557573bb39da6ee5e08b1`.
-<!-- sspec-maintain:provenance:end -->
-
-<!-- sspec-maintain:scorecard:start -->
-## SSpec documentization scorecard
-
-Source SHA-256: `6b8efa278da8442637f1cc7ddf469d572be411f8eed557573bb39da6ee5e08b1`  
-Analyzer: `1`; rules: `ssdoc-rules/1`  
-Raw score: **92/100**; effective score: **92/100**; blockers: **0**.
-
-SSpec documentization score: 92/100
-source: test/03_system/app/scv/feature/scv_merge_spec.spl
-mirror: doc/06_spec/03_system/app/scv/feature/scv_merge_spec.md (current)
-findings: 5 blockers: 0
-  narrative=100 structure=90 oracle=100
-  traceability=100 evidence=80 coverage=100 maintainability=70
-  cache=not-used suppressed=0
-  lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
-doc/06_spec/03_system/app/scv/feature/scv_merge_spec.md:1:1: advice SSDOC-MNT-005 [maintainability] (-10): generated manual lacks verification or troubleshooting guidance
-  why: Operators need recovery and evidence interpretation guidance.
-  improve: Author verification and recovery facts in SSpec and regenerate.
-doc/06_spec/03_system/app/scv/feature/scv_merge_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: purpose, audience, scope, assumptions/preconditions, primary workflow, unsupported/limitations, recovery/troubleshooting
-  why: A test dump is not a complete professional specification manual.
-  improve: Author the missing facts in SSpec and regenerate through canonical SPipe docgen.
-test/03_system/app/scv/feature/scv_merge_spec.spl:35:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'syntax-node-merges disjoint same-file edits' has no visible step flow
-  why: Ordered visible actions make the manual operable.
-  improve: Add ordered step("...") calls for meaningful actions.
-test/03_system/app/scv/feature/scv_merge_spec.spl:48:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'move-aware merge preserves edits made on the original path' has no retained capture or evidence
-  why: Professional manuals need retained observable evidence.
-  improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-test/03_system/app/scv/feature/scv_merge_spec.spl:57:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'stores divergent merge conflicts as repository data' has no retained capture or evidence
-  why: Professional manuals need retained observable evidence.
-  improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-<!-- sspec-maintain:scorecard:end -->

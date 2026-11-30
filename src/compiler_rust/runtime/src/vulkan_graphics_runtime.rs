@@ -38,6 +38,8 @@ pub use vulkan_graphics_runtime_buffer::{
     rt_vulkan_copy_to_buffer_array,
 };
 pub use vulkan_graphics_runtime_compute::rt_vulkan_push_constants_array;
-pub use vulkan_graphics_runtime_core::ensure_macos_moltenvk_icd_env;
+pub use vulkan_graphics_runtime_core::{ensure_linux_nvidia_icd_env, ensure_macos_moltenvk_icd_env};
+#[cfg(feature = "vulkan")]
+pub(crate) use vulkan_graphics_runtime_device::selected_vulkan_device_uuid_and_interop;
 pub use vulkan_graphics_runtime_shader::rt_vulkan_compile_spirv_array;
 pub use vulkan_graphics_runtime_swapchain::rt_vulkan_present_buffer_regions;

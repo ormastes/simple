@@ -1,0 +1,181 @@
+# @cover src/lanes/accounting.spl 80%
+"""
+# Accounting Lane
+
+AR/AP invoicing, fiscal period close, multi-account journal posting, and
+financial statements (Trial Balance, Income Statement, Balance Sheet).
+All invoice writes flow through the shared guarded-write gate with erp_lanes().
+"""
+
+use std.spec
+use framework.guarded.{Tenant, Actor, Session}
+use framework.registry.{erp_lanes}
+use units.money.{money}
+use kernel.projection.{JournalEntry, account_balance}
+use kernel.posting.{
+    cash_account, ar_account, inventory_account, ap_account, tax_payable_account,
+    equity_account, revenue_account, cogs_account, expense_account, payroll_expense_account,
+    journal_for_invoice, journal_for_payment_received, journal_for_vendor_bill,
+    journal_for_vendor_payment, journal_for_cogs, journal_for_payroll, posting_balanced
+}
+use lanes.accounting.{
+    Invoice, FiscalPeriod, validate_invoice, invoice_total, invoice_balance_due,
+    issue_invoice, apply_payment, void_invoice, period_allows_posting, close_period,
+    submit_invoice_write
+}
+use report.financials.{
+    TrialBalanceRow, TrialBalance, IncomeStatement, BalanceSheet,
+    trial_balance, income_statement, balance_sheet
+}
+
+describe "Accounting lane — guarded writes":
+    it "accepts a valid invoice write in an open period":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: true }
+        val inv = Invoice { id: 1, party_name: "Acme", kind: "AR", subtotal_minor: 10000, tax_minor: 1000, paid_minor: 0, status: "draft", period: "2026-11" }
+        val period = FiscalPeriod { code: "2026-11", closed: false }
+        var used: [text] = []
+        val res = submit_invoice_write(lanes, session, tenant, user, inv, period, "acc-1", used)
+        expect(res.ok).to_equal(true)
+        expect(res.reason).to_equal("accepted")
+        expect(res.ledger_key).to_equal("acc-1")
+
+    it "denies an inactive session":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: false }
+        val inv = Invoice { id: 1, party_name: "Acme", kind: "AR", subtotal_minor: 10000, tax_minor: 1000, paid_minor: 0, status: "draft", period: "2026-11" }
+        val period = FiscalPeriod { code: "2026-11", closed: false }
+        var used: [text] = []
+        val res = submit_invoice_write(lanes, session, tenant, user, inv, period, "acc-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("invalid-session")
+
+    it "forbids an auditor from writing":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 3, name: "Jae", role: "auditor" }
+        val session = Session { token: "sess-3", user_id: 3, tenant_id: "t1", active: true }
+        val inv = Invoice { id: 1, party_name: "Acme", kind: "AR", subtotal_minor: 10000, tax_minor: 1000, paid_minor: 0, status: "draft", period: "2026-11" }
+        val period = FiscalPeriod { code: "2026-11", closed: false }
+        var used: [text] = []
+        val res = submit_invoice_write(lanes, session, tenant, user, inv, period, "acc-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("forbidden")
+
+    it "rejects an invalid invoice or closed period":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: true }
+        val bad_inv = Invoice { id: 0, party_name: "", kind: "AR", subtotal_minor: -10, tax_minor: 0, paid_minor: 0, status: "draft", period: "2026-11" }
+        val open_p = FiscalPeriod { code: "2026-11", closed: false }
+        var used: [text] = []
+        val res1 = submit_invoice_write(lanes, session, tenant, user, bad_inv, open_p, "acc-1", used)
+        assert_false(res1.ok)
+        expect(res1.reason).to_equal("invalid-record")
+
+        val good_inv = Invoice { id: 2, party_name: "Acme", kind: "AR", subtotal_minor: 10000, tax_minor: 1000, paid_minor: 0, status: "draft", period: "2026-10" }
+        val closed_p = close_period(FiscalPeriod { code: "2026-10", closed: false })
+        assert_false(period_allows_posting(closed_p))
+        val res2 = submit_invoice_write(lanes, session, tenant, user, good_inv, closed_p, "acc-2", used)
+        assert_false(res2.ok)
+        expect(res2.reason).to_equal("invalid-record")
+
+    it "rejects a duplicate idempotency key":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: true }
+        val inv = Invoice { id: 1, party_name: "Acme", kind: "AR", subtotal_minor: 10000, tax_minor: 1000, paid_minor: 0, status: "draft", period: "2026-11" }
+        val period = FiscalPeriod { code: "2026-11", closed: false }
+        var used: [text] = []
+        used.push("acc-1")
+        val res = submit_invoice_write(lanes, session, tenant, user, inv, period, "acc-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("duplicate-key")
+
+describe "Accounting lane — invoice lifecycle and financial statements":
+    it "issues, partially pays, fully pays, and refuses void after payment":
+        val inv0 = Invoice { id: 10, party_name: "Beta", kind: "AR", subtotal_minor: 20000, tax_minor: 2000, paid_minor: 0, status: "draft", period: "2026-11" }
+        assert_true(validate_invoice(inv0))
+        expect(invoice_total(inv0)).to_equal(22000)
+        expect(invoice_balance_due(inv0)).to_equal(22000)
+
+        val inv1 = issue_invoice(inv0)
+        expect(inv1.status).to_equal("issued")
+
+        val inv2 = apply_payment(inv1, 10000)
+        expect(inv2.status).to_equal("partially_paid")
+        expect(invoice_balance_due(inv2)).to_equal(12000)
+
+        # Void after payment must fail closed
+        expect(void_invoice(inv2).status).to_equal("partially_paid")
+
+        # Overpayment must fail closed
+        expect(apply_payment(inv2, 15000).paid_minor).to_equal(10000)
+
+        val inv3 = apply_payment(inv2, 12000)
+        expect(inv3.status).to_equal("paid")
+        expect(invoice_balance_due(inv3)).to_equal(0)
+
+    it "voids an unpaid issued invoice":
+        val inv = issue_invoice(Invoice { id: 11, party_name: "Gamma", kind: "AP", subtotal_minor: 5000, tax_minor: 0, paid_minor: 0, status: "draft", period: "2026-11" })
+        val voided = void_invoice(inv)
+        expect(voided.status).to_equal("voided")
+
+    it "posts balanced multi-account entries and derives Trial Balance, Income Statement, and Balance Sheet":
+        var entries: [JournalEntry] = []
+        # 1. Buy inventory on credit (AP): +8000 inventory, -8000 AP
+        val e1 = journal_for_vendor_bill(1, "USD", 8000, true)
+        assert_true(posting_balanced(e1))
+        entries.push(e1)
+        # 2. Pay vendor 3000: +3000 AP, -3000 cash
+        val e2 = journal_for_vendor_payment(2, "USD", 3000)
+        assert_true(posting_balanced(e2))
+        entries.push(e2)
+        # 3. Issue AR invoice: +11000 AR, -10000 revenue, -1000 tax payable
+        val e3 = journal_for_invoice(3, "USD", 10000, 1000)
+        assert_true(posting_balanced(e3))
+        entries.push(e3)
+        # 4. Receive customer payment: +11000 cash, -11000 AR
+        val e4 = journal_for_payment_received(4, "USD", 11000)
+        assert_true(posting_balanced(e4))
+        entries.push(e4)
+        # 5. Recognize COGS: +4000 COGS, -4000 inventory
+        val e5 = journal_for_cogs(5, "USD", 4000)
+        assert_true(posting_balanced(e5))
+        entries.push(e5)
+        # 6. Run payroll: +2000 payroll expense, -1600 cash, -400 tax payable
+        val e6 = journal_for_payroll(6, "USD", 2000, 400)
+        assert_true(posting_balanced(e6))
+        entries.push(e6)
+
+        expect(account_balance(entries, cash_account(), "USD").minor).to_equal(6400)
+        expect(account_balance(entries, ar_account(), "USD").minor).to_equal(0)
+        expect(account_balance(entries, inventory_account(), "USD").minor).to_equal(4000)
+        expect(account_balance(entries, ap_account(), "USD").minor).to_equal(-5000)
+        expect(account_balance(entries, tax_payable_account(), "USD").minor).to_equal(-1400)
+        expect(account_balance(entries, revenue_account(), "USD").minor).to_equal(-10000)
+        expect(account_balance(entries, cogs_account(), "USD").minor).to_equal(4000)
+        expect(account_balance(entries, payroll_expense_account(), "USD").minor).to_equal(2000)
+
+        val tb = trial_balance(entries, "USD")
+        assert_true(tb.balanced)
+        expect(tb.total_debit).to_equal(tb.total_credit)
+
+        val is_stmt = income_statement(entries, "USD")
+        expect(is_stmt.revenue_minor).to_equal(10000)
+        expect(is_stmt.cogs_minor).to_equal(4000)
+        expect(is_stmt.gross_profit_minor).to_equal(6000)
+        expect(is_stmt.operating_expense_minor).to_equal(2000)
+        expect(is_stmt.net_income_minor).to_equal(4000)
+
+        val bs = balance_sheet(entries, "USD")
+        assert_true(bs.balanced)
+        expect(bs.assets_minor).to_equal(10400)
+        expect(bs.liabilities_minor).to_equal(6400)
+        expect(bs.equity_with_earnings_minor).to_equal(4000)

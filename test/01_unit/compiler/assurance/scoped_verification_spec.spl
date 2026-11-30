@@ -1,0 +1,123 @@
+# Purpose and audience: executable specification for scoped verification receipts, trusted producers, cache reuse, and provider epoch fencing.
+# @req REQ-DET-ARCH-TRUST-01 REQ-DET-ARCH-TRUST-02 REQ-DET-ARCH-TRUST-03 REQ-DET-ARCH-CACHE-03 REQ-DET-ARCH-LEAN-04 REQ-DET-ARCH-BE-04
+# architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md
+
+use std.spec
+use std.spec.step
+use compiler.common.assurance.formal_status.{FormalStatus}
+use compiler.common.assurance.evidence_receipt.{EvidenceReceipt}
+use compiler.common.assurance.dynamic_composition.{
+    ProviderEpochRecordV1, ActivationEpochFenceV1,
+    can_unload_provider_epoch, admit_epoch_publication
+}
+use compiler.common.assurance.scoped_verification.{
+    ScopedProviderOutcomeV1, TraceAvailabilityV1, TrustedReceiptReason,
+    TrustedAdmissionPolicyV1, ScopedVerificationReceiptV1,
+    receipt_failure_reason_trusted_at, qualify_scoped_receipt
+}
+
+fn _policy() -> TrustedAdmissionPolicyV1:
+    TrustedAdmissionPolicyV1(
+        approved_producers: ["trusted-ci-collector"],
+        expected_checker_sha256: "checker-base-sha",
+        expected_policy_sha256: "policy-base-sha",
+        expected_base_sha: "base-sha-1",
+        require_complete_scope: true
+    )
+
+fn _passing_scoped_receipt() -> ScopedVerificationReceiptV1:
+    ScopedVerificationReceiptV1(
+        subject_hash: "subj-1",
+        obligation_id: "BuildRunner.NoInvalidPublication",
+        provider_id: "backend.verification.tla",
+        tool_digest: "tlc-2.19",
+        checker_sha256: "checker-base-sha",
+        producer_identity: "trusted-ci-collector",
+        base_sha: "base-sha-1",
+        policy_sha256: "policy-base-sha",
+        original_run_id: "run-20261130-001",
+        input_closure_digest: "inputs-1",
+        negative_deps_digest: "neg-1",
+        selected_properties_count: 6,
+        outcome: ScopedProviderOutcomeV1.PassedWithinScope,
+        trace_status: TraceAvailabilityV1.Complete,
+        completion_exhaustive: true,
+        promotes_to_artifact_verified: false,
+        counterexample_summary: ""
+    )
+
+describe "Scoped verification receipts, trusted admission, and loader epochs":
+    it "rejects untrusted producers and candidate-modified checker binaries on receipt/v1 (TRUST-01, TRUST-02)":
+        step("validate trusted producer and checker sha256")
+        val r = EvidenceReceipt(
+            check_id: "local-gates",
+            verdict_line: "PASS — 6 row(s) checked",
+            artifact_sha256: "art-1",
+            seal_hash: "seal-1",
+            produced_at: 1000,
+            producer_identity: "trusted-ci-collector"
+        )
+        val pol = _policy()
+        expect(receipt_failure_reason_trusted_at(r, "art-1", "seal-1", 3600, 1050, pol, "checker-base-sha").is_none()).to_equal(true)
+
+        val bad_checker = receipt_failure_reason_trusted_at(r, "art-1", "seal-1", 3600, 1050, pol, "checker-head-tampered")
+        expect(bad_checker.is_some()).to_equal(true)
+        expect(bad_checker!.name()).to_equal("checker-mismatch")
+
+        var fake_prod = r
+        fake_prod.producer_identity = "candidate-pr-self"
+        val bad_prod = receipt_failure_reason_trusted_at(fake_prod, "art-1", "seal-1", 3600, 1050, pol, "checker-base-sha")
+        expect(bad_prod.is_some()).to_equal(true)
+        expect(bad_prod!.name()).to_equal("untrusted-producer")
+
+    it "never auto-promotes finite PassedWithinScope to ModelProven or ArtifactVerified (LEAN-04) and preserves original run identity on reuse (CACHE-03)":
+        step("qualify valid scoped receipt")
+        val dec = qualify_scoped_receipt(_passing_scoped_receipt(), "subj-1", "inputs-1", "neg-1", _policy())
+        expect(dec.admitted).to_equal(true)
+        expect(dec.resulting_status).to_equal(FormalStatus.Specified)
+        expect(dec.resulting_status.permits_verified_release()).to_equal(false)
+        expect(dec.reused_original_run_id).to_equal("run-20261130-001")
+
+    it "rejects zero selected properties, base/policy changes, timeouts, and retains violations even when traces are incomplete (TLA-02, TLA-07, TRUST-03, TRUST-04)":
+        step("zero selected properties cannot pass")
+        var zero_props = _passing_scoped_receipt()
+        zero_props.selected_properties_count = 0
+        val d_zero = qualify_scoped_receipt(zero_props, "subj-1", "inputs-1", "neg-1", _policy())
+        expect(d_zero.admitted).to_equal(false)
+
+        step("changed base SHA invalidates cached admission")
+        var stale_base = _passing_scoped_receipt()
+        stale_base.base_sha = "base-sha-old"
+        val d_base = qualify_scoped_receipt(stale_base, "subj-1", "inputs-1", "neg-1", _policy())
+        expect(d_base.admitted).to_equal(false)
+        expect(d_base.resulting_status).to_equal(FormalStatus.Stale)
+
+        step("timeout/unsupported never admit")
+        var timed_out = _passing_scoped_receipt()
+        timed_out.outcome = ScopedProviderOutcomeV1.Timeout
+        val d_to = qualify_scoped_receipt(timed_out, "subj-1", "inputs-1", "neg-1", _policy())
+        expect(d_to.admitted).to_equal(false)
+        expect(d_to.resulting_status).to_equal(FormalStatus.Failed)
+
+        step("violation with incomplete trace keeps retained_violation = true")
+        var viol = _passing_scoped_receipt()
+        viol.outcome = ScopedProviderOutcomeV1.Violated
+        viol.trace_status = TraceAvailabilityV1.Incomplete
+        viol.counterexample_summary = "NoInvalidPublication violated at depth 3"
+        val d_viol = qualify_scoped_receipt(viol, "subj-1", "inputs-1", "neg-1", _policy())
+        expect(d_viol.admitted).to_equal(false)
+        expect(d_viol.retained_violation).to_equal(true)
+        expect(d_viol.reasons).to_contain("trace_incomplete:incomplete")
+
+    it "prevents unloading an epoch with live handles and rejects stale epoch publication (BE-04, Loader.NoUnloadInUse)":
+        step("epoch with active handles cannot unload even when draining")
+        val busy_old = ProviderEpochRecordV1("backend.tla", 1, 2, true)
+        expect(can_unload_provider_epoch(busy_old, 2)).to_equal(false)
+
+        val drained_old = ProviderEpochRecordV1("backend.tla", 1, 0, true)
+        expect(can_unload_provider_epoch(drained_old, 2)).to_equal(true)
+        expect(can_unload_provider_epoch(drained_old, 1)).to_equal(false)
+
+        val fence = ActivationEpochFenceV1.new("backend.tla", 2)
+        expect(admit_epoch_publication(fence, 2)).to_equal(true)
+        expect(admit_epoch_publication(fence, 1)).to_equal(false)

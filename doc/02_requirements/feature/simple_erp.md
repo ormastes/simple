@@ -89,3 +89,32 @@
   queue that commits atomically and preserves cross-tenant ordering guarantees.
 - REQ-043: Roles and ordered approval chains shall be registry data
   (RoleDef/ApprovalChain), so org policy changes require no framework edits.
+- REQ-044: The ERP shall provide an accounting lane (`lanes/accounting.spl`),
+  expanded 10-account Chart of Accounts posting bridges (`kernel/posting.spl`),
+  fiscal period close guards, and derived financial statements (`report/financials.spl`:
+  Trial Balance, Income Statement, Balance Sheet).
+- REQ-045: The ERP shall provide an inventory lane (`lanes/inventory.spl`)
+  with multi-warehouse stock moves, moving-average unit cost, reservation/issue
+  guards preventing negative stock, valuation, and reorder alerts.
+- REQ-046: The ERP shall provide a purchasing lane (`lanes/purchasing.spl`)
+  with supplier records, purchase order lifecycle, partial/full goods receipt,
+  and tolerance-checked 3-way match (`PO <-> Receipt <-> Vendor Bill`).
+- REQ-047: The ERP shall provide an HR & payroll lane (`lanes/hr.spl`) with
+  employee validation, PTO leave approval/deduction, billable timesheets, and
+  gross-to-net payroll runs integrated with balanced GL posting.
+- REQ-048: The ERP shall provide a manufacturing/MRP lane (`lanes/manufacturing.spl`)
+  with multi-component BOMs, unit cost rollup, component demand math, forward-only
+  work orders, and yield calculation in basis points.
+- REQ-049: The ERP shall provide a project management lane (`lanes/project.spl`)
+  with projects, forward-only tasks, logged hours, margin, and budget burn math.
+- REQ-050: The ERP shall provide a customer support/helpdesk lane (`lanes/support.spl`)
+  with forward-only ticket lifecycle (`open -> in_progress -> resolved -> closed`)
+  and SLA breach detection.
+- REQ-051: CRM and sales lanes shall support contacts, activities, probability-weighted
+  pipeline forecasting, quote discount/tax calculation, quote-to-sale conversion,
+  and credit note validation, unified with all 12 lanes via `erp_lanes()` and
+  `src/erp_suite.spl`.
+- REQ-052: The durable `enterprise_*` library shall include `enterprise_project`
+  and `enterprise_support` modules adhering to the frozen 5-rung guarded-command
+  sequence (`session -> rbac -> validation -> idempotency -> UoW effects`) and
+  frozen `reason_set()`.

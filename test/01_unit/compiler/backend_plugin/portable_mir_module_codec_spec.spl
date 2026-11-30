@@ -1,0 +1,224 @@
+use std.spec.{describe, expect, it}
+use std.common.sdn.value.{SdnValue}
+use std.common.string_core.{text_to_bytes}
+use compiler.hir.function_cold_attrs_v1.{cold_with_verification_contract_v1, cold_verification_contract_v1}
+use compiler.common.diagnostics.span.{Span}
+use compiler.backend.backend.backend_types.{compileoptions_default_options}
+use compiler.backend.backend_plugin.dynamic_adapter.{dynamic_backend_decode_source_result_v1}
+use compiler.backend.codegen_types.{CodegenOutputKind}
+use compiler.common.backend_plugin.model.{BackendCapability, BackendPluginRequestV1, BackendRole}
+use compiler.driver.driver_source_provider_shared_link_v1.{driver_source_provider_backend_v1}
+use compiler.driver.driver_backend_plugin_selection.{driver_portable_mir_backend_request_v1,
+    driver_portable_mir_backend_v1, driver_portable_mir_output_extension_v1}
+use compiler.driver.driver_lean_source_assembly.{driver_assemble_lean_source_v1}
+use compiler.driver.driver_lua_source_assembly.{driver_assemble_lua_source_v1}
+use compiler.backend.backend_plugin.transport.{backend_plugin_mir_wire_payload_v1,
+    backend_plugin_request_decode_v1, backend_plugin_request_encode_v1}
+use compiler.hir.hir_definitions.{HirContractBlock, HirContractClause, HirContractClauseKind,
+    HirContractOutcome, HirExpr, HirExprKind}
+use compiler.hir.hir_operators.{HirBinOp}
+use compiler.hir.hir_types.{DeviceType, DimExpr, Effect, EffectKind, HirAttrAccessKindV1,
+    HirAttrAccessV1, HirType, HirTypeKind, SymbolId}
+use compiler.mir.mir_instruction_graph.{MirBlock, MirFunction, MirInst, MirModule}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{BlockId, MirTerminator}
+use compiler.mir.mir_types.{LocalId, MirConstValue, MirConstant, MirSignature, MirStatic, MirType}
+use compiler.mir.mir_serialization.{serialize_mir_module}
+use compiler.mir.portable_mir_contract_codec_v1.{portable_mir_contract_decode_v1}
+use compiler.mir.portable_mir_module_codec_v1.{PORTABLE_MIR_ABI_DIGEST_V1,
+    portable_mir_module_decode_v1, portable_mir_module_encode_v1}
+use plugins.backend_c.provider_codegen_v1.{c_provider_codegen_v1}
+
+fn fixture_module() -> MirModule:
+    val int_type = MirType.i64()
+    val source = Span(start: 6, end: 12, line: 2, col: 4, file: "fixture.spl", length: 6)
+    val constant = MirConstant(symbol: SymbolId(id: 9), name: "initial", type_: int_type,
+        value: MirConstValue.Int(17))
+    val storage = MirStatic(symbol: SymbolId(id: 11), name: "state", type_: int_type,
+        init: Some(constant), is_mutable: false)
+    val block = MirBlock(id: BlockId(id: 2), label: Some("entry"), instructions: [
+        MirInst(kind: MirInstKind.LoadGlobal(LocalId(id: 1), storage.symbol), span: Some(source))],
+        terminator: MirTerminator.Ret(None))
+    val body = MirFunction(symbol: SymbolId(id: 23), name: "observe",
+        signature: MirSignature(params: [], return_type: MirType.unit(), is_variadic: false),
+        locals: [], blocks: [block], entry_block: block.id, span: source,
+        generic_params: [], is_generic_template: false, specialization_of: None, type_bindings: {},
+        layout_phase: None, is_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_export_c: false, export_name: "",
+        has_fast_math: false, unroll_factor: 0, pipeline_ii: 0, memory_banks: 0,
+        xray_mode: 1)
+    val site = HirAttrAccessV1(site_id: "fixture:observe@23#0", kind: HirAttrAccessKindV1.Read,
+        tree: "Tree", class_name: "Node", attr: "state", function: "observe", span: source)
+    var functions: Dict<SymbolId, MirFunction> = {}
+    var statics: Dict<SymbolId, MirStatic> = {}
+    var constants: Dict<SymbolId, MirConstant> = {}
+    functions[body.symbol] = body
+    statics[storage.symbol] = storage
+    constants[constant.symbol] = constant
+    MirModule(name: "fixture", functions: functions, statics: statics, constants: constants,
+        types: {}, attr_sites: [site], xray_ring_wrap: true)
+
+describe "portable backend MIR module payload":
+    it "keeps imported Lean modules at the top of a multi-module artifact":
+        val left = "import Init.Data.BitVec\n\nnamespace Left\ndef one := 1\nend Left"
+        val right = "import Init.Data.BitVec\r\nimport Init.Data.Array.Basic\r\n\r\nnamespace Right\ndef two := 2\nend Right"
+        val expected = "import Init.Data.BitVec\nimport Init.Data.Array.Basic\n\nnamespace Left\ndef one := 1\nend Left\n\nnamespace Right\ndef two := 2\nend Right"
+        expect(driver_assemble_lean_source_v1([left, right])).to_equal(expected)
+
+    it "keeps one Lua module table and rejects conflicting function definitions":
+        val left = "-- Left\nlocal M = {}\nfunction M.answer() return M.helper() end\nreturn M\n"
+        val right = "-- Right\nlocal M = {}\nfunction M.helper() return 37 end\nreturn M\n"
+        val expected = "local M = {}\n-- Left\nfunction M.answer() return M.helper() end\n-- Right\nfunction M.helper() return 37 end\nreturn M"
+        expect(driver_assemble_lua_source_v1([left]).unwrap()).to_equal(left)
+        expect(driver_assemble_lua_source_v1([left, right]).unwrap()).to_equal(expected)
+        val conflict = driver_assemble_lua_source_v1([left, left])
+        expect(conflict.is_err()).to_equal(true)
+        expect(conflict.unwrap_err()).to_contain("duplicate Lua provider symbol")
+        expect(driver_assemble_lua_source_v1([left, "return M"]).is_err()).to_equal(true)
+
+    it "selects the native source ABI only for configured provider entry files":
+        expect(driver_source_provider_backend_v1("src/plugins/backend_c/provider_entry.spl")).to_equal("c")
+        expect(driver_source_provider_backend_v1("C:\\checkout\\src\\plugins\\backend_lua\\provider_entry.spl")).to_equal("lua")
+        expect(driver_source_provider_backend_v1("/snapshot/src/plugins/backend_vhdl/provider_entry.spl")).to_equal("vhdl")
+        expect(driver_source_provider_backend_v1("src/plugins/backend_vhdl/vhdl_backend.spl")).to_equal("")
+        expect(driver_source_provider_backend_v1("src/plugins/backend_wasm/provider_entry.spl")).to_equal("wasm")
+        expect(driver_source_provider_backend_v1("src/plugins/backend_hip/provider_entry.spl")).to_equal("")
+
+    it "selects the same backend identity and artifact format for CLI aliases":
+        expect(driver_portable_mir_backend_v1("ccodegen")).to_equal("c")
+        expect(driver_portable_mir_backend_v1("wasm32")).to_equal("wasm")
+        expect(driver_portable_mir_backend_v1("spirv")).to_equal("vulkan")
+        expect(driver_portable_mir_backend_v1("opencl-spirv")).to_equal("")
+        expect(driver_portable_mir_backend_v1("vhdl")).to_equal("")
+        expect(driver_portable_mir_output_extension_v1("wasm")).to_equal(".wat")
+        val source = driver_portable_mir_backend_request_v1("wasm", "", 0, "backend_wasm.dll")
+        expect(source.backend_name).to_equal("wasm")
+        expect(source.target).to_equal("wasm32")
+        expect(source.mir_abi_digest).to_equal(PORTABLE_MIR_ABI_DIGEST_V1)
+        expect(source.required_capabilities).to_equal([BackendCapability.SourceEmit])
+        val gpu = driver_portable_mir_backend_request_v1("cuda", "", 0, "backend_cuda.dll")
+        expect(gpu.target).to_equal("cuda-ptx")
+        expect(gpu.required_capabilities).to_equal([BackendCapability.GpuEmit])
+
+    it "keeps executable references and debug metadata through canonical SDN":
+        val bytes = portable_mir_module_encode_v1(fixture_module()).unwrap()
+        val restored = portable_mir_module_decode_v1(bytes).unwrap()
+        expect(restored.name).to_equal("fixture")
+        expect(restored.functions.len()).to_equal(1)
+        expect(restored.statics[SymbolId(id: 11)].init.unwrap().symbol.id).to_equal(9)
+        expect(restored.constants[SymbolId(id: 9)].name).to_equal("initial")
+        val function = restored.functions[SymbolId(id: 23)]
+        expect(function.xray_mode).to_equal(1)
+        expect(function.blocks[0].instructions[0].span.unwrap().file).to_equal("fixture.spl")
+        expect(function.blocks[0].instructions[0].kind).to_equal(
+            MirInstKind.LoadGlobal(LocalId(id: 1), SymbolId(id: 11)))
+        expect(restored.attr_sites[0].site_id).to_equal("fixture:observe@23#0")
+        expect(restored.xray_ring_wrap).to_equal(true)
+        expect(portable_mir_module_encode_v1(restored).unwrap()).to_equal(bytes)
+
+    it "rejects trailing records outside the module frame":
+        var bytes = portable_mir_module_encode_v1(fixture_module()).unwrap()
+        for byte in text_to_bytes("\n[]"):
+            bytes.push(byte)
+        expect(portable_mir_module_decode_v1(bytes).is_err()).to_equal(true)
+
+    it "preserves specialization bindings with dimension and effect metadata":
+        var module = fixture_module()
+        val symbol = SymbolId(id: 23)
+        var function = module.functions[symbol]
+        val span = function.span
+        val scalar = HirType(kind: HirTypeKind.Int(32, false), span: span)
+        val tensor = HirType(kind: HirTypeKind.Tensor(scalar,
+            [DimExpr.named_range("rows", 1, 32, span)], Some(DeviceType.CUDA(2))), span: span)
+        val effect = Effect(kind: EffectKind.Throws(scalar), span: span)
+        val binding = HirType(kind: HirTypeKind.Function([tensor], scalar, [effect]), span: span)
+        function.specialization_of = Some("generic_observe")
+        function.type_bindings["T"] = binding
+        module.functions[symbol] = function
+        val bytes = portable_mir_module_encode_v1(module).unwrap()
+        val restored = portable_mir_module_decode_v1(bytes).unwrap().functions[symbol]
+        expect(restored.specialization_of.unwrap()).to_equal("generic_observe")
+        expect(restored.type_bindings["T"].kind).to_equal(binding.kind)
+        expect(restored.type_bindings["T"].span.file).to_equal("fixture.spl")
+        expect(restored.type_bindings["T"].span.line).to_equal(2)
+
+    it "uses the admitted digest to choose portable or legacy bytes":
+        val module = fixture_module()
+        val portable = backend_plugin_mir_wire_payload_v1(PORTABLE_MIR_ABI_DIGEST_V1, module).unwrap()
+        val restored = portable_mir_module_decode_v1(portable).unwrap()
+        expect(restored.statics[SymbolId(id: 11)].name).to_equal("state")
+        val legacy = backend_plugin_mir_wire_payload_v1("simple-mir-v1", module).unwrap()
+        expect(legacy).to_equal(text_to_bytes(serialize_mir_module(module)))
+
+    it "keeps typed verification expressions and binding identity through the provider wire":
+        var module = fixture_module()
+        val symbol = SymbolId(id: 23)
+        var function = module.functions[symbol]
+        val span = function.span
+        val int_type = HirType(kind: HirTypeKind.Int(64, true), span: span)
+        val left = HirExpr(kind: HirExprKind.NamedVar(SymbolId(id: 47), "answer"), has_type_: true,
+            type_: int_type, span: span)
+        val right = HirExpr(kind: HirExprKind.IntLit(37, Some("i64")), has_type_: true,
+            type_: int_type, span: span)
+        val predicate = HirExpr(kind: HirExprKind.Binary(HirBinOp.Eq, left, right), has_type_: true,
+            type_: HirType(kind: HirTypeKind.Bool, span: span), span: span)
+        val clause = HirContractClause(kind: HirContractClauseKind.EnsuresNormal, predicate: predicate,
+            binding_name: "answer", span: span)
+        function.cold = cold_with_verification_contract_v1(function.cold, Some(HirContractBlock(clauses: [clause],
+            proof_uses: "Proof.rule", outcome: HirContractOutcome.Plain)))
+        module.functions[symbol] = function
+        val wire = backend_plugin_mir_wire_payload_v1(PORTABLE_MIR_ABI_DIGEST_V1, module).unwrap()
+        val restored = portable_mir_module_decode_v1(wire).unwrap()
+        val contract = cold_verification_contract_v1(restored.functions[symbol].cold).unwrap()
+        expect(contract.proof_uses).to_equal("Proof.rule")
+        expect(contract.clauses[0].binding_name).to_equal("answer")
+        expect(contract.clauses[0].predicate.kind).to_equal(predicate.kind)
+        expect(portable_mir_module_encode_v1(restored).unwrap()).to_equal(wire)
+
+    it "returns a typed error for an unknown verification contract outcome":
+        val malformed = SdnValue.Array([SdnValue.Array([]), SdnValue.String(""), SdnValue.Int(-1)])
+        val decoded = portable_mir_contract_decode_v1(malformed)
+        expect(decoded.is_err()).to_equal(true)
+        expect(decoded.unwrap_err()).to_contain("unknown portable MIR verification contract tag")
+
+    it "passes decoded MIR to the existing C code generator":
+        var module = fixture_module()
+        val symbol = SymbolId(id: 23)
+        var function = module.functions[symbol]
+        function.entry_block = BlockId(id: 0)
+        function.blocks = [MirBlock(id: BlockId(id: 0), label: None, instructions: [],
+            terminator: MirTerminator.Ret(None))]
+        module.functions[symbol] = function
+        val input = portable_mir_module_encode_v1(module).unwrap()
+        val output = c_provider_codegen_v1(input, compileoptions_default_options()).unwrap()
+        expect(output.has_text_output).to_equal(true)
+        expect(output.text_output).to_contain("observe")
+        expect(output.text_output).to_contain("return")
+        val malformed = text_to_bytes("[]")
+        expect(c_provider_codegen_v1(malformed, compileoptions_default_options()).is_err()).to_equal(true)
+
+    it "retains source emission as its own request capability and result":
+        val request = BackendPluginRequestV1(BackendRole.CompilerAot, "c", "host", "", [],
+            "o0", PORTABLE_MIR_ABI_DIGEST_V1, [BackendCapability.SourceEmit], "", false)
+        val decoded = backend_plugin_request_decode_v1(backend_plugin_request_encode_v1(request)).unwrap()
+        expect(decoded.required_capabilities).to_equal([BackendCapability.SourceEmit])
+        val result = dynamic_backend_decode_source_result_v1("example",
+            text_to_bytes("[example, \"int x;\", \"int f(void);\"]")).unwrap()
+        expect(result.text_output).to_equal("int x;")
+        expect(result.header_output).to_equal("int f(void);")
+        expect(result.has_object_code).to_equal(false)
+        expect(dynamic_backend_decode_source_result_v1("other",
+            text_to_bytes("[example, \"int x;\", \"\"]")).is_err()).to_equal(true)
+
+    it "preserves a GPU assembly result without treating it as C source or a native object":
+        val request = BackendPluginRequestV1(BackendRole.CompilerAot, "vulkan", "vulkan", "", [],
+            "o0", PORTABLE_MIR_ABI_DIGEST_V1, [BackendCapability.GpuEmit], "", false)
+        val decoded = backend_plugin_request_decode_v1(backend_plugin_request_encode_v1(request)).unwrap()
+        expect(decoded.required_capabilities).to_equal([BackendCapability.GpuEmit])
+        val result = dynamic_backend_decode_source_result_v1("example",
+            text_to_bytes("[example, \"OpCapability Shader\", \"\"]"), true).unwrap()
+        expect(result.kind).to_equal(CodegenOutputKind.GpuCode)
+        expect(result.text_output).to_equal("OpCapability Shader")
+        expect(result.has_object_code).to_equal(false)
+        expect(dynamic_backend_decode_source_result_v1("example",
+            text_to_bytes("[example, \"OpCapability Shader\", unexpected]"), true).is_err()).to_equal(true)

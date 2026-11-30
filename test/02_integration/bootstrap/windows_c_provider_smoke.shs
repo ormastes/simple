@@ -1,0 +1,50 @@
+#!/bin/sh
+# Exercise the real portable C provider through the CLI with an admitted P4.
+set -eu
+
+if [ "$#" -ne 4 ]; then
+  echo "usage: $0 P4_CLI C_PROVIDER_DLL RUNTIME_ARCHIVE NEW_OUTPUT_DIR" >&2
+  exit 2
+fi
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+cli=$1
+provider=$2
+runtime=$3
+out=$4
+[ -f "$cli" ] && [ -f "$provider" ] && [ -f "$runtime" ] || exit 2
+mkdir "$out"
+out=$(CDPATH= cd -- "$out" && pwd -P)
+export SIMPLE_LIB="$root/src"
+
+printf 'fn provider_answer() -> i64:\n    37\n' > "$out/provider_smoke.spl"
+if "$cli" compile --backend=c --backend-plugin "$out/missing.dll" \
+    "$out/provider_smoke.spl" -o "$out/missing.cpp" > "$out/missing.log" 2>&1; then
+  echo "the C source route accepted a missing provider" >&2
+  exit 1
+fi
+[ ! -e "$out/missing.cpp" ]
+
+"$cli" compile --backend=c --backend-plugin "$provider" \
+  "$out/provider_smoke.spl" -o "$out/generated" > "$out/compile.log" 2>&1
+generated=$(rg -l -g '*.cpp' 'provider_answer[[:space:]]*\(' "$out/generated")
+[ -f "$generated" ]
+
+cat > "$out/main.cpp" <<'CPP'
+#include <cstdint>
+#include <cstdio>
+int64_t provider_answer(void);
+int main() {
+    if (provider_answer() != 37) return 1;
+    std::puts("hello");
+    return 0;
+}
+CPP
+
+"${CXX:-clang++}" --target=x86_64-pc-windows-msvc -fuse-ld=lld -std=c++20 \
+  "-I$out/generated" "-I$root/src/runtime" "$generated" "$out/main.cpp" \
+  "$runtime" -o "$out/hello.exe" > "$out/link.log" 2>&1
+"$out/hello.exe" > "$out/hello.out"
+actual=$(tr -d '\r' < "$out/hello.out")
+[ "$actual" = hello ]
+printf '%s\n' 'PASS Windows C provider source, native link, and execution'

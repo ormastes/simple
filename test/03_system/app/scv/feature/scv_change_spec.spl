@@ -1,26 +1,80 @@
-# @cover src/app/scv/main.spl 20%
-# Purpose and audience: executable specification evidence for the owning engineering team.
-# @req REQ-SSPEC-SYSTEM
-# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+# @cover src/lib/scv/store.spl 40%
+"""# SCV Stable Logical Change Identity Specification
 
-use std.spec.step
+## Overview
 
-use app.io.mod (process_run)
+Logical change identifiers (`change_<hash>`) remain invariant when a commit
+advances through verification state transitions (`private_dirty -> test_ok`).
+Rewriting commit verification state creates a successor commit while retaining
+the exact logical change identifier in `scv_log`.
 
-fn _scv_change_doc_script(script: text) -> text:
-    val (out, err, code) = process_run("/bin/sh", ["-c", script])
-    "{out}{err}\nexit={code}\n"
+**Requirements:** doc/02_requirements/language/tools/scv.md
+**Plan:** doc/03_plan/app/misc/scv.md
+**Design:** doc/05_design/app/tools/scv.md
+**Research:** doc/01_research/app/tools/scv.md
 
+## Examples
+
+```simple
+val before = scv_log(root)
+val marked = scv_mark_current_state(root, scv_state_test_ok())
+val after = scv_log(root)
+```
+
+## Verification and Troubleshooting
+
+- Runs portably using `secure_temp_dir(get_temp_dir(), ...)` and pure-Simple
+  SCV owners without `/bin/sh`, verifying logical change ID correlation via
+  `check_bind` and `check_same_as`.
+- If the change ID changes after `scv_mark_current_state`, verify
+  `scv_write_commit_with_change` is called when `change != ""`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.spec.evidence.model.{
+    check_exact, check_bind, check_same_as, oracle_spec, EvidenceStatus,
+    canonical_evidence, evidence_node_at
+}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use app.io.mod.{file_write, dir_remove_all, secure_temp_dir}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.scv.core.{scv_state_test_ok}
+use std.scv.store.{scv_init_repo, scv_read_workspace_commit, scv_commit_change, scv_mark_current_state}
+use std.scv.working_copy.{scv_snapshot, scv_log}
+
+# @manual_section: Logical Change Identity Across State Transitions
 describe "REQ-003 stable change ids":
+    # @manual: show
+    # @req REQ-003
+    # @capture(text)
+    # @troubleshooting(symptom: "change id changes when marking commit test_ok", fix: "check scv_mark_current_state preserves change field in store.spl")
     it "keeps a logical change id across state rewrites":
-        # @req REQ-SSPEC-SYSTEM
-        # @req REQ-003
-            # @req REQ-003
-        # @req REQ-SSPEC-SYSTEM
-        step("keeps a logical change id across state rewrites")
-        val script = "set -eu\nREPO=$(pwd)\nTMP=$(mktemp -d /tmp/scv-doc-change.XXXXXX)\nprintf 'payload\\n' > \"$TMP/a.txt\"\ncd \"$TMP\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot >/dev/null\nBEFORE=$(SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" log)\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" test-gate true >/dev/null\nAFTER=$(SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" log)\nprintf 'before=%s\\nafter=%s\\n' \"$BEFORE\" \"$AFTER\"\n"
-        val out = _scv_change_doc_script(script)
-        expect(out).to_contain("before=commit commit_")
-        expect(out).to_contain("after=commit commit_")
-        expect(out).to_contain("change=change_")
-        expect(out).to_contain("state=test_ok")
+        step("Create an initial snapshot and capture its commit and logical change id")
+        val root = secure_temp_dir(get_temp_dir(), "scv-change-").unwrap()
+        expect(scv_init_repo(root)).to_equal("initialized\n")
+        expect(file_write("{root}/a.txt", "payload\n")).to_equal(true)
+        expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+        val before_commit = scv_read_workspace_commit(root)
+        val before_change = scv_commit_change(root, before_commit)
+        val before_log = scv_log(root)
+
+        step("Rewrite commit state to test_ok and correlate logical change id across logs")
+        expect(scv_mark_current_state(root, scv_state_test_ok())).to_start_with("state test_ok ")
+        val after_commit = scv_read_workspace_commit(root)
+        val after_change = scv_commit_change(root, after_commit)
+        val after_log = scv_log(root)
+
+        val ev = canonical_evidence("scv_change", "scv.change.stable", [
+            evidence_node_at("scv.change.stable.before_id", before_change, 0),
+            evidence_node_at("scv.change.stable.after_id", after_change, 1),
+            evidence_node_at("scv.change.stable.before_has_commit", if before_log.contains("commit commit_"): "true" else: "false", 2),
+            evidence_node_at("scv.change.stable.after_has_test_ok", if after_log.contains("state=test_ok"): "true" else: "false", 3)
+        ])
+        expect(compare_evidence(ev, oracle_spec("scv.change.stable", [
+            check_bind("scv.change.stable.before_id", "cid"),
+            check_same_as("scv.change.stable.after_id", "cid"),
+            check_exact("scv.change.stable.before_has_commit", "true"),
+            check_exact("scv.change.stable.after_has_test_ok", "true")
+        ])).status).to_equal(EvidenceStatus.passed)
+        expect(before_change).to_start_with("change_")
+        dir_remove_all(root)
