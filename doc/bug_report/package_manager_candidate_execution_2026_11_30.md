@@ -521,3 +521,22 @@ Five Rust owner tests passed, including a stalled TLS peer, callback
 retirement, and the flat caller header shape. The full C runtime source
 also passed LLVM 23.1.1 MSVC syntax checking. The independent logs are
 under `D:/t/simple-pkg-preview-20261130/winhttp-async-proof/`.
+
+
+The Windows Rust runtime crate check completed successfully with the
+full checked-out SDK sources. The original bounded qualification campaign
+reported a timeout in both native tool rows after 1500 seconds each.
+GitHub structural checks passed for the package PR at
+`7381d8875bd099bdad6cc7e8df363d5e59489fce`.
+
+The native preview built from this package source had SHA-256
+`988c4a7305f42a3699b40137f6839984bdbd1f2656b81326473e559da8bcd5fa`.
+It again installed the exact signed offline fixture and retained the
+active pointer on repeat. Its integrated Windows HTTPS test refused
+the request before sending a TLS ClientHello. A separate executable
+using the exact revised C transfer function did send ClientHello and
+timed out at 1203 milliseconds with a 1200-millisecond budget. This
+isolated an additional caller-boundary issue. The RC.71 producer lacks
+the newer bounded WinHTTP tagged-text entry, so the runtime wrapper
+now accepts both of the existing registered string carrier forms and
+reports the failed request-validation category through the client.

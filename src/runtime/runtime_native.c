@@ -17045,9 +17045,10 @@ static int rt_http_headers_valid(RtCoreArray* headers) {
         (headers->len > 0 && !headers->data) || headers->len > 1024) return 0;
     uint64_t total_bytes = 0;
     for (int64_t i = 0; i < headers->len; i++) {
-        RtCoreString* header = rt_core_as_string(((int64_t*)headers->data)[i]);
+        RtCoreString* header = rt_core_as_string_or_data(((int64_t*)headers->data)[i]);
         const char* separator = header ? memchr(header->data, ':', header->len) : NULL;
         if (!header || !separator || separator == header->data ||
+            memchr(header->data, '\0', header->len) ||
             memchr(header->data, '\r', header->len) ||
             memchr(header->data, '\n', header->len)) return 0;
         if (header->len > 1024 * 1024 - total_bytes) return 0;
@@ -17161,7 +17162,7 @@ static int rt_http_perform(const char* method, const char* url, RtCoreArray* hea
     free(query_target);
     if (ok && headers) {
         for (int64_t i = 0; i < headers->len; i++) {
-            RtCoreString* header = rt_core_as_string(((int64_t*)headers->data)[i]);
+            RtCoreString* header = rt_core_as_string_or_data(((int64_t*)headers->data)[i]);
             if (!header || memchr(header->data, '\r', header->len) || memchr(header->data, '\n', header->len)) continue;
             ok = rt_http_append(&request, &request_len, &request_cap, header->data, header->len) &&
                  rt_http_append(&request, &request_len, &request_cap, "\r\n", 2);
@@ -17404,7 +17405,7 @@ static int rt_http_win_perform(const char* method, const char* url, RtCoreArray*
 
     if (headers) {
         for (int64_t i = 0; i < headers->len; i++) {
-            RtCoreString* header = rt_core_as_string(((int64_t*)headers->data)[i]);
+            RtCoreString* header = rt_core_as_string_or_data(((int64_t*)headers->data)[i]);
             if (!header || memchr(header->data, '\r', header->len) || memchr(header->data, '\n', header->len)) continue;
             if (!rt_http_append(&header_block, &header_block_len, &header_block_cap, header->data, header->len) ||
                 !rt_http_append(&header_block, &header_block_len, &header_block_cap, "\r\n", 2)) {
@@ -17609,15 +17610,25 @@ static int rt_http_perform(const char* method, const char* url, RtCoreArray* hea
 int64_t rt_win_https_get_bounded_v1(int64_t url_value, int64_t address_value, int64_t headers_value,
                                    int64_t timeout_ms, int64_t max_body) {
 #if defined(_WIN32)
-    RtCoreString* url = rt_core_as_string(url_value);
-    RtCoreString* address = rt_core_as_string(address_value);
+    /* Older admitted producers pass registered string data for text externs.
+     * Recover its owned length; never interpret arbitrary raw C pointers. */
+    RtCoreString* url = rt_core_as_string_or_data(url_value);
+    RtCoreString* address = rt_core_as_string_or_data(address_value);
     RtCoreArray* headers = rt_core_as_array(headers_value);
     struct in_addr ipv4;
-    if (!url || url->len < 9 || strncmp(url->data, "https://", 8) != 0 ||
-        !address || InetPtonA(AF_INET, address->data, &ipv4) != 1 ||
-        timeout_ms < 1 || timeout_ms > 60000 || max_body < 0 || max_body > 3 * 1024 * 1024 ||
-        !rt_http_headers_valid(headers)) {
-        return rt_http_v2_tuple(-1, NULL, 0, NULL, 0, NULL, 0, "invalid bounded Windows HTTPS request");
+    const char* request_error = NULL;
+    if (!url || url->len < 9 || memchr(url->data, '\0', url->len) || strncmp(url->data, "https://", 8) != 0) {
+        request_error = "invalid bounded HTTPS URL";
+    } else if (!address || address->len < 7 || address->len > 15 ||
+               memchr(address->data, '\0', address->len) || InetPtonA(AF_INET, address->data, &ipv4) != 1) {
+        request_error = "invalid bounded HTTPS connection address";
+    } else if (timeout_ms < 1 || timeout_ms > 60000 || max_body < 0 || max_body > 3 * 1024 * 1024) {
+        request_error = "invalid bounded HTTPS transfer limits";
+    } else if (!rt_http_headers_valid(headers)) {
+        request_error = "invalid bounded HTTPS header array";
+    }
+    if (request_error) {
+        return rt_http_v2_tuple(-1, NULL, 0, NULL, 0, NULL, 0, request_error);
     }
     int64_t status = -1;
     uint8_t *response_headers = NULL, *response = NULL;
