@@ -149,6 +149,7 @@ jobs:
       - name: Verify binary acceptance harness
         run: |
           python -m unittest discover -s scripts/check -p test_phase4_tool_binary_acceptance.py
+          python -m unittest discover -s scripts/check -p test_phase4_stderr_retention.py
           python -m unittest discover -s scripts/check -p test_phase4_additional_binary_acceptance.py
       - name: Verify ledger diagnostic checker
         if: inputs.ledger_probe_only || inputs.cache_admission_probe_only
@@ -500,8 +501,13 @@ jobs:
             fi
             output="$PWD/build/phase4-tools/artifacts/$name$EXE_SUFFIX"
             tool_cache_root="$PWD/build/phase4-tools/cache/$name"
-            tool_tmp_root="$PWD/build/phase4-tools/tmp/$name"
-            mkdir -p "$tool_tmp_root"
+            mkdir -p "$PWD/build/phase4-tools/tmp"
+            tool_tmp_root=$(mktemp -d "$PWD/build/phase4-tools/tmp/$name.XXXXXXXX")
+            tool_attempt=${tool_tmp_root##*/}
+            tool_build_log="$PWD/build/phase4-tools/evidence/$name.build.log"
+            if [ -e "$tool_build_log" ] || [ -L "$tool_build_log" ]; then
+              tool_build_log="$PWD/build/phase4-tools/evidence/$tool_attempt.build.log"
+            fi
             if [ "$RUNNER_OS" = Windows ]; then
               tool_cache_root=$(cygpath -m "$tool_cache_root")
               tool_tmp_root=$(cygpath -m "$tool_tmp_root")
@@ -516,35 +522,11 @@ jobs:
               --source "$(dirname "$entry")" \
               --entry-closure --entry "$entry" --target "$BUILD_TARGET" \
               --mode one-binary --runtime-bundle core-c-bootstrap --threads 2 --cache-dir "$tool_cache_root" \
-              --output "$output" > "build/phase4-tools/evidence/$name.build.log" 2>&1 || rc=$?
-            python - "$tool_tmp_root" "$PWD/build/phase4-tools/evidence/$name.stderr-spills" "$rc" <<'PY'
-          import hashlib
-          from pathlib import Path
-          import re
-          import shutil
-          import sys
-          source, output = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
-          output.mkdir(parents=True)
-          rows = ["schema: native-build-spill-retention-v1", "build_exit: " + sys.argv[3]]
-          retained = total = skipped = 0
-          for path in sorted(source.glob("native-build-stderr-*.log")):
-              if not re.fullmatch(r"native-build-stderr-[0-9]+-[0-9]+\.log", path.name):
-                  continue
-              size = path.stat().st_size
-              if path.is_symlink() or not path.is_file() or retained >= 16 or size > 8388608 or total + size > 33554432:
-                  skipped += 1
-                  continue
-              destination = output / path.name
-              shutil.copyfile(path, destination)
-              rows += ["spill_" + str(retained) + ":", '  file: "' + path.name + '"',
-                       "  bytes: " + str(size), "  sha256: " + hashlib.sha256(destination.read_bytes()).hexdigest()]
-              retained += 1
-              total += size
-          rows += ["retained_files: " + str(retained), "retained_bytes: " + str(total),
-                   "skipped_files: " + str(skipped), "complete: " + str(skipped == 0).lower()]
-          (output / "retention.sdn").write_text("\n".join(rows) + "\n", encoding="utf-8")
-          print("Native build spill retention: " + str(retained) + " files; " + str(skipped) + " skipped")
-          PY
+              --output "$output" > "$tool_build_log" 2>&1 || rc=$?
+            if ! python scripts/check/phase4-stderr-retention.py "$tool_tmp_root" "$tool_build_log" \
+                "$PWD/build/phase4-tools/evidence/$name.stderr-spills/$tool_attempt" "$rc"; then
+              echo "::warning::Native build stderr retention failed for $name ($tool_attempt)"
+            fi
             if [ "$rc" -ne 0 ] || [ ! -s "$output" ]; then
               printf '%s=BUILD_FAILED:%s\n' "$name" "$rc" >> build/phase4-tools/evidence/STATUS
               failures=$((failures + 1))
