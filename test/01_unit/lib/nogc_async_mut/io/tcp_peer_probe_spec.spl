@@ -1,0 +1,70 @@
+# Non-consuming TCP peer probe (std.nogc_async_mut.io.driver.probe_tcp_peer)
+# driven over a real loopback socket pair in one process.
+# Bug: doc/08_tracking/bug/tcp_peer_probe_feature_missing_2026-09-16.md
+use std.spec.*
+use std.nogc_async_mut.io.driver.{TcpPeerProbe, probe_tcp_peer, tcp_peer_probe_from_code}
+
+extern fn rt_io_tcp_bind(addr: text) -> i64
+extern fn rt_io_tcp_local_addr(fd: i64) -> text?
+extern fn rt_io_tcp_accept_timeout(fd: i64, ms: i64) -> i64
+extern fn rt_io_tcp_connect_timeout(addr: text, ms: i64) -> i64
+extern fn rt_io_tcp_write_text(fd: i64, data: text) -> i64
+extern fn rt_io_tcp_read_line(fd: i64) -> text?
+extern fn rt_io_tcp_close(fd: i64) -> bool
+
+fn probe_label(p: TcpPeerProbe) -> text:
+    match p:
+        TcpPeerProbe.Alive: "alive"
+        TcpPeerProbe.Closed: "closed"
+        TcpPeerProbe.DataPending: "pending"
+        TcpPeerProbe.Unsupported: "unsupported"
+
+# Loopback delivery is asynchronous; poll the (non-blocking) probe until it
+# reports `want` or the attempt budget runs out.
+fn probe_until(fd: i64, want: text) -> text:
+    var got = probe_label(probe_tcp_peer(fd))
+    var attempts = 0
+    while got != want and attempts < 200000:
+        got = probe_label(probe_tcp_peer(fd))
+        attempts = attempts + 1
+    got
+
+describe "TCP peer probe code decoding":
+    it "maps the four backend codes to distinct states":
+        expect(probe_label(tcp_peer_probe_from_code(0))).to_equal("alive")
+        expect(probe_label(tcp_peer_probe_from_code(1))).to_equal("closed")
+        expect(probe_label(tcp_peer_probe_from_code(2))).to_equal("pending")
+        expect(probe_label(tcp_peer_probe_from_code(3))).to_equal("unsupported")
+
+    it "fails closed to Unsupported for unknown or error codes":
+        expect(probe_label(tcp_peer_probe_from_code(-1))).to_equal("unsupported")
+        expect(probe_label(tcp_peer_probe_from_code(4))).to_equal("unsupported")
+
+describe "TCP peer probe over a loopback connection":
+    it "reports Alive, DataPending without consuming, then Closed after peer EOF":
+        val listener = rt_io_tcp_bind("127.0.0.1:0")
+        expect(listener >= 0).to_equal(true)
+        val addr = rt_io_tcp_local_addr(listener) ?? ""
+        val client = rt_io_tcp_connect_timeout(addr, 2000)
+        expect(client >= 0).to_equal(true)
+        val server = rt_io_tcp_accept_timeout(listener, 2000)
+        expect(server >= 0).to_equal(true)
+
+        expect(probe_label(probe_tcp_peer(server))).to_equal("alive")
+
+        expect(rt_io_tcp_write_text(client, "ping\n")).to_equal(5)
+        expect(probe_until(server, "pending")).to_equal("pending")
+        expect(probe_label(probe_tcp_peer(server))).to_equal("pending")
+        expect(rt_io_tcp_read_line(server) ?? "").to_equal("ping\n")
+
+        expect(rt_io_tcp_close(client)).to_equal(true)
+        expect(probe_until(server, "closed")).to_equal("closed")
+
+        expect(rt_io_tcp_close(server)).to_equal(true)
+        expect(rt_io_tcp_close(listener)).to_equal(true)
+
+    it "reports Unsupported for a handle that is not an open TCP stream":
+        expect(probe_label(probe_tcp_peer(-1))).to_equal("unsupported")
+        val listener = rt_io_tcp_bind("127.0.0.1:0")
+        expect(probe_label(probe_tcp_peer(listener))).to_equal("unsupported")
+        expect(rt_io_tcp_close(listener)).to_equal(true)

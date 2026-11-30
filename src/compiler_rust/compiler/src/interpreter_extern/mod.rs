@@ -1895,6 +1895,14 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     );
     insert_simple!("rt_io_tcp_flush", interpreter_native_net::rt_io_tcp_flush_interp);
     insert_simple!(
+        "rt_io_tcp_probe_peer",
+        interpreter_native_net::rt_io_tcp_probe_peer_interp
+    );
+    insert_simple!(
+        "rt_tls_client_upgrade_tcp",
+        interpreter_native_net::rt_tls_client_upgrade_tcp_interp
+    );
+    insert_simple!(
         "rt_io_tcp_local_addr",
         interpreter_native_net::rt_io_tcp_local_addr_interp
     );
