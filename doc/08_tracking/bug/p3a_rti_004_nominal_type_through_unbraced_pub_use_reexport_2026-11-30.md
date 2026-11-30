@@ -63,3 +63,31 @@ type has no defining module. Confirm this before merging the two records.
    until a rebuilt P3a passes the spec. See the "Workaround inventory —
    2026-11-30" section of `doc/03_plan/agent_tasks/simple_orchestrator_status_20261126.md`
    (row L6).
+
+## Investigation 2026-11-30 (not reproduced, still open)
+
+Rust seed interpreter, diagnostic tier. None of these is a native result.
+
+- `test/01_unit/compiler/mir/rti_reexported_ctor_nominal_spec.spl` (the shape
+  of the importer, `486c1d241db`) is green.
+- A one-line facade `pub use <mod>.Paths` with an importer that constructs
+  `Paths(a: .., b: ..)` both directly and inside `Some(...)`, and names it in a
+  parameter and return type, lowers through HIR and MIR with no error. The
+  importer binds `Paths` as a `Struct` with the defining module set. The braced
+  control behaves the same.
+- So the unbraced spelling alone does not lose the defining module when the
+  facade is parsed and its surface built in the same process. The second
+  recorded line, "named call lacks bootstrap parameter metadata", means the
+  importer did not hold the name as a struct at all, which points at how the
+  facade's surface reached that worker (entry-closure route,
+  `SIMPLE_FILE_WORKERS=0`) or at the Phase 3a binary itself, not at
+  `rti_type_decl_ref`.
+
+Correction to the status line: release does carry the source workaround.
+`src/app/orchestrator/host_identity_profile_template_v2.spl:12` imports the
+type from `host_identity_ssh_projection_types_v1` since `486c1d241db`
+(2026-11-18).
+
+Next step is unchanged and needs a native tier: build the three-module fixture
+with a Phase 3a-class compiler on the entry-closure route.
+

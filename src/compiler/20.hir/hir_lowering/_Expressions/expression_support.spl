@@ -231,6 +231,34 @@ impl HirLowering:
                             return candidate.id
         None
 
+    me module_member_callable_v1(base_symbol: HirSymbol, module_name: text, field_name: text) -> SymbolId?:
+        """`base.field` where `base` came from a cross-module import: the
+        module's own member (field_module_callable), else -- only for a
+        module-namespace receiver -- a member the module RE-EXPORTS, which the
+        whole-module import registered as `<alias>.<name>` under its terminal
+        owner (bug mir_qualified_reexported_record_constructor_stage2_2026-11-29).
+        An imported value is never routed through re-exports: `value.name(...)`
+        on it stays a method call.
+
+        The own-member lookup stays kind-free (see field_module_callable). The
+        re-export route does gate on SymbolKind.Module: `Enum.Variant` and
+        `Type.member` also have a dotted symbol with an owner, and must not be
+        rewritten here. If that kind test does not match in some build, this
+        route is a no-op and the call is refused as before (fail closed). It
+        matches on the Rust seed interpreter; a native compiler is unverified."""
+        if val own_member = self.field_module_callable(module_name, field_name):
+            return own_member
+        match base_symbol.kind:
+            case SymbolKind.Module:
+                val reexported = self.symbols.lookup_or_invalid("{base_symbol.name}.{field_name}")
+                if reexported.is_valid():
+                    if val reexported_symbol = self.symbols.get_symbol_raw(reexported.id):
+                        # Only a cross-module registration carries an owner.
+                        if val _reexported_owner = reexported_symbol.defining_module:
+                            return reexported
+            case _: ()
+        None
+
     @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in field_tuple_element_type", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
     me field_tuple_element_type(base_kind: HirExprKind, index: i64) -> HirType?:
         val base_symbol = _hir_expr_symbol_or_invalid(base_kind)
