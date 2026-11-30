@@ -107,7 +107,7 @@ use compiler.driver.driver_hir_worker_surface_v1.{parse_shard_skeleton_env_v1}
 use compiler.driver.driver_log_helpers.{build_trace_enabled, log_build_trace,
     build_trace_list, build_trace_detail}
 use compiler.driver.driver_tldr_import_route_v1.{tldr_imports_enabled_v1, tldr_closure_walk_check_v1}
-use app.cli.native_build_hir_warmup_outcome.{mir_shard_pool_parallel_v1}
+use app.cli.native_build_hir_warmup_outcome.{mir_shard_pool_parallel_v1, native_build_mir_fork_root_plan_v1}
 use app.cli.native_build_streaming_request_owner.{native_build_streaming_surfaces}
 use compiler.driver.driver_hir_recovery.{hir_shard_recovery_can_replace, hir_shard_recovery_unclaimed_count, hir_shard_aggregate_exit, hir_shard_recovery_seal, hir_shard_reap_state_v1, hir_shard_reap_deadline_hit_v1, hir_shard_reap_deadline_rearm_v1, hir_shard_recovery_owner_tree_progress_v1, hir_shard_recovery_failure_count, hir_shard_recovery_finished, hir_shard_recovery_block, hir_shard_recovery_blocked, hir_shard_recovery_reap_blocks_ledger_v1, hir_shard_recovery_blocked_reason_v1}
 use compiler.driver.driver_hir_recovery.{hir_shard_recovery_worker_tail_drained_v1}
@@ -1954,16 +1954,14 @@ fn run_mir_shards(args: [text], parallel: i64, simple_bin: text, timeout_ms: i64
         eprint "[mir-shard] cannot establish invocation ledger"
         # No worker ran: nothing claimed, nothing left running.
         return (native_mir_shard_outcome_v1(1, 0, 0, true), "")
-    var count = native_build_mir_shard_count(parallel)
     # EXPERIMENTAL SIMPLE_MIR_FORK_WORKERS=N: spawn ONE root shard worker; it
     # forks N copy-on-write MIR children after HIR lowering
     # (compiler/80.driver/driver_build/native_mir_fork_v1.spl). K roots would
     # each fork N children and each hold a full HIR+MIR heap.
-    var run_parallel = parallel
     val fork_workers = native_mir_fork_workers_of_v1(env_get("SIMPLE_MIR_FORK_WORKERS") ?? "")
+    val (count, run_parallel) = native_build_mir_fork_root_plan_v1(
+        native_build_mir_shard_count(parallel), parallel, fork_workers)
     if fork_workers > 0:
-        count = 1
-        run_parallel = 1
         print "[mir-shard] fork_workers={fork_workers} (experimental): one root worker"
     val (resume_code, spawn_limit) = run_mir_shards_resume_v1(args, queue_dir, count, fork_workers)
     if resume_code == "fail":
@@ -2182,10 +2180,16 @@ pub fn native_build_focused_capsule_shards_v1(base: [text], args: [text], allow_
         elif pool_parallel > 0:
             val mir_queue = shard_ledger_queue_dir(args, "mir-queue", "mir-shard")
             if mir_queue != "":
-                val count = native_build_mir_shard_count(pool_parallel)
-                print "[capsule-shard] mir shards={count} parallel={pool_parallel} ledger={mir_queue}"
+                # SIMPLE_MIR_FORK_WORKERS=N applies here as on the classic
+                # route (run_mir_shards): one root worker, which forks.
+                val capsule_fork_workers = native_mir_fork_workers_of_v1(env_get("SIMPLE_MIR_FORK_WORKERS") ?? "")
+                val (capsule_count, capsule_parallel) = native_build_mir_fork_root_plan_v1(
+                    native_build_mir_shard_count(pool_parallel), pool_parallel, capsule_fork_workers)
+                if capsule_fork_workers > 0:
+                    print "[capsule-shard] fork_workers={capsule_fork_workers} (experimental): one root worker"
+                print "[capsule-shard] mir shards={capsule_count} parallel={capsule_parallel} ledger={mir_queue}"
                 val mir_run = run_ledger_shards("mir-shard", "--mir-shard", "SIMPLE_MIR_SHARD_QUEUE",
-                    "SIMPLE_MIR_SHARD_OWNER", base, mir_queue, args, count, pool_parallel,
+                    "SIMPLE_MIR_SHARD_OWNER", base, mir_queue, args, capsule_count, capsule_parallel,
                     simple_bin, timeout_ms)
                 val ledger_outcome = native_build_mir_outcome_after_hir_failures_v1(
                     native_mir_shard_outcome_after_hir_errors_v1(
