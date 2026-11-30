@@ -2,7 +2,7 @@
 
 - **Date:** 2026-06-30
 - **Component:** `src/lib/nogc_sync_mut/js/engine/` (interpreter_exec / interpreter_eval / parser)
-- **Status:** PARTIALLY RESOLVED — Defects 1, 3, 4 and the class-declaration half of Defect 2 fixed; class EXPRESSIONS still unsupported (see 2026-11-30 triage at bottom)
+- **Status:** RESOLVED (2026-11-30, p3-v3) — all four engine defects fixed, including class EXPRESSIONS (see "Class expressions fixed" at bottom)
 - **Severity:** Medium — forces workarounds in the ES-module transform
   (`src/lib/gc_async_mut/web/browser_session_modules.spl`).
 
@@ -151,3 +151,25 @@ The BrowserSession-level module scenarios in
 red for a separate reason that is already noted there (`TypeError: undefined is
 not a function` during fixture evaluation). They were not re-run here: browser
 work is postponed.
+
+## Class expressions fixed (2026-11-30, lane p3-v3)
+
+`src/lib/nogc_sync_mut/js/engine/parser.spl` now parses `class [Name] [extends P] {...}`
+in expression position (`_js_parser_class_expression`, plus the matching
+`_js_parser_primary_end` arm so the whole class body is one primary). It reuses
+the class-declaration lowering unchanged: the expression becomes an immediately
+called function `(() => { class Name {...}; return Name; })()`, so
+`exec_class_decl` builds the prototype/constructor exactly as for a declaration,
+and the class's own name stays local to that function scope (JS semantics). An
+anonymous class gets the internal name `__class_expr__`. No new AST variant was
+needed; function expressions are already lowered to `ArrowFunction` the same way.
+
+Evidence (`C:/dev/keep/seeds/simple-local-20261127l.exe test ...`):
+
+- `test/01_unit/lib/nogc_sync_mut/js/engine/js_subset_limitations_spec.spl`: 9/11
+  with the parser change stashed, **11/11** with it. New examples: both Defect 2b
+  probe forms (`new B().k`, `var b = new B(); b.k` -> `7`), a named class
+  expression with a method, `class extends P` as an expression, and the class
+  name not leaking (`typeof Inner` -> `undefined`).
+- `test/01_unit/lib/nogc_sync_mut/js/engine/es2015_parser_prevention_spec.spl`: 3/4
+  stashed, **4/4** with it (anonymous + named-extending class expressions under `new`).
