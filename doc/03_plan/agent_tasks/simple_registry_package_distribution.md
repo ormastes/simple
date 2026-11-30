@@ -629,6 +629,19 @@ and the unrelated legacy `snpm` commands need separate execution evidence.
 The standalone release packager shares the canonical pack API and still
 requires execution qualification through its own entrypoint.
 
+## Authenticated GitHub registration evidence
+
+The `515ecb333b3` native Windows package client prepared the registration
+for `@ormastes/greeting` from the authenticated personal account and its
+public `ormastes/simple-package-greeting` repository. SHA-256 request ID
+`358bb3b69c2439401a922e32663e212c43f89ef849b2f1368be040b717afa3d8`
+matched the record byte for byte at registry pin `aa22b5951f3e8240a75cd938fc0c81e50a76d500`.
+A retry returned the same record without modifying its timestamp. The
+preparation ran against an isolated registry descriptor and performed
+GitHub reads. The owner review admitted the namespace through registry PR
+[#4](https://github.com/ormastes/simple_registry/pull/4). Release admission
+and live signed publishing remain separate steps.
+
 ## Rollout and bounded verification
 
 1. Local controlled registry: real verified package install and pure algorithms.
