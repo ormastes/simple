@@ -495,9 +495,25 @@ pure Ed25519 field operation before completing its signed execution cases.
 These results verify metadata projection. The pure graph resolver also
 passed 17 RC.71 cases covering a diamond graph, conflict backtracking,
 cycles, exact-root pinning, prereleases, host conditions and deterministic
-selection. The installer still needs authenticated catalog integration and
-one graph receipt and pointer after all selected nodes prepare and pass
-the final policy checks.
+selection. The installer reads one pinned signed snapshot, filters denied
+candidates before solving, prepares all selected packages, and publishes
+one graph receipt and activation pointer. Graph and legacy leaf installs
+share the root's `active.sdn`; the prior receipt and path remain available
+after a transition.
+
+The native Windows client built from
+`a677133da481b30be4f3a2cdc14153bcd2b556ad` had SHA-256
+`2f2dd7d688558d870069cfa04d15c214bfa8b22056bd1fabcd6bfc55cb656508`.
+The independent [graph fixture](../../../test/fixtures/pkg/verify_graph_install.py)
+installed a signed diamond across four shards, shared the core dependency,
+and ignored a dependency explicitly scoped to another host. A repeat
+preserved the pointer bytes, timestamp and staged-generation set. A corrupt
+new dependency failed archive SHA-256 verification and preserved the prior
+pointer. A newer signed policy denied that version, and resolution selected
+the older version. Both leaf-to-graph and graph-to-leaf transitions used the
+same activation pointer. This qualifies the offline native install path.
+Registry graph lock replay, consumer lookup, and live HTTPS publication
+remain separate gates.
 
 The unsigned snapshot exporter produces canonical objects and separate
 snapshot and shard signing requests. It rejects changes to the canonical

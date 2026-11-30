@@ -59,3 +59,20 @@ offline planning/apply, checks real installed payload bytes and the unchanged
 active generation on repeat, and refuses snapshot/archive tampering and expiry.
 The diagnostic's explicit fixture platform is not host qualification. Authored
 checks require execution evidence before any pass claim.
+
+## Signed dependency graph regression
+
+Run the independent graph fixture with a native package client, Python and
+OpenSSL. The target must match the host where the client executes.
+
+```text
+python test/fixtures/pkg/verify_graph_install.py /absolute/path/simple --target x86_64-pc-windows-msvc
+```
+
+The fixture signs a dependency diamond across four release shards and creates
+deterministic package bytes with the Python tar and gzip libraries. It verifies
+leaf-to-graph and graph-to-leaf transitions through one activation pointer, an
+unchanged repeat, refusal of a corrupt dependency without changing the active
+pointer, and selection of an older dependency after the newer release is denied.
+The script prints the retained fixture path. Its temporary signing keys are
+removed after the run.
