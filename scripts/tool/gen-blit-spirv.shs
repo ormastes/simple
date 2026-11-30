@@ -56,19 +56,54 @@ BEGIN {
     getline shaline < words
     n = 0
     while ((getline l < words) > 0) { body[n++] = l }
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    max_lines = 240
+    hcnt = 0
 }
-/^fn spirv_blit\(\)/ { inblit = 1 }
-inblit && /^    # sha256: / { next }
-inblit && $0 == "    [" && !done {
-    print "    " shaline
-    print "    ["
-    for (i = 0; i < n; i++) print body[i]
-    skipping = 1
-    done = 1
+/^fn _spirv_blit_part_[a-z]+\(\)/ { skippart = 1; next }
+skippart {
+    if ($0 == "    ]") { skippart = 0; blankafter = 1 }
+    next
+}
+blankafter && $0 == "" { blankafter = 0; next }
+{ blankafter = 0 }
+/^fn spirv_blit\(\)/ { inblit = 1; hcnt = 0; hdr[hcnt++] = $0; next }
+inblit && !done {
+    if ($0 ~ /^    # sha256: /) next
+    if ($0 == "    [" || $0 == "    _concat_spirv_parts([") {
+        p = 0
+        for (start = 0; start < n; start += max_lines) {
+            p++
+            letter = substr(letters, p, 1)
+            printf "fn _spirv_blit_part_%s() -> [u8]:\n    [\n", letter
+            end = start + max_lines
+            if (end > n) end = n
+            for (i = start; i < end; i++) {
+                line = body[i]
+                if (i == end - 1) sub(/,[[:space:]]*$/, "", line)
+                print line
+            }
+            print "    ]"
+            print ""
+        }
+        for (hi = 0; hi < hcnt; hi++) print hdr[hi]
+        print "    " shaline
+        print "    _concat_spirv_parts(["
+        for (k = 1; k <= p; k++) {
+            letter = substr(letters, k, 1)
+            comma = (k < p) ? "," : ""
+            printf "        _spirv_blit_part_%s()%s\n", letter, comma
+        }
+        print "    ], \"spirv_blit\")"
+        skipping = 1
+        done = 1
+        next
+    }
+    hdr[hcnt++] = $0
     next
 }
 skipping {
-    if ($0 == "    ]") { print; skipping = 0; inblit = 0 }
+    if ($0 == "    ]" || $0 == "    ], \"spirv_blit\")") { skipping = 0; inblit = 0 }
     next
 }
 { print }

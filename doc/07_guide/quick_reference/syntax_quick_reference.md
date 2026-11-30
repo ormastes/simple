@@ -1422,6 +1422,17 @@ val formula = m{ x^2 + 2*x*y + y^2 }
 val result = 5 xor 3    # Bitwise XOR: 6
 ```
 
+### `@simd` (data-parallel kernel intent)
+
+```text
+@simd                       # one intent; the iteration domain decides
+fn scale(xs: [f32]): ...    # outside gpu.tiles: CPU SIMD vectorization
+# for t in gpu.tiles(c):    # inside a tile domain: cooperative GPU (SIMT)
+```
+
+Owner decision 2026-11-30 ("One intent, target decides"): same annotation,
+domain resolves semantics. See `doc/05_design/compiler/simple_tile_dsl_2026-11-29.md` section 2.2.
+
 ---
 
 ## Ranges

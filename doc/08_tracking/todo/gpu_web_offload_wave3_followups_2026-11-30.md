@@ -1,0 +1,185 @@
+# TODO: GPU web/GUI offload — Wave 3 follow-ups (filed 2026-11-30, Wave 2 Lane C)
+
+Owner goal: Simple 2D/web/GUI GPU offload on Vulkan and CUDA/Vulkan, never
+lower quality, faster than the CPU lane, compared against Chrome with the
+chrome/simple-web compare app including event handling and animation.
+
+Context: Wave 1 (2D) landed in #12978. Wave 2 (web) started from the
+unverified patch `a43a4621483`. The compare app now gates every GPU lane frame
+on device provenance and exits non-zero on any failure
+(`src/app/html_layout_compare/parity_gate.spl`, spec
+`test/03_system/app/simple_web/feature/gpu_offload_web_vulkan_cuda_spec.spl`).
+
+Each item below names its acceptance evidence. "Exercised" means
+`source=device_readback`, `backend_handle>0`, `device_identity>0`, a full-length
+frame, and no degraded render. A lane that is not exercised is never a pass.
+
+## 1. W3: GUI content offload
+
+Files: `src/lib/gc_async_mut/ui/gui_content_renderer.spl`,
+`src/lib/gc_async_mut/ui/web_render_engine2d_surface.spl`.
+
+- Route GUI content frames through the engine2d Vulkan and cuda_vulkan lanes,
+  with the same readback-provenance record that the web path carries.
+- Acceptance:
+  - A system spec renders at least three GUI scenes (widgets, text, scroll)
+    on vulkan and cuda_vulkan.
+  - It asserts exercised provenance and 0 pixel mismatches against the
+    software lane.
+  - p50 frame time is at or below the CPU lane at 1280x720 on this host
+    (record the binary identity with the timing).
+  - An unavailable lane prints `not exercised`.
+
+## 2. Metal offload prep: seam audit
+
+Files: `src/lib/gc_async_mut/gpu/engine2d/backend_metal*.spl`
+(`backend_metal.spl`, `_font`, `_helpers`, `_msl`, `_runtime_ops`).
+
+- Audit every seam that the Vulkan/CUDA web path now relies on:
+  - readback `source`, `backend_handle` and `device_identity`;
+  - the parked-engine device token in `_web_fast_engine_cached_device_token` and
+    `_web_fast_engine_validated_device_token`;
+  - health checks in `_web_fast_engine_healthy`;
+  - font batch provenance.
+- List each seam as present, missing or divergent.
+- Acceptance:
+  - An audit table in `doc/01_research/ui/gpu_offload/` with file:line for
+    each seam.
+  - A Metal row added to the compare-app lane list.
+  - On a non-Mac host the Metal row prints `not exercised` and the run exits 1
+    when Metal is requested. This is the board-runnable rule applied: no
+    claimed Metal parity without a macOS transcript.
+
+## 3. Chrome event/animation goldens
+
+File: `tools/electron-shell/html_layout_compare_app.js`.
+
+- The script captures only static layout screenshots: it has no click
+  dispatch and no animation time stepping.
+- As a result, `chrome_present` is always false for the `events` and
+  `animation` suites (`ev01_before`, `ev01_after`, `ev01_scroll120`,
+  `anim01_t{0,150,300,500}`).
+- Acceptance:
+  - The script writes those 7 PNGs into the chrome dir. For animation it uses
+    the Web Animations API `currentTime` pause, not wall-clock sleeps.
+  - `html_layout_compare --suite all` reports `chrome_present=true` for all 7
+    rows, with a recorded near12 percentage per lane.
+  - Absent goldens stay "reported, not failed" until a threshold is agreed
+    with the owner.
+
+## 4. M3: cuda_vulkan ownership ping-pong batching
+
+- In W1, the cuda_vulkan lane measured p50 11.3 ms against 4.7 ms for vulkan.
+  The per-primitive Vulkan<->CUDA ownership handoffs dominate.
+- Batch the handoffs per frame (one acquire/release pair per frame), not per
+  draw.
+- Acceptance:
+  - The engine exports a handoff counter that the web harness can read.
+    Today `build/gpu-offload-w2/verify_web_offload.spl` reports
+    `handoffs_per_frame=-1` because none is exported.
+  - At most 2 handoffs per frame on the W1 2D scene and on the web v01 page.
+  - cuda_vulkan p50 is at or below 1.2x vulkan p50 at 1280x720, 15 or more
+    frames.
+  - 0 pixel mismatches against the software lane.
+
+## 5. M6: presenter engine-park drain + RSS budget
+
+- The web fast path parks engines per backend (`_web_fast_engine_slots`).
+  Nothing in the presenter
+  (`simple_web_html_engine2d_presenter.spl`) drains them at session end.
+- RSS has no budget.
+- Acceptance:
+  - The presenter teardown calls `web_draw_ir_engine_cache_drain()`, and
+    `web_draw_ir_engine_cache_live_count()` is 0 afterwards (asserted in a
+    spec).
+  - The harness bench reports `rss_kb_before`/`rss_kb_after` per lane.
+  - A stated RSS budget per lane (proposal: GPU lane at most CPU lane +
+    256 MiB at 1280x720) fails the bench when it is exceeded.
+
+## 6. Perf SSpecs runnable from the Simple IDE
+
+- The perf evidence lives in native harnesses under `build/` (gitignored), so
+  it is not runnable from the IDE test explorer.
+- Acceptance:
+  - A `test/05_perf/` SSpec per lane (2D and web) that the IDE test runner
+    can start.
+  - Each spec prints p50/p95 and the not-exercised lanes.
+  - Each spec fails on a not-exercised requested lane or a regression beyond
+    the recorded baseline.
+  - The IDE launch is documented in the feature wiki.
+
+## 7. Carbon research
+
+- Scope to confirm with the owner: either the Apple Carbon/macOS legacy
+  windowing path (relevant to the Metal presenter in item 2) or the Carbon
+  language's GUI/interop approach.
+- Acceptance:
+  - A research note in `doc/01_research/ui/gpu_offload/` comparing it with the
+    engine2d presenter model.
+  - It ends with a keep/drop recommendation and the decision recorded by the
+    owner.
+
+## 8. Compare app run blocker — RESOLVED
+
+- `web_multi_script_engine.spl:521` applied `if val Some(a) = li` to an `i64`,
+  which stopped `bin/simple run src/app/html_layout_compare/main.spl` before
+  any render. Fixed in `8d9137f6e68`, which uses the Option-returning
+  `parse_i64`.
+- Kept as acceptance: `--suite all --compare-backends software,vulkan,cuda_vulkan`
+  reaches its `VERDICT:` line.
+
+## Gate decision (Fable review, 2026-11-30)
+
+- A GPU lane counts as exercised only with `source=device_readback`.
+- `engine.spl`'s viability probe also accepts `host_cache_after_device_present`
+  and `host_cache_after_device_copy`. Those sources are deliberately NOT
+  accepted by the compare-app gate.
+
+## Contract gaps the compare app still reports as `not exercised`
+
+Closed in `bb8d918f8e0`: `simple_web_layout_render_html_readback_engine2d_result_with_images`
+(with the degraded retry) and `..._readback_engine2d_result_at_time_with_images`.
+Both are exported, and the app now uses them.
+
+Still open:
+
+- A readback-result entry for page scroll:
+  `simple_web_layout_render_html_readback_engine2d_result_at_scroll(html, w, h, scroll_y, backend) -> SimpleWebLayoutEngine2DReadbackResult`.
+  Until it exists, the GPU `ev01_scroll_*` rows are `not exercised`.
+- The `.ui.sdn` path: `BrowserBackend` must expose its last `Engine2DReadback`,
+  with `source`, `backend_handle` and `device_identity`, alongside
+  `pixels_argb_u32()`. Until then, the GPU `v14` row is `not exercised`.
+- A cuda_vulkan handoff counter on the parked web engine, for the harness's
+  `handoffs_per_frame` (item 4).
+
+## Standalone software renderer vs engine2d-software divergence (found 2026-11-30)
+
+**Evidence:** on `v01` (520x340, no images), `simple_web_layout_render_html_software_pixels_with_images`
+differs from `simple_web_layout_render_html_readback_engine2d_result_with_images(.., "software", ..)`
+by 13094 px (max channel delta 125), while engine2d `vulkan` == engine2d `software` bit-exactly
+(0 px). Seed: vulkan,cuda Rust seed built from this branch; `VK_ICD_FILENAMES` = nvidia ICD.
+The compare app now uses engine2d-software as its CPU oracle, so GPU parity is judged against
+the pipeline the GPU lanes actually offload.
+
+**Todo:** decide which CPU pipeline is the Chrome-parity reference and converge the other
+onto it (or delete it). **Acceptance:** both CPU entries produce identical pixels on all 25
+compare pages, or one entry is removed and its callers
+(`chrome_vs_simple_web_layout_compare_spec.spl`, `img_opacity_chrome159_spec.spl`,
+`simple_ide_gui_liquid_working_spec.spl`) are migrated.
+
+## First Vulkan web frame of a process is not offloaded (found 2026-11-30)
+
+**Evidence:** `html_layout_compare --compare-backends software,vulkan --filter v13,v01` reports
+`v01 backend=vulkan exercised=false source=cpu_mirror` (0 px mismatch), but `--filter v02,v01`
+reports `v01 ... source=device_readback` and `VERDICT: PASS`. The first Vulkan frame of a
+process is served from the CPU mirror; pixels are correct, offload is not. **Todo:** make the
+cold first frame take the device path (or prewarm the shared Vulkan session before the first
+web frame). **Acceptance:** the first page of a fresh process reports `device_readback`.
+
+## CUDA web lane always falls back to CPU (found 2026-11-30)
+
+**Evidence:** layout suite with `--compare-backends software,vulkan,cuda` on the vulkan,cuda
+seed: every cuda row `exercised=false source=cpu_fallback` (~13-24 s/page), while the 2D spec
+exercises cuda with `device_readback`. Its fallback pixels also differ from the engine2d
+software oracle (6595-29123 px), so the CUDA web fallback is not the engine2d CPU path.
+**Acceptance:** cuda web rows report `device_readback` with 0 mismatches.

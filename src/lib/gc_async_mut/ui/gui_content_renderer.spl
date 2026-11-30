@@ -17,7 +17,9 @@ use common.ui.draw_ir.{
 }
 use nogc_sync_mut.ui.session.{UISession}
 use nogc_sync_mut.ui.session_draw_ir.{}
-use std.gc_async_mut.gpu.engine2d.backend.{engine2d_readback}
+use std.gc_async_mut.gpu.engine2d.backend.{
+    Engine2DReadback, engine2d_readback, engine2d_readback_with_identity
+}
 use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
     Engine2dResolvedDrawIrImage,
     Engine2dDrawIrTileOutcome,
@@ -194,8 +196,12 @@ class GuiRetainedRenderSession:
             rendered.skipped_command_count != rendered.occluded_command_count):
             val reason = if rendered.fallback_reason != "": rendered.fallback_reason else: "retained-full-replay-failed"
             return engine2d_draw_ir_retained_rejected(self.engine, reason)
+        # Keep the producing device's handle and identity on the receipt: a
+        # Vulkan full replay is only provable as device work with both.
         val rb = if readback_frame:
-            engine2d_readback(rendered.pixels, rendered.readback_source)
+            engine2d_readback_with_identity(
+                rendered.pixels, rendered.readback_source,
+                rendered.backend_handle, rendered.device_identity)
         else:
             engine2d_readback([], "not_requested")
         Engine2dDrawIrTileOutcome(
@@ -385,6 +391,99 @@ fn gui_content_frame_clear_color() -> u32:
     """The canonical widget composition owns its first theme-derived seed."""
     0u32
 
+struct GuiContentBackendFrame:
+    """A GUI content frame plus the Engine2D receipt that produced it."""
+    frame: WmContentFrame
+    requested_backend: text
+    # Canonical name of the engine that rendered; "" when none was created.
+    resolved_backend: text
+    readback: Engine2DReadback
+    font_identity: text
+    # "" on success; otherwise why the frame carries no pixels.
+    fallback_reason: text
+
+fn _gui_empty_backend_frame(
+    window_id: text, parent_window_id: text, offset_x: i32, offset_y: i32,
+    width: i32, height: i32, scene_revision: i64, content_revision: i64,
+    backend: text, resolved: text, reason: text
+) -> GuiContentBackendFrame:
+    GuiContentBackendFrame(
+        frame: wm_gui_content_frame_from_pixels(
+            window_id, parent_window_id, offset_x, offset_y,
+            width, height, [], scene_revision, content_revision, _gui_renderer_theme()),
+        requested_backend: backend,
+        resolved_backend: resolved,
+        readback: engine2d_readback([], "not_rendered"),
+        font_identity: "",
+        fallback_reason: reason)
+
+fn _gui_create_content_engine(width: i32, height: i32, backend: text,
+                              cpu_lane: bool) -> Result<Engine2D, text>:
+    if cpu_lane:
+        return Ok(Engine2D.create_with_backend(width, height, backend))
+    Engine2D.create_requested_backend(width, height, backend)
+
+# reason: mirrors gui_session_content_frame and wm_gui_content_frame_from_pixels: pixel offsets/extent and scene/content revision counters.
+# @allow(primitive_api)
+pub fn gui_session_content_frame_on_backend(
+    session: UISession,
+    window_id: text,
+    parent_window_id: text,
+    offset_x: i32,
+    offset_y: i32,
+    width: i32,
+    height: i32,
+    scene_revision: i64,
+    content_revision: i64,
+    images: [Engine2dResolvedDrawIrImage],
+    backend: text,
+) -> GuiContentBackendFrame:
+    """Render a session's content frame on `backend` and keep the readback.
+
+    "cpu"/"software" render exactly as `gui_session_content_frame`. Any other
+    backend is created strictly (no silent CPU fallback): if it cannot be
+    created the frame carries no pixels and `fallback_reason` says why.
+    """
+    if width <= 0 or height <= 0:
+        return _gui_empty_backend_frame(
+            window_id, parent_window_id, offset_x, offset_y, width, height,
+            scene_revision, content_revision, backend, "", "empty-target")
+    val cpu_lane = backend == "cpu" or backend == "software"
+    var engine = match _gui_create_content_engine(width, height, backend, cpu_lane):
+        Ok(created): created
+        Err(reason):
+            return _gui_empty_backend_frame(
+                window_id, parent_window_id, offset_x, offset_y, width, height,
+                scene_revision, content_revision, backend, "",
+                "backend-unavailable: " + reason)
+    val resolved = engine.backend_name()
+    val composition = session.submit_widget_draw_ir(width, height, backend)
+    # The canonical widget Draw IR begins with its package-derived opaque
+    # surface initializer. Keep the renderer neutral so it cannot shadow or
+    # compete with the selected ThemeRenderSnapshot.
+    engine.clear(gui_content_frame_clear_color())
+    val rendered = engine2d_draw_ir_adv_composition_with_images(
+        engine, composition, not cpu_lane, images
+    )
+    engine.shutdown()
+    if (rendered.fallback_required or rendered.skipped_command_count != rendered.occluded_command_count or
+        rendered.pixels.len() != width * height):
+        val reason = if rendered.fallback_reason != "": rendered.fallback_reason else: "render-incomplete"
+        return _gui_empty_backend_frame(
+            window_id, parent_window_id, offset_x, offset_y, width, height,
+            scene_revision, content_revision, backend, resolved, reason)
+    GuiContentBackendFrame(
+        frame: wm_gui_content_frame_from_pixels(
+            window_id, parent_window_id, offset_x, offset_y,
+            width, height, rendered.pixels, scene_revision, content_revision, _gui_renderer_theme()),
+        requested_backend: backend,
+        resolved_backend: resolved,
+        readback: engine2d_readback_with_identity(
+            rendered.pixels, rendered.readback_source,
+            rendered.backend_handle, rendered.device_identity),
+        font_identity: rendered.font_identity,
+        fallback_reason: "")
+
 fn gui_session_content_frame(
     session: UISession,
     window_id: text,
@@ -397,28 +496,11 @@ fn gui_session_content_frame(
     content_revision: i64,
     images: [Engine2dResolvedDrawIrImage],
 ) -> WmContentFrame:
-    if width <= 0 or height <= 0:
-        return wm_gui_content_frame_from_pixels(
-            window_id, parent_window_id, offset_x, offset_y,
-            width, height, [], scene_revision, content_revision, _gui_renderer_theme())
-    val composition = session.submit_widget_draw_ir(width, height, "cpu")
-    var engine = Engine2D.create_with_backend(width, height, "cpu")
-    # The canonical widget Draw IR begins with its package-derived opaque
-    # surface initializer. Keep the renderer neutral so it cannot shadow or
-    # compete with the selected ThemeRenderSnapshot.
-    engine.clear(gui_content_frame_clear_color())
-    val rendered = engine2d_draw_ir_adv_composition_with_images(
-        engine, composition, false, images
-    )
-    engine.shutdown()
-    if (rendered.fallback_required or rendered.skipped_command_count != rendered.occluded_command_count or
-        rendered.pixels.len() != width * height):
-        return wm_gui_content_frame_from_pixels(
-            window_id, parent_window_id, offset_x, offset_y,
-            width, height, [], scene_revision, content_revision, _gui_renderer_theme())
-    wm_gui_content_frame_from_pixels(
-        window_id, parent_window_id, offset_x, offset_y,
-        width, height, rendered.pixels, scene_revision, content_revision, _gui_renderer_theme())
+    gui_session_content_frame_on_backend(
+        session, window_id, parent_window_id, offset_x, offset_y,
+        width, height, scene_revision, content_revision, images, "cpu").frame
 
 export gui_content_frame_clear_color
 export GuiRetainedRenderSession
+export GuiContentBackendFrame
+export gui_session_content_frame_on_backend
