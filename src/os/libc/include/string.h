@@ -67,6 +67,7 @@ size_t strlcat(char *dst, const char *src, size_t dstsize);
 
 /* Error string */
 char *strerror(int errnum);
+int   strerror_r(int errnum, char *buf, size_t buflen);
 
 #ifdef __cplusplus
 }
