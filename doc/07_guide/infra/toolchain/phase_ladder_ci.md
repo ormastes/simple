@@ -211,7 +211,7 @@ GNU selection and cross selection remain unchanged when the flag is false.
 |---|---|
 | default tool inventory | Established ten tool rows and normal platform selection |
 | native_msvc_only | Existing native Windows MSVC row, with explicitly pinned qualified MSVC P3+ dependency |
-| gdb_provider_only | Signed private Windows UCRT GDB provider/dependency capture; no compiler/tool bundle admission |
+| `tool=gdb_provider` | Signed private Windows UCRT GDB provider/dependency capture; no compiler/tool bundle admission |
 | backfill_probe_only | Raw runtime-backfill build/inventory; no capsule admission |
 | missing_inventory_only | Distinct t32_mcp_server readiness wrapper and/or six-entry mcpgdb bundle on Windows GNU |
 
