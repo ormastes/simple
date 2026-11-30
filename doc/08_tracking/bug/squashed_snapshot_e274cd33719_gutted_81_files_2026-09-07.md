@@ -200,6 +200,11 @@ Remaining:
 - `src/os/libc/simpleos_string_ext.c` (`strerror_r`/`wmemcmp`, used by the Rust libstd
   SimpleOS patch): the `e274cd33719^` version fails the same clang syntax check
   (`wchar_t` undeclared) — needs a hand fix, not a restore.
+  **Done 2026-11-30 (p3-v3):** hand-repaired. `strerror_r` (Rust libstd patch) and
+  `strpbrk` (declared in `include/string.h`, called by `src/runtime/runtime_native.c` and
+  `runtime_process_owned.c`, defined nowhere else) re-added; `strerror_r` also declared in
+  `include/string.h`. `wmemcmp` left out: no caller in `src/`. `clang --target={x86_64,riscv64,aarch64}-unknown-none-elf
+  -fsyntax-only -ffreestanding -nostdinc -Wall -Iinclude` gives 0 diagnostics. No SimpleOS link/run done.
 - Compositor files still == `e274cd33719` but mixed, not pure deletions (owner):
   `simple_gui_hosted_wm.spl` (+14/-74), `simple_web_qemu_panel.spl` (+4/-10),
   `host_services/headless_display_adapter.spl` (+1/-4).
