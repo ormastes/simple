@@ -1,0 +1,117 @@
+# The pure-Simple HIR interpreter must back the runtime atomic-integer and
+# mutex handle externs. Without a binding an extern call falls through to its
+# empty body, so `atomic_i64_new` saw a non-Int handle and module init died with
+# `invalid operands for <=` (and `mutex_new_gate` with E-SFFI-MUTEX-001).
+#
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+#
+# doc/08_tracking/bug/hir_interpreter_extern_rt_atomic_int_new_unbound_le_on_nil_2026-12-01.md
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+
+fn xa_lower(src: text, path: text, module_name: text) -> HirModule:
+    val module = parse_full_frontend(src, path, module_name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(path)
+    lowering.lower_module(module)
+
+fn xa_lower_importing(src: text, path: text, module_name: text, dep_src: text, dep_path: text, dep_name: text) -> HirModule:
+    val log = Logger(level: 0)
+    val dep_module = parse_full_frontend(dep_src, dep_path, dep_name, log)
+    val module = parse_full_frontend(src, path, module_name, log)
+    var modules: Dict<text, Module> = {}
+    modules[dep_name] = dep_module
+    modules[module_name] = module
+    val sources = [SourceFile(path: dep_path, content: dep_src, module_name: dep_name), SourceFile(path: path, content: src, module_name: module_name)]
+    var lowering = hirlowering_for_module(path, module_surfaces_from_modules(modules, sources).unwrap())
+    lowering.lower_module(module)
+
+fn xa_result_text(result: Result<BackendResult, BackendError>) -> text:
+    match result:
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+fn xa_run(entry_src: text, dep_src: text, dep_name: text) -> text:
+    val provider = xa_lower(dep_src, dep_name + ".spl", dep_name)
+    val entry = xa_lower_importing(entry_src, "xa_main.spl", "xa_main", dep_src, dep_name + ".spl", dep_name)
+    var providers: Dict<text, HirModule> = {}
+    providers[dep_name] = provider
+    val no_ownership_providers: Dict<text, HirModule> = {}
+    var backend = InterpreterBackendImpl.new()
+    xa_result_text(backend.interpret_hir_module_with_live_providers(entry, no_ownership_providers, providers))
+
+fn xa_abi(name: text, args: [Value]) -> text:
+    if val r = interpreter_run_abi(name, "std.nogc_sync_mut.atomic", true, args, []):
+        match r:
+            case Ok(Value.Int(n)): return "int:" + n.to_text()
+            case Ok(Value.Bool(b)): return "bool:" + b.to_text()
+            case Ok(Value.Nil): return "nil"
+            case Ok(Value.Unit): return "unit"
+            case Ok(_): return "other"
+            case Err(e): return "error:" + e.message
+    "unbound"
+
+fn xa_handle(text_value: text) -> i64:
+    text_value.substring(4).to_int() ?? -1
+
+val XA_ATOMIC_DEP = "extern fn rt_atomic_int_new(initial: i64) -> i64\nextern fn rt_atomic_int_fetch_add(handle: i64, value: i64) -> i64\nextern fn rt_atomic_int_load(handle: i64) -> i64\n\npub fn make_counter(value: i64) -> i64:\n    var handle: i64 = 0\n    handle = rt_atomic_int_new(value)\n    if handle <= 0:\n        panic(\"E-SFFI-ATOMIC-001: atomic integer allocation failed\")\n    handle\n\npub fn bump(handle: i64) -> i64:\n    rt_atomic_int_fetch_add(handle, 2)\n    rt_atomic_int_load(handle)\n"
+
+val XA_MUTEX_DEP = "extern fn rt_mutex_new<T>(initial: T) -> i64?\nextern fn rt_mutex_lock(mutex: i64) -> i64?\nextern fn rt_mutex_unlock<T>(mutex: i64, new_value: T) -> i64\n\npub fn gate_new(initial: i64) -> i64:\n    val handle = rt_mutex_new(initial)\n    if val h = handle:\n        return h\n    panic(\"E-SFFI-MUTEX-001: rt_mutex_new returned no handle\")\n\npub fn gate_bump(gate: i64) -> i64:\n    val held = rt_mutex_lock(gate)\n    if held == nil:\n        panic(\"E-SFFI-MUTEX-002: stale handle\")\n    var next = 0\n    if val current = held:\n        next = current + 1\n    rt_mutex_unlock(gate, next)\n    next\n"
+
+describe "HIR interpreter extern: rt_atomic_int family":
+    it "runs a module-level atomic initialiser through an imported extern":
+        val entry = "use xa_atomic.\{make_counter, bump\}\n\nvar counter: i64 = make_counter(5)\n\nfn main() -> i64:\n    bump(counter)\n"
+        expect(xa_run(entry, XA_ATOMIC_DEP, "xa_atomic")).to_equal("int:7")
+
+    it "backs load, store, swap, compare-exchange and the fetch ops":
+        val created = xa_abi("rt_atomic_int_new", [Value.Int(10)])
+        expect(created.starts_with("int:")).to_equal(true)
+        val h = xa_handle(created)
+        expect(h > 0).to_equal(true)
+        expect(xa_abi("rt_atomic_int_fetch_add", [Value.Int(h), Value.Int(5)])).to_equal("int:10")
+        expect(xa_abi("rt_atomic_int_fetch_sub", [Value.Int(h), Value.Int(3)])).to_equal("int:15")
+        expect(xa_abi("rt_atomic_int_load", [Value.Int(h)])).to_equal("int:12")
+        expect(xa_abi("rt_atomic_int_swap", [Value.Int(h), Value.Int(6)])).to_equal("int:12")
+        expect(xa_abi("rt_atomic_int_compare_exchange", [Value.Int(h), Value.Int(5), Value.Int(9)])).to_equal("bool:false")
+        expect(xa_abi("rt_atomic_int_compare_exchange", [Value.Int(h), Value.Int(6), Value.Int(9)])).to_equal("bool:true")
+        expect(xa_abi("rt_atomic_int_fetch_and", [Value.Int(h), Value.Int(12)])).to_equal("int:9")
+        expect(xa_abi("rt_atomic_int_fetch_or", [Value.Int(h), Value.Int(3)])).to_equal("int:8")
+        expect(xa_abi("rt_atomic_int_fetch_xor", [Value.Int(h), Value.Int(1)])).to_equal("int:11")
+        expect(xa_abi("rt_atomic_int_store", [Value.Int(h), Value.Int(-4)])).to_equal("unit")
+        expect(xa_abi("rt_atomic_int_load", [Value.Int(h)])).to_equal("int:-4")
+
+    it "fails closed on a freed or foreign handle":
+        val h = xa_handle(xa_abi("rt_atomic_int_new", [Value.Int(1)]))
+        expect(xa_abi("rt_atomic_int_free", [Value.Int(h)])).to_equal("unit")
+        expect(xa_abi("rt_atomic_int_load", [Value.Int(h)]).starts_with("error:rt_atomic_int_load")).to_equal(true)
+        expect(xa_abi("rt_atomic_int_load", [Value.Int(7)]).starts_with("error:rt_atomic_int_load")).to_equal(true)
+
+describe "HIR interpreter extern: rt_mutex family":
+    it "runs a module-level mutex gate initialiser through an imported extern":
+        val entry = "use xa_mutex.\{gate_new, gate_bump\}\n\nvar gate: i64 = gate_new(41)\n\nfn main() -> i64:\n    gate_bump(gate)\n"
+        expect(xa_run(entry, XA_MUTEX_DEP, "xa_mutex")).to_equal("int:42")
+
+    it "locks, refuses a second lock, and stores the unlock value":
+        val h = xa_handle(xa_abi("rt_mutex_new", [Value.Int(3)]))
+        expect(h > 0).to_equal(true)
+        expect(xa_abi("rt_mutex_lock", [Value.Int(h)])).to_equal("int:3")
+        expect(xa_abi("rt_mutex_try_lock", [Value.Int(h)])).to_equal("nil")
+        expect(xa_abi("rt_mutex_lock", [Value.Int(h)]).starts_with("error:rt_mutex_lock")).to_equal(true)
+        expect(xa_abi("rt_mutex_unlock", [Value.Int(h), Value.Int(8)])).to_equal("int:1")
+        expect(xa_abi("rt_mutex_try_lock", [Value.Int(h)])).to_equal("int:8")
+        expect(xa_abi("rt_mutex_unlock", [Value.Int(h), Value.Int(8)])).to_equal("int:1")
+        expect(xa_abi("rt_mutex_lock", [Value.Int(99)])).to_equal("nil")
+        expect(xa_abi("rt_mutex_unlock", [Value.Int(99), Value.Int(0)])).to_equal("int:0")
