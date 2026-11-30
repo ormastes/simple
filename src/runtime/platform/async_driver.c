@@ -18,6 +18,21 @@
 #include <string.h>
 #include <errno.h>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+static SRWLOCK g_slots_lock = SRWLOCK_INIT;
+#define SLOTS_LOCK()   AcquireSRWLockExclusive(&g_slots_lock)
+#define SLOTS_UNLOCK() ReleaseSRWLockExclusive(&g_slots_lock)
+#else
+#include <pthread.h>
+static pthread_mutex_t g_slots_lock = PTHREAD_MUTEX_INITIALIZER;
+#define SLOTS_LOCK()   pthread_mutex_lock(&g_slots_lock)
+#define SLOTS_UNLOCK() pthread_mutex_unlock(&g_slots_lock)
+#endif
+
 /* Text results in the native Simple ABI are managed RuntimeValue strings,
  * not borrowed C-string pointers.  The Rust interpreter facade has a
  * separate raw pointer helper for its transient completion snapshot. */
@@ -185,25 +200,46 @@ static rt_driver_slot* slot_get(int64_t handle) {
 }
 
 int64_t rt_driver_create(int64_t queue_depth) {
+    spl_driver* drv = spl_driver_create(queue_depth);
+    if (!drv) return -1;
+
+    SLOTS_LOCK();
     for (int64_t i = 0; i < RT_MAX_DRIVERS; i++) {
         if (!g_slots[i].driver) {
-            g_slots[i].driver = spl_driver_create(queue_depth);
-            if (!g_slots[i].driver) return -1;
+            g_slots[i].driver = drv;
             g_slots[i].completion_count = 0;
+            SLOTS_UNLOCK();
             return i;
         }
     }
+    SLOTS_UNLOCK();
+    spl_driver_destroy(drv);
     return -1;
 }
 
 void rt_driver_destroy(int64_t handle) {
+    spl_driver* drv = NULL;
+    spl_completion saved[RT_MAX_COMPLETIONS];
+    int64_t saved_count = 0;
+
+    SLOTS_LOCK();
     rt_driver_slot* s = slot_get(handle);
-    if (!s) return;
-    for (int64_t i = 0; i < s->completion_count; i++)
-        spl_completion_release(&s->completions[i]);
-    spl_driver_destroy(s->driver);
-    s->driver = NULL;
-    s->completion_count = 0;
+    if (s) {
+        drv = s->driver;
+        saved_count = s->completion_count;
+        if (saved_count > RT_MAX_COMPLETIONS) saved_count = RT_MAX_COMPLETIONS;
+        for (int64_t i = 0; i < saved_count; i++) {
+            saved[i] = s->completions[i];
+        }
+        s->driver = NULL;
+        s->completion_count = 0;
+    }
+    SLOTS_UNLOCK();
+
+    if (!drv) return;
+    for (int64_t i = 0; i < saved_count; i++)
+        spl_completion_release(&saved[i]);
+    spl_driver_destroy(drv);
 }
 
 int64_t rt_driver_submit_accept(int64_t handle, int64_t listen_fd) {
@@ -320,11 +356,35 @@ int64_t rt_driver_poll(int64_t handle, int64_t max, int64_t timeout_ms) {
      * deterministic release path. */
     for (int64_t i = 0; i < s->completion_count; i++)
         spl_completion_release(&s->completions[i]);
+    s->completion_count = 0;
+    if (max <= 0) return 0;
     if (max > RT_MAX_COMPLETIONS) max = RT_MAX_COMPLETIONS;
     int64_t n = s->driver->vtable->poll(s->driver, s->completions,
                                          max, timeout_ms);
-    s->completion_count = n > 0 ? n : 0;
+    if (n < 0) return n;
+    s->completion_count = n;
     return s->completion_count;
+}
+
+int64_t spl_driver_poll_count(int64_t handle) {
+    rt_driver_slot* s = slot_get(handle);
+    if (!s) return 0;
+    return s->completion_count;
+}
+
+int64_t spl_driver_poll_batch_copy(int64_t handle, int64_t* out_ids,
+                                  int64_t* out_results, int64_t* out_flags,
+                                  int64_t max) {
+    rt_driver_slot* s = slot_get(handle);
+    if (!s || max <= 0) return 0;
+    int64_t count = s->completion_count;
+    if (count > max) count = max;
+    for (int64_t i = 0; i < count; i++) {
+        if (out_ids) out_ids[i] = s->completions[i].id;
+        if (out_results) out_results[i] = s->completions[i].result;
+        if (out_flags) out_flags[i] = s->completions[i].flags;
+    }
+    return count;
 }
 
 int64_t rt_driver_poll_id(int64_t handle, int64_t index) {

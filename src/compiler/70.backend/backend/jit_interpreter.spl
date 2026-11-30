@@ -138,126 +138,360 @@ pub struct JitInterpreterBackend:
     jit_prescan_cache: Dict<text, MirLowering>
     module_prescans: i64
 
-fn _jit_hir_type_list_sig(tys: [HirType]) -> text:
-    var parts: [text] = []
+val _JIT_HASH_M1: i64 = 16777619
+val _JIT_HASH_M2: i64 = 65599
+
+fn _jit_hash_step(h: i64, x: i64, mult: i64) -> i64:
+    val lo = x & 0xFFFFFFFF
+    val hi = (x >> 32) & 0xFFFFFFFF
+    val h1 = ((h * mult) + lo + 1) & 0x7FFFFFFF
+    ((h1 * mult) + hi + 17) & 0x7FFFFFFF
+
+fn _jit_hash_text(h: i64, s: text, mult: i64) -> i64:
+    val blen = s.byte_len()
+    var acc = ((h * mult) + blen + 1) & 0x7FFFFFFF
+    var bi: i64 = 0
+    while bi < blen:
+        acc = ((acc * mult) + (s.byte_at(bi) as i64) + 17) & 0x7FFFFFFF
+        bi = bi + 1
+    acc
+
+fn _jit_hash_text_pair(h1: i64, h2: i64, s: text) -> (i64, i64):
+    val blen = s.byte_len()
+    var a1 = ((h1 * _JIT_HASH_M1) + blen + 1) & 0x7FFFFFFF
+    var a2 = ((h2 * _JIT_HASH_M2) + blen + 1) & 0x7FFFFFFF
+    var bi: i64 = 0
+    while bi < blen:
+        val b = s.byte_at(bi) as i64
+        a1 = ((a1 * _JIT_HASH_M1) + b + 17) & 0x7FFFFFFF
+        a2 = ((a2 * _JIT_HASH_M2) + b + 17) & 0x7FFFFFFF
+        bi = bi + 1
+    (a1, a2)
+
+fn _jit_hash_text_list(h: i64, items: [text], mult: i64) -> i64:
+    var acc = _jit_hash_step(h, items.len(), mult)
+    for item in items:
+        acc = _jit_hash_text(acc, item, mult)
+    acc
+
+fn _jit_hash_hir_type_list(h: i64, tys: [HirType], mult: i64) -> i64:
+    var acc = _jit_hash_step(h, tys.len(), mult)
     for t in tys:
-        parts.push(_jit_hir_type_sig(t))
-    parts.join(",")
+        acc = _jit_hash_hir_type(acc, t, mult)
+    acc
 
-fn _jit_hir_type_sig(ty: HirType) -> text:
+fn _jit_hash_hir_type(h: i64, ty: HirType, mult: i64) -> i64:
     match ty.kind:
-        case HirTypeKind.Int(bits, signed): "i{bits}_{signed}"
-        case HirTypeKind.Float(bits): "f{bits}"
-        case HirTypeKind.Bool: "bool"
-        case HirTypeKind.Char: "char"
-        case HirTypeKind.Str: "str"
-        case HirTypeKind.Unit: "unit"
-        case HirTypeKind.Tuple(elems): "tup({_jit_hir_type_list_sig(elems)})"
-        case HirTypeKind.Array(elem, size): "arr({size ?? -1},{_jit_hir_type_sig(elem)})"
-        case HirTypeKind.Slice(elem): "slice({_jit_hir_type_sig(elem)})"
-        case HirTypeKind.Dict(k, v): "dict({_jit_hir_type_sig(k)},{_jit_hir_type_sig(v)})"
-        case HirTypeKind.Ref(inner, mut_): "ref({mut_},{_jit_hir_type_sig(inner)})"
-        case HirTypeKind.Ptr(inner, mut_): "ptr({mut_},{_jit_hir_type_sig(inner)})"
-        case HirTypeKind.Optional(inner): "opt({_jit_hir_type_sig(inner)})"
-        case HirTypeKind.Result(ok_t, err_t): "res({_jit_hir_type_sig(ok_t)},{_jit_hir_type_sig(err_t)})"
-        case HirTypeKind.Named(sym, args): "named:{sym.id}:({_jit_hir_type_list_sig(args)})"
-        case HirTypeKind.TypeParam(name, bounds): "tp:{name}:({_jit_hir_type_list_sig(bounds)})"
-        case HirTypeKind.Union(members): "union({_jit_hir_type_list_sig(members)})"
-        case HirTypeKind.DynTrait(tr): "dyn:{tr.id}"
-        case HirTypeKind.Function(ps, ret, _): "fn(({_jit_hir_type_list_sig(ps)})->{_jit_hir_type_sig(ret)})"
-        case HirTypeKind.Projection(base, assoc): "proj({_jit_hir_type_sig(base)},{assoc})"
-        case HirTypeKind.Isolated(inner): "iso({_jit_hir_type_sig(inner)})"
-        case HirTypeKind.Infer(id, level): "infer:{id}:{level}"
-        case HirTypeKind.Error: "err"
-        case HirTypeKind.Never: "never"
-        case HirTypeKind.Any: "any"
-        case HirTypeKind.Tensor(elem, dims, _): "tensor({dims.len()},{_jit_hir_type_sig(elem)})"
-        case HirTypeKind.Layer(inp, outp): "layer({inp.len()},{outp.len()})"
-        case HirTypeKind.Unique(inner): "uniq({_jit_hir_type_sig(inner)})"
-        case HirTypeKind.Shared(inner): "shared({_jit_hir_type_sig(inner)})"
-        case HirTypeKind.Weak(inner): "weak({_jit_hir_type_sig(inner)})"
-        case HirTypeKind.Nil: "nil"
-        case _: "unknown"
+        case HirTypeKind.Int(bits, signed):
+            var acc = _jit_hash_step(h, 101, mult)
+            acc = _jit_hash_step(acc, bits, mult)
+            _jit_hash_step(acc, if signed: 1 else: 0, mult)
+        case HirTypeKind.Float(bits):
+            var acc = _jit_hash_step(h, 102, mult)
+            _jit_hash_step(acc, bits, mult)
+        case HirTypeKind.Bool: _jit_hash_step(h, 103, mult)
+        case HirTypeKind.Char: _jit_hash_step(h, 104, mult)
+        case HirTypeKind.Str: _jit_hash_step(h, 105, mult)
+        case HirTypeKind.Unit: _jit_hash_step(h, 106, mult)
+        case HirTypeKind.Tuple(elems):
+            var acc = _jit_hash_step(h, 107, mult)
+            _jit_hash_hir_type_list(acc, elems, mult)
+        case HirTypeKind.Array(elem, size):
+            var acc = _jit_hash_step(h, 108, mult)
+            acc = _jit_hash_step(acc, size ?? -1, mult)
+            _jit_hash_hir_type(acc, elem, mult)
+        case HirTypeKind.Slice(elem):
+            var acc = _jit_hash_step(h, 109, mult)
+            _jit_hash_hir_type(acc, elem, mult)
+        case HirTypeKind.Dict(k, v):
+            var acc = _jit_hash_step(h, 110, mult)
+            acc = _jit_hash_hir_type(acc, k, mult)
+            _jit_hash_hir_type(acc, v, mult)
+        case HirTypeKind.Ref(inner, mut_):
+            var acc = _jit_hash_step(h, 111, mult)
+            acc = _jit_hash_step(acc, if mut_: 1 else: 0, mult)
+            _jit_hash_hir_type(acc, inner, mult)
+        case HirTypeKind.Ptr(inner, mut_):
+            var acc = _jit_hash_step(h, 112, mult)
+            acc = _jit_hash_step(acc, if mut_: 1 else: 0, mult)
+            _jit_hash_hir_type(acc, inner, mult)
+        case HirTypeKind.Optional(inner):
+            var acc = _jit_hash_step(h, 113, mult)
+            _jit_hash_hir_type(acc, inner, mult)
+        case HirTypeKind.Result(ok_t, err_t):
+            var acc = _jit_hash_step(h, 114, mult)
+            acc = _jit_hash_hir_type(acc, ok_t, mult)
+            _jit_hash_hir_type(acc, err_t, mult)
+        case HirTypeKind.Named(sym, args):
+            var acc = _jit_hash_step(h, 115, mult)
+            acc = _jit_hash_step(acc, sym.id, mult)
+            _jit_hash_hir_type_list(acc, args, mult)
+        case HirTypeKind.TypeParam(name, bounds):
+            var acc = _jit_hash_step(h, 116, mult)
+            acc = _jit_hash_text(acc, name, mult)
+            _jit_hash_hir_type_list(acc, bounds, mult)
+        case HirTypeKind.Union(members):
+            var acc = _jit_hash_step(h, 117, mult)
+            _jit_hash_hir_type_list(acc, members, mult)
+        case HirTypeKind.DynTrait(tr):
+            var acc = _jit_hash_step(h, 118, mult)
+            _jit_hash_step(acc, tr.id, mult)
+        case HirTypeKind.Function(ps, ret, _):
+            var acc = _jit_hash_step(h, 119, mult)
+            acc = _jit_hash_hir_type_list(acc, ps, mult)
+            _jit_hash_hir_type(acc, ret, mult)
+        case HirTypeKind.Projection(base, assoc):
+            var acc = _jit_hash_step(h, 120, mult)
+            acc = _jit_hash_text(acc, assoc, mult)
+            _jit_hash_hir_type(acc, base, mult)
+        case HirTypeKind.Isolated(inner):
+            var acc = _jit_hash_step(h, 121, mult)
+            _jit_hash_hir_type(acc, inner, mult)
+        case HirTypeKind.Infer(id, level):
+            var acc = _jit_hash_step(h, 122, mult)
+            acc = _jit_hash_step(acc, id, mult)
+            _jit_hash_step(acc, level, mult)
+        case HirTypeKind.Error: _jit_hash_step(h, 123, mult)
+        case HirTypeKind.Never: _jit_hash_step(h, 124, mult)
+        case HirTypeKind.Any: _jit_hash_step(h, 125, mult)
+        case HirTypeKind.Tensor(elem, dims, _):
+            var acc = _jit_hash_step(h, 126, mult)
+            acc = _jit_hash_step(acc, dims.len(), mult)
+            _jit_hash_hir_type(acc, elem, mult)
+        case HirTypeKind.Layer(inp, outp):
+            var acc = _jit_hash_step(h, 127, mult)
+            acc = _jit_hash_step(acc, inp.len(), mult)
+            _jit_hash_step(acc, outp.len(), mult)
+        case HirTypeKind.Unique(inner):
+            var acc = _jit_hash_step(h, 128, mult)
+            _jit_hash_hir_type(acc, inner, mult)
+        case HirTypeKind.Shared(inner):
+            var acc = _jit_hash_step(h, 129, mult)
+            _jit_hash_hir_type(acc, inner, mult)
+        case HirTypeKind.Weak(inner):
+            var acc = _jit_hash_step(h, 130, mult)
+            _jit_hash_hir_type(acc, inner, mult)
+        case HirTypeKind.Nil: _jit_hash_step(h, 131, mult)
+        case _: _jit_hash_step(h, 132, mult)
 
-fn _jit_enum_variant_sig(v: HirVariant) -> text:
-    val kind_sig = match v.kind:
-        case HirVariantKind.Unit: "unit"
-        case HirVariantKind.Tuple(tys): "tup({_jit_hir_type_list_sig(tys)})"
-        case HirVariantKind.Struct(flds): "st({_jit_fields_sig(flds)})"
-        case _: "other"
-    val disc_sig = if v.has_discriminant:
-        match v.discriminant.kind:
-            case HirExprKind.IntLit(val_, _): "={val_}"
-            case _: "={v.discriminant.span.start}:{v.discriminant.span.end}"
-    else:
-        ""
-    "{v.name}:{kind_sig}{disc_sig}"
-
-fn _jit_fn_sig_part(f: HirFunction) -> text:
-    var p_sigs: [text] = []
-    for p in f.params:
-        p_sigs.push(p.name + ":" + _jit_hir_type_sig(p.type_))
-    "fn:{f.symbol.id}:{f.name}:({p_sigs.join(\",\")})->{_jit_hir_type_sig(f.return_type)}:{f.cfg_group}:{f.cfg_arm}:{f.cfg.join(\",\")}"
-
-fn _jit_fields_sig(fields: [HirField]) -> text:
-    var f_sigs: [text] = []
+fn _jit_hash_fields(h: i64, fields: [HirField], mult: i64) -> i64:
+    var acc = _jit_hash_step(h, fields.len(), mult)
     for fld in fields:
-        f_sigs.push(fld.name + ":" + _jit_hir_type_sig(fld.type_) + ":" + fld.has_default.to_string())
-    f_sigs.join(",")
+        acc = _jit_hash_text(acc, fld.name, mult)
+        acc = _jit_hash_hir_type(acc, fld.type_, mult)
+        acc = _jit_hash_step(acc, if fld.has_default: 1 else: 0, mult)
+    acc
+
+fn _jit_hash_fn(h: i64, f: HirFunction, mult: i64) -> i64:
+    var acc = _jit_hash_step(h, f.symbol.id, mult)
+    acc = _jit_hash_text(acc, f.name, mult)
+    acc = _jit_hash_step(acc, f.params.len(), mult)
+    for p in f.params:
+        acc = _jit_hash_text(acc, p.name, mult)
+        acc = _jit_hash_hir_type(acc, p.type_, mult)
+    acc = _jit_hash_hir_type(acc, f.return_type, mult)
+    acc = _jit_hash_step(acc, f.cfg_group, mult)
+    acc = _jit_hash_step(acc, f.cfg_arm, mult)
+    _jit_hash_text_list(acc, f.cfg, mult)
+
+fn _jit_hash_enum_variant(h: i64, v: HirVariant, mult: i64) -> i64:
+    var acc = _jit_hash_text(h, v.name, mult)
+    acc = match v.kind:
+        case HirVariantKind.Unit:
+            _jit_hash_step(acc, 201, mult)
+        case HirVariantKind.Tuple(tys):
+            _jit_hash_hir_type_list(_jit_hash_step(acc, 202, mult), tys, mult)
+        case HirVariantKind.Struct(flds):
+            _jit_hash_fields(_jit_hash_step(acc, 203, mult), flds, mult)
+        case _:
+            _jit_hash_step(acc, 204, mult)
+    if v.has_discriminant:
+        acc = _jit_hash_step(acc, 1, mult)
+        acc = match v.discriminant.kind:
+            case HirExprKind.IntLit(val_, _):
+                _jit_hash_step(_jit_hash_step(acc, 210, mult), val_, mult)
+            case _:
+                _jit_hash_step(_jit_hash_step(_jit_hash_step(acc, 211, mult), v.discriminant.span.start, mult), v.discriminant.span.end, mult)
+    else:
+        acc = _jit_hash_step(acc, 0, mult)
+    acc
+
+fn _jit_hash_unordered_keys(h: i64, keys: [text], mult: i64) -> i64:
+    var x: i64 = 0
+    var s: i64 = 0
+    var n: i64 = 0
+    for k in keys:
+        val hk = _jit_hash_text(31, k, mult)
+        x = x xor hk
+        s = (s + hk) & 0x7FFFFFFF
+        n = n + 1
+    _jit_hash_step(_jit_hash_step(_jit_hash_step(h, n, mult), x, mult), s, mult)
 
 fn _jit_module_cache_key(module: HirModule, backend: text) -> text:
-    var sym_parts: [text] = []
+    """Compact structural fingerprint for HirModule prescan caching (zero sorting/stringification)."""
+    var h1: i64 = _jit_hash_text(_jit_hash_text(_jit_hash_text(17, backend, _JIT_HASH_M1), module.name, _JIT_HASH_M1), module.path, _JIT_HASH_M1)
+    var h2: i64 = _jit_hash_text(_jit_hash_text(_jit_hash_text(53, backend, _JIT_HASH_M2), module.name, _JIT_HASH_M2), module.path, _JIT_HASH_M2)
+
+    # Symbols (unordered Dict -> commutative xor+sum combination)
+    var sym_x1: i64 = 0
+    var sym_s1: i64 = 0
+    var sym_x2: i64 = 0
+    var sym_s2: i64 = 0
+    var sym_n: i64 = 0
     for raw_sym in module.symbols.symbols.values():
         val sym: HirSymbol = raw_sym
-        sym_parts.push("{sym.id.id}:{sym.name}:{sym.defining_module ?? \"\"}")
-    var fn_parts: [text] = []
+        val dmod = sym.defining_module ?? ""
+        val p1 = _jit_hash_text_pair(_jit_hash_step(11, sym.id.id, _JIT_HASH_M1), _jit_hash_step(13, sym.id.id, _JIT_HASH_M2), sym.name)
+        val p2 = _jit_hash_text_pair(p1.0, p1.1, dmod)
+        sym_x1 = sym_x1 xor p2.0
+        sym_s1 = (sym_s1 + p2.0) & 0x7FFFFFFF
+        sym_x2 = sym_x2 xor p2.1
+        sym_s2 = (sym_s2 + p2.1) & 0x7FFFFFFF
+        sym_n = sym_n + 1
+    h1 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h1, sym_n, _JIT_HASH_M1), sym_x1, _JIT_HASH_M1), sym_s1, _JIT_HASH_M1)
+    h2 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h2, sym_n, _JIT_HASH_M2), sym_x2, _JIT_HASH_M2), sym_s2, _JIT_HASH_M2)
+
+    # Functions
+    var fn_x1: i64 = 0
+    var fn_s1: i64 = 0
+    var fn_x2: i64 = 0
+    var fn_s2: i64 = 0
+    var fn_n: i64 = 0
     for raw_fn in module.functions.values():
         val f: HirFunction = raw_fn
-        fn_parts.push(_jit_fn_sig_part(f))
-    var st_parts: [text] = []
+        val i1 = _jit_hash_fn(17, f, _JIT_HASH_M1)
+        val i2 = _jit_hash_fn(19, f, _JIT_HASH_M2)
+        fn_x1 = fn_x1 xor i1
+        fn_s1 = (fn_s1 + i1) & 0x7FFFFFFF
+        fn_x2 = fn_x2 xor i2
+        fn_s2 = (fn_s2 + i2) & 0x7FFFFFFF
+        fn_n = fn_n + 1
+    h1 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h1, fn_n, _JIT_HASH_M1), fn_x1, _JIT_HASH_M1), fn_s1, _JIT_HASH_M1)
+    h2 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h2, fn_n, _JIT_HASH_M2), fn_x2, _JIT_HASH_M2), fn_s2, _JIT_HASH_M2)
+
+    # Structs
+    var st_x1: i64 = 0
+    var st_s1: i64 = 0
+    var st_x2: i64 = 0
+    var st_s2: i64 = 0
+    var st_n: i64 = 0
     for raw_st in module.structs.values():
         val s: HirStruct = raw_st
-        st_parts.push("st:{s.symbol.id}:{s.name}:({_jit_fields_sig(s.fields)}):{s.cfg_group}:{s.cfg_arm}:{s.cfg.join(\",\")}")
-    var cl_parts: [text] = []
+        var i1 = _jit_hash_text_list(_jit_hash_step(_jit_hash_step(_jit_hash_fields(_jit_hash_text(_jit_hash_step(23, s.symbol.id, _JIT_HASH_M1), s.name, _JIT_HASH_M1), s.fields, _JIT_HASH_M1), s.cfg_group, _JIT_HASH_M1), s.cfg_arm, _JIT_HASH_M1), s.cfg, _JIT_HASH_M1)
+        var i2 = _jit_hash_text_list(_jit_hash_step(_jit_hash_step(_jit_hash_fields(_jit_hash_text(_jit_hash_step(29, s.symbol.id, _JIT_HASH_M2), s.name, _JIT_HASH_M2), s.fields, _JIT_HASH_M2), s.cfg_group, _JIT_HASH_M2), s.cfg_arm, _JIT_HASH_M2), s.cfg, _JIT_HASH_M2)
+        st_x1 = st_x1 xor i1
+        st_s1 = (st_s1 + i1) & 0x7FFFFFFF
+        st_x2 = st_x2 xor i2
+        st_s2 = (st_s2 + i2) & 0x7FFFFFFF
+        st_n = st_n + 1
+    h1 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h1, st_n, _JIT_HASH_M1), st_x1, _JIT_HASH_M1), st_s1, _JIT_HASH_M1)
+    h2 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h2, st_n, _JIT_HASH_M2), st_x2, _JIT_HASH_M2), st_s2, _JIT_HASH_M2)
+
+    # Classes
+    var cl_x1: i64 = 0
+    var cl_s1: i64 = 0
+    var cl_x2: i64 = 0
+    var cl_s2: i64 = 0
+    var cl_n: i64 = 0
     for raw_cl in module.classes.values():
         val c: HirClass = raw_cl
-        cl_parts.push("cl:{c.symbol.id}:{c.name}:({_jit_fields_sig(c.fields)}):({c.methods.keys().sorted().join(\",\") }):{c.cfg_group}:{c.cfg_arm}:{c.cfg.join(\",\")}")
-    var en_parts: [text] = []
+        val mkeys = c.methods.keys()
+        var i1 = _jit_hash_fields(_jit_hash_text(_jit_hash_step(31, c.symbol.id, _JIT_HASH_M1), c.name, _JIT_HASH_M1), c.fields, _JIT_HASH_M1)
+        i1 = _jit_hash_text_list(_jit_hash_step(_jit_hash_step(_jit_hash_unordered_keys(i1, mkeys, _JIT_HASH_M1), c.cfg_group, _JIT_HASH_M1), c.cfg_arm, _JIT_HASH_M1), c.cfg, _JIT_HASH_M1)
+        var i2 = _jit_hash_fields(_jit_hash_text(_jit_hash_step(37, c.symbol.id, _JIT_HASH_M2), c.name, _JIT_HASH_M2), c.fields, _JIT_HASH_M2)
+        i2 = _jit_hash_text_list(_jit_hash_step(_jit_hash_step(_jit_hash_unordered_keys(i2, mkeys, _JIT_HASH_M2), c.cfg_group, _JIT_HASH_M2), c.cfg_arm, _JIT_HASH_M2), c.cfg, _JIT_HASH_M2)
+        cl_x1 = cl_x1 xor i1
+        cl_s1 = (cl_s1 + i1) & 0x7FFFFFFF
+        cl_x2 = cl_x2 xor i2
+        cl_s2 = (cl_s2 + i2) & 0x7FFFFFFF
+        cl_n = cl_n + 1
+    h1 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h1, cl_n, _JIT_HASH_M1), cl_x1, _JIT_HASH_M1), cl_s1, _JIT_HASH_M1)
+    h2 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h2, cl_n, _JIT_HASH_M2), cl_x2, _JIT_HASH_M2), cl_s2, _JIT_HASH_M2)
+
+    # Enums
+    var en_x1: i64 = 0
+    var en_s1: i64 = 0
+    var en_x2: i64 = 0
+    var en_s2: i64 = 0
+    var en_n: i64 = 0
     for raw_en in module.enums.values():
         val e: HirEnum = raw_en
-        var v_sigs: [text] = []
+        var i1 = _jit_hash_text(_jit_hash_text(_jit_hash_step(41, e.symbol.id, _JIT_HASH_M1), e.name, _JIT_HASH_M1), e.runtime_name, _JIT_HASH_M1)
+        var i2 = _jit_hash_text(_jit_hash_text(_jit_hash_step(43, e.symbol.id, _JIT_HASH_M2), e.name, _JIT_HASH_M2), e.runtime_name, _JIT_HASH_M2)
+        i1 = _jit_hash_step(i1, e.variants.len(), _JIT_HASH_M1)
+        i2 = _jit_hash_step(i2, e.variants.len(), _JIT_HASH_M2)
         for v in e.variants:
-            v_sigs.push(_jit_enum_variant_sig(v))
-        en_parts.push("en:{e.symbol.id}:{e.name}:{e.runtime_name}:({v_sigs.join(\",\") }):{e.cfg_group}:{e.cfg_arm}:{e.cfg.join(\",\")}")
-    var tr_parts: [text] = []
+            i1 = _jit_hash_enum_variant(i1, v, _JIT_HASH_M1)
+            i2 = _jit_hash_enum_variant(i2, v, _JIT_HASH_M2)
+        i1 = _jit_hash_text_list(_jit_hash_step(_jit_hash_step(i1, e.cfg_group, _JIT_HASH_M1), e.cfg_arm, _JIT_HASH_M1), e.cfg, _JIT_HASH_M1)
+        i2 = _jit_hash_text_list(_jit_hash_step(_jit_hash_step(i2, e.cfg_group, _JIT_HASH_M2), e.cfg_arm, _JIT_HASH_M2), e.cfg, _JIT_HASH_M2)
+        en_x1 = en_x1 xor i1
+        en_s1 = (en_s1 + i1) & 0x7FFFFFFF
+        en_x2 = en_x2 xor i2
+        en_s2 = (en_s2 + i2) & 0x7FFFFFFF
+        en_n = en_n + 1
+    h1 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h1, en_n, _JIT_HASH_M1), en_x1, _JIT_HASH_M1), en_s1, _JIT_HASH_M1)
+    h2 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h2, en_n, _JIT_HASH_M2), en_x2, _JIT_HASH_M2), en_s2, _JIT_HASH_M2)
+
+    # Traits
+    var tr_x1: i64 = 0
+    var tr_s1: i64 = 0
+    var tr_x2: i64 = 0
+    var tr_s2: i64 = 0
+    var tr_n: i64 = 0
     for raw_tr in module.traits.values():
         val t: HirTrait = raw_tr
-        var tm_parts: [text] = []
+        var i1 = _jit_hash_step(_jit_hash_text(_jit_hash_step(47, t.symbol.id, _JIT_HASH_M1), t.name, _JIT_HASH_M1), t.methods.len(), _JIT_HASH_M1)
+        var i2 = _jit_hash_step(_jit_hash_text(_jit_hash_step(53, t.symbol.id, _JIT_HASH_M2), t.name, _JIT_HASH_M2), t.methods.len(), _JIT_HASH_M2)
         for tm in t.methods:
-            tm_parts.push(_jit_fn_sig_part(tm))
-        tr_parts.push("tr:{t.symbol.id}:{t.name}:({tm_parts.join(\";\") }):{t.cfg_group}:{t.cfg_arm}:{t.cfg.join(\",\")}")
-    var co_parts: [text] = []
+            i1 = _jit_hash_fn(i1, tm, _JIT_HASH_M1)
+            i2 = _jit_hash_fn(i2, tm, _JIT_HASH_M2)
+        i1 = _jit_hash_text_list(_jit_hash_step(_jit_hash_step(i1, t.cfg_group, _JIT_HASH_M1), t.cfg_arm, _JIT_HASH_M1), t.cfg, _JIT_HASH_M1)
+        i2 = _jit_hash_text_list(_jit_hash_step(_jit_hash_step(i2, t.cfg_group, _JIT_HASH_M2), t.cfg_arm, _JIT_HASH_M2), t.cfg, _JIT_HASH_M2)
+        tr_x1 = tr_x1 xor i1
+        tr_s1 = (tr_s1 + i1) & 0x7FFFFFFF
+        tr_x2 = tr_x2 xor i2
+        tr_s2 = (tr_s2 + i2) & 0x7FFFFFFF
+        tr_n = tr_n + 1
+    h1 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h1, tr_n, _JIT_HASH_M1), tr_x1, _JIT_HASH_M1), tr_s1, _JIT_HASH_M1)
+    h2 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h2, tr_n, _JIT_HASH_M2), tr_x2, _JIT_HASH_M2), tr_s2, _JIT_HASH_M2)
+
+    # Constants
+    var co_x1: i64 = 0
+    var co_s1: i64 = 0
+    var co_x2: i64 = 0
+    var co_s2: i64 = 0
+    var co_n: i64 = 0
     for raw_co in module.constants.values():
         val k: HirConst = raw_co
-        co_parts.push("co:{k.symbol.id}:{k.name}:{_jit_hir_type_sig(k.type_)}:{k.cfg_group}:{k.cfg_arm}:{k.cfg.join(\",\")}")
-    var im_parts: [text] = []
+        val i1 = _jit_hash_text_list(_jit_hash_step(_jit_hash_step(_jit_hash_hir_type(_jit_hash_text(_jit_hash_step(59, k.symbol.id, _JIT_HASH_M1), k.name, _JIT_HASH_M1), k.type_, _JIT_HASH_M1), k.cfg_group, _JIT_HASH_M1), k.cfg_arm, _JIT_HASH_M1), k.cfg, _JIT_HASH_M1)
+        val i2 = _jit_hash_text_list(_jit_hash_step(_jit_hash_step(_jit_hash_hir_type(_jit_hash_text(_jit_hash_step(61, k.symbol.id, _JIT_HASH_M2), k.name, _JIT_HASH_M2), k.type_, _JIT_HASH_M2), k.cfg_group, _JIT_HASH_M2), k.cfg_arm, _JIT_HASH_M2), k.cfg, _JIT_HASH_M2)
+        co_x1 = co_x1 xor i1
+        co_s1 = (co_s1 + i1) & 0x7FFFFFFF
+        co_x2 = co_x2 xor i2
+        co_s2 = (co_s2 + i2) & 0x7FFFFFFF
+        co_n = co_n + 1
+    h1 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h1, co_n, _JIT_HASH_M1), co_x1, _JIT_HASH_M1), co_s1, _JIT_HASH_M1)
+    h2 = _jit_hash_step(_jit_hash_step(_jit_hash_step(h2, co_n, _JIT_HASH_M2), co_x2, _JIT_HASH_M2), co_s2, _JIT_HASH_M2)
+
+    # Impls (ordered array)
+    h1 = _jit_hash_step(h1, module.impls.len(), _JIT_HASH_M1)
+    h2 = _jit_hash_step(h2, module.impls.len(), _JIT_HASH_M2)
     for raw_im in module.impls:
         val im: HirImpl = raw_im
-        val tr_sig = if im.has_trait_: _jit_hir_type_sig(im.trait_) else: ""
-        im_parts.push("im:{_jit_hir_type_sig(im.type_)}:{tr_sig}:({im.methods.keys().sorted().join(\",\") }):{im.cfg_group}:{im.cfg_arm}:{im.cfg.join(\",\")}")
-    [
-        backend,
-        module.name,
-        module.path,
-        sym_parts.sorted().join(";"),
-        fn_parts.sorted().join(";"),
-        st_parts.sorted().join(";"),
-        cl_parts.sorted().join(";"),
-        en_parts.sorted().join(";"),
-        tr_parts.sorted().join(";"),
-        co_parts.sorted().join(";"),
-        im_parts.sorted().join(";")
-    ].join("|")
+        val im_keys = im.methods.keys()
+        h1 = _jit_hash_hir_type(h1, im.type_, _JIT_HASH_M1)
+        h2 = _jit_hash_hir_type(h2, im.type_, _JIT_HASH_M2)
+        if im.has_trait_:
+            h1 = _jit_hash_hir_type(_jit_hash_step(h1, 1, _JIT_HASH_M1), im.trait_, _JIT_HASH_M1)
+            h2 = _jit_hash_hir_type(_jit_hash_step(h2, 1, _JIT_HASH_M2), im.trait_, _JIT_HASH_M2)
+        else:
+            h1 = _jit_hash_step(h1, 0, _JIT_HASH_M1)
+            h2 = _jit_hash_step(h2, 0, _JIT_HASH_M2)
+        h1 = _jit_hash_text_list(_jit_hash_step(_jit_hash_step(_jit_hash_unordered_keys(h1, im_keys, _JIT_HASH_M1), im.cfg_group, _JIT_HASH_M1), im.cfg_arm, _JIT_HASH_M1), im.cfg, _JIT_HASH_M1)
+        h2 = _jit_hash_text_list(_jit_hash_step(_jit_hash_step(_jit_hash_unordered_keys(h2, im_keys, _JIT_HASH_M2), im.cfg_group, _JIT_HASH_M2), im.cfg_arm, _JIT_HASH_M2), im.cfg, _JIT_HASH_M2)
+
+    "{backend}|{module.name}|{module.path}|{h1}_{h2}"
 
 fn _jit_clone_dict<K, V>(src: Dict<K, V>) -> Dict<K, V>:
     if src.len() == 0:
@@ -381,7 +615,9 @@ impl JitInterpreterBackend:
     # @allow(primitive_api)
     pub me should_jit_compile(fn_name: text) -> bool:
         """Check if function should be JIT-compiled."""
-        if self.jit_compiled.contains(fn_name):
+        if self.config.mode == JitMode.AlwaysInterpret:
+            return false
+        if self.jit_compiled.len() > 0 and self.jit_compiled.contains(fn_name):
             return false
         match self.config.mode:
             case AlwaysInterpret:
@@ -398,13 +634,12 @@ impl JitInterpreterBackend:
     # reason: JIT hotness tracker increments call counter keyed by function symbol name
     # @allow(primitive_api)
     pub me record_call(fn_name: text):
-        """Record a function call for JIT threshold tracking."""
-        val count = self.call_counts[fn_name] ?? 0
-        self.call_counts[fn_name] = count + 1
+        """Record a function call for JIT threshold tracking (O(1) single dict update)."""
+        val count = (self.call_counts[fn_name] ?? 0) + 1
+        self.call_counts[fn_name] = count
 
-        # Check if we should JIT compile now
-        if self.should_jit_compile(fn_name) and not self.jit_compiled.contains(fn_name):
-            if self.config.verbose:
+        if self.config.verbose:
+            if self.should_jit_compile(fn_name):
                 print "[jit] Function {fn_name} reached threshold, will JIT compile"
 
     me _new_seeded_module_lowering(module: HirModule, backend: text) -> (MirLowering, Dict<i64, i64>, text):
@@ -545,11 +780,9 @@ impl JitInterpreterBackend:
     # @allow(primitive_api)
     pub me try_jit_execute(fn_name: text, args: [Value]) -> Option<Result<Value, BackendError>>:
         """Try to execute via JIT. Returns None if not JIT-compiled."""
-        if not self.jit_compiled.contains(fn_name):
+        if not self.exec_manager.? or self.jit_compiled.len() == 0:
             return None
-
-        # Execution manager available?
-        if not self.exec_manager.?:
+        if not self.jit_compiled.contains(fn_name):
             return None
 
         val em = self.exec_manager.unwrap()
@@ -655,13 +888,21 @@ impl JitInterpreterBackend:
             if fn_.name == "main":
                 main_fn = Some(fn_)
 
-        # Try to JIT compile main function if configured
-        if main_fn.? and self.should_jit_compile("main"):
+        # Try to JIT compile main function eagerly only in AlwaysJit mode;
+        # cold single-shot Auto/Hybrid scripts defer Cranelift initialization
+        # until hot callees cross threshold.
+        if main_fn.? and self.config.mode == JitMode.AlwaysJit and self.should_jit_compile("main"):
             self.try_jit_compile(main_fn.unwrap(), module)?
 
         # Execute main
         if main_fn.?:
-            val result = self.call_hir_function(main_fn.unwrap(), [], ctx, module)?
+            val mfn = main_fn.unwrap()
+            if self.config.mode != JitMode.AlwaysJit and not self.exec_manager.? and not self.jit_compiled.contains("main"):
+                self.record_call("main")
+                self.fallback_calls = self.fallback_calls + 1
+                val result = self.interp.call_hir_function(mfn, [], ctx)?
+                return Ok(BackendResult.Value(result))
+            val result = self.call_hir_function(mfn, [], ctx, module)?
             Ok(BackendResult.Value(result))
         else:
             Ok(BackendResult.Unit)

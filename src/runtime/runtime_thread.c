@@ -880,11 +880,13 @@ static int spl_worker_callable(int64_t kind, int64_t word, int64_t* entry, int64
      * &__lambda_lift_0 = 0x...37251). Tag-decoding that word is wrong for
      * every alignment: an odd entry has TAG_HEAP's bit set and lost it
      * (jumped to entry-1, SIGSEGV), an 8-aligned entry reads as TAG_INT and
-     * becomes entry>>3. Such a worker boxes/unboxes its own operands
-     * (rt_value_as_int_wide on entry), so its arguments are RuntimeValues and
-     * pass through unchanged (raw = 0). Not a value guess between the two
-     * VALUE encodings: an executable-image address is neither a heap record
-     * (TAG_HEAP) nor `addr << 3` of one, which lies far outside the image. */
+     * becomes entry>>3. Meanwhile, concrete fn(i64, i64) -> i64 workers and
+     * lifted direct workers receive raw i64 arguments, while generic extern
+     * marshaling (rt_thread_spawn_isolated_with_args<F, A, B>) boxed i64 args
+     * as TAG_INT (v << 3) and left heap/text handles tagged (TAG_HEAP).
+     * Setting raw = 1 untags TAG_INT args via rt_native_worker_arg while
+     * leaving TAG_HEAP/TAG_SPECIAL handles untouched, and keeping tagged
+     * RtCoreClosure boxed closures on the *raw = 0 path above. */
     /* A Simple closure value is a TAG_HEAP-tagged registered RtCoreClosure
      * whose word 0 is the kind/scope header, not an entry. Its func_ptr is the
      * boxed entry `(closure, tagged...) -> tagged`: the tagged closure word is
@@ -905,7 +907,7 @@ static int spl_worker_callable(int64_t kind, int64_t word, int64_t* entry, int64
     if (kind == RT_WORKER_CLOSURE_VALUE && rt_native_address_is_code(word)) {
         *entry = word;
         *closure_ptr = 0;
-        *raw = 0;
+        *raw = 1;
         return 1;
     }
     int64_t payload = 0;

@@ -714,6 +714,32 @@ impl MoldBackend:
 # Helper Functions
 # ============================================================================
 
+var _LINKER_PATH_CACHE: Dict<text, text> = {}
+var _LINKER_ERR_CACHE: Dict<text, text> = {}
+
+fn _find_linker_path_uncached(requested_linker: text) -> Result<text, text>:
+    if requested_linker != "":
+        return find_requested_linker(requested_linker)
+
+    val mold_path = find_mold_path()
+    val lld_path = find_lld_path()
+    val engine = link_engine_policy("", false, mold_path.?, lld_path.?)
+    if engine == "mold":
+        return Ok(mold_path.unwrap())
+    if engine == "lld":
+        return Ok(lld_path.unwrap())
+
+    # Clang-only toolchain (CLAUDE.md: Never use GCC): GNU ld.bfd is never a
+    # silent fallback on ELF hosts. Only Mach-O may fall through to the system
+    # ld (ld64); an explicit SIMPLE_LINKER=ld still resolves via find_requested_linker.
+    val os = host_os()
+    if os == "macos" or os == "darwin":
+        val ld_path = find_ld_path()
+        if ld_path.?:
+            return Ok(ld_path.unwrap())
+
+    Err("No linker found: install lld or mold (clang-only toolchain; GNU ld is not used as a fallback). Fix: `. scripts/setup/llvm-toolchain-env.shs` puts ld.lld/mold on PATH.")
+
 fn find_linker_path() -> Result<text, text>:
     """Find an available linker in order of preference; returns its PATH.
 
@@ -752,27 +778,20 @@ fn find_linker_path() -> Result<text, text>:
     val requested_linker = requested_linker_override()
     if requested_linker.lower() == "internal":
         return Err("internal engine is not a linker path: SIMPLE_LINKER=internal runs in link_engine_external as internal:elf")
-    if requested_linker != "":
-        return find_requested_linker(requested_linker)
-
-    val mold_path = find_mold_path()
-    val lld_path = find_lld_path()
-    val engine = link_engine_policy("", false, mold_path.?, lld_path.?)
-    if engine == "mold":
-        return Ok(mold_path.unwrap())
-    if engine == "lld":
-        return Ok(lld_path.unwrap())
-
-    # Clang-only toolchain (CLAUDE.md: Never use GCC): GNU ld.bfd is never a
-    # silent fallback on ELF hosts. Only Mach-O may fall through to the system
-    # ld (ld64); an explicit SIMPLE_LINKER=ld still resolves via find_requested_linker.
-    val os = host_os()
-    if os == "macos" or os == "darwin":
-        val ld_path = find_ld_path()
-        if ld_path.?:
-            return Ok(ld_path.unwrap())
-
-    Err("No linker found: install lld or mold (clang-only toolchain; GNU ld is not used as a fallback). Fix: `. scripts/setup/llvm-toolchain-env.shs` puts ld.lld/mold on PATH.")
+    val cache_key = "{requested_linker}|{cwd()}|{env_get(\"PATH\") ?? \"\"}"
+    if _LINKER_PATH_CACHE.contains_key(cache_key):
+        val cached = _LINKER_PATH_CACHE[cache_key]
+        if file_exists(cached):
+            return Ok(cached)
+    if _LINKER_ERR_CACHE.contains_key(cache_key):
+        return Err(_LINKER_ERR_CACHE[cache_key])
+    val resolved = _find_linker_path_uncached(requested_linker)
+    match resolved:
+        case Ok(path):
+            _LINKER_PATH_CACHE[cache_key] = path
+        case Err(msg):
+            _LINKER_ERR_CACHE[cache_key] = msg
+    resolved
 
 fn link_engine_policy(requested: text, simpleos: bool, has_mold: bool, has_lld: bool) -> text:
     """The one linker-selection policy (doc/03_plan/os/simpleos/
