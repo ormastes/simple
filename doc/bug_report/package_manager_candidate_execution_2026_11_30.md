@@ -93,6 +93,60 @@ The package feature and generated-manual gates remain blocked; draft PR #13037
 must not be promoted or merged on static checks alone. Repository/submodule
 setup and the consolidated design remain separately landed results.
 
+## Decoder implementation follow-up
+
+The source audit on the resumed implementation request found that the current
+branch already contains acquisition/publication reuse fixes absent from the
+older rc.71 producer. Preserve those fixes rather than adding a public decoded
+inventory parameter or a global cache with unsafe transient lifetimes.
+
+The additional decoder change slices canonical rows directly at the five
+64-byte digest boundaries instead of allocating a seven-item split array per
+row. Unexpected widths or embedded delimiters use the original split parser,
+preserving malformed-row versus noncanonical-field error precedence. Entry
+validation, ordered unique paths, canonical decimals, generation hashing and
+final pointer-byte verification remain authoritative.
+
+Seven focused unit cases cover distinct facet values, maximum size, Unicode
+paths, malformed widths, invalid decimal/extra delimiters, invalid hex/duplicate
+identities and late malformed-row precedence. A separate candidate-only direct
+script checks four independent wire cases without the general test-runner
+dispatch. Neither authored tests nor this allocation change establishes a
+measured speedup, a rebuilt producer, general SSpec qualification or successful
+package installation.
+
+The first bounded direct-script attempt reached execution after loading 92 HIR
+modules (HIR completion about 23.3 seconds), then failed at `sha256.spl` because
+the optional `rt_tls13_sha256` provider returned nil and its wrapper called
+`digest.len()` before checking that sentinel. No PASS marker appeared. Its
+observation wrapper could not retain an exact exit code after process disposal;
+the process tree was separately confirmed absent. Logs are under
+`build/pkg-decoder-fix-diagnostic/`.
+
+The SHA wrapper now checks nil before dereference: the normal API uses its
+existing pure-Simple fallback, while the native-only cache API returns an empty
+miss. A changed-source second attempt uses an independent .NET SHA-256 oracle
+for the complete UTF-8 wire fixture and retains process exit state before
+disposing its handle. This is a provider-boundary guard, not a replacement hash
+algorithm or relaxation of archive/source integrity checks.
+
+The second direct-script attempt exited 1 in 23.54 seconds: the nil accelerator
+guard reached the existing pure fallback, but the text-to-byte provider had
+also returned nil. The SHA text API now validates that provider's byte count
+and, when unavailable, reads exact UTF-8 bytes using `byte_len`/`byte_at` before
+calling the same hash implementation. Native-only text hashing returns a miss
+without allocating that fallback.
+
+The third changed-source attempt exited 1 in 22.42 seconds with the unlocated
+interpreter error `cannot cast unknown to an integer`. No PASS marker appeared.
+Logs and source hashes are under `build/pkg-decoder-fix-diagnostic-3/`.
+A small independent primitive probe then observed correct byte length, byte
+indexing, byte casts, repeated-array length/first value and integer cast, exit
+0; this rules out those basic ASCII operations as demonstrated failures, but
+does not locate or fix the hash-path interpreter error. No further whole smoke
+attempt was made. The decoder's seven unit cases, general crypto parity,
+required core/MCP checks and package manual generation remain unverified.
+
 Expected repair: cached native help dispatch must avoid full analysis and
 return useful help promptly; actual docgen must run the selected scenarios and
 retain execution evidence. Reproduce once after a relevant implementation or

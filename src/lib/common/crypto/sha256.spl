@@ -215,7 +215,19 @@ fn sha256_runtime_fallback_used() -> bool:
     _sha256_fallback_used
 
 pub fn sha256_text(data: text) -> text:
-    sha256_u8_fast_hex(text_to_utf8_bytes(data))
+    val raw = text_to_utf8_bytes(data)
+    if raw != nil:
+        if raw.len() == data.byte_len():
+            return sha256_u8_fast_hex(raw)
+    # The optional native text-byte provider can also be unavailable in an
+    # interpreter. Read exact UTF-8 bytes, never Unicode character values or
+    # a fabricated empty message, before using the existing hash algorithm.
+    var bytes: [u8] = []
+    var index = 0
+    while index < data.byte_len():
+        bytes.push(data.byte_at(index) as u8)
+        index = index + 1
+    sha256_u8_fast_hex(bytes)
 
 # Lowercase hex SHA-256 of raw bytes through the runtime accelerator, with the
 # engine-independent fallback below. `sha256_text` is this over the UTF-8
@@ -227,6 +239,11 @@ fn sha256_u8_fast_hex(raw: [u8]) -> text:
     var digest: [u8] = []
     unsafe(capabilities: [ffi]):
         digest = rt_tls13_sha256(raw)
+    # Some interpreter providers return nil instead of an empty array when
+    # this optional accelerator is unavailable. Never dereference that sentinel.
+    if digest == nil:
+        _sha256_fallback_used = true
+        return _sha256_u8_hex_owned(raw, false)
     # rt_tls13_sha256 returns a 0-length array under the Cranelift JIT while
     # returning the correct 32 bytes interpreted, so the fast path silently
     # produced the EMPTY digest for every input under `bin/simple run` (which
@@ -251,12 +268,19 @@ fn sha256_u8_native_hex_or_empty(raw: [u8]) -> text:
     var digest: [u8] = []
     unsafe(capabilities: [ffi]):
         digest = rt_tls13_sha256(raw)
+    if digest == nil:
+        return ""
     if digest.len() != 32u64:
         return ""
     _sha256_digest_hex(digest)
 
 fn sha256_text_native_or_empty(data: text) -> text:
-    sha256_u8_native_hex_or_empty(text_to_utf8_bytes(data))
+    val raw = text_to_utf8_bytes(data)
+    if raw == nil:
+        return ""
+    if raw.len() != data.byte_len():
+        return ""
+    sha256_u8_native_hex_or_empty(raw)
 
 fn _sha256_digest_hex(digest: [u8]) -> text:
     # ASCII hex digits written into one byte buffer and converted once: the
