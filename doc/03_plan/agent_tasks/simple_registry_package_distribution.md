@@ -23,6 +23,15 @@ Runtime qualification is blocked; a candidate diagnostic is not release evidence
 and no root executable is assumed admitted. Authored behavior and scenarios do
 not change acceptance rows to PASS.
 
+WP1 has a pure-Simple, bounded USTAR writer for regular files in
+`src/lib/common/archive/ustar.spl`. The rc.71 candidate ran
+`test/diagnostic/ustar_write_probe.spl` successfully and checked selected header
+bytes against Python's independent `tarfile.USTAR_FORMAT` fixture. It also
+verified binary payload bytes, padding, and refusal of duplicate paths,
+traversal, and an output over the limit. This is writer-level evidence.
+Streaming, USTAR reading, PAX, gzip integration, and safe extraction remain
+open, so PACK-01 through PACK-04 stay pending.
+
 ## Ordered packages and completion evidence
 
 | Package | Deliverable | Dependencies and exit evidence |

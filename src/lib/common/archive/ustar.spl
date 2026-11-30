@@ -1,0 +1,118 @@
+# Pure byte-oriented USTAR writer for regular files. Filesystem collection,
+# PAX, compression and extraction belong to separate layers.
+pub struct UstarFile:
+    path: text
+    mode: i64
+    data: [u8]
+
+fn _ustar_octal(value: i64, digits: i64) -> text:
+    val alphabet = "01234567"
+    var number = value
+    var result = ""
+    var index = 0
+    while index < digits:
+        val digit = number % 8
+        result = alphabet.substring(digit, digit + 1) + result
+        number = number / 8
+        index = index + 1
+    result
+
+struct UstarPathParts:
+    name: text
+    prefix: text
+
+fn _ustar_path_parts(path: text) -> Result<UstarPathParts, text>:
+    val length = path.byte_len()
+    if length == 0 or length > 256 or path.contains("\\") or path.contains(":"):
+        return Err("Invalid USTAR path")
+    for part in path.split("/"):
+        if part == "" or part == "." or part == "..":
+            return Err("Invalid USTAR path component")
+    var index = 0
+    var split_at = -1
+    while index < length:
+        val byte = path.byte_at(index)
+        if byte < 32 or byte == 127:
+            return Err("Invalid USTAR path byte")
+        if byte == 47 and index <= 155 and length - index - 1 <= 100:
+            split_at = index
+        index = index + 1
+    if length <= 100:
+        return Ok(UstarPathParts(name: path, prefix: ""))
+    if split_at < 0:
+        return Err("Path requires a USTAR extension")
+    Ok(UstarPathParts(name: path.substring(split_at + 1, length), prefix: path.substring(0, split_at)))
+
+fn _ustar_field_byte(field: text, offset: i64) -> i64:
+    if offset >= field.byte_len():
+        return 0
+    field.byte_at(offset)
+
+fn _ustar_header_byte(index: i64, name: text, prefix: text, mode: text, size: text, checksum: text) -> i64:
+    if index < 100: return _ustar_field_byte(name, index)
+    if index < 108: return _ustar_field_byte(mode, index - 100)
+    if index < 124:
+        if index == 115 or index == 123: return 0
+        return 48
+    if index < 136: return _ustar_field_byte(size, index - 124)
+    if index < 148:
+        if index == 147: return 0
+        return 48
+    if index < 156:
+        if checksum == "" or index == 155: return 32
+        return _ustar_field_byte(checksum, index - 148)
+    if index == 156: return 48
+    if index >= 257 and index < 263: return _ustar_field_byte("ustar", index - 257)
+    if index == 263 or index == 264: return 48
+    if index >= 345 and index < 500: return _ustar_field_byte(prefix, index - 345)
+    0
+
+# Input order is retained so the package layer can place metadata first.
+# max_bytes bounds the complete output, including padding and terminator.
+pub fn ustar_write(files: [UstarFile], max_bytes: i64) -> Result<[u8], text>:
+    if max_bytes < 1024:
+        return Err("USTAR output limit is smaller than the terminator")
+    var remaining = max_bytes - 1024
+    var out: [u8] = []
+    var seen: Dict<text, bool> = {}
+    for file in files:
+        val parts = _ustar_path_parts(file.path)?
+        if seen.contains_key(file.path):
+            return Err("Duplicate USTAR path: {file.path}")
+        seen[file.path] = true
+        if file.mode < 0 or file.mode > 511:
+            return Err("USTAR mode must contain only file permission bits")
+        val length = file.data.len() as i64
+        if length < 0 or length > 8589934591:
+            return Err("Payload size exceeds the USTAR field")
+        val padding = (512 - length % 512) % 512
+        val member_bytes = 512 + length + padding
+        if member_bytes > remaining:
+            return Err("USTAR output limit exceeded")
+        remaining = remaining - member_bytes
+        val mode = _ustar_octal(file.mode, 7)
+        val size = _ustar_octal(length, 11)
+        var total = 0
+        var index = 0
+        while index < 512:
+            val header_byte = _ustar_header_byte(index, parts.name, parts.prefix, mode, size, "")
+            # @workaround collection_desugar_scalar_merge_rewrite_2026-07-29: rc.71 rewrites total = total + header_byte as an array merge.
+            total = header_byte + total
+            index = index + 1
+        val checksum = _ustar_octal(total, 6)
+        index = 0
+        while index < 512:
+            val header_byte = _ustar_header_byte(index, parts.name, parts.prefix, mode, size, checksum)
+            out.push(header_byte as u8)
+            index = index + 1
+        for byte in file.data:
+            out.push(byte)
+        index = 0
+        while index < padding:
+            out.push(0u8)
+            index = index + 1
+    var index = 0
+    while index < 1024:
+        out.push(0u8)
+        index = index + 1
+    Ok(out)
