@@ -317,6 +317,7 @@ fn rust_abi_type(ty: &str) -> &'static str {
 }
 
 fn configure_runtime_c_build(build: &mut cc::Build, runtime_c_dir: &Path, target_os: &str, linux_uring: bool) {
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     build.define("SIMPLE_RUNTIME_RUST_COLLECTION_CAPTURE_PROVIDER", None);
     build.opt_level(2).warnings(false).cargo_metadata(false);
     if linux_uring {
@@ -341,6 +342,12 @@ fn configure_runtime_c_build(build: &mut cc::Build, runtime_c_dir: &Path, target
     // Bootstrap-only compatibility: the seed cannot link the canonical Pure
     // Simple timestamp module. Stage4 never enables this provider.
     build.define("SIMPLE_BOOTSTRAP_TIMESTAMP_COMPAT", None);
+    if target_os == "windows"
+        && target_env == "gnu"
+        && env::var("CARGO_CFG_TARGET_ABI").unwrap_or_default().is_empty()
+    {
+        build.define("SIMPLE_BOOTSTRAP_TIMESTAMP_COMPAT_STRONG", None);
+    }
     // This crate is also a dlopen'ed GPU provider DSO: no initial-exec TLS,
     // or the DSO is DF_STATIC_TLS and dlopen fails (runtime_timestamp.c).
     build.define("SIMPLE_RUNTIME_DYNAMIC_TLS", None);
@@ -354,7 +361,7 @@ fn configure_runtime_c_build(build: &mut cc::Build, runtime_c_dir: &Path, target
         build.define("SIMPLE_RUNTIME_RUST_PROVIDES_HEAP_COUNTERS", None);
         build.define("SIMPLE_RUNTIME_RUST_PROVIDES_AES_ROUND_U8X16", None);
     }
-    if env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default() != "msvc" {
+    if target_env != "msvc" {
         build.flag_if_supported("-std=gnu11");
     } else {
         build.flag_if_supported("/std:c11");
