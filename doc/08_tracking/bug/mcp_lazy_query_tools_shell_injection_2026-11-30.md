@@ -40,9 +40,15 @@ preserved; argv is built by `_simple_pipe_search_argv`,
 
 Behaviour deltas: a workspace-symbols timeout now reports the bounded runner's
 code (-1) instead of `timeout`'s 124. On Windows, `process_run_bounded` spawns
-via native argv (`rt_process_run_bounded`); a `.cmd`/`.bat` shim resolved by
-`_windows_resolve_cmd` goes through the runtime's `cmd.exe /d /c` escaping,
-which this fix relies on but does not re-test.
+via native argv (`rt_process_run_bounded`). **Residual (Windows, native C
+runtime):** `win_cmd_build_line` (`windows_command_line_private.h:140`) quotes
+an argument only for space/tab/`"` and has no batch-file escaping, so if `rg`,
+`grep` or `simple` resolves to a `.cmd`/`.bat` shim, `&|^%` in a query reach
+`cmd.exe` again; `_windows_resolve_cmd` also searches the current directory
+first, so a planted `rg.bat` would win. The `process_ops.spl:1964-1969`
+"safe argument escaping" docstring is false for the C runtime. Not exploitable
+on the 2026-11-30 host (all three resolve to PE `.exe`); the Rust seed path
+(`std::process::Command`) does escape batch arguments.
 
 ## Verification
 
