@@ -1,6 +1,7 @@
 use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
 use app.pkg.registry_policy.{_decode_package_install_policy_fields}
-use app.pkg.registry_release_shard.{PackageReleaseShardTrust, verify_package_release_shard, _bind_release_shard_reference}
+use app.pkg.registry_release_shard.{PackageReleaseShardTrust, verify_package_release_shard, verify_package_release_versions,
+    _bind_release_shard_reference, _bind_release_shard_versions}
 use app.pkg.registry_snapshot.{PackageShardRequest, PackageSnapshotTrust, verify_package_snapshot, _bind_package_snapshot}
 use std.common.sdn.value.{SdnValue}
 
@@ -52,9 +53,9 @@ fn main() -> i64:
             if not reason.contains("detached Ed25519"):
                 print "FAIL unexpected unsigned shard verdict: {reason}"
                 return 1
-    val release = SdnValue.Dict({"length": SdnValue.Int(1234), "sha256": SdnValue.String(digest), "publisher_id": SdnValue.String("publisher-42"),
-        "package": SdnValue.Dict({"registry": SdnValue.String(identity.registry), "name": SdnValue.String(identity.name),
-            "version": SdnValue.String(identity.version), "kind": SdnValue.String(identity.kind)})})
+    val release = _probe_release(identity.name, identity.version, digest)
+    if not _probe_release_versions(trust, identity, release, digest):
+        return 1
     val accepted = _probe_release_shard(8, 3, 120, [release])
     match _bind_release_shard_reference(accepted, digest, trust, identity):
         case Ok(reference):
@@ -81,6 +82,45 @@ fn main() -> i64:
     if not _probe_independently_signed_snapshot():
         return 1
     0
+
+fn _probe_release(name: text, version: text, digest: text) -> SdnValue:
+    SdnValue.Dict({"length": SdnValue.Int(1234), "sha256": SdnValue.String(digest), "publisher_id": SdnValue.String("publisher-42"),
+        "package": SdnValue.Dict({"registry": SdnValue.String("simple.official"), "name": SdnValue.String(name),
+            "version": SdnValue.String(version), "kind": SdnValue.String("app")})})
+
+fn _probe_release_versions(trust: PackageReleaseShardTrust, identity: PackageDescriptorIdentity,
+        release: SdnValue, digest: text) -> bool:
+    val newer = _probe_release(identity.name, "2.0.0-rc.10", digest)
+    val unrelated = _probe_release("@bob/other", "1.0.0", digest)
+    match verify_package_release_versions([97u8], [], trust, identity.name, identity.kind):
+        case Ok(_):
+            print "FAIL unsigned shard exposed package versions"
+            return false
+        case Err(reason):
+            if not reason.contains("detached Ed25519"):
+                print "FAIL unexpected unsigned version read verdict: {reason}"
+                return false
+    val record = _probe_release_shard(8, 3, 120, [newer, unrelated, release])
+    match _bind_release_shard_versions(record, digest, trust, identity.name, identity.kind):
+        case Ok(candidates):
+            if candidates.len() != 2 or candidates[0].sidecar.identity.version != "2.0.0-rc.10" or
+                    candidates[1].sidecar.identity.version != identity.version or candidates[1].shard_sha256 != digest:
+                print "FAIL version read changed the authenticated release set or scope"
+                return false
+        case Err(reason):
+            print "FAIL valid shard version enumeration: {reason}"
+            return false
+    val repeated = _probe_release_shard(8, 3, 120, [release, newer, release])
+    match _bind_release_shard_versions(repeated, digest, trust, identity.name, identity.kind):
+        case Ok(_):
+            print "FAIL duplicated version escaped shard binding"
+            return false
+        case Err(reason):
+            if not reason.contains("multiple references"):
+                print "FAIL unexpected duplicate version error: {reason}"
+                return false
+    print "PASS version metadata remains signature-scoped and refuses duplicate exact identities"
+    true
 
 fn _probe_independently_signed_snapshot() -> bool:
     # OpenSSL Ed25519 over these exact ASCII bytes, with the public RFC test seed.

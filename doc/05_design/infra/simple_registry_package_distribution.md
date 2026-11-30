@@ -164,8 +164,14 @@ Each entry carries `sha256`, byte `length`, and the same `artifact`, `platform`,
 and `compatibility` groups used by the archive descriptor. The client checks the
 sidecar's exact byte length and SHA-256 against the trusted snapshot reference
 before decoding. The first reader caps metadata at 1 MiB and 256 artifacts.
-Dependency, provenance, and location handling remain separate consumers of
-release and registry records.
+The explicit `dependencies` array contains declarations with `registry`,
+`name`, `constraint`, `kind`, and `role`. An optional `hosts` list narrows an
+edge to exact compatible host triples. An absent list applies to every host.
+An empty dependency array represents a leaf. The same metadata decoder
+produces typed edges for solving and validates the dependency projection
+emitted by the packer. A signed sidecar can declare an edge to another
+registry. The solver must independently authorize that registry binding.
+Provenance and locations keep their separate record authorities.
 
 The release-shard reader accepts exact signed SDN bytes and a detached Ed25519
 signature. Its caller supplies the delegated key, registry/shard identity, and
@@ -175,7 +181,12 @@ policy floor, and clock. The `simple-registry-release-shard/1` document carries
 `expires_unix_seconds`, and up to 512 `releases`. Each release binds its `package`
 identity and stable `publisher_id` to the sidecar `sha256` and byte `length`. The reader refuses stale
 revisions, changed bytes at the accepted generation, expired documents, and
-duplicate references to the requested release. The signed shard also carries
+duplicate references to the requested release. Version enumeration uses the
+same signature, digest, rollback and policy-window checks. It filters by exact
+package name, requires consistent registry and kind, and rejects repeated
+exact versions. This supplies authenticated metadata candidates before any
+archive download. A separate resolver applies deterministic SemVer ordering
+and compatibility preferences. The signed shard also carries
 the mutable `locations` projection per release. Its keys are exact archive
 SHA-256 strings and each value supplies the archive byte `length` and an
 `https` endpoint. A planned install requires a location for its selected

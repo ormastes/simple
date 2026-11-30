@@ -2,6 +2,7 @@
 use app.pkg.archive_descriptor.{PackageDescriptorIdentity, require_package_identity_fields}
 use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.pkg.archive_selection.{PackageArchiveSelection}
+use app.pkg.version.{is_exact_package_semver}
 use app.pkg.release_sidecar.{PackageReleaseSidecarBinding, PACKAGE_RELEASE_SIDECAR_MAX_BYTES, _release_integer, _release_mapping, _release_text}
 use std.common.crypto.ed25519.{pure_ed25519_verify}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
@@ -54,6 +55,18 @@ pub fn package_release_archive_endpoint(release: PackageReleaseShardReference,
 
 pub fn verify_package_release_shard(data: [u8], signature: [u8], trust: PackageReleaseShardTrust,
         expected: PackageDescriptorIdentity) -> Result<PackageReleaseShardReference, text>:
+    val record = _authenticate_package_release_shard(data, signature, trust)?
+    _bind_release_shard_reference(record, trust.expected_sha256, trust, expected)
+
+# Enumerate an authenticated package's versions for metadata-only resolution.
+# The solver orders these candidates by SemVer, independently of record order.
+pub fn verify_package_release_versions(data: [u8], signature: [u8], trust: PackageReleaseShardTrust,
+        name: text, kind: text) -> Result<[PackageReleaseShardReference], text>:
+    val record = _authenticate_package_release_shard(data, signature, trust)?
+    _bind_release_shard_versions(record, trust.expected_sha256, trust, name, kind)
+
+fn _authenticate_package_release_shard(data: [u8], signature: [u8],
+        trust: PackageReleaseShardTrust) -> Result<SdnValue, text>:
     if data.len() < 1 or data.len() > 1048576:
         return Err("Package release shard exceeds its byte limit or is empty")
     if trust.public_key.len() != 32 or signature.len() != 64:
@@ -67,14 +80,18 @@ pub fn verify_package_release_shard(data: [u8], signature: [u8], trust: PackageR
         return Err("Package release shard digest differs from its trusted snapshot reference")
     val limits = SdnStrictLimitsV1(max_source_bytes: 1048576, max_depth: 10, max_nodes: 32768,
         max_rows: 0, max_cells: 0, max_columns: 0)
-    val record = match sdn_parse_strict_bytes_v1(data, limits):
-        case Ok(document): document.value
-        case Err(issue): return Err("Invalid signed package shard ({issue.code}) at line {issue.line}: {issue.message}")
-    _bind_release_shard_reference(record, digest, trust, expected)
+    match sdn_parse_strict_bytes_v1(data, limits):
+        case Ok(document): Ok(document.value)
+        case Err(issue): Err("Invalid signed package shard ({issue.code}) at line {issue.line}: {issue.message}")
 
-fn _bind_release_shard_reference(record: SdnValue, digest: text, trust: PackageReleaseShardTrust,
-        expected: PackageDescriptorIdentity) -> Result<PackageReleaseShardReference, text>:
-    if trust.registry == "" or expected.registry != trust.registry or trust.shard == "":
+struct PackageReleaseShardEnvelope:
+    generation: i64
+    policy_revision: i64
+    expires: i64
+
+fn _bind_release_shard_envelope(record: SdnValue, digest: text,
+        trust: PackageReleaseShardTrust) -> Result<PackageReleaseShardEnvelope, text>:
+    if trust.registry == "" or trust.shard == "":
         return Err("Package release shard requires a trusted registry and shard binding")
     if trust.now_unix_seconds <= 0 or trust.minimum_generation < 0 or trust.minimum_policy_revision < 0:
         return Err("Package release shard requires a valid clock and stored revision bounds")
@@ -96,44 +113,86 @@ fn _bind_release_shard_reference(record: SdnValue, digest: text, trust: PackageR
         return Err("Signed package release shard is expired or outside its validity window")
     if generation != trust.snapshot_generation or policy_revision != trust.snapshot_policy_revision or expires > trust.snapshot_expires_unix_seconds:
         return Err("Signed package release shard differs from its parent snapshot generation or policy window")
+    Ok(PackageReleaseShardEnvelope(generation: generation, policy_revision: policy_revision, expires: expires))
+
+fn _release_shard_reference(release: ShardReleaseBinding, envelope: PackageReleaseShardEnvelope,
+        digest: text, trust: PackageReleaseShardTrust) -> PackageReleaseShardReference:
+    PackageReleaseShardReference(generation: envelope.generation, shard_sha256: digest, snapshot_sha256: trust.snapshot_sha256,
+        publisher_id: release.publisher_id, policy_revision: envelope.policy_revision, expires_unix_seconds: envelope.expires,
+        sidecar: release.sidecar, locations: release.locations)
+
+fn _bind_release_shard_reference(record: SdnValue, digest: text, trust: PackageReleaseShardTrust,
+        expected: PackageDescriptorIdentity) -> Result<PackageReleaseShardReference, text>:
+    if expected.registry != trust.registry:
+        return Err("Package release shard requires a trusted registry and shard binding")
+    val envelope = _bind_release_shard_envelope(record, digest, trust)?
     val release = _find_release_shard_binding(record, expected)?
-    Ok(PackageReleaseShardReference(generation: generation, shard_sha256: digest, snapshot_sha256: trust.snapshot_sha256,
-        publisher_id: release.publisher_id, policy_revision: policy_revision, expires_unix_seconds: expires,
-        sidecar: release.sidecar, locations: release.locations))
+    Ok(_release_shard_reference(release, envelope, digest, trust))
+
+fn _bind_release_shard_versions(record: SdnValue, digest: text, trust: PackageReleaseShardTrust,
+        name: text, kind: text) -> Result<[PackageReleaseShardReference], text>:
+    if name == "" or kind == "":
+        return Err("Package release versions require an exact package name and kind")
+    val envelope = _bind_release_shard_envelope(record, digest, trust)?
+    val entries = _release_shard_entries(record)?
+    var seen: Dict<text, bool> = {}
+    var versions: [PackageReleaseShardReference] = []
+    for entry in entries:
+        val package = _release_mapping(entry, "package")?
+        if _release_text(package, "name")? != name:
+            continue
+        val version = _release_text(package, "version")?
+        if not is_exact_package_semver(version):
+            return Err("Signed package release shard contains an invalid semantic version")
+        if seen.contains_key(version):
+            return Err("Signed package release shard has multiple references for version {version}")
+        val identity = PackageDescriptorIdentity(registry: trust.registry, name: name, version: version, kind: kind)
+        val release = _bind_release_shard_entry(entry, package, identity)?
+        seen[version] = true
+        versions.push(_release_shard_reference(release, envelope, digest, trust))
+    Ok(versions)
 
 struct ShardReleaseBinding:
     publisher_id: text
     sidecar: PackageReleaseSidecarBinding
     locations: SdnValue?
 
-fn _find_release_shard_binding(record: SdnValue, expected: PackageDescriptorIdentity) -> Result<ShardReleaseBinding, text>:
+fn _release_shard_entries(record: SdnValue) -> Result<[SdnValue], text>:
     val releases = match record.get("releases"):
         case Some(SdnValue.Array(entries)): entries
         case _: return Err("Signed package release shard requires a release list")
     if releases.len() > 512:
         return Err("Signed package release shard exceeds its release count limit")
+    Ok(releases)
+
+fn _find_release_shard_binding(record: SdnValue, expected: PackageDescriptorIdentity) -> Result<ShardReleaseBinding, text>:
+    val releases = _release_shard_entries(record)?
     var selected: ShardReleaseBinding? = None
     for entry in releases:
         val package = _release_mapping(entry, "package")?
         if _release_text(package, "name")? != expected.name or _release_text(package, "version")? != expected.version:
             continue
-        require_package_identity_fields(package, expected)?
         if selected.?:
             return Err("Signed package release shard has multiple references for the requested release")
-        val sha256 = _release_text(entry, "sha256")?
-        val length = _release_integer(entry, "length")?
-        if not sha256_lower_hex_valid(sha256) or length < 1 or length > PACKAGE_RELEASE_SIDECAR_MAX_BYTES:
-            return Err("Signed package release shard contains an invalid sidecar binding")
-        val publisher_id = _release_text(entry, "publisher_id")?
-        val sidecar = PackageReleaseSidecarBinding(identity: expected, sha256: sha256, length: length)
-        val locations = match entry.get("locations"):
-            case Some(SdnValue.Dict(values)):
-                if values.len() == 0 or values.len() > 256:
-                    return Err("Signed package release shard has an invalid artifact location count")
-                Some(SdnValue.Dict(values))
-            case Some(_): return Err("Signed package release shard requires an artifact locations mapping")
-            case None: None
-        selected = Some(ShardReleaseBinding(publisher_id: publisher_id, sidecar: sidecar, locations: locations))
+        selected = Some(_bind_release_shard_entry(entry, package, expected)?)
     match selected:
         case Some(binding): Ok(binding)
         case None: Err("Signed package release shard does not contain the requested release")
+
+fn _bind_release_shard_entry(entry: SdnValue, package: SdnValue,
+        expected: PackageDescriptorIdentity) -> Result<ShardReleaseBinding, text>:
+    require_package_identity_fields(package, expected)?
+    val sha256 = _release_text(entry, "sha256")?
+    val length = _release_integer(entry, "length")?
+    if not sha256_lower_hex_valid(sha256) or length < 1 or length > PACKAGE_RELEASE_SIDECAR_MAX_BYTES:
+        return Err("Signed package release shard contains an invalid sidecar binding")
+    val publisher_id = _release_text(entry, "publisher_id")?
+    val sidecar = PackageReleaseSidecarBinding(identity: expected, sha256: sha256, length: length)
+    val locations = match entry.get("locations"):
+        case Some(SdnValue.Dict(values)):
+            if values.len() == 0 or values.len() > 256:
+                return Err("Signed package release shard has an invalid artifact location count")
+            Some(SdnValue.Dict(values))
+        case Some(_): return Err("Signed package release shard requires an artifact locations mapping")
+        case None: None
+    Ok(ShardReleaseBinding(publisher_id: publisher_id, sidecar: sidecar, locations: locations))
