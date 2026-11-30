@@ -62,6 +62,10 @@ must pass its image's own inspection on the actual allocations and then
 pass the full output oracle. An absent or refused artifact produces no
 timing row. Supply artifacts with `--host-only` to verify exports and
 inspect the exact supported contract without submitting device work.
+The SSpec gate requires each requested artifact to cover all six base
+shapes and the 5×3×1 shape when CuTe is requested. The CuTe image itself
+only covers 5×3×1. An artifact refusal fails this coverage gate with the
+provider and shape in the diagnostic.
 
 The fixed CuTe artifact adds a matched 5×3×1 shape only when it accepts
 that shape. All baseline lanes and other eligible producers use the same
