@@ -883,7 +883,7 @@ executable is not.
     (`rt_term_poll`, `rt_term_read_timeout`, `rt_write_u32s_strided_to_raw`)
     that this route does not link;
   - 212 have no C source in the tree: vulkan 66, metal 34, the 33 seed Rust
-    CLI handlers `rt_cli_*`, winit 10, oneapi 10, intel 10, arm 8, mmio 5,
+    CLI handlers `rt_cli_*` (the bare `rt_cli` has baremetal C only and is counted in the 17; the second link below groups all 34, `rt_cli` + 33 `rt_cli_*`), winit 10, oneapi 10, intel 10, arm 8, mmio 5,
     engine2d 5, cuda 4, webgpu 3, virtio 5, and a hosted tail (`rt_mlock`,
     `rt_munlock`, `rt_msync_flags`, `rt_madvise_raw`, `rt_compile_to_native*`,
     `rt_font_load_array`, `rt_gui_blend_span8`, `rt_cpu_arch_name`, …).
@@ -977,12 +977,14 @@ references.
 |---|---|---|
 | GPU/platform Rust-only (vulkan, metal, winit, oneapi, intel, arm, mmio, engine2d, cuda, webgpu, virtio) | 163 | may stay unresolved |
 | baremetal C only (`rt_hlt`, `rt_lgdt`, `rt_port_*`, `rt_*_msr`, …) | 15 | may stay unresolved |
-| `sd_bus_*` 33, `pmm_*` 6, Win32 4, `UpdateProcThreadAttribute`, `simpleos_syscall` | 43 | may stay unresolved |
-| `rt_cli_*` (seed Rust CLI handlers) | 34 | full-CLI qualification **blocker** |
+| `sd_bus_*` 31, `pmm_*` 6, Win32 4, `UpdateProcThreadAttribute`, `simpleos_syscall` | 43 | may stay unresolved |
+| `rt_cli` + 33 `rt_cli_*` (seed Rust CLI handlers) | 34 | full-CLI qualification **blocker** |
 | hosted, no core-C owner (`rt_mlock`, `rt_compile_to_native*`, …) | 13 | **blocker** |
 | `simple_core` only (`rt_term_poll`, `rt_term_read_timeout`, `rt_write_u32s_strided_to_raw`) | 3 | **blocker**; no C twin added |
 | platform/hardware, coordinator-approved 00:2x: `rt_dma_bytes_to_array`, `rt_ghdl_verify_return_zero_contract`, `rt_ghdl_verify_vhdl_constraints`, `rt_opengl_get_last_error` | 4 | may stay unresolved |
 
+`rt_class2.txt` still labels the 4 approved symbols `UNAPPROVED_*`; the
+approval is recorded in the lane at `LANE_NOTES.txt` 00:14.
 The exact allow list, all 275 names, is `handlink/final2/strict/rt_class2.txt`
 for the `rt_*` names and `strict/undef_names.txt` for the rest. It is the
 `--allow-shlib-undefined` scope of this link (tagged workaround).

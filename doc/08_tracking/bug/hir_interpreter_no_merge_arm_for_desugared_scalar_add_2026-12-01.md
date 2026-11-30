@@ -20,25 +20,25 @@ print "u={u}"
 |---|---|
 | P4 `run` (pure-Simple interpreter, compiled by P3a) | `unresolved method call: merge (receiver kind i64) at :0:0` |
 | P3a `native-build` (compiled-code path) | prints `u=2` (measured twice: by the P4 lane and by the P3b lane on `rehearse5/out/simple`, `afb7994d…`) |
-| Rust seed `run` (**diagnostic**; Rust interpreter with its own front end) | prints `u=2` |
+| Rust seed interpreter, diagnostic (`run`; its own Rust front end) | prints `u=2` |
 
 P3a has no `run` command, because it is the bootstrap CLI.
 
 On P4, `t = t + 5`, `val c = a + b`, `u += i`, a `while` counter, and
 `a <= b` / `x <= y` comparisons all pass.
 
-## Mechanism (located in source; identical on `release/1.0.0` `17b53296691`)
+## Mechanism (located in source)
 
 1. **Desugar rewrites the addition.**
    `src/compiler/10.frontend/desugar/collection_desugar.spl`,
-   `try_rewrite_assign_pair`, Pattern B (lines ~232-246), rewrites
+   `try_rewrite_assign_pair`, Pattern B (lines ~247-257), rewrites
    `x = x + y` into `x.merge(y)` whenever `y` is not a "definite scalar
    addend". `is_definite_scalar_addend` (line 159) accepts only literals,
    unary and binary expressions. A plain identifier `k` is not accepted, so
    `u = u + k` becomes `u.merge(k)`. The literal case `t = t + 5` is not
    rewritten.
 2. **MIR handles it.** MIR lowering knows scalar and text `merge`.
-   `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl:11658`
+   `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl` (the `case "merge": true` arm, line 11765 on `release/1.0.0` `17b53296691` and 11646 on frozen `be698e8279c`)
    says "its scalar/text arms produce a NEW value". So native builds are
    correct.
 3. **The HIR interpreter does not.** The HIR interpreter backend
