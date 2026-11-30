@@ -644,7 +644,7 @@ Template: `.spipe/spipe/doc/00_llm_process/template/feature_skill.md`
   (`web_multi_script_engine.spl`; bind `val js_err: JsError = e`). Check every
   compare log for `[jit-fallback]` before quoting `render_ms`.
 - **`simple test` cannot exercise cuda_vulkan (open blocker).** The interpreter
-  serves part of `rt_vulkan_*` from its own ash "bridge" device
+  serves part of `rt_vulkan_*` from its own `vulkan_dlopen` "bridge" device
   (`interpreter_extern/gpu.rs`, `VK_STATE`: begin/end_compute, discard,
   wait/destroy_fence, wait_idle, free_buffer, is_available, init) and the rest
   from the runtime's device via `interpreter_extern/vulkan.rs` dlsym
