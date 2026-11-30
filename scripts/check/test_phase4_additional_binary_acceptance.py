@@ -297,7 +297,8 @@ class NativeSjStatusTests(unittest.TestCase):
 
             def run(label, command, cwd, env):
                 calls.append((label, list(map(str, command))))
-                self.assertEqual(env["PATH"].split(os.pathsep)[0], str(jj.parent))
+                first_path = Path(env["PATH"].split(os.pathsep, 1)[0])
+                self.assertTrue(first_path.samefile(jj.parent), f"PATH begins with {first_path}, expected {jj.parent}")
                 if label == "jj-version":
                     if mode == "bare-release-prefix": return 0, "jj 0.32.0\n"
                     if mode == "different-release-commit": return 0, "jj 0.32.0-deadbeef\n"
@@ -313,7 +314,8 @@ class NativeSjStatusTests(unittest.TestCase):
                     patch.object(evidence, "run", side_effect=run):
                 acceptance.sj_native_status(binary, evidence, root, {"PATH": "fixture-only"}, name,
                     None if mode == "missing-receipt" else dependency)
-            self.assertEqual(lookup.call_args.kwargs["path"].split(os.pathsep)[0], str(jj.parent))
+            lookup_first = Path(lookup.call_args.kwargs["path"].split(os.pathsep, 1)[0])
+            self.assertTrue(lookup_first.samefile(jj.parent), f"PATH begins with {lookup_first}, expected {jj.parent}")
             self.assertEqual(calls[-1], ("sj-native-status", [str(binary), "status"]))
             return evidence.checks
 
