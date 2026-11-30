@@ -1,0 +1,92 @@
+"""Independent Windows regression for the native top-level install adapter."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+arguments = argparse.ArgumentParser(description=__doc__)
+arguments.add_argument("binary", type=Path, help="Native top-level install adapter")
+arguments.add_argument("archive", type=Path, help="Canonical greeting .spk fixture")
+arguments.add_argument("--temp-parent", type=Path, help="Directory for retained fixture state")
+options = arguments.parse_args()
+client = options.binary.resolve(strict=True)
+root = Path(tempfile.mkdtemp(prefix="pkg-legacy-", dir=options.temp_parent))
+publisher = root / "source"
+publisher.mkdir()
+source = b'fn greeting() -> text:\n    "installed source"\n'
+(publisher / "package.sdn").write_bytes(b"name: greeting\nversion: 1.0.0\n")
+(publisher / "greeting.spl").write_bytes(source)
+git_env = dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.autocrlf", GIT_CONFIG_VALUE_0="false")
+
+def git(*args):
+    return subprocess.run(["git", "-C", publisher, *args], env=git_env, capture_output=True, text=True, check=True, timeout=30).stdout.strip()
+
+def commit(label):
+    git("add", "package.sdn", "greeting.spl")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", label)
+    return git("rev-parse", "HEAD")
+
+def invoke(project, *args, expected=0):
+    env = dict(git_env, SIMPLE_USER_STORAGE_ROOT=str(project / "user-store"),
+               SIMPLE_WORKTREE_STORAGE_ROOT=str(project / "worktree-store"))
+    child = subprocess.run([client, "install", *args], cwd=project, env=env, capture_output=True, text=True, timeout=60)
+    print(f"{project.name}: {child.returncode}\n{child.stdout}{child.stderr}", flush=True)
+    assert child.returncode == expected
+    return child
+
+git("init", "--initial-branch=main")
+old_head = commit("Original payload")
+origin = publisher.as_posix()
+manifest = f'project:\n    name: consumer\n    dependencies:\n        greeting:\n            git: "{origin}"\n    dev_dependencies:\n        greeting-dev:\n            git: "{origin}"\n'.encode()
+old_style = root / "old-style"
+old_style.mkdir()
+(old_style / "simple.sdn").write_bytes(manifest)
+legacy = b"version: 1\npackages:\n    greeting: '*'\n"
+(old_style / "simple.lock").write_bytes(legacy)
+assert json.loads(invoke(old_style, "--json", "--dry-run").stdout)["count"] == 2
+assert not (old_style / "simple_modules").exists() and not (old_style / "package.lock.sdn").exists()
+missing = invoke(old_style, "--frozen", expected=1)
+assert "requires package.lock.sdn" in missing.stdout + missing.stderr
+receipt = json.loads(invoke(old_style, "--json").stdout)
+assert receipt == {"status": "ok", "dry_run": False, "frozen": False,
+                   "count": 2, "dependencies": ["greeting", "greeting-dev"]}
+for name in receipt["dependencies"]:
+    assert (old_style / "simple_modules" / name / "greeting.spl").read_bytes() == source
+assert (old_style / "simple.lock").read_bytes() == legacy
+lock = (old_style / "package.lock.sdn").read_bytes()
+assert old_head.encode() in lock
+
+(publisher / "greeting.spl").write_bytes(b'fn greeting() -> text:\n    "new publisher commit"\n')
+assert commit("Move branch") != old_head
+frozen = root / "frozen"
+frozen.mkdir()
+(frozen / "simple.sdn").write_bytes(manifest)
+(frozen / "package.lock.sdn").write_bytes(lock)
+assert json.loads(invoke(frozen, "--json", "--frozen").stdout)["frozen"]
+assert (frozen / "simple_modules/greeting/greeting.spl").read_bytes() == source
+assert (frozen / "package.lock.sdn").read_bytes() == lock
+
+interface = root / "interface"
+interface.mkdir()
+(interface / "simple.sdn").write_bytes(b'project:\n    dependencies:\n        - kind: plugin\n          requires: ["example ^1.0"]\n')
+refused = invoke(interface, "--json", expected=1)
+assert "requires a 'dependencies' mapping" in refused.stdout + refused.stderr
+assert not (interface / "simple_modules").exists() and not (interface / "package.lock.sdn").exists()
+scope = root / "scoped"
+scope.mkdir()
+repo = Path(__file__).resolve().parents[3]
+archive = options.archive.resolve(strict=True)
+signed = subprocess.run([sys.executable, repo / "test/fixtures/pkg/signed_registry.py", archive,
+                         "--target", "x86_64-pc-windows-msvc", "--offline-dir", scope / "snapshot"],
+                        capture_output=True, text=True, check=True, timeout=45)
+fixture = json.loads(signed.stdout)
+exact = invoke(scope, "@ormastes/greeting@1.0.0", "--kind=library", "--registry=simple.fixture",
+               "--json", f"--registry-binding={fixture['binding']}", f"--toolchain-version={repo / 'release/version.sdn'}",
+               f"--registry-snapshot-dir={fixture['snapshot_directory']}")
+assert json.loads(exact.stdout) == {"status": "activated", "archive_sha256": fixture["archive_sha256"]}
+assert len(list((scope / "user-store").rglob("active.sdn"))) == 1
+print(f"PASS actual legacy installs, dev dependency selection, frozen replay, JSON and interface refusal; fixture={root}")

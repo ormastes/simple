@@ -572,6 +572,24 @@ transfer URLs.
 [GitHub release asset API](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)
 ? [RC.71 assets](https://github.com/ormastes/simple/releases/tag/rc-1.0.0-rc.71)
 
+## Top-level install adapter evidence
+
+Windows x64/MSVC built `src/app/install/main.spl` from `7bc535290ee`
+with the self-hosted RC.71 compiler. The resulting native adapter had SHA-256
+`3f520d4aa3eae169c003e580428f1ca6007b6374c0ed84ef1b69cb8be6863075`.
+`test/fixtures/pkg/verify_legacy_install.py` records the independent fixture.
+The adapter received a leading `install` argument as it does through CLI dispatch.
+It returned the actual JSON result for a nested legacy SDN manifest, installed
+regular and dev dependencies from Git, left `simple.lock` byte-for-byte intact,
+and refused a frozen dry run without `package.lock.sdn`. A separate consumer with
+a cold store replayed the old commit after the publisher advanced its branch.
+Interface input failed before writing an install view or lock. A scoped request
+activated a signed offline package and reported the exact archive digest.
+
+This run exercised the compiled adapter directly on Windows. Full CLI dispatch,
+POSIX view updates, and the generated SSpec runner require separate execution
+coverage.
+
 ## Rollout and bounded verification
 
 1. Local controlled registry: real verified package install and pure algorithms.
