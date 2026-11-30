@@ -179,3 +179,8 @@ Still open:
 - the refusal and the guard read the parse-time registry; see
   `aspect_registry_unpopulated_in_cache_fed_worker_2026-11-30.md`.
 - row 20 (body-level effect diagnostics over interface copies) is unchanged.
+- the per-file unit arm got the keep rule only. It has no claim-time reload,
+  so hazard 2 does not apply to it today; it also has no `aspect-advice`
+  refusal and no weave guard, so if that arm ever gains a reload of
+  interface-only rows, the weave would be dropped there exactly as on the
+  shard arm.
