@@ -25,6 +25,15 @@ int main(void) { puts("SKIP: rt_float_slab_selfcheck is POSIX-only; no Windows b
  *   6. threads box concurrently without sharing a slot or losing a count;
  *   7. a fork child sees inherited boxes, can box and release, and the
  *      registry freeze leaves slab membership intact; the parent is unchanged.
+ *   8. producer/consumer: one thread boxes 8M floats, another releases them.
+ *      Released slots must come back to the boxing thread (the slab stays
+ *      within 2 extra chunks; without a shared return path it grew 30);
+ *   9. thread exit: 20000 short-lived threads each release 1000 boxes made by
+ *      the main thread, then 30000 threads each box and release one float.
+ *      An exiting thread hands back its free list and the rest of its block.
+ *  10. shared-stack stress: 8 threads (2 under a sanitizer) each box 300 floats, verify them and
+ *      release them, 3000 times, so batches cross threads constantly. A slot
+ *      handed to two threads at once would show as a misread value.
  *
  * Build + run (from the repo root; `small` re-runs 1, 2 and 6 with a 2-chunk
  * directory so the malloc+registry fallback is exercised):
@@ -37,6 +46,7 @@ int main(void) { puts("SKIP: rt_float_slab_selfcheck is POSIX-only; no Windows b
 #include "../runtime_native.c"
 #include <assert.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <sys/wait.h>
 
@@ -280,6 +290,148 @@ static void check_fork(void) {
     check(rt_value_is_float(keep) && rt_value_as_float(keep) == 11.5, "parent box survives fork");
 }
 
+#if defined(RT_CORE_FLOAT_SLAB_CHUNK_BYTES)
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
+#define SLAB_SELFCHECK_SCALE 20 /* sanitizer builds run the same paths on fewer objects */
+#endif
+#endif
+#ifndef SLAB_SELFCHECK_SCALE
+#define SLAB_SELFCHECK_SCALE 1
+#endif
+#define HANDOFF_COUNT (8000000 / SLAB_SELFCHECK_SCALE)
+#define HANDOFF_RING 4096
+#define EXIT_ROUNDS (20000 / SLAB_SELFCHECK_SCALE)
+#define EXIT_BATCH 1000
+#define EXIT_SOLO_THREADS (30000 / SLAB_SELFCHECK_SCALE)
+
+static _Atomic int64_t handoff_ring[HANDOFF_RING];
+static atomic_size_t handoff_head;
+static atomic_size_t handoff_tail;
+static atomic_int handoff_bad;
+
+static void* handoff_consumer(void* arg) {
+    (void)arg;
+    int bad = 0;
+    for (size_t n = 0; n < HANDOFF_COUNT; n++) {
+        while (atomic_load_explicit(&handoff_head, memory_order_acquire) == n) sched_yield();
+        int64_t v = atomic_load_explicit(&handoff_ring[n % HANDOFF_RING], memory_order_relaxed);
+        if (rt_value_as_float(v) != (double)n || !rt_rc_share(v) || !rt_rc_release(v)) bad++;
+        atomic_store_explicit(&handoff_tail, n + 1, memory_order_release);
+    }
+    atomic_fetch_add(&handoff_bad, bad);
+    return NULL;
+}
+
+static void check_producer_consumer(void) {
+    int64_t count_before = rt_heap_registry_count();
+    size_t chunks_before = atomic_load(&core_float_slab_chunk_count);
+    pthread_t consumer;
+    assert(pthread_create(&consumer, NULL, handoff_consumer, NULL) == 0);
+    for (size_t n = 0; n < HANDOFF_COUNT; n++) {
+        while (n - atomic_load_explicit(&handoff_tail, memory_order_acquire) >= HANDOFF_RING) sched_yield();
+        atomic_store_explicit(&handoff_ring[n % HANDOFF_RING], rt_value_float((double)n), memory_order_relaxed);
+        atomic_store_explicit(&handoff_head, n + 1, memory_order_release);
+    }
+    pthread_join(consumer, NULL);
+    size_t grown = atomic_load(&core_float_slab_chunk_count) - chunks_before;
+    printf("producer/consumer: %d boxes released on another thread, slab grew %zu chunk(s)\n",
+        HANDOFF_COUNT, grown);
+    check(atomic_load(&handoff_bad) == 0, "consumer reads and releases every box");
+    check(rt_heap_registry_count() == count_before, "producer/consumer leaves no live object");
+    check(grown <= 2, "slots released on another thread return to the boxing thread");
+}
+
+static int64_t exit_batch[EXIT_BATCH];
+
+static void* exit_release_main(void* arg) {
+    (void)arg;
+    intptr_t bad = 0;
+    for (int i = 0; i < EXIT_BATCH; i++) {
+        if (!rt_rc_share(exit_batch[i]) || !rt_rc_release(exit_batch[i])) bad++;
+    }
+    return (void*)bad;
+}
+
+static void* exit_solo_main(void* arg) {
+    int64_t v = rt_value_float((double)(uintptr_t)arg);
+    intptr_t bad = rt_value_as_float(v) != (double)(uintptr_t)arg || !rt_rc_share(v) || !rt_rc_release(v);
+    return (void*)bad;
+}
+
+static void check_thread_exit(void) {
+    int64_t count_before = rt_heap_registry_count();
+    size_t chunks_before = atomic_load(&core_float_slab_chunk_count);
+    intptr_t bad = 0;
+    for (int round = 0; round < EXIT_ROUNDS; round++) {
+        for (int i = 0; i < EXIT_BATCH; i++) exit_batch[i] = rt_value_float((double)(round + i));
+        pthread_t t;
+        void* result = NULL;
+        assert(pthread_create(&t, NULL, exit_release_main, NULL) == 0);
+        pthread_join(t, &result);
+        bad += (intptr_t)result;
+    }
+    size_t grown = atomic_load(&core_float_slab_chunk_count) - chunks_before;
+    printf("thread exit: %d threads released %d boxes each, slab grew %zu chunk(s)\n",
+        EXIT_ROUNDS, EXIT_BATCH, grown);
+    check(grown <= 2, "an exiting thread hands its free list back");
+    chunks_before = atomic_load(&core_float_slab_chunk_count);
+    for (int i = 0; i < EXIT_SOLO_THREADS; i++) {
+        pthread_t t;
+        void* result = NULL;
+        assert(pthread_create(&t, NULL, exit_solo_main, (void*)(uintptr_t)(i + 1)) == 0);
+        pthread_join(t, &result);
+        bad += (intptr_t)result;
+    }
+    grown = atomic_load(&core_float_slab_chunk_count) - chunks_before;
+    printf("thread exit: %d threads boxed and released one float each, slab grew %zu chunk(s)\n",
+        EXIT_SOLO_THREADS, grown);
+    check(grown <= 2, "an exiting thread hands the rest of its block back");
+    check(bad == 0, "short-lived threads box and release correctly");
+    check(rt_heap_registry_count() == count_before, "thread-exit rounds leave no live object");
+}
+
+/* rt_rc_share/release spin on the one heap lifecycle lock; eight threads
+ * convoy there for minutes under a sanitizer, so those builds use two. */
+#define CHURN_ROUNDS (3000 / SLAB_SELFCHECK_SCALE)
+#define CHURN_THREADS (SLAB_SELFCHECK_SCALE == 1 ? THREADS : 2)
+#define CHURN_BATCH 300
+
+static void* churn_main(void* arg) {
+    uint64_t salt = (uint64_t)(uintptr_t)arg;
+    int64_t held[CHURN_BATCH];
+    intptr_t bad = 0;
+    for (uint64_t round = 0; round < CHURN_ROUNDS; round++) {
+        for (uint64_t i = 0; i < CHURN_BATCH; i++) held[i] = rt_value_float(value_for(salt, round * CHURN_BATCH + i));
+        for (uint64_t i = 0; i < CHURN_BATCH; i++) {
+            if (bits_of(rt_value_as_float(held[i])) != bits_of(value_for(salt, round * CHURN_BATCH + i))) bad++;
+        }
+        for (uint64_t i = 0; i < CHURN_BATCH; i++) {
+            if (!rt_rc_share(held[i]) || !rt_rc_release(held[i])) bad++;
+        }
+    }
+    return (void*)bad;
+}
+
+static void check_shared_stack_churn(void) {
+    int64_t count_before = rt_heap_registry_count();
+    size_t chunks_before = atomic_load(&core_float_slab_chunk_count);
+    pthread_t threads[CHURN_THREADS];
+    intptr_t bad = 0;
+    for (int t = 0; t < CHURN_THREADS; t++) {
+        assert(pthread_create(&threads[t], NULL, churn_main, (void*)(uintptr_t)(t + 20)) == 0);
+    }
+    for (int t = 0; t < CHURN_THREADS; t++) {
+        void* result = NULL;
+        pthread_join(threads[t], &result);
+        bad += (intptr_t)result;
+    }
+    check(bad == 0, "no slot is handed to two threads while batches cross threads");
+    check(rt_heap_registry_count() == count_before, "churn leaves no live object");
+    check(atomic_load(&core_float_slab_chunk_count) - chunks_before <= 2, "churn does not grow the slab");
+}
+#endif
+
 int main(int argc, char** argv) {
     int small = argc > 1 && strcmp(argv[1], "small") == 0;
     check_bounded_and_counted();
@@ -296,6 +448,13 @@ int main(int argc, char** argv) {
     }
     check_threads();
     if (!small) check_fork();
+#if defined(RT_CORE_FLOAT_SLAB_CHUNK_BYTES)
+    if (!small) {
+        check_producer_consumer();
+        check_thread_exit();
+        check_shared_stack_churn();
+    }
+#endif
     if (failures) {
         printf("rt_float_slab_selfcheck: %d failure(s)\n", failures);
         return 1;
