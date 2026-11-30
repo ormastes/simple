@@ -71,4 +71,9 @@ Focused SSpec covers complete per-variant evidence, order determinism, receipt
 role/subject/freshness failures, current policy denials including a non-selected
 variant, publisher self-approval refusal, immutable conflict, exact-byte replay,
 catalog-base omission and separately authorized location changes. Execution
-evidence is reported separately; source presence is not an admission/runtime PASS.
+evidence includes a native Windows diagnostic from overlay `937c84ed34f`,
+binary SHA-256
+`2ddbdefc9c7ad875ddfc5aeba4ef794255c1d9afb1cb7e0f97a99b0056c1bfb5`.
+It passed all nine admission scenarios using the SSpec fixture inputs and
+native assertions. The SSpec runner, durable writer and live admission still
+have separate verification requirements.
