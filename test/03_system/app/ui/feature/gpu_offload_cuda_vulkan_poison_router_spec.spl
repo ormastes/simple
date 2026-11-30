@@ -23,6 +23,7 @@ use std.gc_async_mut.gpu.engine2d.engine.{Engine2D, engine2d_vulkan_font_evidenc
 use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend, probe_cuda_vulkan_2d}
 use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan.{VulkanBackend}
+use std.gc_async_mut.gpu.engine2d.backend.{engine2d_readback_with_identity}
 use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_PROGRAM_VERSION}
 use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch, FontRenderQuad}
 
@@ -145,6 +146,28 @@ describe "Engine2D cuda_vulkan poison guard and primitive router":
         expect(rb.pixels[63]).to_equal(0xffabcdefu32)  # oracle: pre-poison content survives on the fallback surface
         engine.shutdown()
         expect(engine.cuda_vulkan_backend.is_none()).to_equal(true)  # oracle: shutdown releases the hybrid interop handles after a poison
+
+    it "poisons the hybrid frame on a fence timeout or a host-fallback Vulkan view":
+        step("Inject a timed-out fence wait into the hybrid fence classifier")
+        # @req REQ-2D-OFFLOAD-006
+        var cv = CudaVulkanBackend.create()
+        expect(cv._note_fence_wait(true, "spec-fence-ok")).to_equal(true)
+        expect(cv.frame_poisoned).to_equal(false)
+        expect(cv._note_fence_wait(false, "spec-fence")).to_equal(false)  # oracle: a timed-out fence never publishes the frame
+        expect(cv.frame_poisoned).to_equal(true)
+        expect(cv.poison_reason).to_contain("fence-timeout")
+        expect(cv.read_pixels_with_source().source).to_equal("completion_unknown")
+        print "[lane] injected fence timeout: exercised, source=completion_unknown"
+
+        step("A Vulkan view that fell back to host mutation cannot attest the shared buffer")
+        var cv_host = CudaVulkanBackend.create()
+        cv_host.vk.mark_cpu_fallback("spec-host-fallback")
+        val rb = cv_host._contract_readback(engine2d_readback_with_identity([1u32, 2u32], "cpu_fallback", 0, 0))
+        print "[lane] injected host-fallback view: exercised, source=" + rb.source
+        expect(rb.source).to_equal("completion_unknown")  # oracle: never partial pixels labelled cpu_fallback
+        expect(rb.pixels.len()).to_equal(0)
+        expect(cv_host.frame_poisoned).to_equal(true)
+        expect(cv_host.read_pixels().len()).to_equal(0)
 
     it "counts per-frame Vulkan/CUDA ownership handoffs":
         step("Latch the per-frame handoff counter on an idle hybrid backend")
