@@ -23,6 +23,7 @@ the upload at all.
 
 use std.spec.*
 use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_native_readback_opt_in}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan.{
     vulkan_font_pack_full_count, vulkan_font_pack_incremental_count, vulkan_font_pack_reset}
@@ -73,10 +74,25 @@ describe "typed vulkan upload default":
         e.finalize_compute_frame_no_readback()
         val packs = vulkan_font_pack_full_count() + vulkan_font_pack_incremental_count()
         val mode = vulkan_font_upload_last_mode()
+        # The typed lane parks the atlas and copies it at submit; a copy that
+        # declines there draws NO text while mode/packs still look right, so
+        # the glyphs themselves must be on the surface.
+        val px = e.read_pixels_with_source().pixels
         e.shutdown()
+        var inked = 0
+        for p in px:
+            if p != 0xFFFFFFFFu32:
+                inked = inked + 1
+        expect(inked > 0).to_equal(true)
         if font_bytes_forced():
             expect(mode).to_equal("bytes")
             expect(packs > 0).to_equal(true)
         else:
             expect(mode).to_equal("u32")
             expect(packs).to_equal(0)
+
+    it "reads the surface back with the native bulk unpack unless loop is forced":
+        # The interpreted readback unpack was ~3.7 s of each 6.4 s warm vulkan
+        # frame on web_catalog/html.html 900x760 (684,000 px per readback).
+        val forced = (env_get("SIMPLE_VK_READBACK") ?? "") == "loop"
+        expect(vulkan_sffi_native_readback_opt_in()).to_equal(not forced)

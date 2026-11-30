@@ -129,3 +129,24 @@ of a comparison use the same font at the same size.
   (`draw_text_bg(..., 16)`), Draw IR text with no advances at CSS sizes >= 14
   when no TTF is loaded. Vector-face rows at 1x (Draw IR, clip parity) are
   neither 300 dpi nor scale-1 bitmap; that reading needs an owner call.
+
+## Typed upload + native readback are the default (2026-11-30)
+
+- Font-atlas and image uploads go through `rt_vulkan_copy_to_buffer_u32`, and
+  the surface readback goes through `rt_vulkan_readback_u32_array`, by default.
+  A/B controls: `SIMPLE_VK_FONT_UPLOAD=bytes`, `SIMPLE_VK_IMAGE_UPLOAD=bytes`,
+  `SIMPLE_VK_READBACK=loop`. The RECT upload is still opt-in (`=u32`).
+- Measured on web_catalog/html.html at 900x760, interim seed `f43f68c218e`, interpreter:
+  - warm vulkan p50 went from 7428 ms to 2645 ms;
+  - the cold frame went from about 35 s to about 10.5 s;
+  - the frame is byte-identical.
+- Trap: the full font-atlas repacks (5.5 s each) were all in the COLD frame.
+  About 3.7 s of each warm frame was the interpreted readback unpack, which no
+  `SIMPLE_VK_TIMING` bucket covers. Do not attribute a warm-frame gap to the
+  vk-timing table alone.
+- Trap: `vkCreateDevice` intermittently fails with INITIALIZATION_FAILED on the
+  GB10 host, and the run then silently falls back to software. Grep every leg's
+  log and discard the leg if it did.
+- Next bucket: warm vulkan is still about 1 s over cpu_simd (1.6 s).
+  `font_composite` (about 430 ms per frame, mostly `font_packed_params`) and
+  `image_composite` (about 315 ms per frame, mostly `image_source_alloc`) lead.
