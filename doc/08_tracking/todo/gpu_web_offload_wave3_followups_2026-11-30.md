@@ -45,10 +45,42 @@ Files: `src/lib/gc_async_mut/ui/gui_content_renderer.spl`,
   vulkan consumer frame `device_readback`, 0 px vs software. One 152x84 window,
   vulkan,cuda seed, nvidia ICD: software 1636 ms, vulkan 198 ms (both include
   engine creation); full 240x180 compositor frame on vulkan 1398 ms.
+- DONE 2026-11-30 (work/gpu-w5-guiperf-20261130): per-window engine reuse.
+  `GuiContentEngineCache` (`gui_content_renderer.spl`, field
+  `HostCompositor.gui_content_engines`) keeps one Engine2D per GPU-rendered GUI
+  window keyed by (window, size, backend), released on close/detach, resize,
+  backend change, a failed frame and `close_gpu_surface`. It shares
+  `_gui_render_content_on_engine` with the one-shot producer (same ordered
+  executor), rather than `GuiRetainedRenderSession`. That session creates its
+  engine with the non-strict `create_with_backend` and hardcodes `[]`
+  images. CPU
+  lanes never enter the cache. Spec: `test/03_system/gui/gui_content_retained_engine_spec.spl`
+  (red: created=4, handles 4/36/48/60; green: created=1, handle constant).
+  Seed sha256 8bbad247f3b46666 (63259176 B), nvidia ICD, 152x84 window:
+  - Window, vulkan, frames 2..50 (`simple run` probe):
+    - Median 36 -> 2 ms, p95 530 -> 3 ms, mean 144.8 -> 2.6 ms. Before,
+      device creation spiked frames to 597 ms.
+    - RSS over 50 frames: +3262 MB -> +27 MB.
+    - The device handle changed every frame before (19/80/135/...). It is
+      constant after.
+  - Full 240x180 compositor frame, vulkan: steady mean 776 -> 689 ms
+    (30 frames each). The after run at 50 frames has median 692 ms, and RSS
+    goes 1,599,832 -> 1,580,068 kB, so it is flat. The before run was also
+    flat over 30 frames. The absolute RSS offset between runs is within
+    run-to-run noise (about 85 MB between identical runs), so it is not
+    attributed. Software is unchanged: 4894 -> 4841 ms.
+  - A software-window probe also grows about 26 MB per frame, both before
+    and after. That growth is not on the GPU path and is not yet triaged.
+- Open (review of the retained cache, 2026-11-30; not fixed in this lane):
+  - A minimised GUI window keeps its retained engine; no frames are drawn
+    while it is minimised, and the engine is freed only on close, resize,
+    backend change or failure.
+  - `prepare_gpu_surface_replacement` does not release GUI content engines.
+    A surface/provider replacement keeps the per-window devices from before.
+  - `close_gpu_surface` returns `false` before `release_gui_content_engines()`
+    when `frame_ack_pending` is set, so a teardown attempted mid-ack keeps
+    the engines until a later successful close.
 - Open:
-  - `gui_session_content_frame_on_backend` creates and shuts down one Engine2D
-    (a Vulkan device on the GPU lane) per window per frame. Reuse a per-window
-    `GuiRetainedRenderSession` keyed by (window, size, backend).
   - The SimpleOS compositor (`src/os/compositor/compositor.spl`) and desktop
     shell (`shell_runtime_methods.spl runtime_content_frames`) still use the
     CPU `gui_session_content_frame`. In-guest Engine2D has no GPU selection:
@@ -140,6 +172,46 @@ File: `tools/electron-shell/html_layout_compare_app.js`.
   - Each spec fails on a not-exercised requested lane or a regression beyond
     the recorded baseline.
   - The IDE launch is documented in the feature wiki.
+- PARTIAL 2026-11-30 (work/gpu-w5-guiperf-20261130). The specs are
+  `test/05_perf/{gui/gpu_offload_gui_perf_spec,graphics_2d/gpu_offload_2d_perf_spec,browser/gpu_offload_web_perf_spec}.spl`,
+  with the helper `test/helpers/gpu_offload_perf_ratchet.spl` and the budgets
+  in `test/05_perf/gui/gpu_offload_perf_budgets.sdn`.
+  - Met: each lane has its own spec. Each spec is started by
+    `bin/simple test <file>` or by the VS Code "Simple Tests" explorer, which
+    runs `simple test <file>` from the workspace folder. Each spec checks
+    0 px parity and `device_readback` on every steady-state frame. A
+    regression beyond the permille ratchet fails the spec, and a missing
+    budget row fails closed. The IDE launch is documented in
+    `doc/00_llm_process/feature_expert/ui_gui/skill.md`.
+  - Unmet, p50/p95: the specs print the steady-state median (p50) only. With
+    3-5 frames, a p95 would not be meaningful.
+  - Unmet, not-exercised lanes: these print `not exercised` and do not fail.
+    No way to declare a requested lane exists yet (a lane is selected by
+    probe).
+  - Met after the rebase onto `a6264450956`: web runs the `vulkan`, `cuda`
+    and `cuda_vulkan` lanes, all with `device_readback` and 0 px. An earlier
+    draft hardcoded web cuda as `not exercised` without running it; that was
+    wrong.
+  - Engine-keyed budgets: rows are `<lane>_permille` (interpreter,
+    `simple test`) and `<lane>_jit_permille` (JIT,
+    `SIMPLE_JIT_SPEC_ENTRY=1 simple run <spec>`). Under the JIT, the small
+    2D and web scenes are at or above software (2D vulkan 1470, cuda 3084,
+    cuda_vulkan 1223; web vulkan 978, cuda 1860, cuda_vulkan 899 per mille).
+    Only GUI vulkan wins, at 278. `cuda_vulkan` has JIT rows only, because
+    the interpreter cannot initialise it.
+  - Unmet, CUDA GUI: the `cuda` and `cuda_vulkan` GUI lanes are not
+    ratcheted because of a parity defect; see
+    `doc/08_tracking/bug/cuda_gui_content_parity_7764px_2026-11-30.md`
+    and `test/05_perf/gui/gpu_offload_gui_cuda_parity_spec.spl`
+    (`@tag:in-development`, RED).
+  - Unmet, in-development skip: the deployed seed runner recognises the tag.
+    It prints `IN-DEVELOPMENT EXPLICIT ...`, but it treats every file under a
+    directory target as explicit, so `simple test test/05_perf/gui/` still
+    reports that file as failed. `in_development_explicitly_targeted` says a
+    directory target must get the neutralised (skip) semantics. Neutralisation
+    has not been observed outside a whole-suite run.
+  - Unmet, Simple IDE: no test-run action was found in the Simple IDE
+    (`src/app/editor`, `src/app/ide`). Only the VS Code extension runs specs.
 
 ## 7. Carbon research
 
@@ -220,3 +292,19 @@ seed: every cuda row `exercised=false source=cpu_fallback` (~13-24 s/page), whil
 exercises cuda with `device_readback`. Its fallback pixels also differ from the engine2d
 software oracle (6595-29123 px), so the CUDA web fallback is not the engine2d CPU path.
 **Acceptance:** cuda web rows report `device_readback` with 0 mismatches.
+**Update 2026-11-30 (after #13132/#13114/#13136, tree `a6264450956`):** on the 320x200
+perf page, `cuda` and `cuda_vulkan` render `device_readback` with 0 px on both
+`simple_web_render_html_to_readback_with_engine2d_backend` and the compare app's
+`simple_web_layout_render_html_readback_engine2d_result_with_images`. They are ratcheted
+in `test/05_perf/browser/gpu_offload_web_perf_spec.spl`. The compare-suite rows above have
+not been re-run in this lane.
+
+## CUDA GUI content is 7764 px off the oracle while reporting success (found 2026-11-30)
+
+**Evidence:** the 152x84 settings-form GUI scene renders on `cuda` with `device_readback` and
+no fallback reason, but 7764 of 12768 px differ from software. This happens on the one-shot
+producer and on the retained engine; Vulkan is 0 px. A `SIMPLE_GUI_BACKEND=cuda` compositor
+therefore shows wrong pixels and reports a clean frame. **Bug:**
+`doc/08_tracking/bug/cuda_gui_content_parity_7764px_2026-11-30.md`. **Acceptance:**
+`test/05_perf/gui/gpu_offload_gui_cuda_parity_spec.spl` (in-development) is green. Then cuda
+joins the GUI perf ratchet.
