@@ -183,12 +183,30 @@ File: `tools/electron-shell/html_layout_compare_app.js`.
     fds.
   - So far the refusals happen only for children of the interpreted spec
     process under `test`.
-  - The spec excuses ANY `[engine2d] backend <b> unavailable` reason, so a run
+  - The spec excuses ANY `[engine2d] backend <b> unavailable` reason (in the
+    measured run; a probe refusal must also be the lane's only FAIL), so a run
     can pass with a GPU lane not compared. It always prints `not exercised in
     this run (<reason>)` when that happens.
   - There is no Simple-side CUDA retry pattern to mirror; the vkCreateDevice
     retry lives in the Rust seed. Some failures persist for the whole
     process, so no retry was added.
+- DONE 2026-12-01 (work/gpu-w6-chromefix-20261201), review holes of #13149:
+  - Probe lanes: `compare_probe_lane_verdict` drops a GPU lane only when
+    `[engine2d] backend <b> unavailable` was printed AND every FAIL is that
+    lane's own `requested but not exercised` row. A GPU-vs-oracle mismatch or
+    a silent cpu fallback in the probe now FAILs the spec (was: lane dropped,
+    spec passed on software only).
+  - `--chrome-baseline` with 0 Chrome frames compared now FAILs unless the
+    run passes `--chrome-optional` (no caller passes it today). The spec
+    prints `[chrome-ev-anim] VERDICT <suite> chrome: <n> frame(s) compared`
+    or `... not exercised (<reason>)` for every suite.
+  - The near12 baseline reader fails on a duplicate key (was last-wins).
+  - Engine2D prints the refusal line once per (backend, reason) per process
+    (bounded at 64 keys), not every frame on a demoted lane. The web fast
+    path still recreates a demoted engine every frame on purpose, so a
+    recovered device is picked up.
+  - Still open: Electron is not installed on this aarch64 host, so the Chrome
+    half was verified only as `not exercised`.
 - OPEN: the first Vulkan dpr4 frame once differed from the oracle by 96 px.
   See `doc/08_tracking/bug/vulkan_first_frame_96px_parity_flake_2026-12-01.md`.
 - Spec:
