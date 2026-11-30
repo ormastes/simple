@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 13 | 13 | 0 | 0 |
+| 11 | 11 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -20,7 +20,7 @@ A compiler collection site that the config selected does not use its builtin
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/data/collection_site_alt_v1_spec.spl` |
-| Updated | 2026-11-28 |
+| Updated | 2026-11-30 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -35,7 +35,7 @@ are compiler authors who convert a Dict field to a site and need to know what
 the handle API promises, and operators who want to know what a selected
 algorithm changes. This spec states that a selected map answers has, get, set,
 remove and len exactly like a builtin Dict on every algorithm, that the
-algorithm is fixed when the map is opened, that clear and copy behave as the
+algorithm is fixed when the map is opened, that clear and pool promotion behave as the
 sites rely on, and that maps never share entries.
 Category: Infrastructure.
 ## Operator workflow
@@ -381,103 +381,51 @@ collection_site_select_clear_v1()
 
 </details>
 
-### copying a map
+### publishing the pools from a transient scope
 
-#### copies the entries and the algorithm of the source for every algorithm
+#### promotes every pool inside a paused scope and refuses outside one
 
-- {token}: a new handle with the same entries and algorithm
-   - Expected: copy != source is true
-   - Expected: site_alt_i64_bool_algorithm_v1(copy) equals `token`
-   - Expected: site_alt_i64_bool_len_v1(copy) equals `2)  # oracle: both source entries were copied`
-   - Expected: site_alt_i64_bool_has_v1(copy, 1) is true
-   - Expected: site_alt_i64_bool_has_v1(copy, 2) is true
-
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 14 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-# @req REQ-COLLALT-05
-for token in ALGORITHMS:
-    select_only(token)
-    val source = site_alt_i64_bool_open_v1(SITE)
-    site_alt_i64_bool_set_v1(source, 1, true)
-    site_alt_i64_bool_set_v1(source, 2, false)
-    val copy = site_alt_i64_bool_copy_v1(source)
-    step("{token}: a new handle with the same entries and algorithm")
-    expect(copy != source).to_equal(true)  # oracle: the copy is a map of its own
-    expect(site_alt_i64_bool_algorithm_v1(copy)).to_equal(token)
-    expect(site_alt_i64_bool_len_v1(copy)).to_equal(2)  # oracle: both source entries were copied
-    expect(site_alt_i64_bool_has_v1(copy, 1)).to_equal(true)
-    expect(site_alt_i64_bool_has_v1(copy, 2)).to_equal(true)  # oracle: a false value is a copied entry too
-collection_site_select_clear_v1()
-```
-
-</details>
-
-#### is independent of its source in both directions
-
-- Adding to the copy leaves the source alone
-   - Expected: site_alt_i64_bool_has_v1(source, 2) is false
-   - Expected: site_alt_i64_bool_len_v1(source) equals `1)  # oracle: the source still holds only key 1`
-- Adding to the source and clearing it leave the copy alone
-   - Expected: site_alt_i64_bool_len_v1(copy) equals `2)  # oracle: keys 1 and 2 of the copy`
-   - Expected: site_alt_i64_bool_has_v1(copy, 1) is true
-   - Expected: site_alt_i64_bool_has_v1(copy, 3) is false
+- Outside a scope there is nothing to publish into: promotion fails closed
+   - Expected: site_alt_pools_promote_v1() is false
+- Write inside a scope, pause it and promote, as the MIR scoped lowering does
+   - Expected: transient_scope_begin() is true
+   - Expected: transient_scope_pause() is true
+   - Expected: transient_scope_end() is true
+   - Expected: promoted is true
+- After the scope ends every map still answers
+   - Expected: site_alt_i64_bool_has_v1(ib, 7) is true
+   - Expected: bool_text(site_alt_text_bool_get_v1(tb, "k")) equals `true`
+   - Expected: text_text_of(site_alt_text_text_get_v1(tt, "k")) equals `v`
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 16 lines folded for reproduction.
+Runnable source: 22 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-COLLALT-05
 select_only("hash")
-val source = site_alt_i64_bool_open_v1(SITE)
-site_alt_i64_bool_set_v1(source, 1, true)
-val copy = site_alt_i64_bool_copy_v1(source)
-step("Adding to the copy leaves the source alone")
-site_alt_i64_bool_set_v1(copy, 2, true)
-expect(site_alt_i64_bool_has_v1(source, 2)).to_equal(false)
-expect(site_alt_i64_bool_len_v1(source)).to_equal(1)  # oracle: the source still holds only key 1
-step("Adding to the source and clearing it leave the copy alone")
-site_alt_i64_bool_set_v1(source, 3, true)
-site_alt_i64_bool_clear_v1(source)
-expect(site_alt_i64_bool_len_v1(copy)).to_equal(2)  # oracle: keys 1 and 2 of the copy
-expect(site_alt_i64_bool_has_v1(copy, 1)).to_equal(true)
-expect(site_alt_i64_bool_has_v1(copy, 3)).to_equal(false)
-collection_site_select_clear_v1()
-```
-
-</details>
-
-#### copies an empty map and keeps the source algorithm after the selection changed
-
-- Move the selection, then copy the open source
-   - Expected: site_alt_i64_bool_len_v1(copy) equals `0)  # oracle: the source had no entry`
-   - Expected: site_alt_i64_bool_algorithm_v1(copy) equals `ordered`
-
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 9 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-# @req REQ-COLLALT-05
-select_only("ordered")
-val source = site_alt_i64_bool_open_v1(SITE)
-step("Move the selection, then copy the open source")
-select_only("linear")
-val copy = site_alt_i64_bool_copy_v1(source)
-expect(site_alt_i64_bool_len_v1(copy)).to_equal(0)  # oracle: the source had no entry
-expect(site_alt_i64_bool_algorithm_v1(copy)).to_equal("ordered")
+val ib = site_alt_i64_bool_open_v1(SITE)
+val tb = site_alt_text_bool_open_v1(SITE)
+val tt = site_alt_text_text_open_v1(SITE)
+step("Outside a scope there is nothing to publish into: promotion fails closed")
+expect(site_alt_pools_promote_v1()).to_equal(false)
+step("Write inside a scope, pause it and promote, as the MIR scoped lowering does")
+expect(transient_scope_begin()).to_equal(true)
+site_alt_i64_bool_clear_v1(ib)
+site_alt_i64_bool_set_v1(ib, 7, true)
+site_alt_text_bool_set_v1(tb, "k", true)
+site_alt_text_text_set_v1(tt, "k", "v")
+expect(transient_scope_pause()).to_equal(true)
+val promoted = site_alt_pools_promote_v1()
+expect(transient_scope_end()).to_equal(true)
+expect(promoted).to_equal(true)
+step("After the scope ends every map still answers")
+expect(site_alt_i64_bool_has_v1(ib, 7)).to_equal(true)
+expect(bool_text(site_alt_text_bool_get_v1(tb, "k"))).to_equal("true")
+expect(text_text_of(site_alt_text_text_get_v1(tt, "k"))).to_equal("v")
 collection_site_select_clear_v1()
 ```
 
@@ -538,8 +486,8 @@ collection_site_select_clear_v1()
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 13 |
-| Active scenarios | 13 |
+| Total scenarios | 11 |
+| Active scenarios | 11 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -563,15 +511,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `14165889c651a58a1752337359b21dbce9d9a4aed82b9abaed26a562de724f2e`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `956096b0db799c5f8bab82ef040c498cac4f7c9b851869de36f6c3f9f3614f6d`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `14165889c651a58a1752337359b21dbce9d9a4aed82b9abaed26a562de724f2e`.
+Source SHA-256: `956096b0db799c5f8bab82ef040c498cac4f7c9b851869de36f6c3f9f3614f6d`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `14165889c651a58a1752337359b21dbce9d9a4aed82b9abaed26a562de724f2e`  
+Source SHA-256: `956096b0db799c5f8bab82ef040c498cac4f7c9b851869de36f6c3f9f3614f6d`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **92/100**; effective score: **92/100**; blockers: **0**.
 
@@ -586,16 +534,16 @@ findings: 5 blockers: 0
 01_unit/compiler/data/collection_site_alt_v1_spec.spl:1:1: advice SSDOC-MNT-007 [maintainability] (-10): research, plan, architecture, or design metadata links are incomplete
   why: Reviewers need selected lifecycle evidence, not inferred project state.
   improve: Link the selected lifecycle artifacts or configure a reasoned scope suppression.
-01_unit/compiler/data/collection_site_alt_v1_spec.spl:230:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'returns -1 from every pool and creates nothing' has no retained capture or evidence
+01_unit/compiler/data/collection_site_alt_v1_spec.spl:231:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'returns -1 from every pool and creates nothing' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/compiler/data/collection_site_alt_v1_spec.spl:250:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'returns -1 for every site once the registry is cleared' has no retained capture or evidence
+01_unit/compiler/data/collection_site_alt_v1_spec.spl:251:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'returns -1 for every site once the registry is cleared' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/compiler/data/collection_site_alt_v1_spec.spl:259:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'matches the Dict for i64 keys and bool values on linear, hash and ordered' has no retained capture or evidence
+01_unit/compiler/data/collection_site_alt_v1_spec.spl:260:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'matches the Dict for i64 keys and bool values on linear, hash and ordered' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-doc/06_spec/01_unit/compiler/data/collection_site_alt_v1_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: scope, assumptions/preconditions, evidence
+doc/06_spec/01_unit/compiler/data/collection_site_alt_v1_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: assumptions/preconditions, evidence
   why: A test dump is not a complete professional specification manual.
   improve: Author the missing facts in SSpec and regenerate through canonical SPipe docgen.
 <!-- sspec-maintain:scorecard:end -->

@@ -20,7 +20,7 @@ MIR lowering remembers which symbols are `extern fn` declarations in
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/mir/mir_extern_fn_symbols_site_spec.spl` |
-| Updated | 2026-11-29 |
+| Updated | 2026-11-30 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -39,8 +39,8 @@ Select the table with a rule for
 file named by SIMPLE_COLLECTION_POLICY_SDN; unset keeps the builtin Dict.
 ## Compatibility and limitations
 Interpreter lane. The fixture is two extern declarations, one caller of both
-and one ordinary function it also calls (so the table answers yes and no); it
-does not show the JIT copy of a lowering context, which needs a JIT session.
+and one ordinary function it also calls (so the table answers yes and no). The
+JIT never writes the table, so a JIT lowering context keeps its own handle.
 ## Verification guidance and troubleshooting
 MIR text that differs between "off" and a selected algorithm means one use site
 of the table reads the Dict while another writes the alternative map: every
@@ -177,15 +177,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `bb4d4af5ea2489dde7e80f6dc4c3be42b426b4b23948799557d97124e6b7f5b3`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `d1939d6462a944b4fe148263cb10a7670bf4eb98e659e956bbc463fda36fea23`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `bb4d4af5ea2489dde7e80f6dc4c3be42b426b4b23948799557d97124e6b7f5b3`.
+Source SHA-256: `d1939d6462a944b4fe148263cb10a7670bf4eb98e659e956bbc463fda36fea23`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `bb4d4af5ea2489dde7e80f6dc4c3be42b426b4b23948799557d97124e6b7f5b3`  
+Source SHA-256: `d1939d6462a944b4fe148263cb10a7670bf4eb98e659e956bbc463fda36fea23`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **92/100**; effective score: **92/100**; blockers: **0**.
 
