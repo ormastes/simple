@@ -4,7 +4,8 @@ set -eu
 # Expanded Cross-Language Benchmark Suite Runner
 # Covers 17 workloads across Simple (native + SMF mmap + optional interp),
 # C, Rust, Go, Node.js, Bun, Python, and Java (Java 8 .class generator + javac if present).
-# Unavailable toolchains are skipped honestly as `unavailable`.
+# Unavailable toolchains are skipped honestly as `unavailable`, except the C
+# peer: a missing clang or a gcc-kind CC aborts the run (exit 2).
 #
 # Usage:
 #   sh test/05_perf/cross_language_suite/run_suite.shs [options]
@@ -20,7 +21,7 @@ set -eu
 #   --help             show this help
 
 usage() {
-    sed -n '9,21p' "$0"
+    sed -n '10,22p' "$0"
 }
 
 RUNS=3
@@ -76,9 +77,28 @@ if [ -z "$SIMPLE_BIN" ]; then
     done
 fi
 
-CC_BIN=${CC:-$(tool_path clang)}
-[ -n "$CC_BIN" ] || CC_BIN=$(tool_path gcc)
-[ -n "$CC_BIN" ] || CC_BIN=$(tool_path cc)
+# C peer and any runtime build use the pinned LLVM toolchain; GCC is refused
+# (CLAUDE.md "Never use GCC"). The kind comes from `--version`, not the name,
+# because `cc` is often gcc.
+if [ -z "${CC:-}" ] && [ -f "$ROOT/scripts/setup/llvm-toolchain-env.shs" ]; then
+    . "$ROOT/scripts/setup/llvm-toolchain-env.shs" >/dev/null 2>&1 || :
+fi
+CC_BIN=$(tool_path "${CC:-clang}")
+if [ -z "$CC_BIN" ]; then
+    echo "error=c_peer_not_found: no clang on PATH (CC=${CC:-unset}); source scripts/setup/llvm-toolchain-env.shs" >&2
+    exit 2
+fi
+CC_KIND=unknown
+if "$CC_BIN" --version 2>/dev/null | grep -q 'clang version'; then
+    CC_KIND=clang
+elif "$CC_BIN" --version 2>/dev/null | grep -Eq 'gcc|GCC|Free Software Foundation'; then
+    CC_KIND=gcc
+fi
+if [ "$CC_KIND" != clang ]; then
+    echo "error=c_peer_not_clang: $CC_BIN reports kind=$CC_KIND; refusing a non-clang C peer" >&2
+    exit 2
+fi
+export CC="$CC_BIN"
 RUSTC_BIN=${RUSTC:-$(tool_path rustc)}
 NODE_BIN=${NODE:-$(tool_path node)}
 PYTHON_BIN=${PYTHON:-$(tool_path python3)}
@@ -505,6 +525,14 @@ done
     echo "runs: $RUNS"
     echo "warmups: $WARMUPS"
     echo "failures: $FAILURES"
+    echo "cwd: \"$(pwd -P)\""
+    echo "host_load: \"$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || echo unknown)\""
+    echo "cc_path: \"$CC_BIN\""
+    echo "cc_kind: \"$CC_KIND\""
+    echo "cc_version: \"$("$CC_BIN" --version 2>/dev/null | head -n 1 | tr -d '"')\""
+    echo "simple_bin: \"$SIMPLE_BIN\""
+    echo "simple_sha256: \"$( [ -n "$SIMPLE_BIN" ] && sha256sum "$SIMPLE_BIN" 2>/dev/null | cut -d' ' -f1)\""
+    echo "simple_admission: \"$SIMPLE_ADMIT\""
     echo ""
     echo "metrics |workload, lang, status, cold_us, p50_us, p95_us, peak_rss_kib, artifact_bytes, checksum, reason|"
     tab=$(printf '\t')

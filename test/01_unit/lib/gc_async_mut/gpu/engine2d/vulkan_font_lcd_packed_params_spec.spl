@@ -8,7 +8,7 @@
 # @tag: unit, engine2d, vulkan, font, lcd
 
 use std.spec.*
-use std.gc_async_mut.gpu.engine2d.backend_vulkan_font.{VULKAN_FONT_LCD_MAX_COLORS, VULKAN_BITMAP_FONT_CONFIG_IDENTITY, vulkan_font_packed_params, vulkan_font_packed_params_lcd, vulkan_font_packed_has_lcd_trailer, vulkan_font_lcd_color_count, vulkan_font_chain_ids, vulkan_font_chain_order, vulkan_font_chain_lens, vulkan_font_partition_quads, vulkan_font_partition_bucket_count, vulkan_bitmap_text_clip_quads}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_font.{VULKAN_FONT_LCD_MAX_COLORS, VULKAN_BITMAP_FONT_CONFIG_IDENTITY, vulkan_font_packed_params, vulkan_font_packed_params_lcd, vulkan_font_packed_has_lcd_trailer, vulkan_font_lcd_table_serialization_count, vulkan_font_lcd_color_count, vulkan_font_chain_ids, vulkan_font_chain_order, vulkan_font_chain_lens, vulkan_font_partition_quads, vulkan_font_partition_bucket_count, vulkan_bitmap_text_clip_quads}
 use std.gc_async_mut.gpu.engine2d.helpers.lcd_s32_tables.{engine2d_lcd_s32_tables}
 use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch, FontRenderQuad}
 
@@ -152,3 +152,51 @@ describe "packed Vulkan font LCD chains":
         expect(vulkan_font_lcd_color_count(gray)).to_equal(0)
         val bitmap = _batch(_word_quads(2, 0), VULKAN_BITMAP_FONT_CONFIG_IDENTITY)
         expect(vulkan_font_lcd_color_count(bitmap)).to_equal(0)
+
+# Reference trailer: every word of every colour's s32 table, read back from the
+# packed bytes, must equal the table itself (the kernel reads it verbatim).
+fn _tables_match(packed: [u8], first_word: i64, colors: [u32]) -> bool:
+    var c: i64 = 0
+    while c < colors.len().to_i64():
+        val table = engine2d_lcd_s32_tables(colors[c])
+        var e: i64 = 0
+        while e < 768:
+            if _word(packed, first_word + c * 768 + e) != (table[e] & 0xFFFFFFFF):
+                return false
+            e = e + 1
+        c = c + 1
+    true
+
+describe "packed Vulkan font LCD trailer across frames":
+    it "serialises an unchanged colour's table once, not on every repack":
+        # colours used by no other row: the serialisation cache is process-wide
+        val a = 0xFF123456u32
+        val b = 0xFF654321u32
+        val batch = _batch([_quad(0, 0, 2, a), _quad(4, 0, 0, a), _quad(8, 0, 2, b)], "cfg")
+        val first = vulkan_font_packed_params_lcd(batch, 0, 0, 12, 4, true, NO_CHAINS)
+        val warm = vulkan_font_lcd_table_serialization_count()
+        val second = vulkan_font_packed_params_lcd(batch, 0, 0, 12, 4, true, NO_CHAINS)
+        expect(vulkan_font_lcd_table_serialization_count() - warm).to_equal(0)
+        expect(second).to_equal(first)
+        # a colour not seen before is serialised exactly once
+        val c = 0xFF0A0B0Cu32
+        val fresh = _batch([_quad(0, 0, 2, c), _quad(4, 0, 2, a)], "cfg")
+        vulkan_font_packed_params_lcd(fresh, 0, 0, 12, 4, true, NO_CHAINS)
+        expect(vulkan_font_lcd_table_serialization_count() - warm).to_equal(1)
+        vulkan_font_packed_params_lcd(fresh, 0, 0, 12, 4, true, NO_CHAINS)
+        expect(vulkan_font_lcd_table_serialization_count() - warm).to_equal(1)
+
+    it "keeps every trailer word equal to the s32 tables on a warm repack":
+        val a = 0xFF000000u32
+        val b = 0xFFFFFFFFu32
+        val quads = [_quad(0, 0, 2, a), _quad(1, 0, 0, b), _quad(2, 0, 2, b), _quad(8, 0, 2, a)]
+        val lens = vulkan_font_chain_lens(vulkan_font_chain_ids(quads))
+        val batch = _batch(quads, "cfg")
+        val cold = vulkan_font_packed_params_lcd(batch, 0, 0, 12, 4, true, lens)
+        val warm = vulkan_font_packed_params_lcd(batch, 0, 0, 12, 4, true, lens)
+        expect(warm).to_equal(cold)
+        # 8 header + 4 x 7 glyph words + 4 index words, then table a, table b
+        expect(warm.len().to_i64()).to_equal((8 + 28 + 4 + 2 * 768) * 4)
+        expect(_word(warm, 36)).to_equal(lens[0] * 65536 + 0)
+        expect(_word(warm, 37)).to_equal(lens[1] * 65536 + GRAY)
+        expect(_tables_match(warm, 40, [a, b])).to_be(true)
