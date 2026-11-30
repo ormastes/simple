@@ -63,3 +63,13 @@ any run.
   per file, and the directory has 2030 files. Closing this needs compiled lint
   (an admitted Stage 3/4 binary) or per-rule cost work. `--max-files` /
   `--budget-ms` already give a bounded run with an honest `incomplete` verdict.
+
+Scope of the "no contained hot path" verdict: the **serial in-process path**
+only. Fan-out did not trigger on this host (0 children with default jobs), so
+the reported 11-29 Linux shape was not exercised here: one child per file, each
+re-interpreting `lint_entry.spl`. With ~13 s startup against ~1.8 s per extra
+file in-process, per-file children pay startup every time. Next candidate fix:
+give each fan-out child a contiguous chunk of files. Child-stats mode already
+runs a serial list and prints one aggregate line, but the timeout/no-result
+accounting near `src/app/io/cli_lint_commands.spl:621-650` counts one file per
+child and would need to change with it. Not attempted in this lane.

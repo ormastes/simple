@@ -157,8 +157,9 @@ main-gate debt ledger; bookkeeping record, not a per-lane fix.
   - forbidden-extension fingerprints now come from one batched `sha256sum`
     (170 files: >600 s before, 3.6 s after). Rows are normalised and the step
     fails closed if the path set differs.
-  - the `src/lib` dir-naming check is one `grep`, replacing three spawns per
-    directory over ~700 directories.
+  - the `src/lib` dir-naming check is one `grep` (7.9 s), replacing three spawns per
+    directory over ~700 directories. That loop was not timed alone. The measured
+    effect of both fixes together: full gate rc=124 at 1200 s before, rc=1 at 974 s after.
   - Selftest: 19/19 with `MSYS=winsymlinks:nativestrict`. Default `ln -s`
     copies files on this host, so the 3 symlink fixtures fail without it.
 - **Full gate verdict at tip:** `rc=1` in 16m14s, `Violations: 130`:

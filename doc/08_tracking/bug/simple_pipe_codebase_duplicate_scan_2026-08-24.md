@@ -105,10 +105,10 @@ Status remains `open` in `doc/08_tracking/bug/db/simple_pipe_codebase_duplicate_
 `src/lib/nogc_async_mut/mcp/main_lazy_query_tools.spl:425-458` (`rg`) plus
 `:464` (same child). No contained fix exists: dropping the second walk and the
 child needs the MCP declaration index above, and that needs an authoritative
-watcher/change-journal freshness contract. `src/lib` has none today. Specs were
+watcher/change-journal freshness contract. `src/lib` has watchers (`nogc_async_mut/file_system/watch.spl`, `event_watch.spl`, `editor/services/file_watcher.spl`), but none provides the overflow/loss-aware freshness receipts this design requires, and none is wired to the MCP providers. Specs were
 not re-run on this host; the 2026-11-29 Linux results above are the latest.
 
 Separate finding (not fixed, out of scope): the `nogc_async_mut` copy builds
 its `rg` and child commands with `shell_cmd` string concatenation of the raw
 `query`, `file` and `requester` (`:440-464`). That is a shell-injection surface.
-The `src/app/mcp` copy avoids it by passing argv.
+The `src/app/mcp` copy avoids it by passing argv. The `nogc_async_mut` copy is live: `src/lib/nogc_async_mut/mcp/main_lazy.spl:67` imports it (`use lazy`).
