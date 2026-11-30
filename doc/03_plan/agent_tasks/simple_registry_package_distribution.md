@@ -144,6 +144,16 @@ verification and CLI wiring remain open.
 The rc.71 field probe passed matching receipt/no-op cases and refused a
 different generation receipt and expired no-op policy.
 
+The package transport now has an HTTPS-only binary GET over the existing
+bounded response owner. Separate package helpers require exact advertised
+sidecar and archive lengths and pass the bytes to their existing verifiers.
+This finite path supports fixed-length SDN or binary responses up to 3 MiB.
+Redirects, chunked transfer, streaming large artifacts, signed location
+discovery, and live TLS qualification remain open.
+The Windows rc.71 probe passed framing, media and bound checks, refused a
+plaintext target, and preserved all three binary fixture bytes. It did not
+open a network connection.
+
 Staging now requires the first member to be `metadata/package.sdn` and checks
 its package schema, registry, name, version, kind, and archive profile against
 the expected identity after digest verification and before writing files. The

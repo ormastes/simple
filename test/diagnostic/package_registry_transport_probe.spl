@@ -1,0 +1,61 @@
+use std.nogc_sync_mut.http_client.bounded_response_v1.{BoundedHttpReadV1, bounded_http_response_length_for_media_v1,
+    bounded_http_response_length_v1}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1}
+use std.nogc_sync_mut.http_client.bounded_transport_v1.{bounded_https_get_bytes_v1}
+
+fn main() -> i64:
+    val header = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 3\r\nConnection: close\r\n\r\n"
+    match bounded_http_response_length_for_media_v1(header, 3, "application/octet-stream"):
+        case Ok(size):
+            if size != 3:
+                print "FAIL bounded header reported the wrong byte length"
+                return 1
+        case Err(reason):
+            print "FAIL valid binary framing was refused: {reason}"
+            return 1
+    if not _probe_http_refused(bounded_http_response_length_v1(header, 3), "http_framing_required"):
+        print "FAIL an existing SDN RPC accepted binary media"
+        return 1
+    if not _probe_http_refused(bounded_http_response_length_for_media_v1(header, 2, "application/octet-stream"), "http_body_limit"):
+        print "FAIL binary content exceeded its read bound"
+        return 1
+    val plaintext = BoundedHttpTargetV1(tls: false, host: "127.0.0.1", port: 80, address: "127.0.0.1", path: "/sample.spk")
+    match bounded_https_get_bytes_v1(plaintext, "application/octet-stream", 100, 3):
+        case Err(reason):
+            if reason != "http_scheme_refused":
+                print "FAIL unexpected plaintext request refusal: {reason}"
+                return 1
+        case Ok(_):
+            print "FAIL registry HTTPS transport accepted a plaintext target"
+            return 1
+    print "PASS bounded GET preflight requires HTTPS and matching binary media and byte bounds"
+    var raw: [u8] = []
+    for index in 0..header.byte_len():
+        raw.push(header.byte_at(index) as u8)
+    raw.push(0u8)
+    raw.push(128u8)
+    raw.push(255u8)
+    var reader = BoundedHttpReadV1.create_for_media(3, "application/octet-stream")
+    match reader.feed(raw):
+        case Ok(_): ()
+        case Err(reason):
+            print "FAIL binary wire framing: {reason}"
+            return 1
+    val payload = match reader.finish_bytes():
+        case Ok(bytes): bytes
+        case Err(reason):
+            print "FAIL binary wire reader refused exact response: {reason}"
+            return 1
+    if payload.len() != 3:
+        print "FAIL binary payload length changed"
+        return 1
+    if payload[0] != 0u8 or payload[1] != 128u8 or payload[2] != 255u8:
+        print "FAIL binary payload bytes changed"
+        return 1
+    print "PASS bounded GET response preserves exact binary bytes"
+    0
+
+fn _probe_http_refused(result: Result<i64, text>, expected: text) -> bool:
+    match result:
+        case Ok(_): false
+        case Err(reason): reason == expected
