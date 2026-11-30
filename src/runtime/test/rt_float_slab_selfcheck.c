@@ -6,8 +6,8 @@ int main(void) { puts("SKIP: rt_float_slab_selfcheck is POSIX-only; no Windows b
  * malloc plus one immortal-registry insert each, and unboxing them must not
  * probe a hash table of millions of pointers.
  *
- * Before the float slab, nbody (5.5 M live boxes) spent 3.3 s and 732 MB where
- * C needs 10 ms: every rt_value_float took a shard spinlock and grew the
+ * Before the float slab, nbody (every box stays live) spent 3.5 s and 715 MB where
+ * C needs 20 ms: every rt_value_float took a shard spinlock and grew the
  * registry, and every rt_value_as_float hashed into it. The slab hands out
  * 16-byte slots from chunk-aligned zero-filled regions; membership is "the
  * chunk is in the directory, the slot is aligned, and its kind word is FLT1".
