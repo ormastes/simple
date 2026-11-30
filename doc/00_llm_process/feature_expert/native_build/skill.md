@@ -436,3 +436,17 @@ With the gate above, no process of a sharded or coordinator-lane build pruned sc
    - Master plan: `doc/03_plan/compiler/phase3_first_dynlib_architecture_bootstrap_2026-11-18.md` (§§20–21)
    - System test plan: `doc/03_plan/sys_test/backend_host_static_and_dynlib_per_platform.md`
    - System specs: `test/03_system/app/compiler/feature/backend_host_static_dynlib_{common,linux,windows,macos,bsd,simpleos}_spec.spl`
+
+## MIR shard PASS is published per staged batch (2026-11-30)
+
+A MIR shard worker used to publish every PASS terminal after its last staged
+batch, so a worker killed mid-run left all its claims bare and the coordinator
+sealed finished modules CRASH (Phase 4 run7: 352 CRASH rows, 320 finished).
+`hir_shard_recovery_seal` was never the defect: it skips rows with a terminal.
+The staged batch flush now calls `native_mir_shard_publish_batch_v1` for a
+cleanly emitted batch; a failed or withheld batch and both-output builds keep
+the end-of-run publication. `SIMPLE_MIR_FORK_WORKERS` now collapses the pool to
+one root worker on the Stage 4 capsule route too
+(`native_build_mir_fork_root_plan_v1`); if the root declines to fork, the
+capsule route falls back to in-process MIR, as the classic route does. Bug:
+`doc/08_tracking/bug/mir_shard_worker_death_seals_finished_claims_crash_2026-11-30.md`.

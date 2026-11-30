@@ -46,6 +46,11 @@ the worker ran as owner `0/8` with a 1/8 claim cap.
 Fix: both routes take their pool from `native_build_mir_fork_root_plan_v1`
 (`src/app/cli/native_build_hir_warmup_outcome.spl`).
 
+With the knob set, a root that declines to fork (fork primitive missing from
+the producer runtime, or refused) claims nothing and exits normally; the
+capsule route then falls back to in-process MIR, where it used to run the
+8-owner pool. This matches the classic route.
+
 Not shown by the lane evidence: whether the capsule-route worker reaches the
 fork point. The attempt 4 worker died in `mir_setup`, before the claim loop.
 
