@@ -512,6 +512,22 @@ fn _cpu_lane_frame(backend_name: text, px: [u32], width: i32, height: i32) -> Co
         provenance: gate_cpu_provenance(backend_name, px.len() as i64, _expected_px(width, height))
     )
 
+fn _cpu_oracle_frame(
+    backend_name: text, r: SimpleWebLayoutEngine2DReadbackResult, width: i32, height: i32
+) -> CompareLaneFrame:
+    # A budget-degraded oracle (dropped selector styling) must not be trusted.
+    var p = gate_cpu_provenance(backend_name, r.readback.pixels.len() as i64, _expected_px(width, height))
+    p.degraded = r.render_degraded
+    CompareLaneFrame(pixels: r.readback.pixels, provenance: p)
+
+fn _material_host_roundtrip(r: SimpleWebLayoutEngine2DReadbackResult) -> bool:
+    # A CPU-composited or solid-substituted material means the frame is not a
+    # pure device frame even when its readback says device_readback (the
+    # cuda_vulkan glass arm round-trips through the host without marking a
+    # sticky cpu fallback). Metal device composites stay on the device.
+    val k = r.material_fallback.kind
+    k != "none" and k != "metal-device-composited-material"
+
 fn _unproven_lane_frame(backend_name: text, why: text, px: [u32], width: i32, height: i32) -> CompareLaneFrame:
     CompareLaneFrame(
         pixels: px,
@@ -534,7 +550,7 @@ fn _compare_render_html_lane(
         val r = simple_web_layout_render_html_readback_engine2d_result_with_images(
             html, width, height, "software", resources
         )
-        return _cpu_lane_frame(backend_name, r.readback.pixels, width, height)
+        return _cpu_oracle_frame(backend_name, r, width, height)
     # The readback-result entry keeps the readback record (source /
     # backend_handle / device_identity) and the same degraded retry as the
     # bare-[u32] pixel entry, so a silent CPU fallback can no longer score as
@@ -555,7 +571,7 @@ fn _gpu_lane_frame(
             device_identity: r.readback.device_identity,
             pixel_count: r.readback.pixels.len() as i64,
             expected_pixel_count: _expected_px(width, height),
-            degraded: r.render_degraded
+            degraded: r.render_degraded or _material_host_roundtrip(r)
         )
     )
 
@@ -572,7 +588,7 @@ fn _compare_render_html_lane_at_time(
         html, width, height, canon, time_ms, resources
     )
     if _is_cpu_backend_name(backend_name):
-        return _cpu_lane_frame(backend_name, r.readback.pixels, width, height)
+        return _cpu_oracle_frame(backend_name, r, width, height)
     _gpu_lane_frame(backend_name, r, width, height)
 
 fn _compare_render_html_lane_at_scroll(
