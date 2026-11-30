@@ -35,15 +35,18 @@ Interpreter (`simple test`): GPU lanes beat software by 20-70x in 2D
 (cuda_vulkan 14 permille). That is not a product claim — software is
 interpreted there.
 
-JIT (the product path): on small pages (~320-800 px) software WINS every
-lane: software 38-49 ms vs vulkan 64-374, cuda 69-618, cuda_vulkan 51-658 on
-the compare pages. Only GUI on Vulkan beats software (retained engine). The
-old "1280x720 favours GPU" bench had software at 43 s — interpreted. **There is
-no measured JIT crossover yet.**
+JIT (the product path): on the small web compare pages (~320-800 px)
+software wins every lane (software 38-49 ms vs vulkan 64-374, cuda 69-618,
+cuda_vulkan 51-658). GUI windows beat software on every GPU lane after #13176
+(vulkan ~5x, cuda_vulkan 3.7x, cuda 2.6x). **2D JIT crossover measured
+2026-12-01** (`doc/10_metrics/ui/gpu_offload/jit_size_sweep_2026-12-01.md`):
+Vulkan wins 2.7-4x from 512x512 to 720p, ties at 1080p, loses 5.5x at 4K;
+above 1080p every lane is bound by the host-mirror copy of the readback
+(`vulkan_readback_host_mirror_copy_dominates_4k_2026-12-01.md`), not the GPU.
 
 ## Proposed order (Fable to confirm)
 
-1. **JIT size sweep** (not done; agent stopped by credits, left nothing).
+1. **JIT size sweep** — DONE 2D 2026-12-01 (metrics doc above); web page sweep still open.
    320x200, 1280x720, 1920x1080, 3840x2160; 2D scene + a web page; software
    vs vulkan / cuda / cuda_vulkan; steady median+p95, first frame, RSS,
    0 px. Phase split: record/submit, device time, readback, host copy. Find the
