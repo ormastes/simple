@@ -300,3 +300,9 @@ array `+` to the runtime concatenator. The previous frontend rewrite could turn
 any identifier addend into a method call before type resolution. Tests cover
 unsigned carry, array order and the retained literal optimization. Array `+`
 with a variable RHS now goes through regular concatenation, which may allocate.
+Running the frontend test through the rc.71 source interpreter reached HIR
+completion, then stopped at a nil SHA-256 input during full frontend setup.
+The pared-down AST arena probe avoided that setup and reached HIR completion
+in 36.5 seconds, then stopped on an unlocated `invalid operands for +`. See
+`collection-identifier-addend.log` and `collection-identifier-addend-arena.log`.
+Neither run executed the rewrite assertions under a rebuilt compiler.
