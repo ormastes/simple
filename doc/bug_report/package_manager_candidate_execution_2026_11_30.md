@@ -319,3 +319,11 @@ the adjacent `cache/diagnostics` directory. The compact imported-call
 iteration needs a compiler regression case. The package entrypoint now
 materializes the typed list and uses indexed iteration to preserve help
 order while avoiding that lowering path.
+
+The current bounded registry transport calls the OpenSSL stream ABI.
+`runtime_https_openssl_core.c` enables that implementation only for
+non-Windows builds. Its Windows fallback fails the connection, independently
+of archive or signature correctness. The existing WinHTTP implementation in
+`runtime_native.c` is a candidate native provider. The registry still needs
+its request-specific byte limit and an explicit hostname/address contract
+before that provider can qualify signed installs.

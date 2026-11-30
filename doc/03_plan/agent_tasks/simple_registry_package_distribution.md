@@ -452,6 +452,15 @@ smoke, and the SSpec manual now includes pack, duplicate output refusal and
 inspection steps. The HTTPS install floor also handles a first run with no
 state file before trying the bounded read.
 
+A signed [loopback registry fixture](../../../test/fixtures/pkg/README.md)
+now generates separate ephemeral snapshot and shard keys, content-addressed
+metadata, artifact responses and a TLS client binding. The independent
+self-check verified both detached signatures and exact bytes and media
+types from all seven HTTPS routes. It used an oracle archive to check
+the fixture, so the run does not establish a pure Simple pack or install.
+The package entrypoint also printed the updated pack and logging help in
+the RC.71 source diagnostic.
+
 ## Rollout and bounded verification
 
 1. Local controlled registry: real verified package install and pure algorithms.
