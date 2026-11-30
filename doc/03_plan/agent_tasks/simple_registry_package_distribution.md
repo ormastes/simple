@@ -512,8 +512,20 @@ new dependency failed archive SHA-256 verification and preserved the prior
 pointer. A newer signed policy denied that version, and resolution selected
 the older version. Both leaf-to-graph and graph-to-leaf transitions used the
 same activation pointer. This qualifies the offline native install path.
-Registry graph lock replay, consumer lookup, and live HTTPS publication
-remain separate gates.
+Consumer lookup and live HTTPS publication remain separate gates.
+
+Scoped registry installs accept `--registry-lock=FILE`. The lock records
+the exact graph and install input digest. The CLI replays an existing lock
+against one current signed snapshot and policy. `--frozen` requires the
+lock before discovery. The native Windows client from
+`ef186e22ae761d21d3d634740552fcf1f2410dcb` had executable SHA-256
+`832d979b2a1692d196f147960e8829c31422850a5e02befbe043a3549d8586df`.
+The independent graph fixture's `--frozen-contract` run created a lock,
+replayed it in an empty store under a newer signed snapshot, and preserved
+the active pointer on repeat. The newer unlocked release's sidecar was
+absent. Mismatched inputs and edited but structurally valid graph edges
+were rejected. A subsequent signed denial of the locked dependency
+blocked replay and preserved both the lock and activation bytes.
 
 The unsigned snapshot exporter produces canonical objects and separate
 snapshot and shard signing requests. It rejects changes to the canonical

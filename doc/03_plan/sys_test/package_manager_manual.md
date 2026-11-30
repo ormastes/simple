@@ -208,3 +208,18 @@ Both command outputs remain in the unique fixture directory as
 `install-output.sdn` and `repeat-output.sdn`. Their existence is not an
 execution verdict. Native SSpec execution, generated manual evidence, and
 maintenance review for this new scenario remain pending.
+
+### Windows native source-authority diagnostic
+
+The RC.71 test runner retained the generated signed-offline SSpec entry with
+SHA-256
+`5d9e855b9fa7f071e23b850689b2af3a0ddd632df5ebb723781b728b04a90065`.
+The compiler invocation refused `--refresh-source-authority`. Separate strict
+diagnostics tried the checkout-local generated entry and a byte-identical
+staged fixture at a recognized test path. Both initial inventories completed
+and both builds reported `SCV-E-ENTRY` before compiling an executable.
+Zero SSpec assertions ran across these diagnostics. The raw logs and exact
+invocations are retained under `D:/t/simple-pkg-preview-20261130/` in
+`signed-manual-canonical-source-generation.log`,
+`signed-manual-direct-20261130/`, and
+`signed-manual-tracked-native-20261130/`.
