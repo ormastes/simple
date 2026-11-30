@@ -84,7 +84,10 @@ fn _backend_is_cpu(normalized_backend: text) -> bool:
         or normalized_backend == "cpu-simd")
 
 fn _backend_is_gpu_paint_candidate(normalized_backend: text) -> bool:
-    normalized_backend == "metal" or normalized_backend == "cuda" or normalized_backend == "rocm" or
+    normalized_backend == "metal" or normalized_backend == "cuda" or
+        normalized_backend == "cuda_vulkan" or normalized_backend == "cuda-vulkan" or
+        normalized_backend == "cuda+vulkan" or normalized_backend == "cuda/vulkan" or
+        normalized_backend == "hybrid" or normalized_backend == "rocm" or
         normalized_backend == "hip" or normalized_backend == "amd-hip" or normalized_backend == "amd_hip" or
         normalized_backend == "vulkan" or normalized_backend == "opencl" or normalized_backend == "webgpu" or
         normalized_backend == "qualcomm" or normalized_backend == "directx" or normalized_backend == "opengl" or
@@ -449,7 +452,7 @@ fn present_gpu_paint_readback(frame: WebGpuPaintFrame, backend_name: text, base:
     val height = frame.height
     if width <= 0 or height <= 0:
         return engine2d_readback([], "not_requested")
-    val engine_result = Engine2D.create_requested_backend(width, height, backend_name)
+    val engine_result = _web_presenter_engine_acquire(width, height, backend_name)
     val readback = match engine_result:
         Ok(engine):
             engine.clear(base)
@@ -476,19 +479,11 @@ fn present_gpu_paint_readback(frame: WebGpuPaintFrame, backend_name: text, base:
                         blit_pixels = dirty.w * dirty.h
             _web_route_readbacks_gpu_paint = _web_route_readbacks_gpu_paint + 1
             val out = engine.read_pixels_with_source()
-            # `gpu_backend_used` reports whether the DEVICE produced these
-            # pixels, so it must be bound to the same readback evidence the
-            # gpu-first decision string uses — not to a backend-NAME
-            # classifier. `_backend_is_cpu` answers "is this backend name a CPU
-            # backend"; a readback SOURCE ("cpu_mirror", "cpu_fallback",
-            # "device_readback", ...) is never in its vocabulary, so feeding it
-            # one made this flag a constant `true` for every backend that
-            # constructed successfully but presented in software.
             val gpu_backend_used = _web_gpu_readback_device_proven(out, width.to_i64() * height.to_i64())
             val receipt = "backend={backend_name} dispatch rect={rect_count} gradient=0 blit={blit_count} blit_pixels={blit_pixels} readback_source={out.source} gpu_backend_used={gpu_backend_used} handle={out.backend_handle} device_identity={out.device_identity} pixels={out.pixels.len()}"
             _web_gpu_paint_last_dispatch_receipt = receipt
             print "[web-gpu-paint] {receipt}"
-            engine.shutdown()
+            _web_presenter_engine_release(engine, width, height, backend_name)
             out
         Err(_):
             engine2d_readback(_cpu_mirror_for_frame(frame, base), "cpu_fallback")
@@ -539,6 +534,12 @@ fn _web_presenter_engine_healthy(
             return false
     if val Some(metal) = engine.metal_backend:
         if not metal.initialized:
+            return false
+    if val Some(cv) = engine.cuda_vulkan_backend:
+        if not cv.initialized or cv.vk.completion_unknown:
+            return false
+    if val Some(cuda) = engine.cuda_backend:
+        if not cuda.initialized or cuda.completion_unknown:
             return false
     true
 
