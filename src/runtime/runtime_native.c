@@ -22551,17 +22551,79 @@ int64_t rt_io_tcp_read(int64_t fd, int64_t size) {
     return (int64_t)(uintptr_t)arr;
 }
 
+#if defined(RT_IO_TCP_LINE_SYSCALL_COUNTER)
+/* Selfcheck only: recv/read calls issued by rt_io_tcp_take_line. */
+static _Atomic uint64_t rt_io_tcp_line_syscall_count = 0;
+#define RT_IO_TCP_LINE_SYSCALL() \
+    atomic_fetch_add_explicit(&rt_io_tcp_line_syscall_count, 1, memory_order_relaxed)
+#else
+#define RT_IO_TCP_LINE_SYSCALL() ((void)0)
+#endif
+
+#if defined(_WIN32)
+#define RT_IO_TCP_PEEK(fd, buffer, length) recv((fd), (buffer), (int)(length), MSG_PEEK)
+#else
+#define RT_IO_TCP_PEEK(fd, buffer, length) recv((fd), (buffer), (length), MSG_PEEK)
+#endif
+
+/* Consume one line (newline included) of at most `cap` bytes from `fd`; the
+ * bytes land in `out` when it is non-NULL. Returns the bytes consumed.
+ *
+ * Twin of read_line_chunked in src/compiler_rust/runtime/src/value/net_tcp.rs:
+ * peek what the socket already holds, then consume exactly through the first
+ * newline. Nothing past the newline is consumed and no per-fd buffer is kept,
+ * so a caller may follow a line read with rt_io_tcp_read on the same fd (HTTP
+ * headers then body). The loop this replaces issued one read(2) per byte:
+ * 128 syscalls for a 128-byte line, 128,003 of the 129,000 syscalls in
+ * tcp_echo_loopback.
+ *
+ * A descriptor that is not a socket cannot be peeked (ENOTSOCK) and keeps the
+ * bytewise read. Any other failure or end of stream stops the line, as before. */
+static int64_t rt_io_tcp_take_line(int fd, char* out, int64_t cap) {
+    char scratch[1024];
+    int64_t total = 0;
+    int bytewise = 0;
+    while (total < cap) {
+        char* dst = out ? out + total : scratch;
+        size_t want = (size_t)(cap - total);
+        if (!out && want > sizeof(scratch)) want = sizeof(scratch);
+        if (!bytewise) {
+            errno = 0;
+            RT_IO_TCP_LINE_SYSCALL();
+            ssize_t seen = RT_IO_TCP_PEEK(fd, dst, want);
+            if (seen < 0 && errno == ENOTSOCK) {
+                bytewise = 1;
+            } else if (seen <= 0) {
+                break;
+            } else {
+                const char* newline = (const char*)memchr(dst, '\n', (size_t)seen);
+                size_t take = newline ? (size_t)(newline - dst) + 1 : (size_t)seen;
+                size_t got = 0;
+                while (got < take) {
+                    RT_IO_TCP_LINE_SYSCALL();
+                    ssize_t n = read(fd, dst + got, take - got);
+                    if (n <= 0) break;
+                    got += (size_t)n;
+                }
+                total += (int64_t)got;
+                if (newline || got < take) break;
+                continue;
+            }
+        }
+        RT_IO_TCP_LINE_SYSCALL();
+        ssize_t n = read(fd, dst, 1);
+        if (n <= 0) break;
+        total++;
+        if (*dst == '\n') break;
+    }
+    return total;
+}
+
 int64_t rt_io_tcp_read_line(int64_t fd) {
     char buf[4096];
-    int pos = 0;
-    while (pos < (int)sizeof(buf) - 1) {
-        ssize_t n = read((int)fd, &buf[pos], 1);
-        if (n <= 0) break;
-        if (buf[pos] == '\n') { pos++; break; }
-        pos++;
-    }
-    if (pos == 0) return rt_core_nil();
-    return rt_string_new((const uint8_t*)buf, (uint64_t)pos);
+    int64_t len = rt_io_tcp_take_line((int)fd, buf, (int64_t)sizeof(buf) - 1);
+    if (len == 0) return rt_core_nil();
+    return rt_string_new((const uint8_t*)buf, (uint64_t)len);
 }
 
 /* Consume one line (newline included) without materialising it. Mirrors the
@@ -22570,14 +22632,7 @@ int64_t rt_io_tcp_read_line(int64_t fd) {
  * without a C definition every C-runtime native link of a TCP client failed
  * with `undefined symbol: rt_io_tcp_drain_line`. */
 int64_t rt_io_tcp_drain_line(int64_t fd) {
-    int64_t total = 0;
-    char byte;
-    while (total < 8192) {
-        ssize_t n = read((int)fd, &byte, 1);
-        if (n <= 0) break;
-        total++;
-        if (byte == '\n') break;
-    }
+    int64_t total = rt_io_tcp_take_line((int)fd, NULL, 8192);
     return total > 0 ? total : -1;
 }
 
