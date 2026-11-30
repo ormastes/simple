@@ -1,0 +1,64 @@
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, validate_package_archive_descriptor, _validate_package_descriptor_identity}
+use std.common.archive.ustar.{UstarFile}
+use std.common.sdn.value.{SdnValue}
+
+fn main() -> i64:
+    val identity = PackageDescriptorIdentity(registry: "simple.official", name: "@alice/editor", version: "1.2.0", kind: "app")
+    val source = "package:\n    schema: \"simple-package/1\"\n    registry: \"simple.official\"\n    name: \"@alice/editor\"\n    version: \"1.2.0\"\n    kind: \"app\"\narchive:\n    format: \"simple-spk-archive/1\"\n    container: \"tar\"\n    compression: \"gzip\"\n"
+    val descriptor = UstarFile(path: "metadata/package.sdn", mode: 420, data: _descriptor_fixture_bytes(source))
+    val payload = UstarFile(path: "bin/editor", mode: 493, data: [128u8, 255u8])
+    if not _expect_descriptor_error([payload, descriptor], identity, "Package archive must begin"):
+        return 1
+    print "PASS descriptor must precede payload"
+    val wrong_version = PackageDescriptorIdentity(registry: "simple.official", name: "@alice/editor", version: "1.2.1", kind: "app")
+    val fields = SdnValue.Dict({
+        "package": SdnValue.Dict({"schema": SdnValue.String("simple-package/1"),
+            "registry": SdnValue.String("simple.official"), "name": SdnValue.String("@alice/editor"),
+            "version": SdnValue.String("1.2.0"), "kind": SdnValue.String("app")}),
+        "archive": SdnValue.Dict({"format": SdnValue.String("simple-spk-archive/1"),
+            "container": SdnValue.String("tar"), "compression": SdnValue.String("gzip")})})
+    match _validate_package_descriptor_identity(fields, identity):
+        case Ok(_): ()
+        case Err(reason):
+            print "FAIL valid descriptor fields: {reason}"
+            return 1
+    match _validate_package_descriptor_identity(fields, wrong_version):
+        case Ok(_):
+            print "FAIL accepted descriptor with mismatched version"
+            return 1
+        case Err(reason):
+            if not reason.starts_with("Package descriptor 'package.version' differs"):
+                print "FAIL unexpected identity verdict: {reason}"
+                return 1
+    print "PASS descriptor fields agree with expected identity and profile"
+    match validate_package_archive_descriptor([descriptor, payload], identity):
+        case Ok(_): ()
+        case Err(reason):
+            print "FAIL valid package descriptor: {reason}"
+            return 1
+    if not _expect_descriptor_error([descriptor], wrong_version, "Package descriptor 'package.version' differs"):
+        return 1
+    val duplicate = source.replace("    kind: \"app\"", "    kind: \"app\"\n    kind: \"app\"")
+    val duplicate_descriptor = UstarFile(path: "metadata/package.sdn", mode: 420, data: _descriptor_fixture_bytes(duplicate))
+    if not _expect_descriptor_error([duplicate_descriptor], identity, "Invalid package descriptor (duplicate"):
+        return 1
+    print "PASS valid descriptor, identity mismatch and duplicate key checks"
+    0
+
+fn _descriptor_fixture_bytes(source: text) -> [u8]:
+    var bytes: [u8] = []
+    var index = 0
+    while index < source.byte_len():
+        bytes.push(source.byte_at(index) as u8)
+        index = index + 1
+    bytes
+
+fn _expect_descriptor_error(files: [UstarFile], identity: PackageDescriptorIdentity, prefix: text) -> bool:
+    match validate_package_archive_descriptor(files, identity):
+        case Ok(_):
+            print "FAIL expected descriptor error: {prefix}"
+        case Err(reason):
+            if reason.starts_with(prefix):
+                return true
+            print "FAIL unexpected descriptor error: {reason}"
+    false

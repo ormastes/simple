@@ -108,9 +108,15 @@ pre-I/O unsafe-path refusal case. The rc.71 provider first returned a nil
 platform name. With the nil guard in place, it refused the known fixture
 parent at the real-directory check, leaving valid writes unverified. Logs
 use `package-stage-` and `package-stage-platform-`. Full Unicode host alias
-handling, mode application, descriptor validation, and activation remain open.
-The package descriptor bytes still need schema and trusted digest validation
-before filesystem writes. PACK-01 through PACK-04 stay pending.
+handling, mode application, payload integrity checks, and activation remain open.
+
+Staging now requires the first member to be `metadata/package.sdn` and checks
+its package schema, registry, name, version, kind, and archive profile against
+the expected identity after digest verification and before writing files. The
+Windows rc.71 probe passed member-order and decoded-field checks. The strict
+SDN byte parser raised an interpreter array bounds error on a valid descriptor.
+Parser-backed success and duplicate-key refusal still need execution evidence.
+PACK-01 through PACK-04 stay pending.
 
 ## Ordered packages and completion evidence
 

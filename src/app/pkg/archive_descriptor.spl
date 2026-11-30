@@ -1,0 +1,55 @@
+# Bind the embedded package descriptor to an already trusted package identity.
+use std.common.archive.ustar.{UstarFile}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+
+pub struct PackageDescriptorIdentity:
+    registry: text
+    name: text
+    version: text
+    kind: text
+
+pub fn validate_package_archive_descriptor(files: [UstarFile], expected: PackageDescriptorIdentity) -> Result<(), text>:
+    if files.len() == 0 or files[0].path != "metadata/package.sdn":
+        return Err("Package archive must begin with metadata/package.sdn")
+    val limits = SdnStrictLimitsV1(max_source_bytes: 65536, max_depth: 16, max_nodes: 4096,
+        max_rows: 256, max_cells: 4096, max_columns: 64)
+    val descriptor = match sdn_parse_strict_bytes_v1(files[0].data, limits):
+        case Ok(document): document.value
+        case Err(issue): return Err("Invalid package descriptor ({issue.code}) at line {issue.line}: {issue.message}")
+    _validate_package_descriptor_identity(descriptor, expected)
+
+fn _validate_package_descriptor_identity(descriptor: SdnValue, expected: PackageDescriptorIdentity) -> Result<(), text>:
+    val package = _descriptor_group(descriptor, "package")?
+    _descriptor_field(package, "package", "schema", "simple-package/1")?
+    _descriptor_field(package, "package", "registry", expected.registry)?
+    _descriptor_field(package, "package", "name", expected.name)?
+    _descriptor_field(package, "package", "version", expected.version)?
+    _descriptor_field(package, "package", "kind", expected.kind)?
+    val archive = _descriptor_group(descriptor, "archive")?
+    _descriptor_field(archive, "archive", "format", "simple-spk-archive/1")?
+    _descriptor_field(archive, "archive", "container", "tar")?
+    _descriptor_field(archive, "archive", "compression", "gzip")
+
+fn _descriptor_group(descriptor: SdnValue, group: text) -> Result<SdnValue, text>:
+    match descriptor.get(group):
+        case Some(value):
+            if value.is_dict():
+                return Ok(value)
+        case None: ()
+    Err("Package descriptor requires a '{group}' mapping")
+
+fn _descriptor_field(mapping: SdnValue, group: text, key: text, expected: text) -> Result<(), text>:
+    if expected == "":
+        return Err("Expected package descriptor identity is missing '{group}.{key}'")
+    match mapping.get(key):
+        case Some(value):
+            match value.as_str():
+                case Some(actual):
+                    if actual == expected:
+                        return Ok(())
+                    return Err("Package descriptor '{group}.{key}' differs from the expected value")
+                case None: ()
+        case None: ()
+    Err("Package descriptor requires a text value for '{group}.{key}'")
