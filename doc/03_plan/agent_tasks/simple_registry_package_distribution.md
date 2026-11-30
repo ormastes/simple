@@ -90,6 +90,15 @@ SHA stream and stopped with an unknown operand at a bitwise operation. The
 matching-digest and modified gzip header assertions have not passed. Logs use
 `package-digest-`. The API still needs wiring into trusted registry metadata
 and installation. PACK and REG acceptance remains pending.
+
+Package encode and decode now run destination preflight before returning
+members for staging. The preflight rejects unsafe portable names, Windows
+device components, ASCII case aliases and file/directory conflicts in both
+entry orders. `package_archive_path_probe.spl` passed on rc.71, including a
+shared directory, UTF-8 preservation across ASCII folding, and the `LPT²`
+alias. Logs use `package-path-utf8-`. Full Unicode host normalization and
+handle-relative staging still need verification. The preflight itself does
+not create files or establish filesystem containment.
 The package descriptor bytes still need schema and trusted digest validation
 before filesystem writes. PACK-01 through PACK-04 stay pending.
 
