@@ -22,6 +22,11 @@ struct SimpleArrowFixedSpan {
     int64_t null_count;
 };
 
+struct SimpleArrowBufferCapacity {
+    size_t data_size;
+    size_t validity_size;
+};
+
 /*
  * The caller serializes access to a live, trusted producer. Output Arrow
  * objects must be initialized with release=NULL. A zero status transfers the
@@ -57,6 +62,20 @@ int64_t simple_arrow_record_snapshot(const struct ArrowSchema *schema,
                                      const struct SimpleArrowFixedSpan *root,
                                      const struct SimpleArrowFixedSpan *fields,
                                      size_t n_fields, uint8_t *output, size_t capacity);
+
+/*
+ * Copy a live CPU Arrow Struct from the stream into a Simple packet. Buffer
+ * capacities describe the producer's original buffers in schema order. The
+ * root row offset applies within each child, in addition to its leaf offset.
+ * Schema, batch, capacities, and buffers stay leased, immutable, and disjoint
+ * from output for this call. Caller owns their release obligations. Return the
+ * required packet size or -errno.
+ */
+int64_t simple_arrow_array_snapshot(const struct ArrowSchema *schema,
+                                    const struct ArrowArray *batch,
+                                    size_t root_validity_capacity,
+                                    const struct SimpleArrowBufferCapacity *children,
+                                    size_t n_children, uint8_t *output, size_t capacity);
 
 #ifdef __cplusplus
 }
