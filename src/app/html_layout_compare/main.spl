@@ -1,7 +1,8 @@
 # Pure-Simple Chrome vs Simple Web HTML Layout Comparison Runner
 #
 # Procedurally generates the 4 shared test image assets (sunset, avatar, cube, star),
-# renders variations via `simple_web_layout_render_html_software_pixels_with_images`,
+# renders variations via engine2d (`simple_web_layout_render_html_readback_engine2d_result_with_images`,
+# CPU oracle = engine2d software backend, GPU lanes = vulkan / cuda / cuda_vulkan),
 # computes pixel parity + 4x |diff| heatmaps against Chrome PNGs when present,
 # writes SDN report (`compare_report.sdn`) by default, and exports JSON/JS viewer
 # manifests (`compare_manifest.json`, `compare_manifest.js`) when `--json` is set.
@@ -12,7 +13,6 @@ use std.common.gpu.simpleos_host_gpu_draw_ir.{
 use std.common.image.png_decode.{decode_png_to_argb}
 use std.common.image.png_encode.{encode_argb_to_png, encode_argb_to_png_rgb}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
-    simple_web_layout_render_html_software_pixels_with_images,
     simple_web_layout_render_html_software_pixels_at_scroll
 }
 use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
@@ -526,10 +526,15 @@ fn _compare_render_html_lane(
     resources: [SimpleOsHostGpuImageResource]
 ) -> CompareLaneFrame:
     if _is_cpu_backend_name(backend_name):
-        val cpu_px = simple_web_layout_render_html_software_pixels_with_images(
-            html, width, height, resources
+        # The CPU oracle is engine2d's software backend -- the same pipeline the
+        # GPU lanes offload (and what the at_time path already uses). The
+        # standalone software renderer is a different pipeline: on v01 it
+        # differs from engine2d-software by 13094 px while vulkan ==
+        # engine2d-software bit-exactly, so it cannot judge GPU parity.
+        val r = simple_web_layout_render_html_readback_engine2d_result_with_images(
+            html, width, height, "software", resources
         )
-        return _cpu_lane_frame(backend_name, cpu_px, width, height)
+        return _cpu_lane_frame(backend_name, r.readback.pixels, width, height)
     # The readback-result entry keeps the readback record (source /
     # backend_handle / device_identity) and the same degraded retry as the
     # bare-[u32] pixel entry, so a silent CPU fallback can no longer score as

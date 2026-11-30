@@ -151,3 +151,18 @@ Still open:
   `pixels_argb_u32()`. Until then, the GPU `v14` row is `not exercised`.
 - A cuda_vulkan handoff counter on the parked web engine, for the harness's
   `handoffs_per_frame` (item 4).
+
+## Standalone software renderer vs engine2d-software divergence (found 2026-11-30)
+
+**Evidence:** on `v01` (520x340, no images), `simple_web_layout_render_html_software_pixels_with_images`
+differs from `simple_web_layout_render_html_readback_engine2d_result_with_images(.., "software", ..)`
+by 13094 px (max channel delta 125), while engine2d `vulkan` == engine2d `software` bit-exactly
+(0 px). Seed: vulkan,cuda Rust seed built from this branch; `VK_ICD_FILENAMES` = nvidia ICD.
+The compare app now uses engine2d-software as its CPU oracle, so GPU parity is judged against
+the pipeline the GPU lanes actually offload.
+
+**Todo:** decide which CPU pipeline is the Chrome-parity reference and converge the other
+onto it (or delete it). **Acceptance:** both CPU entries produce identical pixels on all 25
+compare pages, or one entry is removed and its callers
+(`chrome_vs_simple_web_layout_compare_spec.spl`, `img_opacity_chrome159_spec.spl`,
+`simple_ide_gui_liquid_working_spec.spl`) are migrated.
