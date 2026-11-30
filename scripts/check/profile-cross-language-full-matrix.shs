@@ -27,6 +27,8 @@ set -eu
 #   --simple-seed PATH              Rust seed for the bootstrap-seed `compile --native`
 #                                   profile row (default: --simple-interp when it is a seed)
 #   --help                          show this help
+# Set SIMPLE_COMPILER_PROVENANCE for the native compiler and SIMPLE_INTERP_PROVENANCE
+# for the interpreter CLI. Adjacent .provenance.env receipts are also discovered.
 #
 # Besides `metrics`, the receipt carries a hello-build profile per Simple
 # compiler: `compile_profile` (cold and warm wall/RSS on one cache dir),
@@ -34,7 +36,7 @@ set -eu
 # `strace -f`; `children_status: unavailable` when strace is absent, never 0).
 
 usage() {
-    sed -n '16,34p' "$0"
+    sed -n '16,36p' "$0"
 }
 
 RUNS=5
@@ -233,12 +235,39 @@ record_tool() {
     fi
 }
 
+verified_simple_stage() (
+    _binary=$1
+    _manifest=${2:-$_binary.provenance.env}
+    [ -f "$_manifest" ] || exit 1
+    ROOT_DIR=$ROOT
+    BOOTSTRAP_STAGE3_FACADE_PATH="$ROOT/scripts/check/lib/bootstrap-stage3-provenance.shs"
+    STAGE4_PROVENANCE_HELPER_PATH="$ROOT/scripts/check/lib/stage4-candidate-provenance.shs"
+    export ROOT_DIR BOOTSTRAP_STAGE3_FACADE_PATH STAGE4_PROVENANCE_HELPER_PATH
+    . "$BOOTSTRAP_STAGE3_FACADE_PATH"
+    . "$STAGE4_PROVENANCE_HELPER_PATH"
+    _candidate=$(bootstrap_stage3_canonical_file "$_binary") || exit 1
+    _proof=$(bootstrap_stage3_canonical_file "$_manifest") || exit 1
+    case "$(bootstrap_stage3_manifest_value schema "$_proof")" in
+        simple-bootstrap-stage3-provenance-v3)
+            bootstrap_stage3_verify_manifest "$_proof" "$_proof" "$ROOT" \
+                "$_candidate" "$_candidate" "$_proof.authority-map.env" >/dev/null || exit 1
+            printf '%s\n' stage3 ;;
+        simple-bootstrap-stage4-provenance-v1)
+            [ "$_proof" = "$_candidate.provenance.env" ] || exit 1
+            stage4_verify_candidate_provenance "$_proof" "$_candidate" "$ROOT" >/dev/null || exit 1
+            printf '%s\n' stage4 ;;
+        *) exit 1 ;;
+    esac
+)
+
 if [ -n "$SIMPLE_NATIVE_COMPILER" ] && [ -x "$SIMPLE_NATIVE_COMPILER" ]; then
     _sn_ver=$(one_line "$SIMPLE_NATIVE_COMPILER" --version)
     if printf '%s' "$_sn_ver" | grep -Eq 'bootstrap seed only|Rust-built'; then
         record_tool "simple_native" "$SIMPLE_NATIVE_COMPILER" "diagnostic-seed" "rust-seed"
+    elif _sn_stage=$(verified_simple_stage "$SIMPLE_NATIVE_COMPILER" "${SIMPLE_COMPILER_PROVENANCE:-}" 2>/dev/null); then
+        record_tool "simple_native" "$SIMPLE_NATIVE_COMPILER" "pure-simple-$_sn_stage" "verified-provenance"
     else
-        record_tool "simple_native" "$SIMPLE_NATIVE_COMPILER" "pure-simple-stage3" "detected"
+        record_tool "simple_native" "$SIMPLE_NATIVE_COMPILER" "diagnostic-unverified" "verified-provenance-required"
     fi
 else
     record_tool "simple_native" "" "unavailable" "compiler-not-found"
@@ -246,10 +275,12 @@ fi
 
 if [ -n "$SIMPLE_INTERP_BIN" ] && [ -x "$SIMPLE_INTERP_BIN" ]; then
     _si_ver=$(one_line "$SIMPLE_INTERP_BIN" --version)
-    if "$SIMPLE_INTERP_BIN" --version 2>&1 | grep -Eq 'bootstrap seed only|Rust-built'; then
+    if printf '%s' "$_si_ver" | grep -Eq 'bootstrap seed only|Rust-built'; then
         record_tool "simple_interp" "$SIMPLE_INTERP_BIN" "diagnostic-seed-interp" "detected-seed"
+    elif _si_stage=$(verified_simple_stage "$SIMPLE_INTERP_BIN" "${SIMPLE_INTERP_PROVENANCE:-}" 2>/dev/null); then
+        record_tool "simple_interp" "$SIMPLE_INTERP_BIN" "admitted-$_si_stage-cli" "verified-provenance"
     else
-        record_tool "simple_interp" "$SIMPLE_INTERP_BIN" "pure-simple-interp" "detected"
+        record_tool "simple_interp" "$SIMPLE_INTERP_BIN" "diagnostic-unverified" "verified-provenance-required"
     fi
 else
     record_tool "simple_interp" "" "unavailable" "interpreter-not-found"
