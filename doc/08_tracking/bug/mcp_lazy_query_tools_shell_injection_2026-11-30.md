@@ -38,6 +38,12 @@ behaviour, stdout-only search output and the 51/50-line caps (`| head -N`) are
 preserved; argv is built by `_simple_pipe_search_argv`,
 `_simple_search_grep_argv` and `_simple_pipe_workspace_symbols_argv`.
 
+Behaviour deltas: a workspace-symbols timeout now reports the bounded runner's
+code (-1) instead of `timeout`'s 124. On Windows, `process_run_bounded` spawns
+via native argv (`rt_process_run_bounded`); a `.cmd`/`.bat` shim resolved by
+`_windows_resolve_cmd` goes through the runtime's `cmd.exe /d /c` escaping,
+which this fix relies on but does not re-test.
+
 ## Verification
 
 `C:/dev/keep/seeds/simple-local-20261127l.exe test
@@ -52,8 +58,8 @@ result.
 
 Other `shell_cmd` calls in the same file still interpolate client `file`,
 `line`, `rev`, `query` or `requester` values: lines 94, 113, 132, 154, 173,
-190, 196, 200, 243, 246, 265, 635, 654, 670 (workspace_symbols query/requester),
-689, 708, 727, 743, 759, 775, 784, 804, 820, 836, 845, 868 (ast-query), 887
+190, 196, 200, 243, 246, 265, 635, 654, 670,
+689 (lsp workspace_symbols query/requester), 708, 727, 743, 759, 775, 784, 804, 820, 836, 845, 868 (ast-query), 887
 (sem-query), 899. Sibling lib files `main_lazy_diag_tools.spl`,
 `main_lazy_cli_tools.spl`, `main_lazy_vcs_tools.spl`,
 `main_lazy_power_tools.spl` have the same pattern. They need the same argv
