@@ -463,7 +463,7 @@ pub use sffi::{
     rt_file_hash_sha256,
     rt_file_fsync,
     rt_dir_sync,
-    rt_file_read_under_root_bytes,
+    rt_file_read_under_root_bytes, rt_file_open_under_root_read_v1,
     rt_file_write_under_root_bytes,
     rt_file_apply_under_root_posix_mode,
     rt_file_apply_under_root_mode_tagged_v1,

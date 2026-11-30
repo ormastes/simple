@@ -2909,6 +2909,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_privspawn_run_v1", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_privspawn_free_v1", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_privspawn_wait_v1", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_file_open_under_root_read_v1", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_retained_private_credential_open_v1", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_retained_private_credential_state_v1", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_retained_private_credential_error_v1", &[I64], &[I64]),

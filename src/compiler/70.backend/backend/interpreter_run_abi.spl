@@ -6,6 +6,7 @@ use std.nogc_sync_mut.sffi.collection_capture.{
     collection_capture_note_filter, collection_capture_note_loop
 }
 
+use std.nogc_sync_mut.io.retained_file_abi.{rt_file_open_under_root_read_v1}
 use std.nogc_sync_mut.sffi.fs.{io_file_open}
 use std.nogc_sync_mut.sffi.platform.{package_host_evidence_raw}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
@@ -213,6 +214,20 @@ fn interpreter_process_governor_abi(name: text, args: [Value]) -> Result<Value, 
         rt_atomic_int_compare_exchange(first, current, replacement)
     Some(Ok(Value.Bool(exchanged)))
 
+@representation_boundary(kind: "ffi", reason: "Validated scalar-buffer payload-root ABI handoff to retained file owner", reviewers: ["ormastes", "opus-review"], capabilities: [ffi, raw_ptr])
+fn interpreter_payload_root_open_abi(args: [Value]) -> Result<Value, BackendError>:
+    if args.len() != 4: return Ok(Value.Int(-1))
+    var values: [i64] = []
+    for arg in args:
+        match arg:
+            case Value.Int(value): values.push(value)
+            case _: return Ok(Value.Int(-1))
+    if values[1] < 1 or values[1] > 32760 or values[3] < 1 or values[3] > 32760:
+        return Ok(Value.Int(-1))
+    val handle = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_file_open_under_root_read_v1(values[0], values[1], values[2], values[3])
+    Ok(Value.Int(handle))
+
 fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], program_args: [text]) -> Result<Value, BackendError>?:
     if not external: return None
     # rt_xxh3_128_text has no interpreter binding; without this it returned nil
@@ -223,6 +238,8 @@ fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], p
             case Value.String(s): return Some(Ok(Value.String(xxh3_128_hex(text_to_utf8_bytes(s)))))
             case _: return Some(Err(BackendError.type_error("rt_xxh3_128_text argument must be text", None)))
     val module_name = if owner.starts_with("std."): "lib." + owner.substring(4) else: owner
+    if module_name == "lib.nogc_sync_mut.io.retained_file_abi" and name == "rt_file_open_under_root_read_v1":
+        return Some(interpreter_payload_root_open_abi(args))
     if module_name == "lib.nogc_sync_mut.io.process_governor":
         return interpreter_process_governor_abi(name, args)
     if name == "rt_package_host_evidence" and module_name == "lib.nogc_sync_mut.sffi.platform" and args.len() == 0:

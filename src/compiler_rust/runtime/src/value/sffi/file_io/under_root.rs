@@ -257,6 +257,17 @@ mod plat {
         Ok(held)
     }
 
+    pub fn open_payload(root: &str, rel: &str) -> Result<File, i64> {
+        let segs = segments(rel).ok_or(UR_BAD_ARGS)?;
+        let (leaf, dirs) = segs.split_last().ok_or(UR_BAD_ARGS)?;
+        let held = walk(root, dirs, false)?;
+        let file = open_rel(held[held.len() - 1].as_raw_handle(), leaf,
+            READ_DATA | READ_ATTR | SYNC, 1 /* FILE_SHARE_READ only */, FILE_OPEN, NON_DIRECTORY_FILE)?;
+        check(&file, false)?;
+        if !file.metadata().map_err(|_| UR_METADATA)?.is_file() { return Err(UR_NOT_REGULAR); }
+        Ok(file)
+    }
+
     pub fn read(root: &str, rel: &str, max_bytes: i64) -> Result<Vec<u8>, i64> {
         let segs = segments(rel).ok_or(UR_BAD_ARGS)?;
         let (leaf, dirs) = segs.split_last().ok_or(UR_BAD_ARGS)?;
@@ -417,6 +428,19 @@ mod plat {
         Ok(current)
     }
 
+    pub fn open_payload(root: &str, rel: &str) -> Result<File, i64> {
+        let segs = segments(rel).ok_or(UR_BAD_ARGS)?;
+        let (leaf, dirs) = segs.split_last().ok_or(UR_BAD_ARGS)?;
+        let parent = walk(root, dirs, false)?;
+        let name = cstr(leaf)?;
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        if fd < 0 { return Err(UR_OPEN); }
+        let file = unsafe { File::from_raw_fd(fd) };
+        if !file.metadata().map_err(|_| UR_METADATA)?.is_file() { return Err(UR_NOT_REGULAR); }
+        Ok(file)
+    }
+
     pub fn read(root: &str, rel: &str, max_bytes: i64) -> Result<Vec<u8>, i64> {
         let segs = segments(rel).ok_or(UR_BAD_ARGS)?;
         let (leaf, dirs) = segs.split_last().ok_or(UR_BAD_ARGS)?;
@@ -566,6 +590,81 @@ mod staged_mode_tests {
         std::fs::hard_link(root.join("payload"), root.join("hardlink")).unwrap();
         assert_eq!(apply_mode_under_root(text, "hardlink", 0o400), 0);
         assert_eq!(std::fs::metadata(root.join("payload")).unwrap().permissions().mode(), before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// Transfer a confined regular descriptor to the existing retained-file owner.
+/// Root ancestors are caller trust; final root and every relative entry are nofollow.
+#[cfg(any(target_os = "linux", windows))]
+pub fn open_payload_under_root(root: &str, rel: &str) -> Result<std::fs::File, i64> {
+    if root.is_empty() || root.len() > 32760 || root.contains('\0') || rel.len() > 32760 {
+        return Err(UR_BAD_ARGS);
+    }
+    if segments(rel).ok_or(UR_BAD_ARGS)?.len() > 64 { return Err(UR_BAD_ARGS); }
+    let mut normalized = root;
+    #[cfg(windows)]
+    while normalized.len() > 1 && (normalized.ends_with('/') || normalized.ends_with('\\')) &&
+            !(normalized.len() == 3 && normalized.as_bytes()[1] == b':') {
+        normalized = &normalized[..normalized.len() - 1];
+    }
+    #[cfg(target_os = "linux")]
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized = &normalized[..normalized.len() - 1];
+    }
+    plat::open_payload(normalized, rel)
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod payload_root_tests {
+    use super::open_payload_under_root;
+    use std::io::Read;
+    fn fixture() -> std::path::PathBuf {
+        let tick = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("simple-payload-root-{}-{tick}", std::process::id()));
+        std::fs::create_dir_all(root.join("nested")).unwrap();
+        std::fs::write(root.join("nested/payload"), [0u8, 255, 128, 1, 2, 3, 4]).unwrap();
+        root
+    }
+    #[test]
+    fn payload_root_binary_chunks_and_path_refusals() {
+        let root = fixture();
+        let mut file = open_payload_under_root(root.to_str().unwrap(), "nested/payload").unwrap();
+        let mut chunk = [0u8; 3];
+        assert_eq!(file.read(&mut chunk).unwrap(), 3);
+        assert_eq!(chunk, [0, 255, 128]);
+        assert_eq!(file.read(&mut chunk).unwrap(), 3);
+        assert_eq!(chunk, [1, 2, 3]);
+        assert_eq!(file.read(&mut chunk).unwrap(), 1);
+        assert_eq!(chunk[0], 4);
+        assert_eq!(file.read(&mut chunk).unwrap(), 0);
+        drop(file);
+        for rel in ["../outside", "/absolute", "nested/../payload", "nested", "nested/missing", "nested//payload"] {
+            assert!(open_payload_under_root(root.to_str().unwrap(), rel).is_err(), "{rel}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn payload_root_windows_denies_write_and_delete_until_drop() {
+        let root = fixture();
+        let file = open_payload_under_root(root.to_str().unwrap(), "nested/payload").unwrap();
+        assert!(std::fs::OpenOptions::new().write(true).open(root.join("nested/payload")).is_err());
+        assert!(std::fs::remove_file(root.join("nested/payload")).is_err());
+        drop(file);
+        std::fs::OpenOptions::new().write(true).open(root.join("nested/payload")).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn payload_root_linux_refuses_symlink_component_and_trailing_root_symlink() {
+        use std::os::unix::fs::symlink;
+        let root = fixture();
+        symlink(root.join("nested"), root.join("alias")).unwrap();
+        symlink(root.join("nested/payload"), root.join("leaf")).unwrap();
+        assert!(open_payload_under_root(root.to_str().unwrap(), "alias/payload").is_err());
+        assert!(open_payload_under_root(root.to_str().unwrap(), "leaf").is_err());
+        assert!(open_payload_under_root(&format!("{}/alias/", root.display()), "payload").is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

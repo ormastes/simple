@@ -19245,6 +19245,8 @@ done:
 }
 #endif
 
+#include "platform/runtime_payload_root_read_private.h"
+
 int64_t rt_file_read_under_root_bytes(const uint8_t* root_ptr, uint64_t root_len,
         const uint8_t* rel_ptr, uint64_t rel_len, int64_t max_bytes) {
     const int64_t rt_nil = 3;
