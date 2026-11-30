@@ -497,6 +497,47 @@ selftest() {
         esac
     fi
 
+    # 14 cache key must include headers outside src/runtime (e.g.
+    #    examples/09_embedded/simple_os/arch/common/*.h). When only such a
+    #    header breaks in a new commit while src/runtime is unchanged, the
+    #    content digest must change and invalidate the green marker cache
+    #    instead of serving a stale cached PASS.
+    _total=$((_total + 1))
+    if ! command -v git >/dev/null 2>&1; then
+        _bad="$_bad fixture14_cache_git_unavailable"
+    else
+        _c14="$TMPROOT/fx14cache"
+        _c14cache="$TMPROOT/fx14_marker"
+        _c14sdk="examples/09_embedded/simple_os/arch/common"
+        mkdir -p "$_c14/src/runtime" "$_c14/$_c14sdk" "$_c14cache"
+        printf '#define SPL_FX14_VALUE 0\n' >"$_c14/$_c14sdk/fx14_shared.h"
+        printf '#include "../../%s/fx14_shared.h"\nint spl_fx14(void) { return SPL_FX14_VALUE; }\n' \
+            "$_c14sdk" >"$_c14/src/runtime/fx14.c"
+        ( cd "$_c14" \
+          && git init -q . \
+          && git config user.email selftest@example.com \
+          && git config user.name selftest \
+          && git add -A && git commit -q -m green ) >/dev/null 2>&1
+        _c14out1=$(C_RUNTIME_COMPILES_SELFTEST_CHILD=1 C_RUNTIME_GREEN_MARKER_DIR="$_c14cache" sh "$0" --root "$_c14" --rev HEAD 2>&1 | tail -1)
+        _c14out2=$(C_RUNTIME_COMPILES_SELFTEST_CHILD=1 C_RUNTIME_GREEN_MARKER_DIR="$_c14cache" sh "$0" --root "$_c14" --rev HEAD 2>&1 | tail -1)
+        printf 'this is not valid C at all ]]]\n' >"$_c14/$_c14sdk/fx14_shared.h"
+        ( cd "$_c14" && git add -A && git commit -q -m broken ) >/dev/null 2>&1
+        _c14out3=$(C_RUNTIME_COMPILES_SELFTEST_CHILD=1 C_RUNTIME_GREEN_MARKER_DIR="$_c14cache" sh "$0" --root "$_c14" --rev HEAD 2>&1 | tail -1)
+        case "$_c14out1" in
+          "PASS — 1 file(s) compiled, 0 errors (0 skipped for unavailable external dependencies)")
+            case "$_c14out2" in
+              "PASS — "*"compile skipped")
+                case "$_c14out3" in
+                  "FAIL — 1 file(s) failed to compile: src/runtime/fx14.c "*)
+                    _pass=$((_pass + 1)) ;;
+                  *) _bad="$_bad fixture14_stale_cache_hit_on_broken_header(got=[$_c14out3])" ;;
+                esac ;;
+              *) _bad="$_bad fixture14_cache_did_not_hit_identical(got=[$_c14out2])" ;;
+            esac ;;
+          *) _bad="$_bad fixture14_initial_compile_failed(got=[$_c14out1])" ;;
+        esac
+    fi
+
     printf '%s: selftest %s/%s fixtures correct\n' "$SELF_NAME" "$_pass" "$_total"
     if [ "$_pass" -ne "$_total" ]; then
         printf '%s: FAILING FIXTURES:%s\n' "$SELF_NAME" "$_bad"
@@ -571,7 +612,7 @@ if [ -n "$CFG_REV" ]; then
     if [ "$C_RUNTIME_MARKER_DIR" != none ]; then
         _c_digest=$( {
             ( cd "$_git_root" && git rev-parse "$CFG_REV:$CFG_SCAN_DIR" )
-            ( cd "$_git_root" && git ls-tree -r "$CFG_REV" -- "$@" )
+            ( cd "$_git_root" && git ls-tree -r "$CFG_REV" -- src tools examples/09_embedded/simple_os | grep '\.h$' )
             sha256sum "$0" 2>/dev/null
             "$CC_BIN" --version 2>/dev/null | head -1
             uname -m
