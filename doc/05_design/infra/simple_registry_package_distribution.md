@@ -186,6 +186,17 @@ SHA-256 and length. The child repeats the same generation and policy revision
 and expires within the parent window. Durable revision recording, key rotation,
 and mandatory policy evaluation remain separate gates.
 
+The initial static HTTPS reader uses a configured metadata origin and path
+prefix. It fetches `snapshot.sdn` and its 64-byte detached
+`snapshot.ed25519` signature, then reads policy, shard and sidecar documents
+from `objects/sha256/<digest>.sdn`. The shard signature is served as
+`objects/sha256/<shard-digest>.ed25519`. The reader verifies each parent
+before using its object references and selects an archive only after checking
+the policy and sidecar. Metadata requests require an exact-length HTTP response
+framing, with `application/sdn` for documents and `application/octet-stream`
+for signatures. Snapshot signature and snapshot bytes must agree even during
+deployment of a new generation.
+
 Public read resources are bounded HTTPS GETs: small descriptor, authenticated
 trust/snapshot, sparse version shards, complete dependency/target sidecars,
 revisioned expiring policy, optional non-authoritative search, immutable artifacts.

@@ -1,9 +1,12 @@
+use app.pkg.registry_transport.{registry_metadata_object_target, registry_snapshot_target}
 use std.nogc_sync_mut.http_client.bounded_response_v1.{BoundedHttpReadV1, bounded_http_response_length_for_media_v1,
     bounded_http_response_length_v1}
 use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1}
 use std.nogc_sync_mut.http_client.bounded_transport_v1.{bounded_https_get_bytes_v1}
 
 fn main() -> i64:
+    if not _probe_registry_metadata_paths():
+        return 1
     val header = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 3\r\nConnection: close\r\n\r\n"
     match bounded_http_response_length_for_media_v1(header, 3, "application/octet-stream"):
         case Ok(size):
@@ -59,3 +62,30 @@ fn _probe_http_refused(result: Result<i64, text>, expected: text) -> bool:
     match result:
         case Ok(_): false
         case Err(reason): reason == expected
+
+fn _probe_registry_metadata_paths() -> bool:
+    val base = BoundedHttpTargetV1(tls: true, host: "packages.example.org", port: 443, address: "192.0.2.5", path: "/registry")
+    val digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    match registry_snapshot_target(base, false):
+        case Ok(target):
+            if target.path != "/registry/snapshot.sdn" or target.host != base.host or target.address != base.address:
+                print "FAIL snapshot lookup changed the configured registry origin or prefix"
+                return false
+        case Err(reason):
+            print "FAIL valid registry snapshot target: {reason}"
+            return false
+    match registry_metadata_object_target(base, digest, true):
+        case Ok(target):
+            if target.path != "/registry/objects/sha256/" + digest + ".ed25519":
+                print "FAIL shard signature lookup did not derive its path from the authenticated digest"
+                return false
+        case Err(reason):
+            print "FAIL valid registry object target: {reason}"
+            return false
+    match registry_metadata_object_target(base, "../snapshot", false):
+        case Ok(_):
+            print "FAIL invalid object digest selected a registry path"
+            return false
+        case Err(_): ()
+    print "PASS metadata routes preserve the configured registry and derive immutable object paths from SHA-256"
+    true

@@ -374,7 +374,7 @@ UV01–UV44 are individually retained in the canonical design. Verification must
 map each row to shipped implementation or the explicit adaptation/measurement
 decision and evidence; “uv parity” or source presence does not discharge them.
 
-## Rollout and bounded verification
+## Static HTTPS install planning
 
 The registry apply path derives its HTTPS hostname, port and request path from
 an artifact location in the verified release shard. The provider supplies the
@@ -384,6 +384,16 @@ identity. The Windows RC.71 diagnostic executed selection and endpoint binding
 and rejected a changed archive length and a missing location. This run used
 constructed shard references. Full signed metadata, remote download and CLI
 activation still require integrated execution.
+
+The HTTPS planner now fetches a snapshot from the configured registry, verifies
+it, and follows its policy and release shard digests. It verifies the shard
+before fetching the release sidecar. The HTTPS and supplied-byte entrypoints
+share variant selection and policy evaluation.
+Windows RC.71 diagnostics passed metadata route construction, invalid digest
+refusal, bounded binary framing and existing install selection and policy
+cases. A live signed HTTPS registry remains an integration gate.
+
+## Rollout and bounded verification
 
 1. Local controlled registry: real verified package install and pure algorithms.
 2. Limited official compiler/tools: actual protocols/closure, rollback and denial.

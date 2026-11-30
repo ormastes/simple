@@ -2,9 +2,40 @@
 # target from their registry binding or an authenticated artifact location.
 use app.pkg.archive_selection.{PackageArchiveSelection}
 use app.pkg.release_sidecar.{PackageReleaseSidecarBinding}
-use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1, bounded_http_target_validate_v1}
 use std.nogc_sync_mut.http_client.bounded_response_v1.{BOUNDED_HTTP_BODY_LIMIT_V1}
 use std.nogc_sync_mut.http_client.bounded_transport_v1.{bounded_https_get_bytes_v1}
+
+pub fn registry_snapshot_target(base: BoundedHttpTargetV1, signature: bool) -> Result<BoundedHttpTargetV1, text>:
+    _registry_path_target(base, if signature: "snapshot.ed25519" else: "snapshot.sdn")
+
+pub fn registry_metadata_object_target(base: BoundedHttpTargetV1, digest: text,
+        signature: bool) -> Result<BoundedHttpTargetV1, text>:
+    if not sha256_lower_hex_valid(digest):
+        return Err("Registry metadata object requires an exact SHA-256 reference")
+    val suffix = if signature: ".ed25519" else: ".sdn"
+    _registry_path_target(base, "objects/sha256/" + digest + suffix)
+
+fn _registry_path_target(base: BoundedHttpTargetV1, relative: text) -> Result<BoundedHttpTargetV1, text>:
+    if not base.tls:
+        return Err("Registry metadata endpoint requires HTTPS")
+    bounded_http_target_validate_v1(base)?
+    val prefix = if base.path.ends_with("/"): base.path else: base.path + "/"
+    val target = BoundedHttpTargetV1(tls: true, host: base.host, port: base.port, address: base.address, path: prefix + relative)
+    bounded_http_target_validate_v1(target)?
+    Ok(target)
+
+pub fn fetch_registry_metadata_document(target: BoundedHttpTargetV1, timeout_ms: i64) -> Result<[u8], text>:
+    bounded_https_get_bytes_v1(target, "application/sdn", timeout_ms, 1048576)
+
+pub fn fetch_registry_metadata_signature(target: BoundedHttpTargetV1, timeout_ms: i64) -> Result<[u8], text>:
+    _fetch_registry_exact_bytes(target, 64, "application/octet-stream", timeout_ms)
+
+pub fn fetch_registry_policy(target: BoundedHttpTargetV1, length: i64, timeout_ms: i64) -> Result<[u8], text>:
+    if length > 1048576:
+        return Err("Registry policy exceeds its metadata byte limit")
+    _fetch_registry_exact_bytes(target, length, "application/sdn", timeout_ms)
 
 pub fn fetch_package_release_sidecar(target: BoundedHttpTargetV1, binding: PackageReleaseSidecarBinding,
         timeout_ms: i64) -> Result<[u8], text>:

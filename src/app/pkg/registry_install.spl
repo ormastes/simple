@@ -2,10 +2,13 @@
 use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
 use app.pkg.archive_host.{PackageArchiveHost}
 use app.pkg.archive_selection.{PackageArchiveRequest, PackageArchiveSelection, select_package_archive}
-use app.pkg.registry_policy.{PackageInstallPolicyContext, decode_package_registry_policy, require_registry_install_policy}
-use app.pkg.registry_release_shard.{package_release_archive_endpoint, verify_package_release_shard}
+use app.pkg.registry_policy.{PackageInstallPolicyContext, PackageRegistryPolicy, decode_package_registry_policy, require_registry_install_policy}
+use app.pkg.registry_release_shard.{PackageReleaseShardReference, package_release_archive_endpoint, verify_package_release_shard}
 use app.pkg.registry_snapshot.{PackageShardRequest, PackageSnapshotTrust, verify_package_snapshot}
+use app.pkg.registry_transport.{fetch_package_release_sidecar, fetch_registry_metadata_document, fetch_registry_metadata_signature,
+    fetch_registry_policy, registry_metadata_object_target, registry_snapshot_target}
 use app.pkg.release_sidecar.{decode_package_release_artifacts}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1}
 
 pub struct PackageRegistryInstallMetadata:
     snapshot: [u8]
@@ -25,9 +28,32 @@ pub fn plan_registry_package_install(metadata: PackageRegistryInstallMetadata,
     val snapshot = verify_package_snapshot(metadata.snapshot, metadata.snapshot_signature, trust, shard)?
     val policy = decode_package_registry_policy(metadata.policy, snapshot)?
     val release = verify_package_release_shard(metadata.release_shard, metadata.release_shard_signature, snapshot.shard, identity)?
-    val artifacts = decode_package_release_artifacts(metadata.release_sidecar, release.sidecar)?
+    _plan_bound_registry_release(metadata.release_sidecar, release, policy, trust.now_unix_seconds, request, host)
+
+pub fn plan_https_registry_package_install(base: BoundedHttpTargetV1, timeout_ms: i64,
+        trust: PackageSnapshotTrust, shard: PackageShardRequest, identity: PackageDescriptorIdentity,
+        request: PackageArchiveRequest, host: PackageArchiveHost) -> Result<PackageRegistryInstallPlan, text>:
+    if identity.registry != trust.registry:
+        return Err("Requested package belongs to a different registry")
+    val snapshot_bytes = fetch_registry_metadata_document(registry_snapshot_target(base, false)?, timeout_ms)?
+    val snapshot_signature = fetch_registry_metadata_signature(registry_snapshot_target(base, true)?, timeout_ms)?
+    val snapshot = verify_package_snapshot(snapshot_bytes, snapshot_signature, trust, shard)?
+    val policy_target = registry_metadata_object_target(base, snapshot.policy_sha256, false)?
+    val policy_bytes = fetch_registry_policy(policy_target, snapshot.policy_length, timeout_ms)?
+    val policy = decode_package_registry_policy(policy_bytes, snapshot)?
+    val shard_digest = snapshot.shard.expected_sha256
+    val shard_bytes = fetch_registry_metadata_document(registry_metadata_object_target(base, shard_digest, false)?, timeout_ms)?
+    val shard_signature = fetch_registry_metadata_signature(registry_metadata_object_target(base, shard_digest, true)?, timeout_ms)?
+    val release = verify_package_release_shard(shard_bytes, shard_signature, snapshot.shard, identity)?
+    val sidecar_target = registry_metadata_object_target(base, release.sidecar.sha256, false)?
+    val sidecar = fetch_package_release_sidecar(sidecar_target, release.sidecar, timeout_ms)?
+    _plan_bound_registry_release(sidecar, release, policy, trust.now_unix_seconds, request, host)
+
+fn _plan_bound_registry_release(sidecar: [u8], release: PackageReleaseShardReference, policy: PackageRegistryPolicy,
+        now_unix_seconds: i64, request: PackageArchiveRequest, host: PackageArchiveHost) -> Result<PackageRegistryInstallPlan, text>:
+    val artifacts = decode_package_release_artifacts(sidecar, release.sidecar)?
     val selection = select_package_archive(artifacts, request, host)?
-    val context = PackageInstallPolicyContext(policy: policy, release: release, now_unix_seconds: trust.now_unix_seconds)
+    val context = PackageInstallPolicyContext(policy: policy, release: release, now_unix_seconds: now_unix_seconds)
     require_registry_install_policy(selection, context)?
     package_release_archive_endpoint(release, selection)?
     Ok(PackageRegistryInstallPlan(selection: selection, policy_context: context))
