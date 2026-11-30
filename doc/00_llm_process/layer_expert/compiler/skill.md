@@ -217,7 +217,7 @@ A converted site keeps its builtin `Dict` field and gains an i64 handle field
 the original Dict code when it is negative, so an unselected site costs one integer
 compare. A selected site opens an `AdaptiveMap` pinned to linear / hash / ordered in
 `00.common/data/collection_site_alt_v1.spl` once, at construction, and uses the typed
-functions there (`site_alt_<k>_<v>_{open,has,get,set,remove,clear,copy,len}_v1`).
+functions there (`site_alt_<k>_<v>_{open,has,get,set,remove,clear,len,algorithm}_v1`).
 Point operations only: a site that iterates its Dict must not be converted, because
 the algorithms do not all keep insertion order. The selection itself (site id ->
 token) lives in `00.common/data/collection_site_select_v1.spl`, which imports no
@@ -230,5 +230,5 @@ variable is set. `SIMPLE_COLLECTION_POLICY_EXPLAIN=1` prints one line per site.
 A rule with `pin: false` is a hint and still selects when no pin exists.
 Sites so far: driver `native_parsed_classifications`,
 `native_parsed_objectless_proofs`; MIR `extern_fn_symbols`.
-On the seed interpreter `use lazy` does not defer a module load, so the alt and
-latch modules are parsed at start even when nothing is selected.
+Off-path RSS from the alt/latch modules is avoided once the seed `use lazy` fix
+(#12957) defers loading unused lazy imports when nothing is selected.
