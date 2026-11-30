@@ -210,6 +210,23 @@ also gives each Windows bootstrap compilation a fresh IR and object path.
 [Combined validation](https://github.com/ormastes/simple/actions/runs/46291539280)
 [Private staging validation](https://github.com/ormastes/simple/actions/runs/46297490793)
 
+Both runs were cancelled at their Windows job time limit. The combined
+candidate still reported size `-1` on reused LLVM IR paths after writing
+71,283 bytes for `compiler.frontend.core.interpreter.env` and 96,218 bytes for
+`compiler.frontend.core.interpreter.eval_units`. Diagnostic artifact
+`15335613966` contains `evidence/step.log` with SHA-256
+`d71577ec28e5fdbb7e4dab19256fdbac1af619a3e5ca9f49a46297dfb0f78f09`.
+[Combined Windows rung 2 job](https://github.com/ormastes/simple/actions/runs/46291539280/job/141449066051)
+
+The private staging job admitted one serial file worker on the hosted
+runner. Diagnostic artifact `15338488881` retained 595 passing HIR receipts,
+595 passing MIR receipts, 536 object files, and zero failed terminal receipts.
+Its `evidence/step.log` SHA-256 is
+`e98970113cc2616417436f3f5e915e2de12dc605d0051ba5e2e7f8d23cedfcba`.
+The cache preserves completed work. The Phase 2 link and Hello receipt are
+still required before handing off to Phase 3.
+[Private staging Windows rung 2 job](https://github.com/ormastes/simple/actions/runs/46297490793/job/141466042941)
+
 A local C provider probe used the Phase 1 artifact from the provider branch
 at `f87df1da9dac6d10ad4f20ede3fa160275ba2dfc`. The compiler SHA-256 was
 `21fda6f0a840e680066383af4026a7f17cd923e78157f4270aab2587d18ac4f7`.
