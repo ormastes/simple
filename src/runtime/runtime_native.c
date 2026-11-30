@@ -120,6 +120,7 @@ typedef SSIZE_T ssize_t;
 #include <psapi.h>
 #include "platform/windows_raw_mapping.h"
 #include "platform/spl_win_utf16_private.h"
+#include "platform/windows_batch_args_private.h"
 #endif
 
 #if defined(_MSC_VER)
@@ -19898,6 +19899,13 @@ int64_t rt_process_run_inherit(const char* cmd, uint64_t cmd_len, SplArray* args
      * directly. */
     const char** wargv = (const char**)rt_observed_calloc_v1((size_t)argc + 2, sizeof(char*));
     int64_t code = -1;
+    /* A .bat/.cmd target is re-parsed by cmd.exe: refuse metacharacters
+     * (platform/windows_batch_args_private.h), exactly like the other
+     * Windows argv spawn paths. */
+    if (wargv && !win_cmd_batch_args_allowed(command, (const char* const*)argv, argc)) {
+        free(wargv);
+        wargv = NULL;
+    }
     if (wargv) {
         wargv[0] = command;
         for (int64_t i = 0; i < argc; i++) wargv[i + 1] = argv[i];
