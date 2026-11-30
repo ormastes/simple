@@ -32,14 +32,19 @@ fn validate_archive_path(path: text) -> Result<bool, text>:
             return Err("Package archive path component is too long")
     Ok(true)
 
-pub fn validate_package_archive_paths(files: [UstarFile]) -> Result<(), text>:
-    var file_paths: Dict<text, bool> = {}
-    var directories: Dict<text, text> = {}
-    for file in files:
-        val path = file.path
+# Shared incremental destination inventory. Buffered and streaming consumers
+# use identical host-path collision rules without rescanning previous members.
+pub class PackageArchivePathSetV1:
+    var file_paths: Dict<text, bool>
+    var directories: Dict<text, text>
+
+    static fn create() -> PackageArchivePathSetV1:
+        PackageArchivePathSetV1(file_paths: {}, directories: {})
+
+    me accept(path: text) -> Result<(), text>:
         validate_archive_path(path)?
         val key = str_to_lower(path)
-        if file_paths.contains_key(key) or directories.contains_key(key):
+        if self.file_paths.contains_key(key) or self.directories.contains_key(key):
             return Err("Conflicting package archive path: {path}")
         var parent = ""
         val components = path.split("/")
@@ -51,13 +56,19 @@ pub fn validate_package_archive_paths(files: [UstarFile]) -> Result<(), text>:
             else:
                 parent = parent + "/" + component
             val folded_parent = str_to_lower(parent)
-            if file_paths.contains_key(folded_parent):
+            if self.file_paths.contains_key(folded_parent):
                 return Err("Package archive file conflicts with a directory: {parent}")
-            if directories.contains_key(folded_parent):
-                if directories[folded_parent] != parent:
+            if self.directories.contains_key(folded_parent):
+                if self.directories[folded_parent] != parent:
                     return Err("Conflicting package archive directory spelling: {parent}")
             else:
-                directories[folded_parent] = parent
+                self.directories[folded_parent] = parent
             index = index + 1
-        file_paths[key] = true
+        self.file_paths[key] = true
+        Ok(())
+
+pub fn validate_package_archive_paths(files: [UstarFile]) -> Result<(), text>:
+    var paths = PackageArchivePathSetV1.create()
+    for file in files:
+        paths.accept(file.path)?
     Ok(())
