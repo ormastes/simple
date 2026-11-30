@@ -293,6 +293,17 @@ fn remove_package_link(packages_dir: text, name: text, lock: LockFile?) -> bool:
     file_delete(destination)
 
 
+# Cooperating writers hold the project lock. This extra content check avoids
+# undoing an unexpected edit by an outside editor; it is not a filesystem CAS.
+fn restore_package_manifest_if_unchanged(path: text, expected: text, original: text) -> bool:
+    val current = match _read_package_source(path):
+        case Ok(value): value
+        case Err(_): return false
+    if current != expected:
+        return false
+    file_atomic_write(path, original)
+
+
 fn remove_windows_git_dependency(manifest_path: text, original: text, updated: text,
         packages_dir: text, name: text, lock: LockFile?) -> Result<bool, text>:
     if not valid_package_view_name(name):
@@ -339,7 +350,7 @@ fn remove_windows_git_dependency(manifest_path: text, original: text, updated: t
         git_package_view_matches(destination, entry.git_url, identity, entry.git_commit)
     if not unchanged or not file_rename(destination, scratch + "/checkout"):
         dir_remove(scratch, false)
-        if not file_atomic_write(manifest_path, original):
+        if not restore_package_manifest_if_unchanged(manifest_path, updated, original):
             return Err("view relocation refused and manifest rollback failed; inspect retained view")
         return Err("view relocation refused; original manifest restored")
     Ok(true)
@@ -363,7 +374,7 @@ fn remove_posix_package_dependency(manifest_path: text, original: text, updated:
         return Err("failed to write package manifest; original view retained")
     if dir_is_real_no_follow(packages_dir):
         if not remove_package_link(packages_dir, name, lock):
-            if not file_atomic_write(manifest_path, original):
+            if not restore_package_manifest_if_unchanged(manifest_path, updated, original):
                 return Err("view removal refused and manifest rollback failed; view retained")
             return Err("view removal refused; original manifest restored")
     Ok(true)
@@ -562,6 +573,15 @@ fn _install_package_layout_locked(layout: PackageInstallLayout, frozen: bool, dr
 
 fn do_add(project_dir: text, package_spec: text, git_url: text, git_branch: text,
           git_tag: text, path_dep: text, is_dev: bool) -> i64:
+    val handle = file_lock(project_dir + "/package.lock.sdn.view-writer", 10)
+    if handle < 0:
+        return 1
+    val result = _do_add_locked(project_dir, package_spec, git_url, git_branch, git_tag, path_dep, is_dev)
+    file_unlock(handle)
+    result
+
+fn _do_add_locked(project_dir: text, package_spec: text, git_url: text, git_branch: text,
+          git_tag: text, path_dep: text, is_dev: bool) -> i64:
     val manifest_path = "{project_dir}/package.sdn"
     # Parse name and optional version from spec
     var name = package_spec
@@ -636,7 +656,7 @@ fn do_add(project_dir: text, package_spec: text, git_url: text, git_branch: text
         # Add new section at end
         new_source = "{source}\n{section}:\n{dep_sdn}"
 
-    val wrote = file_write(manifest_path, new_source)
+    val wrote = file_atomic_write(manifest_path, new_source)
     if not wrote:
         print "pkg add: failed to write {manifest_path}"
         return 1
@@ -650,7 +670,13 @@ fn do_add(project_dir: text, package_spec: text, git_url: text, git_branch: text
 
     # Auto-install the new dependency
     print ""
-    do_install(project_dir: project_dir, frozen: false, dry_run: false, include_dev: is_dev)
+    val layout = PackageInstallLayout(manifest_path: project_dir + "/package.sdn",
+        lock_path: project_dir + "/package.lock.sdn", view_path: project_dir + "/packages")
+    match _install_package_layout_locked(layout, false, false, is_dev, false):
+        case Ok(_): 0
+        case Err(reason):
+            print "pkg add: {reason}"
+            1
 
 
 # ============================================================================
