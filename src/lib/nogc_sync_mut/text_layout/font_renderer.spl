@@ -1457,6 +1457,18 @@ class FontAtlasPark:
     owner_sequence: i64
     unpublished_mutation: bool = false
 
+# One run `stage_text_with_advances_configured` staged, kept so the same run
+# is not measured, laid out, staged and pen-phased again on the next frame:
+# a warm web frame reuses its layout, so every run arrives unchanged (79 runs
+# and 1.36 s of a 5.3 s warm 3840x2160 frame on the interpreter lane).
+# `quads` point into the atlas, so every entry is dropped with it
+# (`_reset_font_atlas`). Dropped whole at FONT_STAGED_RUN_CACHE_LIMIT too.
+class FontStagedRun:
+    advances: [i32]
+    quads: [FontRenderQuad]
+
+pub val FONT_STAGED_RUN_CACHE_LIMIT: i64 = 1024
+
 fn font_atlas_park_key(font_identity: text, face_generation: i64) -> text:
     "font-atlas-park-v1|" + font_identity.len().to_string() + ":" + font_identity +
         "|face-generation=" + face_generation.to_string()
@@ -1590,6 +1602,13 @@ class FontRenderer:
     # The full glyph of plan entry `tile_full_entry`, kept across its tiles.
     tile_full_entry: i64 = -1
     tile_full_glyphs: [CachedGlyph] = []
+    # Runs kept for reuse (`FontStagedRun`) and their slot by `_staged_run_key`.
+    # Fields, not module state: the quads are only good for THIS renderer's
+    # atlas, and a copy of the renderer that is thrown away takes them along.
+    # Set by every constructor: a class-field default is not load-bearing on
+    # the freestanding lane (see the staged_* note above).
+    staged_runs: [FontStagedRun] = []
+    staged_run_index: Dict<text, i64> = {}
     # Boolean-only native diagnostic receipts for the array-bearing batch
     # boundary. They distinguish local quad production, inbound aggregate
     # transport, and final staged-field storage without returning an aggregate
@@ -1625,7 +1644,8 @@ class FontRenderer:
             atlas_pixels: [], atlas_codepoints: [], atlas_face_ids: [], atlas_face_generations: [], atlas_glyph_indices: [], atlas_font_sizes: [],
             atlas_xs: [], atlas_ys: [], atlas_widths: [], atlas_heights: [],
             atlas_cursor_x: 0, atlas_cursor_y: 0, atlas_row_height: 0,
-            atlas_generation: 0, atlas_face_generation: -1, atlas_font_identity: ""
+            atlas_generation: 0, atlas_face_generation: -1, atlas_font_identity: "",
+            staged_runs: [], staged_run_index: {}
         )
         renderer
 
@@ -1641,7 +1661,8 @@ class FontRenderer:
             atlas_pixels: [], atlas_codepoints: [], atlas_face_ids: [], atlas_face_generations: [], atlas_glyph_indices: [], atlas_font_sizes: [],
             atlas_xs: [], atlas_ys: [], atlas_widths: [], atlas_heights: [],
             atlas_cursor_x: 0, atlas_cursor_y: 0, atlas_row_height: 0,
-            atlas_generation: 0, atlas_face_generation: -1, atlas_font_identity: ""
+            atlas_generation: 0, atlas_face_generation: -1, atlas_font_identity: "",
+            staged_runs: [], staged_run_index: {}
         )
         renderer
 
@@ -1665,7 +1686,8 @@ class FontRenderer:
             atlas_pixels: [], atlas_codepoints: [], atlas_face_ids: [], atlas_face_generations: [], atlas_glyph_indices: [], atlas_font_sizes: [],
             atlas_xs: [], atlas_ys: [], atlas_widths: [], atlas_heights: [],
             atlas_cursor_x: 0, atlas_cursor_y: 0, atlas_row_height: 0,
-            atlas_generation: 0, atlas_face_generation: -1, atlas_font_identity: ""
+            atlas_generation: 0, atlas_face_generation: -1, atlas_font_identity: "",
+            staged_runs: [], staged_run_index: {}
         )
         renderer
 
@@ -3757,6 +3779,8 @@ class FontRenderer:
 
     me _reset_font_atlas(face_generation: i64, font_identity: text):
         self.atlas_pixels = [0u32; FONT_ATLAS_WIDTH * FONT_ATLAS_HEIGHT]
+        self.staged_runs = []
+        self.staged_run_index = {}
         self.atlas_codepoints = []
         self.atlas_face_ids = []
         self.atlas_face_generations = []
@@ -4317,6 +4341,9 @@ class FontRenderer:
         if not font_render_config_selection_supported(config) or not self._ensure_render_config_face(config):
             return self._stage_invalid_config(config)
         self._activate_render_config(config)
+        val run_key = self._staged_run_key(content, color, pen_origin_milli, size_milli, letter_milli, word_milli)
+        if run_key != "" and self._restage_kept_run(run_key, advance_widths, config):
+            return self.staged_quads.len()
         # Phase-0 LCD cells are deferred for this pass: most glyphs of an LCD
         # run are drawn from a quarter-phase cell, and the phase-0 cell the
         # staging pass rastered for each of them first (about 13 ms per cold
@@ -4332,7 +4359,72 @@ class FontRenderer:
                 self._reset_font_atlas(self.atlas_face_generation, self.atlas_font_identity)
                 self._stage_text_with_advances_active(content, advance_widths, color, config, pen_origin_milli, size_milli, letter_milli, word_milli)
         self._apply_staged_config(config)
+        if run_key != "":
+            self._keep_staged_run(run_key, advance_widths)
         self.staged_quads.len()
+
+    # Key of a run in `staged_runs`: everything but the advances that decides
+    # its staged quads. "" for a run that is never kept: a tile plan stages no
+    # atlas cell, and only a live rasterizer identity names the face (as for
+    # `_fallback_ascent_keys`). Call after `_activate_render_config`.
+    fn _staged_run_key(content: text, color: u32, pen_origin_milli: i64, size_milli: i64, letter_milli: i64, word_milli: i64) -> text:
+        if self.tile_plan_mode or content == "":
+            return ""
+        if val rasterizer = self.ttf_rasterizer:
+            return "{rasterizer.cache_identity()}|{rasterizer.cache_identity_generation()}|{self.active_render_config_identity}|lcd={self.lcd_text}|{color}|{pen_origin_milli}|{size_milli}|{letter_milli}|{word_milli}|{content}"
+        ""
+
+    # Publish the kept run `key` as the staged payload, exactly as staging it
+    # again would: the same quads, the atlas as it is now, no dirty cell.
+    # False when the run is not kept (or was kept with other advances).
+    me _restage_kept_run(key: text, advance_widths: [i32], config: FontRenderConfig) -> bool:
+        if not self.staged_run_index.contains_key(key):
+            return false
+        var face_generation: i64 = self.atlas_face_generation
+        var font_identity = self.atlas_font_identity
+        if val rasterizer = self.ttf_rasterizer:
+            face_generation = rasterizer.cache_identity_generation()
+            font_identity = rasterizer.cache_identity()
+        # `_stage_text_active`'s owner switch. Restoring a parked atlas keeps
+        # the run; an owner with no park is wiped, and the run with it.
+        if self.atlas_face_generation != face_generation or self.atlas_font_identity != font_identity:
+            self._switch_font_atlas(face_generation, font_identity)
+        if val slot = self.staged_run_index.get(key):
+            val kept = self.staged_runs[slot]
+            if kept.advances.len() != advance_widths.len():
+                return false
+            var i: i64 = 0
+            while i < advance_widths.len():
+                if kept.advances[i] != advance_widths[i]:
+                    return false
+                i = i + 1
+            self.text_phase_layout_nonempty = true
+            self.quad_phase_local_nonempty = true
+            # A payload `_stage_batch` refuses is staged the long way instead.
+            if self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: font_identity, face_generation: face_generation, valid: true, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_pixels, quads: kept.quads, atlas_generation: self.atlas_generation, dirty_rects: [])) == 0:
+                return false
+            self._apply_staged_config(config)
+            return true
+        false
+
+    # Keep the run just staged under `key`. A run that failed, overflowed the
+    # atlas or was refused is staged again next time.
+    me _keep_staged_run(key: text, advance_widths: [i32]):
+        if not self.staged_valid or self.staged_atlas_overflow or self.staged_reject_reason != "":
+            return
+        val kept = FontStagedRun(advances: advance_widths, quads: self.staged_quads)
+        var runs = self.staged_runs
+        var index = self.staged_run_index
+        if val slot = index.get(key):
+            runs[slot] = kept
+        else:
+            if runs.len() >= FONT_STAGED_RUN_CACHE_LIMIT:
+                runs = []
+                index = {}
+            index[key] = runs.len()
+            runs = runs.push(kept)
+        self.staged_runs = runs
+        self.staged_run_index = index
 
     me _stage_text_with_advances_active(content: text, advance_widths: [i32], color: u32, config: FontRenderConfig, pen_origin_milli: i64, size_milli: i64, letter_milli: i64, word_milli: i64):
         # `natural_advances` must describe the pen the quads were ACTUALLY

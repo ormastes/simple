@@ -213,6 +213,36 @@ Measured with `SIMPLE_INTERP_SAMPLE=1` on
   the fallback when the accelerator returns no 32-byte digest.
   `doc/08_tracking/bug/font_registry_interp_digest_22kbps_2026-11-15.md`.
 
+## Staged-Run Cache (2026-11-30)
+
+`FontRenderer.stage_text_with_advances_configured` keeps each run it staged
+(`staged_runs`, slot index `staged_run_index`) and publishes the kept quads
+when the same run comes back. A warm web frame reuses its document and layout,
+so all of its runs come back unchanged: `html.html` at 3840x2160 has 79 runs
+and spent 1.36 s of a 5.3 s warm frame (interpreter lane, both backends)
+measuring, laying out, staging and pen-phasing them again.
+
+- Key (`_staged_run_key`): rasterizer identity and generation, active render
+  config identity (family, size, weight, ...), `lcd_text`, color, the four
+  milli parameters, content. Advances are kept in the entry and compared.
+  Position is NOT in the key: quads are run-relative, so equal runs at
+  different places share one entry.
+- The quads point into the atlas. `_reset_font_atlas` drops every entry;
+  a park/restore keeps them. A hit still does `_stage_text_active`'s owner
+  switch first, and re-reads the slot after it (the switch may wipe).
+- A hit goes through `_stage_batch` with the atlas as it is now and no dirty
+  rect, which is what staging the run again would publish.
+- Never kept: tile plans, invalid / overflowed / refused payloads, a renderer
+  without a live rasterizer. Dropped whole at `FONT_STAGED_RUN_CACHE_LIMIT`.
+- The first warm frame still misses the runs staged before the cold frame's
+  last atlas wipe (10 of 79 on `html.html`); from the second on it is 79/79.
+- Specs: `test/01_unit/lib/nogc_sync_mut/text_layout/staged_run_cache_spec.spl`,
+  `test/01_unit/lib/gc_async_mut/gpu/browser_engine/web_text_restage_invalidation_spec.spl`.
+  Removing the wipe in `_reset_font_atlas` fails AC-5; dropping color and pen
+  origin from the key fails AC-4.
+- Black LCD text has red fringe pixels: a "no red ink" assertion on a black
+  run is wrong (14 px on one 16 px word).
+
 ## Update Rule
 
 After any rasterizer, font-config, or Engine2D-text-path change —
