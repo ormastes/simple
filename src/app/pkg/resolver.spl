@@ -9,7 +9,7 @@ use app.pkg.version.{SemVer, VersionConstraint}
 use app.pkg.lock.{LockEntry, LockFile, parse_lock_file, write_lock_file}
 use std.nogc_sync_mut.io.process_ops.{process_run}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow}
-use app.pkg.storage.{resolve_package_storage, resolve_package_storage_root}
+use app.pkg.storage.{PackageStorageSelection, resolve_package_storage, resolve_package_storage_root}
 use std.common.storage_roots.{StorageReceipt}
 
 use std.io_runtime.{file_exists, read_file_text_result}
@@ -190,6 +190,19 @@ fn locked_git_dependency(dep: Dependency, entry: LockEntry) -> Result<Dependency
         git_url: dep.git_url, git_branch: "", git_tag: "",
         git_rev: entry.git_commit, path: ""))
 
+fn _locked_git_cache(dep: Dependency) -> Result<PackageStorageSelection, text>:
+    val destination = resolve_package_storage(dep.cache_key())?
+    if file_exists("{destination.path.value}/.git"):
+        return Ok(destination)
+    match resolve_package_storage(dep.legacy_git_cache_key()):
+        case Ok(legacy):
+            if file_exists("{legacy.path.value}/.git"):
+                match confirm_git_origin(legacy.path.value, dep.git_url):
+                    case Ok(_): return Ok(legacy)
+                    case Err(_): ()
+        case Err(_): ()
+    Ok(destination)
+
 fn resolve_dep(dep: Dependency, cache_dir: text, lock_entry: LockEntry?) -> Result<ResolvedDep, text>:
     if dep.is_path():
         return resolve_path_dep(dep)
@@ -202,8 +215,7 @@ fn resolve_dep(dep: Dependency, cache_dir: text, lock_entry: LockEntry?) -> Resu
             val pinned = locked_git_dependency(dep, entry)?
             if entry.git_commit != "":
                 # Check if already cached at this commit
-                val cache_key = pinned.cache_key()
-                val destination = resolve_package_storage(cache_key)?
+                val destination = _locked_git_cache(pinned)?
                 val dest = destination.path.value
                 if file_exists("{dest}/.git"):
                     # Verify commit matches

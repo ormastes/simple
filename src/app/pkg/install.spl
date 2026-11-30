@@ -5,13 +5,15 @@
 # pkg remove   -- removes from package.sdn and cache
 
 use app.pkg.manifest.{PackageManifest, Dependency, parse_manifest, parse_manifest_file, generate_manifest}
-use app.pkg.resolver.{resolve_all, ResolvedDep, ResolutionResult, locked_git_dependency}
+use app.pkg.resolver.{resolve_all, ResolvedDep, ResolutionResult, locked_git_dependency, is_git_commit_id}
 use app.pkg.lock.{LockFile, LockEntry, parse_lock_file, write_lock_file, generate_lock_content}
 use std.nogc_sync_mut.io.process_ops.{process_run}
-use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow, dir_remove}
 
 use std.io_runtime.{file_exists, read_file_text_result}
-use std.io_runtime.{file_write}
+use std.io_runtime.{file_write, host_os}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_publish_noreplace}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
 
 fn valid_package_view_name(name: text) -> bool:
     # This view currently materializes Git/path aliases as one component.
@@ -32,6 +34,52 @@ fn valid_package_view_name(name: text) -> bool:
 fn _read_package_source(path: text) -> Result<text, text>:
     read_file_text_result(path)
 
+
+# Windows checkout views own their files independently of the evictable cache.
+# Existing destinations are never removed or changed by this narrow path.
+fn create_git_package_view(packages_dir: text, name: text, target: text, commit: text) -> bool:
+    if not valid_package_view_name(name) or not is_git_commit_id(commit) or
+            not dir_is_real_no_follow(packages_dir) or not dir_is_real_no_follow(target):
+        return false
+    val destination = packages_dir + "/" + name
+    val (tree, _, tree_code) = process_run("git", ["-C", target, "ls-tree", "-r", commit])
+    if tree_code != 0:
+        return false
+    # A Windows tracked checkout cannot silently reinterpret links or omit submodules.
+    for row in tree.split("\n"):
+        if row.starts_with("120000 ") or row.starts_with("160000 "):
+            return false
+    if dir_is_real_no_follow(destination):
+        if not dir_is_real_no_follow(destination + "/.git"):
+            return false
+        val (head, _, head_code) = process_run("git", ["-C", destination, "rev-parse", "HEAD"])
+        val (origin, _, origin_code) = process_run("git", ["-C", destination, "config", "--local", "--get", "remote.origin.url"])
+        val (status, _, status_code) = process_run("git", ["--no-optional-locks", "-C", destination, "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching"])
+        val expected_origin = file_canonicalize(target) ?? ""
+        val actual_origin = file_canonicalize(origin.trim()) ?? ""
+        return expected_origin != "" and actual_origin == expected_origin and
+            head_code == 0 and head.trim() == commit and origin_code == 0 and status_code == 0 and status.trim() == ""
+    val scratch = match secure_temp_dir(packages_dir, ".simple-git-view-"):
+        case Ok(value): value
+        case Err(_): return false
+    val checkout = scratch + "/checkout"
+    val (_, _, clone_code) = process_run("git", ["-c", "core.hooksPath=NUL", "clone", "--local", "--no-hardlinks", "--no-checkout", "--", target, checkout])
+    if clone_code != 0:
+        return false
+    val (_, _, checkout_code) = process_run("git", ["-C", checkout, "-c", "core.hooksPath=NUL", "checkout", "--detach", commit, "--"])
+    if checkout_code != 0:
+        return false
+    val (actual, _, actual_code) = process_run("git", ["-C", checkout, "rev-parse", "HEAD"])
+    if actual_code != 0 or actual.trim() != commit:
+        return false
+    # Windows native publication is MoveFileEx without REPLACE_EXISTING.
+    # Failure leaves the old destination intact and the private stage inert.
+    match file_publish_noreplace(checkout, destination):
+        case Ok(published):
+            if published:
+                dir_remove(scratch, false)
+            published
+        case Err(_): false
 
 # Create symlink from packages/ dir to cache
 fn create_package_link(packages_dir: text, name: text, target: text) -> bool:
@@ -218,7 +266,10 @@ fn do_install(project_dir: text, frozen: bool, dry_run: bool, include_dev: bool)
             else:
                 print "  Failed to link {resolved.name}"
         else:
-            val success = create_package_link(packages_dir: packages_dir, name: resolved.name, target: resolved.cache_path)
+            val success = if host_os() == "windows" and resolved.source_type == "git":
+                create_git_package_view(packages_dir, resolved.name, resolved.cache_path, resolved.git_commit)
+            else:
+                create_package_link(packages_dir: packages_dir, name: resolved.name, target: resolved.cache_path)
             if success:
                 print "  Linked {resolved.name} ({resolved.version})"
                 linked = linked + 1
