@@ -1645,3 +1645,16 @@ int64_t rt_uuid_v4(void) {
         bytes[12], bytes[13], bytes[14], bytes[15]);
     return rt_string_new((const uint8_t*)buf, 36u);
 }
+
+/* Hosted no-op stubs for x86 baremetal port I/O primitives.
+ * Placed here (NOT in runtime_native.c) so hosted Windows COFF whole-archive
+ * links resolve extern fn rt_port_* referenced from transitive os.kernel.arch.x86
+ * modules without colliding with SimpleOS baremetal (startup/baremetal/runtime_port_io.c),
+ * which never links runtime_core_host_services.c. */
+uint8_t rt_port_inb(uint16_t port) { (void)port; return 0; }
+void rt_port_outb(uint16_t port, uint8_t value) { (void)port; (void)value; }
+uint16_t rt_port_inw(uint16_t port) { (void)port; return 0; }
+void rt_port_outw(uint16_t port, uint16_t value) { (void)port; (void)value; }
+uint32_t rt_port_inl(uint16_t port) { (void)port; return 0; }
+void rt_port_outl(uint16_t port, uint32_t value) { (void)port; (void)value; }
+void rt_port_io_wait(void) {}

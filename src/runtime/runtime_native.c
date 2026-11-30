@@ -4497,6 +4497,20 @@ int64_t rt_method_not_found(const uint8_t* type_name, uint64_t type_len,
     exit(70);
 }
 
+/* Twin of the seed runtime's rt_value_not_callable (sffi/error_handling.rs):
+ * fails closed with diagnostic + exit 70 when indirect call targets a
+ * non-callable value instead of jumping through an invalid pointer. */
+int64_t rt_value_not_callable(int64_t callee) {
+    (void)callee;
+    fputs("value is not callable\n"
+          "Runtime error: non-callable callee -- this is a code-generation dispatch gap, not a "
+          "program error. Refusing to jump through a value that is not a function (it would crash "
+          "the process). The interpreter reports 'value is not callable' for the same program.\n", stderr);
+    fflush(stderr);
+    fflush(stdout);
+    exit(70);
+}
+
 /* Commit headroom (CommitLimit - CommitTotal) * PageSize via
  * K32GetPerformanceInfo, resolved with GetProcAddress because the symbol
  * lives in kernel32 on modern Windows. Use the SDK's typed layout: PageSize is at
