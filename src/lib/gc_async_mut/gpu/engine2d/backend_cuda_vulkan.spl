@@ -369,10 +369,10 @@ pub class CudaVulkanBackend:
         `device_readback` must name the shared external buffer (`vk_ext_fb`)
         as `backend_handle` and the Vulkan device (`vk.session.device`) as
         `device_identity`; any mismatch poisons the frame. A
-        `host_cache_after_device_copy` read is upgraded to `device_readback`
+        `host_cache_after_device_copy` read keeps that label and carries the
+        real handle and identity (as plain Vulkan does for `d_framebuffer`)
         only while `present_device_copy` attests that present() downloaded the
-        drained shared buffer and nothing was drawn since (plain Vulkan keeps
-        the host-cache label for the same sequence). Every other source
+        drained shared buffer and nothing was drawn since. Every other source
         carries handle 0 and identity 0, and a poisoned frame reads as
         `completion_unknown` with no pixels.
         """
@@ -391,19 +391,17 @@ pub class CudaVulkanBackend:
                 rb.device_identity == self.vk.session.device):
             # present() downloaded the drained shared buffer into the Vulkan
             # host cache and nothing was drawn since (every acquire and every
-            # poison clears the latch), so these ARE this frame's device pixels.
-            return Engine2DReadback(
-                pixels: rb.pixels, source: "device_readback",
-                backend_handle: rb.backend_handle,
-                device_identity: rb.device_identity,
-                pixel_count: rb.pixel_count, checksum: rb.checksum)
+            # poison clears the latch): keep the host-cache label, name the
+            # shared buffer and device it was copied from.
+            return rb
         engine2d_readback_with_identity(rb.pixels, rb.source, 0, 0)
 
     me _force_device_download_if_unattested():
         """A clean Vulkan mirror that no completed present() download attests
-        (present skipped as a no-op, a second read) is re-downloaded from the
-        shared device buffer, so the readback is device pixels, never an
-        unattested host cache."""
+        (e.g. a present that was a no-op) is re-downloaded from the shared
+        device buffer, so the readback is device pixels, never an unattested
+        host cache. While latched (reads after an attested present) the cache
+        is reused, not re-downloaded."""
         if self.present_device_copy or self.frame_poisoned or self.vk.dirty:
             return
         self.vk.dirty = true

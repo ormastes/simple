@@ -172,7 +172,7 @@ describe "Engine2D cuda_vulkan poison guard and primitive router":
         expect(cv_host.frame_poisoned).to_equal(true)
         expect(cv_host.read_pixels().len()).to_equal(0)
 
-    it "attests a present-downloaded host cache as device_readback only while latched":
+    it "attests a present-downloaded host cache with its real handle only while latched":
         # @req REQ-2D-OFFLOAD-006
         step("An unlatched host cache keeps its label and carries no handle")
         var cv = CudaVulkanBackend.create()
@@ -185,7 +185,7 @@ describe "Engine2D cuda_vulkan poison guard and primitive router":
         step("A completed present download attests the shared buffer and device")
         cv.present_device_copy = true
         val attested = cv._contract_readback(cache)
-        expect(attested.source).to_equal("device_readback")
+        expect(attested.source).to_equal("host_cache_after_device_copy")  # oracle: same label plain vulkan reports; never relabelled
         expect(attested.backend_handle).to_equal(41)
         expect(attested.device_identity).to_equal(7)
         expect(attested.pixels.len()).to_equal(2)
@@ -200,6 +200,48 @@ describe "Engine2D cuda_vulkan poison guard and primitive router":
         expect(poisoned.source).to_equal("completion_unknown")
         expect(poisoned.backend_handle).to_equal(0)
         print "[lane] present-download attestation: exercised (host-side contract)"
+
+    it "re-downloads only an unattested clean mirror and clears the latch on acquire":
+        # @req REQ-2D-OFFLOAD-006
+        step("Unlatched clean mirror: force a device download")
+        var cv = CudaVulkanBackend.create()
+        cv.vk.dirty = false
+        cv.vk.host_mirror_valid = true
+        cv.vk.host_mirror_frame_fresh = true
+        cv.vk.present_damage_valid = true
+        cv._force_device_download_if_unattested()
+        expect(cv.vk.dirty).to_equal(true)
+        expect(cv.vk.host_mirror_valid).to_equal(false)
+        expect(cv.vk.host_mirror_frame_fresh).to_equal(false)
+        expect(cv.vk.present_damage_valid).to_equal(false)
+        step("Latched mirror: no-op")
+        var cv_latched = CudaVulkanBackend.create()
+        cv_latched.vk.dirty = false
+        cv_latched.vk.host_mirror_valid = true
+        cv_latched.present_device_copy = true
+        cv_latched._force_device_download_if_unattested()
+        expect(cv_latched.vk.dirty).to_equal(false)
+        expect(cv_latched.vk.host_mirror_valid).to_equal(true)
+        step("Poisoned frame: no-op")
+        var cv_poison = CudaVulkanBackend.create()
+        cv_poison.vk.dirty = false
+        cv_poison.vk.host_mirror_valid = true
+        cv_poison.frame_poisoned = true
+        cv_poison._force_device_download_if_unattested()
+        expect(cv_poison.vk.dirty).to_equal(false)
+        expect(cv_poison.vk.host_mirror_valid).to_equal(true)
+        step("Any acquire on an initialized stub clears the latch")
+        var cv_vk = CudaVulkanBackend.create()
+        cv_vk.initialized = true
+        cv_vk.present_device_copy = true
+        expect(cv_vk._acquire_for_vk()).to_equal(true)
+        expect(cv_vk.present_device_copy).to_equal(false)
+        var cv_cu = CudaVulkanBackend.create()
+        cv_cu.initialized = true
+        cv_cu.present_device_copy = true
+        expect(cv_cu._acquire_for_cuda()).to_equal(true)
+        expect(cv_cu.present_device_copy).to_equal(false)
+        print "[lane] unattested-mirror re-download + acquire latch clear: exercised (host-side)"
 
     it "counts per-frame Vulkan/CUDA ownership handoffs":
         step("Latch the per-frame handoff counter on an idle hybrid backend")

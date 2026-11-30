@@ -630,10 +630,12 @@ Template: `.spipe/spipe/doc/00_llm_process/template/feature_skill.md`
   zeroed handle/identity, so `probe_backend_viable("cuda_vulkan")` failed
   `readback_unproven handle=0`. Fix: `present_device_copy` latch (set only when
   that present completed the download; cleared by every acquire and every
-  poison) upgrades the cache to `device_readback` with `vk_ext_fb` and the
-  Vulkan device. An unlatched clean mirror is re-downloaded from the device.
-  Plain `vulkan` still labels the same sequence `host_cache_after_device_copy`
-  by design. Contract cases: `gpu_offload_cuda_vulkan_poison_router_spec.spl`.
+  poison) keeps the `host_cache_after_device_copy` label but carries
+  `vk_ext_fb` and the Vulkan device, exactly as plain `vulkan` carries
+  `d_framebuffer`. Never relabel it `device_readback`: that source is a
+  distinct contract (`backend.spl`, parity gate). An unlatched clean mirror is
+  re-downloaded from the device. Contract cases:
+  `gpu_offload_cuda_vulkan_poison_router_spec.spl`.
 - **JIT web numbers need the compare app to stay JIT.** Two lowering errors
   dropped `html_layout_compare` to the interpreter (where cuda_vulkan cannot
   init, below): `Some(JsValue...)` arms on a `Dict<text, JsValue>` index
