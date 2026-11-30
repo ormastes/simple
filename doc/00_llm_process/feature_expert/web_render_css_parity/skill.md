@@ -6840,3 +6840,48 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
 - **GPU lane refusals** print `[engine2d] backend <b> unavailable, using cpu:
   <reason>`. Inside the spec, CUDA context creation is refused
   intermittently; that lane is reported `not exercised in this run`.
+
+## 2026-12-01 — html @ 3840x2160: bdo override and collapsed caption (2526 -> 597 px)
+
+- **Method.** Diff Simple vs Chrome GPU at tol 8, then flood-fill the mismatch
+  mask with a 6 px radius and rank components by pixel count and max delta.
+  Two clusters held 76% of the gap and all of its large deltas.
+- **`<bdo dir=rtl>` painted logical order** (1177 px, max delta 232).
+  - Chrome's computed value is `unicode-bidi: isolate-override` (read with
+    `getComputedStyle`, not recalled).
+  - `unicode-bidi` is NOT inherited (`inherit_from` skips it; only `copy_from`
+    copies it). Paint reads the `#text` node's own style, so a tag default on
+    `bdo` alone does nothing. The text node takes its parent's override.
+  - Every painter and the advance-table measure (`core.spl` metric text) must
+    use the same visual string: `bidi_visual_text_for_style`.
+  - Limit: whole-run reversal. A wrapped override run keeps logical wrap ranges.
+- **Collapsed-table caption sat 0.5 px left** (756 px, max delta 115). The
+  caption was laid out over `table_inner_width`, which excludes the outer
+  halves of the collapsed cell borders (`collapse_outer_x/_r`). Chrome centres
+  it over the table border box.
+  - Isolate such a shift with an ink bbox/centroid of the cluster rows. Then
+    build a 10-width repro (300..309 px) to tell a layout cause from a
+    glyph-raster cause. Without cells the repro matched Chrome; with 1 px
+    collapsed cells it was off by one column on alternate widths.
+- **Result** (interim seed f43f68c218e, interpreter, NVIDIA GB10):
+  - 4K: 2526 px / max 232 -> 597 px / max 24, Vulkan and cpu_simd identical.
+  - 900x760: 186 both before and after (both rows are below the fold).
+  - Warm frame time is unchanged.
+  - Catalog ratchet reference (headless `--disable-gpu`): html 1929 -> 2 px
+    at 4K. The other seven pages are unchanged pixel for pixel. The 4K html
+    rows are lowered 0.02 -> 0.00.
+  - The pure-Simple differ (`pixel_diff.spl`) in interpreter mode ran more
+    than 58 min on one 4K page. Diff 4K frames with a scratch differ at the
+    same tol 8.
+- **Leftover at 4K, ranked:**
+
+  | Cluster | Pixels | Max delta |
+  |---|---|---|
+  | Isolated single pixels (AA rounding just over tolerance) | 261 | 10 |
+  | List bullets (15 × 5x5) | 105 | 24 |
+  | 1x6 glyph stems | 84 | 10 |
+  | Header icons (11x11 / 10x10) | 54 | 17 |
+
+  Chrome GPU vs no-GPU differ by 157 px, so this is about 3.8x the noise floor.
+- Specs: `test/01_unit/browser_engine/bdo_bidi_override_chrome159_spec.spl`,
+  `test/01_unit/browser_engine/table_caption_collapse_center_chrome159_spec.spl`.
