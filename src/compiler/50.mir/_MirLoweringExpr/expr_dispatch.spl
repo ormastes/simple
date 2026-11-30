@@ -39,7 +39,7 @@ use compiler.mir._MirLoweringExpr.enum_payload_type_identity.{mir_hir_type_is_sy
 # - Method calls (instance, trait, static, free function / UFCS)
 # - Array, tuple, set, and constant expression lowering
 # - Field access
-use compiler.frontend.core.types.{custom_primitive_underlying_type_tag_by_symbol, custom_primitive_underlying_type_tag_by_name}
+use compiler.frontend.core.types.{custom_primitive_underlying_type_tag_by_symbol, custom_primitive_underlying_type_tag_by_name, TYPE_I64}
 
 use compiler.mir.mir_data.*
 use compiler.mir._MirLoweringExpr.function_signature_owner.*
@@ -6633,6 +6633,22 @@ impl MirLowering:
             case None:
                 false
 
+    me binary_operand_i64_unit_symbol_v1(operand: HirExpr, local: LocalId) -> i64:
+        """Canonical type-symbol id of the declared i64-backed `unit` type of a
+        binary operand, else -1. Only a declared type counts: a layout-name
+        note alone proves nothing. The canonical symbol, not the spelling,
+        identifies the unit: two modules may each declare a unit of one name."""
+        if val declared = self.receiver_declared_or_result_type(operand, local):
+            match declared.kind:
+                case HirTypeKind.Named(unit_sym, _):
+                    if not self.hir_named_is_declared_unit(unit_sym):
+                        return -1
+                    val unit_name = self.symbols.symbol_name_scalar_raw(unit_sym.id)
+                    if custom_primitive_underlying_type_tag_by_name(unit_name) == TYPE_I64:
+                        return self.canonical_mir_type_symbol(unit_sym).id
+                case _: ()
+        -1
+
     me local_is_integer_scalar_v1(local: LocalId) -> bool:
         if val t = self.local_mir_type_of(local):
             match t.kind:
@@ -7509,6 +7525,45 @@ impl MirLowering:
                                     return negated
                                 case _:
                                     return binop_eq_local
+                    if not binop_dispatched:
+                        # Ordering between two values of the SAME i64-backed
+                        # `unit` (bug arm64_native_unit_ordering_lifecycle_journal):
+                        # the unit operator matrix (30.types/units/unit_ops.spl)
+                        # allows comparisons for every role, and a plain unit
+                        # declares no __lt__. Compare the payload words. Mixed
+                        # units, unit-vs-scalar and non-i64 units stay refused.
+                        var unit_order_op = MirBinOp.Eq
+                        var unit_order_admitted = false
+                        match op:
+                            case Lt:
+                                unit_order_op = MirBinOp.Lt
+                                unit_order_admitted = true
+                            case LtEq:
+                                unit_order_op = MirBinOp.Le
+                                unit_order_admitted = true
+                            case Gt:
+                                unit_order_op = MirBinOp.Gt
+                                unit_order_admitted = true
+                            case GtEq:
+                                unit_order_op = MirBinOp.Ge
+                                unit_order_admitted = true
+                            case _: ()
+                        # A unit that declares its own ordering keeps it:
+                        # `<=` / `>=` have no dunder and must not silently
+                        # bypass a user `__lt__` / `__gt__`.
+                        if unit_order_admitted:
+                            if self.struct_method_key_present_v1(self.struct_owner_method_key(binop_struct_name, "__lt__")) or
+                                    self.struct_method_key_present_v1(self.struct_owner_method_key(binop_struct_name, "__gt__")):
+                                unit_order_admitted = false
+                        if unit_order_admitted:
+                            val unit_order_left = self.binary_operand_i64_unit_symbol_v1(left, left_local)
+                            if unit_order_left >= 0 and unit_order_left == self.binary_operand_i64_unit_symbol_v1(right, right_local):
+                                val unit_left_word = self.unit_div_payload_word(left_local)
+                                val unit_right_word = self.unit_div_payload_word(right_local)
+                                var b_unit_order = self.builder
+                                val unit_order_local = b_unit_order.emit_binop(unit_order_op, mir_operand_copy(unit_left_word), mir_operand_copy(unit_right_word), MirType.bool())
+                                self.builder = b_unit_order
+                                return unit_order_local
                     if not binop_dispatched:
                         # No matching (or an ambiguous) dunder method for
                         # this op -- the generic emit_binop below is

@@ -63,3 +63,10 @@ type has no defining module. Confirm this before merging the two records.
    until a rebuilt P3a passes the spec. See the "Workaround inventory —
    2026-11-30" section of `doc/03_plan/agent_tasks/simple_orchestrator_status_20261126.md`
    (row L6).
+
+## Status update 2026-11-30
+
+Still open. Not reproduced on the Rust seed interpreter (diagnostic tier): the
+unbraced facade lowers cleanly there, so the next step above needs a native
+tier. Release does carry the source workaround since `486c1d241db`
+(`host_identity_profile_template_v2.spl:12` imports from the types module).
