@@ -165,14 +165,14 @@ From the publisher project, this writes `submissions/<request-id>.sdn` in the
 registry checkout and returns `prepared`. Submit that data record through a
 registry pull request. The registry's review verifies the repository binding
 and controls admission. The sample namespace `@ormastes/greeting` was admitted
-through this path. [Registry admission example](https://github.com/ormastes/simple_registry/pull/4).
+through data-only review. [Registry admission example](https://github.com/ormastes/simple_registry/pull/4).
 
 ## GitHub Registry and Release Status
 
 The `registry/` submodule pins the registry development snapshot to an exact
 commit. Ordinary installed clients use an explicit trusted binding and signed
 metadata. The upstream development descriptor leaves public installation and
-signed publication disabled. [Registry configuration](https://github.com/ormastes/simple_registry/blob/main/registry.sdn).
+signed publication disabled. [Registry configuration](https://github.com/ormastes/simple_registry/blob/aa22b5951f3e8240a75cd938fc0c81e50a76d500/registry.sdn).
 
 For a qualified release, the publisher builds the declared payload, packs it,
 and records the exact archive digest and target. Review then admits the
