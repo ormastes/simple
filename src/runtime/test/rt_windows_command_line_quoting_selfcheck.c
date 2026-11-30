@@ -158,11 +158,26 @@ static void test_batch_refusal(void) {
     check("batch target path with % refused", t == NULL, t);
     free(t);
     /* The explicit cmd.exe /c shell form is the caller's opt-in to cmd
-     * semantics and stays available. */
+     * semantics and stays available, while CR/LF payloads (even quote-free
+     * or trailing-dot/space cmd spellings) are rejected fail-closed. */
     const char* shell[2] = {"/c", "echo \"a\" & echo b"};
     char* sl = win_cmd_build_line("cmd.exe", shell, 2);
     check("explicit cmd.exe /c payload still built", sl != NULL, NULL);
     free(sl);
+    const char* qfree_lf[2] = {"/c", "echo hi\necho PWNED"};
+    const char* qfree_cr[2] = {"/c", "echo hi\recho PWNED"};
+    const char* dotted_lf[2] = {"/c", "echo \"hi\"\necho PWNED"};
+    const char* switch_lf[3] = {"/D", "/c", "echo hi\necho PWNED"};
+    check("quote-free cmd.exe /c LF rejected", win_cmd_build_line("cmd.exe", qfree_lf, 2) == NULL, NULL);
+    check("quote-free cmd.exe /c CR rejected", win_cmd_build_line("cmd.exe", qfree_cr, 2) == NULL, NULL);
+    check("trailing-dot cmd.exe. rejects LF", win_cmd_build_line("cmd.exe.", dotted_lf, 2) == NULL, NULL);
+    check("trailing-space cmd  rejects LF", win_cmd_build_line("cmd  ", qfree_lf, 2) == NULL, NULL);
+    check("drive-relative C:cmd.exe. rejects LF", win_cmd_build_line("C:cmd.exe.", qfree_lf, 2) == NULL, NULL);
+    check("cmd.exe /D /c LF rejected", win_cmd_build_line("cmd.exe", switch_lf, 3) == NULL, NULL);
+    check("trailing backslash dir does not probe .EXE", win_resolve_program("C:\\Windows\\") == NULL, NULL);
+    check("trailing slash dir does not probe .EXE", win_resolve_program("C:/Windows/") == NULL, NULL);
+    check("bare drive prefix does not probe .EXE", win_resolve_program("C:") == NULL, NULL);
+    check("trailing dot dir does not probe .EXE", win_resolve_program("C:\\Windows\\.") == NULL, NULL);
 }
 
 static int write_text(const char* path, const char* body) {
@@ -347,6 +362,19 @@ static void test_owned_bare_name_skips_cwd(void) {
     bool ok = rt_process_run_owned_bounded("rtplant_p3", argv_plant, 20000, sizeof(out) - 1, out, sizeof(out),
                                            err, sizeof(err), &rec);
     check("owned: cwd-planted bare name is ENOENT, not run", !ok && rec.runtime_error == ENOENT, out);
+    char* p_bare = win_resolve_program("rtplant_p3");
+    char* p_ext = win_resolve_program("rtplant_p3.exe");
+    check("resolve: cwd-planted exe (bare) skipped", p_bare == NULL, p_bare);
+    check("resolve: cwd-planted exe (.exe) skipped", p_ext == NULL, p_ext);
+    free(p_bare);
+    free(p_ext);
+    WCHAR* cw_app = NULL;
+    WCHAR* cw_line = NULL;
+    check("resolve_wide: cwd-planted exe (bare) fails closed",
+          !win_resolve_command_wide("rtplant_p3", NULL, 0, &cw_app, &cw_line) && !cw_app && !cw_line, NULL);
+    check("resolve_wide: cwd-planted exe (.exe) fails closed",
+          !win_resolve_command_wide("rtplant_p3.exe", NULL, 0, &cw_app, &cw_line) && !cw_app && !cw_line, NULL);
+    check("inherit: cwd-planted exe (.exe) not run", win_run_inherit("rtplant_p3.exe", argv_plant, 1) == -1, NULL);
     const char* argv_cmd[4] = {"cmd", "/c", "echo pathok", NULL};
     ok = rt_process_run_owned_bounded("cmd", argv_cmd, 20000, sizeof(out) - 1, out, sizeof(out), err,
                                       sizeof(err), &rec);

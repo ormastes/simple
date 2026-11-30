@@ -22,6 +22,7 @@
  * windows_command_line_private.h was included first. Bug: doc/08_tracking/bug/mcp_lazy_query_tools_shell_injection_2026-11-30.md
  */
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -119,10 +120,16 @@ static inline char* win_resolve_in_dir(const char* dir, size_t dir_len, const ch
  * PATHEXT (default .COM;.EXE;.BAT;.CMD). */
 static inline char* win_resolve_program_exts(const char* cmd, const char* only_exts) {
     if (!cmd || !*cmd) return NULL;
+    const char* leaf = cmd;
+    for (const char* q = cmd; *q; q++) {
+        if (*q == '\\' || *q == '/' || *q == ':') leaf = q + 1;
+    }
+    /* Reject trailing-separator / empty / dot leaves so e.g. `C:\dir\` never probes `.EXE`. */
+    if (*leaf == '\0' || strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) return NULL;
     char* exts = only_exts ? NULL : win_resolve_env(L"PATHEXT");
     const char* use_exts = only_exts ? only_exts : (exts ? exts : ".COM;.EXE;.BAT;.CMD");
     char* found = NULL;
-    if (strchr(cmd, '\\') || strchr(cmd, '/') || strchr(cmd, ':')) {
+    if (leaf != cmd) {
         if (win_resolve_is_file(cmd)) {
             size_t n = strlen(cmd);
             found = (char*)malloc(n + 1);
@@ -155,32 +162,50 @@ static inline char* win_resolve_program(const char* cmd) {
 
 #ifdef SIMPLE_WINDOWS_COMMAND_LINE_PRIVATE_H
 
-/* Synchronous spawn with the parent's stdio, returning the child's exit code
- * or -1 (unresolved program, refused batch arguments, spawn failure). */
-static inline int64_t win_run_inherit(const char* cmd, const char** args, int64_t argc) {
+/* Resolve `cmd` via PATH (never CWD), apply batch gating and cmd.exe quoting
+ * to the resolved path, and widen both application name and command line. */
+static inline bool win_resolve_command_wide(const char* cmd, const char** args, int64_t argc,
+                                            WCHAR** out_app, WCHAR** out_line) {
+    if (!out_app || !out_line) return false;
+    *out_app = NULL;
+    *out_line = NULL;
     char* program = win_resolve_program(cmd);
-    if (!program) return -1;
+    if (!program) return false;
     char* line = win_cmd_build_line(program, args, argc);
     WCHAR* wapp = win_resolve_widen(program);
     WCHAR* wline = line ? win_resolve_widen(line) : NULL;
     free(line);
     free(program);
+    if (!wapp || !wline) {
+        free(wapp);
+        free(wline);
+        return false;
+    }
+    *out_app = wapp;
+    *out_line = wline;
+    return true;
+}
+
+/* Synchronous spawn with the parent's stdio, returning the child's exit code
+ * or -1 (unresolved program, refused batch arguments, spawn failure). */
+static inline int64_t win_run_inherit(const char* cmd, const char** args, int64_t argc) {
+    WCHAR* wapp = NULL;
+    WCHAR* wline = NULL;
+    if (!win_resolve_command_wide(cmd, args, argc, &wapp, &wline)) return -1;
     int64_t code = -1;
-    if (wapp && wline) {
-        STARTUPINFOW si;
-        PROCESS_INFORMATION pi;
-        memset(&si, 0, sizeof(si));
-        memset(&pi, 0, sizeof(pi));
-        si.cb = sizeof(si);
-        if (CreateProcessW(wapp, wline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
-            DWORD status = 0;
-            if (WaitForSingleObject(pi.hProcess, INFINITE) == WAIT_OBJECT_0 &&
-                GetExitCodeProcess(pi.hProcess, &status)) {
-                code = (int64_t)(int32_t)status;
-            }
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    if (CreateProcessW(wapp, wline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+        DWORD status = 0;
+        if (WaitForSingleObject(pi.hProcess, INFINITE) == WAIT_OBJECT_0 &&
+            GetExitCodeProcess(pi.hProcess, &status)) {
+            code = (int64_t)(int32_t)status;
         }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
     }
     free(wapp);
     free(wline);

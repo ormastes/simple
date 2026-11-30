@@ -39,6 +39,7 @@
 
 #include "windows_raw_mapping.h"
 #include "runtime_win_long_path.h"
+#include "windows_program_resolve_private.h"
 
 /* ----------------------------------------------------------------
  * Directory Operations
@@ -635,18 +636,22 @@ char* rt_windows_build_command_line(const char* cmd, const char** args, int64_t 
 }
 
 int64_t rt_process_spawn_async(const char* cmd, const char** args, int64_t arg_count) {
-    char* cmdline = rt_windows_build_command_line(cmd, args, arg_count);
-    if (!cmdline) return -1;
+    WCHAR* wide_app = NULL;
+    WCHAR* wide_line = NULL;
+    if (!win_resolve_command_wide(cmd, args, arg_count, &wide_app, &wide_line)) {
+        return -1;
+    }
 
-    STARTUPINFOA si = {0};
+    STARTUPINFOW si = {0};
     PROCESS_INFORMATION pi = {0};
     si.cb = sizeof(si);
 
-    if (!CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
-        free(cmdline);
+    BOOL started = CreateProcessW(wide_app, wide_line, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    free(wide_app);
+    free(wide_line);
+    if (!started) {
         return -1;
     }
-    free(cmdline);
 
     CloseHandle(pi.hThread);
     int64_t pid = (int64_t)pi.hProcess;

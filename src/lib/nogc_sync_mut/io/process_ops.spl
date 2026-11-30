@@ -1090,14 +1090,21 @@ use std.nogc_sync_mut.io.file_ops.{file_read_text}
 use std.nogc_sync_mut.shell.shebang_script.{shebang_interpreter_argv, shebang_is_posix_shell,
     shebang_msys_safe_word, shebang_source_script}
 use std.io_runtime.{file_delete}
-use std.io_runtime.{file_exists}
+use std.io_runtime.{file_exists, is_dir}
 use std.io_runtime.{time_now_unix_micros}
 use std.io_runtime.{getpid}
 use std.nogc_sync_mut.io.pipe.{stdout_flush}
 extern fn rt_stderr_flush()
 
+fn _win_is_file(path: text) -> bool:
+    file_exists(path) and not is_dir(path)
+
 fn _shebang_prefix(path: text) -> [text]:
-    if path.lower().ends_with(".exe") or not file_exists(path):
+    # Only explicit paths can resolve a workspace script; a bare name must never
+    # read or execute a shebang file planted in the current working directory.
+    if path == "" or (not path.contains("/") and not path.contains("\\") and not path.contains(":")):
+        return []
+    if path.lower().ends_with(".exe") or not _win_is_file(path):
         return []
     # ponytail: whole read, a positioned read reports ENOSYS (-38) on the Windows
     # seed. Read a bounded prefix once the seed has a working partial read.
@@ -1961,28 +1968,45 @@ fn _windows_path_exts() -> [text]:
     exts
 
 
+fn _windows_leaf_after_sep(cmd: text) -> text:
+    var last = ""
+    for part in cmd.split("/"):
+        last = part
+    var leaf = ""
+    for part in last.split("\\"):
+        leaf = part
+    var after_drive = ""
+    for part in leaf.split(":"):
+        after_drive = part
+    after_drive
+
 fn _windows_resolve_cmd(cmd: text) -> text:
-    """Resolve a bare command name against PATH: for each PATH directory, try
-    each PATHEXT extension. Directory order wins over extension order, so a
-    fixture `curl.cmd` earlier on PATH beats a System32 `curl.exe`. Unlike
-    cmd.exe, the current directory is NOT searched first (a planted
-    `./rg.bat` must not shadow the real `rg`); an unresolved name is returned
-    unchanged. A `.cmd`/`.bat` result is launched by CreateProcess through
-    cmd.exe, which re-parses the command line: there is no escaping that is
-    safe for every batch file, so the native runtime REFUSES (spawn fails)
-    any argument holding `&|<>^%!"` or CR/LF for a batch target
-    (src/runtime/platform/windows_batch_args_private.h). Pass such values
-    to a real `.exe`, not a batch shim."""
+    """Resolve a command strictly without searching the current directory for bare names.
+
+    Explicit paths (containing `/`, `\\`, or `:`) probe exact `cmd` then PATHEXT
+    suffixes when a non-empty, non-dot filename leaf is present. Bare names (with or
+    without a PATHEXT suffix like `rg.exe` or `probe.bat`) search PATH directories in
+    order and fail closed (`\"\"`) when unresolved so CreateProcess never falls back to CWD."""
+    if cmd == "" or cmd.contains("\u{0}"):
+        return ""
     val exts = _windows_path_exts()
     val lower = cmd.lower()
+    var has_ext = false
     for e in exts:
         if lower.ends_with(e.lower()):
+            has_ext = true
+    if cmd.contains("/") or cmd.contains("\\") or cmd.contains(":"):
+        val leaf = _windows_leaf_after_sep(cmd)
+        if leaf == "" or leaf == "." or leaf == "..":
+            return ""
+        if _win_is_file(cmd):
             return cmd
-    if cmd.contains("/") or cmd.contains("\\"):
         for e in exts:
-            if file_exists(cmd + e):
+            if _win_is_file(cmd + e):
                 return cmd + e
-        return cmd
+        return ""
+    if cmd == "." or cmd == "..":
+        return ""
     var dirs: [text] = []
     val path_env = env_get("PATH")
     if path_env != None:
@@ -1991,11 +2015,17 @@ fn _windows_resolve_cmd(cmd: text) -> text:
             if dir != "":
                 dirs.push(dir)
     for dir in dirs:
-        for e in exts:
-            val candidate = dir + "\\" + cmd + e
-            if file_exists(candidate):
-                return candidate
-    cmd
+        val sep = if dir.ends_with("\\") or dir.ends_with("/"): "" else: "\\"
+        if has_ext:
+            val direct = dir + sep + cmd
+            if _win_is_file(direct):
+                return direct
+        else:
+            for e in exts:
+                val candidate = dir + sep + cmd + e
+                if _win_is_file(candidate):
+                    return candidate
+    ""
 
 
 pub fn _resolve_process_cmd(cmd: text) -> text:
@@ -2010,16 +2040,22 @@ pub fn _resolve_process_cmd(cmd: text) -> text:
     resolved_cmd
 
 pub fn process_run(cmd: text, args: [text]) -> (text, text, i64):
-    val resolved_cmd = _resolve_process_cmd(cmd)
+    val pre: (text, [text]) = _resolve_posix_tool(cmd, args)
+    val resolved_cmd = _resolve_process_cmd(pre.0)
+    if resolved_cmd == "":
+        return ("", "command not found: " + cmd, -1)
     proc_slot_acquire()
-    val result = _process_run_raw(resolved_cmd, args)
+    val result = _process_run_raw(resolved_cmd, pre.1)
     proc_slot_release()
     result
 
 pub fn process_run_bounded(cmd: text, args: [text], timeout_ms: i64, max_output_bytes: i64) -> (text, text, i64):
-    val resolved_cmd = _resolve_process_cmd(cmd)
+    val pre: (text, [text]) = _resolve_posix_tool(cmd, args)
+    val resolved_cmd = _resolve_process_cmd(pre.0)
+    if resolved_cmd == "":
+        return ("", "command not found: " + cmd, -1)
     proc_slot_acquire()
-    val (stdout, stderr, exit_code) = _process_run_bounded_raw(resolved_cmd, args, timeout_ms, max_output_bytes)
+    val (stdout, stderr, exit_code) = _process_run_bounded_raw(resolved_cmd, pre.1, timeout_ms, max_output_bytes)
     proc_slot_release()
     (stdout, stderr, exit_code)
 
@@ -2172,8 +2208,11 @@ pub fn process_run_bounded_native(cmd: text, args: [text], timeout_ms: i64, max_
     """
     if timeout_ms <= 0 or max_output_bytes <= 0:
         return ("", "native bounded capture requires positive timeout and output limits", -1)
-    val resolved_command: text = _resolve_process_cmd(cmd + "")
-    val tool: (text, [text]) = _resolve_posix_tool(resolved_command, args)
+    val pre: (text, [text]) = _resolve_posix_tool(cmd + "", args)
+    val resolved_command: text = _resolve_process_cmd(pre.0)
+    if resolved_command == "":
+        return ("", "native bounded capture command resolution returned empty text", -1)
+    val tool: (text, [text]) = _resolve_posix_tool(resolved_command, pre.1)
     val native_command: text = host_path_native(tool.0 + "")
     val native_arguments: [text] = tool.1
     if native_command == "":
@@ -2218,28 +2257,9 @@ pub fn process_last_child_cpu_ms() -> i64:
 
 pub fn process_windows_executable(cmd: text) -> text?:
     if not host_is_windows_host() or cmd == "": return None
-    if cmd.contains("/") or cmd.contains("\\") or cmd.contains(":"):
-        if file_exists(cmd): return Some(cmd)
-        for suffix in _windows_path_exts():
-            if file_exists(cmd + suffix): return Some(cmd + suffix)
-        return None
-    var names: [text] = []
-    var has_extension = false
-    for suffix in _windows_path_exts():
-        if cmd.lower().ends_with(suffix.lower()): has_extension = true
-    if has_extension: names.push(cmd)
-    else:
-        for suffix in _windows_path_exts(): names.push(cmd + suffix)
-    var dirs: [text] = ["."]
-    val path = env_get("PATH") ?? ""
-    for raw in path.split(";"):
-        val dir = raw.trim().replace("\"", "")
-        if dir != "": dirs.push(dir)
-    for dir in dirs:
-        for name in names:
-            val candidate = "{dir}\\{name}"
-            if file_exists(candidate): return Some(candidate)
-    None
+    val resolved = _windows_resolve_cmd(cmd)
+    if resolved == "": return None
+    Some(resolved)
 
 # --------------------------------------------------------------------------
 # Timeout-vs-kill discrimination for process_run_bounded results.
@@ -3600,6 +3620,8 @@ pub fn process_run_inherit(cmd: text, args: [text]) -> i64:
     var resolved = cmd
     if _is_windows_platform():
         resolved = _windows_resolve_cmd(cmd)
+        if resolved == "":
+            return -1
     _process_run_inherit_raw(resolved, args)
 
 pub fn process_spawn_inherit() -> i64:
