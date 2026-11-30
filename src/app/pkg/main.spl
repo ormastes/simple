@@ -9,20 +9,20 @@
 #
 # Usage: simple pkg <subcommand> [options]
 
-use app.pkg.install.{do_install, do_add, do_remove, validate_frozen_lock}
+use app.pkg.install.{do_install, do_add, do_remove, PackageInstallLayout, install_package_layout}
 use app.pkg.inspect_cli.{run_inspect_command}
-use app.pkg.manifest.{generate_manifest, parse_manifest}
-use app.pkg.lock.{parse_lock_file}
+use app.pkg.manifest.{generate_manifest}
 use app.pkg.pack_cli.{run_package_pack_command}
 use app.pkg.register_cli.{run_register_command}
 use app.pkg.registry_install_cli.{is_registry_install_request, run_registry_install_command}
 use std.cli.log_modes.{parse_log_options, log_options_help, render_progress}
 use std.log.{error}
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
 use std.nogc_sync_mut.io.env_ops.{cwd}
 use std.nogc_sync_mut.io.file_ops.{file_write}
 use std.nogc_sync_mut.sffi.system.{args_get}
 
-use std.io_runtime.{file_exists, read_file_text_result}
+use std.io_runtime.{file_exists}
 
 fn print_help():
     print "Simple Package Manager"
@@ -128,33 +128,18 @@ fn _do_init_human(project_dir: text, name: text) -> i64:
     print "Created package.sdn for '{project_name}'"
     0
 
-fn _print_install_dry_run_json(project_dir: text, include_dev: bool, frozen: bool) -> i64:
-    val manifest_path = "{project_dir}/package.sdn"
-    val source = match read_file_text_result(manifest_path):
-        case Ok(content): content
-        case Err(read_error):
-            error("pkg", "pkg install: {read_error}")
-            return 1
-    val manifest = match parse_manifest(source):
+fn _print_install_json(project_dir: text, include_dev: bool, frozen: bool, dry_run: bool) -> i64:
+    val layout = PackageInstallLayout(manifest_path: "{project_dir}/package.sdn",
+        lock_path: "{project_dir}/package.lock.sdn", view_path: "{project_dir}/packages")
+    val summary = match install_package_layout(layout, frozen, dry_run, include_dev, true):
         case Ok(value): value
         case Err(message):
             error("pkg", "pkg install: {message}")
             return 1
-    if frozen:
-        val lock = match parse_lock_file("{project_dir}/package.lock.sdn"):
-            case Ok(value): value
-            case Err(message):
-                error("pkg", "pkg install: {message}")
-                return 1
-        match validate_frozen_lock(manifest, source, include_dev, lock):
-            case Err(message):
-                error("pkg", "pkg install: {message}")
-                return 1
-            case Ok(_): pass
-    val dep_count = manifest.dependencies.len()
-    val dev_count = if include_dev: manifest.dev_dependencies.len() else: 0
-    val total = dep_count + dev_count
-    print "{\"command\":\"pkg install\",\"status\":\"ok\",\"dry_run\":true,\"dependencies\":{dep_count},\"dev_dependencies\":{dev_count},\"total\":{total}}"
+    print json_value_serialize(json_value_object_from([
+        ("command", JsonValue.Str("pkg install")), ("status", JsonValue.Str("ok")),
+        ("dry_run", JsonValue.Bool(dry_run)), ("dependencies", JsonValue.Int(summary.dependencies)),
+        ("dev_dependencies", JsonValue.Int(summary.dev_dependencies)), ("total", JsonValue.Int(summary.names.len()))]))
     0
 
 fn main() -> i64:
@@ -262,8 +247,8 @@ fn main() -> i64:
                 elif _is_log_option(arg):
                     pass
                 ai = ai + 1
-            if as_json and dry_run:
-                return _print_install_dry_run_json(project_dir, include_dev, frozen)
+            if as_json:
+                return _print_install_json(project_dir, include_dev, frozen, dry_run)
             if log_opts.progress != "summary":
                 val progress_line = render_progress(log_opts.progress, 1, 1, "pkg install")
                 if progress_line != "":
