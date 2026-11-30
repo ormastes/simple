@@ -127,9 +127,10 @@ def main():
     mode.add_argument("--offline-dir", type=Path, help="Export signed objects into a new local directory")
     args.add_argument("--deny-package", action="store_true", help="Sign fixture policy that denies the greeting package")
     options = args.parse_args()
+    archive_limit = (16 if options.offline_dir is not None else 3) * 1024 * 1024
     with options.archive.open("rb") as source:
-        archive = source.read(3 * 1024 * 1024 + 1)
-    if not 18 <= len(archive) <= 3 * 1024 * 1024 or archive[:2] != b"\x1f\x8b":
+        archive = source.read(archive_limit + 1)
+    if not 18 <= len(archive) <= archive_limit or archive[:2] != b"\x1f\x8b":
         raise SystemExit("Expected a bounded gzip distribution archive")
 
     with tempfile.TemporaryDirectory(prefix="simple-registry-fixture-") as directory:
