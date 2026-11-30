@@ -1,10 +1,16 @@
 # AUTHORED_UNRUN: focused real codec composition fixtures, no native qualification claim.
 use std.spec.{describe, it, expect}
 use app.pkg.archive.{PackageArchiveLimits}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorVariant}
+use app.pkg.archive_selection.{PackageArchiveSelection, PackageArchiveCandidate}
+use app.pkg.archive_stream_integrity.{PackageIntegrityStreamV1}
 use app.pkg.archive_stream.{PackageArchiveStream, PackageArchiveStreamStep, PackageArchiveStreamError}
-use std.common.archive.ustar.{UstarFile, ustar_write}
+use std.common.archive.ustar.{UstarFile, UstarEntryHeader, ustar_write}
 use std.common.archive.ustar_stream.{UstarStreamEvent}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use std.common.compress.gzip.{gzip_compress}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
 
 fn _stream_test_limits() -> PackageArchiveLimits:
     PackageArchiveLimits(compressed_bytes: 8192, expanded_bytes: 4096, files: 2)
@@ -69,3 +75,32 @@ describe "bounded gzip to USTAR composition":
         expect(stream.feed([]).unwrap_err()).to_equal(PackageArchiveStreamError.CompressedLimit)
         expect(stream.finish_input().unwrap_err()).to_equal(PackageArchiveStreamError.CompressedLimit)
         expect(stream.pull().unwrap_err()).to_equal(PackageArchiveStreamError.CompressedLimit)
+
+fn _stream_descriptor_with_suffix(suffix: text) -> Result<(), text>:
+    val package = {"schema": SdnValue.String("simple-package/1"), "registry": SdnValue.String("simple.fixture"),
+        "name": SdnValue.String("@test/stream"), "version": SdnValue.String("1.0.0"), "kind": SdnValue.String("library")}
+    val descriptor = sdn_encode_canonical(SdnValue.Dict({"package": SdnValue.Dict(package),
+        "artifact": SdnValue.Dict({"role": SdnValue.String("distribution")}),
+        "archive": SdnValue.Dict({"format": SdnValue.String("simple-spk-archive/1"), "container": SdnValue.String("tar"),
+            "compression": SdnValue.String("gzip")}),
+        "platform": SdnValue.Dict({"host": SdnValue.String("x86_64-pc-windows-msvc"), "profile": SdnValue.String("release")}),
+        "compatibility": SdnValue.Dict({"package_epoch": SdnValue.Int(3)})}))
+    val identity = PackageDescriptorIdentity(registry: "simple.fixture", name: "@test/stream", version: "1.0.0", kind: "library")
+    val variant = PackageDescriptorVariant(role: "distribution", host: "x86_64-pc-windows-msvc", profile: "release", package_epoch: 3,
+        cpu_baseline: None, libc: None, minimum_libc: None, compiler_abi: None, runtime_abi: None, plugin_abi: None, phase: None)
+    val candidate = PackageArchiveCandidate(sha256: "a".repeat(64), length: 4096, variant: variant)
+    val selection = PackageArchiveSelection(identity: identity, sidecar_sha256: "b".repeat(64), artifact: candidate)
+    var verifier: PackageIntegrityStreamV1 = PackageIntegrityStreamV1.create(selection, selection)?
+    val bytes = text_to_bytes_linear(descriptor + suffix)
+    verifier.accept(UstarStreamEvent.Start(UstarEntryHeader(path: "metadata/package.sdn", mode: 420, size: bytes.len())))?
+    verifier.accept(UstarStreamEvent.Data(bytes))?
+    verifier.accept(UstarStreamEvent.End)
+
+describe "streamed package descriptor canonical bytes":
+    it "accepts the exact descriptor with and without the packer's terminal LF":
+        expect(_stream_descriptor_with_suffix("").is_ok()).to_be(true)
+        expect(_stream_descriptor_with_suffix("\n").is_ok()).to_be(true)
+
+    it "refuses any additional descriptor whitespace":
+        for suffix in ["\n\n", "\r\n", " "]:
+            expect(_stream_descriptor_with_suffix(suffix).is_err()).to_be(true)

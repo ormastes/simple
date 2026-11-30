@@ -767,7 +767,16 @@ opens across every payload component. Two Windows Rust-owner tests passed
 binary reads, path refusal and write/delete sharing. The Windows C source and
 dual-runtime contract checks passed. Linux execution and the Simple owner
 SSpec remain pending. `pkg pack --streaming-stored` connects both owners to
-the two-pass archive pipeline. Its native large-payload fixture is separate.
+the two-pass archive pipeline. The native Windows client from `17d72264e8e`,
+SHA-256 `e521de8c7592ffd87915ac0529e4f71f932569f211667fe8d054830bb9cc98d0`,
+packed 17,825,821 input bytes into a 17,833,143-byte archive. Independent
+gzip, tar and SHA-256 checks confirmed canonical order, executable mode, exact
+payload and integrity metadata. A separate native `--release-sidecar` run bound
+the exact stored greeting archive of 4,119 bytes.
+
+Streamed metadata accepts canonical SDN with an optional single terminal LF.
+The packer emits that LF in the embedded descriptor. The focused regression
+covers both forms and refuses additional whitespace.
 
 `pkg publish --prepare-submission` prepares a canonical release request from the
 validated local archive and sidecar. The RC.71 source probe reached the command's

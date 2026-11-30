@@ -242,7 +242,8 @@ The packer hashes the planned files before building the integrity table. It
 checks the hashes again while writing the archive to a private stage. It then
 syncs and independently reads back the staged bytes before publishing the
 `.spk` with no replacement. `--release-sidecar` emits the canonical sidecar for
-the exact file published. Native qualification of the full command is pending.
+the exact file published. Native Windows qualification passed a 17 MiB payload
+and an exact sidecar check for the greeting package.
 
 ## Prepare a publisher release request
 
@@ -315,6 +316,14 @@ qualification, moderation, and admission remain required. The controlled
 mock fixture checks accepted metadata and refuses mutable releases, drafts,
 wrong digests and moved tags. Native fixture execution is pending.
 
+The RC.71 interpreter SSpec run stopped in `test_db_lane_main.spl` before
+executing the assertions, with `invalid operands for <=`. The native mock
+qualification is the separate runtime check for this operation.
+
 ```text
 python test/fixtures/pkg/verify_review_remote.py /absolute/native-simple --request=/absolute/request.sdn --namespace=/absolute/ormastes.sdn --observations-dir=/absolute/owned/rest-fixtures --approved-source-commit=cccccccccccccccccccccccccccccccccccccccc
 ```
+
+On Windows, pass `--mock-launcher` with the executable built from
+`test/fixtures/pkg/review_mock_launcher_windows.c`. The launcher smoke test
+verified exact argument handling and exit propagation through the Python mock.
