@@ -192,8 +192,14 @@ fn _js_parser_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement:
                 _js_parser_function_expression(ps, d + 1, stmt, 0)
             )
         return JsStatement.ExprStmt(_js_parser_function_expression(ps, d + 1, stmt, 0))
-    if stmt.starts_with("return "):
-        return JsStatement.Return(value: _js_parser_expression(ps, d, stmt.slice(7, stmt.byte_len()).trim()))
+    if stmt.starts_with("return") and stmt.byte_len() > 6 and _js_is_ws_byte(stmt.byte_at(6)):
+        # Restricted production: a line terminator right after `return`
+        # ends the statement (`return\n 5` returns undefined; the rest of
+        # this `;`-less part is unreachable).
+        val k = _js_parser_skip_spaces(stmt, 6)
+        if stmt.slice(6, k).contains("\n"):
+            return JsStatement.Return(value: JsExpression.Literal(value: JsValue.Undefined))
+        return JsStatement.Return(value: _js_parser_expression(ps, d, stmt.slice(k, stmt.byte_len()).trim()))
     if stmt == "return":
         return JsStatement.Return(value: JsExpression.Literal(value: JsValue.Undefined))
     if stmt == "break":
@@ -1273,7 +1279,10 @@ fn _js_parser_blank_comments(source: text) -> text:
         elif b == 47:
             val c_end = _js_parser_comment_end(source, i)
             if c_end > i:
-                out = out + source.slice(seg_start, i) + " "
+                # A block comment spanning a line is a line terminator for
+                # ASI (`return /*\n*/ 5` returns undefined), so keep one `\n`.
+                val sep = if source.byte_at(i + 1) == 42 and source.slice(i, c_end + 1).contains("\n"): "\n" else: " "
+                out = out + source.slice(seg_start, i) + sep
                 i = c_end
                 seg_start = c_end + 1
             else:
