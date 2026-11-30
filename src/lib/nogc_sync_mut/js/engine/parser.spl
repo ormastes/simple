@@ -20,7 +20,9 @@ class JsParseState:
 # interpreter, which aborts the whole host at 1000 Simple frames; each parser
 # call adds leaf helper frames on top. Bracket-free shapes (unary runs,
 # brace-less if chains) recurse here too, so the bound is on depth, not on
-# delimiters.
+# delimiters. Three function-only hops (primary -> function, function body,
+# `return`) charge 0, so nested IIFEs reach ~55 levels (90 levels parse
+# without a host abort when unbounded).
 pub val JS_MAX_PARSE_DEPTH: i64 = 400
 
 fn _js_parse_too_deep(ps: JsParseState, d: i64) -> bool:
@@ -28,8 +30,20 @@ fn _js_parse_too_deep(ps: JsParseState, d: i64) -> bool:
         ps.error = "SyntaxError: too deeply nested"
     ps.error != ""
 
-# Parses `source`; Err carries the SyntaxError text.
+# Expect-token for a closing delimiter: a miss (`end < 0`) is a SyntaxError,
+# so a truncated program is never executed.
+fn _js_need_close(ps: JsParseState, end: i64) -> i64:
+    if end < 0 and ps.error == "":
+        ps.error = "SyntaxError: missing closing delimiter"
+    end
+
+# Parses `source`; Err carries the SyntaxError text. The delimiter scan runs
+# first because it sees comments and stray closers (`2);`) that the
+# recursive-descent expect points cannot.
 pub fn js_parse_program_result(source: text) -> Result<[JsStatement], text>:
+    val syntax_error = js_source_syntax_error(source)
+    if syntax_error != "":
+        return Err(syntax_error)
     val ps = JsParseState(error: "")
     val program = _js_parse_program_at(ps, 0, source)
     if ps.error != "":
@@ -179,7 +193,7 @@ fn _js_parser_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement:
             )
         return JsStatement.ExprStmt(_js_parser_function_expression(ps, d + 1, stmt, 0))
     if stmt.starts_with("return "):
-        return JsStatement.Return(value: _js_parser_expression(ps, d + 1, stmt.slice(7, stmt.byte_len()).trim()))
+        return JsStatement.Return(value: _js_parser_expression(ps, d, stmt.slice(7, stmt.byte_len()).trim()))
     if stmt == "return":
         return JsStatement.Return(value: JsExpression.Literal(value: JsValue.Undefined))
     if stmt == "break":
@@ -206,7 +220,7 @@ fn _js_parser_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement:
     if _js_parser_starts_with_keyword(stmt, "class"):
         return _js_parser_class_statement(ps, d + 1, stmt)
     if stmt.starts_with("{"):
-        val be = _js_parser_matching_brace(stmt, 0)
+        val be = _js_need_close(ps, _js_parser_matching_brace(stmt, 0))
         if be >= 0:
             return JsStatement.Block(stmts: _js_parse_program_at(ps, d + 1, stmt.slice(1, be)))
     JsStatement.ExprStmt(_js_parser_expression(ps, d + 1, stmt))
@@ -340,7 +354,7 @@ fn _js_parser_body_end_after(stmt: text, pos: i64) -> i64:
 fn _js_parser_extract_body(ps: JsParseState, d: i64, stmt: text, pos: i64) -> [JsStatement]:
     val s = _js_parser_skip_spaces(stmt, pos)
     if s < stmt.len() and stmt.slice(s, s + 1) == "{":
-        val be = _js_parser_matching_brace(stmt, s)
+        val be = _js_need_close(ps, _js_parser_matching_brace(stmt, s))
         if be >= 0:
             return _js_parse_program_at(ps, d + 1, stmt.slice(s + 1, be))
         return []
@@ -366,7 +380,7 @@ fn _js_parser_for_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement
     val open = _js_parser_find_char_from(stmt, "(", 0)
     if open < 0:
         return JsStatement.ExprStmt(_js_parser_expression(ps, d + 1, stmt))
-    val close = _js_parser_matching_paren(stmt, open)
+    val close = _js_need_close(ps, _js_parser_matching_paren(stmt, open))
     if close < 0:
         return JsStatement.ExprStmt(_js_parser_expression(ps, d + 1, stmt))
     val header = stmt.slice(open + 1, close)
@@ -476,7 +490,7 @@ fn _js_parser_while_statement(ps: JsParseState, d: i64, stmt: text) -> JsStateme
     val open = _js_parser_find_char_from(stmt, "(", 0)
     if open < 0:
         return JsStatement.ExprStmt(_js_parser_expression(ps, d + 1, stmt))
-    val close = _js_parser_matching_paren(stmt, open)
+    val close = _js_need_close(ps, _js_parser_matching_paren(stmt, open))
     if close < 0:
         return JsStatement.ExprStmt(_js_parser_expression(ps, d + 1, stmt))
     JsStatement.While(
@@ -488,7 +502,7 @@ fn _js_parser_if_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement:
     val open = _js_parser_find_char_from(stmt, "(", 0)
     if open < 0:
         return JsStatement.ExprStmt(_js_parser_expression(ps, d + 1, stmt))
-    val close = _js_parser_matching_paren(stmt, open)
+    val close = _js_need_close(ps, _js_parser_matching_paren(stmt, open))
     if close < 0:
         return JsStatement.ExprStmt(_js_parser_expression(ps, d + 1, stmt))
     val cond = _js_parser_expression(ps, d + 1, stmt.slice(open + 1, close))
@@ -511,7 +525,7 @@ fn _js_parser_try_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement
     val ts = _js_parser_skip_spaces(stmt, 3)
     if ts >= stmt.len() or stmt.slice(ts, ts + 1) != "{":
         return JsStatement.ExprStmt(_js_parser_expression(ps, d + 1, stmt))
-    val te = _js_parser_matching_brace(stmt, ts)
+    val te = _js_need_close(ps, _js_parser_matching_brace(stmt, ts))
     if te < 0:
         return JsStatement.ExprStmt(_js_parser_expression(ps, d + 1, stmt))
     val try_body = _js_parse_program_at(ps, d + 1, stmt.slice(ts + 1, te))
@@ -524,12 +538,12 @@ fn _js_parser_try_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement
     if _js_parser_starts_with_keyword(crest, "catch"):
         var c_pos = _js_parser_skip_spaces(stmt, ce + 5)
         if c_pos < stmt.len() and stmt.slice(c_pos, c_pos + 1) == "(":
-            val c_close = _js_parser_matching_paren(stmt, c_pos)
+            val c_close = _js_need_close(ps, _js_parser_matching_paren(stmt, c_pos))
             if c_close >= 0:
                 catch_param = stmt.slice(c_pos + 1, c_close).trim()
                 c_pos = _js_parser_skip_spaces(stmt, c_close + 1)
         if c_pos < stmt.len() and stmt.slice(c_pos, c_pos + 1) == "{":
-            val c_end = _js_parser_matching_brace(stmt, c_pos)
+            val c_end = _js_need_close(ps, _js_parser_matching_brace(stmt, c_pos))
             if c_end >= 0:
                 catch_body = _js_parse_program_at(ps, d + 1, stmt.slice(c_pos + 1, c_end))
                 # The executor reads an empty catch_body as "no catch clause";
@@ -542,7 +556,7 @@ fn _js_parser_try_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement
     if _js_parser_starts_with_keyword(frest, "finally"):
         val f_pos = _js_parser_skip_spaces(stmt, fe + 7)
         if f_pos < stmt.len() and stmt.slice(f_pos, f_pos + 1) == "{":
-            val f_end = _js_parser_matching_brace(stmt, f_pos)
+            val f_end = _js_need_close(ps, _js_parser_matching_brace(stmt, f_pos))
             if f_end >= 0:
                 finally_body = _js_parse_program_at(ps, d + 1, stmt.slice(f_pos + 1, f_end))
     JsStatement.TryCatch(
@@ -836,7 +850,7 @@ fn _js_parser_arrow_expression(ps: JsParseState, d: i64, expr: text, arrow: i64)
         pi = pi + 1
     val body_text = expr.slice(arrow + 2, expr.byte_len()).trim()
     if body_text.starts_with("{"):
-        val body_end = _js_parser_matching_brace(body_text, 0)
+        val body_end = _js_need_close(ps, _js_parser_matching_brace(body_text, 0))
         if body_end >= 0:
             return JsExpression.ArrowFunction(params: params, body: _js_parse_program_at(ps, d + 1, body_text.slice(1, body_end)))
         return JsExpression.ArrowFunction(params: params, body: [])
@@ -858,7 +872,7 @@ fn _js_parser_postfix(ps: JsParseState, d: i64, expr: text) -> JsExpression:
             current = JsExpression.Member(object: current, property: expr.slice(start, end))
             pos = end
         elif b == 40: # '('
-            val end = _js_parser_matching_paren(expr, pos)
+            val end = _js_need_close(ps, _js_parser_matching_paren(expr, pos))
             val arg_text = if end > pos: expr.slice(pos + 1, end) else: ""
             val arg_parts = _js_parser_split_top_level(arg_text, ",")
             var args: [JsExpression] = []
@@ -889,7 +903,7 @@ fn _js_parser_postfix(ps: JsParseState, d: i64, expr: text) -> JsExpression:
                 current = JsExpression.Call(callee: current, args: args)
             pos = if end >= 0: end + 1 else: n
         elif b == 91: # '['
-            val end = _js_parser_matching_bracket(expr, pos)
+            val end = _js_need_close(ps, _js_parser_matching_bracket(expr, pos))
             val key_text = if end > pos: expr.slice(pos + 1, end) else: ""
             current = JsExpression.ComputedMember(object: current, property: _js_parser_expression(ps, d + 1, key_text.trim()))
             pos = if end >= 0: end + 1 else: n
@@ -919,11 +933,11 @@ fn _js_parser_primary_at(ps: JsParseState, d: i64, expr: text, pos_in: i64) -> J
         if re_end > pos:
             return _js_parser_regex_literal_at(expr, pos, re_end)
     if b == 40: # '('
-        val end = _js_parser_matching_paren(expr, pos)
+        val end = _js_need_close(ps, _js_parser_matching_paren(expr, pos))
         if end > pos:
             return _js_parser_expression(ps, d + 1, expr.slice(pos + 1, end))
     if b == 91: # '['
-        val end = _js_parser_matching_bracket(expr, pos)
+        val end = _js_need_close(ps, _js_parser_matching_bracket(expr, pos))
         val elem_text = if end > pos: expr.slice(pos + 1, end) else: ""
         val elem_parts = _js_parser_split_top_level(elem_text, ",")
         var elements: [JsExpression] = []
@@ -938,7 +952,7 @@ fn _js_parser_primary_at(ps: JsParseState, d: i64, expr: text, pos_in: i64) -> J
             ei = ei + 1
         return JsExpression.Array(elements: elements)
     if b == 123: # '{'
-        val end = _js_parser_matching_brace(expr, pos)
+        val end = _js_need_close(ps, _js_parser_matching_brace(expr, pos))
         val prop_text = if end > pos: expr.slice(pos + 1, end) else: ""
         val prop_parts = _js_parser_split_top_level(prop_text, ",")
         var props: [DestructProp] = []
@@ -955,7 +969,7 @@ fn _js_parser_primary_at(ps: JsParseState, d: i64, expr: text, pos_in: i64) -> J
             pi = pi + 1
         return JsExpression.ObjectExpr(properties: props)
     if b == 102 and _js_match_at(expr, pos, "function"):
-        return _js_parser_function_expression(ps, d + 1, expr, pos)
+        return _js_parser_function_expression(ps, d, expr, pos)
     val num_end = _js_parser_number_end(expr, pos)
     if num_end > pos:
         val num_token = expr.slice(pos, num_end)
@@ -1047,7 +1061,7 @@ fn _js_parser_function_expression(ps: JsParseState, d: i64, expr: text, pos: i64
     val open = _js_parser_find_char_from(expr, "(", pos)
     if open < 0:
         return JsExpression.Literal(value: JsValue.Undefined)
-    val close = _js_parser_matching_paren(expr, open)
+    val close = _js_need_close(ps, _js_parser_matching_paren(expr, open))
     if close < 0:
         return JsExpression.Literal(value: JsValue.Undefined)
     val params_text = expr.slice(open + 1, close)
@@ -1062,11 +1076,11 @@ fn _js_parser_function_expression(ps: JsParseState, d: i64, expr: text, pos: i64
     val body_start = _js_parser_find_function_body_start(expr, pos)
     if body_start < 0:
         return JsExpression.ArrowFunction(params: params, body: [])
-    val body_end = _js_parser_matching_brace(expr, body_start)
+    val body_end = _js_need_close(ps, _js_parser_matching_brace(expr, body_start))
     if body_end < 0:
         return JsExpression.ArrowFunction(params: params, body: [])
     val body_text = expr.slice(body_start + 1, body_end)
-    JsExpression.ArrowFunction(params: params, body: _js_parse_program_at(ps, d + 1, body_text))
+    JsExpression.ArrowFunction(params: params, body: _js_parse_program_at(ps, d, body_text))
 
 fn _js_parser_is_digit(ch: text) -> bool:
     ch >= "0" and ch <= "9"
@@ -1458,6 +1472,13 @@ fn _js_parser_regex_literal_end(expr: text, pos: i64) -> i64:
             w = w - 1
         w_start = w + 1
         w_end = j + 1
+        # `x++ /` and `a[i]-- /`: the `+`/`-` ends a postfix operator, so `/` divides.
+        if (prev_b == 43 or prev_b == 45) and j >= 1 and expr.byte_at(j - 1) == prev_b:
+            var k = j - 2
+            while k >= 0 and _js_is_ws_byte(expr.byte_at(k)):
+                k = k - 1
+            if k >= 0 and (_js_bal_is_ident_byte(expr.byte_at(k)) or expr.byte_at(k) == 41 or expr.byte_at(k) == 93):
+                return -1
     if not _js_regex_context_byte(expr, prev_b, w_start, w_end):
         return -1
     var i = pos + 1
@@ -1547,7 +1568,7 @@ fn _js_parser_template_literal_at(ps: JsParseState, d: i64, expr: text, pos: i64
             return JsExpression.TemplateLiteral(quasis: quasis, expressions: expressions)
         if b == 36 and i + 1 < n and expr.byte_at(i + 1) == 123:
             quasis.push(expr.slice(quasi_start, i))
-            val close = _js_parser_matching_brace(expr, i + 1)
+            val close = _js_need_close(ps, _js_parser_matching_brace(expr, i + 1))
             if close < 0:
                 return JsExpression.TemplateLiteral(quasis: quasis, expressions: expressions)
             expressions.push(_js_parser_expression(ps, d + 1, expr.slice(i + 2, close)))
