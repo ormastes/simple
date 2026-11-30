@@ -1,0 +1,76 @@
+# Purpose and audience: executable specification for diagnostic-only full scans, qualified O(k) delta monitors, and implementation trace validation.
+# @req REQ-DET-ARCH-INV-01 REQ-DET-ARCH-INV-02 REQ-DET-ARCH-INV-03 REQ-DET-ARCH-INV-04 REQ-DET-ARCH-INV-05 REQ-DET-ARCH-INV-06 REQ-DET-ARCH-INV-07 REQ-DET-ARCH-INV-08 REQ-DET-ARCH-TRACE-01 REQ-DET-ARCH-TRACE-02
+# architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md
+
+use std.spec
+use std.spec.step
+use std.common.verification.runtime_invariants.{
+    InvariantRuntimeProfile, MonitorBaselineReceiptV1, MutationKind,
+    MutationEventV1, TraceEventV1, restore_monitor_with_baseline,
+    request_full_invariant_scan, apply_tracked_mutation_delta,
+    mandatory_authorization_guard, validate_implementation_trace
+}
+
+describe "Diagnostic-only full scans, incremental monitors, and trace conformance":
+    it "forbids full optional scans in Fast/Robust production profiles while keeping mandatory auth checks active (INV-01, INV-08)":
+        val rcpt = MonitorBaselineReceiptV1("pool_cap", "v1", 1, "s1", "m1", true)
+        val (st_fast, res_fast) = restore_monitor_with_baseline(
+            InvariantRuntimeProfile.Fast, true, "pool_cap", "v1", 1, {"a": 2}, 2, 10, rcpt)
+        expect(res_fast.ok).to_equal(true)
+        expect(res_fast.full_scan_executed).to_equal(false)
+
+        val (_st2, scan_refused) = request_full_invariant_scan(st_fast)
+        expect(scan_refused.ok).to_equal(false)
+        expect(scan_refused.full_scan_executed).to_equal(false)
+
+        step("mandatory authorization check still rejects when diagnostics disabled (INV-08)")
+        expect(mandatory_authorization_guard(false, false).is_err()).to_equal(true)
+
+    it "agrees between qualified delta and diagnostic full scan across insert/delete/replace/rollback and catches untracked writes & bad baselines (INV-02..07)":
+        val rcpt = MonitorBaselineReceiptV1("pool_cap", "v1", 1, "s1", "m1", true)
+        val (st0, _) = restore_monitor_with_baseline(
+            InvariantRuntimeProfile.Diagnostic, true, "pool_cap", "v1", 1, {"a": 3}, 3, 10, rcpt)
+
+        step("insert, replace, rollback, delete agree with diagnostic full scan (INV-02, INV-05)")
+        val (st1, r1) = apply_tracked_mutation_delta(st0, MutationEventV1(MutationKind.Insert, "b", 0, 4, true, true, true))
+        expect(r1.ok).to_equal(true)
+        expect(st1.maintained_sum).to_equal(7)
+        val (st1_checked, diag1) = request_full_invariant_scan(st1)
+        expect(diag1.ok).to_equal(true)
+
+        step("rejected capacity overflow leaves committed data+summary unchanged (INV-05)")
+        val (st_ovf, r_ovf) = apply_tracked_mutation_delta(st1_checked, MutationEventV1(MutationKind.Insert, "c", 0, 8, true, true, true))
+        expect(r_ovf.ok).to_equal(false)
+        expect(st_ovf.maintained_sum).to_equal(7)
+
+        step("untracked alias/SFFI write invalidates monitor before trust (INV-03, INV-06)")
+        val (st_untracked, r_untracked) = apply_tracked_mutation_delta(st_ovf, MutationEventV1(MutationKind.UntrackedAliasOrSffi, "b", 4, 99, true, true, false))
+        expect(r_untracked.invalidated).to_equal(true)
+        expect(st_untracked.baseline_valid).to_equal(false)
+
+        step("mismatched baseline receipt is rejected (INV-04)")
+        val bad_rcpt = MonitorBaselineReceiptV1("pool_cap", "v1", 999, "s1", "m1", true)
+        val (_st_bad, r_bad) = restore_monitor_with_baseline(
+            InvariantRuntimeProfile.Robust, true, "pool_cap", "v1", 1, {"a": 3}, 3, 10, bad_rcpt)
+        expect(r_bad.baseline_rejected).to_equal(true)
+
+        step("statically disabled optional monitor records zero probes (INV-07)")
+        val (st_dis, _) = restore_monitor_with_baseline(
+            InvariantRuntimeProfile.Fast, false, "pool_cap", "v1", 1, {"a": 3}, 3, 10, rcpt)
+        val (st_dis2, r_dis2) = apply_tracked_mutation_delta(st_dis, MutationEventV1(MutationKind.Insert, "b", 0, 4, true, true, true))
+        expect(r_dis2.ok).to_equal(true)
+        expect(st_dis2.delta_probe_count).to_equal(0)
+
+    it "validates implementation trace completeness and detects model contradictions (TRACE-01, TRACE-02)":
+        val good_events = [
+            TraceEventV1(1, 2, "Start", "Running", true),
+            TraceEventV1(2, 2, "Publish", "Published", true)
+        ]
+        expect(validate_implementation_trace("Pending", 2, "Pending", good_events, true).valid).to_equal(true)
+
+        val unmapped = [TraceEventV1(1, 2, "HiddenStep", "?", false)]
+        expect(validate_implementation_trace("Pending", 2, "Pending", unmapped, true).status).to_equal("incomplete")
+
+        val contra = validate_implementation_trace("Pending", 2, "Pending", good_events, false)
+        expect(contra.valid).to_equal(false)
+        expect(contra.contradiction_observed).to_equal(true)

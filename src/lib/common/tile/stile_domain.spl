@@ -1,0 +1,108 @@
+# Simple Tile (STile) Domain & Scoped Backend Dialect Extension (M7, §14, TILE-01..03)
+#
+# Architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md §14
+# Supports `stile{ ... }` kernels with portable Tile IR (shapes, views, masks/tails,
+# tokens, memory order, rounding/precision), scoped vendor dialects `nv{ ... }` that do
+# NOT implicitly select a provider, and a CPU reference oracle.
+
+struct TileShape:
+    rows: i64
+    cols: i64
+
+enum TileMemOrder:
+    Relaxed
+    Acquire
+    Release
+    AcqRel
+
+enum TilePrecisionMode:
+    Fp16Exact
+    Fp32Accumulate
+    Bf16
+
+struct TileOpIr:
+    op_name: text
+    dialect: text
+    is_advisory_hint: bool
+    shape: TileShape
+    mem_order: TileMemOrder
+    precision: TilePrecisionMode
+    masked_tail: bool
+    alias_safe: bool
+
+struct StileKernelIr:
+    kernel_name: text
+    imported_extension: text
+    ops: [TileOpIr]
+    selected_provider_from_syntax: text
+
+struct StilePreflightReport:
+    admitted: bool
+    provider_id: text
+    warnings: [text]
+    errors: [text]
+
+fn parse_stile_kernel(kernel_name: text, imported_extension: text, payload: text) -> Result<StileKernelIr, text>:
+    """Parse portable stile{ ... } + scoped vendor nv{ ... } ops without selecting a backend."""
+    val lines = payload.split("\n")
+    var ops: [TileOpIr] = []
+    var in_nv = false
+    for raw in lines:
+        val trimmed = raw.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        if trimmed.starts_with("nv") and trimmed.ends_with("{{"):
+            if imported_extension == "":
+                return Err("FE-04: nested vendor extension 'nv' used without explicit dialect import")
+            in_nv = true
+            continue
+        if trimmed == "}" or trimmed == "}}":
+            in_nv = false
+            continue
+        if in_nv and trimmed.starts_with("pipeline stages"):
+            ops.push(TileOpIr("nvidia.pipeline.stages", imported_extension, true, TileShape(0, 0), TileMemOrder.Relaxed, TilePrecisionMode.Fp32Accumulate, false, true))
+        elif in_nv and trimmed.starts_with("tma load"):
+            val tail = trimmed.contains("tail")
+            val aliased = trimmed.contains("aliased")
+            ops.push(TileOpIr("nvidia.tma.load", imported_extension, false, TileShape(16, 64), TileMemOrder.Acquire, TilePrecisionMode.Fp32Accumulate, tail, not aliased))
+        elif trimmed.starts_with("tile.mma"):
+            ops.push(TileOpIr("tile.mma", "compute.tile", false, TileShape(16, 16), TileMemOrder.Relaxed, TilePrecisionMode.Fp32Accumulate, false, true))
+        elif trimmed.starts_with("tile.load"):
+            val tail = trimmed.contains("tail")
+            ops.push(TileOpIr("tile.load", "compute.tile", false, TileShape(16, 16), TileMemOrder.Acquire, TilePrecisionMode.Fp16Exact, tail, true))
+
+    Ok(StileKernelIr(
+        kernel_name: kernel_name,
+        imported_extension: imported_extension,
+        ops: ops,
+        selected_provider_from_syntax: ""
+    ))
+
+fn validate_stile_for_provider(kernel: StileKernelIr, provider_id: text, supported_ops: [text]) -> StilePreflightReport:
+    """TILE-01..03 / BE-03: hints warn if unsupported; mandatory vendor ops/alias/shape violations block."""
+    var warnings: [text] = []
+    var errors: [text] = []
+    for op in kernel.ops:
+        if not op.alias_safe:
+            errors.push("TILE-03: aliased buffer access prohibited for " + op.op_name)
+        if op.shape.rows < 0 or op.shape.cols < 0:
+            errors.push("TILE-03: negative tile shape on " + op.op_name)
+        var supported = false
+        for s in supported_ops:
+            if s == op.op_name:
+                supported = true
+        if not supported:
+            if op.is_advisory_hint:
+                warnings.push("W-TILE-HINT: advisory '" + op.op_name + "' ignored on provider " + provider_id)
+            else:
+                errors.push("E-DOM-021: required operation '" + op.op_name + "' unsupported by provider " + provider_id)
+    StilePreflightReport(errors.is_empty(), provider_id, warnings, errors)
+
+fn stile_cpu_reference_masked_sum(data: [i64], mask_limit: i64) -> i64:
+    """CPU reference oracle for masked/tail tile reductions (TILE-02/03)."""
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < data.len() and i < mask_limit:
+        acc = acc + data[i]
+        i = i + 1
+    acc
