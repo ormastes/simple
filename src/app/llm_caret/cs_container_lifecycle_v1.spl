@@ -24,7 +24,8 @@ use std.nogc_sync_mut.container_session.macos_seatbelt_session_v1.{MacosSeatbelt
     macos_seatbelt_run_argv_v1}
 use app.orchestrator.caret_session_protocol_v1.{orchestrator_caret_join_path_for_v1}
 use app.llm_caret.cs_container.{CsContainerRequest, cs_container_owner,
-    cs_container_name, cs_container_rw_refusal, cs_container_normal_path}
+    cs_container_name, cs_container_rw_refusal, cs_container_normal_path,
+    cs_container_reap}
 use app.llm_caret.pane_backend.{posix_quote_arg, posix_command_line,
     windows_batch_quote_arg, windows_batch_spawn_command_line}
 use std.common.sdn.strict_v1.sdn_parse_strict_v1
@@ -336,9 +337,14 @@ pub fn cs_container_write_runner_for_os_v1(rec: CsContainerSessionRecordV1, inne
             return Err("could not write container runner script")
         return Ok(run_path)
     val run_path = rec.attempt_dir + "/run.sh"
+    # The Podman client keeps its TMPDIR: conmon binds the container's tty
+    # socket under it, and the attempt dir overflows the 108-byte socket path
+    # (`runc create failed: dial unix .../tmp/conmon-term.*: invalid argument`).
+    val tmp_line = if rec.backend == "podman": ""
+        else: "TMPDIR=" + posix_quote_arg(rec.attempt_dir + "/tmp") + "; export TMPDIR\n"
     val script = ("#!/bin/sh\n" +
         "cd " + posix_quote_arg(workdir) + " || exit 125\n" +
-        "TMPDIR=" + posix_quote_arg(rec.attempt_dir + "/tmp") + "; export TMPDIR\n" +
+        tmp_line +
         posix_command_line(inner_argv[0], inner_args) + "\n" +
         "rc=$?\n" +
         "printf '%s\\n' \"$rc\" > " + posix_quote_arg(exit_file + ".tmp") +
@@ -392,6 +398,26 @@ pub fn cs_container_prepare_macos_seatbelt_v1(session: text, agent_id: text, spe
         return Err("could not persist container session record")
     Ok((rec, run_path))
 
+# Record for a Podman launch, not yet saved; the caller sets worktree
+# ownership, writes the runner around the engine client command and saves.
+# The container is `--rm`, so once it stops the engine can no longer be asked
+# how it ended: the runner keeps the client's exit status, which for
+# `podman run` is the workload's, and reconcile reads the state from that
+# instead of from pane liveness.
+pub fn cs_container_podman_record_v1(session: text, agent_id: text, spec_text: text,
+        exe: text, args: [text], repo_root: text, worktree_path: text,
+        stderr_path: text, instance: text,
+        request: CsContainerRequest) -> CsContainerSessionRecordV1:
+    val name = cs_container_name(session, agent_id)
+    CsContainerSessionRecordV1(
+        name: name, owner: cs_container_owner(session), session: session, agent_id: agent_id,
+        spec: spec_text, backend: "podman", image: request.image, executable: exe, argv: args,
+        repo_root: repo_root, worktree_path: worktree_path, worktree_owned: false,
+        attempt_dir: cs_container_session_store_root_v1(session) + "/containers/" + name,
+        stderr_path: stderr_path, pane_id: "", pid: -1, instance: instance,
+        network: request.network, mounts: _cs_rec_encode_mounts_v1(request.mounts),
+        env: request.env, state: "running", exit_code: -1)
+
 pub fn cs_container_records_load_v1(session: text) -> [CsContainerSessionRecordV1]:
     val containers_dir = cs_container_session_store_root_v1(session) + "/containers"
     if not dir_exists(containers_dir):
@@ -444,6 +470,11 @@ fn _prune_empty_store_dirs_v1(session: text):
 fn _cs_container_remove_record_v1(rec: CsContainerSessionRecordV1) -> (bool, text):
     if rec.state == "running" and rec.pane_id == "" and rec.pid > 0 and process_is_running(rec.pid):
         val _k = process_kill(rec.pid)
+    # The engine container goes before the worktree it mounts read-write.
+    if rec.backend == "podman":
+        val reap_error = cs_container_reap(rec.session, rec.agent_id)
+        if reap_error != "":
+            return (false, "container " + rec.name + " NOT removed: " + reap_error)
     if rec.worktree_owned and rec.worktree_path != "":
         val wt_rm = cs_worktree_remove_owned_v1(rec.repo_root, rec.worktree_path)
         if wt_rm.is_err():
@@ -538,6 +569,10 @@ pub fn cs_container_prepare_relaunch_for_os_v1(session: text, key: text, overrid
             rec.pid = -1
             var inner_argv = [rec.executable] + rec.argv
             if rec.backend != "host-worktree":
+                # Everything below rebuilds a Seatbelt sandbox, never an engine container.
+                if rec.backend == "podman":
+                    return Err("container backend 'podman' relaunch is not supported: clean " +
+                        rec.name + " up and launch again")
                 if os_low != "macos":
                     return Err("container backend '" + rec.backend + "' relaunch is only supported on macOS")
                 val workdir = if rec.worktree_path != "": rec.worktree_path else: rec.repo_root
@@ -568,7 +603,7 @@ export cs_host_canonical_path_for_v1, cs_host_canonical_path_v1
 export cs_container_session_store_root_for_v1
 export cs_container_session_store_root_v1, cs_worktree_create_v1, cs_worktree_remove_owned_v1
 export cs_container_record_save_v1, cs_container_write_runner_for_os_v1, cs_container_write_runner_v1
-export cs_container_prepare_macos_seatbelt_v1, cs_container_records_load_v1
+export cs_container_prepare_macos_seatbelt_v1, cs_container_podman_record_v1, cs_container_records_load_v1
 export cs_container_reconcile_v1, cs_container_close_record_v1
 export cs_container_cleanup_old_v1
 export cs_container_crashed_records_v1, cs_container_prepare_relaunch_for_os_v1, cs_container_prepare_relaunch_v1
