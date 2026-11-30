@@ -41,12 +41,23 @@ fn cuda_region_readback_count() -> i64:
     _cuda_region_readbacks
 
 # Per-op host wall time of the CUDA surface (micros, calls), reset per frame
-# by the caller: where a frame's time goes once text is on the device.
+# by the caller: where a frame's time goes once text is on the device. Off
+# unless a caller turns it on: then each op reads no clock and its deferred
+# end returns at once.
+var _cuda_timing_on: bool = false
 var _cuda_timing_ops: [text] = []
 var _cuda_timing_us: [i64] = []
 var _cuda_timing_calls: [i64] = []
 
+fn cuda_timing_enable(on: bool):
+    _cuda_timing_on = on
+
+fn cuda_timing_start() -> i64:
+    if _cuda_timing_on: time_now_unix_micros() else: 0
+
 fn cuda_timing_end(op: text, t0: i64):
+    if t0 == 0:
+        return
     val us = time_now_unix_micros() - t0
     var i: i64 = 0
     while i < _cuda_timing_ops.len():
@@ -1146,19 +1157,23 @@ class CudaBackend:
         upload, one launch, no sync (backend_cuda_lcd.spl). Pixels are the CPU
         lane's `_draw_font_batch_cpu_suffix`. Returns batch.quads.len(), or 0
         when nothing was launched (the caller keeps its host path)."""
-        val timing_t0 = time_now_unix_micros()
+        val timing_t0 = cuda_timing_start()
         defer cuda_timing_end("font_batch_ordered", timing_t0)
         val n = batch.quads.len()
-        if n == 0 or not self.initialized or self.has_mask:
-            return 0
+        if n == 0 or not self.initialized:
+            return self._font_ordered_decline("not-ready")
+        if self.has_mask:
+            return self._font_ordered_decline("mask")
         if not font_atlas_composite_program_version_valid(batch.program_version):
-            return 0
+            return self._font_ordered_decline("program-version")
         if self.completion_unknown or self.session.completion_unknown:
+            return self._font_ordered_decline("completion-unknown")
+        if not self.font_lcd.ensure_module(self.session):
             return 0
         if not self._ensure_device_current():
-            return 0
+            return self._font_ordered_decline("device-not-current")
         if not self._upload_font_atlas_for(batch, CUDA_FONT_LCD_ARTIFACT_IDENTITY):
-            return 0
+            return self._font_ordered_decline("atlas-upload")
         val cx0 = if self.clip_enabled: self.clip_x else: 0
         val cy0 = if self.clip_enabled: self.clip_y else: 0
         val cx1 = if self.clip_enabled: self.clip_x + self.clip_w else: self.w
@@ -1169,6 +1184,10 @@ class CudaBackend:
             return 0
         self._mark_device_mutation()
         n
+
+    me _font_ordered_decline(reason: text) -> i64:
+        self.font_lcd.decline_reason = reason
+        0
 
 impl RenderBackend for CudaBackend:
     fn name() -> text:
@@ -1200,7 +1219,7 @@ impl RenderBackend for CudaBackend:
         self.initialized = false
 
     me clear(color: u32):
-        val timing_t0 = time_now_unix_micros()
+        val timing_t0 = cuda_timing_start()
         defer cuda_timing_end("clear", timing_t0)
         if self.initialized:
             _write_clear_launch_args(self.clear_val_ptr, self.clear_args_ptr, self.d_framebuffer, color, self.width(), self.height())
@@ -1224,7 +1243,7 @@ impl RenderBackend for CudaBackend:
         self.mirror.clear(color)
         self._finish_cpu_path()
     me draw_rect(x: i32, y: i32, w: i32, h: i32, color: u32):
-        val timing_t0 = time_now_unix_micros()
+        val timing_t0 = cuda_timing_start()
         defer cuda_timing_end("draw_rect", timing_t0)
         if (self.initialized and not self.clip_enabled and
                 not self.has_mask and self._ensure_device_current()):
@@ -1249,7 +1268,7 @@ impl RenderBackend for CudaBackend:
         self.mirror.draw_rect(x, y, w, h, color)
         self._finish_cpu_path_op("draw_rect")
     me draw_rect_filled(x: i32, y: i32, w: i32, h: i32, color: u32):
-        val timing_t0 = time_now_unix_micros()
+        val timing_t0 = cuda_timing_start()
         defer cuda_timing_end("draw_rect_filled", timing_t0)
         if w <= 0 or h <= 0 or (((color >> 24) & 0xFFu32) == 0u32):
             return
@@ -1271,7 +1290,7 @@ impl RenderBackend for CudaBackend:
         self.mirror.draw_rect_filled(x, y, w, h, color)
         self._finish_cpu_path_op("draw_rect_filled")
     me draw_line(x1: i32, y1: i32, x2: i32, y2: i32, color: u32, thickness: i32):
-        val timing_t0 = time_now_unix_micros()
+        val timing_t0 = cuda_timing_start()
         defer cuda_timing_end("draw_line", timing_t0)
         if (self.initialized and thickness > 0 and
                 not self.clip_enabled and not self.has_mask and self._ensure_device_current()):
@@ -1294,7 +1313,7 @@ impl RenderBackend for CudaBackend:
         self.mirror.draw_line(x1, y1, x2, y2, color, thickness)
         self._finish_cpu_path_op("draw_line")
     me draw_circle(cx: i32, cy: i32, r: i32, color: u32):
-        val timing_t0 = time_now_unix_micros()
+        val timing_t0 = cuda_timing_start()
         defer cuda_timing_end("draw_circle", timing_t0)
         if r == 0:
             self.draw_rect_filled(cx, cy, 1, 1, color)
@@ -1317,7 +1336,7 @@ impl RenderBackend for CudaBackend:
         self.mirror.draw_circle(cx, cy, r, color)
         self._finish_cpu_path_op("draw_circle")
     me draw_circle_filled(cx: i32, cy: i32, r: i32, color: u32):
-        val timing_t0 = time_now_unix_micros()
+        val timing_t0 = cuda_timing_start()
         defer cuda_timing_end("draw_circle_filled", timing_t0)
         if r == 0:
             self.draw_rect_filled(cx, cy, 1, 1, color)
@@ -1340,7 +1359,7 @@ impl RenderBackend for CudaBackend:
         self.mirror.draw_circle_filled(cx, cy, r, color)
         self._finish_cpu_path_op("draw_circle_filled")
     me draw_rounded_rect(x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32):
-        val timing_t0 = time_now_unix_micros()
+        val timing_t0 = cuda_timing_start()
         defer cuda_timing_end("draw_rounded_rect", timing_t0)
         if w <= 0 or h <= 0 or (((color >> 24) & 0xFFu32) == 0u32):
             return
@@ -1369,7 +1388,7 @@ impl RenderBackend for CudaBackend:
         self.mirror.draw_rounded_rect(x, y, w, h, radius, color)
         self._finish_cpu_path_op("draw_rounded_rect")
     me draw_triangle_filled(x1: i32, y1: i32, x2: i32, y2: i32, x3: i32, y3: i32, color: u32):
-        val timing_t0 = time_now_unix_micros()
+        val timing_t0 = cuda_timing_start()
         defer cuda_timing_end("draw_triangle_filled", timing_t0)
         if (((color >> 24) & 0xFFu32) == 0u32):
             return
@@ -1405,7 +1424,7 @@ impl RenderBackend for CudaBackend:
         self.mirror.draw_triangle_filled(x1, y1, x2, y2, x3, y3, color)
         self._finish_cpu_path_op("draw_triangle_filled")
     me draw_gradient_rect(x: i32, y: i32, w: i32, h: i32, top_color: u32, bottom_color: u32):
-        val timing_t0 = time_now_unix_micros()
+        val timing_t0 = cuda_timing_start()
         defer cuda_timing_end("draw_gradient_rect", timing_t0)
         if (self.initialized and not self.clip_enabled and
                 not self.has_mask and self._ensure_device_current()):
@@ -1429,7 +1448,7 @@ impl RenderBackend for CudaBackend:
         self.mirror.draw_gradient_rect(x, y, w, h, top_color, bottom_color)
         self._finish_cpu_path_op("draw_gradient_rect")
     me draw_text(x: i32, y: i32, text_val: text, color: u32, font_size: i32):
-        val timing_t0 = time_now_unix_micros()
+        val timing_t0 = cuda_timing_start()
         defer cuda_timing_end("draw_text", timing_t0)
         if not self.initialized:
             if not self._begin_cpu_path():
@@ -1455,7 +1474,7 @@ impl RenderBackend for CudaBackend:
         self.mirror.draw_text(x, y, text_val, color, font_size)
         self._finish_cpu_path_op("draw_text")
     me draw_image(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
-        val timing_t0 = time_now_unix_micros()
+        val timing_t0 = cuda_timing_start()
         defer cuda_timing_end("draw_image", timing_t0)
         if w <= 0 or h <= 0:
             return
@@ -1473,7 +1492,7 @@ impl RenderBackend for CudaBackend:
         self.mirror.draw_image(x, y, w, h, pixels)
         self._finish_cpu_path_op("draw_image")
     me draw_image_blend(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
-        val timing_t0 = time_now_unix_micros()
+        val timing_t0 = cuda_timing_start()
         defer cuda_timing_end("draw_image_blend", timing_t0)
         if not self.has_mask:
             self._draw_image_blend_or_fallback(x, y, w, h, pixels)
@@ -1511,7 +1530,7 @@ impl RenderBackend for CudaBackend:
         true
 
     me present():
-        val timing_t0 = time_now_unix_micros()
+        val timing_t0 = cuda_timing_start()
         defer cuda_timing_end("present", timing_t0)
         if self.session.completion_unknown:
             self._quarantine_completion_unknown()
@@ -1524,7 +1543,7 @@ impl RenderBackend for CudaBackend:
         self.read_pixels_with_source().pixels
 
     me read_pixels_with_source() -> Engine2DReadback:
-        val timing_t0 = time_now_unix_micros()
+        val timing_t0 = cuda_timing_start()
         defer cuda_timing_end("read_pixels_with_source", timing_t0)
         if self.session.completion_unknown:
             self._quarantine_completion_unknown()
@@ -1573,7 +1592,7 @@ impl RenderBackend for CudaBackend:
         surface whose pixels currently live on the host mirror, keep the
         default crop.
         """
-        val timing_t0 = time_now_unix_micros()
+        val timing_t0 = cuda_timing_start()
         defer cuda_timing_end("read_pixels_region", timing_t0)
         _cuda_region_readbacks = _cuda_region_readbacks + 1
         val inside = (width > 0 and height > 0 and x >= 0 and y >= 0 and
@@ -1623,4 +1642,4 @@ impl RenderBackend for CudaBackend:
         self.h
 
 export cuda_2d_ptx_source, cuda_2d_ext_ptx_source, cuda_shared_session, cuda_region_readback_count
-export cuda_timing_reset, cuda_timing_table
+export cuda_timing_enable, cuda_timing_reset, cuda_timing_table

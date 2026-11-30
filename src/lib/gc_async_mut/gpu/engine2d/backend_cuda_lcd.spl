@@ -112,6 +112,7 @@
 #   }
 
 use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaSession}
+use std.common.crypto.sha256.{sha256_text}
 use std.gc_async_mut.cuda.{cuda_memcpy_htod, cuda_module_load_data, cuda_module_unload, cuda_launch_kernel, CUDA_SUCCESS}
 use std.gc_async_mut.gpu.engine2d.helpers.lcd_s32_tables.{engine2d_lcd_s32_tables}
 use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch}
@@ -121,8 +122,10 @@ extern fn rt_alloc(size: i64) -> i64
 extern fn rt_free(ptr: i64)
 
 val CUDA_FONT_LCD_BATCH_ENTRY: text = "simple_font_lcd_batch_v1_u32"
-# Names the module in the device atlas cache identity (sha256 of the PTX).
-val CUDA_FONT_LCD_ARTIFACT_IDENTITY: text = "simple_font_lcd_batch_v1_u32|ptx-sha256=5607d06cbee74d35658b8155d22ab720470fdbcd4606dacb9a02cd3f4e242682"
+# sha256 of cuda_font_lcd_batch_ptx(); a PTX that does not hash to it is never loaded.
+val CUDA_FONT_LCD_PTX_SHA256: text = "5607d06cbee74d35658b8155d22ab720470fdbcd4606dacb9a02cd3f4e242682"
+# Names the module in the device atlas cache identity.
+val CUDA_FONT_LCD_ARTIFACT_IDENTITY: text = "simple_font_lcd_batch_v1_u32|ptx-sha256=" + CUDA_FONT_LCD_PTX_SHA256
 val CUDA_FONT_LCD_QUAD_WORDS: i64 = 8
 val CUDA_FONT_LCD_TABLE_WORDS: i64 = 768
 # Distinct text colours whose s32 tables stay resident (3 KB each).
@@ -136,6 +139,11 @@ var _cuda_font_lcd_batch_launches: i64 = 0
 fn cuda_font_lcd_batch_launch_count() -> i64:
     _cuda_font_lcd_batch_launches
 
+fn cuda_font_lcd_batch_ptx_trusted(ptx: text) -> bool:
+    """Pinned like cuda_font_atlas_composite_ptx_trusted: the exact bytes the
+    header source compiled to, carrying the expected entry."""
+    sha256_text(ptx) == CUDA_FONT_LCD_PTX_SHA256 and ptx.contains(".entry " + CUDA_FONT_LCD_BATCH_ENTRY + "(")
+
 class CudaFontLcdState:
     module: i64
     module_ctx: i64
@@ -146,10 +154,13 @@ class CudaFontLcdState:
     d_tables: i64
     table_slots: Dict<i64, i64>
     table_count: i64
+    # Why the last batch did not take the kernel ("" after a launch).
+    decline_reason: text
 
     static fn create() -> CudaFontLcdState:
         CudaFontLcdState(module: 0, module_ctx: 0, module_generation: 0, load_failed: false,
-            d_quads: 0, quads_bytes: 0, d_tables: 0, table_slots: {}, table_count: 0)
+            d_quads: 0, quads_bytes: 0, d_tables: 0, table_slots: {}, table_count: 0,
+            decline_reason: "")
 
     me release(session: CudaSession):
         """Free the device buffers and the module (surface cleanup)."""
@@ -173,17 +184,38 @@ class CudaFontLcdState:
         self.table_count = 0
 
     me ensure_module(session: CudaSession) -> bool:
-        """Load the PTX once per context. An injected CudaFfi (test fakes)
-        keeps the per-quad path, so this declines there."""
-        if session.ffi.is_some() or not session.is_valid():
-            return false
-        if self.module != 0 and self.module_ctx == session.ctx and self.module_generation == session.generation:
+        self.ensure_module_ptx(session, cuda_font_lcd_batch_ptx())
+
+    me ensure_module_ptx(session: CudaSession, ptx: text) -> bool:
+        """Load the pinned PTX once per context. A PTX off the pin is declined
+        before any load; an injected CudaFfi (test fakes) keeps the per-quad
+        path."""
+        if (self.module != 0 and self.module_ctx == session.ctx and
+                self.module_generation == session.generation and session.ffi.is_none() and session.is_valid()):
             return true
-        if self.load_failed:
+        if not cuda_font_lcd_batch_ptx_trusted(ptx):
+            self.decline_reason = "untrusted-ptx"
             return false
-        val module = cuda_module_load_data(cuda_font_lcd_batch_ptx())
+        if session.ffi.is_some():
+            self.decline_reason = "injected-ffi"
+            return false
+        if not session.is_valid():
+            self.decline_reason = "session-invalid"
+            return false
+        if self.load_failed:
+            self.decline_reason = "module-load-failed"
+            return false
+        if self.module != 0:
+            # The old context took the module and these buffers with it;
+            # its handles mean nothing in the new one, so drop them unfreed.
+            self.module = 0
+            self.d_quads = 0
+            self.quads_bytes = 0
+            self.d_tables = 0
+        val module = cuda_module_load_data(ptx)
         if module <= 0:
             self.load_failed = true
+            self.decline_reason = "module-load-failed"
             return false
         self.module = module
         self.module_ctx = session.ctx
@@ -245,15 +277,15 @@ class CudaFontLcdState:
         was launched; the caller keeps its other path."""
         val n = batch.quads.len()
         if n <= 0 or n > 4194304:
-            return false
+            return self.decline("quad-count")
         if not self.ensure_module(session):
             return false
         val slots = self.table_slots_for(session, batch)
         if slots.len() != n:
-            return false
+            return self.decline("lcd-tables")
         val words = cuda_font_lcd_quad_words(batch, origin_x, origin_y, slots)
         if words.len() != n * CUDA_FONT_LCD_QUAD_WORDS:
-            return false
+            return self.decline("quad-pack")
         val bytes = n * CUDA_FONT_LCD_QUAD_WORDS * 4
         if self.d_quads == 0 or self.quads_bytes < bytes:
             if self.d_quads != 0:
@@ -265,9 +297,9 @@ class CudaFontLcdState:
             self.d_quads = session.alloc(cap)
             self.quads_bytes = if self.d_quads == 0: 0 else: cap
             if self.d_quads == 0:
-                return false
+                return self.decline("quad-alloc")
         if not _cuda_font_lcd_upload(self.d_quads, words):
-            return false
+            return self.decline("quad-upload")
         cuda_launch_args_write_i64(val_ptr, 0, d_atlas)
         cuda_launch_args_write_i64(val_ptr, 8, d_framebuffer)
         cuda_launch_args_write_i64(val_ptr, 16, self.d_quads)
@@ -287,9 +319,14 @@ class CudaFontLcdState:
             slot = slot + 1
         val rc = cuda_launch_kernel(self.module, CUDA_FONT_LCD_BATCH_ENTRY, 1, 1, 1, CUDA_FONT_LCD_BLOCK, 1, 1, args_ptr)
         if rc != CUDA_SUCCESS:
-            return false
+            return self.decline("launch-rc-" + rc.to_text())
         _cuda_font_lcd_batch_launches = _cuda_font_lcd_batch_launches + 1
+        self.decline_reason = ""
         true
+
+    me decline(reason: text) -> bool:
+        self.decline_reason = reason
+        false
 
 fn _cuda_font_lcd_upload(d_dst: i64, words: [u32]) -> bool:
     val bytes = words.len() * 4
@@ -808,4 +845,4 @@ $L__BB0_37:
 
 """
 
-export CudaFontLcdState, CUDA_FONT_LCD_ARTIFACT_IDENTITY, cuda_font_lcd_batch_launch_count, cuda_font_lcd_quad_words, cuda_font_lcd_batch_ptx
+export CudaFontLcdState, CUDA_FONT_LCD_ARTIFACT_IDENTITY, cuda_font_lcd_batch_ptx_trusted, cuda_font_lcd_batch_launch_count, cuda_font_lcd_quad_words, cuda_font_lcd_batch_ptx

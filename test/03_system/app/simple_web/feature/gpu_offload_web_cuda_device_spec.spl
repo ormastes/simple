@@ -29,8 +29,11 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
     web_cuda_lane_census_line
 }
 use std.io_runtime.{file_read}
-use std.gpu.engine2d.backend_cuda.{CudaBackend, cuda_region_readback_count, cuda_timing_reset, cuda_timing_table}
-use std.gpu.engine2d.backend_cuda_lcd.{cuda_font_lcd_batch_launch_count}
+use std.gpu.engine2d.backend_cuda.{CudaBackend, cuda_region_readback_count, cuda_timing_enable, cuda_timing_reset, cuda_timing_table}
+use std.gpu.engine2d.backend_cuda_lcd.{CudaFontLcdState, cuda_font_lcd_batch_launch_count, cuda_font_lcd_batch_ptx, cuda_font_lcd_batch_ptx_trusted}
+use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaSession}
+use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_PROGRAM_VERSION}
+use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch, FontRenderQuad}
 use std.gpu.engine2d.backend_cuda_ext
 use std.gpu.engine2d.backend_software.{SoftwareBackend}
 use app.html_layout_compare.main.{compare_default_resources}
@@ -59,18 +62,22 @@ fn check_cuda_page(page: text):
     while frame < 2:
         val regions_before = cuda_region_readback_count()
         val lcd_before = cuda_font_lcd_batch_launch_count()
+        cuda_timing_enable(true)
         cuda_timing_reset()
         val cu = simple_web_layout_render_html_readback_engine2d_result_with_images(
             html, 520, 340, "cuda", resources)
         val mism = count_mismatches(cu.readback.pixels, sw.readback.pixels)
         # Text composites on the device: no per-glyph region readback for a
         # host LCD blend.
+        cuda_timing_enable(false)
         val region_reads = cuda_region_readback_count() - regions_before
         val lcd_batches = cuda_font_lcd_batch_launch_count() - lcd_before
         print "[cuda-web] {page} frame={frame} source={cu.readback.source} mismatches={mism} region_reads={region_reads} lcd_batches={lcd_batches} timing=[{cuda_timing_table()}] census: {web_cuda_lane_census_line()}"
         expect(cu.readback.source).to_equal("device_readback")
         expect(mism).to_equal(0)
         expect(region_reads).to_equal(0)
+        # ... because the text went through the device batch kernel.
+        expect(lcd_batches).to_be_greater_than(0)
         frame = frame + 1
 
 fn make_patch(w: i32, h: i32) -> [u32]:
@@ -161,3 +168,82 @@ describe "Simple Web CUDA lane device rendering":
         print "[cuda-web] clipped-routes source={got.source} ops=[{cuda.cpu_fallback_ops}] mismatches={count_mismatches(got.pixels, oracle)}"
         expect(count_mismatches(got.pixels, oracle)).to_equal(0)
         cuda.shutdown()
+
+    it "loads only the pinned LCD batch PTX":
+        # @req REQ-WEB-OFFLOAD-002
+        expect(cuda_font_lcd_batch_ptx_trusted(cuda_font_lcd_batch_ptx())).to_equal(true)
+        val tampered = cuda_font_lcd_batch_ptx() + "\n"
+        expect(cuda_font_lcd_batch_ptx_trusted(tampered)).to_equal(false)
+        step("A PTX that does not hash to the pin is declined before any load")
+        var state = CudaFontLcdState.create()
+        expect(state.ensure_module_ptx(CudaSession.create(), tampered)).to_equal(false)
+        expect(state.decline_reason).to_equal("untrusted-ptx")
+        expect(state.module).to_equal(0)
+
+    it "matches the software oracle on overlapping, translucent, clipped and off-surface LCD quads":
+        # @req REQ-WEB-OFFLOAD-001
+        if not backend_probe_initialized(Engine2D.probe_backend_viable("cuda")):
+            print "[cuda-web] cuda: not exercised (probe not initialized)"
+            return
+        val batch = lcd_scene_batch()
+        var sw = Engine2D.create_with_backend(48, 24, "software")
+        sw.set_lcd_text(true)
+        lcd_scene(sw, batch)
+        val oracle = sw.read_pixels_with_source().pixels
+        var cu = Engine2D.create_with_backend(48, 24, "cuda")
+        expect(cu.selected_backend_name).to_equal("cuda")
+        cu.set_lcd_text(true)
+        val lcd_before = cuda_font_lcd_batch_launch_count()
+        val regions_before = cuda_region_readback_count()
+        lcd_scene(cu, batch)
+        val got = cu.read_pixels_with_source()
+        val mism = count_mismatches(got.pixels, oracle)
+        val lcd_batches = cuda_font_lcd_batch_launch_count() - lcd_before
+        print "[cuda-web] lcd-scene source={got.source} mismatches={mism} lcd_batches={lcd_batches} target={cu.last_font_execution_target}"
+        expect(got.source).to_equal("device_readback")
+        expect(lcd_batches).to_equal(1)
+        expect(cuda_region_readback_count() - regions_before).to_equal(0)
+        expect(mism).to_equal(0)
+
+fn lcd_scene_batch() -> FontRenderBatch:
+    # 16x8 atlas: LCD cells (per-channel coverage) on the left, gray cells
+    # (rgb 0xFFFFFF marker) on the right, a few empty cells in both.
+    var atlas: [u32] = []
+    var y = 0
+    while y < 8:
+        var x = 0
+        while x < 16:
+            val k = (y * 16 + x) as u32
+            if (x + y) % 5 == 0:
+                atlas.push(0u32)
+            elif x < 8:
+                atlas.push(((40u32 + k * 13u32) % 256u32) << 24 | ((k * 29u32) % 256u32) << 16 | ((k * 53u32 + 7u32) % 256u32) << 8 | ((k * 71u32 + 3u32) % 256u32))
+            else:
+                atlas.push(((k * 37u32 + 20u32) % 256u32) << 24 | 0x00FFFFFFu32)
+            x = x + 1
+        y = y + 1
+    FontRenderBatch(
+        program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION,
+        font_identity: "lcd-scene", face_generation: 1, valid: true,
+        atlas_width: 16, atlas_height: 8, atlas_pixels: atlas,
+        quads: [
+            # overlapping LCD glyphs (painter order matters)
+            FontRenderQuad(codepoint: 65, byte_offset: 0, dst_x: 4, dst_y: 3, width: 8, height: 8, atlas_x: 0, atlas_y: 0, color: 0xFF202833u32),
+            FontRenderQuad(codepoint: 66, byte_offset: 1, dst_x: 9, dst_y: 5, width: 8, height: 8, atlas_x: 0, atlas_y: 0, color: 0xFFC0392Bu32),
+            # LCD glyph over the translucent half (gray route on the CPU)
+            FontRenderQuad(codepoint: 67, byte_offset: 2, dst_x: 22, dst_y: 8, width: 8, height: 8, atlas_x: 0, atlas_y: 0, color: 0xB01E6091u32),
+            # gray glyph across the opaque/translucent edge
+            FontRenderQuad(codepoint: 68, byte_offset: 3, dst_x: 17, dst_y: 12, width: 8, height: 8, atlas_x: 8, atlas_y: 0, color: 0xFF000000u32),
+            # partly off the surface on the left and at the bottom right
+            FontRenderQuad(codepoint: 69, byte_offset: 4, dst_x: -3, dst_y: 14, width: 8, height: 8, atlas_x: 0, atlas_y: 0, color: 0xFF0B5345u32),
+            FontRenderQuad(codepoint: 70, byte_offset: 5, dst_x: 43, dst_y: 19, width: 8, height: 8, atlas_x: 0, atlas_y: 0, color: 0xFF6C3483u32)
+        ],
+        atlas_generation: 1, dirty_rects: [])
+
+fn lcd_scene(mut e: Engine2D, batch: FontRenderBatch):
+    # Left part opaque, right part translucent; the clip cuts every edge.
+    e.clear(0x60D0E0F0u32)
+    e.draw_rect_filled(0, 0, 20, 24, 0xFFF5F5F0u32)
+    e.set_clip(1, 2, 44, 20)
+    _ = e._draw_font_batch(0, 0, batch)
+    e.clear_clip()
