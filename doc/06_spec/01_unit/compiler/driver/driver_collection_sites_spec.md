@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 5 | 5 | 0 | 0 |
+| 6 | 6 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -20,7 +20,7 @@ Two driver module tables, `native_parsed_classifications` (module name ->
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler/driver/driver_collection_sites_spec.spl` |
-| Updated | 2026-11-29 |
+| Updated | 2026-11-30 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -228,12 +228,45 @@ for algorithm in ["off", "hash"]:
 
 </details>
 
+#### selects the driver tables from the policy file named by the environment
+
+- CompilerDriver.create latches the shipped policy when SIMPLE_COLLECTION_POLICY_SDN names it
+   - Expected: classes >= 0 is true
+   - Expected: proofs >= 0 is true
+   - Expected: site_alt_text_bool_algorithm_v1(classes) equals `linear`
+   - Expected: site_alt_text_text_algorithm_v1(proofs) equals `hash`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 13 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-COLLDRV-01
+step("CompilerDriver.create latches the shipped policy when SIMPLE_COLLECTION_POLICY_SDN names it")
+collection_site_select_clear_v1()
+env_set("SIMPLE_COLLECTION_POLICY_SDN", "config/data_policy/compiler_collections_v1.sdn")
+var driver = CompilerDriver.create(driver_core_compile_options_default())
+val _removed = env_remove_process("SIMPLE_COLLECTION_POLICY_SDN")
+val classes = driver.ctx.native_parsed_classifications_alt
+val proofs = driver.ctx.native_parsed_objectless_proofs_alt
+expect(classes >= 0).to_equal(true)
+expect(proofs >= 0).to_equal(true)
+expect(site_alt_text_bool_algorithm_v1(classes)).to_equal("linear")  # oracle: the shipped file pins classifications to linear
+expect(site_alt_text_text_algorithm_v1(proofs)).to_equal("hash")  # oracle: and objectless proofs to hash
+collection_site_select_clear_v1()
+```
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 5 |
-| Active scenarios | 5 |
+| Total scenarios | 6 |
+| Active scenarios | 6 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -253,33 +286,36 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `3158c177f2a61383456fb0d6d12655dbeb50f4d445b0c55958c47cbf212b9f58`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `60c7cea78ea174f7dc4669cd1e9baab336ed79146c5e33787836058a9c009919`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `3158c177f2a61383456fb0d6d12655dbeb50f4d445b0c55958c47cbf212b9f58`.
+Source SHA-256: `60c7cea78ea174f7dc4669cd1e9baab336ed79146c5e33787836058a9c009919`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `3158c177f2a61383456fb0d6d12655dbeb50f4d445b0c55958c47cbf212b9f58`  
+Source SHA-256: `60c7cea78ea174f7dc4669cd1e9baab336ed79146c5e33787836058a9c009919`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
-Raw score: **91/100**; effective score: **91/100**; blockers: **0**.
+Raw score: **90/100**; effective score: **90/100**; blockers: **0**.
 
-SSpec documentization score: 91/100
+SSpec documentization score: 90/100
 source: 01_unit/compiler/driver/driver_collection_sites_spec.spl
 mirror: doc/06_spec/01_unit/compiler/driver/driver_collection_sites_spec.md (current)
-findings: 5 blockers: 0
+findings: 6 blockers: 0
   narrative=100 structure=100 oracle=100
-  traceability=100 evidence=65 coverage=100 maintainability=70
+  traceability=100 evidence=55 coverage=100 maintainability=70
   cache=not-used suppressed=0
   lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
 01_unit/compiler/driver/driver_collection_sites_spec.spl:1:1: advice SSDOC-MNT-007 [maintainability] (-10): research, plan, architecture, or design metadata links are incomplete
   why: Reviewers need selected lifecycle evidence, not inferred project state.
   improve: Link the selected lifecycle artifacts or configure a reasoned scope suppression.
-01_unit/compiler/driver/driver_collection_sites_spec.spl:77:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'records a module as objectless or bodyful and answers nothing for an unrecorded one' has no retained capture or evidence
+01_unit/compiler/driver/driver_collection_sites_spec.spl:79:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'records a module as objectless or bodyful and answers nothing for an unrecorded one' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-01_unit/compiler/driver/driver_collection_sites_spec.spl:88:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'answers the same records from a linear, hash or ordered table' has no retained capture or evidence
+01_unit/compiler/driver/driver_collection_sites_spec.spl:90:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'answers the same records from a linear, hash or ordered table' has no retained capture or evidence
+  why: Professional manuals need retained observable evidence.
+  improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
+01_unit/compiler/driver/driver_collection_sites_spec.spl:157:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'selects the driver tables from the policy file named by the environment' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
 doc/06_spec/01_unit/compiler/driver/driver_collection_sites_spec.md:1:1: warning SSDOC-EVD-003 [evidence] (-15): source captures are not rendered as manual evidence
