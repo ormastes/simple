@@ -271,6 +271,19 @@ mod plat {
         bounded_read(&mut file, max_bytes)
     }
 
+    pub fn apply_mode(root: &str, rel: &str, _mode: i64) -> i64 {
+        let Some(segs) = segments(rel) else { return 0 };
+        let Some((leaf, dirs)) = segs.split_last() else { return 0 };
+        let Ok(held) = walk(root, dirs, false) else { return 0 };
+        let parent = held[held.len() - 1].as_raw_handle();
+        let Ok(file) = open_rel(parent, leaf, READ_ATTR | SYNC, SHARE_ALL, FILE_OPEN, NON_DIRECTORY_FILE) else {
+            return 0;
+        };
+        // As in the C owner, Windows records its native model after a real,
+        // retained no-follow regular-file check; it never claims POSIX bits.
+        if check(&file, false).is_ok() { 2 } else { 0 }
+    }
+
     pub fn write(root: &str, rel: &str, data: &[u8]) -> bool {
         let Some(segs) = segments(rel) else { return false };
         let Some((leaf, dirs)) = segs.split_last() else { return false };
@@ -426,6 +439,28 @@ mod plat {
         bounded_read(&mut file, max_bytes)
     }
 
+    pub fn apply_mode(root: &str, rel: &str, mode: i64) -> i64 {
+        use std::os::fd::IntoRawFd;
+        let Some(segs) = segments(rel) else { return 0 };
+        let Some((leaf, dirs)) = segs.split_last() else { return 0 };
+        let Ok(parent) = walk(root, dirs, false) else { return 0 };
+        let Ok(name) = cstr(leaf) else { return 0 };
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(),
+            libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        if fd < 0 { return 0; }
+        let file = unsafe { File::from_raw_fd(fd) };
+        let mut state: libc::stat = unsafe { std::mem::zeroed() };
+        let verified = unsafe {
+            libc::fstat(fd, &mut state) == 0 &&
+                state.st_mode & libc::S_IFMT == libc::S_IFREG && state.st_nlink == 1 &&
+                libc::fchmod(fd, mode as libc::mode_t) == 0 &&
+                libc::fstat(fd, &mut state) == 0 && state.st_mode & 0o7777 == mode as libc::mode_t &&
+                libc::fsync(fd) == 0
+        };
+        let closed = unsafe { libc::close(file.into_raw_fd()) } == 0;
+        if verified && closed { 1 } else { 0 }
+    }
+
     pub fn write(root: &str, rel: &str, data: &[u8]) -> bool {
         let Some(segs) = segments(rel) else { return false };
         let Some((leaf, dirs)) = segs.split_last() else { return false };
@@ -458,6 +493,7 @@ mod plat {
 #[cfg(not(any(unix, windows)))]
 mod plat {
     use super::*;
+    pub fn apply_mode(_root: &str, _rel: &str, _mode: i64) -> i64 { 0 }
     pub fn read(_root: &str, _rel: &str, _max_bytes: i64) -> Result<Vec<u8>, i64> {
         Err(UR_READ)
     }
@@ -480,4 +516,56 @@ pub fn write_under_root(root: &str, rel: &str, data: &[u8]) -> bool {
         return false;
     }
     plat::write(root, rel, data)
+}
+
+/// Same receipt codes as the C retained-handle mode owner: 1 verified POSIX,
+/// 2 verified Windows regular file/native permission model, 0 refused.
+pub fn apply_mode_under_root(root: &str, rel: &str, mode: i64) -> i64 {
+    if root.is_empty() || root.contains('\0') || !(0..=0o777).contains(&mode) { return 0; }
+    plat::apply_mode(root, rel, mode)
+}
+
+#[cfg(test)]
+mod staged_mode_tests {
+    use super::*;
+
+    fn fixture() -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(super::temp_name());
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("payload"), [0u8, 128, 255]).unwrap();
+        root
+    }
+
+    #[test]
+    fn mode_is_applied_only_to_an_existing_confined_regular_file() {
+        let root = fixture();
+        let text = root.to_str().unwrap();
+        let expected = if cfg!(windows) { 2 } else if cfg!(unix) { 1 } else { 0 };
+        assert_eq!(apply_mode_under_root(text, "payload", 0o640), expected);
+        assert_eq!(apply_mode_under_root(text, "payload", 0o4755), 0);
+        assert_eq!(apply_mode_under_root(text, "missing", 0o644), 0);
+        assert_eq!(apply_mode_under_root(text, "../payload", 0o644), 0);
+        assert_eq!(std::fs::read(root.join("payload")).unwrap(), [0, 128, 255]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(root.join("payload")).unwrap().permissions().mode() & 0o7777, 0o640);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mode_refuses_symlink_and_shared_inode_without_mutation() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = fixture();
+        let text = root.to_str().unwrap();
+        let before = std::fs::metadata(root.join("payload")).unwrap().permissions().mode();
+        symlink("payload", root.join("alias")).unwrap();
+        assert_eq!(apply_mode_under_root(text, "alias", 0o400), 0);
+        std::fs::hard_link(root.join("payload"), root.join("hardlink")).unwrap();
+        assert_eq!(apply_mode_under_root(text, "hardlink", 0o400), 0);
+        assert_eq!(std::fs::metadata(root.join("payload")).unwrap().permissions().mode(), before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

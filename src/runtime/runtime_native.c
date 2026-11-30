@@ -17325,27 +17325,14 @@ static void rt_http_win_error(DWORD code, char* error, size_t error_cap, const c
     }
 }
 
-/* WinHTTP's per-phase timeouts are not an overall deadline (measured: a
- * 500 ms receive timeout still blocked 3 s on loopback), so a timer-queue
- * watchdog closes the request handle at the deadline, which aborts the
- * blocked synchronous call. */
-typedef struct {
-    HINTERNET request;
-    volatile LONG fired;
-} RtHttpWinWatchdog;
-
-static VOID CALLBACK rt_http_win_watchdog_fire(PVOID context, BOOLEAN timer_fired) {
-    (void)timer_fired;
-    RtHttpWinWatchdog* dog = (RtHttpWinWatchdog*)context;
-    if (InterlockedExchange(&dog->fired, 1) == 0) WinHttpCloseHandle(dog->request);
-}
-
 static int rt_http_win_timeout(int64_t deadline_ms) {
     if (deadline_ms == 0) return 0; /* 0 = WinHTTP infinite for that phase */
     int64_t left = deadline_ms - rt_time_now_monotonic_ms();
     if (left <= 0) return -1;
     return left > INT_MAX ? INT_MAX : (int)left;
 }
+
+#include "platform/runtime_http_win_async_private.h"
 
 /* Same contract as the POSIX rt_http_perform: http:// (and https:// with
  * WinHTTP's default certificate validation, never relaxed), no redirect
@@ -17383,8 +17370,7 @@ static int rt_http_win_perform(const char* method, const char* url, RtCoreArray*
 
     int ok = 0;
     HINTERNET session = NULL, connect = NULL, request = NULL;
-    RtHttpWinWatchdog watchdog = {NULL, 0};
-    HANDLE watchdog_timer = NULL;
+    SimpleHttpWinAsyncV1* async_owner = NULL;
     wchar_t *wurl = NULL, *wmethod = NULL, *whost = NULL, *wpath = NULL, *wheaders = NULL, *waddress = NULL;
     char* header_block = NULL; size_t header_block_len = 0, header_block_cap = 0;
     uint8_t* response = NULL;
@@ -17433,7 +17419,7 @@ static int rt_http_win_perform(const char* method, const char* url, RtCoreArray*
 
     /* Direct connection, matching the POSIX socket provider (no implicit proxy). */
     session = WinHttpOpen(L"simple-runtime/1", WINHTTP_ACCESS_TYPE_NO_PROXY,
-                          WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+                          WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
     if (!session) { rt_http_win_error(GetLastError(), error, error_cap, "HTTP session failed"); goto done; }
     {
         int t = rt_http_win_timeout(deadline_ms);
@@ -17475,22 +17461,34 @@ static int rt_http_win_perform(const char* method, const char* url, RtCoreArray*
         if (t > 0 && !WinHttpSetTimeouts(request, t, t, t, t)) {
             rt_http_win_error(GetLastError(), error, error_cap, "HTTP timeout setup failed"); goto done;
         }
-        if (t > 0) {
-            watchdog.request = request;
-            if (!CreateTimerQueueTimer(&watchdog_timer, NULL, rt_http_win_watchdog_fire, &watchdog,
-                                       (DWORD)t, 0, WT_EXECUTEONLYONCE)) {
-                watchdog_timer = NULL;
-                snprintf(error, error_cap, "HTTP timeout setup failed"); goto done;
-            }
-        }
     }
-    if (!WinHttpSendRequest(request, wheaders ? wheaders : WINHTTP_NO_ADDITIONAL_HEADERS,
-                            wheaders ? (DWORD)-1L : 0,
-                            body_len ? (LPVOID)body : WINHTTP_NO_REQUEST_DATA,
-                            (DWORD)body_len, (DWORD)body_len, 0) ||
-        !WinHttpReceiveResponse(request, NULL)) {
+    async_owner = simple_http_win_async_new_v1(body, body_len, wheaders);
+    if (!async_owner) { snprintf(error, error_cap, "out of memory"); goto done; }
+    async_owner->session = session;
+    async_owner->connection = connect;
+    session = NULL; connect = NULL; /* retained until final request callback */
+    if (!simple_http_win_async_bind_v1(request, async_owner)) {
+        rt_http_win_error(GetLastError(), error, error_cap, "HTTP callback setup failed"); goto done;
+    }
+    if (deadline_ms && rt_http_win_timeout(deadline_ms) < 0) {
+        snprintf(error, error_cap, "HTTP request timed out"); goto done;
+    }
+    simple_http_win_async_begin_v1(async_owner, WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, 0);
+    if (!WinHttpSendRequest(request, async_owner->send_headers ? async_owner->send_headers : WINHTTP_NO_ADDITIONAL_HEADERS,
+                            async_owner->send_headers ? (DWORD)-1L : 0,
+                            body_len ? (LPVOID)async_owner->send_body : WINHTTP_NO_REQUEST_DATA,
+                            (DWORD)body_len, (DWORD)body_len, (DWORD_PTR)async_owner)) {
         rt_http_win_error(GetLastError(), error, error_cap, "HTTP request write failed"); goto done;
     }
+    if (!simple_http_win_async_wait_v1(async_owner, deadline_ms, error, error_cap)) goto done;
+    if (deadline_ms && rt_http_win_timeout(deadline_ms) < 0) {
+        snprintf(error, error_cap, "HTTP request timed out"); goto done;
+    }
+    simple_http_win_async_begin_v1(async_owner, WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, 0);
+    if (!WinHttpReceiveResponse(request, NULL)) {
+        rt_http_win_error(GetLastError(), error, error_cap, "HTTP response initiation failed"); goto done;
+    }
+    if (!simple_http_win_async_wait_v1(async_owner, deadline_ms, error, error_cap)) goto done;
     {
         DWORD status = 0, size = sizeof(status);
         if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
@@ -17551,10 +17549,7 @@ static int rt_http_win_perform(const char* method, const char* url, RtCoreArray*
             }
             DWORD got = 0;
             if (received == max_response_body) {
-                uint8_t extra;
-                if (!WinHttpReadData(request, &extra, 1, &got)) {
-                    rt_http_win_error(GetLastError(), error, error_cap, "HTTP response read failed"); goto done;
-                }
+                if (!simple_http_win_async_read_v1(async_owner, request, 1, deadline_ms, &got, error, error_cap)) goto done;
                 if (got != 0) { snprintf(error, error_cap, "HTTP response too large"); goto done; }
                 break;
             }
@@ -17565,10 +17560,10 @@ static int rt_http_win_perform(const char* method, const char* url, RtCoreArray*
                 response = grown;
             }
             DWORD want = (DWORD)(capacity - received > 0x7FFFFFFF ? 0x7FFFFFFF : capacity - received);
-            if (!WinHttpReadData(request, response + received, want, &got)) {
-                rt_http_win_error(GetLastError(), error, error_cap, "HTTP response read failed"); goto done;
-            }
+            if (want > sizeof(async_owner->read_buffer)) want = (DWORD)sizeof(async_owner->read_buffer);
+            if (!simple_http_win_async_read_v1(async_owner, request, want, deadline_ms, &got, error, error_cap)) goto done;
             if (got == 0) break;
+            memcpy(response + received, async_owner->read_buffer, got);
             received += got;
         }
         response[received] = '\0';
@@ -17576,11 +17571,13 @@ static int rt_http_win_perform(const char* method, const char* url, RtCoreArray*
     }
     ok = 1;
 done:
-    /* INVALID_HANDLE_VALUE: wait for an in-flight callback before reading `fired`. */
-    if (watchdog_timer) DeleteTimerQueueTimer(NULL, watchdog_timer, INVALID_HANDLE_VALUE);
-    if (InterlockedExchange(&watchdog.fired, 1) != 0) {
-        request = NULL; /* already closed by the watchdog */
-        if (!ok) snprintf(error, error_cap, "HTTP request timed out");
+    /* Only this thread closes the asynchronous request, after every initiating
+     * WinHTTP API has returned. Pending I/O may callback after this returns;
+     * its OS reference owns all buffers and parent handles until HANDLE_CLOSING. */
+    if (request && !WinHttpCloseHandle(request) && ok) {
+        ok = 0;
+        snprintf(error, error_cap, "HTTP request close failed");
+        if (*body_out) { free(*body_out); *body_out = NULL; *body_len_out = 0; }
     }
     if (!ok) {
         *status_out = -1;
@@ -17589,7 +17586,7 @@ done:
         if (headers_out && *headers_out) { free(*headers_out); *headers_out = NULL; }
         if (headers_len_out) *headers_len_out = 0;
     }
-    if (request) WinHttpCloseHandle(request);
+    simple_http_win_async_release_v1(async_owner);
     if (connect) WinHttpCloseHandle(connect);
     if (session) WinHttpCloseHandle(session);
     free(response); free(raw_headers); free(header_block);
