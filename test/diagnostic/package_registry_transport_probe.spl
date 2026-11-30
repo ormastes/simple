@@ -4,12 +4,14 @@ use std.common.sdn.value.{SdnValue}
 use std.nogc_sync_mut.http_client.bounded_response_v1.{BoundedHttpReadV1, bounded_http_response_length_for_media_v1,
     bounded_http_response_length_v1}
 use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1}
-use std.nogc_sync_mut.http_client.bounded_transport_v1.{bounded_https_get_bytes_v1}
+use std.nogc_sync_mut.http_client.bounded_transport_v1.{bounded_https_get_bytes_v1, _win_bounded_https_response_v1}
 
 fn main() -> i64:
     if not _probe_registry_metadata_paths():
         return 1
     if not _probe_registry_client_binding():
+        return 1
+    if not _probe_win_registry_response():
         return 1
     val header = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 3\r\nConnection: close\r\n\r\n"
     match bounded_http_response_length_for_media_v1(header, 3, "application/octet-stream"):
@@ -66,6 +68,30 @@ fn _probe_http_refused(result: Result<i64, text>, expected: text) -> bool:
     match result:
         case Ok(_): false
         case Err(reason): reason == expected
+
+fn _probe_win_registry_response() -> bool:
+    val headers = "Content-Type: application/octet-stream\r\nContent-Length: 3\r\nConnection: close"
+    val body = [0u8, 128u8, 255u8]
+    match _win_bounded_https_response_v1(200, headers, body, "application/octet-stream", 3):
+        case Ok(bytes):
+            if bytes.len() != 3 or bytes[1] != 128u8 or bytes[2] != 255u8:
+                print "FAIL Windows HTTPS changed response bytes"
+                return false
+        case Err(reason):
+            print "FAIL valid Windows HTTPS result: {reason}"
+            return false
+    val rejected = [_win_bounded_https_response_v1(302, headers, body, "application/octet-stream", 3),
+        _win_bounded_https_response_v1(200, headers, body, "application/sdn", 3),
+        _win_bounded_https_response_v1(200, headers, [0u8], "application/octet-stream", 3),
+        _win_bounded_https_response_v1(200, headers, body, "application/octet-stream", 2)]
+    for result in rejected:
+        match result:
+            case Ok(_):
+                print "FAIL Windows HTTPS accepted redirect, wrong media or mismatched body"
+                return false
+            case Err(_): ()
+    print "PASS Windows HTTPS response checks status, media, length and binary bytes"
+    true
 
 fn _probe_registry_metadata_paths() -> bool:
     val base = BoundedHttpTargetV1(tls: true, host: "packages.example.org", port: 443, address: "192.0.2.5", path: "/registry")

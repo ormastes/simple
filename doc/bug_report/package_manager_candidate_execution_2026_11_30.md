@@ -327,11 +327,19 @@ with 167 objects. The default MSYS2 `clang-cl.exe` exited with Windows status
 recorded for RC.71 compiled a Windows SDK probe and inspected its symbol with
 `llvm-nm`. The next package build selects those binaries explicitly through
 `SIMPLE_CC`, `CC`, `SIMPLE_NM` and the process-local tool search path.
+That build compiled all 45 runtime C objects. Windows linking then failed on
+the TLS stream client and server symbols referenced by the shared
+`tls_sffi` module. The selected runtime C inventory did not supply that
+module's full ABI. The evidence is in `native-official-llvm.log`.
 
 The current bounded registry transport calls the OpenSSL stream ABI.
 `runtime_https_openssl_core.c` enables that implementation only for
 non-Windows builds. Its Windows fallback fails the connection, independently
-of archive or signature correctness. The existing WinHTTP implementation in
-`runtime_native.c` is a candidate native provider. The registry still needs
-its request-specific byte limit and an explicit hostname/address contract
-before that provider can qualify signed installs.
+of archive or signature correctness. The registry now routes Windows GETs
+through the WinHTTP provider in `runtime_native.c`. The request keeps its TLS
+hostname and uses the configured IPv4 address as a resolution override.
+The Windows C source passed syntax checking with LLVM 23.1.1. The extracted
+provider passed loopback cases at exact and undersized byte limits, reached
+the pinned address for an unresolvable name, and refused an untrusted
+certificate. A Windows native client linked
+against this change is still required to qualify the Simple-to-runtime path.

@@ -196,6 +196,14 @@ framing, with `application/sdn` for documents and `application/octet-stream`
 for signatures. Snapshot signature and snapshot bytes must agree even during
 deployment of a new generation.
 
+Windows uses the native WinHTTP provider for this bounded GET contract.
+The HTTP hostname remains the certificate identity, and the numeric address
+is passed as the resolution override. WinHTTP verifies certificates and
+disables redirects. It applies request-specific header and byte caps before
+the Simple framing reader checks status, media and exact length. The
+non-Windows client continues to use the existing pinned-address TLS stream.
+[WinHTTP option flags](https://learn.microsoft.com/en-us/windows/win32/winhttp/option-flags)
+
 The initial protocol-1 operator binding is a bounded SDN document with schema
 `simple-registry-client-binding/1`. It binds `registry` and `protocol`
 to `metadata.endpoint`, `metadata.connection_ipv4`, and separate

@@ -17349,9 +17349,11 @@ static int rt_http_win_timeout(int64_t deadline_ms) {
 
 /* Same contract as the POSIX rt_http_perform: http:// (and https:// with
  * WinHTTP's default certificate validation, never relaxed), no redirect
- * following, 64 MiB body cap, exact binary bodies, overall deadline. */
-static int rt_http_perform(const char* method, const char* url, RtCoreArray* headers,
+ * following, caller-supplied limits, exact binary bodies, overall deadline. */
+static int rt_http_win_perform(const char* method, const char* url, RtCoreArray* headers,
                            const uint8_t* body, size_t body_len, int64_t timeout_ms,
+                           size_t max_response_body, DWORD max_raw_header_bytes,
+                           const char* connect_address,
                            int64_t* status_out,
                            uint8_t** body_out, size_t* body_len_out,
                            uint8_t** reason_out, size_t* reason_len_out,
@@ -17383,7 +17385,7 @@ static int rt_http_perform(const char* method, const char* url, RtCoreArray* hea
     HINTERNET session = NULL, connect = NULL, request = NULL;
     RtHttpWinWatchdog watchdog = {NULL, 0};
     HANDLE watchdog_timer = NULL;
-    wchar_t *wurl = NULL, *wmethod = NULL, *whost = NULL, *wpath = NULL, *wheaders = NULL;
+    wchar_t *wurl = NULL, *wmethod = NULL, *whost = NULL, *wpath = NULL, *wheaders = NULL, *waddress = NULL;
     char* header_block = NULL; size_t header_block_len = 0, header_block_cap = 0;
     uint8_t* response = NULL;
     wchar_t* raw_headers = NULL;
@@ -17443,6 +17445,24 @@ static int rt_http_perform(const char* method, const char* url, RtCoreArray* hea
     request = WinHttpOpenRequest(connect, wmethod, wpath, NULL, WINHTTP_NO_REFERER,
                                  WINHTTP_DEFAULT_ACCEPT_TYPES, secure ? WINHTTP_FLAG_SECURE : 0);
     if (!request) { rt_http_win_error(GetLastError(), error, error_cap, "HTTP request failed"); goto done; }
+    if (connect_address) {
+        waddress = rt_http_win_wide(connect_address, strlen(connect_address));
+        if (!waddress) { snprintf(error, error_cap, "invalid HTTPS connection address"); goto done; }
+        if (wcscmp(whost, waddress) != 0) {
+#if defined(WINHTTP_OPTION_RESOLUTION_HOSTNAME)
+            DWORD bytes = (DWORD)((wcslen(waddress) + 1) * sizeof(wchar_t));
+            if (!WinHttpSetOption(request, WINHTTP_OPTION_RESOLUTION_HOSTNAME, waddress, bytes)) {
+                rt_http_win_error(GetLastError(), error, error_cap, "HTTPS connection address setup failed"); goto done;
+            }
+#else
+            snprintf(error, error_cap, "HTTPS connection address pinning is unavailable"); goto done;
+#endif
+        }
+        DWORD header_limit = 16384;
+        if (!WinHttpSetOption(request, WINHTTP_OPTION_MAX_RESPONSE_HEADER_SIZE, &header_limit, sizeof(header_limit))) {
+            rt_http_win_error(GetLastError(), error, error_cap, "HTTPS header limit setup failed"); goto done;
+        }
+    }
     {
         DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         if (!WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy))) {
@@ -17484,8 +17504,8 @@ static int rt_http_perform(const char* method, const char* url, RtCoreArray* hea
         DWORD bytes = 0;
         WinHttpQueryHeaders(request, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX,
                             WINHTTP_NO_OUTPUT_BUFFER, &bytes, WINHTTP_NO_HEADER_INDEX);
-        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || bytes == 0 || bytes > 2u * 1024u * 1024u) {
-            snprintf(error, error_cap, bytes > 2u * 1024u * 1024u ? "HTTP response metadata too large" : "invalid HTTP headers");
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || bytes == 0 || bytes > max_raw_header_bytes) {
+            snprintf(error, error_cap, bytes > max_raw_header_bytes ? "HTTP response metadata too large" : "invalid HTTP headers");
             goto done;
         }
         raw_headers = (wchar_t*)rt_observed_malloc_v1((size_t)bytes + sizeof(wchar_t));
@@ -17522,21 +17542,28 @@ static int rt_http_perform(const char* method, const char* url, RtCoreArray* hea
         }
     }
     {
-        size_t received = 0, capacity = 8192;
+        size_t received = 0, capacity = max_response_body < 8192 ? max_response_body : 8192;
         response = (uint8_t*)rt_observed_malloc_v1(capacity + 1);
         if (!response) { snprintf(error, error_cap, "out of memory"); goto done; }
         for (;;) {
             if (deadline_ms != 0 && rt_http_win_timeout(deadline_ms) < 0) {
                 snprintf(error, error_cap, "HTTP request timed out"); goto done;
             }
+            DWORD got = 0;
+            if (received == max_response_body) {
+                uint8_t extra;
+                if (!WinHttpReadData(request, &extra, 1, &got)) {
+                    rt_http_win_error(GetLastError(), error, error_cap, "HTTP response read failed"); goto done;
+                }
+                if (got != 0) { snprintf(error, error_cap, "HTTP response too large"); goto done; }
+                break;
+            }
             if (received == capacity) {
-                if (capacity >= 64 * 1024 * 1024) { snprintf(error, error_cap, "HTTP response too large"); goto done; }
-                capacity *= 2;
+                capacity = capacity > max_response_body / 2 ? max_response_body : capacity * 2;
                 uint8_t* grown = (uint8_t*)rt_observed_realloc_v1(response, capacity + 1);
                 if (!grown) { snprintf(error, error_cap, "out of memory"); goto done; }
                 response = grown;
             }
-            DWORD got = 0;
             DWORD want = (DWORD)(capacity - received > 0x7FFFFFFF ? 0x7FFFFFFF : capacity - received);
             if (!WinHttpReadData(request, response + received, want, &got)) {
                 rt_http_win_error(GetLastError(), error, error_cap, "HTTP response read failed"); goto done;
@@ -17566,10 +17593,53 @@ done:
     if (connect) WinHttpCloseHandle(connect);
     if (session) WinHttpCloseHandle(session);
     free(response); free(raw_headers); free(header_block);
-    free(wurl); free(wmethod); free(whost); free(wpath); free(wheaders);
+    free(wurl); free(wmethod); free(whost); free(wpath); free(wheaders); free(waddress);
     return ok;
 }
+
+static int rt_http_perform(const char* method, const char* url, RtCoreArray* headers,
+                           const uint8_t* body, size_t body_len, int64_t timeout_ms,
+                           int64_t* status_out, uint8_t** body_out, size_t* body_len_out,
+                           uint8_t** reason_out, size_t* reason_len_out,
+                           uint8_t** headers_out, size_t* headers_len_out,
+                           char* error, size_t error_cap) {
+    return rt_http_win_perform(method, url, headers, body, body_len, timeout_ms,
+        64u * 1024u * 1024u, 2u * 1024u * 1024u, NULL, status_out, body_out, body_len_out,
+        reason_out, reason_len_out, headers_out, headers_len_out, error, error_cap);
+}
 #endif
+
+int64_t rt_win_https_get_bounded_v1(int64_t url_value, int64_t address_value, int64_t headers_value,
+                                   int64_t timeout_ms, int64_t max_body) {
+#if defined(_WIN32)
+    RtCoreString* url = rt_core_as_string(url_value);
+    RtCoreString* address = rt_core_as_string(address_value);
+    RtCoreArray* headers = rt_core_as_array(headers_value);
+    struct in_addr ipv4;
+    if (!url || url->len < 9 || strncmp(url->data, "https://", 8) != 0 ||
+        !address || InetPtonA(AF_INET, address->data, &ipv4) != 1 ||
+        timeout_ms < 1 || timeout_ms > 60000 || max_body < 0 || max_body > 3 * 1024 * 1024 ||
+        !rt_http_headers_valid(headers)) {
+        return rt_http_v2_tuple(-1, NULL, 0, NULL, 0, NULL, 0, "invalid bounded Windows HTTPS request");
+    }
+    int64_t status = -1;
+    uint8_t *response_headers = NULL, *response = NULL;
+    size_t response_headers_len = 0, response_len = 0;
+    char error[160] = {0};
+    int ok = rt_http_win_perform("GET", url->data, headers, NULL, 0, timeout_ms, (size_t)max_body,
+        32770u, address->data, &status, &response, &response_len, NULL, NULL,
+        &response_headers, &response_headers_len, error, sizeof(error));
+    int64_t result = ok
+        ? rt_http_v2_tuple(status, NULL, 0, response_headers, response_headers_len, response, response_len, "")
+        : rt_http_v2_tuple(-1, NULL, 0, NULL, 0, NULL, 0, error);
+    free(response_headers);
+    free(response);
+    return result;
+#else
+    (void)url_value; (void)address_value; (void)headers_value; (void)timeout_ms; (void)max_body;
+    return rt_http_v2_tuple(-1, NULL, 0, NULL, 0, NULL, 0, "bounded Windows HTTPS is unavailable");
+#endif
+}
 
 int64_t rt_http_get(int64_t url_value) {
     RtCoreString* url = rt_core_as_string(url_value);

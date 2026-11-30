@@ -461,6 +461,14 @@ the fixture, so the run does not establish a pure Simple pack or install.
 The package entrypoint also printed the updated pack and logging help in
 the RC.71 source diagnostic.
 
+Windows bounded GET now reaches WinHTTP through the runtime ABI. The
+standalone Windows provider checks passed for exact binary bytes, payload
+caps, a pinned connection address, and rejection of an untrusted
+certificate. The Simple response diagnostic passed on Windows RC.71.
+The full package client build still needs a complete link closure for the
+older TLS stream imports. A focused native pack probe is configured to call
+the production pack command without those imports.
+
 ## Rollout and bounded verification
 
 1. Local controlled registry: real verified package install and pure algorithms.
