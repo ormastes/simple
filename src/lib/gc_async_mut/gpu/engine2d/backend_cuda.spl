@@ -21,6 +21,7 @@ use std.gpu.engine2d.backend_cuda_launch_args.{
     _write_font_atlas_composite_launch_args, _write_u32_pixels_to_host
 }
 use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaSession}
+use std.gpu.engine2d.backend_cuda_lcd.{CudaFontLcdState, CUDA_FONT_LCD_ARTIFACT_IDENTITY}
 use std.gc_async_mut.cuda.{cuda_available, cuda_init, cuda_device_count, cuda_device_name, cuda_memcpy_htod, cuda_memcpy_dtoh, cuda_launch_kernel, CUDA_SUCCESS}
 use std.common.gpu.font_atlas_composite.{font_atlas_composite_program_version_valid, font_atlas_composite_cache_identity, font_atlas_subrect_pixels, font_destination_origin}
 use std.gpu.engine2d.helpers_text.{text_transparent_blit_buffer}
@@ -29,6 +30,14 @@ use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch, font_render_bat
 
 extern fn rt_alloc(size: i64) -> i64
 extern fn rt_free(ptr: i64)
+
+# Region readbacks served by any CudaBackend in this process. The host LCD
+# text composite asked for one per glyph; spec evidence that text now
+# composites on the device.
+var _cuda_region_readbacks: i64 = 0
+
+fn cuda_region_readback_count() -> i64:
+    _cuda_region_readbacks
 
 fn cuda_backend_alloc(size: i64) -> i64:
     rt_alloc(size)
@@ -414,6 +423,7 @@ class CudaBackend:
     font_atlas_bytes: i64
     font_atlas_generation: i64
     font_atlas_owner_identity: text
+    font_lcd: CudaFontLcdState
     readback_ptr: i64
     last_image_kernel: text
     cpu_fallback_used: bool
@@ -460,6 +470,7 @@ class CudaBackend:
             font_atlas_bytes: 0,
             font_atlas_generation: -1,
             font_atlas_owner_identity: "",
+            font_lcd: CudaFontLcdState.create(),
             readback_ptr: 0,
             last_image_kernel: "",
             cpu_fallback_used: false,
@@ -703,6 +714,7 @@ class CudaBackend:
         self.mirror_downloads = 0
         self.mirror_initialized = false
         self.last_image_kernel = ""
+        self.font_lcd.release(self.session)
         self._free_launch_buffers()
         if self.d_font_atlas != 0:
             self.session.free(self.d_font_atlas)
@@ -970,6 +982,11 @@ class CudaBackend:
         false
 
     me _upload_font_atlas(batch: FontRenderBatch) -> bool:
+        self._upload_font_atlas_for(batch, self.session.font_module_identity)
+
+    me _upload_font_atlas_for(batch: FontRenderBatch, artifact_identity: text) -> bool:
+        """Upload the batch atlas unless the device copy already matches it;
+        `artifact_identity` names the kernel module that will read it."""
         if not self.initialized or not self.session.is_valid() or not batch.valid or batch.atlas_width <= 0 or batch.atlas_height <= 0:
             return false
         val pixel_count = _i64(batch.atlas_width) * _i64(batch.atlas_height)
@@ -984,7 +1001,7 @@ class CudaBackend:
         else: ""
         val owner_identity = font_atlas_composite_cache_identity(
             font_render_batch_atlas_owner_identity(batch), "cuda", device_features,
-            self.session.font_module_identity, dependency_identity)
+            artifact_identity, dependency_identity)
         if owner_identity == "":
             return false
         if self.d_font_atlas == 0 or self.font_atlas_bytes != required_bytes:
@@ -1086,6 +1103,33 @@ class CudaBackend:
         if submitted <= 0 or submitted < batch.quads.len():
             return engine2d_readback([], "font_batch_submit_incomplete")
         self.read_pixels_with_source()
+
+    me draw_font_batch_ordered(origin_x: i32, origin_y: i32, batch: FontRenderBatch, lcd: bool) -> i64:
+        """Gray + LCD composite of the whole batch in painter order: one quad
+        upload, one launch, no sync (backend_cuda_lcd.spl). Pixels are the CPU
+        lane's `_draw_font_batch_cpu_suffix`. Returns batch.quads.len(), or 0
+        when nothing was launched (the caller keeps its host path)."""
+        val n = batch.quads.len()
+        if n == 0 or not self.initialized or self.has_mask:
+            return 0
+        if not font_atlas_composite_program_version_valid(batch.program_version):
+            return 0
+        if self.completion_unknown or self.session.completion_unknown:
+            return 0
+        if not self._ensure_device_current():
+            return 0
+        if not self._upload_font_atlas_for(batch, CUDA_FONT_LCD_ARTIFACT_IDENTITY):
+            return 0
+        val cx0 = if self.clip_enabled: self.clip_x else: 0
+        val cy0 = if self.clip_enabled: self.clip_y else: 0
+        val cx1 = if self.clip_enabled: self.clip_x + self.clip_w else: self.w
+        val cy1 = if self.clip_enabled: self.clip_y + self.clip_h else: self.h
+        if not self.font_lcd.launch(self.session, batch, origin_x, origin_y,
+                self.d_font_atlas, self.d_framebuffer, self.w, self.h,
+                cx0, cy0, cx1, cy1, self.font_val_ptr, self.font_args_ptr, lcd):
+            return 0
+        self._mark_device_mutation()
+        n
 
 impl RenderBackend for CudaBackend:
     fn name() -> text:
@@ -1462,6 +1506,7 @@ impl RenderBackend for CudaBackend:
         surface whose pixels currently live on the host mirror, keep the
         default crop.
         """
+        _cuda_region_readbacks = _cuda_region_readbacks + 1
         val inside = (width > 0 and height > 0 and x >= 0 and y >= 0 and
             _i64(x) + _i64(width) <= _i64(self.w) and _i64(y) + _i64(height) <= _i64(self.h))
         if (not inside or not self.device_current or not self.initialized or
@@ -1508,4 +1553,4 @@ impl RenderBackend for CudaBackend:
     fn height() -> i32:
         self.h
 
-export cuda_2d_ptx_source, cuda_2d_ext_ptx_source, cuda_shared_session
+export cuda_2d_ptx_source, cuda_2d_ext_ptx_source, cuda_shared_session, cuda_region_readback_count
