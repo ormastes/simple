@@ -1,6 +1,7 @@
 # Verify a release shard under a delegated key supplied by the trust provider.
 use app.pkg.archive_descriptor.{PackageDescriptorIdentity, require_package_identity_fields}
 use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.archive_selection.{PackageArchiveSelection}
 use app.pkg.release_sidecar.{PackageReleaseSidecarBinding, PACKAGE_RELEASE_SIDECAR_MAX_BYTES, _release_integer, _release_mapping, _release_text}
 use std.common.crypto.ed25519.{pure_ed25519_verify}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
@@ -30,6 +31,22 @@ pub struct PackageReleaseShardReference:
     policy_revision: i64
     expires_unix_seconds: i64
     sidecar: PackageReleaseSidecarBinding
+    locations: SdnValue?
+
+pub fn package_release_archive_endpoint(release: PackageReleaseShardReference,
+        selection: PackageArchiveSelection) -> Result<text, text>:
+    if release.sidecar.sha256 != selection.sidecar_sha256:
+        return Err("Package artifact locations belong to a different release sidecar")
+    val locations = match release.locations:
+        case Some(value): value
+        case None: return Err("Signed release has no package artifact locations")
+    val location = _release_mapping(locations, selection.artifact.sha256)?
+    if _release_integer(location, "length")? != selection.artifact.length:
+        return Err("Signed artifact location length differs from the selected archive")
+    val endpoint = _release_text(location, "https")?
+    if not endpoint.starts_with("https://"):
+        return Err("Signed artifact location requires HTTPS")
+    Ok(endpoint)
 
 pub fn verify_package_release_shard(data: [u8], signature: [u8], trust: PackageReleaseShardTrust,
         expected: PackageDescriptorIdentity) -> Result<PackageReleaseShardReference, text>:
@@ -77,11 +94,13 @@ fn _bind_release_shard_reference(record: SdnValue, digest: text, trust: PackageR
         return Err("Signed package release shard differs from its parent snapshot generation or policy window")
     val release = _find_release_shard_binding(record, expected)?
     Ok(PackageReleaseShardReference(generation: generation, shard_sha256: digest, snapshot_sha256: trust.snapshot_sha256,
-        publisher_id: release.publisher_id, policy_revision: policy_revision, expires_unix_seconds: expires, sidecar: release.sidecar))
+        publisher_id: release.publisher_id, policy_revision: policy_revision, expires_unix_seconds: expires,
+        sidecar: release.sidecar, locations: release.locations))
 
 struct ShardReleaseBinding:
     publisher_id: text
     sidecar: PackageReleaseSidecarBinding
+    locations: SdnValue?
 
 fn _find_release_shard_binding(record: SdnValue, expected: PackageDescriptorIdentity) -> Result<ShardReleaseBinding, text>:
     val releases = match record.get("releases"):
@@ -103,7 +122,14 @@ fn _find_release_shard_binding(record: SdnValue, expected: PackageDescriptorIden
             return Err("Signed package release shard contains an invalid sidecar binding")
         val publisher_id = _release_text(entry, "publisher_id")?
         val sidecar = PackageReleaseSidecarBinding(identity: expected, sha256: sha256, length: length)
-        selected = Some(ShardReleaseBinding(publisher_id: publisher_id, sidecar: sidecar))
+        val locations = match entry.get("locations"):
+            case Some(SdnValue.Dict(values)):
+                if values.len() == 0 or values.len() > 256:
+                    return Err("Signed package release shard has an invalid artifact location count")
+                Some(SdnValue.Dict(values))
+            case Some(_): return Err("Signed package release shard requires an artifact locations mapping")
+            case None: None
+        selected = Some(ShardReleaseBinding(publisher_id: publisher_id, sidecar: sidecar, locations: locations))
     match selected:
         case Some(binding): Ok(binding)
         case None: Err("Signed package release shard does not contain the requested release")

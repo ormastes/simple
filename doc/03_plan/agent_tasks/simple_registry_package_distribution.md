@@ -376,6 +376,15 @@ decision and evidence; “uv parity” or source presence does not discharge the
 
 ## Rollout and bounded verification
 
+The registry apply path derives its HTTPS hostname, port and request path from
+an artifact location in the verified release shard. The provider supplies the
+resolved IP address. The archive's digest and byte length are bound to the
+release sidecar, so a newer authorized location can reuse the same archive
+identity. The Windows RC.71 diagnostic executed selection and endpoint binding
+and rejected a changed archive length and a missing location. This run used
+constructed shard references. Full signed metadata, remote download and CLI
+activation still require integrated execution.
+
 1. Local controlled registry: real verified package install and pure algorithms.
 2. Limited official compiler/tools: actual protocols/closure, rollback and denial.
 3. GitHub registration preview: manual initial admission, scoped automated releases.

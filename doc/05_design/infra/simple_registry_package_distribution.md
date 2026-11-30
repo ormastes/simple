@@ -169,7 +169,16 @@ policy floor, and clock. The `simple-registry-release-shard/1` document carries
 `expires_unix_seconds`, and up to 512 `releases`. Each release binds its `package`
 identity and stable `publisher_id` to the sidecar `sha256` and byte `length`. The reader refuses stale
 revisions, changed bytes at the accepted generation, expired documents, and
-duplicate references to the requested release. The parent
+duplicate references to the requested release. The signed shard also carries
+the mutable `locations` projection per release. Its keys are exact archive
+SHA-256 strings and each value supplies the archive byte `length` and an
+`https` endpoint. A planned install requires a location for its selected
+digest and verifies that the signed lengths agree. During download the
+network provider supplies only the connection address. The signed endpoint
+determines the TLS hostname, port and request path. A newer signed shard
+can move an artifact while preserving its immutable sidecar. The first
+transport takes a numeric IPv4 address and uses a single location per
+artifact. The parent
 `simple-registry-snapshot/1` document uses a separately configured snapshot key.
 It carries the registry identity, generation, policy revision, issued and expiry
 times, a `shards` mapping of IDs to SHA-256 digests, and a `policy` mapping with

@@ -8,12 +8,13 @@ use app.pkg.archive_selection.{PackageArchiveSelection}
 use app.pkg.archive_stage.{stage_registry_install_plan}
 use app.pkg.registry_install.{PackageRegistryInstallPlan}
 use app.pkg.registry_policy.{PackageInstallPolicyContext, require_registry_install_policy}
+use app.pkg.registry_release_shard.{package_release_archive_endpoint}
 use app.pkg.registry_transport.{fetch_selected_package_archive}
 use app.pkg.storage.{_resolve_package_storage_schema}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.sdn.value.{SdnValue}
-use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{bounded_http_target_v1}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow}
 use std.nogc_sync_mut.io.file_ops.{file_exists}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
@@ -22,7 +23,7 @@ pub enum RegistryPackageInstallResult:
     AlreadyActive(ActivePackageGeneration)
     Activated(ActivatedPackageGeneration)
 
-pub fn apply_registry_install_plan(plan: PackageRegistryInstallPlan, authorized_target: BoundedHttpTargetV1,
+pub fn apply_registry_install_plan(plan: PackageRegistryInstallPlan, resolved_address: text,
         host: PackageArchiveHost, limits: PackageArchiveLimits, timeout_ms: i64) -> Result<RegistryPackageInstallResult, text>:
     _require_registry_apply_preflight(plan, host, time_now_unix_micros() / 1000000)?
     val key = package_bytes_sha256(text_to_bytes_linear(_registry_generation_slot(plan.selection)))?
@@ -41,7 +42,9 @@ pub fn apply_registry_install_plan(plan: PackageRegistryInstallPlan, authorized_
     if plan.selection.artifact.length > limits.compressed_bytes:
         return Err("Selected archive exceeds the package compressed-size limit")
     _require_registry_apply_preflight(plan, host, time_now_unix_micros() / 1000000)?
-    val bytes = fetch_selected_package_archive(authorized_target, plan.selection, timeout_ms)?
+    val endpoint = package_release_archive_endpoint(plan.policy_context.release, plan.selection)?
+    val target = bounded_http_target_v1(endpoint, resolved_address, false)?
+    val bytes = fetch_selected_package_archive(target, plan.selection, timeout_ms)?
     val stage = stage_registry_install_plan(bytes, plan, limits, host, time_now_unix_micros() / 1000000, parent)?
     val activated = activate_package_generation(stage, plan, parent, previous_digest)?
     Ok(RegistryPackageInstallResult.Activated(activated))

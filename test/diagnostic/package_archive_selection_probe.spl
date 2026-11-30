@@ -10,9 +10,10 @@ use app.pkg.archive_stage.{StagedPackageArchive, StagedPackageMember, stage_regi
 use app.pkg.registry_apply.{_registry_generation_slot, _require_registry_apply_preflight}
 use app.pkg.registry_install.{PackageRegistryInstallPlan}
 use app.pkg.registry_policy.{PackageInstallDenial, PackageInstallPolicyContext, PackageRegistryPolicy, require_registry_install_policy}
-use app.pkg.registry_release_shard.{PackageReleaseShardReference}
+use app.pkg.registry_release_shard.{PackageReleaseShardReference, package_release_archive_endpoint}
 use app.pkg.release_sidecar.{PackageReleaseSidecarBinding}
 use std.nogc_sync_mut.io.file_ops.{StagedFileMode}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{bounded_http_target_v1}
 use std.common.sdn.value.{SdnValue}
 
 fn main() -> i64:
@@ -41,6 +42,8 @@ fn main() -> i64:
     if not _expect_selection_refusal(identity, [_probe_artifact(host.triple, None, 4, "")], request, host, "valid digest"):
         return 1
     print "PASS variant selection filters host and phase, prefers a supported CPU baseline, and rejects ties"
+    if not _probe_artifact_location(picked):
+        return 1
     val limits = PackageArchiveLimits(compressed_bytes: 4096, expanded_bytes: 4096, files: 10)
     val allowed = _probe_policy_context(picked, [], 100)
     val plan = PackageRegistryInstallPlan(selection: picked, policy_context: allowed)
@@ -253,13 +256,52 @@ fn _probe_generation_receipt(plan: PackageRegistryInstallPlan) -> bool:
     print "PASS generation receipt binds stage, mode model, selected digest and valid policy"
     true
 
+fn _probe_artifact_location(selection: PackageArchiveSelection) -> bool:
+    val endpoint = "https://packages.example.org/artifact.spk"
+    val digest = selection.artifact.sha256
+    val release = _probe_policy_context(selection, [], 100).release
+    val located = PackageReleaseShardReference(generation: release.generation, shard_sha256: release.shard_sha256,
+        snapshot_sha256: release.snapshot_sha256, publisher_id: release.publisher_id, policy_revision: release.policy_revision,
+        expires_unix_seconds: release.expires_unix_seconds, sidecar: release.sidecar,
+        locations: Some(SdnValue.Dict({digest: SdnValue.Dict({"length": SdnValue.Int(128), "https": SdnValue.String(endpoint)})})))
+    match package_release_archive_endpoint(located, selection):
+        case Ok(url):
+            match bounded_http_target_v1(url, "192.0.2.5", false):
+                case Ok(target):
+                    if target.host != "packages.example.org" or target.path != "/artifact.spk" or target.address != "192.0.2.5":
+                        print "FAIL signed artifact origin changed when supplying the resolved IP"
+                        return false
+                case Err(reason):
+                    print "FAIL rejected signed artifact endpoint: {reason}"
+                    return false
+        case Err(reason):
+            print "FAIL rejected matching artifact location: {reason}"
+            return false
+    val changed = PackageArchiveSelection(identity: selection.identity, sidecar_sha256: selection.sidecar_sha256,
+        artifact: PackageArchiveCandidate(variant: selection.artifact.variant, sha256: digest, length: 129))
+    match package_release_archive_endpoint(located, changed):
+        case Ok(_):
+            print "FAIL accepted signed location for a different archive length"
+            return false
+        case Err(reason):
+            if not reason.contains("length differs"):
+                print "FAIL unexpected location verdict: {reason}"
+                return false
+    match package_release_archive_endpoint(release, selection):
+        case Ok(_):
+            print "FAIL accepted a release without a signed location"
+            return false
+        case Err(_): ()
+    print "PASS signed artifact location binds the TLS host, request path, and archive length"
+    true
+
 fn _probe_policy_context(selection: PackageArchiveSelection, denials: [PackageInstallDenial], now: i64) -> PackageInstallPolicyContext:
     val policy = PackageRegistryPolicy(registry: selection.identity.registry, snapshot_sha256: selection.sidecar_sha256,
         generation: 8, revision: 3, expires_unix_seconds: 120, denials: denials)
     val sidecar = PackageReleaseSidecarBinding(identity: selection.identity, sha256: selection.sidecar_sha256, length: 500)
     val release = PackageReleaseShardReference(generation: 8, shard_sha256: selection.sidecar_sha256,
         snapshot_sha256: selection.sidecar_sha256, publisher_id: "publisher-42", policy_revision: 3,
-        expires_unix_seconds: 121, sidecar: sidecar)
+        expires_unix_seconds: 121, sidecar: sidecar, locations: None)
     PackageInstallPolicyContext(policy: policy, release: release, now_unix_seconds: now)
 
 fn _probe_phase(number: i64) -> PackageDescriptorPhase:
