@@ -1,0 +1,65 @@
+# Apply one authenticated install plan to the managed registry package store.
+use app.pkg.archive.{PackageArchiveLimits}
+use app.pkg.archive_activation.{ActivatedPackageGeneration, PACKAGE_ACTIVE_POINTER, activate_package_generation}
+use app.pkg.archive_active_state.{ActivePackageGeneration, active_package_matches_plan, read_active_package_generation}
+use app.pkg.archive_host.{PackageArchiveHost, require_package_variant_host}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.archive_selection.{PackageArchiveSelection}
+use app.pkg.archive_stage.{stage_registry_install_plan}
+use app.pkg.registry_install.{PackageRegistryInstallPlan}
+use app.pkg.registry_policy.{PackageInstallPolicyContext, require_registry_install_policy}
+use app.pkg.registry_transport.{fetch_selected_package_archive}
+use app.pkg.storage.{_resolve_package_storage_schema}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+
+pub enum RegistryPackageInstallResult:
+    AlreadyActive(ActivePackageGeneration)
+    Activated(ActivatedPackageGeneration)
+
+pub fn apply_registry_install_plan(plan: PackageRegistryInstallPlan, authorized_target: BoundedHttpTargetV1,
+        host: PackageArchiveHost, limits: PackageArchiveLimits, timeout_ms: i64) -> Result<RegistryPackageInstallResult, text>:
+    _require_registry_apply_preflight(plan, host, time_now_unix_micros() / 1000000)?
+    val key = package_bytes_sha256(text_to_bytes_linear(_registry_generation_slot(plan.selection)))?
+    val location = _resolve_package_storage_schema(key, "registry-generations-v1")?
+    val parent = location.path.value
+    if not dir_is_real_no_follow(parent):
+        if not dir_create_all(parent) or not dir_is_real_no_follow(parent):
+            return Err("Cannot create an owned registry generation directory")
+    var previous_digest: text? = None
+    if file_exists(parent + "/" + PACKAGE_ACTIVE_POINTER):
+        val identity = plan.selection.identity
+        val active = read_active_package_generation(parent, identity.registry, identity.name)?
+        if active_package_matches_plan(active, plan, time_now_unix_micros() / 1000000)?:
+            return Ok(RegistryPackageInstallResult.AlreadyActive(active))
+        previous_digest = Some(active.pointer_sha256)
+    if plan.selection.artifact.length > limits.compressed_bytes:
+        return Err("Selected archive exceeds the package compressed-size limit")
+    _require_registry_apply_preflight(plan, host, time_now_unix_micros() / 1000000)?
+    val bytes = fetch_selected_package_archive(authorized_target, plan.selection, timeout_ms)?
+    val stage = stage_registry_install_plan(bytes, plan, limits, host, time_now_unix_micros() / 1000000, parent)?
+    val activated = activate_package_generation(stage, plan, parent, previous_digest)?
+    Ok(RegistryPackageInstallResult.Activated(activated))
+
+fn _require_registry_apply_preflight(plan: PackageRegistryInstallPlan, host: PackageArchiveHost, now: i64) -> Result<(), text>:
+    val prior = plan.policy_context
+    if now < prior.now_unix_seconds:
+        return Err("Registry install clock moved backwards since package planning")
+    require_package_variant_host(plan.selection.artifact.variant, host)?
+    val current = PackageInstallPolicyContext(policy: prior.policy, release: prior.release, now_unix_seconds: now)
+    require_registry_install_policy(plan.selection, current)
+
+fn _registry_generation_slot(selection: PackageArchiveSelection) -> text:
+    val identity = selection.identity
+    val variant = selection.artifact.variant
+    val phase = match variant.phase:
+        case Some(value): SdnValue.Dict({"schema": SdnValue.String(value.schema), "number": SdnValue.Int(value.number)})
+        case None: SdnValue.Null
+    sdn_encode_canonical(SdnValue.Dict({"registry": SdnValue.String(identity.registry), "package": SdnValue.String(identity.name),
+        "role": SdnValue.String(variant.role), "host": SdnValue.String(variant.host), "profile": SdnValue.String(variant.profile),
+        "phase": phase}))

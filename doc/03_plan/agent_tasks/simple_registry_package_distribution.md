@@ -154,6 +154,18 @@ The Windows rc.71 probe passed framing, media and bound checks, refused a
 plaintext target, and preserved all three binary fixture bytes. It did not
 open a network connection.
 
+The registry install service now checks a verified plan against the current
+clock, host, and policy before resolving the managed generation directory. It
+returns an already-active generation before any archive transfer. A changed
+install passes through bounded fetch, verified staging, and activation with
+the prior pointer digest. The store slot binds authority, package, role,
+profile, host and phase independently of the package version. The normal
+`pkg install` CLI still needs registry discovery, host collection, and signed
+location selection to supply this service. Policy refresh across a download
+remains open.
+The Windows rc.71 probe passed the application preflight and confirmed that
+changing the package version retains the same host/phase generation slot.
+
 Staging now requires the first member to be `metadata/package.sdn` and checks
 its package schema, registry, name, version, kind, and archive profile against
 the expected identity after digest verification and before writing files. The

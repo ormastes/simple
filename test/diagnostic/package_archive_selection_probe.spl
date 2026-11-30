@@ -7,6 +7,7 @@ use app.pkg.archive_generation.{PreparedPackageGeneration, _package_generation_r
 use app.pkg.archive_host.{PackageArchiveHost}
 use app.pkg.archive_selection.{PackageArchiveCandidate, PackageArchiveRequest, PackageArchiveSelection, PackageReleaseArtifacts, select_package_archive}
 use app.pkg.archive_stage.{StagedPackageArchive, StagedPackageMember, stage_registry_install_plan}
+use app.pkg.registry_apply.{_registry_generation_slot, _require_registry_apply_preflight}
 use app.pkg.registry_install.{PackageRegistryInstallPlan}
 use app.pkg.registry_policy.{PackageInstallDenial, PackageInstallPolicyContext, PackageRegistryPolicy, require_registry_install_policy}
 use app.pkg.registry_release_shard.{PackageReleaseShardReference}
@@ -101,7 +102,34 @@ fn main() -> i64:
         return 1
     if not _probe_active_generation(plan):
         return 1
+    if not _probe_registry_application(plan, host):
+        return 1
     0
+
+fn _probe_registry_application(plan: PackageRegistryInstallPlan, host: PackageArchiveHost) -> bool:
+    match _require_registry_apply_preflight(plan, host, 100):
+        case Ok(_): ()
+        case Err(reason):
+            print "FAIL current host and policy were refused before registry apply: {reason}"
+            return false
+    match _require_registry_apply_preflight(plan, host, 120):
+        case Ok(_):
+            print "FAIL registry apply would begin a download with expired policy"
+            return false
+        case Err(reason):
+            if not reason.contains("expired"):
+                print "FAIL unexpected registry apply refusal: {reason}"
+                return false
+    val selection = plan.selection
+    val identity = selection.identity
+    val updated = PackageDescriptorIdentity(registry: identity.registry, name: identity.name, version: "1.0.0-rc.2", kind: identity.kind)
+    val next = PackageArchiveSelection(identity: updated, sidecar_sha256: selection.sidecar_sha256, artifact: selection.artifact)
+    val slot = _registry_generation_slot(selection)
+    if slot != _registry_generation_slot(next) or not slot.contains(host.triple) or not slot.contains("simple-bootstrap-phase/1"):
+        print "FAIL installed generation slot is unstable or loses its platform and phase"
+        return false
+    print "PASS registry application checks policy and uses a generation slot stable across updates"
+    true
 
 fn _probe_active_generation(plan: PackageRegistryInstallPlan) -> bool:
     val digest = plan.selection.artifact.sha256
