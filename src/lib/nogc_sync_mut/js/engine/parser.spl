@@ -972,6 +972,8 @@ fn _js_parser_primary_at(ps: JsParseState, d: i64, expr: text, pos_in: i64) -> J
         return JsExpression.ObjectExpr(properties: props)
     if b == 102 and _js_match_at(expr, pos, "function"):
         return _js_parser_function_expression(ps, d, expr, pos)
+    if _js_parser_is_class_keyword_at(expr, pos):
+        return _js_parser_class_expression(ps, d, expr, pos)
     val num_end = _js_parser_number_end(expr, pos)
     if num_end > pos:
         val num_token = expr.slice(pos, num_end)
@@ -1023,10 +1025,43 @@ fn _js_parser_primary_end(expr: text, pos_in: i64) -> i64:
         if body_start >= 0:
             val end = _js_parser_matching_brace(expr, body_start)
             return if end >= 0: end + 1 else: n
+    if _js_parser_is_class_keyword_at(expr, pos):
+        val brace = _js_parser_find_char_from(expr, "{", pos)
+        if brace >= 0:
+            val end = _js_parser_matching_brace(expr, brace)
+            return if end >= 0: end + 1 else: n
     val num_end = _js_parser_number_end(expr, pos)
     if num_end > pos:
         return num_end
     _js_parser_identifier_end(expr, pos)
+
+# `class` as a whole word at `pos` (not a prefix of an identifier like `classes`).
+fn _js_parser_is_class_keyword_at(expr: text, pos: i64) -> bool:
+    expr.byte_at(pos) == 99 and _js_match_at(expr, pos, "class") and _js_parser_identifier_end(expr, pos) == pos + 5
+
+# Class expression: `class [Name] [extends Parent] { ... }` in expression position.
+# Reuses the class-declaration lowering by evaluating it inside an immediately
+# called function: `(() => { class Name {...}; return Name; })()`. The function
+# scope keeps the class name local, as JS scopes a class expression's own name.
+fn _js_parser_class_expression(ps: JsParseState, d: i64, expr: text, pos: i64) -> JsExpression:
+    val brace = _js_parser_find_char_from(expr, "{", pos)
+    if brace < 0:
+        return JsExpression.Literal(value: JsValue.Undefined)
+    val end = _js_need_close(ps, _js_parser_matching_brace(expr, brace))
+    if end < 0:
+        return JsExpression.Literal(value: JsValue.Undefined)
+    val name_start = _js_parser_skip_spaces(expr, pos + 5)
+    val name = expr.slice(name_start, _js_parser_identifier_end(expr, name_start))
+    var class_name = name
+    var decl_text = expr.slice(pos, end + 1)
+    if name == "" or name == "extends":
+        class_name = "__class_expr__"
+        decl_text = "class " + class_name + " " + expr.slice(pos + 5, end + 1)
+    val decl = _js_parser_class_statement(ps, d + 1, decl_text)
+    JsExpression.Call(
+        callee: JsExpression.ArrowFunction(params: [], body: [decl, JsStatement.Return(value: JsExpression.Identifier(name: class_name))]),
+        args: []
+    )
 
 fn _js_parser_find_function_body_start(expr: text, pos: i64) -> i64:
     val open = _js_parser_find_char_from(expr, "(", pos)
