@@ -49,15 +49,30 @@ use app.html_layout_compare.main.{
     compare_chrome_near12_ratchet_failures
 }
 
-val ELECTRON = "tools/electron-shell/node_modules/electron/dist/electron"
+val ELECTRON_SHELL_DIR = "tools/electron-shell"
 val CAPTURE_APP = "tools/electron-shell/html_layout_compare_app.js"
 val PAGES = "examples/browser/html_layout_compare/pages"
 val OUT = "build/chrome_event_animation_compare"
 val DEVICE_SCALE: i32 = 4
 
+fn resolve_electron_binary() -> text:
+    val from_env = env_get("ELECTRON_BINARY")
+    if from_env != "" and file_exists(from_env):
+        return from_env
+    val linux_bin = ELECTRON_SHELL_DIR + "/node_modules/electron/dist/electron"
+    if file_exists(linux_bin):
+        return linux_bin
+    val shim = ELECTRON_SHELL_DIR + "/node_modules/.bin/electron"
+    if file_exists(shim):
+        return shim
+    val mac_bin = ELECTRON_SHELL_DIR + "/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"
+    if file_exists(mac_bin):
+        return mac_bin
+    ""
+
 fn chrome_unavailable_reason() -> text:
-    if not file_exists(ELECTRON):
-        return "no Electron at " + ELECTRON + " (npm ci in tools/electron-shell)"
+    if resolve_electron_binary() == "":
+        return "no Electron under " + ELECTRON_SHELL_DIR + " (npm ci in tools/electron-shell) or ELECTRON_BINARY"
     if env_get("DISPLAY") == "":
         return "no DISPLAY (start a rootless Xvfb)"
     ""
@@ -108,15 +123,42 @@ fn count_lines(out: text, a: text, b: text) -> i64:
     n
 
 fn env_refused_lanes(out: text, backends: [text]) -> [text]:
-    # GPU lanes whose engine creation was refused by the device in this run
-    # (Engine2D prints the reason and falls back to cpu).
+    # GPU lanes whose engine creation was cleanly refused up front by the device
+    # in this run (`[engine2d] backend {b} unavailable, using cpu: `). Never
+    # excuse a lane that executed any frame on GPU (`exercised=true`) or hit a
+    # mid-frame cpu_fallback, degraded_render, completion_unknown, or zero handle/identity.
     var refused: [text] = []
     for b in backends:
+        if b == "software" or b == "cpu" or b == "cpu_simd":
+            continue
         val tag = "[engine2d] backend {b} unavailable, using cpu: "
+        var reason = ""
         for line in out.split("\n"):
-            if line.contains(tag) and not refused.contains(b):
+            if line.contains(tag):
+                reason = line.split(tag)[1]
+                break
+        if reason != "" and count_lines(out, "backend={b} ", "exercised=true") == 0:
+            var has_bad_failure = false
+            for line in out.split("\n"):
+                if line.contains("backend={b} ") and (
+                    line.contains("source=cpu_fallback") or
+                    line.contains("source=completion_unknown") or
+                    line.contains("degraded_render")
+                ):
+                    has_bad_failure = true
+                    break
+                if line.contains("FAIL lane {b} ") and (
+                    line.contains("cpu_fallback") or
+                    line.contains("degraded_render") or
+                    line.contains("completion_unknown") or
+                    line.contains("backend_handle=0") or
+                    line.contains("device_identity=0")
+                ):
+                    has_bad_failure = true
+                    break
+            if not has_bad_failure:
                 refused.push(b)
-                print "[chrome-ev-anim] lane {b}: not exercised in this run (" + line.split(tag)[1] + ")"
+                print "[chrome-ev-anim] lane {b}: not exercised in this run (" + reason + ")"
     refused
 
 fn only_refused_lane_failures(out: text, refused: [text]) -> bool:
@@ -124,7 +166,13 @@ fn only_refused_lane_failures(out: text, refused: [text]) -> bool:
         if line.contains("[html_layout_compare] FAIL "):
             var excused = false
             for b in refused:
-                if line.contains("FAIL lane {b} ") and line.contains("requested but not exercised"):
+                if (line.contains("FAIL lane {b} ") and
+                    line.contains("requested but not exercised: demoted_to=") and
+                    not line.contains("cpu_fallback") and
+                    not line.contains("degraded_render") and
+                    not line.contains("completion_unknown") and
+                    not line.contains("backend_handle=0") and
+                    not line.contains("device_identity=0")):
                     excused = true
             if not excused:
                 return false
@@ -146,8 +194,8 @@ fn run_compare_app(suite: text, backends: [text], chrome_dir: text, chrome_exerc
         print "[chrome-ev-anim] {suite}: compare app exited {rc}"
         print err
     # A device-refused lane is reported as not exercised, never passed: only its
-    # own "requested but not exercised" FAILs are excused, and only when the
-    # device said why.
+    # own clean initial creation refusal ("requested but not exercised: demoted_to=")
+    # is excused, and only when the device said why.
     if refused.len() > 0 and rc == 1 and only_refused_lane_failures(out, refused):
         expect(out).to_contain("VERDICT: FAIL")
     else:
@@ -157,21 +205,20 @@ fn run_compare_app(suite: text, backends: [text], chrome_dir: text, chrome_exerc
 
 fn check_suite_rows(out: text, row_tag: text, frames: i64, refused: [text], chrome_exercised: bool, chrome_frames: i64, baseline: text):
     # Hard gate: every row is 0 px from the engine2d software oracle, and every
-    # row not exercised belongs to a device-refused lane.
+    # row not exercised belongs to a cleanly device-refused lane (`source=cpu_mirror`).
     expect(count_lines(out, row_tag, "gpu_vs_cpu_mismatches=0")).to_equal(frames)
     var unexcused = 0
     for line in out.split("\n"):
         if line.contains(row_tag) and line.contains("exercised=false"):
             var ok = false
             for b in refused:
-                if line.contains("backend={b} "):
+                if line.contains("backend={b} ") and line.contains("source=cpu_mirror"):
                     ok = true
             if not ok:
                 unexcused = unexcused + 1
                 print "[chrome-ev-anim] not exercised without a device reason: {line}"
     expect(unexcused).to_equal(0)
-    if refused.len() == 0:
-        expect(count_lines(out, row_tag, "exercised=true")).to_equal(frames)
+    expect(count_lines(out, row_tag, "exercised=true")).to_equal(frames - 4 * refused.len())
     if chrome_exercised:
         expect(count_lines(out, row_tag, "chrome=true")).to_equal(chrome_frames)
         if file_exists(baseline):
@@ -188,7 +235,8 @@ fn prepare_chrome() -> (bool, text):
         print "[chrome-ev-anim] chrome: not exercised ({reason})"
         return (false, baseline)
     step("Chrome: ev01 before/after a real click and scrolled 120 px; anim01 paused + seeked to t = 0/150/300/500 ms")
-    val (cap_out, cap_err, cap_rc) = process_run_bounded(ELECTRON, [
+    val electron_bin = resolve_electron_binary()
+    val (cap_out, cap_err, cap_rc) = process_run_bounded(electron_bin, [
         "--no-sandbox", CAPTURE_APP, "--capture-chrome", OUT, "--pages", PAGES,
         "--suites", "events,animation", "--device-scale", DEVICE_SCALE.to_text()
     ], 300000, 1048576)

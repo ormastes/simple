@@ -1,6 +1,6 @@
 # Bug: Vulkan first dpr4 frame occasionally differs from the software oracle by 96 px (2026-12-01)
 
-Status: open. It was seen once in 10 runs and has not been reproduced on
+Status: OPEN (P2). It was seen once in 10 runs and has not been reproduced on
 demand.
 
 ## Symptom
