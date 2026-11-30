@@ -8,6 +8,7 @@ use app.pkg.manifest.{PackageManifest, Dependency, parse_manifest, parse_manifes
 use app.pkg.resolver.{resolve_all, ResolvedDep, ResolutionResult, locked_git_dependency, is_git_commit_id, confirm_git_origin, _locked_git_cache}
 use app.pkg.lock.{LockFile, LockEntry, parse_lock_file, write_lock_file, generate_lock_content}
 use std.nogc_sync_mut.io.process_ops.{process_run}
+use app.io.env_ops.{env_get}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow, dir_remove}
 
 use std.io_runtime.{file_exists, read_file_text_result}
@@ -125,6 +126,26 @@ fn windows_junction_operand_safe(path: text) -> bool:
             return false
     true
 
+fn windows_package_cmd_candidate(system_root: text) -> text:
+    val root = system_root.replace("\\", "/")
+    if not windows_junction_operand_safe(root) or root.contains("..") or root.ends_with("/"):
+        return ""
+    root + "/System32/cmd.exe"
+
+fn windows_package_cmd() -> text:
+    # Explicit environment authority: no PATH/current-directory lookup or
+    # fallback to a project cmd.exe. Require the resolved executable to remain
+    # at the exact expected SystemRoot location (reject reparse redirection).
+    val command = windows_package_cmd_candidate(env_get("SystemRoot"))
+    if command == "":
+        return ""
+    val resolved = match path_final_existing(command):
+        case Ok(value): value
+        case Err(_): return ""
+    if resolved.path.lower() != command.lower():
+        return ""
+    command
+
 fn windows_path_view_matches(destination: text, target: text) -> bool:
     if dir_is_real_no_follow(destination):
         return false
@@ -170,7 +191,15 @@ fn create_windows_path_package_view(packages_dir: text, name: text, target: text
     val staged = scratch + "/junction"
     if not windows_junction_operand_safe(staged):
         return false
-    val (_, _, code) = process_run("cmd", ["/d", "/v:off", "/c", "mklink", "/J",
+    val command = windows_package_cmd()
+    if command == "":
+        return false
+    # Separate operands contain no embedded quotes/control characters. The
+    # Windows process owner quotes each space-containing operand individually;
+    # no composite shell payload is passed through argv escaping. Canonical
+    # staged/target paths do not end in a backslash (except a bare drive root,
+    # which has no spaces and needs no argv quotes).
+    val (_, _, code) = process_run(command, ["/d", "/v:off", "/c", "mklink", "/J",
         staged.replace("/", "\\"), desired.replace("/", "\\")])
     if code != 0 or not windows_path_view_matches(staged, desired):
         return false
