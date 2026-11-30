@@ -6382,6 +6382,7 @@ static int rt_pin_launch_libs_for_fd(int executable_fd, RtPinLaunchLibs* out) {
 #include <windows.h>
 #include "platform/spl_win_utf16_private.h"
 #include "platform/windows_batch_args_private.h"
+#include "platform/windows_program_resolve_private.h"
 #include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -6496,7 +6497,20 @@ static int owned_win_is_file(const WCHAR* p) {
  * a separator, so a caller passing `bin/simple` must be probed for
  * `bin/simple.exe` here — the runtime twin of the wrapper `.exe` gap. */
 static WCHAR* owned_win_resolve_exe(const char* cmd) {
-    int has_sep = (strchr(cmd, '/') != NULL) || (strchr(cmd, '\\') != NULL);
+    int has_sep = (strchr(cmd, '/') != NULL) || (strchr(cmd, '\\') != NULL) ||
+                  (strchr(cmd, ':') != NULL);
+    if (!has_sep) {
+        /* Bare name: PATH only, .exe/.com only. CreateProcessW / SearchPathW
+         * would also search the application and CURRENT directory, so a
+         * planted ./rg.exe could shadow rg (windows_program_resolve_private.h).
+         * Batch files are deliberately not found here: the batch gate checks
+         * `cmd`, so a bare name must never silently become a .bat. */
+        char* found = win_resolve_program_exts(cmd, ".EXE;.COM");
+        if (!found) return NULL;
+        WCHAR* wf = owned_win_widen(found);
+        free(found);
+        return wf;
+    }
     WCHAR* w = owned_win_widen(cmd);
     if (!w) return NULL;
     for (WCHAR* q = w; *q; q++) {
@@ -6515,9 +6529,7 @@ static WCHAR* owned_win_resolve_exe(const char* cmd) {
         RT_OWNED_HOST_FREE(w2);
     }
     RT_OWNED_HOST_FREE(w);
-    /* No such file: with a separator this will fail in CreateProcessW and be
-     * reported as ENOENT; without one, PATH search is the correct behaviour. */
-    (void)has_sep;
+    /* No such file: the caller reports ENOENT. */
     return NULL;
 }
 
@@ -6665,7 +6677,10 @@ static bool owned_win_run_bounded_impl(const char* cmd, const char* const* argv,
     if (!cmdline) { rt_err = ENOMEM; goto done; }
     wcmdline = owned_win_widen(cmdline);
     if (!wcmdline) { rt_err = ENOMEM; goto done; }
-    wapp = owned_win_resolve_exe(cmd); /* NULL => PATH search from the cmdline */
+    wapp = owned_win_resolve_exe(cmd);
+    /* Never fall back to CreateProcessW's own search (it includes the current
+     * directory): an unresolved program is ENOENT. */
+    if (!wapp) { rt_err = ENOENT; goto done; }
 
     /* Inherit EXACTLY the three std handles. A bare bInheritHandles=TRUE hands
      * the child every inheritable handle in the process, so two concurrent

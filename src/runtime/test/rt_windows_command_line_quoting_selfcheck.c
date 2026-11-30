@@ -12,7 +12,13 @@
  *     holding & | < > ^ % ! " CR or LF is refused (NULL / EINVAL), never
  *     escaped, while a .exe target keeps such arguments as literal argv;
  *  3. a real .cmd child: a safe argument reaches it unchanged, and a hostile
- *     argument is refused by both spawn paths with no sentinel file created.
+ *     argument is refused by both spawn paths with no sentinel file created;
+ *  4. rt_process_run_inherit's spawn (win_run_inherit): a probe.bat planted
+ *     in the current directory is not resolved for a bare name, and on PATH
+ *     the gate sees the RESOLVED .bat (the old `_spawnvp` path searched cwd,
+ *     joined argv unquoted and ran `x&echo INJECTED`);
+ *  5. the owned spawns resolve a bare name over PATH only: an exe planted in
+ *     the current directory is ENOENT, a PATH program still runs.
  *
  * Build and run (clang only; links the core owned-process runtime, no Simple
  * runtime):
@@ -37,6 +43,7 @@
 
 #include "runtime.h"
 #include "platform/windows_command_line_private.h"
+#include "platform/windows_program_resolve_private.h"
 
 #include <errno.h>
 #include <stdint.h>
@@ -250,12 +257,113 @@ static void test_real_cmd_child(void) {
     RemoveDirectoryA(dir);
 }
 
+static void test_inherit_resolved_gate(void) {
+    char tmp[MAX_PATH], dir[MAX_PATH], probe[MAX_PATH], out_file[MAX_PATH], sentinel[MAX_PATH];
+    char old_cwd[MAX_PATH], hostile[MAX_PATH * 2];
+    DWORD tl = GetTempPathA(sizeof(tmp), tmp);
+    if (tl == 0 || tl >= sizeof(tmp) || !GetCurrentDirectoryA(sizeof(old_cwd), old_cwd)) {
+        check("inherit: temp/cwd", 0, NULL);
+        return;
+    }
+    snprintf(dir, sizeof(dir), "%srt_wininh_%lu_%lu", tmp, (unsigned long)GetCurrentProcessId(),
+             (unsigned long)GetTickCount());
+    check("inherit: private dir", CreateDirectoryA(dir, NULL) != 0, dir);
+    snprintf(probe, sizeof(probe), "%s\\probe.bat", dir);
+    snprintf(out_file, sizeof(out_file), "%s\\inh_out.txt", dir);
+    snprintf(sentinel, sizeof(sentinel), "%s\\INJECTED", dir);
+    check("inherit: write probe.bat",
+          write_text(probe, "@echo off\r\n>\"%~dp0inh_out.txt\" echo arg=[%~1]\r\n"), probe);
+    /* The reviewer's reproduction: _spawnvp joined this unquoted and cmd.exe
+     * ran the `echo INJECTED` half. */
+    snprintf(hostile, sizeof(hostile), "x&echo INJECTED> %s", sentinel);
+    const char* bad[1] = {hostile};
+    const char* safe[1] = {"hello world"};
+
+    /* (a) planted in cwd, not on PATH: a bare name must not resolve to it. */
+    SetCurrentDirectoryA(dir);
+    char* r0 = win_resolve_program("probe");
+    check("inherit: cwd-planted probe.bat not resolved", r0 == NULL, r0);
+    free(r0);
+    check("inherit: cwd-planted probe.bat with hostile arg not run", win_run_inherit("probe", bad, 1) == -1, NULL);
+    check("inherit: no INJECTED sentinel (cwd plant)", GetFileAttributesA(sentinel) == INVALID_FILE_ATTRIBUTES,
+          sentinel);
+
+    /* (b) on PATH: resolves to the .bat; hostile refused, safe arg runs. */
+    char* old_path = win_resolve_env(L"PATH");
+    size_t plen = strlen(dir) + 2 + (old_path ? strlen(old_path) : 0);
+    char* new_path = (char*)malloc(plen);
+    if (new_path) {
+        snprintf(new_path, plen, "%s;%s", dir, old_path ? old_path : "");
+        SetEnvironmentVariableA("PATH", new_path);
+    }
+    SetCurrentDirectoryA(old_cwd);
+    char* r1 = win_resolve_program("probe");
+    check("inherit: PATH probe resolves to probe.bat", r1 != NULL && _stricmp(r1, probe) == 0, r1 ? r1 : "NULL");
+    free(r1);
+    check("inherit: hostile arg to resolved .bat refused", win_run_inherit("probe", bad, 1) == -1, NULL);
+    check("inherit: no INJECTED sentinel (PATH)", GetFileAttributesA(sentinel) == INVALID_FILE_ATTRIBUTES, sentinel);
+    check("inherit: safe arg runs the resolved .bat", win_run_inherit("probe", safe, 1) == 0, NULL);
+    char got[256] = {0};
+    FILE* f = fopen(out_file, "rb");
+    if (f) {
+        size_t r = fread(got, 1, sizeof(got) - 1, f);
+        got[r] = '\0';
+        fclose(f);
+    }
+    check("inherit: .bat saw the arg unchanged", strstr(got, "arg=[hello world]") != NULL, got);
+    check("inherit: missing program is -1", win_run_inherit("simple_no_such_prog_p3", safe, 1) == -1, NULL);
+    SetEnvironmentVariableA("PATH", old_path);
+    free(new_path);
+    free(old_path);
+    DeleteFileA(out_file);
+    DeleteFileA(probe);
+    DeleteFileA(sentinel);
+    RemoveDirectoryA(dir);
+}
+
+/* owned_win_resolve_exe used to probe `cwd\name` and `cwd\name.exe` before
+ * anything else and then let CreateProcessW / SearchPathW search the current
+ * directory, so an exe planted next to the process shadowed a bare name. */
+static void test_owned_bare_name_skips_cwd(void) {
+    char tmp[MAX_PATH], dir[MAX_PATH], plant[MAX_PATH], sys_dir[MAX_PATH], donor[MAX_PATH], old_cwd[MAX_PATH];
+    DWORD tl = GetTempPathA(sizeof(tmp), tmp);
+    UINT sl = GetSystemDirectoryA(sys_dir, sizeof(sys_dir));
+    if (tl == 0 || tl >= sizeof(tmp) || sl == 0 || sl >= sizeof(sys_dir) ||
+        !GetCurrentDirectoryA(sizeof(old_cwd), old_cwd)) {
+        check("owned: temp/system/cwd", 0, NULL);
+        return;
+    }
+    snprintf(dir, sizeof(dir), "%srt_winown_%lu_%lu", tmp, (unsigned long)GetCurrentProcessId(),
+             (unsigned long)GetTickCount());
+    CreateDirectoryA(dir, NULL);
+    snprintf(donor, sizeof(donor), "%s\\hostname.exe", sys_dir);
+    snprintf(plant, sizeof(plant), "%s\\rtplant_p3.exe", dir);
+    check("owned: plant an exe in the new cwd", CopyFileA(donor, plant, FALSE) != 0, plant);
+    SetCurrentDirectoryA(dir);
+    char out[4096];
+    char err[4096];
+    RtOwnedProcessReceipt rec;
+    const char* argv_plant[2] = {"rtplant_p3", NULL};
+    bool ok = rt_process_run_owned_bounded("rtplant_p3", argv_plant, 20000, sizeof(out) - 1, out, sizeof(out),
+                                           err, sizeof(err), &rec);
+    check("owned: cwd-planted bare name is ENOENT, not run", !ok && rec.runtime_error == ENOENT, out);
+    const char* argv_cmd[4] = {"cmd", "/c", "echo pathok", NULL};
+    ok = rt_process_run_owned_bounded("cmd", argv_cmd, 20000, sizeof(out) - 1, out, sizeof(out), err,
+                                      sizeof(err), &rec);
+    check("owned: bare PATH name still resolves", ok && rec.exit_code == 0 && strstr(out, "pathok") != NULL, err);
+    SetCurrentDirectoryA(old_cwd);
+    DeleteFileA(plant);
+    RemoveDirectoryA(dir);
+}
+
 int main(void) {
     printf("rt_windows_command_line_quoting_selfcheck\n");
     test_quoting_roundtrip();
     test_batch_detection();
     test_batch_refusal();
     test_real_cmd_child();
+    test_inherit_resolved_gate();
+    test_owned_bare_name_skips_cwd();
     if (failures == 0) {
         printf("PASS: %d check(s), 0 failure(s)\n", checks);
         return 0;
