@@ -165,28 +165,18 @@ impl JsInterpreter:
             JsExpression.Delete(del_expr):
                 return self._nest_out(self.eval_delete(del_expr, env), 2)
             JsExpression.InstanceOf(left, right):
-                # Simplified instanceof: checks if right is a constructor function
                 val lv = self.eval_expression(left, env)?
                 val rv = self.eval_expression(right, env)?
-                # Basic: check if left is an object
-                match lv:
-                    JsValue.Object(id):
-                        return self._nest_out(Ok(JsValue.Boolean(v: true)), 2)
-                    _:
-                        return self._nest_out(Ok(JsValue.Boolean(v: false)), 2)
+                return self._nest_out(Ok(JsValue.Boolean(v: self._js_instance_of(lv, rv, right))), 2)
             JsExpression.InExpr(left, right):
                 val key = self.eval_expression(left, env)?
                 val obj = self.eval_expression(right, env)?
                 val key_str = js_to_string(key)
                 match obj:
                     JsValue.Object(id):
-                        match self.get_object_property(id, key_str):
-                            JsValue.Undefined: return self._nest_out(Ok(JsValue.Boolean(v: false)), 2)
-                            _: return self._nest_out(Ok(JsValue.Boolean(v: true)), 2)
+                        return self._nest_out(Ok(JsValue.Boolean(v: self._js_has_property(id, key_str))), 2)
                     JsValue.Array(id):
-                        match self.get_object_property(id, key_str):
-                            JsValue.Undefined: return self._nest_out(Ok(JsValue.Boolean(v: false)), 2)
-                            _: return self._nest_out(Ok(JsValue.Boolean(v: true)), 2)
+                        return self._nest_out(Ok(JsValue.Boolean(v: self._js_has_property(id, key_str))), 2)
                     _:
                         return self._nest_out(Ok(JsValue.Boolean(v: false)), 2)
             JsExpression.NewExpr(callee, args):
@@ -211,6 +201,54 @@ impl JsInterpreter:
                 return self._nest_out(Ok(JsValue.Undefined), 2)
             JsExpression.ArrayPattern(elements):
                 return self._nest_out(Ok(JsValue.Undefined), 2)
+
+    # `key in obj`: an own slot (even one holding undefined), a computed
+    # property (array `length`), or a slot on the `__proto__` chain.
+    me _js_has_property(obj_id: i64, key: text) -> bool:
+        var current_id = obj_id
+        var depth = 0
+        while current_id >= 0 and depth < 64:
+            if self.object_store.find_prop_slot(current_id, key) >= 0:
+                return true
+            match self.get_object_property(current_id, key):
+                JsValue.Undefined: pass_dn
+                _: return true
+            val proto_id = _get_obj_id(self.get_object_property(current_id, "__proto__"))
+            if proto_id == current_id:
+                return false
+            current_id = proto_id
+            depth = depth + 1
+        false
+
+    # `value instanceof ctor`. A class constructor is checked against the
+    # value's `__proto__` chain. Built-in constructors are identified by name,
+    # like the rest of this interpreter: Array, Object, Function. Plain
+    # function constructors and Error subclasses carry no prototype link yet,
+    # so they answer false.
+    me _js_instance_of(value: JsValue, ctor: JsValue, ctor_expr: JsExpression) -> bool:
+        val ctor_fn_id = _get_fn_id(ctor)
+        val proto_id = if ctor_fn_id >= 0: self._find_class_proto(ctor_fn_id) else: -1
+        if proto_id >= 0:
+            var current_id = if _get_fn_id(value) >= 0: -1 else: _get_obj_id(value)
+            var depth = 0
+            while current_id >= 0 and depth < 64:
+                val next_id = _get_obj_id(self.get_object_property(current_id, "__proto__"))
+                if next_id == proto_id:
+                    return true
+                if next_id == current_id:
+                    return false
+                current_id = next_id
+                depth = depth + 1
+            return false
+        match ctor_expr:
+            JsExpression.Identifier(name):
+                match value:
+                    JsValue.Array(_): return name == "Array" or name == "Object"
+                    JsValue.Object(_): return name == "Object"
+                    JsValue.Function(_): return name == "Function" or name == "Object"
+                    _: return false
+            _:
+                return false
 
     # new operator: new Foo(args)
     me eval_new(callee: JsExpression, args: [JsExpression], env: i64) -> JsBrowserResult<JsValue>:
