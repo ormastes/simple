@@ -216,3 +216,92 @@ which import `thread_spawn2` and similar names on purpose). They need an explici
 census can never reach 0. The six `test/feature/usage/llvm_backend*_spec.spl` files all import
 `LlvmIRBuilder__create` and `MirToLlvm` from `compiler.backend.llvm_ir_builder`, which has drifted
 (`MirToLlvm` now lives in `70.backend/backend/_MirToLlvm/`). One spec-API repair would clear all six.
+
+---
+
+## Addendum 2026-12-01 (p3-v1, `work/p3-v1-20261201`): census 55 -> 31, default NOT flipped
+
+**Method.** Same loader and seed as p3-y3 (`simple-local-20261127l.exe`, interpret `run`, 120 s
+per file, warnings attributed to their `imported from` file). The denominator is the 55 importer
+files left by p3-y3. Warn mode reports only the first bad name in each `use`, so every touched
+group was checked name by name against its target module.
+
+**Cleared: 24 importer files.**
+- **llvm_backend\* drift (6 specs).** `LlvmIRBuilder__create` and `MirToLlvm__create` were never
+  exported. The specs now call the static `LlvmIRBuilder.create` and `MirToLlvm.create`, and
+  import `MirToLlvm` from `compiler.backend.mir_to_llvm` and `LlvmPass`/`passes_for_level` from
+  `compiler.backend.llvm_passes`. `nil` became `None`.
+  - Verified: all 6 give `outcome=OK` under `SIMPLE_STRICT_USE=1`.
+  - Caveat: the example bodies are gated on `test_env_llvm_available()` and were skipped on
+    this host, so the rewritten call sites did not execute.
+- **Repointed to the module that defines the name:**
+  - `CNvmeBlockAdapter` -> `os.services.vfs.c_nvme_block_adapter`
+  - `g_c_adapter` -> `os.services.vfs.vfs_boot_state` (`boot_fs`)
+  - `FsOp` -> `lib.common.win_fs.fs_encoder`
+  - `ModulePath` -> `compiler.module_resolver.types`
+  - `text_to_bytes` -> `common.text_bytes`
+  - `ProjectDetector` -> `tooling.core.project_detector`
+  - `run_llm_dashboard` -> `app.cli._CliMain.args_and_os_commands`
+  - `test_db_validation` -> the `app.test_runner_new` owner modules
+  - x86_64 console `serial_println` -> `serial_writeln` (same write-plus-newline)
+  - `engine2d_font_owner_current` -> `engine2d_font_owner_has`, its replacement in 35197198ca9
+- **Unused names deleted:**
+  - `ProcessId` (`os/desktop/shell`)
+  - `ProjectContext` (tooling `discovery`)
+  - `before_all` (`backend_screenshot_compare_spec`)
+  - 4 never-provided names in `qemu_runner_spec`
+  - 8 unused `process_*` names (`nogc_sync_mut` JS `interpreter_native`)
+- **Restored:** `ArmSimdGate`/`RiscvSimdGate` and their 6 functions in `x86_64_simd.spl`. They were
+  dropped by fa47be65946 while `simd_parity_spec` still tests them.
+- **Missing implementation:** `test_db_migrate` and `test_db_perf` called `test_database_load`,
+  which never existed. They now use the `TestDatabase.load()` Result and `db.tests.len()`.
+- **Already clean at tip, no edit:** `syscall_dispatch_spec` (`expect_eq` no longer imported).
+
+**Remaining: 31 importer files.** None has a same-semantics name to repoint to.
+- **Misuse fixtures (4), `test/fixtures/concurrency_api_misuse/*number_suffix_alias*`.** These are
+  never loaded. Their consumer `concurrency_api_misuse_spec` runs `simple check`, a text lint
+  (`app/check/concurrency_lint.spl`), and expects `E-PAR-002`. The loader has no per-file allow
+  marker; the only baseline it has is the private-import one. A strict-mode load error is the
+  correct result for these files, so they should be excluded from the census denominator, not
+  exempted in the loader. No code change.
+- **Owner call (3):**
+  - `test/01_unit/os/__tmp_adapter_probe{,_spec}.spl` are stale probes.
+  - `test/fixtures/native_mir_local_projection/main.spl` is an orphan fixture. Nothing runs it,
+    and its `mir_function_local_type` was reverted in ed26f0f0159.
+- **CSS/browser, postponed by lane policy (6):**
+  - `css_spec` (`expand_flex_flow`)
+  - `text_metrics_spec` (`browser_serif_font_candidates`)
+  - `navigator_api_spec`
+  - `animations_wpt_spec` and `wpt_scorecard_spec` (`interpolate_keyframes`)
+  - `os/hosted/hosted_entry` (`apply_host_wm_css_theme_override`)
+- **Removed or rewound implementation (7):**
+  - `hosted_apps/{file_manager,hello_world}_client`: `*_remote_main` was deleted with the old app
+    files in 4cf561567fe.
+  - `os/services/audio/audio_service`: `hda_controller.spl` was rewound by the stale snapshot
+    e274cd33719 (`hda_output_stream_id_at`, `hda_ack_irq_at`, `hda_stop_stream_at` and the MMIO
+    controller), so the restore needs an x86 HDA review.
+  - `property_tree_spec`: `PropertyTrees` was removed in 2cca0bc59c4 and the node shapes changed.
+  - `proton_runtime_subsystems_spec` and `proton_session_spec`: the API was removed in
+    2cca0bc59c4.
+  - `test_result_wrapper_authored_count_spec`: `count_authored_examples` and the
+    authored/executed guard were removed in e6fa51c872e. Restoring the guard would panic on
+    env-gated specs, so this needs an owner decision: delete the spec or redesign the guard.
+- **TLS hybrid (2), `x25519mlkem768_{web_browser_integration,acceleration}_spec`:**
+  `GROUP_X25519_MLKEM768` and `build_client_hello_bytes_with_x25519_mlkem768` were removed from
+  `os/tls13/handshake13.spl` by the release transplant 88aac2ffe28, so a crypto-owner restore is
+  needed.
+- **Never implemented (9):**
+  - `app/dev/shb_emit` (`parse_extract_write_shb`)
+  - `os/compositor/qemu_capture` (`qemu_render_ack_write_line`)
+  - `platform_measurement_observer` (`current_executable_path`, `monotonic_clock_identity`)
+  - `gc_async_mut` JS `interpreter_native` (`process_nextTick`, `_simple_fetch_*`: diverged copy
+    of the `nogc_sync_mut` engine)
+  - `capability_policy_spec`: the string-capability API (`default_deny_policy`,
+    `grant_capability`, ...) does not match `common.ui.capability_policy`.
+  - `t32_types_spec` (`T32_ERR_*`, `t32_error_message`, `T32_STATE_*`)
+  - `helpers_text_cache_spec` (`TextBlitCache`)
+  - `k26_soc_top_vexriscv_spec` (`generate_k26_soc_top_vexriscv`)
+  - `shell_script_spec` (`ShellExpander`)
+
+Lower bound: `backend_screenshot_compare_spec` timed out at 120 s in the census. Its strict `test`
+run is listed in the verification log line of the shard.
