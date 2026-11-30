@@ -2,10 +2,13 @@
 use app.pkg.archive.{PackageArchiveLimits}
 use app.pkg.archive_activation.{ActivatedPackageGeneration, PACKAGE_ACTIVE_POINTER, activate_package_generation}
 use app.pkg.archive_active_state.{ActivePackageGeneration, active_package_matches_plan, read_active_package_generation}
+use app.pkg.archive_generation.{prepare_package_generation}
 use app.pkg.archive_host.{PackageArchiveHost, require_package_variant_host}
 use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.pkg.archive_selection.{PackageArchiveSelection}
-use app.pkg.archive_stage.{stage_registry_install_plan}
+use app.pkg.archive_stage.{StagedPackageArchive, stage_registry_install_plan}
+use app.pkg.registry_graph_activation.{PreparedRegistryGraphNode, activate_registry_graph, read_registry_graph_active_digest, registry_graph_is_active}
+use app.pkg.registry_graph_plan.{PackageRegistryGraphInstallPlan}
 use app.pkg.registry_install.{PackageRegistryInstallPlan}
 use app.pkg.registry_offline.{require_registry_snapshot_directory, read_offline_registry_archive}
 use app.pkg.registry_policy.{PackageInstallPolicyContext, require_registry_install_policy}
@@ -41,12 +44,7 @@ fn _apply_registry_install_plan(plan: PackageRegistryInstallPlan,
         snapshot_directory: text?) -> Result<RegistryPackageInstallResult, text>:
     _require_registry_apply_preflight(plan, host, time_now_unix_micros() / 1000000)?
     val policy = plan.policy_context.policy
-    val key = package_bytes_sha256(text_to_bytes_linear(_registry_generation_slot(plan.selection)))?
-    val location = _resolve_package_storage_schema(key, "registry-generations-v1")?
-    val parent = location.path.value
-    if not dir_is_real_no_follow(parent):
-        if not dir_create_all(parent) or not dir_is_real_no_follow(parent):
-            return Err("Cannot create an owned registry generation directory")
+    val parent = _registry_generation_parent(plan.selection, "registry-generations-v1")?
     var previous_digest: text? = None
     if file_exists(parent + "/" + PACKAGE_ACTIVE_POINTER):
         val identity = plan.selection.identity
@@ -55,16 +53,54 @@ fn _apply_registry_install_plan(plan: PackageRegistryInstallPlan,
             require_current_registry_snapshot(policy.registry, policy.generation, policy.revision, policy.snapshot_sha256)?
             return Ok(RegistryPackageInstallResult.AlreadyActive(active))
         previous_digest = Some(active.pointer_sha256)
+    val stage = _stage_registry_install_selection(plan, host, limits, timeout_ms, snapshot_directory, parent)?
+    val activated = activate_package_generation(stage, plan, parent, previous_digest)?
+    Ok(RegistryPackageInstallResult.Activated(activated))
+
+fn _apply_registry_graph_plan(plan: PackageRegistryGraphInstallPlan, host: PackageArchiveHost,
+        limits: PackageArchiveLimits, timeout_ms: i64, snapshot_directory: text?) -> Result<text, text>:
+    val parent = _registry_generation_parent(plan.root.selection, "registry-generations-v1")?
+    val previous = read_registry_graph_active_digest(parent)?
+    _require_registry_graph_preflight(plan, host)?
+    if registry_graph_is_active(plan.graph, plan.root, parent)?:
+        _require_registry_graph_preflight(plan, host)?
+        return Ok("already_active")
+    var prepared: [PreparedRegistryGraphNode] = []
+    for node in plan.nodes:
+        val node_parent = _registry_generation_parent(node.selection, "registry-generations-v1")?
+        val stage = _stage_registry_install_selection(node, host, limits, timeout_ms, snapshot_directory, node_parent)?
+        val generation = prepare_package_generation(stage, node, time_now_unix_micros() / 1000000, node_parent)?
+        prepared.push(PreparedRegistryGraphNode(plan: node, prepared: generation, owned_parent: node_parent))
+    activate_registry_graph(plan.graph, plan.root, prepared, parent, previous)?
+    Ok("activated")
+
+fn _require_registry_graph_preflight(plan: PackageRegistryGraphInstallPlan, host: PackageArchiveHost) -> Result<(), text>:
+    val now = time_now_unix_micros() / 1000000
+    for node in plan.nodes:
+        _require_registry_apply_preflight(node, host, now)?
+    val policy = plan.root.policy_context.policy
+    require_current_registry_snapshot(policy.registry, policy.generation, policy.revision, policy.snapshot_sha256)
+
+fn _registry_generation_parent(selection: PackageArchiveSelection, schema: text) -> Result<text, text>:
+    val key = package_bytes_sha256(text_to_bytes_linear(_registry_generation_slot(selection)))?
+    val location = _resolve_package_storage_schema(key, schema)?
+    val parent = location.path.value
+    if not dir_is_real_no_follow(parent):
+        if not dir_create_all(parent) or not dir_is_real_no_follow(parent):
+            return Err("Cannot create an owned registry generation directory")
+    Ok(parent)
+
+fn _stage_registry_install_selection(plan: PackageRegistryInstallPlan, host: PackageArchiveHost,
+        limits: PackageArchiveLimits, timeout_ms: i64, snapshot_directory: text?, parent: text) -> Result<StagedPackageArchive, text>:
     if plan.selection.artifact.length > limits.compressed_bytes:
         return Err("Selected archive exceeds the package compressed-size limit")
     _require_registry_apply_preflight(plan, host, time_now_unix_micros() / 1000000)?
+    val policy = plan.policy_context.policy
     require_current_registry_snapshot(policy.registry, policy.generation, policy.revision, policy.snapshot_sha256)?
     val bytes = match snapshot_directory:
         case Some(root): read_offline_registry_archive(root, plan.selection, limits.compressed_bytes)?
         case None: _download_registry_install_archive(plan, timeout_ms)?
-    val stage = stage_registry_install_plan(bytes, plan, limits, host, time_now_unix_micros() / 1000000, parent)?
-    val activated = activate_package_generation(stage, plan, parent, previous_digest)?
-    Ok(RegistryPackageInstallResult.Activated(activated))
+    stage_registry_install_plan(bytes, plan, limits, host, time_now_unix_micros() / 1000000, parent)
 
 fn _download_registry_install_archive(plan: PackageRegistryInstallPlan, timeout_ms: i64) -> Result<[u8], text>:
     val endpoint = package_release_archive_endpoint(plan.policy_context.release, plan.selection)?
