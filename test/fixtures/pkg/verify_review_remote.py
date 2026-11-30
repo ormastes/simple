@@ -86,6 +86,8 @@ print(json.dumps(value))
         report = json.loads(child.stdout)
         if mode == "":
             assert report["status"] == "review_inputs_valid" and report["remote_metadata_matched"] is True
+            assert report["github_owner_id"] == repository["owner"]["id"]
+            assert report["github_repository_id"] == repository["id"]
             assert report["release_id"] == release["id"] and report["asset_id"] > 0
             assert report["publisher_authorship_verified"] is False
             assert "downloaded_archive_and_sidecar_exact_bytes" in report["evidence_needed"]

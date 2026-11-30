@@ -295,7 +295,8 @@ the approved repository's stable owner and repository IDs. The selected ledger
 path supplies local review authority and must come from the reviewed revision.
 
 A successful `review_inputs_valid` report includes the request and package
-identity and lists the outstanding publication evidence. Publisher authorship,
+identity, the observed `github_owner_id` and `github_repository_id`, and the
+outstanding publication evidence. Publisher authorship,
 archive qualification, moderation, and admission require their own evidence.
 The command performs a bounded repository GET and leaves the reviewed inputs
 and GitHub state intact.

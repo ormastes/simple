@@ -49,6 +49,8 @@ print(json.dumps({"id":1477678732,"owner":{"id":9 if os.environ.get("REVIEW_MOCK
         report = json.loads(child.stdout)
         if success:
             assert report["status"] == "review_inputs_valid"
+            assert report["github_owner_id"] == 2378857
+            assert report["github_repository_id"] == 1477678732
             assert report["publisher_authorship_verified"] is False
             assert report["evidence_needed"]
         else:
