@@ -264,6 +264,12 @@ host/CPU/libc/minimum-platform/profile, compatibility epochs, source commit,
 candidate attempt and producer compiler digest. Never publish placeholder values.
 External trusted records carry archive SHA-256 and length; inner integrity tables
 hash entries, avoiding an impossible self-containing whole-archive digest.
+`metadata/integrity.sdn` is the second member. Its `simple-package-integrity/1`
+schema has a `files` mapping from each exact payload path to its lowercase
+SHA-256 hex digest. The mapping excludes the two metadata members and must match
+the payload's exact path set. The regular-file profile currently limits that
+mapping to 8,192 entries and the SDN document to 4 MiB. Staging checks every
+digest before creating the private directory.
 
 Implement byte-oriented USTAR and a specified bounded PAX subset; unsupported
 records fail. Reuse pure Simple incremental gzip/DEFLATE and SHA-256 candidates

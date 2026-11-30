@@ -2,10 +2,10 @@
 # digest obtained from trusted metadata before the bytes are decompressed.
 use std.common.archive.ustar.{UstarFile, ustar_read, ustar_write}
 use std.common.compress.gzip.{gzip_compress}
-use std.common.crypto.sha256.{sha256_stream_v1_new}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.nogc_sync_mut.compression.gzip.decompress.{gzip_decompress_single_bounded}
 use app.pkg.archive_paths.{validate_package_archive_paths}
+use app.pkg.archive_integrity.{package_bytes_sha256, package_members_with_integrity}
 
 pub struct PackageArchiveLimits:
     compressed_bytes: i64
@@ -25,7 +25,11 @@ pub fn encode_package_archive(files: [UstarFile], limits: PackageArchiveLimits) 
     validate_package_archive_paths(files)?
     if limits.compressed_bytes < 18:
         return Err("Invalid package compressed size limit")
-    val tar = ustar_write(files, limits.expanded_bytes)?
+    if files.len() >= limits.files:
+        return Err("Package archive member limit must include generated integrity metadata")
+    val canonical_files = package_members_with_integrity(files)?
+    validate_package_archive_paths(canonical_files)?
+    val tar = ustar_write(canonical_files, limits.expanded_bytes)?
     val compressed = gzip_compress(tar)
     if compressed.len() < 18 or compressed.len() > limits.compressed_bytes:
         return Err("Package compressed size limit exceeded or gzip encoding failed")
@@ -47,11 +51,8 @@ pub fn decode_verified_package_archive(data: [u8], expected_sha256: text, limits
     check_package_archive_limits(data, limits)?
     if not sha256_lower_hex_valid(expected_sha256):
         return Err("Package archive requires a trusted lowercase SHA-256 digest")
-    var hash = sha256_stream_v1_new()
-    if not hash.update(data):
-        return Err("Cannot hash exact package archive bytes")
-    val digest = hash.finish_hex() ?? ""
-    if digest == "" or digest != expected_sha256:
+    val digest = package_bytes_sha256(data)?
+    if digest != expected_sha256:
         return Err("Package archive SHA-256 mismatch")
     _decode_package_archive(data, limits)
 

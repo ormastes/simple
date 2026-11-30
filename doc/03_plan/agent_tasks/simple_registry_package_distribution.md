@@ -108,7 +108,7 @@ pre-I/O unsafe-path refusal case. The rc.71 provider first returned a nil
 platform name. With the nil guard in place, it refused the known fixture
 parent at the real-directory check, leaving valid writes unverified. Logs
 use `package-stage-` and `package-stage-platform-`. Full Unicode host alias
-handling, mode application, payload integrity checks, and activation remain open.
+handling, mode application, and activation remain open.
 
 Staging now requires the first member to be `metadata/package.sdn` and checks
 its package schema, registry, name, version, kind, and archive profile against
@@ -122,6 +122,12 @@ nil. The HIR interpreter source now adapts this ABI for the SDN conversion
 owners and has regression specs for exact multibyte output and an out-of-range
 integer. Those cases and parser-backed success and duplicate-key refusal need
 a rebuilt producer for execution evidence.
+
+The writer now generates `metadata/integrity.sdn` from the payload, and staging
+requires the exact same member set and per-file SHA-256 digests before writing
+files. `package_archive_integrity_probe.spl` passed metadata order, coverage,
+and digest spelling checks on rc.71. Canonical SDN round trip, per-file hash
+verification, and full archive encoding still need producer evidence.
 PACK-01 through PACK-04 stay pending.
 
 ## Ordered packages and completion evidence
