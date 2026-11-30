@@ -1196,14 +1196,31 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
         # author rules, or non-leaf descendants; skip selector matching, 4x writing-mode/
         # display/overflow probing, WM material scanning, and 75-field inherit digests.
         val is_text_node = nd.tag == "#text"
-        # `unicode-bidi` is not inherited, but a #text run IS the content of
-        # its parent's inline box, so an override there (`<bdo>`,
-        # `bidi-override`, `isolate-override`) reorders this run. Painters read
-        # the run's own style, so carry the parent's override onto it.
+        # `unicode-bidi` is not inherited, but a #text run IS content of the
+        # inline boxes around it, so an override on the nearest one that has
+        # one (`<bdo>`, `bidi-override`, `isolate-override`) reorders this
+        # run: Chrome paints `<bdo dir=rtl>ab<b>cd</b>ef</bdo>` as `fedcba`.
+        # Painters read the run's own style, so carry that override onto it.
+        # The walk goes up through plain inline boxes (`unicode-bidi: normal`,
+        # same direction as the run); any other `unicode-bidi`, a direction
+        # change, a non-inline box, or an isolate the HTML UA sheet makes
+        # (`<bdi>`, any element with a `dir` attribute: Chrome keeps
+        # `<bdo dir=rtl>ab<span dir=rtl>mi</span>ef</bdo>` as `femiba`) ends
+        # it. Ancestors' styles are final: styles are built in preorder.
         if is_text_node and nd.parent >= 0:
-            val parent_bidi = styles[nd.parent].unicode_bidi
-            if parent_bidi == "bidi-override" or parent_bidi == "isolate-override":
-                st.unicode_bidi = parent_bidi
+            val run_dir_rtl = styles[nd.parent].direction_rtl
+            var bidi_p = nd.parent
+            while bidi_p >= 0:  # cpu-lane-loop-ok: walks ONE #text run's inline ancestor chain; bound is the tree depth
+                val bidi_ub = styles[bidi_p].unicode_bidi
+                if styles[bidi_p].direction_rtl != run_dir_rtl:
+                    bidi_p = -1
+                elif bidi_ub == "bidi-override" or bidi_ub == "isolate-override":
+                    st.unicode_bidi = bidi_ub
+                    bidi_p = -1
+                elif bidi_ub != "normal" or styles[bidi_p].display != "inline" or nodes[bidi_p].tag == "bdi" or attr_present(nodes[bidi_p].attrs_raw, "dir"):
+                    bidi_p = -1
+                else:
+                    bidi_p = nodes[bidi_p].parent
         var empty_cells_hide = false
         var combined_decls = ""
         var combined_important_decls = ""
