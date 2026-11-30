@@ -806,6 +806,17 @@ official greeting request. A changed owner ID was rejected and the request
 digest stayed fixed. Remote artifact verification, qualification, moderation,
 admission and snapshot signing remain separate gates.
 
+The native Windows CLI from diagnostic overlay `8e665a01fdc` (binary SHA-256
+`ddaad60062c1a8ff9462a81e193b76bcdc5ce2fced31050fae16d1196f27ad4f`)
+prepared a submission for the exact 17,833,143-byte streamed archive
+`83b567f4b944e5a9f284daa7e43c635a42639961385149fb01be86fd9c931f7f`.
+It verified the retained file and the packer's LF-terminated descriptor and
+wrote request `0722f0046dc1735763cfa06cb3c168ba160ff5f340ec93f659c6bc4b89f04a41`.
+A scoped Windows GitHub mock verified the immutable annotated-tag match, one
+repository GET, and refusal of mutable releases, drafts, mismatched asset
+digests, and moved tags. That fixture supplies provider metadata. Hosted
+release bytes still require separate verification.
+
 ## SimpleOS credential compatibility
 
 The legacy SimpleOS registry compares complete records from its existing

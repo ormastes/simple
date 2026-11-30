@@ -60,5 +60,6 @@ The public GitHub redirect provider likewise retains its separate runtime gate.
 
 Focused SSpec covers role preservation, exact records, sidecar identity/host/
 phase/ABI/epoch/digest/length refusals and persisted-LF hashing. The standalone
-diagnostic covers checksum/profile guards. Both are authored and unrun per this
-lane's no-build constraint; no Windows release qualification PASS is claimed.
+diagnostic covers checksum/profile guards. The RC.71 interpreter stopped before
+those assertions with `E-SFFI-MUTEX-001` because `rt_mutex_new` returned no
+handle. Native execution and Windows release qualification are pending.

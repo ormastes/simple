@@ -51,9 +51,10 @@ Authored cases compare real small-file buffered/streamed reports, produce a
 17 MiB payload directly to disk with the existing streaming package writer,
 exercise the actual CLI selection, reject rebound malformed gzip, payload hash
 failure, target mismatch, ambiguous archive bindings and dependency mismatch.
-A Linux-only retained-handle mutation case covers revision drift. These tests
-are authored, not execution receipts; native and platform qualification is
-still required. No heavy build is performed by this implementation lane.
+A Linux-only retained-handle mutation case covers revision drift. The native
+Windows CLI built from `8e665a01fdc` prepared a request from a 17,833,143-byte
+archive produced by the streaming packer. The broader SSpec and Linux mutation
+cases still require runtime evidence.
 
 Real pack compatibility: descriptors emitted by `pack_package_archive` contain
 one terminal LF. The new positive fixtures include those exact bytes, and one

@@ -314,7 +314,8 @@ A matched report includes `remote_metadata_matched`, the release and asset
 IDs, and the approved commit. Archive and sidecar byte verification, runtime
 qualification, moderation, and admission remain required. The controlled
 mock fixture checks accepted metadata and refuses mutable releases, drafts,
-wrong digests and moved tags. Native fixture execution is pending.
+wrong digests and moved tags. This fixture passed with the native Windows
+client and scoped mock launcher. Live release-asset verification is pending.
 
 The RC.71 interpreter SSpec run stopped in `test_db_lane_main.spl` before
 executing the assertions, with `invalid operands for <=`. The native mock
