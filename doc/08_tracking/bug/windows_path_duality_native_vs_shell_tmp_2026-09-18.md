@@ -272,3 +272,16 @@ src/app/watch/watcher_daemon.spl
 - Not done: the seed runtime (`interpreter_extern/file_io.rs`, `runtime/src/value/sffi/file_io`)
   has no central path normaliser, so raw `rt_file_*` calls with `/tmp/x` still
   resolve against the drive root. Status stays OPEN.
+
+## 2026-12-01 — per-site check of the 6 remaining `/tmp` files
+
+| site | verdict |
+|---|---|
+| `ui.cli/socket_client.spl` | **split, fixed** — `socket_server.spl:127` writes the discovery file via mapped `io_runtime.file_write` (`%TEMP%`), the client read it via raw `rt_file_exists`/`rt_file_read_text` (drive root). Client now uses `io_runtime.file_exists`/`file_read`. |
+| `editor/lsp_activate_smoke.spl` | **split, fixed** — raw `rt_file_write_text`, while `EditSession.open_file` reads via `document.spl` -> `io_runtime.file_read`. Now writes via `io_runtime.file_write`. |
+| `simpleos_tool/focused_pipeline.spl` | not affected — runs inside SimpleOS (`simpleos_current_cs` gate), not on a Windows host. |
+| `test_runner_new/test_runner_client.spl:357` | not affected — single writer (mapped `file_write`) of a log, no raw reader. |
+| `test_runner_new/test_runner_single.spl:1598` | not affected — `/tmp` is the last fallback after `TMPDIR`/`TMP`/`TEMP`, which Windows always sets. |
+| `vm/qemu_manager.spl` | consistent — QEMU (native) writes `-pidfile /tmp/...` and the manager reads it with raw `rt_file_*`: both drive-root. Mapping only the reader would split it. |
+
+Status stays OPEN: the seed runtime has no central path normaliser for raw `rt_file_*`.
