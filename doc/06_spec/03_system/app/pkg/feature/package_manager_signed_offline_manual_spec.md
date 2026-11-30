@@ -1,10 +1,12 @@
 # Install and repeat an exact signed offline package
 
-**Status: Windows native scenario executed with one failure.** The generated
-SSpec executable ran the scenario against the earlier `ef186e22ae7` package
-client. A deeply nested Windows store exposed a staging path failure before
-activation. The native completion receipt reported exit 1. The long-path
-fix requires a new package client run of the same scenario.
+**Status: Windows package activation and no-op verified independently.** The
+compiled scenario activated the signed package with the `515ecb333b3` client.
+Its recursive lookup failed to find the committed receipt on the long path.
+A separate direct check confirmed the exact installed bytes and that a second
+install preserved the bytes and modification time of the 288-character
+`active.sdn` path. The scenario now lists the one generation slot and uses
+root-relative reads. The updated scenario still requires a native run.
 
 Scenario source
 [`package_manager_signed_offline_manual_spec.spl`](../../../../../../test/03_system/app/pkg/feature/package_manager_signed_offline_manual_spec.spl).

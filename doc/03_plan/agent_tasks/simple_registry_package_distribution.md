@@ -598,6 +598,20 @@ This run exercised the compiled adapter directly on Windows. Full CLI dispatch,
 POSIX view updates, and the generated SSpec runner require separate execution
 coverage.
 
+## Windows package CLI and long-path activation evidence
+
+The native package client built from `515ecb333b3` had SHA-256
+`822a11ca64c69f9a4e7e168583472760a952b6111394e3ae11bf880591946a54`.
+`test/fixtures/pkg/verify_legacy_install.py --package-cli` verified JSON dry-run
+counts, missing frozen lock and duplicate alias refusals before writes, and
+actual installation of the regular and dev Git payloads. The signed-offline
+scenario activated the package in its nested Windows store. A separate direct
+repeat returned `already_active` and retained the exact publisher payload,
+`active.sdn` bytes, and modification time on a 288-character pointer path.
+The first scenario run had revealed rejection of the extended-length staging
+path. Its subsequent run reached activation and then failed its recursive
+receipt lookup. The updated manual uses direct slot listing and rooted reads.
+
 ## Rollout and bounded verification
 
 1. Local controlled registry: real verified package install and pure algorithms.
