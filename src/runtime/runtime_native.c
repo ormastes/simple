@@ -12398,10 +12398,18 @@ static inline size_t enum_intern_slot(int32_t enum_id, int32_t discriminant, int
     return (size_t)h & (RT_ENUM_INTERN_INDEX_SLOTS - 1);
 }
 
+#if defined(RT_ENUM_INTERN_PROBE_COUNTER)
+/* Selfcheck only: index slots visited by enum_intern_find. */
+static _Atomic uint64_t enum_intern_probe_count = 0;
+#endif
+
 /* The interned object for the key, or 0. */
 static int64_t enum_intern_find(int32_t enum_id, int32_t discriminant, int64_t payload) {
     size_t i = enum_intern_slot(enum_id, discriminant, payload);
     for (;;) {
+#if defined(RT_ENUM_INTERN_PROBE_COUNTER)
+        atomic_fetch_add_explicit(&enum_intern_probe_count, 1, memory_order_relaxed);
+#endif
         uint16_t n = atomic_load_explicit(&rt_enum_intern_index[i], memory_order_acquire);
         if (n == 0) return 0;
         const RtEnumInternEntry* e = &rt_enum_intern_table[n - 1];
