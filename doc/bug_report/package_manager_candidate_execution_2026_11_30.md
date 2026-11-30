@@ -615,3 +615,29 @@ those tools, the same client reaches the clone and fails while creating
 the dependency view. The earlier exact-lock diagnostic also failed in a
 deep fixture directory with Git's filename-length error. Portable view
 materialization and bounded cache key paths remain required.
+
+## Windows Git dependency views and bounded cache identity
+
+Source `5941f332e312788c37d82fb7ce992962cf973e6b` built a native
+Windows client with SHA-256
+`f6916a41ff3a50afeabe3923dd244ee9d2390805e4e431684e2f3342a02faea0`.
+The regression fixture used Git for Windows without its POSIX tools on
+PATH. A publisher directory that would exceed the old expanded cache path
+limit produced a 64-character cache key. The fixture independently
+calculated its exact SHA-256 key from the source URL and locked reference.
+
+A first standalone install generated a real lock. After the publisher
+advanced its branch, both the cold and warm frozen installs used the old
+commit, preserved the lock, and matched the expected source bytes.
+Repeating installation into an unchanged view preserved file and Git
+index modification times. An existing user directory was refused and
+its contents remained intact. The installed clone could still read its
+commit and payload after the shared cache was moved. A separate frozen
+install reused an exact clean legacy cache while its publisher was
+unavailable.
+
+Windows Git view creation uses a private detached checkout followed by
+no-replace publication. Replacing a changed view and materializing
+Windows path dependencies remain open. Git submodules and symlinks
+require their own view profiles. The independent regression driver is
+`D:/t/simple-pkg-preview-20261130/fixture/verify_native_git_views.py`.
