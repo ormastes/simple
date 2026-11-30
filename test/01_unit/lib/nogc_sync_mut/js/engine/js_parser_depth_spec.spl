@@ -1,0 +1,89 @@
+# Parser depth and division-vs-regex, checked against Chromium as the oracle.
+# `/` after a postfix ++/-- divides; deep bracket-free recursion (unary runs,
+# brace-less if chains, nested arrays) is a SyntaxError instead of a host
+# abort; long left-associative binary chains parse without recursion.
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+use std.nogc_sync_mut.js.engine.runtime.{js_runtime_with_default_logger}
+
+# Run `source` through JsParser and return global `r` as text.
+fn run_js(source: text) -> text:
+    val logger = JsLogger.new("js-parser-depth-spec", LogLevel.Error)
+    match JsParser.new(source, logger).parse_program():
+        Ok(statements):
+            val interpreter = JsInterpreter.new(logger)
+            match interpreter.execute(statements):
+                Ok(_):
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+# Run `source` through JsRuntime.eval and return its completion value.
+fn eval_js(source: text) -> text:
+    var rt = js_runtime_with_default_logger("js-parser-depth-spec")
+    match rt.eval(source):
+        Ok(v): js_to_string(v)
+        Err(error): "ERR: {error.message}"
+
+fn repeat_text(s: text, n: i64) -> text:
+    var out = ""
+    var i = 0
+    while i < n:
+        out = out + s
+        i = i + 1
+    out
+
+fn plus_chain(n: i64) -> text:
+    var out = "1"
+    var i = 1
+    while i < n:
+        out = out + " + 1"
+        i = i + 1
+    out
+
+fn else_if_chain(n: i64) -> text:
+    var out = "var r; var x = {n}; "
+    var i = 0
+    while i < n:
+        if i > 0:
+            out = out + " else "
+        out = out + "if (x == {i}) {{ r = {i}; }}"
+        i = i + 1
+    out + " else {{ r = 'last'; }}"
+
+describe "JS parser depth and division":
+    it "divides after a postfix increment or decrement":
+        expect(run_js(r"var a = 1; var b = (a++ / 2); var r = b + ',' + a;")).to_equal("0.5,2")
+        expect(run_js(r"var a = 4; var r = String([a-- / 2][0]) + ',' + a;")).to_equal("2,3")
+        expect(eval_js(r"var a = 1; var b = (a++ / 2); b + ',' + a")).to_equal("0.5,2")
+        expect(eval_js(r"var a = 4; String([a-- / 2][0]) + ',' + a")).to_equal("2,3")
+
+    it "still reads real regex literals":
+        expect(run_js(r"function f() { return /x/.test('x'); } var r = String(f()) + (/b/.source);")).to_equal("trueb")
+        expect(eval_js(r"function f() { return /x/.test('x'); } String(f()) + (/b/.source)")).to_equal("trueb")
+
+    it "parses mixed binary chains like Chromium":
+        expect(run_js(r"var a = 5; var b = 2; var x = 1; var y = 1; var r = [1 - 2 - 3, a - -b, 'a' + 1 + 2, 1e+5 + 1, x++ + ++y, 10 / 2 / 5, 2 ** 3 ** 2, 1 < 2 == true, 0 || 1 && 2, 7 % 4 * 2, 1 + 2 * 3 - 4].join(',');")).to_equal("-4,7,a12,100001,3,1,512,true,2,6,3")
+
+    it "parses long + chains without recursion":
+        expect(run_js("var r = String(" + plus_chain(400) + ");")).to_equal("400")
+        val logger = JsLogger.new("js-parser-depth-spec", LogLevel.Error)
+        match JsParser.new("var r = " + plus_chain(3000) + ";", logger).parse_program():
+            Ok(statements): expect(statements.len()).to_equal(1)
+            Err(error): expect("PARSE-ERR: {error.message}").to_equal("parsed")
+
+    it "keeps a 150-link else-if chain":
+        expect(run_js(else_if_chain(150))).to_equal("last")
+
+    it "reports deep bracket-free nesting as a SyntaxError":
+        expect(run_js("var r = " + repeat_text("!", 2000) + "1;")).to_start_with("PARSE-ERR: SyntaxError")
+        expect(run_js("var x = 1; var r; " + repeat_text("if (x) ", 300) + "r = 1;")).to_start_with("PARSE-ERR: SyntaxError")
+        expect(run_js("var r = " + repeat_text("[", 500) + repeat_text("]", 500) + ";")).to_start_with("PARSE-ERR: SyntaxError")
+        expect(eval_js(repeat_text("!", 2000) + "1")).to_start_with("ERR: SyntaxError")
