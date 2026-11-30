@@ -404,3 +404,94 @@ re-run with a self-hosted CLI deployed by `sh scripts/bootstrap/bootstrap-from-s
 | 491 | Podman shared-API live spec | Container owner (root) | rc=6, `outcome=BLOCKED executed=6 blocked=6` (`/etc/simple/container` missing) | `sh scripts/check/check-linux-orchestrator-host-qemu.shs --run-specs <bin>` |
 | 492 | V6 pane-target release fix (#12055) | Orchestrator verification | `runtime_host_pane_target_release_v6_spec` `outcome=OK executed=2 passed=2` | `sh scripts/check/run-orchestrator-native-qualification.shs --only cited --no-guest <bin>` (the spec is now listed) |
 | 493 | Enrolled-host system specs | Linux host operator (root) and bootstrap owner | `pending("BLOCKED: ...")` exit 6 for provision/startup, V6 attach and installer; `enrolled_host_signed_fixture_spec` `outcome=BLOCKED executed=10 passed=7 blocked=3` | `sh scripts/check/check-linux-orchestrator-host-qemu.shs --provision && sh scripts/check/check-linux-orchestrator-host-qemu.shs --run-specs <bin>` |
+
+## Workaround inventory — 2026-11-30
+
+Read-only inventory so the bootstrap workarounds can be removed quickly once
+self-hosted binaries exist. Release-branch line numbers are pinned to
+`origin/release/1.0.0` at `854ba04d6cf` (the same lines as at `b4cb7d8319e`).
+Lane-only line numbers refer to the patched frozen tree, which is `be698e8279c`
+plus `/home/yoon/dev/p3p3-lane-20261128/frozen-tree-workarounds-20261129.patch`.
+That patch is byte-identical to `packager/tree.patch`. It also equals the
+uncommitted diff in `/home/yoon/dev/simple-p4-src-20261130`, apart from the
+untracked spec file. No other `*.patch` or `*.diff` file exists under the lane
+directories (build and cache directories excluded).
+
+**Gate meanings.** Each row names the binary that must be rebuilt before the
+workaround can be removed.
+
+- **seed**: redeploy the Rust seed from release with cargo. No bootstrap is needed.
+- **S2**: a Stage 2 built from a tree that contains the fix.
+- **S3/P3b**: a self-hosted Stage 3.
+- **open**: the underlying bug is not fixed.
+- **re-root**: the workaround exists only in a lane tree and goes away when the lane is rebuilt on release.
+
+Every fix cited for the release-branch rows is an ancestor of the frozen
+`be698e8279c` unless the row says "after frozen". The lane Stage 2 and P3a
+(`480241e1…`) therefore compiled those fixes from source. All ten `.sdn` bug
+records are still `fix-implemented-verification-pending`. The deployed seed's
+source revision is not recorded in the lane evidence: `s2/admission.env` carries
+only hashes.
+
+### On release/1.0.0 — tagged (16 sites, 15 bug ids)
+
+| # | Site | What it avoids | Bug | Fix on release | Gate |
+| --- | --- | --- | --- | --- | --- |
+| R1 | `src/compiler/35.semantics/enum_contract/hir_match_coverage.spl:237` | mono return-context / nominal binding in the seed | `mono_return_context_and_fixed_nominal_binding_2026-10-05` (CLOSED 2026-11-02: stale, `40.mono` deleted by `200a05f5bc8`) | code path deleted; `recover=58246517a37` | **seed** per the tag. The tag still says SEED-GATED, but the bug is closed, so the doc and the tag disagree. First candidate. |
+| R2 | `src/lib/common/crypto/argon2.spl:287` | seed JIT `[u64].push` flips bit 62 for values >= 2^63 | `jit_u64_array_push_high_bit_corruption_2026-11-27` | `15bf25d31f6` | seed |
+| R3 | `src/lib/common/crypto/pbkdf2.spl:141` | seed JIT u8 repeat-literal copy/push leak | `jit_u8_repeat_literal_copy_push_leak_2026-11-27` | `cb5910dc404` | seed |
+| R4 | `src/compiler/90.tools/fix/rules/impl_/lint_star_import.spl:481` | seed chained `Value::Str` `rfind`/`last_index_of` missing | `seed_nested_call_rfind_missing_2026-11-15` | seed fix in `interpreter_helpers/method_dispatch.rs`; fix commit not recorded (`recover=8e96296d9e6` is the red test) | seed |
+| R5 | `src/app/cli/shard_worker_reap_v1.spl:218` | seed native inline if/else or-chain evaluating false | `seed_native_inline_if_else_or_chain_false_2026-11-27` | `f63e2e35906d` and #12278 (`d4f41864e4a`) | seed, plus a native pass of ladder rung 2 |
+| R6 | `src/os/kernel/loader/byte_utils.spl:49` | seed binds text `x.byte_len()` in a closure to a free `byte_len`; the cold SCV admission of arm64 Stage 2 was refused | `seed_free_fn_byte_len_hijacks_text_byte_len_stage2_scv_cold_init_2026-11-28` | `39fb9d1b0b4` and PR #12182 | seed. Removing it means renaming `lb_byte_len` back. |
+| R7 | `src/compiler/10.frontend/core/types.spl:1914` | frozen Stage 2 erased generic `[T]` promotion over nested global arrays; keeps the concrete `_type_pool_promote_root_*` helpers | `phase3_global_pool_generic_inference_workaround_2026_10_10` | `53afb8c62cb`; `recover=28df8ceac42` | S2 |
+| R8 | `src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl:86` | erased generic getter re-boxes record handles | `stage2_generic_tail_unwrap_reboxes_record_2026-11-19` | PR #11912 (`133ccb53409`); `retire_after_stage2_seed=162c481782f` | S2. Remove together with R9. |
+| R9 | `src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl:218` | same as R8 | same as R8 | same as R8 | S2 |
+| R10 | `src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl:1599` | frozen Stage 2 binds the Option box rather than the text in `if val x = dict.get(k)`; the symptom was a `_tls_end` access violation | `stage2_if_val_text_option_transport_tls_end_2026-11-04` | `dc662dde275` | S2 |
+| R11 | `src/compiler/80.driver/driver_build/file_fiber_tldr_bridge_v1.spl:293` | LLVM if-val / else-match value is void at the join | `phase2_llvm_if_val_match_value_void_2026-11-16` | fixed in `50.mir`; fix commit not recorded. The verification commit is `1f1dd4a9950` (after frozen). | S2 |
+| R12 | `src/lib/common/sdn/parser.spl:33` | `.bytes()` was unresolved on an inferred `trim` receiver | `mir_text_bytes_unresolved_inferred_trim_receiver_2026-10-23` (doc: open) | `bytes_receiver_has_declaration` is present; fix commit not recorded | S2 |
+| R13 | `src/lib/nogc_sync_mut/orchestration/host_linux_service_agent_v4.spl:1363` | MIR error on a cross-module struct field default | `mir_cross_module_struct_field_default_error_2026-11-19` | `0393bef2378` | S2 |
+| R14 | `src/compiler/80.driver/driver_build/incremental.spl:1580` | frozen Stage 2 parser rejects a continued if-expression with a trailing `else` | `stage2_ifexpr_continuation_else_parse_2026_11_01` | PR #5768. The bug doc says it is revert-ready after a Stage 3 self-build. | S3/P3b |
+| R15 | `src/lib/common/contracts/container/pure_backend_v1.spl:25` | cold HIR leaves public interface constants unresolved; keeps an explicit `: text` | `p3_cold_hir_unresolved_public_interfaces_2026-10-05` | "w8-2"; fix commit not recorded (`a2fc53df77e` is a test runner) | S3/P3b |
+| R16 | `src/compiler/80.driver/cache/stage_async_v1.spl:46` | a native generic Future returns wrong values, so the AOT compiler keeps the direct stage call | `native_generic_future_await_refused_2026-11-29` (open) | none. `42f3028e146` (after frozen) only gates the seam. | open. Keep. |
+
+### On release/1.0.0 — untagged (not visible to the `@workaround` grep)
+
+| # | Site | What it avoids | Bug | Fix on release | Gate |
+| --- | --- | --- | --- | --- | --- |
+| U1 | `src/lib/gc_async_mut/gpu/engine2d/engine.spl:1710,1739,3986` (explicit `.unwrap()` after an `is_none()` guard) | Option local was not narrowed into a non-optional trait slot ("missing native trait implementation: RenderBackend") | `option_narrow_trait_field_assign_empty_owner_2026-11-29` | workaround `f94e04db1a9` and #12682. The fixes, both after frozen, are #12756 (`7f67d575606`, seed HIR) and #12758 (`8e07e1ed363`, MIR). | S3/P3b built from `>= 8e07e1ed363`. Optional: an explicit `unwrap()` is valid code. |
+| U2 | `src/lib/nogc_sync_mut/sffi/spl_fonts.spl`, `src/lib/common/encoding/sfnt_glyf.spl` (#12682: u8 compares done through `.to_i64()`, memo reset removed) | P4 native-build failures | no bug id recorded | none recorded | Unknown. File a bug before reverting. |
+
+### Lane-only (frozen tree, not on release)
+
+| # | Site (patched frozen tree) | What it avoids | Bug | Fix on release | Gate |
+| --- | --- | --- | --- | --- | --- |
+| L1 | `src/compiler/80.driver/driver_build/library_unit_dynlib_v1.spl:1228-1236,1257-1262,1731-1733` (named `_dynlib_load_manifest_at_base_v1` replaces the `fn(dir: text)` lambdas) | a lambda's text parameter and captures were lowered untagged by Stage 2, so P3a read no manifest | `self_hosted_lambda_text_params_lowered_untagged_2026-11-29` | `5c1fcf2254a` (after frozen). Release keeps the lambdas. | re-root. In the frozen lane it can go only at P3b, because P3a was compiled by the pre-fix Stage 2. |
+| L2 | same patch: `convert_nodes.spl`, `primary_expr.spl`, `switch_operators_calls.spl`, and `lambda_lift_text_capture_spec.spl` | not a workaround: a backport of `5c1fcf2254a` (same 4 files) | as L1 | `5c1fcf2254a` | re-root |
+| L3 | `src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl:5901-5909` (reads the `contain` attribute) | the frozen `Style` lacks `contain_layout`/`contain_paint` | `frozen_be698e8_web_render_hir_breakage_2026-11-29` (no bug doc exists) | release `Style` has the fields (`..._style.spl:448`) | re-root |
+| L4 | `.../simple_web_html_layout_renderer_paint_gradients_text.spl:1275-1278` (`_ttf_fallback_scale` backport) | the frozen tree calls a helper it never defines | as L3 | defined on release | re-root |
+| L5 | `src/lib/gc_async_mut/gpu/engine2d/engine.spl:1729-1732` (`active.unwrap()`) | same defect as U1 | as L3, really U1's bug | as U1 | re-root (release carries U1) |
+| L6 | `/home/yoon/dev/orch-p3a-evidence-20261130/workarounds.patch`: `src/app/orchestrator/host_identity_profile_template_v2.spl:12` on tree `8e07e1ed363` (imports from `host_identity_ssh_projection_types_v1`) | `E-RTI-004`: the P3a cannot resolve a nominal type through a `pub use` re-export | **No bug doc.** The tag is `@workaround(P3a …)`, not the `bug=<id>` form. The nearest doc, `hir_import_resolution_unbraced_reexport_and_module_alias_leak_2026-11-13`, describes a different defect. | not landed | open. Release line 12 still imports through the facade, so a P3b built from release hits the same error. File a bug before re-rooting. |
+
+### Lane-operational (no source site)
+
+| # | Workaround | Bug / evidence | Fix on release | Gate |
+| --- | --- | --- | --- | --- |
+| O1 | HIR warm-up pool refused because it cannot pin RUNPATH, so HIR falls back to in-process serial (~19 min, ~19 GB) | `p3_dynlib_stage3_unpinnable_runpath_blocks_p3b_hir_shards_2026-11-29` | #12595 (`86e1f5eeb1f`, after frozen) | P3a/P3b rebuilt with the #12595 runtime |
+| O2 | hand packager (`packager5/p3b_hand_packager.spl`), `hand_link.sh`, Stage 2 `run_snapseed.sh` publishing the SCV snapshot before P4 because the P3a SCV self-reaps | `TAKEOVER_NOTES.txt`, `p4-lane-20261130/LANE_NOTES.txt` | none recorded | the next P3a/P4 producer |
+| O3 | `mir-shard.*.peak_kib` record moved aside so that P4 admission fits the 29 GB budget | `LANE_NOTES.txt` run6, `p4_single_mir_worker_over_60gb_2026-11-30` (draft) | none | P4 |
+
+### Removal order
+
+Use `simple workaround-recover --bug=<id>` (dry-run first, then `--apply`).
+Sites that carry a `recover=` sha lead each tier.
+
+1. **R1 now.** The bug is closed and the code path is deleted. Confirm with the seed spec run, then remove it.
+2. **One seed redeploy from release**, then R2-R6. Run each bug's `reproducible_by` spec on the redeployed seed; R5 also needs ladder rung 2.
+3. **One batched Stage 2 rebuild from release**, then R7 (`recover=`), R8+R9 together, then R10, R11, R12, R13. Every fix predates the frozen tree, so the lane Stage 2 is expected to qualify, but no removal proof exists yet.
+4. **The first release-built P3b (S3)**, then R14, R15, U1 (optional), O1 and O2.
+5. **When the lane re-roots on release**, L1-L5 disappear. L6 must be fixed, with a bug doc and a compiler fix, before that, or it returns as a P3b failure on release.
+6. **Keep R16** until `native_generic_future_await_refused_2026-11-29` is fixed. U2 needs a bug id first.
+
+Verified removable on release today: **0**. R1 is the only site with positive
+evidence that the bug is gone. Every other fix is recorded as
+verification-pending.
