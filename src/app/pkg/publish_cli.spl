@@ -1,10 +1,11 @@
 # Local validation or data-only request preparation; no remote publication.
-use app.pkg.archive.{package_buffered_archive_limits}
+use app.pkg.archive.{package_buffered_archive_limits, package_online_archive_limits}
 use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.publish_stream_preflight.{validate_package_publish_path_stream}
 use app.pkg.publish_preflight.{PackagePublishPreflight, validate_package_publish_preflight}
 use app.pkg.release_sidecar.{PACKAGE_RELEASE_SIDECAR_MAX_BYTES}
 use app.pkg.publish_submission.{package_submission_proposal, write_package_submission_proposal}
-use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes, file_size}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.sdn.value.{SdnValue}
 use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
@@ -59,6 +60,13 @@ pub fn parse_package_publish_arguments(args: [text]) -> Result<PackagePublishArg
 
 pub fn preflight_local_package_publication(options: PackagePublishArguments) -> Result<PackagePublishPreflight, text>:
     val limits = package_buffered_archive_limits()
+    # This stat is only a route hint. Both actual readers independently enforce
+    # no-follow/regular-file and byte budgets; no fallback follows a refusal.
+    val hint = file_size(options.archive)
+    if hint < 0: return Err("Cannot inspect local publication archive size")
+    if hint > limits.compressed_bytes:
+        val sidecar = file_read_regular_no_follow_bounded_bytes(options.sidecar, PACKAGE_RELEASE_SIDECAR_MAX_BYTES)?
+        return validate_package_publish_path_stream(options.archive, sidecar, options.identity, package_online_archive_limits())
     val archive = file_read_regular_no_follow_bounded_bytes(options.archive, limits.compressed_bytes)?
     val sidecar = file_read_regular_no_follow_bounded_bytes(options.sidecar, PACKAGE_RELEASE_SIDECAR_MAX_BYTES)?
     validate_package_publish_preflight(archive, sidecar, options.identity, limits)

@@ -1,5 +1,40 @@
 # Signed registry fixture
 
+## Windows-native remote-review mock
+
+`verify_review_remote.py` accepts `--mock-launcher=ABSOLUTE_EXE` on Windows.
+Build the small test-only bridge from an MSVC developer prompt (output stays in
+an owned temporary directory):
+
+```text
+cl /nologo /W4 /WX /O2 test/fixtures/pkg/review_mock_launcher_windows.c /Fe:D:/owned-test-output/review-gh-mock.exe /Fo:D:/owned-test-output/review-gh-mock.obj
+```
+
+The bridge uses `CreateProcessW` with an explicit absolute Python executable and
+truth-script path supplied by the fixture, quotes each argument using Windows CRT
+rules, inherits captured stdio, preserves exit status, and has a 30-second child
+deadline. It executes no shell and contains no network capability or credentials.
+The existing Python truth script still accepts only exact configured GET routes;
+the bridge never replaces its provider assertions. POSIX execution is unchanged.
+
+```text
+python test/fixtures/pkg/verify_review_remote.py D:/absolute/native-simple.exe --request=D:/owned/request.sdn --namespace=D:/reviewed/ormastes.sdn --observations-dir=D:/owned/rest-fixtures --approved-source-commit=cccccccccccccccccccccccccccccccccccccccc --mock-launcher=D:/owned-test-output/review-gh-mock.exe
+```
+
+Add `--self-check` to exercise native mock GET routing and POST refusal without
+executing the Simple client. It does not prove the Simple review command passed.
+The observation directory must contain `repository.json`, `release.json`,
+`reference.json` and any `tag-<SHA>.json` required by the selected fixture.
+
+2026-12-01 launcher smoke: MSVC `/W4 /WX /O2` compilation passed; actual Windows
+process assertions passed for Unicode/space paths, quotes, trailing backslashes,
+empty arguments, shell metacharacters as literal argv, child exit 17 propagation,
+and missing script fail-closed exit 120. The integrated fixture-only check passed
+exact GET and POST refusal through the executable bridge. Tested executable
+SHA-256: `660d0a03725bd9b0726994d065919cec9d9d2e911383426ea6e3112c2a3fc367`.
+Native Simple review success/failure assertions remain for the parent qualification
+run; no live GitHub endpoint or real release was used by these checks.
+
 ## Native HTTPS streaming regression above 3 MiB
 
 `verify_https_stream_install.py` generates a deterministic 4,198,743-byte canonical
