@@ -1,7 +1,7 @@
 # TODO: seed native-build link step picks MSVC clang for i686 Windows
 
 **Filed:** 2026-11-23 | **Area:** compiler/linker (seed native_project) | **Type:** toolchain selection
-**Status:** FIXED (Rust unit verified; Windows link runtime pending)
+**Status:** FIXED (Rust unit tests and native i686 Windows Hello verified)
 
 ## Gap
 `simple native-build --target i686-pc-windows-gnu` compiles objects, but its
@@ -49,5 +49,19 @@ Same related context as
   (`native_project`) pass for `i686-pc-windows-gnu`, `x86_64-pc-windows-gnu`,
   `aarch64-pc-windows-gnu`, and rejecting MSVC-target `clang` ahead of
   `i686-w64-mingw32-clang` on `PATH`.
-- `native-build --target i686-pc-windows-gnu` linking hello on Windows with no
-  `CC` override in an activated shell: pending Windows host verification.
+- Windows host verification passed on 2026-11-30. Bare `clang` reported
+  `x86_64-pc-windows-msvc19.44.35229` after activating LLVM 23.1.1. With `CC` and `CXX`
+  unset, the seed's verbose link trace selected
+  `i686-w64-mingw32-clang.exe` from LLVM-MinGW 20260922 UCRT and passed
+  `--target=i686-w64-windows-gnu -fuse-ld=lld --rtlib=compiler-rt --unwindlib=libunwind`.
+  `llvm-readobj` identified the resulting executable as `IMAGE_FILE_MACHINE_I386`.
+  It exited zero and printed `i686 seed link verified`.
+
+The seed used source archived at `40abb7149e0bc562edbc2a084083a6c215080c5d`,
+the pinned Rust nightly 2026-09-15, and Cargo's `bootstrap` profile with
+`--features llvm`. Its version string reports an unknown commit because the
+archive omitted Git metadata. The build used the `core-c-bootstrap` runtime
+bundle and disabled stub fallback.
+
+- Seed SHA-256 `b692f4020c1aa885c69965bd2920400ee96eb3caabe8370b2b76f3b2ba16cfa1`
+- i686 Hello SHA-256 `35b17a42e6aa3314bc25af672943fd2291cba3a38c5f44e286b0da3f53037f73`
