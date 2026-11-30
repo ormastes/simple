@@ -15,6 +15,12 @@ const forceDataUrl = /^(1|true|yes)$/i.test(process.env.ELECTRON_CAPTURE_FORCE_D
 
 app.commandLine.appendSwitch("force-device-scale-factor", "1");
 app.commandLine.appendSwitch("force-color-profile", "srgb");
+// RenderDoc can only hook a capturable Vulkan ICD (lavapipe on hosts whose GPU
+// driver rejects the layer). Chromium blocklists llvmpipe and then composites
+// in software, so the GPU process submits no Vulkan work and every frame
+// capture is empty. This capture-only script opts out of the blocklist; the
+// ARGB probe (capture_html_argb.js) keeps Chromium's default.
+app.commandLine.appendSwitch("ignore-gpu-blocklist");
 
 function stage(name) {
   if (!stageLogPath) return;
