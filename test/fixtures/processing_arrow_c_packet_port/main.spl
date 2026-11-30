@@ -1,0 +1,59 @@
+use std.common.processing.arrow_owned_stream.{ProcessingArrowOwnedStream, ProcessingArrowPacketPort}
+use std.common.processing.arrow_record_batch.{processing_arrow_selection_tile_ir, processing_arrow_read_u32_field}
+use std.common.processing.selection_tile_ir.{processing_selection_tile_cpu_copy}
+use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, raw_read_u8, raw_write_i64, rt_ptr_read_i64}
+
+extern fn rt_fixture_arrow_c_packet_open(mode: i64) -> i64
+extern fn rt_fixture_arrow_c_packet_next(handle: i64, out: i64) -> i64
+extern fn rt_fixture_arrow_c_packet_free(packet: i64)
+extern fn rt_fixture_arrow_c_packet_close(handle: i64)
+extern fn rt_fixture_arrow_c_packet_releases() -> i64
+
+fn read_packet(handle: i64) -> Result<[u8]?, text>:
+    val slot = raw_alloc(8)
+    if slot <= 0: return Err("arrow-fixture-allocation")
+    raw_write_i64(slot, 0, 0)
+    val size = rt_fixture_arrow_c_packet_next(handle, slot)
+    val packet = rt_ptr_read_i64(slot, 0)
+    raw_free(slot, 8)
+    if size < 0: return Err("arrow-native-batch-copy")
+    if size == 0: return Ok(None)
+    if packet <= 0: return Err("arrow-fixture-no-packet")
+    var bytes: [u8] = []
+    for i in 0..size:
+        bytes.push(raw_read_u8(packet, i) as u8)
+    rt_fixture_arrow_c_packet_free(packet)
+    Ok(Some(bytes))
+
+fn close_packet(handle: i64):
+    rt_fixture_arrow_c_packet_close(handle)
+
+fn main() -> i64:
+    val port = ProcessingArrowPacketPort(next_packet: read_packet, release_stream: close_packet)
+    var stream = ProcessingArrowOwnedStream.open_packet(port, rt_fixture_arrow_c_packet_open(0)).unwrap()
+    var first = stream.next().unwrap().unwrap()
+    val ir = processing_arrow_selection_tile_ir(first, "key", "weight", 1u32, 1u32, [16384u16], false).unwrap()
+    val result = processing_selection_tile_cpu_copy(ir.scan, ir.left, ir.right, ir.relu).unwrap()
+    assert(result.row_ids == [0, 2] and result.values == [4.0f32, 6.0f32])
+    first.fields[0] = first.fields[1]
+    val second = stream.next().unwrap().unwrap()
+    assert(processing_arrow_read_u32_field(second, "key").unwrap().values == [1u32, 4u32, 1u32])
+    assert(stream.next().unwrap().is_none() and stream.close())
+    assert(rt_fixture_arrow_c_packet_releases() == 112)
+    assert(processing_arrow_read_u32_field(second, "key").unwrap().values == [1u32, 4u32, 1u32])
+
+    var short = ProcessingArrowOwnedStream.open_packet(port, rt_fixture_arrow_c_packet_open(1)).unwrap()
+    assert(short.next().unwrap_err() == "arrow-native-batch-copy")
+    assert(short.close() and short.next().unwrap().is_none())
+    assert(rt_fixture_arrow_c_packet_releases() == 111)
+
+    var changed = ProcessingArrowOwnedStream.open_packet(port, rt_fixture_arrow_c_packet_open(2)).unwrap()
+    assert(changed.next().unwrap().is_some())
+    assert(changed.next().unwrap_err() == "arrow-stream-schema-changed")
+    assert(changed.close() and rt_fixture_arrow_c_packet_releases() == 112)
+
+    var partial = ProcessingArrowOwnedStream.open_packet(port, rt_fixture_arrow_c_packet_open(3)).unwrap()
+    assert(partial.next().unwrap_err() == "arrow-native-batch-copy")
+    assert(partial.close() and rt_fixture_arrow_c_packet_releases() == 111)
+    print("PASS native Arrow C Stream to typed SelectionTile, packet schema, and exact releases")
+    return 0

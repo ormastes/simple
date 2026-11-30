@@ -322,3 +322,47 @@ int64_t simple_arrow_array_snapshot(const struct ArrowSchema *schema,
     free(fields);
     return result;
 }
+
+int64_t simple_arrow_stream_snapshot_next(struct ArrowArrayStream *stream,
+                                          const struct ArrowSchema *schema,
+                                          SimpleArrowBatchCapacities capacities,
+                                          void *context, uint8_t **output) {
+    if (!output || *output || !capacities || !snapshot_supported_schema(schema) || !schema->release ||
+        strcmp(schema->format, "+s") || (uint64_t)schema->n_children > SNAPSHOT_FIELD_CAP) {
+        return -EINVAL;
+    }
+    struct ArrowArray batch = {0};
+    int32_t status = simple_arrow_batch_acquire(stream, &batch);
+    if (status || !batch.release) return status > 0 ? -(int64_t)status : status;
+
+    const size_t count = (size_t)schema->n_children;
+    struct SimpleArrowBufferCapacity *children = count ? calloc(count, sizeof(*children)) : NULL;
+    size_t root_validity_size = 0;
+    status = count && !children ? ENOMEM : capacities(context, &batch, &root_validity_size, children, count);
+    int64_t result = status > 0 ? -(int64_t)status : status;
+    uint8_t *packet = NULL;
+    if (!status) {
+        const int64_t required = simple_arrow_array_snapshot(schema, &batch, root_validity_size,
+            children, count, NULL, 0);
+        if (required > 0) {
+            packet = malloc((size_t)required);
+            result = packet ? simple_arrow_array_snapshot(schema, &batch, root_validity_size,
+                children, count, packet, (size_t)required) : -ENOMEM;
+            if (result >= 0 && result != required) result = -EIO;
+        } else {
+            result = required < 0 ? required : -EIO;
+        }
+    }
+    free(children);
+    simple_arrow_batch_release(&batch);
+    if (result <= 0) {
+        free(packet);
+        return result;
+    }
+    *output = packet;
+    return result;
+}
+
+void simple_arrow_stream_snapshot_free(uint8_t *packet) {
+    free(packet);
+}
