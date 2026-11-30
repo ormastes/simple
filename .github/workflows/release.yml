@@ -1810,14 +1810,12 @@ jobs:
             simple-bootstrap-*.spk.sha256
           retention-days: 90
 
-  # RC drop: publishes every platform package that DID build, without waiting
-  # for the whole matrix, so a phase-1 binary is downloadable as soon as one
-  # platform produces it. Each dispatch publishes the NEXT numbered prerelease
-  # (rc-<base>-rc.1, rc.2, ...); it is never the final release. The tag is
-  # deliberately not `v*`: version tags are owner-create-only and immutable
-  # (spipe-vcs-v3-version-tag-*).
+  # RC outputs are recoverable drafts only, not support/admission evidence.
+  # The immutable run ID identifies an attempt separately from product SemVer;
+  # retries compare exact bytes instead of replacing or renumbering the release.
+  # Publication must later consume the established candidate/admission authority.
   rc-drop:
-    name: Publish RC Drop (available platforms)
+    name: Stage RC Output Draft (not qualified)
     needs: [check-version, build-bootstrap, freebsd-phase1, linux-riscv64-phase1]
     concurrency:
       group: numbered-prerelease-publish-${{ github.repository }}
@@ -1828,31 +1826,33 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
       - name: Download available bootstrap packages
         uses: actions/download-artifact@v4
         with:
           pattern: bootstrap-*
           path: artifacts
-      - name: Create or update RC drop release
+      - name: Stage and verify exact RC output draft
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.check-version.outputs.version }}
         run: |
           mkdir -p release
-          find artifacts \( -name '*.spk' -o -name '*.spk.sha256' \) -exec cp {} release/ \;
+          while IFS= read -r -d '' asset; do
+            name=${asset##*/}
+            test ! -e "release/$name" || { echo "duplicate RC output name: $name" >&2; exit 1; }
+            cp -- "$asset" "release/$name"
+          done < <(find artifacts \( -name '*.spk' -o -name '*.spk.sha256' \) -print0)
           if ! ls release/*.spk >/dev/null 2>&1; then
             echo "✗ No platform produced a package; nothing to publish" >&2
             exit 1
           fi
-          # Each run is the next numbered RC of the base version: rc.1, rc.2, ...
-          BASE="${VERSION%%-*}"
-          LAST=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName --jq '.[].tagName' \
-            | sed -n "s/^rc-${BASE//./\\.}-rc\\.\\([0-9][0-9]*\\)$/\\1/p" | sort -n | tail -1)
-          RC_NUM=$(( ${LAST:-0} + 1 ))
-          RC_VERSION="${BASE}-rc.${RC_NUM}"
-          TAG="rc-${RC_VERSION}"
+          # Retry identity belongs to this candidate attempt, not a new SemVer.
+          TAG="rc-${VERSION}-run-${GITHUB_RUN_ID}"
           {
-            echo "Simple ${RC_VERSION} — prerelease candidate rc${RC_NUM}, not a final release."
+            echo "Simple ${VERSION} - unadmitted build-output draft (run ${GITHUB_RUN_ID})."
             echo
             echo "Built from \`${GITHUB_REF_NAME}\` @ ${GITHUB_SHA} (run ${GITHUB_RUN_ID})."
             echo
@@ -1862,11 +1862,11 @@ jobs:
               echo "- $(basename "$f") — bootstrap phase ${phase:-1}"
             done
             echo
-            echo "A platform missing here did not build in this run; the next RC adds it."
+            echo "This draft does not establish support, qualification, admission or public availability."
           } > notes.md
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "Simple ${RC_VERSION} (rc${RC_NUM})" --notes-file notes.md --prerelease
-          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber release/*
+          sh scripts/release/stage-immutable-draft-assets.shs \
+            "$GITHUB_REPOSITORY" "$TAG" "$GITHUB_SHA" release \
+            "Simple $VERSION build outputs (unadmitted draft)" notes.md
 
   publish-ghcr:
     name: Publish to GHCR

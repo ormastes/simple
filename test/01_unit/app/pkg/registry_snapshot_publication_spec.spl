@@ -1,0 +1,189 @@
+# AUTHORED_UNRUN. Public RFC8032 test seeds below generate real fixture
+# signatures only; the production publication planner accepts no private seeds.
+use std.spec.{describe, it, expect}
+use app.pkg.registry_snapshot_publication.{PackageSnapshotPublicationApprovalV1, PackageRegistryPublicationStateV1,
+    PackageRegistryPublicationDispositionV1, PackageRegistrySnapshotPublicationPlanV1, plan_package_snapshot_publication_v1}
+use app.pkg.registry_snapshot_signing.{PackageSnapshotSigningScope, PackageSnapshotRoleSeeds,
+    PackageSnapshotDetachedSignatures, sign_package_snapshot_export}
+use app.pkg.registry_snapshot_export.{PackageReviewedArtifactLocation, PackageReviewedReleaseExport, PackageSnapshotExportInput,
+    PackageUnsignedSnapshotExport, PackageUnsignedRegistryObject, export_unsigned_package_snapshot}
+use app.pkg.registry_binding.{PackageSnapshotSignatureRoute}
+use app.pkg.registry_snapshot.{PackageSnapshotTrust, PackageShardRequest, verify_package_snapshot}
+use app.pkg.registry_release_shard.{registry_release_shard_key}
+use app.pkg.registry_install.{PackageRegistryInstallMetadata, plan_registry_package_install}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.archive_selection.{PackageArchiveRequest}
+use app.pkg.archive_host.{PackageArchiveHost}
+use app.pkg.release_sidecar.{PackageReleaseSidecarBinding}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.binary_inspect.{hex_char_value}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+
+fn _publication_hex(value: text) -> [u8]:
+    var bytes: [u8] = []
+    var index = 0
+    while index < value.byte_len():
+        val high = hex_char_value(value.substring(index, index + 1))
+        val low = hex_char_value(value.substring(index + 1, index + 2))
+        if high < 0 or low < 0: panic("invalid public fixture vector")
+        bytes.push((high * 16 + low) as u8)
+        index = index + 2
+    bytes
+
+fn _publication_hash(bytes: [u8]) -> text:
+    match package_bytes_sha256(bytes):
+        case Ok(value): value
+        case Err(reason): panic(reason)
+
+fn _publication_release() -> PackageReviewedReleaseExport:
+    val identity = PackageDescriptorIdentity(registry: "simple.fixture", name: "@test/greeting", version: "1.0.0", kind: "library")
+    val sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    val record = SdnValue.Dict({"schema": SdnValue.String("simple-registry-release/1"),
+        "package": SdnValue.Dict({"registry": SdnValue.String(identity.registry), "name": SdnValue.String(identity.name),
+            "version": SdnValue.String(identity.version), "kind": SdnValue.String(identity.kind)}),
+        "dependencies": SdnValue.Array([]), "artifacts": SdnValue.Array([SdnValue.Dict({"sha256": SdnValue.String(sha), "length": SdnValue.Int(4096),
+            "artifact": SdnValue.Dict({"role": SdnValue.String("distribution")}),
+            "platform": SdnValue.Dict({"host": SdnValue.String("x86_64-pc-windows-msvc"), "profile": SdnValue.String("release")}),
+            "compatibility": SdnValue.Dict({"package_epoch": SdnValue.Int(3)})})])})
+    val bytes = text_to_bytes_linear(sdn_encode_canonical(record) + "\n")
+    PackageReviewedReleaseExport(publisher_id: "fixture-publisher", sidecar: PackageReleaseSidecarBinding(identity: identity,
+        sha256: _publication_hash(bytes), length: bytes.len()), sidecar_bytes: bytes,
+        locations: [PackageReviewedArtifactLocation(sha256: sha, length: 4096, https: "https://publisher.example/releases/greeting.spk")])
+
+struct PublicationFixture:
+    unsigned: PackageUnsignedSnapshotExport
+    signed: PackageSnapshotDetachedSignatures
+    approval: PackageSnapshotPublicationApprovalV1
+
+fn _publication_fixture(generation: i64 = 1) -> PublicationFixture:
+    val root = _publication_hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    val shard = _publication_hex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+    val unsigned = match export_unsigned_package_snapshot(PackageSnapshotExportInput(registry: "simple.fixture", generation: generation,
+            previous_generation: generation - 1, policy_revision: 1, previous_policy_revision: if generation == 1: 0 else: 1,
+            previous_denial_content_sha256: if generation == 1: None else: Some(_publication_hash(text_to_bytes_linear("[]\n"))),
+            issued_unix_seconds: 100, expires_unix_seconds: 200, now_unix_seconds: 110, snapshot_public_key: root, release_shard_public_key: shard,
+            releases: [_publication_release()], denials: [])):
+        case Ok(value): value
+        case Err(reason): panic(reason)
+    val scope = PackageSnapshotSigningScope(registry: "simple.fixture", generation: generation, policy_revision: 1, now_unix_seconds: 110,
+        snapshot_sha256: unsigned.snapshot.sha256, denial_content_sha256: unsigned.denial_content_sha256,
+        snapshot_public_key: root, release_shard_public_key: shard)
+    val signed = match sign_package_snapshot_export(unsigned, scope, PackageSnapshotRoleSeeds(
+            snapshot_seed: _publication_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"),
+            release_shard_seed: _publication_hex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"))):
+        case Ok(value): value
+        case Err(reason): panic(reason)
+    PublicationFixture(unsigned: unsigned, signed: signed, approval: PackageSnapshotPublicationApprovalV1(signing_scope: scope,
+        approval_receipt_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        signature_route: PackageSnapshotSignatureRoute.ContentAddressed))
+
+fn _publication_plan(fixture: PublicationFixture, current: PackageRegistryPublicationStateV1) -> PackageRegistrySnapshotPublicationPlanV1:
+    match plan_package_snapshot_publication_v1(fixture.unsigned, fixture.signed, fixture.approval, current):
+        case Ok(value): value
+        case Err(reason): panic(reason)
+
+fn _publication_object(plan: PackageRegistrySnapshotPublicationPlanV1, path: text) -> PackageUnsignedRegistryObject:
+    for put in plan.immutable_puts:
+        if put.object.relative_path == path: return put.object
+    panic("missing planned immutable object")
+
+describe "signed registry snapshot publication write plan":
+    it "places the root signature at its immutable digest route and activates only snapshot.sdn":
+        val fixture = _publication_fixture()
+        val plan = _publication_plan(fixture, PackageRegistryPublicationStateV1.Uninitialized)
+        expect(plan.disposition).to_equal(PackageRegistryPublicationDispositionV1.ActivateNewGeneration)
+        expect(plan.require_verified_present.len()).to_equal(plan.immutable_puts.len())
+        val signature = _publication_object(plan, "objects/sha256/" + fixture.unsigned.snapshot.sha256 + ".ed25519")
+        expect(signature.bytes.len()).to_equal(64)
+        expect(_publication_object(plan, "objects/sha256/" + fixture.unsigned.snapshot.sha256 + ".sdn").bytes).to_equal(fixture.unsigned.snapshot.bytes)
+        for put in plan.immutable_puts:
+            expect(put.object.relative_path == "snapshot.sdn" or put.object.relative_path == "snapshot.ed25519").to_be(false)
+        match plan.activation:
+            case Some(activation):
+                expect(activation.snapshot.relative_path).to_equal("snapshot.sdn")
+                expect(activation.next.snapshot_sha256).to_equal(fixture.unsigned.snapshot.sha256)
+            case None: panic("new generation lacks its sole conditional activation")
+
+    it "exposes all immutable metadata and signatures required by the actual pure client install planner":
+        val fixture = _publication_fixture()
+        val plan = _publication_plan(fixture, PackageRegistryPublicationStateV1.Uninitialized)
+        val scope = fixture.approval.signing_scope
+        val signature = _publication_object(plan, "objects/sha256/" + scope.snapshot_sha256 + ".ed25519")
+        val trust = PackageSnapshotTrust(registry: scope.registry, snapshot_key: scope.snapshot_public_key, release_shard_key: scope.release_shard_public_key,
+            now_unix_seconds: 110, minimum_generation: 0, previous_sha256: None, minimum_policy_revision: 0)
+        val snapshot = match verify_package_snapshot(fixture.unsigned.snapshot.bytes, signature.bytes, trust):
+            case Ok(value): value
+            case Err(reason): panic(reason)
+        val release = _publication_release()
+        val shard = match registry_release_shard_key(release.sidecar.identity.name):
+            case Ok(value): value
+            case Err(reason): panic(reason)
+        val shard_sha = match snapshot.shards.get(shard):
+            case Some(SdnValue.String(value)): value
+            case _: panic("missing signed shard reference")
+        val metadata = PackageRegistryInstallMetadata(snapshot: fixture.unsigned.snapshot.bytes, snapshot_signature: signature.bytes,
+            release_shard: _publication_object(plan, "objects/sha256/" + shard_sha + ".sdn").bytes,
+            release_shard_signature: _publication_object(plan, "objects/sha256/" + shard_sha + ".ed25519").bytes,
+            policy: _publication_object(plan, "objects/sha256/" + snapshot.policy_sha256 + ".sdn").bytes,
+            release_sidecar: _publication_object(plan, "objects/sha256/" + release.sidecar.sha256 + ".sdn").bytes)
+        val selected = match plan_registry_package_install(metadata, trust, PackageShardRequest(shard: shard, minimum_generation: 0, previous_sha256: None),
+                release.sidecar.identity, PackageArchiveRequest(role: "distribution", profile: "release", phase: None),
+                PackageArchiveHost(triple: "x86_64-pc-windows-msvc", cpu_baselines: ["x86_64"], libc: None, libc_version: None,
+                    package_epoch: 3, compiler_abi: None, runtime_abi: None, plugin_abi: None)):
+            case Ok(value): value
+            case Err(reason): panic(reason)
+        expect(selected.selection.artifact.length).to_equal(4096)
+
+    it "is idempotent for an identical current generation and refuses rollback or same-generation conflict":
+        val first = _publication_fixture()
+        val initial = _publication_plan(first, PackageRegistryPublicationStateV1.Uninitialized)
+        var head = match initial.activation:
+            case Some(value): value.next
+            case None: panic("missing initial activation")
+        val replay = _publication_plan(first, PackageRegistryPublicationStateV1.Published(head))
+        expect(replay.disposition).to_equal(PackageRegistryPublicationDispositionV1.AlreadyCurrentExactBytes)
+        match replay.activation:
+            case Some(_): panic("Exact publication replay must not offer a pointer update")
+            case None: ()
+        head.immutable_set_sha256 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        expect(plan_package_snapshot_publication_v1(first.unsigned, first.signed, first.approval, PackageRegistryPublicationStateV1.Published(head)).is_err()).to_be(true)
+        val second = _publication_fixture(2)
+        val base = match initial.activation:
+            case Some(value): value.next
+            case None: panic("missing base")
+        val next = _publication_plan(second, PackageRegistryPublicationStateV1.Published(base))
+        val newer = match next.activation:
+            case Some(value): value.next
+            case None: panic("missing newer activation")
+        expect(plan_package_snapshot_publication_v1(first.unsigned, first.signed, first.approval, PackageRegistryPublicationStateV1.Published(newer)).is_err()).to_be(true)
+        var policy_conflict = base
+        policy_conflict.denial_content_sha256 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        expect(plan_package_snapshot_publication_v1(second.unsigned, second.signed, second.approval, PackageRegistryPublicationStateV1.Published(policy_conflict)).is_err()).to_be(true)
+
+    it "rejects missing/corrupt/redirected signatures, changed metadata, unapproved routes and unsigned fallbacks":
+        val fixture = _publication_fixture()
+        var signed = fixture.signed
+        signed.signatures = []
+        expect(plan_package_snapshot_publication_v1(fixture.unsigned, signed, fixture.approval, PackageRegistryPublicationStateV1.Uninitialized).is_err()).to_be(true)
+        signed = fixture.signed
+        var signature = signed.signatures[0]
+        var bytes = signature.bytes
+        bytes[0] = if bytes[0] == 0u8: 1u8 else: 0u8
+        signature.bytes = bytes
+        signed.signatures = [signature, signed.signatures[1]]
+        expect(plan_package_snapshot_publication_v1(fixture.unsigned, signed, fixture.approval, PackageRegistryPublicationStateV1.Uninitialized).is_err()).to_be(true)
+        signed = fixture.signed
+        signature = signed.signatures[0]
+        signature.signature_path = "../snapshot.ed25519"
+        signed.signatures = [signature, signed.signatures[1]]
+        expect(plan_package_snapshot_publication_v1(fixture.unsigned, signed, fixture.approval, PackageRegistryPublicationStateV1.Uninitialized).is_err()).to_be(true)
+        var approval = fixture.approval
+        approval.signature_route = PackageSnapshotSignatureRoute.Fixed
+        expect(plan_package_snapshot_publication_v1(fixture.unsigned, fixture.signed, approval, PackageRegistryPublicationStateV1.Uninitialized).is_err()).to_be(true)
+        var unsigned = fixture.unsigned
+        var changed = unsigned.snapshot
+        changed.bytes = [1u8]
+        unsigned.snapshot = changed
+        expect(plan_package_snapshot_publication_v1(unsigned, fixture.signed, fixture.approval, PackageRegistryPublicationStateV1.Uninitialized).is_err()).to_be(true)

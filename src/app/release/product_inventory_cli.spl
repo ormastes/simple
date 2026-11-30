@@ -1,0 +1,101 @@
+# Read-only inventory projection for release tooling.
+use app.release.product_inventory.{ReleaseProduct, project_release_products}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes, file_read_regular_no_follow_bounded}
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.cli.cli_util.{get_cli_args}
+use std.cli.log_modes.{parse_log_options, log_option_argument_width}
+use std.log.{error}
+
+fn _product_projection_sdn(products: [ReleaseProduct]) -> text:
+    var rows: [SdnValue] = []
+    for product in products:
+        var targets: [SdnValue] = []
+        for target in product.required_targets: targets.push(SdnValue.String(target))
+        val version = match product.version:
+            case Some(value): SdnValue.String(value)
+            case None: SdnValue.Null
+        rows.push(SdnValue.Dict({"id": SdnValue.String(product.id), "package": SdnValue.String(product.package),
+            "kind": SdnValue.String(product.kind), "entrypoint": SdnValue.String(product.entrypoint),
+            "version": version, "version_source": SdnValue.String(product.version_source),
+            "lifecycle": SdnValue.String(product.lifecycle), "producer_evidence": SdnValue.String(product.producer_evidence),
+            "payload_authority": SdnValue.String(product.payload_authority),
+            "qualification": SdnValue.String(product.qualification), "qualification_owner": SdnValue.String(product.qualification_owner),
+            "required_targets": SdnValue.Array(targets)}))
+    sdn_encode_canonical(SdnValue.Dict({"schema": SdnValue.String("simple-release-products/1"),
+        "command": SdnValue.String("release products"), "status": SdnValue.String("ok"),
+        "mutation": SdnValue.String("none"), "evidence": SdnValue.String("requirements_only"), "products": SdnValue.Array(rows)}))
+
+fn _product_projection_json(products: [ReleaseProduct]) -> text:
+    var rows: [JsonValue] = []
+    for product in products:
+        var targets: [JsonValue] = []
+        for target in product.required_targets: targets.push(JsonValue.Str(target))
+        val version = match product.version:
+            case Some(value): JsonValue.Str(value)
+            case None: JsonValue.Null
+        rows.push(json_value_object_from([("id", JsonValue.Str(product.id)), ("package", JsonValue.Str(product.package)),
+            ("kind", JsonValue.Str(product.kind)), ("entrypoint", JsonValue.Str(product.entrypoint)),
+            ("version", version), ("version_source", JsonValue.Str(product.version_source)),
+            ("lifecycle", JsonValue.Str(product.lifecycle)), ("producer_evidence", JsonValue.Str(product.producer_evidence)),
+            ("payload_authority", JsonValue.Str(product.payload_authority)),
+            ("qualification", JsonValue.Str(product.qualification)), ("qualification_owner", JsonValue.Str(product.qualification_owner)),
+            ("required_targets", JsonValue.Array(targets))]))
+    json_value_serialize(json_value_object_from([("output_version", JsonValue.Str("simple-release-products/1")),
+        ("command", JsonValue.Str("release products")), ("status", JsonValue.Str("ok")),
+        ("mutation", JsonValue.Str("none")), ("evidence", JsonValue.Str("requirements_only")), ("products", JsonValue.Array(rows))]))
+
+@allow(primitive_api) # reason: explicit JSON interoperability output selector for the read-only release projection
+pub fn load_release_product_projection(root: text, as_json: bool) -> Result<text, text>:
+    val inventory = file_read_regular_no_follow_bounded_bytes(root + "/config/tools/products.sdn", 131072)?
+    val version = file_read_regular_no_follow_bounded(root + "/release/version.sdn", 65536)?
+    val support = file_read_regular_no_follow_bounded(root + "/release/support.sdn", 65536)?
+    val products = project_release_products(inventory, version, support)?
+    if as_json: Ok(_product_projection_json(products)) else: Ok(_product_projection_sdn(products))
+
+fn _release_products_error(reason: text, as_json: bool) -> i64:
+    if as_json:
+        print json_value_serialize(json_value_object_from([
+            ("output_version", JsonValue.Str("simple-release-products/1")),
+            ("command", JsonValue.Str("release products")), ("status", JsonValue.Str("rejected")),
+            ("mutation", JsonValue.Str("none")), ("reason", JsonValue.Str(reason))]))
+    else:
+        error("release", reason)
+    1
+
+@allow(primitive_api) # reason: CLI JSON mode selector and conventional integer process exit status preserve the release command contract
+pub fn run_release_products(args: [text], as_json: bool) -> i64:
+    val options = parse_log_options(args)
+    if not options.valid:
+        return _release_products_error(options.error, as_json or options.log_mode == "json")
+    val json = as_json or options.log_mode == "json"
+    var root = ""
+    var index = 0
+    while index < args.len():
+        val arg = args[index]
+        val width = log_option_argument_width(arg)
+        if width > 0:
+            index = index + width
+            continue
+        if arg == "--help" or arg == "-h":
+            print "simple release products [--root=PATH] [--json]"
+            return 0
+        if arg.starts_with("--root=") and arg.byte_len() > 7 and root == "":
+            root = arg.substring(7)
+        else:
+            return _release_products_error("Unknown or duplicate release products argument: {arg}", json)
+        index = index + 1
+    if root == "": root = "."
+    match load_release_product_projection(root, json):
+        case Err(reason): return _release_products_error(reason, json)
+        case Ok(output):
+            print output
+            return 0
+
+fn main() -> i64:
+    val input = get_cli_args()
+    val args = if input.len() > 0 and input[0] == "release": input[1:] else: input
+    if args.len() > 0 and args[0] == "products":
+        return run_release_products(args[1:], false)
+    run_release_products(args, false)

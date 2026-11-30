@@ -1,0 +1,241 @@
+# Read-only integrity consumer. No payload bytes escape and no filesystem writes
+# occur; only bounded metadata and path inventories are retained. Public data
+# objects are not authorization. The registry wrapper requires a trusted plan.
+use app.pkg.archive.{PackageArchiveLimits}
+use app.pkg.archive_descriptor.{validate_package_archive_descriptor}
+use app.pkg.archive_integrity.{INTEGRITY_MAX_BYTES, INTEGRITY_MAX_PAYLOAD_FILES, INTEGRITY_SCHEMA}
+use app.pkg.archive_paths.{PackageArchivePathSetV1}
+use app.pkg.archive_selection.{PackageArchiveSelection}
+use app.pkg.archive_spool.{PackageArchiveSpoolV1}
+use app.pkg.archive_stream.{PackageArchiveStream, PackageArchiveStreamStep, PackageArchiveStreamReceipt}
+use app.pkg.registry_install.{PackageRegistryInstallPlan}
+use app.pkg.registry_spool.{_require_registry_spool_policy}
+use std.common.archive.ustar.{UstarFile}
+use std.common.archive.ustar_stream.{UstarStreamEvent}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.crypto.sha256.{Sha256StreamV1, sha256_stream_v1_new}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+
+pub enum PackageIntegrityStreamPhaseV1:
+    Between
+    Metadata
+    Payload
+    Failed
+    Finished
+
+pub class PackageIntegrityStreamV1:
+    expected: PackageArchiveSelection
+    spool_selection: PackageArchiveSelection
+    var phase: PackageIntegrityStreamPhaseV1
+    var paths: [UstarFile]
+    var metadata: [u8]
+    var expected_hashes: Dict<text, text>
+    var seen: Dict<text, bool>
+    var path_inventory: PackageArchivePathSetV1
+    var hash: Sha256StreamV1
+    @allow(primitive_api) # reason: exact USTAR declared member length and consumed byte count
+    var remaining: i64
+
+    static fn create(expected: PackageArchiveSelection, spool_selection: PackageArchiveSelection) -> Result<PackageIntegrityStreamV1, text>:
+        if expected.artifact.sha256 != spool_selection.artifact.sha256 or
+                expected.artifact.length != spool_selection.artifact.length or
+                expected.sidecar_sha256 != spool_selection.sidecar_sha256:
+            return Err("Stream spool differs from the exact registry selection")
+        Ok(PackageIntegrityStreamV1(expected: expected, spool_selection: spool_selection,
+            phase: PackageIntegrityStreamPhaseV1.Between, paths: [], metadata: [],
+            expected_hashes: {}, seen: {}, path_inventory: PackageArchivePathSetV1.create(), hash: sha256_stream_v1_new(), remaining: 0))
+
+    me accept(event: UstarStreamEvent) -> Result<(), text>:
+        if self.phase == PackageIntegrityStreamPhaseV1.Failed or self.phase == PackageIntegrityStreamPhaseV1.Finished:
+            return Err("Package integrity stream is unavailable")
+        match self.consume(event):
+            case Ok(_): Ok(())
+            case Err(reason):
+                self.phase = PackageIntegrityStreamPhaseV1.Failed
+                self.metadata = []
+                Err(reason)
+
+    me consume(event: UstarStreamEvent) -> Result<(), text>:
+        match event:
+            case UstarStreamEvent.Start(header):
+                if self.phase != PackageIntegrityStreamPhaseV1.Between:
+                    return Err("Package stream contains overlapping entries")
+                val count = self.paths.len()
+                if count >= INTEGRITY_MAX_PAYLOAD_FILES + 2: return Err("Package payload member limit exceeded")
+                if count == 0 and header.path != "metadata/package.sdn": return Err("Package descriptor must be first")
+                if count == 1 and header.path != "metadata/integrity.sdn": return Err("Package integrity table must be second")
+                if header.size < 0: return Err("Negative package member length")
+                var inventory = self.path_inventory
+                val accepted_path = inventory.accept(header.path)
+                self.path_inventory = inventory
+                accepted_path?
+                self.paths.push(UstarFile(path: header.path, mode: header.mode, data: []))
+                self.remaining = header.size
+                if count < 2:
+                    val cap = if count == 0: 65536 else: INTEGRITY_MAX_BYTES
+                    if header.size > cap: return Err("Package metadata byte limit exceeded")
+                    self.metadata = []
+                    self.phase = PackageIntegrityStreamPhaseV1.Metadata
+                else:
+                    if not self.expected_hashes.contains_key(header.path): return Err("Unlisted package payload member")
+                    if self.seen.contains_key(header.path): return Err("Duplicate package payload member")
+                    self.hash = sha256_stream_v1_new()
+                    self.phase = PackageIntegrityStreamPhaseV1.Payload
+                Ok(())
+            case UstarStreamEvent.Data(bytes):
+                if self.phase != PackageIntegrityStreamPhaseV1.Metadata and self.phase != PackageIntegrityStreamPhaseV1.Payload:
+                    return Err("Package data outside a member")
+                if bytes.len() > 8192 or bytes.len() > self.remaining: return Err("Package member data exceeds declared length or chunk limit")
+                self.remaining = self.remaining - bytes.len()
+                if self.phase == PackageIntegrityStreamPhaseV1.Metadata:
+                    for byte in bytes: self.metadata.push(byte)
+                else:
+                    var hash = self.hash
+                    val accepted = hash.update(bytes)
+                    self.hash = hash
+                    if not accepted: return Err("Cannot hash package member")
+                Ok(())
+            case UstarStreamEvent.End:
+                if self.remaining != 0: return Err("Truncated package member")
+                if self.phase == PackageIntegrityStreamPhaseV1.Metadata:
+                    self.finish_metadata()?
+                elif self.phase == PackageIntegrityStreamPhaseV1.Payload:
+                    var hash = self.hash
+                    val digest = hash.finish_hex()
+                    self.hash = hash
+                    val path = self.paths[self.paths.len() - 1].path
+                    match digest:
+                        case Some(value):
+                            if value != self.expected_hashes[path]: return Err("Package payload SHA-256 mismatch: {path}")
+                        case None: return Err("Cannot finalize package member SHA-256")
+                    self.seen[path] = true
+                else: return Err("Package member end without start")
+                self.phase = PackageIntegrityStreamPhaseV1.Between
+                Ok(())
+
+    me finish_metadata() -> Result<(), text>:
+        val first = self.paths.len() == 1
+        val cap = if first: 65536 else: INTEGRITY_MAX_BYTES
+        val limits = SdnStrictLimitsV1(max_source_bytes: cap, max_depth: 16, max_nodes: 65536,
+            max_rows: 256, max_cells: 4096, max_columns: 64)
+        val value = match sdn_parse_strict_bytes_v1(self.metadata, limits):
+            case Ok(document): document.value
+            case Err(issue): return Err("Invalid streamed package metadata: {issue.code}")
+        val canonical = text_to_bytes_linear(sdn_encode_canonical(value))
+        if canonical.len() != self.metadata.len():
+            # The canonical packer emits a terminal LF on the descriptor.
+            # Check the exact optional delimiter before comparing every byte.
+            if self.metadata.len() != canonical.len() + 1: return Err("Package metadata is not canonical SDN")
+            if self.metadata[canonical.len()] != 10u8: return Err("Package metadata is not canonical SDN")
+        var index = 0
+        while index < canonical.len():
+            if canonical[index] != self.metadata[index]: return Err("Package metadata is not canonical SDN")
+            index = index + 1
+        if first:
+            val files = [UstarFile(path: "metadata/package.sdn", mode: self.paths[0].mode, data: self.metadata)]
+            validate_package_archive_descriptor(files, self.expected.identity, self.expected.artifact.variant)?
+            validate_package_archive_descriptor(files, self.spool_selection.identity, self.spool_selection.artifact.variant)?
+        else:
+            match value:
+                case SdnValue.Dict(fields):
+                    if fields.keys().len() != 2: return Err("Unknown package integrity metadata field")
+                case _: return Err("Package integrity metadata must be a mapping")
+            match value.get("schema"):
+                case Some(SdnValue.String(schema)):
+                    if schema != INTEGRITY_SCHEMA: return Err("Unsupported package integrity schema")
+                case _: return Err("Package integrity metadata requires a schema")
+            val entries = match value.get("files"):
+                case Some(SdnValue.Dict(values)): values
+                case _: return Err("Package integrity metadata requires files")
+            if entries.keys().len() > INTEGRITY_MAX_PAYLOAD_FILES: return Err("Package integrity member limit exceeded")
+            for path in entries.keys():
+                match entries[path]:
+                    case SdnValue.String(digest):
+                        if not sha256_lower_hex_valid(digest): return Err("Invalid package payload digest")
+                        self.expected_hashes[path] = digest
+                    case _: return Err("Package payload digest must be text")
+        self.metadata = []
+        Ok(())
+
+    me finish(receipt: PackageArchiveStreamReceipt) -> Result<PackageArchiveStreamReceipt, text>:
+        if self.phase != PackageIntegrityStreamPhaseV1.Between or self.paths.len() < 2 or
+                self.seen.keys().len() != self.expected_hashes.keys().len() or receipt.files != self.paths.len():
+            self.phase = PackageIntegrityStreamPhaseV1.Failed
+            return Err("Incomplete package stream integrity coverage")
+        if receipt.compressed_bytes != self.expected.artifact.length:
+            self.phase = PackageIntegrityStreamPhaseV1.Failed
+            return Err("Package stream compressed length mismatch")
+        self.phase = PackageIntegrityStreamPhaseV1.Finished
+        Ok(receipt)
+
+# Consumes and closes the spool on either outcome. No activation or staged files.
+@allow(primitive_api) # reason: maximum uncompressed member byte budget passed to the bounded decoder
+pub fn verify_registry_archive_spool_v1(plan: PackageRegistryInstallPlan, owned: PackageArchiveSpoolV1,
+        limits: PackageArchiveLimits, maximum_entry: i64) -> Result<PackageArchiveStreamReceipt, text>:
+    var owner = PackageSpoolIntegrityVerifierV1(spool: owned)
+    val result = owner.verify(plan, limits, maximum_entry)
+    match owner.close():
+        case Err(reason):
+            match result:
+                case Err(failure): Err(failure + "; package verifier cleanup failed: " + reason)
+                case Ok(_): Err("Package verifier cleanup failed: " + reason)
+        case Ok(_): result
+
+class PackageSpoolIntegrityVerifierV1:
+    var spool: PackageArchiveSpoolV1
+
+    me close() -> Result<(), text>:
+        var source = self.spool
+        val result = source.close()
+        self.spool = source
+        result
+
+    @allow(primitive_api) # reason: maximum uncompressed member byte budget passed to the bounded decoder
+    me verify(plan: PackageRegistryInstallPlan,
+            limits: PackageArchiveLimits, maximum_entry: i64) -> Result<PackageArchiveStreamReceipt, text>:
+        _require_registry_spool_policy(plan)?
+        var integrity = PackageIntegrityStreamV1.create(plan.selection, self.spool.selection)?
+        var decoder = match PackageArchiveStream.create(limits, maximum_entry):
+            case Ok(value): value
+            case Err(_): return Err("Invalid package stream limits")
+        var archive_hash = sha256_stream_v1_new()
+        var offset = 0
+        var ended = false
+        while true:
+            val step = match decoder.pull():
+                case Ok(value): value
+                case Err(_): return Err("Invalid package gzip/USTAR stream")
+            match step:
+                case PackageArchiveStreamStep.NeedInput:
+                    if ended: return Err("Package stream requested bytes after EOF")
+                    if offset == plan.selection.artifact.length:
+                        match decoder.finish_input():
+                            case Err(_): return Err("Invalid package compressed EOF")
+                            case Ok(_): ended = true
+                    else:
+                        val remaining = plan.selection.artifact.length - offset
+                        val count = if remaining < 8192: remaining else: 8192
+                        var source = self.spool
+                        val read = source.read_at(offset, count)
+                        self.spool = source
+                        val bytes = read?
+                        if bytes.len() != count: return Err("Truncated verified spool read")
+                        if not archive_hash.update(bytes): return Err("Cannot hash consumed package stream")
+                        match decoder.feed(bytes):
+                            case Err(_): return Err("Package stream input refused")
+                            case Ok(_): offset = offset + count
+                case PackageArchiveStreamStep.Events(events):
+                    for event in events: integrity.accept(event)?
+                case PackageArchiveStreamStep.Finished(receipt):
+                    if not ended or offset != plan.selection.artifact.length: return Err("Premature package stream completion")
+                    match archive_hash.finish_hex():
+                        case Some(digest):
+                            if digest != plan.selection.artifact.sha256: return Err("Consumed package stream SHA-256 mismatch")
+                        case None: return Err("Cannot finalize consumed package stream SHA-256")
+                    val verified = integrity.finish(receipt)?
+                    _require_registry_spool_policy(plan)?
+                    return Ok(verified)

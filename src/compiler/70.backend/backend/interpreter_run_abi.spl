@@ -1,15 +1,24 @@
 # Narrow adapters for canonical runtime externs used by source run capture.
-use compiler.backend.backend_types.{BackendError, Value}
+use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_option_v1}
 use std.nogc_sync_mut.sffi.collection_capture.{
     collection_capture_note_size, collection_capture_note_lookup,
     collection_capture_note_materialization, collection_capture_note_hash_probe,
     collection_capture_note_filter, collection_capture_note_loop
 }
 
+use std.nogc_sync_mut.io.retained_file_abi.{rt_file_open_under_root_read_v1}
 use std.nogc_sync_mut.sffi.fs.{io_file_open}
+use std.nogc_sync_mut.sffi.platform.{package_host_evidence_raw}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{StagedFileMode, file_apply_staged_mode_under_root,
+    file_read_regular_no_follow_bounded_bytes, _read_no_follow_failure_code}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.io.process_governor.{
+    rt_atomic_int_new, rt_atomic_int_load, rt_atomic_int_compare_exchange,
+    spl_thread_cpu_count
+}
 use std.common.hash.xxh3.{xxh3_128_hex}
-use std.common.text_bytes.{text_to_utf8_bytes}
+use std.common.text_bytes.{bytes_to_text, text_to_utf8_bytes}
 
 # Interpreted text has no stable machine address, so `rt_string_data` hands the
 # interpreted `rt_io_file_open_*(ptr, len)` twins an opaque handle (base + index)
@@ -63,6 +72,65 @@ fn interpreter_bytes_value(s: text) -> Value:
     for b in s.bytes(): out.push(Value.Int(b))
     Value.Array(out)
 
+# The runtime consumes real byte arrays. Interpreted array elements must be
+# unboxed and checked before crossing the runtime boundary.
+fn interpreter_bytes_to_text_abi(args: [Value]) -> Result<Value, BackendError>:
+    if args.len() != 1:
+        return Err(BackendError.runtime_error("rt_bytes_to_text takes one argument", None))
+    var bytes: [u8] = []
+    match args[0]:
+        case Value.Array(items):
+            for item in items:
+                match item:
+                    case Value.Int(byte):
+                        if byte < 0 or byte > 255:
+                            return Ok(Value.Nil)
+                        bytes.push(byte as u8)
+                    case _: return Ok(Value.Nil)
+        case _: return Ok(Value.Nil)
+    match bytes_to_text(bytes):
+        case Some(converted): Ok(Value.String(converted))
+        case _: Ok(Value.Nil)
+
+# Keep no-follow and size admission in the compiled filesystem owner. Only
+# marshal the retained binary content into values for the interpreted caller.
+fn interpreter_bounded_binary_read_abi(args: [Value]) -> Result<Value, BackendError>:
+    if args.len() != 2:
+        return Err(BackendError.runtime_error("Bounded binary read takes (path, max_bytes)", None))
+    val path = match args[0]:
+        case Value.String(value): value
+        case _: return Err(BackendError.type_error("Bounded binary read path must be text", None))
+    val maximum = match args[1]:
+        case Value.Int(value): value
+        case _: return Err(BackendError.type_error("Bounded binary read limit must be an integer", None))
+    if maximum < 0:
+        return Err(BackendError.type_error("Bounded binary read limit cannot be negative", None))
+    match file_read_regular_no_follow_bounded_bytes(path, maximum):
+        case Ok(bytes):
+            var items: [Value] = []
+            for byte in bytes:
+                items.push(Value.Int(byte as i64))
+            val payload = backend_value_array_v1(items)
+            Ok(backend_value_option_v1(Some(payload)))
+        case Err(_): Ok(backend_value_option_v1(None))
+
+fn interpreter_staged_mode_abi(args: [Value]) -> Result<Value, BackendError>:
+    if args.len() != 3:
+        return Err(BackendError.runtime_error("Staged mode requires a root, relative path and mode", None))
+    val root = match args[0]:
+        case Value.String(value): value
+        case _: return Err(BackendError.type_error("Staged mode root must be text", None))
+    val relative = match args[1]:
+        case Value.String(value): value
+        case _: return Err(BackendError.type_error("Staged mode relative path must be text", None))
+    val mode = match args[2]:
+        case Value.Int(value): value
+        case _: return Err(BackendError.type_error("Staged mode must be an integer", None))
+    match file_apply_staged_mode_under_root(root, relative, mode):
+        case Ok(StagedFileMode.PosixVerified): Ok(Value.Int(1))
+        case Ok(StagedFileMode.WindowsNative): Ok(Value.Int(2))
+        case Err(_): Ok(Value.Int(0))
+
 # Interpreted rt_process_run_bounded_bytes(cmd, args, timeout_ms, max_bytes):
 # the AOT `_tuple` facade takes cmd split into (ptr, len); the interpreter has
 # no such split, so the four declared arguments run the compiled text capture
@@ -94,6 +162,72 @@ fn interpreter_process_abi(name: text, args: [Value]) -> Result<Value, BackendEr
     val captured = process_run_bounded(cmd, argv, timeout_ms, max_bytes)
     Some(Ok(Value.Tuple([interpreter_bytes_value(captured.0), interpreter_bytes_value(captured.1), Value.Int(captured.2)])))
 
+# Governor atomics have process lifetime in the compiled owner. Retain the same
+# native handles here, and never dereference an integer not issued by this
+# adapter. The interpreted source still owns its actual process-slot policy.
+var interp_governor_atomic_handles: [i64] = []
+
+fn interpreter_governor_integer(args: [Value], index: i64, name: text) -> Result<i64, BackendError>:
+    match args[index]:
+        case Value.Int(value): Ok(value)
+        case _: Err(BackendError.type_error("{name} argument {index} must be an integer", None))
+
+@representation_boundary(kind: "ffi", reason: "marshal only canonical process-governor CPU and issued atomic handles into their existing native implementations", reviewers: ["ormastes", "codex"], capabilities: ["ffi"])
+fn interpreter_process_governor_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if name == "spl_thread_cpu_count":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("spl_thread_cpu_count takes no arguments", None)))
+        val count: i64 = unsafe(capabilities: [ffi]):
+            spl_thread_cpu_count()
+        if count < 1:
+            return Some(Err(BackendError.runtime_error("native CPU-count provider returned no available CPUs", None)))
+        return Some(Ok(Value.Int(count)))
+
+    val expected = if name == "rt_atomic_int_new" or name == "rt_atomic_int_load": 1 else: if name == "rt_atomic_int_compare_exchange": 3 else: -1
+    if expected < 0:
+        return None
+    if args.len() != expected:
+        return Some(Err(BackendError.runtime_error("{name} requires {expected} integer argument(s)", None)))
+    val first = match interpreter_governor_integer(args, 0, name):
+        case Ok(value): value
+        case Err(error): return Some(Err(error))
+    if name == "rt_atomic_int_new":
+        val handle: i64 = unsafe(capabilities: [ffi]):
+            rt_atomic_int_new(first)
+        if handle <= 0:
+            return Some(Err(BackendError.runtime_error("native process-governor atomic allocation failed", None)))
+        interp_governor_atomic_handles.push(handle)
+        return Some(Ok(Value.Int(handle)))
+    if not interp_governor_atomic_handles.contains(first):
+        return Some(Err(BackendError.runtime_error("process-governor atomic handle was not issued by this interpreter", None)))
+    if name == "rt_atomic_int_load":
+        val value: i64 = unsafe(capabilities: [ffi]):
+            rt_atomic_int_load(first)
+        return Some(Ok(Value.Int(value)))
+    val current = match interpreter_governor_integer(args, 1, name):
+        case Ok(value): value
+        case Err(error): return Some(Err(error))
+    val replacement = match interpreter_governor_integer(args, 2, name):
+        case Ok(value): value
+        case Err(error): return Some(Err(error))
+    val exchanged: bool = unsafe(capabilities: [ffi]):
+        rt_atomic_int_compare_exchange(first, current, replacement)
+    Some(Ok(Value.Bool(exchanged)))
+
+@representation_boundary(kind: "ffi", reason: "Validated scalar-buffer payload-root ABI handoff to retained file owner", reviewers: ["ormastes", "opus-review"], capabilities: [ffi, raw_ptr])
+fn interpreter_payload_root_open_abi(args: [Value]) -> Result<Value, BackendError>:
+    if args.len() != 4: return Ok(Value.Int(-1))
+    var values: [i64] = []
+    for arg in args:
+        match arg:
+            case Value.Int(value): values.push(value)
+            case _: return Ok(Value.Int(-1))
+    if values[1] < 1 or values[1] > 32760 or values[3] < 1 or values[3] > 32760:
+        return Ok(Value.Int(-1))
+    val handle = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_file_open_under_root_read_v1(values[0], values[1], values[2], values[3])
+    Ok(Value.Int(handle))
+
 fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], program_args: [text]) -> Result<Value, BackendError>?:
     if not external: return None
     # rt_xxh3_128_text has no interpreter binding; without this it returned nil
@@ -104,6 +238,27 @@ fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], p
             case Value.String(s): return Some(Ok(Value.String(xxh3_128_hex(text_to_utf8_bytes(s)))))
             case _: return Some(Err(BackendError.type_error("rt_xxh3_128_text argument must be text", None)))
     val module_name = if owner.starts_with("std."): "lib." + owner.substring(4) else: owner
+    if module_name == "lib.nogc_sync_mut.io.retained_file_abi" and name == "rt_file_open_under_root_read_v1":
+        return Some(interpreter_payload_root_open_abi(args))
+    if module_name == "lib.nogc_sync_mut.io.process_governor":
+        return interpreter_process_governor_abi(name, args)
+    if name == "rt_package_host_evidence" and module_name == "lib.nogc_sync_mut.sffi.platform" and args.len() == 0:
+        return Some(Ok(Value.String(package_host_evidence_raw())))
+    if name == "rt_bytes_to_text" and (module_name == "lib.common.base_encoding.utilities" or module_name == "lib.common.text_bytes"):
+        return Some(interpreter_bytes_to_text_abi(args))
+    if module_name == "lib.nogc_sync_mut.io.file_ops":
+        if name == "rt_file_read_regular_no_follow_bounded_bytes":
+            return Some(interpreter_bounded_binary_read_abi(args))
+        if name == "rt_file_apply_under_root_posix_mode" or name == "rt_file_apply_under_root_mode_tagged_v1":
+            return Some(interpreter_staged_mode_abi(args))
+        if name == "rt_file_read_regular_no_follow_last_failure" and args.len() == 0:
+            return Some(Ok(Value.Int(_read_no_follow_failure_code())))
+    if name == "rt_dir_is_real_no_follow" and module_name == "lib.nogc_sync_mut.io.dir_ops":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("No-follow directory probe takes one path", None)))
+        match args[0]:
+            case Value.String(path): return Some(Ok(Value.Bool(dir_is_real_no_follow(path))))
+            case _: return Some(Err(BackendError.type_error("No-follow directory probe path must be text", None)))
     if name == "rt_process_run_bounded_bytes" or name == "rt_io_file_open_read" or name == "rt_io_file_open_write" or name == "rt_io_file_open_append":
         if val r = interpreter_process_abi(name, args): return Some(r)
         return interpreter_io_abi(name, args)

@@ -1,0 +1,97 @@
+# CLI adapter for local and GitHub registry submissions.
+use app.pkg.github_registration.{prepare_github_registration}
+use app.pkg.manifest.{parse_manifest_file}
+use app.pkg.register.{register_local_submission}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.sdn.{SdnValue}
+use std.common.json.serializer.{json_escape_string}
+use std.log.{error}
+
+struct RegistrationOptions:
+    repository: text
+    registry_path: text
+    github_cli: text?
+
+fn parse_registration_options(args: [text]) -> Result<RegistrationOptions, text>:
+    var repository = ""
+    var registry_path = ""
+    var github_cli: text? = None
+    var index = 0
+    while index < args.len():
+        val arg = args[index]
+        if arg == "--repository" or arg == "--registry-path":
+            if index + 1 >= args.len() or args[index + 1].starts_with("--"):
+                return Err("Missing value for {arg}")
+            index = index + 1
+            if arg == "--repository":
+                if repository != "": return Err("Duplicate --repository")
+                repository = args[index]
+            else:
+                if registry_path != "": return Err("Duplicate --registry-path")
+                registry_path = args[index]
+        elif arg.starts_with("--repository="):
+            if repository != "": return Err("Duplicate --repository")
+            repository = arg.substring(13)
+        elif arg.starts_with("--registry-path="):
+            if registry_path != "": return Err("Duplicate --registry-path")
+            registry_path = arg.substring(16)
+        elif arg.starts_with("--github-cli="):
+            if github_cli.? or arg.byte_len() <= 13:
+                return Err("Specify --github-cli=FILE once")
+            github_cli = Some(arg.substring(13))
+        elif arg == "--json" or arg == "--human" or arg == "--llm" or arg == "--stdout" or arg == "--quiet" or arg == "--no-progress":
+            pass
+        elif arg == "--log-mode" or arg == "--surface" or arg == "--progress":
+            if index + 1 >= args.len(): return Err("Missing value for {arg}")
+            index = index + 1
+        elif arg.starts_with("--log-mode=") or arg.starts_with("--surface=") or arg.starts_with("--progress="):
+            pass
+        else:
+            return Err("Unknown registration argument: {arg}")
+        index = index + 1
+    if repository == "": return Err("Registration requires --repository")
+    if registry_path == "":
+        return Err("Registration requires an explicit --registry-path")
+    Ok(RegistrationOptions(repository: repository, registry_path: registry_path, github_cli: github_cli))
+
+fn run_register_command(project_dir: text, args: [text], as_json: bool) -> i64:
+    val options = match parse_registration_options(args):
+        case Ok(value): value
+        case Err(message):
+            error("pkg", "pkg register: {message}")
+            return 1
+    val manifest = match parse_manifest_file("{project_dir}/package.sdn"):
+        case Ok(value): value
+        case Err(message):
+            error("pkg", "pkg register: {message}")
+            return 1
+    if val github_cli = options.github_cli:
+        return _run_github_registration(options, manifest.name, github_cli, as_json)
+    val receipt = match register_local_submission(options.registry_path, manifest.name, options.repository):
+        case Ok(value): value
+        case Err(message):
+            error("pkg", "pkg register: {message}")
+            return 1
+    if as_json:
+        val request = json_escape_string(receipt.request_id)
+        val record = json_escape_string(receipt.record_path)
+        print "{\"status\":\"submitted\",\"authority\":\"local_development\",\"identity_verified\":false,\"request_id\":\"{request}\",\"record_path\":\"{record}\"}"
+    else:
+        val request = sdn_encode_canonical(SdnValue.String(receipt.request_id))
+        val record = sdn_encode_canonical(SdnValue.String(receipt.record_path))
+        print "status: submitted\nauthority: local_development\nidentity_verified: false\nrequest_id: {request}\nrecord_path: {record}"
+    0
+
+fn _run_github_registration(options: RegistrationOptions, name: text, github_cli: text, as_json: bool) -> i64:
+    val receipt = match prepare_github_registration(options.registry_path, name, options.repository, github_cli):
+        case Ok(value): value
+        case Err(message):
+            error("pkg", "pkg register: {message}")
+            return 1
+    if as_json:
+        val path = json_escape_string(receipt.record_path)
+        print "{\"status\":\"prepared\",\"authority\":\"github\",\"request_id\":\"{receipt.request_id}\",\"record_path\":\"{path}\"}"
+    else:
+        val path = sdn_encode_canonical(SdnValue.String(receipt.record_path))
+        print "status: prepared\nauthority: github\nrequest_id: {receipt.request_id}\nrecord_path: {path}"
+    0

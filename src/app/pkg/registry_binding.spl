@@ -1,0 +1,74 @@
+# Client trust settings selected by the caller from outside package inputs.
+use app.pkg.release_sidecar.{_release_integer, _release_mapping, _release_optional_text, _release_text}
+use std.common.binary_inspect.{hex_char_value}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1, bounded_http_target_v1}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io.sffi_common.{is_absolute_path}
+
+val PACKAGE_REGISTRY_BINDING_MAX_BYTES = 4096
+
+pub enum PackageSnapshotSignatureRoute:
+    Fixed
+    ContentAddressed
+
+pub struct PackageRegistryBinding:
+    registry: text
+    metadata: BoundedHttpTargetV1
+    snapshot_signature_route: PackageSnapshotSignatureRoute
+    snapshot_key: [u8]
+    release_shard_key: [u8]
+
+pub fn load_package_registry_binding(trusted_path: text, expected_registry: text) -> Result<PackageRegistryBinding, text>:
+    if not is_absolute_path(trusted_path):
+        return Err("Registry client binding requires an explicitly selected absolute file path")
+    val bytes = file_read_regular_no_follow_bounded_bytes(trusted_path, PACKAGE_REGISTRY_BINDING_MAX_BYTES)?
+    decode_package_registry_binding(bytes, expected_registry)
+
+pub fn decode_package_registry_binding(bytes: [u8], expected_registry: text) -> Result<PackageRegistryBinding, text>:
+    if bytes.len() == 0 or bytes.len() > PACKAGE_REGISTRY_BINDING_MAX_BYTES:
+        return Err("Registry client binding is empty or exceeds its byte limit")
+    val limits = SdnStrictLimitsV1(max_source_bytes: PACKAGE_REGISTRY_BINDING_MAX_BYTES, max_depth: 5,
+        max_nodes: 32, max_rows: 0, max_cells: 0, max_columns: 0)
+    val record = match sdn_parse_strict_bytes_v1(bytes, limits):
+        case Ok(document): document.value
+        case Err(issue): return Err("Invalid registry client binding ({issue.code}) at line {issue.line}: {issue.message}")
+    _bind_package_registry_fields(record, expected_registry)
+
+fn _bind_package_registry_fields(record: SdnValue, expected_registry: text) -> Result<PackageRegistryBinding, text>:
+    if _release_text(record, "schema")? != "simple-registry-client-binding/1" or _release_integer(record, "protocol")? != 1:
+        return Err("Unsupported registry client binding schema or protocol")
+    val registry = _release_text(record, "registry")?
+    if registry != expected_registry:
+        return Err("Registry client binding names a different registry")
+    val metadata = _release_mapping(record, "metadata")?
+    val endpoint = _release_text(metadata, "endpoint")?
+    val address = _release_text(metadata, "connection_ipv4")?
+    val target = bounded_http_target_v1(endpoint, address, false)?
+    val signature_route_value = _release_optional_text(metadata, "snapshot_signature_route")? ?? "fixed"
+    if signature_route_value != "fixed" and signature_route_value != "content-addressed":
+        return Err("Unsupported registry snapshot signature route")
+    val signature_route = if signature_route_value == "fixed": PackageSnapshotSignatureRoute.Fixed else: PackageSnapshotSignatureRoute.ContentAddressed
+    val trust = _release_mapping(record, "trust")?
+    val snapshot = _release_text(trust, "snapshot_ed25519")?
+    val shard = _release_text(trust, "release_shard_ed25519")?
+    if snapshot == shard:
+        return Err("Registry snapshot and release shard keys must be distinct")
+    val snapshot_key = _decode_registry_public_key(snapshot)?
+    val release_shard_key = _decode_registry_public_key(shard)?
+    Ok(PackageRegistryBinding(registry: registry, metadata: target, snapshot_signature_route: signature_route,
+        snapshot_key: snapshot_key, release_shard_key: release_shard_key))
+
+fn _decode_registry_public_key(value: text) -> Result<[u8], text>:
+    if not sha256_lower_hex_valid(value) or value == "0000000000000000000000000000000000000000000000000000000000000000":
+        return Err("Registry signing key requires 32 nonzero canonical lowercase hex-encoded key bytes")
+    var key: [u8] = []
+    for index in 0..32:
+        val offset = index * 2
+        val high = hex_char_value(value.substring(offset, offset + 1))
+        val low = hex_char_value(value.substring(offset + 1, offset + 2))
+        key.push((high * 16 + low) as u8)
+    Ok(key)

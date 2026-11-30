@@ -1,0 +1,74 @@
+use std.spec.*
+use std.sdn.{parse, SdnValue}
+use app.pkg.register.{validate_registration_package, validate_registration_repository,
+    registration_request_content, registration_request_id, registration_record,
+    register_local_submission, read_registration_submission}
+use app.io.mod.{env_get, dir_create_all, file_write, file_read, file_delete, dir_remove_all}
+
+extern fn rt_getpid() -> i64
+
+fn registration_fixture_root() -> text:
+    # Only this test-owned directory is mutated; no default registry is inferred.
+    val temporary = env_get("TEMP") ?? "/tmp"
+    "{temporary}/simple-registration-unit-{rt_getpid()}"
+
+describe "untrusted local development registration":
+    it "requires a bounded scoped lowercase package identifier":
+        expect(validate_registration_package("@alice/editor").is_ok()).to_equal(true)
+        for invalid in ["editor", "@Alice/editor", "@alice/../editor", "@alice/", "@alice/editor@1.0"]:
+            expect(validate_registration_package(invalid).is_err()).to_equal(true)
+
+    it "accepts only canonical HTTPS GitHub repository locations":
+        expect(validate_registration_repository("https://github.com/manual-fixture/greeting").is_ok()).to_equal(true)
+        for invalid in ["http://github.com/alice/editor", "https://github.com.evil/alice/editor",
+            "https://token@github.com/alice/editor", "https://github.com/alice/editor?token=secret",
+            "https://github.com/alice/editor/extra", "https://github.com/alice/editor.git"]:
+            expect(validate_registration_repository(invalid).is_err()).to_equal(true)
+
+    it "derives stable authority-separated request identities":
+        val original = registration_request_id("manual.fixture", "@alice/editor", "https://github.com/alice/editor").unwrap()
+        val same = registration_request_id("manual.fixture", "@alice/editor", "https://github.com/alice/editor").unwrap()
+        val other = registration_request_id("other.fixture", "@alice/editor", "https://github.com/alice/editor").unwrap()
+        expect(original.len()).to_equal(64)
+        # Independent .NET SHA256 oracle over the canonical sorted SDN identity.
+        expect(original).to_equal("1784c3fcc58ed7d14e079bbd1d7767a50c5a3bc9e49db2bb19201516ca1b04c2")
+        expect(same).to_equal(original)
+        expect(other == original).to_equal(false)
+
+    it "writes real independently readable records and retries without replacing bytes":
+        val root = registration_fixture_root()
+        expect(dir_create_all(root)).to_equal(true)
+        expect(file_write("{root}/registry.sdn", "registry:\n    id: manual.fixture\n    protocol: 1\n    status: development\n")).to_equal(true)
+        val first = register_local_submission(root, "@alice/editor", "https://github.com/alice/editor").unwrap()
+        expect(first.reused).to_equal(false)
+        val before = file_read(first.record_path)
+        val parsed = parse(before).unwrap()
+        expect(parsed.get("schema")).to_equal(Some(SdnValue.String("simple-registry-registration/1")))
+        expect(parsed.get("identity_verified")).to_equal(Some(SdnValue.Bool(false)))
+        expect(parsed.get("status")).to_equal(Some(SdnValue.String("submitted")))
+        val independent = read_registration_submission(first.record_path).unwrap()
+        expect(independent.package_id).to_equal("@alice/editor")
+        val retry = register_local_submission(root, "@alice/editor", "https://github.com/alice/editor").unwrap()
+        expect(retry.reused).to_equal(true)
+        expect(retry.request_id).to_equal(first.request_id)
+        expect(file_read(retry.record_path)).to_equal(before)
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "refuses conflicting existing data without overwriting it":
+        val root = registration_fixture_root() + "-conflict"
+        expect(dir_create_all(root + "/submissions")).to_equal(true)
+        expect(file_write("{root}/registry.sdn", "registry:\n    id: manual.fixture\n    protocol: 1\n    status: development\n")).to_equal(true)
+        val identity = registration_request_id("manual.fixture", "@alice/editor", "https://github.com/alice/editor").unwrap()
+        val path = "{root}/submissions/{identity}.sdn"
+        expect(file_write(path, "status: accepted\n")).to_equal(true)
+        expect(register_local_submission(root, "@alice/editor", "https://github.com/alice/editor").is_err()).to_equal(true)
+        expect(file_read(path)).to_equal("status: accepted\n")
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "refuses implicit authority and production descriptors":
+        expect(register_local_submission("registry", "@alice/editor", "https://github.com/alice/editor").is_err()).to_equal(true)
+        val root = registration_fixture_root() + "-production"
+        expect(dir_create_all(root)).to_equal(true)
+        expect(file_write("{root}/registry.sdn", "registry:\n    id: manual.fixture\n    protocol: 1\n    status: production\n")).to_equal(true)
+        expect(register_local_submission(root, "@alice/editor", "https://github.com/alice/editor").is_err()).to_equal(true)
+        expect(dir_remove_all(root)).to_equal(true)

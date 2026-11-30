@@ -4,7 +4,9 @@
 # Parses the package manifest from SDN format.
 # Fields: name, version, description, author, license, dependencies.
 
-use std.sdn.{parse, SdnValue}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.sdn.parser.{parse_config}
+use std.common.sdn.value.{SdnValue}
 use app.pkg.version.{SemVer, VersionConstraint}
 use std.io_runtime.{file_exists, file_read}
 
@@ -31,25 +33,28 @@ impl Dependency:
     fn cache_key() -> text:
         """Key for local cache directory naming."""
         if self.is_git():
-            # Use sanitized git URL + branch/tag/rev
-            var key = self.git_url
-            key = key.replace("https://", "")
-            key = key.replace("http://", "")
-            key = key.replace("git@", "")
-            key = key.replace(":", "-")
-            key = key.replace("/", "-")
-            key = key.replace(".git", "")
-            if self.git_tag != "":
-                key = "{key}-{self.git_tag}"
+            val reference = if self.git_tag != "":
+                "tag:" + self.git_tag
             elif self.git_rev != "":
-                key = "{key}-{self.git_rev}"
-            elif self.git_branch != "" and self.git_branch != "main":
-                key = "{key}-{self.git_branch}"
-            key
+                "commit:" + self.git_rev
+            else:
+                "branch:" + self.git_branch
+            sha256_text("simple-package-git-cache-v2:" + "{self.git_url.byte_len()}:" + self.git_url + reference)
         elif self.is_path():
             "path-{self.name}"
         else:
             "{self.name}-{self.version_constraint}"
+
+    fn legacy_git_cache_key() -> text:
+        """Find an existing verified locked checkout using the original layout."""
+        var key = self.git_url
+        key = key.replace("https://", "")
+        key = key.replace("http://", "")
+        key = key.replace("git@", "")
+        key = key.replace(":", "-")
+        key = key.replace("/", "-")
+        key = key.replace(".git", "")
+        "{key}-{self.git_rev}"
 
     fn to_text() -> text:
         if self.is_git():
@@ -178,7 +183,7 @@ fn parse_deps_dict(value: SdnValue?) -> [Dependency]:
     var deps: [Dependency] = []
     val section = match value:
         Some(item): item
-        nil: return deps
+        _: return deps
     match section:
         case SdnValue.Dict(d):
             for (name, v) in d:
@@ -189,73 +194,58 @@ fn parse_deps_dict(value: SdnValue?) -> [Dependency]:
 
 
 # Parse package.sdn from source text
-fn parse_manifest(source: text) -> Result<PackageManifest, text>:
-    val result = parse(source)
-    match result:
-        case Err(e):
-            return Err("Failed to parse package.sdn: {e.message()}")
-        case Ok(root):
-            var name = ""
-            var version = "0.1.0"
-            var description = ""
-            var author = ""
-            var license = ""
-            var main_entry = "src/main.spl"
+fn _package_manifest_text(record: SdnValue, field: text) -> text?:
+    match record.get(field):
+        case Some(SdnValue.String(value)): Some(value)
+        case _: None
 
-            # Extract package section
-            val pkg = root.get("package")
-            if val Some(pkg_val) = pkg:
-                val n = pkg_val.get("name")
-                if val Some(item) = n:
-                    match item:
-                        case SdnValue.String(s): name = s
-                        case _: pass
+fn _package_manifest_metadata(root: SdnValue, package: SdnValue, field: text, default: text) -> Result<text, text>:
+    val flat = _package_manifest_text(root, field)
+    match _package_manifest_text(package, field):
+        case Some(nested):
+            if (flat ?? nested) != nested:
+                return Err("Conflicting package.sdn values for '{field}'")
+            Ok(nested)
+        case _: Ok(flat ?? default)
 
-                val v = pkg_val.get("version")
-                if val Some(item) = v:
-                    match item:
-                        case SdnValue.String(s): version = s
-                        case _: pass
+fn parse_manifest(source: text, install_inputs: bool = false) -> Result<PackageManifest, text>:
+    match parse_config(source):
+        case Err(e): Err("Failed to parse package.sdn: {e}")
+        case Ok(root): _bind_package_manifest(root, install_inputs)
 
-                val desc = pkg_val.get("description")
-                if val Some(item) = desc:
-                    match item:
-                        case SdnValue.String(s): description = s
-                        case _: pass
+fn _bind_package_manifest(root: SdnValue, install_inputs: bool = false) -> Result<PackageManifest, text>:
+    val package = root.get("package") ?? SdnValue.Null
+    val name = _package_manifest_metadata(root, package, "name", "")?
+    val version = _package_manifest_metadata(root, package, "version", "0.1.0")?
+    val description = _package_manifest_metadata(root, package, "description", "")?
+    val author = _package_manifest_metadata(root, package, "author", "")?
+    val license = _package_manifest_metadata(root, package, "license", "")?
+    val main_entry = _package_manifest_metadata(root, package, "main", "src/main.spl")?
+    val deps = if install_inputs: _install_manifest_dependencies(root, "dependencies")? else: parse_deps_dict(root.get("dependencies"))
+    val dev_deps = if install_inputs: _install_manifest_dependencies(root, "dev_dependencies")? else: parse_deps_dict(root.get("dev_dependencies"))
+    Ok(PackageManifest(name: name, version: version, description: description, author: author, license: license,
+        main_entry: main_entry, dependencies: deps, dev_dependencies: dev_deps))
 
-                val auth = pkg_val.get("author")
-                if val Some(item) = auth:
-                    match item:
-                        case SdnValue.String(s): author = s
-                        case _: pass
 
-                val lic = pkg_val.get("license")
-                if val Some(item) = lic:
-                    match item:
-                        case SdnValue.String(s): license = s
-                        case _: pass
-
-                val main = pkg_val.get("main")
-                if val Some(item) = main:
-                    match item:
-                        case SdnValue.String(s): main_entry = s
-                        case _: pass
-
-            # Parse dependencies
-            val deps = parse_deps_dict(root.get("dependencies"))
-            val dev_deps = parse_deps_dict(root.get("dev_dependencies"))
-
-            Ok(PackageManifest(
-                name: name,
-                version: version,
-                description: description,
-                author: author,
-                license: license,
-                main_entry: main_entry,
-                dependencies: deps,
-                dev_dependencies: dev_deps
-            ))
-
+fn _install_manifest_dependencies(root: SdnValue, field: text) -> Result<[Dependency], text>:
+    val top = root.get(field)
+    val nested = match root.get("project"):
+        case Some(project): project.get(field)
+        case None: None
+    if top.? and nested.?:
+        return Err("Declare '{field}' once, at the manifest root or in 'project'")
+    val configured = match top:
+        case Some(value): Some(value)
+        case None: nested
+    match configured:
+        case None: Ok([])
+        case Some(SdnValue.Null): Ok([])
+        case Some(SdnValue.Dict(items)): Ok(parse_deps_dict(Some(SdnValue.Dict(items))))
+        case Some(SdnValue.Array(items)):
+            if items.len() == 0:
+                return Ok([])
+            Err("Package install requires a '{field}' mapping. Resolve interface declarations with 'simple lock'.")
+        case _: Err("Package install requires a '{field}' mapping")
 
 # Parse package.sdn from file path
 fn parse_manifest_file(path: text) -> Result<PackageManifest, text>:

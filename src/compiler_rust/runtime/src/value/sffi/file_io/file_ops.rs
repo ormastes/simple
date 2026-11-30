@@ -1240,6 +1240,34 @@ pub extern "C" fn rt_file_write_under_root_bytes(root: RuntimeValue, rel: Runtim
     }
 }
 
+/// Root-relative permissions retain the same no-follow handle model as reads
+/// and writes. This is the split-text ABI twin of runtime_native.c.
+#[no_mangle]
+pub unsafe extern "C" fn rt_file_apply_under_root_posix_mode(
+    root_ptr: *const u8, root_len: u64, rel_ptr: *const u8, rel_len: u64, mode: i64,
+) -> i64 {
+    if !runtime_capability_allowed(WRITE_FILE_CAPABILITY_ID) || root_ptr.is_null() || rel_ptr.is_null() ||
+        root_len == 0 || rel_len == 0 || root_len > 32767 || rel_len > 32767 {
+        return 0;
+    }
+    let root = std::str::from_utf8(std::slice::from_raw_parts(root_ptr, root_len as usize));
+    let rel = std::str::from_utf8(std::slice::from_raw_parts(rel_ptr, rel_len as usize));
+    match (root, rel) {
+        (Ok(root), Ok(rel)) => super::under_root::apply_mode_under_root(root, rel, mode),
+        _ => 0,
+    }
+}
+
+/// Explicit RuntimeValue ABI; it delegates to the same validated filesystem
+/// operation rather than guessing permissions from a path-based stat.
+#[no_mangle]
+pub extern "C" fn rt_file_apply_under_root_mode_tagged_v1(root: RuntimeValue, rel: RuntimeValue, mode: i64) -> i64 {
+    let (root_ptr, root_len) = (rt_string_data(root), rt_string_len(root));
+    let (rel_ptr, rel_len) = (rt_string_data(rel), rt_string_len(rel));
+    if root_len <= 0 || rel_len <= 0 { return 0; }
+    unsafe { rt_file_apply_under_root_posix_mode(root_ptr, root_len as u64, rel_ptr, rel_len as u64, mode) }
+}
+
 /// Synchronize the cached write-at handle when it matches `path`.
 ///
 /// Falls back to `rt_file_fsync` when the current thread has no matching
@@ -4037,4 +4065,25 @@ mod byte_text_utf8_invariant_tests {
             assert!(rt_bytes_to_text(array).is_nil());
         }
     }
+}
+
+/// Native scalar-buffer ABI; transfers an OS descriptor, never a runtime tuple.
+#[no_mangle]
+pub unsafe extern "C" fn rt_file_open_under_root_read_v1(root_ptr: *const u8, root_len: i64,
+        rel_ptr: *const u8, rel_len: i64) -> i64 {
+    if !runtime_capability_allowed(READ_FILE_CAPABILITY_ID) || root_ptr.is_null() || rel_ptr.is_null() ||
+            !(1..=32760).contains(&root_len) || !(1..=32760).contains(&rel_len) { return -1; }
+    let root = std::str::from_utf8(std::slice::from_raw_parts(root_ptr, root_len as usize));
+    let rel = std::str::from_utf8(std::slice::from_raw_parts(rel_ptr, rel_len as usize));
+    let (Ok(root), Ok(rel)) = (root, rel) else { return -1; };
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        let Ok(file) = super::under_root::open_payload_under_root(root, rel) else { return -1; };
+        #[cfg(windows)]
+        { use std::os::windows::io::IntoRawHandle; file.into_raw_handle() as isize as i64 }
+        #[cfg(target_os = "linux")]
+        { use std::os::fd::IntoRawFd; file.into_raw_fd() as i64 }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    { let _ = (root, rel); -1 }
 }

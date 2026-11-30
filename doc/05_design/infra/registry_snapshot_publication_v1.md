@@ -1,0 +1,79 @@
+# Signed snapshot publication write planner
+
+Status: pure planner with native Windows diagnostic evidence. No signing,
+private-seed access, provisioning, deployment or end-to-end install is claimed.
+
+The Windows diagnostic from `8f31d2a6f31` passed exact replay with no
+activation, same-generation conflict and rollback refusal, and rejection of
+tampered signatures and invalid approval scope. Its executable SHA-256 is
+`de27e1cd43775e91a0493a0441d2f7ef9916ac8a0a1d4306a65fafeecb6885b2`.
+This run used native assertions derived from the SSpec scenarios.
+
+`plan_package_snapshot_publication_v1(unsigned, signed, approval, current)`
+consumes the existing unsigned export and detached signer result, an independently
+authenticated exact approval/scope, and authenticated current durable state. It
+reuses the signer's complete preflight without signing: canonical hashes/paths,
+reachable policy/shards/sidecars, variants, locations, signing roles and keys all
+retain their existing validation. Every detached signature is separately matched
+to its exact request and verified with the scoped public key. The ordinary client
+snapshot verification boundary is exercised as well. Missing, extra, duplicated,
+misbound or invalid signatures fail; there is no unsigned fallback.
+
+The supported client route must be explicitly ContentAddressed. Fixed
+snapshot.ed25519 requires coordinated changes to a mutable pair and is refused.
+The signer's root signature, identified internally as snapshot.ed25519, becomes
+the immutable `objects/sha256/<snapshot-sha256>.ed25519` object required by that
+client route. Exact versioned snapshot bytes are also retained under its `.sdn`
+digest path. Shard signatures, sidecars, shard documents and policy documents
+remain immutable dependencies. No fixed mutable signature alias is written.
+
+The plan has three ordered responsibilities for the authenticated writer:
+
+1. Apply each immutable put with CreateOrVerifyIdentical semantics. An existing
+   path must contain the exact expected bytes; never overwrite a conflicting
+   object, repack metadata or reinterpret a put success as verification.
+2. Establish every require_verified_present entry by exact length and SHA-256
+   readback at the intended serving location. This includes both signature and
+   metadata objects. Keep old referenced immutable generations available.
+   Verify the serving profile too: Sdn means application/sdn and DetachedEd25519
+   means application/octet-stream, with no Content-Encoding/transfer transforms.
+   The immutable-set digest binds those media requirements. A host unable to
+   serve the current client's strict metadata HTTP profile is unsupported.
+3. Only after those prerequisites, execute the single conditional activation:
+   put the exact snapshot.sdn bytes and next durable head using
+   VerifiedDependenciesAndCompareExchange semantics. Recheck authenticated
+   approval, current state and trusted time before commit; do not activate after
+   its signed expiry. The plan is not an ordinary unconditional PUT permission.
+
+The CAS expectation includes registry, generation, snapshot digest, policy
+revision, denial-content digest and the canonical immutable-object-set digest.
+That set digest binds all dependency paths/lengths/hashes, including the exact
+signature bytes. Uninitialized requires verified absence and genesis generation1.
+Existing generations may advance monotonically; a delayed/conflicting job fails
+CAS instead of replacing newer state. Denial changes require a higher policy
+revision. The same generation is idempotent only when the complete expected head
+and immutable set agree. An exact replay has no activation operation, but retains
+dependency verification/repair puts; it does not prove remote objects still exist.
+
+The writer must provide a real atomic authority for the head/pointer transition,
+or a separately reviewed durable coordination/recovery protocol. Two unrelated
+database/object-store writes or a best-effort read-then-PUT are insufficient.
+Providers lacking the required CAS capability must refuse this plan. Deployment
+destination credentials and registry-root binding come from trusted configuration,
+never from package locations, a project-relative directory or public structs.
+
+Approval/current-state structs and an approval receipt hash are not provenance.
+The caller must authenticate them independently and approve the exact export and
+role keys. A planner cannot check live revocation, reserve a generation, update
+client trust or establish publication privileges. No secret key is accepted or
+returned. Installability here means complete, signed metadata and the supported
+client fetch routes under the chosen trust binding; policy may still deny an
+individual package, and artifact availability/runtime qualification is separate.
+
+Focused SSpec constructs real signatures using public RFC8032 test seeds in the
+test harness only. It checks immutable root-signature placement, all dependency
+paths and the sole activation put; reconstructs metadata for the actual pure
+client install planner; and covers replay, rollback, same-generation conflicts,
+policy-revision conflicts, signature/path corruption, changed documents and the
+unsupported fixed-signature route. These cases remain unrun in this lane; no
+competing native build or remote mutation was started.

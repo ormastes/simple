@@ -1,0 +1,108 @@
+# Artifact-only HTTP framing. Retains only the bounded header; each feed emits
+# at most its current input chunk's body bytes, never a complete body array.
+# A byte-count receipt is NOT SHA-256 verification or permission to activate.
+# Call finish only after actual transport EOF. Sink writes remain private and
+# disposable until the whole operation's length/hash/policy checks succeed.
+use std.nogc_sync_mut.http_client.bounded_response_v1.{BOUNDED_HTTP_HEADER_LIMIT_V1,
+    bounded_http_artifact_response_length_v1, _bounded_http_artifact_bounds_v1, _bounded_http_ascii_header}
+
+pub enum ArtifactHttpResponsePhaseV1:
+    Header
+    Body
+    Finished
+    Failed
+
+# reason: counts are exact HTTP wire byte lengths, not domain identity or authority
+@allow(primitive_api)
+pub struct ArtifactHttpBodyReceiptV1:
+    body_bytes: i64
+    header_bytes: i64
+
+# reason: internal HTTP framing cursors and quotas count wire bytes; phase is explicit rather than a public Boolean state flag
+@allow(primitive_api)
+pub class ArtifactHttpReadV1:
+    expected_length: i64
+    max_artifact: i64
+    var header: [u8]
+    var received: i64
+    var phase: ArtifactHttpResponsePhaseV1
+    var failure: text
+
+    @allow(primitive_api) # reason: caller-authenticated Content-Length and explicit artifact byte ceiling initialize the wire framing state
+    static fn create(expected_length: i64, max_artifact: i64) -> Result<ArtifactHttpReadV1, text>:
+        _bounded_http_artifact_bounds_v1(expected_length, max_artifact)?
+        Ok(ArtifactHttpReadV1(expected_length: expected_length, max_artifact: max_artifact,
+            header: [], received: 0, phase: ArtifactHttpResponsePhaseV1.Header, failure: ""))
+
+    @allow(primitive_api) # reason: next socket read size is a bounded wire-byte count including one trailing-data sentinel
+    fn read_limit() -> i64:
+        if self.phase == ArtifactHttpResponsePhaseV1.Failed or self.phase == ArtifactHttpResponsePhaseV1.Finished:
+            return 0
+        val left = if self.phase == ArtifactHttpResponsePhaseV1.Header:
+            BOUNDED_HTTP_HEADER_LIMIT_V1 + 1 - self.header.len()
+        else:
+            self.expected_length + 1 - self.received
+        if left < 1: return 0
+        if left < 8192: left else: 8192
+
+    me feed(chunk: [u8]) -> Result<[u8], text>:
+        if self.phase == ArtifactHttpResponsePhaseV1.Failed:
+            return Err(self.failure)
+        if self.phase == ArtifactHttpResponsePhaseV1.Finished:
+            return Err("http_artifact_reader_finished")
+        if chunk.len() > 1048576:
+            return self.fail_bytes("http_artifact_chunk_limit")
+        var index = 0
+        while self.phase == ArtifactHttpResponsePhaseV1.Header and index < chunk.len():
+            if self.header.len() >= BOUNDED_HTTP_HEADER_LIMIT_V1:
+                return self.fail_bytes("http_header_limit")
+            var header = self.header
+            header.push(chunk[index])
+            self.header = header
+            index = index + 1
+            val size = self.header.len()
+            if size < 4: continue
+            if (self.header[size - 4] == 13u8 and self.header[size - 3] == 10u8 and
+                    self.header[size - 2] == 13u8 and self.header[size - 1] == 10u8):
+                val header_text = match _bounded_http_ascii_header(self.header, size):
+                    case Ok(value): value
+                    case Err(reason): return self.fail_bytes(reason)
+                match bounded_http_artifact_response_length_v1(header_text, self.expected_length, self.max_artifact):
+                    case Err(reason): return self.fail_bytes(reason)
+                    case Ok(_): self.phase = ArtifactHttpResponsePhaseV1.Body
+            elif size == BOUNDED_HTTP_HEADER_LIMIT_V1:
+                return self.fail_bytes("http_header_limit")
+        if self.phase == ArtifactHttpResponsePhaseV1.Header:
+            return Ok([])
+        val body_count = chunk.len() - index
+        if body_count > self.expected_length - self.received:
+            return self.fail_bytes("http_trailing_bytes")
+        var body: [u8] = []
+        while index < chunk.len():
+            body.push(chunk[index])
+            index = index + 1
+        self.received = self.received + body_count
+        Ok(body)
+
+    me finish() -> Result<ArtifactHttpBodyReceiptV1, text>:
+        if self.phase == ArtifactHttpResponsePhaseV1.Failed:
+            return Err(self.failure)
+        if self.phase == ArtifactHttpResponsePhaseV1.Finished:
+            return Err("http_artifact_reader_finished")
+        if self.phase == ArtifactHttpResponsePhaseV1.Header:
+            self.phase = ArtifactHttpResponsePhaseV1.Failed
+            self.failure = "http_header_truncated"
+            return Err(self.failure)
+        if self.received != self.expected_length:
+            self.phase = ArtifactHttpResponsePhaseV1.Failed
+            self.failure = "http_body_length_mismatch"
+            return Err(self.failure)
+        self.phase = ArtifactHttpResponsePhaseV1.Finished
+        Ok(ArtifactHttpBodyReceiptV1(body_bytes: self.received, header_bytes: self.header.len()))
+
+    me fail_bytes(reason: text) -> Result<[u8], text>:
+        self.phase = ArtifactHttpResponsePhaseV1.Failed
+        self.failure = reason
+        Err(reason)
+
+export ArtifactHttpReadV1, ArtifactHttpBodyReceiptV1, ArtifactHttpResponsePhaseV1

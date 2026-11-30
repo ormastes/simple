@@ -34,4 +34,5 @@ Configuration files for build, test, packaging, and tooling.
 | `t32_stm_linux_hidden.t32` | TRACE32 STM configuration |
 | `themes` | Theme definitions |
 | `traceability.sdn` | Traceability configuration |
+| `tools` | Product/source/version/evidence inventory; see [tools/FILE.md](tools/FILE.md) |
 | `FILE.md` | This manifest |

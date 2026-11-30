@@ -1,0 +1,106 @@
+# Operator-selected reviewed ledger and provider executable are trust inputs.
+# Neither the proposal nor a successful report grants publisher authorship.
+use app.pkg.publish_request_review.{TrustedGithubPublisherEvidenceV1, prepare_package_release_review_v1,
+    require_package_release_provider_v1}
+use app.pkg.github_registration.{observe_github_public_repository_for_review, observe_github_release_for_review_v1}
+use app.pkg.publish_remote_observation.{validate_github_release_observations_v1, _remote_git_sha}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io.sffi_common.{is_absolute_path}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
+use std.log.{error}
+
+pub struct PackageReviewSubmissionArguments:
+    request: text
+    namespace: text
+    github_cli: text
+    approved_source_commit: text
+
+pub fn parse_review_submission_arguments(args: [text]) -> Result<PackageReviewSubmissionArguments, text>:
+    var values: Dict<text, text> = {}
+    for arg in args:
+        val equals = arg.index_of("=") ?? -1
+        if equals < 3: return Err("Review options require --name=value")
+        val key = arg.substring(0, equals)
+        val value = arg.substring(equals + 1)
+        if not ["--request", "--namespace", "--github-cli", "--approved-source-commit"].contains(key) or values.contains_key(key):
+            return Err("Unknown or duplicate review option")
+        if key == "--approved-source-commit":
+            _remote_git_sha(value)?
+        elif not is_absolute_path(value): return Err("Review inputs must be explicit absolute paths")
+        values[key] = value
+    for key in ["--request", "--namespace", "--github-cli"]:
+        if not values.contains_key(key): return Err("Missing review option: " + key)
+    val approved = if values.contains_key("--approved-source-commit"): values["--approved-source-commit"] else: ""
+    Ok(PackageReviewSubmissionArguments(request: values["--request"], namespace: values["--namespace"], github_cli: values["--github-cli"],
+        approved_source_commit: approved))
+
+fn _run_review_submission(options: PackageReviewSubmissionArguments) -> Result<SdnValue, text>:
+    val request = file_read_regular_no_follow_bounded_bytes(options.request, 2097152)?
+    val namespace = file_read_regular_no_follow_bounded_bytes(options.namespace, 16384)?
+    val prepared = prepare_package_release_review_v1(request, namespace)?
+    val observed = observe_github_public_repository_for_review(options.github_cli, prepared.proposal.repository)?
+    val binding = TrustedGithubPublisherEvidenceV1(repository: observed.identity.repository,
+        owner_id: observed.identity.owner_id, repository_id: observed.identity.repository_id)
+    val reviewed = require_package_release_provider_v1(prepared, binding)?
+    val identity = reviewed.selection.identity
+    var fields: Dict<text, SdnValue> = {"status": SdnValue.String("review_inputs_valid"),
+        "authority": SdnValue.String("review_only_not_admitted"), "publisher_authorship_verified": SdnValue.Bool(false),
+        "request_id": SdnValue.String(reviewed.request_id), "registry": SdnValue.String(identity.registry),
+        "package": SdnValue.String(identity.name), "version": SdnValue.String(identity.version),
+        "repository": SdnValue.String(reviewed.repository), "tag": SdnValue.String(reviewed.tag),
+        "github_owner_id": SdnValue.Int(binding.owner_id),
+        "github_repository_id": SdnValue.Int(binding.repository_id),
+        "archive_sha256": SdnValue.String(reviewed.selection.artifact.sha256),
+        "archive_length": SdnValue.Int(reviewed.selection.artifact.length)}
+    var needed = reviewed.evidence_needed
+    if options.approved_source_commit != "":
+        val collected = observe_github_release_for_review_v1(options.github_cli, reviewed.repository, reviewed.tag)?
+        val matched = validate_github_release_observations_v1(reviewed, binding, options.approved_source_commit,
+            observed.response, collected.release, collected.reference, collected.annotated_tags)?
+        fields["remote_metadata_matched"] = SdnValue.Bool(true)
+        fields["approved_source_commit"] = SdnValue.String(matched.approved_source_commit)
+        fields["release_id"] = SdnValue.Int(matched.release_id)
+        fields["asset_id"] = SdnValue.Int(matched.asset_id)
+        needed = matched.evidence_needed
+    var pending: [SdnValue] = []
+    for item in needed: pending.push(SdnValue.String(item))
+    fields["evidence_needed"] = SdnValue.Array(pending)
+    Ok(SdnValue.Dict(fields))
+
+fn _review_json(value: SdnValue) -> JsonValue:
+    match value:
+        case SdnValue.String(item): JsonValue.Str(item)
+        case SdnValue.Bool(item): JsonValue.Bool(item)
+        case SdnValue.Int(item): JsonValue.Int(item)
+        case SdnValue.Array(items):
+            var values: [JsonValue] = []
+            for item in items: values.push(_review_json(item))
+            JsonValue.Array(values)
+        case SdnValue.Dict(items):
+            var fields: [(text, JsonValue)] = []
+            for key in items.keys(): fields.push((key, _review_json(items[key])))
+            json_value_object_from(fields)
+        case _: JsonValue.Null
+
+@allow(primitive_api) # reason: CLI serialization flag and conventional process exit status cross the command dispatch boundary
+pub fn run_review_submission_command(args: [text], as_json: bool) -> i64:
+    if args.len() == 1:
+        if args[0] == "--help" or args[0] == "-h":
+            print "review-submission --request=ABSOLUTE_FILE --namespace=REVIEWED_ABSOLUTE_LEDGER --github-cli=ABSOLUTE_GH_EXECUTABLE [--json]"
+            print "  --approved-source-commit=EXACT_HEX opts into read-only immutable release/asset/tag metadata observations"
+            return 0
+    val result = match parse_review_submission_arguments(args):
+        case Ok(options): _run_review_submission(options)
+        case Err(reason): Err(reason)
+    match result:
+        case Ok(report):
+            if as_json: print json_value_serialize(_review_json(report))
+            else: print sdn_encode_canonical(report)
+            0
+        case Err(reason):
+            if as_json:
+                print json_value_serialize(json_value_object_from([("status", JsonValue.Str("rejected")), ("reason", JsonValue.Str(reason))]))
+            else: error("review-submission", reason)
+            1

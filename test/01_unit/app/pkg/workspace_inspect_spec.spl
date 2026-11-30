@@ -1,0 +1,51 @@
+use std.spec.*
+use app.pkg.manifest.{parse_manifest}
+use app.pkg.lock.{LockFile}
+use app.pkg.install.{lock_input_source}
+use app.pkg.workspace_inspect.{WorkspacePackageReport, workspace_lock_status, workspace_selected_dependencies,
+    workspace_observation, workspace_report_matches, render_workspace_packages}
+
+fn workspace_inspection_source() -> text:
+    "name: example\nversion: 1.0.0\ndependencies:\n    core:\n        path: ../core\ndev_dependencies:\n    tests:\n        path: ../tests\n"
+
+describe "read-only workspace package observations":
+    it "selects only declared production aliases unless dev is explicit":
+        val manifest = parse_manifest(workspace_inspection_source(), true).unwrap()
+        val production = workspace_selected_dependencies(manifest, false).unwrap()
+        val development = workspace_selected_dependencies(manifest, true).unwrap()
+        expect(production.len()).to_equal(1)
+        expect(production[0].name).to_equal("core")
+        expect(development.len()).to_equal(2)
+        expect(development[1].name).to_equal("tests")
+
+    it "distinguishes absent, legacy, matching, edited and changed dev locks":
+        val source = workspace_inspection_source()
+        val bound = LockFile(version: 2, entries: [], input_source: lock_input_source(source, false))
+        expect(workspace_lock_status(None, source, false)).to_equal("missing")
+        expect(workspace_lock_status(Some(LockFile.empty()), source, false)).to_equal("unbound_legacy")
+        expect(workspace_lock_status(Some(bound), source, false)).to_equal("matching")
+        expect(workspace_lock_status(Some(bound), source + "\n", false)).to_equal("stale_inputs")
+        expect(workspace_lock_status(Some(bound), source, true)).to_equal("stale_inputs")
+
+    it "rejects an ambiguous alias before inspecting any views":
+        val source = "name: example\ndependencies:\n    same:\n        path: ../core\ndev_dependencies:\n    same:\n        path: ../tests\n"
+        val manifest = parse_manifest(source, true).unwrap()
+        expect(workspace_selected_dependencies(manifest, false).is_ok()).to_be(true)
+        expect(workspace_selected_dependencies(manifest, true).is_err()).to_be(true)
+
+    it "never accepts missing or dirty views from a matching lock alone":
+        for state in ["view_missing", "dirty", "source_mismatch", "tree_unknown", "unsupported_registry_workspace"]:
+            val report = WorkspacePackageReport(manifest: "package.sdn", lock_status: "matching", selection: "production",
+                packages: [workspace_observation("core", "git", "1.0.0", state, "none")])
+            expect(workspace_report_matches(report)).to_be(false)
+
+    it "reports mutable path identity with an explicit proof limitation":
+        val report = WorkspacePackageReport(manifest: "package.sdn", lock_status: "matching", selection: "production",
+            packages: [workspace_observation("core", "path", "1.0.0", "mutable_link_identity", "mutable_link_identity_only")])
+        expect(workspace_report_matches(report)).to_be(true)
+        expect(render_workspace_packages(report, false)).to_contain("mutable_link_identity_only")
+        expect(render_workspace_packages(report, true)).to_contain("\"workspace\"")
+
+    it "fails even an empty selection when input authority is absent":
+        val report = WorkspacePackageReport(manifest: "simple.sdn", lock_status: "missing", selection: "production", packages: [])
+        expect(workspace_report_matches(report)).to_be(false)

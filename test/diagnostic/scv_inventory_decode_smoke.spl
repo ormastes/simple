@@ -1,0 +1,49 @@
+# Candidate-only direct-script regression. This does not admit a compiler,
+# exercise the general SSpec runner, or qualify package installation.
+use std.scv.compile_source_inventory.{compile_source_inventory_decode_v1}
+use std.common.crypto.sha256.{sha256_text}
+
+fn main() -> i64:
+    if sha256_text("") != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855":
+        print "FAIL empty SHA256 vector"
+        return 1
+    if sha256_text("abc") != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad":
+        print "FAIL abc SHA256 vector"
+        return 1
+    if sha256_text("한글") != "bd87f9bb68b67d2fa1cb82b6751820e946d5b1316d25d5fd96512fb4be44a2a8":
+        print "FAIL UTF-8 SHA256 vector"
+        return 1
+    val digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    val row = "src/a.spl|{digest}|{digest}|{digest}|{digest}|{digest}|42"
+    val wire = "simple-compile-source-inventory-v1\ngeneration=7\ncount=1\n{row}"
+    val parsed = compile_source_inventory_decode_v1(wire)
+    if not parsed.valid or parsed.inventory.is_none():
+        print "FAIL canonical vector: {parsed.reason}"
+        return 1
+    val inventory = parsed.inventory!
+    # Independent .NET SHA256 oracle over the exact UTF-8 wire literal.
+    if parsed.digest != "ecb4b4bcea16bdb75347dc3b61c8768ab4945bfbac1d4b71521901c00ac59399":
+        print "FAIL canonical wire SHA256"
+        return 1
+    if inventory.generation != 7 or inventory.entries.len() != 1:
+        print "FAIL canonical generation or count"
+        return 1
+    val entry = inventory.entries[0]
+    if entry.source_identity != "src/a.spl" or entry.byte_count != 42 or entry.content_digest != digest:
+        print "FAIL canonical decoded values"
+        return 1
+    val extra = compile_source_inventory_decode_v1(wire + "|extra")
+    if extra.valid or extra.reason != "inventory-row-invalid":
+        print "FAIL extra field rejection: {extra.reason}"
+        return 1
+    val short = "src/a.spl|abc|{digest}|{digest}|{digest}|{digest}|42"
+    val invalid = compile_source_inventory_decode_v1("simple-compile-source-inventory-v1\ngeneration=7\ncount=1\n{short}")
+    if invalid.valid or invalid.reason != "inventory-noncanonical":
+        print "FAIL malformed digest fallback: {invalid.reason}"
+        return 1
+    val mixed = compile_source_inventory_decode_v1("simple-compile-source-inventory-v1\ngeneration=7\ncount=2\n{short}\nsrc/b.spl|broken")
+    if mixed.valid or mixed.reason != "inventory-row-invalid":
+        print "FAIL row-error precedence: {mixed.reason}"
+        return 1
+    print "PASS candidate decoder smoke: 4 wire cases and 3 SHA256 vectors"
+    0

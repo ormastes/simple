@@ -1,0 +1,47 @@
+# Bounded 32KiB deterministic block/split oracle. No production IO/codec shell.
+use std.nogc_sync_mut.compression.gzip.package_stored_encoder_v1.{GzipStoredEncoderV1,
+    GzipStoredEncodeLimitsV1, GzipStoredEncodeErrorV1, GzipStoredEncodeReceiptV1}
+
+fn required_bytes(value: Result<[u8], GzipStoredEncodeErrorV1>) -> [u8]:
+    match value:
+        case Ok(bytes): bytes
+        case Err(_): panic("stored boundary encoder refused")
+
+fn boundary_wire(split: i64) -> [u8]:
+    var encoder: GzipStoredEncoderV1 = match GzipStoredEncoderV1.create(GzipStoredEncodeLimitsV1(
+            max_input_bytes: 32768, max_output_bytes: 32796, max_chunk_bytes: split)):
+        case Ok(value): value
+        case Err(_): panic("stored boundary limits refused")
+    var wire = required_bytes(encoder.start())
+    var chunk: [u8] = []
+    for index in 0..split: chunk.push((index % 256) as u8)
+    for index in 0..(32768 / split):
+        val output = required_bytes(encoder.update(chunk))
+        assert(output.len() <= 32773, "stored output chunk bound")
+        assert(encoder.pending.len() < 32768, "stored pending block bound")
+        for byte in output: wire.push(byte)
+    for byte in required_bytes(encoder.finish()): wire.push(byte)
+    val receipt: GzipStoredEncodeReceiptV1 = match encoder.receipt():
+        case Ok(value): value
+        case Err(_): panic("stored boundary receipt refused")
+    assert(receipt.input_bytes == 32768 and receipt.output_bytes == 32796, "stored boundary receipt mismatch")
+    assert(wire.len() == 32796, "stored boundary wire length")
+    assert(wire[10] == 0u8 and wire[11] == 0u8 and wire[12] == 128u8, "full stored BFINAL/LEN")
+    assert(wire[13] == 255u8 and wire[14] == 127u8, "full stored NLEN")
+    assert(wire[32783] == 1u8 and wire[32784] == 0u8 and wire[32785] == 0u8, "empty final block")
+    wire
+
+fn emit_wire(label: text, wire: [u8]):
+    val alphabet = "0123456789abcdef"
+    var hex: [text] = []
+    for byte in wire:
+        val value = byte as i64
+        hex.push(alphabet.substring(value / 16, value / 16 + 1))
+        hex.push(alphabet.substring(value % 16, value % 16 + 1))
+    print "{label}={hex.join("")}"
+
+fn main() -> i64:
+    emit_wire("GZIP_STORED_4096_HEX", boundary_wire(4096))
+    emit_wire("GZIP_STORED_8192_HEX", boundary_wire(8192))
+    print "PASS stored32KiB boundary vectors emitted; independent decoder/split equality still required"
+    0

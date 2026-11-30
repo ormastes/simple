@@ -1,0 +1,309 @@
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.registry_policy.{_decode_package_install_policy_fields}
+use app.pkg.registry_release_shard.{PackageReleaseShardTrust, verify_package_release_shard, verify_package_release_versions,
+    verify_package_release_shard_catalog, lookup_package_release_shard, package_release_shard_versions,
+    registry_release_shard_key, _bind_release_shard_reference, _bind_release_shard_versions, _bind_release_shard_catalog}
+use app.pkg.registry_snapshot.{PackageShardRequest, PackageSnapshotTrust, bind_package_snapshot_shard, verify_package_snapshot, _bind_package_snapshot}
+use std.common.sdn.value.{SdnValue}
+
+fn main() -> i64:
+    val identity = PackageDescriptorIdentity(registry: "simple.official", name: "@alice/editor", version: "1.2.0", kind: "app")
+    val digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    val parent_trust = PackageSnapshotTrust(registry: identity.registry, snapshot_key: [], release_shard_key: [],
+        now_unix_seconds: 100, minimum_generation: 8, previous_sha256: Some(digest), minimum_policy_revision: 3)
+    val dependency_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    val request = PackageShardRequest(shard: "a0", minimum_generation: 8, previous_sha256: Some(digest))
+    match verify_package_snapshot([97u8], [], parent_trust):
+        case Ok(_):
+            print "FAIL accepted an unsigned registry snapshot"
+            return 1
+        case Err(reason):
+            if not reason.contains("scoped Ed25519 keys"):
+                print "FAIL unexpected unsigned snapshot verdict: {reason}"
+                return 1
+    val snapshot = SdnValue.Dict({"schema": SdnValue.String("simple-registry-snapshot/1"),
+        "registry": SdnValue.String(identity.registry), "generation": SdnValue.Int(8), "policy_revision": SdnValue.Int(3),
+        "issued_unix_seconds": SdnValue.Int(80), "expires_unix_seconds": SdnValue.Int(125),
+        "shards": SdnValue.Dict({"a0": SdnValue.String(digest), "b0": SdnValue.String(dependency_digest)}),
+        "policy": SdnValue.Dict({"length": SdnValue.Int(700), "sha256": SdnValue.String(digest)})})
+    val reference = match _bind_package_snapshot(snapshot, digest, parent_trust):
+        case Ok(parsed): parsed
+        case Err(reason):
+            print "FAIL rejected matched snapshot fields: {reason}"
+            return 1
+    val trust = match bind_package_snapshot_shard(reference, request):
+        case Ok(bound): bound
+        case Err(reason):
+            print "FAIL rejected matched snapshot shard: {reason}"
+            return 1
+    if trust.expected_sha256 != digest or reference.policy_sha256 != digest or reference.policy_length != 700:
+        print "FAIL snapshot reference changed the policy or shard binding"
+        return 1
+    val dependency_request = PackageShardRequest(shard: "b0", minimum_generation: 0, previous_sha256: None)
+    match bind_package_snapshot_shard(reference, dependency_request):
+        case Ok(bound):
+            if bound.expected_sha256 != dependency_digest or bound.snapshot_sha256 != trust.snapshot_sha256 or bound.snapshot_generation != trust.snapshot_generation:
+                print "FAIL dependency shard changed the pinned snapshot or object binding"
+                return 1
+        case Err(reason):
+            print "FAIL rejected dependency shard in the pinned snapshot: {reason}"
+            return 1
+    val missing_request = PackageShardRequest(shard: "c0", minimum_generation: 0, previous_sha256: None)
+    match bind_package_snapshot_shard(reference, missing_request):
+        case Ok(_):
+            print "FAIL resolved an unlisted shard from the snapshot"
+            return 1
+        case Err(_): ()
+    print "PASS two independent shards share the same pinned snapshot and unlisted shards are refused"
+    val projected = SdnValue.Dict({"schema": SdnValue.String("simple-registry-policy/1"), "registry": SdnValue.String(identity.registry),
+        "revision": SdnValue.Int(3), "expires_unix_seconds": SdnValue.Int(122), "install_denials": SdnValue.Array([
+            SdnValue.Dict({"kind": SdnValue.String("digest"), "subject": SdnValue.String(digest), "reason": SdnValue.String("fixture-deny")})])})
+    match _decode_package_install_policy_fields(projected, reference):
+        case Ok(policy):
+            if policy.revision != 3 or policy.denials.len() != 1 or policy.denials[0].subject != digest:
+                print "FAIL decoded policy changed the signed denial projection"
+                return 1
+        case Err(reason):
+            print "FAIL rejected a matching registry policy projection: {reason}"
+            return 1
+    print "PASS decoded moderation projection binds the parent's policy revision"
+    match verify_package_release_shard([97u8], [], trust, identity):
+        case Ok(_):
+            print "FAIL accepted an unsigned release shard"
+            return 1
+        case Err(reason):
+            if not reason.contains("detached Ed25519"):
+                print "FAIL unexpected unsigned shard verdict: {reason}"
+                return 1
+    val release = _probe_release(identity.name, identity.version, digest)
+    if not _probe_release_versions(trust, identity, release, digest):
+        return 1
+    val accepted = _probe_release_shard(8, 3, 120, [release])
+    match _bind_release_shard_reference(accepted, digest, trust, identity):
+        case Ok(reference):
+            if reference.generation != 8 or reference.policy_revision != 3 or reference.sidecar.length != 1234 or reference.publisher_id != "publisher-42":
+                print "FAIL signed shard fields changed during binding"
+                return 1
+        case Err(reason):
+            print "FAIL rejected matched release shard fields: {reason}"
+            return 1
+    if not _expect_shard_refusal(_probe_release_shard(7, 3, 120, [release]), digest, trust, identity, "rolls back"):
+        return 1
+    if not _expect_shard_refusal(_probe_release_shard(9, 2, 120, [release]), digest, trust, identity, "rolls back"):
+        return 1
+    if not _expect_shard_refusal(_probe_release_shard(9, 3, 100, [release]), digest, trust, identity, "expired"):
+        return 1
+    val different_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    if not _expect_shard_refusal(accepted, different_digest, trust, identity, "changes bytes"):
+        return 1
+    if not _expect_shard_refusal(_probe_release_shard(8, 3, 120, [release, release]), digest, trust, identity, "multiple references"):
+        return 1
+    if not _expect_shard_refusal(_probe_release_shard(8, 4, 120, [release]), digest, trust, identity, "parent snapshot"):
+        return 1
+    print "PASS unsigned snapshot and shard refusal, trust binding, expiry, rollback and equivocation field checks"
+    if not _probe_independently_signed_snapshot():
+        return 1
+    if not _probe_reused_signed_catalog():
+        return 1
+    0
+
+fn _probe_release(name: text, version: text, digest: text) -> SdnValue:
+    SdnValue.Dict({"length": SdnValue.Int(1234), "sha256": SdnValue.String(digest), "publisher_id": SdnValue.String("publisher-42"),
+        "package": SdnValue.Dict({"registry": SdnValue.String("simple.official"), "name": SdnValue.String(name),
+            "version": SdnValue.String(version), "kind": SdnValue.String("app")})})
+
+fn _probe_release_versions(trust: PackageReleaseShardTrust, identity: PackageDescriptorIdentity,
+        release: SdnValue, digest: text) -> bool:
+    val newer = _probe_release(identity.name, "2.0.0-rc.10", digest)
+    val unrelated = _probe_release("@bob/other", "1.0.0", digest)
+    match verify_package_release_versions([97u8], [], trust, identity.name, identity.kind):
+        case Ok(_):
+            print "FAIL unsigned shard exposed package versions"
+            return false
+        case Err(reason):
+            if not reason.contains("detached Ed25519"):
+                print "FAIL unexpected unsigned version read verdict: {reason}"
+                return false
+    val record = _probe_release_shard(8, 3, 120, [newer, unrelated, release])
+    match _bind_release_shard_versions(record, digest, trust, identity.name, identity.kind):
+        case Ok(candidates):
+            if candidates.len() != 2 or candidates[0].sidecar.identity.version != "2.0.0-rc.10" or
+                    candidates[1].sidecar.identity.version != identity.version or candidates[1].shard_sha256 != digest:
+                print "FAIL version read changed the authenticated release set or scope"
+                return false
+        case Err(reason):
+            print "FAIL valid shard version enumeration: {reason}"
+            return false
+    val repeated = _probe_release_shard(8, 3, 120, [release, newer, release])
+    match _bind_release_shard_versions(repeated, digest, trust, identity.name, identity.kind):
+        case Ok(_):
+            print "FAIL duplicated version escaped shard binding"
+            return false
+        case Err(reason):
+            if not reason.contains("multiple references"):
+                print "FAIL unexpected duplicate version error: {reason}"
+                return false
+    val invalid_unrelated = _probe_release_shard(8, 3, 120,
+        [release, _probe_release("@bob/other", "not-a-version", digest)])
+    match _bind_release_shard_catalog(invalid_unrelated, digest, trust):
+        case Ok(_):
+            print "FAIL catalog exposed a partial set while another release entry was malformed"
+            return false
+        case Err(reason):
+            if not reason.contains("invalid semantic version"):
+                print "FAIL unexpected complete-catalog validation verdict: {reason}"
+                return false
+    print "PASS version metadata remains signature-scoped and refuses duplicate exact identities"
+    true
+
+fn _probe_independently_signed_snapshot() -> bool:
+    # OpenSSL Ed25519 over these exact ASCII bytes, with the public RFC test seed.
+    val digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    val source = "{{schema: \"simple-registry-snapshot/1\", registry: \"simple.official\", generation: 8, policy_revision: 3, issued_unix_seconds: 80, expires_unix_seconds: 125, shards: {{a0: \"{digest}\"}}, policy: {{length: 700, sha256: \"{digest}\"}}}}"
+    val key = _probe_hex_bytes("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    val signature = _probe_hex_bytes("d465e16a9c513d10661bd33abcdd1d8f18210a042b7af91ed3e265191fa72fc4d9d3518b375b8ccf72ae3b39379aa88e1ee7f47e74a7a1b22a9776f02b39d608")
+    var data: [u8] = []
+    var index = 0
+    while index < source.byte_len():
+        data.push(source.byte_at(index) as u8)
+        index = index + 1
+    val trust = PackageSnapshotTrust(registry: "simple.official", snapshot_key: key, release_shard_key: key,
+        now_unix_seconds: 100, minimum_generation: 0, previous_sha256: None, minimum_policy_revision: 0)
+    val request = PackageShardRequest(shard: "a0", minimum_generation: 0, previous_sha256: None)
+    match verify_package_snapshot(data, signature, trust):
+        case Err(reason):
+            print "FAIL independently signed snapshot: {reason}"
+            return false
+        case Ok(snapshot):
+            val signed_shard = match bind_package_snapshot_shard(snapshot, request):
+                case Ok(bound): bound
+                case Err(reason):
+                    print "FAIL rejected signed snapshot shard: {reason}"
+                    return false
+            if snapshot.sha256 != "c87bfb0b53f6d97eb1557d2c960afe2a026c9f0149db462ee3c07f320ace7ae0" or signed_shard.expected_sha256 != digest:
+                print "FAIL signed snapshot returned the wrong binding"
+                return false
+    data.push(10u8)
+    match verify_package_snapshot(data, signature, trust):
+        case Err(reason):
+            if reason == "Package registry snapshot signature is invalid":
+                print "PASS independent snapshot signature and single-byte tamper refusal"
+                return true
+            print "FAIL unexpected signed-byte tamper verdict: {reason}"
+        case Ok(_): print "FAIL accepted modified signed snapshot bytes"
+    false
+
+fn _probe_reused_signed_catalog() -> bool:
+    # Independent OpenSSL Ed25519 signature over this existing quoted-string
+    # shard format, using the public RFC8032 test seed (never a production key).
+    val digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    val first = "{{length: 1234, sha256: \"{digest}\", publisher_id: \"publisher-42\", package: {{registry: \"simple.official\", name: \"@alice/editor\", version: \"1.2.0\", kind: \"app\"}}}}"
+    val second = first.replace("\"1.2.0\"", "\"2.0.0\"")
+    val other = first.replace("\"@alice/editor\"", "\"@bob/other\"").replace("\"1.2.0\"", "\"1.0.0\"")
+    val source = "{{schema: \"simple-registry-release-shard/1\", registry: \"simple.official\", shard: \"a0\", generation: 8, policy_revision: 3, issued_unix_seconds: 80, expires_unix_seconds: 120, releases: [{first}, {second}, {other}]}}"
+    var data: [u8] = []
+    for index in 0..source.byte_len():
+        data.push(source.byte_at(index) as u8)
+    if data.len() != 829:
+        print "FAIL signed catalog fixture bytes differ from the independent oracle"
+        return false
+    val key = _probe_hex_bytes("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    val signature = _probe_hex_bytes("68bdfc8be76dc8611a54b5bb24339b97214ec1fecc1153aaa88343d34eea808cad4fb55ecbdea85cf54c0d189ad0e9f0427e58506c95385df479a56d40f23e0b")
+    val trust = PackageReleaseShardTrust(registry: "simple.official", shard: "a0",
+        expected_sha256: "9477b82ba581d273f96a9dd80250ef0a65aac5b6398944bd3bc9ea7d5c5f9aa5", snapshot_sha256: digest,
+        snapshot_generation: 8, snapshot_policy_revision: 3, snapshot_expires_unix_seconds: 125,
+        public_key: key, minimum_generation: 0, previous_sha256: None, minimum_policy_revision: 0, now_unix_seconds: 100)
+    val catalog = match verify_package_release_shard_catalog(data, signature, trust):
+        case Ok(value): value
+        case Err(reason):
+            print "FAIL independently signed catalog: {reason}"
+            return false
+    if catalog.registry != trust.registry or catalog.shard != trust.shard or catalog.sha256 != trust.expected_sha256 or
+            catalog.snapshot_sha256 != trust.snapshot_sha256 or catalog.releases.len() != 3:
+        print "FAIL catalog changed the authenticated envelope"
+        return false
+    val identity = PackageDescriptorIdentity(registry: "simple.official", name: "@alice/editor", version: "1.2.0", kind: "app")
+    val exact = match lookup_package_release_shard(catalog, identity):
+        case Ok(value): value
+        case Err(reason):
+            print "FAIL exact lookup from reused catalog: {reason}"
+            return false
+    val versions = match package_release_shard_versions(catalog, identity.name, identity.kind):
+        case Ok(value): value
+        case Err(reason):
+            print "FAIL version lookup from reused catalog: {reason}"
+            return false
+    if versions.len() != 2 or versions[0].sidecar.identity.version != "1.2.0" or versions[1].sidecar.identity.version != "2.0.0":
+        print "FAIL catalog version enumeration changed exact identities or original order"
+        return false
+    for release in versions:
+        if release.shard_sha256 != catalog.sha256 or release.snapshot_sha256 != exact.snapshot_sha256 or
+                release.generation != exact.generation or release.policy_revision != exact.policy_revision:
+            print "FAIL catalog lookup escaped its verified snapshot envelope"
+            return false
+    val wrong_authority = PackageDescriptorIdentity(registry: "other.registry", name: identity.name, version: identity.version, kind: identity.kind)
+    match lookup_package_release_shard(catalog, wrong_authority):
+        case Ok(_):
+            print "FAIL catalog exact lookup accepted a foreign authority"
+            return false
+        case Err(_): ()
+    match package_release_shard_versions(catalog, identity.name, "library"):
+        case Ok(_):
+            print "FAIL catalog version lookup accepted a different package kind"
+            return false
+        case Err(_): ()
+    data.push(10u8)
+    match verify_package_release_shard_catalog(data, signature, trust):
+        case Ok(_):
+            print "FAIL catalog accepted tampered independently signed bytes"
+            return false
+        case Err(reason):
+            if reason != "Package release shard signature is invalid":
+                print "FAIL unexpected catalog tamper refusal: {reason}"
+                return false
+    # The already constructed catalog remains bound to its original bytes.
+    match lookup_package_release_shard(catalog, identity):
+        case Ok(value):
+            if value.sidecar.sha256 != exact.sidecar.sha256:
+                print "FAIL immutable catalog changed after source-byte mutation"
+                return false
+        case Err(reason):
+            print "FAIL immutable catalog could not be reused: {reason}"
+            return false
+    match registry_release_shard_key(identity.name):
+        case Ok(value):
+            if value != "e5":
+                print "FAIL centralized shard key differs from the independent SHA256 oracle: {value}"
+                return false
+        case Err(reason):
+            print "FAIL centralized shard key: {reason}"
+            return false
+    print "PASS one independently signed old-format catalog supports repeated scoped exact/version reads and tamper refusal"
+    true
+
+fn _probe_hex_bytes(hex: text) -> [u8]:
+    var bytes: [u8] = []
+    var index = 0
+    while index < hex.byte_len():
+        val high = hex.byte_at(index)
+        val low = hex.byte_at(index + 1)
+        val upper = if high <= 57: high - 48 else: high - 87
+        val lower = if low <= 57: low - 48 else: low - 87
+        bytes.push((upper * 16 + lower) as u8)
+        index = index + 2
+    bytes
+
+fn _probe_release_shard(generation: i64, policy: i64, expires: i64, releases: [SdnValue]) -> SdnValue:
+    SdnValue.Dict({"schema": SdnValue.String("simple-registry-release-shard/1"), "registry": SdnValue.String("simple.official"),
+        "shard": SdnValue.String("a0"), "generation": SdnValue.Int(generation), "policy_revision": SdnValue.Int(policy),
+        "issued_unix_seconds": SdnValue.Int(80), "expires_unix_seconds": SdnValue.Int(expires), "releases": SdnValue.Array(releases)})
+
+fn _expect_shard_refusal(record: SdnValue, digest: text, trust: PackageReleaseShardTrust, identity: PackageDescriptorIdentity,
+        diagnostic: text) -> bool:
+    match _bind_release_shard_reference(record, digest, trust, identity):
+        case Ok(_): print "FAIL accepted shard fields that should fail: {diagnostic}"
+        case Err(reason):
+            if reason.contains(diagnostic):
+                return true
+            print "FAIL unexpected shard field verdict: {reason}"
+    false

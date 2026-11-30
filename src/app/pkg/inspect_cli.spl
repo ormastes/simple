@@ -1,0 +1,61 @@
+# Local read-only archive inspection. The result describes syntax and members.
+use app.pkg.archive.{PackageArchiveLimits, inspect_package_archive, package_buffered_archive_limits}
+use std.common.archive.ustar.{UstarFile}
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.log.{error}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
+
+fn run_inspect_command(arguments: [text], as_json: bool) -> i64:
+    val path = match parse_inspect_archive_argument(arguments):
+        case Ok(value): value
+        case Err(reason):
+            error("pkg", "pkg inspect: {reason}")
+            return 1
+    val limits = package_buffered_archive_limits()
+    val bytes = match file_read_regular_no_follow_bounded_bytes(path, limits.compressed_bytes):
+        case Ok(value): value
+        case Err(reason):
+            error("pkg", "pkg inspect: {reason}")
+            return 1
+    val report = match render_package_archive_inspection(bytes, limits, as_json):
+        case Ok(value): value
+        case Err(reason):
+            error("pkg", "pkg inspect: {reason}")
+            return 1
+    print report
+    0
+
+fn parse_inspect_archive_argument(args: [text]) -> Result<text, text>:
+    if args.len() == 2:
+        if args[0] != "--archive":
+            return Err("Specify one archive using --archive <file.spk>")
+        if args[1] != "" and not args[1].starts_with("--"):
+            return Ok(args[1])
+    if args.len() == 1:
+        if args[0].starts_with("--archive="):
+            val path = args[0].substring(10, args[0].len())
+            if path != "":
+                return Ok(path)
+    Err("Specify one archive using --archive <file.spk>")
+
+fn render_package_archive_inspection(data: [u8], limits: PackageArchiveLimits, as_json: bool) -> Result<text, text>:
+    val members = inspect_package_archive(data, limits)?
+    if as_json:
+        return Ok(_inspection_json(members))
+    var entries: [SdnValue] = []
+    for file in members:
+        entries.push(SdnValue.Dict({"path": SdnValue.String(file.path), "mode": SdnValue.Int(file.mode),
+            "size": SdnValue.Int(file.data.len())}))
+    val report = SdnValue.Dict({"status": SdnValue.String("inspected"), "trust": SdnValue.String("unchecked"),
+        "container": SdnValue.String("tar"), "compression": SdnValue.String("gzip"), "members": SdnValue.Array(entries)})
+    Ok(sdn_encode_canonical(report))
+
+fn _inspection_json(members: [UstarFile]) -> text:
+    var entries: [JsonValue] = []
+    for file in members:
+        entries.push(json_value_object_from([("path", JsonValue.Str(file.path)), ("mode", JsonValue.Int(file.mode)),
+            ("size", JsonValue.Int(file.data.len()))]))
+    json_value_serialize(json_value_object_from([("status", JsonValue.Str("inspected")), ("trust", JsonValue.Str("unchecked")),
+        ("container", JsonValue.Str("tar")), ("compression", JsonValue.Str("gzip")), ("members", JsonValue.Array(entries))]))

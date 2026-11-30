@@ -1,0 +1,67 @@
+# @platform: windows, linux
+# AUTHORED_UNRUN: real retained pack and sidecar fixture, no publication.
+use std.spec.*
+use app.pkg.pack.{pack_package_archive}
+use app.pkg.pack_cli.{parse_package_pack_arguments}
+use app.pkg.archive.{package_online_archive_limits}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.release_sidecar.{PackageReleaseSidecarBinding, decode_package_release_sidecar}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_write_bytes, file_read_regular_no_follow_bounded_bytes}
+use std.io_runtime.{cwd, dir_create_all}
+
+describe "explicit fixed streaming package packing":
+    it "rejects duplicate or conflicting profiles before filesystem mutation":
+        expect(parse_package_pack_arguments(["--streaming-fixed", "--streaming-fixed"]).is_err()).to_be(true)
+        expect(parse_package_pack_arguments(["--streaming-stored", "--streaming-fixed"]).is_err()).to_be(true)
+
+    it "binds actual compressed bytes to sidecar and never replaces an existing output":
+        val parent = cwd() + "/build/test-artifacts/pkg-pack-fixed"
+        assert(dir_create_all(parent))
+        val root = secure_temp_dir(parent, "case-").unwrap()
+        assert(dir_create_all(root + "/payload"))
+        var payload: [u8] = []
+        for index in 0..32769: payload.push(97u8)
+        assert(file_write_bytes(root + "/payload/data", payload))
+        val plan = """schema: simple-package-pack-plan/1
+descriptor:
+    package:
+        schema: simple-package/1
+        registry: simple.fixture
+        name: @fixture/fixed
+        version: 1.0.0
+        kind: library
+    archive:
+        format: simple-spk-archive/1
+        container: tar
+        compression: gzip
+    artifact:
+        role: distribution
+    platform:
+        host: x86_64-pc-windows-msvc
+        profile: release
+    compatibility:
+        package_epoch: 3
+    dependencies: []
+entries:
+    - path: data
+      mode: 420
+"""
+        assert(file_write_bytes(root + "/plan.sdn", text_to_bytes_linear(plan)))
+        val limits = package_online_archive_limits()
+        val packed = pack_package_archive(root + "/plan.sdn", root + "/payload", root + "/first.spk", "", limits, true, false, true).unwrap()
+        val bytes = file_read_regular_no_follow_bounded_bytes(packed.output, 1048576).unwrap()
+        expect(packed.length).to_equal(bytes.len())
+        expect(packed.sha256).to_equal(package_bytes_sha256(bytes).unwrap())
+        expect(packed.length).to_be_less_than(32769)
+        val sidecar = text_to_bytes_linear(packed.release_sidecar.unwrap())
+        val identity = PackageDescriptorIdentity(registry: "simple.fixture", name: "@fixture/fixed", version: "1.0.0", kind: "library")
+        val decoded = decode_package_release_sidecar(sidecar, PackageReleaseSidecarBinding(identity: identity,
+            sha256: package_bytes_sha256(sidecar).unwrap(), length: sidecar.len())).unwrap()
+        expect(decoded.artifacts.candidates[0].length).to_equal(bytes.len())
+        expect(decoded.artifacts.candidates[0].sha256).to_equal(packed.sha256)
+        val again = pack_package_archive(root + "/plan.sdn", root + "/payload", root + "/second.spk", "", limits, true, false, true).unwrap()
+        expect(again.sha256).to_equal(packed.sha256)
+        expect(pack_package_archive(root + "/plan.sdn", root + "/payload", packed.output, "", limits, true, false, true).is_err()).to_be(true)
+        expect(file_read_regular_no_follow_bounded_bytes(packed.output, 1048576).unwrap()).to_equal(bytes)

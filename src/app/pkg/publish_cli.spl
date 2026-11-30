@@ -1,0 +1,154 @@
+# Local validation or data-only request preparation; no remote publication.
+use app.pkg.archive.{package_buffered_archive_limits, package_online_archive_limits}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.publish_stream_preflight.{validate_package_publish_path_stream}
+use app.pkg.publish_preflight.{PackagePublishPreflight, validate_package_publish_preflight}
+use app.pkg.release_sidecar.{PACKAGE_RELEASE_SIDECAR_MAX_BYTES}
+use app.pkg.publish_submission.{package_submission_proposal, write_package_submission_proposal}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes, file_size}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
+use std.log.{error}
+use std.cli.log_modes.{parse_log_options, log_option_argument_width}
+
+pub struct PackagePublishArguments:
+    archive: text
+    sidecar: text
+    identity: PackageDescriptorIdentity
+    @allow(primitive_api) # reason: parsed --prepare-submission switch selects the explicit CLI operation
+    prepare_submission: bool
+    repository: text
+    tag: text
+    asset_url: text
+    proposal_output: text
+
+pub fn parse_package_publish_arguments(args: [text]) -> Result<PackagePublishArguments, text>:
+    var dry_run = false
+    var prepare = false
+    var values: Dict<text, text> = {}
+    for arg in args:
+        if arg == "--prepare-submission":
+            if prepare: return Err("Duplicate publish option: --prepare-submission")
+            prepare = true
+            continue
+        if arg == "--dry-run":
+            if dry_run: return Err("Duplicate publish option: --dry-run")
+            dry_run = true
+            continue
+        val equals = arg.index_of("=") ?? -1
+        if equals < 3 or equals + 1 >= arg.byte_len():
+            return Err("Publish options require --name=value")
+        val key = arg.substring(0, equals)
+        if not ["--archive", "--sidecar", "--registry", "--package", "--version", "--kind", "--repository", "--tag", "--asset-url", "--proposal-output"].contains(key) or values.contains_key(key):
+            return Err("Unknown or duplicate publish option: " + key)
+        values[key] = arg.substring(equals + 1)
+    if dry_run == prepare:
+        return Err("Choose exactly one of --dry-run or --prepare-submission; remote publication is not implemented")
+    for key in ["--repository", "--tag", "--asset-url", "--proposal-output"]:
+        if prepare and not values.contains_key(key): return Err("Missing publication preparation option: " + key)
+        if dry_run and values.contains_key(key): return Err("Preparation option requires --prepare-submission: " + key)
+    for key in ["--archive", "--sidecar", "--registry", "--package", "--version", "--kind"]:
+        if not values.contains_key(key): return Err("Missing publish option: " + key)
+    val identity = PackageDescriptorIdentity(registry: values["--registry"], name: values["--package"],
+        version: values["--version"], kind: values["--kind"])
+    if prepare:
+        return Ok(PackagePublishArguments(archive: values["--archive"], sidecar: values["--sidecar"],
+            identity: identity, prepare_submission: true, repository: values["--repository"], tag: values["--tag"],
+            asset_url: values["--asset-url"], proposal_output: values["--proposal-output"]))
+    Ok(PackagePublishArguments(archive: values["--archive"], sidecar: values["--sidecar"],
+        identity: identity, prepare_submission: false, repository: "", tag: "", asset_url: "", proposal_output: ""))
+
+pub fn preflight_local_package_publication(options: PackagePublishArguments) -> Result<PackagePublishPreflight, text>:
+    val limits = package_buffered_archive_limits()
+    # This stat is only a route hint. Both actual readers independently enforce
+    # no-follow/regular-file and byte budgets; no fallback follows a refusal.
+    val hint = file_size(options.archive)
+    if hint < 0: return Err("Cannot inspect local publication archive size")
+    if hint > limits.compressed_bytes:
+        val sidecar = file_read_regular_no_follow_bounded_bytes(options.sidecar, PACKAGE_RELEASE_SIDECAR_MAX_BYTES)?
+        return validate_package_publish_path_stream(options.archive, sidecar, options.identity, package_online_archive_limits())
+    val archive = file_read_regular_no_follow_bounded_bytes(options.archive, limits.compressed_bytes)?
+    val sidecar = file_read_regular_no_follow_bounded_bytes(options.sidecar, PACKAGE_RELEASE_SIDECAR_MAX_BYTES)?
+    validate_package_publish_preflight(archive, sidecar, options.identity, limits)
+
+fn _publication_report(report: PackagePublishPreflight, as_json: bool) -> text:
+    val identity = report.selection.identity
+    val artifact = report.selection.artifact
+    if as_json:
+        return json_value_serialize(json_value_object_from([("status", JsonValue.Str("validated")),
+            ("readiness", JsonValue.Str("local_only_not_submitted_or_admitted")), ("dry_run", JsonValue.Bool(true)),
+            ("registry", JsonValue.Str(identity.registry)), ("package", JsonValue.Str(identity.name)),
+            ("version", JsonValue.Str(identity.version)), ("kind", JsonValue.Str(identity.kind)),
+            ("archive_sha256", JsonValue.Str(artifact.sha256)), ("archive_length", JsonValue.Int(artifact.length)),
+            ("sidecar_sha256", JsonValue.Str(report.selection.sidecar_sha256)), ("sidecar_length", JsonValue.Int(report.sidecar_length)),
+            ("host", JsonValue.Str(artifact.variant.host)), ("role", JsonValue.Str(artifact.variant.role)),
+            ("profile", JsonValue.Str(artifact.variant.profile)), ("members", JsonValue.Int(report.members)),
+            ("dependencies", JsonValue.Int(report.dependencies))]))
+    sdn_encode_canonical(SdnValue.Dict({"status": SdnValue.String("validated"),
+        "readiness": SdnValue.String("local_only_not_submitted_or_admitted"), "dry_run": SdnValue.Bool(true),
+        "registry": SdnValue.String(identity.registry), "package": SdnValue.String(identity.name),
+        "version": SdnValue.String(identity.version), "kind": SdnValue.String(identity.kind),
+        "archive_sha256": SdnValue.String(artifact.sha256), "archive_length": SdnValue.Int(artifact.length),
+        "sidecar_sha256": SdnValue.String(report.selection.sidecar_sha256), "sidecar_length": SdnValue.Int(report.sidecar_length),
+        "host": SdnValue.String(artifact.variant.host), "role": SdnValue.String(artifact.variant.role),
+        "profile": SdnValue.String(artifact.variant.profile), "members": SdnValue.Int(report.members),
+        "dependencies": SdnValue.Int(report.dependencies)}))
+
+fn _publication_error(reason: text, as_json: bool) -> i64:
+    if as_json:
+        print json_value_serialize(json_value_object_from([("status", JsonValue.Str("rejected")),
+            ("reason", JsonValue.Str(reason))]))
+    else:
+        error("publish", reason)
+    1
+
+fn run_package_publish_command(args: [text], as_json: bool) -> i64:
+    val options = parse_log_options(args)
+    val json = as_json or options.log_mode == "json"
+    if not options.valid:
+        return _publication_error(options.error, json)
+    var arguments: [text] = []
+    var index = 0
+    while index < args.len():
+        val arg = args[index]
+        val width = log_option_argument_width(arg)
+        if width != 0:
+            index = index + width
+        else:
+            if arg == "--help" or arg == "-h":
+                print "publish --dry-run --archive=FILE --sidecar=FILE --registry=ID --package=@scope/name --version=EXACT --kind=KIND"
+                print "publish --prepare-submission [same exact-byte inputs] --repository=https://github.com/OWNER/REPO --tag=IMMUTABLE_TAG --asset-url=https://github.com/OWNER/REPO/releases/download/TAG/FILE --proposal-output=ABSOLUTE_FILE"
+                return 0
+            arguments.push(arg)
+            index = index + 1
+    val request = match parse_package_publish_arguments(arguments):
+        case Ok(value): value
+        case Err(reason): return _publication_error(reason, json)
+    val outcome = preflight_local_package_publication(request)
+    match outcome:
+        case Err(reason): _publication_error(reason, json)
+        case Ok(report):
+            if request.prepare_submission:
+                val bytes = match file_read_regular_no_follow_bounded_bytes(request.sidecar, PACKAGE_RELEASE_SIDECAR_MAX_BYTES):
+                    case Ok(value): value
+                    case Err(reason): return _publication_error(reason, json)
+                val proposal = match package_submission_proposal(report, bytes, request.repository, request.tag, request.asset_url):
+                    case Ok(value): value
+                    case Err(reason): return _publication_error(reason, json)
+                val prepared = match write_package_submission_proposal(proposal, request.proposal_output):
+                    case Ok(value): value
+                    case Err(reason): return _publication_error(reason, json)
+                if json:
+                    print json_value_serialize(json_value_object_from([("status", JsonValue.Str("prepared")),
+                        ("readiness", JsonValue.Str("local_unverified_not_submitted_or_admitted")),
+                        ("request_id", JsonValue.Str(prepared.request_id)), ("output", JsonValue.Str(prepared.output)),
+                        ("reused", JsonValue.Bool(prepared.reused))]))
+                else:
+                    print sdn_encode_canonical(SdnValue.Dict({"status": SdnValue.String("prepared"),
+                        "readiness": SdnValue.String("local_unverified_not_submitted_or_admitted"),
+                        "request_id": SdnValue.String(prepared.request_id), "output": SdnValue.String(prepared.output),
+                        "reused": SdnValue.Bool(prepared.reused)}))
+                return 0
+            print _publication_report(report, json)
+            0
