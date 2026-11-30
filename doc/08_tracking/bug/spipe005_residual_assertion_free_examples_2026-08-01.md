@@ -282,3 +282,22 @@ program, not an actionable single bug.
 - **Verification (`SIMPLE_LIB=src bin/simple test ... --mode=interpreter --timeout 60`):**
   - `test/01_unit/compiler/lint/spipe005_multiline_docstring_spec.spl`: `6 total, 6 passed, 0 failed`
 - **Status:** `fixing` -> `open` (scanner slice fixed and verified; remaining ~1,520 `pass`/setup-only/truncated-spec firings remain an open repo-wide burn-down program per 2026-11-25 triage; shard `doc/08_tracking/bug/db/spipe005_residual_assertion_free_examples_2026-08-01.sdn` updated and resealed).
+
+## Update 2026-11-30 — lane p3-z2 (`work/p3-z2-20261130`)
+
+- Burned down one `pass`-skeleton file: `test/01_unit/lib/nogc_async_mut/io/async_buffer_spec.spl`
+  (12 `pass` examples -> 0). Each example now drives the real `AsyncBufferedReader` /
+  `AsyncBufferedWriter` (`src/lib/nogc_async_mut/io/buffer.spl`) through the spec's
+  in-memory stand-ins and asserts observable behaviour: refill bounded by capacity,
+  `read_text` / `read_line` / `read_all`, reader `close`, buffered vs flushed writes,
+  overflow flush of the earlier prefix, `flush` and `close` delivering bytes in order,
+  `read_line` delegation when no newline is buffered.
+- The stand-ins referenced `_spec_text_to_bytes` / `_spec_bytes_to_text`, which were
+  defined nowhere (latent: never called before); added them in the spec.
+- Verification (binary `C:/dev/keep/seeds/simple-local-20261127l.exe`):
+  `test test/01_unit/lib/nogc_async_mut/io/async_buffer_spec.spl` -> `18 total, 18 passed, 0 failed`
+  (was 18/18 with 12 vacuous). Sabotage of 6 oracles -> `12 passed, 6 failed`, each failure
+  naming the sabotaged example. `lint` on the file: no SPIPE005 (remaining warnings are
+  pre-existing docstring/perf advisories).
+- Repo-wide residual (other `pass` skeletons, e.g. `quickcheck_spec.spl` 61,
+  `ast_convert_expr_spec.spl` 61, `macro_check_spec.spl` 41) remains open.
