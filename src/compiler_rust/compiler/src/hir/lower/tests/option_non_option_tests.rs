@@ -387,3 +387,31 @@ fn hir_u8_array_into_i64_slot_diagnostic_is_located() {
     assert!(msg.contains("type mismatch"), "unexpected diagnostic `{msg}`");
     assert!(msg.contains("in function at line 3"), "diagnostic must locate the function, got `{msg}`");
 }
+
+/// The interpreter shape guard scopes bindings with an undo log: a name an
+/// inner scope rebinds (for-loop pattern) must show its OUTER shape again
+/// once that scope ends, in both directions.
+#[test]
+fn interpreter_shape_guard_restores_outer_binding_after_inner_scope() {
+    let outer_option_restored = "\
+fn main() -> i64:
+    val o: i64? = 42
+    var total = 0
+    for o in [1, 2]:
+        total = total + o
+    total + o.unwrap_or(0)
+";
+    assert_eq!(eval_source(outer_option_restored).expect("outer Option visible after loop"), 45);
+
+    let outer_scalar_restored = "\
+fn main() -> i64:
+    val n: i64 = 6
+    val os: [i64?] = [Some(1)]
+    var total = 0
+    for n in os:
+        total = total + n.unwrap_or(0)
+    total + n.unwrap_or(0)
+";
+    let msg = eval_err(outer_scalar_restored);
+    assert!(msg.contains("SPL-PAT-001"), "outer i64 must be checked again after the loop: `{msg}`");
+}
