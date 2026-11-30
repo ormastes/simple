@@ -2,7 +2,7 @@ use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
 use app.pkg.registry_policy.{_decode_package_install_policy_fields}
 use app.pkg.registry_release_shard.{PackageReleaseShardTrust, verify_package_release_shard, verify_package_release_versions,
     _bind_release_shard_reference, _bind_release_shard_versions}
-use app.pkg.registry_snapshot.{PackageShardRequest, PackageSnapshotTrust, verify_package_snapshot, _bind_package_snapshot}
+use app.pkg.registry_snapshot.{PackageShardRequest, PackageSnapshotTrust, bind_package_snapshot_shard, verify_package_snapshot, _bind_package_snapshot}
 use std.common.sdn.value.{SdnValue}
 
 fn main() -> i64:
@@ -10,8 +10,9 @@ fn main() -> i64:
     val digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     val parent_trust = PackageSnapshotTrust(registry: identity.registry, snapshot_key: [], release_shard_key: [],
         now_unix_seconds: 100, minimum_generation: 8, previous_sha256: Some(digest), minimum_policy_revision: 3)
+    val dependency_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     val request = PackageShardRequest(shard: "a0", minimum_generation: 8, previous_sha256: Some(digest))
-    match verify_package_snapshot([97u8], [], parent_trust, request):
+    match verify_package_snapshot([97u8], [], parent_trust):
         case Ok(_):
             print "FAIL accepted an unsigned registry snapshot"
             return 1
@@ -22,16 +23,37 @@ fn main() -> i64:
     val snapshot = SdnValue.Dict({"schema": SdnValue.String("simple-registry-snapshot/1"),
         "registry": SdnValue.String(identity.registry), "generation": SdnValue.Int(8), "policy_revision": SdnValue.Int(3),
         "issued_unix_seconds": SdnValue.Int(80), "expires_unix_seconds": SdnValue.Int(125),
-        "shards": SdnValue.Dict({"a0": SdnValue.String(digest)}),
+        "shards": SdnValue.Dict({"a0": SdnValue.String(digest), "b0": SdnValue.String(dependency_digest)}),
         "policy": SdnValue.Dict({"length": SdnValue.Int(700), "sha256": SdnValue.String(digest)})})
-    val reference = match _bind_package_snapshot(snapshot, digest, parent_trust, request):
+    val reference = match _bind_package_snapshot(snapshot, digest, parent_trust):
         case Ok(parsed): parsed
         case Err(reason):
             print "FAIL rejected matched snapshot fields: {reason}"
             return 1
-    if reference.shard.expected_sha256 != digest or reference.policy_sha256 != digest or reference.policy_length != 700:
+    val trust = match bind_package_snapshot_shard(reference, request):
+        case Ok(bound): bound
+        case Err(reason):
+            print "FAIL rejected matched snapshot shard: {reason}"
+            return 1
+    if trust.expected_sha256 != digest or reference.policy_sha256 != digest or reference.policy_length != 700:
         print "FAIL snapshot reference changed the policy or shard binding"
         return 1
+    val dependency_request = PackageShardRequest(shard: "b0", minimum_generation: 0, previous_sha256: None)
+    match bind_package_snapshot_shard(reference, dependency_request):
+        case Ok(bound):
+            if bound.expected_sha256 != dependency_digest or bound.snapshot_sha256 != trust.snapshot_sha256 or bound.snapshot_generation != trust.snapshot_generation:
+                print "FAIL dependency shard changed the pinned snapshot or object binding"
+                return 1
+        case Err(reason):
+            print "FAIL rejected dependency shard in the pinned snapshot: {reason}"
+            return 1
+    val missing_request = PackageShardRequest(shard: "c0", minimum_generation: 0, previous_sha256: None)
+    match bind_package_snapshot_shard(reference, missing_request):
+        case Ok(_):
+            print "FAIL resolved an unlisted shard from the snapshot"
+            return 1
+        case Err(_): ()
+    print "PASS two independent shards share the same pinned snapshot and unlisted shards are refused"
     val projected = SdnValue.Dict({"schema": SdnValue.String("simple-registry-policy/1"), "registry": SdnValue.String(identity.registry),
         "revision": SdnValue.Int(3), "expires_unix_seconds": SdnValue.Int(122), "install_denials": SdnValue.Array([
             SdnValue.Dict({"kind": SdnValue.String("digest"), "subject": SdnValue.String(digest), "reason": SdnValue.String("fixture-deny")})])})
@@ -44,7 +66,6 @@ fn main() -> i64:
             print "FAIL rejected a matching registry policy projection: {reason}"
             return 1
     print "PASS decoded moderation projection binds the parent's policy revision"
-    val trust = reference.shard
     match verify_package_release_shard([97u8], [], trust, identity):
         case Ok(_):
             print "FAIL accepted an unsigned release shard"
@@ -136,16 +157,21 @@ fn _probe_independently_signed_snapshot() -> bool:
     val trust = PackageSnapshotTrust(registry: "simple.official", snapshot_key: key, release_shard_key: key,
         now_unix_seconds: 100, minimum_generation: 0, previous_sha256: None, minimum_policy_revision: 0)
     val request = PackageShardRequest(shard: "a0", minimum_generation: 0, previous_sha256: None)
-    match verify_package_snapshot(data, signature, trust, request):
+    match verify_package_snapshot(data, signature, trust):
         case Err(reason):
             print "FAIL independently signed snapshot: {reason}"
             return false
         case Ok(snapshot):
-            if snapshot.sha256 != "c87bfb0b53f6d97eb1557d2c960afe2a026c9f0149db462ee3c07f320ace7ae0" or snapshot.shard.expected_sha256 != digest:
+            val signed_shard = match bind_package_snapshot_shard(snapshot, request):
+                case Ok(bound): bound
+                case Err(reason):
+                    print "FAIL rejected signed snapshot shard: {reason}"
+                    return 1
+            if snapshot.sha256 != "c87bfb0b53f6d97eb1557d2c960afe2a026c9f0149db462ee3c07f320ace7ae0" or signed_shard.expected_sha256 != digest:
                 print "FAIL signed snapshot returned the wrong binding"
                 return false
     data.push(10u8)
-    match verify_package_snapshot(data, signature, trust, request):
+    match verify_package_snapshot(data, signature, trust):
         case Err(reason):
             if reason == "Package registry snapshot signature is invalid":
                 print "PASS independent snapshot signature and single-byte tamper refusal"

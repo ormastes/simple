@@ -7,7 +7,7 @@ use app.pkg.registry_offline.{require_registry_snapshot_directory, read_offline_
     read_offline_registry_document, read_offline_registry_signature, read_offline_registry_bound_document}
 use app.pkg.registry_policy.{PackageInstallPolicyContext, PackageRegistryPolicy, decode_package_registry_policy, require_registry_install_policy}
 use app.pkg.registry_release_shard.{PackageReleaseShardReference, package_release_archive_endpoint, verify_package_release_shard}
-use app.pkg.registry_snapshot.{PackageShardRequest, PackageSnapshotTrust, verify_package_snapshot}
+use app.pkg.registry_snapshot.{PackageShardRequest, PackageSnapshotTrust, bind_package_snapshot_shard, verify_package_snapshot}
 use app.pkg.registry_state.{load_registry_snapshot_floor, record_verified_registry_snapshot}
 use app.pkg.registry_transport.{fetch_package_release_sidecar, fetch_registry_metadata_document, fetch_registry_metadata_signature,
     fetch_registry_policy, registry_metadata_object_target, registry_snapshot_target}
@@ -28,9 +28,10 @@ pub struct PackageRegistryInstallPlan:
 pub fn plan_registry_package_install(metadata: PackageRegistryInstallMetadata,
         trust: PackageSnapshotTrust, shard: PackageShardRequest, identity: PackageDescriptorIdentity,
         request: PackageArchiveRequest, host: PackageArchiveHost) -> Result<PackageRegistryInstallPlan, text>:
-    val snapshot = verify_package_snapshot(metadata.snapshot, metadata.snapshot_signature, trust, shard)?
+    val snapshot = verify_package_snapshot(metadata.snapshot, metadata.snapshot_signature, trust)?
+    val shard_trust = bind_package_snapshot_shard(snapshot, shard)?
     val policy = decode_package_registry_policy(metadata.policy, snapshot)?
-    val release = verify_package_release_shard(metadata.release_shard, metadata.release_shard_signature, snapshot.shard, identity)?
+    val release = verify_package_release_shard(metadata.release_shard, metadata.release_shard_signature, shard_trust, identity)?
     _plan_bound_registry_release(metadata.release_sidecar, release, policy, trust.now_unix_seconds, request, host)
 
 # reason: timeout_ms is the bounded transport deadline and now_unix_seconds is the explicit signed-metadata freshness clock
@@ -48,15 +49,16 @@ pub fn plan_https_registry_package_install(binding: PackageRegistryBinding, time
     val base = binding.metadata
     val snapshot_bytes = fetch_registry_metadata_document(registry_snapshot_target(base, false)?, timeout_ms)?
     val snapshot_signature = fetch_registry_metadata_signature(registry_snapshot_target(base, true)?, timeout_ms)?
-    val snapshot = verify_package_snapshot(snapshot_bytes, snapshot_signature, trust, shard)?
+    val snapshot = verify_package_snapshot(snapshot_bytes, snapshot_signature, trust)?
     val policy_target = registry_metadata_object_target(base, snapshot.policy_sha256, false)?
     val policy_bytes = fetch_registry_policy(policy_target, snapshot.policy_length, timeout_ms)?
     val policy = decode_package_registry_policy(policy_bytes, snapshot)?
     record_verified_registry_snapshot(snapshot)?
-    val shard_digest = snapshot.shard.expected_sha256
+    val shard_trust = bind_package_snapshot_shard(snapshot, shard)?
+    val shard_digest = shard_trust.expected_sha256
     val shard_bytes = fetch_registry_metadata_document(registry_metadata_object_target(base, shard_digest, false)?, timeout_ms)?
     val shard_signature = fetch_registry_metadata_signature(registry_metadata_object_target(base, shard_digest, true)?, timeout_ms)?
-    val release = verify_package_release_shard(shard_bytes, shard_signature, snapshot.shard, identity)?
+    val release = verify_package_release_shard(shard_bytes, shard_signature, shard_trust, identity)?
     val sidecar_target = registry_metadata_object_target(base, release.sidecar.sha256, false)?
     val sidecar = fetch_package_release_sidecar(sidecar_target, release.sidecar, timeout_ms)?
     _plan_bound_registry_release(sidecar, release, policy, trust.now_unix_seconds, request, host)
@@ -79,16 +81,17 @@ pub fn plan_offline_registry_package_install(snapshot_directory: text, binding: 
         minimum_policy_revision: floor.minimum_policy_revision)
     val snapshot_bytes = read_offline_registry_snapshot(root, false)?
     val snapshot_signature = read_offline_registry_snapshot(root, true)?
-    val snapshot = verify_package_snapshot(snapshot_bytes, snapshot_signature, trust, shard)?
+    val snapshot = verify_package_snapshot(snapshot_bytes, snapshot_signature, trust)?
     val policy_bytes = read_offline_registry_bound_document(root, snapshot.policy_sha256, snapshot.policy_length)?
     val policy = decode_package_registry_policy(policy_bytes, snapshot)?
     # Match HTTPS ordering: an authenticated newer snapshot and policy advance
-    # the floor even if a later shard/artifact is missing. Never fall back.
+    # the floor even if a requested shard or artifact is missing. Never fall back.
     record_verified_registry_snapshot(snapshot)?
-    val shard_digest = snapshot.shard.expected_sha256
+    val shard_trust = bind_package_snapshot_shard(snapshot, shard)?
+    val shard_digest = shard_trust.expected_sha256
     val shard_bytes = read_offline_registry_document(root, shard_digest)?
     val shard_signature = read_offline_registry_signature(root, shard_digest)?
-    val release = verify_package_release_shard(shard_bytes, shard_signature, snapshot.shard, identity)?
+    val release = verify_package_release_shard(shard_bytes, shard_signature, shard_trust, identity)?
     val sidecar = read_offline_registry_bound_document(root, release.sidecar.sha256, release.sidecar.length)?
     _plan_bound_registry_release(sidecar, release, policy, trust.now_unix_seconds, request, host)
 

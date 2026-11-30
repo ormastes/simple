@@ -35,10 +35,13 @@ pub struct PackageSnapshotReference:
     expires_unix_seconds: i64
     policy_sha256: text
     policy_length: i64
-    shard: PackageReleaseShardTrust
+    registry: text
+    release_shard_key: [u8]
+    now_unix_seconds: i64
+    minimum_policy_revision: i64
+    shards: SdnValue
 
-pub fn verify_package_snapshot(data: [u8], signature: [u8], trust: PackageSnapshotTrust,
-        request: PackageShardRequest) -> Result<PackageSnapshotReference, text>:
+pub fn verify_package_snapshot(data: [u8], signature: [u8], trust: PackageSnapshotTrust) -> Result<PackageSnapshotReference, text>:
     if data.len() < 1 or data.len() > 1048576:
         return Err("Package registry snapshot is empty or exceeds its byte limit")
     if trust.snapshot_key.len() != 32 or trust.release_shard_key.len() != 32 or signature.len() != 64:
@@ -51,13 +54,12 @@ pub fn verify_package_snapshot(data: [u8], signature: [u8], trust: PackageSnapsh
         case Ok(document): document.value
         case Err(issue): return Err("Invalid signed package registry snapshot ({issue.code}) at line {issue.line}: {issue.message}")
     val digest = package_bytes_sha256(data)?
-    _bind_package_snapshot(record, digest, trust, request)
+    _bind_package_snapshot(record, digest, trust)
 
-fn _bind_package_snapshot(record: SdnValue, digest: text, trust: PackageSnapshotTrust,
-        request: PackageShardRequest) -> Result<PackageSnapshotReference, text>:
-    if trust.registry == "" or request.shard == "" or trust.now_unix_seconds <= 0:
-        return Err("Package registry snapshot requires a registry, shard and trusted clock")
-    if trust.minimum_generation < 0 or trust.minimum_policy_revision < 0 or request.minimum_generation < 0:
+fn _bind_package_snapshot(record: SdnValue, digest: text, trust: PackageSnapshotTrust) -> Result<PackageSnapshotReference, text>:
+    if trust.registry == "" or trust.now_unix_seconds <= 0:
+        return Err("Package registry snapshot requires a registry and trusted clock")
+    if trust.minimum_generation < 0 or trust.minimum_policy_revision < 0:
         return Err("Package registry snapshot has invalid stored revision bounds")
     if _release_text(record, "schema")? != "simple-registry-snapshot/1" or _release_text(record, "registry")? != trust.registry:
         return Err("Signed package registry snapshot has a different schema or registry identity")
@@ -74,19 +76,28 @@ fn _bind_package_snapshot(record: SdnValue, digest: text, trust: PackageSnapshot
     if issued == 0 or issued > trust.now_unix_seconds or expires <= trust.now_unix_seconds:
         return Err("Signed package registry snapshot is expired or outside its validity window")
     val shards = _release_mapping(record, "shards")?
-    val shard_sha256 = _release_text(shards, request.shard)?
-    if not sha256_lower_hex_valid(shard_sha256):
-        return Err("Signed package registry snapshot has an invalid release shard digest")
     val policy = _release_mapping(record, "policy")?
     val policy_sha256 = _release_text(policy, "sha256")?
     val policy_length = _release_integer(policy, "length")?
     if not sha256_lower_hex_valid(policy_sha256) or policy_length < 1 or policy_length > 1048576:
         return Err("Signed package registry snapshot has an invalid policy binding")
-    val shard = PackageReleaseShardTrust(registry: trust.registry, shard: request.shard, expected_sha256: shard_sha256,
-        snapshot_sha256: digest,
-        snapshot_generation: generation, snapshot_policy_revision: policy_revision, snapshot_expires_unix_seconds: expires,
-        public_key: trust.release_shard_key, minimum_generation: request.minimum_generation,
-        previous_sha256: request.previous_sha256, minimum_policy_revision: trust.minimum_policy_revision,
-        now_unix_seconds: trust.now_unix_seconds)
     Ok(PackageSnapshotReference(sha256: digest, generation: generation, policy_revision: policy_revision,
-        expires_unix_seconds: expires, policy_sha256: policy_sha256, policy_length: policy_length, shard: shard))
+        expires_unix_seconds: expires, policy_sha256: policy_sha256, policy_length: policy_length,
+        registry: trust.registry, release_shard_key: trust.release_shard_key, now_unix_seconds: trust.now_unix_seconds,
+        minimum_policy_revision: trust.minimum_policy_revision, shards: shards))
+
+# Look up each package's shard from the same authenticated snapshot, without
+# re-reading mutable discovery or verifying the snapshot signature again.
+pub fn bind_package_snapshot_shard(snapshot: PackageSnapshotReference,
+        request: PackageShardRequest) -> Result<PackageReleaseShardTrust, text>:
+    if request.shard == "" or request.minimum_generation < 0:
+        return Err("Package registry shard request requires an identity and valid revision bound")
+    val shard_sha256 = _release_text(snapshot.shards, request.shard)?
+    if not sha256_lower_hex_valid(shard_sha256):
+        return Err("Signed package registry snapshot has an invalid release shard digest")
+    Ok(PackageReleaseShardTrust(registry: snapshot.registry, shard: request.shard, expected_sha256: shard_sha256,
+        snapshot_sha256: snapshot.sha256, snapshot_generation: snapshot.generation,
+        snapshot_policy_revision: snapshot.policy_revision, snapshot_expires_unix_seconds: snapshot.expires_unix_seconds,
+        public_key: snapshot.release_shard_key, minimum_generation: request.minimum_generation,
+        previous_sha256: request.previous_sha256, minimum_policy_revision: snapshot.minimum_policy_revision,
+        now_unix_seconds: snapshot.now_unix_seconds))

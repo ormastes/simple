@@ -199,8 +199,11 @@ artifact. The parent
 `simple-registry-snapshot/1` document uses a separately configured snapshot key.
 It carries the registry identity, generation, policy revision, issued and expiry
 times, a `shards` mapping of IDs to SHA-256 digests, and a `policy` mapping with
-SHA-256 and length. The child repeats the same generation and policy revision
-and expires within the parent window.
+SHA-256 and length. Each child repeats the same generation and policy revision
+and expires within the parent window. Authenticate the snapshot once and
+resolve each required shard from that pinned map. The client records the
+authenticated snapshot and policy revision before looking up the requested
+shard, so a missing shard cannot permit a retry against an older generation.
 
 The initial static HTTPS reader uses a configured metadata origin and path
 prefix. It fetches `snapshot.sdn` and its 64-byte detached
