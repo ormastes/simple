@@ -7,7 +7,7 @@ int main(void) { puts("SKIP: rt_enum_intern_index_selfcheck is POSIX-only; no Wi
  * The intern table (first RT_ENUM_INTERN_MAX permanent (enum_id, discriminant,
  * payload) keys) was searched linearly: once it was full, every `Some(ptr)`
  * with a fresh pointer compared 4096 entries (96 KiB) before allocating.
- * binary_trees builds 1.35 M such boxes and spent 79% of its 1.47 s there
+ * binary_trees (674,478 nodes, about one such box each) spent 79% of its 1.44 s there
  * (gdb samples, leaf rt_enum_new).
  *
  * Checks:
