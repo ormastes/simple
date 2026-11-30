@@ -1,6 +1,6 @@
 # Software GUI content frames grow RSS ~26 MB per frame under `simple run` (2026-11-30)
 
-**Status:** open. Pre-existing on `origin/release/1.0.0` (`ab7ac9103ea`). Measured both
+**Status:** OPEN (P1). Pre-existing on `origin/release/1.0.0` (`ab7ac9103ea`). Measured both
 before and after the retained-GUI-engine change (lane `work/gpu-w5-guiperf-20261130`); that
 change does not touch the CPU path and the growth is the same on both trees. Not fixed here.
 
