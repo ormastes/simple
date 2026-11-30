@@ -93,6 +93,7 @@ pub class CudaVulkanBackend:
     frame_poisoned: bool
     poison_reason: text
     interop_quarantined: bool
+    present_device_copy: bool
     w: i32
     h: i32
     clip_enabled: bool
@@ -123,6 +124,7 @@ pub class CudaVulkanBackend:
             frame_poisoned: false,
             poison_reason: "",
             interop_quarantined: false,
+            present_device_copy: false,
             w: 0,
             h: 0,
             clip_enabled: false,
@@ -180,6 +182,7 @@ pub class CudaVulkanBackend:
         Vulkan-side draw becomes a guarded no-op and nothing can publish the
         partial buffer as `device_readback` (run-lane truncation, 2026-08-02).
         """
+        self.present_device_copy = false
         if not self.frame_poisoned:
             self.poison_reason = reason
             self.last_error = "cuda_vulkan frame poisoned: " + reason
@@ -243,6 +246,7 @@ pub class CudaVulkanBackend:
         """Hand the shared buffer to CUDA. False: skip the draw (poisoned/uninit)."""
         if not self.initialized or self.frame_poisoned:
             return false
+        self.present_device_copy = false
         if not self._check_cuda_health("cuda_vulkan.acquire-cuda"):
             return false
         if self.owner == 1:
@@ -289,6 +293,7 @@ pub class CudaVulkanBackend:
         """Hand the shared buffer to Vulkan. False: skip the draw (poisoned/uninit)."""
         if not self.initialized or self.frame_poisoned:
             return false
+        self.present_device_copy = false
         if not self._check_cuda_health("cuda_vulkan.acquire-vk"):
             return false
         if self.owner == 2:
@@ -363,7 +368,11 @@ pub class CudaVulkanBackend:
 
         `device_readback` must name the shared external buffer (`vk_ext_fb`)
         as `backend_handle` and the Vulkan device (`vk.session.device`) as
-        `device_identity`; any mismatch poisons the frame. Every other source
+        `device_identity`; any mismatch poisons the frame. A
+        `host_cache_after_device_copy` read keeps that label and carries the
+        real handle and identity (as plain Vulkan does for `d_framebuffer`)
+        only while `present_device_copy` attests that present() downloaded the
+        drained shared buffer and nothing was drawn since. Every other source
         carries handle 0 and identity 0, and a poisoned frame reads as
         `completion_unknown` with no pixels.
         """
@@ -377,7 +386,28 @@ pub class CudaVulkanBackend:
                 self._poison_frame("cuda_vulkan.readback:handle-mismatch")
                 return engine2d_readback([], "completion_unknown")
             return rb
+        if (rb.source == "host_cache_after_device_copy" and self.present_device_copy and
+                self.vk_ext_fb > 0 and rb.backend_handle == self.vk_ext_fb and
+                rb.device_identity == self.vk.session.device):
+            # present() downloaded the drained shared buffer into the Vulkan
+            # host cache and nothing was drawn since (every acquire and every
+            # poison clears the latch): keep the host-cache label, name the
+            # shared buffer and device it was copied from.
+            return rb
         engine2d_readback_with_identity(rb.pixels, rb.source, 0, 0)
+
+    me _force_device_download_if_unattested():
+        """A clean Vulkan mirror that no completed present() download attests
+        (e.g. a present that was a no-op) is re-downloaded from the shared
+        device buffer, so the readback is device pixels, never an unattested
+        host cache. While latched (reads after an attested present) the cache
+        is reused, not re-downloaded."""
+        if self.present_device_copy or self.frame_poisoned or self.vk.dirty:
+            return
+        self.vk.dirty = true
+        self.vk.host_mirror_valid = false
+        self.vk.host_mirror_frame_fresh = false
+        self.vk.present_damage_valid = false
 
     me end_frame_handoffs() -> i64:
         """Latch this frame's Vulkan<->CUDA ownership switches and start the next."""
@@ -609,6 +639,7 @@ impl RenderBackend for CudaVulkanBackend:
         self.last_frame_handoffs = 0
         self.frame_poisoned = false
         self.poison_reason = ""
+        self.present_device_copy = false
         self.initialized = true
         self.last_error = ""
         self.last_probe = probe
@@ -740,6 +771,12 @@ impl RenderBackend for CudaVulkanBackend:
         val _latched = self.end_frame_handoffs()
         if drained:
             self.vk.present()
+            # Attest the host cache only when this present really completed a
+            # device-to-host download of the drained shared buffer.
+            self.present_device_copy = (self.vk.frame_readback_completed and
+                not self.vk.dirty and not self.vk.completion_unknown and
+                not self.vk.cpu_fallback_used and not self.frame_poisoned and
+                self.vk.frame_present_mode != "cpu-fallback-host-surface")
 
     me read_pixels() -> [u32]:
         if not self._drain_for_readback() or self.vk.cpu_fallback_used or self.cuda.cpu_fallback_used:
@@ -749,6 +786,7 @@ impl RenderBackend for CudaVulkanBackend:
     me read_pixels_with_source() -> Engine2DReadback:
         if not self._drain_for_readback():
             return engine2d_readback([], "completion_unknown")
+        self._force_device_download_if_unattested()
         self._contract_readback(self.vk.read_pixels_with_source())
 
     fn width() -> i32: self.w
