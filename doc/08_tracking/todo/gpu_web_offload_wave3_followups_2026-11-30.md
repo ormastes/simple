@@ -146,9 +146,13 @@ Still open:
 - A readback-result entry for page scroll:
   `simple_web_layout_render_html_readback_engine2d_result_at_scroll(html, w, h, scroll_y, backend) -> SimpleWebLayoutEngine2DReadbackResult`.
   Until it exists, the GPU `ev01_scroll_*` rows are `not exercised`.
-- The `.ui.sdn` path: `BrowserBackend` must expose its last `Engine2DReadback`,
-  with `source`, `backend_handle` and `device_identity`, alongside
-  `pixels_argb_u32()`. Until then, the GPU `v14` row is `not exercised`.
+- DONE 2026-11-30 (work/gpu-w3-v14-20261130): the `.ui.sdn` path no longer
+  renders through `BrowserBackend`. The compare app builds one full-CSS document
+  (`browser_full_css_document_html`) and renders every lane, CPU oracle
+  included, through `_compare_render_html_lane`, so `v14` vulkan is
+  `device_readback` with 0 mismatches. Open: the v14 software oracle takes
+  ~595 s and vulkan ~201 s (other pages ~2 s), and `main.spl` drops to the
+  interpreter on the existing `cuda_available` ambiguity; needs a perf todo.
 - A cuda_vulkan handoff counter on the parked web engine, for the harness's
   `handoffs_per_frame` (item 4).
 
