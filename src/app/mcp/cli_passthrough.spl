@@ -4,7 +4,7 @@
 # and executes it via shell_cmd(). Works for any tool with handler_kind="cli".
 
 use .tool_registry
-use .main_lazy_json.{Q, extract_field, make_tool_result_status, shell_cmd, first_n_chars}
+use .main_lazy_json.{Q, extract_field, make_tool_result_status, shell_cmd, first_n_chars, mcp_is_safe_operand}
 use .main_lazy_diag_tools.{handle_simple_diagnostics, handle_simple_symbols}
 use std.io_runtime.{dir_create_all, getpid}
 use std.nogc_sync_mut.storage_roots.tooling_paths.{tooling_workspace_path, tooling_child_environment}
@@ -16,6 +16,29 @@ val CLI_OUTPUT_LIMIT_BYTES = 262144
 
 fn _storage_shell_quote(value: text) -> text:
     "'" + value.replace("'", "'\"'\"'") + "'"
+
+# Every client-supplied value reaches the CLI through the `sh -c` wrapper
+# below, so it is single-quoted here: `;`, `$(...)`, backticks and spaces stay
+# one literal argument. Bug: doc/08_tracking/bug/mcp_app_vcs_tools_shell_injection_2026-12-01.md
+fn _q(value: text) -> text:
+    _storage_shell_quote(value)
+
+# Positional client fields (flag values like --filter X are not option-parsed).
+# A positional read as an option (leading -) or cut at NUL is refused.
+val CLI_CLIENT_FIELDS = ["path", "query", "files", "kind", "package", "name", "action", "task_id"]
+
+# @allow(primitive_api)
+# reason: spec-facing validator; returns the refused JSON field name or ""
+pub fn _cli_unsafe_field(body: text) -> text:
+    for field in CLI_CLIENT_FIELDS:
+        val value = extract_field(body, field)
+        if value != "" and not mcp_is_safe_operand(value):
+            return field
+        # `files` is split into several argv words; check each one.
+        for piece in value.split(" "):
+            if piece != "" and not mcp_is_safe_operand(piece):
+                return field
+    ""
 
 fn _storage_environment_prefix() -> text:
     val projected = tooling_child_environment("simple:mcp-cli")
@@ -37,6 +60,10 @@ fn handle_cli_passthrough_direct(id: text, body: text, name: text, cli_command: 
 
     use app.mcp.main_lazy_query_tools.{_mcp_find_simple_binary}
     val _bin = _mcp_find_simple_binary()
+
+    val unsafe_field = _cli_unsafe_field(body)
+    if unsafe_field != "":
+        return make_tool_result_status(id, "refused: `" + unsafe_field + "` must not start with '-' or contain NUL", true)
 
     val effective_timeout_s = _effective_cli_timeout_s(name, body, timeout_s)
 
@@ -134,19 +161,19 @@ fn _append_cli_args_for_name(cmd: text, body: text, name: text) -> text:
     if name == "simple_check" or name == "simple_run" or name == "simple_desugar" or name == "simple_lex":
         val path = extract_field(body, "path")
         if path != "":
-            result = result + " " + path
+            result = result + " " + _q(path)
         return result
 
     if name == "simple_symbols":
         val path = extract_field(body, "path")
         if path != "":
-            result = result + " " + path
+            result = result + " " + _q(path)
         return result
 
     if name == "simple_diagnostics":
         val path = extract_field(body, "path")
         if path != "":
-            result = result + " " + path
+            result = result + " " + _q(path)
         return result
 
     # --- simple_test ---
@@ -159,9 +186,9 @@ fn _append_cli_args_for_name(cmd: text, body: text, name: text) -> text:
         if list_flag == "true":
             result = result + " --list"
         elif path != "":
-            result = result + " " + path
+            result = result + " " + _q(path)
         if filter_str != "":
-            result = result + " --filter " + filter_str
+            result = result + " --filter " + _q(filter_str)
         if only_slow == "true":
             result = result + " --only-slow"
         val timeout_s = _parse_positive_int_or_zero(timeout)
@@ -179,7 +206,7 @@ fn _append_cli_args_for_name(cmd: text, body: text, name: text) -> text:
         if release == "true":
             result = result + " --release"
         if target != "":
-            result = result + " --target " + target
+            result = result + " --target " + _q(target)
         if warn_docs == "true":
             result = result + " --warn-docs"
         return result
@@ -188,7 +215,7 @@ fn _append_cli_args_for_name(cmd: text, body: text, name: text) -> text:
     if name == "simple_format":
         val path = extract_field(body, "path")
         if path != "":
-            result = result + " " + path
+            result = result + " " + _q(path)
         if _extract_bool_arg(body, "check"):
             result = result + " --check"
         return result
@@ -197,7 +224,7 @@ fn _append_cli_args_for_name(cmd: text, body: text, name: text) -> text:
     if name == "simple_lint":
         val path = extract_field(body, "path")
         if path != "":
-            result = result + " " + path
+            result = result + " " + _q(path)
         return result
 
     # --- simple_fix ---
@@ -205,7 +232,7 @@ fn _append_cli_args_for_name(cmd: text, body: text, name: text) -> text:
         val path = extract_field(body, "path")
         val dry_run = extract_field(body, "dry_run")
         if path != "":
-            result = result + " " + path
+            result = result + " " + _q(path)
         if dry_run == "true":
             result = result + " --dry-run"
         return result
@@ -215,7 +242,7 @@ fn _append_cli_args_for_name(cmd: text, body: text, name: text) -> text:
         val format_str = extract_field(body, "format")
         val missing = extract_field(body, "missing")
         if format_str != "":
-            result = result + " --format=" + format_str
+            result = result + " --format=" + _q(format_str)
         if missing == "true":
             result = result + " --missing"
         return result
@@ -226,17 +253,19 @@ fn _append_cli_args_for_name(cmd: text, body: text, name: text) -> text:
         val files = extract_field(body, "files")
         val format_str = extract_field(body, "format")
         if query != "":
-            result = result + " '" + query + "'"
+            result = result + " " + _q(query)
         if files != "":
-            result = result + " " + files
+            for one in files.split(" "):
+                if one != "":
+                    result = result + " " + _q(one)
         if format_str != "":
-            result = result + " --format " + format_str
+            result = result + " --format " + _q(format_str)
         return result
 
     if name == "simple_query_schema":
         val kind = extract_field(body, "kind")
         if kind != "":
-            result = result + " " + kind
+            result = result + " " + _q(kind)
         return result
 
     # --- simple_add ---
@@ -245,9 +274,9 @@ fn _append_cli_args_for_name(cmd: text, body: text, name: text) -> text:
         val version = extract_field(body, "version")
         val dev = extract_field(body, "dev")
         if package != "":
-            result = result + " " + package
+            result = result + " " + _q(package)
         if version != "":
-            result = result + "@" + version
+            result = result + "@" + _q(version)
         if dev == "true":
             result = result + " --dev"
         return result
@@ -256,7 +285,7 @@ fn _append_cli_args_for_name(cmd: text, body: text, name: text) -> text:
     if name == "simple_remove":
         val package = extract_field(body, "package")
         if package != "":
-            result = result + " " + package
+            result = result + " " + _q(package)
         return result
 
     # --- simple_stats ---
@@ -270,21 +299,21 @@ fn _append_cli_args_for_name(cmd: text, body: text, name: text) -> text:
     if name == "simple_duplicate_check":
         val path = extract_field(body, "path")
         if path != "":
-            result = result + " " + path
+            result = result + " " + _q(path)
         return result
 
     # --- simple_check_arch ---
     if name == "simple_check_arch":
         val path = extract_field(body, "path")
         if path != "":
-            result = result + " " + path
+            result = result + " " + _q(path)
         return result
 
     # --- simple_info ---
     if name == "simple_info":
         val path = extract_field(body, "path")
         if path != "":
-            result = result + " " + path
+            result = result + " " + _q(path)
         return result
 
     # --- simple_init ---
@@ -292,9 +321,9 @@ fn _append_cli_args_for_name(cmd: text, body: text, name: text) -> text:
         val proj_name = extract_field(body, "name")
         val path = extract_field(body, "path")
         if proj_name != "":
-            result = result + " " + proj_name
+            result = result + " " + _q(proj_name)
         if path != "":
-            result = result + " " + path
+            result = result + " " + _q(path)
         return result
 
     # --- simple_spec_coverage ---
@@ -309,28 +338,28 @@ fn _append_cli_args_for_name(cmd: text, body: text, name: text) -> text:
         name == "simple_spipe_docgen" or name == "simple_gen_lean"):
         val path = extract_field(body, "path")
         if path != "":
-            result = result + " " + path
+            result = result + " " + _q(path)
         return result
 
     # --- simple_cache ---
     if name == "simple_cache":
         val action = extract_field(body, "action")
         if action != "":
-            result = result + " " + action
+            result = result + " " + _q(action)
         return result
 
     # --- simple_i18n ---
     if name == "simple_i18n":
         val action = extract_field(body, "action")
         if action != "":
-            result = result + " " + action
+            result = result + " " + _q(action)
         return result
 
     # --- task_status / task_cancel ---
     if name == "task_status" or name == "task_cancel":
         val task_id = extract_field(body, "task_id")
         if task_id != "":
-            result = result + " " + task_id
+            result = result + " " + _q(task_id)
         return result
 
     # --- test_daemon_run ---
@@ -339,23 +368,23 @@ fn _append_cli_args_for_name(cmd: text, body: text, name: text) -> text:
         val filter_str = extract_field(body, "filter")
         val clean = extract_field(body, "clean")
         if path != "":
-            result = result + " " + path
+            result = result + " " + _q(path)
         if filter_str != "":
-            result = result + " --filter " + filter_str
+            result = result + " --filter " + _q(filter_str)
         return result
 
     # --- test_daemon_clean ---
     if name == "test_daemon_clean":
         val path = extract_field(body, "path")
         if path != "":
-            result = result + " " + path
+            result = result + " " + _q(path)
         return result
 
     # --- debug_log_enable ---
     if name == "debug_log_enable":
         val pattern = extract_field(body, "pattern")
         if pattern != "":
-            result = result + " --pattern " + pattern
+            result = result + " --pattern " + _q(pattern)
         return result
 
     # --- debug_log_query ---
@@ -364,18 +393,18 @@ fn _append_cli_args_for_name(cmd: text, body: text, name: text) -> text:
         val entry_type = extract_field(body, "entry_type")
         val max_results = extract_field(body, "max_results")
         if since_id != "":
-            result = result + " --since-id " + since_id
+            result = result + " --since-id " + _q(since_id)
         if entry_type != "":
-            result = result + " --type " + entry_type
+            result = result + " --type " + _q(entry_type)
         if max_results != "":
-            result = result + " --max " + max_results
+            result = result + " --max " + _q(max_results)
         return result
 
     # --- debug_log_tree ---
     if name == "debug_log_tree":
         val format_str = extract_field(body, "format")
         if format_str != "":
-            result = result + " --format " + format_str
+            result = result + " --format " + _q(format_str)
         return result
 
     # --- Default: no extra args (brief, todo_scan, todo_gen, env, log disable/clear/status, etc.) ---
