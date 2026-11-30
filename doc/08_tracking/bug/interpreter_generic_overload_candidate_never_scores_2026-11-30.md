@@ -150,3 +150,15 @@ Still open: the static-method note above (class-level type parameters on a
   - `call_arg_single_evaluation`: 8/8.
   - `same_name_fn_binding`: 3/3.
   - `interpreter_use_lazy_tests` (simple-driver): 24/24.
+- Seed `C:/dev/keep/seeds/simple-local-20261201-genscore.exe`, bootstrap
+  profile, 41 MB, sha256 prefix c76065c014af4e22:
+  - The repro prints `box=1 other=2` on both the interpret and jit lanes. The
+    jit lane no longer reports "select none".
+  - `main_overload_neg.spl` (wrong-owner, concrete-only): rc=1 with "selects
+    none of the overloads" on both lanes.
+  - Specs:
+    - `wrong_owner_arg_overload_spec`: 4/4 with `SIMPLE_BIN` set to the seed.
+      Without it the spec shells out to the worktree's stale `bin/simple` and
+      fails 2/4.
+    - `call_arg_single_evaluation_spec`: 16/16.
+    - `mir_extern_fn_symbols_site_spec`: 3/3.
