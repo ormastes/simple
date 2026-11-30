@@ -683,6 +683,7 @@ fn pa_provider(req: PerfProfileScanRequestV1) -> [PerfFindingRecordV1]:
         pa_extra(req.path, "COLL001", PerfAnalysisTier.T1FastLocal, 2, 5),
         pa_extra(req.path, "PERF-COST-002", PerfAnalysisTier.T3DeepOptional, 1, 1)
     ]
+
 fn pa_site(path: text, id: text, code: text, function_id: text, line: i64) -> PerfFindingRecordV1:
     var f = pa_extra(path, code, PerfAnalysisTier.T1FastLocal, line, 1)
     f.stable_occurrence_id = id
@@ -1325,3 +1326,32 @@ describe "nested key join from the redesign advisor":
         clear_perf_module_snapshots_v1()
         val findings = collect_perf_profile_findings_v1("pa_join.spl", pa_join_src(), PerfLintProfile.Perf)
         expect(pa_alg_ids(findings)).to_equal(["PERF-ALG-001:nested_key_join:grp:5"])
+
+describe "warm snapshot store":
+    it "repeats the same findings on a warm run and after a line is inserted above":
+        # @req REQ-PA-I04
+        # @capture(statistics): finding ids on the cold run, the warm run and the shifted run
+        step("Analyse the recursive file twice under perf, keeping the snapshot store")
+        clear_perf_module_snapshots_v1()
+        val cold = collect_perf_profile_findings_v1("pa_warm.spl", pa_recursive_src(), PerfLintProfile.Perf)
+        val warm = collect_perf_profile_findings_v1("pa_warm.spl", pa_recursive_src(), PerfLintProfile.Perf)
+        var cold_ids: [text] = []
+        for f in cold:
+            cold_ids.push(f.stable_occurrence_id)
+        var warm_ids: [text] = []
+        for f in warm:
+            warm_ids.push(f.stable_occurrence_id)
+        expect(cold_ids.len()).to_equal(3)
+        expect(warm_ids).to_equal(cold_ids)  # oracle: a reused summary yields each finding once, as the first run did
+        step("Insert a comment line above the first function and analyse again")
+        val shifted = collect_perf_profile_findings_v1("pa_warm.spl", "# shifted\n" + pa_recursive_src(), PerfLintProfile.Perf)
+        var shifted_ids: [text] = []
+        var shifted_lines: [i64] = []
+        for f in shifted:
+            shifted_ids.push(f.stable_occurrence_id)
+            shifted_lines.push(f.primary_span.line)
+        expect(shifted_ids).to_equal(cold_ids)  # oracle: occurrence ids name the function, so a line shift keeps them and adds no repeat
+        var cold_lines: [i64] = []
+        for f in cold:
+            cold_lines.push(f.primary_span.line + 1)
+        expect(shifted_lines).to_equal(cold_lines)  # oracle: each finding moves down by the one inserted line
