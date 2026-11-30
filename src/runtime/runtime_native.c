@@ -2179,6 +2179,7 @@ static RtCoreClosurePin* spl_closure_pin_find_locked(const void* closure) {
 typedef struct RtCoreImmortalShard {
     _Alignas(128) atomic_flag lock;
     uintptr_t* _Atomic published; /* == registry, for lock-free readers */
+    _Atomic uint64_t erase_epoch;
     uintptr_t* registry;          /* open-addressing table, 0 = empty; slots[-1] = cap */
     size_t cap;                   /* power of two, or 0 */
     size_t len;
@@ -2196,6 +2197,13 @@ typedef struct RtCoreImmortalShard {
 } RtCoreImmortalShard;
 
 static RtCoreImmortalShard rt_core_immortal_shards[RT_CORE_IMMORTAL_SHARDS];
+/* A positive membership check may be reused until the shard removes an
+ * address. This stores no table pointer or object lifetime reference. */
+static _Thread_local struct {
+    uintptr_t ptr;
+    RtCoreImmortalShard* shard;
+    uint64_t erase_epoch;
+} rt_core_immortal_last_member;
 /* Set once any shard publishes a table or is frozen: cheap "registry empty" reject. */
 static atomic_int rt_core_immortal_nonempty = 0;
 /* Shard 0's writer lock. Kept under the old name for the try-lock gate of the
@@ -2616,6 +2624,12 @@ static int rt_core_immortal_registry_erase(uintptr_t p) {
     if (!erased && atomic_load_explicit(&s->frozen, memory_order_relaxed) && core_immortal_frozen_live(s, p)) {
         erased = core_immortal_erased_add(s, p);
     }
+    if (erased) {
+        /* The writer lock serializes updates. Publish invalidation before the
+         * caller can free the object, on both live and inherited removals. */
+        uint64_t epoch = atomic_load_explicit(&s->erase_epoch, memory_order_relaxed);
+        atomic_store_explicit(&s->erase_epoch, epoch + 1, memory_order_release);
+    }
     core_immortal_shard_release(s);
     return erased;
 }
@@ -2686,7 +2700,15 @@ static int rt_core_register_immortal_ptr(void* ptr) {
 static int rt_core_is_registered_immortal_ptr(void* ptr) {
     if (!ptr) return 0;
     uintptr_t p = (uintptr_t)ptr;
+    if (rt_core_immortal_last_member.ptr == p &&
+        atomic_load_explicit(&rt_core_immortal_last_member.shard->erase_epoch,
+            memory_order_acquire) == rt_core_immortal_last_member.erase_epoch) {
+        return 1;
+    }
     RtCoreImmortalShard* s = core_immortal_shard(p);
+    /* Record the epoch before probing. An overlapping removal cannot stamp
+     * an older positive result with the new epoch. */
+    uint64_t epoch = atomic_load_explicit(&s->erase_epoch, memory_order_acquire);
     int found = 0;
     RtCoreImmortalReaderStripe* stripe = core_immortal_reader_stripe();
     atomic_fetch_add_explicit(&stripe->active, 1, memory_order_seq_cst);
@@ -2707,6 +2729,11 @@ static int rt_core_is_registered_immortal_ptr(void* ptr) {
         core_immortal_shard_acquire(s);
         found = core_immortal_frozen_live(s, p);
         core_immortal_shard_release(s);
+    }
+    if (found) {
+        rt_core_immortal_last_member.ptr = p;
+        rt_core_immortal_last_member.shard = s;
+        rt_core_immortal_last_member.erase_epoch = epoch;
     }
     return found;
 }
