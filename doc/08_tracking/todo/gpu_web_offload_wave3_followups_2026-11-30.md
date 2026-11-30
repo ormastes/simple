@@ -166,3 +166,20 @@ onto it (or delete it). **Acceptance:** both CPU entries produce identical pixel
 compare pages, or one entry is removed and its callers
 (`chrome_vs_simple_web_layout_compare_spec.spl`, `img_opacity_chrome159_spec.spl`,
 `simple_ide_gui_liquid_working_spec.spl`) are migrated.
+
+## First Vulkan web frame of a process is not offloaded (found 2026-11-30)
+
+**Evidence:** `html_layout_compare --compare-backends software,vulkan --filter v13,v01` reports
+`v01 backend=vulkan exercised=false source=cpu_mirror` (0 px mismatch), but `--filter v02,v01`
+reports `v01 ... source=device_readback` and `VERDICT: PASS`. The first Vulkan frame of a
+process is served from the CPU mirror; pixels are correct, offload is not. **Todo:** make the
+cold first frame take the device path (or prewarm the shared Vulkan session before the first
+web frame). **Acceptance:** the first page of a fresh process reports `device_readback`.
+
+## CUDA web lane always falls back to CPU (found 2026-11-30)
+
+**Evidence:** layout suite with `--compare-backends software,vulkan,cuda` on the vulkan,cuda
+seed: every cuda row `exercised=false source=cpu_fallback` (~13-24 s/page), while the 2D spec
+exercises cuda with `device_readback`. Its fallback pixels also differ from the engine2d
+software oracle (6595-29123 px), so the CUDA web fallback is not the engine2d CPU path.
+**Acceptance:** cuda web rows report `device_readback` with 0 mismatches.
