@@ -427,7 +427,7 @@ workaround can be removed.
 - **re-root**: the workaround exists only in a lane tree and goes away when the lane is rebuilt on release.
 
 Every fix cited for the release-branch rows is an ancestor of the frozen
-`be698e8279c` unless the row says "after frozen". The lane Stage 2 and P3a
+`be698e8279c` unless the row says "after frozen" or "not recorded". The lane Stage 2 and P3a
 (`480241e1…`) therefore compiled those fixes from source. All ten `.sdn` bug
 records are still `fix-implemented-verification-pending`. The deployed seed's
 source revision is not recorded in the lane evidence: `s2/admission.env` carries
@@ -437,7 +437,7 @@ only hashes.
 
 | # | Site | What it avoids | Bug | Fix on release | Gate |
 | --- | --- | --- | --- | --- | --- |
-| R1 | `src/compiler/35.semantics/enum_contract/hir_match_coverage.spl:237` | mono return-context / nominal binding in the seed | `mono_return_context_and_fixed_nominal_binding_2026-10-05` (CLOSED 2026-11-02: stale, `40.mono` deleted by `200a05f5bc8`) | code path deleted; `recover=58246517a37` | **seed** per the tag. The tag still says SEED-GATED, but the bug is closed, so the doc and the tag disagree. First candidate. |
+| R1 | `src/compiler/35.semantics/enum_contract/hir_match_coverage.spl:237` | a pre-fix seed does not infer `walk_hir_expr<MatchSiteScan>`'s generic identity parameter, so the site keeps an explicit `MatchSiteScan` annotation | `mono_return_context_and_fixed_nominal_binding_2026-10-05` (CLOSED 2026-11-02 as stale). That closure covers only the deleted `40.mono` (`200a05f5bc8`); this `35.semantics` site is live. | Rust seed `generic_identity_param` fix in `compiler_rust/.../hir/lower`; `recover=58246517a37` | seed. The tag says to keep it "until pre-fix frozen Stage-1 seed binaries are superseded". |
 | R2 | `src/lib/common/crypto/argon2.spl:287` | seed JIT `[u64].push` flips bit 62 for values >= 2^63 | `jit_u64_array_push_high_bit_corruption_2026-11-27` | `15bf25d31f6` | seed |
 | R3 | `src/lib/common/crypto/pbkdf2.spl:141` | seed JIT u8 repeat-literal copy/push leak | `jit_u8_repeat_literal_copy_push_leak_2026-11-27` | `cb5910dc404` | seed |
 | R4 | `src/compiler/90.tools/fix/rules/impl_/lint_star_import.spl:481` | seed chained `Value::Str` `rfind`/`last_index_of` missing | `seed_nested_call_rfind_missing_2026-11-15` | seed fix in `interpreter_helpers/method_dispatch.rs`; fix commit not recorded (`recover=8e96296d9e6` is the red test) | seed |
@@ -467,7 +467,7 @@ only hashes.
 | --- | --- | --- | --- | --- | --- |
 | L1 | `src/compiler/80.driver/driver_build/library_unit_dynlib_v1.spl:1228-1236,1257-1262,1731-1733` (named `_dynlib_load_manifest_at_base_v1` replaces the `fn(dir: text)` lambdas) | a lambda's text parameter and captures were lowered untagged by Stage 2, so P3a read no manifest | `self_hosted_lambda_text_params_lowered_untagged_2026-11-29` | `5c1fcf2254a` (after frozen). Release keeps the lambdas. | re-root. In the frozen lane it can go only at P3b, because P3a was compiled by the pre-fix Stage 2. |
 | L2 | same patch: `convert_nodes.spl`, `primary_expr.spl`, `switch_operators_calls.spl`, and `lambda_lift_text_capture_spec.spl` | not a workaround: a backport of `5c1fcf2254a` (same 4 files) | as L1 | `5c1fcf2254a` | re-root |
-| L3 | `src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl:5901-5909` (reads the `contain` attribute) | the frozen `Style` lacks `contain_layout`/`contain_paint` | `frozen_be698e8_web_render_hir_breakage_2026-11-29`. It has no standalone doc; it is recorded in the § "Related: frozen-tree full-CLI HIR breakage" of `self_hosted_lambda_text_params_lowered_untagged_2026-11-29.md`. | release `Style` has the fields (`..._style.spl:448`) | re-root |
+| L3 | `src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl:5901-5909` (reads the `contain` attribute) | the frozen `Style` lacks `contain_layout`/`contain_paint` | `frozen_be698e8_web_render_hir_breakage_2026-11-29`. It has no standalone doc. Its record is the § "Related: frozen-tree full-CLI HIR breakage" of `self_hosted_lambda_text_params_lowered_untagged_2026-11-29.md`, which names the id. | release `Style` has the fields (`..._style.spl:448`) | re-root |
 | L4 | `.../simple_web_html_layout_renderer_paint_gradients_text.spl:1275-1278` (`_ttf_fallback_scale` backport) | the frozen tree calls a helper it never defines | as L3 | defined on release | re-root |
 | L5 | `src/lib/gc_async_mut/gpu/engine2d/engine.spl:1729-1732` (`active.unwrap()`) | same defect as U1 | as L3, really U1's bug | as U1 | re-root (release carries U1) |
 | L6 | `/home/yoon/dev/orch-p3a-evidence-20261130/workarounds.patch`: `src/app/orchestrator/host_identity_profile_template_v2.spl:12` on tree `8e07e1ed363` (imports from `host_identity_ssh_projection_types_v1`) | `E-RTI-004`: the P3a cannot resolve a nominal type through a `pub use` re-export | `p3a_rti_004_nominal_type_through_unbraced_pub_use_reexport_2026-11-30` (filed 2026-11-30, open). The lane tag is `@workaround(P3a …)`, not the `bug=<id>` form. The defect is probably related to §1 of `hir_import_resolution_unbraced_reexport_and_module_alias_leak_2026-11-13`; that link is not confirmed. | not landed | open. Release line 12 still imports through the unbraced facade, so a P3b built from release hits the same error. Fix it before re-rooting. |
@@ -485,13 +485,12 @@ only hashes.
 Use `simple workaround-recover --bug=<id>` (dry-run first, then `--apply`).
 Sites that carry a `recover=` sha lead each tier.
 
-1. **R1 now.** The bug is closed and the code path is deleted. Confirm with the seed spec run, then remove it.
-2. **One seed redeploy from release**, then R2-R6. Run each bug's `reproducible_by` spec on the redeployed seed; R5 also needs ladder rung 2.
-3. **One batched Stage 2 rebuild from release**, then R7 (`recover=`), R8+R9 together, then R10, R11, R12, R13. Every fix predates the frozen tree, so the lane Stage 2 is expected to qualify, but no removal proof exists yet.
+1. **Nothing is removable before a rebuild.** No site has a fix that is both landed and verified against the binary that compiles it.
+2. **One seed redeploy from release**, then R1 (`recover=`) and R2-R6. Run each bug's `reproducible_by` spec on the redeployed seed; R5 also needs ladder rung 2.
+3. **One batched Stage 2 rebuild from release**, then R7 (`recover=`), R8+R9 together, then R10, R11, R12, R13. The cited fixes for R7-R10, R12 and R13 predate the frozen tree, so the lane Stage 2 is expected to qualify for them. R11's fix commit is not recorded, and its only cited sha, `1f1dd4a9950`, is after frozen, so R11 needs a Stage 2 built from release. No removal proof exists for any of them yet.
 4. **The first release-built P3b (S3)**, then R14, R15, U1 (optional), O1 and O2.
 5. **When the lane re-roots on release**, L1-L5 disappear. L6 needs a compiler fix (`p3a_rti_004_nominal_type_through_unbraced_pub_use_reexport_2026-11-30`) before that, or it returns as a P3b failure on release.
 6. **Keep R16** until `native_generic_future_await_refused_2026-11-29` is fixed. U2 needs a bug id first.
 
-Verified removable on release today: **0**. R1 is the only site with positive
-evidence that the bug is gone. Every other fix is recorded as
-verification-pending.
+Verified removable on release today: **0**. Every release-branch fix is either
+recorded as verification-pending or gated on a pre-fix binary being superseded.

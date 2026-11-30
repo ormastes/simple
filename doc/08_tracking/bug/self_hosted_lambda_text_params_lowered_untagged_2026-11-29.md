@@ -53,6 +53,15 @@ Remove the workaround once Stage 2 itself is rebuilt with `5c1fcf2254a`.
 
 ## Related: frozen-tree full-CLI HIR breakage (P4, 4 modules)
 
+- Bug id: `frozen_be698e8_web_render_hir_breakage_2026-11-29`. The three
+  frozen-tree workaround tags in the p3p3 lane patch cite this id, and this
+  section is its record.
+- Release status: none of these workarounds is on `release/1.0.0`.
+  - The two web-render items are already correct on release.
+  - The `engine2d` `var` narrowing is fixed by #12756 (seed HIR) and #12758 (MIR).
+  - Release still carries an untagged `active.unwrap()` from #12682 / `f94e04db1a9`, tracked as
+    `option_narrow_trait_field_assign_empty_owner_2026-11-29`.
+
 The full-CLI closure (P4 from P3a) also fails on the frozen tree:
 - `simple_web_html_layout_renderer_paint_gradients_text`: `_ttf_fallback_scale`
   is called but undefined. `origin/release/1.0.0` defines it; backported.
