@@ -247,6 +247,16 @@ fn overload_score_in_scope(func: &FunctionDef, values: &[Value]) -> Option<usize
             );
         }
         if let Some(ty) = &param.ty {
+            // A position spelled with one of the candidate's own type
+            // parameters (`T`, `Option<T>`, `[T]`, ...) accepts any value and
+            // ranks like an untyped one (score 0): a concrete overload that
+            // matches still wins, and the generic one is chosen otherwise.
+            // `value_matches_type` would compare `T` as a class name and
+            // reject every value, so the generic candidate never scored.
+            // Bug: interpreter_generic_overload_candidate_never_scores_2026-11-30.
+            if type_mentions_param(ty, &func.generic_params) {
+                continue;
+            }
             if !value_matches_type(value, ty) {
                 if debug_overloads {
                     println!("[overload]   -> no match");
@@ -607,32 +617,64 @@ fn import_bound_candidate(
     let Some(target) = target else {
         return Ok(None);
     };
+    // The binding names a module, and that module may declare several
+    // overloads of the name (`fn kind<T>(v: T)` beside `fn kind(o: Other)`):
+    // the arguments choose among ALL of them. The resolved `target` is only
+    // the first declaration found, so scoring it alone bound whichever one
+    // was registered first.
+    // Bug: interpreter_generic_overload_candidate_never_scores_2026-11-30.
+    let imports = declared_overload_set(&target, &source_name, functions);
     if let Some(own) = own {
-        return own_vs_import_bound(name, own, target, values, named);
+        let own_set = declared_overload_set(&own, name, functions);
+        return own_vs_import_bound(name, &own_set, &imports, values, named);
     }
     if debug_dupdispatch() {
         eprintln!(
-            "[dupdispatch] import-bound name={name} current={current} source_owner={source_owner} source_name={source_name} target_owner={:?}",
-            function_module_owner(&target)
+            "[dupdispatch] import-bound name={name} current={current} source_owner={source_owner} source_name={source_name} target_owner={:?} declared={}",
+            function_module_owner(&target),
+            imports.len()
         );
     }
-    Ok(overload_score(&target, values).map(|_| target))
+    Ok(select_overload(&imports, values))
+}
+
+/// `first` and every other definition of `name` declared by `first`'s owning
+/// module, `first` leading (so it keeps winning an exact score tie). Just
+/// `first` when its owner is unknown.
+fn declared_overload_set(
+    first: &Arc<FunctionDef>,
+    name: &str,
+    functions: &HashMap<String, Arc<FunctionDef>>,
+) -> Vec<Arc<FunctionDef>> {
+    let mut out = vec![Arc::clone(first)];
+    let Some(owner) = function_module_owner(first) else {
+        return out;
+    };
+    for candidate in all_candidates(name, functions) {
+        if function_module_owner(&candidate).is_some_and(|o| *o == *owner)
+            && !out.iter().any(|seen| Arc::ptr_eq(seen, &candidate))
+        {
+            out.push(candidate);
+        }
+    }
+    out
 }
 
 /// The caller declares `name` AND imports another module's `name`: both are
-/// visible, so the arguments choose. `Ok(None)` hands the call to the
-/// own-module-first selection (the own definition fits at least as well);
-/// `Ok(Some(import))` when only -- or best -- the import fits. Two distinct
-/// signatures that fit equally well are a compile error, the twin of the HIR
-/// lowerer's `select_flatten_call_candidate`.
+/// visible, so the arguments choose. Each side is that module's whole
+/// overload set, represented by its best-fitting definition. `Ok(None)` hands
+/// the call to the own-module-first selection (the own definition fits at
+/// least as well); `Ok(Some(import))` when only -- or best -- the import
+/// fits. Two distinct signatures that fit equally well are a compile error,
+/// the twin of the HIR lowerer's `select_flatten_call_candidate`.
 fn own_vs_import_bound(
     name: &str,
-    own: Arc<FunctionDef>,
-    import: Arc<FunctionDef>,
+    own: &[Arc<FunctionDef>],
+    imports: &[Arc<FunctionDef>],
     values: &[Value],
     named: bool,
 ) -> Result<Option<Arc<FunctionDef>>, CompileError> {
-    if Arc::ptr_eq(&own, &import) {
+    if own.iter().any(|o| imports.iter().any(|i| Arc::ptr_eq(o, i))) {
         return Ok(None);
     }
     // Named arguments do not rank (positional `values` misorder them): fit
@@ -646,17 +688,38 @@ fn own_vs_import_bound(
             overload_score(f, values)
         }
     };
-    let Some(import_score) = score(&import) else {
+    // Highest score; the first declaration wins an exact tie.
+    let best = |set: &[Arc<FunctionDef>]| {
+        let mut best: Option<(usize, Arc<FunctionDef>)> = None;
+        for f in set {
+            if let Some(s) = score(f) {
+                if best.as_ref().is_none_or(|(b, _)| s > *b) {
+                    best = Some((s, Arc::clone(f)));
+                }
+            }
+        }
+        best
+    };
+    let Some((import_score, import)) = best(imports) else {
         return Ok(None);
     };
-    let own_score = score(&own);
-    match own_score {
+    match best(own) {
         None => Ok(Some(import)),
-        Some(own_score) if own_score > import_score => Ok(None),
-        Some(own_score) if own_score < import_score => Ok(Some(import)),
-        Some(_) => {
+        Some((own_score, _)) if own_score > import_score => Ok(None),
+        Some((own_score, _)) if own_score < import_score => Ok(Some(import)),
+        Some((_, own)) => {
+            // A position spelled with the definition's own type parameter
+            // accepts anything, exactly like an untyped one, so it renders
+            // as `_`: `fn f(x)` and `fn f<T>(x: T)` are the same signature
+            // and the own definition keeps winning the tie.
             let sig = |f: &FunctionDef| {
-                f.params.iter().map(|p| p.ty.as_ref().map_or("_".to_string(), |t| format!("{t:?}"))).collect::<Vec<_>>()
+                f.params
+                    .iter()
+                    .map(|p| match &p.ty {
+                        Some(t) if !type_mentions_param(t, &f.generic_params) => format!("{t:?}"),
+                        _ => "_".to_string(),
+                    })
+                    .collect::<Vec<_>>()
             };
             if sig(&own) == sig(&import) {
                 return Ok(None);
