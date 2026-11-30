@@ -475,6 +475,56 @@ impl JsInterpreter:
             JsValue.Array(arr_id): self._js_array_text(arr_id, ",", [])
             _: js_to_string(v)
 
+    # ECMA-262 OrdinaryToPrimitive for an array or object. valueOf and
+    # toString (own or inherited; toString first under the string hint) are
+    # tried in order: a non-callable one is skipped, a script function is
+    # called and its first primitive result wins. An absent or native
+    # toString is the built-in one: an array then gives join(","), and any
+    # other object is returned unchanged so host objects (promises, buffers)
+    # keep their own handling. If every method returns an object, it throws
+    # TypeError. A throw is returned as Ok(Undefined) with control_thrown set.
+    me _js_to_primitive(v: JsValue, string_hint: bool, env: i64) -> JsBrowserResult<JsValue>:
+        var obj_id = -1
+        match v:
+            JsValue.Array(id): obj_id = id
+            JsValue.Object(id): obj_id = id
+            _: pass_dn
+        if obj_id < 0:
+            return Ok(v)
+        val names = if string_hint: ["toString", "valueOf"] else: ["valueOf", "toString"]
+        var builtin_to_string = false
+        for name in names:
+            if not builtin_to_string:
+                var fn_id = -1
+                var absent = false
+                match self._proto_lookup(obj_id, name):
+                    JsValue.Function(id): fn_id = id
+                    JsValue.Undefined: absent = true
+                    _: pass_dn
+                # Natives are registered with closure_env -1; only script
+                # functions are called here.
+                if fn_id >= 0 and fn_id < self.functions.len() and self.functions[fn_id].closure_env >= 0:
+                    val res = self._invoke_function_with_this(fn_id, [], env, v)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
+                    if _get_obj_id(res) < 0:
+                        return Ok(res)
+                elif name == "toString" and (absent or fn_id >= 0):
+                    # The built-in toString always returns a string, so a
+                    # later user valueOf is never reached.
+                    builtin_to_string = true
+        if not builtin_to_string:
+            self.thrown_value = JsValue.String(v: "TypeError: Cannot convert object to primitive value")
+            self.control_thrown = true
+            return Ok(JsValue.Undefined)
+        match v:
+            JsValue.Array(id): Ok(JsValue.String(v: self._js_array_text(id, ",", [])))
+            _: Ok(v)
+
+    # ToString via ToPrimitive with the string hint: String(x), `${x}`.
+    me js_value_text_in(v: JsValue, env: i64) -> JsBrowserResult<text>:
+        Ok(self.js_value_text(self._js_to_primitive(v, true, env)?))
+
     # Array.prototype.join(sep): null and undefined elements print as "",
     # nested arrays as their own ToString. `open` holds the arrays being
     # printed; a reference back to one of them prints as "" (as in V8), so a

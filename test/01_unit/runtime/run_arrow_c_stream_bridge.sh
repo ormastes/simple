@@ -10,4 +10,4 @@ trap 'rm -rf "$output"' EXIT
     "$root/src/runtime/providers/arrow/c_stream_bridge.c" \
     "$root/test/01_unit/runtime/arrow_c_stream_bridge.c" \
     -o "$output/check-arrow-c"
-"$output/check-arrow-c"
+"$output/check-arrow-c" "$@"

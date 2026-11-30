@@ -84,3 +84,14 @@ Evidence is retained in `build/phase4-dynlib-guard/run-gnu.log` and
 MSVC linker diagnostics are retained separately, not represented as passes.
 The full Rust parser conformance test, Pure-Simple SSpec, native compiler
 link/Hello, and freestanding execution remain unexecuted for this change.
+
+## Landed-release integration (2026-11-30)
+
+The production guard retains the landed `baremetal or simpleos` spelling. Both
+preprocessors normalize `baremetal` to OS `none`: Pure-Simple
+`parser_preprocessor.spl::_pp_os_name` and Rust `cond_compile.rs::normalize_os`.
+The actual-owner conformance tests additionally preprocess the same complete
+source with the explicit `os="none" or os="simpleos"` guard and compare selected
+source across the existing OS/architecture corpus. This preserves the explicit
+Boolean OS-comparison regression without changing the landed production guard.
+The newly combined conformance cases are UNRUN; no Rust seed is used as a test runtime.

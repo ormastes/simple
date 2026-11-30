@@ -34,12 +34,21 @@ val _ADV_ASCII_SPAN: i32 = 95
 # catalog page (13,084 ms vs 13,118 ms style), so 8 covers the sizes a real page
 # actually interleaves; the residual per-character cost is elsewhere.
 val _ADV_ASCII_SLOTS: i32 = 8
-var _adv_ascii_identity: [text] = [""; 8]
-var _adv_ascii_size: [i32] = [-1; 8]
-var _adv_ascii_vals: [[i32]] = [[-1; 95]; 8]
+# Initialized lazily from `[]` so native AOT does not re-evaluate `[val; count]`
+# module-var initializers on every access.
+var _adv_ascii_identity: [text] = []
+var _adv_ascii_size: [i32] = []
+var _adv_ascii_vals: [[i32]] = []
 var _adv_ascii_cursor: i32 = 0
 
+fn _adv_ascii_ensure():
+    if _adv_ascii_size.len() == 0:
+        _adv_ascii_identity = [""; 8]
+        _adv_ascii_size = [-1; 8]
+        _adv_ascii_vals = [[-1; 95]; 8]
+
 fn _adv_ascii_slot(identity: text, font_size: i32) -> i32:
+    _adv_ascii_ensure()
     var i: i32 = 0
     while i < _ADV_ASCII_SLOTS:  # cpu-lane-loop-ok: scans the 8 fixed ASCII advance-cache buckets for a matching (face identity, size) pair
         if _adv_ascii_size[i] == font_size and _adv_ascii_identity[i] == identity:
@@ -66,14 +75,21 @@ var _adv_overflow_cursor: i32 = 0
 # `has_glyph`, once by the advance lookup). Warming the whole ASCII range from
 # a single parse via `sfnt_blob_glyph_ids_into` replaces 2N parses with one.
 val _GID_SLOTS: i32 = 4
-var _gid_identity: [text] = [""; 4]
-var _gid_vals: [[i64]] = [[0; 95]; 4]
+var _gid_identity: [text] = []
+var _gid_vals: [[i64]] = []
 # The face's parsed kern index (`sfnt_blob_kern_face_info`), warmed with the
 # glyph ids so a kern-cache miss no longer re-parses the table directory.
-var _gid_kern: [[i64]] = [[0]; 4]
+var _gid_kern: [[i64]] = []
 var _gid_cursor: i32 = 0
 
+fn _gid_ensure():
+    if _gid_identity.len() == 0:
+        _gid_identity = [""; 4]
+        _gid_vals = [[0; 95]; 4]
+        _gid_kern = [[0]; 4]
+
 fn _gid_slot(identity: text) -> i32:
+    _gid_ensure()
     var i: i32 = 0
     while i < _GID_SLOTS:  # cpu-lane-loop-ok: scans the 4 fixed glyph-id buckets for a matching face identity
         if _gid_identity[i] == identity:
@@ -115,16 +131,24 @@ fn _gid_warm(identity: text, blob: [u8]) -> i32:
 # exactly where the per-glyph call would also have failed) falls through to the
 # untouched per-glyph path, so no behaviour outside the hit is changed.
 val _ADVW_SLOTS: i32 = 8
-var _advw_identity: [text] = [""; 8]
-var _advw_size: [i32] = [0; 8]
-var _advw_vals: [[i64]] = [[0; 95]; 8]
+var _advw_identity: [text] = []
+var _advw_size: [i32] = []
+var _advw_vals: [[i64]] = []
 # The rounded pixel lane, kept alongside the milli lane because the two are
 # rounded INDEPENDENTLY from the unrounded scale (`meta[2]` and `meta[18]`) --
 # `milli / 1000` is not the same number and substituting it would move glyphs.
-var _advw_px: [[i64]] = [[0; 95]; 8]
+var _advw_px: [[i64]] = []
 var _advw_cursor: i32 = 0
 
+fn _advw_ensure():
+    if _advw_size.len() == 0:
+        _advw_identity = [""; 8]
+        _advw_size = [0; 8]
+        _advw_vals = [[0; 95]; 8]
+        _advw_px = [[0; 95]; 8]
+
 fn _advw_slot(identity: text, size: i32) -> i32:
+    _advw_ensure()
     var i: i32 = 0
     while i < _ADVW_SLOTS:  # cpu-lane-loop-ok: scans the 8 fixed advance buckets
         if _advw_size[i] == size and _advw_identity[i] == identity:
@@ -158,6 +182,7 @@ fn _advw_warm(identity: text, size: i32, gid_slot: i32, blob: [u8]) -> i32:
 fn _advw_lookup(slot: i32, codepoint: i32) -> i64:
     if slot < 0 or codepoint < _ADV_ASCII_LO or codepoint > _ADV_ASCII_HI:
         return 0
+    _advw_ensure()
     _advw_vals[slot][codepoint - _ADV_ASCII_LO]
 
 # The rounded pixel advance for the same entry (`meta[2]`), used only for the
@@ -165,6 +190,7 @@ fn _advw_lookup(slot: i32, codepoint: i32) -> i64:
 fn _advw_lookup_px(slot: i32, codepoint: i32) -> i64:
     if slot < 0 or codepoint < _ADV_ASCII_LO or codepoint > _ADV_ASCII_HI:
         return 0
+    _advw_ensure()
     _advw_px[slot][codepoint - _ADV_ASCII_LO]
 
 # Glyph id for an ASCII codepoint on a warmed face. Returns -1 when this table
@@ -173,6 +199,7 @@ fn _advw_lookup_px(slot: i32, codepoint: i32) -> i64:
 fn _gid_lookup(slot: i32, codepoint: i32) -> i64:
     if slot < 0 or codepoint < _ADV_ASCII_LO or codepoint > _ADV_ASCII_HI:
         return -1
+    _gid_ensure()
     _gid_vals[slot][codepoint - _ADV_ASCII_LO]
 
 # ---------------------------------------------------------------------------
@@ -188,12 +215,18 @@ fn _gid_lookup(slot: i32, codepoint: i32) -> i64:
 # the representable range of a real kern value.
 val _KERN_EMPTY: i32 = 2147483647
 val _KERN_SQUARE: i32 = 9025          # 95 * 95
-var _kern_ascii_vals: [i32] = [_KERN_EMPTY; 72200]   # 8 slots * 9025
+var _kern_ascii_vals: [i32] = []
+
+fn _kern_ascii_ensure():
+    if _kern_ascii_vals.len() == 0:
+        _kern_ascii_vals = [_KERN_EMPTY; 72200]   # 8 slots * 9025
 
 # Clear one slot's kern square. Called only when the advance cache evicts that
 # slot to a different (identity, size) pair, which is rare.
 fn _kern_cache_clear_slot(slot: i32):
     if slot < 0 or slot >= _ADV_ASCII_SLOTS:
+        return
+    if _kern_ascii_vals.len() == 0:
         return
     val base = slot * _KERN_SQUARE
     var i: i32 = 0
@@ -241,11 +274,14 @@ fn _run_memo_store(identity: text, font_size: i32, content: text, advances: [i32
 fn _adv_cache_lookup_slot(slot: i32, codepoint: i32) -> i32:
     if slot < 0 or codepoint < _ADV_ASCII_LO or codepoint > _ADV_ASCII_HI:
         return -1
+    _adv_ascii_ensure()
     _adv_ascii_vals[slot][codepoint - _ADV_ASCII_LO]
 
 fn _kern_cache_lookup_slot(slot: i32, left: i32, right: i32) -> i32:
     if (slot < 0 or left < _ADV_ASCII_LO or left > _ADV_ASCII_HI or
         right < _ADV_ASCII_LO or right > _ADV_ASCII_HI):
+        return _KERN_EMPTY
+    if _kern_ascii_vals.len() == 0:
         return _KERN_EMPTY
     _kern_ascii_vals[slot * _KERN_SQUARE + (left - _ADV_ASCII_LO) * 95 + (right - _ADV_ASCII_LO)]
 
@@ -253,6 +289,7 @@ fn _kern_cache_store_slot(slot: i32, left: i32, right: i32, kern: i32):
     if (slot < 0 or left < _ADV_ASCII_LO or left > _ADV_ASCII_HI or
         right < _ADV_ASCII_LO or right > _ADV_ASCII_HI or kern == _KERN_EMPTY):
         return
+    _kern_ascii_ensure()
     _kern_ascii_vals[slot * _KERN_SQUARE + (left - _ADV_ASCII_LO) * 95 + (right - _ADV_ASCII_LO)] = kern
 
 # Milli-pixels -> whole pixels, half-up, matching `_round_glyf_metric`'s rule

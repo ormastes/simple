@@ -191,3 +191,26 @@ this grant addendum. Lane evidence: `build/review/p3fix-ne20-20261111.sdn`.
   - `perl -c` syntax checks pass inside `sh scripts/check/check-bootstrap-portability.shs`.
   - A blind POSIX `.shs` replacement remains unsafe without an owner decision and multi-OS differential concurrency suite: `portable-hardlink-lock.pl` relies on `O_RDONLY | O_NOFOLLOW`, `Digest::SHA`, `alarm`, `lstat` vs `stat`, `kill(0, ...)` `EPERM` vs `ESRCH` distinction (not portably distinguishable via POSIX `kill -0`), `/proc` parent-chain traversal for recycled PGIDs, Darwin observer verification, and MSYS/Windows native birth identity; `portable-session-exec.pl` relies on `setsid()` + `EPERM` fork fallback with signal forwarding.
   - Status remains `blocked` awaiting human owner decision (scoped exception vs full multi-OS port).
+
+## Update 2026-11-30 — lane p3-z2 (`work/p3-z2-20261130`) — still BLOCKED, not ported
+
+- Both files still present and live: `portable-hardlink-lock.pl` (489 lines),
+  `portable-session-exec.pl` (92 lines); last change `e08fac22acf`
+  ("fix(lock): preserve native Windows owner identity across runtimes").
+- **Scope is much wider than this record assumes.** `git ls-files '*.pl' '*.py'`
+  at release/1.0.0 `c307391b76f`, excluding `src/compiler_rust/vendor/**`:
+  **62 `.pl` and 121 `.py` tracked files** (e.g. `scripts/bootstrap/product-*.pl`,
+  `scripts/check/lib/bootstrap-stage*.pl`, `scripts/resource/*.pl`,
+  `scripts/bootstrap/*.py`, `scripts/check/phase4-*.py`, `test/00_unit/scripts/*.pl`).
+  Porting the two lock primitives alone would not make the `.spl`/`.shs` rule hold.
+- Not ported here: the semantics listed in the 2026-11-29 update (`O_NOFOLLOW`,
+  `kill(0)` EPERM vs ESRCH, `setsid` + fork fallback, native Windows birth identity)
+  need the multi-OS differential lock-race suite, which this Windows-only lane
+  cannot run.
+- Owner decision needed: either a documented exception list for script-tier Perl/Python,
+  or a port program (with differential tests) for the whole set. Status stays `blocked`.
+- Existing coverage any port must keep green (not run in this lane):
+  `test/01_unit/scripts/portable_process_lock_test.shs` and
+  `test/01_unit/scripts/portable_session_exec_contract_test.shs`, plus the `perl -c`
+  checks in `scripts/check/check-bootstrap-portability.shs`. These are contract tests,
+  not the multi-OS N-way acquire / kill-and-reclaim differential suite the port needs.

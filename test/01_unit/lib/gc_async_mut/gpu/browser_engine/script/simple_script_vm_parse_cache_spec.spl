@@ -1,0 +1,44 @@
+# SimpleScript VM parse cache: each expression / statement text is parsed once,
+# however many times it is evaluated.
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_find_by_id}
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
+use std.gc_async_mut.gpu.browser_engine.script.simple_script_vm.{SimpleScriptDomVm}
+
+fn _ss_loop_vm(iters: i64) -> SimpleScriptDomVm:
+    var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+    vm.install_document(html_tree_builder_build("<html><body><div id='out'>0</div></body></html>"), true)
+    val script = "var n = {iters}\nvar i = 0\nvar s = 0\nval out = document.getElementById(\"out\")\nwhile i < n:\n    s = s + (i * 2 + 1) % 7\n    out.textContent = \"s={{s}}\"\n    i += 1\nprint(s)"
+    val _ = vm.execute(script)
+    vm
+
+describe "SimpleScript VM parse cache":
+    it "parses a loop body once regardless of iteration count":
+        val vm5 = _ss_loop_vm(5)
+        val vm50 = _ss_loop_vm(50)
+        expect(vm5.expr_plans.len() > 0).to_equal(true)
+        expect(vm5.stmt_plans.len() > 0).to_equal(true)
+        expect(vm50.expr_plans.len()).to_equal(vm5.expr_plans.len())
+        expect(vm50.stmt_plans.len()).to_equal(vm5.stmt_plans.len())
+        expect(vm50.logs).to_equal(["148"])
+
+    it "adds no plans when an event handler runs again":
+        var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+        vm.install_document(html_tree_builder_build("<html><body><div id='out'>0</div><button id='btn'>b</button></body></html>"), true)
+        val _ = vm.execute("var c = 0\nval out = document.getElementById(\"out\")\nval btn = document.getElementById(\"btn\")\nbtn.addEventListener(\"click\", fn(ev):\n    c = c + 1\n    out.textContent = \"c={{c}}\"\n)")
+        val bid = be_dom_find_by_id(vm.dom, "btn").unwrap().node_id
+        val _ = vm.dispatch_event("click", bid, [bid], true, 0, 0, 0, 0, "", "", "", false, false)
+        val after_one = vm.expr_plans.len()
+        var k = 0
+        while k < 4:
+            val _ = vm.dispatch_event("click", bid, [bid], true, 0, 0, 0, 0, "", "", "", false, false)
+            k = k + 1
+        expect(vm.expr_plans.len()).to_equal(after_one)
+        expect(vm.var_values[vm.var_index["c"]].as_int()).to_equal(5)
+
+    it "drops cached plans when the document is replaced":
+        val vm = _ss_loop_vm(3)
+        var vm2 = vm
+        vm2.install_document(html_tree_builder_build("<html><body></body></html>"), true)
+        expect(vm2.expr_plans.len()).to_equal(0)
+        expect(vm2.stmt_plans.len()).to_equal(0)

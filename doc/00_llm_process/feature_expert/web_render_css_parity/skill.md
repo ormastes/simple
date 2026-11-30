@@ -2193,7 +2193,7 @@ The packed font kernel (`shaders/font_atlas_batch.comp`, blob `backend_vulkan_fo
 - **One workgroup per quad.** The opacity gate needs the whole quad, so an LCD batch dispatches X = 1 (the kernel strides over the quad's pixels); gray batches keep one group per 64 pixels.
 - **Tables travel in the params buffer, not a 4th binding.** The seed fixes the pipeline layout at bindings 0..2 (`interpreter_extern/gpu.rs` ~5054). The glyph record stays 7 words (Metal parity, `VULKAN_FONT_PACKED_MAX_BYTES == 114720`). Header word 7 bit 31 marks an opt-in trailer after the glyph records: `G` words (low 16 bits = table index, 0xFFFF = no LCD; high 16 bits = chain length, see "Chains" below) then one 768-word s32 table per distinct LCD text colour (cap 32; more is refused, not drawn gray). Tables come from `engine2d_lcd_s32_tables` (`helpers/lcd_s32_tables.spl`, moved out of `engine.spl`, not duplicated). The pooled params buffers are `VULKAN_FONT_PACKED_POOL_BYTES` (max + trailer).
 - **Trap: the 5x7 bitmap atlas has rgb = 0**, which the LCD-cell test would read as "LCD cell, zero coverage" and blank the text. The packer skips LCD for `VULKAN_BITMAP_FONT_CONFIG_IDENTITY` batches.
-- **Trap: clip trimming hides surface overhang.** Draw IR clips each text box, so `vulkan_bitmap_text_clip_quads` bakes the clip into the quad and the kernel only sees the on-surface part. The CPU reads the UNTRIMMED quad back (off-surface reads as 0, not opaque) and paints an overhanging quad (a glyph at x=0 or flush right, because LCD padding reaches 1 px out) gray. `vulkan_font_lcd_veto_keys` records those trimmed quads on `VulkanBackend.font_lcd_veto_keys` and the packer draws them gray. Without it a page with margin:0 text differs on the first/last glyph.
+- **Clip trimming and surface overhang (updated 2026-11-30).** Draw IR clips each text box, so `vulkan_bitmap_text_clip_quads` bakes the clip into the quad and the kernel only sees the on-surface part. Since #13038 the CPU lane also clips each quad to the surface and keeps LCD on an edge-crossing glyph, so the Vulkan side no longer vetoes trimmed quads (the old `vulkan_font_lcd_veto_keys` was removed) and the kernel's opacity gate tests on-surface pixels only. html.html 900x760 vulkan == cpu_simd byte for byte.
 - **`runtime-glsl` keeps the legacy layout.** The packer only emits the trailer and the X = 1 grid when `pipeline.artifact_mode == "precompiled-spirv"`; the common gray GLSL has no stride loop and would draw 64 pixels per glyph.
 - **Chains: an overlapping LCD batch is ONE dispatch (2026-11-19).** LCD quads carry 1 px of padding, so the glyphs of a word overlap. `vulkan_font_partition_quads` (bucket = 1 + highest earlier overlapping bucket) then needed one dispatch per glyph of the longest word, and each sub-batch re-ran the whole composite (validate, identity, 768-word table pack). Now `composite_font_batch` sorts each connected group of overlapping quads ("chain", `vulkan_font_chain_ids/_order/_lens`) into consecutive records in painter order, and the kernel workgroup of a chain's first quad blends the whole chain, quad after quad, with `memoryBarrierBuffer(); barrier();` between quads; the other members' workgroups return at once. Chains share no pixel, so no race. Taken only when the batch overlaps, the kernel is `precompiled-spirv`, and `vulkan_font_lcd_color_count` is 1..32 (the batch WILL carry the trailer). Gray batches, `runtime-glsl`, and more than 32 colours keep the split.
   - Measured (lavapipe, blend seed, typed atlas upload): 900x760 three-family text page 456 -> 60 font dispatches, `font_packed_params` 2556 -> 635 ms, `font_composite` 6195 -> 5405 ms, wall 25.6 -> 24.2 s (cpu_simd 29.9 s); 12 one-face pages (sans/serif/mono x 4 styles, 8..64 px) 28..62 -> 10..12 dispatches each.
@@ -6727,3 +6727,21 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
 - **Sized `<button>` label centre (AC-5):** `_html_draw_ir_aligned_pen_milli` adds the owner's exact content width (`sized_button_outer_milli` in a block line, `box_frac_w` in a flex row, where it can be negative: -100 for 99.9 px in a 100 px box) to the LayoutUnit box. The pen limit rises to 1.5 px only when that remainder is non-zero.
 - **Trap:** `simple run` and `simple test` can disagree on a page: the run-mode probe showed the 14/16px submit high on the base, while the spec on the base failed only at 20px. Pin with the spec.
 - **Still open:** at k=4, input-button `x` / `Go` labels ink 1 device px left of Chrome, although the pen matches the LayoutUnit maths (glyph quarter-phase in the engine2d stager, text-paint lane). The k=4 flex grow-share whole-px edges (`flex_button_device_width_gate_mismatch`) were not attempted. In flex rows, stretched `<button>` labels sit 2 rows high at k=4.
+
+## 2026-11-30: warm-frame cost map (html catalog, interim seed, interpreter)
+
+- Warm frames reuse the cached document (`_simple_web_layout_draw_ir_cached`,
+  ~0.3 ms); parse/style/layout do NOT re-run. Chrome re-parses every frame.
+- 4K warm frame, both backends: text ~3.0-3.5 s (Vulkan `font_composite`
+  ~1.6 s, owned by the vulkan-font lane; FontRenderer staging ~1.36 s spread
+  over measure 0.28 / stage_active 0.56 / pen_phases 0.37), box rects ~1.36 s
+  (background 0.49, shadows 0.30, borders 0.24, style parse 0.18), readback
+  0.07-1.7 s on Vulkan (`vulkan_font_promote_flushed_batch`, owned), 0.47 s cpu.
+- Fixed: `emu_draw_linear_gradient_stops` blitted one row per call; on Vulkan
+  that is one image composite per row (the 120deg header: 97 per frame,
+  430 ms at 4K). Now blocks of <=262144 px, in-surface rows only.
+  Vulkan warm p50 900x760 2682 -> 2372 ms, 4K 5081 -> 4843 ms; cpu flat.
+- Trap: the shadow "hole" in `_engine2d_draw_ir_render_box` never fires for
+  web boxes (producer writes `backdrop-filter-capability: not-requested`, the
+  gate wants ""), but enabling it saves nothing: the software shadow cost is
+  the blur profile + per-row band walk, and Vulkan ignores the hole.

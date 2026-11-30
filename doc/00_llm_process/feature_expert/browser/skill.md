@@ -488,3 +488,29 @@ Spec: `test/01_unit/browser_engine/form_control_chrome159_geometry_spec.spl`
   per tag, so a checkbox copied the text `<input>`'s cached style.
 - **No-doctype fixtures are quirks mode in Chrome**: `form` gets
   `margin-bottom: 1em`. Do not assert a y BELOW a `<form>` from such a fixture.
+
+## SimpleScript VM parse cache (2026-11-30)
+
+- `simple_script_vm.spl` parses each expression text once into a
+  `SimpleScriptExprPlan` (`_ss_plan_expr`, cached in `expr_plan_ids` /
+  `expr_plans`) and each plain statement line once into a
+  `SimpleScriptStmtPlan` (`_ss_plan_stmt`). `_eval_expr` only dispatches on
+  the cached plan kind. Plans hold STRUCTURE only: lambdas still push a fresh
+  fn and capture the env, map literals still allocate, string interpolation
+  still evaluates per run. Both caches reset in `install_document(.., true)`.
+- Globals resolve through `var_index` (name -> slot; global names are unique).
+  Frame and closure scopes stay linear (small, and may hold duplicates).
+- Trap: `simple_script_security_check` rejects any source containing `fs.`,
+  so a script variable named `fs` makes `execute` return false with no log.
+- Specs: `test/01_unit/lib/gc_async_mut/gpu/browser_engine/script/`.
+- Depth: `SIMPLE_SCRIPT_VM_MAX_DEPTH` (512 nesting units, ~4 per script call)
+  must stay under the seed interpreter's 1000-frame host limit (1024 hit it).
+  Exceeding it sets `depth_exceeded` + `error`, stops every block, and makes
+  `execute` return false. The old limit of 32 silently cut recursion off at ~8
+  calls, so fib(8) gave 20.
+- `%` on a float operand is the truncated float remainder (`_ss_mod`).
+- After a depth overflow nothing is written: index, map-key and property
+  targets re-check `depth_exceeded` after evaluating the receiver/key, since an
+  overflowed sub-expression yields none (index 0), not an abort.
+- Each plan cache is dropped once it holds 4096 plans. Text `.length` / `.len()`
+  count bytes, matching byte indexing `s[i]`.

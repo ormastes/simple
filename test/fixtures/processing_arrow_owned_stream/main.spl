@@ -1,0 +1,100 @@
+use std.common.processing.arrow_owned_stream.{
+    ProcessingArrowBatchSnapshot, ProcessingArrowOwnedStream, ProcessingArrowSchemaSnapshot,
+    ProcessingArrowSnapshotPort
+}
+use std.common.processing.arrow_primitive_slice.{ProcessingArrowPrimitiveSlice, ProcessingArrowValidity}
+use std.common.processing.arrow_record_batch.{ProcessingArrowFieldSchema, processing_arrow_read_u32_field}
+
+var events: text = ""
+var batch_reads: i64 = 0
+
+fn acquire_schema(stream: i64) -> Result<i64, text>:
+    events = events + "S"
+    if stream == 600: return Err("hosted-get-schema")
+    Ok(stream + 10)
+
+fn acquire_batch(stream: i64) -> Result<i64?, text>:
+    events = events + "B"
+    batch_reads = batch_reads + 1
+    val limit = if stream == 100: 2 else: 1
+    if batch_reads > limit: return Ok(None)
+    Ok(Some(stream + 20))
+
+fn copy_schema(handle: i64) -> Result<ProcessingArrowSchemaSnapshot, text>:
+    events = events + "M"
+    if handle == 510: return Err("hosted-copy-schema")
+    val fields = [ProcessingArrowFieldSchema(name: "key", format: "I", flags: 0,
+        child_count: 0, has_dictionary: false, has_extension: false)]
+    val count = if handle == 410: 2 else: 1
+    val root = ProcessingArrowFieldSchema(name: "", format: "+s", flags: 0,
+        child_count: count, has_dictionary: false, has_extension: false)
+    Ok(ProcessingArrowSchemaSnapshot(root: root, fields: fields))
+
+fn copy_batch(handle: i64, schema: ProcessingArrowSchemaSnapshot) -> Result<ProcessingArrowBatchSnapshot, text>:
+    assert(schema.fields[0].name == "key" and schema.fields[0].format == "I")
+    events = events + "D"
+    if handle == 220: return Err("hosted-copy-batch")
+    val validity = ProcessingArrowValidity(offset: 0, null_count: 0, bitmap: None)
+    val column = ProcessingArrowPrimitiveSlice(data: [7u8, 0u8, 0u8, 0u8],
+        offset: 0, length: 1, validity: validity, ancestors: [])
+    val columns = if handle == 320: [] else: [column]
+    Ok(ProcessingArrowBatchSnapshot(columns: columns, length: 1, validity: validity))
+
+fn release_schema(handle: i64):
+    assert(handle % 100 == 10)
+    events = events + "s"
+
+fn release_batch(handle: i64):
+    assert(handle % 100 == 20)
+    events = events + "b"
+
+fn release_stream(handle: i64):
+    assert(handle % 100 == 0 and handle > 0)
+    events = events + "x"
+
+fn clear():
+    events = ""
+    batch_reads = 0
+
+fn main() -> i64:
+    val port = ProcessingArrowSnapshotPort(acquire_schema: acquire_schema, acquire_batch: acquire_batch,
+        copy_schema: copy_schema, copy_batch: copy_batch,
+        release_schema: release_schema, release_batch: release_batch, release_stream: release_stream)
+    var good = ProcessingArrowOwnedStream.open(port, 100).unwrap()
+    assert(events == "SMs")
+    val batch = good.next().unwrap().unwrap()
+    assert(events == "SMsBDb")
+    var published = batch.fields
+    published[0] = ProcessingArrowFieldSchema(name: "changed", format: "e", flags: 0,
+        child_count: 0, has_dictionary: false, has_extension: false)
+    val stable = good.next().unwrap().unwrap()
+    assert(stable.fields[0].name == "key")
+    assert(good.next().unwrap().is_none())
+    assert(good.next().unwrap().is_none() and good.close())
+    assert(events == "SMsBDbBDbBx")
+    val prior = processing_arrow_read_u32_field(stable, "key").unwrap()
+    assert(prior.values == [7u32] and prior.present == [true])
+    clear()
+    var failed = ProcessingArrowOwnedStream.open(port, 200).unwrap()
+    assert(failed.next().unwrap_err() == "hosted-copy-batch")
+    assert(events == "SMsBDbx" and failed.close() and failed.next().unwrap().is_none())
+    assert(events == "SMsBDbx")
+    clear()
+    var malformed = ProcessingArrowOwnedStream.open(port, 300).unwrap()
+    assert(malformed.next().unwrap_err() == "arrow-record-invalid-shape")
+    assert(events == "SMsBDbx")
+    clear()
+    assert(ProcessingArrowOwnedStream.open(port, 400).unwrap_err() == "arrow-record-invalid-shape")
+    assert(events == "SMsx")
+    clear()
+    assert(ProcessingArrowOwnedStream.open(port, 500).unwrap_err() == "hosted-copy-schema")
+    assert(events == "SMsx")
+    clear()
+    assert(ProcessingArrowOwnedStream.open(port, 600).unwrap_err() == "hosted-get-schema")
+    assert(events == "Sx")
+    clear()
+    var early = ProcessingArrowOwnedStream.open(port, 700).unwrap()
+    assert(early.close() and early.close() and early.next().unwrap().is_none())
+    assert(events == "SMsx")
+    print "PASS Arrow canonical stream snapshots and exactly-once independent releases"
+    return 0
