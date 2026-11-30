@@ -2602,6 +2602,200 @@ void spl_immortal_registry_freeze_for_fork_child_v1(void) {
     }
 }
 
+/* ---- Float slab -------------------------------------------------------
+ * Permanent (scope 0) float boxes do not go through malloc and the immortal
+ * registry. They are 16-byte slots in 4 MiB chunk-aligned, zero-filled
+ * regions, and "is this a registered heap object" is answered for them by
+ * address arithmetic: the chunk base is in the directory, the slot is
+ * aligned past the header, and its kind word is the FLT1 magic. A never
+ * allocated or released slot has kind 0, so no per-chunk cursor is read and a
+ * stray word that aliases TAG_HEAP is rejected exactly as before - an address
+ * whose chunk is not in the directory is never dereferenced.
+ *
+ * Lockless: threads carve 256-slot blocks from the current chunk with one CAS
+ * and bump inside their block; chunks are published to the insert-only
+ * directory before they can hand out a slot and are never unmapped. A released
+ * slot (rt_rc_release of a claimed box) goes on the releasing thread's free
+ * list and is reused by that thread. Growth is one chunk at a time, up to
+ * RT_CORE_FLOAT_SLAB_MAX_CHUNKS (8 GiB of boxes); past that, or when mmap
+ * fails, rt_value_float uses the malloc + registry path, which also still
+ * serves every float boxed inside a transient or session scope.
+ * A thread that exits strands at most the rest of its block (4 KiB) and its
+ * free list; two threads that grow the slab at the same instant each keep
+ * their chunk, so one of the two is only used for one block.
+ * fork(): chunks are private mappings and the directory is plain memory, so
+ * the child inherits membership with nothing to freeze.
+ * Not built for Windows or SimpleOS (no aligned anonymous mapping here).
+ * Selfcheck: src/runtime/test/rt_float_slab_selfcheck.c */
+#if !defined(_WIN32) && !defined(__simpleos__) && UINTPTR_MAX > 0xffffffffu && \
+    (defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__))
+#define RT_CORE_FLOAT_SLAB_CHUNK_BYTES ((size_t)4 << 20)
+#ifndef RT_CORE_FLOAT_SLAB_MAX_CHUNKS
+#define RT_CORE_FLOAT_SLAB_MAX_CHUNKS 2048
+#endif
+#define RT_CORE_FLOAT_SLAB_DIR_SLOTS 4096 /* power of two, >= 2 * MAX_CHUNKS */
+#define RT_CORE_FLOAT_SLAB_HEADER_BYTES ((size_t)64)
+#define RT_CORE_FLOAT_SLAB_BLOCK_BYTES ((size_t)256 * sizeof(RtCoreFloat))
+#if !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+_Static_assert(sizeof(RtCoreFloat) == 16, "float slab slot size");
+_Static_assert(RT_CORE_FLOAT_SLAB_MAX_CHUNKS * 2 <= RT_CORE_FLOAT_SLAB_DIR_SLOTS,
+    "float slab directory must stay at most half full");
+
+static _Atomic uintptr_t core_float_slab_dir[RT_CORE_FLOAT_SLAB_DIR_SLOTS];
+static _Atomic size_t core_float_slab_chunk_count = 0;
+/* [lo, hi) covers every published chunk; widened before the chunk is used. */
+static _Atomic uintptr_t core_float_slab_lo = UINTPTR_MAX;
+static _Atomic uintptr_t core_float_slab_hi = 0;
+/* Base of the chunk blocks are carved from; its first word is the carve offset. */
+static _Atomic uintptr_t core_float_slab_current = 0;
+static _Thread_local RtCoreFloat* core_float_slab_tls_next = NULL;
+static _Thread_local RtCoreFloat* core_float_slab_tls_end = NULL;
+static _Thread_local RtCoreFloat* core_float_slab_tls_free = NULL;
+
+static inline size_t core_float_slab_dir_index(uintptr_t base) {
+    return (size_t)(((uint64_t)(base >> 22) * 0x9e3779b97f4a7c15ULL) >> 52) &
+        (RT_CORE_FLOAT_SLAB_DIR_SLOTS - 1);
+}
+
+/* 1 when ptr lies inside a slab chunk. Reads no memory at ptr. */
+static inline int core_float_slab_owns(const void* ptr) {
+    uintptr_t p = (uintptr_t)ptr;
+    uintptr_t lo = atomic_load_explicit(&core_float_slab_lo, memory_order_relaxed);
+    uintptr_t hi = atomic_load_explicit(&core_float_slab_hi, memory_order_relaxed);
+    if (p < lo || p >= hi) return 0;
+    uintptr_t base = p & ~((uintptr_t)RT_CORE_FLOAT_SLAB_CHUNK_BYTES - 1);
+    size_t i = core_float_slab_dir_index(base);
+    for (;;) {
+        uintptr_t e = atomic_load_explicit(&core_float_slab_dir[i], memory_order_relaxed);
+        if (e == base) return 1;
+        if (e == 0) return 0;
+        i = (i + 1) & (RT_CORE_FLOAT_SLAB_DIR_SLOTS - 1);
+    }
+}
+
+/* 1 when ptr is a live slab float box: the registry-membership answer. */
+static inline int core_float_slab_live(const void* ptr) {
+    uintptr_t off = (uintptr_t)ptr & ((uintptr_t)RT_CORE_FLOAT_SLAB_CHUNK_BYTES - 1);
+    if ((off & (sizeof(RtCoreFloat) - 1)) != 0 || off < RT_CORE_FLOAT_SLAB_HEADER_BYTES) return 0;
+    if (!core_float_slab_owns(ptr)) return 0;
+    return __atomic_load_n(&((const RtCoreFloat*)ptr)->kind, __ATOMIC_RELAXED) == RT_VALUE_HEAP_FLOAT;
+}
+
+/* Map one aligned chunk and publish it; 0 when the cap is reached or mmap fails. */
+static uintptr_t core_float_slab_map_chunk(void) {
+    size_t count = atomic_load_explicit(&core_float_slab_chunk_count, memory_order_relaxed);
+    do {
+        if (count >= RT_CORE_FLOAT_SLAB_MAX_CHUNKS) return 0;
+    } while (!atomic_compare_exchange_weak_explicit(&core_float_slab_chunk_count, &count, count + 1,
+        memory_order_relaxed, memory_order_relaxed));
+    const size_t chunk = RT_CORE_FLOAT_SLAB_CHUNK_BYTES;
+    void* raw = mmap(NULL, chunk * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) {
+        atomic_fetch_sub_explicit(&core_float_slab_chunk_count, 1, memory_order_relaxed);
+        return 0;
+    }
+    uintptr_t start = (uintptr_t)raw;
+    uintptr_t base = (start + chunk - 1) & ~((uintptr_t)chunk - 1);
+    if (base > start) munmap(raw, base - start);
+    if (start + chunk * 2 > base + chunk) {
+        munmap((void*)(base + chunk), start + chunk * 2 - (base + chunk));
+    }
+#if defined(MADV_NOHUGEPAGE)
+    /* A first box must cost one page, not a 2 MiB huge page. */
+    madvise((void*)base, chunk, MADV_NOHUGEPAGE);
+#endif
+    atomic_store_explicit((_Atomic size_t*)base, RT_CORE_FLOAT_SLAB_HEADER_BYTES, memory_order_relaxed);
+    uintptr_t lo = atomic_load_explicit(&core_float_slab_lo, memory_order_relaxed);
+    while (base < lo && !atomic_compare_exchange_weak_explicit(&core_float_slab_lo, &lo, base,
+        memory_order_release, memory_order_relaxed)) {}
+    uintptr_t hi = atomic_load_explicit(&core_float_slab_hi, memory_order_relaxed);
+    while (base + chunk > hi && !atomic_compare_exchange_weak_explicit(&core_float_slab_hi, &hi,
+        base + chunk, memory_order_release, memory_order_relaxed)) {}
+    size_t i = core_float_slab_dir_index(base);
+    for (;;) {
+        uintptr_t empty = 0;
+        if (atomic_compare_exchange_strong_explicit(&core_float_slab_dir[i], &empty, base,
+                memory_order_release, memory_order_relaxed)) {
+            break;
+        }
+        i = (i + 1) & (RT_CORE_FLOAT_SLAB_DIR_SLOTS - 1);
+    }
+    return base;
+}
+
+/* Give the calling thread a fresh block; 0 when the slab cannot grow. */
+static int core_float_slab_refill(void) {
+    for (;;) {
+        uintptr_t base = atomic_load_explicit(&core_float_slab_current, memory_order_acquire);
+        if (base) {
+            _Atomic size_t* carve = (_Atomic size_t*)base;
+            size_t off = atomic_load_explicit(carve, memory_order_relaxed);
+            while (off + RT_CORE_FLOAT_SLAB_BLOCK_BYTES <= RT_CORE_FLOAT_SLAB_CHUNK_BYTES) {
+                if (atomic_compare_exchange_weak_explicit(carve, &off,
+                        off + RT_CORE_FLOAT_SLAB_BLOCK_BYTES,
+                        memory_order_relaxed, memory_order_relaxed)) {
+                    core_float_slab_tls_next = (RtCoreFloat*)(base + off);
+                    core_float_slab_tls_end = (RtCoreFloat*)(base + off + RT_CORE_FLOAT_SLAB_BLOCK_BYTES);
+                    return 1;
+                }
+            }
+        }
+        uintptr_t fresh = core_float_slab_map_chunk();
+        if (!fresh) {
+            if (atomic_load_explicit(&core_float_slab_current, memory_order_acquire) != base) continue;
+            return 0;
+        }
+        if (atomic_compare_exchange_strong_explicit(&core_float_slab_current, &base, fresh,
+                memory_order_release, memory_order_relaxed)) {
+            continue;
+        }
+        /* Another thread installed its chunk first: take this one's first
+         * block and leave the rest (untouched pages) unused. */
+        atomic_store_explicit((_Atomic size_t*)fresh,
+            RT_CORE_FLOAT_SLAB_HEADER_BYTES + RT_CORE_FLOAT_SLAB_BLOCK_BYTES, memory_order_relaxed);
+        core_float_slab_tls_next = (RtCoreFloat*)(fresh + RT_CORE_FLOAT_SLAB_HEADER_BYTES);
+        core_float_slab_tls_end = (RtCoreFloat*)(fresh + RT_CORE_FLOAT_SLAB_HEADER_BYTES +
+            RT_CORE_FLOAT_SLAB_BLOCK_BYTES);
+        return 1;
+    }
+}
+
+/* A slot with kind 0, or NULL when the slab cannot serve it. */
+static inline RtCoreFloat* core_float_slab_alloc(void) {
+    RtCoreFloat* f = core_float_slab_tls_free;
+    if (f) {
+        memcpy(&core_float_slab_tls_free, &f->value, sizeof(core_float_slab_tls_free));
+        return f;
+    }
+    if (core_float_slab_tls_next == core_float_slab_tls_end && !core_float_slab_refill()) return NULL;
+    return core_float_slab_tls_next++;
+}
+
+/* Unregister a live slab box; 1 when this call released it. The slot's kind
+ * drops to 0 first, so a second release or a stale tagged word is rejected. */
+static int core_float_slab_release(void* ptr) {
+    RtCoreFloat* f = (RtCoreFloat*)ptr;
+    uint32_t live = RT_VALUE_HEAP_FLOAT;
+    if (!__atomic_compare_exchange_n(&f->kind, &live, 0, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return 0;
+    f->transient_scope_id = 0;
+    memcpy(&f->value, &core_float_slab_tls_free, sizeof(core_float_slab_tls_free));
+    core_float_slab_tls_free = f;
+    return 1;
+}
+#else
+static inline int core_float_slab_owns(const void* ptr) { (void)ptr; return 0; }
+static inline int core_float_slab_live(const void* ptr) { (void)ptr; return 0; }
+static inline int core_float_slab_release(void* ptr) { (void)ptr; return 0; }
+#endif
+
+/* free() for an object whose registry entry was just erased: a slab box was
+ * already returned to its slab by the erase. */
+static inline void core_registered_object_free(void* ptr) {
+    if (!core_float_slab_owns(ptr)) free(ptr);
+}
+
 /* caller holds s->lock */
 static int core_immortal_live_erase_raw(RtCoreImmortalShard* s, uintptr_t p) {
     if (s->cap == 0) return 0;
@@ -2622,6 +2816,7 @@ static int core_immortal_live_erase_raw(RtCoreImmortalShard* s, uintptr_t p) {
 
 /* Erase p from its shard; returns 1 if an entry was erased. */
 static int rt_core_immortal_registry_erase(uintptr_t p) {
+    if (core_float_slab_live((void*)p)) return core_float_slab_release((void*)p);
     RtCoreImmortalShard* s = core_immortal_shard(p);
     core_immortal_shard_acquire(s);
     int erased = core_immortal_live_erase_raw(s, p);
@@ -2744,7 +2939,8 @@ static __attribute__((noinline)) int rt_core_is_registered_immortal_ptr_shared(
     return found;
 }
 
-static int rt_core_is_registered_immortal_ptr(void* ptr) {
+/* Hash-registry membership only; slab float boxes are not in these tables. */
+static int core_immortal_table_has_ptr(void* ptr) {
     if (!ptr) return 0;
     uintptr_t p = (uintptr_t)ptr;
     uint64_t h = rt_core_immortal_hash64(p);
@@ -2777,6 +2973,12 @@ static int rt_core_is_registered_immortal_ptr(void* ptr) {
     }
 #endif
     return rt_core_is_registered_immortal_ptr_shared(p, h, s);
+}
+
+/* The hash tables are probed first so registered non-float objects pay
+ * nothing for the slab; a miss costs two compares unless ptr is in a chunk. */
+static int rt_core_is_registered_immortal_ptr(void* ptr) {
+    return core_immortal_table_has_ptr(ptr) || core_float_slab_live(ptr);
 }
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -2866,7 +3068,7 @@ static void core_reclaim_tracked_object_locked(void* ptr, uint32_t scope_id, int
         default:
             break;
     }
-    free(ptr);
+    core_registered_object_free(ptr);
 }
 
 static void rt_core_reclaim_transient_immortal(uint32_t scope_id) {
@@ -2925,6 +3127,8 @@ static inline RtCoreFloat* rt_core_as_heap_float(int64_t value) {
     if ((((uint64_t)value) & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_HEAP) return NULL;
     RtCoreFloat* f = (RtCoreFloat*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
     if (!f) return NULL;
+    /* Slab first: a permanent box is proven by address + kind, no hash probe. */
+    if (core_float_slab_live(f)) return f;
     if (!rt_core_is_registered_float(f)) return NULL;
     if (f->kind != RT_VALUE_HEAP_FLOAT) return NULL;
     return f;
@@ -4493,6 +4697,21 @@ int64_t rt_value_as_int(int64_t value) {
 int64_t rt_value_float(double value_f64) {
     int64_t raw_bits = 0;
     memcpy(&raw_bits, &value_f64, sizeof(raw_bits));
+#if defined(RT_CORE_FLOAT_SLAB_CHUNK_BYTES)
+    if (rt_core_transient_scope_for_new_object() == 0) {
+        RtCoreFloat* slot = core_float_slab_alloc();
+        if (slot) {
+            slot->transient_scope_id = 0;
+            memcpy(&slot->value, &raw_bits, sizeof(slot->value));
+            /* kind last: the slot is a registered object from this store on. */
+            __atomic_store_n(&slot->kind, RT_VALUE_HEAP_FLOAT, __ATOMIC_RELEASE);
+            atomic_fetch_add_explicit(&rt_core_heap_registry_count, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&rt_core_heap_total_allocs, 1, memory_order_relaxed);
+            rt_alloc_observer_success_v1();
+            return (int64_t)(((uint64_t)(uintptr_t)slot) | RT_VALUE_TAG_HEAP);
+        }
+    }
+#endif
     RtCoreFloat* f = (RtCoreFloat*)rt_observed_malloc_v1(sizeof(RtCoreFloat));
     if (!f) {
         /* OOM: fall back to the legacy lossy inline form rather than crash. */
@@ -10561,7 +10780,7 @@ static void core_rc_free_node(RtCoreRcNode n) {
     core_transient_share_forget((uintptr_t)n.ptr);
     if (n.kind == RT_VALUE_HEAP_ARRAY) core_aux_array_data_free((RtCoreArray*)n.ptr);
     else if (n.kind == RT_VALUE_HEAP_DICT) core_aux_dict_entries_free((RtCoreDict*)n.ptr);
-    free(n.ptr);
+    core_registered_object_free(n.ptr);
 }
 
 static uint32_t core_rc_active_scope(void) {
