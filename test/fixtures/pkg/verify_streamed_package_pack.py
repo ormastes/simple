@@ -1,0 +1,87 @@
+"""Verify the native stored package writer with independent gzip/tar/hash readers."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import tarfile
+import tempfile
+
+from signed_registry import sdn
+
+
+def digest_stream(stream):
+    digest = hashlib.sha256()
+    length = 0
+    while chunk := stream.read(65536):
+        digest.update(chunk)
+        length += len(chunk)
+    return digest.hexdigest(), length
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--target", required=True)
+    parser.add_argument("--temp-parent", type=Path)
+    parser.add_argument("--payload-bytes", type=int, default=17 * 1024 * 1024 + 29)
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
+    if args.payload_bytes < 1:
+        parser.error("payload byte count must be positive")
+
+    root = Path(tempfile.mkdtemp(prefix="pkg-stream-pack-", dir=args.temp_parent)).resolve()
+    payload = root / "payload"
+    (payload / "lib").mkdir(parents=True)
+    (payload / "share").mkdir()
+    payload_path = "lib/payload.bin"
+    empty_path = "share/empty"
+    source = payload / payload_path
+    with source.open("wb") as stream:
+        for offset in range(0, args.payload_bytes, 65536):
+            length = min(args.payload_bytes - offset, 65536)
+            stream.write(hashlib.shake_256(offset.to_bytes(8, "little")).digest(length))
+    (payload / empty_path).touch()
+    with source.open("rb") as stream:
+        expected = digest_stream(stream)
+    descriptor = {
+        "package": {"schema": "simple-package/1", "registry": "simple.fixture",
+                    "name": "@fixture/stream-pack", "version": "1.0.0", "kind": "library"},
+        "archive": {"format": "simple-spk-archive/1", "container": "tar", "compression": "gzip"},
+        "artifact": {"role": "distribution"},
+        "platform": {"host": args.target, "profile": "release"},
+        "compatibility": {"package_epoch": 3},
+        "dependencies": [],
+    }
+    plan = root / "pack-plan.sdn"
+    plan.write_text(sdn({"schema": "simple-package-pack-plan/1", "descriptor": descriptor,
+                         "entries": [{"path": empty_path, "mode": 420},
+                                     {"path": payload_path, "mode": 493}]}), encoding="ascii")
+    output = root / "streamed.spk"
+    result = subprocess.run([str(binary), "pkg", "pack", f"--plan={plan}",
+                             f"--payload-root={payload}", f"--output={output}",
+                             f"--target={args.target}", "--streaming-stored", "--json"],
+                            cwd=root, capture_output=True, text=True, timeout=1200)
+    (root / "native-pack.log").write_text(result.stdout + result.stderr, encoding="utf-8")
+    if result.returncode != 0:
+        raise RuntimeError(f"Native pack failed. Evidence saved in {root}")
+    receipt = json.loads(result.stdout)
+    with output.open("rb") as stream:
+        archive_digest, archive_length = digest_stream(stream)
+    assert receipt["status"] == "packed"
+    assert (receipt["sha256"], receipt["length"]) == (archive_digest, archive_length)
+    with tarfile.open(output, mode="r:gz") as archive:
+        assert archive.getnames() == ["metadata/package.sdn", "metadata/integrity.sdn", payload_path, empty_path]
+        assert archive.getmember(payload_path).mode == 0o755
+        assert archive.getmember(empty_path).size == 0
+        with archive.extractfile(payload_path) as stream:
+            assert digest_stream(stream) == expected
+        with archive.extractfile("metadata/integrity.sdn") as stream:
+            assert expected[0].encode("ascii") in stream.read()
+    assert not list(root.glob(".simple-package-output-*"))
+    print(f"PASS native streamed pack, {expected[1]} payload bytes, {archive_length} archive bytes, {archive_digest}, {root}")
+
+
+if __name__ == "__main__":
+    main()

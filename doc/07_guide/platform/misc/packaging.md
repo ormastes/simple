@@ -226,6 +226,24 @@ the exact validated files for submission. `simple publish` and
 - Release workflow: `.github/workflows/release.yml`
 - Publish workflow: `.github/workflows/publish.yml`
 
+## Pack a larger declared payload
+
+```text
+simple pkg pack --streaming-stored --plan=/absolute/pack-plan.sdn --payload-root=/absolute/payload --output=/absolute/output/tool.spk --target=x86_64-pc-windows-msvc --release-sidecar
+```
+
+The stored gzip profile uses bounded chunks and deterministic gzip framing.
+Stored blocks add a small framing overhead to the USTAR payload. The profile
+caps output at 512 MiB and expanded archive input at 1 GiB. Supply a stable,
+owned payload root and destination parent. The input reader opens each planned
+file beneath that root and refuses symlinks or reparse points in the path.
+
+The packer hashes the planned files before building the integrity table. It
+checks the hashes again while writing the archive to a private stage. It then
+syncs and independently reads back the staged bytes before publishing the
+`.spk` with no replacement. `--release-sidecar` emits the canonical sidecar for
+the exact file published. Native qualification of the full command is pending.
+
 ## Prepare a publisher release request
 
 After packing and locally validating exact archive/sidecar bytes, prepare a

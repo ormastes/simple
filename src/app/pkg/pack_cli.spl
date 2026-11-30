@@ -1,4 +1,4 @@
-use app.pkg.archive.{package_buffered_archive_limits}
+use app.pkg.archive.{package_buffered_archive_limits, package_online_archive_limits}
 use app.pkg.pack.{pack_package_archive}
 use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
 use std.common.sdn.encode.{sdn_encode_canonical}
@@ -11,6 +11,7 @@ struct PackagePackArguments:
     output: text
     target: text
     release_sidecar: bool
+    streaming_stored: bool
 
 fn parse_package_pack_arguments(args: [text]) -> Result<PackagePackArguments, text>:
     var plan = ""
@@ -18,7 +19,12 @@ fn parse_package_pack_arguments(args: [text]) -> Result<PackagePackArguments, te
     var output = ""
     var target = ""
     var release_sidecar = false
+    var streaming_stored = false
     for arg in args:
+        if arg == "--streaming-stored":
+            if streaming_stored: return Err("Duplicate package pack option: --streaming-stored")
+            streaming_stored = true
+            continue
         if arg == "--release-sidecar":
             if release_sidecar:
                 return Err("Duplicate package pack option: --release-sidecar")
@@ -41,7 +47,8 @@ fn parse_package_pack_arguments(args: [text]) -> Result<PackagePackArguments, te
             return Err("Unknown or duplicate package pack option: {option}")
     if plan == "" or root == "" or output == "":
         return Err("Specify --plan=FILE, --payload-root=DIR and --output=FILE")
-    Ok(PackagePackArguments(plan: plan, root: root, output: output, target: target, release_sidecar: release_sidecar))
+    Ok(PackagePackArguments(plan: plan, root: root, output: output, target: target,
+        release_sidecar: release_sidecar, streaming_stored: streaming_stored))
 
 fn run_package_pack_command(args: [text], as_json: bool) -> i64:
     val options = match parse_package_pack_arguments(args):
@@ -49,11 +56,12 @@ fn run_package_pack_command(args: [text], as_json: bool) -> i64:
         case Err(reason):
             error("pkg", "pkg pack: {reason}")
             return 1
-    val limits = package_buffered_archive_limits()
+    val limits = if options.streaming_stored: package_online_archive_limits() else: package_buffered_archive_limits()
     if as_json and options.release_sidecar:
         error("pkg", "pkg pack: --release-sidecar emits canonical SDN. Choose the default output mode.")
         return 1
-    val packed = match pack_package_archive(options.plan, options.root, options.output, options.target, limits, options.release_sidecar):
+    val packed = match pack_package_archive(options.plan, options.root, options.output, options.target, limits,
+            options.release_sidecar, options.streaming_stored):
         case Ok(value): value
         case Err(reason):
             error("pkg", "pkg pack: {reason}")

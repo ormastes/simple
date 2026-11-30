@@ -760,6 +760,15 @@ Independent gzip and tar readers verified the three members, executable mode
 and binary payload. Independent SHA-256 matched the receipt for all 4,119 wire
 bytes. The full SSpec and the on-disk packing command remain separate checks.
 
+The native output-stage fixture from `6858b0e2dd8` passed a synced 65,549-byte
+write and exact readback, refused digest and quota mismatches, and preserved a
+conflicting output. The retained source owner uses root-relative no-follow
+opens across every payload component. Two Windows Rust-owner tests passed
+binary reads, path refusal and write/delete sharing. The Windows C source and
+dual-runtime contract checks passed. Linux execution and the Simple owner
+SSpec remain pending. `pkg pack --streaming-stored` connects both owners to
+the two-pass archive pipeline. Its native large-payload fixture is separate.
+
 `pkg publish --prepare-submission` prepares a canonical release request from the
 validated local archive and sidecar. The RC.71 source probe reached the command's
 structured rejection when its no-follow binary-read ABI returned `nil`. Request
