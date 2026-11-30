@@ -133,6 +133,16 @@ int64_t rt_mprotect(int64_t addr, int64_t length, int64_t prot) {
 #endif
 }
 
+int64_t rt_madvise_raw(int64_t addr, int64_t length, int64_t advice) {
+    if (!addr || length <= 0) return -1;
+#if defined(_WIN32) || defined(__simpleos__)
+    (void)advice;
+    return -1; /* No equivalent on Windows/SimpleOS; never fabricate success. */
+#else
+    return (int64_t)madvise((void*)(uintptr_t)addr, (size_t)length, (int)advice);
+#endif
+}
+
 int64_t spl_thread_cpu_count(void) {
     return rt_thread_available_parallelism();
 }

@@ -18,7 +18,7 @@ GPGPU.
 
 ```text
 Simple source
-  @kernel / @simd / @vulkan_kernel / @draw / @matops
+  @kernel / @simd / @vulkan_kernel / @draw / @matops   (@simd: CPU SIMD; cooperative GPU SIMT inside a gpu.tiles domain)
         |
 ProcessingIR
         |

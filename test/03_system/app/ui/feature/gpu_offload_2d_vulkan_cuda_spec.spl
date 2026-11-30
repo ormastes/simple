@@ -110,6 +110,56 @@ describe "Simple 2D Vulkan and zero-copy CUDA/Vulkan GPU offload":
                     live.shutdown()
                     expect(rb.pixels.len()).to_equal(65536)
                     expect(count_pixel_mismatches(rb.pixels, oracle)).to_equal(0)
+                    print "[lane] {bname}: exercised source={rb.source} handle={rb.backend_handle}"
+            else:
+                print "[lane] {bname}: not exercised (probe not initialized)"
+
+    it "proves the cuda_vulkan lane after present: device provenance, real handle, 0 px vs software":
+        # @req REQ-2D-OFFLOAD-002
+        step("A natively initialized interop probe must make the lane viable")
+        val native = probe_cuda_vulkan_2d()
+        if backend_probe_initialized(native):
+            val viable = Engine2D.probe_backend_viable("cuda_vulkan")
+            print "[lane] cuda_vulkan viability: " + viable.reason
+            expect(backend_probe_initialized(viable)).to_equal(true)
+            val patch = make_2d_patch(32, 32)
+            var sw = Engine2D.create_with_backend(256, 256, "software")
+            render_2d_parity_scene(sw, patch)
+            val oracle = sw.read_pixels()
+            sw.shutdown()
+            var cv = CudaVulkanBackend.create()
+            expect(cv.init(256, 256)).to_equal(true)
+            cv.clear(0xFF101824u32)
+            cv.draw_rect_filled(12, 12, 100, 64, 0xFF3B82F6u32)
+            cv.submit_batch()
+            cv.present()
+            val rb = cv.read_pixels_with_source()
+            expect(rb.source).to_equal("host_cache_after_device_copy")
+            expect(rb.backend_handle).to_equal(cv.vk_ext_fb)
+            expect(rb.device_identity).to_be_greater_than(0)
+            step("A second read with nothing drawn stays attested and unchanged")
+            val rb_again = cv.read_pixels_with_source()
+            expect(rb_again.source).to_equal("host_cache_after_device_copy")
+            expect(rb_again.backend_handle).to_equal(cv.vk_ext_fb)
+            expect(count_pixel_mismatches(rb_again.pixels, rb.pixels)).to_equal(0)
+            cv.shutdown()
+            step("The engine lane renders the parity scene bit-exact on-device")
+            val created = Engine2D.create_requested_backend(256, 256, "cuda_vulkan")
+            var eng: Engine2D? = None
+            match created:
+                Ok(e): eng = Some(e)
+                Err(reason): fail_test("Expected initialized cuda_vulkan backend but got: " + reason)
+            if val Some(live) = eng:
+                render_2d_parity_scene(live, patch)
+                val erb = live.read_pixels_with_source()
+                live.shutdown()
+                expect(erb.source).to_equal("host_cache_after_device_copy")
+                expect(erb.backend_handle).to_be_greater_than(0)
+                expect(erb.device_identity).to_be_greater_than(0)
+                expect(count_pixel_mismatches(erb.pixels, oracle)).to_equal(0)
+                print "[lane] cuda_vulkan: exercised source={erb.source} handle={erb.backend_handle}"
+        else:
+            print "[lane] cuda_vulkan: not exercised (probe not initialized: {native.reason})"
 
     it "synchronizes zero-copy CUDA/Vulkan external FD ownership without host mirror":
         # @req REQ-2D-OFFLOAD-003
@@ -145,3 +195,6 @@ describe "Simple 2D Vulkan and zero-copy CUDA/Vulkan GPU offload":
             vk.shutdown()
             expect(vk_rb.pixels.len()).to_equal(16384)
             expect(vk_rb.pixels[0]).to_equal(0xFF112233u32)
+            print "[lane] cuda_vulkan zero-copy: exercised source={rb.source}"
+        else:
+            print "[lane] cuda_vulkan zero-copy: not exercised (probe not initialized)"

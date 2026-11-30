@@ -150,7 +150,24 @@ impl JsInterpreter:
                         selected_callback_args = [
                             JsValue.Number(v: frame_time_ms.to_f64())
                         ]
+                    val saved_timer_stack_len = self.call_stack.len()
+                    val saved_timer_nesting = self.js_nesting
+                    # A timer callback is a new task: an uncaught throw left by
+                    # the previous one must not make this one skip its callbacks.
+                    self.control_return = false
+                    self.control_break = false
+                    self.control_continue = false
+                    self.control_thrown = false
+                    self.thrown_value = JsValue.Undefined
                     val ignored = self._invoke_promise_callback(selected_callback_id, selected_callback_args)
+                    while self.call_stack.len() > saved_timer_stack_len:
+                        self.call_stack.pop()
+                    self.js_nesting = saved_timer_nesting
+                    self.control_return = false
+                    self.control_break = false
+                    self.control_continue = false
+                    self.control_thrown = false
+                    self.thrown_value = JsValue.Undefined
                     ran_count = ran_count + 1
                 if selected_handle_id >= 0:
                     var fire_count = 0
@@ -453,9 +470,16 @@ impl JsInterpreter:
         var result = JsValue.Undefined
         var bi = 0
         while bi < js_fn.body.len():
-            result = self.exec_statement(js_fn.body[bi], fn_env)?
+            val step = self.exec_statement(js_fn.body[bi], fn_env)
+            if step.is_err():
+                self.call_stack.pop()  # the frame must not leak on Err
+                self.control_return = saved
+                return step
+            result = step?
             if self.control_return:
                 result = self.return_value
+                break
+            if self.control_thrown:
                 break
             bi = bi + 1
         self.call_stack.pop()
@@ -578,10 +602,33 @@ impl JsInterpreter:
                             callback_id = if state == "fulfilled": on_fulfilled else: on_rejected
 
                         if callback_id >= 0:
+                            val saved_promise_stack_len = self.call_stack.len()
+                            val saved_promise_nesting = self.js_nesting
+                            # A promise job is a new task: start with no throw
+                            # pending, and turn a throw from the handler into
+                            # a rejection instead of leaking it to later jobs.
+                            self.control_return = false
+                            self.control_break = false
+                            self.control_continue = false
+                            self.control_thrown = false
+                            self.thrown_value = JsValue.Undefined
                             val result = self._invoke_promise_callback(callback_id, [settled_value])
+                            val did_throw = self.control_thrown
+                            val thrown_val = self.thrown_value
+                            while self.call_stack.len() > saved_promise_stack_len:
+                                self.call_stack.pop()
+                            self.js_nesting = saved_promise_nesting
+                            self.control_return = false
+                            self.control_break = false
+                            self.control_continue = false
+                            self.control_thrown = false
+                            self.thrown_value = JsValue.Undefined
                             match result:
                                 Ok(callback_result):
-                                    if handler_kind == "finally":
+                                    if did_throw:
+                                        next_value = thrown_val
+                                        propagate_rejection = true
+                                    elif handler_kind == "finally":
                                         next_value = settled_value
                                         propagate_rejection = state == "rejected"
                                     else:

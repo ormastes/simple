@@ -66,6 +66,43 @@ evidence. If `renderdoccmd` is unavailable, the setup scripts expose
 `rdoc_status_reason`, `gui_web_2d_vulkan_renderdoc_reason`, package/support
 status, and install hints; do not treat missing RenderDoc as a skipped pass.
 
+## GPU-selected GUI content and perf ratchets (2026-11-30)
+
+- The hosted compositor renders GUI-session windows on its selected Engine2D
+  backend through `HostCompositor.gui_content_engines`
+  (`GuiContentEngineCache`, `src/lib/gc_async_mut/ui/gui_content_renderer.spl`).
+  It holds one retained engine per GPU window, keyed by (window, size,
+  backend). The engine is released on close or detach, resize, backend
+  change, a failed frame, and `close_gpu_surface`. CPU lanes retain nothing.
+  Spec: `test/03_system/gui/gui_content_retained_engine_spec.spl`.
+- Perf SSpecs measure software vs GPU per frame on fixed scenes. They check
+  0 px parity and `device_readback`, and they ratchet the GPU/software permille
+  ratio against `test/05_perf/gui/gpu_offload_perf_budgets.sdn` (shared helper
+  `test/helpers/gpu_offload_perf_ratchet.spl`):
+  - `test/05_perf/gui/gpu_offload_gui_perf_spec.spl` (GUI)
+  - `test/05_perf/graphics_2d/gpu_offload_2d_perf_spec.spl` (2D)
+  - `test/05_perf/browser/gpu_offload_web_perf_spec.spl` (web)
+- How to run:
+  - From the CLI: `bin/simple test <spec>`, with `VK_ICD_FILENAMES` set for
+    the GPU lanes.
+  - From the IDE: the VS Code extension's "Simple Tests" explorer, or the
+    "Run Simple Test File" command. Both run `simple test <file>` with cwd set
+    to the workspace folder, so open the repo root as the workspace.
+  - A GPU lane that VS Code's environment cannot reach prints `not exercised`.
+  - On the JIT: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run <spec>`. Plain
+    `simple test` is the interpreter, where `cuda_vulkan` cannot initialise.
+    Ratios differ about 100x between the two engines, so budgets are keyed
+    `<lane>_permille` (interpreter) and `<lane>_jit_permille` (JIT), selected
+    by `rt_is_jit_runtime()`.
+  - A file tagged `@tag:in-development` is neutralised only in a whole-suite
+    run. The seed runner treats each file under a directory target as
+    explicit, so `simple test <dir>` still reports it as failed.
+- Traps:
+  - After `present()`, a Vulkan readback is `host_cache_after_device_copy`,
+    not `device_readback`.
+  - The cuda and cuda_vulkan GUI lanes are 7764 px off the software oracle (web on those lanes is 0 px)
+    (`doc/08_tracking/bug/cuda_gui_content_parity_7764px_2026-11-30.md`).
+
 ## Update Rule
 
 After research, requirements, architecture, design, implementation, verification, or release work changes this feature area, add or refresh links here so the next agent can start from the current project state.

@@ -6745,3 +6745,98 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   web boxes (producer writes `backdrop-filter-capability: not-requested`, the
   gate wants ""), but enabling it saves nothing: the software shadow cost is
   the blur profile + per-row band walk, and Vulkan ignores the hole.
+
+## 2026-11-30: 4K speed + pixel check (`check-web-4k-perf-parity.shs`)
+
+- **Gate:** `sh scripts/check/check-web-4k-perf-parity.shs` (bootstrap-tier
+  automated row `web-4k-perf-parity`, never push tier: a full run is 12-18
+  min). 3840x2160 CSS px, DPR 1. `--selftest` (29 assertions over 12 fixture
+  trees, ~1 s, no Chrome/GPU/binary) runs first and is fatal; `--judge-only
+  DIR` re-judges saved receipts (`DIR` = a run's `perf/`).
+- **Pixels:** calls `check-chrome-catalog-pixel-diff.shs --width 3840 --height
+  2160 --backend <b>` for `vulkan` and `cpu_simd` (`--pixel-backends`). Rows:
+  `chrome_catalog_pixel_diff_baseline.Linux-aarch64.3840x2160.{vulkan,cpu_simd}.txt`,
+  against headless `--disable-gpu` Chrome. The vulkan file was
+  lavapipe-measured (html 1.67, css-paint 2.41 ...); on NVIDIA GB10 every page
+  measured 0.00-0.02, rows lowered. A lane that reports "compared, not judged"
+  (no 4K row for the host) is ERROR here.
+- **Speed:** `examples/06_io/ui/web_render_page_bench.spl` (N renders in one
+  process, frame 0 cold, default `--frames 8`) and
+  `scripts/check/chrome_web_bench.mjs` (CDP; warm frame = re-parse + style +
+  layout + double rAF, headed on Xvfb for the GPU leg). Legs vulkan /
+  chrome_gpu / cpu_simd / chrome_nogpu, serial, order reversed every other
+  round, each run under `systemd-run --user --scope -p MemoryMax=14G` after a
+  `free -g` >= 15 GB gate. p50 (pooled, per round) is printed for every leg;
+  the JUDGED value is the Simple FAST3 (mean of the three fastest warm frames
+  over all valid rounds) vs `web_4k_perf_baseline.Linux-aarch64.3840x2160.txt`,
+  FAIL past +15%. Chrome rows are reference only.
+- **ERROR, never PASS, when:** a Simple leg has no row for its mode (rows are
+  keyed `seed-interpreter`; a self-hosted Stage4 binary runs as
+  `selfhosted-interpreter` and has NO row until someone measures it -- do not
+  invent one), the baseline file is missing, the 1-minute load average is
+  above 0.5 x nproc at the start or end of the perf leg ("host too loaded to
+  judge"), or `SIMPLE_BIN` is set but not executable (no silent fallback to
+  `bin/simple`).
+- **Why fast3, not p50:** eight runs of one binary: pooled vulkan p50 swings
+  30-60% with no code change (per-frame 4.7 -> 7.7 s inside one run; Vulkan
+  readback is 0.07-1.7 s per warm frame, see the cost map above). With 8
+  frames per run, fast3 of two runs at the tip agreed within 4.3% (cpu_simd
+  0.7%). A single minimum was tried first and rejected in review: one lucky
+  frame decides it. Limit: a change that only makes slow frames more frequent
+  does not move the fast3. The full run table is in the baseline header.
+- **Discarded, and named in the output:** Chrome GPU runs whose
+  `gpu_compositing` is not `enabled` or whose GL renderer is SwiftShader /
+  llvmpipe / Disabled; Simple runs whose `backend_reported` differs, or that
+  log `rt_vulkan_init failed` / `unavailable (strict mode)` / llvmpipe. A leg
+  with no valid run is ERROR. `VK_ICD_FILENAMES` is pinned to the NVIDIA ICD
+  so lavapipe cannot be picked silently.
+- **At release/1.0.0 e5b5ae3a128 (interim seed, interpreter, html):** vulkan
+  fast3 3222 ms (pooled p50 4375), cpu_simd 4002 ms (4131), Chrome GPU 27.8 ms,
+  no-GPU 28.9 ms. About 1.5x faster than at 26dc48e7108 (vulkan 4705, cpu_simd
+  5121). Pixels vs headed Chrome GPU (tol 8): Simple vulkan 2526 px (max
+  delta 232), cpu_simd byte-identical, Chrome no-GPU 157 px (max 23).
+- **Open observation:** on vulkan the LAST warm frame of a run is
+  consistently the fastest (3195 / 3137 / 3393 ms vs ~4.2-4.7 s for the
+  others); cause not traced.
+- **Trap:** the pixel lane's vulkan renders hit `vkCreateDevice
+  VK_ERROR_INITIALIZATION_FAILED` under contention (animation needed 4
+  attempts); the pixel script retries the strict failure, never falls back.
+
+## 2026-12-01: Chrome event/animation goldens in the compare app (dpr4, per GPU lane)
+
+- **Chrome side.** Capture with
+  `tools/electron-shell/html_layout_compare_app.js --capture-chrome <out> --suites events,animation --device-scale 4`.
+  - It runs on Electron 42.5.0 (Chromium 148) and needs `--no-sandbox` plus
+    an X display (rootless Xvfb `:99`).
+  - Install: `npm ci`, then `node node_modules/electron/install.js` in
+    `tools/electron-shell`.
+  - ev01 is clicked with `sendInputEvent`. anim01 is frozen per frame with
+    `getAnimations()` pause plus `currentTime = t`.
+  - The run passes `--hide-scrollbars`, the same switch the catalog gate uses.
+    Simple paints no viewport scrollbars.
+- **Simple side.** Run
+  `html_layout_compare --suite events,animation --device-scale 4 --require-chrome --chrome-baseline <file>`.
+  - Every lane, the CPU oracle included, renders through
+    `simple_web_layout_render_html_readback_engine2d_result_at_device_scale`
+    (time + scroll + device scale), so GPU frames keep device provenance.
+- **Trap: the test runner interprets specs.** It sets
+  `SIMPLE_EXECUTION_MODE=interpret` and `SIMPLE_MCDC_MODE=on`.
+  - A dpr4 render in-process wrote no frame in 10 minutes. Under JIT a frame
+    takes 9-75 ms.
+  - Heavy renders therefore run as a JIT child:
+    `env -u SIMPLE_EXECUTION_MODE -u SIMPLE_RUNTIME_MODE -u SIMPLE_MCDC_MODE <bin> run ...`.
+  - Probe GPU lanes in that child too, not in the spec process.
+- **Measured** (seed `cargo-target-gpu-w4`, 63259176 bytes):
+  - anim01 near12 is 99.76% on every frame and lane, with 0 px GPU vs
+    software.
+  - ev01 near12 (scored offline) is 99.87 before, 99.85 after the click and
+    99.92 scrolled.
+  - ev01 from the committed JIT path matches those values.
+- **Trap: JS engine module identity.** `JsRuntime` is the nogc engine.
+  - Hand it `JsLogger`/`JsError` from `std.nogc_sync_mut.js.engine.js_error`,
+    never `std.common...`: a mixed `LogLevel` aborts a JIT `match`.
+  - The seed JIT misses nested `Ok(JsValue.X(..))` patterns. Bind the payload
+    first (`doc/08_tracking/bug/seed_jit_nested_enum_pattern_miss_2026-12-01.md`).
+- **GPU lane refusals** print `[engine2d] backend <b> unavailable, using cpu:
+  <reason>`. Inside the spec, CUDA context creation is refused
+  intermittently; that lane is reported `not exercised in this run`.

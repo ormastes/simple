@@ -200,3 +200,12 @@ Scope note on the `pri` fix: it covers top-level items only. Member-level `pri` 
 the member parser (`outline_decls.spl:405`/`:488`, via `parse_visibility`, whose `KwPri` branch no lexer reaches)
 reads `pri` as a field name and loses both methods. Fixing it needs one token of lookahead to separate `pri fn`
 from a field named `pri`, which the real parser gets from `parser_class_member_followed_by_colon`. Left open.
+
+**Update 2026-11-30 (p3-v3): member-level `pri` fixed.** `TreeSitter.peek_next_kind` (`outline_lexer.spl`) scans
+one token ahead on a copy of the value-struct lexer; `parse_visibility` (`outline_decls.spl`) now consumes an
+identifier `pri` as `Visibility.Private` unless the next token is `:`. Every member parser (class, actor, struct,
+trait, impl) goes through `parse_visibility`, and the top-level special case in `outline.spl` now just delegates.
+`treesitter_visibility_spec.spl` gained two examples (`pri fn`/`pri me` in a class body give 3 methods and 0
+fields; a field named `pri` stays a field): 3/4 with the fix stashed, 4/4 with it
+(`C:/dev/keep/seeds/simple-local-20261127l.exe test test/01_unit/compiler/parser/treesitter_visibility_spec.spl`).
+The cluster as a whole stays open.

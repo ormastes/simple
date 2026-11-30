@@ -49,7 +49,7 @@ use os.compositor.host_frame_ack.{
 use os.compositor.dirty_rect.{DirtyRegion, DirtyRegionCheckpoint, IRect, irect_intersection, irect_is_empty, irect_union}
 use os.compositor.simple_web_window_renderer.{simple_web_content_frame_cached_at_time, simple_web_content_revision_with_theme, content_paint_full_height}
 use os.compositor.shared_mdi_framebuffer_scene.{SharedMdiRenderWindow, shared_mdi_render_window, shared_mdi_scene_from_render_windows}
-use std.gc_async_mut.ui.gui_content_renderer.{gui_session_content_frame}
+use std.gc_async_mut.ui.gui_content_renderer.{GuiContentEngineCache, GuiContentFrameReceipt, gui_content_frame_receipt}
 use common.ui.wm_gui_content_frame.{wm_gui_content_frame_from_pixels}
 use std.gc_async_mut.ui.web_render_pixel_backend.{WebRenderPixelArtifactCache, web_render_pixel_artifact_cache}
 use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{Engine2dDrawIrAdvResult, Engine2dResolvedDrawIrImage, engine2d_resolved_draw_ir_image}
@@ -773,6 +773,14 @@ class HostCompositor:
     gui_content_trees: [UITree]
     gui_content_focused_ids: [text]
     gui_pointer_capture_window_id: i64
+    # Pixel-free per-render receipts of GUI-session content frames (selected/resolved
+    # backend, readback provenance, explicit CPU-fallback reason), and the
+    # last GPU-fallback reason logged so a persistent failure logs once.
+    gui_content_receipts: [GuiContentFrameReceipt]
+    gui_content_fallback_logged: text
+    # One retained Engine2D per GPU-rendered GUI window (released on close,
+    # resize, backend change, or a failed frame). Empty on the CPU path.
+    gui_content_engines: GuiContentEngineCache
     # Scene background this compositor resolves at render time (color/image/
     # motion, see common.ui.window_scene.BackgroundSpec). Defaults to a plain
     # color matching the historical hardcoded compositor_bg fill so a
@@ -847,6 +855,9 @@ class HostCompositor:
             gui_content_trees: [],
             gui_content_focused_ids: [],
             gui_pointer_capture_window_id: 0,
+            gui_content_receipts: [],
+            gui_content_fallback_logged: "",
+            gui_content_engines: GuiContentEngineCache.empty(),
             background: shared_wm_background_color(wm_chrome_theme().compositor_bg),
             render_revision: 0,
             dirty: DirtyRegion.new(),
@@ -1086,6 +1097,10 @@ class HostCompositor:
             updated_window.app_id, frame.origin_kind
         )
         self.windows[window_index] = updated_window
+        if updated_window.content_owner != HOST_CONTENT_OWNER_GUI:
+            # The window is externally owned now: drop its GUI tree and any
+            # retained GUI content engine, as set_external_content_frame does.
+            self._release_gui_content(window_id)
         if not _host_external_damage_incremental_valid(previous, current):
             self.dirty.add_full_screen(self.width, self.height)
             return true
@@ -1550,6 +1565,7 @@ class HostCompositor:
             self.gui_content_window_ids.remove(drop_index)
             self.gui_content_trees.remove(drop_index)
             self.gui_content_focused_ids.remove(drop_index)
+        self.gui_content_engines.release(ui_native_i64_text(window_id))
         if self.gui_pointer_capture_window_id == window_id:
             self.gui_pointer_capture_window_id = 0
 
@@ -1997,8 +2013,23 @@ class HostCompositor:
     # `web_backend_name` is selected by the owning Engine2D compositor before
     # any Web cache is constructed. It is deliberately an explicit argument:
     # leaf HTML/WebIR rendering must neither read SIMPLE_GUI_BACKEND nor turn a
-    # hosted GPU selection back into an independent `auto` choice.
+    # hosted GPU selection back into an independent `auto` choice. GUI-session
+    # content follows the same selection (`auto` keeps it on CPU); a GPU
+    # backend that fails re-renders on CPU with the reason recorded below.
+    me _note_gui_content_frame(receipt: GuiContentFrameReceipt):
+        self.gui_content_receipts.push(receipt)
+        if receipt.gpu_fallback_reason == "":
+            # Only a proven device frame clears the latch, so a recurrence
+            # after recovery logs again.
+            if receipt.readback_source == "device_readback":
+                self.gui_content_fallback_logged = ""
+            return
+        if receipt.gpu_fallback_reason != self.gui_content_fallback_logged:
+            self.gui_content_fallback_logged = receipt.gpu_fallback_reason
+            print "[hosted-wm] gui-content-gpu-fallback window={receipt.window_id} selected={receipt.selected_backend} resolved={receipt.resolved_backend} reason={receipt.gpu_fallback_reason}"
+
     me _taskbar_render_input(theme: WmChromeColors, frame_time: i64, web_backend_name: text) -> SharedWmTaskbarRenderInput:
+        self.gui_content_receipts = []
         var shared_windows: [SharedMdiRenderWindow] = []
         val window_count = self.windows.len()
         # Identity accessor, not the Option pattern binding: under the
@@ -2058,11 +2089,14 @@ class HostCompositor:
                                 UIEvent.FocusEvent(focused_id, "focus")
                             )
                         gui_session.dispatch(UIEvent.Resize(cw, ch))
-                        content_frames.push(gui_session_content_frame(
+                        val gui_frame = self.gui_content_engines.render_selected(
                             gui_session, ui_native_i64_text(win.id), "", 0, 0,
                             cw, ch, self.render_revision, self.render_revision,
-                            []
-                        ))
+                            [], web_backend_name
+                        )
+                        self._note_gui_content_frame(gui_content_frame_receipt(
+                            win.id, web_backend_name, gui_frame))
+                        content_frames.push(gui_frame.frame)
                     else:
                         # A GUI-owned window without a live tree fails closed;
                         # never fall back into Simple Web HTML rendering.
@@ -2154,14 +2188,22 @@ class HostCompositor:
     # pending provider attempt stays retained; Engine2D/runtime teardown owns
     # recovery and this method never fabricates a release receipt.
     me close_gpu_surface() -> bool:
+        self.release_gui_content_engines()
         if self.frame_ack_pending:
             return false
         self.gpu_surface_owner.close()
 
+    me release_gui_content_engines():
+        """Shut down every retained GUI content engine (host teardown)."""
+        self.gui_content_engines.release_all()
+
     me prepare_gpu_surface_replacement() -> bool:
         if self.frame_ack_pending:
             return false
-        self.gpu_surface_owner.prepare_provider_replacement()
+        if not self.gpu_surface_owner.prepare_provider_replacement():
+            return false
+        self.release_gui_content_engines()
+        true
 
     me _capture_external_web_frame_ack(frames: [WmContentFrame]) -> bool:
         """Capture the exact owned external revisions read by this attempt."""
@@ -3229,8 +3271,12 @@ class HostCompositor:
         # host_compositor_left_button_at runs focus/destroy on a byval copy
         # of `self` (see class doc above re: stage3 free-function-by-value
         # codegen), so any damage it marked internally lives on that copy's
-        # `dirty` and is never copied back here. Recompute the diff fresh
-        # against the true receiver instead of trying to propagate it.
+        # `dirty` and is never copied back here, while `out.destroy_window`
+        # already shut down and dropped the closed window's retained GPU
+        # engine on `out.gui_content_engines`. Sync `gui_content_engines` back
+        # before recomputing geometry damage so `release()` never calls
+        # `Engine2D.shutdown()` a second time on a stale copy.
+        self.gui_content_engines = out.gui_content_engines
         self._mark_geometry_damage(prior_windows)
 
     me take_pending_taskbar_launch_app_id() -> text:

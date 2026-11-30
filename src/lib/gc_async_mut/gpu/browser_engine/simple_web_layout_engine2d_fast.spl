@@ -18,6 +18,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     simple_web_layout_material_provenance_after_backend_execution,
     simple_web_layout_render_html_draw_ir_result_with_images,
     simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time,
+    simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time_with_images,
     simple_web_layout_render_html_draw_ir_result_at_time_with_animations_with_images,
     simple_web_layout_render_html_draw_ir_result_at_time_with_animations_with_images_with_element_scroll
 }
@@ -43,6 +44,7 @@ use std.common.ui.ui_frame_clock.{FrameClock}
 use std.nogc_sync_mut.ui.host_frame_clock.{default_frame_clock}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.engine2d.helpers_availability.{backend_canonical_name}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
 use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
     Engine2dDrawIrAdvResult, Engine2dResolvedDrawIrImage,
     engine2d_draw_ir_adv_composition_with_images,
@@ -50,6 +52,7 @@ use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
 }
 use std.gc_async_mut.gpu.engine2d.backend.{Engine2DReadback, engine2d_readback}
 use std.gc_async_mut.gpu.engine2d.backend_probe.{BackendStatus}
+use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan.{vulkan_draw_census_line, vulkan_draw_census_reset, vulkan_readback_census_line, vulkan_readback_census_reset, vulkan_timing_table, vulkan_timing_reset}
 use common.ui.web_render_api.{WebRenderMaterialFallbackProvenance}
 use common.ui.draw_ir.{DrawIrComposition}
@@ -207,6 +210,15 @@ fn _web_fast_engine_healthy(
             return false
         if vulkan.completion_unknown:
             return false
+    if val Some(cv) = engine.cuda_vulkan_backend:
+        if (not cv.initialized or cv.frame_poisoned or
+            not cv.vk.initialized or cv.vk.completion_unknown or cv.vk.cpu_fallback_used or
+            not cv.cuda.initialized or cv.cuda.completion_unknown or
+            cv.cuda.cpu_fallback_used or cv.cuda.session.completion_unknown):
+            return false
+    if val Some(cuda) = engine.cuda_backend:
+        if not cuda.initialized or cuda.completion_unknown:
+            return false
     if val Some(metal) = engine.metal_backend:
         if not metal.initialized:
             return false
@@ -240,6 +252,22 @@ fn _web_fast_engine_cached_device_token(
             return "vulkan;owner=" + slot.owner_generation.to_text() +
                 ";surface=" + handle.to_text() + ";device=" + device.to_text()
         return ""
+    if canonical == "cuda_vulkan":
+        if val Some(cv) = slot.engine.cuda_vulkan_backend:
+            val handle = _web_fast_cuda_vulkan_owner_surface(cv)
+            val device = cv.vk.session.device
+            if handle > 0 and device > 0:
+                return "cuda_vulkan;owner=" + slot.owner_generation.to_text() +
+                    ";surface=" + handle.to_text() + ";device=" + device.to_text()
+        return ""
+    if canonical == "cuda":
+        if val Some(cuda) = slot.engine.cuda_backend:
+            val handle = cuda.d_framebuffer
+            val device = cuda_device_identity(cuda.session.device)
+            if cuda.initialized and handle > 0 and device > 0:
+                return "cuda;owner=" + slot.owner_generation.to_text() +
+                    ";surface=" + handle.to_text() + ";device=" + device.to_text()
+        return ""
     if canonical == "metal":
         if val Some(metal) = slot.engine.metal_backend:
             if metal.initialized and metal.d_framebuffer > 0 and metal.device_identity > 0:
@@ -251,9 +279,16 @@ fn _web_fast_engine_cached_device_token(
 fn _web_fast_engine_validated_device_token(
     readback: Engine2DReadback, width: i32, height: i32, backend_name: text
 ) -> text:
-    """Bind a proven readback to the exact currently parked cache owner."""
-    if readback.backend_handle <= 0 or readback.device_identity <= 0:
-        return ""
+    """Bind a proven readback to the exact currently parked cache owner.
+
+    Readback contract relied on (engine2d): a `device_readback` carries the
+    owner's surface as `backend_handle` and its device as `device_identity`
+    -- vulkan: `d_framebuffer` / `session.device`; cuda_vulkan: the exported
+    `vk_ext_fb` (borrowed as `vk.d_framebuffer`) / `vk.session.device`; cuda:
+    `d_framebuffer` / `cuda_device_identity`; metal: `d_framebuffer` /
+    `device_identity`. Every other source, or any mismatch, yields "" so the
+    retained frame is re-rendered instead of reused.
+    """
     val canonical = backend_canonical_name(backend_name)
     val found = _web_fast_engine_slot_index(canonical)
     if found < 0:
@@ -264,24 +299,59 @@ fn _web_fast_engine_validated_device_token(
         not _web_fast_engine_healthy(slot.engine, canonical, width, height)
     ):
         return ""
+    var owner_handle: i64 = 0
+    var owner_identity: i64 = 0
     if canonical == "vulkan":
-        if (
-            slot.engine.vulkan_framebuffer_handle() != readback.backend_handle or
-            slot.engine.vulkan_device_identity() != readback.device_identity
-        ):
-            return ""
+        owner_handle = slot.engine.vulkan_framebuffer_handle()
+        owner_identity = slot.engine.vulkan_device_identity()
+    elif canonical == "cuda_vulkan":
+        if val Some(cv) = slot.engine.cuda_vulkan_backend:
+            owner_handle = _web_fast_cuda_vulkan_owner_surface(cv)
+            owner_identity = cv.vk.session.device
+    elif canonical == "cuda":
+        if val Some(cuda) = slot.engine.cuda_backend:
+            owner_handle = cuda.d_framebuffer
+            owner_identity = cuda_device_identity(cuda.session.device)
     elif canonical == "metal":
         if val Some(metal) = slot.engine.metal_backend:
-            if (
-                metal.d_framebuffer != readback.backend_handle or
-                metal.device_identity != readback.device_identity
-            ):
-                return ""
-        else:
-            return ""
-    else:
+            owner_handle = metal.d_framebuffer
+            owner_identity = metal.device_identity
+    if not web_fast_device_token_binds_readback(
+        readback.source, readback.backend_handle, readback.device_identity,
+        owner_handle, owner_identity
+    ):
         return ""
     _web_fast_engine_cached_device_token(width, height, backend_name)
+
+fn _web_fast_cuda_vulkan_owner_surface(cv: CudaVulkanBackend) -> i64:
+    """The exported surface a cuda_vulkan readback names, or 0 when unvouched.
+
+    Zero unless the Vulkan and CUDA halves are both initialized, unpoisoned,
+    free of host fallback / unknown completion, and backed by `vk_ext_fb`.
+    """
+    if not cv.initialized or cv.frame_poisoned or not cv.vk.initialized or not cv.cuda.initialized:
+        return 0
+    if (cv.vk.cpu_fallback_used or cv.vk.completion_unknown or
+        cv.cuda.cpu_fallback_used or cv.cuda.completion_unknown or
+        cv.cuda.session.completion_unknown):
+        return 0
+    if cv.vk_ext_fb <= 0 or cv.vk.d_framebuffer != cv.vk_ext_fb:
+        return 0
+    cv.vk_ext_fb
+
+# @allow(primitive_api): mirrors the existing simple_web_layout_render_html_readback_engine2d_* entry signatures (width/height/time as bare ints)
+pub fn web_fast_device_token_binds_readback(
+    readback_source: text, readback_handle: i64, readback_identity: i64,
+    owner_handle: i64, owner_identity: i64
+) -> bool:
+    """Pure contract seam: may this readback authorize a retained frame?
+
+    Only a `device_readback` whose surface handle and device identity are
+    both nonzero and equal to the parked owner's. Fail closed otherwise.
+    """
+    readback_source == "device_readback" and
+        readback_handle > 0 and readback_identity > 0 and
+        readback_handle == owner_handle and readback_identity == owner_identity
 
 fn _web_fast_engine_slot_index(canonical_backend: text) -> i32:
     var index = 0
@@ -309,6 +379,11 @@ fn _web_fast_engine_acquire(
             # and freed, so binding a pipeline on it fails and demotes the
             # whole frame to the CPU fallback.
             slot.engine.vulkan_discard_stale_pending_compute()
+            # Nor any clip or mask its previous user left set: `clear` resets
+            # pixels only, so a stale clip would silently drop this frame's
+            # draws outside the old rect.
+            slot.engine.clear_clip()
+            slot.engine.clear_mask()
             return slot
         slot.engine.shutdown()
         _web_fast_engine_discards = _web_fast_engine_discards + 1
@@ -1590,6 +1665,14 @@ pub fn simple_web_layout_render_html_presentable_engine2d_at_time_with_animation
     _web_presentable_frame(execution.render, width, height)
 
 fn _simple_web_layout_render_html_readback_engine2d_result_at_time(html: text, width: i32, height: i32, backend_name: text, animation_time_ms: i64) -> SimpleWebLayoutEngine2DReadbackResult:
+    _simple_web_layout_render_html_readback_engine2d_result_core(
+        html, width, height, backend_name, animation_time_ms, [], true)
+
+fn _simple_web_layout_render_html_readback_engine2d_result_core(
+    html: text, width: i32, height: i32, backend_name: text,
+    animation_time_ms: i64, images: [SimpleOsHostGpuImageResource],
+    retry_degraded: bool
+) -> SimpleWebLayoutEngine2DReadbackResult:
     if width <= 0 or height <= 0:
         return SimpleWebLayoutEngine2DReadbackResult(
             readback: engine2d_readback([], "unavailable"),
@@ -1605,8 +1688,13 @@ fn _simple_web_layout_render_html_readback_engine2d_result_at_time(html: text, w
             vector_font_promotion_ready: false
         )
     val execution = _simple_web_layout_render_html_engine2d_execution(
-        html, width, height, backend_name, animation_time_ms, [], [], true
+        html, width, height, backend_name, animation_time_ms, [], images, retry_degraded
     )
+    _readback_result_from_execution(execution)
+
+# The readback record of one engine2d execution: an execution that skipped
+# commands publishes no pixels ("unavailable"), never a partial frame.
+fn _readback_result_from_execution(execution: SimpleWebLayoutEngine2DExecutionResult) -> SimpleWebLayoutEngine2DReadbackResult:
     if execution.render.skipped_command_count != 0:
         return SimpleWebLayoutEngine2DReadbackResult(
             readback: engine2d_readback([], "unavailable"),
@@ -1655,6 +1743,61 @@ pub fn simple_web_layout_render_html_readback_engine2d_result_at_time(html: text
         html, width, height, backend_name, animation_time_ms
     )
 
+# Readback twins of the `_pixels_engine2d_with_images` /
+# `_pixels_engine2d_at_time_with_images` entry points: same execution route and
+# degraded-retry setting, but the result keeps `readback.source` (and handle /
+# device identity) so a caller such as the Chrome compare lane can reject a
+# silent host fallback instead of scoring CPU pixels as a GPU render.
+# @allow(primitive_api): mirrors the existing simple_web_layout_render_html_readback_engine2d_* entry signatures (width/height/time as bare ints)
+pub fn simple_web_layout_render_html_readback_engine2d_result_with_images(
+    html: text, width: i32, height: i32, backend_name: text,
+    images: [SimpleOsHostGpuImageResource]
+) -> SimpleWebLayoutEngine2DReadbackResult:
+    _simple_web_layout_render_html_readback_engine2d_result_core(
+        html, width, height, backend_name, -1, images, true)
+
+# @allow(primitive_api): mirrors the existing simple_web_layout_render_html_readback_engine2d_* entry signatures (width/height/time as bare ints)
+pub fn simple_web_layout_render_html_readback_engine2d_result_at_time_with_images(
+    html: text, width: i32, height: i32, backend_name: text,
+    animation_time_ms: i64, images: [SimpleOsHostGpuImageResource]
+) -> SimpleWebLayoutEngine2DReadbackResult:
+    _simple_web_layout_render_html_readback_engine2d_result_core(
+        html, width, height, backend_name, animation_time_ms, images, false)
+
+# Readback twin of simple_web_layout_render_html_pixels_engine2d_at_device_scale
+# for the compare app's event and animation frames. Layout runs in CSS px with
+# device-px line metrics. The composition is scaled by k, and the frame is
+# painted into a (css_width*k)x(css_height*k) target, matching Chrome
+# --force-device-scale-factor=k. scroll_y (CSS px) selects the page-scroll Draw
+# IR. The result keeps the readback record, so a GPU lane frame is judged on
+# device provenance. The software backend through this same entry is its
+# oracle.
+# @allow(primitive_api): mirrors the sibling readback entries (bare int size / scale / time / scroll)
+pub fn simple_web_layout_render_html_readback_engine2d_result_at_device_scale(
+    html: text, css_width: i32, css_height: i32, device_scale: i32, backend_name: text,
+    animation_time_ms: i64, scroll_y: i32, images: [SimpleOsHostGpuImageResource]
+) -> SimpleWebLayoutEngine2DReadbackResult:
+    if css_width <= 0 or css_height <= 0 or device_scale < 1:
+        return _simple_web_layout_render_html_readback_engine2d_result_core(
+            html, 0, 0, backend_name, animation_time_ms, images, false)
+    layout_device_scale_set(device_scale)
+    val layout_result = if scroll_y != 0:
+        simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time_with_images(
+            html, css_width, css_height, animation_time_ms, scroll_y,
+            browser_text_input_overlay_empty(), images)
+    else:
+        _simple_web_layout_draw_ir_cached(
+            html, css_width, css_height, animation_time_ms, [], images, true)
+    layout_device_scale_set(1)
+    val composition = if device_scale == 1:
+        layout_result.composition
+    else:
+        draw_ir_composition_at_device_scale(layout_result.composition, device_scale)
+    val execution = _simple_web_layout_execute_draw_ir_composition(
+        composition, layout_result.material_witness,
+        css_width * device_scale, css_height * device_scale, backend_name, images)
+    _readback_result_from_execution(execution)
+
 pub fn simple_web_layout_render_html_readback_engine2d(html: text, width: i32, height: i32, backend_name: text) -> Engine2DReadback:
     simple_web_layout_render_html_readback_engine2d_result(html, width, height, backend_name).readback
 
@@ -1667,8 +1810,15 @@ pub fn engine2d_fast_metal_available() -> bool:
     probe.status == BackendStatus.Initialized
 
 export simple_web_layout_render_html_pixels_engine2d, simple_web_layout_render_html_pixels_engine2d_at_scroll, simple_web_layout_render_html_pixels_engine2d_at_device_scale
+export simple_web_layout_render_html_pixels_engine2d_with_images, simple_web_layout_render_html_pixels_engine2d_at_time, simple_web_layout_render_html_pixels_engine2d_at_time_with_images
+export simple_web_layout_render_html_pixels_engine2d_at_time_with_animations, simple_web_layout_render_html_pixels_engine2d_at_time_with_animations_with_images
+export web_draw_ir_engine_cache_reuse_count
+export web_cuda_lane_census_line
 export simple_web_layout_render_html_readback_engine2d
-export simple_web_layout_render_html_readback_engine2d_result
+export simple_web_layout_render_html_readback_engine2d_result, simple_web_layout_render_html_readback_engine2d_result_at_time
+export simple_web_layout_render_html_readback_engine2d_result_with_images, simple_web_layout_render_html_readback_engine2d_result_at_time_with_images
+export simple_web_layout_render_html_readback_engine2d_result_at_device_scale
+export web_fast_device_token_binds_readback
 export simple_web_layout_render_html_engine2d_result
 export simple_web_layout_render_html_presentable_engine2d, simple_web_layout_render_html_presentable_engine2d_at_time_with_animations_with_images, simple_web_layout_render_html_presentable_engine2d_at_time_with_animations_with_images_with_element_scroll, SimpleWebLayoutEngine2DPresentableFrame
 export SimpleWebLayoutEngine2DReadbackResult
@@ -1716,6 +1866,25 @@ pub fn web_vulkan_lane_census_line() -> text:
                 " image_scratch_fallbacks={vk.image_upload_scratch_fallback_count}")
         else:
             out = out + " vk=absent"
+        i = i + 1
+    out
+
+pub fn web_cuda_lane_census_line() -> text:
+    """One-line CUDA-lane census for the pooled engine: which ops ran on the host mirror."""
+    var out = "creates={_web_fast_engine_creates} reuses={_web_fast_engine_reuses} discards={_web_fast_engine_discards}"
+    var i = 0
+    while i < _web_fast_engine_slots.len():
+        val slot = _web_fast_engine_slots[i]
+        if val Some(cuda) = slot.engine.cuda_backend:
+            out = out + (
+                " | slot={slot.backend}@{slot.width}x{slot.height}" +
+                " cuda_init={cuda.initialized}" +
+                " cpu_fallback={cuda.cpu_fallback_used}" +
+                " cpu_fallback_ops=[{cuda.cpu_fallback_ops}]" +
+                " cpu_fallback_op_count={cuda.cpu_fallback_op_count}" +
+                " mirror_uploads={cuda.mirror_uploads}" +
+                " mirror_downloads={cuda.mirror_downloads}" +
+                " font_target={slot.engine.last_font_execution_target}")
         i = i + 1
     out
 

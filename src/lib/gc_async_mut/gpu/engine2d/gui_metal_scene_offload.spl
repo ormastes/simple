@@ -1,0 +1,645 @@
+"""Zero-copy dirty-span Metal offload for GUI `UiSceneColumnArenaV2`.
+
+Consumes `UiSceneColumnArenaV2` (`commit_copy_bytes == 0`, preallocated
+front/back `[u32]` word stores, canonical `dirty_table`/`dirty_start`/
+`dirty_count`) without modifying `ui_scene_column_arena_v2.spl`:
+- Allocates resident `MTLBuffer`s once at attach time.
+- On dirty frames (`dirty_len > 0`), uploads ONLY the dirty row spans into the
+  resident `MTLBuffer` via a Metal patch kernel (`gui_column_patch_dirty_spans`).
+- On clean frames (`dirty_len == 0`), performs ZERO uploads (`upload_bytes == 0`)
+  and skips the patch pass.
+- Reduces scene columns via `gui_column_scene_checksum` into a 4-byte proof
+  buffer (zero pixel/framebuffer readback) and emits SOSIX + L0-L5 receipts.
+"""
+
+use std.common.contracts.sosix.operation_v1.{
+    SOSIX_OPERATION_PENDING,
+    SosixOperationSlot
+}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingBinding}
+use std.common.gpu.metal_2d_web_gui_offload_contract.{
+    METAL_GUI_COLUMN_ARENA_KERNEL_ENTRY,
+    METAL_GUI_COLUMN_ARENA_PATCH_ENTRY,
+    METAL_GUI_COLUMN_ARENA_SEMANTIC_KEY,
+    METAL_OFFLOAD_PROOF_READBACK_BYTES,
+    MetalOffloadDomain,
+    MetalOffloadProfile,
+    MetalOffloadReceipt,
+    MetalPlacementOrigin,
+    metal_fnv1a_u32,
+    metal_offload_admit,
+    metal_offload_artifact,
+    metal_offload_default_binding,
+    metal_offload_make_ticket,
+    metal_offload_observe_ticket,
+    metal_offload_receipt_new,
+    metal_offload_validate_kernel_artifact
+}
+use std.common.processing.backend_contract.{ProcessingBackendArtifact}
+use std.common.ui.gpu_web_receipt_contract.{
+    GPU_FALLBACK_L0_GPU_NATIVE,
+    GPU_FALLBACK_L3_SUBTREE_COMPAT,
+    GPU_FALLBACK_L4_DOCUMENT_COMPAT,
+    GPU_FALLBACK_L5_DEVICE_RECOVERY,
+    GPU_ROUTE_GPU,
+    GPU_ROUTE_GPU_FALLBACK
+}
+use std.gc_async_mut.gpu.engine2d.backend_metal_runtime_ops.{
+    metal_buffer_download_ptr,
+    metal_buffer_upload_ptr,
+    metal_set_bytes_ptr
+}
+use std.gc_async_mut.gpu.engine2d.metal_resident_2d.{
+    metal_encode_finish_and_destroy,
+    metal_raw_alloc,
+    metal_raw_free,
+    metal_raw_read_i32,
+    metal_raw_write_i32,
+    metal_upload_u32s_to_buffer,
+    metal_wait_or_quarantine
+}
+use std.gc_async_mut.gpu.engine2d.metal_session.{MetalSession}
+use std.nogc_sync_mut.gpu.engine2d.sffi_metal.{
+    metal_sublane_alloc_buffer,
+    metal_sublane_commit_command_buffer,
+    metal_sublane_compile_shader,
+    metal_sublane_create_command_buffer,
+    metal_sublane_create_compute_encoder,
+    metal_sublane_create_compute_pipeline,
+    metal_sublane_destroy_command_buffer,
+    metal_sublane_destroy_pipeline,
+    metal_sublane_destroy_shader,
+    metal_sublane_dispatch_compute,
+    metal_sublane_free_buffer,
+    metal_sublane_is_available,
+    metal_sublane_reap_submission_quarantine,
+    metal_sublane_release_uncommitted_submission,
+    metal_sublane_set_buffer
+}
+use std.nogc_sync_mut.ui.ui_scene_column_arena_v2.{
+    UI_SCENE_V2_OK,
+    UiSceneColumnArenaV2
+}
+
+val _GUI_METAL_COPY_KERNEL_ENTRY: text = "gui_column_copy_words"
+
+# @allow(primitive_api): dirty span batch holds integer span/word counts and packed u32 metadata
+pub struct GuiMetalDirtySpanBatch:
+    span_count: i64
+    dirty_word_count: i64
+    meta_words: [u32]
+    payload_words: [u32]
+
+# @allow(primitive_api): frame offload result exposes byte counters and 32-bit device checksum
+pub struct GuiMetalSceneFrameResult:
+    ok: bool
+    dirty_spans: i64
+    dirty_words_uploaded: i64
+    upload_bytes: i64
+    commit_copy_bytes: i64
+    expected_checksum: u32
+    device_checksum: u32
+    oracle_match: bool
+    receipt: MetalOffloadReceipt
+    reason: text
+
+# @allow(primitive_api): GUI scene offload state manages Metal buffer/pipeline handles and dirty-upload totals
+pub class GuiMetalSceneOffload:
+    binding: ProcessingBinding
+    total_words: i64
+    dirty_meta_cap_words: i64
+    shadow_words: [u32]
+    device_scene_buffer: i64
+    device_scratch_buffer: i64
+    device_dirty_words_buffer: i64
+    device_dirty_meta_buffer: i64
+    device_proof_buffer: i64
+    shader: i64
+    pipe_copy: i64
+    pipe_patch: i64
+    pipe_checksum: i64
+    host_params: i64
+    host_proof: i64
+    quarantine_pending: bool
+    initialized: bool
+    frames_dispatched: i64
+    total_upload_bytes: i64
+    last_reason: text
+
+# @allow(primitive_api): embedded MSL copy/patch/checksum kernel source text
+pub fn gui_metal_scene_msl_source() -> text:
+    "#include <metal_stdlib>\n" +
+    "using namespace metal;\n" +
+    "kernel void gui_column_copy_words(\n" +
+    "    device const uint* src_words [[buffer(0)]],\n" +
+    "    device uint* dst_words [[buffer(1)]],\n" +
+    "    constant uint& word_count [[buffer(2)]],\n" +
+    "    uint gid [[thread_position_in_grid]]\n" +
+    ") {\n" +
+    "    if (gid >= word_count) { return; }\n" +
+    "    dst_words[gid] = src_words[gid];\n" +
+    "}\n" +
+    "kernel void gui_column_patch_dirty_spans(\n" +
+    "    device uint* scene_words [[buffer(0)]],\n" +
+    "    device const uint* dirty_words [[buffer(1)]],\n" +
+    "    device const uint* dirty_meta [[buffer(2)]],\n" +
+    "    constant uint& span_count [[buffer(3)]],\n" +
+    "    uint gid [[thread_position_in_grid]]\n" +
+    ") {\n" +
+    "    if (gid >= span_count) { return; }\n" +
+    "    uint base = gid * 3u;\n" +
+    "    uint dst_off = dirty_meta[base];\n" +
+    "    uint src_off = dirty_meta[base + 1u];\n" +
+    "    uint word_count = dirty_meta[base + 2u];\n" +
+    "    for (uint i = 0u; i < word_count; ++i) {\n" +
+    "        scene_words[dst_off + i] = dirty_words[src_off + i];\n" +
+    "    }\n" +
+    "}\n" +
+    "kernel void gui_column_scene_checksum(\n" +
+    "    device const uint* scene_words [[buffer(0)]],\n" +
+    "    device uint* proof [[buffer(1)]],\n" +
+    "    constant uint& word_count [[buffer(2)]],\n" +
+    "    uint gid [[thread_position_in_grid]]\n" +
+    ") {\n" +
+    "    if (gid != 0u) { return; }\n" +
+    "    uint checksum = 2166136261u;\n" +
+    "    for (uint i = 0u; i < word_count; ++i) {\n" +
+    "        checksum = (checksum ^ scene_words[i]) * 16777619u;\n" +
+    "    }\n" +
+    "    proof[0] = checksum;\n" +
+    "}\n"
+
+# @allow(primitive_api): embedded default MetalMsl artifact carrying GUI column arena kernels
+pub fn gui_metal_scene_default_artifact() -> ProcessingBackendArtifact:
+    metal_offload_artifact(
+        METAL_GUI_COLUMN_ARENA_KERNEL_ENTRY,
+        gui_metal_scene_msl_source(),
+        METAL_GUI_COLUMN_ARENA_SEMANTIC_KEY
+    )
+
+# @allow(primitive_api): computes u32 FNV-1a checksum over scene u32 words
+pub fn gui_metal_words_checksum(words: [u32]) -> u32:
+    metal_fnv1a_u32(words)
+
+pub fn gui_metal_collect_dirty_spans(arena: UiSceneColumnArenaV2) -> GuiMetalDirtySpanBatch:
+    if arena.dirty_len <= 0:
+        return GuiMetalDirtySpanBatch(
+            span_count: 0, dirty_word_count: 0, meta_words: [], payload_words: []
+        )
+    var meta: [u32] = []
+    var payload: [u32] = []
+    var span_idx: i64 = 0
+    while span_idx < arena.dirty_len:
+        val t = arena.dirty_table[span_idx] as i64
+        val start_row = arena.dirty_start[span_idx] as i64
+        val row_count = arena.dirty_count[span_idx] as i64
+        if t >= 0 and t < arena.table_count and row_count > 0:
+            val stride = arena.table_stride[t] as i64
+            val dst_word_off = (arena.table_base[t] as i64) + start_row * stride
+            val word_count = row_count * stride
+            val src_word_off = payload.len()
+            meta.push(dst_word_off as u32)
+            meta.push(src_word_off as u32)
+            meta.push(word_count as u32)
+            var w: i64 = 0
+            while w < word_count:
+                payload.push(arena.words_back[dst_word_off + w])
+                w = w + 1
+        span_idx = span_idx + 1
+    GuiMetalDirtySpanBatch(
+        span_count: meta.len().to_i64() / 3,
+        dirty_word_count: payload.len().to_i64(),
+        meta_words: meta,
+        payload_words: payload
+    )
+
+pub fn gui_metal_scene_offload_create(
+    arena: UiSceneColumnArenaV2
+) -> GuiMetalSceneOffload:
+    gui_metal_scene_offload_create_with_binding(arena, metal_offload_default_binding(1u32, 1u32, 1u64))
+
+pub fn gui_metal_scene_offload_create_with_binding(
+    arena: UiSceneColumnArenaV2,
+    binding: ProcessingBinding
+) -> GuiMetalSceneOffload:
+    val total = arena.words_front.len().to_i64()
+    var shadow: [u32] = []
+    var i: i64 = 0
+    while i < total:
+        shadow.push(arena.words_front[i])
+        i = i + 1
+    GuiMetalSceneOffload(
+        binding: binding,
+        total_words: total,
+        dirty_meta_cap_words: (arena.dirty_table.len().to_i64() + 1) * 3,
+        shadow_words: shadow,
+        device_scene_buffer: 0,
+        device_scratch_buffer: 0,
+        device_dirty_words_buffer: 0,
+        device_dirty_meta_buffer: 0,
+        device_proof_buffer: 0,
+        shader: 0,
+        pipe_copy: 0,
+        pipe_patch: 0,
+        pipe_checksum: 0,
+        host_params: 0,
+        host_proof: 0,
+        quarantine_pending: false,
+        initialized: false,
+        frames_dispatched: 0,
+        total_upload_bytes: 0,
+        last_reason: ""
+    )
+
+fn _gui_metal_upload_u32s(mtl_buf: i64, words: [u32]) -> bool:
+    if words.len() == 0:
+        return true
+    val bytes = words.len().to_i64() * 4
+    val host = metal_raw_alloc(bytes)
+    if host == 0:
+        return false
+    val ok = metal_upload_u32s_to_buffer(mtl_buf, host, words)
+    metal_raw_free(host)
+    ok
+
+fn _gui_metal_failure_result(
+    arena: UiSceneColumnArenaV2,
+    profile: MetalOffloadProfile,
+    binding: ProcessingBinding,
+    origin: MetalPlacementOrigin,
+    fallback_level: u16,
+    route: u16,
+    expected_checksum: u32,
+    reason: text
+) -> GuiMetalSceneFrameResult:
+    val ticket = metal_offload_make_ticket(binding, 0u32, arena.back_generation as u32)
+    GuiMetalSceneFrameResult(
+        ok: false,
+        dirty_spans: 0,
+        dirty_words_uploaded: 0,
+        upload_bytes: 0,
+        commit_copy_bytes: arena.commit_copy_bytes as i64,
+        expected_checksum: expected_checksum,
+        device_checksum: 0u32,
+        oracle_match: false,
+        receipt: metal_offload_receipt_new(
+            profile, MetalOffloadDomain.GuiColumnArena, binding, ticket,
+            origin, fallback_level, route, 0, arena.commit_copy_bytes as i64,
+            0, 0u32, false, false, reason
+        ),
+        reason: reason
+    )
+
+impl GuiMetalSceneOffload:
+    # @allow(primitive_api): initializes resident Metal buffers and returns boolean readiness
+    pub me init(session: MetalSession) -> bool:
+        self.init_with_artifact(session, gui_metal_scene_default_artifact())
+
+    # @allow(primitive_api): validates MetalMsl artifact, allocates device buffers, and seeds front words
+    pub me init_with_artifact(
+        session: MetalSession,
+        artifact: ProcessingBackendArtifact
+    ) -> bool:
+        self.last_reason = ""
+        val validation = metal_offload_validate_kernel_artifact(
+            artifact, METAL_GUI_COLUMN_ARENA_KERNEL_ENTRY, METAL_GUI_COLUMN_ARENA_SEMANTIC_KEY
+        )
+        if validation != "ok":
+            self.last_reason = validation
+            return false
+        if not session.is_valid() or self.total_words <= 0:
+            self.last_reason = "gui-metal-session-or-arena-invalid"
+            return false
+        if self.initialized:
+            return true
+        val scene_bytes = self.total_words * 4
+        val meta_bytes = self.dirty_meta_cap_words * 4
+        self.device_scene_buffer = metal_sublane_alloc_buffer(session.device, scene_bytes)
+        self.device_scratch_buffer = metal_sublane_alloc_buffer(session.device, scene_bytes)
+        self.device_dirty_words_buffer = metal_sublane_alloc_buffer(session.device, scene_bytes)
+        self.device_dirty_meta_buffer = metal_sublane_alloc_buffer(session.device, meta_bytes)
+        self.device_proof_buffer = metal_sublane_alloc_buffer(session.device, METAL_OFFLOAD_PROOF_READBACK_BYTES)
+        self.host_params = metal_raw_alloc(4)
+        self.host_proof = metal_raw_alloc(8)
+        self.shader = metal_sublane_compile_shader(session.device, artifact.source)
+        if self.shader > 0:
+            self.pipe_copy = metal_sublane_create_compute_pipeline(
+                session.device, self.shader, _GUI_METAL_COPY_KERNEL_ENTRY
+            )
+            self.pipe_patch = metal_sublane_create_compute_pipeline(
+                session.device, self.shader, METAL_GUI_COLUMN_ARENA_PATCH_ENTRY
+            )
+            self.pipe_checksum = metal_sublane_create_compute_pipeline(
+                session.device, self.shader, METAL_GUI_COLUMN_ARENA_KERNEL_ENTRY
+            )
+        if (self.device_scene_buffer <= 0 or self.device_scratch_buffer <= 0 or
+            self.device_dirty_words_buffer <= 0 or self.device_dirty_meta_buffer <= 0 or
+            self.device_proof_buffer <= 0 or self.host_params == 0 or self.host_proof == 0 or
+            self.shader <= 0 or self.pipe_copy <= 0 or self.pipe_patch <= 0 or self.pipe_checksum <= 0):
+            self.last_reason = "gui-metal-init-failed"
+            self.release()
+            return false
+        if not _gui_metal_upload_u32s(self.device_scene_buffer, self.shadow_words):
+            self.last_reason = "gui-metal-init-upload-failed"
+            self.release()
+            return false
+        self.initialized = true
+        true
+
+    # @allow(primitive_api): checks quarantine status before buffer/pipeline retirement
+    pub me can_retire_buffers() -> bool:
+        if not self.quarantine_pending:
+            return true
+        val reaped = metal_sublane_reap_submission_quarantine()
+        self.quarantine_pending = not reaped
+        reaped
+
+    # @allow(primitive_api): releases Metal buffers and pipelines when quarantine permits
+    pub me release() -> bool:
+        if not self.can_retire_buffers():
+            return false
+        var ok = true
+        if self.device_scene_buffer > 0:
+            ok = metal_sublane_free_buffer(self.device_scene_buffer) and ok
+            self.device_scene_buffer = 0
+        if self.device_scratch_buffer > 0:
+            ok = metal_sublane_free_buffer(self.device_scratch_buffer) and ok
+            self.device_scratch_buffer = 0
+        if self.device_dirty_words_buffer > 0:
+            ok = metal_sublane_free_buffer(self.device_dirty_words_buffer) and ok
+            self.device_dirty_words_buffer = 0
+        if self.device_dirty_meta_buffer > 0:
+            ok = metal_sublane_free_buffer(self.device_dirty_meta_buffer) and ok
+            self.device_dirty_meta_buffer = 0
+        if self.device_proof_buffer > 0:
+            ok = metal_sublane_free_buffer(self.device_proof_buffer) and ok
+            self.device_proof_buffer = 0
+        if self.pipe_copy > 0:
+            ok = metal_sublane_destroy_pipeline(self.pipe_copy) and ok
+            self.pipe_copy = 0
+        if self.pipe_patch > 0:
+            ok = metal_sublane_destroy_pipeline(self.pipe_patch) and ok
+            self.pipe_patch = 0
+        if self.pipe_checksum > 0:
+            ok = metal_sublane_destroy_pipeline(self.pipe_checksum) and ok
+            self.pipe_checksum = 0
+        if self.shader > 0:
+            ok = metal_sublane_destroy_shader(self.shader) and ok
+            self.shader = 0
+        if self.host_params != 0:
+            metal_raw_free(self.host_params)
+            self.host_params = 0
+        if self.host_proof != 0:
+            metal_raw_free(self.host_proof)
+            self.host_proof = 0
+        self.initialized = false
+        ok
+
+    pub me commit_and_offload(
+        session: MetalSession,
+        arena: UiSceneColumnArenaV2,
+        profile: MetalOffloadProfile
+    ) -> GuiMetalSceneFrameResult:
+        self.commit_and_offload_with_binding(
+            session, arena, profile, self.binding, gui_metal_scene_default_artifact()
+        )
+
+    pub me commit_and_offload_with_binding(
+        session: MetalSession,
+        arena: UiSceneColumnArenaV2,
+        profile: MetalOffloadProfile,
+        ticket_binding: ProcessingBinding,
+        artifact: ProcessingBackendArtifact
+    ) -> GuiMetalSceneFrameResult:
+        self.commit_and_offload_with_provider(
+            session, arena, profile, ticket_binding, self.binding, artifact
+        )
+
+    pub me commit_and_offload_with_provider(
+        session: MetalSession,
+        arena: UiSceneColumnArenaV2,
+        profile: MetalOffloadProfile,
+        ticket_binding: ProcessingBinding,
+        active_binding: ProcessingBinding,
+        artifact: ProcessingBackendArtifact
+    ) -> GuiMetalSceneFrameResult:
+        val op_gen = arena.back_generation as u32
+        val ticket = metal_offload_make_ticket(ticket_binding, 0u32, op_gen)
+        val slot = SosixOperationSlot(
+            generation: op_gen,
+            state: SOSIX_OPERATION_PENDING,
+            status: 0i32,
+            transferred: 0u64,
+            partial_progress: false,
+            cancellation_requested: false,
+            deadline_ns: 0u64
+        )
+        val obs = metal_offload_observe_ticket(ticket, active_binding, 0u32, slot, true)
+        if obs.is_err():
+            return _gui_metal_failure_result(
+                arena, profile, active_binding, MetalPlacementOrigin.NoDevice,
+                GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK, 0u32, obs.unwrap_err()
+            )
+        val validation = metal_offload_validate_kernel_artifact(
+            artifact, METAL_GUI_COLUMN_ARENA_KERNEL_ENTRY, METAL_GUI_COLUMN_ARENA_SEMANTIC_KEY
+        )
+        if validation != "ok":
+            return _gui_metal_failure_result(
+                arena, profile, active_binding, MetalPlacementOrigin.NoDevice,
+                GPU_FALLBACK_L4_DOCUMENT_COMPAT, GPU_ROUTE_GPU_FALLBACK, 0u32, validation
+            )
+        val adm = metal_offload_admit(
+            active_binding, profile, MetalOffloadDomain.GuiColumnArena,
+            metal_sublane_is_available() and session.is_valid(),
+            arena.commit_copy_bytes == 0 and self.total_words > 0,
+            false, GPU_FALLBACK_L3_SUBTREE_COMPAT, ""
+        )
+        if not adm.admitted:
+            return _gui_metal_failure_result(
+                arena, profile, active_binding, MetalPlacementOrigin.NoDevice,
+                adm.fallback_level, adm.route, 0u32, adm.reason
+            )
+
+        # Collect dirty spans BEFORE arena.try_swap() resets arena.dirty_len to 0.
+        # Stage shadow words in a local buffer so failed GPU uploads/dispatches/swaps
+        # never corrupt self.shadow_words or self.device_scene_buffer.
+        val batch = gui_metal_collect_dirty_spans(arena)
+        var next_shadow: [u32] = []
+        for w in self.shadow_words:
+            next_shadow.push(w)
+        var s: i64 = 0
+        while s < batch.span_count:
+            val dst_off = batch.meta_words[s * 3] as i64
+            val src_off = batch.meta_words[s * 3 + 1] as i64
+            val count = batch.meta_words[s * 3 + 2] as i64
+            var k: i64 = 0
+            while k < count:
+                next_shadow[dst_off + k] = batch.payload_words[src_off + k]
+                k = k + 1
+            s = s + 1
+        val expected = metal_fnv1a_u32(next_shadow)
+
+        if not adm.slot_acquired:
+            if batch.span_count > 0:
+                arena.seal_back()
+                if arena.try_swap() != UI_SCENE_V2_OK:
+                    return _gui_metal_failure_result(
+                        arena, profile, active_binding, adm.origin,
+                        GPU_FALLBACK_L5_DEVICE_RECOVERY, adm.route, expected, "gui-arena-swap-failed"
+                    )
+            self.shadow_words = next_shadow
+            return GuiMetalSceneFrameResult(
+                ok: true,
+                dirty_spans: batch.span_count,
+                dirty_words_uploaded: 0,
+                upload_bytes: 0,
+                commit_copy_bytes: arena.commit_copy_bytes as i64,
+                expected_checksum: expected,
+                device_checksum: expected,
+                oracle_match: true,
+                receipt: metal_offload_receipt_new(
+                    profile, MetalOffloadDomain.GuiColumnArena, active_binding, ticket,
+                    adm.origin, adm.fallback_level, adm.route,
+                    0, arena.commit_copy_bytes as i64, 0, expected, true, false, adm.reason
+                ),
+                reason: adm.reason
+            )
+
+        if not self.initialized and not self.init_with_artifact(session, artifact):
+            return _gui_metal_failure_result(
+                arena, profile, active_binding, MetalPlacementOrigin.NoDevice,
+                GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK, expected, self.last_reason
+            )
+        if not self.can_retire_buffers():
+            return _gui_metal_failure_result(
+                arena, profile, active_binding, MetalPlacementOrigin.NoDevice,
+                GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK, expected, "quarantine-pending"
+            )
+
+        var frame_upload_bytes: i64 = 0
+        if batch.span_count > 0:
+            val up_words = _gui_metal_upload_u32s(self.device_dirty_words_buffer, batch.payload_words)
+            val up_meta = _gui_metal_upload_u32s(self.device_dirty_meta_buffer, batch.meta_words)
+            if not up_words or not up_meta:
+                return _gui_metal_failure_result(
+                    arena, profile, active_binding, MetalPlacementOrigin.NoDevice,
+                    GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK, expected, "gui-metal-dirty-upload-failed"
+                )
+            frame_upload_bytes = (batch.payload_words.len().to_i64() + batch.meta_words.len().to_i64()) * 4
+
+        val cmd = metal_sublane_create_command_buffer(session.command_queue)
+        if cmd <= 0:
+            return _gui_metal_failure_result(
+                arena, profile, active_binding, MetalPlacementOrigin.NoDevice,
+                GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK, expected, "gui-metal-command-alloc-failed"
+            )
+
+        val target_scene_buffer = if batch.span_count > 0: self.device_scratch_buffer else: self.device_scene_buffer
+        var encoded = true
+        if batch.span_count > 0:
+            val enc_copy = metal_sublane_create_compute_encoder(cmd)
+            if enc_copy <= 0:
+                metal_sublane_destroy_command_buffer(cmd)
+                return _gui_metal_failure_result(
+                    arena, profile, active_binding, MetalPlacementOrigin.NoDevice,
+                    GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK, expected, "gui-metal-copy-encoder-failed"
+                )
+            metal_raw_write_i32(self.host_params, 0, self.total_words as i32)
+            encoded = metal_sublane_set_buffer(enc_copy, self.device_scene_buffer, 0, 0)
+            if encoded: encoded = metal_sublane_set_buffer(enc_copy, self.device_scratch_buffer, 0, 1)
+            if encoded: encoded = metal_set_bytes_ptr(enc_copy, self.host_params, 4, 2) != 0
+            val groups_copy = (self.total_words + 63) / 64
+            if encoded: encoded = metal_sublane_dispatch_compute(enc_copy, self.pipe_copy, groups_copy, 1, 1, 64, 1, 1)
+            encoded = metal_encode_finish_and_destroy(enc_copy, encoded)
+
+        if encoded and batch.span_count > 0:
+            val enc_patch = metal_sublane_create_compute_encoder(cmd)
+            if enc_patch <= 0:
+                encoded = false
+            else:
+                metal_raw_write_i32(self.host_params, 0, batch.span_count as i32)
+                var patch_ok = metal_sublane_set_buffer(enc_patch, self.device_scratch_buffer, 0, 0)
+                if patch_ok: patch_ok = metal_sublane_set_buffer(enc_patch, self.device_dirty_words_buffer, 0, 1)
+                if patch_ok: patch_ok = metal_sublane_set_buffer(enc_patch, self.device_dirty_meta_buffer, 0, 2)
+                if patch_ok: patch_ok = metal_set_bytes_ptr(enc_patch, self.host_params, 4, 3) != 0
+                val groups_patch = (batch.span_count + 63) / 64
+                if patch_ok: patch_ok = metal_sublane_dispatch_compute(enc_patch, self.pipe_patch, groups_patch, 1, 1, 64, 1, 1)
+                encoded = metal_encode_finish_and_destroy(enc_patch, patch_ok)
+
+        if encoded:
+            val enc_sum = metal_sublane_create_compute_encoder(cmd)
+            if enc_sum <= 0:
+                encoded = false
+            else:
+                metal_raw_write_i32(self.host_params, 0, self.total_words as i32)
+                var sum_ok = metal_sublane_set_buffer(enc_sum, target_scene_buffer, 0, 0)
+                if sum_ok: sum_ok = metal_sublane_set_buffer(enc_sum, self.device_proof_buffer, 0, 1)
+                if sum_ok: sum_ok = metal_set_bytes_ptr(enc_sum, self.host_params, 4, 2) != 0
+                if sum_ok: sum_ok = metal_sublane_dispatch_compute(enc_sum, self.pipe_checksum, 1, 1, 1, 1, 1, 1)
+                encoded = metal_encode_finish_and_destroy(enc_sum, sum_ok)
+
+        if not encoded or not metal_sublane_commit_command_buffer(cmd):
+            metal_sublane_release_uncommitted_submission(cmd, 0, 0)
+            return _gui_metal_failure_result(
+                arena, profile, active_binding, MetalPlacementOrigin.NoDevice,
+                GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK, expected, "gui-metal-commit-failed"
+            )
+
+        val (wait_ok, safe_reap) = metal_wait_or_quarantine(cmd, 0, 0, 0)
+        if not wait_ok:
+            self.quarantine_pending = not safe_reap
+            return _gui_metal_failure_result(
+                arena, profile, active_binding, MetalPlacementOrigin.NoDevice,
+                GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK, expected, "gui-metal-completion-unknown"
+            )
+
+        if metal_buffer_download_ptr(self.host_proof, self.device_proof_buffer, METAL_OFFLOAD_PROOF_READBACK_BYTES) == 0:
+            return _gui_metal_failure_result(
+                arena, profile, active_binding, MetalPlacementOrigin.NoDevice,
+                GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK, expected, "gui-metal-proof-readback-failed"
+            )
+
+        val raw_word = metal_raw_read_i32(self.host_proof, 0)
+        val device_checksum = ((raw_word as i64) & 0xFFFFFFFF).to_u32()
+        val matched = device_checksum == expected
+        if not matched:
+            return _gui_metal_failure_result(
+                arena, profile, active_binding, MetalPlacementOrigin.NoDevice,
+                GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK, expected, "gui-metal-checksum-mismatch"
+            )
+
+        if batch.span_count > 0:
+            arena.seal_back()
+            val swap_rc = arena.try_swap()
+            if swap_rc != UI_SCENE_V2_OK:
+                return _gui_metal_failure_result(
+                    arena, profile, active_binding, MetalPlacementOrigin.NoDevice,
+                    GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK, expected, "gui-arena-swap-failed"
+                )
+            val prev_scene = self.device_scene_buffer
+            self.device_scene_buffer = self.device_scratch_buffer
+            self.device_scratch_buffer = prev_scene
+            self.total_upload_bytes = self.total_upload_bytes + frame_upload_bytes
+
+        self.shadow_words = next_shadow
+        self.frames_dispatched = self.frames_dispatched + 1
+        GuiMetalSceneFrameResult(
+            ok: true,
+            dirty_spans: batch.span_count,
+            dirty_words_uploaded: batch.dirty_word_count,
+            upload_bytes: frame_upload_bytes,
+            commit_copy_bytes: arena.commit_copy_bytes as i64,
+            expected_checksum: expected,
+            device_checksum: device_checksum,
+            oracle_match: true,
+            receipt: metal_offload_receipt_new(
+                profile, MetalOffloadDomain.GuiColumnArena, active_binding, ticket,
+                MetalPlacementOrigin.Device,
+                GPU_FALLBACK_L0_GPU_NATIVE,
+                GPU_ROUTE_GPU,
+                frame_upload_bytes, arena.commit_copy_bytes as i64,
+                METAL_OFFLOAD_PROOF_READBACK_BYTES, device_checksum, true, true,
+                "ok"
+            ),
+            reason: "ok"
+        )

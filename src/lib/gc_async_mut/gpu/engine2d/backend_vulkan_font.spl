@@ -136,6 +136,38 @@ fn vulkan_font_dispatch_groups(pixel_count: i64) -> i64:
     else:
         (pixel_count + 63) / 64
 
+# LCD s32 tables serialised to trailer bytes so far in this process; the
+# packed-params specs read it to prove an unchanged colour is not re-packed.
+var _vulkan_font_lcd_table_serializations: i64 = 0
+
+fn vulkan_font_lcd_table_serialization_count() -> i64:
+    _vulkan_font_lcd_table_serializations
+
+# Trailer bytes of one colour's s32 table, kept across batches and frames.
+# The table is a pure function of the colour (`engine2d_lcd_s32_tables` keys
+# its own cache on the colour alone, with fixed gamma and contrast), so an entry
+# never goes stale. Serialising it was 768 interpreted word packs per colour per
+# batch: 589 of 805 ms of `font_packed_params` over 4 frames of html.html at
+# 900x760. Appending the cached bytes is one native array extend. Bounded: past
+# VULKAN_FONT_LCD_TABLE_CACHE_COLORS distinct colours (3 KB each) it restarts.
+val VULKAN_FONT_LCD_TABLE_CACHE_COLORS: i64 = 256
+var _vulkan_font_lcd_table_bytes_cache: Dict<i64, [u8]> = {}
+
+fn _vulkan_font_lcd_table_bytes(key: i64) -> [u8]:
+    if val Some(hit) = _vulkan_font_lcd_table_bytes_cache.get(key):
+        return hit
+    val table = engine2d_lcd_s32_tables(key as u32)
+    if table.len() != VULKAN_FONT_LCD_TABLE_WORDS: return []
+    _vulkan_font_lcd_table_serializations = _vulkan_font_lcd_table_serializations + 1
+    var bytes: [u8] = [0u8; VULKAN_FONT_LCD_TABLE_WORDS * 4]
+    var off = 0
+    for entry in table:
+        off = _vulkan_font_pack_i32_le(bytes, off, entry as i32)
+    if _vulkan_font_lcd_table_bytes_cache.len() >= VULKAN_FONT_LCD_TABLE_CACHE_COLORS:
+        _vulkan_font_lcd_table_bytes_cache = {}
+    _vulkan_font_lcd_table_bytes_cache[key] = bytes
+    bytes
+
 fn vulkan_font_packed_params(batch: FontRenderBatch, origin_x: i32, origin_y: i32,
                              dst_width: i32, dst_height: i32) -> [u8]:
     val no_chains: [i64] = []
@@ -226,27 +258,33 @@ fn vulkan_font_packed_params_lcd(batch: FontRenderBatch, origin_x: i32, origin_y
                     lcd_colors.push(key)
             glyph_table.push(table_index)
     val trailer = lcd_colors.len() > 0
-    val word_count = if trailer:
-        glyph_words + glyph_count + lcd_colors.len() * VULKAN_FONT_LCD_TABLE_WORDS
-    else:
-        glyph_words
+    # The colour tables are appended below from their cached bytes, so only the
+    # header, glyph records and per-glyph trailer words are written here.
+    val word_count = if trailer: glyph_words + glyph_count else: glyph_words
     var packed: [u8] = [0u8; word_count * 4]
     var off = 0
     var max_pixels: i64 = 0
-    val header: [i32] = [batch.atlas_width, batch.atlas_height, atlas_count as i32,
-        dst_width, dst_height, dst_count as i32, glyph_count as i32, 0]
-    for value in header:
-        off = _vulkan_font_pack_i32_le(packed, off, value)
+    off = _vulkan_font_pack_i32_le(packed, off, batch.atlas_width)
+    off = _vulkan_font_pack_i32_le(packed, off, batch.atlas_height)
+    off = _vulkan_font_pack_i32_le(packed, off, atlas_count as i32)
+    off = _vulkan_font_pack_i32_le(packed, off, dst_width)
+    off = _vulkan_font_pack_i32_le(packed, off, dst_height)
+    off = _vulkan_font_pack_i32_le(packed, off, dst_count as i32)
+    off = _vulkan_font_pack_i32_le(packed, off, glyph_count as i32)
+    off = off + 4  # word 7 (max pixels, LCD flag) is written after the glyphs
     for q in batch.quads:
         val pixels = q.width.to_i64() * q.height.to_i64()
         if pixels > max_pixels: max_pixels = pixels
         val dst_x = font_destination_origin(origin_x, q.dst_x, q.width)
         val dst_y = font_destination_origin(origin_y, q.dst_y, q.height)
         if dst_x.is_none() or dst_y.is_none(): return []
-        val values: [i32] = [q.atlas_x, q.atlas_y, q.width, q.height,
-            dst_x.?, dst_y.?, q.color as i32]
-        for value in values:
-            off = _vulkan_font_pack_i32_le(packed, off, value)
+        off = _vulkan_font_pack_i32_le(packed, off, q.atlas_x)
+        off = _vulkan_font_pack_i32_le(packed, off, q.atlas_y)
+        off = _vulkan_font_pack_i32_le(packed, off, q.width)
+        off = _vulkan_font_pack_i32_le(packed, off, q.height)
+        off = _vulkan_font_pack_i32_le(packed, off, dst_x.?)
+        off = _vulkan_font_pack_i32_le(packed, off, dst_y.?)
+        off = _vulkan_font_pack_i32_le(packed, off, q.color as i32)
     _vulkan_font_pack_i32_le(packed, 28, max_pixels as i32)
     if trailer:
         packed[31] = (packed[31].to_i64() | 128) as u8
@@ -258,10 +296,9 @@ fn vulkan_font_packed_params_lcd(batch: FontRenderBatch, origin_x: i32, origin_y
             off = _vulkan_font_pack_i32_le(packed, off, (chain_len * 65536 + index) as i32)
             slot = slot + 1
         for key in lcd_colors:
-            val table = engine2d_lcd_s32_tables(key as u32)
-            if table.len() != VULKAN_FONT_LCD_TABLE_WORDS: return []
-            for entry in table:
-                off = _vulkan_font_pack_i32_le(packed, off, entry as i32)
+            val table_bytes = _vulkan_font_lcd_table_bytes(key)
+            if table_bytes.len() != VULKAN_FONT_LCD_TABLE_WORDS * 4: return []
+            packed.extend(table_bytes)
     packed
 
 fn vulkan_font_atlas_replacement_status(old_present: bool, old_freed: bool, fresh_freed: bool) -> text:
@@ -360,6 +397,94 @@ fn vulkan_font_count_overlapping_quads(quads: [FontRenderQuad]) -> i64:
         i = i + 1
     pairs
 
+fn _vulkan_font_earlier_overlaps(quads: [FontRenderQuad]) -> [i64]:
+    """For each quad `i` in order: the number of EARLIER quads whose destination
+    rect intersects it, then their indices (in no particular order). Flat, so a
+    caller walks it with one cursor.
+
+    Both consumers below used to test every earlier quad, O(n^2): ~475 ms per 4
+    frames at 900x760 on html.html. Here each quad is filed in a uniform grid
+    under every cell its inclusive `[min(l, r), max(l, r)]` x `[min(t, b),
+    max(t, b)]` extent touches, and only quads met in those cells are tested.
+    Any intersecting pair shares a cell -- the point `(max(al, bl), max(at, bt))`
+    lies in both inclusive extents, zero-size and negative-size rects included
+    -- and the intersection test itself is the unchanged exact one, so the
+    neighbour SET is exactly what the all-pairs scan found.
+    """
+    val n = quads.len().to_i64()
+    var out: [i64] = []
+    if n == 0:
+        return out
+    var ql: [i64] = [0; n]
+    var qt: [i64] = [0; n]
+    var qr: [i64] = [0; n]
+    var qb: [i64] = [0; n]
+    var min_x: i64 = 9223372036854775807
+    var min_y: i64 = 9223372036854775807
+    var max_x: i64 = -9223372036854775807
+    var max_y: i64 = -9223372036854775807
+    var i: i64 = 0
+    while i < n:
+        val q = quads[i]
+        ql[i] = q.dst_x.to_i64()
+        qt[i] = q.dst_y.to_i64()
+        qr[i] = ql[i] + q.width.to_i64()
+        qb[i] = qt[i] + q.height.to_i64()
+        val lo_x = if ql[i] < qr[i]: ql[i] else: qr[i]
+        val hi_x = if ql[i] < qr[i]: qr[i] else: ql[i]
+        val lo_y = if qt[i] < qb[i]: qt[i] else: qb[i]
+        val hi_y = if qt[i] < qb[i]: qb[i] else: qt[i]
+        if lo_x < min_x: min_x = lo_x
+        if hi_x > max_x: max_x = hi_x
+        if lo_y < min_y: min_y = lo_y
+        if hi_y > max_y: max_y = hi_y
+        i = i + 1
+    # Glyph-sized cells, doubled until the grid holds at most ~4 cells per quad.
+    var cell: i64 = 32
+    while ((max_x - min_x) / cell + 1) * ((max_y - min_y) / cell + 1) > 4 * n + 64:
+        cell = cell * 2
+    val cols = (max_x - min_x) / cell + 1
+    val rows = (max_y - min_y) / cell + 1
+    # Per-cell singly linked lists of filed quads; 0 = empty, else entry + 1.
+    var head: [i64] = [0; cols * rows]
+    var entry_quad: [i64] = []
+    var entry_next: [i64] = []
+    # seen[j] == i + 1 once quad j has been tested against quad i.
+    var seen: [i64] = [0; n]
+    i = 0
+    while i < n:
+        val al = ql[i]
+        val at = qt[i]
+        val ar = qr[i]
+        val ab = qb[i]
+        val c0 = ((if al < ar: al else: ar) - min_x) / cell
+        val c1 = ((if al < ar: ar else: al) - min_x) / cell
+        val r0 = ((if at < ab: at else: ab) - min_y) / cell
+        val r1 = ((if at < ab: ab else: at) - min_y) / cell
+        val count_at = out.len().to_i64()
+        out.push(0)
+        var r = r0
+        while r <= r1:
+            var c = c0
+            while c <= c1:
+                val slot = r * cols + c
+                var e = head[slot]
+                while e > 0:
+                    val j = entry_quad[e - 1]
+                    if seen[j] != i + 1:
+                        seen[j] = i + 1
+                        if al < qr[j] and ql[j] < ar and at < qb[j] and qt[j] < ab:
+                            out.push(j)
+                    e = entry_next[e - 1]
+                entry_quad.push(i)
+                entry_next.push(head[slot])
+                head[slot] = entry_quad.len().to_i64()
+                c = c + 1
+            r = r + 1
+        out[count_at] = out.len().to_i64() - count_at - 1
+        i = i + 1
+    out
+
 fn vulkan_font_partition_quads(quads: [FontRenderQuad]) -> [i64]:
     """Sub-batch index per quad, such that no two quads in one index overlap.
 
@@ -384,26 +509,21 @@ fn vulkan_font_partition_quads(quads: [FontRenderQuad]) -> [i64]:
     is the common case: measured on `css-layout.html`, 900x760 has 19
     overlapping pairs across 496 quads and 300x253 has none.
     """
-    var buckets: [i64] = [0; quads.len().to_i64()]
-    var i: i64 = 0
     val n = quads.len().to_i64()
+    var buckets: [i64] = [0; n]
+    val overlaps = _vulkan_font_earlier_overlaps(quads)
+    var at: i64 = 0
+    var i: i64 = 0
     while i < n:
-        val a = quads[i]
-        val al = a.dst_x.to_i64()
-        val at = a.dst_y.to_i64()
-        val ar = al + a.width.to_i64()
-        val ab = at + a.height.to_i64()
+        val count = overlaps[at]
         var want: i64 = 0
-        var j: i64 = 0
-        while j < i:
-            val b = quads[j]
-            val bl = b.dst_x.to_i64()
-            val bt = b.dst_y.to_i64()
-            if al < bl + b.width.to_i64() and bl < ar and at < bt + b.height.to_i64() and bt < ab:
-                if buckets[j] + 1 > want:
-                    want = buckets[j] + 1
-            j = j + 1
+        var k: i64 = at + 1
+        while k <= at + count:
+            if buckets[overlaps[k]] + 1 > want:
+                want = buckets[overlaps[k]] + 1
+            k = k + 1
         buckets[i] = want
+        at = at + count + 1
         i = i + 1
     buckets
 
@@ -417,30 +537,39 @@ fn vulkan_font_chain_ids(quads: [FontRenderQuad]) -> [i64]:
     glyphs of a word form one chain, and `vulkan_font_partition_quads` would
     cost one dispatch per glyph of the longest word.
     """
+    # Union-find over the overlap edges, always linking the larger root under
+    # the smaller, so `ids[x] <= x` holds throughout and every root is its
+    # chain's lowest index -- the label the old relabel-on-merge loop produced.
     val n = quads.len().to_i64()
     var ids: [i64] = [0; n]
     var i: i64 = 0
     while i < n:
         ids[i] = i
-        val a = quads[i]
-        val al = a.dst_x.to_i64()
-        val at = a.dst_y.to_i64()
-        val ar = al + a.width.to_i64()
-        val ab = at + a.height.to_i64()
-        var j: i64 = 0
-        while j < i:
-            val b = quads[j]
-            val bl = b.dst_x.to_i64()
-            val bt = b.dst_y.to_i64()
-            if (ids[j] != ids[i] and al < bl + b.width.to_i64() and bl < ar and
-                at < bt + b.height.to_i64() and bt < ab):
-                val keep = if ids[j] < ids[i]: ids[j] else: ids[i]
-                val drop = if ids[j] < ids[i]: ids[i] else: ids[j]
-                var k: i64 = 0
-                while k <= i:
-                    if ids[k] == drop: ids[k] = keep
-                    k = k + 1
-            j = j + 1
+        i = i + 1
+    val overlaps = _vulkan_font_earlier_overlaps(quads)
+    var at: i64 = 0
+    i = 0
+    while i < n:
+        val count = overlaps[at]
+        var k: i64 = at + 1
+        while k <= at + count:
+            var ra = i
+            while ids[ra] != ra:
+                ids[ra] = ids[ids[ra]]
+                ra = ids[ra]
+            var rb = overlaps[k]
+            while ids[rb] != rb:
+                ids[rb] = ids[ids[rb]]
+                rb = ids[rb]
+            if ra < rb: ids[rb] = ra
+            elif rb < ra: ids[ra] = rb
+            k = k + 1
+        at = at + count + 1
+        i = i + 1
+    # Ascending, each parent is already resolved to its root.
+    i = 0
+    while i < n:
+        ids[i] = ids[ids[i]]
         i = i + 1
     ids
 
@@ -2398,7 +2527,7 @@ export vulkan_font_timed_ns
 export vulkan_font_frame_batch_contract
 export VULKAN_FONT_FRAME_GLYPH_CAP, vulkan_font_gpu_resource_bytes_for_params
 export VULKAN_FONT_PACKED_HEADER_WORDS, VULKAN_FONT_PACKED_GLYPH_WORDS
-export VULKAN_FONT_PACKED_MAX_BYTES, VULKAN_FONT_PACKED_POOL_BYTES, VULKAN_FONT_LCD_MAX_COLORS, VULKAN_FONT_LCD_TABLE_WORDS, vulkan_font_packed_params, vulkan_font_packed_params_lcd, vulkan_font_packed_has_lcd_trailer
+export VULKAN_FONT_PACKED_MAX_BYTES, VULKAN_FONT_PACKED_POOL_BYTES, VULKAN_FONT_LCD_MAX_COLORS, VULKAN_FONT_LCD_TABLE_WORDS, vulkan_font_packed_params, vulkan_font_packed_params_lcd, vulkan_font_packed_has_lcd_trailer, vulkan_font_lcd_table_serialization_count
 export vulkan_font_atlas_identity_digest, vulkan_font_count_overlapping_quads
 export vulkan_font_partition_quads, vulkan_font_partition_bucket_count
 export VULKAN_BITMAP_FONT_FIRST_CODE, VULKAN_BITMAP_FONT_LAST_CODE

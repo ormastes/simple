@@ -43,10 +43,6 @@ on:
       - '.github/workflows/t32-tools-build.yml'
   workflow_dispatch:
     inputs:
-      gdb_provider_only:
-        description: Freeze signed native UCRT GDB 18.1 dependencies and private MI2 evidence only
-        default: false
-        type: boolean
       producer_ref:
         description: Branch whose compatible Phase Ladder handoffs may be reused
         default: release/1.0.0
@@ -116,10 +112,10 @@ on:
         default: false
         type: boolean
       tool:
-        description: Select one tool for a focused repair attempt, or the full inventory
+        description: Select one tool, the full inventory, or the signed GDB provider
         default: all
         type: choice
-        options: [all, cmm_lsp, t32_mcp, t32_lsp_mcp, t32_cli, simple_mcp_server, simple_lsp_mcp_server, simple_test_runner, simple_build_runner, serial_mcp, sj, t32_mcp_server, mcpgdb]
+        options: [all, cmm_lsp, t32_mcp, t32_lsp_mcp, t32_cli, simple_mcp_server, simple_lsp_mcp_server, simple_test_runner, simple_build_runner, serial_mcp, sj, t32_mcp_server, mcpgdb, gdb_provider]
       missing_inventory_only:
         description: Build only the distinct readiness wrapper and/or six-entry MCPGDB bundle with explicit dependency pins
         default: false
@@ -154,12 +150,12 @@ permissions:
   actions: read
 
 concurrency:
-  group: ${{ inputs.gdb_provider_only || false }}-${{ github.workflow }}-${{ github.ref }}-${{ inputs.tool || 'all' }}-${{ inputs.cross_only || false }}-${{ inputs.native_gnu_only || false }}-${{ inputs.native_msvc_only || false }}-${{ inputs.codec_probe_only || false }}-${{ inputs.backfill_probe_only || false }}-${{ inputs.ledger_probe_only || false }}-${{ inputs.cache_admission_probe_only || false }}-${{ inputs.capture_native_crash || false }}-${{ inputs.missing_inventory_only || false }}-${{ inputs.coff_probe_only || false }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.tool || 'all' }}-${{ inputs.cross_only || false }}-${{ inputs.native_gnu_only || false }}-${{ inputs.native_msvc_only || false }}-${{ inputs.codec_probe_only || false }}-${{ inputs.backfill_probe_only || false }}-${{ inputs.ledger_probe_only || false }}-${{ inputs.cache_admission_probe_only || false }}-${{ inputs.capture_native_crash || false }}-${{ inputs.missing_inventory_only || false }}-${{ inputs.coff_probe_only || false }}
   cancel-in-progress: true
 
 jobs:
   gdb-provider:
-    if: inputs.gdb_provider_only && !inputs.missing_inventory_only && !inputs.native_msvc_only && !inputs.coff_probe_only
+    if: inputs.tool == 'gdb_provider' && !inputs.missing_inventory_only && !inputs.native_msvc_only && !inputs.coff_probe_only
     name: Signed Windows GNU GDB provider (unadmitted)
     runs-on: windows-2025
     timeout-minutes: 30
@@ -212,7 +208,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   plugin-bundle:
-    if: (!inputs.coff_probe_only) && (!inputs.native_msvc_only) && (!inputs.gdb_provider_only) && (!inputs.missing_inventory_only) && (!inputs.cross_only) && (!inputs.native_gnu_only) && (!inputs.codec_probe_only) && (!inputs.backfill_probe_only) && (!inputs.ledger_probe_only) && (!inputs.cache_admission_probe_only) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
+    if: (!inputs.coff_probe_only) && (!inputs.native_msvc_only) && (inputs.tool != 'gdb_provider') && (!inputs.missing_inventory_only) && (!inputs.cross_only) && (!inputs.native_gnu_only) && (!inputs.codec_probe_only) && (!inputs.backfill_probe_only) && (!inputs.ledger_probe_only) && (!inputs.cache_admission_probe_only) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
     name: CMM LSP plugin bundle
     runs-on: ubuntu-latest
     steps:
@@ -229,7 +225,7 @@ jobs:
           ! grep -q 'examples/' build/release-plugins/cmm-lsp.config.json
           ! grep -q 'src/' build/release-plugins/cmm-lsp.config.json
   tools:
-    if: (inputs.native_msvc_only || inputs.missing_inventory_only || inputs.coff_probe_only || (!inputs.gdb_provider_only && !inputs.backfill_probe_only)) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
+    if: (inputs.native_msvc_only || inputs.missing_inventory_only || inputs.coff_probe_only || (inputs.tool != 'gdb_provider' && !inputs.backfill_probe_only)) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
     name: Phase 4 tools — ${{ matrix.platform }} — ${{ matrix.tool }}
     strategy:
       fail-fast: false
@@ -285,7 +281,7 @@ jobs:
             "$GITHUB_SHA" '${{ matrix.platform }}' > build/phase4-tools/evidence/attempt.sdn
           validate_native_msvc_only_pins() {
             [ "${NATIVE_MSVC_ONLY:-}" = 1 ] || return 0
-            if [ '${{ inputs.native_gnu_only || inputs.cross_only || inputs.gdb_provider_only || inputs.codec_probe_only || inputs.backfill_probe_only || inputs.ledger_probe_only || inputs.cache_admission_probe_only || inputs.capture_native_crash || inputs.missing_inventory_only || inputs.coff_probe_only }}' = true ]; then
+            if [ '${{ inputs.native_gnu_only || inputs.cross_only || inputs.tool == 'gdb_provider' || inputs.codec_probe_only || inputs.backfill_probe_only || inputs.ledger_probe_only || inputs.cache_admission_probe_only || inputs.capture_native_crash || inputs.missing_inventory_only || inputs.coff_probe_only }}' = true ]; then
               echo 'native_msvc_only requires its own native MSVC tool rows' >&2
               return 2
             fi
@@ -299,7 +295,7 @@ jobs:
             fi
           }
           validate_native_msvc_only_pins
-          if [ '${{ inputs.coff_probe_only }}' = true ] && [ '${{ inputs.native_msvc_only || inputs.native_gnu_only || inputs.gdb_provider_only || inputs.missing_inventory_only || inputs.codec_probe_only || inputs.backfill_probe_only || inputs.ledger_probe_only || inputs.cache_admission_probe_only || inputs.capture_native_crash }}' = true ]; then
+          if [ '${{ inputs.coff_probe_only }}' = true ] && [ '${{ inputs.native_msvc_only || inputs.native_gnu_only || inputs.tool == 'gdb_provider' || inputs.missing_inventory_only || inputs.codec_probe_only || inputs.backfill_probe_only || inputs.ledger_probe_only || inputs.cache_admission_probe_only || inputs.capture_native_crash }}' = true ]; then
             echo 'coff_probe_only accepts only its existing native MSVC/cross diagnostic rows' >&2
             exit 2
           fi
@@ -321,7 +317,7 @@ jobs:
           fi
           if [ '${{ inputs.missing_inventory_only }}' = true ]; then
             case '${{ inputs.tool }}' in all|t32_mcp_server|mcpgdb) ;; *) echo 'missing_inventory_only selects all, t32_mcp_server, or mcpgdb' >&2; exit 2 ;; esac
-            if [ '${{ inputs.gdb_provider_only || inputs.cross_only || inputs.codec_probe_only || inputs.backfill_probe_only || inputs.ledger_probe_only || inputs.cache_admission_probe_only || inputs.capture_native_crash || inputs.coff_probe_only }}' = true ]; then
+            if [ '${{ inputs.tool == 'gdb_provider' || inputs.cross_only || inputs.codec_probe_only || inputs.backfill_probe_only || inputs.ledger_probe_only || inputs.cache_admission_probe_only || inputs.capture_native_crash || inputs.coff_probe_only }}' = true ]; then
               echo 'missing_inventory_only requires its own Windows GNU rows' >&2; exit 2
             fi
             test -n "$PIN_RUN" && test -n "$APPROVED_PRODUCER_SHA256"
@@ -956,7 +952,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   raw-backfill:
-    if: inputs.backfill_probe_only && !inputs.gdb_provider_only && !inputs.missing_inventory_only && !inputs.native_msvc_only && !inputs.coff_probe_only
+    if: inputs.backfill_probe_only && inputs.tool != 'gdb_provider' && !inputs.missing_inventory_only && !inputs.native_msvc_only && !inputs.coff_probe_only
     name: Windows GNU raw runtime backfill (unadmitted)
     runs-on: windows-2025
     timeout-minutes: 45

@@ -1,0 +1,7 @@
+# Full-rendering reports credit fixture syntax
+
+The browser-engine Draw-IR oracle from the November 28 sweep compares each typed inventory row with a focused witness and a declaration-free control. Its closure evidence explicitly deferred wiring the shell aggregators. The shell manifest gate still accepted tags and CSS property tokens hidden in comments. The full-rendering report copied the resulting counts into its rendered-feature fields.
+
+On protected commit `56f0bb513fa6fbdb2ff23977f7e6a423f455c3f2`, the manifest checker exited successfully for 55 comment-only scenes and credited 105 HTML tags. The portable contract runs the same checker against genuine fixtures, HTML comments, and text, attribute, and stylesheet-comment decoys. It checks that fixture coverage does not enter the full-rendering report as rendered-feature coverage.
+
+The full-rendering report requires a persisted verdict for each admitted tag or CSS property and value family. The record must bind the typed inventory row, production and test owners, current source, focused witness and control, and observed Draw-IR or readback artifacts. The existing in-process oracle returns an observed, structural, absent, or declined decision. Structural HTML presence can support structural coverage. Rendered-feature credit requires observed production output, and device-specific claims require readback from that device path. The shell has no admitted persisted producer for these records.

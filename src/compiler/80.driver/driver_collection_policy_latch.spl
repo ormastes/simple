@@ -1,0 +1,132 @@
+# Driver latch for config-selected compiler collections (plan P7).
+#
+# One place decides, once per process, which named compiler collection sites
+# leave the builtin Dict. The input is an SDN file with `data_policy.rules`
+# algorithm rows, named by env SIMPLE_COLLECTION_POLICY_SDN. Each known site is
+# resolved through the shared policy chain (source rules -> resolved policy ->
+# adapter decision), and the sites whose decision selects linear, hash or
+# ordered are installed into `collection_site_select_v1`, where the
+# construction sites read them.
+#
+# Default OFF: with the env unset, or a file that selects nothing, no site is
+# installed and every site keeps its builtin Dict.
+# SIMPLE_COLLECTION_POLICY_EXPLAIN=1 prints one decision line per site.
+# An SDN rule selects a site whether or not it says `pin: true`: `pin` only
+# decides which rule wins when two disagree (see data_policy_resolve_rules_v1).
+# Shipped example rules: config/data_policy/compiler_collections_v1.sdn.
+
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use std.nogc_sync_mut.io_runtime.{env_get_nullable, file_read_nullable}
+use std.nogc_sync_mut.src.collections.adaptive_text_set.{adaptive_set_default_profile}
+use compiler.common.data.data_schema_contracts.*
+use compiler.common.data.data_schema_resolver.{data_policy_rules_from_sdn_v1}
+use compiler.common.data.collection_site_select_v1.{collection_site_select_install_v1, collection_site_select_clear_v1, COLLECTION_SITE_DRIVER_PARSED_CLASSIFICATIONS, COLLECTION_SITE_DRIVER_PARSED_OBJECTLESS_PROOFS, COLLECTION_SITE_MIR_EXTERN_FN_SYMBOLS}
+use compiler.semantics.perf_facts.collection_contracts.{CollectionOriginV1, CollectionCreationKind}
+use compiler.semantics.perf.resolved_data_policy.{resolved_collection_token_v1}
+use compiler.semantics.perf.resolved_collection_policy.{resolved_collection_policy_for_site_v1, collection_source_rules_v1}
+use compiler.semantics.perf.collection_policy_adapter.{collection_policy_decide_v1, collection_policy_explain_v1}
+
+
+val COLLECTION_POLICY_OWNER: text = "compiler.collections"
+
+# One compiler collection site the latch knows. `source_algorithm` is the pin
+# written at the declaration; "auto" states no preference.
+pub struct CollectionSiteDeclV1:
+    site: text
+    module_key: text
+    binding_name: text
+    source_algorithm: text
+
+pub struct CollectionSiteChoiceV1:
+    site: text
+    # "" when the site keeps its builtin Dict.
+    token: text
+    explain: text
+
+pub fn collection_policy_known_sites_v1() -> [CollectionSiteDeclV1]:
+    [CollectionSiteDeclV1(site: COLLECTION_SITE_DRIVER_PARSED_CLASSIFICATIONS,
+         module_key: "compiler/80.driver/driver_types.spl", binding_name: "native_parsed_classifications", source_algorithm: "auto"),
+     CollectionSiteDeclV1(site: COLLECTION_SITE_DRIVER_PARSED_OBJECTLESS_PROOFS,
+         module_key: "compiler/80.driver/driver_types.spl", binding_name: "native_parsed_objectless_proofs", source_algorithm: "auto"),
+     CollectionSiteDeclV1(site: COLLECTION_SITE_MIR_EXTERN_FN_SYMBOLS,
+         module_key: "compiler/50.mir/mir_lowering_types.spl", binding_name: "extern_fn_symbols", source_algorithm: "auto")]
+
+fn collection_policy_origin_v1(decl: CollectionSiteDeclV1) -> CollectionOriginV1:
+    CollectionOriginV1(legacy_site_id: decl.site, module_key: decl.module_key, owner_path: decl.module_key,
+        binding_name: decl.binding_name, creation_kind: CollectionCreationKind.Field,
+        token_fingerprint: "", type_fingerprint: "", origin_id: "corigin-v1:" + decl.site)
+
+# Decision for one site against the SDN rules plus the pin written at the site.
+pub fn collection_policy_site_choice_v1(decl: CollectionSiteDeclV1, sdn_rules: [DataPolicyRuleV1]) -> Result<CollectionSiteChoiceV1, text>:
+    var rules = collection_source_rules_v1(decl.site, decl.source_algorithm, decl.module_key, 0, COLLECTION_POLICY_OWNER)?
+    for rule in sdn_rules:
+        rules.push(rule)
+    val policy = resolved_collection_policy_for_site_v1(collection_policy_origin_v1(decl), rules, "next_instance")?
+    val decision = collection_policy_decide_v1(policy, adaptive_set_default_profile())?
+    var token = ""
+    if decision.applied:
+        token = resolved_collection_token_v1(decision.selected)
+    Ok(CollectionSiteChoiceV1(site: decl.site, token: token,
+        explain: "collection-policy: site={decl.site} " + collection_policy_explain_v1(decision)))
+
+# Decisions for `decls` from an SDN source; an empty source decides nothing and
+# is the off identity. Any error rejects the whole file.
+pub fn collection_policy_choices_v1(decls: [CollectionSiteDeclV1], sdn_source: text, sdn_path: text) -> Result<[CollectionSiteChoiceV1], text>:
+    var choices: [CollectionSiteChoiceV1] = []
+    if sdn_source.trim() == "":
+        return Ok(choices)
+    val sdn_rules = match data_policy_rules_from_sdn_v1(sdn_source, sdn_path, COLLECTION_POLICY_OWNER):
+        case Ok(rows): rows
+        case Err(diagnostics):
+            var messages: [text] = []
+            for diagnostic in diagnostics:
+                messages.push(diagnostic.message)
+            return Err(messages.join("; "))
+    for decl in decls:
+        choices.push(collection_policy_site_choice_v1(decl, sdn_rules)?)
+    Ok(choices)
+
+# Install the selected sites; returns how many left the builtin Dict.
+# reason: the Ok value is the plain number of sites selected; explain is a print switch
+# @allow(primitive_api)
+pub fn collection_policy_install_v1(choices: [CollectionSiteChoiceV1], explain: bool) -> Result<i64, text>:
+    var sites: [text] = []
+    var tokens: [text] = []
+    for choice in choices:
+        if explain:
+            eprint(choice.explain)
+        if choice.token != "":
+            sites.push(choice.site)
+            tokens.push(choice.token)
+    collection_site_select_install_v1(sites, tokens)
+
+# Resolve and install from an SDN source. On any error nothing stays selected.
+# reason: the Ok value is the plain number of sites selected; explain is a print switch
+# @allow(primitive_api)
+pub fn collection_policy_apply_v1(sdn_source: text, sdn_path: text, explain: bool) -> Result<i64, text>:
+    collection_site_select_clear_v1()
+    val choices = collection_policy_choices_v1(collection_policy_known_sites_v1(), sdn_source, sdn_path)?
+    collection_policy_install_v1(choices, explain)
+
+# Driver entry: `sdn_path` is the value of SIMPLE_COLLECTION_POLICY_SDN.
+# CompilerDriver.create calls this only when that variable is set, so an unset
+# policy never reaches this module. A rejected config is reported once and
+# leaves every site on its builtin Dict.
+# reason: the Ok value is the plain number of sites selected
+# @allow(primitive_api)
+pub fn driver_collection_policy_latch_v1(sdn_path: text) -> Result<i64, text>:
+    if sdn_path == "":
+        collection_site_select_clear_v1()
+        return Ok(0)
+    val explain = match env_get_nullable("SIMPLE_COLLECTION_POLICY_EXPLAIN"):
+        case Some(flag): flag == "1"
+        case None: false
+    val applied = match file_read_nullable(sdn_path):
+        case Some(source): collection_policy_apply_v1(source, sdn_path, explain)
+        case None: Err("SIMPLE_COLLECTION_POLICY_SDN file not readable: {sdn_path}")
+    match applied:
+        case Ok(_): pass
+        case Err(e):
+            collection_site_select_clear_v1()
+            eprint("collection-policy: config rejected, every site keeps its builtin Dict: {e}")
+    applied

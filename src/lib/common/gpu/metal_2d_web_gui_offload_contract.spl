@@ -1,0 +1,501 @@
+"""Shared SOSIX, artifact, and fallback contract for unified Apple Metal 2D, Web, and GUI GPU offload.
+
+Pure, zero-I/O, zero-SFFI contract shared across Engine2D resident scenes,
+GPU WebScene layout/line-break execution ports, and GUI Column Arena V2
+dirty-span offload. Enforces:
+- SOSIX `ProcessingBinding` / `ProcessingTicket` / `ProcessingObservation` (`PX-07`)
+- `ProcessingBackendTarget.MetalMsl` (`"metal-msl"`) + `"msl"` artifact gate
+- `CpuReference` / `MetalHybrid` / `MetalStrict` admission (strict rejects
+  before slot acquisition)
+- Sealed WebScene schemas (`simple-gpu-web-ports-v1`, `simple-gpu-web-receipt-v1`)
+  and L0-L5 fallback hierarchy
+- Explicit quarantine release safety (`wait_succeeded or existing_command_released_after_wait`)
+"""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.operation_v1.{
+    SosixOperationId,
+    SosixOperationSlot
+}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingBinding,
+    ProcessingObservation,
+    ProcessingTicket,
+    processing_binding_is_valid,
+    processing_bindings_match,
+    processing_observe_owned_slot
+}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.backend_contract.{
+    ProcessingBackendArtifact,
+    ProcessingBackendTarget,
+    ProcessingCompileEvidence,
+    ProcessingDeviceReadbackEvidence,
+    processing_backend_artifact_validate,
+    processing_backend_target_format,
+    processing_backend_target_name
+}
+use std.common.processing.processing_ir.{ProcessingIr}
+use std.common.ui.gpu_web_ports.{
+    GPU_WEB_PORTS_SCHEMA_ID,
+    GPU_WEB_PORTS_SCHEMA_VERSION
+}
+use std.common.ui.gpu_web_receipt_contract.{
+    GPU_FALLBACK_L0_GPU_NATIVE,
+    GPU_FALLBACK_L1_HOST_EFFECT,
+    GPU_FALLBACK_L2_STAGE_SERVICE,
+    GPU_FALLBACK_L3_SUBTREE_COMPAT,
+    GPU_FALLBACK_L4_DOCUMENT_COMPAT,
+    GPU_FALLBACK_L5_DEVICE_RECOVERY,
+    GPU_ROUTE_CPU_SELECTED,
+    GPU_ROUTE_GPU,
+    GPU_ROUTE_GPU_FALLBACK,
+    GPU_WEB_RECEIPT_SCHEMA_ID,
+    GPU_WEB_RECEIPT_SCHEMA_VERSION,
+    gpu_fallback_is_compat_pass,
+    gpu_fallback_is_strict_pass
+}
+
+pub val METAL_OFFLOAD_BACKEND_TARGET_NAME: text = "metal-msl"
+pub val METAL_OFFLOAD_ARTIFACT_FORMAT: text = "msl"
+pub val METAL_OFFLOAD_PORTS_SCHEMA_VERSION: text = GPU_WEB_PORTS_SCHEMA_VERSION
+pub val METAL_OFFLOAD_RECEIPT_SCHEMA_VERSION: text = GPU_WEB_RECEIPT_SCHEMA_VERSION
+pub val METAL_OFFLOAD_TICKET_MISMATCH_REASON: text = "processing-ticket-mismatch"
+pub val METAL_OFFLOAD_PROOF_READBACK_BYTES: i64 = 4
+
+pub val METAL_RESIDENT_2D_KERNEL_ENTRY: text = "resident_scene_checksum"
+pub val METAL_RESIDENT_2D_SEMANTIC_KEY: text = "metal-resident-2d-v1|metal-msl|fnv1a-u32"
+
+pub val METAL_WEB_LAYOUT_KERNEL_ENTRY: text = "web_layout_boxes"
+pub val METAL_WEB_LAYOUT_ABSOLUTE_ENTRY: text = "web_layout_absolute"
+pub val METAL_WEB_LAYOUT_OVERFLOW_ENTRY: text = "web_layout_overflow"
+pub val METAL_WEB_LAYOUT_SEMANTIC_KEY: text = "metal-web-layout-v1|metal-msl|abi-52b-20b-28b"
+
+pub val METAL_WEB_LINE_BREAK_KERNEL_ENTRY: text = "web_line_break_latin"
+pub val METAL_WEB_LINE_BREAK_SEMANTIC_KEY: text = "metal-web-line-break-v1|metal-msl|latin-v1"
+
+pub val METAL_GUI_COLUMN_ARENA_PATCH_ENTRY: text = "gui_column_patch_dirty_spans"
+pub val METAL_GUI_COLUMN_ARENA_KERNEL_ENTRY: text = "gui_column_scene_checksum"
+pub val METAL_GUI_COLUMN_ARENA_SEMANTIC_KEY: text = "metal-gui-column-arena-v2|metal-msl|dirty-span-fnv1a-u32"
+
+pub enum MetalOffloadProfile:
+    CpuReference
+    MetalHybrid
+    MetalStrict
+
+pub enum MetalOffloadDomain:
+    Engine2dResident
+    WebLayout
+    WebLineBreak
+    GuiColumnArena
+
+pub enum MetalPlacementOrigin:
+    Device
+    Host
+    NoDevice
+
+# @allow(primitive_api): SOSIX offload admission record with L0-L5 level, route, and byte budget
+pub struct MetalOffloadAdmission:
+    admitted: bool
+    slot_acquired: bool
+    profile: MetalOffloadProfile
+    domain: MetalOffloadDomain
+    origin: MetalPlacementOrigin
+    fallback_level: u16
+    route: u16
+    device_readback_bytes: i64
+    reason: text
+
+# @allow(primitive_api): PX-07 provider binding state with boolean drain marker
+pub struct MetalOffloadProviderState:
+    active_binding: ProcessingBinding
+    profile: MetalOffloadProfile
+    draining: bool
+
+# @allow(primitive_api): sealed WebScene / Metal offload receipt with L0-L5 routing and proof byte counters
+pub struct MetalOffloadReceipt:
+    ports_schema: text
+    receipt_schema: text
+    backend_target: text
+    profile: MetalOffloadProfile
+    domain: MetalOffloadDomain
+    binding: ProcessingBinding
+    ticket: ProcessingTicket
+    origin: MetalPlacementOrigin
+    fallback_level: u16
+    route: u16
+    upload_bytes: i64
+    commit_copy_bytes: i64
+    proof_readback_bytes: i64
+    framebuffer_readback_bytes: i64
+    checksum_u32: u32
+    oracle_match: bool
+    device_execution_proven: bool
+    reason: text
+
+# @allow(primitive_api): pure profile name formatter returning static label text
+pub fn metal_offload_profile_name(profile: MetalOffloadProfile) -> text:
+    match profile:
+        case MetalOffloadProfile.CpuReference: "cpu_reference"
+        case MetalOffloadProfile.MetalHybrid: "metal_hybrid"
+        case MetalOffloadProfile.MetalStrict: "metal_strict"
+
+# @allow(primitive_api): pure domain name formatter returning static label text
+pub fn metal_offload_domain_name(domain: MetalOffloadDomain) -> text:
+    match domain:
+        case MetalOffloadDomain.Engine2dResident: "engine2d_resident"
+        case MetalOffloadDomain.WebLayout: "web_layout"
+        case MetalOffloadDomain.WebLineBreak: "web_line_break"
+        case MetalOffloadDomain.GuiColumnArena: "gui_column_arena"
+
+# @allow(primitive_api): pure placement-origin formatter returning static label text
+pub fn metal_offload_origin_name(origin: MetalPlacementOrigin) -> text:
+    match origin:
+        case MetalPlacementOrigin.Device: "Device"
+        case MetalPlacementOrigin.Host: "Host"
+        case MetalPlacementOrigin.NoDevice: "NoDevice"
+
+# @allow(primitive_api): SOSIX ProcessingBinding ABI uses integer slot and generation IDs
+pub fn metal_offload_default_binding(session_slot: u32, session_generation: u32, provider_generation: u64) -> ProcessingBinding:
+    ProcessingBinding(
+        session: SosixCapabilityRef(slot: session_slot, generation: session_generation),
+        provider_generation: provider_generation
+    )
+
+# @allow(primitive_api): SOSIX ProcessingTicket ABI uses integer operation slot and generation IDs
+pub fn metal_offload_make_ticket(binding: ProcessingBinding, operation_slot: u32, operation_generation: u32) -> ProcessingTicket:
+    ProcessingTicket(
+        binding: binding,
+        operation: SosixOperationId(slot: operation_slot, generation: operation_generation),
+        api_id: SOSIX_ID_PROCESSING_EXECUTE
+    )
+
+fn _normalize_hybrid_fallback_level(level: u16, device_available: bool) -> u16:
+    if level < GPU_FALLBACK_L1_HOST_EFFECT:
+        return GPU_FALLBACK_L2_STAGE_SERVICE
+    val max_level = if device_available: GPU_FALLBACK_L3_SUBTREE_COMPAT else: GPU_FALLBACK_L4_DOCUMENT_COMPAT
+    if level > max_level:
+        return max_level
+    level
+
+# @allow(primitive_api): profile admission takes device/fallback policy booleans and L0-L5 level hint
+pub fn metal_offload_admit(
+    binding: ProcessingBinding,
+    profile: MetalOffloadProfile,
+    domain: MetalOffloadDomain,
+    device_available: bool,
+    work_supported: bool,
+    host_fallback_requested: bool,
+    fallback_level_hint: u16,
+    reason_hint: text
+) -> MetalOffloadAdmission:
+    """Admit or reject Metal offload under SOSIX binding and profile policy.
+
+    - `CpuReference`: always runs on host with 0 device readback bytes and no
+      device slot acquired.
+    - `MetalHybrid`: runs device-eligible work on Device (`slot_acquired=true`),
+      or admits explicit host fallback (`Host` or `NoDevice`,
+      `device_readback_bytes=0`, L1..L4) while preserving device slots for
+      eligible peers.
+    - `MetalStrict`: rejects host-only, unsupported, or device-absent work at
+      prepare time BEFORE acquiring any arena or operation slot
+      (`slot_acquired=false`).
+    """
+    if not processing_binding_is_valid(binding):
+        return MetalOffloadAdmission(
+            admitted: false,
+            slot_acquired: false,
+            profile: profile,
+            domain: domain,
+            origin: MetalPlacementOrigin.NoDevice,
+            fallback_level: GPU_FALLBACK_L5_DEVICE_RECOVERY,
+            route: GPU_ROUTE_GPU_FALLBACK,
+            device_readback_bytes: 0,
+            reason: "invalid-processing-binding"
+        )
+    match profile:
+        case MetalOffloadProfile.CpuReference:
+            val origin = if device_available: MetalPlacementOrigin.Host else: MetalPlacementOrigin.NoDevice
+            val reason = if reason_hint != "": reason_hint else: "cpu-reference-selected"
+            return MetalOffloadAdmission(
+                admitted: true,
+                slot_acquired: false,
+                profile: profile,
+                domain: domain,
+                origin: origin,
+                fallback_level: GPU_FALLBACK_L0_GPU_NATIVE,
+                route: GPU_ROUTE_CPU_SELECTED,
+                device_readback_bytes: 0,
+                reason: reason
+            )
+        case MetalOffloadProfile.MetalStrict:
+            if not device_available:
+                val reason = if reason_hint != "": reason_hint else: "strict-metal-device-unavailable"
+                return MetalOffloadAdmission(
+                    admitted: false,
+                    slot_acquired: false,
+                    profile: profile,
+                    domain: domain,
+                    origin: MetalPlacementOrigin.NoDevice,
+                    fallback_level: GPU_FALLBACK_L4_DOCUMENT_COMPAT,
+                    route: GPU_ROUTE_GPU_FALLBACK,
+                    device_readback_bytes: 0,
+                    reason: reason
+                )
+            if host_fallback_requested or not work_supported:
+                val reason = if reason_hint != "": reason_hint else: "strict-metal-unsupported-or-host-only"
+                return MetalOffloadAdmission(
+                    admitted: false,
+                    slot_acquired: false,
+                    profile: profile,
+                    domain: domain,
+                    origin: MetalPlacementOrigin.NoDevice,
+                    fallback_level: GPU_FALLBACK_L4_DOCUMENT_COMPAT,
+                    route: GPU_ROUTE_GPU_FALLBACK,
+                    device_readback_bytes: 0,
+                    reason: reason
+                )
+            return MetalOffloadAdmission(
+                admitted: true,
+                slot_acquired: true,
+                profile: profile,
+                domain: domain,
+                origin: MetalPlacementOrigin.Device,
+                fallback_level: GPU_FALLBACK_L0_GPU_NATIVE,
+                route: GPU_ROUTE_GPU,
+                device_readback_bytes: 0,
+                reason: "ok"
+            )
+        case MetalOffloadProfile.MetalHybrid:
+            if device_available and work_supported and not host_fallback_requested:
+                return MetalOffloadAdmission(
+                    admitted: true,
+                    slot_acquired: true,
+                    profile: profile,
+                    domain: domain,
+                    origin: MetalPlacementOrigin.Device,
+                    fallback_level: GPU_FALLBACK_L0_GPU_NATIVE,
+                    route: GPU_ROUTE_GPU,
+                    device_readback_bytes: 0,
+                    reason: "ok"
+                )
+            val origin = if device_available: MetalPlacementOrigin.Host else: MetalPlacementOrigin.NoDevice
+            val level = if not device_available:
+                GPU_FALLBACK_L4_DOCUMENT_COMPAT
+            else:
+                _normalize_hybrid_fallback_level(fallback_level_hint, true)
+            val reason = if reason_hint != "":
+                reason_hint
+            elif not device_available:
+                "hybrid-metal-no-device-host-fallback"
+            elif host_fallback_requested:
+                "hybrid-metal-explicit-host-fallback"
+            else:
+                "hybrid-metal-unsupported-work-host-fallback"
+            return MetalOffloadAdmission(
+                admitted: true,
+                slot_acquired: false,
+                profile: profile,
+                domain: domain,
+                origin: origin,
+                fallback_level: level,
+                route: GPU_ROUTE_GPU_FALLBACK,
+                device_readback_bytes: 0,
+                reason: reason
+            )
+
+# @allow(primitive_api): MetalMsl artifact constructor carries MSL source, entry point, and semantic_key text ABI
+pub fn metal_offload_artifact(entry_point: text, source: text, semantic_key: text) -> ProcessingBackendArtifact:
+    ProcessingBackendArtifact(
+        target: ProcessingBackendTarget.MetalMsl,
+        format: METAL_OFFLOAD_ARTIFACT_FORMAT,
+        entry_point: entry_point,
+        source: source,
+        binary: [],
+        semantic_key: semantic_key,
+        valid: true,
+        reason: "ok"
+    )
+
+# @allow(primitive_api): IR artifact validator returning diagnostic reason text
+pub fn metal_offload_validate_ir_artifact(ir: ProcessingIr, artifact: ProcessingBackendArtifact) -> text:
+    val is_metal = match artifact.target:
+        case ProcessingBackendTarget.MetalMsl: true
+        case _: false
+    if not is_metal:
+        return "artifact-target-not-metal-msl"
+    if artifact.format != processing_backend_target_format(ProcessingBackendTarget.MetalMsl):
+        return "artifact-format-mismatch"
+    if artifact.entry_point == "" or artifact.source == "":
+        return "artifact-payload-missing"
+    processing_backend_artifact_validate(ir, artifact)
+
+# @allow(primitive_api): kernel artifact gate checking entry_point and expected_semantic_key text ABI
+pub fn metal_offload_validate_kernel_artifact(
+    artifact: ProcessingBackendArtifact,
+    expected_entry_point: text,
+    expected_semantic_key: text
+) -> text:
+    """Fail-closed validation of a MetalMsl artifact before metal_sffi_compile_shader.
+
+    Never substitutes or regenerates shaders on mismatch.
+    """
+    val is_metal = match artifact.target:
+        case ProcessingBackendTarget.MetalMsl: true
+        case _: false
+    if not is_metal:
+        return "artifact-target-not-metal-msl"
+    if not artifact.valid or artifact.reason != "ok":
+        return if artifact.reason == "": "artifact-invalid" else: artifact.reason
+    if artifact.format != METAL_OFFLOAD_ARTIFACT_FORMAT:
+        return "artifact-format-mismatch"
+    if artifact.entry_point == "" or artifact.source == "":
+        return "artifact-payload-missing"
+    if expected_entry_point != "" and artifact.entry_point != expected_entry_point:
+        return "artifact-entry-point-mismatch"
+    if artifact.semantic_key == "" or artifact.semantic_key != expected_semantic_key:
+        return "artifact-semantic-key-mismatch"
+    "ok"
+
+# @allow(primitive_api): ProcessingCompileEvidence contract carries boolean gate results
+pub fn metal_offload_compile_evidence(
+    artifact_valid: bool,
+    compiler_succeeded: bool,
+    validator_succeeded: bool,
+    reason: text
+) -> ProcessingCompileEvidence:
+    ProcessingCompileEvidence(
+        target: ProcessingBackendTarget.MetalMsl,
+        artifact_valid: artifact_valid,
+        compiler_succeeded: compiler_succeeded,
+        validator_succeeded: validator_succeeded,
+        compiler_identity: "apple-metal-msl",
+        validator_identity: "metal-offload-contract-v1",
+        reason: reason
+    )
+
+# @allow(primitive_api): ProcessingDeviceReadbackEvidence contract carries device handle and proof words
+pub fn metal_offload_readback_evidence(
+    submitted: bool,
+    device_origin: bool,
+    oracle_match: bool,
+    device_identity: i64,
+    values: [u32],
+    reason: text
+) -> ProcessingDeviceReadbackEvidence:
+    ProcessingDeviceReadbackEvidence(
+        target: ProcessingBackendTarget.MetalMsl,
+        submitted: submitted,
+        device_origin: device_origin,
+        oracle_match: oracle_match,
+        device_identity: device_identity,
+        values: values,
+        reason: reason
+    )
+
+# @allow(primitive_api): PX-07 profile switch contract accepts MetalOffloadProfile and ProcessingBinding
+pub fn metal_offload_switch_profile(
+    state: MetalOffloadProviderState,
+    next_profile: MetalOffloadProfile,
+    next_binding: ProcessingBinding
+) -> Result<MetalOffloadProviderState, text>:
+    """PX-07 profile switch: establishes a new provider_generation for future tickets."""
+    if not processing_binding_is_valid(next_binding):
+        return Err("invalid-processing-binding")
+    if next_binding.provider_generation <= state.active_binding.provider_generation:
+        return Err("provider-generation-must-advance")
+    Ok(MetalOffloadProviderState(
+        active_binding: next_binding,
+        profile: next_profile,
+        draining: false
+    ))
+
+# @allow(primitive_api): SOSIX slot observation ABI requires slot ordinal and acceptance-known flag
+pub fn metal_offload_observe_ticket(
+    ticket: ProcessingTicket,
+    active_binding: ProcessingBinding,
+    slot_index: u32,
+    slot: SosixOperationSlot,
+    acceptance_known: bool
+) -> Result<ProcessingObservation, text>:
+    """Validate ticket against active binding; rejects stale provider_generation as processing-ticket-mismatch."""
+    if not processing_bindings_match(ticket.binding, active_binding):
+        return Err(METAL_OFFLOAD_TICKET_MISMATCH_REASON)
+    processing_observe_owned_slot(ticket, active_binding, slot_index, slot, acceptance_known)
+
+# @allow(primitive_api): pure boolean predicate mirroring quarantine wait/registry proof
+pub fn metal_offload_quarantine_release_safe(
+    wait_succeeded: bool,
+    existing_command_released_after_wait: bool
+) -> bool:
+    """Buffer retirement gate mirroring metal_sffi_quarantine_release_proven."""
+    wait_succeeded or existing_command_released_after_wait
+
+# @allow(primitive_api): MetalOffloadReceipt constructor with explicit L0-L5 routing and proof counters
+pub fn metal_offload_receipt_new(
+    profile: MetalOffloadProfile,
+    domain: MetalOffloadDomain,
+    binding: ProcessingBinding,
+    ticket: ProcessingTicket,
+    origin: MetalPlacementOrigin,
+    fallback_level: u16,
+    route: u16,
+    upload_bytes: i64,
+    commit_copy_bytes: i64,
+    proof_readback_bytes: i64,
+    checksum_u32: u32,
+    oracle_match: bool,
+    device_execution_proven: bool,
+    reason: text
+) -> MetalOffloadReceipt:
+    MetalOffloadReceipt(
+        ports_schema: GPU_WEB_PORTS_SCHEMA_VERSION,
+        receipt_schema: GPU_WEB_RECEIPT_SCHEMA_VERSION,
+        backend_target: processing_backend_target_name(ProcessingBackendTarget.MetalMsl),
+        profile: profile,
+        domain: domain,
+        binding: binding,
+        ticket: ticket,
+        origin: origin,
+        fallback_level: fallback_level,
+        route: route,
+        upload_bytes: upload_bytes,
+        commit_copy_bytes: commit_copy_bytes,
+        proof_readback_bytes: proof_readback_bytes,
+        framebuffer_readback_bytes: 0,
+        checksum_u32: checksum_u32,
+        oracle_match: oracle_match,
+        device_execution_proven: device_execution_proven,
+        reason: reason
+    )
+
+# @allow(primitive_api): FNV-1a u32 digest over packed u32 GPU scene words
+pub fn metal_fnv1a_u32(words: [u32]) -> u32:
+    """Shared FNV-1a 32-bit digest over u32 words matching the MSL proof kernels."""
+    var checksum: u64 = 2166136261u64
+    for word in words:
+        checksum = ((checksum ^ (word as u64)) * 16777619u64) & 0xFFFFFFFFu64
+    checksum as u32
+
+# @allow(primitive_api): boolean receipt predicate for strict Metal offload verification
+pub fn metal_offload_receipt_strict_ok(receipt: MetalOffloadReceipt) -> bool:
+    val is_device = match receipt.origin:
+        case MetalPlacementOrigin.Device: true
+        case _: false
+    (receipt.ports_schema == GPU_WEB_PORTS_SCHEMA_VERSION and
+        receipt.receipt_schema == GPU_WEB_RECEIPT_SCHEMA_VERSION and
+        receipt.backend_target == METAL_OFFLOAD_BACKEND_TARGET_NAME and
+        receipt.route == GPU_ROUTE_GPU and
+        is_device and
+        receipt.device_execution_proven and
+        receipt.framebuffer_readback_bytes == 0 and
+        gpu_fallback_is_strict_pass(receipt.fallback_level) and
+        receipt.oracle_match)
+
+# @allow(primitive_api): boolean receipt predicate for compatible Metal offload verification
+pub fn metal_offload_receipt_compat_ok(receipt: MetalOffloadReceipt) -> bool:
+    (receipt.ports_schema == GPU_WEB_PORTS_SCHEMA_VERSION and
+        receipt.receipt_schema == GPU_WEB_RECEIPT_SCHEMA_VERSION and
+        receipt.backend_target == METAL_OFFLOAD_BACKEND_TARGET_NAME and
+        receipt.framebuffer_readback_bytes == 0 and
+        gpu_fallback_is_compat_pass(receipt.fallback_level))

@@ -14333,6 +14333,11 @@ RuntimeValue rt_mmio_write_u16(RuntimeValue a, RuntimeValue v) { return rt_mmio_
 RuntimeValue rt_mmio_write_u32(RuntimeValue a, RuntimeValue v) { return rt_mmio_write_u32_real(a, v); }
 RuntimeValue rt_mmio_write_u64(RuntimeValue a, RuntimeValue v) { return rt_mmio_write_u64_real(a, v); }
 
+RuntimeValue rt_volatile_read_u8(RuntimeValue addr)
+{
+    return (RuntimeValue)(uint64_t)*(volatile uint8_t *)(uintptr_t)(uint64_t)addr;
+}
+
 RuntimeValue rt_mem_read_u32_boxed(RuntimeValue addr)
 {
     uint32_t value = *(volatile uint32_t *)(uintptr_t)(uint64_t)addr;

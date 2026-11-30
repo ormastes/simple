@@ -1,19 +1,29 @@
 # Stateful browser coordinator that delegates layout work to the shared framework.
 
+use std.common.gpu.metal_2d_web_gui_offload_contract.{
+    MetalOffloadProfile,
+    metal_offload_default_binding
+}
+use std.common.structural.execution.contracts.{
+    ExecutionProfile,
+    STRUCTURAL_EXECUTION_CONTRACT_VERSION,
+    StageReceipt
+}
 use std.common.structural.layout.{
+    LAYOUT_CONTRACT_VERSION,
+    LayoutExecutionProof,
     LayoutMapping,
     LayoutExecutionPort,
     LayoutSnapshot,
-    layout_input,
     layout_execution_port_oracle_with_artifacts,
     layout_oracle_artifacts,
-    layout_run_full,
     layout_run_full_with_ports,
     layout_run_incremental_with_ports,
     layout_text_measure_port_unavailable,
     layout_text_measure_port_resolved,
     hit_region_of_mapping
 }
+use std.common.structural.mapping.contracts.{mapping_graph}
 use std.gc_async_mut.gpu.browser_engine.gpu_web.layout.adapter.{
     web_layout_framework_input,
     web_layout_validate_snapshot
@@ -22,33 +32,145 @@ use std.gc_async_mut.gpu.browser_engine.gpu_web.layout.contracts.*
 use std.gc_async_mut.gpu.browser_engine.gpu_web.layout.cuda_execution_port.{
     web_cuda_layout_execution_port
 }
+use std.gc_async_mut.gpu.browser_engine.gpu_web.layout.metal_execution_port.{
+    web_metal_layout_default_artifact,
+    web_metal_layout_execution_port,
+    web_metal_layout_execution_port_with_profile
+}
 use std.gc_async_mut.gpu.browser_engine.gpu_web.text.cuda_line_break.{
     web_cuda_line_break
 }
+use std.gc_async_mut.gpu.browser_engine.gpu_web.text.metal_line_break.{
+    web_metal_line_break,
+    web_metal_line_break_default_artifact,
+    web_metal_line_break_for_profile
+}
+use std.gc_async_mut.gpu.device.{GpuBackend, detect_backends}
+use std.gc_async_mut.gpu.engine2d.metal_resident_2d.{engine2d_metal_is_available}
+use std.gc_async_mut.gpu.engine2d_host_io.{platform_name}
 
-val WEB_LAYOUT_MAX_EPOCH: i64 = 9223372036854775807
+pub val WEB_LAYOUT_MAX_EPOCH: i64 = 9223372036854775807
 
-struct WebLayoutManagerStep:
+pub struct WebLayoutManagerStep:
     manager: WebLayoutManager
     result: WebLayoutRunResult
 
+fn _web_layout_has_text_nodes(snapshot: WebLayoutSnapshot) -> bool:
+    for node in snapshot.nodes:
+        if node.tag == "#text":
+            return true
+    false
+
+fn _web_layout_cuda_detected() -> bool:
+    for backend in detect_backends():
+        match backend:
+            case GpuBackend.Cuda: return true
+            case _: ()
+    false
+
+# @allow(primitive_api): boolean Metal execution routing predicate for WebLayoutSnapshot
+pub fn web_layout_manager_should_use_metal(snapshot: WebLayoutSnapshot) -> bool:
+    if snapshot.execution.mode == "metal":
+        return true
+    (snapshot.execution.mode == "hybrid_vector_gpu" and
+        platform_name() == "macos" and
+        engine2d_metal_is_available() and
+        not _web_layout_cuda_detected())
+
+fn _web_layout_normalize_metal_snapshot(snapshot: WebLayoutSnapshot) -> WebLayoutSnapshot:
+    if snapshot.execution.mode != "metal":
+        return snapshot
+    val ex = snapshot.execution
+    val fw_exec = ExecutionProfile(
+        contract_version: ex.contract_version,
+        mode: "hybrid_vector_gpu",
+        cpu_us: ex.cpu_us,
+        gpu_kernel_us: ex.gpu_kernel_us,
+        scheduling_us: ex.scheduling_us,
+        host_to_device_bytes: ex.host_to_device_bytes,
+        device_to_host_bytes: ex.device_to_host_bytes,
+        synchronization_points: ex.synchronization_points,
+        transfer_us_per_kib: ex.transfer_us_per_kib,
+        sync_us: ex.sync_us
+    )
+    WebLayoutSnapshot(
+        contract_version: snapshot.contract_version,
+        generation: snapshot.generation,
+        viewport_fingerprint: snapshot.viewport_fingerprint,
+        nodes: snapshot.nodes,
+        text_requests: snapshot.text_requests,
+        text_results: snapshot.text_results,
+        viewport_width: snapshot.viewport_width,
+        viewport_height: snapshot.viewport_height,
+        grid_tracks: snapshot.grid_tracks,
+        retained_boxes: snapshot.retained_boxes,
+        retained_fragments: snapshot.retained_fragments,
+        retained_line_boxes: snapshot.retained_line_boxes,
+        retained_overflows: snapshot.retained_overflows,
+        oracle_boxes: snapshot.oracle_boxes,
+        oracle_fragments: snapshot.oracle_fragments,
+        oracle_line_boxes: snapshot.oracle_line_boxes,
+        oracle_overflows: snapshot.oracle_overflows,
+        dependencies: snapshot.dependencies,
+        execution: fw_exec,
+        fixed_point_cap: snapshot.fixed_point_cap
+    )
+
 fn _web_layout_empty_layout(snapshot: WebLayoutSnapshot) -> LayoutSnapshot:
-    layout_run_full(
-        layout_input(
-            [],
-            [],
-            [],
-            snapshot.execution,
-            snapshot.fixed_point_cap,
-            0,
-            0,
-            [],
-            [],
-            layout_oracle_artifacts([], [], []),
-            [],
-            layout_oracle_artifacts([], [], [])
-        ),
-        layout_text_measure_port_unavailable()
+    val empty_proof = LayoutExecutionProof(
+        candidate_backend: snapshot.execution.mode,
+        executed_backend: "serial_cpu",
+        executed: false,
+        submitted: false,
+        synchronized: false,
+        device_readback: false,
+        oracle_verified: false,
+        reason: "layout-not-run"
+    )
+    val empty_receipt = StageReceipt(
+        contract_version: STRUCTURAL_EXECUTION_CONTRACT_VERSION,
+        stage: "layout",
+        candidate_backend: snapshot.execution.mode,
+        backend: "serial_cpu",
+        mode: "full",
+        input_hash: "",
+        output_hash: "",
+        item_count_in: 0,
+        item_count_out: 0,
+        bytes_read: 0,
+        bytes_written: 0,
+        fallback_count: 0,
+        fallback_reason: "",
+        malformed_count: 0,
+        overflow_flags: 0,
+        elapsed_us: 0,
+        deterministic_hash: "",
+        visited_island_ids: [],
+        converged: false,
+        iterations: 0,
+        cpu_us: 0,
+        gpu_us: 0,
+        submitted: false,
+        synchronized: false,
+        device_readback: false,
+        oracle_verified: false
+    )
+    LayoutSnapshot(
+        contract_version: LAYOUT_CONTRACT_VERSION,
+        boxes: [],
+        fragments: [],
+        line_boxes: [],
+        overflows: [],
+        islands: [],
+        waves: [],
+        visited_island_ids: [],
+        mappings: [],
+        mapping_graph: mapping_graph([]),
+        island_costs: [],
+        execution_proof: empty_proof,
+        receipt: empty_receipt,
+        fault: "",
+        backend: "serial_cpu"
     )
 
 fn _web_layout_fault_step(
@@ -112,7 +234,8 @@ fn _web_layout_run(
     frontier: WebLayoutFrontier,
     incremental: bool,
     cpu_port: LayoutExecutionPort,
-    gpu_port: LayoutExecutionPort
+    gpu_port: LayoutExecutionPort,
+    use_metal_line_break: bool = false
 ) -> WebLayoutManagerStep:
     val unavailable_lb = web_gpu_line_break_proof_unavailable("layout-not-run")
     if snapshot.generation != manager.generation:
@@ -125,8 +248,23 @@ fn _web_layout_run(
     if manager.epoch == WEB_LAYOUT_MAX_EPOCH:
         return _web_layout_fault_step(manager, snapshot, false, "epoch-exhausted", unavailable_lb)
 
-    val input = web_layout_framework_input(snapshot, frontier)
-    val gpu_line_break = web_cuda_line_break(snapshot)
+    val fw_snapshot = if use_metal_line_break or web_layout_manager_should_use_metal(snapshot):
+        _web_layout_normalize_metal_snapshot(snapshot)
+    else:
+        snapshot
+    val input = web_layout_framework_input(fw_snapshot, frontier)
+    val gpu_line_break = if use_metal_line_break or web_layout_manager_should_use_metal(snapshot):
+        if snapshot.execution.mode == "metal":
+            web_metal_line_break_for_profile(
+                snapshot,
+                MetalOffloadProfile.MetalStrict,
+                metal_offload_default_binding(1u32, 1u32, 1u64),
+                web_metal_line_break_default_artifact()
+            ).proof
+        else:
+            web_metal_line_break(snapshot)
+    else:
+        web_cuda_line_break(snapshot)
     val text_port = layout_text_measure_port_resolved(snapshot.text_results)
     val layout = if incremental:
         layout_run_incremental_with_ports(
@@ -138,6 +276,18 @@ fn _web_layout_run(
         return _web_layout_fault_step(
             manager, snapshot, false, layout.fault, gpu_line_break
         )
+    if snapshot.execution.mode == "metal":
+        if _web_layout_has_text_nodes(snapshot) and (gpu_line_break.reason != "" or not gpu_line_break.oracle_verified):
+            val lb_fault = if gpu_line_break.reason != "": gpu_line_break.reason else: "strict-metal-line-break-failed"
+            return _web_layout_fault_step(manager, snapshot, false, lb_fault, gpu_line_break)
+        if layout.backend != "hybrid_vector_gpu":
+            val strict_fault = if layout.receipt.fallback_reason != "":
+                layout.receipt.fallback_reason
+            elif layout.execution_proof.reason != "":
+                layout.execution_proof.reason
+            else:
+                "strict-metal-layout-fallback"
+            return _web_layout_fault_step(manager, snapshot, false, strict_fault, gpu_line_break)
 
     val next_epoch = manager.epoch + 1
     val next_manager = WebLayoutManager(generation: manager.generation, epoch: next_epoch)
@@ -155,56 +305,104 @@ fn _web_layout_run(
         )
     )
 
-fn web_layout_run_full(
+fn _web_layout_default_cpu_port(snapshot: WebLayoutSnapshot) -> LayoutExecutionPort:
+    layout_execution_port_oracle_with_artifacts(
+        snapshot.oracle_boxes,
+        layout_oracle_artifacts(
+            snapshot.oracle_fragments,
+            snapshot.oracle_line_boxes,
+            snapshot.oracle_overflows
+        )
+    )
+
+fn _web_layout_metal_port_for(snapshot: WebLayoutSnapshot) -> LayoutExecutionPort:
+    if snapshot.execution.mode == "metal":
+        return web_metal_layout_execution_port_with_profile(
+            snapshot.oracle_boxes,
+            MetalOffloadProfile.MetalStrict,
+            metal_offload_default_binding(1u32, 1u32, 1u64),
+            web_metal_layout_default_artifact()
+        )
+    web_metal_layout_execution_port(snapshot.oracle_boxes)
+
+# @allow(primitive_api): WebLayoutManager full-frame dispatch over text-mode snapshot and ports
+pub fn web_layout_run_full(
+    manager: WebLayoutManager,
+    snapshot: WebLayoutSnapshot,
+    frontier: WebLayoutFrontier
+) -> WebLayoutManagerStep:
+    if web_layout_manager_should_use_metal(snapshot):
+        return _web_layout_run(
+            manager, snapshot, frontier, false,
+            _web_layout_default_cpu_port(snapshot),
+            _web_layout_metal_port_for(snapshot),
+            true
+        )
+    _web_layout_run(
+        manager, snapshot, frontier, false,
+        _web_layout_default_cpu_port(snapshot),
+        web_cuda_layout_execution_port(snapshot.oracle_boxes),
+        false
+    )
+
+# @allow(primitive_api): WebLayoutManager incremental dispatch over text-mode snapshot and ports
+pub fn web_layout_run_incremental(
+    manager: WebLayoutManager,
+    snapshot: WebLayoutSnapshot,
+    frontier: WebLayoutFrontier
+) -> WebLayoutManagerStep:
+    if web_layout_manager_should_use_metal(snapshot):
+        return _web_layout_run(
+            manager, snapshot, frontier, true,
+            _web_layout_default_cpu_port(snapshot),
+            _web_layout_metal_port_for(snapshot),
+            true
+        )
+    _web_layout_run(
+        manager, snapshot, frontier, true,
+        _web_layout_default_cpu_port(snapshot),
+        web_cuda_layout_execution_port(snapshot.oracle_boxes),
+        false
+    )
+
+# @allow(primitive_api): explicit Metal full-frame dispatch returning WebLayoutManagerStep
+pub fn web_layout_run_full_metal(
     manager: WebLayoutManager,
     snapshot: WebLayoutSnapshot,
     frontier: WebLayoutFrontier
 ) -> WebLayoutManagerStep:
     _web_layout_run(
         manager, snapshot, frontier, false,
-        layout_execution_port_oracle_with_artifacts(
-            snapshot.oracle_boxes,
-            layout_oracle_artifacts(
-                snapshot.oracle_fragments,
-                snapshot.oracle_line_boxes,
-                snapshot.oracle_overflows
-            )
-        ),
-        web_cuda_layout_execution_port(snapshot.oracle_boxes)
+        _web_layout_default_cpu_port(snapshot),
+        _web_layout_metal_port_for(snapshot),
+        true
     )
 
-fn web_layout_run_incremental(
+# @allow(primitive_api): explicit Metal incremental dispatch returning WebLayoutManagerStep
+pub fn web_layout_run_incremental_metal(
     manager: WebLayoutManager,
     snapshot: WebLayoutSnapshot,
     frontier: WebLayoutFrontier
 ) -> WebLayoutManagerStep:
     _web_layout_run(
         manager, snapshot, frontier, true,
-        layout_execution_port_oracle_with_artifacts(
-            snapshot.oracle_boxes,
-            layout_oracle_artifacts(
-                snapshot.oracle_fragments,
-                snapshot.oracle_line_boxes,
-                snapshot.oracle_overflows
-            )
-        ),
-        web_cuda_layout_execution_port(snapshot.oracle_boxes)
+        _web_layout_default_cpu_port(snapshot),
+        _web_layout_metal_port_for(snapshot),
+        true
     )
 
-fn web_layout_manager_run_full_with_ports(
+# @allow(primitive_api): custom-port full-frame WebLayoutManager dispatch returning WebLayoutManagerStep
+pub fn web_layout_manager_run_full_with_ports(
     manager: WebLayoutManager, snapshot: WebLayoutSnapshot,
     frontier: WebLayoutFrontier, cpu_port: LayoutExecutionPort,
     gpu_port: LayoutExecutionPort
 ) -> WebLayoutManagerStep:
     _web_layout_run(manager, snapshot, frontier, false, cpu_port, gpu_port)
 
-fn web_layout_manager_run_incremental_with_ports(
+# @allow(primitive_api): custom-port incremental WebLayoutManager dispatch returning WebLayoutManagerStep
+pub fn web_layout_manager_run_incremental_with_ports(
     manager: WebLayoutManager, snapshot: WebLayoutSnapshot,
     frontier: WebLayoutFrontier, cpu_port: LayoutExecutionPort,
     gpu_port: LayoutExecutionPort
 ) -> WebLayoutManagerStep:
     _web_layout_run(manager, snapshot, frontier, true, cpu_port, gpu_port)
-
-export WEB_LAYOUT_MAX_EPOCH, WebLayoutManagerStep
-export web_layout_run_full, web_layout_run_incremental
-export web_layout_manager_run_full_with_ports, web_layout_manager_run_incremental_with_ports

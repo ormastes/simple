@@ -1,0 +1,76 @@
+# The pure-Simple HIR interpreter (engine behind the native CLI `run`) must
+# keep the meaning of `x = x + y` when `y` is not a literal. The frontend's
+# collection desugar (Pattern B) has no types, so it rewrites that statement
+# into a compiler-generated `x.<merge>(y)` call; the interpreter must apply
+# `+` to whatever `x` holds and store the result back into the same place --
+# a variable, a field or an index -- exactly as MIR does for native builds.
+#
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/10.frontend/desugar/collection_desugar.spl
+#
+# doc/08_tracking/bug/hir_interp_desugared_merge_unresolved_2026-12-01.md
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn dm_run(src: text) -> text:
+    val module = parse_full_frontend(src, "dm_main.spl", "dm_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("dm_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "string:" + s
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+describe "HIR interpreter: x = x + <identifier> keeps the meaning of +":
+    it "adds an i64 identifier to an i64 variable":
+        expect(dm_run("fn main() -> i64:\n    var u = 0\n    val k = 2\n    u = u + k\n    u\n")).to_equal("int:2")
+
+    it "accumulates an i64 loop variable":
+        expect(dm_run("fn main() -> i64:\n    var s = 0\n    for i in 0..5:\n        s = s + i\n    s\n")).to_equal("int:10")
+
+    it "adds an f64 identifier to an f64 variable":
+        expect(dm_run("fn main() -> i64:\n    var f = 1.5\n    val g = 2.25\n    f = f + g\n    i64(f * 4.0)\n")).to_equal("int:15")
+
+    it "widens an i64 variable plus an f64 identifier to f64":
+        expect(dm_run("fn main() -> i64:\n    var f = 1\n    val g = 0.5\n    f = f + g\n    i64(f * 2.0)\n")).to_equal("int:3")
+
+    it "concatenates a text identifier onto a text variable":
+        expect(dm_run("fn main() -> text:\n    var s = \"ab\"\n    val t = \"cd\"\n    s = s + t\n    s\n")).to_equal("string:abcd")
+
+    it "concatenates a call result onto a text variable":
+        expect(dm_run("fn main() -> text:\n    var s = \"x\"\n    val t = \"hello\"\n    s = s + t.substring(1, 3)\n    s\n")).to_equal("string:xel")
+
+    it "still merges an array identifier into an array variable":
+        expect(dm_run("fn main() -> i64:\n    var xs = [1, 2]\n    val ys = [3, 4]\n    xs = xs + ys\n    xs.len() * 10 + xs[3]\n")).to_equal("int:44")
+
+    it "stores the sum back into a class field":
+        expect(dm_run("class Acc:\n    n: i64\n\nfn main() -> i64:\n    var c = Acc(n: 1)\n    val k = 4\n    c.n = c.n + k\n    c.n\n")).to_equal("int:5")
+
+    it "stores the sum back into an array element":
+        expect(dm_run("fn main() -> i64:\n    var xs = [1, 2, 3]\n    val k = 10\n    xs[1] = xs[1] + k\n    xs[1]\n")).to_equal("int:12")
+
+    it "stores the sum back into an array element indexed by a variable":
+        expect(dm_run("fn main() -> i64:\n    var xs = [1, 2, 3]\n    val i = 2\n    val k = 10\n    xs[i] = xs[i] + k\n    xs[2] * 100 + xs[0]\n")).to_equal("int:1301")
+
+    it "still calls a user-written merge method":
+        expect(dm_run("class Bag:\n    n: i64\n    fn merge(k: i64) -> i64:\n        self.n * 100 + k\n\nfn main() -> i64:\n    val b = Bag(n: 3)\n    val k = 7\n    b.merge(k)\n")).to_equal("int:307")
+
+describe "HIR interpreter: x = x + y on a class uses the user-defined +":
+    it "calls __add__ rather than a same-named user merge method":
+        expect(dm_run("class V:\n    n: i64\n\nimpl V:\n    fn __add__(o: V) -> V:\n        V(n: self.n + o.n)\n    fn merge(o: V) -> V:\n        V(n: 999)\n\nfn main() -> i64:\n    var a = V(n: 1)\n    val b = V(n: 2)\n    a = a + b\n    a.n\n")).to_equal("int:3")
+
+    it "calls __add__ on a class that has no merge method":
+        expect(dm_run("class W:\n    n: i64\n\nimpl W:\n    fn __add__(o: W) -> W:\n        W(n: self.n * 10 + o.n)\n\nfn main() -> i64:\n    var a = W(n: 4)\n    val b = W(n: 5)\n    a = a + b\n    a.n\n")).to_equal("int:45")
+
+    it "keeps the result of a value-returning user merge assigned back":
+        expect(dm_run("class R:\n    n: i64\n\nimpl R:\n    fn merge(o: R) -> R:\n        R(n: self.n + o.n * 2)\n\nfn main() -> i64:\n    var r = R(n: 1)\n    val o = R(n: 3)\n    r = r.merge(o)\n    r.n\n")).to_equal("int:7")

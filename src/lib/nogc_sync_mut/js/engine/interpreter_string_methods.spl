@@ -3,7 +3,7 @@
 use std.js.engine.js_error.{JsError, js_script_error, JsLogger, LogLevel, JsBrowserResult, JsBrowserError, js_nan, js_infinity, js_neg_infinity, is_nan}
 use std.js.types.js_types.JsValue
 use std.js.types.ast_types.JsExpression
-use std.js.engine.interpreter_types.{JS_MAX_CALL_DEPTH, Environment, EnvironmentStack, CallFrame, JsFunction, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
+use std.js.engine.interpreter_types.{JS_MAX_CALL_NESTING, JS_REENTRY_WEIGHT, Environment, EnvironmentStack, CallFrame, JsFunction, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
 use std.js.engine.vm_object_store.{ObjectStore}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
@@ -529,20 +529,36 @@ impl JsInterpreter:
         self.set_object_property(arr_id, "length", JsValue.Number(v: values.len().to_f64()))
         arr_id
 
-    # True, with a RangeError thrown, when one more JS frame would exceed
-    # JS_MAX_CALL_DEPTH; the caller then returns without pushing a frame.
-    me _js_call_depth_exceeded() -> bool:
-        if self.call_stack.len() < JS_MAX_CALL_DEPTH:
-            return false
+    # Throws RangeError at function entry (JS_MAX_CALL_NESTING) or, as a
+    # backstop, in eval_expression/exec_statement (JS_MAX_NESTING).
+    me _js_nesting_range_error() -> JsBrowserResult<JsValue>:
         self.thrown_value = JsValue.String(v: "RangeError: Maximum call stack size exceeded")
         self.control_thrown = true
-        true
+        Ok(JsValue.Undefined)
+
+    # Leaves one js_nesting level of weight w and passes r through. Used
+    # instead of `defer`, which the seed evaluates in the wrong scope on
+    # some Err paths (seed_defer_skipped_on_question_mark_2026-11-30).
+    me _nest_out(r: JsBrowserResult<JsValue>, w: i64) -> JsBrowserResult<JsValue>:
+        self.js_nesting = self.js_nesting - w
+        r
 
     # Invoke a JS function by id with the given argument values
     me _invoke_function(fn_id: i64, arg_vals: [JsValue], env: i64) -> JsBrowserResult<JsValue>:
+        # Native callback loops (map, sort, reduce, ...) do not check for a
+        # throw between calls; a pending throw ends the loop's remaining calls.
+        if self.control_thrown:
+            return Ok(JsValue.Undefined)
         self._invoke_function_with_this(fn_id, arg_vals, env, JsValue.Undefined)
 
     me _invoke_function_with_this(fn_id: i64, arg_vals: [JsValue], env: i64, this_val: JsValue) -> JsBrowserResult<JsValue>:
+        # Every re-entry into a JS function (native callbacks, ToPrimitive,
+        # call/apply/bind) passes here. The weight covers this frame plus the
+        # native helper chain above it, e.g. _dispatch_array_method ->
+        # _js_sort_order -> _invoke_function, which nothing else counts.
+        if self.js_nesting >= JS_MAX_CALL_NESTING:
+            return self._js_nesting_range_error()
+        self.js_nesting = self.js_nesting + JS_REENTRY_WEIGHT
         var bound_i = 0
         while bound_i < self.bound_function_ids.len():
             if self.bound_function_ids[bound_i] == fn_id:
@@ -564,10 +580,10 @@ impl JsInterpreter:
                 while arg_i < arg_vals.len():
                     combined_args.push(arg_vals[arg_i])
                     arg_i = arg_i + 1
-                return self._invoke_function_with_this(target_id, combined_args, env, bound_this)
+                return self._nest_out(self._invoke_function_with_this(target_id, combined_args, env, bound_this), JS_REENTRY_WEIGHT)
             bound_i = bound_i + 1
         if fn_id < 0 or fn_id >= self.functions.len():
-            return Ok(JsValue.Undefined)
+            return self._nest_out(Ok(JsValue.Undefined), JS_REENTRY_WEIGHT)
         val js_fn = self.functions[fn_id]
         val params = js_fn.params
         val fn_env = self.env_stack.create_env(js_fn.closure_env)
@@ -587,21 +603,24 @@ impl JsInterpreter:
         self.env_stack.define_var(fn_env, "arguments", JsValue.Object(id: args_obj_id))
         self.env_stack.define_var(fn_env, "this", this_val)
         val frame = CallFrame(function_name: js_fn.name, env_id: fn_env, line: 0, this_value: this_val)
-        if self._js_call_depth_exceeded():
-            return Ok(JsValue.Undefined)
         self.call_stack.push(frame)
         val saved = self.control_return
         self.control_return = false
         var result = JsValue.Undefined
         var bi = 0
         while bi < js_fn.body.len():
-            result = self.exec_statement(js_fn.body[bi], fn_env)?
+            val step = self.exec_statement(js_fn.body[bi], fn_env)
+            if step.is_err():
+                self.call_stack.pop()  # the frame must not leak on Err
+                self.control_return = saved
+                return self._nest_out(step, JS_REENTRY_WEIGHT)
+            result = step?
             if self.control_return:
                 result = self.return_value
                 break
             bi = bi + 1
         self.call_stack.pop()
         self.control_return = saved
-        Ok(result)
+        self._nest_out(Ok(result), JS_REENTRY_WEIGHT)
 
 export use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}

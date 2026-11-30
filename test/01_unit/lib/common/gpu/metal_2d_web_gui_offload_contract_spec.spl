@@ -1,0 +1,221 @@
+# @cover src/lib/common/gpu/metal_2d_web_gui_offload_contract.spl 85%
+# @tag: unit, gpu, metal, sosix, contract
+"""
+## Purpose and audience
+Unit specification for the shared Apple Metal 2D, Web & GUI GPU offload contract.
+Verifies SOSIX `ProcessingBinding`/`ProcessingTicket` validation, `PX-07`
+provider generation mismatch rejection, `CpuReference`/`MetalHybrid`/`MetalStrict`
+profile admission, `ProcessingBackendArtifact` (`MetalMsl` / `"metal-msl"` /
+`"msl"`) semantic-key validation, quarantine release safety, and L0-L5 receipts.
+"""
+
+use std.spec.*
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.operation_v1.{
+    SOSIX_OPERATION_COMPLETED,
+    SOSIX_OPERATION_PENDING,
+    SosixOperationId,
+    SosixOperationSlot
+}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingBinding,
+    ProcessingObservation,
+    ProcessingTicket
+}
+use std.common.gpu.metal_2d_web_gui_offload_contract.*
+use std.common.processing.backend_contract.{
+    ProcessingBackendArtifact,
+    ProcessingBackendTarget,
+    processing_backend_semantic_key
+}
+use std.common.processing.processing_ir.{processing_ir_fill_u32}
+use std.common.ui.gpu_web_receipt_contract.{
+    GPU_FALLBACK_L0_GPU_NATIVE,
+    GPU_FALLBACK_L2_STAGE_SERVICE,
+    GPU_FALLBACK_L3_SUBTREE_COMPAT,
+    GPU_FALLBACK_L4_DOCUMENT_COMPAT,
+    GPU_ROUTE_CPU_SELECTED,
+    GPU_ROUTE_GPU,
+    GPU_ROUTE_GPU_FALLBACK
+}
+
+describe "Unified Metal offload SOSIX & artifact contract":
+    it "admits CpuReference and MetalHybrid host fallbacks with zero device readback":
+        # @req REQ-MTL-OFFLOAD-001
+        val binding = metal_offload_default_binding(1u32, 1u32, 1u64)
+        val cpu_adm = metal_offload_admit(
+            binding, MetalOffloadProfile.CpuReference, MetalOffloadDomain.WebLayout,
+            false, true, false, GPU_FALLBACK_L0_GPU_NATIVE, ""
+        )
+        expect(cpu_adm.admitted).to_be(true)
+        expect(cpu_adm.slot_acquired).to_be(false)
+        expect(cpu_adm.route).to_equal(GPU_ROUTE_CPU_SELECTED)
+        expect(cpu_adm.device_readback_bytes).to_equal(0)
+
+        val hybrid_host = metal_offload_admit(
+            binding, MetalOffloadProfile.MetalHybrid, MetalOffloadDomain.WebLineBreak,
+            true, false, true, GPU_FALLBACK_L2_STAGE_SERVICE, "complex-script-host-fallback"
+        )
+        expect(hybrid_host.admitted).to_be(true)
+        expect(hybrid_host.slot_acquired).to_be(false)
+        expect(hybrid_host.origin).to_equal(MetalPlacementOrigin.Host)
+        expect(hybrid_host.fallback_level).to_equal(GPU_FALLBACK_L2_STAGE_SERVICE)
+        expect(hybrid_host.route).to_equal(GPU_ROUTE_GPU_FALLBACK)
+        expect(hybrid_host.device_readback_bytes).to_equal(0)
+
+        val hybrid_nodev = metal_offload_admit(
+            binding, MetalOffloadProfile.MetalHybrid, MetalOffloadDomain.Engine2dResident,
+            false, true, false, GPU_FALLBACK_L4_DOCUMENT_COMPAT, ""
+        )
+        expect(hybrid_nodev.admitted).to_be(true)
+        expect(hybrid_nodev.origin).to_equal(MetalPlacementOrigin.NoDevice)
+        expect(hybrid_nodev.fallback_level).to_equal(GPU_FALLBACK_L4_DOCUMENT_COMPAT)
+        expect(hybrid_nodev.device_readback_bytes).to_equal(0)
+
+        val hybrid_dev_clamped = metal_offload_admit(
+            binding, MetalOffloadProfile.MetalHybrid, MetalOffloadDomain.WebLayout,
+            true, false, true, GPU_FALLBACK_L4_DOCUMENT_COMPAT, ""
+        )
+        expect(hybrid_dev_clamped.admitted).to_be(true)
+        expect(hybrid_dev_clamped.origin).to_equal(MetalPlacementOrigin.Host)
+        expect(hybrid_dev_clamped.fallback_level).to_equal(GPU_FALLBACK_L3_SUBTREE_COMPAT)
+
+    it "rejects MetalStrict unsupported or device-absent work BEFORE acquiring a slot":
+        # @req REQ-MTL-OFFLOAD-002
+        val binding = metal_offload_default_binding(1u32, 1u32, 1u64)
+        val no_dev = metal_offload_admit(
+            binding, MetalOffloadProfile.MetalStrict, MetalOffloadDomain.Engine2dResident,
+            false, true, false, GPU_FALLBACK_L4_DOCUMENT_COMPAT, ""
+        )
+        expect(no_dev.admitted).to_be(false)
+        expect(no_dev.slot_acquired).to_be(false)
+        expect(no_dev.origin).to_equal(MetalPlacementOrigin.NoDevice)
+        expect(no_dev.device_readback_bytes).to_equal(0)
+
+        val host_req = metal_offload_admit(
+            binding, MetalOffloadProfile.MetalStrict, MetalOffloadDomain.GuiColumnArena,
+            true, true, true, GPU_FALLBACK_L2_STAGE_SERVICE, ""
+        )
+        expect(host_req.admitted).to_be(false)
+        expect(host_req.slot_acquired).to_be(false)
+        expect(host_req.origin).to_equal(MetalPlacementOrigin.NoDevice)
+
+        val strict_ok = metal_offload_admit(
+            binding, MetalOffloadProfile.MetalStrict, MetalOffloadDomain.GuiColumnArena,
+            true, true, false, GPU_FALLBACK_L0_GPU_NATIVE, ""
+        )
+        expect(strict_ok.admitted).to_be(true)
+        expect(strict_ok.slot_acquired).to_be(true)
+        expect(strict_ok.origin).to_equal(MetalPlacementOrigin.Device)
+        expect(strict_ok.route).to_equal(GPU_ROUTE_GPU)
+
+    it "validates MetalMsl ProcessingBackendArtifact before compile and rejects mismatches":
+        # @req REQ-MTL-OFFLOAD-003
+        val ir = processing_ir_fill_u32(16, 0x11223344u32)
+        val ir_key = processing_backend_semantic_key(ir, ProcessingBackendTarget.MetalMsl)
+        val good_ir = metal_offload_artifact("processing_fill_u32", "kernel void processing_fill_u32() {}", ir_key)
+        expect(metal_offload_validate_ir_artifact(ir, good_ir)).to_equal("ok")
+
+        val good_kernel = metal_offload_artifact(
+            METAL_RESIDENT_2D_KERNEL_ENTRY,
+            "kernel void resident_scene_checksum() {}",
+            METAL_RESIDENT_2D_SEMANTIC_KEY
+        )
+        expect(metal_offload_validate_kernel_artifact(
+            good_kernel, METAL_RESIDENT_2D_KERNEL_ENTRY, METAL_RESIDENT_2D_SEMANTIC_KEY
+        )).to_equal("ok")
+
+        val bad_target = ProcessingBackendArtifact(
+            target: ProcessingBackendTarget.VulkanSpirv,
+            format: "msl",
+            entry_point: METAL_RESIDENT_2D_KERNEL_ENTRY,
+            source: "kernel void x(){}",
+            binary: [],
+            semantic_key: METAL_RESIDENT_2D_SEMANTIC_KEY,
+            valid: true,
+            reason: "ok"
+        )
+        expect(metal_offload_validate_kernel_artifact(
+            bad_target, METAL_RESIDENT_2D_KERNEL_ENTRY, METAL_RESIDENT_2D_SEMANTIC_KEY
+        )).to_equal("artifact-target-not-metal-msl")
+
+        val bad_key = metal_offload_artifact(METAL_RESIDENT_2D_KERNEL_ENTRY, "kernel void x(){}", "stale-key")
+        expect(metal_offload_validate_kernel_artifact(
+            bad_key, METAL_RESIDENT_2D_KERNEL_ENTRY, METAL_RESIDENT_2D_SEMANTIC_KEY
+        )).to_equal("artifact-semantic-key-mismatch")
+
+        val empty_src = metal_offload_artifact(METAL_RESIDENT_2D_KERNEL_ENTRY, "", METAL_RESIDENT_2D_SEMANTIC_KEY)
+        expect(metal_offload_validate_kernel_artifact(
+            empty_src, METAL_RESIDENT_2D_KERNEL_ENTRY, METAL_RESIDENT_2D_SEMANTIC_KEY
+        )).to_equal("artifact-payload-missing")
+
+    it "rejects mismatched provider_generation (PX-07) and requires quarantine proof before release":
+        # @req REQ-MTL-OFFLOAD-004
+        val old_binding = metal_offload_default_binding(1u32, 1u32, 1u64)
+        val new_binding = metal_offload_default_binding(1u32, 1u32, 2u64)
+        val state = MetalOffloadProviderState(
+            active_binding: old_binding, profile: MetalOffloadProfile.MetalHybrid, draining: false
+        )
+        val switched = metal_offload_switch_profile(state, MetalOffloadProfile.MetalStrict, new_binding)
+        expect(switched.is_ok()).to_be(true)
+        val next_state = switched.unwrap()
+        val stale_ticket = metal_offload_make_ticket(old_binding, 0u32, 1u32)
+        val slot = SosixOperationSlot(
+            generation: 1u32,
+            state: SOSIX_OPERATION_PENDING,
+            status: 0i32,
+            transferred: 0u64,
+            partial_progress: false,
+            cancellation_requested: false,
+            deadline_ns: 0u64
+        )
+        val obs_stale = metal_offload_observe_ticket(stale_ticket, next_state.active_binding, 0u32, slot, true)
+        expect(obs_stale.is_err()).to_be(true)
+        expect(obs_stale.unwrap_err()).to_equal(METAL_OFFLOAD_TICKET_MISMATCH_REASON)
+
+        val live_ticket = metal_offload_make_ticket(new_binding, 0u32, 1u32)
+        val done_slot = SosixOperationSlot(
+            generation: 1u32,
+            state: SOSIX_OPERATION_COMPLETED,
+            status: 0i32,
+            transferred: 4u64,
+            partial_progress: false,
+            cancellation_requested: false,
+            deadline_ns: 0u64
+        )
+        val obs_live = metal_offload_observe_ticket(live_ticket, next_state.active_binding, 0u32, done_slot, true)
+        expect(obs_live.is_ok()).to_be(true)
+
+        expect(metal_offload_quarantine_release_safe(false, false)).to_be(false)
+        expect(metal_offload_quarantine_release_safe(false, true)).to_be(true)
+        expect(metal_offload_quarantine_release_safe(true, false)).to_be(true)
+
+    it "preserves sealed WebScene schema versions and L0-L5 receipt predicates":
+        # @req REQ-MTL-OFFLOAD-005
+        val binding = metal_offload_default_binding(1u32, 1u32, 1u64)
+        val ticket = metal_offload_make_ticket(binding, 0u32, 1u32)
+        val strict_rec = metal_offload_receipt_new(
+            MetalOffloadProfile.MetalStrict, MetalOffloadDomain.Engine2dResident,
+            binding, ticket, MetalPlacementOrigin.Device, GPU_FALLBACK_L0_GPU_NATIVE,
+            GPU_ROUTE_GPU, 32, 0, 4, 0x875D46E5u32, true, true, "ok"
+        )
+        expect(strict_rec.ports_schema).to_equal("simple-gpu-web-ports-v1")
+        expect(strict_rec.receipt_schema).to_equal("simple-gpu-web-receipt-v1")
+        expect(strict_rec.backend_target).to_equal("metal-msl")
+        expect(strict_rec.framebuffer_readback_bytes).to_equal(0)
+        expect(metal_offload_receipt_strict_ok(strict_rec)).to_be(true)
+
+        val cpu_rec = metal_offload_receipt_new(
+            MetalOffloadProfile.CpuReference, MetalOffloadDomain.WebLayout,
+            binding, ticket, MetalPlacementOrigin.Host, GPU_FALLBACK_L0_GPU_NATIVE,
+            GPU_ROUTE_CPU_SELECTED, 0, 0, 0, 0u32, true, false, "cpu-reference"
+        )
+        expect(metal_offload_receipt_strict_ok(cpu_rec)).to_be(false)
+
+        val compat_rec = metal_offload_receipt_new(
+            MetalOffloadProfile.MetalHybrid, MetalOffloadDomain.WebLayout,
+            binding, ticket, MetalPlacementOrigin.Host, GPU_FALLBACK_L2_STAGE_SERVICE,
+            GPU_ROUTE_GPU_FALLBACK, 0, 0, 0, 0u32, true, false, "stage-service"
+        )
+        expect(metal_offload_receipt_strict_ok(compat_rec)).to_be(false)
+        expect(metal_offload_receipt_compat_ok(compat_rec)).to_be(true)

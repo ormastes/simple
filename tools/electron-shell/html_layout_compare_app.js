@@ -3,6 +3,8 @@
 // Modes:
 //   1. Offscreen Chrome sRGB batch capture:
 //      electron tools/electron-shell/html_layout_compare_app.js --capture-chrome <out_dir> [--pages <pages_dir>]
+//      ... --capture-chrome <out_dir> --suites events,animation [--device-scale K]
+//        (ev01 click + scroll and anim01 Web Animations pause+seek goldens)
 //   2. Interactive 1500x940 6-Suite Parity Studio UI:
 //      electron tools/electron-shell/html_layout_compare_app.js [--captures <dir> | --dir <dir>]
 //   3. Offscreen verification smoke check:
@@ -56,12 +58,29 @@ function resolveBundleDir() {
 }
 
 const CAPTURE_DIR = argValue("--capture-chrome", "");
-const PAGES_DIR = argValue(
+const PAGES_DIR = path.resolve(argValue(
   "--pages",
   path.resolve(__dirname, "../../examples/browser/html_layout_compare/pages")
-);
+));
 const BUNDLE_DIR = resolveBundleDir();
 const IS_SMOKE = hasFlag("--smoke") || hasFlag("--headless");
+// --suites events,animation captures the event/animation goldens instead of the
+// static pages; --device-scale K renders them at K device px per CSS px.
+const CAPTURE_SUITES = argValue("--suites", "")
+  .split(",")
+  .map((x) => x.trim())
+  .filter((x) => x !== "");
+const DEVICE_SCALE = Number.parseInt(argValue("--device-scale", "1"), 10);
+if (!(DEVICE_SCALE >= 1)) {
+  console.error("[chrome-suites] --device-scale must be an integer >= 1");
+  process.exit(2);
+}
+if (CAPTURE_DIR && CAPTURE_SUITES.length > 0) {
+  app.commandLine.appendSwitch("force-device-scale-factor", String(DEVICE_SCALE));
+  // Simple Web paints no viewport scrollbars; same switch as
+  // scripts/check/check-chrome-catalog-pixel-diff.shs uses on its Chrome side.
+  app.commandLine.appendSwitch("hide-scrollbars");
+}
 
 if ((CAPTURE_DIR || IS_SMOKE) && app.dock) {
   app.dock.hide();
@@ -109,6 +128,125 @@ async function runChromeBatchCapture() {
   }
   win.destroy();
   app.quit();
+}
+
+// Event + animation goldens for the compare app's `events` / `animation`
+// suites (src/app/html_layout_compare/main.spl). Names and times must match
+// the app: ev01_{before,after,scroll120}.png and anim01_t<ms>.png.
+const ANIM_TIMES_MS = [0, 150, 300, 500];
+
+async function captureFrame(win, outPath, expectW, expectH) {
+  const img = await win.webContents.capturePage();
+  const sz = img.getSize();
+  if (sz.width !== expectW || sz.height !== expectH) {
+    throw new Error(`${path.basename(outPath)} captured ${sz.width}x${sz.height}, want ${expectW}x${expectH}`);
+  }
+  const png = img.toPNG();
+  fs.writeFileSync(outPath, png);
+  return { name: path.basename(outPath), width: sz.width, height: sz.height, bytes: png.length, bitmap: img.toBitmap() };
+}
+
+// Two compositor frames. rAF is not throttled because the window sets
+// backgroundThrottling:false, and a timer races it so a stalled rAF can't hang.
+function settleJs() {
+  return `new Promise(r => { let done = false; const fin = () => { if (!done) { done = true; r(true); } };
+    requestAnimationFrame(() => requestAnimationFrame(fin)); setTimeout(fin, 500); })`;
+}
+
+async function runChromeSuiteCapture(suites, scale) {
+  const outDir = path.resolve(CAPTURE_DIR, "chrome");
+  fs.mkdirSync(outDir, { recursive: true });
+  const cssW = 520;
+  const cssH = 340;
+  const devW = cssW * scale;
+  const devH = cssH * scale;
+  const win = new BrowserWindow({
+    width: cssW,
+    height: cssH,
+    useContentSize: true,
+    show: false,
+    frame: false,
+    backgroundColor: "#0f172a",
+    webPreferences: { nodeIntegration: false, contextIsolation: true, backgroundThrottling: false },
+  });
+  win.setContentSize(cssW, cssH);
+  const manifest = {
+    electron: process.versions.electron,
+    chrome: process.versions.chrome,
+    device_scale: scale,
+    css_width: cssW,
+    css_height: cssH,
+    files: [],
+    checks: {},
+  };
+  const frames = {};
+  const keep = (f) => {
+    frames[f.name] = f.bitmap;
+    manifest.files.push({ name: f.name, width: f.width, height: f.height, bytes: f.bytes });
+  };
+  const differs = (a, b) => !frames[a].equals(frames[b]);
+
+  if (suites.includes("events")) {
+    await win.loadFile(path.join(PAGES_DIR, "ev01_click_mutation.html"));
+    await win.webContents.executeJavaScript(settleJs());
+    keep(await captureFrame(win, path.join(outDir, "ev01_before.png"), devW, devH));
+    // Scroll is captured from the pre-click document, like the app's scroll lane.
+    const scrolled = await win.webContents.executeJavaScript("window.scrollTo(0, 120); window.scrollY");
+    await win.webContents.executeJavaScript(settleJs());
+    keep(await captureFrame(win, path.join(outDir, "ev01_scroll120.png"), devW, devH));
+    await win.webContents.executeJavaScript("window.scrollTo(0, 0)");
+    await win.webContents.executeJavaScript(settleJs());
+    // A real input event at the button's centre, not element.click().
+    const rect = await win.webContents.executeJavaScript(
+      "(() => { const r = document.getElementById('toggle-btn').getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()"
+    );
+    win.webContents.sendInputEvent({ type: "mouseMove", x: rect.x, y: rect.y });
+    win.webContents.sendInputEvent({ type: "mouseDown", x: rect.x, y: rect.y, button: "left", clickCount: 1 });
+    win.webContents.sendInputEvent({ type: "mouseUp", x: rect.x, y: rect.y, button: "left", clickCount: 1 });
+    await win.webContents.executeJavaScript(settleJs());
+    const banner = await win.webContents.executeJavaScript("document.getElementById('status-banner').textContent");
+    // Move the pointer off the button so its :hover state is not captured.
+    win.webContents.sendInputEvent({ type: "mouseMove", x: cssW - 2, y: cssH - 2 });
+    await win.webContents.executeJavaScript(settleJs());
+    keep(await captureFrame(win, path.join(outDir, "ev01_after.png"), devW, devH));
+    manifest.checks.ev01_scroll_y = scrolled;
+    manifest.checks.ev01_click_point = rect;
+    manifest.checks.ev01_banner_after = banner;
+    if (scrolled !== 120) throw new Error(`ev01 scrollY ${scrolled}, want 120`);
+    if (banner !== "GPU OFFLOAD ACTIVE") throw new Error(`ev01 click did not run the handler: banner '${banner}'`);
+    if (!differs("ev01_before.png", "ev01_after.png")) throw new Error("ev01 after-click frame equals before frame");
+    if (!differs("ev01_before.png", "ev01_scroll120.png")) throw new Error("ev01 scrolled frame equals unscrolled frame");
+  }
+
+  if (suites.includes("animation")) {
+    await win.loadFile(path.join(PAGES_DIR, "anim01_keyframes.html"));
+    const seeks = [];
+    for (const t of ANIM_TIMES_MS) {
+      // Pause every animation and seek it: the frame depends on t, not on the wall clock.
+      const state = await win.webContents.executeJavaScript(`(() => {
+        const anims = document.getAnimations();
+        for (const a of anims) { a.pause(); a.currentTime = ${t}; }
+        return anims.map(a => ({ name: a.animationName, state: a.playState, t: a.currentTime }));
+      })()`);
+      await win.webContents.executeJavaScript(settleJs());
+      if (state.length !== 3 || !state.every((s) => s.state === "paused" && s.t === t)) {
+        throw new Error(`anim01 t=${t}: animations not paused at t: ${JSON.stringify(state)}`);
+      }
+      seeks.push({ t, animations: state });
+      keep(await captureFrame(win, path.join(outDir, `anim01_t${t}.png`), devW, devH));
+    }
+    manifest.checks.anim01_seeks = seeks;
+    for (const t of ANIM_TIMES_MS.slice(1)) {
+      if (!differs("anim01_t0.png", `anim01_t${t}.png`)) throw new Error(`anim01 t=${t} frame equals t=0 frame`);
+    }
+  }
+
+  fs.writeFileSync(path.join(outDir, "ev_anim_capture.json"), JSON.stringify(manifest, null, 2) + "\n");
+  for (const f of manifest.files) {
+    console.log(`[chrome-suites] ${f.name} -> ${f.width}x${f.height} (scale ${scale})`);
+  }
+  console.log(`[chrome-suites] electron ${manifest.electron} chrome ${manifest.chrome}: ${manifest.files.length} frame(s)`);
+  win.destroy();
 }
 
 function launchCompareViewer() {
@@ -232,7 +370,15 @@ function launchCompareViewer() {
 }
 
 app.whenReady().then(async () => {
-  if (CAPTURE_DIR) {
+  if (CAPTURE_DIR && CAPTURE_SUITES.length > 0) {
+    try {
+      await runChromeSuiteCapture(CAPTURE_SUITES, DEVICE_SCALE);
+      app.quit();
+    } catch (err) {
+      console.error("[chrome-suites] FAIL", err && err.message ? err.message : err);
+      app.exit(1);
+    }
+  } else if (CAPTURE_DIR) {
     await runChromeBatchCapture();
   } else {
     launchCompareViewer();

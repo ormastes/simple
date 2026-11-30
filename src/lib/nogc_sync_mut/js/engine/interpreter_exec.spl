@@ -8,7 +8,7 @@ use std.js.types.js_types.JsProperty
 use std.js.types.ast_types.JsExpression
 use std.js.types.ast_types.JsStatement
 use std.js.types.ast_types.SwitchCase
-use std.js.engine.interpreter_types.{Environment, EnvironmentStack, CallFrame, JsFunction, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, MAX_SCRIPT_EXECUTION_STEPS, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
+use std.js.engine.interpreter_types.{JS_MAX_NESTING, Environment, EnvironmentStack, CallFrame, JsFunction, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, MAX_SCRIPT_EXECUTION_STEPS, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
 use std.js.engine.vm_object_store.{ObjectStore}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
@@ -42,6 +42,10 @@ impl JsInterpreter:
         self.control_continue = false
         self.control_thrown = false
         self.thrown_value = JsValue.Undefined
+        # A script that ended in Err may have skipped frame pops and nesting
+        # decrements; each script starts from an empty stack.
+        self.call_stack = []
+        self.js_nesting = 0
         var result = JsValue.Undefined
         var i = 0
         val len = program.len()
@@ -64,19 +68,23 @@ impl JsInterpreter:
             self.logger.warn("Function recursion exceeded maximum depth")
             self.control_return = true
             return Ok(JsValue.Undefined)
+        if self.js_nesting >= JS_MAX_NESTING:
+            return self._js_nesting_range_error()
+        # Weight 2: each level is this frame plus the exec_* helper it calls.
+        self.js_nesting = self.js_nesting + 2
         match stmt:
             JsStatement.VarDecl(name, init):
-                return self.exec_var_decl(name, init, env)
+                return self._nest_out(self.exec_var_decl(name, init, env), 2)
             JsStatement.ExprStmt(expr):
-                return self.eval_expression(expr, env)
+                return self._nest_out(self.eval_expression(expr, env), 2)
             JsStatement.Return(value):
-                return self.exec_return(value, env)
+                return self._nest_out(self.exec_return(value, env), 2)
             JsStatement.If(cond, then_body, else_body):
-                return self.exec_if(cond, then_body, else_body, env)
+                return self._nest_out(self.exec_if(cond, then_body, else_body, env), 2)
             JsStatement.While(cond, body):
-                return self.exec_while(cond, body, env)
+                return self._nest_out(self.exec_while(cond, body, env), 2)
             JsStatement.For(init, cond, update, body):
-                return self.exec_for(init, cond, update, body, env)
+                return self._nest_out(self.exec_for(init, cond, update, body, env), 2)
             JsStatement.Block(stmts):
                 val block_env = if _stmts_have_lexical_decl(stmts): self.env_stack.create_env(env) else: env
                 var result = JsValue.Undefined
@@ -87,37 +95,37 @@ impl JsInterpreter:
                     if self.control_return or self.control_break or self.control_continue or self.control_thrown:
                         break
                     idx = idx + 1
-                return Ok(result)
+                return self._nest_out(Ok(result), 2)
             JsStatement.FnDecl(name, params, body):
-                return self.exec_function_decl(name, params, body, env)
+                return self._nest_out(self.exec_function_decl(name, params, body, env), 2)
             JsStatement.TryCatch(try_body, catch_param, catch_body, finally_body):
-                return self.exec_try_catch(try_body, catch_param, catch_body, finally_body, env)
+                return self._nest_out(self.exec_try_catch(try_body, catch_param, catch_body, finally_body, env), 2)
             JsStatement.Switch(discriminant, cases):
-                return self.exec_switch(discriminant, cases, env)
+                return self._nest_out(self.exec_switch(discriminant, cases, env), 2)
             JsStatement.ForIn(binding, object, body):
-                return self.exec_for_in(binding, object, body, env)
+                return self._nest_out(self.exec_for_in(binding, object, body, env), 2)
             JsStatement.ForOf(binding, iterable, body):
-                return self.exec_for_of(binding, iterable, body, env)
+                return self._nest_out(self.exec_for_of(binding, iterable, body, env), 2)
             JsStatement.ThrowStmt(expr):
-                return self.exec_throw(expr, env)
+                return self._nest_out(self.exec_throw(expr, env), 2)
             JsStatement.BreakStmt:
                 self.control_break = true
-                return Ok(JsValue.Undefined)
+                return self._nest_out(Ok(JsValue.Undefined), 2)
             JsStatement.ContinueStmt:
                 self.control_continue = true
-                return Ok(JsValue.Undefined)
+                return self._nest_out(Ok(JsValue.Undefined), 2)
             JsStatement.ClassDecl(name, parent_name, constructor, methods):
-                return self.exec_class_decl(name, parent_name, constructor, methods, env)
+                return self._nest_out(self.exec_class_decl(name, parent_name, constructor, methods, env), 2)
             JsStatement.LetDecl(name, init):
-                return self.exec_var_decl(name, init, env)
+                return self._nest_out(self.exec_var_decl(name, init, env), 2)
             JsStatement.ConstDecl(name, init):
-                return self.exec_var_decl(name, init, env)
+                return self._nest_out(self.exec_var_decl(name, init, env), 2)
             JsStatement.DestructVarDecl(pattern, init, kind):
-                return self.exec_destruct_decl(pattern, init, env)
+                return self._nest_out(self.exec_destruct_decl(pattern, init, env), 2)
             JsStatement.DoWhile(cond, body):
-                return self.exec_do_while(cond, body, env)
+                return self._nest_out(self.exec_do_while(cond, body, env), 2)
             JsStatement.LabeledStmt(label, body):
-                return self.exec_statement(body, env)
+                return self._nest_out(self.exec_statement(body, env), 2)
 
     # Variable declaration
     me exec_var_decl(name: text, init: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
@@ -354,6 +362,18 @@ impl JsInterpreter:
 
         # Always execute finally body
         if finally_body.len() > 0:
+            # The pending completion (throw, return, break, continue) waits
+            # while finally runs, and resumes unless finally ends abruptly.
+            val p_thrown = self.control_thrown
+            val p_value = self.thrown_value
+            val p_return = self.control_return
+            val p_return_value = self.return_value
+            val p_break = self.control_break
+            val p_continue = self.control_continue
+            self.control_thrown = false
+            self.control_return = false
+            self.control_break = false
+            self.control_continue = false
             val finally_env = self.env_stack.create_env(env)
             var fi = 0
             val flen = finally_body.len()
@@ -362,6 +382,13 @@ impl JsInterpreter:
                 if self.control_return or self.control_break or self.control_continue or self.control_thrown:
                     break
                 fi = fi + 1
+            if not (self.control_return or self.control_break or self.control_continue or self.control_thrown):
+                self.control_thrown = p_thrown
+                self.thrown_value = p_value
+                self.control_return = p_return
+                self.return_value = p_return_value
+                self.control_break = p_break
+                self.control_continue = p_continue
 
         Ok(result)
 

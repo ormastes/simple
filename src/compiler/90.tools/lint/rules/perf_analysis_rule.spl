@@ -487,19 +487,19 @@ pub fn collect_perf_profile_findings_with_hook_v1(
         module_snapshot = Some(module_prop.snapshot)
     var hir_cost001_fns: Dict<text, bool> = {}
     for pf in prop_findings:
-        val keep_prop = (
-            pf.rule_code == "PERF-COST-001" or
-            (pf.rule_code == "PERF-ANALYSIS-001" and pf.stable_occurrence_id.ends_with(":recursive_scc"))
-        )
-        if keep_prop and _tier_rank(pf.tier) <= max_rank:
-            val f_occ = pf.stable_occurrence_id
-            val f_site = _perf_finding_site_key(pf)
-            if not seen_occ.contains_key(f_occ) and not seen_site.contains_key(f_site):
-                seen_occ[f_occ] = true
-                seen_site[f_site] = true
-                if pf.rule_code == "PERF-COST-001":
-                    hir_cost001_fns[pf.function_id] = true
-                findings.push(pf)
+        # The module pass yields PERF-COST-001 and PERF-ANALYSIS-001 only; of the
+        # second, the recursive-group finding is the one kept.
+        val keep_prop = pf.rule_code == "PERF-COST-001" or pf.stable_occurrence_id.ends_with(":recursive_scc")
+        # The module pass runs only at T2 and up and summarizes at T2, so no
+        # finding here is above the profile's tier. It yields at most one
+        # finding per rule per function, and the seen sets are still empty, so
+        # no finding here repeats another.
+        if keep_prop:
+            seen_occ[pf.stable_occurrence_id] = true
+            seen_site[_perf_finding_site_key(pf)] = true
+            if pf.rule_code == "PERF-COST-001":
+                hir_cost001_fns[pf.function_id] = true
+            findings.push(pf)
 
     for fn_hir in hir_mod.functions.values():
         if not fn_hir.is_extern:
@@ -539,7 +539,8 @@ pub fn collect_perf_profile_findings_with_hook_v1(
                     pf.rule_code == "PERF-CONTRACT-002" or
                     (pf.rule_code == "PERF-ANALYSIS-001" and pipe_res.invoked_deep_plugin)
                 )
-                if keep_pf and _tier_rank(pf.tier) <= max_rank:
+                # The pipeline runs at the profile's tier and emits nothing above it.
+                if keep_pf:
                     val f_occ = pf.stable_occurrence_id
                     val f_site = _perf_finding_site_key(pf)
                     if not seen_occ.contains_key(f_occ) and not seen_site.contains_key(f_site):
@@ -566,10 +567,12 @@ pub fn collect_perf_profile_findings_with_hook_v1(
         # T1: Avoidable intermediate materialization (.collect().map / .collect().filter)
         if trimmed != "":
             if trimmed.contains(".collect().map(") or trimmed.contains(".collect().filter("):
+                # `trimmed` holds `.collect().map(` or `.collect().filter(`, so the
+                # untrimmed line holds `.collect().` and the position is found.
                 val col_pos = raw_line.find(".collect().")
-                val c_start = line_starts[idx] + (if col_pos >= 0: col_pos else: 0)
+                val c_start = line_starts[idx] + col_pos
                 val c_end = line_starts[idx] + raw_line.byte_len()
-                val mat_span = Span.new(c_start, c_end, idx + 1, (if col_pos >= 0: col_pos + 1 else: 1))
+                val mat_span = Span.new(c_start, c_end, idx + 1, col_pos + 1)
                 val alloc_ev = BoundEvidenceV1(
                     resource: PerfResourceDimension.AllocCount,
                     expression: CostExprV1.Const(value: 1),
@@ -595,8 +598,9 @@ pub fn collect_perf_profile_findings_with_hook_v1(
                     semantic_fingerprint: source_digest,
                     fix_candidates: []
                 )
+                # A line-scan id names its function, rule and line, so the same site is the same id.
                 val al_site = _perf_finding_site_key(alloc_pf)
-                if not seen_occ.contains_key(alloc_pf.stable_occurrence_id) and not seen_site.contains_key(al_site):
+                if not seen_site.contains_key(al_site):
                     seen_occ[alloc_pf.stable_occurrence_id] = true
                     seen_site[al_site] = true
                     findings.push(alloc_pf)
@@ -713,11 +717,12 @@ pub fn collect_perf_profile_findings_with_hook_v1(
                             finding_to_push.semantic_fingerprint = source_digest
                         val st_occ = finding_to_push.stable_occurrence_id
                         val st_site = _perf_finding_site_key(finding_to_push)
-                        if (st_occ == "" or not seen_occ.contains_key(st_occ)) and not seen_site.contains_key(st_site):
-                            if st_occ != "":
-                                seen_occ[st_occ] = true
-                            seen_site[st_site] = true
-                            findings.push(finding_to_push)
+                        # Every earlier finding is COST, ALG, ALLOC, CONTRACT or ANALYSIS
+                        # (the pipeline's STYLE and FIX findings are not kept), and each
+                        # loop is visited once at its own line, so the id and site are new.
+                        seen_occ[st_occ] = true
+                        seen_site[st_site] = true
+                        findings.push(finding_to_push)
 
         # T2: Compositional repeated linear scan inside a traversal (verified Array/Slice receiver only)
         if max_rank >= 2:
@@ -785,8 +790,9 @@ pub fn collect_perf_profile_findings_with_hook_v1(
                                     evidence: Some(scan_ev), tier: PerfAnalysisTier.T2Compositional,
                                     semantic_fingerprint: source_digest, fix_candidates: [redesign_cand]
                                 )
+                                # A line-scan id names its function, rule and line, so the same site is the same id.
                                 val c_site = _perf_finding_site_key(cost_pf)
-                                if not seen_occ.contains_key(cost_pf.stable_occurrence_id) and not seen_site.contains_key(c_site):
+                                if not seen_site.contains_key(c_site):
                                     seen_occ[cost_pf.stable_occurrence_id] = true
                                     seen_site[c_site] = true
                                     findings.push(cost_pf)
@@ -797,8 +803,9 @@ pub fn collect_perf_profile_findings_with_hook_v1(
                                 evidence: Some(scan_ev), tier: PerfAnalysisTier.T2Compositional,
                                 semantic_fingerprint: source_digest, fix_candidates: [redesign_cand]
                             )
+                            # A line-scan id names its function, rule and line, so the same site is the same id.
                             val a_site = _perf_finding_site_key(alg_pf)
-                            if not seen_occ.contains_key(alg_pf.stable_occurrence_id) and not seen_site.contains_key(a_site):
+                            if not seen_site.contains_key(a_site):
                                 seen_occ[alg_pf.stable_occurrence_id] = true
                                 seen_site[a_site] = true
                                 findings.push(alg_pf)

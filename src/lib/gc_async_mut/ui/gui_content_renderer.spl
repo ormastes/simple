@@ -17,12 +17,14 @@ use common.ui.draw_ir.{
 }
 use nogc_sync_mut.ui.session.{UISession}
 use nogc_sync_mut.ui.session_draw_ir.{}
-use std.gc_async_mut.gpu.engine2d.backend.{engine2d_readback}
+use std.gc_async_mut.gpu.engine2d.backend.{
+    Engine2DReadback, engine2d_readback, engine2d_readback_with_identity
+}
 use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
     Engine2dResolvedDrawIrImage,
+    Engine2dDrawIrAdvResult,
     Engine2dDrawIrTileOutcome,
     engine2d_draw_ir_adv_batch_owner_with_images,
-    engine2d_draw_ir_adv_composition_with_images,
     engine2d_draw_ir_command_samples_parent,
     engine2d_draw_ir_render_composition_damaged,
     engine2d_draw_ir_adv_composition_owner_with_images,
@@ -158,8 +160,9 @@ class GuiRetainedRenderSession:
             width: width, height: height, backend: backend, seeded: false)
 
     me seed(session: UISession) -> bool:
+        val resolved_init = self.engine.backend_name()
         val composition = session.submit_widget_draw_ir(
-            self.width, self.height, self.backend)
+            self.width, self.height, resolved_init)
         self.engine.clear(gui_content_frame_clear_color())
         # Seed through the ORDERED composition executor, the same one the
         # one-shot `gui_session_content_frame` uses. The tiled damage executor
@@ -169,12 +172,14 @@ class GuiRetainedRenderSession:
         # glass), which is the default theme. The owner form returns the
         # mutated Engine2D that a later LOCAL damage replay continues from; the
         # plain convenience form returns only a readback receipt.
+        val cpu_lane = _gui_is_cpu_lane(self.backend)
+        val use_gpu = not cpu_lane and not _gui_is_cpu_lane(resolved_init)
         val owned = engine2d_draw_ir_adv_composition_owner_with_images(
-            self.engine, composition,
-            self.backend != "cpu" and self.backend != "software", [])
+            self.engine, composition, use_gpu, [])
         self.engine = owned.engine
         val rendered = owned.result
-        if (rendered.fallback_required or rendered.rendered_command_count <= 0 or
+        val gpu_fail = if not cpu_lane: _gui_gpu_lane_failure_reason(self.engine, rendered, true) else: ""
+        if (gpu_fail != "" or rendered.fallback_required or rendered.rendered_command_count <= 0 or
             rendered.skipped_command_count != rendered.occluded_command_count or
             rendered.pixels.len() != self.width * self.height):
             self.seeded = false
@@ -184,18 +189,32 @@ class GuiRetainedRenderSession:
 
     me _full_ordered_replay(composition: DrawIrComposition,
                             readback_frame: bool) -> Engine2dDrawIrTileOutcome:
-        val use_gpu = self.backend != "cpu" and self.backend != "software"
+        val cpu_lane = _gui_is_cpu_lane(self.backend)
+        val use_gpu = not cpu_lane and not _gui_is_cpu_lane(self.engine.backend_name())
         self.engine.clear(gui_content_frame_clear_color())
         val owned = engine2d_draw_ir_adv_composition_owner_with_images(
             self.engine, composition, use_gpu, [])
         self.engine = owned.engine
         val rendered = owned.result
-        if (rendered.fallback_required or rendered.rendered_command_count <= 0 or
-            rendered.skipped_command_count != rendered.occluded_command_count):
-            val reason = if rendered.fallback_reason != "": rendered.fallback_reason else: "retained-full-replay-failed"
+        val gpu_fail = if not cpu_lane: _gui_gpu_lane_failure_reason(self.engine, rendered, readback_frame) else: ""
+        val bad_pixels = readback_frame and rendered.pixels.len() != self.width * self.height
+        if (gpu_fail != "" or rendered.fallback_required or rendered.rendered_command_count <= 0 or
+            rendered.skipped_command_count != rendered.occluded_command_count or bad_pixels):
+            val reason = if gpu_fail != "":
+                gpu_fail
+            elif rendered.fallback_reason != "":
+                rendered.fallback_reason
+            elif rendered.readback_source == "completion_unknown":
+                "completion_unknown"
+            else:
+                "retained-full-replay-failed"
             return engine2d_draw_ir_retained_rejected(self.engine, reason)
+        # Keep the producing device's handle and identity on the receipt: a
+        # Vulkan full replay is only provable as device work with both.
         val rb = if readback_frame:
-            engine2d_readback(rendered.pixels, rendered.readback_source)
+            engine2d_readback_with_identity(
+                rendered.pixels, rendered.readback_source,
+                rendered.backend_handle, rendered.device_identity)
         else:
             engine2d_readback([], "not_requested")
         Engine2dDrawIrTileOutcome(
@@ -385,6 +404,431 @@ fn gui_content_frame_clear_color() -> u32:
     """The canonical widget composition owns its first theme-derived seed."""
     0u32
 
+struct GuiContentBackendFrame:
+    """A GUI content frame plus the Engine2D receipt that produced it."""
+    frame: WmContentFrame
+    requested_backend: text
+    # Canonical name of the engine that rendered; "" when none was created.
+    resolved_backend: text
+    readback: Engine2DReadback
+    font_identity: text
+    # "" on success; otherwise why the frame carries no pixels.
+    fallback_reason: text
+    # "" unless a requested GPU backend failed and the pixels were re-rendered
+    # on CPU (`gui_session_content_frame_selected`); then "<backend>: <why>".
+    gpu_fallback_reason: text
+
+fn _gui_empty_backend_frame(
+    window_id: text, parent_window_id: text, offset_x: i32, offset_y: i32,
+    width: i32, height: i32, scene_revision: i64, content_revision: i64,
+    backend: text, resolved: text, reason: text
+) -> GuiContentBackendFrame:
+    GuiContentBackendFrame(
+        frame: wm_gui_content_frame_from_pixels(
+            window_id, parent_window_id, offset_x, offset_y,
+            width, height, [], scene_revision, content_revision, _gui_renderer_theme()),
+        requested_backend: backend,
+        resolved_backend: resolved,
+        readback: engine2d_readback([], "not_rendered"),
+        font_identity: "",
+        fallback_reason: reason,
+        gpu_fallback_reason: "")
+
+fn _gui_is_cpu_lane(backend: text) -> bool:
+    val b = backend.trim().lower()
+    (b == "cpu" or b == "software" or b == "cpu_simd" or
+        b == "cpu-simd" or b == "simd_cpu" or b == "simd-cpu")
+
+fn _gui_gpu_lane_failure_reason(engine: Engine2D, rendered: Engine2dDrawIrAdvResult, check_readback: bool) -> text:
+    var eng = engine
+    if eng.vulkan_font_poisoned():
+        return "vulkan-font-poisoned"
+    val resolved = eng.backend_name()
+    if _gui_is_cpu_lane(resolved) or resolved == "vulkan-poisoned-software":
+        return "demoted-to-" + resolved
+    if val Some(vulkan) = eng.vulkan_backend:
+        if vulkan.completion_unknown:
+            return "completion_unknown"
+        if vulkan.cpu_fallback_used:
+            return if vulkan.cpu_fallback_reason != "": "cpu-fallback:" + vulkan.cpu_fallback_reason else: "cpu-fallback"
+        if not vulkan.initialized:
+            return "vulkan-uninitialized"
+    if val Some(cv) = eng.cuda_vulkan_backend:
+        if cv.frame_poisoned:
+            return if cv.poison_reason != "": cv.poison_reason else: "cuda_vulkan-frame-poisoned"
+        if not cv.initialized or not cv.vk.initialized or cv.vk.completion_unknown:
+            return "completion_unknown"
+        if cv.vk.cpu_fallback_used or cv.cuda.cpu_fallback_used or cv.cuda.completion_unknown or cv.cuda.session.completion_unknown:
+            return "cuda_vulkan-cpu-fallback"
+    if val Some(cuda) = eng.cuda_backend:
+        if cuda.completion_unknown:
+            return "completion_unknown"
+        if cuda.cpu_fallback_used:
+            return "cuda-cpu-fallback"
+        if not cuda.initialized:
+            return "cuda-uninitialized"
+    if check_readback:
+        if rendered.readback_source == "completion_unknown":
+            return "completion_unknown"
+        if rendered.readback_source != "device_readback" or rendered.backend_handle <= 0 or rendered.device_identity <= 0:
+            return "unproven-readback:" + rendered.readback_source
+    ""
+
+fn _gui_create_content_engine(width: i32, height: i32, backend: text,
+                              cpu_lane: bool) -> Result<Engine2D, text>:
+    if cpu_lane:
+        return Ok(Engine2D.create_with_backend(width, height, backend))
+    Engine2D.create_requested_backend(width, height, backend)
+
+struct GuiEngineContentRender:
+    """One content render on a caller-owned engine: the frame, the engine as
+    the executor left it, and whether that engine is still fit for reuse."""
+    frame: GuiContentBackendFrame
+    engine: Engine2D
+    engine_ok: bool
+
+# reason: mirrors gui_session_content_frame_on_backend: pixel offsets/extent and scene/content revision counters.
+# @allow(primitive_api)
+fn _gui_render_content_on_engine(
+    engine: Engine2D,
+    session: UISession,
+    window_id: text,
+    parent_window_id: text,
+    offset_x: i32,
+    offset_y: i32,
+    width: i32,
+    height: i32,
+    scene_revision: i64,
+    content_revision: i64,
+    images: [Engine2dResolvedDrawIrImage],
+    backend: text,
+    cpu_lane: bool,
+) -> GuiEngineContentRender:
+    """Render one content frame on `engine` without creating or releasing it.
+
+    The single body shared by the one-shot producer and the retained
+    per-window cache, so both run the same ordered composition executor and
+    the same failure classification.
+    """
+    var target = engine
+    val initial_resolved = target.backend_name()
+    val composition = session.submit_widget_draw_ir(width, height, initial_resolved)
+    # The canonical widget Draw IR begins with its package-derived opaque
+    # surface initializer. Keep the renderer neutral so it cannot shadow or
+    # compete with the selected ThemeRenderSnapshot.
+    target.clear(gui_content_frame_clear_color())
+    val owned = engine2d_draw_ir_adv_composition_owner_with_images(
+        target, composition, not cpu_lane, images
+    )
+    target = owned.engine
+    val rendered = owned.result
+    val resolved = target.backend_name()
+    val gpu_fail = if not cpu_lane: _gui_gpu_lane_failure_reason(target, rendered, true) else: ""
+    if (gpu_fail != "" or rendered.fallback_required or rendered.skipped_command_count != rendered.occluded_command_count or
+        rendered.pixels.len() != width * height):
+        val reason = if gpu_fail != "":
+            gpu_fail
+        elif rendered.fallback_reason != "":
+            rendered.fallback_reason
+        elif rendered.readback_source == "completion_unknown":
+            "completion_unknown"
+        else:
+            "render-incomplete"
+        return GuiEngineContentRender(
+            frame: _gui_empty_backend_frame(
+                window_id, parent_window_id, offset_x, offset_y, width, height,
+                scene_revision, content_revision, backend, resolved, reason),
+            engine: target,
+            engine_ok: false)
+    GuiEngineContentRender(
+        frame: GuiContentBackendFrame(
+            frame: wm_gui_content_frame_from_pixels(
+                window_id, parent_window_id, offset_x, offset_y,
+                width, height, rendered.pixels, scene_revision, content_revision, _gui_renderer_theme()),
+            requested_backend: backend,
+            resolved_backend: resolved,
+            readback: engine2d_readback_with_identity(
+                rendered.pixels, rendered.readback_source,
+                rendered.backend_handle, rendered.device_identity),
+            font_identity: rendered.font_identity,
+            fallback_reason: "",
+            gpu_fallback_reason: ""),
+        engine: target,
+        engine_ok: true)
+
+# reason: mirrors gui_session_content_frame and wm_gui_content_frame_from_pixels: pixel offsets/extent and scene/content revision counters.
+# @allow(primitive_api)
+pub fn gui_session_content_frame_on_backend(
+    session: UISession,
+    window_id: text,
+    parent_window_id: text,
+    offset_x: i32,
+    offset_y: i32,
+    width: i32,
+    height: i32,
+    scene_revision: i64,
+    content_revision: i64,
+    images: [Engine2dResolvedDrawIrImage],
+    backend: text,
+) -> GuiContentBackendFrame:
+    """Render a session's content frame on `backend` and keep the readback.
+
+    "cpu"/"software" render exactly as `gui_session_content_frame`. Any other
+    backend is created strictly (no silent CPU fallback): if it cannot be
+    created the frame carries no pixels and `fallback_reason` says why. The
+    engine lives for this one frame; `GuiContentEngineCache` retains one per
+    window instead.
+    """
+    if width <= 0 or height <= 0:
+        return _gui_empty_backend_frame(
+            window_id, parent_window_id, offset_x, offset_y, width, height,
+            scene_revision, content_revision, backend, "", "empty-target")
+    val cpu_lane = _gui_is_cpu_lane(backend)
+    val engine = match _gui_create_content_engine(width, height, backend, cpu_lane):
+        Ok(created): created
+        Err(reason):
+            return _gui_empty_backend_frame(
+                window_id, parent_window_id, offset_x, offset_y, width, height,
+                scene_revision, content_revision, backend, "",
+                "backend-unavailable: " + reason)
+    val out = _gui_render_content_on_engine(
+        engine, session, window_id, parent_window_id, offset_x, offset_y,
+        width, height, scene_revision, content_revision, images, backend, cpu_lane)
+    var used = out.engine
+    used.shutdown()
+    out.frame
+
+fn _gui_renders_on_cpu(backend: text) -> bool:
+    val b = backend.trim().lower()
+    b == "" or b == "auto" or _gui_is_cpu_lane(b)
+
+# reason: mirrors gui_session_content_frame_on_backend: pixel offsets/extent and scene/content revision counters.
+# @allow(primitive_api)
+pub fn gui_session_content_frame_selected(
+    session: UISession,
+    window_id: text,
+    parent_window_id: text,
+    offset_x: i32,
+    offset_y: i32,
+    width: i32,
+    height: i32,
+    scene_revision: i64,
+    content_revision: i64,
+    images: [Engine2dResolvedDrawIrImage],
+    backend: text,
+) -> GuiContentBackendFrame:
+    """Render on the compositor-selected backend with an explicit CPU fallback.
+
+    "", "auto" and every CPU lane make exactly the call the default
+    `gui_session_content_frame` makes (one "cpu" render, no GPU attempt): an
+    unselected backend never upgrades GUI content to a GPU. Any other backend
+    is tried strictly; if it cannot be created or cannot prove a device
+    readback, the frame is re-rendered on CPU and `gpu_fallback_reason`
+    names the GPU failure. The window is never blank because of the GPU and
+    the fallback is never silent.
+    """
+    if _gui_renders_on_cpu(backend):
+        return gui_session_content_frame_on_backend(
+            session, window_id, parent_window_id, offset_x, offset_y,
+            width, height, scene_revision, content_revision, images, "cpu")
+    val first = gui_session_content_frame_on_backend(
+        session, window_id, parent_window_id, offset_x, offset_y,
+        width, height, scene_revision, content_revision, images, backend)
+    if first.fallback_reason == "" or first.fallback_reason == "empty-target":
+        return first
+    val cpu = gui_session_content_frame_on_backend(
+        session, window_id, parent_window_id, offset_x, offset_y,
+        width, height, scene_revision, content_revision, images, "cpu")
+    GuiContentBackendFrame(
+        frame: cpu.frame, requested_backend: backend,
+        resolved_backend: cpu.resolved_backend, readback: cpu.readback,
+        font_identity: cpu.font_identity,
+        fallback_reason: cpu.fallback_reason,
+        gpu_fallback_reason: backend + ": " + first.fallback_reason)
+
+# reason: retained per-window engine cache exposes bare i64 created/released/live Engine2D counters matching GuiContentFrameReceipt.
+# @allow(primitive_api)
+pub class GuiContentEngineCache:
+    """Retained Engine2D per GPU-rendered GUI content window.
+
+    The one-shot producer creates and shuts down an engine (a GPU device for
+    a GPU backend) every frame. The compositor keeps one of these instead:
+    a GPU-selected window reuses its engine across frames, and the engine is
+    released when the window closes (`release`), when its size or backend
+    changes, or when a frame on it fails (a failed device is never reused).
+    CPU-lane frames never enter the cache: they render exactly as the
+    one-shot producer and retain nothing.
+    """
+    window_ids: [text]
+    engines: [Engine2D]
+    widths: [i32]
+    heights: [i32]
+    backends: [text]
+    # Lifetime counters: engines this cache created / shut down.
+    engines_created: i64
+    engines_released: i64
+
+    static fn empty() -> GuiContentEngineCache:
+        GuiContentEngineCache(
+            window_ids: [], engines: [], widths: [], heights: [], backends: [],
+            engines_created: 0, engines_released: 0)
+
+    fn live_count() -> i64:
+        self.window_ids.len()
+
+    fn _index(window_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.window_ids.len():
+            if self.window_ids[i] == window_id:
+                return i
+            i = i + 1
+        -1
+
+    me _drop_at(index: i64):
+        var engine = self.engines[index]
+        engine.shutdown()
+        self.window_ids.remove(index)
+        self.engines.remove(index)
+        self.widths.remove(index)
+        self.heights.remove(index)
+        self.backends.remove(index)
+        self.engines_released = self.engines_released + 1
+
+    me release(window_id: text):
+        """Shut down and forget `window_id`'s engine, if it has one."""
+        val index = self._index(window_id)
+        if index >= 0:
+            self._drop_at(index)
+
+    me release_all():
+        while self.window_ids.len() > 0:
+            self._drop_at(self.window_ids.len() - 1)
+
+    # reason: mirrors gui_session_content_frame_on_backend: pixel offsets/extent and scene/content revision counters.
+    # @allow(primitive_api)
+    me _render_retained(
+        session: UISession, window_id: text, parent_window_id: text,
+        offset_x: i32, offset_y: i32, width: i32, height: i32,
+        scene_revision: i64, content_revision: i64,
+        images: [Engine2dResolvedDrawIrImage], backend: text,
+    ) -> GuiContentBackendFrame:
+        """Strict GPU render on the window's retained engine (created on demand)."""
+        var index = self._index(window_id)
+        if index >= 0 and (self.widths[index] != width or self.heights[index] != height or
+                           self.backends[index] != backend):
+            self._drop_at(index)
+            index = -1
+        if width <= 0 or height <= 0:
+            return _gui_empty_backend_frame(
+                window_id, parent_window_id, offset_x, offset_y, width, height,
+                scene_revision, content_revision, backend, "", "empty-target")
+        if index < 0:
+            val created = match Engine2D.create_requested_backend(width, height, backend):
+                Ok(engine): engine
+                Err(reason):
+                    return _gui_empty_backend_frame(
+                        window_id, parent_window_id, offset_x, offset_y, width, height,
+                        scene_revision, content_revision, backend, "",
+                        "backend-unavailable: " + reason)
+            self.engines_created = self.engines_created + 1
+            self.window_ids.push(window_id)
+            self.engines.push(created)
+            self.widths.push(width)
+            self.heights.push(height)
+            self.backends.push(backend)
+            index = self.window_ids.len() - 1
+        else:
+            # Same reset the web fast path applies to a reused engine
+            # (simple_web_layout_engine2d_fast.spl): no pending compute batch
+            # from the previous frame (its handle was already submitted and
+            # freed, so binding on it demotes the frame to CPU), and no clip
+            # or mask left set (`clear` resets pixels only).
+            var reused = self.engines[index]
+            reused.vulkan_discard_stale_pending_compute()
+            reused.clear_clip()
+            reused.clear_mask()
+            self.engines[index] = reused
+        val out = _gui_render_content_on_engine(
+            self.engines[index], session, window_id, parent_window_id,
+            offset_x, offset_y, width, height, scene_revision, content_revision,
+            images, backend, false)
+        # Write the executor's engine back before any release so the device
+        # that is shut down is the one the frame actually used.
+        self.engines[index] = out.engine
+        if not out.engine_ok:
+            # A device that failed a frame (latched CPU fallback, unknown
+            # completion, poisoned font) is never reused.
+            self._drop_at(index)
+        out.frame
+
+    # reason: mirrors gui_session_content_frame_selected: pixel offsets/extent and scene/content revision counters.
+    # @allow(primitive_api)
+    me render_selected(
+        session: UISession, window_id: text, parent_window_id: text,
+        offset_x: i32, offset_y: i32, width: i32, height: i32,
+        scene_revision: i64, content_revision: i64,
+        images: [Engine2dResolvedDrawIrImage], backend: text,
+    ) -> GuiContentBackendFrame:
+        """`gui_session_content_frame_selected` with a retained GPU engine.
+
+        Same selection and fallback contract: "", "auto" and CPU lanes make
+        the one-shot CPU render (retaining nothing); any other backend renders
+        strictly on the window's retained engine, and a failure re-renders on
+        CPU with `gpu_fallback_reason` naming the GPU failure.
+        """
+        if _gui_renders_on_cpu(backend):
+            if self.window_ids.len() > 0:
+                # The compositor moved this window off its GPU backend.
+                self.release(window_id)
+            return gui_session_content_frame_on_backend(
+                session, window_id, parent_window_id, offset_x, offset_y,
+                width, height, scene_revision, content_revision, images, "cpu")
+        val first = self._render_retained(
+            session, window_id, parent_window_id, offset_x, offset_y,
+            width, height, scene_revision, content_revision, images, backend)
+        if first.fallback_reason == "" or first.fallback_reason == "empty-target":
+            return first
+        val cpu = gui_session_content_frame_on_backend(
+            session, window_id, parent_window_id, offset_x, offset_y,
+            width, height, scene_revision, content_revision, images, "cpu")
+        GuiContentBackendFrame(
+            frame: cpu.frame, requested_backend: backend,
+            resolved_backend: cpu.resolved_backend, readback: cpu.readback,
+            font_identity: cpu.font_identity,
+            fallback_reason: cpu.fallback_reason,
+            gpu_fallback_reason: backend + ": " + first.fallback_reason)
+
+# reason: mirrors HostedWindow.id raw i64 handle and readback provenance counters for pixel-free GUI content receipts.
+# @allow(primitive_api)
+pub struct GuiContentFrameReceipt:
+    """Pixel-free record of how one GUI content frame was produced."""
+    window_id: i64
+    # The compositor's selected backend name, as handed to the producer.
+    selected_backend: text
+    resolved_backend: text
+    readback_source: text
+    backend_handle: i64
+    device_identity: i64
+    pixel_count: i64
+    frame_checksum: u64
+    fallback_reason: text
+    gpu_fallback_reason: text
+
+# reason: mirrors HostedWindow.id raw i64 handle for pixel-free frame receipt construction.
+# @allow(primitive_api)
+pub fn gui_content_frame_receipt(window_id: i64, selected_backend: text,
+                                 rendered: GuiContentBackendFrame) -> GuiContentFrameReceipt:
+    GuiContentFrameReceipt(
+        window_id: window_id, selected_backend: selected_backend,
+        resolved_backend: rendered.resolved_backend,
+        readback_source: rendered.readback.source,
+        backend_handle: rendered.readback.backend_handle,
+        device_identity: rendered.readback.device_identity,
+        pixel_count: rendered.frame.pixels.len(),
+        frame_checksum: rendered.frame.checksum,
+        fallback_reason: rendered.fallback_reason,
+        gpu_fallback_reason: rendered.gpu_fallback_reason)
+
 fn gui_session_content_frame(
     session: UISession,
     window_id: text,
@@ -397,28 +841,11 @@ fn gui_session_content_frame(
     content_revision: i64,
     images: [Engine2dResolvedDrawIrImage],
 ) -> WmContentFrame:
-    if width <= 0 or height <= 0:
-        return wm_gui_content_frame_from_pixels(
-            window_id, parent_window_id, offset_x, offset_y,
-            width, height, [], scene_revision, content_revision, _gui_renderer_theme())
-    val composition = session.submit_widget_draw_ir(width, height, "cpu")
-    var engine = Engine2D.create_with_backend(width, height, "cpu")
-    # The canonical widget Draw IR begins with its package-derived opaque
-    # surface initializer. Keep the renderer neutral so it cannot shadow or
-    # compete with the selected ThemeRenderSnapshot.
-    engine.clear(gui_content_frame_clear_color())
-    val rendered = engine2d_draw_ir_adv_composition_with_images(
-        engine, composition, false, images
-    )
-    engine.shutdown()
-    if (rendered.fallback_required or rendered.skipped_command_count != rendered.occluded_command_count or
-        rendered.pixels.len() != width * height):
-        return wm_gui_content_frame_from_pixels(
-            window_id, parent_window_id, offset_x, offset_y,
-            width, height, [], scene_revision, content_revision, _gui_renderer_theme())
-    wm_gui_content_frame_from_pixels(
-        window_id, parent_window_id, offset_x, offset_y,
-        width, height, rendered.pixels, scene_revision, content_revision, _gui_renderer_theme())
+    gui_session_content_frame_on_backend(
+        session, window_id, parent_window_id, offset_x, offset_y,
+        width, height, scene_revision, content_revision, images, "cpu").frame
 
 export gui_content_frame_clear_color
 export GuiRetainedRenderSession
+export GuiContentBackendFrame
+export gui_session_content_frame_on_backend

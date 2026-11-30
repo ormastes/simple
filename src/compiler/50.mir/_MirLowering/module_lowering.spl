@@ -1,4 +1,6 @@
 use compiler.hir.function_cold_attrs_v1.{cold_has_export_attr_v1, cold_has_vhdl_metadata_v1, cold_vhdl_metadata_v1, cold_with_vhdl_metadata_v1}
+use compiler.common.data.collection_site_select_v1.{COLLECTION_SITE_MIR_EXTERN_FN_SYMBOLS, collection_site_selected_count_v1}
+use lazy compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_open_v1, site_alt_i64_bool_clear_v1, site_alt_i64_bool_set_v1, site_alt_pools_promote_v1}
 use compiler.common.cache_contract.mir_initializer_plan_v1.{MirInitializerStepV1, MirInitializerPlanV1}
 use compiler.mir.canonical_type_symbol_id_v1.{canonical_type_symbol_id_v1, canonical_type_symbol_table_sorted_v1}
 use compiler.mir._MirLowering.verification_calls_v1.*
@@ -794,6 +796,7 @@ impl MirLowering:
             local_hir_type_resource_states: [],
             fn_return_types: {},
             extern_fn_symbols: {},
+            extern_fn_symbols_alt: if collection_site_selected_count_v1() == 0: -1 else: site_alt_i64_bool_open_v1(COLLECTION_SITE_MIR_EXTERN_FN_SYMBOLS),
             extern_result_locals: {},
             static_scalar_locals: {},
             current_function_symbols: [],
@@ -3028,6 +3031,8 @@ impl MirLowering:
             self.field_map = {}
             self.bitfield_map = {}
             self.extern_fn_symbols = {}
+            if self.extern_fn_symbols_alt >= 0:
+                site_alt_i64_bool_clear_v1(self.extern_fn_symbols_alt)
             self.array_global_mutation_warned = {}
         # Only lower_module's completed prescan/emission loops read this
         # .values() scratch array. Do not promote a second owner of HIR bodies.
@@ -3099,6 +3104,13 @@ impl MirLowering:
             return Err("bootstrap MIR registry promotion failed for {module.name}")
         scope_decisions = scope_decisions | 16
         mir_section_profile_mark("s4_promote_mir_registries", module.name)
+        # A selected extern table lives in the collection-site pools (module
+        # globals no owner root reaches); its clear/put above allocated in this
+        # scope, so publish the pools before the arena is freed.
+        if self.extern_fn_symbols_alt >= 0 and not site_alt_pools_promote_v1():
+            val _ended_site_pools = mir_abort_reverse_reference_scope_v1(reverse_token)
+            if scope_trace: eprint(mir_scope_decision_trace_line_v1(scope_decisions, 5))
+            return Err("collection site pool promotion failed for {module.name}")
         if not bootstrap_fn_registries_promote():
             val _ended_fn_registries = mir_abort_reverse_reference_scope_v1(reverse_token)
             if scope_trace: eprint(mir_scope_decision_trace_line_v1(scope_decisions, 6))
@@ -3851,6 +3863,8 @@ impl MirLowering:
         self.field_map = {}
         self.bitfield_map = {}
         self.extern_fn_symbols = {}
+        if self.extern_fn_symbols_alt >= 0:
+            site_alt_i64_bool_clear_v1(self.extern_fn_symbols_alt)
         self.array_global_mutation_warned = {}
         # Build field map from struct and class definitions
         # (use while loops - for-in broken in compiled native code)
@@ -4270,7 +4284,10 @@ impl MirLowering:
                     # declaration, so a caller lowered earlier saw the extern's
                     # `-> i64` result as a declared scalar: `ext() == nil` folded
                     # to false and `take(ext())` boxed a nil word as Some.
-                    self.extern_fn_symbols[prescan_fn.symbol.id] = true
+                    if self.extern_fn_symbols_alt < 0:
+                        self.extern_fn_symbols[prescan_fn.symbol.id] = true
+                    else:
+                        site_alt_i64_bool_set_v1(self.extern_fn_symbols_alt, prescan_fn.symbol.id, true)
                 if prescan_trace:
                     eprint("[mir-prescan-function] done module={module.name} index={psi} name={prescan_fn.name}")
             psi = psi + 1
@@ -4361,7 +4378,10 @@ impl MirLowering:
             # Record the extern's symbol so call-result locals can be
             # excluded from nil-free scalar reasoning (see
             # extern_fn_symbols in mir_lowering_types.spl).
-            self.extern_fn_symbols[fn_.symbol.id] = true
+            if self.extern_fn_symbols_alt < 0:
+                self.extern_fn_symbols[fn_.symbol.id] = true
+            else:
+                site_alt_i64_bool_set_v1(self.extern_fn_symbols_alt, fn_.symbol.id, true)
             return
             # skip extern functions
         else:
