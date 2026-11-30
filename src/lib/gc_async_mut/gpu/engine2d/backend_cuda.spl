@@ -8,8 +8,18 @@ use std.gc_async_mut.gpu.engine2d.backend.{RenderBackend, Engine2DReadback, engi
 use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
 use std.gpu.engine2d.backend_software.{SoftwareBackend}
 use std.gpu.engine2d.backend_probe.{BackendProbeResult, backend_probe_initialized}
-use std.gpu.engine2d.backend_cuda_kernels.{cuda_2d_ptx_source}
-use std.gpu.engine2d.backend_cuda_launch_args.{CUDA_FONT_ARG_BYTES, _i64, _i64_from_u32, cuda_launch_args_read_i32, cuda_launch_args_write_i64, _read_u32_pixels_from_host, _write_clear_launch_args, _write_rect_launch_args, _write_image_launch_args, _write_generated_copy_launch_args, _write_gradient_launch_args, _write_line_launch_args, _write_circle_launch_args, _write_rounded_rect_launch_args, _write_font_atlas_composite_launch_args, _write_u32_pixels_to_host}
+use std.gpu.engine2d.backend_cuda_kernels.{cuda_2d_ptx_source, cuda_2d_ext_ptx_source}
+use std.gpu.engine2d.backend_cuda_launch_args.{
+    CUDA_FONT_ARG_BYTES, CUDA_2D_EXT_ARG_BYTES, _i64, _i64_from_u32,
+    cuda_launch_args_read_i32, cuda_launch_args_write_i64, _read_u32_pixels_from_host,
+    _write_clear_launch_args, _write_rect_launch_args, _write_image_launch_args,
+    _write_generated_copy_launch_args, _write_gradient_launch_args, _write_line_launch_args,
+    _write_circle_launch_args, _write_rounded_rect_launch_args,
+    _write_rect_clipped_launch_args, _write_rounded_rect_aa_launch_args,
+    _write_circle_clipped_launch_args, _write_triangle_launch_args,
+    _write_image_blend_clipped_launch_args,
+    _write_font_atlas_composite_launch_args, _write_u32_pixels_to_host
+}
 use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaSession}
 use std.gc_async_mut.cuda.{cuda_available, cuda_init, cuda_device_count, cuda_device_name, cuda_memcpy_htod, cuda_memcpy_dtoh, cuda_launch_kernel, CUDA_SUCCESS}
 use std.common.gpu.font_atlas_composite.{font_atlas_composite_program_version_valid, font_atlas_composite_cache_identity, font_atlas_subrect_pixels, font_destination_origin}
@@ -306,7 +316,33 @@ fn _cuda_2d_run_self_test(session: CudaSession, module: i64, device_name: text) 
         return _cuda_2d_self_test_failed(device_name, mismatch)
     _cuda_2d_kernel_ready(device_name)
 
+var _SHARED_CUDA_SESSION: CudaSession? = None
+var _CUDA_SELF_TEST_PASSED: bool = false
+var _CUDA_SELF_TEST_DEVICE_NAME: text = ""
+
+fn cuda_shared_session() -> CudaSession:
+    """Process-global CUDA context + compiled PTX modules (singleton)."""
+    if _SHARED_CUDA_SESSION.?:
+        var existing = _SHARED_CUDA_SESSION.unwrap()
+        if existing.is_valid() and existing.module_cache != 0:
+            existing.activate()
+            return existing
+    var s = CudaSession.create()
+    val status = s.init()
+    if status == CUDA_SUCCESS and s.is_valid():
+        val m = s.load_module(cuda_2d_ptx_source())
+        if m > 0:
+            s.module_cache = m
+            s.ensure_ext_module(cuda_2d_ext_ptx_source())
+            s.retain()
+            _SHARED_CUDA_SESSION = Some(s)
+    s
+
 fn probe_cuda_2d() -> BackendProbeResult:
+    if _CUDA_SELF_TEST_PASSED and _SHARED_CUDA_SESSION.?:
+        val s = _SHARED_CUDA_SESSION.unwrap()
+        if s.is_valid() and s.module_cache != 0:
+            return _cuda_2d_kernel_ready(_CUDA_SELF_TEST_DEVICE_NAME)
     if not cuda_available():
         var unavailable = BackendProbeResult.unavailable("cuda", "CUDA runtime unavailable")
         unavailable.api_name = "cuda"
@@ -326,18 +362,16 @@ fn probe_cuda_2d() -> BackendProbeResult:
         no_device.feature_gate = "cuda-device-unavailable"
         no_device.shader_format = "ptx"
         return no_device
-    var session = CudaSession.create()
-    val session_status = session.init()
-    if session_status != CUDA_SUCCESS:
+    var session = cuda_shared_session()
+    if not session.is_valid():
         return _cuda_context_failure("CUDA context creation failed before 2D render kernel load")
     val device_name = cuda_device_name(0)
-    val module = session.load_module(cuda_2d_ptx_source())
-    if module == 0:
-        session.release()
+    if session.module_cache == 0:
         return _cuda_2d_kernel_gap(device_name)
-    session.module_cache = module
-    val self_test = _cuda_2d_run_self_test(session, module, device_name)
-    session.release()
+    val self_test = _cuda_2d_run_self_test(session, session.module_cache, device_name)
+    if backend_probe_initialized(self_test):
+        _CUDA_SELF_TEST_PASSED = true
+        _CUDA_SELF_TEST_DEVICE_NAME = device_name
     self_test
 
 fn probe_cuda() -> BackendProbeResult:
@@ -352,8 +386,18 @@ fn probe_cuda_processing() -> BackendProbeResult:
 
 class CudaBackend:
     mirror: SoftwareBackend
+    mirror_initialized: bool
+    w: i32
+    h: i32
+    clip_x: i32
+    clip_y: i32
+    clip_w: i32
+    clip_h: i32
+    clip_enabled: bool
+    has_mask: bool
     session: CudaSession
     owns_session: bool
+    owns_framebuffer: bool
     initialized: bool
     d_framebuffer: i64
     framebuffer_bytes: i64
@@ -361,6 +405,8 @@ class CudaBackend:
     clear_args_ptr: i64
     rect_val_ptr: i64
     rect_args_ptr: i64
+    ext_val_ptr: i64
+    ext_args_ptr: i64
     font_val_ptr: i64
     font_args_ptr: i64
     d_font_atlas: i64
@@ -378,8 +424,18 @@ class CudaBackend:
     static fn create() -> CudaBackend:
         CudaBackend(
             mirror: SoftwareBackend.create(),
+            mirror_initialized: false,
+            w: 0,
+            h: 0,
+            clip_x: 0,
+            clip_y: 0,
+            clip_w: 0,
+            clip_h: 0,
+            clip_enabled: false,
+            has_mask: false,
             session: CudaSession.create(),
             owns_session: false,
+            owns_framebuffer: true,
             initialized: false,
             d_framebuffer: 0,
             framebuffer_bytes: 0,
@@ -387,6 +443,8 @@ class CudaBackend:
             clear_args_ptr: 0,
             rect_val_ptr: 0,
             rect_args_ptr: 0,
+            ext_val_ptr: 0,
+            ext_args_ptr: 0,
             font_val_ptr: 0,
             font_args_ptr: 0,
             d_font_atlas: 0,
@@ -417,6 +475,7 @@ class CudaBackend:
         self._cleanup_cuda_surface()
         self.session = session.retain()
         self.owns_session = true
+        self.session.activate()
         if self.session.module_cache == 0:
             val loaded = self.session.load_module(cuda_2d_ptx_source())
             if loaded == 0:
@@ -426,19 +485,15 @@ class CudaBackend:
                 self.initialized = false
                 return false
             self.session.module_cache = loaded
-            self.last_probe = _cuda_2d_run_self_test(self.session, loaded, cuda_device_name(0))
-            if not backend_probe_initialized(self.last_probe):
-                self.session.release()
-                self.owns_session = false
-                self.initialized = false
-                return false
-        else:
+        if not _CUDA_SELF_TEST_PASSED:
             self.last_probe = _cuda_2d_run_self_test(self.session, self.session.module_cache, cuda_device_name(0))
             if not backend_probe_initialized(self.last_probe):
                 self.session.release()
                 self.owns_session = false
                 self.initialized = false
                 return false
+            _CUDA_SELF_TEST_PASSED = true
+            _CUDA_SELF_TEST_DEVICE_NAME = cuda_device_name(0)
         val bytes = _i64(width) * _i64(height) * 4
         self.d_framebuffer = self.session.alloc(bytes)
         if self.d_framebuffer == 0:
@@ -448,18 +503,83 @@ class CudaBackend:
             self.initialized = false
             return false
         self.framebuffer_bytes = bytes
-        if not self._alloc_launch_buffers(bytes):
+        self.w = width
+        self.h = height
+        self.clip_x = 0
+        self.clip_y = 0
+        self.clip_w = width
+        self.clip_h = height
+        self.clip_enabled = false
+        self.has_mask = false
+        self.mirror_initialized = false
+        if not self._alloc_launch_buffers():
             self.last_probe = _cuda_context_failure("CUDA launch argument buffer allocation failed")
             self._cleanup_cuda_surface()
             self.session.release()
             self.owns_session = false
             self.initialized = false
             return false
-        if not self.mirror.init(width, height):
-            self.last_probe = BackendProbeResult.failed("cuda", "CUDA host mirror surface allocation failed")
-            self.last_probe.api_name = "cuda"
-            self.last_probe.feature_gate = "cuda_surface"
-            self.last_probe.shader_format = "ptx"
+        self.last_probe = _cuda_2d_kernel_ready(cuda_device_name(0))
+        self.owns_framebuffer = true
+        self.initialized = true
+        self.device_current = false
+        self.mirror_current = true
+        true
+
+    me init_with_session_borrowed_fb(width: i32, height: i32, session: CudaSession, borrowed_devptr: i64) -> bool:
+        """Initialize CUDA 2D backend using a shared session and borrowed device framebuffer pointer."""
+        if self.initialized or self.owns_session:
+            self.last_probe = _cuda_context_failure("CUDA backend already owns an active session")
+            return false
+        if width <= 0 or height <= 0:
+            self.last_probe = _cuda_context_failure("invalid CUDA framebuffer dimensions")
+            self.initialized = false
+            return false
+        if not session.is_valid():
+            self.last_probe = _cuda_context_failure("CUDA shared session is not initialized")
+            self.initialized = false
+            return false
+        if borrowed_devptr == 0:
+            self.last_probe = _cuda_context_failure("borrowed CUDA framebuffer pointer is null")
+            self.initialized = false
+            return false
+        self._cleanup_cuda_surface()
+        self.session = session.retain()
+        self.owns_session = true
+        self.session.activate()
+        if self.session.module_cache == 0:
+            val loaded = self.session.load_module(cuda_2d_ptx_source())
+            if loaded == 0:
+                self.last_probe = _cuda_2d_kernel_gap(cuda_device_name(0))
+                self.session.release()
+                self.owns_session = false
+                self.initialized = false
+                return false
+            self.session.module_cache = loaded
+        if not _CUDA_SELF_TEST_PASSED:
+            self.last_probe = _cuda_2d_run_self_test(self.session, self.session.module_cache, cuda_device_name(0))
+            if not backend_probe_initialized(self.last_probe):
+                self.session.release()
+                self.owns_session = false
+                self.initialized = false
+                return false
+            _CUDA_SELF_TEST_PASSED = true
+            _CUDA_SELF_TEST_DEVICE_NAME = cuda_device_name(0)
+        val bytes = _i64(width) * _i64(height) * 4
+        self.d_framebuffer = borrowed_devptr
+        self.owns_framebuffer = false
+        self.framebuffer_bytes = bytes
+        self.w = width
+        self.h = height
+        self.clip_x = 0
+        self.clip_y = 0
+        self.clip_w = width
+        self.clip_h = height
+        self.clip_enabled = false
+        self.has_mask = false
+        self.mirror_initialized = false
+        if not self._alloc_launch_buffers():
+            self.last_probe = _cuda_context_failure("CUDA launch argument buffer allocation failed")
             self._cleanup_cuda_surface()
             self.session.release()
             self.owns_session = false
@@ -467,19 +587,30 @@ class CudaBackend:
             return false
         self.last_probe = _cuda_2d_kernel_ready(cuda_device_name(0))
         self.initialized = true
-        self.device_current = false
-        self.mirror_current = true
+        self.device_current = true
+        self.mirror_current = false
         true
 
-    me _alloc_launch_buffers(bytes: i64) -> bool:
+    me _ensure_ext_module() -> bool:
+        if self.session.ext_module_cache != 0:
+            return true
+        self.session.ensure_ext_module(cuda_2d_ext_ptx_source()) != 0
+
+    me _alloc_launch_buffers() -> bool:
         self.clear_val_ptr = cuda_backend_alloc(CUDA_2D_CLEAR_ARG_BYTES)
         self.clear_args_ptr = cuda_backend_alloc(CUDA_2D_CLEAR_ARG_BYTES)
         self.rect_val_ptr = cuda_backend_alloc(72)
         self.rect_args_ptr = cuda_backend_alloc(72)
+        self.ext_val_ptr = cuda_backend_alloc(CUDA_2D_EXT_ARG_BYTES)
+        self.ext_args_ptr = cuda_backend_alloc(CUDA_2D_EXT_ARG_BYTES)
         self.font_val_ptr = cuda_backend_alloc(CUDA_FONT_ARG_BYTES)
         self.font_args_ptr = cuda_backend_alloc(CUDA_FONT_ARG_BYTES)
-        self.readback_ptr = cuda_backend_alloc(bytes)
-        if self.clear_val_ptr == 0 or self.clear_args_ptr == 0 or self.rect_val_ptr == 0 or self.rect_args_ptr == 0 or self.font_val_ptr == 0 or self.font_args_ptr == 0 or self.readback_ptr == 0:
+        # Defer readback_ptr allocation until read_pixels() or host fallback runs.
+        self.readback_ptr = 0
+        if (self.clear_val_ptr == 0 or self.clear_args_ptr == 0 or
+            self.rect_val_ptr == 0 or self.rect_args_ptr == 0 or
+            self.ext_val_ptr == 0 or self.ext_args_ptr == 0 or
+            self.font_val_ptr == 0 or self.font_args_ptr == 0):
             self._free_launch_buffers()
             return false
         cuda_backend_write_i64(self.clear_args_ptr, 0, self.clear_val_ptr)
@@ -496,6 +627,27 @@ class CudaBackend:
         cuda_backend_write_i64(self.rect_args_ptr, 56, self.rect_val_ptr + 56)
         true
 
+    me _ensure_readback_ptr() -> bool:
+        if self.readback_ptr > 0:
+            return true
+        if self.framebuffer_bytes <= 0:
+            return false
+        self.readback_ptr = cuda_backend_alloc(self.framebuffer_bytes)
+        self.readback_ptr > 0
+
+    me _ensure_mirror_allocated() -> bool:
+        if not self.mirror_initialized:
+            if self.w <= 0 or self.h <= 0:
+                return false
+            if not self.mirror.init(self.w, self.h):
+                return false
+            self.mirror_initialized = true
+        if self.clip_enabled:
+            self.mirror.set_clip(self.clip_x, self.clip_y, self.clip_w, self.clip_h)
+        else:
+            self.mirror.clear_clip()
+        true
+
     me _free_launch_buffers():
         if self.clear_val_ptr != 0:
             cuda_backend_free(self.clear_val_ptr, CUDA_2D_CLEAR_ARG_BYTES)
@@ -509,6 +661,12 @@ class CudaBackend:
         if self.rect_args_ptr != 0:
             cuda_backend_free(self.rect_args_ptr, 72)
             self.rect_args_ptr = 0
+        if self.ext_val_ptr != 0:
+            cuda_backend_free(self.ext_val_ptr, CUDA_2D_EXT_ARG_BYTES)
+            self.ext_val_ptr = 0
+        if self.ext_args_ptr != 0:
+            cuda_backend_free(self.ext_args_ptr, CUDA_2D_EXT_ARG_BYTES)
+            self.ext_args_ptr = 0
         if self.font_val_ptr != 0:
             cuda_backend_free(self.font_val_ptr, CUDA_FONT_ARG_BYTES)
             self.font_val_ptr = 0
@@ -524,6 +682,7 @@ class CudaBackend:
         self.completion_unknown = false
         self.device_current = false
         self.mirror_current = false
+        self.mirror_initialized = false
         self.last_image_kernel = ""
         self._free_launch_buffers()
         if self.d_font_atlas != 0:
@@ -533,17 +692,27 @@ class CudaBackend:
         self.font_atlas_generation = -1
         self.font_atlas_owner_identity = ""
         if self.d_framebuffer != 0:
-            self.session.free(self.d_framebuffer)
+            if self.owns_framebuffer:
+                self.session.free(self.d_framebuffer)
             self.d_framebuffer = 0
+        self.owns_framebuffer = true
         self.framebuffer_bytes = 0
 
     me _copy_mirror_to_device() -> bool:
         if not self.initialized or not self.session.is_valid() or self.d_framebuffer == 0 or self.framebuffer_bytes <= 0:
             return false
+        if not self.mirror_initialized:
+            # No host draws ever ran yet; zero-init device framebuffer cleanly via clear kernel.
+            _write_clear_launch_args(self.clear_val_ptr, self.clear_args_ptr, self.d_framebuffer, 0u32, self.w, self.h)
+            val clear_rc = self.session.fill_kernel(_i64(self.w), _i64(self.h), self.clear_args_ptr)
+            if clear_rc == CUDA_SUCCESS:
+                self.device_current = true
+                return true
+            return false
         if not self._ensure_mirror_current():
             return false
         val pixels = self.mirror.read_pixels()
-        val expected_pixels = self.width() * self.height()
+        val expected_pixels = self.w * self.h
         if pixels.len() != expected_pixels:
             return false
         val host_pixels = cuda_backend_alloc(self.framebuffer_bytes)
@@ -558,19 +727,27 @@ class CudaBackend:
         false
 
     me _ensure_mirror_current() -> bool:
-        if self.mirror_current:
+        if self.mirror_current and self.mirror_initialized:
             return true
-        if not self.initialized or not self.session.is_valid() or self.readback_ptr == 0 or self.d_framebuffer == 0:
+        if not self.device_current:
+            return self._ensure_mirror_allocated()
+        if not self.initialized or not self.session.is_valid() or self.d_framebuffer == 0:
+            return false
+        if not self._ensure_readback_ptr():
             return false
         if self.session.sync() != CUDA_SUCCESS:
             self._quarantine_completion_unknown()
             return false
         if cuda_memcpy_dtoh(self.readback_ptr, self.d_framebuffer, self.framebuffer_bytes) != CUDA_SUCCESS:
             return false
-        val pixels = _read_u32_pixels_from_host(self.readback_ptr, self.width() * self.height())
-        if pixels.len() != self.width() * self.height():
+        val pixels = _read_u32_pixels_from_host(self.readback_ptr, self.w * self.h)
+        if pixels.len() != self.w * self.h:
             return false
+        self.mirror.w = self.w
+        self.mirror.h = self.h
+        self.mirror.initialized = true
         self.mirror.buf = pixels
+        self.mirror_initialized = true
         self.mirror_current = true
         true
 
@@ -583,7 +760,13 @@ class CudaBackend:
         if self.completion_unknown or self.session.completion_unknown:
             self._quarantine_completion_unknown()
             return false
-        self._ensure_mirror_current()
+        if not self._ensure_mirror_current():
+            return false
+        if self.clip_enabled:
+            self.mirror.set_clip(self.clip_x, self.clip_y, self.clip_w, self.clip_h)
+        else:
+            self.mirror.clear_clip()
+        true
 
     me _finish_cpu_path():
         self.cpu_fallback_used = true
@@ -651,6 +834,8 @@ class CudaBackend:
     me _draw_image_blend_or_fallback(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
         if w <= 0 or h <= 0:
             return
+        if self._draw_image_blend_ext_kernel(x, y, w, h, pixels):
+            return
         if self._draw_image_kernel("kernel_draw_image_blend", x, y, w, h, pixels):
             return
         if self.completion_unknown:
@@ -659,6 +844,50 @@ class CudaBackend:
             return
         self.mirror.draw_image_blend(x, y, w, h, pixels)
         self._finish_cpu_path()
+
+    me _draw_image_blend_ext_kernel(x: i32, y: i32, w: i32, h: i32, pixels: [u32]) -> bool:
+        if not self.initialized or not self.session.is_valid() or self.d_framebuffer == 0:
+            return false
+        if w <= 0 or h <= 0 or pixels.len() < _i64(w) * _i64(h):
+            return false
+        if not self._ensure_device_current():
+            return false
+        if not self._ensure_ext_module():
+            return false
+        val total = _i64(w) * _i64(h)
+        val image_bytes = total * 4
+        val host_pixels = cuda_backend_alloc(image_bytes)
+        val d_pixels = self.session.alloc(image_bytes)
+        if host_pixels != 0 and d_pixels != 0:
+            _write_u32_pixels_to_host(host_pixels, pixels, total as i32)
+            if cuda_memcpy_htod(d_pixels, host_pixels, image_bytes) == CUDA_SUCCESS:
+                _write_image_blend_clipped_launch_args(
+                    self.ext_val_ptr, self.ext_args_ptr, self.d_framebuffer, d_pixels,
+                    x, y, w, h, self.w, self.h,
+                    self.clip_x, self.clip_y, self.clip_w, self.clip_h, self.clip_enabled
+                )
+                val gx = (_i64(w) + 15) / 16
+                val gy = (_i64(h) + 15) / 16
+                val rc = self.session.launch_ext_kernel_args("kernel_draw_image_blend_clipped", gx, gy, 1, 16, 16, 1, self.ext_args_ptr)
+                if rc == CUDA_SUCCESS:
+                    if self.session.sync() == CUDA_SUCCESS:
+                        self.last_image_kernel = "kernel_draw_image_blend_clipped"
+                        self._mark_device_mutation()
+                        cuda_backend_free(host_pixels, image_bytes)
+                        self.session.free(d_pixels)
+                        return true
+                    cuda_backend_free(host_pixels, image_bytes)
+                    self.session.free(d_pixels)
+                    self._quarantine_completion_unknown()
+                    return false
+            cuda_backend_free(host_pixels, image_bytes)
+            self.session.free(d_pixels)
+        else:
+            if host_pixels != 0:
+                cuda_backend_free(host_pixels, image_bytes)
+            if d_pixels != 0:
+                self.session.free(d_pixels)
+        false
 
     me _upload_font_atlas(batch: FontRenderBatch) -> bool:
         if not self.initialized or not self.session.is_valid() or not batch.valid or batch.atlas_width <= 0 or batch.atlas_height <= 0:
@@ -724,7 +953,7 @@ class CudaBackend:
             return 0
         if not batch.valid or batch.quads.len() == 0 or not self.initialized:
             return 0
-        if self.mirror.clip_enabled or self.mirror.mask_buf.len() != 0:
+        if self.clip_enabled or self.has_mask:
             return 0
         if not self.session.font_module_ready():
             return 0
@@ -787,22 +1016,21 @@ impl RenderBackend for CudaBackend:
         if not backend_probe_initialized(self.last_probe):
             self.initialized = false
             return false
-        var session = CudaSession.create()
-        val session_status = session.init()
-        if session_status != CUDA_SUCCESS:
+        var session = cuda_shared_session()
+        if not session.is_valid():
             self.last_probe = _cuda_context_failure("CUDA shared session initialization failed")
             self.initialized = false
             return false
         if not self.init_with_session(width, height, session):
-            session.release()
             self.owns_session = false
             return false
-        session.release()
         true
 
     me shutdown():
         self._cleanup_cuda_surface()
-        self.mirror.shutdown()
+        if self.mirror_initialized:
+            self.mirror.shutdown()
+            self.mirror_initialized = false
         if self.owns_session:
             self.session.release()
             self.owns_session = false
@@ -820,8 +1048,8 @@ impl RenderBackend for CudaBackend:
         self.mirror.clear(color)
         self._finish_cpu_path()
     me draw_rect(x: i32, y: i32, w: i32, h: i32, color: u32):
-        if (self.initialized and not self.mirror.clip_enabled and
-                self.mirror.mask_buf.len() == 0 and self._ensure_device_current()):
+        if (self.initialized and not self.clip_enabled and
+                not self.has_mask and self._ensure_device_current()):
             if w <= 0 or h <= 0:
                 return
             cuda_backend_write_i64(self.rect_val_ptr, 0, self.d_framebuffer)
@@ -843,31 +1071,28 @@ impl RenderBackend for CudaBackend:
         self.mirror.draw_rect(x, y, w, h, color)
         self._finish_cpu_path()
     me draw_rect_filled(x: i32, y: i32, w: i32, h: i32, color: u32):
-        if (self.initialized and not self.mirror.clip_enabled and
-                self.mirror.mask_buf.len() == 0 and self._ensure_device_current()):
-            if w <= 0 or h <= 0:
-                return
-            cuda_backend_write_i64(self.rect_val_ptr, 0, self.d_framebuffer)
-            cuda_backend_write_i64(self.rect_val_ptr, 8, _i64(x))
-            cuda_backend_write_i64(self.rect_val_ptr, 16, _i64(y))
-            cuda_backend_write_i64(self.rect_val_ptr, 24, _i64(w))
-            cuda_backend_write_i64(self.rect_val_ptr, 32, _i64(h))
-            cuda_backend_write_i64(self.rect_val_ptr, 40, _i64_from_u32(color))
-            cuda_backend_write_i64(self.rect_val_ptr, 48, _i64(self.width()))
-            cuda_backend_write_i64(self.rect_val_ptr, 56, _i64(self.height()))
-            val total = _i64(w) * _i64(h)
-            val grid_x = (total + CUDA_2D_BLOCK_SIZE - 1) / CUDA_2D_BLOCK_SIZE
-            val rc = self.session.launch_kernel_args("kernel_draw_rect_filled", grid_x, 1, 1, CUDA_2D_BLOCK_SIZE, 1, 1, self.rect_args_ptr)
-            if rc == CUDA_SUCCESS:
-                self._mark_device_mutation()
-                return
+        if w <= 0 or h <= 0 or (((color >> 24) & 0xFFu32) == 0u32):
+            return
+        if self.initialized and not self.has_mask and self._ensure_device_current():
+            if self._ensure_ext_module():
+                _write_rect_clipped_launch_args(
+                    self.ext_val_ptr, self.ext_args_ptr, self.d_framebuffer,
+                    x, y, w, h, color, self.w, self.h,
+                    self.clip_x, self.clip_y, self.clip_w, self.clip_h, self.clip_enabled
+                )
+                val gx = (_i64(w) + 15) / 16
+                val gy = (_i64(h) + 15) / 16
+                val rc = self.session.launch_ext_kernel_args("kernel_draw_rect_filled_clipped", gx, gy, 1, 16, 16, 1, self.ext_args_ptr)
+                if rc == CUDA_SUCCESS:
+                    self._mark_device_mutation()
+                    return
         if not self._begin_cpu_path():
             return
         self.mirror.draw_rect_filled(x, y, w, h, color)
         self._finish_cpu_path()
     me draw_line(x1: i32, y1: i32, x2: i32, y2: i32, color: u32, thickness: i32):
         if (self.initialized and thickness > 0 and
-                not self.mirror.clip_enabled and self.mirror.mask_buf.len() == 0 and self._ensure_device_current()):
+                not self.clip_enabled and not self.has_mask and self._ensure_device_current()):
             _write_line_launch_args(self.rect_val_ptr, self.rect_args_ptr, self.d_framebuffer, x1, y1, x2, y2, color, thickness, self.width(), self.height())
             var dx = x2 - x1
             if dx < 0:
@@ -887,25 +1112,22 @@ impl RenderBackend for CudaBackend:
         self.mirror.draw_line(x1, y1, x2, y2, color, thickness)
         self._finish_cpu_path()
     me draw_circle(cx: i32, cy: i32, r: i32, color: u32):
-        # KNOWN PARITY NOTE: kernel_draw_circle uses a per-pixel distance annulus
-        # ((r-1)² ≤ dx²+dy² ≤ r²) — a pre-existing semantic mismatch vs the CPU
-        # sw_midpoint loop. The Metal backend was aligned to CPU midpoint in
-        # engine2d_cpu_metal_primitive_raster_divergence fix (2026-06-05).
-        # CUDA realignment is tracked as follow-up work: do not remove this note
-        # until the PTX kernel is updated to match sw_midpoint output.
         if r == 0:
             self.draw_rect_filled(cx, cy, 1, 1, color)
             return
-        if (self.initialized and r > 0 and
-                not self.mirror.clip_enabled and self.mirror.mask_buf.len() == 0 and self._ensure_device_current()):
-            _write_circle_launch_args(self.rect_val_ptr, self.rect_args_ptr, self.d_framebuffer, cx, cy, r, color, self.width(), self.height(), 0)
-            val diameter = 2 * r + 1
-            val total = _i64(diameter) * _i64(diameter)
-            val grid_x = (total + CUDA_2D_BLOCK_SIZE - 1) / CUDA_2D_BLOCK_SIZE
-            val rc = self.session.launch_kernel_args("kernel_draw_circle", grid_x, 1, 1, CUDA_2D_BLOCK_SIZE, 1, 1, self.rect_args_ptr)
-            if rc == CUDA_SUCCESS:
-                self._mark_device_mutation()
-                return
+        if self.initialized and r > 0 and not self.has_mask and self._ensure_device_current():
+            if self._ensure_ext_module():
+                _write_circle_clipped_launch_args(
+                    self.ext_val_ptr, self.ext_args_ptr, self.d_framebuffer,
+                    cx, cy, r, color, self.w, self.h, 0,
+                    self.clip_x, self.clip_y, self.clip_w, self.clip_h, self.clip_enabled
+                )
+                val diameter = _i64(2) * _i64(r) + 1
+                val gx = (diameter + 15) / 16
+                val rc = self.session.launch_ext_kernel_args("kernel_draw_circle_clipped", gx, gx, 1, 16, 16, 1, self.ext_args_ptr)
+                if rc == CUDA_SUCCESS:
+                    self._mark_device_mutation()
+                    return
         if not self._begin_cpu_path():
             return
         self.mirror.draw_circle(cx, cy, r, color)
@@ -914,29 +1136,25 @@ impl RenderBackend for CudaBackend:
         if r == 0:
             self.draw_rect_filled(cx, cy, 1, 1, color)
             return
-        if (self.initialized and r > 0 and
-                not self.mirror.clip_enabled and self.mirror.mask_buf.len() == 0 and self._ensure_device_current()):
-            _write_circle_launch_args(self.rect_val_ptr, self.rect_args_ptr, self.d_framebuffer, cx, cy, r, color, self.width(), self.height(), 1)
-            val diameter = 2 * r + 1
-            val total = _i64(diameter) * _i64(diameter)
-            val grid_x = (total + CUDA_2D_BLOCK_SIZE - 1) / CUDA_2D_BLOCK_SIZE
-            val rc = self.session.launch_kernel_args("kernel_draw_circle_filled", grid_x, 1, 1, CUDA_2D_BLOCK_SIZE, 1, 1, self.rect_args_ptr)
-            if rc == CUDA_SUCCESS:
-                self._mark_device_mutation()
-                return
+        if self.initialized and r > 0 and not self.has_mask and self._ensure_device_current():
+            if self._ensure_ext_module():
+                _write_circle_clipped_launch_args(
+                    self.ext_val_ptr, self.ext_args_ptr, self.d_framebuffer,
+                    cx, cy, r, color, self.w, self.h, 1,
+                    self.clip_x, self.clip_y, self.clip_w, self.clip_h, self.clip_enabled
+                )
+                val diameter = _i64(2) * _i64(r) + 1
+                val gx = (diameter + 15) / 16
+                val rc = self.session.launch_ext_kernel_args("kernel_draw_circle_clipped", gx, gx, 1, 16, 16, 1, self.ext_args_ptr)
+                if rc == CUDA_SUCCESS:
+                    self._mark_device_mutation()
+                    return
         if not self._begin_cpu_path():
             return
         self.mirror.draw_circle_filled(cx, cy, r, color)
         self._finish_cpu_path()
     me draw_rounded_rect(x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32):
-        # KNOWN PARITY NOTE: kernel_draw_rounded_rect is a FILLED interior test
-        # (corners excluded via distance check, interior pixels painted). The CPU
-        # draw_rounded_rect draws an OUTLINE only. This is a pre-existing semantic
-        # mismatch. The Metal backend was aligned to CPU outline semantics in
-        # engine2d_cpu_metal_primitive_raster_divergence fix (2026-06-05).
-        # CUDA realignment is tracked as follow-up work: do not remove this note
-        # until the PTX kernel is updated to draw outline matching sw_corner_arc.
-        if w <= 0 or h <= 0:
+        if w <= 0 or h <= 0 or (((color >> 24) & 0xFFu32) == 0u32):
             return
         var r = radius
         if r < 0:
@@ -945,27 +1163,60 @@ impl RenderBackend for CudaBackend:
             r = w / 2
         if r > h / 2:
             r = h / 2
-        if (self.initialized and not self.mirror.clip_enabled and
-                self.mirror.mask_buf.len() == 0 and self._ensure_device_current()):
-            _write_rounded_rect_launch_args(self.rect_val_ptr, self.rect_args_ptr, self.d_framebuffer, x, y, w, h, r, color, self.width(), self.height())
-            val total = _i64(w) * _i64(h)
-            val grid_x = (total + CUDA_2D_BLOCK_SIZE - 1) / CUDA_2D_BLOCK_SIZE
-            val rc = self.session.launch_kernel_args("kernel_draw_rounded_rect", grid_x, 1, 1, CUDA_2D_BLOCK_SIZE, 1, 1, self.rect_args_ptr)
-            if rc == CUDA_SUCCESS:
-                self._mark_device_mutation()
-                return
+        if self.initialized and not self.has_mask and self._ensure_device_current():
+            if self._ensure_ext_module():
+                _write_rounded_rect_aa_launch_args(
+                    self.ext_val_ptr, self.ext_args_ptr, self.d_framebuffer,
+                    x, y, w, h, r, color, self.w, self.h,
+                    self.clip_x, self.clip_y, self.clip_w, self.clip_h, self.clip_enabled
+                )
+                val gx = (_i64(w) + 15) / 16
+                val gy = (_i64(h) + 15) / 16
+                val rc = self.session.launch_ext_kernel_args("kernel_draw_rounded_rect_aa", gx, gy, 1, 16, 16, 1, self.ext_args_ptr)
+                if rc == CUDA_SUCCESS:
+                    self._mark_device_mutation()
+                    return
         if not self._begin_cpu_path():
             return
         self.mirror.draw_rounded_rect(x, y, w, h, radius, color)
         self._finish_cpu_path()
     me draw_triangle_filled(x1: i32, y1: i32, x2: i32, y2: i32, x3: i32, y3: i32, color: u32):
+        if (((color >> 24) & 0xFFu32) == 0u32):
+            return
+        var min_x = x1
+        var max_x = x1
+        var min_y = y1
+        var max_y = y1
+        if x2 < min_x: min_x = x2
+        if x3 < min_x: min_x = x3
+        if x2 > max_x: max_x = x2
+        if x3 > max_x: max_x = x3
+        if y2 < min_y: min_y = y2
+        if y3 < min_y: min_y = y3
+        if y2 > max_y: max_y = y2
+        if y3 > max_y: max_y = y3
+        val box_w = max_x - min_x + 1
+        val box_h = max_y - min_y + 1
+        if box_w > 0 and box_h > 0 and self.initialized and not self.has_mask and self._ensure_device_current():
+            if self._ensure_ext_module():
+                _write_triangle_launch_args(
+                    self.ext_val_ptr, self.ext_args_ptr, self.d_framebuffer,
+                    x1, y1, x2, y2, x3, y3, color, self.w, self.h, min_x, min_y, box_w, box_h,
+                    self.clip_x, self.clip_y, self.clip_w, self.clip_h, self.clip_enabled
+                )
+                val gx = (_i64(box_w) + 15) / 16
+                val gy = (_i64(box_h) + 15) / 16
+                val rc = self.session.launch_ext_kernel_args("kernel_draw_triangle_filled", gx, gy, 1, 16, 16, 1, self.ext_args_ptr)
+                if rc == CUDA_SUCCESS:
+                    self._mark_device_mutation()
+                    return
         if not self._begin_cpu_path():
             return
         self.mirror.draw_triangle_filled(x1, y1, x2, y2, x3, y3, color)
         self._finish_cpu_path()
     me draw_gradient_rect(x: i32, y: i32, w: i32, h: i32, top_color: u32, bottom_color: u32):
-        if (self.initialized and not self.mirror.clip_enabled and
-                self.mirror.mask_buf.len() == 0 and self._ensure_device_current()):
+        if (self.initialized and not self.clip_enabled and
+                not self.has_mask and self._ensure_device_current()):
             if w <= 0 or h <= 0:
                 return
             _write_gradient_launch_args(self.rect_val_ptr, self.rect_args_ptr, self.d_framebuffer, x, y, w, h, top_color, bottom_color, self.width(), self.height())
@@ -989,7 +1240,7 @@ impl RenderBackend for CudaBackend:
         val text_buf = text_transparent_blit_buffer(text_val, color, font_size)
         if text_buf.is_empty():
             return
-        if self._draw_image_kernel("kernel_draw_image_nonzero", x, y, text_buf.width, text_buf.height, text_buf.pixels):
+        if not self.clip_enabled and not self.has_mask and self._draw_image_kernel("kernel_draw_image_nonzero", x, y, text_buf.width, text_buf.height, text_buf.pixels):
             return
         if self.completion_unknown:
             return
@@ -1002,10 +1253,10 @@ impl RenderBackend for CudaBackend:
             return
         val full_frame = (
             x == 0 and y == 0 and w == self.width() and h == self.height() and
-            not self.mirror.clip_enabled and self.mirror.mask_buf.len() == 0
+            not self.clip_enabled and not self.has_mask
         )
         val kernel_name = if full_frame: "simple_2d_copy_u32" else: "kernel_draw_image"
-        if self._draw_image_kernel(kernel_name, x, y, w, h, pixels):
+        if not self.clip_enabled and not self.has_mask and self._draw_image_kernel(kernel_name, x, y, w, h, pixels):
             return
         if self.completion_unknown:
             return
@@ -1014,15 +1265,37 @@ impl RenderBackend for CudaBackend:
         self.mirror.draw_image(x, y, w, h, pixels)
         self._finish_cpu_path()
     me draw_image_blend(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
-        self._draw_image_blend_or_fallback(x, y, w, h, pixels)
+        if not self.has_mask:
+            self._draw_image_blend_or_fallback(x, y, w, h, pixels)
+            return
+        if self.completion_unknown or not self._begin_cpu_path():
+            return
+        self.mirror.draw_image_blend(x, y, w, h, pixels)
+        self._finish_cpu_path()
     me set_clip(x: i32, y: i32, w: i32, h: i32):
-        self.mirror.set_clip(x, y, w, h)
+        self.clip_x = x
+        self.clip_y = y
+        self.clip_w = w
+        self.clip_h = h
+        self.clip_enabled = true
+        if self.mirror_initialized:
+            self.mirror.set_clip(x, y, w, h)
     me clear_clip():
-        self.mirror.clear_clip()
+        self.clip_enabled = false
+        self.clip_x = 0
+        self.clip_y = 0
+        self.clip_w = self.w
+        self.clip_h = self.h
+        if self.mirror_initialized:
+            self.mirror.clear_clip()
     me set_mask(mask_pixels: [u8], w: i32, h: i32):
+        self._ensure_mirror_allocated()
         self.mirror.set_mask(mask_pixels, w, h)
+        self.has_mask = mask_pixels.len() > 0
     me clear_mask():
-        self.mirror.clear_mask()
+        self.has_mask = false
+        if self.mirror_initialized:
+            self.mirror.clear_mask()
     me submit_batch() -> bool:
         # Immediate-mode backend: nothing buffered to flush.
         true
@@ -1033,7 +1306,8 @@ impl RenderBackend for CudaBackend:
         if self.initialized and self.device_current and not self.completion_unknown:
             if self.session.sync() != CUDA_SUCCESS:
                 self._quarantine_completion_unknown()
-        self.mirror.present()
+        if self.mirror_initialized:
+            self.mirror.present()
     me read_pixels() -> [u32]:
         self.read_pixels_with_source().pixels
 
@@ -1042,15 +1316,21 @@ impl RenderBackend for CudaBackend:
             self._quarantine_completion_unknown()
         if self.completion_unknown:
             return engine2d_readback([], "completion_unknown")
-        if self.device_current and self.initialized and self.readback_ptr > 0 and self.d_framebuffer > 0:
+        if self.device_current and self.initialized and self.d_framebuffer > 0:
+            if not self._ensure_readback_ptr():
+                return engine2d_readback([], "readback_failed")
             val sync_rc = self.session.sync()
             if sync_rc != CUDA_SUCCESS:
                 self._quarantine_completion_unknown()
                 return engine2d_readback([], "completion_unknown")
             val rc = cuda_memcpy_dtoh(self.readback_ptr, self.d_framebuffer, self.framebuffer_bytes)
             if rc == CUDA_SUCCESS:
-                val pixels = _read_u32_pixels_from_host(self.readback_ptr, self.width() * self.height())
+                val pixels = _read_u32_pixels_from_host(self.readback_ptr, self.w * self.h)
+                self.mirror.w = self.w
+                self.mirror.h = self.h
+                self.mirror.initialized = true
                 self.mirror.buf = pixels
+                self.mirror_initialized = true
                 self.mirror_current = true
                 if self.cpu_fallback_used:
                     return engine2d_readback_with_identity(pixels, "cpu_fallback", 0, 0)
@@ -1060,12 +1340,19 @@ impl RenderBackend for CudaBackend:
                 return engine2d_readback_with_identity(pixels, "device_readback", self.d_framebuffer, device_identity)
             return engine2d_readback([], "readback_failed")
         if self.mirror_current:
-            val source = if self.cpu_fallback_used: "cpu_fallback" else: "cpu_mirror"
-            return engine2d_readback(self.mirror.read_pixels(), source)
+            if self.mirror_initialized:
+                val source = if self.cpu_fallback_used: "cpu_fallback" else: "cpu_mirror"
+                return engine2d_readback(self.mirror.read_pixels(), source)
+            if self.w > 0 and self.h > 0:
+                val blank: [u32] = [0u32; self.w * self.h]
+                return engine2d_readback(blank, "cpu_mirror")
+        if self.w > 0 and self.h > 0:
+            val blank: [u32] = [0u32; self.w * self.h]
+            return engine2d_readback(blank, "cpu_mirror")
         engine2d_readback([], "readback_failed")
     fn width() -> i32:
-        self.mirror.width()
+        self.w
     fn height() -> i32:
-        self.mirror.height()
+        self.h
 
-export cuda_2d_ptx_source
+export cuda_2d_ptx_source, cuda_2d_ext_ptx_source, cuda_shared_session

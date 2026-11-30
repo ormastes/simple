@@ -80,6 +80,91 @@ pub extern "C" fn rt_vulkan_alloc_buffer(_size: i64, _usage: i64) -> i64 {
 
 #[no_mangle]
 #[cfg(feature = "vulkan")]
+pub extern "C" fn rt_vulkan_alloc_external_buffer(size: i64, usage: i64) -> i64 {
+    #[cfg(unix)]
+    {
+        if size <= 0 {
+            return 0;
+        }
+        let mut state = STATE.lock();
+        let device = match state.require_device() {
+            Ok(d) => d,
+            Err(e) => {
+                state.set_error(e);
+                return 0;
+            }
+        };
+        let buf_usage = BufferUsage {
+            storage: (usage & 0x80) != 0,
+            uniform: (usage & 0x10) != 0,
+            vertex: (usage & 0x40) != 0,
+            index: (usage & 0x20) != 0,
+            transfer_src: (usage & 0x01) != 0,
+            transfer_dst: (usage & 0x02) != 0,
+        };
+        let buf_usage = if !buf_usage.storage && !buf_usage.uniform && !buf_usage.vertex && !buf_usage.index {
+            BufferUsage::storage()
+        } else {
+            buf_usage
+        };
+        match VulkanBuffer::new_external_opaque_fd(device, size as u64, buf_usage) {
+            Ok(buf) => {
+                let h = alloc_handle();
+                state.buffers.insert(h, Arc::new(buf));
+                h
+            }
+            Err(e) => {
+                state.set_error(format!("alloc_external_buffer: {e}"));
+                0
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (size, usage);
+        0
+    }
+}
+
+#[no_mangle]
+#[cfg(not(feature = "vulkan"))]
+pub extern "C" fn rt_vulkan_alloc_external_buffer(_size: i64, _usage: i64) -> i64 {
+    0
+}
+
+#[no_mangle]
+#[cfg(feature = "vulkan")]
+pub extern "C" fn rt_vulkan_export_buffer_fd(handle: i64) -> i64 {
+    #[cfg(unix)]
+    {
+        let mut state = STATE.lock();
+        let Some(buf) = state.buffers.get(&handle).cloned() else {
+            state.set_error(format!("export_buffer_fd: unknown handle {handle}"));
+            return -1;
+        };
+        match buf.export_opaque_fd() {
+            Ok(fd) => i64::from(fd),
+            Err(e) => {
+                state.set_error(format!("export_buffer_fd: {e}"));
+                -1
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = handle;
+        -1
+    }
+}
+
+#[no_mangle]
+#[cfg(not(feature = "vulkan"))]
+pub extern "C" fn rt_vulkan_export_buffer_fd(_handle: i64) -> i64 {
+    -1
+}
+
+#[no_mangle]
+#[cfg(feature = "vulkan")]
 pub extern "C" fn rt_vulkan_free_buffer(handle: i64) -> i64 {
     let mut state = STATE.lock();
     if state.buffers.remove(&handle).is_some() {
@@ -144,13 +229,106 @@ pub extern "C" fn rt_vulkan_unmap_memory(_handle: i64) -> i64 {
 /// payload has to be exploded into four array stores per word on the Simple
 /// side before it can be uploaded. Here the widening happens over the whole
 /// array at once.
+#[cfg(feature = "vulkan")]
+fn copy_u32_slice_to_buffer(handle: i64, words: RuntimeValue, req_len: Option<i64>, offset: i64) -> i64 {
+    let Ok(offset_u64) = u64::try_from(offset) else {
+        return 0;
+    };
+    let Some(array_ptr) = crate::value::heap::get_typed_ptr::<RuntimeArray>(words, HeapObjectType::Array) else {
+        return 0;
+    };
+    let array = unsafe { &*array_ptr };
+    if array.len > array.capacity || array.data.is_null() || array.is_byte_packed() {
+        return 0;
+    }
+    let Ok(avail_words) = usize::try_from(array.len) else {
+        return 0;
+    };
+    let word_count = match req_len {
+        Some(n) => {
+            let Ok(n_usize) = usize::try_from(n) else {
+                return 0;
+            };
+            if n_usize > avail_words {
+                return 0;
+            }
+            n_usize
+        }
+        None => avail_words,
+    };
+    let Some(byte_count) = word_count.checked_mul(4) else {
+        return 0;
+    };
+    let slice = &unsafe { array.as_slice() }[..word_count];
+    let buf = {
+        let mut state = STATE.lock();
+        match state.buffers.get(&handle).cloned() {
+            Some(b) => b,
+            None => {
+                state.set_error(format!("copy_to_buffer_u32: unknown handle {handle}"));
+                return 0;
+            }
+        }
+    };
+    match buf.upload_with_at(byte_count as u64, offset_u64, |dst| {
+        for (idx, element) in slice.iter().enumerate() {
+            if !element.is_int() {
+                return Err(crate::vulkan::VulkanError::BufferError(
+                    "non-integer element in copy_to_buffer_u32".to_string(),
+                ));
+            }
+            let raw = element.as_int();
+            let widened = if raw < 0 {
+                if raw < i64::from(i32::MIN) {
+                    return Err(crate::vulkan::VulkanError::BufferError(
+                        "u32 element out of range".to_string(),
+                    ));
+                }
+                (raw as i32) as u32
+            } else {
+                u32::try_from(raw).map_err(|_| {
+                    crate::vulkan::VulkanError::BufferError("u32 element out of range".to_string())
+                })?
+            };
+            let off = idx * 4;
+            dst[off..off + 4].copy_from_slice(&widened.to_le_bytes());
+        }
+        Ok(())
+    }) {
+        Ok(()) => 1,
+        Err(e) => {
+            STATE.lock().set_error(format!("copy_to_buffer_u32: {e}"));
+            0
+        }
+    }
+}
+
 #[no_mangle]
 #[cfg(feature = "vulkan")]
 pub extern "C" fn rt_vulkan_copy_to_buffer_u32(handle: i64, words: RuntimeValue, offset: i64) -> i64 {
-    let Some(data) = word_array_le_bytes(words) else {
-        return 0;
-    };
-    copy_to_buffer_bytes(handle, &data, offset)
+    copy_u32_slice_to_buffer(handle, words, None, offset)
+}
+
+#[no_mangle]
+#[cfg(feature = "vulkan")]
+pub extern "C" fn rt_vulkan_copy_to_buffer_u32_array(
+    handle: i64,
+    words: RuntimeValue,
+    word_count: i64,
+    offset: i64,
+) -> i64 {
+    copy_u32_slice_to_buffer(handle, words, Some(word_count), offset)
+}
+
+#[no_mangle]
+#[cfg(not(feature = "vulkan"))]
+pub extern "C" fn rt_vulkan_copy_to_buffer_u32_array(
+    _handle: i64,
+    _words: i64,
+    _word_count: i64,
+    _offset: i64,
+) -> i64 {
+    0
 }
 
 #[no_mangle]
