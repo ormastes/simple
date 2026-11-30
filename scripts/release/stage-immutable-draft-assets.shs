@@ -12,16 +12,18 @@ case "$expected" in *[!0-9a-f]*|'') echo 'invalid source commit' >&2; exit 2;; e
 [ "$(git rev-parse 'HEAD^{commit}')" = "$expected" ] || { echo 'checkout/source mismatch' >&2; exit 1; }
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT HUP INT TERM
-: > "$scratch/expected"
+mkdir "$scratch/staged"
+: > "$scratch/names"
 for asset in "$assets"/*; do
     [ -f "$asset" ] && [ ! -L "$asset" ] || { echo 'assets must be regular immediate files' >&2; exit 1; }
     name=${asset##*/}
     case "$name" in *[!A-Za-z0-9._-]*|''|.*) echo 'unsafe asset name' >&2; exit 1;; esac
-    digest=$(sha256sum "$asset"); digest=${digest%% *}
-    printf '%s %s\n' "$digest" "$name" >> "$scratch/expected"
+    cp "$asset" "$scratch/staged/$name"
+    chmod a-w "$scratch/staged/$name"
+    cmp -s "$asset" "$scratch/staged/$name" || { echo 'local output changed during snapshot' >&2; exit 1; }
+    printf '%s\n' "$name" >> "$scratch/names"
 done
-[ -s "$scratch/expected" ] || exit 1
-cut -d ' ' -f 2 "$scratch/expected" > "$scratch/names"
+[ -s "$scratch/names" ] || exit 1
 # Missing remote tag is distinct from transport/auth failure (ls-remote exit2).
 if git ls-remote --exit-code origin "refs/tags/$tag" > "$scratch/tag"; then
     :
@@ -58,21 +60,22 @@ check_names() {
     done < "$scratch/remote"
 }
 check_names
-while read -r digest name; do
+while IFS= read -r name; do
     if ! grep -Fxq "$name" "$scratch/remote"; then
+        # A draft can be published by another authorized writer mid-run. Recheck
+        # immediately before each upload, without treating this as a server CAS.
+        draft=$(gh release view "$tag" --repo "$repo" --json isDraft --jq '.isDraft')
         [ "$draft" = true ] || { echo 'published release is missing an expected asset' >&2; exit 1; }
-        gh release upload "$tag" --repo "$repo" "$assets/$name"
+        cmp -s "$assets/$name" "$scratch/staged/$name" || { echo 'local output changed before upload' >&2; exit 1; }
+        gh release upload "$tag" --repo "$repo" "$scratch/staged/$name"
     fi
     mkdir "$scratch/download"
     gh release download "$tag" --repo "$repo" --pattern "$name" --dir "$scratch/download"
-    remote=$(sha256sum "$scratch/download/$name"); remote=${remote%% *}
-    [ "$remote" = "$digest" ] || { echo "remote digest mismatch: $name" >&2; exit 1; }
-    current=$(sha256sum "$assets/$name"); current=${current%% *}
-    [ "$current" = "$digest" ] || { echo "local output changed: $name" >&2; exit 1; }
-    cmp -s "$assets/$name" "$scratch/download/$name" || exit 1
+    cmp -s "$scratch/staged/$name" "$scratch/download/$name" || { echo "remote bytes differ: $name" >&2; exit 1; }
+    cmp -s "$assets/$name" "$scratch/staged/$name" || { echo "local output changed: $name" >&2; exit 1; }
     rm "$scratch/download/$name"
     rmdir "$scratch/download"
-done < "$scratch/expected"
+done < "$scratch/names"
 check_names
 sort "$scratch/names" > "$scratch/expected-sorted"
 sort "$scratch/remote" > "$scratch/remote-sorted"
