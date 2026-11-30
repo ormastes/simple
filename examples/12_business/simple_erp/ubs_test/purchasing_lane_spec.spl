@@ -1,0 +1,112 @@
+# @cover src/lanes/purchasing.spl 80%
+"""
+# Purchasing Lane
+
+Suppliers, purchase orders, partial/full goods receipt, 3-way match
+(PO <-> Receipt <-> Vendor Bill), and guarded PO writes.
+"""
+
+use std.spec
+use framework.guarded.{Tenant, Actor, Session}
+use framework.registry.{erp_lanes}
+use lanes.purchasing.{
+    Supplier, PurchaseOrder, ThreeWayMatchResult, validate_po, po_total_minor,
+    approve_po, order_po, receive_po_goods, three_way_match, mark_po_billed,
+    cancel_po, submit_po_write
+}
+
+describe "Purchasing lane — guarded writes":
+    it "accepts a valid PO write through erp_lanes":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: true }
+        val po = PurchaseOrder { id: 1, supplier_id: 10, sku: "SKU-1", qty_ordered: 20, qty_received: 0, unit_cost_minor: 500, status: "draft" }
+        var used: [text] = []
+        val res = submit_po_write(lanes, session, tenant, user, po, "po-1", used)
+        expect(res.ok).to_equal(true)
+        expect(res.reason).to_equal("accepted")
+
+    it "denies an inactive session":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: false }
+        val po = PurchaseOrder { id: 1, supplier_id: 10, sku: "SKU-1", qty_ordered: 20, qty_received: 0, unit_cost_minor: 500, status: "draft" }
+        var used: [text] = []
+        val res = submit_po_write(lanes, session, tenant, user, po, "po-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("invalid-session")
+
+    it "forbids an auditor from writing":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 3, name: "Jae", role: "auditor" }
+        val session = Session { token: "sess-3", user_id: 3, tenant_id: "t1", active: true }
+        val po = PurchaseOrder { id: 1, supplier_id: 10, sku: "SKU-1", qty_ordered: 20, qty_received: 0, unit_cost_minor: 500, status: "draft" }
+        var used: [text] = []
+        val res = submit_po_write(lanes, session, tenant, user, po, "po-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("forbidden")
+
+    it "rejects an invalid PO":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: true }
+        val bad = PurchaseOrder { id: 0, supplier_id: 0, sku: "", qty_ordered: 0, qty_received: 5, unit_cost_minor: -1, status: "draft" }
+        var used: [text] = []
+        val res = submit_po_write(lanes, session, tenant, user, bad, "po-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("invalid-record")
+
+    it "rejects a duplicate idempotency key":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: true }
+        val po = PurchaseOrder { id: 1, supplier_id: 10, sku: "SKU-1", qty_ordered: 20, qty_received: 0, unit_cost_minor: 500, status: "draft" }
+        var used: [text] = []
+        used.push("po-1")
+        val res = submit_po_write(lanes, session, tenant, user, po, "po-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("duplicate-key")
+
+describe "Purchasing lane — procure-to-pay and 3-way match":
+    it "runs draft -> approved -> ordered -> partial/full receipt -> 3-way match -> billed":
+        val sup = Supplier { id: 10, name: "Acme Roasters", tax_id: "TX-10", active: true }
+        expect(sup.name).to_equal("Acme Roasters")
+        val po0 = PurchaseOrder { id: 100, supplier_id: sup.id, sku: "BEANS", qty_ordered: 10, qty_received: 0, unit_cost_minor: 1000, status: "draft" }
+        assert_true(validate_po(po0))
+        expect(po_total_minor(po0)).to_equal(10000)
+
+        val po1 = order_po(approve_po(po0))
+        expect(po1.status).to_equal("ordered")
+
+        val po2 = receive_po_goods(po1, 6)
+        expect(po2.status).to_equal("partially_received")
+        expect(po2.qty_received).to_equal(6)
+        # Over-receipt is rejected
+        expect(receive_po_goods(po2, 5).qty_received).to_equal(6)
+        # Cannot cancel after goods received
+        expect(cancel_po(po2).status).to_equal("partially_received")
+
+        val po3 = receive_po_goods(po2, 4)
+        expect(po3.status).to_equal("received")
+        expect(po3.qty_received).to_equal(10)
+
+        # 3-way match rejects price variance outside tolerance and qty > received
+        val bad_qty = three_way_match(po3, 11, 11000, 0)
+        assert_false(bad_qty.matched)
+        val bad_price = three_way_match(po3, 10, 10500, 100)
+        assert_false(bad_price.matched)
+        expect(bad_price.variance_minor).to_equal(500)
+
+        val ok_match = three_way_match(po3, 10, 10050, 100)
+        assert_true(ok_match.matched)
+        val po4 = mark_po_billed(po3, ok_match)
+        expect(po4.status).to_equal("billed")
+
+    it "cancels an unreceived PO":
+        val po = order_po(approve_po(PurchaseOrder { id: 101, supplier_id: 1, sku: "X", qty_ordered: 2, qty_received: 0, unit_cost_minor: 100, status: "draft" }))
+        expect(cancel_po(po).status).to_equal("cancelled")

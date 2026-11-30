@@ -1,0 +1,53 @@
+# Support / Helpdesk Lane — tickets, forward-only SLA lifecycle, and guarded writes
+
+use framework.guarded.{Tenant, Actor, Session, WriteResult, gate_write_for}
+use framework.registry.{LaneDef}
+
+struct Ticket:
+    val id: i64
+    val customer: text
+    val subject: text
+    val priority: text
+    val status: text
+    val sla_hours: i64
+    val elapsed_hours: i64
+
+pub fn validate_ticket(t: Ticket) -> bool:
+    return (t.id > 0 and t.customer.len() > 0 and t.subject.len() > 0 and t.sla_hours > 0 and t.elapsed_hours >= 0)
+
+pub fn start_ticket(t: Ticket) -> Ticket:
+    if t.status != "open":
+        return t
+    return Ticket { id: t.id, customer: t.customer, subject: t.subject, priority: t.priority, status: "in_progress", sla_hours: t.sla_hours, elapsed_hours: t.elapsed_hours }
+
+pub fn resolve_ticket(t: Ticket) -> Ticket:
+    if t.status != "in_progress":
+        return t
+    return Ticket { id: t.id, customer: t.customer, subject: t.subject, priority: t.priority, status: "resolved", sla_hours: t.sla_hours, elapsed_hours: t.elapsed_hours }
+
+pub fn close_ticket(t: Ticket) -> Ticket:
+    if t.status != "resolved":
+        return t
+    return Ticket { id: t.id, customer: t.customer, subject: t.subject, priority: t.priority, status: "closed", sla_hours: t.sla_hours, elapsed_hours: t.elapsed_hours }
+
+pub fn sla_breached(t: Ticket) -> bool:
+    if t.status == "resolved" or t.status == "closed":
+        return false
+    return t.elapsed_hours > t.sla_hours
+
+pub fn open_ticket_count(tickets: [Ticket]) -> i64:
+    var count = 0
+    for t in tickets:
+        if t.status == "open" or t.status == "in_progress":
+            count = count + 1
+    return count
+
+pub fn breached_ticket_count(tickets: [Ticket]) -> i64:
+    var count = 0
+    for t in tickets:
+        if sla_breached(t):
+            count = count + 1
+    return count
+
+pub fn submit_ticket_write(lanes: [LaneDef], session: Session, tenant: Tenant, user: Actor, t: Ticket, key: text, used_keys: [text]) -> WriteResult:
+    return gate_write_for(lanes, session, tenant, user, "support.write", validate_ticket(t), key, used_keys)
