@@ -1,0 +1,42 @@
+# @tag: unit, windows
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+# bug: doc/08_tracking/bug/mcp_lazy_query_tools_shell_injection_2026-11-30.md
+
+# @cover src/lib/nogc_sync_mut/io/process_ops.spl
+"""
+# Windows command resolution does not search the current directory first
+
+`_windows_resolve_cmd` used to try `.` before PATH (cmd.exe's rule), so a
+`rg.bat` planted in the server's working directory would shadow the real
+`rg` for every MCP argv spawn. A planted batch file next to the process must
+not be resolved or run for a bare command name.
+"""
+use std.spec.step
+use std.nogc_async_mut.io.file_ops.{file_exists, file_write, file_delete}
+use std.nogc_sync_mut.io.process_ops.{_resolve_process_cmd, process_run_bounded}
+use std.platform.{is_windows}
+
+val PLANT: text = "simple_p3_cwd_plant_probe"
+
+describe "Windows bare-command resolution":
+    it "ignores a batch file planted in the current directory":
+        # @req REQ-SSPEC-UNIT
+        step("ignores a batch file planted in the current directory")
+        val sentinel = PLANT + "_PWNED.txt"
+        val _s = file_delete(sentinel)
+        val _w = file_write(PLANT + ".cmd", "@echo off\r\necho planted> " + sentinel + "\r\n")
+        val resolved = _resolve_process_cmd(PLANT)
+        if is_windows():
+            expect(resolved).to_equal(PLANT)
+        val (_out, _err, code) = process_run_bounded(PLANT, [], 15000, 65536)
+        val _d = file_delete(PLANT + ".cmd")
+        expect(code == 0).to_equal(false)
+        expect(file_exists(sentinel)).to_equal(false)
+
+    it "still resolves PATH commands":
+        # @req REQ-SSPEC-UNIT
+        step("still resolves PATH commands")
+        val (out, _err, code) = process_run_bounded("git", ["--version"], 15000, 65536)
+        expect(code).to_equal(0)
+        expect(out).to_contain("git version")

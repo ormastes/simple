@@ -120,6 +120,8 @@ typedef SSIZE_T ssize_t;
 #include <psapi.h>
 #include "platform/windows_raw_mapping.h"
 #include "platform/spl_win_utf16_private.h"
+#include "platform/windows_command_line_private.h"
+#include "platform/windows_program_resolve_private.h"
 #endif
 
 #if defined(_MSC_VER)
@@ -19900,21 +19902,15 @@ int64_t rt_process_run_inherit(const char* cmd, uint64_t cmd_len, SplArray* args
         argv[i] = value;
     }
 #if defined(_WIN32)
-    /* rt_process_spawn_async returns a _spawnvp process HANDLE on Windows, and
-     * rt_process_wait only knows children registered by the MCP spawner, so
-     * the wait always answered -1: a delegated `run` whose child passed was
-     * reported as a failure with no exit status (stage-2 test rows,
-     * 2026-09-26). A synchronous _spawnvp returns the child's exit code
-     * directly. */
-    const char** wargv = (const char**)rt_observed_calloc_v1((size_t)argc + 2, sizeof(char*));
-    int64_t code = -1;
-    if (wargv) {
-        wargv[0] = command;
-        for (int64_t i = 0; i < argc; i++) wargv[i + 1] = argv[i];
-        intptr_t status = _spawnvp(_P_WAIT, command, (const char* const*)wargv);
-        code = status == -1 ? -1 : (int64_t)(int32_t)status;
-        free(wargv);
-    }
+    /* rt_process_spawn_async's Windows HANDLE is unknown to rt_process_wait,
+     * so this spawn is synchronous (stage-2 test rows, 2026-09-26). It used
+     * `_spawnvp`, which searched the current directory first, tried
+     * .com/.exe/.bat/.cmd itself and joined argv UNQUOTED, so the batch gate
+     * on the unresolved name was bypassable (./probe.bat + `x&echo INJECTED`
+     * ran the injection). win_run_inherit resolves via PATH+PATHEXT without
+     * the current directory and quotes + gates the RESOLVED program
+     * (platform/windows_program_resolve_private.h). */
+    int64_t code = win_run_inherit(command, argv, argc);
 #else
     int64_t pid = rt_process_spawn_async(command, argv, argc);
     int64_t code = pid <= 0 ? -1 : rt_process_wait(pid, 0);
