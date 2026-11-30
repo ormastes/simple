@@ -15,6 +15,11 @@ The package-manager manual is maintained with
 `test/03_system/app/pkg/feature/package_manager_manual_spec.spl` and its
 [manual companion](../../../06_spec/03_system/app/pkg/feature/package_manager_manual_spec.md).
 Read its evidence status before treating any scenario as qualified.
+For a signed local snapshot, see the
+[signed offline install manual](../../../06_spec/03_system/app/pkg/feature/package_manager_signed_offline_manual_spec.md).
+The native Windows client passed a 17 MiB signed offline install, a warm
+no-op while the archive was unavailable, and SHA-256 refusal of a corrupted
+copy before activation.
 
 Development registration explicitly selects an absolute registry path whose
 `registry.sdn` declares protocol 1 and `status: development`:

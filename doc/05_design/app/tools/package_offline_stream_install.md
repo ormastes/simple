@@ -8,4 +8,12 @@ The local provider copies at most 64 KiB per read, checks retained identity thro
 
 Streaming stage subsequently validates descriptor, payload integrity, target and archive bounds before activation. Policy is checked again by the existing activation owner. A different object, short source, local drift, expired policy or digest mismatch cannot become a successful installation.
 
-Focused retained-source fixtures are authored but unrun in this lane. The parent lane owns independent signed 17 MiB pack/install execution on Windows, including exact digest and policy checks. No runtime or cross-platform qualification is claimed by this document.
+The independent [signed snapshot fixture](../../../../test/fixtures/pkg/verify_offline_stream_install.py)
+exercised the Windows client built from `d467f495a90` (binary SHA-256
+`dfe2eba529a02a7c12da26a66134b55f7c8643790116cbb22bf1e2073a6a2eee`).
+It installed 17,833,143 compressed bytes and checked the installed payload
+against an independent tar reader. A warm run succeeded with the signed archive
+temporarily absent and preserved the activation pointer bytes and timestamp.
+A changed byte triggered `package-spool-sha256-mismatch` and left no active
+generation or installed payload in the fresh store. Focused retained-source
+SSpec, Linux and wider platform qualification remain pending.

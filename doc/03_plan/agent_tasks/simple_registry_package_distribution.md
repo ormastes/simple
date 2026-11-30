@@ -817,6 +817,15 @@ repository GET, and refusal of mutable releases, drafts, mismatched asset
 digests, and moved tags. That fixture supplies provider metadata. Hosted
 release bytes still require separate verification.
 
+The native Windows offline installer from `d467f495a90`, SHA-256
+`dfe2eba529a02a7c12da26a66134b55f7c8643790116cbb22bf1e2073a6a2eee`,
+installed the same 17,833,143-byte archive from an independent signed snapshot.
+The fixture compared the installed payload with an independent tar reader.
+The warm run returned `already_active` with the archive absent and preserved
+the active pointer contents and timestamp. A corrupted archive failed
+`package-spool-sha256-mismatch` and left the fresh store without an active
+generation or installed payload.
+
 ## SimpleOS credential compatibility
 
 The legacy SimpleOS registry compares complete records from its existing
