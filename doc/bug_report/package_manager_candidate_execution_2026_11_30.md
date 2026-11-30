@@ -343,3 +343,16 @@ provider passed loopback cases at exact and undersized byte limits, reached
 the pinned address for an unresolvable name, and refused an untrusted
 certificate. A Windows native client linked
 against this change is still required to qualify the Simple-to-runtime path.
+
+The package client's closure now takes DNS and the four bounded TLS stream
+calls from narrow owners. Browser callers keep their existing wrappers.
+MSVC runtime composition includes the existing C stream owner, whose
+Windows stream calls report unavailable. Windows registry GETs use WinHTTP.
+The standalone C object exported the four expected symbols when compiled
+and inspected with LLVM 23.1.1.
+
+The focused pack diagnostic failed before lowering because its entry was
+absent from the RC.71 frozen SCV inventory. Opting into an unfrozen test
+scan then hit `SOURCE_ROOT_SELECTORS_MISSING`. The full-client diagnostic
+uses the tracked package entrypoint and supplies the newly listed runtime
+owner explicitly so the older producer can link it.
