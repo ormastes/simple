@@ -25,11 +25,17 @@ pub fn gen_box<T>(v: Option<T>) -> i64:\n    5\n\n\
 pub fn count_all<T>(xs: [T]) -> i64:\n    xs.len()\n\n\
 pub class Other:\n    k: i64\n\n\
 pub fn kind<T>(value: T) -> i64:\n    1\n\n\
-pub fn kind(o: Other) -> i64:\n    2\n";
+pub fn kind(o: Other) -> i64:\n    2\n\n\
+pub fn kind2(o: Other) -> i64:\n    2\n\n\
+pub fn kind2<T>(value: T) -> i64:\n    1\n\n\
+pub fn pick<T>(value: T) -> i64:\n    1\n\n\
+pub fn pick(o: Other) -> i64:\n    2\n";
 
 // Same-named class in two modules, concrete overloads only (no type parameter).
 const QB: &str = "pub class Thing:\n    n: i64\n\npub fn show(n: i64) -> i64:\n    22\n\npub fn show(t: Thing) -> i64:\n    11\n";
 const QC: &str = "pub class Thing:\n    n: i64\n";
+// `qb` again, with a GENERIC overload beside the class-typed one.
+const QG: &str = "pub class Thing:\n    n: i64\n\npub fn show<T>(v: T) -> i64:\n    22\n\npub fn show(t: Thing) -> i64:\n    11\n";
 
 fn run_program(main: &str) -> Result<i32, String> {
     let dir = tempdir().unwrap();
@@ -38,6 +44,7 @@ fn run_program(main: &str) -> Result<i32, String> {
     fs::write(pkg.join("gen_lib.spl"), GEN_LIB).unwrap();
     fs::write(pkg.join("qb.spl"), QB).unwrap();
     fs::write(pkg.join("qc.spl"), QC).unwrap();
+    fs::write(pkg.join("qg.spl"), QG).unwrap();
     let main_path = pkg.join("main.spl");
     fs::write(&main_path, main).unwrap();
     interpreter::clear_module_cache();
@@ -81,18 +88,87 @@ fn imported_generic_fn_evaluates_each_argument_once_in_order() {
 
 #[test]
 fn generic_overload_beside_a_concrete_class_overload_accepts_other_classes() {
-    // Only the rejection is pinned. Which body `kind(Box)` runs is the
-    // pre-existing fall-through (the generic candidate never scores, so the
-    // flat map's last registration runs) -- unchanged since 20261128f.
+    // A class the concrete overload does not accept runs the GENERIC body;
+    // the class the concrete overload names runs the concrete body. Before
+    // the fix the generic candidate never scored and `kind(Box)` ran the
+    // concrete body (box=2).
+    // Bug: interpreter_generic_overload_candidate_never_scores_2026-11-30.
     let main = format!(
-        "use gen_lib.{{Other, kind}}\n\n{BOX}fn main() -> i64:\n    val _a = kind(Box(n: 1))\n    kind(Other(k: 1))\n"
+        "use gen_lib.{{Other, kind}}\n\n{BOX}fn main() -> i64:\n    kind(Box(n: 1)) * 10 + kind(Other(k: 1))\n"
     );
     let result = run_program(&main);
     assert!(
         !matches!(&result, Err(e) if e.contains("selects none of the overloads")),
         "a type parameter must not reject a class argument: {result:?}"
     );
-    assert_eq!(result, Ok(2));
+    assert_eq!(result, Ok(12));
+}
+
+#[test]
+fn generic_overload_runs_for_an_unaccepted_class() {
+    let main = format!("use gen_lib.{{Other, kind}}\n\n{BOX}fn main() -> i64:\n    kind(Box(n: 1))\n");
+    assert_eq!(run_program(&main), Ok(1));
+}
+
+#[test]
+fn concrete_overload_beats_the_generic_one_when_it_matches() {
+    let main = format!("use gen_lib.{{Other, kind}}\n\n{BOX}fn main() -> i64:\n    kind(Other(k: 1))\n");
+    assert_eq!(run_program(&main), Ok(2));
+}
+
+#[test]
+fn overload_choice_does_not_depend_on_declaration_order() {
+    // `kind2` declares the concrete overload FIRST: the import binding
+    // resolves to the first declaration, and the arguments must still
+    // choose among the whole set.
+    let main = format!(
+        "use gen_lib.{{Other, kind2}}\n\n{BOX}fn main() -> i64:\n    kind2(Box(n: 1)) * 10 + kind2(Other(k: 1))\n"
+    );
+    assert_eq!(run_program(&main), Ok(12));
+}
+
+#[test]
+fn generic_overload_set_evaluates_each_argument_once() {
+    let main = format!(
+        "use gen_lib.{{Ctr, Other, kind}}\n\n{BOX}fn main() -> i64:\n    val c = Ctr(calls: 0)\n    val got = kind(Box(n: c.tick()))\n    c.calls * 100 + got\n"
+    );
+    assert_eq!(run_program(&main), Ok(101));
+}
+
+#[test]
+fn wrong_owner_class_runs_the_generic_overload() {
+    // `qg` declares `Thing`, `show<T>` and `show(t: Thing)`; the argument is
+    // `qc`'s same-named `Thing`. Before the fix it ran qg's Thing body (11).
+    let main = "use qc.{Thing}\nuse qg.{show}\n\nfn main() -> i64:\n    show(Thing(n: 1))\n";
+    assert_eq!(run_program(main), Ok(22));
+}
+
+#[test]
+fn right_owner_class_runs_the_concrete_overload_beside_a_generic_one() {
+    let main = "use qg.{Thing, show}\n\nfn main() -> i64:\n    show(Thing(n: 1))\n";
+    assert_eq!(run_program(main), Ok(11));
+}
+
+#[test]
+fn own_concrete_overload_beats_an_imported_generic_one() {
+    // The module's own `pick(b: Box)` fits Box exactly (2) and beats the
+    // imported generic (0); the imported concrete `pick(o: Other)` still
+    // wins for Other, which the own definition rejects.
+    let main = format!(
+        "use gen_lib.{{Other, pick}}\n\n{BOX}fn pick(b: Box) -> i64:\n    3\n\nfn main() -> i64:\n    pick(Box(n: 1)) * 10 + pick(Other(k: 1))\n"
+    );
+    assert_eq!(run_program(&main), Ok(32));
+}
+
+#[test]
+fn own_untyped_definition_ties_an_imported_generic_and_keeps_winning() {
+    // `fn pick(v)` and `fn pick<T>(value: T)` are the same signature (a
+    // type-parameter position renders like an untyped one): the module's own
+    // definition wins the tie instead of a new ambiguity error.
+    let main = format!(
+        "use gen_lib.{{Other, pick}}\n\n{BOX}fn pick(v) -> i64:\n    9\n\nfn main() -> i64:\n    pick(Box(n: 1))\n"
+    );
+    assert_eq!(run_program(&main), Ok(9));
 }
 
 #[test]
