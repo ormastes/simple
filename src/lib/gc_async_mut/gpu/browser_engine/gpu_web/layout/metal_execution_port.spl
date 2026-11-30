@@ -60,49 +60,53 @@ use std.common.ui.gpu_web_receipt_contract.{
     GPU_ROUTE_GPU,
     GPU_ROUTE_GPU_FALLBACK
 }
-use std.gc_async_mut.gpu.engine2d.metal_resident_2d.{
+use std.gc_async_mut.gpu.engine2d.backend_metal_runtime_ops.{
     metal_buffer_download_ptr,
     metal_buffer_upload_ptr,
+    metal_set_bytes_ptr
+}
+use std.gc_async_mut.gpu.engine2d.metal_resident_2d.{
     metal_encode_finish_and_destroy,
     metal_raw_alloc,
     metal_raw_free,
     metal_raw_read_i32,
     metal_raw_write_i32,
     metal_raw_write_u32s,
-    metal_set_bytes_ptr,
-    metal_sffi_alloc_buffer,
-    metal_sffi_commit_command_buffer,
-    metal_sffi_compile_shader,
-    metal_sffi_create_command_buffer,
-    metal_sffi_create_compute_encoder,
-    metal_sffi_create_compute_pipeline,
-    metal_sffi_destroy_pipeline,
-    metal_sffi_destroy_shader,
-    metal_sffi_dispatch_compute,
-    metal_sffi_free_buffer,
-    metal_sffi_is_available,
-    metal_sffi_release_uncommitted_submission,
-    metal_sffi_set_buffer,
     metal_wait_or_quarantine
 }
 use std.gc_async_mut.gpu.engine2d.metal_session.{MetalSession}
+use std.nogc_sync_mut.gpu.engine2d.sffi_metal.{
+    metal_sublane_alloc_buffer,
+    metal_sublane_commit_command_buffer,
+    metal_sublane_compile_shader,
+    metal_sublane_create_command_buffer,
+    metal_sublane_create_compute_encoder,
+    metal_sublane_create_compute_pipeline,
+    metal_sublane_destroy_pipeline,
+    metal_sublane_destroy_shader,
+    metal_sublane_dispatch_compute,
+    metal_sublane_free_buffer,
+    metal_sublane_is_available,
+    metal_sublane_release_uncommitted_submission,
+    metal_sublane_set_buffer
+}
 
 pub val WEB_METAL_LAYOUT_BLOCK_SIZE: i64 = 64
 pub val WEB_METAL_LAYOUT_INPUT_WORDS: i64 = 13
 pub val WEB_METAL_LAYOUT_OUTPUT_WORDS: i64 = 5
 pub val WEB_METAL_LAYOUT_OVERFLOW_WORDS: i64 = 7
 
-class MetalLayoutExecutionPort:
+pub class MetalLayoutExecutionPort:
     oracle_boxes: [LayoutBox]
     profile: MetalOffloadProfile
     binding: ProcessingBinding
     artifact: ProcessingBackendArtifact
 
-struct MetalLayoutExecutionWithReceipt:
+pub struct MetalLayoutExecutionWithReceipt:
     result: LayoutIterationResult
     receipt: MetalOffloadReceipt
 
-fn web_metal_layout_msl_source() -> text:
+pub fn web_metal_layout_msl_source() -> text:
     "#include <metal_stdlib>\n" +
     "using namespace metal;\n" +
     "kernel void web_layout_boxes(\n" +
@@ -226,7 +230,7 @@ fn web_metal_layout_msl_source() -> text:
     "    overflow[fbase + 6u] = as_type<uint>(sh);\n" +
     "}\n"
 
-fn web_metal_layout_default_artifact() -> ProcessingBackendArtifact:
+pub fn web_metal_layout_default_artifact() -> ProcessingBackendArtifact:
     metal_offload_artifact(
         METAL_WEB_LAYOUT_KERNEL_ENTRY,
         web_metal_layout_msl_source(),
@@ -239,6 +243,13 @@ fn _web_metal_layout_contains(values: [i64], value: i64) -> bool:
             return true
     false
 
+fn _web_metal_layout_count_matches(values: [i64], value: i64) -> i64:
+    var count: i64 = 0
+    for candidate in values:
+        if candidate == value:
+            count = count + 1
+    count
+
 fn _web_metal_layout_selected(request: LayoutExecutionRequest, node_id: i64) -> bool:
     for island in request.islands:
         if (_web_metal_layout_contains(request.selected_island_ids, island.root_id) and
@@ -249,6 +260,13 @@ fn _web_metal_layout_selected(request: LayoutExecutionRequest, node_id: i64) -> 
 fn _web_metal_layout_profile_supported(profile_id: text) -> bool:
     (profile_id == "block" or profile_id == "flex" or profile_id == "grid" or
         profile_id == "absolute-sticky" or profile_id == "scroll")
+
+fn _web_metal_layout_node_count(request: LayoutExecutionRequest, id: i64) -> i64:
+    var count: i64 = 0
+    for node in request.input.nodes:
+        if node.id == id:
+            count = count + 1
+    count
 
 fn _web_metal_layout_node_for(request: LayoutExecutionRequest, id: i64) -> LayoutNodeInput:
     for node in request.input.nodes:
@@ -351,6 +369,19 @@ fn _web_metal_layout_grid_child_supported(parent: LayoutNodeInput, node: LayoutN
      not grid.align_items_authored)
 
 fn _web_metal_layout_admission_fault(request: LayoutExecutionRequest) -> text:
+    if request.input.nodes.len() == 0:
+        return "metal-layout-empty-selection"
+    if request.selected_island_ids.len() == 0:
+        return "metal-layout-empty-selection"
+    for sel_id in request.selected_island_ids:
+        if _web_metal_layout_count_matches(request.selected_island_ids, sel_id) != 1:
+            return "metal-layout-duplicate-island-selection"
+        var found_island = false
+        for island in request.islands:
+            if island.root_id == sel_id:
+                found_island = true
+        if not found_island:
+            return "metal-layout-island-missing"
     var profile = ""
     var selected_count: i64 = 0
     for island in request.islands:
@@ -363,6 +394,8 @@ fn _web_metal_layout_admission_fault(request: LayoutExecutionRequest) -> text:
                 return "metal-layout-batch-heterogeneous"
             if island.node_ids.len() == 0 or island.node_ids[0] != island.root_id:
                 return "metal-layout-node-order-unsupported"
+            if _web_metal_layout_node_count(request, island.root_id) != 1:
+                return "metal-layout-root-missing"
             val root = _web_metal_layout_node_for(request, island.root_id)
             if root.id != island.root_id or root.parent_id != 0:
                 return "metal-layout-root-missing"
@@ -373,7 +406,15 @@ fn _web_metal_layout_admission_fault(request: LayoutExecutionRequest) -> text:
             while child_index < island.node_ids.len():
                 if island.node_ids[child_index] != expected_child:
                     return "metal-layout-node-order-unsupported"
+                if _web_metal_layout_count_matches(island.node_ids, expected_child) != 1:
+                    return "metal-layout-node-order-unsupported"
+                if _web_metal_layout_node_count(request, expected_child) != 1:
+                    return "metal-layout-node-missing"
                 val child = _web_metal_layout_node_for(request, expected_child)
+                if child.id != expected_child or child.parent_id != island.root_id:
+                    return "metal-layout-one-level-required"
+                if child.semantics.child_count != 0:
+                    return "metal-layout-one-level-required"
                 expected_child = child.semantics.next_sibling_id
                 child_index = child_index + 1
             if expected_child != 0:
@@ -381,40 +422,81 @@ fn _web_metal_layout_admission_fault(request: LayoutExecutionRequest) -> text:
             selected_count = selected_count + 1
     if selected_count == 0:
         return "metal-layout-empty-selection"
-    for node in request.input.nodes:
-        if _web_metal_layout_selected(request, node.id):
-            if node.id <= 0 or node.id > 2147483647:
-                return "metal-layout-id-out-of-range"
-            if node.semantics.gpu_admission_flags != 0:
-                return "metal-layout-semantic-pre-rejection"
-            if not _web_metal_layout_fixed_box_supported(node):
-                return "metal-layout-fixed-size-required"
-            if node.parent_id == 0:
-                var direct_children: i64 = 0
-                for child in request.input.nodes:
-                    if (_web_metal_layout_selected(request, child.id) and
-                        child.parent_id == node.id):
-                        if child.semantics.child_count != 0:
-                            return "metal-layout-one-level-required"
-                        direct_children = direct_children + 1
-                if direct_children != node.semantics.child_count:
-                    return "metal-layout-child-count-mismatch"
-                if (profile == "grid" and node.semantics.child_count > 0 and
-                    not _web_metal_layout_grid_root_supported(request, node)):
-                    return "metal-layout-fixed-grid-required"
-            else:
-                val parent = _web_metal_layout_node_for(request, node.parent_id)
-                if parent.id != node.parent_id or parent.parent_id != 0:
-                    return "metal-layout-one-level-required"
-                if profile == "grid" and not _web_metal_layout_grid_child_supported(parent, node):
-                    return "metal-layout-explicit-grid-placement-required"
-            if profile == "flex" and not _web_metal_layout_flex_supported(node):
-                return "metal-layout-flex-feature-unsupported"
-            if profile == "absolute-sticky" and not _web_metal_layout_absolute_supported(node):
-                return "metal-layout-absolute-feature-unsupported"
-            if profile == "scroll" and not _web_metal_layout_scroll_supported(node):
-                return "metal-layout-overflow-feature-unsupported"
+    for island in request.islands:
+        if _web_metal_layout_contains(request.selected_island_ids, island.root_id):
+            val island_root = _web_metal_layout_node_for(request, island.root_id)
+            for node_id in island.node_ids:
+                val node = _web_metal_layout_node_for(request, node_id)
+                if node.id <= 0 or node.id > 2147483647:
+                    return "metal-layout-id-out-of-range"
+                if node.semantics.gpu_admission_flags != 0:
+                    return "metal-layout-semantic-pre-rejection"
+                if not _web_metal_layout_fixed_box_supported(node):
+                    return "metal-layout-fixed-size-required"
+                if node.parent_id == 0:
+                    var direct_children: i64 = 0
+                    for child in request.input.nodes:
+                        if (_web_metal_layout_selected(request, child.id) and
+                            child.parent_id == node.id):
+                            if child.semantics.child_count != 0:
+                                return "metal-layout-one-level-required"
+                            direct_children = direct_children + 1
+                    if direct_children != node.semantics.child_count:
+                        return "metal-layout-child-count-mismatch"
+                    if (profile == "grid" and node.semantics.child_count > 0 and
+                        not _web_metal_layout_grid_root_supported(request, node)):
+                        return "metal-layout-fixed-grid-required"
+                else:
+                    if island_root.id != node.parent_id or island_root.parent_id != 0:
+                        return "metal-layout-one-level-required"
+                    if profile == "grid" and not _web_metal_layout_grid_child_supported(island_root, node):
+                        return "metal-layout-explicit-grid-placement-required"
+                if profile == "flex" and not _web_metal_layout_flex_supported(node):
+                    return "metal-layout-flex-feature-unsupported"
+                if profile == "absolute-sticky" and not _web_metal_layout_absolute_supported(node):
+                    return "metal-layout-absolute-feature-unsupported"
+                if profile == "scroll" and not _web_metal_layout_scroll_supported(node):
+                    return "metal-layout-overflow-feature-unsupported"
     ""
+
+fn _web_metal_layout_pack_validated(request: LayoutExecutionRequest) -> [u32]:
+    var packed: [u32] = []
+    for island in request.islands:
+        if _web_metal_layout_contains(request.selected_island_ids, island.root_id):
+            for node_id in island.node_ids:
+                val node = _web_metal_layout_node_for(request, node_id)
+                val parent = if node.parent_id == 0: node else: _web_metal_layout_node_for(request, node.parent_id)
+                packed.push(node.id as u32)
+                packed.push(node.parent_id as u32)
+                packed.push(_web_metal_layout_profile_code(parent.profile_id, parent.semantics.flex.direction) as u32)
+                packed.push(node.semantics.box.width.value as u32)
+                packed.push(node.semantics.box.height.value as u32)
+                if parent.profile_id == "absolute-sticky":
+                    val position = node.semantics.position
+                    packed.push(position.left.value as u32)
+                    packed.push(if position.left.unit == LAYOUT_LENGTH_PX: 1u32 else: 0u32)
+                    packed.push(position.top.value as u32)
+                    packed.push(if position.top.unit == LAYOUT_LENGTH_PX: 1u32 else: 0u32)
+                    packed.push(position.right.value as u32)
+                    packed.push(if position.right.unit == LAYOUT_LENGTH_PX: 1u32 else: 0u32)
+                    packed.push(position.bottom.value as u32)
+                    packed.push(if position.bottom.unit == LAYOUT_LENGTH_PX: 1u32 else: 0u32)
+                else:
+                    packed.push(parent.semantics.grid.column_track_start as u32)
+                    packed.push(parent.semantics.grid.column_track_count as u32)
+                    packed.push(parent.semantics.grid.row_track_start as u32)
+                    packed.push(parent.semantics.grid.row_track_count as u32)
+                    packed.push(node.semantics.grid.column_start as u32)
+                    packed.push(node.semantics.grid.column_span as u32)
+                    packed.push(node.semantics.grid.row_start as u32)
+                    packed.push(node.semantics.grid.row_span as u32)
+    packed
+
+pub fn web_metal_layout_pack_request(request: LayoutExecutionRequest) -> Result<[u32], text>:
+    val fault = _web_metal_layout_admission_fault(request)
+    if fault != "":
+        return Err(fault)
+    Ok(_web_metal_layout_pack_validated(request))
 
 fn _web_metal_layout_oracle_for(oracle_boxes: [LayoutBox], id: i64) -> LayoutBox:
     for box in oracle_boxes:
@@ -448,6 +530,7 @@ fn _web_metal_layout_result(
         for box in boxes:
             fragments.push(layout_fragment(box.id, box.id, box, "principal", 0))
         overflows = device_overflows
+    val gpu_proven = fault == "" and submitted and synchronized and readback and verified
     LayoutIterationResult(
         boxes: boxes,
         fragments: fragments,
@@ -455,7 +538,7 @@ fn _web_metal_layout_result(
         overflows: overflows,
         proof: LayoutExecutionProof(
             candidate_backend: candidate,
-            executed_backend: "hybrid_vector_gpu",
+            executed_backend: if gpu_proven: "hybrid_vector_gpu" else: "serial_cpu",
             executed: submitted,
             submitted: submitted,
             synchronized: synchronized,
@@ -490,14 +573,14 @@ fn _web_metal_layout_cleanup(
     if host_count != 0: metal_raw_free(host_count)
     if not release_device_safe:
         return
-    if dev_input > 0: metal_sffi_free_buffer(dev_input)
-    if dev_tracks > 0: metal_sffi_free_buffer(dev_tracks)
-    if dev_output > 0: metal_sffi_free_buffer(dev_output)
-    if dev_overflow > 0: metal_sffi_free_buffer(dev_overflow)
-    if pipe_boxes > 0: metal_sffi_destroy_pipeline(pipe_boxes)
-    if pipe_abs > 0: metal_sffi_destroy_pipeline(pipe_abs)
-    if pipe_ovf > 0: metal_sffi_destroy_pipeline(pipe_ovf)
-    if shader > 0: metal_sffi_destroy_shader(shader)
+    if dev_input > 0: metal_sublane_free_buffer(dev_input)
+    if dev_tracks > 0: metal_sublane_free_buffer(dev_tracks)
+    if dev_output > 0: metal_sublane_free_buffer(dev_output)
+    if dev_overflow > 0: metal_sublane_free_buffer(dev_overflow)
+    if pipe_boxes > 0: metal_sublane_destroy_pipeline(pipe_boxes)
+    if pipe_abs > 0: metal_sublane_destroy_pipeline(pipe_abs)
+    if pipe_ovf > 0: metal_sublane_destroy_pipeline(pipe_ovf)
+    if shader > 0: metal_sublane_destroy_shader(shader)
     session.release()
 
 fn _web_metal_encode_pass3(
@@ -510,18 +593,18 @@ fn _web_metal_encode_pass3(
     groups: i64,
     block_size: i64
 ) -> bool:
-    val enc = metal_sffi_create_compute_encoder(cmd)
+    val enc = metal_sublane_create_compute_encoder(cmd)
     if enc <= 0:
         return false
-    var ok = metal_sffi_set_buffer(enc, buf0, 0, 0)
+    var ok = metal_sublane_set_buffer(enc, buf0, 0, 0)
     if ok:
-        ok = metal_sffi_set_buffer(enc, buf1, 0, 1)
+        ok = metal_sublane_set_buffer(enc, buf1, 0, 1)
     if ok:
-        ok = metal_sffi_set_buffer(enc, buf2, 0, 2)
+        ok = metal_sublane_set_buffer(enc, buf2, 0, 2)
     if ok:
         ok = metal_set_bytes_ptr(enc, host_count, 4, 3) != 0
     if ok:
-        ok = metal_sffi_dispatch_compute(enc, pipeline, groups, 1, 1, block_size, 1, 1)
+        ok = metal_sublane_dispatch_compute(enc, pipeline, groups, 1, 1, block_size, 1, 1)
     metal_encode_finish_and_destroy(enc, ok)
 
 fn _web_metal_encode_pass2(
@@ -533,25 +616,25 @@ fn _web_metal_encode_pass2(
     groups: i64,
     block_size: i64
 ) -> bool:
-    val enc = metal_sffi_create_compute_encoder(cmd)
+    val enc = metal_sublane_create_compute_encoder(cmd)
     if enc <= 0:
         return false
-    var ok = metal_sffi_set_buffer(enc, buf0, 0, 0)
+    var ok = metal_sublane_set_buffer(enc, buf0, 0, 0)
     if ok:
-        ok = metal_sffi_set_buffer(enc, buf1, 0, 1)
+        ok = metal_sublane_set_buffer(enc, buf1, 0, 1)
     if ok:
         ok = metal_set_bytes_ptr(enc, host_count, 4, 2) != 0
     if ok:
-        ok = metal_sffi_dispatch_compute(enc, pipeline, groups, 1, 1, block_size, 1, 1)
+        ok = metal_sublane_dispatch_compute(enc, pipeline, groups, 1, 1, block_size, 1, 1)
     metal_encode_finish_and_destroy(enc, ok)
 
-fn web_metal_layout_execute_with_receipt(
+pub fn web_metal_layout_execute_with_receipt(
     port: MetalLayoutExecutionPort,
     request: LayoutExecutionRequest
 ) -> MetalLayoutExecutionWithReceipt:
     web_metal_layout_execute_with_provider(port, request, port.binding)
 
-fn web_metal_layout_execute_with_provider(
+pub fn web_metal_layout_execute_with_provider(
     port: MetalLayoutExecutionPort,
     request: LayoutExecutionRequest,
     active_binding: ProcessingBinding
@@ -572,7 +655,7 @@ fn web_metal_layout_execute_with_provider(
         val err_reason = obs.unwrap_err()
         val res = _web_metal_layout_result(request.candidate_backend, [], false, false, false, false, err_reason)
         val rec = metal_offload_receipt_new(
-            port.profile, MetalOffloadDomain.WebLayout, port.binding, ticket,
+            port.profile, MetalOffloadDomain.WebLayout, active_binding, ticket,
             MetalPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
             0, 0, 0, 0u32, false, false, err_reason
         )
@@ -580,13 +663,13 @@ fn web_metal_layout_execute_with_provider(
     val admission_fault = _web_metal_layout_admission_fault(request)
     if admission_fault != "":
         val adm = metal_offload_admit(
-            port.binding, port.profile, MetalOffloadDomain.WebLayout,
-            metal_sffi_is_available(), false, false,
+            active_binding, port.profile, MetalOffloadDomain.WebLayout,
+            metal_sublane_is_available(), false, false,
             GPU_FALLBACK_L3_SUBTREE_COMPAT, admission_fault
         )
         val res = _web_metal_layout_result(request.candidate_backend, [], false, false, false, false, admission_fault)
         val rec = metal_offload_receipt_new(
-            port.profile, MetalOffloadDomain.WebLayout, port.binding, ticket,
+            port.profile, MetalOffloadDomain.WebLayout, active_binding, ticket,
             adm.origin, adm.fallback_level, adm.route, 0, 0, 0, 0u32, false, false, admission_fault
         )
         return MetalLayoutExecutionWithReceipt(result: res, receipt: rec)
@@ -597,54 +680,26 @@ fn web_metal_layout_execute_with_provider(
     if artifact_err != "ok":
         val res = _web_metal_layout_result(request.candidate_backend, [], false, false, false, false, artifact_err)
         val rec = metal_offload_receipt_new(
-            port.profile, MetalOffloadDomain.WebLayout, port.binding, ticket,
+            port.profile, MetalOffloadDomain.WebLayout, active_binding, ticket,
             MetalPlacementOrigin.NoDevice, GPU_FALLBACK_L4_DOCUMENT_COMPAT, GPU_ROUTE_GPU_FALLBACK,
             0, 0, 0, 0u32, false, false, artifact_err
         )
         return MetalLayoutExecutionWithReceipt(result: res, receipt: rec)
 
     val adm = metal_offload_admit(
-        port.binding, port.profile, MetalOffloadDomain.WebLayout,
-        metal_sffi_is_available(), true, false,
+        active_binding, port.profile, MetalOffloadDomain.WebLayout,
+        metal_sublane_is_available(), true, false,
         GPU_FALLBACK_L3_SUBTREE_COMPAT, ""
     )
     if not adm.admitted or not adm.slot_acquired:
         val res = _web_metal_layout_result(request.candidate_backend, [], false, false, false, false, adm.reason)
         val rec = metal_offload_receipt_new(
-            port.profile, MetalOffloadDomain.WebLayout, port.binding, ticket,
+            port.profile, MetalOffloadDomain.WebLayout, active_binding, ticket,
             adm.origin, adm.fallback_level, adm.route, 0, 0, 0, 0u32, false, false, adm.reason
         )
         return MetalLayoutExecutionWithReceipt(result: res, receipt: rec)
 
-    var packed: [u32] = []
-    for node in request.input.nodes:
-        if _web_metal_layout_selected(request, node.id):
-            val parent = if node.parent_id == 0: node else: _web_metal_layout_node_for(request, node.parent_id)
-            packed.push(node.id as u32)
-            packed.push(node.parent_id as u32)
-            packed.push(_web_metal_layout_profile_code(parent.profile_id, parent.semantics.flex.direction) as u32)
-            packed.push(node.semantics.box.width.value as u32)
-            packed.push(node.semantics.box.height.value as u32)
-            if parent.profile_id == "absolute-sticky":
-                val position = node.semantics.position
-                packed.push(position.left.value as u32)
-                packed.push(if position.left.unit == LAYOUT_LENGTH_PX: 1u32 else: 0u32)
-                packed.push(position.top.value as u32)
-                packed.push(if position.top.unit == LAYOUT_LENGTH_PX: 1u32 else: 0u32)
-                packed.push(position.right.value as u32)
-                packed.push(if position.right.unit == LAYOUT_LENGTH_PX: 1u32 else: 0u32)
-                packed.push(position.bottom.value as u32)
-                packed.push(if position.bottom.unit == LAYOUT_LENGTH_PX: 1u32 else: 0u32)
-            else:
-                packed.push(parent.semantics.grid.column_track_start as u32)
-                packed.push(parent.semantics.grid.column_track_count as u32)
-                packed.push(parent.semantics.grid.row_track_start as u32)
-                packed.push(parent.semantics.grid.row_track_count as u32)
-                packed.push(node.semantics.grid.column_start as u32)
-                packed.push(node.semantics.grid.column_span as u32)
-                packed.push(node.semantics.grid.row_start as u32)
-                packed.push(node.semantics.grid.row_span as u32)
-
+    val packed = _web_metal_layout_pack_validated(request)
     val count = packed.len().to_i64() / WEB_METAL_LAYOUT_INPUT_WORDS
     val input_bytes = packed.len().to_i64() * 4
     var packed_tracks: [u32] = []
@@ -661,26 +716,26 @@ fn web_metal_layout_execute_with_provider(
         session.release()
         val res = _web_metal_layout_result(request.candidate_backend, [], false, false, false, false, "metal-layout-init-failed")
         val rec = metal_offload_receipt_new(
-            port.profile, MetalOffloadDomain.WebLayout, port.binding, ticket,
+            port.profile, MetalOffloadDomain.WebLayout, active_binding, ticket,
             MetalPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
             0, 0, 0, 0u32, false, false, "metal-layout-init-failed"
         )
         return MetalLayoutExecutionWithReceipt(result: res, receipt: rec)
 
-    val shader = metal_sffi_compile_shader(session.device, port.artifact.source)
+    val shader = metal_sublane_compile_shader(session.device, port.artifact.source)
     if shader <= 0:
         session.release()
         val res = _web_metal_layout_result(request.candidate_backend, [], false, false, false, false, "metal-layout-shader-compile-failed")
         val rec = metal_offload_receipt_new(
-            port.profile, MetalOffloadDomain.WebLayout, port.binding, ticket,
+            port.profile, MetalOffloadDomain.WebLayout, active_binding, ticket,
             MetalPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
             0, 0, 0, 0u32, false, false, "metal-layout-shader-compile-failed"
         )
         return MetalLayoutExecutionWithReceipt(result: res, receipt: rec)
 
-    val pipe_boxes = metal_sffi_create_compute_pipeline(session.device, shader, METAL_WEB_LAYOUT_KERNEL_ENTRY)
-    val pipe_abs = metal_sffi_create_compute_pipeline(session.device, shader, METAL_WEB_LAYOUT_ABSOLUTE_ENTRY)
-    val pipe_ovf = metal_sffi_create_compute_pipeline(session.device, shader, METAL_WEB_LAYOUT_OVERFLOW_ENTRY)
+    val pipe_boxes = metal_sublane_create_compute_pipeline(session.device, shader, METAL_WEB_LAYOUT_KERNEL_ENTRY)
+    val pipe_abs = metal_sublane_create_compute_pipeline(session.device, shader, METAL_WEB_LAYOUT_ABSOLUTE_ENTRY)
+    val pipe_ovf = metal_sublane_create_compute_pipeline(session.device, shader, METAL_WEB_LAYOUT_OVERFLOW_ENTRY)
     if pipe_boxes <= 0 or pipe_abs <= 0 or pipe_ovf <= 0:
         _web_metal_layout_cleanup(
             session, shader, pipe_boxes, pipe_abs, pipe_ovf,
@@ -688,16 +743,16 @@ fn web_metal_layout_execute_with_provider(
         )
         val res = _web_metal_layout_result(request.candidate_backend, [], false, false, false, false, "metal-layout-pipeline-create-failed")
         val rec = metal_offload_receipt_new(
-            port.profile, MetalOffloadDomain.WebLayout, port.binding, ticket,
+            port.profile, MetalOffloadDomain.WebLayout, active_binding, ticket,
             MetalPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
             0, 0, 0, 0u32, false, false, "metal-layout-pipeline-create-failed"
         )
         return MetalLayoutExecutionWithReceipt(result: res, receipt: rec)
 
-    val dev_input = metal_sffi_alloc_buffer(session.device, input_bytes)
-    val dev_tracks = metal_sffi_alloc_buffer(session.device, track_bytes)
-    val dev_output = metal_sffi_alloc_buffer(session.device, output_bytes)
-    val dev_overflow = metal_sffi_alloc_buffer(session.device, overflow_bytes)
+    val dev_input = metal_sublane_alloc_buffer(session.device, input_bytes)
+    val dev_tracks = metal_sublane_alloc_buffer(session.device, track_bytes)
+    val dev_output = metal_sublane_alloc_buffer(session.device, output_bytes)
+    val dev_overflow = metal_sublane_alloc_buffer(session.device, overflow_bytes)
     val host_input = metal_raw_alloc(input_bytes)
     val host_tracks = metal_raw_alloc(track_bytes)
     val host_output = metal_raw_alloc(output_bytes)
@@ -712,7 +767,7 @@ fn web_metal_layout_execute_with_provider(
         )
         val res = _web_metal_layout_result(request.candidate_backend, [], false, false, false, false, "metal-layout-allocation-failed")
         val rec = metal_offload_receipt_new(
-            port.profile, MetalOffloadDomain.WebLayout, port.binding, ticket,
+            port.profile, MetalOffloadDomain.WebLayout, active_binding, ticket,
             MetalPlacementOrigin.NoDevice, GPU_FALLBACK_L5_DEVICE_RECOVERY, GPU_ROUTE_GPU_FALLBACK,
             0, 0, 0, 0u32, false, false, "metal-layout-allocation-failed"
         )
@@ -730,18 +785,18 @@ fn web_metal_layout_execute_with_provider(
     var synchronized = false
     var release_device_safe = true
     if uploaded:
-        val cmd = metal_sffi_create_command_buffer(session.command_queue)
+        val cmd = metal_sublane_create_command_buffer(session.command_queue)
         if cmd > 0:
             val p1 = _web_metal_encode_pass3(cmd, pipe_boxes, dev_input, dev_tracks, dev_output, host_count, groups, WEB_METAL_LAYOUT_BLOCK_SIZE)
             val p2 = p1 and _web_metal_encode_pass2(cmd, pipe_abs, dev_input, dev_output, host_count, groups, WEB_METAL_LAYOUT_BLOCK_SIZE)
             val p3 = p2 and _web_metal_encode_pass3(cmd, pipe_ovf, dev_input, dev_output, dev_overflow, host_count, groups, WEB_METAL_LAYOUT_BLOCK_SIZE)
-            if p3 and metal_sffi_commit_command_buffer(cmd):
+            if p3 and metal_sublane_commit_command_buffer(cmd):
                 submitted = true
                 val (sync_ok, safe_reap) = metal_wait_or_quarantine(cmd, 0, 0, 0)
                 synchronized = sync_ok
                 release_device_safe = safe_reap
             else:
-                metal_sffi_release_uncommitted_submission(cmd, 0, 0)
+                metal_sublane_release_uncommitted_submission(cmd, 0, 0)
 
     val readback = (synchronized and
         metal_buffer_download_ptr(host_output, dev_output, output_bytes) != 0 and
@@ -798,6 +853,7 @@ fn web_metal_layout_execute_with_provider(
     else:
         ""
 
+    val gpu_proven = fault == "" and submitted and synchronized and readback and verified
     val res = _web_metal_layout_result(
         request.candidate_backend, boxes, submitted, synchronized,
         readback, verified, fault, overflows
@@ -805,29 +861,29 @@ fn web_metal_layout_execute_with_provider(
     val rec = metal_offload_receipt_new(
         port.profile,
         MetalOffloadDomain.WebLayout,
-        port.binding,
+        active_binding,
         ticket,
-        MetalPlacementOrigin.Device,
-        if fault == "": GPU_FALLBACK_L0_GPU_NATIVE else: GPU_FALLBACK_L5_DEVICE_RECOVERY,
-        if fault == "": GPU_ROUTE_GPU else: GPU_ROUTE_GPU_FALLBACK,
+        if gpu_proven: MetalPlacementOrigin.Device else: MetalPlacementOrigin.NoDevice,
+        if gpu_proven: GPU_FALLBACK_L0_GPU_NATIVE else: GPU_FALLBACK_L5_DEVICE_RECOVERY,
+        if gpu_proven: GPU_ROUTE_GPU else: GPU_ROUTE_GPU_FALLBACK,
         if uploaded: input_bytes + track_bytes else: 0,
         0,
         if readback: output_bytes + overflow_bytes else: 0,
         0u32,
         verified,
-        verified,
+        gpu_proven,
         if fault == "": "ok" else: fault
     )
     MetalLayoutExecutionWithReceipt(result: res, receipt: rec)
 
 impl LayoutExecutionPort for MetalLayoutExecutionPort:
-    fn backend_name() -> text:
+    pub fn backend_name() -> text:
         "hybrid_vector_gpu"
 
-    fn execute(request: LayoutExecutionRequest) -> LayoutIterationResult:
+    pub fn execute(request: LayoutExecutionRequest) -> LayoutIterationResult:
         web_metal_layout_execute_with_receipt(self, request).result
 
-fn web_metal_layout_execution_port_with_profile(
+pub fn web_metal_layout_execution_port_with_profile(
     oracle_boxes: [LayoutBox],
     profile: MetalOffloadProfile,
     binding: ProcessingBinding,
@@ -840,17 +896,10 @@ fn web_metal_layout_execution_port_with_profile(
         artifact: artifact
     )
 
-fn web_metal_layout_execution_port(oracle_boxes: [LayoutBox]) -> MetalLayoutExecutionPort:
+pub fn web_metal_layout_execution_port(oracle_boxes: [LayoutBox]) -> MetalLayoutExecutionPort:
     MetalLayoutExecutionPort(
         oracle_boxes: oracle_boxes,
         profile: MetalOffloadProfile.MetalHybrid,
         binding: metal_offload_default_binding(1u32, 1u32, 1u64),
         artifact: web_metal_layout_default_artifact()
     )
-
-export WEB_METAL_LAYOUT_BLOCK_SIZE, WEB_METAL_LAYOUT_INPUT_WORDS
-export WEB_METAL_LAYOUT_OUTPUT_WORDS, WEB_METAL_LAYOUT_OVERFLOW_WORDS
-export MetalLayoutExecutionPort, MetalLayoutExecutionWithReceipt
-export web_metal_layout_msl_source, web_metal_layout_default_artifact
-export web_metal_layout_execute_with_receipt, web_metal_layout_execute_with_provider
-export web_metal_layout_execution_port, web_metal_layout_execution_port_with_profile

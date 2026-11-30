@@ -33,16 +33,18 @@
 
 ## 3. WebScene Metal Execution (`metal_execution_port.spl`, `metal_line_break.spl`, `manager.spl`)
 
-- **52B/20B/28B Layout ABI:**
-  - Input (`52` bytes = `13` `u32` words): `[id, parent_id, profile_code, w, h, ...]` matching `cuda_execution_port.spl`.
+- **52B/20B/28B Layout ABI & Matched Packing Order:**
+  - Input (`52` bytes = `13` `u32` words): `[id, parent_id, profile_code, w, h, ...]` matching `cuda_execution_port.spl`, validated against `island.node_ids` (`root -> first_child -> next_sibling`) and packed in `island.node_ids` order (`web_metal_layout_pack_request`) so `web_layout_boxes` precedes each sibling consistently regardless of `request.input.nodes` order.
   - Output Box (`20` bytes = `5` `i32` words): `[id, x, y, w, h]`.
   - Output Overflow (`28` bytes = `7` `i32` words): `[id, bx, by, bw, bh, scroll_w, scroll_h]`.
+  - Failed/unsubmitted executions report `executed_backend == "serial_cpu"` and `MetalPlacementOrigin.NoDevice` (never `"hybrid_vector_gpu"` or `Device`).
 - **MSL Kernels:** `web_layout_boxes` (pass 1 fixed/flex/grid), `web_layout_absolute` (pass 2 absolute-sticky), `web_layout_overflow` (pass 3 overflow extent) in one MSL shader library; `web_line_break_latin` for resolved Latin text runs.
 - **`WebLayoutManager` Wiring:** Because frozen `ExecutionProfile` (`contracts.spl`) exposes `mode: text` rather than `candidate_backend`, `manager.spl` provides `web_layout_run_full_metal` / `web_layout_run_incremental_metal` and automatically selects Metal in `web_layout_run_full` / `web_layout_run_incremental` when `snapshot.execution.mode == "metal"` or (`snapshot.execution.mode == "hybrid_vector_gpu"` on Apple Metal when CUDA is absent). `"serial_cpu"` / `"cpu_reference"` callers remain unchanged so existing `web_layout_manager_spec.spl` contracts pass untouched.
 
 ## 4. GUI Column Arena V2 Offload (`src/lib/gc_async_mut/gpu/engine2d/gui_metal_scene_offload.spl`)
 
 - Consumes `UiSceneColumnArenaV2` unmodified (`commit_copy_bytes == 0`).
-- Preallocates resident `device_scene_buffer` (`total_words * 4` bytes), `device_dirty_words_buffer`, `device_dirty_meta_buffer`, and 4-byte `device_proof_buffer`.
-- On dirty frames (`arena.dirty_len > 0` before `try_swap()`), packs ONLY the words inside `[dirty_start[i] .. dirty_start[i] + dirty_count[i])` for `dirty_table[i]`, uploads only those dirty bytes (`upload_bytes = dirty_words * 4`), runs `gui_column_patch_dirty_spans` to scatter them into `device_scene_buffer`, then runs `gui_column_scene_checksum` into `device_proof_buffer`.
-- On clean frames (`arena.dirty_len == 0`), skips upload (`upload_bytes == 0`) and patch pass, running only `gui_column_scene_checksum` on the resident buffer and reading back the 4-byte proof word (`framebuffer_readback_bytes == 0`).
+- Initializes `shadow_words` from `arena.words_front` on attach and seeds `device_scene_buffer` during `init_with_artifact`, supporting arenas that already contain committed front rows.
+- Preallocates resident `device_scene_buffer`, staging `device_scratch_buffer` (both `total_words * 4` bytes), `device_dirty_words_buffer`, `device_dirty_meta_buffer`, and 4-byte `device_proof_buffer`.
+- On dirty frames (`arena.dirty_len > 0` before `try_swap()`), packs ONLY the words inside `[dirty_start[i] .. dirty_start[i] + dirty_count[i])` for `dirty_table[i]`, uploads only those dirty bytes (`upload_bytes = dirty_words * 4`), copies `device_scene_buffer -> device_scratch_buffer` via `gui_column_copy_words`, scatters dirty spans into `device_scratch_buffer` via `gui_column_patch_dirty_spans`, and reduces `device_scratch_buffer` into `device_proof_buffer`. Only AFTER checksum verification, `arena.seal_back()`, and `arena.try_swap()` succeed are `device_scene_buffer` and `device_scratch_buffer` swapped and `shadow_words` committed.
+- On clean frames (`arena.dirty_len == 0`), skips upload (`upload_bytes == 0`), copy, and patch passes, running only `gui_column_scene_checksum` on `device_scene_buffer` and reading back the 4-byte proof word (`framebuffer_readback_bytes == 0`).
