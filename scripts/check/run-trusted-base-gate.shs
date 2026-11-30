@@ -2,10 +2,10 @@
 # Trusted BASE-pinned gate runner (closes BASE-manifest vs HEAD-checker gap).
 #
 # Architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md §18.3
-# Materializes BOTH `config/check/` and `scripts/check/` from `$BASE_SHA` into an
-# isolated temporary root while keeping candidate repo objects and working tree
-# accessible via symlinked top-level entries, so a PR cannot rewrite a gate
-# script in HEAD to weaken its own admission check.
+# Runs the BASE gate programs and policy in a private physical worktree of the
+# checked-out candidate. The worktree shares Git objects and materializes only
+# the candidate index's selected paths, preserving receipt and containment checks.
+# The private-import baseline is candidate data that the BASE checker ratchets.
 #
 # Usage:
 #   sh scripts/check/run-trusted-base-gate.shs --base <BASE_SHA> --ref <HEAD_SHA> \
@@ -59,42 +59,56 @@ if ! git -C "$REPO_ROOT" cat-file -e "$BASE_SHA:config/check/must_check_gates.sd
     exit 2
 fi
 
-TRUSTED_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/simple-trusted-base-gate.XXXXXX")
+die() { echo "run-trusted-base-gate: ERROR — $*" >&2; exit 2; }
+
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/simple-trusted-base-gate.XXXXXX")
+scratch=$(CDPATH= cd -- "$scratch" && pwd -P)
+TRUSTED_ROOT="$scratch/worktree"
 cleanup() {
-    rm -rf "$TRUSTED_ROOT"
+    if [ -f "$TRUSTED_ROOT/.git" ]; then
+        git -C "$REPO_ROOT" worktree remove --force "$TRUSTED_ROOT" ||
+            { echo "run-trusted-base-gate: could not remove $TRUSTED_ROOT" >&2; return 1; }
+    fi
+    rm -rf -- "$scratch"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 2' INT TERM
 
-# Link candidate repo entries (including .git) so git range queries see HEAD_SHA,
-# but materialize scripts/check and config/check exclusively from BASE_SHA.
-for entry in "$REPO_ROOT"/.[!.]* "$REPO_ROOT"/*; do
-    [ -e "$entry" ] || [ -L "$entry" ] || continue
-    base_name=$(basename "$entry")
-    case "$base_name" in
-        .|..|scripts|config) continue ;;
-        *) ln -s "$entry" "$TRUSTED_ROOT/$base_name" ;;
-    esac
+checkout_sha=$(git -C "$REPO_ROOT" rev-parse --verify HEAD)
+candidate_index=$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-path index)
+shared_index=$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --shared-index-path)
+git -C "$REPO_ROOT" worktree add --no-checkout --quiet --detach "$TRUSTED_ROOT" "$checkout_sha"
+trusted_index=$(git -C "$TRUSTED_ROOT" rev-parse --path-format=absolute --git-path index)
+[ -z "$shared_index" ] || cp -- "$shared_index" "${trusted_index%/*}/"
+cp -- "$candidate_index" "$trusted_index"
+git -C "$TRUSTED_ROOT" checkout-index --all --prefix="$TRUSTED_ROOT/"
+
+# The gate overlay owns these paths. Reject aliased parents before replacing
+# the directories, without dereferencing any candidate links.
+for parent in scripts config; do
+    path="$TRUSTED_ROOT/$parent"
+    if [ -L "$path" ] || { [ -e "$path" ] && [ ! -d "$path" ]; }; then
+        die "candidate $parent is not a physical directory"
+    fi
 done
+rm -rf -- "$TRUSTED_ROOT/scripts/check" "$TRUSTED_ROOT/config/check"
+git -C "$REPO_ROOT" archive -o "$scratch/base-gates.tar" "$BASE_SHA" scripts/check config/check
+tar -xf "$scratch/base-gates.tar" -C "$TRUSTED_ROOT"
 
-mkdir -p "$TRUSTED_ROOT/scripts" "$TRUSTED_ROOT/config"
-if [ -d "$REPO_ROOT/scripts" ]; then
-    for sub in "$REPO_ROOT/scripts"/*; do
-        [ -e "$sub" ] || continue
-        sub_name=$(basename "$sub")
-        [ "$sub_name" = "check" ] && continue
-        ln -s "$sub" "$TRUSTED_ROOT/scripts/$sub_name"
-    done
+# Take only this named input from the candidate index as regular blob data.
+# The BASE scanner still validates its declarations and removal-only policy.
+baseline=scripts/check/private_import_baseline.txt
+baseline_entry=$(git -C "$TRUSTED_ROOT" ls-files --stage -- "$baseline")
+if [ -n "$baseline_entry" ]; then
+    set -- $baseline_entry
+    [ "$#" -eq 4 ] && [ "$3" = 0 ] && [ "$4" = "$baseline" ] ||
+        die "candidate private-import baseline has no unique stage-0 entry"
+    case "$1" in 100644|100755) ;; *) die "candidate private-import baseline is not a regular file" ;; esac
+    [ ! -L "$TRUSTED_ROOT/$baseline" ] || die "BASE private-import baseline is a symlink"
+    git -C "$TRUSTED_ROOT" cat-file blob "$2" > "$TRUSTED_ROOT/$baseline"
+elif [ -e "$TRUSTED_ROOT/$baseline" ] || [ -L "$TRUSTED_ROOT/$baseline" ]; then
+    die "candidate private-import baseline is missing"
 fi
-if [ -d "$REPO_ROOT/config" ]; then
-    for sub in "$REPO_ROOT/config"/*; do
-        [ -e "$sub" ] || continue
-        sub_name=$(basename "$sub")
-        [ "$sub_name" = "check" ] && continue
-        ln -s "$sub" "$TRUSTED_ROOT/config/$sub_name"
-    done
-fi
-
-git -C "$REPO_ROOT" archive "$BASE_SHA" scripts/check config/check | tar -xf - -C "$TRUSTED_ROOT"
 
 RUN_GATE_TIER_ROOT="$TRUSTED_ROOT" PRIVATE_IMPORT_BASE="$BASE_SHA" \
     sh "$TRUSTED_ROOT/scripts/check/run-gate-tier.shs" \
