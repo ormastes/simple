@@ -752,7 +752,10 @@ passed its header oracle, binary payload, padding and rejection checks. The
 streaming writer has byte-limited input chunks and reserves each member's
 padding and the terminal blocks before it accepts the member. A direct RC.71
 byte-by-byte comparison verified a one-byte-chunk stream against the canonical
-buffered output. The full stream SSpec and gzip pipeline remain separate checks.
+buffered output. The stored gzip encoder emitted identical bytes for 4 KiB and
+8 KiB chunks of a 32 KiB payload. Independent Python gzip and zlib decoding
+verified the exact payload, stored-block framing, CRC and length. The composed
+package writer and the full SSpec still need qualification.
 
 `pkg publish --prepare-submission` prepares a canonical release request from the
 validated local archive and sidecar. The RC.71 source probe reached the command's
@@ -775,8 +778,12 @@ The proposal points to the intended release URL, pending hosted asset evidence.
 The release review reader accepts the proposal, the reviewed namespace ledger
 and separately obtained GitHub owner and repository IDs. It reconstructs the
 exact sidecar representation and returns every declared variant for further
-review. Remote artifact verification, qualification, moderation, admission
-and snapshot signing remain separate gates.
+review. The native Windows review CLI from overlay `21d3be52084`, SHA-256
+`88ba7897e084e690582918cd3886f6de57e306bf53fdf867c59b717e6ab832ae`, fetched the
+live GitHub repository binding and returned `review_inputs_valid` for the
+official greeting request. A changed owner ID was rejected and the request
+digest stayed fixed. Remote artifact verification, qualification, moderation,
+admission and snapshot signing remain separate gates.
 
 ## SimpleOS credential compatibility
 

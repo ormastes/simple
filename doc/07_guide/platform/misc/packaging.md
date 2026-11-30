@@ -279,4 +279,6 @@ and GitHub state intact.
 The native POSIX mock fixture covers invalid input before the GET, exact
 arguments, stable-owner transfer refusal and unchanged input bytes. Windows
 execution needs an equivalent executable mock or an approved live repository
-read. The response-parser SSpec is portable. Runtime verification is pending.
+read. The Windows client passed the live repository lookup for the official
+greeting request and rejected a changed owner ID. POSIX mock and SSpec runs
+remain pending.
