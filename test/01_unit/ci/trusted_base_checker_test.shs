@@ -1,0 +1,85 @@
+#!/bin/sh
+# Negative-control test for TRUST-01 (BASE-pinned checker vs tampered HEAD checker).
+# Proves that scripts/check/run-trusted-base-gate.shs executes both the manifest
+# AND the checker scripts from BASE_SHA, so a candidate PR replacing a failing
+# gate script with `exit 0` in HEAD is still rejected.
+
+set -eu
+
+REPO_ROOT=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd -P)
+LAUNCHER="$REPO_ROOT/scripts/check/run-trusted-base-gate.shs"
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/trusted-base-checker-test.XXXXXX")
+cleanup() {
+    rm -rf "$TMP"
+}
+trap cleanup EXIT INT TERM
+
+git -C "$TMP" init -q
+git -C "$TMP" config user.email test@example.com
+git -C "$TMP" config user.name test
+
+mkdir -p "$TMP/scripts/check/lib" "$TMP/config/check"
+cp "$REPO_ROOT/scripts/check/run-gate-tier.shs" "$TMP/scripts/check/run-gate-tier.shs"
+cp "$REPO_ROOT/scripts/check/run-trusted-base-gate.shs" "$TMP/scripts/check/run-trusted-base-gate.shs"
+cp "$REPO_ROOT/scripts/check/lib/gate-clock.shs" "$TMP/scripts/check/lib/gate-clock.shs"
+cp "$REPO_ROOT/scripts/check/lib/conflict-tree-range-batches.shs" "$TMP/scripts/check/lib/conflict-tree-range-batches.shs"
+
+cat > "$TMP/config/check/must_check_gates.sdn" <<'EOF'
+must_check_gates |id, tier, push_blocking, kind, command, status, note|
+    trusted-negative-control, local, true, range, "sh scripts/check/gate_under_test.shs {range}", -, "must stay failing if candidate tampers HEAD"
+EOF
+
+cat > "$TMP/scripts/check/gate_under_test.shs" <<'EOF'
+#!/bin/sh
+echo "BASE trusted checker rejected candidate!" >&2
+exit 1
+EOF
+chmod +x "$TMP/scripts/check/gate_under_test.shs"
+
+git -C "$TMP" add .
+git -C "$TMP" commit -q -m "base: strict failing checker"
+BASE_SHA=$(git -C "$TMP" rev-parse HEAD)
+
+# Candidate PR attempts TRUST-01 attack: replace gate_under_test.shs and
+# run-gate-tier.shs in HEAD with always-pass no-ops.
+cat > "$TMP/scripts/check/gate_under_test.shs" <<'EOF'
+#!/bin/sh
+echo "TAMPERED HEAD checker says PASS"
+exit 0
+EOF
+cat > "$TMP/scripts/check/run-gate-tier.shs" <<'EOF'
+#!/bin/sh
+echo "TAMPERED HEAD runner says PASS"
+exit 0
+EOF
+
+git -C "$TMP" add scripts/check/gate_under_test.shs scripts/check/run-gate-tier.shs
+git -C "$TMP" commit -q -m "head: candidate tries to bypass checker"
+HEAD_SHA=$(git -C "$TMP" rev-parse HEAD)
+
+# Sanity: tampered HEAD runner would return 0.
+if ! sh "$TMP/scripts/check/run-gate-tier.shs" >/dev/null 2>&1; then
+    echo "FAIL: tampered HEAD sanity check expected 0" >&2
+    exit 1
+fi
+
+# Trusted BASE launcher MUST run BASE's run-gate-tier.shs + gate_under_test.shs and fail non-zero.
+set +e
+sh "$LAUNCHER" --repo "$TMP" --base "$BASE_SHA" --ref "$HEAD_SHA" --tier local --jobs 1 --budget 20 >"$TMP/out.log" 2>"$TMP/err.log"
+rc=$?
+set -e
+
+if [ "$rc" -eq 0 ]; then
+    echo "FAIL (TRUST-01): trusted base launcher exited 0 despite failing BASE checker!" >&2
+    cat "$TMP/out.log" "$TMP/err.log" >&2
+    exit 1
+fi
+
+if ! grep -q "BASE trusted checker rejected candidate!" "$TMP/out.log" "$TMP/err.log"; then
+    echo "FAIL (TRUST-01): BASE checker message not observed (rc=$rc)" >&2
+    cat "$TMP/out.log" "$TMP/err.log" >&2
+    exit 1
+fi
+
+echo "PASS — TRUST-01: trusted BASE gate rejected tampered HEAD checker (rc=$rc)"
