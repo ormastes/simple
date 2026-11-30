@@ -6,23 +6,24 @@ through reviewed PRs. Canonical contract:
 User selected the supplied consolidated architecture. This ledger preserves the
 full scope; incomplete rows must not become done marks through partial tests.
 
-Current evidence: public `ormastes/simple_registry` scaffold at `ff0d876`.
-Submodule setup landed through release-line PR #13033, merge
-`0192dd93af28dfede96f84a99b0bfc008bcb3dd4` (integration-owner evidence).
-Repository creation is separate from submodule integration, governance deployment,
-real installs, release qualification and performance completion. All acceptance
-items below are pending unless an exact execution receipt is subsequently linked.
-The modern `package_manager_manual_spec.spl` and matching manual are
-execution attempted without a passing scenario receipt. Five authored
-core-API scenarios include cold/warm exact Git
-replay; no always-failing registration scaffold remains. Development registration
-has an authored `register.spl`/CLI path: it reads the scoped identity from
-`package.sdn`, requires an explicit absolute development-registry descriptor, and
-writes untrusted `submitted` records. It does not authenticate ownership, admit a
-release, or establish official trust. These source changes remain unqualified.
-Runtime qualification is blocked; a candidate diagnostic is not release evidence
-and no root executable is assumed admitted. Authored behavior and scenarios do
-not change acceptance rows to PASS.
+The public registry and development submodule landed through
+[release-line PR #13033](https://github.com/ormastes/simple/pull/13033).
+GitHub validated the exact [publisher submission](https://github.com/ormastes/simple_registry/pull/2)
+and the trusted-main workflow produced the approved
+[greeting namespace record](https://github.com/ormastes/simple_registry/pull/4).
+The updated registry pin landed through [release-line PR #13116](https://github.com/ormastes/simple/pull/13116).
+Release artifact admission, signed public catalog deployment, platform
+qualification, and performance acceptance remain pending.
+
+The manual SSpec defines seven examples, including cold and warm exact Git
+replay. The execution attempt produced zero passing scenarios. Native Windows
+preview diagnostics verified real archive bytes, generated a matching release
+sidecar, reproduced the reviewed GitHub submission, and refused tampered
+offline inputs with no active pointer. The positive offline attempt reached
+staging and surfaced a filesystem ABI mismatch. See the
+[candidate execution record](../../bug_report/package_manager_candidate_execution_2026_11_30.md)
+for exact preview evidence and remaining verification. The acceptance ledger
+still requires the complete stage receipts named below.
 
 WP1 has a pure-Simple, bounded USTAR writer for regular files in
 `src/lib/common/archive/ustar.spl`. The rc.71 candidate ran

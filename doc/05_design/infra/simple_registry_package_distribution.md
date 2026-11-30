@@ -13,17 +13,21 @@ Those pins describe the supplied audit, not current execution results. Current
 adoption targets `release/1.0.0` through a reviewed work branch under explicit
 user authorization; this does not widen general maintenance-backport policy.
 
-The new public `ormastes/simple_registry` repository has a scaffold at
-`ff0d876`. Submodule integration landed on `release/1.0.0` through PR #13033,
-merge `0192dd93af28dfede96f84a99b0bfc008bcb3dd4` (integration-owner evidence).
-A scaffold, submodule pin, configuration profile, or source file is
-not a deployed registry, working package-manager feature, benchmark, TUF
-conformance result, or release qualification receipt. No such claim is made.
+The public [registry repository](https://github.com/ormastes/simple_registry)
+and development submodule landed through [release-line PR #13033](https://github.com/ormastes/simple/pull/13033).
+GitHub validated the [sample registration submission](https://github.com/ormastes/simple_registry/pull/2).
+The protected-main namespace workflow verified its exact bytes and publisher,
+then the registry approved the [greeting namespace](https://github.com/ormastes/simple_registry/pull/4).
+The updated registry pin landed through [release-line PR #13116](https://github.com/ormastes/simple/pull/13116).
+The sample's public artifact release, signed official catalog and production
+distribution are separate gates.
 
-The modern `package_manager_manual_spec.spl` and mirrored manual are authored
-but unrun (`AUTHORED_UNRUN`); their registration gate deliberately fails while
-the CLI capability is absent. Main runtime qualification is blocked. A root
-executable's presence does not qualify it for SSpec/manual execution.
+The Windows native preview packed and independently verified a real archive,
+bound its digest and length in a release sidecar, and reproduced the reviewed
+GitHub registration. A signed offline install reached staging. Tampered
+snapshot and archive cases failed with no active pointer. The executable
+manual's interpreter child exited before reporting passing scenarios. See the
+[candidate execution record](../../bug_report/package_manager_candidate_execution_2026_11_30.md).
 
 ## 1. Selected decisions and evidence boundaries
 
