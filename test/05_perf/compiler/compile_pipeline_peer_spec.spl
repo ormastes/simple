@@ -70,10 +70,15 @@ val PRODUCE_CMD = "sh scripts/check/profile-cross-language-full-matrix.shs --qui
 #   binary: 31 s cold, 97 GCC-family children).
 # The seed's warm_vs_cold is the "warm is not slower than cold" rule plus 10%
 # noise, not a x 1.5 ratchet; children_gcc 0 is absolute for both classes.
-val BUDGETS = "compile_budgets |lang, admission, metric, max|\n    simple_seed, bootstrap-seed, cold_vs_c_permille, 5217\n    simple_seed, bootstrap-seed, warm_vs_cold_permille, 1100\n    simple_seed, bootstrap-seed, rss_vs_c_permille, 1748\n    simple_seed, bootstrap-seed, size_vs_c_permille, 4419\n    simple_seed, bootstrap-seed, children_total, 15\n    simple_seed, bootstrap-seed, children_gcc, 0\n    simple_native, pure-simple-stage3, cold_vs_c_permille, 139881\n    simple_native, pure-simple-stage3, warm_vs_cold_permille, 842\n    simple_native, pure-simple-stage3, rss_vs_c_permille, 3632\n    simple_native, pure-simple-stage3, size_vs_c_permille, 4541\n    simple_native, pure-simple-stage3, children_total, 747\n    simple_native, pure-simple-stage3, children_gcc, 0\n"
+# Review 2026-11-30 (PR #13067) tightened: seed cold 3770 (~1.5x median),
+# children 11 / 520 (deterministic counts, ~1.05x), size rows measured x 1.1
+# (deterministic), untraced share 560. Because the cold ratio rides on one
+# noisy clang sample, the self-hosted class also has absolute wall caps:
+# cold_wall_us 4.7 s, warm_wall_us 2.4 s (measured 3.45 / 3.76 s, 1.94 / 1.90 s).
+val BUDGETS = "compile_budgets |lang, admission, metric, max|\n    simple_seed, bootstrap-seed, cold_vs_c_permille, 3770\n    simple_seed, bootstrap-seed, warm_vs_cold_permille, 1100\n    simple_seed, bootstrap-seed, rss_vs_c_permille, 1748\n    simple_seed, bootstrap-seed, size_vs_c_permille, 3241\n    simple_seed, bootstrap-seed, children_total, 11\n    simple_seed, bootstrap-seed, children_gcc, 0\n    simple_native, pure-simple-stage3, cold_vs_c_permille, 139881\n    simple_native, pure-simple-stage3, warm_vs_cold_permille, 842\n    simple_native, pure-simple-stage3, rss_vs_c_permille, 3632\n    simple_native, pure-simple-stage3, size_vs_c_permille, 3330\n    simple_native, pure-simple-stage3, children_total, 520\n    simple_native, pure-simple-stage3, children_gcc, 0\n    simple_native, pure-simple-stage3, cold_wall_us, 4700000\n    simple_native, pure-simple-stage3, warm_wall_us, 2400000\n"
 # Largest share of the cold build's wall time allowed outside every traced
-# phase (measured 489 / 451 permille on the current Stage 2, x 1.5).
-val MAX_UNTRACED_PERMILLE = 734
+# phase (measured 489 / 451 permille on the current Stage 2; review value).
+val MAX_UNTRACED_PERMILLE = 560
 
 val CLASSES = [["simple_seed", "bootstrap-seed"], ["simple_native", "pure-simple-stage3"]]
 val GCC_FAMILY = ["gcc", "g++", "cc", "c++", "cc1", "cc1plus", "collect2"]
@@ -162,9 +167,9 @@ fn class_errors(content: text, budgets: text, metric: text, index: i64) -> text:
             errors.push(e)
     errors.join("; ")
 
-fn warm_errors(content: text, budgets: text) -> text:
+fn warm_errors(content: text, budgets: text, classes: [[text]]) -> text:
     var errors: [text] = []
-    for cls in CLASSES:
+    for cls in classes:
         val lang = cls[0]
         var e = row_error(content, budgets, lang, "cold")
         if e == "":
@@ -174,10 +179,31 @@ fn warm_errors(content: text, budgets: text) -> text:
             continue
         val cold = profile_value(profile_row(content, lang, "cold"), 5)
         val warm = profile_value(profile_row(content, lang, "warm"), 5)
+        if cold <= 0 or warm <= 0:
+            errors.push("invalid-sample:" + lang + "/warm_vs_cold")
+            continue
         val permille = (warm * 1000) / cold
         val max = budget(budgets, lang, "warm_vs_cold_permille")
         if permille > max:
             errors.push("warm-slower-than-cold:" + lang + "=" + permille.to_string() + ">" + max.to_string())
+    errors.join("; ")
+
+# Absolute caps, independent of the single clang sample the ratios divide by.
+fn wall_cap_errors(content: text, budgets: text, lang: text) -> text:
+    var errors: [text] = []
+    for mode in ["cold", "warm"]:
+        val e = row_error(content, budgets, lang, mode)
+        if e != "":
+            errors.push(e)
+            continue
+        val wall = profile_value(profile_row(content, lang, mode), 5)
+        val cap = budget(budgets, lang, mode + "_wall_us")
+        if cap <= 0:
+            errors.push("missing-budget:" + lang + "/" + mode + "_wall_us")
+        elif wall <= 0:
+            errors.push("invalid-sample:" + lang + "/" + mode + "_wall_us")
+        elif wall > cap:
+            errors.push(mode + "-wall-over-cap:" + lang + "=" + wall.to_string() + ">" + cap.to_string())
     errors.join("; ")
 
 fn is_gcc_family(exe: text) -> bool:
@@ -257,6 +283,9 @@ fn adverse(edit_from: text, edit_to: text) -> text:
     val cold = ratio_check(content, ADVERSE_BUDGETS, "simple_seed", "cold_vs_c_permille", 5)
     if cold != "":
         errors.push(cold)
+    val warm = warm_errors(content, ADVERSE_BUDGETS, [["simple_seed", "bootstrap-seed"]])
+    if warm != "":
+        errors.push(warm)
     val children = children_errors(content, ADVERSE_BUDGETS, [["simple_seed", "bootstrap-seed"]])
     if children != "":
         errors.push(children)
@@ -291,7 +320,12 @@ describe "Compile pipeline cost against clang, per admission class":
     it "warm compile is not slower than cold":
         val content = receipt_text()
         expect(receipt_problem(content)).to_equal("")
-        expect(warm_errors(content, BUDGETS)).to_equal("")
+        expect(warm_errors(content, BUDGETS, CLASSES)).to_equal("")
+
+    it "keeps the self-hosted hello build within its absolute wall-time caps":
+        val content = receipt_text()
+        expect(receipt_problem(content)).to_equal("")
+        expect(wall_cap_errors(content, BUDGETS, "simple_native")).to_equal("")
 
     it "keeps compile peak RSS within the ratchet ratio of clang":
         val content = receipt_text()
@@ -315,6 +349,10 @@ describe "Compile pipeline cost against clang, per admission class":
         step("A missing clang row is named, never read as zero")
         expect(adverse("    compile_tiny, c, \"detected\", cold, complete, 100000, 50000, 10000\n", "")).to_equal("missing-profile:c/cold")
         step("A seed row cannot satisfy another class's budget")
-        expect(adverse("simple_seed, \"bootstrap-seed\", cold", "simple_seed, \"pure-simple-stage3\", cold")).to_equal("admission-mismatch:simple_seed=pure-simple-stage3 expected bootstrap-seed")
+        expect(adverse("simple_seed, \"bootstrap-seed\", cold", "simple_seed, \"pure-simple-stage3\", cold")).to_equal("admission-mismatch:simple_seed=pure-simple-stage3 expected bootstrap-seed; admission-mismatch:simple_seed=pure-simple-stage3 expected bootstrap-seed")
+        step("A non-numeric cold time is refused, never read as a fast build")
+        expect(adverse("simple_seed, \"bootstrap-seed\", cold, complete, 200000", "simple_seed, \"bootstrap-seed\", cold, complete, abc")).to_equal("invalid-sample:simple_seed/cold_vs_c_permille; invalid-sample:simple_seed/warm_vs_cold")
+        step("A warm build slower than cold breaks the warm rule")
+        expect(adverse("warm, complete, 150000", "warm, complete, 300000")).to_equal("warm-slower-than-cold:simple_seed=1500>1100")
         step("A receipt without a child census fails by name")
         expect(adverse("children_status: available", "children_status: unavailable")).to_equal("children-census-unavailable:unavailable")

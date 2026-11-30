@@ -155,3 +155,50 @@ signature carries that bit and digest domain v2 binds it, so signature receipts
 invalidate when linkage changes. Free and method calls share the same naming
 rule. Five regression groups are authored and remain unrun; native link and
 execution qualification is still required.
+
+## Peer-ratio ratchet specs (2026-11-30, PR #13067)
+
+Three specs gate Simple against peer languages from harness receipts. They
+read receipts, never run a benchmark themselves, and are red with
+`missing-receipt: … produce it with: <cmd>` when none exists.
+
+| spec | receipt (env override) | produced by |
+|---|---|---|
+| `test/05_perf/cross_language_suite/native_peer_ratio_spec.spl` | `PERF_SUITE_RECEIPT` | `sh test/05_perf/cross_language_suite/run_suite.shs --runs 3 --warmups 1 --simple-bin <simple>` |
+| `test/05_perf/compiler/compile_pipeline_peer_spec.spl` | `FULL_MATRIX_RECEIPT` | `sh scripts/check/profile-cross-language-full-matrix.shs --quick --simple-native-compiler <stage2> --simple-interp <seed>` |
+| `test/05_perf/interp_jit/interp_peer_ratio_spec.spl` | `FULL_MATRIX_RECEIPT` + `INTERP_JIT_RECEIPT_PATH` | the full matrix above + `sh scripts/perf/interp_jit/profile-interpreter-jit-vs-bun-python.shs --runs 5 --warmups 1 --simple-interp <seed>` |
+
+- The shared reader is `std.common.spec.evidence.format.peer_receipt`. Every
+  untrustworthy ratio comes back as a named error, never 0. Its unit spec is
+  `test/01_unit/lib/perf/peer_receipt_spec.spl`.
+- **Budgets.** S1's budgets are in `test/05_perf/cross_language_suite/peer_ratio_budgets.sdn`.
+  S2 and S3 embed theirs as a `BUDGETS` pipe table in the spec. All values are
+  integer per-mille.
+- **Admission classes never mix.** S2 checks `bootstrap-seed`, the Rust seed
+  running `compile --native`, separately from `pure-simple-stage3`, the
+  self-hosted compiler running `native-build`. The pure-simple class is pinned
+  to lane C's current Stage 2 (sha256 `7f05eeac…`). The 2026-11-06 snapshot is
+  stale and fails the budgets.
+- **Red targets** live in `*_wave_targets_spec.spl` files with the
+  in-development tag on line 1. Each names the lane it waits on.
+- **Refreshing a budget** (values only go down):
+  1. Produce at least two receipts of the same binary, running one heavy job at a time.
+  2. Recompute with the rule stated in the file's header comment.
+  3. Check the spec still passes on every receipt used.
+  4. Write the date, binary sha and host load into the comment.
+
+  When a lane lands a speedup, lower its rows, drop its CPython or JIT
+  exception row, and move its wave target into the ratchet spec in the same
+  change.
+- **Traps on this host:**
+  - `llvm-toolchain-env.shs` exports a bare `CC=clang-23`. The harnesses now
+    resolve it to an absolute path; the old `[ -x "$CC" ]` check marked the C
+    peer `unavailable`.
+  - GNU time `%e` has 10 ms resolution, so the interp harness uses `date +%s%N`.
+  - The self-hosted compiler needs `SIMPLE_BUILD_MEMORY_RESERVE_BYTES=2147483648`.
+  - Its runtime object cache defaults to `/tmp/simple-rt-objcache` and is shared
+    across runs, so the hello profile gives each run a fresh cache dir.
+  - Ms-scale workloads swing about 2x at load 10-17. Rerun once before treating
+    a small excess as a regression.
+  - Never edit a harness `.shs` while a run of it is in flight: sh reads the
+    script lazily, and a mid-run edit corrupted the tail of one run.
