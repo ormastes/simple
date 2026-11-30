@@ -129,3 +129,26 @@ RSS each minute), `batch_peaks.log` (peak per staged batch, run 12 on),
 build log was lost to a lane scripting error; its figures rest on
 `LANE_NOTES.txt`, `rss.log`, the kernel log and the run 7 MIR ledger. Kernel log 2026-11-29 08:19:06,
 2026-11-30 05:28:44 and 10:44:34.
+
+## Root cause of the second failure mode (2026-11-30, Linux lane)
+
+A Linux P4 run (P3b `d8a98c53…`) died at the same log position:
+`phase=native_cache state=running ... current=pending`, right after one
+staged batch lowered five Vulkan SPIR-V blob modules
+(`affine_coverage`, `blur_rect`, `css_group_restore`, `font`, `glass_material`).
+
+`native_cache` computes each module's cache witness
+(`driver_native_shadow_witness_v1` -> `native_capsule_mir_identity_v1`), which
+serializes every function through `src/compiler/50.mir/mir_json.spl`. Its
+operand-list loops (`Aggregate`, `Call`, `CallTerminator`, `CallIndirect`,
+`Intrinsic`, `Switch`, `GetElementPtr`, `VhdlConcat`, signature params, tuple
+and union types) rebuilt the whole prefix string per element (`s = "{s},"`;
+`s = "{s}{item}"`). A SPIR-V blob is a single `[u8]` literal of ~20,000
+elements, so one `Aggregate` allocates O(N^2) bytes (estimated ~10 GB for
+`glass_material`), which is consistent with the +32 GB in 13 s spike.
+
+Fix: every one of those loops now collects parts and joins once
+(`serialize_operands_array`, `serialize_mir_types_array`). The JSON bytes are
+unchanged. Regression: `test/01_unit/compiler/mir/mir_json_linear_aggregate_spec.spl`
+(4096-operand aggregate equals a single join). Not yet re-measured on a full
+P4 run.
