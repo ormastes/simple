@@ -368,7 +368,7 @@ group was checked name by name against its target module.
   - `ModulePath` -> `compiler.module_resolver.types`
   - `text_to_bytes` -> `common.text_bytes`
   - `ProjectDetector` -> `tooling.core.project_detector`
-  - `run_llm_dashboard` -> `app.cli._CliMain.args_and_os_commands`
+  - `run_llm_dashboard` -> `app.cli._CliMain.args_and_os_commands` (made `pub`; `app.cli.main` already re-exports it)
   - `test_db_validation` -> the `app.test_runner_new` owner modules
   - x86_64 console `serial_println` -> `serial_writeln` (same write-plus-newline)
   - `engine2d_font_owner_current` -> `engine2d_font_owner_has`, its replacement in 35197198ca9
@@ -417,7 +417,7 @@ group was checked name by name against its target module.
   `GROUP_X25519_MLKEM768` and `build_client_hello_bytes_with_x25519_mlkem768` were removed from
   `os/tls13/handshake13.spl` by the release transplant 88aac2ffe28, so a crypto-owner restore is
   needed.
-- **Never implemented (9):**
+- **No definition in the provider's history (9):**
   - `app/dev/shb_emit` (`parse_extract_write_shb`)
   - `os/compositor/qemu_capture` (`qemu_render_ack_write_line`)
   - `platform_measurement_observer` (`current_executable_path`, `monotonic_clock_identity`)
