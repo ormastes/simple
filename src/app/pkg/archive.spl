@@ -1,0 +1,36 @@
+# Transport composition for the package archive. The caller owns manifest
+# validation, an independently trusted digest, and filesystem activation.
+use std.common.archive.ustar.{UstarFile, ustar_read, ustar_write}
+use std.common.compress.gzip.{gzip_compress}
+use std.nogc_sync_mut.compression.gzip.decompress.{gzip_decompress_single_bounded}
+
+pub struct PackageArchiveLimits:
+    compressed_bytes: i64
+    expanded_bytes: i64
+    files: i64
+
+fn require_package_descriptor_first(files: [UstarFile], limit: i64) -> Result<bool, text>:
+    if files.len() == 0 or files.len() > limit:
+        return Err("Invalid package archive member count")
+    val descriptor: UstarFile = files[0]
+    if descriptor.path != "metadata/package.sdn" or descriptor.data.len() == 0:
+        return Err("Package archive requires metadata/package.sdn as its first member")
+    Ok(true)
+
+pub fn encode_package_archive(files: [UstarFile], limits: PackageArchiveLimits) -> Result<[u8], text>:
+    require_package_descriptor_first(files, limits.files)?
+    if limits.compressed_bytes < 18:
+        return Err("Invalid package compressed size limit")
+    val tar = ustar_write(files, limits.expanded_bytes)?
+    val compressed = gzip_compress(tar)
+    if compressed.len() < 18 or compressed.len() > limits.compressed_bytes:
+        return Err("Package compressed size limit exceeded or gzip encoding failed")
+    Ok(compressed)
+
+pub fn decode_package_archive(data: [u8], limits: PackageArchiveLimits) -> Result<[UstarFile], text>:
+    if data.len() > limits.compressed_bytes or limits.expanded_bytes < 1024 or limits.files < 1:
+        return Err("Package archive limits exceeded or invalid")
+    val tar = gzip_decompress_single_bounded(data, limits.expanded_bytes)?
+    val files = ustar_read(tar, limits.expanded_bytes, limits.files)?
+    require_package_descriptor_first(files, limits.files)?
+    Ok(files)

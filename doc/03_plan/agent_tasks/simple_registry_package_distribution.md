@@ -36,8 +36,15 @@ copy. The final truncation assertion has not executed. Logs use `ustar-read-`
 under `build/pkg-registration-hash-diagnostic/`. ASCII conversion now uses a
 one-byte substring to avoid rc.71 treating text indexing as array indexing.
 Streaming, independent reader interoperability, Unicode runtime verification,
-PAX, gzip integration, and safe extraction remain open. PACK-01 through
-PACK-04 stay pending.
+PAX and safe extraction remain open. The package archive composition now
+connects USTAR to single-member gzip and enforces compressed, expanded, and
+member-count limits for reading. The expanded limit applies during DEFLATE
+decoding. `gzip_package_limit_probe.spl` uses an independent Python-generated
+gzip frame. The candidate reached trailer verification and stopped in the
+shared CRC-32 path at `crc32.spl:214` when a `to_u32` receiver was nil. No gzip
+PASS is recorded. Logs use `gzip-limit-` under the same diagnostic directory.
+The package descriptor bytes still need schema and trusted digest validation
+before filesystem writes. PACK-01 through PACK-04 stay pending.
 
 ## Ordered packages and completion evidence
 

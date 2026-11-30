@@ -429,7 +429,7 @@ fn _inflate_dynamic(data: [u8], bp0: i64, total: i64, history: [u8], max_output:
 # end exactly at the end of `input`. Returns [output, end_byte] or nil, where
 # end_byte is the offset just past the last byte consumed.
 fn _inflate_core(input: [u8], start: i64, max_output: i64, member: bool) -> InflateOut?:
-    if input.len() == 0 or max_output == 0:
+    if input.len() == 0 or (max_output == 0 and not member):
         var empty: [u8] = []
         return InflateOut(output: empty, end: 0)
 
@@ -456,7 +456,8 @@ fn _inflate_core(input: [u8], start: i64, max_output: i64, member: bool) -> Infl
             val blen = input[byte_pos].to_i64() | (input[byte_pos + 1].to_i64() << 8)
             val bnlen = input[byte_pos + 2].to_i64() | (input[byte_pos + 3].to_i64() << 8)
             byte_pos = byte_pos + 4
-            if bnlen != ((~blen) & 0xffff):
+            # Both fields are exactly 16 bits, so XOR flips the entire field.
+            if bnlen != (blen ^ 0xffff):
                 return None
             if byte_pos + blen > input.len():
                 return None
@@ -512,6 +513,13 @@ pub fn inflate_bounded(input: [u8], max_output: i64) -> [u8]?:
 @allow(primitive_api)  # reason: RFC 1951 codec: raw byte offsets and output byte budgets are the wire format itself
 pub fn inflate_member(input: [u8], start: i64) -> InflateOut?:
     _inflate_core(input, start, -1, true)
+
+# Bounded member decoding still consumes and validates an empty DEFLATE
+# stream at a zero budget. A member always needs a genuine BFINAL block.
+pub fn inflate_member_bounded(input: [u8], start: i64, max_output: i64) -> InflateOut?:
+    if start < 0 or start >= input.len() or max_output < 0:
+        return None
+    _inflate_core(input, start, max_output, true)
 
 # Decompress a complete DEFLATE stream (one or more blocks).
 # Returns decompressed [u8] or nil on error.
