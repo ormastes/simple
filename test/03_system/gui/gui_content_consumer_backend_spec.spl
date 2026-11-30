@@ -9,7 +9,7 @@ The hosted compositor selects one Engine2D backend per session
 already hands it to every Web content cache. This spec holds the GUI-session
 content producer to the same selection, through the consumer path
 (`render_frame_engine2d` on a window with an attached UITree), and records
-what the compositor did per window in `gui_content_last_frames`:
+what the compositor did per window in `gui_content_receipts`:
 
 - a Vulkan-selected compositor renders GUI content on Vulkan with a device
   readback that matches the software oracle pixel for pixel;
@@ -106,15 +106,15 @@ describe "GUI content follows the compositor-selected Engine2D backend":
             val t0 = sosix_time_now_monotonic_ms()
             expect(comp.render_frame_engine2d(executor)).to_equal(true)
             val frame_ms = sosix_time_now_monotonic_ms() - t0
-            expect(comp.gui_content_last_frames.len()).to_equal(1)
-            val got = comp.gui_content_last_frames[0]
-            expect(got.requested_backend).to_equal("vulkan")
+            expect(comp.gui_content_receipts.len()).to_equal(1)
+            val got = comp.gui_content_receipts[0]
+            expect(got.selected_backend).to_equal("vulkan")
             expect(got.resolved_backend).to_equal("vulkan")
             expect(got.gpu_fallback_reason).to_equal("")
-            expect(got.readback.source).to_equal("device_readback")
-            expect(got.readback.backend_handle).to_be_greater_than(0)
-            expect(got.readback.device_identity).to_be_greater_than(0)
-            expect(got.frame.pixels.len()).to_equal((CONTENT_W * CONTENT_H).to_i64())
+            expect(got.readback_source).to_equal("device_readback")
+            expect(got.backend_handle).to_be_greater_than(0)
+            expect(got.device_identity).to_be_greater_than(0)
+            expect(got.pixel_count).to_equal((CONTENT_W * CONTENT_H).to_i64())
             step("Hold the consumer frame to the software oracle pixel for pixel")
             val t1 = sosix_time_now_monotonic_ms()
             val oracle = software_oracle()
@@ -126,8 +126,9 @@ describe "GUI content follows the compositor-selected Engine2D backend":
                 vk_session, "1", "", 0, 0, CONTENT_W, CONTENT_H, 1, 1, [], "vulkan")
             val vk_window_ms = sosix_time_now_monotonic_ms() - t2
             expect(vk_window.fallback_reason).to_equal("")
-            val mismatches = count_pixel_mismatches(got.frame.pixels, oracle.frame.pixels)
-            print "[lane] gui-consumer vulkan: exercised source={got.readback.source} handle={got.readback.backend_handle} identity={got.readback.device_identity} mismatches={mismatches} compositor_frame={frame_ms}ms window_software={sw_window_ms}ms window_vulkan={vk_window_ms}ms"
+            expect(got.frame_checksum).to_equal(oracle.frame.checksum)
+            val mismatches = count_pixel_mismatches(vk_window.frame.pixels, oracle.frame.pixels)
+            print "[lane] gui-consumer vulkan: exercised source={got.readback_source} handle={got.backend_handle} identity={got.device_identity} mismatches={mismatches} compositor_frame={frame_ms}ms window_software={sw_window_ms}ms window_vulkan={vk_window_ms}ms"
             expect(mismatches).to_equal(0)
             executor.shutdown()
             reset_wm_chrome_theme()
@@ -141,18 +142,18 @@ describe "GUI content follows the compositor-selected Engine2D backend":
         engine.selected_backend_name = "no-such-gpu"
         val executor = Engine2dCompositorBackend.create(engine)
         expect(comp.render_frame_engine2d(executor)).to_equal(true)
-        expect(comp.gui_content_last_frames.len()).to_equal(1)
-        val got = comp.gui_content_last_frames[0]
+        expect(comp.gui_content_receipts.len()).to_equal(1)
+        val got = comp.gui_content_receipts[0]
         step("The window keeps full CPU pixels and the receipt names the GPU failure")
-        expect(got.requested_backend).to_equal("no-such-gpu")
+        expect(got.selected_backend).to_equal("no-such-gpu")
         expect(got.resolved_backend).to_equal("cpu")
         expect(got.fallback_reason).to_equal("")
         expect(got.gpu_fallback_reason).to_contain("no-such-gpu")
         expect(got.gpu_fallback_reason).to_contain("unavailable")
         expect(comp.gui_content_fallback_logged).to_equal(got.gpu_fallback_reason)
-        expect(got.frame.pixels.len()).to_equal((CONTENT_W * CONTENT_H).to_i64())
+        expect(got.pixel_count).to_equal((CONTENT_W * CONTENT_H).to_i64())
         val oracle = software_oracle()
-        expect(count_pixel_mismatches(got.frame.pixels, oracle.frame.pixels)).to_equal(0)
+        expect(got.frame_checksum).to_equal(oracle.frame.checksum)
         expect(non_black_count(comp.pure_simple_pixel_buffer())).to_be_greater_than(100)
         executor.shutdown()
         step("A GPU failure after submit re-submits the SAME session on CPU: still oracle-exact")
@@ -173,21 +174,22 @@ describe "GUI content follows the compositor-selected Engine2D backend":
         var comp = gui_compositor()
         val executor = Engine2dCompositorBackend.create_named(DESK_W, DESK_H, "software")
         expect(comp.render_frame_engine2d(executor)).to_equal(true)
-        expect(comp.gui_content_last_frames.len()).to_equal(1)
-        val sw = comp.gui_content_last_frames[0]
-        expect(sw.requested_backend).to_equal("software")
+        expect(comp.gui_content_receipts.len()).to_equal(1)
+        val sw = comp.gui_content_receipts[0]
+        expect(sw.selected_backend).to_equal("software")
+        expect(sw.resolved_backend).to_equal("cpu")
         expect(sw.gpu_fallback_reason).to_equal("")
         expect(sw.fallback_reason).to_equal("")
-        expect(sw.frame.pixels.len()).to_equal((CONTENT_W * CONTENT_H).to_i64())
+        expect(sw.pixel_count).to_equal((CONTENT_W * CONTENT_H).to_i64())
         executor.shutdown()
         step("Direct compatibility path (no Engine2D owner, historical `auto`) stays on CPU")
         var direct = gui_compositor()
         direct.render_frame()
-        expect(direct.gui_content_last_frames.len()).to_equal(1)
-        val d = direct.gui_content_last_frames[0]
-        expect(d.requested_backend).to_equal("auto")
+        expect(direct.gui_content_receipts.len()).to_equal(1)
+        val d = direct.gui_content_receipts[0]
+        expect(d.selected_backend).to_equal("auto")
         expect(d.resolved_backend).to_equal("cpu")
         expect(d.gpu_fallback_reason).to_equal("")
         expect(direct.gui_content_fallback_logged).to_equal("")
-        expect(d.frame.pixels.len()).to_equal((CONTENT_W * CONTENT_H).to_i64())
+        expect(d.pixel_count).to_equal((CONTENT_W * CONTENT_H).to_i64())
         reset_wm_chrome_theme()

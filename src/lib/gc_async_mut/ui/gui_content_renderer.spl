@@ -553,9 +553,9 @@ pub fn gui_session_content_frame_on_backend(
         fallback_reason: "",
         gpu_fallback_reason: "")
 
-fn _gui_is_unselected_lane(backend: text) -> bool:
+fn _gui_renders_on_cpu(backend: text) -> bool:
     val b = backend.trim().lower()
-    b == "" or b == "auto"
+    b == "" or b == "auto" or _gui_is_cpu_lane(b)
 
 # reason: mirrors gui_session_content_frame_on_backend: pixel offsets/extent and scene/content revision counters.
 # @allow(primitive_api)
@@ -574,23 +574,23 @@ pub fn gui_session_content_frame_selected(
 ) -> GuiContentBackendFrame:
     """Render on the compositor-selected backend with an explicit CPU fallback.
 
-    "", "auto" and the CPU lanes render on CPU, the historical default: an
+    "", "auto" and every CPU lane make exactly the call the default
+    `gui_session_content_frame` makes (one "cpu" render, no GPU attempt): an
     unselected backend never upgrades GUI content to a GPU. Any other backend
     is tried strictly; if it cannot be created or cannot prove a device
     readback, the frame is re-rendered on CPU and `gpu_fallback_reason`
     names the GPU failure. The window is never blank because of the GPU and
-    the fallback is never silent. `requested_backend` keeps the caller's name.
+    the fallback is never silent.
     """
-    val lane = if _gui_is_unselected_lane(backend): "cpu" else: backend
+    if _gui_renders_on_cpu(backend):
+        return gui_session_content_frame_on_backend(
+            session, window_id, parent_window_id, offset_x, offset_y,
+            width, height, scene_revision, content_revision, images, "cpu")
     val first = gui_session_content_frame_on_backend(
         session, window_id, parent_window_id, offset_x, offset_y,
-        width, height, scene_revision, content_revision, images, lane)
-    if first.fallback_reason == "" or _gui_is_cpu_lane(lane) or first.fallback_reason == "empty-target":
-        return GuiContentBackendFrame(
-            frame: first.frame, requested_backend: backend,
-            resolved_backend: first.resolved_backend, readback: first.readback,
-            font_identity: first.font_identity,
-            fallback_reason: first.fallback_reason, gpu_fallback_reason: "")
+        width, height, scene_revision, content_revision, images, backend)
+    if first.fallback_reason == "" or first.fallback_reason == "empty-target":
+        return first
     val cpu = gui_session_content_frame_on_backend(
         session, window_id, parent_window_id, offset_x, offset_y,
         width, height, scene_revision, content_revision, images, "cpu")
@@ -599,7 +599,34 @@ pub fn gui_session_content_frame_selected(
         resolved_backend: cpu.resolved_backend, readback: cpu.readback,
         font_identity: cpu.font_identity,
         fallback_reason: cpu.fallback_reason,
-        gpu_fallback_reason: lane + ": " + first.fallback_reason)
+        gpu_fallback_reason: backend + ": " + first.fallback_reason)
+
+struct GuiContentFrameReceipt:
+    """Pixel-free record of how one GUI content frame was produced."""
+    window_id: i64
+    # The compositor's selected backend name, as handed to the producer.
+    selected_backend: text
+    resolved_backend: text
+    readback_source: text
+    backend_handle: i64
+    device_identity: i64
+    pixel_count: i64
+    frame_checksum: u64
+    fallback_reason: text
+    gpu_fallback_reason: text
+
+fn gui_content_frame_receipt(window_id: i64, selected_backend: text,
+                             rendered: GuiContentBackendFrame) -> GuiContentFrameReceipt:
+    GuiContentFrameReceipt(
+        window_id: window_id, selected_backend: selected_backend,
+        resolved_backend: rendered.resolved_backend,
+        readback_source: rendered.readback.source,
+        backend_handle: rendered.readback.backend_handle,
+        device_identity: rendered.readback.device_identity,
+        pixel_count: rendered.frame.pixels.len(),
+        frame_checksum: rendered.frame.checksum,
+        fallback_reason: rendered.fallback_reason,
+        gpu_fallback_reason: rendered.gpu_fallback_reason)
 
 fn gui_session_content_frame(
     session: UISession,
@@ -622,3 +649,5 @@ export GuiRetainedRenderSession
 export GuiContentBackendFrame
 export gui_session_content_frame_on_backend
 export gui_session_content_frame_selected
+export GuiContentFrameReceipt
+export gui_content_frame_receipt

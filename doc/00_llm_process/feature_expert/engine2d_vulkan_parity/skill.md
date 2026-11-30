@@ -179,7 +179,7 @@ of a comparison use the same font at the same size.
 - `HostCompositor._taskbar_render_input` renders GUI-session windows with
   `gui_session_content_frame_selected(.., executor.selected_backend())`, which is
   `SIMPLE_GUI_BACKEND` (unset ⇒ `software`). `""`/`auto`/CPU names stay on CPU.
-  Per-window receipts are in `HostCompositor.gui_content_last_frames`. A GPU
+  Pixel-free per-window receipts are in `HostCompositor.gui_content_receipts`. A GPU
   failure re-renders on CPU with `gpu_fallback_reason` set and logs
   `[hosted-wm] gui-content-gpu-fallback` once per reason. Spec:
   `test/03_system/gui/gui_content_consumer_backend_spec.spl`.

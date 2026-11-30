@@ -38,7 +38,7 @@ Files: `src/lib/gc_async_mut/ui/gui_content_renderer.spl`,
   `software`) and already hands to Web caches. No new knob. Default unchanged:
   `software`/`cpu`, and the direct compatibility path's `auto`, stay on CPU.
 - A GPU backend that cannot be created or cannot prove `device_readback` is
-  re-rendered on CPU; the receipt (`gui_content_last_frames`) carries
+  re-rendered on CPU; the pixel-free receipt (`gui_content_receipts`) carries
   `gpu_fallback_reason`, and the compositor logs
   `[hosted-wm] gui-content-gpu-fallback ...` once per distinct reason.
 - Evidence: `test/03_system/gui/gui_content_consumer_backend_spec.spl` (3/3);
@@ -56,9 +56,6 @@ Files: `src/lib/gc_async_mut/ui/gui_content_renderer.spl`,
     and the host-GPU lane renders the parent composition on the host. Offloading
     guest GUI content needs the host-GPU protocol to carry child GUI content.
     That is not done, and it is not verified on a real board.
-  - `gui_content_last_frames` keeps each GUI window's full receipt, pixels
-    included, until the next render. That is on the CPU default path too. Slim it
-    to a pixel-free receipt.
   - A `SIMPLE_GUI_BACKEND=vulkan` process logs one
     `unproven-readback:cpu_mirror` CPU fallback on its first GUI frame (the
     cold-frame item below).
