@@ -1,12 +1,14 @@
 use app.pkg.archive.{PackageArchiveLimits}
 use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorPhase, PackageDescriptorVariant}
+use app.pkg.archive_generation.{_package_generation_receipt, _package_stage_generation}
 use app.pkg.archive_host.{PackageArchiveHost}
 use app.pkg.archive_selection.{PackageArchiveCandidate, PackageArchiveRequest, PackageArchiveSelection, PackageReleaseArtifacts, select_package_archive}
-use app.pkg.archive_stage.{stage_registry_install_plan}
+use app.pkg.archive_stage.{StagedPackageArchive, StagedPackageMember, stage_registry_install_plan}
 use app.pkg.registry_install.{PackageRegistryInstallPlan}
 use app.pkg.registry_policy.{PackageInstallDenial, PackageInstallPolicyContext, PackageRegistryPolicy, require_registry_install_policy}
 use app.pkg.registry_release_shard.{PackageReleaseShardReference}
 use app.pkg.release_sidecar.{PackageReleaseSidecarBinding}
+use std.nogc_sync_mut.io.file_ops.{StagedFileMode}
 
 fn main() -> i64:
     val host = PackageArchiveHost(triple: "x86_64-pc-windows-msvc", cpu_baselines: ["x86-64-v2", "x86-64"],
@@ -89,7 +91,44 @@ fn main() -> i64:
                 print "FAIL unexpected install plan clock verdict: {reason}"
                 return 1
     print "PASS install plan rejects a clock rollback at staging"
+    if not _probe_generation_receipt(plan):
+        return 1
     0
+
+fn _probe_generation_receipt(plan: PackageRegistryInstallPlan) -> bool:
+    val parent = "D:/owned"
+    val stage_path = "D:\\owned\\.simple-package-stage-a01"
+    val generation = match _package_stage_generation(parent, stage_path):
+        case Ok(value): value
+        case Err(reason):
+            print "FAIL refused the direct staging child: {reason}"
+            return false
+    match _package_stage_generation(parent, "D:/owned/.simple-package-stage-a01/nested"):
+        case Ok(_):
+            print "FAIL accepted a nested staging directory"
+            return false
+        case Err(_): ()
+    val members = [StagedPackageMember(path: "metadata/package.sdn", requested_mode: 420, applied_mode: StagedFileMode.PosixVerified, size: 10),
+        StagedPackageMember(path: "metadata/integrity.sdn", requested_mode: 420, applied_mode: StagedFileMode.PosixVerified, size: 10)]
+    val stage = StagedPackageArchive(root: stage_path, archive_sha256: plan.selection.artifact.sha256, members: members)
+    val text = match _package_generation_receipt(stage, plan, generation, 100):
+        case Ok(value): value
+        case Err(reason):
+            print "FAIL refused the authorized generation receipt: {reason}"
+            return false
+    if not text.contains("simple-package-generation/1") or not text.contains("posix_verified") or not text.contains(stage.archive_sha256):
+        print "FAIL generation receipt lost its schema, applied mode or selected digest"
+        return false
+    match _package_generation_receipt(stage, plan, generation, 120):
+        case Ok(_):
+            print "FAIL accepted generation publication with expired policy"
+            return false
+        case Err(reason):
+            if not reason.contains("expired"):
+                print "FAIL unexpected generation policy verdict: {reason}"
+                return false
+    print "PASS generation receipt binds stage, mode model, selected digest and valid policy"
+    true
 
 fn _probe_policy_context(selection: PackageArchiveSelection, denials: [PackageInstallDenial], now: i64) -> PackageInstallPolicyContext:
     val policy = PackageRegistryPolicy(registry: selection.identity.registry, snapshot_sha256: selection.sidecar_sha256,

@@ -121,6 +121,14 @@ and records `WindowsNative`. The Windows native C translation unit passed
 `clang-cl /Zs` with the MSVC SDK. Successful runtime staging and POSIX mode
 verification still require execution of the rebuilt fixture.
 
+Generation preparation now requires a stage directly under its owned parent,
+the exact selected archive digest, and a still-valid policy. It writes a
+canonical SDN receipt beside the payload using readback and a no-replace
+publish. Identical retries reuse that receipt. Active-pointer switching,
+directory durability, and recovery still require implementation and tests.
+The rc.71 probe verified receipt fields, direct-child validation and expired
+policy refusal. File-backed publication has yet to run on a qualified runtime.
+
 Staging now requires the first member to be `metadata/package.sdn` and checks
 its package schema, registry, name, version, kind, and archive profile against
 the expected identity after digest verification and before writing files. The
