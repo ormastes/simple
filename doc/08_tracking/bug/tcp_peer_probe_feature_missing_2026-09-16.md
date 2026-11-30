@@ -65,6 +65,6 @@ Verification on Windows, using a seed built from this tree
   passes 6/6, including
   `tcp_peer_probe_reports_alive_pending_closed_without_consuming`.
 
-Unverified on this host: the C twin is Linux/POSIX-only code and is checked by
+Unverified on this host: the `#[cfg(unix)]` branch of `tcp_probe_peer_stream` (`libc::recv` with `MSG_PEEK|MSG_DONTWAIT`) was never compiled, because only the non-unix toggle branch ran on Windows. The C twin is Linux/POSIX-only code and is checked by
 review only (no POSIX headers here). The CI `c-runtime-compiles` lane checks it.
 The SimpleOS shim was not booted.

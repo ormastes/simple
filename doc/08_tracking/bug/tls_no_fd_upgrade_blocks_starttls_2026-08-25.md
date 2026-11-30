@@ -107,7 +107,7 @@ Verification:
   a non-TLS peer that hangs up returns Err while the plain socket can still be
   closed.
 
-**Still open (why this is not closed):**
+**Status: open (partially fixed).** The recorded symptom still reproduces at this commit (`mail_send` refuses 587), so the remaining work is implementation, not verification:
 
 1. `app.llm_caret.infra_mail` still refuses `smtp_port: 587` before connecting.
    `starttls_begin`/`starttls_feed` are not yet driven over a live socket and
