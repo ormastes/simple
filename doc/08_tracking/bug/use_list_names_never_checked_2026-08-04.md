@@ -283,3 +283,56 @@ Per owner decision 2026-11-29 (flip default only if <~30 files fail under `SIMPL
   - `test/01_unit/lib/crypto/chacha20_spec.spl`: 0 strict-use errors, 12/12 passed (default `run` and `SIMPLE_EXECUTION_MODE=interpret`).
   - `src/app/cli/main.spl` (`--help`, `interpret`): 0 `does not provide it` errors (`rc=1` from CLI arg path); `src/app/cli/bootstrap_main.spl` under `SIMPLE_EXECUTION_MODE=interpret` hung >40m loading the full compiler import graph (killed), making a full 16,275-file + compiler-entrypoint interpreter census intractable on Windows here.
 - **Decision:** Keep default warn-only (`SIMPLE_STRICT_USE=1` remains opt-in); do not flip default until the >30-file backlog is burned down. Remains OPEN.
+
+---
+
+## Addendum 2026-11-30 (p3-y3, `work/p3-y3-20261130`) — census re-run; default NOT flipped
+
+**Method.** The denominator is the file list from Appendix A and B of
+`undeclared_imported_symbols_census.md`. It lists 379 paths. After mapping `test/unit` to
+`test/01_unit` and `test/integration` to `test/02_integration`, 293 of them still exist; 86 are
+gone. Each file was loaded one at a time with
+`SIMPLE_LIB=<lane>/src SIMPLE_EXECUTION_MODE=interpret SIMPLE_TIMEOUT_SECONDS=0 timeout 60 C:/dev/keep/seeds/simple-local-20261127l.exe run <file>`
+from the lane root, and the `[use-warning]` lines were collected. This is warn mode, so every name
+is listed rather than only the first. A file breaks under `SIMPLE_STRICT_USE=1` exactly when it
+has at least one warning. Each warning is counted against its `imported from` file, not against
+the file that was run.
+
+**Before.** 64 of the 293 runs warned. Those warnings name **68 importer files** (67 distinct
+files, because `common/parser/parser.spl` also appears as `Parser.spl` on this case-insensitive
+host) and 80 (name, module) pairs. The count is a lower bound for two reasons:
+- 17 runs hit the 60 s timeout, and 14 of those had produced no warning yet.
+- A hard module-resolution error stops the load at the first bad `use`.
+
+**Fixed in this lane (12 importer files, 13 census entries).** Each fix is one of two kinds:
+re-export a name the backing module already defines, or delete an import nothing references.
+- Facades missing a re-export:
+  - `nogc_async_mut/io_runtime.spl`: `dir_list_or_empty`. This fixes `nogc_async_mut/fs/flat.spl`.
+  - `nogc_async_mut/tmux/mod.spl`: the 12 `tmux_*_checked` functions. This fixes `app/web_dashboard/tmux_api.spl`.
+  - `nogc_async_mut/io/metal_sffi.spl` and `gc_async_mut/io/metal_sffi.spl`: `metal_sffi_load_library_bytes`. This fixes `gc_async_mut/crypto_accel/metal_session.spl`.
+- Stale names pointed at the real ones:
+  - `compiler/80.driver/__init__.spl`: re-exports `smf_u32_to_bytes` and `smf_u64_to_bytes`.
+  - `lib/common/parser/parser.spl`: `Module` becomes `PureAstModule`.
+  - `test/01_unit/compiler/mdsoc/pipeline_integration_spec.spl`: `BootLogger` now comes from `compiler.common`.
+- Dead imports deleted:
+  - `Pipeline__new` and `Pipeline__of` in four `immut/{combinators,integration}_spec.spl`.
+  - `proton_non_wine_runtime_evidence_new` in `proton_real_exec_spec.spl`.
+  - `AckProgram` in `os/shell/awk_spec.spl`.
+- Verification:
+  - All 12 files re-run with 0 `[use-warning]`.
+  - Under `SIMPLE_STRICT_USE=1`, `test` gives:
+    - `lib/common/immut/combinators_spec` 60/60 and `integration_spec` 20/20.
+    - `lib/immut/combinators_spec` 60/60 and `integration_spec` 20/20.
+    - `proton_real_exec_spec` 11/11.
+    - `awk_spec` 35/35.
+  - `pipeline_integration_spec` still exits rc=1 from an unrelated failure that was already there before the change.
+
+**After: 55 importer files remain**, so the default is **not** flipped. Most of the rest are
+names that are referenced but declared nowhere: API drift such as `capability_policy_spec` and
+`proton_runtime_subsystems_spec`, missing `*_remote_main` entries in `hosted_apps`, missing
+`current_executable_path`/`monotonic_clock_identity`, and diverged JS-engine copies. Fixing these
+needs real implementation or spec rewrites, not a repoint. CSS and browser specs are postponed by
+lane policy. Two tracked stale probes (`test/01_unit/os/__tmp_adapter_probe{,_spec}.spl`)
+account for 2 of the 55; deleting them is an owner call. Caveat: the stdlib facade fixes landed
+while the census was running, so importers that load after `flat.spl`, `tmux` or `metal` may be
+slightly under-counted in the before figure.
