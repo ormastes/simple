@@ -9,8 +9,10 @@
 #
 # Usage: simple pkg <subcommand> [options]
 
-use app.pkg.install.{do_install, do_add, do_remove}
-use app.pkg.manifest.{generate_manifest}
+use app.pkg.install.{do_install, do_add, do_remove, validate_frozen_lock}
+use app.pkg.manifest.{generate_manifest, parse_manifest}
+use app.pkg.lock.{parse_lock_file}
+use app.pkg.register_cli.{run_register_command}
 use std.cli.log_modes.{parse_log_options, log_options_help, render_progress}
 use std.log.{error}
 use app.io.mod.{env_get, process_run, file_write}
@@ -50,6 +52,8 @@ fn print_help():
     print "  install               Install all dependencies"
     print "  add <package>         Add a dependency"
     print "  remove <package>      Remove a dependency"
+    print "  register              Submit registration to an explicit development registry"
+    print "    --repository <url> --registry-path <absolute-path>"
     print ""
     print "Install options:"
     print "  --json               Output as JSON"
@@ -119,29 +123,31 @@ fn _do_init_human(project_dir: text, name: text) -> i64:
     print "Created package.sdn for '{project_name}'"
     0
 
-fn _count_manifest_section(source: text, section: text) -> i64:
-    val lines = source.split("\n")
-    var in_section = false
-    var count: i64 = 0
-    for line in lines:
-        val trimmed = line.trim()
-        if trimmed == "{section}:":
-            in_section = true
-        elif in_section and trimmed.ends_with(":") and not line.starts_with(" ") and not line.starts_with("\t"):
-            in_section = false
-        elif in_section and trimmed != "" and line.starts_with("    ") and trimmed.contains(":"):
-            count = count + 1
-    count
-
-fn _print_install_dry_run_json(project_dir: text, include_dev: bool) -> i64:
+fn _print_install_dry_run_json(project_dir: text, include_dev: bool, frozen: bool) -> i64:
     val manifest_path = "{project_dir}/package.sdn"
     val source = match read_file_text_result(manifest_path):
         case Ok(content): content
         case Err(read_error):
             error("pkg", "pkg install: {read_error}")
             return 1
-    val dep_count = _count_manifest_section(source, "dependencies")
-    val dev_count = if include_dev: _count_manifest_section(source, "dev_dependencies") else: 0
+    val manifest = match parse_manifest(source):
+        case Ok(value): value
+        case Err(message):
+            error("pkg", "pkg install: {message}")
+            return 1
+    if frozen:
+        val lock = match parse_lock_file("{project_dir}/package.lock.sdn"):
+            case Ok(value): value
+            case Err(message):
+                error("pkg", "pkg install: {message}")
+                return 1
+        match validate_frozen_lock(manifest, source, include_dev, lock):
+            case Err(message):
+                error("pkg", "pkg install: {message}")
+                return 1
+            case Ok(_): pass
+    val dep_count = manifest.dependencies.len()
+    val dev_count = if include_dev: manifest.dev_dependencies.len() else: 0
     val total = dep_count + dev_count
     print "{\"command\":\"pkg install\",\"status\":\"ok\",\"dry_run\":true,\"dependencies\":{dep_count},\"dev_dependencies\":{dev_count},\"total\":{total}}"
     0
@@ -242,12 +248,15 @@ fn main() -> i64:
                     pass
                 ai = ai + 1
             if as_json and dry_run:
-                return _print_install_dry_run_json(project_dir, include_dev)
+                return _print_install_dry_run_json(project_dir, include_dev, frozen)
             if log_opts.progress != "summary":
                 val progress_line = render_progress(log_opts.progress, 1, 1, "pkg install")
                 if progress_line != "":
                     print progress_line
             return do_install(project_dir, frozen, dry_run, include_dev)
+
+        case "register":
+            return run_register_command(project_dir, sub_args, as_json)
 
         case "add" | "a":
             var package_spec = ""

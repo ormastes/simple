@@ -13,9 +13,15 @@ Repository creation is separate from submodule integration, governance deploymen
 real installs, release qualification and performance completion. All acceptance
 items below are pending unless an exact execution receipt is subsequently linked.
 The modern `package_manager_manual_spec.spl` and matching manual are
-`AUTHORED_UNRUN`; registration remains an explicit failing gate because its CLI
-is missing. Runtime qualification is blocked; no root executable is assumed
-admitted. Authored scenarios do not change acceptance rows to PASS.
+`AUTHORED_UNRUN`. Five authored core-API scenarios include cold/warm exact Git
+replay; no always-failing registration scaffold remains. Development registration
+has an authored `register.spl`/CLI path: it reads the scoped identity from
+`package.sdn`, requires an explicit absolute development-registry descriptor, and
+writes untrusted `submitted` records. It does not authenticate ownership, admit a
+release, or establish official trust. These source changes remain unqualified.
+Runtime qualification is blocked; a candidate diagnostic is not release evidence
+and no root executable is assumed admitted. Authored behavior and scenarios do
+not change acceptance rows to PASS.
 
 ## Ordered packages and completion evidence
 

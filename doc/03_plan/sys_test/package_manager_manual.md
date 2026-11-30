@@ -1,5 +1,12 @@
 # Package manager installation and registration manual tests
 
+Latest runtime attempt: the documented fresh-inventory unit-directory route
+timed out at 180 seconds before any spec verdict, after five inventory decode
+pass starts. Sources remained frozen. See
+[the diagnostic record](../../bug_report/package_manager_candidate_execution_2026_11_30.md).
+The manual was not rerun against the same unchanged startup path. No execution,
+capture, docgen, maintenance, or coverage PASS follows from discovery/routing.
+
 Status: AUTHORED_UNRUN, 2026-11-30. No admitted general-purpose Simple runtime
 was available in this lane. Native SSpec execution and `sspec-maintain scan`
 have not run. A candidate-only docgen startup diagnostic was attempted below;
@@ -33,8 +40,9 @@ Captures/retained owned fixtures:
 | Requirement | Contract | Scenario | Current coverage boundary |
 |---|---|---|---|
 | REQ-PKG-MANUAL-001 | Create publisher repository with real package content | Create repository, commit, independently read committed source with Git | Local host Git fixture; no remote GitHub creation claim |
-| REQ-PKG-MANUAL-002 | Submit authorized registration and retain request identity | Run real `pkg register` against explicit controlled registry and repository | Acceptance gate fails without fixtures; current production CLI lacks registration |
+| REQ-PKG-MANUAL-002 | Submit unverified local development registration and retain request identity | Production `register_local_submission`, independently parse persisted SDN, assert identity/status/authority, retry idempotently | No publisher authentication, namespace admission, or public registration claim |
 | REQ-PKG-MANUAL-003 | Install actual payload, fail without fabricated success | Production `do_install`, read installed file/lock; unsupported registry refusal | Local development path installs only; no authenticated archive claim |
+| LOCK-01 | Replay exact Git commit on cold and warm cache after branch movement | Real two-commit Git fixture, production resolver, independent Git HEAD and payload checks | Authored host fixture, execution pending; requires isolated explicit storage |
 
 Run on a qualified self-hosted runtime with Git installed. Production installation
 currently invokes shell link/copy helpers, so cross-platform success must be
@@ -43,17 +51,26 @@ artifact root and remain for diagnosis; no global cache or user directory is
 deleted. Git fixture commits disable signing and override author identity only
 for that invocation. They never alter user Git configuration.
 
-Supply `SIMPLE_PKG_MANUAL_CLIENT` only after independently admitting its binary
-identity and lineage. `SIMPLE_PKG_MANUAL_PUBLISHER_REPOSITORY` and
-`SIMPLE_PKG_MANUAL_REGISTRY_PATH` must designate disposable controlled resources.
-Do not pass ambient live registry/GitHub mutation access. A zero registration
-exit plus printed request does not prove admission or installability; future
-registry integration must additionally assert an independently read accepted
-record and verified published snapshot. The current scenario proves submission
-only when the real command exists and executes.
+Registration creates its own local `registry.sdn` with `id: manual.fixture`,
+`protocol: 1`, and `status: development`, then calls the production registration
+function. Its independent SDN read checks `simple-registry-registration/1`,
+request/package/registry/repository identity, `status: submitted`,
+`authority: local_development`, and typed `identity_verified: false`. It retries
+the same request and checks stable record path/ID plus `reused: true`. No live
+registry or GitHub token is used; a declarative repository URL proves no remote
+ownership. A submission record does not prove admission or installability.
 
-Execution order: repository fixture; local install; controlled registration;
-unsupported-registry refusal. Scenarios are independent and do not share state.
+For Git replay set `SIMPLE_USER_STORAGE_ROOT` to an absolute isolated path
+strictly below `build/test-artifacts/03_system/app/pkg/feature/package_manager_manual/`.
+The scenario refuses an ambient user cache and does not change process
+environment or delete objects. A unique source repository supplies commit A,
+then main moves to B. The cold cache must check out A; the warm replay must
+retain the same path, HEAD, and source. This calls the resolver, not the full
+frozen installer; frozen-input behavior remains in the correctness lane.
+
+Execution order: repository fixture; local install; local development registration;
+cold/warm Git replay; unsupported-registry refusal. Scenarios are independent
+and do not share fixture state.
 The refusal case is a temporary baseline contract: when registry installs are
 implemented, replace its missing-provider condition with an explicitly
 unconfigured fixture, keeping the no-fabrication assertions.
@@ -72,6 +89,6 @@ captures, zero stubs, and all seven maintenance scores. Retain executed case
 counts and failures; loading or listing the source is not SSpec execution.
 
 Missing work: qualified runner, dynamic evidence/captures, generated mirror,
-registration implementation and trusted admission test provider, remote
-repository creation authorization tests, exact Git cold-lock scenarios owned by
-the package correctness lane, and broader happy/edge/error case coverage.
+authenticated registration/admission test provider, remote repository creation
+authorization tests, and broader happy/edge/error case coverage. The authored
+local registration and cold/warm Git fixtures are not execution receipts.

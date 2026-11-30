@@ -2,6 +2,40 @@
 
 Covers building distribution packages, installing/publishing Simple packages, GitHub registry setup, and deployment.
 
+## Registry implementation status
+
+The current contract is [Simple Registry, Package Manager, and Release
+Distribution](../../../05_design/infra/simple_registry_package_distribution.md).
+It supersedes conflicting legacy commands and format claims below. Distribution
+`.spk` means real tar/gzip with canonical SDN metadata; native loader SPK1 is a
+separate format. The pinned `registry/` submodule is optional development input,
+not a deployed or implicitly trusted public registry.
+
+The package-manager manual is maintained with
+`test/03_system/app/pkg/feature/package_manager_manual_spec.spl` and its
+[manual companion](../../../06_spec/03_system/app/pkg/feature/package_manager_manual_spec.md).
+Read its evidence status before treating any scenario as qualified.
+
+Development registration explicitly selects an absolute registry path whose
+`registry.sdn` declares protocol 1 and `status: development`:
+
+```text
+simple pkg register --repository https://github.com/alice/editor --registry-path <absolute-development-registry>
+```
+
+The publisher's `package.sdn` supplies a scoped name such as `@alice/editor`.
+This command writes a deterministic SDN record under `submissions/`, returns
+`submitted`, and preserves identical retries. Records explicitly carry
+`authority: local_development` and `identity_verified: false`. They neither
+verify GitHub ownership nor admit a package for installation. Production
+registration, signed discovery, and release publication remain separate gates.
+Default output uses SDN; `--json` is explicit interoperability output.
+
+Frozen installs require matching manifest/dev inputs and an exact lock even in
+structured dry-run mode. Existing schema-1 locked commits are preserved during
+normal migration; frozen use requires a refreshed input-bound lock. Current
+binding uses exact manifest bytes, so formatting changes require refresh.
+
 ---
 
 ## Package Types

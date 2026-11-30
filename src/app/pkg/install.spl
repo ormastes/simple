@@ -88,6 +88,25 @@ fn lock_inputs_changed(lock: LockFile, source: text, include_dev: bool) -> bool:
     # migration rather than interpreting absent evidence as an update request.
     lock.input_source != "" and lock.input_source != lock_input_source(source, include_dev)
 
+# Shared by human and structured dry-run dispatch before either reports success.
+fn validate_frozen_lock(manifest: PackageManifest, source: text, include_dev: bool, lock: LockFile?) -> Result<bool, text>:
+    val locked = match lock:
+        case Some(value): value
+        case _: return Err("--frozen requires package.lock.sdn to exist")
+    val input_error = frozen_input_error(locked, source, include_dev)
+    if input_error != "":
+        return Err(input_error)
+    for dep in manifest.dependencies:
+        val mismatch = frozen_dependency_error(dep, locked)
+        if mismatch != "":
+            return Err(mismatch)
+    if include_dev:
+        for dep in manifest.dev_dependencies:
+            val mismatch = frozen_dependency_error(dep, locked)
+            if mismatch != "":
+                return Err(mismatch)
+    Ok(true)
+
 fn do_install(project_dir: text, frozen: bool, dry_run: bool, include_dev: bool) -> i64:
     val manifest_path = "{project_dir}/package.sdn"
     if not file_exists(manifest_path):
@@ -122,25 +141,11 @@ fn do_install(project_dir: text, frozen: bool, dry_run: bool, include_dev: bool)
             case Err(error):
                 print "pkg install: {error}"
                 return 1
-        if not lock.?:
-            print "pkg install: --frozen requires package.lock.sdn to exist"
-            return 1
-        if val Some(locked) = lock:
-            val input_error = frozen_input_error(locked, manifest_source, include_dev)
-            if input_error != "":
-                print "pkg install: {input_error}"
+        match validate_frozen_lock(manifest, manifest_source, include_dev, lock):
+            case Err(message):
+                print "pkg install: {message}"
                 return 1
-            for dep in manifest.dependencies:
-                val mismatch = frozen_dependency_error(dep, locked)
-                if mismatch != "":
-                    print "pkg install: {mismatch}"
-                    return 1
-            if include_dev:
-                for dep in manifest.dev_dependencies:
-                    val mismatch = frozen_dependency_error(dep, locked)
-                    if mismatch != "":
-                        print "pkg install: {mismatch}"
-                        return 1
+            case Ok(_): pass
 
     if not frozen:
         match parse_lock_file(lock_path):

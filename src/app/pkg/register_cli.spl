@@ -1,0 +1,74 @@
+# CLI adapter for untrusted local-development registration submissions.
+use app.pkg.manifest.{parse_manifest_file}
+use app.pkg.register.{register_local_submission}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.sdn.{SdnValue}
+use std.common.json.serializer.{json_escape_string}
+use std.log.{error}
+
+struct RegistrationOptions:
+    repository: text
+    registry_path: text
+
+fn parse_registration_options(args: [text]) -> Result<RegistrationOptions, text>:
+    var repository = ""
+    var registry_path = ""
+    var index = 0
+    while index < args.len():
+        val arg = args[index]
+        if arg == "--repository" or arg == "--registry-path":
+            if index + 1 >= args.len() or args[index + 1].starts_with("--"):
+                return Err("Missing value for {arg}")
+            index = index + 1
+            if arg == "--repository":
+                if repository != "": return Err("Duplicate --repository")
+                repository = args[index]
+            else:
+                if registry_path != "": return Err("Duplicate --registry-path")
+                registry_path = args[index]
+        elif arg.starts_with("--repository="):
+            if repository != "": return Err("Duplicate --repository")
+            repository = arg[13:]
+        elif arg.starts_with("--registry-path="):
+            if registry_path != "": return Err("Duplicate --registry-path")
+            registry_path = arg[16:]
+        elif arg == "--json" or arg == "--human" or arg == "--llm" or arg == "--stdout" or arg == "--quiet" or arg == "--no-progress":
+            pass
+        elif arg == "--log-mode" or arg == "--surface" or arg == "--progress":
+            if index + 1 >= args.len(): return Err("Missing value for {arg}")
+            index = index + 1
+        elif arg.starts_with("--log-mode=") or arg.starts_with("--surface=") or arg.starts_with("--progress="):
+            pass
+        else:
+            return Err("Unknown registration argument: {arg}")
+        index = index + 1
+    if repository == "": return Err("Registration requires --repository")
+    if registry_path == "":
+        return Err("Registration requires explicit --registry-path; public registration is not configured")
+    Ok(RegistrationOptions(repository: repository, registry_path: registry_path))
+
+fn run_register_command(project_dir: text, args: [text], as_json: bool) -> i64:
+    val options = match parse_registration_options(args):
+        case Ok(value): value
+        case Err(message):
+            error("pkg", "pkg register: {message}")
+            return 1
+    val manifest = match parse_manifest_file("{project_dir}/package.sdn"):
+        case Ok(value): value
+        case Err(message):
+            error("pkg", "pkg register: {message}")
+            return 1
+    val receipt = match register_local_submission(options.registry_path, manifest.name, options.repository):
+        case Ok(value): value
+        case Err(message):
+            error("pkg", "pkg register: {message}")
+            return 1
+    if as_json:
+        val request = json_escape_string(receipt.request_id)
+        val record = json_escape_string(receipt.record_path)
+        print "{\"status\":\"submitted\",\"authority\":\"local_development\",\"identity_verified\":false,\"request_id\":\"{request}\",\"record_path\":\"{record}\"}"
+    else:
+        val request = sdn_encode_canonical(SdnValue.String(receipt.request_id))
+        val record = sdn_encode_canonical(SdnValue.String(receipt.record_path))
+        print "status: submitted\nauthority: local_development\nidentity_verified: false\nrequest_id: {request}\nrecord_path: {record}"
+    0

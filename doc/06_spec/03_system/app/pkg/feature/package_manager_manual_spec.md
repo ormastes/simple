@@ -1,5 +1,9 @@
 # Create, register, and install a Simple package
 
+The latest fresh-inventory candidate diagnostic timed out before assertions;
+see [execution blockers](../../../../../bug_report/package_manager_candidate_execution_2026_11_30.md).
+This companion remains authored, with no generated execution receipt.
+
 **Evidence status: AUTHORED_UNRUN.** This is an authored manual companion to
 [the executable SSpec](../../../../../../test/03_system/app/pkg/feature/package_manager_manual_spec.spl),
 not generated output or proof of a passing install. A qualified Simple runtime
@@ -24,19 +28,29 @@ outside this local fixture's coverage. The registry repository
 
 ## Register a package
 
-The target workflow is `simple pkg register --repository <repository-url>`.
-Registration binds an authenticated publisher and stable repository identity to
-an authorized namespace; opening a pull request alone is insufficient proof.
-Retain the returned request ID and submission state. A submitted request is not
-accepted publication and does not make bytes installable.
+The development workflow uses an explicit local registry path:
 
-**Current limitation:** `pkg register` is not implemented in the inspected CLI.
-The executable acceptance scenario fails explicitly without a qualified client
-and controlled repository/registry fixture. Even with those settings, it cannot
-pass until an independent authoritative registration-record check is implemented;
-printed submission tokens are insufficient. It does not claim registration
-succeeded. No live endpoint or signing authority is implied by
-the development `registry/` submodule.
+```text
+simple pkg register --repository https://github.com/manual-fixture/greeting --registry-path /absolute/path/to/development-registry
+```
+
+Run from the publisher directory with `name: "@manual/greeting"` in
+`package.sdn`; the CLI reads that identity rather than accepting a positional
+package name. Its `registry.sdn` must explicitly declare a development registry. The authored
+scenario calls the same production registration owner with its own controlled
+descriptor, then independently parses the persisted SDN record. It checks the
+registry/package/repository identity, stable request ID, `status: submitted`,
+`authority: local_development`, and `identity_verified: false`. An identical
+retry must reuse the same request and record. Printed success alone cannot
+satisfy this scenario.
+
+**Boundary:** this records an unverified development submission. It does not
+authenticate a GitHub publisher, establish namespace ownership, admit a release,
+or enable installation. Governed public registration must independently prove
+publisher/repository authority before admission. A submitted request is not
+accepted publication. No live endpoint or signing authority is implied by the
+development `registry/` submodule. The example URL is fixture data and is not
+accessed or verified by this scenario.
 
 ## Install a package
 
@@ -58,8 +72,8 @@ the declared publisher payload, and checks `package.lock.sdn` exists. A created
 directory or printed success alone is insufficient.
 
 A development path dependency remains mutable source. This scenario does not
-prove registry authentication, archive verification, durable cache-independent
-generations, or a frozen Git replay.
+prove registry authentication, archive verification, or durable cache-independent
+generations.
 
 <details>
 <summary>Failure behavior and executable details</summary>
@@ -69,6 +83,13 @@ nonzero installation status, and verifies no placeholder source or successful
 lock appears. When a real registry provider is implemented, this scenario must
 use an explicitly unconfigured provider rather than assume every registry
 dependency is unsupported.
+
+A separate Git replay scenario creates commit A, moves the publisher's main
+branch to different source at B, and resolves a lock still naming A. It requires
+an isolated `SIMPLE_USER_STORAGE_ROOT` below the manual artifact directory,
+confirms the cache is initially cold, and checks the actual cloned Git HEAD and
+payload match A. Warm replay must retain that exact commit, payload, and path.
+This is authored resolver coverage, not an executed frozen-install result.
 
 The executable source contains implemented fixture helpers, production calls,
 manual `step(...)` labels, and explicit exec capture annotations. Fixture and
