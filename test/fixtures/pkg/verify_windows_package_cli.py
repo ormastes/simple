@@ -100,4 +100,21 @@ elif options.case == "publish":
     invoke(preflight, "publish", *args, "--json", expected=1)
     wrong = tuple("--version=1.0.1" if arg == "--version=1.0.0" else arg for arg in args)
     invoke(preflight, "publish", "--dry-run", *wrong, "--json", expected=1)
+    proposal = preflight / "publication-request.sdn"
+    preparation = ("--prepare-submission", *args, "--repository=https://github.com/ormastes/greeting",
+        "--tag=v1.0.0", "--asset-url=https://github.com/ormastes/greeting/releases/download/v1.0.0/greeting.spk",
+        f"--proposal-output={proposal}", "--json")
+    prepared = json.loads(invoke(preflight, "publish", *preparation))
+    assert prepared["status"] == "prepared" and prepared["reused"] is False
+    assert len(prepared["request_id"]) == 64
+    before = proposal.read_bytes(), proposal.stat().st_mtime_ns
+    repeat = json.loads(invoke(preflight, "publish", *preparation))
+    assert repeat["request_id"] == prepared["request_id"] and repeat["reused"] is True
+    assert (proposal.read_bytes(), proposal.stat().st_mtime_ns) == before
+    foreign = tuple(arg.replace("--asset-url=https://github.com/ormastes/", "--asset-url=https://github.com/foreign/") for arg in preparation)
+    invoke(preflight, "publish", *foreign, expected=1)
+    assert (proposal.read_bytes(), proposal.stat().st_mtime_ns) == before
+    proposal.write_bytes(b"foreign existing data")
+    invoke(preflight, "publish", *preparation, expected=1)
+    assert proposal.read_bytes() == b"foreign existing data"
     print(f"PASS exact local preflight, wrong identity refusal and no mutation; fixture: {root}")

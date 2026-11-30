@@ -225,3 +225,38 @@ the exact validated files for submission. `simple publish` and
 - Distribution config: `simple.sdn`
 - Release workflow: `.github/workflows/release.yml`
 - Publish workflow: `.github/workflows/publish.yml`
+
+## Prepare a publisher release request
+
+After packing and locally validating exact archive/sidecar bytes, prepare a
+bounded data-only proposal for registry review:
+
+```text
+simple pkg publish --prepare-submission --archive=greeting.spk --sidecar=greeting-release.sdn --registry=simple.fixture --package=@ormastes/greeting --version=1.0.0 --kind=library --repository=https://github.com/ormastes/greeting --tag=v1.0.0 --asset-url=https://github.com/ormastes/greeting/releases/download/v1.0.0/greeting.spk --proposal-output=/absolute/owned/output/request.sdn
+```
+
+Use an actual canonical publisher repository and an independently frozen release
+tag. The asset URL must identify the exact same owner/repository/tag. The shared
+GitHub Releases URL validator checks syntax locally. Registry review still needs
+to verify repository ownership, the tag, and the remote asset bytes.
+The prepared proposal contains the complete locally validated release sidecar,
+selected archive digest/length/location, raw sidecar digest/length, repository and
+tag. Its request ID is SHA-256 of canonical proposal bytes. It is explicitly
+`prepared` with `local_unverified` authority. The current local validator accepts
+archives up to 16 MiB compressed.
+
+The absolute output must have an existing real non-root parent whose ancestors
+remain owned/stable during the operation. Creation is exclusive; an exact retry
+returns the same ID without rewriting the file, while a differing existing file
+is refused. SDN is the default report, with `--json` available for orchestration.
+`--dry-run` remains read-only and cannot be combined with preparation options.
+There are no credentials, uploads, GitHub PR writes, install or activation effects.
+
+The native Windows regression command below additionally exercises actual request
+creation, exact retry/mtime preservation, foreign origin rejection and conflicting
+output refusal. Assertions are authored; execution with the new native client is
+required before claiming this extension qualified.
+
+```text
+python test/fixtures/pkg/verify_windows_package_cli.py /absolute/native-simple publish
+```
