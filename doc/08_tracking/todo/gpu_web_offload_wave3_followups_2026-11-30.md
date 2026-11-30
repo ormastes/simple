@@ -373,3 +373,13 @@ therefore shows wrong pixels and reports a clean frame. **Bug:**
 `doc/08_tracking/bug/cuda_gui_content_parity_7764px_2026-11-30.md`. **Acceptance:**
 `test/05_perf/gui/gpu_offload_gui_cuda_parity_spec.spl` (in-development) is green. Then cuda
 joins the GUI perf ratchet.
+
+## 2026-12-01 — interpreter cuda_vulkan (done)
+
+- Interpreter Vulkan rows now share the runtime device (seed change in
+  `interpreter_extern/gpu_vulkan_runtime_device.rs`); `simple test` exercises
+  cuda_vulkan: 2D 13-17 permille of software, web 917-937, 0 px every frame.
+- Follow-ups from review (not blockers): cap the `download` readback allocation
+  by buffer size; update the stale ring-ownership comment in
+  `interpreter_extern/mod.rs`; the Rust routing test calls `rt_vulkan_shutdown`
+  on process-global state (may flake under parallel Vulkan tests).
