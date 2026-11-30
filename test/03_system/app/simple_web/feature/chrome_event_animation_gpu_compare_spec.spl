@@ -33,6 +33,10 @@ binary through `run`, so it is JIT-compiled.
 - Without Electron or an X display, the Chrome half prints `not exercised`.
   It never passes as compared.
 - A GPU lane whose probe run does not exercise it also prints `not exercised`.
+- A GPU lane whose device refuses engine creation in a measured run (Engine2D
+  prints `[engine2d] backend <b> unavailable, using cpu: <reason>`) is reported
+  as `not exercised in this run (<reason>)`. Any other unexercised row, and any
+  pixel mismatch against the oracle, still fails.
 """
 # @manual_section: primary
 
@@ -99,7 +103,30 @@ fn count_lines(out: text, a: text, b: text) -> i64:
             n = n + 1
     n
 
-fn run_compare_app(suite: text, backends: [text], chrome_dir: text, chrome_exercised: bool, baseline: text) -> text:
+fn env_refused_lanes(out: text, backends: [text]) -> [text]:
+    # GPU lanes whose engine creation was refused by the device in this run
+    # (Engine2D prints the reason and falls back to cpu).
+    var refused: [text] = []
+    for b in backends:
+        val tag = "[engine2d] backend {b} unavailable, using cpu: "
+        for line in out.split("\n"):
+            if line.contains(tag) and not refused.contains(b):
+                refused.push(b)
+                print "[chrome-ev-anim] lane {b}: not exercised in this run (" + line.split(tag)[1] + ")"
+    refused
+
+fn only_refused_lane_failures(out: text, refused: [text]) -> bool:
+    for line in out.split("\n"):
+        if line.contains("[html_layout_compare] FAIL "):
+            var excused = false
+            for b in refused:
+                if line.contains("FAIL lane {b} ") and line.contains("requested but not exercised"):
+                    excused = true
+            if not excused:
+                return false
+    true
+
+fn run_compare_app(suite: text, backends: [text], chrome_dir: text, chrome_exercised: bool, baseline: text) -> (text, [text]):
     var args = app_args(suite, backends.join(","), DEVICE_SCALE, OUT, chrome_dir)
     if chrome_exercised:
         args.push("--require-chrome")
@@ -108,19 +135,39 @@ fn run_compare_app(suite: text, backends: [text], chrome_dir: text, chrome_exerc
             args.push(baseline)
     val (out, err, rc) = process_run_bounded("/usr/bin/env", args, 2400000, 8388608)
     for line in out.split("\n"):
-        if line.contains("[html_layout_compare]") or line.contains("jit-fallback"):
+        if line.contains("[html_layout_compare]") or line.contains("[engine2d]") or line.contains("jit-fallback"):
             print line
+    val refused = env_refused_lanes(out, backends)
     if rc != 0:
         print "[chrome-ev-anim] {suite}: compare app exited {rc}"
         print err
-    expect(rc).to_equal(0)
-    expect(out).to_contain("VERDICT: PASS")
-    out
+    # A device-refused lane is reported as not exercised, never passed: only its
+    # own "requested but not exercised" FAILs are excused, and only when the
+    # device said why.
+    if refused.len() > 0 and rc == 1 and only_refused_lane_failures(out, refused):
+        expect(out).to_contain("VERDICT: FAIL")
+    else:
+        expect(rc).to_equal(0)
+        expect(out).to_contain("VERDICT: PASS")
+    (out, refused)
 
-fn check_suite_rows(out: text, row_tag: text, frames: i64, chrome_exercised: bool, chrome_frames: i64, baseline: text):
-    # Hard gate: every frame of every lane exercised and 0 px from the engine2d software oracle.
-    expect(count_lines(out, row_tag, "exercised=true")).to_equal(frames)
+fn check_suite_rows(out: text, row_tag: text, frames: i64, refused: [text], chrome_exercised: bool, chrome_frames: i64, baseline: text):
+    # Hard gate: every row is 0 px from the engine2d software oracle, and every
+    # row not exercised belongs to a device-refused lane.
     expect(count_lines(out, row_tag, "gpu_vs_cpu_mismatches=0")).to_equal(frames)
+    var unexcused = 0
+    for line in out.split("\n"):
+        if line.contains(row_tag) and line.contains("exercised=false"):
+            var ok = false
+            for b in refused:
+                if line.contains("backend={b} "):
+                    ok = true
+            if not ok:
+                unexcused = unexcused + 1
+                print "[chrome-ev-anim] not exercised without a device reason: {line}"
+    expect(unexcused).to_equal(0)
+    if refused.len() == 0:
+        expect(count_lines(out, row_tag, "exercised=true")).to_equal(frames)
     if chrome_exercised:
         expect(count_lines(out, row_tag, "chrome=true")).to_equal(chrome_frames)
         if file_exists(baseline):
@@ -173,13 +220,13 @@ describe "Chrome vs Simple Web: event handling and animation across GPU lanes":
         val ctx = prepare_chrome()
         val backends = viable_backends()
         step("Animation: anim01 at t = 0/150/300/500 ms on every viable lane")
-        val out = run_compare_app("animation", backends, OUT + "/chrome", ctx.0, ctx.1)
-        check_suite_rows(out, "anim t=", 4 * backends.len(), ctx.0, 4 * backends.len(), ctx.1)
+        val (out, refused) = run_compare_app("animation", backends, OUT + "/chrome", ctx.0, ctx.1)
+        check_suite_rows(out, "anim t=", 4 * backends.len(), refused, ctx.0, 4 * backends.len(), ctx.1)
 
     it "event handling: captures Chrome after a real click and scrolled, and scores every lane per frame":
         val ctx = prepare_chrome()
         val backends = viable_backends()
         step("Event handling: the ev01 click (and scroll) on every viable lane")
-        val out = run_compare_app("events", backends, OUT + "/chrome", ctx.0, ctx.1)
-        check_suite_rows(out, "event=", 4 * backends.len(), ctx.0, 3 * backends.len(), ctx.1)
+        val (out, refused) = run_compare_app("events", backends, OUT + "/chrome", ctx.0, ctx.1)
+        check_suite_rows(out, "event=", 4 * backends.len(), refused, ctx.0, 3 * backends.len(), ctx.1)
         expect(count_lines(out, "event=ev01_after_click", "changed=0 ")).to_equal(0)
