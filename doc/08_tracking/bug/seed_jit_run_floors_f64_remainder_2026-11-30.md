@@ -13,12 +13,17 @@ fn rem_of(a: f64, b: f64) -> f64:
 # rem_of(-17.0, 5.0)
 ```
 
+Each `test` mode was measured with a two-sided spec, one `it` expecting
+`-2.0` and one expecting `3.0`. Exactly one must pass, so a vacuous run cannot
+look green.
+
 | path | result |
 |---|---|
 | `simple run` (JIT) | `3.0` (floored) |
 | `simple test` (interpreter) | `-2.0` (truncated) |
 | `simple test --mode smf` | `-2.0` |
 | `simple test --mode native` | `-2.0` |
+| `simple test --mode native --native-backend cranelift\|llvm` | not runnable: `test daemon does not support pinned native execution` |
 
 This made the web JS engine print `-17 % 5` as `3` (JS says `-2`) only under
 `simple run`. The engine now spells out the truncated remainder itself
