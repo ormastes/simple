@@ -4002,7 +4002,9 @@ mod tests {
             let Value::Int(bytes) = value else { panic!("{name} returned a non-integer") };
             #[cfg(windows)]
             assert!(bytes > 0, "{name} returned unavailable capacity");
-            #[cfg(not(windows))]
+            #[cfg(unix)]
+            assert_eq!(bytes > 0, name == "rt_host_disk_headroom_bytes_v1", "{name}");
+            #[cfg(not(any(windows, unix)))]
             assert_eq!(bytes, 0);
         }
         assert!(host_capacity::disk_headroom(&[]).is_err());
