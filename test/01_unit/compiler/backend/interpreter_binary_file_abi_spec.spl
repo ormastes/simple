@@ -1,0 +1,38 @@
+use std.spec.{describe, it, expect, fail, step}
+use compiler.backend.backend_types.{Value}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_write_bytes, secure_temp_dir}
+
+describe "Interpreted bounded binary file ABI":
+    it "preserves binary bytes and refuses an oversized read through the same file owner":
+        # @req REQ-SSPEC-COMPILER
+        val parent = "build/test-artifacts/interpreter-binary-file-abi"
+        if not dir_create_all(parent):
+            fail("Cannot create owned binary I/O fixture parent")
+            return
+        val root = match secure_temp_dir(parent, "probe-"):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        val path = "{root}/binary"
+        if not file_write_bytes(path, [0u8, 128u8, 255u8]):
+            fail("Cannot write binary I/O fixture")
+            return
+        val owner = "std.nogc_sync_mut.io.file_ops"
+        val read_name = "rt_file_read_regular_no_follow_bounded_bytes"
+        step("Read bytes through the interpreter's bounded filesystem binding")
+        val result = interpreter_run_abi(read_name, owner, true, [Value.String(path), Value.Int(3)], [])
+        val bytes = Value.Array([Value.Int(0), Value.Int(128), Value.Int(255)])
+        expect(result).to_equal(Some(Ok(Value.Option(Some(bytes)))))
+        step("Refuse the fixture when the caller's byte limit is too small")
+        val refused = interpreter_run_abi(read_name, owner, true, [Value.String(path), Value.Int(2)], [])
+        expect(refused).to_equal(Some(Ok(Value.Nil)))
+        val failure = interpreter_run_abi("rt_file_read_regular_no_follow_last_failure", owner, true, [], [])
+        expect(failure).to_equal(Some(Ok(Value.Int(7))))
+        val target = "std.nogc_sync_mut.io.dir_ops"
+        val directory = interpreter_run_abi("rt_dir_is_real_no_follow", target, true, [Value.String(root)], [])
+        val regular_file = interpreter_run_abi("rt_dir_is_real_no_follow", target, true, [Value.String(path)], [])
+        expect(directory).to_equal(Some(Ok(Value.Bool(true))))
+        expect(regular_file).to_equal(Some(Ok(Value.Bool(false))))

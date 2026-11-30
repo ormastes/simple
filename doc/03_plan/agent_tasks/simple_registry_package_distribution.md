@@ -208,7 +208,12 @@ scenario expects a diagnostic and status 1 through the rebuilt route.
 Argument delivery and exit status still require that rebuilt producer.
 The direct file probe separately reached the bounded binary I/O owner, which
 refused the existing fixture with `arm nil` on rc.71. Successful CLI file
-inspection still requires a working binary-read provider on this route.
+inspection still requires a working binary-read provider on this route. The
+interpreter source now routes bounded binary reads and no-follow directory
+checks through the compiled filesystem owners. The added SSpec fixture checks
+all three sample bytes, a refusal at the caller's size limit, and directory
+versus regular-file results. It needs a rebuilt self-hosted producer. The Linux
+provider harness could not start because WSL's Ubuntu VHD is missing.
 
 The writer now generates `metadata/integrity.sdn` from the payload, and staging
 requires the exact same member set and per-file SHA-256 digests before writing
