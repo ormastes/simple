@@ -27,6 +27,7 @@ def main():
     parser.add_argument("--tls-cert", type=Path, required=True, help="Owned cert with IP SAN 127.0.0.1, already trusted by native provider")
     parser.add_argument("--tls-key", type=Path, required=True)
     parser.add_argument("--temp-parent", type=Path)
+    parser.add_argument("--content-addressed-snapshot", action="store_true")
     parser.add_argument("--self-check", action="store_true", help="Fixture TLS oracle only; does not claim native execution")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
@@ -56,6 +57,7 @@ def main():
     requests = []
     mode = "exact"
     routes = {}
+    addressed_signature = None
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -71,6 +73,8 @@ def main():
                 return
             media, body = routes[self.path]
             declared = len(body)
+            if self.path == addressed_signature and mode == "bad-snapshot-signature":
+                body = bytes([body[0] ^ 1]) + body[1:]
             if self.path == "/greeting.spk":
                 if mode == "short": body = body[:-1]
                 elif mode == "oversized": body, declared = body + b"x", declared + 1
@@ -89,8 +93,15 @@ def main():
         with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
             origin = f"https://127.0.0.1:{server.server_port}"
             routes, snapshot_key, shard_key = fixture.make_index(Path(signing), origin, archive, args.target)
+            signature_route = None
+            if args.content_addressed_snapshot:
+                snapshot_digest = fixture.digest(routes["/snapshot.sdn"][1])
+                addressed_signature = f"/objects/sha256/{snapshot_digest}.ed25519"
+                routes[addressed_signature] = routes.pop("/snapshot.ed25519")
+                signature_route = "content-addressed"
             binding = root / "binding.sdn"
-            fixture.write_binding(binding, origin, "127.0.0.1", snapshot_key, shard_key)
+            fixture.write_binding(binding, origin, "127.0.0.1", snapshot_key, shard_key,
+                                  snapshot_signature_route=signature_route)
             security = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             security.load_cert_chain(cert, key)
             server.socket = security.wrap_socket(server.socket, server_side=True)
@@ -117,6 +128,9 @@ def main():
 
                 store, stdout = install("exact", True)
                 assert json.loads(stdout) == {"status": "activated", "archive_sha256": fixture.digest(archive)}
+                if addressed_signature is not None:
+                    assert requests[:2] == ["/snapshot.sdn", addressed_signature]
+                    assert "/snapshot.ed25519" not in requests
                 assert requests.count("/greeting.spk") == 1
                 installed = list(store.rglob("large.bin"))
                 assert installed and all(item.read_bytes() == payload for item in installed)
@@ -133,6 +147,12 @@ def main():
                     assert requests.count("/greeting.spk") == body_requests + 1, mode
                     assert not list(failed_store.rglob("active.sdn")), mode
                     assert (pointer.read_bytes(), pointer.stat().st_mtime_ns) == before
+                if addressed_signature is not None:
+                    mode = "bad-snapshot-signature"
+                    offset = len(requests)
+                    failed_store, _ = install(mode, False)
+                    assert requests[offset:] == ["/snapshot.sdn", addressed_signature]
+                    assert not list(failed_store.rglob("active.sdn"))
                 print(f"PASS native signed HTTPS >3MiB install, exact payload, warm no-op and three body refusals; {root}")
             finally:
                 server.shutdown()

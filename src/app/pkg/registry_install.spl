@@ -1,9 +1,10 @@
 # The metadata phase completes before the caller requests archive bytes.
 use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
 use app.pkg.archive_host.{PackageArchiveHost, require_package_variant_host}
+use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.pkg.archive_selection.{PackageArchiveRequest, PackageArchiveSelection, PackageReleaseArtifacts, select_package_archive, _archive_phase_matches}
 use app.pkg.registry_graph_resolver.{_graph_same_identity, _graph_same_variant}
-use app.pkg.registry_binding.{PackageRegistryBinding}
+use app.pkg.registry_binding.{PackageRegistryBinding, PackageSnapshotSignatureRoute}
 use app.pkg.registry_offline.{require_registry_snapshot_directory, read_offline_registry_snapshot,
     read_offline_registry_document, read_offline_registry_signature, read_offline_registry_bound_document}
 use app.pkg.registry_policy.{PackageInstallPolicyContext, PackageRegistryPolicy, decode_package_registry_policy, require_registry_install_policy}
@@ -84,8 +85,8 @@ pub fn open_registry_install_root(source: PackageRegistryMetadataSource, binding
         release_shard_key: binding.release_shard_key, now_unix_seconds: now_unix_seconds,
         minimum_generation: floor.minimum_generation, previous_sha256: floor.previous_sha256,
         minimum_policy_revision: floor.minimum_policy_revision)
-    val snapshot_bytes = _read_install_snapshot_document(source, false)?
-    val snapshot_signature = _read_install_snapshot_document(source, true)?
+    val snapshot_bytes = _read_install_snapshot_document(source)?
+    val snapshot_signature = _read_install_snapshot_signature(source, binding.snapshot_signature_route, snapshot_bytes)?
     val snapshot = verify_package_snapshot(snapshot_bytes, snapshot_signature, trust)?
     val policy_bytes = match source:
         case PackageRegistryMetadataSource.Offline(root):
@@ -102,15 +103,22 @@ pub fn open_registry_install_root(source: PackageRegistryMetadataSource, binding
     val plan = _plan_bound_registry_release(sidecar, release, policy, now_unix_seconds, request, host, locked_selection)?
     Ok(PackageRegistryInstallRoot(snapshot: snapshot, catalog: catalog, sidecar: sidecar, plan: plan))
 
-fn _read_install_snapshot_document(source: PackageRegistryMetadataSource, signature: bool) -> Result<[u8], text>:
+fn _read_install_snapshot_document(source: PackageRegistryMetadataSource) -> Result<[u8], text>:
     match source:
-        case PackageRegistryMetadataSource.Offline(root): read_offline_registry_snapshot(root, signature)
+        case PackageRegistryMetadataSource.Offline(root): read_offline_registry_snapshot(root, false)
         case PackageRegistryMetadataSource.Https(https):
-            val target = registry_snapshot_target(https.base, signature)?
-            if signature:
-                fetch_registry_metadata_signature(target, https.timeout_ms)
-            else:
-                fetch_registry_metadata_document(target, https.timeout_ms)
+            fetch_registry_metadata_document(registry_snapshot_target(https.base, false)?, https.timeout_ms)
+
+fn _read_install_snapshot_signature(source: PackageRegistryMetadataSource,
+        route: PackageSnapshotSignatureRoute, document: [u8]) -> Result<[u8], text>:
+    match source:
+        case PackageRegistryMetadataSource.Offline(root): read_offline_registry_snapshot(root, true)
+        case PackageRegistryMetadataSource.Https(https):
+            val target = match route:
+                case PackageSnapshotSignatureRoute.Fixed: registry_snapshot_target(https.base, true)?
+                case PackageSnapshotSignatureRoute.ContentAddressed:
+                    registry_metadata_object_target(https.base, package_bytes_sha256(document)?, true)?
+            fetch_registry_metadata_signature(target, https.timeout_ms)
 
 pub fn read_registry_install_catalog(source: PackageRegistryMetadataSource, snapshot: PackageSnapshotReference,
         shard: PackageShardRequest) -> Result<PackageReleaseShardCatalog, text>:

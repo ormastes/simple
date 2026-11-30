@@ -93,10 +93,12 @@ def make_index(root, origin, archive, triple, *, deny_package=False, package_nam
     return routes, snapshot_key, shard_key
 
 
-def write_binding(path, origin, host, snapshot_key, shard_key):
+def write_binding(path, origin, host, snapshot_key, shard_key, *, snapshot_signature_route=None):
     binding = dict(schema="simple-registry-client-binding/1", protocol=1, registry=REGISTRY,
                    metadata={"endpoint": origin + "/", "connection_ipv4": host},
                    trust={"snapshot_ed25519": snapshot_key, "release_shard_ed25519": shard_key})
+    if snapshot_signature_route is not None:
+        binding["metadata"]["snapshot_signature_route"] = snapshot_signature_route
     path.write_bytes((sdn(binding) + "\n").encode("ascii"))
 
 

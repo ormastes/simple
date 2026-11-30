@@ -1,5 +1,5 @@
 # Client trust settings selected by the caller from outside package inputs.
-use app.pkg.release_sidecar.{_release_integer, _release_mapping, _release_text}
+use app.pkg.release_sidecar.{_release_integer, _release_mapping, _release_optional_text, _release_text}
 use std.common.binary_inspect.{hex_char_value}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
@@ -11,9 +11,14 @@ use std.nogc_sync_mut.io.sffi_common.{is_absolute_path}
 
 val PACKAGE_REGISTRY_BINDING_MAX_BYTES = 4096
 
+pub enum PackageSnapshotSignatureRoute:
+    Fixed
+    ContentAddressed
+
 pub struct PackageRegistryBinding:
     registry: text
     metadata: BoundedHttpTargetV1
+    snapshot_signature_route: PackageSnapshotSignatureRoute
     snapshot_key: [u8]
     release_shard_key: [u8]
 
@@ -43,6 +48,10 @@ fn _bind_package_registry_fields(record: SdnValue, expected_registry: text) -> R
     val endpoint = _release_text(metadata, "endpoint")?
     val address = _release_text(metadata, "connection_ipv4")?
     val target = bounded_http_target_v1(endpoint, address, false)?
+    val signature_route_value = _release_optional_text(metadata, "snapshot_signature_route")? ?? "fixed"
+    if signature_route_value != "fixed" and signature_route_value != "content-addressed":
+        return Err("Unsupported registry snapshot signature route")
+    val signature_route = if signature_route_value == "fixed": PackageSnapshotSignatureRoute.Fixed else: PackageSnapshotSignatureRoute.ContentAddressed
     val trust = _release_mapping(record, "trust")?
     val snapshot = _release_text(trust, "snapshot_ed25519")?
     val shard = _release_text(trust, "release_shard_ed25519")?
@@ -50,7 +59,8 @@ fn _bind_package_registry_fields(record: SdnValue, expected_registry: text) -> R
         return Err("Registry snapshot and release shard keys must be distinct")
     val snapshot_key = _decode_registry_public_key(snapshot)?
     val release_shard_key = _decode_registry_public_key(shard)?
-    Ok(PackageRegistryBinding(registry: registry, metadata: target, snapshot_key: snapshot_key, release_shard_key: release_shard_key))
+    Ok(PackageRegistryBinding(registry: registry, metadata: target, snapshot_signature_route: signature_route,
+        snapshot_key: snapshot_key, release_shard_key: release_shard_key))
 
 fn _decode_registry_public_key(value: text) -> Result<[u8], text>:
     if not sha256_lower_hex_valid(value) or value == "0000000000000000000000000000000000000000000000000000000000000000":

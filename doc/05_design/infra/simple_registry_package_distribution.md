@@ -216,6 +216,14 @@ framing, with `application/sdn` for documents and `application/octet-stream`
 for signatures. Snapshot signature and snapshot bytes must agree even during
 deployment of a new generation.
 
+A trusted HTTPS binding can set `metadata.snapshot_signature_route:
+content-addressed`. The reader takes SHA-256 over the exact fetched
+`snapshot.sdn` and requests its detached signature from
+`objects/sha256/<snapshot-digest>.ed25519`. The binding's snapshot key still
+authenticates the bytes. The digest only selects a path. This mode has no
+fallback to the fixed signature. Existing bindings default to `fixed`, and
+offline snapshots retain their two fixed local filenames.
+
 Windows uses the native WinHTTP provider for this bounded GET contract.
 The HTTP hostname remains the certificate identity, and the numeric address
 is passed as the resolution override. WinHTTP verifies certificates and
@@ -314,11 +322,13 @@ identities and current policy, and projects the accepted sidecars and approved
 locations into the existing unsigned exporter. Protected signing independently
 approves the export digest and binds both signing roles to that export. The
 deployment authority verifies referenced objects and signatures before it
-changes the public snapshot. The snapshot bytes and detached signature must
-become visible as one generation through the serving layer. Publishing two
-fixed files in separate mutable HTTP writes can produce a transient mismatch
-that clients must reject. Retain the prior signed snapshot objects for their
-validity window.
+changes the public snapshot. For content-addressed bindings, deploy the signed
+export's detached snapshot signature under the digest of its exact document
+before replacing `snapshot.sdn`. Retain earlier digest-addressed signatures and
+referenced objects through their validity window. This lets a client finish
+authenticating the document it already fetched when a publication overlaps its
+request. Legacy clients pair two independently fetched fixed resources and
+reject any transient mismatch.
 
 ## 5. Settings, deployment profiles, publication and governance
 
