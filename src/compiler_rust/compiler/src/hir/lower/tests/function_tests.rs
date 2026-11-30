@@ -815,3 +815,22 @@ fn u8_array_through_untyped_list_relay_still_admitted() {
     let src = "fn relay(x: list) -> list:\n    return x\n\nfn take(w: [i64]) -> i64:\n    w[0]\n\nfn f(b: [u8]) -> i64:\n    take(relay(b))\n";
     parse_and_lower(src).unwrap_or_else(|e| panic!("untyped list relay must still lower (documented gap): {e:?}"));
 }
+
+/// A lone `"""..."""` body of a `-> text` function is its return value, not a
+/// docstring. Dropping it left no return and the JIT trapped (SIGILL) on the
+/// first call (`cuda_font_atlas_composite_ptx`). A docstring followed by a real
+/// body, and one in a non-text function, are still dropped.
+/// Bug: doc/08_tracking/bug/cuda_available_reexport_ambiguity_drops_jit_2026-11-30.md
+#[test]
+fn triple_quoted_string_tail_of_text_function_is_the_return_value() {
+    let module = parse_and_lower(
+        "fn ptx() -> text:\n    \"\"\"line one\nline two\"\"\"\n\nfn doc_then_body() -> text:\n    \"\"\"doc\"\"\"\n    \"x\"\n\nfn doc_only_void():\n    \"\"\"doc\"\"\"\n",
+    )
+    .unwrap();
+    let body_of = |name: &str| module.functions.iter().find(|f| f.name == name).expect(name).body.clone();
+    let ptx = format!("{:?}", body_of("ptx"));
+    assert!(ptx.contains("line one"), "the string tail must be kept as the value: {ptx}");
+    let doc_then_body = format!("{:?}", body_of("doc_then_body"));
+    assert!(!doc_then_body.contains("\"doc\""), "a leading docstring stays dropped: {doc_then_body}");
+    assert!(body_of("doc_only_void").is_empty(), "a void docstring-only body stays empty");
+}
