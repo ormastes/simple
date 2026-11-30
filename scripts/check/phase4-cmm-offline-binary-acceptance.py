@@ -179,15 +179,43 @@ class Session:
     def stop_owned_tree(self):
         if self.process.poll() is not None:
             return
-        if os.name == "nt":
-            taskkill = Path(os.environ["SystemRoot"]) / "System32/taskkill.exe"
-            result = subprocess.run([str(taskkill), "/PID", str(self.process.pid), "/T", "/F"],
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW, timeout=5)
-            (self.directory / "cleanup.raw").write_bytes(result.stdout)
-            require(result.returncode == 0 or self.process.poll() is not None, "owned process-tree cleanup failed")
-        else:
-            os.killpg(self.process.pid, signal.SIGKILL)
-        self.process.wait(timeout=5)
+        failures = []
+        tree_exit = None
+        raw = b""
+        try:
+            if os.name == "nt":
+                taskkill = Path(os.environ["SystemRoot"]) / "System32/taskkill.exe"
+                result = subprocess.run([str(taskkill), "/PID", str(self.process.pid), "/T", "/F"],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=5)
+                raw = result.stdout
+                tree_exit = result.returncode
+                if tree_exit != 0:
+                    failures.append("owned process-tree cleanup exit=" + str(tree_exit))
+            else:
+                try:
+                    os.killpg(self.process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        except Exception as failure:
+            raw = getattr(failure, "output", None) or b""
+            failures.append("owned process-tree cleanup: " + repr(failure))
+        finally:
+            # A failed tree operation must never bypass direct-child reaping.
+            try:
+                if self.process.poll() is None:
+                    self.process.kill()
+            except Exception as failure:
+                failures.append("direct child kill: " + repr(failure))
+            try:
+                self.process.wait(timeout=5)
+            except Exception as failure:
+                failures.append("direct child wait: " + repr(failure))
+        (self.directory / "cleanup.raw").write_bytes(raw)
+        (self.directory / "cleanup.sdn").write_text("\n".join(sdn({
+            "tree_exit_status": tree_exit,
+            "direct_exit_status": self.process.returncode,
+            "failures": failures})) + "\n", encoding="utf-8")
+        require(not failures, "; ".join(failures))
 
     def close(self):
         failures = []
@@ -208,14 +236,23 @@ class Session:
         except Exception as failure:
             failures.append("cleanup: " + str(failure))
             if self.process.poll() is None:
-                self.stop_owned_tree()
+                try:
+                    self.stop_owned_tree()
+                except Exception as cleanup_failure:
+                    failures.append("owned cleanup: " + str(cleanup_failure))
         finally:
-            self.reader.join(timeout=2)
+            try:
+                self.reader.join(timeout=2)
+            except Exception as failure:
+                failures.append("reader cleanup: " + str(failure))
             for stream in (self.inlog, self.outlog, self.errlog):
-                stream.close()
+                try:
+                    stream.close()
+                except Exception as failure:
+                    failures.append("stream cleanup: " + str(failure))
+        require(not failures, "; ".join(failures))
         require(expected_termination or self.process.returncode == 0, "artifact exited unsuccessfully: " + str(self.process.returncode))
         require((self.directory / "stderr.raw").stat().st_size <= 4 * 1024 * 1024, "stderr exceeded bound")
-        require(not failures, "; ".join(failures))
 
 
 def completion(payload, lsp=False):
