@@ -461,6 +461,22 @@ fn _dt_strip_doc_marker(trimmed: text, marker_len: i64) -> text:
         r = r[1:]
     r
 
+# Empty means no fatal private-import diagnostic. Unknown private wording is
+# deliberately unverified; warning-only visibility output is never evidence.
+fn _dt_private_import_fatal_key_v1(stdout: text, stderr: text) -> text:
+    val output = stderr + "\n" + stdout
+    for raw in output.split("\n"):
+        val line = strip_ansi(raw).trim()
+        val lower = line.lower()
+        if lower.starts_with("error") or lower.starts_with("[error]"):
+            if lower.contains("private") and (lower.contains("not visible") or lower.contains("private fn") or lower.contains("private method") or lower.contains("private field")):
+                if line.contains("private fn `") and line.contains("of module `") and line.contains("is not visible to"):
+                    val fields = line.split("`")
+                    if fields.len() >= 4 and fields[1] != "" and fields[3] != "":
+                        return fields[1] + "\n" + fields[3]
+                return "?"
+    ""
+
 fn build_spl_doctest_code(source_content: text, dt: Doctest) -> text:
     source_content + "\n\n# --- doctest from line {dt.line_number} ---\nuse std.spec.*\n" + dt.code
 
@@ -501,10 +517,41 @@ pub fn run_spl_doctests_same_file(file_path: text, timeout_ms: i64, binary: text
         # Build composite file: source + doctest code
         val composite_code = build_spl_doctest_code(source_content, dt)
         val start = time_now_unix_micros()
-        val child = execute_doctest_child_v1(composite_code, binary, timeout_ms, options)
-        val stdout = child.stdout
-        val stderr = child.stderr
+        val child = execute_doctest_child_v1(composite_code, binary, timeout_ms, options,
+            source_doctest_context: not dt.should_fail)
+        var stdout = child.stdout
+        var stderr = child.stderr
         val exit_code = child.exit_code
+        var negative_origin_error = ""
+        # A private error in the prepended owner must not satisfy should_fail.
+        # Prove the exact negative body produces the SAME fatal symbol/provider
+        # in product context, using only the remaining ORIGINAL block budget.
+        if dt.should_fail and exit_code != 0 and child.infrastructure_error == "" and should_fail_infra_reason(exit_code, stderr) == "":
+            val primary_key = _dt_private_import_fatal_key_v1(stdout, stderr)
+            if primary_key != "":
+                val remaining_ms = timeout_ms - (time_now_unix_micros() - start) / 1000
+                if exit_code < 0:
+                    negative_origin_error = "Negative private-import origin unverified: primary process status is not a completed exit"
+                elif primary_key == "?":
+                    negative_origin_error = "Negative private-import origin unverified: unknown fatal diagnostic"
+                elif remaining_ms <= 0:
+                    negative_origin_error = "Negative private-import origin unverified: no remaining confirmation budget"
+                else:
+                    val confirmation = execute_doctest_child_v1("use std.spec.*\n" + dt.code,
+                        binary, remaining_ms, options)
+                    val confirmation_key = _dt_private_import_fatal_key_v1(confirmation.stdout, confirmation.stderr)
+                    stdout = stdout + "\n--- exact negative-body confirmation stdout (exit={confirmation.exit_code}) ---\n" + confirmation.stdout
+                    stderr = stderr + "\n--- exact negative-body confirmation stderr (exit={confirmation.exit_code}, remaining_budget_ms={remaining_ms}) ---\n" + confirmation.stderr
+                    if confirmation.infrastructure_error != "":
+                        negative_origin_error = "Negative private-import origin unverified: " + confirmation.infrastructure_error
+                    elif confirmation.exit_code < 0:
+                        negative_origin_error = "Negative private-import origin unverified: confirmation did not complete"
+                    elif confirmation.exit_code == 0:
+                        negative_origin_error = "Blocked source prelude: exact negative body succeeded without the owner prefix"
+                    elif should_fail_infra_reason(confirmation.exit_code, confirmation.stderr) != "":
+                        negative_origin_error = "Negative private-import origin unverified: confirmation infrastructure failure"
+                    elif confirmation_key == "" or confirmation_key == "?" or confirmation_key != primary_key:
+                        negative_origin_error = "Blocked source prelude or negative origin unverified: exact body has a different fatal diagnostic"
         val duration_ms = (time_now_unix_micros() - start) / 1000
 
         val block = SdoctestBlock(
@@ -536,6 +583,13 @@ pub fn run_spl_doctests_same_file(file_path: text, timeout_ms: i64, binary: text
                 block: block, status: BlockStatus.Error,
                 duration_ms: duration_ms, stdout: stdout, stderr: stderr,
                 error: process_error
+            ))
+        elif negative_origin_error != "":
+            errors = errors + 1
+            block_results.push(BlockResult(
+                block: block, status: BlockStatus.Error,
+                duration_ms: duration_ms, stdout: stdout, stderr: stderr,
+                error: negative_origin_error
             ))
         elif dt.should_fail:
             val infra = should_fail_infra_reason(exit_code, stderr)
