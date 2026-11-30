@@ -212,6 +212,10 @@ Count `max(1, matching_build_rows)` per probe against the frozen source before i
 
 Reuse the existing join program and its 13-word dispatch for Left and Right. Flag bit 0 controls missing-key matching, bit 1 mirrors the emitted pair fields, and bit 2 enables Outer. Inner retains values 0 and 1. Outer admits 4 through 7. Validate the actual count before scattering and handle an absent build ordinal before any rank lookup. Requalify Inner on the new artifact digest. The [software Vulkan outer receipt](evidence/vulkan_outer_join_u32_software_ring_2026-11-30.sdn) covers 29 raw ring cases, including nine Inner cases, both orientations and missing policies, empty builds, and invalid flags. Configured hardware qualification remains open.
 
+The [strict CUDA Left and Right join receipt](evidence/cuda_outer_join_u32_public_ready_gb10_2026-11-30.sdn) records the configured GB10 run after replacing text conversion with typed decoding of unmatched ordinals.
+
+The [strict Vulkan Left and Right join receipt](evidence/vulkan_outer_join_u32_public_ready_gb10_2026-11-30.sdn) verifies the same typed ordinal repair on GB10 through the configured ready scope. It checks native readback, missing policies, empty-side behavior and generation reuse after a capacity refusal.
+
 Semi and Anti retain the same rank layout and flag bits and use three existence phases under the same ticket. Each qualifying left row emits one stable left ordinal with the right field absent. Empty left is NoWork. A nonempty left with an empty right skips rank and still writes a device count. The [software Vulkan existence receipt](evidence/vulkan_existence_join_u32_software_ring_2026-11-30.sdn) covered 55 raw ring cases, including Inner and Outer regressions on the expanded program. Configured device qualification remains separate.
 
 The [strict CUDA Semi/Anti receipt](evidence/cuda_existence_join_u32_public_ready_gb10_2026-11-30.sdn) records stable left ordinals and exact pair and header accounting through one ready scope on GB10. The same fixture matches the CPU oracle for both missing-key policies, and a refused output cap preserves the next ticket generation.
