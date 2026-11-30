@@ -214,9 +214,12 @@ var _sha256_fallback_used: bool = false
 fn sha256_runtime_fallback_used() -> bool:
     _sha256_fallback_used
 
+@representation_boundary(kind: "ffi", reason: "validate the optional native UTF-8 provider's absent-array sentinel before dereferencing its byte vector", reviewers: ["ormastes", "codex"], capabilities: ["ffi"])
 pub fn sha256_text(data: text) -> text:
-    val raw = text_to_utf8_bytes(data)
-    if raw != nil:
+    val raw: [u8] = text_to_utf8_bytes(data)
+    val provider_available = unsafe(capabilities: [ffi]):
+        raw != nil
+    if provider_available:
         if raw.len() == data.byte_len():
             return sha256_u8_fast_hex(raw)
     # The optional native text-byte provider can also be unavailable in an
@@ -237,11 +240,13 @@ pub fn sha256_text(data: text) -> text:
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in sha256_u8_fast_hex", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn sha256_u8_fast_hex(raw: [u8]) -> text:
     var digest: [u8] = []
+    var provider_unavailable = false
     unsafe(capabilities: [ffi]):
         digest = rt_tls13_sha256(raw)
+        provider_unavailable = digest == nil
     # Some interpreter providers return nil instead of an empty array when
     # this optional accelerator is unavailable. Never dereference that sentinel.
-    if digest == nil:
+    if provider_unavailable:
         _sha256_fallback_used = true
         return _sha256_u8_hex_owned(raw, false)
     # rt_tls13_sha256 returns a 0-length array under the Cranelift JIT while
@@ -266,17 +271,22 @@ fn sha256_u8_fast_hex(raw: [u8]) -> text:
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in sha256_u8_native_hex_or_empty", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn sha256_u8_native_hex_or_empty(raw: [u8]) -> text:
     var digest: [u8] = []
+    var provider_unavailable = false
     unsafe(capabilities: [ffi]):
         digest = rt_tls13_sha256(raw)
-    if digest == nil:
+        provider_unavailable = digest == nil
+    if provider_unavailable:
         return ""
     if digest.len() != 32u64:
         return ""
     _sha256_digest_hex(digest)
 
+@representation_boundary(kind: "ffi", reason: "reject the optional UTF-8 provider's absent-array sentinel before validating native hash input width", reviewers: ["ormastes", "codex"], capabilities: ["ffi"])
 fn sha256_text_native_or_empty(data: text) -> text:
-    val raw = text_to_utf8_bytes(data)
-    if raw == nil:
+    val raw: [u8] = text_to_utf8_bytes(data)
+    val provider_unavailable = unsafe(capabilities: [ffi]):
+        raw == nil
+    if provider_unavailable:
         return ""
     if raw.len() != data.byte_len():
         return ""
@@ -505,7 +515,7 @@ fn sha256_u8_hex_zeroizing(data: [u8]) -> text?:
     if digest.len() == 64:
         Some(digest)
     else:
-        nil
+        None
 
 # Bounded incremental owner used by retained-handle filesystem snapshots.
 # The state, block, schedule, and constants arrays are allocated once; updates

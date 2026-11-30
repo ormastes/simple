@@ -3,6 +3,8 @@
 use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.common.string_core.{char_from_code}
 
+# reason: USTAR permission bits are the POSIX wire mode, not an application quantity.
+@allow(primitive_api)
 pub struct UstarFile:
     path: text
     mode: i64
@@ -72,6 +74,8 @@ fn _ustar_header_byte(index: i64, name: text, prefix: text, mode: text, size: te
 
 # Input order is retained so the package layer can place metadata first.
 # max_bytes bounds the complete output, including padding and terminator.
+# reason: max_bytes is an explicit byte budget for the binary USTAR container.
+@allow(primitive_api)
 pub fn ustar_write(files: [UstarFile], max_bytes: i64) -> Result<[u8], text>:
     if max_bytes < 1024:
         return Err("USTAR output limit is smaller than the terminator")
@@ -150,6 +154,7 @@ fn _ustar_read_octal(data: [u8], start: i64, width: i64) -> Result<i64, text>:
         index = index + 1
     Ok(value)
 
+@representation_boundary(kind: "ffi", reason: "reject a native UTF-8 provider absent-text sentinel before inspecting decoded archive path bytes", reviewers: ["ormastes", "codex"], capabilities: ["ffi"])
 fn _ustar_read_path_field(data: [u8], start: i64, width: i64) -> Result<text, text>:
     val end = start + width
     var index = start
@@ -174,7 +179,11 @@ fn _ustar_read_path_field(data: [u8], start: i64, width: i64) -> Result<text, te
     match bytes_to_text_checked(bytes):
         case Err(_): return Err("Invalid UTF-8 in USTAR path")
         case Ok(path):
-            if path == nil or path.byte_len() != bytes.len():
+            val provider_unavailable = unsafe(capabilities: [ffi]):
+                path == nil
+            if provider_unavailable:
+                return Err("Cannot decode UTF-8 USTAR path")
+            if path.byte_len() != bytes.len():
                 return Err("Cannot decode UTF-8 USTAR path")
             var offset = 0
             while offset < bytes.len():
@@ -185,6 +194,8 @@ fn _ustar_read_path_field(data: [u8], start: i64, width: i64) -> Result<text, te
 
 # Read a bounded in-memory archive and return only validated regular files.
 # Callers must apply host pathname/collision rules before any filesystem write.
+# reason: byte and entry-count limits bound untrusted binary USTAR decoding.
+@allow(primitive_api)
 pub fn ustar_read(data: [u8], max_bytes: i64, max_files: i64) -> Result<[UstarFile], text>:
     val length = data.len() as i64
     if length < 1024 or length > max_bytes or length % 512 != 0 or max_files < 0:
