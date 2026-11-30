@@ -6745,3 +6745,45 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   web boxes (producer writes `backdrop-filter-capability: not-requested`, the
   gate wants ""), but enabling it saves nothing: the software shadow cost is
   the blur profile + per-row band walk, and Vulkan ignores the hole.
+
+## 2026-11-30: 4K speed + pixel check (`check-web-4k-perf-parity.shs`)
+
+- **Gate:** `sh scripts/check/check-web-4k-perf-parity.shs` (bootstrap-tier
+  automated row `web-4k-perf-parity`, never push tier: a full run is ~16 min).
+  3840x2160 CSS px, DPR 1. `--selftest` (17 assertions over 11 fixture trees, ~1 s, no
+  Chrome/GPU/binary) runs first and is fatal; `--judge-only DIR` re-judges saved receipts.
+- **Pixels:** calls `check-chrome-catalog-pixel-diff.shs --width 3840 --height
+  2160 --backend <b>` for `vulkan` and `cpu_simd` (`--pixel-backends`). Rows:
+  `chrome_catalog_pixel_diff_baseline.Linux-aarch64.3840x2160.{vulkan,cpu_simd}.txt`.
+  The vulkan file was lavapipe-measured (html 1.67, css-paint 2.41 ...); on
+  NVIDIA GB10 at 26dc48e7108 every page measured 0.00-0.02, rows lowered.
+- **Speed:** `examples/06_io/ui/web_render_page_bench.spl` (N renders in one
+  process, frame 0 cold) and `scripts/check/chrome_web_bench.mjs` (CDP; warm
+  frame = re-parse + style + layout + double rAF, headed on Xvfb for the GPU
+  leg). Legs vulkan / chrome_gpu / cpu_simd / chrome_nogpu, serial, order
+  reversed every other round, each run under `systemd-run --user --scope -p
+  MemoryMax=14G` after a `free -g` >= 15 GB gate. Judged: Simple BEST-ROUND warm p50 vs
+  `web_4k_perf_baseline.Linux-aarch64.3840x2160.txt`, FAIL past +15%. Rows are
+  keyed by mode (`seed-interpreter`), so a JIT/native/self-hosted run is
+  "not judged" until it gets its own row. Chrome rows are reference only.
+- **Discarded, and named in the output:** Chrome GPU runs whose
+  `gpu_compositing` is not `enabled` or whose GL renderer is SwiftShader /
+  llvmpipe / Disabled; Simple runs whose `backend_reported` differs, or that
+  log `rt_vulkan_init failed` / `unavailable (strict mode)` / llvmpipe. A leg
+  with no valid run is ERROR. `VK_ICD_FILENAMES` is pinned to the NVIDIA ICD
+  so lavapipe cannot be picked silently.
+- **Measured at release/1.0.0 26dc48e7108, interim seed f43f68c218e
+  (interpreter), html.html, best round (pooled):** vulkan 4685 ms (4807),
+  cpu_simd 5112 ms (5150), Chrome GPU 27.8 ms (27.9), Chrome no-GPU 29.0 ms
+  (29.2). Pixel references differ: catalog rows are against headless
+  `--disable-gpu` Chrome; the px figures below are against headed GPU Chrome. Pixels vs Chrome GPU (tol 8): vulkan 2526 px (max delta 232),
+  cpu_simd 2526 px (byte-identical frames), Chrome no-GPU 157 px (max 23).
+- **Noise, why best round:** two runs of one binary and tree gave pooled
+  vulkan p50 5592 ms (host loaded) and 4807 ms (quieter), 16% apart; best
+  round 4805 vs 4685, 2.6% (cpu_simd 1.2%). Contention only adds time, so the
+  best round is judged, band 15%. A fully loaded window can still FAIL (run1's
+  first three vulkan rounds bottomed at 5819, +24%): read the `rounds ...`
+  lines and re-run on a quiet host before calling a regression.
+- **Trap:** the pixel lane's vulkan renders hit `vkCreateDevice
+  VK_ERROR_INITIALIZATION_FAILED` under contention (animation needed 4
+  attempts); the pixel script retries the strict failure, never falls back.
