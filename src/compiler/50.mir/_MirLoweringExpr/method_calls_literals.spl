@@ -2662,6 +2662,35 @@ impl MirLowering:
         self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, mg_recv)
         mg_recv
 
+    me lower_desugared_plus_merge_v1(dpm_receiver: HirExpr, dpm_recv: LocalId, dpm_src: HirExpr, wb_kind: i64, wb_base: LocalId, wb_index: LocalId, wb_field_idx: i64) -> LocalId:
+        """`x.__plus_merge__(y)` -- collection_desugar's Pattern B spelling of
+        `x = x + y`. The name is reserved so a user type's own `merge` can
+        never capture the rewrite. Array, text and scalar receivers keep the
+        exact lower_unresolved_array_merge lowering. A record receiver is
+        classified exactly as binary `+` classifies its left operand
+        (binary_struct_owner, or a Struct MIR type); for it the original
+        `x + y` is lowered through the ordinary binary path (user `__add__`
+        dispatch with its owner/ambiguity/result-layout handling) and stored
+        back into the receiver, where the array arm would have handed a
+        record pointer to rt_array_extend_i64. Pattern B only fires on
+        effect-free places, so re-reading `x` inside the binary is harmless.
+        Bug: doc/08_tracking/bug/hir_interp_desugared_merge_unresolved_2026-12-01.md"""
+        var dpm_is_record = self.binary_struct_owner(dpm_receiver, dpm_recv, "") != ""
+        if not dpm_is_record:
+            if val dpm_ty = self.local_mir_type_of(dpm_recv):
+                match dpm_ty.kind:
+                    case MirTypeKind.Struct(_): dpm_is_record = true
+                    case _: ()
+        if not dpm_is_record:
+            return self.lower_unresolved_array_merge(dpm_recv, dpm_src, wb_kind, wb_base, wb_index, wb_field_idx)
+        val dpm_plus = HirExpr(kind: HirExprKind.Binary(HirBinOp.Add, dpm_receiver, dpm_src), has_type_: dpm_receiver.has_type_, type_: dpm_receiver.type_, span: dpm_receiver.span)
+        val dpm_sum = self.lower_expr(dpm_plus)
+        var b_dpm = self.builder
+        b_dpm.emit_copy(dpm_recv, dpm_sum)
+        self.builder = b_dpm
+        self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, dpm_recv)
+        dpm_recv
+
     me lower_unresolved_array_write_span(ws_recv: LocalId, ws_args: [HirCallArg], wb_kind: i64, wb_base: LocalId, wb_index: LocalId, wb_field_idx: i64) -> LocalId:
         """Builtin Array.write_span(src, dst_off, src_off, count) -> i64.
 
@@ -6133,6 +6162,10 @@ impl MirLowering:
                         wb_kind, wb_base, wb_index, wb_field_idx)
                 if method == "insert" and args.len() == 2 and self.builtin_array_receiver_proven(receiver, unresolved_receiver_local):
                     return self.lower_unresolved_array_insert_v1(unresolved_receiver_local, args, wb_kind, wb_base, wb_index, wb_field_idx)
+                if method == "__plus_merge__" and args.len() == 1:
+                    return self.lower_desugared_plus_merge_v1(
+                        receiver, unresolved_receiver_local, args[0].value,
+                        wb_kind, wb_base, wb_index, wb_field_idx)
                 if method == "merge" and args.len() == 1:
                     return self.lower_unresolved_array_merge(
                         unresolved_receiver_local, args[0].value,
@@ -6812,6 +6845,10 @@ impl MirLowering:
                         self.error_fatal("array concat element authority missing", Some(receiver.span))
                         return unresolved_receiver_local
                     return self.lower_unresolved_array_concat_v1(unresolved_receiver_local, concat_other, Some(metadata_source), resolved_element)
+                if method == "__plus_merge__" and args.len() == 1:
+                    return self.lower_desugared_plus_merge_v1(
+                        receiver, unresolved_receiver_local, args[0].value,
+                        wb_kind, wb_base, wb_index, wb_field_idx)
                 if (method == "merge" or method == "extend") and args.len() == 1:
                     return self.lower_unresolved_array_merge(
                         unresolved_receiver_local, args[0].value,

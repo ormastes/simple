@@ -7,7 +7,7 @@
 # Patterns handled:
 #   Pattern A:  x = x + [item]           →  x.push(item)
 #   Pattern A2: x = x + [a, b, c]        →  (no rewrite — multi-element literal)
-#   Pattern B:  x = x + other_arr        →  x.merge(other_arr)
+#   Pattern B:  x = x + other_arr        →  x.__plus_merge__(other_arr)  (reserved name; see below)
 #   Pattern C:  x += [item]              →  x.push(item)   (other `+=` is left alone)
 #   Pattern D:  dict[k] = dict[k] + [x]  →  dict[k].push(x)
 #   Pattern E:  x = x.push(item)         →  x.push(item)  (drop redundant assign)
@@ -15,7 +15,7 @@
 #
 # Safety: The rewrite is valid because:
 #   - .push(item) mutates the array in-place (O(1) amortized)
-#   - .merge(arr) extends the array in-place (O(m))
+#   - .__plus_merge__(arr) extends an array in-place (O(m)); other receivers apply `+`
 #   - x = x + [item] creates a NEW array each time (O(n) per call → O(n²) in loop)
 #   - The patterns only match when LHS target == LHS of + (same variable)
 
@@ -189,11 +189,15 @@ fn try_rewrite_assign_pair(target: i64, value: i64, out_expr: i64, assign_stmt: 
         return
 
     # Pattern E: x = x.push(item) → x.push(item)
-    # Drop redundant assignment wrapping an in-place mutation
+    # Drop redundant assignment wrapping an in-place mutation.
+    # `merge` is NOT listed: a user-written `r = r.merge(o)` is commonly a
+    # value-returning method on a user type (e.g. `Rect2.merge`), and dropping
+    # the assignment discarded its result. Keeping the assignment is harmless
+    # for an array, whose merge extends in place and returns the receiver.
     if expr_owner_tag(value) == EXPR_METHOD_CALL:
         val method = expr_owner_str(value)
         val receiver = expr_owner_left(value)
-        if method == "push" or method == "merge":
+        if method == "push":
             if exprs_refer_same(target, receiver):
                 if assign_stmt >= 0:
                     stmt_set_expr(assign_stmt, value)
@@ -244,10 +248,20 @@ fn try_rewrite_assign_pair(target: i64, value: i64, out_expr: i64, assign_stmt: 
     if is_definite_scalar_addend(rhs_right):
         return
 
-    # Pattern B: x = x + other_arr → x.merge(other_arr)
+    # Pattern B: x = x + other → x.__plus_merge__(other)
+    # The method name is compiler-reserved, NOT `merge`: this pass has no
+    # types, so `x` may be a user type whose `merge` method (or a UFCS free
+    # function `merge(x, ..)`) means something other than `+`; spelling the
+    # rewrite as `merge` let that method hijack `a = a + b` and dropped the
+    # result. No user code defines `__plus_merge__`, so it always reaches the
+    # backends' Unresolved arm, which applies `+` by the receiver's runtime
+    # type (array extend in place, text concat, numeric add, user `__add__`)
+    # and stores the result back: MIR lower_unresolved_array_merge and the HIR
+    # interpreter's eval_desugared_plus_merge. Bug:
+    # doc/08_tracking/bug/hir_interp_desugared_merge_unresolved_2026-12-01.md
     expr_owner_tag_set(out_expr, EXPR_METHOD_CALL)
     expr_owner_left_set(out_expr, target)
-    expr_owner_str_set(out_expr, "merge")
+    expr_owner_str_set(out_expr, "__plus_merge__")
     expr_owner_args_set(out_expr, [rhs_right])
     expr_owner_right_set(out_expr, -1)
     if assign_stmt >= 0:
