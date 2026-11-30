@@ -393,6 +393,15 @@ Windows RC.71 diagnostics passed metadata route construction, invalid digest
 refusal, bounded binary framing and existing install selection and policy
 cases. A live signed HTTPS registry remains an integration gate.
 
+The HTTPS planner accepts an explicit operator binding for its origin and
+separate Ed25519 role keys. Its stored snapshot floor must match the registry
+identity before any network request. The Windows RC.71 interpreter reached
+the known validated-byte to text conversion failure when reading the SDN
+binding. The field projection diagnostic passed with an SDN value, including
+distinct role keys and rejection of a different registry, plaintext transport
+and a relative binding path. Loading a binding file still needs a rebuilt
+client.
+
 ## Rollout and bounded verification
 
 1. Local controlled registry: real verified package install and pure algorithms.

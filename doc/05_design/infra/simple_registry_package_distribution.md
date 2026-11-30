@@ -197,6 +197,17 @@ framing, with `application/sdn` for documents and `application/octet-stream`
 for signatures. Snapshot signature and snapshot bytes must agree even during
 deployment of a new generation.
 
+The initial protocol-1 operator binding is a bounded SDN document with schema
+`simple-registry-client-binding/1`. It binds `registry` and `protocol`
+to `metadata.endpoint`, `metadata.connection_ipv4`, and separate
+`trust.snapshot_ed25519` and `trust.release_shard_ed25519` public keys.
+The parser requires lowercase hex for the 32-byte keys. When loading a file,
+the caller supplies an explicit absolute path to trusted configuration. The
+workspace manifest can select a package source by identity and cannot supply
+its trust binding. The planner also takes the accepted generation, snapshot
+digest and policy floor for that same registry. Installed defaults, persistent
+rollback state and automatic address resolution are separate integration work.
+
 Public read resources are bounded HTTPS GETs: small descriptor, authenticated
 trust/snapshot, sparse version shards, complete dependency/target sidecars,
 revisioned expiring policy, optional non-authoritative search, immutable artifacts.

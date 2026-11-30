@@ -2,13 +2,13 @@
 use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
 use app.pkg.archive_host.{PackageArchiveHost}
 use app.pkg.archive_selection.{PackageArchiveRequest, PackageArchiveSelection, select_package_archive}
+use app.pkg.registry_binding.{PackageRegistryBinding}
 use app.pkg.registry_policy.{PackageInstallPolicyContext, PackageRegistryPolicy, decode_package_registry_policy, require_registry_install_policy}
 use app.pkg.registry_release_shard.{PackageReleaseShardReference, package_release_archive_endpoint, verify_package_release_shard}
 use app.pkg.registry_snapshot.{PackageShardRequest, PackageSnapshotTrust, verify_package_snapshot}
 use app.pkg.registry_transport.{fetch_package_release_sidecar, fetch_registry_metadata_document, fetch_registry_metadata_signature,
     fetch_registry_policy, registry_metadata_object_target, registry_snapshot_target}
 use app.pkg.release_sidecar.{decode_package_release_artifacts}
-use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1}
 
 pub struct PackageRegistryInstallMetadata:
     snapshot: [u8]
@@ -22,6 +22,12 @@ pub struct PackageRegistryInstallPlan:
     selection: PackageArchiveSelection
     policy_context: PackageInstallPolicyContext
 
+pub struct PackageRegistrySnapshotFloor:
+    registry: text
+    minimum_generation: i64
+    previous_sha256: text?
+    minimum_policy_revision: i64
+
 pub fn plan_registry_package_install(metadata: PackageRegistryInstallMetadata,
         trust: PackageSnapshotTrust, shard: PackageShardRequest, identity: PackageDescriptorIdentity,
         request: PackageArchiveRequest, host: PackageArchiveHost) -> Result<PackageRegistryInstallPlan, text>:
@@ -30,11 +36,16 @@ pub fn plan_registry_package_install(metadata: PackageRegistryInstallMetadata,
     val release = verify_package_release_shard(metadata.release_shard, metadata.release_shard_signature, snapshot.shard, identity)?
     _plan_bound_registry_release(metadata.release_sidecar, release, policy, trust.now_unix_seconds, request, host)
 
-pub fn plan_https_registry_package_install(base: BoundedHttpTargetV1, timeout_ms: i64,
-        trust: PackageSnapshotTrust, shard: PackageShardRequest, identity: PackageDescriptorIdentity,
+pub fn plan_https_registry_package_install(binding: PackageRegistryBinding, timeout_ms: i64,
+        floor: PackageRegistrySnapshotFloor, now_unix_seconds: i64, shard: PackageShardRequest, identity: PackageDescriptorIdentity,
         request: PackageArchiveRequest, host: PackageArchiveHost) -> Result<PackageRegistryInstallPlan, text>:
-    if identity.registry != trust.registry:
+    if identity.registry != binding.registry or floor.registry != binding.registry:
         return Err("Requested package belongs to a different registry")
+    val trust = PackageSnapshotTrust(registry: binding.registry, snapshot_key: binding.snapshot_key,
+        release_shard_key: binding.release_shard_key, now_unix_seconds: now_unix_seconds,
+        minimum_generation: floor.minimum_generation, previous_sha256: floor.previous_sha256,
+        minimum_policy_revision: floor.minimum_policy_revision)
+    val base = binding.metadata
     val snapshot_bytes = fetch_registry_metadata_document(registry_snapshot_target(base, false)?, timeout_ms)?
     val snapshot_signature = fetch_registry_metadata_signature(registry_snapshot_target(base, true)?, timeout_ms)?
     val snapshot = verify_package_snapshot(snapshot_bytes, snapshot_signature, trust, shard)?
