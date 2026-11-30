@@ -394,13 +394,20 @@ refusal, bounded binary framing and existing install selection and policy
 cases. A live signed HTTPS registry remains an integration gate.
 
 The HTTPS planner accepts an explicit operator binding for its origin and
-separate Ed25519 role keys. Its stored snapshot floor must match the registry
-identity before any network request. The Windows RC.71 interpreter reached
+separate Ed25519 role keys. It reads the last accepted generation and
+policy revision from the managed package state for the requested registry.
+An authenticated policy advances the floor before individual release selection.
+Final activation checks the floor under the registry lock. The Windows RC.71 interpreter reached
 the known validated-byte to text conversion failure when reading the SDN
 binding. The field projection diagnostic passed with an SDN value, including
 distinct role keys and rejection of a different registry, plaintext transport
 and a relative binding path. Loading a binding file still needs a rebuilt
 client.
+
+The Windows snapshot floor diagnostic passed the advance, exact-match,
+rollback, equivocation and unaccepted-generation cases. It exercised typed
+records and install planning. Cross-process state persistence and crash
+recovery still require an end-to-end filesystem test.
 
 ## Rollout and bounded verification
 

@@ -11,6 +11,7 @@ use app.pkg.registry_apply.{_registry_generation_slot, _require_registry_apply_p
 use app.pkg.registry_install.{PackageRegistryInstallPlan}
 use app.pkg.registry_policy.{PackageInstallDenial, PackageInstallPolicyContext, PackageRegistryPolicy, require_registry_install_policy}
 use app.pkg.registry_release_shard.{PackageReleaseShardReference, package_release_archive_endpoint}
+use app.pkg.registry_state.{_bind_registry_snapshot_floor, _require_registry_floor_match, _require_registry_snapshot_advance}
 use app.pkg.release_sidecar.{PackageReleaseSidecarBinding}
 use std.nogc_sync_mut.io.file_ops.{StagedFileMode}
 use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{bounded_http_target_v1}
@@ -22,6 +23,8 @@ fn main() -> i64:
     val identity = PackageDescriptorIdentity(registry: "simple.official", name: "@simple/compiler", version: "1.0.0-rc.1", kind: "compiler")
     val request = PackageArchiveRequest(role: "distribution", profile: "release", phase: Some(_probe_phase(4)))
     val digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    if not _probe_registry_floor(identity.registry, digest):
+        return 1
     val generic = _probe_artifact(host.triple, None, 4, digest)
     val incompatible = _probe_artifact("x86_64-pc-windows-gnu", Some("x86-64-v2"), 4, digest)
     val earlier_phase = _probe_artifact(host.triple, Some("x86-64-v2"), 3, digest)
@@ -254,6 +257,38 @@ fn _probe_generation_receipt(plan: PackageRegistryInstallPlan) -> bool:
                 print "FAIL unexpected generation policy verdict: {reason}"
                 return false
     print "PASS generation receipt binds stage, mode model, selected digest and valid policy"
+    true
+
+fn _probe_registry_floor(registry: text, digest: text) -> bool:
+    val record = SdnValue.Dict({"schema": SdnValue.String("simple-registry-state/1"), "registry": SdnValue.String(registry),
+        "generation": SdnValue.Int(12), "policy_revision": SdnValue.Int(6), "snapshot_sha256": SdnValue.String(digest)})
+    val floor = match _bind_registry_snapshot_floor(record, registry):
+        case Ok(value): value
+        case Err(reason):
+            print "FAIL a valid registry floor was refused: {reason}"
+            return false
+    val changed = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    match _require_registry_snapshot_advance(floor, 13, 7, changed):
+        case Ok(advance):
+            if not advance:
+                print "FAIL new signed revision did not advance the registry floor"
+                return false
+        case Err(reason):
+            print "FAIL advanced registry floor: {reason}"
+            return false
+    match _require_registry_floor_match(floor, 12, 6, digest):
+        case Ok(_): ()
+        case Err(reason):
+            print "FAIL accepted snapshot cannot activate: {reason}"
+            return false
+    for verdict in [_require_registry_floor_match(floor, 11, 6, digest), _require_registry_floor_match(floor, 13, 6, digest),
+            _require_registry_floor_match(floor, 12, 6, changed), _require_registry_floor_match(floor, 13, 5, changed)]:
+        match verdict:
+            case Ok(_):
+                print "FAIL a stale, unaccepted or conflicting registry snapshot could activate"
+                return false
+            case Err(_): ()
+    print "PASS registry floor rejects metadata and policy rollback, same-generation conflict, and unaccepted activation"
     true
 
 fn _probe_artifact_location(selection: PackageArchiveSelection) -> bool:

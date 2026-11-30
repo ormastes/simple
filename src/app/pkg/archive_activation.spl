@@ -4,6 +4,7 @@ use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.pkg.archive_stage.{StagedPackageArchive, _package_stage_bytes_equal}
 use app.pkg.registry_install.{PackageRegistryInstallPlan}
 use app.pkg.registry_policy.{PackageInstallPolicyContext, require_registry_install_policy}
+use app.pkg.registry_state.{lock_current_registry_snapshot}
 use app.pkg.release_sidecar.{_release_integer, _release_text}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
@@ -26,6 +27,18 @@ pub struct ActivatedPackageGeneration:
 pub fn activate_package_generation(stage: StagedPackageArchive, plan: PackageRegistryInstallPlan,
         owned_parent: text, expected_active_sha256: text?) -> Result<ActivatedPackageGeneration, text>:
     val prepared = prepare_package_generation(stage, plan, time_now_unix_micros() / 1000000, owned_parent)?
+    val policy = plan.policy_context.policy
+    val registry_lock = lock_current_registry_snapshot(policy.registry, policy.generation, policy.revision, policy.snapshot_sha256)?
+    val outcome = _activate_package_pointer(owned_parent, prepared, plan, expected_active_sha256)
+    val released = file_unlock(registry_lock)
+    match outcome:
+        case Err(reason): Err(reason)
+        case Ok(activated):
+            Ok(ActivatedPackageGeneration(prepared: activated.prepared, pointer_sha256: activated.pointer_sha256,
+                pointer_directory_synced: activated.pointer_directory_synced, lock_released: released and activated.lock_released))
+
+fn _activate_package_pointer(owned_parent: text, prepared: PreparedPackageGeneration, plan: PackageRegistryInstallPlan,
+        expected_active_sha256: text?) -> Result<ActivatedPackageGeneration, text>:
     val lock = file_lock(owned_parent + "/.activation.lock", 0)
     if lock == nil or lock < 0:
         return Err("Cannot acquire the package generation activation lock")

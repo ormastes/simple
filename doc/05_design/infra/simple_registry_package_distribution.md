@@ -183,8 +183,7 @@ artifact. The parent
 It carries the registry identity, generation, policy revision, issued and expiry
 times, a `shards` mapping of IDs to SHA-256 digests, and a `policy` mapping with
 SHA-256 and length. The child repeats the same generation and policy revision
-and expires within the parent window. Durable revision recording, key rotation,
-and mandatory policy evaluation remain separate gates.
+and expires within the parent window.
 
 The initial static HTTPS reader uses a configured metadata origin and path
 prefix. It fetches `snapshot.sdn` and its 64-byte detached
@@ -204,9 +203,16 @@ to `metadata.endpoint`, `metadata.connection_ipv4`, and separate
 The parser requires lowercase hex for the 32-byte keys. When loading a file,
 the caller supplies an explicit absolute path to trusted configuration. The
 workspace manifest can select a package source by identity and cannot supply
-its trust binding. The planner also takes the accepted generation, snapshot
-digest and policy floor for that same registry. Installed defaults, persistent
-rollback state and automatic address resolution are separate integration work.
+its trust binding. The HTTPS planner reads the accepted generation, snapshot
+digest and policy floor from the managed package state for that registry.
+After verifying the snapshot and policy, the planner records the floor before
+looking up the specific release. A stale in-flight plan must match the floor
+before downloading or reporting that it is already active. Final activation
+holds the registry state lock through active-pointer publication. This
+serializes activation with acceptance of newer policy. Installed defaults,
+automatic address resolution and offline policy snapshots are separate
+integration work. Crash durability of the state record requires platform
+qualification.
 
 Public read resources are bounded HTTPS GETs: small descriptor, authenticated
 trust/snapshot, sparse version shards, complete dependency/target sidecars,
