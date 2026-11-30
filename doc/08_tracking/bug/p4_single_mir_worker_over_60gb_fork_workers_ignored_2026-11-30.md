@@ -1,4 +1,4 @@
-# P4 full CLI built by P3a: one MIR shard worker needs more than 60 GB, and `SIMPLE_MIR_FORK_WORKERS` is ignored on the Stage 4 capsule route
+# P4 full CLI built by P3a: one MIR shard worker needs more than 60 GB, and neither fork workers nor interface-only HIR bound it
 
 - **Date:** 2026-11-30
 - **Status:** open
@@ -8,7 +8,7 @@
 
 ## Observation
 
-The Stage 4 route spawns one MIR shard worker (`[capsule-shard] mir shards=8
+The Stage 4 route runs MIR shard workers one at a time (`[capsule-shard] mir shards=8
 parallel=1`). No HIR warm-up pool runs first, so that worker parses and lowers
 HIR for the whole closure in-process and keeps it. Its footprint, measured
 twice:
@@ -29,14 +29,26 @@ cgroup.
 P3b (1648 modules, same producer) peaked at 40.9 GB, so the footprint grows
 with the closure, as expected when nothing is freed.
 
-## The three levers that should bound it do not apply
+## The levers that should bound it do not apply
 
-1. **`SIMPLE_MIR_FORK_WORKERS=2` is ignored.** The fork-worker count is read in
-   `run_mir_shards` (`native_build_main.spl`, the `fork_workers=` line), but the
-   Stage 4 capsule branch that prints `[capsule-shard] mir shards=` never
-   consults it. The run with `SIMPLE_MIR_FORK_WORKERS=2
-   SIMPLE_MIR_FORK_BATCH=24 SIMPLE_MIR_FORK_CHILD_KB=3000000` printed no
-   `fork_workers` line and ran the ordinary single worker.
+1. **`SIMPLE_MIR_FORK_WORKERS` cannot bound this footprint, and whether it
+   engaged is not known.** Inferred from the source, not measured:
+   - The coordinator half is skipped. The Stage 4 capsule branch calls
+     `run_ledger_shards` directly (`native_build_main.spl:2186-2189`) and never
+     reaches the fork-worker read in `run_mir_shards` (`:1963`), so it printed
+     no `fork_workers=` line and kept `mir shards=8 parallel=1` instead of one
+     root worker.
+   - The worker half may still arm. A MIR shard worker arms forking from the
+     environment on every route (`driver_aot_pipeline.spl:820-831`,
+     `native_mir_fork_v1.spl:293-294, 339-340`), and `run_ledger_shards` does
+     not scrub the variable.
+   - The fork point is after `mir_setup`. The one run with
+     `SIMPLE_MIR_FORK_WORKERS=2 SIMPLE_MIR_FORK_BATCH=24
+     SIMPLE_MIR_FORK_CHILD_KB=3000000` died inside `mir_setup`, so no fork
+     could have been observed either way.
+   - Forking shares the root's heap; it does not shrink it. The 42–51 GB the
+     worker holds before the fork point stays, so fork workers are not a lever
+     for this footprint. They can only bound what MIR adds on top.
 2. **`SIMPLE_MIR_SHARD_INTERFACE_HIR=1` aborts the build.** With
    `SIMPLE_HIR_SHARDING=1` and one HIR shard it selects the capsule HIR
    warm-up pool (`native_build_capsule_hir_warmup_selected_v1`). The pool's
@@ -64,8 +76,9 @@ dispatching` the other seven owners.
 
 ## Fix options
 
-1. Honour `SIMPLE_MIR_FORK_WORKERS` on the capsule route, or refuse it by name
-   instead of ignoring it.
+1. Make the capsule route either run the fork-worker coordinator path or
+   refuse `SIMPLE_MIR_FORK_WORKERS` by name; today the coordinator and the
+   worker disagree about it.
 2. Fix the closure-request identity comparison for the HIR warm-up child so
    interface-only HIR can arm.
 3. Feed the measured peak commit back into worker admission (the coordinator
@@ -74,5 +87,5 @@ dispatching` the other seven owners.
 ## Evidence
 
 Lane `/home/yoon/dev/p4-lane-20261130`: `LANE_NOTES.txt`, `rss.log` (per-PID
-RSS each minute), `p4-cli-release.run*.log`; kernel log 2026-11-29 08:19:06 and
+RSS each minute), `p4-cli-release.run5.log` (the fork-worker run); kernel log 2026-11-29 08:19:06 and
 2026-11-30 05:28:44.
