@@ -1,7 +1,8 @@
 # Architecture: Unified Apple Metal 2D, Web & GUI GPU Offload
 
-**Date:** 2026-11-30  
+**Date:** 2026-12-01  
 **Status:** Active  
+**Requirements:** `doc/02_requirements/feature/metal_2d_web_gui_gpu_offload.md` (`REQ-MTL-OFFLOAD-001..005`, `REQ-MTL-2D-001`, `REQ-MTL-GUI-001`, `REQ-MTL-WEB-001`)  
 **References:**
 - `doc/04_architecture/compiler/dataframe_tile_processing_contract.md`
 - `doc/04_architecture/ui/gpu_web_scene_ports.md`
@@ -25,13 +26,13 @@
 | metal_resident_2d |   | metal_execution_   |   | gui_metal_scene_ |
 | - DrawIrPackedV3  |   |   port.spl         |   |   offload.spl    |
 | - 0B steady upload|   | metal_line_break   |   | - Dirty spans    |
-| - 4B proof word   |   | manager.spl        |   | - 0B clean frame |
+| - 4B proof word   |   | manager.spl        |   | - Scratch + swap |
 +-------------------+   +--------------------+   +------------------+
          \                        |                        /
           v                       v                       v
 +-------------------------------------------------------------------+
 | std.gc_async_mut.gpu.engine2d.metal_session.MetalSession          |
-| std.gc_async_mut.gpu.engine2d.metal_resident_2d (shared Metal/raw)|
+| std.nogc_sync_mut.gpu.engine2d.sffi_metal (portable GPU sublane)  |
 | std.nogc_sync_mut.io.metal_sffi (dlopen/provider/quarantine)      |
 |  - Quarantine & terminal release proof before buffer retirement   |
 +-------------------------------------------------------------------+
