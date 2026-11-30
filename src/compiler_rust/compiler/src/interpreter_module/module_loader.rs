@@ -1936,6 +1936,7 @@ pub fn load_and_merge_module(
                                     let mut preload_functions = HashMap::new();
                                     let mut preload_classes = HashMap::new();
                                     let mut preload_enums = HashMap::new();
+                                    let _not_lazy_init = crate::interpreter::interpreter_module::LazyInitSuspend::enter();
                                     if let Ok((_env, sib_exports, _funcs, _classes, _enums)) = evaluate_module_exports(
                                         &sib_module.items,
                                         Some(sibling_path),

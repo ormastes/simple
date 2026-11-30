@@ -269,11 +269,16 @@ use lazy app.tools.heavy.*          # glob
 - A load failure (missing file, parse error, unprovided name, a failing
   top-level initializer) is reported at first use, and the same error is
   reported at every later use; the failed initialization is never re-run.
-- A name resolves only through the lazy imports of the module that uses it:
-  another module's `use lazy` does not make a name visible here, and an
-  unknown name never loads another module's pending glob.
+- Name visibility matches the eager `use`: a bare call resolves through the
+  module's own named, namespace (`use lazy pkg.m`) and glob imports, and
+  through another module's named import of exactly that name. An unknown name
+  never loads another module's pending glob or namespace import.
+- An importer's use-list error (a private or unprovided name) is reported to
+  that importer only; other importers of the module are unaffected.
 - An isolated worker thread (`thread_spawn`) gets a copy of the pending lazy
-  imports and loads the module on its own first use.
+  imports and loads the module on its own first use, into its own copy of the
+  module state: a module first used on several workers runs its top-level side
+  effects once per worker.
 - Once loaded it behaves like an eager `use` (same bindings, same globals).
 - Native, JIT and compile lanes need the whole closure up front and still load
   `use lazy` eagerly.

@@ -185,8 +185,9 @@ An Opus review blocked the first version. Fixed in the seed:
   table. The worker runs the closure body under `ClosureOriginGuard`, so the
   closure's module owns the lookup. Before this, the copied
   `CURRENT_EXEC_MODULE` named `std.concurrent.thread`.
-- **Scope.** Both triggers are per importer. An unknown name loads only the
-  executing importer's own globs.
+- **Scope.** Both triggers start from the executing importer. An unknown name
+  forces only that importer's own globs and namespace imports, plus another
+  module's NAMED import of exactly that name (eager visibility).
 
 Probes, interpreter lane, base seed `-20261129-lazy.exe` against fixed seed
 `-20261129-lazy2.exe`:
@@ -208,10 +209,8 @@ Peak working set / peak commit, same session, fixture as above:
 | base | 16.8 MB / 45.3 MB | 192.5 MB / 230.2 MB | 16.6-16.9 MB / 45.3 MB |
 | fixed | 18.5 MB / 45.4 MB | 192.5 MB / 230.2 MB | 17.5-18.0 MB / 45.5 MB |
 
-Known cosmetic gap: the error location prefix for a lazy init failure takes
-the importer's call-site line with the module's file name, for example
-`lm_broken.spl:4:5` where eager prints `lm_broken.spl:3:5`. The message text
-is the real one.
+Location gap fixed in the second review round: the strict top-level loop now
+sets each item's span, so the error reads `lm_broken.spl:3:5`, like eager.
 
 ## Still open
 
@@ -239,17 +238,24 @@ is the real one.
   - A pending `use lazy m.*` is forced by any unresolved name used IN ITS
     OWN importer (not by other modules), so prefer named groups when zero
     cost matters.
-- **Fallback scope (changed in the review fix).** Both triggers are per
-  importing module (`current_importer_owner`), as in the pure-Simple
-  implementation and as eager LOADING is: a module's import is loaded only by
-  that module's own use. Visible behaviour change: with `x.spl` holding
-  `use lazy lm_helper.{lf}` and the entry only `use x.{xf}`, calling `lf()`
-  from the entry was `r=20` (the old thread-wide fallback loaded x's import)
-  and is now "function `lf` not found" until `x` itself uses `lf`. The eager
-  control (`use lm_helper.{lf}` in `x`) still gives `r=20`, because the seed's
-  function table is flat once a module is loaded.
-  Lazily imported names are not part of the importer's transitive export
-  surface.
+- **Fallback scope (second review round).** The first round made the miss
+  fallback strictly per importer, which broke bare calls after a namespace
+  import (`src/lib/nogc_async_mut/mcp/main_lazy.spl` does
+  `use lazy std...main_lazy_diag_tools`, then calls its functions by bare name)
+  and changed `cross.spl` (`lf()` via `x.spl`'s `use lazy lm_helper.{lf}`) from
+  `r=20` to not-found. Owner direction: match eager visibility until eager is
+  fixed. A miss now forces the importer's own named imports, then its own
+  namespace and glob imports, then another module's named import of exactly
+  that name. Another module's globs and namespaces are never forced, so a typo
+  still cannot initialize them.
+- **Failure scope (second review round).** Failures are recorded per module
+  by the evaluator (its own evaluation only), so an eager dependency of a lazy
+  module that fails is refused on its next load too, and a failing dependency
+  import fails the dependent module under a lazy load. An importer's use-list
+  error (private or unprovided name) is no longer stored: the loader caches
+  the module before those checks run.
+- **Workers.** An isolated worker loads into its own copy of the caches, so a
+  module first used on N workers runs its top-level side effects N times.
 - Test harness: running a second entry through `Runner::run_file_interpreted`
   on the same thread fails with "Cannot resolve module: X" when module `X` was
   written to disk AFTER the first run. The driver tests write every module

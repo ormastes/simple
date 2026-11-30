@@ -12,11 +12,13 @@
 //! - an assignment target `counter = 5`, `counter += 1`, `items[0] = 9`
 //!   (`node_exec::lazy_assign_target`)
 //!
-//! Two triggers, both scoped to the importer that is executing
-//! (`current_importer_owner`): binding-first (`force_lazy_import_bound_here`,
-//! before the ordinary lookup, when that importer has a lazy import binding
-//! the name) and miss-triggered (`force_lazy_import_for`, after every lookup
-//! failed: that importer's named imports, then its globs).
+//! Two triggers: binding-first (`force_lazy_import_bound_here`, before the
+//! ordinary lookup, when the executing importer (`current_importer_owner`) has
+//! a lazy import binding the name) and miss-triggered (`force_lazy_import_for`,
+//! after every lookup failed: that importer's named imports, then its
+//! namespace and glob imports, then another module's NAMED import of exactly
+//! that name -- the names an eager import would have made visible).
+//! Another module's globs and namespaces are never forced by a miss.
 //!
 //! At that point the module is loaded through the ordinary
 //! `load_and_merge_module` path, its definitions are merged into the caller's
@@ -36,17 +38,23 @@
 //!   names.
 //! - A module that fails to load (missing file, parse error, unprovided name,
 //!   failing top-level initializer) reports that error at first use, and the
-//!   SAME error at every later use of any name it binds; its half-finished
-//!   initialization is never re-run. An unused lazy import never fails,
-//!   because the file is never opened.
+//!   SAME error at every later use of any name it binds. A module whose own
+//!   evaluation failed (as the lazy target or as an eager dependency of one)
+//!   is refused with that error at every later load, so its half-finished
+//!   initialization never re-runs. An importer's use-list error (a private or
+//!   unprovided name) stays that importer's: the module is cached before the
+//!   checks run. An unused lazy import never fails, because the file is never
+//!   opened.
 //! - Each importer binds its own names at its own first use, so
-//!   `use lazy a.{make}` in X and `use lazy b.{make}` in Y stay distinct, and
-//!   a name only resolves through the lazy imports of the module that uses
-//!   it, as an eager import does. A frame-local definition wins.
+//!   `use lazy a.{make}` in X and `use lazy b.{make}` in Y stay distinct. A
+//!   frame-local definition wins.
 //! - Loading a module another importer already loaded publishes its LIVE
 //!   globals, never the export snapshot, so it cannot roll back state.
 //! - An isolated worker thread gets a copy of the table
 //!   (`InterpreterThreadState`), so a first use on the worker loads there.
+//!   The worker loads into its own copy of the caches: a module first used on
+//!   N isolated workers (and not yet on the spawner) runs its top-level side
+//!   effects once per worker.
 //! - Native/JIT/compile lanes still flatten (load) `use lazy` eagerly; only the
 //!   interpreter lane defers. See pipeline::module_loader::load_module_with_imports_deferring_lazy.
 //!
@@ -368,6 +376,23 @@ impl LazyInitGuard {
 impl Drop for LazyInitGuard {
     fn drop(&mut self) {
         LAZY_INIT_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// Suspends lazy-init strictness (e.g. for the `__init__.spl` sibling export
+/// preload, an isolated side evaluation whose result is discarded: it must not
+/// run top-level code or record failures). Restored on drop.
+pub(crate) struct LazyInitSuspend(u32);
+
+impl LazyInitSuspend {
+    pub(crate) fn enter() -> Self {
+        LazyInitSuspend(LAZY_INIT_DEPTH.with(|depth| depth.replace(0)))
+    }
+}
+
+impl Drop for LazyInitSuspend {
+    fn drop(&mut self) {
+        LAZY_INIT_DEPTH.with(|depth| depth.set(self.0));
     }
 }
 
