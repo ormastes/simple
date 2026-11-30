@@ -492,19 +492,31 @@ The RC.71 diagnostic passed two distinct shard bindings under one snapshot,
 missing-shard refusal, duplicate version refusal and rollback/expiry field
 checks. The same diagnostic stopped at a compiler interpreter error in the
 pure Ed25519 field operation before completing its signed execution cases.
-These results verify metadata projection only. Full graph activation still
-requires one receipt and pointer after all selected nodes prepare and pass
+These results verify metadata projection. The pure graph resolver also
+passed 17 RC.71 cases covering a diamond graph, conflict backtracking,
+cycles, exact-root pinning, prereleases, host conditions and deterministic
+selection. The installer still needs authenticated catalog integration and
+one graph receipt and pointer after all selected nodes prepare and pass
 the final policy checks.
+
+The unsigned snapshot exporter produces canonical objects and separate
+snapshot and shard signing requests. It rejects changes to the canonical
+denial content under an unchanged policy revision. Protected signing and
+durable publication compare-and-swap remain separate work. The export
+spec reached HIR completion under RC.71 and stopped in the interpreter
+with `cannot cast unknown to an integer` before any passing assertion.
 
 The native Windows client completed TLS to the pinned GitHub raw-content
 origin and refused the missing snapshot via `http_status_refused`. A fresh
 package store stayed inactive. The earlier stalled-peer test independently
 confirmed a TLS ClientHello and the 15-second timeout.
 
-The in-memory bounded GET owner caps response bodies at 3 MiB, including
-the current registry install download. GitHub lists the published Windows
-RC.71 bootstrap package at 281,339,578 bytes. It cannot use this download
-path. The release package flow requires a separately bounded raw artifact
+The in-memory bounded GET owner caps online response bodies at 3 MiB.
+Offline install shares the local 16 MiB compressed archive limit with pack
+and inspect. A native Windows preview activated a signed 4,209,088-byte
+offline archive and matched the installed binary payload hash. GitHub
+lists the published Windows RC.71 bootstrap package at 281,339,578 bytes.
+The release package flow requires a separately bounded raw artifact
 stream, incremental verification and staged extraction. Test with an
 artifact above the existing cap and verify the admitted size and digest
 before any activation. Keep document and signature limits independent
