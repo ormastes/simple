@@ -175,6 +175,23 @@ C
     expect_check 'new literal collision' 1 'runtime_bundle_duplicate_symbol_new=new_twin'
     cp "$root/native-original" "$native"
     cp "$root/ordinary-original" "$ordinary"
+    cat >>"$ordinary" <<'C'
+#define SPL_ATOMIC_INT_FETCH_OP(name, op) int name(int x) { return op(x); }
+SPL_ATOMIC_INT_FETCH_OP(rt_atomic_int_fetch_add, increment)
+int rt_atomic_int_swap(int x) { return x; }
+C
+    cat >>"$native" <<'C'
+#define RT_ATOMIC_INT_RMW(name, op, arg) int name(int arg) { return op(arg); }
+RT_ATOMIC_INT_RMW(rt_atomic_int_fetch_add, increment, value)
+RT_ATOMIC_INT_RMW(rt_atomic_int_swap, exchange, value)
+C
+    expect_check 'new atomic macro collisions' 1 'runtime_bundle_duplicate_symbols_new=2'
+    printf '%s	%s
+' \
+        rt_atomic_int_fetch_add runtime.c,runtime_native.c \
+        rt_atomic_int_swap runtime.c,runtime_native.c \
+        >>"$there/runtime_bundle_duplicate_symbols_baseline.txt"
+    expect_check 'baselined atomic macro collisions' 0 'runtime_bundle_duplicate_symbols_current=5'
     sed 's/var sources:/var missing_sources:/' "$root/compiler-original" >"$compile"
     expect_check 'missing roster while optional pushes remain' 1 'could not parse the ordinary sources array'
 )
@@ -239,6 +256,14 @@ sort -u -o "$NAMES_FILE" "$NAMES_FILE"
 # one-line stub bodies like `bool rt_simd_has_avx(void) { return false; }`
 # -- the exact shape of the regression this gate exists to catch.
 AWK_EXTRACT='
+    # These runtime macros use their first argument as the exported function name.
+    /^(SPL_ATOMIC_INT_FETCH_OP|RT_ATOMIC_INT_RMW)\([[:space:]]*rt_atomic_int_[A-Za-z0-9_]+[[:space:]]*,/ {
+        name = $0
+        sub(/^[A-Z_]+\([[:space:]]*/, "", name)
+        sub(/[[:space:]]*,.*/, "", name)
+        print name
+        next
+    }
     /^[A-Za-z_]/ && /\)[[:space:]]*\{/ {
         if ($0 ~ /^static[[:space:]]/) next
         if ($0 ~ /^(typedef|struct|enum|union)([[:space:]]|\{)/) next
