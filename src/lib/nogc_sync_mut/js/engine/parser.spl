@@ -45,7 +45,7 @@ pub fn js_parse_program_result(source: text) -> Result<[JsStatement], text>:
     if syntax_error != "":
         return Err(syntax_error)
     val ps = JsParseState(error: "")
-    val program = _js_parse_program_at(ps, 0, source)
+    val program = _js_parse_program_at(ps, 0, _js_parser_blank_comments(source))
     if ps.error != "":
         return Err(ps.error)
     Ok(program)
@@ -1152,6 +1152,51 @@ fn _js_parser_skip_literal_end(expr: text, i: i64) -> i64:
         return _js_parser_regex_literal_end(expr, i)
     -1
 
+# If expr[i] begins a `//` or `/* */` comment, return its last index (a `//`
+# comment ends before its newline; an unterminated one at the end); else -1.
+fn _js_parser_comment_end(expr: text, i: i64) -> i64:
+    val n = expr.byte_len()
+    if expr.byte_at(i) != 47 or i + 1 >= n:
+        return -1
+    val nxt = expr.byte_at(i + 1)
+    var j = i + 2
+    if nxt == 47:
+        while j < n and expr.byte_at(j) != 10:
+            j = j + 1
+        return j - 1
+    if nxt == 42:
+        while j + 1 < n and not (expr.byte_at(j) == 42 and expr.byte_at(j + 1) == 47):
+            j = j + 1
+        return if j + 1 < n: j + 1 else: n - 1
+    -1
+
+# `source` with every comment outside string, template and regex literals
+# replaced by one space, so the parser's delimiter matchers and statement
+# splitter never see comment text (`/* ) } */`).
+fn _js_parser_blank_comments(source: text) -> text:
+    val n = source.byte_len()
+    var out = ""
+    var seg_start = 0
+    var i = 0
+    while i < n:
+        val b = source.byte_at(i)
+        if b == 39 or b == 34:
+            i = _js_parser_string_end(source, i)
+        else:
+            val c_end = _js_parser_comment_end(source, i)
+            if c_end > i:
+                out = out + source.slice(seg_start, i) + " "
+                i = c_end
+                seg_start = c_end + 1
+            else:
+                val lit_end = _js_parser_skip_literal_end(source, i)
+                if lit_end > i:
+                    i = lit_end
+        i = i + 1
+    if seg_start == 0:
+        return source
+    out + source.slice(seg_start, n)
+
 fn _js_parser_find_ternary_question(expr: text) -> i64:
     val n = expr.byte_len()
     var depth = 0
@@ -1698,7 +1743,7 @@ fn _js_parser_matching_paren(expr: text, start: i64) -> i64:
             elif b == quote:
                 quote = 0
         else:
-            val re_end = if b == 47: _js_parser_regex_literal_end(expr, i) else: -1
+            val re_end = _js_parser_skip_literal_end(expr, i)
             if re_end > i:
                 i = re_end
             elif b == 39 or b == 34:
@@ -1725,7 +1770,7 @@ fn _js_parser_matching_bracket(expr: text, start: i64) -> i64:
             elif b == quote:
                 quote = 0
         else:
-            val re_end = if b == 47: _js_parser_regex_literal_end(expr, i) else: -1
+            val re_end = _js_parser_skip_literal_end(expr, i)
             if re_end > i:
                 i = re_end
             elif b == 39 or b == 34:
@@ -1752,7 +1797,7 @@ fn _js_parser_matching_brace(expr: text, start: i64) -> i64:
             elif b == quote:
                 quote = 0
         else:
-            val re_end = if b == 47: _js_parser_regex_literal_end(expr, i) else: -1
+            val re_end = _js_parser_skip_literal_end(expr, i)
             if re_end > i:
                 i = re_end
             elif b == 39 or b == 34:
