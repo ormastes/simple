@@ -173,3 +173,22 @@ of a comparison use the same font at the same size.
 - Pixel oracles: `engine2d_vulkan_text_upload_damage_parity_spec`,
   `engine2d_vulkan_lcd_text_surface_edge_parity_spec` (test/02_integration/gpu)
   compare vulkan against cpu_simd for the whole surface at odd widths.
+
+## Hosted GUI content follows the compositor backend (2026-11-30)
+
+- `HostCompositor._taskbar_render_input` renders GUI-session windows with
+  `gui_session_content_frame_selected(.., executor.selected_backend())`, which is
+  `SIMPLE_GUI_BACKEND` (unset ⇒ `software`). `""`/`auto`/CPU names stay on CPU.
+  Per-window receipts are in `HostCompositor.gui_content_last_frames`. A GPU
+  failure re-renders on CPU with `gpu_fallback_reason` set and logs
+  `[hosted-wm] gui-content-gpu-fallback` once per reason. Spec:
+  `test/03_system/gui/gui_content_consumer_backend_spec.spl`.
+- Trap: do not test the fallback with a `metal`-selected executor on Linux. The
+  parent Draw IR is rejected (`shared-metal-parent-required`) and retried
+  through the direct path with `auto`, which overwrites the receipt. Use an
+  unknown backend name instead.
+- Trap: the first Vulkan frame of a process can be `cpu_mirror`. The consumer
+  path then records one `unproven-readback:cpu_mirror` CPU fallback, so specs
+  warm up first.
+- The SimpleOS `Compositor` and `DesktopShell` GUI paths are still CPU-only.
+  GPU backends are refused in-guest (`engine2d_baremetal_hardware_refusal`).

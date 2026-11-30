@@ -56,6 +56,15 @@ Files: `src/lib/gc_async_mut/ui/gui_content_renderer.spl`,
     and the host-GPU lane renders the parent composition on the host. Offloading
     guest GUI content needs the host-GPU protocol to carry child GUI content.
     That is not done, and it is not verified on a real board.
+  - `gui_content_last_frames` keeps each GUI window's full receipt, pixels
+    included, until the next render. That is on the CPU default path too. Slim it
+    to a pixel-free receipt.
+  - A `SIMPLE_GUI_BACKEND=vulkan` process logs one
+    `unproven-readback:cpu_mirror` CPU fallback on its first GUI frame (the
+    cold-frame item below).
+  - The timings above are single samples on the Rust seed (64143176 bytes,
+    2026-11-30 17:21). Re-measure p50 on a self-hosted build after session reuse
+    lands.
 
 ## 2. Metal offload prep: seam audit
 
