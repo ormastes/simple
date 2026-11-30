@@ -34,6 +34,16 @@ stopped only its own process after this bounded observation; exit 1, no help,
 manual, capture, or maintenance verdict. This is a startup-path defect, not a
 measured installer result or an SSpec assertion failure.
 
+CLI dispatch now handles standalone docgen help and argument errors through a
+shared module before loading the generator. Direct docgen uses the same
+policy. Mixed help arguments return 2, preserving the existing validation
+contract. The rc.71 direct-script diagnostic
+`test/diagnostic/spipe_docgen_early_help_probe.spl` exited 0, printed the usage
+line, and checked missing arguments, both standalone flags, mixed help, and
+ordinary generation arguments. Rebuilding the CLI remains necessary to time
+the normal `simple spipe-docgen --help` entrypoint. Manual generation and
+maintenance still need execution evidence.
+
 ## Fresh inventory still times out before assertions
 
 A subsequent diagnostic used the documented current-source refresh route,
