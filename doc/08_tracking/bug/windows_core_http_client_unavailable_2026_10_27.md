@@ -72,3 +72,16 @@ regression: PASS on this host. Still open: DevHub text/binary/SigV4
 acceptance on a redeployed Windows native runtime archive (SigV4 needs
 live AWS credentials — not runnable in this lane). Subprocess curl
 workaround fixture and tags stay.
+
+## Configured core-C Windows loopback, 2026-11-30
+
+The native Winsock loopback fixture passed on protected source
+6082a5d4e8d87c407a2852a1a171baab82411df4 with the pinned
+llvm-mingw-20260922-ucrt-x86_64 compiler. The fixture included the
+production WinHTTP provider and linked the other 43 configured core-C
+objects without an unresolved-symbol override. It exited 0 and emitted
+the WinHTTP loopback PASS marker. Executable SHA-256
+54bad50bef2f5febad879fc7388dede19519805006b72b2b67de5fbf8d934ff2.
+
+DevHub text, binary, and SigV4 acceptance with a redeployed native
+runtime remains pending.
