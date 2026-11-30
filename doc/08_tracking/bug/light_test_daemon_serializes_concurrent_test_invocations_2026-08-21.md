@@ -190,3 +190,8 @@ Still open, and not closable from this lane:
   a pre-bypass client.
 
 Status: **open**, unchanged. No source change in this lane.
+
+Evidence note for the update above: the "cannot recur" claim comes from reading the source, not from a concurrent run.
+The pinning spec was re-run on this lane:
+`SIMPLE_LIB=<worktree>/src C:/dev/keep/seeds/simple-local-20261127l.exe test test/01_unit/app/test_runner_new/daemon_backlog_bypass_spec.spl --mode=interpreter`
+gave `Results: 13 total, 13 passed, 0 failed`.
