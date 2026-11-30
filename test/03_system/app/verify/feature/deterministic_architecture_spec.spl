@@ -11,16 +11,32 @@ use compiler.blocks.session_catalog.{SessionCatalogBuilder, DomainRegionSpec}
 use compiler.mdsoc.types.layer_def.{LayerDef}
 use compiler.mdsoc.types.layer_direction.{LayerDirection}
 use compiler.mdsoc.layer_checker.{LayerChecker}
-use compiler.mdsoc.strict_coverage.{StrictDependencyEdge, EdgeOrigin, StrictManagedScopePolicy, check_strict_managed_scope}
+use compiler.mdsoc.strict_coverage.{
+    StrictDependencyEdge, EdgeOrigin, StrictManagedScopePolicy, BaselineRatchetRequest,
+    check_strict_managed_scope, check_baseline_ratchet
+}
 use compiler.common.assurance.formal_status.{FormalStatus}
 use compiler.common.assurance.scoped_verification.{TrustedAdmissionPolicyV1, qualify_scoped_receipt}
 use compiler.common.extension_sdk.provider_manifest.{
     PackageIdentityV1, LoweringRegistrationEntry, GeneratedLoweringTable, ProviderManifestV1
 }
 use compiler.common.extension_sdk.target_preflight.{
-    RequirementSeverity, DomainOperationUse, preflight_v2_target_requirements
+    RequirementSeverity, DomainOperationUse, PreclosedInventoryRequest, CapacityProbeRequest,
+    preflight_v2_target_requirements, preflight_preclosed_source_inventory, preflight_capacity_probe_fail_closed
 }
-use compiler.common.verification_cost.{AnalysisProfile, select_cost_classes_for_profile}
+use compiler.common.verification_cost.{
+    AnalysisProfile, WorkerCalibrationInput,
+    select_cost_classes_for_profile, calibrate_worker_memory_budget
+}
+use compiler.semantics.lint.deterministic_ai_rules.{DetBatchRequest, run_deterministic_ai_rules_batch}
+use compiler.tools.lint.main.{Linter, lint_cli_source}
+use compiler.tools.lint._LintMain.rule_cost_tier.{
+    lint_apply_fast_profile, lint_reset_invocation_counts_v1, lint_rule_invocation_count_v1
+}
+use std.common.verification.cache_equivalence.{
+    PathCanonicalRequest, CacheEquivalenceInput, CacheEvictionCheck,
+    canonicalize_cache_path_key, check_frontend_cache_equivalence, evaluate_cache_eviction_guard
+}
 use std.common.verification.verify_dsl_parser.{parse_verify_region}
 use std.common.verification.runtime_invariants.{
     InvariantRuntimeProfile, MonitorBaselineReceiptV1, MutationKind, MutationEventV1,
@@ -122,3 +138,61 @@ theorem id_thm(n: Nat): n + 0 == n
         expect(verify_option_error(["--affected", "--risk", "auto", "--model", "build.runner", "--backend", "tla"])).to_equal("")
         expect(verify_option_error(["drift"])).to_equal("")
         expect(verify_option_error(["counterexamples"])).to_equal("")
+
+    it "verifies 2026-11-30 follow-up prevention clusters (DET011-012, TLA+ crash/reclaim, cache equivalence, calibration, preflight & ratchet)":
+        step("C1 DOD batch runner detects DET011-012 & extended rules in DefaultLint while skipping all 12 rules in NormalBuild")
+        val c1_src = "MY_RAW_CONST = 1\npub use os.smf.provider_loader\nprocess_kill(daemon_pid)\nfile_delete(lock_file)\nval xs_ok = arr.push(opt.?)\nif headroom == 0:\n    return true\nval g = doc_bottom_y\n"
+        val batch = run_deterministic_ai_rules_batch(DetBatchRequest(
+            path: "src/compiler/80.driver/sample.spl",
+            content: c1_src,
+            rule_names: [
+                "det_quadratic_or_full_scan",
+                "det_fail_open_gate_or_orphan_check",
+                "det_option_scalar_or_utf8_mismatch",
+                "det_unchecked_daemon_kill_or_session_drop",
+                "det_bare_global_or_unbraced_reexport"
+            ]
+        ))
+        expect(batch.len()).to_be_greater_than(4)
+
+        lint_reset_invocation_counts_v1()
+        var fast_linter = Linter.new(false)
+        lint_apply_fast_profile(fast_linter.config)
+        lint_cli_source(fast_linter, "src/app/play/daemon.spl", "process_kill(pid)\nfile_delete(lock_path)\n")
+        expect(lint_rule_invocation_count_v1("det_unchecked_daemon_kill_or_session_drop")).to_equal(0)
+        expect(lint_rule_invocation_count_v1("det_bare_global_or_unbraced_reexport")).to_equal(0)
+
+        step("C2 TLA+ models, cache equivalence, session eviction guard, and worker calibration enforce safety")
+        expect(file_read("spec/tla/BuildRunnerProd.tla")).to_contain("MonotonicBatchPass")
+        expect(file_read("spec/tla/BuildRunnerProd.tla")).to_contain("NoEvictActiveSessionEntries")
+        expect(file_read("spec/tla/FileLockProtocol.tla")).to_contain("ReclaimGuardSafety")
+
+        val p_can = canonicalize_cache_path_key(PathCanonicalRequest(raw_path: "C:\\Work\\./sub\\..\\mod.spl", is_windows: true))
+        expect(p_can.canonical_path).to_equal("c:/work/mod.spl")
+        val eq_bad = check_frontend_cache_equivalence(CacheEquivalenceInput("lib.common.types", ["ByteSize"], [], 1, 0))
+        expect(eq_bad.equivalent).to_equal(false)
+        expect(eq_bad.code).to_equal("E-CACHE-002")
+        val ev_bad = evaluate_cache_eviction_guard(CacheEvictionCheck("sess-9", "sess-9", "hir:mod"))
+        expect(ev_bad.allow_evict).to_equal(false)
+        expect(ev_bad.code).to_equal("E-CACHE-003")
+        val mem_bad = calibrate_worker_memory_budget(WorkerCalibrationInput(20000, 62000, 61440, 8))
+        expect(mem_bad.admitted).to_equal(false)
+        expect(mem_bad.code).to_equal("E-MEM-001")
+
+        step("C3 preclosed inventory (E-INV-001), fail-closed capacity probe (E-CAP-001), and baseline ratchet (ARCH-RATCHET-001)")
+        val inv_rep = preflight_preclosed_source_inventory(PreclosedInventoryRequest(
+            required_modules: ["os.smf.provider_loader"],
+            inventory_modules: ["app.cli.main"],
+            producer_label: "stage3-a",
+            source_span: "src/app/cli/bootstrap_driver_provider_client_v1.spl:1"
+        ))
+        expect(inv_rep.admitted).to_equal(false)
+        expect(inv_rep.diagnostics[0].code).to_equal("E-INV-001")
+
+        val cap_rep = preflight_capacity_probe_fail_closed(CapacityProbeRequest("disk_headroom", 0, 1024, "src/lib/nogc_sync_mut/io/disk_admission.spl:10"))
+        expect(cap_rep.admitted).to_equal(false)
+        expect(cap_rep.diagnostics[0].code).to_equal("E-CAP-001")
+
+        val ratch_rep = check_baseline_ratchet(BaselineRatchetRequest("no_direct_rt", 10, 12, "src/lib/nogc_sync_mut"))
+        expect(ratch_rep.status.is_green()).to_equal(false)
+        expect(ratch_rep.violations[0].rule_id).to_equal("ARCH-RATCHET-001")
