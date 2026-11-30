@@ -1,0 +1,166 @@
+# Deterministic shared-library search for dynamic backend plugins.
+#
+# Resolves exact-named backend plugin shared libraries without directory globbing:
+#   1. `SIMPLE_BACKEND_PLUGIN_PATH` (explicit search directories)
+#   2. `<exe_dir>/lib` and `<exe_dir>/../lib/simple/backends/<triple>`
+#   3. `~/.simple/backends/<semver>/<triple>`
+#
+# Returns `PluginSearchError.InvalidName` on empty or path-traversal names and
+# `PluginSearchError.NotFound` when no exact file exists.
+
+use std.io_runtime.{env_get_opt, file_exists}
+
+enum PluginSearchError:
+    InvalidName(detail: text)
+    NotFound(detail: text)
+
+impl PluginSearchError:
+    fn code() -> text:
+        match self:
+            case InvalidName(_): "BACKEND_PLUGIN_INVALID_NAME"
+            case NotFound(_): "BACKEND_PLUGIN_NOT_FOUND"
+
+    fn diagnostic() -> text:
+        match self:
+            case InvalidName(detail): detail
+            case NotFound(detail): detail
+
+fn _is_safe_segment(s: text) -> bool:
+    if s == "":
+        return false
+    if s.contains("/") or s.contains("\\") or s.contains(".."):
+        return false
+    if s.contains("*") or s.contains("?") or s.contains(" "):
+        return false
+    true
+
+fn _join_path(dir: text, child: text) -> text:
+    if dir == "":
+        return child
+    if dir.ends_with("/") or dir.ends_with("\\"):
+        return dir + child
+    dir + "/" + child
+
+fn _split_search_path_list(raw: text) -> [text]:
+    var out: [text] = []
+    if raw == "":
+        return out
+    var start = 0
+    var i = 0
+    val n = raw.byte_len()
+    while i < n:
+        val b = raw.byte_at(i)
+        var is_sep = false
+        if b == 59:
+            # ';' is always a list separator
+            is_sep = true
+        elif b == 58:
+            # ':' separates POSIX entries, but skip Windows drive letter (e.g. C:\ or C:/)
+            val is_drive = ((i - start) == 1 and i + 1 < n and
+                (raw.byte_at(i + 1) == 92 or raw.byte_at(i + 1) == 47))
+            if not is_drive:
+                is_sep = true
+        if is_sep:
+            val trimmed = raw.slice(start, i).trim()
+            if trimmed != "":
+                out.push(trimmed)
+            start = i + 1
+        i = i + 1
+    val tail = raw.slice(start, n).trim()
+    if tail != "":
+        out.push(tail)
+    out
+
+# reason: host_os_name is a canonical platform identifier ("windows", "darwin", "linux", ...)
+@allow(primitive_api)
+pub fn backend_plugin_ext_for_host_v1(host_os_name: text) -> text:
+    val lower = host_os_name.trim().to_lower()
+    if lower == "darwin" or lower == "macos" or lower.contains("darwin"):
+        return "dylib"
+    if lower == "windows" or lower.starts_with("win") or lower.contains("windows"):
+        return "dll"
+    "so"
+
+# reason: returns exact candidate shared library filenames for a backend and target triple (no globs)
+@allow(primitive_api)
+pub fn backend_plugin_candidate_filenames_v1(
+    name: text,
+    triple: text,
+    host_os_name: text,
+    prefer_debug: bool
+) -> [text]:
+    val ext = backend_plugin_ext_for_host_v1(host_os_name)
+    val rel_names = [
+        "libbackend_" + name + "-" + triple + "-v1." + ext,
+        "backend_" + name + "-" + triple + "-v1." + ext,
+        "libbackend_" + name + "-v1." + ext,
+        "backend_" + name + "-v1." + ext,
+        "libbackend_" + name + "." + ext,
+        "backend_" + name + "." + ext
+    ]
+    val dbg_names = [
+        "libbackend_" + name + "-" + triple + "-v1-debug." + ext,
+        "backend_" + name + "-" + triple + "-v1-debug." + ext
+    ]
+    var out: [text] = []
+    if prefer_debug:
+        for d in dbg_names:
+            out.push(d)
+        for r in rel_names:
+            out.push(r)
+    else:
+        for r in rel_names:
+            out.push(r)
+        for d in dbg_names:
+            out.push(d)
+    out
+
+# reason: searches sanctioned plugin directories in deterministic precedence order without globbing
+@allow(primitive_api)
+pub fn resolve_backend_plugin_path_v1(
+    name: text,
+    triple: text,
+    host_os_name: text,
+    exe_dir: text = "",
+    semver: text = "1.0.0-rc.1",
+    prefer_debug: bool = false
+) -> Result<text, PluginSearchError>:
+    val clean_name = name.trim()
+    val clean_triple = triple.trim()
+    if not _is_safe_segment(clean_name):
+        return Err(PluginSearchError.InvalidName(
+            "invalid backend plugin name: '" + name + "'"))
+    if not _is_safe_segment(clean_triple):
+        return Err(PluginSearchError.InvalidName(
+            "invalid target triple for backend plugin search: '" + triple + "'"))
+
+    var search_dirs: [text] = []
+    val env_dirs_raw = env_get_opt("SIMPLE_BACKEND_PLUGIN_PATH") ?? ""
+    for ed in _split_search_path_list(env_dirs_raw):
+        search_dirs.push(ed)
+
+    if exe_dir.trim() != "":
+        val clean_exe = exe_dir.trim()
+        search_dirs.push(_join_path(clean_exe, "lib"))
+        search_dirs.push(_join_path(clean_exe, "../lib/simple/backends/" + clean_triple))
+        search_dirs.push(clean_exe)
+
+    val home_dir = env_get_opt("HOME") ?? (env_get_opt("USERPROFILE") ?? "")
+    val clean_ver = if semver.trim() == "": "1.0.0-rc.1" else: semver.trim()
+    if home_dir != "" and _is_safe_segment(clean_ver):
+        search_dirs.push(_join_path(home_dir, ".simple/backends/" + clean_ver + "/" + clean_triple))
+
+    val candidates = backend_plugin_candidate_filenames_v1(
+        clean_name, clean_triple, host_os_name, prefer_debug)
+    for dir in search_dirs:
+        for fname in candidates:
+            val full_path = _join_path(dir, fname)
+            if file_exists(full_path):
+                return Ok(full_path)
+
+    Err(PluginSearchError.NotFound(
+        "backend plugin '" + clean_name + "' not found for target '" + clean_triple + "'"))
+
+export PluginSearchError
+export backend_plugin_ext_for_host_v1, backend_plugin_candidate_filenames_v1
+export resolve_backend_plugin_path_v1
