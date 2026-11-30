@@ -1,0 +1,79 @@
+# No publication capability: validate only existing local files, explicitly.
+use app.pkg.archive.{package_buffered_archive_limits}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.publish_preflight.{PackagePublishPreflight, validate_package_publish_preflight}
+use app.pkg.release_sidecar.{PACKAGE_RELEASE_SIDECAR_MAX_BYTES}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
+use std.log.{error}
+
+pub struct PackagePublishArguments:
+    archive: text
+    sidecar: text
+    identity: PackageDescriptorIdentity
+
+pub fn parse_package_publish_arguments(args: [text]) -> Result<PackagePublishArguments, text>:
+    var dry_run = false
+    var values: Dict<text, text> = {}
+    for arg in args:
+        if arg == "--dry-run":
+            if dry_run: return Err("Duplicate publish option: --dry-run")
+            dry_run = true
+            continue
+        val equals = arg.index_of("=") ?? -1
+        if equals < 3 or equals + 1 >= arg.byte_len():
+            return Err("Publish options require --name=value")
+        val key = arg.substring(0, equals)
+        if not ["--archive", "--sidecar", "--registry", "--package", "--version", "--kind"].contains(key) or values.contains_key(key):
+            return Err("Unknown or duplicate publish option: " + key)
+        values[key] = arg.substring(equals + 1)
+    if not dry_run:
+        return Err("Publication/submission is not implemented; specify --dry-run for local validation")
+    for key in ["--archive", "--sidecar", "--registry", "--package", "--version", "--kind"]:
+        if not values.contains_key(key): return Err("Missing publish option: " + key)
+    Ok(PackagePublishArguments(archive: values["--archive"], sidecar: values["--sidecar"],
+        identity: PackageDescriptorIdentity(registry: values["--registry"], name: values["--package"],
+            version: values["--version"], kind: values["--kind"])))
+
+pub fn preflight_local_package_publication(options: PackagePublishArguments) -> Result<PackagePublishPreflight, text>:
+    val limits = package_buffered_archive_limits()
+    val archive = file_read_regular_no_follow_bounded_bytes(options.archive, limits.compressed_bytes)?
+    val sidecar = file_read_regular_no_follow_bounded_bytes(options.sidecar, PACKAGE_RELEASE_SIDECAR_MAX_BYTES)?
+    validate_package_publish_preflight(archive, sidecar, options.identity, limits)
+
+fn _publication_report(report: PackagePublishPreflight, as_json: bool) -> text:
+    val identity = report.selection.identity
+    val artifact = report.selection.artifact
+    if as_json:
+        return json_value_serialize(json_value_object_from([("status", JsonValue.Str("validated")),
+            ("readiness", JsonValue.Str("local_only_not_submitted_or_admitted")), ("dry_run", JsonValue.Bool(true)),
+            ("registry", JsonValue.Str(identity.registry)), ("package", JsonValue.Str(identity.name)),
+            ("version", JsonValue.Str(identity.version)), ("kind", JsonValue.Str(identity.kind)),
+            ("archive_sha256", JsonValue.Str(artifact.sha256)), ("archive_length", JsonValue.Int(artifact.length)),
+            ("sidecar_sha256", JsonValue.Str(report.selection.sidecar_sha256)), ("sidecar_length", JsonValue.Int(report.sidecar_length)),
+            ("host", JsonValue.Str(artifact.variant.host)), ("role", JsonValue.Str(artifact.variant.role)),
+            ("profile", JsonValue.Str(artifact.variant.profile)), ("members", JsonValue.Int(report.members)),
+            ("dependencies", JsonValue.Int(report.dependencies))]))
+    sdn_encode_canonical(SdnValue.Dict({"status": SdnValue.String("validated"),
+        "readiness": SdnValue.String("local_only_not_submitted_or_admitted"), "dry_run": SdnValue.Bool(true),
+        "registry": SdnValue.String(identity.registry), "package": SdnValue.String(identity.name),
+        "version": SdnValue.String(identity.version), "kind": SdnValue.String(identity.kind),
+        "archive_sha256": SdnValue.String(artifact.sha256), "archive_length": SdnValue.Int(artifact.length),
+        "sidecar_sha256": SdnValue.String(report.selection.sidecar_sha256), "sidecar_length": SdnValue.Int(report.sidecar_length),
+        "host": SdnValue.String(artifact.variant.host), "role": SdnValue.String(artifact.variant.role),
+        "profile": SdnValue.String(artifact.variant.profile), "members": SdnValue.Int(report.members),
+        "dependencies": SdnValue.Int(report.dependencies)}))
+
+pub fn run_package_publish_command(args: [text], as_json: bool) -> i64:
+    val outcome = match parse_package_publish_arguments(args):
+        case Ok(options): preflight_local_package_publication(options)
+        case Err(reason): Err(reason)
+    match outcome:
+        case Err(reason):
+            error("pkg", "pkg publish: " + reason)
+            1
+        case Ok(report):
+            print _publication_report(report, as_json)
+            0

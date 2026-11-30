@@ -187,6 +187,28 @@ Use admitted candidate receipts for support and availability claims. The
 [release and registry implementation plan](../../../03_plan/agent_tasks/simple_registry_package_distribution.md)
 tracks the candidate-to-promotion cutover and platform verification.
 
+## Local publication preflight
+
+Validate an already-built archive and its canonical release sidecar before a
+future submission. Supply the intended identity explicitly:
+
+```bash
+simple pkg publish --dry-run --archive=greeting.spk --sidecar=greeting-release.sdn --registry=simple.fixture --package=@fixture/greeting --version=1.2.3 --kind=library
+```
+
+The command reads bounded regular files without following the final symlink. It
+checks exact archive length/SHA-256, descriptor identity and variant, payload
+integrity, safe archive paths, and agreement of embedded/sidecar dependencies.
+SDN output reports `status: validated` and readiness
+`local_only_not_submitted_or_admitted`; `--json` requests JSON output. The local
+buffered limits still apply. Cross-target archives can be checked on the publisher
+host without claiming runtime qualification for that target.
+
+This operation does not rebuild, write a receipt, contact a registry, authenticate
+a publisher, or admit a release. Locally computed digests establish consistency,
+not trust. Publication without `--dry-run` is refused until real submission and
+admission are implemented. Retain the exact validated files for that later step.
+
 ## Troubleshooting
 
 | Symptom | Check |
