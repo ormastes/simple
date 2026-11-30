@@ -642,6 +642,18 @@ GitHub reads. The owner review admitted the namespace through registry PR
 [#4](https://github.com/ormastes/simple_registry/pull/4). Release admission
 and live signed publishing remain separate steps.
 
+## Release product inventory evidence
+
+The Windows native `release products` entrypoint built from `c5c62f6d79e`
+(SHA-256 `e957035182a849308a2020024e4dac2968d7ee264146cfc79ff2ade32f21ccd3`) projected the 11 inventory records from the checkout in
+both SDN and JSON. The compiler projected the existing version. SPipe retained
+its independent version source, and an absent root returned a structured
+rejection with a nonzero exit. The entrypoint performs no release mutations.
+This was the focused executable with the normal release argument vector.
+The full release executable hit an independent convergence-command MIR error
+on the available producer. Inventory validation projects requirements only;
+compiler and tool availability still depends on admitted receipts.
+
 ## Rollout and bounded verification
 
 1. Local controlled registry: real verified package install and pure algorithms.
