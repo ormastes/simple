@@ -1,0 +1,54 @@
+use compiler.hir.hir_types.{SymbolId}
+use compiler.common.diagnostics.span.{Span}
+use compiler.mir.mir_types.{MirType, MirSignature, LocalId}
+use compiler.mir.mir_instruction_support.{BlockId, MirTerminator, AggregateKind, mir_operand_const_int, mir_operand_copy}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_graph.{MirInst, MirBlock, MirFunction}
+use compiler.mir.mir_json.{serialize_mir_function, serialize_mir_block}
+
+# Operand lists are joined once (linear) rather than re-copied per element.
+# A 20 KB `[u8]` literal (Vulkan SPIR-V blob) used to allocate ~10 GB here.
+
+fn block_of(kind: MirInstKind) -> MirBlock:
+    MirBlock(id: BlockId(id: 0), label: nil,
+        instructions: [MirInst(kind: kind, span: nil)], terminator: MirTerminator.Ret(nil))
+
+fn aggregate_block(count: i64) -> text:
+    var operands = []
+    for index in 0..count:
+        operands = operands.push(mir_operand_const_int(7))
+    serialize_mir_block(block_of(MirInstKind.Aggregate(LocalId(id: 1),
+        AggregateKind.Array(MirType.i64()), operands)))
+
+fn operand_json_of_single() -> text:
+    val one = aggregate_block(1)
+    val start = one.find("\"operands\":[") + 12
+    val stop = one.rfind("]}}")
+    one.substring(start, stop)
+
+pub fn empty_aggregate_bytes_match() -> bool:
+    aggregate_block(0).contains("\"operands\":[]}")
+
+pub fn large_aggregate_bytes_match() -> bool:
+    val single = operand_json_of_single()
+    var parts: [text] = []
+    for index in 0..4096:
+        parts = parts.push(single)
+    val one = aggregate_block(1)
+    val head = one.substring(0, one.find("\"operands\":[") + 12)
+    val tail = one.substring(one.rfind("]}}"))
+    aggregate_block(4096) == head + parts.join(",") + tail
+
+pub fn call_args_bytes_match() -> bool:
+    val callee = mir_operand_copy(LocalId(id: 9))
+    val two = serialize_mir_block(block_of(MirInstKind.Call(Some(LocalId(id: 2)), callee,
+        [mir_operand_const_int(1), mir_operand_const_int(2)])))
+    val zero = serialize_mir_block(block_of(MirInstKind.Call(nil, callee, [])))
+    two.contains("\"args\":[") and two.contains("},{") and zero.contains("\"args\":[]}")
+
+pub fn signature_params_bytes_match() -> bool:
+    val func = MirFunction(symbol: SymbolId(id: 7), name: "sig",
+        signature: MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(),
+            is_variadic: false, params_known: true),
+        locals: [], blocks: [], entry_block: BlockId(id: 0), span: Span.empty())
+    serialize_mir_function(func) == "{\"symbol\":7,\"name\":\"sig\",\"signature\":{\"params\":[\"I64\",\"I64\"],\"return_type\":\"I64\",\"is_variadic\":false,\"params_known\":true},\"locals\":[],\"blocks\":[],\"entry_block\":0}"
