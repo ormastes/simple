@@ -128,6 +128,11 @@ impl JsInterpreter:
                 val global_lookup = self.lookup_global_value(name)
                 if val Some(v) = global_lookup:
                     return self._nest_out(Ok(v), 2)
+                # Array/Object/Function calls dispatch by name at call sites;
+                # read as a value (`var C = Array`, `typeof Object`) each is a
+                # named function, so `x instanceof C` answers by its name.
+                if name == "Array" or name == "Object" or name == "Function":
+                    return self._nest_out(Ok(self._js_builtin_ctor(name)), 2)
                 if not self.node_compat_enabled and (name == "require" or name == "process" or name == "Buffer"):
                     return self._nest_out(Err(js_script_error("ReferenceError: {name} is not defined")), 2)
                 self.logger.warn("ReferenceError: {name} is not defined")
@@ -166,19 +171,40 @@ impl JsInterpreter:
                 return self._nest_out(self.eval_delete(del_expr, env), 2)
             JsExpression.InstanceOf(left, right):
                 val lv = self.eval_expression(left, env)?
+                if self.control_thrown:
+                    return self._nest_out(Ok(JsValue.Undefined), 2)
                 val rv = self.eval_expression(right, env)?
+                if self.control_thrown:
+                    return self._nest_out(Ok(JsValue.Undefined), 2)
+                if not self._js_instanceof_rhs_ok(rv, right):
+                    self.thrown_value = JsValue.String(v: "TypeError: Right-hand side of 'instanceof' is not callable")
+                    self.control_thrown = true
+                    return self._nest_out(Ok(JsValue.Undefined), 2)
                 return self._nest_out(Ok(JsValue.Boolean(v: self._js_instance_of(lv, rv, right))), 2)
             JsExpression.InExpr(left, right):
                 val key = self.eval_expression(left, env)?
+                if self.control_thrown:
+                    return self._nest_out(Ok(JsValue.Undefined), 2)
                 val obj = self.eval_expression(right, env)?
+                if self.control_thrown:
+                    return self._nest_out(Ok(JsValue.Undefined), 2)
                 val key_str = js_to_string(key)
                 match obj:
                     JsValue.Object(id):
                         return self._nest_out(Ok(JsValue.Boolean(v: self._js_has_property(id, key_str))), 2)
                     JsValue.Array(id):
                         return self._nest_out(Ok(JsValue.Boolean(v: self._js_has_property(id, key_str))), 2)
+                    JsValue.Function(id):
+                        # `length` and `name` are own properties of every
+                        # function; others live in the same store `fn.x = 1`
+                        # writes (keyed by the function id).
+                        if key_str == "length" or key_str == "name":
+                            return self._nest_out(Ok(JsValue.Boolean(v: true)), 2)
+                        return self._nest_out(Ok(JsValue.Boolean(v: self._js_has_property(id, key_str))), 2)
                     _:
-                        return self._nest_out(Ok(JsValue.Boolean(v: false)), 2)
+                        self.thrown_value = JsValue.String(v: "TypeError: Cannot use 'in' operator to search for '" + key_str + "' in " + js_to_string(obj))
+                        self.control_thrown = true
+                        return self._nest_out(Ok(JsValue.Undefined), 2)
             JsExpression.NewExpr(callee, args):
                 return self._nest_out(self.eval_new(callee, args, env), 2)
             JsExpression.ComputedMember(object, property):
@@ -226,6 +252,36 @@ impl JsInterpreter:
     # functions, Error types, Promise, RegExp, Date, Map ...) carry no
     # prototype link in this engine, so they keep the old answer: true for
     # any object.
+    # The right-hand side of `instanceof` must be callable, else TypeError
+    # (`x instanceof 1`, `null`, `{}`). Compromise kept for this engine's
+    # gaps: the Promise global is a host object, and a builtin name this
+    # engine leaves undefined (`Date`, `Map`, the Error family ...) still
+    # answers by name instead of throwing.
+    me _js_instanceof_rhs_ok(ctor: JsValue, ctor_expr: JsExpression) -> bool:
+        match ctor:
+            JsValue.Function(_): return true
+            JsValue.Object(id): return id >= 0 and id == self.host_promise_id
+            JsValue.Undefined:
+                match ctor_expr:
+                    JsExpression.Identifier(n):
+                        # A bare JsInterpreter (no runtime globals) leaves
+                        # the Error family, Promise and RegExp undefined too.
+                        return (n == "Date" or n == "Map" or n == "Set" or n == "WeakMap"
+                            or n == "WeakSet" or n == "Symbol" or n == "Promise"
+                            or n == "RegExp" or n.ends_with("Error"))
+                    _: return false
+            _: return false
+
+    # The `Array` / `Object` / `Function` globals as named function values
+    # (created on first read). Calls to them dispatch by name at call sites;
+    # the value serves `var C = Array`, `typeof Object` and `.constructor`.
+    me _js_builtin_ctor(name: text) -> JsValue:
+        if val Some(v) = self.lookup_global_value(name):
+            return v
+        val builtin_fn = JsValue.Function(id: self._register_native(name, -1))
+        self.define_global_value(name, builtin_fn)
+        builtin_fn
+
     me _js_instance_of(value: JsValue, ctor: JsValue, ctor_expr: JsExpression) -> bool:
         val ctor_fn_id = _get_fn_id(ctor)
         val proto_id = if ctor_fn_id >= 0: self._find_class_proto(ctor_fn_id) else: -1
@@ -245,6 +301,12 @@ impl JsInterpreter:
         match ctor_expr:
             JsExpression.Identifier(n): name = n
             _: pass_dn
+        # An alias (`var C = Array`) answers by the constructor's own name.
+        if ctor_fn_id >= 0 and ctor_fn_id < self.functions.len():
+            val fname = self.functions[ctor_fn_id].name
+            if (fname == "Array" or fname == "Function" or fname == "Object"
+                or (fname.ends_with("Error") and not name.ends_with("Error"))):
+                name = fname
         match value:
             JsValue.Array(_): return name == "Array" or name == "Object"
             JsValue.Function(_): return name == "Function" or name == "Object"
@@ -321,6 +383,8 @@ impl JsInterpreter:
         # Comma operator — evaluate left for side effects, return right
         if op == ",":
             self.eval_expression(left, env)?
+            if self.control_thrown:
+                return Ok(JsValue.Undefined)
             return self.eval_expression(right, env)
 
         # Short-circuit logical operators
