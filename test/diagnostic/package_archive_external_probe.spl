@@ -1,4 +1,4 @@
-use app.pkg.archive.{PackageArchiveLimits, decode_package_archive}
+use app.pkg.archive.{PackageArchiveLimits, inspect_package_archive, decode_verified_package_archive}
 
 fn main() -> i64:
     # Python tarfile USTAR headers and gzip.compress(mtime=0), generated
@@ -16,7 +16,7 @@ fn main() -> i64:
         140u8, 130u8, 81u8, 48u8, 2u8, 1u8, 0u8, 94u8, 241u8, 100u8, 250u8, 0u8, 12u8, 0u8,
         0u8]
     val limits = PackageArchiveLimits(compressed_bytes: 141, expanded_bytes: 3072, files: 2)
-    val entries = match decode_package_archive(archive, limits):
+    val entries = match inspect_package_archive(archive, limits):
         case Ok(value): value
         case Err(reason):
             print "FAIL external package archive: {reason}"
@@ -34,10 +34,57 @@ fn main() -> i64:
         print "FAIL package payload bytes"
         return 1
     val tight = PackageArchiveLimits(compressed_bytes: 141, expanded_bytes: 3071, files: 2)
-    match decode_package_archive(archive, tight):
+    match inspect_package_archive(archive, tight):
         case Err(_): pass
         case Ok(_):
             print "FAIL package expansion limit"
             return 1
     print "PASS external USTAR/gzip package archive"
+    match decode_verified_package_archive(archive, "", limits):
+        case Err(reason):
+            if reason != "Package archive requires a trusted lowercase SHA-256 digest":
+                print "FAIL missing digest verdict: {reason}"
+                return 1
+        case Ok(_):
+            print "FAIL package admitted without a digest"
+            return 1
+    val short_input_limit = PackageArchiveLimits(compressed_bytes: 140, expanded_bytes: 3072, files: 2)
+    match decode_verified_package_archive(archive, "", short_input_limit):
+        case Err(reason):
+            if reason != "Package archive limits exceeded or invalid":
+                print "FAIL compressed size must be checked first"
+                return 1
+        case Ok(_):
+            print "FAIL package admitted above its compressed limit"
+            return 1
+    print "PASS package size and digest preflight"
+    # Python hashlib.sha256 over the exact independent gzip fixture above.
+    val expected_sha256 = "d60a4cfcffeb4d1cebeabe3f58a6ecd287803928b5de7c726ea07cf83807af1c"
+    match decode_verified_package_archive(archive, expected_sha256, limits):
+        case Err(reason):
+            print "FAIL digest-bound archive: {reason}"
+            return 1
+        case Ok(verified):
+            if verified.len() != 2:
+                print "FAIL digest-bound archive member count"
+                return 1
+    # Gzip header OS byte does not affect the decoded payload or its CRC.
+    # Changing it must nevertheless invalidate the trusted archive digest.
+    var changed: [u8] = []
+    var index = 0
+    while index < archive.len():
+        if index == 9:
+            changed.push(255u8)
+        else:
+            changed.push(archive[index])
+        index = index + 1
+    match decode_verified_package_archive(changed, expected_sha256, limits):
+        case Err(reason):
+            if reason != "Package archive SHA-256 mismatch":
+                print "FAIL modified archive digest verdict: {reason}"
+                return 1
+        case Ok(_):
+            print "FAIL modified archive admitted using the original digest"
+            return 1
+    print "PASS exact package archive SHA-256 verification"
     0

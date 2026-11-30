@@ -80,6 +80,16 @@ three literals and an overlapping match, and Python zlib decoded exactly
 `abcabcabcabc`. Logs use `deflate-write-`. This confirms bit emission for
 the tested tokens. The full compressor still needs a rebuilt producer with
 the indexed-write repair and an independent `.spk` verification run.
+
+The archive reader now has separate inspection and verified decode entrypoints.
+Verified decode requires an independently trusted lowercase SHA-256 over exact
+compressed bytes and checks the compressed-size limit before hashing. It
+checks the digest before decoding. The external fixture passed raw inspection,
+missing-digest refusal, and compressed-size refusal on rc.71. It reached the
+SHA stream and stopped with an unknown operand at a bitwise operation. The
+matching-digest and modified gzip header assertions have not passed. Logs use
+`package-digest-`. The API still needs wiring into trusted registry metadata
+and installation. PACK and REG acceptance remains pending.
 The package descriptor bytes still need schema and trusted digest validation
 before filesystem writes. PACK-01 through PACK-04 stay pending.
 
