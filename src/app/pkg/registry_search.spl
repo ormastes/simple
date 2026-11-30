@@ -1,0 +1,117 @@
+# Bounded offline preview: scan all advertised authenticated metadata, never .spk.
+# Caller explicitly selects trust binding and imported snapshot; not a live index.
+use app.pkg.registry_binding.{load_package_registry_binding}
+use app.pkg.registry_offline.{require_registry_snapshot_directory, read_offline_registry_snapshot,
+    read_offline_registry_document, read_offline_registry_signature, read_offline_registry_bound_document}
+use app.pkg.registry_snapshot.{PackageSnapshotTrust, PackageShardRequest, verify_package_snapshot, bind_package_snapshot_shard}
+use app.pkg.registry_release_shard.{PackageReleaseShardReference, verify_package_release_shard_catalog, registry_release_shard_key}
+use app.pkg.registry_policy.{PackageRegistryPolicy, PackageInstallPolicyContext, decode_package_registry_policy,
+    require_registry_install_policy, registry_install_denial_matches}
+use app.pkg.registry_state.{load_registry_snapshot_floor, record_verified_registry_snapshot, require_current_registry_snapshot}
+use app.pkg.release_sidecar.{PackageReleaseSidecar, decode_package_release_sidecar}
+use app.pkg.archive_selection.{PackageArchiveSelection}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_canonical_key_order}
+use std.common.string_core.{str_to_lower}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+
+pub struct RegistryOfflineSearchResult:
+    registry: text
+    name: text
+    version: text
+    kind: text
+    publisher_id: text
+    sidecar_sha256: text
+
+# Evaluate only authenticated models. Public structs alone confer no authority.
+# A release is discoverable when at least one declared variant remains allowed.
+@allow(primitive_api) # reason: policy match predicate and exact trusted Unix-second clock at signed metadata boundary
+pub fn registry_search_release_allowed(sidecar: PackageReleaseSidecar, release: PackageReleaseShardReference,
+        policy: PackageRegistryPolicy, now: i64) -> Result<bool, text>:
+    val binding_policy = PackageRegistryPolicy(registry: policy.registry, snapshot_sha256: policy.snapshot_sha256,
+        generation: policy.generation, revision: policy.revision, expires_unix_seconds: policy.expires_unix_seconds, denials: [])
+    if sidecar.artifacts.candidates.len() == 0: return Err("Search release has no artifact variants")
+    for candidate in sidecar.artifacts.candidates:
+        val selected = PackageArchiveSelection(identity: sidecar.artifacts.identity,
+            sidecar_sha256: sidecar.artifacts.sidecar_sha256, artifact: candidate)
+        require_registry_install_policy(selected, PackageInstallPolicyContext(policy: binding_policy, release: release, now_unix_seconds: now))?
+        var denied = false
+        for denial in policy.denials:
+            if registry_install_denial_matches(denial, selected.identity, release.publisher_id, candidate.sha256)?: denied = true
+        if not denied: return Ok(true)
+    Ok(false)
+
+pub fn validate_registry_search_query(query: text, kind: text) -> Result<(), text>:
+    if query == "" or query.byte_len() > 128 or kind.byte_len() > 64:
+        return Err("Offline search requires a nonempty bounded package-ID query")
+    for value in [query, kind]:
+        for index in 0..value.byte_len():
+            val byte = value.byte_at(index)
+            if byte < 32 or byte == 127: return Err("Search query/filter cannot contain control bytes")
+    Ok(())
+
+pub fn search_offline_registry_packages(binding_path: text, snapshot_directory: text,
+        registry: text, query: text, kind: text = "") -> Result<[RegistryOfflineSearchResult], text>:
+    validate_registry_search_query(query, kind)?
+    val root = require_registry_snapshot_directory(snapshot_directory)?
+    val binding = load_package_registry_binding(binding_path, registry)?
+    val now = time_now_unix_micros() / 1000000
+    val floor = load_registry_snapshot_floor(binding.registry)?
+    val snapshot_bytes = read_offline_registry_snapshot(root, false)?
+    val snapshot_signature = read_offline_registry_snapshot(root, true)?
+    val snapshot = verify_package_snapshot(snapshot_bytes, snapshot_signature, PackageSnapshotTrust(
+        registry: binding.registry, snapshot_key: binding.snapshot_key, release_shard_key: binding.release_shard_key,
+        now_unix_seconds: now, minimum_generation: floor.minimum_generation, previous_sha256: floor.previous_sha256,
+        minimum_policy_revision: floor.minimum_policy_revision))?
+    val policy_bytes = read_offline_registry_bound_document(root, snapshot.policy_sha256, snapshot.policy_length)?
+    val policy = decode_package_registry_policy(policy_bytes, snapshot)?
+    # Persist authenticated freshness even if a referenced shard is unavailable.
+    record_verified_registry_snapshot(snapshot)?
+    val shards = match snapshot.shards:
+        case SdnValue.Dict(fields): fields
+        case _: return Err("Signed search snapshot requires a shard mapping")
+    if shards.keys().len() > 256: return Err("Offline search exceeds the 256-shard preview profile")
+    var spent = snapshot_bytes.len() + snapshot_signature.len() + policy_bytes.len()
+    var releases = 0
+    var earliest_expiry = policy.expires_unix_seconds
+    var all_seen: Dict<text, bool> = {}
+    var matches: Dict<text, RegistryOfflineSearchResult> = {}
+    val normalized_query = str_to_lower(query)
+    for shard in sdn_canonical_key_order(shards.keys()):
+        if shard.byte_len() != 2: return Err("Invalid signed search shard key")
+        for character in shard.chars():
+            if not "0123456789abcdef".contains(character): return Err("Invalid signed search shard key")
+        val trust = bind_package_snapshot_shard(snapshot, PackageShardRequest(shard: shard, minimum_generation: 0, previous_sha256: None))?
+        # Unknown shard lengths reserve the full bounded reader allowance.
+        if spent > 16777216 - 1048576 - 64: return Err("Offline search cannot reserve the next shard byte budget")
+        val document = read_offline_registry_document(root, trust.expected_sha256)?
+        val signature = read_offline_registry_signature(root, trust.expected_sha256)?
+        spent = spent + document.len() + signature.len()
+        if spent > 16777216: return Err("Offline search metadata byte budget exceeded")
+        val catalog = verify_package_release_shard_catalog(document, signature, trust)?
+        for release in catalog.releases:
+            releases = releases + 1
+            if releases > 4096: return Err("Offline search release-count budget exceeded")
+            val identity = release.sidecar.identity
+            if release.expires_unix_seconds < earliest_expiry: earliest_expiry = release.expires_unix_seconds
+            if registry_release_shard_key(identity.name)? != shard: return Err("Release is advertised under a different package shard")
+            val key = identity.name + "@" + identity.version
+            if all_seen.contains_key(key): return Err("Duplicate signed search release identity")
+            all_seen[key] = true
+            if release.sidecar.length > 16777216 - spent: return Err("Offline search cannot reserve sidecar byte budget")
+            val bytes = read_offline_registry_bound_document(root, release.sidecar.sha256, release.sidecar.length)?
+            spent = spent + bytes.len()
+            if spent > 16777216: return Err("Offline search metadata byte budget exceeded")
+            val sidecar = decode_package_release_sidecar(bytes, release.sidecar)?
+            val allowed = registry_search_release_allowed(sidecar, release, policy, now)?
+            if allowed and identity.name.contains(normalized_query) and (kind == "" or identity.kind == kind):
+                matches[key] = RegistryOfflineSearchResult(registry: identity.registry, name: identity.name,
+                    version: identity.version, kind: identity.kind, publisher_id: release.publisher_id,
+                    sidecar_sha256: release.sidecar.sha256)
+    val finished_at = time_now_unix_micros() / 1000000
+    if finished_at < now or finished_at >= earliest_expiry or finished_at >= snapshot.expires_unix_seconds:
+        return Err("Search authority expired or clock moved backwards during scan")
+    require_current_registry_snapshot(snapshot.registry, snapshot.generation, snapshot.policy_revision, snapshot.sha256)?
+    var result: [RegistryOfflineSearchResult] = []
+    for key in sdn_canonical_key_order(matches.keys()): result.push(matches[key])
+    Ok(result)
