@@ -131,6 +131,8 @@ The [core interpreter receipt](evidence/typed_bracket_named_projection_interpret
 
 Qualify the canonical read before enabling optional import. A compile receipt or a copied result provides no zero-copy evidence. [Typed Arrow batch contract](../04_architecture/compiler/dataframe_tile_processing_contract.md#arrow-typed-batches-through-the-common-contract)
 
+The [native Arrow slice receipt](evidence/processing_arrow_primitive_slice_cpu_native_2026-11-30.sdn) verifies the owned fixed-width reader candidate on CPU. It crosses a validity byte, applies a distinct ancestor offset, preserves stable optional U32 join ordinals and feeds present binary16 words into the canonical SelectionTile calculation. Invalid ranges, missing or inconsistent validity, and masked Tile data are refused. Arrow schema and stream adaptation and SOSIX device import remain open.
+
 ### Typed DataFrame parity cases
 
 In the DF-01–12 matrix, feed ordered left keys `[Some(7), None, Some(7), Some(9)]` and right keys `[Some(7), None, Some(7), Some(8)]`. With the standard optional-key policy, require inner pairs `(0,0), (0,2), (1,1), (2,0), (2,2)` in that order. Full join appends `(3,None)` and `(None,3)`. Semi returns left ordinals `[0,1,2]` and anti returns `[3]`. With explicit missing-key exclusion, the two absent keys never form a pair. Assert full output rows and schema, including absent sides of outer joins.
