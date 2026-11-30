@@ -340,11 +340,25 @@ fn coerce_store_at_place(
 
 /// True for place expressions whose evaluation has no side effects, so
 /// resolving them an extra time (only to read a declared type) is harmless.
+/// An index must be a bound name or a literal: a nested index (`x[o[1]]`)
+/// can dispatch a user `__getitem__`, which an extra resolution would run
+/// again. (Today the receiver-first route guarded by `index_may_have_effects`
+/// takes every such place first, so this keeps the predicate honest rather
+/// than closing a live double run.) `resolve_place` only evaluates index
+/// expressions and never reads through a receiver, so the receiver side
+/// needs no further check.
+/// Bug: doc/08_tracking/bug/seed_place_expr_nested_index_runs_getitem_twice_2026-12-01.md
 fn is_pure_place_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Identifier(_) | Expr::Integer(_) => true,
         Expr::FieldAccess { receiver, .. } => is_pure_place_expr(receiver),
-        Expr::Index { receiver, index } => is_pure_place_expr(receiver) && is_pure_place_expr(index),
+        Expr::Index { receiver, index } => {
+            is_pure_place_expr(receiver)
+                && matches!(
+                    index.as_ref(),
+                    Expr::Identifier(_) | Expr::Integer(_) | Expr::TypedInteger(..) | Expr::String(_) | Expr::Bool(_)
+                )
+        }
         _ => false,
     }
 }
@@ -4544,5 +4558,59 @@ mod declared_signed_binding_tests {
         assert_eq!(run(local), -1294967);
         let param = "fn echo32(x: i32) -> i64:\n    x / 1000\nmain = echo32(3000000000)\n";
         assert_eq!(run(param), -1294967);
+    }
+}
+
+#[cfg(test)]
+mod pure_place_expr_tests {
+    use super::is_pure_place_expr;
+    use simple_parser::ast::Expr;
+
+    fn ident(name: &str) -> Box<Expr> {
+        Box::new(Expr::Identifier(name.to_string()))
+    }
+
+    fn index(receiver: Box<Expr>, index: Box<Expr>) -> Box<Expr> {
+        Box::new(Expr::Index { receiver, index })
+    }
+
+    fn field(receiver: Box<Expr>, name: &str) -> Box<Expr> {
+        Box::new(Expr::FieldAccess {
+            receiver,
+            field: name.to_string(),
+        })
+    }
+
+    // Bug: doc/08_tracking/bug/seed_place_expr_nested_index_runs_getitem_twice_2026-12-01.md
+    #[test]
+    fn is_pure_place_expr_rejects_nested_index() {
+        // `x[o[1]].f`: `o[1]` may dispatch a user `__getitem__`.
+        let nested = field(index(ident("x"), index(ident("o"), Box::new(Expr::Integer(1)))), "f");
+        assert!(!is_pure_place_expr(&nested));
+        // `x[i + 1].f`: an operator may dispatch a user `__add__`.
+        let operator = field(
+            index(
+                ident("x"),
+                Box::new(Expr::Binary {
+                    op: simple_parser::ast::BinOp::Add,
+                    left: ident("i"),
+                    right: Box::new(Expr::Integer(1)),
+                }),
+            ),
+            "f",
+        );
+        assert!(!is_pure_place_expr(&operator));
+    }
+
+    #[test]
+    fn is_pure_place_expr_keeps_name_and_literal_indices() {
+        // `a.f`, `a[i].f`, `a[0].f`, `a["k"].f` keep the u64 coercion route.
+        assert!(is_pure_place_expr(&field(ident("a"), "f")));
+        assert!(is_pure_place_expr(&field(index(ident("a"), ident("i")), "f")));
+        assert!(is_pure_place_expr(&field(index(ident("a"), Box::new(Expr::Integer(0))), "f")));
+        assert!(is_pure_place_expr(&field(
+            index(ident("a"), Box::new(Expr::String("k".to_string()))),
+            "f"
+        )));
     }
 }
