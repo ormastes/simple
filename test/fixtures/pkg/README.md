@@ -1,5 +1,34 @@
 # Signed registry fixture
 
+## Native HTTPS streaming regression above 3 MiB
+
+`verify_https_stream_install.py` generates a deterministic 4,198,743-byte canonical
+stored-gzip USTAR package and independently signed metadata through the existing
+fixture owner. Supply an owned loopback certificate/key with IP SAN `127.0.0.1`.
+For native execution its issuer must already be trusted by the selected native
+TLS provider. The driver never imports certificates, changes OS trust, disables
+TLS verification, or selects an insecure fallback. Provision that trust outside
+this test in a disposable owned runner; do not use a production certificate/key.
+
+```text
+python test/fixtures/pkg/verify_https_stream_install.py /absolute/native-simple --target x86_64-pc-windows-msvc --tls-cert /absolute/owned-loopback-cert.pem --tls-key /absolute/owned-loopback-key.pem
+```
+
+The actual native client uses direct HTTPS signed discovery and artifact routes,
+an explicit binding, and a fresh isolated store. Assertions check installed binary
+payload bytes, activation-pointer bytes/mtime, zero additional artifact requests
+on warm no-op, and refusal without activation for short, oversized and wrong bodies.
+The wrong body has the expected length but differs from the signed archive digest.
+Logs and the archive are retained under the printed fixture directory; ephemeral
+registry signing keys are removed. No offline import substitutes for HTTPS.
+
+Add `--self-check` for a fixture-only run using Python's isolated certificate input.
+This verifies exact TLS route bytes and signatures but executes no native client
+and proves no native installation or system trust configuration. The binary
+argument is only existence-checked in this mode. Fixture-only check passed with
+archive SHA-256 `1f8609417f88858139349af3fa2127f759960beb94314ea15b5b44634a010127`;
+native execution remains pending the qualified TLS/provider binary and trust setup.
+
 `signed_registry.py` is an independent test oracle for the package manager.
 Use an archive whose descriptor names registry `simple.fixture` and package
 `@ormastes/greeting@1.0.0` with kind `library`. Specify the same target
