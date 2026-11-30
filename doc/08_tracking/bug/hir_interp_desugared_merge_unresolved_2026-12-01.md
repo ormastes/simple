@@ -81,3 +81,29 @@ interpreter's `LtEq` arm (`interpreter_binop.spl` ~216-241) accepts only
 Int/Float/String pairs, so the failing operand is another `Value` kind —
 most likely `Char`, `Nil`/`Option`, or `Bool`. The exact `<=` site in the
 lane's transitive imports was not located (needs a P4-binary run).
+
+## Bootstrap-safety follow-up (2026-12-01)
+
+The MIR record branch first sent every record receiver through binary `+`,
+which refuses a record without `__add__` ("operator overload for struct").
+It now takes that path only when the receiver's owner has a dispatchable
+`__add__` (the same present/non-ambiguous test binary `+` uses); a record
+without one, or an erased `T`, keeps the previous lowering. Spec case
+"does not turn into an operator-overload refusal": red at `4f30f5e7545`,
+green now.
+
+Static scan (diagnostic; perl over `src/compiler`, `src/lib`, `src/app`,
+`src/os`, mirroring Pattern B's shape gate and `exprs_refer_same`):
+
+- 9,749 Pattern B sites. Declared-type classification: 6,509 primitive,
+  299 array, the rest resolved by initializer or field declaration.
+- No type in those trees defines `__add__`, explicitly or via `newtype`
+  (0 `newtype` declarations), so the new binary path is never taken while
+  compiling `src/`.
+- Types defining a 1-arg `merge` (Span, SdnSpan, Rect2, ValidationResult,
+  CompilabilityStatus, TypeInferenceConfig, SymbolUsage[Result],
+  Persistent{Map,SortedMap,Dict}, ...): 0 Pattern B sites have such a
+  receiver (286 name-collision suspects were all text/int: `LB()` text
+  builders, pbkdf2 words, an int list element).
+- Native IR for `arr = arr + x` (x: `[i64]`) is identical before and after:
+  `call i8 @rt_array_extend_i64(ptr %l13, ptr %l1, i64 %l14)`.

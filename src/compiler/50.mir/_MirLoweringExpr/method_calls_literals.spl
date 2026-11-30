@@ -2669,21 +2669,33 @@ impl MirLowering:
         `x = x + y`. The name is reserved so a user type's own `merge` can
         never capture the rewrite. Array, text and scalar receivers keep the
         exact lower_unresolved_array_merge lowering. A record receiver is
-        classified exactly as binary `+` classifies its left operand
-        (binary_struct_owner, or a Struct MIR type); for it the original
-        `x + y` is lowered through the ordinary binary path (user `__add__`
-        dispatch with its owner/ambiguity/result-layout handling) and stored
-        back into the receiver, where the array arm would have handed a
-        record pointer to rt_array_extend_i64. Pattern B only fires on
-        effect-free places, so re-reading `x` inside the binary is harmless.
+        named exactly as binary `+` names its left operand (binary_struct_owner,
+        else the struct_value_syms note of a Struct MIR type). Only when that
+        owner has a dispatchable `__add__` (the same present/non-ambiguous test
+        binary `+` applies) is the original `x + y` lowered through the
+        ordinary binary path and stored back into the receiver -- where the
+        array arm would have handed a record pointer to rt_array_extend_i64.
+        A record WITHOUT `__add__` (or an erased `T`) keeps the previous
+        lowering unchanged, so this can never turn a site that used to compile
+        into the binary path's "operator overload for struct" refusal.
+        Pattern B only fires on effect-free places, so re-reading `x` inside
+        the binary is harmless.
         Bug: doc/08_tracking/bug/hir_interp_desugared_merge_unresolved_2026-12-01.md"""
-        var dpm_is_record = self.binary_struct_owner(dpm_receiver, dpm_recv, "") != ""
-        if not dpm_is_record:
+        var dpm_owner = self.binary_struct_owner(dpm_receiver, dpm_recv, "")
+        if dpm_owner == "":
             if val dpm_ty = self.local_mir_type_of(dpm_recv):
                 match dpm_ty.kind:
-                    case MirTypeKind.Struct(_): dpm_is_record = true
+                    case MirTypeKind.Struct(_): dpm_owner = self.struct_value_syms.get(dpm_recv.id) ?? ""
                     case _: ()
-        if not dpm_is_record:
+        var dpm_has_add = false
+        if dpm_owner != "":
+            val dpm_add_key = self.struct_owner_method_key(dpm_owner, "__add__")
+            if self.struct_method_key_present_v1(dpm_add_key) and not self.struct_method_ambiguous.has(dpm_add_key):
+                dpm_has_add = true
+                if self.struct_trait_method_ambiguous.has(dpm_add_key):
+                    if self.struct_trait_method_ambiguous[dpm_add_key]:
+                        dpm_has_add = false
+        if not dpm_has_add:
             return self.lower_unresolved_array_merge(dpm_recv, dpm_src, wb_kind, wb_base, wb_index, wb_field_idx)
         val dpm_plus = HirExpr(kind: HirExprKind.Binary(HirBinOp.Add, dpm_receiver, dpm_src), has_type_: dpm_receiver.has_type_, type_: dpm_receiver.type_, span: dpm_receiver.span)
         val dpm_sum = self.lower_expr(dpm_plus)
