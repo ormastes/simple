@@ -23,8 +23,9 @@ Logs and the archive are retained under the printed fixture directory; ephemeral
 registry signing keys are removed. No offline import substitutes for HTTPS.
 
 Add `--self-check` for a fixture-only run using Python's isolated certificate input.
-This verifies exact TLS route bytes and signatures but executes no native client
-and proves no native installation or system trust configuration. The binary
+This compares the exact TLS route bytes, including the generated detached
+signature bytes. Native installation and system trust are covered by the full
+fixture above. The binary
 argument is only existence-checked in this mode. Fixture-only check passed with
 archive SHA-256 `1f8609417f88858139349af3fa2127f759960beb94314ea15b5b44634a010127`;
 native execution remains pending the qualified TLS/provider binary and trust setup.

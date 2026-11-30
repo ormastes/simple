@@ -36,9 +36,10 @@ No bearer/cookie/referer headers should be forwarded. Query data must not enter
 logs, diagnostics, receipts, lockfiles or persistent caches; errors never contain
 the supplied URL. The wire request still necessarily contains the secret query.
 
-`registry_spool` selects this provider from the signed release location. The
-artifact transport reads the bounded response header and applies HTTP 302
-handling before opening the CDN stream. The final artifact response must use exact
+The remaining transport integration will select this provider in `registry_spool`
+from the signed release location. The artifact transport will read the bounded
+response header and apply HTTP 302 handling before opening the CDN stream. The
+final artifact response must use exact
 signed Content-Length, accepted artifact MIME profile (octet-stream or gzip),
 no transformed content, actual EOF, and the spool's exact SHA-256 verification.
 Current shared artifact parser's strict octet-stream and Connection:close rules
