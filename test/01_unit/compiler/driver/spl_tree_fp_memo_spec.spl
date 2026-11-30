@@ -1,0 +1,104 @@
+# Stat memo behind native_build_spl_tree_fingerprint (perf wave 2026-11-30):
+# a warm native-build re-hashed ~12,900 .spl files every run. A memo digest
+# may only be reused for an unchanged, non-racy file, and any defect in the
+# memo must discard it whole so every file is hashed again (fail closed).
+
+use std.spec.step
+
+use compiler.driver.driver_build.spl_tree_fp_memo_v1.{
+    SplFpMemoEntryV1, SPL_FP_MEMO_RACY_MARGIN_NS,
+    spl_fp_stat_new_v1, spl_fp_memo_render_v1, spl_fp_memo_parse_v1,
+    spl_fp_memo_entry_trusted_v1, spl_fp_memo_find_v1}
+
+val REF_NS: i64 = 1796000000000000000
+val OLD_NS: i64 = 1795000000000000000
+val DIGEST_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+val DIGEST_B = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+fn entry_for(path: text, size: i64, digest: text) -> SplFpMemoEntryV1:
+    val st = spl_fp_stat_new_v1(7, 1000 + size, 0, size, OLD_NS, OLD_NS)
+    SplFpMemoEntryV1(path: path, key: st.key, mtime_ns: st.mtime_ns, ctime_ns: st.ctime_ns, digest: digest)
+
+fn sample_entries() -> [SplFpMemoEntryV1]:
+    [entry_for("src/lib/a.spl", 10, DIGEST_A), entry_for("src/lib/b.spl", 20, DIGEST_B),
+        entry_for("src/lib/c.spl", 30, DIGEST_A)]
+
+fn sample_memo_text() -> text:
+    spl_fp_memo_render_v1("src/lib", REF_NS, sample_entries())
+
+
+describe "spl tree fingerprint stat memo":
+    it "round-trips a rendered memo":
+        # @req REQ-SSPEC-LIB
+        val parsed = spl_fp_memo_parse_v1(sample_memo_text(), "src/lib")
+        expect(parsed.is_some()).to_equal(true)
+        val memo = parsed.unwrap()
+        expect(memo.ref_ns).to_equal(REF_NS)
+        expect(memo.entries.len()).to_equal(3)
+        expect(memo.entries[1].path).to_equal("src/lib/b.spl")
+        expect(memo.entries[1].digest).to_equal(DIGEST_B)
+        expect(memo.entries[1].key).to_equal(sample_entries()[1].key)
+
+    it "round-trips an empty memo":
+        # @req REQ-SSPEC-LIB
+        val parsed = spl_fp_memo_parse_v1(spl_fp_memo_render_v1("src/lib", REF_NS, []), "src/lib")
+        expect(parsed.is_some()).to_equal(true)
+        expect(parsed.unwrap().entries.len()).to_equal(0)
+
+    it "discards a corrupt, truncated, foreign or unknown memo whole":
+        # @req REQ-SSPEC-LIB
+        val good = sample_memo_text()
+        step("one flipped digest byte fails the body check")
+        expect(spl_fp_memo_parse_v1(good.replace(DIGEST_B, DIGEST_A), "src/lib").is_none()).to_equal(true)
+        step("a dropped last line fails count and check")
+        val lines = good.split("\n")
+        expect(spl_fp_memo_parse_v1(lines.slice(0, lines.len() - 1).join("\n"), "src/lib").is_none()).to_equal(true)
+        step("another root, another schema, garbage")
+        expect(spl_fp_memo_parse_v1(good, "src/compiler").is_none()).to_equal(true)
+        expect(spl_fp_memo_parse_v1(good.replace("simple-spl-tree-fp-memo-v1", "simple-spl-tree-fp-memo-v0"), "src/lib").is_none()).to_equal(true)
+        expect(spl_fp_memo_parse_v1("", "src/lib").is_none()).to_equal(true)
+        expect(spl_fp_memo_parse_v1("not a memo\nat all", "src/lib").is_none()).to_equal(true)
+        step("a non-canonical count is rejected")
+        expect(spl_fp_memo_parse_v1(good.replace("count=3", "count=03"), "src/lib").is_none()).to_equal(true)
+
+    it "trusts an unchanged, old entry":
+        # @req REQ-SSPEC-LIB
+        val e = entry_for("src/lib/a.spl", 10, DIGEST_A)
+        val same = spl_fp_stat_new_v1(7, 1010, 0, 10, OLD_NS, OLD_NS)
+        expect(spl_fp_memo_entry_trusted_v1(e, same, REF_NS)).to_equal(true)
+
+    it "rehashes when size, inode, device, mtime or ctime changed":
+        # @req REQ-SSPEC-LIB
+        val e = entry_for("src/lib/a.spl", 10, DIGEST_A)
+        expect(spl_fp_memo_entry_trusted_v1(e, spl_fp_stat_new_v1(7, 1010, 0, 11, OLD_NS, OLD_NS), REF_NS)).to_equal(false)
+        expect(spl_fp_memo_entry_trusted_v1(e, spl_fp_stat_new_v1(7, 1011, 0, 10, OLD_NS, OLD_NS), REF_NS)).to_equal(false)
+        expect(spl_fp_memo_entry_trusted_v1(e, spl_fp_stat_new_v1(8, 1010, 0, 10, OLD_NS, OLD_NS), REF_NS)).to_equal(false)
+        expect(spl_fp_memo_entry_trusted_v1(e, spl_fp_stat_new_v1(7, 1010, 0, 10, OLD_NS + 1, OLD_NS), REF_NS)).to_equal(false)
+        step("an mtime-preserving rewrite still moves ctime")
+        expect(spl_fp_memo_entry_trusted_v1(e, spl_fp_stat_new_v1(7, 1010, 0, 10, OLD_NS, OLD_NS + 1), REF_NS)).to_equal(false)
+
+    it "never trusts an entry whose mtime or ctime is racy against the memo reference":
+        # @req REQ-SSPEC-LIB
+        val racy = REF_NS - SPL_FP_MEMO_RACY_MARGIN_NS
+        val st_m = spl_fp_stat_new_v1(7, 1010, 0, 10, racy, OLD_NS)
+        val e_m = SplFpMemoEntryV1(path: "src/lib/a.spl", key: st_m.key, mtime_ns: racy, ctime_ns: OLD_NS, digest: DIGEST_A)
+        expect(spl_fp_memo_entry_trusted_v1(e_m, st_m, REF_NS)).to_equal(false)
+        val st_c = spl_fp_stat_new_v1(7, 1010, 0, 10, OLD_NS, REF_NS + 5)
+        val e_c = SplFpMemoEntryV1(path: "src/lib/a.spl", key: st_c.key, mtime_ns: OLD_NS, ctime_ns: REF_NS + 5, digest: DIGEST_A)
+        expect(spl_fp_memo_entry_trusted_v1(e_c, st_c, REF_NS)).to_equal(false)
+        step("one nanosecond older than the horizon is trusted")
+        val ok = spl_fp_stat_new_v1(7, 1010, 0, 10, racy - 1, racy - 1)
+        val e_ok = SplFpMemoEntryV1(path: "src/lib/a.spl", key: ok.key, mtime_ns: racy - 1, ctime_ns: racy - 1, digest: DIGEST_A)
+        expect(spl_fp_memo_entry_trusted_v1(e_ok, ok, REF_NS)).to_equal(true)
+
+    it "re-aligns the walk cursor after a deletion and misses an inserted path":
+        # @req REQ-SSPEC-LIB
+        val memo = spl_fp_memo_parse_v1(sample_memo_text(), "src/lib").unwrap()
+        expect(spl_fp_memo_find_v1(memo.entries, 0, "src/lib/a.spl")).to_equal(0)
+        step("b.spl deleted: c.spl is found ahead of the cursor")
+        expect(spl_fp_memo_find_v1(memo.entries, 1, "src/lib/c.spl")).to_equal(2)
+        step("a new path is a miss and leaves the cursor usable")
+        expect(spl_fp_memo_find_v1(memo.entries, 1, "src/lib/ab.spl")).to_equal(-1)
+        expect(spl_fp_memo_find_v1(memo.entries, 1, "src/lib/b.spl")).to_equal(1)
+        step("an earlier path is never matched behind the cursor")
+        expect(spl_fp_memo_find_v1(memo.entries, 2, "src/lib/a.spl")).to_equal(-1)

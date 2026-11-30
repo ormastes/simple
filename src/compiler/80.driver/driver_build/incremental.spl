@@ -41,6 +41,8 @@ use compiler.driver.cache.macro_rr_invalidation_v1.{macro_rr_changed_subjects_fo
     macro_rr_affected_sources_of_path_v1, macro_rr_current_input_root_v1}
 use compiler.common.cache.reverse_reference_key.{ReverseReferenceKeyV1}
 use std.common.crypto.sha256.{sha256_text}
+use compiler.driver.driver_build.spl_tree_fp_memo_v1.{SplFpMemoEntryV1, spl_fp_stat_file_v1,
+    spl_fp_memo_load_v1, spl_fp_memo_find_v1, spl_fp_memo_entry_trusted_v1, spl_fp_memo_store_v1}
 use std.common.text_bytes.{text_to_bytes}
 use compiler.common.cache.canonical_identity.{canonical_identity_text_lt}
 use std.common.binary_inspect.{byte_to_hex}
@@ -167,69 +169,46 @@ fn native_build_compiler_source_fingerprint() -> text:
     The executable sha256 in native_build_compiler_identity() does not change
     when the compiler runs its .spl sources interpreted — editing a lowering in
     src/compiler changed codegen while the cache scope stayed identical, so
-    stale objects kept getting linked. Fingerprint the compiler tree: per-file
-    "path|size|sha256" lines joined into a manifest, hashed via a temp file
-    (rt_hash_text and rt_hash_sha256 are unavailable/broken under the seed
-    interpreter). Measured ~90ms for ~2900 files. Directory entries are sorted
-    explicitly because [text].sort() is a no-op under the seed interpreter.
-    Returns "" when no
-    src/compiler tree is visible from the build cwd (deployed binary outside
-    a repo) — identity is then unchanged.
+    stale objects kept getting linked. Fingerprint the compiler tree with
+    native_build_spl_tree_fingerprint. Returns "" when no src/compiler tree is
+    visible from the build cwd (deployed binary outside a repo) — identity is
+    then unchanged.
     """
     if _compiler_src_fingerprint_memo != "@@unset@@":
         return _compiler_src_fingerprint_memo
-    val root = "src/compiler"
-    if not rt_dir_exists(root):
-        _compiler_src_fingerprint_memo = ""
-        return ""
-    # Unreadable-input paths below stay pid/time-unique ON PURPOSE: the value is
-    # folded into the cache scope key, and a fixed sentinel would match a stored
-    # entry from another unreadable tree (stale reuse). Only content-derivable
-    # fallbacks are deterministic.
-    var lines: [text] = []
-    var dirs: [text] = [root]
-    var i = 0
-    while i < dirs.len():
-        val dir = dirs[i]
-        i = i + 1
-        val listed = dir_list_optional(dir)
-        if listed == nil:
-            return "unfingerprintable-{rt_getpid()}-{rt_time_now_unix_micros()}"
-        val entries = incremental_sorted_text(listed.unwrap())
-        for entry in entries:
-            val full = dir + "/" + entry
-            if rt_dir_exists(full):
-                dirs = dirs.push(full)
-            elif entry.ends_with(".spl"):
-                val file_digest = rt_file_hash_sha256(full)
-                if file_digest == nil:
-                    # An unreadable source cannot be fingerprinted: never fresh.
-                    return "unfingerprintable-{rt_getpid()}-{rt_time_now_unix_micros()}"
-                lines = lines.push("{full}|{rt_file_size(full)}|{file_digest.unwrap()}")
-    # Content-derived fallback (no pid/time): the digest-via-temp-file path below
-    # wins when it works; otherwise hash the same manifest text directly.
-    val joined = lines.join("\n")
-    var fp = ""
-    dir_create_all("build")
-    val tmp = "build/.compiler_src_fp.{rt_getpid()}.tmp"
-    if rt_file_write_text(tmp, joined):
-        val digest = rt_file_hash_sha256(tmp)
-        rt_file_delete(tmp)
-        if digest != nil and digest.unwrap().len() == 64:
-            fp = "sha256:{digest.unwrap()}n{lines.len()}"
-    if fp == "":
-        fp = "sha256-text:{sha256_text(joined)}n{lines.len()}"
-    _compiler_src_fingerprint_memo = fp
+    val fp = native_build_spl_tree_fingerprint("src/compiler")
+    # pid/time-unique unfingerprintable values are not memoized, as before.
+    if not fp.starts_with("unfingerprintable-"):
+        _compiler_src_fingerprint_memo = fp
     fp
 
 pub fn native_build_spl_tree_fingerprint(root: text) -> text:
     """Content fingerprint of every *.spl under `root` ("" when root is absent).
 
     Per-file "path|size|sha256" lines in sorted walk order, digested via a
-    pid-scoped temp file (same method as the compiler-source fingerprint).
+    pid-scoped temp file (rt_hash_text and rt_hash_sha256 are unavailable or
+    broken under the seed interpreter). Directory entries are sorted
+    explicitly because [text].sort() is a no-op under the seed interpreter.
+
+    In an AOT-native process the per-file sha256 may come from the stat memo
+    (spl_tree_fp_memo_v1.spl) for an unchanged, non-racy file; the manifest
+    lines, and so the value, are the same as a full hash.
     """
     if not rt_dir_exists(root):
         return ""
+    # Unreadable-input paths below stay pid/time-unique ON PURPOSE: the value is
+    # folded into the cache scope key, and a fixed sentinel would match a stored
+    # entry from another unreadable tree (stale reuse). Only content-derivable
+    # fallbacks are deterministic.
+    val use_memo = process_runtime_is_aot_native_v1()
+    # Reference time for the racy rule: taken before any file is read.
+    val ref_ns = rt_time_now_unix_micros() * 1000
+    val memo = if use_memo: spl_fp_memo_load_v1(root) else: None
+    val memo_ref_ns = if memo.is_some(): memo.unwrap().ref_ns else: 0
+    val memo_entries: [SplFpMemoEntryV1] = if memo.is_some(): memo.unwrap().entries else: []
+    var memo_out: [SplFpMemoEntryV1] = []
+    var cursor = 0
+    var rehashed = 0
     var lines: [text] = []
     var dirs: [text] = [root]
     var i = 0
@@ -237,7 +216,7 @@ pub fn native_build_spl_tree_fingerprint(root: text) -> text:
         val dir = dirs[i]
         i = i + 1
         val listed = dir_list_optional(dir)
-        if listed == nil:
+        if listed.is_none():
             return "unfingerprintable-{rt_getpid()}-{rt_time_now_unix_micros()}"
         val entries = incremental_sorted_text(listed.unwrap())
         for entry in entries:
@@ -245,11 +224,28 @@ pub fn native_build_spl_tree_fingerprint(root: text) -> text:
             if rt_dir_exists(full):
                 dirs = dirs.push(full)
             elif entry.ends_with(".spl"):
-                val file_digest = rt_file_hash_sha256(full)
-                if file_digest == nil:
-                    # An unreadable source cannot be fingerprinted: never fresh.
-                    return "unfingerprintable-{rt_getpid()}-{rt_time_now_unix_micros()}"
-                lines = lines.push("{full}|{rt_file_size(full)}|{file_digest.unwrap()}")
+                val st = if use_memo: spl_fp_stat_file_v1(full) else: None
+                var digest = ""
+                if st.is_some() and memo_entries.len() > 0:
+                    val idx = spl_fp_memo_find_v1(memo_entries, cursor, full)
+                    if idx >= 0:
+                        cursor = idx + 1
+                        if spl_fp_memo_entry_trusted_v1(memo_entries[idx], st.unwrap(), memo_ref_ns):
+                            digest = memo_entries[idx].digest
+                if digest == "":
+                    val file_digest = rt_file_hash_sha256(full)
+                    if file_digest.is_none():
+                        # An unreadable source cannot be fingerprinted: never fresh.
+                        return "unfingerprintable-{rt_getpid()}-{rt_time_now_unix_micros()}"
+                    digest = file_digest.unwrap()
+                    rehashed = rehashed + 1
+                if st.is_some():
+                    val s = st.unwrap()
+                    memo_out = memo_out.push(SplFpMemoEntryV1(path: full, key: s.key,
+                        mtime_ns: s.mtime_ns, ctime_ns: s.ctime_ns, digest: digest))
+                lines = lines.push("{full}|{rt_file_size(full)}|{digest}")
+    if use_memo and (memo.is_none() or rehashed > 0 or memo_out.len() != memo_entries.len()):
+        spl_fp_memo_store_v1(root, ref_ns, memo_out)
     # Content-derived fallback (no pid/time): the digest-via-temp-file path below
     # wins when it works; otherwise hash the same manifest text directly.
     val joined = lines.join("\n")
@@ -259,7 +255,7 @@ pub fn native_build_spl_tree_fingerprint(root: text) -> text:
     if rt_file_write_text(tmp, joined):
         val digest = rt_file_hash_sha256(tmp)
         rt_file_delete(tmp)
-        if digest != nil and digest.unwrap().len() == 64:
+        if digest.is_some() and digest.unwrap().len() == 64:
             fp = "sha256:{digest.unwrap()}n{lines.len()}"
     if fp == "":
         fp = "sha256-text:{sha256_text(joined)}n{lines.len()}"
@@ -285,44 +281,10 @@ fn native_build_frontend_source_fingerprint() -> text:
     """
     if _frontend_src_fingerprint_memo != "@@unset@@":
         return _frontend_src_fingerprint_memo
-    val root = "src/compiler/10.frontend"
-    if not rt_dir_exists(root):
-        _frontend_src_fingerprint_memo = ""
-        return ""
-    var lines: [text] = []
-    var dirs: [text] = [root]
-    var i = 0
-    while i < dirs.len():
-        val dir = dirs[i]
-        i = i + 1
-        val listed = dir_list_optional(dir)
-        if listed == nil:
-            return "unfingerprintable-{rt_getpid()}-{rt_time_now_unix_micros()}"
-        val entries = incremental_sorted_text(listed.unwrap())
-        for entry in entries:
-            val full = dir + "/" + entry
-            if rt_dir_exists(full):
-                dirs = dirs.push(full)
-            elif entry.ends_with(".spl"):
-                val file_digest = rt_file_hash_sha256(full)
-                if file_digest == nil:
-                    # An unreadable source cannot be fingerprinted: never fresh.
-                    return "unfingerprintable-{rt_getpid()}-{rt_time_now_unix_micros()}"
-                lines = lines.push("{full}|{rt_file_size(full)}|{file_digest.unwrap()}")
-    # Content-derived fallback (no pid/time): the digest-via-temp-file path below
-    # wins when it works; otherwise hash the same manifest text directly.
-    val joined = lines.join("\n")
-    var fp = ""
-    dir_create_all("build")
-    val tmp = "build/.frontend_src_fp.{rt_getpid()}.tmp"
-    if rt_file_write_text(tmp, joined):
-        val digest = rt_file_hash_sha256(tmp)
-        rt_file_delete(tmp)
-        if digest != nil and digest.unwrap().len() == 64:
-            fp = "sha256:{digest.unwrap()}n{lines.len()}"
-    if fp == "":
-        fp = "sha256-text:{sha256_text(joined)}n{lines.len()}"
-    _frontend_src_fingerprint_memo = fp
+    val fp = native_build_spl_tree_fingerprint("src/compiler/10.frontend")
+    # pid/time-unique unfingerprintable values are not memoized, as before.
+    if not fp.starts_with("unfingerprintable-"):
+        _frontend_src_fingerprint_memo = fp
     fp
 
 fn native_build_frontend_path_hex_v1(value: text) -> text:

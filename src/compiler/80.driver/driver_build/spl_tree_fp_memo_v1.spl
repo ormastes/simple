@@ -1,0 +1,194 @@
+# Stat memo for the per-file sha256 digests behind
+# native_build_spl_tree_fingerprint (incremental.spl).
+#
+# Every warm native-build re-hashed all ~12,900 .spl files under src/lib and
+# src/compiler: ~1.6 s of a 1.84 s hello build (perf wave 2026-11-30). The
+# fingerprint VALUE does not change: the walker still emits the same
+# "path|size|sha256" manifest lines; only where each per-file sha256 comes
+# from changes.
+#
+# A memo digest is reused only when ALL of these hold (the git index "racy"
+# rule):
+#   - the memo parses completely: schema, root, reference time, entry count,
+#     a whole-body check value, five well-formed fields per line. Any defect
+#     discards the WHOLE memo and every file is hashed (fail closed);
+#   - the path matches and the descriptor snapshot (device, inode, size,
+#     mtime_ns, ctime_ns) is byte-identical;
+#   - both mtime and ctime are older than the memo's reference time minus
+#     SPL_FP_MEMO_RACY_MARGIN_NS. The reference is taken BEFORE the walk that
+#     wrote the memo, so a file written in the same timestamp tick as its hash
+#     read is never trusted. ctime cannot be set from userspace, so an
+#     mtime-preserving rewrite (touch -r, cp -p, rsync -t) still misses.
+# Everything else is rehashed.
+#
+# The descriptor snapshot is JIT/AOT-native only, so the memo is used only by
+# an AOT-native process (the deployed compiler); the interpreter keeps the
+# full hash. The memo is per tree (cwd-relative build/) and replaced through a
+# pid-unique temp file + rename, so concurrent builds never lock.
+
+use std.nogc_sync_mut.io.descriptor_stat_v1.{descriptor_stat_snapshot_v1}
+use std.nogc_sync_mut.sffi.fs.{file_open, file_close}
+use std.nogc_sync_mut.io_runtime.{file_read_nullable, file_write, file_rename, file_delete,
+    dir_create_all, getpid, hash_text}
+
+val SPL_FP_MEMO_SCHEMA_V1 = "simple-spl-tree-fp-memo-v1"
+val SPL_FP_MEMO_RACY_MARGIN_NS: i64 = 2000000000
+val SPL_FP_MEMO_HEADER_LINES_V1: i64 = 5
+# How far the memo cursor may skip forward to re-align after files were
+# deleted; an insertion needs no skip (the new path simply misses).
+val SPL_FP_MEMO_RESYNC_WINDOW_V1: i64 = 64
+
+struct SplFpStatV1:
+    key: text
+    size: i64
+    mtime_ns: i64
+    ctime_ns: i64
+
+struct SplFpMemoEntryV1:
+    path: text
+    key: text
+    mtime_ns: i64
+    ctime_ns: i64
+    digest: text
+
+struct SplFpMemoV1:
+    root: text
+    ref_ns: i64
+    entries: [SplFpMemoEntryV1]
+
+fn spl_fp_stat_new_v1(device: i64, inode_low: i64, inode_high: i64, size: i64,
+        mtime_ns: i64, ctime_ns: i64) -> SplFpStatV1:
+    SplFpStatV1(key: "{device}:{inode_low}:{inode_high}:{size}:{mtime_ns}:{ctime_ns}",
+        size: size, mtime_ns: mtime_ns, ctime_ns: ctime_ns)
+
+fn spl_fp_memo_path_v1(root: text) -> text:
+    "build/.spl_tree_fp_memo/" + root.replace("/", "_") + ".memo"
+
+# Snapshot one file through an open descriptor. None on any failure: the
+# caller then hashes the file and records no memo entry for it.
+fn spl_fp_stat_file_v1(path: text) -> SplFpStatV1?:
+    val fd = file_open(path, 0)
+    if fd < 0:
+        return None
+    val observed = descriptor_stat_snapshot_v1(fd as i64)
+    file_close(fd)
+    if observed.is_err():
+        return None
+    val st = observed.unwrap()
+    Some(spl_fp_stat_new_v1(st.identity.filesystem_id as i64,
+        st.identity.object_id_low as i64, st.identity.object_id_high as i64,
+        st.size as i64, st.modified_time_ns as i64, st.change_time_ns as i64))
+
+fn _spl_fp_is_digest_v1(value: text) -> bool:
+    if value.len() != 64:
+        return false
+    for ch in value.chars():
+        if not ((ch >= "0" and ch <= "9") or (ch >= "a" and ch <= "f")):
+            return false
+    true
+
+# Non-negative canonical decimal, else -1.
+fn _spl_fp_decimal_v1(digits: text) -> i64:
+    val parsed = digits.parse_i64()
+    if parsed.is_none() or parsed! < 0 or "{parsed!}" != digits:
+        return -1
+    parsed!
+
+fn _spl_fp_body_check_v1(body: text) -> text:
+    "{hash_text(body)}:{body.len()}"
+
+fn spl_fp_memo_render_v1(root: text, ref_ns: i64, entries: [SplFpMemoEntryV1]) -> text:
+    var rows: [text] = []
+    for e in entries:
+        rows = rows.push("{e.path}\t{e.key}\t{e.mtime_ns}\t{e.ctime_ns}\t{e.digest}")
+    val body = rows.join("\n")
+    "{SPL_FP_MEMO_SCHEMA_V1}\nroot={root}\nref_ns={ref_ns}\ncount={entries.len()}\ncheck={_spl_fp_body_check_v1(body)}\n{body}"
+
+fn _spl_fp_header_value_v1(line: text, key: text) -> text?:
+    val prefix = key + "="
+    if not line.starts_with(prefix):
+        return None
+    Some(line.substring(prefix.len()))
+
+# Parse a memo. None when ANY part is malformed or belongs to another root;
+# the caller then hashes every file.
+fn spl_fp_memo_parse_v1(content: text, root: text) -> SplFpMemoV1?:
+    val lines = content.split("\n")
+    if lines.len() < SPL_FP_MEMO_HEADER_LINES_V1 or lines[0] != SPL_FP_MEMO_SCHEMA_V1:
+        return None
+    val root_value = _spl_fp_header_value_v1(lines[1], "root")
+    val ref_value = _spl_fp_header_value_v1(lines[2], "ref_ns")
+    val count_value = _spl_fp_header_value_v1(lines[3], "count")
+    val check_value = _spl_fp_header_value_v1(lines[4], "check")
+    if root_value.is_none() or ref_value.is_none() or count_value.is_none() or check_value.is_none():
+        return None
+    if root_value.unwrap() != root:
+        return None
+    val ref_ns = _spl_fp_decimal_v1(ref_value.unwrap())
+    val count = _spl_fp_decimal_v1(count_value.unwrap())
+    if ref_ns <= 0 or count < 0:
+        return None
+    val body_lines = lines.slice(SPL_FP_MEMO_HEADER_LINES_V1)
+    val body = body_lines.join("\n")
+    if check_value.unwrap() != _spl_fp_body_check_v1(body):
+        return None
+    if count == 0:
+        if body != "":
+            return None
+        return Some(SplFpMemoV1(root: root, ref_ns: ref_ns, entries: []))
+    if body_lines.len() != count:
+        return None
+    var entries: [SplFpMemoEntryV1] = []
+    for row in body_lines:
+        val fields = row.split("\t")
+        if fields.len() != 5 or fields[0] == "" or fields[1] == "":
+            return None
+        val mtime_ns = _spl_fp_decimal_v1(fields[2])
+        val ctime_ns = _spl_fp_decimal_v1(fields[3])
+        if mtime_ns < 0 or ctime_ns < 0 or not _spl_fp_is_digest_v1(fields[4]):
+            return None
+        entries = entries.push(SplFpMemoEntryV1(path: fields[0], key: fields[1],
+            mtime_ns: mtime_ns, ctime_ns: ctime_ns, digest: fields[4]))
+    Some(SplFpMemoV1(root: root, ref_ns: ref_ns, entries: entries))
+
+fn spl_fp_memo_load_v1(root: text) -> SplFpMemoV1?:
+    val content = file_read_nullable(spl_fp_memo_path_v1(root))
+    if content.is_none():
+        return None
+    spl_fp_memo_parse_v1(content.unwrap(), root)
+
+# Is this memo entry still trustworthy for `stat`? Identity and timestamps
+# must match exactly, and the entry must not be racy against the reference
+# time of the walk that recorded it.
+fn spl_fp_memo_entry_trusted_v1(entry: SplFpMemoEntryV1, stat: SplFpStatV1, ref_ns: i64) -> bool:
+    if entry.key != stat.key:
+        return false
+    val horizon = ref_ns - SPL_FP_MEMO_RACY_MARGIN_NS
+    entry.mtime_ns < horizon and entry.ctime_ns < horizon
+
+# Look `path` up at or after `cursor` (memo entries are in walk order).
+# Returns the index of the matching path, or -1 when it is not within the
+# resync window.
+fn spl_fp_memo_find_v1(entries: [SplFpMemoEntryV1], cursor: i64, path: text) -> i64:
+    var i = cursor
+    val limit = cursor + SPL_FP_MEMO_RESYNC_WINDOW_V1
+    while i < entries.len() and i < limit:
+        if entries[i].path == path:
+            return i
+        i = i + 1
+    -1
+
+# Persist `entries` for the next walk. Best effort: any failure only means
+# the next build hashes more files.
+fn spl_fp_memo_store_v1(root: text, ref_ns: i64, entries: [SplFpMemoEntryV1]):
+    val path = spl_fp_memo_path_v1(root)
+    dir_create_all("build/.spl_tree_fp_memo")
+    val tmp = "{path}.{getpid()}.tmp"
+    if file_write(tmp, spl_fp_memo_render_v1(root, ref_ns, entries)):
+        if not file_rename(tmp, path):
+            file_delete(tmp)
+
+export SplFpStatV1, SplFpMemoEntryV1, SplFpMemoV1, SPL_FP_MEMO_RACY_MARGIN_NS
+export spl_fp_stat_new_v1, spl_fp_stat_file_v1, spl_fp_memo_path_v1
+export spl_fp_memo_render_v1, spl_fp_memo_parse_v1, spl_fp_memo_load_v1
+export spl_fp_memo_entry_trusted_v1, spl_fp_memo_find_v1, spl_fp_memo_store_v1
