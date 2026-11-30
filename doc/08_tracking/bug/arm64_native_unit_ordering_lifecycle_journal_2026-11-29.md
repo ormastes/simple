@@ -52,5 +52,11 @@ one-field record whose payload is loaded) and `param lt param` for unit-typed
 parameters. Neither side is ever the record pointer. Still refused, by design: two
 different units, a unit against a raw integer, and a plain struct.
 
+Two values are the same unit when their declared types resolve to the same
+canonical type symbol, not merely the same name. A unit that declares its own
+`__lt__` or `__gt__` never takes the payload path: `<` / `>` dispatch to it,
+and `<=` / `>=` stay refused rather than bypass the user's ordering.
+
 Not covered: units over other widths or `f64` are still refused in MIR
-(the spec pins the `f64` refusal), although the matrix allows them.
+(the spec pins the `f64` refusal), although the matrix allows them. Tracked in
+`mir_unit_ordering_non_i64_units_2026-11-30.md`.

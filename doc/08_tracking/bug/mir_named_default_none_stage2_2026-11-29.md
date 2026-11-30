@@ -1,6 +1,6 @@
 # Stage 2 named-call lowering rejects an omitted cross-module None default
 
-**Status** Fixed in source 2026-11-30 for the bootstrap-defaults lane (`work/p3-selfhost-compiler-bugs-20261130`).
+**Status** Partially fixed in source 2026-11-30: the bootstrap-defaults lane only; the surface-row lane is still open (see "Not covered") (`work/p3-selfhost-compiler-bugs-20261130`).
 Verified on the Rust seed interpreter only (diagnostic tier): the MIR slot plan
 and the relocated default. Not yet verified on a rebuilt Stage 2 / Phase 3
 native compiler, and seed-interpreter evidence cannot prove native codegen.
@@ -57,8 +57,10 @@ requires admitted declaration scope: ndn.real.tile.gemm.output_region`). After
 it the call carries every operand: `rt_enum_new/3; ndn.real.tile.gemm/3` for
 the record-valued default and `.../scaled/2` for the scalar one.
 
-Not covered: the PM3 surface-row lane (`surface_fn_param_rows_v1`) carries
+Not covered, still open: the PM3 surface-row lane (`surface_fn_param_rows_v1`) carries
 default flags but no default expressions, so an omitted default there is still
 refused whatever it is, with the same message. Which of the two lanes the
-reported build hit was not established. The record-valued case in the request above is covered
+reported build hit was not established. Fixing it needs the surface row to
+carry which defaults are the built-in `None`; the row format has no such
+column, so it was not done with this change. The record-valued case in the request above is covered
 at MIR-shape level only, not by a native run.

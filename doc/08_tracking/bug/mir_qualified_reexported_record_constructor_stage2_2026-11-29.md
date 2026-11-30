@@ -62,7 +62,8 @@ route: a re-exported constant lowers exactly as the module's own constant. A
 function value read through an alias is not lowered today for the module's own
 function either ("undefined variable"); the re-exported one behaves the same.
 
-The re-export route is gated on `SymbolKind.Module`, so `Enum.Variant` and
+**Native verification pending.** The re-export route is gated on `SymbolKind.Module`
+(`expression_support.spl`, `module_member_callable_v1`), so `Enum.Variant` and
 `Type.member` are not rewritten. Older comments beside it record that this
 comparison once failed to match on the seed. It matches on today's seed; on a
 native compiler it is unverified. If it does not match, the route is a no-op

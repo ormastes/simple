@@ -49,16 +49,25 @@ val MAR_C_OWN_FN_VALUE = "use lib.q.tile as gpu\n\npub fn region() -> i64:\n    
 val MAR_C_REEXPORTED_FN_VALUE = "use lib.q.tile as gpu\n\npub fn region() -> i64:\n    val f = gpu.helper\n    f(1)\n"
 val MAR_C_HIDDEN = "use lib.q.tile as gpu\n\npub fn region() -> i64:\n    val r = gpu.Hidden(h: 1)\n    r.h\n"
 
+# Partial-closure shape: the re-export target is held only as an empty
+# placeholder surface (no declarations, exports or imports).
+val MAR_IR_PLACEHOLDER = ""
+val MAR_TILE_OVER_PLACEHOLDER = "use lib.q.ir.\{Region\}\n\npub fn gemm(a: i64) -> i64:\n    a\n\nexport gemm, Region\n"
+val MAR_C_OWN_ONLY = "use lib.q.tile as gpu\n\npub fn region() -> i64:\n    gpu.gemm(2)\n"
+
 class MarLowered:
     errors: text
     hir: HirModule
     mir: MirModule
 
 fn mar_lower(tile: text, consumer: text) -> MarLowered:
+    mar_lower_with_ir(MAR_IR, tile, consumer)
+
+fn mar_lower_with_ir(ir: text, tile: text, consumer: text) -> MarLowered:
     val logger = Logger(level: 0)
     val names = ["lib.q.ir", "lib.q.tile", "app.q"]
     val paths = ["lib/q/ir.spl", "lib/q/tile.spl", "app/q.spl"]
-    val srcs = [MAR_IR, tile, consumer]
+    val srcs = [ir, tile, consumer]
     var modules: Dict<text, Module> = {}
     var sources: [SourceFile] = []
     var asts: [Module] = []
@@ -85,6 +94,13 @@ fn mar_lower(tile: text, consumer: text) -> MarLowered:
     val mir = lowering.lower_module(consumer_hir, deps)
     for e in lowering.errors: joined = joined + "MIR:" + e.message + "|"
     MarLowered(errors: joined, hir: consumer_hir, mir: mir)
+
+# Only the importer's own HIR errors ("HIR:" segments; providers are "DEPHIR:").
+fn mar_importer_hir_errors(errors: text) -> text:
+    var out = ""
+    for segment in errors.split("|"):
+        if segment.starts_with("HIR:"): out = out + segment + "|"
+    out
 
 # Defining module of the symbol bound to `name` in the consumer, "" when unbound.
 fn mar_owner_of(hir: HirModule, name: text) -> text:
@@ -167,3 +183,12 @@ describe "member re-exported through a module alias":
         val export_use = mar_lower(MAR_TILE_EXPORT_USE, MAR_C_HIDDEN)
         expect(mar_owner_of(export_use.hir, "gpu.Hidden")).to_equal("<unbound>")
         expect(export_use.errors.contains("unresolved method call: Hidden")).to_equal(true)
+
+    it "does not fail an aliased import whose re-export target is a placeholder surface":
+        val lowered = mar_lower_with_ir(MAR_IR_PLACEHOLDER, MAR_TILE_OVER_PLACEHOLDER, MAR_C_OWN_ONLY)
+        # The importer never names the re-export; a worker that holds the
+        # target only as a placeholder must still lower the alias import.
+        expect(mar_importer_hir_errors(lowered.errors)).to_equal("")
+        expect(mar_owner_of(lowered.hir, "gpu.Region")).to_equal("<unbound>")
+        expect(mar_owner_of(lowered.hir, "gpu.gemm")).to_equal("lib.q.tile")
+        expect(mar_region_shape(lowered.mir)).to_equal("0/1")
