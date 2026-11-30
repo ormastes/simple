@@ -561,6 +561,12 @@ online branch keeps its 64 MiB buffered expansion cap. Offline install,
 pack and inspect share the 16 MiB compressed buffered profile. The metadata
 and signature transport keeps its existing limits.
 
+The artifact reader now checks that four header bytes are available before
+indexing the terminator. A fragmented GitHub header exposed an out-of-range
+index in RC.71 with the compact compound guard. The existing artifact SSpec
+covers byte-at-a-time input. The direct RC.71 check stopped at unresolved
+`ArtifactHttpReadV1.feed` dispatch before its first assertion.
+
 A native Windows preview activated a signed 4,209,088-byte offline archive
 and matched the installed binary payload hash. GitHub lists the Windows
 RC.71 bootstrap package at 281,339,578 bytes. End-to-end streaming
