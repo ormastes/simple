@@ -826,6 +826,15 @@ the active pointer contents and timestamp. A corrupted archive failed
 `package-spool-sha256-mismatch` and left the fresh store without an active
 generation or installed payload.
 
+The native Windows fixture then packed and installed the exact published
+RC.71 Phase 4 executable as a compiler variant from a signed local snapshot.
+The canonical archive was 63,222,724 bytes, SHA-256
+`55665aa207e6f23289f240c35a57de7b64a9939f24d87cc22c4ed53c3d44b6b7`.
+The installed payload preserved its original SHA-256, reported
+`Simple v1.0.0-rc.1`, and ran Hello from a clean Git project with no
+`SIMPLE_LIB` override. This covers the compiler and notice payload. The
+full runtime closure and independent release admission remain open.
+
 ## SimpleOS credential compatibility
 
 The legacy SimpleOS registry compares complete records from its existing

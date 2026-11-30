@@ -68,3 +68,14 @@ SHA-256 is
 `c218217a944e8721184b45b2dc16d39ed2d7336fbe6c49d5ae54d6a451b3965a`.
 This probe exercises the checksum and profile guards. Full Windows package
 qualification still needs an actual admitted candidate and installed runtime closure.
+
+The independent [signed compiler install fixture](../../../test/fixtures/pkg/verify_compiler_registry_install.py)
+installed a 63,222,724-byte canonical compiler archive from a local fixture
+registry. Its archive SHA-256 is
+`55665aa207e6f23289f240c35a57de7b64a9939f24d87cc22c4ed53c3d44b6b7`.
+The installed executable retained the original Windows RC.71 SHA-256
+`3cc67ee38ab1fdf46576b671f47ae6fa429f18d30dd8dc2dacc66ff4490b183f`,
+reported `Simple v1.0.0-rc.1`, and ran a committed `src/hello.spl` in a
+fresh Git project without a `SIMPLE_LIB` override. The fixture includes the
+compiler and its notice files. Full compiler and stdlib closure, non-Git
+launch, candidate admission, and release promotion require separate evidence.
