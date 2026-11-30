@@ -1,0 +1,128 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_vulkan_spirv_hex.spl 100%
+# @tag: unit, engine2d, vulkan, spirv
+#
+# Verifies the shared pure-Simple SPIR-V hex decoder and confirms that every
+# hex-encoded SPIR-V blob getter across the 10 backend_vulkan_*spirv*.spl
+# modules decodes to the exact pinned byte length, SPIR-V magic header,
+# interior/trailing sample bytes, and deterministic FNV-1a 32-bit checksum.
+
+use std.spec.{describe, context, it, expect}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_spirv_hex.{spirv_hex_decode}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_spirv.{
+    spirv_noop_storage, spirv_clear, spirv_rect_filled, spirv_resident_scene_consume
+}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_spirv_raster_blobs.{
+    spirv_rect_outline, spirv_circle_filled, spirv_circle_outline, spirv_line,
+    spirv_rounded_rect, spirv_triangle_filled, spirv_gradient_rect, spirv_blit
+}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_glass_material_spirv.{spirv_glass_material}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_affine_coverage_spirv.{spirv_affine_coverage_rect}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_blur_rect_spirv.{spirv_blur_rect}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_rect_batch_spirv.{spirv_rect_batch}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_shadow_rect_spirv.{spirv_shadow_rect}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_css_group_restore_spirv.{spirv_css_group_restore}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_gradient_layer_spirv.{spirv_gradient_layer}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_font_spirv.{
+    spirv_font_atlas_composite, font_atlas_composite_vulkan_spirv_trusted
+}
+
+fn _fnv1a_32(bytes: [u8]) -> i64:
+    var h: i64 = 2166136261
+    var i = 0
+    while i < bytes.len():
+        h = ((h ^ (bytes[i] as i64)) * 16777619) & 0xFFFFFFFF
+        i = i + 1
+    h
+
+fn _assert_spirv_blob(bytes: [u8], expected_len: i64, mid_b0: i64, mid_b1: i64, expected_fnv: i64):
+    expect(bytes.len()).to_equal(expected_len)
+    expect(bytes.len() % 4).to_equal(0)
+    # Little-endian SPIR-V magic 0x07230203
+    expect(bytes[0] as i64).to_equal(0x03)
+    expect(bytes[1] as i64).to_equal(0x02)
+    expect(bytes[2] as i64).to_equal(0x23)
+    expect(bytes[3] as i64).to_equal(0x07)
+    # Interior sample bytes at len / 2
+    val mid = expected_len / 2
+    expect(bytes[mid] as i64).to_equal(mid_b0)
+    expect(bytes[mid + 1] as i64).to_equal(mid_b1)
+    # Trailing OpFunctionEnd word (0x00010038 little-endian -> [0x38, 0x00, 0x01, 0x00])
+    expect(bytes[expected_len - 4] as i64).to_equal(0x38)
+    expect(bytes[expected_len - 3] as i64).to_equal(0x00)
+    expect(bytes[expected_len - 2] as i64).to_equal(0x01)
+    expect(bytes[expected_len - 1] as i64).to_equal(0x00)
+    # Full-blob FNV-1a checksum
+    expect(_fnv1a_32(bytes)).to_equal(expected_fnv)
+
+describe "backend_vulkan_spirv_hex shared decoder":
+
+    context "hex decoding edge cases":
+
+        it "decodes an empty string to an empty byte array":
+            val out = spirv_hex_decode("")
+            expect(out.len()).to_equal(0)
+
+        it "decodes valid lowercase hex bytes":
+            val out = spirv_hex_decode("03022307")
+            expect(out.len()).to_equal(4)
+            expect(out[0] as i64).to_equal(0x03)
+            expect(out[1] as i64).to_equal(0x02)
+            expect(out[2] as i64).to_equal(0x23)
+            expect(out[3] as i64).to_equal(0x07)
+
+        it "decodes uppercase and mixed-case hex bytes identically":
+            val upper = spirv_hex_decode("00FF8A1B")
+            val mixed = spirv_hex_decode("aBcDeF09")
+            expect(upper.len()).to_equal(4)
+            expect(upper[0] as i64).to_equal(0x00)
+            expect(upper[1] as i64).to_equal(0xFF)
+            expect(upper[2] as i64).to_equal(0x8A)
+            expect(upper[3] as i64).to_equal(0x1B)
+            expect(mixed.len()).to_equal(4)
+            expect(mixed[0] as i64).to_equal(0xAB)
+            expect(mixed[1] as i64).to_equal(0xCD)
+            expect(mixed[2] as i64).to_equal(0xEF)
+            expect(mixed[3] as i64).to_equal(0x09)
+
+        it "handles odd-length strings and non-hex characters fail-safe":
+            val odd = spirv_hex_decode("0302a")
+            expect(odd.len()).to_equal(2)
+            expect(odd[0] as i64).to_equal(0x03)
+            expect(odd[1] as i64).to_equal(0x02)
+            val bad = spirv_hex_decode("zzg1!@")
+            expect(bad.len()).to_equal(3)
+            expect(bad[0] as i64).to_equal(0x00)
+            expect(bad[1] as i64).to_equal(0x01)
+            expect(bad[2] as i64).to_equal(0x00)
+
+    context "bit-exact SPIR-V blob parity across all 10 modules":
+
+        it "decodes core SPIR-V kernels from backend_vulkan_spirv":
+            _assert_spirv_blob(spirv_noop_storage(), 384, 2, 0, 216563453)
+            _assert_spirv_blob(spirv_clear(), 1288, 49, 0, 766797642)
+            _assert_spirv_blob(spirv_rect_filled(), 6196, 0, 0, 781999966)
+            _assert_spirv_blob(spirv_resident_scene_consume(), 1488, 20, 0, 3369242541)
+
+        it "decodes all raster SPIR-V kernels from backend_vulkan_spirv_raster_blobs":
+            _assert_spirv_blob(spirv_rect_outline(), 2584, 10, 0, 642194481)
+            _assert_spirv_blob(spirv_circle_filled(), 6108, 0, 0, 164586406)
+            _assert_spirv_blob(spirv_circle_outline(), 2656, 65, 0, 2606180900)
+            _assert_spirv_blob(spirv_line(), 5928, 86, 0, 2020982115)
+            _assert_spirv_blob(spirv_rounded_rect(), 3680, 11, 0, 2597260140)
+            _assert_spirv_blob(spirv_triangle_filled(), 6944, 126, 0, 4160513336)
+            _assert_spirv_blob(spirv_gradient_rect(), 3360, 177, 0, 3840578129)
+            _assert_spirv_blob(spirv_blit(), 10412, 0, 0, 1792737330)
+
+        it "decodes effect and font SPIR-V kernels across dedicated modules":
+            _assert_spirv_blob(spirv_affine_coverage_rect(), 11424, 11, 0, 38459468)
+            _assert_spirv_blob(spirv_blur_rect(), 6544, 132, 0, 2378125883)
+            _assert_spirv_blob(spirv_css_group_restore(), 6524, 0, 0, 1090101824)
+            _assert_spirv_blob(spirv_glass_material(), 20688, 20, 2, 4006368727)
+            _assert_spirv_blob(spirv_gradient_layer(), 15740, 0, 0, 2135309113)
+            _assert_spirv_blob(spirv_rect_batch(), 5848, 68, 0, 3252900827)
+            _assert_spirv_blob(spirv_shadow_rect(), 8968, 65, 0, 2876166313)
+            val font_blob = spirv_font_atlas_composite()
+            _assert_spirv_blob(font_blob, 16652, 0, 0, 4067699563)
+            expect(font_atlas_composite_vulkan_spirv_trusted(font_blob)).to_equal(true)
