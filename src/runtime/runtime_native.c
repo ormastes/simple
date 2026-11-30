@@ -12375,7 +12375,61 @@ typedef struct RtEnumInternEntry {
     int64_t value;
 } RtEnumInternEntry;
 static RtEnumInternEntry rt_enum_intern_table[RT_ENUM_INTERN_MAX];
-static int rt_enum_intern_count = 0;
+/* Entries reserved so far; an entry is visible only through the index. */
+static _Atomic int rt_enum_intern_count = 0;
+/* Open-addressing index over the table: entry number + 1, 0 = empty. The
+ * table used to be searched linearly, so once it was full every box with a
+ * fresh payload (`Some(ptr)`) compared all 4096 entries before allocating.
+ * A slot is written once, by CAS, after its entry is complete: lookups take
+ * no lock and never see a partial entry. Two threads that miss the same key
+ * at the same instant may both add it; the one earlier in probe order wins
+ * every later lookup. Selfcheck: test/rt_enum_intern_index_selfcheck.c */
+#define RT_ENUM_INTERN_INDEX_SLOTS (RT_ENUM_INTERN_MAX * 2) /* at most half full */
+_Static_assert((RT_ENUM_INTERN_INDEX_SLOTS & (RT_ENUM_INTERN_INDEX_SLOTS - 1)) == 0 &&
+    RT_ENUM_INTERN_MAX < 65535, "enum intern index: power-of-two slots, 16-bit entry numbers");
+static _Atomic uint16_t rt_enum_intern_index[RT_ENUM_INTERN_INDEX_SLOTS];
+
+static inline size_t enum_intern_slot(int32_t enum_id, int32_t discriminant, int64_t payload) {
+    uint64_t h = (uint64_t)payload ^ ((uint64_t)(uint32_t)enum_id << 32) ^
+        ((uint64_t)(uint32_t)discriminant << 17);
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return (size_t)h & (RT_ENUM_INTERN_INDEX_SLOTS - 1);
+}
+
+/* The interned object for the key, or 0. */
+static int64_t enum_intern_find(int32_t enum_id, int32_t discriminant, int64_t payload) {
+    size_t i = enum_intern_slot(enum_id, discriminant, payload);
+    for (;;) {
+        uint16_t n = atomic_load_explicit(&rt_enum_intern_index[i], memory_order_acquire);
+        if (n == 0) return 0;
+        const RtEnumInternEntry* e = &rt_enum_intern_table[n - 1];
+        if (e->enum_id == enum_id && e->discriminant == discriminant && e->payload == payload) {
+            return e->value;
+        }
+        i = (i + 1) & (RT_ENUM_INTERN_INDEX_SLOTS - 1);
+    }
+}
+
+/* Intern `value` under the key while the table has room. */
+static void enum_intern_add(int32_t enum_id, int32_t discriminant, int64_t payload, int64_t value) {
+    int n = atomic_load_explicit(&rt_enum_intern_count, memory_order_relaxed);
+    do {
+        if (n >= RT_ENUM_INTERN_MAX) return;
+    } while (!atomic_compare_exchange_weak_explicit(&rt_enum_intern_count, &n, n + 1,
+        memory_order_relaxed, memory_order_relaxed));
+    rt_enum_intern_table[n] = (RtEnumInternEntry){enum_id, discriminant, payload, value};
+    size_t i = enum_intern_slot(enum_id, discriminant, payload);
+    for (;;) {
+        uint16_t empty = 0;
+        if (atomic_compare_exchange_strong_explicit(&rt_enum_intern_index[i], &empty, (uint16_t)(n + 1),
+                memory_order_release, memory_order_relaxed)) {
+            return;
+        }
+        i = (i + 1) & (RT_ENUM_INTERN_INDEX_SLOTS - 1);
+    }
+}
 
 /* Payload-less variants are process-lifetime singletons, even inside a
  * transient scope (bug option_struct_none_box_freed_by_transient_scope_2026_11_09).
@@ -12507,13 +12561,8 @@ int64_t rt_enum_new(int32_t enum_id, int32_t discriminant, int64_t payload) {
     }
     const int transient = rt_core_transient_scope_for_new_object() != 0;
     if (!transient) {
-        for (int i = 0; i < rt_enum_intern_count; i++) {
-            if (rt_enum_intern_table[i].enum_id == enum_id &&
-                rt_enum_intern_table[i].discriminant == discriminant &&
-                rt_enum_intern_table[i].payload == payload) {
-                return rt_enum_intern_table[i].value;
-            }
-        }
+        int64_t interned = enum_intern_find(enum_id, discriminant, payload);
+        if (interned) return interned;
     }
     RtCoreEnum* value = (RtCoreEnum*)rt_observed_calloc_v1(1, sizeof(RtCoreEnum));
     if (!value) return rt_core_nil();
@@ -12526,13 +12575,7 @@ int64_t rt_enum_new(int32_t enum_id, int32_t discriminant, int64_t payload) {
         return rt_core_nil();
     }
     int64_t tagged = (int64_t)(((uint64_t)(uintptr_t)value) | RT_VALUE_TAG_HEAP);
-    if (!transient && rt_enum_intern_count < RT_ENUM_INTERN_MAX) {
-        rt_enum_intern_table[rt_enum_intern_count].enum_id = enum_id;
-        rt_enum_intern_table[rt_enum_intern_count].discriminant = discriminant;
-        rt_enum_intern_table[rt_enum_intern_count].payload = payload;
-        rt_enum_intern_table[rt_enum_intern_count].value = tagged;
-        rt_enum_intern_count++;
-    }
+    if (!transient) enum_intern_add(enum_id, discriminant, payload, tagged);
     return tagged;
 }
 
