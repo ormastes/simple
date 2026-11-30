@@ -1,0 +1,301 @@
+# Bug-DB-Driven Deterministic AI Defect Prevention Lint Rules (DET001..DET010)
+#
+# Architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md §16.2
+# Research: doc/01_research/local/deterministic_architecture_bug_db_prevention.md
+#
+# CRITICAL PERF RULE: Every rule in this module is registered under Medium or High
+# cost tiers in rule_cost_tier.spl so NormalBuild (`--fast` / `--quick` / normal compile)
+# NEVER executes them, while `--diagnostic`, `--analytic`, and default `simple lint`
+# run them automatically.
+
+struct DetLintFinding:
+    code: text
+    rule_name: text
+    line: i64
+    severity: text
+    message: text
+    fix_hint: text
+
+pub struct DetRuleRequest:
+    rule_name: text
+    path: text
+    content: text
+
+fn _is_test_path(path: text) -> bool:
+    path.contains("test/") or path.ends_with("_spec.spl") or path.ends_with("_test.spl")
+
+fn _is_shell_gate_path(path: text) -> bool:
+    path.ends_with(".shs") or path.ends_with(".sh")
+
+fn check_det001_sspec_vacuity(path: text, lines: [text]) -> [DetLintFinding]:
+    """DET001 (High): catch vacuous specs, pass_todo, tautological true==true, empty it blocks."""
+    var out: [DetLintFinding] = []
+    if not _is_test_path(path):
+        return out
+    var idx: i64 = 0
+    while idx < lines.len():
+        val line = lines[idx]
+        val trimmed = line.trim()
+        val line_no = idx + 1
+        if trimmed.contains("pass_todo"):
+            out.push(DetLintFinding("DET001", "det_sspec_vacuity", line_no, "deny",
+                "pass_todo placeholder in spec masks unverified behavior",
+                "Replace pass_todo with a concrete assertion or fail-fast assert(false)"))
+        elif trimmed.contains("expect(true).to_equal(true)") or trimmed.contains("expect(true).to_be(true)"):
+            out.push(DetLintFinding("DET001", "det_sspec_vacuity", line_no, "deny",
+                "tautological expect(true) assertion provides zero defect detection",
+                "Assert an observable output or state invariant"))
+        elif trimmed.contains("file_exists(") and trimmed.contains("to_equal(false)") and not trimmed.contains("setup"):
+            out.push(DetLintFinding("DET001", "det_sspec_vacuity", line_no, "warn",
+                "negative file_exists check without positive fixture risks missing-path vacuity (835-spec class)",
+                "Assert the positive file/target exists before asserting absence of a variant"))
+        elif trimmed.starts_with("it "):
+            if idx + 1 >= lines.len() or lines[idx + 1].trim() == "" or lines[idx + 1].trim().starts_with("it "):
+                out.push(DetLintFinding("DET001", "det_sspec_vacuity", line_no, "deny",
+                    "empty SSpec example body",
+                    "Add executable test steps and real expectations"))
+        idx = idx + 1
+    out
+
+fn check_det002_silent_fallback_stub(path: text, lines: [text]) -> [DetLintFinding]:
+    """DET002 (Medium): catch stub/placeholder returns and faked GPU/provider provenance in src/."""
+    var out: [DetLintFinding] = []
+    if _is_test_path(path) or not path.contains("src/"):
+        return out
+    var idx: i64 = 0
+    while idx < lines.len():
+        val trimmed = lines[idx].trim()
+        val line_no = idx + 1
+        if trimmed.contains("not implemented") and (trimmed.contains("return") or trimmed.starts_with("\"")):
+            out.push(DetLintFinding("DET002", "det_silent_fallback_stub", line_no, "warn",
+                "unimplemented placeholder string returned instead of explicit Unsupported/Err",
+                "Return Err/Unsupported or implement the required operation"))
+        if trimmed.contains("SIMPLE_FAKE_GPU") or trimmed.contains("fake_gpu_provenance"):
+            out.push(DetLintFinding("DET002", "det_silent_fallback_stub", line_no, "deny",
+                "faked hardware/provider provenance via environment override",
+                "Require real device/provider dispatch or return Unsupported"))
+        idx = idx + 1
+    out
+
+fn check_det003_non_atomic_lock_race(path: text, lines: [text]) -> [DetLintFinding]:
+    """DET003 (Medium): catch non-atomic check-then-write/delete lock acquisition (3 P0 lock bugs)."""
+    var out: [DetLintFinding] = []
+    if _is_test_path(path):
+        return out
+    var idx: i64 = 0
+    while idx < lines.len():
+        val trimmed = lines[idx].trim()
+        val line_no = idx + 1
+        if trimmed.contains("if ") and trimmed.contains("file_exists(") and trimmed.contains("lock"):
+            var look = idx + 1
+            while look < lines.len() and look <= idx + 4:
+                val nxt = lines[look].trim()
+                if nxt.contains("file_write(") or nxt.contains("file_delete(") or nxt.contains("file_remove("):
+                    out.push(DetLintFinding("DET003", "det_non_atomic_lock_race", line_no, "deny",
+                        "check-then-write/delete lock race allows live-lock theft",
+                        "Use atomic exclusive lock creation (O_CREAT|O_EXCL / hardlink lock) with epoch/PID verification"))
+                    break
+                look = look + 1
+        idx = idx + 1
+    out
+
+fn check_det004_hidden_global_or_sleep_sync(path: text, lines: [text]) -> [DetLintFinding]:
+    """DET004 (Medium): catch unguarded mutable g_* globals in reentrant paths & sleep-as-sync."""
+    var out: [DetLintFinding] = []
+    if _is_test_path(path):
+        return out
+    var idx: i64 = 0
+    var in_loop = false
+    while idx < lines.len():
+        val line = lines[idx]
+        val trimmed = line.trim()
+        val line_no = idx + 1
+        if trimmed.starts_with("var g_"):
+            out.push(DetLintFinding("DET004", "det_hidden_global_or_sleep_sync", line_no, "warn",
+                "mutable process-global 'var g_*' risks reentrancy/call-boundary corruption",
+                "Thread explicit context/state or immutable published snapshot instead of global mutable state"))
+        if trimmed.starts_with("while ") or trimmed.starts_with("for "):
+            in_loop = true
+        elif not line.starts_with(" ") and not line.starts_with("\t") and trimmed != "":
+            in_loop = false
+        if in_loop and (trimmed.contains("sleep(") or trimmed.contains("thread_sleep(")):
+            out.push(DetLintFinding("DET004", "det_hidden_global_or_sleep_sync", line_no, "warn",
+                "sleep() inside retry/wait loop used as synchronization",
+                "Use deterministic completion events, leases, or condition signals"))
+        idx = idx + 1
+    out
+
+fn check_det005_quadratic_or_full_scan(path: text, lines: [text]) -> [DetLintFinding]:
+    """DET005 (High): catch quadratic slice/find loops and unguarded full-collection invariant scans."""
+    var out: [DetLintFinding] = []
+    if _is_test_path(path):
+        return out
+    var idx: i64 = 0
+    var in_loop = false
+    while idx < lines.len():
+        val line = lines[idx]
+        val trimmed = line.trim()
+        val line_no = idx + 1
+        if trimmed.starts_with("while ") or trimmed.starts_with("for "):
+            in_loop = true
+        elif not line.starts_with(" ") and not line.starts_with("\t") and trimmed != "":
+            in_loop = false
+        if in_loop and trimmed.contains(".slice(") and trimmed.contains(".index_of("):
+            out.push(DetLintFinding("DET005", "det_quadratic_or_full_scan", line_no, "warn",
+                "repeated slice + index_of inside loop risks O(n^2) CPU/memory blowup",
+                "Maintain cursor/byte offset or index table outside the loop"))
+        if trimmed.contains("scan_all_invariants(") and not path.contains("diagnostic"):
+            out.push(DetLintFinding("DET005", "det_quadratic_or_full_scan", line_no, "deny",
+                "full-state invariant scan outside diagnostic runtime violates INV-01",
+                "Restrict full scans to Diagnostic profile; use qualified incremental O(k) monitor"))
+        idx = idx + 1
+    out
+
+fn check_det006_arch_boundary_bleed(path: text, lines: [text]) -> [DetLintFinding]:
+    """DET006 (Medium): catch compiler->os bleed, non-HAL arch/ imports, and unprefixed bare externs."""
+    var out: [DetLintFinding] = []
+    if _is_test_path(path):
+        return out
+    val is_compiler = path.contains("src/compiler/")
+    val is_hal_or_arch = path.contains("/arch/") or path.contains("/hal/") or path.contains("/sosix/")
+    var idx: i64 = 0
+    while idx < lines.len():
+        val trimmed = lines[idx].trim()
+        val line_no = idx + 1
+        if trimmed.starts_with("use "):
+            if is_compiler and (trimmed.contains("os.") or trimmed.contains("src.os.")):
+                out.push(DetLintFinding("DET006", "det_arch_boundary_bleed", line_no, "deny",
+                    "compiler module imports OS kernel/driver closure (ARCH-OS-001)",
+                    "Depend on compiler.common contracts or HAL interfaces instead of os.*"))
+            if not is_hal_or_arch and trimmed.contains(".arch."):
+                out.push(DetLintFinding("DET006", "det_arch_boundary_bleed", line_no, "deny",
+                    "direct .arch. import outside HAL/SOSIX/arch boundary (ARCH-HAL-001)",
+                    "Route architecture-specific operations through HAL/SOSIX traits"))
+        if trimmed.starts_with("extern fn ") and not trimmed.contains("rt_") and not trimmed.contains("spl_"):
+            out.push(DetLintFinding("DET006", "det_arch_boundary_bleed", line_no, "warn",
+                "unprefixed bare extern fn risks runtime symbol collision/unvalidated ABI",
+                "Use canonical rt_*/spl_* prefixed SFFI wrapper and register in provider manifest"))
+        idx = idx + 1
+    out
+
+fn check_det007_duplicate_symbol_or_private_import(path: text, lines: [text]) -> [DetLintFinding]:
+    """DET007 (Medium): catch duplicate fn definitions in one file and cross-module _private imports."""
+    var out: [DetLintFinding] = []
+    if _is_test_path(path):
+        return out
+    var seen_fns: [text] = []
+    var idx: i64 = 0
+    while idx < lines.len():
+        val line = lines[idx]
+        val trimmed = line.trim()
+        val line_no = idx + 1
+        if trimmed.starts_with("use ") and trimmed.contains(".{{"):
+            val brace_idx = trimmed.find(".{{")
+            if brace_idx >= 0:
+                val tail = trimmed.slice(brace_idx + 3, trimmed.len())
+                for sym in tail.replace("}", "").split(","):
+                    val s = sym.trim()
+                    if s.starts_with("_") and s != "_":
+                        out.push(DetLintFinding("DET007", "det_duplicate_symbol_or_private_import", line_no, "warn",
+                            "cross-module import of private '_'-prefixed symbol '" + s + "'",
+                            "Export a typed public API or keep helper internal to its owning module"))
+        if not line.starts_with(" ") and not line.starts_with("\t") and (trimmed.starts_with("fn ") or trimmed.starts_with("pub fn ")):
+            val without_pub = if trimmed.starts_with("pub fn "): trimmed.slice(7, trimmed.len()) else: trimmed.slice(3, trimmed.len())
+            val paren = without_pub.find("(")
+            if paren > 0:
+                val fn_name = without_pub.slice(0, paren).trim()
+                if seen_fns.contains(fn_name):
+                    out.push(DetLintFinding("DET007", "det_duplicate_symbol_or_private_import", line_no, "deny",
+                        "duplicate top-level function definition '" + fn_name + "' in same file",
+                        "Remove the duplicate live definition and keep one canonical owner"))
+                else:
+                    seen_fns.push(fn_name)
+        idx = idx + 1
+    out
+
+fn check_det008_fail_open_gate_or_orphan_check(path: text, lines: [text]) -> [DetLintFinding]:
+    """DET008 (Medium): catch fail-open shell gates and non-portable GNU find -perm /."""
+    var out: [DetLintFinding] = []
+    if not _is_shell_gate_path(path):
+        return out
+    var has_strict_mode = false
+    var idx: i64 = 0
+    while idx < lines.len():
+        val trimmed = lines[idx].trim()
+        val line_no = idx + 1
+        if trimmed.starts_with("set -e") or trimmed.starts_with("set -eu"):
+            has_strict_mode = true
+        if trimmed.contains("find ") and trimmed.contains("-perm /"):
+            out.push(DetLintFinding("DET008", "det_fail_open_gate_or_orphan_check", line_no, "deny",
+                "GNU-only 'find -perm /' fails open on BSD/macOS (P0 fail-open gate class)",
+                "Use POSIX-portable permission flags or explicit status checks"))
+        idx = idx + 1
+    if not has_strict_mode and not lines.is_empty():
+        out.push(DetLintFinding("DET008", "det_fail_open_gate_or_orphan_check", 1, "warn",
+            "gate/check shell script missing 'set -e' / 'set -eu' risks silent fail-open",
+            "Add 'set -eu' and explicitly classify error exits"))
+    out
+
+fn check_det009_option_scalar_or_utf8_mismatch(path: text, lines: [text]) -> [DetLintFinding]:
+    """DET009 (Medium): catch nil/None match on explicit scalar params & byte-indexed char assumptions."""
+    var out: [DetLintFinding] = []
+    if _is_test_path(path):
+        return out
+    var idx: i64 = 0
+    while idx < lines.len():
+        val trimmed = lines[idx].trim()
+        val line_no = idx + 1
+        if (trimmed.contains("fn ") and (trimmed.contains(": i64)") or trimmed.contains(": bool)"))):
+            if idx + 1 < lines.len() and (lines[idx + 1].contains("case None:") or lines[idx + 1].contains("case nil:")):
+                out.push(DetLintFinding("DET009", "det_option_scalar_or_utf8_mismatch", line_no, "warn",
+                    "matching None/nil immediately on non-Optional scalar parameter",
+                    "Declare Option<T> / T? explicitly or match scalar values"))
+        if trimmed.contains(".char_code_at(") and not trimmed.contains("utf8"):
+            out.push(DetLintFinding("DET009", "det_option_scalar_or_utf8_mismatch", line_no, "warn",
+                "char_code_at index may mix byte vs codepoint offsets on UTF-8 text",
+                "Use byte_at / codepoint iterator explicitly"))
+        idx = idx + 1
+    out
+
+fn check_det010_swallowed_error_or_missing_guard(path: text, lines: [text]) -> [DetLintFinding]:
+    """DET010 (Medium): catch ignored Result/write errors (`val _ = file_write(...)`) & unchecked error status."""
+    var out: [DetLintFinding] = []
+    if _is_test_path(path):
+        return out
+    var idx: i64 = 0
+    while idx < lines.len():
+        val trimmed = lines[idx].trim()
+        val line_no = idx + 1
+        if trimmed.starts_with("val _ = file_write(") or trimmed.starts_with("val _ = file_atomic_write(") or trimmed.starts_with("val _ = dir_create_all("):
+            out.push(DetLintFinding("DET010", "det_swallowed_error_or_missing_guard", line_no, "warn",
+                "persistence/filesystem write result explicitly discarded via 'val _ = ...'",
+                "Check and propagate the boolean/Result status"))
+        idx = idx + 1
+    out
+
+pub fn run_deterministic_ai_rule_req(req: DetRuleRequest) -> [DetLintFinding]:
+    run_deterministic_ai_rule(req.rule_name, req.path, req.content)
+
+fn run_deterministic_ai_rule(rule_name: text, path: text, content: text) -> [DetLintFinding]:
+    val lines = content.split("\n")
+    if rule_name == "det_sspec_vacuity":
+        return check_det001_sspec_vacuity(path, lines)
+    if rule_name == "det_silent_fallback_stub":
+        return check_det002_silent_fallback_stub(path, lines)
+    if rule_name == "det_non_atomic_lock_race":
+        return check_det003_non_atomic_lock_race(path, lines)
+    if rule_name == "det_hidden_global_or_sleep_sync":
+        return check_det004_hidden_global_or_sleep_sync(path, lines)
+    if rule_name == "det_quadratic_or_full_scan":
+        return check_det005_quadratic_or_full_scan(path, lines)
+    if rule_name == "det_arch_boundary_bleed":
+        return check_det006_arch_boundary_bleed(path, lines)
+    if rule_name == "det_duplicate_symbol_or_private_import":
+        return check_det007_duplicate_symbol_or_private_import(path, lines)
+    if rule_name == "det_fail_open_gate_or_orphan_check":
+        return check_det008_fail_open_gate_or_orphan_check(path, lines)
+    if rule_name == "det_option_scalar_or_utf8_mismatch":
+        return check_det009_option_scalar_or_utf8_mismatch(path, lines)
+    if rule_name == "det_swallowed_error_or_missing_guard":
+        return check_det010_swallowed_error_or_missing_guard(path, lines)
+    []

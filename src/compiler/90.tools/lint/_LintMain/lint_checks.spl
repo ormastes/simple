@@ -15,6 +15,7 @@ use compiler.tools.lint._LintMain.rule_cost_tier.{
 use compiler.tools.lint._LintMain.traceability_and_assertions.{is_test_like_file}
 use compiler.tools.lint._LintMain.wm_lane_boundary_lints.{lint_wm_lane_boundary}
 use compiler.tools.lint.rules.perf_analysis_rule.{run_admitted_perf_analysis_lints_v1}
+use compiler.semantics.lint.deterministic_ai_rules.{DetRuleRequest, run_deterministic_ai_rule_req}
 # Simple Language Linter
 # Semantic lints for code quality and safety
 # Usage: simple_lint <file.spl> [--deny-all] [--warn-all]
@@ -431,6 +432,7 @@ impl Linter:
         self.check_wm_lane_boundary(file_config, path, content)
         self.check_gpu_2d_perf(file_config, path, content)
         self.check_perf_analysis_rules(file_config, path, content)
+        self.check_deterministic_ai_rules(file_config, path, content)
 
         # Gate EasyFix registry producers BEFORE building FixUnit or invoking rules
         # Catch-all fixes from `L:non_exhaustive_match`, keyed by the match
@@ -695,6 +697,28 @@ impl Linter:
     me check_perf_analysis_rules(file_config: LintConfig, path: String, content: String):
         for result in run_admitted_perf_analysis_lints_v1(file_config, path, content):
             self.results.push(result)
+
+    me check_deterministic_ai_rules(file_config: LintConfig, path: String, content: String):
+        val det_rules = [
+            "det_sspec_vacuity",
+            "det_silent_fallback_stub",
+            "det_non_atomic_lock_race",
+            "det_hidden_global_or_sleep_sync",
+            "det_quadratic_or_full_scan",
+            "det_arch_boundary_bleed",
+            "det_duplicate_symbol_or_private_import",
+            "det_fail_open_gate_or_orphan_check",
+            "det_option_scalar_or_utf8_mismatch",
+            "det_swallowed_error_or_missing_guard"
+        ]
+        for rule_name in det_rules:
+            if lint_admit_and_record_v1(file_config, rule_name):
+                val req = DetRuleRequest(rule_name: rule_name, path: path, content: content)
+                for finding in run_deterministic_ai_rule_req(req):
+                    val lvl = if finding.severity == "deny": LintLevel.Deny else: LintLevel.Warn
+                    val diag = LintDiag.new(finding.code, lvl, LintCategory.Correctness, finding.message)
+                        .with_fix(finding.fix_hint)
+                    self.results.push(LintRunResult.new(path, finding.line, 0, diag))
 
     me check_line(path: String, line_num: i64, line: String):
         self.check_line_gated(path, line_num, line, true, true, true, true, true, true, true)

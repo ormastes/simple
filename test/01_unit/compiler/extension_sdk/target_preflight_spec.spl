@@ -1,0 +1,89 @@
+# Purpose and audience: executable specification for M2 extension SDK bounded schemas and V0/V2 early target preflight.
+# @req REQ-DET-ARCH-BE-01 REQ-DET-ARCH-BE-02 REQ-DET-ARCH-BE-03
+# architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md
+
+use std.spec
+use std.spec.step
+use compiler.common.extension_sdk.provider_manifest.{
+    SchemaConstraintKind, BoundedSchemaConstraint, PackageIdentityV1,
+    LoweringRegistrationEntry, GeneratedLoweringTable, ProviderManifestV1,
+    evaluate_bounded_constraint
+}
+use compiler.common.extension_sdk.target_preflight.{
+    RequirementSeverity, DomainOperationUse, preflight_v0_package,
+    preflight_v2_target_requirements, preflight_extern_symbols, preflight_abi_layout
+}
+
+fn _valid_manifest() -> ProviderManifestV1:
+    val id = PackageIdentityV1("pkg.nvidia.tile", "1.0.0", "1.0.0", "1.0.0", 1, "sha256-pkg", true)
+    val table = GeneratedLoweringTable.from_entries("backend.tile.nvidia", [
+        LoweringRegistrationEntry("tile.load", "f16x16", true, false),
+        LoweringRegistrationEntry("nvidia.tma.load", "f16x64", true, false)
+    ])
+    val constraints = [
+        BoundedSchemaConstraint("stages", SchemaConstraintKind.BoundedRange, "", 1, 4, 0),
+        BoundedSchemaConstraint("warp_width", SchemaConstraintKind.DivisibleBy, "", 0, 0, 32)
+    ]
+    ProviderManifestV1(
+        identity: id,
+        domain_id: "compute.tile",
+        target_triple: "nvptx64-nvidia-cuda",
+        required_capabilities: ["tensor_core"],
+        supported_capabilities: ["tensor_core", "async_copy"],
+        extern_symbols: ["rt_tile_launch", "spl_cuda_sync"],
+        abi_layout_digest: "abi-v1-abcd",
+        constraints: constraints,
+        lowering_table: table,
+        unknown_schema_feature: ""
+    )
+
+describe "Extension SDK bounded schema & V0/V2 early target preflight (BE-01..BE-03)":
+    it "rejects unknown schema features, corrupt bounds, ABI mismatches, and untrusted packages at V0 (BE-02)":
+        step("accept valid manifest at host ABI major 1")
+        val ok_m = _valid_manifest()
+        expect(preflight_v0_package(ok_m, 1).admitted).to_equal(true)
+
+        step("reject ABI mismatch")
+        expect(preflight_v0_package(ok_m, 2).admitted).to_equal(false)
+
+        step("reject unknown required schema feature")
+        var unk = _valid_manifest()
+        unk.unknown_schema_feature = "experimental_dyn_hook"
+        expect(preflight_v0_package(unk, 1).admitted).to_equal(false)
+
+        step("reject corrupt range bounds")
+        var bad_bounds = _valid_manifest()
+        bad_bounds.constraints = [BoundedSchemaConstraint("stages", SchemaConstraintKind.BoundedRange, "", 5, 1, 0)]
+        expect(preflight_v0_package(bad_bounds, 1).admitted).to_equal(false)
+
+        step("evaluate valid bounded range and divisibility constraints")
+        expect(evaluate_bounded_constraint(ok_m.constraints[0], true, "", 3, [])).to_equal(true)
+        expect(evaluate_bounded_constraint(ok_m.constraints[0], true, "", 8, [])).to_equal(false)
+        expect(evaluate_bounded_constraint(ok_m.constraints[1], true, "", 64, [])).to_equal(true)
+
+    it "fails early with E-DOM-021 on unimplemented semantic ops while warning only on advisory hints (BE-01, BE-03)":
+        step("required missing lowering blocks target admission before codegen")
+        val m = _valid_manifest()
+        val bad_use = [DomainOperationUse("compute.spl:17:9", "compute.tile", "compute.tile.ext.nvidia", "nvidia.tma.load", "f32x128", RequirementSeverity.SemanticRequired)]
+        val r_bad = preflight_v2_target_requirements(bad_use, m, 1)
+        expect(r_bad.admitted).to_equal(false)
+        expect(r_bad.diagnostics[0].code).to_equal("E-DOM-021")
+        expect(r_bad.diagnostics[0].render()).to_contain("target admission blocked")
+
+        step("advisory hint missing specialization warns without blocking")
+        val hint_use = [DomainOperationUse("compute.spl:12:5", "compute.tile", "compute.tile.ext.nvidia", "nvidia.pipeline.hint", "stages=3", RequirementSeverity.AdvisoryHint)]
+        val r_hint = preflight_v2_target_requirements(hint_use, m, 1)
+        expect(r_hint.admitted).to_equal(true)
+        expect(r_hint.diagnostics[0].is_advisory).to_equal(true)
+
+    it "catches unregistered extern/SFFI symbols and ABI layout skew at V2 preflight":
+        step("reject unregistered extern symbol")
+        val m = _valid_manifest()
+        val ext_bad = preflight_extern_symbols(["rt_tile_launch", "unregistered_cuda_stub"], m, "tile.spl:40:1")
+        expect(ext_bad.admitted).to_equal(false)
+        expect(ext_bad.diagnostics[0].code).to_equal("E-EXT-001")
+
+        step("reject ABI layout digest skew")
+        val abi_bad = preflight_abi_layout("abi-v1-host-different", m, "tile.spl:1:1")
+        expect(abi_bad.admitted).to_equal(false)
+        expect(abi_bad.diagnostics[0].code).to_equal("E-ABI-001")

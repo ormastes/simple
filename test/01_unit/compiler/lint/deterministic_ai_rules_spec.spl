@@ -1,0 +1,87 @@
+# Purpose and audience: executable specification proving DET001..DET010 catch Bug-DB P0-P3 defect classes while staying skipped on NormalBuild (--fast).
+# @req REQ-DET-ARCH-BUGDB-PREVENTION REQ-DET-ARCH-PROF-01
+# architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md
+# research: doc/01_research/local/deterministic_architecture_bug_db_prevention.md
+
+use std.spec
+use std.spec.step
+use compiler.semantics.lint.deterministic_ai_rules.{DetRuleRequest, run_deterministic_ai_rule_req}
+use compiler.tools.lint.main.{Linter, LintConfig, lint_cli_source}
+use compiler.tools.lint._LintMain.rule_cost_tier.{
+    LintCostTier, lint_rule_cost_tier, lint_apply_fast_profile,
+    lint_reset_invocation_counts_v1, lint_rule_invocation_count_v1,
+    lint_rule_cost_skip_count_v1
+}
+
+describe "Bug-DB Deterministic AI Prevention Lint Rules (DET001..DET010)":
+    it "detects all 10 P0/P1/P2/P3 Bug-DB defect classes with negative and positive controls":
+        step("DET001 catches pass_todo and expect(true).to_equal(true) in specs")
+        val f1 = run_deterministic_ai_rule_req(DetRuleRequest("det_sspec_vacuity", "test/01_unit/foo_spec.spl", "it \"x\":\n    expect(true).to_equal(true)\n"))
+        expect(f1.len()).to_be_greater_than(0)
+        expect(f1[0].code).to_equal("DET001")
+        expect(run_deterministic_ai_rule_req(DetRuleRequest("det_sspec_vacuity", "test/01_unit/foo_spec.spl", "it \"x\":\n    expect(1 + 1).to_equal(2)\n")).len()).to_equal(0)
+
+        step("DET002 catches placeholder not-implemented stub and fake GPU env provenance")
+        val f2 = run_deterministic_ai_rule_req(DetRuleRequest("det_silent_fallback_stub", "src/lib/gpu/disp.spl", "fn run() -> text:\n    return \"not implemented\"\n"))
+        expect(f2[0].code).to_equal("DET002")
+
+        step("DET003 catches check-then-write lock race")
+        val f3 = run_deterministic_ai_rule_req(DetRuleRequest("det_non_atomic_lock_race", "src/app/daemon/lock.spl", "if file_exists(lock_path):\n    file_delete(lock_path)\n    file_write(lock_path, pid)\n"))
+        expect(f3[0].code).to_equal("DET003")
+
+        step("DET004 catches unguarded var g_* globals and sleep-in-loop")
+        val f4 = run_deterministic_ai_rule_req(DetRuleRequest("det_hidden_global_or_sleep_sync", "src/compiler/50.mir/lower.spl", "var g_pending_defers: [i64] = []\nwhile waiting:\n    sleep(10)\n"))
+        expect(f4.len()).to_equal(2)
+
+        step("DET005 catches loop slice+index_of quadratic pattern and production scan_all_invariants")
+        val f5 = run_deterministic_ai_rule_req(DetRuleRequest("det_quadratic_or_full_scan", "src/runtime/text.spl", "while i < n:\n    val k = s.slice(i, n).index_of(\"a\")\n"))
+        expect(f5[0].code).to_equal("DET005")
+
+        step("DET006 catches compiler->os import bleed and direct .arch. import outside HAL")
+        val f6 = run_deterministic_ai_rule_req(DetRuleRequest("det_arch_boundary_bleed", "src/compiler/80.driver/entry.spl", "use os.drivers.nvme\nuse app.kernel.arch.arm64.boot\n"))
+        expect(f6.len()).to_equal(2)
+
+        step("DET007 catches duplicate top-level fn definition in same file")
+        val f7 = run_deterministic_ai_rule_req(DetRuleRequest("det_duplicate_symbol_or_private_import", "src/compiler/95.interp/eval.spl", "fn eval_text_method() -> i64:\n    1\nfn eval_text_method() -> i64:\n    2\n"))
+        expect(f7[0].code).to_equal("DET007")
+
+        step("DET008 catches GNU find -perm / fail-open gate script")
+        val f8 = run_deterministic_ai_rule_req(DetRuleRequest("det_fail_open_gate_or_orphan_check", "scripts/check/capsule.shs", "#!/bin/sh\nfind . -perm /0222\n"))
+        expect(f8.len()).to_be_greater_than(0)
+
+        step("DET009 catches case None on explicit scalar param")
+        val f9 = run_deterministic_ai_rule_req(DetRuleRequest("det_option_scalar_or_utf8_mismatch", "src/compiler/50.mir/f.spl", "fn foo(x: i64) -> i64:\n    case None: 0\n"))
+        expect(f9[0].code).to_equal("DET009")
+
+        step("DET010 catches discarded file_write result")
+        val f10 = run_deterministic_ai_rule_req(DetRuleRequest("det_swallowed_error_or_missing_guard", "src/app/build/out.spl", "val _ = file_write(\"a.txt\", \"ok\")\n"))
+        expect(f10[0].code).to_equal("DET010")
+
+    it "classifies all DET rules as Medium/High and skips all 10 under NormalBuild (--fast) while running them in DefaultLint":
+        step("verify cost tiers are never Low")
+        expect(lint_rule_cost_tier("det_sspec_vacuity") == LintCostTier.High).to_be(true)
+        expect(lint_rule_cost_tier("det_quadratic_or_full_scan") == LintCostTier.High).to_be(true)
+        expect(lint_rule_cost_tier("det_non_atomic_lock_race") == LintCostTier.Medium).to_be(true)
+        expect(lint_rule_cost_tier("det_arch_boundary_bleed") == LintCostTier.Medium).to_be(true)
+
+        val bad_src = "use os.drivers.nvme\nvar g_leak: i64 = 0\nfn dup() -> i64:\n    1\nfn dup() -> i64:\n    2\n"
+
+        step("run live Linter with NormalBuild (--fast): DET rules must be cost-skipped with zero invocations")
+        lint_reset_invocation_counts_v1()
+        var fast_linter = Linter.new(false)
+        lint_apply_fast_profile(fast_linter.config)
+        val fast_res = lint_cli_source(fast_linter, "src/compiler/80.driver/demo.spl", bad_src)
+        expect(lint_rule_invocation_count_v1("det_arch_boundary_bleed")).to_equal(0)
+        expect(lint_rule_cost_skip_count_v1("det_arch_boundary_bleed")).to_be_greater_than(0)
+        expect(lint_rule_invocation_count_v1("det_duplicate_symbol_or_private_import")).to_equal(0)
+        expect(fast_res.len()).to_equal(0)
+
+        step("run live Linter with DefaultLint: DET004, DET006, DET007 trigger")
+        lint_reset_invocation_counts_v1()
+        var full_linter = Linter.new(false)
+        val full_res = lint_cli_source(full_linter, "src/compiler/80.driver/demo.spl", bad_src)
+        expect(lint_rule_invocation_count_v1("det_arch_boundary_bleed")).to_equal(1)
+        val codes = [r.lint.code for r in full_res]
+        expect(codes).to_contain("DET006")
+        expect(codes).to_contain("DET007")
+        expect(codes).to_contain("DET004")
