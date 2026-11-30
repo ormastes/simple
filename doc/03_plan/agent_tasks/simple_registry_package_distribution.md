@@ -763,6 +763,15 @@ creation passed on the native Windows package CLI built from diagnostic overlay
 The fixture confirmed identical request ID and output mtime on retry, rejected a
 foreign repository URL, and preserved a conflicting output file.
 
+The native client also packed the registered `@ormastes/greeting` source from
+`d1efbfa0e95d15ac1bcf3e49cabf5017619006c1` for `simple.official`. An independent
+tar reader verified the canonical member order and exact source bytes. The
+local archive SHA-256 is
+`31f971b44ecbff33dddfa7492dbf24a6060f3c7e25baf5f6cdf88d11badc39bf` and its
+prepared request ID is
+`1f50053791c28836eda11cb865b4b1e0e05efd830bf3d500ac88735cf84ed78d`.
+The proposal points to the intended release URL, pending hosted asset evidence.
+
 The release review reader accepts the proposal, the reviewed namespace ledger
 and separately obtained GitHub owner and repository IDs. It reconstructs the
 exact sidecar representation and returns every declared variant for further
