@@ -384,32 +384,35 @@ SIMPLE
 }
 
 # Warm fib: runs fib(35) WARM_IN_PROCESS times in-process, reports steady-state
-# Uses extern rt_time_now_unix_micros — only works in native mode.
-# Interpreter/SMF fall back to outer-process measurement (shell-level timing).
+# Time the same in-process work through the shared monotonic owner.
 write_simple_fib_warm() {
     cat >"$BUILD_DIR/fib_warm.spl" <<SIMPLE
-extern fn rt_time_now_unix_micros() -> i64
+use std.io_runtime.{time_now_monotonic_ms}
 
 fn fib(n: i64) -> i64:
     if n < 2:
         return n
     return fib(n - 1) + fib(n - 2)
 
-fn main():
+fn main() -> i64:
     val warmup = ${WARM_IN_PROCESS}
     val measured = ${RUNS}
     var checksum: i64 = 0
     for i in 0..warmup:
         checksum = fib(35)
-    val start = rt_time_now_unix_micros()
+    val start_ms = time_now_monotonic_ms()
     for i in 0..measured:
         checksum = fib(35)
-    val elapsed = rt_time_now_unix_micros() - start
-    val avg_us = elapsed / measured
+    val elapsed_ms = time_now_monotonic_ms() - start_ms
+    if start_ms < 0 or elapsed_ms <= 0:
+        println("error: monotonic timing unavailable")
+        return 1
+    val avg_us = elapsed_ms * 1000 / measured
     val avg_ms_int = avg_us / 1000
-    val avg_ms_frac = avg_us % 1000
+    val avg_ms_frac = (1000 + avg_us % 1000).to_text().substring(1)
     println("warm_ms: {avg_ms_int}.{avg_ms_frac}")
     println("fib(35) = {checksum}")
+    0
 SIMPLE
 }
 
@@ -886,11 +889,12 @@ write_c_fib_warm() {
 static int64_t fib(int64_t n) { return n < 2 ? n : fib(n-1) + fib(n-2); }
 int main(void) {
     int warmup = ${WARM_IN_PROCESS}, measured = ${RUNS};
+    volatile int64_t n = 35;
     volatile int64_t result = 0;
-    for (int i = 0; i < warmup; i++) result = fib(35);
+    for (int i = 0; i < warmup; i++) result = fib(n);
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int i = 0; i < measured; i++) result = fib(35);
+    for (int i = 0; i < measured; i++) result = fib(n);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     int64_t ns = (t1.tv_sec - t0.tv_sec)*1000000000LL + (t1.tv_nsec - t0.tv_nsec);
     printf("warm_ms: %.3f\n", (double)ns / measured / 1e6);
