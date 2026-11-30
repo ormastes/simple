@@ -40,7 +40,7 @@ use std.gc_async_mut.web.browser_session_ui_access.*
 use nogc_sync_mut.ui.parse.sdn_tree.{parse_ui_to_tree}
 use nogc_sync_mut.ui.session.{UISession}
 use common.ui.widget.{UIEvent}
-use app.ui.browser.backend.{BrowserBackend}
+use app.ui.browser.backend.{browser_full_css_document_html}
 use std.io_runtime.{
     dir_create_all, file_exists, file_read, file_read_bytes,
     file_write, file_write_bytes, get_args, time_now_unix_micros
@@ -654,7 +654,6 @@ fn _compare_render_variation_with_backend(
     var frame = _unproven_lane_frame(backend_name, "not_rendered", [], spec.width, spec.height)
     var t0 = time_now_unix_micros()
     var t1 = t0
-    val browser_engine_backend = if _is_cpu_backend_name(backend_name): "cpu_simd" else: backend_name
     if spec.html_path.ends_with(".ui.sdn"):
         match parse_ui_to_tree(spec.html_path):
             Ok(parsed_tree):
@@ -665,22 +664,17 @@ fn _compare_render_variation_with_backend(
                 var session = UISession.new(tree)
                 session.dispatch(UIEvent.Resize(spec.width, spec.height))
                 val state = session.current_state()
-                match BrowserBackend.create(spec.width, spec.height, browser_engine_backend, "pure_simple"):
-                    Ok(b_val):
-                        var backend = b_val
-                        t0 = time_now_unix_micros()
-                        backend.render_frame(state.tree, state)
-                        t1 = time_now_unix_micros()
-                        simple_px = backend.pixels_argb_u32()
-                        html = backend.last_artifact_html
-                        # BrowserBackend exposes no readback record (open contract
-                        # gap, see the Wave 3 todo), so a GPU .ui.sdn frame is unproven.
-                        frame = if _is_cpu_backend_name(backend_name):
-                            _cpu_lane_frame(backend_name, simple_px, spec.width, spec.height)
-                        else:
-                            _unproven_lane_frame(backend_name, "no_readback_api_ui_sdn", simple_px, spec.width, spec.height)
-                    Err(_):
-                        t1 = time_now_unix_micros()
+                # One full-CSS document for every lane, CPU oracle included. A
+                # cpu_simd BrowserBackend strips backdrop-filter/box-shadow, so
+                # its pixels come from a different document than the GPU lanes
+                # see; the oracle must render the same document the GPU paints.
+                html = browser_full_css_document_html(state.tree, state, spec.width, spec.height)
+                t0 = time_now_unix_micros()
+                frame = _compare_render_html_lane(
+                    html, spec.width, spec.height, backend_name, resources
+                )
+                t1 = time_now_unix_micros()
+                simple_px = frame.pixels
             Err(_):
                 t1 = time_now_unix_micros()
     else:
