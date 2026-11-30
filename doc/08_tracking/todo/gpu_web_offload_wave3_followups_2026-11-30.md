@@ -119,37 +119,35 @@ File: `tools/electron-shell/html_layout_compare_app.js`.
   - It ends with a keep/drop recommendation and the decision recorded by the
     owner.
 
-## 8. Compare app cannot run end to end (pre-existing lib bug)
+## 8. Compare app run blocker — RESOLVED
 
-- `bin/simple run src/app/html_layout_compare/main.spl` exits 1 before any
-  render, with `error[SPL-PAT-001] ... pattern Some(_) expects Option<T>, found i64`.
-- The real site is
-  `src/lib/gc_async_mut/gpu/browser_engine/web_multi_script_engine.spl:521`:
-  `if val Some(a) = li` with `li = lhs.trim().to_i64()`, which is an `i64`.
-  The diagnostic misattributes it to the app's `main.spl`.
-- Reproduced identically with the base `a43a4621483` main.spl, so it is not
-  caused by the provenance gate.
-- Acceptance: `--suite all --compare-backends software,vulkan,cuda_vulkan`
+- `web_multi_script_engine.spl:521` applied `if val Some(a) = li` to an `i64`,
+  which stopped `bin/simple run src/app/html_layout_compare/main.spl` before
+  any render. Fixed in `8d9137f6e68`, which uses the Option-returning
+  `parse_i64`.
+- Kept as acceptance: `--suite all --compare-backends software,vulkan,cuda_vulkan`
   reaches its `VERDICT:` line.
 
-## Contract gaps the compare app reports as `not exercised` today
+## Gate decision (Fable review, 2026-11-30)
 
-These are needed from the engine2d/browser_engine owners (Wave 2 Lanes A/B):
+- A GPU lane counts as exercised only with `source=device_readback`.
+- `engine.spl`'s viability probe also accepts `host_cache_after_device_present`
+  and `host_cache_after_device_copy`. Those sources are deliberately NOT
+  accepted by the compare-app gate.
+
+## Contract gaps the compare app still reports as `not exercised`
+
+Closed in `bb8d918f8e0`: `simple_web_layout_render_html_readback_engine2d_result_with_images`
+(with the degraded retry) and `..._readback_engine2d_result_at_time_with_images`.
+Both are exported, and the app now uses them.
+
+Still open:
 
 - A readback-result entry for page scroll:
   `simple_web_layout_render_html_readback_engine2d_result_at_scroll(html, w, h, scroll_y, backend) -> SimpleWebLayoutEngine2DReadbackResult`.
-- An at-time entry with images:
-  `simple_web_layout_render_html_readback_engine2d_result_at_time_with_images(html, w, h, backend, t_ms, images)`.
+  Until it exists, the GPU `ev01_scroll_*` rows are `not exercised`.
 - The `.ui.sdn` path: `BrowserBackend` must expose its last `Engine2DReadback`,
   with `source`, `backend_handle` and `device_identity`, alongside
-  `pixels_argb_u32()`.
-- A plain readback-result entry with images and the degraded retry:
-  `simple_web_layout_render_html_readback_engine2d_result_with_images(html, w, h, backend, images)`.
-  It must use `retry_degraded=true` and carry `render_degraded` and
-  `resolved_backend`. The `_engine2d_result_with_images` entry that the app
-  uses now runs with `retry_degraded=false`, where the old bare-pixel entry
-  used `true`.
-- Export `simple_web_layout_render_html_engine2d_result_with_images` and
-  `simple_web_layout_render_html_readback_engine2d_result_at_time` from
-  `simple_web_layout_engine2d_fast.spl`. They are `pub fn` and importable
-  today, but absent from its `export` lines.
+  `pixels_argb_u32()`. Until then, the GPU `v14` row is `not exercised`.
+- A cuda_vulkan handoff counter on the parked web engine, for the harness's
+  `handoffs_per_frame` (item 4).

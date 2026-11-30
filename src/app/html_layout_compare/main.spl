@@ -17,8 +17,9 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
 }
 use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
     simple_web_layout_render_html_pixels_engine2d_at_scroll,
-    simple_web_layout_render_html_engine2d_result_with_images,
-    simple_web_layout_render_html_readback_engine2d_result_at_time,
+    simple_web_layout_render_html_readback_engine2d_result_with_images,
+    simple_web_layout_render_html_readback_engine2d_result_at_time_with_images,
+    SimpleWebLayoutEngine2DReadbackResult,
     web_draw_ir_engine_cache_reuse_count
 }
 use app.html_layout_compare.parity_gate.{
@@ -529,40 +530,18 @@ fn _compare_render_html_lane(
             html, width, height, resources
         )
         return _cpu_lane_frame(backend_name, cpu_px, width, height)
-    # The result entry carries the readback record (source / backend_handle /
-    # device_identity), unlike the bare-[u32] pixel entries, so a silent CPU
-    # fallback can no longer score as a GPU parity pass.
-    val r = simple_web_layout_render_html_engine2d_result_with_images(
+    # The readback-result entry keeps the readback record (source /
+    # backend_handle / device_identity) and the same degraded retry as the
+    # bare-[u32] pixel entry, so a silent CPU fallback can no longer score as
+    # a GPU parity pass.
+    val r = simple_web_layout_render_html_readback_engine2d_result_with_images(
         html, width, height, backend_name, resources
     )
-    val degraded = r.skipped_command_count != 0 or r.readback_source == "cpu_fallback"
-    val px: [u32] = if r.skipped_command_count != 0: [] else: r.pixels
-    CompareLaneFrame(
-        pixels: px,
-        provenance: LaneProvenance(
-            backend: backend_name, resolved_backend: r.selected_backend,
-            source: r.readback_source, backend_handle: r.backend_handle,
-            device_identity: r.device_identity, pixel_count: px.len() as i64,
-            expected_pixel_count: _expected_px(width, height), degraded: degraded
-        )
-    )
+    _gpu_lane_frame(backend_name, r, width, height)
 
-fn _compare_render_html_lane_at_time(
-    html: text,
-    width: i32,
-    height: i32,
-    backend_name: text,
-    time_ms: i64
+fn _gpu_lane_frame(
+    backend_name: text, r: SimpleWebLayoutEngine2DReadbackResult, width: i32, height: i32
 ) -> CompareLaneFrame:
-    # No *_with_images readback-result entry exists for the at-time path yet
-    # (needed from Lane B); anim01_keyframes.html has no images, so the
-    # image-less readback entry renders the same document.
-    val canon = if _is_cpu_backend_name(backend_name): "software" else: backend_name
-    val r = simple_web_layout_render_html_readback_engine2d_result_at_time(
-        html, width, height, canon, time_ms
-    )
-    if _is_cpu_backend_name(backend_name):
-        return _cpu_lane_frame(backend_name, r.readback.pixels, width, height)
     CompareLaneFrame(
         pixels: r.readback.pixels,
         provenance: LaneProvenance(
@@ -575,6 +554,22 @@ fn _compare_render_html_lane_at_time(
         )
     )
 
+fn _compare_render_html_lane_at_time(
+    html: text,
+    width: i32,
+    height: i32,
+    backend_name: text,
+    time_ms: i64,
+    resources: [SimpleOsHostGpuImageResource]
+) -> CompareLaneFrame:
+    val canon = if _is_cpu_backend_name(backend_name): "software" else: backend_name
+    val r = simple_web_layout_render_html_readback_engine2d_result_at_time_with_images(
+        html, width, height, canon, time_ms, resources
+    )
+    if _is_cpu_backend_name(backend_name):
+        return _cpu_lane_frame(backend_name, r.readback.pixels, width, height)
+    _gpu_lane_frame(backend_name, r, width, height)
+
 fn _compare_render_html_lane_at_scroll(
     html: text,
     width: i32,
@@ -585,8 +580,8 @@ fn _compare_render_html_lane_at_scroll(
     if _is_cpu_backend_name(backend_name):
         val cpu_px = simple_web_layout_render_html_software_pixels_at_scroll(html, width, height, scroll_y)
         return _cpu_lane_frame(backend_name, cpu_px, width, height)
-    # No readback-result entry exists for the page-scroll path (needed from
-    # Lane B), so this GPU frame cannot prove device execution.
+    # No readback-result entry exists for the page-scroll path (open contract gap,
+    # gpu_web_offload_wave3_followups_2026-11-30.md), so this GPU frame cannot prove device execution.
     val px = simple_web_layout_render_html_pixels_engine2d_at_scroll(html, width, height, scroll_y, backend_name)
     _unproven_lane_frame(backend_name, "no_readback_api_at_scroll", px, width, height)
 
@@ -657,8 +652,8 @@ fn _compare_render_variation_with_backend(
                         t1 = time_now_unix_micros()
                         simple_px = backend.pixels_argb_u32()
                         html = backend.last_artifact_html
-                        # BrowserBackend exposes no readback record (needed
-                        # from Lane B), so a GPU .ui.sdn frame is unproven.
+                        # BrowserBackend exposes no readback record (open contract
+                        # gap, see the Wave 3 todo), so a GPU .ui.sdn frame is unproven.
                         frame = if _is_cpu_backend_name(backend_name):
                             _cpu_lane_frame(backend_name, simple_px, spec.width, spec.height)
                         else:
@@ -1153,7 +1148,7 @@ fn _run_animation_suite(
         while ti < times.len():
             val t_ms = times[ti]
             val t0 = time_now_unix_micros()
-            val frame = _compare_render_html_lane_at_time(html, w, h, b, t_ms)
+            val frame = _compare_render_html_lane_at_time(html, w, h, b, t_ms, resources)
             val t1 = time_now_unix_micros()
             val px = frame.pixels
             _ = file_write_bytes("{out_dir}/anim_{b}/anim01_t{t_ms}.png", encode_argb_to_png_rgb(px, w, h))
