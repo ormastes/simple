@@ -146,6 +146,22 @@ A development path dependency remains mutable source. This scenario does not
 prove registry authentication, archive verification, or durable cache-independent
 generations.
 
+## Install from a signed local snapshot
+
+Obtain the trusted client binding and the signed snapshot export from your
+registry operator. Use the release version manifest from your installed
+toolchain. The snapshot export contains `snapshot.sdn` and its detached
+signature, digest-addressed metadata, and the exact `.spk` object. The
+binding selects the registry and its verification keys.
+
+```text
+simple pkg install @ormastes/greeting@1.0.0 --kind=library --registry=simple.fixture --registry-binding=/absolute/path/binding.sdn --toolchain-version=/absolute/path/version.sdn --registry-snapshot-dir=/absolute/path/snapshot
+```
+
+This example uses the development fixture identity. The package client checks
+the signed expiry and recorded generation before activation. Use a fresh
+signed export when the lease expires. The command performs local reads only.
+
 <details>
 <summary>Failure behavior and executable details</summary>
 

@@ -3,6 +3,8 @@ use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
 use app.pkg.archive_host.{PackageArchiveHost}
 use app.pkg.archive_selection.{PackageArchiveRequest, PackageArchiveSelection, select_package_archive}
 use app.pkg.registry_binding.{PackageRegistryBinding}
+use app.pkg.registry_offline.{require_registry_snapshot_directory, read_offline_registry_snapshot,
+    read_offline_registry_document, read_offline_registry_signature, read_offline_registry_bound_document}
 use app.pkg.registry_policy.{PackageInstallPolicyContext, PackageRegistryPolicy, decode_package_registry_policy, require_registry_install_policy}
 use app.pkg.registry_release_shard.{PackageReleaseShardReference, package_release_archive_endpoint, verify_package_release_shard}
 use app.pkg.registry_snapshot.{PackageShardRequest, PackageSnapshotTrust, verify_package_snapshot}
@@ -55,6 +57,35 @@ pub fn plan_https_registry_package_install(binding: PackageRegistryBinding, time
     val release = verify_package_release_shard(shard_bytes, shard_signature, snapshot.shard, identity)?
     val sidecar_target = registry_metadata_object_target(base, release.sidecar.sha256, false)?
     val sidecar = fetch_package_release_sidecar(sidecar_target, release.sidecar, timeout_ms)?
+    _plan_bound_registry_release(sidecar, release, policy, trust.now_unix_seconds, request, host)
+
+# Offline and HTTPS discovery share the same signature, policy, sidecar and
+# selection owners. Only the bounded byte provider changes. A cached snapshot
+# still owes current signed expiry and the persisted monotonic rollback floor.
+pub fn plan_offline_registry_package_install(snapshot_directory: text, binding: PackageRegistryBinding,
+        now_unix_seconds: i64, shard: PackageShardRequest, identity: PackageDescriptorIdentity,
+        request: PackageArchiveRequest, host: PackageArchiveHost) -> Result<PackageRegistryInstallPlan, text>:
+    val root = require_registry_snapshot_directory(snapshot_directory)?
+    if identity.registry != binding.registry:
+        return Err("Requested package belongs to a different registry")
+    val floor = load_registry_snapshot_floor(binding.registry)?
+    val trust = PackageSnapshotTrust(registry: binding.registry, snapshot_key: binding.snapshot_key,
+        release_shard_key: binding.release_shard_key, now_unix_seconds: now_unix_seconds,
+        minimum_generation: floor.minimum_generation, previous_sha256: floor.previous_sha256,
+        minimum_policy_revision: floor.minimum_policy_revision)
+    val snapshot_bytes = read_offline_registry_snapshot(root, false)?
+    val snapshot_signature = read_offline_registry_snapshot(root, true)?
+    val snapshot = verify_package_snapshot(snapshot_bytes, snapshot_signature, trust, shard)?
+    val policy_bytes = read_offline_registry_bound_document(root, snapshot.policy_sha256, snapshot.policy_length)?
+    val policy = decode_package_registry_policy(policy_bytes, snapshot)?
+    # Match HTTPS ordering: an authenticated newer snapshot and policy advance
+    # the floor even if a later shard/artifact is missing. Never fall back.
+    record_verified_registry_snapshot(snapshot)?
+    val shard_digest = snapshot.shard.expected_sha256
+    val shard_bytes = read_offline_registry_document(root, shard_digest)?
+    val shard_signature = read_offline_registry_signature(root, shard_digest)?
+    val release = verify_package_release_shard(shard_bytes, shard_signature, snapshot.shard, identity)?
+    val sidecar = read_offline_registry_bound_document(root, release.sidecar.sha256, release.sidecar.length)?
     _plan_bound_registry_release(sidecar, release, policy, trust.now_unix_seconds, request, host)
 
 fn _plan_bound_registry_release(sidecar: [u8], release: PackageReleaseShardReference, policy: PackageRegistryPolicy,

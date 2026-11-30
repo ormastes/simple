@@ -1,4 +1,4 @@
-"""Loopback TLS oracle for testing a packed greeting archive with the Simple CLI."""
+"""Independent signed registry fixture for the Simple CLI over TLS or local files."""
 
 import argparse
 import hashlib
@@ -92,11 +92,38 @@ def make_index(root, origin, archive, triple):
     return routes, snapshot_key, shard_key
 
 
+def write_binding(path, origin, host, snapshot_key, shard_key):
+    binding = dict(schema="simple-registry-client-binding/1", protocol=1, registry=REGISTRY,
+                   metadata={"endpoint": origin + "/", "connection_ipv4": host},
+                   trust={"snapshot_ed25519": snapshot_key, "release_shard_ed25519": shard_key})
+    path.write_bytes((sdn(binding) + "\n").encode("ascii"))
+
+
+def export_offline(signing_root, output, archive, triple):
+    origin = "https://registry.example.invalid"
+    routes, snapshot_key, shard_key = make_index(signing_root, origin, archive, triple)
+    output = output.resolve()
+    output.mkdir()
+    for route, (_, content) in routes.items():
+        relative = route.removeprefix("/")
+        if relative == "greeting.spk":
+            relative = f"objects/sha256/{digest(content)}.spk"
+        path = output / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    binding = output / "binding.sdn"
+    write_binding(binding, origin, "127.0.0.1", snapshot_key, shard_key)
+    print(json.dumps({"binding": str(binding), "snapshot_directory": str(output),
+                      "archive_sha256": digest(archive)}))
+
+
 def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("archive", type=Path)
     args.add_argument("--target", required=True)
-    args.add_argument("--self-check", action="store_true")
+    mode = args.add_mutually_exclusive_group()
+    mode.add_argument("--self-check", action="store_true")
+    mode.add_argument("--offline-dir", type=Path, help="Export signed objects into a new local directory")
     options = args.parse_args()
     with options.archive.open("rb") as source:
         archive = source.read(3 * 1024 * 1024 + 1)
@@ -105,6 +132,9 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="simple-registry-fixture-") as directory:
         root = Path(directory)
+        if options.offline_dir is not None:
+            export_offline(root, options.offline_dir, archive, options.target)
+            return
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -132,11 +162,8 @@ def main():
             security = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             security.load_cert_chain(cert, key)
             server.socket = security.wrap_socket(server.socket, server_side=True)
-            binding = dict(schema="simple-registry-client-binding/1", protocol=1, registry=REGISTRY,
-                           metadata={"endpoint": origin + "/", "connection_ipv4": host},
-                           trust={"snapshot_ed25519": snapshot_key, "release_shard_ed25519": shard_key})
             binding_path = root / "binding.sdn"
-            binding_path.write_text(sdn(binding) + "\n", encoding="ascii")
+            write_binding(binding_path, origin, host, snapshot_key, shard_key)
             print(json.dumps({"binding": str(binding_path), "tls_ca": str(cert), "origin": origin}), flush=True)
             if options.self_check:
                 check_tls(server, cert, routes)

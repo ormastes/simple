@@ -1,0 +1,55 @@
+# Explicit offline storage provider. Object identities, never signed URLs or
+# package names, select files beneath the operator-selected snapshot directory.
+use app.pkg.archive_selection.{PackageArchiveSelection}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_read_under_root_bytes}
+use std.nogc_sync_mut.io.sffi_common.{is_absolute_path}
+
+pub fn require_registry_snapshot_directory(path: text) -> Result<text, text>:
+    if path == "" or not is_absolute_path(path):
+        return Err("Offline registry snapshot requires an explicit absolute directory")
+    val root = path.replace("\\", "/")
+    if root.starts_with("//"):
+        return Err("Offline registry snapshots require a local filesystem directory")
+    for component in root.split("/"):
+        if component == "." or component == "..":
+            return Err("Offline registry snapshot directory must not contain traversal components")
+    if not dir_is_real_no_follow(root):
+        return Err("Offline registry snapshot must be an existing real directory")
+    Ok(root)
+
+pub fn read_offline_registry_snapshot(root: text, signature: bool) -> Result<[u8], text>:
+    val relative = if signature: "snapshot.ed25519" else: "snapshot.sdn"
+    if signature:
+        return _read_offline_registry_exact(root, relative, 64, 64)
+    file_read_under_root_bytes(root, relative, 1048576)
+
+pub fn read_offline_registry_document(root: text, digest: text) -> Result<[u8], text>:
+    val relative = _offline_registry_object(digest, ".sdn")?
+    file_read_under_root_bytes(root, relative, 1048576)
+
+pub fn read_offline_registry_signature(root: text, digest: text) -> Result<[u8], text>:
+    _read_offline_registry_exact(root, _offline_registry_object(digest, ".ed25519")?, 64, 64)
+
+pub fn read_offline_registry_bound_document(root: text, digest: text, length: i64) -> Result<[u8], text>:
+    _read_offline_registry_exact(root, _offline_registry_object(digest, ".sdn")?, length, 1048576)
+
+pub fn read_offline_registry_archive(root: text, selection: PackageArchiveSelection,
+        maximum: i64) -> Result<[u8], text>:
+    val artifact = selection.artifact
+    _read_offline_registry_exact(root, _offline_registry_object(artifact.sha256, ".spk")?, artifact.length, maximum)
+
+fn _offline_registry_object(digest: text, suffix: text) -> Result<text, text>:
+    if not sha256_lower_hex_valid(digest):
+        return Err("Offline registry object requires a trusted exact SHA-256 reference")
+    Ok("objects/sha256/" + digest + suffix)
+
+fn _read_offline_registry_exact(root: text, relative: text, length: i64,
+        maximum: i64) -> Result<[u8], text>:
+    if length < 1 or length > maximum:
+        return Err("Offline registry object exceeds its bound or has an invalid length")
+    val bytes = file_read_under_root_bytes(root, relative, length)?
+    if bytes.len() != length:
+        return Err("Offline registry object length differs from its authenticated reference")
+    Ok(bytes)

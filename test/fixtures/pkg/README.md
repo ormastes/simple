@@ -23,3 +23,38 @@ simple pkg install @ormastes/greeting@1.0.0 --kind=library --registry=simple.fix
 responses over certificate-verified loopback TLS from an independent Python
 client. This checks the fixture protocol bytes. The actual CLI run supplies
 the installation evidence.
+
+## Signed offline snapshot import
+
+The production offline provider uses an explicit `--registry-snapshot-dir=DIR`
+alongside the existing trusted binding and toolchain version inputs. It reads
+only the fixed `snapshot.sdn` and `snapshot.ed25519` names and authenticated
+`objects/sha256/<digest>.sdn` / `.ed25519` metadata. Place each archive at
+`objects/sha256/<archive-sha256>.spk`; signed HTTPS locations are never treated
+as local filenames. Export the independently signed fixture into a new
+directory with this command.
+
+```text
+python test/fixtures/pkg/signed_registry.py /absolute/greeting.spk --target x86_64-pc-windows-msvc --offline-dir /absolute/snapshot
+```
+
+The output supplies the absolute binding and snapshot paths. The fixture
+uses ephemeral keys and signs a 15-minute lease. Use a fresh package store
+when regenerating a fixture at the same generation.
+
+```text
+simple pkg install @ormastes/greeting@1.0.0 --kind=library --registry=simple.fixture --registry-binding=/absolute/binding.sdn --toolchain-version=/absolute/version.sdn --registry-snapshot-dir=/absolute/snapshot
+```
+
+No server or OS certificate change is needed for this command. Signature,
+digest, compatibility, expiry, persistent rollback floor, policy and atomic
+activation checks remain enabled. Missing or expired offline inputs fail;
+there is no network fallback or claim of live knowledge of newly issued bans.
+
+`test/diagnostic/package_registry_local_fixture_probe.spl` accepts an absolute
+fixture directory through `SIMPLE_PKG_SIGNED_FIXTURE_ROOT`. Pass the
+directory exported by `--offline-dir`. It calls production
+offline planning/apply, checks real installed payload bytes and the unchanged
+active generation on repeat, and refuses snapshot/archive tampering and expiry.
+The diagnostic's explicit fixture platform is not host qualification. Authored
+checks require execution evidence before any pass claim.

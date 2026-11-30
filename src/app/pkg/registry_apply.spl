@@ -7,6 +7,7 @@ use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.pkg.archive_selection.{PackageArchiveSelection}
 use app.pkg.archive_stage.{stage_registry_install_plan}
 use app.pkg.registry_install.{PackageRegistryInstallPlan}
+use app.pkg.registry_offline.{require_registry_snapshot_directory, read_offline_registry_archive}
 use app.pkg.registry_policy.{PackageInstallPolicyContext, require_registry_install_policy}
 use app.pkg.registry_release_shard.{package_release_archive_endpoint}
 use app.pkg.registry_state.{require_current_registry_snapshot}
@@ -25,6 +26,17 @@ pub enum RegistryPackageInstallResult:
 
 pub fn apply_registry_install_plan(plan: PackageRegistryInstallPlan,
         host: PackageArchiveHost, limits: PackageArchiveLimits, timeout_ms: i64) -> Result<RegistryPackageInstallResult, text>:
+    _apply_registry_install_plan(plan, host, limits, timeout_ms, None)
+
+pub fn apply_offline_registry_install_plan(plan: PackageRegistryInstallPlan,
+        host: PackageArchiveHost, limits: PackageArchiveLimits,
+        snapshot_directory: text) -> Result<RegistryPackageInstallResult, text>:
+    val root = require_registry_snapshot_directory(snapshot_directory)?
+    _apply_registry_install_plan(plan, host, limits, 0, Some(root))
+
+fn _apply_registry_install_plan(plan: PackageRegistryInstallPlan,
+        host: PackageArchiveHost, limits: PackageArchiveLimits, timeout_ms: i64,
+        snapshot_directory: text?) -> Result<RegistryPackageInstallResult, text>:
     _require_registry_apply_preflight(plan, host, time_now_unix_micros() / 1000000)?
     val policy = plan.policy_context.policy
     val key = package_bytes_sha256(text_to_bytes_linear(_registry_generation_slot(plan.selection)))?
@@ -45,12 +57,17 @@ pub fn apply_registry_install_plan(plan: PackageRegistryInstallPlan,
         return Err("Selected archive exceeds the package compressed-size limit")
     _require_registry_apply_preflight(plan, host, time_now_unix_micros() / 1000000)?
     require_current_registry_snapshot(policy.registry, policy.generation, policy.revision, policy.snapshot_sha256)?
-    val endpoint = package_release_archive_endpoint(plan.policy_context.release, plan.selection)?
-    val target = resolve_registry_artifact_target(endpoint)?
-    val bytes = fetch_selected_package_archive(target, plan.selection, timeout_ms)?
+    val bytes = match snapshot_directory:
+        case Some(root): read_offline_registry_archive(root, plan.selection, limits.compressed_bytes)?
+        case None: _download_registry_install_archive(plan, timeout_ms)?
     val stage = stage_registry_install_plan(bytes, plan, limits, host, time_now_unix_micros() / 1000000, parent)?
     val activated = activate_package_generation(stage, plan, parent, previous_digest)?
     Ok(RegistryPackageInstallResult.Activated(activated))
+
+fn _download_registry_install_archive(plan: PackageRegistryInstallPlan, timeout_ms: i64) -> Result<[u8], text>:
+    val endpoint = package_release_archive_endpoint(plan.policy_context.release, plan.selection)?
+    val target = resolve_registry_artifact_target(endpoint)?
+    fetch_selected_package_archive(target, plan.selection, timeout_ms)
 
 fn _require_registry_apply_preflight(plan: PackageRegistryInstallPlan, host: PackageArchiveHost, now: i64) -> Result<(), text>:
     val prior = plan.policy_context

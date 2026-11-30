@@ -217,10 +217,19 @@ After verifying the snapshot and policy, the planner records the floor before
 looking up the specific release. A stale in-flight plan must match the floor
 before downloading or reporting that it is already active. Final activation
 holds the registry state lock through active-pointer publication. This
-serializes activation with acceptance of newer policy. Installed defaults,
-automatic address resolution and offline policy snapshots are separate
-integration work. Crash durability of the state record requires platform
-qualification.
+serializes activation with acceptance of newer policy. Installed defaults and
+automatic address resolution remain integration work. Crash durability of the
+state record requires platform qualification.
+
+An explicit absolute `--registry-snapshot-dir=DIR` selects the offline byte
+provider with the same trusted binding. It reads the fixed `snapshot.sdn` and
+`snapshot.ed25519` files, then selects authenticated metadata and the archive
+by digest under `objects/sha256/`. The archive filename is
+`<archive-sha256>.spk`. Rooted bounded reads enforce file and path limits.
+Snapshot and shard signatures, policy expiry, the persisted rollback floor,
+platform compatibility, and the activation transaction apply in both modes.
+Missing or expired offline inputs fail locally. An offline client can enforce
+known policy only through its current signed lease.
 
 The exact install CLI entry is
 `simple pkg install @namespace/name@version --registry=ID --registry-binding=FILE --toolchain-version=FILE`.

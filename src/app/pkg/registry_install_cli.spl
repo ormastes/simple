@@ -6,9 +6,10 @@ use app.pkg.archive_host.{PackageHostCompatibility, collect_package_archive_host
 use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.pkg.archive_selection.{PackageArchiveRequest}
 use app.pkg.register.{validate_registration_package}
-use app.pkg.registry_apply.{RegistryPackageInstallResult, apply_registry_install_plan}
+use app.pkg.registry_apply.{RegistryPackageInstallResult, apply_registry_install_plan, apply_offline_registry_install_plan}
 use app.pkg.registry_binding.{load_package_registry_binding}
-use app.pkg.registry_install.{plan_https_registry_package_install}
+use app.pkg.registry_install.{plan_https_registry_package_install, plan_offline_registry_package_install}
+use app.pkg.registry_offline.{require_registry_snapshot_directory}
 use app.pkg.registry_snapshot.{PackageShardRequest}
 use app.pkg.version.{is_exact_package_semver}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
@@ -26,6 +27,7 @@ struct RegistryInstallOptions:
     toolchain_version_path: text
     identity: PackageDescriptorIdentity
     request: PackageArchiveRequest
+    snapshot_directory: text?
 
 fn is_registry_install_request(args: [text]) -> bool:
     for arg in args:
@@ -40,11 +42,14 @@ fn parse_registry_install_arguments(args: [text]) -> Result<RegistryInstallOptio
     var toolchain = ""
     var kind = ""
     var phase_number = 0
+    var snapshot_directory: text? = None
     for arg in args:
         if arg.starts_with("@") and selector == "":
             selector = arg
         elif arg.starts_with("--registry-binding=") and binding == "":
             binding = arg.substring(19)
+        elif arg.starts_with("--registry-snapshot-dir=") and snapshot_directory.is_none():
+            snapshot_directory = Some(require_registry_snapshot_directory(arg.substring(24))?)
         elif arg.starts_with("--registry=") and registry == "":
             registry = arg.substring(11)
         elif arg.starts_with("--toolchain-version=") and toolchain == "":
@@ -85,7 +90,8 @@ fn parse_registry_install_arguments(args: [text]) -> Result<RegistryInstallOptio
     if phase_number != 0:
         phase = Some(PackageDescriptorPhase(schema: "simple-bootstrap-phase/1", number: phase_number))
     val request = PackageArchiveRequest(role: "distribution", profile: "release", phase: phase)
-    Ok(RegistryInstallOptions(binding_path: binding, toolchain_version_path: toolchain, identity: identity, request: request))
+    Ok(RegistryInstallOptions(binding_path: binding, toolchain_version_path: toolchain, identity: identity,
+        request: request, snapshot_directory: snapshot_directory))
 
 fn run_registry_install_command(args: [text], as_json: bool) -> i64:
     match _install_registry_release(args):
@@ -107,10 +113,15 @@ fn _install_registry_release(args: [text]) -> Result<RegistryPackageInstallResul
     val host = collect_package_archive_host(compatibility)?
     val digest = package_bytes_sha256(text_to_bytes_linear(options.identity.name))?
     val shard = PackageShardRequest(shard: digest.substring(0, 2), minimum_generation: 0, previous_sha256: None)
-    val plan = plan_https_registry_package_install(binding, 15000, time_now_unix_micros() / 1000000,
-        shard, options.identity, options.request, host)?
+    val plan = match options.snapshot_directory:
+        case Some(root): plan_offline_registry_package_install(root, binding, time_now_unix_micros() / 1000000,
+            shard, options.identity, options.request, host)?
+        case None: plan_https_registry_package_install(binding, 15000, time_now_unix_micros() / 1000000,
+            shard, options.identity, options.request, host)?
     val limits = PackageArchiveLimits(compressed_bytes: BOUNDED_HTTP_BODY_LIMIT_V1, expanded_bytes: 67108864, files: 8194)
-    apply_registry_install_plan(plan, host, limits, 15000)
+    match options.snapshot_directory:
+        case Some(root): apply_offline_registry_install_plan(plan, host, limits, root)
+        case None: apply_registry_install_plan(plan, host, limits, 15000)
 
 fn _registry_install_summary(result: RegistryPackageInstallResult, as_json: bool) -> text:
     val (status, digest) = match result:
