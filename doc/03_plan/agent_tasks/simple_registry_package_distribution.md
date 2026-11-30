@@ -166,6 +166,15 @@ remains open.
 The Windows rc.71 probe passed the application preflight and confirmed that
 changing the package version retains the same host/phase generation slot.
 
+Host evidence collection now reads the native target ABI and architecture
+directly from the compiled runtime and obtains the running glibc version on
+Linux GNU. It never guesses musl or a CPU feature tier. Compatibility epochs
+and compiler/runtime/plugin ABIs still come from the installed toolchain's
+authority. The Windows C syntax check and extracted MSVC host-evidence fixture
+passed, as did decoded MSVC and GNU evidence in the rc.71 probe. The linked
+Simple host collector and the installed-toolchain compatibility provider still
+need qualification and CLI wiring.
+
 Staging now requires the first member to be `metadata/package.sdn` and checks
 its package schema, registry, name, version, kind, and archive profile against
 the expected identity after digest verification and before writing files. The

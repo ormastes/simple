@@ -58,6 +58,7 @@ const volatile int rt_alloc_observer_native_owner_v1 = 1;
 #include <stdlib.h>
 #if defined(__GLIBC__)
 #include <malloc.h>
+#include <gnu/libc-version.h>
 #endif
 #include <string.h>
 #include <limits.h>
@@ -18977,6 +18978,44 @@ int64_t rt_platform_name(void) {
     const char* name = "unknown";
 #endif
     return rt_string_new((const uint8_t*)name, (uint64_t)strlen(name));
+}
+
+/* Native package host identity. Do not infer ABI or architecture from the
+ * process environment, and do not guess the libc of a Linux build. */
+int64_t rt_package_host_evidence(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+    const char* arch = "x86_64";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    const char* arch = "aarch64";
+#elif defined(__i386__) || defined(_M_IX86)
+    const char* arch = "i686";
+#elif defined(__riscv) && __riscv_xlen == 64
+    const char* arch = "riscv64";
+#else
+    const char* arch = NULL;
+#endif
+    const char* libc = "-";
+    const char* libc_version = "-";
+#if defined(_WIN32) && defined(_MSC_VER)
+    const char* platform = "pc-windows-msvc";
+#elif defined(_WIN32) && defined(__MINGW32__)
+    const char* platform = "pc-windows-gnu";
+#elif defined(__APPLE__)
+    const char* platform = "apple-darwin";
+#elif defined(__FreeBSD__)
+    const char* platform = "unknown-freebsd";
+#elif defined(__linux__) && defined(__GLIBC__)
+    const char* platform = "unknown-linux-gnu";
+    libc = "glibc";
+    libc_version = gnu_get_libc_version();
+#else
+    const char* platform = NULL;
+#endif
+    if (!arch || !platform || !libc_version) return rt_string_new((const uint8_t*)"", 0);
+    char evidence[128];
+    int length = snprintf(evidence, sizeof(evidence), "%s-%s|%s|%s|%s", arch, platform, arch, libc, libc_version);
+    if (length <= 0 || (size_t)length >= sizeof(evidence)) return rt_string_new((const uint8_t*)"", 0);
+    return rt_string_new((const uint8_t*)evidence, (uint64_t)length);
 }
 
 static int rt_core_file_write_data(

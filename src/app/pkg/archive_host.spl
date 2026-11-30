@@ -1,5 +1,6 @@
 # Compare the selected variant with explicit evidence from the host provider.
 use app.pkg.archive_descriptor.{PackageDescriptorVariant}
+use std.nogc_sync_mut.sffi.platform.{package_host_evidence_raw}
 
 pub struct PackageArchiveHost:
     triple: text
@@ -10,6 +11,43 @@ pub struct PackageArchiveHost:
     compiler_abi: i64?
     runtime_abi: i64?
     plugin_abi: i64?
+
+# Supplied by the installed toolchain's compatibility authority, never by
+# the workspace or the incoming package.
+pub struct PackageHostCompatibility:
+    package_epoch: i64
+    compiler_abi: i64?
+    runtime_abi: i64?
+    plugin_abi: i64?
+
+pub fn collect_package_archive_host(compatibility: PackageHostCompatibility) -> Result<PackageArchiveHost, text>:
+    val evidence = package_host_evidence_raw()
+    if evidence == nil:
+        return Err("Native package host evidence is unavailable")
+    _package_archive_host_from_evidence(evidence, compatibility)
+
+fn _package_archive_host_from_evidence(evidence: text, compatibility: PackageHostCompatibility) -> Result<PackageArchiveHost, text>:
+    val fields = evidence.split("|")
+    if fields.len() != 4 or compatibility.package_epoch < 1:
+        return Err("Native package target or package compatibility epoch is unavailable")
+    val host = fields[0]
+    val baseline = fields[1]
+    if baseline == "" or not host.starts_with(baseline + "-"):
+        return Err("Native package host evidence has an inconsistent architecture")
+    var libc: text? = None
+    var libc_version: text? = None
+    if fields[2] == "-" and fields[3] == "-":
+        if host.ends_with("-linux-gnu"):
+            return Err("Linux GNU package host evidence requires glibc")
+    elif fields[2] == "glibc" and host.ends_with("-linux-gnu"):
+        _package_libc_version(fields[3])?
+        libc = Some(fields[2])
+        libc_version = Some(fields[3])
+    else:
+        return Err("Native package host evidence has an inconsistent libc identity")
+    Ok(PackageArchiveHost(triple: host, cpu_baselines: [baseline], libc: libc, libc_version: libc_version,
+        package_epoch: compatibility.package_epoch, compiler_abi: compatibility.compiler_abi,
+        runtime_abi: compatibility.runtime_abi, plugin_abi: compatibility.plugin_abi))
 
 pub fn require_package_variant_host(variant: PackageDescriptorVariant, host: PackageArchiveHost) -> Result<(), text>:
     if host.triple == "" or variant.host != host.triple:

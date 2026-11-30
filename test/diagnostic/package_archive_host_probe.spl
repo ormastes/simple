@@ -1,5 +1,5 @@
 use app.pkg.archive_descriptor.{PackageDescriptorVariant}
-use app.pkg.archive_host.{PackageArchiveHost, require_package_variant_host}
+use app.pkg.archive_host.{PackageArchiveHost, PackageHostCompatibility, _package_archive_host_from_evidence, require_package_variant_host}
 
 fn main() -> i64:
     val variant = PackageDescriptorVariant(role: "distribution", host: "x86_64-unknown-linux-gnu", profile: "release", package_epoch: 3,
@@ -22,6 +22,29 @@ fn main() -> i64:
     if not _expect_incompatible(variant, _probe_package_host(["x86-64-v2"], Some("2.10"), None), "compiler ABI"):
         return 1
     print "PASS package host check uses explicit CPU and ABI evidence and numeric libc comparison"
+    val compatibility = PackageHostCompatibility(package_epoch: 3, compiler_abi: Some(7), runtime_abi: None, plugin_abi: None)
+    val native = match _package_archive_host_from_evidence("x86_64-pc-windows-msvc|x86_64|-|-", compatibility):
+        case Ok(value): value
+        case Err(reason):
+            print "FAIL Windows MSVC host evidence: {reason}"
+            return 1
+    if native.triple != "x86_64-pc-windows-msvc" or native.cpu_baselines.len() != 1 or native.cpu_baselines[0] != "x86_64" or native.libc.?:
+        print "FAIL Windows host evidence added or changed capabilities"
+        return 1
+    match _package_archive_host_from_evidence("x86_64-unknown-linux-gnu|x86_64|-|-", compatibility):
+        case Ok(_):
+            print "FAIL accepted an inferred glibc platform without libc evidence"
+            return 1
+        case Err(_): ()
+    match _package_archive_host_from_evidence("aarch64-unknown-linux-gnu|aarch64|glibc|2.41", compatibility):
+        case Ok(value):
+            if (value.libc_version ?? "") != "2.41" or (value.compiler_abi ?? -1) != 7:
+                print "FAIL lost native libc or installed compiler ABI evidence"
+                return 1
+        case Err(reason):
+            print "FAIL valid Linux GNU host evidence: {reason}"
+            return 1
+    print "PASS native host evidence distinguishes toolchain ABI and libc without guessing capabilities"
     0
 
 fn _probe_package_host(cpu: [text], libc_version: text?, compiler_abi: i64?) -> PackageArchiveHost:
