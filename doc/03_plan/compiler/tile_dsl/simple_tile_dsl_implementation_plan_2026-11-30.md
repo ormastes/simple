@@ -28,7 +28,7 @@ Statuses: **done** = exists and tested at the baseline; **partial** = a subset e
 | R09 | MIR symbol writes still allocate in the live table | current | `mir_target_hir_symbol_writes.spl` header: eight writer rows "still allocate", base/overlay split "not yet". |
 | R10 | Syntax quick reference governs grammar | current | — |
 | R11 | Arrow update has a seed/self-host parity gap | partial | HIR `MethodCall.arrow_update: bool` + `E-ARROW-UPDATE-MISMATCH` checker exist. Keep `acc = acc.mma(x, y)` as the baseline form. |
-| §2.2-2 | `@simd` meaning not reconciled | missing | Only `case Simd: "simd"` in `src/compiler/50.mir/_MirLowering/function_lowering.spl`. |
+| §2.2-2 | `@simd` meaning | decided 2026-11-30 (owner); classifier pending TL1-H | Only `case Simd: "simd"` in `src/compiler/50.mir/_MirLowering/function_lowering.spl`. |
 | §2.2-1 | `gpu.tiles/fragment/pipeline` not implemented | current | `gpu_intrinsics.spl` has no tile/MMA/fragment identity. Easy form exists as library: `std.gc_async_mut.gpu.tile` (`matrix_f16_bits`, `gemm`, `gemm_region`), spec `test/03_system/feature/processing/tile_source_gemm_spec.spl` (TILE-01..03, PX-01, PX-07). |
 
 ### 1.2 §17.1 existing owners to extend
@@ -69,7 +69,7 @@ Statuses: **done** = exists and tested at the baseline; **partial** = a subset e
 
 | Phase | Status | Delivered | Open |
 |---|---|---|---|
-| TL0 | partial | GEMM+ReLU semantics and legacy baseline frozen in code and specs | `@simd` decision, public API beyond `gemm`, tail/alias/cooperative spec, schema migration design, parser parity inventory |
+| TL0 | partial | GEMM+ReLU semantics and legacy baseline frozen in code and specs | public API beyond `gemm`, tail/alias/cooperative spec, schema migration design, parser parity inventory |
 | TL1 | partial | views, output regions, validation, CPU oracle, `gpu.gemm` library form, legacy routes | versioned IR, fragments/masks/MMA/store, bounded loops, canonical pipeline verifier |
 | TL2 | partial (native route, not TileLang) | CUDA sync executor, Vulkan ring GEMM, CUTLASS AOT offline producer with GB10 receipts, origin/unknown-completion states | TileLang adapter, SDN producer selection, artifact manifest/source map, easy-vs-explicit parity, typed SFFI binding for CUTLASS image |
 | TL3 | partial | standalone CUTLASS SM121 operator qualified on a Linux GB10 host | Simple-side adapter, AOT/warm cache, LOC/perf harness |
@@ -94,7 +94,7 @@ Rules for every lane: one PR, under one hour, failing spec first (TDD), `.spl`/`
 
 | Lane | Files | First failing spec | Depends on | Host |
 |---|---|---|---|---|
-| TL0-A `@simd` decision | `doc/05_design/compiler/simple_tile_dsl_2026-11-29.md` §2.2 (decision record), `src/compiler/50.mir/_MirLowering/function_lowering.spl` (tier label only if the decision renames it) | `test/01_unit/compiler/annotations/simd_tile_annotation_spec.spl` — a `@simd` fn containing `gpu.tiles` is classified as a cooperative kernel; a `@simd` fn without it keeps the CPU-SIMD tier | owner decision (Fable brief) | host-neutral |
+| TL0-A `@simd` decision | `doc/05_design/compiler/simple_tile_dsl_2026-11-29.md` §2.2 (decision record), `src/compiler/50.mir/_MirLowering/function_lowering.spl` (tier label only if the decision renames it) | `test/01_unit/compiler/annotations/simd_tile_annotation_spec.spl` — a `@simd` fn containing `gpu.tiles` is classified as a cooperative kernel; a `@simd` fn without it keeps the CPU-SIMD tier | owner decision recorded 2026-11-30: "One intent, target decides" (`@simd` = CPU SIMD by default, cooperative GPU SIMT inside a `gpu.tiles` domain); classifier spec lands with TL1-H | host-neutral |
 | TL0-B public API declarations | `src/lib/gc_async_mut/gpu/tile.spl` (add `TileDomain`, `Fragment<T>`, `PipelineRange`, `PendingCopy` declarations with doc comments; bodies may `fail`-fast) | `test/01_unit/lib/gc_async_mut/gpu/tile_api_surface_spec.spl` — the §6 symbol table resolves and type-checks | — | host-neutral |
 | TL0-C tail/alias/cooperative specification | `src/lib/common/processing/tile_contracts.spl` (new: `TileNumericPolicy`, `TileAccessMode`, `TileAliasRule`, `TileTailRule` as data) | `test/01_unit/lib/common/processing/tile_contracts_spec.spl` — alias overlap of output with any input rejected; tail ownership is exactly the valid extent | — | host-neutral |
 | TL0-D schema migration design | `config/var.sdn` (comment-only schema sketch), `src/compiler/99.loader/module_resolver/var_resolution.spl` (line reader accepts `processing.producer` and `processing.numeric` keys, ignores unknown keys) | `test/01_unit/compiler/module_resolver/processing_producer_variant_spec.spl` — reader returns the producer key; legacy 4-profile file still resolves identically | — | host-neutral |
