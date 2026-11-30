@@ -15,7 +15,7 @@ Three `engine2d.engine` per-file compiles (started 16:53, 17:03 and 17:41,
 each with a 4 h timeout) kept running outside the memory gate. At 18:18 one
 of them reached a SPIR-V blob module in engine's closure and grew to its 30G
 cap (scope `run-r77c3…`). That was on top of the P4 MIR worker 2 at 66 GB.
-Host MemAvailable fell to 2 GB, and at 18:18:37 the lane's own memguard killed
+Host MemAvailable fell to 2 GB, and at 18:18:49 the lane's own memguard killed
 MIR worker 2 at 1,501 of its 2,112 modules.
 
 The object cache and the `build_cache.sdn` rows of both workers survived

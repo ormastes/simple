@@ -718,7 +718,7 @@ Measured:
     fixed on release by #13032.
   MIR ran 12:43–15:30, 66 batches. Peak worker RSS was 72.0 GB (batch 65), up
   from a 47 GB baseline.
-- **Worker 2** (owner 1/2) was killed at 18:18:37 by the lane's own memguard
+- **Worker 2** (owner 1/2) was killed at 18:18:49 by the lane's own memguard
   (host MemAvailable 2 GB), at 1,501 of its 2,112 modules. The cause was the
   lane's own error: orphaned hand-compile scopes, see
   `lane_queue_unit_stop_leaves_systemd_run_scope_children_2026-11-30`.
@@ -740,10 +740,10 @@ no main. The objects are stored anyway.
 | Module | Route / workaround | Measured result |
 |---|---|---|
 | `lifecycle_journal_v1` | per-file, backport of `ce78c7d700d` | 7 objects, module init symbol defined |
-| `host_compositor_core` | **"HIR cache off + whole-program, SPIR-V skipped"**: `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 SIMPLE_HIR_CACHE=0` + `SIMPLE_ICE_SKIP_MODULES` for the six SPIR-V modules. No source change. | 2,242 s, peak 15.8 GB, 441 objects, 0 trait-signature errors |
+| `host_compositor_core` | **"HIR cache off + whole-program, SPIR-V skipped"**: `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 SIMPLE_HIR_CACHE=0` + `SIMPLE_ICE_SKIP_MODULES` for the six SPIR-V modules. No source change. | 2,242 s, peak 15.0 GiB, 441 objects, 0 trait-signature errors |
 | `engine2d.engine`, `engine2d.backend_vulkan` | produced by the same compositor build | engine object 934 KB, 718 defined symbols |
-| `shadow_rect_spirv` / `affine_coverage_spirv` / `font_spirv` / `spirv_raster_blobs` | per-file, 30G cap | peaks 12.0 / 19.0 / 20.6 / 29.8 GB; objects stored |
-| `gradient_layer_spirv`, `glass_material_spirv` | per-file, 30G cap | cgroup OOM at 30 GB, no object; re-run under 60G (below) |
+| `shadow_rect_spirv` / `affine_coverage_spirv` / `font_spirv` / `spirv_raster_blobs` | per-file, 30G cap | peaks 11.4 / 18.1 / 19.7 / 28.4 GiB; objects stored |
+| `gradient_layer_spirv`, `glass_material_spirv` | per-file, 30G cap | cgroup OOM at the 30G (GiB) cap, no object; re-run under 60G (below) |
 
 Further compile facts:
 
@@ -769,7 +769,7 @@ Measured:
 
 - The restriction is honoured. The ledger inventory is the full 4,225
   modules, but every claim maps exactly to `only_paths.txt`: 108 of 108 at
-  19:14, checked by exact module name.
+  19:15, checked by exact module name.
 - The progress line still prints `total=4225`. Its `done` counter includes
   the excluded modules.
 - About 1.6 min per 32-module batch, with peak worker RSS 45–48 GB.
@@ -822,16 +822,17 @@ Rehearsal on the partial pool (measured, 17:54): packager rc=0 in about 8 min
 under 16G (`units=4 entry_objects=2 inits=436 retained=1173`). The link
 failed only with `undefined reference` to modules not compiled yet.
 
-### Remaining work at 20:30 (measured state)
+### Remaining work at 20:35 (measured state)
 
-- `pure_adapter_v1` is compiling by P3a on the compositor's whole-program
-  route (HIR cache off, SPIR-V skip list, 30G). The per-file route was too
+- `pure_adapter_v1` was compiled by P3a on the compositor's whole-program
+  route (HIR cache off, SPIR-V skip list, 30G): measured 1,563 s, peak 10.9 GiB,
+  525 objects, 0 MIR failures, module object stored. The per-file route was too
   slow for its 346-file closure: about 19 s per module, so it would have
   exceeded the 3,600 s timeout. It was stopped together with its scope.
 - `glass_material_spirv` and `gradient_layer_spirv` come next, one at a time
   under 60G, each gated on MemAvailable >= 100 GB.
 - Then `merge_rows.sh`, the hand packager, `hand_link.sh`, and the sanity
   checks: `--version`, hello, and a small `test` run that must report
-  `executed>0 failed=0`. The sha256 is recorded.
+  `executed>0 failed=0`; then record the sha256.
 - After that, P3b is released.
 

@@ -1,4 +1,4 @@
-# P3a: compiling one engine2d SPIR-V blob module peaks at 12 to more than 30 GB RSS
+# P3a: compiling one engine2d SPIR-V blob module peaks at 11 to more than 30 GiB RSS
 
 - **Date:** 2026-11-30
 - **Status:** open (measured; cause not located)
@@ -11,24 +11,24 @@
 Each module compiled alone by P3a on the positional per-file route
 (`native-build <file> --profile=prod --release --strip --mode one-binary`),
 in its own cgroup with `MemoryMax=30G MemorySwapMax=0`. Peak is the maximum
-resident set size reported by `time -v`.
+resident set size reported by `time -v` (KiB), shown here in GiB (KiB / 1048576).
 
 | Module | Source | Object | Peak RSS | Wall | Result |
 |---|---|---|---|---|---|
-| `backend_vulkan_shadow_rect_spirv` | 62 KB | 0.69 MB | 12.0 GB | 96 s | object stored |
-| `backend_vulkan_affine_coverage_spirv` | 76 KB | 0.88 MB | 19.0 GB | 110 s | object stored |
-| `backend_vulkan_font_spirv` | 113 KB | 1.28 MB | 20.6 GB | 124 s | object stored |
-| `backend_vulkan_spirv_raster_blobs` | 225 KB | 2.55 MB | 29.8 GB | 171 s | object stored |
-| `backend_vulkan_gradient_layer_spirv` | 107 KB | — | over 30 GB | 56 s | cgroup OOM, no object |
-| `backend_vulkan_glass_material_spirv` | 140 KB | — | over 30 GB | 65 s | cgroup OOM (twice), no object |
+| `backend_vulkan_shadow_rect_spirv` | 62 KB | 0.69 MB | 11.4 GiB | 96 s | object stored |
+| `backend_vulkan_affine_coverage_spirv` | 76 KB | 0.88 MB | 18.1 GiB | 110 s | object stored |
+| `backend_vulkan_font_spirv` | 113 KB | 1.28 MB | 19.7 GiB | 124 s | object stored |
+| `backend_vulkan_spirv_raster_blobs` | 225 KB | 2.55 MB | 28.4 GiB | 171 s | object stored |
+| `backend_vulkan_gradient_layer_spirv` | 107 KB | — | over 30 GiB | 56 s | cgroup OOM, no object |
+| `backend_vulkan_glass_material_spirv` | 140 KB | — | over 30 GiB | 65 s | cgroup OOM (twice), no object |
 
 Where a peak was measured it is 135 to 255 MB of peak RSS per KB of source
 (`peak_rss_kb` from `time -v` is KiB, so peak bytes = KiB x 1024; source
 bytes from `stat`; MB = 10^6 B, KB = 10^3 B): shadow_rect 198, affine_coverage
-255, font 187, spirv_raster_blobs 135. Per MB of object it is 12 to 22 GB. It is not a function of source size alone: the 225 KB
-module fit under 30 GB and the 107 KB one did not.
+255, font 187, spirv_raster_blobs 135. Per MB of object it is 11 to 21 GiB. It is not a function of source size alone: the 225 KB
+module fit under the 30G (GiB) cap and the 107 KB one did not.
 
-For scale, `engine2d.engine` (266 KB of ordinary code) peaked at 3.9 GB on the
+For scale, `engine2d.engine` (266 KB of ordinary code) peaked at 3.7 GiB on the
 same route.
 
 ## How it was found
@@ -54,7 +54,7 @@ compiles them by hand.
   key computation, or LLVM IR construction). The pool log places the growth at
   `phase=native_cache state=running ... current=pending`, before any
   `[codegen]` line.
-- The peaks of the two modules that exceeded 30 GB; they are queued under a
+- The peaks of the two modules that exceeded 30 GiB; they are queued under a
   60G cap.
 - Whether a compiler built from release behaves the same.
 
