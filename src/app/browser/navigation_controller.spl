@@ -7,6 +7,7 @@
 # `BrowserSession` as the single source of truth.
 
 use std.common.encoding.utf8.{text_without_last_codepoint}
+use std.common.types.{DurationMs}
 use std.gc_async_mut.web.browser_session.{
     BrowserSession, BrowserBookmarkSnapshot, BrowserResponse,
     browser_bookmark_title_or_url
@@ -21,6 +22,11 @@ use app.browser.browser_types.{
     BrowserFlag, BrowserFocusTarget, BrowserLoadStatus, BrowserSecurityLevel,
     BrowserCoord, BrowserBookmarkCount, BrowserHistoryIndex,
     BrowserBookmarkItem, BrowserNavigationStateSummary
+}
+use app.browser.https_credential_guard.{
+    AuthChallenge, AuthorizationHeaderResult, BrowserSecurityBadge,
+    ContentDeliveryGate, HttpsCredentialReport, OriginCredentialStore,
+    parse_http_401_challenge, security_badge_label, verify_https_endpoint_live
 }
 use app.browser.page_loader.{
     BROWSER_PAGE_HOME_URL, browser_url_scheme_allowed,
@@ -80,6 +86,18 @@ pub fn browser_security_badge_text(level: BrowserSecurityLevel) -> text:
         case BrowserSecurityLevel.Insecure: "HTTP"
         case BrowserSecurityLevel.Blocked: "Blocked"
 
+fn _classify_url_security_badge(url: text) -> BrowserSecurityBadge:
+    val clean = url.trim().lower()
+    if clean.starts_with("https://"):
+        return BrowserSecurityBadge.VerifiedHttps
+    if (clean.starts_with("http://127.0.0.1") or
+        clean.starts_with("http://localhost") or
+        clean.starts_with("http://[::1]")):
+        return BrowserSecurityBadge.LoopbackHttp
+    if clean.starts_with("http://"):
+        return BrowserSecurityBadge.InsecureHttp
+    BrowserSecurityBadge.BlockedInvalidCertificate
+
 pub fn browser_error_page_html(url: text, reason: text) -> text:
     """Honest local error page HTML for refused/failed loads."""
     "<html><head><title>Load Error</title></head><body><div class=\"browser-page\"><h1 class=\"browser-page-title\">Page Not Loaded</h1><p class=\"browser-page-lede\">Could not load {url}: {reason}</p></div></body></html>"
@@ -95,6 +113,9 @@ pub class BrowserNavigationController:
     last_error: text
     status_message: text
     live_fetch_enabled: BrowserFlag
+    security_badge: BrowserSecurityBadge
+    last_credential_report: HttpsCredentialReport?
+    credential_store: OriginCredentialStore
 
 impl BrowserNavigationController:
     static fn create_headless(bookmarks_path: text) -> BrowserNavigationController:
@@ -109,7 +130,10 @@ impl BrowserNavigationController:
             load_status: BrowserLoadStatus.Idle,
             last_error: "",
             status_message: "",
-            live_fetch_enabled: BrowserFlag.Off
+            live_fetch_enabled: BrowserFlag.Off,
+            security_badge: BrowserSecurityBadge.VerifiedHttps,
+            last_credential_report: nil,
+            credential_store: OriginCredentialStore.create()
         )
 
     static fn create_live(bookmarks_path: text) -> BrowserNavigationController:
@@ -124,7 +148,10 @@ impl BrowserNavigationController:
             load_status: BrowserLoadStatus.Idle,
             last_error: "",
             status_message: "",
-            live_fetch_enabled: BrowserFlag.On
+            live_fetch_enabled: BrowserFlag.On,
+            security_badge: BrowserSecurityBadge.VerifiedHttps,
+            last_credential_report: nil,
+            credential_store: OriginCredentialStore.create()
         )
 
     me load_persisted_bookmarks() -> Result<BrowserBookmarkCount, text>:
@@ -312,6 +339,40 @@ impl BrowserNavigationController:
             return s.byte_len() - pos
         w
 
+    me _sync_security_badge_from_current_url():
+        self.security_badge = _classify_url_security_badge(self.session.current_url)
+        self.last_credential_report = nil
+
+    me update_credential_report(report: HttpsCredentialReport):
+        self.security_badge = report.badge
+        self.last_credential_report = Some(report)
+
+    me store_origin_http_401_credential(
+        url: text,
+        status_text: text,
+        headers: text,
+        username: text,
+        secret: text
+    ) -> Result<BrowserFlag, text>:
+        val challenge = parse_http_401_challenge(status_text, headers)
+        val stored = self.credential_store.store_credential(url, challenge.realm, username, secret)
+        if stored.stored:
+            return Ok(BrowserFlag.On)
+        Err(stored.reason)
+
+    me authorize_origin_request(url: text, challenge: AuthChallenge) -> AuthorizationHeaderResult:
+        self.credential_store.build_authorization_header(url, challenge)
+
+    fn security_details_line() -> text:
+        val cur = self.session.current_url.trim().lower()
+        if cur == BROWSER_PAGE_HOME_URL:
+            return "Simple (internal)"
+        val badge_label = security_badge_label(self.security_badge)
+        if val Some(report) = self.last_credential_report:
+            if report.negotiated_protocol != "":
+                return "{badge_label} ({report.negotiated_protocol} {report.cipher_suite})"
+        badge_label
+
     me _open_home_document() -> BrowserNavigationOutcome:
         self.session.begin_navigation(BROWSER_PAGE_HOME_URL)
         self.session.pending_url = BROWSER_PAGE_HOME_URL
@@ -319,6 +380,8 @@ impl BrowserNavigationController:
             Ok(_):
                 self.load_status = BrowserLoadStatus.Committed
                 self.last_error = ""
+                self.security_badge = BrowserSecurityBadge.VerifiedHttps
+                self.last_credential_report = nil
                 self.status_message = "Loaded {BROWSER_PAGE_HOME_URL}"
                 self.address_focused = BrowserFocusTarget.Page
                 self.address_select_all = BrowserFlag.Off
@@ -365,6 +428,34 @@ impl BrowserNavigationController:
                 url: self.session.current_url,
                 message: self.status_message
             )
+        var verified_tls_report: HttpsCredentialReport? = nil
+        val req_lower = req.url.trim().lower()
+        if self.live_fetch_enabled == BrowserFlag.On and req_lower.starts_with("https://"):
+            val tls_report = verify_https_endpoint_live(req.url, DurationMs(value: 5000))
+            if tls_report.delivery_gate != ContentDeliveryGate.AllowContent:
+                val err_resp = BrowserResponse.create(
+                    request_id: req.id,
+                    kind: req.kind,
+                    url: req.url,
+                    status: 0,
+                    headers: "",
+                    body: "",
+                    error: tls_report.reason
+                )
+                val _ = self.session.commit_network_response(err_resp)
+                self.session.stop_loading()
+                self.load_status = BrowserLoadStatus.Failed
+                self.last_error = tls_report.reason
+                self.security_badge = BrowserSecurityBadge.BlockedInvalidCertificate
+                self.last_credential_report = Some(tls_report)
+                self.status_message = "Blocked (TLS): {tls_report.reason}"
+                return BrowserNavigationOutcome(
+                    accepted: BrowserFlag.On,
+                    rendered: BrowserFlag.Off,
+                    url: self.session.current_url,
+                    message: tls_report.reason
+                )
+            verified_tls_report = Some(tls_report)
         match browser_load_page_html(req.url):
             Ok(html):
                 val resp = BrowserResponse.create(
@@ -381,6 +472,11 @@ impl BrowserNavigationController:
                         self.session = browser_drain_subresources(self.session)
                         self.load_status = BrowserLoadStatus.Committed
                         self.last_error = ""
+                        if val Some(r) = verified_tls_report:
+                            self.security_badge = r.badge
+                            self.last_credential_report = Some(r)
+                        else:
+                            self._sync_security_badge_from_current_url()
                         self.status_message = "Loaded {self.session.current_url}"
                         self.address_focused = BrowserFocusTarget.Page
                         self.address_select_all = BrowserFlag.Off
@@ -459,6 +555,7 @@ impl BrowserNavigationController:
                 self.session = browser_drain_subresources(self.session)
                 self.load_status = BrowserLoadStatus.Committed
                 self.last_error = ""
+                self._sync_security_badge_from_current_url()
                 self.status_message = "Loaded {self.session.current_url}"
                 self._sync_cursor_to_end()
                 BrowserNavigationOutcome(
@@ -495,6 +592,7 @@ impl BrowserNavigationController:
             Ok(_):
                 self.load_status = BrowserLoadStatus.Committed
                 self.last_error = ""
+                self._sync_security_badge_from_current_url()
                 self.address_focused = BrowserFocusTarget.Page
                 self.address_select_all = BrowserFlag.Off
                 self._sync_cursor_to_end()
@@ -527,6 +625,7 @@ impl BrowserNavigationController:
             Ok(_):
                 self.load_status = BrowserLoadStatus.Committed
                 self.last_error = ""
+                self._sync_security_badge_from_current_url()
                 self.address_focused = BrowserFocusTarget.Page
                 self.address_select_all = BrowserFlag.Off
                 self._sync_cursor_to_end()
@@ -585,6 +684,7 @@ impl BrowserNavigationController:
                     )
                 self.load_status = BrowserLoadStatus.Committed
                 self.last_error = ""
+                self._sync_security_badge_from_current_url()
                 self.status_message = "Reloaded {self.session.current_url}"
                 self._sync_cursor_to_end()
                 BrowserNavigationOutcome(
@@ -637,13 +737,30 @@ impl BrowserNavigationController:
     fn state_summary() -> BrowserNavigationStateSummary:
         var s = self.session
         val cur = s.current_url
-        val sec = browser_url_security_level(cur)
+        val clean = cur.trim().lower()
+        var sec = browser_url_security_level(cur)
+        var badge_text = browser_security_badge_text(sec)
+        if clean != BROWSER_PAGE_HOME_URL:
+            match self.security_badge:
+                case BrowserSecurityBadge.BlockedInvalidCertificate:
+                    sec = BrowserSecurityLevel.Blocked
+                    badge_text = "Cert Blocked"
+                case BrowserSecurityBadge.LoopbackHttp:
+                    sec = BrowserSecurityLevel.Insecure
+                    badge_text = "Loopback"
+                case BrowserSecurityBadge.InsecureHttp:
+                    sec = BrowserSecurityLevel.Insecure
+                    badge_text = "HTTP"
+                case BrowserSecurityBadge.VerifiedHttps:
+                    if clean.starts_with("https://"):
+                        sec = BrowserSecurityLevel.Secure
+                        badge_text = "HTTPS"
         BrowserNavigationStateSummary(
             current_url: cur,
             address_draft: self.current_display_address(),
             address_focused: if self.address_focused == BrowserFocusTarget.AddressInput: BrowserFlag.On else: BrowserFlag.Off,
             security_level: sec,
-            security_badge_label: browser_security_badge_text(sec),
+            security_badge_label: badge_text,
             load_status: self.load_status,
             can_go_back: if s.can_go_back(): BrowserFlag.On else: BrowserFlag.Off,
             can_go_forward: if s.can_go_forward(): BrowserFlag.On else: BrowserFlag.Off,
