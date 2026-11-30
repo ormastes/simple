@@ -637,6 +637,7 @@ fn _js_parser_top_level_mask(expr: text) -> i64:
                 elif b == 37: mask = mask | 2048
                 elif b == 46: mask = mask | 16384
                 elif b == 44: mask = mask | 32768
+                elif b == 94: mask = mask | 65536
         i = i + 1
     mask
 
@@ -674,8 +675,9 @@ fn _js_parser_expression(ps: JsParseState, d: i64, raw: text) -> JsExpression:
                 left = JsExpression.Binary(op: ",", left: left, right: _js_parser_expression(ps, d + 1, seq[si]))
                 si = si + 1
             return left
-    if (mask & 4095) != 0:
-        val arrow =if (mask & 72) == 72: _js_parser_find_top_level(expr, "=>") else: -1
+    val rel_word = expr.contains("in")
+    if (mask & (4095 | 65536)) != 0 or rel_word:
+        val arrow = if (mask & 72) == 72: _js_parser_find_top_level(expr, "=>") else: -1
         val assign = if (mask & 8) != 0: _js_parser_find_top_level_assignment(expr) else: -1
         val compound = if (mask & 8) != 0 and (mask & 3968) != 0: _js_parser_find_top_level_compound_assignment(expr) else: -1
         val question = if (mask & 1) != 0: _js_parser_find_ternary_question(expr) else: -1
@@ -730,14 +732,30 @@ fn _js_parser_expression(ps: JsParseState, d: i64, raw: text) -> JsExpression:
             val logical_and = _js_parser_split_binary(expr, ["&&"], mask)
             if logical_and.len() > 0:
                 return _js_parser_fold_left(ps, d, expr, logical_and)
+        if (mask & 2) != 0:
+            val bit_or = _js_parser_split_binary(expr, ["|"], mask)
+            if bit_or.len() > 0:
+                return _js_parser_fold_left(ps, d, expr, bit_or)
+        if (mask & 65536) != 0:
+            val bit_xor = _js_parser_split_binary(expr, ["^"], mask)
+            if bit_xor.len() > 0:
+                return _js_parser_fold_left(ps, d, expr, bit_xor)
+        if (mask & 4) != 0:
+            val bit_and = _js_parser_split_binary(expr, ["&"], mask)
+            if bit_and.len() > 0:
+                return _js_parser_fold_left(ps, d, expr, bit_and)
         if (mask & 8) != 0:
             val equality = _js_parser_split_binary(expr, ["===", "!==", "==", "!="], mask)
             if equality.len() > 0:
                 return _js_parser_fold_left(ps, d, expr, equality)
-        if (mask & 96) != 0:
-            val comparison = _js_parser_split_binary(expr, ["<=", ">=", "<", ">"], mask)
+        if (mask & 96) != 0 or rel_word:
+            val comparison = _js_parser_split_binary(expr, ["<=", ">=", "<", ">", "instanceof", "in"], mask)
             if comparison.len() > 0:
                 return _js_parser_fold_left(ps, d, expr, comparison)
+        if (mask & 96) != 0:
+            val shift = _js_parser_split_binary(expr, [">>>", "<<", ">>"], mask)
+            if shift.len() > 0:
+                return _js_parser_fold_left(ps, d, expr, shift)
         if (mask & 384) != 0:
             val additive = _js_parser_split_binary(expr, ["+", "-"], mask)
             if additive.len() > 0:
@@ -779,6 +797,8 @@ fn _js_parser_expression(ps: JsParseState, d: i64, raw: text) -> JsExpression:
         return JsExpression.Delete(
             del_expr: _js_parser_expression(ps, d + 1, expr.slice(7, elen))
         )
+    if first_b == 126 and elen > 1:
+        return JsExpression.Unary(op: "~", operand: _js_parser_expression(ps, d + 1, expr.slice(1, elen)))
     if (mask & (4096 | 8192 | 16384 | 128 | 256)) == 0:
         return _js_parser_primary_at(ps, d + 1, expr, 0)
     _js_parser_postfix(ps, d + 1, expr)
@@ -830,10 +850,18 @@ fn _js_parser_fold_left(ps: JsParseState, d: i64, expr: text, splits: [JsBinaryO
     var start = 0
     for sp in splits:
         val operand = _js_parser_expression(ps, d + 1, expr.slice(start, sp.first))
-        left = if op == "": operand else: JsExpression.Binary(op: op, left: left, right: operand)
+        left = if op == "": operand else: _js_parser_binary_node(op, left, operand)
         op = sp.second
         start = sp.first + sp.second.byte_len()
-    JsExpression.Binary(op: op, left: left, right: _js_parser_expression(ps, d + 1, expr.slice(start, expr.byte_len())))
+    _js_parser_binary_node(op, left, _js_parser_expression(ps, d + 1, expr.slice(start, expr.byte_len())))
+
+# `in` and `instanceof` have their own AST nodes; every other operator is Binary.
+fn _js_parser_binary_node(op: text, left: JsExpression, right: JsExpression) -> JsExpression:
+    if op == "in":
+        return JsExpression.InExpr(left: left, right: right)
+    if op == "instanceof":
+        return JsExpression.InstanceOf(left: left, right: right)
+    JsExpression.Binary(op: op, left: left, right: right)
 
 # `-2 ** 2` is a SyntaxError: no base of `**` may be a unary expression
 # (`-`, `+`, `!`, `~`, typeof, void, delete, await). `++x ** 2` is legal.
@@ -1398,9 +1426,23 @@ fn _js_parser_binary_operator_match_is_standalone(expr: text, pos: i64, op: text
     if op == "!=":
         return next_b != 61
     if op == "<":
-        return next_b != 61 and next_b != 60
+        return prev_b != 60 and next_b != 61 and next_b != 60
     if op == ">":
-        return prev_b != 61 and next_b != 61 and next_b != 62
+        return prev_b != 61 and prev_b != 62 and next_b != 61 and next_b != 62
+    if op == "<=" or op == "<<":
+        return prev_b != 60 and (op == "<=" or (next_b != 61 and next_b != 60))
+    if op == ">=":
+        return prev_b != 62
+    if op == ">>":
+        return prev_b != 62 and next_b != 61 and next_b != 62
+    if op == ">>>":
+        return prev_b != 62 and next_b != 61
+    if op == "|" or op == "&":
+        return prev_b != op.byte_at(0) and next_b != op.byte_at(0) and next_b != 61
+    if op == "^":
+        return next_b != 61
+    if op == "in" or op == "instanceof":
+        return not _js_bal_is_ident_byte(prev_b) and not _js_bal_is_ident_byte(next_b) and prev_b != 46
     if op == "+":
         return prev_b != 43 and next_b != 43 and not _js_is_scientific_exponent_sign(expr, pos)
     if op == "-":
@@ -1423,7 +1465,7 @@ fn _js_parser_binary_operator_is_unary(expr: text, pos: i64, op: text) -> bool:
             continue
         return (b == 40 or b == 91 or b == 123 or b == 44 or b == 58 or b == 61 or
                 b == 43 or b == 45 or b == 42 or b == 47 or b == 37 or b == 60 or
-                b == 62 or b == 33 or b == 38 or b == 124 or b == 63)
+                b == 62 or b == 33 or b == 38 or b == 124 or b == 63 or b == 94 or b == 126)
     true
 
 fn _js_parser_find_top_level_assignment(expr: text) -> i64:

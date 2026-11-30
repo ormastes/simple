@@ -8,7 +8,7 @@ use std.js.types.js_types.JsObject
 use std.js.types.js_types.JsProperty
 use std.js.types.ast_types.JsExpression
 use std.js.types.ast_types.JsStatement
-use std.js.engine.interpreter_types.{Environment, EnvironmentStack, CallFrame, JsFunction, NativeIdMapping, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val, js_parse_int_str, js_parse_float_str, js_remainder, JS_MAX_NESTING, JS_MAX_CALL_NESTING}
+use std.js.engine.interpreter_types.{Environment, EnvironmentStack, CallFrame, JsFunction, NativeIdMapping, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val, js_parse_int_str, js_parse_float_str, js_remainder, js_to_int32, js_to_uint32, JS_MAX_NESTING, JS_MAX_CALL_NESTING}
 use std.js.engine.vm_object_store.{ObjectStore}
 use std.js.engine.runtime.{NATIVE_REGEXP_CONSTRUCTOR, NATIVE_PROMISE_EXECUTOR_RESOLVE, NATIVE_PROMISE_EXECUTOR_REJECT, NATIVE_FETCH}
 use std.js.engine.runtime.{NATIVE_STRING_CONSTRUCTOR, NATIVE_NUMBER_CONSTRUCTOR, NATIVE_BOOLEAN_CONSTRUCTOR}
@@ -401,19 +401,21 @@ impl JsInterpreter:
         if op == "!==":
             return Ok(JsValue.Boolean(v: not strict_equals(lv, rv)))
 
-        # Bitwise
+        # Bitwise and shift: 32-bit operands (ToInt32 / ToUint32), shift
+        # counts mod 32. Sign-extended int32 operands keep & | ^ in int32.
         if op == "&":
-            val li = f64_to_i64(to_number(lv))
-            val ri = f64_to_i64(to_number(rv))
-            return Ok(JsValue.Number(v: (li & ri).to_f64()))
+            return Ok(JsValue.Number(v: (js_to_int32(to_number(lv)) & js_to_int32(to_number(rv))).to_f64()))
         if op == "|":
-            val li = f64_to_i64(to_number(lv))
-            val ri = f64_to_i64(to_number(rv))
-            return Ok(JsValue.Number(v: (li | ri).to_f64()))
+            return Ok(JsValue.Number(v: (js_to_int32(to_number(lv)) | js_to_int32(to_number(rv))).to_f64()))
         if op == "^":
-            val li = f64_to_i64(to_number(lv))
-            val ri = f64_to_i64(to_number(rv))
-            return Ok(JsValue.Number(v: (li ^ ri).to_f64()))
+            return Ok(JsValue.Number(v: (js_to_int32(to_number(lv)) ^ js_to_int32(to_number(rv))).to_f64()))
+        if op == "<<" or op == ">>" or op == ">>>":
+            val count = js_to_uint32(to_number(rv)) & 31
+            if op == ">>>":
+                return Ok(JsValue.Number(v: (js_to_uint32(to_number(lv)) >> count).to_f64()))
+            if op == ">>":
+                return Ok(JsValue.Number(v: (js_to_int32(to_number(lv)) >> count).to_f64()))
+            return Ok(JsValue.Number(v: js_to_int32((js_to_uint32(to_number(lv)) << count).to_f64()).to_f64()))
 
         # Computed property access: obj[key]
         if op == "[]":
@@ -473,7 +475,7 @@ impl JsInterpreter:
         if op == "+":
             return Ok(JsValue.Number(v: to_number(v)))
         if op == "~":
-            val n = f64_to_i64(to_number(v))
+            val n = js_to_int32(to_number(v))
             return Ok(JsValue.Number(v: (0 - n - 1).to_f64()))
         if op == "void":
             return Ok(JsValue.Undefined)
