@@ -57,8 +57,18 @@ fn add_gui_window(comp: HostCompositor, window_id: i64, x: i32):
         "", 99, "wm.gui")
     expect(c.attach_window_gui_tree(window_id, gui_tree())).to_equal(true)
 
+fn second_tree() -> UITree:
+    build_tree(column("root", [
+        label("title", "Network"),
+        checkbox("wifi", "Wi-Fi", false),
+        row("actions", [button("apply", "Apply", "accept")]),
+    ]))
+
 fn software_oracle(w: i32, h: i32) -> GuiContentBackendFrame:
-    var session = UISession.new(gui_tree())
+    software_oracle_of(gui_tree(), w, h)
+
+fn software_oracle_of(tree: UITree, w: i32, h: i32) -> GuiContentBackendFrame:
+    var session = UISession.new(tree)
     session.dispatch(UIEvent.Resize(w, h))
     gui_session_content_frame_on_backend(
         session, "1", "", 0, 0, w, h, 1, 1, [], "software")
@@ -225,17 +235,35 @@ describe "GPU-selected GUI content windows reuse a retained engine":
                 cache.release_all()
             reset_wm_chrome_theme()
 
-    it "retains nothing on the CPU default path or an unavailable backend":
+    it "retains one CPU engine per software window and nothing for an unavailable backend":
         # @req REQ-2D-OFFLOAD-002
+        # A fresh CPU engine per frame re-loads the GUI face and the seed JIT
+        # never frees those copies (~20 MB per window per frame,
+        # doc/08_tracking/bug/gui_content_software_window_rss_growth_26mb_per_frame_2026-11-30.md),
+        # so CPU windows keep one engine like GPU windows do.
         val _theme = install_default_host_wm_theme()
-        step("Software-selected compositor: CPU frames, no retained engine")
+        step("Software-selected compositor: CPU frames on one retained CPU engine, oracle-exact")
         var comp = HostCompositor.new_headless(Size.wh(DESK_W, DESK_H))
         add_gui_window(comp, 1, 20)
         val executor = Engine2dCompositorBackend.create_named(DESK_W, DESK_H, "software")
+        val oracle = software_oracle(CONTENT_W, CONTENT_H)
         render_once(comp, executor)
         render_once(comp, executor)
-        expect(comp.gui_content_receipts[0].resolved_backend).to_equal("cpu")
-        expect(comp.gui_content_engines.engines_created).to_equal(0)
+        render_once(comp, executor)
+        val receipt = comp.gui_content_receipts[0]
+        expect(receipt.resolved_backend).to_equal("cpu")
+        expect(receipt.frame_checksum).to_equal(oracle.frame.checksum)
+        expect(comp.gui_content_engines.engines_created).to_equal(1)
+        expect(comp.gui_content_engines.live_count()).to_equal(1)
+        step("New content on the same retained CPU engine still matches its own oracle")
+        val second_oracle = software_oracle_of(second_tree(), CONTENT_W, CONTENT_H)
+        expect(second_oracle.frame.checksum == oracle.frame.checksum).to_equal(false)
+        expect(comp.attach_window_gui_tree(1, second_tree())).to_equal(true)
+        render_once(comp, executor)
+        val changed = comp.gui_content_receipts[0]
+        expect(changed.frame_checksum).to_equal(second_oracle.frame.checksum)
+        expect(comp.gui_content_engines.engines_created).to_equal(1)
+        comp.gui_content_engines.release_all()
         expect(comp.gui_content_engines.live_count()).to_equal(0)
         executor.shutdown()
         step("A selected backend that cannot be created falls back to CPU and retains nothing")
