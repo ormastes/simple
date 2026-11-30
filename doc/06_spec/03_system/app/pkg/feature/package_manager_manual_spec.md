@@ -169,6 +169,19 @@ and preserved the activation record's bytes and write time. See the
 [candidate execution record](../../../../../bug_report/package_manager_candidate_execution_2026_11_30.md)
 for the exact executable and archive hashes.
 
+### Record and replay a registry graph
+
+Add `--registry-lock=/absolute/path/package.lock.sdn` to the install command
+to record the exact graph. The first install writes the lock before downloading
+archives. An existing lock pins the graph on subsequent installs. Add
+`--frozen` when the command must require the existing lock.
+
+The lock records the requested package and target, exact dependency versions,
+and archive and sidecar digests. Use the same package, target and toolchain
+compatibility inputs when replaying it. Supply a current signed snapshot even
+when all payloads are local. A current denial can block a locked dependency and
+leave the active installation untouched.
+
 The separate [signed offline manual suite](package_manager_signed_offline_manual_spec.md)
 is **authored and unrun**. Select its exact executable path and set an absolute
 `SIMPLE_PKG_SIGNED_FIXTURE_ROOT` containing a fresh

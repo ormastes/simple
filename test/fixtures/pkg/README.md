@@ -76,3 +76,10 @@ unchanged repeat, refusal of a corrupt dependency without changing the active
 pointer, and selection of an older dependency after the newer release is denied.
 The script prints the retained fixture path. Its temporary signing keys are
 removed after the run.
+
+Run the exact-lock contract separately by adding `--frozen-contract`. It
+records a lock, replays it into a fresh store under a newer signed snapshot,
+and checks the installed dependency bytes. The newer, unlocked release has
+no sidecar object in that snapshot. The fixture also checks an unchanged
+repeat, a missing lock, edited dependency edges, mismatched request inputs
+and a current denial of the locked version.

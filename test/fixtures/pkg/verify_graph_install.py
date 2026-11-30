@@ -15,6 +15,7 @@ import time
 arguments = argparse.ArgumentParser(description=__doc__)
 arguments.add_argument("binary", type=Path, help="Native Simple package client")
 arguments.add_argument("--target", required=True, help="Canonical execution host triple")
+arguments.add_argument("--frozen-contract", action="store_true", help="Run the separate exact registry lock regression")
 arguments.add_argument("--temp-parent", type=Path, help="Existing directory for retained diagnostic fixtures")
 options = arguments.parse_args()
 repo = Path(__file__).resolve().parents[3]
@@ -78,7 +79,8 @@ def sign(key, source, signature):
     fixture.openssl("pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", source, "-out", signature)
     assert signature.stat().st_size == 64
 
-def publication(generation, revision=1, newer=False, corrupt=False, denied=False, leaf_version=None):
+def publication(generation, revision=1, newer=False, corrupt=False, denied=False, leaf_version=None,
+                deny_version="1.1.0", missing_new_sidecar=False):
     directory = root / f"snapshot-{generation}"
     objects = directory / "objects/sha256"
     objects.mkdir(parents=True)
@@ -90,7 +92,7 @@ def publication(generation, revision=1, newer=False, corrupt=False, denied=False
     now = int(time.time())
     common = dict(registry=registry, generation=generation, policy_revision=revision,
                   issued_unix_seconds=now, expires_unix_seconds=now + 900)
-    policy_entries = [dict(kind="version", subject=names[3], version="1.1.0", reason="fixture-deny")] if denied else []
+    policy_entries = [dict(kind="version", subject=names[3], version=deny_version, reason="fixture-deny")] if denied else []
     policy, policy_size = metadata(dict(registry=registry, schema="simple-registry-policy/1",
                                     revision=revision, expires_unix_seconds=now + 900, install_denials=policy_entries))
     rows = {}
@@ -106,6 +108,8 @@ def publication(generation, revision=1, newer=False, corrupt=False, denied=False
         artifact = dict(sha256=digest, length=len(payload), artifact=dict(role="distribution"), platform=dict(host=host, profile="release"),
                         compatibility=dict(package_epoch=3))
         sidecar, length = metadata(dict(package=identity, schema="simple-registry-release/1", dependencies=dependencies, artifacts=[artifact]))
+        if missing_new_sidecar and name == names[3] and version == "1.1.0":
+            (objects / f"{sidecar}.sdn").unlink()
         releases = rows.setdefault(sha(name.encode("ascii"))[:2], [])
         releases.append(dict(package=identity, publisher_id="fixture-greeting-publisher", sha256=sidecar, length=length,
                              locations={digest: dict(https=f"{origin}/{digest}.spk", length=len(payload))}))
@@ -121,16 +125,68 @@ def publication(generation, revision=1, newer=False, corrupt=False, denied=False
     fixture.write_binding(directory / "binding.sdn", origin, "127.0.0.1", snapshot_public, shard_public)
     return directory
 
-def install(directory, status, expected=None, version="1.0.0"):
+def install(directory, status, expected=None, version="1.0.0", *, registry_lock=None, frozen=False,
+            storage=store):
     args = [binary, "pkg", "install", root_name + "@" + version, "--kind=library", "--registry=simple.fixture",
             f"--registry-binding={directory / 'binding.sdn'}", f"--toolchain-version={repo / 'release/version.sdn'}",
             f"--registry-snapshot-dir={directory}"]
-    env = dict(os.environ, SIMPLE_USER_STORAGE_ROOT=str(store), SIMPLE_WORKTREE_STORAGE_ROOT=str(root / "worktree"))
+    if registry_lock is not None:
+        args.append(f"--registry-lock={registry_lock}")
+    if frozen:
+        args.append("--frozen")
+    storage.mkdir(exist_ok=True)
+    env = dict(os.environ, SIMPLE_USER_STORAGE_ROOT=str(storage), SIMPLE_WORKTREE_STORAGE_ROOT=str(root / "worktree"))
     child = subprocess.run(args, cwd=root, env=env, capture_output=True, text=True, timeout=90)
     print(f"{directory.name}: {child.returncode}\n{child.stdout}{child.stderr}", flush=True)
     assert child.returncode == status
     if expected:
         assert expected in child.stdout + child.stderr
+
+def verify_frozen_graph():
+    lock = root / "registry.lock.sdn"
+    initial_snapshot = publication(1)
+    install(initial_snapshot, 1, "requires an existing registry lock", registry_lock=lock, frozen=True)
+    assert not lock.exists() and not list(store.rglob("active.sdn"))
+    install(initial_snapshot, 0, "status: activated", registry_lock=lock)
+    locked = lock.read_bytes(), lock.stat().st_mtime_ns
+    assert b"simple-registry-graph-lock/1" in locked[0] and b"@ormastes/core" in locked[0]
+
+    cold = root / "cold"
+    newer_snapshot = publication(2, newer=True, missing_new_sidecar=True)
+    install(newer_snapshot, 0, "status: activated", registry_lock=lock, frozen=True, storage=cold)
+    payloads = list(cold.rglob("core.txt"))
+    assert len(payloads) == 1 and payloads[0].read_bytes() == b"@ormastes/core@1.0.0\n"
+    pointers = list(cold.rglob("active.sdn"))
+    assert len(pointers) == 1
+    before = pointers[0].read_bytes(), pointers[0].stat().st_mtime_ns
+    stages = set(cold.rglob(".simple-package-stage-*"))
+    install(newer_snapshot, 0, "already_active", registry_lock=lock, storage=cold)
+    assert (pointers[0].read_bytes(), pointers[0].stat().st_mtime_ns) == before
+    assert set(cold.rglob(".simple-package-stage-*")) == stages
+
+    wrong_inputs = root / "wrong-inputs"
+    install(newer_snapshot, 1, "Graph lock inputs differ", version="1.0.1",
+            registry_lock=lock, frozen=True, storage=wrong_inputs)
+    assert not list(wrong_inputs.iterdir())
+    changed_edges = root / "changed.lock.sdn"
+    edited = locked[0].replace(b">=1.0.0 <2.0.0", b">=1.0.0 <3.0.0")
+    assert edited != locked[0]
+    changed_edges.write_bytes(edited)
+    install(newer_snapshot, 1, "edges", registry_lock=changed_edges, frozen=True, storage=cold)
+    assert (pointers[0].read_bytes(), pointers[0].stat().st_mtime_ns) == before
+    assert set(cold.rglob(".simple-package-stage-*")) == stages
+    denied_snapshot = publication(3, revision=2, newer=True, denied=True, deny_version="1.0.0")
+    install(denied_snapshot, 1, "Registry policy denies this version", registry_lock=lock, frozen=True, storage=cold)
+    assert (pointers[0].read_bytes(), pointers[0].stat().st_mtime_ns) == before
+    assert set(cold.rglob(".simple-package-stage-*")) == stages
+    assert (lock.read_bytes(), lock.stat().st_mtime_ns) == locked
+    print(f"PASS frozen exact replay, no newer sidecar reads, input binding and current policy enforcement; fixture={root}")
+
+
+if options.frozen_contract:
+    verify_frozen_graph()
+    signing_directory.cleanup()
+    raise SystemExit(0)
 
 install(publication(1, leaf_version="0.9.0"), 0, "status: activated", version="0.9.0")
 pointers = list(store.rglob("active.sdn"))
