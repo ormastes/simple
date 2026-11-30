@@ -34,11 +34,13 @@ use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_read_regular_no_follo
 use std.nogc_sync_mut.io_runtime.{file_hash_sha256_or_empty, is_file, dir_list_or_empty, env_get_opt}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use compiler.backend.llvm_native_link.{link_llvm_native, link_llvm_native_with_receipt_v2, NativeLinkOptions}
+use compiler.backend.llvm_native_link_hosted_support.{llvm_native_prefers_size_linker_v1}
 use compiler.backend.linker.native_config.{NativeLinkConfig}
 use compiler.backend.linker.linker_wrapper.{link_to_shared}
-use compiler.backend.linker.mold.{find_linker_path}
+use compiler.backend.linker.mold.{find_linker_path, find_size_linker_path}
 use compiler.backend.linker.crt_discovery.{find_crt_files}
 use compiler.driver.cache.action_key.{action_key_sort_texts}
+use std.platform.{host_os}
 use std.nogc_sync_mut.io_runtime.{dir_create_all, dir_remove_all, process_run_timeout}
 
 val LINK_RECEIPT_HEADER_V1: text = "simple-link-receipt: 1"
@@ -191,8 +193,8 @@ pub fn native_link_cc_driver_path_v1() -> text:
                 if is_file(candidate): return candidate
     ""
 
-fn _toolchain_digests_v1(libraries: [text], library_paths: [text], pie: bool) -> [text]?:
-    val linker = find_linker_path()
+fn _toolchain_digests_v1(libraries: [text], library_paths: [text], pie: bool, prefer_size_linker: bool) -> [text]?:
+    val linker = if prefer_size_linker: find_size_linker_path(host_os()) else: find_linker_path()
     if linker.is_err(): return nil
     val linker_digest = _file_digest_v1(linker.unwrap())
     if linker_digest == "": return nil
@@ -259,7 +261,8 @@ pub fn native_link_with_receipt_v2(objects: [text], output: text,
         if digest == "":
             return link_llvm_native_with_receipt_v2(objects, output, opts)
         object_digests.push(digest)
-    val toolchain = _toolchain_digests_v1(opts.libraries + opts.unit_dynlibs, opts.library_paths, opts.pie)
+    val toolchain = _toolchain_digests_v1(opts.libraries + opts.unit_dynlibs,
+        opts.library_paths, opts.pie, llvm_native_prefers_size_linker_v1(opts, objects.len()))
     if toolchain == nil:
         return link_llvm_native_with_receipt_v2(objects, output, opts)
     var key_inputs = _runtime_digests_v1(opts.runtime_path)
@@ -488,7 +491,7 @@ pub fn native_shared_link_with_receipt_v1(objects: [text], output: text,
                 object_digests = []
                 break
             object_digests.push(digest)
-        toolchain = _toolchain_digests_v1(config.libraries, config.library_paths, config.pie)
+        toolchain = _toolchain_digests_v1(config.libraries, config.library_paths, config.pie, false)
         key_inputs = _runtime_digests_v1(config.runtime_path)
         for row in toolchain ?? []: key_inputs.push(row)
     val keyed = receipt_active and object_digests.len() == objects.len() and objects.len() > 0 and toolchain.is_some()

@@ -11,9 +11,11 @@ use std.scv.compile_source_inventory.{CompileSourceEventV1, compile_source_inven
 use std.scv.compile_source_inventory.{compile_source_inventory_cache_root_valid_v1,
     compile_source_inventory_revalidate_verified_pointer_v1, compile_source_inventory_revalidate_pointer_content_v1,
     compile_source_inventory_event_path_v1, compile_source_inventory_read_at_pointer_v1,
+    compile_source_inventory_read_admitted_digest_v1,
     compile_source_inventory_filesystem_event_v1, CompileSourceInventoryEntryV1,
     COMPILE_SOURCE_INVENTORY_MAX_BYTES_V1,
     compile_source_inventory_publish_blob_v1, compile_source_inventory_gc_generations_v1}
+use std.scv.compile_source_inventory_core.{compile_source_inventory_identity_cmp_v1}
 use std.nogc_sync_mut.io.dir_ops.{dir_walk, dir_list}
 use std.nogc_sync_mut.io.file_ops.{
     file_delete, file_is_regular_no_follow, file_size, file_atomic_write,
@@ -880,6 +882,36 @@ fn compiler_inventory_untracked_deletions_v1(
                 "delete", path, ""))
     Some(deletions)
 
+fn compiler_inventory_alias_events_unchanged_v1(
+    cache_root: text, digest: text, generation: i64, events: [CompileSourceEventV1]
+) -> bool:
+    val admitted = compile_source_inventory_read_admitted_digest_v1(cache_root, digest, true)
+    if not admitted.valid or admitted.inventory.is_none(): return false
+    val inventory = admitted.inventory!
+    if inventory.generation != generation: return false
+    val entries = inventory.entries
+    for event in events:
+        if event.source != "git" or event.operation != "modify": return false
+        var first = 0
+        var last = entries.len()
+        while first < last:
+            val middle = first + (last - first) / 2
+            if compile_source_inventory_identity_cmp_v1(entries[middle].source_identity, event.source_identity) < 0:
+                first = middle + 1
+            else:
+                last = middle
+        if first >= entries.len(): return false
+        val existing = entries[first]
+        if existing.source_identity != event.source_identity or
+                existing.content_digest != event.content_digest or
+                existing.semantic_digest != event.semantic_digest or
+                existing.export_digest != event.export_digest or
+                existing.initializer_digest != event.initializer_digest or
+                existing.provider_digest != event.provider_digest or
+                existing.byte_count != event.byte_count:
+            return false
+    true
+
 fn _compiler_inventory_refresh_observed_cost_v1(
     root: text, cache_root: text, source_roots_requested: [text], cold_init_requested: bool,
     trace: CompilerInventoryTraceV1?, cost: ScvCompileCostV1?, prepare_for_snapshot: bool
@@ -1092,7 +1124,15 @@ fn _compiler_inventory_refresh_observed_cost_v1(
     # Observation has no shared mutable ownership and takes no lock. Publication
     # below compares CURRENT against the captured pointer; a moved pointer is
     # reported as superseded and the owner re-observes from the new base.
-    if not cold_init and git_events.len() == 0 and filesystem_events!.len() == 0 and
+    var unchanged_git_events = git_events.len() == 0
+    if not unchanged_git_events and prepare_for_snapshot and cursor.valid and
+            not cold_init and not membership_changed and filesystem_events!.len() == 0 and
+            direct.events.len() == 0 and git_events.len() == aliases.events.len():
+        # Alias enumeration deliberately observes every child. Exact matches
+        # are already in the verified generation and do not need publication.
+        unchanged_git_events = compiler_inventory_alias_events_unchanged_v1(
+            cache_root, cursor.inventory_digest, cursor.inventory_generation, git_events)
+    if not cold_init and unchanged_git_events and filesystem_events!.len() == 0 and
             not membership_changed:
         # Match the exact canonical record publication would write. A changed
         # HEAD/checkpoint or noncanonical cursor still takes the publish path.
