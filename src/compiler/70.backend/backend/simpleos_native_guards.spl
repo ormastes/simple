@@ -13,13 +13,14 @@ use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
 use compiler.common.mir_target_context.{mir_target_context_normalize_arch}
 use compiler.backend.entry_point.{generate_entry_point_ir}
 use compiler.backend.llvm_target.{LlvmTargetConfig}
-use compiler.backend.llvm_backend_tools.{compile_ir_to_object, extract_symbols_nm, extract_symbols_nm_checked_v1, llc_available}
+use compiler.backend.llvm_backend_tools.{compile_ir_to_object, extract_symbols_nm, extract_symbols_nm_checked_v1, extract_symbols_nm_output_v1, llc_available}
 use compiler.backend.llvm_capability.{find_archive_portable, find_nm_portable, find_objcopy_portable, find_objdump_portable}
-use compiler.backend.backend.backend_types.{CodegenTarget, OptimizationLevel}
+use compiler.backend.backend.backend_types.{CodegenTarget, CompiledSymbol, OptimizationLevel}
 use compiler.backend.runtime_compiler.{compile_runtime_objects, cleanup_runtime_objects, find_c_compiler, hosted_c_compiler_plan, _get_temp_dir, _obj_ext, _is_windows, _is_mingw, _is_msvc_cc}
 use compiler.backend.linker.linker_wrapper.{link_to_native, NativeLinkConfig, hosted_native_link_arch_supported, hosted_native_link_unsupported_arch_error}
 use compiler.backend.stage4_symbol_closure.{stage4_compiler_backfill_archive_file, stage4_compiler_backfill_object_format, stage4_derive_compiler_backfill_manifest, stage4_compiler_backfill_localization_symbols, stage4_validate_compiler_backfill_symbol_envelope, stage4_compiler_backfill_symbol_table_fingerprint, stage4_validate_compiler_backfill_provider_disjoint, stage4_projection_localization_symbols, stage4_validate_projection_symbol_contract, stage4_runtime_native_archive_file, stage4_runtime_native_object_format, stage4_runtime_native_localization_symbols, stage4_validate_runtime_native_core_symbol_contract, stage4_runtime_legacy_compat_archive_file, stage4_runtime_legacy_compat_object_format, stage4_runtime_legacy_compat_localization_symbols, stage4_validate_runtime_legacy_compat_symbol_contract, stage4_contracts_provider_archive_file, stage4_contracts_provider_object_format, stage4_validate_contracts_provider_symbol_contract, stage4_process_provider_archive_file, stage4_process_provider_object_format, stage4_validate_process_provider_symbol_contract, stage4_dynload_provider_archive_file, stage4_dynload_provider_object_format, stage4_font_provider_archive_file, stage4_font_provider_object_format, stage4_memtrack_provider_archive_file, stage4_memtrack_provider_object_format, stage4_time_provider_archive_file, stage4_time_provider_object_format, stage4_fork_provider_archive_file, stage4_fork_provider_object_format, stage4_windows_c_object_uses_msvc_abi, stage4_runtime_provider_object_matches, stage4_forbidden_archive_sections, stage4_requested_from_nm_output, stage4_resolve_requested_archive_owners, stage4_link_profile_fingerprint_input, stage4_validate_candidate_archive_inputs_for_platform, stage4_validate_dynload_provider_symbol_contract, stage4_validate_font_provider_symbol_contract, stage4_validate_memtrack_provider_symbol_contract, stage4_validate_time_provider_symbol_contract, stage4_validate_fork_provider_symbol_contract}
 use std.platform.{host_arch, host_os, is_macos}
+use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_v1, native_tool_strict_resolve_v1}
 use std.common.crypto.sha256.{sha256_u8_hex}
 use compiler.common.assurance.policy.{strictness_for_profile_name}
 use compiler.common.assurance.policy_schema.{AssuranceStrictness}
@@ -27,7 +28,7 @@ use compiler.backend.verify.allocator_symbol_scan.{flight_allocator_scan_for_pro
 # Routed through the canonical std.nogc_sync_mut.io_runtime facade (same
 # facade already used by the sibling llvm_backend_tools.spl for process_run);
 # resolves doc/08_tracking/bug/compiler_native_link_direct_runtime_facade_2026-07-12.md.
-use std.nogc_sync_mut.io_runtime.{env_get, file_copy, file_delete, file_exists, file_read, file_write, file_hash_sha256_or_shell, file_size_raw, remove_file_if_exists, process_run, dir_create_all, dir_exists, dir_remove_all}
+use std.nogc_sync_mut.io_runtime.{env_get, file_copy, file_delete, file_exists, file_read, file_write, file_hash_sha256_or_shell, file_size_raw, remove_file_if_exists, platform_name, process_run, dir_create_all, dir_exists, dir_remove_all}
 use compiler.backend.simpleos_native_symbols.{simpleos_rt_symbol_is_optional_backend, simpleos_undefined_rt_symbols, simpleos_undefined_simple_module_symbols, simpleos_defined_symbols_any_binding}
 use compiler.backend.simpleos_native_trivial_body.{simpleos_trivial_body_rt_symbols}
 fn simpleos_entry_key(output: text) -> text:
@@ -258,10 +259,59 @@ fn simpleos_module_init_symbols(user_objects: [text]) -> [text]:
     inside that body. This collector still sorts separate module init symbols
     by name; cross-module dependency ordering remains unsupported. See
     doc/08_tracking/bug/native_multiple_module_initializers_declaration_order_2026-07-19.md."""
-    var seen: {text: bool} = {}
+    match simpleos_collect_module_init_symbols(user_objects, false):
+        case Ok(names): names
+        case Err(_): []
+
+fn simpleos_module_init_nm_batch(nm: text, objects: [text]) -> [CompiledSymbol]?:
+    var headers: {text: bool} = {}
+    for obj in objects:
+        if obj.starts_with("-") or obj.starts_with("@") or obj.contains("\n") or obj.contains("\r"):
+            return None
+        headers[obj + ":"] = true
+    val (stdout, _stderr, status) = process_run(nm, objects)
+    if status != 0:
+        return None
+    # A multi-input reader must identify every object, even objects without
+    # definitions. Fall back for tools with another output format.
+    var found: {text: bool} = {}
+    for line in stdout.split("\n"):
+        if line == "" or not line.ends_with(":"): continue
+        if headers.has(line): found[line] = true
+    if found.len() != headers.len():
+        return None
+    Some(extract_symbols_nm_output_v1(stdout, headers))
+
+fn simpleos_collect_module_init_symbols(user_objects: [text], checked: bool) -> Result<[text], text>:
+    val strict = checked or native_tool_strict_requested_v1()
+    val nm = if user_objects.len() > 1 and platform_name() == "linux":
+        if strict:
+            match native_tool_strict_resolve_v1("nm"):
+                case Ok(tool): tool
+                case Err(_): ""
+        else: "nm"
+    else: ""
     var names: [text] = []
-    for obj in user_objects:
-        for symbol in extract_symbols_nm(obj):
+    var seen: {text: bool} = {}
+    var index = 0
+    while index < user_objects.len():
+        var objects = [user_objects[index]]
+        index = index + 1
+        while nm != "" and index < user_objects.len() and objects.len() < 32:
+            objects.push(user_objects[index])
+            index = index + 1
+        val batched = if objects.len() > 1: simpleos_module_init_nm_batch(nm, objects) else: None
+        var symbols: [CompiledSymbol] = []
+        if val collected = batched:
+            symbols = collected
+        else:
+            # Keep per-object errors for checked lanes and recover usable
+            # objects from a failed batch on the ordinary hosted path.
+            for obj in objects:
+                val single = if checked: extract_symbols_nm_checked_v1(obj)? else: extract_symbols_nm(obj)
+                for symbol in single:
+                    symbols.push(symbol)
+        for symbol in symbols:
             var name = symbol.name
             if name.starts_with("___module_init"):
                 name = name.substring(1)
@@ -270,22 +320,13 @@ fn simpleos_module_init_symbols(user_objects: [text]) -> [text]:
                     seen[name] = true
                     names.push(name)
     names.sort()
-    names
+    Ok(names)
 
 pub fn simpleos_module_init_caller_source(init_names: [text]) -> text:
     simpleos_module_init_caller_source_for_symbol(init_names, "__simple_call_module_inits")
 
 pub fn simpleos_module_init_symbols_checked_v1(user_objects: [text]) -> Result<[text], text>:
-    var names: [text] = []
-    for obj in user_objects:
-        val symbols = extract_symbols_nm_checked_v1(obj)?
-        for symbol in symbols:
-            var name = symbol.name
-            if name.starts_with("___module_init"): name = name.substring(1)
-            if name == "__module_init" or name.starts_with("__module_init_"):
-                if not names.contains(name): names.push(name)
-    names.sort()
-    Ok(names)
+    simpleos_collect_module_init_symbols(user_objects, true)
 
 pub fn simpleos_module_init_caller_source_for_symbol(init_names: [text], caller_symbol: text) -> text:
     """Generate the freestanding C source defining `__simple_call_module_inits`,
