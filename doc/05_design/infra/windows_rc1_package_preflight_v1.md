@@ -62,4 +62,9 @@ Focused SSpec covers role preservation, exact records, sidecar identity/host/
 phase/ABI/epoch/digest/length refusals and persisted-LF hashing. The standalone
 diagnostic covers checksum/profile guards. The RC.71 interpreter stopped before
 those assertions with `E-SFFI-MUTEX-001` because `rt_mutex_new` returned no
-handle. Native execution and Windows release qualification are pending.
+handle. The native Windows guard probe built from diagnostic overlay
+`e40f7cbc05d` passed the ordered checksum and profile assertions. Its executable
+SHA-256 is
+`c218217a944e8721184b45b2dc16d39ed2d7336fbe6c49d5ae54d6a451b3965a`.
+This probe exercises the checksum and profile guards. Full Windows package
+qualification still needs an actual admitted candidate and installed runtime closure.

@@ -53,23 +53,30 @@ def signature(root, role, message):
     return der[len(prefix):].hex(), signed.read_bytes()
 
 
-def make_index(root, origin, archive, triple, *, deny_package=False, package_name=PACKAGE):
+def make_index(root, origin, archive, triple, *, deny_package=False, package_name=PACKAGE,
+               package_version=VERSION, package_kind="library", release_sidecar=None):
     routes = {}
     archive_digest = digest(archive)
-    package = dict(registry=REGISTRY, name=package_name, version=VERSION, kind="library")
+    package = dict(registry=REGISTRY, name=package_name, version=package_version, kind=package_kind)
     now = int(time.time())
     expires = now + 900
 
     def object_document(value):
         data = (sdn(value) + "\n").encode("ascii")
+        return object_bytes(data)
+
+    def object_bytes(data):
         key = digest(data)
         routes[f"/objects/sha256/{key}.sdn"] = ("application/sdn", data)
         return key, len(data), data
 
-    entry = dict(sha256=archive_digest, length=len(archive), artifact={"role": "distribution"},
-                 platform={"host": triple, "profile": "release"}, compatibility={"package_epoch": 3})
-    sidecar, sidecar_size, _ = object_document(dict(schema="simple-registry-release/1", package=package,
-                                                    dependencies=[], artifacts=[entry]))
+    if release_sidecar is None:
+        entry = dict(sha256=archive_digest, length=len(archive), artifact={"role": "distribution"},
+                     platform={"host": triple, "profile": "release"}, compatibility={"package_epoch": 3})
+        sidecar, sidecar_size, _ = object_document(dict(schema="simple-registry-release/1", package=package,
+                                                        dependencies=[], artifacts=[entry]))
+    else:
+        sidecar, sidecar_size, _ = object_bytes(release_sidecar)
     denials = [{"kind": "package", "subject": package_name, "reason": "fixture-quarantine"}] if deny_package else []
     policy, policy_size, _ = object_document(dict(schema="simple-registry-policy/1", registry=REGISTRY,
                                                    revision=1, expires_unix_seconds=expires, install_denials=denials))
@@ -102,10 +109,12 @@ def write_binding(path, origin, host, snapshot_key, shard_key, *, snapshot_signa
     path.write_bytes((sdn(binding) + "\n").encode("ascii"))
 
 
-def export_offline(signing_root, output, archive, triple, *, deny_package=False, package_name=PACKAGE):
+def export_offline(signing_root, output, archive, triple, *, deny_package=False, package_name=PACKAGE,
+                   package_version=VERSION, package_kind="library", release_sidecar=None):
     origin = "https://registry.example.invalid"
-    routes, snapshot_key, shard_key = make_index(signing_root, origin, archive, triple, deny_package=deny_package,
-                                                 package_name=package_name)
+    routes, snapshot_key, shard_key = make_index(
+        signing_root, origin, archive, triple, deny_package=deny_package, package_name=package_name,
+        package_version=package_version, package_kind=package_kind, release_sidecar=release_sidecar)
     output = output.resolve()
     output.mkdir()
     for route, (_, content) in routes.items():

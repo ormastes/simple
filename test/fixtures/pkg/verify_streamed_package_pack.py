@@ -66,22 +66,23 @@ def main():
                          "entries": [{"path": empty_path, "mode": 420},
                                      {"path": payload_path, "mode": 493}]}), encoding="ascii")
     def pack(output, log, *, release_sidecar=False):
-        flags = ["--release-sidecar"] if release_sidecar else []
+        flags = ["--release-sidecar"] if release_sidecar else ["--json"]
         result = subprocess.run([str(binary), "pkg", "pack", f"--plan={plan}",
                                  f"--payload-root={payload}", f"--output={output}",
                                  f"--target={args.target}", f"--streaming-{args.compression}",
-                                 *flags, "--json"], cwd=root, capture_output=True, text=True, timeout=1200)
+                                 *flags], cwd=root, capture_output=True, text=True, timeout=1200)
         (root / log).write_text(result.stdout + result.stderr, encoding="utf-8")
         if result.returncode != 0:
             raise RuntimeError(f"Native pack failed. Evidence saved in {root}")
-        return json.loads(result.stdout)
+        return result.stdout if release_sidecar else json.loads(result.stdout)
 
     output = root / "streamed.spk"
     receipt = pack(output, "native-pack.log", release_sidecar=args.compression == "fixed")
     with output.open("rb") as stream:
         archive_digest, archive_length = digest_stream(stream)
-    assert receipt["status"] == "packed"
-    assert (receipt["sha256"], receipt["length"]) == (archive_digest, archive_length)
+    if args.compression == "stored":
+        assert receipt["status"] == "packed"
+        assert (receipt["sha256"], receipt["length"]) == (archive_digest, archive_length)
     with gzip.open(output, "rb") as stream:
         _, tar_length = digest_stream(stream)
         assert tar_length >= expected[1] and tar_length % 512 == 0
@@ -96,11 +97,13 @@ def main():
     assert not list(root.glob(".simple-package-output-*"))
     if args.compression == "fixed":
         assert archive_length < tar_length * 0.8
-        sidecar = output.with_suffix(".spk.release.sdn").read_bytes()
+        sidecar = receipt.encode("ascii")
         assert archive_digest.encode("ascii") in sidecar
         assert f"length: {archive_length}".encode("ascii") in sidecar
         repeat = root / "repeat.spk"
-        pack(repeat, "native-repeat.log")
+        repeated = pack(repeat, "native-repeat.log")
+        assert (repeated["status"], repeated["sha256"], repeated["length"]) == (
+            "packed", archive_digest, archive_length)
         with repeat.open("rb") as stream:
             assert digest_stream(stream) == (archive_digest, archive_length)
     print(f"PASS native streamed {args.compression} pack, {expected[1]} payload bytes, "
