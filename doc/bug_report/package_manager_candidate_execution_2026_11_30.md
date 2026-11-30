@@ -93,6 +93,25 @@ was emitted. The changed-source logs are `narrow-stdout.log` and
 establish which dictionary iterator or interpreter lowering produced the
 unknown value.
 
+An independent two-key dictionary probe reproduced a failure in the same
+encoder without importing registration, SHA, or package filesystem code.
+The rc.71 interpreter returned two text keys of byte length one and preserved
+them through an array copy. Canonical encoding then exited 1 with unknown
+receiver at `encode.spl:114`, in the key formatting helper. One changed-source
+trial with explicitly typed intermediate keys and values failed at the same
+operation. The trial changes were discarded. These results rule out a general
+failure of `Dict.keys()` or of copying the keys into an array in this fixture.
+They do not identify the first incorrect value inside the encoder.
+
+The checked diagnostic source is `test/diagnostic/sdn_canonical_key_probe.spl`.
+It independently reproduced the same exit 1 at `encode.spl:114` after printing
+`Dictionary key access passed`. Its logs use the prefix `checked-probe-`.
+The original and intermediate-trial logs are `sdn-key-{stdout,stderr}.log`
+and `sdn-key-staged-{stdout,stderr}.log` under
+`build/pkg-registration-hash-diagnostic/`. Neither emitted a canonical
+encoding PASS. The focused reproducer is the next interpreter boundary to
+verify with a compatible producer or a change that fixes value propagation.
+
 ## Bounded source-path audit and unblock requirement
 
 The follow-up audit found no demonstrated narrow test route for this candidate.
