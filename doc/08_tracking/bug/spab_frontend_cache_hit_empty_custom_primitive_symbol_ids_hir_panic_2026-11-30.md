@@ -24,7 +24,7 @@ PANIC: bounds_check intrinsic index=0 len=0
 - Orchestrator P3a lane (`/home/yoon/dev/orch-p3a-evidence-20261130/build3-attempt-fileworkers-hirpanic.log`):
   same text, attributed to `lib.common.types`.
 - Both modules declare `unit` types (`pub unit RepoFileCount: i64`; `unit ByteSize: i64` ...).
-  Only 5 files in `src/{compiler,lib,app,os}` do: the two above plus
+  19 files in `src/{compiler,lib,app,os}` do, among them the two above and
   `lib/gc_async_mut/types.spl`, `lib/nogc_async_mut/types.spl`, `lib/common/net/host_name.spl`.
 - P3b run 6 was unaffected because all 1648 modules were HIR-cache hits, so no module was HIR-lowered.
 
@@ -76,7 +76,7 @@ should be audited for the same "live value has a different length than its sibli
 - `P4_HIR_CACHE=0` does NOT address the cause. CONFIRMED: run 11 (HIR cache off, frontend cache
   kept, `[frontend-cache] hits=4070`) died at 12:02 with the same panic at the same module with
   `succeeded=116 cached=0` (log archived as `/home/yoon/dev/p4-lane-20261130/p4-cli-release.run10.log`, line 51036).
-- Deleting only the five modules' `.spab` entries is not durable: the miss re-stores them and the
+- Deleting only those modules' `.spab` entries is not durable: the miss re-stores them and the
   next process (relaunch / worker handover) hits again unless its HIR entry is also a hit.
 
 ## Evidence not obtained

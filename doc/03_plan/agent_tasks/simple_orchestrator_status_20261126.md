@@ -424,17 +424,20 @@ below is native P3a build evidence; none of it is spec evidence.
 | 11 | 11:41 | HIR cache off, frontend cache on, 1 shard | Same panic at the same module: the frontend cache is the trigger. |
 | 12 | 12:03 | HIR cache on, frontend cache off, 2 shards, skip list (O5), cap 80G | **Running.** See below. |
 
-Runs 4 and 8 were stopped by hand within minutes to change configuration.
+Run 8 (10:48) was stopped by hand after four minutes to change configuration.
+There is no run 4: the 03:32 run is numbered 5 after its archived log,
+`p4-cli-release.run5.log` (the lane notes call it attempt 4).
 
 ### Run 12 so far (14:20)
 
 - HIR cache reused by P3a with no panic: `[hir-cache] hits=3013 misses=1212
   stores=1212 refused=0`. Front half 39.6 min, against about 110 min uncached.
-- MIR: 1,119 of 4,225 modules in 35 staged batches (about 2.2 min a batch).
-- Peak worker RSS per batch: 47 GB for batches 2–24, 52–53 GB for 26–32,
-  67 GB in batch 33, resting at 61.7 GB after batch 35. The baseline rises
+- MIR: 1,119 of 4,225 modules in 35 staged batches (about 2.6 min a batch).
+- Peak worker RSS per batch: 48.3–49.1 GB for batches 2–24, 53.5–54.5 GB for
+  26–32,
+  69.2 GB in batch 33, resting at 61.7 GB after batch 35. The baseline rises
   after each spike. The cap is 80G; the ceiling is 92G until this worker's
-  share is sealed (owner decision 14:21), then 80G again.
+  share is sealed (coordinator decision 14:21), then 80G again.
 - One MIR failure: `lib.common.contracts.container.lifecycle_journal_v1`
   (`unresolved method call: operator overload for struct
   ContainerJournalGenerationV1`). A genuine P3a MIR failure, not a skip. It
@@ -442,7 +445,7 @@ Runs 4 and 8 were stopped by hand within minutes to change configuration.
   pool finishes; the cause is not yet triaged.
 - None of the seven skipped modules has come up yet, so the skip list is
   unexercised.
-- Run 7's 307 stored objects were not re-adopted (batch 1 reported 32
+- Run 7's 307 stored objects were not re-adopted (batch 1 reported 31
   uncached modules).
 
 ### Bugs recorded from this lane

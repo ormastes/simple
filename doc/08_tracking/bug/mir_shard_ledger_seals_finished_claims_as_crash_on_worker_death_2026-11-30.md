@@ -13,7 +13,8 @@ ten staged batches: 320 modules done, 0 failed, 307 objects stored in the
 native object cache. In batch 11 it was OOM-killed by its cgroup (see
 `p4_single_mir_worker_over_60gb_2026-11-30.md`).
 
-The coordinator then reported:
+The coordinator then reported (reconstructed from `LANE_NOTES.txt` 10:44:34
+and the ledger; not a log quote, since the run 7 build log is lost):
 
 ```
 [mir-shard] owner=0/8@0 status=CRASH exit=-137 claimed=352 sealed=352 finished=false signal=SIGKILL(9)
