@@ -223,9 +223,11 @@ runner. Diagnostic artifact `15338488881` retained 595 passing HIR receipts,
 595 passing MIR receipts, 536 object files, and zero failed terminal receipts.
 Its `evidence/step.log` SHA-256 is
 `e98970113cc2616417436f3f5e915e2de12dc605d0051ba5e2e7f8d23cedfcba`.
-The cache preserves completed work. The Phase 2 link and Hello receipt are
-still required before handing off to Phase 3.
-[Private staging Windows rung 2 job](https://github.com/ormastes/simple/actions/runs/46297490793/job/141466042941)
+The job ended before linking a Phase 2 executable. The object worker
+environment cleared `SIMPLE_BOOTSTRAP`. The Windows private staging route
+requires that flag, so the receipts cover the existing staging path. Fable blocked the private-staging candidate after
+finding a release-base conflict and a regression in the retained object
+contract. [Private staging Windows rung 2 job](https://github.com/ormastes/simple/actions/runs/46297490793/job/141466042941) · [Fable review on PR #12963](https://github.com/ormastes/simple/pull/12963)
 
 A local C provider probe used the Phase 1 artifact from the provider branch
 at `f87df1da9dac6d10ad4f20ede3fa160275ba2dfc`. The compiler SHA-256 was
@@ -235,8 +237,30 @@ environment and lowering continued serially. The build hit its 1,200-second
 timeout with exit `124` before linking a DLL. The build log SHA-256 is
 `912e2bd833e7f5bf888a227874615f73fc10440efcb96f7cadab66139a9132e3`.
 
-Advance to the host-static Windows Phase 3 debug build after the Phase 2
-producer links and runs its own Hello at the pinned revision. Qualify both
-Phase 3 images with native XRay evidence before using Phase 3b to build
-Phase 4. Phase 4 qualification also requires the provider DLL inventory and
-native loader admission for each backend.
+### LLVM writer repair and qualification
+
+The checked writer landed in `59bac116281`. That change removed the local
+`bootstrap_io` declaration from `compile_ir_to_object_path`, leaving three
+uses in argument and optimization selection. Both the native Windows rung 1
+and the MinGW Stage 2 build failed to compile that function. [Native Windows rung 1](https://github.com/ormastes/simple/actions/runs/46353262997/job/141631392146) · [MinGW Stage 2](https://github.com/ormastes/simple/actions/runs/46340784884/job/141605597351)
+
+PR #12995 restores the binding and merged as
+`93128620c5a688a96375f83261450888183cf201`. The focused Windows Cranelift reproduction
+compiled the patched module and emitted a COFF archive. The post-merge
+MinGW run at `11975518236cd7a284e83dbfdc26397ca1fff815` was dispatched
+for end-to-end verification of that route. [Merged LLVM fix](https://github.com/ormastes/simple/pull/12995) · [Post-merge build](https://github.com/ormastes/simple/actions/runs/46362532252)
+
+The worker wait fix in PR #12990 is independent. Its rebased patch at
+`6cd973c16aa189daff089cbd398e2fd2a0a3b172` passed the 16 push gates. Fable
+cleared the code subject to the hosted structural check, the Linux shard
+worker spec and native ledger smoke, and the Windows shard worker spec.
+[Worker wait PR](https://github.com/ormastes/simple/pull/12990)
+
+For the prepared Phase 2 handoff, require its linked executable and native
+Hello receipt at the pinned revision before starting host-static Windows
+Phase 3 in debug mode. The canonical `--p2-bin` input also accepts a
+compatible later phase. Record that producer's immutable lineage and a
+native Hello built and run with that producer. Qualify both new Phase 3
+images with native XRay evidence before using Phase 3b to build Phase 4.
+Phase 4 qualification also requires the provider DLL inventory and native
+loader admission for each backend.
