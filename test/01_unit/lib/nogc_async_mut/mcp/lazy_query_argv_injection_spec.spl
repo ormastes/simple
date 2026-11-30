@@ -15,6 +15,7 @@ use std.nogc_async_mut.io.file_ops.{file_exists, file_write, file_delete}
 use std.nogc_sync_mut.env.variables.{env_get}
 use std.nogc_async_mut.io.process_ops.{process_run_bounded}
 use std.nogc_async_mut.mcp.main_lazy_query_tools.{_simple_pipe_search_text, _simple_pipe_search_argv, _simple_search_grep_argv, _simple_pipe_workspace_symbols_argv}
+use std.nogc_async_mut.mcp.main_lazy_query_tools.{_lazy_query_matching_lines, _lazy_query_numbered_matches, _lazy_query_module_name, _lazy_query_rev_deps_argv, _lazy_query_git_show_argv, _lazy_query_api_line_diff}
 
 fn _spec_dir() -> text:
     val tmp = env_get("TEMP") ?? ""
@@ -74,3 +75,41 @@ describe "MCP lazy query tools argv contract":
             expect(out).to_equal("")
         expect(_any_sentinel(dir)).to_equal(false)
         val _rm = file_delete(fixture)
+
+describe "MCP lazy query tools dependency/api-diff argv contract":
+    it "keeps hostile file/revision values out of git and grep options":
+        # @req REQ-SSPEC-UNIT
+        step("keeps hostile file/revision values out of git and grep options")
+        val dir = _spec_dir()
+        val sentinel = dir + "/simple_mcpq_PWNED_GIT"
+        val _d = file_delete(sentinel)
+        val rev = "--output=" + sentinel
+        val args = _lazy_query_git_show_argv(rev, "x.spl")
+        expect(args).to_equal(["show", "--end-of-options", rev + ":x.spl"])
+        val (_o, _e, code) = process_run_bounded("git", args, 15000, 262144)
+        expect(code == 0).to_equal(false)
+        expect(file_exists(sentinel)).to_equal(false)
+        for q in _payloads(dir):
+            val mod_name = _lazy_query_module_name(q)
+            val rd = _lazy_query_rev_deps_argv(mod_name)
+            expect(rd.len()).to_equal(5)
+            expect(rd[2]).to_equal("--")
+            val (g_out, _ge, _gc) = process_run_bounded("grep", ["-n", "--", rd[3], dir + "/simple_mcpq_no_such_file.spl"], 15000, 262144)
+            expect(g_out).to_equal("")
+        expect(_any_sentinel(dir)).to_equal(false)
+
+    it "keeps the old sed/grep/diff results for normal inputs":
+        # @req REQ-SSPEC-UNIT
+        step("keeps the old sed/grep/diff results for normal inputs")
+        expect(_lazy_query_module_name("src/lib/common/text/mod.spl")).to_equal("common.text")
+        expect(_lazy_query_module_name("src/app/cli/query.spl")).to_equal("app.cli.query")
+        val src = "use std.a\nfn alpha():\n    0\nexport alpha\n"
+        expect(_lazy_query_numbered_matches(src, ["fn ", "export "])).to_equal("2:fn alpha():\n4:export alpha\n")
+        expect(_lazy_query_matching_lines(src, ["use "])).to_equal(["use std.a"])
+        expect(_lazy_query_api_line_diff(["fn a()", "fn b()"], ["fn a()", "fn b()"])).to_equal("")
+        val d = _lazy_query_api_line_diff(["fn a()", "fn b()"], ["fn a()", "fn c()"])
+        expect(d).to_contain("< fn b()")
+        expect(d).to_contain("> fn c()")
+        val (show_out, _se, show_code) = process_run_bounded("git", _lazy_query_git_show_argv("HEAD", "CLAUDE.md"), 15000, 262144)
+        expect(show_code).to_equal(0)
+        expect(show_out).to_contain("Simple")
