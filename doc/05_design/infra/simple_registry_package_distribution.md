@@ -259,9 +259,12 @@ epoch. The runtime provides host architecture and libc evidence. The client
 hashes the canonical scoped package name and uses the first two hexadecimal
 digits for the shard. The default variant is an app distribution with the
 release profile. Compiler installs use `--kind=compiler --phase=N`.
-Exact install requires an explicit empty `dependencies` array in the signed
-sidecar until graph resolution is available. It refuses workspace and frozen
-flags. The managed generation receipt records the selected archive digest.
+The signed sidecar declares dependencies explicitly. The scoped installer
+plans a graph against one pinned snapshot when dependencies are present.
+`--registry-lock=FILE` records and replays the selected graph.
+`--frozen` requires that absolute lock path before snapshot discovery and uses
+the locked variants under the applicable signed policy. The managed activation
+receipt records the selected archive digests.
 After metadata and policy checks, the artifact TLS host is resolved through
 the hosted DNS facade when the selected location uses a hostname. This first
 path requires a compatible direct HTTPS response and supports IPv4.
@@ -287,6 +290,35 @@ objects, verifies uploads, then advances the signed snapshot/timestamp. Delayed
 jobs cannot roll back snapshots or bans. Retain old referenced objects while
 valid clients need them. Actions concurrency is not a durable queue/CAS; canceled
 intermediate jobs require authoritative reconciliation of every accepted record.
+
+### Release admission and snapshot assembly
+
+A publisher request supplies immutable sidecar bytes and proposed asset
+locations. Review binds it to the namespace ledger, stable provider IDs, and an
+independently approved source revision. A GitHub response can establish
+immutable release, tag and asset metadata. The trusted verification job must
+also retrieve and hash the exact bytes, validate the package contents against
+the sidecar, and associate qualification evidence with each selected variant's
+archive digest and host. An administrator's approval binds the same reviewed
+request and verification receipts.
+
+The admission writer loads current namespace and moderation state within its
+expected source revision. It compares the complete release identity and
+variant digest bindings with existing admitted records. An identical retry
+returns the existing admission. A conflicting binding fails before committing,
+and an intervening policy or namespace decision requires revalidation. The
+registry source ledger stores accepted records separately from submissions.
+
+The catalog assembler reads one complete admitted revision, preserves earlier
+identities and current policy, and projects the accepted sidecars and approved
+locations into the existing unsigned exporter. Protected signing independently
+approves the export digest and binds both signing roles to that export. The
+deployment authority verifies referenced objects and signatures before it
+changes the public snapshot. The snapshot bytes and detached signature must
+become visible as one generation through the serving layer. Publishing two
+fixed files in separate mutable HTTP writes can produce a transient mismatch
+that clients must reject. Retain the prior signed snapshot objects for their
+validity window.
 
 ## 5. Settings, deployment profiles, publication and governance
 
