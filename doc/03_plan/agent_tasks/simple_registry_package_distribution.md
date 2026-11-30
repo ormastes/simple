@@ -45,10 +45,14 @@ shared CRC-32 path at `crc32.spl:214` when a `to_u32` receiver was nil. No gzip
 PASS was recorded on that attempt. Gzip now uses the shared IEEE table with
 portable byte loads, and the stored-block fixture subsequently passed payload,
 expansion limit, and trailer CRC checks on rc.71. The independent compressed
-USTAR package probe uses Python-produced fixed Huffman data. It stopped with
-an unlocated `invalid operands for +` in the candidate interpreter and did
-not produce a package PASS. Logs use `gzip-limit-portable-crc-` and
-`package-external-` under the same diagnostic directory.
+USTAR package probe uses Python-produced fixed Huffman data. Direct fixed
+lookup tables avoid the interpreter's indexed-write failure, while bytewise
+back-reference copying avoids its unavailable array slice. With those changes
+the independent fixture passed on rc.71. It recovered both members and the
+binary payload at a 3,072-byte expansion limit, and refused a 3,071-byte limit.
+Logs use `gzip-limit-portable-crc-` and `package-fixed-block-` under the same
+diagnostic directory. Dynamic-Huffman qualification and performance comparison
+of the back-reference copy remain open.
 The package descriptor bytes still need schema and trusted digest validation
 before filesystem writes. PACK-01 through PACK-04 stay pending.
 
