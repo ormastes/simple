@@ -727,6 +727,20 @@ roundtrip, plus path, length and mode rejection checks. This covers the local
 stage components. The authenticated HTTP route and generation activation
 require the separate native install fixture.
 
+## SimpleOS credential compatibility
+
+The legacy SimpleOS registry compares complete records from its existing
+one-token-per-line credential file. Its add-token command checks the write
+result and verifies the persisted bytes. Changes to binary archive storage,
+concurrent credential updates and central-service deployment remain separate.
+
+The RC.71 direct diagnostic passed exact matching, malformed-record rejection,
+append idempotence and size-bound assertions. The same run stopped before the
+write/readback cases because the interpreter failed to resolve a function
+passed as a callback. An earlier run also exposed unresolved `Result.unwrap`
+dispatch. The SSpec and actual SimpleOS filesystem cases require a runtime
+that supports these paths.
+
 ## Rollout and bounded verification
 
 1. Local controlled registry: real verified package install and pure algorithms.
