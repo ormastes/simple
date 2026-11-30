@@ -93,6 +93,14 @@ fn session_acquire_impl(session: i64) -> i64 {
                     // this caller was observing pressure.
                     return ASYNC_WOULD_BLOCK;
                 };
+                // A concurrent poll can settle this same fence while the
+                // bounded wait is outside the registry. Apply this observation
+                // only while the slot still awaits its first status transition.
+                match owner.slots[slot_index].state {
+                    SlotState::Submitted => {}
+                    SlotState::Unknown => return ASYNC_UNKNOWN,
+                    _ => return ASYNC_WOULD_BLOCK,
+                }
                 if result == ASYNC_UNKNOWN {
                     owner.accepting = false;
                     owner.telemetry.unknown_transitions += 1;

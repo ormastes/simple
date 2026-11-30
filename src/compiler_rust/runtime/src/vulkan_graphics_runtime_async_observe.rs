@@ -24,10 +24,18 @@ fn session_poll_impl(session: i64, token: i64) -> i64 {
         let Some(slot) = owner
             .slots
             .iter_mut()
-            .find(|slot| slot.token == token && slot.fence == fence && slot.state == SlotState::Submitted)
+            .find(|slot| slot.token == token && slot.fence == fence)
         else {
             return ASYNC_INVALID;
         };
+        // Another observer can settle this exact fence while we query it.
+        // Preserve that recorded outcome while the same ticket still owns it.
+        match slot.state {
+            SlotState::Completed => return ASYNC_RETIRED,
+            SlotState::Unknown => return ASYNC_UNKNOWN,
+            SlotState::Submitted => {}
+            _ => return ASYNC_INVALID,
+        }
         if result == ASYNC_RETIRED {
             slot.state = SlotState::Completed;
         } else if result == ASYNC_UNKNOWN {

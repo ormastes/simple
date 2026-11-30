@@ -1,7 +1,7 @@
 //! Executes the actual async owner modules with an injected Vulkan boundary.
 //! This proves runtime state/lock/resource behavior, not hardware execution.
-//! Run directly with `rustc --edition=2021 --test --cfg 'feature="vulkan"'`
-//! and then execute the produced binary with `--test-threads=1`.
+//! Run directly with `rustc --edition=2021 --test --cfg 'feature="vulkan"'
+//! --cfg simple_hosted_vulkan_unknown_fixture`, then run with `--test-threads=1`.
 extern crate self as ash;
 extern crate self as parking_lot;
 extern crate self as lazy_static;
@@ -11,12 +11,26 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Weak};
 use std::time::Duration;
 
+#[cfg(test)]
+thread_local! {
+    static NEXT_LOCK_NOTICE: std::cell::RefCell<Option<(usize, std::sync::mpsc::Sender<()>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub struct Mutex<T>(std::sync::Mutex<T>);
 impl<T> Mutex<T> {
     pub const fn new(value: T) -> Self {
         Self(std::sync::Mutex::new(value))
     }
     pub fn lock(&self) -> std::sync::MutexGuard<'_, T> {
+        #[cfg(test)]
+        NEXT_LOCK_NOTICE.with(|notice| {
+            let mut notice = notice.borrow_mut();
+            if notice.as_ref().is_some_and(|(address, _)| *address == self as *const Self as usize) {
+                let (_, notify) = notice.take().unwrap();
+                notify.send(()).unwrap();
+            }
+        });
         self.0.lock().unwrap()
     }
 }
@@ -116,8 +130,13 @@ mod vulkan_graphics_runtime_core {
             }
         }
         pub fn wait(&self, timeout: u64) -> Result<(), &'static str> {
+            let delayed_completion = self.device.delayed_wait_completion.lock().take();
             if let Some(sender) = self.device.wait_notice.lock().take() {
                 sender.send(()).unwrap();
+            }
+            if let Some(delayed) = delayed_completion {
+                return delayed.recv_timeout(Duration::from_secs(2))
+                    .map_err(|_| "test wait release missing");
             }
             let status = self.state.status.lock().unwrap();
             let (status, _) = self
@@ -143,6 +162,7 @@ mod vulkan_graphics_runtime_core {
         live_commands: Mutex<HashSet<u64>>,
         fences: Mutex<Vec<Weak<FenceState>>>,
         pub wait_notice: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        pub delayed_wait_completion: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     }
     impl VulkanDevice {
         pub fn begin_compute_command(&self) -> Result<vk::CommandBuffer, &'static str> {
@@ -323,6 +343,71 @@ fn injected_wait_keeps_other_poll_and_snapshot_available() {
     assert_eq!(waiter.join().unwrap(), ASYNC_WOULD_BLOCK);
     assert_eq!(word(session, 15), 1);
     finish(&device, session, &tokens);
+}
+
+#[test]
+fn injected_delayed_backpressure_wait_keeps_concurrent_unknown() {
+    let _test = TEST_GATE.lock();
+    let (device, session) = setup(3, 1_000_000_000);
+    let tokens = [submit(session), submit(session), submit(session)];
+    let (started, waiting) = std::sync::mpsc::channel();
+    let (complete, completion) = std::sync::mpsc::channel();
+    *device.wait_notice.lock() = Some(started);
+    *device.delayed_wait_completion.lock() = Some(completion);
+    let waiter = std::thread::spawn(move || rt_vulkan_async_session_acquire(session));
+    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // While the acquire's wait is outside the session lock, a poll observes a
+    // device failure and publishes Unknown for the same exact fence.
+    device.signal(0, -1);
+    assert_eq!(rt_vulkan_async_session_poll(session, tokens[0]), ASYNC_UNKNOWN);
+    complete.send(()).unwrap();
+    assert_eq!(waiter.join().unwrap(), ASYNC_UNKNOWN);
+    assert_eq!(rt_vulkan_async_session_poll(session, tokens[0]), ASYNC_UNKNOWN);
+    assert_eq!(rt_vulkan_async_session_retire(session, tokens[0]), ASYNC_UNKNOWN);
+    assert_eq!(rt_vulkan_async_session_receipt(session, 1), 0);
+    assert_eq!(device.freed.load(Ordering::SeqCst), 0);
+
+    assert_eq!(rt_vulkan_async_session_recover(session), ASYNC_RETIRED);
+    assert_eq!(device.freed.load(Ordering::SeqCst), 3);
+    assert_eq!(rt_vulkan_async_session_receipt(session, 1), 0);
+    assert_eq!(rt_vulkan_async_session_close(session), ASYNC_RETIRED);
+}
+
+#[test]
+fn injected_concurrent_poll_preserves_exact_completion() {
+    let _test = TEST_GATE.lock();
+    let (device, session) = setup(3, 1_000_000_000);
+    let tokens = [submit(session), submit(session), submit(session)];
+    let (started, waiting) = std::sync::mpsc::channel();
+    let (complete, completion) = std::sync::mpsc::channel();
+    *device.wait_notice.lock() = Some(started);
+    *device.delayed_wait_completion.lock() = Some(completion);
+    let waiter = std::thread::spawn(move || rt_vulkan_async_session_acquire(session));
+    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // Hold the native state lock until the other caller captures Submitted and
+    // begins its fence query. The already-issued wait can settle the slot.
+    device.signal(0, 1);
+    let state = STATE.lock();
+    let (querying, query) = std::sync::mpsc::channel();
+    let observer = std::thread::spawn(move || {
+        NEXT_LOCK_NOTICE.with(|notice| {
+            *notice.borrow_mut() = Some((&*STATE as *const _ as usize, querying));
+        });
+        rt_vulkan_async_session_poll(session, tokens[0])
+    });
+    query.recv_timeout(Duration::from_secs(2)).unwrap();
+    complete.send(()).unwrap();
+    assert_eq!(waiter.join().unwrap(), ASYNC_WOULD_BLOCK);
+    drop(state);
+
+    assert_eq!(observer.join().unwrap(), ASYNC_RETIRED);
+    assert_eq!(rt_vulkan_async_session_receipt(session, 1), 0);
+    assert_eq!(rt_vulkan_async_session_retire(session, tokens[0]), ASYNC_RETIRED);
+    assert_eq!(rt_vulkan_async_session_receipt(session, 1), 1);
+    assert_eq!(rt_vulkan_async_session_poll(session, tokens[0]), ASYNC_INVALID);
+    finish(&device, session, &tokens[1..]);
 }
 
 #[test]
