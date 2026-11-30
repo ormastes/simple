@@ -3,9 +3,9 @@
 #
 # Architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md §18.3
 # Materializes BOTH `config/check/` and `scripts/check/` from `$BASE_SHA` into an
-# isolated temporary root while keeping candidate repo objects and working tree
-# accessible via symlinked top-level entries, so a PR cannot rewrite a gate
-# script in HEAD to weaken its own admission check.
+# isolated physical checkout of the candidate. Only Git metadata is linked.
+# This preserves checkout path identity while keeping gate scripts and
+# the manifest pinned to BASE.
 #
 # Usage:
 #   sh scripts/check/run-trusted-base-gate.shs --base <BASE_SHA> --ref <HEAD_SHA> \
@@ -45,6 +45,7 @@ fi
 if [ -z "$REPO_ROOT" ]; then
     REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
 fi
+REPO_ROOT=$(CDPATH= cd -- "$REPO_ROOT" && pwd -P)
 if [ -z "$RANGE" ]; then
     RANGE="$BASE_SHA..$HEAD_SHA"
 fi
@@ -59,20 +60,25 @@ if ! git -C "$REPO_ROOT" cat-file -e "$BASE_SHA:config/check/must_check_gates.sd
     exit 2
 fi
 
-TRUSTED_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/simple-trusted-base-gate.XXXXXX")
+TEMP_PARENT=$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)
+case "$TEMP_PARENT/" in
+    "$REPO_ROOT/"*) TEMP_PARENT=$(dirname -- "$REPO_ROOT") ;;
+esac
+TRUSTED_ROOT=$(mktemp -d "$TEMP_PARENT/simple-trusted-base-gate.XXXXXX")
 cleanup() {
     rm -rf "$TRUSTED_ROOT"
 }
 trap cleanup EXIT INT TERM
 
-# Link candidate repo entries (including .git) so git range queries see HEAD_SHA,
-# but materialize scripts/check and config/check exclusively from BASE_SHA.
+# Copy the checked-out paths to preserve physical containment. Git range
+# queries reuse the candidate metadata, with the check roots supplied by BASE.
 for entry in "$REPO_ROOT"/.[!.]* "$REPO_ROOT"/*; do
     [ -e "$entry" ] || [ -L "$entry" ] || continue
     base_name=$(basename "$entry")
     case "$base_name" in
         .|..|scripts|config) continue ;;
-        *) ln -s "$entry" "$TRUSTED_ROOT/$base_name" ;;
+        .git) ln -s "$entry" "$TRUSTED_ROOT/.git" ;;
+        *) cp -pPR "$entry" "$TRUSTED_ROOT/$base_name" ;;
     esac
 done
 
@@ -82,7 +88,7 @@ if [ -d "$REPO_ROOT/scripts" ]; then
         [ -e "$sub" ] || continue
         sub_name=$(basename "$sub")
         [ "$sub_name" = "check" ] && continue
-        ln -s "$sub" "$TRUSTED_ROOT/scripts/$sub_name"
+        cp -pPR "$sub" "$TRUSTED_ROOT/scripts/$sub_name"
     done
 fi
 if [ -d "$REPO_ROOT/config" ]; then
@@ -90,13 +96,13 @@ if [ -d "$REPO_ROOT/config" ]; then
         [ -e "$sub" ] || continue
         sub_name=$(basename "$sub")
         [ "$sub_name" = "check" ] && continue
-        ln -s "$sub" "$TRUSTED_ROOT/config/$sub_name"
+        cp -pPR "$sub" "$TRUSTED_ROOT/config/$sub_name"
     done
 fi
 
 git -C "$REPO_ROOT" archive "$BASE_SHA" scripts/check config/check | tar -xf - -C "$TRUSTED_ROOT"
 
-RUN_GATE_TIER_ROOT="$TRUSTED_ROOT" PRIVATE_IMPORT_BASE="$BASE_SHA" \
+TMPDIR="$TEMP_PARENT" GIT_OPTIONAL_LOCKS=0 RUN_GATE_TIER_ROOT="$TRUSTED_ROOT" PRIVATE_IMPORT_BASE="$BASE_SHA" \
     sh "$TRUSTED_ROOT/scripts/check/run-gate-tier.shs" \
     --tier "$TIER" \
     --range "$RANGE" \

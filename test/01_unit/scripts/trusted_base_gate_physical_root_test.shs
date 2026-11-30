@@ -1,0 +1,61 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+work=$(mktemp -d "${TMPDIR:-/tmp}/trusted-gate-root-test.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+candidate="$work/candidate"
+git init -q "$candidate"
+cd "$candidate"
+git config user.name fixture
+git config user.email fixture@example.com
+mkdir -p scripts/check scripts/bootstrap config/check src scratch
+printf '1.0.0\n' > VERSION
+printf 'base\n' > config/check/must_check_gates.sdn
+printf 'base\n' > src/worker.spl
+printf 'candidate bootstrap\n' > scripts/bootstrap/marker
+ln -s worker.spl src/worker_alias.spl
+
+cat > scripts/check/run-gate-tier.shs <<'GATE'
+#!/bin/sh
+set -eu
+cd "$RUN_GATE_TIER_ROOT"
+case "$RUN_GATE_TIER_ROOT/" in "$CANDIDATE_ROOT/"*) exit 1 ;; esac
+case "$TMPDIR/" in "$CANDIDATE_ROOT/"*) exit 1 ;; esac
+test "$(git rev-parse HEAD)" = "$CANDIDATE_HEAD"
+test "$GIT_OPTIONAL_LOCKS" = 0
+test ! -L VERSION
+test ! -L src
+test ! -L scripts/bootstrap
+test "$(cat VERSION)" = 1.0.0
+test "$(cat src/worker.spl)" = candidate
+test "$(cat src/worker_alias.spl)" = candidate
+test "$(readlink src/worker_alias.spl)" = worker.spl
+test "$(cat scripts/bootstrap/marker)" = "candidate bootstrap"
+test "$(cat config/check/must_check_gates.sdn)" = base
+printf 'trusted base with physical candidate paths\n'
+GATE
+git add -A
+git commit -qm base
+base=$(git rev-parse HEAD)
+printf 'exit 91\n' > scripts/check/run-gate-tier.shs
+printf 'candidate\n' > config/check/must_check_gates.sdn
+printf 'candidate\n' > src/worker.spl
+git add -A
+git commit -qm candidate
+head=$(git rev-parse HEAD)
+
+check_candidate() {
+    candidate_root=$1
+    mkdir -p "$candidate_root/scratch"
+    result=$(CANDIDATE_ROOT="$candidate_root" CANDIDATE_HEAD="$head" TMPDIR="$candidate_root/scratch" \
+        sh "$root/scripts/check/run-trusted-base-gate.shs" --base "$base" --ref "$head" --repo "$candidate_root")
+    test "$result" = "trusted base with physical candidate paths"
+    test "$(cat "$candidate_root/scripts/check/run-gate-tier.shs")" = "exit 91"
+    test -z "$(git -C "$candidate_root" status --porcelain)"
+}
+
+check_candidate "$candidate"
+git worktree add --quiet --detach "$work/linked" "$head"
+check_candidate "$work/linked"
+printf 'PASS: trusted base scripts and physical candidate paths in clone and linked worktree\n'
