@@ -1,7 +1,7 @@
 # P3a names the K1 composition's symbols after its file path, not after the module it overlays
 
 - **Date:** 2026-11-30
-- **Status:** open; tagged workaround in the P4 hand link
+- **Status:** OPEN (P1); tagged workaround in the P4 hand link
 - **Area:** module naming of a `src/compositions/<name>/` overlay
 - **Producer:** P3a `build/phase3-a/simple`, sha256 `480241e1fa8d…`, built from frozen `be698e8279c`
 

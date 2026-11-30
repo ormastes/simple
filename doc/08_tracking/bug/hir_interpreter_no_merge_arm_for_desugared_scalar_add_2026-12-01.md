@@ -1,7 +1,7 @@
 # `run` fails on `u = u + k`: desugar emits `.merge`, and the HIR interpreter has no `merge` arm
 
 - **Date:** 2026-12-01
-- **Status:** open. The cause is a source bug (measured three ways; mechanism
+- **Status:** OPEN (P1). The cause is a source bug (measured three ways; mechanism
   located by grep), not a P3a miscompile.
 - **Area:** `collection_desugar` Pattern B, and the HIR interpreter backend
 - **Seen in:** the hand-linked diagnostic P4 (`p4-lane-20261130/handlink/final2/rel/simple`,

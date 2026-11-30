@@ -1,7 +1,7 @@
 # The core-C runtime bundle omits `runtime_retained_private_credential_v1.c`
 
 - **Date:** 2026-11-30
-- **Status:** open
+- **Status:** OPEN (P1)
 - **Area:** native runtime bundle `core-c-bootstrap` (`runtime_core_c_sources_v1`)
 - **Blocks:** linking the full CLI against the core-C runtime alone
 

@@ -1,7 +1,7 @@
 # build-phase3-phase4.shs: the P4 commands bind no K1 composition, so the full CLI links the fail-closed K1 stub
 
 - **Date:** 2026-11-30
-- **Status:** Fixed by PR #13138 (merge `08a12e572cc`, "fix(bootstrap): pass K1 composition root to every Phase 4 native-build"). The "second observation" below is not covered by that fix and still needs confirming on the next sanctioned P4.
+- **Status:** OPEN (P0). PR #13138 (merge `08a12e572cc`, "fix(bootstrap): pass K1 composition root to every Phase 4 native-build") added `$STAGE3_POLICY_K1_ROOT` to `scripts/bootstrap/build-phase3-phase4.shs`, but post-merge audit found unresolved K1/Stage-4 issues: P4a/P4b CLI builds now pass 7–8 `--source` roots (hitting `bootstrap_focused_native_build.spl`'s 6-root cap) and `SIMPLE_BOOTSTRAP_STAGE4="1"` with `--entry src/app/cli/main.spl` strips all `--source` flags before Stage-4 prepass/coordinator, while sibling Phase-4 scripts still omit or hardcode K1 roots. The "second observation" below also still needs confirming on the next sanctioned P4.
 - **Area:** bootstrap wrapper, P4 (full CLI) native-build commands
 - **Blocks:** any P4 that `build-phase3-phase4.shs` builds. That includes the
   planned sanctioned dynload P4 run (`--phase=p4 --p4-link-mode=dynload`).
