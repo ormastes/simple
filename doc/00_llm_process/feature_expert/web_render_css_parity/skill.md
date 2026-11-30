@@ -6784,6 +6784,13 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   log `rt_vulkan_init failed` / `unavailable (strict mode)` / llvmpipe. A leg
   with no valid run is ERROR. `VK_ICD_FILENAMES` is pinned to the NVIDIA ICD
   so lavapipe cannot be picked silently.
+- **At release/1.0.0 e5b5ae3a128 (after rebase, 127 commits incl. font_renderer):**
+  full check PASS, then rows lowered: vulkan floor 4673 -> 3138 ms (pooled
+  p50 4375), cpu_simd 5033 -> 3987 ms (4131), Chrome GPU 27.8 ms, no-GPU
+  28.9 ms; a confirming run at load 13 judged vulkan 3286 (+4.7%), cpu_simd
+  4013 (+0.6%). Open observation: on vulkan the LAST warm frame of a run is
+  consistently the fastest (3195 / 3137 / 3393 vs ~4.2-4.7 s for the others),
+  so the floor is effectively the last frame; cause not traced.
 - **Pixels vs headed Chrome GPU (tol 8), html:** Simple vulkan 2526 px (max
   delta 232), cpu_simd byte-identical to vulkan, Chrome no-GPU 157 px (max 23).
 - **Trap:** the pixel lane's vulkan renders hit `vkCreateDevice
