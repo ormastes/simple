@@ -10,6 +10,7 @@
 
 use std.io_runtime.{env_get}
 use std.io_runtime.{thread_sleep}
+use std.nogc_sync_mut.io.time_ops.{time_now_micros}
 extern fn rt_atomic_int_new(initial: i64) -> i64
 extern fn rt_atomic_int_load(handle: i64) -> i64
 extern fn rt_atomic_int_compare_exchange(handle: i64, current: i64, new_value: i64) -> bool
@@ -133,6 +134,16 @@ fn proc_slot_try_acquire() -> bool:
     if active >= _proc_slot_limit(): return false
     rt_atomic_int_compare_exchange(handle, active, active + 1)
 
+fn proc_slot_acquire_until(deadline_micros: i64) -> bool:
+    """Acquire within an absolute monotonic deadline; false owns no slot."""
+    while time_now_micros() < deadline_micros:
+        signal_dispatch_pending()
+        if proc_slot_try_acquire(): return true
+        val remaining_ms = (deadline_micros - time_now_micros()) / 1000
+        if remaining_ms <= 0: return false
+        thread_sleep(if remaining_ms < 10: remaining_ms else: 10)
+    false
+
 fn proc_slot_release():
     """
     Free a process slot after the process has exited or been killed.
@@ -172,3 +183,4 @@ export proc_slot_acquire
 export proc_slot_release
 export proc_slot_reset
 export proc_slot_configure_requested_workers, proc_slot_try_acquire
+export proc_slot_acquire_until

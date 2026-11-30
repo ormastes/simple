@@ -1557,3 +1557,21 @@ Every symbolic complexity, resource-contract, or collection-refactoring rule req
    Tests validate the rule implementation; passing tests alone never promote an unproved patch to `VerifiedSafe` (`D10`).
 4. **Cardinality, duplicate-key, and memory-growth validation (`C10`, `C12`, `S16`, `S17`):** Algorithmic redesign fixtures (`PERF-ALG-001`, `PERF-ALLOC-001`) must test duplicate-heavy and collision-sensitive keys (where all-pairs matches yield `k = n*m`), verify `group_join` per-key collection shape vs flat `join`, and track auxiliary memory growth separately from unique-key happy paths.
 5. **Revision, cache, and analyzer overhead guards (`I01..I12`):** Exercise stale `EditTransaction` rejection (`StaleVersion`, `StaleHash`, `OverlappingEdits`), callee/plugin `implementation_digest` invalidation, CLI/LSP/MCP agreement on the same snapshot, single-pass linear `nodes_scanned` scaling on nested HIR without subtree re-walking (`I11`), and `T0` feature-off zero-side-table isolation (`D11`, `D12`, `I10`).
+
+### Parallel results before QEMU and bounded admission
+
+The parallel parent prints normal-file results and atomically persists raw SDN
+receipts at `tmp/.simple-test-parallel-normal-receipts.sdn` before QEMU admission.
+The receipt file uses the durable fsync-and-rename owner. The final authoritative
+`SPEC FILE VERDICT` emission and summary retain their existing single owner.
+The resume checkpoint carries prior progress and completed files with actual
+passed or failed case outcomes; admission failures, transport errors, timeouts,
+crashes, pending, blocked, unsupported, and in-development files remain eligible
+for a later attempt. A failed assertion can be carried as failed progress.
+
+Positive `process_run_bounded` deadlines include waiting for a process slot and
+deduct that elapsed time from child execution. An expired admission returns
+`NOT_RUN: process admission deadline expired; no child launched`; it does not
+reset counters or release another owner's slot. Windows tagged child tokens must
+be registered until verified completion, then untracked exactly once. Never use
+a fresh helper process's counter to reset a live parent's private reservations.
