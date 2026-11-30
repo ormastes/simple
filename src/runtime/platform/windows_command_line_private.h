@@ -91,21 +91,24 @@ static bool win_cmd_append_arg(char* out, size_t cap, size_t* pos, const char* a
  * two-quote heuristic, and /S would DISABLE that heuristic and break it, so
  * such payloads keep the legacy path. */
 static bool win_cmd_is_cmd_exe(const char* cmd) {
+    if (!cmd) return false;
     const char* base = cmd;
     for (const char* p = cmd; *p; p++) {
-        if (*p == '\\' || *p == '/') base = p + 1;
+        if (*p == '\\' || *p == '/' || *p == ':') base = p + 1;
     }
+    size_t len = strlen(base);
+    while (len > 0 && (base[len - 1] == '.' || base[len - 1] == ' ')) len--;
     static const char* const names[2] = {"cmd", "cmd.exe"};
     for (int k = 0; k < 2; k++) {
         const char* w = names[k];
-        const char* b = base;
-        while (*w && *b) {
-            char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b - 'A' + 'a') : *b;
-            if (cb != *w) break;
-            w++;
-            b++;
+        size_t i = 0;
+        while (w[i] && i < len) {
+            char b = base[i];
+            char cb = (b >= 'A' && b <= 'Z') ? (char)(b - 'A' + 'a') : b;
+            if (cb != w[i]) break;
+            i++;
         }
-        if (*w == '\0' && *b == '\0') return true;
+        if (w[i] == '\0' && i == len) return true;
     }
     return false;
 }
@@ -124,6 +127,7 @@ static bool win_cmd_shell_payload_needs_verbatim(const char* s) {
 }
 
 static bool win_cmd_shell_payload_single_line(const char* s) {
+    if (!s) return true;
     return strchr(s, '\n') == NULL && strchr(s, '\r') == NULL;
 }
 
@@ -146,7 +150,15 @@ static char* win_cmd_build_shell_line(const char* cmd, const char* sw, const cha
 }
 
 static char* win_cmd_build_line(const char* cmd, const char** args, int64_t arg_count) {
-    if (!cmd || arg_count < 0) return NULL;
+    if (!cmd || arg_count < 0 || (arg_count > 0 && !args)) return NULL;
+
+    /* Reject CR/LF in any cmd.exe argument (including quote-free /c payloads)
+     * before reaching CreateProcess: cmd.exe truncates or executes lines at CR/LF. */
+    if (args && win_cmd_is_cmd_exe(cmd)) {
+        for (int64_t i = 0; i < arg_count; i++) {
+            if (!win_cmd_shell_payload_single_line(args[i])) return NULL;
+        }
+    }
 
     if (arg_count == 2 && args && win_cmd_is_cmd_exe(cmd) &&
         win_cmd_is_shell_switch(args[0]) &&

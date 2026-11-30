@@ -1961,28 +1961,47 @@ fn _windows_path_exts() -> [text]:
     exts
 
 
+fn _windows_leaf_after_sep(cmd: text) -> text:
+    var last = ""
+    for part in cmd.split("/"):
+        last = part
+    var leaf = ""
+    for part in last.split("\\"):
+        leaf = part
+    var after_drive = ""
+    for part in leaf.split(":"):
+        after_drive = part
+    after_drive
+
 fn _windows_resolve_cmd(cmd: text) -> text:
-    """Resolve a bare command name against PATH: for each PATH directory, try
-    each PATHEXT extension. Directory order wins over extension order, so a
-    fixture `curl.cmd` earlier on PATH beats a System32 `curl.exe`. Unlike
-    cmd.exe, the current directory is NOT searched first (a planted
-    `./rg.bat` must not shadow the real `rg`); an unresolved name is returned
-    unchanged. A `.cmd`/`.bat` result is launched by CreateProcess through
-    cmd.exe, which re-parses the command line: there is no escaping that is
-    safe for every batch file, so the native runtime REFUSES (spawn fails)
-    any argument holding `&|<>^%!"` or CR/LF for a batch target
-    (src/runtime/platform/windows_batch_args_private.h). Pass such values
-    to a real `.exe`, not a batch shim."""
+    """Resolve a command strictly without searching the current directory for bare names.
+
+    Explicit paths (containing `/`, `\\`, or `:`) probe the path and PATHEXT suffixes
+    when a non-empty, non-dot filename leaf is present. Bare names (with or without a
+    PATHEXT suffix like `rg.exe` or `probe.bat`) search PATH directories in order and
+    fail closed (`\"\"`) when unresolved so CreateProcess never falls back to CWD."""
+    if cmd == "" or cmd.contains("\u{0}"):
+        return ""
     val exts = _windows_path_exts()
     val lower = cmd.lower()
+    var has_ext = false
     for e in exts:
         if lower.ends_with(e.lower()):
+            has_ext = true
+    if cmd.contains("/") or cmd.contains("\\") or cmd.contains(":"):
+        val leaf = _windows_leaf_after_sep(cmd)
+        if leaf == "" or leaf == "." or leaf == "..":
+            return ""
+        if has_ext and file_exists(cmd):
             return cmd
-    if cmd.contains("/") or cmd.contains("\\"):
         for e in exts:
             if file_exists(cmd + e):
                 return cmd + e
-        return cmd
+        if file_exists(cmd):
+            return cmd
+        return ""
+    if cmd == "." or cmd == "..":
+        return ""
     var dirs: [text] = []
     val path_env = env_get("PATH")
     if path_env != None:
@@ -1991,11 +2010,17 @@ fn _windows_resolve_cmd(cmd: text) -> text:
             if dir != "":
                 dirs.push(dir)
     for dir in dirs:
-        for e in exts:
-            val candidate = dir + "\\" + cmd + e
-            if file_exists(candidate):
-                return candidate
-    cmd
+        val sep = if dir.ends_with("\\") or dir.ends_with("/"): "" else: "\\"
+        if has_ext:
+            val direct = dir + sep + cmd
+            if file_exists(direct):
+                return direct
+        else:
+            for e in exts:
+                val candidate = dir + sep + cmd + e
+                if file_exists(candidate):
+                    return candidate
+    ""
 
 
 pub fn _resolve_process_cmd(cmd: text) -> text:
@@ -2011,6 +2036,8 @@ pub fn _resolve_process_cmd(cmd: text) -> text:
 
 pub fn process_run(cmd: text, args: [text]) -> (text, text, i64):
     val resolved_cmd = _resolve_process_cmd(cmd)
+    if resolved_cmd == "":
+        return ("", "command not found: " + cmd, -1)
     proc_slot_acquire()
     val result = _process_run_raw(resolved_cmd, args)
     proc_slot_release()
@@ -2018,6 +2045,8 @@ pub fn process_run(cmd: text, args: [text]) -> (text, text, i64):
 
 pub fn process_run_bounded(cmd: text, args: [text], timeout_ms: i64, max_output_bytes: i64) -> (text, text, i64):
     val resolved_cmd = _resolve_process_cmd(cmd)
+    if resolved_cmd == "":
+        return ("", "command not found: " + cmd, -1)
     proc_slot_acquire()
     val (stdout, stderr, exit_code) = _process_run_bounded_raw(resolved_cmd, args, timeout_ms, max_output_bytes)
     proc_slot_release()
@@ -3600,6 +3629,8 @@ pub fn process_run_inherit(cmd: text, args: [text]) -> i64:
     var resolved = cmd
     if _is_windows_platform():
         resolved = _windows_resolve_cmd(cmd)
+        if resolved == "":
+            return -1
     _process_run_inherit_raw(resolved, args)
 
 pub fn process_spawn_inherit() -> i64:
