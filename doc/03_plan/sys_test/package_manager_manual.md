@@ -43,6 +43,7 @@ Captures/retained owned fixtures:
 | REQ-PKG-MANUAL-002 | Submit unverified local development registration and retain request identity | Production `register_local_submission`, independently parse persisted SDN, assert identity/status/authority, retry idempotently | No publisher authentication, namespace admission, or public registration claim |
 | REQ-PKG-MANUAL-003 | Install actual payload, fail without fabricated success | Production `do_install`, read installed file/lock; unsupported registry refusal; missing archive exits nonzero | Local development path installs only; no authenticated archive claim |
 | LOCK-01 | Replay exact Git commit on cold and warm cache after branch movement | Real two-commit Git fixture, production resolver, independent Git HEAD and payload checks | Authored host fixture, execution pending; requires isolated explicit storage |
+| INSTALL-01 / PERF-01 | Activate a signed offline release and repeat without rewriting its active pointer | Dedicated `package_manager_signed_offline_manual_spec.spl`; native production CLI in unique child stores; independent archive/payload SHA-256 and bytes; validated generation reader; pointer bytes/hash/root and modification time unchanged | Separate explicitly selected authored suite; external fixture and Windows AOT child-environment provider required; no execution claim |
 
 Run on a qualified self-hosted runtime with Git installed. Set `SIMPLE_BINARY`
 to that executable for the command-status scenario. Production installation
@@ -94,3 +95,116 @@ Missing work: qualified runner, dynamic evidence/captures, generated mirror,
 authenticated registration/admission test provider, remote repository creation
 authorization tests, and broader happy/edge/error case coverage. The authored
 local registration and cold/warm Git fixtures are not execution receipts.
+
+## Signed offline fixture opt-in
+
+The dedicated executable is
+`test/03_system/app/pkg/feature/package_manager_signed_offline_manual_spec.spl`;
+its authored manual mirror is
+`doc/06_spec/03_system/app/pkg/feature/package_manager_signed_offline_manual_spec.md`.
+Select this exact path to opt in; the original seven-case manual spec is
+unchanged. Missing `SIMPLE_PKG_SIGNED_FIXTURE_ROOT` fails the dedicated suite.
+Missing files, invalid paths, expired signatures, wrong bytes, unavailable
+native provider, and command failures also fail. There are no skip or inferred
+passing paths and no scenario/tag filter assumptions. A broad parent-directory
+run includes this fixture-dependent suite and therefore needs its setup.
+
+This separation avoids a real framework ambiguity: canonical `spec.spl` tracks
+in-case skips, while `spec/__init__.spl` still exposes a print-only `skip`
+shim. Without executed routing evidence, that helper could report an absent
+fixture as a passing case. This spec does not rely on it or repair the framework.
+
+The variable must be an absolute, explicitly selected fixture directory:
+
+```text
+<fixture-root>/
+    expected.sdn
+    expected-payload.bin
+    toolchain-version.sdn
+    fixture-export.json
+    snapshot/
+        binding.sdn
+        snapshot.sdn
+        snapshot.ed25519
+        objects/sha256/<metadata>.sdn
+        objects/sha256/<shard>.ed25519
+        objects/sha256/<archive>.spk
+```
+
+`expected.sdn` has schema `simple-package-signed-manual-fixture/1` and quoted
+text fields `archive_sha256`, `payload_sha256`, and `payload_relative_path`.
+The expected payload is the original publisher file, not extracted or read
+back from the installation. `fixture-export.json` is the existing Python
+fixture tool's explicit interoperability receipt; the SSpec does not trust
+printed success to establish installation.
+
+Prepare after building the test binary, immediately before execution: fixture
+signatures expire after 900 seconds. Run the following from the repository root
+in PowerShell, replacing the three absolute input/output paths:
+
+```powershell
+@'
+import hashlib, json, shutil, subprocess, sys
+from pathlib import Path
+archive, payload, root = map(lambda value: Path(value).resolve(), sys.argv[1:4])
+root.mkdir(parents=True, exist_ok=False)
+export = subprocess.run([sys.executable, "test/fixtures/pkg/signed_registry.py",
+    str(archive), "--target", "x86_64-pc-windows-msvc",
+    "--offline-dir", str(root / "snapshot")], check=True,
+    capture_output=True, text=True, timeout=45)
+info = json.loads(export.stdout)
+archive_hash = hashlib.sha256(archive.read_bytes()).hexdigest()
+assert info["archive_sha256"] == archive_hash
+payload_hash = hashlib.sha256(payload.read_bytes()).hexdigest()
+(root / "fixture-export.json").write_text(export.stdout, encoding="utf-8")
+shutil.copyfile(payload, root / "expected-payload.bin")
+shutil.copyfile("release/version.sdn", root / "toolchain-version.sdn")
+(root / "expected.sdn").write_text(
+    'schema: simple-package-signed-manual-fixture/1\n'
+    f'archive_sha256: "{archive_hash}"\n'
+    f'payload_sha256: "{payload_hash}"\n'
+    'payload_relative_path: "lib/greeting/greeting.spl"\n', encoding="utf-8")
+print(root)
+'@ | python - C:/absolute/greeting.spk C:/absolute/publisher/payload/lib/greeting/greeting.spl C:/absolute/fresh-signed-fixture
+$env:SIMPLE_PKG_SIGNED_FIXTURE_ROOT = 'C:/absolute/fresh-signed-fixture'
+```
+
+Select only this suite with a source-matched qualified native producer and the
+existing package-client selector, for example:
+
+```text
+simple test test/03_system/app/pkg/feature/package_manager_signed_offline_manual_spec.spl --native-backend=llvm --assert-ran --no-cache --no-db --no-session-daemon --sequential --keep-artifacts
+```
+
+`SIMPLE_PACKAGE_CLI` selects the absolute package client; otherwise the existing
+`package_manual_cli` convention uses `SIMPLE_BINARY`. The standalone suite keeps
+the same tiny selector locally so importing another executable spec cannot
+register its cases. Use the native test guide's receipt-bound producer/runtime
+settings. An older candidate rejecting current AOT flags is a blocked test
+route, not authorization to silently downgrade the execution mode.
+
+The archive must declare `simple.fixture`, `@ormastes/greeting`, `1.0.0`, kind
+`library`, the actual Windows/MSVC target, and package epoch 3, matching the
+existing signing fixture. OpenSSL and Python are independent fixture/test
+oracles; neither is a production package algorithm dependency. Production
+installation receives the explicit `snapshot/binding.sdn`, snapshot directory,
+and copied toolchain version manifest. The test's fresh user/worktree stores
+are unique children of the manual artifact root and are passed only to the
+native child, without changing the runner's environment.
+
+`process_run_bounded_environment_v1` currently supports Windows AOT execution
+only. The installed package CLI is selected by the existing `package_manual_cli`
+helper and must be absolute. Each invocation has a 45-second/64-KiB capture cap.
+The active state is read through `read_active_package_generation`, including
+its receipt hash check. One discovery walk is limited to the newly created
+small fixture store; no shared cache scan occurs. After initial activation,
+the scenario waits 1.1 seconds because the shared modification-time owner
+reports whole seconds. It then requires `already_active`, identical pointer
+bytes/hash, timestamp, generation payload root, and payload bytes. This proves
+the tested pointer did not change; it does not measure all decompression,
+network, allocation, or filesystem work counters.
+
+Both command outputs remain in the unique fixture directory as
+`install-output.sdn` and `repeat-output.sdn`. Their existence is not an
+execution verdict. Native SSpec execution, generated manual evidence, and
+maintenance review for this new scenario remain pending.

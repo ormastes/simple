@@ -169,6 +169,32 @@ and preserved the activation record's bytes and write time. See the
 [candidate execution record](../../../../../bug_report/package_manager_candidate_execution_2026_11_30.md)
 for the exact executable and archive hashes.
 
+The separate [signed offline manual suite](package_manager_signed_offline_manual_spec.md)
+is **authored and unrun**. Select its exact executable path and set an absolute
+`SIMPLE_PKG_SIGNED_FIXTURE_ROOT` containing a fresh
+export from `test/fixtures/pkg/signed_registry.py`, its trusted binding, an
+explicit toolchain version manifest, and independent expected archive/payload
+hashes and original payload bytes. The [test plan](../../../../../03_plan/sys_test/package_manager_manual.md#signed-offline-fixture-opt-in)
+provides the exact layout and reproducible setup. Generate the fixture just
+before execution; its signed lease expires after 900 seconds.
+
+The scenario checks the original archive and payload hashes, installs through
+the selected native package CLI into unique isolated child stores, then reads
+the committed generation and actual source bytes. After crossing the shared
+stat owner's one-second precision boundary, it repeats the same command and
+requires `already_active` with unchanged pointer bytes/hash, modification time,
+payload root, and payload bytes. Command captures remain below the manual's
+artifact directory. This is pointer-preservation evidence, not a benchmark of
+every avoided-work counter.
+
+This first integrated scenario requires the supported **Windows AOT** child
+environment provider. The product commands above remain platform-independent;
+other platforms need their own real provider evidence. The original seven-case
+suite is unchanged. The dedicated signed suite fails if its fixture variable is
+absent; missing fixtures, unsupported providers, expired signatures, and failed
+commands also fail explicitly. It does not rely on skip/tag routing to avoid a
+false pass. No generated SSpec execution receipt is claimed yet.
+
 <details>
 <summary>Failure behavior and executable details</summary>
 
