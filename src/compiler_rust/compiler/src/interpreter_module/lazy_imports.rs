@@ -142,6 +142,10 @@ thread_local! {
     static FAILED_MODULES: RefCell<HashMap<PathBuf, CompileError>> = RefCell::new(HashMap::new());
     /// > 0 while a lazy first-use load runs (see `LazyInitGuard`).
     static LAZY_INIT_DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// Count of module OWN-evaluation failures under a lazy load (recorded or
+    /// refused as already failed): lets an importer tell a failed dependency
+    /// from a resolution or use-list error, which stays lenient.
+    static LAZY_FAILURE_EVENTS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Re-create an error so a failed lazy load can report the same error at
@@ -414,9 +418,21 @@ pub(crate) fn lazy_init_enter_module(module_path: Option<&Path>) -> Result<(), C
     }
     let key = crate::interpreter::normalize_path_key(path);
     match FAILED_MODULES.with(|failed| failed.borrow().get(&key).map(replay_error)) {
-        Some(err) => Err(err),
+        Some(err) => {
+            bump_failure_events();
+            Err(err)
+        }
         None => Ok(()),
     }
+}
+
+fn bump_failure_events() {
+    LAZY_FAILURE_EVENTS.with(|events| events.set(events.get() + 1));
+}
+
+/// See `LAZY_FAILURE_EVENTS`.
+pub(crate) fn lazy_init_failure_events() -> u64 {
+    LAZY_FAILURE_EVENTS.with(Cell::get)
 }
 
 /// Called by the module evaluator when evaluating a module (its definitions,
@@ -435,6 +451,7 @@ pub(crate) fn lazy_init_record_failure(module_path: Option<&Path>, err: &Compile
     FAILED_MODULES.with(|failed| {
         failed.borrow_mut().entry(key).or_insert_with(|| replay_error(err));
     });
+    bump_failure_events();
 }
 
 /// The owning module's CURRENT value of a global. The export table holds the

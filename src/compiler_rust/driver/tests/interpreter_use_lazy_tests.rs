@@ -519,3 +519,42 @@ fn lazy_init_error_points_at_the_module_line() {
     let err = run_interpreted(&entry).expect_err("init fails");
     assert!(err.contains("lm_line.spl:3:"), "line 3 of the module; got {err:?}");
 }
+
+/// A lazy module's unused import that does not resolve is tolerated, as the
+/// eager lane tolerates it: only a dependency whose OWN evaluation failed
+/// fails its lazy importer (see the failing-dependency test above).
+#[test]
+fn unresolvable_unused_import_in_a_lazy_module_is_tolerated_like_eager() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "lm_t.spl", "use nonexistent_zz_mod.{ghost}\n\npub fn tf() -> i64:\n    9\n");
+    let eager = write(dir.path(), "t_eager.spl", "use lm_t.{tf}\n\nfn main() -> i64:\n    tf()\n");
+    let lazy = write(dir.path(), "t_lazy.spl", "use lazy lm_t.{tf}\n\nfn main() -> i64:\n    tf()\n");
+    assert_eq!(run_interpreted(&eager), Ok(9));
+    assert_eq!(run_interpreted(&lazy), Ok(9));
+}
+
+/// Exit code of `simple run <entry>` on the interpreter lane from the repo root.
+fn run_exit_code(entry: &Path) -> Option<i32> {
+    std::process::Command::new(assert_cmd::cargo::cargo_bin!("simple"))
+        .current_dir(project_root())
+        .env("SIMPLE_EXECUTION_MODE", "interpret")
+        .arg("run")
+        .arg(entry)
+        .output()
+        .expect("spawn simple run")
+        .status
+        .code()
+}
+
+/// Real consumer (cli_lint_commands.spl, run_commands.spl, ...): a lazy import
+/// of compiler.tools.fix.main, whose dependency graph carries private-name
+/// use-list errors the eager lane tolerates, behaves exactly like the eager one.
+#[test]
+fn lazy_import_of_fix_main_matches_eager() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = "\n\nfn main() -> i64:\n    val fixes = collect_fixes_from_source(\"x.spl\", \"val x = 1\")\n    fixes.len() + 100\n";
+    let eager = write(dir.path(), "fix_eager.spl", &format!("use compiler.tools.fix.main.{{collect_fixes_from_source}}{body}"));
+    let lazy = write(dir.path(), "fix_lazy.spl", &format!("use lazy compiler.tools.fix.main.{{collect_fixes_from_source}}{body}"));
+    assert_eq!(run_exit_code(&eager), Some(100));
+    assert_eq!(run_exit_code(&lazy), Some(100));
+}

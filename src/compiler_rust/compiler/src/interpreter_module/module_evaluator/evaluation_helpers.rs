@@ -804,6 +804,7 @@ fn process_use_stmt(
             .unwrap_or_else(|| "module".to_string()),
     };
 
+    let failures_before = crate::interpreter::interpreter_module::lazy_init_failure_events();
     match crate::interpreter::interpreter_module::module_loader::load_and_merge_module(
         use_stmt,
         module_path,
@@ -904,10 +905,17 @@ fn process_use_stmt(
         }
         Err(e) if super::super::module_loader::is_unprovided_use_error(&e) => return Err(e),
         Err(e) if super::super::module_loader::is_circular_import_error(&e) => return Err(e),
-        // Under a lazy first-use load a dependency that fails to load fails
-        // this module too, as it fails the whole run on the eager lane; it
-        // must not leave a half-initialized module usable.
-        Err(e) if crate::interpreter::interpreter_module::lazy_init_strict() => return Err(e),
+        // Under a lazy first-use load, a dependency whose OWN evaluation failed
+        // (now, or refused as already failed) fails this module too, as it
+        // fails the whole run on the eager lane: a half-initialized module must
+        // not be usable. Resolution and use-list errors stay lenient (empty
+        // dict below), exactly as the eager per-module path tolerates them.
+        Err(e)
+            if crate::interpreter::interpreter_module::lazy_init_strict()
+                && crate::interpreter::interpreter_module::lazy_init_failure_events() != failures_before =>
+        {
+            return Err(e)
+        }
         Err(_e) => {
             // Module loading failed - use empty dict
             env.insert(binding_name.clone(), Value::Dict(Arc::new(crate::value::DictMap::new())));
