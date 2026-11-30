@@ -519,3 +519,36 @@ Triage 2026-11-04: of the two seed instances, should_keep_selective_export is go
 - `src/compiler_rust/compiler/src/hir/lower/memory_warning.rs:203-247`: the 5 dead convenience wrappers (`warn_shared_mutation`, `warn_unique_copied`, `warn_mutable_shared`, `warn_potential_cycle`, `warn_missing_mut`) remain present with test-only callers (`memory_warning.rs:376-389`).
 
 Shard `doc/08_tracking/bug/db/test_only_functions_family_census_2026-08-04.sdn` created (`status = open`, `updated_at = 2026-11-29`).
+
+## Update 2026-11-30 — lane p3-z1 (Windows): census refresh + memory_warning deletion re-applied
+
+**Refresh at `c307391b76f`** (`git grep -c -w`, owned `.rs` + `.spl`). Every named
+class-(ii) item and every dead module is still present, with no new production caller:
+`should_keep_selective_export` (`module_loader.rs`, 11 hits in one file;
+another lane owns this, do not wire), `filter_glob_import`, `can_call_unverified`
+and `enter_ghost` (`hir/types/verification.rs`), `statement_needs_await` (the only
+other hits are `type/tests/async_default_integration.rs`), `has_lint_warnings`,
+`validate_bug_record`, `is_actor_builtin`, `quarantine_contains` (class iii) and
+`can_start_module`. All 8 wholly dead modules remain: `pattern_analysis.rs`,
+`effects_cache.rs`, `pipeline_parallel.rs`, `codegen/wasm_bindgen_gen.rs`,
+`simd/src/intrinsics.rs`, `runtime/src/value/primitive_sort.rs`,
+`gpu/src/optimize.rs` and `mock.rs`. They are left in place: removing a module, or
+any class-(ii) predicate, is a wiring-or-delete owner decision, not "clearly dead".
+The `.spl` arm (2,030 `TEST_ONLY`) was not re-run in full.
+
+**Fixed (seed commit, held for review):** the 2026-08-04 "Fixed in this change"
+deletion that did not survive is re-applied in
+`src/compiler_rust/compiler/src/hir/lower/memory_warning.rs`. The five
+convenience wrappers `warn_shared_mutation`, `warn_unique_copied`,
+`warn_mutable_shared`, `warn_potential_cycle` and `warn_missing_mut` are
+deleted. A whole-tree `git grep -w` (excluding `doc/`) found 0 references
+outside that file's own `#[cfg(test)]` module. `memory_check.rs` emits the
+same codes inline, with richer context text. `test_collector_basic` and
+`test_collector_summary` now build warnings through `MemoryWarning::new(...)`
+plus `collector.warn(...)`, as production does, and keep their exact count,
+`w1001` and `w1002` assertions.
+Verification: `CARGO_TARGET_DIR=C:/dev/lanes/p3-z1-target cargo test -p simple-compiler
+--lib memory_warning` gives `test result: ok. 6 passed; 0 failed`, and
+`rustfmt --check` is clean. The sabotage run was not repeated this pass. The
+2026-08-04 sabotage evidence above covers the same rewritten assertions.
+Status stays `open`, because the census is a floor and its class-(ii) items are still unfiled.
