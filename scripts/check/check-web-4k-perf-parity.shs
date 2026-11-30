@@ -7,11 +7,15 @@
 # files are scripts/check/chrome_catalog_pixel_diff_baseline.<host>.3840x2160.<backend>.txt.
 #
 # Speed: renders each perf page N times in ONE process per leg and judges the
-# warm frames (1..N-1; frame 0 is cold). Each round (one run) gives a p50;
-# the JUDGED value is the BEST round p50, because contention from other work
-# on the host only ever adds time (measured 2026-11-30: pooled p50 moved 16%
-# between two runs of one binary, the best round 2.5%). Per-host-class
-# baseline. Legs, run SERIALLY in alternating order per round:
+# warm frames (1..N-1; frame 0 is cold). p50 (pooled and per round) is
+# printed for every leg; the JUDGED value is the FLOOR, the fastest warm frame
+# over all valid rounds. Slow frames come from host load and from in-leg
+# variance (Vulkan readback 0.07-1.7 s per frame), and both only add time.
+# Measured 2026-11-30 over six runs of one binary + src/lib: pooled vulkan p50
+# 4807-7693 ms and best-round p50 4685-6266 ms, while the floor at load <= 7
+# stayed 4673-4899 ms (cpu_simd 5033-5137). Limit, stated: a change that only
+# makes slow frames more frequent does not move the floor and is not caught.
+# Per-host-class baseline. Legs, run SERIALLY in alternating order per round:
 #   vulkan      Simple, SIMPLE_2D_BACKEND=vulkan (strict)     judged
 #   cpu_simd    Simple, SIMPLE_2D_BACKEND=cpu_simd (strict)   judged
 #   chrome_gpu  Chromium, ANGLE on Vulkan, GPU raster         reference only
@@ -33,9 +37,9 @@
 # is a missing receipt: ERROR, never a pass.
 #
 # Perf baseline: scripts/check/web_4k_perf_baseline.<uname -s>-<uname -m>.<W>x<H>.txt,
-# lines "<page> <leg> <mode> <p50_ms>". <mode> is "<seed|selfhosted>-<exec mode>"
+# lines "<page> <leg> <mode> <floor_ms>". <mode> is "<seed|selfhosted>-<exec mode>"
 # so an interpreter row never judges a JIT or native run (no row = "not
-# judged"). A Simple leg FAILs when its best-round p50 exceeds the row by more than
+# judged"). A Simple leg FAILs when its warm-frame floor exceeds the row by more than
 # --band percent (default 15, set from measured run-to-run spread; see the
 # baseline header). Chrome rows are recorded for reference and never judged.
 #
@@ -47,7 +51,7 @@
 #
 # Usage:
 #   sh scripts/check/check-web-4k-perf-parity.shs [--out DIR] [--perf-pages "html"]
-#       [--rounds 3] [--frames 4] [--band 15] [--perf-baseline FILE]
+#       [--rounds 3] [--frames 8] [--band 15] [--perf-baseline FILE]
 #       [--pixel-backends "vulkan cpu_simd"] [--skip-pixel] [--skip-perf]
 #   sh scripts/check/check-web-4k-perf-parity.shs --judge-only DIR [--perf-baseline FILE]
 #   sh scripts/check/check-web-4k-perf-parity.shs --selftest
@@ -68,7 +72,7 @@ HEIGHT=2160
 OUT="build/perf/web_4k_perf_parity"
 PERF_PAGES="html"
 ROUNDS=3
-FRAMES=4
+FRAMES=8
 CHROME_FRAMES=20
 BAND=15
 ATTEMPTS=3
@@ -200,7 +204,9 @@ judge_perf() {
                 continue
             fi
             jp_pooled=$(printf '%s\n' $jp_vals | p50_of)
-            jp_p50=$(printf '%s\n' $jp_rounds | sort -n | head -1)
+            jp_best=$(printf '%s\n' $jp_rounds | sort -n | head -1)
+            # The judged value: the fastest warm frame over all valid rounds.
+            jp_p50=$(printf '%s\n' $jp_vals | sort -n | head -1)
             jp_n=$(printf '%s\n' $jp_vals | grep -c .)
             case "$jp_leg" in chrome_*) jp_rmode=ref ;; *) jp_rmode=$jp_mode ;; esac
             jp_row=""
@@ -224,13 +230,13 @@ judge_perf() {
                         esac
                     fi ;;
             esac
-            echo "perf page=$jp_page leg=$jp_leg mode=$jp_rmode best_round_p50_ms=$jp_p50 pooled_p50_ms=$jp_pooled frames=$jp_n runs=$jp_valid baseline_ms=${jp_row:-none} status=$jp_status"
+            echo "perf page=$jp_page leg=$jp_leg mode=$jp_rmode floor_ms=$jp_p50 best_round_p50_ms=$jp_best pooled_p50_ms=$jp_pooled frames=$jp_n runs=$jp_valid baseline_ms=${jp_row:-none} status=$jp_status"
             echo "baseline_row $jp_page $jp_leg $jp_rmode $jp_p50"
         done
     done
     if [ "$jp_pages" -eq 0 ]; then echo "JUDGE 2 0 pages checked"; return 0; fi
     if [ -n "$jp_missing" ]; then echo "JUDGE 2 missing receipt (no valid run):$jp_missing"; return 0; fi
-    if [ -n "$jp_regress" ]; then echo "JUDGE 1 $jp_pages page(s), Simple best-round warm p50 over baseline +$jp_band%:$jp_regress (re-run on a quiet host if the rounds lines show contention)"; return 0; fi
+    if [ -n "$jp_regress" ]; then echo "JUDGE 1 $jp_pages page(s), Simple warm-frame floor over baseline +$jp_band%:$jp_regress (the floor is the fastest warm frame; read the rounds lines and the load in the label, then re-run before calling a regression)"; return 0; fi
     jp_sum="$jp_pages page(s) perf, $jp_judged Simple leg(s) within +$jp_band% of $(basename "$jp_base"), $jp_discards run(s) discarded"
     [ -n "$jp_improved" ] && jp_sum="$jp_sum, improved beyond -$jp_band% (lower the row):$jp_improved"
     [ -n "$jp_unjudged" ] && jp_sum="$jp_sum, not judged (no $jp_mode row):$jp_unjudged"
@@ -291,12 +297,17 @@ run_selftest() {
     # 3. An improvement PASSes and asks for the row to be lowered.
     st_page "$st/improve" 700
     st_expect "improvement" "$st/improve" 0 "improved beyond -15% (lower the row): html/vulkan:700.0<1000" || return 1
-    # 3b. A contended round only adds time: rounds 1000 / 1300 / 1300 judge the
-    # best round (1000, within band) although the pooled p50 (1300) is over it.
+    # 3b. Slow rounds only add time: rounds 1000 / 1300 / 1300 judge the floor
+    # (1000, within band) although the pooled p50 (1300) is over it.
     st_page "$st/contended" 1000
     st_simple_log "$st/contended/page_html/vulkan.r2.log" vulkan vulkan 1300 1300 1300
     st_simple_log "$st/contended/page_html/vulkan.r3.log" vulkan vulkan 1300 1300 1300
-    st_expect "contended-round" "$st/contended" 0 "leg=vulkan mode=seed-interpreter best_round_p50_ms=1000.0 pooled_p50_ms=1300.0 frames=9 runs=3 baseline_ms=1000 status=within-band" || return 1
+    st_expect "contended-round" "$st/contended" 0 "leg=vulkan mode=seed-interpreter floor_ms=1000.0 best_round_p50_ms=1000.0 pooled_p50_ms=1300.0 frames=9 runs=3 baseline_ms=1000 status=within-band" || return 1
+    # 3c. One frame on the floor is enough: frames 1300 / 1000 / 1300 in one
+    # round judge 1000 although that round's p50 is 1300.
+    st_page "$st/onefloor" 1000
+    st_simple_log "$st/onefloor/page_html/vulkan.r1.log" vulkan vulkan 1300 1000 1300
+    st_expect "one-floor-frame" "$st/onefloor" 0 "leg=vulkan mode=seed-interpreter floor_ms=1000.0 best_round_p50_ms=1300.0 pooled_p50_ms=1300.0 frames=3 runs=1 baseline_ms=1000 status=within-band" || return 1
     # 4. A missing receipt (no vulkan run at all) is ERROR, never a pass.
     st_page "$st/missing" 1000
     rm -f "$st/missing/page_html/vulkan.r1.log"
@@ -308,18 +319,19 @@ run_selftest() {
     st_page "$st/fallback" 1000
     st_chrome_log "$st/fallback/page_html/chrome_gpu.r2.log" disabled_software "Disabled" 900 900 900
     st_chrome_log "$st/fallback/page_html/chrome_gpu.r3.log" enabled "ANGLE (Google, Vulkan 1.3 (SwiftShader Device))" 900 900 900
-    st_simple_log "$st/fallback/page_html/vulkan.r2.log" vulkan cpu_simd 9000 9000 9000
-    st_simple_log "$st/fallback/page_html/vulkan.r3.log" vulkan vulkan 9000 9000 9000
+    st_simple_log "$st/fallback/page_html/vulkan.r2.log" vulkan cpu_simd 500 500 500
+    st_simple_log "$st/fallback/page_html/vulkan.r3.log" vulkan vulkan 500 500 500
     echo "[vulkan] rt_vulkan_init failed at vkCreateDevice(device 0 of 1)" >> "$st/fallback/page_html/vulkan.r3.log"
-    st_simple_log "$st/fallback/page_html/vulkan.r4.log" vulkan vulkan 9000 9000 9000
+    st_simple_log "$st/fallback/page_html/vulkan.r4.log" vulkan vulkan 500 500 500
     echo "device=llvmpipe (LLVM 18.1.3, 128 bits)" >> "$st/fallback/page_html/vulkan.r4.log"
     st_expect "fallback-gpu-compositing" "$st/fallback" 0 "leg=chrome_gpu run=chrome_gpu.r2.log reason=software-fallback-gpu_compositing=disabled_software" || return 1
     st_expect "fallback-swiftshader" "$st/fallback" 0 "leg=chrome_gpu run=chrome_gpu.r3.log reason=software-gl-renderer" || return 1
     st_expect "fallback-simple-backend" "$st/fallback" 0 "leg=vulkan run=vulkan.r2.log reason=backend-fallback-cpu_simd" || return 1
     st_expect "fallback-vk-init" "$st/fallback" 0 "leg=vulkan run=vulkan.r3.log reason=rt_vulkan_init-failed" || return 1
     st_expect "fallback-llvmpipe" "$st/fallback" 0 "leg=vulkan run=vulkan.r4.log reason=software-vulkan-device" || return 1
-    # The discarded 9000 ms runs must not move the p50 (still 1000 -> within band).
-    st_expect "fallback-not-counted" "$st/fallback" 0 "leg=vulkan mode=seed-interpreter best_round_p50_ms=1000.0 pooled_p50_ms=1000.0 frames=3 runs=1" || return 1
+    # The discarded runs are FAST (500 ms, as a software or CPU fallback can be);
+    # counted, they would move the floor to 500 and read as an improvement.
+    st_expect "fallback-not-counted" "$st/fallback" 0 "leg=vulkan mode=seed-interpreter floor_ms=1000.0 best_round_p50_ms=1000.0 pooled_p50_ms=1000.0 frames=3 runs=1 baseline_ms=1000 status=within-band" || return 1
     st_expect "fallback-count" "$st/fallback" 0 "5 run(s) discarded" || return 1
     # 6. Every run of a leg discarded is a missing receipt, not a pass.
     st_page "$st/allsoft" 1000
@@ -343,7 +355,7 @@ if ! run_selftest; then
     exit 2
 fi
 if [ "$SELFTEST" -eq 1 ]; then
-    echo "PASS — 17 selftest assertion(s) over 11 fixture tree(s) checked: within-band pass, regression FAIL, improvement PASS, contended round judged by best round, missing receipt and missing identity ERROR, Chrome software compositing / SwiftShader and Simple backend fallback / rt_vulkan_init failure / llvmpipe discarded and not counted, all-discarded leg ERROR, zero pages ERROR, other-mode rows never judge, driver discard markers honoured"
+    echo "PASS — 18 selftest assertion(s) over 12 fixture tree(s) checked: within-band pass, regression FAIL, improvement PASS, slow rounds and slow frames judged by the warm-frame floor, missing receipt and missing identity ERROR, Chrome software compositing / SwiftShader and Simple backend fallback / rt_vulkan_init failure / llvmpipe discarded and not counted, all-discarded leg ERROR, zero pages ERROR, other-mode rows never judge, driver discard markers honoured"
     exit 0
 fi
 
