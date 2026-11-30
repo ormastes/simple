@@ -148,7 +148,7 @@ class CurrentBuildBindingTests(unittest.TestCase):
                 self.assertEqual(owner.call_args.args[0][2], "source-check")
             with patch.object(acceptance, "trusted_receipt_reader", return_value=reader), patch.object(acceptance, "git_output", return_value="a" * 40), \
                     patch.object(acceptance.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "alias classifier")):
-                with self.assertRaises(subprocess.CalledProcessError): acceptance.current_source_binding(args.source_revision, args.materialization_receipt)
+                with self.assertRaisesRegex(RuntimeError, "source alias classifier exit=1"): acceptance.current_source_binding(args.source_revision, args.materialization_receipt)
 
     def test_mutated_producer_log_alias_and_source_are_rejected(self):
         for changed in ("producer", "log", "alias", "source"):
