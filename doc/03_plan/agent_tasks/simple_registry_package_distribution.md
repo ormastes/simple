@@ -57,6 +57,18 @@ dynamic-Huffman frame. It checked all 3,615 decoded bytes and rejection at
 3,614 bytes. The fixed-Huffman package fixture passed again with the shared
 table helper. Logs use `gzip-dynamic-` and `package-after-dynamic-`.
 Performance comparison and broader malformed-codebook coverage remain open.
+
+The writer fixture `test/diagnostic/package_archive_encode_probe.spl` calls
+the production package encoder and emits one `SPK_HEX=` line on success. The
+independent oracle must decode that line with Python `bytes.fromhex`,
+`gzip.decompress`, and `tarfile`, then check the two member names, mode 493 for
+`bin/tool`, and its `[0, 128, 255]` payload. The rc.71 attempt progressed from
+a nil filename option and an optional-array match error to `invalid operands
+for <` after the writer began calling the existing LZ77 and fixed-block cores
+with typed arrays. It emitted no archive bytes. The compression algorithm
+and legacy codec entrypoints were retained. The failing comparison had no
+source location. Logs use `package-write-` in the registration diagnostic
+directory. Writer interoperability remains pending.
 The package descriptor bytes still need schema and trusted digest validation
 before filesystem writes. PACK-01 through PACK-04 stay pending.
 
