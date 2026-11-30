@@ -256,8 +256,9 @@ arms were interleaved.
 
 ## Update 2026-11-30 — lane p3-z3 (Windows): there is no lint pass to remove; the Windows tax is the client process itself
 
-**Attribution correction.** Neither `src/app/test_daemon/*.spl` nor the client has any lint or warm-up step:
-`grep -n -i "lint\|warm" src/app/test_daemon/*.spl` returns nothing. The extra lines on the default lane come from
+**Attribution correction.** No lint or warm-up step exists in the daemon or the client:
+`grep -n -i "lint\|warm" src/app/test_daemon/*.spl` returns nothing. In `test_runner_client.spl` the only hits are
+comments about a warm daemon (lines 674-676). The extra lines on the default lane come from
 the extra client *process* compiling its own import closure. A saved output of each arm
 (`conc_a_spec.spl`, default = 158 lines, `--no-session-daemon --no-session-share` = 132 lines) differs by exactly
 these lines:
@@ -268,7 +269,7 @@ these lines:
 - about 18 `[gc-warning] Higher-layer module ...` lines
 - the client's verdict recap
 
-The "~1,995-line full-tree lint pass" in the Linux measurement is the same mechanism: compile/gc warnings emitted
+**Inferred, not verified on Linux:** the "~1,995-line full-tree lint pass" in the Linux measurement is probably the same mechanism, compile/gc warnings emitted
 while loading each process's import closure. Nothing can be cached or removed from a daemon "pass" here, because
 none exists.
 
@@ -283,7 +284,7 @@ child only**; grandchildren are not counted. Binary: `C:/dev/keep/seeds/simple-l
 | `--no-session-daemon --no-session-share`: the direct child is the single runner | 3093 / 3000 / 2890 | 3641 / 3453 / 3457 |
 
 The single runner (~3.0 s CPU of its own) runs in both arms. In the default arm it runs as the client's grandchild,
-so it is not in the table. The client adds **~2.4–2.9 s of CPU per invocation** on top of it, which accounts for the
+so it is not in the table. The client adds **~2.4–2.9 s of CPU per invocation** on top of it, which accounts for most of the
 ~2.8–5.4 s wall gap. This is the extra hop described by the 2026-11-30 p3-x3 update, now measured in CPU time instead of wall time.
 
 **Why not fixed here.** The seed driver routes `test <spec>.spl` to the client
