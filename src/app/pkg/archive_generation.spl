@@ -9,6 +9,7 @@ use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.sdn.value.{SdnValue}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host, host_path_canonical_for}
 use std.nogc_sync_mut.io.file_ops.{StagedFileMode, file_read_under_root_bytes}
 
 pub struct PreparedPackageGeneration:
@@ -37,12 +38,22 @@ pub fn prepare_package_generation(stage: StagedPackageArchive, plan: PackageRegi
     Ok(PreparedPackageGeneration(generation: generation, payload_root: stage.root, receipt_path: receipt,
         archive_sha256: stage.archive_sha256, receipt_sha256: digest))
 
-fn _package_stage_generation(parent: text, staged: text) -> Result<text, text>:
+fn _package_generation_windows_path(path: text) -> text:
+    val canonical = host_path_canonical_for(path, "windows")
+    # The secure temp owner prefixes long drive paths for Win32. Compare the
+    # same DOS spelling as the owned parent without rewriting POSIX names.
+    if canonical.starts_with("//?/") and canonical.byte_len() >= 7 and
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".contains(canonical.substring(4, 5)) and canonical.substring(5, 7) == ":/":
+        return canonical.substring(4, canonical.byte_len())
+    canonical
+
+fn _package_stage_generation(parent: text, staged: text, platform: text = "") -> Result<text, text>:
     if parent == "":
         return Err("Package generation parent is required")
-    val base = parent.replace("\\", "/")
+    val windows = platform == "windows" or (platform == "" and host_is_windows_host())
+    val base = if windows: _package_generation_windows_path(parent) else: parent
     val prefix = if base.ends_with("/"): base else: base + "/"
-    val path = staged.replace("\\", "/")
+    val path = if windows: _package_generation_windows_path(staged) else: staged
     if not path.starts_with(prefix):
         return Err("Package stage is outside its generation parent")
     val name = path.substring(prefix.byte_len(), path.byte_len())

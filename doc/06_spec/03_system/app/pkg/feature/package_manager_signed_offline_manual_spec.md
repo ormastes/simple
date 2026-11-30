@@ -1,9 +1,13 @@
 # Install and repeat an exact signed offline package
 
-**Status: AUTHORED_UNRUN.** This authored companion describes
+**Status: Windows native scenario executed with one failure.** The generated
+SSpec executable ran the scenario against the earlier `ef186e22ae7` package
+client. A deeply nested Windows store exposed a staging path failure before
+activation. The native completion receipt reported exit 1. The long-path
+fix requires a new package client run of the same scenario.
+
+Scenario source
 [`package_manager_signed_offline_manual_spec.spl`](../../../../../../test/03_system/app/pkg/feature/package_manager_signed_offline_manual_spec.spl).
-It is not generated execution evidence. The separate native shell smoke in the
-main package manual does not establish that this SSpec has passed.
 
 Select this suite by its exact path after preparing a fresh fixture. It requires
 an absolute `SIMPLE_PKG_SIGNED_FIXTURE_ROOT`; absent configuration fails rather
