@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/t32-tools-build.yml"
 ORDINARY_TOOLS = ["cmm_lsp", "t32_mcp", "t32_lsp_mcp", "t32_cli", "simple_mcp_server",
                   "simple_lsp_mcp_server", "simple_test_runner", "simple_build_runner", "serial_mcp", "sj"]
-CONFLICTS = ("native_gnu_only", "cross_only", "gdb_provider_only", "codec_probe_only",
+CONFLICTS = ("native_gnu_only", "cross_only", "codec_probe_only",
              "backfill_probe_only", "ledger_probe_only", "cache_admission_probe_only",
              "capture_native_crash", "missing_inventory_only")
 
@@ -97,10 +97,22 @@ class NativeMsvcSelectionTests(unittest.TestCase):
         self.assertEqual(tools_matrix(self.text, "platform", missing_inventory_only=True), ["windows-x86_64"])
         self.assertEqual(tools_matrix(self.text, "tool", missing_inventory_only=True), ["t32_mcp_server", "mcpgdb"])
 
+    def test_dispatch_input_limit_and_gdb_provider_job_selection(self):
+        dispatch = self.text.split("\n  workflow_dispatch:\n", 1)[1].split("\npermissions:", 1)[0]
+        inputs = re.findall(r"^      (\w+):$", dispatch, re.M)
+        self.assertLessEqual(len(inputs), 25)
+        self.assertIn("gdb_provider", re.search(r"^        options: \[(.+)\]$", dispatch, re.M).group(1).split(", "))
+        self.assertFalse(job_enabled(self.text, "gdb-provider"))
+        self.assertTrue(job_enabled(self.text, "gdb-provider", tool="gdb_provider"))
+        for sibling in ("tools", "raw-backfill", "plugin-bundle"):
+            with self.subTest(sibling=sibling):
+                self.assertFalse(job_enabled(self.text, sibling, tool="gdb_provider"))
+
     def test_mixed_modes_reach_refusal_without_launching_sibling_jobs(self):
-        for conflict in CONFLICTS:
+        conflicts = [{name: True} for name in CONFLICTS] + [{"tool": "gdb_provider"}]
+        for conflict in conflicts:
             with self.subTest(conflict=conflict):
-                flags = {"native_msvc_only": True, conflict: True}
+                flags = {"native_msvc_only": True, **conflict}
                 self.assertTrue(job_enabled(self.text, "tools", **flags))
                 for sibling in ("gdb-provider", "raw-backfill", "plugin-bundle"):
                     self.assertFalse(job_enabled(self.text, sibling, **flags), sibling)
