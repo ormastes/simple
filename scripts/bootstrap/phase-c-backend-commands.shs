@@ -198,6 +198,11 @@ bootstrap_phase_c_run_tool_build() {
         return 2
       }
     printf 'verification_prior_normal_mir_refusal_sha256=%s\n' "$(hash_stream < "$pcb_prior_log")"
+    if [ -n "${BOOTSTRAP_PHASE_C_PRIOR_MIR_REFUSAL_SHA256:-}" ] &&
+       [ "$(hash_stream < "$pcb_prior_log")" != "$BOOTSTRAP_PHASE_C_PRIOR_MIR_REFUSAL_SHA256" ]; then
+      echo 'phase C pinned prior MIR refusal bytes changed' >&2
+      return 2
+    fi
     printf '%s\n' 'verification_prior_normal_mir_admission=refused; historical evidence, not a current retry'
   elif [ "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY:-0}" != 0 ]; then
     echo 'phase C single-unit selector requires the explicit diagnostic owner' >&2
@@ -323,6 +328,73 @@ bootstrap_phase_c_run_tool_build() {
     unset SIMPLE_MIR_SHARD_COUNT
   fi
   return "$pcb_status"
+}
+
+# Called ONLY by the canonical verifier after binding the current producer,
+# source/runtime/toolchain. Transporting a request is not activating a mode.
+bootstrap_phase_c_activate_single_unit_request() {
+  [ -n "${BOOTSTRAP_PHASE_C_SINGLE_UNIT_REQUEST:-}" ] || return 0
+  [ -z "${BOOTSTRAP_PHASE_C_SINGLE_UNIT_DIAGNOSTIC+x}" ] &&
+    [ -z "${BOOTSTRAP_PHASE_C_PRIOR_MIR_REFUSAL_LOG+x}" ] &&
+    [ -z "${BOOTSTRAP_PHASE_C_PRIOR_MIR_REFUSAL_SHA256+x}" ] || {
+      echo 'phase C request rejects inherited execution selectors' >&2; return 2;
+    }
+  case "$phase:$target_c_platform" in stage2:x86_64-pc-windows-msvc|stage3:x86_64-pc-windows-msvc) ;; *)
+    echo 'phase C single-unit request is not an MSVC Stage2/3 verifier request' >&2; return 2 ;;
+  esac
+  # Reuse the canonical actual-Hello evidence verifier; a status or version
+  # string alone cannot qualify this changed-source parent.
+  command -v bootstrap_stage3_verify_sanity_evidence_receipt >/dev/null 2>&1 ||
+    . "$source_root/scripts/check/lib/bootstrap-stage3-provenance.shs" || return 2
+  case "$phase" in
+    stage2)
+      pcb_request_admission=$(dirname -- "$compiler")/admission.env
+      pcb_request_sanity=$(manifest_value sanity_evidence_path "$pcb_request_admission") || return 2
+      pcb_request_sanity_sha=$(manifest_value sanity_evidence_sha256 "$pcb_request_admission") || return 2
+      ;;
+    stage3)
+      validate_stage3_tool_binding || return 2
+      pcb_request_sanity=$(manifest_value stage3_sanity_evidence_path "$stage3_provenance") || return 2
+      pcb_request_sanity_sha=$(manifest_value stage3_sanity_evidence_sha256 "$stage3_provenance") || return 2
+      ;;
+  esac
+  [ "$(hash_file "$pcb_request_sanity")" = "$pcb_request_sanity_sha" ] || return 2
+  bootstrap_stage3_verify_sanity_evidence_receipt "$pcb_request_sanity" "$pcb_request_sanity" \
+    "$(dirname -- "$pcb_request_sanity")" "$compiler" "$source_root" || return 2
+  pcb_request_workspace=$(dirname -- "$(dirname -- "$BOOTSTRAP_PHASE_C_SINGLE_UNIT_REQUEST")")
+  pcb_request_source=$(git -C "$source_root" rev-parse HEAD) || return 2
+  pcb_request_activation=$(python "$source_root/scripts/check/prepare-msvc-single-unit-diagnostic.py" activate \
+    --request "$BOOTSTRAP_PHASE_C_SINGLE_UNIT_REQUEST" --workspace "$pcb_request_workspace" \
+    --current-source "$pcb_request_source" --source-root "$(cygpath -m "$source_root")" \
+    --compiler "$(cygpath -m "$compiler_snapshot")" --compiler-sha "$expected_sha" \
+    --phase "$phase" --platform "$target_c_platform") || return 2
+  pcb_request_count=0
+  while IFS= read -r pcb_request_setting; do
+    case "$pcb_request_setting" in
+      BOOTSTRAP_PHASE_C_SINGLE_UNIT_DIAGNOSTIC=1|BOOTSTRAP_PHASE_C_PRIOR_MIR_REFUSAL_LOG=*|BOOTSTRAP_PHASE_C_PRIOR_MIR_REFUSAL_SHA256=*) ;;
+      *) echo 'phase C request returned an unexpected selector' >&2; return 2 ;;
+    esac
+    export "$pcb_request_setting" || return 2
+    pcb_request_count=$((pcb_request_count + 1))
+  done <<EOF
+$pcb_request_activation
+EOF
+  [ "$pcb_request_count" = 3 ] || return 2
+  # Preserve every matrix check/deadline. This diagnostic may collect success
+  # evidence but cannot satisfy the normal publisher's overall=PASS gate.
+  verification_success_result=DIAGNOSTIC_PASS
+  printf '%s\n' 'phase_c_memory_mode=monitored-single-unit-diagnostic' \
+    'phase_c_static_memory_fit=unproven' 'phase_c_parent_hello=canonical-evidence-verified' \
+    'admission_hold=monitored-single-unit-diagnostic' >> "$summary"
+}
+
+bootstrap_phase_c_is_publication_hold() {
+  [ "$1" = 0 ] && [ -f "$2" ] && [ ! -L "$2" ] || return 1
+  awk -F= '
+    $1 == "overall" { n++; if (NF != 2) bad=1; result=$2 }
+    $1 == "admission_hold" { h++; if (NF != 2) bad=1; hold=$2 }
+    END { exit !(bad != 1 && n == 1 && result == "DIAGNOSTIC_PASS" && h == 1 && hold == "monitored-single-unit-diagnostic") }
+  ' "$2"
 }
 
 bootstrap_phase_c_run_module_build() {

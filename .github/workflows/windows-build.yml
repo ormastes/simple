@@ -53,10 +53,18 @@ on:
         description: 'Qualify and retain canonical MSVC P3; skip legacy stage2 diagnostics'
         type: boolean
         default: false
+      single_unit_diagnostic:
+        description: 'Explicit monitored Phase C one-unit diagnostic; producer_only and jobs=1 required; strict gates unchanged'
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -82,6 +90,14 @@ jobs:
       CC_x86_64_pc_windows_gnullvm: clang
     steps:
       - uses: actions/checkout@v4
+
+      - name: Validate explicit single-unit diagnostic selection
+        shell: pwsh
+        run: >-
+          python scripts/check/prepare-msvc-single-unit-diagnostic.py inputs
+          --enabled "${{ github.event_name == 'workflow_dispatch' && inputs.single_unit_diagnostic || false }}"
+          --producer-only "${{ github.event_name == 'workflow_dispatch' && inputs.producer_only || false }}"
+          --jobs "${{ github.event_name == 'workflow_dispatch' && inputs.jobs || 24 }}"
 
       - name: Validate bootstrap job count
         shell: bash
@@ -352,6 +368,28 @@ jobs:
         shell: bash
         run: sh scripts/check/windows-msvc-producer-controller.shs prepare
 
+      - name: Acquire pinned historical MIR refusal evidence
+        if: github.event_name == 'workflow_dispatch' && inputs.single_unit_diagnostic && inputs.producer_only
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $wire = Join-Path $env:RUNNER_TEMP 'msvc-single-unit-prior-api'
+          New-Item -ItemType Directory -Path $wire -ErrorAction Stop | Out-Null
+          gh api repos/ormastes/simple/actions/runs/46342268925 | Set-Content -LiteralPath (Join-Path $wire 'run.json') -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { throw 'historical run metadata acquisition failed' }
+          gh api 'repos/ormastes/simple/actions/runs/46342268925/artifacts?per_page=100' | Set-Content -LiteralPath (Join-Path $wire 'artifacts.json') -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { throw 'historical artifact metadata acquisition failed' }
+          python scripts/check/prepare-msvc-single-unit-diagnostic.py metadata --workspace "$env:GITHUB_WORKSPACE" --current-source "$env:GITHUB_SHA" --run-json (Join-Path $wire 'run.json') --artifacts-json (Join-Path $wire 'artifacts.json')
+          if ($LASTEXITCODE -ne 0) { throw 'historical artifact pin validation failed' }
+          $download = Join-Path $env:GITHUB_WORKSPACE '.msvc-single-unit-diagnostic/download'
+          gh run download 46342268925 --repo ormastes/simple --name msvc-bootstrap-critical-228bc0c873f1315fa2fb853075a39b8ca28fb87c --dir "$download"
+          if ($LASTEXITCODE -ne 0) { throw 'historical critical evidence download failed' }
+          python scripts/check/prepare-msvc-single-unit-diagnostic.py restore --workspace "$env:GITHUB_WORKSPACE" --current-source "$env:GITHUB_SHA" --github-env "$env:GITHUB_ENV"
+          if ($LASTEXITCODE -ne 0) { throw 'historical member/request verification failed' }
+
       - name: Strict full bootstrap
         id: strict_full_bootstrap
         shell: bash
@@ -362,7 +400,11 @@ jobs:
           SIMPLE_NO_STUB_FALLBACK: "1"
         run: |
           if [ "${{ github.event_name == 'workflow_dispatch' && inputs.producer_only }}" = true ]; then
-            sh scripts/check/windows-msvc-producer-controller.shs build
+            if [ "${{ inputs.single_unit_diagnostic }}" = true ]; then
+              MSVC_SINGLE_UNIT_DIAGNOSTIC=1 sh scripts/check/windows-msvc-producer-controller.shs build
+            else
+              sh scripts/check/windows-msvc-producer-controller.shs build
+            fi
             exit 0
           fi
           bash scripts/bootstrap/bootstrap-windows.sh \
@@ -387,6 +429,34 @@ jobs:
             --bootstrap-receipt="$bootstrap_receipt" \
             --resume-stage3-from-admitted=build/bootstrap
 
+      - name: Verify ordinary diagnostic evidence upload boundary
+        id: single-unit-evidence
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.single_unit_diagnostic
+        continue-on-error: true
+        shell: pwsh
+        run: >-
+          python scripts/check/prepare-msvc-single-unit-diagnostic.py evidence
+          --workspace "$env:GITHUB_WORKSPACE" --github-output "$env:GITHUB_OUTPUT"
+
+      - name: Preserve explicit diagnostic request and historical pins
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.single_unit_diagnostic && steps.single-unit-evidence.outputs.safe == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: msvc-single-unit-request-${{ github.sha }}
+          path: |
+            .msvc-single-unit-diagnostic/metadata.sdn
+            .msvc-single-unit-diagnostic/request.sdn
+            .msvc-single-unit-diagnostic/normal-mir-refusals.log
+            .msvc-single-unit-diagnostic/download/retention.sdn
+            .msvc-single-unit-diagnostic/download/matrix/verification/logs/compiler_cli_build.log
+            .msvc-single-unit-diagnostic/download/matrix/verification/logs/test_runner_build.log
+            .msvc-single-unit-diagnostic/run-api.json
+            .msvc-single-unit-diagnostic/artifacts-api.json
+            .msvc-single-unit-diagnostic/evidence-check.sdn
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
+
       - name: Upload strict bootstrap failure logs
         if: failure() && steps.strict_full_bootstrap.outcome == 'failure' && !(github.event_name == 'workflow_dispatch' && inputs.producer_only)
         uses: actions/upload-artifact@v4
@@ -397,7 +467,7 @@ jobs:
           retention-days: 7
 
       - name: Qualify and package canonical MSVC P3
-        if: github.event_name == 'workflow_dispatch' && inputs.producer_only
+        if: github.event_name == 'workflow_dispatch' && inputs.producer_only && !inputs.single_unit_diagnostic
         shell: pwsh
         env:
           SIMPLE_WINDOWS_ABI: msvc
@@ -410,7 +480,7 @@ jobs:
           --expected-build-root "${{ env.MSVC_CANONICAL_BUILD_ROOT }}"
 
       - name: Upload qualified MSVC P3 producer
-        if: success() && github.event_name == 'workflow_dispatch' && inputs.producer_only
+        if: success() && github.event_name == 'workflow_dispatch' && inputs.producer_only && !inputs.single_unit_diagnostic
         uses: actions/upload-artifact@v4
         with:
           name: approved-producer-windows-x86_64-msvc-p3-${{ github.sha }}
