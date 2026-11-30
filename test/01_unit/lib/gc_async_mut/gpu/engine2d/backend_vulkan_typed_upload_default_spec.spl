@@ -23,11 +23,12 @@ the upload at all.
 
 use std.spec.*
 use std.nogc_sync_mut.io.env_ops.{env_get}
-use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_native_readback_opt_in}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
+    vulkan_sffi_native_readback_opt_in, vulkan_sffi_alloc_buffer, vulkan_sffi_free_buffer,
+    vulkan_sffi_copy_to_buffer_u32, vulkan_sffi_read_buffer_bytes}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan.{
     vulkan_font_pack_full_count, vulkan_font_pack_incremental_count, vulkan_font_pack_reset}
-use std.gc_async_mut.gpu.engine2d.backend_vulkan_font.{_vulkan_font_pixels_to_bytes}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan_helpers.{
     vulkan_font_upload_u32_requested, vulkan_image_upload_u32_requested,
     vulkan_font_upload_last_mode}
@@ -38,17 +39,35 @@ fn font_bytes_forced() -> bool:
 fn image_bytes_forced() -> bool:
     (env_get("SIMPLE_VK_IMAGE_UPLOAD") ?? "") == "bytes"
 
+fn surface_mismatches(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len():
+        return -1
+    var bad: i64 = 0
+    var i = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            bad = bad + 1
+        i = i + 1
+    bad
+
 describe "typed vulkan upload default":
-    it "the byte pack the typed lane replaces is little-endian per word":
+    it "the typed extern puts each word on the device little-endian":
         # Hand-written oracle: what `rt_vulkan_copy_to_buffer_u32` must put on
-        # the device for these words, byte for byte.
+        # the device for these words, byte for byte, read back from the buffer.
+        val e = Engine2D.create_with_backend_fast(8, 8, "vulkan")
+        expect(e.backend_name()).to_equal("vulkan")
         val words: [u32] = [0x11223344u32, 0xAABBCCDDu32, 0u32, 0xFFFFFFFFu32, 0x80000001u32]
         val expected: [u8] = [0x44u8, 0x33u8, 0x22u8, 0x11u8,
             0xDDu8, 0xCCu8, 0xBBu8, 0xAAu8,
             0u8, 0u8, 0u8, 0u8,
             0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
             0x01u8, 0u8, 0u8, 0x80u8]
-        val got = _vulkan_font_pixels_to_bytes(words)
+        val buf = vulkan_sffi_alloc_buffer(expected.len().to_i64(), 3)
+        expect(buf > 0).to_equal(true)
+        expect(vulkan_sffi_copy_to_buffer_u32(buf, words, 0)).to_equal(true)
+        val got = vulkan_sffi_read_buffer_bytes(buf, expected.len().to_i64(), 0)
+        vulkan_sffi_free_buffer(buf)
+        e.shutdown()
         expect(got.len()).to_equal(expected.len())
         var bad = 0
         var i = 0
@@ -65,25 +84,28 @@ describe "typed vulkan upload default":
         expect(vulkan_image_upload_u32_requested()).to_equal(not image_bytes_forced())
 
     it "draws text twice on the default lane without packing the atlas on the host":
-        val e = Engine2D.create_with_backend_fast(256, 64, "vulkan")
+        # Odd width and two colours, so a stride or channel error cannot hide.
+        var cpu = Engine2D.create_with_backend_fast(257, 64, "cpu_simd")
+        cpu.clear(0xFFFFFFFFu32)
+        cpu.draw_text(4, 4, "Hamburgefonstiv", 0xFF000000u32, 16)
+        cpu.draw_text(5, 30, "Hamburgefonstiv", 0xFF2266AAu32, 16)
+        val want = cpu.read_pixels()
+        cpu.shutdown()
+        val e = Engine2D.create_with_backend_fast(257, 64, "vulkan")
         expect(e.backend_name()).to_equal("vulkan")
         vulkan_font_pack_reset()
         e.clear(0xFFFFFFFFu32)
         e.draw_text(4, 4, "Hamburgefonstiv", 0xFF000000u32, 16)
-        e.draw_text(4, 30, "Hamburgefonstiv", 0xFF000000u32, 16)
+        e.draw_text(5, 30, "Hamburgefonstiv", 0xFF2266AAu32, 16)
         e.finalize_compute_frame_no_readback()
         val packs = vulkan_font_pack_full_count() + vulkan_font_pack_incremental_count()
         val mode = vulkan_font_upload_last_mode()
         # The typed lane parks the atlas and copies it at submit; a copy that
         # declines there draws NO text while mode/packs still look right, so
-        # the glyphs themselves must be on the surface.
+        # the surface must equal the cpu_simd raster byte for byte.
         val px = e.read_pixels_with_source().pixels
         e.shutdown()
-        var inked = 0
-        for p in px:
-            if p != 0xFFFFFFFFu32:
-                inked = inked + 1
-        expect(inked > 0).to_equal(true)
+        expect(surface_mismatches(px, want)).to_equal(0)
         if font_bytes_forced():
             expect(mode).to_equal("bytes")
             expect(packs > 0).to_equal(true)

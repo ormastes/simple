@@ -1,0 +1,112 @@
+"""
+Vulkan text must match the cpu_simd raster byte for byte on two lanes the
+typed-upload default (PR #13028) left unguarded.
+
+1. The typed font-atlas copy is PARKED and drained only by the frame flush.
+   A font batch that submits on its own (the oracle mode, or any VulkanBackend
+   without `enable_frame_batching`) used to sample an atlas that was never
+   copied, so glyphs went missing.
+2. The native readback refreshes only the frame's damage union when the host
+   mirror is valid. The font composite recorded no damage, so text drawn
+   outside the one hinted rect of a frame never reached the mirror.
+
+Both cases compare the whole surface against cpu_simd, with an odd width so a
+stride error cannot hide, and with two text colours so a uniform-colour
+readback cannot pass by accident.
+
+The device cases need a real Vulkan device and FAIL (never skip) when the
+engine falls back: a CPU lane would trivially match the CPU oracle.
+"""
+
+use std.spec.*
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+
+val W: i32 = 251
+val H: i32 = 201
+val WHITE = 0xFFFFFFFFu32
+
+fn draw_text_rows(e: Engine2D):
+    e.draw_text(4, 4, "Hamburgefonstiv", 0xFF000000u32, 16)
+    e.draw_text(7, 31, "Wq7 odd|width", 0xFF336699u32, 13)
+
+fn mismatches(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len():
+        return -1
+    var bad: i64 = 0
+    var i = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            bad = bad + 1
+        i = i + 1
+    bad
+
+fn inked(px: [u32]) -> i64:
+    var n: i64 = 0
+    for p in px:
+        if p != WHITE:
+            n = n + 1
+    n
+
+fn damage_frame(e: Engine2D) -> [u32]:
+    # Frame 1 seeds a valid host mirror; frame 2 has no clear, ONE hinted
+    # rect, and text drawn well outside that rect.
+    e.clear(WHITE)
+    e.draw_rect_filled(0, 0, 8, 8, 0xFFFF0000u32)
+    e.read_pixels()
+    e.present()
+    e.draw_rect_filled(100, 150, 4, 4, 0xFF0000FFu32)
+    e.draw_text(120, 160, "Damage", 0xFF000000u32, 16)
+    e.draw_text(121, 181, "hint", 0xFF993300u32, 13)
+    e.read_pixels()
+
+describe "vulkan text parity with cpu_simd":
+    it "control: a batched full frame of text matches":
+        var cpu = Engine2D.create_with_backend_fast(W, H, "cpu_simd")
+        cpu.clear(WHITE)
+        draw_text_rows(cpu)
+        val want = cpu.read_pixels()
+        cpu.shutdown()
+
+        var vk = Engine2D.create_with_backend_fast(W, H, "vulkan")
+        expect(vk.backend_name()).to_equal("vulkan")
+        vk.clear(WHITE)
+        draw_text_rows(vk)
+        val got = vk.read_pixels()
+        vk.shutdown()
+        expect(mismatches(got, want)).to_equal(0)
+
+    it "draws text when each font batch submits on its own (oracle mode)":
+        var cpu = Engine2D.create_with_backend_fast(W, H, "cpu_simd")
+        cpu.clear(WHITE)
+        draw_text_rows(cpu)
+        val want = cpu.read_pixels()
+        cpu.shutdown()
+        expect(inked(want) > 0).to_equal(true)
+
+        var vk = Engine2D.create_with_backend_fast(W, H, "vulkan")
+        expect(vk.backend_name()).to_equal("vulkan")
+        vk.set_vulkan_font_oracle_mode(true)
+        vk.clear(WHITE)
+        draw_text_rows(vk)
+        val got = vk.read_pixels()
+        vk.shutdown()
+        expect(mismatches(got, want)).to_equal(0)
+
+    it "keeps text drawn outside the frame's hinted damage rect":
+        var cpu = Engine2D.create_with_backend_fast(W, H, "cpu_simd")
+        val want = damage_frame(cpu)
+        cpu.shutdown()
+        expect(inked(want) > 64).to_equal(true)
+
+        var vk = Engine2D.create_with_backend_fast(W, H, "vulkan")
+        expect(vk.backend_name()).to_equal("vulkan")
+        val got = damage_frame(vk)
+        # The damage-scoped refresh must be the route that ran: a full
+        # refresh would re-read the text whatever the damage union said.
+        var damage_px: i64 = -1
+        if val Some(b) = vk.vulkan_backend:
+            damage_px = b.damage_rect_px
+        vk.shutdown()
+        expect(damage_px > 0).to_equal(true)
+        expect(damage_px * 2 < (W * H).to_i64()).to_equal(true)
+        expect(mismatches(got, want)).to_equal(0)
