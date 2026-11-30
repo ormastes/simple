@@ -612,6 +612,23 @@ The first scenario run had revealed rejection of the extended-length staging
 path. Its subsequent run reached activation and then failed its recursive
 receipt lookup. The updated manual uses an independently calculated slot and rooted reads.
 
+## SNPM package compatibility evidence
+
+The Windows native `snpm install`/`pack` entrypoint at `b931a4389f8` had
+SHA-256 `b35f87f4dced6f1ddae31830eaf642f2bd6cab2f3e8b49a0e4c8b7dccd09cf56`.
+`test/fixtures/pkg/verify_legacy_install.py --snpm-cli` verified canonical JSON
+and dry-run behavior, rejection of missing frozen locks and duplicate aliases,
+real Git source installation into `spl_modules/`, preservation of the legacy
+lock, refusal of an unbound unscoped selector, and signed offline activation.
+The same executable packed the declared payload. Python's independent tar
+reader verified the exact source inside the resulting gzip/tar archive.
+
+The native fixture invoked the focused entrypoint directly with `snpm` in its
+argument vector. Source dispatch routes those commands there. The full host CLI
+and the unrelated legacy `snpm` commands need separate execution evidence.
+The standalone release packager shares the canonical pack API and still
+requires execution qualification through its own entrypoint.
+
 ## Rollout and bounded verification
 
 1. Local controlled registry: real verified package install and pure algorithms.
