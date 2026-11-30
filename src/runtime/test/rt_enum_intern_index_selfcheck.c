@@ -11,9 +11,11 @@ int main(void) { puts("SKIP: rt_enum_intern_index_selfcheck is POSIX-only; no Wi
  * (gdb samples, leaf rt_enum_new).
  *
  * Checks:
- *   1. cost (the red case): with the table full, N boxes of never-seen
- *      payloads cost less than 6x the same N calloc + registry inserts they
- *      contain. The linear scan measured 12-13x here;
+ *   1. cost (the red case): with the table full, a box with a never-seen
+ *      payload visits a handful of index slots (counted through the
+ *      RT_ENUM_INTERN_PROBE_COUNTER hook: at most 8 on average, at most 256
+ *      for any one). The linear scan compared all 4096 entries and took
+ *      12-13x the time of the allocations alone;
  *   2. the intern contract is unchanged: an equal scalar payload returns the
  *      same object, different keys (payload, discriminant, enum id) do not;
  *   3. keys first seen after the table is full are not interned, keys seen
@@ -26,6 +28,7 @@ int main(void) { puts("SKIP: rt_enum_intern_index_selfcheck is POSIX-only; no Wi
  *   clang -std=gnu11 -O1 -o /tmp/rteii src/runtime/test/rt_enum_intern_index_selfcheck.c \
  *       -lm -lpthread -Wl,--unresolved-symbols=ignore-all && /tmp/rteii
  */
+#define RT_ENUM_INTERN_PROBE_COUNTER 1
 #include "../runtime_native.c"
 #include <pthread.h>
 #include <stdio.h>
@@ -131,26 +134,32 @@ static void check_full_table(int64_t early) {
 }
 
 static void check_cost_when_full(void) {
-    /* Reference: the allocation + registration every non-interned box does. */
-    double best_ref = 1e30, best_new = 1e30;
-    for (int round = 0; round < 3; round++) {
-        double t0 = now_ms();
-        for (int i = 0; i < COST_COUNT; i++) {
-            RtCoreEnum* e = (RtCoreEnum*)calloc(1, sizeof(RtCoreEnum));
-            if (!e || !rt_core_register_immortal_ptr(e)) abort();
-        }
-        double t1 = now_ms();
-        for (int i = 0; i < COST_COUNT; i++) {
-            int64_t payload = tagged_int((int64_t)round * COST_COUNT + i + 1);
-            if (!key_is(rt_enum_new(COST_ENUM_ID, 0, payload), COST_ENUM_ID, 0, payload)) abort();
-        }
-        double t2 = now_ms();
-        if (t1 - t0 < best_ref) best_ref = t1 - t0;
-        if (t2 - t1 < best_new) best_new = t2 - t1;
+    /* Deterministic: count index slots visited (RT_ENUM_INTERN_PROBE_COUNTER
+     * hook), not time. The table is full here, so a linear scan would compare
+     * RT_ENUM_INTERN_MAX entries per fresh payload. */
+    uint64_t total = 0, worst = 0;
+    double t0 = now_ms();
+    for (int i = 0; i < COST_COUNT; i++) {
+        int64_t payload = tagged_int((int64_t)i + 1);
+        uint64_t before = atomic_load(&enum_intern_probe_count);
+        int64_t v = rt_enum_new(COST_ENUM_ID, 0, payload);
+        uint64_t probes = atomic_load(&enum_intern_probe_count) - before;
+        if (!key_is(v, COST_ENUM_ID, 0, payload)) abort();
+        total += probes;
+        if (probes > worst) worst = probes;
     }
-    printf("full table: %d fresh boxes %.1f ms, same allocations alone %.1f ms (%.1fx)\n",
-        COST_COUNT, best_new, best_ref, best_new / best_ref);
-    check(best_new < best_ref * 6.0, "a fresh payload does not scan the intern table");
+    double elapsed = now_ms() - t0;
+    printf("full table: %d fresh boxes visited %llu index slots (%.2f each, worst %llu) in %.1f ms\n",
+        COST_COUNT, (unsigned long long)total, (double)total / COST_COUNT,
+        (unsigned long long)worst, elapsed);
+    check(total >= COST_COUNT, "the probe counter is wired into the lookup");
+    check(total <= (uint64_t)COST_COUNT * 8, "a fresh payload visits a handful of index slots on average");
+    check(worst <= RT_ENUM_INTERN_MAX / 16, "no fresh payload walks a long run of the index");
+    /* A hit is bounded the same way. */
+    uint64_t before = atomic_load(&enum_intern_probe_count);
+    for (int i = 0; i < RT_ENUM_INTERN_MAX; i++) rt_enum_new(FILL_ENUM_ID, 0, tagged_int(i + 1));
+    uint64_t hit_probes = atomic_load(&enum_intern_probe_count) - before;
+    check(hit_probes <= (uint64_t)RT_ENUM_INTERN_MAX * 8, "an interned payload is found in a handful of slots");
 }
 
 int main(void) {
