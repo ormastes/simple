@@ -147,7 +147,11 @@ the requested role, profile and phase, filters incompatible hosts, prefers the
 host's highest available CPU baseline, and rejects a tie. Staging consumes the
 selected release identity, variant, SHA-256 and byte length together. The rc.71
 selection probe passed selection and wrong-length refusal before hashing.
-Authenticating and decoding registry metadata into release records remains open.
+The release sidecar decoder now binds the expected package identity and the
+sidecar's exact length and SHA-256, then supplies typed artifact records to
+selection. The rc.71 probe passed length and digest preflight, identity and
+type refusal, and selection from decoded fields. Valid-byte digest/SDN round
+trip, snapshot authentication, and dependency decoding remain open.
 
 The writer now generates `metadata/integrity.sdn` from the payload, and staging
 requires the exact same member set and per-file SHA-256 digests before writing

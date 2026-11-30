@@ -152,6 +152,15 @@ qualification); signed mutable same-byte locations; append-only moderation.
 Official release variant sets freeze at admission; later platform additions need
 explicit supplemental admission or a new release, never digest replacement.
 
+The artifact projection of `simple-registry-release/1` contains a `package`
+mapping with `registry`, `name`, `version`, and `kind`, and an `artifacts` list.
+Each entry carries `sha256`, byte `length`, and the same `artifact`, `platform`,
+and `compatibility` groups used by the archive descriptor. The client checks the
+sidecar's exact byte length and SHA-256 against the trusted snapshot reference
+before decoding. The first reader caps metadata at 1 MiB and 256 artifacts.
+Dependency, provenance, and location handling remain separate consumers of
+release and registry records.
+
 Public read resources are bounded HTTPS GETs: small descriptor, authenticated
 trust/snapshot, sparse version shards, complete dependency/target sidecars,
 revisioned expiring policy, optional non-authoritative search, immutable artifacts.
