@@ -353,7 +353,7 @@ are test oracles only. Filename/source-string/helper existence is insufficient.
 | META-01 | Metadata-only resolution; admission rejects malformed/incomplete/contradictory sidecars | Pending |
 | SOLVE-01 | Correct transitive conflicts/cycles/prereleases/ranges/yanks/sources/target-conditioned graph | Pending |
 | SOLVE-02 | Metadata response ordering cannot change version selection | Pending |
-| PACK-01 | Independent standard tar/gzip reads Simple output; Simple reads independently generated admitted USTAR/PAX/gzip profile | Partial. Independent tar reader confirmed exact Simple output. Independent gzip stream decode and PAX qualification remain. |
+| PACK-01 | Independent standard tar/gzip reads Simple output; Simple reads independently generated admitted USTAR/PAX/gzip profile | Partial. Independent tar reader confirmed exact Simple output. Windows native fixed and independent dynamic gzip streaming passed. Optional gzip header and PAX qualification remain. |
 | PACK-02 | All-byte binary, Unicode/long paths, empties, modes and admitted links roundtrip | Partial. Binary and Windows long-path fixture evidence. Admitted links and full platform coverage remain. |
 | PACK-03 | Identical declared input/packer/settings emits identical archive bytes | Pending |
 | PACK-04 | Truncation/header/overflow/bomb/path/link/Windows collisions refuse before activation | Pending |
@@ -670,6 +670,20 @@ The validation preserved the input files and their write times.
 `test/fixtures/pkg/verify_windows_package_cli.py` records the fixture cases.
 This Windows result covers `pkg publish --dry-run`; the compatibility publish
 commands and POSIX view runtime remain separate qualification targets.
+
+## Native streamed gzip and USTAR evidence
+
+The Windows LLVM/MSVC diagnostic built the package stream composition and
+`9fa78a93573` dynamic decoder. Its executable SHA-256 was `6eb053a21e3ebc16504cadc91a9d01bb4de1623e42cc26c893d3f90bbf603665`.
+Using 11-byte input fragments, the native reader decoded both a canonical
+Simple-packed fixed-Huffman `.spk` and independent zlib dynamic-Huffman gzip
+carrying the same USTAR stream. Both reproduced all 40,017 publisher bytes
+and reported the expected three entries. Removing three bytes from the
+independent gzip footer caused a nonzero refusal before completion.
+
+The retained spool and filesystem activation were outside this codec fixture.
+Optional gzip headers, wider DEFLATE profile coverage, large-package staging,
+and repeatable throughput/memory measurements remain separate gates.
 
 ## Rollout and bounded verification
 
