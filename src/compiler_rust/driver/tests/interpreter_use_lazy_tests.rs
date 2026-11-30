@@ -579,3 +579,41 @@ fn lazy_callee_first_call_evaluates_a_side_effecting_argument_once() {
     // calls == 1 and got == 6.
     assert_eq!(run_interpreted(&entry), Ok(106));
 }
+
+/// A package `__init__.spl` load preloads its siblings with strict lazy init
+/// suspended. A sibling that already failed earlier is refused there; that
+/// refusal must not count as a failure event for the importer, so a use-list
+/// or resolution error on the same `__init__` load stays lenient, as on the
+/// eager lane.
+#[test]
+fn init_preload_of_failed_sibling_keeps_importer_lenient() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = dir.path().join("pkg_lc");
+    fs::create_dir(&pkg).unwrap();
+    write(&pkg, "__init__.spl", "export bad_fn, ghost_zz\n");
+    write(&pkg, "bad.spl", "pub fn bad_fn() -> i64:\n    1\npub fn ghost_zz() -> i64:\n    5\npub val BAD_X = undefined_sib_zz()\n");
+    write(&pkg, "ok.spl", "pub fn ok_fn() -> i64:\n    2\n");
+    write(
+        dir.path(),
+        "lm_i.spl",
+        "use pkg_lc.ghost_zz\n\npub fn ifn() -> i64:\n    3\n",
+    );
+    let spec = write(
+        dir.path(),
+        "init_preload_spec.spl",
+        &spec_source(&[
+            "use std.spec.*",
+            "use lazy pkg_lc.bad.{bad_fn}",
+            "use lazy lm_i.{ifn}",
+            "",
+            "describe \"init preload\":",
+            "    it \"sibling fails first\":",
+            "        expect(bad_fn()).to_equal(1)",
+            "    it \"importer stays lenient\":",
+            "        expect(ifn()).to_equal(3)",
+        ]),
+    );
+    let out = run_spec(&spec);
+    assert!(out.contains("2 examples, 1 failure"), "only the broken sibling fails; got {out}");
+    assert!(out.contains("undefined_sib_zz"), "sibling error reported; got {out}");
+}

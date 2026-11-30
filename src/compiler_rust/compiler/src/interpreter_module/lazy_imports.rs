@@ -419,7 +419,9 @@ pub(crate) fn lazy_init_enter_module(module_path: Option<&Path>) -> Result<(), C
     let key = crate::interpreter::normalize_path_key(path);
     match FAILED_MODULES.with(|failed| failed.borrow().get(&key).map(replay_error)) {
         Some(err) => {
-            bump_failure_events();
+            if lazy_init_strict() {
+                bump_failure_events();
+            }
             Err(err)
         }
         None => Ok(()),
