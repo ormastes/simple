@@ -1,6 +1,6 @@
 # CUDA GUI content (cuda, cuda_vulkan) renders 7764 px off the software oracle while reporting success (2026-11-30)
 
-**Status:** open. Pre-existing on `origin/release/1.0.0` (`ab7ac9103ea`). Found by lane
+**Status:** OPEN (P1). Pre-existing on `origin/release/1.0.0` (`ab7ac9103ea`). Found by lane
 `work/gpu-w5-guiperf-20261130` while it added the GUI perf ratchet. Not caused by the
 retained per-window engine: the one-shot producer shows the same count.
 

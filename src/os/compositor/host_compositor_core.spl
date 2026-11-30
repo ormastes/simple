@@ -2188,9 +2188,9 @@ class HostCompositor:
     # pending provider attempt stays retained; Engine2D/runtime teardown owns
     # recovery and this method never fabricates a release receipt.
     me close_gpu_surface() -> bool:
+        self.release_gui_content_engines()
         if self.frame_ack_pending:
             return false
-        self.release_gui_content_engines()
         self.gpu_surface_owner.close()
 
     me release_gui_content_engines():
@@ -2200,7 +2200,10 @@ class HostCompositor:
     me prepare_gpu_surface_replacement() -> bool:
         if self.frame_ack_pending:
             return false
-        self.gpu_surface_owner.prepare_provider_replacement()
+        if not self.gpu_surface_owner.prepare_provider_replacement():
+            return false
+        self.release_gui_content_engines()
+        true
 
     me _capture_external_web_frame_ack(frames: [WmContentFrame]) -> bool:
         """Capture the exact owned external revisions read by this attempt."""
@@ -3268,8 +3271,12 @@ class HostCompositor:
         # host_compositor_left_button_at runs focus/destroy on a byval copy
         # of `self` (see class doc above re: stage3 free-function-by-value
         # codegen), so any damage it marked internally lives on that copy's
-        # `dirty` and is never copied back here. Recompute the diff fresh
-        # against the true receiver instead of trying to propagate it.
+        # `dirty` and is never copied back here, while `out.destroy_window`
+        # already shut down and dropped the closed window's retained GPU
+        # engine on `out.gui_content_engines`. Sync `gui_content_engines` back
+        # before recomputing geometry damage so `release()` never calls
+        # `Engine2D.shutdown()` a second time on a stale copy.
+        self.gui_content_engines = out.gui_content_engines
         self._mark_geometry_damage(prior_windows)
 
     me take_pending_taskbar_launch_app_id() -> text:
