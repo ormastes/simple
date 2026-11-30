@@ -25,6 +25,21 @@ fn run_js(source: text) -> text:
                 Err(error): "ERR: {error.message}"
         Err(error): "PARSE-ERR: {error.message}"
 
+# Run `source`, then every due timer, and return global `r` as text.
+fn run_js_with_timers(source: text) -> text:
+    val logger = JsLogger.new("js-parser-catch-spec", LogLevel.Error)
+    match JsParser.new(source, logger).parse_program():
+        Ok(statements):
+            var interpreter = JsInterpreter.new(logger)
+            match interpreter.execute(statements):
+                Ok(_):
+                    val ran = interpreter.drain_due_timers(1000000000)
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): "{ran}:{js_to_string(v)}"
+                        None: "{ran}:<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
 describe "JS parser and exception paths":
     it "declares every declarator of var, let and const":
         expect(run_js(r"var a = 0, b = 5; var r = a + ',' + b;")).to_equal("0,5")
@@ -48,6 +63,10 @@ describe "JS parser and exception paths":
         val deep = "var r = " + repeat_text("[", 500) + repeat_text("]", 500) + ";"
         expect(run_js(deep)).to_start_with("PARSE-ERR: SyntaxError")
         expect(run_js(r"var r = String([[[[[1]]]]][0][0][0][0][0]);")).to_equal("1")
+
+    it "starts each timer callback with no throw pending from the previous one":
+        val src = r"var r = 'unset'; setTimeout(function(){ throw 'x' }, 0); setTimeout(function(){ r = [1,2].map(function(v){ return v*2 }).join() }, 0);"
+        expect(run_js_with_timers(src)).to_equal("2:2,4")
 
 fn repeat_text(s: text, n: i64) -> text:
     var out = ""
