@@ -22,6 +22,7 @@ On failure the census line names every op that ran on the host mirror
 use std.spec.{describe, it, expect}
 use std.spec.step
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend.{RenderBackend}
 use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized}
 use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
     simple_web_layout_render_html_readback_engine2d_result_with_images,
@@ -30,6 +31,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
 use std.io_runtime.{file_read}
 use std.gpu.engine2d.backend_cuda.{CudaBackend}
 use std.gpu.engine2d.backend_cuda_ext
+use std.gpu.engine2d.backend_software.{SoftwareBackend}
 use app.html_layout_compare.main.{compare_default_resources}
 
 fn count_mismatches(a: [u32], b: [u32]) -> i64:
@@ -61,6 +63,25 @@ fn check_cuda_page(page: text):
         expect(cu.readback.source).to_equal("device_readback")
         expect(mism).to_equal(0)
         frame = frame + 1
+
+fn make_patch(w: i32, h: i32) -> [u32]:
+    var px: [u32] = []
+    var i = 0
+    while i < w * h:
+        px.push(0xFF000000u32 | ((((i * 37) % 256) as u32) << 16) | ((((i * 11) % 256) as u32) << 8) | 0x40u32)
+        i = i + 1
+    px
+
+fn clipped_route_scene(mut b: RenderBackend, patch: [u32]):
+    b.clear(0xFF101824u32)
+    b.draw_rect_filled(2, 2, 40, 30, 0xFF3B82F6u32)
+    b.set_clip(6, 5, 44, 40)
+    b.draw_gradient_rect(0, 0, 64, 48, 0xC0F59E0Bu32, 0x8022D3EEu32)
+    b.draw_text(4, 10, "Clip", 0xFFFFFFFFu32, 8)
+    b.draw_text(4, 24, "Half", 0x80EC4899u32, 8)
+    b.draw_image(30, 30, 16, 16, patch)
+    b.clear_clip()
+    b.draw_rect_filled(50, 50, 10, 10, 0xFF10B981u32)
 
 describe "Simple Web CUDA lane device rendering":
     it "renders v02 on the CUDA device bit-exact with the software oracle":
@@ -107,4 +128,26 @@ describe "Simple Web CUDA lane device rendering":
         cuda.clear(0xFF000000u32)
         cuda.clear_clip()
         expect(cuda.read_pixels_with_source().source).to_equal("cpu_fallback")
+        cuda.shutdown()
+
+    it "matches SoftwareBackend on the clipped gradient, text and image routes":
+        # @req REQ-WEB-OFFLOAD-002
+        if not backend_probe_initialized(Engine2D.probe_backend_viable("cuda")):
+            print "[cuda-web] cuda: not exercised (probe not initialized)"
+            return
+        val patch = make_patch(16, 16)
+        var sw = SoftwareBackend.create()
+        expect(sw.init(64, 64)).to_equal(true)
+        clipped_route_scene(sw, patch)
+        sw.draw_ellipse(32, 32, 10, 6, 0xFFFACC15u32)
+        val oracle = sw.read_pixels()
+        var cuda = CudaBackend.create()
+        expect(cuda.init(64, 64)).to_equal(true)
+        step("Clipped routes run on the device; a host op afterwards downloads the device frame")
+        clipped_route_scene(cuda, patch)
+        expect(cuda.cpu_fallback_ops).to_equal("draw_text+clip")
+        cuda.draw_ellipse(32, 32, 10, 6, 0xFFFACC15u32)
+        val got = cuda.read_pixels_with_source()
+        print "[cuda-web] clipped-routes source={got.source} ops=[{cuda.cpu_fallback_ops}] mismatches={count_mismatches(got.pixels, oracle)}"
+        expect(count_mismatches(got.pixels, oracle)).to_equal(0)
         cuda.shutdown()
