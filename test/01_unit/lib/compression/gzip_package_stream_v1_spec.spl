@@ -1,7 +1,8 @@
-# AUTHORED_UNRUN: this increment does not replace the buffered general decoder.
+# AUTHORED_UNRUN: dynamic/stored/fixed stream decoding; optional headers remain separate.
 use std.spec.{describe, it, expect}
 use std.nogc_sync_mut.compression.gzip.package_stream_v1.{GzipPackageStreamV1, GzipStreamStepV1, GzipStreamErrorV1}
 use std.common.compress.gzip.{gzip_compress}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
 
 # Independent RFC1952 fixture: fixed DEFLATE "abc", CRC352441c2, ISIZE3.
 fn _gzip_abc_wire() -> [u8]:
@@ -63,9 +64,6 @@ describe "bounded incremental package gzip profile":
         expect(_stream_fixture(trailing, 3, 2).unwrap_err()).to_equal(GzipStreamErrorV1.TrailingBytes)
 
     it "refuses unsupported profiles explicitly and enforces input backpressure without losing state":
-        var dynamic = _gzip_abc_wire()
-        dynamic[10] = 5u8
-        expect(_stream_fixture(dynamic, 3, 2).unwrap_err()).to_equal(GzipStreamErrorV1.UnsupportedProfile)
         var optional = _gzip_abc_wire()
         optional[3] = 8u8
         expect(_stream_fixture(optional, 3, 2).unwrap_err()).to_equal(GzipStreamErrorV1.UnsupportedProfile)
@@ -74,3 +72,19 @@ describe "bounded incremental package gzip profile":
         for index in 0..8193: oversized.push(0u8)
         expect(reader.feed(oversized).unwrap_err()).to_equal(GzipStreamErrorV1.InputBackpressure)
         expect(reader.input_total).to_equal(0)
+
+    it "decodes an independent zlib dynamic vector across every single-byte input boundary":
+        # zlib 1.3.1 gzip level6, repeated ASCII sentence, BTYPE2.
+        val wire = [31u8,139u8,8u8,0u8,0u8,0u8,0u8,0u8,0u8,10u8,237u8,202u8,203u8,17u8,130u8,48u8,20u8,0u8,192u8,187u8,85u8,188u8,10u8,172u8,38u8,13u8,160u8,6u8,84u8,208u8,72u8,0u8,63u8,84u8,15u8,109u8,56u8,179u8,231u8,221u8,116u8,205u8,49u8,46u8,183u8,115u8,31u8,167u8,90u8,62u8,207u8,104u8,203u8,55u8,238u8,203u8,227u8,53u8,69u8,121u8,231u8,26u8,243u8,206u8,67u8,179u8,254u8,226u8,82u8,186u8,227u8,33u8,201u8,178u8,44u8,203u8,178u8,44u8,203u8,178u8,44u8,203u8,178u8,44u8,203u8,178u8,44u8,203u8,178u8,44u8,203u8,178u8,44u8,203u8,178u8,44u8,203u8,242u8,127u8,230u8,13u8,4u8,198u8,89u8,24u8,40u8,35u8,0u8,0u8]
+        val expected = "The quick brown fox jumps over the lazy dog.\n".repeat(200)
+        expect(_stream_fixture(wire, 9000, 31).unwrap()).to_equal(text_to_bytes_linear(expected))
+
+    it "distinguishes truncated dynamic headers from invalid alphabet counts":
+        val short = [31u8,139u8,8u8,0u8,0u8,0u8,0u8,0u8,0u8,3u8,5u8]
+        expect(_stream_fixture(short, 100, 4).unwrap_err()).to_equal(GzipStreamErrorV1.Truncated)
+        # HLIT31 is reserved (288 literal symbols); no alphabet can repair it.
+        var invalid = short
+        invalid[10] = 253u8
+        invalid.push(0u8)
+        invalid.push(0u8)
+        expect(_stream_fixture(invalid, 100, 4).unwrap_err()).to_equal(GzipStreamErrorV1.MalformedDeflate)

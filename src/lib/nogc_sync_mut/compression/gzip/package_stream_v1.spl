@@ -1,6 +1,7 @@
 # Incremental RFC1952 single-member package profile: FLG=0 and RFC1951
-# stored/fixed blocks. Dynamic blocks/optional headers fail explicitly.
+# stored/fixed/dynamic blocks. Optional headers still fail explicitly.
 # Delivered bytes remain untrusted until Finished validates CRC/ISIZE and EOF.
+use std.nogc_sync_mut.compression.gzip.package_dynamic_v1.{GzipDynamicParseV1, GzipDynamicTablesV1, gzip_stream_dynamic_tables_v1, gzip_stream_huffman_symbol_v1}
 use std.nogc_sync_mut.compression.gzip.inflate.{_bits, _peek, _fixed_tables}
 use std.nogc_sync_mut.compression.gzip.header.{gzip_header_parse_at_bytes, gzip_footer_parse_bytes}
 use std.common.crypto.crc32.{crc32_init, crc32_update_portable, crc32_finalize}
@@ -31,6 +32,7 @@ pub enum GzipStreamErrorV1:
 pub enum GzipStreamPhaseV1:
     Header
     Block
+    DynamicTables
     StoredLength
     StoredBody
     Fixed
@@ -61,6 +63,7 @@ pub class GzipPackageStreamV1:
     var crc: u32
     fixed_literals: [i64]
     fixed_distances: [i64]
+    var dynamic: GzipDynamicTablesV1?
     var phase: GzipStreamPhaseV1
     var final_block: bool
     var remaining: i64
@@ -77,7 +80,7 @@ pub class GzipPackageStreamV1:
         Ok(GzipPackageStreamV1(max_output: max_output, input: [], bp: 0, input_total: 0,
             output_total: 0, history: history, history_at: 0, crc: crc32_init(),
             fixed_literals: tables[0].fast, fixed_distances: tables[1].fast,
-            phase: GzipStreamPhaseV1.Header, final_block: false, remaining: 0, distance: 0,
+            dynamic: None, phase: GzipStreamPhaseV1.Header, final_block: false, remaining: 0, distance: 0,
             eof: false, failure: None))
 
     me compact():
@@ -158,14 +161,23 @@ pub class GzipPackageStreamV1:
                 case GzipStreamPhaseV1.Block:
                     if total - self.bp < 3: return self.need(output)
                     val kind = _bits(self.input, self.bp + 1, 2)
+                    self.dynamic = None
                     self.final_block = _bits(self.input, self.bp, 1) == 1
                     self.bp = self.bp + 3
                     if kind == 0:
                         self.bp = ((self.bp + 7) >> 3) << 3
                         self.phase = GzipStreamPhaseV1.StoredLength
                     elif kind == 1: self.phase = GzipStreamPhaseV1.Fixed
-                    elif kind == 2: return self.fail(GzipStreamErrorV1.UnsupportedProfile)
+                    elif kind == 2: self.phase = GzipStreamPhaseV1.DynamicTables
                     else: return self.fail(GzipStreamErrorV1.MalformedDeflate)
+                case GzipStreamPhaseV1.DynamicTables:
+                    match gzip_stream_dynamic_tables_v1(self.input, self.bp):
+                        case GzipDynamicParseV1.NeedInput: return self.need(output)
+                        case GzipDynamicParseV1.Malformed: return self.fail(GzipStreamErrorV1.MalformedDeflate)
+                        case GzipDynamicParseV1.Ready(tables):
+                            self.dynamic = Some(tables)
+                            self.bp = tables.end
+                            self.phase = GzipStreamPhaseV1.Fixed
                 case GzipStreamPhaseV1.StoredLength:
                     if total - self.bp < 32: return self.need(output)
                     val length = _bits(self.input, self.bp, 16)
@@ -187,10 +199,20 @@ pub class GzipPackageStreamV1:
                     output.push(byte)
                 case GzipStreamPhaseV1.Fixed:
                     if self.bp >= total: return self.need(output)
-                    val packed = self.fixed_literals[_peek(self.input, self.bp, 9)]
-                    val width = packed & 15
-                    if total - self.bp < width: return self.need(output)
-                    val symbol = packed >> 4
+                    var width = 0
+                    var symbol = 0
+                    match self.dynamic:
+                        case Some(tables):
+                            val answer = gzip_stream_huffman_symbol_v1(self.input, self.bp, tables.literal)
+                            if answer.symbol == -2: return self.need(output)
+                            if answer.symbol < 0: return self.fail(GzipStreamErrorV1.MalformedDeflate)
+                            width = answer.end - self.bp
+                            symbol = answer.symbol
+                        case None:
+                            val packed = self.fixed_literals[_peek(self.input, self.bp, 9)]
+                            width = packed & 15
+                            if total - self.bp < width: return self.need(output)
+                            symbol = packed >> 4
                     if symbol < 256:
                         if self.output_total >= self.max_output: return self.fail(GzipStreamErrorV1.ExpandedLimit)
                         self.bp = self.bp + width
@@ -203,12 +225,22 @@ pub class GzipPackageStreamV1:
                     else:
                         val index = symbol - 257
                         var next = self.bp + width
-                        if total - next < GZIP_STREAM_LENGTH_EXTRAS[index] + 5: return self.need(output)
+                        if total - next < GZIP_STREAM_LENGTH_EXTRAS[index]: return self.need(output)
                         val length = GZIP_STREAM_LENGTH_BASES[index] + _bits(self.input, next, GZIP_STREAM_LENGTH_EXTRAS[index])
                         next = next + GZIP_STREAM_LENGTH_EXTRAS[index]
-                        val distance_code = self.fixed_distances[_peek(self.input, next, 9)] >> 4
+                        var distance_code = 0
+                        match self.dynamic:
+                            case Some(tables):
+                                val answer = gzip_stream_huffman_symbol_v1(self.input, next, tables.distance)
+                                if answer.symbol == -2: return self.need(output)
+                                if answer.symbol < 0: return self.fail(GzipStreamErrorV1.MalformedDeflate)
+                                distance_code = answer.symbol
+                                next = answer.end
+                            case None:
+                                if total - next < 5: return self.need(output)
+                                distance_code = self.fixed_distances[_peek(self.input, next, 9)] >> 4
+                                next = next + 5
                         if distance_code > 29: return self.fail(GzipStreamErrorV1.MalformedDeflate)
-                        next = next + 5
                         if total - next < GZIP_STREAM_DISTANCE_EXTRAS[distance_code]: return self.need(output)
                         val distance = GZIP_STREAM_DISTANCE_BASES[distance_code] + _bits(self.input, next, GZIP_STREAM_DISTANCE_EXTRAS[distance_code])
                         if distance > self.output_total or distance > 32768: return self.fail(GzipStreamErrorV1.MalformedDeflate)
