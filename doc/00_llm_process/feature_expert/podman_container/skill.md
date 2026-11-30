@@ -98,7 +98,10 @@ records what it shares with that path.
   the record's `run.sh`, which keeps the client's exit status: the container is
   `--rm`, so nothing else can say how it ended. Pinned by
   `test/01_unit/app/llm_caret/cs_container_podman_record_spec.spl` (fake `podman`
-  on `PATH`). Relaunch of a `podman` record is refused.
+  on `PATH`). Relaunch of a `podman` record is refused. Removing a record reaps
+  the engine container by the RECORDED instance label first (a later cs process
+  has no in-memory launch list), refuses a container of another instance, and
+  deletes an owned worktree only at `<store>/worktrees/<agent>`.
 - **Never point the engine client's `TMPDIR` at a deep directory.** conmon binds
   the container's tty socket under `TMPDIR`; past the 108-byte socket path limit
   `podman run --tty` exits 126 with `runc create failed: dial unix

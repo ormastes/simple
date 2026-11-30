@@ -25,7 +25,7 @@ use std.nogc_sync_mut.container_session.macos_seatbelt_session_v1.{MacosSeatbelt
 use app.orchestrator.caret_session_protocol_v1.{orchestrator_caret_join_path_for_v1}
 use app.llm_caret.cs_container.{CsContainerRequest, cs_container_owner,
     cs_container_name, cs_container_rw_refusal, cs_container_normal_path,
-    cs_container_reap}
+    cs_container_reap_recorded}
 use app.llm_caret.pane_backend.{posix_quote_arg, posix_command_line,
     windows_batch_quote_arg, windows_batch_spawn_command_line}
 use std.common.sdn.strict_v1.sdn_parse_strict_v1
@@ -467,12 +467,29 @@ fn _prune_empty_store_dirs_v1(session: text):
         if dir_exists(sub) and dir_list(sub).len() == 0:
             val _rm = dir_remove(sub, false)
 
-fn _cs_container_remove_record_v1(rec: CsContainerSessionRecordV1) -> (bool, text):
+# "" when the record's owned worktree is the one this session's store issues
+# (`<store>/worktrees/<agent>`, symlink-free), else why it is not. A record is
+# a file on disk: the path written in it must never choose what gets deleted.
+fn _cs_owned_worktree_refusal_v1(session: text, rec: CsContainerSessionRecordV1) -> text:
+    if not rec.worktree_owned or rec.worktree_path == "":
+        return ""
+    val expected = cs_container_session_store_root_v1(session) + "/worktrees/" + rec.agent_id
+    if rec.worktree_path != expected:
+        return "refusing to remove worktree outside the session store: " + rec.worktree_path
+    if dir_exists(expected) and cs_host_canonical_path_v1(expected) != expected:
+        return "refusing to remove worktree outside the session store: " + expected + " is not canonical"
+    ""
+
+fn _cs_container_remove_record_v1(session: text, rec: CsContainerSessionRecordV1) -> (bool, text):
+    val wt_refusal = _cs_owned_worktree_refusal_v1(session, rec)
+    if wt_refusal != "":
+        return (false, wt_refusal)
     if rec.state == "running" and rec.pane_id == "" and rec.pid > 0 and process_is_running(rec.pid):
         val _k = process_kill(rec.pid)
-    # The engine container goes before the worktree it mounts read-write.
+    # The engine container goes before the worktree it mounts read-write, and
+    # by the recorded instance: this process may not be the one that launched it.
     if rec.backend == "podman":
-        val reap_error = cs_container_reap(rec.session, rec.agent_id)
+        val reap_error = cs_container_reap_recorded(session, rec.agent_id, rec.instance)
         if reap_error != "":
             return (false, "container " + rec.name + " NOT removed: " + reap_error)
     if rec.worktree_owned and rec.worktree_path != "":
@@ -497,7 +514,7 @@ pub fn cs_container_close_record_v1(session: text, key: text, live_pane_ids: [te
             if rec.state == "crashed" and not force_reap:
                 return (false, "container " + rec.name + " crashed (exit " + rec.exit_code.to_text() +
                     "): preserved worktree " + rec.worktree_path + " and state for /relaunch")
-            val result = _cs_container_remove_record_v1(rec)
+            val result = _cs_container_remove_record_v1(session, rec)
             _prune_empty_store_dirs_v1(session)
             return result
     (true, "")
@@ -533,7 +550,7 @@ pub fn cs_container_cleanup_old_v1(session: text, live_pane_ids: [text],
             continue
         eligible.push(rec.agent_id)
         if apply_changes:
-            val (ok, reason) = _cs_container_remove_record_v1(rec)
+            val (ok, reason) = _cs_container_remove_record_v1(session, rec)
             if ok:
                 removed.push(rec.agent_id)
             else:
