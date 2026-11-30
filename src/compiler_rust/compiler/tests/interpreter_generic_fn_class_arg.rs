@@ -21,6 +21,8 @@ pub fn promote<T>(value: T) -> bool:\n    true\n\n\
 pub fn promote_mut<T>(mut value: T) -> bool:\n    true\n\n\
 pub fn bump_generic<T>(mut value: T) -> bool:\n    value.n = value.n + 10\n    true\n\n\
 pub fn take_pair<T>(value: T, n: i64) -> i64:\n    n\n\n\
+pub fn gen_box<T>(v: Option<T>) -> i64:\n    5\n\n\
+pub fn count_all<T>(xs: [T]) -> i64:\n    xs.len()\n\n\
 pub class Other:\n    k: i64\n\n\
 pub fn kind<T>(value: T) -> i64:\n    1\n\n\
 pub fn kind(o: Other) -> i64:\n    2\n";
@@ -91,6 +93,24 @@ fn generic_overload_beside_a_concrete_class_overload_accepts_other_classes() {
         "a type parameter must not reject a class argument: {result:?}"
     );
     assert_eq!(result, Ok(2));
+}
+
+#[test]
+fn imported_generic_option_param_accepts_a_class_instance() {
+    // `Option<T>` reaches the class compare as `Type::Generic { name: "Option" }`;
+    // the type parameter inside it must still make the position non-provable.
+    let main = format!(
+        "use gen_lib.{{gen_box}}\n\n{BOX}fn main() -> i64:\n    gen_box(Box(n: 1))\n"
+    );
+    assert_eq!(run_program(&main), Ok(5));
+}
+
+#[test]
+fn imported_generic_array_param_accepts_a_class_array() {
+    let main = format!(
+        "use gen_lib.{{count_all}}\n\n{BOX}fn main() -> i64:\n    val xs = [Box(n: 1), Box(n: 2)]\n    count_all(xs)\n"
+    );
+    assert_eq!(run_program(&main), Ok(2));
 }
 
 #[test]
