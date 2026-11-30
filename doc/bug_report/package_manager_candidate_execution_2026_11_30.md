@@ -540,3 +540,23 @@ isolated an additional caller-boundary issue. The RC.71 producer lacks
 the newer bounded WinHTTP tagged-text entry, so the runtime wrapper
 now accepts both of the existing registered string carrier forms and
 reports the failed request-validation category through the client.
+
+The integrated retry built source `2a2a7b4ec4aea3952f1ec75904827c611c434ec1`
+with the same RC.71 Phase 4 producer and the C owner supplemental
+object. The executable SHA-256 was
+`2203d474a3c2c4aa3bc6b5c9a265bf8585d166fa5f03fd02c45db4d5d27e0197`.
+A loopback TCP peer observed a TLS ClientHello from `pkg install` and
+intentionally sent no TLS reply. The CLI exited 1 after 15.015 seconds
+with `http_windows_exchange_failed: HTTP request timed out`. The peer
+and client both terminated, and the fresh package store contained no
+active pointer. This exercises the production CLI, the SFFI caller
+boundary, and the request deadline during a pending TLS handshake.
+A successful certificate-verified HTTPS package installation remains
+unqualified.
+
+The independent harness and exact build log are under
+`D:/t/simple-pkg-preview-20261130/` as
+`fixture/verify_native_windows_deadline.py` and
+`native-pkg-async-carrier-2a2.log`. The
+[GitHub structural gates](https://github.com/ormastes/simple/actions/runs/46420549825/job/141854283609)
+passed on that source revision.
