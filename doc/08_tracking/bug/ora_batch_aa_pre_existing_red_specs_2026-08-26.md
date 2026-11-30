@@ -191,7 +191,7 @@ feature gap owned by the browser lane.
 Status stays **open**: many other rows remain, and most need lanes other than this one
 (macOS, board, QEMU, browser).
 
-## Update 2026-11-30 — lane p3-z3 (Windows): 2 more rows fixed, 10 rows now green, causes for the rest
+## Update 2026-11-30 — lane p3-z3 (Windows): 1 row fixed, 1 fix unverified, 1 unblocked to execution, 10 rows now green, causes for the rest
 
 Binary: `SIMPLE_LIB=<worktree>/src C:/dev/keep/seeds/simple-local-20261127l.exe test <spec> --mode=interpreter`
 (base `c307391b76f`, origin/release/1.0.0).
@@ -202,7 +202,7 @@ Binary: `SIMPLE_LIB=<worktree>/src C:/dev/keep/seeds/simple-local-20261127l.exe 
   `std.spec.{describe, it, expect_eq, expect_true}`, and neither helper exists in `std.spec`. The 59 calls now
   use the std matcher (`expect(X).to_equal(N)`, `expect(cond).to_equal(true)`). Every value and comparison is unchanged.
   Flip probe: setting `SYS_DEBUG_WRITE` to 61 turns the spec 9/11 (2 failed), so the assertions are live.
-- `test/03_system/app/compiler/feature/host_cpu_runtime_variants_spec.spl` (10/11): the red example ran
+- **Fix implemented, NOT verified:** `test/03_system/app/compiler/feature/host_cpu_runtime_variants_spec.spl` (10/11): the red example ran
   `cd <repo root> && cargo test -p simple-simd ...`. There is no `Cargo.toml` at the repo root (the workspace
   lives at `src/compiler_rust/`), so cargo exited **101**. Measured: `cargo test -p simple-simd --lib --offline`
   at the root gives `error: could not find Cargo.toml in C:\dev\lanes\p3-z3`, rc=101. `cargo pkgid -p simple-simd` in
