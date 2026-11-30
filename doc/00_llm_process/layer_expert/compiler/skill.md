@@ -171,7 +171,9 @@ a few seconds with two modules and `native-build --threads 1`.
 Record: `doc/08_tracking/bug/hir_lambda_param_hint_outlives_module_scope_2026-11-14.md`.
 
 ### Frontend node attribute layouts (2026-11-16)
-In `10.frontend/core/_AstExpr/nodes.spl`, `expr_attr_apply_config` accepts
+In `10.frontend/core/_AstExpr/expr_attr_switch.spl` (the switch owner since 2026-11-28;
+`nodes.spl` keeps the owner arrays and calls it through functions only),
+`expr_attr_apply_config` accepts
 `extra|s_val|op=<direct|column|array_index|sparse_hash>` and `layout=<aos|soa>`.
 Mode ints are fixed: 0 direct, 1 column, 2 sparse_hash, 3 array_index.
 `array_ptr` / `hash_ptr` are rejected, which resets everything to off.
@@ -208,3 +210,25 @@ ordinary functions. Build, update and read it only through
 - Source `@driver(...)` on a function does not reach HIR on the
   `parse_full_frontend` path (true before P8 too); tests attach drivers via
   `cold_with_driver_manifest_attr_v1`.
+
+### Config-selected compiler collections (2026-11-28, default OFF)
+A converted site keeps its builtin `Dict` field and gains an i64 handle field
+`<name>_alt` (-1 = not selected). Every use site tests the handle inline and runs
+the original Dict code when it is negative, so an unselected site costs one integer
+compare. A selected site opens an `AdaptiveMap` pinned to linear / hash / ordered in
+`00.common/data/collection_site_alt_v1.spl` once, at construction, and uses the typed
+functions there (`site_alt_<k>_<v>_{open,has,get,set,remove,clear,copy,len}_v1`).
+Point operations only: a site that iterates its Dict must not be converted, because
+the algorithms do not all keep insertion order. The selection itself (site id ->
+token) lives in `00.common/data/collection_site_select_v1.spl`, which imports no
+container code. `80.driver/driver_collection_policy_latch.spl` fills it from the SDN
+file named by `SIMPLE_COLLECTION_POLICY_SDN` (example:
+`config/data_policy/compiler_collections_v1.sdn`) through
+`collection_source_rules_v1` -> `resolved_collection_policy_for_site_v1` ->
+`collection_policy_decide_v1`; `CompilerDriver.create` calls it only when the
+variable is set. `SIMPLE_COLLECTION_POLICY_EXPLAIN=1` prints one line per site.
+A rule with `pin: false` is a hint and still selects when no pin exists.
+Sites so far: driver `native_parsed_classifications`,
+`native_parsed_objectless_proofs`; MIR `extern_fn_symbols`.
+On the seed interpreter `use lazy` does not defer a module load, so the alt and
+latch modules are parsed at start even when nothing is selected.
