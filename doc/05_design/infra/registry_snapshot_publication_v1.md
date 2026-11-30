@@ -1,7 +1,13 @@
 # Signed snapshot publication write planner
 
-Status: source-authored pure planner and focused SSpec, unrun. No signing,
+Status: pure planner with native Windows diagnostic evidence. No signing,
 private-seed access, provisioning, deployment or end-to-end install is claimed.
+
+The Windows diagnostic from `8f31d2a6f31` passed exact replay with no
+activation, same-generation conflict and rollback refusal, and rejection of
+tampered signatures and invalid approval scope. Its executable SHA-256 is
+`de27e1cd43775e91a0493a0441d2f7ef9916ac8a0a1d4306a65fafeecb6885b2`.
+This run used native assertions derived from the SSpec scenarios.
 
 `plan_package_snapshot_publication_v1(unsigned, signed, approval, current)`
 consumes the existing unsigned export and detached signer result, an independently

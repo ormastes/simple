@@ -64,6 +64,10 @@ lengths and SHA-256 without fetching anything. It reports byte integrity for
 listed members under the managed-store ownership model. Policy freshness,
 file modes and extra files are outside this check. Older receipts remain
 readable for activation and need a new generation for per-member proof.
+The Windows native regression verified a four-file package and a
+four-package graph. It rejected a same-size payload change in each case.
+Workspace verification also selected one locked dependency by name and
+reported its dirty Git view without rewriting the lock.
 
 ---
 
