@@ -136,6 +136,10 @@ The [group-count receipt](evidence/processing_optional_u32_group_count_cpu_2026-
 
 The [prepared group-count receipt](evidence/processing_prepared_u32_group_count_cpu_2026-11-30.sdn) confirms first-seen order and separate row and value counts through a CPU SOSIX ticket. A group-limit refusal leaves generation 1 available. The accepted three-group result accounts for 84 logical bytes and releases the slot.
 
+The [standalone physical CUDA binary64 rank receipt](evidence/cuda_binary64_rank_device_oracle_2026-11-30.sdn) exercises both actual device stages and the intervening host gather. Both the embedded PTX and retained SM121 cubin passed 680 cases, including 144 NoWork cases per image. The configured Simple ready path still needs its own ticket and receipt run.
+
+The [standalone Vulkan binary64 rank receipt](evidence/vulkan_binary64_rank_device_oracle_2026-11-30.sdn) records the same two-pass composition against an independent stable comparator. Both lavapipe and GB10 passed 25 actual ring submissions, including a device-capacity sort and refusal of an incomplete lower-stage permutation. Configured ticket and frontend qualification remain open.
+
 The [stable top-k receipt](evidence/processing_optional_u32_top_k_cpu_2026-11-30.sdn) checks exact sort prefixes for both key directions and missing placements. The U32 implementation uses `O(k)` scratch and a bounded heap. Equal keys preserve their input ordinal. Recognize `Sort` plus `Take` as a top-k candidate only when key equality, missing placement, stable ties, and an effect-free sort comparator match the original plan. Reject a rewrite across observable sort or projection work.
 
 The [prepared top-k receipt](evidence/processing_prepared_u32_top_k_cpu_2026-11-30.sdn) verifies the typed CPU SOSIX result and slot lifecycle. Three selected ordinals transfer 24 logical bytes. A zero-limit result reuses the released slot and transfers zero bytes.
@@ -211,6 +215,8 @@ Reuse the existing join program and its 13-word dispatch for Left and Right. Fla
 Semi and Anti retain the same rank layout and flag bits and use three existence phases under the same ticket. Each qualifying left row emits one stable left ordinal with the right field absent. Empty left is NoWork. A nonempty left with an empty right skips rank and still writes a device count. The [software Vulkan existence receipt](evidence/vulkan_existence_join_u32_software_ring_2026-11-30.sdn) covered 55 raw ring cases, including Inner and Outer regressions on the expanded program. Configured device qualification remains separate.
 
 The [strict CUDA Semi/Anti receipt](evidence/cuda_existence_join_u32_public_ready_gb10_2026-11-30.sdn) records stable left ordinals and exact pair and header accounting through one ready scope on GB10. The same fixture matches the CPU oracle for both missing-key policies, and a refused output cap preserves the next ticket generation.
+
+The [strict CUDA Full join receipt](evidence/cuda_full_join_u32_public_ready_gb10_2026-11-30.sdn) verifies stable matching and the unmatched-right suffix against the scalar reference, with exact device-origin and ticket evidence. The repeat used typed ordinal decoding for absent results.
 
 Full join uses the verified left-major prefix and a stable suffix of unmatched right ordinals. During the prefix scatter, mark each matched right ordinal in private U32 storage. Scan the unmatched marks in the right input's original order. Keep the exact prefix count in a separate word before the public count header and reuse group scratch after the prefix scatter retires. The final count covers both segments. One empty side still produces its unmatched records. Both sides empty are NoWork.
 
