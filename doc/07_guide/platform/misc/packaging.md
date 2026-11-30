@@ -31,6 +31,12 @@ verify GitHub ownership nor admit a package for installation. Production
 registration, signed discovery, and release publication remain separate gates.
 Default output uses SDN; `--json` is explicit interoperability output.
 
+Use `simple pkg inspect --archive <file.spk>` to list members, byte lengths,
+and modes in a local tar/gzip archive. Add `--json` for JSON output. Inspection
+limits input to 16 MiB compressed, 64 MiB expanded, and 8,194 members. The
+report marks trust as `unchecked`. The operation leaves the archive and
+installation state untouched.
+
 Frozen installs require matching manifest/dev inputs and an exact lock even in
 structured dry-run mode. Existing schema-1 locked commits are preserved during
 normal migration; frozen use requires a refreshed input-bound lock. Current
