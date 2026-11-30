@@ -172,6 +172,35 @@ describe "Engine2D cuda_vulkan poison guard and primitive router":
         expect(cv_host.frame_poisoned).to_equal(true)
         expect(cv_host.read_pixels().len()).to_equal(0)
 
+    it "attests a present-downloaded host cache as device_readback only while latched":
+        # @req REQ-2D-OFFLOAD-006
+        step("An unlatched host cache keeps its label and carries no handle")
+        var cv = CudaVulkanBackend.create()
+        cv.vk_ext_fb = 41
+        cv.vk.session.device = 7
+        val cache = engine2d_readback_with_identity([1u32, 2u32], "host_cache_after_device_copy", 41, 7)
+        val unlatched = cv._contract_readback(cache)
+        expect(unlatched.source).to_equal("host_cache_after_device_copy")
+        expect(unlatched.backend_handle).to_equal(0)  # oracle: M5 -- unattested cache names no device buffer
+        step("A completed present download attests the shared buffer and device")
+        cv.present_device_copy = true
+        val attested = cv._contract_readback(cache)
+        expect(attested.source).to_equal("device_readback")
+        expect(attested.backend_handle).to_equal(41)
+        expect(attested.device_identity).to_equal(7)
+        expect(attested.pixels.len()).to_equal(2)
+        step("A cache naming another buffer is never attested")
+        val foreign = cv._contract_readback(engine2d_readback_with_identity([1u32, 2u32], "host_cache_after_device_copy", 40, 7))
+        expect(foreign.source).to_equal("host_cache_after_device_copy")
+        expect(foreign.backend_handle).to_equal(0)
+        step("Poison after the latch clears it and reads completion_unknown")
+        cv._poison_frame("spec-after-present")
+        expect(cv.present_device_copy).to_equal(false)
+        val poisoned = cv._contract_readback(cache)
+        expect(poisoned.source).to_equal("completion_unknown")
+        expect(poisoned.backend_handle).to_equal(0)
+        print "[lane] present-download attestation: exercised (host-side contract)"
+
     it "counts per-frame Vulkan/CUDA ownership handoffs":
         step("Latch the per-frame handoff counter on an idle hybrid backend")
         # @req REQ-2D-OFFLOAD-004

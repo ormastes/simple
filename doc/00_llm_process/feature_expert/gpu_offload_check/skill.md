@@ -620,3 +620,37 @@ Template: `.spipe/spipe/doc/00_llm_process/template/feature_skill.md`
 - The pooled census `submits=`/`fences=` still read 0 against real submits. That is
   documented at `gpu_boundary_audit.spl:154-156` as unusable; the gate reads the
   `sffi_submit_and_wait` timing bucket. Do not re-report this as a new finding.
+
+## cuda_vulkan hybrid lane provenance and the two-device split (2026-11-30)
+
+- **present() then read reported `host_cache_after_device_copy handle=0`.**
+  `CudaVulkanBackend.present()` drains both APIs and calls `vk.present()`,
+  which downloads the shared `vk_ext_fb` into the Vulkan host cache and clears
+  `dirty`; the next read took Vulkan's clean arm and `_contract_readback`
+  zeroed handle/identity, so `probe_backend_viable("cuda_vulkan")` failed
+  `readback_unproven handle=0`. Fix: `present_device_copy` latch (set only when
+  that present completed the download; cleared by every acquire and every
+  poison) upgrades the cache to `device_readback` with `vk_ext_fb` and the
+  Vulkan device. An unlatched clean mirror is re-downloaded from the device.
+  Plain `vulkan` still labels the same sequence `host_cache_after_device_copy`
+  by design. Contract cases: `gpu_offload_cuda_vulkan_poison_router_spec.spl`.
+- **JIT web numbers need the compare app to stay JIT.** Two lowering errors
+  dropped `html_layout_compare` to the interpreter (where cuda_vulkan cannot
+  init, below): `Some(JsValue...)` arms on a `Dict<text, JsValue>` index
+  (`interpreter_object.spl` collect_garbage) and an `Err(e)` payload of the
+  defaulted alias `JsBrowserResult<T, E = JsError>` read as struct `ANY`
+  (`web_multi_script_engine.spl`; bind `val js_err: JsError = e`). Check every
+  compare log for `[jit-fallback]` before quoting `render_ms`.
+- **`simple test` cannot exercise cuda_vulkan (open blocker).** The interpreter
+  serves part of `rt_vulkan_*` from its own ash "bridge" device
+  (`interpreter_extern/gpu.rs`, `VK_STATE`: begin/end_compute, discard,
+  wait/destroy_fence, wait_idle, free_buffer, is_available, init) and the rest
+  from the runtime's device via `interpreter_extern/vulkan.rs` dlsym
+  (alloc_external_buffer, export_buffer_fd, create/export/destroy external
+  semaphore, submit_with_semaphores, cmd_compute_barrier, device_uuid_identity,
+  supports_external_interop). The bridge device enables no external-memory/
+  semaphore FD extensions. Making only the interop probe consult the bridge
+  would turn the probe green and then mix handles across two VkDevices. A real
+  fix puts every name the hybrid calls on ONE device (bridge gains the FD
+  interop family, or the interpreter routes the whole family to the runtime,
+  which needs `Ret::V` adapters for the readback-array names).
