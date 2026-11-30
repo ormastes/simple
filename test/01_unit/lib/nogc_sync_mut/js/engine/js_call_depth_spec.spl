@@ -1,0 +1,33 @@
+# JS engine call depth, checked against Chromium as the oracle: runaway
+# recursion throws a catchable RangeError ("Maximum call stack size
+# exceeded") instead of reaching the host interpreter's recursion limit,
+# which aborts the whole process. After the throw the engine keeps working.
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+# Run `source` and return global `r` as text.
+fn run_js(source: text) -> text:
+    val logger = JsLogger.new("js-call-depth-spec", LogLevel.Error)
+    val parser = JsParser.new(source, logger)
+    match parser.parse_program():
+        Ok(statements):
+            val interpreter = JsInterpreter.new(logger)
+            match interpreter.execute(statements):
+                Ok(_):
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+describe "JS call depth limit":
+    it "throws a catchable RangeError for unbounded recursion":
+        expect(run_js("function f() { return f(); } var r; try { f(); r = 'no'; } catch (e) { r = String(e); } function g(n) { return n <= 0 ? 0 : 1 + g(n - 1); } r = r + '|' + g(30);")).to_equal("RangeError: Maximum call stack size exceeded|30")
+
+    it "throws RangeError for a self-referential toString":
+        expect(run_js("var a = [1]; a.toString = function() { return '' + this; }; var r; try { r = '' + a; } catch (e) { r = String(e); }")).to_equal("RangeError: Maximum call stack size exceeded")
