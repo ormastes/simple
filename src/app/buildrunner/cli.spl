@@ -4,6 +4,14 @@ use app.buildrunner.scv_session_v1.{BuildRunnerScvSessionV1, build_runner_scv_se
     build_runner_scv_task_root_v1, build_runner_scv_source_paths_v1}
 use app.buildrunner.cli_files_v1.{builder_cli_hash_outputs_v1, builder_cli_input_error_v1, builder_cli_inputs_match_v1, builder_cli_publish_v1, builder_cli_resolve_roots_v1, builder_cli_output_modes_match_v1}
 use app.buildrunner.database_session.{BuildRunnerDatabaseSessionV1, build_runner_database_session_open_v1}
+use compiler.common.cache_contract.scv_semantic_validation_v1.{
+    ScvSemanticValidationRequestV1, ScvSemanticValidationStatusV1}
+use compiler.driver.cache.gateway.scv_semantic_validation_adapter_v1.{
+    ScvSemanticValidationAdapterV1, scv_semantic_validate_adapter_v1}
+use compiler.driver.cache.gateway.scv_build_validation_receipt_v1.{
+    ScvBuildValidationReceiptV1, scv_build_validation_receipt_seal_v1}
+use compiler.driver.cache.gateway.scv_build_validation_receipt_archive_v1.{
+    scv_build_validation_receipt_archive_v1}
 # The manager owns every canonical transition and published output. Worker
 # processes own isolated attempt directories and return encoded receipts.
 use app.io.args_ops.{get_args}
@@ -22,7 +30,8 @@ use app.bootstrap_builder.process_port.{BuilderProcessPortV1, builder_process_po
 use app.bootstrap_builder.contracts.{BuildInputV1, BuildTaskV1, BuildResultV1, BuildRunV1, builder_task_identity_v1, builder_validate_result_v1}
 use app.bootstrap_builder.codec.{builder_read_run_v1, builder_read_result_v1, builder_write_result_v1,
     builder_encode_result_v1}
-use app.buildrunner.runner.{BuildRunnerV1, build_runner_start, build_runner_ready, build_runner_dependencies_ready, build_runner_host_slots, build_runner_dispatch, build_runner_reap, build_runner_unresolved, build_runner_accept, build_runner_resume, build_runner_done, build_runner_succeeded, build_runner_output_error, build_runner_encode_v1, build_runner_decode_v1}
+use app.buildrunner.runner.{BuildRunnerV1, build_runner_start, build_runner_ready, build_runner_dependencies_ready, build_runner_host_slots, build_runner_dispatch, build_runner_reap, build_runner_unresolved, build_runner_accept, build_runner_resume, build_runner_done, build_runner_succeeded, build_runner_output_error, build_runner_decode_v1,
+    build_runner_journal_manifest_digest_v1, build_runner_encode_bound_journal_v1}
 use app.bootstrap_builder.worker.{builder_worker_execute_v1, builder_worker_environment_digest_v1}
 use app.bootstrap_builder.failure_policy.{builder_failure_class_v1}
 use app.bootstrap_builder.phase_admission.{managed_phase_cli_v1}
@@ -35,9 +44,10 @@ use app.bootstrap_builder.transport.{BuilderAttemptV1, builder_transport_start_v
     builder_transport_prune_terminal_inputs_v1,
     builder_transport_prune_failed_inputs_v1}
 
-fn builder_cli_persist_v1(state: BuildRunnerV1, directory: text, trace_stages: bool, reason: text) -> bool:
+fn builder_cli_persist_v1(state: BuildRunnerV1, directory: text, manifest_digest: text,
+        trace_stages: bool, reason: text) -> bool:
     val started = if trace_stages: time_sample_monotonic_nanos_or_failure() else: -1
-    val payload = build_runner_encode_v1(state)
+    val payload = build_runner_encode_bound_journal_v1(state, manifest_digest)
     val encoded = if trace_stages: time_sample_monotonic_nanos_or_failure() else: -1
     val saved = payload != "" and file_atomic_write(directory + "/journal.sdn", payload)
     if trace_stages:
@@ -164,9 +174,46 @@ fn builder_cli_readmit_failures_v1(state: BuildRunnerV1, config: BuilderCliV1,
         admitted_failures = admitted_failures + 1
     admitted_failures
 
+pub fn builder_cli_validate_and_archive_scv_receipt_v1(
+    state_root: text,
+    request: ScvSemanticValidationRequestV1,
+    adapter: ScvSemanticValidationAdapterV1,
+    compiler_digest: text,
+    target_digest: text,
+    runtime_digest: text,
+    configuration_digest: text,
+    environment_digest: text,
+    provider_lock_digest: text,
+) -> Result<ScvBuildValidationReceiptV1, text>:
+    val outcome = scv_semantic_validate_adapter_v1(request, adapter)
+    if outcome.status != ScvSemanticValidationStatusV1.Verified:
+        return Err("builder: SCV semantic validation refused: " + outcome.reason)
+    val receipt = ScvBuildValidationReceiptV1(
+        requested_snapshot_id: outcome.requested_snapshot_id,
+        action_digest: outcome.action_digest,
+        read_manifest_digest: outcome.recorded_manifest_digest,
+        semantic_generation_digest: outcome.semantic_generation_digest,
+        compiler_digest: compiler_digest,
+        target_digest: target_digest,
+        runtime_digest: runtime_digest,
+        configuration_digest: configuration_digest,
+        environment_digest: environment_digest,
+        provider_lock_digest: provider_lock_digest,
+        receipt_id: "",
+        coverage: "semantic-complete-v1")
+    val sealed = scv_build_validation_receipt_seal_v1(receipt)?
+    val archive_root = state_root + "/scv-receipts"
+    if not dir_create_all(archive_root):
+        return Err("builder: cannot create SCV receipt archive directory")
+    val _id = scv_build_validation_receipt_archive_v1(archive_root, sealed)?
+    Ok(sealed)
+
 fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: BuilderProcessPortV1,
-        database: BuildRunnerDatabaseSessionV1?, scv: BuildRunnerScvSessionV1? = None) -> i64:
+        database: BuildRunnerDatabaseSessionV1?, scv: BuildRunnerScvSessionV1? = None,
+        semantic_validation: (ScvSemanticValidationRequestV1, ScvSemanticValidationAdapterV1, text, text, text, text, text, text)? = None) -> i64:
     build_runner_stage_trace_v1(config.trace_stages, "manager", "scheduler", "begin")
+    # Bind to the original manifest before recovery restores attempt numbers.
+    val manifest_digest = build_runner_journal_manifest_digest_v1(run)
     var state = build_runner_start(run)
     if state.error != "":
         print "builder: {state.error}"
@@ -249,7 +296,7 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                 val cleaned = builder_cli_cancel_v1(active)
                 print "builder: recovered task has unverified dependencies; cleanup={cleaned}"
                 return 2
-    if not builder_cli_persist_v1(state, config.state, config.trace_stages, "initialize"):
+    if not builder_cli_persist_v1(state, config.state, manifest_digest, config.trace_stages, "initialize"):
         val cleaned = builder_cli_cancel_v1(active)
         print "builder: recovery journal write failed; cleanup={cleaned}"
         return 2
@@ -344,7 +391,7 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
         if state.error != "":
             val cleaned = builder_cli_cancel_v1(active)
             val unknown_cleaned = builder_cli_cancel_v1(unknown)
-            val saved = builder_cli_persist_v1(state, config.state, config.trace_stages, "cleanup")
+            val saved = builder_cli_persist_v1(state, config.state, manifest_digest, config.trace_stages, "cleanup")
             print "builder: {state.error}; cleanup={cleaned}; unknown cleanup={unknown_cleaned}; journal={saved}"
             return 2
         # Dispatch only after dependencies have been admitted and published.
@@ -390,7 +437,7 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                         state = build_runner_dispatch(state, index, host.id)
                         # Journal BEFORE spawning. An interrupted dispatch is
                         # never silently retried without process ownership.
-                        if not builder_cli_persist_v1(state, config.state, config.trace_stages, "dispatch-intent"):
+                        if not builder_cli_persist_v1(state, config.state, manifest_digest, config.trace_stages, "dispatch-intent"):
                             state.error = "cannot persist dispatch intent"
                             break
                         build_runner_stage_trace_v1(config.trace_stages, "manager", "dispatch", "begin", task)
@@ -421,10 +468,10 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
             if state.error != "": break
         if state.error != "":
             val cleaned = builder_cli_cancel_v1(active)
-            val saved = builder_cli_persist_v1(state, config.state, config.trace_stages, "cleanup")
+            val saved = builder_cli_persist_v1(state, config.state, manifest_digest, config.trace_stages, "cleanup")
             print "builder: {state.error}; cleanup={cleaned}; journal={saved}"
             return 2
-        if changed and not builder_cli_persist_v1(state, config.state, config.trace_stages, "checkpoint"):
+        if changed and not builder_cli_persist_v1(state, config.state, manifest_digest, config.trace_stages, "checkpoint"):
             val cleaned = builder_cli_cancel_v1(active)
             print "builder: journal write failed; cleanup={cleaned}"
             return 2
@@ -436,6 +483,13 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
     print "builder: completed success={succeeded} verified_cache_hits={reused}"
     if prune_failed: return 2
     if succeeded:
+        if val sv = semantic_validation:
+            match builder_cli_validate_and_archive_scv_receipt_v1(
+                    config.state, sv.0, sv.1, sv.2, sv.3, sv.4, sv.5, sv.6, sv.7):
+                case Err(reason):
+                    print "{reason}"
+                    return 2
+                case Ok(_): pass
         if val session = database:
             if session.settle(state).is_err(): return 2
         return 0
@@ -447,7 +501,8 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
     1
 
 fn builder_cli_run_v1(run: BuildRunV1, config: BuilderCliV1, process: BuilderProcessPortV1,
-        scv_plan: text = "") -> i64:
+        scv_plan: text = "",
+        semantic_validation: (ScvSemanticValidationRequestV1, ScvSemanticValidationAdapterV1, text, text, text, text, text, text)? = None) -> i64:
     build_runner_stage_trace_v1(config.trace_stages, "manager", "root-admission", "begin")
     val resolved = match builder_cli_resolve_roots_v1(config, process):
         case Ok(value): value
@@ -477,7 +532,7 @@ fn builder_cli_run_v1(run: BuildRunV1, config: BuilderCliV1, process: BuilderPro
             print "buildrunner: task database open failed: {reason}"
             file_unlock(lock)
             return 2
-    var code = builder_cli_run_locked_v1(run, resolved, process, database, scv)
+    var code = builder_cli_run_locked_v1(run, resolved, process, database, scv, semantic_validation)
     if val session = database:
         # Only ordinary terminal returns prove that no unknown live trees remain.
         # Infrastructure/cancellation retain the lease for supervised recovery.
@@ -711,5 +766,6 @@ fn build_runner_cli_main_v1(process: BuilderProcessPortV1,
 
 export build_runner_cli_main_v1
 export build_runner_verify_settled_v1
-
+export builder_cli_validate_and_archive_scv_receipt_v1
+export builder_cli_run_v1
 export builder_cli_run_locked_v1

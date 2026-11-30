@@ -1,0 +1,37 @@
+#!/bin/sh
+# Prepare canonical unsigned SFFI V2 bytes from the independently signed
+# build evidence accepted by the normal manifest admission owner.
+set -eu
+provider=simple.processing.cpu-reference.v1
+if [ "${1:-}" = "--vulkan-strict" ]; then
+    provider=simple.processing.vulkan-strict.v1
+    shift
+fi
+if [ "$#" -ne 10 ]; then
+    echo "usage: $0 [--vulkan-strict] BUILD_MANIFEST BUILD_SIGNATURE TRUST_STORE ELF SOURCE_SNAPSHOT BUILD_INPUT COMPILER ABI_REGISTRY PROCESSING_REPORT OUTPUT_DIRECTORY" >&2
+    exit 2
+fi
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+umask 077
+packet=$(mktemp -d -- "${10}/processing-static-request.XXXXXXXX")
+trap 'rm -rf -- "$packet"' EXIT
+trap 'exit 1' HUP INT TERM
+cp -- "$1" "$packet/build.tsv"
+cp -- "$2" "$packet/build.sig"
+cp -- "$9" "$packet/report.tsv"
+SFFI_ADMISSION_STATUS_OUTPUT= sh "$root/scripts/audit/sffi-evidence-admission.shs" \
+    "$packet/build.tsv" "$packet/build.sig" "$3" "$4" "$5" "$6" "$7" "$8" "$packet/report.tsv" "$packet/admission.tsv" >&2
+awk -F '\t' -v provider="$provider" '
+    NR == 1 { good = ($1 == "schema" && $2 == "simple.sffi-verification-report.v3") }
+    NR == 2 { good = good && $1 == "provider_id" && $2 == provider }
+    END { exit !good }' "$packet/report.tsv" || { echo "expected admitted descriptor report for $provider" >&2; exit 1; }
+# All remaining rows, including ordered symbol signatures and their digests,
+# are the exact canonical fields shared by the verified V1 and V2 grammars.
+LC_ALL=C awk -F '\t' 'NR == 1 { print "schema\tsimple.sffi-evidence.v2"; next }
+    $1 == "evidence_verified" { next } { print }' "$packet/build.tsv" > "$packet/evidence.v2.tsv"
+LC_ALL=C awk -F '\t' '$1 == "symbol_count" { valid_count = ($2 >= 1 && $2 <= 8192) }
+    $1 == "symbol" { if (previous == $2) exit 1; previous = $2 }
+    END { if (!valid_count) exit 1 }' "$packet/evidence.v2.tsv" || { echo 'unsupported SFFI V2 symbol closure' >&2; exit 1; }
+[ "$(wc -c < "$packet/evidence.v2.tsv")" -le 2097152 ] || { echo 'oversized SFFI V2 request' >&2; exit 1; }
+trap - EXIT HUP INT TERM
+printf '%s\n' "$packet/evidence.v2.tsv"

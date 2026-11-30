@@ -13,13 +13,14 @@ and lint-kernel maintainers.
 # @req REQ-KPF-009
 
 use std.spec.*
+use std.nogc_sync_mut.io_runtime.{file_write, dir_create_all, dir_remove_all, getpid}
 use app.io.cli_ops.{cli_kernel_executable_path, _cli_process_run}
 use common.kernel_plugin.ids.{kpf_digest256_is_zero, kpf_digest256_equal}
 use common.lint_kernel.model.{LintVerdict, lint_sha256_kpf_digest}
 use compiler.tools.lint.main.{
     LintCliPolicy, LintConfig,
     SimpleLintReceiptInputV1, simple_lint_adapter_result,
-    simple_lint_adapter_result_with_receipt_v1, simple_lint_verdict_name,
+    simple_lint_adapter_result_with_receipt_v1, simple_lint_verdict_name, simple_lint_human_summary,
     LintRunBudgetV1, lint_collect_exempted_rule_masks_v1
 }
 use app.io.cli_lint_commands.{
@@ -128,8 +129,8 @@ describe "Lint budget propagation, timeout classification, and honest rule recei
             expect(fast_receipt.completeness).to_equal("incomplete")
             expect(fast_receipt.exit_code).to_equal(0)
 
-        it "tracks @allow exemptions and unsupported rules with exact rule-count conservation":
-            """Counts scoped @allow rules in exempted_rules and --mcp-perf in unsupported_rules without fabricating execution."""
+        it "tracks @allow exemptions and the --mcp-perf rule with exact rule-count conservation":
+            """Counts scoped @allow rules in exempted_rules, and --mcp-perf (which runs the MCP001-MCP004 scan before the receipt) as one requested and completed rule."""
             val src = "# reason: FFI test fixture\n@allow(primitive_api)\npub fn f(x: i64) -> i64:\n    x\n"
             val cfg = LintConfig.new()
             val (mask_lo, mask_hi) = lint_collect_exempted_rule_masks_v1(cfg, cfg, src, false)
@@ -142,14 +143,80 @@ describe "Lint budget propagation, timeout classification, and honest rule recei
             expect(receipt.completed_rules + receipt.exempted_rules).to_equal(receipt.requested_rules)
             expect(receipt.status).to_equal("clean")
 
-            val unsupported_receipt = cli_lint_evaluate_run_receipt_v1(
+            val plain_receipt = cli_lint_evaluate_run_receipt_v1(
+                policy, false, 1u32, 1u32, 0u32, 0u32, 0u32,
+                0u32, 0u32, 0u32, 0, 0, false, "rev:plain"
+            )
+            val mcp_receipt = cli_lint_evaluate_run_receipt_v1(
                 policy, true, 1u32, 1u32, 0u32, 0u32, 0u32,
                 0u32, 0u32, 0u32, 0, 0, false, "rev:mcp-perf"
             )
-            expect(unsupported_receipt.unsupported_rules).to_equal(1u32)
-            expect(unsupported_receipt.status).to_equal("partial")
-            expect(unsupported_receipt.completeness).to_equal("unsupported")
-            expect(unsupported_receipt.exit_code).to_equal(1)
+            expect(mcp_receipt.unsupported_rules).to_equal(0u32)
+            expect(mcp_receipt.requested_rules).to_equal(plain_receipt.requested_rules + 1u32)
+            expect(mcp_receipt.completed_rules).to_equal(plain_receipt.completed_rules + 1u32)
+            expect(mcp_receipt.status).to_equal(plain_receipt.status)
+            expect(mcp_receipt.completeness).to_equal(plain_receipt.completeness)
+            expect(mcp_receipt.exit_code).to_equal(plain_receipt.exit_code)
+
+            # MCP warnings are folded into the warning counts by run_lint_command,
+            # so the human summary can no longer read "Lint passed" beside rc=1.
+            val mcp_warned = cli_lint_evaluate_run_receipt_v1(
+                policy, true, 1u32, 1u32, 0u32, 0u32, 0u32,
+                2u32, 0u32, 2u32, 0, 0, false, "rev:mcp-perf-warned"
+            )
+            expect(simple_lint_human_summary(mcp_warned.adapter.kernel_result)).to_equal("Lint completed with 0 error(s) and 2 warning(s)")
+            expect(simple_lint_human_summary(plain_receipt.adapter.kernel_result)).to_equal("Lint passed: all files clean")
+
+        it "accounts every requested rule when no file completed, and fails on errors":
+            """A run that analysed nothing still conserves rule counts: rules are skipped, or timed out when a file timed out; an infrastructure failure or an error file fails the run."""
+            val policy = LintCliPolicy.from_args(["lint"])
+            val skipped = cli_lint_evaluate_run_receipt_v1(
+                policy, false, 1u32, 0u32, 1u32, 0u32, 0u32,
+                0u32, 0u32, 0u32, 0, 0, false, "rev:none-completed"
+            )
+            expect(skipped.completed_rules).to_equal(0u32)
+            expect(skipped.skipped_rules).to_equal(skipped.requested_rules)
+            expect(skipped.completeness).to_equal("incomplete")
+
+            val timed = cli_lint_evaluate_run_receipt_v1(
+                policy, false, 1u32, 0u32, 1u32, 1u32, 0u32,
+                0u32, 0u32, 0u32, 0, 0, false, "rev:none-timed-out"
+            )
+            expect(timed.timed_out_rules).to_equal(timed.requested_rules)
+            expect(timed.completeness).to_equal("timed_out")
+            expect(timed.exit_code).to_equal(1)
+
+            val infra = cli_lint_evaluate_run_receipt_v1(
+                policy, false, 1u32, 0u32, 0u32, 0u32, 1u32,
+                0u32, 0u32, 0u32, 0, 0, false, "rev:infra"
+            )
+            expect(infra.exit_code).to_equal(1)
+            expect(infra.completeness).to_equal("fail")
+
+            val errored = cli_lint_evaluate_run_receipt_v1(
+                policy, false, 1u32, 1u32, 0u32, 0u32, 0u32,
+                1u32, 1u32, 0u32, 0, 0, false, "rev:error-file"
+            )
+            expect(errored.completeness).to_equal("fail")
+            expect(errored.exit_code).to_equal(1)
+
+            val crashed_one = cli_lint_evaluate_run_receipt_v1(
+                policy, false, 2u32, 1u32, 0u32, 0u32, 1u32,
+                0u32, 0u32, 0u32, 0, 0, false, "rev:one-crashed"
+            )
+            expect(crashed_one.exit_code).to_equal(1)
+
+            # A crash next to a skipped or timed-out file is not an infrastructure failure.
+            val crashed_and_skipped = cli_lint_evaluate_run_receipt_v1(
+                policy, false, 2u32, 0u32, 1u32, 0u32, 1u32,
+                0u32, 0u32, 0u32, 0, 0, false, "rev:crash-skip"
+            )
+            expect(crashed_and_skipped.completeness).to_equal("fail")
+            val crashed_and_timed = cli_lint_evaluate_run_receipt_v1(
+                policy, false, 2u32, 0u32, 0u32, 1u32, 1u32,
+                0u32, 0u32, 0u32, 0, 0, false, "rev:crash-timeout"
+            )
+            expect(crashed_and_timed.exit_code).to_equal(1)
 
         it "computes non-zero SHA-256 provider_receipt_digest and input_revision_digest and honors cancellation":
             """Replaces hardcoded zero digests and cancelled=false in legacy_adapter with real SHA-256 digests and receipt flags."""
@@ -187,6 +254,20 @@ describe "Lint budget propagation, timeout classification, and honest rule recei
 
     context "CLI end-to-end --fast and --max-files JSON receipt emission (ED-T04, ED-T05, ED-T30)":
         """Executes the real simple lint CLI to verify JSON lint-summary carries honest rule counts and budget flags."""
+
+        it "reports an MCP004 cache warning in the summary and exits 1 for lint --mcp-perf":
+            """The MCP warning reaches the receipt, so the human summary and the exit code agree."""
+            val root = "build/tmp/lint_mcp_receipt_spec_{getpid()}"
+            dir_remove_all(root)
+            dir_create_all(root + "/mcp")
+            val path = root + "/mcp/cache_tool.spl"
+            file_write(path, "var RESULT_CACHE: text = \"\"\n")
+            val (stdout, _stderr, code) = run_lint_cli(["lint", path, "--mcp-perf", "--jobs", "1"])
+            dir_remove_all(root)
+            expect(code).to_equal(1)
+            expect(stdout).to_contain("MCP004")
+            expect(stdout).to_contain("Lint completed with")
+            expect(stdout.contains("Lint passed")).to_equal(false)
 
         it "emits partial status and non-zero skipped_rules for simple lint --fast --json on a clean file":
             """Proves the CLI no longer fabricates clean/pass or 100 percent rule completion under --fast."""

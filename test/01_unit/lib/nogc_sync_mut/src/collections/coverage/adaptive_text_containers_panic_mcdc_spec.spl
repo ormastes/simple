@@ -1,0 +1,85 @@
+# @cover src/lib/nogc_sync_mut/src/collections/adaptive_text_set.spl 95%
+# @cover src/lib/nogc_sync_mut/src/collections/adaptive_text_map.spl 95%
+"""
+## Purpose and audience
+AdaptiveTextSet and AdaptiveTextMap stop with a named panic when asked for an algorithm
+the container cannot honour: an unknown name, a hash request under a no-hash profile, or
+an embedded workload that does not belong to the container. This spec drives each panic
+through the expect-panic matcher. Readers are collection authors who change those checks.
+Plan: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/lib/nogc_sync_mut/src/collections/coverage/adaptive_text_containers_panic_mcdc_spec.spl
+## Compatibility and limitations
+Needs a runner whose interpreter lane has the panic catch boundary.
+## Verification guidance and troubleshooting
+A RED case names the fragment it expected; an example that completes normally means the
+check was removed.
+"""
+# Lifecycle: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+# @manual_section: Adaptive text container invariants
+
+use std.spec.*
+use std.spec.{expect_panic_with}
+use std.nogc_sync_mut.src.collections.adaptive_text_set.{AdaptiveTextSet, AdaptiveSetAttribute, AdaptiveSetProfile}
+use std.nogc_sync_mut.src.collections.adaptive_text_map.AdaptiveTextMap
+
+fn small() -> AdaptiveSetProfile:
+    AdaptiveSetProfile(linear_size_limit: 2, lookup_promotion_count: 4, allow_hash: true)
+
+fn no_hash() -> AdaptiveSetProfile:
+    AdaptiveSetProfile(linear_size_limit: 2, lookup_promotion_count: 4, allow_hash: false)
+
+describe "Adaptive text set invariant panics":
+    it "refuses an unknown name and a hash attribute under a no-hash profile":
+        # @req REQ-PSC-001
+        step("Attribute with an unknown name, and with hash on a no-hash set")
+        val plain = AdaptiveTextSet.with_profile(small())
+        val denied = AdaptiveTextSet.with_profile(no_hash())
+        step("Verify both panics")
+        # @capture(exec): panic messages
+        expect(expect_panic_with(fn(): AdaptiveTextSet.attributed(plain, "btree"), "unknown collection algorithm")).to_contain("unknown collection algorithm")
+        expect(expect_panic_with(fn(): AdaptiveTextSet.attributed(denied, "hash"), "hash collection algorithm is unavailable")).to_contain("hash collection algorithm is unavailable")
+
+    it "refuses a hash request when the profile forbids hashing":
+        # @req REQ-PSC-001
+        step("Pin hash on a no-hash set, and move a hash-pinned set to a no-hash profile")
+        val denied = AdaptiveTextSet.with_profile(no_hash())
+        val pinned = AdaptiveTextSet.with_profile(small())
+        pinned.set_attribute(AdaptiveSetAttribute.Hash)
+        step("Verify both panics")
+        # @capture(exec): panic messages
+        expect(expect_panic_with(fn(): denied.set_attribute(AdaptiveSetAttribute.Hash), "hash collection algorithm is unavailable")).to_contain("hash collection algorithm is unavailable")
+        expect(expect_panic_with(fn(): pinned.set_profile(no_hash()), "hash collection algorithm is unavailable")).to_contain("hash collection algorithm is unavailable")
+
+    it "refuses an embedded workload that does not match the container":
+        # @req REQ-PSC-004
+        step("Embed a single-sample workload whose hits do not equal lookups minus misses")
+        val set = AdaptiveTextSet.with_site_and_target(small(), "ast://ts#p", "t")
+        step("Verify the panic")
+        # @capture(exec): panic message
+        expect(expect_panic_with(fn(): AdaptiveTextSet.attributed_with_prior_at_site(set, "auto", "ast://ts#p", "t", 1, 1, 10, 5, 0, -1, -1),
+            "does not match container site and target")).to_contain("does not match")
+
+describe "Adaptive text map invariant panics":
+    it "refuses an unknown name and a hash request under a no-hash profile":
+        # @req REQ-PSC-001
+        step("Attribute with an unknown name, pin hash on a no-hash map, and move a hash pin to a no-hash profile")
+        val plain = AdaptiveTextMap.with_profile(small())
+        val denied = AdaptiveTextMap.with_profile(no_hash())
+        val pinned = AdaptiveTextMap.with_profile(small())
+        pinned.set_attribute(AdaptiveSetAttribute.Hash)
+        step("Verify the panics")
+        # @capture(exec): panic messages
+        expect(expect_panic_with(fn(): AdaptiveTextMap.attributed(plain, "btree"), "unknown collection algorithm")).to_contain("unknown collection algorithm")
+        expect(expect_panic_with(fn(): denied.set_attribute(AdaptiveSetAttribute.Hash), "hash collection algorithm is unavailable")).to_contain("hash collection algorithm is unavailable")
+        expect(expect_panic_with(fn(): pinned.set_profile(no_hash()), "hash collection algorithm is unavailable")).to_contain("hash collection algorithm is unavailable")
+
+    it "refuses an embedded workload that does not match the container":
+        # @req REQ-PSC-004
+        step("Embed a single-sample workload whose hits do not equal lookups minus misses")
+        val map = AdaptiveTextMap.with_site_and_target(small(), "ast://tm#p", "t")
+        step("Verify the panic")
+        # @capture(exec): panic message
+        expect(expect_panic_with(fn(): AdaptiveTextMap.attributed_with_prior_at_site(map, "auto", "ast://tm#p", "t", 1, 1, 10, 5, 0, -1, -1),
+            "does not match container site and target")).to_contain("does not match")

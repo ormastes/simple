@@ -41,6 +41,8 @@ use std::os::raw::c_char;
 use std::os::raw::{c_int, c_uint, c_void};
 use std::ptr;
 #[cfg(feature = "cuda")]
+use std::sync::atomic::{AtomicI64, Ordering};
+#[cfg(feature = "cuda")]
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
@@ -117,6 +119,93 @@ type CUfunction = *mut c_void;
 type CUdeviceptr = u64;
 type CUstream = *mut c_void;
 type CUevent = *mut c_void;
+type CUexternalMemory = *mut c_void;
+type CUexternalSemaphore = *mut c_void;
+
+const CUDA_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD: u32 = 1;
+const CUDA_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CudaExternalMemoryHandleDesc {
+    handle_type: u32,
+    _pad0: u32,
+    fd: c_int,
+    _handle_pad: [u32; 3],
+    size: u64,
+    flags: u32,
+    reserved: [u32; 16],
+    _pad1: u32,
+}
+
+impl Default for CudaExternalMemoryHandleDesc {
+    fn default() -> Self {
+        Self {
+            handle_type: 0,
+            _pad0: 0,
+            fd: -1,
+            _handle_pad: [0; 3],
+            size: 0,
+            flags: 0,
+            reserved: [0; 16],
+            _pad1: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CudaExternalMemoryBufferDesc {
+    offset: u64,
+    size: u64,
+    flags: u32,
+    reserved: [u32; 16],
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CudaExternalSemaphoreHandleDesc {
+    handle_type: u32,
+    _pad0: u32,
+    fd: c_int,
+    _handle_pad: [u32; 3],
+    flags: u32,
+    reserved: [u32; 16],
+    _pad1: u32,
+}
+
+impl Default for CudaExternalSemaphoreHandleDesc {
+    fn default() -> Self {
+        Self {
+            handle_type: 0,
+            _pad0: 0,
+            fd: -1,
+            _handle_pad: [0; 3],
+            flags: 0,
+            reserved: [0; 16],
+            _pad1: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CudaExternalSemaphoreSignalParams {
+    params: [u64; 9],
+    flags: u32,
+    reserved: [u32; 16],
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CudaExternalSemaphoreWaitParams {
+    params: [u64; 9],
+    flags: u32,
+    reserved: [u32; 16],
+    _pad: u32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -199,6 +288,26 @@ mod cuda_driver {
     type CuEventElapsedTime = unsafe extern "C" fn(*mut f32, CUevent, CUevent) -> c_int;
     type CuMemcpyHtoDAsync = unsafe extern "C" fn(CUdeviceptr, *const c_void, usize, CUstream) -> c_int;
     type CuMemcpyDtoHAsync = unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize, CUstream) -> c_int;
+    type CuImportExternalMemory =
+        unsafe extern "C" fn(*mut CUexternalMemory, *const CudaExternalMemoryHandleDesc) -> c_int;
+    type CuExternalMemoryGetMappedBuffer =
+        unsafe extern "C" fn(*mut CUdeviceptr, CUexternalMemory, *const CudaExternalMemoryBufferDesc) -> c_int;
+    type CuDestroyExternalMemory = unsafe extern "C" fn(CUexternalMemory) -> c_int;
+    type CuImportExternalSemaphore =
+        unsafe extern "C" fn(*mut CUexternalSemaphore, *const CudaExternalSemaphoreHandleDesc) -> c_int;
+    type CuWaitExternalSemaphoresAsync = unsafe extern "C" fn(
+        *const CUexternalSemaphore,
+        *const CudaExternalSemaphoreWaitParams,
+        c_uint,
+        CUstream,
+    ) -> c_int;
+    type CuSignalExternalSemaphoresAsync = unsafe extern "C" fn(
+        *const CUexternalSemaphore,
+        *const CudaExternalSemaphoreSignalParams,
+        c_uint,
+        CUstream,
+    ) -> c_int;
+    type CuDestroyExternalSemaphore = unsafe extern "C" fn(CUexternalSemaphore) -> c_int;
 
     struct CudaFns {
         _lib: Library,
@@ -236,6 +345,13 @@ mod cuda_driver {
         cuEventElapsedTime: CuEventElapsedTime,
         cuMemcpyHtoDAsync_v2: CuMemcpyHtoDAsync,
         cuMemcpyDtoHAsync_v2: CuMemcpyDtoHAsync,
+        cuImportExternalMemory: Option<CuImportExternalMemory>,
+        cuExternalMemoryGetMappedBuffer: Option<CuExternalMemoryGetMappedBuffer>,
+        cuDestroyExternalMemory: Option<CuDestroyExternalMemory>,
+        cuImportExternalSemaphore: Option<CuImportExternalSemaphore>,
+        cuWaitExternalSemaphoresAsync: Option<CuWaitExternalSemaphoresAsync>,
+        cuSignalExternalSemaphoresAsync: Option<CuSignalExternalSemaphoresAsync>,
+        cuDestroyExternalSemaphore: Option<CuDestroyExternalSemaphore>,
     }
 
     unsafe impl Send for CudaFns {}
@@ -284,6 +400,12 @@ mod cuda_driver {
                 .map_err(|_| CudaError::SharedObjectSymbolNotFound)?
         };
 
+        macro_rules! opt_sym {
+            ($name:literal, $ty:ty) => {{
+                unsafe { lib.get::<$ty>($name) }.ok().map(|symbol| *symbol)
+            }};
+        }
+
         Ok(CudaFns {
             cuInit: sym!(b"cuInit\0", CuInit),
             cuDeviceGetCount: sym!(b"cuDeviceGetCount\0", CuDeviceGetCount),
@@ -319,6 +441,22 @@ mod cuda_driver {
             cuEventElapsedTime: sym!(b"cuEventElapsedTime\0", CuEventElapsedTime),
             cuMemcpyHtoDAsync_v2: sym!(b"cuMemcpyHtoDAsync_v2\0", CuMemcpyHtoDAsync),
             cuMemcpyDtoHAsync_v2: sym!(b"cuMemcpyDtoHAsync_v2\0", CuMemcpyDtoHAsync),
+            cuImportExternalMemory: opt_sym!(b"cuImportExternalMemory\0", CuImportExternalMemory),
+            cuExternalMemoryGetMappedBuffer: opt_sym!(
+                b"cuExternalMemoryGetMappedBuffer\0",
+                CuExternalMemoryGetMappedBuffer
+            ),
+            cuDestroyExternalMemory: opt_sym!(b"cuDestroyExternalMemory\0", CuDestroyExternalMemory),
+            cuImportExternalSemaphore: opt_sym!(b"cuImportExternalSemaphore\0", CuImportExternalSemaphore),
+            cuWaitExternalSemaphoresAsync: opt_sym!(
+                b"cuWaitExternalSemaphoresAsync\0",
+                CuWaitExternalSemaphoresAsync
+            ),
+            cuSignalExternalSemaphoresAsync: opt_sym!(
+                b"cuSignalExternalSemaphoresAsync\0",
+                CuSignalExternalSemaphoresAsync
+            ),
+            cuDestroyExternalSemaphore: opt_sym!(b"cuDestroyExternalSemaphore\0", CuDestroyExternalSemaphore),
             _lib: lib,
         })
     }
@@ -505,6 +643,111 @@ mod cuda_driver {
 
     pub unsafe fn cuDeviceComputeCapability(major: *mut c_int, minor: *mut c_int, dev: CUdevice) -> c_int {
         dispatch!(cuDeviceComputeCapability(major, minor, dev))
+    }
+
+    pub fn supports_external_interop_fns() -> bool {
+        match fns() {
+            Ok(fns) => {
+                fns.cuImportExternalMemory.is_some()
+                    && fns.cuExternalMemoryGetMappedBuffer.is_some()
+                    && fns.cuDestroyExternalMemory.is_some()
+                    && fns.cuImportExternalSemaphore.is_some()
+                    && fns.cuWaitExternalSemaphoresAsync.is_some()
+                    && fns.cuSignalExternalSemaphoresAsync.is_some()
+                    && fns.cuDestroyExternalSemaphore.is_some()
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub unsafe fn cuImportExternalMemory(
+        extMem_out: *mut CUexternalMemory,
+        memHandleDesc: *const CudaExternalMemoryHandleDesc,
+    ) -> c_int {
+        match fns() {
+            Ok(fns) => match fns.cuImportExternalMemory {
+                Some(f) => f(extMem_out, memHandleDesc),
+                None => CudaError::SharedObjectSymbolNotFound as c_int,
+            },
+            Err(err) => err as c_int,
+        }
+    }
+
+    pub unsafe fn cuExternalMemoryGetMappedBuffer(
+        devPtr: *mut CUdeviceptr,
+        extMem: CUexternalMemory,
+        bufferDesc: *const CudaExternalMemoryBufferDesc,
+    ) -> c_int {
+        match fns() {
+            Ok(fns) => match fns.cuExternalMemoryGetMappedBuffer {
+                Some(f) => f(devPtr, extMem, bufferDesc),
+                None => CudaError::SharedObjectSymbolNotFound as c_int,
+            },
+            Err(err) => err as c_int,
+        }
+    }
+
+    pub unsafe fn cuDestroyExternalMemory(extMem: CUexternalMemory) -> c_int {
+        match fns() {
+            Ok(fns) => match fns.cuDestroyExternalMemory {
+                Some(f) => f(extMem),
+                None => CudaError::SharedObjectSymbolNotFound as c_int,
+            },
+            Err(err) => err as c_int,
+        }
+    }
+
+    pub unsafe fn cuImportExternalSemaphore(
+        extSem_out: *mut CUexternalSemaphore,
+        semHandleDesc: *const CudaExternalSemaphoreHandleDesc,
+    ) -> c_int {
+        match fns() {
+            Ok(fns) => match fns.cuImportExternalSemaphore {
+                Some(f) => f(extSem_out, semHandleDesc),
+                None => CudaError::SharedObjectSymbolNotFound as c_int,
+            },
+            Err(err) => err as c_int,
+        }
+    }
+
+    pub unsafe fn cuWaitExternalSemaphoresAsync(
+        extSemArray: *const CUexternalSemaphore,
+        paramsArray: *const CudaExternalSemaphoreWaitParams,
+        numExtSems: c_uint,
+        stream: CUstream,
+    ) -> c_int {
+        match fns() {
+            Ok(fns) => match fns.cuWaitExternalSemaphoresAsync {
+                Some(f) => f(extSemArray, paramsArray, numExtSems, stream),
+                None => CudaError::SharedObjectSymbolNotFound as c_int,
+            },
+            Err(err) => err as c_int,
+        }
+    }
+
+    pub unsafe fn cuSignalExternalSemaphoresAsync(
+        extSemArray: *const CUexternalSemaphore,
+        paramsArray: *const CudaExternalSemaphoreSignalParams,
+        numExtSems: c_uint,
+        stream: CUstream,
+    ) -> c_int {
+        match fns() {
+            Ok(fns) => match fns.cuSignalExternalSemaphoresAsync {
+                Some(f) => f(extSemArray, paramsArray, numExtSems, stream),
+                None => CudaError::SharedObjectSymbolNotFound as c_int,
+            },
+            Err(err) => err as c_int,
+        }
+    }
+
+    pub unsafe fn cuDestroyExternalSemaphore(extSem: CUexternalSemaphore) -> c_int {
+        match fns() {
+            Ok(fns) => match fns.cuDestroyExternalSemaphore {
+                Some(f) => f(extSem),
+                None => CudaError::SharedObjectSymbolNotFound as c_int,
+            },
+            Err(err) => err as c_int,
+        }
     }
 }
 
@@ -3163,6 +3406,333 @@ pub extern "C" fn rt_cuda_get_error_string(error_code: i64) -> *const c_char {
     }
 }
 
+// =============================================================================
+// External Memory & Semaphore Interop (Vulkan <-> CUDA OPAQUE_FD)
+// =============================================================================
+
+#[cfg(feature = "cuda")]
+#[derive(Clone, Copy)]
+struct CudaExtMemEntry {
+    ext_mem: usize,
+    dev_ptr: CUdeviceptr,
+    #[allow(dead_code)]
+    size: u64,
+}
+
+#[cfg(feature = "cuda")]
+static NEXT_CUDA_EXT_MEM_HANDLE: AtomicI64 = AtomicI64::new(1);
+#[cfg(feature = "cuda")]
+static CUDA_EXT_MEMS: OnceLock<Mutex<HashMap<i64, CudaExtMemEntry>>> = OnceLock::new();
+#[cfg(feature = "cuda")]
+static NEXT_CUDA_EXT_SEM_HANDLE: AtomicI64 = AtomicI64::new(1);
+#[cfg(feature = "cuda")]
+static CUDA_EXT_SEMS: OnceLock<Mutex<HashMap<i64, usize>>> = OnceLock::new();
+
+#[cfg(feature = "cuda")]
+fn cuda_ext_mems() -> &'static Mutex<HashMap<i64, CudaExtMemEntry>> {
+    CUDA_EXT_MEMS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(feature = "cuda")]
+fn cuda_ext_sems() -> &'static Mutex<HashMap<i64, usize>> {
+    CUDA_EXT_SEMS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[no_mangle]
+#[cfg(feature = "cuda")]
+pub extern "C" fn rt_cuda_vulkan_interop_supported(cuda_dev: i64) -> i64 {
+    if cuda_dev < 0 || init_cuda().is_err() || !supports_external_interop_fns() {
+        return 0;
+    }
+    let mut dev: CUdevice = 0;
+    let mut uuid = CUuuid::default();
+    unsafe {
+        if cuDeviceGet(&mut dev, cuda_dev as c_int) != 0 {
+            return 0;
+        }
+        if cuDeviceGetUuid(&mut uuid, dev) != 0 {
+            return 0;
+        }
+    }
+    #[cfg(feature = "vulkan")]
+    {
+        if let Some((vk_uuid, vk_interop)) = crate::vulkan_graphics_runtime::selected_vulkan_device_uuid_and_interop() {
+            if vk_interop && vk_uuid == uuid.bytes {
+                return 1;
+            }
+        }
+    }
+    0
+}
+
+#[no_mangle]
+#[cfg(not(feature = "cuda"))]
+pub extern "C" fn rt_cuda_vulkan_interop_supported(_cuda_dev: i64) -> i64 {
+    0
+}
+
+#[no_mangle]
+#[cfg(feature = "cuda")]
+pub extern "C" fn rt_cuda_import_external_memory_fd(fd: i64, size: i64) -> i64 {
+    if fd < 0 || size <= 0 || fd > i64::from(c_int::MAX) {
+        return -1;
+    }
+    if !supports_external_interop_fns() {
+        return -(CudaError::SharedObjectSymbolNotFound as i64);
+    }
+    if let Err(err) = ensure_default_context_current() {
+        return -(err as i64);
+    }
+    let handle_desc = CudaExternalMemoryHandleDesc {
+        handle_type: CUDA_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD,
+        fd: fd as c_int,
+        size: size as u64,
+        flags: 0,
+        ..Default::default()
+    };
+    let mut ext_mem: CUexternalMemory = ptr::null_mut();
+    let import_err = unsafe { cuImportExternalMemory(&mut ext_mem, &handle_desc) };
+    if import_err != 0 || ext_mem.is_null() {
+        return -(import_err.max(1) as i64);
+    }
+    let buf_desc = CudaExternalMemoryBufferDesc {
+        offset: 0,
+        size: size as u64,
+        flags: 0,
+        ..Default::default()
+    };
+    let mut dev_ptr: CUdeviceptr = 0;
+    let map_err = unsafe { cuExternalMemoryGetMappedBuffer(&mut dev_ptr, ext_mem, &buf_desc) };
+    if map_err != 0 || dev_ptr == 0 {
+        unsafe {
+            let _ = cuDestroyExternalMemory(ext_mem);
+        }
+        return -(map_err.max(1) as i64);
+    }
+    let handle = NEXT_CUDA_EXT_MEM_HANDLE.fetch_add(1, Ordering::Relaxed);
+    let Ok(mut guard) = cuda_ext_mems().lock() else {
+        unsafe {
+            let _ = cuMemFree_v2(dev_ptr);
+            let _ = cuDestroyExternalMemory(ext_mem);
+        }
+        return -1;
+    };
+    guard.insert(
+        handle,
+        CudaExtMemEntry {
+            ext_mem: ext_mem as usize,
+            dev_ptr,
+            size: size as u64,
+        },
+    );
+    handle
+}
+
+#[no_mangle]
+#[cfg(not(feature = "cuda"))]
+pub extern "C" fn rt_cuda_import_external_memory_fd(_fd: i64, _size: i64) -> i64 {
+    -3
+}
+
+#[no_mangle]
+#[cfg(feature = "cuda")]
+pub extern "C" fn rt_cuda_external_memory_devptr(handle: i64) -> i64 {
+    if handle <= 0 {
+        return 0;
+    }
+    let Ok(guard) = cuda_ext_mems().lock() else {
+        return 0;
+    };
+    guard.get(&handle).map(|entry| entry.dev_ptr as i64).unwrap_or(0)
+}
+
+#[no_mangle]
+#[cfg(not(feature = "cuda"))]
+pub extern "C" fn rt_cuda_external_memory_devptr(_handle: i64) -> i64 {
+    0
+}
+
+#[no_mangle]
+#[cfg(feature = "cuda")]
+pub extern "C" fn rt_cuda_destroy_external_memory(handle: i64) -> i64 {
+    if handle <= 0 {
+        return -1;
+    }
+    let entry = {
+        let Ok(mut guard) = cuda_ext_mems().lock() else {
+            return -1;
+        };
+        guard.remove(&handle)
+    };
+    let Some(entry) = entry else {
+        return -1;
+    };
+    let _ = ensure_default_context_current();
+    let free_err = unsafe { cuMemFree_v2(entry.dev_ptr) };
+    let destroy_err = unsafe { cuDestroyExternalMemory(entry.ext_mem as CUexternalMemory) };
+    if free_err != 0 {
+        return -(free_err as i64);
+    }
+    if destroy_err != 0 {
+        return -(destroy_err as i64);
+    }
+    0
+}
+
+#[no_mangle]
+#[cfg(not(feature = "cuda"))]
+pub extern "C" fn rt_cuda_destroy_external_memory(_handle: i64) -> i64 {
+    -3
+}
+
+#[no_mangle]
+#[cfg(feature = "cuda")]
+pub extern "C" fn rt_cuda_import_external_semaphore_fd(fd: i64) -> i64 {
+    if fd < 0 || fd > i64::from(c_int::MAX) {
+        return -1;
+    }
+    if !supports_external_interop_fns() {
+        return -(CudaError::SharedObjectSymbolNotFound as i64);
+    }
+    if let Err(err) = ensure_default_context_current() {
+        return -(err as i64);
+    }
+    let handle_desc = CudaExternalSemaphoreHandleDesc {
+        handle_type: CUDA_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD,
+        fd: fd as c_int,
+        flags: 0,
+        ..Default::default()
+    };
+    let mut ext_sem: CUexternalSemaphore = ptr::null_mut();
+    let err = unsafe { cuImportExternalSemaphore(&mut ext_sem, &handle_desc) };
+    if err != 0 || ext_sem.is_null() {
+        return -(err.max(1) as i64);
+    }
+    let handle = NEXT_CUDA_EXT_SEM_HANDLE.fetch_add(1, Ordering::Relaxed);
+    let Ok(mut guard) = cuda_ext_sems().lock() else {
+        unsafe {
+            let _ = cuDestroyExternalSemaphore(ext_sem);
+        }
+        return -1;
+    };
+    guard.insert(handle, ext_sem as usize);
+    handle
+}
+
+#[no_mangle]
+#[cfg(not(feature = "cuda"))]
+pub extern "C" fn rt_cuda_import_external_semaphore_fd(_fd: i64) -> i64 {
+    -3
+}
+
+#[no_mangle]
+#[cfg(feature = "cuda")]
+pub extern "C" fn rt_cuda_wait_external_semaphore(sem_handle: i64, stream: i64) -> i64 {
+    if sem_handle <= 0 || stream < 0 {
+        return -1;
+    }
+    let sem_ptr = {
+        let Ok(guard) = cuda_ext_sems().lock() else {
+            return -1;
+        };
+        guard.get(&sem_handle).copied()
+    };
+    let Some(sem_ptr) = sem_ptr else {
+        return -1;
+    };
+    if let Err(err) = ensure_default_context_current() {
+        return -(err as i64);
+    }
+    let sem = sem_ptr as CUexternalSemaphore;
+    let params = CudaExternalSemaphoreWaitParams::default();
+    let cu_stream = if stream == 0 {
+        ptr::null_mut()
+    } else {
+        stream as CUstream
+    };
+    let err = unsafe { cuWaitExternalSemaphoresAsync(&sem, &params, 1, cu_stream) };
+    if err != 0 {
+        -(err as i64)
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+#[cfg(not(feature = "cuda"))]
+pub extern "C" fn rt_cuda_wait_external_semaphore(_sem_handle: i64, _stream: i64) -> i64 {
+    -3
+}
+
+#[no_mangle]
+#[cfg(feature = "cuda")]
+pub extern "C" fn rt_cuda_signal_external_semaphore(sem_handle: i64, stream: i64) -> i64 {
+    if sem_handle <= 0 || stream < 0 {
+        return -1;
+    }
+    let sem_ptr = {
+        let Ok(guard) = cuda_ext_sems().lock() else {
+            return -1;
+        };
+        guard.get(&sem_handle).copied()
+    };
+    let Some(sem_ptr) = sem_ptr else {
+        return -1;
+    };
+    if let Err(err) = ensure_default_context_current() {
+        return -(err as i64);
+    }
+    let sem = sem_ptr as CUexternalSemaphore;
+    let params = CudaExternalSemaphoreSignalParams::default();
+    let cu_stream = if stream == 0 {
+        ptr::null_mut()
+    } else {
+        stream as CUstream
+    };
+    let err = unsafe { cuSignalExternalSemaphoresAsync(&sem, &params, 1, cu_stream) };
+    if err != 0 {
+        -(err as i64)
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+#[cfg(not(feature = "cuda"))]
+pub extern "C" fn rt_cuda_signal_external_semaphore(_sem_handle: i64, _stream: i64) -> i64 {
+    -3
+}
+
+#[no_mangle]
+#[cfg(feature = "cuda")]
+pub extern "C" fn rt_cuda_destroy_external_semaphore(sem_handle: i64) -> i64 {
+    if sem_handle <= 0 {
+        return -1;
+    }
+    let sem_ptr = {
+        let Ok(mut guard) = cuda_ext_sems().lock() else {
+            return -1;
+        };
+        guard.remove(&sem_handle)
+    };
+    let Some(sem_ptr) = sem_ptr else {
+        return -1;
+    };
+    let _ = ensure_default_context_current();
+    let err = unsafe { cuDestroyExternalSemaphore(sem_ptr as CUexternalSemaphore) };
+    if err != 0 {
+        -(err as i64)
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+#[cfg(not(feature = "cuda"))]
+pub extern "C" fn rt_cuda_destroy_external_semaphore(_sem_handle: i64) -> i64 {
+    -3
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -3601,5 +4171,134 @@ mod tests {
         // A negative value is the CUresult of a failed create, never a handle.
         assert_eq!(rt_cuda_ctx_destroy(0), -1);
         assert_eq!(rt_cuda_ctx_destroy(-2), -1);
+    }
+
+    #[test]
+    fn cuda_external_interop_struct_layouts() {
+        assert_eq!(std::mem::size_of::<CudaExternalMemoryHandleDesc>(), 104);
+        assert_eq!(std::mem::size_of::<CudaExternalMemoryBufferDesc>(), 88);
+        assert_eq!(std::mem::size_of::<CudaExternalSemaphoreHandleDesc>(), 96);
+        assert_eq!(std::mem::size_of::<CudaExternalSemaphoreSignalParams>(), 144);
+        assert_eq!(std::mem::size_of::<CudaExternalSemaphoreWaitParams>(), 144);
+    }
+
+    #[test]
+    #[cfg(all(feature = "cuda", feature = "vulkan", unix))]
+    fn test_gb10_cuda_vulkan_external_memory_zero_copy_interop() {
+        extern "C" {
+            fn rt_vulkan_init() -> i64;
+            fn rt_vulkan_select_device(id: i64) -> i64;
+            fn rt_vulkan_supports_external_interop() -> i64;
+            fn rt_vulkan_device_uuid_identity() -> i64;
+            fn rt_vulkan_alloc_external_buffer(size: i64, usage: i64) -> i64;
+            fn rt_vulkan_export_buffer_fd(handle: i64) -> i64;
+            fn rt_vulkan_free_buffer(handle: i64) -> i64;
+            fn rt_vulkan_copy_to_buffer_raw(handle: i64, data_ptr: i64, byte_count: i64, offset: i64) -> i64;
+            fn rt_vulkan_copy_from_buffer_raw(data_ptr: i64, byte_count: i64, handle: i64, offset: i64) -> i64;
+            fn rt_vulkan_create_external_semaphore() -> i64;
+            fn rt_vulkan_export_semaphore_fd(sem: i64) -> i64;
+            fn rt_vulkan_destroy_semaphore(sem: i64) -> i64;
+            fn rt_vulkan_begin_compute() -> i64;
+            fn rt_vulkan_end_compute(cmd: i64) -> i64;
+            fn rt_vulkan_submit_with_semaphores(cmd: i64, wait_sem: i64, signal_sem: i64) -> i64;
+            fn rt_vulkan_wait_fence(fence: i64, timeout_ns: i64) -> i64;
+            fn rt_vulkan_destroy_fence(fence: i64) -> i64;
+            fn rt_vulkan_wait_idle() -> i64;
+            fn rt_vulkan_shutdown() -> i64;
+        }
+
+        let Ok(cuda_count) = get_device_count() else {
+            return;
+        };
+        if cuda_count <= 0 {
+            return;
+        }
+        unsafe {
+            assert_eq!(rt_vulkan_init(), 1, "Vulkan init failed");
+            assert_eq!(rt_vulkan_select_device(0), 1, "Vulkan select_device(0) failed");
+            if rt_vulkan_supports_external_interop() != 1 {
+                let _ = rt_vulkan_shutdown();
+                return;
+            }
+            assert_eq!(
+                rt_cuda_vulkan_interop_supported(0),
+                1,
+                "CUDA/Vulkan device UUID or interop check failed"
+            );
+            assert_ne!(rt_vulkan_device_uuid_identity(), 0);
+            assert_eq!(rt_vulkan_device_uuid_identity(), rt_cuda_device_identity(0));
+
+            let count = 256usize;
+            let byte_size = (count * std::mem::size_of::<u32>()) as i64;
+            let vk_buf = rt_vulkan_alloc_external_buffer(byte_size, 0x83);
+            assert!(vk_buf > 0, "external buffer alloc failed: {vk_buf}");
+
+            let buf_fd = rt_vulkan_export_buffer_fd(vk_buf);
+            assert!(buf_fd >= 0, "export buffer fd failed: {buf_fd}");
+
+            let cuda_mem = rt_cuda_import_external_memory_fd(buf_fd, byte_size);
+            assert!(cuda_mem > 0, "CUDA import external memory failed: {cuda_mem}");
+            let dev_ptr = rt_cuda_external_memory_devptr(cuda_mem);
+            assert!(dev_ptr > 0, "CUDA mapped external devptr invalid: {dev_ptr}");
+
+            let vk_to_cuda_sem = rt_vulkan_create_external_semaphore();
+            let cuda_to_vk_sem = rt_vulkan_create_external_semaphore();
+            assert!(vk_to_cuda_sem > 0 && cuda_to_vk_sem > 0);
+            let vk_to_cuda_fd = rt_vulkan_export_semaphore_fd(vk_to_cuda_sem);
+            let cuda_to_vk_fd = rt_vulkan_export_semaphore_fd(cuda_to_vk_sem);
+            assert!(vk_to_cuda_fd >= 0 && cuda_to_vk_fd >= 0);
+
+            let cu_wait_sem = rt_cuda_import_external_semaphore_fd(vk_to_cuda_fd);
+            let cu_signal_sem = rt_cuda_import_external_semaphore_fd(cuda_to_vk_fd);
+            assert!(cu_wait_sem > 0 && cu_signal_sem > 0);
+
+            let input = vec![0x1122_3344_u32; count];
+            assert_eq!(
+                rt_vulkan_copy_to_buffer_raw(vk_buf, input.as_ptr() as i64, byte_size, 0),
+                1,
+                "Vulkan initial buffer upload failed"
+            );
+
+            let cmd1 = rt_vulkan_begin_compute();
+            assert!(cmd1 > 0);
+            assert_eq!(rt_vulkan_end_compute(cmd1), 1);
+            let fence1 = rt_vulkan_submit_with_semaphores(cmd1, 0, vk_to_cuda_sem);
+            assert!(fence1 > 0, "Vulkan signal submit failed: {fence1}");
+
+            assert_eq!(rt_cuda_wait_external_semaphore(cu_wait_sem, 0), 0);
+            assert_eq!(rt_cuda_memset_d32(dev_ptr, 0xAABB_CCDD_u32 as i64, count as i64), 0);
+            assert_eq!(rt_cuda_signal_external_semaphore(cu_signal_sem, 0), 0);
+
+            let cmd2 = rt_vulkan_begin_compute();
+            assert!(cmd2 > 0);
+            assert_eq!(rt_vulkan_end_compute(cmd2), 1);
+            let fence2 = rt_vulkan_submit_with_semaphores(cmd2, cuda_to_vk_sem, 0);
+            assert!(fence2 > 0, "Vulkan wait submit failed: {fence2}");
+            assert_eq!(rt_vulkan_wait_fence(fence2, 5_000_000_000), 1);
+            assert_eq!(rt_vulkan_wait_fence(fence1, 5_000_000_000), 1);
+            assert_eq!(rt_vulkan_destroy_fence(fence1), 1);
+            assert_eq!(rt_vulkan_destroy_fence(fence2), 1);
+            assert_eq!(rt_vulkan_wait_idle(), 1);
+
+            let mut output = vec![0_u32; count];
+            assert_eq!(
+                rt_vulkan_copy_from_buffer_raw(output.as_mut_ptr() as i64, byte_size, vk_buf, 0),
+                1,
+                "Vulkan readback failed"
+            );
+            assert!(
+                output.iter().all(|&px| px == 0xAABB_CCDD_u32),
+                "zero-copy CUDA->Vulkan update mismatch: first={:#x}",
+                output[0]
+            );
+
+            assert_eq!(rt_cuda_destroy_external_semaphore(cu_wait_sem), 0);
+            assert_eq!(rt_cuda_destroy_external_semaphore(cu_signal_sem), 0);
+            assert_eq!(rt_cuda_destroy_external_memory(cuda_mem), 0);
+            assert_eq!(rt_vulkan_destroy_semaphore(vk_to_cuda_sem), 1);
+            assert_eq!(rt_vulkan_destroy_semaphore(cuda_to_vk_sem), 1);
+            assert_eq!(rt_vulkan_free_buffer(vk_buf), 1);
+            assert_eq!(rt_vulkan_shutdown(), 1);
+        }
     }
 }

@@ -1,0 +1,476 @@
+#![allow(unnamed_duplicate_typed_args)]
+#![allow(primitive_api)]  # Low-level CUDA/Vulkan SFFI external FD handles and 2D coordinates
+# 2D Engine — Hybrid CUDA + Vulkan Zero-Copy Interop Backend
+#
+# Shares a single GPU device-local framebuffer between Vulkan compute/graphics
+# and CUDA kernels via VK_KHR_external_memory_fd + cuImportExternalMemory and
+# synchronizes cross-API ownership handoffs on the GPU timeline via
+# VK_KHR_external_semaphore_fd + cuImportExternalSemaphore (ZERO host mirror,
+# ZERO CPU staging bounce between backends).
+#
+# Usage:
+#   use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend, probe_cuda_vulkan_2d}
+
+use std.gc_async_mut.gpu.engine2d.backend.{RenderBackend, Engine2DReadback, engine2d_readback, engine2d_readback_with_identity}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{BackendProbeResult, BackendStatus, backend_probe_initialized}
+use std.gc_async_mut.gpu.engine2d.backend_cuda.{CudaBackend, cuda_shared_session, cuda_device_name}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan.{
+    VulkanBackend,
+    vulkan_set_pending_wait_semaphore, vulkan_take_pending_wait_semaphore
+}
+use std.gc_async_mut.gpu.engine2d.vulkan_session.{vulkan_shared_session}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_font_types.{VulkanFontCompositeEvidence}
+use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
+    vulkan_sffi_is_available, vulkan_sffi_supports_external_interop,
+    vulkan_sffi_device_uuid_identity, vulkan_sffi_alloc_external_buffer,
+    vulkan_sffi_export_buffer_fd, vulkan_sffi_free_buffer,
+    vulkan_sffi_create_external_semaphore, vulkan_sffi_export_semaphore_fd,
+    vulkan_sffi_destroy_semaphore, vulkan_sffi_begin_compute,
+    vulkan_sffi_cmd_compute_barrier, vulkan_sffi_end_compute,
+    vulkan_sffi_submit_with_semaphores, vulkan_sffi_wait_fence,
+    vulkan_sffi_destroy_fence, vulkan_sffi_wait_idle, vulkan_sffi_last_error
+}
+use std.nogc_sync_mut.gpu.engine2d.sffi_cuda.{
+    cuda_sffi_vulkan_interop_supported, cuda_sffi_import_external_memory_fd,
+    cuda_sffi_external_memory_devptr, cuda_sffi_destroy_external_memory,
+    cuda_sffi_import_external_semaphore_fd, cuda_sffi_wait_external_semaphore,
+    cuda_sffi_signal_external_semaphore, cuda_sffi_destroy_external_semaphore
+}
+
+val _VK_EXTERNAL_FB_USAGE: i64 = 0x83
+val _VK_FENCE_TIMEOUT_NS: i64 = 5000000000
+
+pub fn probe_cuda_vulkan_2d() -> BackendProbeResult:
+    """Probe whether CUDA + Vulkan zero-copy external memory/semaphore interop is supported."""
+    if not vulkan_sffi_is_available():
+        return BackendProbeResult.unavailable("cuda_vulkan", "Vulkan runtime unavailable for cuda_vulkan interop")
+    val vk_sess = vulkan_shared_session()
+    if not vk_sess.is_valid():
+        val err = vulkan_sffi_last_error()
+        return BackendProbeResult.unavailable("cuda_vulkan", if err != "": err else: "Vulkan shared session unavailable for cuda_vulkan interop")
+    if not vulkan_sffi_supports_external_interop():
+        return BackendProbeResult.unavailable("cuda_vulkan", "Vulkan external memory/semaphore FD interop unavailable")
+    if not cuda_sffi_vulkan_interop_supported(0):
+        return BackendProbeResult.unavailable("cuda_vulkan", "CUDA external memory/semaphore interop unavailable or device UUID mismatch")
+    val uuid_id = vulkan_sffi_device_uuid_identity()
+    if uuid_id <= 0:
+        return BackendProbeResult.unavailable("cuda_vulkan", "Vulkan device UUID identity unavailable")
+    var r = BackendProbeResult.create(
+        "cuda_vulkan",
+        BackendStatus.Initialized,
+        "cuda+vulkan",
+        "vk_khr_external_fd+cu_import_external",
+        "ptx+spirv",
+        "CUDA + Vulkan external FD zero-copy interop ready on " + cuda_device_name(0)
+    )
+    r.has_compute = true
+    r.has_graphics = true
+    r.has_present = true
+    r
+
+pub class CudaVulkanBackend:
+    vk: VulkanBackend
+    cuda: CudaBackend
+    vk_ext_fb: i64
+    cuda_ext_mem: i64
+    cuda_devptr: i64
+    vk_sem_vk_to_cuda: i64
+    cuda_sem_vk_to_cuda: i64
+    vk_sem_cuda_to_vk: i64
+    cuda_sem_cuda_to_vk: i64
+    pending_vk_fence: i64
+    owner: i32
+    cuda_dirty: bool
+    handoff_count: i64
+    vk_to_cuda_handoffs: i64
+    cuda_to_vk_handoffs: i64
+    w: i32
+    h: i32
+    clip_enabled: bool
+    has_mask: bool
+    initialized: bool
+    last_error: text
+    last_probe: BackendProbeResult
+
+    static fn create() -> CudaVulkanBackend:
+        CudaVulkanBackend(
+            vk: VulkanBackend.create(),
+            cuda: CudaBackend.create(),
+            vk_ext_fb: 0,
+            cuda_ext_mem: 0,
+            cuda_devptr: 0,
+            vk_sem_vk_to_cuda: 0,
+            cuda_sem_vk_to_cuda: 0,
+            vk_sem_cuda_to_vk: 0,
+            cuda_sem_cuda_to_vk: 0,
+            pending_vk_fence: 0,
+            owner: 0,
+            cuda_dirty: false,
+            handoff_count: 0,
+            vk_to_cuda_handoffs: 0,
+            cuda_to_vk_handoffs: 0,
+            w: 0,
+            h: 0,
+            clip_enabled: false,
+            has_mask: false,
+            initialized: false,
+            last_error: "",
+            last_probe: BackendProbeResult.unavailable("cuda_vulkan", "not initialized")
+        )
+
+    me _release_interop_handles():
+        if self.cuda_sem_vk_to_cuda != 0:
+            val _d1 = cuda_sffi_destroy_external_semaphore(self.cuda_sem_vk_to_cuda)
+            self.cuda_sem_vk_to_cuda = 0
+        if self.cuda_sem_cuda_to_vk != 0:
+            val _d2 = cuda_sffi_destroy_external_semaphore(self.cuda_sem_cuda_to_vk)
+            self.cuda_sem_cuda_to_vk = 0
+        if self.cuda.initialized or self.cuda.owns_session:
+            self.cuda.shutdown()
+        if self.cuda_ext_mem != 0:
+            val _dm = cuda_sffi_destroy_external_memory(self.cuda_ext_mem)
+            self.cuda_ext_mem = 0
+        self.cuda_devptr = 0
+        if self.vk.initialized or self.vk.owns_session:
+            self.vk.shutdown()
+        if self.vk_ext_fb > 0:
+            val _fb = vulkan_sffi_free_buffer(self.vk_ext_fb)
+            self.vk_ext_fb = 0
+        if self.vk_sem_vk_to_cuda > 0:
+            val _sv1 = vulkan_sffi_destroy_semaphore(self.vk_sem_vk_to_cuda)
+            self.vk_sem_vk_to_cuda = 0
+        if self.vk_sem_cuda_to_vk > 0:
+            val _sv2 = vulkan_sffi_destroy_semaphore(self.vk_sem_cuda_to_vk)
+            self.vk_sem_cuda_to_vk = 0
+
+    me _retire_pending_vk_fence():
+        if self.pending_vk_fence > 0:
+            val _w = vulkan_sffi_wait_fence(self.pending_vk_fence, _VK_FENCE_TIMEOUT_NS)
+            val _d = vulkan_sffi_destroy_fence(self.pending_vk_fence)
+            self.pending_vk_fence = 0
+
+    me _acquire_for_cuda():
+        if not self.initialized:
+            return
+        if self.owner == 1:
+            val _sb = self.vk.submit_batch()
+            self._retire_pending_vk_fence()
+            val pending_wait = vulkan_take_pending_wait_semaphore()
+            val cmd = vulkan_sffi_begin_compute()
+            if cmd > 0:
+                val _bar = vulkan_sffi_cmd_compute_barrier(cmd)
+                if vulkan_sffi_end_compute(cmd):
+                    val fence = vulkan_sffi_submit_with_semaphores(cmd, pending_wait, self.vk_sem_vk_to_cuda)
+                    if fence > 0:
+                        self.pending_vk_fence = fence
+                        val _cw = cuda_sffi_wait_external_semaphore(self.cuda_sem_vk_to_cuda, 0)
+                        self.handoff_count = self.handoff_count + 1
+                        self.vk_to_cuda_handoffs = self.vk_to_cuda_handoffs + 1
+                    else:
+                        val _wi = vulkan_sffi_wait_idle()
+                else:
+                    val _wi = vulkan_sffi_wait_idle()
+            else:
+                val _wi = vulkan_sffi_wait_idle()
+        self.owner = 2
+        self.cuda_dirty = true
+        self.cuda.device_current = true
+        self.cuda.mirror_current = false
+        self.vk.host_mirror_valid = false
+        self.vk.host_mirror_frame_fresh = false
+        self.vk.present_damage_valid = false
+
+    me _acquire_for_vk():
+        if not self.initialized:
+            return
+        if self.owner == 2:
+            if cuda_sffi_signal_external_semaphore(self.cuda_sem_cuda_to_vk, 0):
+                vulkan_set_pending_wait_semaphore(self.vk_sem_cuda_to_vk)
+                self.handoff_count = self.handoff_count + 1
+                self.cuda_to_vk_handoffs = self.cuda_to_vk_handoffs + 1
+            else:
+                self.cuda.session.sync()
+        self.owner = 1
+        self.vk.dirty = true
+        self.vk.host_mirror_valid = false
+        self.vk.host_mirror_frame_fresh = false
+        self.vk.present_damage_valid = false
+
+    me _drain_for_readback():
+        if not self.initialized:
+            return
+        if self.owner == 2:
+            self._acquire_for_vk()
+        if self.owner == 1:
+            val _sb = self.vk.submit_batch()
+        val rem_wait = vulkan_take_pending_wait_semaphore()
+        if rem_wait > 0:
+            val cmd = vulkan_sffi_begin_compute()
+            if cmd > 0:
+                val _bar = vulkan_sffi_cmd_compute_barrier(cmd)
+                if vulkan_sffi_end_compute(cmd):
+                    val fence = vulkan_sffi_submit_with_semaphores(cmd, rem_wait, 0)
+                    if fence > 0:
+                        val _wf = vulkan_sffi_wait_fence(fence, _VK_FENCE_TIMEOUT_NS)
+                        val _df = vulkan_sffi_destroy_fence(fence)
+                    else:
+                        val _wi = vulkan_sffi_wait_idle()
+                else:
+                    val _wi = vulkan_sffi_wait_idle()
+            else:
+                val _wi = vulkan_sffi_wait_idle()
+        self._retire_pending_vk_fence()
+        if self.cuda.session.is_valid():
+            self.cuda.session.sync()
+        if self.cuda_dirty:
+            self.vk.dirty = true
+            self.vk.host_mirror_valid = false
+            self.vk.host_mirror_frame_fresh = false
+            self.vk.present_damage_valid = false
+            self.cuda_dirty = false
+        self.owner = 0
+
+    me init_with_sessions(width: i32, height: i32) -> bool:
+        self.init(width, height)
+
+    me composite_font_batch(origin_x: i32, origin_y: i32, batch: FontRenderBatch) -> VulkanFontCompositeEvidence:
+        self._acquire_for_vk()
+        self.vk.composite_font_batch(origin_x, origin_y, batch)
+
+    me get_handoff_count() -> i64:
+        self.handoff_count
+
+    me get_vk_to_cuda_handoffs() -> i64:
+        self.vk_to_cuda_handoffs
+
+    me get_cuda_to_vk_handoffs() -> i64:
+        self.cuda_to_vk_handoffs
+
+    fn device_uuid_identity() -> i64:
+        vulkan_sffi_device_uuid_identity()
+
+impl RenderBackend for CudaVulkanBackend:
+    fn name() -> text: "cuda_vulkan"
+
+    me init(width: i32, height: i32) -> bool:
+        if self.initialized:
+            return true
+        if width <= 0 or height <= 0:
+            self.last_error = "invalid cuda_vulkan framebuffer dimensions"
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
+        val probe = probe_cuda_vulkan_2d()
+        if not backend_probe_initialized(probe):
+            self.last_probe = probe
+            self.last_error = probe.reason
+            return false
+        val vk_sess = vulkan_shared_session()
+        if not vk_sess.is_valid():
+            val vk_err = vulkan_sffi_last_error()
+            self.last_error = if vk_err != "": vk_err else: "shared Vulkan session failed"
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
+        val cuda_sess = cuda_shared_session()
+        if not cuda_sess.is_valid():
+            self.last_error = "shared CUDA session failed"
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
+        val byte_size = (width as i64) * (height as i64) * 4
+        self.vk_ext_fb = vulkan_sffi_alloc_external_buffer(byte_size, _VK_EXTERNAL_FB_USAGE)
+        if self.vk_ext_fb <= 0:
+            self.last_error = "vulkan external buffer alloc failed: " + vulkan_sffi_last_error()
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
+        val mem_fd = vulkan_sffi_export_buffer_fd(self.vk_ext_fb)
+        if mem_fd < 0:
+            self.last_error = "vulkan export buffer fd failed: " + vulkan_sffi_last_error()
+            self._release_interop_handles()
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
+        self.cuda_ext_mem = cuda_sffi_import_external_memory_fd(mem_fd, byte_size)
+        if self.cuda_ext_mem == 0:
+            self.last_error = "cuda import external memory fd failed"
+            self._release_interop_handles()
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
+        self.cuda_devptr = cuda_sffi_external_memory_devptr(self.cuda_ext_mem)
+        if self.cuda_devptr == 0:
+            self.last_error = "cuda external memory mapped devptr failed"
+            self._release_interop_handles()
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
+        self.vk_sem_vk_to_cuda = vulkan_sffi_create_external_semaphore()
+        self.vk_sem_cuda_to_vk = vulkan_sffi_create_external_semaphore()
+        if self.vk_sem_vk_to_cuda <= 0 or self.vk_sem_cuda_to_vk <= 0:
+            self.last_error = "vulkan external semaphore creation failed"
+            self._release_interop_handles()
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
+        val fd_v2c = vulkan_sffi_export_semaphore_fd(self.vk_sem_vk_to_cuda)
+        val fd_c2v = vulkan_sffi_export_semaphore_fd(self.vk_sem_cuda_to_vk)
+        if fd_v2c < 0 or fd_c2v < 0:
+            self.last_error = "vulkan external semaphore export fd failed"
+            self._release_interop_handles()
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
+        self.cuda_sem_vk_to_cuda = cuda_sffi_import_external_semaphore_fd(fd_v2c)
+        self.cuda_sem_cuda_to_vk = cuda_sffi_import_external_semaphore_fd(fd_c2v)
+        if self.cuda_sem_vk_to_cuda == 0 or self.cuda_sem_cuda_to_vk == 0:
+            self.last_error = "cuda external semaphore import fd failed"
+            self._release_interop_handles()
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
+        self.vk = VulkanBackend.create()
+        if not self.vk.init_with_session_borrowed_fb(width, height, vk_sess, self.vk_ext_fb):
+            self.last_error = "vulkan borrowed-fb init failed: " + self.vk.last_error
+            self._release_interop_handles()
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
+        self.vk.enable_frame_batching()
+        self.cuda = CudaBackend.create()
+        if not self.cuda.init_with_session_borrowed_fb(width, height, cuda_sess, self.cuda_devptr):
+            self.last_error = "cuda borrowed-fb init failed: " + self.cuda.last_probe.reason
+            self._release_interop_handles()
+            self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
+            return false
+        self.w = width
+        self.h = height
+        self.clip_enabled = false
+        self.has_mask = false
+        self.owner = 0
+        self.cuda_dirty = false
+        self.handoff_count = 0
+        self.vk_to_cuda_handoffs = 0
+        self.cuda_to_vk_handoffs = 0
+        self.initialized = true
+        self.last_error = ""
+        self.last_probe = probe
+        true
+
+    me shutdown():
+        if not self.initialized and self.vk_ext_fb == 0 and self.cuda_ext_mem == 0:
+            return
+        self._drain_for_readback()
+        val _rem = vulkan_take_pending_wait_semaphore()
+        self._release_interop_handles()
+        self.initialized = false
+        self.w = 0
+        self.h = 0
+
+    me clear(color: u32):
+        self._acquire_for_cuda()
+        self.cuda.clear(color)
+
+    me draw_rect(x: i32, y: i32, w: i32, h: i32, color: u32):
+        self._acquire_for_vk()
+        self.vk.draw_rect(x, y, w, h, color)
+
+    me draw_rect_filled(x: i32, y: i32, w: i32, h: i32, color: u32):
+        if not self.has_mask:
+            self._acquire_for_cuda()
+            self.cuda.draw_rect_filled(x, y, w, h, color)
+        else:
+            self._acquire_for_vk()
+            self.vk.draw_rect_filled(x, y, w, h, color)
+
+    me draw_line(x1: i32, y1: i32, x2: i32, y2: i32, color: u32, thickness: i32):
+        if not self.clip_enabled and not self.has_mask:
+            self._acquire_for_cuda()
+            self.cuda.draw_line(x1, y1, x2, y2, color, thickness)
+        else:
+            self._acquire_for_vk()
+            self.vk.draw_line(x1, y1, x2, y2, color, thickness)
+
+    me draw_circle(cx: i32, cy: i32, r: i32, color: u32):
+        if not self.has_mask:
+            self._acquire_for_cuda()
+            self.cuda.draw_circle(cx, cy, r, color)
+        else:
+            self._acquire_for_vk()
+            self.vk.draw_circle(cx, cy, r, color)
+
+    me draw_circle_filled(cx: i32, cy: i32, r: i32, color: u32):
+        if not self.has_mask:
+            self._acquire_for_cuda()
+            self.cuda.draw_circle_filled(cx, cy, r, color)
+        else:
+            self._acquire_for_vk()
+            self.vk.draw_circle_filled(cx, cy, r, color)
+
+    me draw_rounded_rect(x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32):
+        if not self.has_mask:
+            self._acquire_for_cuda()
+            self.cuda.draw_rounded_rect(x, y, w, h, radius, color)
+        else:
+            self._acquire_for_vk()
+            self.vk.draw_rounded_rect(x, y, w, h, radius, color)
+
+    me draw_triangle_filled(x1: i32, y1: i32, x2: i32, y2: i32, x3: i32, y3: i32, color: u32):
+        if not self.has_mask:
+            self._acquire_for_cuda()
+            self.cuda.draw_triangle_filled(x1, y1, x2, y2, x3, y3, color)
+        else:
+            self._acquire_for_vk()
+            self.vk.draw_triangle_filled(x1, y1, x2, y2, x3, y3, color)
+
+    me draw_gradient_rect(x: i32, y: i32, w: i32, h: i32, top_color: u32, bottom_color: u32):
+        if not self.clip_enabled and not self.has_mask:
+            self._acquire_for_cuda()
+            self.cuda.draw_gradient_rect(x, y, w, h, top_color, bottom_color)
+        else:
+            self._acquire_for_vk()
+            self.vk.draw_gradient_rect(x, y, w, h, top_color, bottom_color)
+
+    me draw_text(x: i32, y: i32, text_val: text, color: u32, font_size: i32):
+        self._acquire_for_vk()
+        self.vk.draw_text(x, y, text_val, color, font_size)
+
+    me draw_image(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
+        self._acquire_for_vk()
+        self.vk.draw_image(x, y, w, h, pixels)
+
+    me draw_image_blend(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
+        self._acquire_for_vk()
+        self.vk.draw_image_blend(x, y, w, h, pixels)
+
+    me set_clip(x: i32, y: i32, w: i32, h: i32):
+        self.clip_enabled = true
+        self.vk.set_clip(x, y, w, h)
+        self.cuda.set_clip(x, y, w, h)
+
+    me clear_clip():
+        self.clip_enabled = false
+        self.vk.clear_clip()
+        self.cuda.clear_clip()
+
+    me set_mask(mask_pixels: [u8], w: i32, h: i32):
+        self.has_mask = true
+        self.vk.set_mask(mask_pixels, w, h)
+        self.cuda.set_mask(mask_pixels, w, h)
+
+    me clear_mask():
+        self.has_mask = false
+        self.vk.clear_mask()
+        self.cuda.clear_mask()
+
+    me submit_batch() -> bool:
+        self._drain_for_readback()
+        self.vk.submit_batch()
+
+    me present():
+        self._drain_for_readback()
+        self.vk.present()
+
+    me read_pixels() -> [u32]:
+        self._drain_for_readback()
+        self.vk.read_pixels()
+
+    me read_pixels_with_source() -> Engine2DReadback:
+        self._drain_for_readback()
+        self.vk.read_pixels_with_source()
+
+    fn width() -> i32: self.w
+    fn height() -> i32: self.h
+
+export CudaVulkanBackend, probe_cuda_vulkan_2d

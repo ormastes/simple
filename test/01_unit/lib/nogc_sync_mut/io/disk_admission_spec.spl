@@ -7,7 +7,11 @@ Audience: compiler cache engineers.
 """
 
 use std.spec
-use std.nogc_sync_mut.io.disk_admission.{disk_admission_decide, disk_publish_admitted, disk_admission_reserve_bytes, disk_headroom_from_raw, disk_admission_decide_free, FreeBytes}
+use std.nogc_sync_mut.io.disk_admission.{
+    disk_admission_decide, disk_publish_admitted, disk_admission_reserve_bytes,
+    disk_headroom_from_raw, disk_admission_decide_free, disk_admission_evaluate,
+    FreeBytes, DiskAdmissionCheck, DiskAdmissionVerdict
+}
 
 describe "cache publish disk admission":
     it "admits when the write leaves at least the reserve":
@@ -37,6 +41,50 @@ describe "headroom boundary wraps the raw extern into FreeBytes":
         expect(disk_headroom_from_raw(-22).is_some()).to_equal(false)
 
     it "decides on the typed value and admits when unmeasured":
-        expect(disk_admission_decide_free(Some(10000 as FreeBytes), 1000, 9000)).to_equal(true)
-        expect(disk_admission_decide_free(Some(10000 as FreeBytes), 1001, 9000)).to_equal(false)
+        expect(disk_admission_decide_free(Some(FreeBytes(value: 10000)), 1000, 9000)).to_equal(true)
+        expect(disk_admission_decide_free(Some(FreeBytes(value: 10000)), 1001, 9000)).to_equal(false)
         expect(disk_admission_decide_free(None, 1000000, 9000)).to_equal(true)
+
+describe "structured disk admission evaluate verdict":
+    it "refuses unmeasured headroom when fail_closed is true":
+        val v = disk_admission_evaluate(DiskAdmissionCheck(
+            free: None,
+            write_bytes: 1024,
+            reserve: 9000,
+            fail_closed: true
+        ))
+        expect(v.admitted).to_equal(false)
+        expect(v.unmeasured).to_equal(true)
+        expect(v.reason).to_contain("fail-closed")
+
+    it "admits unmeasured headroom with unmeasured marker when fail_closed is false":
+        val v = disk_admission_evaluate(DiskAdmissionCheck(
+            free: None,
+            write_bytes: 1024,
+            reserve: 9000,
+            fail_closed: false
+        ))
+        expect(v.admitted).to_equal(true)
+        expect(v.unmeasured).to_equal(true)
+        expect(v.reason).to_contain("unmeasured")
+
+    it "evaluates measured headroom against reserve cleanly":
+        val ok_v = disk_admission_evaluate(DiskAdmissionCheck(
+            free: Some(FreeBytes(value: 10000)),
+            write_bytes: 1000,
+            reserve: 9000,
+            fail_closed: true
+        ))
+        expect(ok_v.admitted).to_equal(true)
+        expect(ok_v.unmeasured).to_equal(false)
+        expect(ok_v.reason).to_equal("within headroom")
+
+        val low_v = disk_admission_evaluate(DiskAdmissionCheck(
+            free: Some(FreeBytes(value: 10000)),
+            write_bytes: 1001,
+            reserve: 9000,
+            fail_closed: false
+        ))
+        expect(low_v.admitted).to_equal(false)
+        expect(low_v.unmeasured).to_equal(false)
+        expect(low_v.reason).to_equal("insufficient free headroom")

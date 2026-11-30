@@ -10,23 +10,6 @@ specs drive with a scripted device runs against the filesystem of this host.
 # negative errno and drops the two extra syscalls.
 """
 
-# C4 Linux has an exact io_uring provider below. The hosted provider remains
-# the portable fallback selected by callers that do not require this backend.
-# TODO: (sosix C4 acceptance) run the exact-provider spec through the admitted
-# self-hosted interpreter and native binary before closing the tracking row.
-# TODO: (sosix C5) add the macOS provider on a host that has one; this path is
-# the portable fallback, not its replacement. 2026-09-12: verified on macOS
-# arm64 that the fallback has no portability gap (file_driver_spec.spl passes
-# 4/4 unmodified) — a native macOS provider (kqueue/dispatch_io, mirroring
-# C4's io_uring) is still unimplemented. See
-# doc/08_tracking/todo/sosix_c5_macos_provider_verified_2026-09-12.md.
-# 2026-09-20: verified on Windows (this host, native `bin/simple.exe`,
-# `SIMPLE_BINARY` override) that the fallback has no portability gap here
-# either — file_driver_spec.spl passes 4/4 unmodified, doing real positioned
-# reads/writes through `file_read_text_at`/`file_write_text_at` against this
-# host's filesystem, no scripted device. A native Windows provider (IOCP,
-# mirroring C4's io_uring) is still unimplemented. Native macOS and Windows
-# providers both remain open; portable fallback evidence does not close either.
 use std.common.contracts.sosix.operation_v1.{SosixOperationId}
 use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef, SosixBufferRef}
 use std.common.contracts.sosix.file_operation_v1.{SOSIX_FS_READ_AT, SosixFileOperation}
@@ -37,8 +20,11 @@ use std.nogc_async_mut.sosix.sync.{SosixSyncWaitDriver}
 use std.nogc_async_mut.io.native_driver.{
     native_driver_create, native_driver_destroy, native_driver_submit_open,
     native_driver_submit_read, native_driver_submit_write, native_driver_submit_close,
-    native_driver_flush, native_driver_poll, native_driver_poll_id, native_driver_poll_result,
-    native_driver_poll_data, native_driver_backend_name
+    native_driver_flush, native_driver_poll, native_driver_poll_batch,
+    native_driver_poll_id, native_driver_poll_id_at,
+    native_driver_poll_result, native_driver_poll_result_at,
+    native_driver_poll_data, native_driver_poll_data_at,
+    native_driver_backend_name
 }
 
 # The alias reports failure without an errno; EIO is the documented stand-in for
@@ -50,6 +36,18 @@ pub val SOSIX_FILE_DRIVER_STATUS_IO: i32 = -5
 fn _host_file_request_fits_i64(request: SosixFileOperation) -> bool:
     val max_i64 = 0x7fffffffffffffffu64
     request.file_offset <= max_i64 and request.buffer_offset <= max_i64 and request.length <= max_i64
+
+fn _splice_buffer_at(current: text, start: i64, bytes: text) -> text:
+    """Write `bytes` into `current` at `start` without unnecessary slice+concat."""
+    val cur_len = current.len()
+    val byte_len = bytes.len()
+    if start == 0 and byte_len >= cur_len:
+        return bytes
+    if start == cur_len:
+        return current + bytes
+    if start + byte_len >= cur_len:
+        return current[0:start] + bytes
+    current[0:start] + bytes + current[start + byte_len:cur_len]
 
 class SosixHostedFileDriver:
     paths: [text]
@@ -96,12 +94,7 @@ class SosixHostedFileDriver:
                 return fs.complete_taken(taken, SOSIX_FILE_DRIVER_STATUS_IO, 0u64)
             match file_read_text_at(path, request.file_offset.to_i64(), request.length.to_i64()):
                 case Ok(bytes):
-                    val remaining = current.len() - start
-                    val suffix = if bytes.len() < remaining:
-                        current[start + bytes.len():current.len()]
-                    else:
-                        ""
-                    self.buffers[buffer_slot] = current[0:start] + bytes + suffix
+                    self.buffers[buffer_slot] = _splice_buffer_at(current, start, bytes)
                     fs.complete_taken(taken, 0, bytes.len().to_u64())
                 case Err(_):
                     fs.complete_taken(taken, SOSIX_FILE_DRIVER_STATUS_IO, 0u64)
@@ -116,12 +109,21 @@ class SosixHostedFileDriver:
                 data.len()
             else:
                 start + request.length.to_i64()
-            val window = data[start:stop]
+            val window = if start == 0 and stop == data.len(): data else: data[start:stop]
             val written = file_write_text_at(path, request.file_offset.to_i64(), window)
             if written < 0:
                 fs.complete_taken(taken, SOSIX_FILE_DRIVER_STATUS_IO, 0u64)
             else:
                 fs.complete_taken(taken, 0, written.to_u64())
+
+    me service_batch(fs: SosixHostedFs, max_batch: i64) -> i64:
+        """Service up to `max_batch` queued operations and return the count serviced."""
+        var count: i64 = 0
+        while count < max_batch:
+            if not self.service(fs):
+                return count
+            count = count + 1
+        count
 
 impl SosixSyncWaitDriver for SosixHostedFileDriver:
     fn wait_once(fs: SosixHostedFs, operation: SosixOperationId, deadline_ns: u64, attempt: u64) -> u8:
@@ -131,17 +133,19 @@ impl SosixSyncWaitDriver for SosixHostedFileDriver:
 class SosixLinuxUringFileDriver:
     handle: i64
     paths: [text]
+    read_fds: [i64]
+    rw_fds: [i64]
     buffers: [text]
     services: u64
 
     static fn create() -> SosixLinuxUringFileDriver:
         val handle = native_driver_create(64)
         if handle < 0:
-            return SosixLinuxUringFileDriver(handle: -1, paths: [""], buffers: [""], services: 0u64)
+            return SosixLinuxUringFileDriver(handle: -1, paths: [""], read_fds: [-1], rw_fds: [-1], buffers: [""], services: 0u64)
         if native_driver_backend_name(handle) != "io_uring":
             native_driver_destroy(handle)
-            return SosixLinuxUringFileDriver(handle: -1, paths: [""], buffers: [""], services: 0u64)
-        SosixLinuxUringFileDriver(handle: handle, paths: [""], buffers: [""], services: 0u64)
+            return SosixLinuxUringFileDriver(handle: -1, paths: [""], read_fds: [-1], rw_fds: [-1], buffers: [""], services: 0u64)
+        SosixLinuxUringFileDriver(handle: handle, paths: [""], read_fds: [-1], rw_fds: [-1], buffers: [""], services: 0u64)
 
     fn available() -> bool:
         self.handle >= 0 and native_driver_backend_name(self.handle) == "io_uring"
@@ -149,13 +153,39 @@ class SosixLinuxUringFileDriver:
     fn backend_name() -> text:
         if self.handle < 0: "unavailable" else: native_driver_backend_name(self.handle)
 
+    me _drain_ops(expected: i64):
+        var remaining = expected
+        while remaining > 0:
+            val got = native_driver_poll_batch(self.handle, remaining, 1000)
+            if got <= 0:
+                return
+            remaining = remaining - got
+
     me close():
         if self.handle >= 0:
+            var pending_closes: i64 = 0
+            var i = 1
+            while i < self.paths.len():
+                if i < self.read_fds.len() and self.read_fds[i] >= 0:
+                    if native_driver_submit_close(self.handle, self.read_fds[i]) > 0:
+                        pending_closes = pending_closes + 1
+                    self.read_fds[i] = -1
+                if i < self.rw_fds.len() and self.rw_fds[i] >= 0:
+                    if native_driver_submit_close(self.handle, self.rw_fds[i]) > 0:
+                        pending_closes = pending_closes + 1
+                    self.rw_fds[i] = -1
+                i = i + 1
+            if pending_closes > 0:
+                val submitted = native_driver_flush(self.handle)
+                if submitted > 0:
+                    self._drain_ops(submitted)
             native_driver_destroy(self.handle)
             self.handle = -1
 
     me open_path(path: text) -> SosixCapabilityRef:
         self.paths.push(path)
+        self.read_fds.push(-1)
+        self.rw_fds.push(-1)
         SosixCapabilityRef(slot: (self.paths.len() - 1).to_u32(), generation: 1u32)
 
     me buffer_from(bytes: text) -> SosixBufferRef:
@@ -180,6 +210,26 @@ class SosixLinuxUringFileDriver:
         if native_driver_poll_id(self.handle) != operation: return -5
         native_driver_poll_result(self.handle)
 
+    me _ensure_fd(file_slot: i64, path: text, is_read: bool) -> i64:
+        if file_slot < self.rw_fds.len() and self.rw_fds[file_slot] >= 0:
+            return self.rw_fds[file_slot]
+        if is_read and file_slot < self.read_fds.len() and self.read_fds[file_slot] >= 0:
+            return self.read_fds[file_slot]
+        # O_CREAT (64) | O_RDWR (2) = 66 for writes; O_RDONLY (0) for reads retains ENOENT.
+        val flags = if is_read: 0 else: 66
+        val open_op = native_driver_submit_open(self.handle, path, flags, 420)
+        val fd = self._wait_result(open_op)
+        if fd >= 0:
+            if is_read:
+                self.read_fds[file_slot] = fd
+            else:
+                if self.read_fds[file_slot] >= 0:
+                    val close_op = native_driver_submit_close(self.handle, self.read_fds[file_slot])
+                    val _unused = self._wait_result(close_op)
+                    self.read_fds[file_slot] = -1
+                self.rw_fds[file_slot] = fd
+        fd
+
     me service(fs: SosixHostedFs) -> bool:
         val taken = fs.take_next()
         if not taken.taken:
@@ -188,6 +238,7 @@ class SosixLinuxUringFileDriver:
         if not self.available():
             return fs.complete_taken(taken, -38, 0u64)
         val request = taken.request
+        val file_slot = request.file.slot.to_i64()
         val path = self._path_of(request.file)
         val buffer_slot = request.buffer.slot.to_i64()
         if path == "" or request.buffer.generation != 1u32 or buffer_slot <= 0 or buffer_slot >= self.buffers.len():
@@ -195,18 +246,14 @@ class SosixLinuxUringFileDriver:
         if not _host_file_request_fits_i64(request):
             return fs.complete_taken(taken, -22, 0u64)
 
-        # Open and close are submitted native operations too; the positioned
-        # read/write is the operation whose result is published to SOSIX.
-        # O_CREAT (64) is needed for positioned writes; reads retain ENOENT.
-        val flags = if request.api_id == SOSIX_FS_READ_AT: 0 else: 66
-        val open_op = native_driver_submit_open(self.handle, path, flags, 420)
-        val fd = self._wait_result(open_op)
+        val is_read = request.api_id == SOSIX_FS_READ_AT
+        val fd = self._ensure_fd(file_slot, path, is_read)
         if fd < 0:
             return fs.complete_taken(taken, fd.to_i32(), 0u64)
 
         var status: i64 = 0
         var transferred: u64 = 0u64
-        if request.api_id == SOSIX_FS_READ_AT:
+        if is_read:
             val start = request.buffer_offset.to_i64()
             val current = self.buffers[buffer_slot]
             if start < 0 or start > current.len():
@@ -216,12 +263,7 @@ class SosixLinuxUringFileDriver:
                 status = self._wait_result(read_op)
                 if status >= 0:
                     val bytes = native_driver_poll_data(self.handle)
-                    val remaining = current.len() - start
-                    val suffix = if bytes.len() < remaining:
-                        current[start + bytes.len():current.len()]
-                    else:
-                        ""
-                    self.buffers[buffer_slot] = current[0:start] + bytes + suffix
+                    self.buffers[buffer_slot] = _splice_buffer_at(current, start, bytes)
                     transferred = status.to_u64()
         else:
             val start = request.buffer_offset.to_i64()
@@ -234,18 +276,149 @@ class SosixLinuxUringFileDriver:
                     data.len()
                 else:
                     start + request.length.to_i64()
-                val window = data[start:stop]
+                val window = if start == 0 and stop == data.len(): data else: data[start:stop]
                 val write_op = native_driver_submit_write(self.handle, fd, window, request.file_offset.to_i64())
                 status = self._wait_result(write_op)
                 if status >= 0: transferred = status.to_u64()
 
-        val close_op = native_driver_submit_close(self.handle, fd)
-        val close_status = self._wait_result(close_op)
-        if status >= 0 and close_status < 0: status = close_status
         if status < 0:
             fs.complete_taken(taken, status.to_i32(), transferred)
         else:
             fs.complete_taken(taken, 0, transferred)
+
+    me service_batch(fs: SosixHostedFs, max_batch: i64) -> i64:
+        """Take up to `max_batch` submissions, submit to io_uring in one batch, and reap completions."""
+        if max_batch <= 0:
+            return 0
+        val limit = if max_batch > 64: 64 else: max_batch
+        if not self.available():
+            var rejected: i64 = 0
+            while rejected < limit:
+                val t = fs.take_next()
+                if not t.taken:
+                    if t.canceled:
+                        rejected = rejected + 1
+                        continue
+                    return rejected
+                self.services = self.services + 1u64
+                fs.complete_taken(t, -38, 0u64)
+                rejected = rejected + 1
+            return rejected
+
+        var takens: [SosixFsTaken] = []
+        var op_ids: [i64] = []
+        var is_reads: [bool] = []
+        var buf_slots: [i64] = []
+        var buf_starts: [i64] = []
+        var serviced: i64 = 0
+        var pending_rw: i64 = 0
+
+        var n: i64 = 0
+        while n < limit:
+            val taken = fs.take_next()
+            if not taken.taken:
+                if taken.canceled:
+                    serviced = serviced + 1
+                    n = n + 1
+                    continue
+                break
+            serviced = serviced + 1
+            n = n + 1
+            self.services = self.services + 1u64
+            val request = taken.request
+            val file_slot = request.file.slot.to_i64()
+            val path = self._path_of(request.file)
+            val buffer_slot = request.buffer.slot.to_i64()
+            if path == "" or request.buffer.generation != 1u32 or buffer_slot <= 0 or buffer_slot >= self.buffers.len():
+                fs.complete_taken(taken, -22, 0u64)
+                continue
+            if not _host_file_request_fits_i64(request):
+                fs.complete_taken(taken, -22, 0u64)
+                continue
+
+            val is_read = request.api_id == SOSIX_FS_READ_AT
+            val start = request.buffer_offset.to_i64()
+            val current = self.buffers[buffer_slot]
+            if start < 0 or start > current.len():
+                fs.complete_taken(taken, -22, 0u64)
+                continue
+
+            val fd = self._ensure_fd(file_slot, path, is_read)
+            if fd < 0:
+                fs.complete_taken(taken, fd.to_i32(), 0u64)
+                continue
+
+            var op_id: i64 = -5
+            if is_read:
+                op_id = native_driver_submit_read(self.handle, fd, request.length.to_i64(), request.file_offset.to_i64())
+            else:
+                val available = current.len() - start
+                val stop = if request.length > available.to_u64():
+                    current.len()
+                else:
+                    start + request.length.to_i64()
+                val window = if start == 0 and stop == current.len(): current else: current[start:stop]
+                op_id = native_driver_submit_write(self.handle, fd, window, request.file_offset.to_i64())
+
+            if op_id < 0:
+                fs.complete_taken(taken, op_id.to_i32(), 0u64)
+                continue
+
+            takens.push(taken)
+            op_ids.push(op_id)
+            is_reads.push(is_read)
+            buf_slots.push(buffer_slot)
+            buf_starts.push(start)
+            pending_rw = pending_rw + 1
+
+        if pending_rw == 0:
+            return serviced
+
+        val flushed = native_driver_flush(self.handle)
+        if flushed < 0:
+            var k = 0
+            while k < takens.len():
+                fs.complete_taken(takens[k], flushed.to_i32(), 0u64)
+                k = k + 1
+            return serviced
+
+        var remaining = pending_rw
+        while remaining > 0:
+            val got = native_driver_poll_batch(self.handle, remaining, 1000)
+            if got <= 0:
+                break
+            var ci: i64 = 0
+            while ci < got:
+                val cid = native_driver_poll_id_at(self.handle, ci)
+                val cres = native_driver_poll_result_at(self.handle, ci)
+                var match_idx: i64 = -1
+                var k = 0
+                while k < op_ids.len():
+                    if op_ids[k] == cid:
+                        match_idx = k
+                        break
+                    k = k + 1
+                if match_idx >= 0:
+                    op_ids[match_idx] = -1
+                    remaining = remaining - 1
+                    if cres < 0:
+                        fs.complete_taken(takens[match_idx], cres.to_i32(), 0u64)
+                    elif is_reads[match_idx]:
+                        val bytes = native_driver_poll_data_at(self.handle, ci)
+                        val bslot = buf_slots[match_idx]
+                        self.buffers[bslot] = _splice_buffer_at(self.buffers[bslot], buf_starts[match_idx], bytes)
+                        fs.complete_taken(takens[match_idx], 0, cres.to_u64())
+                    else:
+                        fs.complete_taken(takens[match_idx], 0, cres.to_u64())
+                ci = ci + 1
+
+        var rem_idx = 0
+        while rem_idx < op_ids.len():
+            if op_ids[rem_idx] > 0:
+                fs.complete_taken(takens[rem_idx], -5, 0u64)
+            rem_idx = rem_idx + 1
+
+        serviced
 
 impl SosixSyncWaitDriver for SosixLinuxUringFileDriver:
     fn wait_once(fs: SosixHostedFs, operation: SosixOperationId, deadline_ns: u64, attempt: u64) -> u8:

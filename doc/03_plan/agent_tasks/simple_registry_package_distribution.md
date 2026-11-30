@@ -1,0 +1,141 @@
+# Registry/package distribution work packages and acceptance ledger
+
+Date: 2026-11-30. Target: user-authorized `release/1.0.0` work lane, landed
+through reviewed PRs. Canonical contract:
+[design](../../05_design/infra/simple_registry_package_distribution.md).
+User selected the supplied consolidated architecture. This ledger preserves the
+full scope; incomplete rows must not become done marks through partial tests.
+
+Current evidence: public `ormastes/simple_registry` scaffold at `ff0d876`.
+Submodule setup landed through release-line PR #13033, merge
+`0192dd93af28dfede96f84a99b0bfc008bcb3dd4` (integration-owner evidence).
+Repository creation is separate from submodule integration, governance deployment,
+real installs, release qualification and performance completion. All acceptance
+items below are pending unless an exact execution receipt is subsequently linked.
+The modern `package_manager_manual_spec.spl` and matching manual are
+`AUTHORED_UNRUN`; registration remains an explicit failing gate because its CLI
+is missing. Runtime qualification is blocked; no root executable is assumed
+admitted. Authored scenarios do not change acceptance rows to PASS.
+
+## Ordered packages and completion evidence
+
+| Package | Deliverable | Dependencies and exit evidence |
+|---|---|---|
+| WP0 | CLI/import owner map, dotted/nested registry authority, format distinctions, concrete placeholder/frozen/cache/release defects | Production dispatch and regression fixtures; canonical contract; no fabricated success |
+| WP1 | Shared typed manifest/SemVer, exact lock replay, binary USTAR/PAX, bounded typed incremental gzip and pure SHA, safe extraction | WP0; independent codec/archive oracles, all-byte vectors and malformed/bomb/path refusal; audited pure algorithm closure |
+| WP2 | Verified blob/tree objects, receipts, per-digest leases, durable generation activation/rollback, no-op/delta and error propagation | WP1; actual installed files, old generation preserved on failure, GC durability and no-op counters |
+| WP3 | Minimal compiled client, pooled binary HTTP, scoped caches/validators, streaming transport, budgets/single-flight/resume | WP0 interfaces; no compiler for basic commands; exact hit/miss bytes; concurrency/cancellation/range/retry fixtures |
+| WP4 | Sparse authenticated sidecars, transitive SemVer/PubGrub, target locks, deterministic preferences, lazy sorted metadata, bounded prefetch | WP1 model and test providers; real conflict/prerelease/target graphs, stable results and no artifact transfer while solving |
+| WP5 | Repository/submodule ownership, identity/repo proof, data-only submissions, admin policy, signing/freshness/snapshots/search | WP0 contracts, WP3/4 read path; public submission without write rights, cached/locked ban, monotonic publication/expiry recovery |
+| WP6 | Product inventory, canonical packages, Windows receipt aggregation, exact-byte promotion, adapters/bootstrap installer | WP1/2/5 and existing release authority; required target/resource/protocol qualification; no overwrite/repack/retag; admitted download rows |
+| WP7 | UV01–UV44 applicable mechanisms/adaptations, bounded queues/buffers and measured tuning | Correct real baseline WP1–6; reproducible cold/warm/no-op/concurrent/large/conflict distributions; no security regression |
+| WP8 optional | Native OCI/alternate object stores, central service/identity/store, export/import/shadow comparison | Stable read/identity/policy contracts; same digests/locks/decisions and single-authority epoch handoff |
+
+WP1 archive versus manifest/lock work can run in separate owned modules after
+interfaces freeze. WP3 transport and WP4 resolver may use fixture providers while
+WP2 progresses. All required packages remain release-blocking regardless of an
+individual lane passing. Optional profiles cannot advertise capabilities before
+conformance. WP8 is explicitly optional deployment scope, not a reason to omit
+provider-independent IDs, exports or migration contracts from required foundations.
+
+## Ownership and parallel integration
+
+| Lane | Owns | Shared contract |
+|---|---|---|
+| Package core | Manifest, versions, resolver, lock, target and plan | `PackageResolver`, canonical `PackageManifest` |
+| Archive/crypto | Tar/gzip/SHA, format/bounds/conformance | `PackageArchive` |
+| Storage/install | Objects, trees, leases, generations, filesystem | `InstalledState`, `ActivationTransaction` |
+| Registry/provider | HTTP/GitHub/OCI, proof/auth, sidecars/export | `RegistryReader`, `SubmissionProvider`, `PublisherIdentityProvider`, `ArtifactTransport` |
+| Governance/trust | Namespace authority, admin policy, keys/freshness | `ModerationReader`, `SnapshotPublisher` |
+| Release/tools | Existing candidate/support authority, closures/adapters | Existing release admission, exact artifact identity |
+| Verification/performance | Counters, fixtures, faults/fuzz/models | Acceptance receipts bound to actual shipped paths |
+
+Integration/merge owner: primary session agent. Final reviewer: normal/highest
+available capable reviewer of exact merged diff and evidence. User authorized
+parallel exploration on 2026-11-30. Lower-model sidecars: N/A unless explicitly
+assigned later; no lower-model done marks are accepted without final review.
+No lane creates a separate root resolver, parser, version authority, cache identity
+or publish state machine. Interface changes require consumer compatibility tests.
+
+Before executable SSpec parallel work, integration owner freezes manual step
+names such as `step("Install an exact locked package")`, setup/checker interfaces,
+and explicit fail-fast placeholders. This document creates no passing helper or
+executable scaffold. Specs belong under `test/03_system/app/pkg/feature/`; generated
+manuals mirror beneath `doc/06_spec/03_system/app/pkg/feature/` as Markdown only.
+Manual quality, real assertions, exact REQ mapping and no stubs are verify gates.
+
+## Acceptance obligations
+
+Each row needs authoritative execution evidence for its entire scope, actual
+binary/source identity and relevant fixtures. Independent tar/gzip/hash programs
+are test oracles only. Filename/source-string/helper existence is insufficient.
+
+| ID | Obligation and required evidence | State |
+|---|---|---|
+| PKG-01 | Every public alias selects common real manifest/resolve/install semantics, including ambiguous registry import dispatch | Pending |
+| PKG-02 | Installed expected bytes exist; failed download/link/copy never writes successful activation receipt | Pending |
+| LOCK-01 | Warm/cold Git locks replay same commit after remote branch advances | Pending |
+| LOCK-02 | Frozen input mismatch refuses before solving; offline miss makes no network attempt | Pending |
+| REG-01 | One identity/version/variant admits one digest; identical retry idempotent, different digest conflicts | Pending |
+| REG-02 | Provider/registry cache isolation; private-source failure cannot select public substitute | Pending |
+| META-01 | Metadata-only resolution; admission rejects malformed/incomplete/contradictory sidecars | Pending |
+| SOLVE-01 | Correct transitive conflicts/cycles/prereleases/ranges/yanks/sources/target-conditioned graph | Pending |
+| SOLVE-02 | Metadata response ordering cannot change version selection | Pending |
+| PACK-01 | Independent standard tar/gzip reads Simple output; Simple reads independently generated admitted USTAR/PAX/gzip profile | Pending |
+| PACK-02 | All-byte binary, Unicode/long paths, empties, modes and admitted links roundtrip | Pending |
+| PACK-03 | Identical declared input/packer/settings emits identical archive bytes | Pending |
+| PACK-04 | Truncation/header/overflow/bomb/path/link/Windows collisions refuse before activation | Pending |
+| PURE-01 | Production pack/unpack/hash closure has no foreign/external codec/archive/hash algorithms | Pending |
+| STORE-01 | Concurrent same-digest callers share verified publication; producer death/cancel recovers every waiter safely | Pending |
+| STORE-02 | Active/rollback and preparation/build leases survive cache/GC pruning | Pending |
+| INSTALL-01 | Staging invisible until commit; interrupt recovers complete old or new generation | Pending |
+| INSTALL-02 | Clean relocated runtime/library/resource closure and actual MCP/LSP/tool protocol operation | Pending |
+| BAN-01 | Owner package/digest ban blocks fresh, locked and cached official installs | Pending |
+| BAN-02 | Known denies persist offline; new-ban visibility follows honest signed lease/expiry contract | Pending |
+| BAN-03 | Delayed jobs cannot roll back policy; restoration requires a new authorized event | Pending |
+| AUTH-01 | Rename/transfer/PR impersonation/replayed proof cannot acquire namespace ownership | Pending |
+| AUTH-02 | Untrusted PR/archive cannot execute in privileged signer context or alter workflows/admin/trust | Pending |
+| REL-01 | Version/channel/phase/attempt/host/target/ABI/manifest/asset agreement and real required Windows receipts | Pending |
+| REL-02 | Remote published bytes equal admitted bytes; final path never rebuilds/repacks/overwrites/retags | Pending |
+| MIG-01 | Static→central export/shadow/migration preserves IDs/objects/locks/policy and writer epochs | Pending; full central rollout optional |
+| PERF-01 | Valid current generation/policy performs zero artifact/solve/extract/build/rewrite work | Pending |
+| PERF-02 | Warm prepared install performs no download/decode and reports actual link/copy mode | Pending |
+| PERF-03 | Queue/byte/memory/FD/retry/worker bounds hold for wide/conflict/large workloads | Pending |
+
+UV01–UV44 are individually retained in the canonical design. Verification must
+map each row to shipped implementation or the explicit adaptation/measurement
+decision and evidence; “uv parity” or source presence does not discharge them.
+
+## Rollout and bounded verification
+
+1. Local controlled registry: real verified package install and pure algorithms.
+2. Limited official compiler/tools: actual protocols/closure, rollback and denial.
+3. GitHub registration preview: manual initial admission, scoped automated releases.
+4. Public registry: trust/freshness/recovery/untrusted-PR/platform gates passed.
+5. Expanded targets and tuning from production-like measurements.
+6. Optional private/paid/central providers under the same contracts.
+
+Formal diagnostic models cover immutable admission, monotonic snapshot/ban,
+leader/waiter/GC/activation and migration epochs. Fault injection connects model
+transitions to code; model success is not parser/codec/OS proof. Benchmark fixtures
+and metrics follow design section 9; no benchmark result currently exists here.
+
+Per session, run each acceptance check once after relevant changes, retain passing
+evidence, and cap fix/verify cycles at six. No repeated unchanged failures or green
+rescans. Record remaining failures honestly. Verification includes existing owner
+audits, generated-manual quality and appropriate compiler/lib/MCP checks when those
+owners change. New env/process access uses existing facades. Before commit ensure
+zero executable `_spec.spl` files beneath `doc/06_spec`. Release requires verify
+PASS and exact-head reviewed merged PR, while release tags/publication retain
+their separate explicit permission boundary.
+
+## Documentation update ledger
+
+Canonical design plus this ledger replace competing direction in old package and
+GHCR plans through precedence notes. Implementation must update packaging guide,
+release architecture/detail/agent/system-test plans, Windows support guide,
+compression streaming/parity claims, native SPK format docs, README generated
+support/download rows, parent/child ownership and submodule inventory, actual
+config/tools and config/registry consumers, import adapters and resolver-SFFI audit.
+Do not duplicate this whole design into separately edited phase folders. Append
+research with attribution rather than overwrite other sessions' work.

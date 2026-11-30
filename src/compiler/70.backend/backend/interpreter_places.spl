@@ -109,29 +109,32 @@ impl InterpreterBackendImpl:
     # a type (so the caller falls through to ordinary call dispatch). Named args
     # bind by `arg.name`; positional args bind in declared field order.
     fn try_construct_struct(type_name: text, args: [HirCallArg], arg_values: [Value], ctx: EvalContext) -> Value?:
-        var field_names: [text] = []
+        var decl_fields: [HirField] = []
         var found_type = false
         # Task #112: classes get REFERENCE semantics (a store handle), structs
         # keep VALUE semantics (inline Value.Struct). Track which we matched.
         var is_class = false
-        for s_ in ctx.module.structs.values():
-            val s: HirStruct = s_
-            if s.name == type_name:
+        if ctx.has_struct_index:
+            if ctx.struct_by_name.has(type_name):
+                val s: HirStruct = ctx.struct_by_name[type_name]
+                decl_fields = s.fields
                 found_type = true
-                for f_ in s.fields:
-                    val f: HirField = f_
-                    field_names = field_names.push(f.name)
-                break
-        if not found_type:
-            for c_ in ctx.module.classes.values():
-                val c: HirClass = c_
-                if c.name == type_name:
-                    found_type = true
-                    is_class = true
-                    for cf_ in c.fields:
-                        val cf: HirField = cf_
-                        field_names = field_names.push(cf.name)
-                    break
+            elif ctx.class_by_name.has(type_name):
+                val c: HirClass = ctx.class_by_name[type_name]
+                decl_fields = c.fields
+                found_type = true
+                is_class = true
+        else:
+            val idx = self.ensure_module_index(ctx.module, ctx)
+            if idx.struct_by_name.has(type_name):
+                val s: HirStruct = idx.struct_by_name[type_name]
+                decl_fields = s.fields
+                found_type = true
+            elif idx.class_by_name.has(type_name):
+                val c: HirClass = idx.class_by_name[type_name]
+                decl_fields = c.fields
+                found_type = true
+                is_class = true
         if not found_type:
             # Imported struct/class: its declaration lives in the provider module.
             if ctx.has_fn_owner and ctx.fn_owner.has(type_name):
@@ -144,8 +147,9 @@ impl InterpreterBackendImpl:
             val arg_t: HirCallArg = args[i]
             val fname = if arg_t.has_name and arg_t.name != "":
                 arg_t.name
-            elif i < field_names.len():
-                field_names[i]
+            elif i < decl_fields.len():
+                val df: HirField = decl_fields[i]
+                df.name
             else:
                 ""
             if fname != "" and i < arg_values.len():
@@ -240,7 +244,8 @@ impl InterpreterBackendImpl:
         """Write `value` to an assignable place: a variable, or a field of a
         class instance / value-type struct (nested struct fields are rebuilt
         outward until a variable or a class instance owns them)."""
-        if interp_enum_discriminant_raw(place.kind) == 21232742 or interp_enum_discriminant_raw(place.kind) == 14:  # hash("Field") | native index
+        val place_disc = interp_enum_discriminant_raw(place.kind)
+        if place_disc == 21232742 or place_disc == 14:  # hash("Field") | native index
             match place.kind:
                 case HirExprKind.Field(pbase, pfield, _):
                     val pb: HirExpr = pbase

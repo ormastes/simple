@@ -1,6 +1,6 @@
 use compiler.common.cache_contract.native_initializer_result_v2.{NativeInitializerStartupV2, NativeEntryObjectV2, native_initializer_startup_observe_v2}
 use std.common.crypto.sha256.{sha256_text}
-use std.nogc_sync_mut.io.file_ops.{file_hash_sha256}
+use std.nogc_sync_mut.io.file_ops.{file_hash_sha256, file_hardlink}
 # LLVM Native Link Orchestrator
 #
 # Orchestrates the full native executable linking pipeline for LLVM backend:
@@ -30,7 +30,7 @@ use compiler.backend.verify.allocator_symbol_scan.{flight_allocator_scan_for_pro
 # Routed through the canonical std.nogc_sync_mut.io_runtime facade (same
 # facade already used by the sibling llvm_backend_tools.spl for process_run);
 # resolves doc/08_tracking/bug/compiler_native_link_direct_runtime_facade_2026-07-12.md.
-use std.nogc_sync_mut.io_runtime.{env_get, file_copy, file_delete, file_exists, file_read, file_write, file_hash_sha256_or_shell, file_size_raw, remove_file_if_exists, process_run, dir_create_all, dir_exists, dir_remove_all}
+use std.nogc_sync_mut.io_runtime.{env_get, file_copy, file_delete, file_exists, file_read, file_write, file_hash_sha256_or_shell, file_size_raw, remove_file_if_exists, process_run, dir_create_all, dir_exists, dir_remove_all, rename_path}
 use compiler.backend.simpleos_native_guards.{simpleos_module_init_symbols, simpleos_module_init_symbols_checked_v1}
 use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_v1, native_tool_strict_resolve_v1}
 # ============================================================================
@@ -152,6 +152,41 @@ pub fn entry_point_c_target_args(target_triple: text) -> [text]:
         args.push("-mfloat-abi=soft")
         args.push("-fno-pic")
     args
+
+var _ENTRY_CC_VERSION_CACHE: Dict<text, text> = {}
+
+fn _entry_cc_version_cached_v1(cc: text) -> text:
+    if cc == "":
+        return ""
+    if _ENTRY_CC_VERSION_CACHE.contains_key(cc):
+        return _ENTRY_CC_VERSION_CACHE[cc]
+    val (out, _err, code) = process_run(cc, ["--version"])
+    if code != 0 or out.trim() == "":
+        return ""
+    val banner = out.trim()
+    _ENTRY_CC_VERSION_CACHE[cc] = banner
+    banner
+
+fn _entry_stage_cached_object_v1(cache_entry_o: text, entry_o: text) -> bool:
+    if file_exists(entry_o):
+        val _rm = file_delete(entry_o)
+    if file_hardlink(cache_entry_o, entry_o):
+        return file_exists(entry_o)
+    file_copy(cache_entry_o, entry_o) and file_exists(entry_o)
+
+fn _entry_publish_cached_object_v1(entry_o: text, cache_dir: text, cache_entry_o: text, pid: i64):
+    if cache_dir == "" or cache_entry_o == "":
+        return
+    if not dir_create_all(cache_dir):
+        return
+    val stage = "{cache_entry_o}.tmp.{pid}"
+    if file_exists(stage):
+        val _rm = file_delete(stage)
+    if not file_copy(entry_o, stage):
+        val _rm = file_delete(stage)
+        return
+    if not rename_path(stage, cache_entry_o):
+        val _rm = file_delete(stage)
 
 pub fn compile_entry_point_c(user_objects: [text], pid: i64, verbose: bool, opt_level: i64, compiler: text = "", target_triple: text = "", xray_thread_context_v1: bool = false, xray_startup_consumer_v1: bool = false) -> Result<text, text>:
     match compile_entry_point_c_with_receipt_v2(user_objects, pid, verbose, opt_level, compiler, target_triple, xray_thread_context_v1, xray_startup_consumer_v1):
@@ -290,6 +325,28 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
     c_source = c_source + "    __simple_runtime_shutdown();\n"
     c_source = c_source + "    return (int)result;\n"
     c_source = c_source + "}\n"
+
+    val rt_cache_disabled = (env_get("SIMPLE_RT_OBJ_CACHE") ?? "") == "0"
+    val cacheable_entry = (init_names.len() == 0 and not xray_thread_context_v1 and
+        not xray_startup_consumer_v1 and not native_tool_strict_requested_v1() and
+        not _is_windows() and not rt_cache_disabled)
+    var entry_cache_dir = ""
+    var entry_cache_obj = ""
+    if cacheable_entry:
+        val cc_ver = _entry_cc_version_cached_v1(cc)
+        if cc_ver != "":
+            val target_flags = entry_point_c_target_args(target_triple).join("|")
+            val entry_key_material = "{cc}\n{cc_ver}\nopt={opt_level}|ext={ext}|target={target_flags}\n{c_source}"
+            val entry_key = sha256_text(entry_key_material).substring(0, 40)
+            val cache_root_env = (env_get("SIMPLE_RT_OBJ_CACHE_DIR") ?? "").trim()
+            val cache_base = if cache_root_env != "": cache_root_env else: "{tmp_dir}/simple-rt-objcache"
+            entry_cache_dir = "{cache_base}/entry-{entry_key}"
+            entry_cache_obj = "{entry_cache_dir}/simple_entry{ext}"
+            if file_exists(entry_cache_obj) and _entry_stage_cached_object_v1(entry_cache_obj, entry_o):
+                if verbose:
+                    print "[entry-cache] hit: {entry_cache_obj}"
+                return Ok(NativeEntryObjectV2(object_path: entry_o, startup: None))
+
     val entry_source_written = file_write(entry_c, c_source)
     val expected_source_digest = if startup_discovery_complete: sha256_text(c_source) else: ""
     val written_source_digest = if startup_discovery_complete and entry_source_written:
@@ -335,6 +392,8 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
     if ep_code != 0:
         val _clean_entry = cleanup_entry_object_v1(entry_o)
         return Err("Entry point compilation failed: {ep_out}{ep_err}")
+    if entry_cache_obj != "":
+        _entry_publish_cached_object_v1(entry_o, entry_cache_dir, entry_cache_obj, pid)
     val object_digest = if startup_discovery_complete and entry_source_written:
         file_hash_sha256(entry_o) ?? ""
     else: ""

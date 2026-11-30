@@ -6,12 +6,16 @@ use std.io_runtime
 use app.sj.client
 use std.cli.log_modes.{parse_log_options, log_options_help, render_progress}
 use std.log.{error}
+use std.nogc_sync_mut.io.pipe.{Stdout}
+use std.nogc_sync_mut.io.stderr_ops.{stderr_write, stderr_flush}
+use lazy app.sj.plan_main.{sj_plan_run}
+use lazy app.sj.review_main.{sj_review_main}
 
 extern fn rt_cli_get_args() -> [text]
 
 fn main() -> i64:
     val raw_args = sj_get_args()
-    val log_opts = parse_log_options(raw_args)
+    val log_opts = parse_log_options(sj_log_args(raw_args))
     if not log_opts.valid:
         error("sj", log_opts.error)
         return 1
@@ -33,11 +37,26 @@ fn main() -> i64:
             print(progress)
             return 0
 
-    # NOTE: `sj plan` is deliberately NOT dispatched here. `bin/sj` routes it to
-    # `src/app/sj/plan_main.spl` instead, because Simple resolves `use` eagerly
-    # and this file is the landing path — see that file's docstring.
+    if argv.len() > 0i64 and argv[0i64] == "review":
+        return sj_review_main(argv[1:])
+    if argv.len() > 0i64 and argv[0i64] == "plan":
+        return sj_plan_run(argv[1:])
+    if argv.len() > 0i64 and argv[0i64] == "integrate":
+        return sj_plan_run(argv)
+
     val client = sj_client_new(".", 120000i64)
     val result = exec_args(client.handler, argv)
+    if argv.len() > 2i64 and argv[0i64] == "raw" and argv[1i64] == "git":
+        # Raw passthrough preserves the dependency's text exactly; print would
+        # append an extra newline to both successful output and diagnostics.
+        val output = Stdout.new()
+        if result.stdout.len() > 0i64:
+            if output.write_text(result.stdout).is_err(): return 1
+        if output.flush().is_err(): return 1
+        if result.stderr.len() > 0i64:
+            stderr_write(result.stderr)
+            stderr_flush()
+        return result.exit_code
     if result.stdout.len() > 0i64:
         print(result.stdout)
     if result.stderr.len() > 0i64:
@@ -49,6 +68,8 @@ fn sj_print_usage():
     print("       sj git <git-command> [args]")
     print("       sj raw <jj|git> [args]")
     print("       sj plan <legacy-argv...>   typed DRY-RUN plan only; mutates nothing")
+    print("       sj integrate --dry-run [flags]  typed integration dry-run plan")
+    print("       sj review <open|approve|revalidate|sarif-import|sarif-export|audit> [flags]")
     print("")
     print("Shared log options:")
     for line in log_options_help():
@@ -67,6 +88,13 @@ fn sj_clean_args(args: [text]) -> [text]:
     var i = 0
     while i < args.len():
         val arg = args[i]
+        if cleaned.len() == 0 and arg == "raw" and i + 1 < args.len() and args[i + 1] == "git":
+            # Everything after raw git belongs to Git, including filenames and
+            # options that happen to share names with SJ logging options.
+            while i < args.len():
+                cleaned.push(args[i])
+                i = i + 1
+            return cleaned
         if sj_is_log_option(arg):
             if arg == "--log-mode" or arg == "--surface" or arg == "--progress":
                 i = i + 1
@@ -74,6 +102,19 @@ fn sj_clean_args(args: [text]) -> [text]:
             cleaned.push(arg)
         i = i + 1
     cleaned
+
+fn sj_log_args(args: [text]) -> [text]:
+    val cleaned = sj_clean_args(args)
+    if cleaned.len() < 2 or cleaned[0] != "raw" or cleaned[1] != "git":
+        return args
+    var prefix: [text] = []
+    var i = 0
+    while i < args.len():
+        if args[i] == "raw" and i + 1 < args.len() and args[i + 1] == "git":
+            return prefix
+        prefix.push(args[i])
+        i = i + 1
+    args
 
 fn sj_get_args() -> [text]:
     val all_args = rt_cli_get_args()

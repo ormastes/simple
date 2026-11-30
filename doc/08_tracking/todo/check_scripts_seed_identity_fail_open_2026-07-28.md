@@ -17,6 +17,14 @@ that would print success markers and exit 1. The prior release wrapper returned
 0 even though it also recorded an overall failure. Other checks in this
 inventory still need their own evidence.
 
+## RV32 NVMe compiler identity on 2026-11-30
+
+`check-nvme-rv32-minimal-live.shs` checks the compiler with the shared
+self-hosted guard before writing generated files or invoking `native-build`.
+Its `--self-check` exercises seed refusal and preservation of prior build
+evidence in a private checkout. The live firmware run still requires the
+RV32 toolchain and emulator.
+
 ## Native smoke matrix input checks on 2026-11-29
 
 `native-smoke-matrix.shs` rejects Rust seed identity and unresolved case IDs

@@ -4,6 +4,7 @@
 # into functions annotated with @driver(...) when the planner returns
 # ReadyToSynthesize. Follows the mir_debug_trace_injection.spl pattern.
 
+use compiler.hir.function_cold_attrs_v1.{cold_driver_manifest_attr_v1, cold_has_driver_manifest_attr_v1}
 use compiler.mir.mir_instructions.{MirFunction, MirBlock, MirInst, MirInstKind, MirOperand, MirOperandKind, mir_operand_const_int}
 use compiler.mir.mir_types.{MirConstValue, MirType, MirTypeKind, MirSignature}
 use compiler.mir.synthetic_driver_registration.{plan_synthetic_driver_registration, SyntheticDriverRegistrationPlan, SyntheticDriverRegistrationStatus}
@@ -12,12 +13,12 @@ use compiler.hir.hir_types.{SymbolTable, SymbolId}
 use compiler.common.attributes.{DriverManifestAttr}
 
 fn apply_synthetic_driver_codegen(fn_: HirFunction, mir_fn: MirFunction, symbols: SymbolTable) -> MirFunction:
-    if not fn_.has_driver_manifest_attr:
+    if not cold_has_driver_manifest_attr_v1(fn_.cold):
         return mir_fn
     val plan = plan_synthetic_driver_registration(fn_, symbols)
     match plan.status:
         case ReadyToSynthesize:
-            inject_register_static_driver(mir_fn, fn_.driver_manifest_attr, plan.ops_value_name)
+            inject_register_static_driver(mir_fn, cold_driver_manifest_attr_v1(fn_.cold), plan.ops_value_name)
         case _:
             mir_fn
 
@@ -40,7 +41,7 @@ fn inject_register_static_driver(mir_fn: MirFunction, manifest: DriverManifestAt
     while i < mir_fn.blocks.len():
         new_blocks.push(mir_fn.blocks[i])
         i = i + 1
-    MirFunction(
+    var rewritten = MirFunction(
         symbol: mir_fn.symbol,
         name: mir_fn.name,
         signature: mir_fn.signature,
@@ -58,19 +59,16 @@ fn inject_register_static_driver(mir_fn: MirFunction, manifest: DriverManifestAt
         gpu_backend_order: mir_fn.gpu_backend_order,
         is_export_c: mir_fn.is_export_c,
         export_name: mir_fn.export_name,
-        has_driver_manifest_attr: mir_fn.has_driver_manifest_attr,
-        driver_manifest_attr: mir_fn.driver_manifest_attr,
-        has_vhdl_metadata: mir_fn.has_vhdl_metadata,
-        vhdl_metadata: mir_fn.vhdl_metadata,
         has_fast_math: mir_fn.has_fast_math,
         unroll_factor: mir_fn.unroll_factor,
         pipeline_ii: mir_fn.pipeline_ii,
-        memory_banks: mir_fn.memory_banks,
-        # This rewrite is part of the canonical pre-VIR program.  Retaining
-        # the contract is mandatory: dropping it would make a verified
-        # @driver/@native_lib function silently lose its execution-linked VC.
-        verification_contract: mir_fn.verification_contract
+        memory_banks: mir_fn.memory_banks
     )
+    # This rewrite is part of the canonical pre-VIR program.  Retaining
+    # the cold record is mandatory: dropping its contract would make a verified
+    # @driver/@native_lib function silently lose its execution-linked VC.
+    rewritten.cold = mir_fn.cold
+    rewritten
 
 fn make_register_static_driver_call(manifest: DriverManifestAttr, ops_name: text) -> MirInst:
     var manifest_fields: Dict<text, MirConstValue> = {}

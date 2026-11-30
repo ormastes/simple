@@ -1,0 +1,187 @@
+"""
+# Cache daemon: evicted files, the default flight timeout, and digest tags
+
+## Purpose and audience
+Purpose: This manual covers three request-loop behaviours of the cache daemon
+that its other manuals do not: how an evicted artifact file leaves the cache
+directory, how long a silent leader is tolerated when no timeout is
+configured, and which digest spellings the daemon refuses outright.
+Audience: build-runner and cache-daemon engineers.
+
+## What the reader can rely on
+- An evicted artifact file is never unlinked in place: it is renamed into a
+  `.trash` directory beside it and deleted from there.
+- When the file cannot be moved (the trash directory cannot be created, or the
+  rename is refused), the file stays where it was; the eviction still answers.
+- A ledger row with no file path, or whose file is already gone, evicts
+  without touching the disk.
+- With `SIMPLE_CACHE_FLIGHT_TIMEOUT_MS` unset, a silent leader is replaced by
+  its oldest waiter after 120 seconds, not before.
+- A digest with an algorithm tag but no value after the colon is refused.
+
+## Compatibility and limitations
+Design: section 9 (slot publication and recovery) and section 19, row S1-5, of
+doc/05_design/compiler/cache/pseudo_immutable_cache_async_build_design.md.
+Plan: doc/03_plan/compiler/cache/pseudo_immutable_cache_impl_plan.md.
+Concurrency rule: doc/04_architecture/language/concurrency/concurrency_architecture.md.
+A row is evicted here by recording two versions of one source while the daemon
+is limited to one version per source. One scenario evicts a file named without
+a directory: it makes a scenario directory under the test root the working
+directory for that one eviction and returns to the original directory after.
+"""
+use std.spec
+use std.io_runtime.{env_set, file_exists, getpid}
+use std.sffi.env.{env_cwd_raw, env_set_cwd_raw}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, dir_exists, dir_remove}
+use std.service.daemon_base.{daemon_config_new}
+use compiler.driver.cache.daemon.cache_daemon_main.{CacheDaemonHost}
+use compiler.driver.cache.daemon.cache_daemon_queue_v1.{cache_daemon_handle_request_v1,
+    cache_daemon_serve_queue_once_v1, cache_queue_field_v1, cache_queue_digest_admitted_v1}
+
+extern fn rt_file_read_text(path: text) -> text?
+extern fn rt_file_write_text(path: text, content: text) -> bool
+
+val ROOT: text = "build/test_tmp/cache_daemon_eviction"
+val VERSIONS_PER_SOURCE_ENV: text = "SIMPLE_CACHE_VERSIONS_PER_SOURCE"
+val FLIGHT_TIMEOUT_ENV: text = "SIMPLE_CACHE_FLIGHT_TIMEOUT_MS"
+# The flight timeout the daemon uses when none is configured: 120 seconds.
+val DEFAULT_FLIGHT_TIMEOUT_MS: i64 = 120000
+# Request times, in milliseconds on the daemon clock.
+val T_FIRST: i64 = 1
+val T_SECOND: i64 = 2
+val T_EVICT: i64 = 3
+
+fn request(lines: [text]) -> text:
+    "simple-cache-daemon-request-v1\n" + lines.join("\n") + "\n"
+
+fn admitted_host() -> CacheDaemonHost:
+    val host = CacheDaemonHost.create(daemon_config_new("e.pid", "e.sock", 1000), 0)
+    host.package_admission_open = true
+    host
+
+fn scenario_dir(name: text) -> text:
+    val dir = ROOT + "/" + name
+    val _cleared = dir_remove(dir, true)
+    val _made = dir_create_all(dir)
+    dir
+
+fn use_version(host: CacheDaemonHost, digest: text, path_line: [text], now_ms: i64) -> text:
+    var lines = ["op: use", "branch: main", "source: a.spl", "digest: " + digest, "bytes: 10"]
+    for line in path_line:
+        lines = lines.push(line)
+    cache_daemon_handle_request_v1(host, request(lines), "", now_ms)
+
+# Records `old_path_line` as the older version of one source and a newer
+# version after it, then evicts with one version allowed per source: the older
+# row is evicted. Returns the eviction reply.
+fn evict_older_version(old_path_line: [text]) -> text:
+    env_set(VERSIONS_PER_SOURCE_ENV, "1")
+    val host = admitted_host()
+    val _old = use_version(host, "sha256:v1", old_path_line, T_FIRST)
+    val _new = use_version(host, "sha256:v2", ["path: " + ROOT + "/kept.bin"], T_SECOND)
+    val reply = cache_daemon_handle_request_v1(host, request(["op: evict"]), "", T_EVICT)
+    env_set(VERSIONS_PER_SOURCE_ENV, "")
+    reply
+
+fn write_artifact(path: text) -> bool:
+    rt_file_write_text(path, "artifact")
+
+describe "Evicting an artifact file":
+    # @manual_section("An evicted file leaves through the trash")
+    context "when the evicted file is in a cache directory":
+        it "the file is moved into the trash directory beside it and deleted":
+            step("Record an artifact file as the older of two versions")
+            val dir = scenario_dir("moved")
+            val artifact = dir + "/old.bin"
+            expect(write_artifact(artifact)).to_equal(true)
+            step("Evict with one version allowed per source")
+            val reply = evict_older_version(["path: " + artifact])
+            step("Observe the file named in the reply, gone from its place, with the trash directory beside it")
+            expect(cache_queue_field_v1(reply, "evicted")).to_equal(artifact)
+            expect(file_exists(artifact)).to_equal(false)
+            expect(dir_exists(dir + "/.trash")).to_equal(true)
+
+    # @manual_section("Edge cases")
+    # @manual: folded
+    context "when the evicted file is named without a directory":
+        it "the file is trashed beside the working directory":
+            step("Make a scenario directory under the test root the working directory")
+            val start_cwd = env_cwd_raw()
+            val bare_dir = start_cwd + "/" + scenario_dir("bare")
+            expect(env_set_cwd_raw(bare_dir)).to_equal(true)
+            step("Record a bare file name in the working directory as the older version")
+            val bare = "old.bin"
+            val written = write_artifact(bare)
+            val reply = evict_older_version(["path: " + bare])
+            val still_there = file_exists(bare)
+            step("Return to the original working directory")
+            expect(env_set_cwd_raw(start_cwd)).to_equal(true)
+            step("Observe the file named in the reply, gone, with the trash directory in the scenario directory")
+            expect(written).to_equal(true)
+            expect(cache_queue_field_v1(reply, "evicted")).to_equal(bare)
+            expect(still_there).to_equal(false)
+            expect(dir_exists(bare_dir + "/.trash")).to_equal(true)
+
+    context "when the row has no file to remove":
+        it "rejects no request: a row without a path and a row whose file is gone both evict":
+            step("Evict a row that names no path")
+            val without_path = evict_older_version([])
+            expect(cache_queue_field_v1(without_path, "status")).to_equal("ok")
+            step("Evict a row whose file was never written")
+            val missing = scenario_dir("missing") + "/never_written.bin"
+            val reply = evict_older_version(["path: " + missing])
+            expect(cache_queue_field_v1(reply, "evicted")).to_equal(missing)
+            expect(dir_exists(ROOT + "/missing/.trash")).to_equal(false)
+
+    context "when the trash directory cannot be created":
+        it "fails to move the file: it stays in place and the eviction still answers":
+            step("Put a plain file where the trash directory must go")
+            val dir = scenario_dir("no_trash")
+            val artifact = dir + "/old.bin"
+            expect(write_artifact(artifact)).to_equal(true)
+            expect(rt_file_write_text(dir + "/.trash", "in the way")).to_equal(true)
+            val reply = evict_older_version(["path: " + artifact])
+            expect(cache_queue_field_v1(reply, "status")).to_equal("ok")
+            expect(file_exists(artifact)).to_equal(true)
+
+    context "when the rename into the trash is refused":
+        it "fails to move the file: it stays in place":
+            step("Put a directory at the trash name the daemon would rename the file to")
+            val dir = scenario_dir("rename_refused")
+            val artifact = dir + "/old.bin"
+            expect(write_artifact(artifact)).to_equal(true)
+            expect(dir_create_all(dir + "/.trash/old.bin.{getpid()}")).to_equal(true)
+            val reply = evict_older_version(["path: " + artifact])
+            expect(cache_queue_field_v1(reply, "status")).to_equal("ok")
+            expect(file_exists(artifact)).to_equal(true)
+
+describe "Default flight timeout":
+    # @manual_section("How long a silent leader is tolerated")
+    context "when no flight timeout is configured":
+        it "the oldest waiter is promoted after 120 seconds and not before":
+            step("Unset the flight timeout; a leader joins and stays silent, a waiter parks")
+            env_set(FLIGHT_TIMEOUT_ENV, "")
+            val dir = scenario_dir("default_timeout")
+            val host = admitted_host()
+            val _lead = cache_daemon_handle_request_v1(host,
+                request(["op: join", "kind: tldr", "digest: sha256:t1", "id: lead"]), dir + "/lead", T_FIRST)
+            val parked = cache_daemon_handle_request_v1(host,
+                request(["op: join", "kind: tldr", "digest: sha256:t1", "id: waiter"]), dir + "/waiter", T_SECOND)
+            expect(parked).to_equal("")
+            step("A loop pass one millisecond before the default timeout leaves the waiter parked")
+            val _early = cache_daemon_serve_queue_once_v1(host, dir, T_FIRST + DEFAULT_FLIGHT_TIMEOUT_MS - 1)
+            expect(host.parked_waiters.len()).to_equal(1)  # oracle: the waiter is still parked
+            step("A loop pass at the default timeout promotes it")
+            val _late = cache_daemon_serve_queue_once_v1(host, dir, T_FIRST + DEFAULT_FLIGHT_TIMEOUT_MS)
+            expect(host.parked_waiters.len()).to_equal(0)  # oracle: the waiter was promoted
+            expect(cache_queue_field_v1(rt_file_read_text(dir + "/waiter.resp") ?? "", "role")).to_equal("1")  # oracle: role 1 is the leader
+
+describe "Digest tags the daemon refuses":
+    # @manual_section("Edge cases")
+    # @manual: folded
+    context "when a digest has an algorithm tag but nothing after the colon":
+        it "rejects it":
+            step("Offer a tag with no digest value, and a value with no tag")
+            expect(cache_queue_digest_admitted_v1("sha256:")).to_equal(false)
+            expect(cache_queue_digest_admitted_v1(":ab")).to_equal(false)
+            expect(cache_queue_digest_admitted_v1("sha256:ab")).to_equal(true)

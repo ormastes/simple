@@ -61,6 +61,8 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 cd "$ROOT"
 
 ARTIFACT_DIR="${FULL_MATRIX_ARTIFACT_DIR:-$ROOT/build/test-artifacts/05_perf/cross_language_full_matrix}"
+mkdir -p "$ARTIFACT_DIR"
+ARTIFACT_DIR=$(CDPATH= cd -- "$ARTIFACT_DIR" && pwd -P)
 [ -n "$OUT_PATH" ] || OUT_PATH="$ARTIFACT_DIR/receipt.sdn"
 SCRATCH="$ARTIFACT_DIR/scratch"
 RT_CACHE_DIR="$ARTIFACT_DIR/rt_cache"
@@ -320,42 +322,115 @@ if ($p95Idx -lt 0) { $p95Idx = 0 }
 Write-Output ("OK|{0}|{1}|{2}|{3}" -f $coldUs, $sorted[$p50Idx], $sorted[$p95Idx], $maxKib)
 ' | tr -d '\r'
     else
-        # POSIX (/usr/bin/time)
-        _samples="$SCRATCH/posix.samples"
-        : >"$_samples"
-        _cold=0; _max_kib=0; _i=0
-        _total=$((_warmups + _runs))
-        while [ "$_i" -lt "$_total" ]; do
-            _tf="$SCRATCH/posix.time"
-            _of="$SCRATCH/posix.out"
-            _rc=0
-            (
-                cd "$_cwd"
-                if [ -n "$_env_kv" ]; then
-                    OLDIFS=$IFS; IFS=';'; for _p in $_env_kv; do [ -n "$_p" ] && export "$_p"; done; IFS=$OLDIFS
+        # POSIX: high-resolution python3 perf_counter_ns() + /usr/bin/time -f '%M'
+        # (falls back cleanly to /usr/bin/time -f '%e %M' if python3 is missing).
+        if [ -n "${PYTHON_BIN:-}" ] && [ -x "${PYTHON_BIN:-}" ]; then
+            BM_EXE="$_exe" BM_ARGS="$_args_str" BM_EXP="$_expected" BM_WARM="$_warmups" BM_RUNS="$_runs" BM_CWD="$_cwd" BM_ENV="$_env_kv" BM_TF="$SCRATCH/posix.time" \
+            "$PYTHON_BIN" -c '
+import os, shlex, subprocess, sys, time
+
+exe = os.environ["BM_EXE"]
+args_str = os.environ["BM_ARGS"]
+expected = os.environ["BM_EXP"]
+warm = int(os.environ["BM_WARM"])
+runs = int(os.environ["BM_RUNS"])
+cwd = os.environ["BM_CWD"]
+env_kv = os.environ.get("BM_ENV", "")
+tf = os.environ["BM_TF"]
+
+env = os.environ.copy()
+if env_kv:
+    for pair in env_kv.split(";"):
+        if "=" in pair:
+            k, v = pair.split("=", 1)
+            if k:
+                env[k] = v
+
+has_gnu_time = os.path.exists("/usr/bin/time")
+cmd_str = f"exec {shlex.quote(exe)} {args_str}"
+cmd = ["/usr/bin/time", "-f", "%M", "-o", tf, "sh", "-c", cmd_str] if has_gnu_time else ["sh", "-c", cmd_str]
+
+cold_us = 0
+max_kib = 0
+samples = []
+for i in range(warm + runs):
+    t0 = time.perf_counter_ns()
+    p = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    t1 = time.perf_counter_ns()
+    if p.returncode != 0:
+        print(f"FAIL|exit_{p.returncode}")
+        sys.exit(0)
+    got = p.stdout.decode("utf-8", "replace").strip().replace("\r", "")
+    if expected != "__ANY__" and got != expected:
+        print("FAIL|checksum_mismatch")
+        sys.exit(0)
+    us = max(1, (t1 - t0) // 1000)
+    kib = 0
+    if has_gnu_time and os.path.exists(tf):
+        try:
+            with open(tf, "r", encoding="utf-8") as fh:
+                raw = fh.read().strip().split()
+                if raw:
+                    kib = int(raw[-1])
+        except Exception:
+            kib = 0
+    if kib == 0:
+        try:
+            import resource
+            ru = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+            kib = int(ru // 1024) if sys.platform == "darwin" else int(ru)
+        except Exception:
+            kib = 0
+    if cold_us == 0:
+        cold_us = us
+    if kib > max_kib:
+        max_kib = kib
+    if i >= warm:
+        samples.append(us)
+
+samples.sort()
+p50_idx = (len(samples) - 1) // 2
+p95_idx = min(len(samples) - 1, max(0, (len(samples) * 95 + 99) // 100 - 1))
+print(f"OK|{cold_us}|{samples[p50_idx]}|{samples[p95_idx]}|{max_kib}")
+'
+        else
+            # Fallback when python3 is unavailable: /usr/bin/time -f '%e %M'
+            _samples="$SCRATCH/posix.samples"
+            : >"$_samples"
+            _cold=0; _max_kib=0; _i=0
+            _total=$((_warmups + _runs))
+            while [ "$_i" -lt "$_total" ]; do
+                _tf="$SCRATCH/posix.time"
+                _of="$SCRATCH/posix.out"
+                _rc=0
+                (
+                    cd "$_cwd"
+                    if [ -n "$_env_kv" ]; then
+                        OLDIFS=$IFS; IFS=';'; for _p in $_env_kv; do [ -n "$_p" ] && export "$_p"; done; IFS=$OLDIFS
+                    fi
+                    /usr/bin/time -f '%e %M' -o "$_tf" sh -c "exec \"$_exe\" $_args_str" >"$_of" 2>/dev/null
+                ) || _rc=$?
+                if [ "$_rc" -ne 0 ]; then
+                    echo "FAIL|exit_$_rc"; return 0
                 fi
-                /usr/bin/time -f '%e %M' -o "$_tf" sh -c "exec \"$_exe\" $_args_str" >"$_of" 2>/dev/null
-            ) || _rc=$?
-            if [ "$_rc" -ne 0 ]; then
-                echo "FAIL|exit_$_rc"; return 0
-            fi
-            _got=$(tr -d '\r\n' <"$_of")
-            if [ "$_expected" != "__ANY__" ] && [ "$_got" != "$_expected" ]; then
-                echo "FAIL|checksum_mismatch"; return 0
-            fi
-            set -- $(cat "$_tf")
-            _us=$(awk -v s="$1" 'BEGIN{printf "%.0f", s*1000000}')
-            _kib="$2"
-            [ "$_cold" -eq 0 ] && _cold=$_us
-            [ "$_kib" -gt "$_max_kib" ] && _max_kib=$_kib
-            if [ "$_i" -ge "$_warmups" ]; then
-                printf '%s\n' "$_us" >>"$_samples"
-            fi
-            _i=$((_i + 1))
-        done
-        _p50=$(sort -n "$_samples" | sed -n "$((( _runs + 1 ) / 2))p")
-        _p95=$(sort -n "$_samples" | sed -n "$((( _runs * 95 + 99 ) / 100))p")
-        echo "OK|$_cold|$_p50|$_p95|$_max_kib"
+                _got=$(tr -d '\r\n' <"$_of")
+                if [ "$_expected" != "__ANY__" ] && [ "$_got" != "$_expected" ]; then
+                    echo "FAIL|checksum_mismatch"; return 0
+                fi
+                set -- $(cat "$_tf")
+                _us=$(awk -v s="$1" 'BEGIN{printf "%.0f", s*1000000}')
+                _kib="$2"
+                [ "$_cold" -eq 0 ] && _cold=$_us
+                [ "$_kib" -gt "$_max_kib" ] && _max_kib=$_kib
+                if [ "$_i" -ge "$_warmups" ]; then
+                    printf '%s\n' "$_us" >>"$_samples"
+                fi
+                _i=$((_i + 1))
+            done
+            _p50=$(sort -n "$_samples" | sed -n "$((( _runs + 1 ) / 2))p")
+            _p95=$(sort -n "$_samples" | sed -n "$((( _runs * 95 + 99 ) / 100))p")
+            echo "OK|$_cold|$_p50|$_p95|$_max_kib"
+        fi
     fi
 }
 
@@ -882,6 +957,7 @@ echo "oracles: med=$ORACLE_MED int=$ORACLE_INT fib=$ORACLE_FIB arr=$ORACLE_ARR s
 # Helper to build Simple native binary and measure compile speed + RAM + storage
 compile_simple_native() {
     _wname=$1; _src=$2; _out=$3; _cdir="$SCRATCH/cache/$_wname"
+    _compile_opt=${4:-0}
     mkdir -p "$_cdir"
     _m_out=$(native_path "$_out")
     _m_cdir=$(native_path "$_cdir")
@@ -898,7 +974,7 @@ compile_simple_native() {
         _target_flag="--target x86_64-pc-windows-gnu"
         _env="$_env;SIMPLE_LLVM_MINGW_ROOT=$SIMPLE_LLVM_MINGW_ROOT;SIMPLE_LLVM_BIN=$SIMPLE_LLVM_BIN;CC=$SIMPLE_LLVM_MINGW_ROOT/bin/clang.exe"
     fi
-    _args="native-build \"$_m_src\" --runtime-bundle core-c-bootstrap --mode one-binary --profile dev --backend llvm $_target_flag --threads 1 --cache-dir \"$_m_cdir\" --output \"$_m_out\""
+    _args="native-build \"$_m_src\" --runtime-bundle core-c-bootstrap --mode one-binary --profile dev --opt-level=$_compile_opt --backend llvm $_target_flag --threads 1 --cache-dir \"$_m_cdir\" --output \"$_m_out\""
     _res=$(run_timed_samples "$SIMPLE_NATIVE_COMPILER" "$_args" "__ANY__" 0 "$COMPILE_RUNS" "$ROOT" "$_env")
     printf '%s|%s\n' "$_res" "$(dir_bytes_of "$_cdir")"
 }
@@ -950,7 +1026,10 @@ EOF
 }
 
 build_simple_native_exec() {
-    _wname=$1; _src=$2; _out=$3
+    _wname=$1; _src=$2; _out=$3; _exec_opt=$4
+    _exec_log="$ARTIFACT_DIR/$_wname-native-build.log"
+    printf 'workload=%s opt_level=%s\n' "$_wname" "$_exec_opt" >"$_exec_log"
+    printf 'native_build_log=%s\n' "$_exec_log" >&2
     if [ "$IS_WINDOWS" = 1 ] && ensure_simple_rt_archive; then
         _cdir="$SCRATCH/cache/${_wname}_obj"
         _obj="$SCRATCH/out/${_wname}.o"
@@ -974,15 +1053,16 @@ build_simple_native_exec() {
            SIMPLE_LLVM_MINGW_ROOT="$SIMPLE_LLVM_MINGW_ROOT" \
            SIMPLE_LLVM_BIN="$SIMPLE_LLVM_BIN" \
            CC="$_cc" \
-           "$SIMPLE_NATIVE_COMPILER" native-build "$_m_src" --emit-object --runtime-bundle core-c-bootstrap --mode one-binary --profile dev --backend llvm --target x86_64-pc-windows-gnu --threads 1 --cache-dir "$_m_cdir" --output "$_m_obj" >/dev/null 2>&1 && \
+           "$SIMPLE_NATIVE_COMPILER" native-build "$_m_src" --emit-object --runtime-bundle core-c-bootstrap --mode one-binary --profile dev "--opt-level=$_exec_opt" --backend llvm --target x86_64-pc-windows-gnu --threads 1 --cache-dir "$_m_cdir" --output "$_m_obj" >>"$_exec_log" 2>&1 && \
            [ -f "$_obj" ] && \
-           "$_cc" --target=x86_64-w64-mingw32 -Wl,--gc-sections "$_m_obj" "$_m_shim" "$_m_rt" -lws2_32 -lwinhttp -lmswsock -lbcrypt -ladvapi32 -luserenv -lntdll -lshell32 -lole32 -luser32 -lkernel32 -lm -o "$_m_out" >/dev/null 2>&1 && \
+           "$_cc" --target=x86_64-w64-mingw32 -Wl,--gc-sections "$_m_obj" "$_m_shim" "$_m_rt" -lws2_32 -lwinhttp -lmswsock -lbcrypt -ladvapi32 -luserenv -lntdll -lshell32 -lole32 -luser32 -lkernel32 -lm -o "$_m_out" >>"$_exec_log" 2>&1 && \
            [ -f "$_out" ]; then
             return 0
         fi
         rm -f "$_obj" "$_out" >/dev/null 2>&1 || :
     fi
-    compile_simple_native "$_wname" "$_src" "$_out" >/dev/null
+    printf '%s\n' 'Starting full native-build fallback.' >>"$_exec_log"
+    compile_simple_native "$_wname" "$_src" "$_out" "$_exec_opt" >>"$_exec_log" 2>&1
 }
 
 # Compile + measure C / Rust / Go / Java / Bun / Simple compile stages
@@ -1114,7 +1194,9 @@ measure_exec_workload() {
     if is_avail simple_native; then
         _sn_bin="$SCRATCH/out/sn_${_base}${EXT}"
         if [ ! -f "$_sn_bin" ]; then
-            build_simple_native_exec "$_wk" "$SRC_DIR/${_base}.spl" "$_sn_bin"
+            _simple_opt=0
+            [ "$_phase" != "run" ] || _simple_opt=2
+            build_simple_native_exec "$_wk" "$SRC_DIR/${_base}.spl" "$_sn_bin" "$_simple_opt"
         fi
         if [ -f "$_sn_bin" ]; then
             _res=$(run_timed_samples "$_sn_bin" "" "$_exp" "$WARMUPS" "$RUNS" "$ROOT" "")
@@ -1276,6 +1358,7 @@ measure_exec_workload "run_parallel" "parallel" "Parallel" "$ORACLE_PAR" "run"
 # Emit canonical SDN receipt
 {
     echo "# Cross-language compiler, runtime, memory, storage & interpreter perf receipt (SDN)"
+    echo '# Throughput codegen: Simple --opt-level=2, C -O2, rustc -C opt-level=2.'
     echo "schema: cross-language-full-matrix-v1"
     echo "host_os: \"$HOST_OS\""
     echo "host_arch: \"$HOST_ARCH\""

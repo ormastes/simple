@@ -1,5 +1,37 @@
 # @tag:in-development
 # Tracks: doc/08_tracking/bug/pr1870_pr1830_unreviewed_merge_fallout_2026-09-28.md
+# @cover src/lib/nogc_sync_mut/src/collections/adaptive_text_set.spl
+# @cover src/lib/nogc_sync_mut/src/collections/adaptive_text_map.spl
+"""
+## Purpose and audience
+Integration contract for the `@collection_algorithm` source attribute (REQ-PSC-001
+per-container attribute), owned by the collection-planner and adaptive-collection
+maintainers. A source attribute on a typed local, on a class field default, or on
+a field default built by a typed factory selects the physical algorithm (linear,
+hash or ordered) of exactly that container, while an unattributed sibling keeps
+its own default. The spec also pins that an explicit attribute outranks a hot
+workload policy and outranks admitted feedback replayed from another run
+(REQ-PSC-004 persisted feedback).
+## Operator workflow
+Run: bin/simple test test/02_integration/compiler/profile_switchable_attribute_it_spec.spl
+Each scenario declares attributed and plain containers, inserts a few keys, and
+reads `selected_algorithm`, the sorted snapshot and the recorded site id back.
+## Compatibility and limitations
+Covers `AdaptiveTextSet` and `AdaptiveTextMap` through the interpreter lane.
+Generic key families, typed CollectionPlan lowering and native execution are
+covered by the system spec for profile-switchable containers. The spec carries
+the in-development tag, tracked by the linked bug record.
+## Verification guidance and troubleshooting
+A failure naming `Linear` for an attributed container means the attribute was
+not applied to its declaration; a failure naming `Ordered` or `Hash` for a plain
+sibling means the attribute leaked to another container; a failure in the
+feedback scenario means admitted profile feedback overrode a source attribute.
+"""
+# Lifecycle: doc/01_research/local/profile_switchable_container_algorithms_2026-10-03.md ;
+# doc/03_plan/sys_test/profile_switchable_container_algorithms.md ;
+# doc/04_architecture/compiler/profile_switchable_container_algorithms.md ;
+# doc/05_design/compiler/profile_switchable_container_algorithms.md
+# @manual_section: collection-algorithm-attribute
 use std.spec.*
 use std.nogc_sync_mut.src.collections.adaptive_text_set.{AdaptiveSetAlgorithm, AdaptiveSetProfile, AdaptiveTextSet}
 use std.nogc_sync_mut.src.collections.adaptive_text_set.{AdaptiveSetWorkloadProfile}
@@ -29,67 +61,91 @@ class FactoryAttributedHolder:
 
 describe "source collection attributes select one runtime container":
     it "selects storage for a typed local factory result":
+        # @req REQ-PSC-001
+        step("Declare one hash-attributed and one plain text map from the same typed factory")
         @collection_algorithm("hash")
         var chosen: AdaptiveTextMap = make_attributed_text_map()
         var other = make_attributed_text_map()
+        step("Insert the same key with a different value into each map")
         chosen.put("a", "one")
         other.put("a", "two")
+        step("Check the attributed map selected hash, the plain map stayed linear, and the value is intact")
         expect(chosen.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
         expect(other.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
         expect(chosen.get("a") ?? "").to_equal("one")
 
     it "selects storage for each typed factory field default":
+        # @req REQ-PSC-001
+        step("Create two holders whose field default comes from a typed factory")
         var first = FactoryAttributedHolder()
         var second = FactoryAttributedHolder()
+        step("Fill the first holder's set out of order")
         first.items.insert("z")
         first.items.insert("a")
+        step("Check both holders selected ordered storage and the first one returns sorted values")
         expect(first.items.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
         expect(first.items.snapshot_values()).to_equal(["a", "z"])
         expect(second.items.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
-        expect(second.items.len()).to_equal(0)
+        expect(second.items.len()).to_equal(0)  # oracle: this holder never had a key inserted, so its container is empty
 
     it "selects ordered storage for one directly constructed text map":
+        # @req REQ-PSC-001
+        step("Declare one ordered-attributed and one plain directly constructed text map")
         @collection_algorithm("ordered")
         var chosen = AdaptiveTextMap.new()
         var other = AdaptiveTextMap.new()
+        step("Insert keys out of order into the attributed map and one key into the plain map")
         chosen.put("z", "last")
         chosen.put("a", "first")
         other.put("z", "other")
+        step("Check the attributed map is ordered and sorted, and the plain map stayed linear")
         expect(chosen.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
         expect(chosen.keys()).to_equal(["a", "z"])
         expect(chosen.get("a") ?? "").to_equal("first")
         expect(other.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
 
     it "applies an ordered map field default to each new holder":
+        # @req REQ-PSC-001
+        step("Create two holders whose map field default carries an ordered attribute")
         var holder = AttributedMapHolder()
         var other = AttributedMapHolder()
+        step("Fill the first holder's map out of order")
         holder.items.put("z", "last")
         holder.items.put("a", "first")
+        step("Check the first holder is ordered and sorted, and the untouched holder is empty but still ordered")
         expect(holder.items.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
         expect(holder.items.keys()).to_equal(["a", "z"])
-        expect(other.items.len()).to_equal(0)
+        expect(other.items.len()).to_equal(0)  # oracle: this holder never had a key inserted, so its container is empty
         expect(other.items.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
 
     it "applies a field attribute to its default container":
+        # @req REQ-PSC-001
+        step("Create two holders whose set field default carries an ordered attribute")
         var holder = AttributedHolder()
         var other_holder = AttributedHolder()
+        step("Fill the first holder's set out of order")
         holder.items.insert("z")
         holder.items.insert("a")
+        step("Check the first holder is ordered, sorted and reports its field site id, and the untouched holder is empty but ordered")
         expect(holder.items.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
         expect(holder.items.snapshot_values()).to_equal(["a", "z"])
         expect(holder.items.observation().site_id).to_contain("/AttributedHolder/items#")
-        expect(other_holder.items.len()).to_equal(0)
+        expect(other_holder.items.len()).to_equal(0)  # oracle: this holder never had a key inserted, so its container is empty
         expect(other_holder.items.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
 
     it "keeps the attributed set ordered while another set stays linear":
+        # @req REQ-PSC-001
+        step("Declare an ordered-attributed set and a plain set under the same policy with explicit site ids")
         val policy = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 100, allow_hash: true)
         @collection_algorithm("ordered")
         var chosen = AdaptiveTextSet.with_site_and_target(policy, "ast://attribute/chosen#stable", "x86_64-v3")
         var other = AdaptiveTextSet.with_site_and_target(policy, "ast://attribute/other#stable", "x86_64-v3")
+        step("Insert the same two keys out of order into both sets")
         chosen.insert("z")
         chosen.insert("a")
         other.insert("z")
         other.insert("a")
+        step("Check the attributed set is ordered with its own site id, and the plain set stayed linear")
         expect(chosen.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
         expect(chosen.snapshot_values()).to_equal(["a", "z"])
         expect(chosen.observation().site_id).to_equal("ast://attribute/chosen#stable")
@@ -97,16 +153,22 @@ describe "source collection attributes select one runtime container":
         expect(other.snapshot_values()).to_equal(["a", "z"])
 
     it "lets an explicit linear attribute override a hot workload":
+        # @req REQ-PSC-001
+        step("Declare a linear-attributed set under a policy that promotes after one lookup")
         val policy = AdaptiveSetProfile(linear_size_limit: 1, lookup_promotion_count: 1, allow_hash: true)
         @collection_algorithm("linear")
         var chosen = AdaptiveTextSet.with_profile(policy)
+        step("Insert two keys and perform one lookup, which the policy would otherwise treat as hot")
         chosen.insert("a")
         chosen.insert("b")
+        step("Check the attributed set stayed linear and kept its ast site id")
         expect(chosen.contains("a")).to_be(true)
         expect(chosen.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
         expect(chosen.observation().site_id).to_start_with("ast://")
 
     it "preserves a source attribute over admitted feedback from another run":
+        # @req REQ-PSC-004
+        step("Serialize admitted feedback that says the site is hot, and load it into a prepared index")
         val prior = AdaptiveSetWorkloadProfile(site_id: "ast://attribute/forced#stable", target_profile_id: "x86_64-v3", sample_count: 1, size_p95: 100, lookup_count_p95: 500, hit_count_p95: 250, miss_count_p95: 250)
         val body = sprof_serialize_collection_profile("module-hash", "lookup-workload", [], [prior])
         val loaded = sprof_load_collection_profile_text(body, "module-hash", "lookup-workload")
@@ -114,6 +176,8 @@ describe "source collection attributes select one runtime container":
         val policy = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 100, allow_hash: true)
         @collection_algorithm("linear")
         var chosen = AdaptiveTextSet.with_site_and_target(policy, "ast://attribute/forced#stable", "x86_64-v3")
+        step("Adapt the attributed set with the prepared feedback and insert a key")
         chosen = sprof_adapt_text_set_with_prepared_profile(chosen, index)
         chosen.insert("a")
+        step("Check the source attribute kept the set linear despite the hot feedback")
         expect(chosen.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)

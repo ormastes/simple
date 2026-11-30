@@ -164,7 +164,8 @@ pub(crate) fn instantiate_class(
     } else {
         class_name
     };
-    if std::env::var("SIMPLE_DBG_COLLISION").is_ok() {
+    static DBG_COLLISION_INST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *DBG_COLLISION_INST.get_or_init(|| std::env::var("SIMPLE_DBG_COLLISION").is_ok()) {
         eprintln!(
             "[DBG INST] call_name={} picked_def={} def_fields=[{}] args=[{}]",
             class_name,
@@ -465,7 +466,8 @@ pub(crate) fn instantiate_class(
                     ctx = ctx.with_note(format!("available fields: {}", fields_list));
                 }
 
-                if std::env::var("SIMPLE_DBG_COLLISION").is_ok() {
+                static DBG_COLLISION_INST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *DBG_COLLISION_INST.get_or_init(|| std::env::var("SIMPLE_DBG_COLLISION").is_ok()) {
                     eprintln!(
                         "[DBG CONSTRUCT-ERR] call_name={} picked_def={} missing_field={} def_fields=[{}]",
                         class_name,

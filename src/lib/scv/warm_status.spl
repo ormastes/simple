@@ -191,3 +191,46 @@ fn scv_warm_status_lines(res: ScvWarmStatusResult) -> text:
     for line in res.lines:
         out = out + line + "\n"
     out
+
+# Reconcile an existing warm index against the working tree using stat checks:
+# unchanged (size, mtime_ms) entries incur zero content reads; only stat-changed,
+# newly added, or missing entries flow through scv_warm_status.
+pub fn scv_warm_status_reconcile(root: text, idx: ScvWtIndex) -> ScvWarmStatusResult:
+    var events: [FsWatchEvent] = []
+    var seen: [text] = []
+    var io = scv_io_counter_new()
+    var seq: i64 = 1
+    for path in dir_walk(root):
+        if is_dir(path) or scv_warm_skip(root, path):
+            continue
+        val rel = scv_rel_path(root, path)
+        seen.push(rel)
+        val old = scv_wtindex_get(idx, rel)
+        if old.path == "":
+            events.push(FsWatchEvent(seq: seq, kind: "created", path: path, related: ""))
+            seq = seq + 1
+            continue
+        val (st, io1) = _ws_stat(path, io)
+        io = io1
+        val (size, mtime) = st
+        if size < 0:
+            events.push(FsWatchEvent(seq: seq, kind: "deleted", path: path, related: ""))
+            seq = seq + 1
+        elif old.size != size or old.mtime_ms != mtime:
+            events.push(FsWatchEvent(seq: seq, kind: "modified", path: path, related: ""))
+            seq = seq + 1
+    for e in idx.entries:
+        if not seen.contains(e.path):
+            events.push(FsWatchEvent(seq: seq, kind: "deleted", path: "{root}/{e.path}", related: ""))
+            seq = seq + 1
+    val res = scv_warm_status(root, idx, events)
+    val total_io = ScvIoCounter(
+        stat_calls: io.stat_calls + res.io.stat_calls,
+        content_reads: res.io.content_reads,
+        parses: res.io.parses
+    )
+    ScvWarmStatusResult(index: res.index, io: total_io, lines: res.lines)
+
+export ScvIoCounter, ScvWarmStatusResult
+export scv_io_counter_new, scv_warm_index_build, scv_warm_fold_events, scv_warm_status, scv_warm_status_lines
+export scv_warm_status_reconcile

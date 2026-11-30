@@ -129,10 +129,7 @@ fn _admitted_array_append_symbol(
         case None: return Err("operation '" + method_spelling + "' lacks a resolved SymbolId (S13)")
     if not registry.contains(sym_id):
         return Err("resolved SymbolId " + sym_id.to_text() + " for '" + method_spelling + "' is not admitted in CollectionOperationRegistry (S13)")
-    val summary_opt = registry.lookup(sym_id)
-    if not summary_opt.?:
-        return Err("resolved SymbolId " + sym_id.to_text() + " lookup failed in registry (S13)")
-    val summary = summary_opt.unwrap()
+    val summary = registry.lookup(sym_id).unwrap()
     if summary.operation != HirPerfOperationKind.Append:
         return Err("resolved SymbolId " + sym_id.to_text() + " is not HirPerfOperationKind.Append (S13)")
     if not hir_perf_receiver_matches(summary.expected_receiver, receiver_kind):
@@ -392,13 +389,20 @@ fn _empty_let_shallow() -> _HirLetShallowV1:
 fn _base_expr_summary(preview: text) -> _HirNodeSummaryV1:
     _HirNodeSummaryV1(preview: preview, var_id: -1, var_name: "", is_empty_array_lit: false, is_bool_lit: false, bool_value: false, refs: [], has_return: false, has_break_continue: false, has_throw_try: false, has_await_yield: false, let_info: _empty_let_shallow(), assign_info: _empty_assign_shallow(), method_info: _empty_method_shallow(), return_info: _empty_return_shallow(), if_info: _empty_if_shallow(), for_info: _empty_for_shallow())
 
+val _REFS_OVERFLOW_V1: i64 = -2
+
 fn _merge_refs_bounded(a: [i64], b: [i64]) -> [i64]:
-    var out: [i64] = []
-    for x in a:
-        if out.len() < 32 and not out.contains(x): out.push(x)
+    var out = a
     for y in b:
-        if out.len() < 32 and not out.contains(y): out.push(y)
+        if not out.contains(y):
+            if out.len() < 32:
+                out.push(y)
+            elif not out.contains(_REFS_OVERFLOW_V1):
+                out.push(_REFS_OVERFLOW_V1)
     out
+
+fn _refs_may_include(refs: [i64], sym_id: i64) -> bool:
+    refs.contains(sym_id) or refs.contains(_REFS_OVERFLOW_V1)
 
 fn _binop_symbol(op: HirBinOp) -> text:
     match op:
@@ -676,7 +680,7 @@ fn _match_adjacent_hir_idioms_in_block(stmts: [_HirNodeSummaryV1], has_tail_val:
                         if for_i.body_method.arg_count == 1:
                             val tf = for_i.body_method.arg0_preview
                             val repl = "{builder_name} = {for_i.iter_preview}.iter().map({ind_name} -> {tf}).collect()"
-                            _record_hir_for_idiom(state, reg_id, combined_span, LoopIdiomFamily.Map, for_i, ind_name, builder_name, None, Some(tf), None, None, None, repl, "{builder_name} = []\nfor {ind_name} in {for_i.iter_preview}", true, Some(admitted_sym), for_i.body_method.arg0_refs.contains(let_i.sym_id), for_i.iter_var_id == let_i.sym_id, false)
+                            _record_hir_for_idiom(state, reg_id, combined_span, LoopIdiomFamily.Map, for_i, ind_name, builder_name, None, Some(tf), None, None, None, repl, "{builder_name} = []\nfor {ind_name} in {for_i.iter_preview}", true, Some(admitted_sym), _refs_may_include(for_i.body_method.arg0_refs, let_i.sym_id), for_i.iter_var_id == let_i.sym_id, false)
                     case Err(reason): state.rejected_reasons.push(reason)
 
             elif for_i.body_if.valid and for_i.body_if.then_method.valid and for_i.body_if.then_method.recv_var_id == let_i.sym_id and let_i.is_empty_array_lit:
@@ -689,7 +693,7 @@ fn _match_adjacent_hir_idioms_in_block(stmts: [_HirNodeSummaryV1], has_tail_val:
                             val pred = for_i.body_if.cond_preview
                             val tf = m.arg0_preview
                             val repl = if is_filter_only: "{builder_name} = {for_i.iter_preview}.iter().filter({ind_name} -> {pred}).collect()" else: "{builder_name} = {for_i.iter_preview}.iter().filter({ind_name} -> {pred}).map({ind_name} -> {tf}).collect()"
-                            val refs_target = for_i.body_if.cond_refs.contains(let_i.sym_id) or m.arg0_refs.contains(let_i.sym_id)
+                            val refs_target = _refs_may_include(for_i.body_if.cond_refs, let_i.sym_id) or _refs_may_include(m.arg0_refs, let_i.sym_id)
                             _record_hir_for_idiom(state, reg_id, combined_span, fam, for_i, ind_name, builder_name, Some(pred), if is_filter_only: None else: Some(tf), None, None, None, repl, "{builder_name} = []\nfor {ind_name} in {for_i.iter_preview}", true, Some(admitted_sym), refs_target, for_i.iter_var_id == let_i.sym_id, false)
                     case Err(reason): state.rejected_reasons.push(reason)
 

@@ -1,0 +1,229 @@
+# Purpose-Bound Key Provider Registry (Phase 1)
+#
+# Exposes purpose-specific signing operations (`sign_ssh_auth`,
+# `sign_device_challenge`, `sign_grant`, `sign_oidc_assertion`,
+# `sign_trust_bundle`) with strict domain separation per KeyPurpose.
+# Never exposes arbitrary secret callbacks or raw private-key export.
+
+use std.common.contracts.security.provider_v1.{
+    AssuranceLevel,
+    CryptoAlgorithmId,
+    KeyPurpose,
+    ProviderCapabilitiesV1,
+    ProviderErrorCode,
+    ProviderErrorV1,
+    ProviderRequirementV1,
+    ProviderSelectionReceiptV1
+}
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign, pure_ed25519_verify}
+use std.common.crypto.secure_memory.{secure_zero_u8_slots}
+use std.common.crypto.types.{crypto_text_to_bytes, bytes_to_hex}
+use std.common.security.algorithm_selector.{AlgorithmPolicyV1, check_provider_satisfies, select_best_provider}
+use std.nogc_sync_mut.security.providers.freebsd_provider_v1.{freebsd_capsicum_capabilities}
+use std.nogc_sync_mut.security.providers.openbsd_provider_v1.{openbsd_pledged_capabilities}
+use std.nogc_sync_mut.security.providers.netbsd_provider_v1.{netbsd_independent_capabilities}
+use std.nogc_sync_mut.security.providers.simpleos_provider_v1.{SimpleOsHalCapabilitiesV1, simpleos_provider_capabilities}
+
+pub struct BoundKeyHandleV1:
+    key_id: text
+    provider_id: text
+    purpose: KeyPurpose
+    algorithm: CryptoAlgorithmId
+    public_key: [u8]
+    achieved_assurance: AssuranceLevel
+    hardware_nonexportable: bool
+    incarnation: i64
+
+pub struct PurposeSignatureV1:
+    key_id: text
+    purpose: KeyPurpose
+    algorithm: CryptoAlgorithmId
+    signature: [u8]
+    achieved_assurance: AssuranceLevel
+    hardware_nonexportable: bool
+
+pub fn domain_separated_payload(purpose: KeyPurpose, payload: [u8]) -> [u8]:
+    var out = crypto_text_to_bytes(purpose.domain_label())
+    out.push(0u8)
+    var i: u64 = 0
+    while i < payload.len():
+        out.push(payload[i])
+        i = i + 1
+    out
+
+pub fn verify_purpose_signature(
+    public_key: [u8],
+    purpose: KeyPurpose,
+    payload: [u8],
+    signature: [u8]
+) -> bool:
+    val msg = domain_separated_payload(purpose, payload)
+    pure_ed25519_verify(public_key, msg, signature)
+
+class _StoredProviderKeyV1:
+    handle: BoundKeyHandleV1
+    seed: [u8]
+    locked: bool
+    cancelled: bool
+
+pub class ProviderRegistryV1:
+    providers: Dict<text, ProviderCapabilitiesV1>
+    keys: Dict<text, _StoredProviderKeyV1>
+    incarnation: i64
+    locked_providers: Dict<text, bool>
+
+    pub static fn new(incarnation: i64) -> ProviderRegistryV1:
+        ProviderRegistryV1(
+            providers: {},
+            keys: {},
+            incarnation: incarnation,
+            locked_providers: {}
+        )
+
+    pub me register_provider(cap: ProviderCapabilitiesV1):
+        self.providers[cap.provider_id] = cap
+
+    pub me set_provider_locked(provider_id: text, locked: bool):
+        self.locked_providers[provider_id] = locked
+
+    pub fn list_providers() -> [ProviderCapabilitiesV1]:
+        var out: [ProviderCapabilitiesV1] = []
+        for k in self.providers.keys():
+            out = out.push(self.providers[k])
+        out
+
+    pub fn select_provider(
+        req: ProviderRequirementV1,
+        policy: AlgorithmPolicyV1
+    ) -> Result<ProviderSelectionReceiptV1, ProviderErrorV1>:
+        select_best_provider(self.list_providers(), req, policy)
+
+    # Open/bind an Ed25519 key for a single explicit KeyPurpose.
+    # The private seed stays inside the provider registry and is never exported.
+    pub me open_software_key(
+        provider_id: text,
+        key_id: text,
+        req: ProviderRequirementV1,
+        policy: AlgorithmPolicyV1,
+        seed_32: [u8]
+    ) -> Result<BoundKeyHandleV1, ProviderErrorV1>:
+        if seed_32.len() != 32u64:
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.InvalidEnvelope,
+                provider_id,
+                "Ed25519 seed must be 32 bytes"
+            ))
+        if not self.providers.contains_key(provider_id):
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.ProviderUnavailable,
+                provider_id,
+                "provider '{provider_id}' is not registered"
+            ))
+        val cap = self.providers[provider_id]
+        val receipt = check_provider_satisfies(cap, req, policy)?
+        if self.locked_providers.contains_key(provider_id) and self.locked_providers[provider_id]:
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.UserInteractionRequired,
+                provider_id,
+                "provider '{provider_id}' is locked"
+            ))
+
+        val pub_bytes = ed25519_pubkey(seed_32)
+        val handle = BoundKeyHandleV1(
+            key_id: key_id,
+            provider_id: provider_id,
+            purpose: req.purpose,
+            algorithm: receipt.selected_algorithm,
+            public_key: pub_bytes,
+            achieved_assurance: receipt.achieved_assurance,
+            hardware_nonexportable: receipt.hardware_nonexportable,
+            incarnation: self.incarnation
+        )
+        self.keys[key_id] = _StoredProviderKeyV1(
+            handle: handle,
+            seed: seed_32,
+            locked: false,
+            cancelled: false
+        )
+        Ok(handle)
+
+    pub me wipe_all_software_keys():
+        for k in self.keys.keys():
+            var rec = self.keys[k]
+            val _w = secure_zero_u8_slots(rec.seed)
+            rec.locked = true
+            self.keys[k] = rec
+
+    fn _sign_with_purpose(
+        handle: BoundKeyHandleV1,
+        expected_purpose: KeyPurpose,
+        payload: [u8]
+    ) -> Result<PurposeSignatureV1, ProviderErrorV1>:
+        if handle.incarnation != self.incarnation:
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.KeyInvalidated,
+                handle.provider_id,
+                "stale handle incarnation"
+            ))
+        if handle.purpose.domain_label() != expected_purpose.domain_label():
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.AccessDenied,
+                handle.provider_id,
+                "key '{handle.key_id}' is bound to '{handle.purpose.domain_label()}', not '{expected_purpose.domain_label()}'"
+            ))
+        if self.locked_providers.contains_key(handle.provider_id) and self.locked_providers[handle.provider_id]:
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.UserInteractionRequired,
+                handle.provider_id,
+                "provider '{handle.provider_id}' is locked"
+            ))
+        if not self.keys.contains_key(handle.key_id):
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.KeyInvalidated,
+                handle.provider_id,
+                "key '{handle.key_id}' not found"
+            ))
+        val rec = self.keys[handle.key_id]
+        if rec.locked:
+            return Err(ProviderErrorV1.new(
+                ProviderErrorCode.UserInteractionRequired,
+                handle.provider_id,
+                "key '{handle.key_id}' was locked or wiped"
+            ))
+        val msg = domain_separated_payload(expected_purpose, payload)
+        val sig = pure_ed25519_sign(rec.seed, rec.handle.public_key, msg)
+        Ok(PurposeSignatureV1(
+            key_id: handle.key_id,
+            purpose: expected_purpose,
+            algorithm: handle.algorithm,
+            signature: sig,
+            achieved_assurance: handle.achieved_assurance,
+            hardware_nonexportable: handle.hardware_nonexportable
+        ))
+
+    pub fn sign_ssh_auth(handle: BoundKeyHandleV1, challenge: [u8]) -> Result<PurposeSignatureV1, ProviderErrorV1>:
+        self._sign_with_purpose(handle, KeyPurpose.SshUserAuth, challenge)
+
+    pub fn sign_device_challenge(handle: BoundKeyHandleV1, challenge: [u8]) -> Result<PurposeSignatureV1, ProviderErrorV1>:
+        self._sign_with_purpose(handle, KeyPurpose.DeviceEnrollment, challenge)
+
+    pub fn sign_grant(handle: BoundKeyHandleV1, canonical_grant: [u8]) -> Result<PurposeSignatureV1, ProviderErrorV1>:
+        self._sign_with_purpose(handle, KeyPurpose.GrantIssuance, canonical_grant)
+
+    pub fn sign_oidc_assertion(handle: BoundKeyHandleV1, signing_input: [u8]) -> Result<PurposeSignatureV1, ProviderErrorV1>:
+        self._sign_with_purpose(handle, KeyPurpose.OidcSigning, signing_input)
+
+    pub fn sign_trust_bundle(handle: BoundKeyHandleV1, canonical_bundle: [u8]) -> Result<PurposeSignatureV1, ProviderErrorV1>:
+        self._sign_with_purpose(handle, KeyPurpose.TrustBundlePublication, canonical_bundle)
+
+pub fn register_bsd_and_simpleos_providers(
+    mut registry: ProviderRegistryV1,
+    freebsd_has_tpm: bool,
+    simpleos_hal: SimpleOsHalCapabilitiesV1
+) -> Result<(), ProviderErrorV1>:
+    registry.register_provider(freebsd_capsicum_capabilities(freebsd_has_tpm))
+    registry.register_provider(openbsd_pledged_capabilities())
+    registry.register_provider(netbsd_independent_capabilities())
+    val simpleos_cap = simpleos_provider_capabilities(simpleos_hal)?
+    registry.register_provider(simpleos_cap)
+    Ok(())

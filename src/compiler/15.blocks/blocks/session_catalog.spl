@@ -1,0 +1,303 @@
+# Slim Frontend Seam & Immutable Session Block Catalog (M1, FE-01..FE-05)
+#
+# Architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md §3, §4, §10
+# Separates immutable session catalog resolution, explicit import-scoped alias binding,
+# bounded lexical brace/quote/escape/comment envelope capture, E0-E4 extension hooks,
+# and domain-reported dependency/signature summaries from global mutable BlockRegistry state.
+
+use compiler.blocks.definition.{BlockDefinition}
+
+enum ExtensionLevel:
+    E0Library
+    E1Attribute
+    E2DomainClause
+    E3NestedRegion
+    E4ForeignSource
+
+impl ExtensionLevel:
+    fn name() -> text:
+        match self:
+            case ExtensionLevel.E0Library: "E0"
+            case ExtensionLevel.E1Attribute: "E1"
+            case ExtensionLevel.E2DomainClause: "E2"
+            case ExtensionLevel.E3NestedRegion: "E3"
+            case ExtensionLevel.E4ForeignSource: "E4"
+
+enum CaptureEnvelopeErrorKind:
+    MissingImport
+    AliasCollision
+    MalformedNesting
+    CaptureAmbiguity
+    UnregisteredNestedExtension
+
+impl CaptureEnvelopeErrorKind:
+    fn name() -> text:
+        match self:
+            case CaptureEnvelopeErrorKind.MissingImport: "missing-import"
+            case CaptureEnvelopeErrorKind.AliasCollision: "alias-collision"
+            case CaptureEnvelopeErrorKind.MalformedNesting: "malformed-nesting"
+            case CaptureEnvelopeErrorKind.CaptureAmbiguity: "capture-ambiguity"
+            case CaptureEnvelopeErrorKind.UnregisteredNestedExtension: "unregistered-nested-extension"
+
+struct CaptureEnvelopeError:
+    kind: CaptureEnvelopeErrorKind
+    alias_name: text
+    line: i64
+    column: i64
+    message: text
+
+struct DomainSignatureSummary:
+    domain_id: text
+    exported_symbol: text
+    type_signature: text
+    is_pure: bool
+
+struct DomainDependencyEdge:
+    from_module: text
+    to_module: text
+    origin_kind: text
+    span_label: text
+
+struct DomainRegionSpec:
+    domain_id: text
+    version: text
+    abi_major: i64
+    allow_raw_escape: bool
+    supports_nested_extensions: bool
+
+struct ExtensionDialectSpec:
+    extension_id: text
+    parent_domain_id: text
+    version: text
+    level: ExtensionLevel
+    hook_name: text
+    grammar_digest: text
+    selects_provider: bool
+
+struct SessionCatalogEntry:
+    local_alias: text
+    domain_spec: DomainRegionSpec
+    source_module: text
+
+struct CapturedRegionEnvelope:
+    alias_name: text
+    payload: text
+    source_module: text
+    line: i64
+    column: i64
+    is_raw_delimited: bool
+
+struct SessionBlockCatalog:
+    session_epoch: i64
+    builtin_keywords: [text]
+    imported_regions: [SessionCatalogEntry]
+    extension_dialects: [ExtensionDialectSpec]
+    frozen: bool
+
+impl SessionBlockCatalog:
+    static fn empty(session_epoch: i64) -> SessionBlockCatalog:
+        SessionBlockCatalog(
+            session_epoch: session_epoch,
+            builtin_keywords: [],
+            imported_regions: [],
+            extension_dialects: [],
+            frozen: true
+        )
+
+    fn has_active_domains() -> bool:
+        # Domain-free compilation (FE-03): when no domain regions or extensions
+        # are imported for a unit, zero domain side-tables or providers load.
+        not self.imported_regions.is_empty() or not self.extension_dialects.is_empty()
+
+    fn resolve_region_alias(alias_name: text) -> Result<SessionCatalogEntry, CaptureEnvelopeError>:
+        for entry in self.imported_regions:
+            if entry.local_alias == alias_name:
+                return Ok(entry)
+        Err(CaptureEnvelopeError(
+            kind: CaptureEnvelopeErrorKind.MissingImport,
+            alias_name: alias_name,
+            line: 0,
+            column: 0,
+            message: "region alias '" + alias_name + "' is not bound by an explicit import in this scope"
+        ))
+
+    fn resolve_nested_extension(parent_domain_id: text, hook_alias: text) -> Result<ExtensionDialectSpec, CaptureEnvelopeError>:
+        for ext in self.extension_dialects:
+            if ext.parent_domain_id == parent_domain_id and ext.hook_name == hook_alias:
+                return Ok(ext)
+        Err(CaptureEnvelopeError(
+            kind: CaptureEnvelopeErrorKind.UnregisteredNestedExtension,
+            alias_name: hook_alias,
+            line: 0,
+            column: 0,
+            message: "nested extension '" + hook_alias + "' is not registered under domain '" + parent_domain_id + "'"
+        ))
+
+    fn cache_key_for_region(alias_name: text, payload_hash: text) -> text:
+        match self.resolve_region_alias(alias_name):
+            case Ok(entry):
+                var ext_digests = ""
+                for ext in self.extension_dialects:
+                    if ext.parent_domain_id == entry.domain_spec.domain_id:
+                        ext_digests = ext_digests + "|" + ext.extension_id + "@" + ext.version + "#" + ext.grammar_digest
+                entry.domain_spec.domain_id + "@" + entry.domain_spec.version + ":" + payload_hash + ext_digests
+            case Err(_):
+                "unbound:" + alias_name + ":" + payload_hash
+
+struct SessionCatalogBuilder:
+    session_epoch: i64
+    builtin_keywords: [text]
+    imported_regions: [SessionCatalogEntry]
+    extension_dialects: [ExtensionDialectSpec]
+    errors: [CaptureEnvelopeError]
+
+impl SessionCatalogBuilder:
+    static fn new(session_epoch: i64) -> SessionCatalogBuilder:
+        SessionCatalogBuilder(
+            session_epoch: session_epoch,
+            builtin_keywords: [],
+            imported_regions: [],
+            extension_dialects: [],
+            errors: []
+        )
+
+    me register_builtin_keyword(keyword: text):
+        for existing in self.builtin_keywords:
+            if existing == keyword:
+                return
+        self.builtin_keywords.push(keyword)
+
+    me bind_imported_region(local_alias: text, spec: DomainRegionSpec, source_module: text) -> bool:
+        for kw in self.builtin_keywords:
+            if kw == local_alias:
+                self.errors.push(CaptureEnvelopeError(
+                    kind: CaptureEnvelopeErrorKind.AliasCollision,
+                    alias_name: local_alias,
+                    line: 0,
+                    column: 0,
+                    message: "region alias '" + local_alias + "' collides with built-in keyword"
+                ))
+                return false
+        for existing in self.imported_regions:
+            if existing.local_alias == local_alias:
+                self.errors.push(CaptureEnvelopeError(
+                    kind: CaptureEnvelopeErrorKind.AliasCollision,
+                    alias_name: local_alias,
+                    line: 0,
+                    column: 0,
+                    message: "region alias '" + local_alias + "' is already bound to '" + existing.domain_spec.domain_id + "'"
+                ))
+                return false
+        self.imported_regions.push(SessionCatalogEntry(
+            local_alias: local_alias,
+            domain_spec: spec,
+            source_module: source_module
+        ))
+        true
+
+    me bind_extension_dialect(spec: ExtensionDialectSpec) -> bool:
+        if spec.selects_provider:
+            self.errors.push(CaptureEnvelopeError(
+                kind: CaptureEnvelopeErrorKind.CaptureAmbiguity,
+                alias_name: spec.hook_name,
+                line: 0,
+                column: 0,
+                message: "extension dialect '" + spec.extension_id + "' may not implicitly select a backend provider"
+            ))
+            return false
+        for existing in self.extension_dialects:
+            if existing.parent_domain_id == spec.parent_domain_id and existing.hook_name == spec.hook_name:
+                self.errors.push(CaptureEnvelopeError(
+                    kind: CaptureEnvelopeErrorKind.AliasCollision,
+                    alias_name: spec.hook_name,
+                    line: 0,
+                    column: 0,
+                    message: "extension hook '" + spec.hook_name + "' collides under domain '" + spec.parent_domain_id + "'"
+                ))
+                return false
+        self.extension_dialects.push(spec)
+        true
+
+    fn build() -> Result<SessionBlockCatalog, [CaptureEnvelopeError]>:
+        if not self.errors.is_empty():
+            return Err(self.errors)
+        Ok(SessionBlockCatalog(
+            session_epoch: self.session_epoch,
+            builtin_keywords: self.builtin_keywords,
+            imported_regions: self.imported_regions,
+            extension_dialects: self.extension_dialects,
+            frozen: true
+        ))
+
+fn validate_capture_envelope(alias_name: text, payload: text, allow_raw_escape: bool) -> Result<CapturedRegionEnvelope, CaptureEnvelopeError>:
+    """Validate bounded lexical brace/quote/escape/comment balance for DomainRegion { payload }."""
+    var brace_depth: i64 = 1
+    var in_double_quote = false
+    var in_single_quote = false
+    var in_line_comment = false
+    var escaped = false
+    var i: i64 = 0
+    val n = payload.len()
+    while i < n:
+        val ch = payload.slice(i, i + 1)
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = false
+        elif escaped:
+            escaped = false
+        elif in_double_quote:
+            if ch == "\\":
+                escaped = true
+            elif ch == "\"":
+                in_double_quote = false
+        elif in_single_quote:
+            if ch == "\\":
+                escaped = true
+            elif ch == "'":
+                in_single_quote = false
+        else:
+            if ch == "#":
+                in_line_comment = true
+            elif ch == "\"":
+                in_double_quote = true
+            elif ch == "'":
+                in_single_quote = true
+            elif ch == "{":
+                brace_depth = brace_depth + 1
+            elif ch == "}":
+                brace_depth = brace_depth - 1
+                if brace_depth <= 0:
+                    return Err(CaptureEnvelopeError(
+                        kind: CaptureEnvelopeErrorKind.MalformedNesting,
+                        alias_name: alias_name,
+                        line: 1,
+                        column: i + 1,
+                        message: "unexpected closing '}' inside captured payload for '" + alias_name + "'"
+                    ))
+        i = i + 1
+
+    if in_double_quote or in_single_quote:
+        if not allow_raw_escape:
+            return Err(CaptureEnvelopeError(
+                kind: CaptureEnvelopeErrorKind.MalformedNesting,
+                alias_name: alias_name,
+                line: 1,
+                column: n,
+                message: "unterminated string literal in '" + alias_name + "' region payload"
+            ))
+    if brace_depth != 1:
+        return Err(CaptureEnvelopeError(
+            kind: CaptureEnvelopeErrorKind.MalformedNesting,
+            alias_name: alias_name,
+            line: 1,
+            column: n,
+            message: "unbalanced '{' in '" + alias_name + "' region payload"
+        ))
+    Ok(CapturedRegionEnvelope(
+        alias_name: alias_name,
+        payload: payload,
+        source_module: "",
+        line: 1,
+        column: 1,
+        is_raw_delimited: allow_raw_escape
+    ))

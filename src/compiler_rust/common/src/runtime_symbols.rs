@@ -1892,6 +1892,14 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_cuda_device_count",
     "rt_cuda_device_identity",
     "rt_cuda_device_name",
+    "rt_cuda_vulkan_interop_supported",
+    "rt_cuda_import_external_memory_fd",
+    "rt_cuda_external_memory_devptr",
+    "rt_cuda_destroy_external_memory",
+    "rt_cuda_import_external_semaphore_fd",
+    "rt_cuda_wait_external_semaphore",
+    "rt_cuda_signal_external_semaphore",
+    "rt_cuda_destroy_external_semaphore",
     "rt_cuda_f64_binary_op",
     "rt_cuda_f64_minmax",
     "rt_cuda_f64_scalar_div",
@@ -2393,6 +2401,8 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_vulkan_async_session_retire",
     "rt_vulkan_async_session_submit",
     "rt_vulkan_alloc_buffer",
+    "rt_vulkan_alloc_external_buffer",
+    "rt_vulkan_export_buffer_fd",
     "rt_vulkan_begin_compute",
     "rt_vulkan_begin_render_pass_gfx",
     "rt_vulkan_bind_buffer",
@@ -2420,12 +2430,15 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_vulkan_last_present_copy_rects",
     "rt_vulkan_copy_to_buffer",
     "rt_vulkan_copy_to_buffer_u32",
+    "rt_vulkan_copy_to_buffer_u32_array",
     "rt_vulkan_copy_to_buffer_raw",
     "rt_vulkan_copy_to_buffer_array",
     "rt_vulkan_copy_u32_slots",
+    "rt_vulkan_cmd_compute_barrier",
     "rt_vulkan_create_compute_pipeline",
     "rt_vulkan_create_compute_pipeline_raw",
     "rt_vulkan_create_descriptor_set",
+    "rt_vulkan_create_external_semaphore",
     "rt_vulkan_create_fence",
     "rt_vulkan_create_framebuffer",
     "rt_vulkan_create_graphics_pipeline",
@@ -2442,6 +2455,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_vulkan_destroy_pipeline",
     "rt_vulkan_destroy_render_pass",
     "rt_vulkan_destroy_sampler",
+    "rt_vulkan_destroy_semaphore",
     "rt_vulkan_destroy_shader",
     "rt_vulkan_destroy_swapchain",
     "rt_vulkan_device_count",
@@ -2451,11 +2465,14 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_vulkan_device_memory",
     "rt_vulkan_device_name",
     "rt_vulkan_device_type",
+    "rt_vulkan_device_uuid_identity",
     "rt_vulkan_dispatch",
+    "rt_vulkan_dispatch_nobarrier",
     "rt_vulkan_draw",
     "rt_vulkan_draw_indexed",
     "rt_vulkan_end_compute",
     "rt_vulkan_end_render_pass_gfx",
+    "rt_vulkan_export_semaphore_fd",
     "rt_vulkan_fence_submission_supported",
     "rt_vulkan_free_buffer",
     "rt_vulkan_get_device",
@@ -2486,6 +2503,8 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_vulkan_submit_and_wait",
     "rt_vulkan_submit_and_wait_fence",
     "rt_vulkan_submit_no_wait",
+    "rt_vulkan_submit_with_semaphores",
+    "rt_vulkan_supports_external_interop",
     "rt_vulkan_unmap_memory",
     "rt_vulkan_wait_fence",
     "rt_vulkan_wait_idle",
@@ -2720,6 +2739,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_arm_array_get_byte_u32",
     "rt_arm_array_len_u32",
     "rt_debug_exit_success",
+    "rt_perf_dump_sdn",
     "rt_fd_stat_snapshot_v1",
     "rt_file_atomic_write",
     "rt_file_atomic_write_mode",
@@ -2853,6 +2873,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_perf_dump_is_in_the_runtime_manifest() {
+        assert!(RUNTIME_SYMBOL_NAMES.contains(&"rt_perf_dump_sdn"));
+    }
+
+    #[test]
     fn struct_allocator_pair_is_present_in_core_and_full_manifests() {
         for symbol in ["rt_struct_alloc", "rt_struct_receiver_valid"] {
             assert!(CORE_REQUIRED_RUNTIME_SYMBOLS.contains(&symbol));
@@ -2880,17 +2905,21 @@ mod tests {
     }
 
     #[test]
-    fn realloc_is_exactly_once_and_adjacent_to_alloc_in_full_manifest() {
-        assert_eq!(
-            RUNTIME_SYMBOL_NAMES
-                .iter()
-                .filter(|&&symbol| symbol == "rt_realloc")
-                .count(),
-            1
-        );
-        assert!(RUNTIME_SYMBOL_NAMES
-            .windows(2)
-            .any(|pair| pair == ["rt_alloc", "rt_realloc"]));
+    fn raw_allocator_symbols_are_registered_once_and_required() {
+        for symbol in ["rt_alloc", "rt_realloc"] {
+            assert_eq!(
+                RUNTIME_SYMBOL_NAMES
+                    .iter()
+                    .filter(|&&name| name == symbol)
+                    .count(),
+                1,
+                "{symbol} must occur exactly once in the runtime manifest"
+            );
+            assert!(
+                CORE_REQUIRED_RUNTIME_SYMBOLS.contains(&symbol),
+                "{symbol} must be available in the core runtime"
+            );
+        }
     }
 
     /// REPRODUCING TEST for
@@ -3064,6 +3093,7 @@ mod tests {
             "rt_file_write_bytes_array",
             "rt_metal_load_library_array",
             "rt_vulkan_copy_to_buffer_array",
+            "rt_vulkan_copy_to_buffer_u32_array",
             "rt_vulkan_copy_from_buffer_array",
             "rt_vulkan_copy_from_buffer_regions",
             "rt_vulkan_copy_from_buffer_strided",

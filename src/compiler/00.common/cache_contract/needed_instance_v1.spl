@@ -1,0 +1,420 @@
+# `needed-instance|` TLDR companion section: the consumer half of instance
+# traceability (plan S3-F2; design
+# doc/05_design/compiler/cache/generic_instance_tldr_trace.md section 4).
+#
+# A module's section lists its DIRECT needs: one row per distinct
+# `ConcreteTldrKey`, each with every origin `(module, span, cause, admission)`
+# that asked for it. Needs that come from a template's open needs are not
+# stored here; they belong to the instance that has them.
+#
+# A row is enough to START the instance task on a cache hit (plan S3-F3
+# replay) without re-typing the module: it names the template's module and
+# symbol, the parameter kinds, and the constraint root, profile digest and
+# active guard root its key was built from. The row check recomputes the
+# args id from the kinds and argument keys and the key from the ids and
+# roots, so a row whose key does not describe its content is refused.
+#
+# Admission (owner rule: `any` exists only in unsafe and script code): every
+# argument key is a closed type key, and a key that mentions `any` is refused
+# when any origin of the row is safe code. Encoder and decoder apply the same
+# check.
+#
+# Completeness: a module whose direct needs could not all be resolved writes
+# `Incomplete`; a build that needs code from an incomplete set fails closed
+# (there is no erased fallback in safe code).
+#
+# Two digests, on purpose:
+#   - `NeededInstanceSetV1.digest` is the INVALIDATION digest: completeness
+#     and row identities only. Spans, causes, admissions and requesting
+#     modules are trace data and stay out, so moving a use to another line
+#     dirties nothing;
+#   - the section seal covers every byte, origins included.
+#
+# Wire v2 (2026-11-29): rows gained the parameter kinds (eleven frames); the
+# magic and the digest domain moved to v2, so a v1 section is a miss.
+#
+# The 16 MiB bound covers the whole section, seal frame included, on encode
+# and on decode alike.
+#
+# This module builds no view and substitutes nothing. The producer of a
+# module's set is compiler.types.generic_subst.generic_concrete_view_v1, the
+# only place a Concrete view is made.
+
+use std.common.crypto.sha256.{sha256_text}
+use compiler.common.cache_contract.generic_tldr_view_v1.{concrete_tldr_key_v1,
+    generic_args_id_v1, GENERIC_PARAM_KIND_TYPE, GENERIC_PARAM_KIND_CONST}
+use compiler.common.cache_contract.generic_open_need_v1.{GenericNeedSpanV1,
+    GenericNeedAdmissionV1, generic_need_admission_text_v1,
+    generic_need_admission_from_text_v1, generic_closed_need_key_check_v1,
+    generic_need_symbol_owner_check_v1,
+    generic_need_frames_v1, generic_need_frames_read_v1, generic_need_order_v1,
+    generic_need_sorted_v1,
+    generic_need_cause_check_v1, generic_need_span_check_v1,
+    generic_need_span_values_v1, generic_need_span_from_values_v1,
+    generic_need_span_rank_v1}
+use compiler.common.cache_contract.hash_algorithm_registry_v1.{digest_v1_parse, digest_v1_identity_ok}
+
+pub val NEEDED_INSTANCE_SECTION_MAGIC_V2 = "needed-instance-section/v2"
+pub val NEEDED_INSTANCE_SECTION_PREFIX_V1 = "needed-instance|"
+pub val NEEDED_INSTANCE_SECTION_MAX_BYTES = 16777216
+# The seal frame is `64:` plus a sha256 hex digest: always 67 bytes.
+val NEEDED_INSTANCE_SEAL_FRAME_BYTES = 67
+
+pub val NEEDED_INSTANCE_STATE_COMPLETE = "complete"
+pub val NEEDED_INSTANCE_STATE_INCOMPLETE = "incomplete"
+
+pub enum NeededInstanceCompletenessV1:
+    Complete
+    Incomplete
+
+pub struct NeededInstanceOriginV1:
+    module_id: text           # the requesting module
+    span: GenericNeedSpanV1   # where in that module
+    cause: text               # one of GENERIC_NEED_CAUSE_*
+    admission: GenericNeedAdmissionV1   # safe, unsafe or script code
+
+pub struct NeededInstanceV1:
+    concrete_key: text      # ConcreteTldrKey: the identity
+    template_id: text
+    args_id: text           # generic_args_id_v1(param_kinds, arg_keys)
+    template_module: text   # module whose TLDR holds the template (replay)
+    template_symbol: text   # its module-qualified symbol id (replay)
+    constraint_root: text   # the three roots the key was built from (replay)
+    profile_digest: text
+    active_guard_root: text
+    param_kinds: [text]     # the template's parameter kinds, positional
+    arg_keys: [text]        # positional structural keys, closed
+    origins: [NeededInstanceOriginV1]   # sorted, unique, never empty
+
+pub struct NeededInstanceSetV1:
+    rows: [NeededInstanceV1]   # sorted by concrete_key, unique
+    completeness: NeededInstanceCompletenessV1
+    digest: text               # invalidation digest (no origin data)
+
+# ----------------------------------------------------------------------------
+# Roots
+# ----------------------------------------------------------------------------
+
+pub fn needed_instance_root_check_v1(role: text, root: text) -> Result<text, text>:
+    """The root when it is an algorithm-tagged digest (`<algo>:<hex>`) of a
+    registered algorithm that admits identity (collision resistant, as
+    `active_guard_root_admissible_v1` requires; `crc32:` and `xxh3-64:` do
+    not). Anything else is a miss, never part of a key. Concrete-view
+    acquisition applies this same check to the roots of a request."""
+    match digest_v1_parse(root):
+        case Some(digest):
+            if digest_v1_identity_ok(digest):
+                return Ok(root)
+            Err(role + " is not an admissible digest")
+        case None: Err(role + " is not an admissible digest")
+
+# ----------------------------------------------------------------------------
+# Rows and origins
+# ----------------------------------------------------------------------------
+
+pub fn needed_instance_origin_check_v1(origin: NeededInstanceOriginV1) -> Result<NeededInstanceOriginV1, text>:
+    """An origin names a module, a known cause and a well-formed span."""
+    if origin.module_id == "":
+        return Err("origin names no module")
+    val cause = generic_need_cause_check_v1(origin.cause)
+    if cause.is_err():
+        return Err(cause.unwrap_err())
+    val span = generic_need_span_check_v1(origin.span)
+    if span.is_err():
+        return Err(span.unwrap_err())
+    Ok(origin)
+
+fn _origin_rank_v1(origin: NeededInstanceOriginV1) -> text:
+    generic_need_frames_v1([origin.module_id]) + generic_need_span_rank_v1(origin.span) +
+        origin.cause + generic_need_admission_text_v1(origin.admission)
+
+fn _row_identity_v1(row: NeededInstanceV1) -> text:
+    generic_need_frames_v1([row.concrete_key, row.template_id, row.args_id,
+        row.template_module, row.template_symbol, row.constraint_root,
+        row.profile_digest, row.active_guard_root, generic_need_frames_v1(row.param_kinds),
+        generic_need_frames_v1(row.arg_keys)])
+
+fn _roots_check_v1(row: NeededInstanceV1) -> Result<text, text>:
+    val constraint = needed_instance_root_check_v1("constraint root", row.constraint_root)
+    if constraint.is_err():
+        return constraint
+    val profile = needed_instance_root_check_v1("profile digest", row.profile_digest)
+    if profile.is_err():
+        return profile
+    needed_instance_root_check_v1("active guard root", row.active_guard_root)
+
+fn _kinds_check_v1(row: NeededInstanceV1) -> Result<text, text>:
+    if row.param_kinds.len() != row.arg_keys.len():
+        return Err("needed instance has {row.param_kinds.len()} parameter kind(s) for {row.arg_keys.len()} argument(s)")
+    for kind in row.param_kinds:
+        if kind != GENERIC_PARAM_KIND_TYPE and kind != GENERIC_PARAM_KIND_CONST:
+            return Err("unknown parameter kind '" + kind + "'")
+    if row.args_id != generic_args_id_v1(row.param_kinds, row.arg_keys):
+        return Err("needed instance args id does not describe its kinds and argument keys")
+    Ok(row.args_id)
+
+pub fn needed_instance_row_check_v1(row: NeededInstanceV1) -> Result<NeededInstanceV1, text>:
+    """A row names its template (id, and a module that owns the symbol), its
+    args id is the id of its own kinds and argument keys, its three roots are
+    admissible digests, its key is the ConcreteTldrKey of its own ids and
+    roots, it has at least one well-formed origin, and every argument key is
+    a closed type key that every origin may write."""
+    if row.template_id == "":
+        return Err("needed instance has no template id")
+    if row.args_id == "":
+        return Err("needed instance has no args id")
+    if row.template_module == "":
+        return Err("needed instance names no template module")
+    if row.template_symbol == "":
+        return Err("needed instance names no template symbol")
+    if generic_need_symbol_owner_check_v1(row.template_module, row.template_symbol).is_err():
+        return Err("needed instance template module does not own the template symbol")
+    val kinds = _kinds_check_v1(row)
+    if kinds.is_err():
+        return Err(kinds.unwrap_err())
+    val roots = _roots_check_v1(row)
+    if roots.is_err():
+        return Err(roots.unwrap_err())
+    if row.concrete_key != concrete_tldr_key_v1(row.template_id, row.args_id,
+            row.constraint_root, row.profile_digest, row.active_guard_root):
+        return Err("needed instance key does not describe its template, arguments and roots")
+    if row.origins.len() == 0:
+        return Err("needed instance has no origin")
+    # The strictest origin decides: one safe origin refuses an `any` key.
+    var admission = GenericNeedAdmissionV1.Unsafe
+    for origin in row.origins:
+        val checked = needed_instance_origin_check_v1(origin)
+        if checked.is_err():
+            return Err(checked.unwrap_err())
+        if origin.admission == GenericNeedAdmissionV1.Safe:
+            admission = GenericNeedAdmissionV1.Safe
+    for key in row.arg_keys:
+        val admitted = generic_closed_need_key_check_v1(key, admission)
+        if admitted.is_err():
+            return Err(admitted.unwrap_err())
+    Ok(row)
+
+fn _state_v1(completeness: NeededInstanceCompletenessV1) -> text:
+    match completeness:
+        case NeededInstanceCompletenessV1.Complete: NEEDED_INSTANCE_STATE_COMPLETE
+        case NeededInstanceCompletenessV1.Incomplete: NEEDED_INSTANCE_STATE_INCOMPLETE
+
+pub fn needed_instance_set_digest_v1(rows: [NeededInstanceV1],
+        completeness: NeededInstanceCompletenessV1) -> text:
+    """Invalidation digest: completeness plus each row's identity, in the
+    given order. Origins are excluded."""
+    var values = ["needed-instance-set/v2", _state_v1(completeness)]
+    for row in rows:
+        values = values.push(_row_identity_v1(row))
+    sha256_text(generic_need_frames_v1(values))
+
+pub fn build_needed_instance_set_v1(rows: [NeededInstanceV1],
+        completeness: NeededInstanceCompletenessV1) -> Result<NeededInstanceSetV1, text>:
+    """Canonical set: rows with one concrete key merge into one row holding
+    the sorted union of their origins; rows sort by concrete key. Two rows
+    that share a concrete key but disagree on anything else in their identity
+    are a key collision and fail the build of the set. One stable sort of the
+    rows, then one pass over each key's run: n log n."""
+    var keys: [text] = []
+    for row in rows:
+        val checked = needed_instance_row_check_v1(row)
+        if checked.is_err():
+            return Err(checked.unwrap_err())
+        keys = keys.push(row.concrete_key)
+    val sorted = generic_need_sorted_v1(keys)
+    var merged: [NeededInstanceV1] = []
+    var g = 0
+    while g < sorted.len():
+        val head = rows[sorted[g]]
+        val identity = _row_identity_v1(head)
+        var origins: [NeededInstanceOriginV1] = []
+        var ranks: [text] = []
+        var h = g
+        while h < sorted.len() and keys[sorted[h]] == head.concrete_key:
+            val row = rows[sorted[h]]
+            if _row_identity_v1(row) != identity:
+                return Err("two needed instances share concrete key " + head.concrete_key)
+            for origin in row.origins:
+                origins = origins.push(origin)
+                ranks = ranks.push(_origin_rank_v1(origin))
+            h = h + 1
+        var unique: [NeededInstanceOriginV1] = []
+        for index in generic_need_order_v1(ranks):
+            unique = unique.push(origins[index])
+        var row_out = head
+        row_out.origins = unique
+        merged = merged.push(row_out)
+        g = h
+    Ok(NeededInstanceSetV1(rows: merged, completeness: completeness,
+        digest: needed_instance_set_digest_v1(merged, completeness)))
+
+# ----------------------------------------------------------------------------
+# Section codec
+# ----------------------------------------------------------------------------
+
+fn _origin_blob_v1(origin: NeededInstanceOriginV1) -> text:
+    generic_need_frames_v1([origin.module_id] + generic_need_span_values_v1(origin.span) +
+        [origin.cause, generic_need_admission_text_v1(origin.admission)])
+
+fn _needed_row_blob_v1(row: NeededInstanceV1) -> text:
+    var origins: [text] = []
+    for origin in row.origins:
+        origins = origins.push(_origin_blob_v1(origin))
+    generic_need_frames_v1([row.concrete_key, row.template_id, row.args_id,
+        row.template_module, row.template_symbol, row.constraint_root,
+        row.profile_digest, row.active_guard_root, generic_need_frames_v1(row.param_kinds),
+        generic_need_frames_v1(row.arg_keys), generic_need_frames_v1(origins)])
+
+fn _wire_v1(set: NeededInstanceSetV1) -> Result<text, text>:
+    """Wire form of a set that is already canonical: seal frame plus body,
+    at most NEEDED_INSTANCE_SECTION_MAX_BYTES in all."""
+    var values = [NEEDED_INSTANCE_SECTION_MAGIC_V2, _state_v1(set.completeness), set.digest]
+    for row in set.rows:
+        values = values.push(_needed_row_blob_v1(row))
+    val body = generic_need_frames_v1(values)
+    if body.byte_len() > NEEDED_INSTANCE_SECTION_MAX_BYTES - NEEDED_INSTANCE_SEAL_FRAME_BYTES:
+        return Err("needed-instance byte bound exceeded")
+    Ok(generic_need_frames_v1([sha256_text(body)]) + body)
+
+pub fn needed_instance_section_encode_v1(set: NeededInstanceSetV1) -> Result<text, text>:
+    """`<seal> <magic> <state> <digest> <row>*`, at most 16 MiB with the seal.
+    The set is rebuilt from its rows first, so a set whose digest does not
+    describe its rows is refused."""
+    val built = build_needed_instance_set_v1(set.rows, set.completeness)
+    if built.is_err():
+        return Err(built.unwrap_err())
+    val canonical = built.unwrap()
+    if canonical.digest != set.digest:
+        return Err("needed-instance digest does not describe its rows")
+    _wire_v1(canonical)
+
+fn _origin_from_blob_v1(blob: text) -> Result<NeededInstanceOriginV1, text>:
+    val parts = generic_need_frames_read_v1(blob)
+    if parts.is_err():
+        return Err(parts.unwrap_err())
+    val values = parts.unwrap()
+    if values.len() != 5:
+        return Err("origin does not hold five frames")
+    val span = generic_need_span_from_values_v1(values[1], values[2])
+    if span.is_err():
+        return Err(span.unwrap_err())
+    val admission = generic_need_admission_from_text_v1(values[4])
+    if admission.is_err():
+        return Err(admission.unwrap_err())
+    Ok(NeededInstanceOriginV1(module_id: values[0], span: span.unwrap(), cause: values[3],
+        admission: admission.unwrap()))
+
+fn _needed_row_from_blob_v1(blob: text) -> Result<NeededInstanceV1, text>:
+    val parts = generic_need_frames_read_v1(blob)
+    if parts.is_err():
+        return Err(parts.unwrap_err())
+    val values = parts.unwrap()
+    if values.len() != 11:
+        return Err("needed instance does not hold eleven frames")
+    val kinds = generic_need_frames_read_v1(values[8])
+    if kinds.is_err():
+        return Err(kinds.unwrap_err())
+    val keys = generic_need_frames_read_v1(values[9])
+    if keys.is_err():
+        return Err(keys.unwrap_err())
+    val blobs = generic_need_frames_read_v1(values[10])
+    if blobs.is_err():
+        return Err(blobs.unwrap_err())
+    var origins: [NeededInstanceOriginV1] = []
+    for origin_blob in blobs.unwrap():
+        val origin = _origin_from_blob_v1(origin_blob)
+        if origin.is_err():
+            return Err(origin.unwrap_err())
+        origins = origins.push(origin.unwrap())
+    Ok(NeededInstanceV1(concrete_key: values[0], template_id: values[1], args_id: values[2],
+        template_module: values[3], template_symbol: values[4], constraint_root: values[5],
+        profile_digest: values[6], active_guard_root: values[7],
+        param_kinds: kinds.unwrap(), arg_keys: keys.unwrap(), origins: origins))
+
+fn _canonical_row_v1(row: NeededInstanceV1) -> Result<NeededInstanceV1, text>:
+    """A decoded row passes the row rules and lists its origins strictly
+    ascending (sorted, no duplicate), as the encoder writes them."""
+    val checked = needed_instance_row_check_v1(row)
+    if checked.is_err():
+        return checked
+    var previous = ""
+    var o = 0
+    for origin in row.origins:
+        val rank = _origin_rank_v1(origin)
+        if o > 0 and not (previous < rank):
+            return Err("needed-instance section is not in canonical form")
+        previous = rank
+        o = o + 1
+    Ok(row)
+
+pub fn needed_instance_section_decode_v1(data: text) -> Result<NeededInstanceSetV1, text>:
+    """Strict inverse of the encoder: the byte bound (checked before any
+    frame is read), framing, magic, state, every row, the row and origin
+    order, the stored digest and the seal must verify, and the bytes must be
+    exactly what the encoder writes for the decoded set. Anything else is a
+    miss. One linear pass over the rows: the set is checked, not rebuilt."""
+    if data.byte_len() > NEEDED_INSTANCE_SECTION_MAX_BYTES:
+        return Err("needed-instance byte bound exceeded")
+    val parts = generic_need_frames_read_v1(data)
+    if parts.is_err():
+        return Err("malformed needed-instance frame: " + parts.unwrap_err())
+    val values = parts.unwrap()
+    if values.len() < 4:
+        return Err("needed-instance magic required")
+    if values[1] != NEEDED_INSTANCE_SECTION_MAGIC_V2:
+        return Err("needed-instance magic required")
+    var completeness = NeededInstanceCompletenessV1.Complete
+    if values[2] == NEEDED_INSTANCE_STATE_INCOMPLETE:
+        completeness = NeededInstanceCompletenessV1.Incomplete
+    elif values[2] != NEEDED_INSTANCE_STATE_COMPLETE:
+        return Err("unknown needed-instance state '" + values[2] + "'")
+    var rows: [NeededInstanceV1] = []
+    var previous = ""
+    var i = 4
+    while i < values.len():
+        val parsed = _needed_row_from_blob_v1(values[i])
+        if parsed.is_err():
+            return Err(parsed.unwrap_err())
+        val row = _canonical_row_v1(parsed.unwrap())
+        if row.is_err():
+            return Err(row.unwrap_err())
+        val key = row.unwrap().concrete_key
+        if i > 4 and not (previous < key):
+            return Err("needed-instance section is not in canonical form")
+        previous = key
+        rows = rows.push(row.unwrap())
+        i = i + 1
+    val set = NeededInstanceSetV1(rows: rows, completeness: completeness,
+        digest: needed_instance_set_digest_v1(rows, completeness))
+    if set.digest != values[3]:
+        return Err("needed-instance digest does not describe its rows")
+    val again = _wire_v1(set)
+    if again.unwrap_or("") != data:
+        return Err("needed-instance section is not in canonical form")
+    Ok(set)
+
+# ----------------------------------------------------------------------------
+# Companion section
+# ----------------------------------------------------------------------------
+
+pub fn needed_instance_companion_section_v1(set: NeededInstanceSetV1) -> Result<text, text>:
+    """The companion entry a module publishes: prefix plus sealed section."""
+    val wire = needed_instance_section_encode_v1(set)
+    if wire.is_err():
+        return Err(wire.unwrap_err())
+    Ok(NEEDED_INSTANCE_SECTION_PREFIX_V1 + wire.unwrap())
+
+pub fn needed_instance_set_of_companion_v1(sections: [text]) -> Result<NeededInstanceSetV1, text>:
+    """The decoded set of the one `needed-instance|` entry. A companion
+    without the entry is not a hit (its direct needs are unknown), and one
+    with two entries is ambiguous and not a hit either."""
+    var found: [text] = []
+    for section in sections:
+        if section.starts_with(NEEDED_INSTANCE_SECTION_PREFIX_V1):
+            found = found.push(section)
+    if found.len() == 0:
+        return Err("companion has no needed-instance section")
+    if found.len() > 1:
+        return Err("companion has more than one needed-instance section")
+    needed_instance_section_decode_v1(
+        found[0].substring(NEEDED_INSTANCE_SECTION_PREFIX_V1.byte_len(), found[0].byte_len()))

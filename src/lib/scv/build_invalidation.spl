@@ -31,14 +31,195 @@
 
 use std.scv.hir_fingerprint.{scv_syntactic_interface_id, scv_normalized_impl_hash}
 use std.scv.store.{scv_hash_text}
+use std.nogc_sync_mut.io.dir_ops.{dir_list, is_dir}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
+
+var _scv_dep_model_status: text = "unavailable"
+var _scv_dep_model_root: text = ""
+var _scv_dep_model_edges: [text] = []
 
 fn scv_build_invalidation_version() -> text:
     "scv/build-invalidation/v1"
 
-# Interface digest computation is wired, but package dependency traversal into
-# this SCV plan is not. Nothing in this module can return "confirmed" today.
+# Honest dependency model status: starts "unavailable" and becomes "confirmed"
+# only after scv_load_dependency_model(root) parses and verifies simple.sdn
+# dependencies: entries and module use-import edges on disk.
 fn scv_dependency_model_status() -> text:
-    "unavailable"
+    _scv_dep_model_status
+
+fn scv_loaded_dependency_edges() -> [text]:
+    _scv_dep_model_edges
+
+fn scv_reset_dependency_model():
+    _scv_dep_model_status = "unavailable"
+    _scv_dep_model_root = ""
+    _scv_dep_model_edges = []
+
+fn _scv_bi_norm_path(p: text) -> text:
+    var out = p.replace("\\", "/")
+    while out.ends_with("/") and out.len() > 1:
+        out = out[0:out.len() - 1]
+    out
+
+fn _scv_bi_parent_dir(p: text) -> text:
+    val np = _scv_bi_norm_path(p)
+    val idx = np.last_index_of("/")
+    if idx < 0:
+        return "."
+    if idx == 0:
+        return "/"
+    np[0:idx]
+
+fn _scv_bi_join_rel(base: text, rel: text) -> text:
+    val nb = _scv_bi_norm_path(base)
+    var nr = _scv_bi_norm_path(rel)
+    var cur = nb
+    for seg in nr.split("/"):
+        if seg == "" or seg == ".":
+            continue
+        elif seg == "..":
+            cur = _scv_bi_parent_dir(cur)
+        else:
+            cur = if cur == ".": seg else: "{cur}/{seg}"
+    cur
+
+fn _scv_bi_scan_tree(dir_path: text, max_depth: i64, sdn_out: [text], spl_out: [text]):
+    if max_depth <= 0 or not is_dir(dir_path):
+        return
+    for entry in dir_list(dir_path):
+        val name = entry.trim()
+        if name == "" or name == "." or name == ".." or name == ".git" or name == ".jj" or name == "build" or name == "target" or name == "node_modules" or name == ".simple":
+            continue
+        val full = "{dir_path}/{name}"
+        if name == "simple.sdn" and file_exists(full):
+            sdn_out.push(full)
+        elif name.ends_with(".spl") and file_exists(full):
+            spl_out.push(full)
+        elif is_dir(full):
+            _scv_bi_scan_tree(full, max_depth - 1, sdn_out, spl_out)
+
+fn _scv_bi_parse_sdn_manifest(sdn_path: text) -> (bool, text, [text]):
+    val content = file_read(sdn_path) ?? ""
+    if content.trim() == "":
+        return (false, "", [])
+    var has_project = false
+    var project_name = ""
+    var in_deps = false
+    var dep_projects: [text] = []
+    for raw_line in content.split("\n"):
+        val hash_idx = raw_line.index_of("#")
+        val no_comment = if hash_idx >= 0: raw_line[0:hash_idx] else: raw_line
+        val trimmed = no_comment.trim()
+        if trimmed == "":
+            continue
+        if trimmed == "project:":
+            has_project = true
+            in_deps = false
+            continue
+        if trimmed.starts_with("name:") and has_project and project_name == "":
+            project_name = trimmed[5:].trim()
+            continue
+        if trimmed == "dependencies:":
+            in_deps = true
+            continue
+        if not raw_line.starts_with(" ") and not raw_line.starts_with("\t") and trimmed.ends_with(":"):
+            in_deps = false
+            continue
+        if in_deps and trimmed.starts_with("-"):
+            val item = trimmed[1:].trim()
+            if item.starts_with("project:"):
+                val rel = item[8:].trim()
+                if rel == "":
+                    return (false, project_name, [])
+                dep_projects.push(rel)
+            elif item != "":
+                dep_projects.push("pkg:" + item)
+        elif in_deps and not raw_line.starts_with("  "):
+            in_deps = false
+    (has_project, project_name, dep_projects)
+
+fn _scv_bi_module_name(root: text, spl_path: text) -> text:
+    val nr = _scv_bi_norm_path(root)
+    val np = _scv_bi_norm_path(spl_path)
+    var rel = if np.starts_with(nr + "/"): np[nr.len() + 1:] else: np
+    if rel.starts_with("src/"):
+        rel = rel[4:]
+    if rel.ends_with(".spl"):
+        rel = rel[0:rel.len() - 4]
+    if rel.ends_with("/__init__"):
+        rel = rel[0:rel.len() - 9]
+    rel.replace("/", ".")
+
+fn _scv_bi_extract_use_target(line: text) -> text:
+    val t = line.trim()
+    if not t.starts_with("use "):
+        return ""
+    var rest = t[4:].trim()
+    val brace = rest.index_of(".{")
+    if brace >= 0:
+        rest = rest[0:brace].trim()
+    else:
+        val paren = rest.index_of("(")
+        if paren >= 0:
+            rest = rest[0:paren].trim()
+        val sp = rest.index_of(" ")
+        if sp >= 0:
+            rest = rest[0:sp].trim()
+    if rest.ends_with(".*"):
+        rest = rest[0:rest.len() - 2]
+    rest
+
+fn scv_load_dependency_model(root: text) -> text:
+    scv_reset_dependency_model()
+    val norm_root = _scv_bi_norm_path(root.trim())
+    if norm_root == "" or not is_dir(norm_root):
+        return "unavailable"
+    var sdn_files: [text] = []
+    var spl_files: [text] = []
+    _scv_bi_scan_tree(norm_root, 8, sdn_files, spl_files)
+    if sdn_files.len() == 0:
+        return "unavailable"
+    var edges: [text] = []
+    var valid_manifests = 0
+    for sdn in sdn_files:
+        val (has_proj, proj_name, dep_rels) = _scv_bi_parse_sdn_manifest(sdn)
+        if not has_proj:
+            continue
+        valid_manifests = valid_manifests + 1
+        val owner_id = if proj_name != "": proj_name else: _scv_bi_parent_dir(sdn)
+        val sdn_dir = _scv_bi_parent_dir(sdn)
+        for dep in dep_rels:
+            if dep.starts_with("pkg:"):
+                val pname = dep[4:]
+                edges.push("{owner_id}|{pname}")
+            else:
+                val resolved = _scv_bi_join_rel(sdn_dir, dep)
+                if not is_dir(resolved) and not file_exists(resolved):
+                    scv_reset_dependency_model()
+                    return "unavailable"
+                edges.push("{owner_id}|{dep}")
+    if valid_manifests == 0:
+        return "unavailable"
+    for spl in spl_files:
+        val mod_name = _scv_bi_module_name(norm_root, spl)
+        if mod_name == "":
+            continue
+        val src = file_read(spl) ?? ""
+        for raw_line in src.split("\n"):
+            val dep_mod = _scv_bi_extract_use_target(raw_line)
+            if dep_mod != "" and dep_mod != mod_name:
+                edges.push("{mod_name}|{dep_mod}")
+    val sorted = _scv_bi_sort(edges)
+    var dedup: [text] = []
+    var prev = ""
+    for e in sorted:
+        if e != prev:
+            dedup.push(e)
+            prev = e
+    _scv_dep_model_root = norm_root
+    _scv_dep_model_edges = dedup
+    _scv_dep_model_status = "confirmed"
+    _scv_dep_model_status
 
 # Raw-bytes hash (distinguishes comment/format-only changes from no change).
 fn scv_raw_source_hash(source: text) -> text:
@@ -182,6 +363,7 @@ fn scv_build_plan_row(plan: [text], module: text) -> text:
     ""
 
 export scv_build_invalidation_version, scv_dependency_model_status
+export scv_load_dependency_model, scv_loaded_dependency_edges, scv_reset_dependency_model
 export scv_raw_source_hash, scv_build_fingerprint_row, scv_build_change_class
 export scv_comment_only_skip_allowed, scv_downstream_of
 export scv_build_invalidation_plan, scv_build_plan_row

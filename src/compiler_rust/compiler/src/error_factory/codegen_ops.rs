@@ -373,7 +373,7 @@ pub fn argument_must_be_socket_address(idx: usize) -> CompileError {
 
 /// Error for panic with message.
 pub fn panic_with_message(msg: &str) -> CompileError {
-    CompileError::Semantic(format!("panic: {}", msg))
+    CompileError::panic_raised(msg)
 }
 
 /// Error when a type cannot be cast.

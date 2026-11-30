@@ -1,25 +1,33 @@
 # Exact-input receipt for native-build final-artifact reuse.
 #
-# The closure walker publishes a pid-private candidate during the real worker.
+# The real worker publishes its admitted closure as a pid-private candidate.
 # After a successful build the parent binds the final artifact to the compiler,
 # normalized argv/link environment, collection profile bytes when supplied,
 # exact source closure, runtime/link inputs,
 # and the object/capsule receipts selected from build_cache.sdn.  A later exact
-# hit restores the cached artifact atomically and does not start the worker.
+# hit restores the cached artifact and updates launch metadata without starting
+# the worker.
 
 use app.io.env_ops.{env_get, env_set, cwd}
 use app.io.file_ops.{path_absolute}
-use app.compiler_entrypoint.source_authority.{compiler_source_authority_open_published_v1}
+use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1,
+    compiler_source_authority_open_published_v1}
 use std.scv.compile_source_inventory.{compile_source_inventory_plain_checkout_v1}
 use app.cli.native_build_collection_profile_digest.{native_build_warm_collection_profile_digest}
 use app.cli.collection_planner_options.{collection_planner_options, collection_planner_fingerprint}
+use app.startup.launch_metadata.{launch_metadata_for_native_build,
+    launch_metadata_sidecar_path, render_launch_metadata_sidecar}
 use compiler.common.structural_contracts.frontend_offload_switch.{frontend_offload_rows}
 use compiler.driver.cache.cache_root.{machine_cache_root}
-use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_read_regular_no_follow_bounded}
+use compiler.backend.runtime_compiler.{find_runtime_source_dir}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_is_regular_no_follow,
+    file_read_regular_no_follow_bounded}
 use std.nogc_sync_mut.io.disk_admission.{disk_publish_admitted}
 use std.nogc_sync_mut.io.disk_bound.{disk_bound_enforce, disk_bound_cap_bytes, disk_bound_mark_used,
     disk_bound_forget}
-use std.nogc_sync_mut.io_runtime.{file_size_signed}
+use std.nogc_sync_mut.io_runtime.{dir_list_optional, file_hash_sha256_or_empty, file_size_signed}
 use std.scv.compile_snapshot.{
     scv_compile_snapshot_acquire_v1
 }
@@ -29,12 +37,13 @@ use std.io_runtime.{
     host_os
 }
 
-val NATIVE_BUILD_WARM_RECEIPT_VERSION: text = "simple-native-warm-receipt-v5"
+val NATIVE_BUILD_WARM_RECEIPT_VERSION: text = "simple-native-warm-receipt-v6"
 val NATIVE_BUILD_WARM_CANDIDATE_VERSION: text = "simple-native-warm-candidate-v1"
 val NATIVE_BUILD_WARM_CANDIDATE_ENV: text = "SIMPLE_NATIVE_BUILD_WARM_CLOSURE_CANDIDATE"
 
 pub class NativeBuildWarmReceiptState:
     eligible: bool
+    # Receipt and inputs match. Restore verifies the copied artifact bytes.
     hit: bool
     key: text
     receipt_path: text
@@ -46,6 +55,7 @@ pub class NativeBuildWarmReceiptState:
     output_path: text
     args: [text]
     closure_count: i64
+    runtime_source_identity: text = ""
 
 fn _warm_empty_state() -> NativeBuildWarmReceiptState:
     NativeBuildWarmReceiptState(
@@ -56,12 +66,7 @@ fn _warm_empty_state() -> NativeBuildWarmReceiptState:
         closure_count: 0)
 
 fn _warm_valid_digest(value: text) -> bool:
-    if value.len() != 64:
-        return false
-    for ch in value:
-        if not ((ch >= "0" and ch <= "9") or (ch >= "a" and ch <= "f")):
-            return false
-    true
+    sha256_lower_hex_valid(value)
 
 fn _warm_path_safe(path: text) -> bool:
     (path != "" and not path.contains("\n") and not path.contains("\r") and
@@ -295,7 +300,8 @@ fn _warm_reuse_forbidden(args: [text]) -> bool:
             (env_get("SIMPLE_PACKAGE_INDEX_REBUILD_PENDING") ?? "") == "1":
         return true
     for arg in args:
-        if arg == "--clean" or arg == "--no-incremental":
+        # --emit-smf also publishes a separate SMF cache file.
+        if arg == "--clean" or arg == "--no-incremental" or arg == "--emit-smf":
             return true
     false
 
@@ -366,7 +372,21 @@ fn _warm_scv_binding() -> text:
             return ""
     revision + "|" + commit + "|" + tree + "|" + inventory
 
-fn _warm_scv_prepare(args: [text], checkout: text = ".") -> bool:
+fn _warm_scv_prepare(args: [text], checkout: text = ".",
+        coordinator_authority: CompilerSourceAuthorityV1? = None) -> bool:
+    if val authority = coordinator_authority:
+        # Acquisition already verified the snapshot and its membership in the
+        # admitted generation. Reuse it only while the published binding
+        # still names that same authority.
+        val snapshot = authority.snapshot
+        val binding = snapshot.revision_id + "|" + snapshot.commit_id + "|" +
+            snapshot.tree_id + "|" + snapshot.inventory_digest
+        return (authority.valid and snapshot.valid and not snapshot.source_drifted and
+            (env_get("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "") == snapshot.snapshot_root and
+            _warm_scv_binding() == binding and
+            (env_get("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST") ?? "") == authority.source_inventory_digest and
+            ((env_get("SIMPLE_SCV_INVENTORY_GENERATION") ?? "").to_i64() ?? -1) ==
+                authority.inventory_generation)
     val inputs = _warm_scv_explicit_inputs(args)
     val inherited_root = env_get("SIMPLE_SCV_SNAPSHOT_ROOT") ?? ""
     if inherited_root != "":
@@ -402,7 +422,7 @@ fn _warm_scv_prepare(args: [text], checkout: text = ".") -> bool:
 
 fn _warm_frontend_identity(
     args: [text], simple_bin: text, environment_variant_policy_identity: text,
-    index_binding: text
+    index_binding: text, runtime_source_identity: text
 ) -> (text, text):
     if (env_get("SIMPLE_SCV_SOURCE_DRIFTED") ?? "") == "1":
         return ("", "")
@@ -419,6 +439,10 @@ fn _warm_frontend_identity(
         "binary=" + binary_digest,
         "scv=" + scv_binding,
         "package_index=" + index_binding,
+        "runtime_sources=" + runtime_source_identity,
+        "runtime_path=" + (env_get("SIMPLE_RUNTIME_PATH") ?? ""),
+        "runtime_bundle=" + (env_get("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""),
+        "runtime_owner=" + (env_get("SIMPLE_RUNTIME_OWNER") ?? ""),
         "cache_scope=" + (env_get("SIMPLE_CACHE_SCOPE") ?? ""),
         "frontend_scope=" + (env_get("SIMPLE_FRONTEND_CACHE_SCOPE") ?? ""),
         "frontend_dir=" + (env_get("SIMPLE_FRONTEND_CACHE_DIR") ?? ""),
@@ -616,6 +640,45 @@ fn _warm_arg_value(args: [text], flag: text) -> text:
         i = i + 1
     result
 
+fn _warm_runtime_source_identity(args: [text]) -> text:
+    var arg_index = 0
+    while arg_index < args.len():
+        val arg = args[arg_index]
+        if arg == "--emit-object" or arg == "--emit-entry-object":
+            return "object-only"
+        arg_index = arg_index + (if _warm_arg_path_flag(arg): 2 else: 1)
+
+    val source_dir = find_runtime_source_dir()
+    if source_dir == "": return ""
+    val root = _warm_lexical_abs(source_dir)
+    if not _warm_path_safe(root) or not dir_is_real_no_follow(root):
+        return ""
+    # The hosted link builds from this source directory even when it also
+    # reads a provider archive. Bind directory membership and bytes, including
+    # headers and include fragments, rather than only the chosen .c names.
+    var pending = [root]
+    var rows: [text] = []
+    var directory_index = 0
+    while directory_index < pending.len():
+        val directory = pending[directory_index]
+        val listed = dir_list_optional(directory)
+        if listed.is_none(): return ""
+        for entry in listed!:
+            if (not _warm_path_safe(entry) or entry == "." or entry == ".." or
+                    entry.contains("/") or entry.contains("\\")):
+                return ""
+            val path = directory + "/" + entry
+            if dir_is_real_no_follow(path):
+                pending.push(path)
+            else:
+                if not file_is_regular_no_follow(path): return ""
+                val digest = file_hash_sha256_or_empty(path)
+                if not _warm_valid_digest(digest): return ""
+                rows.push(path + "\t" + digest)
+        directory_index = directory_index + 1
+    if rows.len() == 0: return ""
+    _warm_digest_text(_warm_sort_text(rows).join("\n"))
+
 fn _warm_runtime_and_link_inputs(args: [text]) -> ([text], bool):
     var paths: [text] = []
     val backend_plugin = _warm_arg_value(args, "--backend-plugin")
@@ -630,7 +693,8 @@ fn _warm_runtime_and_link_inputs(args: [text]) -> ([text], bool):
     if script != "":
         if not file_exists(script): return ([], false)
         paths.push(script)
-    val runtime = _warm_arg_value(args, "--runtime-path")
+    val explicit_runtime = _warm_arg_value(args, "--runtime-path")
+    val runtime = if explicit_runtime != "": explicit_runtime else: env_get("SIMPLE_RUNTIME_PATH") ?? ""
     if runtime != "":
         if file_exists(runtime) and not dir_exists(runtime):
             paths.push(runtime)
@@ -702,26 +766,26 @@ fn _warm_receipt_hit(
     val recorded_artifact = artifact_row.substring(0, artifact_tab)
     val artifact_digest = artifact_row.substring(artifact_tab + 1)
     if (recorded_artifact != artifact_path or not _warm_valid_digest(artifact_digest) or
-            not file_exists(artifact_path) or file_hash_sha256_or_shell(artifact_path) != artifact_digest):
-        # Artifact swept by the size cap or damaged: the receipt can never hit.
+            not file_exists(artifact_path)):
+        # An evicted artifact or invalid digest leaves an unusable receipt.
         if recorded_artifact == artifact_path:
             val _orphan = file_delete(path)
             disk_bound_forget(_warm_parent_dir(path), path)
         return (0, "")
     val source_count = lines[4].substring(13).to_i64() ?? -1
     val input_count = lines[5].substring(12).to_i64() ?? -1
-    val rows = _warm_rows_from_payload(payload, 6)
     if (source_count <= 0 or input_count <= 0 or
-            source_count + input_count != rows.len()):
+            source_count + input_count != lines.len() - 6):
         return (0, "")
-    val source_rows = rows.slice(0, source_count)
-    val input_rows = rows.slice(source_count, rows.len())
+    val source_rows = lines.slice(6, 6 + source_count)
+    val input_rows = lines.slice(6 + source_count, lines.len())
     if not _warm_rows_valid(source_rows) or not _warm_rows_valid(input_rows):
         return (0, "")
     (source_count, artifact_digest)
 
 pub fn native_build_warm_receipt_prepare(
-    args: [text], simple_bin: text, environment_variant_policy_identity: text = ""
+    args: [text], simple_bin: text, environment_variant_policy_identity: text = "",
+    coordinator_authority: CompilerSourceAuthorityV1? = None
 ) -> NativeBuildWarmReceiptState:
     if collection_planner_options(args).error != "":
         return _warm_empty_state()
@@ -734,13 +798,16 @@ pub fn native_build_warm_receipt_prepare(
     val index_binding = _warm_index_binding()
     if index_binding == "":
         return _warm_empty_state()
-    if not _warm_scv_prepare(args):
+    if not _warm_scv_prepare(args, ".", coordinator_authority):
         return _warm_empty_state()
     if ((env_get("SIMPLE_FRONTEND_CACHE") ?? "") == "0" or
             (env_get("SIMPLE_HIR_CACHE") ?? "") == "0"):
         return _warm_empty_state()
+    val runtime_source_identity = _warm_runtime_source_identity(args)
+    if runtime_source_identity == "":
+        return _warm_empty_state()
     val identity = _warm_frontend_identity(
-        args, simple_bin, environment_variant_policy_identity, index_binding)
+        args, simple_bin, environment_variant_policy_identity, index_binding, runtime_source_identity)
     val key = identity[0]
     if key == "":
         return _warm_empty_state()
@@ -763,7 +830,21 @@ pub fn native_build_warm_receipt_prepare(
         artifact_digest: artifact_digest,
         collection_profile_digest: identity[1],
         index_binding: index_binding,
-        closure_count: closure_count)
+        closure_count: closure_count, runtime_source_identity: runtime_source_identity)
+
+fn _warm_restore_launch_metadata(args: [text], output: text) -> bool:
+    val sidecar = launch_metadata_sidecar_path(output)
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--emit-object" or arg == "--emit-entry-object" or
+                arg == "--emit-archive" or arg == "--emit-shared":
+            return not file_exists(sidecar) or file_delete(sidecar)
+        val width = if _warm_arg_path_flag(arg): 2 else: 1
+        i = i + width
+    val metadata = render_launch_metadata_sidecar(
+        launch_metadata_for_native_build("host", "", "native"))
+    file_atomic_write(sidecar, metadata)
 
 pub fn native_build_warm_artifact_restore(state: NativeBuildWarmReceiptState) -> bool:
     if not state.eligible or not state.hit or
@@ -772,8 +853,12 @@ pub fn native_build_warm_artifact_restore(state: NativeBuildWarmReceiptState) ->
     val profile_identity = native_build_warm_collection_profile_digest(state.args)
     if not profile_identity[0] or profile_identity[1] != state.collection_profile_digest:
         return false
+    # Verify the staged bytes before publication. Hashing the cache file at
+    # lookup would read it twice and still leave a race before the copy.
     if _warm_copy_verified_atomic(
             state.artifact_path, state.output_path, state.artifact_digest):
+        if not _warm_restore_launch_metadata(state.args, state.output_path):
+            return false
         val warm_root = _warm_parent_dir(state.artifact_path)
         disk_bound_mark_used(warm_root, state.artifact_path)
         disk_bound_mark_used(warm_root, state.receipt_path)
@@ -826,7 +911,8 @@ pub fn native_build_warm_receipt_finish(
     var promoted = false
     if worker_ok and output_ok and profile_unchanged and
             _warm_index_binding() == state.index_binding and
-            file_exists(state.candidate_path):
+            file_exists(state.candidate_path) and state.runtime_source_identity != "" and
+            _warm_runtime_source_identity(state.args) == state.runtime_source_identity:
         val candidate = _warm_checked_payload(
             file_read(state.candidate_path), NATIVE_BUILD_WARM_CANDIDATE_VERSION)
         if candidate != "":

@@ -1,0 +1,74 @@
+# Ready rows are leaves in a count tree keyed by manifest index. Internal
+# counts let selection skip an entire blocked interval without scanning it.
+struct TaskReadyIndexV1:
+    leaf_base: i64
+    counts: [i64]
+    unmet: [i64]
+    dependents: [[i64]]
+
+fn task_ready_index_v1(parents: [[i64]], statuses: [text]) -> TaskReadyIndexV1:
+    var leaf_base = 1
+    while leaf_base < statuses.len():
+        leaf_base = leaf_base * 2
+    var counts = [for i in 0..(leaf_base * 2): 0]
+    var unmet: [i64] = []
+    var dependents: [[i64]] = []
+    for i in 0..statuses.len():
+        dependents.push([])
+    for child in 0..statuses.len():
+        var missing = 0
+        for parent in parents[child]:
+            dependents[parent] = dependents[parent].push(child)
+            if statuses[parent] != "SUCCEEDED": missing = missing + 1
+        unmet.push(missing)
+        if missing == 0 and statuses[child] == "PENDING":
+            counts[leaf_base + child] = 1
+    var node = leaf_base - 1
+    while node > 0:
+        val left: i64 = counts[node * 2]
+        val right: i64 = counts[node * 2 + 1]
+        counts[node] = left + right
+        node = node - 1
+    TaskReadyIndexV1(leaf_base: leaf_base, counts: counts, unmet: unmet, dependents: dependents)
+
+fn _task_ready_index_mark_v1(index: TaskReadyIndexV1, task: i64, eligible: bool) -> TaskReadyIndexV1:
+    var next = index
+    var node = next.leaf_base + task
+    val current: i64 = next.counts[node]
+    val delta = (if eligible: 1 else: 0) - current
+    if delta == 0: return next
+    while node > 0:
+        val count: i64 = next.counts[node]
+        next.counts[node] = count + delta
+        node = node / 2
+    next
+
+fn task_ready_index_update_v1(index: TaskReadyIndexV1, task: i64, statuses: [text]) -> TaskReadyIndexV1:
+    var next = _task_ready_index_mark_v1(index, task, statuses[task] == "PENDING" and index.unmet[task] == 0)
+    if statuses[task] == "SUCCEEDED":
+        for dependent in next.dependents[task]:
+            val count: i64 = next.unmet[dependent]
+            val missing = count - 1
+            next.unmet[dependent] = missing
+            if missing == 0 and statuses[dependent] == "PENDING":
+                next = _task_ready_index_mark_v1(next, dependent, true)
+    next
+
+fn task_ready_index_select_v1(index: TaskReadyIndexV1, limit: i64) -> [i64]:
+    var selected: [i64] = []
+    val count: i64 = index.counts[1]
+    var rank = 0
+    while rank < count and rank < limit:
+        var node = 1
+        var remaining_rank = rank
+        while node < index.leaf_base:
+            node = node * 2
+            val left_count: i64 = index.counts[node]
+            if remaining_rank >= left_count:
+                remaining_rank = remaining_rank - left_count
+                node = node + 1
+        selected.push(node - index.leaf_base)
+        rank = rank + 1
+    selected
+
+export TaskReadyIndexV1, task_ready_index_v1, task_ready_index_update_v1, task_ready_index_select_v1

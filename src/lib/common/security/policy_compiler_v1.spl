@@ -1,0 +1,265 @@
+# SDN Security Policy Compiler & Tightening Merger (Phase 4)
+#
+# Implements Plan Section 14.2:
+#   - Compiles SDN security configuration into immutable CompiledPolicySnapshotV1
+#   - Produces redacted public PolicyDiagnosticProjectionV1 showing selected
+#     provider and why alternatives were rejected
+#   - Workspace configuration overrides may ONLY TIGHTEN policy; any attempt to
+#     weaken trust roots, lower minimum assurance, widen approved algorithms,
+#     drop mandatory gates, extend max lifetimes, or disable durable audit fails closed.
+
+use std.common.contracts.security.provider_v1.{
+    AssuranceLevel,
+    ProviderCapabilitiesV1,
+    ProviderRequirementV1
+}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.security.algorithm_selector.{AlgorithmPolicyV1, check_provider_satisfies, select_best_provider}
+
+pub struct SecurityPolicyConfigV1:
+    version: i64
+    realm: text
+    min_assurance: AssuranceLevel
+    approved_algorithms: [text]
+    required_gates: [text]
+    trusted_issuers: [text]
+    offline_max_age_sec: i64
+    max_lease_sec: i64
+    require_durable_audit: bool
+    allow_hardware_fallback: bool
+
+impl SecurityPolicyConfigV1:
+    pub static fn default_host(realm: text) -> SecurityPolicyConfigV1:
+        SecurityPolicyConfigV1(
+            version: 1,
+            realm: realm,
+            min_assurance: AssuranceLevel.SoftwareProtected,
+            approved_algorithms: ["ed25519", "ecdsa-p256", "chacha20-poly1305", "sha-256", "argon2id"],
+            required_gates: ["authority_admission", "audit_intent"],
+            trusted_issuers: ["https://sso.{realm}"],
+            offline_max_age_sec: 86400,
+            max_lease_sec: 900,
+            require_durable_audit: true,
+            allow_hardware_fallback: false
+        )
+
+pub struct CompiledPolicySnapshotV1:
+    snapshot_id: text
+    revision: i64
+    policy_digest: text
+    config: SecurityPolicyConfigV1
+    selected_provider_id: text
+    rejected_providers: [text]
+
+pub struct PolicyDiagnosticProjectionV1:
+    snapshot_id: text
+    revision: i64
+    realm: text
+    min_assurance: text
+    selected_provider_id: text
+    rejected_providers: [text]
+    required_gates: [text]
+    trusted_issuers_count: i64
+    offline_max_age_sec: i64
+    max_lease_sec: i64
+    policy_digest: text
+
+fn _parse_assurance(raw: text) -> Result<AssuranceLevel, text>:
+    val s = raw.trim().to_lower()
+    if s == "software_protected":
+        return Ok(AssuranceLevel.SoftwareProtected)
+    if s == "hardware_key_custody":
+        return Ok(AssuranceLevel.HardwareKeyCustody)
+    if s == "user_verified_hardware":
+        return Ok(AssuranceLevel.UserVerifiedHardware)
+    if s == "isolated_service_hardware":
+        return Ok(AssuranceLevel.IsolatedServiceHardware)
+    Err("unknown assurance level '{raw}'")
+
+fn _parse_csv(raw: text) -> [text]:
+    var out: [text] = []
+    val parts = raw.split(",")
+    for p in parts:
+        val item = p.trim()
+        if item != "":
+            out = out.push(item)
+    out
+
+fn _contains_text(list: [text], needle: text) -> bool:
+    for x in list:
+        if x == needle:
+            return true
+    false
+
+# Parse an SDN policy document into SecurityPolicyConfigV1.
+# Workspace overlays omit unset fields by inheriting from base_defaults if provided.
+pub fn parse_sdn_security_policy(
+    sdn_text: text,
+    base_defaults: SecurityPolicyConfigV1
+) -> Result<SecurityPolicyConfigV1, text>:
+    if sdn_text.trim() == "":
+        return Err("empty SDN security policy")
+
+    var cfg = base_defaults
+    val lines = sdn_text.split("\n")
+    for raw_line in lines:
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#") or line == "security" or line == "security:":
+            continue
+        val colon_idx = line.index_of(":")
+        if colon_idx < 0:
+            continue
+        val key = line.substring(0, colon_idx).trim()
+        val val_str = line.substring(colon_idx + 1).trim()
+        if val_str == "":
+            continue
+        if key == "version":
+            cfg.version = val_str.to_i64()
+        else if key == "realm":
+            cfg.realm = val_str
+        else if key == "min_assurance":
+            cfg.min_assurance = _parse_assurance(val_str)?
+        else if key == "approved_algorithms":
+            cfg.approved_algorithms = _parse_csv(val_str)
+        else if key == "required_gates":
+            cfg.required_gates = _parse_csv(val_str)
+        else if key == "trusted_issuers":
+            cfg.trusted_issuers = _parse_csv(val_str)
+        else if key == "offline_max_age_sec":
+            cfg.offline_max_age_sec = val_str.to_i64()
+        else if key == "max_lease_sec":
+            cfg.max_lease_sec = val_str.to_i64()
+        else if key == "require_durable_audit":
+            cfg.require_durable_audit = (val_str == "true")
+        else if key == "allow_hardware_fallback":
+            cfg.allow_hardware_fallback = (val_str == "true")
+
+    if cfg.version < 1:
+        return Err("policy version must be >= 1")
+    if cfg.realm == "":
+        return Err("policy realm is required")
+    if cfg.offline_max_age_sec <= 0 or cfg.max_lease_sec <= 0:
+        return Err("policy lifetimes must be positive")
+    Ok(cfg)
+
+# Workspace overrides may ONLY TIGHTEN host policy (Section 14.2).
+pub fn merge_workspace_policy(
+    host: SecurityPolicyConfigV1,
+    workspace: SecurityPolicyConfigV1
+) -> Result<SecurityPolicyConfigV1, text>:
+    if workspace.realm != host.realm:
+        return Err("workspace policy cannot switch security realm from '{host.realm}' to '{workspace.realm}'")
+    if workspace.min_assurance.rank() < host.min_assurance.rank():
+        return Err("workspace policy cannot lower min_assurance below host floor")
+    if not host.allow_hardware_fallback and workspace.allow_hardware_fallback:
+        return Err("workspace policy cannot enable hardware fallback forbidden by host")
+    if host.require_durable_audit and not workspace.require_durable_audit:
+        return Err("workspace policy cannot disable host-required durable audit")
+    if workspace.offline_max_age_sec > host.offline_max_age_sec:
+        return Err("workspace policy cannot extend offline_max_age_sec beyond host cap")
+    if workspace.max_lease_sec > host.max_lease_sec:
+        return Err("workspace policy cannot extend max_lease_sec beyond host cap")
+
+    # Every trusted issuer in workspace must already be trusted by host,
+    # and workspace cannot drop a host issuer or inject a new third-party issuer.
+    for w_iss in workspace.trusted_issuers:
+        if not _contains_text(host.trusted_issuers, w_iss):
+            return Err("workspace policy cannot add untrusted issuer '{w_iss}'")
+
+    # Workspace cannot drop any mandatory host gate
+    for h_gate in host.required_gates:
+        if not _contains_text(workspace.required_gates, h_gate):
+            return Err("workspace policy cannot drop mandatory host gate '{h_gate}'")
+
+    # Workspace cannot add an algorithm outside host approved_algorithms
+    for w_alg in workspace.approved_algorithms:
+        if not _contains_text(host.approved_algorithms, w_alg):
+            return Err("workspace policy cannot approve unapproved algorithm '{w_alg}'")
+
+    # Union required gates (host mandatory + extra workspace restrictions)
+    var merged_gates: [text] = []
+    for g in host.required_gates:
+        merged_gates = merged_gates.push(g)
+    for g in workspace.required_gates:
+        if not _contains_text(merged_gates, g):
+            merged_gates = merged_gates.push(g)
+
+    Ok(SecurityPolicyConfigV1(
+        version: host.version,
+        realm: host.realm,
+        min_assurance: workspace.min_assurance,
+        approved_algorithms: workspace.approved_algorithms,
+        required_gates: merged_gates,
+        trusted_issuers: workspace.trusted_issuers,
+        offline_max_age_sec: workspace.offline_max_age_sec,
+        max_lease_sec: workspace.max_lease_sec,
+        require_durable_audit: host.require_durable_audit or workspace.require_durable_audit,
+        allow_hardware_fallback: host.allow_hardware_fallback and workspace.allow_hardware_fallback
+    ))
+
+pub fn compile_security_policy(
+    host_sdn: text,
+    workspace_sdn: text,
+    candidates: [ProviderCapabilitiesV1],
+    requirement: ProviderRequirementV1,
+    revision: i64
+) -> Result<(CompiledPolicySnapshotV1, PolicyDiagnosticProjectionV1), text>:
+    val base = SecurityPolicyConfigV1.default_host("default")
+    val host_cfg = parse_sdn_security_policy(host_sdn, base)?
+    var effective = host_cfg
+    if workspace_sdn.trim() != "":
+        val ws_cfg = parse_sdn_security_policy(workspace_sdn, host_cfg)?
+        effective = merge_workspace_policy(host_cfg, ws_cfg)?
+
+    # Ensure requirement respects policy min_assurance
+    val eff_req = ProviderRequirementV1(
+        required_algorithm: requirement.required_algorithm,
+        purpose: requirement.purpose,
+        min_assurance: if effective.min_assurance.rank() > requirement.min_assurance.rank(): effective.min_assurance else: requirement.min_assurance,
+        require_hardware_nonexportable: requirement.require_hardware_nonexportable,
+        require_user_verification: requirement.require_user_verification,
+        require_app_isolation: requirement.require_app_isolation,
+        require_available_when_locked: requirement.require_available_when_locked,
+        require_pq_hybrid: requirement.require_pq_hybrid,
+        require_fips_validated: requirement.require_fips_validated
+    )
+
+    val algo_pol = AlgorithmPolicyV1.default_policy()
+    val selected = select_best_provider(candidates, eff_req, algo_pol)
+    val selected_id = match selected:
+        Ok(r): r.provider_id
+        Err(e): return Err("no qualified provider satisfies compiled policy: {e.message}")
+
+    var rejected: [text] = []
+    for c in candidates:
+        if c.provider_id != selected_id:
+            match check_provider_satisfies(c, eff_req, algo_pol):
+                Ok(_): rejected = rejected.push("{c.provider_id}: lower assurance/preference rank than {selected_id}")
+                Err(e): rejected = rejected.push("{c.provider_id}: {e.message}")
+
+    val canonical = "pol-v{effective.version}|rev={revision}|realm={effective.realm}|assur={effective.min_assurance.to_text()}|sel={selected_id}|gates=" + effective.required_gates.join(",") + "|algs=" + effective.approved_algorithms.join(",") + "|off={effective.offline_max_age_sec}|lease={effective.max_lease_sec}"
+    val digest = sha256_text(canonical)
+    val snap_id = "polsnap-" + digest.substring(0, 12)
+
+    val snap = CompiledPolicySnapshotV1(
+        snapshot_id: snap_id,
+        revision: revision,
+        policy_digest: digest,
+        config: effective,
+        selected_provider_id: selected_id,
+        rejected_providers: rejected
+    )
+    val diag = PolicyDiagnosticProjectionV1(
+        snapshot_id: snap_id,
+        revision: revision,
+        realm: effective.realm,
+        min_assurance: effective.min_assurance.to_text(),
+        selected_provider_id: selected_id,
+        rejected_providers: rejected,
+        required_gates: effective.required_gates,
+        trusted_issuers_count: effective.trusted_issuers.len(),
+        offline_max_age_sec: effective.offline_max_age_sec,
+        max_lease_sec: effective.max_lease_sec,
+        policy_digest: digest
+    )
+    Ok((snap, diag))

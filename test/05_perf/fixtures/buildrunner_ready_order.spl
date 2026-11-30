@@ -1,0 +1,79 @@
+use std.common.build_manager.contracts.{BuildTaskV1, BuildHostV1, BuildRunV1, BuildInputV1, BuildResultV1, builder_task_identity_v1}
+use std.common.task_runner.scheduler.{task_runner_start, task_runner_ready, task_runner_dispatch, task_runner_reap, task_runner_accept}
+use std.nogc_sync_mut.io.time_ops.{time_sample_monotonic_nanos_or_failure}
+
+val FIXTURE_DIGEST = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+fn fixture_task(id: text, dependencies: [text]) -> BuildTaskV1:
+    BuildTaskV1(id: id, attempt: 1, phase: "unit", producer_digest: FIXTURE_DIGEST,
+        source_digest: FIXTURE_DIGEST, toolchain_digest: FIXTURE_DIGEST,
+        dependencies: dependencies, program: "compiler", args: [], inputs: [],
+        outputs: ["out/{id}.o"], cache_key: FIXTURE_DIGEST, timeout_ms: 1000,
+        memory_limit_bytes: 1, links: [])
+
+fn fixture_run(count: i64, prefix: bool) -> BuildRunV1:
+    var leaves: [BuildTaskV1] = []
+    var blocked: [BuildTaskV1] = []
+    for i in 0..count:
+        leaves.push(fixture_task("leaf{i}", []))
+        blocked.push(fixture_task("blocked{i}", ["gate"]))
+    var tasks = if prefix: blocked else: leaves
+    val other = if prefix: leaves else: blocked
+    for task in other:
+        tasks.push(task)
+    tasks.push(fixture_task("gate", []))
+    BuildRunV1(tasks: tasks, hosts: [BuildHostV1(id: "local", transport: "local", endpoint: "",
+        workspace: ".", worker_program: "worker", worker_digest: FIXTURE_DIGEST, slots: 1)],
+        keep_going: true, max_attempts: 1)
+
+fn complete_task(count: i64, prefix: bool) -> i64:
+    var state = task_runner_start(fixture_run(count, prefix))
+    if state.error != "":
+        print(state.error)
+        return -1
+    var elapsed = 0
+    for i in 0..count + 1:
+        val before = time_sample_monotonic_nanos_or_failure()
+        val ready = task_runner_ready(state)
+        val after = time_sample_monotonic_nanos_or_failure()
+        if before < 0 or after < before or ready.len() != 1:
+            return -2
+        elapsed = elapsed + after - before
+        val index = ready[0]
+        val task = state.tasks[index]
+        val expected = if i == count: "gate" else: "leaf{i}"
+        if task.id != expected:
+            return -3
+        state = task_runner_dispatch(state, index, "local")
+        state = task_runner_reap(state, task.id, task.attempt)
+        val output = BuildInputV1(path: task.outputs[0], digest: FIXTURE_DIGEST)
+        val receipt = BuildResultV1(task_id: task.id, attempt: task.attempt,
+            identity_digest: builder_task_identity_v1(task), host_id: "local",
+            status: "OK", exit_code: 0, outputs: [output], cache_hits: -1,
+            cache_misses: -1, cache_stores: -1)
+        state = task_runner_accept(state, receipt, [output])
+        if state.error != "":
+            print(state.error)
+            return -4
+    val next = task_runner_ready(state)
+    if next.len() != 1 or state.tasks[next[0]].id != "blocked0":
+        return -5
+    elapsed
+
+fn main() -> i64:
+    print("count,sample,blocked_prefix_ns,blocked_suffix_ns")
+    for count in [32, 64, 128]:
+        for sample in 0..5:
+            var prefix = -1
+            var suffix = -1
+            if sample % 2 == 0:
+                prefix = complete_task(count, true)
+                suffix = complete_task(count, false)
+            else:
+                suffix = complete_task(count, false)
+                prefix = complete_task(count, true)
+            if prefix < 0 or suffix < 0:
+                print("fixture failure: {prefix} {suffix}")
+                return 1
+            print("{count},{sample},{prefix},{suffix}")
+    0

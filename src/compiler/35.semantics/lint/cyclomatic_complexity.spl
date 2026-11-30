@@ -1,0 +1,271 @@
+# Cyclomatic complexity and nesting depth of functions (CPLX001, CPLX002)
+#
+# CPLX001: a function's cyclomatic complexity is above the limit    WARNING
+# CPLX002: a function's nesting depth is above the limit            WARNING
+#
+# The rule is off by default (`cyclomatic_complexity = allow`). It reads source
+# lines once, top to bottom, and keeps one counter pair per open function; it
+# builds no syntax tree.
+#
+# ## What is measured
+#
+# Function. A line whose code starts with `fn NAME(` or `me NAME(`, after any
+# of the prefixes `pub`, `static`, `async`, `extern`. Its body is every later
+# line indented deeper than that line, up to the first code line indented the
+# same or less. A parameter list that spans several lines belongs to the
+# declaration. A `fn` declared inside a body is measured as part of the
+# enclosing function, not on its own.
+#
+# Code. Docstring lines, blank lines, the text of string literals (including
+# `{...}` interpolations) and everything after a `#` outside a string are
+# ignored.
+#
+# Cyclomatic complexity = 1 + the number of decision points in the function,
+# declaration line included. Each of these is one decision point:
+#   - the words `if`, `elif`, `while`, `for` (a comprehension's `for` and its
+#     `if` filter count like the statements do);
+#   - the words `and`, `or` (each short-circuit operator);
+#   - the operator `??`;
+#   - a `case` arm, except the catch-all arm `case _`.
+# `else`, `match`, `loop`, `return`, `break`, `continue` and `?` add nothing.
+#
+# Nesting depth = the largest number of control blocks open at one line of the
+# body. A control block is opened by a line whose first word is `if`, `elif`,
+# `else`, `while`, `for`, `loop` or `match` and whose code ends with `:`; it is
+# closed by the next code line indented the same or less. The header line
+# counts as inside its own block, so one `if` block gives depth 1. A `match`
+# adds one level; its `case` arms add none. A single-line `if c: x` opens no
+# block.
+#
+# Indentation is counted in leading space and tab characters, one each.
+
+use compiler.semantics.lint.lint_text.{code_line_snapshot}
+
+pub val CYCLOMATIC_DEFAULT_MAX: i64 = 15
+pub val NESTING_DEFAULT_MAX: i64 = 4
+
+@allow(primitive_api) # reason: a source line number and two plain counts of one function
+pub struct FunctionComplexity:
+    name: text
+    line_num: i64
+    cyclomatic: i64
+    nesting_depth: i64
+
+@allow(primitive_api) # reason: a lint finding record; line_num is a source line number
+pub struct ComplexityWarning:
+    code: text
+    message: text
+    hint: text
+    line_num: i64
+    file_path: text
+
+fn _cx_is_word_byte(b: i64) -> bool:
+    (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95
+
+# Leading space and tab characters of a line that holds code (never blank).
+fn _cx_indent(raw: text) -> i64:
+    var idx = 0
+    while raw.byte_at(idx) == 32 or raw.byte_at(idx) == 9:
+        idx = idx + 1
+    idx
+
+# The line with string-literal text and the trailing comment removed.
+fn _cx_code_text(trimmed: text) -> text:
+    var out = ""
+    var seg_start = 0
+    var in_str = false
+    var idx = 0
+    val n = trimmed.byte_len()
+    while idx < n:
+        val b = trimmed.byte_at(idx)
+        if in_str:
+            if b == 92:
+                idx = idx + 1
+            elif b == 34:
+                in_str = false
+                seg_start = idx
+        elif b == 34:
+            out = out + trimmed.slice(seg_start, idx + 1)
+            in_str = true
+        elif b == 35:
+            return (out + trimmed.slice(seg_start, idx)).trim()
+        idx = idx + 1
+    if in_str:
+        return out.trim()
+    (out + trimmed.slice(seg_start, n)).trim()
+
+fn _cx_first_word(code: text) -> text:
+    var idx = 0
+    while idx < code.byte_len() and _cx_is_word_byte(code.byte_at(idx)):
+        idx = idx + 1
+    code.slice(0, idx)
+
+fn _cx_count_word(code: text, word: text) -> i64:
+    val n = code.byte_len()
+    val m = word.byte_len()
+    var count = 0
+    var idx = 0
+    while idx + m <= n:
+        if code.slice(idx, idx + m) == word:
+            val left_ok = idx == 0 or not _cx_is_word_byte(code.byte_at(idx - 1))
+            val right_ok = idx + m == n or not _cx_is_word_byte(code.byte_at(idx + m))
+            if left_ok and right_ok:
+                count = count + 1
+                idx = idx + m
+                continue
+        idx = idx + 1
+    count
+
+fn _cx_count_coalesce(code: text) -> i64:
+    var count = 0
+    var idx = 0
+    while idx + 1 < code.byte_len():
+        if code.byte_at(idx) == 63 and code.byte_at(idx + 1) == 63:
+            count = count + 1
+            idx = idx + 2
+        else:
+            idx = idx + 1
+    count
+
+fn _cx_paren_balance(code: text) -> i64:
+    var balance = 0
+    var idx = 0
+    while idx < code.byte_len():
+        val b = code.byte_at(idx)
+        if b == 40:
+            balance = balance + 1
+        elif b == 41:
+            balance = balance - 1
+        idx = idx + 1
+    balance
+
+# The declared name when `code` starts a function declaration, else "".
+fn _cx_decl_name(code: text) -> text:
+    var rest = code
+    for prefix in ["pub ", "static ", "async ", "extern "]:
+        if rest.starts_with(prefix):
+            rest = rest.slice(prefix.byte_len(), rest.byte_len())
+    if not rest.starts_with("fn ") and not rest.starts_with("me "):
+        return ""
+    val after = rest.slice(3, rest.byte_len()).trim()
+    val name = _cx_first_word(after)
+    if name == "" or name.byte_len() == after.byte_len():
+        return ""
+    val next = after.byte_at(name.byte_len())
+    # `(` and `<` open parameters or generics; `->` follows a header
+    # written without parentheses (`fn name -> T:`).
+    val tail = after.slice(name.byte_len(), after.byte_len()).trim()
+    if next != 40 and next != 60 and not tail.starts_with("->"):
+        return ""
+    name
+
+fn _cx_decisions(code: text) -> i64:
+    var count = _cx_count_word(code, "if") + _cx_count_word(code, "elif")
+    count = count + _cx_count_word(code, "while") + _cx_count_word(code, "for")
+    count = count + _cx_count_word(code, "and") + _cx_count_word(code, "or")
+    count = count + _cx_count_coalesce(code)
+    if _cx_first_word(code) == "case" and not code.starts_with("case _:"):
+        count = count + 1
+    count
+
+fn _cx_opens_block(code: text) -> bool:
+    if not code.ends_with(":"):
+        return false
+    val head = _cx_first_word(code)
+    head == "if" or head == "elif" or head == "else" or head == "while" or head == "for" or head == "loop" or head == "match"
+
+@allow(primitive_api) # reason: source is the file text being linted; the result carries plain per-function counts
+pub fn measure_function_complexity(source: text) -> [FunctionComplexity]:
+    var out: [FunctionComplexity] = []
+    var active = false
+    var in_signature = false
+    var cur_name = ""
+    var cur_line = 0
+    var cur_indent = 0
+    var cyclomatic = 1
+    var depth_max = 0
+    var open_blocks: [i64] = []
+    var signature_balance = 0
+
+    for line in code_line_snapshot(source).lines:
+        val code = _cx_code_text(line.trimmed)
+        if code == "":
+            continue
+        val indent = _cx_indent(line.raw)
+        if active and not in_signature and indent <= cur_indent:
+            out.push(FunctionComplexity(
+                name: cur_name, line_num: cur_line, cyclomatic: cyclomatic, nesting_depth: depth_max))
+            active = false
+        if not active:
+            val name = _cx_decl_name(code)
+            if name != "":
+                active = true
+                cur_name = name
+                cur_line = line.line_num
+                cur_indent = indent
+                cyclomatic = 1 + _cx_decisions(code)
+                depth_max = 0
+                open_blocks = []
+                signature_balance = _cx_paren_balance(code)
+                in_signature = signature_balance > 0
+            continue
+        cyclomatic = cyclomatic + _cx_decisions(code)
+        if in_signature:
+            signature_balance = signature_balance + _cx_paren_balance(code)
+            in_signature = signature_balance > 0
+            continue
+        while open_blocks.len() > 0 and open_blocks[open_blocks.len() - 1] >= indent:
+            open_blocks.pop()
+        if _cx_opens_block(code):
+            open_blocks.push(indent)
+            if open_blocks.len() > depth_max:
+                depth_max = open_blocks.len()
+
+    if active:
+        out.push(FunctionComplexity(
+            name: cur_name, line_num: cur_line, cyclomatic: cyclomatic, nesting_depth: depth_max))
+    out
+
+# Limits above this are treated as this, so a huge environment value
+# saturates instead of overflowing.
+val CX_LIMIT_CEILING: i64 = 1000000
+
+# A limit given as text: a positive decimal number, else `default_max`.
+@allow(primitive_api) # reason: raw is a setting value, empty when unset, and the result is a plain count limit
+pub fn complexity_limit_from_text(raw: text, default_max: i64) -> i64:
+    val value = raw.trim()
+    if value == "":
+        return default_max
+    var parsed = 0
+    var idx = 0
+    while idx < value.byte_len():
+        val b = value.byte_at(idx)
+        if b < 48 or b > 57:
+            return default_max
+        parsed = parsed * 10 + (b - 48)
+        if parsed > CX_LIMIT_CEILING:
+            return CX_LIMIT_CEILING
+        idx = idx + 1
+    if parsed == 0:
+        return default_max
+    parsed
+
+@allow(primitive_api) # reason: source and path identify the linted file; the limits are plain counts
+pub fn check_cyclomatic_complexity(
+    source: text, path: text, max_cyclomatic: i64, max_nesting: i64
+) -> [ComplexityWarning]:
+    var out: [ComplexityWarning] = []
+    for f in measure_function_complexity(source):
+        if f.cyclomatic > max_cyclomatic:
+            out.push(ComplexityWarning(
+                code: "CPLX001",
+                message: "function `" + f.name + "` has cyclomatic complexity " + f.cyclomatic.to_text() + " (limit " + max_cyclomatic.to_text() + ")",
+                hint: "split the function or move a group of branches into a helper; set SIMPLE_LINT_CYCLOMATIC_MAX to change the limit",
+                line_num: f.line_num, file_path: path))
+        if f.nesting_depth > max_nesting:
+            out.push(ComplexityWarning(
+                code: "CPLX002",
+                message: "function `" + f.name + "` nests control blocks " + f.nesting_depth.to_text() + " deep (limit " + max_nesting.to_text() + ")",
+                hint: "return early or move the inner block into a helper; set SIMPLE_LINT_NESTING_MAX to change the limit",
+                line_num: f.line_num, file_path: path))
+    out

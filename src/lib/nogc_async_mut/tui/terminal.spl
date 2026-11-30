@@ -1,1 +1,110 @@
 export use nogc_sync_mut.tui.terminal.{TerminalSize, terminal_stdin_is_tty, terminal_stdout_is_tty, terminal_install_recovery, terminal_resize_pending, terminal_get_size, terminal_enter_raw_mode, terminal_exit_raw_mode, terminal_write, terminal_flush, terminal_clear_screen, terminal_clear_line, terminal_clear_to_end, terminal_clear_line_to_end, terminal_move_cursor, terminal_move_cursor_up, terminal_move_cursor_down, terminal_move_cursor_right, terminal_move_cursor_left, terminal_hide_cursor, terminal_show_cursor, terminal_save_cursor, terminal_restore_cursor, terminal_enter_alt_screen, terminal_exit_alt_screen, terminal_read_byte, terminal_draw_at, terminal_draw_line, terminal_fill_rect, KEY_ESCAPE, KEY_ENTER, KEY_BACKSPACE, KEY_TAB, KEY_CTRL_C, KEY_CTRL_D, KEY_CTRL_Q}
+
+use nogc_sync_mut.tui.terminal.{terminal_write, terminal_flush}
+use std.common.layout.text_metrics.{fit_to_cells}
+
+pub val TERMINAL_FRAME_BUFFER_DEFAULT_BYTES: i64 = 65536
+
+class TerminalFrameWriter:
+    """Zero-reallocation buffered frame writer for TUI rendering.
+
+    Stages ANSI escape sequences and cell text in a slot-reusable chunk array
+    and flushes the entire frame in a single write+flush call, eliminating
+    per-command stdout flush syscalls. After the first frame, slots are
+    overwritten in place without re-allocating the backing array.
+    """
+    chunks: [text]
+    chunk_count: i64
+    byte_count: i64
+    capacity_bytes: i64
+
+    static fn new() -> TerminalFrameWriter:
+        TerminalFrameWriter.with_capacity(TERMINAL_FRAME_BUFFER_DEFAULT_BYTES)
+
+    static fn with_capacity(capacity_bytes: i64) -> TerminalFrameWriter:
+        val cap = if capacity_bytes > 0: capacity_bytes else: TERMINAL_FRAME_BUFFER_DEFAULT_BYTES
+        TerminalFrameWriter(
+            chunks: [],
+            chunk_count: 0,
+            byte_count: 0,
+            capacity_bytes: cap
+        )
+
+    fn buffered_bytes(self) -> i64:
+        self.byte_count
+
+    me reset():
+        self.chunk_count = 0
+        self.byte_count = 0
+
+    me _append(segment: text):
+        if segment.len() == 0:
+            return
+        if self.chunk_count < self.chunks.len():
+            self.chunks[self.chunk_count] = segment
+        else:
+            self.chunks.push(segment)
+        self.chunk_count = self.chunk_count + 1
+        self.byte_count = self.byte_count + segment.len()
+        if self.byte_count >= self.capacity_bytes:
+            val _flushed = self.flush()
+
+    me write(content: text):
+        self._append(content)
+
+    me clear_screen():
+        self._append("\x1b[2J\x1b[H")
+
+    me clear_line():
+        self._append("\x1b[2K")
+
+    me clear_to_end():
+        self._append("\x1b[J")
+
+    me clear_line_to_end():
+        self._append("\x1b[K")
+
+    me move_cursor(row: i64, col: i64):
+        val r = row + 1
+        val c = col + 1
+        self._append("\x1b[{r};{c}H")
+
+    me hide_cursor():
+        self._append("\x1b[?25l")
+
+    me show_cursor():
+        self._append("\x1b[?25h")
+
+    me draw_at(row: i64, col: i64, content: text):
+        self.move_cursor(row, col)
+        self._append(content)
+
+    me draw_line(row: i64, col: i64, content: text, width: i64):
+        self.move_cursor(row, col)
+        self._append(fit_to_cells(content, width))
+
+    fn build_frame(self) -> text:
+        if self.chunk_count <= 0:
+            return ""
+        if self.chunk_count == 1:
+            return self.chunks[0]
+        self.chunks[0:self.chunk_count].join("")
+
+    me flush() -> i64:
+        val flushed = self.byte_count
+        if self.chunk_count > 0:
+            val frame = self.build_frame()
+            terminal_write(frame)
+            terminal_flush()
+            self.chunk_count = 0
+            self.byte_count = 0
+        flushed
+
+fn terminal_frame_writer_new() -> TerminalFrameWriter:
+    TerminalFrameWriter.new()
+
+fn terminal_frame_writer_with_capacity(capacity_bytes: i64) -> TerminalFrameWriter:
+    TerminalFrameWriter.with_capacity(capacity_bytes)
+
+export TERMINAL_FRAME_BUFFER_DEFAULT_BYTES
+export TerminalFrameWriter, terminal_frame_writer_new, terminal_frame_writer_with_capacity

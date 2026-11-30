@@ -1,0 +1,294 @@
+"""
+## Purpose and audience
+Executable specification of the tiered HIR performance analysis pipeline in
+`src/compiler/35.semantics/perf/perf_hir_pipeline_v1.spl`. One read-only typed
+`HirFunction` goes through up to four tiers: T0 does nothing, T1 recognizes
+loop idioms, checks their 13 safety obligations and looks for growing
+accumulators and repeated lazy views, T2 adds the cost summary, nested key-join
+redesigns and declared resource contracts, and T3 offers the summary to an
+optional deep plugin. Audience: owners of `src/compiler/35.semantics/perf/`
+and of the lint profiles (`perf-fast`, `perf`, `perf-deep`) that choose a tier.
+
+## Operator workflow
+Run `<seed> test test/01_unit/compiler/semantics/perf_hir_pipeline_tiers_spec.spl`.
+Scenarios run the pipeline over three small functions (a map loop, a nested
+scan, and an unbounded while loop) and read which parts of the result each tier
+fills in: summary, idiom candidates, contract checks, findings, and whether the
+deep plugin ran.
+
+## Compatibility and limitations
+This spec covers the single-function entry point. Contracts of other functions
+in the request are ignored, and a contract that is verified produces no finding.
+Rule codes of contract findings come from the contract verifier, which is
+specified separately.
+
+## Verification guidance and troubleshooting
+A summary at T1, or findings at T0, means a tier gate moved. A contract finding
+missing for a refuted contract means the verdict or rule code check changed.
+"""
+# Lifecycle: doc/02_requirements/feature/simple_compiler_performance_memory_efficiency.md ;
+# doc/03_plan/compiler/performance_analysis_and_collection_refactoring_2026-11-18.md ;
+# doc/04_architecture/compiler/perf/simple_optimization_plugin.md ;
+# doc/01_research/compiler/collection_planner/collection_plan_ir_2026-07-31.md ;
+# doc/05_design/compiler/hardening/critical_completeness_design_2026-08-21.md
+# @manual_section: perf-hir-pipeline-tiers
+
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.attributes.{
+    FunctionAttr
+}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, MethodResolution}
+use compiler.hir.hir_definitions.{
+    HirFunction, HirParam, HirBlock, HirStmt, HirStmtKind,
+    HirExpr, HirExprKind, HirCallArg, HirBinOp
+}
+use compiler.semantics.perf_facts.types.{
+    CollectionOperationRegistry, CollectionOperationSummary,
+    HirPerfReceiverKind, HirPerfOperationKind, HirPerfCostClass,
+    HirPerfCardinality, HirPerfEnumerationClass, HirPerfAllocationClass,
+    HirPerfEffectFacts
+}
+use compiler.semantics.perf.perf_analysis_contracts_v1.{
+    PerfAnalysisTier, PerfResourceDimension, SizeMeasureKind, CostExprV1,
+    BoundRegime, ContractVerificationVerdict, PerfFixApplicability, AnalysisResultStatus
+}
+use compiler.semantics.perf.cost_summary_v1.{default_perf_summarizer_config_v1}
+use compiler.semantics.perf.deep_analyzer_hook_v1.{
+    DeepPluginPackagingKindV1, DeepSolverKindV1, DeepAnalyzerPluginV1
+}
+use compiler.semantics.perf.resource_contract_verifier_v1.{DeclaredResourceContractV1}
+use compiler.semantics.perf.perf_hir_pipeline_v1.{
+    HirPerfPipelineRequestV1, HirPerfPipelineResultV1, run_hir_perf_analysis_pipeline_v1
+}
+
+val PL_APPEND: i64 = 801
+val PL_CONTAINS: i64 = 802
+
+fn pl_span(line: i64) -> Span:
+    Span.new(line * 10, line * 10 + 8, line, 1)
+
+fn pl_type(kind: HirTypeKind) -> HirType:
+    HirType(kind: kind, span: pl_span(1))
+
+fn pl_i64() -> HirType:
+    pl_type(HirTypeKind.Int(64, true))
+
+fn pl_arr() -> HirType:
+    pl_type(HirTypeKind.Array(pl_i64(), None))
+
+fn pl_expr(kind: HirExprKind) -> HirExpr:
+    HirExpr(kind: kind, has_type_: true, type_: pl_arr(), span: pl_span(3))
+
+fn pl_unit() -> HirExpr:
+    pl_expr(HirExprKind.UnitLit)
+
+fn pl_named(id: i64, name: text) -> HirExpr:
+    pl_expr(HirExprKind.NamedVar(SymbolId(id: id), name))
+
+fn pl_stmt(e: HirExpr) -> HirStmt:
+    HirStmt(kind: HirStmtKind.Expr(e), span: pl_span(3))
+
+fn pl_block(stmts: [HirStmt]) -> HirBlock:
+    HirBlock(stmts: stmts, has: false, value: pl_unit(), span: pl_span(3))
+
+fn pl_param(id: i64, name: text) -> HirParam:
+    HirParam(symbol: SymbolId(id: id), name: name, type_: pl_arr(), has_default: false, default: pl_unit(), span: pl_span(1), is_mutable: false)
+
+fn pl_fn(name: text, region: text, body: HirBlock) -> HirFunction:
+    var f = HirFunction(
+        symbol: SymbolId(id: 90), name: name, type_params: [], params: [pl_param(14, "items")],
+        return_type: pl_arr(), body: body, effects: [],
+        visibility: Visibility.Private, is_async: false, is_static: false,
+        is_public: false, is_method: false, is_mutable: false, is_const: false,
+        is_extern: false, func_attr: FunctionAttr.default(),
+        has_suspension: false,
+        has_doc_comment: false,
+        doc_comment: "", span: pl_span(1), is_gpu_kernel: false, gpu_target: "",
+        gpu_backend_order: "", is_generic_template: false
+    )
+    f.effect_region = region
+    f
+
+fn pl_summary(id: i64, name: text, op: HirPerfOperationKind, cost: HirPerfCostClass, args: i64) -> CollectionOperationSummary:
+    CollectionOperationSummary(
+        symbol_id: id, stable_name: name, operation: op, cost: cost,
+        output_cardinality: HirPerfCardinality.SameAsReceiver, enumeration: HirPerfEnumerationClass.None,
+        expected_receiver: HirPerfReceiverKind.Array, signature_fingerprint: name + "-sig",
+        explicit_argument_count: args,
+        effects: HirPerfEffectFacts(reads: true, writes: true, allocates: true, throws: false, suspends: false, observable: false, unknown: false),
+        allocation: HirPerfAllocationClass.BoundedPool, preserves_order: true, materializes: false,
+        metadata_version: "stdlib-perf-v1", provenance: "stdlib", evidence_receipt: name + "-receipt"
+    )
+
+fn pl_registry() -> CollectionOperationRegistry:
+    var reg = CollectionOperationRegistry.new("stdlib-perf-v1")
+    reg.register(pl_summary(PL_APPEND, "Array.append", HirPerfOperationKind.Append, HirPerfCostClass.AmortizedConstant, 1))
+    reg.register(pl_summary(PL_CONTAINS, "Array.contains", HirPerfOperationKind.ContainsLookup, HirPerfCostClass.LinearReceiver, 1))
+    reg
+
+fn pl_call(recv: HirExpr, name: text, arg: HirExpr, sym: i64) -> HirExpr:
+    pl_expr(HirExprKind.MethodCall(recv, name, [HirCallArg(has_name: false, name: "", value: arg, span: pl_span(3))], MethodResolution.InstanceMethod(SymbolId(id: 10), SymbolId(id: sym))))
+
+fn pl_map_fn(region: text) -> HirFunction:
+    val item = pl_named(12, "x")
+    val append = pl_stmt(pl_call(pl_named(13, "result"), "append", item, PL_APPEND))
+    val loop = pl_stmt(pl_expr(HirExprKind.For(SymbolId(id: 12), pl_named(14, "items"), pl_block([append]), None)))
+    val let_stmt = HirStmt(kind: HirStmtKind.Let(SymbolId(id: 13), pl_arr(), pl_expr(HirExprKind.ArrayLit([], None))), span: pl_span(1))
+    pl_fn("map_all", region, HirBlock(stmts: [let_stmt, loop], has: true, value: pl_named(13, "result"), span: pl_span(1)))
+
+fn pl_nested_fn() -> HirFunction:
+    val probe = pl_stmt(pl_call(pl_named(14, "items"), "contains", pl_named(12, "x"), PL_CONTAINS))
+    val inner = pl_stmt(pl_expr(HirExprKind.For(SymbolId(id: 15), pl_named(14, "items"), pl_block([probe]), None)))
+    val outer = pl_stmt(pl_expr(HirExprKind.For(SymbolId(id: 12), pl_named(14, "items"), pl_block([inner]), None)))
+    pl_fn("all_pairs", "", pl_block([outer]))
+
+fn pl_while_fn() -> HirFunction:
+    val spin = pl_stmt(pl_expr(HirExprKind.While(pl_expr(HirExprKind.BoolLit(true)), pl_block([]), None)))
+    pl_fn("spin_forever", "", pl_block([spin]))
+
+fn pl_request(f: HirFunction, tier: PerfAnalysisTier) -> HirPerfPipelineRequestV1:
+    HirPerfPipelineRequestV1(
+        function: f, file: "src/pipeline.spl", semantic_revision: "rev-1", dependency_fingerprint: "dep-1",
+        tier: tier, complexity_policy: "default", registry: pl_registry(), callee_summaries: {},
+        summarizer_config: default_perf_summarizer_config_v1(), contracts: [], empirical_samples: [],
+        deep_hook: None, deep_budget_ms: 50, deep_max_steps: 16, cancelled: false
+    )
+
+fn pl_contract(function_id: text, degree: i64) -> DeclaredResourceContractV1:
+    DeclaredResourceContractV1(
+        function_id: function_id, resource: PerfResourceDimension.Work,
+        max_bound: CostExprV1.Size("items", SizeMeasureKind.Length), max_degree: degree,
+        concrete_op_limit: None, required_regime: BoundRegime.WorstCase, strict_verification: true
+    )
+
+fn pl_codes(res: HirPerfPipelineResultV1) -> text:
+    var codes: [text] = []
+    for f in res.findings:
+        codes.push(f.rule_code)
+    codes.join(",")
+
+fn pl_plugin() -> DeepAnalyzerPluginV1:
+    DeepAnalyzerPluginV1(
+        plugin_id: "deep-1", packaging: DeepPluginPackagingKindV1.StaticLinked,
+        analyzer_version: "perf-analyzer-1.0.0", model_version: "perf-model-v1",
+        supported_config_fingerprint: "cfg-default-v1", implementation_identity: "impl-1",
+        solver_kind: DeepSolverKindV1.DifferenceConstraintLoopBound
+    )
+
+describe "pipeline tiers T0 and T1":
+    it "does nothing at T0 and no cost work at T1":
+        # @req REQ-005 REQ-016
+        # @capture(statistics): result parts per tier
+        step("Run the map function at T0, then T1")
+        val t0 = run_hir_perf_analysis_pipeline_v1(pl_request(pl_map_fn(""), PerfAnalysisTier.T0ExistingFacts))
+        expect(t0.summary.?).to_equal(false)  # oracle: T0 builds no summary
+        expect(t0.idiom_candidates.len() + t0.findings.len() + t0.contract_checks.len()).to_equal(0)  # oracle: T0 produces nothing at all
+        expect(t0.invoked_deep_plugin).to_equal(false)  # oracle: and never reaches a plugin
+        expect(t0.tier).to_equal(PerfAnalysisTier.T0ExistingFacts)  # oracle: the result echoes the requested tier
+        val t1 = run_hir_perf_analysis_pipeline_v1(pl_request(pl_map_fn(""), PerfAnalysisTier.T1FastLocal))
+        expect(t1.summary.?).to_equal(false)  # oracle: T1 is local and builds no cost summary
+        expect(t1.idiom_candidates.len()).to_equal(1)  # oracle: the map loop is recognized
+        expect(t1.idiom_candidates[0].applicability).to_equal(PerfFixApplicability.VerifiedSafe)  # oracle: a fresh local builder with a clean body is safe to rewrite
+        expect(pl_codes(t1)).to_equal("PERF-STYLE-001")  # oracle: the only finding is the style hint
+        expect(t1.contract_checks.len()).to_equal(0)  # oracle: contracts are a T2 concern
+        step("Run T1 on a nogc function")
+        val nogc = run_hir_perf_analysis_pipeline_v1(pl_request(pl_map_fn("nogc"), PerfAnalysisTier.T1FastLocal))
+        expect(nogc.idiom_candidates[0].applicability).to_equal(PerfFixApplicability.ReviewRequired)  # oracle: a closure adapter in a nogc function is a policy question, not a mechanical fix
+
+    it "reports growing accumulators and repeated lazy views at T1":
+        # @req REQ-010
+        # @capture(statistics): findings per detector
+        step("Run T1 on a loop that rebuilds its accumulator")
+        val acc = pl_named(15, "acc")
+        val item = pl_named(16, "item")
+        val concat = pl_expr(HirExprKind.Binary(HirBinOp.Concat, acc, pl_expr(HirExprKind.ArrayLit([item], None))))
+        val assign = HirStmt(kind: HirStmtKind.Assign(acc, None, concat), span: pl_span(3))
+        val loop = pl_stmt(pl_expr(HirExprKind.For(SymbolId(id: 16), pl_named(14, "items"), pl_block([assign]), None)))
+        val let_acc = HirStmt(kind: HirStmtKind.Let(SymbolId(id: 15), pl_arr(), pl_expr(HirExprKind.ArrayLit([], None))), span: pl_span(1))
+        val growing = run_hir_perf_analysis_pipeline_v1(pl_request(pl_fn("rebuild", "", pl_block([let_acc, loop])), PerfAnalysisTier.T1FastLocal))
+        expect(pl_codes(growing)).to_equal("PERF-STYLE-001,PERF-ALLOC-001")  # oracle: the loop is also recognized as an ordered fold, so the style hint comes first and copying the accumulator is reported as an allocation problem
+        step("Run T1 on a view that is enumerated twice")
+        val view_let = HirStmt(kind: HirStmtKind.Let(SymbolId(id: 22), pl_arr(), pl_expr(HirExprKind.MethodCall(pl_named(14, "items"), "iter", [], MethodResolution.Unresolved))), span: pl_span(2))
+        val use_a = pl_stmt(pl_expr(HirExprKind.MethodCall(pl_named(22, "lazy"), "collect", [], MethodResolution.Unresolved)))
+        val twice = run_hir_perf_analysis_pipeline_v1(pl_request(pl_fn("reuse", "", pl_block([view_let, use_a, use_a])), PerfAnalysisTier.T1FastLocal))
+        expect(pl_codes(twice)).to_equal("PERF-COST-001,PERF-ALLOC-001")  # oracle: both findings of the repeated view are passed through, cost first
+
+describe "pipeline tier T2":
+    it "adds the cost summary and nested-scan findings":
+        # @req REQ-016 REQ-019
+        # @capture(statistics): summary, findings and checks at T2
+        step("Run the map function at T2")
+        val t2 = run_hir_perf_analysis_pipeline_v1(pl_request(pl_map_fn(""), PerfAnalysisTier.T2Compositional))
+        expect(t2.summary.?).to_equal(true)  # oracle: T2 builds a cost summary
+        expect(t2.summary.unwrap().resource_bounds[0].rendered_expression).to_equal("items.length + 2")  # oracle: one append per element plus the let and the tail value, two constant steps
+        expect(t2.invoked_deep_plugin).to_equal(false)  # oracle: T2 never reaches the deep plugin
+        expect(t2.idiom_candidates.len()).to_equal(1)  # oracle: the T1 candidates are still reported
+        step("Run the nested scan at T2")
+        val nested = run_hir_perf_analysis_pipeline_v1(pl_request(pl_nested_fn(), PerfAnalysisTier.T2Compositional))
+        expect(nested.summary.unwrap().resource_bounds[0].rendered_expression).to_equal("items.length*items.length*items.length")  # oracle: the probe is itself a linear scan, so two nested loops around it are cubic
+        expect(pl_codes(nested)).to_equal("PERF-COST-001")  # oracle: the repeated scan is reported once by the cost summary
+        step("Use a different complexity policy")
+        var robust = pl_request(pl_nested_fn(), PerfAnalysisTier.T2Compositional)
+        robust.complexity_policy = "robust"
+        expect(run_hir_perf_analysis_pipeline_v1(robust).summary.?).to_equal(true)  # oracle: the policy only steers redesign advice, not whether a summary is built
+
+    it "checks declared contracts for the analyzed function only":
+        # @req REQ-016 REQ-020
+        # @capture(statistics): verdict, finding code and finding count per contract
+        step("Declare a linear contract on a linear function, a linear contract on a quadratic function, and one on an unbounded loop")
+        var linear_ok = pl_request(pl_map_fn(""), PerfAnalysisTier.T2Compositional)
+        linear_ok.contracts = [pl_contract("map_all", 1)]
+        val verified = run_hir_perf_analysis_pipeline_v1(linear_ok)
+        expect(verified.contract_checks.len()).to_equal(1)  # oracle: the contract for this function is checked
+        expect(verified.contract_checks[0].verdict).to_equal(ContractVerificationVerdict.Verified)  # oracle: a linear bound satisfies a linear contract
+        expect(pl_codes(verified)).to_equal("PERF-STYLE-001")  # oracle: a verified contract adds no finding
+        var quadratic = pl_request(pl_nested_fn(), PerfAnalysisTier.T2Compositional)
+        quadratic.contracts = [pl_contract("all_pairs", 1)]
+        val refuted = run_hir_perf_analysis_pipeline_v1(quadratic)
+        expect(refuted.contract_checks[0].verdict).to_equal(ContractVerificationVerdict.Refuted)  # oracle: an exact quadratic bound refutes a linear contract
+        expect(refuted.findings[refuted.findings.len() - 1].rule_code).to_equal("PERF-CONTRACT-001")  # oracle: the refutation is the last finding
+        expect(refuted.findings[refuted.findings.len() - 1].stable_occurrence_id).to_equal("PERF-CONTRACT-001@src/pipeline.spl#all_pairs")  # oracle: occurrence id is rule, file and function
+        expect(refuted.findings[refuted.findings.len() - 1].tier).to_equal(PerfAnalysisTier.T2Compositional)  # oracle: contract findings are compositional
+        expect(refuted.findings[refuted.findings.len() - 1].message).to_equal(refuted.contract_checks[0].explanation)  # oracle: the message is the verifier's explanation
+        var unbounded = pl_request(pl_while_fn(), PerfAnalysisTier.T2Compositional)
+        unbounded.contracts = [pl_contract("spin_forever", 1)]
+        val unproved = run_hir_perf_analysis_pipeline_v1(unbounded)
+        expect(unproved.contract_checks[0].verdict).to_equal(ContractVerificationVerdict.Unproved)  # oracle: an unknown bound can neither verify nor refute
+        expect(pl_codes(unproved)).to_contain("PERF-CONTRACT-002")  # oracle: unproved contracts are reported under their own rule
+        step("Declare a contract for another function")
+        var foreign = pl_request(pl_map_fn(""), PerfAnalysisTier.T2Compositional)
+        foreign.contracts = [pl_contract("someone_else", 1)]
+        expect(run_hir_perf_analysis_pipeline_v1(foreign).contract_checks.len()).to_equal(0)  # oracle: a contract names one function and is ignored for the others
+
+describe "pipeline tier T3":
+    it "offers the summary to the deep plugin only when one is installed":
+        # @req REQ-016 REQ-019
+        # @capture(statistics): plugin invocation and findings per hook state
+        step("Run T3 with no plugin, with a matching plugin, cancelled, and with a mismatched plugin")
+        val none = run_hir_perf_analysis_pipeline_v1(pl_request(pl_map_fn(""), PerfAnalysisTier.T3DeepOptional))
+        expect(none.invoked_deep_plugin).to_equal(false)  # oracle: with no plugin T3 behaves like T2
+        expect(none.summary.?).to_equal(true)  # oracle: and still has a summary
+        var matching = pl_request(pl_map_fn(""), PerfAnalysisTier.T3DeepOptional)
+        matching.deep_hook = Some(pl_plugin())
+        val ran = run_hir_perf_analysis_pipeline_v1(matching)
+        expect(ran.invoked_deep_plugin).to_equal(true)  # oracle: a matching plugin is invoked
+        expect(ran.summary.unwrap().resource_bounds[0].status).to_equal(AnalysisResultStatus.Complete)  # oracle: the refined summary is complete
+        var cancelled = matching
+        cancelled.cancelled = true
+        val stopped = run_hir_perf_analysis_pipeline_v1(cancelled)
+        expect(stopped.summary.unwrap().resource_bounds[0].status).to_equal(AnalysisResultStatus.Cancelled)  # oracle: a cancelled request leaves cancelled bounds
+        expect(pl_codes(stopped)).to_contain("PERF-ANALYSIS-001")  # oracle: the cancellation is reported as a coverage finding
+        var old = pl_plugin()
+        old.model_version = "perf-model-v0"
+        var mismatched = matching
+        mismatched.deep_hook = Some(old)
+        val unknown = run_hir_perf_analysis_pipeline_v1(mismatched)
+        expect(unknown.summary.unwrap().resource_bounds[0].status).to_equal(AnalysisResultStatus.Unknown)  # oracle: a mismatched plugin makes the summary unknown
+        step("Run T4, which includes everything T3 does")
+        var empirical = matching
+        empirical.tier = PerfAnalysisTier.T4Empirical
+        val t4 = run_hir_perf_analysis_pipeline_v1(empirical)
+        expect(t4.invoked_deep_plugin).to_equal(true)  # oracle: the empirical tier is above the deep tier and runs the plugin too
+        expect(t4.tier).to_equal(PerfAnalysisTier.T4Empirical)  # oracle: the result echoes the requested tier

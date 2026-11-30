@@ -1,0 +1,92 @@
+# TLA+/TLC Backend Manifest & Capability Probing (M4, §7.1, §7.3, TLA-03..04)
+#
+# Architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md §7.3
+# Distinguishes tested v1.7.4 -tool framed profile (which rejects -dumpTrace JSON)
+# from separately qualified JSON builds, and rejects liveness+symmetry at preflight.
+
+enum TlaCapabilitySupport:
+    Required
+    QualifiedByToolProfile
+    QualifiedByToolDigest
+    SeparatelyQualified
+    Unsupported
+
+impl TlaCapabilitySupport:
+    fn is_available() -> bool:
+        match self:
+            case TlaCapabilitySupport.Required | TlaCapabilitySupport.QualifiedByToolProfile | TlaCapabilitySupport.QualifiedByToolDigest:
+                true
+            case TlaCapabilitySupport.SeparatelyQualified | TlaCapabilitySupport.Unsupported:
+                false
+
+struct TlaProviderManifest:
+    provider_id: text
+    tool_version: text
+    tool_jar_sha256: text
+    input_formats: [text]
+    parse_model: TlaCapabilitySupport
+    finite_safety: TlaCapabilitySupport
+    finite_temporal: TlaCapabilitySupport
+    framed_messages: TlaCapabilitySupport
+    trace_json_export: TlaCapabilitySupport
+    trace_json_import: TlaCapabilitySupport
+    implementation_trace_validation: TlaCapabilitySupport
+    unbounded_proof: TlaCapabilitySupport
+
+@allow(primitive_api)  # existing internal API exposed for the verify --exec-tlc runner
+pub fn tla_manifest_v174_pinned() -> TlaProviderManifest:
+    """Exact tested v1.7.4 / TLC 2.19 profile from Appendix A (rejects -dumpTrace JSON)."""
+    TlaProviderManifest(
+        provider_id: "backend.verification.tla",
+        tool_version: "1.7.4/TLC-2.19",
+        tool_jar_sha256: "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
+        input_formats: ["tla.cfg", "simple.transition_ir.v1"],
+        parse_model: TlaCapabilitySupport.Required,
+        finite_safety: TlaCapabilitySupport.Required,
+        finite_temporal: TlaCapabilitySupport.QualifiedByToolProfile,
+        framed_messages: TlaCapabilitySupport.QualifiedByToolDigest,
+        trace_json_export: TlaCapabilitySupport.SeparatelyQualified,
+        trace_json_import: TlaCapabilitySupport.SeparatelyQualified,
+        implementation_trace_validation: TlaCapabilitySupport.SeparatelyQualified,
+        unbounded_proof: TlaCapabilitySupport.Unsupported
+    )
+
+struct TlaJobRequest:
+    model_name: text
+    input_format: text
+    tla_source: text
+    cfg_source: text
+    selected_properties: [text]
+    has_temporal_liveness: bool
+    use_symmetry: bool
+    require_json_trace: bool
+    require_unbounded_proof: bool
+    model_digest: text
+    config_digest: text
+    assumptions_digest: text
+    fairness_digest: text
+    imports_digest: text
+    budget_ms: i64
+
+fn tla_preflight_job(manifest: TlaProviderManifest, req: TlaJobRequest) -> Result<bool, text>:
+    """Validate requested input format, capabilities, symmetry+liveness, and property selection."""
+    var fmt_ok = false
+    for fmt in manifest.input_formats:
+        if fmt == req.input_format:
+            fmt_ok = true
+    if not fmt_ok:
+        return Err("Unsupported: input format '" + req.input_format + "' not supported")
+    if req.require_unbounded_proof or not manifest.unbounded_proof.is_available() and req.require_unbounded_proof:
+        return Err("Unsupported: unbounded_proof is unsupported by TLC")
+    if req.require_json_trace and not manifest.trace_json_export.is_available():
+        return Err("Unsupported: trace_json_export (-dumpTrace) requires a separately qualified tool build; v1.7.4 rejects -dumpTrace")
+    # TLA-04 (§7.7): official symmetry rules reject liveness + symmetry combination.
+    if req.has_temporal_liveness and req.use_symmetry:
+        return Err("InvalidModel: TLA-04 symmetry reduction cannot be combined with temporal liveness properties")
+    if req.selected_properties.is_empty():
+        return Err("InvalidModel: TLA-02 zero required properties selected")
+    Ok(true)
+
+fn probe_tla_tool_flags_from_help(help_output: text) -> bool:
+    """Return true only when -dumpTrace actually appears in the probed binary's options."""
+    help_output.contains("-dumpTrace")

@@ -1,0 +1,106 @@
+# @cover src/lib/nogc_sync_mut/src/collections/adaptive_map.spl 95% (target; combined measured 86.7% decisions / 83.7% conditions with the panic spec, seed 20261129b)
+"""
+## Purpose and audience
+Some keys equal themselves but have no native order: an array of integers, such as
+the 16-entry glyph rows returned by rt_gui_get_glyph_8x16, is one. AdaptiveMap must
+keep such keys in arrival order, refuse ordered storage for them under auto, and
+clean its bookkeeping when the last of them is removed. Readers are collection
+authors who change the unorderable-key fallback.
+Plan: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+Category: Infrastructure.
+## Operator workflow
+bin/simple test test/01_unit/lib/nogc_sync_mut/src/collections/coverage/adaptive_map_unorderable_mcdc_spec.spl
+## Compatibility and limitations
+An ordered pin over such a key panics; the panic itself is left to the expect-panic
+matcher and is not asserted here.
+## Verification guidance and troubleshooting
+A RED scenario prints the key order; a surprising sorted order means the fallback list
+was dropped too early.
+"""
+# Lifecycle: doc/03_plan/compiler/data/adaptive_collections_profiling_switching_2026-09-16.md
+# @manual_section: Adaptive map unorderable keys
+
+use std.spec.*
+use std.nogc_sync_mut.sffi.ordered_key_cmp.{ordered_key_native_usable}
+use std.nogc_sync_mut.src.collections.adaptive_map.AdaptiveMap
+use std.nogc_sync_mut.src.collections.adaptive_text_set.{
+    AdaptiveSetAlgorithm, AdaptiveSetAttribute, AdaptiveSetProfile, AdaptiveSetWorkloadProfile
+}
+
+fn small() -> AdaptiveSetProfile:
+    AdaptiveSetProfile(linear_size_limit: 2, lookup_promotion_count: 4, allow_hash: true)
+
+fn ordered_prior() -> AdaptiveSetWorkloadProfile:
+    AdaptiveSetWorkloadProfile(site_id: "ast://am#u", target_profile_id: "t", sample_count: 1, size_p95: 1,
+        lookup_count_p95: 40, hit_count_p95: 40, miss_count_p95: 0,
+        hash_probe_count_p95: 40, hash_collision_count_p95: 40)
+
+fn sited() -> AdaptiveMap<[i64], i64>:
+    AdaptiveMap.with_site_and_target(small(), "ast://am#u", "t")
+
+describe "Adaptive map with keys that have no native order":
+    it "recognises an integer array as an unusable ordered key":
+        # @req REQ-PSC-002
+        step("Ask whether an integer array can be an ordered key")
+        val usable = ordered_key_native_usable([1, 2])
+        step("Verify it cannot")
+        # @capture(exec): usability verdict
+        expect(usable).to_be(false)  # oracle: arrays have no native comparison
+
+    it "keeps arrival order, replaces in place, and drops the fallback with the last such key":
+        # @req REQ-PSC-002
+        step("Insert three arrays, replace one, then remove them one by one")
+        var map: AdaptiveMap<[i64], i64> = AdaptiveMap.with_profile(small())
+        map.put([3], 30)
+        map.put([1], 10)
+        map.put([2], 20)
+        val replaced = map.put([1], 11)
+        val order = map.keys()
+        val entries = map.entries()
+        val first = map.remove([1])
+        val second = map.remove([3])
+        val third = map.remove([2])
+        step("Verify arrival order, the replacement and the emptied map")
+        # @capture(exec): order and removal results
+        expect(replaced).to_be(false)  # oracle: [1] was already present
+        expect(order).to_equal([[3], [1], [2]])  # oracle: arrival order, not sorted
+        expect(entries[1].value).to_equal(11)
+        expect(first).to_equal(Some(11))
+        expect(second).to_equal(Some(30))
+        expect(third).to_equal(Some(20))
+        expect(map.len()).to_equal(0)
+
+    it "clears the ordered rejection only when the last unorderable key is gone":
+        # @req REQ-PSC-002
+        step("Build a sited auto map, prefer ordered from a prior, then remove the keys")
+        var map = sited()
+        map.put([1], 1)
+        map.put([2], 2)
+        map.apply_workload_profile(ordered_prior())
+        val rejected = map.ordered_key_rejected
+        val algorithm = map.selected_algorithm()
+        map.remove([1])
+        val still_rejected = map.ordered_key_rejected
+        map.remove([2])
+        step("Verify the rejection tracks the remaining keys")
+        # @capture(exec): rejection flag after each step
+        expect(rejected).to_be(true)  # oracle: an unorderable key blocks ordered storage under auto
+        expect(algorithm).to_not_equal(AdaptiveSetAlgorithm.Ordered)
+        expect(still_rejected).to_be(true)  # oracle: [2] still blocks it
+        expect(map.ordered_key_rejected).to_be(false)
+
+    it "answers frozen lookups for unorderable keys from every representation":
+        # @req REQ-PSC-002
+        step("Freeze a linear and a hash map holding arrays")
+        var linear: AdaptiveMap<[i64], i64> = AdaptiveMap.with_profile(small())
+        linear.put([1], 10)
+        var hash: AdaptiveMap<[i64], i64> = AdaptiveMap.with_profile(small())
+        hash.set_attribute(AdaptiveSetAttribute.Hash)
+        hash.put([2], 20)
+        val frozen_linear = linear.frozen_lookup()
+        val frozen_hash = hash.frozen_lookup()
+        step("Verify present and absent probes")
+        # @capture(exec): frozen answers
+        expect(frozen_linear.get([1])).to_equal(Some(10))
+        expect(frozen_hash.contains_key([2])).to_be(true)
+        expect(frozen_hash.contains_key([9])).to_be(false)

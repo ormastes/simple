@@ -392,7 +392,17 @@ fn eval_stmt_compound_assign(sid: i64) -> i64:
     if eval_had_error: return -1
     if target_tag == EXPR_IDENT:
         val name = expr_get_str(target_eid)
-        val old_val = env_lookup(name)
+        # LOAD_FAST: resolve fast_slot first; read env_get_local(fast_slot) with
+        # fallback to env_lookup(name), and keep env_assign + env_set_local in sync.
+        var fast_slot = expr_owner_int(target_eid)
+        if fast_slot < 0 and eval_current_decl_id >= 0:
+            fast_slot = resolve_is_fast_local(eval_current_decl_id, name)
+        val has_frame = fast_slot >= 0 and env_has_frame()
+        var old_val: i64 = -1
+        if has_frame:
+            old_val = env_get_local(fast_slot)
+        if old_val < 0:
+            old_val = env_lookup(name)
         if old_val < 0:
             eval_set_error("undefined variable: " + name)
             return -1
@@ -403,14 +413,7 @@ fn eval_stmt_compound_assign(sid: i64) -> i64:
                 eval_set_error_at(err, stmt_get_span(sid))
             return -1
         env_assign(name, new_val)
-        # LOAD_FAST: eval_ident reads the resolver's fast-local slot before the
-        # scope map, so the slot must take the new value too (as plain
-        # assignment does). Without it `x += 1` on a function local was a
-        # silent no-op and every counted `while` loop spun forever.
-        var fast_slot = expr_owner_int(target_eid)
-        if fast_slot < 0 and eval_current_decl_id >= 0:
-            fast_slot = resolve_is_fast_local(eval_current_decl_id, name)
-        if fast_slot >= 0 and env_has_frame():
+        if has_frame:
             env_set_local(fast_slot, new_val)
         return new_val
 

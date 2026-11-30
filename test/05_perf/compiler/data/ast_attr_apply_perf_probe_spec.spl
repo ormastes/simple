@@ -1,12 +1,35 @@
 """
-Perf probe for node attributes applied to the real AST pool: parses a fixed large
-compiler file under the placement config in env SIMPLE_NODE_ATTR (read by
-expr_reset) and prints wall time and RSS. Run it as separate processes, alternating
-off/on, three each. Prints "skipped" unless SIMPLE_PERF_PROBES=1.
-SIMPLE_PERF_PROBES=1 SIMPLE_NODE_ATTR=extra=sparse_hash <simple> test <this file>
-Access counters: SIMPLE_NODE_ATTR_COUNT=1 prints the per-attribute read/write summary;
-default off. Fails only when nothing parsed.
+## Purpose and audience
+Perf probe for node attributes applied to the real AST pool, for the compiler
+owners of `compiler.core.ast` and the node-attribute placement config (REQ-011:
+managed attributes on real Simple AST construction and access). It parses a
+fixed large compiler file under the placement config in the env variable
+SIMPLE_NODE_ATTR (read by expr_reset) and prints wall time and RSS so that
+placements such as `extra=sparse_hash` can be compared against the baseline.
+
+## Operator workflow
+Run it as separate processes, alternating off and on, three each:
+`SIMPLE_PERF_PROBES=1 SIMPLE_NODE_ATTR=extra=sparse_hash <simple> test <this file>`.
+Without `SIMPLE_PERF_PROBES=1` it prints "skipped" and passes, so whole-tree
+sweeps do not pay for it. `SIMPLE_NODE_ATTR_COUNT=1` additionally prints the
+per-attribute read and write summary; the default is off.
+
+## Compatibility and limitations
+Interpreter lane only. RSS comes from `memory_usage()` on a heap that does not
+shrink, so a delta is an upper bound. The spec never asserts on time or RSS
+numbers; it is a measurement harness, not a regression threshold.
+
+## Verification guidance and troubleshooting
+The probe fails only when nothing parsed, which means the parser or the
+placement config broke before any node was allocated. Compare the APPLYPERF
+lines of the off and on runs for the actual cost.
 """
+
+# Lifecycle: doc/01_research/local/node_attributes.md ;
+# doc/03_plan/compiler/data/data_attributes_layout_containers_xray_2026-11-06.md ;
+# doc/04_architecture/compiler/node_attributes.md ;
+# doc/05_design/compiler/data/node_tree_storage.md
+# @manual_section: ast-attribute-apply-perf
 
 use std.spec.*
 use std.nogc_sync_mut.io.file_ops.{file_read}
@@ -23,10 +46,12 @@ val PERF_INPUT = "src/compiler/50.mir/mir_lowering_stmts.spl"
 
 describe "AST attribute apply perf":
     it "parses the fixed large file and prints time and RSS":
+        # REQ-011: the real AST pool is exercised under the configured attribute placement
         if (env_get_opt("SIMPLE_PERF_PROBES") ?? "") != "1":
             print "skipped: perf lane"
             expect(true).to_equal(true)
             return
+        step("Parse the fixed large compiler file under the configured attribute placement")
         val source = file_read(PERF_INPUT)
         val r0 = memory_usage()
         val t0 = rt_time_now_micros()
@@ -39,4 +64,6 @@ describe "AST attribute apply perf":
         val access = expr_attr_access_summary()
         if access != "":
             print access
+        # @capture(exec): APPLYPERF line
+        step("Verify the parse produced expression nodes")
         expect(expr_count() > 0).to_equal(true)

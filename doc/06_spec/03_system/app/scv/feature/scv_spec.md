@@ -1,6 +1,6 @@
-# Scv Specification
+# SCV Byte-Exact Core Specification
 
-> Tests covering REQ-001 REQ-002 byte-exact SCV core, REQ-005 automatic private snapshots, REQ-006 parser failure does not block private save, REQ-010 diff views, REQ-014 Simple DB reuse.
+> SCV tracks workspace files by content identity rather than timestamps, creates private savepoints automatically without blocking on parse errors, provides formatting-aware and rename-aware diff views, and populates an SDN object index. All core behaviors execute portably across Windows and POSIX hosts without shelling out to `/bin/sh`.
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
@@ -9,7 +9,53 @@
 <details>
 <summary>Full Scenario Manual</summary>
 
-# Scv Specification
+# SCV Byte-Exact Core Specification
+
+SCV tracks workspace files by content identity rather than timestamps, creates private savepoints automatically without blocking on parse errors, provides formatting-aware and rename-aware diff views, and populates an SDN object index. All core behaviors execute portably across Windows and POSIX hosts without shelling out to `/bin/sh`.
+
+## At a Glance
+
+| Field | Value |
+|-------|-------|
+| Category | Application |
+| Status | Active |
+| Requirements | doc/02_requirements/language/tools/scv.md |
+| Plan | doc/03_plan/app/misc/scv.md |
+| Design | doc/05_design/app/tools/scv.md |
+| Research | doc/01_research/app/tools/scv.md |
+| Source | `test/03_system/app/scv/feature/scv_spec.spl` |
+| Updated | 2026-11-29 |
+| Generator | `simple spipe-docgen` (Simple) |
+
+## Overview
+
+SCV tracks workspace files by content identity rather than timestamps, creates
+private savepoints automatically without blocking on parse errors, provides
+formatting-aware and rename-aware diff views, and populates an SDN object index.
+All core behaviors execute portably across Windows and POSIX hosts without
+shelling out to `/bin/sh`.
+
+**Requirements:** doc/02_requirements/language/tools/scv.md
+**Plan:** doc/03_plan/app/misc/scv.md
+**Design:** doc/05_design/app/tools/scv.md
+**Research:** doc/01_research/app/tools/scv.md
+
+## Examples
+
+```simple
+val init_out = scv_init_repo(root)
+val snap_out = scv_snapshot(root)
+val status_out = scv_status(root)
+```
+
+## Verification and Troubleshooting
+
+- Each scenario creates a fresh temporary repository via `secure_temp_dir(get_temp_dir(), ...)`,
+  drives real SCV owners and `scv_dispatch_main_args`, captures on-disk SDN
+  artifacts with `capture_file`, and validates outputs through closed
+  `oracle_spec` comparisons.
+- If `scv_status` misses a same-size edit, verify SHA-256 content chunking in
+  `src/lib/scv/working_copy.spl`.
 
 ## Scenarios
 
@@ -17,23 +63,41 @@
 
 #### detects same-size byte edits by content identity
 
-**Manual warnings:**
-- invalid manual visibility metadata: # @manual scenario evidence (expected show, folded, detail, or skip)
+_Requirements: `REQ-001`, `REQ-002`_
+
+- Initialize repository, snapshot initial bytes, and overwrite with equal-length content
+   - Text capture: after_step
+   - Evidence: text output verified by 2 expected checks
+   - Expected: file_write("{root}/a.txt", "one\n") is true
+   - Expected: file_write("{root}/a.txt", "two\n") is true
+- Query status and verify modified file detection via closed evidence oracle
+   - Text capture: after_step
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 3 lines folded for reproduction.
+Runnable source: 17 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-001
-# @req REQ-002
-# @req REQ-005
-# @req REQ-006
-# @req REQ-010
-# @req REQ-014
+step("Initialize repository, snapshot initial bytes, and overwrite with equal-length content")
+val root = _scv_core_repo("same-size")
+expect(file_write("{root}/a.txt", "one\n")).to_equal(true)
+expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+expect(file_write("{root}/a.txt", "two\n")).to_equal(true)
+
+step("Query status and verify modified file detection via closed evidence oracle")
+val status_out = scv_status(root)
+val ev = canonical_evidence("scv_status", "scv.core.same_size", [
+    evidence_node_at("scv.core.same_size.status", status_out.trim(), 0),
+    evidence_node_at("scv.core.same_size.cli_exit", "{scv_dispatch_main_args(root, [\"status\"])}", 1)
+])
+expect(compare_evidence(ev, oracle_spec("scv.core.same_size", [
+    check_exact("scv.core.same_size.status", "M a.txt"),
+    check_exact("scv.core.same_size.cli_exit", "0")
+])).status).to_equal(EvidenceStatus.passed)
+dir_remove_all(root)
 ```
 
 </details>
@@ -42,22 +106,39 @@ Reproduction: this block contains the complete executable scenario source.
 
 #### creates private savepoints through auto-snapshot and watch
 
-- creates private savepoints through auto-snapshot and watch
+_Requirements: `REQ-005`_
+
+- Write initial file and invoke auto-snapshot plus single-iteration watch
+   - Text capture: after_step
+   - Evidence: text output verified by 1 expected check
+   - Expected: file_write("{root}/a.txt", "one\n") is true
+- Verify private savepoint output tokens against closed oracle
+   - Text capture: after_step
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 6 lines folded for reproduction.
+Runnable source: 16 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-SYSTEM
-step("creates private savepoints through auto-snapshot and watch")
-val script = "set -eu\nREPO=$(pwd)\nTMP=$(mktemp -d /tmp/scv-doc-auto.XXXXXX)\nprintf 'one\\n' > \"$TMP/a.txt\"\ncd \"$TMP\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" auto-snapshot\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" watch --iterations 1 --poll-ms 0\n"
-val out = _scv_doc_script(script)
-expect(out).to_contain("auto-snapshot commit_")
-expect(out).to_contain("watch iterations=1 poll_ms=0")
+step("Write initial file and invoke auto-snapshot plus single-iteration watch")
+val root = _scv_core_repo("auto")
+expect(file_write("{root}/a.txt", "one\n")).to_equal(true)
+val auto_out = scv_auto_snapshot(root)
+val watch_out = scv_watch(root, 1, 0)
+
+step("Verify private savepoint output tokens against closed oracle")
+val ev = canonical_evidence("scv_watch", "scv.core.auto", [
+    evidence_node_at("scv.core.auto.has_commit", if auto_out.contains("auto-snapshot commit_"): "true" else: "false", 0),
+    evidence_node_at("scv.core.auto.has_watch", if watch_out.contains("watch iterations=1 poll_ms=0"): "true" else: "false", 1)
+])
+expect(compare_evidence(ev, oracle_spec("scv.core.auto", [
+    check_exact("scv.core.auto.has_commit", "true"),
+    check_exact("scv.core.auto.has_watch", "true")
+])).status).to_equal(EvidenceStatus.passed)
+dir_remove_all(root)
 ```
 
 </details>
@@ -66,22 +147,42 @@ expect(out).to_contain("watch iterations=1 poll_ms=0")
 
 #### snapshots invalid source before publication gates pass
 
-- snapshots invalid source before publication gates pass
+_Requirements: `REQ-006`_
+
+- Snapshot syntactically invalid source and run parse-gate
+   - Text capture: after_step
+   - Evidence: text output verified by 1 expected check
+   - Expected: file_write("{root}/bad.spl", "fn bad(\n") is true
+- Verify snapshot succeeded and recorded parsed_error state in log
+   - Text capture: after_step
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 6 lines folded for reproduction.
+Runnable source: 19 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-SYSTEM
-step("snapshots invalid source before publication gates pass")
-val script = "set -eu\nREPO=$(pwd)\nTMP=$(mktemp -d /tmp/scv-doc-private.XXXXXX)\nprintf 'fn bad(\\n' > \"$TMP/bad.spl\"\ncd \"$TMP\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" parse-gate bad.spl >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" log\n"
-val out = _scv_doc_script(script)
-expect(out).to_contain("snapshot commit_")
-expect(out).to_contain("state=parsed_error")
+step("Snapshot syntactically invalid source and run parse-gate")
+val root = _scv_core_repo("parse-err")
+expect(file_write("{root}/bad.spl", "fn bad(\n")).to_equal(true)
+val snap_out = scv_snapshot(root)
+val gate_out = scv_parse_gate(root, "{root}/bad.spl")
+val log_out = scv_log(root)
+
+step("Verify snapshot succeeded and recorded parsed_error state in log")
+val ev = canonical_evidence("scv_parse_gate", "scv.core.parse_err", [
+    evidence_node_at("scv.core.parse_err.snap_ok", if snap_out.contains("snapshot commit_"): "true" else: "false", 0),
+    evidence_node_at("scv.core.parse_err.gate_error", if gate_out.contains("parsed_error"): "true" else: "false", 1),
+    evidence_node_at("scv.core.parse_err.log_state", if log_out.contains("state=parsed_error"): "true" else: "false", 2)
+])
+expect(compare_evidence(ev, oracle_spec("scv.core.parse_err", [
+    check_exact("scv.core.parse_err.snap_ok", "true"),
+    check_exact("scv.core.parse_err.gate_error", "true"),
+    check_exact("scv.core.parse_err.log_state", "true")
+])).status).to_equal(EvidenceStatus.passed)
+dir_remove_all(root)
 ```
 
 </details>
@@ -90,21 +191,45 @@ expect(out).to_contain("state=parsed_error")
 
 #### keeps policy diff formatting-aware and detects exact renames
 
-- keeps policy diff formatting-aware and detects exact renames
+_Requirements: `REQ-010`_
+
+- Snapshot baseline files, add trailing whitespace to a.txt, and rename old.txt
+   - Text capture: after_step
+   - Evidence: text output verified by 4 expected checks
+   - Expected: file_write("{root}/a.txt", "alpha\n") is true
+   - Expected: file_write("{root}/old.txt", "payload\n") is true
+   - Expected: file_write("{root}/a.txt", "alpha   \n") is true
+   - Expected: file_rename("{root}/old.txt", "{root}/new.txt") is true
+- Run diff --ignore-formatting and verify rename without spurious whitespace modification
+   - Text capture: after_step
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 5 lines folded for reproduction.
+Runnable source: 19 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-SYSTEM
-step("keeps policy diff formatting-aware and detects exact renames")
-val script = "set -eu\nREPO=$(pwd)\nTMP=$(mktemp -d /tmp/scv-doc-diff.XXXXXX)\nprintf 'alpha\\n' > \"$TMP/a.txt\"\nprintf 'payload\\n' > \"$TMP/old.txt\"\ncd \"$TMP\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot >/dev/null\nprintf 'alpha   \\n' > a.txt\nmv old.txt new.txt\nOUT=$(SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" diff --ignore-formatting)\nprintf '%s\\n' \"$OUT\"\ncase \"$OUT\" in *'modified a.txt'*) exit 7;; esac\n"
-val out = _scv_doc_script(script)
-expect(out).to_contain("renamed old.txt -> new.txt")
+step("Snapshot baseline files, add trailing whitespace to a.txt, and rename old.txt")
+val root = _scv_core_repo("diff")
+expect(file_write("{root}/a.txt", "alpha\n")).to_equal(true)
+expect(file_write("{root}/old.txt", "payload\n")).to_equal(true)
+expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+expect(file_write("{root}/a.txt", "alpha   \n")).to_equal(true)
+expect(file_rename("{root}/old.txt", "{root}/new.txt")).to_equal(true)
+
+step("Run diff --ignore-formatting and verify rename without spurious whitespace modification")
+val diff_out = scv_diff(root, "--ignore-formatting")
+val ev = canonical_evidence("scv_diff", "scv.core.diff", [
+    evidence_node_at("scv.core.diff.renamed", if diff_out.contains("renamed old.txt -> new.txt"): "true" else: "false", 0),
+    evidence_node_at("scv.core.diff.modified_a", if diff_out.contains("modified a.txt"): "true" else: "false", 1)
+])
+expect(compare_evidence(ev, oracle_spec("scv.core.diff", [
+    check_exact("scv.core.diff.renamed", "true"),
+    check_exact("scv.core.diff.modified_a", "false")
+])).status).to_equal(EvidenceStatus.passed)
+dir_remove_all(root)
 ```
 
 </details>
@@ -113,44 +238,45 @@ expect(out).to_contain("renamed old.txt -> new.txt")
 
 #### writes object index through the shared SDN database library
 
-- writes object index through the shared SDN database library
+_Requirements: `REQ-014`_
+
+- Snapshot a tracked file and rebuild the SDN object index
+   - Text capture: after_step
+   - Evidence: text output verified by 1 expected check
+   - Expected: file_write("{root}/a.txt", "payload\n") is true
+- Verify object_index.sdn exists on disk and contains canonical SDN table header
+   - Text capture: after_step
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 6 lines folded for reproduction.
+Runnable source: 19 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-SYSTEM
-step("writes object index through the shared SDN database library")
-val script = "set -eu\nREPO=$(pwd)\nTMP=$(mktemp -d /tmp/scv-doc-db-index.XXXXXX)\nprintf 'payload\\n' > \"$TMP/a.txt\"\ncd \"$TMP\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot >/dev/null\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" db-index\nsed -n '1,8p' .scv/meta/object_index.sdn\n"
-val out = _scv_doc_script(script)
-expect(out).to_contain("db-index objects=")
-expect(out).to_contain("objects |id, kind, path, size, valid|")
+step("Snapshot a tracked file and rebuild the SDN object index")
+val root = _scv_core_repo("db-index")
+expect(file_write("{root}/a.txt", "payload\n")).to_equal(true)
+expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+val idx_out = scv_rebuild_object_index(root)
+val idx_path = "{root}/.scv/meta/object_index.sdn"
+val idx_body = file_read(idx_path)
+
+step("Verify object_index.sdn exists on disk and contains canonical SDN table header")
+val file_ev = file_capture_to_evidence(capture_file(idx_path), "scv.core.idxfile")
+expect(compare_evidence(file_ev, oracle_spec("scv.core.idxfile", [
+    check_exact("scv.core.idxfile.path", idx_path),
+    check_exact("scv.core.idxfile.exists", "true"),
+    check_exact("scv.core.idxfile.size_bytes", "{idx_body.len()}"),
+    check_exact("scv.core.idxfile.sha256", sha256_text(idx_body))
+])).status).to_equal(EvidenceStatus.passed)
+expect(idx_out).to_contain("db-index objects=")
+expect(idx_body).to_contain("objects |id, kind, path, size, valid|")
+dir_remove_all(root)
 ```
 
 </details>
-
-## At a Glance
-
-| Field | Value |
-|-------|-------|
-| Category | Application |
-| Status | Active |
-| Source | `test/03_system/app/scv/feature/scv_spec.spl` |
-| Updated | 2026-08-26 |
-| Generator | `simple spipe-docgen` (Simple) |
-
-## Overview
-
-Tests covering REQ-001 REQ-002 byte-exact SCV core, REQ-005 automatic private snapshots, REQ-006 parser failure does not block private save, REQ-010 diff views, REQ-014 Simple DB reuse.
-- REQ-001 REQ-002 byte-exact SCV core
-- REQ-005 automatic private snapshots
-- REQ-006 parser failure does not block private save
-- REQ-010 diff views
-- REQ-014 Simple DB reuse
 
 ## Scenario Summary
 
@@ -163,61 +289,12 @@ Tests covering REQ-001 REQ-002 byte-exact SCV core, REQ-005 automatic private sn
 | Pending scenarios | 0 |
 
 
+## Related Documentation
+
+- **Requirements:** `doc/02_requirements/language/tools/scv.md`
+- **Plan:** `doc/03_plan/app/misc/scv.md`
+- **Design:** `doc/05_design/app/tools/scv.md`
+- **Research:** `doc/01_research/app/tools/scv.md`
+
+
 </details>
-
-<!-- sspec-maintain:traceability:start -->
-## Traceability
-
-Requirements covered by the scenarios in this manual:
-
-- `REQ-SSPEC-SYSTEM`
-- `REQ-002`
-- `REQ-001`
-- `REQ-005`
-- `REQ-006`
-- `REQ-010`
-- `REQ-014`
-<!-- sspec-maintain:traceability:end -->
-
-<!-- sspec-maintain:provenance:start -->
-## Generation history
-
-- Canonical SPipe generation for source `5e71f00b727812e3c2e51c0895f21b7ca225ac6ed5cc1b2727e05c728aff94d8`; maintenance tool `1`, rules `ssdoc-rules/1`.
-
-Source SHA-256: `5e71f00b727812e3c2e51c0895f21b7ca225ac6ed5cc1b2727e05c728aff94d8`.
-<!-- sspec-maintain:provenance:end -->
-
-<!-- sspec-maintain:scorecard:start -->
-## SSpec documentization scorecard
-
-Source SHA-256: `5e71f00b727812e3c2e51c0895f21b7ca225ac6ed5cc1b2727e05c728aff94d8`  
-Analyzer: `1`; rules: `ssdoc-rules/1`  
-Raw score: **91/100**; effective score: **91/100**; blockers: **0**.
-
-SSpec documentization score: 91/100
-source: test/03_system/app/scv/feature/scv_spec.spl
-mirror: doc/06_spec/03_system/app/scv/feature/scv_spec.md (current)
-findings: 6 blockers: 0
-  narrative=100 structure=90 oracle=100
-  traceability=100 evidence=70 coverage=100 maintainability=70
-  cache=not-used suppressed=0
-  lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
-doc/06_spec/03_system/app/scv/feature/scv_spec.md:1:1: advice SSDOC-MNT-005 [maintainability] (-10): generated manual lacks verification or troubleshooting guidance
-  why: Operators need recovery and evidence interpretation guidance.
-  improve: Author verification and recovery facts in SSpec and regenerate.
-doc/06_spec/03_system/app/scv/feature/scv_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: purpose, audience, scope, assumptions/preconditions, primary workflow, unsupported/limitations, recovery/troubleshooting
-  why: A test dump is not a complete professional specification manual.
-  improve: Author the missing facts in SSpec and regenerate through canonical SPipe docgen.
-test/03_system/app/scv/feature/scv_spec.spl:35:1: warning SSDOC-BEH-001 [structure] (-10): scenario 'detects same-size byte edits by content identity' has no visible step flow
-  why: Ordered visible actions make the manual operable.
-  improve: Add ordered step("...") calls for meaningful actions.
-test/03_system/app/scv/feature/scv_spec.spl:51:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'creates private savepoints through auto-snapshot and watch' has no retained capture or evidence
-  why: Professional manuals need retained observable evidence.
-  improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-test/03_system/app/scv/feature/scv_spec.spl:60:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'snapshots invalid source before publication gates pass' has no retained capture or evidence
-  why: Professional manuals need retained observable evidence.
-  improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-test/03_system/app/scv/feature/scv_spec.spl:69:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'keeps policy diff formatting-aware and detects exact renames' has no retained capture or evidence
-  why: Professional manuals need retained observable evidence.
-  improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-<!-- sspec-maintain:scorecard:end -->

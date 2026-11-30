@@ -1,0 +1,304 @@
+# Strict MDSOC+ Managed-Scope Coverage & EADR Rules (M1, ARCH-01..ARCH-04)
+#
+# Architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md §15
+# Distinguishes NoViolation from ExtractorMissing, UnknownEndpoint, and EmptySelector.
+# Enforces non-empty selectors, indirect/domain/SFFI/AOP edges, exception expiry,
+# baseline ratchets, and P0/P2 priority architectural boundary rules.
+
+use compiler.mdsoc.layer_checker.{LayerChecker}
+
+enum CoverageStatus:
+    NoViolation
+    ViolationsFound
+    ExtractorMissing
+    UnknownEndpoint
+    EmptySelector
+
+impl CoverageStatus:
+    fn name() -> text:
+        match self:
+            case CoverageStatus.NoViolation: "no_violation"
+            case CoverageStatus.ViolationsFound: "violations_found"
+            case CoverageStatus.ExtractorMissing: "extractor_missing"
+            case CoverageStatus.UnknownEndpoint: "unknown_endpoint"
+            case CoverageStatus.EmptySelector: "empty_selector"
+
+    fn is_green() -> bool:
+        match self:
+            case CoverageStatus.NoViolation: true
+            case _: false
+
+enum EdgeOrigin:
+    DirectImport
+    DomainGenerated
+    CapturedExpr
+    MacroExpansion
+    SffiForeign
+    AopWeave
+    DynamicManifest
+
+impl EdgeOrigin:
+    fn name() -> text:
+        match self:
+            case EdgeOrigin.DirectImport: "direct_import"
+            case EdgeOrigin.DomainGenerated: "domain_generated"
+            case EdgeOrigin.CapturedExpr: "captured_expr"
+            case EdgeOrigin.MacroExpansion: "macro_expansion"
+            case EdgeOrigin.SffiForeign: "sffi_foreign"
+            case EdgeOrigin.AopWeave: "aop_weave"
+            case EdgeOrigin.DynamicManifest: "dynamic_manifest"
+
+struct StrictDependencyEdge:
+    from_module: text
+    to_module: text
+    origin: EdgeOrigin
+    extractor_reported: bool
+
+struct EadrException:
+    exception_id: text
+    rule_id: text
+    from_prefix: text
+    to_prefix: text
+    owner: text
+    reason: text
+    expires_epoch: i64
+
+struct EadrRecord:
+    adr_id: text
+    scope: text
+    decision: text
+    rules: [text]
+    review_on: [text]
+    fingerprint: text
+
+struct StrictManagedScopePolicy:
+    scope_name: text
+    allow_optional_empty_selector: bool
+    baseline_violation_count: i64
+    current_epoch: i64
+    exceptions: [EadrException]
+
+struct StrictViolation:
+    rule_id: text
+    from_module: text
+    to_module: text
+    origin: EdgeOrigin
+    reason: text
+
+struct StrictCoverageReport:
+    status: CoverageStatus
+    checked_edges: i64
+    unknown_endpoints: [text]
+    missing_extractors: [text]
+    expired_exceptions: [text]
+    violations: [StrictViolation]
+    baseline_expanded: bool
+
+fn _starts_with_any(s: text, prefixes: [text]) -> bool:
+    for p in prefixes:
+        if s.starts_with(p):
+            return true
+    false
+
+fn _is_concrete_provider_module(mod_path: text) -> bool:
+    (mod_path.starts_with("plugins.backend_") or
+     mod_path.starts_with("src.plugins.backend_") or
+     mod_path.contains(".backend.cuda") or
+     mod_path.contains(".backend.llvm") or
+     mod_path.contains(".backend.tla") or
+     mod_path.contains(".backend.lean"))
+
+fn _has_active_exception(
+    policy: StrictManagedScopePolicy,
+    rule_id: text,
+    from_mod: text,
+    to_mod: text,
+    expired_out: [text]
+) -> bool:
+    for exc in policy.exceptions:
+        if exc.rule_id == rule_id and from_mod.starts_with(exc.from_prefix) and to_mod.starts_with(exc.to_prefix):
+            if exc.expires_epoch > 0 and policy.current_epoch > exc.expires_epoch:
+                expired_out.push(exc.exception_id + ":" + exc.rule_id)
+                return false
+            return true
+    false
+
+fn _check_priority_rule(
+    edge: StrictDependencyEdge,
+    policy: StrictManagedScopePolicy,
+    expired_out: [text]
+) -> StrictViolation?:
+    val f = edge.from_module
+    val t = edge.to_module
+
+    # ARCH-BE-001: Frontend must never import concrete verifier/GPU/compiler provider backends.
+    if (f.starts_with("compiler.10.frontend") or f.starts_with("src.compiler.10.frontend")) and _is_concrete_provider_module(t):
+        if not _has_active_exception(policy, "ARCH-BE-001", f, t, expired_out):
+            return Some(StrictViolation(
+                rule_id: "ARCH-BE-001",
+                from_module: f,
+                to_module: t,
+                origin: edge.origin,
+                reason: "frontend imports concrete provider backend"
+            ))
+
+    # ARCH-BE-002: Concrete backend must not import another concrete backend directly.
+    if _is_concrete_provider_module(f) and _is_concrete_provider_module(t) and f != t:
+        if not _has_active_exception(policy, "ARCH-BE-002", f, t, expired_out):
+            return Some(StrictViolation(
+                rule_id: "ARCH-BE-002",
+                from_module: f,
+                to_module: t,
+                origin: edge.origin,
+                reason: "concrete backend imports another concrete backend"
+            ))
+
+    # ARCH-OS-001: Compiler/bootstrap closure must not pull src/os (prevents P0 bootstrap_main_closure_pulls_src_os_hir_failures).
+    if (f.starts_with("compiler.") or f.starts_with("src.compiler.")) and (t.starts_with("os.") or t.starts_with("src.os.")):
+        if not _has_active_exception(policy, "ARCH-OS-001", f, t, expired_out):
+            return Some(StrictViolation(
+                rule_id: "ARCH-OS-001",
+                from_module: f,
+                to_module: t,
+                origin: edge.origin,
+                reason: "compiler module pulls OS kernel/driver closure"
+            ))
+
+    # ARCH-HAL-001: Direct arch/ imports outside arch/ or HAL/SOSIX boundary (prevents P2 direct_arch_imports_outside_arch).
+    if t.contains(".arch.") and not f.contains(".arch.") and not f.contains(".hal.") and not f.contains(".sosix."):
+        if not _has_active_exception(policy, "ARCH-HAL-001", f, t, expired_out):
+            return Some(StrictViolation(
+                rule_id: "ARCH-HAL-001",
+                from_module: f,
+                to_module: t,
+                origin: edge.origin,
+                reason: "direct arch/ import outside HAL/SOSIX boundary"
+            ))
+
+    None
+
+fn check_strict_managed_scope(
+    checker: LayerChecker,
+    edges: [StrictDependencyEdge],
+    policy: StrictManagedScopePolicy
+) -> StrictCoverageReport:
+    """Evaluate strict MDSOC+ dependencies with zero silent unassigned-endpoint skips."""
+    if edges.is_empty():
+        if policy.allow_optional_empty_selector:
+            return StrictCoverageReport(
+                status: CoverageStatus.NoViolation,
+                checked_edges: 0,
+                unknown_endpoints: [],
+                missing_extractors: [],
+                expired_exceptions: [],
+                violations: [],
+                baseline_expanded: false
+            )
+        return StrictCoverageReport(
+            status: CoverageStatus.EmptySelector,
+            checked_edges: 0,
+            unknown_endpoints: [],
+            missing_extractors: [],
+            expired_exceptions: [],
+            violations: [],
+            baseline_expanded: false
+        )
+
+    var unknown_endpoints: [text] = []
+    var missing_extractors: [text] = []
+    var expired_exceptions: [text] = []
+    var violations: [StrictViolation] = []
+
+    for edge in edges:
+        if not edge.extractor_reported:
+            missing_extractors.push(edge.from_module + " -> " + edge.to_module + " (" + edge.origin.name() + ")")
+
+        val from_layer = checker.get_module_layer(edge.from_module)
+        val to_layer = checker.get_module_layer(edge.to_module)
+        if from_layer.is_none():
+            unknown_endpoints.push(edge.from_module)
+        if to_layer.is_none():
+            unknown_endpoints.push(edge.to_module)
+
+        val prio = _check_priority_rule(edge, policy, expired_exceptions)
+        if prio.?:
+            violations.push(prio!)
+
+        if from_layer.? and to_layer.?:
+            val layer_violation = checker.check_dependency(edge.from_module, edge.to_module)
+            if layer_violation.?:
+                val lv = layer_violation!
+                if not _has_active_exception(policy, "ARCH-LAYER", edge.from_module, edge.to_module, expired_exceptions):
+                    violations.push(StrictViolation(
+                        rule_id: "ARCH-LAYER",
+                        from_module: edge.from_module,
+                        to_module: edge.to_module,
+                        origin: edge.origin,
+                        reason: lv.message
+                    ))
+
+    val baseline_expanded = violations.len() > policy.baseline_violation_count
+
+    var status = CoverageStatus.NoViolation
+    if not missing_extractors.is_empty():
+        status = CoverageStatus.ExtractorMissing
+    elif not unknown_endpoints.is_empty():
+        status = CoverageStatus.UnknownEndpoint
+    elif not violations.is_empty() or not expired_exceptions.is_empty() or baseline_expanded:
+        status = CoverageStatus.ViolationsFound
+
+    StrictCoverageReport(
+        status: status,
+        checked_edges: edges.len(),
+        unknown_endpoints: unknown_endpoints,
+        missing_extractors: missing_extractors,
+        expired_exceptions: expired_exceptions,
+        violations: violations,
+        baseline_expanded: baseline_expanded
+    )
+
+fn check_eadr_drift(before: EadrRecord, after: EadrRecord) -> bool:
+    """Return true when structural fingerprint changed and ADR review is required."""
+    before.adr_id == after.adr_id and before.fingerprint != after.fingerprint
+
+# @allow(primitive_api) baseline ratchet DTO carries raw frozen and observed violation counts
+pub struct BaselineRatchetRequest:
+    gate_name: text
+    frozen_baseline: i64
+    observed_count: i64
+    source_scope: text
+
+pub fn check_baseline_ratchet(req: BaselineRatchetRequest) -> StrictCoverageReport:
+    """Enforce ARCH-04 baseline ratchet: reject negative baselines or observed counts exceeding frozen baseline."""
+    if req.frozen_baseline >= 0 and req.observed_count <= req.frozen_baseline:
+        return StrictCoverageReport(
+            status: CoverageStatus.NoViolation,
+            checked_edges: 0,
+            unknown_endpoints: [],
+            missing_extractors: [],
+            expired_exceptions: [],
+            violations: [],
+            baseline_expanded: false
+        )
+
+    val reason = if req.frozen_baseline < 0:
+        "ratchet gate '" + req.gate_name + "' has invalid negative frozen baseline ({req.frozen_baseline}) vs observed ({req.observed_count})"
+    else:
+        "ratchet gate '" + req.gate_name + "' observed count ({req.observed_count}) exceeds frozen baseline ({req.frozen_baseline})"
+
+    val violation = StrictViolation(
+        rule_id: "ARCH-RATCHET-001",
+        from_module: req.source_scope,
+        to_module: req.gate_name,
+        origin: EdgeOrigin.DirectImport,
+        reason: reason
+    )
+    StrictCoverageReport(
+        status: CoverageStatus.ViolationsFound,
+        checked_edges: 0,
+        unknown_endpoints: [],
+        missing_extractors: [],
+        expired_exceptions: [],
+        violations: [violation],
+        baseline_expanded: true
+    )

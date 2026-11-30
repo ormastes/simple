@@ -15,6 +15,7 @@ set -eu
 #
 # Usage:
 #   sh scripts/check/check-sspec-count-truthful.shs <spec.spl> [<spec.spl> ...]
+#   sh scripts/check/check-sspec-count-truthful.shs --self-check
 #   SIMPLE_BIN=/path/to/simple sh scripts/check/check-sspec-count-truthful.shs <spec.spl>
 #
 # Env knobs:
@@ -27,6 +28,36 @@ ROOT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
 
 BIN="${SIMPLE_BIN:-$ROOT_DIR/bin/simple}"
 CLEAN="${SSPEC_CLEAN:-1}"
+
+if [ "${1:-}" = --self-check ]; then
+  fixture=$(mktemp -d "${TMPDIR:-/tmp}/sspec-count-summary.XXXXXX")
+  trap 'rm -rf "$fixture"' EXIT INT TERM
+  printf '%s\n' '    it "shell fixture"' > "$fixture/case.spl"
+  cat > "$fixture/runner" <<'EOF'
+#!/bin/sh
+if [ "$1" = --version ]; then echo 'shell fixture version'; exit 0; fi
+printf '%s\n' 'example stdout: Results: 1 total, 1 passed, 0 failed'
+printf 'Results: 1 total, 1 passed, 0 failed\n%s\r\n' "$SSPEC_FIXTURE_SUMMARY"
+EOF
+  chmod +x "$fixture/runner"
+  for summary in 'Results: 0 total, 0 passed, 0 failed' \
+      'Results: 1 total, 0 passed, 1 failed' \
+      'Results: 1 total, 1 passed, 0 failed, 1 blocked' \
+      'Results: incomplete' 'Results: 1 total, 1 passed, 0 failed'; do
+    status=0
+    SIMPLE_BIN="$fixture/runner" SSPEC_FIXTURE_SUMMARY="$summary" \
+      sh "$0" "$fixture/case.spl" > "$fixture/log" 2>&1 || status=$?
+    expected=1
+    [ "$summary" != 'Results: 1 total, 1 passed, 0 failed' ] || expected=0
+    if [ "$status" -ne "$expected" ]; then
+      cat "$fixture/log" >&2
+      echo "SSpec count summary self-check: unexpected exit $status for $summary" >&2
+      exit 1
+    fi
+  done
+  echo 'SSpec count summary self-check: PASS'
+  exit 0
+fi
 
 if [ "$#" -eq 0 ]; then
   echo "usage: $0 <spec.spl> [<spec.spl> ...]" >&2
@@ -64,13 +95,18 @@ for spec in "$@"; do
     continue
   fi
 
-  # Reported total from the SSpec summary block ("Results: N total, ...").
-  reported=$(printf '%s\n' "$out" \
-    | sed -n 's/.*Results:[[:space:]]*\([0-9][0-9]*\)[[:space:]]*total.*/\1/p' \
-    | sed -n '1p')
+  # The runner's final line beginning with Results: is authoritative.
+  summary=$(printf '%s\n' "$out" | awk '/^Results:/ { last=$0 } END { sub(/\r$/, "", last); print last }')
+  reported=$(printf '%s\n' "$summary" | sed -n 's/^Results: \([0-9][0-9]*\) total, .*/\1/p')
 
   if [ -z "${reported:-}" ]; then
-    echo "FAIL     $spec — declared=$declared reported=<no Results: summary> (runner produced no verdict)"
+    echo "FAIL     $spec — declared=$declared reported=<missing or malformed final Results: summary>"
+    rc=1
+    continue
+  fi
+
+  if [ "$summary" != "Results: $reported total, $reported passed, 0 failed" ]; then
+    echo "FAIL     $spec — final Results: summary does not report every counted example passing"
     rc=1
     continue
   fi

@@ -1,0 +1,256 @@
+"""
+## Purpose and audience
+Executable specification of the optional deep analyzer hook in
+`src/compiler/35.semantics/perf/deep_analyzer_hook_v1.spl`. The T3 tier may
+refine a function's cost summary through a plugin, but a normal compile and a
+bootstrap run must pay nothing for it: no plugin means no allocation and no
+solver step. A cancelled or over-budget analysis keeps a conservative bound and
+marks it cancelled, a plugin whose versions or configuration do not match the
+summary downgrades it to unknown, and a plugin never writes source and never
+grants a verified-safe fix. Audience: owners of
+`src/compiler/35.semantics/perf/` and of the plugin packaging.
+
+## Operator workflow
+Run `<seed> test test/01_unit/compiler/semantics/perf_deep_analyzer_hook_spec.spl`.
+Scenarios summarize a small model with an unproved two-pointer scan, then hand
+that summary to the hook with one request field changed at a time.
+
+## Compatibility and limitations
+The difference-constraint solver here only proves one pattern: a monotone
+two-pointer scan whose invariant the structural summarizer left unproved.
+Static and dynamic plugin packaging must produce the same semantic summary when
+versions and configuration match.
+
+## Verification guidance and troubleshooting
+An outcome with plugin allocations on a request that should be free means the
+no-plugin or wrong-tier guard moved. A refined summary that differs between
+packagings means the semantic equality check no longer ignores packaging.
+"""
+# Lifecycle: doc/02_requirements/feature/simple_compiler_performance_memory_efficiency.md ;
+# doc/03_plan/compiler/performance_analysis_and_collection_refactoring_2026-11-18.md ;
+# doc/04_architecture/compiler/perf/simple_optimization_plugin.md ;
+# doc/01_research/compiler/collection_planner/collection_plan_ir_2026-07-31.md ;
+# doc/05_design/compiler/hardening/critical_completeness_design_2026-08-21.md
+# @manual_section: perf-deep-analyzer-hook
+
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.semantics.perf.perf_analysis_contracts_v1.{
+    SizeMeasureKind, CostExprV1, SizeParameterV1, AnalysisResultStatus,
+    PerfAnalysisTier, BoundRelation, BoundRegime, FunctionCostSummaryV1
+}
+use compiler.semantics.perf.cost_summary_v1.{
+    PerfLoopShapeV1, PerfBodyNodeV1, PerfFunctionModelV1,
+    default_perf_summarizer_config_v1, summarize_function_model_v1
+}
+use compiler.semantics.perf.deep_analyzer_hook_v1.{
+    DeepPluginPackagingKindV1, DeepSolverKindV1, DeepAnalyzerPluginV1,
+    DeepAnalyzerRequestV1, DeepAnalyzerOutcomeV1,
+    default_deep_analyzer_hook_v1, summaries_semantically_equal_v1,
+    run_optional_deep_analysis_v1
+}
+
+fn dh_span(line: i64) -> Span:
+    Span.new(line * 10, line * 10 + 8, line, 1)
+
+fn dh_n(name: text) -> CostExprV1:
+    CostExprV1.Size(name, SizeMeasureKind.Length)
+
+fn dh_summary(body: PerfBodyNodeV1, params: [text]) -> FunctionCostSummaryV1:
+    var sps: [SizeParameterV1] = []
+    for p in params:
+        sps.push(SizeParameterV1(param_name: p, measure: SizeMeasureKind.Length, canonical_var: ""))
+    val model = PerfFunctionModelV1(
+        function_id: "scan", function_symbol_id: 5, file: "src/scan.spl", primary_span: dh_span(1),
+        semantic_revision: "rev-1", size_parameters: sps, size_relations: [],
+        callback_cost_parameters: [], effects_summary_id: "fx", output_cardinality: CostExprV1.Const(1), body: body
+    )
+    summarize_function_model_v1(model, {}, default_perf_summarizer_config_v1()).summary
+
+fn dh_loose() -> FunctionCostSummaryV1:
+    dh_summary(PerfBodyNodeV1.LoopRegion(PerfLoopShapeV1.MonotoneTwoPointer(dh_n("n"), dh_n("m"), false), PerfBodyNodeV1.StepWork(CostExprV1.Const(1), "step", dh_span(2)), dh_span(2)), ["n", "m"])
+
+fn dh_plain() -> FunctionCostSummaryV1:
+    dh_summary(PerfBodyNodeV1.StepWork(CostExprV1.Const(1), "step", dh_span(2)), [])
+
+fn dh_plugin(kind: DeepSolverKindV1) -> DeepAnalyzerPluginV1:
+    DeepAnalyzerPluginV1(
+        plugin_id: "deep-1", packaging: DeepPluginPackagingKindV1.StaticLinked,
+        analyzer_version: "perf-analyzer-1.0.0", model_version: "perf-model-v1",
+        supported_config_fingerprint: "cfg-default-v1", implementation_identity: "impl-1", solver_kind: kind
+    )
+
+fn dh_request(base: FunctionCostSummaryV1) -> DeepAnalyzerRequestV1:
+    DeepAnalyzerRequestV1(
+        function_id: "scan", semantic_revision: "rev-1", file: "src/scan.spl", primary_span: dh_span(1),
+        tier: PerfAnalysisTier.T3DeepOptional, base_summary: base, budget_ms: 50, max_solver_steps: 16,
+        cancelled: false, configuration_fingerprint: "cfg-default-v1"
+    )
+
+fn dh_work(s: FunctionCostSummaryV1) -> text:
+    s.resource_bounds[0].rendered_expression
+
+fn dh_free(out: DeepAnalyzerOutcomeV1) -> bool:
+    (not out.invoked_plugin) and out.plugin_allocations == 0 and out.solver_steps_used == 0 and out.source_writes_performed == 0 and out.verified_safe_fixes_granted == 0 and (not out.coverage_finding.?)
+
+describe "optional deep analysis: free paths":
+    it "costs nothing without a plugin or below the deep tier":
+        # @req REQ-016 REQ-019
+        # @capture(statistics): outcome counters for each free path
+        step("Run with no plugin, then with a plugin at the compositional tier")
+        expect(default_deep_analyzer_hook_v1().?).to_equal(false)  # oracle: the default hook is no plugin at all
+        val base = dh_loose()
+        val no_plugin = run_optional_deep_analysis_v1(default_deep_analyzer_hook_v1(), dh_request(base))
+        expect(dh_free(no_plugin)).to_equal(true)  # oracle: no plugin means no invocation, no allocation, no solver step and no finding
+        expect(no_plugin.status).to_equal(AnalysisResultStatus.Complete)  # oracle: the unrefined outcome is complete
+        expect(dh_work(no_plugin.summary)).to_equal(dh_work(base))  # oracle: the summary is returned untouched
+        var wrong_tier = dh_request(base)
+        wrong_tier.tier = PerfAnalysisTier.T2Compositional
+        val skipped = run_optional_deep_analysis_v1(Some(dh_plugin(DeepSolverKindV1.DifferenceConstraintLoopBound)), wrong_tier)
+        expect(dh_free(skipped)).to_equal(true)  # oracle: a plugin is never consulted below the deep tier
+        expect(skipped.summary.implementation_digest).to_equal(base.implementation_digest)  # oracle: the summary is returned untouched
+        var empirical = dh_request(base)
+        empirical.tier = PerfAnalysisTier.T4Empirical
+        expect(dh_free(run_optional_deep_analysis_v1(Some(dh_plugin(DeepSolverKindV1.RecurrenceBound)), empirical))).to_equal(true)  # oracle: only the exact deep tier invokes the plugin, the empirical tier does not
+
+describe "optional deep analysis: cancellation":
+    it "keeps a conservative cancelled bound when cancelled or out of budget":
+        # @req REQ-016 REQ-019
+        # @capture(statistics): status, bound status and finding per exhaustion cause
+        step("Cancel, then exhaust the time budget, the step budget, and the plugin's per-step cost")
+        val base = dh_loose()
+        val plugin = Some(dh_plugin(DeepSolverKindV1.DifferenceConstraintLoopBound))
+        var cancelled = dh_request(base)
+        cancelled.cancelled = true
+        var no_time = dh_request(base)
+        no_time.budget_ms = 0
+        var no_steps = dh_request(base)
+        no_steps.max_solver_steps = 0
+        var slow_plugin = dh_plugin(DeepSolverKindV1.DifferenceConstraintLoopBound)
+        slow_plugin.simulated_step_cost_ms = 51
+        val causes: [(DeepAnalyzerRequestV1, Option<DeepAnalyzerPluginV1>)] = [
+            (cancelled, plugin), (no_time, plugin), (no_steps, plugin), (dh_request(base), Some(slow_plugin))
+        ]
+        for pair in causes:
+            val out = run_optional_deep_analysis_v1(pair.1, pair.0)
+            expect(out.status).to_equal(AnalysisResultStatus.Cancelled)  # oracle: every exhaustion cause cancels
+            expect(out.invoked_plugin).to_equal(true)  # oracle: the plugin was reached before it gave up
+            expect(out.plugin_allocations + out.solver_steps_used + out.source_writes_performed + out.verified_safe_fixes_granted).to_equal(0)  # oracle: a cancelled run does no work and grants nothing
+            expect(out.summary.resource_bounds[0].status).to_equal(AnalysisResultStatus.Cancelled)  # oracle: every bound is marked cancelled
+            expect(out.summary.resource_bounds[0].relation).to_equal(BoundRelation.UpperBound)  # oracle: a cancelled bound is only an upper bound
+            expect(dh_work(out.summary)).to_equal(dh_work(base))  # oracle: the conservative expression is kept
+            expect(out.coverage_finding.unwrap().stable_occurrence_id).to_equal("scan:PERF-ANALYSIS-001:deep_cancelled")  # oracle: the cancellation is reported
+            expect(out.coverage_finding.unwrap().tier).to_equal(PerfAnalysisTier.T3DeepOptional)  # oracle: at the deep tier
+            expect(out.summary.implementation_digest).to_not_equal(base.implementation_digest)  # oracle: the cancelled summary has its own digest
+        step("Run exactly at the limits")
+        var at_limit = dh_request(base)
+        at_limit.budget_ms = 1
+        at_limit.max_solver_steps = 1
+        expect(run_optional_deep_analysis_v1(plugin, at_limit).status).to_equal(AnalysisResultStatus.Complete)  # oracle: a plugin step cost equal to the budget still fits
+
+describe "optional deep analysis: version and configuration":
+    it "downgrades to unknown when the plugin does not match the summary":
+        # @req REQ-019
+        # @capture(statistics): bound and finding per mismatching field
+        step("Mismatch the plugin's model version, analyzer version, and supported configuration")
+        val base = dh_loose()
+        var old_model = dh_plugin(DeepSolverKindV1.DifferenceConstraintLoopBound)
+        old_model.model_version = "perf-model-v0"
+        var old_analyzer = dh_plugin(DeepSolverKindV1.DifferenceConstraintLoopBound)
+        old_analyzer.analyzer_version = "perf-analyzer-0.9"
+        var other_config = dh_plugin(DeepSolverKindV1.DifferenceConstraintLoopBound)
+        other_config.supported_config_fingerprint = "cfg-other"
+        for plugin in [old_model, old_analyzer, other_config]:
+            val out = run_optional_deep_analysis_v1(Some(plugin), dh_request(base))
+            expect(out.status).to_equal(AnalysisResultStatus.Unknown)  # oracle: a mismatched plugin proves nothing
+            expect(dh_work(out.summary)).to_equal("unknown(deep_plugin_version_or_config_mismatch)")  # oracle: the work bound is replaced by an explicit unknown
+            expect(out.summary.unresolved_terms).to_equal(["deep_plugin_version_or_config_mismatch"])  # oracle: the reason is listed
+            expect(out.summary.resource_bounds.len()).to_equal(1)  # oracle: only the work bound remains
+            expect(out.coverage_finding.unwrap().stable_occurrence_id).to_equal("scan:PERF-ANALYSIS-001:deep_version_mismatch")  # oracle: the downgrade is reported
+            expect(out.plugin_allocations + out.verified_safe_fixes_granted).to_equal(0)  # oracle: nothing was allocated and no fix was granted
+        step("Mismatch the request's configuration fingerprint instead")
+        var request = dh_request(base)
+        request.configuration_fingerprint = "cfg-changed"
+        expect(run_optional_deep_analysis_v1(Some(dh_plugin(DeepSolverKindV1.DifferenceConstraintLoopBound)), request).status).to_equal(AnalysisResultStatus.Unknown)  # oracle: the plugin supports one configuration fingerprint only
+
+describe "optional deep analysis: refinement":
+    it "proves the two-pointer scan linear with the difference-constraint solver":
+        # @req REQ-016 REQ-019
+        # @capture(statistics): refined bound, relation, steps and counters
+        step("Refine a summary whose two-pointer invariant was left unproved")
+        val base = dh_loose()
+        expect(dh_work(base)).to_equal("n*m")  # oracle: the structural summary only knows the product
+        val out = run_optional_deep_analysis_v1(Some(dh_plugin(DeepSolverKindV1.DifferenceConstraintLoopBound)), dh_request(base))
+        expect(out.status).to_equal(AnalysisResultStatus.Complete)  # oracle: the refinement completed
+        expect(dh_work(out.summary)).to_equal("2*n")  # oracle: the proven bound is linear in the first size parameter
+        expect(out.summary.resource_bounds[0].relation).to_equal(BoundRelation.TightBound)  # oracle: the amortized bound is tight
+        expect(out.summary.resource_bounds[0].regime).to_equal(BoundRegime.Amortized)  # oracle: and amortized
+        expect(out.summary.resource_bounds[0].status).to_equal(AnalysisResultStatus.Complete)  # oracle: and complete
+        expect(out.summary.assumptions).to_equal(["monotone_inner_pointer_non_resetting"])  # oracle: the summary now assumes the proven invariant
+        expect(out.plugin_allocations).to_equal(1)  # oracle: one plugin allocation
+        expect(out.solver_steps_used).to_equal(1)  # oracle: one bound was refined
+        expect(out.source_writes_performed).to_equal(0)  # oracle: the plugin never writes source
+        expect(out.verified_safe_fixes_granted).to_equal(0)  # oracle: and never grants a verified-safe fix
+        expect(out.coverage_finding.?).to_equal(false)  # oracle: a clean refinement has no finding
+        expect(out.summary.implementation_digest).to_not_equal(base.implementation_digest)  # oracle: the refined summary is a different summary
+
+    it "leaves summaries alone that the solver cannot improve":
+        # @req REQ-016
+        # @capture(statistics): work text and steps per summary shape
+        step("Run the solver on a summary with no loose invariant")
+        val plain = dh_plain()
+        val untouched = run_optional_deep_analysis_v1(Some(dh_plugin(DeepSolverKindV1.DifferenceConstraintLoopBound)), dh_request(plain))
+        expect(dh_work(untouched.summary)).to_equal("1")  # oracle: nothing to improve, so the bound is kept
+        expect(untouched.solver_steps_used).to_equal(1)  # oracle: a run that refines nothing still counts one step
+        expect(untouched.plugin_allocations).to_equal(1)  # oracle: the plugin did run
+        step("Run the solver on a loose summary that has no size parameters")
+        var no_params = dh_loose()
+        no_params.size_parameters = []
+        val no_size = run_optional_deep_analysis_v1(Some(dh_plugin(DeepSolverKindV1.DifferenceConstraintLoopBound)), dh_request(no_params))
+        expect(dh_work(no_size.summary)).to_equal(dh_work(no_params))  # oracle: with no size to bound by, the solver cannot prove linearity
+        step("Run the recurrence solver on a three-bound summary")
+        val loose = dh_loose()
+        val recurrence = run_optional_deep_analysis_v1(Some(dh_plugin(DeepSolverKindV1.RecurrenceBound)), dh_request(loose))
+        expect(recurrence.solver_steps_used).to_equal(3)  # oracle: it visits each of the three bounds
+        expect(dh_work(recurrence.summary)).to_equal("n*m")  # oracle: this solver proves nothing yet, so the bound is kept
+        step("Run a solver on a summary with no bounds")
+        var empty = plain
+        empty.resource_bounds = []
+        val no_bounds = run_optional_deep_analysis_v1(Some(dh_plugin(DeepSolverKindV1.DifferenceConstraintLoopBound)), dh_request(empty))
+        expect(no_bounds.solver_steps_used).to_equal(1)  # oracle: a run with nothing to visit still reports one step
+        expect(no_bounds.summary.resource_bounds.len()).to_equal(0)  # oracle: no bounds appear from nowhere
+        expect(no_bounds.summary.assumptions).to_equal(plain.assumptions)  # oracle: the assumptions are untouched when there is no first bound
+
+describe "summary semantic equality":
+    it "ignores packaging and compares versions, configuration and the digest":
+        # @req REQ-019 REQ-020
+        # @capture(statistics): equality per differing field
+        step("Compare a summary with a copy, then change one field at a time")
+        val a = dh_loose()
+        val b = dh_loose()
+        expect(summaries_semantically_equal_v1(a, b)).to_equal(true)  # oracle: two summaries of the same model are equal
+        var other_fn = b
+        other_fn.function_id = "other"
+        expect(summaries_semantically_equal_v1(a, other_fn)).to_equal(false)  # oracle: different functions differ
+        var other_rev = b
+        other_rev.semantic_revision = "rev-2"
+        expect(summaries_semantically_equal_v1(a, other_rev)).to_equal(false)  # oracle: different revisions differ
+        var other_analyzer = b
+        other_analyzer.analyzer_version = "perf-analyzer-2.0.0"
+        expect(summaries_semantically_equal_v1(a, other_analyzer)).to_equal(false)  # oracle: different analyzer versions differ
+        var other_model = b
+        other_model.model_version = "perf-model-v2"
+        expect(summaries_semantically_equal_v1(a, other_model)).to_equal(false)  # oracle: different model versions differ
+        var other_config = b
+        other_config.configuration_fingerprint = "cfg-other"
+        expect(summaries_semantically_equal_v1(a, other_config)).to_equal(false)  # oracle: different configurations differ
+        var other_bound = b
+        other_bound.resource_bounds[0].rendered_expression = "n"
+        expect(summaries_semantically_equal_v1(a, other_bound)).to_equal(false)  # oracle: with identical identity fields a different bound still differs through the digest
+        step("Refine the same base with a static and with a dynamic plugin package")
+        var dynamic = dh_plugin(DeepSolverKindV1.DifferenceConstraintLoopBound)
+        dynamic.packaging = DeepPluginPackagingKindV1.DynamicLoaded("libdeep.so", "abi-1")
+        dynamic.implementation_identity = "impl-dynamic"
+        val via_static = run_optional_deep_analysis_v1(Some(dh_plugin(DeepSolverKindV1.DifferenceConstraintLoopBound)), dh_request(a))
+        val via_dynamic = run_optional_deep_analysis_v1(Some(dynamic), dh_request(a))
+        expect(summaries_semantically_equal_v1(via_static.summary, via_dynamic.summary)).to_equal(true)  # oracle: packaging never changes the semantic summary

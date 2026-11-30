@@ -1,0 +1,82 @@
+# Declaration identity projection shared by the host and the VHDL catalog.
+use compiler.hir.hir_types.{HirModule, HirSymbol, SymbolKind}
+use compiler.mir.mir_instruction_graph.{MirModule}
+use compiler.mir.portable_mir_type_codec_v1.{portable_mir_array_v1, portable_mir_int_v1, portable_mir_text_v1}
+use compiler.mir.portable_mir_declarations_codec_v1.{portable_mir_fields_v1}
+use std.common.sdn.value.{SdnValue}
+
+pub enum VhdlCatalogDeclarationKindV1:
+    Type
+    Static
+
+pub struct VhdlCatalogDeclarationV1:
+    kind: VhdlCatalogDeclarationKindV1
+    identity: text
+
+# Symbol IDs belong to their source module. Import aliases retain the original
+# declaration identity so their references can be rebased into the design.
+pub fn vhdl_catalog_project_declarations_v1(modules: Dict<text, MirModule>,
+        hir_modules: Dict<text, HirModule>) -> Dict<text, Dict<i64, VhdlCatalogDeclarationV1>>:
+    var projected: Dict<text, Dict<i64, VhdlCatalogDeclarationV1>> = {}
+    for module_name in modules.keys():
+        if not hir_modules.contains_key(module_name):
+            continue
+        val hir_module = hir_modules[module_name]
+        var declarations: Dict<i64, VhdlCatalogDeclarationV1> = {}
+        for key in hir_module.symbols.symbols.keys():
+            val symbol: HirSymbol = hir_module.symbols.symbols[key]
+            val kind: VhdlCatalogDeclarationKindV1? = match symbol.kind:
+                case SymbolKind.Struct | SymbolKind.Enum: Some(VhdlCatalogDeclarationKindV1.Type)
+                case SymbolKind.Variable: Some(VhdlCatalogDeclarationKindV1.Static)
+                case _: None
+            if val present = kind:
+                val owner = symbol.defining_module ?? module_name
+                declarations[symbol.id.id] = VhdlCatalogDeclarationV1(kind: present,
+                    identity: "{owner}::{symbol.name}")
+        projected[module_name] = declarations
+    projected
+
+
+pub fn vhdl_catalog_declarations_encode_v1(
+        declarations: Dict<text, Dict<i64, VhdlCatalogDeclarationV1>>) -> SdnValue:
+    var modules: [SdnValue] = []
+    for module_name in declarations.keys().sorted():
+        val scope = declarations[module_name]
+        var rows: [SdnValue] = []
+        for raw_id in scope.keys().sorted():
+            val declaration: VhdlCatalogDeclarationV1 = scope[raw_id]
+            val kind = match declaration.kind:
+                case VhdlCatalogDeclarationKindV1.Type: "type"
+                case VhdlCatalogDeclarationKindV1.Static: "static"
+            rows.push(SdnValue.Array([SdnValue.Int(raw_id), SdnValue.String(kind),
+                SdnValue.String(declaration.identity)]))
+        modules.push(SdnValue.Array([SdnValue.String(module_name), SdnValue.Array(rows)]))
+    SdnValue.Array(modules)
+
+pub fn vhdl_catalog_declarations_decode_v1(value: SdnValue) -> Result<Dict<text, Dict<i64, VhdlCatalogDeclarationV1>>, text>:
+    var declarations: Dict<text, Dict<i64, VhdlCatalogDeclarationV1>> = {}
+    val modules = portable_mir_array_v1(value)?
+    for module_row in modules:
+        val fields = portable_mir_fields_v1(module_row, 2, "VHDL declaration module")?
+        val module_name = portable_mir_text_v1(fields[0])?
+        if module_name == "" or declarations.contains_key(module_name):
+            return Err("invalid or duplicate VHDL declaration module name")
+        val rows = portable_mir_array_v1(fields[1])?
+        var scope: Dict<i64, VhdlCatalogDeclarationV1> = {}
+        for row in rows:
+            val row_fields = portable_mir_fields_v1(row, 3, "VHDL declaration")?
+            val raw_id = portable_mir_int_v1(row_fields[0])?
+            if raw_id < 0 or scope.contains_key(raw_id):
+                return Err("invalid or duplicate VHDL declaration symbol ID")
+            val kind_name = portable_mir_text_v1(row_fields[1])?
+            val kind = match kind_name:
+                case "type": VhdlCatalogDeclarationKindV1.Type
+                case "static": VhdlCatalogDeclarationKindV1.Static
+                case _: return Err("unknown VHDL declaration kind")
+            val identity = portable_mir_text_v1(row_fields[2])?
+            val separator = identity.index_of("::")
+            if separator <= 0 or identity.ends_with("::"):
+                return Err("VHDL declaration identity must include its owner and name")
+            scope[raw_id] = VhdlCatalogDeclarationV1(kind: kind, identity: identity)
+        declarations[module_name] = scope
+    Ok(declarations)

@@ -75,9 +75,10 @@ find "$runtime_src" -name '*.rs' -type f -print0 > "$work/runtime_paths" ||
 [ -s "$work/runtime_paths" ] || undetermined "no runtime source files"
 
 # ---------------------------------------------------------------- manifest --
-# Mirror build.rs's parser: first quoted token on each line between the
-# RUNTIME_SYMBOL_NAMES header and the closing "];".
+# Mirror the Rust manifest scanner: ignore line comments before looking for
+# the RUNTIME_SYMBOL_NAMES header, entries, or closing "];".
 awk '
+    /^[[:space:]]*\/\// { next }
     /pub const RUNTIME_SYMBOL_NAMES/ { inlist = 1; next }
     !inlist { next }
     /\];/ { closed = 1; exit }
@@ -96,16 +97,12 @@ awk '
         e = index(rest, "\"")
         if (e == 0) next
         sym = substr(rest, 1, e - 1)
-        if (line ~ /^\/\//) { print "PHANTOM\t" sym; next }
-        print "NAME\t" sym
+        print sym
     }
 ' "$work/list_lines" > "$work/manifest_raw" || undetermined "cannot parse the manifest list"
 
-sort -u "$work/manifest_raw" > "$work/manifest_sorted" || undetermined "cannot sort manifest names"
-awk -F'\t' '$1 == "PHANTOM" { print $2 }' "$work/manifest_sorted" > "$work/phantoms" ||
-    undetermined "cannot extract phantom manifest names"
-awk -F'\t' '$1 == "NAME" { print $2 }' "$work/manifest_sorted" > "$work/manifest_names" ||
-    undetermined "cannot extract manifest names"
+sort -u "$work/manifest_raw" > "$work/manifest_names" || undetermined "cannot sort manifest names"
+
 
 # ----------------------------------------------------------------- emitted --
 # rt_* names appearing as string literals anywhere under codegen. Prefix
@@ -232,23 +229,11 @@ emitted_n=$(line_count "$work/emitted") || undetermined "cannot count emitted sy
 manifest_n=$(line_count "$work/manifest_names") || undetermined "cannot count manifest names"
 defined_n=$(line_count "$work/always_defined") || undetermined "cannot count runtime definitions"
 missing_n=$(line_count "$work/missing") || undetermined "cannot count missing manifest names"
-phantom_n=$(line_count "$work/phantoms") || undetermined "cannot count phantom manifest names"
 
 echo "manifest names:            $manifest_n"
 echo "rt_* literals in codegen:  $emitted_n"
 echo "always-defined rt_*:       $defined_n"
 echo "emitted + always-defined + NOT in manifest: $missing_n"
-
-status=0
-
-if [ "$phantom_n" -gt 0 ]; then
-    echo
-    echo "PHANTOM manifest entries ($phantom_n): a comment inside RUNTIME_SYMBOL_NAMES"
-    echo "contains a quoted string. build.rs takes the first quoted token on EVERY"
-    echo "line in the list, comments included, so these become bogus symbol names."
-    sed 's/^/  /' "$work/phantoms"
-    status=1
-fi
 
 if [ "$missing_n" -gt 0 ]; then
     echo
@@ -257,10 +242,6 @@ if [ "$missing_n" -gt 0 ]; then
     echo "Each of these is emitted by codegen and is always linkable, so each is a"
     echo "silent whole-module de-JIT waiting to happen. Add a line per symbol."
     sed 's/^/  /' "$work/missing"
-    status=1
-fi
-
-if [ "$status" -ne 0 ]; then
     echo
     echo "RESULT: FAIL"
     exit 1

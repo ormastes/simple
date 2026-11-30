@@ -223,6 +223,48 @@ Use `to_equal(true)` -- not `to_be_true()`.
 expect(user.is_valid()).to_equal(true)
 ```
 
+### Panics
+
+`expect_panic(block)` runs the block, catches a `panic(...)` raised anywhere
+below it, and returns the panic message (without the `panic: ` prefix); the
+example then continues. `expect_panic_with(block, fragment)` also requires
+the message to contain `fragment`. Use them for panic-only branches
+(capacity and invariant panics in containers) so those branches get a real
+test and stay in the coverage denominator.
+
+```text
+use std.spec.{expect_panic, expect_panic_with}
+
+it "rejects an unknown algorithm":
+    val base: AdaptiveMap<i64, text> = AdaptiveMap.new()
+    val msg = expect_panic(fn(): AdaptiveMap.attributed(base, "bogus"))
+    expect(msg).to_equal("unknown collection algorithm: bogus")
+    expect_panic_with(fn(): probe(0), "invariant broken")
+```
+
+- A block that completes normally fails the example
+  (`expected the block to panic, but it completed normally`).
+- Only panics are caught. Any other error inside the block, such as an
+  undefined name, still fails the example, so a typo cannot pass as a panic.
+- A caught panic leaks no harness state: later expectations in the same
+  example, `after_each`, later examples and nested groups run normally, and a
+  failure recorded before the panic still fails the example. Side effects the
+  block made before panicking are kept for class instances; a `me` mutation
+  of a value-type (struct) receiver made before the panic is lost, because
+  the panic skips the write-back of the receiver copy.
+- A panic raised while evaluating a call argument (`map.insert(make_key())`)
+  is caught too: panics are matched by their error code (seed `E3017`,
+  `codes::PANIC`) or the `panic_message` field (self-hosted), never by
+  message text, so an error that only says `panic:` is not caught.
+- Not covered: actor, fiber or async-task state after a caught panic. A panic
+  inside an actor or scheduled task is not routed through the boundary.
+- Lanes: the catch is `spec_catch_panic`, intercepted by the seed interpreter
+  (`interpreter_call/bdd.rs`) and the self-hosted HIR interpreter
+  (`interpreter_calls.spl`). A natively compiled spec has no catch boundary:
+  the panic still exits the process, which fails the run instead of passing
+  it. There is no new `rt_*` symbol.
+- Spec: `test/01_unit/lib/std/spec/expect_panic_spec.spl`.
+
 ---
 
 ## Hooks

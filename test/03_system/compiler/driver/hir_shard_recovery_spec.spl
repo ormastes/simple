@@ -8,7 +8,8 @@ use std.spec
 use compiler.driver.driver_hir_recovery.{hir_shard_recovery_can_replace, hir_shard_aggregate_exit}
 use compiler.driver.driver_hir_recovery.{hir_shard_recovery_claim, hir_shard_recovery_terminal, hir_shard_recovery_seal, hir_shard_recovery_progress, hir_shard_recovery_failure_count, hir_shard_recovery_complete, hir_shard_recovery_finished}
 use compiler.driver.driver_hir_recovery.{hir_shard_recovery_inventory, hir_shard_recovery_close_inventory}
-use compiler.driver.driver_hir_recovery.{hir_shard_recovery_unclaimed_count, hir_shard_recovery_replacements_dispatchable}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_unclaimed_count, hir_shard_recovery_replacements_dispatchable,
+    hir_shard_recovery_worker_tail_drained_v1}
 use std.io_runtime.{dir_create_all, dir_exists, dir_list_or_empty, dir_list_optional, file_read, file_write, file_exists, getpid, process_spawn_async, time_now_monotonic_ms}
 use std.nogc_sync_mut.io.process_ops.{process_wait}
 use std.common.crypto.sha256.{sha256_text}
@@ -39,6 +40,21 @@ fn only_recovery_terminal(queue: text) -> text:
     record
 
 describe "HIR shard bounded recovery decisions":
+    it "stops the pending worker tail after a successful reap drains the ledger":
+        step("Leave an unclaimed row until a worker completes it")
+        val queue = recovery_fixture("idle-worker-tail")
+        expect(hir_shard_recovery_worker_tail_drained_v1(queue, 0, 1, 1)).to_equal(false)
+        expect(hir_shard_recovery_inventory(queue, "closure-tail", ["main.spl"])).to_equal(true)
+        expect(hir_shard_recovery_worker_tail_drained_v1(queue, 0, 1, 1)).to_equal(false)
+        expect(hir_shard_recovery_claim(queue, "worker-0", "main.spl", "main-key")).to_equal(1)
+        expect(hir_shard_recovery_terminal(queue, "worker-0", "main.spl", "PASS", true)).to_equal(true)
+        expect(hir_shard_recovery_complete(queue, "worker-0")).to_equal(true)
+        expect(hir_shard_recovery_worker_tail_drained_v1(queue, 1, 1, 1)).to_equal(false)
+        expect(hir_shard_recovery_worker_tail_drained_v1(queue, 0, 0, 1)).to_equal(false)
+        expect(hir_shard_recovery_worker_tail_drained_v1(queue, 0, 1, 0)).to_equal(false)
+        expect(hir_shard_recovery_worker_tail_drained_v1(queue, 0, 1, 1)).to_equal(true)
+        expect(hir_shard_recovery_close_inventory(queue, false)).to_equal(0)
+
     describe "explicit HIR parallelism ledger invariants":
         # These are real ledger interleavings, not simultaneous process tests.
         it "keeps twenty owners distinct and permits one cache terminal per module":

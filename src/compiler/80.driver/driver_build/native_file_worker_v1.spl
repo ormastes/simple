@@ -573,13 +573,64 @@ pub fn native_file_unit_tldr_route_error_v1(worker_unit: bool, tldr_enabled: boo
         return "FILE-UNIT-E-NO-TLDR-ROOT: unit child has no frontend/TLDR root; refusing whole-closure fallback"
     ""
 
-# Runs one compile unit for `hir_owner` (HIR ledger claims) / `mir_owner` (MIR
-# ledger claims) and returns its normalized exit code (< 0 = crash/no
-# process). The worker loop is written once against this; the invoker decides
-# where the unit runs (child process today; an in-process fiber once the
-# parser state is per-context).
-pub trait NativeFileUnitInvokerV1:
+# One invoker interface (design
+# doc/05_design/compiler/cache/pseudo_immutable_cache_async_build_design.md
+# section 10 / section 19 step S2-1, requirement R05). This is the per-file
+# lane's worker role, not a second trait beside it: the worker loop
+# (native_file_unit_loop_v1) is written once against it and the invoker
+# decides where a unit runs -- a child process (NativeFileUnitProcessInvokerV1,
+# app.cli.native_build_main) or in this process (FiberInvoker,
+# compile_invoker_v1.spl).
+#
+# A unit of work is one per-file compile unit, named by the owners of its HIR
+# and MIR ledger claims. Handles are values: spawn returns one, await_unit and
+# cancel take it and return the next state, so no invoker keeps a table.
+pub struct CompileUnitTaskV1:
+    hir_owner: text
+    mir_owner: text
+
+# Normalized exit code of a unit (< 0 = crash / no process).
+pub struct CompileUnitExitV1:
+    code: i64
+
+pub enum CompileUnitStateV1:
+    Spawned
+    Finished(CompileUnitExitV1)
+    Cancelled
+
+pub struct CompileUnitHandleV1:
+    task: CompileUnitTaskV1
+    state: CompileUnitStateV1
+
+pub trait CompileInvoker:
+    # Runs one compile unit for `hir_owner` (HIR ledger claims) / `mir_owner`
+    # (MIR ledger claims) to its end and returns its normalized exit code.
     fn run_unit(hir_owner: text, mir_owner: text) -> i64
+
+    # Start a unit. The default runs it to its end here (one child process,
+    # waited); an invoker that can defer returns a Spawned handle instead.
+    fn spawn(task: CompileUnitTaskV1) -> CompileUnitHandleV1:
+        CompileUnitHandleV1(task: task, state: CompileUnitStateV1.Finished(
+            CompileUnitExitV1(code: self.run_unit(task.hir_owner, task.mir_owner))))
+
+    # The unit's final state. A unit that was spawned but has not run yet runs
+    # now; a cancelled unit stays cancelled and never runs.
+    fn await_unit(handle: CompileUnitHandleV1) -> CompileUnitStateV1:
+        match handle.state:
+            case CompileUnitStateV1.Spawned:
+                CompileUnitStateV1.Finished(CompileUnitExitV1(
+                    code: self.run_unit(handle.task.hir_owner, handle.task.mir_owner)))
+            case CompileUnitStateV1.Finished(exit): CompileUnitStateV1.Finished(exit)
+            case CompileUnitStateV1.Cancelled: CompileUnitStateV1.Cancelled
+
+    # Abandon a unit that has not run yet. A finished unit keeps its result:
+    # its ledger rows and objects are already published.
+    fn cancel(handle: CompileUnitHandleV1) -> CompileUnitHandleV1:
+        match handle.state:
+            case CompileUnitStateV1.Spawned:
+                CompileUnitHandleV1(task: handle.task, state: CompileUnitStateV1.Cancelled)
+            case CompileUnitStateV1.Finished(_): handle
+            case CompileUnitStateV1.Cancelled: handle
 
 # Pure gate: in the per-file lane (an active file worker) the MIR child is
 # ALWAYS module-scoped to its admitted targets -- no whole-ledger wait, no

@@ -1682,7 +1682,7 @@ impl ExecCore {
     /// The args are made available to the Simple program via `sys_get_args()`.
     pub fn run_file_interpreted_with_args(&self, path: &Path, args: Vec<String>) -> Result<i32, String> {
         use simple_compiler::interpreter::{evaluate_module_owned, set_current_file};
-        use simple_compiler::pipeline::module_loader::load_module_with_imports;
+        use simple_compiler::pipeline::module_loader::load_module_with_imports_deferring_lazy;
         use simple_compiler::set_interpreter_args;
         use std::collections::HashSet;
 
@@ -1700,7 +1700,7 @@ impl ExecCore {
         set_current_file(Some(path.to_path_buf()));
 
         let mut module =
-            load_module_with_imports(path, &mut HashSet::new()).map_err(|e| format!("compile failed: {}", e))?;
+            load_module_with_imports_deferring_lazy(path, &mut HashSet::new()).map_err(|e| format!("compile failed: {}", e))?;
 
         // Drop wrong-arch @cfg(<arch>) fn variants before interpretation (the
         // interpreter's registration is also first-wins by source order).

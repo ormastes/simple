@@ -24,13 +24,14 @@
 #   kind \t entity \t target_path \t consumed_paths(,) \t base_line \t left_line \t right_line
 #   kind: rename_edit | rename_rename | rename_delete
 #
-# TODO(I-04): once lane C's refactoring-relations API lands, consume its
-# accepted rename relations here instead of the raw identity edge log.
+# Wired to consume refactoring_relations.spl (I-04) accepted move/move_rename
+# relations alongside the persistent identity edge log.
 
 use app.io.mod (file_exists, file_read)
-use std.scv.core.{scv_object_path, scv_line_set_contains}
+use std.scv.core.{scv_object_path, scv_chunk_path, scv_line_set_contains}
 use std.scv.store.{scv_commit_tree, scv_commit_parents}
 use std.scv.identity.{scv_identity_rows_path, scv_identity_edges_path, scv_identity_current_path}
+use std.scv.refactoring_relations.{RefactorFileInput, scv_refactor_infer}
 
 fn scv_idm_tree_payload(root: text, commit: text) -> text:
     val tree = scv_commit_tree(root, commit)
@@ -226,32 +227,147 @@ fn scv_identity_map_at_commit(root: text, commit: text) -> text:
         i = i - 1
     map
 
+fn scv_idm_read_chunk_text(root: text, tree_line: text) -> text:
+    val chunk = scv_idm_line_chunk(tree_line)
+    if chunk == "":
+        return ""
+    val path = scv_chunk_path(root, chunk)
+    if not file_exists(path):
+        return ""
+    val content = file_read(path)
+    if content.contains("\u0000"):
+        return ""
+    content
+
+fn scv_idm_ref_rel(sym_ref: text) -> text:
+    val sep = sym_ref.index_of(":")
+    if sep > 0:
+        sym_ref[0:sep]
+    else:
+        ""
+
+# Derive accepted cross-file renames ("old_rel|new_rel\n") via I-04
+# refactoring_relations over paths deleted/added between base and side.
+fn scv_idm_refactor_rename_map(root: text, base_payload: text, side_payload: text) -> text:
+    val base_paths = scv_idm_tree_paths(base_payload)
+    val side_paths = scv_idm_tree_paths(side_payload)
+    var deleted_paths: [text] = []
+    var added_paths: [text] = []
+    for p in base_paths:
+        if not scv_idm_list_has(side_paths, p):
+            deleted_paths.push(p)
+    for p in side_paths:
+        if not scv_idm_list_has(base_paths, p):
+            added_paths.push(p)
+    if deleted_paths.len() == 0 or added_paths.len() == 0:
+        return ""
+    var inputs: [RefactorFileInput] = []
+    for p in deleted_paths:
+        val old_text = scv_idm_read_chunk_text(root, scv_idm_tree_line(base_payload, p))
+        if old_text != "":
+            inputs.push(RefactorFileInput(rel: p, old_text: old_text, new_text: ""))
+    for p in added_paths:
+        val new_text = scv_idm_read_chunk_text(root, scv_idm_tree_line(side_payload, p))
+        if new_text != "":
+            inputs.push(RefactorFileInput(rel: p, old_text: "", new_text: new_text))
+    if inputs.len() < 2:
+        return ""
+    val rows = scv_refactor_infer(inputs)
+    var raw_pairs: [text] = []
+    for row in rows:
+        val kind = scv_idm_field(row, 0)
+        val status = scv_idm_field(row, 5)
+        if status != "accepted":
+            continue
+        if kind != "move" and kind != "move_rename":
+            continue
+        val from_rel = scv_idm_ref_rel(scv_idm_field(row, 1))
+        val to_rel = scv_idm_ref_rel(scv_idm_field(row, 2))
+        if from_rel == "" or to_rel == "" or from_rel == to_rel:
+            continue
+        if not scv_idm_list_has(deleted_paths, from_rel) or not scv_idm_list_has(added_paths, to_rel):
+            continue
+        val pair = "{from_rel}|{to_rel}"
+        if not scv_idm_list_has(raw_pairs, pair):
+            raw_pairs.push(pair)
+    var map = ""
+    for pair in raw_pairs:
+        val sep = pair.index_of("|")
+        val from_rel = pair[0:sep]
+        val to_rel = pair[sep + 1:]
+        var from_count = 0
+        var to_count = 0
+        for other in raw_pairs:
+            val osep = other.index_of("|")
+            if other[0:osep] == from_rel:
+                from_count = from_count + 1
+            if other[osep + 1:] == to_rel:
+                to_count = to_count + 1
+        if from_count == 1 and to_count == 1:
+            map = map + "{from_rel}|{to_rel}\n"
+    map
+
 # Entity-level groups the path-based merge cannot resolve. Only renames whose
 # other side also changed (or vanished) are claimed; exact-content renames and
 # plain edits stay on the landed chunk/path logic so their strategy labels are
 # untouched.
-fn scv_identity_merge_groups(root: text, base_commit: text, left_commit: text, right_commit: text) -> [text]:
+pub fn scv_identity_merge_groups(root: text, base_commit: text, left_commit: text, right_commit: text) -> [text]:
     var out: [text] = []
     val base_payload = scv_idm_tree_payload(root, base_commit)
     if base_payload == "":
         return out
     val base_map = scv_identity_map_at_commit(root, base_commit)
-    if base_map == "":
-        return out
     val left_map = scv_identity_map_at_commit(root, left_commit)
     val right_map = scv_identity_map_at_commit(root, right_commit)
     val left_payload = scv_idm_tree_payload(root, left_commit)
     val right_payload = scv_idm_tree_payload(root, right_commit)
+    val left_ref_renames = scv_idm_refactor_rename_map(root, base_payload, left_payload)
+    val right_ref_renames = scv_idm_refactor_rename_map(root, base_payload, right_payload)
+    if base_map == "" and left_ref_renames == "" and right_ref_renames == "":
+        return out
+    var seen_base_paths: [text] = []
+    var entries: [text] = []
     for row in base_map.split("\n"):
         if row == "":
             continue
         val parts = row.split("|")
         if parts.len() != 2:
             continue
+        seen_base_paths.push(parts[0])
+        entries.push(row)
+    for rmap in [left_ref_renames, right_ref_renames]:
+        for row in rmap.split("\n"):
+            if row == "":
+                continue
+            val sep = row.index_of("|")
+            if sep <= 0:
+                continue
+            val pb = row[0:sep]
+            if not scv_idm_list_has(seen_base_paths, pb):
+                seen_base_paths.push(pb)
+                entries.push("{pb}|refactor:{pb}")
+    for row in entries:
+        val parts = row.split("|")
+        if parts.len() != 2:
+            continue
         val pb = parts[0]
         val entity = parts[1]
-        val pl = scv_idm_map_path_of(left_map, entity)
-        val pr = scv_idm_map_path_of(right_map, entity)
+        var pl = ""
+        var pr = ""
+        if entity.starts_with("refactor:"):
+            pl = scv_idm_map_get(left_ref_renames, pb)
+            if pl == "" and scv_idm_tree_line(left_payload, pb) != "":
+                pl = pb
+            pr = scv_idm_map_get(right_ref_renames, pb)
+            if pr == "" and scv_idm_tree_line(right_payload, pb) != "":
+                pr = pb
+        else:
+            pl = scv_idm_map_path_of(left_map, entity)
+            if pl == "":
+                pl = scv_idm_map_get(left_ref_renames, pb)
+            pr = scv_idm_map_path_of(right_map, entity)
+            if pr == "":
+                pr = scv_idm_map_get(right_ref_renames, pb)
         val left_renamed = pl != "" and pl != pb
         val right_renamed = pr != "" and pr != pb
         if not left_renamed and not right_renamed:

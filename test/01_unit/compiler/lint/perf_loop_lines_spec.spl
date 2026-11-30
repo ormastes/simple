@@ -1,0 +1,118 @@
+"""
+## Purpose and audience
+Executable specification of `perf_loop_lines`, the shared line reader behind
+the five source-pattern perf rules (COLL013, PERF-LOOKUP-001, PERF-IO-001,
+PERF-RESERVE-001, PERF-ENUM-001), for compiler-tooling maintainers. Scope: the
+projections every rule relies on to avoid false positives - literals and
+comments blanked, function headers recognised, loop scopes closed on dedent,
+and names matched only at a name boundary. Each rule's own spec covers what it
+reports; this one pins the edges those specs cannot reach through a rule.
+## Operator workflow
+Run: `<seed> test test/01_unit/compiler/lint/perf_loop_lines_spec.spl`. Each
+scenario calls the helpers directly on one line of text.
+## Compatibility and limitations
+All offsets are byte offsets. The reader is line-based: a call split across
+lines is not matched, which the rules document as a limit.
+## Verification guidance and troubleshooting
+A failure here usually shows up first as a false positive in one rule (a
+pattern in a string literal, a longer name, a closed loop still counted).
+Fix the helper, then re-run all five rule specs.
+"""
+# Lifecycle: research doc/01_research/local/simple_compiler_linter_performance_memory_bug_detection.md ;
+# requirements doc/02_requirements/feature/simple_compiler_performance_memory_efficiency.md ;
+# plan doc/03_plan/compiler/performance_analysis_and_collection_refactoring_2026-11-18.md ;
+# architecture doc/04_architecture/compiler/00_compiler_architecture.md ;
+# design doc/05_design/compiler/lint_suppression_profile.md
+# @manual_section: perf-loop-lines
+
+use std.spec.*
+use compiler.semantics.lint.perf_loop_lines.{
+    perf_line_indent, perf_line_code, perf_line_is_fn_header, perf_line_opens_loop,
+    perf_pop_closed_loops, perf_ident_before, perf_call_args_at, perf_find,
+    perf_first_segment, perf_ident_end, perf_declared_name, perf_assigned_name,
+    perf_name_starts_at, perf_chain_starts_at, perf_call_sites
+}
+
+describe "perf_loop_lines shared line reader":
+
+    context "Non-code text never matches":
+        it "blanks string bodies, keeps offsets, and drops trailing comments":
+            # @req REQ-010
+            # @capture(statistics): projected line text for literal and comment shapes
+            step("Project lines with double and single quotes, an escaped quote, a comment and an unterminated literal")
+            expect(perf_line_code("a(\"x.sort()\") # c")).to_equal("a(\"" + " ".repeat(8) + "\") ")  # oracle: literal body blanked, comment dropped
+            expect(perf_line_code("s = 'a\\'b' + t")).to_equal("s = '    ' + t")  # oracle: an escaped quote stays inside the literal
+            expect(perf_line_code("x = \"open")).to_equal("x = \"    ")  # oracle: an unterminated literal is blanked to the end
+            expect(perf_line_code("    plain")).to_equal("    plain")  # oracle: a line without literals is unchanged
+            expect(perf_line_code("x = \"a\\")).to_equal("x = \"  ")  # oracle: a trailing backslash inside an open literal is blanked
+            expect(perf_line_indent("    plain")).to_equal(4)  # oracle: four leading spaces
+            expect(perf_line_indent("   ")).to_equal(3)  # oracle: a blank line is all indent
+
+    context "Scope boundaries":
+        it "recognises function headers and loop headers":
+            # @req REQ-010
+            # @capture(statistics): header classification for each header spelling
+            step("Classify each function-header spelling and both loop keywords")
+            expect(perf_line_is_fn_header("pub fn run():")).to_equal(true)  # oracle: a public function
+            expect(perf_line_is_fn_header("  me push(x: i64):")).to_equal(true)  # oracle: a mutable method
+            expect(perf_line_is_fn_header("pub me push(x: i64):")).to_equal(true)  # oracle: a public mutable method
+            expect(perf_line_is_fn_header("static fn new():")).to_equal(true)  # oracle: a static function
+            expect(perf_line_is_fn_header("pub static fn new():")).to_equal(true)  # oracle: a public static function
+            expect(perf_line_is_fn_header("val fn_count = 1")).to_equal(false)  # oracle: a binding is not a header
+            expect(perf_line_opens_loop("  while ok:")).to_equal(true)  # oracle: while opens a loop
+            expect(perf_line_opens_loop("  format(x)")).to_equal(false)  # oracle: a call is not a loop
+
+        it "closes every loop a line dedents out of":
+            # @req REQ-010
+            # @capture(statistics): remaining loop stack after each dedent
+            step("Pop a three-deep loop stack at three indents")
+            expect(perf_pop_closed_loops([0, 4, 8], 12).len()).to_equal(3)  # oracle: deeper line keeps all loops open
+            expect(perf_pop_closed_loops([0, 4, 8], 4).len()).to_equal(1)  # oracle: indent 4 closes the loops at 4 and 8
+            expect(perf_pop_closed_loops([0, 4, 8], 0).len()).to_equal(0)  # oracle: indent 0 closes all of them
+
+    context "Name boundaries":
+        it "reads receiver chains, call arguments and first segments":
+            # @req REQ-010
+            # @capture(statistics): extracted receiver, argument and segment text
+            step("Extract the chain before a method, the arguments of a call, and the chain head")
+            expect(perf_ident_before("x = self.items.sort()", 14)).to_equal("self.items")  # oracle: the whole dotted chain
+            expect(perf_ident_before("..sort()", 2)).to_equal("")  # oracle: leading dots are not a receiver
+            expect(perf_call_args_at("f(a[1], (b))", 1)).to_equal("a[1], (b)")  # oracle: nested brackets stay inside
+            expect(perf_call_args_at("f(a", 1)).to_equal("")  # oracle: an unclosed call yields nothing
+            expect(perf_first_segment("self.items")).to_equal("self")  # oracle: head of a chain
+            expect(perf_first_segment("xs")).to_equal("xs")  # oracle: a bare name is its own head
+
+        it "finds needles by byte offset from a start position":
+            # @req REQ-010
+            # @capture(statistics): offsets returned for found, repeated and missing needles
+            step("Search from a negative start, a later start, and for a missing needle")
+            expect(perf_find("abcabc", "bc", -5)).to_equal(1)  # oracle: a negative start searches from 0
+            expect(perf_find("abcabc", "bc", 2)).to_equal(4)  # oracle: the second occurrence
+            expect(perf_find("abc", "zz", 0)).to_equal(-1)  # oracle: missing needle
+            expect(perf_ident_end("ab_1(x)", 0)).to_equal(4)  # oracle: the identifier ends before the paren
+
+        it "reads declared and reassigned names":
+            # @req REQ-010
+            # @capture(statistics): names returned for binding and comparison lines
+            step("Read val, var and plain reassignment lines, and lines that only compare")
+            expect(perf_declared_name("  var out: [i64] = []")).to_equal("out")  # oracle: a var binding
+            expect(perf_declared_name("  print out")).to_equal("")  # oracle: not a binding
+            expect(perf_assigned_name("  seq = make()")).to_equal("seq")  # oracle: plain reassignment
+            expect(perf_assigned_name("  seq == other")).to_equal("")  # oracle: a comparison is not an assignment
+            expect(perf_assigned_name("  (a) = 1")).to_equal("")  # oracle: no leading name
+
+        it "matches names only at a name boundary":
+            # @req REQ-010
+            # @capture(statistics): boundary verdicts and call offsets
+            step("Check boundaries at offset 0, after a dot and after an identifier byte")
+            expect(perf_ident_end("a9Z_@", 0)).to_equal(4)  # oracle: digits, upper case and underscore continue a name; @ ends it
+            expect(perf_ident_end("x`", 1)).to_equal(1)  # oracle: backtick sits just below the lower-case range
+            expect(perf_ident_end("x{{", 1)).to_equal(1)  # oracle: brace sits just above the lower-case range
+            expect(perf_ident_end("x/", 1)).to_equal(1)  # oracle: slash sits just below the digit range
+            expect(perf_ident_end("x:", 1)).to_equal(1)  # oracle: colon sits just above the digit range
+            expect(perf_ident_end("x[", 1)).to_equal(1)  # oracle: bracket sits just above the upper-case range
+            expect(perf_name_starts_at("d[k]", 0)).to_equal(true)  # oracle: start of line
+            expect(perf_chain_starts_at("d[k]", 0)).to_equal(true)  # oracle: start of line begins a chain
+            expect(perf_chain_starts_at("x.d[k]", 2)).to_equal(false)  # oracle: a field of x is not the receiver d
+            expect(perf_name_starts_at("xd[k]", 1)).to_equal(false)  # oracle: tail of a longer name
+            expect(perf_call_sites("shell(a); io.shell(b); myshell(c)", "shell")).to_equal([0, 13])  # oracle: two calls, the longer name skipped

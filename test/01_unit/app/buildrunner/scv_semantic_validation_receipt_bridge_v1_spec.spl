@@ -1,0 +1,533 @@
+# @req REQ-CSM-006 REQ-SCV-SEMANTIC-VALIDATION-001
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{dir_create_all, dir_remove_all, file_write, file_write_bytes}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use app.io.env_ops.{cwd}
+use app.io.time_ops.{time_now_unix_micros}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.string_core.{text_to_bytes}
+use std.common.build_manager.contracts.{BuildTaskV1, BuildInputV1, builder_task_identity_v1}
+use std.scv.compile_snapshot.{ScvCompileSnapshotV1, scv_compile_snapshot_revision_id_v1}
+use std.scv.compile_source_inventory_core.{CompileSourceInventoryV1,
+    CompileSourceInventoryEntryV1, compile_source_inventory_encode_v1}
+use std.scv.snapshot_v1_adapter.{CompileSnapshotV1Adapter}
+use std.scv.snapshot_v2.{ScvSnapshotV2, ScvFrozenFileV2, scv_snapshot_file_v2,
+    scv_snapshot_freeze_v2}
+use std.scv.source_witness_v1.{scv_snapshot_lookup_v2, scv_snapshot_lookup_domain_v2,
+    scv_snapshot_directory_v2, scv_snapshot_directory_source_witness_v1,
+    scv_verify_source_witnesses_v1}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.cache_contract.canonical_cache_codec_v1.{
+    canonical_compile_snapshot_encode_v1, canonical_compile_snapshot_digest_v1,
+    canonical_source_blob_encode_v1
+}
+use compiler.common.cache_contract.generation_manifest_v1.{
+    GenerationManifestV1, generation_manifest_encode_v1
+}
+use compiler.common.cache_contract.physical_tld_v1.{
+    PhysicalTldHeaderV1, TldPayloadRoleV1, physical_tld_section_table_digest_v1
+}
+use compiler.common.cache_contract.semantic_query_read_manifest_v1.{
+    SemanticCoverageV1, SemanticQueryKeyV1, SemanticQueryReadManifestV1,
+    semantic_query_read_manifest_encode_v1
+}
+use compiler.common.cache_contract.scv_semantic_validation_v1.{
+    ScvSemanticValidationRequestV1, ScvSemanticValidationStatusV1,
+    scv_semantic_validation_v1
+}
+use compiler.common.cache_contract.snapshot_contract_v1.{
+    CacheObjectRefV1, LogicalSourcePathV1, PathSemanticsV1,
+    CompileSnapshotV1, SnapshotSourceEntryV1, SourceEncodingPolicyV1, SourceBlobV1
+}
+use compiler.common.cache_contract.public_summary_v1.{
+    PublicSummaryV1, PublicSummaryTypedReferenceProfileV2,
+    SummaryObjectReferenceV2, SummaryObjectReferenceRoleV2,
+    public_summary_typed_reference_profile_v2
+}
+use compiler.common.cache_contract.three_payload_compile_v2.{
+    ClosureCoverageRootV1, closure_coverage_dimension_v1,
+    three_payload_closure_seal_digest_v2
+}
+use compiler.common.cache_contract.three_payload_execution_v3.{ThreePayloadExecutionLimitsV3}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.cache_artifact.physical_tld_codec_v1.{encode_physical_tld_v1}
+use compiler.frontend.parser.macro_registry.{MacroRegistry}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName, module_surfaces_from_modules}
+use compiler.hir.portable_body_budget.{PortableBodyLedgerV1}
+use compiler.hir.portable_body_profile_types.{PortableBodyLimitsV1}
+use compiler.traits.trait_coherence.{CoherenceChecker}
+use compiler.semantics.aspect_seal.facet_model.{AspectBindingSet}
+use compiler.semantics.aspect_seal.seal.{AspectSealProfile, aspect_seal_check}
+use compiler.semantics.semantic_scope_contribution_v1.{semantic_scope_empty_dependency_enumeration_v1}
+use compiler.semantics.semantic_scope_issuers_v2.*
+use compiler.driver.cache.cas.verified_cas_store.{verified_cas_put_v1}
+use compiler.driver.cache.catalog.cache_catalog_projection.{CacheCatalogProjectionV1}
+use compiler.driver.cache.gc.verified_generation_reachability_v1.*
+use compiler.driver.cache.journal.action_root_journal_v1.{ActionRootJournalV1, ActionRootRecordV1}
+use compiler.driver.cache.summary.summary_store_v1.{SummaryStoreV1, VirtualSourceStoreAdapterV1}
+use compiler.driver.cache.closure.three_payload_closure_packer_v2.{
+    ThreePayloadSnapshotV2, ThreePayloadParentGenerationV2,
+    ThreePayloadModuleClosureV2, ThreePayloadVerifiedObjectsV2,
+    ThreePayloadPackBoundsV2, seal_three_payload_closure_v2
+}
+use compiler.driver.cache.gateway.cache_writer_v1.{cache_writer_semantic_scope_instance_digest_v1}
+use compiler.driver.cache.gateway.cache_gateway_adapter.{CacheGatewayAdapterV1}
+use compiler.driver.cache.gateway.semantic_scope_authority_v1.*
+use compiler.driver.cache.gateway.semantic_scope_live_owner_v2.{SemanticScopeLiveOwnerV2}
+use compiler.driver.cache.gateway.declaration_semantic_issuer_install_boundary_v1.{
+    declaration_semantic_issuer_install_owner_v1,
+    declaration_semantic_issuer_install_live_v1
+}
+use compiler.driver.cache.worker.three_payload_physical_file_broker_v1.{ThreePayloadPhysicalFileSetV1}
+use compiler.driver.cache.gateway.scv_semantic_validation_adapter_v1.{
+    ScvSemanticOwnerContextV1, ScvSemanticValidationAdapterV1
+}
+use compiler.driver.cache.gateway.scv_build_validation_receipt_v1.{
+    ScvBuildValidationReceiptV1, scv_build_validation_receipt_seal_v1
+}
+use compiler.driver.cache.gateway.scv_build_validation_receipt_archive_v1.{
+    scv_build_validation_receipt_archive_v1, scv_build_validation_receipt_read_v1
+}
+use app.buildrunner.scv_admission_v1.{
+    build_runner_scv_bind_v1, build_runner_scv_semantic_validate_and_seal_receipt_v1
+}
+use app.buildrunner.cli.{builder_cli_validate_and_archive_scv_receipt_v1}
+
+fn d(label: text) -> text: sha256_text(label)
+
+fn coverage_roots() -> [ClosureCoverageRootV1]:
+    var values: [ClosureCoverageRootV1] = []
+    for index in 0..9:
+        values.push(ClosureCoverageRootV1(
+            dimension: closure_coverage_dimension_v1(index),
+            root_digest: d("br-cov-{index}"),
+            coverage: SemanticCoverageV1.Complete))
+    values
+
+fn summary_profile(mod_path: text) -> PublicSummaryTypedReferenceProfileV2:
+    val summary = PublicSummaryV1(
+        snapshot_id: d("br-sum-snap"),
+        logical_path: LogicalSourcePathV1(
+            repository_namespace_digest: d("repo-ns"),
+            module_relative_utf8: mod_path,
+            path_semantics: PathSemanticsV1.CaseSensitiveNfc),
+        source_blob_digest: d("br-sum-src"), schema: 1,
+        compiler_owner_digest: d("comp-owner"),
+        grammar_digest: d("grammar"), forward_declarations: [],
+        declarations: [], layouts_abi: [], traits_impls_coherence: [],
+        extensions_reexports: [], aop_selectors: [], macro_signatures: [],
+        body_refs: [], reverse_reference_roots: [],
+        declaration_graph_digest: d("sum-graph"),
+        virtual_text_digest: d("sum-vtext"))
+    public_summary_typed_reference_profile_v2(summary, [
+        SummaryObjectReferenceV2(stable_symbol_id: "src.a.fn",
+            role: SummaryObjectReferenceRoleV2.ReverseNavigation,
+            target: CacheObjectRefV1(kind: "reverse_reference_shard", schema: 1,
+                object_digest: d("sum-rr")),
+            access_policy_digest: d("sum-access"),
+            semantic_profile_digest: d("rules"))]).unwrap()
+
+fn surfaces_for(mod_path: text, source: text) -> ModuleSurfacesByName:
+    var modules = {}
+    modules[mod_path] = parse_full_frontend(source, mod_path, mod_path, Logger(level: 0))
+    module_surfaces_from_modules(modules, [SourceFile(path: mod_path,
+        content: source, module_name: mod_path)]).unwrap()
+
+describe "ScvSemanticValidationAdapterV1 and BuildRunner receipt archival":
+    it "refuses semantic receipt sealing on unauthenticated adapter and seals+archives valid receipts":
+        val tmp = cwd().replace("\\", "/") + "/build/test_tmp/br_scv_archive_{time_now_unix_micros()}"
+        val archive_root = tmp + "/scv-receipts"
+        expect(dir_create_all(archive_root)).to_equal(true)
+
+        val mod_path = "src/a.spl"
+        val src_bytes = text_to_bytes("pub fn ok_unit() -> i64:\n    7\n")
+        val scv_snap = scv_snapshot_freeze_v2("compile-inventory-v1",
+            [scv_snapshot_file_v2(mod_path, src_bytes)], ["src"], 1, 0, "complete",
+            ["editor-overlays", "generated-inputs", "external-inputs", "configuration",
+             "filesystem-event-coverage", "physical-file-modes", "physical-path-aliases"]).unwrap()
+        val witnesses = [
+            scv_snapshot_lookup_domain_v2(scv_snap, mod_path, "compile-inventory-v1").unwrap(),
+            scv_snapshot_directory_source_witness_v1(scv_snapshot_directory_v2(scv_snap, "src").unwrap())
+        ]
+        val task = BuildTaskV1(id: "t_sem_bridge", attempt: 1, phase: "native",
+            producer_digest: d("comp-owner"), source_digest: sha256_u8_hex(src_bytes),
+            toolchain_digest: d("target"), dependencies: [], program: "simple",
+            args: ["compile"], inputs: [BuildInputV1(path: mod_path, digest: sha256_u8_hex(src_bytes))],
+            outputs: ["out/a.o"], cache_key: d("ck"), timeout_ms: 1000,
+            memory_limit_bytes: 4096, links: [], memory_policy: "enforce")
+        val action_digest = builder_task_identity_v1(task)
+
+        val raw_receipt = ScvBuildValidationReceiptV1(
+            requested_snapshot_id: "scv-build-snapshot-v1-sha256-" + d("snap-id"),
+            action_digest: d("action"),
+            read_manifest_digest: d("rm"),
+            semantic_generation_digest: d("sg"),
+            compiler_digest: d("comp-owner"),
+            target_digest: d("target"),
+            runtime_digest: d("runtime"),
+            configuration_digest: d("cfg"),
+            environment_digest: d("env"),
+            provider_lock_digest: d("prov"),
+            receipt_id: "",
+            coverage: "semantic-complete-v1")
+        val sealed = scv_build_validation_receipt_seal_v1(raw_receipt).unwrap()
+        val archived_id = scv_build_validation_receipt_archive_v1(archive_root, sealed).unwrap()
+        expect(archived_id).to_equal(sealed.receipt_id)
+        val read_back = scv_build_validation_receipt_read_v1(archive_root, archived_id, sealed).unwrap()
+        expect(read_back.receipt_id).to_equal(sealed.receipt_id)
+
+        val unauth_adapter = ScvSemanticValidationAdapterV1(
+            owner: SemanticScopeLiveOwnerV2.create(), gateway: nil, context: nil)
+        val cli_refused = builder_cli_validate_and_archive_scv_receipt_v1(
+            tmp,
+            ScvSemanticValidationRequestV1(
+                requested_snapshot: scv_snap, source_witnesses: witnesses,
+                source_receipt: scv_verify_source_witnesses_v1(scv_snap, action_digest, witnesses).unwrap(),
+                source_path: mod_path, source_content_digest: sha256_u8_hex(src_bytes),
+                action_digest: action_digest,
+                recorded_manifest: SemanticQueryReadManifestV1(schema: 1,
+                    consumer: SemanticQueryKeyV1(kind: "obj.emit", stable_entity_id: mod_path,
+                        semantic_profile_digest: d("rules"), parameter_digest: d("p")),
+                    ordered_reads: []),
+                recorded_manifest_digest: d("rm"),
+                semantic_generation_digest: d("sg"),
+                semantic_profile_digest: d("rules"),
+                max_reads: 16, max_bytes: 1000000),
+            unauth_adapter, d("comp-owner"), d("target"), d("runtime"), d("cfg"), d("env"), d("prov"))
+        expect(cli_refused.is_err()).to_equal(true)
+        dir_remove_all(tmp)
+
+    it "verifies CAS, live scope, and domain correspondence, then archives ScvBuildValidationReceiptV1 when host CAS is supported":
+        if host_is_windows_host():
+            # cache_host_authority_v1 is POSIX-only (#[cfg(windows)] windows_unsupported in Rust runtime)
+            return
+        val tmp = cwd().replace("\\", "/") + "/build/test_tmp/br_scv_bridge_{time_now_unix_micros()}"
+        val cas_root = tmp + "/cas"
+        val state_root = tmp + "/state"
+        expect(dir_create_all(cas_root)).to_equal(true)
+        expect(dir_create_all(state_root)).to_equal(true)
+
+        val mod_path = "src/a.spl"
+        val src_text = "pub fn ok_unit() -> i64:\n    7\n"
+        val src_bytes = text_to_bytes(src_text)
+        val src_digest = sha256_u8_hex(src_bytes)
+        val disk_src_path = tmp + "/a.spl"
+        val init_path = tmp + "/init.tld"
+        expect(file_write(disk_src_path, src_text)).to_equal(true)
+
+        val init_header = PhysicalTldHeaderV1(schema: 1, role: TldPayloadRoleV1.PackageInitTld,
+            semantic_record_digest: d("br-init"),
+            section_table_digest: physical_tld_section_table_digest_v1([]),
+            payload_bytes: 0, sections: [])
+        val init_bytes = encode_physical_tld_v1(init_header, []).unwrap()
+        expect(file_write_bytes(init_path, init_bytes)).to_equal(true)
+
+        val lpath = LogicalSourcePathV1(
+            repository_namespace_digest: d("repo-ns"),
+            module_relative_utf8: mod_path,
+            path_semantics: PathSemanticsV1.CaseSensitiveNfc)
+        var sblob_framed = text_to_bytes("simple.source.v1\u0000")
+        for b in src_bytes: sblob_framed.push(b)
+        val sblob = SourceBlobV1(logical_path: lpath, source_bytes: src_bytes,
+            source_digest: sha256_u8_hex(sblob_framed), encoding_policy: SourceEncodingPolicyV1.Utf8Exact,
+            generated_provenance: nil)
+        val sblob_bytes = canonical_source_blob_encode_v1(sblob)
+        val sblob_cas_digest = verified_cas_put_v1(cas_root, "source_blob", sblob_bytes).unwrap()
+
+        val compile_snapshot = CompileSnapshotV1(
+            schema: 1,
+            repository_namespace_digest: d("repo-ns"),
+            path_policy_digest: d("path-pol"),
+            source_entries: [SnapshotSourceEntryV1(logical_path: lpath, source_blob_digest: sblob_cas_digest)],
+            resolution_witnesses: [],
+            negative_candidates: [],
+            directory_generations: [],
+            generated_inputs: [],
+            configuration_digest: d("cfg"),
+            target_layout_digest: d("target"),
+            compiler_owner_digest: d("comp-owner"),
+            runtime_digest: d("runtime"),
+            provider_manifests: [],
+            toolchain_component_digests: [])
+        val snap_bytes = canonical_compile_snapshot_encode_v1(compile_snapshot)
+        val snap_sem_digest = canonical_compile_snapshot_digest_v1(compile_snapshot)
+        val snap_cas_digest = verified_cas_put_v1(cas_root, "compile_snapshot", snap_bytes).unwrap()
+
+        val prepared = seal_three_payload_closure_v2(
+            ThreePayloadSnapshotV2(snapshot_digest: snap_sem_digest,
+                source_digest: src_digest, source_bytes: src_bytes),
+            ThreePayloadParentGenerationV2(generation_digest: d("placeholder"),
+                prior_tld_digest: nil, prior_tld_bytes: nil, prior_tld_header: nil),
+            ThreePayloadModuleClosureV2(module_id: mod_path,
+                init_tld_digest: sha256_u8_hex(init_bytes), init_tld_bytes: init_bytes,
+                init_tld_header: init_header, semantic_refs: [], coverage_roots: coverage_roots()),
+            ThreePayloadVerifiedObjectsV2(compiler_semantics_digest: d("csem"),
+                consumed_inputs_digest: d("cinputs"), verified_semantic_object_digests: []),
+            ThreePayloadPackBoundsV2(max_sections: 8, max_payload_bytes: 8192, max_decode_bytes: 8192)).unwrap()
+        val seal = prepared.seal
+
+        # Precompute expected compiled read manifest digest? Wait: install + execute first to obtain worker_result,
+        # OR encode forward manifest AFTER execute_three_payload_compile_v3 and seal generation_manifest!
+        # Let's start with a base generation_manifest for scope_owner, then build generation_manifest for CAS!
+        val base_manifest = GenerationManifestV1(schema: 1, snapshot_digest: snap_cas_digest,
+            catalog_digest: d("cat"), summary_refs: [], scope_refs: [], rr_shard_refs: [],
+            forward_manifest_refs: [], portable_refs: [], target_refs: [], diagnostic_refs: [])
+        val base_m_bytes = generation_manifest_encode_v1(base_manifest)
+        val base_m_digest = verified_cas_put_v1(cas_root, "generation_manifest", base_m_bytes).unwrap()
+        val root = VerifiedGenerationRootV1(generation: 18, manifest_digest: base_m_digest)
+        val pins = verified_generation_pin_snapshot_v1(28,
+            [VerifiedGenerationPinV1(pin_id: "1", root: root)], []).unwrap()
+        val objects = [
+            VerifiedCasReadObjectV1(identity: VerifiedCasTypedIdentityV1(
+                kind: "generation_manifest", digest: base_m_digest), canonical_bytes: base_m_bytes),
+            VerifiedCasReadObjectV1(identity: VerifiedCasTypedIdentityV1(
+                kind: "compile_snapshot", digest: snap_cas_digest), canonical_bytes: snap_bytes)]
+        val journal = ActionRootJournalV1.empty(18)
+        val jp = journal.prepare(d("act"), "public_summary", d("obj"), base_m_digest).unwrap()
+        journal.accept_durable(jp).unwrap()
+        val jdig = sha256_text(journal.bytes)
+        val durable = VerifiedGenerationDurableBindingV1(generation: 18, sequence: 0,
+            writer_epoch: 28, operation_digest: jp.operation_digest,
+            host_receipt_digest: d("host"), journal_digest: jdig,
+            accepted_journal_bytes: journal.bytes.len(),
+            accepted_journal_prefix_digest: jdig, projection_applied: true,
+            projection_digest: base_manifest.catalog_digest)
+        val closure = verify_generation_closure_v1(root, pins, objects, journal, durable).receipt.unwrap()
+
+        val catalog = CacheCatalogProjectionV1.memory().unwrap()
+        val gateway = CacheGatewayAdapterV1(
+            catalog: catalog,
+            summaries: VirtualSourceStoreAdapterV1.new(SummaryStoreV1.memory().unwrap(), d("sum-store")),
+            cache_root: cas_root,
+            process_instance_nonce: d("proc-nonce"),
+            boot_identity_digest: d("boot-id"),
+            reader_admission_epoch: 28,
+            journal_generation: 18,
+            pinned_manifest_digest: base_m_digest,
+            monotonic_now: 100,
+            next_pin: 0)
+        val pin = gateway.begin_direct_read(60000).unwrap()
+
+        val binding = SemanticScopeWriterBindingV1(
+            writer_instance_digest: cache_writer_semantic_scope_instance_digest_v1(durable, closure),
+            root: root, expected_parent_manifest_digest: base_m_digest,
+            snapshot_semantic_digest: snap_sem_digest,
+            snapshot_cas_object_digest: snap_cas_digest,
+            source_content_digest: src_digest, module_id: mod_path,
+            query_domain_digest: d("qdom"), compiler_owner_digest: d("comp-owner"),
+            grammar_digest: d("grammar"), semantic_rules_digest: d("rules"),
+            verifier_registry_digest: closure.verifier_registry_digest,
+            access_policy_digest: d("access"), cancellation_epoch: 3,
+            attempt_seal: seal, attempt_seal_digest: three_payload_closure_seal_digest_v2(seal),
+            body_use_profile: SemanticScopeBodyUseProfileV1.CallOnly,
+            dependency_enumeration: semantic_scope_empty_dependency_enumeration_v1(),
+            max_contributions: SEMANTIC_SCOPE_REQUIRED_CONTRIBUTIONS_V1,
+            max_body_objects: SEMANTIC_SCOPE_MAX_BODY_OBJECTS_V1,
+            max_dependency_edges: SEMANTIC_SCOPE_MAX_DEPENDENCY_EDGES_V1,
+            max_retained_bytes: SEMANTIC_SCOPE_MAX_RETAINED_BYTES_V1)
+        val summary = SemanticScopePublicSummaryBindingV1(
+            object_digest: d("pub-sum"), profile: summary_profile(mod_path))
+
+        val surfaces = surfaces_for(mod_path, src_text)
+        val surface_universe = [surfaces.surfaces[0].canonical_path]
+        var owner = SemanticScopeLiveOwnerV2.create()
+        val scope = owner.begin_scope_v2(binding, base_manifest, pins, closure, durable,
+            [summary], prepared, pin, surface_universe).unwrap()
+        val ctx = owner.issuer_attempt_context_v2(scope).unwrap()
+        val lease = issue_universe_lease_v2(surfaces, ctx).unwrap()
+        val r0 = issue_leased_declaration_scope_v2(surfaces, lease, ctx).unwrap()
+        val r1 = issue_leased_trait_scope_v2(CoherenceChecker.create(), lease, ctx).unwrap()
+        val r2 = issue_leased_aspect_scope_v2(
+            aspect_seal_check(AspectBindingSet(aspects: [], bindings: []), AspectSealProfile(critical: false)).unwrap(),
+            lease, ctx).unwrap()
+        val r3 = issue_leased_macro_scope_v2(MacroRegistry.default(), lease, ctx).unwrap()
+        val r4 = issue_leased_body_scope_v2([],
+            PortableBodyLedgerV1.create(PortableBodyLimitsV1.standard()).unwrap(),
+            lease, ctx).unwrap()
+        val install_owner = declaration_semantic_issuer_install_owner_v1().unwrap()
+        val _inst = declaration_semantic_issuer_install_live_v1(install_owner, owner, scope,
+            [r0, r1, r2, r3, r4],
+            [r0.handle_v2(), r1.handle_v2(), r2.handle_v2(), r3.handle_v2(), r4.handle_v2()]).unwrap()
+        val grant = owner.seal_scope_v2(scope).unwrap()
+        val files = ThreePayloadPhysicalFileSetV1(
+            source_path: disk_src_path, prior_tld_path: nil, effective_init_tld_path: init_path)
+        val _compiled = owner.execute_three_payload_compile_v3(grant, files,
+            ThreePayloadExecutionLimitsV3(max_read_bytes: 8192, max_decode_bytes: 8192, max_decoded_sections: 8)).unwrap()
+        val worker_handle = owner.result_handle_for_grant_v2(grant).unwrap()
+        val wres = owner.three_payload_worker_result_projection_v2(worker_handle).unwrap()
+
+        val fwd_bytes = semantic_query_read_manifest_encode_v1(wres.query_reads)
+        val fwd_digest = verified_cas_put_v1(cas_root, "forward_manifest", fwd_bytes).unwrap()
+
+        # Re-open a generation_manifest containing fwd_digest in forward_manifest_refs & catalog entry
+        val full_manifest = GenerationManifestV1(schema: 1, snapshot_digest: snap_cas_digest,
+            catalog_digest: d("cat"), summary_refs: [], scope_refs: [], rr_shard_refs: [],
+            forward_manifest_refs: [fwd_digest], portable_refs: [], target_refs: [], diagnostic_refs: [])
+        val full_m_bytes = generation_manifest_encode_v1(full_manifest)
+        val full_m_digest = verified_cas_put_v1(cas_root, "generation_manifest", full_m_bytes).unwrap()
+        val scv_snap = scv_snapshot_freeze_v2("declared-source-files-v2",
+            [scv_snapshot_file_v2(mod_path, src_bytes)], ["src"], 1, 1, "complete", []).unwrap()
+        val witnesses = [scv_snapshot_lookup_v2(scv_snap, mod_path).unwrap()]
+
+        val task = BuildTaskV1(id: "t_sem_1", attempt: 1, phase: "native",
+            producer_digest: d("comp-owner"), source_digest: src_digest,
+            toolchain_digest: d("target"), dependencies: [], program: "simple",
+            args: ["compile"], inputs: [BuildInputV1(path: mod_path, digest: src_digest)],
+            outputs: ["out/a.o"], cache_key: d("ck"), timeout_ms: 1000,
+            memory_limit_bytes: 4096, links: [], memory_policy: "enforce")
+        val action_digest = builder_task_identity_v1(task)
+        catalog.apply(ActionRootRecordV1(sequence: 0, action_digest: action_digest,
+            object_kind: "forward_manifest", object_digest: fwd_digest,
+            manifest_digest: full_m_digest), 18).unwrap()
+
+        val full_gateway = CacheGatewayAdapterV1(
+            catalog: catalog,
+            summaries: VirtualSourceStoreAdapterV1.new(SummaryStoreV1.memory().unwrap(), d("sum-store")),
+            cache_root: cas_root,
+            process_instance_nonce: d("proc-nonce"),
+            boot_identity_digest: d("boot-id"),
+            reader_admission_epoch: 28,
+            journal_generation: 18,
+            pinned_manifest_digest: full_m_digest,
+            monotonic_now: 100,
+            next_pin: 0)
+        val full_pin = full_gateway.begin_direct_read(60000).unwrap()
+        val full_root = VerifiedGenerationRootV1(generation: 18, manifest_digest: full_m_digest)
+        val full_pins = verified_generation_pin_snapshot_v1(28,
+            [VerifiedGenerationPinV1(pin_id: full_pin.pin_id, root: full_root)], []).unwrap()
+        val full_objects = [
+            VerifiedCasReadObjectV1(identity: VerifiedCasTypedIdentityV1(
+                kind: "generation_manifest", digest: full_m_digest), canonical_bytes: full_m_bytes),
+            VerifiedCasReadObjectV1(identity: VerifiedCasTypedIdentityV1(
+                kind: "compile_snapshot", digest: snap_cas_digest), canonical_bytes: snap_bytes)]
+        val full_journal = ActionRootJournalV1.empty(18)
+        val full_jp = full_journal.prepare(action_digest, "forward_manifest", fwd_digest, full_m_digest).unwrap()
+        full_journal.accept_durable(full_jp).unwrap()
+        val full_jdig = sha256_text(full_journal.bytes)
+        val full_durable = VerifiedGenerationDurableBindingV1(generation: 18, sequence: 0,
+            writer_epoch: 28, operation_digest: full_jp.operation_digest,
+            host_receipt_digest: d("host"), journal_digest: full_jdig,
+            accepted_journal_bytes: full_journal.bytes.len(),
+            accepted_journal_prefix_digest: full_jdig, projection_applied: true,
+            projection_digest: full_manifest.catalog_digest)
+        val full_closure = verify_generation_closure_v1(full_root, full_pins, full_objects, full_journal, full_durable).receipt.unwrap()
+
+        val full_binding = SemanticScopeWriterBindingV1(
+            writer_instance_digest: cache_writer_semantic_scope_instance_digest_v1(full_durable, full_closure),
+            root: full_root, expected_parent_manifest_digest: full_m_digest,
+            snapshot_semantic_digest: snap_sem_digest,
+            snapshot_cas_object_digest: snap_cas_digest,
+            source_content_digest: src_digest, module_id: mod_path,
+            query_domain_digest: d("qdom"), compiler_owner_digest: d("comp-owner"),
+            grammar_digest: d("grammar"), semantic_rules_digest: d("rules"),
+            verifier_registry_digest: full_closure.verifier_registry_digest,
+            access_policy_digest: d("access"), cancellation_epoch: 3,
+            attempt_seal: seal, attempt_seal_digest: three_payload_closure_seal_digest_v2(seal),
+            body_use_profile: SemanticScopeBodyUseProfileV1.CallOnly,
+            dependency_enumeration: semantic_scope_empty_dependency_enumeration_v1(),
+            max_contributions: SEMANTIC_SCOPE_REQUIRED_CONTRIBUTIONS_V1,
+            max_body_objects: SEMANTIC_SCOPE_MAX_BODY_OBJECTS_V1,
+            max_dependency_edges: SEMANTIC_SCOPE_MAX_DEPENDENCY_EDGES_V1,
+            max_retained_bytes: SEMANTIC_SCOPE_MAX_RETAINED_BYTES_V1)
+        val full_preflight = writer_semantic_scope_preflight_v1(full_binding, full_manifest,
+            full_pins, full_closure, full_durable, [summary]).unwrap()
+
+        var owner2 = SemanticScopeLiveOwnerV2.create()
+        val scope2 = owner2.begin_scope_v2(full_binding, full_manifest, full_pins, full_closure,
+            full_durable, [summary], prepared, full_pin, surface_universe).unwrap()
+        val ctx2 = owner2.issuer_attempt_context_v2(scope2).unwrap()
+        val lease2 = issue_universe_lease_v2(surfaces, ctx2).unwrap()
+        val s0 = issue_leased_declaration_scope_v2(surfaces, lease2, ctx2).unwrap()
+        val s1 = issue_leased_trait_scope_v2(CoherenceChecker.create(), lease2, ctx2).unwrap()
+        val s2 = issue_leased_aspect_scope_v2(
+            aspect_seal_check(AspectBindingSet(aspects: [], bindings: []), AspectSealProfile(critical: false)).unwrap(),
+            lease2, ctx2).unwrap()
+        val s3 = issue_leased_macro_scope_v2(MacroRegistry.default(), lease2, ctx2).unwrap()
+        val s4 = issue_leased_body_scope_v2([],
+            PortableBodyLedgerV1.create(PortableBodyLimitsV1.standard()).unwrap(),
+            lease2, ctx2).unwrap()
+        val inst2 = declaration_semantic_issuer_install_owner_v1().unwrap()
+        val _i2 = declaration_semantic_issuer_install_live_v1(inst2, owner2, scope2,
+            [s0, s1, s2, s3, s4],
+            [s0.handle_v2(), s1.handle_v2(), s2.handle_v2(), s3.handle_v2(), s4.handle_v2()]).unwrap()
+        val grant2 = owner2.seal_scope_v2(scope2).unwrap()
+        val _comp2 = owner2.execute_three_payload_compile_v3(grant2, files,
+            ThreePayloadExecutionLimitsV3(max_read_bytes: 8192, max_decode_bytes: 8192, max_decoded_sections: 8)).unwrap()
+        val wh2 = owner2.result_handle_for_grant_v2(grant2).unwrap()
+        val wres2 = owner2.three_payload_worker_result_projection_v2(wh2).unwrap()
+        val fwd2_bytes = semantic_query_read_manifest_encode_v1(wres2.query_reads)
+        val fwd2_digest = verified_cas_put_v1(cas_root, "forward_manifest", fwd2_bytes).unwrap()
+        expect(fwd2_digest).to_equal(fwd_digest)
+
+        val request = ScvSemanticValidationRequestV1(
+            requested_snapshot: scv_snap,
+            source_witnesses: witnesses,
+            source_receipt: scv_verify_source_witnesses_v1(scv_snap, action_digest, witnesses).unwrap(),
+            source_path: mod_path,
+            source_content_digest: src_digest,
+            action_digest: action_digest,
+            recorded_manifest: wres.query_reads,
+            recorded_manifest_digest: fwd_digest,
+            semantic_generation_digest: full_m_digest,
+            semantic_profile_digest: d("rules"),
+            max_reads: 16,
+            max_bytes: 1000000)
+        val consumption = SemanticScopeConsumptionBindingV1(
+            binding_digest: full_preflight.binding_digest,
+            generation: full_preflight.generation,
+            manifest_digest: full_preflight.manifest_digest,
+            attempt_seal_digest: full_binding.attempt_seal_digest,
+            query_domain_digest: full_binding.query_domain_digest,
+            semantic_rules_digest: full_binding.semantic_rules_digest,
+            cancellation_epoch: full_binding.cancellation_epoch,
+            dependency_enumeration_digest: full_binding.dependency_enumeration.enumeration_digest)
+
+        step("omitting domain correspondence digests fails closed with Unavailable")
+        val missing_ctx = ScvSemanticOwnerContextV1(
+            writer_binding: full_binding, consumption: consumption,
+            grant: grant2, worker_result: wh2, pin: full_pin)
+        val missing_res = scv_semantic_validation_v1(request,
+            ScvSemanticValidationAdapterV1(owner: owner2, gateway: Some(full_gateway), context: Some(missing_ctx)))
+        expect(missing_res.status).to_equal(ScvSemanticValidationStatusV1.Unavailable)
+        expect(missing_res.reason).to_equal("semantic-nonsource-authority-relation-unavailable")
+
+        step("mismatched target domain digest fails closed with Changed")
+        val wrong_ctx = ScvSemanticOwnerContextV1(
+            writer_binding: full_binding, consumption: consumption,
+            grant: grant2, worker_result: wh2, pin: full_pin,
+            expected_repository_namespace_digest: d("repo-ns"),
+            expected_path_policy_digest: d("path-pol"),
+            expected_configuration_digest: d("cfg"),
+            expected_target_layout_digest: d("wrong-target"),
+            expected_runtime_digest: d("runtime"))
+        val wrong_res = scv_semantic_validation_v1(request,
+            ScvSemanticValidationAdapterV1(owner: owner2, gateway: Some(full_gateway), context: Some(wrong_ctx)))
+        expect(wrong_res.status).to_equal(ScvSemanticValidationStatusV1.Changed)
+
+        step("complete live owner, CAS, and domain correspondence returns Verified and archives receipt")
+        val full_ctx = ScvSemanticOwnerContextV1(
+            writer_binding: full_binding, consumption: consumption,
+            grant: grant2, worker_result: wh2, pin: full_pin,
+            expected_repository_namespace_digest: d("repo-ns"),
+            expected_path_policy_digest: d("path-pol"),
+            expected_configuration_digest: d("cfg"),
+            expected_target_layout_digest: d("target"),
+            expected_runtime_digest: d("runtime"))
+        val ok_adapter = ScvSemanticValidationAdapterV1(
+            owner: owner2, gateway: Some(full_gateway), context: Some(full_ctx))
+        val verified_res = scv_semantic_validation_v1(request, ok_adapter)
+        expect(verified_res.status).to_equal(ScvSemanticValidationStatusV1.Verified)
+        expect(verified_res.checked_reads).to_equal(1)
+
+        val archived = builder_cli_validate_and_archive_scv_receipt_v1(
+            state_root, request, ok_adapter,
+            d("comp-owner"), d("target"), d("runtime"), d("cfg"), d("env"), d("prov-lock")).unwrap()
+        val stored = scv_build_validation_receipt_read_v1(
+            state_root + "/scv-receipts", archived.receipt_id, archived).unwrap()
+        expect(stored.receipt_id).to_equal(archived.receipt_id)
+        expect(stored.coverage).to_equal("semantic-complete-v1")
+
+        expect(full_gateway.release_direct_read_pin(full_pin).is_ok()).to_equal(true)
+        expect(gateway.release_direct_read_pin(pin).is_ok()).to_equal(true)
+        dir_remove_all(tmp)

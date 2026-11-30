@@ -111,3 +111,37 @@ This diagnostic confirms the Caret loopback protocol, status query, clean shutdo
    - Together, these cause failures in `windows_managed_host_claim_v1_spec.spl` (0/2), `windows_host_migration_genesis_guard_v1_spec.spl` (0/1), `windows_host_retained_projection_v3_spec.spl` (0/2), `windows_journal_store_native_v1_spec.spl` (0/8), `windows_execution_origin_v4_spec.spl` (0/4), `windows_managed_stream_cleanup_v2_spec.spl` (0/2), `windows_primary_geometry_native_v2_spec.spl` (0/1), and `server_contexts_spec.spl` example 4 (`called unwrap on Err: path-invalid` at `server_contexts_spec.spl:422:31` even when `TMPDIR`/`TEMP`/`TMP` is supplied instead of `/tmp`).
 6. **Stubbed `rt_windows_pty_owner_thread_guard_v1` in Rust Runtime**: `src/compiler_rust/runtime/src/value/sffi/process_environment_v1.rs:221` contains a stub returning `0`.
 7. **Other Platform Matrix Rows (`macOS arm64` and `Linux ARM64`)**: Executed on a Windows x64 host only; macOS `arm64` loopback/SSH/provider rows and Linux `ARM64` cross-host SSH rows are **NOT_RUN** in this report.
+
+---
+
+## Update — Windows Gateway, Native-Build & Stage-3 Native Orchestrator Probe (2026-11-29)
+
+Follow-up fixes and native qualification probes on `release/1.0.0` resolved the Windows synthetic gateway path defect and the CLI `native-build` `SPL-PAT-001` crash, and isolated the exact Stage-3 native compilation blocker on this loaded host:
+
+### 1. Windows Controller Gateway & `server_contexts_spec.spl` Fix ([PR #12748](https://github.com/ormastes/simple/pull/12748))
+
+- **Merge SHA:** `5c9d2c39bcb16883ea0053a2aed9e594826171b8`
+- **Root Cause & Fix:** `controller_gateway_response_v1` in `src/app/orchestrator/controller_gateway_v1.spl` constructed decode-only synthetic placeholder paths (`"/transport-decoder"`, `"/transport-state"`, `"/transport-source"`, `"/transport-packet"`) that failed `host_path_is_absolute` on Windows with `Err("path-invalid")`. Added `gateway_synthetic_path_v1(leaf: text) -> text` (using `"C:/" + leaf` when `"/" + leaf` is not absolute on the host). Also added `server_test_parent_dir_v1()` (`TMPDIR` -> `TEMP` -> `TMP` -> `"/tmp"`) in `test/03_system/app/orchestrator/feature/server_contexts_spec.spl`.
+- **Verified Results (`simple-local-20261129a.exe --mode=interpreter`):**
+  - `test/01_unit/app/orchestrator/controller_gateway_v1_spec.spl`: **36 / 36 PASS** (up from 35 / 35), exit `0`.
+  - `test/03_system/app/orchestrator/feature/server_contexts_spec.spl`: **4 / 4 PASS** (up from 3 / 4 FAIL), exit `0`.
+  - Updated `doc/06_spec/03_system/app/orchestrator/feature/server_contexts_spec.md` header to record seed-interpreter `4/4 PASS` (not self-hosted native qualification).
+
+### 2. CLI `native-build` Shard Admission `SPL-PAT-001` Fix ([PR #12750](https://github.com/ormastes/simple/pull/12750))
+
+- **Merge SHA:** `27e45adc6c5de1c1ce6f3211105539f3664ab2e6`
+- **Root Cause & Fix:** `native_build_small_closure_max_v1` in `src/app/cli/native_build_shard_admission.spl` matched `configured.parse_int()` against `Some(value)` / `None`, triggering `error[SPL-PAT-001]: pattern Some(_) expects Option<T>, found i64`. Replaced the match with an overflow-checked ASCII decimal accumulator (guarding `i64` max `9223372036854775807`), plus boundary assertions in `test/01_unit/app/cli/focused_hir_closure_admission_spec.spl`.
+- **Verified Results (`simple-local-20261129a.exe`):**
+  - `native-build --help`: **exit `0`** (zero `SPL-PAT-001` / `E1003` errors).
+  - `test/01_unit/app/cli/focused_hir_closure_admission_spec.spl --mode=interpreter`: **6 / 6 PASS** (exit `0`).
+  - `test/01_unit/app/cli/shard_zero_workers_in_process_spec.spl --mode=interpreter`: **6 / 6 PASS** (exit `0`).
+  - `test/03_system/app/compiler/feature/first_object_latency_stage2_spec.spl --mode=interpreter`: **8 / 8 PASS** (exit `0`).
+  - `test/01_unit/app/cli/native_build_digit_accumulator_class_spec.spl`: `run` with `SIMPLE_JIT_SPEC_ENTRY=1` **7 / 7 PASS** (exit `0`); pure `--mode=interpreter` timed out at `930000ms` loading `native_build_main`.
+
+### 3. Stage-3 Native Windows Orchestrator Build Probe (`BLOCKED` at SCV Admission)
+
+- **Producer:** `simple-stage3-p3to3-1.0.0-rc.68-windows-x86_64-msvc.exe` (SHA256 `35CA37211F484D4CC687E0F0242DACED83627ADD92D88A89FFEFDCB66CB7C26F`, `--version`: `simple-bootstrap 1.0.0-rc.1`, exit `0`) paired with `llvm-mingw-20260922-ucrt-x86_64` (`clang.exe --target=x86_64-w64-windows-gnu`).
+- **Command:** `native-build --source src/app --source src/lib --source src/app/orchestrator --entry-closure --entry src/app/orchestrator/main.spl --target x86_64-pc-windows-gnu --backend=llvm --mode one-binary --runtime-bundle core-c-bootstrap --threads 1` against clean worktree `08a13f265a5`.
+- **Result:** `BUILD_EXIT_CODE=1` (`165516ms`), no binary emitted (`SCV-E-ADMISSION: git-event-refresh-failed`).
+- **Root Cause:** `src/app/compiler_entrypoint/inventory_events.spl:168` sets `compiler_inventory_git_bound_ms_v1() -> 120000` (enforced `<= 120000` by `test/01_unit/app/compiler_entrypoint/inventory_git_walk_budget_spec.spl`). On cold SCV init under active background CPU contention on this host, `git ls-files -t --cached --others --modified --exclude-standard` over ~103k files measured `134,521ms`–`144,443ms` (`> 120000ms`), whereas warm `git status --porcelain=v1` measured `27,091ms`.
+- **Downstream Impact:** `test/03_system/app/orchestrator/feature/caret_native_loopback_spec.spl` remains **BLOCKED** (`executed=1, blocked=1`, exit `6`), and native compilation of Windows managed-host specs (`windows_managed_host_claim_v1_spec.spl`, `windows_journal_store_native_v1_spec.spl`) remains unexecuted on this host (static inspection confirmed `src/runtime/runtime_native.c` includes both `runtime_windows_pty_owner_thread_private.h` and `runtime_windows_private_root.h`, unlike the Rust seed runtime).

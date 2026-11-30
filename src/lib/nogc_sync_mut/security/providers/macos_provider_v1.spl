@@ -1,0 +1,106 @@
+# macOS Platform Security Provider Adapter (Phase 1)
+#
+# Distinguishes Data Protection Keychain byte storage (SoftwareProtected)
+# from Secure Enclave P-256 nonexportable signing (UserVerifiedHardware),
+# and validates XPC / code-identity entitlements + locked-state availability.
+
+use std.common.contracts.security.provider_v1.{
+    AssuranceLevel,
+    CryptoAlgorithmId,
+    KeyPurpose,
+    ProviderCapabilitiesV1,
+    ProviderErrorCode,
+    ProviderErrorV1
+}
+
+pub struct MacosXpcCallerV1:
+    signing_identifier: text
+    team_id: text
+    has_keychain_entitlement: bool
+    device_locked: bool
+
+pub fn macos_keychain_capabilities() -> ProviderCapabilitiesV1:
+    ProviderCapabilitiesV1(
+        provider_id: "macos.keychain",
+        platform: "macos",
+        supported_algorithms: [
+            CryptoAlgorithmId.Ed25519,
+            CryptoAlgorithmId.ChaCha20Poly1305,
+            CryptoAlgorithmId.Sha256,
+            CryptoAlgorithmId.Argon2id
+        ],
+        supported_purposes: [
+            KeyPurpose.DeviceEnrollment,
+            KeyPurpose.SshUserAuth,
+            KeyPurpose.SshHostIdentity,
+            KeyPurpose.GrantIssuance,
+            KeyPurpose.OidcSigning,
+            KeyPurpose.TrustBundlePublication,
+            KeyPurpose.VaultMasterWrap
+        ],
+        achieved_assurance: AssuranceLevel.SoftwareProtected,
+        hardware_nonexportable: false,
+        user_verification_supported: true,
+        app_isolated: true,
+        attestation_supported: false,
+        available_when_locked: false,
+        pq_hybrid_supported: false,
+        fips_validated_module: false,
+        max_concurrency: 16,
+        crash_consistent_durability: true
+    )
+
+pub fn macos_secure_enclave_capabilities(enclave_available: bool) -> ProviderCapabilitiesV1:
+    ProviderCapabilitiesV1(
+        provider_id: "macos.secure_enclave",
+        platform: "macos",
+        supported_algorithms: [
+            CryptoAlgorithmId.EcdsaP256,
+            CryptoAlgorithmId.Sha256
+        ],
+        supported_purposes: [
+            KeyPurpose.DeviceEnrollment,
+            KeyPurpose.TlsWorkloadIdentity
+        ],
+        achieved_assurance: if enclave_available: AssuranceLevel.UserVerifiedHardware else: AssuranceLevel.SoftwareProtected,
+        hardware_nonexportable: enclave_available,
+        user_verification_supported: enclave_available,
+        app_isolated: true,
+        attestation_supported: enclave_available,
+        available_when_locked: false,
+        pq_hybrid_supported: false,
+        fips_validated_module: false,
+        max_concurrency: 8,
+        crash_consistent_durability: true
+    )
+
+pub fn verify_macos_xpc_caller(
+    allowed_signing_id: text,
+    required_team_id: text,
+    caller: MacosXpcCallerV1
+) -> Result<(), ProviderErrorV1>:
+    if caller.device_locked:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.UserInteractionRequired,
+            "macos.xpc",
+            "device keychain is locked"
+        ))
+    if not caller.has_keychain_entitlement:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.AccessDenied,
+            "macos.xpc",
+            "missing required keychain access entitlement"
+        ))
+    if caller.signing_identifier != allowed_signing_id:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.AccessDenied,
+            "macos.xpc",
+            "code signing identifier mismatch"
+        ))
+    if required_team_id != "" and caller.team_id != required_team_id:
+        return Err(ProviderErrorV1.new(
+            ProviderErrorCode.AccessDenied,
+            "macos.xpc",
+            "Apple team identifier mismatch"
+        ))
+    Ok(())

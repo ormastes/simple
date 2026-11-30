@@ -90,6 +90,24 @@ records what it shares with that path.
 - **Fixture roots.** `host_execution_fixture_v2` tracks its `/tmp` roots;
   consumer specs sweep them from `after_each`. Never glob-delete
   `/tmp/host-execution-fixture-*`: other sessions run the same specs.
+- **cs Podman launches need a session record (fixed 2026-11-30).** A `--container`
+  launch used to spawn the engine client in a pane and write no
+  `CsContainerSessionRecordV1`, so the orchestrator reply had no `containerName`,
+  a crashed session was never listed and an owned `--worktree` outlived shutdown.
+  The launch now saves a `backend: "podman"` record and runs the client through
+  the record's `run.sh`, which keeps the client's exit status: the container is
+  `--rm`, so nothing else can say how it ended. Pinned by
+  `test/01_unit/app/llm_caret/cs_container_podman_record_spec.spl` (fake `podman`
+  on `PATH`). Relaunch of a `podman` record is refused. Removing a record reaps
+  the engine container by the RECORDED instance label first (a later cs process
+  has no in-memory launch list), refuses a container of another instance, and
+  deletes an owned worktree only at `<store>/worktrees/<agent>`.
+- **Never point the engine client's `TMPDIR` at a deep directory.** conmon binds
+  the container's tty socket under `TMPDIR`; past the 108-byte socket path limit
+  `podman run --tty` exits 126 with `runc create failed: dial unix
+  .../conmon-term.*: connect: invalid argument`, after `create` and before
+  `start`. The record runner exports `TMPDIR=<attempt dir>/tmp` for Seatbelt and
+  host-worktree sessions and must not for `podman`.
 
 ## cs usage
 

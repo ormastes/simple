@@ -22,14 +22,90 @@ enum Capability:
     Database(table: text)
     Custom(name: text, scope: text)
 
+fn _scope_covers(granted: text, requested: text) -> bool:
+    # Directional containment: only a granted wildcard covers any requested scope.
+    granted == "*" or granted == requested
+
+fn _path_has_traversal(path: text) -> bool:
+    if path == "":
+        return true
+    if path.contains("\\") or path.contains("\0"):
+        return true
+    if path == ".." or path.starts_with("../") or path.ends_with("/..") or path.contains("/../"):
+        return true
+    false
+
+fn _normalize_scope_path(scope: text) -> text:
+    if scope == "" or scope == "/" or scope == "*":
+        return scope
+    if scope.ends_with("/"):
+        return scope.slice(0, scope.byte_len() - 1)
+    scope
+
 impl Capability:
-    # Check if this capability matches another, supporting wildcard ("*").
-    #
-    # A capability matches if the variant is the same and the resource
-    # either matches exactly or one side is the wildcard "*".
+    # Directional containment: returns true iff this granted capability covers `required`.
+    fn covers(required: Capability) -> bool:
+        """
+        Directional capability containment check (grant.covers(request)).
+        A narrow grant never covers a wildcard request.
+
+        sdoctest:
+            val a = Capability.Read(resource: "users")
+            val b = Capability.Read(resource: "users")
+            expect(a.covers(b)).to_equal(true)
+
+            val c = Capability.Read(resource: "*")
+            expect(c.covers(a)).to_equal(true)
+            expect(a.covers(c)).to_equal(false)
+
+            val d = Capability.Write(resource: "users")
+            expect(a.covers(d)).to_equal(false)
+        """
+        match self:
+            Read(r1):
+                match required:
+                    Read(r2): _scope_covers(r1, r2)
+                    _: false
+            Write(r1):
+                match required:
+                    Write(r2): _scope_covers(r1, r2)
+                    _: false
+            Execute(r1):
+                match required:
+                    Execute(r2): _scope_covers(r1, r2)
+                    _: false
+            Admin(s1):
+                match required:
+                    Admin(s2): _scope_covers(s1, s2)
+                    _: false
+            Network(e1):
+                match required:
+                    Network(e2): _scope_covers(e1, e2)
+                    _: false
+            FileSystem(p1):
+                match required:
+                    FileSystem(p2):
+                        if p1 == "*":
+                            not _path_has_traversal(p2)
+                        else:
+                            if p2 == "*":
+                                false
+                            else:
+                                _capability_path_allowed(p1, p2)
+                    _: false
+            Database(t1):
+                match required:
+                    Database(t2): _scope_covers(t1, t2)
+                    _: false
+            Custom(n1, s1):
+                match required:
+                    Custom(n2, s2): _scope_covers(n1, n2) and _scope_covers(s1, s2)
+                    _: false
+
+    # Backward-compatible directional alias for `covers`.
     fn matches(other: Capability) -> bool:
         """
-        Wildcard and exact matching for capabilities.
+        Directional wildcard and exact matching for capabilities (`self.covers(other)`).
 
         sdoctest:
             val a = Capability.Read(resource: "users")
@@ -42,39 +118,7 @@ impl Capability:
             val d = Capability.Write(resource: "users")
             expect(a.matches(d)).to_equal(false)
         """
-        match self:
-            Read(r1):
-                match other:
-                    Read(r2): r1 == r2 or r1 == "*" or r2 == "*"
-                    _: false
-            Write(r1):
-                match other:
-                    Write(r2): r1 == r2 or r1 == "*" or r2 == "*"
-                    _: false
-            Execute(r1):
-                match other:
-                    Execute(r2): r1 == r2 or r1 == "*" or r2 == "*"
-                    _: false
-            Admin(s1):
-                match other:
-                    Admin(s2): s1 == s2 or s1 == "*" or s2 == "*"
-                    _: false
-            Network(e1):
-                match other:
-                    Network(e2): e1 == e2 or e1 == "*" or e2 == "*"
-                    _: false
-            FileSystem(p1):
-                match other:
-                    FileSystem(p2): p1 == p2 or p1 == "*" or p2 == "*"
-                    _: false
-            Database(t1):
-                match other:
-                    Database(t2): t1 == t2 or t1 == "*" or t2 == "*"
-                    _: false
-            Custom(n1, s1):
-                match other:
-                    Custom(n2, s2): (n1 == n2 or n1 == "*" or n2 == "*") and (s1 == s2 or s1 == "*" or s2 == "*")
-                    _: false
+        self.covers(other)
 
     # Convert capability to a human-readable string representation.
     fn to_string() -> text:
@@ -168,12 +212,45 @@ class CapabilityStore:
         val original_len = self.grants.len()
         var kept: List<CapabilityGrant> = []
         for g in self.grants:
-            if g.principal_id == principal_id and g.capability.matches(capability):
+            if g.principal_id == principal_id and capability.covers(g.capability):
                 pass_do_nothing
             else:
                 kept = kept.push(g)
         self.grants = kept
         kept.len() < original_len
+
+    # Delegate an attenuated, non-delegatable sub-grant from `delegator_id` to `recipient_id`.
+    #
+    # Requires an active delegatable parent grant whose capability covers `capability`
+    # and whose expiry_ms >= requested `expiry_ms`.
+    me delegate(delegator_id: text, recipient_id: text, capability: Capability, expiry_ms: i64) -> Result<(), text>:
+        val now = current_time_ms()
+        if expiry_ms <= now:
+            return Err("expiry_ms must be in the future")
+        if delegator_id == "" or recipient_id == "":
+            return Err("delegation requires non-empty delegator and recipient")
+
+        var parent_found = false
+        for g in self.grants:
+            if g.principal_id == delegator_id and g.delegatable and g.expiry_ms > now:
+                if g.capability.covers(capability) and expiry_ms <= g.expiry_ms:
+                    parent_found = true
+                    break
+
+        if not parent_found:
+            return Err("delegation denied: no active delegatable parent grant covers requested capability and expiry")
+
+        val child = CapabilityGrant(
+            capability: capability,
+            principal_id: recipient_id,
+            grantor_id: delegator_id,
+            expiry_ms: expiry_ms,
+            delegatable: false,
+            conditions: [],
+            created_at: now
+        )
+        self.grants = self.grants.push(child)
+        Ok(())
 
     # Revoke all capabilities from a principal.
     #
@@ -193,7 +270,7 @@ class CapabilityStore:
     fn check(principal_id: text, capability: Capability) -> bool:
         val now = current_time_ms()
         for g in self.grants:
-            if g.principal_id == principal_id and g.capability.matches(capability) and g.expiry_ms > now:
+            if g.principal_id == principal_id and g.capability.covers(capability) and g.expiry_ms > now:
                 return true
         false
 
@@ -219,7 +296,7 @@ class CapabilityStore:
 #
 # Format: "kind:resource" (e.g., "read:users", "admin:*", "custom:name:scope").
 # Returns Err on malformed input or unknown kind — callers must treat Err as DENY.
-fn parse_capability(s: text) -> Result<Capability, text>:
+pub fn parse_capability(s: text) -> Result<Capability, text>:
     """
     Parses a "kind:resource" string into a Capability.
     Returns Err on malformed or unrecognised input — never silently grants access.
@@ -270,8 +347,17 @@ fn parse_capability(s: text) -> Result<Capability, text>:
         _: Err("unknown capability kind: {kind}")
 
 fn _capability_path_allowed(scope: text, path: text) -> bool:
+    if _path_has_traversal(path):
+        return false
+    if scope == "*":
+        return true
+    if _path_has_traversal(scope):
+        return false
+    val norm_scope = _normalize_scope_path(scope)
+    if norm_scope == "/":
+        return path.starts_with("/")
     # Require separator after scope prefix to prevent "/data" matching "/data-evil".
-    scope == "*" or path == scope or path.starts_with(scope + "/")
+    path == norm_scope or path.starts_with(norm_scope + "/")
 
 # Narrowed read handle for sandboxed or plugin code.
 #
@@ -288,6 +374,23 @@ class ReadFile:
 #
 # Code with this handle can write only paths inside its scoped root.
 class WriteFile:
+    root: text
+
+    fn write_text(path: text, content: text) -> bool:
+        if not _capability_path_allowed(self.root, path):
+            return false
+        file_write(path, content)
+
+# Collision-safe scoped file handles (distinct from Win32 ReadFile/WriteFile FFI).
+pub class ScopedReadFile:
+    root: text
+
+    fn read_text(path: text) -> text?:
+        if not _capability_path_allowed(self.root, path):
+            return None
+        Some(file_read_text(path))
+
+pub class ScopedWriteFile:
     root: text
 
     fn write_text(path: text, content: text) -> bool:

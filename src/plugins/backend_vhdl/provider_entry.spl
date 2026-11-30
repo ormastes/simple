@@ -1,0 +1,64 @@
+use compiler.backend.backend.backend_types.{BackendCompileOptions}
+use compiler.backend.hwir_to_vhdl.{compile_strict_hwir_module}
+use compiler.common.assurance.policy_schema.{AssuranceStrictness}
+use compiler.driver.driver_vhdl_artifacts.{VhdlArtifactStrictGenerationV1}
+use compiler.mir.hwir.types.{CoreConfig}
+use compiler.backend.backend_plugin.portable_provider_input_v1.{backend_plugin_verify_portable_mir_v1}
+use compiler.mir.mir_instruction_graph.{MirModule}
+use compiler.mir.vhdl_catalog_request_v1.{VhdlCatalogRequestV1, VhdlProviderInputV1, vhdl_provider_input_decode_v1}
+use plugins.backend_vhdl.vhdl.vhdl_design_catalog.{VhdlDesignCatalog, vhdl_build_design_catalog_from_declarations_v1}
+use compiler.backend.backend_plugin.portable_source_callback_v1.{portable_source_callback_v1}
+use compiler.backend.codegen_types.{CodegenOutput}
+use compiler.driver.driver_vhdl_catalog_artifact_codec_v1.{vhdl_catalog_artifact_encode_v1}
+use plugins.backend_vhdl.driver.driver_vhdl_artifact_build.{vhdl_artifact_catalog_facts_v1}
+use plugins.backend_vhdl.vhdl_backend.{VhdlBackend, vhdl_compile_module_text}
+
+fn emit_vhdl_v1(bytes: [u8], options: BackendCompileOptions) -> Result<CodegenOutput, text>:
+    val input = vhdl_provider_input_decode_v1(bytes)?
+    match input:
+        case VhdlProviderInputV1.Module(module): emit_vhdl_module_v1(module, options)
+        case VhdlProviderInputV1.Catalog(request): emit_vhdl_catalog_v1(request)
+
+fn emit_vhdl_module_v1(module: MirModule, options: BackendCompileOptions) -> Result<CodegenOutput, text>:
+    val verified = backend_plugin_verify_portable_mir_v1(module)?
+    match VhdlBackend.create(options.target, options).compile_module(verified):
+        case Ok(output): Ok(output)
+        case Err(error): Err(error.message)
+
+fn emit_vhdl_catalog_v1(request: VhdlCatalogRequestV1) -> Result<CodegenOutput, text>:
+    for name in request.modules.keys():
+        val module: MirModule = request.modules[name]
+        match backend_plugin_verify_portable_mir_v1(module):
+            case Ok(_): ()
+            case Err(reason): return Err("invalid MIR module " + name + ": " + reason)
+    val catalog: VhdlDesignCatalog = vhdl_build_design_catalog_from_declarations_v1(
+        request.modules, request.declarations, request.hardware_metadata,
+        request.root_modules, request.design_name)?
+    var source = ""
+    var generation: VhdlArtifactStrictGenerationV1? = None
+    if request.strict_target != "":
+        val config = CoreConfig.from_critical_target(request.strict_target)?
+        val entry: MirModule = request.modules[request.root_modules[0]]
+        val strict = compile_strict_hwir_module(entry, config)
+        if not strict.is_success():
+            return Err("HWIR-E-CRITICAL-LOWER: " + strict.diagnostic)
+        source = strict.vhdl
+        generation = Some(VhdlArtifactStrictGenerationV1(module_node_id: strict.module_node_id,
+            config_profile: strict.config_profile, xlen: strict.config_xlen,
+            graph_sha256: strict.hwir_graph_sha256))
+    else:
+        if request.strictness.at_least(AssuranceStrictness.Critical) and catalog.hardware_entity_count > 0:
+            return Err("HWIR-E-CRITICAL-CONFIG: critical hardware VHDL requires explicit --riscv-gen2-target rv32 or rv64")
+        source = match vhdl_compile_module_text(catalog.design):
+            case Ok(value): value
+            case Err(error): return Err("VHDL design compile error: " + error.message)
+    if source == "":
+        return Err("VHDL catalog produced empty source")
+    var facts = vhdl_artifact_catalog_facts_v1(catalog, source, request.fallback_profile)?
+    facts.strict_generation = generation
+    val metadata = vhdl_catalog_artifact_encode_v1(facts)?
+    Ok(CodegenOutput.text_with_header(request.design_name, source, metadata))
+
+@export("C")
+fn simple_portable_source_emit_v1(input: i64, length: i64, context: i64) -> i32:
+    portable_source_callback_v1(input, length, context, emit_vhdl_v1)

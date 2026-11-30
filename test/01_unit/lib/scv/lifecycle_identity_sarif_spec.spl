@@ -1,0 +1,102 @@
+"""Unit specifications for SCV-Change-Id trailers, identity fsck, SARIF 2.1.0, and outbox."""
+# @req: REQ-SSPEC-LIB
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{dir_create_all, dir_remove_all, file_write, file_exists}
+use std.scv.lifecycle.model.{SourceAnchor}
+use std.scv.lifecycle.identity.{
+    lifecycle_change_identity,
+    lifecycle_revision_identity,
+    lifecycle_aliases,
+    scv_change_id_trailer_format,
+    scv_change_id_trailer_parse,
+    lifecycle_identity_fsck
+}
+use std.scv.lifecycle.entity_codec.{change_record, revision_record}
+use std.scv.lifecycle.store.{lifecycle_store_write}
+use std.scv.lifecycle.review.{lifecycle_finding_create, lifecycle_review_run}
+use std.scv.lifecycle.sarif.{lifecycle_sarif_export, lifecycle_sarif_import}
+use std.scv.lifecycle.sync.{lifecycle_outbox_event, lifecycle_outbox_enqueue, lifecycle_outbox_probe}
+
+describe "SCV-Change-Id trailers and identity fsck":
+    it "formats and parses SCV-Change-Id commit trailers":
+        step("format a valid change id trailer and reject unsafe input")
+        val trailer = scv_change_id_trailer_format("chg_abc123")
+        expect(trailer).to_equal("SCV-Change-Id: chg_abc123")
+        expect(scv_change_id_trailer_format("")).to_equal("")
+        expect(scv_change_id_trailer_format("bad|id")).to_equal("")
+
+        step("parse trailer from multi-line commit message")
+        val msg = "feat: wire lifecycle\n\nSigned-off-by: dev\nSCV-Change-Id: chg_abc123\n"
+        val parsed = scv_change_id_trailer_parse(msg)
+        expect(parsed != nil).to_be(true)
+        expect(parsed.unwrap()).to_equal("chg_abc123")
+        expect(scv_change_id_trailer_parse("no trailer here")).to_be_nil()
+
+    it "verifies stored change and revision envelopes with lifecycle_identity_fsck":
+        step("create an isolated temporary lifecycle store")
+        val root = "build/test-artifacts/scv-identity-fsck"
+        dir_remove_all(root)
+        expect(dir_create_all(root)).to_be(true)
+
+        val chg = lifecycle_change_identity("fsck-seed", "Identity fsck", "owner", "intent")
+        expect(lifecycle_store_write(root, change_record(chg))).to_be(true)
+        val rev = lifecycle_revision_identity(
+            chg.change_id,
+            "tree_abc",
+            [],
+            "meta",
+            lifecycle_aliases("jj_chg_1", "jj_cmt_1", "1234567abcdef", ["github:1:1234567"])
+        )
+        expect(lifecycle_store_write(root, revision_record(rev))).to_be(true)
+
+        val ok_report = lifecycle_identity_fsck(root)
+        expect(ok_report).to_start_with("PASS — 2 identity record(s) checked, 0 error(s)")
+
+        step("detect a corrupt envelope")
+        expect(file_write(root + "/.scv/lifecycle/change/" + chg.change_id + ".scvl", "corrupt|payload")).to_be(true)
+        val fail_report = lifecycle_identity_fsck(root)
+        expect(fail_report).to_start_with("FAIL — 2 identity record(s) checked")
+
+describe "Bounded SARIF 2.1.0 import/export and outbox":
+    it "round-trips findings through SARIF 2.1.0 and persists outbox idempotently":
+        step("create review run and finding")
+        val run = lifecycle_review_run("rvw_1", "", "reviewer", "1.0.0", "static", "pol_1", "ev_1", "comment", [])
+        expect(run.review_run_id).to_start_with("rr_")
+        val anchor = SourceAnchor(
+            path: "src/app/sj/main.spl",
+            parser: "simple",
+            symbol_id: "main",
+            syntax_node_kind: "fn",
+            syntax_node_fingerprint: "fp_1",
+            surrounding_token_hash: "tok_1",
+            semantic_entity_id: "sem_1",
+            fallback_line: 42,
+            fallback_column: 5
+        )
+        val finding = lifecycle_finding_create("rvw_1", "rev_1", run.review_run_id, "RULE-1", "safety", "high", anchor, "Unsafe branch", "fp_1")
+        val sarif = lifecycle_sarif_export("rvw_1", "rev_1", "sj-review", [finding])
+        expect(sarif).to_contain('"version": "2.1.0"')
+        expect(sarif).to_contain('"ruleId": "RULE-1"')
+
+        step("import SARIF back into findings")
+        val imported = lifecycle_sarif_import(sarif, "rvw_1", "rev_1", run.review_run_id)
+        expect(imported.ok).to_be(true)
+        expect(imported.findings.len()).to_equal(1)
+        expect(imported.findings[0].rule_id).to_equal("RULE-1")
+        expect(imported.findings[0].severity).to_equal("high")
+        expect(imported.findings[0].source_anchor.path).to_equal("src/app/sj/main.spl")
+        expect(imported.findings[0].source_anchor.fallback_line).to_equal(42)
+
+        step("reject unsupported SARIF version fail-closed")
+        val bad = lifecycle_sarif_import('{"version":"1.0.0","runs":[]}', "rvw_1", "rev_1", "rr_1")
+        expect(bad.ok).to_be(false)
+        expect(bad.code).to_equal("SARIF_UNSUPPORTED_VERSION")
+
+        step("persist outbox event idempotently")
+        val root = "build/test-artifacts/scv-outbox-test"
+        dir_remove_all(root)
+        val evt = lifecycle_outbox_event("devhub.github", "review.revision.published", "rvw_1", "rev_1", "", "idem-1", "dig-1")
+        expect(lifecycle_outbox_enqueue(root, evt)).to_be(true)
+        expect(lifecycle_outbox_enqueue(root, evt)).to_be(true)
+        expect(lifecycle_outbox_probe(root, evt.event_id).status).to_equal("found")
