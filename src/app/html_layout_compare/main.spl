@@ -16,10 +16,17 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     simple_web_layout_render_html_software_pixels_at_scroll
 }
 use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
-    simple_web_layout_render_html_pixels_engine2d_with_images,
     simple_web_layout_render_html_pixels_engine2d_at_scroll,
-    simple_web_layout_render_html_pixels_engine2d_at_time_with_images,
+    simple_web_layout_render_html_engine2d_result_with_images,
+    simple_web_layout_render_html_readback_engine2d_result_at_time,
     web_draw_ir_engine_cache_reuse_count
+}
+use app.html_layout_compare.parity_gate.{
+    LaneProvenance, LaneVerdict,
+    gate_cpu_provenance, gate_unproven_provenance, gate_lane_verdict,
+    gate_lane_line, gate_lane_failure, gate_pixel_mismatches,
+    gate_gpu_vs_cpu_failure, gate_animation_failure, gate_event_failure,
+    gate_push_failure, gate_exit_code, gate_verdict_line
 }
 use std.gc_async_mut.gpu.browser_engine.web_multi_script_engine.{
     web_multi_script_run_and_render_html
@@ -71,6 +78,12 @@ struct CompareRecord:
     parity: CompareParityResult
     render_ms: i64
 
+# One rendered lane frame plus where its pixels came from. A GPU lane frame
+# without device provenance is "not exercised" (see parity_gate.spl).
+struct CompareLaneFrame:
+    pixels: [u32]
+    provenance: LaneProvenance
+
 struct CompareBackendRow:
     id: text
     backend: text
@@ -79,6 +92,8 @@ struct CompareBackendRow:
     chrome_present: bool
     chrome_parity: CompareParityResult
     cpu_parity: CompareParityResult
+    cpu_mismatches: i64
+    verdict: LaneVerdict
     render_ms: i64
     simple_bytes: i64
     engine_reuses: i32
@@ -91,6 +106,8 @@ struct CompareEventRow:
     chrome_present: bool
     chrome_parity: CompareParityResult
     cpu_parity: CompareParityResult
+    cpu_mismatches: i64
+    verdict: LaneVerdict
     render_ms: i64
 
 struct CompareAnimRow:
@@ -100,7 +117,15 @@ struct CompareAnimRow:
     chrome_present: bool
     chrome_parity: CompareParityResult
     cpu_parity: CompareParityResult
+    cpu_mismatches: i64
+    verdict: LaneVerdict
     render_ms: i64
+
+# Accumulated gate outcome for one suite: failures make main() exit 1.
+struct CompareGateTally:
+    failures: [text]
+    checked: i64
+    not_exercised: i64
 
 fn _abs_i64(v: i64) -> i64:
     if v < 0: 0 - v else: v
@@ -477,19 +502,127 @@ fn _is_cpu_backend_name(backend_name: text) -> bool:
     val low = backend_name.trim().to_lower()
     low == "" or low == "software" or low == "cpu" or low == "cpu_simd"
 
-fn _compare_render_html_with_backend(
+fn _expected_px(width: i32, height: i32) -> i64:
+    (width as i64) * (height as i64)
+
+fn _cpu_lane_frame(backend_name: text, px: [u32], width: i32, height: i32) -> CompareLaneFrame:
+    CompareLaneFrame(
+        pixels: px,
+        provenance: gate_cpu_provenance(backend_name, px.len() as i64, _expected_px(width, height))
+    )
+
+fn _unproven_lane_frame(backend_name: text, why: text, px: [u32], width: i32, height: i32) -> CompareLaneFrame:
+    CompareLaneFrame(
+        pixels: px,
+        provenance: gate_unproven_provenance(backend_name, why, px.len() as i64, _expected_px(width, height))
+    )
+
+fn _compare_render_html_lane(
     html: text,
     width: i32,
     height: i32,
     backend_name: text,
     resources: [SimpleOsHostGpuImageResource]
-) -> [u32]:
+) -> CompareLaneFrame:
     if _is_cpu_backend_name(backend_name):
-        return simple_web_layout_render_html_software_pixels_with_images(
+        val cpu_px = simple_web_layout_render_html_software_pixels_with_images(
             html, width, height, resources
         )
-    simple_web_layout_render_html_pixels_engine2d_with_images(
+        return _cpu_lane_frame(backend_name, cpu_px, width, height)
+    # The result entry carries the readback record (source / backend_handle /
+    # device_identity), unlike the bare-[u32] pixel entries, so a silent CPU
+    # fallback can no longer score as a GPU parity pass.
+    val r = simple_web_layout_render_html_engine2d_result_with_images(
         html, width, height, backend_name, resources
+    )
+    val degraded = r.skipped_command_count != 0 or r.readback_source == "cpu_fallback"
+    val px: [u32] = if r.skipped_command_count != 0: [] else: r.pixels
+    CompareLaneFrame(
+        pixels: px,
+        provenance: LaneProvenance(
+            backend: backend_name, resolved_backend: r.selected_backend,
+            source: r.readback_source, backend_handle: r.backend_handle,
+            device_identity: r.device_identity, pixel_count: px.len() as i64,
+            expected_pixel_count: _expected_px(width, height), degraded: degraded
+        )
+    )
+
+fn _compare_render_html_lane_at_time(
+    html: text,
+    width: i32,
+    height: i32,
+    backend_name: text,
+    time_ms: i64
+) -> CompareLaneFrame:
+    # No *_with_images readback-result entry exists for the at-time path yet
+    # (needed from Lane B); anim01_keyframes.html has no images, so the
+    # image-less readback entry renders the same document.
+    val canon = if _is_cpu_backend_name(backend_name): "software" else: backend_name
+    val r = simple_web_layout_render_html_readback_engine2d_result_at_time(
+        html, width, height, canon, time_ms
+    )
+    if _is_cpu_backend_name(backend_name):
+        return _cpu_lane_frame(backend_name, r.readback.pixels, width, height)
+    CompareLaneFrame(
+        pixels: r.readback.pixels,
+        provenance: LaneProvenance(
+            backend: backend_name, resolved_backend: r.resolved_backend,
+            source: r.readback.source, backend_handle: r.readback.backend_handle,
+            device_identity: r.readback.device_identity,
+            pixel_count: r.readback.pixels.len() as i64,
+            expected_pixel_count: _expected_px(width, height),
+            degraded: r.render_degraded
+        )
+    )
+
+fn _compare_render_html_lane_at_scroll(
+    html: text,
+    width: i32,
+    height: i32,
+    backend_name: text,
+    scroll_y: i32
+) -> CompareLaneFrame:
+    if _is_cpu_backend_name(backend_name):
+        val cpu_px = simple_web_layout_render_html_software_pixels_at_scroll(html, width, height, scroll_y)
+        return _cpu_lane_frame(backend_name, cpu_px, width, height)
+    # No readback-result entry exists for the page-scroll path (needed from
+    # Lane B), so this GPU frame cannot prove device execution.
+    val px = simple_web_layout_render_html_pixels_engine2d_at_scroll(html, width, height, scroll_y, backend_name)
+    _unproven_lane_frame(backend_name, "no_readback_api_at_scroll", px, width, height)
+
+fn _tally_new() -> CompareGateTally:
+    CompareGateTally(failures: [], checked: 0, not_exercised: 0)
+
+fn _tally_lane(
+    tally: CompareGateTally, case_id: text, frame: CompareLaneFrame, cpu_px: [u32]
+) -> (CompareGateTally, LaneVerdict, i64):
+    """Gate one lane frame: provenance first, then exact parity vs the CPU oracle."""
+    val v = gate_lane_verdict(frame.provenance)
+    var failures = gate_push_failure(tally.failures, gate_lane_failure(case_id, v, true))
+    var not_ex = tally.not_exercised
+    if not v.exercised:
+        not_ex = not_ex + 1
+        print "[html_layout_compare] " + gate_lane_line(case_id, v)
+    else:
+        failures = gate_push_failure(
+            failures, gate_gpu_vs_cpu_failure(case_id, frame.provenance.backend, cpu_px, frame.pixels)
+        )
+    val mism = gate_pixel_mismatches(cpu_px, frame.pixels)
+    (CompareGateTally(failures: failures, checked: tally.checked + 1, not_exercised: not_ex), v, mism)
+
+fn _tally_fail(tally: CompareGateTally, line: text) -> CompareGateTally:
+    CompareGateTally(
+        failures: gate_push_failure(tally.failures, line),
+        checked: tally.checked, not_exercised: tally.not_exercised
+    )
+
+fn _tally_merge(a: CompareGateTally, b: CompareGateTally) -> CompareGateTally:
+    var failures = a.failures
+    for f in b.failures:
+        failures.push(f)
+    CompareGateTally(
+        failures: failures, checked: a.checked + b.checked,
+        not_exercised: a.not_exercised + b.not_exercised
     )
 
 fn _compare_render_variation_with_backend(
@@ -499,9 +632,10 @@ fn _compare_render_variation_with_backend(
     chrome_dir: text,
     backend_name: text,
     write_default_simple_dir: bool
-) -> (CompareRecord, [u32]):
+) -> (CompareRecord, CompareLaneFrame):
     var html = ""
     var simple_px: [u32] = []
+    var frame = _unproven_lane_frame(backend_name, "not_rendered", [], spec.width, spec.height)
     var t0 = time_now_unix_micros()
     var t1 = t0
     val browser_engine_backend = if _is_cpu_backend_name(backend_name): "cpu_simd" else: backend_name
@@ -523,6 +657,12 @@ fn _compare_render_variation_with_backend(
                         t1 = time_now_unix_micros()
                         simple_px = backend.pixels_argb_u32()
                         html = backend.last_artifact_html
+                        # BrowserBackend exposes no readback record (needed
+                        # from Lane B), so a GPU .ui.sdn frame is unproven.
+                        frame = if _is_cpu_backend_name(backend_name):
+                            _cpu_lane_frame(backend_name, simple_px, spec.width, spec.height)
+                        else:
+                            _unproven_lane_frame(backend_name, "no_readback_api_ui_sdn", simple_px, spec.width, spec.height)
                     Err(_):
                         t1 = time_now_unix_micros()
             Err(_):
@@ -535,22 +675,25 @@ fn _compare_render_variation_with_backend(
             t1 = time_now_unix_micros()
             if _is_cpu_backend_name(backend_name):
                 simple_px = ms_res.pixels
+                frame = _cpu_lane_frame(backend_name, simple_px, spec.width, spec.height)
             else:
                 val render_doc = if ms_res.render_html != "": ms_res.render_html else: ms_res.mutated_html
                 val target_doc = if render_doc != "": render_doc else: html
                 t0 = time_now_unix_micros()
-                simple_px = _compare_render_html_with_backend(
+                frame = _compare_render_html_lane(
                     target_doc, spec.width, spec.height, backend_name, resources
                 )
                 t1 = time_now_unix_micros()
+                simple_px = frame.pixels
             if ms_res.mutated_html != "":
                 html = ms_res.mutated_html
         else:
             t0 = time_now_unix_micros()
-            simple_px = _compare_render_html_with_backend(
+            frame = _compare_render_html_lane(
                 html, spec.width, spec.height, backend_name, resources
             )
             t1 = time_now_unix_micros()
+            simple_px = frame.pixels
 
     val simple_png = encode_argb_to_png_rgb(simple_px, spec.width, spec.height)
     _ = dir_create_all("{out_dir}/simple_{backend_name}")
@@ -598,7 +741,7 @@ fn _compare_render_variation_with_backend(
         parity: parity,
         render_ms: (t1 - t0) / 1000
     )
-    (rec, simple_px)
+    (rec, frame)
 
 pub fn compare_render_variation(
     spec: CompareVariationSpec,
@@ -606,7 +749,7 @@ pub fn compare_render_variation(
     out_dir: text,
     chrome_dir: text
 ) -> CompareRecord:
-    val (rec, _px) = _compare_render_variation_with_backend(
+    val (rec, _frame) = _compare_render_variation_with_backend(
         spec, resources, out_dir, chrome_dir, "software", true
     )
     rec
@@ -794,16 +937,6 @@ fn _chrome_parity_for_path(
             pass_do_nothing
     (false, parity)
 
-fn _count_diff_pixels(a: [u32], b: [u32]) -> i64:
-    val n = if a.len() < b.len(): a.len() else: b.len()
-    var diff: i64 = 0
-    var i: i64 = 0
-    while i < n:
-        if a[i] != b[i]:
-            diff = diff + 1
-        i = i + 1
-    diff
-
 fn _empty_parity() -> CompareParityResult:
     CompareParityResult(
         ok: false, exact_pct_x100: 0, near12_pct_x100: 0,
@@ -837,7 +970,15 @@ fn _contains_backend(list: [text], target: text) -> bool:
     false
 
 fn _ordered_backends_with_cpu_first(backends: [text]) -> [text]:
+    """CPU oracle first. When no CPU lane was requested, the software oracle is
+    still rendered so a GPU lane is never scored against itself."""
     var ordered: [text] = []
+    var has_cpu = false
+    for b in backends:
+        if _is_cpu_backend_name(b):
+            has_cpu = true
+    if not has_cpu:
+        ordered.push("software")
     for b in backends:
         if _is_cpu_backend_name(b) and not _contains_backend(ordered, b):
             ordered.push(b)
@@ -848,11 +989,12 @@ fn _ordered_backends_with_cpu_first(backends: [text]) -> [text]:
 
 fn _format_backends_report_sdn(rows: [CompareBackendRow]) -> text:
     var out = "# Chrome + Multi-Backend Web Offload Report\n\n"
-    out = out + "backends |id, backend, width, height, chrome_present, chrome_exact_pct, chrome_near12_pct, chrome_near32_pct, chrome_mad, gpu_vs_cpu_exact_pct, gpu_vs_cpu_near12_pct, gpu_vs_cpu_mad, render_ms, simple_kb, engine_reuses|\n"
+    out = out + "backends |id, backend, width, height, exercised, source, backend_handle, device_identity, chrome_present, chrome_exact_pct, chrome_near12_pct, chrome_near32_pct, chrome_mad, gpu_vs_cpu_mismatches, gpu_vs_cpu_exact_pct, gpu_vs_cpu_near12_pct, gpu_vs_cpu_mad, render_ms, simple_kb, engine_reuses|\n"
     for row in rows:
-        out = out + "    {row.id}, {row.backend}, {row.width}, {row.height}, {row.chrome_present}, " +
+        out = out + "    {row.id}, {row.backend}, {row.width}, {row.height}, " +
+            "{row.verdict.exercised}, {row.verdict.source}, {row.verdict.backend_handle}, {row.verdict.device_identity}, {row.chrome_present}, " +
             "{_x100_str(row.chrome_parity.exact_pct_x100)}, {_x100_str(row.chrome_parity.near12_pct_x100)}, {_x100_str(row.chrome_parity.near32_pct_x100)}, {_x100_str(row.chrome_parity.mad_x100)}, " +
-            "{_x100_str(row.cpu_parity.exact_pct_x100)}, {_x100_str(row.cpu_parity.near12_pct_x100)}, {_x100_str(row.cpu_parity.mad_x100)}, " +
+            "{row.cpu_mismatches}, {_x100_str(row.cpu_parity.exact_pct_x100)}, {_x100_str(row.cpu_parity.near12_pct_x100)}, {_x100_str(row.cpu_parity.mad_x100)}, " +
             "{row.render_ms}, {_kb_str(row.simple_bytes)}, {row.engine_reuses}\n"
     out
 
@@ -871,12 +1013,12 @@ fn _run_event_suite(
     chrome_dir: text,
     backends: [text],
     resources: [SimpleOsHostGpuImageResource]
-) -> [CompareEventRow]:
+) -> ([CompareEventRow], CompareGateTally):
     var rows: [CompareEventRow] = []
+    var tally = _tally_new()
     val ev_path = "{pages_dir}/ev01_click_mutation.html"
     if not file_exists(ev_path):
-        print "[html_layout_compare] event fixture missing: {ev_path}"
-        return rows
+        return (rows, _tally_fail(tally, "FAIL event fixture missing: {ev_path}"))
     val raw_html = file_read(ev_path)
     val w: i32 = 520
     val h: i32 = 340
@@ -891,7 +1033,7 @@ fn _run_event_suite(
             target_id: btn_id, action: "click", text_value: "", x: 0, y: 0
         ))
     else:
-        print "[html_layout_compare] warning: no page_button found in ev01"
+        tally = _tally_fail(tally, "FAIL event ev01: no page_button found, click was not dispatched")
     val html_after = session.render_html_document()
 
     val ordered = _ordered_backends_with_cpu_first(backends)
@@ -903,75 +1045,85 @@ fn _run_event_suite(
     for b in ordered:
         _ = dir_create_all("{out_dir}/events_{b}")
         val t0_b = time_now_unix_micros()
-        val px_before = _compare_render_html_with_backend(html_before, w, h, b, resources)
+        val f_before = _compare_render_html_lane(html_before, w, h, b, resources)
         val t1_b = time_now_unix_micros()
-        _ = file_write_bytes("{out_dir}/events_{b}/ev01_before.png", encode_argb_to_png_rgb(px_before, w, h))
+        _ = file_write_bytes("{out_dir}/events_{b}/ev01_before.png", encode_argb_to_png_rgb(f_before.pixels, w, h))
 
         val t0_a = time_now_unix_micros()
-        val px_after = _compare_render_html_with_backend(html_after, w, h, b, resources)
+        val f_after = _compare_render_html_lane(html_after, w, h, b, resources)
         val t1_a = time_now_unix_micros()
-        _ = file_write_bytes("{out_dir}/events_{b}/ev01_after.png", encode_argb_to_png_rgb(px_after, w, h))
+        _ = file_write_bytes("{out_dir}/events_{b}/ev01_after.png", encode_argb_to_png_rgb(f_after.pixels, w, h))
 
         val t0_s0 = time_now_unix_micros()
-        val px_s0 = if _is_cpu_backend_name(b):
-            simple_web_layout_render_html_software_pixels_at_scroll(raw_html, w, h, 0)
-        else:
-            simple_web_layout_render_html_pixels_engine2d_at_scroll(raw_html, w, h, 0, b)
+        val f_s0 = _compare_render_html_lane_at_scroll(raw_html, w, h, b, 0)
         val t1_s0 = time_now_unix_micros()
 
         val t0_s1 = time_now_unix_micros()
-        val px_s1 = if _is_cpu_backend_name(b):
-            simple_web_layout_render_html_software_pixels_at_scroll(raw_html, w, h, 120)
-        else:
-            simple_web_layout_render_html_pixels_engine2d_at_scroll(raw_html, w, h, 120, b)
+        val f_s1 = _compare_render_html_lane_at_scroll(raw_html, w, h, b, 120)
         val t1_s1 = time_now_unix_micros()
-        _ = file_write_bytes("{out_dir}/events_{b}/ev01_scroll120.png", encode_argb_to_png_rgb(px_s1, w, h))
+        _ = file_write_bytes("{out_dir}/events_{b}/ev01_scroll120.png", encode_argb_to_png_rgb(f_s1.pixels, w, h))
 
-        if cpu_before.len() == 0:
-            cpu_before = px_before
-            cpu_after = px_after
-            cpu_scroll0 = px_s0
-            cpu_scroll120 = px_s1
+        # The ordered list always starts with the CPU oracle.
+        if _is_cpu_backend_name(b) and cpu_before.len() == 0:
+            cpu_before = f_before.pixels
+            cpu_after = f_after.pixels
+            cpu_scroll0 = f_s0.pixels
+            cpu_scroll120 = f_s1.pixels
 
-        val (cb_ok, cb_par) = _chrome_parity_for_path("{chrome_dir}/ev01_before.png", w, h, px_before)
-        val (ca_ok, ca_par) = _chrome_parity_for_path("{chrome_dir}/ev01_after.png", w, h, px_after)
-        val (cs_ok, cs_par) = _chrome_parity_for_path("{chrome_dir}/ev01_scroll120.png", w, h, px_s1)
+        val (cb_ok, cb_par) = _chrome_parity_for_path("{chrome_dir}/ev01_before.png", w, h, f_before.pixels)
+        val (ca_ok, ca_par) = _chrome_parity_for_path("{chrome_dir}/ev01_after.png", w, h, f_after.pixels)
+        val (cs_ok, cs_par) = _chrome_parity_for_path("{chrome_dir}/ev01_scroll120.png", w, h, f_s1.pixels)
 
-        val click_changed = _count_diff_pixels(px_before, px_after)
-        val scroll_changed = _count_diff_pixels(px_s0, px_s1)
+        val click_changed = gate_pixel_mismatches(f_before.pixels, f_after.pixels)
+        val scroll_changed = gate_pixel_mismatches(f_s0.pixels, f_s1.pixels)
+
+        val (t_b, v_b, m_b) = _tally_lane(tally, "ev01_before", f_before, cpu_before)
+        val (t_a, v_a, m_a) = _tally_lane(t_b, "ev01_after_click", f_after, cpu_after)
+        val (t_s0, v_s0, m_s0) = _tally_lane(t_a, "ev01_scroll_0", f_s0, cpu_scroll0)
+        val (t_s1, v_s1, m_s1) = _tally_lane(t_s0, "ev01_scroll_120", f_s1, cpu_scroll120)
+        tally = t_s1
+        # Click must repaint on every lane; the GPU after-frame must equal CPU's.
+        tally = _tally_fail(
+            tally, gate_event_failure(b, f_before.pixels, f_after.pixels, cpu_after)
+        )
 
         rows.push(CompareEventRow(
             case_id: "ev01_before", backend: b, changed_pixels: 0, total_pixels: total_px,
             chrome_present: cb_ok, chrome_parity: cb_par,
-            cpu_parity: _cpu_pair_parity(w, h, cpu_before, px_before),
+            cpu_parity: _cpu_pair_parity(w, h, cpu_before, f_before.pixels),
+            cpu_mismatches: m_b, verdict: v_b,
             render_ms: (t1_b - t0_b) / 1000
         ))
         rows.push(CompareEventRow(
             case_id: "ev01_after_click", backend: b, changed_pixels: click_changed, total_pixels: total_px,
             chrome_present: ca_ok, chrome_parity: ca_par,
-            cpu_parity: _cpu_pair_parity(w, h, cpu_after, px_after),
+            cpu_parity: _cpu_pair_parity(w, h, cpu_after, f_after.pixels),
+            cpu_mismatches: m_a, verdict: v_a,
             render_ms: (t1_a - t0_a) / 1000
         ))
         rows.push(CompareEventRow(
             case_id: "ev01_scroll_0", backend: b, changed_pixels: 0, total_pixels: total_px,
             chrome_present: false, chrome_parity: _empty_parity(),
-            cpu_parity: _cpu_pair_parity(w, h, cpu_scroll0, px_s0),
+            cpu_parity: _cpu_pair_parity(w, h, cpu_scroll0, f_s0.pixels),
+            cpu_mismatches: m_s0, verdict: v_s0,
             render_ms: (t1_s0 - t0_s0) / 1000
         ))
         rows.push(CompareEventRow(
             case_id: "ev01_scroll_120", backend: b, changed_pixels: scroll_changed, total_pixels: total_px,
             chrome_present: cs_ok, chrome_parity: cs_par,
-            cpu_parity: _cpu_pair_parity(w, h, cpu_scroll120, px_s1),
+            cpu_parity: _cpu_pair_parity(w, h, cpu_scroll120, f_s1.pixels),
+            cpu_mismatches: m_s1, verdict: v_s1,
             render_ms: (t1_s1 - t0_s1) / 1000
         ))
-    rows
+    (rows, tally)
 
 fn _format_events_report_sdn(rows: [CompareEventRow]) -> text:
     var out = "# Chrome + Multi-Backend Web Events (Click DOM Mutation + Scroll) Report\n\n"
-    out = out + "events |case_id, backend, changed_pixels, total_pixels, chrome_present, chrome_near12_pct, gpu_vs_cpu_exact_pct, gpu_vs_cpu_near12_pct, render_ms|\n"
+    out = out + "events |case_id, backend, exercised, source, backend_handle, device_identity, changed_pixels, total_pixels, chrome_present, chrome_near12_pct, gpu_vs_cpu_mismatches, gpu_vs_cpu_exact_pct, gpu_vs_cpu_near12_pct, render_ms|\n"
     for r in rows:
-        out = out + "    {r.case_id}, {r.backend}, {r.changed_pixels}, {r.total_pixels}, {r.chrome_present}, " +
-            "{_x100_str(r.chrome_parity.near12_pct_x100)}, {_x100_str(r.cpu_parity.exact_pct_x100)}, {_x100_str(r.cpu_parity.near12_pct_x100)}, {r.render_ms}\n"
+        out = out + "    {r.case_id}, {r.backend}, {r.verdict.exercised}, {r.verdict.source}, {r.verdict.backend_handle}, {r.verdict.device_identity}, " +
+            "{r.changed_pixels}, {r.total_pixels}, {r.chrome_present}, " +
+            "{_x100_str(r.chrome_parity.near12_pct_x100)}, {r.cpu_mismatches}, {_x100_str(r.cpu_parity.exact_pct_x100)}, {_x100_str(r.cpu_parity.near12_pct_x100)}, {r.render_ms}\n"
     out
 
 fn _run_animation_suite(
@@ -980,18 +1132,19 @@ fn _run_animation_suite(
     chrome_dir: text,
     backends: [text],
     resources: [SimpleOsHostGpuImageResource]
-) -> [CompareAnimRow]:
+) -> ([CompareAnimRow], CompareGateTally):
     var rows: [CompareAnimRow] = []
+    var tally = _tally_new()
     val anim_path = "{pages_dir}/anim01_keyframes.html"
     if not file_exists(anim_path):
-        print "[html_layout_compare] animation fixture missing: {anim_path}"
-        return rows
+        return (rows, _tally_fail(tally, "FAIL animation fixture missing: {anim_path}"))
     val html = file_read(anim_path)
     val w: i32 = 520
     val h: i32 = 340
     val times: [i64] = [0, 150, 300, 500]
     val ordered = _ordered_backends_with_cpu_first(backends)
 
+    # The ordered list always starts with the CPU oracle, which fills this.
     var cpu_frames: [[u32]] = []
     for b in ordered:
         _ = dir_create_all("{out_dir}/anim_{b}")
@@ -1000,19 +1153,20 @@ fn _run_animation_suite(
         while ti < times.len():
             val t_ms = times[ti]
             val t0 = time_now_unix_micros()
-            val px = simple_web_layout_render_html_pixels_engine2d_at_time_with_images(
-                html, w, h, b, t_ms, resources
-            )
+            val frame = _compare_render_html_lane_at_time(html, w, h, b, t_ms)
             val t1 = time_now_unix_micros()
+            val px = frame.pixels
             _ = file_write_bytes("{out_dir}/anim_{b}/anim01_t{t_ms}.png", encode_argb_to_png_rgb(px, w, h))
             if ti == 0:
                 frame_t0 = px
-            if _is_cpu_backend_name(b) or cpu_frames.len() <= ti:
-                if cpu_frames.len() <= ti:
-                    cpu_frames.push(px)
-            val diff0 = if ti == 0: 0 else: _count_diff_pixels(frame_t0, px)
+            if _is_cpu_backend_name(b) and cpu_frames.len() <= ti:
+                cpu_frames.push(px)
+            val diff0 = if ti == 0: 0 else: gate_pixel_mismatches(frame_t0, px)
             val (cp_ok, cp_par) = _chrome_parity_for_path("{chrome_dir}/anim01_t{t_ms}.png", w, h, px)
-            val cpu_ref = cpu_frames[ti]
+            val cpu_ref: [u32] = if ti < cpu_frames.len(): cpu_frames[ti] else: []
+            val (t_next, v, mism) = _tally_lane(tally, "anim01_t{t_ms}", frame, cpu_ref)
+            # A frozen animation (t>0 frame == t0 frame) fails on every lane.
+            tally = _tally_fail(t_next, gate_animation_failure(b, t_ms, diff0))
             rows.push(CompareAnimRow(
                 backend: b,
                 time_ms: t_ms,
@@ -1020,17 +1174,20 @@ fn _run_animation_suite(
                 chrome_present: cp_ok,
                 chrome_parity: cp_par,
                 cpu_parity: _cpu_pair_parity(w, h, cpu_ref, px),
+                cpu_mismatches: mism,
+                verdict: v,
                 render_ms: (t1 - t0) / 1000
             ))
             ti = ti + 1
-    rows
+    (rows, tally)
 
 fn _format_animation_report_sdn(rows: [CompareAnimRow]) -> text:
     var out = "# Chrome + Multi-Backend Web CSS @keyframes Animation Report\n\n"
-    out = out + "animation_frames |backend, time_ms, diff_from_t0, chrome_present, chrome_near12_pct, gpu_vs_cpu_exact_pct, gpu_vs_cpu_near12_pct, render_ms|\n"
+    out = out + "animation_frames |backend, time_ms, exercised, source, backend_handle, device_identity, diff_from_t0, chrome_present, chrome_near12_pct, gpu_vs_cpu_mismatches, gpu_vs_cpu_exact_pct, gpu_vs_cpu_near12_pct, render_ms|\n"
     for r in rows:
-        out = out + "    {r.backend}, {r.time_ms}, {r.diff_from_t0}, {r.chrome_present}, " +
-            "{_x100_str(r.chrome_parity.near12_pct_x100)}, {_x100_str(r.cpu_parity.exact_pct_x100)}, {_x100_str(r.cpu_parity.near12_pct_x100)}, {r.render_ms}\n"
+        out = out + "    {r.backend}, {r.time_ms}, {r.verdict.exercised}, {r.verdict.source}, {r.verdict.backend_handle}, {r.verdict.device_identity}, " +
+            "{r.diff_from_t0}, {r.chrome_present}, " +
+            "{_x100_str(r.chrome_parity.near12_pct_x100)}, {r.cpu_mismatches}, {_x100_str(r.cpu_parity.exact_pct_x100)}, {_x100_str(r.cpu_parity.near12_pct_x100)}, {r.render_ms}\n"
     out
 
 fn main() -> i64:
@@ -1098,50 +1255,48 @@ fn main() -> i64:
     val run_anim = suite_mode == "animation" or suite_mode == "all"
 
     var primary_records: [CompareRecord] = []
+    var gate = _tally_new()
     if run_layout:
         val all_specs = _load_specs_from_sdn(variations_path, pages_dir)
         val primary_backend = backends[0]
-        if compare_backends_csv != "":
-            val ordered = _ordered_backends_with_cpu_first(backends)
-            var backend_rows: [CompareBackendRow] = []
-            for spec in all_specs:
-                if _matches_filter(spec, filter_tag) and file_exists(spec.html_path):
-                    var cpu_px: [u32] = []
-                    for b in ordered:
-                        val reuses_before = web_draw_ir_engine_cache_reuse_count()
-                        val (rec, px) = _compare_render_variation_with_backend(
-                            spec, resources, out_dir, chrome_dir, b, b == primary_backend
-                        )
-                        val reuses_after = web_draw_ir_engine_cache_reuse_count()
-                        if b == primary_backend:
-                            primary_records.push(rec)
-                        if cpu_px.len() == 0:
-                            cpu_px = px
-                        val cpu_par = _cpu_pair_parity(spec.width, spec.height, cpu_px, px)
-                        backend_rows.push(CompareBackendRow(
-                            id: spec.id,
-                            backend: b,
-                            width: spec.width,
-                            height: spec.height,
-                            chrome_present: rec.chrome_present,
-                            chrome_parity: rec.parity,
-                            cpu_parity: cpu_par,
-                            render_ms: rec.render_ms,
-                            simple_bytes: rec.simple_bytes,
-                            engine_reuses: reuses_after - reuses_before
-                        ))
-                        print "[html_layout_compare] {spec.id} backend={b} render_ms={rec.render_ms} chrome_near12={_x100_str(rec.parity.near12_pct_x100)}% gpu_vs_cpu_near12={_x100_str(cpu_par.near12_pct_x100)}%"
-            val backends_sdn = _format_backends_report_sdn(backend_rows)
-            _ = file_write("{out_dir}/compare_backends_report.sdn", backends_sdn)
-            print "[html_layout_compare] wrote {out_dir}/compare_backends_report.sdn"
-        else:
-            for spec in all_specs:
-                if _matches_filter(spec, filter_tag) and file_exists(spec.html_path):
-                    val (rec, _px) = _compare_render_variation_with_backend(
-                        spec, resources, out_dir, chrome_dir, backend_name, true
+        # Single- and multi-backend runs share one gated path: the CPU oracle
+        # is always rendered first, and every lane frame is provenance-gated.
+        val ordered = _ordered_backends_with_cpu_first(backends)
+        var backend_rows: [CompareBackendRow] = []
+        for spec in all_specs:
+            if _matches_filter(spec, filter_tag) and file_exists(spec.html_path):
+                var cpu_px: [u32] = []
+                for b in ordered:
+                    val reuses_before = web_draw_ir_engine_cache_reuse_count()
+                    val (rec, frame) = _compare_render_variation_with_backend(
+                        spec, resources, out_dir, chrome_dir, b, b == primary_backend
                     )
-                    primary_records.push(rec)
-                    print "[html_layout_compare] {rec.spec.id} ({rec.spec.width}x{rec.spec.height}) backend={backend_name} render_ms={rec.render_ms} chrome={rec.chrome_present} near12={_x100_str(rec.parity.near12_pct_x100)}%"
+                    val reuses_after = web_draw_ir_engine_cache_reuse_count()
+                    if b == primary_backend:
+                        primary_records.push(rec)
+                    if _is_cpu_backend_name(b) and cpu_px.len() == 0:
+                        cpu_px = frame.pixels
+                    val (g_next, v, mism) = _tally_lane(gate, spec.id, frame, cpu_px)
+                    gate = g_next
+                    val cpu_par = _cpu_pair_parity(spec.width, spec.height, cpu_px, frame.pixels)
+                    backend_rows.push(CompareBackendRow(
+                        id: spec.id,
+                        backend: b,
+                        width: spec.width,
+                        height: spec.height,
+                        chrome_present: rec.chrome_present,
+                        chrome_parity: rec.parity,
+                        cpu_parity: cpu_par,
+                        cpu_mismatches: mism,
+                        verdict: v,
+                        render_ms: rec.render_ms,
+                        simple_bytes: rec.simple_bytes,
+                        engine_reuses: reuses_after - reuses_before
+                    ))
+                    print "[html_layout_compare] {spec.id} backend={b} exercised={v.exercised} source={v.source} render_ms={rec.render_ms} chrome={rec.chrome_present} chrome_near12={_x100_str(rec.parity.near12_pct_x100)}% gpu_vs_cpu_mismatches={mism}"
+        val backends_sdn = _format_backends_report_sdn(backend_rows)
+        _ = file_write("{out_dir}/compare_backends_report.sdn", backends_sdn)
+        print "[html_layout_compare] wrote {out_dir}/compare_backends_report.sdn"
 
         val sdn_report = compare_format_report_sdn(primary_records)
         if not file_write("{out_dir}/compare_report.sdn", sdn_report):
@@ -1150,16 +1305,18 @@ fn main() -> i64:
         print "[html_layout_compare] wrote {out_dir}/compare_report.sdn (variations_sdn={variations_path})"
 
     if run_events:
-        val ev_rows = _run_event_suite(pages_dir, out_dir, chrome_dir, backends, resources)
+        val (ev_rows, ev_gate) = _run_event_suite(pages_dir, out_dir, chrome_dir, backends, resources)
+        gate = _tally_merge(gate, ev_gate)
         for er in ev_rows:
-            print "[html_layout_compare] event={er.case_id} backend={er.backend} changed={er.changed_pixels} render_ms={er.render_ms} chrome_near12={_x100_str(er.chrome_parity.near12_pct_x100)}% gpu_vs_cpu_near12={_x100_str(er.cpu_parity.near12_pct_x100)}%"
+            print "[html_layout_compare] event={er.case_id} backend={er.backend} exercised={er.verdict.exercised} changed={er.changed_pixels} render_ms={er.render_ms} chrome={er.chrome_present} gpu_vs_cpu_mismatches={er.cpu_mismatches}"
         _ = file_write("{out_dir}/compare_events_report.sdn", _format_events_report_sdn(ev_rows))
         print "[html_layout_compare] wrote {out_dir}/compare_events_report.sdn"
 
     if run_anim:
-        val anim_rows = _run_animation_suite(pages_dir, out_dir, chrome_dir, backends, resources)
+        val (anim_rows, anim_gate) = _run_animation_suite(pages_dir, out_dir, chrome_dir, backends, resources)
+        gate = _tally_merge(gate, anim_gate)
         for ar in anim_rows:
-            print "[html_layout_compare] anim t={ar.time_ms}ms backend={ar.backend} diff0={ar.diff_from_t0} render_ms={ar.render_ms} chrome_near12={_x100_str(ar.chrome_parity.near12_pct_x100)}% gpu_vs_cpu_near12={_x100_str(ar.cpu_parity.near12_pct_x100)}%"
+            print "[html_layout_compare] anim t={ar.time_ms}ms backend={ar.backend} exercised={ar.verdict.exercised} diff0={ar.diff_from_t0} render_ms={ar.render_ms} chrome={ar.chrome_present} gpu_vs_cpu_mismatches={ar.cpu_mismatches}"
         _ = file_write("{out_dir}/compare_animation_report.sdn", _format_animation_report_sdn(anim_rows))
         print "[html_layout_compare] wrote {out_dir}/compare_animation_report.sdn"
 
@@ -1172,7 +1329,12 @@ fn main() -> i64:
         _ = file_write("{out_dir}/all_suites_manifest.js", "window.COMPARE_SUITES = " + suites_txt + ";\n")
         print "[html_layout_compare] wrote {out_dir}/compare_manifest.{{json,js}} and {out_dir}/all_suites_manifest.{{json,js}}"
 
-    0
+    for f in gate.failures:
+        print "[html_layout_compare] {f}"
+    print "[html_layout_compare] VERDICT: " + gate_verdict_line(gate.checked, gate.not_exercised, gate.failures)
+    if gate.checked <= 0:
+        return 2
+    gate_exit_code(gate.failures)
 
 export CompareVariationSpec, CompareParityRequest, CompareParityResult, CompareRecord
 export compare_default_resources, compare_compute_parity, compare_render_variation, compare_format_report_sdn

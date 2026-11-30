@@ -62,9 +62,21 @@ fn _verdict(p: LaneProvenance, exercised: bool, reason: text) -> LaneVerdict:
     )
 
 fn gate_lane_verdict(p: LaneProvenance) -> LaneVerdict:
-    # STUB (pre-fix behaviour): every lane is trusted.
-    _verdict(p, true, "unchecked")
-
+    if p.expected_pixel_count <= 0 or p.pixel_count != p.expected_pixel_count:
+        return _verdict(p, false, "pixel_count={p.pixel_count} expected={p.expected_pixel_count}")
+    if gate_is_cpu_backend(p.backend):
+        return _verdict(p, true, "cpu_oracle")
+    if p.degraded:
+        return _verdict(p, false, "degraded_render")
+    if gate_is_cpu_backend(p.resolved_backend) and p.resolved_backend != "":
+        return _verdict(p, false, "demoted_to={p.resolved_backend}")
+    if p.source != GATE_DEVICE_READBACK_SOURCE:
+        return _verdict(p, false, "source={p.source}")
+    if p.backend_handle <= 0:
+        return _verdict(p, false, "backend_handle=0")
+    if p.device_identity <= 0:
+        return _verdict(p, false, "device_identity=0")
+    _verdict(p, true, "device_readback")
 
 fn gate_lane_line(case_id: text, v: LaneVerdict) -> text:
     if v.exercised:
@@ -72,20 +84,22 @@ fn gate_lane_line(case_id: text, v: LaneVerdict) -> text:
     "lane {v.backend} case={case_id}: not exercised ({v.reason}) source={v.source} handle={v.backend_handle} device={v.device_identity}"
 
 fn gate_lane_failure(case_id: text, v: LaneVerdict, requested: bool) -> text:
-    ""
-
+    """"" when the lane is exercised or was not requested; else a FAIL line."""
+    if v.exercised or not requested:
+        return ""
+    "FAIL lane {v.backend} case={case_id} requested but not exercised: {v.reason}"
 
 fn gate_pixel_mismatches(a: [u32], b: [u32]) -> i64:
-    # STUB: shorter-length compare, like the old _count_diff_pixels.
-    val n = if a.len() < b.len(): a.len() else: b.len()
+    """Exact mismatch count; -1 when either frame is empty or lengths differ."""
+    if a.len() == 0 or b.len() == 0 or a.len() != b.len():
+        return -1
     var diff: i64 = 0
     var i: i64 = 0
-    while i < n:
+    while i < a.len():
         if a[i] != b[i]:
             diff = diff + 1
         i = i + 1
     diff
-
 
 fn gate_gpu_vs_cpu_failure(case_id: text, backend: text, cpu_px: [u32], gpu_px: [u32]) -> text:
     if gate_is_cpu_backend(backend):
@@ -98,12 +112,19 @@ fn gate_gpu_vs_cpu_failure(case_id: text, backend: text, cpu_px: [u32], gpu_px: 
     "FAIL parity {backend} case={case_id}: {mism} pixel(s) differ from CPU oracle"
 
 fn gate_animation_failure(backend: text, time_ms: i64, diff_from_t0: i64) -> text:
-    ""
-
+    if time_ms <= 0:
+        return ""
+    if diff_from_t0 > 0:
+        return ""
+    "FAIL animation {backend} t={time_ms}ms: frame identical to t=0 (diff_from_t0={diff_from_t0}); animation frozen"
 
 fn gate_event_failure(backend: text, before_px: [u32], after_px: [u32], cpu_after_px: [u32]) -> text:
-    ""
-
+    val changed = gate_pixel_mismatches(before_px, after_px)
+    if changed < 0:
+        return "FAIL event {backend}: before/after frame missing (before={before_px.len()} after={after_px.len()})"
+    if changed == 0:
+        return "FAIL event {backend}: click did not change the frame (before == after)"
+    gate_gpu_vs_cpu_failure("ev01_after_click", backend, cpu_after_px, after_px)
 
 fn gate_push_failure(failures: [text], line: text) -> [text]:
     var out = failures
@@ -112,8 +133,7 @@ fn gate_push_failure(failures: [text], line: text) -> [text]:
     out
 
 fn gate_exit_code(failures: [text]) -> i64:
-    0
-
+    if failures.len() == 0: 0 else: 1
 
 fn gate_verdict_line(checked: i64, not_exercised: i64, failures: [text]) -> text:
     if checked <= 0:
