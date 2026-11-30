@@ -5,7 +5,10 @@
   The defect is definite at unit level: the red spec below shows the projection hides forwarders.
   Its end-to-end reach depends on an open question. The aspect registry is filled at parse time,
   and it is not proven that it is populated in a shard worker whose HIR comes from the cache.
-- **Status:** open. Red spec committed, `@tag:in-development`
+- **Status:** fixed in source 2026-11-30 (`work/p3-shard-forward-advice-20261130`), options (a) + the
+  refusal in (b); see "Fix (2026-11-30)" at the end. Verified on the Rust seed interpreter only
+  (diagnostic tier), on pure predicates and HIR lowering. No shard build was run, and the registry
+  question below is still open. The `@tag:in-development` tag is removed
 - **Spec:** `test/01_unit/compiler/driver/mir_shard_hir_residency_aop_forward_spec.spl`.
   Run on the Rust seed (`~/.cache/cargo-target-wr-seed1126b/release/simple test <spec>`):
   oracle `full HIR has exactly one forward join point` passes; `the interface-only
@@ -138,3 +141,44 @@ baseline failed 44 MIR modules. The separate MIR comparison baseline failed
 three MIR modules and its diagnostic link had 15 unresolved symbols. These
 failures left no paired full CLI measurement or native qualification result.
 The forward-advice regression above remains open.
+
+## Fix (2026-11-30)
+
+- **(a) keep rule.** `hir_function_keeps_body_in_module_v1` also keeps a body
+  for which `join_point_is_forwarder` holds, so a forward join point survives
+  the interface-only projection and closure-wide aspect validation sees it
+  (hazard 1, both the shard arm and the per-file unit arm, table rows 1 and 28).
+- **(b) refusal.** `mir_shard_hir_residency_refusal_v1` takes
+  `any_aspect_claim` (`aspect_registry_claim_keys().len() > 0` at the arm) and
+  returns `aspect-advice`, the same pattern as `nogc-strict-module`.
+- **(b) guard.** The arm is decided before the first HIR load and the registry
+  is filled at parse time, so a claim can appear after the arm.
+  `mir_shard_hir_residency_weave_violation_v1` makes that a fatal
+  `error[aspect]` at the post-HIR weave site
+  (`driver_hir_pipeline_support.spl`) and skips the weave, instead of letting
+  the claim-time reload drop it (hazard 2, row 2). Without (b), (a) alone
+  would turn today's fail-closed validation error into a silent miscompile.
+
+Spec `mir_shard_hir_residency_aop_forward_spec.spl` (Rust seed interpreter,
+diagnostic): 1 of 2 failed before, 6 of 6 pass after. Added negatives: a
+two-statement body ending in a call is still stripped, no refusal without a
+claim, no guard error when unarmed or without a claim.
+
+Changed expectations: a constructor wrapper is a forwarder by the join-point
+model (`fn make(..) -> Point: Point(x: x, y: y)`), so
+`mir_shard_hir_residency_spec.spl` now reads the module-aware rule and probes
+`scale` where it needs a stripped body.
+
+Cost of the keep rule, measured on six real modules by lowering each alone on
+the seed interpreter: 33 of 309 bodies that used to be stripped are now kept
+(10.7% by count; `core/types.spl` 15 of 197, `io/file_ops.spl` 11 of 47). Each
+is a single call, so the share of body bytes is smaller, but the RSS effect on
+a real shard build was **not** measured; the 13.0% figure below predates this
+change.
+
+Still open:
+- whether the aspect registry is populated in a shard worker whose HIR comes
+  entirely from the cache. If it is not, neither the refusal nor the guard
+  fires there, and neither flag state weaves.
+- row 20 (body-level effect diagnostics over interface copies) is unchanged.
+- the per-file unit arm got the keep rule only; it has no claim-time reload.
