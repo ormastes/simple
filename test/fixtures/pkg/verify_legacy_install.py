@@ -13,10 +13,13 @@ arguments = argparse.ArgumentParser(description=__doc__)
 arguments.add_argument("binary", type=Path, help="Native top-level install adapter")
 arguments.add_argument("archive", type=Path, help="Canonical greeting .spk fixture")
 arguments.add_argument("--temp-parent", type=Path, help="Directory for retained fixture state")
+arguments.add_argument("--workspace-inspection", action="store_true", help="Check read-only workspace list and verify")
 entrypoints = arguments.add_mutually_exclusive_group()
 entrypoints.add_argument("--package-cli", action="store_true", help="Exercise the canonical pkg JSON entrypoint")
 entrypoints.add_argument("--snpm-cli", action="store_true", help="Exercise the snpm compatibility entrypoint")
 options = arguments.parse_args()
+if options.workspace_inspection and not options.package_cli:
+    arguments.error("--workspace-inspection requires --package-cli")
 client = options.binary.resolve(strict=True)
 root = Path(tempfile.mkdtemp(prefix="pkg-legacy-", dir=options.temp_parent))
 publisher = root / "source"
@@ -71,6 +74,34 @@ if options.package_cli or options.snpm_cli:
     for name in ("greeting", "greeting-dev"):
         assert (project / view / name / "greeting.spl").read_bytes() == source
     assert old_head.encode() in (project / "package.lock.sdn").read_bytes()
+    if options.workspace_inspection:
+        lock_file = project / "package.lock.sdn"
+        original_lock = lock_file.read_bytes(), lock_file.stat().st_mtime_ns
+        env = dict(git_env, SIMPLE_USER_STORAGE_ROOT=str(project / "user-store"),
+                   SIMPLE_WORKTREE_STORAGE_ROOT=str(project / "worktree-store"))
+
+        def inspect(label, *args, expected=0):
+            result = subprocess.run([client, "pkg", *args, "--json"], cwd=project, env=env,
+                                    capture_output=True, timeout=60)
+            (project / f"{label}.log").write_bytes(result.stdout + result.stderr)
+            assert result.returncode == expected, (label, root)
+            return json.loads(result.stdout) if result.stdout else None
+
+        listing = inspect("workspace-list", "list", "--dev")
+        assert listing["scope"] == "workspace" and listing["lock_status"] == "matching"
+        assert {item["name"] for item in listing["packages"]} == {"greeting", "greeting-dev"}
+        assert all(item["status"] == "git_identity_clean" for item in listing["packages"])
+        selected = inspect("workspace-verify", "verify", "greeting", "--dev")
+        assert [item["name"] for item in selected["packages"]] == ["greeting"]
+        member = project / view / "greeting" / "greeting.spl"
+        member.write_bytes(b"# dirty fixture\n" + source)
+        try:
+            dirty = inspect("workspace-verify-dirty", "verify", "greeting", "--dev", expected=1)
+            assert dirty["packages"][0]["status"] == "dirty" and dirty["packages"][0]["proof"] == "none"
+        finally:
+            member.write_bytes(source)
+        inspect("workspace-verify-unknown", "verify", "unknown", "--dev", expected=1)
+        assert (lock_file.read_bytes(), lock_file.stat().st_mtime_ns) == original_lock
     if options.snpm_cli:
         legacy_lock = project / "snpm-lock.sdn"
         sentinel = b"legacy lock fixture\n"
