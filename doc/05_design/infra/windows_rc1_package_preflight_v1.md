@@ -1,0 +1,64 @@
+# Windows RC1 additive package evidence preflight
+
+Status: source-authored, regressions unrun. No build, qualification, admission,
+tag mutation, upload or publication occurred in this lane.
+
+Explicit read-only route:
+`simple release windows-local-check --artifact-profile=canonical-spk-v1` plus the
+existing registered-session, candidate version/attempt/state digest, target and
+artifact-directory options. The same existing source-session and candidate-HEAD
+gates run first. Omitting the option invokes the unchanged legacy six-role check;
+unknown profile values fail. There is no second admission record.
+
+The new profile's exact ordered artifacts.sha256 retains the six existing roles
+and appends:
+
+- simple-1.0.0-rc.1-phase4-x86_64-pc-windows-msvc-release.spk
+- simple-1.0.0-rc.1-phase4-x86_64-pc-windows-msvc-release.spk.release.sdn
+
+Its first six actual checksum lines pass through the existing legacy checker.
+Both additional actual observed digests must match their exact records; extra,
+missing, reordered or CRLF-normalized records are errors. qualification.json
+remains outside that manifest because it already binds the manifest digest.
+
+Persisted candidate/admission and promotion checks remain authoritative. The
+profile reuses the existing required-Windows support check, admitted support
+digest and exact qualification-receipt digest. The admitted artifact-manifest
+hash must match the eight-role physical file. Adding these artifacts after an
+admission cannot succeed: select a fresh candidate attempt before creating its
+immutable admission, or use an unadmitted attempt. No old manifest is rewritten.
+
+The archive is hashed in64KiB windows through a retained nofollow regular-file
+owner and the pure incremental SHA implementation, with identity checks and
+closure on every result. No full archive array is allocated. Sidecar bytes are
+bounded by the existing1MiB schema limit, hashed as actually persisted (including
+any chosen final LF), and decoded through the shared release-sidecar owner.
+
+The profile requires exactly one sidecar artifact matching the observed archive
+digest/length and official compiler identity. Expected SemVer, package lifecycle
+epoch and compiler ABI come from the same bounded release/version.sdn bytes whose
+hash is bound by persisted admission, using the existing version authority's
+parser. The selected profile fixes distribution/release, Windows x86_64 MSVC,
+explicit x86_64 CPU baseline and simple-bootstrap-phase/1 Phase4; it refuses
+additional unselected libc/runtime/plugin compatibility dimensions. These labels
+bind admitted metadata; the name/phase field does not itself prove bootstrap.
+Create-once candidate state is rechecked after physical evidence validation.
+
+Deliberate evidence boundary: this is an exact admitted file/sidecar check. It
+does not decode the .spk, inspect its embedded descriptor/producer lineage, run
+its binaries, reinstall it, execute tests, prove a runtime closure, or evaluate
+the truth of qualification.json again. The trusted pre-admission verifier must
+already have qualified these exact bytes with all Windows-required bootstrap,
+whole-test, product and tool receipts. The profile verifies the persisted
+admission/qualification hash bindings only. Its return value is a point-in-time
+read-only preflight, not a reservation or authority to alter/publish those files;
+the existing exact-byte promoter remains responsible for final physical bytes.
+
+Root owns the packer/streamed-descriptor LF compatibility correction separately.
+That runtime interoperability gate is not bypassed by this evidence-only profile.
+The public GitHub redirect provider likewise retains its separate runtime gate.
+
+Focused SSpec covers role preservation, exact records, sidecar identity/host/
+phase/ABI/epoch/digest/length refusals and persisted-LF hashing. The standalone
+diagnostic covers checksum/profile guards. Both are authored and unrun per this
+lane's no-build constraint; no Windows release qualification PASS is claimed.
