@@ -1052,6 +1052,8 @@ The new admission path must resolve **both policy and executable checker/dispatc
 
 Agents may propose checker, assumption, invariant, test or policy changes. Evaluate those changes using the old trusted authority, negative controls and independent promotion. They cannot become the authority for their own acceptance simply by being present in the PR.
 
+Implementation note: the trusted BASE gate runner permits only the candidate protected-bootstrap manifest and its uniquely matching ordinary empty seal as validated data. The complete BASE path inventory, banner kinds, syntax shells and strict seal algorithm remain authoritative. BASE permission, hash, physical/index/reference, syntax and path checks must accept those inputs; candidate checker programs, seal policy, gate list and dispatcher never cross this data exception. The runner repair must land in trusted BASE first, followed by a fresh candidate event that selects that BASE; candidate code cannot authorize its own checker change.
+
 ### 18.4 Risk-based autonomy
 
 | Change | Required admission evidence |
