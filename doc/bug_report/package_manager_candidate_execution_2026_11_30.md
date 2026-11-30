@@ -82,6 +82,17 @@ PASS was emitted. Logs are in `build/pkg-registration-hash-diagnostic/`.
 This is a separate initialization failure from the earlier unlocated cast
 error. It leaves registration execution and manual generation unverified.
 
+Registration then switched from the aggregate app I/O module to the same
+file and directory operations at their owning modules. The changed-source
+probe loaded 85 HIR modules instead of 125 and completed HIR in 20.16 seconds.
+It reached the canonical SDN encoder and exited 1 at `encode.spl:175`, where
+the interpreter reported an unknown receiver for `byte_len` during key
+ordering. The mutex panic did not recur on this route. No request ID or PASS
+was emitted. The changed-source logs are `narrow-stdout.log` and
+`narrow-stderr.log` in the same diagnostic directory. The failure does not
+establish which dictionary iterator or interpreter lowering produced the
+unknown value.
+
 ## Bounded source-path audit and unblock requirement
 
 The follow-up audit found no demonstrated narrow test route for this candidate.
