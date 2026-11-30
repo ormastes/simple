@@ -42,6 +42,9 @@ use std.gc_async_mut.gpu.browser_engine.browser_renderer.{
 }
 use std.blink.lane.html_pixels.{blink_render_html_to_pixel_array}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan.{VulkanBackend}
+use app.browser.browser_types.{
+    BrowserBackendPreference, BrowserViewportExtent, BrowserRenderFrameBuffer
+}
 
 # The existing, shipping engine. Everything renders through this today.
 pub val BROWSER_RENDER_LANE_LIVE: text = "live"
@@ -224,3 +227,58 @@ export render_html_to_pixel_array_via, browser_render_html_to_pixel_array
 export BrowserVulkanFrame, browser_render_html_vulkan
 export browser_render_html_frame_via, browser_render_html_frame_via_at_scroll
 export browser_render_html_frame, browser_render_html_frame_at_scroll
+
+pub fn browser_backend_preference_from_text(raw: text) -> Result<BrowserBackendPreference, text>:
+    val clean = raw.trim().lower()
+    if clean == "" or clean == "auto":
+        return Ok(BrowserBackendPreference.Auto)
+    if clean == "vulkan":
+        return Ok(BrowserBackendPreference.Vulkan)
+    if clean == "cpu" or clean == "software" or clean == "live":
+        return Ok(BrowserBackendPreference.Cpu)
+    Err("unknown backend '{raw}' (expected vulkan, cpu, or auto)")
+
+pub fn browser_render_lane_for_backend(pref: BrowserBackendPreference) -> text:
+    match pref:
+        case BrowserBackendPreference.Vulkan:
+            BROWSER_RENDER_LANE_VULKAN
+        case BrowserBackendPreference.Cpu:
+            BROWSER_RENDER_LANE_LIVE
+        case BrowserBackendPreference.Auto:
+            browser_render_lane_selected()
+
+pub fn browser_present_pixels_with_backend(
+    pixels: [u32], extent: BrowserViewportExtent, pref: BrowserBackendPreference
+) -> BrowserRenderFrameBuffer:
+    """Present an already-composited pixel buffer via VulkanBackend (honest
+    device_readback only) or keep it on the CPU SoftwareBackend lane."""
+    val w = extent.width.value
+    val h = extent.height.value
+    if w <= 0 or h <= 0 or pixels.len() != (w * h).to_i64():
+        return BrowserRenderFrameBuffer(
+            width: extent.width,
+            height: extent.height,
+            pixels: [],
+            backend: "refused",
+            reason: "invalid pixel buffer extent"
+        )
+    val lane = browser_render_lane_for_backend(pref)
+    if lane == BROWSER_RENDER_LANE_VULKAN:
+        val frame = _browser_vulkan_present_pixels(pixels, w, h)
+        return BrowserRenderFrameBuffer(
+            width: extent.width,
+            height: extent.height,
+            pixels: frame.pixels,
+            backend: frame.backend,
+            reason: frame.reason
+        )
+    BrowserRenderFrameBuffer(
+        width: extent.width,
+        height: extent.height,
+        pixels: pixels,
+        backend: "cpu",
+        reason: ""
+    )
+
+export browser_backend_preference_from_text, browser_render_lane_for_backend
+export browser_present_pixels_with_backend

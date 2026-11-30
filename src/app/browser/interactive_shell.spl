@@ -1,0 +1,970 @@
+# Pure-Simple Interactive Browser Shell (2D Chrome, Hit-Testing, Live Event Loop).
+#
+# Maintains a single shared `BrowserChromeLayout` so painted chrome bounds and
+# pointer hit-rects are identical. Composites chrome + rendered page using
+# `SoftwareBackend` (buffer reuse & dirty-tile updates, zero per-pixel loops)
+# and presents through `VulkanBackend` (honest `device_readback` only) or CPU
+# via `render_lane`, then blits to the OS window via `gui_window.spl` (`GuiRenderer`).
+
+use common.ui.key_code.{
+    winit_keycode_to_canon,
+    CANON_UNKNOWN, CANON_BACKSPACE, CANON_ENTER, CANON_SHIFT, CANON_CTRL,
+    CANON_ALT, CANON_META, CANON_ESCAPE, CANON_PAGEUP, CANON_PAGEDOWN,
+    CANON_END, CANON_HOME, CANON_LEFT, CANON_UP, CANON_RIGHT, CANON_DOWN,
+    CANON_DELETE, CANON_D, CANON_L, CANON_Q, CANON_R, CANON_F5
+}
+use common.ui.access.{
+    UiAccessSnapshot, WinTextActionRequest, WinTextActionResult,
+    ui_access_snapshot_to_json
+}
+use std.gc_async_mut.gpu.engine2d.backend_software.{SoftwareBackend}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time
+}
+use std.common.web.browser_renderer_protocol.{browser_text_input_overlay_empty}
+use std.gc_async_mut.web.browser_session_ui_access.*
+use app.browser.browser_types.{
+    BrowserCoord, BrowserPixelSize, BrowserScrollOffset, BrowserTimeMillis,
+    BrowserPortNumber, BrowserBookmarkCount, BrowserFlag,
+    BrowserModifierFlag, BrowserModifiers, BrowserWindowEvent, BrowserWindowEventKind,
+    BrowserBackendPreference, BrowserSecurityLevel, BrowserFocusTarget,
+    BrowserChromeTargetKind, BrowserPoint, BrowserViewportExtent, BrowserRect,
+    BrowserBookmarkItem, BrowserChromeHit, BrowserChromeLayout,
+    BrowserRenderFrameBuffer, BrowserShellConfig
+}
+use app.browser.navigation_controller.{
+    BrowserNavigationController, browser_url_security_level,
+    browser_security_badge_text, browser_error_page_html, BROWSER_HOME_HTML
+}
+use app.browser.bookmark_store.{
+    bookmark_store_default_path, export_bookmarks_json_file,
+    import_bookmarks_json_file
+}
+use app.browser.render_lane.{browser_present_pixels_with_backend}
+use app.browser.render_adapter.{
+    browser_viewport, browser_dump_png_if_requested,
+    browser_render_html_with_backend
+}
+use app.browser.window_state.{
+    browser_hit_test_link_or_button, browser_resolve_relative_url
+}
+use app.browser.gui_window.{
+    browser_window_open_extent, browser_window_drawable_extent,
+    browser_window_present_frame, browser_window_sleep, browser_window_poll_event
+}
+
+# =========================================================================
+# Chrome Colors (ARGB u32)
+# =========================================================================
+
+val CHROME_BG: u32 = 0xFF161B22u32
+val CHROME_BORDER: u32 = 0xFF30363Du32
+val CHROME_BTN_BG: u32 = 0xFF21262Du32
+val CHROME_BTN_HOVER: u32 = 0xFF30363Du32
+val CHROME_BTN_DISABLED: u32 = 0xFF161B22u32
+val CHROME_ADDR_BG: u32 = 0xFF0D1117u32
+val CHROME_ADDR_FOCUSED_BORDER: u32 = 0xFF58A6FFu32
+val CHROME_TEXT_PRIMARY: u32 = 0xFFF0F6FCu32
+val CHROME_TEXT_DIM: u32 = 0xFF8B949Eu32
+val CHROME_BADGE_INTERNAL: u32 = 0xFF1E3A5Fu32
+val CHROME_BADGE_SECURE: u32 = 0xFF166534u32
+val CHROME_BADGE_INSECURE: u32 = 0xFF92400Eu32
+val CHROME_BADGE_BLOCKED: u32 = 0xFF991B1Bu32
+val CHROME_BOOKMARK_BAR_BG: u32 = 0xFF12171Eu32
+val CHROME_BOOKMARK_PILL_BG: u32 = 0xFF1F2630u32
+val CHROME_BOOKMARK_STAR_ACTIVE: u32 = 0xFFE3B341u32
+val CHROME_CONTENT_FALLBACK_BG: u32 = 0xFFFFFFFFu32
+
+fn _rect(x: i32, y: i32, w: i32, h: i32) -> BrowserRect:
+    val safe_w = if w > 0: w else: 0
+    val safe_h = if h > 0: h else: 0
+    BrowserRect(
+        x: BrowserCoord(value: x),
+        y: BrowserCoord(value: y),
+        width: BrowserPixelSize(value: safe_w),
+        height: BrowserPixelSize(value: safe_h)
+    )
+
+# =========================================================================
+# Shared Chrome Layout & Hit-Testing (Single Source of Geometry)
+# =========================================================================
+
+pub fn browser_compute_chrome_layout(
+    viewport: BrowserViewportExtent,
+    bookmarks: [BrowserBookmarkItem],
+    show_bookmarks_bar: BrowserFlag
+) -> BrowserChromeLayout:
+    """Compute exact bounds for every chrome control and the content viewport.
+    Used identically by painting and pointer hit-testing."""
+    val w = if viewport.width.value > 0: viewport.width.value else: 0
+    val h = if viewport.height.value > 0: viewport.height.value else: 0
+    val hidpi = w >= 1920
+    val pad: i32 = if hidpi: 10 else: 6
+    val gap: i32 = if hidpi: 8 else: 6
+    val toolbar_h: i32 = if h >= 80: (if hidpi: 54 else: 42) else: (if h > 0: h / 2 else: 0)
+    val bbar_h: i32 = if show_bookmarks_bar == BrowserFlag.On and h > toolbar_h + 48:
+        if hidpi: 34 else: 28
+    else:
+        0
+    val status_h: i32 = if h > toolbar_h + bbar_h + 48:
+        if hidpi: 26 else: 22
+    else:
+        0
+
+    val btn_w: i32 = if hidpi: 44 else: 32
+    val btn_h: i32 = if toolbar_h > pad * 2: toolbar_h - pad * 2 else: toolbar_h
+    val btn_y: i32 = pad
+    val badge_w: i32 = if hidpi: 86 else: 68
+    val go_w: i32 = if hidpi: 54 else: 42
+    val star_w: i32 = btn_w
+
+    var cur_x: i32 = pad
+    val back_rect = _rect(cur_x, btn_y, btn_w, btn_h)
+    cur_x = cur_x + btn_w + gap
+    val forward_rect = _rect(cur_x, btn_y, btn_w, btn_h)
+    cur_x = cur_x + btn_w + gap
+    val refresh_rect = _rect(cur_x, btn_y, btn_w, btn_h)
+    cur_x = cur_x + btn_w + gap
+    val badge_rect = _rect(cur_x, btn_y, badge_w, btn_h)
+    cur_x = cur_x + badge_w + gap
+
+    val right_reserved = pad + star_w + gap + go_w + gap
+    val addr_w = if w - cur_x - right_reserved > 40: w - cur_x - right_reserved else: 40
+    val address_rect = _rect(cur_x, btn_y, addr_w, btn_h)
+    val go_x = cur_x + addr_w + gap
+    val go_rect = _rect(go_x, btn_y, go_w, btn_h)
+    val star_x = go_x + go_w + gap
+    val bookmark_toggle_rect = _rect(star_x, btn_y, star_w, btn_h)
+
+    val toolbar_rect = _rect(0, 0, w, toolbar_h)
+    val bookmark_bar_rect = _rect(0, toolbar_h, w, bbar_h)
+
+    var b_rects: [BrowserRect] = []
+    var b_items: [BrowserBookmarkItem] = []
+    if bbar_h > 0:
+        var bx: i32 = pad
+        val pill_h = if bbar_h > 8: bbar_h - 6 else: bbar_h
+        val pill_y = toolbar_h + 3
+        val pill_max_w: i32 = if hidpi: 210 else: 160
+        for item in bookmarks:
+            val label = if item.title != "": item.title else: item.url
+            var est_w = (label.len().to_i32() * (if hidpi: 9 else: 7)) + 20
+            if est_w < 64:
+                est_w = 64
+            if est_w > pill_max_w:
+                est_w = pill_max_w
+            if bx + est_w + pad > w:
+                break
+            b_rects.push(_rect(bx, pill_y, est_w, pill_h))
+            b_items.push(item)
+            bx = bx + est_w + gap
+
+    val content_y = toolbar_h + bbar_h
+    val content_h = if h > content_y + status_h: h - content_y - status_h else: 0
+    val content_rect = _rect(0, content_y, w, content_h)
+    val status_bar_rect = _rect(0, content_y + content_h, w, status_h)
+
+    BrowserChromeLayout(
+        viewport: viewport,
+        toolbar_rect: toolbar_rect,
+        back_rect: back_rect,
+        forward_rect: forward_rect,
+        refresh_rect: refresh_rect,
+        security_badge_rect: badge_rect,
+        address_rect: address_rect,
+        go_rect: go_rect,
+        bookmark_toggle_rect: bookmark_toggle_rect,
+        bookmark_bar_rect: bookmark_bar_rect,
+        bookmark_rects: b_rects,
+        bookmark_items: b_items,
+        content_rect: content_rect,
+        status_bar_rect: status_bar_rect
+    )
+
+pub fn browser_chrome_hit_test(layout: BrowserChromeLayout, point: BrowserPoint) -> BrowserChromeHit:
+    """Hit-test pointer coordinates against the shared BrowserChromeLayout."""
+    if layout.back_rect.contains(point) == BrowserFlag.On:
+        return BrowserChromeHit(kind: BrowserChromeTargetKind.BackButton, bookmark_index: BrowserBookmarkCount(value: -1), bookmark_url: "")
+    if layout.forward_rect.contains(point) == BrowserFlag.On:
+        return BrowserChromeHit(kind: BrowserChromeTargetKind.ForwardButton, bookmark_index: BrowserBookmarkCount(value: -1), bookmark_url: "")
+    if layout.refresh_rect.contains(point) == BrowserFlag.On:
+        return BrowserChromeHit(kind: BrowserChromeTargetKind.RefreshOrStopButton, bookmark_index: BrowserBookmarkCount(value: -1), bookmark_url: "")
+    if layout.security_badge_rect.contains(point) == BrowserFlag.On:
+        return BrowserChromeHit(kind: BrowserChromeTargetKind.SecurityBadge, bookmark_index: BrowserBookmarkCount(value: -1), bookmark_url: "")
+    if layout.address_rect.contains(point) == BrowserFlag.On:
+        return BrowserChromeHit(kind: BrowserChromeTargetKind.AddressInput, bookmark_index: BrowserBookmarkCount(value: -1), bookmark_url: "")
+    if layout.go_rect.contains(point) == BrowserFlag.On:
+        return BrowserChromeHit(kind: BrowserChromeTargetKind.GoButton, bookmark_index: BrowserBookmarkCount(value: -1), bookmark_url: "")
+    if layout.bookmark_toggle_rect.contains(point) == BrowserFlag.On:
+        return BrowserChromeHit(kind: BrowserChromeTargetKind.BookmarkToggleButton, bookmark_index: BrowserBookmarkCount(value: -1), bookmark_url: "")
+    var i: i32 = 0
+    val count = layout.bookmark_rects.len().to_i32()
+    while i < count:
+        if layout.bookmark_rects[i].contains(point) == BrowserFlag.On:
+            val url = if i < (layout.bookmark_items.len() as i32): layout.bookmark_items[i].url else: ""
+            return BrowserChromeHit(
+                kind: BrowserChromeTargetKind.BookmarkBarItem,
+                bookmark_index: BrowserBookmarkCount(value: i),
+                bookmark_url: url
+            )
+        i = i + 1
+    if layout.content_rect.contains(point) == BrowserFlag.On:
+        return BrowserChromeHit(kind: BrowserChromeTargetKind.ContentViewport, bookmark_index: BrowserBookmarkCount(value: -1), bookmark_url: "")
+    BrowserChromeHit(kind: BrowserChromeTargetKind.None, bookmark_index: BrowserBookmarkCount(value: -1), bookmark_url: "")
+
+# =========================================================================
+# Pure-Simple 2D Chrome + Page Compositor (Buffer Reuse + Dirty Updates)
+# =========================================================================
+
+fn _security_badge_color(level: BrowserSecurityLevel) -> u32:
+    match level:
+        case BrowserSecurityLevel.Internal: CHROME_BADGE_INTERNAL
+        case BrowserSecurityLevel.Secure: CHROME_BADGE_SECURE
+        case BrowserSecurityLevel.Insecure: CHROME_BADGE_INSECURE
+        case BrowserSecurityLevel.Blocked: CHROME_BADGE_BLOCKED
+
+fn _truncate_label(label: text, max_chars: i32) -> text:
+    if max_chars <= 0:
+        return ""
+    if label.len().to_i32() <= max_chars:
+        return label
+    if max_chars <= 3:
+        return label.slice(0, max_chars.to_i64())
+    label.slice(0, (max_chars - 3).to_i64()) + "..."
+
+fn _draw_button(sw: SoftwareBackend, rect: BrowserRect, label: text, enabled: BrowserFlag, hovered: BrowserFlag, fg_override: u32):
+    val x = rect.x.value
+    val y = rect.y.value
+    val w = rect.width.value
+    val h = rect.height.value
+    if w <= 0 or h <= 0:
+        return
+    val bg = if enabled == BrowserFlag.Off:
+        CHROME_BTN_DISABLED
+    elif hovered == BrowserFlag.On:
+        CHROME_BTN_HOVER
+    else:
+        CHROME_BTN_BG
+    val fg = if fg_override != 0u32:
+        fg_override
+    elif enabled == BrowserFlag.On:
+        CHROME_TEXT_PRIMARY
+    else:
+        CHROME_TEXT_DIM
+    sw.draw_rect_filled(x, y, w, h, bg)
+    sw.draw_rect(x, y, w, h, CHROME_BORDER)
+    val font_sz: i32 = if h >= 32: 14 else: 12
+    val text_x = x + (if w > 18: (w - label.len().to_i32() * 7) / 2 else: 4)
+    val text_y = y + (if h > font_sz: (h - font_sz) / 2 else: 2)
+    sw.draw_text(if text_x > x + 2: text_x else: x + 2, text_y, label, fg, font_sz)
+
+fn _paint_chrome_onto_sw(
+    sw: SoftwareBackend,
+    layout: BrowserChromeLayout,
+    controller: BrowserNavigationController,
+    hovered: BrowserChromeTargetKind
+):
+    val summary = controller.state_summary()
+    val tb = layout.toolbar_rect
+    if tb.width.value > 0 and tb.height.value > 0:
+        sw.draw_rect_filled(tb.x.value, tb.y.value, tb.width.value, tb.height.value, CHROME_BG)
+        sw.draw_rect_filled(0, tb.height.value - 1, tb.width.value, 1, CHROME_BORDER)
+
+    val back_hover = if hovered == BrowserChromeTargetKind.BackButton: BrowserFlag.On else: BrowserFlag.Off
+    val fwd_hover = if hovered == BrowserChromeTargetKind.ForwardButton: BrowserFlag.On else: BrowserFlag.Off
+    val ref_hover = if hovered == BrowserChromeTargetKind.RefreshOrStopButton: BrowserFlag.On else: BrowserFlag.Off
+    val go_hover = if hovered == BrowserChromeTargetKind.GoButton: BrowserFlag.On else: BrowserFlag.Off
+    val star_hover = if hovered == BrowserChromeTargetKind.BookmarkToggleButton: BrowserFlag.On else: BrowserFlag.Off
+
+    _draw_button(sw, layout.back_rect, "<", summary.can_go_back, back_hover, 0u32)
+    _draw_button(sw, layout.forward_rect, ">", summary.can_go_forward, fwd_hover, 0u32)
+    val ref_label = if summary.is_loading == BrowserFlag.On: "X" else: "R"
+    _draw_button(sw, layout.refresh_rect, ref_label, BrowserFlag.On, ref_hover, 0u32)
+
+    val badge = layout.security_badge_rect
+    if badge.width.value > 0 and badge.height.value > 0:
+        val badge_bg = _security_badge_color(summary.security_level)
+        sw.draw_rect_filled(badge.x.value, badge.y.value, badge.width.value, badge.height.value, badge_bg)
+        sw.draw_rect(badge.x.value, badge.y.value, badge.width.value, badge.height.value, CHROME_BORDER)
+        val bfont: i32 = if badge.height.value >= 32: 13 else: 11
+        val by = badge.y.value + (if badge.height.value > bfont: (badge.height.value - bfont) / 2 else: 2)
+        sw.draw_text(badge.x.value + 8, by, summary.security_badge_label, CHROME_TEXT_PRIMARY, bfont)
+
+    val addr = layout.address_rect
+    if addr.width.value > 0 and addr.height.value > 0:
+        sw.draw_rect_filled(addr.x.value, addr.y.value, addr.width.value, addr.height.value, CHROME_ADDR_BG)
+        val border_col = if summary.address_focused == BrowserFlag.On: CHROME_ADDR_FOCUSED_BORDER else: CHROME_BORDER
+        sw.draw_rect(addr.x.value, addr.y.value, addr.width.value, addr.height.value, border_col)
+        val afont: i32 = if addr.height.value >= 32: 14 else: 12
+        val max_chars = if addr.width.value > 20: (addr.width.value - 16) / 8 else: 1
+        val shown = _truncate_label(summary.address_draft, max_chars)
+        val ay = addr.y.value + (if addr.height.value > afont: (addr.height.value - afont) / 2 else: 2)
+        val text_col = if summary.address_focused == BrowserFlag.On: CHROME_TEXT_PRIMARY else: CHROME_TEXT_DIM
+        sw.draw_text(addr.x.value + 8, ay, shown, text_col, afont)
+        if summary.address_focused == BrowserFlag.On:
+            val caret_x = addr.x.value + 8 + shown.len().to_i32() * 7
+            if caret_x < addr.x.value + addr.width.value - 4:
+                sw.draw_rect_filled(caret_x, addr.y.value + 5, 2, if addr.height.value > 10: addr.height.value - 10 else: addr.height.value, CHROME_ADDR_FOCUSED_BORDER)
+
+    _draw_button(sw, layout.go_rect, "Go", BrowserFlag.On, go_hover, 0u32)
+    val star_fg = if summary.is_bookmarked == BrowserFlag.On: CHROME_BOOKMARK_STAR_ACTIVE else: 0u32
+    _draw_button(sw, layout.bookmark_toggle_rect, "*", BrowserFlag.On, star_hover, star_fg)
+
+    val bb = layout.bookmark_bar_rect
+    if bb.width.value > 0 and bb.height.value > 0:
+        sw.draw_rect_filled(bb.x.value, bb.y.value, bb.width.value, bb.height.value, CHROME_BOOKMARK_BAR_BG)
+        sw.draw_rect_filled(0, bb.y.value + bb.height.value - 1, bb.width.value, 1, CHROME_BORDER)
+        var i = 0
+        while i < layout.bookmark_rects.len() and i < layout.bookmark_items.len():
+            val r = layout.bookmark_rects[i]
+            val item = layout.bookmark_items[i]
+            sw.draw_rect_filled(r.x.value, r.y.value, r.width.value, r.height.value, CHROME_BOOKMARK_PILL_BG)
+            sw.draw_rect(r.x.value, r.y.value, r.width.value, r.height.value, CHROME_BORDER)
+            val label_raw = if item.title != "": item.title else: item.url
+            val max_c = if r.width.value > 16: (r.width.value - 12) / 7 else: 1
+            sw.draw_text(r.x.value + 6, r.y.value + 5, _truncate_label(label_raw, max_c), CHROME_TEXT_PRIMARY, 11)
+            i = i + 1
+
+    val sb = layout.status_bar_rect
+    if sb.width.value > 0 and sb.height.value > 0:
+        sw.draw_rect_filled(sb.x.value, sb.y.value, sb.width.value, sb.height.value, CHROME_BG)
+        sw.draw_rect_filled(0, sb.y.value, sb.width.value, 1, CHROME_BORDER)
+        val status_txt = if summary.status_message != "": summary.status_message else: summary.current_url
+        val max_s = if sb.width.value > 20: (sb.width.value - 16) / 7 else: 1
+        sw.draw_text(sb.x.value + 8, sb.y.value + 5, _truncate_label(status_txt, max_s), CHROME_TEXT_DIM, 11)
+
+pub class BrowserShellCompositor:
+    sw: SoftwareBackend
+    initialized: BrowserFlag
+    surface_extent: BrowserViewportExtent
+    backend_preference: BrowserBackendPreference
+    chrome_dirty: BrowserFlag
+    page_dirty: BrowserFlag
+    last_layout: BrowserChromeLayout
+    last_page_pixels: [u32]
+    last_backend_label: text
+    last_backend_reason: text
+
+impl BrowserShellCompositor:
+    static fn create(extent: BrowserViewportExtent, pref: BrowserBackendPreference) -> BrowserShellCompositor:
+        val empty_layout = browser_compute_chrome_layout(extent, [], BrowserFlag.On)
+        BrowserShellCompositor(
+            sw: SoftwareBackend.create(),
+            initialized: BrowserFlag.Off,
+            surface_extent: extent,
+            backend_preference: pref,
+            chrome_dirty: BrowserFlag.On,
+            page_dirty: BrowserFlag.On,
+            last_layout: empty_layout,
+            last_page_pixels: [],
+            last_backend_label: "cpu",
+            last_backend_reason: ""
+        )
+
+    me resize(extent: BrowserViewportExtent):
+        if extent.width.value <= 0 or extent.height.value <= 0:
+            return
+        if extent.width.value != self.surface_extent.width.value or extent.height.value != self.surface_extent.height.value:
+            self.surface_extent = extent
+            self.initialized = BrowserFlag.Off
+            self.chrome_dirty = BrowserFlag.On
+            self.page_dirty = BrowserFlag.On
+
+    me mark_chrome_dirty():
+        self.chrome_dirty = BrowserFlag.On
+
+    me mark_page_dirty():
+        self.page_dirty = BrowserFlag.On
+        self.chrome_dirty = BrowserFlag.On
+
+    me composite_frame(
+        controller: BrowserNavigationController,
+        page_html: text,
+        scroll_y: BrowserScrollOffset,
+        hovered: BrowserChromeTargetKind
+    ) -> BrowserRenderFrameBuffer:
+        """Composite chrome + page using reusable SoftwareBackend buffer and
+        dirty-tile readback, then present via VulkanBackend or CPU."""
+        val w = self.surface_extent.width.value
+        val h = self.surface_extent.height.value
+        if w <= 0 or h <= 0:
+            return BrowserRenderFrameBuffer(
+                width: self.surface_extent.width,
+                height: self.surface_extent.height,
+                pixels: [],
+                backend: "refused",
+                reason: "invalid viewport"
+            )
+        val layout = browser_compute_chrome_layout(
+            self.surface_extent, controller.bookmarks(), controller.show_bookmarks_bar
+        )
+        val layout_changed = (
+            layout.content_rect.y.value != self.last_layout.content_rect.y.value or
+            layout.content_rect.height.value != self.last_layout.content_rect.height.value
+        )
+        if self.initialized == BrowserFlag.Off:
+            val _ = self.sw.init_with_initial_color(w, h, CHROME_ADDR_BG)
+            self.initialized = BrowserFlag.On
+            self.chrome_dirty = BrowserFlag.On
+            self.page_dirty = BrowserFlag.On
+        elif layout_changed:
+            self.page_dirty = BrowserFlag.On
+            self.chrome_dirty = BrowserFlag.On
+
+        self.last_layout = layout
+        val cr = layout.content_rect
+        if self.page_dirty == BrowserFlag.On and cr.width.value > 0 and cr.height.value > 0:
+            val content_extent = BrowserViewportExtent(width: cr.width, height: cr.height)
+            val content_frame = browser_render_html_with_backend(
+                controller.session.current_url,
+                page_html,
+                content_extent,
+                scroll_y,
+                BrowserBackendPreference.Cpu
+            )
+            if content_frame.pixels.len() == (cr.width.value * cr.height.value).to_i64():
+                self.sw.draw_image(cr.x.value, cr.y.value, cr.width.value, cr.height.value, content_frame.pixels)
+                self.last_page_pixels = content_frame.pixels
+            else:
+                self.sw.draw_rect_filled(cr.x.value, cr.y.value, cr.width.value, cr.height.value, CHROME_CONTENT_FALLBACK_BG)
+            self.page_dirty = BrowserFlag.Off
+            self.chrome_dirty = BrowserFlag.On
+
+        if self.chrome_dirty == BrowserFlag.On:
+            _paint_chrome_onto_sw(self.sw, layout, controller, hovered)
+            self.chrome_dirty = BrowserFlag.Off
+
+        val pixels = self.sw.read_pixels_damaged(16)
+        self.sw.present()
+        val presented = browser_present_pixels_with_backend(
+            pixels, self.surface_extent, self.backend_preference
+        )
+        self.last_backend_label = presented.backend
+        self.last_backend_reason = presented.reason
+        presented
+
+# =========================================================================
+# Interactive Shell Session (Events, Hit-Testing, Automation Hooks)
+# =========================================================================
+
+fn _update_modifier(mods: BrowserModifiers, canon: i64, flag: BrowserModifierFlag) -> BrowserModifiers:
+    BrowserModifiers(
+        shift: if canon == CANON_SHIFT: flag else: mods.shift,
+        ctrl: if canon == CANON_CTRL: flag else: mods.ctrl,
+        alt: if canon == CANON_ALT: flag else: mods.alt,
+        meta: if canon == CANON_META: flag else: mods.meta
+    )
+
+fn _is_printable_text(s: text) -> BrowserFlag:
+    if s == "":
+        return BrowserFlag.Off
+    var i: i64 = 0
+    while i < s.byte_len():
+        val b = s.byte_at(i)
+        if b < 32 or b == 127:
+            return BrowserFlag.Off
+        i = i + 1
+    BrowserFlag.On
+
+pub class BrowserShellSession:
+    controller: BrowserNavigationController
+    compositor: BrowserShellCompositor
+    scroll_y: BrowserScrollOffset
+    max_scroll_y: BrowserScrollOffset
+    cursor: BrowserPoint
+    hovered_target: BrowserChromeTargetKind
+    active_modifiers: BrowserModifiers
+    should_close: BrowserFlag
+    page_html: text
+    ui_access_port: BrowserPortNumber
+
+impl BrowserShellSession:
+    static fn create_headless(config: BrowserShellConfig, extent: BrowserViewportExtent) -> Result<BrowserShellSession, text>:
+        val bpath = if config.bookmarks_file != "": config.bookmarks_file else: ""
+        var ctrl = BrowserNavigationController.create_headless(bpath)
+        if config.import_bookmarks_json != "":
+            val imported = import_bookmarks_json_file(config.import_bookmarks_json)?
+            val _ = ctrl.load_bookmark_snapshot(imported)
+            if bpath != "":
+                val _ = ctrl.persist_bookmarks()?
+        elif bpath != "":
+            val _ = ctrl.load_persisted_bookmarks()?
+        val start_url = if config.initial_url != "": config.initial_url else: "simple://home"
+        val _ = ctrl.navigate_to(start_url)
+        var session = BrowserShellSession(
+            controller: ctrl,
+            compositor: BrowserShellCompositor.create(extent, config.backend_preference),
+            scroll_y: BrowserScrollOffset(value: 0),
+            max_scroll_y: BrowserScrollOffset(value: 0),
+            cursor: BrowserPoint(x: BrowserCoord(value: 0), y: BrowserCoord(value: 0)),
+            hovered_target: BrowserChromeTargetKind.None,
+            active_modifiers: BrowserModifiers.none(),
+            should_close: BrowserFlag.Off,
+            page_html: BROWSER_HOME_HTML,
+            ui_access_port: config.ui_access_port
+        )
+        session._refresh_page_html()
+        Ok(session)
+
+    static fn create_live(config: BrowserShellConfig, extent: BrowserViewportExtent) -> Result<BrowserShellSession, text>:
+        val bpath = if config.bookmarks_file != "": config.bookmarks_file else: bookmark_store_default_path()
+        var ctrl = BrowserNavigationController.create_live(bpath)
+        val _ = ctrl.load_persisted_bookmarks()?
+        if config.import_bookmarks_json != "":
+            val imported = import_bookmarks_json_file(config.import_bookmarks_json)?
+            val _ = ctrl.load_bookmark_snapshot(imported)
+            val _ = ctrl.persist_bookmarks()?
+        if config.export_bookmarks_json != "":
+            val _ = export_bookmarks_json_file(config.export_bookmarks_json, ctrl.bookmark_snapshot())?
+        val start_url = if config.initial_url != "": config.initial_url else: "simple://home"
+        val _ = ctrl.navigate_to(start_url)
+        var session = BrowserShellSession(
+            controller: ctrl,
+            compositor: BrowserShellCompositor.create(extent, config.backend_preference),
+            scroll_y: BrowserScrollOffset(value: 0),
+            max_scroll_y: BrowserScrollOffset(value: 0),
+            cursor: BrowserPoint(x: BrowserCoord(value: 0), y: BrowserCoord(value: 0)),
+            hovered_target: BrowserChromeTargetKind.None,
+            active_modifiers: BrowserModifiers.none(),
+            should_close: BrowserFlag.Off,
+            page_html: BROWSER_HOME_HTML,
+            ui_access_port: config.ui_access_port
+        )
+        session._refresh_page_html()
+        Ok(session)
+
+    me _refresh_page_html():
+        if self.controller.last_error != "" and self.controller.session.current_url == "about:blank":
+            self.page_html = browser_error_page_html(
+                self.controller.current_display_address(), self.controller.last_error
+            )
+            self.max_scroll_y = BrowserScrollOffset(value: 0)
+            self.scroll_y = BrowserScrollOffset(value: 0)
+            return
+        val src = self.controller.session.source_html
+        self.page_html = if src != "": src else: BROWSER_HOME_HTML
+        val layout = self.current_chrome_layout()
+        val cw = layout.content_rect.width.value
+        val ch = layout.content_rect.height.value
+        if cw > 0 and ch > 0 and self.controller.live_fetch_enabled == BrowserFlag.On:
+            val probe = simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time(
+                self.page_html, cw, ch, 0, self.scroll_y.value, browser_text_input_overlay_empty()
+            )
+            self.max_scroll_y = BrowserScrollOffset(value: if probe.max_scroll_y > 0: probe.max_scroll_y else: 0)
+            self.scroll_y = BrowserScrollOffset(value: probe.resolved_scroll_y)
+
+    fn current_chrome_layout() -> BrowserChromeLayout:
+        browser_compute_chrome_layout(
+            self.compositor.surface_extent,
+            self.controller.bookmarks(),
+            self.controller.show_bookmarks_bar
+        )
+
+    me _clamp_scroll_delta(delta: i32) -> BrowserFlag:
+        val prev = self.scroll_y.value
+        var next = prev + delta
+        if next < 0:
+            next = 0
+        if self.max_scroll_y.value >= 0 and next > self.max_scroll_y.value:
+            next = self.max_scroll_y.value
+        self.scroll_y = BrowserScrollOffset(value: next)
+        if next != prev:
+            self.compositor.mark_page_dirty()
+            return BrowserFlag.On
+        BrowserFlag.Off
+
+    me _handle_pointer_down(point: BrowserPoint) -> BrowserFlag:
+        val layout = self.current_chrome_layout()
+        val hit = browser_chrome_hit_test(layout, point)
+        match hit.kind:
+            case BrowserChromeTargetKind.BackButton:
+                val out = self.controller.go_back()
+                if out.rendered == BrowserFlag.On:
+                    self.scroll_y = BrowserScrollOffset(value: 0)
+                    self._refresh_page_html()
+                    self.compositor.mark_page_dirty()
+                else:
+                    self.compositor.mark_chrome_dirty()
+                BrowserFlag.On
+            case BrowserChromeTargetKind.ForwardButton:
+                val out = self.controller.go_forward()
+                if out.rendered == BrowserFlag.On:
+                    self.scroll_y = BrowserScrollOffset(value: 0)
+                    self._refresh_page_html()
+                    self.compositor.mark_page_dirty()
+                else:
+                    self.compositor.mark_chrome_dirty()
+                BrowserFlag.On
+            case BrowserChromeTargetKind.RefreshOrStopButton:
+                val out = self.controller.reload_or_stop()
+                if out.rendered == BrowserFlag.On:
+                    self._refresh_page_html()
+                    self.compositor.mark_page_dirty()
+                else:
+                    self.compositor.mark_chrome_dirty()
+                BrowserFlag.On
+            case BrowserChromeTargetKind.SecurityBadge:
+                self.controller.blur_address_bar()
+                val sec = browser_url_security_level(self.controller.session.current_url)
+                self.controller.status_message = "Security: {browser_security_badge_text(sec)} ({self.controller.session.current_url})"
+                self.compositor.mark_chrome_dirty()
+                BrowserFlag.On
+            case BrowserChromeTargetKind.AddressInput:
+                self.controller.focus_address_bar(BrowserFlag.Off)
+                self.compositor.mark_chrome_dirty()
+                BrowserFlag.On
+            case BrowserChromeTargetKind.GoButton:
+                val out = self.controller.submit_address()
+                if out.rendered == BrowserFlag.On:
+                    self.scroll_y = BrowserScrollOffset(value: 0)
+                    self._refresh_page_html()
+                    self.compositor.mark_page_dirty()
+                else:
+                    self.compositor.mark_chrome_dirty()
+                BrowserFlag.On
+            case BrowserChromeTargetKind.BookmarkToggleButton:
+                val _ = self.controller.toggle_current_bookmark()
+                self.compositor.mark_chrome_dirty()
+                BrowserFlag.On
+            case BrowserChromeTargetKind.BookmarkBarItem:
+                if hit.bookmark_url != "":
+                    val out = self.controller.navigate_to(hit.bookmark_url)
+                    if out.rendered == BrowserFlag.On:
+                        self.scroll_y = BrowserScrollOffset(value: 0)
+                        self._refresh_page_html()
+                        self.compositor.mark_page_dirty()
+                    else:
+                        self.compositor.mark_chrome_dirty()
+                    return BrowserFlag.On
+                BrowserFlag.Off
+            case BrowserChromeTargetKind.ContentViewport:
+                self.controller.blur_address_bar()
+                val cr = layout.content_rect
+                if cr.width.value > 0 and cr.height.value > 0:
+                    val rel_x = point.x.value - cr.x.value
+                    val rel_y = point.y.value - cr.y.value
+                    val dom_hit = browser_hit_test_link_or_button(
+                        self.page_html, cr.width.value, cr.height.value,
+                        self.scroll_y.value, rel_x, rel_y
+                    )
+                    if dom_hit.kind == "link":
+                        val target_url = browser_resolve_relative_url(
+                            self.controller.session.current_url, dom_hit.href
+                        )
+                        if target_url != "":
+                            val out = self.controller.navigate_to(target_url)
+                            if out.rendered == BrowserFlag.On:
+                                self.scroll_y = BrowserScrollOffset(value: 0)
+                                self._refresh_page_html()
+                                self.compositor.mark_page_dirty()
+                            else:
+                                self.compositor.mark_chrome_dirty()
+                            return BrowserFlag.On
+                    elif dom_hit.kind == "button":
+                        val label = if dom_hit.button_label != "": dom_hit.button_label else: dom_hit.button_id
+                        self.controller.status_message = "button:{label}"
+                self.compositor.mark_chrome_dirty()
+                BrowserFlag.On
+            case BrowserChromeTargetKind.None:
+                BrowserFlag.Off
+
+    me _handle_key_down(ev: BrowserWindowEvent) -> BrowserFlag:
+        val canon = winit_keycode_to_canon(ev.keycode.value)
+        if canon == CANON_SHIFT or canon == CANON_CTRL or canon == CANON_ALT or canon == CANON_META:
+            self.active_modifiers = _update_modifier(self.active_modifiers, canon, BrowserModifierFlag.Active)
+            return BrowserFlag.Off
+        val has_accel = (
+            self.active_modifiers.has_primary_accel() == BrowserFlag.On or
+            ev.modifiers.has_primary_accel() == BrowserFlag.On
+        )
+        if has_accel:
+            if canon == CANON_L:
+                self.controller.focus_address_bar(BrowserFlag.On)
+                self.compositor.mark_chrome_dirty()
+                return BrowserFlag.On
+            if canon == CANON_R:
+                val out = self.controller.reload()
+                if out.rendered == BrowserFlag.On:
+                    self._refresh_page_html()
+                    self.compositor.mark_page_dirty()
+                else:
+                    self.compositor.mark_chrome_dirty()
+                return BrowserFlag.On
+            if canon == CANON_D:
+                val _ = self.controller.toggle_current_bookmark()
+                self.compositor.mark_chrome_dirty()
+                return BrowserFlag.On
+            if canon == CANON_Q:
+                self.should_close = BrowserFlag.On
+                return BrowserFlag.Off
+            if canon == CANON_LEFT:
+                val out = self.controller.go_back()
+                if out.rendered == BrowserFlag.On:
+                    self.scroll_y = BrowserScrollOffset(value: 0)
+                    self._refresh_page_html()
+                    self.compositor.mark_page_dirty()
+                else:
+                    self.compositor.mark_chrome_dirty()
+                return BrowserFlag.On
+            if canon == CANON_RIGHT:
+                val out = self.controller.go_forward()
+                if out.rendered == BrowserFlag.On:
+                    self.scroll_y = BrowserScrollOffset(value: 0)
+                    self._refresh_page_html()
+                    self.compositor.mark_page_dirty()
+                else:
+                    self.compositor.mark_chrome_dirty()
+                return BrowserFlag.On
+
+        if self.controller.address_focused == BrowserFocusTarget.AddressInput:
+            if canon == CANON_ENTER:
+                val out = self.controller.submit_address()
+                if out.rendered == BrowserFlag.On:
+                    self.scroll_y = BrowserScrollOffset(value: 0)
+                    self._refresh_page_html()
+                    self.compositor.mark_page_dirty()
+                else:
+                    self.compositor.mark_chrome_dirty()
+                return BrowserFlag.On
+            if canon == CANON_ESCAPE:
+                self.controller.revert_address_bar()
+                self.compositor.mark_chrome_dirty()
+                return BrowserFlag.On
+            if canon == CANON_BACKSPACE:
+                if self.controller.backspace_address() == BrowserFlag.On:
+                    self.compositor.mark_chrome_dirty()
+                    return BrowserFlag.On
+                return BrowserFlag.Off
+            if canon == CANON_DELETE:
+                if self.controller.delete_address() == BrowserFlag.On:
+                    self.compositor.mark_chrome_dirty()
+                    return BrowserFlag.On
+                return BrowserFlag.Off
+            if canon == CANON_LEFT:
+                self.controller.move_address_cursor(BrowserCoord(value: -1))
+                self.compositor.mark_chrome_dirty()
+                return BrowserFlag.On
+            if canon == CANON_RIGHT:
+                self.controller.move_address_cursor(BrowserCoord(value: 1))
+                self.compositor.mark_chrome_dirty()
+                return BrowserFlag.On
+            if canon == CANON_HOME:
+                self.controller.home_address_cursor()
+                self.compositor.mark_chrome_dirty()
+                return BrowserFlag.On
+            if canon == CANON_END:
+                self.controller.end_address_cursor()
+                self.compositor.mark_chrome_dirty()
+                return BrowserFlag.On
+            return BrowserFlag.Off
+
+        if canon == CANON_ESCAPE:
+            if self.controller.session.can_stop_loading():
+                val _ = self.controller.stop()
+                self.compositor.mark_chrome_dirty()
+                return BrowserFlag.On
+            self.should_close = BrowserFlag.On
+            return BrowserFlag.Off
+        if canon == CANON_F5 or canon == CANON_R:
+            val out = self.controller.reload()
+            if out.rendered == BrowserFlag.On:
+                self._refresh_page_html()
+                self.compositor.mark_page_dirty()
+            else:
+                self.compositor.mark_chrome_dirty()
+            return BrowserFlag.On
+        if canon == CANON_LEFT or canon == CANON_BACKSPACE:
+            val out = self.controller.go_back()
+            if out.rendered == BrowserFlag.On:
+                self.scroll_y = BrowserScrollOffset(value: 0)
+                self._refresh_page_html()
+                self.compositor.mark_page_dirty()
+            else:
+                self.compositor.mark_chrome_dirty()
+            return BrowserFlag.On
+        if canon == CANON_RIGHT:
+            val out = self.controller.go_forward()
+            if out.rendered == BrowserFlag.On:
+                self.scroll_y = BrowserScrollOffset(value: 0)
+                self._refresh_page_html()
+                self.compositor.mark_page_dirty()
+            else:
+                self.compositor.mark_chrome_dirty()
+            return BrowserFlag.On
+        val layout = self.current_chrome_layout()
+        val page_step = if layout.content_rect.height.value > 120:
+            layout.content_rect.height.value * 4 / 5
+        else:
+            120
+        if canon == CANON_DOWN:
+            return self._clamp_scroll_delta(60)
+        if canon == CANON_UP:
+            return self._clamp_scroll_delta(-60)
+        if canon == CANON_PAGEDOWN:
+            return self._clamp_scroll_delta(page_step)
+        if canon == CANON_PAGEUP:
+            return self._clamp_scroll_delta(0 - page_step)
+        if canon == CANON_HOME:
+            return self._clamp_scroll_delta(0 - self.scroll_y.value)
+        if canon == CANON_END:
+            return self._clamp_scroll_delta(self.max_scroll_y.value - self.scroll_y.value)
+        BrowserFlag.Off
+
+    me apply_window_event(ev: BrowserWindowEvent) -> BrowserFlag:
+        """Apply one nominal window event and return BrowserFlag.On if redraw is needed."""
+        match ev.kind:
+            case BrowserWindowEventKind.Close:
+                self.should_close = BrowserFlag.On
+                BrowserFlag.Off
+            case BrowserWindowEventKind.Resized:
+                if ev.width.value > 0 and ev.height.value > 0:
+                    self.compositor.resize(BrowserViewportExtent(width: ev.width, height: ev.height))
+                    self._refresh_page_html()
+                    return BrowserFlag.On
+                BrowserFlag.Off
+            case BrowserWindowEventKind.ScaleChanged:
+                if ev.width.value > 0 and ev.height.value > 0:
+                    self.compositor.resize(BrowserViewportExtent(width: ev.width, height: ev.height))
+                    self._refresh_page_html()
+                    return BrowserFlag.On
+                BrowserFlag.Off
+            case BrowserWindowEventKind.MouseMove:
+                self.cursor = BrowserPoint(x: ev.x, y: ev.y)
+                val hit = browser_chrome_hit_test(self.current_chrome_layout(), self.cursor)
+                if hit.kind != self.hovered_target:
+                    self.hovered_target = hit.kind
+                    self.compositor.mark_chrome_dirty()
+                    return BrowserFlag.On
+                BrowserFlag.Off
+            case BrowserWindowEventKind.MouseDown:
+                self.cursor = BrowserPoint(x: ev.x, y: ev.y)
+                if ev.button.value == 0:
+                    return self._handle_pointer_down(self.cursor)
+                BrowserFlag.Off
+            case BrowserWindowEventKind.MouseWheel:
+                self._clamp_scroll_delta(ev.wheel_y.value)
+            case BrowserWindowEventKind.TextInput:
+                val accel = (
+                    self.active_modifiers.has_primary_accel() == BrowserFlag.On or
+                    ev.modifiers.has_primary_accel() == BrowserFlag.On
+                )
+                if not accel and self.controller.address_focused == BrowserFocusTarget.AddressInput:
+                    if _is_printable_text(ev.text_ch) == BrowserFlag.On:
+                        if self.controller.type_address_text(ev.text_ch) == BrowserFlag.On:
+                            self.compositor.mark_chrome_dirty()
+                            return BrowserFlag.On
+                BrowserFlag.Off
+            case BrowserWindowEventKind.KeyDown:
+                self._handle_key_down(ev)
+            case BrowserWindowEventKind.KeyUp:
+                val canon = winit_keycode_to_canon(ev.keycode.value)
+                if canon == CANON_SHIFT or canon == CANON_CTRL or canon == CANON_ALT or canon == CANON_META:
+                    self.active_modifiers = _update_modifier(self.active_modifiers, canon, BrowserModifierFlag.Unset)
+                BrowserFlag.Off
+            case _:
+                BrowserFlag.Off
+
+    me render_current_frame() -> BrowserRenderFrameBuffer:
+        self.compositor.composite_frame(
+            self.controller,
+            self.page_html,
+            self.scroll_y,
+            self.hovered_target
+        )
+
+    me ui_access_snapshot() -> UiAccessSnapshot:
+        self.controller.session.ui_access_snapshot()
+
+    me ui_access_snapshot_json() -> text:
+        ui_access_snapshot_to_json(self.ui_access_snapshot())
+
+    me ui_access_act(request: WinTextActionRequest) -> WinTextActionResult:
+        val res = self.controller.session.ui_access_act(request)
+        if res.ok:
+            if request.action == "click" or request.action == "submit":
+                if self.controller.session.is_loading and self.controller.live_fetch_enabled == BrowserFlag.On:
+                    val _ = self.controller.pump_pending_document()
+                self._refresh_page_html()
+                self.compositor.mark_page_dirty()
+            else:
+                self.compositor.mark_chrome_dirty()
+        res
+
+pub fn browser_run_interactive_shell(config: BrowserShellConfig) -> BrowserFlag:
+    """Launch the interactive GUI browser window and run the live event loop."""
+    val vp = browser_viewport()
+    val req_extent = BrowserViewportExtent(
+        width: BrowserPixelSize(value: vp.width),
+        height: BrowserPixelSize(value: vp.height)
+    )
+    val start_url = if config.initial_url != "": config.initial_url else: "simple://home"
+    val created = browser_window_open_extent(start_url, req_extent)
+    match created:
+        case None:
+            return BrowserFlag.Off
+        case Some(gui):
+            val drawable = browser_window_drawable_extent(gui, req_extent)
+            var shell = match BrowserShellSession.create_live(config, drawable):
+                Ok(s): s
+                Err(reason):
+                    print "Error: failed to initialize browser shell: {reason}"
+                    gui.close()
+                    return BrowserFlag.Off
+            if config.ui_access_port.value > 0:
+                print "browser ui-access: port={config.ui_access_port.value} protocol=ui_access_snapshot_v1"
+            var needs_render = BrowserFlag.On
+            var pending_resize = BrowserFlag.Off
+            var pending_extent = drawable
+            var quiet_ms: i64 = 0
+            while shell.should_close == BrowserFlag.Off:
+                if needs_render == BrowserFlag.On:
+                    val frame = shell.render_current_frame()
+                    val summary = shell.controller.state_summary()
+                    val why = if frame.reason != "": " ({frame.reason})" else: ""
+                    print "browser window: url={summary.current_url} security={summary.security_badge_label} scroll_y={shell.scroll_y.value}/{shell.max_scroll_y.value} drawable={frame.width.value}x{frame.height.value}px backend={frame.backend}{why}"
+                    val dump = browser_dump_png_if_requested(frame.pixels, frame.width.value, frame.height.value)
+                    if dump != "":
+                        print dump
+                    if browser_window_present_frame(gui, frame) == BrowserFlag.Off:
+                        gui.close()
+                        return BrowserFlag.Off
+                    needs_render = BrowserFlag.Off
+
+                val ev = browser_window_poll_event(gui)
+                match ev.kind:
+                    case BrowserWindowEventKind.None:
+                        browser_window_sleep(BrowserTimeMillis(value: 16))
+                        if pending_resize == BrowserFlag.On:
+                            quiet_ms = quiet_ms + 16
+                            if quiet_ms >= 150:
+                                val resize_ev = BrowserWindowEvent(
+                                    kind: BrowserWindowEventKind.Resized,
+                                    x: BrowserCoord(value: 0),
+                                    y: BrowserCoord(value: 0),
+                                    width: pending_extent.width,
+                                    height: pending_extent.height,
+                                    wheel_x: BrowserWheelDelta(value: 0),
+                                    wheel_y: BrowserWheelDelta(value: 0),
+                                    button: BrowserMouseButton(value: 0),
+                                    keycode: BrowserKeyCode(value: 0),
+                                    scancode: BrowserScanCode(value: 0),
+                                    text_ch: "",
+                                    modifiers: BrowserModifiers.none()
+                                )
+                                if shell.apply_window_event(resize_ev) == BrowserFlag.On:
+                                    needs_render = BrowserFlag.On
+                                pending_resize = BrowserFlag.Off
+                                quiet_ms = 0
+                    case BrowserWindowEventKind.Resized:
+                        if ev.width.value > 0 and ev.height.value > 0:
+                            pending_extent = BrowserViewportExtent(width: ev.width, height: ev.height)
+                            pending_resize = BrowserFlag.On
+                            quiet_ms = 0
+                    case _:
+                        if shell.apply_window_event(ev) == BrowserFlag.On:
+                            needs_render = BrowserFlag.On
+            gui.close()
+            BrowserFlag.On
+
+export browser_compute_chrome_layout, browser_chrome_hit_test
+export BrowserShellCompositor, BrowserShellSession, browser_run_interactive_shell

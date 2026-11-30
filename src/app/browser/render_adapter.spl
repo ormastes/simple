@@ -19,7 +19,8 @@ use app.ui.render.html.{html_page, html_escape, css_dark_theme, css_light_theme,
 use app.ui.render.ansi.{colorize, BOLD, DIM, CYAN, GREEN, RED}
 use app.ui.render.css.{css_for_components}
 use app.browser.render_lane.{browser_render_html_to_pixel_array, browser_render_html_frame,
-    browser_render_html_frame_at_scroll, browser_render_lane_selected, BrowserVulkanFrame}
+    browser_render_html_frame_at_scroll, browser_render_html_frame_via_at_scroll,
+    browser_render_lane_selected, browser_render_lane_for_backend, BrowserVulkanFrame}
 use std.io_runtime.{env_get, file_write_bytes}
 use std.common.image.png_encode.{encode_argb_to_png_rgb}
 use app.browser.sandbox_status.{browser_sandbox_status}
@@ -27,7 +28,13 @@ use app.browser.sandbox_routing.{browser_sandbox_worker_executable}
 use app.browser.sandbox_render.{browser_sandbox_render_pixels}
 use app.browser.page_loader.{browser_load_page_html}
 use app.browser.subresource_pump.{browser_drain_subresources}
-use app.browser.subresource_pump.{browser_drain_subresources}
+use app.browser.browser_types.{
+    BrowserBackendPreference, BrowserViewportExtent, BrowserScrollOffset,
+    BrowserRenderFrameBuffer, BrowserSecurityLevel
+}
+use app.browser.navigation_controller.{
+    browser_url_security_level, browser_security_badge_text
+}
 use std.gc_async_mut.web.browser_session.{BrowserSession}
 use std.gc_async_mut.web.browser_session_runtime.*
 use std.gc_async_mut.web.browser_session_loading.*
@@ -425,10 +432,75 @@ fn browser_css() -> text:
     s = "{s}  color: var(--text-dim, #8b949e);\n"
     s = "{s}  padding: 4px 12px;\n"
     s = "{s}}\n"
+    s = "{s}.browser-security-badge {\n"
+    s = "{s}  font-size: 11px;\n"
+    s = "{s}  padding: 2px 8px;\n"
+    s = "{s}  border-radius: 10px;\n"
+    s = "{s}  font-family: monospace;\n"
+    s = "{s}}\n"
     return s
+
+pub fn browser_security_badge_label(url: text) -> text:
+    """Human-readable security badge label for the chrome address bar."""
+    browser_security_badge_text(browser_url_security_level(url))
+
+pub fn browser_render_html_with_backend(
+    url: text,
+    html: text,
+    extent: BrowserViewportExtent,
+    scroll: BrowserScrollOffset,
+    pref: BrowserBackendPreference
+) -> BrowserRenderFrameBuffer:
+    """Render an already-loaded HTML document at `extent` and `scroll` through
+    the requested backend preference (`vulkan|cpu|auto`), preserving sandbox
+    and BrowserSession gates."""
+    val w = extent.width.value
+    val h = extent.height.value
+    val scroll_y = scroll.value
+    if w <= 0 or h <= 0:
+        return BrowserRenderFrameBuffer(
+            width: extent.width, height: extent.height,
+            pixels: [], backend: "refused", reason: "invalid viewport"
+        )
+    val sandbox = browser_sandbox_status()
+    if sandbox.requested:
+        if not sandbox.jailed:
+            return BrowserRenderFrameBuffer(
+                width: extent.width, height: extent.height,
+                pixels: [], backend: "refused", reason: "sandbox not jailed"
+            )
+        match browser_sandbox_render_pixels(
+            browser_sandbox_worker_executable(), html, w, h
+        ):
+            Ok(pixels):
+                return BrowserRenderFrameBuffer(
+                    width: extent.width, height: extent.height,
+                    pixels: pixels, backend: "sandbox-worker", reason: ""
+                )
+            Err(_):
+                return BrowserRenderFrameBuffer(
+                    width: extent.width, height: extent.height,
+                    pixels: [], backend: "refused", reason: "sandbox worker failed"
+                )
+    if browser_document_needs_session(html):
+        return BrowserRenderFrameBuffer(
+            width: extent.width, height: extent.height,
+            pixels: browser_session_pixels_at_time(url, html, w, h, 0),
+            backend: "cpu-session", reason: ""
+        )
+    val lane = browser_render_lane_for_backend(pref)
+    val frame = browser_render_html_frame_via_at_scroll(lane, html, w, h, scroll_y)
+    BrowserRenderFrameBuffer(
+        width: extent.width,
+        height: extent.height,
+        pixels: frame.pixels,
+        backend: frame.backend,
+        reason: frame.reason
+    )
 
 fn browser_chrome_html(url: text) -> text:
     """Tab strip + address bar wrapping the loaded page's real content."""
+    val badge = html_escape(browser_security_badge_label(url))
     var h = ""
     h = "{h}<div class=\"browser-container\">\n"
     h = "{h}  <div class=\"browser-tabstrip\">\n"
@@ -438,6 +510,7 @@ fn browser_chrome_html(url: text) -> text:
     h = "{h}    <span class=\"browser-nav-btn\">&larr;</span>\n"
     h = "{h}    <span class=\"browser-nav-btn\">&rarr;</span>\n"
     h = "{h}    <span class=\"browser-nav-btn\">&#8635;</span>\n"
+    h = "{h}    <span class=\"browser-security-badge\">" + badge + "</span>\n"
     h = "{h}    <div class=\"browser-address\">" + html_escape(url) + "</div>\n"
     h = "{h}  </div>\n"
     h = "{h}  <div class=\"browser-viewport\">\n"
