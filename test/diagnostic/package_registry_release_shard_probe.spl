@@ -1,0 +1,57 @@
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
+use app.pkg.registry_release_shard.{PackageReleaseShardTrust, verify_package_release_shard, _bind_release_shard_reference}
+use std.common.sdn.value.{SdnValue}
+
+fn main() -> i64:
+    val identity = PackageDescriptorIdentity(registry: "simple.official", name: "@alice/editor", version: "1.2.0", kind: "app")
+    val digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    val trust = PackageReleaseShardTrust(registry: identity.registry, shard: "a0", expected_sha256: digest,
+        public_key: [], minimum_generation: 8, previous_sha256: Some(digest), minimum_policy_revision: 3, now_unix_seconds: 100)
+    match verify_package_release_shard([97u8], [], trust, identity):
+        case Ok(_):
+            print "FAIL accepted an unsigned release shard"
+            return 1
+        case Err(reason):
+            if not reason.contains("detached Ed25519"):
+                print "FAIL unexpected unsigned shard verdict: {reason}"
+                return 1
+    val release = SdnValue.Dict({"length": SdnValue.Int(1234), "sha256": SdnValue.String(digest),
+        "package": SdnValue.Dict({"registry": SdnValue.String(identity.registry), "name": SdnValue.String(identity.name),
+            "version": SdnValue.String(identity.version), "kind": SdnValue.String(identity.kind)})})
+    val accepted = _probe_release_shard(8, 3, 120, [release])
+    match _bind_release_shard_reference(accepted, digest, trust, identity):
+        case Ok(reference):
+            if reference.generation != 8 or reference.policy_revision != 3 or reference.sidecar.length != 1234:
+                print "FAIL signed shard fields changed during binding"
+                return 1
+        case Err(reason):
+            print "FAIL rejected matched release shard fields: {reason}"
+            return 1
+    if not _expect_shard_refusal(_probe_release_shard(7, 3, 120, [release]), digest, trust, identity, "rolls back"):
+        return 1
+    if not _expect_shard_refusal(_probe_release_shard(9, 2, 120, [release]), digest, trust, identity, "rolls back"):
+        return 1
+    if not _expect_shard_refusal(_probe_release_shard(9, 3, 100, [release]), digest, trust, identity, "expired"):
+        return 1
+    val different_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    if not _expect_shard_refusal(accepted, different_digest, trust, identity, "changes bytes"):
+        return 1
+    if not _expect_shard_refusal(_probe_release_shard(9, 3, 120, [release, release]), digest, trust, identity, "multiple references"):
+        return 1
+    print "PASS unsigned shard refusal and release binding, expiry, rollback and equivocation field checks"
+    0
+
+fn _probe_release_shard(generation: i64, policy: i64, expires: i64, releases: [SdnValue]) -> SdnValue:
+    SdnValue.Dict({"schema": SdnValue.String("simple-registry-release-shard/1"), "registry": SdnValue.String("simple.official"),
+        "shard": SdnValue.String("a0"), "generation": SdnValue.Int(generation), "policy_revision": SdnValue.Int(policy),
+        "issued_unix_seconds": SdnValue.Int(80), "expires_unix_seconds": SdnValue.Int(expires), "releases": SdnValue.Array(releases)})
+
+fn _expect_shard_refusal(record: SdnValue, digest: text, trust: PackageReleaseShardTrust, identity: PackageDescriptorIdentity,
+        diagnostic: text) -> bool:
+    match _bind_release_shard_reference(record, digest, trust, identity):
+        case Ok(_): print "FAIL accepted shard fields that should fail: {diagnostic}"
+        case Err(reason):
+            if reason.contains(diagnostic):
+                return true
+            print "FAIL unexpected shard field verdict: {reason}"
+    false

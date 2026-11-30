@@ -153,6 +153,13 @@ selection. The rc.71 probe passed length and digest preflight, identity and
 type refusal, and selection from decoded fields. Valid-byte digest/SDN round
 trip, snapshot authentication, and dependency decoding remain open.
 
+The release-shard reader now requires a delegated Ed25519 signature and the
+digest bound by the parent snapshot before it returns a sidecar reference. The
+rc.71 probe passed unsigned-input refusal and decoded-field cases for expiry,
+metadata/policy rollback, same-generation byte changes, and duplicate release
+references. Positive signed-byte execution, authentication of the parent
+snapshot, durable revision state, and applicable moderation remain open.
+
 The writer now generates `metadata/integrity.sdn` from the payload, and staging
 requires the exact same member set and per-file SHA-256 digests before writing
 files. The writer uses the SDN serializer's UTF-8 key ordering to sort payload

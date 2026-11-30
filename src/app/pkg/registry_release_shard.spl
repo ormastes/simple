@@ -1,0 +1,98 @@
+# Verify a release shard under a delegated key supplied by the trust provider.
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, require_package_identity_fields}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.release_sidecar.{PackageReleaseSidecarBinding, PACKAGE_RELEASE_SIDECAR_MAX_BYTES, _release_integer, _release_mapping, _release_text}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+use std.nogc_sync_mut.io.signature_sffi.{ed25519_verify_native_checked}
+
+pub struct PackageReleaseShardTrust:
+    registry: text
+    shard: text
+    expected_sha256: text
+    public_key: [u8]
+    minimum_generation: i64
+    previous_sha256: text?
+    minimum_policy_revision: i64
+    now_unix_seconds: i64
+
+pub struct PackageReleaseShardReference:
+    generation: i64
+    shard_sha256: text
+    policy_revision: i64
+    expires_unix_seconds: i64
+    sidecar: PackageReleaseSidecarBinding
+
+pub fn verify_package_release_shard(data: [u8], signature: [u8], trust: PackageReleaseShardTrust,
+        expected: PackageDescriptorIdentity) -> Result<PackageReleaseShardReference, text>:
+    if data.len() < 1 or data.len() > 1048576:
+        return Err("Package release shard exceeds its byte limit or is empty")
+    if trust.public_key.len() != 32 or signature.len() != 64:
+        return Err("Package release shard requires a delegated key and detached Ed25519 signature")
+    if not sha256_lower_hex_valid(trust.expected_sha256):
+        return Err("Package release shard requires a trusted parent snapshot digest binding")
+    match ed25519_verify_native_checked(trust.public_key, data, signature):
+        case Err(reason): return Err("Cannot verify package release shard signature: {reason}")
+        case Ok(valid):
+            if not valid:
+                return Err("Package release shard signature is invalid")
+    val digest = package_bytes_sha256(data)?
+    if digest != trust.expected_sha256:
+        return Err("Package release shard digest differs from its trusted snapshot reference")
+    val limits = SdnStrictLimitsV1(max_source_bytes: 1048576, max_depth: 10, max_nodes: 32768,
+        max_rows: 0, max_cells: 0, max_columns: 0)
+    val record = match sdn_parse_strict_bytes_v1(data, limits):
+        case Ok(document): document.value
+        case Err(issue): return Err("Invalid signed package shard ({issue.code}) at line {issue.line}: {issue.message}")
+    _bind_release_shard_reference(record, digest, trust, expected)
+
+fn _bind_release_shard_reference(record: SdnValue, digest: text, trust: PackageReleaseShardTrust,
+        expected: PackageDescriptorIdentity) -> Result<PackageReleaseShardReference, text>:
+    if trust.registry == "" or expected.registry != trust.registry or trust.shard == "":
+        return Err("Package release shard requires a trusted registry and shard binding")
+    if trust.now_unix_seconds <= 0 or trust.minimum_generation < 0 or trust.minimum_policy_revision < 0:
+        return Err("Package release shard requires a valid clock and stored revision bounds")
+    if _release_text(record, "schema")? != "simple-registry-release-shard/1":
+        return Err("Unsupported package release shard schema")
+    if _release_text(record, "registry")? != trust.registry or _release_text(record, "shard")? != trust.shard:
+        return Err("Signed package release shard has a different registry or shard identity")
+    val generation = _release_integer(record, "generation")?
+    val policy_revision = _release_integer(record, "policy_revision")?
+    if generation == 0 or generation < trust.minimum_generation or policy_revision < trust.minimum_policy_revision:
+        return Err("Signed package release shard rolls back accepted metadata or policy")
+    if generation == trust.minimum_generation:
+        val previous = trust.previous_sha256 ?? ""
+        if not sha256_lower_hex_valid(previous) or previous != digest:
+            return Err("Signed package release shard changes bytes at the accepted generation")
+    val issued = _release_integer(record, "issued_unix_seconds")?
+    val expires = _release_integer(record, "expires_unix_seconds")?
+    if issued == 0 or issued > trust.now_unix_seconds or expires <= trust.now_unix_seconds:
+        return Err("Signed package release shard is expired or outside its validity window")
+    val sidecar = _find_release_shard_binding(record, expected)?
+    Ok(PackageReleaseShardReference(generation: generation, shard_sha256: digest, policy_revision: policy_revision,
+        expires_unix_seconds: expires, sidecar: sidecar))
+
+fn _find_release_shard_binding(record: SdnValue, expected: PackageDescriptorIdentity) -> Result<PackageReleaseSidecarBinding, text>:
+    val releases = match record.get("releases"):
+        case Some(SdnValue.Array(entries)): entries
+        case _: return Err("Signed package release shard requires a release list")
+    if releases.len() > 512:
+        return Err("Signed package release shard exceeds its release count limit")
+    var selected: PackageReleaseSidecarBinding? = None
+    for entry in releases:
+        val package = _release_mapping(entry, "package")?
+        if _release_text(package, "name")? != expected.name or _release_text(package, "version")? != expected.version:
+            continue
+        require_package_identity_fields(package, expected)?
+        if selected.?:
+            return Err("Signed package release shard has multiple references for the requested release")
+        val sha256 = _release_text(entry, "sha256")?
+        val length = _release_integer(entry, "length")?
+        if not sha256_lower_hex_valid(sha256) or length < 1 or length > PACKAGE_RELEASE_SIDECAR_MAX_BYTES:
+            return Err("Signed package release shard contains an invalid sidecar binding")
+        selected = Some(PackageReleaseSidecarBinding(identity: expected, sha256: sha256, length: length))
+    match selected:
+        case Some(binding): Ok(binding)
+        case None: Err("Signed package release shard does not contain the requested release")

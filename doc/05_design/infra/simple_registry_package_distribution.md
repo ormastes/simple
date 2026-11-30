@@ -161,6 +161,17 @@ before decoding. The first reader caps metadata at 1 MiB and 256 artifacts.
 Dependency, provenance, and location handling remain separate consumers of
 release and registry records.
 
+The release-shard reader accepts exact signed SDN bytes and a detached Ed25519
+signature. Its caller supplies the delegated key, registry/shard identity, and
+exact digest from the trusted parent snapshot, plus the recorded generation,
+policy floor, and clock. The `simple-registry-release-shard/1` document carries
+`registry`, `shard`, `generation`, `policy_revision`, `issued_unix_seconds`,
+`expires_unix_seconds`, and up to 512 `releases`. Each release binds its `package`
+identity to the sidecar `sha256` and byte `length`. The reader refuses stale
+revisions, changed bytes at the accepted generation, expired documents, and
+duplicate references to the requested release. Parent authentication, durable
+revision recording, and mandatory policy evaluation are separate gates.
+
 Public read resources are bounded HTTPS GETs: small descriptor, authenticated
 trust/snapshot, sparse version shards, complete dependency/target sidecars,
 revisioned expiring policy, optional non-authoritative search, immutable artifacts.
