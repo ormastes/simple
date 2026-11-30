@@ -82,6 +82,7 @@ use std.test_runner.test_runner_async.{run_tests_parallel_with_monitoring, get_c
 # GROUP 7b: QEMU test runner + classification
 use std.test_runner.test_classification.{separate_qemu_tests, classify_test_session, separate_session_tests}
 use std.test_runner.qemu_test_runner.{run_qemu_tests_all}
+use std.test_runner.parallel_progress.{persist_parallel_normal_progress}
 # Session sharing: daemon client + broker
 use app.test_daemon.client.{test_daemon_ensure_responsive, test_submit_and_wait, test_submit_native_and_wait, test_daemon_status, test_daemon_stop}
 use app.test_daemon.types.{TestDaemonConfig, test_daemon_config_default, TestResult}
@@ -519,7 +520,8 @@ fn run_tests(options: TestOptions) -> TestRunResult:
             execution_options,
             ckpt_passed: ckpt_passed,
             ckpt_failed: ckpt_failed,
-            ckpt_skipped: ckpt_skipped
+            ckpt_skipped: ckpt_skipped,
+            ckpt_completed: ckpt_completed
         )
         return cover_append_failures(reconcile_discovered_vs_executed(execution_paths, parallel_result, false), missing_covers)
 
@@ -687,7 +689,8 @@ fn run_tests_parallel_mode(
     options: TestOptions,
     ckpt_passed: i64,
     ckpt_failed: i64,
-    ckpt_skipped: i64
+    ckpt_skipped: i64,
+    ckpt_completed: [text]
 ) -> TestRunResult:
     val parallel_setup_start = time_now_unix_micros()
     val mode_name = mode_to_str(options.mode)
@@ -808,9 +811,6 @@ fn run_tests_parallel_mode(
     # Run normal files via parallel runner with resource governor
     val normal_results = run_tests_parallel_with_monitoring(normal_files, options, max_workers)
 
-    # Run QEMU files via session-sharing runner
-    val qemu_results = run_qemu_tests_all(qemu_files, options)
-
     # Combine results
     var total_passed = ckpt_passed
     var total_failed = ckpt_failed
@@ -848,6 +848,12 @@ fn run_tests_parallel_mode(
         if use_result_cache and not gate_declared_files.contains(result.path) and not result.path.contains("test/03_system/"):
             incremental_state.record_runner_result(result.path, result.passed, result.failed, result.skipped, result.duration_ms)
 
+    # Human receipts and durable raw outcomes precede QEMU admission. The
+    # authoritative SPEC FILE VERDICT emitter remains at final aggregation.
+    if not persist_parallel_normal_progress(normal_results, ckpt_completed, ckpt_passed, ckpt_failed, ckpt_skipped):
+        print "WARNING: could not persist parallel normal terminal receipts"
+
+    val qemu_results = run_qemu_tests_all(qemu_files, options)
     for result in qemu_results:
         total_passed = total_passed + result.passed
         total_failed = total_failed + result.failed
