@@ -344,33 +344,33 @@ are test oracles only. Filename/source-string/helper existence is insufficient.
 
 | ID | Obligation and required evidence | State |
 |---|---|---|
-| PKG-01 | Every public alias selects common real manifest/resolve/install semantics, including ambiguous registry import dispatch | Pending |
-| PKG-02 | Installed expected bytes exist; failed download/link/copy never writes successful activation receipt | Pending |
-| LOCK-01 | Warm/cold Git locks replay same commit after remote branch advances | Pending |
-| LOCK-02 | Frozen input mismatch refuses before solving; offline miss makes no network attempt | Pending |
+| PKG-01 | Every public alias selects common real manifest/resolve/install semantics, including ambiguous registry import dispatch | Partial. Windows native `pkg`, `install` and `snpm install` evidence. Full driver, updated manual and registry import-owner audit remain. |
+| PKG-02 | Installed expected bytes exist; failed download/link/copy never writes successful activation receipt | Partial. Windows native Git/path/signed-payload checks passed. Cross-platform failure and activation matrix remains. |
+| LOCK-01 | Warm/cold Git locks replay same commit after remote branch advances | Windows native cold and existing-view replay evidence. POSIX runtime evidence remains. |
+| LOCK-02 | Frozen input mismatch refuses before solving; offline miss makes no network attempt | Partial. Native frozen input and signed cached-lock refusal cases passed. Full offline no-traffic evidence remains. |
 | REG-01 | One identity/version/variant admits one digest; identical retry idempotent, different digest conflicts | Pending |
 | REG-02 | Provider/registry cache isolation; private-source failure cannot select public substitute | Pending |
 | META-01 | Metadata-only resolution; admission rejects malformed/incomplete/contradictory sidecars | Pending |
 | SOLVE-01 | Correct transitive conflicts/cycles/prereleases/ranges/yanks/sources/target-conditioned graph | Pending |
 | SOLVE-02 | Metadata response ordering cannot change version selection | Pending |
-| PACK-01 | Independent standard tar/gzip reads Simple output; Simple reads independently generated admitted USTAR/PAX/gzip profile | Pending |
-| PACK-02 | All-byte binary, Unicode/long paths, empties, modes and admitted links roundtrip | Pending |
+| PACK-01 | Independent standard tar/gzip reads Simple output; Simple reads independently generated admitted USTAR/PAX/gzip profile | Partial. Independent tar reader confirmed exact Simple output. Independent gzip stream decode and PAX qualification remain. |
+| PACK-02 | All-byte binary, Unicode/long paths, empties, modes and admitted links roundtrip | Partial. Binary and Windows long-path fixture evidence. Admitted links and full platform coverage remain. |
 | PACK-03 | Identical declared input/packer/settings emits identical archive bytes | Pending |
 | PACK-04 | Truncation/header/overflow/bomb/path/link/Windows collisions refuse before activation | Pending |
 | PURE-01 | Production pack/unpack/hash closure has no foreign/external codec/archive/hash algorithms | Pending |
 | STORE-01 | Concurrent same-digest callers share verified publication; producer death/cancel recovers every waiter safely | Pending |
 | STORE-02 | Active/rollback and preparation/build leases survive cache/GC pruning | Pending |
-| INSTALL-01 | Staging invisible until commit; interrupt recovers complete old or new generation | Pending |
+| INSTALL-01 | Staging invisible until commit; interrupt recovers complete old or new generation | Partial. Signed graph/leaf Windows activation and no-op evidence. Interruption recovery remains. |
 | INSTALL-02 | Clean relocated runtime/library/resource closure and actual MCP/LSP/tool protocol operation | Pending |
-| BAN-01 | Owner package/digest ban blocks fresh, locked and cached official installs | Pending |
+| BAN-01 | Owner package/digest ban blocks fresh, locked and cached official installs | Partial. New signed offline policy blocked an exact cached lock in a native fixture. Live enforcement remains. |
 | BAN-02 | Known denies persist offline; new-ban visibility follows honest signed lease/expiry contract | Pending |
 | BAN-03 | Delayed jobs cannot roll back policy; restoration requires a new authorized event | Pending |
-| AUTH-01 | Rename/transfer/PR impersonation/replayed proof cannot acquire namespace ownership | Pending |
+| AUTH-01 | Rename/transfer/PR impersonation/replayed proof cannot acquire namespace ownership | Partial. Native personal GitHub owner proof matched the admitted request. Transfer, impersonation and replay matrix remains. |
 | AUTH-02 | Untrusted PR/archive cannot execute in privileged signer context or alter workflows/admin/trust | Pending |
-| REL-01 | Version/channel/phase/attempt/host/target/ABI/manifest/asset agreement and real required Windows receipts | Pending |
+| REL-01 | Version/channel/phase/attempt/host/target/ABI/manifest/asset agreement and real required Windows receipts | Partial. The native Windows product projection verified version/support inputs. Official multi-target candidate receipts remain. |
 | REL-02 | Remote published bytes equal admitted bytes; final path never rebuilds/repacks/overwrites/retags | Pending |
 | MIG-01 | Static→central export/shadow/migration preserves IDs/objects/locks/policy and writer epochs | Pending; full central rollout optional |
-| PERF-01 | Valid current generation/policy performs zero artifact/solve/extract/build/rewrite work | Pending |
+| PERF-01 | Valid current generation/policy performs zero artifact/solve/extract/build/rewrite work | Partial. Windows signed repeat preserved `active.sdn` bytes and time. Stage work counters remain. |
 | PERF-02 | Warm prepared install performs no download/decode and reports actual link/copy mode | Pending |
 | PERF-03 | Queue/byte/memory/FD/retry/worker bounds hold for wide/conflict/large workloads | Pending |
 
