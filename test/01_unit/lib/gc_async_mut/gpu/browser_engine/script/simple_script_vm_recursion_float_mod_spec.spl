@@ -38,3 +38,44 @@ describe "SimpleScript VM float modulo":
         var vm = _ss_vm()
         val _ = vm.execute("print(5.5 % 2.0)\nprint(-5.5 % 2.0)\nprint(7.5 % 2)\nprint(7 % 3)\nvar x = 5.5\nx %= 2.0\nprint(x)")
         expect(vm.logs).to_equal(["1.5", "-1.5", "1.5", "1", "1.5"])
+
+    it "computes a float remainder whose quotient exceeds i64":
+        var vm = _ss_vm()
+        val _ = vm.execute("print(100000000000000000000.0 % 7.0)")
+        expect(vm.logs).to_equal(["2"])
+
+describe "SimpleScript VM writes nothing after a depth overflow":
+    it "leaves a list element unchanged when its index expression overflows":
+        var vm = _ss_vm()
+        val ok = vm.execute("fn down(n):\n    return down(n + 1) + 1\nvar a = [1, 2]\na[down(0)] = 9")
+        expect(ok).to_equal(false)
+        expect(vm.var_values[vm.var_index["a"]].items[0].as_int()).to_equal(1)
+
+    it "adds no map key when its key expression overflows":
+        var vm = _ss_vm()
+        val ok = vm.execute("fn down(n):\n    return down(n + 1) + 1\nvar m = {\"k\": 1}\nm[down(0)] = 9")
+        expect(ok).to_equal(false)
+        expect(vm.map_keys_store[vm.var_values[vm.var_index["m"]].node_id]).to_equal(["k"])
+
+    it "registers no listener when the event name overflows":
+        var vm = _ss_vm()
+        val ok = vm.execute("fn down(n):\n    return down(n + 1) + 1\nval out = document.getElementById(\"out\")\nout.addEventListener(down(0), fn(ev):\n    print(1)\n)")
+        expect(ok).to_equal(false)
+        expect(vm.listeners.len()).to_equal(0)
+
+    it "reports an overflow per dispatch and clears it on the next clean one":
+        var vm = _ss_vm()
+        val _ = vm.execute("fn down(n):\n    return down(n + 1) + 1\nval out = document.getElementById(\"out\")\nout.addEventListener(\"click\", fn(ev):\n    print(down(0))\n)\nout.addEventListener(\"keyup\", fn(ev):\n    print(\"ok\")\n)")
+        val oid = be_dom_find_by_id(vm.dom, "out").unwrap().node_id
+        val _ = vm.dispatch_event("click", oid, [oid], true, 0, 0, 0, 0, "", "", "", false, false)
+        expect(vm.error.contains("depth")).to_equal(true)
+        expect(vm.logs).to_equal([])
+        val _ = vm.dispatch_event("keyup", oid, [oid], true, 0, 0, 0, 0, "", "", "", false, false)
+        expect(vm.error).to_equal("")
+        expect(vm.logs).to_equal(["ok"])
+
+describe "SimpleScript VM text units are bytes":
+    it "measures and indexes non-ASCII text in bytes":
+        var vm = _ss_vm()
+        val _ = vm.execute("val s = \"héllo\"\nprint(s.length)\nprint(s.len())\nprint(s[0])\nprint(s[5])")
+        expect(vm.logs).to_equal(["6", "6", "h", "o"])

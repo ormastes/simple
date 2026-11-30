@@ -25,6 +25,9 @@ val SIMPLE_SCRIPT_VM_MAX_LOOP: i64 = 4096
 # host limit so the VM reports the overflow itself.
 # Exceeding it is reported through `error`, never as a silent value.
 val SIMPLE_SCRIPT_VM_MAX_DEPTH: i64 = 512
+# Each parse cache is dropped and refilled once it holds this many plans, so a
+# long-lived document VM (install_document(.., false)) stays bounded.
+val SIMPLE_SCRIPT_VM_MAX_PLANS: i64 = 4096
 
 # Top-level operator presence bitflags returned by `_ss_top_level_op_mask`
 val SS_OP_EQ: i64 = 1
@@ -829,6 +832,26 @@ fn _ss_split_postfix(expr: text) -> (text, text, text):
         return (recv, "prop", prop)
     ("", "", "")
 
+# Exact f64 remainder with the sign of `x` (C fmod), by binary long division:
+# each step subtracts d*2^k with d*2^k <= r < 2*d*2^k, which is exact in f64,
+# so no quotient is ever materialised and huge quotients cannot overflow.
+fn _ss_fmod(x: f64, d_in: f64) -> f64:
+    if x - x != 0.0:
+        return x - x
+    val d = if d_in < 0.0: 0.0 - d_in else: d_in
+    if d - d != 0.0:
+        return x
+    var r = if x < 0.0: 0.0 - x else: x
+    if r >= d:
+        var t = d
+        while t <= r / 2.0:
+            t = t * 2.0
+        while t >= d:
+            if r >= t:
+                r = r - t
+            t = t / 2.0
+    if x < 0.0: 0.0 - r else: r
+
 # `%`: integer remainder for ints; for floats the truncated remainder (sign of
 # the dividend, as in JS). A zero divisor yields 0, as before.
 fn _ss_mod(a: SimpleScriptVal, b: SimpleScriptVal) -> SimpleScriptVal:
@@ -836,8 +859,7 @@ fn _ss_mod(a: SimpleScriptVal, b: SimpleScriptVal) -> SimpleScriptVal:
         val d = b.as_float()
         if d == 0.0:
             return SimpleScriptVal.from_int(0)
-        val x = a.as_float()
-        return SimpleScriptVal.from_float(x - d * (x / d).to_i64().to_f64())
+        return SimpleScriptVal.from_float(_ss_fmod(a.as_float(), d))
     val m = b.as_int()
     if m == 0:
         return SimpleScriptVal.from_int(0)
@@ -1789,6 +1811,8 @@ impl SimpleScriptDomVm:
         if lp.1 == "index":
             var arr = self._eval_expr(lp.0, frame, depth + 1)
             val key_v = self._eval_expr(lp.2, frame, depth + 1)
+            if self.depth_exceeded:
+                return
             if arr.kind == "list":
                 val idx = key_v.as_int()
                 if idx >= 0 and idx < arr.items.len():
@@ -1875,7 +1899,7 @@ impl SimpleScriptDomVm:
         SimpleScriptVal.none()
 
     me _eval_text_method_call(s: text, method: text, arg_vals: [SimpleScriptVal]) -> SimpleScriptVal:
-        if method == "len" or method == "length": return SimpleScriptVal.from_int(s.len().to_i64())
+        if method == "len" or method == "length": return SimpleScriptVal.from_int(s.byte_len())
         if method == "trim": return SimpleScriptVal.from_text(s.trim())
         if method == "lower" or method == "toLowerCase": return SimpleScriptVal.from_text(s.lower())
         if method == "upper" or method == "toUpperCase": return SimpleScriptVal.from_text(s.upper())
@@ -2457,7 +2481,7 @@ impl SimpleScriptDomVm:
             return SimpleScriptVal.none()
 
         if recv.kind == "text" and (prop == "len" or prop == "length"):
-            return SimpleScriptVal.from_int(recv.text_val.len().to_i64())
+            return SimpleScriptVal.from_int(recv.text_val.byte_len())
         if recv.kind == "list" and (prop == "len" or prop == "length"):
             return SimpleScriptVal.from_int(recv.items.len().to_i64())
         if recv.kind == "map":
@@ -2557,6 +2581,9 @@ impl SimpleScriptDomVm:
         if self.expr_plan_ids.contains_key(raw_expr):
             return self.expr_plans[self.expr_plan_ids[raw_expr]]
         val plan = _ss_plan_expr(raw_expr)
+        if self.expr_plans.len() >= SIMPLE_SCRIPT_VM_MAX_PLANS:
+            self.expr_plan_ids = {}
+            self.expr_plans = []
         self.expr_plan_ids[raw_expr] = self.expr_plans.len()
         self.expr_plans.push(plan)
         plan
@@ -2782,6 +2809,9 @@ impl SimpleScriptDomVm:
         if self.stmt_plan_ids.contains_key(line):
             return self.stmt_plans[self.stmt_plan_ids[line]]
         val plan = _ss_plan_stmt(line)
+        if self.stmt_plans.len() >= SIMPLE_SCRIPT_VM_MAX_PLANS:
+            self.stmt_plan_ids = {}
+            self.stmt_plans = []
         self.stmt_plan_ids[line] = self.stmt_plans.len()
         self.stmt_plans.push(plan)
         plan
@@ -2924,6 +2954,8 @@ impl SimpleScriptDomVm:
                         val fn_sig = call_part.substring(comma + 1, call_part.byte_len()).trim()
                         val recv = self._eval_expr(recv_expr, frame, depth + 1)
                         val evt_name = self._eval_expr(evt_expr, frame, depth + 1).as_text().trim().lower()
+                        if self.depth_exceeded:
+                            return
                         var p_list: [text] = []
                         val flp = fn_sig.index_of("(") ?? -1
                         val frp = fn_sig.index_of(")") ?? -1
@@ -3080,6 +3112,7 @@ impl SimpleScriptDomVm:
     ) -> (bool, bool):
         val norm = event_type.trim().lower()
         self.depth_exceeded = false
+        self.error = ""
         self.current_event_type = norm
         self.current_target_id = target_node_id
         self.current_client_x = client_x
