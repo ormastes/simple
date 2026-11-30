@@ -60,6 +60,14 @@ Test files follow these patterns:
 - `*_spec.spl` -- BDD spec files (preferred)
 - `*_test.spl` -- Test files
 
+Directory discovery excludes files below a directory named `fixtures` unless
+the requested directory is itself inside that fixture tree. Fixtures may
+contain deliberately failing controls used by another test; those controls are
+not independent suite failures or in-development tests. The runner reports the
+number excluded by this convention. Explicitly naming a fixture directory or
+source file keeps its normal execution and failure behavior. This rule applies
+to both filesystem walks and cached manifests, including on Windows.
+
 Directory layout:
 
 ```
