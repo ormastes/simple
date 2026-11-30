@@ -181,10 +181,26 @@ read receipts, never run a benchmark themselves, and are red with
   stale and fails the budgets.
 - **Red targets** live in `*_wave_targets_spec.spl` files with the
   in-development tag on line 1. Each names the lane it waits on.
+- **Budget rule** (coordinator decision 2026-11-30), for every timing ratio
+  row of S1, S3 and the S2 time rows (cold_vs_c, warm_vs_cold, wall caps):
+  - budget = 2.0 x the median ratio over the VALID receipts of that admission
+    class. A valid receipt records the binary sha and, for the suite and
+    matrix, the clang C peer;
+  - if any valid receipt exceeds 2.0 x median, the row gets `noisy: true`
+    (third column), budget = observed max x 1.2, and a dated comment naming
+    the receipt;
+  - deterministic rows (sizes, child counts, `children_gcc 0`, S1 RSS,
+    untraced share) keep their tight values;
+  - CPython near-parity rows (median 0.8-1.25x, or named by the owner) sit in
+    `cpython_parity` / `matrix_jit_parity` with a 1.3x cap (same noisy rule)
+    instead of the win/lose check. `cpython_exceptions` /
+    `matrix_jit_exceptions` hold only clear losers and may only shrink. A
+    workload in neither table that loses to CPython fails.
 - **Refreshing a budget** (values only go down):
-  1. Produce at least two receipts of the same binary, running one heavy job at a time.
-  2. Recompute with the rule stated in the file's header comment.
-  3. Check the spec still passes on every receipt used.
+  1. Produce at least three receipts of the same binary (one at `--runs 5`),
+     running one heavy job at a time, and record `uptime` at the start and end.
+  2. Recompute with the rule above.
+  3. Check the spec still passes on every valid receipt.
   4. Write the date, binary sha and host load into the comment.
 
   When a lane lands a speedup, lower its rows, drop its CPython or JIT

@@ -175,10 +175,15 @@ fn cpython_errors(r: PeerReceipt, budgets: text, workloads: [text]) -> [text]:
         if ratio.permille <= 1000:
             continue
         val cap = budget_of(budgets, "cpython_exceptions", w)
-        if cap <= 0:
+        val parity = budget_of(budgets, "cpython_parity", w)
+        if cap > 0:
+            if ratio.permille > cap:
+                errors.push("cpython-exception-over-cap:" + w + "=" + ratio.permille.to_string() + ">" + cap.to_string())
+        elif parity > 0:
+            if ratio.permille > parity:
+                errors.push("cpython-parity-over-cap:" + w + "=" + ratio.permille.to_string() + ">" + parity.to_string())
+        else:
             errors.push("slower-than-cpython:" + w + "=" + ratio.permille.to_string())
-        elif ratio.permille > cap:
-            errors.push("cpython-exception-over-cap:" + w + "=" + ratio.permille.to_string() + ">" + cap.to_string())
     errors
 
 fn all_gate_errors(r: PeerReceipt, budgets: text, workloads: [text]) -> text:
@@ -195,16 +200,19 @@ fn all_gate_errors(r: PeerReceipt, budgets: text, workloads: [text]) -> text:
 
 # Adverse fixtures: one workload, two peers, edited one fault at a time.
 val ADVERSE_BASE = "schema: cross-language-suite-v1\ncc_path: \"/usr/bin/clang\"\ncc_kind: \"clang\"\nsimple_sha256: \"f5e6d28ee6bb6585074b52a0df7f78b71a8f5f56245076a87e1403166aad822a\"\nsimple_admission: \"bootstrap-seed\"\n\nmetrics |workload, lang, status, cold_us, p50_us, p95_us, peak_rss_kib, artifact_bytes, checksum, reason|\n    nbody, simple_native, complete, 1, 2000, 1, 1500, 9, \"nbody=1\", \"bootstrap-seed\"\n    nbody, c, complete, 1, 1000, 1, 1500, 9, \"nbody=1\", \"measured\"\n    nbody, python, complete, 1, 4000, 1, 1500, 9, \"nbody=1\", \"measured\"\n"
-val ADVERSE_BUDGETS = "time_ratio |workload, max_permille|\n    nbody, 3000\n"
+val ADVERSE_BUDGETS = "time_ratio |workload, max_permille, noisy|\n    nbody, 3000, false\n"
 
 fn adverse(edit_from: text, edit_to: text) -> text:
+    adverse_with(edit_from, edit_to, "")
+
+fn adverse_with(edit_from: text, edit_to: text, extra_budgets: text) -> text:
     var content = ADVERSE_BASE
     if edit_from != "":
         content = ADVERSE_BASE.replace(edit_from, edit_to)
     val r = peer_receipt_parse(content)
     if r.error != "":
         return r.error
-    all_gate_errors(r, ADVERSE_BUDGETS, ["nbody"])
+    all_gate_errors(r, ADVERSE_BUDGETS + extra_budgets, ["nbody"])
 
 describe "Native code speed and memory against peer languages":
     it "has a complete, checksum-identical row for every workload and available peer":
@@ -243,5 +251,8 @@ describe "Native code speed and memory against peer languages":
         expect(adverse("cc_kind: \"clang\"", "cc_kind: \"gcc\"")).to_equal("gcc-c-peer")
         step("A missing peer row is named")
         expect(adverse("    nbody, c, complete, 1, 1000, 1, 1500, 9, \"nbody=1\", \"measured\"\n", "    sieve, c, complete, 1, 1000, 1, 1500, 9, \"nbody=1\", \"measured\"\n")).to_equal("missing-peer:nbody/c; no-peer-available:nbody")
+        step("A near-parity row may lose to CPython only up to its cap")
+        expect(adverse_with("nbody, python, complete, 1, 4000", "nbody, python, complete, 1, 1500", "cpython_parity |workload, max_permille, noisy|\n    nbody, 1300, false\n")).to_equal("cpython-parity-over-cap:nbody=1333>1300")
+        expect(adverse_with("nbody, python, complete, 1, 4000", "nbody, python, complete, 1, 1600", "cpython_parity |workload, max_permille, noisy|\n    nbody, 1300, false\n")).to_equal("")
         step("Losing to CPython without an exception row fails")
         expect(adverse("nbody, python, complete, 1, 4000", "nbody, python, complete, 1, 1500")).to_equal("slower-than-cpython:nbody=1333")
