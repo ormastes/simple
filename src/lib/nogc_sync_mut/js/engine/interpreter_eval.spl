@@ -221,10 +221,11 @@ impl JsInterpreter:
         false
 
     # `value instanceof ctor`. A class constructor is checked against the
-    # value's `__proto__` chain. Built-in constructors are identified by name,
-    # like the rest of this interpreter: Array, Object, Function. Plain
-    # function constructors and Error subclasses carry no prototype link yet,
-    # so they answer false.
+    # value's `__proto__` chain; Array, Object and Function are identified by
+    # name, like the rest of this interpreter. Other constructors (plain
+    # functions, Error types, Promise, RegExp, Date, Map ...) carry no
+    # prototype link in this engine, so they keep the old answer: true for
+    # any object.
     me _js_instance_of(value: JsValue, ctor: JsValue, ctor_expr: JsExpression) -> bool:
         val ctor_fn_id = _get_fn_id(ctor)
         val proto_id = if ctor_fn_id >= 0: self._find_class_proto(ctor_fn_id) else: -1
@@ -240,15 +241,22 @@ impl JsInterpreter:
                 current_id = next_id
                 depth = depth + 1
             return false
+        var name = ""
         match ctor_expr:
-            JsExpression.Identifier(name):
-                match value:
-                    JsValue.Array(_): return name == "Array" or name == "Object"
-                    JsValue.Object(_): return name == "Object"
-                    JsValue.Function(_): return name == "Function" or name == "Object"
-                    _: return false
-            _:
-                return false
+            JsExpression.Identifier(n): name = n
+            _: pass_dn
+        match value:
+            JsValue.Array(_): return name == "Array" or name == "Object"
+            JsValue.Function(_): return name == "Function" or name == "Object"
+            JsValue.Object(_): return name != "Array" and name != "Function"
+            JsValue.String(s):
+                # A thrown runtime error is its message text ("TypeError: ...").
+                val colon = s.index_of(":")
+                if colon <= 0 or not name.ends_with("Error"):
+                    return false
+                val kind = s.substring(0, colon)
+                return kind == name or (name == "Error" and kind.ends_with("Error"))
+            _: return false
 
     # new operator: new Foo(args)
     me eval_new(callee: JsExpression, args: [JsExpression], env: i64) -> JsBrowserResult<JsValue>:
