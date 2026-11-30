@@ -1,11 +1,14 @@
 """Live ModuleLoader segment transaction and rollback coverage."""
 
+use compiler.backend.linker.smf_enums.{Arch, Platform}
 use compiler.backend.linker.smf_writer.{
     DataSectionKind, RelocationType, SmfRelocation, SmfWriter,
     SmfWriterSymbol, SmfWriterSymbolBinding, SmfWriterSymbolType
 }
+use compiler.backend.linker.smf_reader_memory.{SmfReaderMemory}
 use compiler.loader.module_loader_compat.{LoadResult, ModuleLoader}
 use compiler.loader.smf_mmap_native.{native_mmap_read_bytes}
+use compiler.loader.smf_segment_load.{smf_section_extent}
 use std.io_runtime.{file_write_bytes, mkdir_p}
 use std.spec.{describe, it}
 
@@ -63,6 +66,32 @@ fn _write_relocation_fixture(tag: text, offset: i64, addend: i64) -> text:
     expect(file_write_bytes(path, _txn_to_u8(image))).to_equal(true)
     path
 
+fn _write_out_of_range_relocation_fixture(tag: text, bad_offset: i64) -> text:
+    var writer = SmfWriter.create()
+    _ = writer.add_code_section("code", _txn_code())
+    _ = writer.add_symbol(_txn_symbol("target_{tag}", 0, 0, SmfWriterSymbolType.Function))
+    _ = writer.add_symbol(_txn_symbol("patch_{tag}", 0, 8, SmfWriterSymbolType.Function))
+    writer.add_relocation(SmfRelocation(
+        offset: 8,
+        symbol_index: 0,
+        reloc_type: RelocationType.Abs64,
+        addend: 0))
+    val image = _txn_to_u8(writer.write().unwrap())
+    val reader = SmfReaderMemory.from_data(image).unwrap()
+    val reloc_sec_idx = reader.find_section_by_type(5).unwrap()
+    val extent = smf_section_extent(reader, reloc_sec_idx).unwrap()
+    var patched = image
+    var shift = 0i64
+    var byte_i = 0i64
+    while byte_i < 8:
+        patched[extent.file_offset + byte_i] = ((bad_offset >> shift) & 0xFF) as u8
+        shift = shift + 8
+        byte_i = byte_i + 1
+    val _ = mkdir_p("build/test")
+    val path = _txn_path(tag)
+    expect(file_write_bytes(path, patched)).to_equal(true)
+    path
+
 describe "live ModuleLoader segment transaction":
     it "maps one section, applies its relocation once, seals, and publishes":
         val path = _write_relocation_fixture("success", 8, 0)
@@ -89,11 +118,11 @@ describe "live ModuleLoader segment transaction":
         expect(loader.modules.has(path)).to_equal(false)
 
     it "rejects relocation range errors before mapping or publication":
-        val path = _write_relocation_fixture("range", 12, 0)
+        val path = _write_out_of_range_relocation_fixture("range", 12)
         var loader = ModuleLoader.with_defaults()
         match loader.load(path):
             case LoadResult.Error(message):
-                expect(message.contains("escapes executable section")).to_equal(true)
+                expect(message.contains("escapes executable section") or message.contains("Reloc patch exceeds source section")).to_equal(true)
             case _:
                 fail("out-of-range relocation was accepted")
         val stats = loader.segment_mapper.stats()
@@ -103,7 +132,7 @@ describe "live ModuleLoader segment transaction":
         expect(loader.modules.has(path)).to_equal(false)
 
     it "binds non-relocated multi-Code symbols to their encoded owner sections":
-        var writer = SmfWriter.create()
+        var writer = SmfWriter.create_target(Platform.Linux, Arch.X86_64)
         _ = writer.add_code_section("owner_a", _txn_code())
         _ = writer.add_code_section("owner_b", _txn_code())
         _ = writer.add_symbol(_txn_symbol("owned_a", 0, 0, SmfWriterSymbolType.Function))
@@ -135,7 +164,7 @@ describe "live ModuleLoader segment transaction":
         expect(loader.modules.has(path)).to_equal(false)
 
     it "rejects ambiguous multi-Code-section relocation ownership before mapping":
-        var writer = SmfWriter.create()
+        var writer = SmfWriter.create_target(Platform.Linux, Arch.X86_64)
         _ = writer.add_code_section("code_a", _txn_code())
         _ = writer.add_code_section("code_b", _txn_code())
         _ = writer.add_symbol(_txn_symbol("multi_target", 0, 0, SmfWriterSymbolType.Function))
