@@ -18514,6 +18514,52 @@ int64_t rt_file_read_under_root_bytes(const uint8_t* root_ptr, uint64_t root_len
     return (int64_t)(uintptr_t)result;
 }
 
+/* Apply and verify permissions on an owned, unaliased regular file. Always
+ * operate on the no-follow open handle. Windows does not expose POSIX mode
+ * bits, and reports that explicitly in the staging receipt. */
+int64_t rt_file_apply_under_root_posix_mode(const uint8_t* root_ptr, uint64_t root_len,
+        const uint8_t* rel_ptr, uint64_t rel_len, int64_t mode) {
+    if (mode < 0 || mode > 0777 || root_len == 0 || rel_len == 0) return 0;
+    char root[RT_TEXT_PATH_MAX];
+    char rel[RT_TEXT_PATH_MAX];
+    char split[RT_TEXT_PATH_MAX];
+    char* segments[RT_UR_MAX_DEPTH];
+    int count = 0;
+    if (!rt_text_arg_to_path(root_ptr, root_len, root, sizeof(root)) ||
+        !rt_text_arg_to_path(rel_ptr, rel_len, rel, sizeof(rel)) ||
+        !rt_ur_split(rel, split, sizeof(split), segments, &count)) return 0;
+#ifdef _WIN32
+    RtUrChain* chain = (RtUrChain*)calloc(1, sizeof(RtUrChain));
+    if (!chain) return 0;
+    int success = 0;
+    if (rt_ur_walk(root, segments, count - 1, 0, chain) == 0) {
+        int error = 0;
+        HANDLE leaf = rt_ur_open_rel(chain->held[chain->count - 1], segments[count - 1],
+            RT_UR_READ_ATTR | RT_UR_SYNC, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            RT_UR_FILE_OPEN, RT_UR_NON_DIRECTORY_FILE, &error);
+        if (leaf != INVALID_HANDLE_VALUE) {
+            success = rt_ur_check(leaf, 0) == 0;
+            CloseHandle(leaf);
+        }
+    }
+    rt_ur_close(chain);
+    free(chain);
+    return success ? 2 : 0;
+#else
+    int parent = rt_ur_walk(root, segments, count - 1, 0);
+    if (parent < 0) return 0;
+    int fd = openat(parent, segments[count - 1], O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    rt_crt_close(parent);
+    if (fd < 0) return 0;
+    struct stat state;
+    int success = fstat(fd, &state) == 0 && S_ISREG(state.st_mode) && state.st_nlink == 1 &&
+        fchmod(fd, (mode_t)mode) == 0 && fstat(fd, &state) == 0 &&
+        (state.st_mode & 07777) == (mode_t)mode && fsync(fd) == 0;
+    if (rt_crt_close(fd) != 0) success = 0;
+    return success ? 1 : 0;
+#endif
+}
+
 /* (root RuntimeValue text, rel RuntimeValue text, [u8] RuntimeValue) -> bool.
  * Same array decoding as rt_file_atomic_write_bytes_array. */
 int8_t rt_file_write_under_root_bytes(int64_t root_value, int64_t rel_value, int64_t data) {

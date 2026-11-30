@@ -10,11 +10,13 @@ use app.pkg.registry_install.{PackageRegistryInstallPlan}
 use app.pkg.registry_policy.{PackageInstallPolicyContext, require_registry_install_policy}
 use std.common.archive.ustar.{UstarFile}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
-use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_write_bytes_under_root, file_read_under_root_bytes}
+use std.nogc_sync_mut.io.file_ops.{StagedFileMode, secure_temp_dir, file_write_bytes_under_root, file_read_under_root_bytes,
+    file_apply_staged_mode_under_root}
 
 pub struct StagedPackageMember:
     path: text
     requested_mode: i64
+    applied_mode: StagedFileMode
     size: i64
 
 pub struct StagedPackageArchive:
@@ -66,7 +68,11 @@ fn stage_package_members(files: [UstarFile], owned_parent: text) -> Result<Packa
                 return Err("Package staging readback failed for '{relative}': {reason}; retained stage: {stage_root}")
         if not _package_stage_bytes_equal(file.data, observed):
             return Err("Package staging readback differs for '{relative}'; retained stage: {stage_root}")
-        members.push(StagedPackageMember(path: relative, requested_mode: file.mode, size: size))
+        val applied_mode = match file_apply_staged_mode_under_root(stage_root, relative, file.mode):
+            case Ok(mode): mode
+            case Err(reason):
+                return Err("Package staging mode failed for '{relative}': {reason}; retained stage: {stage_root}")
+        members.push(StagedPackageMember(path: relative, requested_mode: file.mode, applied_mode: applied_mode, size: size))
     Ok(PackageMemberStage(root: stage_root, members: members))
 
 fn _package_stage_bytes_equal(expected: [u8], observed: [u8]) -> bool:

@@ -8,7 +8,8 @@ use std.nogc_sync_mut.sffi.collection_capture.{
 
 use std.nogc_sync_mut.sffi.fs.{io_file_open}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
-use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes, _read_no_follow_failure_code}
+use std.nogc_sync_mut.io.file_ops.{StagedFileMode, file_apply_staged_mode_under_root,
+    file_read_regular_no_follow_bounded_bytes, _read_no_follow_failure_code}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
 use std.common.hash.xxh3.{xxh3_128_hex}
 use std.common.text_bytes.{bytes_to_text, text_to_utf8_bytes}
@@ -108,6 +109,23 @@ fn interpreter_bounded_binary_read_abi(args: [Value]) -> Result<Value, BackendEr
             Ok(backend_value_option_v1(Some(payload)))
         case Err(_): Ok(Value.Nil)
 
+fn interpreter_staged_mode_abi(args: [Value]) -> Result<Value, BackendError>:
+    if args.len() != 3:
+        return Err(BackendError.runtime_error("Staged mode requires a root, relative path and mode", None))
+    val root = match args[0]:
+        case Value.String(value): value
+        case _: return Err(BackendError.type_error("Staged mode root must be text", None))
+    val relative = match args[1]:
+        case Value.String(value): value
+        case _: return Err(BackendError.type_error("Staged mode relative path must be text", None))
+    val mode = match args[2]:
+        case Value.Int(value): value
+        case _: return Err(BackendError.type_error("Staged mode must be an integer", None))
+    match file_apply_staged_mode_under_root(root, relative, mode):
+        case Ok(StagedFileMode.PosixVerified): Ok(Value.Int(1))
+        case Ok(StagedFileMode.WindowsNative): Ok(Value.Int(2))
+        case Err(_): Ok(Value.Int(0))
+
 # Interpreted rt_process_run_bounded_bytes(cmd, args, timeout_ms, max_bytes):
 # the AOT `_tuple` facade takes cmd split into (ptr, len); the interpreter has
 # no such split, so the four declared arguments run the compiled text capture
@@ -154,6 +172,8 @@ fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], p
     if module_name == "lib.nogc_sync_mut.io.file_ops":
         if name == "rt_file_read_regular_no_follow_bounded_bytes":
             return Some(interpreter_bounded_binary_read_abi(args))
+        if name == "rt_file_apply_under_root_posix_mode":
+            return Some(interpreter_staged_mode_abi(args))
         if name == "rt_file_read_regular_no_follow_last_failure" and args.len() == 0:
             return Some(Ok(Value.Int(_read_no_follow_failure_code())))
     if name == "rt_dir_is_real_no_follow" and module_name == "lib.nogc_sync_mut.io.dir_ops":

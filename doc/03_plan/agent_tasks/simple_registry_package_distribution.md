@@ -113,7 +113,13 @@ pre-I/O unsafe-path refusal case. The rc.71 provider first returned a nil
 platform name. With the nil guard in place, it refused the known fixture
 parent at the real-directory check, leaving valid writes unverified. Logs
 use `package-stage-` and `package-stage-platform-`. Full Unicode host alias
-handling, mode application, and activation remain open.
+handling and activation remain open. Staging now applies ordinary POSIX mode
+bits on a root-relative no-follow file descriptor after verifying the bytes.
+It rejects aliased regular files for mode mutation and verifies the stored
+bits before admitting the staging receipt. Windows verifies the regular leaf
+and records `WindowsNative`. The Windows native C translation unit passed
+`clang-cl /Zs` with the MSVC SDK. Successful runtime staging and POSIX mode
+verification still require execution of the rebuilt fixture.
 
 Staging now requires the first member to be `metadata/package.sdn` and checks
 its package schema, registry, name, version, kind, and archive profile against
