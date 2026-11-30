@@ -331,6 +331,9 @@ referenced objects through their validity window. This lets a client finish
 authenticating the document it already fetched when a publication overlaps its
 request. Legacy clients pair two independently fetched fixed resources and
 reject any transient mismatch.
+The [publication planner](registry_snapshot_publication_v1.md) verifies detached
+signatures and supplies the ordered object writes and compare-and-swap inputs
+for a protected publisher.
 
 ## 5. Settings, deployment profiles, publication and governance
 
@@ -698,6 +701,21 @@ payload closure/settings, compatibility and real qualification receipt. Preserve
 npm `@simple-lang/mcp-server` and `@simple-lang/lsp-mcp-server`, T32 versions and
 external TRACE32 requirements. Modelable platforms are not supported platforms.
 MCP requires actual initialize/tools/list and full relocated resource closure.
+
+The published Windows RC.71 legacy bootstrap asset, SHA-256
+`805385cfe6000850f00d4a0c9e9d787d59317b0a7c56ec3283882e23146da545`,
+contains 68,020 regular files occupying 1,806,153,700 expanded bytes. Source
+alone accounts for 65,993 files. Preserve this artifact's legacy identity.
+Create a declared compiler runtime payload for the canonical archive and
+distribute development sources through their own qualified product closure
+instead of importing the full bootstrap tree under the canonical limits.
+
+The independently relocated Phase 4 executable from that release reports
+`Simple v1.0.0-rc.1`. It ran Hello from a fresh Git project's committed
+`src/` directory. A non-Git launch refused at source admission and a root-level
+script in a Git project without admitted source files also refused. The
+standalone launch route needs runtime proof before it supplies a portable release
+qualification receipt.
 
 Promotion order: freeze source/version/support/attempt; build required targets;
 finish payload signing/notarization; pure-pack `.spk` and build/sign ecosystem
