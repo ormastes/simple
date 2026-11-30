@@ -329,7 +329,7 @@ RuntimeValue kernel__scheduler__scheduler_types___scheduler_mapped_entry(
 
 /* ---- rt_volatile_* (volatile memory access — essential for MMIO) ---- */
 
-RuntimeValue rt_volatile_read_u8(RuntimeValue addr) {
+__attribute__((weak)) RuntimeValue rt_volatile_read_u8(RuntimeValue addr) {
     return (RuntimeValue)(uint64_t)*(volatile uint8_t *)(uintptr_t)(uint64_t)addr;
 }
 

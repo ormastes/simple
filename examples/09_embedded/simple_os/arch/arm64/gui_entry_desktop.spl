@@ -34,8 +34,15 @@ use os.drivers.virtio.virtio_input_ops.{
     REL_WHEEL
 }
 use os.drivers.framebuffer.fb_driver.{FramebufferDriver}
+use os.compositor.arm64_virtio_input_backend.{Arm64VirtioInputBackend}
 use os.compositor.compositor.{Compositor}
 use os.compositor.compositor_engine2d.{Engine2dCompositorBackend}
+use os.compositor.engine2d_baremetal_core.{
+    baremetal_simd_fill_enabled,
+    baremetal_simd_fill_hits,
+    baremetal_simd_fill_chunks,
+    baremetal_simd_fill_tail_pixels
+}
 use os.compositor.engine2d_display.{create_fb_engine_sized}
 use os.compositor.engine2d_wm_frame_executor.{Engine2dWmFrameExecutor}
 use os.compositor.simpleos_wm_theme_bootstrap.{install_generated_simpleos_wm_theme, apply_simpleos_css_theme_override}
@@ -229,12 +236,13 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
         uart_writeln("[desktop-gui-arm64] fatal reason=first-frame")
         return
     var ramfb_frame_id: i64 = 1
-    if not arm64_emit_ramfb_visual_commit(
+    val first_frame_checksum = arm64_emit_ramfb_visual_commit(
         0,
         framebuffer_address.to_u64(),
         first_revision,
         ramfb_frame_id
-    ):
+    )
+    if first_frame_checksum <= 0:
         uart_writeln("[desktop-gui-arm64] fatal reason=first-frame-ramfb-receipt")
         return
     var showcase_tick_us = boot_monotonic_now_us()
@@ -337,6 +345,10 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
         var key_sequence: i64 = 0
         var key_code: u16 = 0u16
         var key_value: u32 = 0u32
+        var key_shift = false
+        var key_ctrl = false
+        var key_alt = false
+        var key_chord = ""
         var animation_event_pending = false
 
         if virtio_input_enabled:
@@ -506,12 +518,13 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
                     key_sequence
                 else:
                     pointer_sequence
-                if not arm64_emit_ramfb_visual_commit(
+                val frame_checksum = arm64_emit_ramfb_visual_commit(
                     frame_input_sequence,
                     framebuffer_address.to_u64(),
                     rendered_revision,
                     ramfb_frame_id
-                ):
+                )
+                if frame_checksum <= 0:
                     uart_writeln("[desktop-gui-arm64] fatal reason=changed-frame-ramfb-receipt")
                     running = false
             if rendered_revision > 0 and pointer_event_pending:
