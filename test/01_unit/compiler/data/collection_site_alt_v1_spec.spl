@@ -12,7 +12,7 @@ are compiler authors who convert a Dict field to a site and need to know what
 the handle API promises, and operators who want to know what a selected
 algorithm changes. This spec states that a selected map answers has, get, set,
 remove and len exactly like a builtin Dict on every algorithm, that the
-algorithm is fixed when the map is opened, that clear and copy behave as the
+algorithm is fixed when the map is opened, that clear and pool promotion behave as the
 sites rely on, and that maps never share entries.
 Category: Infrastructure.
 ## Operator workflow
@@ -41,7 +41,7 @@ site was not selected when the map was built; ask `collection_site_token_v1`.
 
 use std.spec.*
 use compiler.common.data.collection_site_select_v1.{collection_site_select_install_v1, collection_site_select_clear_v1}
-use compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_open_v1, site_alt_i64_bool_has_v1, site_alt_i64_bool_set_v1, site_alt_i64_bool_clear_v1, site_alt_i64_bool_copy_v1, site_alt_i64_bool_len_v1, site_alt_i64_bool_algorithm_v1, site_alt_text_bool_open_v1, site_alt_text_bool_has_v1, site_alt_text_bool_get_v1, site_alt_text_bool_set_v1, site_alt_text_bool_len_v1, site_alt_text_bool_algorithm_v1, site_alt_text_text_open_v1, site_alt_text_text_has_v1, site_alt_text_text_get_v1, site_alt_text_text_set_v1, site_alt_text_text_remove_v1, site_alt_text_text_len_v1, site_alt_text_text_algorithm_v1}
+use compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_open_v1, site_alt_i64_bool_has_v1, site_alt_i64_bool_set_v1, site_alt_i64_bool_clear_v1, site_alt_i64_bool_len_v1, site_alt_i64_bool_algorithm_v1, site_alt_text_bool_open_v1, site_alt_text_bool_has_v1, site_alt_text_bool_get_v1, site_alt_text_bool_set_v1, site_alt_text_bool_len_v1, site_alt_text_bool_algorithm_v1, site_alt_text_text_open_v1, site_alt_text_text_has_v1, site_alt_text_text_get_v1, site_alt_text_text_set_v1, site_alt_text_text_remove_v1, site_alt_text_text_len_v1, site_alt_text_text_algorithm_v1, site_alt_pools_promote_v1}
 
 val SITE = "ast://spec/alt_site_a"
 val OTHER_SITE = "ast://spec/alt_site_b"
@@ -368,50 +368,21 @@ describe "clearing a map":
         expect(site_alt_i64_bool_algorithm_v1(h)).to_equal("ordered")
         collection_site_select_clear_v1()
 
-describe "copying a map":
-    it "copies the entries and the algorithm of the source for every algorithm":
-        # @req REQ-COLLALT-05
-        for token in ALGORITHMS:
-            select_only(token)
-            val source = site_alt_i64_bool_open_v1(SITE)
-            site_alt_i64_bool_set_v1(source, 1, true)
-            site_alt_i64_bool_set_v1(source, 2, false)
-            val copy = site_alt_i64_bool_copy_v1(source)
-            step("{token}: a new handle with the same entries and algorithm")
-            expect(copy != source).to_equal(true)  # oracle: the copy is a map of its own
-            expect(site_alt_i64_bool_algorithm_v1(copy)).to_equal(token)
-            expect(site_alt_i64_bool_len_v1(copy)).to_equal(2)  # oracle: both source entries were copied
-            expect(site_alt_i64_bool_has_v1(copy, 1)).to_equal(true)
-            expect(site_alt_i64_bool_has_v1(copy, 2)).to_equal(true)  # oracle: a false value is a copied entry too
-        collection_site_select_clear_v1()
-
-    it "is independent of its source in both directions":
+describe "publishing the pools from a transient scope":
+    it "promotes every pool and leaves every open map answering as before":
         # @req REQ-COLLALT-05
         select_only("hash")
-        val source = site_alt_i64_bool_open_v1(SITE)
-        site_alt_i64_bool_set_v1(source, 1, true)
-        val copy = site_alt_i64_bool_copy_v1(source)
-        step("Adding to the copy leaves the source alone")
-        site_alt_i64_bool_set_v1(copy, 2, true)
-        expect(site_alt_i64_bool_has_v1(source, 2)).to_equal(false)
-        expect(site_alt_i64_bool_len_v1(source)).to_equal(1)  # oracle: the source still holds only key 1
-        step("Adding to the source and clearing it leave the copy alone")
-        site_alt_i64_bool_set_v1(source, 3, true)
-        site_alt_i64_bool_clear_v1(source)
-        expect(site_alt_i64_bool_len_v1(copy)).to_equal(2)  # oracle: keys 1 and 2 of the copy
-        expect(site_alt_i64_bool_has_v1(copy, 1)).to_equal(true)
-        expect(site_alt_i64_bool_has_v1(copy, 3)).to_equal(false)
-        collection_site_select_clear_v1()
-
-    it "copies an empty map and keeps the source algorithm after the selection changed":
-        # @req REQ-COLLALT-05
-        select_only("ordered")
-        val source = site_alt_i64_bool_open_v1(SITE)
-        step("Move the selection, then copy the open source")
-        select_only("linear")
-        val copy = site_alt_i64_bool_copy_v1(source)
-        expect(site_alt_i64_bool_len_v1(copy)).to_equal(0)  # oracle: the source had no entry
-        expect(site_alt_i64_bool_algorithm_v1(copy)).to_equal("ordered")
+        val ib = site_alt_i64_bool_open_v1(SITE)
+        val tb = site_alt_text_bool_open_v1(SITE)
+        val tt = site_alt_text_text_open_v1(SITE)
+        site_alt_i64_bool_set_v1(ib, 7, true)
+        site_alt_text_bool_set_v1(tb, "k", true)
+        site_alt_text_text_set_v1(tt, "k", "v")
+        step("Promote the pools, as the MIR scoped lowering does with its scope paused")
+        expect(site_alt_pools_promote_v1()).to_equal(true)
+        expect(site_alt_i64_bool_has_v1(ib, 7)).to_equal(true)
+        expect(bool_text(site_alt_text_bool_get_v1(tb, "k"))).to_equal("true")
+        expect(text_text_of(site_alt_text_text_get_v1(tt, "k"))).to_equal("v")
         collection_site_select_clear_v1()
 
 describe "two opens of one site":
