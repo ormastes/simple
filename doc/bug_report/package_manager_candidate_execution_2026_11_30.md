@@ -320,6 +320,14 @@ iteration needs a compiler regression case. The package entrypoint now
 materializes the typed list and uses indexed iteration to preserve help
 order while avoiding that lowering path.
 
+The retry completed MIR and native code generation and reached the link phase
+with 167 objects. The default MSYS2 `clang-cl.exe` exited with Windows status
+`0xc0000135` during compiler selection, and runtime symbol inspection failed.
+`native-help-retry.log` retains that result. The official LLVM 23.1.1 binaries
+recorded for RC.71 compiled a Windows SDK probe and inspected its symbol with
+`llvm-nm`. The next package build selects those binaries explicitly through
+`SIMPLE_CC`, `CC`, `SIMPLE_NM` and the process-local tool search path.
+
 The current bounded registry transport calls the OpenSSL stream ABI.
 `runtime_https_openssl_core.c` enables that implementation only for
 non-Windows builds. Its Windows fallback fails the connection, independently
