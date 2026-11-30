@@ -174,9 +174,27 @@ bytes are verified before restore; resolver selection then stays local. Record
 the producer platform separately from the output target/ABI, particularly for
 MSVC-hosted to MinGW cross rows. `native_gnu_only` requires the approved SHA.
 
+`native_msvc_only=true` selects only the existing native Windows MSVC row;
+`cross_only=true` continues to select the MSVC-hosted to MinGW row. The native
+MSVC selector requires every immutable producer pin, `producer_phase=3` or `4`,
+and the literal canonical workflow path
+`producer_workflow=.github/workflows/windows-build.yml`. The existing verifier
+accepts no basename, URL or ref-suffixed workflow alias. The current publisher
+names its P3 artifact `approved-producer-windows-x86_64-msvc-p3-<producer_source>`;
+the supplied artifact name must match actual verified metadata.
+These declarations do not qualify an artifact: the unchanged metadata, exact
+byte restore, and local-only resolver Hello gates must all succeed. Unknown
+qualified producer pins remain blocked; a version banner is insufficient.
+The selector is exported as `NATIVE_MSVC_ONLY=1` and has a distinct concurrency
+key. It rejects GNU, cross, provider, diagnostic, crash-capture and
+missing-inventory modes in the same attempt. Conflicting GDB/backfill jobs are
+suppressed while the tool initializer runs the refusal. The default ten tools,
+GNU selection and cross selection remain unchanged when the flag is false.
+
 | Selector | Scope |
 |---|---|
 | default tool inventory | Established ten tool rows and normal platform selection |
+| native_msvc_only | Existing native Windows MSVC row, with explicitly pinned qualified MSVC P3+ dependency |
 | gdb_provider_only | Signed private Windows UCRT GDB provider/dependency capture; no compiler/tool bundle admission |
 | backfill_probe_only | Raw runtime-backfill build/inventory; no capsule admission |
 | missing_inventory_only | Distinct t32_mcp_server readiness wrapper and/or six-entry mcpgdb bundle on Windows GNU |
@@ -186,6 +204,13 @@ provider-only, cross, codec/backfill/ledger/cache probes and crash capture in
 the same attempt; `native_gnu_only` is a compatible GNU selection modifier.
 Outside that mode, GDB-provider selection excludes raw backfill and tool rows;
 raw-backfill selection excludes ordinary tools. New selectors default off.
+
+The existing always-run tool artifact retains the exact generic
+`build/phase4-tools/cache` directory alongside products and terminal evidence,
+including a failed build's cache and the distinct runner-interpreter cache.
+This upload adds no home, user-cache or ancestor glob. It does not claim that
+ambient frontend/HIR caches outside that directory were captured, and retained
+cache bytes do not establish a successful build or a qualified product.
 
 The mcpgdb row additionally requires `gdb_provider_run`,
 `gdb_provider_artifact_id`, `gdb_provider_artifact_name`, `gdb_provider_source`,
