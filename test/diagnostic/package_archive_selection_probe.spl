@@ -9,15 +9,19 @@ use app.pkg.archive_selection.{PackageArchiveCandidate, PackageArchiveRequest, P
 use app.pkg.archive_stage.{StagedPackageArchive, StagedPackageMember, stage_registry_install_plan}
 use app.pkg.registry_apply.{_registry_generation_slot, _require_registry_apply_preflight}
 use app.pkg.registry_install.{PackageRegistryInstallPlan}
+use app.pkg.registry_install_cli.{is_registry_install_request, parse_registry_install_arguments}
 use app.pkg.registry_policy.{PackageInstallDenial, PackageInstallPolicyContext, PackageRegistryPolicy, require_registry_install_policy}
 use app.pkg.registry_release_shard.{PackageReleaseShardReference, package_release_archive_endpoint}
 use app.pkg.registry_state.{_bind_registry_snapshot_floor, _require_registry_floor_match, _require_registry_snapshot_advance}
 use app.pkg.release_sidecar.{PackageReleaseSidecarBinding}
+use app.pkg.version.{is_exact_package_semver}
 use std.nogc_sync_mut.io.file_ops.{StagedFileMode}
 use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{bounded_http_target_v1}
 use std.common.sdn.value.{SdnValue}
 
 fn main() -> i64:
+    if not _probe_registry_cli_selection():
+        return 1
     val host = PackageArchiveHost(triple: "x86_64-pc-windows-msvc", cpu_baselines: ["x86-64-v2", "x86-64"],
         libc: None, libc_version: None, package_epoch: 3, compiler_abi: Some(7), runtime_abi: None, plugin_abi: None)
     val identity = PackageDescriptorIdentity(registry: "simple.official", name: "@simple/compiler", version: "1.0.0-rc.1", kind: "compiler")
@@ -29,7 +33,8 @@ fn main() -> i64:
     val incompatible = _probe_artifact("x86_64-pc-windows-gnu", Some("x86-64-v2"), 4, digest)
     val earlier_phase = _probe_artifact(host.triple, Some("x86-64-v2"), 3, digest)
     val preferred = _probe_artifact(host.triple, Some("x86-64-v2"), 4, digest)
-    val release = PackageReleaseArtifacts(identity: identity, sidecar_sha256: digest, candidates: [generic, earlier_phase, incompatible, preferred])
+    val release = PackageReleaseArtifacts(identity: identity, sidecar_sha256: digest, candidates: [generic, earlier_phase, incompatible, preferred],
+        dependency_free: true)
     val picked = match select_package_archive(release, request, host):
         case Ok(selection): selection
         case Err(reason):
@@ -259,6 +264,42 @@ fn _probe_generation_receipt(plan: PackageRegistryInstallPlan) -> bool:
     print "PASS generation receipt binds stage, mode model, selected digest and valid policy"
     true
 
+fn _probe_registry_cli_selection() -> bool:
+    if not is_exact_package_semver("1.2.3-alpha-beta.0+build.09") or is_exact_package_semver("1.2.3-01") or is_exact_package_semver("^1.2.3"):
+        print "FAIL exact package selector accepts a range or misreads SemVer identifiers"
+        return false
+    val args = ["@simple/compiler@1.0.0-rc.71", "--registry=simple.fixture",
+        "--registry-binding=D:/fixtures/binding.sdn", "--toolchain-version=D:/fixtures/version.sdn", "--kind=compiler", "--phase=4"]
+    match parse_registry_install_arguments(args):
+        case Ok(options):
+            if options.identity.name != "@simple/compiler" or options.identity.version != "1.0.0-rc.71" or
+                    options.identity.registry != "simple.fixture" or options.request.profile != "release" or
+                    options.binding_path != "D:/fixtures/binding.sdn" or options.toolchain_version_path != "D:/fixtures/version.sdn":
+                print "FAIL registry CLI changed package identity or authority"
+                return false
+            match options.request.phase:
+                case Some(phase):
+                    if phase.number != 4:
+                        print "FAIL registry CLI changed the compiler phase"
+                        return false
+                case None:
+                    print "FAIL registry CLI discarded the compiler phase"
+                    return false
+        case Err(reason):
+            print "FAIL valid exact registry install: {reason}"
+            return false
+    if not is_registry_install_request(["@simple/compiler@1.0.0-rc.71"]) or is_registry_install_request(["--frozen"]):
+        print "FAIL scoped and workspace installs are not distinguished"
+        return false
+    val unsupported = args + ["--frozen"]
+    match parse_registry_install_arguments(unsupported):
+        case Ok(_):
+            print "FAIL registry CLI ignored an unsupported frozen flag"
+            return false
+        case Err(_): ()
+    print "PASS package CLI routes scoped installs and parses exact identity, authority and compiler phase"
+    true
+
 fn _probe_registry_floor(registry: text, digest: text) -> bool:
     val record = SdnValue.Dict({"schema": SdnValue.String("simple-registry-state/1"), "registry": SdnValue.String(registry),
         "generation": SdnValue.Int(12), "policy_revision": SdnValue.Int(6), "snapshot_sha256": SdnValue.String(digest)})
@@ -351,7 +392,7 @@ fn _probe_artifact(triple: text, baseline: text?, phase: i64, digest: text) -> P
 fn _expect_selection_refusal(identity: PackageDescriptorIdentity, candidates: [PackageArchiveCandidate],
         request: PackageArchiveRequest, host: PackageArchiveHost, diagnostic: text) -> bool:
     val release = PackageReleaseArtifacts(identity: identity, candidates: candidates,
-        sidecar_sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        sidecar_sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", dependency_free: true)
     match select_package_archive(release, request, host):
         case Ok(_): print "FAIL expected rejected selection: {diagnostic}"
         case Err(reason):

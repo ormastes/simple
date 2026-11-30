@@ -409,6 +409,17 @@ rollback, equivocation and unaccepted-generation cases. It exercised typed
 records and install planning. Cross-process state persistence and crash
 recovery still require an end-to-end filesystem test.
 
+The scoped `pkg install` route accepts exact versions with explicit operator
+registry bindings and an installed version manifest. It derives the host
+variant, selects the shard, and calls the managed install path. It requires
+an explicitly dependency-free sidecar until the graph solver is wired. The
+SSpec manual now authors a shell-status check for a missing registry binding.
+A Windows RC.71 diagnostic passed exact selector parsing, compiler phase
+selection and rejection of an unsupported frozen flag. It called the command
+parser directly.
+A successful install against a signed HTTPS fixture and generated manual
+evidence still require a rebuilt package client.
+
 ## Rollout and bounded verification
 
 1. Local controlled registry: real verified package install and pure algorithms.

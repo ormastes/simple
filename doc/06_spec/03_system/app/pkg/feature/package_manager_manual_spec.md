@@ -20,6 +20,22 @@ lists the command and that omitting the filename produces a diagnostic and
 exit status `1`. This scenario requires `SIMPLE_BINARY` to identify the
 self-hosted CLI under test.
 
+## Install an exact registry release
+
+An operator with a signed registry and a qualified client can select the
+registry and toolchain authority explicitly:
+
+```text
+simple pkg install @manual/greeting@1.0.0 --registry=simple.fixture --registry-binding=/absolute/path/client.sdn --toolchain-version=/absolute/path/version.sdn
+```
+
+Use the operator-provisioned binding and the installed toolchain's version
+manifest. This path accepts a release whose verified sidecar has an empty
+dependency list. It reports the activated or already active archive digest.
+The authored shell scenario checks that an exact selector without a trusted
+binding fails with status `1`. A successful signed-registry install and
+its generated execution receipt remain pending.
+
 ## Create a publisher repository
 
 Create a directory containing `package.sdn` and the actual sources under `src/`.

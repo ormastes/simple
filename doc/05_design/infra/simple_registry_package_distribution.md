@@ -214,6 +214,21 @@ automatic address resolution and offline policy snapshots are separate
 integration work. Crash durability of the state record requires platform
 qualification.
 
+The first CLI entry is
+`simple pkg install @namespace/name@version --registry=ID --registry-binding=FILE --toolchain-version=FILE`.
+The binding and installed toolchain version manifest are explicit absolute
+operator inputs. The toolchain manifest provides the compiler ABI and package
+epoch. The runtime provides host architecture and libc evidence. The client
+hashes the canonical scoped package name and uses the first two hexadecimal
+digits for the shard. The default variant is an app distribution with the
+release profile. Compiler installs use `--kind=compiler --phase=N`.
+Exact install requires an explicit empty `dependencies` array in the signed
+sidecar until graph resolution is available. It refuses workspace and frozen
+flags. The managed generation receipt records the selected archive digest.
+After metadata and policy checks, the artifact TLS host is resolved through
+the hosted DNS facade when the selected location uses a hostname. This first
+path requires a compatible direct HTTPS response and supports IPv4.
+
 Public read resources are bounded HTTPS GETs: small descriptor, authenticated
 trust/snapshot, sparse version shards, complete dependency/target sidecars,
 revisioned expiring policy, optional non-authoritative search, immutable artifacts.

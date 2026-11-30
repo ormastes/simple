@@ -1,0 +1,115 @@
+# Explicit registry install path for one exact package release.
+use app.devhub.version_manifest.{parse_version_manifest}
+use app.pkg.archive.{PackageArchiveLimits}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorPhase}
+use app.pkg.archive_host.{PackageHostCompatibility, collect_package_archive_host}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.archive_selection.{PackageArchiveRequest}
+use app.pkg.register.{validate_registration_package}
+use app.pkg.registry_apply.{RegistryPackageInstallResult, apply_registry_install_plan}
+use app.pkg.registry_binding.{load_package_registry_binding}
+use app.pkg.registry_install.{plan_https_registry_package_install}
+use app.pkg.registry_snapshot.{PackageShardRequest}
+use app.pkg.version.{is_exact_package_semver}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.log.{error}
+use std.nogc_sync_mut.http_client.bounded_response_v1.{BOUNDED_HTTP_BODY_LIMIT_V1}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.io.sffi_common.{is_absolute_path}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+
+struct RegistryInstallOptions:
+    binding_path: text
+    toolchain_version_path: text
+    identity: PackageDescriptorIdentity
+    request: PackageArchiveRequest
+
+fn is_registry_install_request(args: [text]) -> bool:
+    for arg in args:
+        if arg.starts_with("@") or arg.starts_with("--registry"):
+            return true
+    false
+
+fn parse_registry_install_arguments(args: [text]) -> Result<RegistryInstallOptions, text>:
+    var selector = ""
+    var binding = ""
+    var registry = ""
+    var toolchain = ""
+    var kind = ""
+    var phase: PackageDescriptorPhase? = None
+    for arg in args:
+        if arg.starts_with("@") and selector == "":
+            selector = arg
+        elif arg.starts_with("--registry-binding=") and binding == "":
+            binding = arg.substring(19)
+        elif arg.starts_with("--registry=") and registry == "":
+            registry = arg.substring(11)
+        elif arg.starts_with("--toolchain-version=") and toolchain == "":
+            toolchain = arg.substring(20)
+        elif arg.starts_with("--kind=") and kind == "":
+            kind = arg.substring(7)
+            if kind == "":
+                return Err("Registry install requires a nonempty package kind")
+        elif arg.starts_with("--phase=") and not phase.?:
+            val value = arg.substring(8)
+            if not ["1", "2", "3", "4"].contains(value):
+                return Err("Registry compiler phase must be 1, 2, 3 or 4")
+            phase = Some(PackageDescriptorPhase(schema: "simple-bootstrap-phase/1", number: value.to_int() ?? 0))
+        else:
+            return Err("Unknown or duplicate registry install argument: {arg}")
+    if selector == "" or registry == "" or binding == "" or toolchain == "":
+        return Err("Specify @namespace/package@version, --registry=ID, --registry-binding=FILE and --toolchain-version=FILE")
+    if not is_absolute_path(binding) or not is_absolute_path(toolchain):
+        return Err("Registry install requires explicit absolute binding and toolchain version files")
+    if kind == "":
+        kind = "app"
+    if (kind == "compiler") != phase.?:
+        return Err("Only compiler installs specify --phase, and compiler installs require it")
+    val parts = selector.split("@")
+    if parts.len() != 3:
+        return Err("Registry install requires one exact @namespace/package@version selector")
+    if parts[2].len() > 128 or parts[2].trim() != parts[2]:
+        return Err("Registry install requires one exact @namespace/package@version selector")
+    val name = "@" + parts[1]
+    validate_registration_package(name)?
+    if not is_exact_package_semver(parts[2]):
+        return Err("Registry install requires an exact semantic version")
+    val identity = PackageDescriptorIdentity(registry: registry, name: name, version: parts[2], kind: kind)
+    val request = PackageArchiveRequest(role: "distribution", profile: "release", phase: phase)
+    Ok(RegistryInstallOptions(binding_path: binding, toolchain_version_path: toolchain, identity: identity, request: request))
+
+fn run_registry_install_command(args: [text], as_json: bool) -> i64:
+    match _install_registry_release(args):
+        case Ok(result):
+            print _registry_install_summary(result, as_json)
+            0
+        case Err(reason):
+            error("pkg", "pkg install: {reason}")
+            1
+
+fn _install_registry_release(args: [text]) -> Result<RegistryPackageInstallResult, text>:
+    val options = parse_registry_install_arguments(args)?
+    val binding = load_package_registry_binding(options.binding_path, options.identity.registry)?
+    val version = parse_version_manifest(file_read_regular_no_follow_bounded(options.toolchain_version_path, 65536)?)
+    if not version.valid or version.package_format < 1:
+        return Err("Invalid installed toolchain version manifest: {version.error}")
+    val compatibility = PackageHostCompatibility(package_epoch: version.package_format, compiler_abi: Some(version.compiler_abi),
+        runtime_abi: None, plugin_abi: None)
+    val host = collect_package_archive_host(compatibility)?
+    val digest = package_bytes_sha256(text_to_bytes_linear(options.identity.name))?
+    val shard = PackageShardRequest(shard: digest.substring(0, 2), minimum_generation: 0, previous_sha256: None)
+    val plan = plan_https_registry_package_install(binding, 15000, time_now_unix_micros() / 1000000,
+        shard, options.identity, options.request, host)?
+    val limits = PackageArchiveLimits(compressed_bytes: BOUNDED_HTTP_BODY_LIMIT_V1, expanded_bytes: 67108864, files: 8194)
+    apply_registry_install_plan(plan, host, limits, 15000)
+
+fn _registry_install_summary(result: RegistryPackageInstallResult, as_json: bool) -> text:
+    val (status, digest) = match result:
+        case RegistryPackageInstallResult.AlreadyActive(active): ("already_active", active.pointer.archive_sha256)
+        case RegistryPackageInstallResult.Activated(active): ("activated", active.prepared.archive_sha256)
+    if as_json:
+        return json_value_serialize(json_value_object_from([("status", JsonValue.Str(status)), ("archive_sha256", JsonValue.Str(digest))]))
+    sdn_encode_canonical(SdnValue.Dict({"status": SdnValue.String(status), "archive_sha256": SdnValue.String(digest)}))
