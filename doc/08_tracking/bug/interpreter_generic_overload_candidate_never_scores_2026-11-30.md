@@ -193,3 +193,43 @@ Still open:
   - RSS is 1294 MB on both.
   - Absolute times are above the ~34 s idle-host figure because of the load.
     The A/B comparison is what this run shows.
+
+### Re-verification after the review fixes (commit 921cd11031c)
+
+The seed `C:/dev/keep/seeds/simple-local-20261201-genscore.exe` has been
+rebuilt; the first build is kept as `-genscore-v1`.
+
+- cargo, `--test-threads=1`:
+  - `interpreter_generic_fn_class_arg`: 21/21
+  - `generic_overload_compiled_lane`: 4/4
+  - `call_arg_single_evaluation`: 8/8
+  - `same_name_fn_binding`: 3/3
+  - `interpreter_use_lazy_tests`: 24/24
+- Specs, with `SIMPLE_BIN` set to the seed:
+  - `wrong_owner_arg_overload_spec`: 4/4
+  - `call_arg_single_evaluation_spec`: 16/16
+  - `mir_extern_fn_symbols_site_spec`: 3/3
+  - `main_overload_neg.spl` still exits 1 with "selects none of the
+    overloads" in both modes.
+- Review probes, interpreter / JIT ("demoted" = module dropped to the
+  interpreter):
+
+  | probe | genfix2 interp | genfix2 jit | genscore interp | genscore jit |
+  |---|---|---|---|---|
+  | b1 `f(5)`, `f([1,2])`, `g(5)` | 200, 200, 300 | same (demoted) | 200, 100, 300 | same (demoted) |
+  | b2 (reversed order) | 100, 100, 300 | same (demoted) | 200, 100, 300 | same (demoted) |
+  | c `f("s")`, `f(7)` | 3, 1 | same (demoted) | 2, 1 | same (demoted) |
+  | a Any-relay `kind` | 2 | 1 | 2 | 1 (pre-existing, still open) |
+
+  - b1 and b2 now agree with each other, so the result no longer depends on
+    declaration order. `f(5)` no longer runs the `[T]` body.
+  - In c, `f("s")` now runs the imported module's `f(x)` instead of
+    another module's `f(s: text)`, which was not imported.
+- Microbench, 200k import-bound calls (`probes/d`), CPU:
+  - genfix2: 2531, 2516, 2531, 2625, 2594 ms (mean 2559)
+  - genscore: 2562, 2594, 2625, 2688, 2641 ms (mean 2622, +2.5%)
+  - genscore-v1: 2906, 2891 ms (+0.3 s)
+- p7 MIR probe, CPU, interleaved:
+  - argfast: 36.0, 34.8, 41.7 s
+  - genscore: 35.3, 34.8, 41.1 s
+  - parity, RSS 1295 MB on both
