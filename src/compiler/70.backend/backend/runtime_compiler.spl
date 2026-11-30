@@ -22,6 +22,8 @@ use compiler.backend.runtime_c_compile_pool_v1.{runtime_c_compile_workers_v1, ru
 use compiler.backend.runtime_object_cache_posix.{runtime_posix_cache_fingerprint_command_v1}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.io_runtime.{host_arch, host_os, env_get_nullable, file_copy, file_exists, file_delete, file_read, file_write, file_hash_sha256_or_empty, process_run}
+use std.nogc_sync_mut.io_runtime.{rename_path}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
 use std.nogc_sync_mut.io.disk_bound.{disk_bound_enforce, disk_bound_cap_bytes, disk_bound_mark_dir_used, disk_bound_keep_newest_dirs}
 use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_v1, native_tool_strict_resolve_v1}
@@ -466,6 +468,16 @@ fn _find_c_compiler_unix() -> text:
             print msg
             return ""
 
+var _C_COMPILER_CACHE: Dict<text, text> = {}
+
+fn _c_compiler_cache_key_v1(target: text) -> text:
+    val simple_cc = env_get_nullable("SIMPLE_CC") ?? ""
+    val cc = env_get_nullable("CC") ?? ""
+    val flavor = env_get_nullable("SIMPLE_LINKER_FLAVOR") ?? ""
+    val win_abi = env_get_nullable("SIMPLE_WINDOWS_ABI") ?? ""
+    val path_env = env_get_nullable("PATH") ?? ""
+    "{target}|{simple_cc}|{cc}|{flavor}|{win_abi}|{path_env}|{host_os()}|{host_arch()}"
+
 pub fn find_c_compiler() -> text:
     """Find a C compiler on the system (clang only; see c_compiler_select_v1).
 
@@ -484,6 +496,16 @@ pub fn find_c_compiler_for_target(target_override: text) -> text:
         target_override
     else:
         env_get_nullable("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
+    val strict = native_tool_strict_requested_v1()
+    val cache_key = _c_compiler_cache_key_v1(target)
+    if not strict and _C_COMPILER_CACHE.contains_key(cache_key):
+        return _C_COMPILER_CACHE[cache_key]
+    val resolved = _find_c_compiler_for_target_uncached(target)
+    if not strict and resolved != "":
+        _C_COMPILER_CACHE[cache_key] = resolved
+    resolved
+
+fn _find_c_compiler_for_target_uncached(target: text) -> text:
     val plan = hosted_c_compiler_plan(target, host_os(), host_arch())
     if not plan.supported:
         return ""
@@ -963,14 +985,15 @@ fn _runtime_object_cache_dir(rt_dir: text, cc: text, opt_level: i64, include_dyn
     # aarch64 -- both change the emitted object while leaving every other key
     # input identical, so without them a flag flip would hit a stale object.
     # Adding inputs to the key can only cause MORE misses, never fewer.
+    val cache_rt_dir = rt_path_absolute(rt_dir) ?? rt_dir
     val riscv_vec = env_get_nullable("SIMPLE_RUNTIME_RISCV64_VECTOR") ?? ""
     var source_sig = ""
     for name in sources:
         source_sig = source_sig + ";" + name
     val timestamp_owner = runtime_profile == "core-c-bootstrap" or alloc_observer
-    val base_flag_sig = "v8;alloc_observer_v1={alloc_observer};profile={runtime_profile};sources={source_sig};timestamp_owner={timestamp_owner};legacy_owner={legacy_owner};cc={cc};opt={opt_level};dyn={include_dynload};legacy={include_stage4_legacy_compat};target={target};ext={ext};rt_dir={rt_dir};riscv_vec={riscv_vec};host_arch={host_arch()};abi_policy={abi_policy};runtime_owner={runtime_owner};{runtime_vector_provider_pin_cache_sig_v1(vector_pin)}"
+    val base_flag_sig = "v8;alloc_observer_v1={alloc_observer};profile={runtime_profile};sources={source_sig};timestamp_owner={timestamp_owner};legacy_owner={legacy_owner};cc={cc};opt={opt_level};dyn={include_dynload};legacy={include_stage4_legacy_compat};target={target};ext={ext};rt_dir={cache_rt_dir};riscv_vec={riscv_vec};host_arch={host_arch()};abi_policy={abi_policy};runtime_owner={runtime_owner};{runtime_vector_provider_pin_cache_sig_v1(vector_pin)}"
     val flag_sig = base_flag_sig + runtime_xray_context_cache_suffix_v1(Enabled(value: xray_thread_context_v1))
-    val cmd = runtime_posix_cache_fingerprint_command_v1(rt_dir, cc, flag_sig, host_os())
+    val cmd = runtime_posix_cache_fingerprint_command_v1(cache_rt_dir, cc, flag_sig, host_os())
     val (out, err, code) = backend_shell_tuple(cmd)
     if code != 0:
         return ""
@@ -1216,6 +1239,85 @@ pub fn runtime_object_paths_v1(sources: [text], prefix: text, ext: text) -> [tex
         objects = objects.push("{prefix}{runtime_object_basename_v1(name)}{ext}")
     objects
 
+var _AR_TOOL_CACHE: Dict<text, text> = {}
+
+fn _find_archive_tool_v1() -> text:
+    val path_env = env_get_nullable("PATH") ?? ""
+    if _AR_TOOL_CACHE.contains_key(path_env):
+        return _AR_TOOL_CACHE[path_env]
+    var tool = ""
+    for candidate in ["llvm-ar", "ar"]:
+        val (out, _err, code) = backend_shell_tuple("command -v {candidate} 2>/dev/null")
+        if code == 0:
+            val resolved = out.trim().split("\n")[0].trim()
+            if resolved != "":
+                tool = resolved
+                break
+    if tool != "":
+        _AR_TOOL_CACHE[path_env] = tool
+    tool
+
+fn _build_runtime_archive_v1(cache_dir: text, objects: [text], sources: [text], archive_path: text, compile_pid: i64) -> bool:
+    val ar_tool = _find_archive_tool_v1()
+    if ar_tool == "":
+        return false
+    val tmp_archive = "{cache_dir}/.libsimple_rt_{compile_pid}.a.tmp"
+    if file_exists(tmp_archive):
+        val _del = file_delete(tmp_archive)
+    var ar_args: [text] = ["rcs", tmp_archive]
+    var idx = 0
+    while idx < objects.len() and idx < sources.len():
+        # runtime_prof_sample is constructor-only unless explicitly forced;
+        # keep it outside libsimple_rt.a so SIMPLE_PROF_SAMPLE_FILE still works.
+        if sources[idx] != "runtime_prof_sample":
+            ar_args.push(objects[idx])
+        idx = idx + 1
+    if ar_args.len() <= 2:
+        return false
+    val (_out, _err, code) = process_run(ar_tool, ar_args)
+    if code != 0 or not file_exists(tmp_archive):
+        val _del = file_delete(tmp_archive)
+        return false
+    if rename_path(tmp_archive, archive_path):
+        return true
+    val _del = file_delete(tmp_archive)
+    false
+
+fn _runtime_archive_return_list_v1(cache_dir: text, sources: [text], ext: text, archive_path: text) -> [text]?:
+    if not file_exists(archive_path):
+        return None
+    var has_prof = false
+    for name in sources:
+        if name == "runtime_prof_sample":
+            has_prof = true
+            break
+    if has_prof:
+        val prof_obj = "{cache_dir}/runtime_prof_sample{ext}"
+        if not file_exists(prof_obj):
+            return None
+        return Some([prof_obj, archive_path])
+    Some([archive_path])
+
+fn _runtime_cache_warm_hit_v1(cache_dir: text, sources: [text], ext: text, can_use_archive: bool) -> [text]?:
+    if cache_dir == "":
+        return None
+    val validated_marker = "{cache_dir}/.validated-v1"
+    if not file_exists(validated_marker):
+        return None
+    if can_use_archive:
+        val archive_hit = _runtime_archive_return_list_v1(cache_dir, sources, ext, "{cache_dir}/libsimple_rt.a")
+        if archive_hit.is_some():
+            val _mark = runtime_posix_cache_prune_v1(cache_dir, false)
+            return archive_hit
+    var cached_objects: [text] = []
+    for name in sources:
+        val obj = "{cache_dir}/{runtime_object_basename_v1(name)}{ext}"
+        if not file_exists(obj):
+            return None
+        cached_objects.push(obj)
+    val _mark = runtime_posix_cache_prune_v1(cache_dir, false)
+    Some(cached_objects)
+
 pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: bool = true, compiler: text = "", include_stage4_legacy_compat: bool = false, runtime_bundle: text = "", runtime_owner: text = "c", xray_thread_context_v1: bool = false) -> Result<[text], text>:
     """Compile all C runtime source files to object files.
 
@@ -1296,10 +1398,21 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
     val use_msvc = _is_msvc_cc(cc)
     val compile_pid = getpid()
     val target = env_get_nullable("SIMPLE_NATIVE_BUILD_TARGET") ?? "host"
+    var has_linux_uring = false
     if core_c_profile:
         val target_os = runtime_core_c_target_os_v1(target, _is_windows(), host_os())
         for platform_source in runtime_core_c_platform_sources_v1(target_os):
             sources = sources.push(platform_source)
+            if platform_source == "platform/async_linux_uring":
+                has_linux_uring = true
+    val use_vendored_liburing = (has_linux_uring and host_os() == "linux" and not _is_windows() and
+        file_exists("{rt_dir}/vendor/liburing/src/queue.c") and
+        file_exists("{rt_dir}/vendor/liburing/include/liburing.h"))
+    if use_vendored_liburing:
+        sources = sources.push("vendor/liburing/src/queue")
+        sources = sources.push("vendor/liburing/src/register")
+        sources = sources.push("vendor/liburing/src/setup")
+        sources = sources.push("vendor/liburing/src/syscall")
     val context_policy = runtime_xray_context_validate_v1(xray_thread_context_v1, target, host_os(),
         runtime_owner, core_c_profile, include_stage4_legacy_compat)
     if context_policy.is_err(): return Err(context_policy.unwrap_err())
@@ -1325,15 +1438,26 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
     for name in sources:
         if name == "runtime_legacy_core":
             legacy_owner = true
+    val cache_dir = _runtime_object_cache_dir(
+        rt_dir, cc, opt_level, include_dynload,
+        include_stage4_legacy_compat, target, ext, abi_policy, sources, runtime_profile, legacy_owner, runtime_owner, alloc_observer, vector_pin, xray_thread_context_v1)
+    val can_use_archive = (host_os() == "linux" and cache_dir != "" and
+        not include_stage4_legacy_compat and not xray_thread_context_v1 and
+        not alloc_observer and (target == "" or target == "host") and
+        not native_tool_strict_requested_v1() and
+        (env_get_nullable("SIMPLE_RT_ARCHIVE") ?? "") != "0")
+    match _runtime_cache_warm_hit_v1(cache_dir, sources, ext, can_use_archive):
+        case Some(warm_paths):
+            if trace:
+                print "[RT-COMPILE] warm cache hit ({warm_paths.len()} entries) dir={cache_dir}"
+            return Ok(warm_paths)
+        case None: ()
     val nested_owners = runtime_bundle_duplicate_owner_sources_v1(rt_dir, sources)
     if nested_owners.len() > 0:
         val nested_list = nested_owners.join("; ")
         return Err("runtime bundle '{runtime_profile}' would define its exports twice ({nested_list}) in {rt_dir}; the runtime source dir carries a stale stage2 process-tree shadow include -- point SIMPLE_PROJECT_ROOT (or cwd) at a checkout whose src/runtime matches this compiler")
     val objects = runtime_object_paths_v1(sources, object_prefix, ext)
     var object_count = 0
-    val cache_dir = _runtime_object_cache_dir(
-        rt_dir, cc, opt_level, include_dynload,
-        include_stage4_legacy_compat, target, ext, abi_policy, sources, runtime_profile, legacy_owner, runtime_owner, alloc_observer, vector_pin, xray_thread_context_v1)
     var windows_cache_root = ""
     var windows_toolchain = ""
     var windows_compiler_digest = ""
@@ -1475,6 +1599,11 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
             comp_args.push(rt_dir)
             comp_args.push("-I")
             comp_args.push("{rt_dir}/platform")
+            if use_vendored_liburing and (name == "platform/async_linux_uring" or name.starts_with("vendor/liburing/")):
+                if name == "platform/async_linux_uring":
+                    comp_args.push("-DSPL_HAS_IO_URING")
+                comp_args.push("-I")
+                comp_args.push("{rt_dir}/vendor/liburing/include")
             comp_args.push("-o")
             comp_args.push(obj_path)
             comp_args.push(src_path)
@@ -1638,6 +1767,23 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
         if generated.is_err():
             cleanup_runtime_objects(objects)
             return Err(generated.unwrap_err())
+    if cache_dir != "" and not native_tool_strict_requested_v1() and not _is_windows():
+        var all_in_cache = true
+        for name in sources:
+            if not file_exists("{cache_dir}/{runtime_object_basename_v1(name)}{ext}"):
+                all_in_cache = false
+                break
+        if can_use_archive:
+            val archive_path = "{cache_dir}/libsimple_rt.a"
+            val built_archive = if file_exists(archive_path): true else: _build_runtime_archive_v1(cache_dir, resolved_objects, sources, archive_path, compile_pid)
+            if built_archive and all_in_cache:
+                val _wrote = file_atomic_write("{cache_dir}/.validated-v1", "ok\n")
+                match _runtime_archive_return_list_v1(cache_dir, sources, ext, archive_path):
+                    case Some(archive_paths):
+                        return Ok(archive_paths)
+                    case None: ()
+        elif all_in_cache:
+            val _wrote = file_atomic_write("{cache_dir}/.validated-v1", "ok\n")
     Ok(resolved_objects)
 
 fn cleanup_runtime_objects(objects: [text]):
