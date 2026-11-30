@@ -16,32 +16,11 @@ use app.pkg.lock.{parse_lock_file}
 use app.pkg.register_cli.{run_register_command}
 use std.cli.log_modes.{parse_log_options, log_options_help, render_progress}
 use std.log.{error}
-use app.io.mod.{env_get, process_run, file_write}
+use std.nogc_sync_mut.io.env_ops.{cwd}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.sffi.system.{args_get}
 
 use std.io_runtime.{file_exists, read_file_text_result}
-
-@unsafe(reason: "raw CLI argument array ownership and encoding are provider-defined", capabilities: [ffi])
-extern fn rt_cli_get_args() -> [text]
-
-@always_inline
-fn _pkg_cli_args_raw() -> [text]:
-    unsafe(capabilities: [ffi]):
-        rt_cli_get_args()
-
-# Get current working directory
-fn pkg_cwd() -> text:
-    val os = env_get("OS")
-    var is_windows = false
-    if os != nil and os != "":
-        is_windows = os.lower().contains("windows")
-    var cmd = "pwd"
-    if is_windows:
-        cmd = "cd"
-    val (out, _, _) = if is_windows:
-        process_run("cmd.exe", ["/c", cmd])
-    else:
-        process_run("/bin/sh", ["-c", cmd])
-    out.trim()
 
 fn print_help():
     print "Simple Package Manager"
@@ -173,7 +152,7 @@ fn main() -> i64:
     # cli_run_file gives us [pkg, subcommand, ...] in filtered_args
     # We need to extract subcommand from what we receive.
 
-    val all_args = _pkg_cli_args_raw()
+    val all_args = args_get()
 
     # Find "pkg" in args and get everything after it
     var args: [text] = []
@@ -214,14 +193,15 @@ fn main() -> i64:
 
     if subcommand == "inspect":
         return run_inspect_command(_inspect_arguments(sub_args), as_json)
-
-    val project_dir = pkg_cwd()
+    if subcommand == "help" or subcommand == "-h" or subcommand == "--help":
+        print_help()
+        return 0
+    val project_dir = cwd()
+    if project_dir == nil or project_dir == "":
+        error("pkg", "Cannot determine the current working directory")
+        return 1
 
     match subcommand:
-        case "help" | "-h" | "--help":
-            print_help()
-            return 0
-
         case "init":
             var name = ""
             var ai = 0
