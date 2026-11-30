@@ -10,6 +10,13 @@ pub struct UstarFile:
     mode: i64
     data: [u8]
 
+# reason: mode and size are bounded USTAR wire fields, not domain quantities.
+@allow(primitive_api)
+pub struct UstarEntryHeader:
+    path: text
+    mode: i64
+    size: i64
+
 fn _ustar_octal(value: i64, digits: i64) -> text:
     val alphabet = "01234567"
     var number = value
@@ -72,6 +79,30 @@ fn _ustar_header_byte(index: i64, name: text, prefix: text, mode: text, size: te
     if index >= 345 and index < 500: return _ustar_field_byte(prefix, index - 345)
     0
 
+pub fn ustar_encode_header(header: UstarEntryHeader) -> Result<[u8], text>:
+    val parts = _ustar_path_parts(header.path)?
+    if header.mode < 0 or header.mode > 511:
+        return Err("USTAR mode must contain only file permission bits")
+    if header.size < 0 or header.size > 8589934591:
+        return Err("Payload size exceeds the USTAR field")
+    val mode = _ustar_octal(header.mode, 7)
+    val size = _ustar_octal(header.size, 11)
+    var total = 0
+    var index = 0
+    while index < 512:
+        val header_byte = _ustar_header_byte(index, parts.name, parts.prefix, mode, size, "")
+        # @workaround collection_desugar_scalar_merge_rewrite_2026-07-29: rc.71 rewrites total = total + header_byte as an array merge.
+        total = header_byte + total
+        index = index + 1
+    val checksum = _ustar_octal(total, 6)
+    var out: [u8] = []
+    index = 0
+    while index < 512:
+        val header_byte = _ustar_header_byte(index, parts.name, parts.prefix, mode, size, checksum)
+        out.push(header_byte as u8)
+        index = index + 1
+    Ok(out)
+
 # Input order is retained so the package layer can place metadata first.
 # max_bytes bounds the complete output, including padding and terminator.
 # reason: max_bytes is an explicit byte budget for the binary USTAR container.
@@ -83,12 +114,9 @@ pub fn ustar_write(files: [UstarFile], max_bytes: i64) -> Result<[u8], text>:
     var out: [u8] = []
     var seen: Dict<text, bool> = {}
     for file in files:
-        val parts = _ustar_path_parts(file.path)?
         if seen.contains_key(file.path):
             return Err("Duplicate USTAR path: {file.path}")
         seen[file.path] = true
-        if file.mode < 0 or file.mode > 511:
-            return Err("USTAR mode must contain only file permission bits")
         val length = file.data.len() as i64
         if length < 0 or length > 8589934591:
             return Err("Payload size exceeds the USTAR field")
@@ -97,24 +125,12 @@ pub fn ustar_write(files: [UstarFile], max_bytes: i64) -> Result<[u8], text>:
         if member_bytes > remaining:
             return Err("USTAR output limit exceeded")
         remaining = remaining - member_bytes
-        val mode = _ustar_octal(file.mode, 7)
-        val size = _ustar_octal(length, 11)
-        var total = 0
-        var index = 0
-        while index < 512:
-            val header_byte = _ustar_header_byte(index, parts.name, parts.prefix, mode, size, "")
-            # @workaround collection_desugar_scalar_merge_rewrite_2026-07-29: rc.71 rewrites total = total + header_byte as an array merge.
-            total = header_byte + total
-            index = index + 1
-        val checksum = _ustar_octal(total, 6)
-        index = 0
-        while index < 512:
-            val header_byte = _ustar_header_byte(index, parts.name, parts.prefix, mode, size, checksum)
-            out.push(header_byte as u8)
-            index = index + 1
+        val header = ustar_encode_header(UstarEntryHeader(path: file.path, mode: file.mode, size: length))?
+        for byte in header:
+            out.push(byte)
         for byte in file.data:
             out.push(byte)
-        index = 0
+        var index = 0
         while index < padding:
             out.push(0u8)
             index = index + 1
@@ -191,13 +207,6 @@ fn _ustar_read_path_field(data: [u8], start: i64, width: i64) -> Result<text, te
                     return Err("UTF-8 USTAR path did not preserve its bytes")
                 offset = offset + 1
             return Ok(path)
-
-# reason: mode and size are bounded USTAR wire fields, not domain quantities.
-@allow(primitive_api)
-pub struct UstarEntryHeader:
-    path: text
-    mode: i64
-    size: i64
 
 # Shared strict regular-file header parser. It validates no payload or filesystem
 # policy; callers check duplicate names and budgets in their own stream scope.

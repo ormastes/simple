@@ -252,10 +252,8 @@ is refused. SDN is the default report, with `--json` available for orchestration
 `--dry-run` remains read-only and cannot be combined with preparation options.
 There are no credentials, uploads, GitHub PR writes, install or activation effects.
 
-The native Windows regression command below additionally exercises actual request
-creation, exact retry/mtime preservation, foreign origin rejection and conflicting
-output refusal. Assertions are authored; execution with the new native client is
-required before claiming this extension qualified.
+The native Windows regression passed request creation, exact retry and mtime
+preservation, foreign origin rejection and conflicting output refusal.
 
 ```text
 python test/fixtures/pkg/verify_windows_package_cli.py /absolute/native-simple publish

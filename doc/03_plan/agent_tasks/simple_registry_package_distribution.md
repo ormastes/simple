@@ -746,11 +746,28 @@ It activated a signed offline archive, matched the installed source bytes and
 retained the active pointer bytes and write time on a repeat install. Online
 qualification uses the signed 4.2 MB fixture and a trusted loopback certificate.
 
+The regular-file USTAR writer now shares the same canonical header encoder
+between its buffered and streaming paths. The existing buffered diagnostic
+passed its header oracle, binary payload, padding and rejection checks. The
+streaming writer has byte-limited input chunks and reserves each member's
+padding and the terminal blocks before it accepts the member. A direct RC.71
+byte-by-byte comparison verified a one-byte-chunk stream against the canonical
+buffered output. The full stream SSpec and gzip pipeline remain separate checks.
+
 `pkg publish --prepare-submission` prepares a canonical release request from the
 validated local archive and sidecar. The RC.71 source probe reached the command's
 structured rejection when its no-follow binary-read ABI returned `nil`. Request
-creation, idempotent retry and conflicting output still require the native
-publication fixture at the source revision containing this command.
+creation passed on the native Windows package CLI built from diagnostic overlay
+`72f1f6b22de`, SHA-256
+`09b40758a049812d90b929fb4fcdd5fa2bd9d12b0dd9e47e2bc46822415c03bb`.
+The fixture confirmed identical request ID and output mtime on retry, rejected a
+foreign repository URL, and preserved a conflicting output file.
+
+The release review reader accepts the proposal, the reviewed namespace ledger
+and separately obtained GitHub owner and repository IDs. It reconstructs the
+exact sidecar representation and returns every declared variant for further
+review. Remote artifact verification, qualification, moderation, admission
+and snapshot signing remain separate gates.
 
 ## SimpleOS credential compatibility
 

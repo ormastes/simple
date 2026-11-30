@@ -1,6 +1,44 @@
 use std.spec.*
-use std.common.archive.ustar.{UstarFile, ustar_write, ustar_read, ustar_decode_header}
+use std.common.archive.ustar.{UstarFile, UstarEntryHeader, ustar_write, ustar_read, ustar_decode_header}
 use std.common.archive.ustar_stream.{UstarStreamReader, UstarStreamEvent}
+use std.common.archive.ustar_stream_writer.{UstarStreamWriter}
+
+fn write_fragmented_ustar(files: [UstarFile], limit: i64) -> Result<[u8], text>:
+    var writer = UstarStreamWriter.create(limit, files.len(), 1)?
+    var archive: [u8] = []
+    for file in files:
+        val entry = UstarEntryHeader(path: file.path, mode: file.mode, size: file.data.len())
+        for byte in writer.begin_entry(entry)?: archive.push(byte)
+        for byte in file.data:
+            for accepted in writer.append([byte])?: archive.push(accepted)
+        for byte in writer.end_entry()?: archive.push(byte)
+    for byte in writer.finish()?: archive.push(byte)
+    Ok(archive)
+
+describe "bounded USTAR stream writer":
+    it "preserves canonical buffered bytes across one-byte payload chunks":
+        val files = [UstarFile(path: "metadata/empty", mode: 420, data: []),
+            UstarFile(path: "directory/" + "a".repeat(84) + "/payload.bin", mode: 493, data: [0u8, 128u8, 255u8])]
+        val buffered = ustar_write(files, 2560).unwrap()
+        val streamed = write_fragmented_ustar(files, 2560).unwrap()
+        expect(streamed).to_equal(buffered)
+        expect(ustar_read(streamed, 2560, 2).unwrap()).to_equal(files)
+
+    it "accounts for headers, padding and the terminator before admitting a member":
+        val entry = UstarEntryHeader(path: "a", mode: 420, size: 1)
+        var small = UstarStreamWriter.create(2047, 1, 1).unwrap()
+        expect(small.begin_entry(entry).is_err()).to_equal(true)
+        expect(small.finish().unwrap().len()).to_equal(1024)
+        var writer = UstarStreamWriter.create(4096, 2, 1).unwrap()
+        expect(writer.begin_entry(entry).unwrap().len()).to_equal(512)
+        expect(writer.append([1u8, 2u8]).is_err()).to_equal(true)
+        expect(writer.end_entry().is_err()).to_equal(true)
+        expect(writer.finish().is_err()).to_equal(true)
+        expect(writer.append([255u8]).unwrap()).to_equal([255u8])
+        expect(writer.end_entry().unwrap().len()).to_equal(511)
+        expect(writer.begin_entry(entry).is_err()).to_equal(true)
+        expect(writer.finish().unwrap().len()).to_equal(1024)
+        expect(writer.finish().is_err()).to_equal(true)
 
 fn stream_bytes(data: [u8], chunk_size: i64, max_bytes: i64, max_files: i64,
         max_entry: i64) -> Result<[UstarFile], text>:
