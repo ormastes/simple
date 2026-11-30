@@ -292,3 +292,20 @@ filed below", which remains accurate). Lane evidence:
 - **Remaining open:** the 533-symbol wipe-casualty sweep across 95 files requiring per-symbol lineage authority decisions.
 
 Shard `doc/08_tracking/bug/db/arity_census_reaudit_declaration_side_defects_2026-08-04.sdn` created (`status = open`, `updated_at = 2026-11-29`).
+
+## Update 2026-11-30 — lane p3-w2 (base `3c31accdba0`): representative dangling symbols re-checked per caller
+
+Checked per calling file (alias imports and facade re-exports included), not
+by a tree-wide "defined somewhere" count, which would be fail-open for
+module-private `_names`:
+
+| representative row | state at base |
+|---|---|
+| `_append_bytes` (tls13 / `hybrid.spl`) | resolved: `hybrid.spl:42` imports `x25519_mlkem768_append_bytes as _append_bytes` from `hybrid_support`; the other callers each define a private copy |
+| `_resolve_fetch_url`, `_simple_fetch_base_url`, `_simple_fetch_cookie_header`, `_simple_fetch_marker` | defined in `src/lib/nogc_sync_mut/js/engine/interpreter.spl:103-194`, re-exported by the `nogc_async_mut` facade. **Declaration-side gap fixed here:** the `gc_async_mut` facade (`src/lib/gc_async_mut/js/engine/interpreter.spl`) did not re-export the six fetch helpers that its own `interpreter_native.spl:17` imports from it. The seed loader resolved them anyway, so nothing was red on this seed; strict facade resolution would fail. Pinned by a new case in `test/01_unit/lib/common/tree_wipe/tree_wipe_restored_symbols_spec.spl` (4/4 pass on `simple-local-20261127l.exe`). |
+| `get_optimization_config`, `optimize_mir` (`driver_pipeline.spl`) | still dangling, 0 definitions; the only caller is the dev harness `src/app/compile/test_dc_leak.spl:72-73`. Not fixed: the harness is stale beyond these two names (it treats the tuple returns of `load_sources_impl` / `parse_all_impl` / `lower_and_check_impl` as `bool`; the live replacement for the two calls is `optimize_mir_level(level)`). Repair or deletion of the harness is an owner call. |
+| `expandtabs`, `gsub`, `index_of_any`, `is_title` (`text_advanced.spl`) | resolved: all defined again in `src/lib/common/text_advanced.spl` (957-1446) with spec coverage |
+| browser_engine `dom.spl` / `layout.spl` / `text_painter.spl` rows | not re-checked: browser/HTML work is postponed for this lane |
+
+Still OPEN: the remainder of the 533-symbol / 95-file sweep needs the
+per-symbol lineage decisions recorded above.
