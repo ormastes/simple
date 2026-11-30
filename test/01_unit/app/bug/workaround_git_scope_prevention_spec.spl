@@ -10,6 +10,8 @@ use std.spec.*
 use app.bug.workaround_store.{
     workaround_tracked_paths,
     workaround_status_paths,
+    workaround_status_revision_paths,
+    WorkaroundGitIndexState,
     workaround_git
 }
 
@@ -49,6 +51,26 @@ describe "workaround_status_paths porcelain-z guards":
         expect(workaround_status_paths(" M src/a.spl").is_err()).to_equal(true)
         expect(workaround_status_paths("R  src/dst.spl\0").is_err()).to_equal(true)
         expect(workaround_status_paths("bad\0").is_err()).to_equal(true)
+
+describe "workaround_status_revision_paths porcelain v2 guards":
+    it "keeps a captured revision and literal paths from every discovery record":
+        val oid = "1234567890abcdef1234567890abcdef12345678"
+        val ordinary = "1 .M N... 100644 100644 100644 {oid} {oid} src/ordinary.spl\0"
+        val rename = "2 R. N... 100644 100644 100644 {oid} {oid} R100  src/new name.spl\0src/old name.spl\0"
+        val unmerged = "u UU N... 100644 100644 100644 100644 {oid} {oid} {oid} src/conflict.spl\0"
+        val raw = "# branch.oid {oid}\0# branch.head (detached)\0{ordinary}{rename}{unmerged}? src/untracked.spl\0"
+        val snapshot = workaround_status_revision_paths(raw).unwrap()
+        expect(snapshot.revision).to_equal(oid)
+        expect(snapshot.index_state).to_equal(WorkaroundGitIndexState.Unmerged)
+        expect(snapshot.paths).to_equal(["src/ordinary.spl", " src/new name.spl", "src/old name.spl", "src/conflict.spl", "src/untracked.spl"])
+
+    it "rejects unborn or missing HEAD and incomplete records":
+        val header = "# branch.oid 1234567890abcdef1234567890abcdef12345678\0"
+        expect(workaround_status_revision_paths("# branch.oid (initial)\0").is_err()).to_equal(true)
+        expect(workaround_status_revision_paths("? src/a.spl\0").is_err()).to_equal(true)
+        expect(workaround_status_revision_paths(header + "? src/a.spl").is_err()).to_equal(true)
+        expect(workaround_status_revision_paths(header + "1 .M src/a.spl\0").is_err()).to_equal(true)
+        expect(workaround_status_revision_paths(header + "2 R. N... 100644 100644 100644 0 0 R100 src/a.spl\0").is_err()).to_equal(true)
 
 describe "workaround_git bounded invocation diagnostics":
     """Verifies failed git execution surfaces configurable timeout/byte limits."""

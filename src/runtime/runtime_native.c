@@ -116,6 +116,7 @@ typedef SSIZE_T ssize_t;
 #include <process.h>
 #include <malloc.h>
 #include <windows.h>
+#include <bcrypt.h>
 #include <psapi.h>
 #include "platform/windows_raw_mapping.h"
 #include "platform/spl_win_utf16_private.h"
@@ -2184,6 +2185,7 @@ static RtCoreClosurePin* spl_closure_pin_find_locked(const void* closure) {
 typedef struct RtCoreImmortalShard {
     _Alignas(128) atomic_flag lock;
     uintptr_t* _Atomic published; /* == registry, for lock-free readers */
+    _Atomic uint64_t erase_epoch;
     uintptr_t* registry;          /* open-addressing table, 0 = empty; slots[-1] = cap */
     size_t cap;                   /* power of two, or 0 */
     size_t len;
@@ -2201,6 +2203,13 @@ typedef struct RtCoreImmortalShard {
 } RtCoreImmortalShard;
 
 static RtCoreImmortalShard rt_core_immortal_shards[RT_CORE_IMMORTAL_SHARDS];
+/* A positive membership check may be reused until the shard removes an
+ * address. This stores no table pointer or object lifetime reference. */
+static _Thread_local struct {
+    uintptr_t ptr;
+    RtCoreImmortalShard* shard;
+    uint64_t erase_epoch;
+} rt_core_immortal_last_member;
 /* Set once any shard publishes a table or is frozen: cheap "registry empty" reject. */
 static atomic_int rt_core_immortal_nonempty = 0;
 /* Shard 0's writer lock. Kept under the old name for the try-lock gate of the
@@ -2621,6 +2630,12 @@ static int rt_core_immortal_registry_erase(uintptr_t p) {
     if (!erased && atomic_load_explicit(&s->frozen, memory_order_relaxed) && core_immortal_frozen_live(s, p)) {
         erased = core_immortal_erased_add(s, p);
     }
+    if (erased) {
+        /* The writer lock serializes updates. Publish invalidation before the
+         * caller can free the object, on both live and inherited removals. */
+        uint64_t epoch = atomic_load_explicit(&s->erase_epoch, memory_order_relaxed);
+        atomic_store_explicit(&s->erase_epoch, epoch + 1, memory_order_release);
+    }
     core_immortal_shard_release(s);
     return erased;
 }
@@ -2688,36 +2703,19 @@ static int rt_core_register_immortal_ptr(void* ptr) {
     return 1;
 }
 
-static int rt_core_is_registered_immortal_ptr(void* ptr) {
-    if (!ptr) return 0;
-    uintptr_t p = (uintptr_t)ptr;
-    uint64_t h = rt_core_immortal_hash64(p);
-    RtCoreImmortalShard* s = &rt_core_immortal_shards[h >> (64 - RT_CORE_IMMORTAL_SHARD_BITS)];
+/* Multi-threaded membership read. Kept out of line so the single-threaded
+ * probe in rt_core_is_registered_immortal_ptr carries no thread-local setup. */
+static __attribute__((noinline)) int rt_core_is_registered_immortal_ptr_shared(
+        uintptr_t p, uint64_t h, RtCoreImmortalShard* s) {
     int found = 0;
-#if defined(RT_HAVE_LIBC_SINGLE_THREADED)
-    /* Single-threaded fast path: glibc clears __libc_single_threaded before any
-     * child thread starts (even via raw pthread_create), so no concurrent
-     * table resize or retire can occur and we can skip seq_cst RMWs. */
-    if (__builtin_expect(__libc_single_threaded != 0, 1)) {
-        uintptr_t* slots = atomic_load_explicit(&s->published, memory_order_relaxed);
-        if (slots) {
-            size_t mask = (size_t)slots[-1] - 1;
-            size_t i = (size_t)h & mask;
-            for (;;) {
-                uintptr_t e = __atomic_load_n(&slots[i], __ATOMIC_RELAXED);
-                if (e == 0) break;
-                if (e == p) { found = 1; break; }
-                i = (i + 1) & mask;
-            }
-        }
-        if (!found && __builtin_expect(atomic_load_explicit(&s->frozen, memory_order_relaxed) != 0, 0)) {
-            core_immortal_shard_acquire(s);
-            found = core_immortal_frozen_live(s, p);
-            core_immortal_shard_release(s);
-        }
-        return found;
+    if (rt_core_immortal_last_member.ptr == p &&
+        atomic_load_explicit(&rt_core_immortal_last_member.shard->erase_epoch,
+            memory_order_acquire) == rt_core_immortal_last_member.erase_epoch) {
+        return 1;
     }
-#endif
+    /* Record the epoch before probing. An overlapping removal cannot stamp
+     * an older positive result with the new epoch. */
+    uint64_t epoch = atomic_load_explicit(&s->erase_epoch, memory_order_acquire);
     RtCoreImmortalReaderStripe* stripe = core_immortal_reader_stripe();
     atomic_fetch_add_explicit(&stripe->active, 1, memory_order_seq_cst);
     uintptr_t* slots = atomic_load_explicit(&s->published, memory_order_acquire);
@@ -2738,7 +2736,47 @@ static int rt_core_is_registered_immortal_ptr(void* ptr) {
         found = core_immortal_frozen_live(s, p);
         core_immortal_shard_release(s);
     }
+    if (found) {
+        rt_core_immortal_last_member.ptr = p;
+        rt_core_immortal_last_member.shard = s;
+        rt_core_immortal_last_member.erase_epoch = epoch;
+    }
     return found;
+}
+
+static int rt_core_is_registered_immortal_ptr(void* ptr) {
+    if (!ptr) return 0;
+    uintptr_t p = (uintptr_t)ptr;
+    uint64_t h = rt_core_immortal_hash64(p);
+    RtCoreImmortalShard* s = &rt_core_immortal_shards[h >> (64 - RT_CORE_IMMORTAL_SHARD_BITS)];
+    int found = 0;
+#if defined(RT_HAVE_LIBC_SINGLE_THREADED)
+    /* Single-threaded fast path: glibc clears __libc_single_threaded before any
+     * child thread starts (even via raw pthread_create), so no concurrent
+     * table resize or retire can occur and we can skip seq_cst RMWs. The
+     * probe is already cheaper than the last-member cache below, so this
+     * path does not consult or fill it. */
+    if (__builtin_expect(__libc_single_threaded != 0, 1)) {
+        uintptr_t* slots = atomic_load_explicit(&s->published, memory_order_relaxed);
+        if (slots) {
+            size_t mask = (size_t)slots[-1] - 1;
+            size_t i = (size_t)h & mask;
+            for (;;) {
+                uintptr_t e = __atomic_load_n(&slots[i], __ATOMIC_RELAXED);
+                if (e == 0) break;
+                if (e == p) { found = 1; break; }
+                i = (i + 1) & mask;
+            }
+        }
+        if (!found && __builtin_expect(atomic_load_explicit(&s->frozen, memory_order_relaxed) != 0, 0)) {
+            core_immortal_shard_acquire(s);
+            found = core_immortal_frozen_live(s, p);
+            core_immortal_shard_release(s);
+        }
+        return found;
+    }
+#endif
+    return rt_core_is_registered_immortal_ptr_shared(p, h, s);
 }
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -4824,19 +4862,21 @@ const uint8_t* rt_string_data(int64_t string) {
     return string >= 0x10000 ? (const uint8_t*)(uintptr_t)string : NULL;
 }
 
+static SplArray* rt_core_array_new_fill(int64_t cap, uint8_t flags, int zero_items);
+
 int64_t rt_string_bytes(int64_t string) {
     RtCoreString* s = rt_core_as_string_or_data(string);
-    SplArray* bytes = rt_array_new(s ? (int64_t)s->len : 0);
-    if (!bytes) return rt_core_nil();
-    if (s) {
-        for (uint64_t i = 0; i < s->len; i++) {
-            /* rt_array_new creates word slots. Both generic integer reads and
-             * typed byte accessors decode tagged word values; packed byte
-             * arrays are distinguished by RT_CORE_ARRAY_FLAG_BYTES. Keep this
-             * producer aligned with the Rust runtime and core_string.spl. */
-            rt_array_push(bytes, rt_value_int((uint8_t)s->data[i]));
-        }
+    int64_t len = s ? (int64_t)s->len : 0;
+    SplArray* bytes = rt_core_array_new_fill(len, 0, 0);
+    RtCoreArray* array = rt_core_array_ptr(bytes);
+    if (!array) return rt_core_nil();
+    /* Keep the tagged word representation used by generic integer callers.
+     * This fresh array owns its slots, so fill them before publishing len. */
+    int64_t* values = (int64_t*)array->data;
+    for (int64_t i = 0; i < len; i++) {
+        values[i] = rt_value_int((uint8_t)s->data[i]);
     }
+    array->len = len;
     return (int64_t)(uintptr_t)bytes;
 }
 
@@ -6385,21 +6425,44 @@ int64_t text_dot_from_char_code(int64_t code) {
     return rt_char_from_code(code);
 }
 
-int64_t rt_string_find(int64_t value, int64_t needle) {
+/* Callers pass a nonempty pattern. */
+static const uint8_t* rt_string_find_bytes(const uint8_t* bytes, size_t size,
+                                           const uint8_t* needle, size_t length) {
+    if (length > size) return NULL;
+    /* Skip ranges that cannot start a match. Check the current byte first so
+     * runs of matching first bytes avoid an extra memchr call per position. */
+    if (length == 1) {
+        if (bytes[0] == needle[0]) return bytes;
+        return memchr(bytes + 1, needle[0], size - 1);
+    }
+    const uint8_t* last = bytes + size - length;
+    const uint8_t* cursor = bytes;
+    while (cursor <= last) {
+        if (*cursor != needle[0]) {
+            cursor = memchr(cursor + 1, needle[0], (size_t)(last - cursor));
+            if (cursor == NULL) return NULL;
+        }
+        if (cursor[length - 1] == needle[length - 1] &&
+                (length == 2 || memcmp(cursor + 1, needle + 1, length - 2) == 0)) {
+            return cursor;
+        }
+        ++cursor;
+    }
+    return NULL;
+}
+
+int64_t rt_string_find(int64_t value, int64_t needle_value) {
     RtCoreString* s = rt_core_as_string_or_data(value);
-    RtCoreString* n = rt_core_as_string_or_data(needle);
+    RtCoreString* n = rt_core_as_string_or_data(needle_value);
     if (!s || !n) return -1;
     if (n->len == 0) return 0;
-    if (n->len > s->len) return -1;
     /* BYTE offset (owner decision 2026-11-13, ADR-005 "Staging"): index_of is
      * in the byte family with substring/slice(a, b)/byte_at, bounded by
      * byte_len(). Matches the Rust runtime rt_string_find. */
-    for (uint64_t i = 0; i + n->len <= s->len; i++) {
-        if (memcmp(s->data + i, n->data, (size_t)n->len) == 0) {
-            return (int64_t)i;
-        }
-    }
-    return -1;
+    const uint8_t* bytes = (const uint8_t*)s->data;
+    const uint8_t* match = rt_string_find_bytes(bytes, (size_t)s->len,
+        (const uint8_t*)n->data, (size_t)n->len);
+    return match == NULL ? -1 : (int64_t)(match - bytes);
 }
 
 /* Self-hosted Simple declares index_of as a raw i64 result.  Its historical
@@ -8159,44 +8222,80 @@ int64_t rt_string_replace_first(int64_t value, int64_t pattern, int64_t replacem
     return value;
 }
 
+/* Group adjacent non-overlapping matches, including deletion runs that
+ * produce no output. The supplied first match is already verified. */
+static inline const uint8_t* rt_string_replace_run_end(const uint8_t* first,
+        const uint8_t* end, const uint8_t* needle, size_t length) {
+    const uint8_t* read = first + length;
+    while (length <= (size_t)(end - read) && memcmp(read, needle, length) == 0) {
+        read += length;
+    }
+    return read;
+}
+
 int64_t rt_string_replace(int64_t value, int64_t old_value, int64_t new_value) {
     RtCoreString* s = rt_core_as_string_or_data(value);
     RtCoreString* old_s = rt_core_as_string_or_data(old_value);
     RtCoreString* new_s = rt_core_as_string_or_data(new_value);
-    if (!s || !old_s || !new_s) return value;
-    if (old_s->len == 0) return value;
+    if (!s || !old_s || !new_s || old_s->len == 0) return value;
+
+    const uint8_t* bytes = (const uint8_t*)s->data;
+    const uint8_t* end = bytes + s->len;
+    const uint8_t* needle = (const uint8_t*)old_s->data;
+    size_t needle_size = (size_t)old_s->len;
+    const uint8_t* first = rt_string_find_bytes(bytes, (size_t)s->len, needle, needle_size);
+    if (!first) return value;
 
     uint64_t count = 0;
-    for (uint64_t i = 0; old_s->len <= s->len - i;) {
-        if (memcmp(s->data + i, old_s->data, (size_t)old_s->len) == 0) {
-            count++;
-            i += old_s->len;
-        } else {
-            i++;
-        }
-    }
-    if (count == 0) return value;
+    const uint8_t* read;
+    const uint8_t* match = first;
+    do {
+        read = rt_string_replace_run_end(match, end, needle, needle_size);
+        count += (size_t)(read - match) / needle_size;
+        match = rt_string_find_bytes(read, (size_t)(end - read), needle, needle_size);
+    } while (match != NULL);
+
     uint64_t out_len = s->len;
     if (new_s->len >= old_s->len) {
-        out_len += count * (new_s->len - old_s->len);
+        uint64_t growth = new_s->len - old_s->len;
+        if (growth > (UINT64_MAX - out_len) / count) return rt_core_nil();
+        out_len += count * growth;
     } else {
         out_len -= count * (old_s->len - new_s->len);
     }
+    if (out_len > SIZE_MAX - sizeof(RtCoreString) - 1) return rt_core_nil();
     RtCoreString* out = (RtCoreString*)rt_observed_malloc_v1(sizeof(RtCoreString) + (size_t)out_len + 1);
     if (!out) return rt_core_nil();
     out->kind = RT_VALUE_HEAP_STRING;
     out->reserved = 0;
     out->len = out_len;
-    uint64_t in_i = 0;
-    uint64_t out_i = 0;
-    while (in_i < s->len) {
-        if (old_s->len <= s->len - in_i && memcmp(s->data + in_i, old_s->data, (size_t)old_s->len) == 0) {
-            if (new_s->len > 0) memcpy(out->data + out_i, new_s->data, (size_t)new_s->len);
-            out_i += new_s->len;
-            in_i += old_s->len;
-        } else {
-            out->data[out_i++] = s->data[in_i++];
-        }
+
+    /* Copy spans and fill runs while retaining the exact output allocation,
+     * including when nearly every source byte is deleted. */
+    if (out_len > 0) {
+        size_t written = 0;
+        read = bytes;
+        match = first;
+        do {
+            size_t span = (size_t)(match - read);
+            if (span > 0) memcpy(out->data + written, read, span);
+            written += span;
+            read = rt_string_replace_run_end(match, end, needle, needle_size);
+            if (new_s->len > 0) {
+                size_t copies = (size_t)(read - match) / needle_size;
+                if (new_s->len == 1) {
+                    memset(out->data + written, (uint8_t)new_s->data[0], copies);
+                    written += copies;
+                } else {
+                    for (size_t i = 0; i < copies; ++i) {
+                        memcpy(out->data + written, new_s->data, (size_t)new_s->len);
+                        written += (size_t)new_s->len;
+                    }
+                }
+            }
+            match = rt_string_find_bytes(read, (size_t)(end - read), needle, needle_size);
+        } while (match != NULL);
+        if (read != end) memcpy(out->data + written, read, (size_t)(end - read));
     }
     out->data[out_len] = '\0';
     return rt_core_string_publish_or_nil(out);
@@ -15948,6 +16047,36 @@ int64_t rt_path_dirname(const uint8_t* path_ptr, uint64_t path_len) {
     return rt_string_new(NULL, 0);
 }
 
+#if defined(__linux__) && defined(SYS_openat2) && defined(O_PATH) && defined(RESOLVE_NO_SYMLINKS)
+/* A successful link-free lookup proves an already-normalized absolute
+ * spelling needs no realpath traversal. Other spellings remain on realpath. */
+static bool rt_linux_absolute_path_is_canonical(const char* path, size_t length) {
+    static atomic_bool unavailable;
+    if (length < 2 || path[0] != '/' || path[length - 1] == '/' ||
+        atomic_load_explicit(&unavailable, memory_order_relaxed)) return false;
+    size_t component = 1;
+    for (size_t i = 1; i <= length; ++i) {
+        if (i != length && path[i] == '\0') return false;
+        if (i != length && path[i] != '/') continue;
+        size_t size = i - component;
+        if (size == 0 || (path[component] == '.' &&
+            (size == 1 || (size == 2 && path[component + 1] == '.')))) return false;
+        component = i + 1;
+    }
+    struct open_how how = {
+        .flags = O_PATH | O_CLOEXEC,
+        .resolve = RESOLVE_NO_SYMLINKS,
+    };
+    int fd = (int)syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how));
+    if (fd < 0) {
+        if (errno == ENOSYS) atomic_store_explicit(&unavailable, true, memory_order_relaxed);
+        return false;
+    }
+    close(fd);
+    return true;
+}
+#endif
+
 int64_t rt_path_absolute(const uint8_t* path_ptr, uint64_t path_len) {
     if (!path_ptr || path_len > (uint64_t)SIZE_MAX - 1) {
         return rt_string_new(NULL, 0);
@@ -15957,6 +16086,13 @@ int64_t rt_path_absolute(const uint8_t* path_ptr, uint64_t path_len) {
     memcpy(path, path_ptr, (size_t)path_len);
     path[(size_t)path_len] = '\0';
 
+#if defined(__linux__) && defined(SYS_openat2) && defined(O_PATH) && defined(RESOLVE_NO_SYMLINKS)
+    if (rt_linux_absolute_path_is_canonical(path, (size_t)path_len)) {
+        int64_t result = rt_string_new((const uint8_t*)path, path_len);
+        free(path);
+        return result;
+    }
+#endif
 #if defined(_WIN32)
     char* absolute = _fullpath(NULL, path, 0);
 #else
@@ -18875,11 +19011,10 @@ int64_t rt_file_read_text_at_checked(int64_t path_value, int64_t offset, int64_t
     return result;
 }
 
-int64_t rt_file_write_text_at(int64_t path_value, int64_t offset_value, int64_t data_value) {
+int64_t rt_file_write_text_at(int64_t path_value, int64_t offset, int64_t data_value) {
     char* path = rt_core_string_to_cpath(path_value);
     uint64_t data_len = 0;
     const uint8_t* data = rt_core_string_bytes(data_value, &data_len);
-    int64_t offset = rt_core_is_int(offset_value) ? rt_core_as_int(offset_value) : offset_value;
     if (!path || !data || offset < 0) {
         if (path) free(path);
         return -1;
@@ -20230,6 +20365,54 @@ int rt_file_link_create_excl_no_follow(
 #endif
 }
 
+#if defined(_WIN32) && defined(LOAD_LIBRARY_SEARCH_SYSTEM32)
+/* Large compiler artifacts benefit from CNG. Load it on demand so programs
+ * that never hash an artifact incur no extra DLL load at startup. */
+static int rt_win_file_sha256(FILE* in, uint8_t out[32]) {
+    intptr_t os_handle = _get_osfhandle(_fileno(in));
+    LARGE_INTEGER size;
+    if (os_handle == -1 || GetFileType((HANDLE)os_handle) != FILE_TYPE_DISK ||
+        !GetFileSizeEx((HANDLE)os_handle, &size) || size.QuadPart < 1048576) return 0;
+    HMODULE library = LoadLibraryExW(L"bcrypt.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!library) return 0;
+    typedef NTSTATUS (WINAPI *OpenProvider)(BCRYPT_ALG_HANDLE*, LPCWSTR, LPCWSTR, ULONG);
+    typedef NTSTATUS (WINAPI *CloseProvider)(BCRYPT_ALG_HANDLE, ULONG);
+    typedef NTSTATUS (WINAPI *CreateHash)(BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE*, PUCHAR,
+                                           ULONG, PUCHAR, ULONG, ULONG);
+    typedef NTSTATUS (WINAPI *HashData)(BCRYPT_HASH_HANDLE, PUCHAR, ULONG, ULONG);
+    typedef NTSTATUS (WINAPI *DestroyHash)(BCRYPT_HASH_HANDLE);
+    OpenProvider open = (OpenProvider)GetProcAddress(library, "BCryptOpenAlgorithmProvider");
+    CloseProvider close = (CloseProvider)GetProcAddress(library, "BCryptCloseAlgorithmProvider");
+    CreateHash create = (CreateHash)GetProcAddress(library, "BCryptCreateHash");
+    HashData update = (HashData)GetProcAddress(library, "BCryptHashData");
+    HashData finish = (HashData)GetProcAddress(library, "BCryptFinishHash");
+    DestroyHash destroy = (DestroyHash)GetProcAddress(library, "BCryptDestroyHash");
+    BCRYPT_ALG_HANDLE algorithm = NULL;
+    BCRYPT_HASH_HANDLE hash = NULL;
+    int result = 0;
+    if (open && close && create && update && finish && destroy &&
+        open(&algorithm, BCRYPT_SHA256_ALGORITHM, NULL, 0) == 0 &&
+        create(algorithm, &hash, NULL, 0, NULL, 0, 0) == 0) {
+        uint8_t input[16384];
+        size_t count;
+        while ((count = fread(input, 1, sizeof(input), in)) > 0) {
+            if (update(hash, input, (ULONG)count, 0) != 0) break;
+        }
+        if (ferror(in)) {
+            result = -1;
+        } else if (count == 0 && finish(hash, out, 32, 0) == 0) {
+            result = 1;
+        } else if (_fseeki64(in, 0, SEEK_SET) != 0) {
+            result = -1;
+        }
+        destroy(hash);
+    }
+    if (algorithm) close(algorithm, 0);
+    FreeLibrary(library);
+    return result;
+}
+#endif
+
 /* Raw owner-facing form used by authenticated native artifact loaders. */
 int rt_sha256_file_raw_v1(const char *path, uint8_t out[32]) {
     if (!path || !path[0] || !out) return 0;
@@ -20242,24 +20425,37 @@ int rt_sha256_file_raw_v1(const char *path, uint8_t out[32]) {
     FILE* in = fopen(path, "rb");
 #endif
     if (!in) return 0;
+#if defined(_WIN32) && defined(LOAD_LIBRARY_SEARCH_SYSTEM32)
+    int accelerated = rt_win_file_sha256(in, out);
+    if (accelerated != 0) {
+        fclose(in);
+        return accelerated > 0;
+    }
+#endif
     uint32_t state[8] = {
         0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
         0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
     };
+    uint8_t input[4096];
     uint8_t block[128];
     size_t pending = 0;
     uint64_t total = 0;
     size_t got;
-    while ((got = fread(block + pending, 1, 64u - pending, in)) > 0) {
-        pending += got;
+    while ((got = fread(input + pending, 1, sizeof(input) - pending, in)) > 0) {
         total += got;
-        if (pending == 64u) {
-            rt_sha256_compress(state, block);
-            pending = 0;
+        size_t bytes = pending + got;
+        size_t complete = bytes - bytes % 64u;
+        for (size_t offset = 0; offset < complete; offset += 64u) {
+            rt_sha256_compress(state, input + offset);
+        }
+        pending = bytes - complete;
+        if (pending > 0 && complete > 0) {
+            memmove(input, input + complete, pending);
         }
     }
     if (ferror(in)) { fclose(in); return 0; }
     fclose(in);
+    memcpy(block, input, pending);
     memset(block + pending, 0, sizeof(block) - pending);
     block[pending] = 0x80u;
     size_t final_bytes = pending < 56u ? 64u : 128u;
@@ -20279,8 +20475,7 @@ int rt_sha256_file_raw_v1(const char *path, uint8_t out[32]) {
 }
 
 /* Lower-case hex SHA-256 of the file's bytes as a runtime string; nil when
- * the file cannot be read (Rust: `format!("{:x}", digest)`). Streams the file
- * through the same compressor rt_tls13_sha256 uses. */
+ * the file cannot be read (Rust: `format!("{:x}", digest)`). */
 int64_t rt_file_hash_sha256(const uint8_t* path_ptr, uint64_t path_len) {
     char path[RT_TEXT_PATH_MAX];
     uint8_t digest[32];
