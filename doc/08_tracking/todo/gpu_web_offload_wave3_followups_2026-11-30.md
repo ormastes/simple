@@ -401,3 +401,14 @@ joins the GUI perf ratchet.
   by buffer size; update the stale ring-ownership comment in
   `interpreter_extern/mod.rs`; the Rust routing test calls `rt_vulkan_shutdown`
   on process-global state (may flake under parallel Vulkan tests).
+
+## 2026-12-01 — CUDA GUI glass parity (done) + finding
+
+- Fixed: theme producer gave cuda / cuda_vulkan no glass capability, so the GUI
+  window surface painted a flat fill 7764 px off while reporting device_readback.
+- Finding: the plain `cuda` lane has no device glass kernel; the glass is a CPU
+  twin over a full-frame `read_pixels`. Interpreter: about software speed
+  (915 permille). JIT: still 2.6x faster than software (379 permille) but slower
+  than vulkan (about 200) and cuda_vulkan (266, uses the Vulkan device glass).
+  Follow-up: a CUDA glass kernel (blur + saturate + rounded composite), with
+  the CPU twin `engine2d_draw_ir_glass_material_pixels` as the oracle.

@@ -1,6 +1,6 @@
 # CUDA GUI content (cuda, cuda_vulkan) renders 7764 px off the software oracle while reporting success (2026-11-30)
 
-**Status:** OPEN (P1). Pre-existing on `origin/release/1.0.0` (`ab7ac9103ea`). Found by lane
+**Status:** FIXED 2026-12-01 (see Root cause). Was P1. Pre-existing on `origin/release/1.0.0` (`ab7ac9103ea`). Found by lane
 `work/gpu-w5-guiperf-20261130` while it added the GUI perf ratchet. Not caused by the
 retained per-window engine: the one-shot producer shows the same count.
 
@@ -61,3 +61,27 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json \
 `gpu_offload_gui_cuda_parity_spec.spl` is green (0 px on the one-shot and retained paths).
 Then drop its `@tag:in-development`, add `cuda` to `gpu_offload_gui_perf_spec.spl`, and add
 a measured `gui_cuda_permille` row to `test/05_perf/gui/gpu_offload_perf_budgets.sdn`.
+
+## Root cause (2026-12-01)
+
+Bisected by rendering the empty GUI scene command by command on software and
+cuda: command #0 (`root-surface-initializer`) matched, and command #1, the root
+window surface with `wm-material-request=window-surface-glass`, produced all
+11680 differing pixels. The cuda frame held the rect's flat colour
+`0xFF1E1E23` where software held the blurred, saturated glass.
+
+The theme producer (`src/lib/common/ui/theme_draw_ir_material.spl`,
+`_theme_draw_ir_cpu_glass`) grants the glass capability per backend target and
+listed `cpu`, `software`, `cpu_simd` and `vulkan`, not `cuda` or `cuda_vulkan`.
+Those targets got `backdrop-filter-capability=unavailable`, so
+`_engine2d_draw_ir_render_glass_material` refused the material and the box drew
+its solid fallback fill. The engine itself was fine: with the capability
+granted, cuda (no device glass kernel: `device-glass-dispatch-not-supported`)
+takes the CPU twin over `read_pixels` + `draw_image`, and cuda_vulkan tries the
+Vulkan device glass first.
+
+Fix: add `cuda` and `cuda_vulkan` to `_theme_draw_ir_cpu_glass`. Red before:
+`oneshot cuda ... mism=7764`. Green after: `[lane] gui cuda: exercised
+oneshot_mismatches=0 retained_mismatches=0` and the same for cuda_vulkan (seed
+with #13160). The parity spec dropped `@tag:in-development`; both lanes joined
+`gpu_offload_gui_perf_spec.spl` with budget rows.
