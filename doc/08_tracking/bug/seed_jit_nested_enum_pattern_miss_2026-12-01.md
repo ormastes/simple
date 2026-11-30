@@ -1,6 +1,6 @@
 # Bug: seed JIT misses a nested `Ok(JsValue.String(..))` pattern when several `JsValue` enums are co-compiled (2026-12-01)
 
-Status: open. A workaround is in place at
+Status: OPEN (P1). A workaround is in place at
 `src/lib/gc_async_mut/web/browser_session_runtime.spl`; it is marked
 `# ponytail:`.
 
