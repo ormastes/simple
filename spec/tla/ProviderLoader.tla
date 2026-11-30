@@ -1,6 +1,6 @@
 ---- MODULE ProviderLoader ----
 EXTENDS Naturals
-CONSTANTS Epochs, AbiValid
+CONSTANTS Epochs, AbiValid, MaxHandles
 VARIABLES activeEpoch, handles, unloaded, rollbackEpoch
 vars == <<activeEpoch, handles, unloaded, rollbackEpoch>>
 
@@ -11,6 +11,7 @@ Init == /\ activeEpoch = 1
 
 Acquire(e) == /\ e = activeEpoch
               /\ ~unloaded[e]
+              /\ handles[e] < MaxHandles
               /\ handles' = [handles EXCEPT ![e] = handles[e] + 1]
               /\ UNCHANGED <<activeEpoch, unloaded, rollbackEpoch>>
 

@@ -43,3 +43,17 @@ Full audit in `doc/01_research/local/deterministic_architecture_bug_db_preventio
 - PR #13000: Bug DB research + M1 specs (`session_catalog_spec` 3/3, `strict_coverage_spec` 4/4, `scoped_verification_spec` 4/4, `evidence_receipt_spec` 12/12, `trusted_base_checker_test.shs` PASS).
 - PR #13004: M2 + M3 + `DET001`–`DET010` (`target_preflight_spec` 3/3, `verification_cost_spec` 2/2, `deterministic_ai_rules_spec` 2/2, `lint_preexec_cost_admission_spec` 8/8).
 - PR 4 (M4–M8): `verify_dsl_and_ir_spec` 3/3, `tla_backend_spec` 3/3, `verify_dsl_bridge_spec` 2/2, `runtime_invariants_spec` 3/3, `stile_domain_spec` 2/2, `deterministic_architecture_spec` 3/3, `verify_cli_option_validation_contract_check.spl` PASS.
+
+## 4. Live TLA+ / TLC Verification (2026-11-30)
+
+- **Installed toolchain:** `/home/yoon/.local/share/tla/tla2tools.jar` (`tlaplus/tlaplus` `v1.7.4`, TLC `2.19`, SHA-256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88` matching `tla_manifest_v174_pinned()`) + `/home/yoon/.local/bin/tlc`, running on `/usr/bin/java` (`OpenJDK 1.8.0_502`).
+- **Flag probe:** `-dumpTrace json` rejected by TLC `2.19` with exit `1` (`Error: unrecognized option: -dumpTrace`), matching `tla_manifest_v174_pinned()`.
+- **Bounded finite-state model checks (`SANY` + `TLC -tool -workers 1`):**
+
+| Model | SANY / TLC Exit | Generated States | Distinct States | Depth | Result |
+|---|---:|---:|---:|---:|---|
+| `BuildRunner.tla` / `.cfg` | `0` / `0` | 82 | 36 | 7 | All invariants + `Completion` pass (fp collision `9.0E-17`) |
+| `BuildRunnerProd.tla` / `.cfg` | `0` / `0` | 7,513 | 1,648 | 14 | All 5 invariants (`MonotonicBatchPass`, `NoEvictActiveSessionEntries`, ...) + `Completion` pass (`5.2E-13`) |
+| `ProviderLoader.tla` / `.cfg` (`MaxHandles = 2`) | `0` / `0` | 222 | 42 | 8 | `NoUnloadInUse`, `ActiveNotUnloaded`, `ActiveAbiValid` pass (`4.1E-16`) |
+| `FileLockProtocol.tla` / `.cfg` | `0` / `0` | 1,266 | 369 | 11 | `MutualExclusion`, `NoStaleRelease`, `ReclaimGuardSafety` pass (`1.8E-14`) |
+| `bad_ready` negative control (`/tmp/tlc-neg-test`) | `0` / `12` | 18 | 18 | 3 | Expected `Invariant NoInvalidPublication is violated` counterexample |
