@@ -265,3 +265,17 @@ unboxes checked byte values before calling the existing runtime converter.
 The rc.71 diagnostic log `package-descriptor-conversion-error.log` shows the
 UTF-8 validation pass and typed conversion failure. It uses the old binary,
 so it does not exercise the new adapter or qualify descriptor parsing.
+
+## Streaming SHA-256 from a literal byte vector
+
+`test/diagnostic/package_sha256_stream_probe.spl` uses the `abc` SHA-256
+vector. The Windows rc.71 source runner initially rewrote the streaming
+counter assignment as the collection operation `merge` on an integer. The
+counter expression now avoids that pre-typing rewrite. The changed source
+accepted the vector and advanced both counters to three. The first assigned
+message-block byte then read back as `<unknown>`. This locates the failure
+before the compression rounds and ties it to the already reproduced indexed
+array write defect. The logs are `package-sha256-vector.log`,
+`package-sha256-counter.log`, and `package-sha256-block-state.log`. The last
+log verifies the counters only. The digest and archive checks require a
+producer with the interpreter indexed-write repair.

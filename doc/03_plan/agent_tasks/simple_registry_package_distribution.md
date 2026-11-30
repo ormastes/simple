@@ -91,6 +91,11 @@ matching-digest and modified gzip header assertions have not passed. Logs use
 `package-digest-`. The API still needs wiring into trusted registry metadata
 and installation. PACK and REG acceptance remains pending.
 
+The dedicated `abc` SHA-256 probe isolated two interpreter failures. The
+streaming counter change passed the update and count check. Reading the first
+message-block byte then returned `<unknown>`, confirming that the indexed
+array write defect reaches SHA-256 before any compression round.
+
 Package encode and decode now run destination preflight before returning
 members for staging. The preflight rejects unsafe portable names, Windows
 device components, ASCII case aliases and file/directory conflicts in both
