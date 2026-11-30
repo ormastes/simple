@@ -6329,39 +6329,44 @@ int64_t text_dot_from_char_code(int64_t code) {
     return rt_char_from_code(code);
 }
 
+/* Callers pass a nonempty pattern. */
+static const uint8_t* rt_string_find_bytes(const uint8_t* bytes, size_t size,
+                                           const uint8_t* needle, size_t length) {
+    if (length > size) return NULL;
+    /* Skip ranges that cannot start a match. Check the current byte first so
+     * runs of matching first bytes avoid an extra memchr call per position. */
+    if (length == 1) {
+        if (bytes[0] == needle[0]) return bytes;
+        return memchr(bytes + 1, needle[0], size - 1);
+    }
+    const uint8_t* last = bytes + size - length;
+    const uint8_t* cursor = bytes;
+    while (cursor <= last) {
+        if (*cursor != needle[0]) {
+            cursor = memchr(cursor + 1, needle[0], (size_t)(last - cursor));
+            if (cursor == NULL) return NULL;
+        }
+        if (cursor[length - 1] == needle[length - 1] &&
+                (length == 2 || memcmp(cursor + 1, needle + 1, length - 2) == 0)) {
+            return cursor;
+        }
+        ++cursor;
+    }
+    return NULL;
+}
+
 int64_t rt_string_find(int64_t value, int64_t needle_value) {
     RtCoreString* s = rt_core_as_string_or_data(value);
     RtCoreString* n = rt_core_as_string_or_data(needle_value);
     if (!s || !n) return -1;
     if (n->len == 0) return 0;
-    if (n->len > s->len) return -1;
     /* BYTE offset (owner decision 2026-11-13, ADR-005 "Staging"): index_of is
      * in the byte family with substring/slice(a, b)/byte_at, bounded by
      * byte_len(). Matches the Rust runtime rt_string_find. */
     const uint8_t* bytes = (const uint8_t*)s->data;
-    const uint8_t* needle = (const uint8_t*)n->data;
-    const size_t size = (size_t)s->len;
-    const size_t length = (size_t)n->len;
-    /* Skip ranges that cannot start a match. Check the current byte first so
-     * runs of matching first bytes avoid an extra memchr call per position. */
-    if (length == 1) {
-        const uint8_t *match = memchr(bytes, needle[0], size);
-        return match == NULL ? -1 : (int64_t)(match - bytes);
-    }
-    const uint8_t *last = bytes + size - length;
-    const uint8_t *cursor = bytes;
-    while (cursor <= last) {
-        if (*cursor != needle[0]) {
-            cursor = memchr(cursor + 1, needle[0], (size_t)(last - cursor));
-            if (cursor == NULL) return -1;
-        }
-        if (cursor[length - 1] == needle[length - 1] &&
-                (length == 2 || memcmp(cursor + 1, needle + 1, length - 2) == 0)) {
-            return (int64_t)(cursor - bytes);
-        }
-        ++cursor;
-    }
-    return -1;
+    const uint8_t* match = rt_string_find_bytes(bytes, (size_t)s->len,
+        (const uint8_t*)n->data, (size_t)n->len);
+    return match == NULL ? -1 : (int64_t)(match - bytes);
 }
 
 /* Self-hosted Simple declares index_of as a raw i64 result.  Its historical
@@ -8121,44 +8126,80 @@ int64_t rt_string_replace_first(int64_t value, int64_t pattern, int64_t replacem
     return value;
 }
 
+/* Group adjacent non-overlapping matches, including deletion runs that
+ * produce no output. The supplied first match is already verified. */
+static inline const uint8_t* rt_string_replace_run_end(const uint8_t* first,
+        const uint8_t* end, const uint8_t* needle, size_t length) {
+    const uint8_t* read = first + length;
+    while (length <= (size_t)(end - read) && memcmp(read, needle, length) == 0) {
+        read += length;
+    }
+    return read;
+}
+
 int64_t rt_string_replace(int64_t value, int64_t old_value, int64_t new_value) {
     RtCoreString* s = rt_core_as_string_or_data(value);
     RtCoreString* old_s = rt_core_as_string_or_data(old_value);
     RtCoreString* new_s = rt_core_as_string_or_data(new_value);
-    if (!s || !old_s || !new_s) return value;
-    if (old_s->len == 0) return value;
+    if (!s || !old_s || !new_s || old_s->len == 0) return value;
+
+    const uint8_t* bytes = (const uint8_t*)s->data;
+    const uint8_t* end = bytes + s->len;
+    const uint8_t* needle = (const uint8_t*)old_s->data;
+    size_t needle_size = (size_t)old_s->len;
+    const uint8_t* first = rt_string_find_bytes(bytes, (size_t)s->len, needle, needle_size);
+    if (!first) return value;
 
     uint64_t count = 0;
-    for (uint64_t i = 0; old_s->len <= s->len - i;) {
-        if (memcmp(s->data + i, old_s->data, (size_t)old_s->len) == 0) {
-            count++;
-            i += old_s->len;
-        } else {
-            i++;
-        }
-    }
-    if (count == 0) return value;
+    const uint8_t* read;
+    const uint8_t* match = first;
+    do {
+        read = rt_string_replace_run_end(match, end, needle, needle_size);
+        count += (size_t)(read - match) / needle_size;
+        match = rt_string_find_bytes(read, (size_t)(end - read), needle, needle_size);
+    } while (match != NULL);
+
     uint64_t out_len = s->len;
     if (new_s->len >= old_s->len) {
-        out_len += count * (new_s->len - old_s->len);
+        uint64_t growth = new_s->len - old_s->len;
+        if (growth > (UINT64_MAX - out_len) / count) return rt_core_nil();
+        out_len += count * growth;
     } else {
         out_len -= count * (old_s->len - new_s->len);
     }
+    if (out_len > SIZE_MAX - sizeof(RtCoreString) - 1) return rt_core_nil();
     RtCoreString* out = (RtCoreString*)rt_observed_malloc_v1(sizeof(RtCoreString) + (size_t)out_len + 1);
     if (!out) return rt_core_nil();
     out->kind = RT_VALUE_HEAP_STRING;
     out->reserved = 0;
     out->len = out_len;
-    uint64_t in_i = 0;
-    uint64_t out_i = 0;
-    while (in_i < s->len) {
-        if (old_s->len <= s->len - in_i && memcmp(s->data + in_i, old_s->data, (size_t)old_s->len) == 0) {
-            if (new_s->len > 0) memcpy(out->data + out_i, new_s->data, (size_t)new_s->len);
-            out_i += new_s->len;
-            in_i += old_s->len;
-        } else {
-            out->data[out_i++] = s->data[in_i++];
-        }
+
+    /* Copy spans and fill runs while retaining the exact output allocation,
+     * including when nearly every source byte is deleted. */
+    if (out_len > 0) {
+        size_t written = 0;
+        read = bytes;
+        match = first;
+        do {
+            size_t span = (size_t)(match - read);
+            if (span > 0) memcpy(out->data + written, read, span);
+            written += span;
+            read = rt_string_replace_run_end(match, end, needle, needle_size);
+            if (new_s->len > 0) {
+                size_t copies = (size_t)(read - match) / needle_size;
+                if (new_s->len == 1) {
+                    memset(out->data + written, (uint8_t)new_s->data[0], copies);
+                    written += copies;
+                } else {
+                    for (size_t i = 0; i < copies; ++i) {
+                        memcpy(out->data + written, new_s->data, (size_t)new_s->len);
+                        written += (size_t)new_s->len;
+                    }
+                }
+            }
+            match = rt_string_find_bytes(read, (size_t)(end - read), needle, needle_size);
+        } while (match != NULL);
+        if (read != end) memcpy(out->data + written, read, (size_t)(end - read));
     }
     out->data[out_len] = '\0';
     return rt_core_string_publish_or_nil(out);
