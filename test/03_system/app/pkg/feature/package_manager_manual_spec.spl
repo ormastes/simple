@@ -1,0 +1,144 @@
+# codex-system-test
+# @req REQ-PKG-MANUAL-001 REQ-PKG-MANUAL-002 REQ-PKG-MANUAL-003
+# @manual_section Create, register, and install a package
+# @user_facing
+# @evidence-display: links
+"""
+Package manager getting-started manual for package authors and consumers.
+Evidence class: host-fixture. Git operations create local repositories only;
+they do not create GitHub accounts or remote repositories. Registration requires
+an explicitly supplied admitted client and configured governed registry.
+No authored scenario or capture annotation is an execution receipt.
+
+**TUI Captures:** build/test-artifacts/03_system/app/pkg/feature/package_manager_manual/
+"""
+
+use std.spec.*
+use std.spec.step
+use app.pkg.install.{do_install}
+use app.io.mod.{process_run, env_get}
+use std.io_runtime.{dir_create_all, file_write, file_exists, read_file_text_result, cwd, getpid, time_now_unix_micros}
+
+val MANUAL_ARTIFACT_ROOT = "build/test-artifacts/03_system/app/pkg/feature/package_manager_manual"
+val LIBRARY_PAYLOAD = "fn greeting() -> text:\n    \"Hello from the installed package\"\n"
+
+# @inline
+fn prepare_package_fixture(label: text) -> Result<text, text>:
+    val root = "{cwd()}/{MANUAL_ARTIFACT_ROOT}/{label}-{getpid()}-{time_now_unix_micros()}"
+    if not dir_create_all("{root}/publisher/src") or not dir_create_all("{root}/consumer"):
+        return Err("Cannot create owned package-manual fixture directories")
+    if not file_write("{root}/publisher/package.sdn", "name: manual-greeting\nversion: 1.0.0\n"):
+        return Err("Cannot write publisher manifest")
+    if not file_write("{root}/publisher/src/greeting.spl", LIBRARY_PAYLOAD):
+        return Err("Cannot write actual publisher source payload")
+    val manifest = "name: manual-consumer\nversion: 0.1.0\ndependencies:\n    manual-greeting:\n        path: \"{root}/publisher\"\n"
+    if not file_write("{root}/consumer/package.sdn", manifest):
+        return Err("Cannot write consumer dependency manifest")
+    Ok(root)
+
+# @inline
+fn create_publisher_repository(root: text) -> Result<text, text>:
+    val publisher = "{root}/publisher"
+    val (_, init_error, init_code) = process_run("git", ["init", "--initial-branch=main", publisher])
+    if init_code != 0:
+        return Err("git init failed: {init_error}")
+    val (_, add_error, add_code) = process_run("git", ["-C", publisher, "add", "package.sdn", "src/greeting.spl"])
+    if add_code != 0:
+        return Err("git add failed: {add_error}")
+    val (_, commit_error, commit_code) = process_run("git", ["-C", publisher,
+        "-c", "user.name=Package Manual Fixture", "-c", "user.email=fixture@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "-m", "Create greeting package"])
+    if commit_code != 0:
+        return Err("git commit failed: {commit_error}")
+    val (commit, revision_error, revision_code) = process_run("git", ["-C", publisher, "rev-parse", "HEAD"])
+    if revision_code != 0:
+        return Err("Cannot read committed repository identity: {revision_error}")
+    Ok(commit.trim())
+
+describe "Package manager author and installation manual":
+    # @manual: show
+    it "should create a publisher repository containing the actual package payload":
+        # @req REQ-PKG-MANUAL-001
+        val root = match prepare_package_fixture("repository"):
+            case Ok(path): path
+            case Err(message):
+                fail(message)
+                return
+        # @capture(exec)
+        step("Create a publisher repository")
+        val commit = match create_publisher_repository(root):
+            case Ok(identity): identity
+            case Err(message):
+                fail(message)
+                return
+        expect(commit.len()).to_be_greater_than(39)
+        step("Check the committed package source")
+        val (payload, stderr, status) = process_run("git", ["-C", "{root}/publisher", "show", "HEAD:src/greeting.spl"])
+        expect(status).to_equal(0)
+        expect(stderr).to_equal("")
+        expect(payload).to_equal(LIBRARY_PAYLOAD)
+
+    # @manual: show
+    it "should install a local development package with its real source files":
+        # @req REQ-PKG-MANUAL-003
+        val root = match prepare_package_fixture("installation"):
+            case Ok(path): path
+            case Err(message):
+                fail(message)
+                return
+        # @capture(exec)
+        step("Install a package")
+        val status = do_install("{root}/consumer", false, false, false)
+        expect(status).to_equal(0)
+        if status != 0:
+            return
+        step("Read the installed payload and durable lock record")
+        val payload = match read_file_text_result("{root}/consumer/packages/manual-greeting/src/greeting.spl"):
+            case Ok(content): content
+            case Err(message):
+                fail(message)
+                return
+        expect(payload).to_equal(LIBRARY_PAYLOAD)
+        expect(file_exists("{root}/consumer/package.lock.sdn")).to_be(true)
+
+    # @manual: show
+    it "should register the publisher package through the configured governed registry":
+        # @req REQ-PKG-MANUAL-002
+        # @capture(exec)
+        step("Register a package")
+        # This is an acceptance gate, not a claim that registration is available.
+        # Supply a qualified package client and explicit test registry; never use
+        # ambient GitHub credentials or mutate the live registry from this test.
+        val client = env_get("SIMPLE_PKG_MANUAL_CLIENT")
+        val repository = env_get("SIMPLE_PKG_MANUAL_PUBLISHER_REPOSITORY")
+        val registry_path = env_get("SIMPLE_PKG_MANUAL_REGISTRY_PATH")
+        if client == nil or client == "" or repository == nil or repository == "" or registry_path == nil or registry_path == "":
+            fail("Registration acceptance requires an admitted SIMPLE_PKG_MANUAL_CLIENT, a controlled SIMPLE_PKG_MANUAL_PUBLISHER_REPOSITORY, and SIMPLE_PKG_MANUAL_REGISTRY_PATH; registration is not yet qualified")
+            return
+        val (stdout, stderr, status) = process_run(client, ["pkg", "register", "--repository", repository, "--registry-path", registry_path])
+        expect(status).to_equal(0)
+        expect(stderr).to_equal("")
+        expect(stdout).to_contain("submitted")
+        expect(stdout).to_contain("request")
+        # A process printing tokens is insufficient: the authoritative controlled
+        # registration/submission record schema and reader do not exist yet.
+        # Replace this gate with an independent record identity/ownership check
+        # when that production contract lands. Until then this case cannot PASS.
+        fail("Registration record verification is not implemented: require independently read publisher, namespace, repository identity and request ID from the controlled registry")
+
+    # @manual: fold
+    it "should refuse unsupported registry installation without fabricating package files":
+        # @req REQ-PKG-MANUAL-003
+        val root = match prepare_package_fixture("unsupported-registry"):
+            case Ok(path): path
+            case Err(message):
+                fail(message)
+                return
+        val manifest = "name: manual-consumer\nversion: 0.1.0\ndependencies:\n    unavailable-manual-package: \"1.0.0\"\n"
+        if not file_write("{root}/consumer/package.sdn", manifest):
+            fail("Cannot write registry-refusal fixture")
+            return
+        step("Refuse an unsupported registry dependency")
+        expect(do_install("{root}/consumer", false, false, false)).to_equal(1)
+        expect(file_exists("{root}/consumer/packages/unavailable-manual-package/src/main.spl")).to_be(false)
+        expect(file_exists("{root}/consumer/package.lock.sdn")).to_be(false)

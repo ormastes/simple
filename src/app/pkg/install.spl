@@ -5,7 +5,7 @@
 # pkg remove   -- removes from package.sdn and cache
 
 use app.pkg.manifest.{PackageManifest, Dependency, parse_manifest, parse_manifest_file, generate_manifest}
-use app.pkg.resolver.{resolve_all, ResolvedDep, ResolutionResult, get_cache_dir}
+use app.pkg.resolver.{resolve_all, ResolvedDep, ResolutionResult, get_cache_dir, locked_git_dependency}
 use app.pkg.lock.{LockFile, LockEntry, parse_lock_file, write_lock_file, generate_lock_content}
 use app.io.mod.{env_get, process_run}
 
@@ -55,6 +55,39 @@ fn create_package_link(packages_dir: text, name: text, target: text) -> bool:
 # pkg install
 # ============================================================================
 
+fn frozen_dependency_error(dep: Dependency, lock: LockFile) -> text:
+    val entry = match lock.find_entry(dep.name):
+        case Some(value): value
+        case _: return "Frozen lock is missing dependency '{dep.name}'"
+    if dep.is_git():
+        match locked_git_dependency(dep, entry):
+            case Err(error): return error
+            case Ok(_): return ""
+    if dep.is_path():
+        if entry.source_type != "path" or entry.path != dep.path:
+            return "Frozen path does not match dependency '{dep.name}'"
+        return ""
+    if entry.source_type != "registry":
+        return "Frozen source does not match dependency '{dep.name}'"
+    ""
+
+# Schema 2 binds exact manifest bytes and dependency selection. Whitespace edits
+# intentionally require a normal install; no collision-prone shortcut is used.
+fn lock_input_source(source: text, include_dev: bool) -> text:
+    "include_dev={include_dev}\n{source}"
+
+fn frozen_input_error(lock: LockFile, source: text, include_dev: bool) -> text:
+    if lock.version != 2 or lock.input_source == "":
+        return "Frozen install requires a schema 2 lock; run pkg install to refresh it"
+    if lock.input_source != lock_input_source(source, include_dev):
+        return "Frozen lock inputs differ from package.sdn or dev selection"
+    ""
+
+fn lock_inputs_changed(lock: LockFile, source: text, include_dev: bool) -> bool:
+    # Schema 1 has no input binding. Preserve its exact commits during normal
+    # migration rather than interpreting absent evidence as an update request.
+    lock.input_source != "" and lock.input_source != lock_input_source(source, include_dev)
+
 fn do_install(project_dir: text, frozen: bool, dry_run: bool, include_dev: bool) -> i64:
     val manifest_path = "{project_dir}/package.sdn"
     if not file_exists(manifest_path):
@@ -62,8 +95,13 @@ fn do_install(project_dir: text, frozen: bool, dry_run: bool, include_dev: bool)
         print "Run 'simple pkg init' to create a project."
         return 1
 
-    # Parse manifest
-    val manifest_result = parse_manifest_file(manifest_path)
+    # Parse and bind the same bytes; a second read could race a workspace edit.
+    val manifest_source = match _read_package_source(manifest_path):
+        case Ok(value): value
+        case Err(error):
+            print "pkg install: {error}"
+            return 1
+    val manifest_result = parse_manifest(manifest_source)
     var manifest: PackageManifest = PackageManifest.empty()
     match manifest_result:
         case Ok(m):
@@ -73,9 +111,6 @@ fn do_install(project_dir: text, frozen: bool, dry_run: bool, include_dev: bool)
             return 1
 
     val all_deps = manifest.dependencies.len() + (if include_dev: manifest.dev_dependencies.len() else: 0)
-    if all_deps == 0:
-        print "No dependencies to install."
-        return 0
 
     # Load lock file if present
     val lock_path = "{project_dir}/package.lock.sdn"
@@ -90,6 +125,22 @@ fn do_install(project_dir: text, frozen: bool, dry_run: bool, include_dev: bool)
         if not lock.?:
             print "pkg install: --frozen requires package.lock.sdn to exist"
             return 1
+        if val Some(locked) = lock:
+            val input_error = frozen_input_error(locked, manifest_source, include_dev)
+            if input_error != "":
+                print "pkg install: {input_error}"
+                return 1
+            for dep in manifest.dependencies:
+                val mismatch = frozen_dependency_error(dep, locked)
+                if mismatch != "":
+                    print "pkg install: {mismatch}"
+                    return 1
+            if include_dev:
+                for dep in manifest.dev_dependencies:
+                    val mismatch = frozen_dependency_error(dep, locked)
+                    if mismatch != "":
+                        print "pkg install: {mismatch}"
+                        return 1
 
     if not frozen:
         match parse_lock_file(lock_path):
@@ -97,6 +148,18 @@ fn do_install(project_dir: text, frozen: bool, dry_run: bool, include_dev: bool)
             case Err(error):
                 print "pkg install: {error}"
                 return 1
+
+        if val Some(locked) = lock:
+            if lock_inputs_changed(locked, manifest_source, include_dev):
+                lock = nil
+
+    if all_deps == 0:
+        if not frozen and not dry_run:
+            if not write_lock_file(lock_path, [], lock_input_source(manifest_source, include_dev)):
+                print "pkg install: failed to write package.lock.sdn"
+                return 1
+        print "No dependencies to install."
+        return 0
 
     # Dry run: just show what would be installed
     if dry_run:
@@ -146,7 +209,11 @@ fn do_install(project_dir: text, frozen: bool, dry_run: bool, include_dev: bool)
             else:
                 print "  Failed to link {resolved.name}"
 
-    # Generate lock file
+    if linked != all_deps:
+        print "pkg install: one or more packages failed to install"
+        return 1
+
+    # Generate lock file only after every package was installed.
     if not frozen:
         var lock_entries: [LockEntry] = []
         for resolved in resolution.resolved:
@@ -158,10 +225,13 @@ fn do_install(project_dir: text, frozen: bool, dry_run: bool, include_dev: bool)
                 git_commit: resolved.git_commit,
                 path: resolved.path
             ))
-        val wrote_lock = write_lock_file(lock_path, lock_entries)
+        val wrote_lock = write_lock_file(lock_path, lock_entries, lock_input_source(manifest_source, include_dev))
         if wrote_lock:
             print ""
             print "Generated package.lock.sdn"
+        else:
+            print "pkg install: failed to write package.lock.sdn"
+            return 1
 
     print ""
     print "Installed {linked}/{all_deps} packages to packages/"

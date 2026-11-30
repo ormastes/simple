@@ -166,6 +166,20 @@ fn resolve_path_dep(dep: Dependency) -> Result<ResolvedDep, text>:
 
 
 # Resolve a single dependency, using lock file entry if available
+fn locked_git_dependency(dep: Dependency, entry: LockEntry) -> Result<Dependency, text>:
+    if entry.source_type != "git" or entry.git_url != dep.git_url:
+        return Err("Locked source does not match dependency '{dep.name}'")
+    if entry.git_commit.len() != 40 and entry.git_commit.len() != 64:
+        return Err("Invalid locked Git commit for '{dep.name}'")
+    for character in entry.git_commit.chars():
+        if not "0123456789abcdef".contains(character):
+            return Err("Invalid locked Git commit for '{dep.name}'")
+    if dep.git_rev != "" and not entry.git_commit.starts_with(dep.git_rev):
+        return Err("Locked Git commit does not match requested revision for '{dep.name}'")
+    Ok(Dependency(name: dep.name, version_constraint: dep.version_constraint,
+        git_url: dep.git_url, git_branch: "", git_tag: "",
+        git_rev: entry.git_commit, path: ""))
+
 fn resolve_dep(dep: Dependency, cache_dir: text, lock_entry: LockEntry?) -> Result<ResolvedDep, text>:
     if dep.is_path():
         return resolve_path_dep(dep)
@@ -173,9 +187,12 @@ fn resolve_dep(dep: Dependency, cache_dir: text, lock_entry: LockEntry?) -> Resu
     if dep.is_git():
         # If we have a lock entry with a commit, use it
         if val Some(entry) = lock_entry:
+            if entry.source_type != "git" or entry.git_url != dep.git_url:
+                return git_clone_or_fetch(dep, cache_dir)
+            val pinned = locked_git_dependency(dep, entry)?
             if entry.git_commit != "":
                 # Check if already cached at this commit
-                val cache_key = dep.cache_key()
+                val cache_key = pinned.cache_key()
                 val destination = resolve_package_storage(cache_key)?
                 val dest = destination.path.value
                 if file_exists("{dest}/.git"):
@@ -193,6 +210,10 @@ fn resolve_dep(dep: Dependency, cache_dir: text, lock_entry: LockEntry?) -> Resu
                             source_type: "git",
                             storage_receipts: destination.receipts,
                         ))
+            val resolved = git_clone_or_fetch(pinned, cache_dir)?
+            if resolved.git_commit != entry.git_commit:
+                return Err("Git checkout differs from locked commit for '{dep.name}'")
+            return Ok(resolved)
         return git_clone_or_fetch(dep, cache_dir)
 
     # Registry dependency (Phase 2 -- for now, error)

@@ -1,0 +1,82 @@
+use std.spec.*
+use app.pkg.manifest.{Dependency}
+use app.pkg.lock.{LockEntry, LockFile, generate_lock_content, parse_lock}
+use app.pkg.resolver.{locked_git_dependency}
+use app.pkg.install.{frozen_dependency_error, frozen_input_error, lock_input_source, lock_inputs_changed}
+
+fn replay_dependency() -> Dependency:
+    Dependency(name: "example", version_constraint: "*",
+        git_url: "https://github.com/example/package.git", git_branch: "main",
+        git_tag: "", git_rev: "", path: "")
+
+fn replay_entry() -> LockEntry:
+    LockEntry(name: "example", version: "1.2.3", source_type: "git",
+        git_url: "https://github.com/example/package.git",
+        git_commit: "0123456789abcdef0123456789abcdef01234567", path: "")
+
+describe "exact package lock replay":
+    it "roundtrips the source binding emitted by the lock writer":
+        val parsed = parse_lock(generate_lock_content([replay_entry()])).unwrap()
+        val entry = parsed.find_entry("example").unwrap()
+        expect(entry.source_type).to_equal("git")
+        expect(entry.git_url).to_equal(replay_entry().git_url)
+        expect(entry.git_commit).to_equal(replay_entry().git_commit)
+
+    it "pins the checkout and storage key to the locked commit":
+        val pinned = locked_git_dependency(replay_dependency(), replay_entry()).unwrap()
+        expect(pinned.git_rev).to_equal(replay_entry().git_commit)
+        expect(pinned.git_branch).to_equal("")
+        expect(pinned.git_tag).to_equal("")
+        expect(pinned.cache_key().contains(replay_entry().git_commit)).to_equal(true)
+        expect(pinned.cache_key() == replay_dependency().cache_key()).to_equal(false)
+
+    it "rejects another source authority before checkout":
+        val wrong = LockEntry(name: "example", version: "1.2.3", source_type: "git",
+            git_url: "https://github.com/other/package.git",
+            git_commit: replay_entry().git_commit, path: "")
+        expect(locked_git_dependency(replay_dependency(), wrong).is_err()).to_equal(true)
+
+    it "rejects symbolic or shell interpreted locked revisions":
+        val invalid = LockEntry(name: "example", version: "1.2.3", source_type: "git",
+            git_url: replay_entry().git_url, git_commit: "HEAD;echo unsafe", path: "")
+        expect(locked_git_dependency(replay_dependency(), invalid).is_err()).to_equal(true)
+
+    it "rejects a frozen dependency missing from the lock":
+        expect(frozen_dependency_error(replay_dependency(), LockFile.empty()) != "").to_equal(true)
+
+    it "accepts the same frozen source binding":
+        val locked = LockFile(version: 1, entries: [replay_entry()])
+        expect(frozen_dependency_error(replay_dependency(), locked)).to_equal("")
+
+    it "roundtrips manifest bytes including quotes and newlines":
+        val source = "dependencies:\n    example: \"^1.2\"\n"
+        val binding = lock_input_source(source, false)
+        val parsed = parse_lock(generate_lock_content([replay_entry()], binding)).unwrap()
+        expect(parsed.input_source).to_equal(binding)
+        expect(frozen_input_error(parsed, source, false)).to_equal("")
+        expect(frozen_input_error(parsed, source, true) != "").to_equal(true)
+
+    it "rejects changed constraints branches and tags before resolution":
+        val sources = ["version: ^1.0", "branch: main", "tag: v1.0"]
+        for source in sources:
+            val parsed = parse_lock(generate_lock_content([], lock_input_source(source, false))).unwrap()
+            expect(frozen_input_error(parsed, source + "-changed", false) != "").to_equal(true)
+
+    it "rejects legacy locks that cannot prove input agreement":
+        expect(frozen_input_error(LockFile.empty(), "", false) != "").to_equal(true)
+
+    it "accepts an abbreviated requested commit that matches the full lock":
+        val dep = Dependency(name: "example", version_constraint: "*",
+            git_url: replay_entry().git_url, git_branch: "main", git_tag: "",
+            git_rev: "0123456", path: "")
+        expect(locked_git_dependency(dep, replay_entry()).is_ok()).to_equal(true)
+
+    it "preserves exact legacy lock entries during ordinary schema migration":
+        val legacy = LockFile(version: 1, entries: [replay_entry()])
+        expect(lock_inputs_changed(legacy, "branch: main", false)).to_equal(false)
+        val pinned = locked_git_dependency(replay_dependency(), legacy.entries[0]).unwrap()
+        expect(pinned.git_rev).to_equal(replay_entry().git_commit)
+
+    it "invalidates known changed schema 2 inputs for ordinary installation":
+        val locked = parse_lock(generate_lock_content([], lock_input_source("branch: main", false))).unwrap()
+        expect(lock_inputs_changed(locked, "branch: next", false)).to_equal(true)

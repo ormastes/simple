@@ -5,10 +5,9 @@
 # Generated on `pkg install`, read on subsequent installs.
 
 use std.sdn.{parse, SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
 
-use std.io_runtime.{file_exists}
-extern fn rt_file_read_text(path: text) -> text?
-use std.io_runtime.{file_write}
+use std.io_runtime.{file_exists, read_file_text_result, file_write}
 
 # A single lock file entry
 struct LockEntry:
@@ -33,6 +32,7 @@ impl LockEntry:
 struct LockFile:
     version: i64
     entries: [LockEntry]
+    input_source: text = ""
 
 impl LockFile:
     static fn empty() -> LockFile:
@@ -57,6 +57,11 @@ fn parse_lock(source: text) -> Result<LockFile, text>:
         case Ok(root):
             var version = 1
             var entries: [LockEntry] = []
+            var input_source = ""
+            if val Some(input) = root.get("input_source"):
+                match input:
+                    case SdnValue.String(value): input_source = value
+                    case _: return Err("Invalid lock input_source")
 
             val ver = root.get("version")
             if val Some(item) = ver:
@@ -79,7 +84,7 @@ fn parse_lock(source: text) -> Result<LockFile, text>:
                     case _:
                         pass
 
-            Ok(LockFile(version: version, entries: entries))
+            Ok(LockFile(version: version, entries: entries, input_source: input_source))
 
 
 # Parse a single lock entry from an SDN dict value
@@ -162,6 +167,25 @@ fn parse_lock_entry_from_dict(name: text, value: SdnValue) -> LockEntry:
                     case SdnValue.String(s): version = s
                     case _: pass
 
+            # The writer emits source, so dictionary entries must read it too.
+            val source = d.get("source")
+            if val Some(item) = source:
+                match item:
+                    case SdnValue.String(s):
+                        if s.starts_with("git+"):
+                            source_type = "git"
+                            val binding = s[4:]
+                            val split = binding.index_of("#")
+                            if split >= 0:
+                                git_url = binding[0:split]
+                                git_commit = binding[split + 1:]
+                            else:
+                                git_url = binding
+                        elif s.starts_with("path+"):
+                            source_type = "path"
+                            path = s[5:]
+                    case _: pass
+
             val g = d.get("git_url")
             if val Some(item) = g:
                 match item:
@@ -199,23 +223,24 @@ fn parse_lock_entry_from_dict(name: text, value: SdnValue) -> LockEntry:
 
 
 # Parse lock file from file path
-fn parse_lock_file(path: text) -> LockFile?:
+fn parse_lock_file(path: text) -> Result<LockFile?, text>:
     if not file_exists(path):
-        return nil
-    val source = rt_file_read_text(path) ?? ""
+        return Ok(nil)
+    val source = read_file_text_result(path)?
     if source == "":
-        return nil
+        return Err("Lock file is empty: {path}")
     val result = parse_lock(source)
     match result:
-        case Ok(lock): Some(lock)
-        case Err(_): nil
+        case Ok(lock): Ok(Some(lock))
+        case Err(error): Err(error)
 
 
 # Generate lock file content
-fn generate_lock_content(entries: [LockEntry]) -> text:
+fn generate_lock_content(entries: [LockEntry], input_source: text = "") -> text:
     var lines: [text] = []
     lines.push("# package.lock.sdn - Auto-generated, do not edit manually")
-    lines.push("version: 1")
+    lines.push("version: 2")
+    lines.push("input_source: " + sdn_encode_canonical(SdnValue.String(input_source)))
     lines.push("")
     lines.push("packages:")
     for entry in entries:
@@ -232,6 +257,6 @@ fn generate_lock_content(entries: [LockEntry]) -> text:
 
 
 # Write lock file to disk
-fn write_lock_file(path: text, entries: [LockEntry]) -> bool:
-    val content = generate_lock_content(entries)
-    rt_file_write_text(path, content)
+fn write_lock_file(path: text, entries: [LockEntry], input_source: text = "") -> bool:
+    val content = generate_lock_content(entries, input_source)
+    file_write(path, content)
