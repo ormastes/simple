@@ -1,7 +1,7 @@
 # Full-CLI qualification blocker: `rt_cli_*` and hosted runtime symbols have no core-C definition
 
 - **Date:** 2026-11-30
-- **Status:** open. **Blocks full-CLI qualification** of a pure-Simple P4.
+- **Status:** OPEN (P1). **Blocks full-CLI qualification** of a pure-Simple P4.
 - **Area:** full CLI (`src/app/cli/main.spl`) against the core-C runtime
 
 ## Measured (P4 hand link, frozen tree `be698e8279c`)

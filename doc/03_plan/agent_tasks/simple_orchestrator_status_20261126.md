@@ -946,7 +946,7 @@ The six renamed symbols are `bootstrap_compile_context_to_native_local`,
 `selected_k1_backend_table_v1`. Each goes from the `compositions.…` prefix to
 `compiler.driver.bootstrap_k1_selected.`.
 
-Existing pool objects are reused. The merged cache has 3,895 rows.
+Existing pool objects are reused. The merged cache is recorded as having 3,895 rows (note: arithmetic from `3,867 - 1 + 1 + 27` above yields `3,894`; the 1-row difference vs `3,895` is unresolved against the offline lane log).
 
 Executable link policy, coordinator decision, narrow (b):
 `--allow-shlib-undefined` is allowed on the executable only when both of
